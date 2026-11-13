@@ -289,6 +289,15 @@ fn signature_alg_matches(a: &SignatureAlg, b: &SignatureAlg) -> Bool {
 // =============================================================================
 
 implement X509Certificate {
+    /// Complete DER encoding of this certificate.
+    public fn der_bytes(&self) -> &[Byte] { self.raw_der.as_slice() }
+
+    /// Original DER encoding of the TBSCertificate covered by the signature.
+    public fn tbs_der_bytes(&self) -> &[Byte] { self.tbs_der.as_slice() }
+
+    /// Certificate signature with the BIT STRING's unused-bit count removed.
+    public fn signature_bytes(&self) -> &[Byte] { self.signature_value.as_slice() }
+
     /// Is this a CA certificate? Per RFC 5280 §4.2.1.9, the
     /// basicConstraints extension must be present with cA = TRUE for a
     /// cert to legitimately issue other certs.
