@@ -150,6 +150,14 @@ public type WaitCertVerify is {
     peer_chain_der:   List<List<Byte>>,
 };
 
+implement WaitCertVerify {
+    /// Parsed leaf received in Certificate and awaiting CertificateVerify.
+    public fn received_certificate(&self) -> &X509Certificate { &self.peer_certificate }
+
+    /// DER entries in their original peer-supplied order, leaf first.
+    public fn received_chain_der(&self) -> &[List<Byte>] { self.peer_chain_der.as_slice() }
+}
+
 public type WaitFinished is {
     inner:            WaitEncryptedExtensions,
     cert_request:     Maybe<CertificateRequest>,
@@ -194,6 +202,11 @@ public type StepOutput is {
     /// If non-Maybe.None, the handshake is done — application traffic can flow.
     connected:          Maybe<Connected>,
 };
+
+implement StepOutput {
+    /// Whether this step produced the completed connection state.
+    public fn is_connected(&self) -> Bool { self.connected.is_some() }
+}
 
 implement ClientSm {
     /// Initial state; emit ClientHello.
