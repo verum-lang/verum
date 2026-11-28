@@ -18,6 +18,7 @@ pub(super) struct ImportedStructuralMethod {
 /// the complete receiver, generic arguments and conditions match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum StructuralProtocolHead {
+    Unit,
     Tuple(usize),
     Function(usize),
     Reference(verum_ast::expr::ReferenceKind, bool),
@@ -28,6 +29,7 @@ pub(super) enum StructuralProtocolHead {
 impl StructuralProtocolHead {
     pub(super) fn of(receiver: &Type) -> Option<Self> {
         match receiver {
+            Type::Unit => Some(Self::Unit),
             Type::Tuple(parts) => Some(Self::Tuple(parts.len())),
             Type::Function { params, .. } => Some(Self::Function(params.len())),
             Type::Array { .. } => Some(Self::Array),
@@ -39,6 +41,7 @@ impl StructuralProtocolHead {
     fn of_source(target: &verum_ast::Type) -> Option<Self> {
         use verum_ast::{TypeKind, expr::ReferenceKind};
         match &target.kind {
+            TypeKind::Unit => Some(Self::Unit),
             TypeKind::Tuple(parts) => Some(Self::Tuple(parts.len())),
             TypeKind::Function { params, .. } => Some(Self::Function(params.len())),
             TypeKind::Array { .. } => Some(Self::Array),

@@ -1109,6 +1109,11 @@ public type Send is protocol {};
 /// Marker protocol for types whose references can be shared across threads.
 public type Sync is protocol {};
 
+// Unit carries no state across threads. Its marker implementations belong
+// to the protocol owner because this structural type has no source module.
+implement Send for () {}
+implement Sync for () {}
+
 // =============================================================================
 // Unpin Protocol (Marker)
 // =============================================================================

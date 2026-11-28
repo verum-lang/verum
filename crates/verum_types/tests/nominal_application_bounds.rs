@@ -342,6 +342,21 @@ fn check_module(checker: &mut TypeChecker, module: &verum_ast::Module) -> Vec<St
     errors
 }
 const PROVIDER: &str = "public type P is protocol {}; implement P for Int {} public type Requires<T:P> is {value:T}; public type Alias<T:P> is Requires<T>;";
+
+#[test]
+fn imported_unit_witness_is_selected_by_its_exact_structural_head() {
+    let provider = "public type Transfer is protocol {}; implement Transfer for () {}";
+    let consumer = "mount demo.lib.Transfer; fn accept<T: Transfer>(x:T) {} fn probe() {accept(());}";
+    let diagnostics = mounted(consumer, provider, None);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    for (source, owner) in [
+        (consumer.replace("accept(())", "accept((1, 2))"), provider),
+        (consumer.to_owned(), "public type Transfer is protocol {};"),
+    ] {
+        let diagnostics = mounted(&source, owner, None);
+        assert!(diagnostics.iter().any(|error| error.contains("Transfer")), "{diagnostics:#?}");
+    }
+}
 #[test]
 fn mounted_alias_keeps_defining_bound_and_implementation() {
     for name in ["Requires", "Alias"] {
