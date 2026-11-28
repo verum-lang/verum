@@ -1,0 +1,63 @@
+// @test: run
+// @expected-exit: 0
+// @tier: 0
+// @level: L2
+// @tags: async, timer, timeout
+module timeout_poll;
+
+mount core.async.future.{Future, ready, pending};
+mount core.async.poll.Poll;
+mount core.async.timer.{poll_deadline, timeout};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.result.Result;
+mount core.time.duration.Duration;
+mount core.time.instant.Instant;
+
+type TwoPolls is { started: Bool };
+implement Future for TwoPolls {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if self.started { return Poll.Ready(73); }
+        self.started = true;
+        cx.waker().wake_by_ref();
+        Poll.Pending
+    }
+}
+
+fn probe_terminal() -> Int {
+    let waker = noop_waker();
+    if !(poll_deadline(Instant.now(), &waker) is Poll.Ready(())) { return 0; }
+    let mut immediate = timeout(Duration.zero(), ready(37));
+    if !(immediate.poll(&mut Context.from_waker(&waker)) is Poll.Ready(Result.Ok(37))) { return 0; }
+    if !(immediate.poll(&mut Context.from_waker(&waker)) is Poll.Ready(Result.Err(_))) { return 0; }
+    let mut expired = timeout(Duration.zero(), pending<Int>());
+    if expired.poll(&mut Context.from_waker(&waker)) is Poll.Ready(Result.Err(_)) { 1 } else { 0 }
+}
+
+fn probe_retry_pending() -> Int {
+    let waker = noop_waker();
+    let mut timed = timeout(Duration.from_millis(60000), TwoPolls { started: false });
+    if !(timed.poll(&mut Context.from_waker(&waker)) is Poll.Pending) { return 0; }
+    if timed.poll(&mut Context.from_waker(&waker)) is Poll.Ready(Result.Ok(73)) { 1 } else { 0 }
+}
+
+type Failing is {};
+implement Future for Failing {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> { panic("inner poll failed") }
+}
+
+fn probe_unwind() -> Int {
+    let waker = noop_waker();
+    let mut timed = timeout(Duration.zero(), Failing {});
+    let caught = try { timed.poll(&mut Context.from_waker(&waker)); false } recover |_| { true };
+    if !caught { return 0; }
+    if timed.poll(&mut Context.from_waker(&waker)) is Poll.Ready(Result.Err(_)) { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    assert(probe_terminal() == 1);
+    assert(probe_retry_pending() == 1);
+    assert(probe_unwind() == 1);
+    0
+}

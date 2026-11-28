@@ -30,7 +30,7 @@
 module core.async.timer;
 
 mount super.poll.Poll;
-mount super.waker.Context;
+mount super.waker.{Context, Waker};
 mount super.future.Future;
 mount core.time.{Duration};
 mount core.time.instant.{Instant};
@@ -88,27 +88,7 @@ implement Future for Sleep {
             }
         };
 
-        // Check if deadline has elapsed
-        if Instant.now() >= deadline {
-            Poll.Ready(())
-        } else {
-            // Park until the deadline. Register the waker on the
-            // runtime's timer queue so we're polled exactly once at
-            // the deadline (no busy-spin). When the runtime isn't
-            // visible — e.g. during synchronous test polling —
-            // fall back to the historical wake_by_ref pattern so
-            // existing call sites still progress (with the busy-spin
-            // cost). Closes #243 for the canonical sleep primitive.
-            match core.async.executor.current_runtime() {
-                Maybe.Some(rt) => {
-                    rt.register_timer(deadline.as_nanos() as UInt64, cx.waker().clone());
-                }
-                Maybe.None => {
-                    cx.waker().wake_by_ref();
-                }
-            }
-            Poll.Pending
-        }
+        poll_deadline(deadline, cx.waker())
     }
 }
 
@@ -154,28 +134,19 @@ implement Future for SleepUntil {
     type Output = ();
 
     fn poll(&mut self, cx: &mut Context) -> Poll<()> {
-        if Instant.now() >= self.deadline {
-            Poll.Ready(())
-        } else {
-            // Park until the deadline via the runtime's timer queue
-            // when one is in scope. Synchronous test contexts fall
-            // back to the busy-spin wake_by_ref so the existing API
-            // surface stays compatible. See Sleep.poll for the
-            // rationale (closes #243).
-            match core.async.executor.current_runtime() {
-                Maybe.Some(rt) => {
-                    rt.register_timer(self.deadline.as_nanos() as UInt64, cx.waker().clone());
-                    // ^ SleepUntil takes the absolute Instant; cast
-                    // to UInt64 nanoseconds for the timer queue's
-                    // deadline-keyed insertion.
-                }
-                Maybe.None => {
-                    cx.waker().wake_by_ref();
-                }
-            }
-            Poll.Pending
-        }
+        poll_deadline(self.deadline, cx.waker())
     }
+}
+
+/// Poll a monotonic deadline and arrange the next wake while it is pending.
+/// Without a runtime timer queue the polling driver receives an immediate wake.
+public fn poll_deadline(deadline: Instant, waker: &Waker) -> Poll<()> {
+    if Instant.now() >= deadline { return Poll.Ready(()); }
+    match core.async.executor.current_runtime() {
+        Maybe.Some(runtime) => runtime.register_timer(deadline.as_nanos() as UInt64, waker.clone()),
+        Maybe.None => waker.wake_by_ref(),
+    }
+    Poll.Pending
 }
 
 /// Create a future that completes at the given absolute instant.
@@ -397,23 +368,16 @@ implement<F: Future> Future for Timeout<F> {
             return Poll.Ready(Result.Err(TimeoutError));
         }
 
-        // Try the inner future first
-        match self.future.poll(cx) {
-            Poll.Ready(val) => {
-                self.completed = true;
-                return Poll.Ready(Result.Ok(val));
-            }
-            Poll.Pending => {}
+        // Polling user code can unwind. Only a successful Pending permits a retry.
+        self.completed = true;
+        if let Poll.Ready(value) = self.future.poll(cx) {
+            return Poll.Ready(Result.Ok(value));
         }
-
-        // Check if timeout has expired
-        match self.sleep.poll(cx) {
-            Poll.Ready(()) => {
-                self.completed = true;
-                Poll.Ready(Result.Err(TimeoutError))
-            }
-            Poll.Pending => Poll.Pending,
+        if self.sleep.poll(cx) is Poll.Ready(()) {
+            return Poll.Ready(Result.Err(TimeoutError));
         }
+        self.completed = false;
+        Poll.Pending
     }
 }
 
