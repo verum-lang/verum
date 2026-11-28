@@ -254,6 +254,44 @@ fn probe() -> Int { Stage.transform(|x| x, |x| x) }
 }
 
 #[test]
+fn static_method_values_preserve_type_arguments_absent_from_the_callback_signature() {
+    let module = compile(r#"
+        type Layout<T> is { value:T };
+        type LayoutAlias<T> is Layout<T>;
+        implement<T> Layout<T> { fn measure()->Int { T.size } }
+        fn invoke(read:fn()->Int)->Int { read() }
+        fn from_owner<T>()->Int { invoke(LayoutAlias<T>.measure) }
+        fn probe()->Int { from_owner<UInt8>() * 100 + from_owner<UInt64>() }
+    "#);
+    let wire = verum_vbc::deserialize::deserialize_module(
+        &verum_vbc::serialize::serialize_module(&module).unwrap()).unwrap();
+    for module in [module, wire] {
+        let entry = module.find_function_by_name("callable.probe").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(108));
+    }
+}
+
+#[test]
+fn static_method_values_use_the_selected_impl_and_refuse_an_unmatched_owner() {
+    let source = r#"
+        type Device<T> is { value:T };
+        implement Device<UInt8> { fn sample(value:Int)->Int { value+1 } }
+        implement Device<UInt64> { fn sample(value:Int)->Int { value+8 } }
+        fn invoke(read:fn(Int)->Int)->Int { read(10) }
+    "#;
+    let module = compile(&format!("{source} fn probe()->Int {{ invoke(Device<UInt8>.sample)*100+invoke(Device<UInt64>.sample) }}"));
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+    let entry = wire.find_function_by_name("callable.probe").unwrap();
+    let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(wire.into()).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(1118));
+
+    let error = lower(&format!("{source} fn probe()->Int {{ invoke(Device<Bool>.sample) }}")).unwrap_err();
+    assert!(matches!(error.kind, CodegenErrorKind::InvalidSourceSignature(_)), "{error}");
+}
+
+#[test]
 fn equal_offsets_in_distinct_source_files_keep_callback_contexts_separate() {
     let source = r#"
 type Payload is { value: Int };

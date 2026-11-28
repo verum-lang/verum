@@ -109,6 +109,14 @@ impl VbcCodegen {
         self.receiver_role_specialization(family, Some(receiver), arity, false, None)
     }
 
+    pub(super) fn receiver_implementations<'s, 'k>(
+        &'s self, family: &'k str,
+    ) -> impl Iterator<Item = &'s FunctionInfo> + 'k where 's: 'k {
+        self.ctx.functions.get(family).into_iter().chain(
+            (2..).map_while(move |ordinal| self.ctx.functions.get(&format!("{family}#impl{ordinal}")))
+        )
+    }
+
     fn receiver_role_specialization(
         &self, family: &str, receiver: Option<&TypeRef>, arity: usize, takes_receiver: bool,
         source: Option<&(verum_common::Text, verum_ast::Span)>,
@@ -120,16 +128,11 @@ impl VbcCodegen {
             _ => false,
         };
         if source.is_none() && !has_receiver_family { return Ok(None); }
-        let functions = &self.ctx.functions;
-        let Some(second) = functions.get(&format!("{family}#impl2")) else {
+        let mut siblings = self.receiver_implementations(family);
+        let (Some(first), Some(second)) = (siblings.next(), siblings.next()) else {
             return Ok(None);
         };
-        let rest = (3..).map_while(|ordinal| functions.get(&format!("{family}#impl{ordinal}")));
-        let siblings = functions
-            .get(family)
-            .into_iter()
-            .chain([second])
-            .chain(rest);
+        let siblings = [first, second].into_iter().chain(siblings);
         if let Some((owner, site)) = source {
             // The same receiver can implement several same-named methods.
             // The checked source location distinguishes their linkage slots.

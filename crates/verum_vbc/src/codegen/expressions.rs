@@ -23110,7 +23110,7 @@ impl VbcCodegen {
 
     /// Resolve the declaration operand before interpreting any property name.
     /// A value binding keeps precedence, including the root of a qualified path.
-    fn declaration_property_operand(&self, expression: &Expr) -> Option<verum_ast::ty::Type> {
+    pub(super) fn declaration_property_operand(&self, expression: &Expr) -> Option<verum_ast::ty::Type> {
         self.declaration_property_operand_in_scope(
             expression,
             self.ctx.current_source_module.as_deref(),
@@ -23670,6 +23670,15 @@ impl VbcCodegen {
                     args: crate::instruction::RegRange::new(Reg(0), 0) },
             };
             self.ctx.emit(instruction);
+            return Ok(Some(dst));
+        }
+
+        if let Some(method) = self.static_method_value(base, field, self.ctx.expected_value_type.as_ref())? {
+            let dst = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::NewClosure {
+                dst, func_id: method.entry.0, lexical_types: method.lexical_types,
+                owns_captures: false, captures: Vec::new(), capture_types: Some(Vec::new()),
+            });
             return Ok(Some(dst));
         }
 

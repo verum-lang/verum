@@ -16,7 +16,39 @@ pub(super) struct FunctionValueFamily {
     name: Text,
 }
 
+pub(super) struct StaticMethodValue {
+    pub(super) entry: FunctionId,
+    pub(super) lexical_types: Vec<TypeRef>,
+    pub(super) signature: TypeRef,
+}
+
 impl VbcCodegen {
+    /// A type-qualified method value keeps the implementation's binders,
+    /// including those absent from the callback's argument and result types.
+    pub(super) fn static_method_value(
+        &self, base: &Expr, member: &str, expected: Option<&TypeRef>,
+    ) -> CodegenResult<Option<StaticMethodValue>> {
+        let Some(source) = self.declaration_property_operand(base) else { return Ok(None) };
+        let Some(owner) = self.source_type_in_current_scope(&source) else { return Ok(None) };
+        let expected = expected.filter(|ty| matches!(ty, TypeRef::Function { .. } | TypeRef::Rank2Function { .. }));
+        let arity = expected.and_then(|ty| match ty {
+            TypeRef::Function { params, .. } | TypeRef::Rank2Function { params, .. } => Some(params.len()),
+            _ => None,
+        });
+        let Some((function, owner)) = self.declared_static_receiver_method(&owner, member, arity)? else { return Ok(None); };
+        let invalid = || CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+            format!("cannot instantiate static method value `{member}` for its declared owner and callable type")), base.span);
+        let signature = function.callable_signature.as_ref().ok_or_else(invalid)?;
+        let mut bindings = crate::mono::TypeSubstitution::empty();
+        if self.bind_static_receiver_declaration(function, &owner, &mut bindings).is_none()
+            || expected.is_some_and(|ty| !self.bind_source_declaration(signature, ty, &mut bindings))
+        { return Err(invalid()); }
+        let lexical_types = function.type_param_ids.iter().map(|id| bindings.get(*id).cloned())
+            .collect::<Option<_>>().ok_or_else(invalid)?;
+        let signature = bindings.apply(signature).map_err(|_| invalid())?;
+        Ok(Some(StaticMethodValue { entry: function.id, lexical_types, signature }))
+    }
+
     /// A local value shadows functions. Nested callables are selected by their
     /// retained lexical parent IDs; module functions use the source index.
     /// Neither search consults an ambient bare-name function registration.
