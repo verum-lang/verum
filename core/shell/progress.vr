@@ -36,10 +36,13 @@ mount core.base.protocols.{Display, Debug, Clone, Drop};
 mount core.io.stdio.{print, println};
 mount core.time.duration.{Duration};
 mount core.time.instant.{Instant};
-mount core.async.timer.{sleep};
-mount core.async.cancellation.{CancellationToken, CancellationTokenSource};
-mount core.async.task.{spawn};
-mount core.async.task.{JoinHandle};
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.async.timer.poll_deadline;
+mount core.async.task.JoinHandle;
+mount core.sync.Send;
+mount core.term.widget.spinner.SpinnerFrames;
 
 // =============================================================================
 // Progress — bounded bar
@@ -167,16 +170,39 @@ fn format_duration_ms(ms: Int) -> Text {
 @must_consume
 public type Spinner is {
     label:  Text,
-    cancel: CancellationTokenSource,
     task:   Maybe<JoinHandle<()>>,
     stopped: Bool,
+}
+
+type SpinnerAnimation is {
+    label: Text,
+    frames: List<Text>,
+    frame: Int,
+    interval: Duration,
+    deadline: Instant,
+};
+
+// The animation owns its text and monotonic timer. The executor supplies the waker.
+implement Send for SpinnerAnimation {}
+
+implement Future for SpinnerAnimation {
+    type Output = ();
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> {
+        if poll_deadline(self.deadline, cx.waker()) is Poll.Pending { return Poll.Pending; }
+        self.deadline = Instant.now() + self.interval;
+        if poll_deadline(self.deadline, cx.waker()) is Poll.Ready(()) { cx.waker().wake_by_ref(); }
+        let frame = &self.frames[self.frame];
+        self.frame = (self.frame + 1) % self.frames.len();
+        print(&f"\r{frame} {self.label}");
+        Poll.Pending
+    }
 }
 
 implement Spinner {
     public fn new(label: Text) -> Spinner {
         Spinner {
             label,
-            cancel: CancellationTokenSource.new(),
             task: Maybe.None,
             stopped: false,
         }
@@ -184,37 +210,21 @@ implement Spinner {
 
     /// Start the animation in the background.
     public async fn start(&mut self) {
-        let token = self.cancel.token();
-        let label = self.label.clone();
-        let task = spawn(async move {
-            let frames: List<Text> = [
-                "⠋", "⠙", "⠹", "⠸",
-                "⠼", "⠴", "⠦", "⠧",
-                "⠇", "⠏",
-            ];
-            let mut idx = 0;
-            loop {
-                let frame = frames[idx % frames.len()].clone();
-                print(&f"\r{frame} {label}");
-                select {
-                    _ = sleep(Duration.from_millis(80)).await => {},
-                    _ = token.cancelled().await => {
-                        // Clear line on stop
-                        print(&"\r\u{001b}[2K");
-                        return;
-                    },
-                }
-                idx = idx + 1;
-            }
-        });
-        self.task = Maybe.Some(task);
+        if self.task.is_some() { return; }
+        let (frames, interval_ms) = SpinnerFrames.dots().into_parts();
+        self.task = Maybe.Some(core.async.task.spawn(SpinnerAnimation {
+            label: self.label.clone(), frames, frame: 0,
+            interval: Duration.from_millis(interval_ms), deadline: Instant.now(),
+        }));
     }
 
     /// Stop, optionally print a final message in place of the spinner.
     public async fn stop(mut self, message: Text) {
         if self.stopped { return; }
-        self.cancel.cancel_with(core.async.cancellation.CancelReason.Cancelled);
-        if let Maybe.Some(t) = self.task.take() { let _ = t.join().await; }
+        if let Maybe.Some(task) = self.task.take() {
+            task.cancel();
+            let _ = task.await;
+        }
         // Clear line and write final message
         print(&"\r\u{001b}[2K");
         if !message.is_empty() { println(&message); }
@@ -226,7 +236,7 @@ implement Drop for Spinner {
     fn drop(&mut self) {
         if !self.stopped {
             // Best-effort: cancel the spawned task and clear the line.
-            self.cancel.cancel_with(core.async.cancellation.CancelReason.Cancelled);
+            if let Maybe.Some(task) = &self.task { task.cancel(); }
             print(&"\r\u{001b}[2K");
             self.stopped = true;
         }

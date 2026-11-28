@@ -25,6 +25,11 @@ public type SpinnerFrames is {
 };
 
 implement SpinnerFrames {
+    /// Move the frames and their interval to another renderer.
+    public fn into_parts(self) -> (List<Text>, Int) {
+        (self.frames, self.interval_ms)
+    }
+
     /// Braille dots spinner (80ms interval).
     public fn dots() -> SpinnerFrames {
         let mut f = List.new();
