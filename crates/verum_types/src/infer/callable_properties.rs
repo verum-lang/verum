@@ -98,6 +98,15 @@ fn has_implicit_call_computation(function: &FunctionDecl) -> bool {
         || !function.requires.is_empty() || !function.ensures.is_empty() || has_defaults
 }
 
+/// Only the source body and the cleanup of its inputs may execute. An
+/// inline hint changes placement of that code without introducing a call.
+pub(super) fn has_explicit_source_semantics(function: &FunctionDecl) -> bool {
+    use verum_ast::attr::{FromAttribute, InlineAttr};
+    !has_implicit_call_computation(function) && !function.is_unsafe && !function.is_meta
+        && !function.is_variadic && function.throws_clause.is_none()
+        && function.attributes.iter().all(|attr| InlineAttr::from_attribute(attr).is_ok())
+}
+
 #[derive(Default)]
 struct SourceCalls {
     unresolved: List<verum_ast::Path>,
@@ -512,11 +521,6 @@ impl TypeChecker {
         use verum_ast::{FunctionParamKind, ty::TypeKind};
         use verum_vbc::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
 
-        fn ordinary(function: &FunctionDecl) -> bool {
-            !has_implicit_call_computation(function) && !function.is_unsafe && !function.is_meta
-                && !function.is_variadic && function.throws_clause.is_none()
-                && function.attributes.iter().all(|attr| attr.name.as_str() == "inline")
-        }
         fn input_type(function: &FunctionDecl, index: usize) -> Option<&verum_ast::Type> {
             match &function.params.get(index)?.kind {
                 FunctionParamKind::Regular { ty, .. } => Some(ty), _ => None,
@@ -535,7 +539,7 @@ impl TypeChecker {
                 .then_some(result)
         }
         fn direct(function: &FunctionDecl) -> Option<(usize, usize)> {
-            if !ordinary(function) || function.params.len() != 2 { return None; }
+            if !has_explicit_source_semantics(function) || function.params.len() != 2 { return None; }
             let (operation, [destination, incoming]) = direct_intrinsic_body(function)? else { return None; };
             if !matches!(operation.strategy, CodegenStrategy::InlineSequence(InlineSequenceId::Replace)) {
                 return None;
@@ -548,7 +552,7 @@ impl TypeChecker {
 
         let (owner, function) = self.type_registry.callable_declaration(span)?;
         if let Some((slot, value)) = direct(function) { return Some((slot, Some(value))); }
-        if !ordinary(function) { return None; }
+        if !has_explicit_source_semantics(function) { return None; }
         let forwarded = Self::source_forwarding_expression(function)?;
         let ExprKind::Call { func, args, type_args } = &forwarded.kind
             else { return None; };

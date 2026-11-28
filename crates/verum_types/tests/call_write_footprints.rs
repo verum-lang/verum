@@ -1199,3 +1199,25 @@ fn record_factories_preserve_inputs_with_closed_owned_data() {
         assert!(guarded.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{guarded:?}");
     }
 }
+
+#[test]
+fn discarding_an_unused_aggregate_proves_its_complete_cleanup() {
+    let members = "type View<T> is {public parent:&mut T, public local:&Int};";
+    let caller = "fn release(parent:&mut Cell) { let local=7;
+        let value=View{parent,local:&local}; finish(value); }";
+    for body in [
+        "@inline(always) fn finish<T>(unused:T) {}",
+        "fn finish<T>(unused:T) -> Int {73}",
+    ] {
+        let found = errors(&format!("{members} {body}"), caller);
+        assert!(found.is_empty(), "{found:?}");
+    }
+    let destructor = "type Drop is protocol {fn drop(&mut self);};
+        implement Drop for View<Cell> {fn drop(&mut self) {self.parent.pointer=self.local;}}";
+    let found = errors(&format!("{members} {destructor} @inline(always) fn finish<T>(unused:T) {{}}"), caller);
+    assert!(found.iter().any(|error| error.contains("local") && error.contains("does not live long enough")), "{found:?}");
+
+    let writes = "@inline(always) fn finish(item:View<Cell>) {item.parent.pointer=item.local;}";
+    let found = errors(&format!("{members} {writes}"), caller);
+    assert!(found.iter().any(|error| error.contains("local") && error.contains("does not live long enough")), "{found:?}");
+}

@@ -24,6 +24,13 @@ struct ReturnedBodyTypes {
     writes_through_borrow: bool,
 }
 
+#[derive(Clone, Copy)]
+enum CallInputUse {
+    Observed,
+    Transferred,
+    Discarded,
+}
+
 fn unparen(mut expression: &Expr) -> &Expr {
     while let ExprKind::Paren(inner) = &expression.kind {
         expression = inner;
@@ -55,18 +62,7 @@ pub(super) fn returned_value(
     checker: &TypeChecker,
     function: &FunctionDecl,
 ) -> Option<Shared<ReturnedValue>> {
-    if function.is_async
-        || function.is_generator
-        || function.is_unsafe
-        || function.is_meta
-        || !function.attributes.is_empty()
-        || function.std_attr.is_some()
-        || function.extern_abi.is_some()
-        || !function.contexts.is_empty()
-        || function.is_variadic
-        || !function.requires.is_empty()
-        || !function.ensures.is_empty()
-    {
+    if !super::callable_properties::has_explicit_source_semantics(function) {
         return None;
     }
     let mut nodes = List::new();
@@ -958,7 +954,7 @@ impl TypeChecker {
     ) -> Option<RecordReceiver> {
         let fields = self.forwarded_receiver_field(span)?;
         let declared = self.type_registry.declared_receiver(span)?.clone();
-        let origins = self.closed_call_input_origins(receiver, &declared, false)?;
+        let origins = self.closed_call_input_origins(receiver, &declared, CallInputUse::Observed)?;
         let [origin] = origins.as_slice() else {
             return None;
         };
@@ -1026,6 +1022,11 @@ impl TypeChecker {
             .filter(|index| params.get(*index).is_some_and(|parameter|
                 self.protocol_checker.read().types_structurally_equal(parameter, &return_type)));
 
+        // With no operations on its inputs, the body only retires arguments
+        // outside the result. Their destructors still require a complete proof.
+        let only_forwards = derivation.locals.is_empty() && derivation.writes.is_empty()
+            && derivation.nodes.iter().all(|node| matches!(node,
+                ReturnedValueNode::Parameter(_) | ReturnedValueNode::Receiver | ReturnedValueNode::Literal(_)));
         // Only result dependencies carry origins out of this invocation.
         // The complete typed graph and every write were checked above; all
         // inputs and local/field cleanup are still checked below. Querying an
@@ -1073,10 +1074,16 @@ impl TypeChecker {
             };
             let origins = match node {
                 ReturnedValueNode::Parameter(parameter) => {
-                    self.closed_call_input_origins(args.get(*parameter)?, ty,
-                        transferred == Some(*parameter))?
+                    let usage = if transferred == Some(*parameter) {
+                        CallInputUse::Transferred
+                    } else if only_forwards && index != derivation.result {
+                        CallInputUse::Discarded
+                    } else {
+                        CallInputUse::Observed
+                    };
+                    self.closed_call_input_origins(args.get(*parameter)?, ty, usage)?
                 }
-                ReturnedValueNode::Receiver => self.closed_call_input_origins(receiver?, ty, false)?,
+                ReturnedValueNode::Receiver => self.closed_call_input_origins(receiver?, ty, CallInputUse::Observed)?,
                 ReturnedValueNode::RetainedCopy { handle, .. } => {
                     self.read_value_origins(
                         facts.nodes.get(*handle)?.clone(), values.get(*handle)?.clone(), span, true,
@@ -1675,17 +1682,20 @@ impl TypeChecker {
         &mut self,
         argument: &Expr,
         ty: &Type,
-        transferred: bool,
+        usage: CallInputUse,
     ) -> Option<List<RecordReceiver>> {
         // Unused owned parameters still execute cleanup; the one whole
         // parameter transferred to the result does not.
         if self.deref_adjustments.contains_key(&argument.span) {
             return None;
         }
-        if !transferred && !self.return_value_has_trivial_cleanup(ty)
-            && (self.may_supply_call_borrow(ty) || !self.footprint_cleanup(ty, argument.span))
-        {
-            return None;
+        if !matches!(usage, CallInputUse::Transferred) && !self.return_value_has_trivial_cleanup(ty) {
+            if matches!(usage, CallInputUse::Observed) && self.may_supply_call_borrow(ty) {
+                return None;
+            }
+            if !self.footprint_cleanup(ty, argument.span) {
+                return None;
+            }
         }
         let actual = self
             .observed_operand_type(argument)
@@ -1713,7 +1723,7 @@ impl TypeChecker {
             .is_some()
         {
             origins.push(self.reference_result_origin(argument)?);
-        } else if transferred {
+        } else if matches!(usage, CallInputUse::Transferred) {
             // Transfer preserves payload loans; it does not prove that an
             // owned value is independent of its input storage. This operand
             // was evaluated before subsequent arguments and callee writes.
