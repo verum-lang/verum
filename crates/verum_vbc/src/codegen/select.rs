@@ -136,9 +136,18 @@ impl VbcCodegen {
             Some(nominal),
             "select",
         )?;
-        let output_type = self
-            .associated_future_output(&future_type, 0)
-            .ok_or_else(|| CodegenError::internal("Future.Output has no ownership declaration"))?;
+        // With open arguments the implementation declares which protocol owns
+        // each nested member. Discharge its bounds in the caller's scope.
+        let output_type = if crate::mono::is_concrete_type(&future_type) {
+            self.associated_future_output(&future_type, 0)
+        } else {
+            let protocol = self.future_implementation_for_type(owner_id).map(|row| row.protocol);
+            let mut remaining = crate::types::MAX_TYPE_REF_NODES;
+            protocol.and_then(|id| self.proven_protocol_member(
+                &future_type, crate::types::TypeId(id.0), &[], "Output", 0,
+                &mut remaining,
+            ))
+        }.ok_or_else(|| CodegenError::internal("Future.Output has no ownership declaration"))?;
         if expected.is_some_and(|expected| expected != &output_type) {
             return Err(CodegenError::internal(
                 "Future.Output conflicts with its contextual declaration",
@@ -232,8 +241,9 @@ impl VbcCodegen {
                     type_name.as_deref().unwrap_or("an unresolved operand")
                 )));
             };
-            let evaluated = if !owned && poll.is_some() {
-                self.compile_unary(UnOp::RefMut, inner)?
+            let evaluated = if let Some(call) = &poll {
+                if owned { self.compile_call_operand(inner, Some(&call.future_type))? }
+                else { self.compile_unary(UnOp::RefMut, inner)? }
             } else {
                 self.compile_expr(inner)?
             }

@@ -1422,6 +1422,17 @@ impl VbcCodegen {
         result
     }
 
+    /// Only the selected value producer or an actual return edge owns this context.
+    fn result_declaration(&self, span: verum_ast::Span, demand: ResultDemand) -> Option<crate::types::TypeRef> {
+        if self.ctx.expected_value_span == Some(span) {
+            self.ctx.expected_value_type.clone()
+        } else if demand.is_callable_return() {
+            self.ctx.function_return_declaration.clone()
+        } else {
+            None
+        }
+    }
+
     fn compile_expr_in_result_scope(
         &mut self, expr: &Expr, demand: ResultDemand,
     ) -> CodegenResult<Option<Reg>> {
@@ -1540,7 +1551,7 @@ impl VbcCodegen {
             }
 
             // === Tuples and Arrays ===
-            ExprKind::Tuple(elements) => self.compile_tuple(elements, expr.span),
+            ExprKind::Tuple(elements) => self.compile_tuple(elements, expr.span, demand),
             ExprKind::Array(array_expr) => self.compile_array(array_expr, expr.span),
 
             // === Field Access ===
@@ -1559,13 +1570,7 @@ impl VbcCodegen {
 
             // === Record/Struct Creation ===
             ExprKind::Record { path, fields, base } => {
-                let owner = if self.ctx.expected_value_span == Some(expr.span) {
-                    self.ctx.expected_value_type.clone()
-                } else if demand.is_callable_return() {
-                    // The selected signature already retains every type/value
-                    // slot; a display name cannot re-create that application.
-                    self.ctx.function_return_declaration.clone()
-                } else { None };
+                let owner = self.result_declaration(expr.span, demand);
                 let owner = self.constructor_declaration(expr, owner.as_ref(), None, 0)
                     .or(owner)
                     .or_else(|| base.as_deref().and_then(|base| self.projection_operand_declaration(base)));
@@ -22691,7 +22696,7 @@ impl VbcCodegen {
         }
     }
 
-    fn compile_tuple(&mut self, elements: &verum_common::List<Expr>, span: verum_ast::Span) -> CodegenResult<Option<Reg>> {
+    fn compile_tuple(&mut self, elements: &verum_common::List<Expr>, span: verum_ast::Span, demand: ResultDemand) -> CodegenResult<Option<Reg>> {
         if elements.is_empty() {
             // Unit type
             let result = self.ctx.alloc_temp();
@@ -22720,6 +22725,10 @@ impl VbcCodegen {
             self.ctx.registers.alloc_fresh();
         }
 
+        let expected_parts = match self.result_declaration(span, demand) {
+            Some(crate::types::TypeRef::Tuple(parts)) if parts.len() == elements.len() => Some(parts),
+            _ => None,
+        };
         // Each component's actual producer supplies its declaration, including
         // calls and interpolations resolved only while compiling that component.
         let mut component_types = Some(verum_common::List::with_capacity(elements.len()));
@@ -22727,7 +22736,7 @@ impl VbcCodegen {
         for (i, elem) in elements.iter().enumerate() {
             let start = self.ctx.instructions.len();
             let elem_val = self
-                .compile_expr(elem)?
+                .compile_call_operand(elem, expected_parts.as_ref().map(|parts| &parts[i]))?
                 .or_internal("tuple element has no value")?;
             let declared = self.copy_source_type(elem, elem_val, start, self.ctx.instructions.len());
             if let (Some(types), Some(ty)) = (&mut component_types, &declared) {
@@ -26317,7 +26326,7 @@ impl VbcCodegen {
         if let Some(poll) = self.resolve_protocol_poll(inner, expected.as_ref())? {
             self.ctx.declared_result_types.insert(span, Some(poll.output_type.clone()));
             let owned = Self::future_is_owned(inner);
-            let future = if owned { self.compile_expr(inner)? }
+            let future = if owned { self.compile_call_operand(inner, Some(&poll.future_type))? }
                 else { self.compile_unary(UnOp::RefMut, inner)? }
                 .or_internal("Future await has no value")?;
             return self.compile_protocol_future_await(future, poll, owned);

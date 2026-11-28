@@ -514,7 +514,7 @@ impl VbcCodegen {
     pub(super) fn admits_constructor_context(expr: &Expr) -> bool {
         matches!(Self::normalized_place(expr).kind,
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Record { .. }
-                | ExprKind::Array(verum_ast::ArrayExpr::List(_))
+                | ExprKind::Array(verum_ast::ArrayExpr::List(_)) | ExprKind::Tuple(_)
                 | ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Block(_)
                 | ExprKind::Unsafe(_) | ExprKind::If { .. } | ExprKind::Match { .. })
     }

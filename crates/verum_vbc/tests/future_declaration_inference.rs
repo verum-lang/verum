@@ -25,7 +25,7 @@ type Future is protocol {
     type Output;
     fn poll(&mut self, cx: &mut Context) -> Poll<Self.Output>;
 };
-type Maybe<T> is None | Some(T);
+public type Maybe<T> is None | Some(T);
 type Tagged<P, T> is { value: T };
 implement<P, T> Future for Tagged<P, T> {
     type Output = Maybe<P>;
@@ -36,7 +36,7 @@ implement<P, T> Future for Tagged<P, T> {
         Poll.Ready(Maybe.None)
     }
 }
-type Ready<T> is { value: T };
+public type Ready<T> is { value: T };
 implement<T> Future for Ready<T> {
     type Output = T;
     fn poll(&mut self, _cx: &mut Context) -> Poll<T> { Poll.Ready(self.value) }
@@ -304,6 +304,42 @@ async fn probe() -> Int {
 }
 
 #[test]
+fn generic_await_resolves_nested_output_from_the_callers_member_equation() {
+    run(r#"
+type Stream is protocol { type Item; };
+type Input is { value: Int };
+implement Stream for Input { type Item = Int; }
+type Next<S: Stream> is { source: S };
+implement<S: Stream> Future for Next<S> {
+    type Output = Maybe<S.Item>;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Maybe<S.Item>> { Poll.Ready(Maybe.None) }
+}
+async fn read<A, S: Stream<Item = A>>(source: S) -> Maybe<A> {
+    Next { source: source }.await
+}
+async fn probe() -> Int {
+    match read<Int, Input>(Input { value: 5 }).await { Maybe.None => 37, Maybe.Some(_) => 0 }
+}
+"#, 37);
+}
+
+#[test]
+fn a_same_named_member_on_another_generic_bound_cannot_supply_the_output() {
+    refuse(r#"
+type Stream is protocol { type Item; };
+type Other is protocol { type Item; };
+type Next<S: Stream> is { source: S };
+implement<S: Stream> Future for Next<S> {
+    type Output = Maybe<S.Item>;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Maybe<S.Item>> { Poll.Ready(Maybe.None) }
+}
+async fn read<A, S: Other<Item = A>>(source: S) -> Maybe<A> {
+    Next { source: source }.await
+}
+"#, "Future.Output has no ownership declaration");
+}
+
+#[test]
 fn conflicting_associated_members_cannot_authorize_future_output() {
     refuse(r#"
 type Stream is protocol { type Item; };
@@ -339,6 +375,9 @@ fn imported_future_uses_the_qualified_factory_and_poll_declarations() {
     merged
         .import_bootstrap_nominal_dependencies(&[&probe], &[&library])
         .unwrap();
+    // All bodies are selected below, including private closures outside the
+    // consumer's source dependency set. Match the archive loader's type import.
+    merged.import_archive_module_types(&library);
     let ids = library.functions.iter().map(|f| (f.id.0, f.id)).collect();
     merged.merge_archive_function_bodies(&library, &ids);
     merged.collect_unit_declarations(&[&probe]).unwrap();
@@ -439,6 +478,6 @@ implement Future for Ambiguous {
 }
 async fn probe() -> Int { let pending = Ambiguous { marker: 9 }; pending.await }
 "#,
-        "Future.Output has no ownership declaration",
+        "conflicting or unproved source definition for future_declarations.Ambiguous.poll",
     );
 }

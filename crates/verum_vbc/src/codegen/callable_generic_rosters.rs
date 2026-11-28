@@ -262,6 +262,15 @@ impl VbcCodegen {
         descriptor: &FunctionDescriptor,
         string: impl Fn(crate::types::StringId) -> Option<&'a str>,
     ) -> Option<GenericRoster> {
+        // A generated closure receives lexical witnesses at formation. It has
+        // no source declaration on which a caller could supply type arguments.
+        if descriptor.closure_capture_count.is_some()
+            && descriptor.parent_type.is_none()
+            && descriptor.source_signature.is_none()
+            && descriptor.explicit_type_param_ids.is_empty()
+        {
+            return None;
+        }
         if let Some(source) = &descriptor.source_signature {
             let mut roster = Self::callable_source_roster(source);
             let mut explicit = descriptor.explicit_type_param_ids.iter();
