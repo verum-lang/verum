@@ -3782,6 +3782,17 @@ impl Default for FunctionDescriptor {
 }
 
 impl FunctionDescriptor {
+    /// Whether this executable source method borrows the given receiver mutably.
+    pub(crate) fn source_mutates(&self, module: &VbcModule, ty: TypeId) -> bool {
+        self.has_source_body
+            && self.has_definition()
+            && self.params.first().is_some_and(|parameter| {
+                module.get_string(parameter.name) == Some("self")
+                    && matches!(&parameter.type_ref, TypeRef::Reference { mutability: crate::types::Mutability::Mutable, inner, .. }
+                        if **inner == TypeRef::Concrete(ty))
+            })
+    }
+
     pub(crate) fn has_definition(&self) -> bool {
         !crate::stub_ranges::is_name_resolved_stub_id(self.id.0)
             && (self.bytecode_length > 0

@@ -232,6 +232,7 @@ pub(in super::super) fn handle_call(
     let reg_count = func.register_count;
     let has_intrinsic_marker = func.intrinsic_name.is_some();
     let declared_intrinsic = func.requires_intrinsic_implementation();
+    let declared_text_mutator = func.source_mutates(&state.module, crate::types::TypeId::TEXT);
 
     if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCalls) {
         let func_name: String = state
@@ -409,7 +410,7 @@ pub(in super::super) fn handle_call(
                 return Ok(DispatchResult::Continue);
             }
             // Remaining runtime Text operations.
-            if let Some(result) = super::text_static_runtime::try_intercept_text_static_runtime(
+            if !declared_text_mutator && let Some(result) = super::text_static_runtime::try_intercept_text_static_runtime(
                 state,
                 &func_name,
                 args.start.0,

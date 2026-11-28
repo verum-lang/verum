@@ -2243,6 +2243,12 @@ fn container_slice_descriptor(
             fat_ref.reserved = if header.type_id == TypeId::BYTE_LIST { 1 } else { 0 };
             Some(fat_ref)
         }
+        TypeId::ARRAY => {
+            // A boxed array stores Value-sized slots inline.
+            let data = unsafe { base_ptr.add(heap::OBJECT_HEADER_SIZE) };
+            let len = u64::from(header.size) / std::mem::size_of::<Value>() as u64;
+            Some(FatRef::slice(data, 0, epoch, Capabilities::MUT_EXCLUSIVE, len))
+        }
         TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64 => {
             let stride: u32 = match header.type_id {
                 TypeId::U8 => 1,

@@ -2653,6 +2653,12 @@ implement Text {
         self.truncate(0);
     }
 
+    /// Replace these UTF-8 bytes with a copy of the source, reusing owned capacity.
+    public fn clone_from(&mut self, source: &Text) {
+        self.clear();
+        self.push_str(source);
+    }
+
     /// Remove and return the last character, or Maybe.None if empty.
     public fn pop(&mut self) -> Maybe<Char> {
         if self.is_empty() {

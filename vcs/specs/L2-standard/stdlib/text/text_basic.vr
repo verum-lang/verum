@@ -465,8 +465,10 @@ fn test_text_clone_and_copy() {
 
     // clone_from (reuse allocation)
     let mut target: Text = Text.with_capacity(100);
+    let capacity = target.capacity();
     target.clone_from(&original);
     assert(target == original);
+    assert(target.capacity() == capacity);
 
     // Into owned
     let borrowed: &str = "borrowed";

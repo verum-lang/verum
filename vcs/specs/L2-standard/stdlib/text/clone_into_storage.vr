@@ -1,0 +1,32 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @tags: text, ownership, clone
+// @expected-exit: 0
+// @description: Copy text into an owned allocation while preserving the source.
+mount core.base.memory.replace;
+
+fn main() {
+    let source: Text = "λ水";
+    let mut target = Text.with_capacity(64);
+    target.push_str(&"previous");
+    let address = target.as_ptr() as Int;
+    target.clone_from(&source);
+    assert(target == source);
+    assert(target.as_ptr() as Int == address);
+    target.clone_from(&"");
+    assert(target.is_empty());
+    assert(target.as_ptr() as Int == address);
+    assert(source == "λ水");
+
+    let mut small = Text.with_capacity(1);
+    small.clone_from(&source);
+    assert(small == source);
+    assert(small.len() == 5);
+
+    let mut frozen: Text = "frozen";
+    frozen.clone_from(&source);
+    let previous = replace(&mut frozen, "new");
+    assert(previous == source);
+    assert(frozen == "new");
+}

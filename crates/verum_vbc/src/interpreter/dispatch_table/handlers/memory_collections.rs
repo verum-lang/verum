@@ -244,8 +244,9 @@ pub(in super::super) fn handle_get_field(
                 state.set_reg(dst, Value::from_i64(len as i64));
             }
             2 => {
-                // cap (same as len for SmallStr)
-                state.set_reg(dst, Value::from_i64(len as i64));
+                // An inline value owns no writable byte allocation. Source
+                // methods use the raw capacity field to decide when to grow.
+                state.set_reg(dst, Value::from_i64(0));
             }
             _ => {
                 state.set_reg(dst, Value::nil());

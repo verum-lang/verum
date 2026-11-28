@@ -445,17 +445,11 @@ struct DeclaredNumericMethod {
     float_self: bool,
 }
 
-fn declared_numeric_method(
-    state: &InterpreterState,
-    receiver: &Value,
+fn declared_instance_method<'a>(
+    state: &'a InterpreterState,
     method: &str,
     argument_count: u8,
-) -> Option<DeclaredNumericMethod> {
-    if !method.contains('.')
-        || !(receiver.is_int() || receiver.is_float() || is_cbgr_ref(receiver))
-    {
-        return None;
-    }
+) -> Option<(FunctionId, &'a crate::module::FunctionDescriptor)> {
     // Source modules can retain the local name on disk and its owner in a
     // separate field. Both forms must identify the same declaration exactly.
     let (type_name, member) = method.rsplit_once('.')?;
@@ -477,6 +471,20 @@ fn declared_numeric_method(
     if state.module.get_string(parameter.name) != Some("self") {
         return None;
     }
+    Some((fid, function))
+}
+
+fn declared_numeric_method(
+    state: &InterpreterState,
+    receiver: &Value,
+    method: &str,
+    argument_count: u8,
+) -> Option<DeclaredNumericMethod> {
+    if !(receiver.is_int() || receiver.is_float() || is_cbgr_ref(receiver)) {
+        return None;
+    }
+    let (fid, function) = declared_instance_method(state, method, argument_count)?;
+    let parameter = function.params.first()?;
     let (receiver_type, borrows_self) = match &parameter.type_ref {
         crate::types::TypeRef::Reference { inner, .. } => (inner.as_ref(), true),
         concrete => (concrete, false),
@@ -1150,6 +1158,20 @@ fn execute_method_call(
             state, target, argument_receiver, receiver_slot, &args, dst,
             take_witness(&state.module, target.function)?,
         );
+    }
+
+    // Owned, frozen and inline text use the same source methods. The mutable
+    // receiver must designate the original place, including a projected field.
+    let text_receiver = dispatch_receiver.is_small_string()
+        || (dispatch_receiver.is_regular_ptr()
+            && state.heap.contains(dispatch_receiver.as_ptr())
+            && is_heap_string(&dispatch_receiver));
+    if text_receiver
+        && let Some((target, function)) = declared_instance_method(state, &method_name, args.count)
+        && function.source_mutates(&state.module, TypeId::TEXT)
+    {
+        let witness = take_witness(&state.module, target)?;
+        return enter_resolved_method(state, target, receiver, receiver_reg, args, dst, witness);
     }
 
     // Mutating Text intercepts need the current value AND the origin slot.
@@ -10484,89 +10506,35 @@ pub(super) fn dispatch_array_method(
         return Ok(None);
     }
     let ptr = receiver.as_ptr::<u8>();
-    // Safety: validate pointer alignment before dereferencing as ObjectHeader
-    if ptr.is_null() || ((ptr as usize) & (std::mem::align_of::<heap::ObjectHeader>() - 1)) != 0 {
+    if !state.heap.contains(ptr.cast()) {
         return Ok(None);
     }
-    let header = unsafe { heap::ObjectHeader::ref_or_stub(ptr) };
+    // SAFETY: exact heap membership establishes a live object header.
+    let header = unsafe { &*ptr.cast::<heap::ObjectHeader>() };
 
-    // Handle pointer extraction methods for ALL array types (including byte arrays)
-    if method == "as_mut_ptr" || method == "as_ptr" {
-        // LIST-ASPTR-HEADER-1: a LIST / BYTE_LIST object is
-        // `[ObjectHeader | len | cap | backing_ptr]` — the elements live in
-        // a SEPARATE backing allocation (`[ObjectHeader | elements…]`, see
-        // `get_array_element`).  Only plain ARRAY objects store elements
-        // inline after the header.  Pre-fix this arm returned
-        // `ptr + OBJECT_HEADER_SIZE` for every array-shaped receiver, which
-        // for a List is the address of its `len` FIELD: every raw-pointer
-        // consumer (atomic ops, memcpy, ptr_read) silently addressed the
-        // {len, cap, backing_ptr} record — and a write through it corrupted
-        // the object (NullPointerAt on the next indexed access).  The
-        // defect was masked by store→load round-trip tests, which are
-        // self-consistent wherever the pointer lands.
-        if header.type_id.is_list_like() {
-            let slots = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
-            let backing = unsafe { (*slots.add(2)).as_ptr::<u8>() };
-            if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceAsptr) {
-                // Diagnostic: raw slot bits + decoded backing for the
-                // LIST-ASPTR-HEADER-1 investigation.
-                let raw: [u64; 3] = unsafe {
-                    [
-                        (*slots.add(0)).bits(),
-                        (*slots.add(1)).bits(),
-                        (*slots.add(2)).bits(),
-                    ]
-                };
-                eprintln!(
-                    "[ASPTR] type_id={:?} len_bits={:#x} cap_bits={:#x} ptr_bits={:#x} backing={:p}",
-                    header.type_id, raw[0], raw[1], raw[2], backing
-                );
-            }
-            if backing.is_null() {
-                // len == 0 with no allocation yet: a null element pointer
-                // is the honest answer — there is no dereferenceable
-                // element.  (`ptr_is_null` lets callers detect this.)
-                return Ok(Some(Value::from_i64(0)));
-            }
-            let elems = unsafe { backing.add(heap::OBJECT_HEADER_SIZE) };
-            // INT-tagged address, NOT Value::from_ptr: as_ptr returns a
-            // Tier-2 raw pointer (`&unsafe T`), and a pointer-tagged Value
-            // is treated as a droppable heap object — DropRef at scope
-            // exit would reinterpret the ELEMENT BYTES as an ObjectHeader
-            // and chase a garbage descriptor (SIGSEGV that depended on the
-            // test's stored VALUE: 0xF0 at element[0] crashed, 0xFF
-            // didn't).  Every raw-address consumer (atomic ops, ptr_add,
-            // mem_raw) reads addresses through the dual
-            // int-or-pointer extraction, so the int tag is fully
-            // interoperable — and inert to the drop machinery.
-            return Ok(Some(Value::from_i64(elems as i64)));
-        }
-        // Inline-element arrays: data really does start right after the header.
-        let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) };
-        return Ok(Some(Value::from_i64(data_ptr as i64)));
+    // Only byte views and actual collection storage provide an element pointer.
+    // A record with a homonymous method must retain its declared dispatch.
+    if matches!(method, "as_ptr" | "as_mut_ptr") {
+        let data = if let Some((bytes, _)) = heap::value_as_byte_slice(&receiver) {
+            bytes
+        } else if header.type_id.is_list_like() {
+            // SAFETY: a List record stores its backing allocation in its third slot.
+            let backing = unsafe { ptr.add(heap::LIST_PTR_OFFSET).cast::<Value>().read() };
+            let address = super::ffi_extended::value_as_addr(backing) as *mut u8;
+            state.heap.backing_view(address).data
+        } else if header.type_id == TypeId::ARRAY
+            || heap::typed_array_element_spec(header.type_id).is_some()
+        {
+            // SAFETY: a packed or boxed array stores its elements after its header.
+            unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) }
+        } else {
+            return Ok(None);
+        };
+        return Ok(Some(Value::from_i64(data as i64)));
     }
 
-    // `as_slice` / `as_mut_slice` are identity casts at runtime — a
-    // Verum slice and a List share the same `{ObjectHeader, data...}`
-    // memory layout, the distinction is purely type-system. The
-    // stdlib defines them in `core/collections/list.vr:725` as
-    // `unsafe { slice_from_raw_parts(self.ptr, self.len) }`; the
-    // VBC interpreter pre-fix had no entry for them and panicked
-    // "method 'List.as_slice' not found on value" — broke every
-    // call site passing a Verum-built buffer to a C-ABI syscall.
-    // Closes RUNTIME-2 from a local diagnostic note (not in repo).
-    if method == "as_slice" || method == "as_mut_slice" {
-        // SLICE-REP-UNIFY-1 (#51): the identity cast leaked raw LIST
-        // pointers into slice positions, forking the slice
-        // representation (`&xs[..]` → FatRef, `xs.as_slice()` → List
-        // ptr) — FatRef-only consumers (slice_subslice / split_at)
-        // then crashed or silently no-op'd. Route through THE
-        // canonical slice constructor; non-container receivers keep
-        // the historic identity (C-ABI buffer pass-through, RUNTIME-2).
-        if let Some(slice_val) = super::cbgr::container_to_slice_fat_ref(state, receiver) {
-            return Ok(Some(slice_val));
-        }
-        return Ok(Some(receiver));
+    if matches!(method, "as_slice" | "as_mut_slice") {
+        return Ok(super::cbgr::container_to_slice_fat_ref(state, receiver));
     }
 
     // Polarity: only the array-shaped TypeIds whose heap layout
