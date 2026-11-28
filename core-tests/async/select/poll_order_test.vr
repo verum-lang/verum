@@ -1,0 +1,52 @@
+mount core.async.future.{Future, pending, ready};
+mount core.async.poll.Poll;
+mount core.async.select.{Either, join, join3, race, select_either};
+mount core.async.waker.Context;
+
+static mut poll_order: Int = 0;
+
+type Step is { id: Int, pending_once: Bool };
+
+implement Future for Step {
+    type Output = Int;
+
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        unsafe { poll_order = poll_order * 10 + self.id; }
+        if self.pending_once {
+            self.pending_once = false;
+            Poll.Pending
+        } else {
+            Poll.Ready(self.id)
+        }
+    }
+}
+
+@test
+async fn selection_and_join_poll_independent_inputs() {
+    match select_either(ready(19), ready(31)).await {
+        Either.Left(value) => assert(value == 19),
+        Either.Right(_) => panic("left input was already ready"),
+    };
+    match select_either(pending<Int>(), ready(54)).await {
+        Either.Right(value) => assert(value == 54),
+        Either.Left(_) => panic("pending input selected"),
+    };
+
+    unsafe { poll_order = 0; }
+    let winner = race(Step { id: 1, pending_once: true }, Step { id: 2, pending_once: false }).await;
+    assert(winner == 2 && unsafe { poll_order } == 12);
+
+    unsafe { poll_order = 0; }
+    let (a, b) = join(Step { id: 1, pending_once: true }, Step { id: 2, pending_once: false }).await;
+    assert(a == 1 && b == 2 && unsafe { poll_order } == 121);
+
+    unsafe { poll_order = 0; }
+    let (a, b, c) = join3(
+        Step { id: 1, pending_once: true },
+        Step { id: 2, pending_once: false },
+        Step { id: 3, pending_once: false },
+    ).await;
+    assert(a == 1 && b == 2 && c == 3 && unsafe { poll_order } == 1231);
+}
+
+fn main() {}

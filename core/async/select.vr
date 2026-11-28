@@ -33,7 +33,7 @@ module core.async.select;
 mount core.base.{Maybe, Result};
 mount core.base.memory.replace;
 mount core.collections.List;
-mount super.future.{Future, FutureExt};
+mount super.future.{Future, FutureExt, SelectResult, select as select_pair, join as join_pair, join3 as join_triple};
 mount super.poll.Poll;
 mount super.waker.Context;
 mount time.{Duration, Instant};
@@ -50,71 +50,16 @@ public type Either<A, B> is
     | Left(A)
     | Right(B);
 
-/// Select between two futures, returning when the first completes.
-///
-
-/// The non-completing future is NOT cancelled automatically.
-/// Use `race` if you want automatic cancellation.
-///
-
-/// # Example
-///
-
-/// ```verum
-/// let res = select(
-///  async { fetch_from_cache().await },
-///  async { fetch_from_network().await }
-/// ).await;
-///
-
-/// match result {
-///  Either.Left(cached) => println("Got from cache"),
-///  Either.Right(network) => println("Got from network"),
-/// }
-/// ```
+/// Poll both inputs and return the first ready value. If both inputs
+/// are ready on the same poll, the left input wins. The operation owns
+/// both futures and drops the remaining one when selection completes.
 public async fn select_either<A, B, FA: Future<Output = A>, FB: Future<Output = B>>(
     fut_a: FA,
     fut_b: FB,
 ) -> Either<A, B> {
-    SelectPair {
-        fut_a: Maybe.Some(fut_a),
-        fut_b: Maybe.Some(fut_b),
-    }.await
-}
-
-/// Future that completes when either of two futures completes.
-type SelectPair<A, B, FA: Future<Output = A>, FB: Future<Output = B>> is {
-    fut_a: Maybe<FA>,
-    fut_b: Maybe<FB>,
-};
-
-implement<A, B, FA: Future<Output = A>, FB: Future<Output = B>> Future for SelectPair<A, B, FA, FB> {
-    type Output = Either<A, B>;
-
-    fn poll(&mut self, cx: &mut Context) -> Poll<Either<A, B>> {
-        // Poll first future
-        if let Maybe.Some(ref mut a) = self.fut_a {
-            match a.poll(cx) {
-                Poll.Ready(val) => {
-                    self.fut_a = Maybe.None;
-                    return Poll.Ready(Either.Left(val));
-                }
-                Poll.Pending => {}
-            }
-        }
-
-        // Poll second future
-        if let Maybe.Some(ref mut b) = self.fut_b {
-            match b.poll(cx) {
-                Poll.Ready(val) => {
-                    self.fut_b = Maybe.None;
-                    return Poll.Ready(Either.Right(val));
-                }
-                Poll.Pending => {}
-            }
-        }
-
-        Poll.Pending
+    match select_pair(fut_a, fut_b).await {
+        SelectResult.Left(a) => Either.Left(a),
+        SelectResult.Right(b) => Either.Right(b),
     }
 }
 
@@ -125,8 +70,8 @@ implement<A, B, FA: Future<Output = A>, FB: Future<Output = B>> Future for Selec
 /// Race two futures, cancelling the loser.
 ///
 
-/// Unlike `select`, `race` will drop the losing future when the winner
-/// completes. This is useful when the losing future's result is not needed.
+/// Returns the winning value directly. As with `select_either`, dropping
+/// the other future releases the resources that it owns.
 ///
 
 /// # Example
@@ -284,62 +229,7 @@ public async fn join<A, B, FA: Future<Output = A>, FB: Future<Output = B>>(
     fut_a: FA,
     fut_b: FB,
 ) -> (A, B) {
-    JoinPair {
-        fut_a: Maybe.Some(fut_a),
-        fut_b: Maybe.Some(fut_b),
-        result_a: Maybe.None,
-        result_b: Maybe.None,
-    }.await
-}
-
-type JoinPair<A, B, FA: Future<Output = A>, FB: Future<Output = B>> is {
-    fut_a: Maybe<FA>,
-    fut_b: Maybe<FB>,
-    result_a: Maybe<A>,
-    result_b: Maybe<B>,
-};
-
-implement<A, B, FA: Future<Output = A>, FB: Future<Output = B>> Future for JoinPair<A, B, FA, FB> {
-    type Output = (A, B);
-
-    fn poll(&mut self, cx: &mut Context) -> Poll<(A, B)> {
-        // Poll first future if !done
-        if self.result_a.is_none() {
-            if let Maybe.Some(ref mut a) = self.fut_a {
-                match a.poll(cx) {
-                    Poll.Ready(val) => {
-                        self.result_a = Maybe.Some(val);
-                        self.fut_a = Maybe.None;
-                    }
-                    Poll.Pending => {}
-                }
-            }
-        }
-
-        // Poll second future if !done
-        if self.result_b.is_none() {
-            if let Maybe.Some(ref mut b) = self.fut_b {
-                match b.poll(cx) {
-                    Poll.Ready(val) => {
-                        self.result_b = Maybe.Some(val);
-                        self.fut_b = Maybe.None;
-                    }
-                    Poll.Pending => {}
-                }
-            }
-        }
-
-        // Check if both done
-        if self.result_a.is_some() && self.result_b.is_some() {
-            let a = self.result_a.take()
-                .expect("Join: result_a is_some by guard above");
-            let b = self.result_b.take()
-                .expect("Join: result_b is_some by guard above");
-            Poll.Ready((a, b))
-        } else {
-            Poll.Pending
-        }
-    }
+    join_pair(fut_a, fut_b).await
 }
 
 /// Wait for three futures to complete.
@@ -348,11 +238,7 @@ public async fn join3<A, B, C, FA: Future<Output = A>, FB: Future<Output = B>, F
     fut_b: FB,
     fut_c: FC,
 ) -> (A, B, C) {
-    // First join A and B
-    let ab: (A, B) = join(fut_a, fut_b).await;
-    // Then wait for C
-    let c: C = fut_c.await;
-    (ab.0, ab.1, c)
+    join_triple(fut_a, fut_b, fut_c).await
 }
 
 /// Wait for four futures to complete.
