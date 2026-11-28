@@ -542,7 +542,7 @@ async fn serve_one_message<T: WeftTransport, S: Handler>(
 
     let body_deadline = read_deadline(config.body_deadline_ms);
     let body: List<Byte> = if parser.is_chunked() {
-        match read_chunked_body(stream, &mut accum, hdr.body_start, token, config, body_deadline).await {
+        match read_chunked_body(stream, accum, hdr.body_start, token, config, body_deadline).await {
             Result.Ok(b) => b,
             Result.Err(e) => {
                 match &e {
@@ -639,13 +639,6 @@ type HeaderFrame is {
     body_start: Int,
     body_len: Maybe<Int>,
 };
-
-// Red-team #316: `int_list_to_bytes` and `int_list_tail_to_bytes`
-// are deleted. They were the per-iteration full-buffer Int→Byte
-// reconverters that drove the O(N²) cost. accum is `List<Byte>`
-// from inception now, so no helper is needed; the chunked-body
-// path uses `byte_list_tail` for sub-slice extraction (one copy,
-// not a reconversion).
 
 fn split_path_query(raw: &[Byte]) -> (Text, Maybe<Text>) {
     let s = Text.from_utf8_lossy(raw);
@@ -794,7 +787,7 @@ fn mk_500_panic(_panic_info: &core.intrinsics.control.IntrinsicPanicInfo) -> Res
 /// total decoded size at `config.max_request_size`.
 async fn read_chunked_body<T: WeftTransport>(
     stream: &mut T,
-    accum: &mut List<Byte>,
+    mut accum: List<Byte>,
     body_start: Int,
     token: &CancellationToken,
     config: &ConnectionConfig,
@@ -802,54 +795,42 @@ async fn read_chunked_body<T: WeftTransport>(
 ) -> Result<List<Byte>, ConnError> {
     let mut decoder = ChunkedDecoder.new();
     let mut out: List<Byte> = List.new();
+    let mut chunk: List<Byte> = List.new();
     loop {
-        // Red-team #316: accum is already `List<Byte>` — feed a
-        // sub-slice tail directly without per-iteration conversion.
-        let tail_bytes = byte_list_tail(accum, body_start);
-        match decoder.feed(&tail_bytes) {
-            ChunkProgress.ChunkOutput { consumed, data_start, data_len } => {
-                // Append decoded payload.
-                let abs_start = body_start + data_start;
-                for i in 0..data_len {
-                    out.push(accum[abs_start + i]);
-                }
-                if out.len() > config.max_request_size {
-                    return Result.Err(ConnError.TooLarge);
-                }
-                // Decoder already advanced — no extra consumption logic.
-            }
-            ChunkProgress.ChunkEnd { .. } => {
-                return Result.Ok(out);
-            }
-            ChunkProgress.ChunkNeedMore => {
-                // Read more bytes and re-feed. Post-#316 the
-                // transport hands out `List<Byte>` directly.
-                let mut chunk: List<Byte> = List.with_capacity(4096);
-                let n = match read_until(stream, &mut chunk, token, deadline).await {
-                    Result.Ok(n) => n,
-                    Result.Err(WeftReadError.Cancelled(_)) => return Result.Err(ConnError.Cancelled),
-                    Result.Err(WeftReadError.Io(e)) => return Result.Err(ConnError.IoFailed(e)),
-                    Result.Err(WeftReadError.TimedOut) => return Result.Err(ConnError.ReadTimeout),
-                };
-                if n == 0 { return Result.Err(ConnError.ClientClosed); }
-                // Post-#316 follow-up: chunk is `List<Byte>` — append
-                // once per arrival, no per-byte mask + cast.
-                for i in 0..n { accum.push(chunk[i]); }
-            }
-            ChunkProgress.ChunkErr(e) => return Result.Err(ConnError.Parse(e)),
-        }
+        let complete = {
+            let bytes = accum.as_slice();
+            drain_chunked_input(&mut decoder, &bytes[body_start..], &mut out, config.max_request_size)?
+        };
+        if complete { return Result.Ok(out); }
+
+        chunk.clear();
+        chunk.reserve(4096);
+        let n = match read_until(stream, &mut chunk, token, deadline).await {
+            Result.Ok(n) => n,
+            Result.Err(WeftReadError.Cancelled(_)) => return Result.Err(ConnError.Cancelled),
+            Result.Err(WeftReadError.Io(e)) => return Result.Err(ConnError.IoFailed(e)),
+            Result.Err(WeftReadError.TimedOut) => return Result.Err(ConnError.ReadTimeout),
+        };
+        if n == 0 { return Result.Err(ConnError.ClientClosed); }
+        let bytes = chunk.as_slice();
+        accum.extend_from_slice(&bytes[..n]);
     }
 }
 
-/// Return a fresh `List<Byte>` containing `src[start..]`. Sub-slice
-/// helper used by chunked-body decoding. Could be replaced by a
-/// proper byte-slice view once weft adopts a zero-copy buffer
-/// abstraction; for now this is one bulk copy per ChunkNeedMore
-/// retry instead of the prior per-byte int→byte mask + cast.
-fn byte_list_tail(src: &List<Byte>, start: Int) -> List<Byte> {
-    let mut out = List.with_capacity(src.len() - start);
-    for i in start..src.len() {
-        out.push(src[i]);
+// The decoder stores offsets into this cumulative body view. Return true at
+// the terminal chunk and leave the output ready to resume on a partial frame.
+fn drain_chunked_input(
+    decoder: &mut ChunkedDecoder, bytes: &[Byte], out: &mut List<Byte>, limit: Int,
+) -> Result<Bool, ConnError> {
+    loop {
+        match decoder.feed(bytes) {
+            ChunkProgress.ChunkOutput { consumed: _, data_start, data_len } => {
+                if data_len > limit - out.len() { return Result.Err(ConnError.TooLarge); }
+                out.extend_from_slice(&bytes[data_start..data_start + data_len]);
+            }
+            ChunkProgress.ChunkEnd { .. } => return Result.Ok(true),
+            ChunkProgress.ChunkNeedMore => return Result.Ok(false),
+            ChunkProgress.ChunkErr(error) => return Result.Err(ConnError.Parse(error)),
+        }
     }
-    out
 }
