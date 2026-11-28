@@ -10166,7 +10166,7 @@ impl TypeChecker {
 
         match recover {
             RecoverBody::MatchArms { arms, .. } => {
-                let mut result_ty = expected.cloned();
+                let mut result_ty: Option<Type> = None;
                 for arm in arms {
                     let ty = self.check_recover_handler(
                         &arm.pattern,
@@ -10177,15 +10177,12 @@ impl TypeChecker {
                         residuals,
                         result_span,
                     )?;
-                    if expected.is_none() {
-                        if let Some(previous) = &result_ty {
-                            self.unifier.unify(previous, &ty, arm.span)?;
-                        } else {
-                            result_ty = Some(ty);
-                        }
-                    }
+                    result_ty = Some(match result_ty {
+                        Some(previous) => self.join_reaching_types(&previous, &ty, arm.span)?,
+                        None => ty,
+                    });
                 }
-                Ok(result_ty.unwrap_or_else(Type::unit))
+                Ok(result_ty.or_else(|| expected.cloned()).unwrap_or_else(Type::unit))
             }
             RecoverBody::Closure { param, body, .. } => {
                 self.check_recover_handler(&param.pattern, None, body, error_type, expected, residuals, result_span)

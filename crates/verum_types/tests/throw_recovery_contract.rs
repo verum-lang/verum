@@ -128,3 +128,32 @@ fn a_generic_error_payload_keeps_the_lexical_parameter_identity() {
     let found = errors("fn probe<T>(value:T)->T {try {throw value} recover |error| {error}}");
     assert!(found.is_empty(), "{found:?}");
 }
+
+#[test]
+fn only_returning_paths_constrain_an_inferred_generic_recovery() {
+    for expression in [
+        "try {value} recover |_| {return;}",
+        "try {throw true} recover |_| {value}",
+        "try {throw true} recover {true => return, false => value}",
+        "try {throw true} recover {true => value, false => return}",
+        "try {value} recover |_| {return;} finally {()}",
+    ] {
+        let found = errors(&format!(
+            "fn accept<T>(x:T) {{}} fn probe<T>(value:T) {{let result = {expression}; accept<T>(result);}}"
+        ));
+        assert!(found.is_empty(), "{expression}: {found:?}");
+    }
+}
+
+#[test]
+fn incompatible_returning_recovery_paths_still_fail() {
+    let found = errors(
+        "fn probe() {let value = try {73} recover {true => return, false => false};}"
+    );
+    assert!(!found.is_empty());
+    assert!(found.iter().all(|error| matches!(error,
+        Diagnostic::Mismatch { expected, actual } if matches!(
+            (expected.as_str(), actual.as_str()), ("Int", "Bool") | ("Bool", "Int")
+        )
+    )), "{found:?}");
+}

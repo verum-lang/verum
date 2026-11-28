@@ -851,8 +851,21 @@ impl TypeChecker {
             checker.check_expr(try_block, expected)
         })?;
         self.observe_control_result(span, try_block, &success.ty, List::new());
-        self.check_recover_body(recover, &error_type, Some(expected), &residuals, span)?;
-        Ok(InferResult::new(expected.clone()))
+        let recovery = self.check_recover_body(recover, &error_type, Some(expected), &residuals, span)?;
+        let result = if self.is_never_type(&success.ty) && self.is_never_type(&recovery) {
+            Type::Never
+        } else {
+            expected.clone()
+        };
+        Ok(InferResult::new(result))
+    }
+
+    /// A diverging alternative has no value to contribute at a control-flow join.
+    pub(super) fn join_reaching_types(&mut self, left: &Type, right: &Type, span: Span) -> Result<Type> {
+        if self.is_never_type(left) { return self.unifier.try_apply(right, span); }
+        if self.is_never_type(right) { return self.unifier.try_apply(left, span); }
+        self.unifier.unify(left, right, span)?;
+        self.unifier.try_apply(left, span)
     }
 
     fn check_reference_expr(
@@ -5006,13 +5019,9 @@ impl TypeChecker {
         self.observe_control_result(expr.span, try_block, &try_result.ty, List::new());
         let recover_ty = self.check_recover_body(recover, &error_type, None, &residuals, expr.span)?;
 
-        // Recovery body must have the same type as try block
-        self.unifier.unify(&try_result.ty, &recover_ty, span)?;
-
-        // Type check finally block (result is discarded)
-        self.synth_expr(finally_block)?;
-
-        Ok(InferResult::new(try_result.ty))
+        let result = self.join_reaching_types(&try_result.ty, &recover_ty, span)?;
+        let cleanup = self.synth_expr(finally_block)?;
+        Ok(InferResult::new(if self.is_never_type(&cleanup.ty) { Type::Never } else { result }))
     }
 
     fn infer_expr_use_context(&mut self, expr: &Expr, _span: Span) -> Result<InferResult> {
@@ -11113,10 +11122,8 @@ impl TypeChecker {
         self.observe_control_result(expr.span, try_block, &try_result.ty, List::new());
         let recover_ty = self.check_recover_body(recover, &error_type, None, &residuals, expr.span)?;
 
-        // Recovery body must have the same type as try block
-        self.unifier.unify(&try_result.ty, &recover_ty, expr.span)?;
-
-        Ok(InferResult::new(try_result.ty))
+        let result = self.join_reaching_types(&try_result.ty, &recover_ty, expr.span)?;
+        Ok(InferResult::new(result))
     }
 
     fn infer_expr_null_coalesce(&mut self, expr: &Expr) -> Result<InferResult> {
