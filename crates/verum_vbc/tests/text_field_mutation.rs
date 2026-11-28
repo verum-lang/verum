@@ -1,15 +1,14 @@
 //! Text replacement must reach the borrowed Value slot, not its temporary register.
 #![cfg(feature = "codegen")]
 
-use std::sync::Arc;
-use verum_ast::{
-    ItemKind,
-    decl::{ImplItemKind, ImplKind},
-    ty::TypeKind,
-};
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
+
+use std::sync::{Arc, OnceLock};
+use verum_ast::{FileId, Module};
 use verum_common::{List, Text};
-use verum_fast_parser::Parser;
-use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+use verum_fast_parser::FastParser;
+use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
 use verum_vbc::interpreter::Interpreter;
 
 const HELPERS: &str = r#"
@@ -168,62 +167,22 @@ fn check_with_declarations(declarations: &str, body: &str, expected: &str) {
     let source = format!(
         "module text_field_mutation; mount core.base.maybe.Maybe; {HELPERS}\n{declarations}\nfn probe() -> Text {{ {body} }}"
     );
-    let consumer = Parser::new(&source)
-        .parse_module()
+    let consumer = FastParser::new()
+        .parse_module_str(&source, FileId::new(10000))
         .expect("fixture grammar");
-    // Receiver ownership comes from the real declaration, not the method name.
-    // Register the unchanged canonical record and actual method signatures.
-    // Compile only consumer bodies: these controls exercise runtime intercepts,
-    // not the complete stdlib method-body dependency closure.
-    let mut ast = Parser::new(include_str!("../../../core/text/text.vr"))
-        .parse_module()
-        .expect("actual Text grammar");
-    let methods = [
-        "push",
-        "push_byte",
-        "push_str",
-        "truncate",
-        "clear",
-        "pop",
-        "reserve",
-        "capacity",
-    ];
-    ast.items.retain_mut(|item| match &mut item.kind {
-        ItemKind::Module(_) => true,
-        ItemKind::Type(declaration) => declaration.name.name.as_str() == "Text",
-        ItemKind::Impl(declaration) => {
-            if !matches!(&declaration.kind, ImplKind::Inherent(ty)
-                if matches!(&ty.kind, TypeKind::Text))
-            {
-                return false;
-            }
-            declaration.items.retain(|item| {
-                matches!(&item.kind, ImplItemKind::Function(function)
-                if methods.contains(&function.name.name.as_str()))
-            });
-            assert_eq!(
-                declaration.items.len(),
-                methods.len(),
-                "complete method selection"
-            );
-            true
-        }
-        _ => false,
+    static PROVIDERS: OnceLock<Vec<Module>> = OnceLock::new();
+    let providers = PROVIDERS.get_or_init(|| {
+        include_str!("fixtures/text_mutation.symbols").lines().enumerate().map(|(index, line)| {
+            let (path, symbols) = line.split_once(' ').unwrap_or((line, ""));
+            selected_stdlib::source_unit(path, symbols, index)
+        }).collect()
     });
-    assert_eq!(
-        ast.items.len(),
-        3,
-        "canonical module, record and inherent impl"
-    );
-    let mut maybe = Parser::new(include_str!("../../../core/base/maybe.vr"))
-        .parse_module().expect("actual Maybe grammar");
-    maybe.items.retain(|item| matches!(&item.kind, ItemKind::Module(_))
-        || matches!(&item.kind, ItemKind::Type(declaration) if declaration.name.name.as_str() == "Maybe"));
-    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("text_field_mutation"));
-    codegen.register_builtin_variants();
-    codegen
-        .collect_unit_declarations(&[&maybe, &ast, &consumer])
-        .expect("actual declaration registration");
+    let inputs: List<_> = providers.iter().chain(std::iter::once(&consumer)).collect();
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new(""));
+    codegen.initialize();
+    codegen.collect_unit_declarations(&inputs).expect("actual declarations");
+    codegen.resolve_pending_imports();
+    let methods = ["push", "push_byte", "push_str", "truncate", "clear", "pop", "reserve", "capacity"];
     let functions = codegen.export_functions();
     for name in methods {
         let info = functions
@@ -236,8 +195,8 @@ fn check_with_declarations(declarations: &str, body: &str, expected: &str) {
         );
     }
     codegen
-        .compile_module_items(&consumer)
-        .expect("strict consumer bodies");
+        .compile_unit_items(&inputs, ItemFailurePolicy::Strict)
+        .expect("production Text and consumer bodies");
     let module = codegen.finalize_module().expect("consumer module");
     assert!(
         module

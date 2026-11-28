@@ -1,0 +1,14 @@
+mod.vr
+base/mod.vr Maybe Result Text
+base/maybe.vr Maybe
+base/result.vr Result
+base/protocols.vr Clone int_to_string
+base/iterator.vr range Range Iterator Iterator#next IntoIterator IntoIterator#into_iter Iterator@Range<Int>.next
+base/memory.vr alloc try_alloc is_null
+base/primitives.vr Char.encode_utf8 Int.checked_add Int.MAX Int.unsigned_abs
+mem/allocator.vr AllocError AllocError.message cbgr_alloc
+intrinsics/arithmetic.vr checked_add
+intrinsics/memory.vr null_ptr ptr_offset ptr_is_null
+intrinsics/runtime/mem_raw.vr memcpy_addr memset_addr __load_byte __store_byte
+intrinsics/runtime/text.vr text_adopt_owned text_as_bytes text_byte_len text_capacity utf8_decode_char char_encode_utf8 int_to_text
+text/text.vr Text Text.new Text.len Text.capacity Text.as_bytes Text.as_ptr Text.with_capacity Text.try_with_capacity Text.push Text.push_byte Text.push_str Text.reserve Text.grow Text.slice Text.truncate Text.clear Text.pop Text.char_at Text.is_empty is_utf8_char_boundary utf8_scalar_start

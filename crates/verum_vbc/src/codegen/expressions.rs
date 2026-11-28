@@ -20305,68 +20305,8 @@ impl VbcCodegen {
                 // Record pattern: Point { x, y } or VariantName { field1, field2 }
                 let type_name = format!("{}", path);
 
-                // Check if this is a variant constructor (record variant pattern).
-                //
-                // **Scrutinee/impl-type-scoped FIRST** (bare record-variant
-                // collision fix). A bare record-variant pattern like
-                // `InvalidSlot { slot }` inside `implement Eq for SysTlsError`
-                // must resolve to `SysTlsError.InvalidSlot`. The pre-fix chain
-                // tried `lookup_function_in_scope("InvalidSlot")` FIRST, which
-                // returns whichever same-named variant won the first-wins
-                // registry race (`SysContextError.InvalidSlot`, …) with an
-                // unrelated tag (observed `IsVar tag=913` vs the real 3) — the
-                // arm then never matches and the whole `match` drops to its
-                // tail. A tuple-match `(self, other)` sets
-                // `match_scrutinee_type` to the TUPLE (no variant of this
-                // name), so we also consult the enclosing impl's `self` type.
-                // Each candidate commits only when the variant genuinely
-                // belongs to that type, so this is safe when the pattern names
-                // a different type's variant. The qualified `Type.Variant`
-                // entry imported from `global_function_registry`
-                // (find_variant_by_type_and_name) and the type-descriptor scan
-                // are both authoritative; the bare lookup is the fallback.
-                let is_simple_variant =
-                    !type_name.contains('.') && !type_name.contains("::");
-                let scoped_tag: Option<u32> = if is_simple_variant {
-                    let mut candidates: Vec<String> = Vec::new();
-                    if let Some(st) = self.ctx.match_scrutinee_type.clone() {
-                        candidates.push(st);
-                    }
-                    if let Some(slf) = self.ctx.variable_type_names.get("self").cloned() {
-                        candidates.push(slf);
-                    }
-                    let mut found: Option<u32> = None;
-                    for cand in candidates {
-                        let base = cand.split('<').next().unwrap_or(&cand);
-                        found = self
-                            .find_variant_in_type_descriptors(base, &type_name)
-                            .map(|(t, _, _)| t)
-                            .or_else(|| self.ctx.find_variant_by_type_and_name(base, &type_name));
-                        if found.is_some() {
-                            break;
-                        }
-                    }
-                    found
-                } else {
-                    None
-                };
-                let variant_tag = scoped_tag
-                    .or_else(|| {
-                        self.ctx
-                            .lookup_function_in_scope(&type_name)
-                            .and_then(|info| info.variant_tag)
-                    })
-                    .or_else(|| {
-                        // Simple name not found (likely in collision set).
-                        // Try qualified name via scrutinee type or arg count.
-                        if let Some(ref scrutinee_type) = self.ctx.match_scrutinee_type {
-                            self.ctx
-                                .find_variant_by_type_and_name(scrutinee_type, &type_name)
-                        } else {
-                            self.ctx
-                                .find_variant_by_suffix_and_args(&type_name, fields.len())
-                        }
-                    });
+                // Test and bind against the same scrutinee-owned constructor.
+                let variant_tag = self.pattern_variant_tag(&type_name);
 
                 if let Some(tag) = variant_tag {
                     // Record variant pattern: use IsVar with proper variant tag
@@ -22034,26 +21974,8 @@ impl VbcCodegen {
             }
 
             PatternKind::Record { path, fields, .. } => {
-                // Check if this is a record variant pattern
-                let type_name = format!("{}", path);
-                let is_variant = self
-                    .ctx
-                    .lookup_function_in_scope(&type_name)
-                    .and_then(|info| info.variant_tag)
-                    .is_some()
-                    || {
-                        // Also check collision-aware paths: qualified lookup via
-                        // scrutinee type, or suffix+arg search
-                        if let Some(ref scrutinee_type) = self.ctx.match_scrutinee_type {
-                            self.ctx
-                                .find_variant_by_type_and_name(scrutinee_type, &type_name)
-                                .is_some()
-                        } else {
-                            self.ctx
-                                .find_variant_by_suffix_and_args(&type_name, fields.len())
-                                .is_some()
-                        }
-                    };
+                let type_name = path.to_string();
+                let is_variant = self.pattern_variant_tag(&type_name).is_some();
 
                 // Look up payload types for type registration (mirrors VariantPatternData::Record)
                 let payload_types: Option<Vec<String>> = if is_variant {
