@@ -19668,6 +19668,14 @@ impl VbcCodegen {
         // `extract_expr_type_name` handles variables, field access, method
         // calls etc.
         let scrutinee_type = self.pattern_subject_type(scrutinee);
+        self.enter_pattern_subject(scrutinee_type, patterns)
+    }
+
+    pub(super) fn enter_pattern_subject<'p>(
+        &mut self,
+        scrutinee_type: Option<String>,
+        patterns: impl Iterator<Item = &'p verum_ast::Pattern>,
+    ) -> Option<String> {
 
         // TUPLE-TYPE-TRACK-1 oracle: VERUM_TRACE_SCRUT=1 prints every
         // scrutinee type resolution (the input to variant-payload
@@ -21214,6 +21222,21 @@ impl VbcCodegen {
         let declaration = self.ctx.registers.value_uses.active.get(&scrutinee)
             .and_then(|fact| fact.declaration_type.clone());
         self.compile_pattern_bind_mode(pattern, scrutinee, &PatternBindingMode::Value, declaration.as_ref())
+    }
+
+    /// The producer has already selected the value's declaration (for example,
+    /// a poll method's Ready payload). Bind that value in its own nominal scope.
+    pub(super) fn bind_produced_pattern(
+        &mut self,
+        pattern: &verum_ast::Pattern,
+        scrutinee: Reg,
+        declaration: &crate::types::TypeRef,
+    ) -> CodegenResult<()> {
+        let name = self.declaration_type_name(declaration, 0);
+        let previous = self.enter_pattern_subject(name, std::iter::once(pattern));
+        let bound = self.compile_pattern_bind_mode(pattern, scrutinee, &PatternBindingMode::Value, Some(declaration));
+        self.exit_scrutinee_type_for_bind(previous);
+        bound
     }
 
     fn emit_reference_attenuation(&mut self, destination: Reg, source: Reg, allowed: crate::value::Capabilities) {

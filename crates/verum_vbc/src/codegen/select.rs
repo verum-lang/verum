@@ -459,17 +459,6 @@ impl VbcCodegen {
                         }
                 )
             {
-                let previous = self.enter_scrutinee_type_for_bind(
-                    arms[index].future.as_ref().unwrap(),
-                    [pattern].into_iter(),
-                );
-                self.compile_pattern_test(pattern, operand.result, ready)?;
-                self.exit_scrutinee_type_for_bind(previous);
-                self.ctx
-                    .emit_forward_jump(&bodies[index], |offset| Instruction::JmpIf {
-                        cond: ready,
-                        offset,
-                    });
                 let output_type = operand
                     .poll
                     .as_ref()
@@ -479,6 +468,16 @@ impl VbcCodegen {
                             "refutable task selection requires an Output declaration",
                         )
                     })?;
+                let subject = self.declaration_type_name(&output_type, 0);
+                let previous = self.enter_pattern_subject(subject, std::iter::once(pattern));
+                let tested = self.compile_pattern_test(pattern, operand.result, ready);
+                self.exit_scrutinee_type_for_bind(previous);
+                tested?;
+                self.ctx
+                    .emit_forward_jump(&bodies[index], |offset| Instruction::JmpIf {
+                        cond: ready,
+                        offset,
+                    });
                 self.ctx.emit(Instruction::DropTyped {
                     src: operand.result,
                     type_ref: output_type,
@@ -559,11 +558,12 @@ impl VbcCodegen {
             self.cleanup_select_operands(&operands);
             self.ctx.enter_scope();
             if let Some(pattern) = &arm.pattern {
-                self.compile_pattern_bind_from_expr(
-                    pattern,
-                    operands[index].as_ref().unwrap().result,
-                    arm.future.as_ref().unwrap(),
-                )?;
+                let operand = operands[index].as_ref().unwrap();
+                if let Some(call) = &operand.poll {
+                    self.bind_produced_pattern(pattern, operand.result, &call.output_type)?;
+                } else {
+                    self.compile_pattern_bind_from_expr(pattern, operand.result, arm.future.as_ref().unwrap())?;
+                }
             }
             let start = self.ctx.instructions.len();
             let value = self.compile_expr_with_demand(&arm.body, demand)?;
