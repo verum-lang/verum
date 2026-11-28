@@ -1196,6 +1196,40 @@ fn associated_argument_provider() -> Module {
 }
 
 #[test]
+fn nested_operands_use_only_the_callers_own_associated_assignment() {
+    let declarations = r#"
+        module consumer;
+        type Family is protocol { type Item; fn read(&self) -> Self.Item; };
+        type Sensor is { number: Int };
+        implement Family for Sensor {
+            type Item = Int;
+            fn read(&self) -> Int { self.number }
+        }
+        type Parcel<T> is { value: T };
+        fn produce<S: Family>(source: S) -> Parcel<S.Item> { Parcel { value: source.read() } }
+        fn consume<T>(tag: T, parcel: Parcel<T>) -> T { parcel.value }
+    "#;
+    for (binders, accepted) in [
+        ("T, S: Family<Item = T>, Other: Family", true),
+        ("T, S: Family, Other: Family<Item = T>", false),
+        ("T, S: Family<Item = Bool>, Other: Family", false),
+    ] {
+        let source = parse(&format!(r#"
+            {declarations}
+            fn relay<{binders}>(tag: T, source: S, other: Other) -> T {{ consume(tag, produce(source)) }}
+            fn run() -> Int {{ relay(0, Sensor {{ number: 73 }}, Sensor {{ number: 5 }}) }}
+        "#));
+        let result = compile(&[&source]);
+        if accepted {
+            execute_source_and_wire(result.unwrap(), 73);
+        } else {
+            let error = result.err().expect("an unrelated assignment cannot justify this operand");
+            assert!(error.to_string().contains("conflicting source argument evidence for `parcel`"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn associated_premises_bind_residual_arguments_in_the_selected_declaration_scope() {
     let provider = associated_argument_provider();
     let consumer = parse(r#"

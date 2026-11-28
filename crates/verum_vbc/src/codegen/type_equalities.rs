@@ -218,6 +218,17 @@ pub(super) fn map_children(
 }
 
 impl VbcCodegen {
+    fn projection_owner(
+        &self, subject: &TypeRef, member: &str, bounds: List<super::protocol_results::BoundProtocol>,
+    ) -> Maybe<crate::types::ProtocolApplication> {
+        let (id, args) = match self.bound_member_owner(bounds, subject, member)? {
+            TypeRef::Concrete(id) => (id, Vec::new()),
+            TypeRef::Instantiated { base, args } => (base, args),
+            _ => return None,
+        };
+        Some(crate::types::ProtocolApplication { protocol: crate::types::ProtocolId(id.0), args })
+    }
+
     /// Resolve an unqualified projection in the binder's own list of bounds.
     /// After substitution the caller's nominal type may implement unrelated
     /// protocols that declare a member with the same name.
@@ -233,14 +244,8 @@ impl VbcCodegen {
             })?;
             if let TypeRef::AssociatedProjection { base, qualifier: owner @ None, assoc, args } = &mut ty
                 && args.is_empty() && let Some(requires) = bounds.get(base.as_ref()) {
-                let declaring = cg.bound_member_owner(requires.clone(), base, assoc)
-                    .ok_or_else(|| invalid("associated member has no unique owner in its declared bounds"))?;
-                let (id, args) = match declaring {
-                    TypeRef::Concrete(id) => (id, Vec::new()),
-                    TypeRef::Instantiated { base, args } => (base, args),
-                    _ => return Err(invalid("invalid associated member owner")),
-                };
-                *owner = Some(crate::types::ProtocolApplication { protocol: crate::types::ProtocolId(id.0), args });
+                *owner = Some(cg.projection_owner(base, assoc, requires.clone())
+                    .ok_or_else(|| invalid("associated member has no unique owner in its declared bounds"))?);
             }
             Ok(ty)
         }
@@ -442,15 +447,33 @@ impl VbcCodegen {
     /// Local equality predicates and retained callees can refer to the same
     /// member through different spellings. Only the lexical bounds can tie an
     /// unqualified predicate to that particular protocol application.
-    pub(super) fn qualify_body_equality_rules(&mut self) -> CodegenResult<()> {
-        let qualified: List<_> = self.current_type_equalities.rules.iter().filter_map(|(subject, target)| {
+    pub(super) fn bind_body_member_equalities(&mut self) -> CodegenResult<()> {
+        let mut equations: List<_> = self.current_type_equalities.rules.iter().filter_map(|(subject, target)| {
             let TypeRef::AssociatedProjection { qualifier: None, .. } = subject else { return None };
             let owner = self.qualify_bound_projections(subject, &self.current_protocol_bounds)?;
             (owner != *subject).then(|| (owner, target.clone()))
         }).collect();
-        if !qualified.is_empty() {
+        // A bound such as Source: Family<Tag, Item = T> supplies exactly
+        // the same body premise as a where equality on that application.
+        // The bare projection is licensed only by a unique lexical owner.
+        for (subject, bounds) in &self.current_protocol_bounds {
+            for bound in bounds {
+                for (member, target) in &bound.associated {
+                    let Some(owner) = self.projection_owner(subject, member, List::from_iter([bound.clone()]))
+                        else { continue };
+                    let projection = |qualifier| TypeRef::AssociatedProjection {
+                        base: Box::new(subject.clone()), qualifier, assoc: member.clone(), args: Vec::new(),
+                    };
+                    if self.projection_owner(subject, member, bounds.clone()).as_ref() == Some(&owner) {
+                        equations.push((projection(None), target.clone()));
+                    }
+                    equations.push((projection(Some(owner)), target.clone()));
+                }
+            }
+        }
+        if !equations.is_empty() {
             let mut equalities = std::mem::take(&mut self.current_type_equalities);
-            for (subject, target) in qualified {
+            for (subject, target) in equations {
                 equalities.add(self, subject, target)?;
             }
             self.current_type_equalities = equalities;
