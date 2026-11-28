@@ -33,10 +33,10 @@ fn a_discriminant_test_does_not_retain_its_unused_reference_payload() {
         type Store<T> is { public item:T };
         implement<T> Store<T> {
             fn inspect(&self)->Choice<&T> { Choice.Full(&self.item) }
-            fn replace(&mut self,value:T) { self.item=value; }
+            fn exchange(&mut self,other:&mut T) { @intrinsic("swap",&mut self.item,other) }
         }
-        fn change<T>(store:&mut Store<T>,value:T) {
-            if store.inspect() is Choice.Empty { store.replace(value); }
+        fn change<T>(store:&mut Store<T>,other:&mut T) {
+            if store.inspect() is Choice.Empty { store.exchange(other); }
         }
     "#,
     );
@@ -49,10 +49,10 @@ fn a_generic_self_result_does_not_establish_input_independence() {
         r#"
         type Duplicate is protocol { fn duplicate(&self)->Self; };
         type Store<T> is { public item:T };
-        implement<T> Store<T> { fn replace(&mut self,value:T) { self.item=value; } }
+        implement<T> Store<T> { fn replace(&mut self,value:T)->T { @intrinsic("replace",&mut self.item,value) } }
         type Holder<T> is { public store:Store<T> };
-        fn change<T:Duplicate>(holder:&mut Holder<T>,value:T) {
-            holder.store.replace(value.duplicate());
+        fn change<T:Duplicate>(holder:&mut Holder<T>,value:T)->T {
+            holder.store.replace(value.duplicate())
         }
     "#,
     );
@@ -135,9 +135,9 @@ fn a_selected_independent_result_does_not_borrow_its_receiver() {
             fn detached(&self)->Self { Packet{link:Choice.Empty} }
         }
         type Store<T> is { public item:T };
-        implement<T> Store<T> { fn replace(&mut self,value:T) { self.item=value; } }
-        fn change(store:&mut Store<Packet>,source:&Packet) {
-            store.replace(source.detached());
+        implement<T> Store<T> { fn replace(&mut self,value:T)->T { @intrinsic("replace",&mut self.item,value) } }
+        fn change(store:&mut Store<Packet>,source:&Packet)->Packet {
+            store.replace(source.detached())
         }
     "#,
     );
@@ -152,7 +152,7 @@ fn a_direct_field_transfer_retains_its_actual_input_loan() {
     let found = errors(
         r#"
         type Store<T> is { public item:T };
-        implement<T> Store<T> { fn replace(&mut self,value:T) { self.item=value; } }
+        implement<T> Store<T> { fn replace(&mut self,value:T)->T { @intrinsic("replace",&mut self.item,value) } }
         fn invalid(input:&Int)->Store<&Int> {
             let mut store=Store{item:input};
             { let local=3; store.replace(&local); }
