@@ -135,6 +135,27 @@ fn nested_operator_results_transfer_to_the_next_selected_call() {
 }
 
 #[test]
+fn the_selected_operator_supplies_the_type_of_a_copied_result() {
+    run(r#"
+        type Factor is { value: Int };
+        type Product is { total: Int };
+        type Pair is { left: Product, right: Product };
+        implement Mul<Factor> for Factor {
+            type Output = Product;
+            fn mul(self, rhs: Factor) -> Product {
+                Product { total: self.value * rhs.value }
+            }
+        }
+        fn probe() -> Int {
+            let value = Factor { value: 3 } * Factor { value: 4 };
+            let mut pair = Pair { left: value, right: value };
+            pair.left.total = 61;
+            pair.left.total + pair.right.total
+        }
+    "#);
+}
+
+#[test]
 fn a_borrowed_affine_operand_cannot_become_an_owned_operator_parameter() {
     let source = r#"
         type affine Ticket is { value: Int };

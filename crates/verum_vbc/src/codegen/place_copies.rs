@@ -242,6 +242,9 @@ impl VbcCodegen {
                 use verum_ast::expr::BinOpCategory;
                 let boolean = TypeRef::Concrete(crate::types::TypeId::BOOL);
                 if op.is_comparison() { return Some(boolean); }
+                if let Some(result) = self.ctx.declared_result_types.get(&expr.span) {
+                    return result.clone();
+                }
                 let left = nested(left, None)?;
                 let right = nested(right, None)?;
                 let primitive_left = self.expand_declared_alias(left.clone())?;

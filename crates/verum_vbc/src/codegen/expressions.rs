@@ -1464,7 +1464,7 @@ impl VbcCodegen {
             }
 
             // === Operators ===
-            ExprKind::Binary { op, left, right } => self.compile_binary(*op, left, right),
+            ExprKind::Binary { op, left, right } => self.compile_binary(*op, left, right, expr.span),
             ExprKind::Unary { op, expr: inner } => self.compile_unary(*op, inner),
 
             // === Function Calls ===
@@ -3098,8 +3098,9 @@ impl VbcCodegen {
         op: BinOp,
         left: &Expr,
         right: &Expr,
+        span: verum_ast::Span,
     ) -> CodegenResult<Option<Reg>> {
-        let result = self.compile_binary_inner(op, left, right, None)?;
+        let result = self.compile_binary_inner(op, left, right, None, Some(span))?;
         let Some(reg) = result else { return Ok(None); };
         if !Self::integer_result_can_widen(op) {
             return Ok(Some(reg));
@@ -3223,6 +3224,7 @@ impl VbcCodegen {
         left: &Expr,
         right: &Expr,
         expected_right_owner: Option<String>,
+        result_span: Option<verum_ast::Span>,
     ) -> CodegenResult<Option<Reg>> {
         // Handle short-circuit operators specially
         match op {
@@ -3480,28 +3482,18 @@ impl VbcCodegen {
                     if argument != right_reg { self.ctx.free_temp(argument); }
                     self.ctx.free_temp(left_reg);
                     self.ctx.free_temp(right_reg);
-                    // Track return type for chained operations — from the
-                    // CALLEE's declared return type, not the left operand's.
-                    //
-                    // This used to record `type_name`, hardcoding
-                    // `T op X -> T`. That is what an arithmetic operator
-                    // usually does and what `Sub<Instant> for Instant
-                    // { type Output = Duration; }` contradicts: the
-                    // difference between the two `Instant.sub` impls is
-                    // precisely their Output, so taking the left operand's
-                    // type discards the one fact that distinguishes them
-                    // (T0756).
-                    let callee_ret = self
-                        .ctx
-                        .lookup_function(&qualified)
-                        .and_then(|f| f.return_type.clone());
-                    let result_ty = match callee_ret {
-                        Some(tr) => self.type_ref_to_name(&tr),
-                        None => type_name.clone(),
-                    };
-                    self.ctx
-                        .variable_type_names
-                        .insert(format!("__r{}", dest.0), result_ty);
+                    // The emitted method determines both the result of a chain
+                    // and the declaration used when that value is copied.
+                    let result = left_declaration.as_ref().and_then(|receiver|
+                        self.source_call_result(&callable, Some(receiver), &[],
+                            std::slice::from_ref(right), None, 0));
+                    if let Some(ty) = &result {
+                        self.ctx.variable_type_names.insert(
+                            format!("__r{}", dest.0), self.type_ref_to_name(ty));
+                    }
+                    if let Some(span) = result_span {
+                        self.ctx.declared_result_types.insert(span, result);
+                    }
                     return Ok(Some(dest));
                 }
 
@@ -10028,7 +10020,7 @@ impl VbcCodegen {
                 let right_owner = Self::named_place_binding(&args[0])
                     .and_then(|binding| self.ctx.variable_type_names.get(binding))
                     .map(|owner| Self::strip_generic_args(owner).to_string());
-                let equal = self.compile_binary_inner(BinOp::Eq, &args[0], &args[1], right_owner)?
+                let equal = self.compile_binary_inner(BinOp::Eq, &args[0], &args[1], right_owner, None)?
                     .or_internal("assertion equality has no result")?;
                 let (condition, message) = if name == "assert_ne" {
                     let different = self.ctx.alloc_temp();
