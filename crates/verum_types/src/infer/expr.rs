@@ -6472,7 +6472,7 @@ impl TypeChecker {
             let elem_ty = checker.unifier.apply(&elem_ty);
             let bindings = checker.collect_pattern_bindings(pattern, &elem_ty)?;
             let (_, ref_bindings) = checker.match_pattern_use(pattern, &bindings);
-            let stored = checker.owned_iteration_item_origins(iter, &iter_result.ty, &elem_ty);
+            let stored = checker.sequence_iteration_origins(iter, &iter_result.ty, &elem_ty);
             let mut sources = stored.clone().unwrap_or_else(|| checker.aggregate_origins(iter, &iter_result.ty));
             if sources.is_empty() {
                 if let Some((source, _)) = checker.borrowed_record_place(iter) {

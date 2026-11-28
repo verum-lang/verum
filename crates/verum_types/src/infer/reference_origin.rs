@@ -18,12 +18,22 @@ fn unparen(mut expr: &Expr) -> &Expr {
     expr
 }
 
-fn field_root(expr: &Expr) -> (&Expr, List<&verum_ast::Ident>) {
+enum InlineField<'a> {
+    Named(&'a verum_ast::Ident),
+    Tuple(u32, verum_ast::Span),
+}
+
+fn field_root(expr: &Expr) -> (&Expr, List<InlineField<'_>>) {
     let mut fields = List::new();
     let mut root = unparen(expr);
-    while let ExprKind::Field { expr, field } = &root.kind {
+    loop {
+        let (base, field) = match &root.kind {
+            ExprKind::Field { expr, field } => (expr, InlineField::Named(field)),
+            ExprKind::TupleIndex { expr, index } => (expr, InlineField::Tuple(*index, root.span)),
+            _ => break,
+        };
         fields.push(field);
-        root = unparen(expr);
+        root = unparen(base);
     }
     (root, fields)
 }
@@ -1687,17 +1697,21 @@ impl TypeChecker {
         Some((backing.clone(), origins))
     }
 
-    /// Iterating an owned List or fixed array yields its stored elements.
-    /// The temporary loan that keeps iteration valid belongs to the loop.
-    pub(super) fn owned_iteration_item_origins(
+    /// Owning a sequence moves its stored values. Borrowing the same sequence
+    /// lends an element of its backing storage for the lifetime of the input.
+    pub(super) fn sequence_iteration_origins(
         &mut self, source: &Expr, iterable: &Type, item: &Type,
     ) -> Option<List<RecordReceiver>> {
         use verum_common::well_known_types::{WellKnownProtocol, WellKnownType};
         let iterable = self.unifier.apply(iterable);
-        let element = match &iterable {
+        let (sequence, borrowed) = match &iterable {
+            Type::Reference { inner, mutable } => (inner.as_ref(), Some(*mutable)),
+            _ => (&iterable, None),
+        };
+        let element = match sequence {
             Type::Array { element, .. } => element.as_ref(),
             _ => {
-                let (owner, [element]) = self.conversion_nominal_head(&iterable)? else { return None };
+                let (owner, [element]) = self.conversion_nominal_head(sequence)? else { return None };
                 if self.declared_runtime_storage_carrier(&owner) != Some(WellKnownType::List) {
                     return None;
                 }
@@ -1705,7 +1719,7 @@ impl TypeChecker {
                 // the same concrete Item can yield a loan of its own cursor.
                 let protocol = Self::text_to_path(&self.source_operator_name(WellKnownProtocol::IntoIterator)?);
                 let checker = self.protocol_checker.read();
-                let (implementation, _) = checker.find_impl_with_substitution(&iterable, &protocol)?;
+                let (implementation, _) = checker.find_impl_with_substitution(sequence, &protocol)?;
                 let (module, _, _) = checker.method_source_for_implementation(implementation, &"into_iter".into())?;
                 let (_, [Type::Var(parameter)]) = self.conversion_nominal_head(&implementation.for_type)? else { return None };
                 if owner.rsplit_once('.')?.0 != module.as_str()
@@ -1717,6 +1731,19 @@ impl TypeChecker {
                 element
             }
         };
+        if let Some(mutable) = borrowed {
+            let Type::Reference { inner, mutable: item_mutable } = item else { return None };
+            if *item_mutable != mutable || !self.types_equivalent(element, inner) || self.carries_stored_loan(element) {
+                return None;
+            }
+            // A pattern may also expose a reference already stored inside an
+            // element. Its referent needs separate payload evidence.
+            let origin = match &unparen(source).kind {
+                ExprKind::Unary { op: UnOp::Ref | UnOp::RefMut, expr } => self.call_input_place(expr)?.0,
+                _ => self.reference_result_origin(source)?,
+            };
+            return Some(List::from_single(origin));
+        }
         if !self.types_equivalent(element, item) || !self.complete_slot_value_origins(source) {
             return None;
         }
@@ -2293,7 +2320,7 @@ impl TypeChecker {
     }
 
     pub(super) fn indexed_container_origins(&mut self, expr: &Expr) -> Option<List<RecordReceiver>> {
-        let (indexed, _) = field_root(expr);
+        let (indexed, fields) = field_root(expr);
         let ExprKind::Index { expr: owner, index } = &indexed.kind else { return None };
         if matches!(unparen(index).kind, ExprKind::Range { .. }) { return None; }
         let place = self.call_input_place(owner);
@@ -2301,9 +2328,9 @@ impl TypeChecker {
             .or_else(|| self.type_registry.lookup_expr(owner.span).cloned())?;
         let head = self.place_reference_head(&ty, owner.span).ok()?;
         let storage = head.reference_parts().map_or(&head, |(inner, _, _)| inner);
-        if storage.sequence_domain().is_none() && self.declared_list_element(storage).is_none() {
-            return None;
-        }
+        let element = storage.sequence_domain().map(|(element, _)| element.clone())
+            .or_else(|| self.declared_list_element(storage))?;
+        self.project_inline_fields(element, fields, &mut [])?;
         if let Some((place, _)) = place { return Some(List::from_single(place)); }
         if head.reference_parts().is_some() {
             let origins = self.aggregate_origins(owner, &ty);
@@ -2406,15 +2433,26 @@ impl TypeChecker {
     fn project_inline_fields(
         &self,
         mut ty: Type,
-        fields: List<&verum_ast::Ident>,
+        fields: List<InlineField<'_>>,
         origins: &mut [RecordReceiver],
     ) -> Option<Type> {
         for field in fields.into_iter().rev() {
-            ty = self.lookup_field_type(&self.record_conversion_head(&ty), &field.name)?;
-            if self.reference_mode(&ty, field.span).ok()?.is_some() {
+            let head = self.record_conversion_head(&ty);
+            let (name, span) = match field {
+                InlineField::Named(field) => {
+                    ty = self.lookup_field_type(&head, &field.name)?;
+                    (field.name.clone(), field.span)
+                }
+                InlineField::Tuple(index, span) => {
+                    let Type::Tuple(slots) = head else { return None };
+                    ty = slots.get(index as usize)?.clone();
+                    (verum_common::Text::from(index.to_string()), span)
+                }
+            };
+            if self.reference_mode(&ty, span).ok()?.is_some() {
                 return None;
             }
-            for origin in &mut *origins { origin.fields.push(field.name.clone()); }
+            for origin in &mut *origins { origin.fields.push(name.clone()); }
         }
         Some(ty)
     }
