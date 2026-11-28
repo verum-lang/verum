@@ -876,6 +876,14 @@ pub(crate) enum ArrayExtent {
     Parameter(TypeParamId),
 }
 
+/// Method dispatch can select a body only after the caller's free type slots
+/// in the receiver, protocol application and method arguments have been bound.
+pub fn unresolved_method_witness<'a>(
+    receiver: Option<&'a TypeRef>, protocol: Option<&'a TypeRef>, arguments: &'a [TypeRef],
+) -> Option<&'a TypeRef> {
+    receiver.into_iter().chain(protocol).chain(arguments).find(|ty| ty.is_generic())
+}
+
 impl TypeRef {
     /// These source types have method catalogues independent of their storage ID.
     pub(crate) fn structural_receiver_kind(&self) -> Option<TypeKind> {
@@ -1067,6 +1075,11 @@ impl TypeRef {
     /// Whether this type contains free generic parameters or receiver projections.
     /// Local rank-2 and existential binders do not require a caller witness.
     pub fn is_generic(&self) -> bool {
+        match self {
+            Self::Concrete(_) | Self::ConstValue(_) | Self::ConstSequence(_) => return false,
+            Self::Generic(_) | Self::RecordFieldProjection { .. } => return true,
+            _ => {}
+        }
         let mut pending = List::from_iter([(self, 0u32)]);
         while let Some((ty, binders)) = pending.pop() {
             match ty {

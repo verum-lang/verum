@@ -14939,10 +14939,11 @@ fn lower_call_method<'ctx>(
     // 3. Search functions by name suffix ".{method_name}"
 
     let mut method_id = method_id;
-    if receiver_declaration.as_ref().is_some_and(|(receiver, application)| receiver.is_generic()
-        || application.as_ref().is_some_and(TypeRef::is_generic))
-        || call_witness.as_ref().is_some_and(|arguments| arguments.iter().any(TypeRef::is_generic))
-    {
+    let (receiver_type, protocol) = receiver_declaration.as_ref()
+        .map_or((None, None), |(receiver, application)| (Some(receiver), application.as_ref()));
+    if verum_vbc::types::unresolved_method_witness(
+        receiver_type, protocol, call_witness.as_deref().unwrap_or_default(),
+    ).is_some() {
         return refuse_unresolved_witness(ctx, dst);
     }
     let object_dispatch =

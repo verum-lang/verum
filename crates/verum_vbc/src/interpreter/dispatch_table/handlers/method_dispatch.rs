@@ -681,6 +681,15 @@ fn execute_method_call(
     // unrelated later calls by construction.
     let mut call_witness_sidecar: Option<Box<[crate::types::TypeRef]>> =
         state.pending_call_witness.take();
+    if let Some(unresolved) = crate::types::unresolved_method_witness(
+        declared_receiver.as_ref(), declared_protocol.as_ref(),
+        call_witness_sidecar.as_deref().unwrap_or_default(),
+    ) {
+        return Err(InterpreterError::InvalidBytecode {
+            pc: instruction_pc as usize,
+            message: format!("method dispatch requires a concrete type witness for {unresolved:?}"),
+        });
+    }
     let (declared_receiver, declared_protocol) =
         if let Some(crate::types::TypeRef::Dynamic(object)) = &declared_receiver {
             let invalid = |message| InterpreterError::InvalidBytecode { pc: instruction_pc as usize, message };
