@@ -174,7 +174,7 @@ fn task_driver_preserves_the_pending_future_and_its_concrete_output() {
     );
     let mut executor = declarations(
         include_str!("../../../core/async/executor.vr"),
-        &["TaskState", "block_on"],
+        &["TaskState", "poll_into_result", "block_on"],
         &["TaskState"],
     );
     executor.items.extend(Parser::new("mount core.base.memory.replace; mount core.intrinsics.runtime.time.{monotonic_nanos, sleep_ns};")

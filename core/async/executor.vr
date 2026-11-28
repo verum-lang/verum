@@ -337,62 +337,76 @@ type JoinedTask<F: Future> is {
     task: Shared<Task<F.Output>>,
 };
 
-implement<F: Future> JoinedTask<F> {
-    fn release_future(&mut self) -> Bool {
-        let release: fn() -> () = || {
-            let empty: Maybe<F> = Maybe.None;
-            drop<Maybe<F>>(replace(&mut self.future, empty));
-        };
-        catch_unwind(release).is_ok()
+fn release_joined_future<F>(slot: &mut Maybe<F>) -> Bool {
+    try {
+        let empty: Maybe<F> = Maybe.None;
+        drop<Maybe<F>>(replace(slot, empty));
+        true
+    } recover |_| { false }
+}
+
+fn poll_joined_future<F: Future>(slot: &mut Maybe<F>, cx: &mut Context) -> Result<Poll<F.Output>, JoinError> {
+    try {
+        Result.Ok(match slot {
+            Maybe.Some(future) => future.poll(cx),
+            Maybe.None => panic("joined task polled after completion"),
+        })
+    } recover |_| { Result.Err(JoinError.Panicked) }
+}
+
+fn abandon_joined<F: Future>(slot: &mut Maybe<F>, task: &Shared<Task<F.Output>>) {
+    if slot.is_some() {
+        let released = release_joined_future<F>(slot);
+        task.get().fail(if released { JoinError.Cancelled } else { JoinError.Panicked });
+    }
+}
+
+fn drive_joined<F: Future>(slot: &mut Maybe<F>, task: &Shared<Task<F.Output>>, cx: &mut Context) -> Poll<()> {
+    if task.get().cancellation_requested() {
+        abandon_joined<F>(slot, task);
+        return Poll.Ready(());
     }
 
+    let polled = poll_joined_future<F>(slot, cx);
+    match polled {
+        Result.Ok(Poll.Pending) => {
+            if task.get().cancellation_requested() {
+                abandon_joined<F>(slot, task);
+                return Poll.Ready(());
+            }
+            Poll.Pending
+        },
+        Result.Err(_) => {
+            let _ = release_joined_future<F>(slot);
+            task.get().fail(JoinError.Panicked);
+            Poll.Ready(())
+        },
+        Result.Ok(Poll.Ready(value)) => {
+            if !release_joined_future<F>(slot) {
+                let _ = try { drop<F.Output>(value); } recover |_| {};
+                task.get().fail(JoinError.Panicked);
+            } else if let Result.Err(rejected) = task.get().try_complete(value) {
+                let released = try { drop<F.Output>(rejected); true } recover |_| { false };
+                task.get().fail(if released { JoinError.Cancelled } else { JoinError.Panicked });
+            }
+            Poll.Ready(())
+        },
+    }
+}
+
+implement<F: Future> JoinedTask<F> {
     fn abandon(&mut self) {
-        if self.future.is_some() {
-            let released = self.release_future();
-            self.task.get().fail(if released { JoinError.Cancelled } else { JoinError.Panicked });
-        }
+        abandon_joined<F>(&mut self.future, &self.task);
     }
 
     fn poll(&mut self, cx: &mut Context) -> Poll<()> {
-        if self.task.get().cancellation_requested() {
-            self.abandon();
-            return Poll.Ready(());
-        }
-
-        let polled = catch_unwind(|| match &mut self.future {
-            Maybe.Some(future) => future.poll(cx),
-            Maybe.None => panic("joined task polled after completion"),
-        });
-        match polled {
-            Result.Ok(Poll.Pending) => {
-                if self.task.get().cancellation_requested() {
-                    self.abandon();
-                    return Poll.Ready(());
-                }
-                Poll.Pending
-            },
-            Result.Err(_) => {
-                let _ = self.release_future();
-                self.task.get().fail(JoinError.Panicked);
-                Poll.Ready(())
-            },
-            Result.Ok(Poll.Ready(value)) => {
-                if !self.release_future() {
-                    let _ = catch_unwind(|| drop<F.Output>(value));
-                    self.task.get().fail(JoinError.Panicked);
-                } else if let Result.Err(rejected) = self.task.get().try_complete(value) {
-                    let released = catch_unwind(|| drop<F.Output>(rejected));
-                    self.task.get().fail(if released.is_ok() { JoinError.Cancelled } else { JoinError.Panicked });
-                }
-                Poll.Ready(())
-            },
-        }
+        drive_joined<F>(&mut self.future, &self.task, cx)
     }
 }
 
 // Each poll callback has exclusive access to the allocation produced by
 // Heap<T>.into_raw for its own instantiated state type.
-unsafe fn borrow_task_state<T>(data: &unsafe Byte) -> &mut T {
+unsafe fn borrow_task_state<T>(data: &unsafe mut Byte) -> &mut T {
     let pointer = data as &unsafe mut T;
     unsafe { @intrinsic("heap_slot_mut", pointer) }
 }
@@ -400,23 +414,27 @@ unsafe fn borrow_task_state<T>(data: &unsafe Byte) -> &mut T {
 /// A completed driver retains the exact output of its last poll.
 type TaskState<F: Future> is { future: F, result: Maybe<F.Output> };
 
+fn poll_into_result<F: Future>(future: &mut F, result: &mut Maybe<F.Output>, cx: &mut Context) -> Poll<()> {
+    if result.is_some() { return Poll.Ready(()); }
+    match future.poll(cx) {
+        Poll.Pending => Poll.Pending,
+        Poll.Ready(value) => {
+            let ready: Maybe<F.Output> = Maybe.Some(value);
+            match replace(result, ready) {
+                Maybe.None => Poll.Ready(()),
+                Maybe.Some(_) => panic("task driver completed twice"),
+            }
+        },
+    }
+}
+
 implement<F: Future> TaskState<F> {
     fn new(future: F) -> TaskState<F> {
         TaskState { future, result: Maybe.None }
     }
 
     fn poll(&mut self, cx: &mut Context) -> Poll<()> {
-        if self.result is Maybe.Some(_) { return Poll.Ready(()); }
-        match self.future.poll(cx) {
-            Poll.Pending => Poll.Pending,
-            Poll.Ready(value) => {
-                let ready: Maybe<F.Output> = Maybe.Some(value);
-                match replace(&mut self.result, ready) {
-                    Maybe.None => Poll.Ready(()),
-                    Maybe.Some(_) => panic("task driver completed twice"),
-                }
-            },
-        }
+        poll_into_result<F>(&mut self.future, &mut self.result, cx)
     }
 
     fn into_result(self) -> F.Output {
@@ -1180,7 +1198,7 @@ implement TaskQueues {
 /// Internal task entry for executor scheduling.
 ///
 /// **Phase 3 (#279) SAFETY contract for `future_ptr`**:
-/// `future_ptr: &unsafe Byte` is a type-erased pointer to a
+/// `future_ptr: &unsafe mut Byte` is a type-erased pointer to a
 /// heap-allocated `TaskState<F>`. The pointer is moved between
 /// threads when `AsyncRuntime.spawn` enqueues to a worker's
 /// local deque OR when work-stealing transfers the task
@@ -1199,11 +1217,11 @@ implement TaskQueues {
 public type TaskEntry is {
     id: TaskId,
     /// Boxed future (type-erased). See struct-level SAFETY contract.
-    future_ptr: &unsafe Byte,
+    future_ptr: &unsafe mut Byte,
     /// Poll function pointer
-    poll_fn: fn(&unsafe Byte, &mut Context) -> Poll<()>,
+    poll_fn: fn(&unsafe mut Byte, &mut Context) -> Poll<()>,
     /// Drop function pointer
-    drop_fn: fn(&unsafe Byte),
+    drop_fn: fn(&unsafe mut Byte),
     /// Waker for this task
     waker: Waker,
     /// Is task completed
@@ -1732,14 +1750,14 @@ implement AsyncRuntime {
         let waker = scheduler.clone();
         let task: Shared<Task<F.Output>> = Shared.new(Task.new(id, scheduler));
         let state = Heap.new(JoinedTask { future: Maybe.Some(future), task: task.clone() });
-        let state_ptr = state.into_raw() as &unsafe Byte;
+        let state_ptr = state.into_raw() as &unsafe mut Byte;
         // The two callbacks consume the same instantiated state type. Only
         // the owning scheduler entry can poll or destroy this allocation.
-        let poll_fn: fn(&unsafe Byte, &mut Context) -> Poll<()> = |ptr, cx| {
+        let poll_fn: fn(&unsafe mut Byte, &mut Context) -> Poll<()> = |ptr, cx| {
             let state = unsafe { borrow_task_state<JoinedTask<F>>(ptr) };
             state.poll(cx)
         };
-        let drop_fn = |ptr: &unsafe Byte| {
+        let drop_fn = |ptr: &unsafe mut Byte| {
             let mut state = unsafe { Heap.from_raw(ptr as &unsafe mut JoinedTask<F>) };
             state.as_mut().abandon();
         };
@@ -2312,16 +2330,16 @@ implement LocalExecutor {
     public fn spawn_local<F: Future>(&mut self, future: F) {
         let id = TaskId.new();
         let state = Heap.new(TaskState.new(future));
-        let state_ptr = state.into_raw() as &unsafe Byte;
+        let state_ptr = state.into_raw() as &unsafe mut Byte;
 
         // Define poll function (type-erased)
-        let poll_fn: fn(&unsafe Byte, &mut Context) -> Poll<()> = |state_ptr: &unsafe Byte, cx: &mut Context| -> Poll<()> {
+        let poll_fn: fn(&unsafe mut Byte, &mut Context) -> Poll<()> = |state_ptr: &unsafe mut Byte, cx: &mut Context| -> Poll<()> {
             let state = unsafe { borrow_task_state<TaskState<F>>(state_ptr) };
             state.poll(cx)
         };
 
         // Define drop function
-        let drop_fn = |state_ptr: &unsafe Byte| {
+        let drop_fn = |state_ptr: &unsafe mut Byte| {
             drop(unsafe { Heap.from_raw(state_ptr as &unsafe mut TaskState<F>) });
         };
 

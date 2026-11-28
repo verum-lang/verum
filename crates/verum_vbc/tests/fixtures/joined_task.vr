@@ -58,7 +58,7 @@ fn probe_scheduler_join() -> Int {
     if !handle.poll(&mut cx).is_pending() { return -2; }
     if runtime.process_ready_tasks() != 0 || runtime.total_polls() != 1 { return -3; }
     if handle.is_finished() || drop_count(0) != before { return -4; }
-    if runtime.process_ready_tasks() != 1 || runtime.total_polls() != 2 || runtime.task_count() != 0 { return -5; }
+    if runtime.run_until_idle() != 1 || runtime.total_polls() != 2 || runtime.task_count() != 0 { return -5; }
     if drop_count(0) != before + 1 || !handle.is_finished() { return -6; }
     match handle.poll(&mut cx) { Poll.Ready(Result.Ok(73)) => 1, _ => -7 }
 }
@@ -70,7 +70,12 @@ implement Drop for SuspendedChild {
 }
 implement Future for SuspendedChild {
     type Output = Int;
-    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> { Poll.Pending }
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        match current_runtime() {
+            Maybe.Some(runtime) if runtime.task_count() == 1 => Poll.Pending,
+            _ => panic("poll has no active scheduler"),
+        }
+    }
 }
 fn probe_scheduler_cancellation() -> Int {
     let before = drop_count(0);
@@ -78,12 +83,12 @@ fn probe_scheduler_cancellation() -> Int {
     let mut handle = runtime.spawn(SuspendedChild {});
     let waker = noop_waker();
     let mut cx = Context.from_waker(&waker);
-    if runtime.process_ready_tasks() != 0 || runtime.total_polls() != 1 { return -11; }
-    if runtime.process_ready_tasks() != 0 || runtime.total_polls() != 1 || runtime.task_count() != 1 { return -12; }
+    if runtime.run_until_idle() != 0 || runtime.total_polls() != 1 { return -11; }
+    if runtime.run_until_idle() != 0 || runtime.total_polls() != 1 || runtime.task_count() != 1 { return -12; }
     handle.cancel();
     handle.cancel();
     if handle.is_finished() || !handle.poll(&mut cx).is_pending() || drop_count(0) != before { return -13; }
-    if runtime.process_ready_tasks() != 1 || runtime.total_polls() != 2 { return -14; }
-    if runtime.task_count() != 0 || drop_count(0) != before + 1 { return -15; }
+    if runtime.run_until_idle() != 1 || runtime.total_polls() != 2 { return -14; }
+    if runtime.task_count() != 0 || drop_count(0) != before + 1 || current_runtime().is_some() { return -15; }
     match handle.poll(&mut cx) { Poll.Ready(Result.Err(JoinError.Cancelled)) => 1, _ => -16 }
 }

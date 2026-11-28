@@ -157,39 +157,43 @@ public type Task<T> is {
     scheduler: Waker,
 };
 
+fn lock_completion<T>(cell: &Mutex<TaskCompletion<T>>) -> MutexGuard<TaskCompletion<T>> {
+    cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn request_task_cancel<T>(cell: &Mutex<TaskCompletion<T>>) -> Bool {
+    let mut state: MutexGuard<TaskCompletion<T>> = lock_completion(cell);
+    state.outcome.request_cancel()
+}
+
 implement<T> Task<T> {
     public(in super) fn new(id: TaskId, scheduler: Waker) -> Task<T> {
         let completion: TaskCompletion<T> = TaskCompletion { outcome: TaskOutcome.Pending, waiter: Maybe.None };
         Task { id, scheduler, completion: Mutex.new(completion) }
     }
 
-    fn completion_guard(&self) -> MutexGuard<TaskCompletion<T>> {
-        self.completion.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     public fn id(&self) -> TaskId { self.id }
 
     public fn is_finished(&self) -> Bool {
-        let state = self.completion_guard();
+        let state = lock_completion(&self.completion);
         state.outcome.is_finished()
     }
 
     public fn is_cancelled(&self) -> Bool {
-        let state = self.completion_guard();
+        let state = lock_completion(&self.completion);
         state.outcome.was_cancelled()
     }
 
     public fn cancel(&self) -> Bool {
-        {
-            let mut state: MutexGuard<TaskCompletion<T>> = self.completion_guard();
-            if !state.outcome.request_cancel() { return false; }
+        if request_task_cancel(&self.completion) {
+            self.scheduler.wake_by_ref();
+            return true;
         }
-        self.scheduler.wake_by_ref();
-        true
+        false
     }
 
     public(in super) fn cancellation_requested(&self) -> Bool {
-        let state = self.completion_guard();
+        let state = lock_completion(&self.completion);
         state.outcome is TaskOutcome.CancelRequested
     }
 
@@ -197,7 +201,7 @@ implement<T> Task<T> {
     // Only its producer can subsequently acknowledge cancellation.
     public(in super) fn try_complete(&self, value: T) -> Result<(), T> {
         let waiter: Maybe<Waker> = {
-            let mut state: MutexGuard<TaskCompletion<T>> = self.completion_guard();
+            let mut state: MutexGuard<TaskCompletion<T>> = lock_completion(&self.completion);
             let published: Result<(), T> = state.outcome.publish(value);
             if published is Result.Err(_) { return published; }
             state.waiter.take()
@@ -208,7 +212,7 @@ implement<T> Task<T> {
 
     public(in super) fn fail(&self, error: JoinError) {
         let waiter: Maybe<Waker> = {
-            let mut state: MutexGuard<TaskCompletion<T>> = self.completion_guard();
+            let mut state: MutexGuard<TaskCompletion<T>> = lock_completion(&self.completion);
             state.outcome.fail(error);
             state.waiter.take()
         };
@@ -218,7 +222,7 @@ implement<T> Task<T> {
     fn poll_result(&self, cx: &mut Context) -> Poll<Result<T, JoinError>> {
         let new_waiter = cx.waker().clone();
         let previous = {
-            let mut state: MutexGuard<TaskCompletion<T>> = self.completion_guard();
+            let mut state: MutexGuard<TaskCompletion<T>> = lock_completion(&self.completion);
             if state.outcome.is_finished() {
                 return state.outcome.take_result();
             }
