@@ -59,6 +59,7 @@ pub fn source_unit(path: &str, symbols: &str, index: usize) -> Module {
                 ImplKind::Inherent(ty) => format_type(ty).replace(" ", "").to_string(),
                 ImplKind::Protocol { protocol, for_type, .. } => format!("{protocol}@{}", format_type(for_type).replace(" ", "")),
             };
+            if decl.items.is_empty() { return selected(&owner); }
             let keep_method = |f: &verum_ast::FunctionDecl| selected(&format!("{owner}.{}", f.name));
             let keep_impl = decl.items.iter().any(|item| matches!(&item.kind, ImplItemKind::Function(f) if keep_method(f)));
             if keep_impl {

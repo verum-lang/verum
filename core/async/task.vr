@@ -23,9 +23,7 @@ mount super.poll.*;
 mount super.waker.*;
 mount super.future.*;
 // `spawn_blocking` routes through the dedicated blocking thread
-// pool (`core.runtime.pool.ThreadPool`) rather than the async
-// executor's worker pool — see the BlockingState/BlockingFuture
-// section below for the architectural rationale.
+// pool. Its observer parks on the task completion cell.
 mount core.runtime.pool.{ThreadPool};
 mount core.base.memory.{Heap, Shared, replace, swap};
 mount core.collections.list.List;
@@ -33,7 +31,6 @@ mount super.executor.{AsyncRuntime, current_runtime};
 // Mounted rather than inherited: §4ter — the prelude carries only what
 // the LANGUAGE requires, and this is library API.
 mount core.sync.{Mutex, MutexGuard, AtomicInt, MemoryOrdering, Send};
-mount core.sync.atomic.AtomicBool;
 mount core.sync.mutex.PoisonError;
 
 // =============================================================================
@@ -219,17 +216,26 @@ implement<T> Task<T> {
         if let Maybe.Some(waker) = &waiter { waker.wake_by_ref(); }
     }
 
-    fn poll_result(&self, cx: &mut Context) -> Poll<Result<T, JoinError>> {
-        let new_waiter = cx.waker().clone();
+    // Registration and the terminal-state check share a lock. Retire both
+    // unused and displaced wakers only after releasing it.
+    fn poll_finished(&self, cx: &mut Context) -> Bool {
+        let waiter = cx.waker().clone();
         let previous = {
             let mut state: MutexGuard<TaskCompletion<T>> = lock_completion(&self.completion);
-            if state.outcome.is_finished() {
-                return state.outcome.take_result();
-            }
-            state.waiter.replace(new_waiter)
+            if state.outcome.is_finished() { return true; }
+            state.waiter.replace(waiter)
         };
         drop(previous);
-        Poll.Pending
+        false
+    }
+
+    fn take_result(&self) -> Poll<Result<T, JoinError>> {
+        let mut state = lock_completion(&self.completion);
+        state.outcome.take_result()
+    }
+
+    fn poll_result(&self, cx: &mut Context) -> Poll<Result<T, JoinError>> {
+        if self.poll_finished(cx) { self.take_result() } else { Poll.Pending }
     }
 }
 
@@ -335,154 +341,50 @@ fn active_runtime() -> &AsyncRuntime {
 }
 
 // =============================================================================
-// Blocking Task Coordination — closes #242 architectural stub
+// Blocking Task Coordination
 // =============================================================================
-//
 
-// `spawn_blocking` runs CPU-intensive or blocking I/O work on a
-// **dedicated** thread pool (`core.runtime.pool.ThreadPool`),
-// distinct from the async executor's worker pool. Pre-fix the
-// implementation was `spawn(lazy(f))` — the work ran on the async
-// pool and consumed a worker thread for its full duration,
-// starving other futures. Now the work runs on the dedicated
-// blocking pool and the async future polls a completion flag,
-// freeing async workers between polls.
-//
+// The pool publishes to the same completion cell a normal join observes. The
+// scheduled future registers its waker there and can remain parked between polls.
+public type BlockingFuture<T> is { task: Shared<Task<T>> };
 
-// **Coordination state**: `BlockingState<T>` carries the
-// completion flag (`AtomicBool`) and the result slot
-// (`Mutex<Maybe<T>>`). The pool task writes the result and sets
-// `done` with Release ordering; the Future reads `done` with
-// Acquire ordering, then takes the result under the mutex. This
-// is the canonical write-once / read-once cross-thread handoff.
-//
+implement<T: Send> Send for BlockingFuture<T> {}
 
-// **Closure marshalling**: the closure `f` and the state slot
-// are heap-boxed together and the pointer is passed as the pool
-// task's `arg`. The pool's `func: fn(Int) -> Int` recovers the
-// box via `Heap.from_raw` (taking ownership), runs the closure,
-// writes the result, and is dropped — the same type-erasure
-// pattern that `AsyncRuntime.spawn` uses for its `poll_fn`
-// (executor.vr:465 + :468).
-
-// Cross-thread coordination state for blocking work.
-public type BlockingState<T> is {
-    // Completion flag — set by pool task with Release ordering
-    // when the result has been written; read by the polling
-    // future with Acquire ordering.
-    done: AtomicBool,
-    // Result slot — populated by the pool task before setting
-    // `done`. The Future takes the result on first Poll.Ready.
-    result: Mutex<Maybe<T>>,
-};
-
-// Future that polls a `BlockingState` for completion.
-//
-
-// Returned by `spawn_blocking`. On `poll`:
-//  * If `done` is set, take the result under the mutex and
-//  return `Poll.Ready(value)`.
-//  * Otherwise, schedule a re-poll via `cx.waker().wake_by_ref()`
-//  and return `Poll.Pending`. This keeps the async worker
-//  free for other futures between polls — the wake_by_ref
-//  enqueues this task back onto the executor's ready queue
-//  so the next executor tick will re-poll.
-public type BlockingFuture<T> is {
-    state: Shared<BlockingState<T>>,
-};
-
-implement<T: Send> Future for BlockingFuture<T> {
+implement<T> Future for BlockingFuture<T> {
     type Output = T;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<T> {
-        if self.state.done.load(MemoryOrdering.Acquire) {
-            // Result is ready — take it from the mutex.
-            // Poisoned mutex recovery via `into_inner`: the pool
-            // task has no panic-sensitive invariant on the
-            // result slot, so a poisoned/Ok lock is operationally
-            // identical here.
-            let value: Maybe<T> = {
-                let mut guard = self.state.result.lock().unwrap_or_else(|p| p.into_inner());
-                guard.take()
-            };
-            match value {
-                Maybe.Some(v) => Poll.Ready(v),
-                Maybe.None    => panic("BlockingFuture polled after completion"),
-            }
-        } else {
-            // Re-arm the waker so the executor re-polls us. This
-            // is the standard "polled-completion" idiom — the
-            // pool task will eventually flip `done` and on the
-            // next executor tick this poll will see the flag.
-            cx.waker().wake_by_ref();
-            Poll.Pending
+        match self.task.get().poll_result(cx) {
+            Poll.Pending => Poll.Pending,
+            Poll.Ready(Result.Ok(value)) => Poll.Ready(value),
+            Poll.Ready(Result.Err(_)) => panic("blocking operation panicked"),
         }
     }
 }
 
-// Boxed argument passed to the pool's `fn(Int) -> Int` callback.
-// Pairs the shared completion state with the user-supplied
-// closure so a single heap pointer carries everything the
-// pool task needs.
-type BlockingArg<F, T> is {
-    state: Shared<BlockingState<T>>,
-    f: F,
-};
+type BlockingArg<F, T> is { task: Shared<Task<T>>, operation: F };
 
-// Spawn a blocking operation on a dedicated thread pool.
-//
+implement<F: fn() -> T, T> BlockingArg<F, T> {
+    fn execute(address: Int) {
+        let allocation = unsafe { Heap.from_raw(address as &unsafe mut BlockingArg<F, T>) };
+        let BlockingArg { task, operation } = allocation.into_inner();
+        let value = try { operation() } recover |_| {
+            task.fail(JoinError.Panicked);
+            return;
+        };
+        let _ = task.try_complete(value);
+    }
+}
 
-// The closure runs on `core.runtime.pool.ThreadPool`'s global
-// pool (distinct from the async executor's worker pool). The
-// returned `JoinHandle` polls a completion flag set by the
-// pool task — the async executor's workers stay free for other
-// futures between polls.
+// Submit blocking work after the runtime has admitted its observing future.
 public fn spawn_blocking<F: fn() -> T + Send, T: Send>(f: F) -> JoinHandle<T> {
-    // Allocate the cross-thread coordination state.
-    let state: Shared<BlockingState<T>> = Shared.new(BlockingState {
-        done:   AtomicBool.new(false),
-        result: Mutex.new(Maybe.None),
-    });
-
-    // Box the (state, closure) tuple onto the heap and pass the
-    // pointer as the pool task's argument. The pool's
-    // `fn(Int) -> Int` callback reconstructs the box, runs the
-    // closure, writes the result, sets `done`, and the box is
-    // dropped at end of callback. Same pattern as
-    // `AsyncRuntime.spawn`'s poll_fn type-erasure (executor.vr:465).
-    let arg_box = Heap.new(BlockingArg {
-        state: state.clone(),
-        f:     f,
-    });
-    let arg_ptr = Heap.into_raw(arg_box) as Int;
-
-    // Pool callback — runs on a dedicated blocking-pool thread.
-    let pool_fn: fn(Int) -> Int = |arg: Int| -> Int {
-        // Reconstruct the box (takes ownership).
-        let boxed = unsafe {
-            Heap.from_raw(arg as &unsafe mut BlockingArg<F, T>)
-        };
-        let result = (boxed.f)();
-        // Acquire mutex, write result, release.
-        let mut g = match boxed.state.result.lock() {
-            Result.Ok(g)  => g,
-            Result.Err(p) => p.into_inner(),
-        };
-        *g = Maybe.Some(result);
-        // Release-ordered store so the polling Future sees the
-        // result write before the flag flip.
-        boxed.state.done.store(true, MemoryOrdering.Release);
-        // boxed is dropped here — Heap deallocation reclaims memory.
-        0
-    };
-
-    let _pool_handle = ThreadPool.global_submit(pool_fn, arg_ptr);
-
-    // Return a JoinHandle wrapping the polling future. The
-    // future will be enqueued on the async executor and polled
-    // periodically until the pool task completes.
-    let future = BlockingFuture { state: state };
-    spawn(future)
+    let runtime = active_runtime();
+    let task: Shared<Task<T>> = Shared.new(Task.new(TaskId.new(), noop_waker()));
+    let observer: BlockingFuture<T> = BlockingFuture { task: task.clone() };
+    let handle: JoinHandle<T> = runtime.spawn(observer);
+    let job: Heap<BlockingArg<F, T>> = Heap.new(BlockingArg { task, operation: f });
+    ThreadPool.global_dispatch(BlockingArg<F, T>.execute, job.into_raw() as Int);
+    handle
 }
 
 // Spawn a future as a detached task (fire-and-forget).

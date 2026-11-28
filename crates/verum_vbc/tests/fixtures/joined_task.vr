@@ -92,3 +92,22 @@ fn probe_scheduler_cancellation() -> Int {
     if runtime.task_count() != 0 || drop_count(0) != before + 1 || current_runtime().is_some() { return -15; }
     match handle.poll(&mut cx) { Poll.Ready(Result.Err(JoinError.Cancelled)) => 1, _ => -16 }
 }
+
+fn blocking_value() -> Int { 73 }
+fn blocking_failure() -> Int { panic("worker failed") }
+
+fn probe_blocking_join(panics: Bool) -> Int {
+    let runtime = AsyncRuntime.new();
+    let mut handle = {
+        let _scope = RuntimeScope.enter(&runtime);
+        if panics { spawn_blocking(blocking_failure) } else { spawn_blocking(blocking_value) }
+    };
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    runtime.run_until_idle();
+    match handle.poll(&mut cx) {
+        Poll.Ready(Result.Ok(value)) => value,
+        Poll.Ready(Result.Err(JoinError.Panicked)) => -1,
+        _ => -2,
+    }
+}

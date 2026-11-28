@@ -230,6 +230,7 @@ fn joined_task_retires_the_pending_future_before_publishing_its_result() {
     let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
     for module in [module, wire] {
         let drive = module.find_function_by_name("core.async.executor.drive_join").unwrap();
+        let blocking = module.find_function_by_name("core.async.executor.probe_blocking_join").unwrap();
         let queued = ["probe_scheduler_join", "probe_scheduler_cancellation"].map(|name| {
             module.find_function_by_name(&format!("core.async.executor.{name}")).unwrap()
         });
@@ -237,6 +238,11 @@ fn joined_task_retires_the_pending_future_before_publishing_its_result() {
         vm.run_global_ctors().unwrap();
         for entry in queued {
             assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(1));
+        }
+        for (panics, expected) in [(false, 73), (true, -1)] {
+            let args = [verum_vbc::Value::from_bool(panics)];
+            let result = vm.execute_function_with_args(blocking, &args).unwrap();
+            assert_eq!(result.try_as_i64(), Some(expected), "blocking operation panics={panics}");
         }
         for (cancel, expected) in [(false, 73), (true, 1)] {
             let args = [verum_vbc::Value::from_bool(cancel)];
