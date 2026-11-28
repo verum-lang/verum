@@ -1,0 +1,94 @@
+mount core.configuration.toml.{TomlValue, TomlErrorKind, parse_table};
+mount core.collections.map.Map;
+
+fn manifest_table_control(parent: &Map<Text, TomlValue>, key: &Text) -> Map<Text, TomlValue> {
+    match parent.get(key.clone()) {
+        Maybe.Some(TomlValue.TomlTable(table)) => table,
+        _ => panic(f"missing table {key}"),
+    }
+}
+fn manifest_text_control(parent: &Map<Text, TomlValue>, key: &Text, expected: &Text) {
+    match parent.get(key.clone()) {
+        Maybe.Some(TomlValue.TomlString(text)) => assert(text == *expected),
+        _ => panic(f"missing string {key}"),
+    }
+}
+fn manifest_bool_control(parent: &Map<Text, TomlValue>, key: &Text, expected: Bool) {
+    match parent.get(key.clone()) {
+        Maybe.Some(TomlValue.TomlBool(flag)) => assert(flag == expected),
+        _ => panic(f"missing boolean {key}"),
+    }
+}
+fn manifest_parse_control(source: &Text) -> Map<Text, TomlValue> {
+    match parse_table(source) {
+        Result.Ok(table) => table,
+        Result.Err(error) => panic(f"unexpected TOML error: {error}"),
+    }
+}
+fn manifest_rejection_control(source: &Text, expected: TomlErrorKind) {
+    match parse_table(source) {
+        Result.Ok(_) => panic("malformed document accepted"),
+        Result.Err(error) => {
+            assert(error.kind().eq(&expected));
+            let (line, column) = error.position();
+            assert(line > 0 && column > 0);
+        }
+    }
+}
+
+@test
+fn test_cog_manifests() {
+    let root = manifest_parse_control(&"[cog]\nname = \"codec\"\nversion = \"1.2.3\"\n");
+    let cog = manifest_table_control(&root, &"cog");
+    manifest_text_control(&cog, &"name", &"codec");
+    manifest_text_control(&cog, &"version", &"1.2.3");
+
+    let quoted = manifest_parse_control(&"[\"cog\"]\n\"name\" = 'codec'\n\"version\" = '1.2.3'\n");
+    let quoted_cog = manifest_table_control(&quoted, &"cog");
+    manifest_text_control(&quoted_cog, &"name", &"codec");
+    manifest_text_control(&quoted_cog, &"version", &"1.2.3");
+
+    let full = manifest_parse_control(&"""[cog]
+name = "codec"
+version = "1.2.3-alpha.1+source"
+description = "A UTF-8 codec — λ"
+authors = ["Ada", "Lin"]
+license = "MIT"
+repository = "https://example.invalid/codec.git"
+homepage = "https://example.invalid/codec"
+keywords = ["encoding", "unicode"]
+categories = ["text"]
+[dependencies]
+base = "^1.2"
+extra = { version = ">=1.0, <2", features = ["fast", "utf8"], optional = false, default-features = true }
+[features]
+default = ["fast"]
+fast = ["extra/fast"]
+""");
+    let full_cog = manifest_table_control(&full, &"cog");
+    manifest_text_control(&full_cog, &"version", &"1.2.3-alpha.1+source");
+    manifest_text_control(&full_cog, &"description", &"A UTF-8 codec — λ");
+    let dependencies = manifest_table_control(&full, &"dependencies");
+    manifest_text_control(&dependencies, &"base", &"^1.2");
+    let extra = manifest_table_control(&dependencies, &"extra");
+    manifest_text_control(&extra, &"version", &">=1.0, <2");
+    manifest_bool_control(&extra, &"optional", false);
+    manifest_bool_control(&extra, &"default-features", true);
+
+    manifest_rejection_control(&"[]\n", TomlErrorKind.EmptyKey);
+    manifest_rejection_control(&"[cog\n", TomlErrorKind.UnexpectedChar);
+    manifest_rejection_control(&"[cog]\nname/key = \"bad\"\n", TomlErrorKind.UnexpectedChar);
+    manifest_rejection_control(&"[cog]\nname = \"bad", TomlErrorKind.UnexpectedEof);
+    manifest_rejection_control(&"[cog]\nname = \"one\"\nname = \"two\"\n", TomlErrorKind.DuplicateKey);
+}
+
+@test
+fn test_table_path_error_retains_the_parser_position() {
+    match parse_table(&"a = 1\n[a.b]\n") {
+        Result.Ok(_) => panic("expected a conflicting table"),
+        Result.Err(error) => {
+            assert(error.kind().eq(&TomlErrorKind.RedefineSuperTable));
+            assert(error.position() == (3, 1));
+        }
+    }
+}

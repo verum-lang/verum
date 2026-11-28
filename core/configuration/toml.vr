@@ -174,6 +174,14 @@ implement PartialEq for TomlErrorKind {
 
 implement Eq for TomlErrorKind {}
 
+implement TomlError {
+    /// Classify a parse failure without consuming its diagnostic.
+    public fn kind(&self) -> &TomlErrorKind { &self.kind }
+
+    /// One-based source line and UTF-8 byte column where parsing failed.
+    public fn position(&self) -> (Int, Int) { (self.line, self.column) }
+}
+
 implement Display for TomlError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         f.write_str("TomlError(")?;
@@ -234,8 +242,16 @@ type Parser is {
     depth: Int,
 };
 
+implement Parser {
+    fn position(&self) -> (Int, Int) { (self.line, self.column) }
+}
+
+fn error_at(position: (Int, Int), kind: TomlErrorKind, msg: &Text) -> TomlError {
+    TomlError { kind, line: position.0, column: position.1, message: msg.clone() }
+}
+
 fn mk_err(p: &Parser, kind: TomlErrorKind, msg: &Text) -> TomlError {
-    TomlError { kind: kind, line: p.line, column: p.column, message: msg.clone() }
+    error_at(p.position(), kind, msg)
 }
 
 fn peek(bytes: &[Byte], p: &Parser) -> Maybe<Byte> {
@@ -375,7 +391,7 @@ fn parse_document(bytes: &[Byte], p: &mut Parser) -> Result<Map<Text, TomlValue>
             require_newline_or_eof(bytes, p, &"trailing garbage after value")?;
 
             // Resolve target table by current_path, then set key_path inside it.
-            let target = resolve_target(&mut root, &current_path, p)?;
+            let target = resolve_target(&mut root, &current_path, p.position())?;
             insert_dotted(target, &key_path, value, p)?;
         }
         skip_ws_and_comments(bytes, p);
@@ -1092,7 +1108,7 @@ fn last_table_mut(items: &mut List<TomlValue>) -> Maybe<&mut Map<Text, TomlValue
 fn resolve_target<'a>(
     root: &'a mut Map<Text, TomlValue>,
     path: &List<Text>,
-    p: &Parser,
+    position: (Int, Int),
 ) -> Result<&'a mut Map<Text, TomlValue>, TomlError> {
     if path.is_empty() { return Result.Ok(root); }
     // Walk; path is dotted-key into nested tables / last-of-array-of-tables.
@@ -1108,14 +1124,14 @@ fn resolve_target<'a>(
             cur = table;
         } else if let Maybe.Some(items) = array_mut(value) {
             if items.is_empty() {
-                return Result.Err(mk_err(p, RedefineSuperTable, &"path traverses empty array-of-tables"));
+                return Result.Err(error_at(position, RedefineSuperTable, &"path traverses empty array-of-tables"));
             }
             match last_table_mut(items) {
                 Maybe.Some(table) => { cur = table; }
-                _ => return Result.Err(mk_err(p, RedefineSuperTable, &"non-table element in array-of-tables")),
+                _ => return Result.Err(error_at(position, RedefineSuperTable, &"non-table element in array-of-tables")),
             }
         } else {
-            return Result.Err(mk_err(p, RedefineSuperTable, &"path traverses non-table"));
+            return Result.Err(error_at(position, RedefineSuperTable, &"path traverses non-table"));
         }
         i = i + 1;
     }
@@ -1129,7 +1145,7 @@ fn define_table(
     p: &Parser,
 ) -> Result<(), TomlError> {
     if path.is_empty() { return Result.Err(mk_err(p, EmptyKey, &"empty table header")); }
-    let _ = resolve_target(root, path, p)?;
+    let _ = resolve_target(root, path, p.position())?;
     Result.Ok(())
 }
 
@@ -1143,7 +1159,7 @@ fn push_aot(
     // Walk to parent of last segment.
     let parent_path = path.slice(0, path.len() - 1);
     let last_key = path.get(path.len() - 1).unwrap();
-    let parent = resolve_target(root, &parent_path, p)?;
+    let parent = resolve_target(root, &parent_path, p.position())?;
     if !parent.contains_key(last_key) {
         parent.insert(last_key.clone(), TomlValue.TomlArray(List.new()));
     }
