@@ -3,18 +3,20 @@
 //! use the emitter's local ownership proof for allocation, retain and release.
 use super::{Edges, InstructionFlow};
 use crate::llvm::Result;
+use smallvec::{SmallVec, smallvec};
 use verum_common::{List, Map, Set};
 use verum_vbc::{
     FunctionId, Instruction as I, Reg, VbcModule,
     copy_plan::{self, CopyNode, NodeId},
 };
 
-type Declarations = Map<Reg, FunctionId>;
+type Producers = SmallVec<[FunctionId; 1]>;
+type Declarations = Map<Reg, Producers>;
 
-pub(in crate::llvm) type CallableInputs = Map<usize, (Reg, FunctionId)>;
+pub(in crate::llvm) type CallableInputs = Map<usize, (Reg, Producers)>;
 
 fn copied_register(facts: &mut Declarations, dst: Reg, src: Reg) {
-    let producer = facts.get(&src).copied();
+    let producer = facts.get(&src).cloned();
     facts.remove(&dst);
     if let Some(producer) = producer {
         facts.insert(dst, producer);
@@ -93,7 +95,7 @@ fn transfer(
                     && declaration.type_params.is_empty()
                     && declaration.validate_closure_environment(0).is_ok()
                 {
-                    facts.insert(*dst, id);
+                    facts.insert(*dst, smallvec![id]);
                 }
             } else {
                 // Captured values may enter user-defined retain code.
@@ -241,7 +243,7 @@ impl InstructionFlow {
                 let instruction = &instructions[pc];
                 if let Some(reg) = consumer(instruction) {
                     if let Some(target) = facts.get(&reg) {
-                        inputs.insert(pc, (reg, *target));
+                        inputs.insert(pc, (reg, target.clone()));
                     } else {
                         inputs.remove(&pc);
                     }
@@ -274,9 +276,21 @@ impl InstructionFlow {
                         true
                     }
                     Some(previous) => {
+                        // Every edge must supply a producer. Keep all possible
+                        // targets for a proven register, including backedges.
                         let count = previous.len();
-                        previous.retain(|reg, id| offered.get(reg) == Some(id));
-                        previous.len() != count
+                        let mut changed = false;
+                        previous.retain(|reg, targets| {
+                            let Some(additional) = offered.get(reg) else { return false };
+                            for target in additional {
+                                if let Err(index) = targets.binary_search_by_key(&target.0, |id| id.0) {
+                                    targets.insert(index, *target);
+                                    changed = true;
+                                }
+                            }
+                            true
+                        });
+                        changed || previous.len() != count
                     }
                 };
                 if changed && !queued[successor] {

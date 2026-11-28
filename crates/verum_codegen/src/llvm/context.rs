@@ -1264,6 +1264,36 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         Ok(false)
     }
 
+    /// A join proves the carrier was formed on every path, but does not
+    /// identify the runtime target. Check each body seal and its contract.
+    pub(super) fn joined_callable_result(
+        &self, targets: &[verum_vbc::FunctionId], argument_count: usize,
+    ) -> Result<verum_vbc::TypeRef> {
+        let module = self.vbc_module.or_internal("joined callable requires a VBC module")?;
+        let mut signature = None;
+        for target in targets {
+            let selected = module.resolve_callable_producer(*target, 0, &[])
+                .map_err(LlvmLoweringError::unsupported)?;
+            self.resolve_declared_function(selected.function)?;
+            if selected.function.callable_parameter_count() != Some(argument_count) {
+                return Err(LlvmLoweringError::unsupported(
+                    "native callable argument count differs from its selected producer"));
+            }
+            if let Some(contract) = &signature {
+                module.validate_callable_contract(&selected.signature, contract)
+                    .and_then(|_| module.validate_callable_contract(contract, &selected.signature))
+                    .map_err(|reason| LlvmLoweringError::unsupported(format!(
+                        "native callable producers at a join have incompatible signatures: {reason}")))?;
+            } else {
+                signature = Some(selected.signature);
+            }
+        }
+        match signature {
+            Some(verum_vbc::TypeRef::Function { return_type, .. }) => Ok(*return_type),
+            _ => Err(LlvmLoweringError::unsupported("joined callable has no function contract")),
+        }
+    }
+
     pub(super) fn selected_callable_target(&self, register: Reg) -> Option<verum_vbc::module::FunctionId> {
         self.selected_callable_targets.get(&register.0).map(|producer| producer.target)
     }

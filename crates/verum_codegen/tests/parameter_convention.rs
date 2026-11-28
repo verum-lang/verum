@@ -181,18 +181,74 @@ fn a_null_legacy_closure_refuses_before_reading_its_environment() {
 }
 
 #[test]
-fn callable_parameters_and_control_flow_joins_require_their_own_producer_proof() {
-    for source in [
-        "fn invoke(callback:fn()->Int)->Int {callback()} fn known()->Int {73} fn main()->Int {invoke(known)}",
-        "fn known()->Int {73} fn other()->Int {19} fn choose(flag:Bool)->Int {let mut callback:fn()->Int=known; if flag {callback=other;} callback()} fn main()->Int {choose(false)}",
-    ] {
-        let module = compile(source);
+fn callable_parameters_require_their_own_producer_proof() {
+    let module = compile(
+        "fn invoke(callback:fn()->Int)->Int {callback()} fn known()->Int {73} fn main()->Int {invoke(known)}");
+    let context = Context::create();
+    let mut lowering = VbcToLlvmLowering::new(
+        &context, LoweringConfig::debug("unproved_callable").with_debug_info(false),
+    );
+    let error = lowering.lower_module(&module).unwrap_err();
+    assert!(error.to_string().contains("producer-issued parameter convention"), "{error}");
+}
+
+const JOINED: &str = r#"
+    fn known()->Int {73}
+    fn other()->Int {19}
+    fn wrong()->Bool {true}
+    fn choose(flag:Bool)->Int {
+        let mut callback:fn()->Int = known;
+        if flag {callback = other;}
+        callback()
+    }
+    fn after_loop(turns:Int)->Int {
+        let mut callback:fn()->Int = other;
+        let mut i = 0;
+        while i < turns {callback = known; i += 1;}
+        callback()
+    }
+    fn probe()->Int {choose(false) * 1000000 + choose(true) * 10000 + after_loop(0) * 100 + after_loop(2)}
+"#;
+
+#[test]
+fn joined_callables_execute_the_producer_on_the_taken_edge() {
+    let module = compile(JOINED);
+    let entry = module.find_function_by_name("probe").unwrap();
+    let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(module.clone().into()).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73191973));
+    native_library::with_library(&module, &[("probe", "joined_probe")], |library| {
+        // SAFETY: the probe has no parameters and returns one native Int.
+        let probe = unsafe { library.get::<unsafe extern "C" fn() -> i64>(b"joined_probe").unwrap() };
+        assert_eq!(unsafe { probe() }, 73191973);
+    });
+}
+
+#[test]
+fn a_join_rejects_an_unknown_or_incompatible_alternative() {
+    for incompatible in [false, true] {
+        let mut module = compile(JOINED);
+        let alternate = module.find_function_by_name("other").unwrap();
+        let wrong = module.find_function_by_name("wrong").unwrap();
+        let choose = module.find_function_by_name("choose").unwrap();
+        let body = module.get_function_mut(choose).unwrap().instructions.as_mut().unwrap();
+        let mut replaced = 0;
+        for op in body {
+            if let verum_vbc::Instruction::NewClosure { func_id, dst, .. } = op
+                && *func_id == alternate.0
+            {
+                if incompatible { *func_id = wrong.0; }
+                else { *op = verum_vbc::Instruction::LoadUnit { dst: *dst }; }
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, 1, "the alternate producer was present on its branch");
         let context = Context::create();
         let mut lowering = VbcToLlvmLowering::new(
-            &context, LoweringConfig::debug("unproved_callable").with_debug_info(false),
+            &context, LoweringConfig::debug("invalid_join").with_debug_info(false),
         );
         let error = lowering.lower_module(&module).unwrap_err();
-        assert!(error.to_string().contains("producer-issued parameter convention"), "{error}");
+        let cause = if incompatible { "incompatible signatures" } else { "producer-issued parameter convention" };
+        assert!(error.to_string().contains(cause), "{error}");
     }
 }
 

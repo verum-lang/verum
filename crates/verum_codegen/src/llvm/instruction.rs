@@ -2485,13 +2485,21 @@ pub fn lower_instruction<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     instr: &Instruction,
 ) -> Result<()> {
+    lower_instruction_with_producers(ctx, instr, &[])
+}
+
+pub(super) fn lower_instruction_with_producers<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    instr: &Instruction,
+    reaching_callables: &[FunctionId],
+) -> Result<()> {
     ctx.increment_instruction_count();
 
     ctx.check_register_writes()?;
     ctx.begin_array_storage_instruction(instr);
     ctx.begin_callable_instruction(instr);
     let grant = super::local_borrow_grants::before(ctx, instr)?;
-    lower_instruction_impl(ctx, instr)?;
+    lower_instruction_impl(ctx, instr, reaching_callables)?;
     if let Some((reg, value)) = grant {
         ctx.local_borrow_grants.set(ctx.builder(), reg, value)?;
     }
@@ -2505,6 +2513,7 @@ pub fn lower_instruction<'ctx>(
 fn lower_instruction_impl<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     instr: &Instruction,
+    reaching_callables: &[FunctionId],
 ) -> Result<()> {
     match instr {
         // ====================================================================
@@ -3649,7 +3658,12 @@ fn lower_instruction_impl<'ctx>(
         }
 
         Instruction::CallClosure { dst, closure, args } => {
-            let known = ctx.check_closure_parameter_convention(*closure, usize::from(args.count))?;
+            let count = usize::from(args.count);
+            let joined_result = if reaching_callables.len() > 1 {
+                Some(ctx.joined_callable_result(reaching_callables, count)?)
+            } else { None };
+            let known = joined_result.is_some() || ctx.check_closure_parameter_convention(*closure, count)?;
+            let return_type = joined_result.or_else(|| ctx.get_closure_return_type(closure.0).cloned());
             let closure_val = ctx.get_register(closure.0)?;
             let closure_ptr = match closure_val {
                 BasicValueEnum::PointerValue(p) => p,
@@ -3682,7 +3696,7 @@ fn lower_instruction_impl<'ctx>(
             ctx.set_register(dst.0, result.into());
             // Mark dst register based on the closure's tracked return type.
             // This enables correct dispatch for List/Text/Map/etc. results from closures.
-            if let Some(ret_type) = ctx.get_closure_return_type(closure.0).cloned() {
+            if let Some(ret_type) = return_type {
                 mark_register_from_return_type(ctx, dst.0, &ret_type);
             }
             Ok(())

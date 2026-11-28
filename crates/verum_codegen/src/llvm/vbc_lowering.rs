@@ -60,7 +60,7 @@ use verum_vbc::types::{TypeId, TypeRef};
 
 use super::context::{CaptureKind, FunctionContext};
 use super::error::{BuildExt, CallSiteExt, LlvmLoweringError, OptionExt, Result};
-use super::instruction::{integer_branch_condition, lower_instruction};
+use super::instruction::{integer_branch_condition, lower_instruction_with_producers};
 #[path = "instruction_flow.rs"]
 mod instruction_flow;
 use instruction_flow::InstructionFlow;
@@ -4368,9 +4368,12 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 continue;
             }
 
-            if let Some(&(register, target)) = callable_inputs.get(&instr_idx) {
-                ctx.record_selected_callable(register, target);
-            }
+            let reaching_callables = callable_inputs.get(&instr_idx).map_or(&[][..], |(register, targets)| {
+                if let [target] = targets.as_slice() {
+                    ctx.record_selected_callable(*register, *target);
+                }
+                targets.as_slice()
+            });
             lowered_instructions += 1;
             // For Jmp/JmpNot/JmpIf, resolve the offset to a block
             match instr {
@@ -4675,7 +4678,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                         ctx.builder().set_current_debug_location(loc);
                     }
 
-                    lower_instruction(&mut ctx, instr)?;
+                    lower_instruction_with_producers(&mut ctx, instr, reaching_callables)?;
 
                 }
             }
