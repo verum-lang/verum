@@ -40,6 +40,7 @@ mount core.net.addr.{SocketAddr};
 mount core.async.cancellation.{CancellationToken, CancellationError};
 mount core.async.future.{Future};
 mount core.async.poll.{Poll};
+mount core.async.io_protocols.AsyncRead;
 mount core.async.waker.{Context};
 mount core.time.{Duration};
 mount core.time.instant.{Instant};
@@ -72,10 +73,11 @@ public type WeftTransport is protocol {
         token: &CancellationToken,
     ) -> Result<Result<Int, IoError>, CancellationError>;
 
-    /// Write — may be partial; the connection pipeline is responsible
-    /// for retrying until `buf` is fully drained (see `write_response`
-    /// in connection.vr). `buf` is `&List<Byte>`.
+    /// Perform one write attempt and report the number of bytes accepted.
     async fn write_async(&mut self, buf: &List<Byte>) -> Result<Int, IoError>;
+
+    /// Take ownership of a frame and return success once every byte was written.
+    async fn write_frame(&mut self, bytes: List<Byte>) -> Result<(), IoError>;
 
     /// Half-close write direction (HTTP/1.1 `Connection: close` path
     /// closes here). No-op permitted for transports without a
@@ -133,13 +135,16 @@ implement<T: WeftTransport> Future for WeftReadFuture<T> {
         if read_deadline_elapsed(self.deadline, Instant.now()) {
             return Poll.Ready(Result.Err(WeftReadError.TimedOut));
         }
-        match self.stream.poll_transport_read(cx, self.buf) {
+        // Poll may update its Context. Keep the caller's wake target for the deadline.
+        let wake = cx.waker().clone();
+        let WeftReadFuture { stream, buf, .. } = self;
+        match (**stream).poll_transport_read(cx, *buf) {
             Poll.Ready(Result.Ok(n)) => Poll.Ready(Result.Ok(n)),
             Poll.Ready(Result.Err(error)) => Poll.Ready(Result.Err(WeftReadError.Io(error))),
             Poll.Pending => {
                 // Also re-check the deadline/token if the transport's own
                 // readiness event never arrives.
-                cx.waker().wake_by_ref();
+                wake.wake_by_ref();
                 Poll.Pending
             }
         }
@@ -179,11 +184,11 @@ mount core.net.tcp.{TcpStream, Shutdown};
 
 implement WeftTransport for TcpStream {
     fn peer_addr(&self) -> Result<SocketAddr, IoError> {
-        TcpStream.peer_addr(self)
+        self.peer_addr()
     }
 
     fn poll_transport_read(&mut self, cx: &mut Context, buf: &mut List<Byte>) -> Poll<Result<Int, IoError>> {
-        TcpStream.poll_read(self, cx, buf)
+        self.poll_read(cx, buf)
     }
 
     async fn read_cancellable(
@@ -195,10 +200,14 @@ implement WeftTransport for TcpStream {
     }
 
     async fn write_async(&mut self, buf: &List<Byte>) -> Result<Int, IoError> {
-        TcpStream.write_async(self, buf).await
+        self.write_async(buf).await
+    }
+
+    async fn write_frame(&mut self, bytes: List<Byte>) -> Result<(), IoError> {
+        self.write_all_bytes(bytes.as_slice()).await
     }
 
     async fn shutdown_write(&mut self) -> Result<(), IoError> {
-        TcpStream.shutdown(self, Shutdown.Write)
+        self.shutdown(Shutdown.Write)
     }
 }

@@ -42,6 +42,11 @@ implement WeftTransport for FakeTransport {
         transport_read_cancellable(self, buf, token).await
     }
     async fn write_async(&mut self, buf: &List<Byte>) -> Result<Int, IoError> { Result.Ok(buf.len()) }
+    async fn write_frame(&mut self, bytes: List<Byte>) -> Result<(), IoError> {
+        let count = self.write_async(&bytes).await?;
+        assert(count == bytes.len());
+        Result.Ok(())
+    }
     async fn shutdown_write(&mut self) -> Result<(), IoError> { Result.Ok(()) }
 }
 

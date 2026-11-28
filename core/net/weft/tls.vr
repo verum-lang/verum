@@ -103,6 +103,10 @@ implement WeftTransport for TlsTransport {
         self.inner.write_async(buf).await
     }
 
+    async fn write_frame(&mut self, bytes: List<Byte>) -> Result<(), IoError> {
+        self.inner.write_all(bytes.as_slice()).await.map_err(|error| IoError.Other(f"tls write: {error}"))
+    }
+
     async fn shutdown_write(&mut self) -> Result<(), IoError> {
         match self.inner.shutdown().await {
             Result.Ok(())  => Result.Ok(()),

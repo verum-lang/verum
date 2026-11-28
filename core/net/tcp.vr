@@ -789,37 +789,7 @@ implement AsyncRead for TcpStream {
 
 implement AsyncWrite for TcpStream {
     fn poll_write(&mut self, cx: &mut Context, buf: &List<Byte>) -> Poll<IoResult<Int>> {
-        if buf.is_empty() {
-            return Poll.Ready(Result.Ok(0));
-        }
-
-        // Direct byte slice — no Int → Byte marshalling needed post-§4.
-        // Packed `[Byte; N]`, for the reason `local_addr` states: a
-        // NaN-boxed List is 8-byte-strided, and `recv`/`send` write and
-        // read CONTIGUOUS bytes. Same shape as the sockaddr buffers
-        // fixed under T1135 — this is the buffer every request body
-        // travels through, so a server that could accept would still
-        // have failed here.
-        let mut byte_buf: [Byte; STREAM_CHUNK_SIZE] = [0; STREAM_CHUNK_SIZE];
-        let write_len = if buf.len() < STREAM_CHUNK_SIZE { buf.len() } else { STREAM_CHUNK_SIZE };
-        for i in 0..write_len { byte_buf[i] = buf[i]; }
-
-        @cfg(any(target_os = "linux", target_os = "windows"))
-        let result = {
-            send(self.fd, &byte_buf[..write_len], MSG_NOSIGNAL | MSG_DONTWAIT)
-        };
-
-        @cfg(target_os = "macos")
-        let result = sys_send(self.fd, &byte_buf[..write_len], MSG_DONTWAIT);
-
-        match result {
-            Result.Ok(n) => Poll.Ready(Result.Ok(n as Int)),
-            Result.Err(e) if e.would_block() => {
-                cx.waker().wake_by_ref();
-                Poll.Pending
-            }
-            Result.Err(e) => Poll.Ready(Result.Err(IoError.from_os(e))),
-        }
+        self.poll_write_bytes(cx, buf.as_slice())
     }
 
     fn poll_flush(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> {
@@ -841,6 +811,52 @@ implement AsyncWrite for TcpStream {
 // =============================================================================
 
 implement TcpStream {
+    fn poll_write_bytes(&mut self, cx: &mut Context, buf: &[Byte]) -> Poll<IoResult<Int>> {
+        if buf.len() == 0 {
+            return Poll.Ready(Result.Ok(0));
+        }
+
+        // The socket ABI consumes contiguous bytes. VBC list elements may
+        // occupy full value slots, so pack only the window passed to send.
+        let mut byte_buf: [Byte; STREAM_CHUNK_SIZE] = [0; STREAM_CHUNK_SIZE];
+        let write_len = if buf.len() < STREAM_CHUNK_SIZE { buf.len() } else { STREAM_CHUNK_SIZE };
+        for i in 0..write_len { byte_buf[i] = buf[i]; }
+
+        @cfg(any(target_os = "linux", target_os = "windows"))
+        let result = {
+            send(self.fd, &byte_buf[..write_len], MSG_NOSIGNAL | MSG_DONTWAIT)
+        };
+
+        @cfg(target_os = "macos")
+        let result = sys_send(self.fd, &byte_buf[..write_len], MSG_DONTWAIT);
+
+        match result {
+            Result.Ok(n) => {
+                if n < 0 || n > write_len {
+                    return Poll.Ready(Result.Err(IoError.new(IoErrorKind.InvalidData)));
+                }
+                Poll.Ready(Result.Ok(n as Int))
+            },
+            Result.Err(e) if e.would_block() => {
+                cx.waker().wake_by_ref();
+                Poll.Pending
+            }
+            Result.Err(e) => Poll.Ready(Result.Err(IoError.from_os(e))),
+        }
+    }
+
+    /// Send the entire buffer, accepting short writes and preserving their offset.
+    public async fn write_all_bytes(&mut self, bytes: &[Byte]) -> Result<(), IoError> {
+        let mut written = 0;
+        while written < bytes.len() {
+            let operation = AsyncWriteFut { stream: self, buf: &bytes[written..] };
+            let count = operation.await?;
+            if count == 0 { return Result.Err(IoError.new(IoErrorKind.WriteZero)); }
+            written += count;
+        }
+        Result.Ok(())
+    }
+
     /// Async read — returns the number of bytes read into `buf`.
     ///
 
@@ -857,7 +873,7 @@ implement TcpStream {
     /// `buf` is `&List<Byte>`. Forwards directly to the AsyncWrite
     /// protocol's `poll_write`.
     pub async fn write_async(&mut self, buf: &List<Byte>) -> Result<Int, IoError> {
-        let mut fut = AsyncWriteFut { stream: self, buf: buf };
+        let mut fut = AsyncWriteFut { stream: self, buf: buf.as_slice() };
         fut.await
     }
 
@@ -886,7 +902,7 @@ implement TcpStream {
         buf: &List<Byte>,
         token: &CancellationToken,
     ) -> Result<Result<Int, IoError>, CancellationError> {
-        let operation = AsyncWriteFut { stream: self, buf: buf };
+        let operation = AsyncWriteFut { stream: self, buf: buf.as_slice() };
         select biased {
             reason = token.cancelled().await => Result.Err(CancellationError.new(reason)),
             r = operation.await => Result.Ok(r),
@@ -918,7 +934,7 @@ implement<'a> Future for AsyncReadFut<'a> {
 
 public type AsyncWriteFut<'a> is {
     stream: &'a mut TcpStream,
-    buf: &'a List<Byte>,
+    buf: &'a [Byte],
 };
 
 implement<'a> Future for AsyncWriteFut<'a> {
@@ -926,7 +942,7 @@ implement<'a> Future for AsyncWriteFut<'a> {
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<Int, IoError>> {
         let AsyncWriteFut { stream, buf } = self;
-        (**stream).poll_write(cx, *buf)
+        (**stream).poll_write_bytes(cx, *buf)
     }
 }
 
