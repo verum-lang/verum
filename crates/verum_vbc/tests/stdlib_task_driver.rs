@@ -231,7 +231,7 @@ fn joined_task_retires_the_pending_future_before_publishing_its_result() {
     for module in [module, wire] {
         let drive = module.find_function_by_name("core.async.executor.drive_join").unwrap();
         let blocking = module.find_function_by_name("core.async.executor.probe_blocking_join").unwrap();
-        let queued = ["probe_scheduler_join", "probe_scheduler_cancellation"].map(|name| {
+        let queued = ["probe_scheduler_join", "probe_scheduler_cancellation", "probe_join_set"].map(|name| {
             module.find_function_by_name(&format!("core.async.executor.{name}")).unwrap()
         });
         let mut vm = Interpreter::try_new_validated(module.into()).unwrap();

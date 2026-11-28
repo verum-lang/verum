@@ -94,6 +94,37 @@ fn probe_scheduler_cancellation() -> Int {
 }
 
 fn blocking_value() -> Int { 73 }
+
+type SetChild is {value: Int};
+implement Send for SetChild {}
+implement Future for SetChild {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        if self.value < 0 { Poll.Pending } else { Poll.Ready(self.value) }
+    }
+}
+
+fn probe_join_set() -> Int {
+    let runtime = AsyncRuntime.new();
+    let mut jobs: core.async.task.JoinSet<Int> = core.async.task.JoinSet.new();
+    {
+        let _scope = RuntimeScope.enter(&runtime);
+        jobs.spawn(SetChild {value: -1});
+        jobs.spawn(SetChild {value: 73});
+    }
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    if jobs.len() != 2 || !jobs.poll(&mut cx).is_pending() { return -1; }
+    runtime.run_until_idle();
+    if !(jobs.poll(&mut cx) is Poll.Ready(Result.Ok(73))) || jobs.len() != 1 { return -2; }
+    if !jobs.poll(&mut cx).is_pending() { return -3; }
+    jobs.cancel_all();
+    runtime.run_until_idle();
+    if !(jobs.poll(&mut cx) is Poll.Ready(Result.Err(JoinError.Cancelled))) { return -4; }
+    if !jobs.is_empty() || !jobs.poll(&mut cx).is_pending() { return -5; }
+    1
+}
+
 fn blocking_failure() -> Int { panic("worker failed") }
 
 fn probe_blocking_join(panics: Bool) -> Int {
