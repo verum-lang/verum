@@ -242,7 +242,7 @@ fn a_local_deref_namesake_does_not_authorize_an_implicit_projection() {
         "mount core.base.protocols.Deref;",
         "type Deref is protocol { type Target; fn deref(&self) -> &Self.Target; };",
     ))).unwrap_err();
-    assert!(error.to_string().contains("Deref method must return its declared Target"), "{error}");
+    assert!(error.to_string().contains("method requires a declared shared dereference of the original place"), "{error}");
 }
 
 #[test]
@@ -271,14 +271,60 @@ fn dereferenced_method_witness_selects_its_concrete_receivers_associated_member(
     let start = fun.bytecode_offset as usize;
     let body = &module.bytecode[start..start + fun.bytecode_length as usize];
     let instructions = verum_vbc::bytecode::decode_instructions(body).unwrap();
+    let cell = module.find_function_by_name("app.Cell.identity").unwrap();
+    let measure = module.types.iter().find(|ty| module.get_string(ty.name) == Some("Measure")).unwrap();
     assert!(instructions.iter().any(|op| match op {
-        verum_vbc::Instruction::SetCallWitness { type_args }
-        | verum_vbc::Instruction::CallG { type_args, .. } => matches!(type_args.as_slice(),
-            [TypeRef::AssociatedProjection { base, qualifier: None, assoc, args }]
-            if **base == parameter(0) && assoc == "Product" && args.is_empty()),
+        verum_vbc::Instruction::CallG { func_id, type_args, .. } if *func_id == cell.0 =>
+            matches!(type_args.as_slice(), [TypeRef::AssociatedProjection { base, qualifier: Some(owner), assoc, args }]
+                if **base == parameter(0) && owner.protocol.0 == measure.id.0 && owner.args.is_empty()
+                    && assoc == "Product" && args.is_empty()),
         _ => false,
     }));
     assert_eq!(replay_receiver(module).unwrap().try_as_i64(), Some(73));
+}
+
+#[test]
+#[cfg(feature = "codegen")]
+fn conditional_equations_require_every_bound_and_keep_the_declaring_protocol() {
+    use verum_vbc::{associated_types::resolve_projection, codegen::{CodegenConfig, VbcCodegen}};
+    use verum_vbc::{deserialize::deserialize_module_validated, serialize::serialize_module};
+    let ast = verum_fast_parser::Parser::new(r#"
+        module bounds;
+        type Project is protocol { type Item; };
+        type Other is protocol { type Item; };
+        type Permit is protocol {};
+        type Both is { n: Int };
+        type Missing is { n: Int };
+        type Wrap<T> is { value: T };
+        implement Project for Both { type Item = Int; }
+        implement Other for Both { type Item = Bool; }
+        implement Permit for Both {}
+        implement Project for Missing { type Item = Int; }
+        implement<T: Project + Permit> Project for Wrap<T> { type Item = T.Item; }
+    "#).parse_module().unwrap();
+    let module = VbcCodegen::with_config(CodegenConfig::new("bounds"))
+        .collect_declaration_interface(&[&ast]).unwrap();
+    let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for module in [module, wire] {
+        let id = |name| module.types.iter().find(|ty| module.get_string(ty.name) == Some(name)).unwrap().id;
+        let project = ProtocolApplication { protocol: ProtocolId(id("Project").0), args: vec![] };
+        let wrap = |name| TypeRef::instantiated(id("Wrap"), [TypeRef::Concrete(id(name))]);
+        let item = |ty: &TypeRef| resolve_projection(&module, ty, Some(&project), "Item", &[]).unwrap();
+        assert_eq!(item(&wrap("Missing")), None);
+        let Some(TypeRef::AssociatedProjection { base, qualifier, assoc, args }) = item(&wrap("Both")) else {
+            panic!("the declared projection was lost");
+        };
+        assert_eq!((base.as_ref(), qualifier.as_ref(), assoc.as_str(), args.len()),
+            (&TypeRef::Concrete(id("Both")), Some(&project), "Item", 0));
+        assert_eq!(item(&base), Some(TypeRef::Concrete(TypeId::INT)));
+
+        let both = wrap("Both");
+        let permit = id("Permit");
+        let mut unrelated = module.clone();
+        let foreign = unrelated.intern_string("unrelated");
+        unrelated.types.iter_mut().find(|ty| ty.id == permit).unwrap().origin_module = Some(foreign);
+        assert_eq!(resolve_projection(&unrelated, &both, Some(&project), "Item", &[]).unwrap(), None);
+    }
 }
 
 #[test]
@@ -358,8 +404,16 @@ fn erased_and_ambiguous_receiver_assignments_cannot_supply_witnesses() {
         } else {
             owner.protocols.clear();
         }
+        let numeric = TypeRef::Concrete(module.types[index].id);
+        assert_eq!(verum_vbc::associated_types::resolve_projection(&module, &numeric, None, "Product", &[]).unwrap(), None);
         let error = replay_receiver(module).unwrap_err();
-        assert!(matches!(&error, InterpreterError::Panic { message } if message == "type reflection requires a resolved projection witness"), "{error}");
+        let InterpreterError::Panic { message } = &error else { panic!("{error}") };
+        if ambiguous {
+            assert!(message.starts_with("typed destruction lacks a concrete owned declaration:")
+                && message.contains("Product") && message.contains("Job<Numeric>"), "{error}");
+        } else {
+            assert_eq!(message, "type reflection requires a resolved projection witness");
+        }
     }
 }
 

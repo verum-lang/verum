@@ -39,7 +39,15 @@ pub struct AssociatedImplementationSource {
     declaration: Text,
     /// Rebuilt from the validated source on every decode.
     #[serde(skip)]
-    unconditional_members: List<Text>,
+    uniform_head: Option<UniformImplementation>,
+}
+
+/// A nominal head covering every receiver argument exactly once. Requirements
+/// are in receiver-slot order, independent of implementation binder order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct UniformImplementation {
+    requirements: List<List<Text>>,
+    members: List<Text>,
 }
 
 fn parse(payload: &str) -> Result<ImplDecl, Text> {
@@ -87,7 +95,7 @@ impl AssociatedImplementationSource {
         Ok(Self {
             origin_module,
             declaration: payload.into(),
-            unconditional_members: Self::unconditional_members(declaration),
+            uniform_head: Self::uniform_head(declaration),
         })
     }
 
@@ -102,40 +110,61 @@ impl AssociatedImplementationSource {
     /// The owner-scoped runtime table can use a plain assignment without
     /// reopening the source AST at each element of a generic iterator.
     pub fn has_unconditional_member(&self, name: &str) -> bool {
-        self.unconditional_members.binary_search_by(|member| member.as_str().cmp(name)).is_ok()
+        self.uniform_member_requirements(name).is_some_and(|bounds| bounds.iter().all(List::is_empty))
     }
 
-    fn unconditional_members(declaration: &ImplDecl) -> List<Text> {
-        use crate::ty::{GenericParamKind, PathSegment, TypeKind};
-        let ImplKind::Protocol { protocol_args, for_type, .. } = &declaration.kind else { return List::new(); };
+    /// A specialization, a non-nominal bound or a where-clause requires stronger evidence.
+    pub fn uniform_requirements(&self) -> Option<&[List<Text>]> {
+        Some(&self.uniform_head.as_ref()?.requirements)
+    }
+
+    pub fn uniform_member_requirements(&self, name: &str) -> Option<&[List<Text>]> {
+        let head = self.uniform_head.as_ref()?;
+        head.members.binary_search_by(|member| member.as_str().cmp(name)).ok()?;
+        Some(&head.requirements)
+    }
+
+    fn uniform_head(declaration: &ImplDecl) -> Option<UniformImplementation> {
+        use crate::ty::{GenericParamKind, PathSegment, TypeBoundKind, TypeKind};
+        let ImplKind::Protocol { protocol_args, for_type, .. } = &declaration.kind else { return None; };
         if !protocol_args.is_empty() || declaration.specialize_attr.is_some()
             || declaration.generic_where_clause.iter().chain(&declaration.meta_where_clause)
                 .any(|clause| !clause.predicates.is_empty())
-        { return List::new(); }
-        let mut parameters = verum_common::Set::new();
+        { return None; }
+        let mut parameters = Map::new();
         for parameter in &declaration.generics {
             match &parameter.kind {
-                GenericParamKind::Type { name, bounds, .. } if bounds.is_empty() => {
-                    if !parameters.insert(name.name.clone()) { return List::new(); }
+                GenericParamKind::Type { name, bounds, .. } => {
+                    let mut required = List::new();
+                    for bound in bounds {
+                        let TypeBoundKind::Protocol(path) = &bound.kind else { return None; };
+                        let parts = path.segments.iter().map(|segment| match segment {
+                            PathSegment::Name(id) => Some(id.as_str()), _ => None,
+                        }).collect::<Option<Vec<_>>>()?;
+                        if parts.is_empty() { return None; }
+                        required.push(Text::from(parts.join(".")));
+                    }
+                    if parameters.insert(name.name.clone(), required).is_some() { return None; }
                 }
                 GenericParamKind::Lifetime { .. } => {}
-                _ => return List::new(),
+                _ => return None,
             }
         }
         // The receiver must cover every argument of the nominal owner.
         // A repeated parameter or a concrete specialization covers only part.
+        let mut requirements = List::new();
         match &for_type.kind {
             TypeKind::Path(_) if parameters.is_empty() => {}
             TypeKind::Generic { base, args } if matches!(base.kind, TypeKind::Path(_)) => {
                 for argument in args {
-                    let Some(argument) = argument.type_for_declared_slot() else { return List::new(); };
-                    let TypeKind::Path(path) = argument.kind else { return List::new(); };
-                    let [PathSegment::Name(name)] = path.segments.as_slice() else { return List::new(); };
-                    if !parameters.remove(&name.name) { return List::new(); }
+                    let argument = argument.type_for_declared_slot()?;
+                    let TypeKind::Path(path) = argument.kind else { return None; };
+                    let [PathSegment::Name(name)] = path.segments.as_slice() else { return None; };
+                    requirements.push(parameters.remove(&name.name)?);
                 }
-                if !parameters.is_empty() { return List::new(); }
+                if !parameters.is_empty() { return None; }
             }
-            _ => return List::new(),
+            _ => return None,
         }
         let mut plain = Map::new();
         for item in &declaration.items {
@@ -146,7 +175,7 @@ impl AssociatedImplementationSource {
         }
         let mut members: List<_> = plain.into_iter().filter_map(|(name, unique)| unique.then_some(name)).collect();
         members.sort();
-        members
+        Some(UniformImplementation { requirements, members })
     }
 }
 

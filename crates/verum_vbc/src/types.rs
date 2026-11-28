@@ -1014,6 +1014,29 @@ impl TypeRef {
         }
     }
 
+    /// Transform the immediate type operands, including protocol arguments.
+    /// The caller owns binder and recursion limits.
+    pub(crate) fn try_for_each_child_mut<E>(
+        &mut self, mut visit: impl FnMut(&mut TypeRef) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Instantiated { args, .. } | Self::Tuple(args) => args.iter_mut().try_for_each(visit),
+            Self::Function { params, return_type, .. } | Self::Rank2Function { params, return_type, .. } => {
+                params.iter_mut().try_for_each(&mut visit)?;
+                visit(return_type)
+            }
+            Self::Dynamic(object) => object.types_mut().try_for_each(visit),
+            Self::Reference { inner, .. } | Self::Slice(inner) | Self::Array { element: inner, .. } => visit(inner),
+            Self::AssociatedProjection { base, qualifier, args, .. } => {
+                visit(base)?;
+                if let Some(protocol) = qualifier { protocol.args.iter_mut().try_for_each(&mut visit)?; }
+                args.iter_mut().try_for_each(visit)
+            }
+            Self::Concrete(_) | Self::Generic(_) | Self::ConstValue(_) | Self::ConstSequence(_)
+                | Self::RecordFieldProjection { .. } => Ok(()),
+        }
+    }
+
     /// Creates a concrete type reference.
     pub fn concrete(id: TypeId) -> Self {
         TypeRef::Concrete(id)
