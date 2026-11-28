@@ -120,6 +120,27 @@ fn declared_protocol_receiver_permissions_are_not_erased_by_a_metadata_spelling(
 }
 
 #[test]
+fn clone_creates_a_value_while_copying_into_storage_requires_a_declared_method() {
+    let source = include_str!("../../../core/base/protocols.vr");
+    let module = VerumParser::new().parse_module_str(source, FileId::new(0)).unwrap();
+    let item = module.items.iter().find(|item| {
+        matches!(&item.kind, verum_ast::ItemKind::Type(decl) if decl.name.as_str() == "Clone")
+    }).unwrap();
+    let declaration = &source[item.span.start as usize..item.span.end as usize];
+    let check = |caller: &str| errors(&format!("{declaration}\n{caller}"), &[]);
+    let positive = check(
+        "fn duplicate<T:Clone>(source:&T)->T {source.clone()}
+         type Sample is { x:Int }; implement Clone for Sample { fn clone(&self)->Self {Sample{x:self.x}} }
+         fn copy_sample(value:&Sample)->Sample {duplicate(value)}",
+    );
+    assert!(positive.is_empty(), "{positive:?}");
+    let negative = check(
+        "fn overwrite<T:Clone>(target:&mut T, source:&T) {target.clone_from(source);}",
+    );
+    assert!(negative.iter().any(|e| e.contains("MethodNotFound") && e.contains("clone_from")), "{negative:?}");
+}
+
+#[test]
 fn formatter_radix_helper_is_visible_only_inside_core() {
     let providers = [
         ("core.base.maybe", include_str!("../../../core/base/maybe.vr")),

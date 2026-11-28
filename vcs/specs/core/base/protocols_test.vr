@@ -437,10 +437,10 @@ fn test_clone_protocol() {
     p3.x = 100;
     assert(p4.x == 1);
 
-    // Test clone_from
+    // Assign an explicit copy to an existing destination.
     let mut target = Point { x: 0, y: 0 };
     let source = Point { x: 5, y: 10 };
-    target.clone_from(&source);
+    target = source.clone();
     assert(target == source);
 
     // Primitive clone

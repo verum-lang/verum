@@ -560,10 +560,10 @@ fn test_ord_negative_coordinates() {
 // =============================================================================
 
 @test
-fn test_clone_from_method() {
+fn test_assign_cloned_point() {
     let mut a = Point { x: 1, y: 2 };
     let b = Point { x: 99, y: 88 };
-    a.clone_from(&b);
+    a = b.clone();
     assert(a == b);
     assert_eq(a.x, 99);
     assert_eq(a.y, 88);

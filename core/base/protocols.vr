@@ -306,11 +306,6 @@ implement Hasher for DefaultHasher {
 public type Clone is protocol {
     /// Create a deep copy of this value.
     fn clone(&self) -> Self;
-
-    /// Clone from another value (default implementation).
-    fn clone_from(&mut self, source: &Self) {
-        *self = source.clone();
-    }
 };
 
 // =============================================================================

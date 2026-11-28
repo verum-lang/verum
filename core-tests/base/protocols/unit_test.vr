@@ -569,9 +569,9 @@ fn test_clone_independence() {
     assert_eq(cloned.count, 0);
 }
 
-/// Test clone_from method
+/// Assigning an explicit clone preserves the source buffer.
 @test
-fn test_clone_from() {
+fn test_assign_cloned_buffer() {
     type Buffer is { data: List<Int> };
 
     implement Clone for Buffer {
@@ -583,9 +583,10 @@ fn test_clone_from() {
     let source = Buffer { data: [1, 2, 3] };
     let mut target = Buffer { data: [] };
 
-    target.clone_from(&source);
+    target = source.clone();
 
     assert_eq(target.data, [1, 2, 3]);
+    assert_eq(source.data, [1, 2, 3]);
 }
 
 // =============================================================================

@@ -2427,7 +2427,7 @@ pub fn method_to_protocol(method_name: &str) -> Option<WellKnownProtocol> {
         "hash" | "hash_value" => Some(WellKnownProtocol::Hash),
         "eq" | "ne" => Some(WellKnownProtocol::Eq),
         "cmp" | "lt" | "le" | "gt" | "ge" | "min" | "max" => Some(WellKnownProtocol::Ord),
-        "clone" | "clone_from" => Some(WellKnownProtocol::Clone),
+        "clone" => Some(WellKnownProtocol::Clone),
         // §J generic-protocol dispatch (task #15): Display's method
         // is `fmt`; Debug's method is `fmt_debug` — pre-fix this
         // mapping had `fmt → Debug` and was missing `fmt_debug`
