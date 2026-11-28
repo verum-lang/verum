@@ -427,7 +427,7 @@ implement Headers {
 
     /// Get all values for a header name (case-insensitive).
     public fn get_all(&self, name: &Text) -> List<&Text> {
-        let mut result = List.new();
+        let mut result: List<&Text> = [];
         for (k, v) in &self.entries {
             if k.eq_ignore_case(name) {
                 result.push(v);
@@ -441,10 +441,9 @@ implement Headers {
     /// subsequent lookups can match against any-case variants
     /// without re-folding the stored keys.
     public fn set(&mut self, name: &Text, value: &Text) {
-        // Remove existing entries case-insensitively without
-        // pre-allocating a lowercased name.
-        self.entries.retain(|(k, _)| !k.eq_ignore_case(name));
-        self.entries.push((name.to_lowercase(), value.clone()));
+        let key = name.to_lowercase();
+        self.remove_canonical(&key);
+        self.entries.push((key, value.clone()));
     }
 
     /// Append a header value without removing existing values.
@@ -454,7 +453,11 @@ implement Headers {
 
     /// Remove all values for a header name.
     public fn remove(&mut self, name: &Text) {
-        self.entries.retain(|(k, _)| !k.eq_ignore_case(name));
+        self.remove_canonical(&name.to_lowercase());
+    }
+
+    fn remove_canonical(&mut self, key: &Text) {
+        self.entries.retain(|entry: &(Text, Text)| entry.0 != *key);
     }
 
     /// Check if a header exists.
@@ -642,6 +645,11 @@ implement Response {
     /// Get the response status code.
     public fn status_code(&self) -> StatusCode {
         self.status
+    }
+
+    /// HTTP version used to encode the response.
+    public fn http_version(&self) -> &Version {
+        &self.version
     }
 
     /// Borrow the response headers for lookup or iteration.
@@ -1256,8 +1264,8 @@ implement Eq for PoolKey {}
 
 implement Hash for PoolKey {
     fn hash(&self, hasher: &mut Hasher) {
-        hasher.write_str(&self.scheme);
-        hasher.write_str(&self.host);
+        self.scheme.hash(hasher);
+        self.host.hash(hasher);
         hasher.write_int(self.port);
     }
 }
