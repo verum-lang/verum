@@ -62,6 +62,45 @@ fn copied_payload_return_does_not_borrow_the_local_container_or_lookup_key() {
 }
 
 #[test]
+fn a_borrow_of_a_computed_receiver_expires_but_its_stored_referent_can_escape() {
+    let declarations = r#"
+        implement Payload {
+            fn lend(&self)->&Int { &self.marker }
+            fn forwarded(&self)->&Int { self.ptr }
+            fn copied(&self)->Payload { Payload{ptr:self.ptr, marker:self.marker} }
+        }
+        fn make(input:&Int)->Payload { Payload{ptr:input, marker:17} }
+        fn view(value:&Payload)->&Int { &value.marker }
+    "#;
+    for body in [
+        "fn bad(input:&Int)->&Int { make(input).lend() }",
+        "fn bad(input:&Int)->&Int { &make(input).marker }",
+        "fn bad(input:&Int)->&Int { view(&make(input)) }",
+        "fn bad(input:&Int)->&Int { view(make(input)) }",
+        "fn bad(owner:&Payload)->&Int { owner.copied().lend() }",
+        "fn bad(input:&Int)->&Int { let p=make(input).lend(); p }",
+        "fn bad(input:&Int)->&Int { let owner=make(input); owner.lend() }",
+        "fn bad(input:&Int, flag:Bool)->&Int { if flag { make(input).lend() } else { input } }",
+        "fn bad(input:&Int)->Payload { Payload{ptr:make(input).lend(), marker:0} }",
+        "fn bad()->&Int { let local=11; make(&local).forwarded() }",
+    ] {
+        let errors = diagnostics(declarations, body);
+        assert!(errors.iter().any(|error| error.contains("does not live long enough")), "{body}: {errors:?}");
+    }
+    for body in [
+        "fn read(input:&Int)->Int { *make(input).lend() }",
+        "fn stable(input:&Payload)->&Int { input.lend() }",
+        "fn stored(input:&Int)->&Int { make(input).forwarded() }",
+        "fn stored(input:&Int)->&Int { make(input).ptr }",
+        "fn stored(owner:&Payload)->&Int { owner.copied().forwarded() }",
+        "fn read(input:&Int)->Int { *view(&make(input)) }",
+    ] {
+        let errors = diagnostics(declarations, body);
+        assert!(errors.is_empty(), "{body}: {errors:?}");
+    }
+}
+
+#[test]
 fn a_typed_exchange_returns_the_previous_slots_contents() {
     let declarations = r#"
         type Holder<T> is { public value:T, public marker:Int };

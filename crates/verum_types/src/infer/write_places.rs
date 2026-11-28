@@ -128,7 +128,7 @@ impl TypeChecker {
         {
             self.with_origin_merge_scope(|checker| {
                 let result = evaluate(checker)?;
-                checker.check_indexed_temporary_result(expr, &result.ty)?;
+                checker.check_temporary_result(expr, &result.ty)?;
                 Ok(result)
             })
         } else {

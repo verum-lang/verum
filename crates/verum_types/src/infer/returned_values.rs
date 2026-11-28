@@ -1701,7 +1701,8 @@ impl TypeChecker {
         }
         let mut origins = List::new();
         if autoref {
-            origins.push(self.call_input_place(argument)?.0);
+            origins.push(self.call_input_place(argument).map(|place| place.0)
+                .or_else(|| self.borrowed_value_temporary(argument))?);
         } else if self
             .reference_mode(&selected, argument.span)
             .ok()?

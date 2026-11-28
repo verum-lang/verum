@@ -1418,6 +1418,7 @@ pub struct TypeEnv {
     /// Sparse lexical record places. A mutable binding cannot acquire a stable
     /// projection identity. Immutable bindings receive one on their first use.
     record_places: Map<Text, RecordPlace>,
+    expression_temporaries: Set<u64>,
     /// Declaration-owned type parameters mirrored into the value namespace.
     type_parameter_mirrors: Set<Text>,
     /// Roles supplied by the declaration that installed a binding. In
@@ -1449,6 +1450,7 @@ impl TypeEnv {
         Self {
             bindings: IndexMap::new(),
             record_places: Map::new(),
+            expression_temporaries: Set::new(),
             type_parameter_mirrors: Set::new(),
             declared_values: Set::new(),
             constant_values: Set::new(),
@@ -1470,6 +1472,7 @@ impl TypeEnv {
         Self {
             bindings: IndexMap::new(),
             record_places: Map::new(),
+            expression_temporaries: Set::new(),
             type_parameter_mirrors: Set::new(),
             declared_values: Set::new(),
             constant_values: Set::new(),
@@ -1768,6 +1771,37 @@ impl TypeEnv {
 
     pub(crate) fn set_binding_loan_region(&mut self, name: &str, region: usize) {
         self.record_places.entry(name.into()).or_default().loan_region = Some(region);
+    }
+
+    /// An implicit borrow materializes a value for this expression. Its
+    /// address expires independently of any references copied into the value.
+    pub(crate) fn borrowed_temporary(
+        &mut self, region: usize, payload: Option<ReferenceOrigin>,
+    ) -> Option<crate::ty::RecordReceiver> {
+        let mut place = RecordPlace {
+            loan_region: Some(region), reference: payload,
+            ..Default::default()
+        };
+        let source = crate::ty::RecordReceiver { binding: place.identity()?, fields: List::new() };
+        if place.reference.is_none() {
+            // Missing payload evidence cannot authorize taking a reference out.
+            place.reference = Some(ReferenceOrigin::Candidates(Box::new([source.clone()])));
+        }
+        self.record_places.insert(format!("<temporary {}>", source.binding).into(), place);
+        self.expression_temporaries.insert(source.binding);
+        Some(source)
+    }
+
+    pub(crate) fn has_expression_temporaries(&self) -> bool { !self.expression_temporaries.is_empty() }
+
+    pub(crate) fn is_expression_temporary(&self, id: u64, current_scope_only: bool) -> bool {
+        let mut scope = Some(self);
+        while let Some(env) = scope {
+            if env.expression_temporaries.contains(&id) { return true; }
+            if current_scope_only { break; }
+            scope = env.parent.as_deref();
+        }
+        false
     }
 
     pub(crate) fn binding_loan_region(&mut self, name: &str) -> Option<usize> {
@@ -2181,7 +2215,7 @@ impl TypeEnv {
             {
                 return (!returning
                     || !matches!(place.reference, Some(ReferenceOrigin::Parameter)))
-                .then(|| name.clone());
+                .then(|| if scope.expression_temporaries.contains(&id) { "<temporary value>".into() } else { name.clone() });
             }
             if !returning {
                 return None;

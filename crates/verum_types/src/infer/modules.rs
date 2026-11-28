@@ -16891,9 +16891,10 @@ impl TypeChecker {
                         span,
                     )?
                 } else {
-                    // Subsequent calls: use precomputed type from previous call result
-                    // A later call operates on the preceding result. Its actual
-                    // expression distinguishes that value or borrow from the chain root.
+                    // Iteration bypassed synth_expr for this intermediate call.
+                    // Publish its evaluated result before borrowing it or evaluating
+                    // the next method's arguments, exactly as for a nested operand.
+                    tc.observe_expression_type(step_receiver, &current_ty);
                     tc.infer_method_call_with_recv_type_skip_static(
                         current_ty.clone(),
                         step_receiver,

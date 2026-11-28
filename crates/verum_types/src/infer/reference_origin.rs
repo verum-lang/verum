@@ -9,8 +9,6 @@ use verum_ast::{
     Expr, ExprKind, StmtKind, UnOp,
 };
 
-const INDEXED_TEMPORARY: &str = "<temporary indexed container>";
-
 fn unparen(mut expr: &Expr) -> &Expr {
     while let ExprKind::Paren(inner) = &expr.kind {
         expr = inner;
@@ -1378,6 +1376,12 @@ impl TypeChecker {
                 }
                 if !found.contains(&source) { found.push(source); }
             }
+        } else if let Some(sources) = self.computed_field_borrow_origins(expr)
+            .or_else(|| self.borrowed_call_input_origins(expr, AutoBorrowRoot::IncludeExclusive))
+        {
+            for source in sources {
+                if !found.contains(&source) { found.push(source); }
+            }
         }
     }
 
@@ -2317,6 +2321,27 @@ impl TypeChecker {
         self.record_place_for_auto_borrow(expr, access).map(|(place, _)| List::from_single(place))
             .or_else(|| self.observed_indexed_owners(expr))
             .or_else(|| self.indexed_container_origins(expr))
+            .or_else(|| self.borrowed_value_temporary(expr).map(List::from_single))
+    }
+
+    pub(super) fn borrowed_value_temporary(&mut self, expr: &Expr) -> Option<RecordReceiver> {
+        let (root, _) = field_root(expr);
+        // A path, indexed place or explicit dereference has its own address.
+        // Borrowing a computed value instead needs storage until this expression ends.
+        if matches!(root.kind, ExprKind::Path(_) | ExprKind::Index { .. }
+            | ExprKind::Unary { op: UnOp::Deref, .. }) { return None; }
+        let actual = self.observed_operand_type(root)
+            .or_else(|| self.type_registry.lookup_expr(root.span).cloned())?;
+        if self.reference_mode(&actual, root.span).ok()?.is_some() { return None; }
+        let observed = self.evaluated_value_origins.get(&unparen(expr).span);
+        let payload = if let Some(origins) = observed.and_then(|value| value.origins.as_ref()) {
+            Some(ReferenceOrigin::Candidates(origins.clone().into_boxed_slice()))
+        } else if !self.carries_stored_loan(&actual) {
+            Some(ReferenceOrigin::OwnedPayload(Box::new([])))
+        } else {
+            None
+        };
+        self.ctx.env.borrowed_temporary(self.borrow_tracker.scope_depth() + 1, payload)
     }
 
     pub(super) fn indexed_container_origins(&mut self, expr: &Expr) -> Option<List<RecordReceiver>> {
@@ -2340,32 +2365,28 @@ impl TypeChecker {
         }
         // An owned computed container is live while its element is inspected.
         // No caller storage can extend the lifetime of that temporary.
-        if !self.ctx.env.binds_in_current_scope(INDEXED_TEMPORARY) {
-            self.ctx.env.insert_mono(INDEXED_TEMPORARY, ty);
-            self.ctx.env.set_binding_loan_region(INDEXED_TEMPORARY, self.borrow_tracker.scope_depth() + 1);
-        }
-        self.ctx.env.record_source(INDEXED_TEMPORARY, false).map(List::from_single)
+        self.ctx.env.borrowed_temporary(self.borrow_tracker.scope_depth() + 1, None).map(List::from_single)
     }
 
     fn check_temporary_binding(&mut self, sources: &[RecordReceiver], span: verum_ast::Span) -> crate::Result<()> {
         let region = self.borrow_tracker.scope_depth();
         for source in sources {
             if self.ctx.env.storage_loan_region(source.binding).is_some_and(|origin| origin > region)
-                && self.ctx.env.record_storage_name(source.binding).as_deref() == Some(INDEXED_TEMPORARY)
+                && self.ctx.env.is_expression_temporary(source.binding, false)
             {
-                return Err(crate::TypeError::DanglingReference { var: INDEXED_TEMPORARY.into(), ref_span: span, drop_span: None });
+                return Err(crate::TypeError::DanglingReference { var: "<temporary value>".into(), ref_span: span, drop_span: None });
             }
         }
         Ok(())
     }
 
-    pub(super) fn check_indexed_temporary_result(&mut self, expr: &Expr, ty: &Type) -> crate::Result<()> {
-        if self.ctx.env.binds_in_current_scope(INDEXED_TEMPORARY)
-            && let Some(temporary) = self.ctx.env.record_source(INDEXED_TEMPORARY, false)
-            && self.aggregate_origins(expr, ty).iter().any(|source| source.binding == temporary.binding)
+    pub(super) fn check_temporary_result(&mut self, expr: &Expr, ty: &Type) -> crate::Result<()> {
+        if self.ctx.env.has_expression_temporaries()
+            && let Some(temporary) = self.aggregate_origins(expr, ty).into_iter()
+                .find(|source| self.ctx.env.is_expression_temporary(source.binding, true))
         {
             return Err(crate::TypeError::DanglingReference {
-                var: INDEXED_TEMPORARY.into(), ref_span: self.escaping_operand_span(expr, &temporary), drop_span: None,
+                var: "<temporary value>".into(), ref_span: self.escaping_operand_span(expr, &temporary), drop_span: None,
             });
         }
         Ok(())
