@@ -1,11 +1,13 @@
 mount core.async.future.{Future, pending, ready};
 mount core.async.poll.Poll;
-mount core.async.select.{Either, join, join3, race, select_either};
+mount core.async.select.{Either, join, join3, join4, join5, race, race3, select_either};
 mount core.async.waker.Context;
 
 static mut poll_order: Int = 0;
 
 type Step is { id: Int, pending_once: Bool };
+
+fn step(id: Int, pending_once: Bool) -> Step { Step { id, pending_once } }
 
 implement Future for Step {
     type Output = Int;
@@ -33,20 +35,28 @@ async fn selection_and_join_poll_independent_inputs() {
     };
 
     unsafe { poll_order = 0; }
-    let winner = race(Step { id: 1, pending_once: true }, Step { id: 2, pending_once: false }).await;
+    let winner = race(step(1, true), step(2, false)).await;
     assert(winner == 2 && unsafe { poll_order } == 12);
 
     unsafe { poll_order = 0; }
-    let (a, b) = join(Step { id: 1, pending_once: true }, Step { id: 2, pending_once: false }).await;
+    let (a, b) = join(step(1, true), step(2, false)).await;
     assert(a == 1 && b == 2 && unsafe { poll_order } == 121);
 
     unsafe { poll_order = 0; }
-    let (a, b, c) = join3(
-        Step { id: 1, pending_once: true },
-        Step { id: 2, pending_once: false },
-        Step { id: 3, pending_once: false },
-    ).await;
+    let (a, b, c) = join3(step(1, true), step(2, false), step(3, false)).await;
     assert(a == 1 && b == 2 && c == 3 && unsafe { poll_order } == 1231);
+
+    unsafe { poll_order = 0; }
+    let third = race3(step(1, true), step(2, true), step(3, false)).await;
+    assert(third == 3 && unsafe { poll_order } == 123);
+
+    unsafe { poll_order = 0; }
+    let (a, b, c, d) = join4(step(1, true), step(2, false), step(3, false), step(4, false)).await;
+    assert((a, b, c, d) == (1, 2, 3, 4) && unsafe { poll_order } == 12341);
+
+    unsafe { poll_order = 0; }
+    let (a, b, c, d, e) = join5(step(1, true), step(2, false), step(3, false), step(4, false), step(5, false)).await;
+    assert((a, b, c, d, e) == (1, 2, 3, 4, 5) && unsafe { poll_order } == 123451);
 }
 
 fn main() {}

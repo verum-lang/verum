@@ -252,10 +252,8 @@ public async fn join4<A, B, C, D,
     fut_c: FC,
     fut_d: FD,
 ) -> (A, B, C, D) {
-    // Join pairs concurrently
-    let ab: (A, B) = join(fut_a, fut_b).await;
-    let cd: (C, D) = join(fut_c, fut_d).await;
-    (ab.0, ab.1, cd.0, cd.1)
+    let ((a, b), (c, d)) = join_pair(join_pair(fut_a, fut_b), join_pair(fut_c, fut_d)).await;
+    (a, b, c, d)
 }
 
 /// Wait for five futures to complete.
@@ -271,9 +269,11 @@ public async fn join5<A, B, C, D, E,
     fut_d: FD,
     fut_e: FE,
 ) -> (A, B, C, D, E) {
-    let abcd: (A, B, C, D) = join4(fut_a, fut_b, fut_c, fut_d).await;
-    let e: E = fut_e.await;
-    (abcd.0, abcd.1, abcd.2, abcd.3, e)
+    let ((a, b, c), (d, e)) = join_pair(
+        join_triple(fut_a, fut_b, fut_c),
+        join_pair(fut_d, fut_e),
+    ).await;
+    (a, b, c, d, e)
 }
 
 /// Race three futures — returns the first one to complete.
@@ -285,8 +285,11 @@ public async fn race3<T,
     fut_b: FB,
     fut_c: FC,
 ) -> T {
-    // Pair-wise: race(a, race(b, c))
-    race(fut_a, race(fut_b, fut_c)).await
+    match select_pair(select_pair(fut_a, fut_b), fut_c).await {
+        SelectResult.Left(SelectResult.Left(a)) => a,
+        SelectResult.Left(SelectResult.Right(b)) => b,
+        SelectResult.Right(c) => c,
+    }
 }
 
 /// Race two futures — alias for `race` to match the `race{N}` naming family.
