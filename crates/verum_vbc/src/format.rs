@@ -172,7 +172,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.71 adds register-addressed context slots and inherited context frames.
 /// VBC 2.72 preserves raw pointer identity and access rights in dynamic context slots.
 /// VBC 2.73 retains the type arguments of applied protocol implementations.
-pub const VERSION_MINOR: u16 = 73;
+/// VBC 2.74 records the write grant of checked and unsafe reference creation.
+pub const VERSION_MINOR: u16 = 74;
+pub const MUTABLE_REFERENCE_TIER_VERSION: u16 = 74;
 pub const PROTOCOL_IMPLEMENTATION_ARGUMENT_VERSION: u16 = 73;
 pub const CONTEXT_POINTER_SLOT_VERSION: u16 = 72;
 pub const CONTEXT_SLOT_VERSION: u16 = 71;

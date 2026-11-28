@@ -1069,6 +1069,7 @@ fn test_cbgr_ref_checked_tier1() {
             value: 42,
         },
         Instruction::RefChecked {
+            mutable: false,
             dst: Reg(1),
             src: Reg(0),
         },

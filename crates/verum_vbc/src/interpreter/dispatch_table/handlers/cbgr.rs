@@ -1083,10 +1083,7 @@ pub(super) fn store_referent(
         return Ok(DispatchResult::Continue);
     }
 
-    // The reference holds a negative-encoded absolute register index — write through it
-    if is_cbgr_ref(&ref_val) {
-        let (abs_index, generation) = decode_cbgr_ref(ref_val);
-        validate_cbgr_generation(state, abs_index, generation)?;
+    if let Some(abs_index) = super::cbgr_helpers::live_register_slot(state, ref_val)? {
         state.registers.set_absolute(abs_index, value);
         // CBGR epoch advancement: mutation through reference advances the epoch
         // This enables temporal ordering detection for stale references
@@ -1282,43 +1279,37 @@ pub(in super::super) fn validate_ref_bool(state: &InterpreterState, value: Value
     !value.is_nil() && validate_reference(state, value).is_ok()
 }
 
-/// RefChecked (0x75) - Create Tier 1 checked reference.
-///
-/// Tier 1 references are compiler-proven safe and skip generation checks.
-/// Uses CBGR_NO_CHECK_GENERATION sentinel so deref skips validation.
-pub(in super::super) fn handle_ref_checked(
+/// The proof tier controls lifetime validation. Only a mutable borrow grants writes.
+pub(in super::super) fn handle_ref_checked<const MUTABLE: bool>(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let src = read_reg(state)?;
-    let abs_index = (state.reg_base() + src.0 as u32) as u32;
     if state.config.count_instructions {
         state.stats.cbgr_stats.tier1_refs += 1;
     }
-    state.set_reg(
-        dst,
-        encode_cbgr_ref(abs_index, CBGR_NO_CHECK_GENERATION),
-    );
-    Ok(DispatchResult::Continue)
+    unchecked_generation_borrow::<MUTABLE>(state)
 }
 
-/// RefUnsafe (0x76) - Create Tier 2 unsafe reference (no runtime checks).
-///
-/// Tier 2 references require manual safety proof and skip generation checks.
-/// Uses CBGR_NO_CHECK_GENERATION sentinel so deref skips validation.
-pub(in super::super) fn handle_ref_unsafe(
+pub(in super::super) fn handle_ref_unsafe<const MUTABLE: bool>(
+    state: &mut InterpreterState,
+) -> InterpreterResult<DispatchResult> {
+    if state.config.count_instructions {
+        state.stats.cbgr_stats.tier2_refs += 1;
+    }
+    unchecked_generation_borrow::<MUTABLE>(state)
+}
+
+fn unchecked_generation_borrow<const MUTABLE: bool>(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let src = read_reg(state)?;
-    let abs_index = (state.reg_base() + src.0 as u32) as u32;
-    if state.config.count_instructions {
-        state.stats.cbgr_stats.tier2_refs += 1;
-    }
-    state.set_reg(
-        dst,
-        encode_cbgr_ref(abs_index, CBGR_NO_CHECK_GENERATION),
-    );
+    let index = state.reg_base() + u32::from(src.0);
+    let reference = if MUTABLE {
+        encode_cbgr_ref_mut(index, CBGR_NO_CHECK_GENERATION)
+    } else {
+        encode_cbgr_ref(index, CBGR_NO_CHECK_GENERATION)
+    };
+    state.set_reg(dst, reference);
     Ok(DispatchResult::Continue)
 }
 

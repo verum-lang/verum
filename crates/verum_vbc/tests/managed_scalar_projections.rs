@@ -178,6 +178,34 @@ fn invalid(result: InterpreterResult<Value>) {
 }
 
 #[test]
+fn sized_register_stores_require_the_issued_grant_and_complete_slot() {
+    for mutable in [false, true] {
+        for width in [1, 4, 8] {
+            let mut module = VbcModule::new("register_write".into());
+            function(&mut module, "assign", &[
+                I::RefChecked { dst: Reg(2), src: Reg(0), mutable },
+                mem(M::DerefMutRaw, &[2, 1, width]),
+                I::Ret { value: Reg(0) },
+            ]);
+            module.header.function_table_count = module.functions.len() as u32;
+            module.header.bytecode_size = module.bytecode.len() as u32;
+            let wire = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+            for image in [module, wire] {
+                let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+                let result = call(&mut vm, "assign", &[Value::from_i64(7), Value::from_i64(73)]);
+                if width != 8 {
+                    invalid(result);
+                } else if mutable {
+                    assert_eq!(result.unwrap().try_as_i64(), Some(73));
+                } else {
+                    denied(result, Capabilities::WRITE);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn full_width_loads_preserve_managed_value_encoding() {
     for expected in [
         Value::from_i64(-73),

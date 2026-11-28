@@ -30,8 +30,8 @@ enum Grant {
 fn transfer(instruction: &Instruction) -> Option<(Reg, Grant)> {
     match instruction {
         Instruction::Ref { dst, .. }
-        | Instruction::RefChecked { dst, .. }
-        | Instruction::RefUnsafe { dst, .. } => Some((*dst, Grant::ReadOnly)),
+        | Instruction::RefChecked { dst, mutable: false, .. }
+        | Instruction::RefUnsafe { dst, mutable: false, .. } => Some((*dst, Grant::ReadOnly)),
         Instruction::CbgrExtended { sub_op, operands } => {
             let op = Cbgr::from_byte(*sub_op)?;
             if !matches!(

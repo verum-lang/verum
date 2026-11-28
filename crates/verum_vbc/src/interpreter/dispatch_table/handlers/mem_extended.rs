@@ -36,14 +36,8 @@ fn raw_store_word(value: Value) -> i64 {
 /// An encoded register reference is never a native address, including when
 /// an older archive used a sized raw load for a managed reference.
 fn scalar_register_slot(state: &InterpreterState, value: Value) -> InterpreterResult<Option<Value>> {
-    use super::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref, validate_cbgr_generation};
-    if !is_cbgr_ref(&value) { return Ok(None); }
-    let (slot, generation) = decode_cbgr_ref(value);
-    if slot as usize >= state.registers.top() {
-        return Err(InterpreterError::InvalidOperand { message: "scalar reference is outside the register stack".into() });
-    }
-    validate_cbgr_generation(state, slot, generation)?;
-    Ok(Some(state.registers.get_absolute(slot)))
+    Ok(super::cbgr_helpers::live_register_slot(state, value)?
+        .map(|index| state.registers.get_absolute(index)))
 }
 
 fn raw_managed_scalar(
@@ -674,6 +668,14 @@ fn mem_extended_body(
             let val_value = state.get_reg(value_reg);
             if state.heap.write_projected_scalar(val, val_value, size)? {
                 return Ok(DispatchResult::Continue);
+            }
+            if val.is_cbgr_regref() {
+                if usize::from(size) != std::mem::size_of::<Value>() {
+                    return Err(InterpreterError::InvalidOperand {
+                        message: "scalar width does not match managed register storage".into(),
+                    });
+                }
+                return super::cbgr::store_referent(state, val, val_value);
             }
             let ptr: *mut u8 = if val.is_fat_ref() {
                 val.as_fat_ref().ptr()

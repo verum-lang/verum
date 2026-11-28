@@ -75,3 +75,52 @@ fn raw_reference_to_a_mutable_local_supports_field_access_and_whole_value_replac
     assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
     source_image::run_module(wire, |_| {});
 }
+
+#[test]
+fn mutable_checked_and_unsafe_borrows_keep_their_wire_permissions() {
+    for tier in ["checked", "unsafe"] {
+        let source = format!(r#"
+            type Pair is {{ value: Int, neighbor: Int }};
+            fn main() -> Int {{
+                let mut pair = Pair {{ value: 2, neighbor: 7 }};
+                let writer = &{tier} mut pair;
+                unsafe {{
+                    *writer = Pair {{ value: 9, neighbor: 7 }};
+                    if (*writer).value != 9 {{ return 0; }}
+                    (*writer).value = 66;
+                }}
+                let reader = &{tier} pair;
+                unsafe {{ (*reader).value + (*reader).neighbor }}
+            }}
+        "#);
+        let module = source_image::module(&source);
+        let entry = module.find_function_by_name("main").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::new(module.clone().into());
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+        let mut old_wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+        old_wire[6..8].copy_from_slice(&73u16.to_le_bytes());
+        let error = verum_vbc::deserialize::deserialize_module_validated(&old_wire)
+            .expect_err("an older archive cannot attest a mutable checked or unsafe borrow");
+        assert!(error.to_string().contains("mutable checked or unsafe borrow"), "{error}");
+        source_image::run_module(module, |_| {});
+
+        let shared = format!(r#"
+            fn main() -> Int {{
+                let original = 73;
+                let reader = &{tier} original;
+                let address = reader as &unsafe mut Int;
+                unsafe {{ *address = 11; }}
+                original
+            }}
+        "#);
+        let module = source_image::module(&shared);
+        let entry = module.find_function_by_name("main").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::new(module.clone().into());
+        assert!(matches!(vm.execute_function(entry),
+            Err(verum_vbc::interpreter::InterpreterError::CapabilityDenied { .. })));
+        let child = source_image::execute_module(module, |_| {});
+        assert!(!child.status.success());
+        let diagnostic = String::from_utf8_lossy(&child.stderr);
+        assert!(diagnostic.contains("CBGR: write through a read-only reference"), "{diagnostic}");
+    }
+}

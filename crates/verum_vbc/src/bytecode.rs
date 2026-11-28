@@ -548,14 +548,16 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             encode_reg(*src, output);
         }
 
-        Instruction::RefChecked { dst, src } => {
-            output.push(Opcode::RefChecked.to_byte());
+        Instruction::RefChecked { dst, src, mutable } => {
+            let opcode = if *mutable { Opcode::RefCheckedMut } else { Opcode::RefChecked };
+            output.push(opcode.to_byte());
             encode_reg(*dst, output);
             encode_reg(*src, output);
         }
 
-        Instruction::RefUnsafe { dst, src } => {
-            output.push(Opcode::RefUnsafe.to_byte());
+        Instruction::RefUnsafe { dst, src, mutable } => {
+            let opcode = if *mutable { Opcode::RefUnsafeMut } else { Opcode::RefUnsafe };
+            output.push(opcode.to_byte());
             encode_reg(*dst, output);
             encode_reg(*src, output);
         }
@@ -4103,16 +4105,16 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
             Ok(Instruction::ChkRef { ref_reg })
         }
 
-        Opcode::RefChecked => {
+        Opcode::RefChecked | Opcode::RefCheckedMut => {
             let dst = decode_reg(data, offset)?;
             let src = decode_reg(data, offset)?;
-            Ok(Instruction::RefChecked { dst, src })
+            Ok(Instruction::RefChecked { dst, src, mutable: opcode == Opcode::RefCheckedMut })
         }
 
-        Opcode::RefUnsafe => {
+        Opcode::RefUnsafe | Opcode::RefUnsafeMut => {
             let dst = decode_reg(data, offset)?;
             let src = decode_reg(data, offset)?;
-            Ok(Instruction::RefUnsafe { dst, src })
+            Ok(Instruction::RefUnsafe { dst, src, mutable: opcode == Opcode::RefUnsafeMut })
         }
 
         Opcode::DropRef => {
@@ -7566,14 +7568,18 @@ mod tests {
             ref_reg: Reg(1),
         });
         test_roundtrip(&Instruction::ChkRef { ref_reg: Reg(0) });
-        test_roundtrip(&Instruction::RefChecked {
-            dst: Reg(0),
-            src: Reg(1),
-        });
-        test_roundtrip(&Instruction::RefUnsafe {
-            dst: Reg(0),
-            src: Reg(1),
-        });
+        for mutable in [false, true] {
+            test_roundtrip(&Instruction::RefChecked {
+                dst: Reg(0),
+                src: Reg(1),
+                mutable,
+            });
+            test_roundtrip(&Instruction::RefUnsafe {
+                dst: Reg(256),
+                src: Reg(300),
+                mutable,
+            });
+        }
     }
 
     /// Typed reference splits (Pillar 1): RefLocal (0x7A) / RefObj (0x7B)

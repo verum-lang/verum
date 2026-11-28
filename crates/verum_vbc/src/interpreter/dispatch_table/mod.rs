@@ -353,8 +353,8 @@ const fn build_dispatch_table() -> [Handler; 256] {
     table[0x72] = handle_deref; // Deref = 0x72 (dereference)
     table[0x73] = handle_deref_mut; // DerefMut = 0x73 (dereference mutable)
     table[0x74] = handle_chk_ref; // ChkRef = 0x74 (CBGR validation check)
-    table[0x75] = handle_ref_checked; // RefChecked = 0x75 (create checked reference)
-    table[0x76] = handle_ref_unsafe; // RefUnsafe = 0x76 (create unsafe reference)
+    table[0x75] = handle_ref_checked::<false>; // RefChecked = 0x75 (create checked reference)
+    table[0x76] = handle_ref_unsafe::<false>; // RefUnsafe = 0x76 (create unsafe reference)
     table[0x77] = handle_drop_ref; // DropRef = 0x77 (drop reference)
     table[0x78] = handle_cbgr_extended; // CbgrExtended = 0x78 (CBGR extended ops)
     table[0x79] = handle_text_extended; // TextExtended = 0x79 (text parsing/conversion ops)
@@ -364,7 +364,9 @@ const fn build_dispatch_table() -> [Handler; 256] {
     // by contract (zero interp risk).
     table[0x7A] = handle_ref_mut; // RefLocal = 0x7A (typed: stack-local scalar referent)
     table[0x7B] = handle_ref_mut; // RefObj = 0x7B (typed: heap-object referent)
-    // 0x7C-0x7F: Reserved CBGR
+    table[0x7C] = handle_ref_checked::<true>;
+    table[0x7D] = handle_ref_unsafe::<true>;
+    // 0x7E-0x7F: Reserved CBGR
 
     // ========================================================================
     // Generic + Variant (0x80-0x8F) - matches instruction.rs

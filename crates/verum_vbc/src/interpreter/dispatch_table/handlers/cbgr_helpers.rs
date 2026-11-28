@@ -160,14 +160,22 @@ pub(super) fn resolve_arg_value(
     Ok(val)
 }
 
+/// Resolve a register-backed place while its issuing frame is still live.
+pub(super) fn live_register_slot(state: &InterpreterState, reference: Value) -> InterpreterResult<Option<u32>> {
+    if !is_cbgr_ref(&reference) {
+        return Ok(None);
+    }
+    let (index, generation) = decode_cbgr_ref(reference);
+    if index as usize >= state.registers.top() {
+        return Err(InterpreterError::InvalidOperand { message: "reference is outside its register scope".into() });
+    }
+    validate_cbgr_generation(state, index, generation)?;
+    Ok(Some(index))
+}
+
 /// Read exactly one declared reference, retaining register generation validation.
 pub(super) fn read_live_reference(state: &InterpreterState, reference: Value) -> InterpreterResult<Value> {
-    if is_cbgr_ref(&reference) {
-        let (index, generation) = decode_cbgr_ref(reference);
-        if index as usize >= state.registers.top() {
-            return Err(InterpreterError::InvalidOperand { message: "reference is outside its register scope".into() });
-        }
-        validate_cbgr_generation(state, index, generation)?;
+    if let Some(index) = live_register_slot(state, reference)? {
         Ok(state.registers.get_absolute(index))
     } else {
         require_reference_capability(state, reference, Capabilities::READ)?;
@@ -252,18 +260,8 @@ impl MutableValueSlot {
         let invalid = || InterpreterError::InvalidOperand {
             message: "expected a live, aligned mutable Value slot".into(),
         };
-        if is_cbgr_ref(&reference) {
-            if !is_cbgr_ref_mutable(reference) {
-                return Err(InterpreterError::CapabilityDenied {
-                    required: u64::from(Capabilities::WRITE),
-                    actual: u64::from(Capabilities::READ_ONLY.0),
-                });
-            }
-            let (index, generation) = decode_cbgr_ref(reference);
-            if index as usize >= state.registers.top() {
-                return Err(invalid());
-            }
-            validate_cbgr_generation(state, index, generation)?;
+        if let Some(index) = live_register_slot(state, reference)? {
+            require_reference_write(state, reference)?;
             return Ok(Self::Register(index));
         }
         if let Some((pointer, encoding)) = state.heap.mutable_projection_storage(reference)? {
@@ -417,7 +415,9 @@ pub(super) fn require_reference_write(state: &super::super::super::state::Interp
 }
 
 fn require_reference_capability(state: &InterpreterState, reference: Value, required: u16) -> InterpreterResult<()> {
-    let actual = if let Some(caps) = state.heap.projection_capabilities(reference)? { caps
+    let actual = if is_cbgr_ref(&reference) {
+        if is_cbgr_ref_mutable(reference) { Capabilities::MUT_EXCLUSIVE } else { Capabilities::READ_ONLY }
+    } else if let Some(caps) = state.heap.projection_capabilities(reference)? { caps
     } else if reference.is_thin_ref() {
         state.heap.thin_ref(reference)?.capabilities()
     } else if reference.is_fat_ref() {

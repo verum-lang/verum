@@ -799,6 +799,16 @@ impl<'a> Validator<'a> {
         let func_name = format!("fn#{}@0x{:x}", func.id.0, instr_start);
 
         match instr {
+            Instruction::RefChecked { dst, src, mutable } | Instruction::RefUnsafe { dst, src, mutable } => {
+                self.check_reg(*dst, max_reg, &func_name);
+                self.check_reg(*src, max_reg, &func_name);
+                if *mutable && self.module.header.version_minor < crate::format::MUTABLE_REFERENCE_TIER_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start,
+                        reason: "mutable checked or unsafe borrow requires VBC 2.74".into(),
+                    });
+                }
+            }
             Instruction::AtomicFence { ordering }
                 if *ordering != 0xff && crate::instruction::MemoryOrdering::from_immediate(*ordering).is_none() =>
             {

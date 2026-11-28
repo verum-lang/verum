@@ -6167,120 +6167,14 @@ fn lower_instruction_impl<'ctx>(
             Ok(())
         }
 
-        // RefChecked: Explicitly Tier 1 (compiler-proven safe)
-        Instruction::RefChecked { dst, src } => {
-            // **T1194 ORDER** — the tier and reference marks used to be
-            // set HERE, at the top, before any of this arm's four
-            // `set_register(dst)` exits. `set_register` now clears
-            // per-value facts, so a mark set first is a mark erased.
-            // They are applied at the arm's single exit instead: four
-            // stores, no early `return`, so one place after all of them
-            // suffices.
-            //
-            // Apply the metadata after the register write, and
-            // the reason those two fields were held back from the four
-            // cleared in 80cc648ec.
-
-            if ctx.is_alloca_mode() {
-                // Same heap-type vs primitive logic as Ref/RefMut
-                let is_heap_type = ctx.is_text_register(src.0)
-                    || ctx.is_string_register(src.0)
-                    || ctx.is_list_register(src.0)
-                    || ctx.is_map_register(src.0)
-                    || ctx.is_set_register(src.0)
-                    || ctx.is_deque_register(src.0)
-                    || ctx.is_btreemap_register(src.0)
-                    || ctx.is_btreeset_register(src.0)
-                    || ctx.is_binaryheap_register(src.0)
-                    || ctx.is_chan_register(src.0)
-                    || ctx.is_struct_register(src.0)
-                    || ctx.is_inline_struct_register(src.0)
-                    || ctx.get_obj_register_type(src.0).is_some();
-
-                if !is_heap_type {
-                    if let Some(alloca_ptr) = ctx.get_alloca_ptr(src.0) {
-                        let slot_i64 = ctx
-                            .builder()
-                            .build_ptr_to_int(alloca_ptr, ctx.types().i64_type(), "refchk_alloca")
-                            .or_llvm_err()?;
-                        ctx.set_register(dst.0, slot_i64.into());
-                    } else {
-                        let ptr = as_ptr(ctx, ctx.get_register(src.0)?, "ptr")?;
-                        ctx.set_register(dst.0, ptr.into());
-                    }
-                } else {
-                    let ptr = as_ptr(ctx, ctx.get_register(src.0)?, "ptr")?;
-                    ctx.set_register(dst.0, ptr.into());
-                }
-            } else {
-                let ptr = as_ptr(ctx, ctx.get_register(src.0)?, "ptr")?;
-                let (builder, cbgr) = ctx.builder_and_cbgr();
-                let ref_val = cbgr.create_ref_checked(builder, ptr, RefTier::Tier1)?;
-                ctx.set_register(dst.0, ref_val.into());
-            }
-            // Propagate inline struct register tracking through checked references.
-            if ctx.is_inline_struct_register(src.0) {
-                ctx.mark_inline_struct_register(dst.0);
-            }
-            // Marks AFTER every store — see the note at this arm's head.
-            ctx.set_register_tier(dst.0, RefTier::Tier1);
-            ctx.register_reference(dst.0, ReferenceInfo::local());
-            Ok(())
+        // Both explicit tiers borrow the VBC register's storage. Its value can
+        // itself be an object address. Taking that address as the referent
+        // would make a whole-value write overwrite the object header.
+        Instruction::RefChecked { dst, src, .. } => {
+            lower_storage_borrow(ctx, *dst, *src, BorrowStorage::ForcedLocal, Some(RefTier::Tier1))
         }
-
-        // RefUnsafe: Explicitly Tier 2 (user-asserted safe)
-        Instruction::RefUnsafe { dst, src } => {
-            // **T1194 ORDER** — same reorder as `RefChecked`, same reason:
-            // the mark goes at the single exit, after all four stores.
-
-            if ctx.is_alloca_mode() {
-                // Same heap-type vs primitive logic as Ref/RefMut
-                let is_heap_type = ctx.is_text_register(src.0)
-                    || ctx.is_string_register(src.0)
-                    || ctx.is_list_register(src.0)
-                    || ctx.is_map_register(src.0)
-                    || ctx.is_set_register(src.0)
-                    || ctx.is_deque_register(src.0)
-                    || ctx.is_btreemap_register(src.0)
-                    || ctx.is_btreeset_register(src.0)
-                    || ctx.is_binaryheap_register(src.0)
-                    || ctx.is_chan_register(src.0)
-                    || ctx.is_struct_register(src.0)
-                    || ctx.is_inline_struct_register(src.0)
-                    || ctx.get_obj_register_type(src.0).is_some();
-
-                if !is_heap_type {
-                    if let Some(alloca_ptr) = ctx.get_alloca_ptr(src.0) {
-                        let slot_i64 = ctx
-                            .builder()
-                            .build_ptr_to_int(
-                                alloca_ptr,
-                                ctx.types().i64_type(),
-                                "refunsafe_alloca",
-                            )
-                            .or_llvm_err()?;
-                        ctx.set_register(dst.0, slot_i64.into());
-                    } else {
-                        let ptr = as_ptr(ctx, ctx.get_register(src.0)?, "ptr")?;
-                        ctx.set_register(dst.0, ptr.into());
-                    }
-                } else {
-                    let ptr = as_ptr(ctx, ctx.get_register(src.0)?, "ptr")?;
-                    ctx.set_register(dst.0, ptr.into());
-                }
-            } else {
-                let ptr = as_ptr(ctx, ctx.get_register(src.0)?, "ptr")?;
-                let (builder, cbgr) = ctx.builder_and_cbgr();
-                let ref_val = cbgr.create_ref_checked(builder, ptr, RefTier::Tier2)?;
-                ctx.set_register(dst.0, ref_val.into());
-            }
-            // Propagate inline struct register tracking through unsafe references.
-            if ctx.is_inline_struct_register(src.0) {
-                ctx.mark_inline_struct_register(dst.0);
-            }
-            // Mark AFTER every store — see the note at this arm's head.
-            ctx.set_register_tier(dst.0, RefTier::Tier2);
-            Ok(())
+        Instruction::RefUnsafe { dst, src, .. } => {
+            lower_storage_borrow(ctx, *dst, *src, BorrowStorage::ForcedLocal, Some(RefTier::Tier2))
         }
 
         // ChkRef: Explicit CBGR validation (always Tier 0)
@@ -44301,7 +44195,7 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
 /// (which resolved the referent type) — their lowering consults nothing but
 /// the opcode.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RefMutReferent {
+enum BorrowStorage {
     /// Untyped `RefMut`: resolve via the heap-type heuristic mark family.
     Heuristic,
     /// `RefLocal`: statically a stack-local scalar slot — alloca-address
@@ -44315,24 +44209,25 @@ enum RefMutReferent {
 /// `RefLocal` (0x7A) — typed split of RefMut: referent is statically a
 /// stack-local scalar slot.  Reuses lower_ref_mut's non-heap branch.
 fn lower_ref_local<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> Result<()> {
-    lower_ref_mut_family(ctx, dst, src, RefMutReferent::ForcedLocal)
+    lower_storage_borrow(ctx, dst, src, BorrowStorage::ForcedLocal, None)
 }
 
 /// `RefObj` (0x7B) — typed split of RefMut: referent is statically a heap
 /// object.  Tier-1 lowering is a pointer MOV (value passthrough).
 fn lower_ref_obj<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> Result<()> {
-    lower_ref_mut_family(ctx, dst, src, RefMutReferent::ForcedObj)
+    lower_storage_borrow(ctx, dst, src, BorrowStorage::ForcedObj, None)
 }
 
 fn lower_ref_mut<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> Result<()> {
-    lower_ref_mut_family(ctx, dst, src, RefMutReferent::Heuristic)
+    lower_storage_borrow(ctx, dst, src, BorrowStorage::Heuristic, None)
 }
 
-fn lower_ref_mut_family<'ctx>(
+fn lower_storage_borrow<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     dst: Reg,
     src: Reg,
-    referent: RefMutReferent,
+    referent: BorrowStorage,
+    declared_tier: Option<RefTier>,
 ) -> Result<()> {
     // Mutable references to local allocations can still use Tier 1
     let has_slot = ctx.get_register_slot(src.0).is_some();
@@ -44353,15 +44248,15 @@ fn lower_ref_mut_family<'ctx>(
         }
     }
 
-    let tier = ctx.get_effective_ref_tier(dst.0);
+    let tier = declared_tier.unwrap_or_else(|| ctx.get_effective_ref_tier(dst.0));
 
     // Resolve the referent class ONCE.  Typed opcodes (Pillar 1) carry the
     // class; only the untyped RefMut falls back to the heuristic mark
     // family (the disease the typed split retires).
     let treat_as_object = match referent {
-        RefMutReferent::ForcedObj => true,
-        RefMutReferent::ForcedLocal => false,
-        RefMutReferent::Heuristic => {
+        BorrowStorage::ForcedObj => true,
+        BorrowStorage::ForcedLocal => false,
+        BorrowStorage::Heuristic => {
             ctx.is_text_register(src.0)
                 || ctx.is_string_register(src.0)
                 || ctx.is_list_register(src.0)
@@ -44410,6 +44305,7 @@ fn lower_ref_mut_family<'ctx>(
                 .or_llvm_err()?;
             let tagged = tag_ref(ctx, slot_i64, "refmut_tagged")?;
             ctx.set_register(dst.0, tagged.into());
+            ctx.set_register_tier(dst.0, tier);
             return Ok(());
         }
     }
@@ -44426,7 +44322,7 @@ fn lower_ref_mut_family<'ctx>(
                     .build_ptr_to_int(alloca_ptr, ctx.types().i64_type(), "refmut_alloca")
                     .or_llvm_err()?;
                 ctx.set_register(dst.0, slot_i64.into());
-                if referent == RefMutReferent::ForcedLocal {
+                if referent == BorrowStorage::ForcedLocal {
                     ctx.record_reference_site(super::native_call::ReferenceSiteKind::SlotOutput(dst.0));
                 }
                 // #18: scalar-slot ref — mark for compare-time deref
@@ -44528,6 +44424,7 @@ fn lower_ref_mut_family<'ctx>(
     }
     // Record RefMut source for backward propagation of type info
     ctx.set_refmut_source(dst.0, src.0);
+    ctx.set_register_tier(dst.0, tier);
     Ok(())
 }
 

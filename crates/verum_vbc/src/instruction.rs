@@ -452,10 +452,10 @@ pub enum Opcode {
     /// Tier-0: identical CBGR register-ref semantics to `RefMut`.  Tier-1:
     /// pointer MOV (value passthrough) — no heap-type heuristics consulted.
     RefObj = 0x7B,
-    /// Reserved CBGR.
-    Cbgr7C = 0x7C,
-    /// Reserved CBGR.
-    Cbgr7D = 0x7D,
+    /// Create a mutable checked reference.
+    RefCheckedMut = 0x7C,
+    /// Create a mutable unsafe reference.
+    RefUnsafeMut = 0x7D,
     /// Reserved CBGR.
     Cbgr7E = 0x7E,
     /// Reserved CBGR.
@@ -10445,7 +10445,9 @@ impl Opcode {
             Opcode::Deref => "DEREF",
             Opcode::DerefMut => "DEREF_MUT",
             Opcode::ChkRef => "CHK_REF",
+            Opcode::RefCheckedMut => "REF_CHECKED_MUT",
             Opcode::RefChecked => "REF_CHECKED",
+            Opcode::RefUnsafeMut => "REF_UNSAFE_MUT",
             Opcode::RefUnsafe => "REF_UNSAFE",
             Opcode::DropRef => "DROP_REF",
             Opcode::CbgrExtended => "CBGR_EXTENDED",
@@ -11346,6 +11348,8 @@ pub enum Instruction {    // ===================================================
         dst: Reg,
         /// Source value register.
         src: Reg,
+        /// Whether this borrow permits writes to its referent.
+        mutable: bool,
     },
     /// Create unsafe (Tier 2) reference.
     RefUnsafe {
@@ -11353,6 +11357,8 @@ pub enum Instruction {    // ===================================================
         dst: Reg,
         /// Source value register.
         src: Reg,
+        /// Whether this borrow permits writes to its referent.
+        mutable: bool,
     },
     /// Drop a value, bumping CBGR generation to invalidate references.
     DropRef {
@@ -15820,24 +15826,26 @@ mod tests {
     #[test]
     fn test_instruction_ref_checked() {
         let instr = Instruction::RefChecked {
+            mutable: false,
             dst: Reg(0),
             src: Reg(1),
         };
 
         assert!(
-            matches!(instr, Instruction::RefChecked { dst, src } if dst == Reg(0) && src == Reg(1))
+            matches!(instr, Instruction::RefChecked { dst, src, mutable: false } if dst == Reg(0) && src == Reg(1))
         );
     }
 
     #[test]
     fn test_instruction_ref_unsafe() {
         let instr = Instruction::RefUnsafe {
+            mutable: false,
             dst: Reg(0),
             src: Reg(1),
         };
 
         assert!(
-            matches!(instr, Instruction::RefUnsafe { dst, src } if dst == Reg(0) && src == Reg(1))
+            matches!(instr, Instruction::RefUnsafe { dst, src, mutable: false } if dst == Reg(0) && src == Reg(1))
         );
     }
 

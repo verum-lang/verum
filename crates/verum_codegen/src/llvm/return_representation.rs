@@ -1060,11 +1060,22 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     };
                     write = Some((*dst, value));
                 }
-                I::RefLocal { dst, src } => {
+                I::RefLocal { dst, src }
+                | I::RefChecked { dst, src, .. }
+                | I::RefUnsafe { dst, src, .. } => {
                     use_input(*src, 8, &state);
-                    let issued_slot = sites.get(&pc).is_some_and(|sites|
-                        sites.contains(&ReferenceSiteKind::SlotOutput(dst.0)));
-                    write = Some((*dst, if issued_slot { R::MutableLocalSlot } else { R::Unknown }));
+                    let slot = if !sites.get(&pc).is_some_and(|sites|
+                        sites.contains(&ReferenceSiteKind::SlotOutput(dst.0)))
+                    {
+                        R::Unknown
+                    } else if matches!(instruction, I::RefChecked { mutable: false, .. }
+                        | I::RefUnsafe { mutable: false, .. })
+                    {
+                        R::SharedLocalSlot
+                    } else {
+                        R::MutableLocalSlot
+                    };
+                    write = Some((*dst, slot));
                 }
                 I::SetF { obj, value, .. } => {
                     use_input(*obj, 1, &state);

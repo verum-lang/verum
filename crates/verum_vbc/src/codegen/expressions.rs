@@ -32586,12 +32586,12 @@ impl VbcCodegen {
                 }
             }
             CbgrTier::Tier1 => {
-                // Compiler-proven safe - emit checked variant (0ns overhead)
-                self.ctx.emit(Instruction::RefChecked { dst, src });
+                // The proof tier elides the generation test and preserves the borrow grant.
+                self.ctx.emit(Instruction::RefChecked { dst, src, mutable: is_mut });
             }
             CbgrTier::Tier2 => {
-                // Unsafe reference - emit unsafe variant (0ns overhead)
-                self.ctx.emit(Instruction::RefUnsafe { dst, src });
+                // The caller supplies the lifetime justification for this tier.
+                self.ctx.emit(Instruction::RefUnsafe { dst, src, mutable: is_mut });
             }
         }
     }

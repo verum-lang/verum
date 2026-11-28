@@ -1280,6 +1280,7 @@ mod cbgr_integration_tests {
         let tier1_instrs = vec![
             // Tier 1: RefChecked, direct Deref
             Instruction::RefChecked {
+                mutable: false,
                 dst: Reg(1),
                 src: Reg(0),
             },
@@ -1293,6 +1294,7 @@ mod cbgr_integration_tests {
         let tier2_instrs = vec![
             // Tier 2: RefUnsafe, direct Deref
             Instruction::RefUnsafe {
+                mutable: false,
                 dst: Reg(1),
                 src: Reg(0),
             },
