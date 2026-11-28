@@ -33,6 +33,20 @@ fn errors(source: &str) -> Vec<String> {
     errors
 }
 
+#[test]
+fn projected_values_use_the_instance_methods_of_their_declared_bounds() {
+    let source = r#"
+        type Render is protocol { fn render(self) -> Int; };
+        type Handler is protocol { type Failure: Render; fn failure(&self) -> Self.Failure; };
+        type Service is protocol { type Worker: Handler; };
+        fn directly<S: Handler>(s: S) -> Int { s.failure().render() }
+        fn nested<S: Service>(value: S.Worker.Failure) -> Int { value.render() }
+    "#;
+    accept(source);
+    reject(&source.replace("type Failure: Render;", "type Failure;"));
+    reject(&source.replace("fn render(self)", "fn render()"));
+}
+
 fn accept(source: &str) { let errors = errors(source); assert!(errors.is_empty(), "{source}\n{errors:#?}"); }
 fn reject(source: &str) { let errors = errors(source); assert!(!errors.is_empty(), "unproved contract accepted: {source}"); }
 fn source(first: &str, second: &str, result: &str) -> String {

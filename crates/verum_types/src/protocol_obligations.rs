@@ -195,6 +195,20 @@ impl ProtocolChecker {
     ) -> Result<bool, Text> {
         Obligations::new(self, ConstraintEnvironment::new(assumptions, &Default::default())).assumption(subject, bound)
     }
+
+    pub(crate) fn projected_value_bounds(
+        &self, subject: &Type, environment: ConstraintEnvironment<'_>,
+    ) -> Result<List<ProtocolBound>, Text> {
+        let mut obligations = Obligations::new(self, environment);
+        let premises = obligations.projection_premises(subject)?;
+        let mut bounds = List::new();
+        for clause in premises.iter().filter(|clause| self.types_structurally_equal(&clause.ty, subject)) {
+            for bound in &clause.bounds {
+                if !bound.is_negative && !bounds.contains(bound) { bounds.push(bound.clone()); }
+            }
+        }
+        Ok(bounds)
+    }
 }
 
 struct Obligations<'a> {
@@ -214,7 +228,7 @@ impl<'a> Obligations<'a> {
     fn same(&self, a: &Type, b: &Type) -> bool {
         self.checker.types_structurally_equal(a, b)
     }
-    fn assumption(&mut self, ty: &Type, expected: &ProtocolBound) -> Result<bool, Text> {
+    fn projection_premises(&mut self, ty: &Type) -> Result<std::borrow::Cow<'a, [WhereClause]>, Text> {
         // Eliminate only the projections on the goal's receiver path. Expanding
         // every associated member would diverge for protocols like Stream.Next: Stream.
         let mut path = Vec::new();
@@ -233,6 +247,11 @@ impl<'a> Obligations<'a> {
                 assumptions.to_mut().push(WhereClause { ty: projection.clone(), bounds });
             }
         }
+        Ok(assumptions)
+    }
+
+    fn assumption(&mut self, ty: &Type, expected: &ProtocolBound) -> Result<bool, Text> {
+        let assumptions = self.projection_premises(ty)?;
         let mut pending: Vec<_> = assumptions
             .iter()
             .flat_map(|clause| {

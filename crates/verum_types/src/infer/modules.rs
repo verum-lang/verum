@@ -17324,7 +17324,7 @@ impl TypeChecker {
         })
     }
 
-    fn resolve_dyn_method(
+    fn resolve_method_from_bounds(
         &mut self,
         receiver: &Type,
         bounds: &[crate::protocol::ProtocolBound],
@@ -17334,8 +17334,9 @@ impl TypeChecker {
         span: Span,
     ) -> Result<Option<InferResult>> {
         use super::protocol_methods::{AppliedProtocolMethod, ProtocolMethodReceiver};
-        let mut candidates: List<AppliedProtocolMethod> = List::new();
+        let mut candidates: List<(AppliedProtocolMethod, &crate::protocol::ProtocolBound)> = List::new();
         for bound in bounds {
+            if bound.is_negative { continue; }
             let owner = self.path_to_string(&bound.protocol);
             if !self.protocol_checker.read().has_protocol(&owner) {
                 self.ensure_stdlib_type_loaded_transitive(&owner);
@@ -17343,33 +17344,36 @@ impl TypeChecker {
             for candidate in self.applied_protocol_methods_in_hierarchy(
                 &owner, &bound.args, ProtocolMethodReceiver::Call(receiver), &method.name, span,
             )? {
-                if !candidates.iter().any(|prior| prior.owner == candidate.owner
+                if candidate.method.receiver_kind().is_some_and(|kind| kind != crate::core_metadata::ReceiverKind::None)
+                    && !candidates.iter().any(|(prior, _)| prior.owner == candidate.owner
                     && prior.arguments.len() == candidate.arguments.len()
                     && prior.arguments.iter().zip(&candidate.arguments).all(|(a, b)|
                         self.protocol_checker.read().types_structurally_equal(a, b)))
                 {
-                    candidates.push(candidate);
+                    candidates.push((candidate, bound));
                 }
             }
         }
-        let selected = match candidates.as_slice() {
+        let (selected, bound) = match candidates.as_slice() {
             [] => return Ok(None),
-            [candidate] => &candidate.method,
+            [(candidate, bound)] => (&candidate.method, *bound),
             _ => return Err(TypeError::OtherWithCodeSpanned {
-                code: "E405".into(), msg: format!("multiple dynamic protocol applications declare method `{method}`").into(), span,
+                code: "E405".into(), msg: format!("multiple protocol applications declare method `{method}`").into(), span,
             }),
         };
-        let signature = self.instantiate_applied_protocol_method(selected, receiver, type_args, span)?;
-        let Type::Function { params, return_type, .. } = signature else {
+        let signature = self.instantiate_bounded_protocol_method(selected, receiver, bound, bounds, type_args, span)?;
+        let Type::Function { params, return_type, .. } = &signature else {
             return Err(TypeError::NotAFunction { ty: signature.to_string().into(), span });
         };
         if params.len() != args.len() {
             return Err(self.arity_error(method.name.clone(), params.len(), args.len(), span));
         }
-        for (arg, param) in args.iter().zip(&params) {
+        for (arg, param) in args.iter().zip(params) {
             self.check_expr(arg, &self.unifier.apply(param))?;
         }
-        Ok(Some(InferResult::method(self.unifier.apply(&return_type), selected.receiver_kind())))
+        let result = self.unifier.apply(return_type);
+        self.type_registry.register_call_target(span, self.unifier.apply(&signature));
+        Ok(Some(InferResult::method(result, selected.receiver_kind())))
     }
 
     fn resolve_method_call(
@@ -17730,9 +17734,19 @@ impl TypeChecker {
         // from the protocol's declared methods. Look up via protocol_checker.
         // ============================================================
         if let Type::DynProtocol { ref bounds } = recv_ty
-            && let Some(result) = self.resolve_dyn_method(&recv_ty, bounds, method, type_args, args, span)?
+            && let Some(result) = self.resolve_method_from_bounds(&recv_ty, bounds, method, type_args, args, span)?
         {
             return Ok(result);
+        }
+
+        if recv_ty.ordinary_projection().is_some() {
+            let (protocols, callables) = self.method_dispatch_premises(span)?;
+            let environment = self.source_type_registration.proof_environment(&protocols, &callables);
+            let bounds = self.protocol_checker.read().projected_value_bounds(&recv_ty, environment)
+                .map_err(|msg| TypeError::OtherWithCodeSpanned { code: "E405".into(), msg, span })?;
+            if let Some(result) = self.resolve_method_from_bounds(&recv_ty, &bounds, method, type_args, args, span)? {
+                return Ok(result);
+            }
         }
 
         if let Some(r) = self.resolve_inherent_and_collection_method(
@@ -17931,7 +17945,7 @@ impl TypeChecker {
                 other => other,
             };
             if let Type::DynProtocol { bounds } = peeled
-                && let Some(result) = self.resolve_dyn_method(peeled, bounds, method, type_args, args, span)?
+                && let Some(result) = self.resolve_method_from_bounds(peeled, bounds, method, type_args, args, span)?
             {
                 return Ok(result);
             }
