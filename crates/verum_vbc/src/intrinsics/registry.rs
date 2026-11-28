@@ -1598,6 +1598,13 @@ impl Intrinsic {
                 | InlineSequenceId::AtomicFetchXor | InlineSequenceId::AtomicExchange, width,
             ) if supports_atomic_storage(u32::from(width) * 8) => IntrinsicCallBound::Synchronous,
             CodegenStrategy::RetainCopy
+            // These operations transfer a slot, form a borrow, or release its
+            // backing storage. None runs the stored value's destructor.
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake
+                | InlineSequenceId::HeapSlotBorrow { .. } | InlineSequenceId::Forget
+                | InlineSequenceId::CbgrDeallocUser,
+            )
             // Constructs a slice descriptor from pointer and length on the
             // calling stack. This bound establishes only absence of suspension.
             | CodegenStrategy::InlineSequence(InlineSequenceId::MakeSlice { .. })

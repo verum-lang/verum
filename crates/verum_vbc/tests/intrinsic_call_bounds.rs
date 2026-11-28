@@ -78,3 +78,17 @@ fn raw_slice_construction_is_synchronous_for_both_permissions() {
         assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Synchronous, "{name}");
     }
 }
+
+#[test]
+fn moving_heap_storage_does_not_invoke_the_stored_value() {
+    for name in [
+        "heap_slot_init", "heap_slot_take", "heap_slot_ref", "heap_slot_mut",
+        "forget", "cbgr_deallocate",
+    ] {
+        let mut intrinsic = lookup_intrinsic(name).expect(name).intrinsic.clone();
+        intrinsic.name = "renamed_operation";
+        assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Synchronous, "{name}");
+        intrinsic.strategy = lookup_intrinsic("drop_in_place").unwrap().intrinsic.strategy.clone();
+        assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Unknown);
+    }
+}
