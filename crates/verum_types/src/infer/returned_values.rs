@@ -28,7 +28,44 @@ struct ReturnedBodyTypes {
 enum CallInputUse {
     Observed,
     Transferred,
+    Enclosed,
     Discarded,
+}
+
+/// An operand used once, as a whole, in a tree of literal constructors.
+/// Repeated operands may be copied. Calls, projections, assignments and dead
+/// intermediate values need their own ownership derivations.
+fn constructor_inputs(body: &ReturnedValue) -> Option<List<bool>> {
+    use ReturnedValueNode as Node;
+    if !body.locals.is_empty() || !body.writes.is_empty()
+        || !matches!(body.nodes.get(body.result)?, Node::Tuple(_) | Node::Record { .. } | Node::Variant { .. })
+    {
+        return None;
+    }
+    let mut used: List<bool> = (0..body.nodes.len()).map(|_| false).collect();
+    used[body.result] = true;
+    for (index, node) in body.nodes.iter().enumerate().rev() {
+        if !used[index] {
+            if matches!(node, Node::Parameter(_) | Node::Receiver) { continue; }
+            return None;
+        }
+        let mut take = |child: usize| {
+            if child >= index || used[child] { return None; }
+            used[child] = true;
+            Some(())
+        };
+        match node {
+            Node::Tuple(parts) | Node::Variant { fields: parts, .. } => {
+                for &child in parts { take(child)?; }
+            }
+            Node::Record { fields, .. } => {
+                for (_, child) in fields { take(*child)?; }
+            }
+            Node::Parameter(_) | Node::Literal(_) => {}
+            _ => return None,
+        }
+    }
+    Some(used)
 }
 
 fn unparen(mut expression: &Expr) -> &Expr {
@@ -1021,6 +1058,7 @@ impl TypeChecker {
         let transferred = derivation.forwarded_parameter()
             .filter(|index| params.get(*index).is_some_and(|parameter|
                 self.protocol_checker.read().types_structurally_equal(parameter, &return_type)));
+        let enclosed = constructor_inputs(&derivation);
 
         // With no operations on its inputs, the body only retires arguments
         // outside the result. Their destructors still require a complete proof.
@@ -1076,6 +1114,8 @@ impl TypeChecker {
                 ReturnedValueNode::Parameter(parameter) => {
                     let usage = if transferred == Some(*parameter) {
                         CallInputUse::Transferred
+                    } else if let Some(inputs) = &enclosed {
+                        if inputs[index] { CallInputUse::Enclosed } else { CallInputUse::Discarded }
                     } else if only_forwards && index != derivation.result {
                         CallInputUse::Discarded
                     } else {
@@ -1304,7 +1344,8 @@ impl TypeChecker {
                         return None;
                     }
                     let declared = self.resolve_to_record_type(ty)?;
-                    if declared.len() != fields.len() {
+                    let mut seen = Set::new();
+                    if declared.len() != fields.len() || !fields.iter().all(|(name, _)| seen.insert(name)) {
                         return None;
                     }
                     fields
@@ -1723,7 +1764,7 @@ impl TypeChecker {
             .is_some()
         {
             origins.push(self.reference_result_origin(argument)?);
-        } else if matches!(usage, CallInputUse::Transferred) {
+        } else if matches!(usage, CallInputUse::Transferred | CallInputUse::Enclosed) {
             // Transfer preserves payload loans; it does not prove that an
             // owned value is independent of its input storage. This operand
             // was evaluated before subsequent arguments and callee writes.

@@ -1221,3 +1221,27 @@ fn discarding_an_unused_aggregate_proves_its_complete_cleanup() {
     let found = errors(&format!("{members} {writes}"), caller);
     assert!(found.iter().any(|error| error.contains("local") && error.contains("does not live long enough")), "{found:?}");
 }
+
+#[test]
+fn nested_constructors_keep_the_loan_inside_each_transferred_input() {
+    let declarations = r#"
+        type Ticket<T> is {public parent:&mut T, public local:&Int};
+        type Routed<T> is Via(T) | Empty;
+        type Parcel<T> is {public route:Routed<(T,Int)>};
+        fn parcel<T>(ticket:T)->Parcel<T> { Parcel {route:Routed.Via((ticket, 5))} }
+    "#;
+    let accepted = errors(declarations, "fn keep(parent:&mut Cell) {
+        let local=7; let ticket=Ticket{parent,local:&local}; let receipt=parcel(ticket); }");
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let escaping = errors(declarations, "fn escape(parent:&mut Cell)->Parcel<Ticket<Cell>> {
+        let local=7; let ticket=Ticket{parent,local:&local}; parcel(ticket) }");
+    assert!(escaping.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{escaping:?}");
+
+    let guarded = format!("{declarations}
+        type Drop is protocol {{fn drop(&mut self);}};
+        implement Drop for Ticket<Cell> {{fn drop(&mut self) {{self.parent.pointer=self.local;}}}}
+        fn discard<T>(value:T, unused:Ticket<Cell>)->Parcel<T> {{Parcel{{route:Routed.Via((value,5))}}}}");
+    let discarded = errors(&guarded, "fn bad(parent:&mut Cell) {
+        let local=7; let ticket=Ticket{parent,local:&local}; let receipt=discard(5,ticket); }");
+    assert!(discarded.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{discarded:?}");
+}
