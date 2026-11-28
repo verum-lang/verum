@@ -1169,3 +1169,33 @@ fn inserting_a_constructed_or_forwarded_payload_requires_its_original_loans() {
         }
     }
 }
+
+#[test]
+fn record_factories_preserve_inputs_with_closed_owned_data() {
+    let factory = r#"
+        type Clock is {public tick:Int};
+        type Limit is Off | At(Clock);
+        type View<T> is {public owner:&mut T, public buffer:&mut Int, public limit:Limit};
+        fn view<T>(owner:&mut T, buffer:&mut Int, limit:Limit)->View<T> {
+            View { owner, buffer, limit }
+        }
+    "#;
+    let caller = "fn use_view(owner:&mut Cell, limit:Limit) { let mut local=7;
+        let value=view(owner, &mut local, limit); }";
+    let found = errors(factory, caller);
+    assert!(found.is_empty(), "{found:?}");
+
+    let escaping = errors(factory, "fn escape(owner:&mut Cell, limit:Limit)->View<Cell> {
+        let mut local=7; view(owner, &mut local, limit) }");
+    assert!(escaping.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{escaping:?}");
+
+    for (factory, guarded_type) in [
+        (factory.to_string(), "Clock"),
+        (factory.replace("tick:Int", "tick:(Int,Int)"), "(Int,Int)"),
+    ] {
+        let declaration = format!("type Drop is protocol {{fn drop(&mut self);}}; {factory}
+            implement Drop for {guarded_type} {{fn drop(&mut self) {{}}}}");
+        let guarded = errors(&declaration, caller);
+        assert!(guarded.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{guarded:?}");
+    }
+}

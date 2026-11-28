@@ -172,7 +172,7 @@ impl TypeChecker {
 
     /// Keep managed values whose cleanup is known, including unused owned
     /// locals. Retiring a reference handle does not drop its referent.
-    fn footprint_cleanup(&mut self, ty: &Type, span: Span) -> bool {
+    pub(in crate::infer) fn footprint_cleanup(&mut self, ty: &Type, span: Span) -> bool {
         let mut pending = List::from_single(self.unifier.apply(ty));
         let mut remaining = MAX_SOURCE_CALL_STEPS;
         while let Some(ty) = pending.pop() {
@@ -187,34 +187,48 @@ impl TypeChecker {
                 return false;
             }
             if self.return_value_has_trivial_cleanup(&ty)
-                || self.write_value_has_structural_cleanup(&ty, span)
+                || self.has_builtin_cleanup(&ty)
             {
                 continue;
             }
             match &ty {
-                Type::Array {
-                    element,
-                    size: Some(_),
-                } => pending.push(element.as_ref().clone()),
-                Type::Tuple(fields) => pending.extend(fields.iter().cloned()),
+                Type::Array { element, size: Some(_) }
+                    if self.write_value_has_no_selected_drop(&ty, span) =>
+                {
+                    pending.push(element.as_ref().clone());
+                }
+                Type::Tuple(fields) if self.write_value_has_no_selected_drop(&ty, span) => {
+                    pending.extend(fields.iter().cloned());
+                }
                 Type::Named { .. } | Type::Generic { .. } => {
                     let Some((name, _)) = self.conversion_nominal_head(&ty) else {
                         return false;
                     };
-                    let Some(source) = self.source_type_registration.completed_declaration(&name)
-                    else {
-                        return false;
-                    };
-                    if source.resource_modifier.is_some()
-                        || !matches!(source.body, TypeDeclBody::Record(_))
+                    if self.declared_runtime_storage_carrier(&name).is_some()
                         || !self.write_value_has_no_selected_drop(&ty, span)
                     {
                         return false;
                     }
-                    let Some(Type::Record(fields)) = self.expand_generic_to_record(&ty) else {
+                    let Some(source) = self.source_type_registration.completed_declaration(&name)
+                    else {
                         return false;
                     };
-                    pending.extend(fields.into_values());
+                    if source.resource_modifier.is_some() {
+                        return false;
+                    }
+                    match &source.body {
+                        TypeDeclBody::Record(_) => {
+                            let Some(Type::Record(fields)) = self.expand_generic_to_record(&ty)
+                            else { return false; };
+                            pending.extend(fields.into_values());
+                        }
+                        TypeDeclBody::Variant(_) => {
+                            let Ok(Type::Variant(cases)) = self.expand_generic_to_variant(&ty)
+                            else { return false; };
+                            pending.extend(cases.into_values());
+                        }
+                        _ => return false,
+                    }
                 }
                 _ => return false,
             }

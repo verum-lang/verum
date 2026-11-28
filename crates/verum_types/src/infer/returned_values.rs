@@ -1024,7 +1024,7 @@ impl TypeChecker {
         // this calling-convention boundary.
         let transferred = derivation.forwarded_parameter()
             .filter(|index| params.get(*index).is_some_and(|parameter|
-                self.types_equivalent(parameter, &return_type)));
+                self.protocol_checker.read().types_structurally_equal(parameter, &return_type)));
 
         // Only result dependencies carry origins out of this invocation.
         // The complete typed graph and every write were checked above; all
@@ -1253,7 +1253,7 @@ impl TypeChecker {
             }
             writes_through_borrow |= through_borrow;
             let slot = expected.get_mut(write.value)?;
-            if slot.as_ref().is_some_and(|previous| previous != &field) {
+            if slot.as_ref().is_some_and(|previous| !self.protocol_checker.read().types_structurally_equal(previous, &field)) {
                 return None;
             }
             *slot = Some(field.clone());
@@ -1309,7 +1309,7 @@ impl TypeChecker {
             };
             for (component, ty) in components {
                 let slot = expected.get_mut(component)?;
-                if slot.as_ref().is_some_and(|known| known != &ty) {
+                if slot.as_ref().is_some_and(|known| !self.protocol_checker.read().types_structurally_equal(known, &ty)) {
                     return None;
                 }
                 *slot = Some(ty);
@@ -1486,7 +1486,7 @@ impl TypeChecker {
             };
             if expected[index]
                 .as_ref()
-                .is_some_and(|expected| expected != &ty)
+                .is_some_and(|expected| !self.protocol_checker.read().types_structurally_equal(expected, &ty))
             {
                 return None;
             }
@@ -1602,6 +1602,20 @@ impl TypeChecker {
         Some(proof.result.clone())
     }
 
+    pub(super) fn has_builtin_cleanup(&self, ty: &Type) -> bool {
+        let primitive = ty.primitive_name().or_else(|| {
+            if !self.has_registered_scalar_storage(ty) { return None; }
+            match ty {
+                Type::Named { path, .. } => path.as_ident().map(|name| name.name.as_str()),
+                Type::Generic { name, .. } => Some(name.as_str()),
+                _ => None,
+            }
+        }).and_then(verum_vbc::TypeId::from_well_known_scalar_name);
+        primitive.and_then(verum_vbc::drop_plan::builtin_drop_plan).is_some_and(|plan| matches!(
+            plan, verum_vbc::drop_plan::DropPlan::Ignore | verum_vbc::drop_plan::DropPlan::Text
+        ))
+    }
+
     /// A closed sum or empty record can retire its components when every case
     /// has a known cleanup operation and the nominal owner has no destructor.
     pub(super) fn write_value_has_structural_cleanup(&mut self, ty: &Type, span: verum_ast::Span) -> bool {
@@ -1612,20 +1626,7 @@ impl TypeChecker {
         while let Some(ty) = pending.pop() {
             let Some(next) = remaining.checked_sub(1) else { return false; };
             remaining = next;
-            let primitive = ty.primitive_name().or_else(|| {
-                if !self.has_registered_scalar_storage(&ty) { return None; }
-                match &ty {
-                    Type::Named { path, .. } => path.as_ident().map(|name| name.name.as_str()),
-                    Type::Generic { name, .. } => Some(name.as_str()),
-                    _ => None,
-                }
-            }).and_then(verum_vbc::TypeId::from_well_known_scalar_name);
-            // A cleanup footprint describes the operation actually executed,
-            // independently of whether copying needs fresh owned storage.
-            if primitive.and_then(verum_vbc::drop_plan::builtin_drop_plan)
-                .is_some_and(|plan| matches!(plan,
-                    verum_vbc::drop_plan::DropPlan::Ignore | verum_vbc::drop_plan::DropPlan::Text))
-            { continue; }
+            if self.has_builtin_cleanup(&ty) { continue; }
             match ty {
                 Type::Named { .. } | Type::Generic { .. } => {
                     let Some((name, _)) = self.conversion_nominal_head(&ty) else { return false; };
@@ -1678,8 +1679,11 @@ impl TypeChecker {
     ) -> Option<List<RecordReceiver>> {
         // Unused owned parameters still execute cleanup; the one whole
         // parameter transferred to the result does not.
-        if (!transferred && !self.return_value_has_trivial_cleanup(ty))
-            || self.deref_adjustments.contains_key(&argument.span)
+        if self.deref_adjustments.contains_key(&argument.span) {
+            return None;
+        }
+        if !transferred && !self.return_value_has_trivial_cleanup(ty)
+            && (self.may_supply_call_borrow(ty) || !self.footprint_cleanup(ty, argument.span))
         {
             return None;
         }
@@ -1691,10 +1695,10 @@ impl TypeChecker {
         let autoref = match &selected {
             Type::Reference { inner, .. }
             | Type::CheckedReference { inner, .. }
-            | Type::UnsafeReference { inner, .. } => inner.as_ref() == &actual,
+            | Type::UnsafeReference { inner, .. } => self.protocol_checker.read().types_structurally_equal(inner, &actual),
             _ => false,
         };
-        if actual != selected && !autoref && !is_shared_reborrow(&actual, &selected) {
+        if !self.protocol_checker.read().types_structurally_equal(&actual, &selected) && !autoref && !is_shared_reborrow(&actual, &selected) {
             tracing::trace!(target: "verum_types::ownership", span = ?argument.span,
                 ?actual, ?selected, "call input has no declaration-preserving adaptation");
             return None;
