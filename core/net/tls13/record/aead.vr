@@ -56,7 +56,7 @@ mount core.net.tls13.record.plaintext.{
     MAX_PLAINTEXT_SIZE, MAX_CIPHERTEXT_SIZE,
     build_inner_plaintext, parse_inner_plaintext, RecordDecodeError,
 };
-mount core.net.tls13.keyschedule.schedule.{SecretBytes};
+mount core.net.tls13.keyschedule.schedule.{SecretBytes, TrafficKeys};
 
 // =============================================================================
 // Error
@@ -130,6 +130,11 @@ public type AeadState is {
 implement AeadState {
     public fn new(kind: AeadKind, key: SecretBytes, iv: [Byte; 12]) -> AeadState {
         AeadState { kind: kind, key: key, iv: iv, seq: 0_u64 }
+    }
+
+    pub(in core.net.tls13) fn from_traffic_keys(kind: AeadKind, keys: TrafficKeys) -> AeadState {
+        let (key, iv) = keys.into_record_material();
+        AeadState.new(kind, key, iv)
     }
 
     /// V8 theorem helper (spec §9): the sequence counter is strictly

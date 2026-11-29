@@ -1,30 +1,36 @@
 // @test: typecheck-pass
-// @skip: T1051 — three typed-session transitions return `Unit` where the
-//   state type is expected. Parked VISIBLY with its real test type rather
-//   than left as `integration`, a type the runner cannot read: an
-//   unreadable spec is skipped without being counted. (T1049)
 // @tier: 0
 // @level: L2
-// @tags: tls13, session, typed-state, phase-2
-// @timeout: 5000
+// @tags: tls13, session, typed-state
 
-// Smoke-checks the new `core.net.tls13.session.*` typed session layer.
-// We only prove the phases compose and the phase-gated methods exist —
-// real handshake IO is covered by the RFC 8448 KAT vectors (see the
-// sibling `rfc8448_*` tests once they land).
+mount core.net.tls13.session.client.{TlsClient, Progress};
+mount core.net.tls13.session.server.{TlsServer, ServerProgress};
+mount core.net.tls13.session.state.{Handshaking, Established, Closed};
+mount core.net.tls13.handshake.server_sm.ServerConnected;
+mount core.net.tls13.error.TlsError;
 
-mount core.*;
-mount core.net.tls13.session.{TlsClient, TlsServer, Handshaking, Established, Closed, Progress, ServerProgress};
-mount core.net.tls13.handshake.{ClientConfig, ServerConfig};
-
-fn main() {
-    // Compile-level proof that the phase phantom types are distinct and
-    // that the session types accept them as generic arguments. We do
-    // not construct real configs here — the goal is to type-check the
-    // surface so the facade stays stable as the handshake driver grows.
-    let _h: Handshaking = ();
-    let _e: Established = ();
-    let _c: Closed = ();
-
-    print("tls13 session phases phantom OK");
+fn drain_client(step: Progress) -> List<Byte> {
+    match step {
+        Progress.Continue(mut client) => client.take_pending(),
+        Progress.Done(mut client) => client.take_pending(),
+    }
 }
+
+fn drain_server(step: ServerProgress) -> List<Byte> {
+    match step {
+        ServerProgress.Continue(mut server) => server.take_pending(),
+        ServerProgress.Done(mut server) => server.take_pending(),
+    }
+}
+
+fn write_client(client: &mut TlsClient<Established>, data: &[Byte]) -> Result<List<Byte>, TlsError> {
+    client.write(data)
+}
+
+fn write_server(server: &mut TlsServer<Established>, data: &[Byte]) -> Result<List<Byte>, TlsError> {
+    server.write(data)
+}
+
+fn summary(server: &TlsServer<Closed>) -> Maybe<&ServerConnected> { server.connected_summary() }
+
+fn main() {}

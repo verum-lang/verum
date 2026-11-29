@@ -64,6 +64,7 @@ mount core.net.tls13.handshake.client_sm.{
 mount core.net.tls13.handshake.messages.{KeyUpdate, KeyUpdateRequest};
 mount core.net.tls13.handshake.resumption.{ClientSession};
 mount core.net.tls13.session.state.{Handshaking, Established, Closed};
+mount core.base.memory.replace;
 
 // =============================================================================
 // TlsClient<S> — parameterised by phase
@@ -72,7 +73,7 @@ mount core.net.tls13.session.state.{Handshaking, Established, Closed};
 /// Shared per-session data. The phase phantom parameter gates which
 /// methods are available through the `implement TlsClient<S>` block.
 public type TlsClient<S> is {
-    /// Phase tag — always `()`, its only purpose is to steer dispatch.
+    /// The phase marker selects which operations this session supports.
     _phase: S,
 
     /// Active handshake SM. Only carries useful data in `Handshaking`.
@@ -110,7 +111,7 @@ implement TlsClient<Handshaking> {
         let sm0 = ClientSm.new(config);
         let (sm1, wire) = sm0.start()?;
         let c = TlsClient {
-            _phase: (),
+            _phase: Handshaking(),
             sm: sm1,
             pending_out: [],
             outbound: Maybe.None,
@@ -129,17 +130,14 @@ implement TlsClient<Handshaking> {
     public fn progress(self, inbound_handshake: &[Byte]) -> Result<Progress, TlsError> {
         let (sm_next, step) = self.sm.on_handshake(inbound_handshake)?;
         let mut pending = self.pending_out;
-        let mut i: Int = 0;
-        while i < step.outbound_handshake.len() {
-            pending.push(step.outbound_handshake[i]);
-            i = i + 1;
-        }
+        let mut flight = step.outbound_handshake;
+        pending.append(&mut flight);
         match step.connected {
             Maybe.Some(conn) => {
                 // Install 1-RTT application-traffic keys.
                 let (out_aead, in_aead) = derive_aead_pair(&conn)?;
                 let established = TlsClient {
-                    _phase: (),
+                    _phase: Established(),
                     sm: sm_next,
                     pending_out: pending,
                     outbound: Maybe.Some(out_aead),
@@ -152,7 +150,7 @@ implement TlsClient<Handshaking> {
             },
             Maybe.None => {
                 let keep = TlsClient {
-                    _phase: (),
+                    _phase: Handshaking(),
                     sm: sm_next,
                     pending_out: pending,
                     outbound: Maybe.None,
@@ -165,18 +163,12 @@ implement TlsClient<Handshaking> {
             },
         }
     }
+}
 
-    /// Drain any outbound handshake bytes queued by `progress()`.
-    /// Idempotent — after draining, the buffer is empty.
+implement<S> TlsClient<S> {
+    /// Take the queued handshake messages, including the client's final Finished.
     public fn take_pending(&mut self) -> List<Byte> {
-        let mut out: List<Byte> = [];
-        let mut i: Int = 0;
-        while i < self.pending_out.len() {
-            out.push(self.pending_out[i]);
-            i = i + 1;
-        }
-        self.pending_out = [];
-        out
+        replace(&mut self.pending_out, [])
     }
 }
 
@@ -229,7 +221,7 @@ implement TlsClient<Established> {
                             ContentType.Handshake => {
                                 let now = Instant.now();
                                 match self.sm.on_post_handshake(bytes.as_slice(), now) {
-                                    Result.Ok(pho) => self.last_pho = Maybe.Some(pho.clone()),
+                                    Result.Ok(pho) => self.last_pho = Maybe.Some(pho),
                                     Result.Err(e) => return Result.Err(e),
                                 }
                                 Result.Ok((ct, bytes))
@@ -246,9 +238,7 @@ implement TlsClient<Established> {
 
     /// Pull + clear the most recent post-handshake outcome.
     public fn last_post_handshake(&mut self) -> Maybe<PostHandshakeOutcome> {
-        let v = self.last_pho.clone();
-        self.last_pho = Maybe.None;
-        v
+        self.last_pho.take()
     }
 
     /// Emit a `close_notify` alert (RFC 8446 §6.1) and transition to
@@ -266,7 +256,7 @@ implement TlsClient<Established> {
             Maybe.None => return Result.Err(TlsError.InternalError(Text.from("outbound keys missing"))),
         };
         let closed = TlsClient {
-            _phase: (),
+            _phase: Closed(),
             sm: ClientSm.ClosedSm,
             pending_out: [],
             outbound: Maybe.None,
@@ -287,9 +277,7 @@ implement TlsClient<Closed> {
     /// Expose any session captured from `NewSessionTicket` during the
     /// connection so callers can persist it for resumption.
     public fn take_session(&mut self) -> Maybe<ClientSession> {
-        let v = self.session.clone();
-        self.session = Maybe.None;
-        v
+        self.session.take()
     }
 }
 
@@ -308,8 +296,8 @@ fn derive_aead_pair(conn: &Connected) -> Result<(AeadState, AeadState), TlsError
     let server_keys: TrafficKeys = server_traffic
         .derive_keys(key_len, iv_len)
         .map_err(|_| TlsError.InternalError(Text.from("server traffic derive")))?;
-    let out_aead = AeadState.new(aead_kind.clone(), client_keys.key.clone(), client_keys.iv);
-    let in_aead  = AeadState.new(aead_kind.clone(), server_keys.key.clone(), server_keys.iv);
+    let out_aead = AeadState.from_traffic_keys(aead_kind.clone(), client_keys);
+    let in_aead  = AeadState.from_traffic_keys(aead_kind, server_keys);
     Result.Ok((out_aead, in_aead))
 }
 

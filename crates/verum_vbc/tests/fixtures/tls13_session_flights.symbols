@@ -1,0 +1,52 @@
+mod.vr
+base/mod.vr Maybe Result Text Byte
+base/maybe.vr Maybe Maybe<T>.is_none Maybe<T>.as_ref Maybe<T>.take
+base/result.vr Result
+base/protocols.vr Clone Clone#clone Drop Drop#drop Index Index#index
+base/memory.vr replace Clone@Shared<T>.clone Shared SharedInner Heap Heap<T>.new
+collections/mod.vr List
+collections/list.vr List List<T>.new List<T>.with_capacity List<T>.push List<T>.len List<T>.as_slice List<T>.clear List<T>.truncate List<T>.free_buffer List<T>.next_cap List<T>.grow List<T>.resize_buffer List<T>.is_empty list_max_len Drop@List<T>.drop
+intrinsics/memory.vr null_ptr_mut list_storage_read list_storage_write list_storage_move list_storage_resize list_storage_stride list_storage_as_slice slice_len
+base/primitives.vr Int.checked_mul
+intrinsics/arithmetic.vr checked_mul
+net/tls13/session/state.vr Closed Established Handshaking
+net/tls13/session/client.vr TlsClient TlsClient<S>.take_pending mount:AeadKind mount:AeadState mount:ClientSession mount:ClientSm mount:Closed mount:Connected mount:Established mount:Handshaking mount:Instant mount:List mount:PostHandshakeOutcome mount:Tls13ClientConfig mount:TlsError mount:TrafficDirection mount:TrafficKeys mount:TrafficSecret mount:replace
+net/tls13/session/server.vr TlsServer TlsServer<Handshaking>.new TlsServer<S>.take_pending TlsServer<Closed>.connected_summary mount:AeadKind mount:AeadState mount:Closed mount:Established mount:Handshaking mount:List mount:ServerConfig mount:ServerConnected mount:ServerSm mount:TlsError mount:TrafficDirection mount:TrafficKeys mount:TrafficSecret mount:replace
+net/tls13/handshake/client_sm.vr ClientSm ClientSm.new Connected PostHandshakeOutcome ConnectedData Tls13ClientConfig Tls13ClientConfig.new WaitServerHello WaitEncryptedExtensions WaitCertOrCr WaitCert WaitCertVerify WaitFinished mount:CertificateRequest mount:CipherSuite mount:ClientSession mount:DhePool mount:Extension mount:HandshakeSecret mount:HashKind mount:Instant mount:KeyShareEntry mount:List mount:MasterSecret mount:NamedGroup mount:ProtocolVersion mount:RsaPssHash mount:RsaPssParams mount:SecretBytes mount:ServerName mount:Sha256 mount:Sha384 mount:Shared mount:SignatureAlg mount:SignatureScheme mount:TlsError mount:TrafficSecret mount:Transcript mount:TrustStore mount:X509Certificate
+net/tls13/handshake/server_sm.vr ServerSm ServerSm.new ServerConnected WaitClientHello ServerConfig CertSigner WaitClientFinished mount:CipherSuite mount:DheKeyPair mount:DhePool mount:Extension mount:HandshakeSecret mount:HashKind mount:KeyShareEntry mount:List mount:MasterSecret mount:NamedGroup mount:ProtocolVersion mount:SecretBytes mount:ServerName mount:Sha256 mount:Sha384 mount:SignatureScheme mount:TlsError mount:TrafficSecret mount:Transcript
+net/tls13/handshake/resumption.vr ClientSession
+net/tls13/cipher_suite.vr AeadKind CipherSuite HashKind
+net/tls13/keyschedule/schedule.vr SecretBytes SecretBytes.from SecretBytes.as_slice TrafficKeys TrafficKeys.into_record_material MasterSecret TrafficSecret HandshakeSecret TrafficPhase TrafficDirection
+net/tls13/record/aead.vr AeadState AeadState.from_traffic_keys AeadState.new AeadState.seq AeadState.per_record_nonce
+net/tls13/record/mod.vr AeadState
+net/tls13/keyschedule/mod.vr TrafficKeys SecretBytes MasterSecret TrafficSecret HandshakeSecret
+security/x509/mod.vr TrustStore X509Certificate
+security/x509/trust_store.vr TrustStore TrustStore.empty
+net/tls13/named_group.vr NamedGroup
+net/tls13/sig_scheme.vr SignatureScheme
+net/tls13/handshake/extension.vr KeyShareEntry Extension ServerName PskKeMode EarlyDataIndication
+security/x509/certificate.vr X509Certificate ParsedCertificate TbsCertificate X509Version
+net/tls13/handshake/transcript.vr Transcript
+net/tls13/handshake/messages.vr CertificateRequest
+net/tls13/error.vr TlsError
+net/tls13/handshake/dhe_pool.vr DhePool DheKeyPair
+time/instant.vr Instant
+security/x509/algorithm.vr SignatureAlg RsaPssParams RsaPssHash PublicKeyAlg EcNamedCurve
+security/x509/name.vr DistinguishedName RelativeDistinguishedName NameAttribute NameAttributeKind
+security/x509/time.vr CertValidity
+security/x509/spki.vr Spki SubjectPublicKey SpkiRsaPublicKey EcPublicKeyBytes Ed25519PublicKeyBytes Ed448PublicKeyBytes X25519PublicKeyBytes X448PublicKeyBytes
+security/x509/ext/mod.vr ExtensionSet RawExtension
+hash/crypto/sha256.vr Sha256
+hash/crypto/sha384.vr Sha384
+net/tls13/version.vr ProtocolVersion
+net/tls13/alert.vr AlertDescription
+security/x509/oid.vr Oid
+encoding/der.vr DerTime
+security/x509/ext/basic_constraints.vr BasicConstraints
+security/x509/ext/key_usage.vr KeyUsage
+security/x509/ext/ext_key_usage.vr ExtKeyUsage ExtKeyUsagePurpose
+security/x509/ext/subject_alt_name.vr SubjectAltName GeneralName
+security/x509/ext/name_constraints.vr NameConstraints GeneralSubtree
+mem/allocator.vr AllocError AllocError.message cbgr_alloc
+text/text.vr Text Text.is_empty Text.len Text.as_ptr Drop@Text.drop
+intrinsics/runtime/text.vr text_byte_len text_as_bytes text_release_storage

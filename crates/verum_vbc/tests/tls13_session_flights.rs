@@ -1,0 +1,120 @@
+//! Exercise the TLS 1.3 session owners and the record keys in both VBC images.
+#![cfg(feature = "codegen")]
+
+#[allow(dead_code)]
+#[path = "fixtures/joined_task.rs"]
+mod joined_task;
+
+const CLIENT: &str = r#"
+mount core.net.tls13.cipher_suite.CipherSuite;
+mount core.net.tls13.named_group.NamedGroup;
+mount core.net.tls13.sig_scheme.SignatureScheme;
+mount core.security.x509.TrustStore;
+
+fn client_flight() -> Int {
+    let config = match Tls13ClientConfig.new("example.test", TrustStore.empty(), [37_u8; 32],
+        [NamedGroup.X25519], [CipherSuite.TlsAes128GcmSha256], [SignatureScheme.Ed25519Scheme], []) {
+        Result.Ok(config) => config,
+        Result.Err(_) => return 0,
+    };
+    let mut client: TlsClient<Handshaking> = TlsClient {
+        _phase: Handshaking(), sm: ClientSm.new(config), pending_out: [],
+        outbound: Maybe.None, inbound: Maybe.None, connected: Maybe.None,
+        last_pho: Maybe.None, session: Maybe.None,
+    };
+    client.pending_out = [20_u8, 0_u8, 255_u8];
+    let first = client.take_pending();
+    let second = client.take_pending();
+    if first.len() == 3 && first[0] == 20 && first[1] == 0 && first[2] == 255
+        && second.is_empty() { 1 } else { 0 }
+}
+"#;
+
+const SERVER: &str = r#"
+mount core.net.tls13.handshake.server_sm.waiting_test_server;
+
+fn server_flight() -> Int {
+    let mut server = waiting_test_server();
+    if !server.take_pending().is_empty() { return 0; }
+    server.pending_out = [2_u8, 0_u8, 255_u8];
+    let sent = server.take_pending();
+    if sent.len() == 3 && sent[0] == 2 && sent[1] == 0 && sent[2] == 255
+        && server.take_pending().is_empty() { 1 } else { 0 }
+}
+"#;
+
+const SERVER_CONFIG: &str = r#"
+mount core.net.tls13.session.server.TlsServer;
+mount core.net.tls13.session.state.Handshaking;
+
+type IdleSigner is { marker: Byte };
+implement CertSigner for IdleSigner {
+    fn sign(&self, scheme: SignatureScheme, input: &[Byte]) -> Result<List<Byte>, TlsError> { panic("idle server requested a signature") }
+    fn scheme(&self) -> SignatureScheme { panic("idle server selected a signature") }
+}
+type IdleKeySource is { marker: Byte };
+implement DhePool for IdleKeySource {
+    fn take(&mut self, group: NamedGroup) -> Result<DheKeyPair, TlsError> { panic("idle server requested a key share") }
+}
+pub(in core.net.tls13) fn waiting_test_server() -> TlsServer<Handshaking> {
+    let config = ServerConfig {
+        cert_chain: [], signer: Heap.new(IdleSigner { marker: 1_u8 }) as Heap<dyn CertSigner>,
+        dhe_pool: Heap.new(IdleKeySource { marker: 2_u8 }) as Heap<dyn DhePool>,
+        random: [69_u8; 32], accepted_groups: [NamedGroup.X25519],
+        alpn_prefs: [], suites: [CipherSuite.TlsAes128GcmSha256],
+    };
+    TlsServer.new(config)
+}
+"#;
+
+const KEYS: &str = r#"
+pub(in core.net.tls13) fn test_traffic_keys(byte: Byte, end: Byte) -> TrafficKeys {
+    let mut key: List<Byte> = [];
+    let mut i: Int = 0;
+    while i < 16 { key.push(byte); i = i + 1; }
+    let mut iv: [Byte; 12] = [0; 12];
+    iv[11] = end;
+    TrafficKeys { key: SecretBytes.from(key), iv: iv }
+}
+"#;
+
+const DIRECTIONS: &str = r#"
+mount core.net.tls13.keyschedule.schedule.test_traffic_keys;
+
+fn record_directions() -> Int {
+    let mut client = AeadState.from_traffic_keys(AeadKind.Aes128Gcm, test_traffic_keys(203, 16));
+    let server = AeadState.from_traffic_keys(AeadKind.Aes128Gcm, test_traffic_keys(17, 128));
+    let client_key = client.key.as_slice();
+    let server_key = server.key.as_slice();
+    if client_key.len() != 16 || client_key[15] != 203 || server_key.len() != 16
+        || server_key[0] != 17 || client.seq() != 0 || server.seq() != 0 { return 0; }
+    let first = client.per_record_nonce();
+    client.seq = 257_u64;
+    let next = client.per_record_nonce();
+    let peer = server.per_record_nonce();
+    if first[10] == 0 && first[11] == 16 && next[10] == 1 && next[11] == 17
+        && peer[10] == 0 && peer[11] == 128 && server.seq() == 0 { 1 } else { 0 }
+}
+"#;
+
+#[test]
+fn sessions_transfer_pending_flights_and_keep_record_directions_independent() {
+    let image = joined_task::module_with_source_probes(
+        include_str!("fixtures/tls13_session_flights.symbols"),
+        &[
+            ("net/tls13/session/client.vr", CLIENT),
+            ("net/tls13/session/server.vr", SERVER),
+            ("net/tls13/handshake/server_sm.vr", SERVER_CONFIG),
+            ("net/tls13/keyschedule/schedule.vr", KEYS),
+            ("net/tls13/record/aead.vr", DIRECTIONS),
+        ],
+        &[],
+    );
+    for function in [
+        "core.net.tls13.session.client.client_flight",
+        "core.net.tls13.session.server.server_flight",
+        "core.net.tls13.record.aead.record_directions",
+    ] {
+        joined_task::check_both_images(image.clone(), function, 1);
+    }
+}

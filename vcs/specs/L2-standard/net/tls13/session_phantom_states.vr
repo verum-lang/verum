@@ -20,16 +20,16 @@
 mount core.net.tls13.session.state.{Handshaking, Established, Closed};
 
 fn phantoms_constructible() {
-    let _h: Handshaking = ();
-    let _e: Established = ();
-    let _c: Closed      = ();
+    let _h: Handshaking = Handshaking();
+    let _e: Established = Established();
+    let _c: Closed      = Closed();
 }
 
 fn phantoms_are_nominally_distinct() {
     type Phase<S> is { marker: S };
-    let _ph: Phase<Handshaking> = Phase { marker: () };
-    let _pe: Phase<Established> = Phase { marker: () };
-    let _pc: Phase<Closed>      = Phase { marker: () };
+    let _ph: Phase<Handshaking> = Phase { marker: Handshaking() };
+    let _pe: Phase<Established> = Phase { marker: Established() };
+    let _pc: Phase<Closed>      = Phase { marker: Closed() };
 }
 
 @main

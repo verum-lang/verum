@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: tls13, session, visibility
+// @expected-error: E400
+// @expected-error-count: 1
+
+// Application data requires an established client.
+mount core.net.tls13.session.state.Handshaking;
+mount core.net.tls13.session.client.TlsClient;
+mount core.net.tls13.error.TlsError;
+
+pub fn early_client(s: &mut TlsClient<Handshaking>, p: &[Byte]) -> Result<List<Byte>, TlsError> { s.write(p) }
+
+fn main() {}

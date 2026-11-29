@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: tls13, session, visibility
+// @expected-error: E400
+// @expected-error-count: 1
+
+// A consumer outside TLS cannot extract the traffic key and IV.
+mount core.net.tls13.keyschedule.schedule.{TrafficKeys, SecretBytes};
+
+pub fn extract(keys: TrafficKeys) -> (SecretBytes, [Byte; 12]) { keys.into_record_material() }
+
+fn main() {}

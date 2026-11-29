@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: tls13, session, visibility
+// @expected-error: E400
+// @expected-error-count: 1
+
+// A closed server has no application writer.
+mount core.net.tls13.session.state.Closed;
+mount core.net.tls13.session.server.TlsServer;
+mount core.net.tls13.error.TlsError;
+
+pub fn closed_server(s: &mut TlsServer<Closed>, p: &[Byte]) -> Result<List<Byte>, TlsError> { s.write(p) }
+
+fn main() {}

@@ -296,6 +296,12 @@ public type TrafficKeys is {
     iv:  [Byte; 12],
 };
 
+implement TrafficKeys {
+    pub(in core.net.tls13) fn into_record_material(self) -> (SecretBytes, [Byte; 12]) {
+        (self.key, self.iv)
+    }
+}
+
 implement TrafficSecret {
     /// Expand a protocol label under the negotiated traffic hash.
     pub(in core.net) fn expand_traffic_label(&self, label: &[Byte], out_len: Int) -> Result<List<Byte>, HkdfError> {
