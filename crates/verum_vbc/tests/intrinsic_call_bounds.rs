@@ -103,3 +103,17 @@ fn moving_heap_storage_does_not_invoke_the_stored_value() {
         assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Unknown);
     }
 }
+
+#[test]
+fn list_storage_operations_exclude_suspension_without_certifying_element_cleanup() {
+    for name in ["null_ptr", "null_ptr_mut"] {
+        assert_eq!(lookup_intrinsic(name).unwrap().intrinsic.call_bound(), IntrinsicCallBound::Pure);
+    }
+    for name in ["list_storage_stride", "list_storage_read", "list_storage_write", "list_storage_resize"] {
+        let mut operation = lookup_intrinsic(name).unwrap().intrinsic.clone();
+        operation.name = "unrelated_surface_name";
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Synchronous, "{name}");
+        operation.strategy = lookup_intrinsic("drop_in_place").unwrap().intrinsic.strategy.clone();
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Unknown);
+    }
+}

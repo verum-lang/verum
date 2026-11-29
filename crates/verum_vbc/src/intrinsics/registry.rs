@@ -1566,7 +1566,8 @@ impl Intrinsic {
             CodegenStrategy::CompileTimeConstant
             | CodegenStrategy::TargetHasAtomic | CodegenStrategy::TargetHasFeature
             | CodegenStrategy::TypeLayout(_) | CodegenStrategy::TypeIdentity
-            | CodegenStrategy::TypeInspect(_) => IntrinsicCallBound::Pure,
+            | CodegenStrategy::TypeInspect(_)
+            | CodegenStrategy::InlineSequence(InlineSequenceId::NullPtr) => IntrinsicCallBound::Pure,
             // Both tiers compute the result from scalar operands and construct
             // a fresh Maybe value. Overflow is represented in that value; the
             // allocation can fail, but no callback or external state is read.
@@ -1613,6 +1614,12 @@ impl Intrinsic {
             // Constructs a slice descriptor from pointer and length on the
             // calling stack. This bound establishes only absence of suspension.
             | CodegenStrategy::InlineSequence(InlineSequenceId::MakeSlice { .. })
+            // These operations inspect or transfer List storage directly. Resizing
+            // copies the initialized bytes, and a slot write leaves cleanup to the caller.
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::ListStorageStride | InlineSequenceId::ListStorageRead
+                | InlineSequenceId::ListStorageWrite | InlineSequenceId::ListStorageResize,
+            )
             // Raw scalar accesses return directly after one integer load or
             // store. Memory contents and access faults remain observable.
             | CodegenStrategy::InlineSequence(
