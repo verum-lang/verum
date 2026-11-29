@@ -1,0 +1,33 @@
+module stored;
+mount core.base.protocols.Drop;
+
+type Token is { value: Int };
+static mut DROPS: Int = 0;
+implement Drop for Token {
+    fn drop(&mut self) { unsafe { DROPS = DROPS + 1; } }
+}
+
+type Callbacks is { first: fn(Int) -> Int, second: fn(Int) -> Int };
+type Job is { callbacks: Callbacks };
+fn plain(n: Int) -> Int { n + 3 }
+fn wrong_input(flag: Bool) -> Int { if flag { 1 } else { 2 } }
+fn wrong_output(n: Int) -> Bool { n == 6 }
+fn wrap(callbacks: Callbacks) -> Job { Job { callbacks } }
+fn make(shift: Int) -> Job {
+    let token = Token { value: shift };
+    wrap(Callbacks { first: |n: Int| n + token.value, second: plain })
+}
+fn invoke(job: Job, n: Int) -> Int {
+    let callbacks = &job.callbacks;
+    (callbacks.second)((callbacks.first)(n))
+}
+fn main() -> Int {
+    {
+        let original = make(10);
+        let copied = original;
+        if unsafe { DROPS } != 1 { return 1; }
+        if invoke(copied, 60) != 73 || invoke(original, 61) != 74 { return 2; }
+    }
+    if unsafe { DROPS } != 2 { return 3; }
+    73
+}

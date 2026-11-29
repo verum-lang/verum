@@ -233,8 +233,10 @@ fn with_native_options(
         let counter = native.get_global("verum_ir_generation_counter").unwrap();
         counter.set_initializer(&context.i64_type().const_int(initial, false));
     }
-    if native.get_function("app.specimen").is_some() {
-        publish_wrapper(&context, native, "app.specimen", "specimen");
+    for (declared, exported) in [("app.specimen", "specimen"), ("app.dispose", "dispose")] {
+        if native.get_function(declared).is_some() {
+            publish_wrapper(&context, native, declared, exported);
+        }
     }
     Target::initialize_native(&InitializationConfig::default()).unwrap();
     let triple = TargetMachine::get_default_triple();
@@ -272,8 +274,10 @@ fn with_native_options(
         "-Wl,-exported_symbol,_deallocate",
         "-Wl,-exported_symbol,_release_object",
     ]);
-    if native.get_function("specimen").is_some() {
-        linker.arg("-Wl,-exported_symbol,_specimen");
+    for name in ["specimen", "dispose"] {
+        if native.get_function(name).is_some() {
+            linker.arg(format!("-Wl,-exported_symbol,_{name}"));
+        }
     }
     let linked = linker.arg("-o").arg(&image).output().unwrap();
     assert!(
@@ -349,6 +353,43 @@ fn native_late_shared_overflow_rolls_back_before_publication() {
                 assert_eq!(*inner.add(2), 73);
             }
             deallocate(inner.cast());
+        }
+    });
+}
+
+#[test]
+fn nested_callable_refusal_preserves_existing_owners_and_output() {
+    let source = r#"
+        type CallbackPair is { left: fn(Int)->Int, right: fn(Int)->Int };
+        fn specimen() -> fn(Int)->Int {
+            let delta = 3;
+            |n: Int| n + delta
+        }
+        fn dispose(callback: fn(Int)->Int) {}
+    "#;
+    with_native_options("CallbackPair", None, source, |wire, copy, _, _, _, library| {
+        // SAFETY: specimen forms an owning native callback. Both slots are
+        // checked against that ABI. Only the counter is modified to exercise
+        // overflow, while the original owner stays live until dispose.
+        unsafe {
+            let create = library.get::<unsafe extern "C" fn() -> *mut u8>(b"specimen").unwrap();
+            let dispose = library.get::<unsafe extern "C" fn(*mut u8)>(b"dispose").unwrap();
+            let callback = create();
+            let count = callback.add(verum_codegen::llvm::runtime::RuntimeLowering::CLOSURE_SIZE as usize)
+                .cast::<u32>();
+            assert_eq!(*count, 1);
+            let owner = owner(wire, "CallbackPair");
+            let forged = object(owner, &[callback as u64, 1]);
+            let mut output = 919;
+            assert_eq!(copy(forged.as_ptr() as u64, &mut output, 1000, 1000), CopyFailure::InvalidStorage as u32);
+            assert_eq!((*count, output), (1, 919));
+
+            let repeated = object(owner, &[callback as u64, callback as u64]);
+            *count = u32::MAX - 1;
+            assert_eq!(copy(repeated.as_ptr() as u64, &mut output, 1000, 1000), CopyFailure::RetainRefused as u32);
+            assert_eq!((*count, output), (u32::MAX - 1, 919));
+            *count = 1;
+            dispose(callback);
         }
     });
 }

@@ -2464,15 +2464,27 @@ fn validate_stored_callback(ctx: &FunctionContext<'_, '_>, carrier: PointerValue
 
 fn check_stored_contract(ctx: &FunctionContext<'_, '_>, carrier: PointerValue<'_>, expected: &TypeRef,
     arguments: Option<&verum_vbc::instruction::RegRange>) -> Result<()> {
-    let module = ctx.vbc_module().or_internal("typed callback requires VBC declarations")?;
     let registry = ctx.callable_entries.and_then(|entries| entries.borrow().registry)
         .or_internal("typed callback requires its module's formation registry")?;
     let lookup = if arguments.is_some() { registry.lookup } else { registry.owned };
     let issued = ctx.builder().build_call(lookup, &[carrier.into()], "closure_producer")
         .or_llvm_err()?.basic_value_or("formation identity")?.into_int_value();
-    let mut cases = verum_common::List::new();
     let accepted = ctx.llvm_context().append_basic_block(ctx.function(), "closure_signature_accepted");
     let refused = ctx.llvm_context().append_basic_block(ctx.function(), "closure_signature_refused");
+    let cases: verum_common::List<_> = compatible_stored_targets(ctx, expected, arguments)?
+        .into_iter().map(|id| (ctx.types().i64_type().const_int(id, false), accepted)).collect();
+    ctx.builder().build_switch(issued, refused, &cases).or_llvm_err()?;
+    ctx.builder().position_at_end(refused);
+    emit_runtime_abort(ctx, "stored callable has no compatible live formation", "callable_contract")?;
+    ctx.builder().build_unreachable().or_llvm_err()?;
+    ctx.builder().position_at_end(accepted);
+    Ok(())
+}
+
+fn compatible_stored_targets(ctx: &FunctionContext<'_, '_>, expected: &TypeRef,
+    arguments: Option<&verum_vbc::instruction::RegRange>) -> Result<verum_common::List<u64>> {
+    let module = ctx.vbc_module().or_internal("typed callback requires VBC declarations")?;
+    let mut targets = verum_common::List::new();
     for declaration in &module.functions {
         if !matches!(expected, TypeRef::Function {params, ..} if declaration.callable_parameter_count() == Some(params.len())) { continue; }
         let captures = usize::from(declaration.closure_capture_count.unwrap_or(0));
@@ -2487,14 +2499,9 @@ fn check_stored_contract(ctx: &FunctionContext<'_, '_>, carrier: PointerValue<'_
                 && matches!(ty, TypeRef::Reference {inner, ..} if inner.base_type_id()
                     .and_then(|id| module.get_type(id)).is_some_and(|ty| matches!(ty.kind,
                         verum_vbc::types::TypeKind::Record | verum_vbc::types::TypeKind::Sum)))) { continue; }
-        cases.push((ctx.types().i64_type().const_int(u64::from(declaration.id.0) + 1, false), accepted));
+        targets.push(u64::from(declaration.id.0) + 1);
     }
-    ctx.builder().build_switch(issued, refused, &cases).or_llvm_err()?;
-    ctx.builder().position_at_end(refused);
-    emit_runtime_abort(ctx, "stored callable has no compatible live formation", "callable_contract")?;
-    ctx.builder().build_unreachable().or_llvm_err()?;
-    ctx.builder().position_at_end(accepted);
-    Ok(())
+    Ok(targets)
 }
 
 /// Keep a writable element cell available for whole-place assignment. Its

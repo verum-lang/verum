@@ -30,6 +30,8 @@ struct Emitter<'a, 'ctx> {
     journal_len: PointerValue<'ctx>,
     max_work: IntValue<'ctx>,
     counters: Option<(FunctionValue<'ctx>, FunctionValue<'ctx>)>,
+    registry: Option<super::super::callable_registry::Registry<'ctx>>,
+    callable_targets: verum_common::Map<NodeId, List<u64>>,
     callable_roots: List<(NodeId, usize, bool)>,
     root_results: PointerValue<'ctx>,
 }
@@ -1792,14 +1794,13 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
         self.store(frame, 32, self.word(output)?)?;
         self.jump(self.finish)
     }
-    fn callable(&self, frame: PointerValue<'ctx>, node: NodeId) -> Result<()> {
+    fn root_callable_ownership(&self, frame: PointerValue<'ctx>, node: NodeId) -> Result<IntValue<'ctx>> {
         let mut roots = self.callable_roots.iter().filter(|(id, _, _)| *id == node).peekable();
         if roots.peek().is_none() {
             return Err(LlvmLoweringError::unsupported(
                 "native nested callable copy requires its producer-issued environment receipt"));
         }
-        // Only top-level output cells selected by this exact formation have
-        // receipts. A nested field sharing a semantic signature gets none.
+        // Older images supply lexical capture receipts only for these roots.
         let target = self.load(frame, 8)?;
         let mut allowed = self.context.bool_type().const_zero();
         let mut owned = allowed;
@@ -1812,12 +1813,36 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
             }
         }
         self.guard(allowed, "capture_exact_root")?;
+        Ok(owned)
+    }
+
+    fn callable(&self, frame: PointerValue<'ctx>, node: NodeId) -> Result<()> {
         let source = self.load(frame, 0)?;
+        let pointer = self.pointer(source)?;
+        let owned = if let Some(registry) = self.registry {
+            // Lookup compares registry addresses before reading any incoming
+            // carrier. Borrow-only formations cannot match an owning signature.
+            let issued = self.builder.build_call(registry.owned, &[pointer.into()], "copy_callable_formation")
+                .or_llvm_err()?.basic_value_or("callable formation")?.into_int_value();
+            let valid = self.block("copy_callable_valid");
+            let targets = self.callable_targets.get(&node).or_internal("missing callable copy declaration")?;
+            let cases: List<_> = targets.iter().map(|&target| (self.integer(target), valid)).collect();
+            self.builder.build_switch(issued, self.fail, &cases).or_llvm_err()?;
+            self.builder.position_at_end(valid);
+            // Only an owning NewClosure with captures issues a lifecycle
+            // adapter and an initialized owner counter. Stage that counter so
+            // all fields retain together, including rollback on refusal.
+            let adapter = self.builder.build_call(registry.lifecycle, &[pointer.into()], "copy_callable_lifecycle")
+                .or_llvm_err()?.basic_value_or("callable lifecycle")?.into_int_value();
+            self.builder.build_int_compare(IntPredicate::NE, adapter, self.integer(0), "copy_callable_owned")
+                .or_llvm_err()?
+        } else {
+            self.root_callable_ownership(frame, node)?
+        };
         let retain = self.block("capture_stage_retain");
         let done = self.block("capture_ready");
         self.builder.build_conditional_branch(owned, retain, done).or_llvm_err()?;
         self.builder.position_at_end(retain);
-        let pointer = self.pointer(source)?;
         self.guard(self.builder.build_is_not_null(pointer, "capture_present").or_llvm_err()?, "capture_live")?;
         let counter = self.address(pointer, self.integer(RuntimeLowering::CLOSURE_OWNER_OFFSET))?;
         self.journal_room()?;
@@ -2039,7 +2064,16 @@ fn lower_roots<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
     uncommitted_allocation: Option<(PointerValue<'ctx>, u64)>,
 ) -> Result<List<IntValue<'ctx>>> {
     let module = ctx.vbc_module().or_internal("typed copy requires declarations")?;
-    let counters = if callable_roots.iter().any(|(_, _, owns)| *owns) || plan
+    let registry = ctx.callable_entries.and_then(|entries| entries.borrow().registry);
+    let mut callable_targets = verum_common::Map::new();
+    if registry.is_some() {
+        for (index, node) in plan.nodes.iter().enumerate() {
+            if let CopyNode::Callable(signature) = node {
+                callable_targets.insert(NodeId(index), super::compatible_stored_targets(ctx, signature, None)?);
+            }
+        }
+    }
+    let counters = if !callable_targets.is_empty() || callable_roots.iter().any(|(_, _, owns)| *owns) || plan
         .nodes
         .iter()
         .any(|node| matches!(node, CopyNode::Shared { .. }))
@@ -2143,6 +2177,8 @@ fn lower_roots<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
         journal_len,
         max_work,
         counters,
+        registry,
+        callable_targets,
         callable_roots,
         root_results: result,
     };

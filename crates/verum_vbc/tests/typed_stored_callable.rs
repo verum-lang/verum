@@ -53,3 +53,19 @@ fn old_calls_still_run_and_new_contracts_require_their_version_and_arity() {
         assert!(format!("{errors:?}").contains("closed signature of the declared arity"));
     }
 }
+
+#[test]
+fn records_copy_only_live_owning_callable_formations() {
+    use fixture::NestedFormation::*;
+    for change in [Valid, WrongInput, WrongOutput, Unissued, Borrowed] {
+        let module = fixture::nested_program(change);
+        for image in [wire(&module), module] {
+            let actual = run(image);
+            if matches!(change, Valid) {
+                assert_eq!(actual.unwrap(), 73);
+            } else {
+                assert!(actual.is_err(), "{change:?} returned {actual:?}");
+            }
+        }
+    }
+}

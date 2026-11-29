@@ -31,3 +31,26 @@ fn changing_and_mismatched_stored_callables_execute_their_declared_contract() {
         }
     }
 }
+
+#[test]
+fn native_record_copies_check_the_formation_in_each_field() {
+    use fixture::NestedFormation::*;
+    for change in [Valid, WrongInput, WrongOutput, Unissued, Borrowed] {
+        let out =
+            source_image::execute_module(fixture::wire(&fixture::nested_program(change)), |_| {});
+        let message = String::from_utf8_lossy(&out.stderr);
+        if matches!(change, Valid) {
+            assert_eq!(out.status.code(), Some(73), "{message}");
+        } else {
+            assert!(
+                !out.status.success() && out.status.code() != Some(73),
+                "{change:?}"
+            );
+            assert!(
+                message.contains("typed copy requires valid declared owned storage")
+                    || message.contains("stored callable has no compatible live formation"),
+                "{change:?}: {message}"
+            );
+        }
+    }
+}
