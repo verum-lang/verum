@@ -14,6 +14,27 @@ const TEST: &str =
     "pipeline::source_stdlib_io_tests::source_loader_does_not_read_excluded_artifacts";
 
 #[test]
+fn selected_source_failures_report_the_file_before_registering_any_module() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("core");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.vr"), "module core.a; public type A is {};").unwrap();
+    // Create the later owner first. Parallel parsing must report the same
+    // invalid owner regardless of directory order and worker scheduling.
+    std::fs::write(root.join("c.vr"), "fn broken(").unwrap();
+    let invalid = root.join("b.vr");
+    for contents in [b"fn bad(".as_slice(), &[0xff]] {
+        std::fs::write(&invalid, contents).unwrap();
+        let mut session = Session::new(CompilerOptions::default());
+        let mut pipeline = CompilationPipeline::new_core(&mut session, super::CoreConfig::new(root.clone()));
+        let error = pipeline.load_stdlib_modules_scoped(None).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("core.b") && message.contains("b.vr"), "{message}");
+        assert!(pipeline.session.module_registry().read().is_empty());
+    }
+}
+
+#[test]
 fn source_loader_does_not_read_excluded_artifacts() {
     if let Some(root) = std::env::var_os(CHILD_ROOT) {
         let root = PathBuf::from(root);

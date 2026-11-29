@@ -223,89 +223,36 @@ impl<'s> CompilationPipeline<'s> {
             eprintln!("[phase] load_stdlib_modules: SOURCE LOAD starting");
         }
 
-        let parsed_modules: Vec<(Text, Module, Text)> = {
-            // Parse against this session so imports and diagnostics share each source identity.
-            let stdlib_files = self.discover_stdlib_files(&stdlib_path)?;
-            if stdlib_files.is_empty() {
-                debug!("No .vr files found in core/");
-                return Ok(());
-            }
+        use rayon::prelude::*;
+        let files = self.discover_stdlib_files(&stdlib_path)?;
+        let mut files: List<_> = files.into_iter().map(|file| {
+            (Text::from(Self::stdlib_source_owner(&stdlib_path, &file).to_string()), file)
+        }).collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        info!("Parsing {} selected stdlib modules", files.len());
 
-            info!(
-                "Parsing {} stdlib module(s) (first load, parallel)...",
-                stdlib_files.len()
-            );
+        // Each job reads its source once. Assign session FileIds in lexical
+        // order so scheduling cannot change spans or the first diagnostic.
+        let observed: Vec<_> = files.par_iter().map(|(owner, path)| {
+            std::fs::read_to_string(path)
+                .with_context(|| format!("reading stdlib module {owner} at {}", path.display()))
+        }).collect();
+        let inputs: List<_> = files.into_iter().zip(observed).map(|((owner, path), source)| {
+            let source = source?;
+            let id = self.session.load_file_snapshot(&path, Some(&source))?;
+            Ok((owner, path, id, Text::from(source)))
+        }).collect::<Result<_>>()?;
 
-            // Phase 1: Read all files and compute module paths (parallelizable I/O)
-            use rayon::prelude::*;
-            let file_data: Vec<(Text, String, PathBuf)> = stdlib_files
-                .par_iter()
-                .filter_map(|file_path| {
-                    let module_path_str = Text::from(Self::stdlib_source_owner(&stdlib_path, file_path).to_string());
-                    let source_text = std::fs::read_to_string(file_path).ok()?;
-                    Some((module_path_str, source_text, file_path.clone()))
-                })
-                .collect();
+        let evaluator = self.session.cfg_evaluator();
+        let derive = self.session.language_features().meta.derive;
+        let parsed: Vec<_> = inputs.par_iter().map(|(owner, path, id, source)| {
+            Self::parse_module_file(owner, source.as_str(), *id, evaluator, derive)
+                .with_context(|| format!("preparing stdlib module {owner} at {}", path.display()))
+        }).collect();
+        let modules: List<Module> = parsed.into_iter().collect::<Result<_>>()?;
 
-            // Sort by module path to ensure deterministic registration order.
-            // rayon's par_iter() returns results in arbitrary order depending on
-            // thread scheduling, which caused intermittent type resolution failures
-            // when variant constructors or method tables were populated in different
-            // orders across runs.
-            let mut file_data = file_data;
-            file_data.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-
-            // Phase 2: Parse modules (must be sequential due to shared parser state)
-            //
-            // #111 progress events — emit a tracing::info! at every 10%
-            // boundary AND at the start so the user sees motion instead
-            // of ~80s of silence on a cold cache. The progress log
-            // honours the existing `--verbose` / `RUST_LOG=info` flags;
-            // quiet mode never sees it. The first / last events are
-            // emitted unconditionally so callers always see entry +
-            // exit, regardless of the file count.
-            let total = file_data.len();
-            let progress_step = total.div_ceil(10).max(1);
-            info!(
-                "Parsing stdlib: starting [0/{}]",
-                total
-            );
-            let mut entries = Vec::with_capacity(file_data.len());
-            for (idx, (module_path_str, source_text, file_path)) in file_data.into_iter().enumerate() {
-                let file_id = self.session.load_file_snapshot(&file_path, Some(&source_text))?;
-                match self.parse_module_file(&module_path_str, &source_text, file_id) {
-                    Ok(module) => {
-                        entries.push((
-                            module_path_str.clone(),
-                            module,
-                            Text::from(source_text),
-                        ));
-                    }
-                    Err(e) => {
-                        debug!(
-                            "Failed to parse module {}: {:?}",
-                            module_path_str.as_str(),
-                            e
-                        );
-                    }
-                }
-                let parsed = idx + 1;
-                if parsed == total || parsed.is_multiple_of(progress_step) {
-                    info!(
-                        "Parsing stdlib: [{}/{}] {}",
-                        parsed,
-                        total,
-                        module_path_str.as_str()
-                    );
-                }
-            }
-
-            entries
-        };
-
-        // Register all parsed modules in the session's ModuleRegistry and local modules map
-        for (module_path_str, module, source_text) in &parsed_modules {
-            if self.modules.contains_key(module_path_str) {
+        for ((module_path_str, _, _, source_text), module) in inputs.into_iter().zip(modules) {
+            if self.modules.contains_key(&module_path_str) {
                 continue;
             }
 
@@ -319,10 +266,10 @@ impl<'s> CompilationPipeline<'s> {
                 module_path.clone(),
                 module.clone(),
                 module.file_id,
-                source_text.clone(),
+                source_text,
             );
 
-            match extract_exports_from_module(module, module_id, &module_path) {
+            match extract_exports_from_module(&module, module_id, &module_path) {
                 Ok(export_table) => {
                     let export_count = export_table.len();
                     module_info.exports = export_table;
@@ -343,9 +290,8 @@ impl<'s> CompilationPipeline<'s> {
             }
 
             module_registry.write().register(module_info);
-            self.register_inline_modules(module, &module_path)?;
-            self.modules
-                .insert(module_path_str.clone(), Arc::new(module.clone()));
+            self.register_inline_modules(&module, &module_path)?;
+            self.modules.insert(module_path_str, Arc::new(module));
         }
 
         // After all modules are loaded, resolve re-exports in two phases:
@@ -1258,7 +1204,10 @@ impl<'s> CompilationPipeline<'s> {
         source: &str,
         file_id: FileId,
     ) -> Result<Module> {
-        let mut module = self.parse_module_file(module_path, source, file_id)?;
+        let mut module = Self::parse_module_file(
+            module_path, source, file_id, self.session.cfg_evaluator(),
+            self.session.language_features().meta.derive,
+        )?;
         if matches!(self.build_mode, super::BuildMode::Normal) {
             super::inject_implicit_prelude_mount(&mut module);
         }
@@ -1267,28 +1216,17 @@ impl<'s> CompilationPipeline<'s> {
 
     /// Parse a module and attach its spans to the source file in this session.
     fn parse_module_file(
-        &self,
         module_path: &Text,
         source: &str,
         file_id: FileId,
+        evaluator: &verum_ast::cfg::CfgEvaluator,
+        derive_enabled: bool,
     ) -> Result<Module> {
-        let lexer = Lexer::new(source, file_id);
-
-        let parser = VerumParser::new();
-        let mut module = parser.parse_module(lexer, file_id).map_err(|errors| {
-            for error in &errors {
-                warn!("Module parse error in {}: {}", module_path.as_str(), error);
-            }
-            anyhow::anyhow!(
-                "Parsing module {} failed with {} error(s)",
-                module_path.as_str(),
-                errors.len()
-            )
+        let mut module = VerumParser::new().parse_module_str(source, file_id).map_err(|errors| {
+            let details: List<Text> = errors.iter().map(|error| error.to_string().into()).collect();
+            anyhow::anyhow!("parsing {module_path}: {}", details.join("\n"))
         })?;
-
-        crate::owned_source_semantics::prepare_source_module(
-            &mut module, self.session.cfg_evaluator(), self.session.language_features().meta.derive,
-        )?;
+        crate::owned_source_semantics::prepare_source_module(&mut module, evaluator, derive_enabled)?;
         Ok(module)
     }
 
