@@ -19696,19 +19696,11 @@ impl VbcCodegen {
             }
         }
         let mut pending = vec![(pattern, ty.clone(), List::<PatternProjection>::new())];
+        let mut bindings = List::new();
         while let Some((pattern, ty, path)) = pending.pop() {
             match &pattern.kind {
                 PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None } => {
-                    let Some(binding) = self.ctx.lookup_var(name.as_str()) else { continue };
-                    if path.is_empty() || binding.pattern_alias != Some(super::registers::PatternAlias::Scrutinee) { continue; }
-                    let (reg, id) = (binding.reg, binding.binding_id);
-                    let final_use = names.get(&name.as_str()) == Some(&1);
-                    if let Some(fact) = self.ctx.registers.value_uses.active.get_mut(&reg)
-                        && fact.id == id && (final_use || temporary && (ty.is_generic()
-                            || matches!(fact.discipline, ResourceDiscipline::Affine | ResourceDiscipline::Linear)))
-                    {
-                        fact.retiring_variant_field = Some(RetiringVariantField { owner, projections: path, final_use });
-                    }
+                    bindings.push((name.as_str(), ty, path));
                 }
                 PatternKind::Tuple(parts) => {
                     let TypeRef::Tuple(elements) = ty else { continue };
@@ -19735,7 +19727,41 @@ impl VbcCodegen {
                         pending.push((part, field, child));
                     }
                 }
+                PatternKind::Record { path: tag, fields, .. }
+                | PatternKind::Variant { path: tag, data: Some(VariantPatternData::Record { fields, .. }) }
+                    if self.can_extract_sum_field(&ty) =>
+                {
+                    let Some(verum_ast::PathSegment::Name(name)) = tag.segments.last() else { continue };
+                    let Some(descriptor) = ty.base_type_id().and_then(|id| self.type_by_id(id)) else { continue };
+                    let Some(variant) = self.descriptor_variant(descriptor, name.as_str()) else { continue };
+                    for field in fields {
+                        let Some(index) = variant.fields.iter().position(|slot| {
+                            self.ctx.strings.get(slot.name.0 as usize).is_some_and(|name| name == field.name.as_str())
+                        }) else { continue };
+                        let index = index as u32;
+                        let Some(declaration) = self.projected_variant_field(&ty, variant.tag, index) else { continue };
+                        let mut child = path.clone();
+                        child.push(PatternProjection::Variant(index));
+                        if let Some(nested) = &field.pattern {
+                            pending.push((nested, declaration, child));
+                        } else {
+                            bindings.push((field.name.as_str(), declaration, child));
+                        }
+                    }
+                }
                 _ => {}
+            }
+        }
+        for (name, ty, path) in bindings {
+            let Some(binding) = self.ctx.lookup_var(name) else { continue };
+            if path.is_empty() || binding.pattern_alias != Some(super::registers::PatternAlias::Scrutinee) { continue; }
+            let (reg, id) = (binding.reg, binding.binding_id);
+            let final_use = names.get(&name) == Some(&1);
+            if let Some(fact) = self.ctx.registers.value_uses.active.get_mut(&reg)
+                && fact.id == id && (final_use || temporary && (ty.is_generic()
+                    || matches!(fact.discipline, ResourceDiscipline::Affine | ResourceDiscipline::Linear)))
+            {
+                fact.retiring_variant_field = Some(RetiringVariantField { owner, projections: path, final_use });
             }
         }
     }

@@ -200,6 +200,56 @@ fn a_consuming_call_takes_only_its_selected_temporary_field_on_that_edge() {
 }
 
 #[test]
+fn nested_named_variant_fields_transfer_by_declaration_and_only_on_the_selected_edge() {
+    run(r#"
+        mount core.base.protocols.Drop;
+        type affine Ticket is { weight: Int };
+        static mut dropped: Int = 0;
+        implement Drop for Ticket { fn drop(&mut self) { dropped = dropped + self.weight; } }
+        type Command is Stop | Send { left: Ticket, right: Ticket };
+        type Delivery<T> is Closed | Item(T);
+        fn receive() -> Delivery<Command> {
+            Delivery.Item(Command.Send { left: Ticket { weight: 7 }, right: Ticket { weight: 66 } })
+        }
+        fn finish(ticket: Ticket) -> Int { ticket.weight }
+        fn route(right_side: Bool) -> Int {
+            match receive() {
+                Delivery.Item(Command.Send { right, .. }) if right_side => finish(right),
+                Delivery.Item(Send { left: selected, .. }) => finish(selected),
+                _ => 0,
+            }
+        }
+        fn probe() -> Int {
+            assert_eq(route(true), 66);
+            assert_eq(dropped, 73);
+            dropped = 0;
+            assert_eq(route(false), 7);
+            dropped
+        }
+    "#);
+}
+
+#[test]
+fn a_named_variant_cannot_transfer_an_exclusive_field_from_a_surviving_owner() {
+    for (parameter, subject) in [("Command", "input"), ("&Command", "*input")] {
+        let source = format!(r#"
+            type affine Ticket is {{ weight: Int }};
+            type Command is Stop | Send {{ left: Ticket, right: Ticket }};
+            fn finish(ticket: Ticket) {{}}
+            fn dispatch(input: {parameter}) {{
+                match {subject} {{ Command.Send {{ right, .. }} => finish(right), _ => {{}} }};
+                match {subject} {{ Command.Send {{ left, .. }} => assert_eq(left.weight, 7), _ => {{}} }};
+            }}
+        "#);
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let mut compiler = VbcCodegen::new();
+        canonical_drop::initialize(&mut compiler);
+        let error = compiler.compile_additional_module(&ast).expect_err("outstanding command owner");
+        assert!(error.to_string().contains("still owned by the scrutinee"), "{error}");
+    }
+}
+
+#[test]
 fn consuming_an_arm_field_requires_an_unborrowed_retiring_shell() {
     for (subject, extra, guard) in [
         ("input", "", ""),
