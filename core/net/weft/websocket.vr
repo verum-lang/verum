@@ -88,6 +88,7 @@ mount core.net.websocket.{
     encode as ws_encode, decode as ws_decode,
     WebSocketDecodeResult as DecodeResult,
     WebSocketDecodeError as DecodeError,
+    validate_server_handshake,
 };
 mount core.async.cancellation.{CancellationToken};
 mount core.sync.atomic.{AtomicBool, MemoryOrdering};
@@ -536,14 +537,7 @@ pub async fn run_ws_session<H: WsHandler>(
     };
 
     // 2. Compute accept-key + sub-protocol negotiation.
-    let key = match info.request_headers.get(&"sec-websocket-key") {
-        Maybe.None    => {
-            let _ = write_handshake_failure(&mut stream, 400, "missing Sec-WebSocket-Key").await;
-            return Result.Err(WsError.BadHandshake("missing Sec-WebSocket-Key".into()));
-        }
-        Maybe.Some(k) => k.clone(),
-    };
-    let accept = core.net.websocket.accept_key(&key);
+    let accept = core.net.websocket.accept_key(&info.client_key);
     let chosen_subproto = negotiate_subprotocol(&info.request_headers, &config.offered_subprotocols);
 
     // 3. Emit 101 Switching Protocols.
@@ -564,6 +558,7 @@ pub async fn run_ws_session<H: WsHandler>(
 }
 
 type HandshakeInfo is {
+    client_key: Text,
     path: Text,
     raw_query: Maybe<Text>,
     request_headers: Headers,
@@ -573,20 +568,15 @@ async fn read_handshake(
     stream: &mut TcpStream,
     token: &CancellationToken,
 ) -> Result<HandshakeInfo, Text> {
-    // Post-#316 follow-up: keep the accumulator as `List<Byte>`
-    // directly, mirroring connection.vr's request-buffer fix. Pre-fix
-    // every loop iteration paid a per-byte Int→Byte reconversion of
-    // the entire buffer; post-fix the parser feeds against `&accum`
-    // with no conversion at all.
     let mut parser = HttpParser.request();
     let mut accum: List<Byte> = List.with_capacity(2048);
     loop {
         let mut chunk: List<Byte> = List.with_capacity(1024);
         match stream.read_cancellable(&mut chunk, token).await {
-            Result.Err(_)      => return Result.Err("cancelled".into()),
+            Result.Err(_)      => return Result.Err("cancelled"),
             Result.Ok(Result.Err(e))  => return Result.Err(f"{e}"),
             Result.Ok(Result.Ok(n)) => {
-                if n == 0 { return Result.Err("eof before handshake".into()); }
+                if n == 0 { return Result.Err("eof before handshake"); }
                 for i in 0..n { accum.push(chunk[i]); }
             }
         }
@@ -603,22 +593,12 @@ async fn read_handshake(
         let val = Text.from_utf8_lossy(v.value(&accum));
         headers.append(&k, &val);
     }
-    // Validate upgrade markers. Use eq_ignore_case (#88, ASCII-fast)
-    // and a one-shot lowercase pass for the "Connection" check —
-    // RFC 6455 allows token-list values like "Upgrade, keep-alive",
-    // so we still need a substring match. The single to_lowercase
-    // is paid once per handshake (NOT per row / per request body
-    // operation), so the cost is amortised over the whole upgrade.
-    let is_upgrade = headers.get(&"upgrade")
-        .map(|v| v.eq_ignore_case(&"websocket")).unwrap_or(false);
-    let connection_upgrade = headers.get(&"connection")
-        .map(|v| v.to_lowercase().contains("upgrade")).unwrap_or(false);
-    let ws_version = headers.get(&"sec-websocket-version")
-        .map(|v| v.as_str() == "13").unwrap_or(false);
-    if !is_upgrade || !connection_upgrade || !ws_version {
-        return Result.Err("missing or invalid WS upgrade headers".into());
-    }
+    let client_key = match validate_server_handshake(&headers) {
+        Maybe.Some(key) => key,
+        Maybe.None => return Result.Err("missing or invalid WS upgrade headers"),
+    };
     Result.Ok(HandshakeInfo {
+        client_key: client_key,
         path: path,
         raw_query: raw_query,
         request_headers: headers,
@@ -642,7 +622,7 @@ fn negotiate_subprotocol(req_headers: &Headers, offered: &List<Text>) -> Maybe<T
     for raw in client_offer.split(",") {
         let c = raw.trim();
         for s in offered.iter() {
-            if s == &c { return Maybe.Some(c.into()); }
+            if s == &c { return Maybe.Some(c); }
         }
     }
     Maybe.None
@@ -653,22 +633,12 @@ async fn write_handshake_success(
     accept: &Text,
     subprotocol: &Maybe<Text>,
 ) -> Result<(), IoError> {
-    // Post-#316: assemble the wire response as `List<Byte>` directly.
-    let mut out: List<Byte> = List.with_capacity(256);
-    let lines = f"HTTP/1.1 101 Switching Protocols\r\n\
-                  Upgrade: websocket\r\n\
-                  Connection: Upgrade\r\n\
-                  Sec-WebSocket-Accept: {accept}\r\n";
-    for b in lines.as_bytes().iter() { out.push(*b); }
-    match subprotocol {
-        Maybe.Some(p) => {
-            let extra = f"Sec-WebSocket-Protocol: {p}\r\n";
-            for b in extra.as_bytes().iter() { out.push(*b); }
-        }
-        Maybe.None => {}
+    let mut response = f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n";
+    if subprotocol is Maybe.Some(protocol) {
+        response.push_str(&f"Sec-WebSocket-Protocol: {protocol}\r\n");
     }
-    out.push(0x0D); out.push(0x0A);    // final CRLF
-    stream.write_async(&out).await.map(|_| ())
+    response.push_str(&"\r\n");
+    stream.write_all_bytes(response.as_bytes()).await
 }
 
 async fn write_handshake_failure(
@@ -677,9 +647,7 @@ async fn write_handshake_failure(
     reason: &Text,
 ) -> Result<(), IoError> {
     let body = f"HTTP/1.1 {code} {reason}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
-    let mut out: List<Byte> = List.with_capacity(body.len());
-    for b in body.as_bytes().iter() { out.push(*b); }
-    stream.write_async(&out).await.map(|_| ())
+    stream.write_all_bytes(body.as_bytes()).await
 }
 
 // =============================================================================

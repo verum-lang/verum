@@ -628,27 +628,27 @@ fn parse_method(bytes: &[Byte]) -> Result<Method, HttpParseError> {
         return Result.Err(HttpParseError.InvalidMethod(Text.from_utf8_lossy(bytes)));
     }
     let first = bytes[0];
-    if first == 0x47 && bytes_eq(bytes, METHOD_GET) { return Result.Ok(Method.Get); }      // 'G'
-    if first == 0x48 && bytes_eq(bytes, METHOD_HEAD) { return Result.Ok(Method.Head); }    // 'H'
+    if first == 0x47 && bytes_eq(bytes, &METHOD_GET) { return Result.Ok(Method.Get); }      // 'G'
+    if first == 0x48 && bytes_eq(bytes, &METHOD_HEAD) { return Result.Ok(Method.Head); }    // 'H'
     if first == 0x50 {                                                              // 'P'
-        if bytes_eq(bytes, METHOD_POST) { return Result.Ok(Method.Post); }
-        if bytes_eq(bytes, METHOD_PUT) { return Result.Ok(Method.Put); }
-        if bytes_eq(bytes, METHOD_PATCH) { return Result.Ok(Method.Patch); }
+        if bytes_eq(bytes, &METHOD_POST) { return Result.Ok(Method.Post); }
+        if bytes_eq(bytes, &METHOD_PUT) { return Result.Ok(Method.Put); }
+        if bytes_eq(bytes, &METHOD_PATCH) { return Result.Ok(Method.Patch); }
     }
-    if first == 0x44 && bytes_eq(bytes, METHOD_DELETE) { return Result.Ok(Method.Delete); } // 'D'
-    if first == 0x43 && bytes_eq(bytes, METHOD_CONNECT) { return Result.Ok(Method.Connect); } // 'C'
-    if first == 0x4F && bytes_eq(bytes, METHOD_OPTIONS) { return Result.Ok(Method.Options); } // 'O'
-    if first == 0x54 && bytes_eq(bytes, METHOD_TRACE) { return Result.Ok(Method.Trace); }   // 'T'
+    if first == 0x44 && bytes_eq(bytes, &METHOD_DELETE) { return Result.Ok(Method.Delete); } // 'D'
+    if first == 0x43 && bytes_eq(bytes, &METHOD_CONNECT) { return Result.Ok(Method.Connect); } // 'C'
+    if first == 0x4F && bytes_eq(bytes, &METHOD_OPTIONS) { return Result.Ok(Method.Options); } // 'O'
+    if first == 0x54 && bytes_eq(bytes, &METHOD_TRACE) { return Result.Ok(Method.Trace); }   // 'T'
     Result.Err(HttpParseError.InvalidMethod(Text.from_utf8_lossy(bytes)))
 }
 
 @inline
 fn parse_version(bytes: &[Byte]) -> Result<Version, HttpParseError> {
-    if bytes_eq(bytes, VERSION_HTTP_1_1) { return Result.Ok(Version.Http11); }
-    if bytes_eq(bytes, VERSION_HTTP_1_0) { return Result.Ok(Version.Http10); }
-    if bytes_eq(bytes, VERSION_HTTP_2_0) { return Result.Ok(Version.Http2); }
-    if bytes_eq(bytes, VERSION_HTTP_2)   { return Result.Ok(Version.Http2); }
-    if bytes_eq(bytes, VERSION_HTTP_3)   { return Result.Ok(Version.Http3); }
+    if bytes_eq(bytes, &VERSION_HTTP_1_1) { return Result.Ok(Version.Http11); }
+    if bytes_eq(bytes, &VERSION_HTTP_1_0) { return Result.Ok(Version.Http10); }
+    if bytes_eq(bytes, &VERSION_HTTP_2_0) { return Result.Ok(Version.Http2); }
+    if bytes_eq(bytes, &VERSION_HTTP_2)   { return Result.Ok(Version.Http2); }
+    if bytes_eq(bytes, &VERSION_HTTP_3)   { return Result.Ok(Version.Http3); }
     Result.Err(HttpParseError.InvalidVersion(Text.from_utf8_lossy(bytes)))
 }
 

@@ -16,6 +16,7 @@
 
 mount core.net.websocket.{WsOpcode, CloseCode, accept_key, validate_server_handshake};
 mount core.net.http.Headers;
+mount core.net.http_parser.{HttpParser, ParseProgress};
 
 // =============================================================================
 // WS-1 — WsOpcode wire-byte constants (RFC 6455 §5.2)
@@ -105,6 +106,29 @@ fn opening_headers(connection: &Text, version: &Text) -> Headers {
 fn regression_ws_handshake_uses_the_client_key() {
     let mut headers = opening_headers(&"keep-alive,  UpGrade", &"13");
     headers.append(&"Sec-WebSocket-Key", &"dGhlIHNhbXBsZSBub25jZQ==");
+    match validate_server_handshake(&headers) {
+        Maybe.Some(key) => assert_eq(accept_key(&key), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        Maybe.None => assert(false),
+    }
+    let second = accept_key(&"AQIDBAUGBwgJCgsMDQ4PEA==");
+    assert_eq(second, "C/0nmHhBztSRGR1CwL6Tf4ZjwpY=");
+}
+
+@test
+fn regression_ws_handshake_parses_the_key_from_a_received_byte_list() {
+    let request = b"GET /chat HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    let mut bytes: List<Byte> = List.with_capacity(request.len());
+    for i in 0..request.len() { bytes.push(request[i]); }
+    let mut parser = HttpParser.request();
+    assert(parser.feed(&bytes) is ParseProgress.Done { .. });
+    let views = parser.headers();
+    assert_eq(views.len(), 5);
+    let mut headers = Headers.with_capacity(views.len());
+    for header in views.iter() {
+        let name = Text.from_utf8_lossy(header.key(&bytes));
+        let value = Text.from_utf8_lossy(header.value(&bytes));
+        headers.append(&name, &value);
+    }
     match validate_server_handshake(&headers) {
         Maybe.Some(key) => assert_eq(accept_key(&key), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
         Maybe.None => assert(false),
