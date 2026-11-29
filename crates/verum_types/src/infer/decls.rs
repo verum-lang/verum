@@ -63,8 +63,14 @@ use verum_common::{Heap, List, Map, Maybe, Set, Shared, Text, ToText};
 use verum_modules::{ModulePath, ModuleRegistry, NameResolver, resolve_import, resolver::NameKind};
 
 #[derive(Clone, Copy)]
+pub(super) enum ImplementationReceiver<'a> {
+    Attached(&'a Type),
+    Parameter(usize),
+}
+
+#[derive(Clone, Copy)]
 enum ExpectedImplementation<'a> {
-    Protocol(&'a Text, &'a Type),
+    Protocol(&'a Text, ImplementationReceiver<'a>),
     Inherent(&'a Type),
 }
 
@@ -4394,7 +4400,7 @@ impl TypeChecker {
         &mut self,
         impl_decl: &verum_ast::decl::ImplDecl,
         expected_protocol: &Text,
-        expected_target: &Type,
+        expected_target: ImplementationReceiver<'_>,
     ) -> Result<()> {
         self.register_impl_block_expected(impl_decl, Some(ExpectedImplementation::Protocol(expected_protocol, expected_target)))
     }
@@ -4446,14 +4452,26 @@ impl TypeChecker {
     fn validate_impl_owner(
         &self,
         implementation: &crate::protocol::ProtocolImpl,
-        expected: (&Text, &Type),
+        expected: (&Text, ImplementationReceiver<'_>),
     ) -> Result<()> {
         let protocol = self.path_to_string(&implementation.protocol);
         if &protocol != expected.0 {
             return Err(TypeError::OtherWithCodeSpanned { code: "E405".into(),
                 msg: "source implementation differs from its metadata protocol owner".into(), span: implementation.span });
         }
-        self.validate_impl_target(&implementation.for_type, expected.1, implementation.span)
+        match expected.1 {
+            ImplementationReceiver::Attached(target) => self.validate_impl_target(&implementation.for_type, target, implementation.span),
+            ImplementationReceiver::Parameter(slot) => {
+                if let Some(crate::context::GenericBinder::Type(variable)) = implementation.parameters.get(slot)
+                    && implementation.for_type == Type::Var(*variable)
+                {
+                    return Ok(());
+                }
+                Err(TypeError::OtherWithCodeSpanned {
+                    code: "E405".into(), msg: "open implementation receiver differs from its declared parameter".into(), span: implementation.span,
+                })
+            }
+        }
     }
 
     fn validate_impl_target(&self, actual: &Type, expected: &Type, span: Span) -> Result<()> {
@@ -5305,7 +5323,7 @@ impl TypeChecker {
         owner_frame: &indexmap::IndexMap<Text, Type>,
         impl_where_clauses: List<crate::protocol::WhereClause>,
         type_param_fn_bounds: Map<TypeVar, Type>,
-        expected: Option<(&Text, &Type)>,
+        expected: Option<(&Text, ImplementationReceiver<'_>)>,
     ) -> Result<()> {
         use verum_ast::decl::{FunctionParamKind, ImplItemKind, ImplKind};
         use verum_common::Text;

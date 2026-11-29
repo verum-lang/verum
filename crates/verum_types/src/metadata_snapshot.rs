@@ -147,9 +147,9 @@ pub(crate) fn implementation_index(
         }
         let owner = metadata
             .types
-            .get(&implementation.target_type)
+            .get(implementation.attachment_owner())
             .map(TypeChecker::metadata_declaring_key)
-            .unwrap_or_else(|| implementation.target_type.clone());
+            .unwrap_or_else(|| implementation.attachment_owner().clone());
         index.entry(owner).or_default().push(position);
     }
     Ok(index)

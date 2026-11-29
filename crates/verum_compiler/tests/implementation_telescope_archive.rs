@@ -288,3 +288,42 @@ fn borrowed_receiver_keeps_its_shape_under_the_nominal_attachment_owner() {
         );
     }
 }
+
+#[test]
+fn open_static_implementation_keeps_its_receiver_and_member_across_publication() {
+    let mut module = source_module(r#"
+        module core.impl_telescope;
+        public type Build<A> is protocol { fn build(input:A)->Self; };
+        implement<T> Build<T> for T { fn build(input:T)->T { input } }
+        public type Number is { value:Int };
+        public type Label is { value:Int };
+        implement Build<Number> for Label { fn build(input:Number)->Label { Label { value: input.value } } }
+    "#);
+    let metadata = publish(&module).expect("generic static implementation archive and sidecar");
+    let row = metadata.implementations.iter().find(|row| row.target_type == "T"
+        && row.protocol == "Build").expect("published receiver is the declaration's own parameter");
+    assert_eq!(row.protocol_args.as_slice(), [Text::from("T")]);
+    assert!(!metadata.functions.keys().any(|name| name.ends_with(".T.build")));
+    let client = "mount core.impl_telescope.{Build,Number,Label}; fn bind<A,B:Build<A>>(input:A)->B{B.build(input)}";
+    for eager in [false, true] {
+        for target in ["Number", "Label"] {
+            let good = consumer_errors(&metadata, &format!("{client} fn probe(x:Number)->{target}{{bind<Number,{target}>(x)}}"), eager);
+            assert!(good.is_empty(), "eager={eager} target={target}: {good:?}");
+        }
+        let bad = consumer_errors(&metadata, &format!("{client} fn probe(x:Label)->Number{{bind<Label,Number>(x)}}"), eager);
+        assert!(bad.iter().any(|error| error.contains("Build")), "eager={eager}: {bad:?}");
+    }
+
+    let mut mislabeled = metadata;
+    let row = mislabeled.implementations.iter_mut().find(|row| row.target_type == "T").unwrap();
+    row.target_type = "Number".into();
+    let error = TypeChecker::validate_source_implementation_metadata(Arc::new(mislabeled)).unwrap_err();
+    assert!(error.to_string().contains("open implementation target differs"), "{error}");
+
+    let concrete_method = module.types.iter().flat_map(|ty| &ty.protocols)
+        .find_map(|row| row.methods.first().copied()).unwrap();
+    let open = module.types.iter_mut().flat_map(|ty| &mut ty.blanket_implementations).next().unwrap();
+    open.methods[0] = concrete_method;
+    let error = publish(&module).expect_err("a concrete method cannot supply the generic body's slot");
+    assert!(error.contains("receiver") || error.contains("implementation"), "{error}");
+}

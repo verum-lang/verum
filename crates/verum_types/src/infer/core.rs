@@ -2936,11 +2936,21 @@ impl TypeChecker {
                 verum_common::qualified_name::qualify_module_name(owner, &protocol.name).into()
             }))
             .ok_or_else(|| TypeError::Other("source implementation has no declared protocol owner".into()))?;
-        let target_descriptor = metadata.types.get(&descriptor.target_type)
-            .ok_or_else(|| TypeError::Other("source implementation has no declared target owner".into()))?;
-        let target = Self::metadata_implementation_target(target_descriptor);
+        use super::decls::ImplementationReceiver;
+        let target;
+        let receiver = if let Some((slot, name)) = source.unconstrained_receiver() {
+            if name != descriptor.target_type.as_str() {
+                return Err(TypeError::Other("open implementation target differs from its declaration".into()));
+            }
+            ImplementationReceiver::Parameter(slot)
+        } else {
+            let descriptor = metadata.types.get(&descriptor.target_type)
+                .ok_or_else(|| TypeError::Other("source implementation has no declared target owner".into()))?;
+            target = Self::metadata_implementation_target(descriptor);
+            ImplementationReceiver::Attached(&target)
+        };
         self.with_metadata_implementation_source(source, |checker|
-            checker.register_owned_impl_block(&declaration, &protocol, &target))
+            checker.register_owned_impl_block(&declaration, &protocol, receiver))
     }
 
     /// Check declaration-bearing implementations through the same lazy admission
@@ -2968,7 +2978,7 @@ impl TypeChecker {
         if let Some(error) = checker.take_deferred_errors().into_iter().next() { return Err(error); }
         for (position, implementation) in metadata.implementations.iter().enumerate() {
             if implementation.source_implementation.is_none() { continue; }
-            checker.register_stdlib_impls_for_target(&implementation.target_type);
+            checker.register_stdlib_impls_for_target(implementation.attachment_owner());
             if let Some(error) = checker.take_deferred_errors().into_iter().next() {
                 return Err(error);
             }
@@ -2976,7 +2986,7 @@ impl TypeChecker {
                 return Err(TypeError::Other(format!("{diagnostic:?}").into()));
             }
             let complete = checker.metadata_impl_receipts.get(&position).is_some_and(|registered| {
-                Self::metadata_impl_target_keys(&implementation.target_type, &metadata)
+                Self::metadata_impl_target_keys(implementation.attachment_owner(), &metadata)
                     .iter().all(|key| registered.contains(key))
             });
             if !complete {
@@ -3056,7 +3066,7 @@ impl TypeChecker {
             // associated assignments, and its argless receiver misses generics.
             if self.metadata_impl_receipts.get(&position).is_some_and(
                 |registered| {
-                    Self::metadata_impl_target_keys(&impl_desc.target_type, &metadata)
+                    Self::metadata_impl_target_keys(impl_desc.attachment_owner(), &metadata)
                         .iter()
                         .all(|key| registered.contains(key))
                 },
@@ -3072,7 +3082,7 @@ impl TypeChecker {
                 match result {
                     Ok(()) => {
                         self.metadata_impl_receipts.entry(position).or_default().extend(
-                            Self::metadata_impl_target_keys(&impl_desc.target_type, &metadata));
+                            Self::metadata_impl_target_keys(impl_desc.attachment_owner(), &metadata));
                         proto_deps.push(impl_desc.protocol.clone());
                     }
                     Err(error) => self.deferred_soundness_errors.push(error),
@@ -4896,11 +4906,11 @@ impl TypeChecker {
         // from runtime strings after admitting its declaration-owned telescope.
         let mut admitted_owners = verum_common::Set::new();
         for implementation in metadata.implementations.iter() {
-            let owner = metadata.types.get(&implementation.target_type)
+            let owner = metadata.types.get(implementation.attachment_owner())
                 .map(Self::metadata_declaring_key)
-                .unwrap_or_else(|| implementation.target_type.clone());
+                .unwrap_or_else(|| implementation.attachment_owner().clone());
             if admitted_owners.insert(owner) {
-                self.register_stdlib_impls_for_target(&implementation.target_type);
+                self.register_stdlib_impls_for_target(implementation.attachment_owner());
             }
         }
 

@@ -74,11 +74,12 @@ fn is_superprotocol_edge(
 /// Bootstrap interfaces can omit function bodies. When an implementation
 /// names a materialized source member, its ID must select that declaration,
 /// including the receiver's specialization and lexical module.
-fn validate_implementation_method_ids(module: &VbcModule) -> Result<(), Text> {
+fn validate_implementation_method_ids(module: &VbcModule) -> Result<verum_common::Set<u32>, Text> {
     use verum_ast::decl::ImplItemKind;
+    let mut open_methods = verum_common::Set::new();
     let functions: HashMap<_, _> = module.functions.iter().map(|f| (f.id.0, f)).collect();
     for target in &module.types {
-        for implementation in target.protocols.iter().filter(|entry| !entry.methods.is_empty()) {
+        for implementation in target.protocols.iter().chain(&target.blanket_implementations).filter(|entry| !entry.methods.is_empty()) {
             let Some(source) = &implementation.source_implementation else { continue };
             let declaration = source.declaration()?;
             let members: HashMap<_, _> = declaration.items.iter().filter_map(|item| match &item.kind {
@@ -91,13 +92,14 @@ fn validate_implementation_method_ids(module: &VbcModule) -> Result<(), Text> {
                 // A default supplied by the protocol has its own declaration.
                 let Some(member) = members.get(&signature.name.name) else { continue };
                 let owner = function.origin_module.and_then(|id| module.get_string(id)).unwrap_or(&module.name);
-                if function.parent_type != Some(target.id) || owner != source.origin_module() || *member != signature {
+                if !module.implementation_owns_method_receiver(target, implementation, function) || owner != source.origin_module() || *member != signature {
                     return Err(format!("implementation signature for {} on its declared receiver disagrees with method ID {id}", signature.name.name).into());
                 }
+                if source.unconstrained_receiver().is_some() { open_methods.insert(*id); }
             }
         }
     }
-    Ok(())
+    Ok(open_methods)
 }
 
 /// Executable ABI entries are not all module-level source declarations. These
@@ -178,7 +180,7 @@ fn validate_projection_metadata_carriers(module: &VbcModule) -> Result<(), Text>
             .chain(descriptor.alias_target.iter());
         for ty in types { check(ty, descriptor.source_declaration.is_some())?; }
         // An owner's type declaration is not its implementations' local scope.
-        for implementation in &descriptor.protocols {
+        for implementation in descriptor.protocols.iter().chain(&descriptor.blanket_implementations) {
             for (_, body) in &implementation.associated_types { check(body, implementation.source_implementation.is_some())?; }
         }
     }
@@ -309,7 +311,7 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
         validate_projection_metadata_carriers(&module)?;
         let descriptors: HashMap<_, _> = module.types.iter().map(|ty| (ty.id, ty)).collect();
         for ty in &module.types {
-            for implementation in ty.protocols.iter().filter(|entry| !is_superprotocol_edge(ty, entry)) {
+            for implementation in ty.protocols.iter().chain(&ty.blanket_implementations).filter(|entry| !is_superprotocol_edge(ty, entry)) {
                 if implementation.source_implementation.is_none()
                     && verum_vbc::types::protocol_uses_associated_families(implementation.protocol, |id| descriptors.get(&id).copied()) {
                     return Err("associated family implementation lacks its declaration-owned source telescope".into());
@@ -360,10 +362,10 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
         }
         verum_vbc::callable_identity::validate_module(&module)?;
         validate_callable_publication_authority(&module)?;
-        validate_implementation_method_ids(&module)?;
+        let open_methods = validate_implementation_method_ids(&module)?;
         for function in &module.functions {
             if let Some(signature) = &function.source_signature {
-                verum_ast::source_signature::validate_source_signature(signature, function.parent_type.is_some())?;
+                verum_ast::source_signature::validate_source_signature(signature, function.parent_type.is_some() || open_methods.contains(&function.id.0))?;
                 let name = module.strings.get(function.name)
                     .ok_or_else(|| Text::from("universe signature descriptor has no name"))?;
                 let owner = match function.origin_module {
@@ -376,7 +378,7 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
                     // The validated typed parent supplies lexical ownership;
                     // backend linkage names are not source declaration names.
                     true
-                } else if function.parent_type.is_none() {
+                } else if function.parent_type.is_none() && !open_methods.contains(&function.id.0) {
                     free_function_name_matches_declaration(name, owner, signature.name.name.as_str())
                 } else if function.declaration_identity.is_some() {
                     // validate_module checked the actual FunctionDecl name and
@@ -437,7 +439,7 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
                 archive_type_names.insert(t.id.0, Some(n.to_string()));
             }
         }
-        register_module_metadata(&module, &entry.name, &mut meta, &mut declarations, &mut implementations);
+        register_module_metadata(&module, &entry.name, &mut meta, &mut declarations, &mut implementations, &open_methods);
     }
     meta.implementations = implementations.into_iter().collect();
     reconcile_type_declarations(&mut meta, &declarations);
@@ -690,6 +692,7 @@ fn register_module_metadata(
     meta: &mut CoreMetadata,
     declarations: &mut std::collections::BTreeMap<Text, TypeDescriptor>,
     implementations: &mut IndexSet<ImplementationDescriptor>,
+    open_methods: &verum_common::Set<u32>,
 ) {
     let type_id_to_name: HashMap<u32, String> = module
         .types
@@ -1453,6 +1456,9 @@ fn register_module_metadata(
         }
     }
     for fn_desc in &module.functions {
+        // The implementation telescope publishes its generic member. No
+        // nominal type or module-level declaration owns this executable slot.
+        if open_methods.contains(&fn_desc.id.0) { continue; }
         if fn_desc.closure_capture_count.is_some() {
             // Generated closure bodies have no module-level declaration. The
             // validated role does not remove them from the executable archive.
@@ -2041,7 +2047,7 @@ fn collect_type_impls(
         Some(s) => Text::from(s),
         None => return,
     };
-    for proto_impl in ty.protocols.iter().filter(|entry| !is_superprotocol_edge(ty, entry)) {
+    for proto_impl in ty.protocols.iter().chain(&ty.blanket_implementations).filter(|entry| !is_superprotocol_edge(ty, entry)) {
         // #130 — resolve ProtocolId → protocol name via the
         // module's type table.  Pre-fix this was hardcoded empty
         // and the typechecker's `metadata.implementations` consumer
@@ -2118,7 +2124,8 @@ fn collect_type_impls(
         let descriptor = ImplementationDescriptor {
             source_implementation: proto_impl.source_implementation.clone(),
             protocol: protocol_name,
-            target_type: target_name.clone(),
+            target_type: proto_impl.source_implementation.as_ref().and_then(|source| source.unconstrained_receiver())
+                .map(|(_, name)| Text::from(name)).unwrap_or_else(|| target_name.clone()),
             generic_params,
             where_clause: List::new(),
             associated_types,
