@@ -3154,8 +3154,8 @@ implement<T> FromIterator<T> for List<T> {
 // =============================================================================
 
 implement<T> Extend<T> for List<T> {
-    fn extend<I: Iterator<Item = T>>(&mut self, iter: I) {
-        for item in iter {
+    fn extend<I: Iterator<Item = T>>(&mut self, mut iter: I) {
+        while let Maybe.Some(item) = iter.next() {
             self.push(item);
         }
     }
@@ -3291,7 +3291,7 @@ implement<T> Iterator for IntoList<T> {
             return Maybe.None;
         }
         unsafe {
-            let item = ptr_read(self.list.ptr.offset(self.idx));
+            let item: T = list_storage_read(&self.list, self.idx);
             self.idx = self.idx + 1;
             Maybe.Some(item)
         }
@@ -3310,7 +3310,7 @@ implement<T> DoubleEndedIterator for IntoList<T> {
         }
         self.back = self.back - 1;
         unsafe {
-            Maybe.Some(ptr_read(self.list.ptr.offset(self.back)))
+            Maybe.Some(list_storage_read(&self.list, self.back))
         }
     }
 }
@@ -3333,10 +3333,13 @@ implement<T> IntoIterator for IntoList<T> {
 
 implement<T> Drop for IntoList<T> {
     fn drop(&mut self) {
-        // Drop remaining elements
-        while self.next().is_some() {}
-        // Free buffer without dropping (already dropped)
+        // Only [idx, back) still owns elements. Detach the slots from the
+        // list's destructor before running any element destructor.
         self.list.len = 0;
+        while self.idx < self.back {
+            let remaining: T = unsafe { list_storage_read(&self.list, self.idx) };
+            self.idx += 1;
+        }
     }
 }
 

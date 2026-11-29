@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E400
+// @tags: core, result, validated, ownership
+
+mount core.base.result.Validated;
+
+type affine Ticket is { code: Int };
+
+fn read(ticket: &Ticket) -> Int { ticket.code }
+
+fn invalid(value: Validated<Ticket, Bool>) -> Validated<Int, Bool> {
+    value.map_errors(read)
+}

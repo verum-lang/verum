@@ -23,7 +23,7 @@ mount core.base.protocols.{
     Eq, Ord, PartialEq, Clone, Copy, Default, Debug, Display, Hash, Hasher, From, Into,
     Formatter, FormatError, Describable, ErrorSource,
 };
-mount core.base.iterator.Iterator;
+mount core.base.iterator.{IntoIterator, Iterator};
 
 /// Result of an operation: either Ok(value) or Err(error).
 /// The fundamental way to handle recoverable errors in Verum.
@@ -1164,6 +1164,15 @@ public type Validated<E, A> is
     | Valid(A)
     | Invalid(List<E>);
 
+fn map_owned<T, U, F: fn(T) -> U>(items: List<T>, f: F) -> List<U> {
+    let mut mapped: List<U> = List.with_capacity(items.len());
+    let mut cursor = items.into_iter();
+    while let Maybe.Some(item) = cursor.next() {
+        mapped.push(f(item));
+    }
+    mapped
+}
+
 implement<E, A> Validated<E, A> {
     /// Create a valid result.
     public fn valid(value: A) -> Validated<E, A> {
@@ -1214,7 +1223,7 @@ implement<E, A> Validated<E, A> {
     public fn map_errors<F, O: fn(E) -> F>(self, f: O) -> Validated<F, A> {
         match self {
             Valid(a) => Valid(a),
-            Invalid(errors) => Invalid(errors.into_iter().map(f).collect()),
+            Invalid(errors) => Invalid(map_owned(errors, f)),
         }
     }
 
@@ -1268,13 +1277,13 @@ implement<E, A> Validated<E, A> {
     /// Validate all items, accumulating errors.
     public fn validate_all(items: List<Validated<E, A>>) -> Validated<E, List<A>>
     where E: Clone, A: Clone {
-        let mut values = List.new();
-        let mut all_errors = List.new();
+        let mut values: List<A> = List.new();
+        let mut all_errors: List<E> = List.new();
 
         for item in items {
             match item {
                 Valid(a) => values.push(a),
-                Invalid(errors) => all_errors.extend(errors),
+                Invalid(errors) => all_errors.extend(errors.into_iter()),
             }
         }
 
@@ -1291,7 +1300,7 @@ implement<E, A> Validated<E, A> {
         f: F
     ) -> Validated<E, List<B>>
     where E: Clone, B: Clone {
-        Validated.validate_all(items.into_iter().map(f).collect())
+        Validated.validate_all(map_owned(items, f))
     }
 
     /// Sequence a list of Validated into Validated of list.
@@ -1348,13 +1357,13 @@ public module Validated {
     /// Validate all items, accumulating errors.
     public fn validate_all<E, A>(items: List<Validated<E, A>>) -> Validated<E, List<A>>
     where E: Clone, A: Clone {
-        let mut values = List.new();
-        let mut all_errors = List.new();
+        let mut values: List<A> = List.new();
+        let mut all_errors: List<E> = List.new();
 
         for item in items {
             match item {
                 Valid(a) => values.push(a),
-                Invalid(errors) => all_errors.extend(errors),
+                Invalid(errors) => all_errors.extend(errors.into_iter()),
             }
         }
 
@@ -1371,7 +1380,7 @@ public module Validated {
         f: F
     ) -> Validated<E, List<B>>
     where E: Clone, B: Clone {
-        validate_all(items.into_iter().map(f).collect())
+        validate_all(map_owned(items, f))
     }
 
     /// Sequence a list of Validated into Validated of list.
