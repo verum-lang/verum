@@ -1,0 +1,25 @@
+mod.vr
+base/protocols.vr Clone Clone#clone Drop Drop#drop Index Index#index IndexMut IndexMut#index_mut PartialEq PartialEq#eq
+base/maybe.vr Maybe Maybe<T>.is_none
+base/result.vr Result
+base/iterator.vr Iterator Iterator#next IntoIterator IntoIterator#into_iter Range range IntoIterator@Range<Int>.into_iter Iterator@Range<Int>.next
+collections/list.vr List List<T>.new List<T>.with_capacity List<T>.push List<T>.len List<T>.as_slice List<T>.as_mut_slice List<T>.clear List<T>.truncate List<T>.free_buffer List<T>.next_cap List<T>.grow List<T>.resize_buffer List<T>.resize List<T>.get List<T>.get_mut List<T>.is_empty List<T>.from_slice list_max_len Drop@List<T>.drop Clone@List<T>.clone Index@List<T>.index IndexMut@List<T>.index_mut
+text/text.vr Text Text.from Text.as_bytes Text.as_ptr Text.len Clone@Text.clone Drop@Text.drop PartialEq@Text.eq
+intrinsics/runtime/text.vr text_copy text_as_bytes text_release_storage text_byte_len
+base/mod.vr Maybe Result Text From Byte
+collections/mod.vr List mount:List
+intrinsics/memory.vr null_ptr_mut list_storage_read list_storage_write list_storage_move list_storage_resize list_storage_stride list_storage_as_mut_slice list_storage_as_slice slice_len
+base/primitives.vr UInt64.to_be_bytes UInt32.wrapping_add UInt64.wrapping_sub UInt64.wrapping_add Clone@Byte.clone Bool.not Int.checked_mul mount:checked_mul mount:to_be_bytes_8 mount:wrapping_sub mount:wrapping_add
+intrinsics/arithmetic.vr wrapping_add wrapping_sub checked_mul
+security/cipher/aes.vr BLOCK_SIZE AES128_KEY_SIZE AES128_NR AES128_NK AES128_RK_WORDS AES256_KEY_SIZE AES256_NR AES256_NK AES256_RK_WORDS AesKey128 AesKey256 RoundKeys128 RoundKeys256 SBOX RCON sub_byte sub_word rot_word bytes_to_word xtime RoundKeys128.expand RoundKeys256.expand sub_shift_mix_round sub_shift_final add_round_key aes128_encrypt_block aes256_encrypt_block
+security/cipher/chacha20.vr KEY_SIZE NONCE_SIZE BLOCK_SIZE ChaChaKey ChaChaNonce SIGMA rotl32 quarter_round chacha20_block chacha20_xor
+mac/poly1305.vr KEY_SIZE TAG_SIZE Poly1305Key Poly1305Tag Poly1305 Poly1305.new Poly1305.update Poly1305.finalize process_block poly1305_mac
+security/aead/chacha20_poly1305.vr KEY_SIZE NONCE_SIZE TAG_SIZE AeadError CHACHA_MAX_PT_BYTES_PER_NONCE ChaCha20Poly1305 ChaCha20Poly1305.new ChaCha20Poly1305.encrypt ChaCha20Poly1305.decrypt pad_to_16 write_u64_le chacha20_poly1305_seal chacha20_poly1305_open
+security/aead/aes_gcm.vr GCM_IV_LEN GCM_TAG_LEN GcmError GCM_MAX_PT_BYTES_PER_NONCE gf_mul ghash_block ghash_feed inc32 Aes128Gcm Aes256Gcm Aes128Gcm.new Aes128Gcm.encrypt Aes128Gcm.decrypt Aes256Gcm.new Aes256Gcm.encrypt Aes256Gcm.decrypt gcm_encrypt_common gcm_decrypt_common aes128_gcm_seal aes128_gcm_open aes256_gcm_seal aes256_gcm_open
+net/tls13/record/aead.vr AeadState Tls13RecordError AeadState.new AeadState.seal AeadState.open AeadState.per_record_nonce AeadState.seq aead_seal aead_open
+net/tls13/record/plaintext.vr MAX_PLAINTEXT_SIZE MAX_CIPHERTEXT_SIZE build_inner_plaintext parse_inner_plaintext RecordDecodeError
+net/tls13/keyschedule/schedule.vr SecretBytes SecretBytes.from SecretBytes.as_slice mount:List
+net/tls13/record/content_type.vr ContentType ContentType.from_u8 ContentType.to_u8
+net/tls13/cipher_suite.vr AeadKind AeadKind.tag_len
+subtle/constant_time.vr constant_time_eq
+intrinsics/conversion.vr to_be_bytes_8

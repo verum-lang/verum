@@ -196,7 +196,7 @@ implement AeadState {
 
         let nonce = self.per_record_nonce();
         let encrypted = aead_seal(
-            self.kind.clone(),
+            &self.kind,
             self.key.as_slice(),
             &nonce,
             aad.as_slice(),
@@ -248,7 +248,7 @@ implement AeadState {
 
         let nonce = self.per_record_nonce();
         let inner = aead_open(
-            self.kind.clone(),
+            &self.kind,
             self.key.as_slice(),
             &nonce,
             aad,
@@ -268,7 +268,7 @@ implement AeadState {
 // =============================================================================
 
 fn aead_seal(
-    kind: AeadKind,
+    kind: &AeadKind,
     key: &[Byte],
     nonce: &[Byte; 12],
     aad: &[Byte],
@@ -310,7 +310,7 @@ fn aead_seal(
 }
 
 fn aead_open(
-    kind: AeadKind,
+    kind: &AeadKind,
     key: &[Byte],
     nonce: &[Byte; 12],
     aad: &[Byte],

@@ -1,0 +1,102 @@
+// Expected TLSCiphertext bytes were generated with OpenSSL for consecutive sequence
+// numbers, a zero static IV, and key bytes 0 through 15 or 31.
+mount core.net.tls13.cipher_suite.AeadKind;
+mount core.net.tls13.keyschedule.schedule.SecretBytes;
+mount core.net.tls13.record.content_type.ContentType;
+mount core.net.tls13.record.aead.{AeadState, Tls13RecordError};
+
+fn verify_record(tx: &mut AeadState, rx: &mut AeadState, expected: &[Byte]) -> Bool {
+    let message: [Byte; 13] = [115, 101, 118, 101, 110, 116, 121, 45, 116, 104, 114, 101, 101];
+    let wire = match tx.seal(&message[..], ContentType.ApplicationData, 0) {
+        Result.Ok(bytes) => bytes,
+        Result.Err(_) => return false,
+    };
+    if wire.len() != expected.len() { return false; }
+    let mut i = 0;
+    while i < wire.len() {
+        if wire[i] != expected[i] { return false; }
+        i = i + 1;
+    }
+    let (kind, plain) = match rx.open(expected) {
+        Result.Ok(pair) => pair,
+        Result.Err(_) => return false,
+    };
+    if kind.to_u8() != 23_u8 || plain.len() != message.len() { return false; }
+    i = 0;
+    while i < plain.len() {
+        if plain[i] != message[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn verify(outgoing: AeadKind, incoming: AeadKind, width: Int,
+          first: &[Byte; 35], second: &[Byte; 35]) -> Int {
+    let mut key: List<Byte> = [];
+    let mut i = 0;
+    while i < width { key.push(i as Byte); i = i + 1; }
+    let mut tx = AeadState.new(outgoing, SecretBytes.from(key.clone()), [0_u8; 12]);
+    let mut rx = AeadState.new(incoming, SecretBytes.from(key), [0_u8; 12]);
+    let mut damaged: [Byte; 35] = [0; 35];
+    i = 0;
+    while i < 35 { damaged[i] = first[i]; i = i + 1; }
+    damaged[34] = damaged[34] ^ 1;
+    match rx.open(&damaged[..]) {
+        Result.Err(Tls13RecordError.AeadFailure) => {},
+        _ => return 2,
+    }
+    if rx.seq() != 0_u64 { return 3; }
+    if !verify_record(&mut tx, &mut rx, &first[..]) { return 4; }
+    if tx.seq() != 1_u64 || rx.seq() != 1_u64 { return 5; }
+    if !verify_record(&mut tx, &mut rx, &second[..]) { return 6; }
+    if tx.seq() != 2_u64 || rx.seq() != 2_u64 { return 7; }
+    1
+}
+
+fn probe_aes128() -> Int {
+    let first: [Byte; 35] = [
+        0x17, 0x03, 0x03, 0x00, 0x1e, 0x3a, 0xb3, 0xf1, 0x36, 0xf7,
+        0xef, 0xdf, 0xa1, 0x97, 0xe1, 0x08, 0x0d, 0x05, 0x96, 0xe6,
+        0x23, 0x48, 0xdb, 0xaf, 0xc8, 0xba, 0xec, 0xf2, 0x90, 0x3a,
+        0xa6, 0x0c, 0x15, 0x22, 0x39,
+    ];
+    let second: [Byte; 35] = [
+        0x17, 0x03, 0x03, 0x00, 0x1e, 0xc9, 0xb0, 0xd9, 0x06, 0xa3,
+        0x9d, 0xb3, 0x03, 0x3a, 0x2c, 0x36, 0x99, 0x46, 0xb2, 0x13,
+        0xc8, 0x9b, 0x1f, 0xe4, 0x44, 0xfe, 0xe1, 0x5f, 0x76, 0xcd,
+        0x89, 0x49, 0x82, 0x6c, 0x60,
+    ];
+    verify(AeadKind.Aes128Gcm, AeadKind.Aes128Gcm, 16, &first, &second)
+}
+
+fn probe_aes256() -> Int {
+    let first: [Byte; 35] = [
+        0x17, 0x03, 0x03, 0x00, 0x1e, 0x7d, 0xd9, 0xc3, 0xbb, 0xdb,
+        0x58, 0xfa, 0x90, 0x7c, 0xc0, 0xdb, 0x50, 0x7d, 0x3b, 0xce,
+        0x1b, 0x75, 0xe4, 0x1a, 0xcd, 0xd3, 0x4d, 0x49, 0x24, 0x9e,
+        0xd7, 0x93, 0xeb, 0xb9, 0x8e,
+    ];
+    let second: [Byte; 35] = [
+        0x17, 0x03, 0x03, 0x00, 0x1e, 0x66, 0xb3, 0xc9, 0x99, 0x2a,
+        0x80, 0x49, 0x33, 0x7a, 0x46, 0x23, 0x5c, 0x89, 0xb1, 0x96,
+        0x59, 0xe3, 0x10, 0x5c, 0x43, 0x42, 0x35, 0xa1, 0x89, 0xfe,
+        0x63, 0xd8, 0x6e, 0x31, 0x0f,
+    ];
+    verify(AeadKind.Aes256Gcm, AeadKind.Aes256Gcm, 32, &first, &second)
+}
+
+fn probe_chacha() -> Int {
+    let first: [Byte; 35] = [
+        0x17, 0x03, 0x03, 0x00, 0x1e, 0x6b, 0xdd, 0x34, 0x54, 0xc3,
+        0x92, 0xdf, 0xfc, 0x67, 0x09, 0x2e, 0x04, 0xca, 0x54, 0x54,
+        0xbe, 0xcf, 0x90, 0xc1, 0xb8, 0xd5, 0x63, 0x9e, 0x19, 0x33,
+        0xc8, 0xe2, 0x01, 0x8f, 0x41,
+    ];
+    let second: [Byte; 35] = [
+        0x17, 0x03, 0x03, 0x00, 0x1e, 0x1a, 0x39, 0x0a, 0xbc, 0x5f,
+        0x7e, 0xc1, 0x57, 0x59, 0x19, 0x0c, 0x4a, 0xd6, 0x03, 0xf9,
+        0xcb, 0xad, 0x24, 0x1d, 0x1a, 0xc9, 0xe8, 0xf6, 0x3f, 0x71,
+        0x32, 0xcd, 0x7f, 0x75, 0x80,
+    ];
+    verify(AeadKind.ChaCha20Poly1305, AeadKind.ChaCha20Poly1305, 32, &first, &second)
+}
