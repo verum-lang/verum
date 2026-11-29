@@ -244,6 +244,22 @@ fn nested_callbacks_retain_their_selected_capture_until_the_last_owner() {
 }
 
 #[test]
+fn a_capture_telescope_preserves_two_distinct_callbacks_and_a_scalar() {
+    let module = compile(r#"
+        fn apply(callback:fn(Int)->Int, value:Int)->Int { callback(value) }
+        fn compose(first:fn(Int)->Int, second:fn(Int)->Int, extra:Int)->Int {
+            apply(|item| first(second(item)) + extra, 6)
+        }
+        fn probe()->Int { compose(|item| item + 1, |item| item * 10, 12) }
+    "#);
+    native_library::with_library(&module, &[("probe", "capture_telescope")], |image| {
+        // SAFETY: the generated source probe has the nullary native Int ABI.
+        let probe = unsafe { image.get::<unsafe extern "C" fn() -> i64>(b"capture_telescope").unwrap() };
+        assert_eq!(unsafe { probe() }, 73);
+    });
+}
+
+#[test]
 fn moving_a_callback_cannot_keep_a_consumed_owner_alive() {
     use verum_vbc::{Instruction, Reg, TypeId, TypeRef};
 

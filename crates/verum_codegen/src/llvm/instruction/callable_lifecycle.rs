@@ -107,7 +107,9 @@ pub(super) fn release<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, src: Reg,
                         .borrow().producer(nested);
                     module.validate_callable_contract(&ctx.producer_signature(&receipt)?, signature)
                         .map_err(LlvmLoweringError::unsupported)?;
-                    pending.push(Work::Release(value, receipt));
+                    if receipt.owned_captures.is_some() {
+                        pending.push(Work::Release(value, receipt));
+                    }
                 } else {
                     super::drop_typed::emit(ctx, value, &plan)?;
                 }

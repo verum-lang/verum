@@ -30,6 +30,8 @@ struct Emitter<'a, 'ctx> {
     journal_len: PointerValue<'ctx>,
     max_work: IntValue<'ctx>,
     counters: Option<(FunctionValue<'ctx>, FunctionValue<'ctx>)>,
+    callable_roots: List<(NodeId, usize, bool)>,
+    root_results: PointerValue<'ctx>,
 }
 impl<'a, 'ctx> Emitter<'a, 'ctx> {
     fn integer(&self, n: u64) -> IntValue<'ctx> {
@@ -584,6 +586,12 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
         }
         self.jump(storage)?;
         self.builder.position_at_end(storage);
+        // A closure capture records only its existing counter. There is no
+        // wrapper allocation to reclaim when its staged retain rolls back.
+        let free_storage = self.block("copy_rollback_allocation");
+        let no_wrapper = self.builder.build_is_null(pointer, "copy_counter_only").or_llvm_err()?;
+        self.builder.build_conditional_branch(no_wrapper, next, free_storage).or_llvm_err()?;
+        self.builder.position_at_end(free_storage);
         self.builder
             .build_conditional_branch(self.equal(kind, self.integer(1))?, raw, object)
             .or_llvm_err()?;
@@ -1784,11 +1792,47 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
         self.store(frame, 32, self.word(output)?)?;
         self.jump(self.finish)
     }
+    fn callable(&self, frame: PointerValue<'ctx>, node: NodeId) -> Result<()> {
+        let mut roots = self.callable_roots.iter().filter(|(id, _, _)| *id == node).peekable();
+        if roots.peek().is_none() {
+            return Err(LlvmLoweringError::unsupported(
+                "native nested callable copy requires its producer-issued environment receipt"));
+        }
+        // Only top-level output cells selected by this exact formation have
+        // receipts. A nested field sharing a semantic signature gets none.
+        let target = self.load(frame, 8)?;
+        let mut allowed = self.context.bool_type().const_zero();
+        let mut owned = allowed;
+        for &(_, index, has_owner) in roots {
+            let root = self.address(self.root_results, self.integer(index as u64 * 8))?;
+            let matches = self.equal(target, self.word(root)?)?;
+            allowed = self.builder.build_or(allowed, matches, "capture_receipt").or_llvm_err()?;
+            if has_owner {
+                owned = self.builder.build_or(owned, matches, "capture_owner").or_llvm_err()?;
+            }
+        }
+        self.guard(allowed, "capture_exact_root")?;
+        let source = self.load(frame, 0)?;
+        let retain = self.block("capture_stage_retain");
+        let done = self.block("capture_ready");
+        self.builder.build_conditional_branch(owned, retain, done).or_llvm_err()?;
+        self.builder.position_at_end(retain);
+        let pointer = self.pointer(source)?;
+        self.guard(self.builder.build_is_not_null(pointer, "capture_present").or_llvm_err()?, "capture_live")?;
+        let counter = self.address(pointer, self.integer(RuntimeLowering::CLOSURE_OWNER_OFFSET))?;
+        self.journal_room()?;
+        let no_allocation = self.context.ptr_type(Default::default()).const_null();
+        self.record_allocation(2, no_allocation, self.integer(0), self.word(counter)?)?;
+        self.jump(done)?;
+        self.builder.position_at_end(done);
+        self.store(frame, 32, source)?;
+        self.jump(self.finish)
+    }
     fn enter(
         &self,
         frame: PointerValue<'ctx>,
         node: &CopyNode,
-        _id: usize,
+        id: usize,
         plan: &CopyPlan,
     ) -> Result<()> {
         match node {
@@ -1797,8 +1841,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
                 self.jump(self.finish)
             }
             CopyNode::Text => self.text(frame),
-            CopyNode::Callable(_) => Err(LlvmLoweringError::unsupported(
-                "native nested callable copy requires its producer-issued environment receipt")),
+            CopyNode::Callable(_) => self.callable(frame, NodeId(id)),
             CopyNode::Alias(next) => {
                 self.store(frame, 16, self.integer(next.0 as u64))?;
                 self.jump(self.top)
@@ -1939,7 +1982,7 @@ pub(super) fn lower<'ctx>(
     // A structural copy can invoke declared retain code, whose writes are
     // outside the local environment producer proof.
     ctx.clear_callable_producers();
-    let values = lower_roots(ctx, &[source], &plan, &[NodeId(0)])?;
+    let values = lower_roots(ctx, &[source], &plan, &[NodeId(0)], List::new(), None)?;
     let value = ctx.builder().build_int_to_ptr(values[0], ctx.types().ptr_type(),
         "typed_copy_result").or_llvm_err()?;
     ctx.set_register(dst.0, value.into());
@@ -1953,7 +1996,9 @@ pub(super) fn lower<'ctx>(
 /// The capture telescope uses the same transaction, limits and rollback ledger
 /// as a single typed copy. No synthetic tuple allocation is required.
 pub(super) fn capture_values<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
-    sources: &[BasicValueEnum<'ctx>], declarations: &[TypeRef]) -> Result<List<BasicValueEnum<'ctx>>> {
+    sources: &[BasicValueEnum<'ctx>], declarations: &[TypeRef], producers: &super::super::callable_entries::Inputs,
+    allocation: PointerValue<'ctx>,
+) -> Result<List<BasicValueEnum<'ctx>>> {
     if sources.len() != declarations.len() {
         return Err(LlvmLoweringError::internal("capture telescope arity mismatch"));
     }
@@ -1964,13 +2009,26 @@ pub(super) fn capture_values<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
     let Some(CopyNode::Record { fields, .. }) = plan.nodes.first() else {
         return Err(LlvmLoweringError::internal("capture telescope lacks structural fields"));
     };
-    Ok(lower_roots(ctx, sources, &plan, fields)?.into_iter().map(Into::into).collect())
+    let mut callable_roots = List::new();
+    for &(register, producer) in producers {
+        let index = usize::from(register.0);
+        let node = *fields.get(index).or_internal("capture receipt outside its telescope")?;
+        let owner = ctx.callable_entries.or_internal("capture has no producer inventory")?
+            .borrow().producer(producer).owned_captures.is_some();
+        callable_roots.push((node, index, owner));
+    }
+    let size = RuntimeLowering::OWNED_CLOSURE_PREFIX + 8 * fields.len() as u64;
+    Ok(lower_roots(ctx, sources, &plan, fields, callable_roots, Some((allocation, size)))?
+        .into_iter().map(Into::into).collect())
 }
 
 fn lower_roots<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
-    sources: &[BasicValueEnum<'ctx>], plan: &CopyPlan, roots: &[NodeId]) -> Result<List<IntValue<'ctx>>> {
+    sources: &[BasicValueEnum<'ctx>], plan: &CopyPlan, roots: &[NodeId],
+    callable_roots: List<(NodeId, usize, bool)>,
+    uncommitted_allocation: Option<(PointerValue<'ctx>, u64)>,
+) -> Result<List<IntValue<'ctx>>> {
     let module = ctx.vbc_module().or_internal("typed copy requires declarations")?;
-    let counters = if plan
+    let counters = if callable_roots.iter().any(|(_, _, owns)| *owns) || plan
         .nodes
         .iter()
         .any(|node| matches!(node, CopyNode::Shared { .. }))
@@ -2074,6 +2132,8 @@ fn lower_roots<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
         journal_len,
         max_work,
         counters,
+        callable_roots,
+        root_results: result,
     };
     for cell in [
         stack,
@@ -2254,6 +2314,11 @@ fn lower_roots<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
         .build_conditional_branch(accepted, done, refused)
         .or_llvm_err()?;
     ctx.builder().position_at_end(refused);
+    if let Some((allocation, bytes)) = uncommitted_allocation {
+        // The transaction already rolled back its captures. No other owner
+        // can see this closure until its environment is fully initialized.
+        super::super::object_storage::release_os(context, ctx.builder(), llvm_module, allocation, bytes)?;
+    }
     let unknown = context.append_basic_block(ctx.function(), "typed_copy_unknown_failure");
     let cases: List<_> = CopyFailure::ALL
         .iter()

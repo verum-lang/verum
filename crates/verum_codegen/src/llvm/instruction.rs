@@ -3992,15 +3992,8 @@ fn lower_instruction_impl<'ctx>(
                 let declarations = capture_types.as_ref().into_iter().flatten()
                     .cloned().collect::<Option<verum_common::List<_>>>()
                     .or_internal("owned closure lost its checked capture telescope")?;
-                let copied = if let ([(register, _)], [signature @ TypeRef::Function { .. }]) =
-                    (captured_callables.as_slice(), declarations.as_slice()) {
-                    let source = captures[usize::from(register.0)];
-                    ctx.require_callable_copy(source, signature)?;
-                    callable_lifecycle::retain(ctx, source)?;
-                    verum_common::List::from_iter(capture_vals.iter().copied())
-                } else {
-                    copy_typed::capture_values(ctx, &capture_vals, &declarations)?
-                };
+                let copied = copy_typed::capture_values(ctx, &capture_vals, &declarations,
+                    &captured_callables, closure_ptr)?;
                 let environment = RuntimeLowering::closure_environment(
                     ctx.llvm_context(), ctx.builder(), closure_ptr)?;
                 for (index, value) in copied.into_iter().enumerate() {
