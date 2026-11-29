@@ -1,0 +1,58 @@
+module mutable_map_cursor;
+mount core.collections.map.Map;
+mount core.base.maybe.Maybe;
+fn empty_map() -> Map<Int, Int> { Map.new() }
+
+fn main() -> Int {
+    let empty = empty_map();
+    if empty.len() != 0 || empty.capacity() != 0 { return -1; }
+    let mut map: Map<Int, Int> = { 1: 10, 17: 20 };
+    {
+        let mut values = map.values_mut();
+        if values.len() != 2 { return 2; }
+        match values.next() {
+            Maybe.Some(value) => { *value = *value + 1; },
+            Maybe.None => panic("missing first value"),
+        }
+        if values.len() != 1 { return 1; }
+        match values.next() {
+            Maybe.Some(value) => { *value = *value + 1; },
+            Maybe.None => panic("missing second value"),
+        }
+        if values.next() is Maybe.Some(_) { return 3; }
+    }
+    {
+        let mut pairs = map.iter_mut();
+        if pairs.len() != 2 { return 4; }
+        let first = pairs.next();
+        let second = pairs.next();
+        if pairs.len() != 0 { return 5; }
+        match (first, second) {
+            (Maybe.Some((left_key, left)), Maybe.Some((right_key, right))) => {
+                *left = *left + *left_key;
+                *right = *right + *right_key;
+            },
+            _ => return 8,
+        }
+        if pairs.next() is Maybe.Some(_) { return 9; }
+    }
+    match map.get(1) { Maybe.Some(12) => {}, _ => return 6, }
+    match map.get(17) { Maybe.Some(38) => {}, _ => return 7, }
+    73
+}
+
+
+fn overlapping_value_borrows() -> Int {
+    let mut map: Map<Int, Int> = { 1: 10 };
+    let mut pairs = map.iter_mut();
+    match pairs.next() {
+        Maybe.Some((_, value)) => {
+            match map.get_mut(&1) {
+                Maybe.Some(other) => { *other = 37; },
+                Maybe.None => return -1,
+            }
+            *value
+        },
+        Maybe.None => -1,
+    }
+}

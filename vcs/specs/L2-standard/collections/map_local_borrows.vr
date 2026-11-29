@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @expected-error-count: 2
+// @tags: collections, map, references
+mount core.collections.map.{Map, MapValuesMut};
+
+fn borrowed_payload() -> Map<Int, &Int> {
+    let local: Int = 37;
+    let mut map: Map<Int, &Int> = Map.new();
+    map.insert(1, &local);
+    map
+}
+
+fn borrowed_cursor() -> MapValuesMut<Int, Int> {
+    let mut map: Map<Int, Int> = Map.new();
+    map.insert(1, 37);
+    map.values_mut()
+}

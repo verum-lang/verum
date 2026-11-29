@@ -1,0 +1,14 @@
+mod.vr
+base/mod.vr Hasher
+base/maybe.vr Maybe Maybe<T>.is_some Maybe<T>.is_none
+base/iterator.vr Iterator Iterator#next Iterator#size_hint ExactSizeIterator ExactSizeIterator#len IntoIterator IntoIterator#into_iter range Range Iterator@Range<Int>.next IntoIterator@Range<Int>.into_iter
+base/protocols.vr Hash Hash#hash Hash#hash_value Eq PartialEq PartialEq#eq Hasher Hasher#write_int Hasher#write Hasher#write_byte Hasher#finish DefaultHasher DefaultHasher.new Hasher@DefaultHasher.write Hasher@DefaultHasher.write_byte Hasher@DefaultHasher.write_int Hasher@DefaultHasher.finish
+intrinsics/memory.vr null_ptr_mut ptr_write ptr_read
+collections/map.vr IntoIterator@MapIterMut<K,V>.into_iter IntoIterator@MapValuesMut<K,V>.into_iter Map Slot MapIterMut MapValuesMut Map<K,V>.new Map<K,V>.len Map<K,V>.capacity Map<K,V>.get Map<K,V>.find_index Map<K,V>.slot_address Map<K,V>.iter_mut Map<K,V>.values_mut Map<K,V>.occupied_pair_at_mut Iterator@MapIterMut<K,V>.next Iterator@MapIterMut<K,V>.size_hint Iterator@MapValuesMut<K,V>.next Iterator@MapValuesMut<K,V>.size_hint ExactSizeIterator@MapIterMut<K,V>.len ExactSizeIterator@MapValuesMut<K,V>.len Map<K,V>.make_hash_val EMPTY TOMBSTONE Map<K,V>.get_mut Map<K,V>.value_mut_at Map<K,V>.probe INITIAL_CAPACITY LOAD_FACTOR_NUM LOAD_FACTOR_DEN Map<K,V>.insert Map<K,V>.ensure_capacity Map<K,V>.resize Map<K,V>.swap_in_table Map<K,V>.insert_internal Map<K,V>.insert_vacant Slot<K,V>.initialize_table take_slot Drop@Map<K,V>.drop
+base/primitives.vr Eq@Int PartialEq@Int.eq Hash@Int.hash_value Hash@Int.hash Int.rotate_left
+intrinsics/bitwise.vr rotl
+intrinsics/arithmetic.vr eq
+base/result.vr Result
+base/memory.vr alloc dealloc replace swap
+mem/allocator.vr AllocError AllocError.message cbgr_alloc cbgr_dealloc
+intrinsics/runtime/cbgr.vr cbgr_deallocate

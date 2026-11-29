@@ -820,6 +820,35 @@ fn execute_method_call(
         method_name.clone()
     };
 
+    // The interpreter's Map stores adjacent key/value slots. Keep the cursor's
+    // original receiver until its write permission has been checked.
+    if bare_method_name == "occupied_pair_at_mut" && args.count == 1
+        && let Some((_, method)) = declared_instance_method(state, &method_name, args.count)
+        && method.parent_type.is_some_and(|id| state.module.declared_runtime_carrier(id) == Some(WKT::Map))
+        && let place = resolve_receiver_place(state, receiver)?.into_record(state)?
+        && super::flat_map::FlatMap::is_carrier(state, place.value)
+    {
+        place.require_write()?;
+        let index = resolve_arg_value(state, state.get_reg(args.start))?
+            .try_as_i64().ok_or_else(|| InterpreterError::InvalidOperand {
+                message: "a Map bucket index must be an Int".into(),
+            })?;
+        let table = super::flat_map::FlatMap::checked(state, place.value)?;
+        let slots = usize::try_from(index).ok().and_then(|i| table.occupied_pair_at(i));
+        let result = match slots {
+            Some([key, value]) => {
+                let key = super::flat_map::borrow_slot(state, place.value, key, Capabilities::READ_ONLY)?;
+                let caps = place.capabilities.intersect(&Capabilities(Capabilities::READ | Capabilities::WRITE));
+                let value = super::flat_map::borrow_slot(state, place.value, value, caps)?;
+                let pair = state.alloc_tuple(&[key, value])?;
+                make_some_value(state, pair)?
+            }
+            None => make_none_value(state)?,
+        };
+        state.set_reg(dst, result);
+        return Ok(DispatchResult::Continue);
+    }
+
     // #44-B: STATIC dispatch on a TYPE value receiver. A `CallM` whose
     // receiver register holds a TypeRef value is a static method call
     // on that type. Generic static calls take this path once the

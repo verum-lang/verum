@@ -1,0 +1,42 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: collections, map, mutable-references
+mount core.base.maybe.Maybe;
+mount core.collections.map.Map;
+
+fn empty_map() -> Map<Int, Int> { Map.new() }
+
+fn write_first_entry() -> Int {
+    let mut map = empty_map();
+    if map.len() != 0 || map.capacity() != 0 { return -1; }
+    map.insert(3, 37);
+    {
+        let mut entries = map.iter_mut();
+        match entries.next() {
+            Maybe.Some((key, value)) => { *value = *key + *value; }
+            Maybe.None => { return -2; }
+        }
+    }
+    match map.get(3) { Maybe.Some(value) => value, Maybe.None => -3 }
+}
+
+fn update_entries() -> Int {
+    let mut map: Map<Int, Int> = Map.new();
+    map.insert(3, 37);
+    map.insert(5, 41);
+    for value in map.values_mut() { *value = *value * 10; }
+    let first = match map.get(3) { Maybe.Some(value) => value, _ => return -1 };
+    let second = match map.get(5) { Maybe.Some(value) => value, _ => return -2 };
+    if first != 370 || second != 410 { return -3; }
+    for (key, value) in map.iter_mut() { *value = *value + *key; }
+    let left = match map.get(3) { Maybe.Some(value) => value, _ => return -4 };
+    let right = match map.get(5) { Maybe.Some(value) => value, _ => return -5 };
+    if left == 373 && right == 415 { 1 } else { -6 }
+}
+
+fn main() {
+    assert(write_first_entry() == 40);
+    assert(update_entries() == 1);
+}

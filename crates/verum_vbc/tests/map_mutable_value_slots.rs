@@ -19,6 +19,9 @@ use verum_vbc::instruction::Instruction;
 use verum_vbc::interpreter::Interpreter;
 use verum_vbc::module::VbcModule;
 
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
+
 const PRODUCTION_MAP: &str = include_str!("../../../core/collections/map.vr");
 const PRODUCTION_LIST: &str = include_str!("../../../core/collections/list.vr");
 const PRODUCTION_PRIMITIVES: &str = include_str!("../../../core/base/primitives.vr");
@@ -1087,6 +1090,54 @@ fn wrong_size() -> Int {
         assert!(
             matches!(error, verum_vbc::interpreter::InterpreterError::InvalidOperand { ref message }
             if message.contains("compatible source cursor layout")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn mutable_cursors_borrow_distinct_keys_and_values_in_both_images() {
+    let mut units: List<_> = include_str!("fixtures/map_mutable_cursor.symbols")
+        .lines()
+        .enumerate()
+        .map(|(i, line)| {
+            let (path, symbols) = line.split_once(' ').unwrap_or((line, ""));
+            selected_stdlib::source_unit(path, symbols, i)
+        })
+        .collect();
+    let public = format!(
+        "module public_map_storage;\n{}",
+        include_str!("../../../vcs/specs/L2-standard/collections/map_empty_storage.vr")
+    );
+    let parser = verum_fast_parser::FastParser::new();
+    for source in [public.as_str(), include_str!("fixtures/map_mutable_cursor.vr")] {
+        units.push(parser.parse_module_str(source, verum_ast::FileId::new(units.len() as u32 + 1)).unwrap());
+    }
+    let units: List<_> = units.iter().collect();
+    let mut codegen = VbcCodegen::new();
+    codegen.initialize();
+    codegen.collect_unit_declarations(&units).unwrap();
+    codegen.resolve_pending_imports();
+    codegen.compile_unit_items(&units, ItemFailurePolicy::Strict).unwrap();
+    let mut module = codegen.finalize_module().unwrap();
+    module.resolve_protocol_dispatch();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [module, wire] {
+        let source = image.find_function_by_name("public_map_storage.write_first_entry").unwrap();
+        let values = image.find_function_by_name("public_map_storage.update_entries").unwrap();
+        let literal = image.find_function_by_name("mutable_map_cursor.main").unwrap();
+        let stale = image.find_function_by_name("mutable_map_cursor.overlapping_value_borrows").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(source).unwrap().try_as_i64(), Some(40));
+        assert_eq!(vm.execute_function(values).unwrap().try_as_i64(), Some(1));
+        assert_eq!(vm.execute_function(literal).unwrap().try_as_i64(), Some(73));
+        let error = vm.execute_function(stale).unwrap_err();
+        assert!(
+            matches!(error, verum_vbc::interpreter::InterpreterError::CbgrViolation {
+                kind: verum_vbc::interpreter::CbgrViolationKind::UseAfterFree, ..
+            }),
             "{error}"
         );
     }

@@ -43,7 +43,7 @@ mount core.base.protocols.Default;
 // rationale — `mount core.*` doesn't surface these via the re-export
 // chain in `core/base/mod.vr` for unqualified function references.
 mount core.base.memory.{alloc, try_alloc, dealloc, replace, swap, take};
-mount core.intrinsics.memory.{ptr_read, ptr_write};
+mount core.intrinsics.memory.{null_ptr_mut, ptr_read, ptr_write};
 
 // =============================================================================
 // Constants
@@ -78,10 +78,10 @@ type Slot<K, V> is {
 implement<K, V> Slot<K, V> {
     // The caller owns this freshly allocated table. Only the control fields
     // of an empty bucket are initialized before its first key and value arrive.
-    unsafe fn initialize_table(entries: &unsafe Slot<K, V>, capacity: Int) {
+    unsafe fn initialize_table(entries: *mut Slot<K, V>, capacity: Int) {
         let mut index = 0;
         while index < capacity {
-            let address = unsafe { entries.offset(index) as *mut Slot<K, V> };
+            let address = unsafe { entries.offset(index) };
             unsafe {
                 (*address).hash = EMPTY;
                 (*address).psl = 0;
@@ -90,10 +90,10 @@ implement<K, V> Slot<K, V> {
         }
     }
 
-    fn try_allocate_table(capacity: Int) -> Result<&unsafe Slot<K, V>, AllocError> {
+    fn try_allocate_table(capacity: Int) -> Result<*mut Slot<K, V>, AllocError> {
         let size = capacity * Slot<K, V>.stride;
         let raw = try_alloc(size, Slot<K, V>.alignment)?;
-        let entries = raw as &unsafe Slot<K, V>;
+        let entries = raw as *mut Slot<K, V>;
         if entries.is_null() {
             return Result.Err(AllocError.OutOfMemory { requested: size });
         }
@@ -116,8 +116,8 @@ implement<K, V> Slot<K, V> {
 
 // An occupied raw bucket owns its key and value. Move the whole declared
 // record out, then retire its control fields before the caller uses the pair.
-unsafe fn take_slot<K, V>(entries: &unsafe Slot<K, V>, index: Int, next_hash: Int) -> (K, V) {
-    let address = unsafe { entries.offset(index) as *mut Slot<K, V> };
+unsafe fn take_slot<K, V>(entries: *mut Slot<K, V>, index: Int, next_hash: Int) -> (K, V) {
+    let address = unsafe { entries.offset(index) };
     let Slot { key, value, .. } = unsafe { ptr_read<Slot<K, V>>(address as *const Slot<K, V>) };
     unsafe {
         (*address).hash = next_hash;
@@ -255,14 +255,14 @@ implement<K: Hash + Eq, V> OccupiedEntry<K, V> {
     /// Get the key for this entry.
     @inline(always)
     public fn key(&self) -> &K {
-        unsafe { &(*self.map.entries.offset(self.idx)).key }
+        unsafe { &(*self.map.slot_address(self.idx)).key }
     }
 
     /// Get a reference to the value.
     /// Returns a reference with lifetime tied to the underlying map entry.
     @inline(always)
     public fn get(&self) -> &V {
-        unsafe { &(*self.map.entries.offset(self.idx)).value }
+        unsafe { &(*self.map.slot_address(self.idx)).value }
     }
 
     /// Get a mutable reference to the value.
@@ -361,7 +361,7 @@ public type Map<K: Hash + Eq, V> is {
     // Allocated table capacity, power of 2 (slot 1).
     cap: Int,
     // Pointer to the entries array (slot 2).
-    entries: &unsafe Slot<K, V>,
+    entries: *mut Slot<K, V>,
     // Number of tombstoned slots — drives `resize` accounting (slot 3).
     tombstones: Int,
 };
@@ -375,7 +375,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     @inline(always)
     public fn new() -> Map<K, V> {
         Map {
-            entries: null_ptr(),
+            entries: null_ptr_mut(),
             len: 0,
             cap: 0,
             tombstones: 0,
@@ -499,7 +499,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
         let hash = self.make_hash_val(&key);
         match self.find_index(&key, hash) {
             Maybe.Some(index) => {
-                let slot = unsafe { &*self.entries.offset(index) };
+                let slot = unsafe { &*self.slot_address(index) };
                 Maybe.Some(slot.value)
             }
             Maybe.None => Maybe.None,
@@ -736,7 +736,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
                         Slot<K, V>.alignment,
                     );
                 }
-                self.entries = unsafe { null_ptr() as &unsafe Slot<K, V> };
+                self.entries = null_ptr_mut();
                 self.cap = 0;
                 self.tombstones = 0;
             }
@@ -780,11 +780,23 @@ implement<K: Hash + Eq, V> Map<K, V> {
         }
     }
 
-    // Read one occupied bucket without transferring either stored owner.
+    // Index a shared table through its read-only allocation address.
+    unsafe fn slot_address(&self, index: Int) -> *const Slot<K, V> {
+        (self.entries as *const Slot<K, V>).offset(index)
+    }
+
+    // Borrow the initialized key and value in an occupied bucket.
     fn occupied_pair_at(&self, index: Int) -> Maybe<(&K, &V)> {
         if index < 0 || index >= self.cap { return Maybe.None; }
-        if unsafe { (*self.entries.offset(index)).hash } > 0 {
-            unsafe { Maybe.Some((&(*self.entries.offset(index)).key, &(*self.entries.offset(index)).value)) }
+        if unsafe { (*self.slot_address(index)).hash } > 0 {
+            unsafe { Maybe.Some((&(*self.slot_address(index)).key, &(*self.slot_address(index)).value)) }
+        } else { Maybe.None }
+    }
+
+    fn occupied_pair_at_mut(&mut self, index: Int) -> Maybe<(&K, &mut V)> {
+        if index < 0 || index >= self.cap { return Maybe.None; }
+        if unsafe { (*self.slot_address(index)).hash } > 0 {
+            unsafe { Maybe.Some((&(*self.slot_address(index)).key, &mut (*self.entries.offset(index)).value)) }
         } else { Maybe.None }
     }
 
@@ -800,19 +812,14 @@ implement<K: Hash + Eq, V> Map<K, V> {
 
     // Mutable iterator over values.
     public fn values_mut(&mut self) -> MapValuesMut<K, V> {
-        MapValuesMut {
-            entries: self.entries,
-            cap: self.cap,
-            idx: 0,
-            remaining: self.len,
-        }
+        MapValuesMut { iter: self.iter_mut() }
     }
 
     // Consume map, return list of keys.
     public fn into_keys(mut self) -> List<K> {
         let mut keys: List<K> = List.with_capacity(self.len);
         for index in range(0, self.cap) {
-            if unsafe { (*self.entries.offset(index)).hash } > 0 {
+            if unsafe { (*self.slot_address(index)).hash } > 0 {
                 let (key, _value) = unsafe { take_slot(self.entries, index, EMPTY) };
                 self.len = self.len - 1;
                 keys.push(key);
@@ -825,7 +832,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     public fn into_values(mut self) -> List<V> {
         let mut values: List<V> = List.with_capacity(self.len);
         for index in range(0, self.cap) {
-            if unsafe { (*self.entries.offset(index)).hash } > 0 {
+            if unsafe { (*self.slot_address(index)).hash } > 0 {
                 let (_key, value) = unsafe { take_slot(self.entries, index, EMPTY) };
                 self.len = self.len - 1;
                 values.push(value);
@@ -961,7 +968,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
         let mut seen: Int = 0;
         let mut i: Int = 0;
         while i < self.cap && seen < self.len {
-            let entry = unsafe { &*self.entries.offset(i) };
+            let entry = unsafe { &*self.slot_address(i) };
             if entry.hash > 0 {
                 if entry.value == *value {
                     return true;
@@ -993,12 +1000,9 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// }
     /// ```
     public fn iter_mut(&mut self) -> MapIterMut<K, V> {
-        MapIterMut {
-            entries: unsafe { self.entries as &unsafe Slot<K, V> },
-            cap: self.cap,
-            idx: 0,
-            remaining: self.len,
-        }
+        let cap = self.cap;
+        let remaining = self.len;
+        MapIterMut { map: self, cap: cap, idx: 0, remaining: remaining }
     }
 
     // =========================================================================
@@ -1030,7 +1034,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
 
         for i in range(0, self.cap) {
             let should_extract = {
-                let entry = unsafe { &*self.entries.offset(i) };
+                let entry = unsafe { &*self.slot_address(i) };
                 if (entry.hash > 0) {
                     f(&entry.key, &entry.value)
                 } else {
@@ -1129,7 +1133,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<K, V> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
                 if f(&entry.key, &entry.value) {
                     result.insert(entry.key.clone(), entry.value.clone());
@@ -1153,7 +1157,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<K, V> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
                 if f(&entry.key) {
                     result.insert(entry.key.clone(), entry.value.clone());
@@ -1177,7 +1181,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<K, V> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
                 if f(&entry.value) {
                     result.insert(entry.key.clone(), entry.value.clone());
@@ -1203,7 +1207,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
         if self.cap > 0 {
             result.reserve(self.len);
             for i in range(0, self.cap) {
-                let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+                let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
                 if (entry.hash > 0) {
                     result.insert(f(&entry.key), entry.value.clone());
                 }
@@ -1217,7 +1221,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<K, U> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
                 let key: &K = &entry.key;
                 let value: &V = &entry.value;
@@ -1255,7 +1259,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     where K: Clone, V: Clone
     {
         for i in range(0, other.cap) {
-            let entry: &Slot<K, V> = unsafe { &*other.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*other.slot_address(i) };
             if (entry.hash > 0) {
                 self.insert(entry.key.clone(), entry.value.clone());
             }
@@ -1279,7 +1283,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     public fn pop_entry(&mut self) -> Maybe<(K, V)> {
         let mut index = 0;
         while index < self.cap {
-            if unsafe { (*self.entries.offset(index)).hash } > 0 {
+            if unsafe { (*self.slot_address(index)).hash } > 0 {
                 return Maybe.Some(self.remove_slot(index));
             }
             index = index + 1;
@@ -1309,7 +1313,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
         if self.cap > 0 {
             result.reserve(self.len);
             for i in range(0, self.cap) {
-                let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+                let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
                 if (entry.hash > 0) {
                     result.insert(entry.key.clone(), f(&entry.key, &entry.value));
                 }
@@ -1335,7 +1339,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
         let mut yes: Map<K, V> = Map.new();
         let mut no: Map<K, V> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
                 if f(&entry.key, &entry.value) {
                     yes.insert(entry.key.clone(), entry.value.clone());
@@ -1357,7 +1361,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// ```
     public fn any<F: fn(&K, &V) -> Bool>(&self, f: F) -> Bool {
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
                 if f(&entry.key, &entry.value) {
                     return true;
@@ -1378,7 +1382,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// ```
     public fn all<F: fn(&K, &V) -> Bool>(&self, f: F) -> Bool {
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
                 if !f(&entry.key, &entry.value) {
                     return false;
@@ -1428,7 +1432,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<K, V> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
                 if !other.contains_key(entry.key.clone()) {
                     result.insert(entry.key.clone(), entry.value.clone());
@@ -1454,7 +1458,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<K, V> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
                 if other.contains_key(entry.key.clone()) {
                     result.insert(entry.key.clone(), entry.value.clone());
@@ -1482,7 +1486,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
         let mut result: Map<K, V> = Map.new();
         // Add entries from self not in other
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
                 if !other.contains_key(entry.key.clone()) {
                     result.insert(entry.key.clone(), entry.value.clone());
@@ -1491,7 +1495,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
         }
         // Add entries from other not in self
         for i in range(0, other.cap) {
-            let entry: &Slot<K, V> = unsafe { &*other.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*other.slot_address(i) };
             if (entry.hash > 0) {
                 if !self.contains_key(entry.key.clone()) {
                     result.insert(entry.key.clone(), entry.value.clone());
@@ -1516,7 +1520,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<V, K> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
                 result.insert(entry.value.clone(), entry.key.clone());
             }
@@ -1653,7 +1657,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
         let mut index = hash & mask;
         let mut probed = 0;
         while probed < self.cap {
-            let slot = unsafe { &*self.entries.offset(index) };
+            let slot = unsafe { &*self.slot_address(index) };
             if slot.hash == EMPTY { return Maybe.None; }
             if slot.hash == hash && slot.key.eq(key) { return Maybe.Some(index); }
             index = (index + 1) & mask;
@@ -1738,7 +1742,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     fn resize(&mut self, new_cap: Int) {
         let size = new_cap * Slot<K, V>.stride;
         let new_entries = unsafe {
-            alloc(size, Slot<K, V>.alignment) as &unsafe Slot<K, V>
+            alloc(size, Slot<K, V>.alignment) as *mut Slot<K, V>
         };
         if new_entries.is_null() {
             panic(f"Map.resize: allocator returned null for {size} bytes (new_cap={new_cap}, old_cap={self.cap})");
@@ -1760,7 +1764,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     // current contents into it and deallocating the old table. Caller
     // must guarantee `new_entries` is a non-null pointer to an allocated
     // buffer for `new_cap` slots with the alignment declared by Slot<K, V>.
-    fn swap_in_table(&mut self, new_entries: &unsafe Slot<K, V>, new_cap: Int) {
+    fn swap_in_table(&mut self, new_entries: *mut Slot<K, V>, new_cap: Int) {
         let old_entries = self.entries;
         let old_cap = self.cap;
 
@@ -1831,7 +1835,7 @@ implement<K: Hash + Eq + Clone, V: Clone> Clone for Map<K, V> {
         let mut new_map = Map.with_capacity(self.len);
         // Direct iteration over entries to avoid associated type resolution issues
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
                 let key: &K = &entry.key;
                 let value: &V = &entry.value;
@@ -1894,7 +1898,7 @@ implement<K: Hash + Eq, V: Hash> Hash for Map<K, V> {
         // to produce an order-independent hash.
         let mut combined: Int = 0;
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.entries.offset(i) };
+            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if entry.hash > 0 {
                 let mut pair_hasher = DefaultHasher.new();
                 entry.key.hash(&mut pair_hasher);
@@ -2104,57 +2108,48 @@ implement<K: Hash + Eq, V> ExactSizeIterator for MapValues<K, V> {
 }
 
 // Mutable iterator over values.
-public type MapValuesMut<K, V> is {
-    entries: &unsafe Slot<K, V>,
-    cap: Int,
-    idx: Int,
-    remaining: Int,
+public type MapValuesMut<K: Hash + Eq, V> is {
+    iter: MapIterMut<K, V>,
 };
 
-implement<K, V> Iterator for MapValuesMut<K, V> {
+implement<K: Hash + Eq, V> Iterator for MapValuesMut<K, V> {
     type Item = &mut V;
 
     fn next(&mut self) -> Maybe<&mut V> {
-        while self.idx < self.cap {
-            let entry = unsafe { &mut *self.entries.offset(self.idx) };
-            self.idx = self.idx + 1;
-
-            if (entry.hash > 0) {
-                self.remaining = self.remaining - 1;
-                return Maybe.Some(&mut entry.value);
-            }
+        match self.iter.next() {
+            Maybe.Some((_key, value)) => Maybe.Some(value),
+            Maybe.None => Maybe.None,
         }
-        Maybe.None
     }
 
-    fn size_hint(&self) -> (Int, Maybe<Int>) {
-        (self.remaining, Maybe.Some(self.remaining))
-    }
+    fn size_hint(&self) -> (Int, Maybe<Int>) { self.iter.size_hint() }
 }
 
-implement<K, V> ExactSizeIterator for MapValuesMut<K, V> {
-    fn len(&self) -> Int { self.remaining }
+implement<K: Hash + Eq, V> ExactSizeIterator for MapValuesMut<K, V> {
+    fn len(&self) -> Int { self.iter.remaining }
 }
 
-// Mutable iterator over (&K, &mut V) pairs.
-public type MapIterMut<K, V> is {
-    entries: &unsafe Slot<K, V>,
+// Each occupied bucket is yielded at most once under the iterator's exclusive map borrow.
+public type MapIterMut<K: Hash + Eq, V> is {
+    map: &mut Map<K, V>,
     cap: Int,
     idx: Int,
     remaining: Int,
 };
 
-implement<K, V> Iterator for MapIterMut<K, V> {
+implement<K: Hash + Eq, V> Iterator for MapIterMut<K, V> {
     type Item = (&K, &mut V);
 
     fn next(&mut self) -> Maybe<(&K, &mut V)> {
         while self.idx < self.cap {
-            let entry = unsafe { &mut *self.entries.offset(self.idx) };
+            let pos = self.idx;
             self.idx = self.idx + 1;
-
-            if (entry.hash > 0) {
-                self.remaining = self.remaining - 1;
-                return Maybe.Some((&entry.key, &mut entry.value));
+            match self.map.occupied_pair_at_mut(pos) {
+                Maybe.Some(pair) => {
+                    self.remaining = self.remaining - 1;
+                    return Maybe.Some(pair);
+                },
+                Maybe.None => {},
             }
         }
         Maybe.None
@@ -2165,7 +2160,7 @@ implement<K, V> Iterator for MapIterMut<K, V> {
     }
 }
 
-implement<K, V> ExactSizeIterator for MapIterMut<K, V> {
+implement<K: Hash + Eq, V> ExactSizeIterator for MapIterMut<K, V> {
     fn len(&self) -> Int { self.remaining }
 }
 
@@ -2200,7 +2195,7 @@ implement<K: Hash + Eq, V> IntoIterator for MapValues<K, V> {
     }
 }
 
-implement<K, V> IntoIterator for MapValuesMut<K, V> {
+implement<K: Hash + Eq, V> IntoIterator for MapValuesMut<K, V> {
     type Item = &mut V;
     type IntoIter = MapValuesMut<K, V>;
 
@@ -2209,7 +2204,7 @@ implement<K, V> IntoIterator for MapValuesMut<K, V> {
     }
 }
 
-implement<K, V> IntoIterator for MapIterMut<K, V> {
+implement<K: Hash + Eq, V> IntoIterator for MapIterMut<K, V> {
     type Item = (&K, &mut V);
     type IntoIter = MapIterMut<K, V>;
 
@@ -2332,8 +2327,8 @@ implement<K: Hash + Eq, V> ExactSizeIterator for MapIntoIter<K, V> {
 implement<K: Hash + Eq, V> FusedIterator for MapIter<K, V> {}
 implement<K: Hash + Eq, V> FusedIterator for MapKeys<K, V> {}
 implement<K: Hash + Eq, V> FusedIterator for MapValues<K, V> {}
-implement<K, V> FusedIterator for MapValuesMut<K, V> {}
-implement<K, V> FusedIterator for MapIterMut<K, V> {}
+implement<K: Hash + Eq, V> FusedIterator for MapValuesMut<K, V> {}
+implement<K: Hash + Eq, V> FusedIterator for MapIterMut<K, V> {}
 implement<K: Hash + Eq, V> FusedIterator for MapDrain<K, V> {}
 implement<K: Hash + Eq, V> FusedIterator for MapIntoIter<K, V> {}
 

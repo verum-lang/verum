@@ -1,0 +1,16 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: "cannot write through a shared reference"
+// @expected-error-count: 1
+// @tags: collections, map, references
+mount core.collections.map.Map;
+mount core.base.maybe.Maybe;
+
+fn rename(map: &mut Map<Int, Int>) {
+    let mut cursor = map.iter_mut();
+    match cursor.next() {
+        Maybe.Some((key, _)) => { *key = 37; }
+        Maybe.None => {}
+    }
+}
