@@ -65,6 +65,7 @@ module core.database.mysql.json_binary;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.{List, Map};
+mount core.encoding.hex.encode as encode_hex;
 mount core.database.common.error.{
     DbError, AdapterId, AdMysql, AdapterSpecific,
 };
@@ -174,7 +175,7 @@ fn decode_value(typ: Int, buf: &[Byte], off: Int) -> Result<JsonValue, DbError> 
         let _sub = read_u8(buf, off, "opaque.subtype")?;
         let (len, hdr) = read_lenenc(buf, off + 1, "opaque.length")?;
         let bytes = read_bytes(buf, off + 1 + hdr, len, "opaque.bytes")?;
-        return Result.Ok(JsonString(hex_encode(&bytes)));
+        return Result.Ok(JsonString(encode_hex(bytes.as_slice())));
     }
     if typ == JT_SMALL_OBJECT { return decode_object(buf, off, false); }
     if typ == JT_LARGE_OBJECT { return decode_object(buf, off, true); }
@@ -402,19 +403,6 @@ fn bytes_to_text(b: &List<Byte>) -> Text {
         Result.Ok(s)  => s,
         Result.Err(_) => "".clone(),
     }
-}
-
-fn hex_encode(b: &List<Byte>) -> Text {
-    let chars = "0123456789abcdef".as_bytes();
-    let mut out = "".clone();
-    let mut i: Int = 0;
-    while i < (b.len() as Int) {
-        let v = (b[i] as Int) & 0xFF;
-        out.push_byte(chars[(v >> 4) & 0xF]);
-        out.push_byte(chars[v & 0xF]);
-        i = i + 1;
-    }
-    out
 }
 
 fn bits_to_f64(bits: Int) -> Float {

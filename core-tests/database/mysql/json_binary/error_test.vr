@@ -26,3 +26,17 @@ fn test_binary_json_decoder_returns_the_vendor_error() {
     let decoded = decode_json_binary(literal).unwrap();
     assert(decoded is JsonValue.JsonBool(true));
 }
+
+@test
+fn opaque_payloads_keep_every_byte_as_lowercase_hex() {
+    let wire: List<Byte> = [0x0D, 0xFF, 3, 0, 0xA7, 0xFF];
+    match decode_json_binary(wire).unwrap() {
+        JsonValue.JsonString(encoded) => assert_eq(encoded, "00a7ff"),
+        _ => panic("expected hexadecimal opaque payload"),
+    }
+    let empty: List<Byte> = [0x0D, 0xFF, 0];
+    match decode_json_binary(empty).unwrap() {
+        JsonValue.JsonString(encoded) => assert(encoded.is_empty()),
+        _ => panic("expected empty opaque payload"),
+    }
+}
