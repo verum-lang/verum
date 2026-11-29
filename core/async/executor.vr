@@ -2022,16 +2022,17 @@ implement AsyncRuntime {
     /// or waiting for wakeup, then returns.
     ///
 
-    /// Each turn services timers that are already due. A future deadline
-    /// stays registered for a later turn without blocking this call.
+    /// Timers due at entry can wake tasks in this turn. Later deadlines stay
+    /// registered, even when a long-running poll spans their deadline.
     ///
 
     /// Returns the total number of tasks that completed.
     public fn run_until_idle(&self) -> Int {
         let active = RuntimeScope.enter(self);
+        let turn_started = monotonic_nanos();
         let mut total_completed = 0;
         loop {
-            self.drain_expired_timers(monotonic_nanos());
+            self.drain_expired_timers(turn_started);
             if !self.queues_nonempty() { break; }
             total_completed = total_completed + self.process_ready_tasks();
         }

@@ -226,7 +226,8 @@ mod joined_task;
 #[test]
 fn idle_turn_fires_due_timers_and_leaves_future_deadlines_parked() {
     let module = joined_task::module_with_probe(r#"
-        type TimerChild is { deadline: UInt64, registered: Bool };
+        type TimerWhen is At(UInt64) | DuringPoll;
+        type TimerChild is { when: TimerWhen, registered: Bool };
         implement Send for TimerChild {}
         implement Future for TimerChild {
             type Output = Int;
@@ -234,15 +235,25 @@ fn idle_turn_fires_due_timers_and_leaves_future_deadlines_parked() {
                 if self.registered { return Poll.Ready(73); }
                 self.registered = true;
                 let owner = current_runtime().expect("timer child polled outside its runtime");
-                owner.register_timer(self.deadline, cx.waker().clone());
+                let deadline: UInt64 = match &self.when {
+                    TimerWhen.At(stamp) => *stamp,
+                    TimerWhen.DuringPoll => monotonic_nanos() + 1,
+                };
+                owner.register_timer(deadline, cx.waker().clone());
+                if self.when is TimerWhen.DuringPoll {
+                    while monotonic_nanos() < deadline {}
+                }
                 Poll.Pending
             }
         }
         fn probe_idle_timer() -> Int {
             let runtime = AsyncRuntime.new();
-            let due = runtime.spawn(TimerChild { deadline: 0, registered: false });
+            let due = runtime.spawn(TimerChild { when: TimerWhen.At(0), registered: false });
             if runtime.run_until_idle() != 1 || !due.is_finished() { return -1; }
-            let later = runtime.spawn(TimerChild { deadline: 0x7fff_ffff_ffff_ffff, registered: false });
+            let elapsed = runtime.spawn(TimerChild { when: TimerWhen.DuringPoll, registered: false });
+            if runtime.run_until_idle() != 0 || elapsed.is_finished() { return -5; }
+            if runtime.run_until_idle() != 1 || !elapsed.is_finished() { return -6; }
+            let later = runtime.spawn(TimerChild { when: TimerWhen.At(0x7fff_ffff_ffff_ffff), registered: false });
             if runtime.run_until_idle() != 0 || later.is_finished() { return -2; }
             let polls = runtime.total_polls();
             if runtime.run_until_idle() != 0 || runtime.total_polls() != polls { return -3; }
