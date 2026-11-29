@@ -13,6 +13,76 @@ use super::error::{LlvmLoweringError, Result};
 
 pub(super) type ArrayReturns<'ctx> = Map<FunctionValue<'ctx>, ArrayResultFact>;
 
+fn generic_container(instruction: &Instruction) -> Maybe<Reg> {
+    match instruction {
+        Instruction::GetE { arr, .. } | Instruction::SetE { arr, .. }
+        | Instruction::Len { arr, .. } => Some(*arr),
+        _ => None,
+    }
+}
+
+/// An independent slice argument already has the native slice ABI. It cannot
+/// denote a local fixed-array allocation when no path can rebind or address
+/// its parameter slot. Check the entire body, including backedges.
+fn only_stable_slice_operands(body: &[Instruction], parameters: &[verum_vbc::module::ParamDescriptor]) -> bool {
+    use verum_vbc::encoding::{PackedArrayLayout, SliceProjectionLayout, decode_reg};
+    use verum_vbc::instruction::{CbgrSubOpcode, Instruction as I};
+    let mut inputs = Set::new();
+    for register in body.iter().filter_map(generic_container) {
+        let Some(parameter) = parameters.get(usize::from(register.0)) else { return false; };
+        let ty = &parameter.type_ref;
+        if !matches!(ty, TypeRef::Slice(_))
+            && !matches!(ty, TypeRef::Reference { inner, .. } if matches!(inner.as_ref(), TypeRef::Slice(_)))
+        {
+            return false;
+        }
+        inputs.insert(register);
+        if inputs.len() > 64 { return false; }
+    }
+    if inputs.is_empty() { return false; }
+    let separate = |reg: &Reg| !inputs.contains(reg);
+    body.iter().all(|op| match op {
+        I::LoadI { dst, .. } | I::LoadSmallI { dst, .. } | I::LoadK { dst, .. }
+        | I::LoadUnit { dst } | I::LoadTrue { dst } | I::LoadFalse { dst }
+        | I::LoadNil { dst } | I::Len { dst, .. } => separate(dst),
+        I::GetE { dst, idx, .. } => separate(dst) && separate(idx),
+        I::SetE { idx, value, .. } => separate(idx) && separate(value),
+        I::BinaryI { dst, a, b, .. } | I::CmpI { dst, a, b, .. }
+        | I::CmpU { dst, a, b, .. } | I::Bitwise { dst, a, b, .. } =>
+            separate(dst) && separate(a) && separate(b),
+        I::Mov { dst, src } | I::CloneTyped { dst, src, .. }
+        | I::UnaryI { dst, src, .. } | I::CvtToI { dst, src } | I::Not { dst, src }
+        | I::Ref { dst, src } | I::RefMut { dst, src } | I::RefLocal { dst, src }
+        | I::RefObj { dst, src } => separate(dst) && separate(src),
+        I::DropTyped { src, .. } | I::DropRef { src } => separate(src),
+        I::Call { dst, args, .. } | I::CallG { dst, args, .. } | I::CallM { dst, args, .. } => {
+            let start = u32::from(args.start.0);
+            let end = start + u32::from(args.count);
+            separate(dst) && end <= u32::from(u16::MAX) + 1
+                && inputs.iter().all(|r| !(start..end).contains(&u32::from(r.0)))
+                && !matches!(op, I::CallM { receiver, .. } if inputs.contains(receiver))
+        }
+        I::MemExtended { sub_op, operands } => {
+            let mut at = 0;
+            PackedArrayLayout::for_subopcode(*sub_op).and_then(|layout| layout.decode(operands, &mut at).ok())
+                .is_some_and(|array| at == operands.len() && array.regs.iter().all(separate))
+        }
+        I::CbgrExtended { sub_op, operands } => {
+            let mut at = 0;
+            match CbgrSubOpcode::from_byte(*sub_op) {
+                Some(CbgrSubOpcode::RefSlice) => SliceProjectionLayout::decode(operands, &mut at)
+                    .is_ok_and(|(regs, _)| at == operands.len() && regs.iter().all(separate)),
+                Some(CbgrSubOpcode::SliceLen) => decode_reg(operands, &mut at).is_ok_and(|dst|
+                    separate(&dst) && decode_reg(operands, &mut at).is_ok() && at == operands.len()),
+                _ => false,
+            }
+        }
+        I::Jmp { .. } | I::JmpIf { .. } | I::JmpNot { .. } | I::JmpCmp { .. }
+        | I::Ret { .. } | I::RetV | I::Nop => true,
+        _ => false,
+    })
+}
+
 /// The backend's existing function-ID map supplies the actual LLVM target. If
 /// two descriptors share that target, this bounded analysis supplies no proof;
 /// it does not invent another duplicate-body or name-resolution rule.
@@ -166,7 +236,7 @@ pub(super) struct ArrayStorage {
 }
 
 impl ArrayStorage {
-    pub(super) fn for_body(body: &[Instruction]) -> Self {
+    pub(super) fn for_body(body: &[Instruction], parameters: &[verum_vbc::module::ParamDescriptor]) -> Self {
         let mut probe = ArrayResultFacts::default();
         let straight_line = body.iter().all(|instruction| match instruction {
             Instruction::Call { .. }
@@ -187,12 +257,8 @@ impl ArrayStorage {
             private_packed: (body.len() <= 1024 && has_packed_producer
                 && super::vbc_lowering::has_linear_fallthrough(body))
                 .then(PrivatePackedArrays::default),
-            has_generic_access: body.iter().any(|i| {
-                matches!(
-                    i,
-                    Instruction::GetE { .. } | Instruction::SetE { .. } | Instruction::Len { .. }
-                )
-            }),
+            has_generic_access: body.iter().any(|i| generic_container(i).is_some())
+                && !only_stable_slice_operands(body, parameters),
             straight_line,
             ..Self::default()
         }

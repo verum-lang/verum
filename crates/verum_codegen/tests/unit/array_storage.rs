@@ -78,7 +78,7 @@ fn native_instruction_transfer_snapshots_same_register_moves_and_overwrites() {
         arr: Reg(300),
         idx: Reg(128),
     }];
-    let mut storage = ArrayStorage::for_body(&body);
+    let mut storage = ArrayStorage::for_body(&body, &[]);
     let call = Instruction::Call {
         dst: Reg(270),
         func_id: 42,
@@ -136,16 +136,101 @@ fn unknown_native_control_flow_cannot_authorize_array_call_reads() {
             count: 2,
         }),
     ] {
-        let mut storage = ArrayStorage::for_body(&body);
+        let mut storage = ArrayStorage::for_body(&body, &[]);
         assert!(matches!(
             storage.call_result(Reg(0), fact),
             Err(LlvmLoweringError::UnprovenArrayStorage(_))
         ));
     }
-    let mut storage = ArrayStorage::for_body(&body);
+    let mut storage = ArrayStorage::for_body(&body, &[]);
     storage
         .call_result(Reg(0), Some(ArrayResultFact::List))
         .unwrap();
+}
+
+#[test]
+fn only_an_independent_slice_parameter_can_cross_an_unrelated_array_allocation() {
+    use verum_vbc::instruction::RegRange;
+    use verum_vbc::module::ParamDescriptor;
+    use verum_vbc::types::TypeId;
+    let parameters = [ParamDescriptor {
+        type_ref: TypeRef::Slice(Box::new(TypeRef::Concrete(TypeId::U8))),
+        ..Default::default()
+    }];
+    let allocation = Instruction::MemExtended {
+        sub_op: MemSubOpcode::NewByteArray.to_byte(),
+        operands: vec![8, 1, 2],
+    };
+    let read = Instruction::GetE { dst: Reg(5), arr: Reg(0), idx: Reg(3) };
+    let mut body = vec![allocation.clone(), Instruction::JmpIf { cond: Reg(4), offset: 1 }, read];
+    let mut storage = ArrayStorage::for_body(&body, &parameters);
+    storage.finish_instruction(&allocation).unwrap();
+    for disputed in [
+        Instruction::GetE { dst: Reg(6), arr: Reg(8), idx: Reg(3) },
+        Instruction::Mov { dst: Reg(0), src: Reg(8) },
+        Instruction::RefMut { dst: Reg(1), src: Reg(0) },
+        Instruction::Call { dst: Reg(1), func_id: 0, args: RegRange { start: Reg(0), count: 1 } },
+        Instruction::CbgrExtended { sub_op: verum_vbc::instruction::CbgrSubOpcode::SliceLen as u8, operands: vec![0, 6] },
+    ] {
+        body.push(disputed);
+        let mut storage = ArrayStorage::for_body(&body, &parameters);
+        assert!(matches!(storage.finish_instruction(&allocation), Err(LlvmLoweringError::UnprovenArrayStorage(_))),
+            "unproved input accepted: {:?}", body.last());
+        body.pop();
+    }
+}
+
+#[test]
+fn native_array_admission_uses_the_receiver_of_each_source_index() {
+    use crate::llvm::{LoweringConfig, VbcToLlvmLowering};
+    let independent = r#"
+        fn sample(input: &[Byte], high: Bool) -> Int {
+            let pair: [Int; 2] = [4; 2];
+            let octet = if high { input[1] } else { input[0] };
+            pair[0] + octet as Int
+        }
+        fn main() -> Int { sample(b"AB", false) }
+    "#;
+    let mixed = r#"
+        fn sample(input: &[Byte], other: [Byte; 2], high: Bool) -> Int {
+            let octet = if high { input[1] } else { other[0] };
+            octet as Int
+        }
+        fn main() -> Int { sample(b"AB", [1 as Byte, 2 as Byte], false) }
+    "#;
+    for (source, admitted) in [(independent, true), (mixed, false)] {
+        let module = VbcCodegen::new()
+            .compile_module(&Parser::new(source).parse_module().unwrap()).unwrap();
+        let body = module.get_function(module.find_function_by_name("sample").unwrap())
+            .unwrap().instructions.as_ref().unwrap();
+        assert!(body.iter().any(|op| generic_container(op) == Some(Reg(0))));
+        if admitted {
+            assert!(body.iter().any(|op| matches!(op, Instruction::MemExtended { sub_op, .. }
+                if MemSubOpcode::from_byte(*sub_op) == Some(MemSubOpcode::NewTypedArray))));
+        } else {
+            assert!(body.iter().any(|op| generic_container(op) == Some(Reg(1))));
+        }
+        let frozen = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let mut wire = verum_vbc::deserialize::deserialize_module_validated(&frozen).unwrap();
+        for function in &mut wire.functions {
+            let start = function.bytecode_offset as usize;
+            let end = start + function.bytecode_length as usize;
+            let mut instructions = verum_vbc::bytecode::decode_instructions(&wire.bytecode[start..end]).unwrap();
+            verum_vbc::bytecode::jump_offsets_to_instr_indices(&mut instructions);
+            function.instructions = Some(instructions);
+        }
+        for image in [&module, &wire] {
+            let context = Context::create();
+            let mut lowering = VbcToLlvmLowering::new(&context, LoweringConfig::debug("array_operands"));
+            let result = lowering.lower_module(image);
+            if admitted {
+                result.unwrap();
+                lowering.module().verify().unwrap();
+            } else {
+                assert!(matches!(result, Err(LlvmLoweringError::UnprovenArrayStorage(_))), "{result:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -168,7 +253,7 @@ fn indexed_store_preserves_the_straight_line_selected_result() {
         arr: Reg(270),
         idx: Reg(128),
     };
-    let mut storage = ArrayStorage::for_body(&[call.clone(), store.clone(), read]);
+    let mut storage = ArrayStorage::for_body(&[call.clone(), store.clone(), read], &[]);
     let fact = ArrayResultFact::Packed {
         width: 1,
         float: false,
@@ -206,7 +291,7 @@ fn caller_cleanup_allows_prior_access_but_discards_every_storage_fact() {
         read.clone(),
         cleanup.clone(),
         Instruction::Ret { value: Reg(300) },
-    ]);
+    ], &[]);
     let fact = ArrayResultFact::Packed {
         width: 1,
         float: false,
@@ -250,7 +335,7 @@ fn only_unpublished_packed_allocations_keep_their_geometry_across_a_call() {
         ]);
         body.extend_from_slice(after);
         body.push(call(8, 1));
-        let mut storage = ArrayStorage::for_body(&body);
+        let mut storage = ArrayStorage::for_body(&body, &[]);
         for op in &body {
             storage.begin_instruction(op);
             storage.finish_instruction(op).unwrap();

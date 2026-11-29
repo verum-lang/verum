@@ -3030,7 +3030,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         parameters: &[ParamDescriptor],
     ) -> Result<()> {
         self.array_returns = returns;
-        self.array_storage = super::array_storage::ArrayStorage::for_body(body);
+        self.array_storage = super::array_storage::ArrayStorage::for_body(body, parameters);
         self.array_storage.check_parameters(parameters)
     }
 
