@@ -185,24 +185,24 @@ impl TypeChecker {
                         if carrier.retained_storage_parameters().len() != args.len() {
                             return Err(format!("storage argument count does not match `{key}`").into());
                         }
-                        if operation == StructuralUse::Overwrite {
-                            for &position in carrier.owned_storage_parameters() {
+                        let owned = carrier.owned_storage_parameters();
+                        let backing = carrier.runtime_copy_storage().filter(|_| !owned.is_empty());
+                        if let Some(storage) = backing {
+                            // An identical allocation on this path closes the
+                            // induction. Sibling payloads still need checking.
+                            if enclosing_storage.iter().any(|(_, kind, applied)|
+                                *kind == storage && applied.as_slice() == args) {
+                                continue;
+                            }
+                            enclosing_storage.push((depth, storage, args.iter().cloned().collect()));
+                        }
+                        if operation == StructuralUse::Overwrite || backing.is_some() {
+                            for &position in owned {
                                 enqueue(args[position].clone())?;
                             }
-                        } else if let Some(storage) = carrier.runtime_copy_storage()
-                            && !carrier.owned_storage_parameters().is_empty()
-                        {
-                            // Only a repeated, identically instantiated backing
-                            // allocation guards recursion. Sibling payloads
-                            // remain pending and naked record cycles still fail.
-                            if !enclosing_storage.iter().any(|(_, kind, applied)|
-                                *kind == storage && applied.as_slice() == args) {
-                                enclosing_storage.push((depth, storage, args.iter().cloned().collect()));
-                                for &position in carrier.owned_storage_parameters() {
-                                    enqueue(args[position].clone())?;
-                                }
+                            if operation == StructuralUse::Clone {
+                                continue;
                             }
-                            continue;
                         }
                     }
                     let fields: Text = format!("__struct_fields_{key}").into();

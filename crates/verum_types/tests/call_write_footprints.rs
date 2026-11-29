@@ -1450,3 +1450,43 @@ fn qualified_module_functions_have_the_same_capture_and_write_footprint_as_mount
         "{shadowed:?}"
     );
 }
+
+#[test]
+fn replacing_a_recursive_collection_checks_every_owned_component() {
+    let list = "public type List<T> is { storage: &unsafe T };";
+    let map = "public type Map<K,V> is { keys: &unsafe K, values: &unsafe V };";
+    for (node, rejection) in [
+        ("Leaf(Int) | Many(List<Node>) | Object(Map<Int,Node>)", None),
+        ("Leaf(Ticket) | Many(List<Node>)", Some("linear value")),
+        ("Many(List<Node>) | Bad(Map<Ticket,Node>)", Some("linear value")),
+        ("Many(List<Node>) | Bad(Map<Int,Ticket>)", Some("linear value")),
+        ("{ child: Node }", Some("finite declaration boundary")),
+    ] {
+        let source = format!("mount core.collections.list.List; mount core.collections.map.Map;
+            type linear Ticket is {{ id: Int }};
+            type Node is {node};
+            fn replace(node: &mut Node, value: Node) {{ *node = value; }}");
+        let found = registered_errors([
+            ("core.collections.list", list.into()),
+            ("core.collections.map", map.into()),
+            ("consumer", source.into()),
+        ]);
+        match rejection {
+            Some(expected) => assert!(found.iter().any(|e| e.contains(expected)), "{node}: {found:?}"),
+            None => assert!(found.is_empty(), "{node}: {found:?}"),
+        }
+    }
+    for (storage, rejection) in [
+        ("public type linear Ticket is { id: Int };
+          public type List<T> is { elements: &unsafe T, reserved: Ticket };", "linear value"),
+        ("public type List<T> is { inline: List<T> };", "cyclic type definition"),
+    ] {
+        let found = registered_errors([
+            ("core.collections.list", storage.into()),
+            ("consumer", "mount core.collections.list.List;
+                type Node is Leaf(Int) | Many(List<Node>);
+                fn replace(node: &mut Node, value: Node) { *node = value; }".into()),
+        ]);
+        assert!(found.iter().any(|e| e.contains(rejection)), "{storage}: {found:?}");
+    }
+}
