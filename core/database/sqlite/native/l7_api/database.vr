@@ -46,10 +46,12 @@ mount core.database.sqlite.native.l5_sql.{
     CompileError, Expr,
     parse_one,
 };
+mount core.database.sqlite.native.l5_sql.compile.compile_parsed_with_schema;
+mount core.database.sqlite.native.l6_session.statement.prepared_program;
 mount core.database.sqlite.native.l6_session.{
     SqliteNativeConnection, ConnectionMode, ConnectionError, TxMode,
     PreparedStatement, StmtError, IndexMeta,
-    open_memory, open_file, prepare, prepare_with_schema,
+    open_memory, open_file, prepare_with_schema,
     mode_can_write, mode_can_ddl,
     table_meta_from_create,
     seed_cursors_from_connection, writeback_cursors_to_connection,
@@ -304,12 +306,14 @@ implement Database {
     /// stepping a writer to Done, pass it to flush_statement to apply its rows.
     public fn prepare(&self, sql: &Text) -> Result<PreparedStatement, SqliteApiDbError> {
         match prepare_with_schema(sql, self.conn.schema()) {
-            Result.Ok(mut p) => {
-                seed_cursors_from_connection(&mut p, &self.conn);
-                Result.Ok(p)
-            }
+            Result.Ok(p) => Result.Ok(self.seed_statement(p)),
             Result.Err(e) => Result.Err(DbStmtError(e)),
         }
+    }
+
+    fn seed_statement(&self, mut stmt: PreparedStatement) -> PreparedStatement {
+        seed_cursors_from_connection(&mut stmt, &self.conn);
+        stmt
     }
 
     /// Apply a successfully completed statement. On success the returned
@@ -323,8 +327,12 @@ implement Database {
     /// control). For CREATE TABLE / DROP TABLE we also apply the
     /// schema side-effect so subsequent SELECTs can resolve.
     public fn execute(&mut self, sql: &Text) -> Result<(), SqliteApiDbError> {
-        // Parse once up front for the schema side-effect hook.
-        let stmt_ast = match parse_one(sql) {
+        self.execute_owned(sql.clone())
+    }
+
+    /// Generated SQL can transfer its text directly into the compiled program.
+    public(in core.database.sqlite.native) fn execute_owned(&mut self, sql: Text) -> Result<(), SqliteApiDbError> {
+        let stmt_ast = match parse_one(&sql) {
             Result.Ok(s)  => s,
             Result.Err(e) => {
                 return Result.Err(DbStmtError(StmtError.StmtCompile(CompileError.CeParse(e))));
@@ -333,82 +341,86 @@ implement Database {
 
         // Apply DDL side-effects BEFORE compiling so that a subsequent
         // same-transaction SELECT sees the new table.
-        match stmt_ast {
-            SCreateTable(ref ct) => {
-                match self.conn.ensure_admin() {
-                    Result.Ok(_)  => {},
-                    Result.Err(e) => { return Result.Err(db_error_from_conn(e)); }
-                }
-                let root = self.conn.allocate_root_page();
-                let meta = table_meta_from_create(ct, root, sql.clone());
-                let already = self.conn.schema().has_table(&ct.table.schema, &ct.table.name);
-                if already {
-                    if ct.if_not_exists {
-                        // IF NOT EXISTS is non-failure
+        let program = {
+            let conn = &mut self.conn;
+            match stmt_ast {
+                SCreateTable(ref ct) => {
+                    match conn.ensure_admin() {
+                        Result.Ok(_)  => {},
+                        Result.Err(e) => { return Result.Err(db_error_from_conn(e)); }
+                    }
+                    let root = conn.allocate_root_page();
+                    let meta = table_meta_from_create(ct, root, sql.clone());
+                    let already = conn.schema().has_table(&ct.table.schema, &ct.table.name);
+                    if already {
+                        if ct.if_not_exists {
+                            // IF NOT EXISTS is non-failure
+                        } else {
+                            return Result.Err(DbConstraint("table already exists".clone()));
+                        }
                     } else {
-                        return Result.Err(DbConstraint("table already exists".clone()));
+                        let _ = conn.schema_mut().register_table(meta);
                     }
-                } else {
-                    let _ = self.conn.schema_mut().register_table(meta);
                 }
-            }
-            SDropTable(if_exists, ref tref) => {
-                match self.conn.ensure_admin() {
-                    Result.Ok(_)  => {},
-                    Result.Err(e) => { return Result.Err(db_error_from_conn(e)); }
-                }
-                let has = self.conn.schema().has_table(&tref.schema, &tref.name);
-                if !has {
-                    if !if_exists {
-                        return Result.Err(DbGeneric("table does not exist".clone()));
+                SDropTable(if_exists, ref tref) => {
+                    match conn.ensure_admin() {
+                        Result.Ok(_)  => {},
+                        Result.Err(e) => { return Result.Err(db_error_from_conn(e)); }
                     }
-                } else {
-                    let _ = self.conn.schema_mut().drop_table(&tref.schema, &tref.name);
-                }
-            }
-            SCreateIndex(ref ci) => {
-                match self.conn.ensure_admin() {
-                    Result.Ok(_)  => {},
-                    Result.Err(e) => { return Result.Err(db_error_from_conn(e)); }
-                }
-                let root = self.conn.allocate_root_page();
-                let mut col_names: List<Text> = List.new();
-                let mut i: Int = 0;
-                while i < ci.columns.len() {
-                    match ci.columns[i].expr {
-                        EColumn(ref _t, ref n) => { col_names.push(n.clone()); }
-                        _ => {}
+                    let has = conn.schema().has_table(&tref.schema, &tref.name);
+                    if !has {
+                        if !if_exists {
+                            return Result.Err(DbGeneric("table does not exist".clone()));
+                        }
+                    } else {
+                        let _ = conn.schema_mut().drop_table(&tref.schema, &tref.name);
                     }
-                    i = i + 1;
                 }
-                let meta = IndexMeta {
-                    schema: ci.index.schema.clone(),
-                    name: ci.index.name.clone(),
-                    table_name: ci.table.name.clone(),
-                    root_page: root,
-                    columns: col_names,
-                    unique: ci.unique,
-                };
-                match self.conn.schema_mut().register_index(meta) {
-                    Result.Ok(_)  => {}
-                    Result.Err(_) => {
-                        if !ci.if_not_exists {
-                            return Result.Err(DbConstraint("index already exists".clone()));
+                SCreateIndex(ref ci) => {
+                    match conn.ensure_admin() {
+                        Result.Ok(_)  => {},
+                        Result.Err(e) => { return Result.Err(db_error_from_conn(e)); }
+                    }
+                    let root = conn.allocate_root_page();
+                    let mut col_names: List<Text> = List.new();
+                    let mut i: Int = 0;
+                    while i < ci.columns.len() {
+                        match ci.columns[i].expr {
+                            EColumn(ref _t, ref n) => { col_names.push(n.clone()); }
+                            _ => {}
+                        }
+                        i = i + 1;
+                    }
+                    let meta = IndexMeta {
+                        schema: ci.index.schema.clone(),
+                        name: ci.index.name.clone(),
+                        table_name: ci.table.name.clone(),
+                        root_page: root,
+                        columns: col_names,
+                        unique: ci.unique,
+                    };
+                    match conn.schema_mut().register_index(meta) {
+                        Result.Ok(_)  => {}
+                        Result.Err(_) => {
+                            if !ci.if_not_exists {
+                                return Result.Err(DbConstraint("index already exists".clone()));
+                            }
                         }
                     }
                 }
+                SCreateView(ref _cv) => {
+                    // Views are metadata-only in v1; codegen emits a no-op
+                    // and the facade skips schema-cache registration until
+                    // the view resolver lands.
+                }
+                _ => {}
             }
-            SCreateView(ref _cv) => {
-                // Views are metadata-only in v1; codegen emits a no-op
-                // and the facade skips schema-cache registration until
-                // the view resolver lands.
+            match compile_parsed_with_schema(&stmt_ast, sql, conn.schema()) {
+                Result.Ok(program) => program,
+                Result.Err(cause) => { return Result.Err(DbStmtError(StmtError.StmtCompile(cause))); }
             }
-            _ => {}
-        }
-
-        let mut stmt = match self.prepare(sql) {
-            Result.Ok(s)  => s, Result.Err(e) => { return Result.Err(e); }
         };
+        let mut stmt = self.seed_statement(prepared_program(program));
         let mut err_result: Maybe<SqliteApiDbError> = Maybe.None;
         loop {
             match stmt.step() {
@@ -463,9 +475,13 @@ implement Database {
     /// sets; large scans should iterate via `prepare` + manual `step`
     /// loop + the bridge helpers.
     public fn query_all(&mut self, sql: &Text) -> Result<List<List<Register>>, SqliteApiDbError> {
-        let mut stmt = match self.prepare(sql) {
-            Result.Ok(s)  => s, Result.Err(e) => { return Result.Err(e); }
-        };
+        let stmt = self.prepare(sql)?;
+        self.collect_rows(stmt)
+    }
+
+    public(in core.database.sqlite.native) fn collect_rows(
+        &mut self, mut stmt: PreparedStatement,
+    ) -> Result<List<List<Register>>, SqliteApiDbError> {
         let mut out: List<List<Register>> = List.new();
         let mut err_result: Maybe<SqliteApiDbError> = Maybe.None;
         loop {

@@ -6,8 +6,8 @@
 //               sqlite/native/connection
 // =============================================================================
 //
-// Native SQLite migration adapter. Its current transaction state does not
-// restore schema/rows on rollback, so transactional execute_step refuses before
+// Native SQLite migration adapter. Rollback restores in-memory rows but leaves
+// schema-cache changes in place, so transactional execute_step refuses before
 // SQL. Reads and writes use the SQL facade on the supplied connection. Runner
 // locking is unavailable until the native engine can serialize separate sessions.
 // =============================================================================
@@ -72,13 +72,14 @@ implement MigrationStore for SqliteMigrationStore {
         // SQLite-canonical types. CREATE TABLE IF NOT EXISTS is idempotent.
         let table = tracking_table(&self.config.table_name)?;
         let sql = f"CREATE TABLE IF NOT EXISTS {table} (\n                version    INTEGER PRIMARY KEY,\n                name       TEXT NOT NULL,\n                status     TEXT NOT NULL,\n                applied_at INTEGER,\n                error      TEXT,\n                checksum   INTEGER NOT NULL\n            )";
-        self.db.execute(&sql).map_err(sql_error)
+        migration_result(self.db.execute_owned(sql))
     }
 
     async fn load_journal(&mut self) -> Result<MigrationJournal, DbError> {
         let table = tracking_table(&self.config.table_name)?;
         let sql = f"SELECT version, name, status, applied_at, error, checksum FROM {table} ORDER BY version";
-        let rows = self.db.query_all(&sql).map_err(sql_error)?;
+        let stmt = migration_result(self.db.prepare(&sql))?;
+        let rows = migration_result(self.db.collect_rows(stmt))?;
         let entries = decode_rows(rows)?;
         Result.Ok(journal_from_entries(entries))
     }
@@ -94,18 +95,19 @@ implement MigrationStore for SqliteMigrationStore {
         let error_lit = match &error_opt { Maybe.Some(e) => sql_text_literal(e), Maybe.None => "NULL".to_text() };
         let checksum = entry.checksum;
         let sql = f"INSERT INTO {table} (version, name, status, applied_at, error, checksum)\n               VALUES ({version}, {name_lit}, {status_lit}, {applied_lit}, {error_lit}, {checksum})\n               ON CONFLICT(version) DO UPDATE SET\n                   name = excluded.name,\n                   status = excluded.status,\n                   applied_at = excluded.applied_at,\n                   error = excluded.error,\n                   checksum = excluded.checksum";
-        self.db.execute(&sql).map_err(sql_error)
+        migration_result(self.db.execute_owned(sql))
     }
 
     async fn acquire_lock(&mut self) -> Result<(), DbError> { Result.Err(lock_unavailable()) }
     async fn release_lock(&mut self) -> Result<(), DbError> { Result.Err(lock_unavailable()) }
 
     async fn execute_sql(&mut self, sql: &Text) -> Result<(), DbError> {
-        if !self.config.transactional { return self.db.execute(sql).map_err(sql_error); }
-        self.db.begin().map_err(sql_error)?;
-        match self.db.execute(sql).map_err(sql_error) {
-            Result.Ok(_) => self.db.commit().map_err(sql_error),
-            Result.Err(primary) => match self.db.rollback() {
+        let db = &mut self.db;
+        if !self.config.transactional { return migration_result(db.execute(sql)); }
+        migration_result(db.begin())?;
+        match migration_result(db.execute(sql)) {
+            Result.Ok(_) => migration_result(db.commit()),
+            Result.Err(primary) => match db.rollback() {
                 Result.Ok(_) => Result.Err(primary),
                 Result.Err(recovery) => Result.Err(combine_migration_errors(
                     AdSqlite, primary, &"rollback", sql_error(recovery),
@@ -115,25 +117,24 @@ implement MigrationStore for SqliteMigrationStore {
     }
 
     async fn execute_step(&mut self, sql: &Text, entry: JournalEntry) -> Result<(), DbError> {
-        // The current native connection resets transaction state on rollback
-        // but does not restore its schema/table store. Do not execute any SQL
-        // while promising atomic migration+journal persistence.
+        // Schema writes survive native rollback. Refuse before either SQL or
+        // the journal entry changes the connection.
         if self.config.transactional {
             return Result.Err(DbError.Adapter(AdapterSpecific.new(
                 AdSqlite, "migration_atomicity_unavailable",
-                "native SQLite migration rollback does not restore schema and row changes", false,
+                "native SQLite migration rollback does not restore schema changes", false,
             )));
         }
         // This retains the existing nontransactional execution path; it is not
         // an atomic fallback and its SQL/journal failures remain observable.
-        self.db.execute(sql).map_err(sql_error)?;
+        migration_result(self.db.execute(sql))?;
         self.upsert_entry(entry).await
     }
 
     async fn drop_tracking_table(&mut self) -> Result<(), DbError> {
         let table = tracking_table(&self.config.table_name)?;
         let sql = f"DROP TABLE IF EXISTS {table}";
-        self.db.execute(&sql).map_err(sql_error)
+        migration_result(self.db.execute_owned(sql))
     }
 }
 
@@ -171,6 +172,13 @@ fn sql_text_literal(t: &Text) -> Text {
 fn lock_unavailable() -> DbError {
     DbError.Adapter(AdapterSpecific.new(AdSqlite, "migration_lock_unavailable",
         "native SQLite does not provide a migration lock across sessions", false))
+}
+
+fn migration_result<T>(result: Result<T, SqliteApiDbError>) -> Result<T, DbError> {
+    match result {
+        Result.Ok(value) => Result.Ok(value),
+        Result.Err(cause) => Result.Err(sql_error(cause)),
+    }
 }
 
 fn sql_error(cause: SqliteApiDbError) -> DbError {

@@ -3,7 +3,7 @@
 // @tags: database, sqlite, migrations
 module sqlite_migration_contract.main;
 
-mount core.database.common.error.AdSqlite;
+mount core.database.common.error.{AdSqlite, DbError};
 mount core.database.common.migrations.journal.JournalEntry;
 mount core.database.common.migrations.migration.MsPending;
 mount core.database.common.migrations.store.{MigrationStore, store_config_default};
@@ -12,16 +12,25 @@ mount core.database.sqlite.native.migrations.store.store_new;
 
 async fn main() {
     let sql = "CREATE TABLE refused(value INTEGER)";
+    let drop_sql = "DROP TABLE refused";
     let conn = open_admin_memory().unwrap();
     let mut store = store_new(conn, store_config_default());
-    assert(store.adapter_id() is AdSqlite);
+    let session = &mut store;
+    assert(session.adapter_id() is AdSqlite);
     let entry = JournalEntry { version: 1, name: "refusal", status: MsPending, checksum: 1_i64 };
-    match store.execute_step(&sql, entry).await {
+    match session.execute_step(&sql, entry).await {
         Result.Err(error) => {
-            assert(error.message().contains(&"native SQLite migration rollback does not restore schema and row changes"));
+            assert(error.message().contains(&"native SQLite migration rollback does not restore schema changes"));
             assert(!error.is_retryable());
         }
         Result.Ok(_) => panic("native SQLite incorrectly promised atomicity"),
+    }
+    match session.execute_sql(&drop_sql).await {
+        Result.Err(DbError.Adapter(detail)) => {
+            assert_eq(*detail.code(), "migration_sql");
+            assert_eq(*detail.message(), "DbGeneric(table does not exist)");
+        }
+        _ => panic("the refused step changed the schema or lost the SQLite error"),
     }
     print("PASS native adapter refuses unsupported atomic steps");
 }

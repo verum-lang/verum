@@ -336,11 +336,19 @@ public fn compile_with_schema(
         Result.Ok(s)  => s,
         Result.Err(e) => { return Result.Err(CeParse(e)); }
     };
-    let plan = match plan_statement_with_schema(&stmt, schema) {
+    compile_parsed_with_schema(&stmt, sql.clone(), schema)
+}
+
+/// Compile an already parsed statement against the current schema. The
+/// program retains the original SQL for trace output and statement inspection.
+public(in core.database.sqlite.native) fn compile_parsed_with_schema(
+    stmt: &SqlStatement, sql: Text, schema: &SchemaCache,
+) -> Result<VdbeProgram, CompileError> {
+    let plan = match plan_statement_with_schema(stmt, schema) {
         Result.Ok(p)  => p,
         Result.Err(e) => { return Result.Err(CePlan(e)); }
     };
-    let mut program = match codegen(&plan, sql.clone()) {
+    let mut program = match codegen(&plan, sql) {
         Result.Ok(p)  => p,
         Result.Err(e) => { return Result.Err(CeCodegen(e)); }
     };
