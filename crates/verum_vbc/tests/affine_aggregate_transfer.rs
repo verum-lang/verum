@@ -34,21 +34,22 @@ implement Drop for Named {
 }
 "#;
 
-fn compile(body: &str, bootstrap: bool) -> VbcModule {
+fn try_compile(body: &str, bootstrap: bool) -> Result<VbcModule, verum_vbc::codegen::CodegenError> {
     let ast = Parser::new(&format!("{DECLARATIONS}\n{body}"))
         .parse_module()
         .expect("source grammar");
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("aggregate_transfer"));
     canonical_drop::initialize(&mut codegen);
     if bootstrap {
-        codegen.collect_unit_declarations(&[&ast]).unwrap();
-        codegen
-            .compile_unit_items(&[&ast], ItemFailurePolicy::Strict)
-            .unwrap();
-        codegen.finalize_module_from_state().unwrap()
+        codegen.collect_unit_declarations(&[&ast])?;
+        codegen.compile_unit_items(&[&ast], ItemFailurePolicy::Strict)?;
+        codegen.finalize_module_from_state()
     } else {
-        codegen.compile_additional_module(&ast).unwrap()
+        codegen.compile_additional_module(&ast)
     }
+}
+fn compile(body: &str, bootstrap: bool) -> VbcModule {
+    try_compile(body, bootstrap).unwrap()
 }
 fn run(body: &str, bootstrap: bool) -> i64 {
     let mut module = compile(body, bootstrap);
@@ -270,5 +271,49 @@ fn nested_temporary_fields_transfer_separately_and_drop_the_remaining_sibling() 
     "#;
     for bootstrap in [false, true] {
         assert_eq!(run(source, bootstrap), 12);
+    }
+}
+
+#[test]
+fn an_owned_await_output_transfers_the_selected_field_and_drops_its_sibling() {
+    let source = r#"
+        type Packet is Full((Handle, Handle)) | Empty;
+        async fn accept(first: Handle, second: Handle) -> Packet {
+            Packet.Full((first, second))
+        }
+        fn receive(value: Handle) {}
+        async fn probe() -> Int {
+            let mut first = Count { value: 0 };
+            let mut second = Count { value: 0 };
+            let a = Handle { counter: &mut first, digit: 1 };
+            let b = Handle { counter: &mut second, digit: 2 };
+            match accept(a, b).await {
+                Packet.Full((handle, _)) => receive(handle),
+                Packet.Empty => {},
+            }
+            first.value * 10 + second.value
+        }
+    "#;
+    for bootstrap in [false, true] {
+        assert_eq!(run(source, bootstrap), 12);
+    }
+}
+
+#[test]
+fn a_borrowed_await_output_keeps_its_exclusive_field() {
+    let source = r#"
+        type Packet is Full(Handle) | Empty;
+        async fn inspect(packet: &Packet) -> &Packet { packet }
+        fn receive(handle: Handle) {}
+        async fn consume(packet: &Packet) {
+            match inspect(packet).await {
+                Packet.Full(handle) => receive(*handle),
+                Packet.Empty => {},
+            }
+        }
+    "#;
+    for bootstrap in [false, true] {
+        let error = try_compile(source, bootstrap).expect_err("borrowed field cannot transfer");
+        assert!(error.to_string().contains("exclusive"), "{error}");
     }
 }

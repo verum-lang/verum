@@ -19430,9 +19430,16 @@ impl VbcCodegen {
         let scrutinee_type = self.declared_expression_result(
             scrutinee, Some(scrutinee_reg), scrutinee_start, self.ctx.instructions.len(),
         );
-        // A call temporary or a retiring by-value argument owns its sum shell.
+        // A call or checked await output owns its temporary sum shell.
         // A user destructor must always see the original active variant.
-        let temporary = matches!(Self::normalized_place(scrutinee).kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. });
+        let value = Self::normalized_place(scrutinee);
+        let temporary = match &value.kind {
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } => true,
+            ExprKind::Await(_) => self.ctx.declared_result_types.get(&value.span)
+                .and_then(Option::as_ref)
+                .is_some_and(|output| self.can_extract_sum_field(output)),
+            _ => false,
+        };
         let retires_owner = returning_parameter == Some(scrutinee_reg) || temporary;
         let mut can_transfer = retires_owner
             && scrutinee_type.as_ref().is_some_and(|ty| self.can_extract_sum_field(ty));
