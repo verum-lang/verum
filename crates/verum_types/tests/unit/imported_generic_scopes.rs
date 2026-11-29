@@ -50,6 +50,23 @@ fn lazy_import_does_not_leave_new_parameter_names_in_the_caller() {
 }
 
 #[test]
+fn protocol_receiver_resolves_the_lexical_parameter_before_the_ambient_parameter() {
+    let mut checker = TypeChecker::new();
+    let ambient = Type::Var(TypeVar::fresh());
+    let local = Type::Var(TypeVar::fresh());
+    let name = Text::from("Element");
+    let receiver = verum_ast::ty::Type::new(
+        verum_ast::ty::TypeKind::Path(TypeChecker::text_to_path(&name)),
+        verum_common::Span::dummy(),
+    );
+    checker.ctx.define_type(name.as_str(), ambient.clone());
+    checker.push_decl_param_frame([(name, local.clone())].into_iter().collect());
+    assert_eq!(checker.ast_to_type_for_protocol_impl(&receiver).unwrap(), local);
+    checker.pop_decl_param_frame();
+    assert_eq!(checker.ast_to_type_for_protocol_impl(&receiver).unwrap(), ambient);
+}
+
+#[test]
 fn method_shadowing_preserves_impl_and_method_quantifier_identity() {
     let (mut checker, module) = declarations();
     checker

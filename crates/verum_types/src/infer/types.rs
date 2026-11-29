@@ -257,23 +257,10 @@ impl TypeChecker {
         use verum_ast::ty::TypeKind;
 
         match &ast_ty.kind {
-            // For Path types, check if it's a registered type parameter first
-            // This ensures that blanket impls like `implement<I: Iterator> IntoIterator for I {}`
-            // have for_type as Type::Var (matching the where clause), not Type::Named.
-            // This is necessary for substitution key consistency in unify_types/apply_substitution.
             TypeKind::Path(path) => {
-                // Check if this is a simple identifier that's a registered type parameter
-                if let Some(ident) = path.as_ident() {
-                    if let Some(registered_ty) = self.ctx.lookup_type(ident.as_str()).cloned() {
-                        // Return the registered Type::Var for type parameters
-                        if matches!(registered_ty, Type::Var(_)) {
-                            return Ok(registered_ty);
-                        }
-                    }
-                }
-                // Resolve through the declaring namespace even when the body
-                // is structural (for example a sum). An implementation key is
-                // the selected declaration, never the spelling at its use site.
+                // The ordinary resolver gives the declaration's lexical binders
+                // precedence over ambient names. Preserve the nominal owner of
+                // structural types when indexing an implementation.
                 let (resolved, declaration) =
                     self.resolve_qualified_type_with_parameter_key(path, ast_ty.span)?;
                 let normalized = self.unifier.normalize_aliases(&resolved);
