@@ -64,25 +64,26 @@ implement ShutdownEngine {
     ///  SpDraining(s) → SpClosing(s)
     ///  SpClosing(s) → SpDraining(next) or SpDone
     public fn advance(&mut self) {
-        match &self.phase {
+        let next: ShutdownPhase = match &self.phase {
             SpInit => {
                 if self.order.len() == 0 {
-                    self.phase = SpDone;
+                    SpDone
                 } else {
-                    self.phase = SpDraining(clone_subsystem(&self.order[self.cursor]));
+                    SpDraining(clone_subsystem(&self.order[self.cursor]))
                 }
             }
-            SpDraining(s) => self.phase = SpClosing(clone_subsystem(s)),
+            SpDraining(s) => SpClosing(clone_subsystem(s)),
             SpClosing(_) => {
                 self.cursor = self.cursor + 1;
                 if self.cursor >= self.order.len() {
-                    self.phase = SpDone;
+                    SpDone
                 } else {
-                    self.phase = SpDraining(clone_subsystem(&self.order[self.cursor]));
+                    SpDraining(clone_subsystem(&self.order[self.cursor]))
                 }
             }
-            SpDone | SpFailed(_) => {}
-        }
+            SpDone | SpFailed(_) => return,
+        };
+        self.phase = next;
     }
 
     /// Drive the engine to completion in one call (for tests).
