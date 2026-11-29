@@ -31,8 +31,8 @@ mount base.{Text, Maybe, None, Some};
 ///
 ///   * `PtmDisable`     — plain TCP. Compile-warning unless the
 ///                        call site has `@allow_plaintext_db`.
-///   * `PtmAllow`       — try plain first; if server demands TLS,
-///                        retry with TLS. Mostly legacy; production
+///   * `PtmAllow`       — request TLS and accept plaintext if the
+///                        server declines it. Mostly legacy; production
 ///                        deployments should pin to `PtmVerifyFull`.
 ///   * `PtmRequire`     — TLS mandatory; certificate NOT verified.
 ///                        Compile-warning. Useful behind a trusted
@@ -101,16 +101,14 @@ implement PgTlsMode {
 public type PgConfig is {
     public(in core.database.postgres) host: Text,
     public(in core.database.postgres) port: Int,
-    user: Text,
-    password: Text,
-    database: Text,
-    application_name: Text,
-    tls_mode: PgTlsMode,
+    public(in core.database.postgres) user: Text,
+    public(in core.database.postgres) password: Text,
+    public(in core.database.postgres) database: Text,
+    public(in core.database.postgres) application_name: Text,
+    public(in core.database.postgres) tls_mode: PgTlsMode,
     /// Connection-attempt deadline in milliseconds (0 = no timeout).
-    /// SCRAM round-trips are bounded by this once the TCP connect
-    /// completes; a bad credential is detected within one round-trip
-    /// regardless.
-    connect_timeout_ms: Int,
+    /// Startup and authentication use the connected stream’s blocking reads.
+    public(in core.database.postgres) connect_timeout_ms: Int,
 };
 
 implement PgConfig {

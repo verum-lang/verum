@@ -56,7 +56,7 @@ mount core.database.postgres.config.{
     PtmDisable, PtmAllow, PtmRequire, PtmVerifyCa, PtmVerifyFull,
 };
 mount core.database.postgres.error.dberr_from_pg;
-mount core.database.postgres.wire.frame.{PgFrame, try_parse_tagged, TaggedReadOutcome};
+mount core.database.postgres.wire.frame.{PgFrame, try_parse_tagged};
 mount core.database.postgres.wire.frontend.{
     StartupParams, startup, simple_query, terminate, sasl_initial_response, sasl_response,
     cancel_request, ssl_request,
@@ -1557,9 +1557,9 @@ implement PgConnection {
         loop {
             match try_parse_tagged(self.recv.as_slice()) {
                 Result.Ok(Maybe.Some(outcome)) => {
-                    let consumed = outcome.bytes_consumed;
+                    let (frame, consumed) = outcome.into_parts();
                     drop_front(&mut self.recv, consumed);
-                    let msg = decode_one(outcome.frame, &self.last_formats)?;
+                    let msg = decode_one(frame, &self.last_formats)?;
                     match msg {
                         BmNotification(n) => {
                             match &self.dispatcher {
@@ -2286,9 +2286,9 @@ fn read_message(conn: &mut PgConnection) -> Result<BackendMessage, DbError> {
         // Try to parse one frame from the buffer.
         match try_parse_tagged(conn.recv.as_slice()) {
             Result.Ok(Maybe.Some(outcome)) => {
-                let consumed = outcome.bytes_consumed;
+                let (frame, consumed) = outcome.into_parts();
                 drop_front(&mut conn.recv, consumed);
-                let msg = decode_one(outcome.frame, &conn.last_formats)?;
+                let msg = decode_one(frame, &conn.last_formats)?;
                 // Async LISTEN/NOTIFY frames may arrive at any time
                 // the connection is in a "server may push" state
                 // (between query rounds, during long blocking ops).
@@ -2374,10 +2374,10 @@ fn read_message_arena(conn: &mut PgConnection) -> Result<BackendMessageArena, Db
     loop {
         match try_parse_tagged(conn.recv.as_slice()) {
             Result.Ok(Maybe.Some(outcome)) => {
-                let consumed = outcome.bytes_consumed;
+                let (frame, consumed) = outcome.into_parts();
                 drop_front(&mut conn.recv, consumed);
                 let msg = match parse_backend_arena(
-                    outcome.frame,
+                    frame,
                     &conn.last_formats,
                     &mut conn.arena,
                 ) {

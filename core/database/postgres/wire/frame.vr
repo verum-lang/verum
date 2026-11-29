@@ -148,9 +148,9 @@ implement PgFrame {
 }
 
 /// Try to parse exactly one tagged frame from the front of `buf`.
-/// Returns `Result.Ok(Maybe.Some((frame, bytes_consumed)))` on success,
-/// `Result.Ok(Maybe.None)` if the buffer holds an incomplete frame, or `Result.Err(...)`
-/// for protocol violations.
+/// A complete frame carries its encoded length in `TaggedReadOutcome`.
+/// An incomplete frame returns `Result.Ok(Maybe.None)`. An invalid length
+/// returns `Result.Err(FeBadLength)`.
 public fn try_parse_tagged(buf: &[Byte]) -> Result<Maybe<TaggedReadOutcome>, PgFrameError> {
     let n = buf.len() as Int;
     if n < 5 {
@@ -188,4 +188,7 @@ public type TaggedReadOutcome is {
 
 implement TaggedReadOutcome {
     public fn into_frame(self) -> PgFrame { self.frame }
+
+    /// Move out the decoded frame and its encoded length, including the tag.
+    public fn into_parts(self) -> (PgFrame, Int) { (self.frame, self.bytes_consumed) }
 }

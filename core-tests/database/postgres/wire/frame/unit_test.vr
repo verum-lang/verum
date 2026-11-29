@@ -1,0 +1,28 @@
+mount core.database.postgres.wire.frame.try_parse_tagged;
+
+@test
+fn consumes_one_complete_frame_and_preserves_the_following_bytes() {
+    let bytes: List<Byte> = [68, 0, 0, 0, 6, 0, 255, 90, 0, 0, 0, 4, 84];
+    assert(try_parse_tagged(&bytes[..6]) is Result.Ok(Maybe.None));
+    let (frame, consumed) = match try_parse_tagged(bytes.as_slice()) {
+        Result.Ok(Maybe.Some(outcome)) => outcome.into_parts(),
+        _ => panic("expected a complete data frame"),
+    };
+    assert_eq(frame.tag(), 68 as Byte);
+    assert_eq(frame.payload().len(), 2);
+    assert_eq(frame.payload()[0], 0 as Byte);
+    assert_eq(frame.payload()[1], 255 as Byte);
+    assert_eq(consumed, 7);
+
+    let (empty, next) = match try_parse_tagged(&bytes[consumed..]) {
+        Result.Ok(Maybe.Some(outcome)) => outcome.into_parts(),
+        _ => panic("expected a complete empty frame"),
+    };
+    assert_eq(empty.tag(), 90 as Byte);
+    assert(empty.payload().is_empty());
+    assert_eq(next, 5);
+    assert(try_parse_tagged(&bytes[consumed + next..]) is Result.Ok(Maybe.None));
+
+    let invalid: List<Byte> = [90, 0, 0, 0, 3];
+    assert(try_parse_tagged(invalid.as_slice()) is Result.Err(_));
+}
