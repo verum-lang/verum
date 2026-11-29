@@ -42,6 +42,7 @@ mount core.base.iterator.{FromIterator, Extend};
 mount core.base.protocols.int_to_string;
 mount core.collections.slice.*;
 mount core.text.char.*;
+mount core.text.binary64.extended_decimal_magnitude;
 mount core.mem.allocator.AllocError;
 mount core.intrinsics.runtime.mem_raw.{memcpy_addr, memset_addr};
 
@@ -49,7 +50,7 @@ mount core.intrinsics.runtime.mem_raw.{memcpy_addr, memset_addr};
 mount core.intrinsics.memory.{ptr_offset};
 mount core.intrinsics.runtime.text.{
     text_copy, utf8_decode_char as intrinsic_utf8_decode_char,
-    text_parse_int, text_parse_float, int_to_text,
+    text_parse_int, int_to_text,
     char_to_uppercase, char_to_lowercase,
     text_byte_len, text_capacity,
     text_as_bytes,
@@ -57,7 +58,7 @@ mount core.intrinsics.runtime.text.{
 };
 
 // =============================================================================
-// Native UTF-8 Helper Functions
+// Decimal parsing
 // =============================================================================
 
 // Both the integer significand and each power of ten through 10^22 are
@@ -107,6 +108,10 @@ fn small_decimal_magnitude(bytes: &[Byte], start: Int) -> Maybe<Float> {
     let number = magnitude as Float;
     Maybe.Some(if scale < 0 { number / power } else { number * power })
 }
+
+// =============================================================================
+// Native UTF-8 Helper Functions
+// =============================================================================
 
 /// Get UTF-8 character length from leading byte.
 ///
@@ -1840,7 +1845,8 @@ implement Text {
         }
     }
 
-    /// Parse Text to Float (pure Verum, returns 0.0 on invalid input).
+    /// Read a decimal prefix after optional whitespace, rounding to the nearest
+    /// Float. When the prefix contains no digits, return zero.
     public fn to_float(&self) -> Float {
         let bytes = self.as_bytes();
         let blen = bytes.len();
@@ -1858,59 +1864,11 @@ implement Text {
         let mut sign = 1.0;
         if bytes[i] == 45 { sign = -1.0; i = i + 1; }
         else if bytes[i] == 43 { i = i + 1; }
-        if let Maybe.Some(number) = small_decimal_magnitude(bytes, i) {
-            return sign * number;
-        }
-        let mut integer_part = 0.0;
-        while i < blen && bytes[i] >= 48 && bytes[i] <= 57 {
-            integer_part = integer_part * 10.0 + ((bytes[i] as Int - 48) as Float);
-            i = i + 1;
-        }
-        let mut frac_part = 0.0;
-        if i < blen && bytes[i] == 46 {
-            i = i + 1;
-            let mut place = 0.1;
-            while i < blen && bytes[i] >= 48 && bytes[i] <= 57 {
-                frac_part = frac_part + ((bytes[i] as Int - 48) as Float) * place;
-                place = place * 0.1;
-                i = i + 1;
-            }
-        }
-        let mut val = sign * (integer_part + frac_part);
-        // Handle exponent: e.g., 1.5e3
-        if i < blen && (bytes[i] == 101 || bytes[i] == 69) {
-            i = i + 1;
-            let mut exp_sign = 1;
-            if i < blen && bytes[i] == 45 { exp_sign = -1; i = i + 1; }
-            else if i < blen && bytes[i] == 43 { i = i + 1; }
-            let mut exp = 0;
-            // Float64 exponent saturates at ±308 (anything past is Inf
-            // or 0). Cap digit count at 4 (covers ±9999) so a hostile
-            // "1e99999999999999999999" can't (a) wrap `exp * 10 + d`
-            // past Int.MAX, or (b) drive the `while j < exp` loop
-            // through Int.MAX iterations of `multiplier * 10.0`.
-            let mut digit_count: Int = 0;
-            while i < blen && bytes[i] >= 48 && bytes[i] <= 57 {
-                if digit_count >= 4 {
-                    // Past the cap — saturate exp at 9999 so the loop
-                    // below produces ±Inf or 0 deterministically.
-                    exp = 9999;
-                    while i < blen && bytes[i] >= 48 && bytes[i] <= 57 {
-                        i = i + 1;
-                    }
-                    break;
-                }
-                exp = exp * 10 + (bytes[i] as Int - 48);
-                digit_count = digit_count + 1;
-                i = i + 1;
-            }
-            let mut multiplier = 1.0;
-            let mut j = 0;
-            while j < exp { multiplier = multiplier * 10.0; j = j + 1; }
-            if exp_sign < 0 { val = val / multiplier; }
-            else { val = val * multiplier; }
-        }
-        val
+        let number = match small_decimal_magnitude(bytes, i) {
+            Maybe.Some(value) => value,
+            Maybe.None => extended_decimal_magnitude(bytes, i),
+        };
+        sign * number
     }
 
     /// Parse to Int with a given radix (2 to 36).
@@ -1979,13 +1937,8 @@ implement Text {
         Result.Ok((negative, magnitude))
     }
 
-    /// Parse to Float.
-    ///
-
-    /// Same rationale as `parse_int`: the legacy `text_parse_float`
-    /// intrinsic returns `Maybe<Float>` and would be mis-read as a
-    /// `Result` variant. Uses the pure-Verum `to_float()` walker with
-    /// explicit validation for malformed input.
+    /// Parse a complete signed decimal, optionally with a point and an exponent.
+    /// The nearest binary64 result is chosen, with ties going to an even significand.
     public fn parse_float(&self) -> Result<Float, ParseError> {
         let bytes = self.as_bytes();
         if bytes.len() == 0 {
@@ -2503,67 +2456,21 @@ implement Text {
         if i >= blen {
             return Maybe.None;
         }
-        let mut sign = 1.0;
-        if bytes[i] == 45 { sign = -1.0; i = i + 1; }
-        else if bytes[i] == 43 { i = i + 1; }
-        if i >= blen || (bytes[i] < 48 || bytes[i] > 57) && bytes[i] != 46 {
-            return Maybe.None;
-        }
-        let mut integer_part = 0.0;
+        if bytes[i] == 45 || bytes[i] == 43 { i = i + 1; }
         let mut has_digits = false;
-        while i < blen && bytes[i] >= 48 && bytes[i] <= 57 {
-            integer_part = integer_part * 10.0 + ((bytes[i] as Int - 48) as Float);
-            has_digits = true;
+        let mut point_seen = false;
+        while i < blen {
+            let b = bytes[i];
+            if b >= 48 && b <= 57 { has_digits = true; }
+            else if b == 46 && !point_seen { point_seen = true; }
+            else { break; }
             i = i + 1;
         }
-        let mut frac_part = 0.0;
-        if i < blen && bytes[i] == 46 {
-            i = i + 1;
-            let mut place = 0.1;
-            while i < blen && bytes[i] >= 48 && bytes[i] <= 57 {
-                frac_part = frac_part + ((bytes[i] as Int - 48) as Float) * place;
-                place = place * 0.1;
-                has_digits = true;
-                i = i + 1;
-            }
-        }
-        if !has_digits {
-            return Maybe.None;
-        }
-        let mut val = sign * (integer_part + frac_part);
-        // Handle exponent. Cap digit count at 4 — Float64 saturates
-        // at ±308 so anything past is Inf/0; without the cap, a
-        // hostile "1e99999999999999999999" wraps `exp * 10 + d`
-        // past Int.MAX and drives the multiplier loop through
-        // Int.MAX iterations.
+        if !has_digits { return Maybe.None; }
         if i < blen && (bytes[i] == 101 || bytes[i] == 69) {
             i = i + 1;
-            let mut exp_sign = 1;
-            if i < blen && bytes[i] == 45 { exp_sign = -1; i = i + 1; }
-            else if i < blen && bytes[i] == 43 { i = i + 1; }
-            let mut exp = 0;
-            let mut digit_count: Int = 0;
-            while i < blen && bytes[i] >= 48 && bytes[i] <= 57 {
-                if digit_count >= 4 {
-                    exp = 9999;
-                    while i < blen && bytes[i] >= 48 && bytes[i] <= 57 {
-                        i = i + 1;
-                    }
-                    break;
-                }
-                exp = exp * 10 + (bytes[i] as Int - 48);
-                digit_count = digit_count + 1;
-                i = i + 1;
-            }
-            let mut multiplier = 1.0;
-            for _ in range(0, exp) {
-                multiplier = multiplier * 10.0;
-            }
-            if exp_sign < 0 {
-                val = val / multiplier;
-            } else {
-                val = val * multiplier;
-            }
+            if i < blen && (bytes[i] == 45 || bytes[i] == 43) { i = i + 1; }
+            while i < blen && bytes[i] >= 48 && bytes[i] <= 57 { i = i + 1; }
         }
         // Reject trailing non-whitespace
         while i < blen {
@@ -2574,7 +2481,7 @@ implement Text {
                 return Maybe.None;
             }
         }
-        Maybe.Some(val)
+        Maybe.Some(self.to_float())
     }
 
     /// Check if all bytes are ASCII (< 128).

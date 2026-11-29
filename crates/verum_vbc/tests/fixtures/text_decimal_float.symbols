@@ -1,0 +1,9 @@
+mod.vr
+base/maybe.vr Maybe
+base/result.vr Result
+base/protocols.vr ParseError ParseError.from_message
+base/mod.vr Text Maybe Result
+text/text.vr Text Text.as_bytes Text.parse_float Text.to_float Text.try_to_float small_decimal_magnitude
+text/binary64.vr *
+intrinsics/runtime/text.vr text_as_bytes
+intrinsics/conversion.vr f64_from_bits f64_to_bits

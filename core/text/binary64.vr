@@ -1,0 +1,203 @@
+// Exact decimal conversion for values outside the short-significand path.
+module core.text.binary64;
+
+mount core.intrinsics.conversion.f64_from_bits;
+
+// Magnitudes use little-endian base-2^24 limbs. A multiplier of at most
+// 2^22 leaves every intermediate product below 2^46.
+fn multiply_add(limbs: &mut [Int], used: Int, factor: Int, addend: Int) -> Int {
+    let mut carry = addend;
+    let mut i = 0;
+    while i < used {
+        let product = limbs[i] * factor + carry;
+        limbs[i] = product & 0xFF_FFFF;
+        carry = product >> 24;
+        i = i + 1;
+    }
+    if carry != 0 { limbs[used] = carry; return used + 1; }
+    used
+}
+
+fn shift_left(limbs: &mut [Int], used: Int, count: Int) -> Int {
+    let mut left = count;
+    let mut size = used;
+    while left > 0 {
+        let chunk = if left > 22 { 22 } else { left };
+        size = multiply_add(limbs, size, 1 << chunk, 0);
+        left = left - chunk;
+    }
+    size
+}
+
+fn bit_length(limbs: &[Int], used: Int) -> Int {
+    let mut bits = 24 * (used - 1);
+    let mut high = limbs[used - 1];
+    while high > 0 { bits = bits + 1; high = high >> 1; }
+    bits
+}
+
+fn compare_limbs(left: &[Int], llen: Int, right: &[Int], rlen: Int) -> Int {
+    if llen != rlen { return llen - rlen; }
+    let mut i = llen;
+    while i > 0 {
+        i = i - 1;
+        if left[i] != right[i] { return left[i] - right[i]; }
+    }
+    0
+}
+
+fn subtract_limbs(left: &mut [Int], llen: Int, right: &[Int], rlen: Int) -> Int {
+    let mut borrow = 0;
+    let mut i = 0;
+    while i < llen {
+        let mut difference = left[i] - borrow;
+        if i < rlen { difference = difference - right[i]; }
+        if difference < 0 { difference = difference + 16_777_216; borrow = 1; }
+        else { borrow = 0; }
+        left[i] = difference;
+        i = i + 1;
+    }
+    while i > 1 && left[i - 1] == 0 { i = i - 1; }
+    i
+}
+
+// A long exponent can cancel a long run of fractional zeros. Combine the
+// signed offsets before bounding the final decimal point.
+fn adjusted_decimal_point(point: Int, exponent: UInt64, negative: Bool) -> Int {
+    let magnitude = (if point < 0 { -point } else { point }) as UInt64;
+    let mut sign = negative;
+    let mut result = 0_u64;
+    if (point < 0) == negative {
+        if magnitude > 1024_u64 || exponent > 1024_u64 {
+            return if negative { -1024 } else { 1024 };
+        }
+        result = magnitude + exponent;
+    } else if magnitude > exponent {
+        result = magnitude - exponent;
+        sign = point < 0;
+    } else {
+        result = exponent - magnitude;
+    }
+    if result > 1024_u64 { return if sign { -1024 } else { 1024 }; }
+    if sign { -(result as Int) } else { result as Int }
+}
+
+public(in core.text) fn extended_decimal_magnitude(bytes: &[Byte], start: Int) -> Float {
+    let mut pos = start;
+    let mut first = start;
+    let mut last_nonzero = start;
+    let mut digits = 0;
+    let mut fractional = 0;
+    let mut point_seen = false;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b >= 48 && b <= 57 {
+            if digits != 0 || b != 48 {
+                if digits == 0 { first = pos; }
+                if b != 48 { last_nonzero = pos; }
+                digits = digits + 1;
+            }
+            if point_seen { fractional = fractional + 1; }
+        } else if b == 46 && !point_seen { point_seen = true; }
+        else { break; }
+        pos = pos + 1;
+    }
+    if digits == 0 { return 0.0; }
+
+    let mut exponent = 0_u64;
+    let mut negative = false;
+    if pos < bytes.len() && (bytes[pos] == 69 || bytes[pos] == 101) {
+        pos = pos + 1;
+        if pos < bytes.len() && (bytes[pos] == 43 || bytes[pos] == 45) {
+            negative = bytes[pos] == 45;
+            pos = pos + 1;
+        }
+        let limit = (bytes.len() as UInt64) + 1024_u64;
+        while pos < bytes.len() && bytes[pos] >= 48 && bytes[pos] <= 57 {
+            let digit = (bytes[pos] as Int - 48) as UInt64;
+            if exponent > (limit - digit) / 10_u64 { exponent = limit; }
+            else { exponent = exponent * 10_u64 + digit; }
+            pos = pos + 1;
+        }
+    }
+    let point = adjusted_decimal_point(digits - fractional, exponent, negative);
+    if point > 309 { return f64_from_bits(0x7ff0_0000_0000_0000_u64); }
+    if point < -323 { return 0.0; }
+
+    // A binary64 rounding midpoint has at most 768 significant decimal
+    // digits (a 54-bit integer times at most 5^1075). After 800 digits a
+    // remaining nonzero tail can only break an exact tie. The retained
+    // numerator needs at most 2658 bits and the denominator at most 2608.
+    let kept = if digits > 800 { 800 } else { digits };
+    let mut numerator: [Int; 112] = [0; 112];
+    let mut denominator: [Int; 112] = [0; 112];
+    let mut nlen = 1;
+    let mut dlen = 1;
+    denominator[0] = 1;
+    let mut i = first;
+    let mut count = 0;
+    let mut group = 0;
+    let mut factor = 1;
+    while count < kept {
+        let b = bytes[i];
+        i = i + 1;
+        if b != 46 {
+            group = group * 10 + (b as Int - 48);
+            factor = factor * 10;
+            count = count + 1;
+            if factor == 1_000_000 || count == kept {
+                nlen = multiply_add(&mut numerator[..], nlen, factor, group);
+                factor = 1;
+                group = 0;
+            }
+        }
+    }
+    let sticky = i <= last_nonzero;
+
+    // x = (numerator / denominator) * 2^scale. Separating powers of
+    // two keeps both integers within the fixed limb capacity.
+    let scale = point - kept;
+    let mut fives = if scale < 0 { -scale } else { scale };
+    while fives > 0 {
+        let chunk = if fives >= 9 { 9 } else { fives };
+        let mut power = 1;
+        if chunk == 9 { power = 1_953_125; }
+        else { let mut k = 0; while k < chunk { power = power * 5; k = k + 1; } }
+        if scale < 0 { dlen = multiply_add(&mut denominator[..], dlen, power, 0); }
+        else { nlen = multiply_add(&mut numerator[..], nlen, power, 0); }
+        fives = fives - chunk;
+    }
+    let shift = bit_length(&numerator[..], nlen) - bit_length(&denominator[..], dlen);
+    if shift < 0 { nlen = shift_left(&mut numerator[..], nlen, -shift); }
+    else { dlen = shift_left(&mut denominator[..], dlen, shift); }
+    let mut binary_exponent = shift + scale;
+    if compare_limbs(&numerator[..], nlen, &denominator[..], dlen) < 0 {
+        nlen = multiply_add(&mut numerator[..], nlen, 2, 0);
+        binary_exponent = binary_exponent - 1;
+    }
+    if binary_exponent > 1023 { return f64_from_bits(0x7ff0_0000_0000_0000_u64); }
+    if binary_exponent < -1075 { return 0.0; }
+
+    // The normalized ratio lies in [1,2). After extracting the requested
+    // bits, the remaining numerator is twice the fractional remainder.
+    let precision = if binary_exponent >= -1022 { 53 } else { binary_exponent + 1075 };
+    let mut significand = 0_u64;
+    let mut bit = 0;
+    while bit < precision {
+        significand = significand << 1;
+        if compare_limbs(&numerator[..], nlen, &denominator[..], dlen) >= 0 {
+            nlen = subtract_limbs(&mut numerator[..], nlen, &denominator[..], dlen);
+            significand = significand + 1_u64;
+        }
+        nlen = multiply_add(&mut numerator[..], nlen, 2, 0);
+        bit = bit + 1;
+    }
+    let rounding = compare_limbs(&numerator[..], nlen, &denominator[..], dlen);
+    if rounding > 0 || (rounding == 0 && (sticky || (significand & 1_u64) != 0_u64)) {
+        significand = significand + 1_u64;
+    }
+    if binary_exponent < -1022 { return f64_from_bits(significand); }
+    // Adding the implicit leading bit also carries a rounded-up significand
+    // into the next binade, including the transition to positive infinity.
+    f64_from_bits((((binary_exponent + 1022) as UInt64) << 52) + significand)
+}

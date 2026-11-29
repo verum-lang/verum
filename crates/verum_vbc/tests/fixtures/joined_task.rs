@@ -14,12 +14,16 @@ pub fn module_with_probe_in(path_to_probe: &str, probe: &str) -> verum_vbc::VbcM
 }
 
 pub fn module_with_units(path_to_probe: &str, probe: &str, extra: &[(&str, &str)]) -> verum_vbc::VbcModule {
+    module_from_units(include_str!("joined_task.symbols"), path_to_probe, probe, extra)
+}
+
+pub fn module_from_units(manifest: &str, path_to_probe: &str, probe: &str, extra: &[(&str, &str)]) -> verum_vbc::VbcModule {
     use verum_ast::{FileId, cfg::TargetConfig};
     use verum_fast_parser::FastParser;
     use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
 
     let mut units = verum_common::List::new();
-    let mut inputs: verum_common::List<(&str, String)> = include_str!("joined_task.symbols").lines()
+    let mut inputs: verum_common::List<(&str, String)> = manifest.lines()
         .map(|line| line.split_once(' ').unwrap_or((line, "")))
         .map(|(path, symbols)| (path, symbols.to_owned())).collect();
     for &(path, more) in extra {
