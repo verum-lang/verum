@@ -33582,6 +33582,7 @@ impl VbcCodegen {
         // and spawn it as a real thread with captured variables as arguments.
 
         // Step 1: Analyze free variables in the expression
+        let owns_captures = self.ctx.registers.emits_owned_parameter_calls;
         let free_vars = self.analyze_free_variables(expr, &[]);
         let mut capture_regs = Vec::with_capacity(free_vars.len());
         let mut capture_names: Vec<(String, bool)> = Vec::with_capacity(free_vars.len());
@@ -33650,6 +33651,7 @@ impl VbcCodegen {
         );
         self.ctx
             .begin_function(&spawn_func_name, &capture_names, None);
+        self.ctx.registers.emits_owned_parameter_calls = owns_captures;
         self.ctx.bind_captured_array_facts(captured_arrays);
         self.bind_capture_declarations(&capture_names, &capture_types);
         // Inject captured variable type names for VBC codegen (method dispatch, etc.)
@@ -33675,12 +33677,13 @@ impl VbcCodegen {
                 }
             }
         }
-        let result = self.compile_expr(expr)?;
-        if let Some(reg) = result {
-            self.ctx.emit(Instruction::Ret { value: reg });
-        } else {
-            self.ctx.emit(Instruction::RetV);
+        for (index, ty) in capture_types.iter().enumerate() {
+            if owns_captures && let Some(ty) = ty && !ty.is_generic() {
+                self.establish_parameter_owner(Reg(index as u16), ty)?;
+            }
         }
+        let result = self.compile_expr(expr)?;
+        self.emit_parameter_return(result);
         let (spawn_instructions, register_count) = self.ctx.end_function();
 
         // Restore parent context
@@ -33697,6 +33700,8 @@ impl VbcCodegen {
         descriptor.id = crate::module::FunctionId(func_id);
         descriptor.register_count = register_count;
         descriptor.locals_count = capture_names.len() as u16;
+        descriptor.has_source_body = owns_captures;
+        descriptor.owned_value_parameters = owns_captures;
         for (i, pname) in param_names.iter().enumerate() {
             let pname_id = crate::types::StringId(self.intern_string(pname));
             // A spawn frame has no lexical type-parameter roster. Keep concrete
@@ -33729,11 +33734,17 @@ impl VbcCodegen {
             for _ in 1..capture_regs.len() {
                 self.ctx.registers.alloc_fresh();
             }
-            for (i, &src) in capture_regs.iter().enumerate() {
-                let dst_reg = Reg(first.0 + i as u16);
-                if src != dst_reg {
-                    self.ctx.emit(Instruction::Mov { dst: dst_reg, src });
-                }
+            for (i, &source) in capture_regs.iter().enumerate() {
+                let destination = Reg(first.0 + i as u16);
+                let declared = capture_types[i].as_ref();
+                let captured = if let Some(ty) = declared && !ty.is_generic() {
+                    let place = Expr::ident(verum_ast::Ident::new(capture_names[i].0.clone(), expr.span));
+                    self.emit_declared_call_argument(Some(ty), &place, source, Some(ty))?
+                } else {
+                    source
+                };
+                self.ctx.emit(Instruction::Mov { dst: destination, src: captured });
+                if captured != source { self.ctx.free_temp(captured); }
             }
             first
         } else {

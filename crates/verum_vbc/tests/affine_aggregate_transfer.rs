@@ -317,3 +317,48 @@ fn a_borrowed_await_output_keeps_its_exclusive_field() {
         assert!(error.to_string().contains("exclusive"), "{error}");
     }
 }
+
+#[test]
+fn a_spawned_owner_survives_its_match_and_drops_once_after_observation() {
+    let source = r#"
+        type Packet is Full((Handle, Handle)) | Empty;
+        fn packet(one: Handle, two: Handle) -> Packet { Packet.Full((one, two)) }
+        async fn probe() -> Int {
+            let mut first = Count { value: 0 };
+            let mut second = Count { value: 0 };
+            let a = Handle { counter: &mut first, digit: 7 };
+            let b = Handle { counter: &mut second, digit: 3 };
+            let task = match packet(a, b) {
+                Packet.Full((selected, _)) => spawn { selected.digit },
+                Packet.Empty => spawn { 0 },
+            };
+            if first.value != 0 || second.value != 3 { return -1; }
+            let digit = task.await;
+            if digit != 7 { return -2; }
+            first.value * 10 + second.value
+        }
+    "#;
+    for bootstrap in [false, true] {
+        assert_eq!(run(source, bootstrap), 73);
+    }
+}
+
+#[test]
+fn a_spawned_reference_observes_the_referent_until_its_owner_drops_it() {
+    let source = r#"
+        async fn probe() -> Int {
+            let mut count = Count { value: 0 };
+            {
+                let owner = Handle { counter: &mut count, digit: 7 };
+                let borrowed = &owner;
+                let task = spawn { borrowed.digit };
+                let digit = task.await;
+                if digit != 7 || count.value != 0 { return -1; }
+            }
+            count.value
+        }
+    "#;
+    for bootstrap in [false, true] {
+        assert_eq!(run(source, bootstrap), 7);
+    }
+}
