@@ -25,8 +25,7 @@
 
 // This module maintains an incremental hasher so every message that
 // flows through the handshake SM mutates the transcript in O(bytes).
-// Snapshots (`Transcript.snapshot`) finalise a clone — cheap because
-// the SHA compression state is a fixed-size struct.
+// A snapshot finalizes an independent copy of the current hash state.
 //
 
 // =============================================================================
@@ -76,12 +75,13 @@ implement Transcript {
         let mut digest: List<Byte> = [];
         match self {
             Transcript.Sha256Tr(h) => {
-                let bytes = h.clone().finalize();
-                digest.extend_from_slice(&bytes);
+                let bytes = h.fork().finalize();
+                digest.extend_from_slice(&bytes[..]);
             },
             Transcript.Sha384Tr(h) => {
-                let bytes = h.clone().finalize();
-                digest.extend_from_slice(&bytes);
+                let state = *h;
+                let bytes = state.finalize();
+                digest.extend_from_slice(&bytes[..]);
             },
         };
         digest
