@@ -746,7 +746,7 @@ fn select_server_version(exts: &List<Extension>) -> Result<ProtocolVersion, TlsE
     let mut i: Int = 0;
     while i < exts.len() {
         match &exts[i] {
-            Extension.SupportedVersionsServer { selected } => return Result.Ok(selected.clone()),
+            Extension.SupportedVersionsServer { selected } => return Result.Ok(*selected),
             _ => {},
         }
         i = i + 1;

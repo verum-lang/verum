@@ -30,6 +30,36 @@ fn client_flight() -> Int {
 }
 "#;
 
+#[test]
+fn negotiated_version_is_owned_after_the_extensions_are_dropped() {
+    let source = r#"
+fn probe_version() -> Int {
+    let version = {
+        let extensions: List<Extension> = [
+            Extension.PostHandshakeAuthExt,
+            Extension.SupportedVersionsServer { selected: ProtocolVersion.from_u16(0x0304_u16) },
+        ];
+        match select_server_version(&extensions) {
+            Result.Ok(v) => v,
+            Result.Err(_) => return 0,
+        }
+    };
+    let absent: List<Extension> = [Extension.PostHandshakeAuthExt];
+    if version.to_u16() == 0x0304_u16 && select_server_version(&absent) is Result.Err(TlsError.MissingExtension) { 1 } else { 0 }
+}
+"#;
+    let module = joined_task::module_from_units(
+        include_str!("fixtures/tls13_session_flights.symbols"),
+        "net/tls13/handshake/client_sm.vr",
+        source,
+        &[
+            ("net/tls13/handshake/client_sm.vr", "select_server_version"),
+            ("net/tls13/version.vr", "ProtocolVersion.from_u16 ProtocolVersion.to_u16"),
+        ],
+    );
+    joined_task::check_both_images(module, "core.net.tls13.handshake.client_sm.probe_version", 1);
+}
+
 const SERVER: &str = r#"
 mount core.net.tls13.handshake.server_sm.waiting_test_server;
 
