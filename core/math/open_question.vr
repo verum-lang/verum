@@ -51,6 +51,7 @@ module core.math.open_question;
 ///  locally-presentable model construction (V3 #181-blocked at the
 ///  kernel level pending τ-witness — recorded as a structurally
 ///  softer closure state).
+@derive(Clone)
 public type OpenQuestionStatus is
     | OqClosed { closing_reference: Text }
     | OqOpen

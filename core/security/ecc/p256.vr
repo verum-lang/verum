@@ -113,6 +113,7 @@ public const SHARED_SECRET_SIZE: Int = 32;
 public const SIGNATURE_SIZE: Int = 64;
 
 public type P256PrivateKey is [Byte; 32];
+@derive(Clone)
 public type P256PublicKey is {
     /// SEC 1 §2.3.3: either a compressed (33 B, 0x02/0x03 prefix) or
     /// uncompressed (65 B, 0x04 prefix) point encoding. The

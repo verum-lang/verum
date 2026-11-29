@@ -91,6 +91,7 @@ public const OID_UNKNOWN:     Int = 20;
 /// negotiates this per column; MySQL binary protocol is always binary;
 /// SQLite stores in its own serial-type encoding and we surface it as
 /// binary.
+@derive(Clone)
 public type WireFormat is FmtText | FmtBinary;
 
 // -----------------------------------------------------------------------------
@@ -183,6 +184,7 @@ implement RowSchema {
 
 /// One heap-owned column in wire format. Database adapters match the
 /// payload to decode present bytes separately from SQL NULL.
+@derive(Clone)
 public type WireValue is
       WvNull
     | WvPresent {

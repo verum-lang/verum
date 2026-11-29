@@ -64,6 +64,7 @@ mount core.base.protocols.{PartialEq, Eq, Hash, Hasher};
 /// An X.509 / PKIX Object Identifier, stored as its sequence of arc
 /// values. Identity is structural over the arc list; DER wire form is
 /// reconstructed on demand via `encoded_der`.
+@derive(Clone)
 public type Oid is {
     arcs: List<UInt32>,
 };

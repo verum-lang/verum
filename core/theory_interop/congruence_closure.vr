@@ -103,23 +103,6 @@ public fn term_is_constant(t: Term) -> Bool {
     t.arity == 0
 }
 
-/// Explicit Clone impl. The `@derive(Clone)` annotation on the
-/// type definition is *intent*; the dispatch table needs a
-/// concrete `Term.clone` entry that user-side `t.clone()` calls
-/// can resolve to (the derive-only path leaves the entry off the
-/// stdlib codegen cache, surfacing as a runtime
-/// `method 'Term.clone' not found` panic at the first call site).
-implement Clone for Term {
-    fn clone(&self) -> Term {
-        Term {
-            id: self.id,
-            symbol: self.symbol.clone(),
-            args: self.args.clone(),
-            arity: self.arity,
-        }
-    }
-}
-
 /// Two terms are *syntactically* equal when their (symbol, args)
 /// pairs match exactly. This is the *pre-closure* equality; the
 /// congruence closure further identifies terms whose arguments are
@@ -158,12 +141,6 @@ public fn equation_new(lhs: Int, rhs: Int) -> Equation {
     Equation { lhs: lhs, rhs: rhs }
 }
 
-implement Clone for Equation {
-    fn clone(&self) -> Equation {
-        Equation { lhs: self.lhs, rhs: self.rhs }
-    }
-}
-
 /// An input set of equations together with the term registry that
 /// defines the IDs.
 @derive(Clone)
@@ -178,15 +155,6 @@ public fn equation_set_new(terms: List<Term>, equations: List<Equation>) -> Equa
     EquationSet {
         terms: terms,
         equations: equations,
-    }
-}
-
-implement Clone for EquationSet {
-    fn clone(&self) -> EquationSet {
-        EquationSet {
-            terms: self.terms.clone(),
-            equations: self.equations.clone(),
-        }
     }
 }
 

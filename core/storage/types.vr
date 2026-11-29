@@ -51,7 +51,7 @@ public type ObjectMetadata is {
     /// object lives in the bucket / container).
     key:           Text,
     /// Object content length in bytes.
-    content_length: Int { >= 0 },
+    @clone(copy) content_length: Int { >= 0 },
     /// MIME type (defaults to `application/octet-stream`).
     content_type:  Text,
     /// Hex-encoded ETag — typically MD5(content) for single-part
@@ -150,7 +150,7 @@ public type ListOptions is {
     /// Pagination — opaque token from a previous `list` call.
     continuation_token: Maybe<Text>,
     /// Cap on the number of objects returned in this page.
-    max_keys:   Int { >= 1, <= 1000 },
+    @clone(copy) max_keys:   Int { >= 1, <= 1000 },
 };
 
 @derive(Clone, Debug)
@@ -178,7 +178,7 @@ public type PresignMethod is
 public type PresignOptions is {
     method:           PresignMethod,
     /// Validity duration in seconds (1 ≤ N ≤ 7 days for AWS S3).
-    expires_seconds:  Int { >= 1, <= 604800 },
+    @clone(copy) expires_seconds:  Int { >= 1, <= 604800 },
     /// Optional overrides — Content-Type for PUT, response-Content-
     /// Disposition for GET, etc.
     extra_query:      Map<Text, Text>,

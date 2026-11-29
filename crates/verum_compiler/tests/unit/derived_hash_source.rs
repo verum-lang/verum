@@ -219,7 +219,7 @@ fn structural_hash_executes_the_canonical_text_body() {
 #[test]
 fn structural_derives_respect_selected_fields_inline_owners_and_feature_policy() {
     let source = r#"module cog; module inner {
-        @derive(Hash, Clone, PartialEq, Eq) type Key is { visible: Int, @cfg(windows) hidden: Absent };
+        @derive(Hash, Clone, PartialEq, Eq, Debug) type Key is { visible: Int, @cfg(windows) hidden: Absent };
     }"#;
     let module = Parser::new(source).parse_module().unwrap();
     let target = TargetConfig::for_target("x86_64-unknown-linux-gnu");
@@ -245,8 +245,8 @@ fn structural_derives_respect_selected_fields_inline_owners_and_feature_policy()
         }
     }
     protocols.sort_unstable();
-    assert_eq!(protocols.as_slice(), ["Eq", "Hash", "PartialEq"]);
+    assert_eq!(protocols.as_slice(), ["Clone", "Eq", "Hash", "PartialEq"]);
     assert!(inner.ast.items.iter().filter_map(|item| match &item.kind { ItemKind::Type(td) => Some(td), _ => None })
         .any(|td| td.attributes.iter().any(|attr| attr.args.as_ref().is_some_and(|args| args.iter()
-            .any(|arg| matches!(&arg.kind, verum_ast::ExprKind::Path(p) if p.last_segment_name() == "Clone"))))));
+            .any(|arg| matches!(&arg.kind, verum_ast::ExprKind::Path(p) if p.last_segment_name() == "Debug"))))));
 }

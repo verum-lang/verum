@@ -217,7 +217,7 @@ pub type AuthenticatorData is {
     rp_id_hash:                [Byte; 32],
     flags:                     AuthDataFlags,
     /// 32-bit counter, big-endian on the wire.
-    sign_count:                Int { >= 0, <= 4294967295 },
+    @clone(copy) sign_count:                Int { >= 0, <= 4294967295 },
     attested_credential_data:  Maybe<AttestedCredentialData>,
     /// Optional CBOR-encoded extensions map.
     extensions:                Maybe<CborValue>,
@@ -437,7 +437,7 @@ pub type VerifiedCredential is {
     /// Authenticator AAGUID (zeros = no attestation).
     aaguid:               [Byte; 16],
     /// Initial counter at registration time.
-    sign_count:           Int { >= 0 },
+    @clone(copy) sign_count:           Int { >= 0 },
     /// Backup-eligible bit at registration.
     backup_eligible:      Bool,
     /// Last-known backup state (initial = registration BS bit).

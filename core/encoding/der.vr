@@ -212,6 +212,7 @@ implement BitString {
 // DerTime — UTCTime + GeneralizedTime both lowered to this shape
 // =============================================================================
 
+@derive(Clone)
 public type DerTime is {
     year:   UInt32,
     month:  UInt8,      // 1..=12

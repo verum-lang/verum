@@ -65,7 +65,7 @@ public type CacheValue is
     | StringSet(List<Text>);
 
 /// TTL specification for a cache entry.
-@derive(Eq, Clone, Debug)
+@derive(Eq, Debug)
 public type CacheTtl is
     /// No expiry — entry persists until explicitly evicted.
     | Persistent
@@ -73,6 +73,10 @@ public type CacheTtl is
     | Seconds(Int { >= 1 })
     /// Expire after N milliseconds (sub-second precision).
     | Millis(Int { >= 1 });
+
+implement Clone for CacheTtl {
+    fn clone(&self) -> Self { *self }
+}
 
 // =============================================================================
 // Errors

@@ -59,12 +59,12 @@ const MAX_STORED_BYTES: Int = 1073741824;
 @derive(Debug, Eq, Clone)
 public type ArchiveHeader is {
     public magic:         [Byte; 4],
-    public version_major: Int { >= 0, <= 65535 },
-    public version_minor: Int { >= 0, <= 65535 },
-    public flags:         Int { >= 0, <= 4294967295 },
-    public module_count:  Int { >= 0 },
-    public index_offset:  Int { >= 0 },
-    public index_size:    Int { >= 0 },
+    @clone(copy) public version_major: Int { >= 0, <= 65535 },
+    @clone(copy) public version_minor: Int { >= 0, <= 65535 },
+    @clone(copy) public flags:         Int { >= 0, <= 4294967295 },
+    @clone(copy) public module_count:  Int { >= 0 },
+    @clone(copy) public index_offset:  Int { >= 0 },
+    @clone(copy) public index_size:    Int { >= 0 },
 };
 
 @derive(Debug, Eq, Clone)
@@ -72,9 +72,9 @@ public type ModuleEntry is {
     /// Fully-qualified module name (e.g., `"core.collections.list"`).
     public name:         Text,
     /// Byte offset of the module's bytecode payload.
-    public data_offset:  Int { >= 0 },
+    @clone(copy) public data_offset:  Int { >= 0 },
     /// Length of the module's bytecode payload.
-    public data_size:    Int { >= 0 },
+    @clone(copy) public data_size:    Int { >= 0 },
     /// 64-bit content hash for cache invalidation.
     public content_hash: UInt64,
     /// Indices into `modules[]` of modules this module depends on.
@@ -84,7 +84,7 @@ public type ModuleEntry is {
 /// A complete decoded archive — header + per-module index + raw bytes.
 /// Each payload contains its original stored bytes, including the compression
 /// prefix when the archive has compressed storage.
-@derive(Debug, Clone)
+@derive(Debug)
 public type CogArchive is {
     header:      ArchiveHeader,
     modules:     List<ModuleEntry>,
@@ -95,6 +95,17 @@ public type CogArchive is {
     /// addressing for the registry's object store.
     sha256:      Text { self.len() == 64 },
 };
+
+implement Clone for CogArchive {
+    fn clone(&self) -> Self {
+        CogArchive {
+            header: self.header.clone(),
+            modules: self.modules.clone(),
+            module_data: self.module_data.clone(),
+            sha256: self.sha256,
+        }
+    }
+}
 
 implement CogArchive {
     public fn header(&self) -> &ArchiveHeader { &self.header }

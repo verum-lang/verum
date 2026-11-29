@@ -275,6 +275,7 @@ public fn parse_ready_for_query(payload: List<Byte>) -> Result<TxStatus, Backend
 // RowDescription
 // -----------------------------------------------------------------------------
 
+@derive(Clone)
 public type ColumnDesc is {
     name: Text,
     table_oid: Int,
@@ -285,6 +286,7 @@ public type ColumnDesc is {
     format: Int,        // 0 = text, 1 = binary
 };
 
+@derive(Clone)
 public type RowDescription is { columns: List<ColumnDesc> };
 
 implement ColumnDesc {

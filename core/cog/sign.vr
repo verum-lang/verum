@@ -71,7 +71,7 @@ mount time.rfc3339.{Rfc3339Time, now_utc};
 /// A complete cog signature with its operator identity + timestamp.
 /// JSON-serialisable; persisted in the registry's `versions.signature`
 /// column and emitted by `verum publish` for offline verification.
-@derive(Serialize, Deserialize, Eq, Clone)
+@derive(Serialize, Deserialize, Eq)
 public type CogSignature is {
     /// Ed25519 public key, hex-encoded (64 chars).
     public_key: Text { len == 64 },
@@ -84,6 +84,18 @@ public type CogSignature is {
     /// Wall-clock timestamp at signing.
     signed_at: Rfc3339Time,
 };
+
+implement Clone for CogSignature {
+    fn clone(&self) -> Self {
+        CogSignature {
+            public_key: self.public_key,
+            signature: self.signature,
+            manifest_sha256: self.manifest_sha256,
+            source_sha256: self.source_sha256,
+            signed_at: self.signed_at.clone(),
+        }
+    }
+}
 
 /// Errors the signing / verification path can surface.
 public type CogSignatureError is

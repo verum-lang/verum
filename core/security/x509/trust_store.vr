@@ -103,6 +103,7 @@ implement Eq for TrustError {}
 // TrustStore
 // =============================================================================
 
+@derive(Clone)
 public type TrustStore is {
     anchors: List<X509Certificate>,
 };

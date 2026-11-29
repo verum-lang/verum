@@ -175,7 +175,7 @@ public type Signed<T> is {
 @derive(Eq, Clone, Debug)
 public type RoleDef is {
     keyids:    List<KeyId>,
-    threshold: Int { >= 1 },
+    @clone(copy) threshold: Int { >= 1 },
 };
 
 // =============================================================================
@@ -192,7 +192,7 @@ public type RootMetadata is {
     /// prefixed targets (e.g., `1.root.json`, `<hash>.target`).
     consistent_snapshot: Bool,
     /// Monotonically increasing on every Root rotation.
-    version:             Int { >= 1 },
+    @clone(copy) version:             Int { >= 1 },
     /// Expiration timestamp.
     expires:             Rfc3339Time,
     /// Map keyid → key.
@@ -217,7 +217,7 @@ public type RootRoles is {
 public type TimestampMetadata is {
     type_:        Text,
     spec_version: Text,
-    version:      Int { >= 1 },
+    @clone(copy) version:      Int { >= 1 },
     expires:      Rfc3339Time,
     /// Single-entry map { "snapshot.json": MetafileSpec }.
     /// Spec §4.6 mandates exactly one entry, but the on-wire format
@@ -233,7 +233,7 @@ public type TimestampMetadata is {
 public type SnapshotMetadata is {
     type_:        Text,
     spec_version: Text,
-    version:      Int { >= 1 },
+    @clone(copy) version:      Int { >= 1 },
     expires:      Rfc3339Time,
     /// Map filename ("targets.json", "<delegation>.json") →
     /// version + hashes spec.
@@ -252,7 +252,7 @@ public type MetafileSpec is {
     /// Map of hash-algorithm → hex digest.
     hashes:  Map<Text, Text>,
     /// Metadata version this spec refers to.
-    version: Int { >= 1 },
+    @clone(copy) version: Int { >= 1 },
 };
 
 // =============================================================================
@@ -263,7 +263,7 @@ public type MetafileSpec is {
 public type TargetsMetadata is {
     type_:        Text,
     spec_version: Text,
-    version:      Int { >= 1 },
+    @clone(copy) version:      Int { >= 1 },
     expires:      Rfc3339Time,
     /// Map target-path → TargetFile.
     targets:      Map<Text, TargetFile>,
@@ -274,7 +274,7 @@ public type TargetsMetadata is {
 @derive(Clone, Debug)
 public type TargetFile is {
     /// File length in bytes.
-    length: Int { >= 0 },
+    @clone(copy) length: Int { >= 0 },
     /// Map hash-alg → hex.
     hashes: Map<Text, Text>,
     /// Free-form custom metadata (registry uses this for SBOM hash,
@@ -300,7 +300,7 @@ public type Delegations is {
 public type DelegatedRole is {
     name:       Text,
     keyids:     List<KeyId>,
-    threshold:  Int { >= 1 },
+    @clone(copy) threshold:  Int { >= 1 },
     /// If true, paths NOT matching this role's patterns are NOT
     /// passed on to subsequent delegated roles. Stops the search.
     terminating: Bool,

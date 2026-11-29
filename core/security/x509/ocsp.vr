@@ -129,6 +129,7 @@ implement OcspResponseStatus {
 // Per-cert status (RFC 6960 §4.2.1 SingleResponse.certStatus)
 // =============================================================================
 
+@derive(Clone)
 public type OcspCrlReason is
       Unspecified
     | KeyCompromise
@@ -142,6 +143,7 @@ public type OcspCrlReason is
     | AaCompromise
     | UnknownReason(UInt32);
 
+@derive(Clone)
 public type CertStatus is
       Good
     | Revoked { revocation_time: Time, reason: Maybe<OcspCrlReason> }

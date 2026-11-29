@@ -48,6 +48,7 @@ mount base.{Result, Ok, Err, Maybe, Some, None, Text};
 // Algebraic JSON value.
 // Null, Bool, Int (lossless integer), Float (IEEE 754 double),
 // String, Array, Object (ordered by insertion via Map).
+@derive(Clone)
 public type JsonValue is
       JsonNull
     | JsonBool(Bool)

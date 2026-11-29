@@ -57,6 +57,7 @@ mount core.encoding.der.{DerReader, DerError, DerTime as Time};
 // ADT
 // =============================================================================
 
+@derive(Clone)
 public type CrlReason is
       Unspecified
     | KeyCompromise

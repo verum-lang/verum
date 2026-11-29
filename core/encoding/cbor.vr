@@ -59,6 +59,7 @@ mount core.collections.map.{Map};
 // Value model
 // =============================================================================
 
+@derive(Clone)
 public type CborValue is
       CborUint(UInt64)
     | CborNint(UInt64)          // stored as n such that encoded = -1 - n

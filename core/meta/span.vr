@@ -85,6 +85,7 @@ mount core.{Maybe, Text, Ordering};
 /// }
 /// ```
 @repr(C)
+@derive(Clone)
 public type MetaSpan is {
     /// Internal span ID (opaque to users)
     id: UInt64,
@@ -113,6 +114,7 @@ public type MetaSpan is {
 
 /// MetaSpan flags
 @repr(UInt8)
+@derive(Clone)
 public type SpanFlags is {
     /// MetaSpan is from macro expansion
     is_expansion: Bool,

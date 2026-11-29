@@ -1,39 +1,8 @@
-//! Core Derives Implementation for Verum Meta-System
+//! Built-in derives synthesize implementation declarations from nominal source types.
 //!
-//! This module implements the 8 core derives required for production use:
-//! - Debug: Development, testing, debugging output
-//! - Display: Human-readable formatting for end-users
-//! - Clone: Deep copy and memory management patterns
-//! - PartialEq: Structural equality comparisons
-//! - Default: Zero/empty value initialization
-//! - Serialize: Data format encoding (JSON, binary, etc.)
-//! - Deserialize: Data format decoding with validation
-//! - Error: Error protocol implementation with source chaining
-//!
-//! ## Specification Compliance
-//!
-//! These derives are P0 (must-have) for initial release of the unified meta-system.
-//! Without Serialize/Deserialize, no web frameworks, APIs, or data persistence
-//! can be implemented, blocking ecosystem development.
-//!
-//! ## Semantic Honesty (v5.1 Compliance)
-//!
-//! - All generated code is fully inspectable via `--show-expansions`
-//! - CBGR costs (~15ns per reference) are documented in generated code
-//! - No hidden "magic" - everything is explicit
-//! - Performance characteristics identical to hand-written code
-//!
-//! ## Reference Type Awareness
-//!
-//! Generated code handles both ThinRef (16 bytes) and FatRef (24 bytes)
-//! transparently, with explicit CBGR validation costs documented.
-//!
-//! The unified meta-system is the ONLY compile-time computation mechanism in Verum.
-//! All derive macros generate code via the meta-system with full inspectability
-//! (--show-expansions flag). The 9 core derives (Debug, Display, Clone, PartialEq,
-//! Default, Serialize, Deserialize, Error, Builder) cover the essential code
-//! generation needs. Generated code works transparently with both ThinRef (16 bytes)
-//! and FatRef (24 bytes) reference types.
+//! Source preparation uses the structural generators shared by project checking,
+//! stdlib admission and VBC compilation. The complete registry also exposes
+//! generators for tools that explicitly request an expansion.
 
 pub mod builder;
 pub mod cli_command;
@@ -62,6 +31,8 @@ use verum_common::{Heap, List, Maybe, Text};
 pub use builder::DeriveBuilder;
 pub use cli_command::DeriveCommand;
 pub use clone::DeriveClone;
+#[cfg(test)]
+pub(crate) use clone::tests as clone_registry_tests;
 pub use common::{DeriveContext, DeriveError, FieldInfo, TypeInfo, VariantInfo, path_from_str};
 pub use debug::DeriveDebug;
 pub use default::DeriveDefault;
@@ -82,11 +53,10 @@ pub type DeriveResult<T> = Result<T, DeriveError>;
 /// safely pass through selection again. Other derive arguments keep their spans.
 pub(crate) fn expand_source_derives(items: &mut List<Item>, enabled: bool) -> anyhow::Result<()> {
     static REGISTRY: std::sync::LazyLock<DeriveRegistry> =
-        std::sync::LazyLock::new(DeriveRegistry::new);
+        std::sync::LazyLock::new(DeriveRegistry::source);
     fn structural_name(arg: &Expr) -> Option<&str> {
         let ExprKind::Path(path) = &arg.kind else { return None };
-        let name = path.as_ident()?.as_str();
-        matches!(name, "Hash" | "Eq" | "PartialEq").then_some(name)
+        REGISTRY.derives.get(&path.as_ident()?.name).map(|generator| generator.name())
     }
 
     let mut pending = List::from(vec![items]);
@@ -133,17 +103,29 @@ pub struct DeriveRegistry {
 }
 
 impl DeriveRegistry {
-    /// Create a new registry with all core derives registered
-    pub fn new() -> Self {
+    /// Generators that emit ordinary, checked source declarations.
+    fn source() -> Self {
         let mut registry = Self {
             derives: verum_common::Map::new(),
         };
+        let generators: [Box<dyn DeriveMacro>; 4] = [
+            Box::new(DeriveClone),
+            Box::new(DeriveHash),
+            Box::new(DerivePartialEq),
+            Box::new(DeriveEq),
+        ];
+        for generator in generators {
+            registry.register(generator.name(), generator);
+        }
+        registry
+    }
+
+    /// Create a new registry with all core derives registered
+    pub fn new() -> Self {
+        let mut registry = Self::source();
 
         // Structural and formatting derives
         registry.register("Debug", Box::new(DeriveDebug));
-        registry.register("Clone", Box::new(DeriveClone));
-        registry.register("PartialEq", Box::new(DerivePartialEq));
-        registry.register("Eq", Box::new(DeriveEq));
         registry.register("Default", Box::new(DeriveDefault));
         registry.register("Serialize", Box::new(DeriveSerialize));
         registry.register("Deserialize", Box::new(DeriveDeserialize));
@@ -159,9 +141,6 @@ impl DeriveRegistry {
         // TypedRow — auto-generate `core.database.postgres.typed_row.TypedRow`
         // impl for record / newtype types.
         registry.register("TypedRow", Box::new(DeriveTypedRow));
-        // Hash — auto-generate `core.base.protocols.Hash` impl,
-        // closes the Eq+Hash pair (PartialEq exists since v0).
-        registry.register("Hash", Box::new(DeriveHash));
         // MysqlTypedRow — symmetric to TypedRow but targets the
         // MySQL-side `core.database.mysql.typed_row.MysqlTypedRow`
         // protocol (different method name, different cell type).

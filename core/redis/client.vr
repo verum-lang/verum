@@ -96,16 +96,16 @@ public type RedisConfig is {
     password:          Maybe<Text>,
     /// 0..15 — selects the logical database after AUTH. Cluster
     /// mode rejects non-zero values.
-    db:                Int { >= 0, <= 15 },
-    pool_size:         Int { >= 1, <= 1024 },
-    command_timeout_ms: Int { >= 1 },
-    connect_timeout_ms: Int { >= 1 },
+    @clone(copy) db:                Int { >= 0, <= 15 },
+    @clone(copy) pool_size:         Int { >= 1, <= 1024 },
+    @clone(copy) command_timeout_ms: Int { >= 1 },
+    @clone(copy) connect_timeout_ms: Int { >= 1 },
     tls:               Bool,
     /// Enable cluster-redirect handling (MOVED / ASK). Set to false
     /// for single-node Redis to avoid the redirect-decode overhead.
     cluster_mode:      Bool,
     /// Maximum redirect hops before giving up (RedirectLoop error).
-    max_redirects:     Int { >= 1, <= 32 },
+    @clone(copy) max_redirects:     Int { >= 1, <= 32 },
     client_name:       Maybe<Text>,
 };
 

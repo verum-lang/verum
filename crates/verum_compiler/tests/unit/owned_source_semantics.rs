@@ -822,6 +822,9 @@ mod derived_hash_source;
 #[path = "derived_eq_source.rs"]
 mod derived_eq_source;
 
+#[path = "derived_clone_source.rs"]
+mod derived_clone_source;
+
 #[path = "stdlib_dynamic_protocol_arguments.rs"]
 mod stdlib_dynamic_protocol_arguments;
 

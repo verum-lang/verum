@@ -97,6 +97,7 @@ mount core.hash.crypto.sha512.{Sha512};
 /// Modulus length dictates the security level: 2048 bits = 112-bit
 /// classical security (deprecated-but-acceptable); 3072 = 128-bit;
 /// 4096 = ~140-bit (marginal gain for 2× cost).
+@derive(Clone)
 public type RsaPublicKey is {
     /// Big-endian modulus bytes. Typical lengths: 256 (2048-bit),
     /// 384 (3072-bit), 512 (4096-bit).
