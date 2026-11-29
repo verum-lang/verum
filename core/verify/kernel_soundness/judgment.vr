@@ -12,40 +12,38 @@ module core.verify.kernel_soundness.judgment;
 mount core.verify.kernel_soundness.model.{CoreTerm, CoreType, UniverseLevel};
 
 // =============================================================================
-// Context — Γ as a list of (name, type) bindings
+// Context — ordered name/type bindings, oldest first
 // =============================================================================
 
-/// A sequence of named bindings. Lookup gives precedence to the newest binding.
-public type Context is
-    | Empty
-    | Cons {
-        prefix: Heap<Context>,
-        binder: Text,
-        binder_ty: CoreTerm,
-      };
+type Binding is { name: Text, ty: CoreTerm };
 
-/// Return the type stored under the innermost matching name.
-public pure fn context_lookup(ctx: Context, name: Text) -> Maybe<CoreTerm> {
-    match ctx {
-        Context.Empty => Maybe.None,
-        Context.Cons { prefix, binder, binder_ty } => {
-            if binder == name {
-                Maybe.Some(binder_ty)
-            } else {
-                context_lookup(*prefix, name)
-            }
-        }
+/// An owning context. Extending a context places the new binding in the innermost scope.
+public type Context is { bindings: List<Binding> };
+
+implement Context {
+    public fn new() -> Context {
+        Context { bindings: [] }
+    }
+
+    public fn bind(&mut self, name: Text, ty: CoreTerm) {
+        self.bindings.push(Binding { name: name, ty: ty });
     }
 }
 
-/// Number of bindings in the supplied context.
-public pure fn context_length(ctx: Context) -> Int {
-    match ctx {
-        Context.Empty => 0,
-        Context.Cons { prefix, binder: _, binder_ty: _ } => {
-            1 + context_length(*prefix)
-        }
+/// Borrow the innermost type with this name. Its lifetime follows the context.
+public pure fn context_lookup(ctx: &Context, name: &Text) -> Maybe<&CoreTerm> {
+    let mut end = ctx.bindings.len();
+    while end > 0 {
+        end = end - 1;
+        let binding = &ctx.bindings[end];
+        if &binding.name == name { return Maybe.Some(&binding.ty); }
     }
+    Maybe.None
+}
+
+/// Number of bindings, including shadowed ones.
+public pure fn context_length(ctx: &Context) -> Int {
+    ctx.bindings.len()
 }
 
 // =============================================================================
