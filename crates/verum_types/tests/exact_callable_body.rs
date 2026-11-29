@@ -62,7 +62,9 @@ fn declared_exact_callable_equation_justifies_only_its_own_body_and_calls() {
         "fn wrong_body<F>(callback:F)->Int where F=fn(Int)->Int {callback(true)}",
     ));
     let unproved = "fn unproved<F>(callback:F)->Int {callback(5)}";
-    rejects(&source_errors(&format!("{DECLARATION} {unproved}")));
+    let errors = source_errors(&format!("{DECLARATION} {unproved}"));
+    assert!(errors.iter().any(|error| error.starts_with("NotAFunction {")
+        && error.contains("\"F\"")), "{errors:#?}");
 }
 
 fn metadata() -> CoreMetadata {
