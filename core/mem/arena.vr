@@ -115,6 +115,8 @@
 )
 module core.mem.arena;
 
+mount core.base.memory.Shared;
+mount core.collections.list.List;
 mount super.header.{AllocationHeader, HEADER_SIZE, FLAG_ARENA};
 mount core.intrinsics.runtime.mem_raw.{memcpy_addr, memset_addr, memzero, load_i64, store_i64};
 
@@ -253,6 +255,36 @@ implement Eq for ArenaError {}
 // Generational Arena
 // =============================================================================
 
+/// An allocation relative to its arena. The retained identity distinguishes different
+/// arenas even after their backing buffers have been freed and reused.
+public(in core) type ArenaRegion is {
+    owner: Shared<Byte>,
+    generation: Int,
+    revision: Int,
+    offset: Int,
+    length: Int,
+    allocation: Int,
+};
+
+implement Clone for ArenaRegion {
+    fn clone(&self) -> ArenaRegion {
+        ArenaRegion {
+            owner: self.owner.clone(), generation: self.generation,
+            revision: self.revision, offset: self.offset, length: self.length, allocation: self.allocation,
+        }
+    }
+}
+
+implement ArenaRegion {
+    public(in core) fn same_allocation(&self, other: &ArenaRegion) -> Bool {
+        self.owner.ptr_eq(&other.owner) && self.generation == other.generation
+            && self.revision == other.revision && self.offset == other.offset
+            && self.length == other.length && self.allocation == other.allocation
+    }
+}
+
+type ArenaCut is { first_allocation: Int, revision: Int };
+
 /// A region allocator with O(1) mass invalidation via shared generation counter.
 ///
 
@@ -287,6 +319,11 @@ implement Eq for ArenaError {}
 /// arena.destroy();
 /// ```
 public type GenerationalArena is {
+    owner: Shared<Byte>,
+    revision: Int,
+    // Sorted rewind boundaries. Slots above cut_count are reused across resets.
+    cuts: List<ArenaCut>,
+    cut_count: Int,
     /// Raw pointer to the contiguous memory block.
     buffer: Int,
     /// Total capacity of the buffer in bytes.
@@ -311,25 +348,7 @@ implement GenerationalArena {
     /// The arena allocates a contiguous memory block and uses bump-pointer
     /// allocation for O(1) alloc performance.
     public fn new(capacity: Int) -> GenerationalArena {
-        let actual_cap = if capacity < ARENA_ALIGNMENT {
-            ARENA_ALIGNMENT
-        } else {
-            // Round up to alignment boundary
-            let mask = ARENA_ALIGNMENT - 1;
-            (capacity + mask) & (~mask)
-        };
-
-        let buf = __alloc_zeroed_raw(actual_cap, 8);
-
-        GenerationalArena {
-            buffer: buf,
-            capacity: actual_cap,
-            used: 0,
-            generation: ARENA_GEN_INITIAL,
-            alloc_count: 0,
-            reset_count: 0,
-            config: ArenaConfig.fixed(actual_cap),
-        }
+        GenerationalArena.with_config(ArenaConfig.fixed(capacity))
     }
 
     /// Create a new arena with explicit configuration.
@@ -345,6 +364,10 @@ implement GenerationalArena {
         let buf = __alloc_zeroed_raw(actual_cap, 8);
 
         GenerationalArena {
+            owner: Shared.new(0_u8),
+            revision: 0,
+            cuts: [],
+            cut_count: 0,
             buffer: buf,
             capacity: actual_cap,
             used: 0,
@@ -365,10 +388,10 @@ implement GenerationalArena {
     /// Time complexity: O(1) — just a pointer bump and alignment adjustment.
     ///
 
-    /// The returned pointer is valid until the next `reset()` or `destroy()`.
-    /// Any ThinRef created with the current `generation()` will be invalidated
-    /// when the arena is reset.
+    /// A raw address expires if the backing storage grows, its allocation is
+    /// rewound, or the arena is reset or destroyed. Region handles follow growth.
     public fn alloc(&mut self, size: Int) -> Int {
+        if self.alloc_count == Int.MAX { return 0; }
         if self.buffer == 0 {
             return 0;
         }
@@ -471,6 +494,7 @@ implement GenerationalArena {
     /// initial buffer is large enough to hold every aligned
     /// allocation in the workload.
     public fn alloc_aligned(&mut self, size: Int, alignment: Int) -> Int {
+        if self.alloc_count == Int.MAX { return 0; }
         if self.buffer == 0 {
             return 0;
         }
@@ -527,10 +551,68 @@ implement GenerationalArena {
     /// Any subsequent CBGR dereference of a pre-reset ThinRef will fail the
     /// generation check and raise UseAfterFreeError.
     public fn reset(&mut self) {
-        self.generation = self.generation + 1;
+        self.advance_generation();
         self.used = 0;
         self.alloc_count = 0;
         self.reset_count = self.reset_count + 1;
+    }
+
+    fn advance_generation(&mut self) {
+        self.generation = match self.generation.checked_add(1) {
+            Maybe.Some(next) => next,
+            Maybe.None => panic("arena generation exhausted"),
+        };
+        self.cut_count = 0;
+        self.revision = 0;
+    }
+
+    /// Allocate a relocatable region. An empty region needs no storage.
+    public(in core) fn allocate_region(&mut self, size: Int) -> Maybe<ArenaRegion> {
+        if size < 0 || self.buffer == 0 { return Maybe.None; }
+        let offset = if size == 0 {
+            if self.alloc_count == Int.MAX { return Maybe.None; }
+            self.alloc_count += 1;
+            self.used
+        } else {
+            let address = self.alloc(size);
+            if address == 0 { return Maybe.None; }
+            address - self.buffer
+        };
+        Maybe.Some(ArenaRegion {
+            owner: self.owner.clone(), generation: self.generation,
+            revision: self.revision, offset: offset, length: size, allocation: self.alloc_count - 1,
+        })
+    }
+
+    // Snapshot boundaries count allocations so distinct zero-byte regions stay distinct.
+    fn cuts_through(&self, allocation: Int) -> Int {
+        let mut lo = 0;
+        let mut hi = self.cut_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.cuts[mid].first_allocation <= allocation { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+
+    fn revision_at(&self, allocation: Int) -> Int {
+        let count = self.cuts_through(allocation);
+        if count == 0 { 0 } else { self.cuts[count - 1].revision }
+    }
+
+    /// Resolve against the current backing buffer. A rewind never revives a
+    /// discarded allocation, even if later allocations reuse its entire range.
+    public(in core) fn region_address(&self, region: &ArenaRegion) -> Maybe<Int> {
+        if self.buffer == 0 || !self.owner.ptr_eq(&region.owner)
+            || region.generation != self.generation || region.allocation >= self.alloc_count
+            || region.offset > self.used
+            || region.length > self.used - region.offset {
+            return Maybe.None;
+        }
+        if region.revision != self.revision && region.revision < self.revision_at(region.allocation) {
+            return Maybe.None;
+        }
+        Maybe.Some(self.buffer + region.offset)
     }
 
     /// Get the current generation counter.
@@ -592,7 +674,7 @@ implement GenerationalArena {
             self.buffer = 0;
             self.capacity = 0;
             self.used = 0;
-            self.generation = self.generation + 1;
+            self.advance_generation();
             self.alloc_count = 0;
         }
     }
@@ -611,6 +693,8 @@ implement GenerationalArena {
 /// Use with caution: refs to memory between snapshot and restore become
 /// address-invalid but NOT generation-invalid.
 public type ArenaSnapshot is {
+    owner: Shared<Byte>,
+    revision: Int,
     /// Saved used-bytes offset.
     used: Int,
     /// Saved allocation count.
@@ -623,20 +707,36 @@ implement GenerationalArena {
     /// Take a snapshot of the current arena state.
     public fn snapshot(&self) -> ArenaSnapshot {
         ArenaSnapshot {
+            owner: self.owner.clone(),
+            revision: self.revision,
             used: self.used,
             alloc_count: self.alloc_count,
             generation: self.generation,
         }
     }
 
-    /// Restore the arena to a previous snapshot.
-    ///
+    /// True while the entire prefix recorded by this snapshot still exists.
+    public(in core) fn contains_snapshot(&self, snap: &ArenaSnapshot) -> Bool {
+        self.buffer != 0 && self.owner.ptr_eq(&snap.owner) && snap.generation == self.generation
+            && snap.used <= self.used && snap.alloc_count <= self.alloc_count
+            && (snap.revision == self.revision || snap.alloc_count == 0
+                || snap.revision >= self.revision_at(snap.alloc_count - 1))
+    }
 
-    /// Returns true if the restore succeeded, false if the snapshot is stale
-    /// (i.e., the arena was reset since the snapshot was taken).
+    /// Rewind to a live snapshot of this arena. A snapshot from a discarded
+    /// branch of the allocation history cannot restore that branch.
     public fn restore(&mut self, snap: ArenaSnapshot) -> Bool {
-        if snap.generation != self.generation {
-            return false;
+        if !self.contains_snapshot(&snap) { return false; }
+        if snap.alloc_count < self.alloc_count {
+            let next = match self.revision.checked_add(1) {
+                Maybe.Some(revision) => revision,
+                Maybe.None => return false,
+            };
+            let index = self.cuts_through(snap.alloc_count - 1);
+            let cut = ArenaCut { first_allocation: snap.alloc_count, revision: next };
+            if index < self.cuts.len() { self.cuts[index] = cut; } else { self.cuts.push(cut); }
+            self.cut_count = index + 1;
+            self.revision = next;
         }
         self.used = snap.used;
         self.alloc_count = snap.alloc_count;

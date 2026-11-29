@@ -87,7 +87,7 @@
 module core.database.common.arena;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
-mount mem.arena.{GenerationalArena, ArenaConfig, ArenaSnapshot, ARENA_ALIGNMENT};
+mount mem.arena.{GenerationalArena, ArenaConfig, ArenaRegion, ArenaSnapshot, ARENA_ALIGNMENT};
 
 // -----------------------------------------------------------------------------
 // Sizing — empirically tuned for OLTP workloads.
@@ -231,6 +231,14 @@ implement SpindleArena {
         self.inner.alloc(size)
     }
 
+    public(in core.database) fn allocate_region(&mut self, size: Int) -> Maybe<ArenaRegion> {
+        self.inner.allocate_region(size)
+    }
+
+    public(in core.database) fn region_address(&self, region: &ArenaRegion) -> Maybe<Int> {
+        self.inner.region_address(region)
+    }
+
     /// Aligned variant — same growth caveat as
     /// `GenerationalArena.alloc_aligned`: the aligned path does NOT
     /// auto-grow. Callers needing both alignment guarantees and
@@ -296,6 +304,10 @@ implement SpindleArena {
     /// owning the snapshot and restoring exactly once on completion.
     public fn snapshot(&self) -> ArenaSnapshot {
         self.inner.snapshot()
+    }
+
+    public(in core.database) fn contains_snapshot(&self, snap: &ArenaSnapshot) -> Bool {
+        self.inner.contains_snapshot(snap)
     }
 
     /// Restore the arena to a previous snapshot. Returns false if

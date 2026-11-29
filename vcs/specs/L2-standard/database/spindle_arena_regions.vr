@@ -1,0 +1,117 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: database, arena, ownership
+mount core.*;
+mount core.mem.arena.ArenaConfig;
+mount core.database.common.arena.{SpindleArena, ArenaPhase};
+mount core.database.common.types.ArenaWireBuf;
+mount core.database.postgres.wire.backend.parse_data_row_arena;
+
+fn probe_growth_and_owner() -> Int {
+    let mut a = SpindleArena.with_config(ArenaPhase.ApConnection, 7, ArenaConfig.custom(512, 8192, 200));
+    let mut b = SpindleArena.with_config(ArenaPhase.ApConnection, 7, ArenaConfig.fixed(2048));
+    let mut buf = ArenaWireBuf.with_arena(&mut a, 512);
+    assert(buf.put_u8(&mut a, 51));
+    let first = buf.as_slice();
+    assert(first.byte_at(0, &b).is_none());
+    assert(!buf.put_u8(&mut b, 122));
+    assert(!b.restore(a.snapshot()));
+    for i in 0..640 { assert(buf.put_u8(&mut a, i)); }
+    assert(a.capacity() > 512);
+    assert(first.byte_at(0, &a) == Maybe.Some(51));
+    let full = buf.as_slice();
+    assert(full.len() == 641);
+    for i in 0..640 {
+        assert(full.byte_at(i + 1, &a) == Maybe.Some(i & 255));
+    }
+    a.reset();
+    assert(full.byte_at(0, &a).is_none());
+    assert(!buf.put_u8(&mut a, 1));
+    a.destroy();
+    b.destroy();
+    1
+}
+
+fn probe_rewind_and_reuse() -> Int {
+    let mut arena = SpindleArena.new_connection(2);
+    let mut parent = ArenaWireBuf.with_arena(&mut arena, 512);
+    assert(parent.put_u8(&mut arena, 11));
+    let keep = parent.as_slice();
+    let outer = arena.snapshot();
+    let mut child = ArenaWireBuf.with_arena(&mut arena, 512);
+    assert(child.put_u8(&mut arena, 22));
+    let discarded = child.as_slice();
+    let future = arena.snapshot();
+    let inner = arena.snapshot();
+    let mut grandchild = ArenaWireBuf.with_arena(&mut arena, 512);
+    assert(grandchild.put_u8(&mut arena, 33));
+    let leaf = grandchild.as_slice();
+    assert(arena.restore(inner));
+    assert(discarded.byte_at(0, &arena) == Maybe.Some(22));
+    assert(leaf.byte_at(0, &arena).is_none());
+    assert(arena.restore(outer));
+    let mut next = ArenaWireBuf.with_arena(&mut arena, 1024);
+    assert(next.put_u8(&mut arena, 44));
+    assert(!arena.restore(future));
+    assert(keep.byte_at(0, &arena) == Maybe.Some(11));
+    assert(discarded.byte_at(0, &arena).is_none());
+    assert(leaf.byte_at(0, &arena).is_none());
+    assert(!child.put_u8(&mut arena, 55));
+    assert(next.as_slice().byte_at(0, &arena) == Maybe.Some(44));
+    arena.destroy();
+    assert(keep.byte_at(0, &arena).is_none());
+    1
+}
+
+fn probe_data_row_ownership() -> Int {
+    let mut arena = SpindleArena.new_connection(3);
+    let mut foreign = SpindleArena.new_connection(3);
+    let formats: List<Int> = [1, 1];
+    // A present empty column followed by a single byte.
+    let frame: List<Byte> = [0_u8, 2_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+                             0_u8, 0_u8, 0_u8, 1_u8, 73_u8];
+    let row = match parse_data_row_arena(frame, &formats, &mut arena) {
+        Result.Ok(row) => row,
+        Result.Err(_) => return 0,
+    };
+    assert(!row.is_stale(&arena));
+    assert(row.is_stale(&foreign));
+    let empty = row.slice(0).unwrap();
+    assert(empty.is_empty() && !empty.is_stale(&arena) && empty.is_stale(&foreign));
+    let item = row.slice(1).unwrap();
+    assert(item.byte_at(0, &arena) == Maybe.Some(73));
+    let bad: List<Byte> = [0_u8, 2_u8, 0_u8, 0_u8, 0_u8, 1_u8, 9_u8, 0_u8, 0_u8, 0_u8, 3_u8];
+    assert(parse_data_row_arena(bad, &formats, &mut arena).is_err());
+    assert(!row.is_stale(&arena));
+    assert(item.byte_at(0, &arena) == Maybe.Some(73));
+    arena.reset();
+    assert(row.is_stale(&arena) && empty.is_stale(&arena));
+    arena.destroy();
+    foreign.destroy();
+    1
+}
+
+fn probe_empty_regions_across_rewind() -> Int {
+    let mut arena = SpindleArena.new_connection(4);
+    let formats: List<Int> = [1];
+    let parent = parse_data_row_arena([0_u8, 1_u8, 0_u8, 0_u8, 0_u8, 0_u8], &formats, &mut arena).unwrap();
+    let checkpoint = arena.snapshot();
+    let child = parse_data_row_arena([0_u8, 1_u8, 0_u8, 0_u8, 0_u8, 0_u8], &formats, &mut arena).unwrap();
+    assert(arena.used() == 0);
+    assert(arena.restore(checkpoint));
+    let new_row = parse_data_row_arena([0_u8, 1_u8, 0_u8, 0_u8, 0_u8, 0_u8], &formats, &mut arena).unwrap();
+    assert(!parent.slice(0).unwrap().is_stale(&arena));
+    assert(child.is_stale(&arena) && child.slice(0).unwrap().is_stale(&arena));
+    assert(!new_row.is_stale(&arena) && !new_row.slice(0).unwrap().is_stale(&arena));
+    arena.destroy();
+    1
+}
+
+fn main() {
+    assert(probe_growth_and_owner() == 1);
+    assert(probe_rewind_and_reuse() == 1);
+    assert(probe_data_row_ownership() == 1);
+    assert(probe_empty_regions_across_rewind() == 1);
+}

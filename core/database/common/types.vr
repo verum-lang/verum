@@ -29,6 +29,7 @@ module core.database.common.types;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
 mount collections.List;
+mount core.mem.arena.{ArenaRegion, ArenaSnapshot};
 mount core.intrinsics.runtime.mem_raw.{memcpy_addr, store_byte, load_byte};
 mount core.database.common.error.{DbError, DecodeFault, EncodeFault, AdapterId};
 mount core.database.common.arena.{SpindleArena};
@@ -534,62 +535,52 @@ implement WireReader {
 // ArenaSlice — addressable byte range carved out of a `SpindleArena`.
 // -----------------------------------------------------------------------------
 
-/// Pointer / length / generation triple for a byte region inside an
-/// arena. The `generation` field mirrors the arena's generation at
-/// the time of carve-out; consumers MUST validate it against the
-/// owning arena before dereferencing (the arena's `reset` invalidates
-/// every outstanding `ArenaSlice` in O(1)).
-///
-/// `ArenaSlice` is intentionally Copy-able so it can be stashed in
-/// row records, codec state, and decoder return values without
-/// dragging a borrow through. Validation is a constant-time check
-/// against the arena's current generation; if it fails, decoders
-/// produce `DbError.DecodeError` and the connection is not poisoned
-/// (the bug is in the caller's reference handling, not the wire).
+/// A view of bytes in an arena allocation. The region follows buffer growth
+/// and carries the arena identity and rewind history needed before a read.
 public type ArenaSlice is {
-    /// Raw pointer into the arena's contiguous buffer.
-    ptr: Int,
-    /// Length in bytes.
+    backing: Maybe<ArenaRegion>,
+    start: Int,
     len: Int,
-    /// Arena generation at the time of carve-out — invalidated when
-    /// the owning arena resets.
-    generation: Int,
 };
 
+implement Clone for ArenaSlice {
+    fn clone(&self) -> ArenaSlice {
+        ArenaSlice { backing: self.backing.clone(), start: self.start, len: self.len }
+    }
+}
+
 implement ArenaSlice {
-    /// Construct an empty slice. Used as a tombstone for SQL-NULL
-    /// columns; never dereferenced.
+    /// Tombstone for absent values. A present empty value retains its owner.
     public fn empty() -> ArenaSlice {
-        ArenaSlice { ptr: 0, len: 0, generation: 0 }
+        ArenaSlice { backing: Maybe.None, start: 0, len: 0 }
     }
 
-    /// Copy bytes into the current arena generation. Empty input needs no allocation.
     public(in core.database) fn copy_from(arena: &mut SpindleArena, bytes: &[Byte]) -> Maybe<ArenaSlice> {
-        let len = bytes.len() as Int;
-        let ptr = if len == 0 { 0 } else { arena.alloc_bytes(len) };
-        if len > 0 && ptr == 0 { return Maybe.None; }
-        let mut i = 0;
-        while i < len {
-            let _ = store_byte(ptr + i, bytes[i] as Int);
-            i += 1;
+        let len = bytes.len();
+        let region = arena.allocate_region(len)?;
+        let address = arena.region_address(&region)?;
+        for i in 0..len {
+            let _ = store_byte(address + i, bytes[i] as Int);
         }
-        Maybe.Some(ArenaSlice { ptr: ptr, len: len, generation: arena.generation() })
+        Maybe.Some(ArenaSlice { backing: Maybe.Some(region), start: 0, len: len })
     }
 
-    /// A subrange shares the parent's storage and expires at the same time.
     public fn subslice(&self, off: Int, len: Int) -> Maybe<ArenaSlice> {
         if off < 0 || len < 0 || off > self.len || len > self.len - off {
             return Maybe.None;
         }
-        Maybe.Some(ArenaSlice { ptr: self.ptr + off, len: len, generation: self.generation })
+        Maybe.Some(ArenaSlice { backing: self.backing.clone(), start: self.start + off, len: len })
     }
 
-    /// True if this slice predates the current arena generation. The
-    /// CBGR generation check on the underlying memory will catch any
-    /// dereference, but adapters call this proactively to surface a
-    /// clean `DecodeError` instead of a use-after-reset trap.
+    fn address(&self, arena: &SpindleArena) -> Maybe<Int> {
+        match &self.backing {
+            Maybe.Some(region) => Maybe.Some(arena.region_address(region)? + self.start),
+            Maybe.None => Maybe.None,
+        }
+    }
+
     public fn is_stale(&self, arena: &SpindleArena) -> Bool {
-        self.generation != arena.generation()
+        self.address(arena).is_none()
     }
 
     /// Length in bytes.
@@ -603,13 +594,11 @@ implement ArenaSlice {
     /// values to a long-lived application cache, for example). Pays
     /// one allocation; subsequent reads do not touch the arena.
     public fn to_owned(&self, arena: &SpindleArena) -> Maybe<List<Byte>> {
-        if self.is_stale(arena) {
-            return Maybe.None;
-        }
+        let address = self.address(arena)?;
         let mut out: List<Byte> = List.with_capacity(self.len);
         let mut i: Int = 0;
         while i < self.len {
-            out.push(load_byte(self.ptr + i) as Byte);
+            out.push(load_byte(address + i) as Byte);
             i = i + 1;
         }
         Maybe.Some(out)
@@ -619,30 +608,36 @@ implement ArenaSlice {
     /// out of range or the slice is stale. Used by codecs that peek a
     /// few bytes (sql-state class, type tag, etc).
     public fn byte_at(&self, off: Int, arena: &SpindleArena) -> Maybe<Int> {
-        if self.is_stale(arena) || off < 0 || off >= self.len {
+        if off < 0 || off >= self.len {
             return Maybe.None;
         }
-        Maybe.Some(load_byte(self.ptr + off) & 0xFF)
+        let address = self.address(arena)?;
+        Maybe.Some(load_byte(address + off) & 0xFF)
     }
 
     /// Read one through eight bytes in network order. Eight bytes preserve
     /// the full bit pattern of an Int, including its sign bit.
     public(in core.database) fn read_be(&self, off: Int, width: Int, arena: &SpindleArena) -> Maybe<Int> {
-        if width < 1 || width > 8 || off < 0 || off > self.len || width > self.len - off
-           || self.is_stale(arena) {
+        if width < 1 || width > 8 || off < 0 || off > self.len || width > self.len - off {
             return Maybe.None;
         }
+        let address = self.address(arena)?;
         let mut bits: Int = 0;
         let mut i = 0;
         while i < width {
-            bits = (bits << 8) | (load_byte(self.ptr + off + i) & 0xFF);
+            bits = (bits << 8) | (load_byte(address + off + i) & 0xFF);
             i += 1;
         }
         Maybe.Some(bits)
     }
 
     public fn equals(&self, other: &ArenaSlice) -> Bool {
-        self.ptr == other.ptr && self.len == other.len && self.generation == other.generation
+        if self.start != other.start || self.len != other.len { return false; }
+        match (&self.backing, &other.backing) {
+            (Maybe.Some(a), Maybe.Some(b)) => a.same_allocation(b),
+            (Maybe.None, Maybe.None) => true,
+            _ => false,
+        }
     }
 }
 
@@ -650,35 +645,11 @@ implement ArenaSlice {
 // ArenaWireBuf — append-only byte buffer backed by a `SpindleArena`.
 // -----------------------------------------------------------------------------
 
-/// Append-only buffer that bump-allocates pages from a `SpindleArena`
-/// as it grows. Mirrors `WireBuf`'s big-endian writers exactly; the
-/// difference is that `ArenaWireBuf.bytes()` returns a stable
-/// `ArenaSlice` valid until the next arena reset, NOT a heap-owned
-/// `List<Byte>`.
-///
-/// Growth strategy: start from a configurable minimum chunk
-/// (`ARENA_WIRE_BUF_MIN_CHUNK`); when capacity is exhausted, request a
-/// fresh allocation of `max(current_cap * 2, request_size)` bytes,
-/// memcpy the existing payload, and continue. The old chunk is
-/// abandoned (the arena will reclaim it on its next reset). For
-/// well-sized arenas this fires at most once per checkout, and never
-/// in steady state.
-///
-/// Lifetime: the buffer borrows the arena for the duration of every
-/// `put_*` call (mutable borrow). Between calls the buffer just
-/// stores `(ptr, len, cap, generation)` — the underlying memory
-/// stays mapped as long as the arena's generation does not advance.
+/// Append-only connection buffer. Relative storage survives an arena move.
 public type ArenaWireBuf is {
-    /// Pointer to the current chunk's first byte, or 0 if empty /
-    /// stale.
-    ptr: Int,
-    /// Bytes written since allocation.
+    backing: Maybe<ArenaRegion>,
     len: Int,
-    /// Capacity of the current chunk in bytes.
     cap: Int,
-    /// Arena generation observed at the most recent allocation —
-    /// invalidates on `arena.reset`.
-    generation: Int,
 };
 
 /// Initial chunk for `ArenaWireBuf.with_arena`. Sized so that the
@@ -692,22 +663,14 @@ implement ArenaWireBuf {
     /// Avoids burning arena bytes on a buffer that may never be
     /// written (e.g. a `Params = ()` impl).
     public fn empty() -> ArenaWireBuf {
-        ArenaWireBuf { ptr: 0, len: 0, cap: 0, generation: 0 }
+        ArenaWireBuf { backing: Maybe.None, len: 0, cap: 0 }
     }
 
-    /// Pre-allocate `cap` bytes immediately. Use when the caller has
-    /// a tight upper bound (Postgres header, MySQL packet header).
     public fn with_arena(arena: &mut SpindleArena, cap: Int) -> ArenaWireBuf {
         let request = if cap < ARENA_WIRE_BUF_MIN_CHUNK { ARENA_WIRE_BUF_MIN_CHUNK } else { cap };
-        let p = arena.alloc_bytes(request);
-        if p == 0 {
-            return ArenaWireBuf.empty();
-        }
-        ArenaWireBuf {
-            ptr: p,
-            len: 0,
-            cap: request,
-            generation: arena.generation(),
+        match arena.allocate_region(request) {
+            Maybe.Some(region) => ArenaWireBuf { backing: Maybe.Some(region), len: 0, cap: request },
+            Maybe.None => ArenaWireBuf.empty(),
         }
     }
 
@@ -718,7 +681,7 @@ implement ArenaWireBuf {
     /// Slice over the bytes written so far, valid until the next
     /// arena reset.
     public fn as_slice(&self) -> ArenaSlice {
-        ArenaSlice { ptr: self.ptr, len: self.len, generation: self.generation }
+        ArenaSlice { backing: self.backing.clone(), start: 0, len: self.len }
     }
 
     /// Reset the buffer's logical state without giving its capacity
@@ -734,40 +697,34 @@ implement ArenaWireBuf {
     // Growth
     // -------------------------------------------------------------------------
 
-    /// Ensure the buffer has space for `extra` more bytes. Allocates
-    /// a fresh chunk and copies if needed. Returns true on success;
-    /// false if the arena is exhausted (caller must propagate as
-    /// `EncodeError`).
-    fn ensure(&mut self, arena: &mut SpindleArena, extra: Int) -> Bool {
-        if extra <= 0 {
-            return true;
-        }
-        // Stale buffer (arena reset under us) — restart from scratch.
-        if self.generation != arena.generation() {
-            self.ptr = 0;
-            self.len = 0;
-            self.cap = 0;
-            self.generation = 0;
-        }
-        let needed = self.len + extra;
+    /// Return the write address only after checking the original allocation.
+    /// Growing the arena can move both chunks, so resolve them after allocation.
+    fn append_address(&mut self, arena: &mut SpindleArena, extra: Int) -> Maybe<Int> {
+        let needed = self.len.checked_add(extra)?;
         if needed <= self.cap {
-            return true;
+            return match &self.backing {
+                Maybe.Some(region) => Maybe.Some(arena.region_address(region)? + self.len),
+                Maybe.None => Maybe.None,
+            };
         }
-        let mut new_cap = if self.cap < ARENA_WIRE_BUF_MIN_CHUNK { ARENA_WIRE_BUF_MIN_CHUNK } else { self.cap * 2 };
-        while new_cap < needed {
-            new_cap = new_cap * 2;
+        match &self.backing {
+            Maybe.Some(region) => { if arena.region_address(region).is_none() { return Maybe.None; } }
+            Maybe.None => {}
         }
-        let new_ptr = arena.alloc_bytes(new_cap);
-        if new_ptr == 0 {
-            return false;
+        let doubled = self.cap.checked_mul(2).unwrap_or(self.cap);
+        let new_cap = needed.max(doubled).max(ARENA_WIRE_BUF_MIN_CHUNK);
+        let replacement = arena.allocate_region(new_cap)?;
+        let target = arena.region_address(&replacement)?;
+        match &self.backing {
+            Maybe.Some(region) => {
+                let source = arena.region_address(region)?;
+                if self.len > 0 { let _ = memcpy_addr(target, source, self.len); }
+            }
+            Maybe.None => {}
         }
-        if self.ptr != 0 && self.len > 0 {
-            let _ = memcpy_addr(new_ptr, self.ptr, self.len);
-        }
-        self.ptr = new_ptr;
+        self.backing = Maybe.Some(replacement);
         self.cap = new_cap;
-        self.generation = arena.generation();
-        true
+        Maybe.Some(target + self.len)
     }
 
     // -------------------------------------------------------------------------
@@ -776,26 +733,35 @@ implement ArenaWireBuf {
 
     /// Append one byte; returns false on arena exhaustion.
     public fn put_u8(&mut self, arena: &mut SpindleArena, v: Int) -> Bool {
-        if !self.ensure(arena, 1) { return false; }
-        let _ = store_byte(self.ptr + self.len, v & 0xFF);
+        let target = match self.append_address(arena, 1) {
+            Maybe.Some(address) => address,
+            Maybe.None => return false,
+        };
+        let _ = store_byte(target, v & 0xFF);
         self.len = self.len + 1;
         true
     }
 
     public fn put_u16_be(&mut self, arena: &mut SpindleArena, v: Int) -> Bool {
-        if !self.ensure(arena, 2) { return false; }
-        let _ = store_byte(self.ptr + self.len,     (v >> 8) & 0xFF);
-        let _ = store_byte(self.ptr + self.len + 1,  v       & 0xFF);
+        let target = match self.append_address(arena, 2) {
+            Maybe.Some(address) => address,
+            Maybe.None => return false,
+        };
+        let _ = store_byte(target,     (v >> 8) & 0xFF);
+        let _ = store_byte(target + 1,  v       & 0xFF);
         self.len = self.len + 2;
         true
     }
 
     public fn put_u32_be(&mut self, arena: &mut SpindleArena, v: Int) -> Bool {
-        if !self.ensure(arena, 4) { return false; }
-        let _ = store_byte(self.ptr + self.len,     (v >> 24) & 0xFF);
-        let _ = store_byte(self.ptr + self.len + 1, (v >> 16) & 0xFF);
-        let _ = store_byte(self.ptr + self.len + 2, (v >> 8)  & 0xFF);
-        let _ = store_byte(self.ptr + self.len + 3,  v        & 0xFF);
+        let target = match self.append_address(arena, 4) {
+            Maybe.Some(address) => address,
+            Maybe.None => return false,
+        };
+        let _ = store_byte(target,     (v >> 24) & 0xFF);
+        let _ = store_byte(target + 1, (v >> 16) & 0xFF);
+        let _ = store_byte(target + 2, (v >> 8)  & 0xFF);
+        let _ = store_byte(target + 3,  v        & 0xFF);
         self.len = self.len + 4;
         true
     }
@@ -805,15 +771,18 @@ implement ArenaWireBuf {
     }
 
     public fn put_u64_be(&mut self, arena: &mut SpindleArena, v: Int) -> Bool {
-        if !self.ensure(arena, 8) { return false; }
-        let _ = store_byte(self.ptr + self.len,     (v >> 56) & 0xFF);
-        let _ = store_byte(self.ptr + self.len + 1, (v >> 48) & 0xFF);
-        let _ = store_byte(self.ptr + self.len + 2, (v >> 40) & 0xFF);
-        let _ = store_byte(self.ptr + self.len + 3, (v >> 32) & 0xFF);
-        let _ = store_byte(self.ptr + self.len + 4, (v >> 24) & 0xFF);
-        let _ = store_byte(self.ptr + self.len + 5, (v >> 16) & 0xFF);
-        let _ = store_byte(self.ptr + self.len + 6, (v >> 8)  & 0xFF);
-        let _ = store_byte(self.ptr + self.len + 7,  v        & 0xFF);
+        let target = match self.append_address(arena, 8) {
+            Maybe.Some(address) => address,
+            Maybe.None => return false,
+        };
+        let _ = store_byte(target,     (v >> 56) & 0xFF);
+        let _ = store_byte(target + 1, (v >> 48) & 0xFF);
+        let _ = store_byte(target + 2, (v >> 40) & 0xFF);
+        let _ = store_byte(target + 3, (v >> 32) & 0xFF);
+        let _ = store_byte(target + 4, (v >> 24) & 0xFF);
+        let _ = store_byte(target + 5, (v >> 16) & 0xFF);
+        let _ = store_byte(target + 6, (v >> 8)  & 0xFF);
+        let _ = store_byte(target + 7,  v        & 0xFF);
         self.len = self.len + 8;
         true
     }
@@ -822,19 +791,21 @@ implement ArenaWireBuf {
         self.put_u64_be(arena, v)
     }
 
-    /// Bulk append. Lowered to a single `llvm.memcpy` for SIMD-class
-    /// throughput.
+    /// Append the bytes from the source slice.
     public fn put_bytes(&mut self, arena: &mut SpindleArena, src: &[Byte]) -> Bool {
         let n = src.len() as Int;
         if n == 0 { return true; }
-        if !self.ensure(arena, n) { return false; }
+        let target = match self.append_address(arena, n) {
+            Maybe.Some(address) => address,
+            Maybe.None => return false,
+        };
         // Walk the source slice byte-by-byte. The list-backed slice
         // does not expose a raw base pointer, so we cannot memcpy
         // straight from it; the per-byte loop is small enough that
         // LLVM lowers it efficiently in -O.
         let mut i: Int = 0;
         while i < n {
-            let _ = store_byte(self.ptr + self.len + i, (src[i] as Int) & 0xFF);
+            let _ = store_byte(target + i, (src[i] as Int) & 0xFF);
             i = i + 1;
         }
         self.len = self.len + n;
@@ -914,20 +885,24 @@ implement ArenaWireValue {
 /// via `ArenaWireRow.in_arena` — see below.
 public type ArenaWireRow is {
     values: List<ArenaWireValue>,
-    /// Arena generation observed at row construction. The spine
-    /// itself is heap-owned, but every contained slice is keyed to
-    /// this generation; `is_stale` short-circuits decoders that
-    /// would otherwise touch invalidated memory.
-    generation: Int,
+    prefix: Maybe<ArenaSnapshot>,
 };
 
 implement ArenaWireRow {
     public fn empty() -> ArenaWireRow {
-        ArenaWireRow { values: [], generation: 0 }
+        ArenaWireRow { values: [], prefix: Maybe.None }
     }
 
     public fn with_values(arena: &SpindleArena, values: List<ArenaWireValue>) -> ArenaWireRow {
-        ArenaWireRow { values: values, generation: arena.generation() }
+        for i in 0..values.len() {
+            match &values[i] {
+                AvPresent { slice, .. } => {
+                    if slice.is_stale(arena) { return ArenaWireRow { values: values, prefix: Maybe.None }; }
+                }
+                AvNull => {}
+            }
+        }
+        ArenaWireRow { values: values, prefix: Maybe.Some(arena.snapshot()) }
     }
 
     public fn column_count(&self) -> Int {
@@ -935,7 +910,10 @@ implement ArenaWireRow {
     }
 
     public fn is_stale(&self, arena: &SpindleArena) -> Bool {
-        self.generation != arena.generation()
+        match &self.prefix {
+            Maybe.Some(snap) => !arena.contains_snapshot(snap),
+            Maybe.None => true,
+        }
     }
 
     public fn value(&self, col: Int) -> Maybe<&ArenaWireValue> {
