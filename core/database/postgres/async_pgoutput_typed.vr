@@ -56,6 +56,7 @@ module core.database.postgres.async_pgoutput_typed;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
+mount core.base.memory.Shared;
 mount core.database.common.error.{
     DbError, AdapterId, AdPostgres, AdapterSpecific,
 };
@@ -144,20 +145,20 @@ public fn typed_tuple(
 public type TypedPgoutputChange is
       TpcBegin(BeginMessage)
     | TpcCommit(CommitMessage)
-    | TpcRelationOnly(RelationMessage)
+    | TpcRelationOnly(Shared<RelationMessage>)
     | TpcInsert {
-        relation: RelationMessage,
-        new_tuple: List<TupleValue>,
+        public relation: Shared<RelationMessage>,
+        public new_tuple: List<TupleValue>,
     }
     | TpcUpdate {
-        relation: RelationMessage,
-        old_tuple: Maybe<TypedOldTuple>,
-        new_tuple: List<TupleValue>,
+        public relation: Shared<RelationMessage>,
+        public old_tuple: Maybe<TypedOldTuple>,
+        public new_tuple: List<TupleValue>,
     }
     | TpcDelete {
-        relation: RelationMessage,
-        old_tuple_kind: OldTupleKind,
-        old_tuple: List<TupleValue>,
+        public relation: Shared<RelationMessage>,
+        public old_tuple_kind: OldTupleKind,
+        public old_tuple: List<TupleValue>,
     }
     | TpcStreamStart(StreamStartMessage)
     | TpcStreamStop
@@ -193,19 +194,19 @@ public fn lift_change(
         CdcCommit(c)        => Result.Ok(TpcCommit(c)),
         CdcRelationOnly(r)  => Result.Ok(TpcRelationOnly(r)),
         CdcInsert { relation, new_tuple } => {
-            let lifted = typed_tuple(&new_tuple, &relation, arena)?;
+            let lifted = typed_tuple(&new_tuple, relation.get(), arena)?;
             Result.Ok(TpcInsert { relation: relation, new_tuple: lifted })
         }
         CdcUpdate { relation, old_tuple, new_tuple } => {
-            let lifted_new = typed_tuple(&new_tuple, &relation, arena)?;
+            let lifted_new = typed_tuple(&new_tuple, relation.get(), arena)?;
             let lifted_old = match old_tuple {
                 Maybe.None => Maybe.None,
                 Maybe.Some(OtvKey(t)) => {
-                    let v = typed_tuple(&t, &relation, arena)?;
+                    let v = typed_tuple(&t, relation.get(), arena)?;
                     Maybe.Some(ToKey(v))
                 }
                 Maybe.Some(OtvOld(t)) => {
-                    let v = typed_tuple(&t, &relation, arena)?;
+                    let v = typed_tuple(&t, relation.get(), arena)?;
                     Maybe.Some(ToOld(v))
                 }
             };
@@ -216,7 +217,7 @@ public fn lift_change(
             })
         }
         CdcDelete { relation, old_tuple_kind, old_tuple } => {
-            let lifted = typed_tuple(&old_tuple, &relation, arena)?;
+            let lifted = typed_tuple(&old_tuple, relation.get(), arena)?;
             Result.Ok(TpcDelete {
                 relation: relation,
                 old_tuple_kind: old_tuple_kind,

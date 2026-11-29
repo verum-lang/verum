@@ -198,29 +198,29 @@ public type ReplicationMessage is
     /// Catch-all for tags V0 doesn't recognise. The CopyData tag
     /// byte is preserved so callers can dispatch new variants
     /// without modifying this module.
-    | RmOther { tag: Byte, payload: List<Byte> };
+    | RmOther { public tag: Byte, public payload: List<Byte> };
 
 public type XLogData is {
     /// Starting LSN of the WAL chunk in `payload`.
-    wal_start: Lsn,
+    public wal_start: Lsn,
     /// Server's current end-of-WAL position (advisory; not the
     /// end of `payload`).
-    wal_end: Lsn,
+    public wal_end: Lsn,
     /// Server timestamp, microseconds since 2000-01-01 00:00:00 UTC.
-    send_time: Int,
+    public send_time: Int,
     /// Output-plugin payload bytes — opaque at this layer.
-    payload: List<Byte>,
+    public payload: List<Byte>,
 };
 
 public type PrimaryKeepalive is {
     /// Server's current end-of-WAL position.
-    wal_end: Lsn,
+    public wal_end: Lsn,
     /// Server timestamp, microseconds since 2000-01-01 UTC.
-    sent_time: Int,
+    public sent_time: Int,
     /// Server is asking us to reply with a Standby Status Update.
     /// Failing to honour this within `wal_sender_timeout` (default
     /// 60 s on PG 15+) will tear down the connection.
-    reply_requested: Bool,
+    public reply_requested: Bool,
 };
 
 // =============================================================================

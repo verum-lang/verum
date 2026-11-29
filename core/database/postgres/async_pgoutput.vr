@@ -99,20 +99,20 @@ public type PgoutputChange is
     /// Schema-only event — relation metadata recorded into the
     /// cache; downstream typically just notes the schema for
     /// observability.
-    | CdcRelationOnly(RelationMessage)
+    | CdcRelationOnly(Shared<RelationMessage>)
     | CdcInsert {
-        relation: RelationMessage,
-        new_tuple: TupleData,
+        public relation: Shared<RelationMessage>,
+        public new_tuple: TupleData,
     }
     | CdcUpdate {
-        relation: RelationMessage,
-        old_tuple: Maybe<OldTupleVariant>,
-        new_tuple: TupleData,
+        public relation: Shared<RelationMessage>,
+        public old_tuple: Maybe<OldTupleVariant>,
+        public new_tuple: TupleData,
     }
     | CdcDelete {
-        relation: RelationMessage,
-        old_tuple_kind: OldTupleKind,
-        old_tuple: TupleData,
+        public relation: Shared<RelationMessage>,
+        public old_tuple_kind: OldTupleKind,
+        public old_tuple: TupleData,
     }
     | CdcStreamStart(StreamStartMessage)
     | CdcStreamStop
@@ -229,10 +229,8 @@ implement AsyncPgoutputConsumer {
             PgoBegin(b)  => CdcBegin(b),
             PgoCommit(c) => CdcCommit(c),
             PgoRelation(rel) => {
-                let mut g = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-                g.record(rel.clone());
-                drop(g);
-                CdcRelationOnly(rel)
+                let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                CdcRelationOnly((*cache).record(rel))
             }
             PgoInsert(ins) => {
                 match self.lookup_relation(ins.relid) {
@@ -271,12 +269,9 @@ implement AsyncPgoutputConsumer {
         }
     }
 
-    fn lookup_relation(&self, relid: Int) -> Maybe<RelationMessage> {
-        let g = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        match g.lookup(relid) {
-            Maybe.Some(rel) => Maybe.Some(clone_relation(rel)),
-            Maybe.None      => Maybe.None,
-        }
+    fn lookup_relation(&self, relid: Int) -> Maybe<Shared<RelationMessage>> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        (*cache).lookup(relid)
     }
 }
 
@@ -297,18 +292,4 @@ public async fn start_logical_pgoutput(
         conn: repl,
         cache: Shared.new(Mutex.new(PgoRelationCache.new())),
     })
-}
-
-// =============================================================================
-// Helpers — RelationMessage clone (PgoRelationCache stores by ref)
-// =============================================================================
-
-fn clone_relation(r: &RelationMessage) -> RelationMessage {
-    RelationMessage {
-        relid: r.relid,
-        namespace: r.namespace.clone(),
-        name: r.name.clone(),
-        replica_identity: r.replica_identity,
-        columns: r.columns.clone(),
-    }
 }

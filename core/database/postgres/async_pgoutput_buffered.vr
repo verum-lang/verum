@@ -59,9 +59,10 @@
 )
 module core.database.postgres.async_pgoutput_buffered;
 
+mount core.base.memory.replace;
 mount core.sync.mutex.{Mutex};
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
-mount collections.List;
+mount collections.{List, Map, Set};
 mount core.database.common.error.{
     DbError, AdapterId, AdPostgres, AdapterSpecific,
 };
@@ -93,17 +94,17 @@ public const DEFAULT_TX_ROW_CAP: Int = 100_000;
 public type BufferedChange is
       BcRegular(PgoutputChange)
     | BcStreamedTx {
-        xid: Int,
-        commit: StreamCommitMessage,
+        public xid: Int,
+        public commit: StreamCommitMessage,
         /// Every Insert/Update/Delete (and any inline non-stream
         /// events) collected between StreamStart and StreamCommit.
         /// Order matches the wire — replay applies them in this
         /// sequence.
-        changes: List<PgoutputChange>,
+        public changes: List<PgoutputChange>,
     }
     | BcStreamedAbort {
-        xid: Int,
-        subtxn_xid: Int,
+        public xid: Int,
+        public subtxn_xid: Int,
     }
     | BcTerminated(DbError)
     | BcClosed;
@@ -121,6 +122,10 @@ type BufferedTx is {
     /// `byte_cap` to decide when to fire SpillSink.
     bytes_estimate: Int,
 };
+
+implement BufferedTx {
+    fn empty() -> Self { Self { changes: List.new(), bytes_estimate: 0 } }
+}
 
 // =============================================================================
 // SpillSink — pluggable overflow handler
@@ -177,11 +182,8 @@ implement SpillSink for NoSpillSink {
 
 public type AsyncPgoutputBufferedConsumer is {
     inner: AsyncPgoutputConsumer,
-    /// Per-xid buffers. V0 uses a List<(Int, BufferedTx)> rather
-    /// than a Map because xids in a streaming session are bounded
-    /// (typically O(1) concurrent — most workloads stream one
-    /// long tx at a time). Linear scan is fine.
-    buffers: Shared<Mutex<List<(Int, BufferedTx)>>>,
+    /// Pending transactions indexed by their PostgreSQL transaction ID.
+    buffers: Shared<Mutex<Map<Int, BufferedTx>>>,
     /// xid currently being filled (between StreamStart and
     /// StreamStop). `Maybe.None` outside a segment.
     current_xid: Shared<Mutex<Maybe<Int>>>,
@@ -196,7 +198,7 @@ public type AsyncPgoutputBufferedConsumer is {
     spill_sink: Shared<dyn SpillSink>,
     /// Per-xid set of "drop further events" markers — populated
     /// by SoDrop outcomes; cleared on StreamCommit/StreamAbort.
-    dropped_xids: Shared<Mutex<List<Int>>>,
+    dropped_xids: Shared<Mutex<Set<Int>>>,
 };
 
 implement AsyncPgoutputBufferedConsumer {
@@ -242,7 +244,7 @@ implement AsyncPgoutputBufferedConsumer {
                     // event.
                 }
                 Maybe.Some(CdcStreamCommit(c)) => {
-                    let assembled = self.handle_stream_commit(&c);
+                    let assembled = self.handle_stream_commit(c);
                     return Maybe.Some(assembled);
                 }
                 Maybe.Some(CdcStreamAbort(a)) => {
@@ -302,39 +304,12 @@ implement AsyncPgoutputBufferedConsumer {
     // -------------------------------------------------------------------------
 
     fn handle_stream_start(&self, s: &StreamStartMessage) {
-        // Open buffer if first segment OR not yet present.
-        let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
-        if s.first_segment {
-            // Replace any stale entry (shouldn't happen but
-            // defensive).
-            let mut i: Int = 0;
-            let mut found: Bool = false;
-            while i < (bufs.len() as Int) {
-                if bufs[i].0 == s.xid {
-                    bufs[i] = (s.xid, BufferedTx { changes: List.new(), bytes_estimate: 0 });
-                    found = true;
-                    break;
-                }
-                i = i + 1;
-            }
-            if !found {
-                bufs.push((s.xid, BufferedTx { changes: List.new(), bytes_estimate: 0 }));
-            }
-        } else {
-            // Resume — buffer must already exist; if not, create
-            // empty (server bug or we missed first segment).
-            let mut found: Bool = false;
-            let mut i: Int = 0;
-            while i < (bufs.len() as Int) {
-                if bufs[i].0 == s.xid { found = true; break; }
-                i = i + 1;
-            }
-            if !found {
-                bufs.push((s.xid, BufferedTx { changes: List.new(), bytes_estimate: 0 }));
+        {
+            let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+            if s.first_segment || !bufs.contains_key(s.xid) {
+                let _ = bufs.insert(s.xid, BufferedTx.empty());
             }
         }
-        drop(bufs);
-
         // Mark this xid as the active one.
         let mut cur = self.current_xid.lock().unwrap_or_else(|p| p.into_inner());
         *cur = Maybe.Some(s.xid);
@@ -346,43 +321,25 @@ implement AsyncPgoutputBufferedConsumer {
         *cur = Maybe.None;
     }
 
-    fn handle_stream_commit(&self, c: &StreamCommitMessage) -> BufferedChange {
-        // Clear dropped marker if present.
-        self.clear_dropped(c.xid);
-
-        let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
-        let mut idx: Int = -1;
-        let mut i: Int = 0;
-        while i < (bufs.len() as Int) {
-            if bufs[i].0 == c.xid { idx = i; break; }
-            i = i + 1;
-        }
-        if idx < 0 {
-            // No buffer — surface as empty tx (server may have
-            // abort'd then re-streamed; defensive shape).
-            return BcStreamedTx {
-                xid: c.xid,
-                commit: c.clone(),
-                changes: List.new(),
-            };
-        }
-        let popped = bufs[idx].1.changes.clone();
-        // Remove the entry (preserves bytes_estimate alongside).
-        let _ = remove_xid(&mut bufs, c.xid);
-        drop(bufs);
-        BcStreamedTx {
-            xid: c.xid,
-            commit: c.clone(),
-            changes: popped,
-        }
+    fn handle_stream_commit(&self, commit: StreamCommitMessage) -> BufferedChange {
+        let xid = commit.xid;
+        self.clear_dropped(xid);
+        let changes = {
+            let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+            match bufs.remove(xid) {
+                Maybe.Some(tx) => tx.changes,
+                Maybe.None => List.new(),
+            }
+        };
+        BcStreamedTx { xid, commit, changes }
     }
 
     fn handle_stream_abort(&self, a: &StreamAbortMessage) {
-        // Clear dropped marker if present.
         self.clear_dropped(a.xid);
-        let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = remove_xid(&mut bufs, a.xid);
-        drop(bufs);
+        {
+            let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = (*bufs).remove(a.xid);
+        }
         // Clear current_xid if it matched.
         let mut cur = self.current_xid.lock().unwrap_or_else(|p| p.into_inner());
         match *cur {
@@ -409,40 +366,13 @@ implement AsyncPgoutputBufferedConsumer {
             return AppendDropped;
         }
 
-        let change_bytes = estimate_change_bytes(&change);
-        let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
-        let mut i: Int = 0;
-        while i < (bufs.len() as Int) {
-            if bufs[i].0 == xid {
-                let new_rows = (bufs[i].1.changes.len() as Int) + 1;
-                let new_bytes = bufs[i].1.bytes_estimate + change_bytes;
-                let row_overflow = new_rows > self.row_cap;
-                let byte_overflow =
-                    self.byte_cap > 0 && new_bytes > self.byte_cap;
-
-                if row_overflow || byte_overflow {
-                    // Take historical buffer + ask the sink.
-                    let drained = take_buffer(&mut bufs[i].1);
-                    let bytes_so_far = drained.bytes_seen;
-                    drop(bufs);
-                    let outcome = self.spill_sink.on_overflow(
-                        xid, drained.changes, bytes_so_far,
-                    );
-                    return self.handle_spill_outcome(xid, change, outcome);
-                }
-
-                bufs[i].1.changes.push(change);
-                bufs[i].1.bytes_estimate = new_bytes;
-                return AppendOk;
+        match buffer_change(self.buffers.get(), xid, change, self.row_cap, self.byte_cap) {
+            Maybe.None => AppendOk,
+            Maybe.Some((drained, pending)) => {
+                let outcome = self.spill_sink.on_overflow(xid, drained.changes, drained.bytes_estimate);
+                self.handle_spill_outcome(xid, pending, outcome)
             }
-            i = i + 1;
         }
-        // No buffer — defensive create.
-        let mut new_buf = BufferedTx { changes: List.new(), bytes_estimate: 0 };
-        new_buf.changes.push(change);
-        new_buf.bytes_estimate = change_bytes;
-        bufs.push((xid, new_buf));
-        AppendOk
     }
 
     fn handle_spill_outcome(
@@ -457,29 +387,16 @@ implement AsyncPgoutputBufferedConsumer {
                 // in-memory buffer holding ONLY the new change.
                 let new_bytes = estimate_change_bytes(&new_change);
                 let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
-                let mut i: Int = 0;
-                while i < (bufs.len() as Int) {
-                    if bufs[i].0 == xid {
-                        bufs[i].1.changes = List.new();
-                        bufs[i].1.changes.push(new_change);
-                        bufs[i].1.bytes_estimate = new_bytes;
-                        return AppendSpilled;
-                    }
-                    i = i + 1;
-                }
-                let mut nb = BufferedTx {
-                    changes: List.new(),
-                    bytes_estimate: new_bytes,
-                };
-                nb.changes.push(new_change);
-                bufs.push((xid, nb));
+                let tx = bufs.entry(xid).or_insert(BufferedTx.empty());
+                tx.changes.push(new_change);
+                tx.bytes_estimate += new_bytes;
                 AppendSpilled
             }
             SoDrop => {
                 // Mark xid dropped + remove buffer entry.
                 self.mark_dropped(xid);
                 let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = remove_xid(&mut bufs, xid);
+                let _ = bufs.remove(xid);
                 AppendDropped
             }
             SoFail => {
@@ -489,36 +406,18 @@ implement AsyncPgoutputBufferedConsumer {
     }
 
     fn is_dropped(&self, xid: Int) -> Bool {
-        let g = self.dropped_xids.lock().unwrap_or_else(|p| p.into_inner());
-        let mut i: Int = 0;
-        while i < (g.len() as Int) {
-            if g[i] == xid { return true; }
-            i = i + 1;
-        }
-        false
+        let dropped = self.dropped_xids.lock().unwrap_or_else(|p| p.into_inner());
+        dropped.contains(xid)
     }
 
     fn mark_dropped(&self, xid: Int) {
-        let mut g = self.dropped_xids.lock().unwrap_or_else(|p| p.into_inner());
-        g.push(xid);
+        let mut dropped = self.dropped_xids.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = dropped.insert(xid);
     }
 
     fn clear_dropped(&self, xid: Int) {
-        let mut g = self.dropped_xids.lock().unwrap_or_else(|p| p.into_inner());
-        let mut i: Int = 0;
-        while i < (g.len() as Int) {
-            if g[i] == xid {
-                let mut new_g: List<Int> = List.with_capacity((g.len() as Int) - 1);
-                let mut k: Int = 0;
-                while k < (g.len() as Int) {
-                    if k != i { new_g.push(g[k]); }
-                    k = k + 1;
-                }
-                *g = new_g;
-                return;
-            }
-            i = i + 1;
-        }
+        let mut dropped = self.dropped_xids.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = dropped.remove(xid);
     }
 
     fn read_current_xid(&self) -> Maybe<Int> {
@@ -564,12 +463,12 @@ public fn buffered_with_caps_and_sink(
     let bcap = if byte_cap < 0 { 0 } else { byte_cap };
     AsyncPgoutputBufferedConsumer {
         inner: inner,
-        buffers: Shared.new(Mutex.new(List.new())),
+        buffers: Shared.new(Mutex.new(Map.new())),
         current_xid: Shared.new(Mutex.new(Maybe.None)),
         row_cap: rcap,
         byte_cap: bcap,
         spill_sink: spill_sink,
-        dropped_xids: Shared.new(Mutex.new(List.new())),
+        dropped_xids: Shared.new(Mutex.new(Set.new())),
     }
 }
 
@@ -583,51 +482,24 @@ type AppendOutcome is
     | AppendOverflow
     | AppendSpilled;
 
-/// Drain a BufferedTx — returns the changes list + recorded
-/// bytes_estimate, leaves the BufferedTx empty in place. Used by
-/// the spill path to hand historical changes to the sink without
-/// cloning.
-type DrainedTx is {
-    changes: List<PgoutputChange>,
-    bytes_seen: Int,
-};
-
-fn take_buffer(tx: &mut BufferedTx) -> DrainedTx {
-    let bytes = tx.bytes_estimate;
-    let mut out: List<PgoutputChange> = List.new();
-    let n = tx.changes.len() as Int;
-    let mut i: Int = 0;
-    while i < n {
-        out.push(tx.changes[i].clone());
-        i = i + 1;
+/// Append under the buffer lock or transfer the accumulated batch to the caller.
+fn buffer_change(
+    buffers: &Mutex<Map<Int, BufferedTx>>,
+    xid: Int,
+    change: PgoutputChange,
+    row_cap: Int,
+    byte_cap: Int,
+) -> Maybe<(BufferedTx, PgoutputChange)> {
+    let change_bytes = estimate_change_bytes(&change);
+    let mut bufs = buffers.lock().unwrap_or_else(|p| p.into_inner());
+    let tx = (*bufs).entry(xid).or_insert(BufferedTx.empty());
+    let next_bytes = tx.bytes_estimate + change_bytes;
+    if tx.changes.len() < row_cap && (byte_cap == 0 || next_bytes <= byte_cap) {
+        tx.changes.push(change);
+        tx.bytes_estimate = next_bytes;
+        return Maybe.None;
     }
-    tx.changes = List.new();
-    tx.bytes_estimate = 0;
-    DrainedTx { changes: out, bytes_seen: bytes }
-}
-
-fn remove_xid(bufs: &mut List<(Int, BufferedTx)>, xid: Int) -> Bool {
-    let mut idx: Int = -1;
-    let mut i: Int = 0;
-    while i < (bufs.len() as Int) {
-        if bufs[i].0 == xid { idx = i; break; }
-        i = i + 1;
-    }
-    if idx < 0 { return false; }
-    let mut new_bufs: List<(Int, BufferedTx)> =
-        List.with_capacity((bufs.len() as Int) - 1);
-    let mut k: Int = 0;
-    while k < (bufs.len() as Int) {
-        if k != idx {
-            new_bufs.push((bufs[k].0, BufferedTx {
-                changes: bufs[k].1.changes.clone(),
-                bytes_estimate: bufs[k].1.bytes_estimate,
-            }));
-        }
-        k = k + 1;
-    }
-    *bufs = new_bufs;
-    true
+    Maybe.Some((replace(tx, BufferedTx.empty()), change))
 }
 
 // =============================================================================
@@ -642,7 +514,7 @@ fn remove_xid(bufs: &mut List<(Int, BufferedTx)>, xid: Int) -> Bool {
 fn estimate_change_bytes(change: &PgoutputChange) -> Int {
     match change {
         CdcInsert { relation, new_tuple } => {
-            estimate_relation_bytes(relation) + estimate_tuple_bytes(new_tuple)
+            estimate_relation_bytes(relation.get()) + estimate_tuple_bytes(new_tuple)
         }
         CdcUpdate { relation, old_tuple, new_tuple } => {
             let old_bytes = match old_tuple {
@@ -651,14 +523,14 @@ fn estimate_change_bytes(change: &PgoutputChange) -> Int {
                 },
                 Maybe.None => 0,
             };
-            estimate_relation_bytes(relation)
+            estimate_relation_bytes(relation.get())
                 + old_bytes
                 + estimate_tuple_bytes(new_tuple)
         }
         CdcDelete { relation, old_tuple, .. } => {
-            estimate_relation_bytes(relation) + estimate_tuple_bytes(old_tuple)
+            estimate_relation_bytes(relation.get()) + estimate_tuple_bytes(old_tuple)
         }
-        CdcRelationOnly(rel) => estimate_relation_bytes(rel),
+        CdcRelationOnly(rel) => estimate_relation_bytes(rel.get()),
         // Begin/Commit/StreamStart/StreamStop/StreamCommit/
         // StreamAbort all have small fixed payloads.
         _ => 32,

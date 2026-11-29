@@ -1,0 +1,35 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: postgres, replication, ownership
+// @expected-exit: 0
+
+mount core.database.postgres.pgoutput.{PgoRelationCache, RelationMessage, RelationColumn};
+
+fn descriptor(oid: Int, label: Text) -> RelationMessage {
+    RelationMessage {
+        relid: oid, namespace: "public", name: label, replica_identity: 100,
+        columns: [RelationColumn { flags: 1, name: "id", type_oid: 23, type_modifier: -1 }],
+    }
+}
+
+fn main() {
+    let mut cache = PgoRelationCache.new();
+    let first = cache.record(descriptor(42, "old_schema"));
+    let observed = cache.lookup(42).expect("expected relation 42");
+    assert(first.ptr_eq(&observed));
+    let second = cache.record(descriptor(42, "new_schema"));
+    assert(!first.ptr_eq(&second));
+    let _ = cache.record(descriptor(43, "other_table"));
+    assert(cache.len() == 2);
+    assert(cache.lookup(99).is_none());
+    assert(observed.get().name == "old_schema");
+    assert(first.get().columns[0].type_oid == 23);
+    assert(second.get().name == "new_schema");
+    assert(cache.lookup(42).expect("expected replacement").get().name == "new_schema");
+    let detached = {
+        let mut transient = PgoRelationCache.new();
+        transient.record(descriptor(81, "detached"))
+    };
+    assert(detached.get().name == "detached");
+}

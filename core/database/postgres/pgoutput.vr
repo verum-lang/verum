@@ -54,7 +54,8 @@
 module core.database.postgres.pgoutput;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
-mount collections.List;
+mount collections.{List, Map};
+mount core.base.memory.Shared;
 mount core.database.common.error.{
     DbError, AdapterId, AdPostgres, AdapterSpecific,
 };
@@ -80,71 +81,71 @@ public type PgoMessage is
     | PgoStreamStop
     | PgoStreamCommit(StreamCommitMessage)
     | PgoStreamAbort(StreamAbortMessage)
-    | PgoUnknown { tag: Byte, payload: List<Byte> };
+    | PgoUnknown { public tag: Byte, public payload: List<Byte> };
 
 public type BeginMessage is {
     /// LSN of the next-to-be-committed transaction; meaningful for
     /// the consumer's flush/apply position bookkeeping.
-    final_lsn: Lsn,
+    public final_lsn: Lsn,
     /// Microseconds since 2000-01-01 UTC, server timezone-aware
-    /// commit timestamp. Subtract PG_EPOCH_OFFSET_US to convert
+    /// commit timestamp. Add PG_EPOCH_OFFSET_US to convert
     /// to UNIX microseconds.
-    commit_timestamp_us: Int,
+    public commit_timestamp_us: Int,
     /// Source transaction ID.
-    xid: Int,
+    public xid: Int,
 };
 
 public type CommitMessage is {
     /// Reserved bit field — always 0 in proto v1, defined for
     /// future flag bits. Kept verbatim so downstream code can
     /// gate on new flags without re-decoding.
-    flags: Int,
+    public flags: Int,
     /// LSN of the COMMIT record itself.
-    commit_lsn: Lsn,
+    public commit_lsn: Lsn,
     /// LSN immediately after the transaction's last WAL record;
     /// the consumer's flush_lsn moves to this on apply.
-    end_lsn: Lsn,
-    commit_timestamp_us: Int,
+    public end_lsn: Lsn,
+    public commit_timestamp_us: Int,
 };
 
 public type RelationMessage is {
-    relid: Int,
-    namespace: Text,
-    name: Text,
+    public relid: Int,
+    public namespace: Text,
+    public name: Text,
     /// Replica identity setting: 'd' default (PK), 'n' nothing,
     /// 'f' full, 'i' index. Stored as the raw byte value.
-    replica_identity: Byte,
-    columns: List<RelationColumn>,
+    public replica_identity: Byte,
+    public columns: List<RelationColumn>,
 };
 
 public type RelationColumn is {
     /// Bit 1 (0x01) = column is part of the key.
-    flags: Int,
-    name: Text,
-    type_oid: Int,
-    type_modifier: Int,
+    public flags: Int,
+    public name: Text,
+    public type_oid: Int,
+    public type_modifier: Int,
 };
 
 public type InsertMessage is {
-    relid: Int,
-    new_tuple: TupleData,
+    public relid: Int,
+    public new_tuple: TupleData,
 };
 
 public type UpdateMessage is {
-    relid: Int,
+    public relid: Int,
     /// Set when the relation has REPLICA IDENTITY DEFAULT and the
     /// updated row touched a key column ('K'), or REPLICA IDENTITY
     /// FULL ('O'). Maybe.None when the relation's replica identity was
     /// sufficient (the new tuple alone identifies the row).
-    old_tuple: Maybe<OldTupleVariant>,
-    new_tuple: TupleData,
+    public old_tuple: Maybe<OldTupleVariant>,
+    public new_tuple: TupleData,
 };
 
 public type DeleteMessage is {
-    relid: Int,
+    public relid: Int,
     /// 'K' (key columns only) or 'O' (full old tuple).
-    old_tuple_kind: OldTupleKind,
-    old_tuple: TupleData,
+    public old_tuple_kind: OldTupleKind,
+    public old_tuple: TupleData,
 };
 
 public type OldTupleVariant is OtvKey(TupleData) | OtvOld(TupleData);
@@ -156,43 +157,43 @@ public type OldTupleKind    is OtkKey | OtkOld;
 
 public type StreamStartMessage is {
     /// Top-level transaction id of the streamed tx.
-    xid: Int,
+    public xid: Int,
     /// 1 = first segment of this tx, 0 = continuation segment.
     /// Consumers use this to either start a new buffer for the
     /// xid (first_segment == 1) or append to an existing one.
-    first_segment: Bool,
+    public first_segment: Bool,
 };
 
 public type StreamCommitMessage is {
     /// Top-level transaction id.
-    xid: Int,
+    public xid: Int,
     /// Reserved bit field — always 0 in proto v2; defined for
     /// future flag bits. Kept verbatim so downstream code can
     /// gate on new flags without re-decoding.
-    flags: Int,
+    public flags: Int,
     /// LSN of the COMMIT record itself.
-    commit_lsn: Lsn,
+    public commit_lsn: Lsn,
     /// LSN immediately after the transaction's last WAL record.
-    end_lsn: Lsn,
+    public end_lsn: Lsn,
     /// Microseconds since 2000-01-01 UTC.
-    commit_timestamp_us: Int,
+    public commit_timestamp_us: Int,
 };
 
 public type StreamAbortMessage is {
     /// Top-level transaction id.
-    xid: Int,
+    public xid: Int,
     /// Subtransaction xid that aborted (== xid for top-level
     /// abort; nested savepoint xid for partial abort).
-    subtxn_xid: Int,
+    public subtxn_xid: Int,
     /// proto_version 4+ adds abort_lsn + abort_timestamp.
     /// V0 always emits Maybe.None for these — caller connecting at v4
     /// should re-parse via decode_stream_abort_v4 (TODO).
-    abort_lsn: Maybe<Lsn>,
-    abort_timestamp_us: Maybe<Int>,
+    public abort_lsn: Maybe<Lsn>,
+    public abort_timestamp_us: Maybe<Int>,
 };
 
 public type TupleData is {
-    columns: List<TupleColumn>,
+    public columns: List<TupleColumn>,
 };
 
 public type TupleColumn is
@@ -539,36 +540,24 @@ fn decode_err(what: &Text) -> DbError {
 // keyed cache that does this lookup.
 
 public type PgoRelationCache is {
-    entries: List<(Int, RelationMessage)>,
+    entries: Map<Int, Shared<RelationMessage>>,
 };
 
 implement PgoRelationCache {
     public fn new() -> PgoRelationCache {
-        PgoRelationCache { entries: List.new() }
+        PgoRelationCache { entries: Map.new() }
     }
 
-    public fn record(&mut self, msg: RelationMessage) {
-        let mut i: Int = 0;
-        while i < self.entries.len() as Int {
-            let (rid, _) = &self.entries[i];
-            if *rid == msg.relid {
-                self.entries[i] = (msg.relid, msg);
-                return;
-            }
-            i = i + 1;
-        }
-        self.entries.push((msg.relid, msg));
+    public fn record(&mut self, msg: RelationMessage) -> Shared<RelationMessage> {
+        let relid = msg.relid;
+        let descriptor = Shared.new(msg);
+        let _ = self.entries.insert(relid, descriptor.clone());
+        descriptor
     }
 
-    public fn lookup(&self, relid: Int) -> Maybe<&RelationMessage> {
-        let mut i: Int = 0;
-        while i < self.entries.len() as Int {
-            let (rid, m) = &self.entries[i];
-            if *rid == relid { return Maybe.Some(m); }
-            i = i + 1;
-        }
-        Maybe.None
+    public fn lookup(&self, relid: Int) -> Maybe<Shared<RelationMessage>> {
+        self.entries.get(relid)
     }
 
-    public fn len(&self) -> Int { self.entries.len() as Int }
+    public fn len(&self) -> Int { self.entries.len() }
 }
