@@ -49,7 +49,9 @@
 module core.net.quic.transport.batch_io;
 
 mount core.collections.list.{List};
+mount core.net.resolve.ToSocketAddrs;
 mount core.net.addr.{SocketAddr};
+mount core.net.quic.transport.abstraction.{receive_datagram, send_datagram};
 mount core.net.quic.transport.abstraction.{
     UdpTransport, InboundDatagram, EcnCodepoint, TransportError,
 };
@@ -157,8 +159,8 @@ implement RealBatchUdp {
     /// availability. Unsupported features don't fail — the caller
     /// can still use the socket in per-datagram mode.
     public async fn bind(addr: &SocketAddr) -> Result<RealBatchUdp, TransportError> {
-        let socket = core.net.udp.UdpSocket.bind(addr)
-            .await.map_err(|_| TransportError.IoFailed(Text.from("udp bind")))?;
+        let socket = core.net.udp.UdpSocket.bind(*addr)
+            .map_err(|_| TransportError.IoFailed(Text.from("udp bind")))?;
         let local = socket.local_addr()
             .map_err(|_| TransportError.IoFailed(Text.from("local_addr")))?;
         let caps = probe_kernel_capabilities(&socket).await;
@@ -175,35 +177,21 @@ implement RealBatchUdp {
 
 implement UdpTransport for RealBatchUdp {
     async fn recv(&self) -> Result<InboundDatagram, TransportError> {
-        let mut buf: List<Byte> = [];
-        let mut i: Int = 0;
-        while i < 2048 { buf.push(0_u8); i = i + 1; }
-        match self.socket.recv_from(buf.as_mut_slice()).await {
-            Result.Ok((n, peer)) => {
-                let mut data: List<Byte> = [];
-                let mut j: Int = 0;
-                while j < n { data.push(buf[j]); j = j + 1; }
-                Result.Ok(InboundDatagram {
-                    data: data, peer_addr: peer, ecn: EcnCodepoint.NotEct,
-                })
-            },
-            Result.Err(_) => Result.Err(TransportError.IoFailed(Text.from("recv_from"))),
-        }
+        receive_datagram(&self.socket, self.max_datagram_size()).await
     }
 
     async fn send(&self, data: &[Byte], to: &SocketAddr, ecn: EcnCodepoint)
         -> Result<(), TransportError>
     {
         let _ = ecn;
-        self.socket.send_to(data, to).await
-            .map(|_| ())
-            .map_err(|_| TransportError.IoFailed(Text.from("send_to")))
+        if data.len() > self.max_datagram_size() { return Result.Err(TransportError.TooLarge(data.len())); }
+        send_datagram(&self.socket, data, to).await
     }
 
-    fn local_addr(&self) -> SocketAddr { self.local_addr.clone() }
+    fn local_addr(&self) -> SocketAddr { self.local_addr }
     fn max_datagram_size(&self) -> Int { 1472 }
-    async fn close(&self) -> Result<(), TransportError> {
-        let _ = self.socket.close();
+    async fn close(self) -> Result<(), TransportError> {
+        drop(self);
         Result.Ok(())
     }
 }
@@ -222,7 +210,7 @@ implement BatchTransport for RealBatchUdp {
         let mut i: Int = 0;
         while i < batch.len() {
             let dg = &batch[i];
-            match self.socket.send_to(dg.bytes.as_slice(), &dg.peer).await {
+            match self.send(dg.bytes.as_slice(), &dg.peer, dg.ecn).await {
                 Result.Ok(_) => sent = sent + 1,
                 Result.Err(_) => return if sent > 0 { Result.Ok(sent) } else {
                     Result.Err(TransportError.IoFailed(Text.from("send_to")))

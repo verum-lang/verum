@@ -1,0 +1,18 @@
+net/quic/transport/abstraction.vr UdpTransport UdpTransport#recv UdpTransport#send UdpTransport#max_datagram_size UdpTransport#local_addr UdpTransport#close InboundDatagram InboundDatagram.bytes InboundDatagram.peer_address TransportError EcnCodepoint EcnCodepoint.to_u8 RealUdpTransport RealUdpTransport.bind UdpTransport@RealUdpTransport.max_datagram_size UdpTransport@RealUdpTransport.local_addr UdpTransport@RealUdpTransport.recv UdpTransport@RealUdpTransport.send UdpTransport@RealUdpTransport.close send_datagram receive_datagram
+net/udp.vr UdpSocket UdpSocket.bind UdpSocket.bind_addr UdpSocket.local_addr UdpSocket.recv_from_async UdpSocket.send_to_async UdpSocket.set_nonblocking UdpSocket.set_ip_tos UdpSocket.set_ipv6_tclass serialize_socket_addr deserialize_socket_addr Drop@UdpSocket.drop
+net/resolve.vr ToSocketAddrs ToSocketAddrs#to_socket_addrs ToSocketAddrs@SocketAddr.to_socket_addrs
+net/addr.vr SocketAddr.is_ipv4 SocketAddr.is_ipv6 SocketAddrV4.ip SocketAddrV6.ip SocketAddrV6.flowinfo SocketAddrV6.scope_id Ipv4Addr.octets Ipv6Addr.octets Ipv6Addr.segments
+sys/darwin/libsystem.vr safe_socket socket safe_bind bind safe_set_reuseaddr safe_getsockname getsockname safe_setsockopt_int safe_set_nonblocking fcntl safe_fcntl F_GETFL F_SETFL O_NONBLOCK SOCK_DGRAM SO_REUSEADDR safe_recvfrom recvfrom recvfrom_ffi safe_recvfrom_bytes safe_sendto safe_sendto_bytes sendto safe_set_ip_tos IPPROTO_IP IP_TOS safe_set_ipv6_tclass IPPROTO_IPV6 IPV6_TCLASS
+collections/list.vr List<T>.as_mut_slice List<T>.is_empty List<T>.get List<T>.from_slice
+intrinsics/memory.vr slice_as_mut_ptr slice_as_ptr
+base/primitives.vr Clone@Byte.clone
+base/ops.vr Try FromResidual ControlFlow Never
+base/result.vr Result<T,E>.is_ok Result<T,E>.unwrap Try@Result<T,E>.branch FromResidual@Result<T,E>.from_residual ResultResidual
+base/protocols.vr From From#from From@T.from
+intrinsics/runtime/os.vr __io_wait_writable_raw __io_wait_readable_raw
+async/poll.vr Poll
+async/waker.vr Waker Context RawWaker RawWakerVTable noop_waker noop_vtable noop_clone noop_wake noop_wake_by_ref noop_drop Context.from_waker RawWaker.new RawWakerVTable.new Drop@Waker.drop Context.waker Waker.wake_by_ref
+async/future.vr Future Future#poll ReadyFuture PendingFuture ready pending Future@ReadyFuture<T>.poll Future@PendingFuture<T>.poll
+net/readiness.vr AsyncIoReady AsyncIoReady.new AsyncIoReady.readable AsyncIoReady.writable Future@AsyncIoReady.poll
+sys/io_engine.vr IOInterest
+collections/list.vr List<T>.reserve List<T>.capacity List<T>.is_empty

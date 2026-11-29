@@ -1,0 +1,26 @@
+mount core.net.addr.{Ipv4Addr, SocketAddr};
+
+// The Rust peer holds the control port for the duration of both VBC runs.
+async fn udp_peer(port: Int) -> Int {
+    let any = SocketAddr.new_v4(Ipv4Addr.localhost(), 0);
+    let remote = SocketAddr.new_v4(Ipv4Addr.localhost(), port);
+    let endpoint = RealUdpTransport.bind(&any).await.unwrap();
+    let control = RealUdpTransport.bind(&any).await.unwrap();
+    let bound = endpoint.local_addr();
+    let request: [Byte; 3] = [0_u8, 255_u8, 128_u8];
+    endpoint.send(&request[..], &remote, EcnCodepoint.NotEct).await.unwrap();
+    let received = endpoint.recv().await.unwrap();
+    if received.peer_address().port() != port || received.bytes().len() != 3
+        || received.bytes()[0] != 128 || received.bytes()[1] != 255 || received.bytes()[2] != 0 { return 0; }
+    match endpoint.recv().await {
+        Result.Err(TransportError.TooLarge(n)) => { if n <= endpoint.max_datagram_size() { return 0; } },
+        _ => return 0,
+    }
+    endpoint.close().await.unwrap();
+    let closed: [Byte; 1] = [42_u8];
+    control.send(&closed[..], &remote, EcnCodepoint.NotEct).await.unwrap();
+    let done = control.recv().await.unwrap();
+    if done.peer_address().port() != bound.port() || done.bytes().len() != 1 || done.bytes()[0] != 73 { return 0; }
+    control.close().await.unwrap();
+    1
+}

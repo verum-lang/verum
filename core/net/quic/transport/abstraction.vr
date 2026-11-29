@@ -40,7 +40,9 @@ module core.net.quic.transport.abstraction;
 
 mount core.collections.list.{List};
 mount core.sync.mutex.{Mutex};
-mount core.net.addr.{SocketAddr};
+mount core.net.resolve.ToSocketAddrs;
+mount core.net.addr.{Ipv4Addr, Ipv6Addr, SocketAddr};
+mount core.net.udp.UdpSocket;
 
 // =============================================================================
 // Error type + datagram
@@ -97,8 +99,12 @@ public type InboundDatagram is {
 };
 
 implement InboundDatagram {
-    pub(in core.net.quic) fn bytes(&self) -> &[Byte] { self.data.as_slice() }
-    pub(in core.net.quic) fn peer_address(&self) -> SocketAddr { self.peer_addr }
+    public fn new(data: List<Byte>, peer: SocketAddr, ecn: EcnCodepoint) -> InboundDatagram {
+        InboundDatagram { data: data, peer_addr: peer, ecn: ecn }
+    }
+    public fn bytes(&self) -> &[Byte] { self.data.as_slice() }
+    public fn peer_address(&self) -> SocketAddr { self.peer_addr }
+    public fn ecn(&self) -> EcnCodepoint { self.ecn }
 }
 
 public type EcnCodepoint is NotEct | Ect1 | Ect0 | Ce;
@@ -135,7 +141,8 @@ public type UdpTransport is protocol {
         -> Result<(), TransportError>;
     fn local_addr(&self) -> SocketAddr;
     fn max_datagram_size(&self) -> Int;
-    async fn close(&self) -> Result<(), TransportError>;
+    /// Closing consumes the endpoint and releases its owned socket.
+    async fn close(self) -> Result<(), TransportError>;
 };
 
 // =============================================================================
@@ -156,20 +163,11 @@ public type RealUdpTransport is {
 
 implement RealUdpTransport {
     pub async fn bind(addr: &SocketAddr) -> Result<RealUdpTransport, TransportError> {
-        let socket = core.net.udp.UdpSocket.bind(addr)
-            .await
-            .map_err(|e| TransportError.IoFailed(Text.from(f"udp bind failed")))?;
+        let socket = UdpSocket.bind(*addr)
+            .map_err(|_| TransportError.IoFailed("udp bind"))?;
         let local = socket.local_addr()
-            .map_err(|_| TransportError.IoFailed(Text.from("local_addr")))?;
+            .map_err(|_| TransportError.IoFailed("local_addr"))?;
         let is_v6 = local.is_ipv6();
-        // Ask the kernel to surface inbound ECN via recvmsg cmsg.
-        // Errors here are non-fatal — the socket still works, just
-        // without inbound ECN visibility (matching existing behaviour).
-        if is_v6 {
-            let _ = socket.set_ipv6_recvtclass(true);
-        } else {
-            let _ = socket.set_ip_recvtos(true);
-        }
         Result.Ok(RealUdpTransport {
             socket:     socket,
             local_addr: local,
@@ -180,35 +178,20 @@ implement RealUdpTransport {
 
     /// Open a new client socket on an ephemeral local port.
     pub async fn connect_ephemeral() -> Result<RealUdpTransport, TransportError> {
-        let addr = SocketAddr.from_text(Text.from("[::]:0"))
-            .unwrap_or_else(|_| SocketAddr.from_text(Text.from("0.0.0.0:0")).unwrap());
-        RealUdpTransport.bind(&addr).await
+        let v6 = SocketAddr.new_v6(Ipv6Addr.unspecified(), 0);
+        match RealUdpTransport.bind(&v6).await {
+            Result.Ok(endpoint) => Result.Ok(endpoint),
+            Result.Err(_) => {
+                let v4 = SocketAddr.new_v4(Ipv4Addr.unspecified(), 0);
+                RealUdpTransport.bind(&v4).await
+            },
+        }
     }
 }
 
 implement UdpTransport for RealUdpTransport {
     async fn recv(&self) -> Result<InboundDatagram, TransportError> {
-        let mut buf: List<Byte> = List<Byte>.with_capacity(2048);
-        // Pre-grow to MAX possible datagram size so recv can fill in
-        // place without a re-allocation.
-        let mut i: Int = 0;
-        while i < 2048 { buf.push(0_u8); i = i + 1; }
-        match self.socket.recv_from(buf.as_mut_slice()).await {
-            Result.Ok((n, peer)) => {
-                // Trim to actual n bytes.
-                let mut data: List<Byte> = [];
-                let mut j: Int = 0;
-                while j < n { data.push(buf[j]); j = j + 1; }
-                // ECN lookup requires IP_TOS cmsg; default NotEct
-                // when Gap 6 extension isn't wired.
-                Result.Ok(InboundDatagram {
-                    data: data,
-                    peer_addr: peer,
-                    ecn: EcnCodepoint.NotEct,
-                })
-            },
-            Result.Err(_) => Result.Err(TransportError.IoFailed(Text.from("recv_from"))),
-        }
+        receive_datagram(&self.socket, self.max_size).await
     }
 
     async fn send(&self, data: &[Byte], to: &SocketAddr, ecn: EcnCodepoint) -> Result<(), TransportError> {
@@ -228,19 +211,39 @@ implement UdpTransport for RealUdpTransport {
         } else {
             self.socket.set_ip_tos(tos_byte)
         };
-        self.socket.send_to(data, to).await
-            .map(|_| ())
-            .map_err(|_| TransportError.IoFailed(Text.from("send_to")))
+        send_datagram(&self.socket, data, to).await
     }
 
-    fn local_addr(&self) -> SocketAddr { self.local_addr.clone() }
+    fn local_addr(&self) -> SocketAddr { self.local_addr }
 
     fn max_datagram_size(&self) -> Int { self.max_size }
 
-    async fn close(&self) -> Result<(), TransportError> {
-        let _ = self.socket.close();
+    async fn close(self) -> Result<(), TransportError> {
+        drop(self);
         Result.Ok(())
     }
+}
+
+/// Keep one extra byte so a truncated datagram never appears to be complete.
+pub(in core.net.quic.transport) async fn receive_datagram(socket: &UdpSocket, limit: Int)
+    -> Result<InboundDatagram, TransportError>
+{
+    let mut data: List<Byte> = [];
+    data.resize(limit + 1, 0_u8);
+    let (n, peer) = socket.recv_from_async(data.as_mut_slice()).await
+        .map_err(|_| TransportError.IoFailed("recv_from"))?;
+    if n > limit { return Result.Err(TransportError.TooLarge(n)); }
+    data.truncate(n);
+    Result.Ok(InboundDatagram { data: data, peer_addr: peer, ecn: EcnCodepoint.NotEct })
+}
+
+pub(in core.net.quic.transport) async fn send_datagram(socket: &UdpSocket, data: &[Byte], to: &SocketAddr)
+    -> Result<(), TransportError>
+{
+    let sent = socket.send_to_async(data, *to).await
+        .map_err(|_| TransportError.IoFailed("send_to"))?;
+    if sent != data.len() { return Result.Err(TransportError.IoFailed("short UDP send")); }
+    Result.Ok(())
 }
 
 // =============================================================================
@@ -277,7 +280,6 @@ public type SimNetwork is {
     sent_count: UInt64,
     /// Datagrams dropped by the loss gate.
     dropped_count: UInt64,
-    closed:    Bool,
 };
 
 implement SimNetwork {
@@ -290,7 +292,6 @@ implement SimNetwork {
             rng_state: 0x9E3779B97F4A7C15_u64,   // non-zero default seed
             sent_count: 0_u64,
             dropped_count: 0_u64,
-            closed: false,
         }
     }
 
@@ -353,7 +354,6 @@ implement UdpTransport for SimUdpTransport {
     async fn recv(&self) -> Result<InboundDatagram, TransportError> {
         loop {
             let mut net = self.network.lock().unwrap_or_else(|p| p.into_inner());
-            if net.closed { return Result.Err(TransportError.Closed); }
             // Scan inflight for first datagram addressed to us.
             let mut idx: Int = 0;
             while idx < net.inflight.len() {
@@ -377,7 +377,6 @@ implement UdpTransport for SimUdpTransport {
 
     async fn send(&self, data: &[Byte], to: &SocketAddr, ecn: EcnCodepoint) -> Result<(), TransportError> {
         let mut net = self.network.lock().unwrap_or_else(|p| p.into_inner());
-        if net.closed { return Result.Err(TransportError.Closed); }
         net.sent_count = net.sent_count + 1_u64;
 
         // Loss gate: consult deterministic PRNG. Returning Result.Ok(()) on a
@@ -392,20 +391,28 @@ implement UdpTransport for SimUdpTransport {
         let mut owned: List<Byte> = [];
         let mut i: Int = 0;
         while i < data.len() { owned.push(data[i]); i = i + 1; }
-        net.inflight.push((self.addr.clone(), to.clone(), owned, ecn));
+        net.inflight.push((self.addr, *to, owned, ecn));
         Result.Ok(())
     }
 
-    fn local_addr(&self) -> SocketAddr { self.addr.clone() }
+    fn local_addr(&self) -> SocketAddr { self.addr }
     fn max_datagram_size(&self) -> Int { 1472 }
 
-    async fn close(&self) -> Result<(), TransportError> {
+    async fn close(self) -> Result<(), TransportError> {
         let mut net = self.network.lock().unwrap_or_else(|p| p.into_inner());
-        net.closed = true;
+        let mut i = net.inflight.len();
+        while i > 0 {
+            i = i - 1;
+            let for_this_endpoint = {
+                let (_, peer, _, _) = &net.inflight[i];
+                addr_eq(peer, &self.addr)
+            };
+            if for_this_endpoint { let _ = net.inflight.remove(i); }
+        }
         Result.Ok(())
     }
 }
 
 fn addr_eq(a: &SocketAddr, b: &SocketAddr) -> Bool {
-    a.to_text() == b.to_text()
+    a.eq(b)
 }
