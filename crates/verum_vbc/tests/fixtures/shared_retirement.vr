@@ -1,0 +1,51 @@
+type affine ReleaseLastWeak is {};
+static mut OBSERVER: Maybe<Weak<ReleaseLastWeak>> = Maybe.None;
+static mut ADDRESS: Int = 0;
+static mut STAMP: Int = 0;
+static mut RELEASES: Int = 0;
+
+fn allocation_is_live() -> Bool {
+    unsafe { @intrinsic("cbgr_validate_ref", ADDRESS, STAMP) == 1 }
+}
+
+fn remember<T>(owner: &Shared<T>) {
+    ADDRESS = owner.ptr as Int;
+    STAMP = (owner.generation as Int) | ((owner.epoch as Int) << 32);
+}
+
+implement Drop for ReleaseLastWeak {
+    fn drop(&mut self) {
+        {
+            let observer: Weak<ReleaseLastWeak> = OBSERVER.take().unwrap();
+            if observer.weak_count() != 1 || observer.upgrade().is_some() { panic("unexpected owners"); }
+        }
+        if !allocation_is_live() { panic("last weak freed an active destructor"); }
+        RELEASES += 1;
+    }
+}
+
+fn reentrant_weak_release() -> Int {
+    let before = RELEASES;
+    {
+        let owner = Shared.new(ReleaseLastWeak {});
+        remember(&owner);
+        OBSERVER = Maybe.Some(owner.downgrade());
+        if !allocation_is_live() || owner.weak_count() != 1 { return -1; }
+    }
+    if RELEASES == before + 1 && !allocation_is_live() { 1 } else { -2 }
+}
+
+fn extraction_with_observer() -> Int {
+    {
+        let mut owner = Maybe.Some(Shared.new(73));
+        let observer = owner.as_ref().unwrap().downgrade();
+        remember(owner.as_ref().unwrap());
+        if !allocation_is_live() || observer.weak_count() != 1 { return -1; }
+        match owner.take().unwrap().try_unwrap() {
+            Result.Ok(73) => {},
+            _ => return -2,
+        }
+        if !allocation_is_live() || observer.weak_count() != 1 || observer.upgrade().is_some() { return -3; }
+    }
+    if allocation_is_live() { -4 } else { 1 }
+}

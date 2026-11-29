@@ -176,6 +176,23 @@ fn probe_blocking_join(panics: Bool) -> Int {
     }
 }
 
+fn probe_released_shared_payload() -> Int {
+    let before = drop_count(0);
+    let observer: Weak<SetOutput> = {
+        let owner: Shared<SetOutput> = Shared.new(SetOutput { value: 37 });
+        if owner.weak_count() != 0 { return -1; }
+        let observer = owner.downgrade();
+        {
+            let second = observer.clone();
+            if second.weak_count() != 2 || owner.weak_count() != 2 { return -2; }
+        }
+        if observer.weak_count() != 1 { return -3; }
+        observer
+    };
+    if observer.upgrade().is_some() || observer.weak_count() != 1 { return -4; }
+    if drop_count(0) == before + 1 { 1 } else { -5 }
+}
+
 fn probe_shared_payload() -> Int {
     let before = drop_count(0);
     let mut owner = Maybe.Some(Shared.new(SetOutput { value: 79 }));

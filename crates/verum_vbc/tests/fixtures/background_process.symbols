@@ -5,7 +5,7 @@ text/text.vr Iterator@Chars.next utf8_decode_char_len Text.as_bytes Text.trim_en
 intrinsics/runtime/text.vr int_to_text text_as_bytes text_adopt_owned char_encode_utf8 text_byte_len text_copy text_capacity utf8_decode_char
 base/protocols.vr float_to_string Clone int_to_string PartialEq Eq Hash Hasher Hash#hash Hasher#finish Deref Drop Send Sync Formatter FormatSpec FormatError TextAlignment Sign Display Debug Formatter.new Formatter.write_str Formatter.write_padded FormatSpec.new DerefMut From Into From@T.from Into<U>@T.into From<T>@T.from Into@T.into
 base/iterator.vr range Range Iterator Iterator#next IntoIterator IntoIterator#into_iter Iterator@Range<Int>.next
-base/memory.vr replace Heap Heap<T>.new Heap<T>.as_ref alloc is_null Shared Shared<T>.new Clone@Shared<T>.clone Deref@Shared<T>.deref Drop@Shared<T>.drop SharedInner try_alloc drop
+base/memory.vr replace Heap Heap<T>.new Heap<T>.as_ref alloc is_null Shared Shared<T>.new Clone@Shared<T>.clone Deref@Shared<T>.deref Drop@Shared<T>.drop release_shared_allocation SharedInner try_alloc drop
 intrinsics/memory.vr list_storage_stride null_ptr ptr_offset ptr_is_null ptr_write list_storage_write slice_from_raw_parts list_storage_read list_storage_move list_storage_resize drop_in_place forget slice_from_raw_parts_mut ptr_read
 intrinsics/runtime/mem_raw.vr memset_addr memcpy_addr __load_byte __store_byte load_byte store_byte
 mem/allocator.vr AllocError AllocError.message cbgr_alloc cbgr_dealloc

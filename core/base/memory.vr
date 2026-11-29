@@ -621,15 +621,34 @@ public type Shared<T> is {
 /// Internal representation with reference counts.
 type SharedInner<T> is {
     strong_count: UInt32,  // Atomic strong reference count
-    weak_count: UInt32,    // Atomic weak reference count
+    weak_count: UInt32,    // Strong-group bit and explicit weak owner count
     value: T,
 };
 
-// A weak owner retains the allocation independently of the handle carrying
-// its address. The caller still owns a strong reference during this increment.
+// The low bit holds the allocation for all strong owners, including while the
+// last owner is destroying or extracting T. Each external Weak holds two units.
+// Only the thread removing the last units may release the backing allocation.
 fn retain_weak_owner<T>(address: &unsafe mut SharedInner<T>, generation: UInt32, epoch: UInt16) -> Weak<T> {
-    unsafe { atomic_fetch_add_u32(&(*address).weak_count as *mut UInt32, 1, ORDERING_RELAXED); }
+    unsafe {
+        loop {
+            let count = atomic_load_u32(&(*address).weak_count as *const UInt32, ORDERING_RELAXED);
+            if count >= 0xffff_fffe { panic("too many weak references"); }
+            let claim = atomic_cas_u32(&(*address).weak_count as *mut UInt32,
+                count, count + 2, ORDERING_RELAXED, ORDERING_RELAXED);
+            if claim.1 { break; }
+        }
+    }
     Weak { ptr: address, generation, epoch }
+}
+
+fn release_shared_allocation<T>(address: &unsafe mut SharedInner<T>, units: UInt32) {
+    unsafe {
+        let previous = atomic_fetch_sub_u32(&(*address).weak_count as *mut UInt32, units, ORDERING_RELEASE);
+        if previous == units {
+            atomic_fence(MemoryOrder.Acquire);
+            let _ = cbgr_dealloc(address as &unsafe Byte);
+        }
+    }
 }
 
 implement<T> Shared<T> {
@@ -637,7 +656,7 @@ implement<T> Shared<T> {
     public fn new(value: T) -> Shared<T> {
         let inner = SharedInner {
             strong_count: 1,
-            weak_count: 0,
+            weak_count: 1,
             value: value,
         };
 
@@ -667,7 +686,7 @@ implement<T> Shared<T> {
     public fn try_new(value: T) -> Result<Shared<T>, AllocError> {
         let inner = SharedInner {
             strong_count: 1,
-            weak_count: 0,
+            weak_count: 1,
             value: value,
         };
 
@@ -707,7 +726,7 @@ implement<T> Shared<T> {
     @inline(always)
     public fn weak_count(&self) -> Int {
         unsafe {
-            atomic_load_u32(&(*self.ptr).weak_count as *const UInt32, ORDERING_ACQUIRE) as Int
+            (atomic_load_u32(&(*self.ptr).weak_count as *const UInt32, ORDERING_ACQUIRE) >> 1) as Int
         }
     }
 
@@ -746,10 +765,7 @@ implement<T> Shared<T> {
 
     /// Move the value out when this is the last strong owner.
     public fn try_unwrap(mut self) -> Result<T, Shared<T>> {
-        // Keep the allocation live across the last strong transition. A weak
-        // observer may release its own reference on another thread.
         let address = self.ptr;
-        let _allocation = retain_weak_owner(address, self.generation, self.epoch);
         let claim = unsafe {
             atomic_cas_u32(
                 &(*address).strong_count as *mut UInt32, 1, 0,
@@ -760,7 +776,9 @@ implement<T> Shared<T> {
             // This handle has surrendered its strong count. SharedInner stores
             // T at the selected field address.
             self.ptr = 0 as &unsafe mut SharedInner<T>;
-            Result.Ok(unsafe { ptr_read(&(*address).value as *const T) })
+            let value: T = unsafe { ptr_read(&(*address).value as *const T) };
+            release_shared_allocation(address, 1);
+            Result.Ok(value)
         } else {
             Result.Err(self)
         }
@@ -818,26 +836,16 @@ implement<T> Clone for Shared<T> {
 
 implement<T> Drop for Shared<T> {
     fn drop(&mut self) {
-        if self.ptr as Int == 0 { return; }
+        let address = self.ptr;
+        if address as Int == 0 { return; }
         unsafe {
-            // Atomically decrement strong count
-            let old_count = atomic_fetch_sub_u32(&(*self.ptr).strong_count as *mut UInt32, 1, ORDERING_RELEASE);
-
-            if old_count == 1 {
-                // We were the last strong reference
-                // Need acquire fence to synchronize with other threads' releases
+            let previous = atomic_fetch_sub_u32(&(*address).strong_count as *mut UInt32, 1, ORDERING_RELEASE);
+            if previous == 1 {
                 atomic_fence(MemoryOrder.Acquire);
-
-                // Drop the value
-                drop_in_place(&mut (*self.ptr).value);
-
-                // If no weak references, free memory
-                if atomic_load_u32(&(*self.ptr).weak_count as *const UInt32, ORDERING_RELAXED) == 0 {
-                    match cbgr_dealloc(self.ptr as &unsafe Byte) {
-                        Result.Ok(()) => {}
-                        Result.Err(_) => {}
-                    }
+                {
+                    let value: T = ptr_read(&(*address).value as *const T);
                 }
+                release_shared_allocation(address, 1);
             }
         }
     }
@@ -983,7 +991,7 @@ implement<T> Weak<T> {
     /// Get the weak count.
     public fn weak_count(&self) -> Int {
         unsafe {
-            atomic_load_u32(&(*self.ptr).weak_count as *const UInt32, ORDERING_ACQUIRE) as Int
+            (atomic_load_u32(&(*self.ptr).weak_count as *const UInt32, ORDERING_ACQUIRE) >> 1) as Int
         }
     }
 }
@@ -1000,33 +1008,13 @@ implement<T> Weak<T> {
 
 implement<T> Clone for Weak<T> {
     fn clone(&self) -> Weak<T> {
-        unsafe {
-            atomic_fetch_add_u32(&(*self.ptr).weak_count as *mut UInt32, 1, ORDERING_RELAXED);
-        }
-        Weak {
-            ptr: self.ptr,
-            generation: self.generation,
-            epoch: self.epoch,
-        }
+        retain_weak_owner(self.ptr, self.generation, self.epoch)
     }
 }
 
 implement<T> Drop for Weak<T> {
     fn drop(&mut self) {
-        unsafe {
-            let old_weak = atomic_fetch_sub_u32(&(*self.ptr).weak_count as *mut UInt32, 1, ORDERING_RELEASE);
-
-            // If this was the last weak ref AND strong count is 0, free memory
-            if old_weak == 1 {
-                let strong = atomic_load_u32(&(*self.ptr).strong_count as *const UInt32, ORDERING_ACQUIRE);
-                if strong == 0 {
-                    match cbgr_dealloc(self.ptr as &unsafe Byte) {
-                        Result.Ok(()) => {}
-                        Result.Err(_) => {}
-                    }
-                }
-            }
-        }
+        release_shared_allocation(self.ptr, 2);
     }
 }
 

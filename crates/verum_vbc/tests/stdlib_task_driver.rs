@@ -202,6 +202,23 @@ fn local_futures_follow_their_wakers_and_can_submit_during_poll() {
 mod joined_task;
 
 #[test]
+fn last_weak_releases_the_allocation_after_its_value_retires() {
+    let module = joined_task::module_with_probe_in("base/memory.vr", include_str!("fixtures/shared_retirement.vr"));
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [module, wire] {
+        let entries = ["reentrant_weak_release", "extraction_with_observer"].map(|name| {
+            (name, module.find_function_by_name(&format!("core.base.memory.{name}")).unwrap())
+        });
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        for (name, entry) in entries {
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(1), "{name}");
+        }
+    }
+}
+
+#[test]
 fn idle_turn_fires_due_timers_and_leaves_future_deadlines_parked() {
     let module = joined_task::module_with_probe(r#"
         type TimerWhen is At(UInt64) | DuringPoll;
@@ -257,7 +274,7 @@ fn joined_task_retires_the_pending_future_before_publishing_its_result() {
     for module in [module, wire] {
         let drive = module.find_function_by_name("core.async.executor.drive_join").unwrap();
         let blocking = module.find_function_by_name("core.async.executor.probe_blocking_join").unwrap();
-        let queued = ["probe_scheduler_join", "probe_scheduler_cancellation", "probe_scheduler_owned_output", "probe_shared_payload", "probe_mutex_payload", "probe_join_set"].map(|name| {
+        let queued = ["probe_scheduler_join", "probe_scheduler_cancellation", "probe_scheduler_owned_output", "probe_shared_payload", "probe_released_shared_payload", "probe_mutex_payload", "probe_join_set"].map(|name| {
             module.find_function_by_name(&format!("core.async.executor.{name}")).unwrap()
         });
         let mut vm = Interpreter::try_new_validated(module.into()).unwrap();

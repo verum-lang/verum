@@ -335,15 +335,17 @@ impl RegisterAllocator {
         self.alloc_fresh()
     }
 
+    /// A comparison or representation-preserving cast may return the binding's
+    /// register directly. Its owner keeps the register until the scope exits.
+    pub(super) fn is_local_register(&self, reg: Reg) -> bool {
+        self.variables.values().any(|binding| binding.reg == reg)
+    }
+
     /// Releases a temporary register for reuse.
     pub fn free_temp(&mut self, reg: Reg) {
-        if self.recycle_temps {
-            // Only recycle if it's a temporary (not a named variable)
-            let is_named = self.variables.values().any(|info| info.reg == reg);
-            if !is_named {
-                self.value_uses.forget(reg);
-                self.free_list.push(reg);
-            }
+        if self.recycle_temps && !self.is_local_register(reg) {
+            self.value_uses.forget(reg);
+            self.free_list.push(reg);
         }
     }
 

@@ -654,6 +654,10 @@ impl super::VbcCodegen {
                             && matches!(ty, TypeRef::Instantiated { args, .. } if args.len() == 1)
                             && self.declared_runtime_carrier(*base)
                                 == Some(verum_common::well_known_types::WellKnownType::Heap))
+                        || (*base == crate::types::TypeId::SHARED && declaration.drop_fn.is_some()
+                            && matches!(ty, TypeRef::Instantiated { args, .. } if args.len() == 1)
+                            && self.declared_runtime_carrier(*base)
+                                == Some(verum_common::well_known_types::WellKnownType::Shared))
                         || (*base == crate::types::TypeId::DEQUE && declaration.drop_fn.is_some())
                         || declaration.kind == crate::types::TypeKind::Sum)))
         {
@@ -675,6 +679,7 @@ impl super::VbcCodegen {
         &mut self, expr: &verum_ast::Expr, reg: Reg, declared: Option<&TypeRef>,
     ) {
         use verum_ast::{ExprKind, UnOp};
+        if self.ctx.registers.is_local_register(reg) { return; }
         let named = Self::named_place_binding(expr)
             .is_some_and(|name| self.ctx.lookup_var(name).is_some() || self.static_place_slot(name).is_some());
         let projection = !self.is_declared_unit_constructor_value(Self::normalized_place(expr))

@@ -6,6 +6,10 @@ pub fn module() -> verum_vbc::VbcModule {
 }
 
 pub fn module_with_probe(probe: &str) -> verum_vbc::VbcModule {
+    module_with_probe_in("async/executor.vr", probe)
+}
+
+pub fn module_with_probe_in(path_to_probe: &str, probe: &str) -> verum_vbc::VbcModule {
     use verum_ast::{FileId, cfg::TargetConfig};
     use verum_fast_parser::FastParser;
     use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
@@ -14,7 +18,7 @@ pub fn module_with_probe(probe: &str) -> verum_vbc::VbcModule {
     for (index, line) in include_str!("joined_task.symbols").lines().enumerate() {
         let (path, symbols) = line.split_once(' ').unwrap_or((line, ""));
         let mut unit = selected_stdlib::source_unit(path, symbols, index);
-        if path == "async/executor.vr" {
+        if path == path_to_probe {
             let child = FastParser::new()
                 .parse_module_str(probe, FileId::new(100))
                 .unwrap();
