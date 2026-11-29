@@ -580,13 +580,13 @@ fn run_actor(mut conn: MysqlConnection, mut rx: Receiver<MysqlRequest>) {
                 run_load_data_subloop(&mut conn, &sql, chunk_rx, ack);
             }
             Maybe.Some(MyReqPrepare { sql, reply }) => {
-                let fp = core.database.mysql.stmt_cache.fingerprint(&sql);
-                let r: Result<MysqlPreparedStatement, DbError> = match cache.lookup(fp) {
+
+                let r: Result<MysqlPreparedStatement, DbError> = match cache.lookup(&sql) {
                     Maybe.Some(cached) => Result.Ok(cached),
                     Maybe.None => {
                         match conn.prepare(&sql) {
                             Result.Ok(stmt) => {
-                                let evicted = cache.insert(fp, stmt.clone());
+                                let evicted = cache.insert(stmt.clone());
                                 match evicted {
                                     Maybe.Some(e) => { let _ = conn.close_prepared(&e); }
                                     Maybe.None    => {}

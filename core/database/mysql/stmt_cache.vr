@@ -16,11 +16,8 @@
 //
 // # Cache key
 //
-// FNV-1a 64-bit hash of the canonicalised SQL text — leading /
-// trailing whitespace stripped, internal whitespace runs collapsed
-// to single spaces. Two queries that differ only in formatting
-// share one cache entry. The fingerprint is a Spindle-internal
-// detail; users never see it.
+// The cache hashes the original UTF-8 SQL and compares the complete text
+// on a hash hit. Whitespace inside a quoted literal remains significant.
 //
 // # Eviction
 //
@@ -34,7 +31,7 @@
 //
 // MySQL emits ER_UNKNOWN_STMT_HANDLER (1243) when a statement_id was
 // closed under us (typically because the server-side cache was full
-// and our entry rotated out). Caller calls `invalidate(fingerprint)`
+// and our entry rotated out). Caller calls `invalidate(sql)`
 // to drop the stale handle so the next request re-prepares.
 //
 // On schema mutation (DDL on a referenced table) MySQL silently
@@ -63,79 +60,9 @@ mount base.{Result, Ok, Err, Text, Maybe, None, Some};
 mount collections.List;
 mount core.database.mysql.connection.{MysqlPreparedStatement};
 
-// -----------------------------------------------------------------------------
-// SQL fingerprinting
-// -----------------------------------------------------------------------------
-
-/// Canonicalise SQL — strip leading/trailing whitespace, collapse
-/// internal whitespace runs to single spaces. The fingerprint is the
-/// FNV-1a hash of the canonical form, so two queries that differ
-/// only in formatting share one cache slot.
-fn canonicalise(sql: &Text) -> Text {
-    let bytes = sql.as_bytes();
-    let n = bytes.len() as Int;
-    let mut out: List<Byte> = List.with_capacity(n);
-    let mut i: Int = 0;
-    let mut prev_was_space: Bool = true;     // suppresses leading whitespace
-    while i < n {
-        let b = (bytes[i] as Int) & 0xFF;
-        let is_space = b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D;
-        if is_space {
-            if !prev_was_space {
-                out.push(0x20 as Byte);
-            }
-            prev_was_space = true;
-        } else {
-            out.push(bytes[i]);
-            prev_was_space = false;
-        }
-        i = i + 1;
-    }
-    // Trim trailing single space, if any.
-    if (out.len() as Int) > 0 && (out[(out.len() as Int) - 1] as Int) == 0x20 {
-        let trimmed_len = (out.len() as Int) - 1;
-        let mut trimmed: List<Byte> = List.with_capacity(trimmed_len);
-        let mut k: Int = 0;
-        while k < trimmed_len {
-            trimmed.push(out[k]);
-            k = k + 1;
-        }
-        out = trimmed;
-    }
-    match Text.from_utf8(out.as_slice()) {
-        Result.Ok(t)  => t,
-        Result.Err(_) => sql.clone(),       // adversarial input → fall back to verbatim
-    }
-}
-
-/// FNV-1a 64-bit hash. Stable, fast, well-spread for short strings.
-/// Adequate for our cache-key purpose — adversarial collision
-/// resistance is not required (one connection's cache, attacker
-/// has no useful action by colliding two of their own SQLs).
-fn fnv1a_64(s: &Text) -> Int {
-    let bytes = s.as_bytes();
-    let mut h: Int = -3750763034362895579;     // FNV offset basis (signed Int)
-    let prime: Int = 1099511628211;
-    let mut i: Int = 0;
-    let n = bytes.len() as Int;
-    while i < n {
-        h = h ^ ((bytes[i] as Int) & 0xFF);
-        h = h * prime;
-        i = i + 1;
-    }
-    h
-}
-
-/// Compute a stable cache fingerprint for `sql`. Two queries with
-/// the same canonical form share the same fingerprint.
-public fn fingerprint(sql: &Text) -> Int {
-    let canon = canonicalise(sql);
-    fnv1a_64(&canon)
-}
-
-// -----------------------------------------------------------------------------
-// Cache entry
-// -----------------------------------------------------------------------------
+public mount core.database.common.query.sql_fingerprint as fingerprint;
+mount core.database.common.query.matches_sql;
+mount core.base.memory.replace;
 
 public type MyCacheEntry is {
     fingerprint: Int,
@@ -201,82 +128,79 @@ implement MysqlStmtCache {
     public fn len(&self) -> Int { self.entries.len() as Int }
     public fn cap(&self) -> Int { self.cap }
 
-    /// Look up by fingerprint. Updates LRU recency. Returns a clone
-    /// of the cached statement on hit; `Maybe.None` on miss.
-    ///
-    /// `&mut` because we update `last_seen` and the hit counter.
-    public fn lookup(&mut self, fingerprint: Int) -> Maybe<MysqlPreparedStatement> {
+    /// Look up the original SQL and refresh the statement's LRU position.
+    public fn lookup(&mut self, sql: &Text) -> Maybe<MysqlPreparedStatement> {
         self.clock = self.clock + 1;
-        let mut i: Int = 0;
-        while i < self.entries.len() as Int {
-            if self.entries[i].fingerprint == fingerprint {
+        match self.position(fingerprint(sql), sql) {
+            Maybe.Some(i) => {
                 self.entries[i].last_seen = self.clock;
                 self.total_hits = self.total_hits + 1;
-                return Maybe.Some(self.entries[i].stmt.clone());
+                Maybe.Some(self.entries[i].stmt.clone())
+            }
+            Maybe.None => Maybe.None,
+        }
+    }
+
+    fn position(&self, hash: Int, sql: &Text) -> Maybe<Int> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if matches_sql(hash, sql, self.entries[i].fingerprint, &self.entries[i].stmt.sql) {
+                return Maybe.Some(i);
             }
             i = i + 1;
         }
         Maybe.None
     }
 
-    /// Insert a freshly-prepared statement under `fingerprint`. Returns
-    /// the evicted statement (if cap exceeded) so the caller can
-    /// emit COM_STMT_CLOSE for it. Returns `Maybe.None` when no eviction
-    /// was necessary.
-    ///
-    /// Eviction MUST be visible to the caller — silently dropping a
-    /// `MysqlPreparedStatement` orphans the server-side slot until
-    /// session end, slowly leaking the server's
-    /// `max_prepared_stmt_count` pool.
-    public fn insert(
-        &mut self,
-        fingerprint: Int,
-        stmt: MysqlPreparedStatement,
-    ) -> Maybe<MysqlPreparedStatement> {
+    /// Return the previous server handle for the same SQL, or the LRU victim
+    /// when a new entry exceeds capacity. The caller can close that handle.
+    public fn insert(&mut self, stmt: MysqlPreparedStatement) -> Maybe<MysqlPreparedStatement> {
+        let hash = fingerprint(&stmt.sql);
         self.clock = self.clock + 1;
         self.total_inserts = self.total_inserts + 1;
+        match self.position(hash, &stmt.sql) {
+            Maybe.Some(i) => {
+                self.entries[i].last_seen = self.clock;
+                if self.entries[i].stmt.statement_id == stmt.statement_id { return Maybe.None; }
+                return Maybe.Some(replace(&mut self.entries[i].stmt, stmt));
+            }
+            Maybe.None => {}
+        }
         let mut evicted: Maybe<MysqlPreparedStatement> = Maybe.None;
         if self.entries.len() as Int >= self.cap {
             evicted = self.evict_one_internal();
         }
         self.entries.push(MyCacheEntry {
-            fingerprint: fingerprint,
+            fingerprint: hash,
             stmt: stmt,
             last_seen: self.clock,
         });
         evicted
     }
 
-    /// Drop the entry matching `fingerprint` if present. Returns the
-    /// evicted statement so the caller can decide whether to send
-    /// COM_STMT_CLOSE for it (typically NO — invalidation is called
-    /// in response to ER_UNKNOWN_STMT_HANDLER, where the server has
-    /// already forgotten the slot).
-    public fn invalidate(&mut self, fingerprint: Int) -> Maybe<MysqlPreparedStatement> {
-        self.invalidate_matching(fingerprint, Maybe.None)
+    /// Remove the entry for the given SQL and return its server handle.
+    public fn invalidate(&mut self, sql: &Text) -> Maybe<MysqlPreparedStatement> {
+        self.invalidate_matching(sql, Maybe.None)
     }
 
     /// A delayed execution or close can still refer to an older server handle.
     public(in core.database.mysql) fn invalidate_statement(&mut self, statement: &MysqlPreparedStatement) -> Maybe<MysqlPreparedStatement> {
-        self.invalidate_matching(fingerprint(&statement.sql), Maybe.Some(statement))
+        self.invalidate_matching(&statement.sql, Maybe.Some(statement))
     }
 
-    fn invalidate_matching(&mut self, fp: Int, expected: Maybe<&MysqlPreparedStatement>) -> Maybe<MysqlPreparedStatement> {
-        let mut i = 0;
-        while i < self.entries.len() {
-            if self.entries[i].fingerprint == fp {
-                let same = match &expected {
+    fn invalidate_matching(&mut self, sql: &Text, expected: Maybe<&MysqlPreparedStatement>) -> Maybe<MysqlPreparedStatement> {
+        match self.position(fingerprint(sql), sql) {
+            Maybe.Some(i) => {
+                let current = match expected {
                     Maybe.Some(statement) => self.entries[i].stmt.statement_id == statement.statement_id,
                     Maybe.None => true,
                 };
-                if same {
-                    self.total_invalidations = self.total_invalidations + 1;
-                    return self.remove_at(i);
-                }
+                if !current { return Maybe.None; }
+                self.total_invalidations = self.total_invalidations + 1;
+                self.remove_at(i)
             }
-            i = i + 1;
+            Maybe.None => Maybe.None,
         }
-        Maybe.None
     }
 
     /// Drain every cached statement. Returns the list so the caller

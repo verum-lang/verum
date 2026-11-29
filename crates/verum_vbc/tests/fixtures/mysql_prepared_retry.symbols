@@ -12,8 +12,10 @@ database/mysql/wire/backend.vr ErrPacket ErrPacket.into_parts parse_err
 database/mysql/wire/frame.vr read_bytes
 database/mysql/wire/types.vr PKT_ERROR
 database/mysql/error/mod.vr dberr_from_mysql is_unknown_stmt_handler infer_state_from_code MY_ER_UNKNOWN_STMT_HANDLER MYSQL_ER_ACCESS_DENIED MYSQL_ER_BAD_DB MYSQL_ER_DUP_ENTRY MYSQL_ER_LOCK_DEADLOCK MYSQL_ER_LOCK_WAIT_TIMEOUT MYSQL_ER_NO_SUCH_TABLE MYSQL_ER_PARSE_ERROR
-database/mysql/stmt_cache.vr MysqlStmtCache MysqlStmtCacheMetrics MyCacheEntry fingerprint canonicalise fnv1a_64 MysqlStmtCache.with_cap MysqlStmtCache.insert MysqlStmtCache.invalidate_statement MysqlStmtCache.invalidate MysqlStmtCache.invalidate_matching MysqlStmtCache.evict_one_internal MysqlStmtCache.remove_at MysqlStmtCache.lookup MysqlStmtCache.len MysqlStmtCache.metrics MysqlStmtCache.new DEFAULT_MYSQL_STMT_CACHE_CAP
+database/mysql/stmt_cache.vr MysqlStmtCache MysqlStmtCacheMetrics MyCacheEntry MysqlStmtCache.with_cap MysqlStmtCache.insert MysqlStmtCache.invalidate_statement MysqlStmtCache.invalidate MysqlStmtCache.invalidate_matching MysqlStmtCache.evict_one_internal MysqlStmtCache.remove_at MysqlStmtCache.lookup MysqlStmtCache.position MysqlStmtCache.len MysqlStmtCache.metrics MysqlStmtCache.new DEFAULT_MYSQL_STMT_CACHE_CAP
 database/mysql/async_prepared_session.vr AsyncMysqlPreparedSession AsyncMysqlPreparedSession.new AsyncMysqlPreparedSession.prepare_cached AsyncMysqlPreparedSession.query_cached AsyncMysqlPreparedSession.cache_len
 collections/slice.vr [T].len [T].to_list [T].as_ptr
 base/mod.vr Text
 intrinsics/memory.vr slice_len slice_as_ptr
+database/common/query.vr sql_fingerprint matches_sql
+hash/fast/fnv.vr fnv1a_64 FNV_OFFSET_64 FNV_PRIME_64

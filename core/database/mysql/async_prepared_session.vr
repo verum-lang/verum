@@ -50,7 +50,6 @@ mount core.database.mysql.wire.frontend.StmtParam;
 mount core.database.mysql.stmt_cache.{
     MysqlStmtCache, MysqlStmtCacheMetrics,
     DEFAULT_MYSQL_STMT_CACHE_CAP,
-    fingerprint as compute_fingerprint,
 };
 
 // =============================================================================
@@ -84,12 +83,12 @@ implement AsyncMysqlPreparedSession {
         conn: &AsyncMysqlConnection,
         sql: &Text,
     ) -> Result<AsyncMysqlPreparedStatement, DbError> {
-        let fp = compute_fingerprint(sql);
-        match self.cache.lookup(fp) {
+
+        match self.cache.lookup(sql) {
             Maybe.Some(stmt) => Result.Ok(AsyncMysqlPreparedStatement.from_statement(stmt)),
             Maybe.None => {
                 let astmt = conn.prepare(sql).await?;
-                let evicted = self.cache.insert(fp, astmt.inner().clone());
+                let evicted = self.cache.insert(astmt.inner().clone());
                 match evicted {
                     Maybe.Some(old) => {
                         let evicted_handle = AsyncMysqlPreparedStatement.from_statement(old);
@@ -110,7 +109,7 @@ implement AsyncMysqlPreparedSession {
         sql: &Text,
         mut params: List<StmtParam>,
     ) -> Result<MysqlPreparedResult, DbError> {
-        let fp = compute_fingerprint(sql);
+
         let bindings = Shared.new(replace(&mut params, List.new()));
         let mut retried = false;
         loop {
@@ -119,7 +118,7 @@ implement AsyncMysqlPreparedSession {
                 Result.Ok(value) => { return Result.Ok(value); }
                 Result.Err(error) => {
                     if !is_unknown_stmt_handler(&error) { return Result.Err(error); }
-                    let _ = self.cache.invalidate(fp);
+                    let _ = self.cache.invalidate(sql);
                     if retried { return Result.Err(error); }
                     retried = true;
                 }
@@ -128,8 +127,8 @@ implement AsyncMysqlPreparedSession {
     }
 
     public fn invalidate(&mut self, sql: &Text) -> Bool {
-        let fp = compute_fingerprint(sql);
-        self.cache.invalidate(fp).is_some()
+
+        self.cache.invalidate(sql).is_some()
     }
 
     public fn clear_cache_no_close(&mut self) {

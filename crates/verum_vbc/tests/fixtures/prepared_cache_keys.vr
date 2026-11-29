@@ -1,0 +1,22 @@
+fn probe_prepared_sql_keys() -> Int {
+    let quoted = "SELECT 'a  b'";
+    let compact = "SELECT 'a b'";
+    let mut cache = fixture_cache();
+    if fingerprint(&quoted) == fingerprint(&compact) { return 2; }
+    if cache.insert(fixture_prepared(&quoted, 17)).is_some() { return 3; }
+    if cache.lookup(&compact).is_some() { return 4; }
+
+    // Put the unrelated entry in the same hash bucket to exercise the
+    // equality check independently of the hash function's distribution.
+    cache.entries[0].fingerprint = fingerprint(&compact);
+    if cache.lookup(&compact).is_some() || cache.invalidate(&compact).is_some() { return 5; }
+    if cache.insert(fixture_prepared(&compact, 18)).is_some() { return 6; }
+    if !fixture_has_id(cache.lookup(&compact), 18) { return 7; }
+    if cache.insert(fixture_prepared(&compact, 18)).is_some() { return 8; }
+    if !fixture_has_id(cache.insert(fixture_prepared(&compact, 19)), 18) { return 9; }
+    let retired = fixture_prepared(&compact, 18);
+    if cache.invalidate_statement(&retired).is_some() { return 10; }
+    if !fixture_has_id(cache.invalidate(&compact), 19) || cache.len() != 1 { return 11; }
+    cache.entries[0].fingerprint = fingerprint(&quoted);
+    if fixture_has_id(cache.lookup(&quoted), 17) { 1 } else { 12 }
+}

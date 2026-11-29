@@ -5,10 +5,7 @@
 // Spec: database spec §6.1.4 (extended-query / prepared cache).
 // =============================================================================
 //
-// Per-connection LRU cache of (sql_fingerprint → PgPreparedStatement)
-// — analogue of `core/database/mysql/stmt_cache.vr`. Two queries
-// that differ only in whitespace share one cache slot via the
-// canonicalised FNV-1a fingerprint.
+// The cache keys each server statement by its exact SQL on this connection.
 //
 // Eviction discipline:
 //   * `lookup` updates `last_seen` so cache survival follows LRU.
@@ -37,70 +34,9 @@ mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
 mount core.database.postgres.connection.{PgPreparedStatement};
 
-// =============================================================================
-// SQL fingerprinting — canonicalise + FNV-1a 64
-// =============================================================================
-
-fn canonicalise(sql: &Text) -> Text {
-    let bytes = sql.as_bytes();
-    let n = bytes.len() as Int;
-    let mut out: List<Byte> = List.with_capacity(n);
-    let mut i: Int = 0;
-    let mut prev_was_space: Bool = true;
-    while i < n {
-        let b = (bytes[i] as Int) & 0xFF;
-        let is_space = b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D;
-        if is_space {
-            if !prev_was_space {
-                out.push(0x20 as Byte);
-            }
-            prev_was_space = true;
-        } else {
-            out.push(bytes[i]);
-            prev_was_space = false;
-        }
-        i = i + 1;
-    }
-    if (out.len() as Int) > 0 && (out[(out.len() as Int) - 1] as Int) == 0x20 {
-        let trimmed_len = (out.len() as Int) - 1;
-        let mut trimmed: List<Byte> = List.with_capacity(trimmed_len);
-        let mut k: Int = 0;
-        while k < trimmed_len {
-            trimmed.push(out[k]);
-            k = k + 1;
-        }
-        out = trimmed;
-    }
-    match Text.from_utf8(out.as_slice()) {
-        Result.Ok(t)  => t,
-        Result.Err(_) => sql.clone(),
-    }
-}
-
-fn fnv1a_64(s: &Text) -> Int {
-    let bytes = s.as_bytes();
-    let mut h: Int = -3750763034362895579;       // FNV offset basis
-    let prime: Int = 1099511628211;
-    let mut i: Int = 0;
-    let n = bytes.len() as Int;
-    while i < n {
-        h = h ^ ((bytes[i] as Int) & 0xFF);
-        h = h * prime;
-        i = i + 1;
-    }
-    h
-}
-
-/// Stable cache fingerprint for `sql`. Two queries with the same
-/// canonical form share the same fingerprint.
-public fn fingerprint(sql: &Text) -> Int {
-    let canon = canonicalise(sql);
-    fnv1a_64(&canon)
-}
-
-// =============================================================================
-// Cache entry
-// =============================================================================
+public mount core.database.common.query.sql_fingerprint as fingerprint;
+mount core.database.common.query.matches_sql;
+mount core.base.memory.replace;
 
 public type PgCacheEntry is {
     fingerprint: Int,
@@ -152,79 +88,79 @@ implement PgStmtCache {
     public fn len(&self) -> Int { self.entries.len() as Int }
     public fn cap(&self) -> Int { self.cap }
 
-    /// Look up by fingerprint. Updates LRU recency. Returns a
-    /// clone of the cached statement on hit; `Maybe.None` on miss.
-    public fn lookup(&mut self, fingerprint: Int) -> Maybe<PgPreparedStatement> {
+    /// Look up the original SQL and refresh the statement's LRU position.
+    public fn lookup(&mut self, sql: &Text) -> Maybe<PgPreparedStatement> {
         self.clock = self.clock + 1;
-        let mut i: Int = 0;
-        while i < self.entries.len() as Int {
-            if self.entries[i].fingerprint == fingerprint {
+        match self.position(fingerprint(sql), sql) {
+            Maybe.Some(i) => {
                 self.entries[i].last_seen = self.clock;
                 self.total_hits = self.total_hits + 1;
-                return Maybe.Some(self.entries[i].stmt.clone());
+                Maybe.Some(self.entries[i].stmt.clone())
+            }
+            Maybe.None => Maybe.None,
+        }
+    }
+
+    fn position(&self, hash: Int, sql: &Text) -> Maybe<Int> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if matches_sql(hash, sql, self.entries[i].fingerprint, self.entries[i].stmt.sql()) {
+                return Maybe.Some(i);
             }
             i = i + 1;
         }
         Maybe.None
     }
 
-    /// Insert a freshly-prepared statement under `fingerprint`.
-    /// Returns the evicted statement (if cap exceeded) so the
-    /// caller can issue Close(S, name) for it. Returns `Maybe.None`
-    /// when no eviction was necessary.
-    ///
-    /// Eviction MUST be visible to the caller — silently dropping
-    /// a `PgPreparedStatement` orphans the server-side slot until
-    /// session end.
-    public fn insert(
-        &mut self,
-        fingerprint: Int,
-        stmt: PgPreparedStatement,
-    ) -> Maybe<PgPreparedStatement> {
+    /// Return the previous server handle for the same SQL, or the LRU victim
+    /// when a new entry exceeds capacity. The caller can close that handle.
+    public fn insert(&mut self, stmt: PgPreparedStatement) -> Maybe<PgPreparedStatement> {
+        let hash = fingerprint(stmt.sql());
         self.clock = self.clock + 1;
         self.total_inserts = self.total_inserts + 1;
+        match self.position(hash, stmt.sql()) {
+            Maybe.Some(i) => {
+                self.entries[i].last_seen = self.clock;
+                if *self.entries[i].stmt.name() == *stmt.name() { return Maybe.None; }
+                return Maybe.Some(replace(&mut self.entries[i].stmt, stmt));
+            }
+            Maybe.None => {}
+        }
         let mut evicted: Maybe<PgPreparedStatement> = Maybe.None;
         if self.entries.len() as Int >= self.cap {
             evicted = self.evict_one_internal();
         }
         self.entries.push(PgCacheEntry {
-            fingerprint: fingerprint,
+            fingerprint: hash,
             stmt: stmt,
             last_seen: self.clock,
         });
         evicted
     }
 
-    /// Drop the entry matching `fingerprint`. Returns the entry
-    /// for symmetry with `insert`; caller typically does NOT
-    /// Close it on the wire (invalidation usually responds to
-    /// SQLSTATE 26000 where the server has already forgotten
-    /// the slot).
-    public fn invalidate(&mut self, fingerprint: Int) -> Maybe<PgPreparedStatement> {
-        self.invalidate_matching(fingerprint, Maybe.None)
+    /// Remove the entry for the given SQL and return its server handle.
+    public fn invalidate(&mut self, sql: &Text) -> Maybe<PgPreparedStatement> {
+        self.invalidate_matching(sql, Maybe.None)
     }
 
     /// A delayed execution or close can still refer to an older server handle.
     public(in core.database.postgres) fn invalidate_statement(&mut self, statement: &PgPreparedStatement) -> Maybe<PgPreparedStatement> {
-        self.invalidate_matching(fingerprint(statement.sql()), Maybe.Some(statement))
+        self.invalidate_matching(statement.sql(), Maybe.Some(statement))
     }
 
-    fn invalidate_matching(&mut self, fp: Int, expected: Maybe<&PgPreparedStatement>) -> Maybe<PgPreparedStatement> {
-        let mut i = 0;
-        while i < self.entries.len() {
-            if self.entries[i].fingerprint == fp {
-                let same = match &expected {
-                    Maybe.Some(statement) => *self.entries[i].stmt.name() == *(*statement).name(),
+    fn invalidate_matching(&mut self, sql: &Text, expected: Maybe<&PgPreparedStatement>) -> Maybe<PgPreparedStatement> {
+        match self.position(fingerprint(sql), sql) {
+            Maybe.Some(i) => {
+                let current = match expected {
+                    Maybe.Some(statement) => *self.entries[i].stmt.name() == *statement.name(),
                     Maybe.None => true,
                 };
-                if same {
-                    self.total_invalidations = self.total_invalidations + 1;
-                    return self.remove_at(i);
-                }
+                if !current { return Maybe.None; }
+                self.total_invalidations = self.total_invalidations + 1;
+                self.remove_at(i)
             }
-            i = i + 1;
+            Maybe.None => Maybe.None,
         }
-        Maybe.None
     }
 
     /// Drain every cached statement. Caller issues Close(S, name)

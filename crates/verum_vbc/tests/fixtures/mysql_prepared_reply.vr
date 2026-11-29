@@ -1,2 +1,9 @@
 public(in core.database.mysql) fn fixture_prepared(sql: &Text, serial: Int) -> MysqlPreparedStatement { MysqlPreparedStatement { statement_id: serial, num_params: 3, num_columns: 0, param_types: List.new(), column_types: List.new(), sql: sql.clone() } }
 public(in core.database.mysql) fn fixture_prepared_result() -> MysqlPreparedResult { MysqlPreparedResult { affected_rows: 1, last_insert_id: 0, rows: List.new() } }
+
+public(in core.database.mysql) fn fixture_has_id(value: Maybe<MysqlPreparedStatement>, serial: Int) -> Bool {
+    match value {
+        Maybe.Some(stmt) => stmt.statement_id == serial,
+        Maybe.None => false,
+    }
+}

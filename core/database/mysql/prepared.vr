@@ -65,7 +65,7 @@ mount core.database.mysql.connection.{
     MysqlConnection, MysqlPreparedStatement, MysqlPreparedResult,
 };
 mount core.database.mysql.stmt_cache.{
-    MysqlStmtCache, MysqlStmtCacheMetrics, fingerprint,
+    MysqlStmtCache, MysqlStmtCacheMetrics,
 };
 mount core.database.mysql.wire.frontend.{
     StmtParam, SpNull, SpTinyInt, SpShort, SpLong, SpLongLong,
@@ -125,12 +125,12 @@ implement PreparedSession {
         conn: &mut MysqlConnection,
         sql: &Text,
     ) -> Result<MysqlPreparedStatement, DbError> {
-        let fp = fingerprint(sql);
-        match self.cache.lookup(fp) {
+
+        match self.cache.lookup(sql) {
             Maybe.Some(stmt) => Result.Ok(stmt),
             Maybe.None => {
                 let stmt = conn.prepare(sql)?;
-                let evicted = self.cache.insert(fp, stmt.clone());
+                let evicted = self.cache.insert(stmt.clone());
                 match evicted {
                     Maybe.Some(victim) => {
                         // Best-effort close — failure is logged via
@@ -164,7 +164,7 @@ implement PreparedSession {
         sql: &Text,
         params: &List<StmtParam>,
     ) -> Result<MysqlPreparedResult, DbError> {
-        let fp = fingerprint(sql);
+
         let stmt = self.prepare_cached(conn, sql)?;
         match conn.execute_prepared(&stmt, params) {
             Result.Ok(r)  => Result.Ok(r),
@@ -172,7 +172,7 @@ implement PreparedSession {
                 if is_unknown_stmt_handler(&e) {
                     // Server forgot the slot — drop our entry,
                     // re-prepare, retry once.
-                    let _ = self.cache.invalidate(fp);
+                    let _ = self.cache.invalidate(sql);
                     let fresh = self.prepare_cached(conn, sql)?;
                     conn.execute_prepared(&fresh, params)
                 } else {
@@ -241,8 +241,8 @@ implement PreparedSession {
     /// just applied and they want the next prepare to re-fetch
     /// column metadata).
     public fn invalidate(&mut self, sql: &Text) -> Bool {
-        let fp = fingerprint(sql);
-        match self.cache.invalidate(fp) {
+
+        match self.cache.invalidate(sql) {
             Maybe.Some(_) => true,
             Maybe.None    => false,
         }

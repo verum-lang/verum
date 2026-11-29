@@ -55,7 +55,6 @@ mount core.database.postgres.wire.typed.TypedValue;
 mount core.database.postgres.pg_stmt_cache.{
     PgStmtCache, PgStmtCacheMetrics,
     DEFAULT_PG_STMT_CACHE_CAP,
-    fingerprint as compute_fingerprint,
 };
 
 // =============================================================================
@@ -89,12 +88,12 @@ implement PgPreparedSession {
         conn: &mut PgConnection,
         sql: &Text,
     ) -> Result<PgPreparedStatement, DbError> {
-        let fp = compute_fingerprint(sql);
-        match self.cache.lookup(fp) {
+
+        match self.cache.lookup(sql) {
             Maybe.Some(stmt) => Result.Ok(stmt),
             Maybe.None => {
                 let stmt = conn.prepare(sql)?;
-                let evicted = self.cache.insert(fp, stmt.clone());
+                let evicted = self.cache.insert(stmt.clone());
                 match evicted {
                     Maybe.Some(old) => { let _ = conn.close_prepared(&old); }
                     Maybe.None      => {}
@@ -112,13 +111,13 @@ implement PgPreparedSession {
         sql: &Text,
         typed_params: &List<Maybe<TypedValue>>,
     ) -> Result<PgTypedQueryResult, DbError> {
-        let fp = compute_fingerprint(sql);
+
         let stmt = self.prepare_cached(conn, sql)?;
         match conn.execute_prepared_typed(&stmt, typed_params) {
             Result.Ok(r)  => Result.Ok(r),
             Result.Err(e) => {
                 if is_invalid_stmt_name(&e) {
-                    let _ = self.cache.invalidate(fp);
+                    let _ = self.cache.invalidate(sql);
                     let fresh = self.prepare_cached(conn, sql)?;
                     conn.execute_prepared_typed(&fresh, typed_params)
                 } else {
@@ -138,13 +137,13 @@ implement PgPreparedSession {
         sql: &Text,
         params: &List<Maybe<List<Byte>>>,
     ) -> Result<PgSimpleQueryResult, DbError> {
-        let fp = compute_fingerprint(sql);
+
         let stmt = self.prepare_cached(conn, sql)?;
         match conn.execute_prepared(&stmt, params) {
             Result.Ok(r)  => Result.Ok(r),
             Result.Err(e) => {
                 if is_invalid_stmt_name(&e) {
-                    let _ = self.cache.invalidate(fp);
+                    let _ = self.cache.invalidate(sql);
                     let fresh = self.prepare_cached(conn, sql)?;
                     conn.execute_prepared(&fresh, params)
                 } else {
@@ -157,8 +156,8 @@ implement PgPreparedSession {
     /// Drop a single cache entry; no wire traffic (caller decides
     /// whether to also Close on the wire).
     public fn invalidate(&mut self, sql: &Text) -> Bool {
-        let fp = compute_fingerprint(sql);
-        self.cache.invalidate(fp).is_some()
+
+        self.cache.invalidate(sql).is_some()
     }
 
     /// Drop every cache entry without wire traffic.
@@ -228,12 +227,12 @@ implement AsyncPgPreparedSession {
         conn: &AsyncPgConnection,
         sql: &Text,
     ) -> Result<AsyncPgPreparedStatement, DbError> {
-        let fp = compute_fingerprint(sql);
-        match self.cache.lookup(fp) {
+
+        match self.cache.lookup(sql) {
             Maybe.Some(stmt) => Result.Ok(AsyncPgPreparedStatement.from_statement(stmt)),
             Maybe.None => {
                 let astmt = conn.prepare(sql).await?;
-                let evicted = self.cache.insert(fp, astmt.inner().clone());
+                let evicted = self.cache.insert(astmt.inner().clone());
                 match evicted {
                     Maybe.Some(old) => {
                         let evicted_handle = AsyncPgPreparedStatement.from_statement(old);
@@ -252,7 +251,7 @@ implement AsyncPgPreparedSession {
         sql: &Text,
         mut typed_params: List<Maybe<TypedValue>>,
     ) -> Result<PgTypedQueryResult, DbError> {
-        let fp = compute_fingerprint(sql);
+
         let bindings = Shared.new(replace(&mut typed_params, List.new()));
         let mut retried = false;
         loop {
@@ -261,7 +260,7 @@ implement AsyncPgPreparedSession {
                 Result.Ok(value) => { return Result.Ok(value); }
                 Result.Err(error) => {
                     if !is_invalid_stmt_name(&error) { return Result.Err(error); }
-                    let _ = self.cache.invalidate(fp);
+                    let _ = self.cache.invalidate(sql);
                     if retried { return Result.Err(error); }
                     retried = true;
                 }
@@ -270,8 +269,8 @@ implement AsyncPgPreparedSession {
     }
 
     public fn invalidate(&mut self, sql: &Text) -> Bool {
-        let fp = compute_fingerprint(sql);
-        self.cache.invalidate(fp).is_some()
+
+        self.cache.invalidate(sql).is_some()
     }
 
     public async fn drain_cache_on_close(

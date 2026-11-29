@@ -11,8 +11,10 @@ database/postgres/connection.vr Clone@PgPreparedStatement.clone PgPreparedStatem
 database/postgres/wire/backend.vr Diagnostic Diagnostic.empty Diagnostic.into_error_fields parse_error_response BackendDecodeError Clone@RowDescription.clone Clone@ColumnDesc.clone
 database/common/types.vr WireReader WireReader.new WireReader.read_u8 WireReader.read_cstr WireReadError WireReader.need WireReader.remaining
 database/postgres/error/mod.vr dberr_from_pg is_invalid_stmt_name take_first_two parse_optional_int PG_INVALID_SQL_STATEMENT_NAME
-database/postgres/pg_stmt_cache.vr PgStmtCache PgStmtCacheMetrics PgCacheEntry fingerprint canonicalise fnv1a_64 PgStmtCache.with_cap PgStmtCache.insert PgStmtCache.invalidate_statement PgStmtCache.invalidate PgStmtCache.invalidate_matching PgStmtCache.evict_one_internal PgStmtCache.remove_at PgStmtCache.lookup PgStmtCache.len PgStmtCache.metrics PgStmtCache.new DEFAULT_PG_STMT_CACHE_CAP
+database/postgres/pg_stmt_cache.vr PgStmtCache PgStmtCacheMetrics PgCacheEntry PgStmtCache.with_cap PgStmtCache.insert PgStmtCache.invalidate_statement PgStmtCache.invalidate PgStmtCache.invalidate_matching PgStmtCache.evict_one_internal PgStmtCache.remove_at PgStmtCache.lookup PgStmtCache.position PgStmtCache.len PgStmtCache.metrics PgStmtCache.new DEFAULT_PG_STMT_CACHE_CAP
 database/postgres/pg_prepared_session.vr AsyncPgPreparedSession AsyncPgPreparedSession.new AsyncPgPreparedSession.prepare_cached AsyncPgPreparedSession.query_cached AsyncPgPreparedSession.invalidate
 collections/slice.vr [T].len [T].to_list [T].as_ptr
 base/mod.vr Text
 intrinsics/memory.vr slice_len slice_as_ptr
+database/common/query.vr sql_fingerprint matches_sql
+hash/fast/fnv.vr fnv1a_64 FNV_OFFSET_64 FNV_PRIME_64

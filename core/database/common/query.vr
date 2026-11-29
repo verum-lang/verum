@@ -34,6 +34,19 @@ mount collections.List;
 mount sync.atomic.{AtomicBool, MemoryOrdering};
 mount core.database.common.types.{TypeOid, RowSchema};
 mount core.database.common.error.AdapterId;
+mount core.hash.fast.fnv.fnv1a_64;
+
+/// Hash the exact UTF-8 bytes sent to the server, including whitespace.
+public fn sql_fingerprint(sql: &Text) -> Int {
+    fnv1a_64(sql.as_bytes()) as Int
+}
+
+/// Hash equality narrows the search. Two prepared statements share a key
+/// only when the driver sends the same SQL bytes for both.
+public(in core.database) fn matches_sql(hash: Int, sql: &Text, cached_hash: Int, cached_sql: &Text) -> Bool {
+    hash == cached_hash && *sql == *cached_sql
+}
+
 
 // -----------------------------------------------------------------------------
 // Statement kind — drives Sync flushing and cursor lifetime in adapters.
