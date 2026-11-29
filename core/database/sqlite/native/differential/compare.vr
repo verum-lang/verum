@@ -25,6 +25,7 @@ mount core.database.sqlite.native.differential.case.{
     CaseMode, CmExactRows, CmRowsetEquivalent, CmErrorClass, CmSideEffect,
 };
 mount core.database.sqlite.native.differential.result.{
+    same_pragma,
     RunResult, RunStatus, RsOk, RsError, RsTimeout, RsCrash,
     DifferentialResultRow, status_name,
 };
@@ -43,12 +44,12 @@ public type DiffOutcome is
 
 public fn outcome_kind_name(o: &DiffOutcome) -> Text {
     match o {
-        DoMatch                       => "match".clone(),
-        DoStatusMismatch(_, _)        => "status_mismatch".clone(),
-        DoRowCountMismatch(_, _)      => "row_count_mismatch".clone(),
-        DoRowMismatch(_, _, _)        => "row_mismatch".clone(),
-        DoErrorClassMismatch(_, _)    => "error_class_mismatch".clone(),
-        DoSideEffectMismatch(_)       => "side_effect_mismatch".clone(),
+        DoMatch                       => "match",
+        DoStatusMismatch(_, _)        => "status_mismatch",
+        DoRowCountMismatch(_, _)      => "row_count_mismatch",
+        DoRowMismatch(_, _, _)        => "row_mismatch",
+        DoErrorClassMismatch(_, _)    => "error_class_mismatch",
+        DoSideEffectMismatch(_)       => "side_effect_mismatch",
     }
 }
 
@@ -105,30 +106,26 @@ fn compare_rowset(loom: &RunResult, c: &RunResult) -> DiffOutcome {
     if loom.rows.len() != c.rows.len() {
         return DoRowCountMismatch(loom.rows.len(), c.rows.len());
     }
-    // Mark each c-row as consumed once it has been matched. Quadratic
-    // but correct + deterministic — fuzz cases are small.
-    let mut consumed: List<Bool> = List.new();
-    let mut z: Int = 0;
-    while z < c.rows.len() { consumed.push(false); z = z + 1; }
+    match first_unmatched(&loom.rows, &c.rows, rows_equal) {
+        Some(i) => DoRowMismatch(i, render_row(&loom.rows[i]), "<no-match>"),
+        None => DoMatch,
+    }
+}
 
-    let mut i: Int = 0;
-    while i < loom.rows.len() {
-        let mut found = false;
-        let mut j: Int = 0;
-        while j < c.rows.len() {
-            if !consumed[j] && rows_equal(&loom.rows[i], &c.rows[j]) {
-                consumed[j] = true;
-                found = true;
-                break;
-            }
-            j = j + 1;
-        }
-        if !found {
-            return DoRowMismatch(i, render_row(&loom.rows[i]), "<no-match>".clone());
-        }
+/// Compare equal-length observations with multiplicity. Each entry on the
+/// right can account for one entry on the left, regardless of order.
+fn first_unmatched<T>(left: &List<T>, right: &List<T>, equal: fn(&T, &T) -> Bool) -> Maybe<Int> {
+    let mut used: List<Bool> = List.with_capacity(right.len());
+    while used.len() < right.len() { used.push(false); }
+    let mut i = 0;
+    while i < left.len() {
+        let mut j = 0;
+        while j < right.len() && (used[j] || !equal(&left[i], &right[j])) { j = j + 1; }
+        if j == right.len() { return Some(i); }
+        used[j] = true;
         i = i + 1;
     }
-    DoMatch
+    None
 }
 
 // -----------------------------------------------------------------------------
@@ -136,18 +133,16 @@ fn compare_rowset(loom: &RunResult, c: &RunResult) -> DiffOutcome {
 // -----------------------------------------------------------------------------
 
 fn compare_error_class(loom: &RunResult, c: &RunResult, class: &Text) -> DiffOutcome {
-    let l_class = error_class(&loom.status);
-    let c_class = error_class(&c.status);
-    if l_class != *class || c_class != *class {
-        return DoErrorClassMismatch(l_class, c_class);
+    match (&loom.status, &c.status) {
+        (RsError(actual), RsError(other)) if actual == class && other == class => DoMatch,
+        _ => DoErrorClassMismatch(status_detail(&loom.status), status_detail(&c.status)),
     }
-    DoMatch
 }
 
-fn error_class(status: &RunStatus) -> Text {
+fn status_detail(status: &RunStatus) -> Text {
     match status {
         RsError(cls) => cls.clone(),
-        _            => "".clone(),
+        _ => status_name(status),
     }
 }
 
@@ -157,15 +152,18 @@ fn error_class(status: &RunStatus) -> Text {
 
 fn compare_side_effects(loom: &RunResult, c: &RunResult) -> DiffOutcome {
     if loom.effects.changes != c.effects.changes {
-        return DoSideEffectMismatch("changes".clone());
+        return DoSideEffectMismatch("changes");
     }
     if loom.effects.last_insert_rowid != c.effects.last_insert_rowid {
-        return DoSideEffectMismatch("last_insert_rowid".clone());
+        return DoSideEffectMismatch("last_insert_rowid");
     }
     if loom.effects.pragmas_after.len() != c.effects.pragmas_after.len() {
-        return DoSideEffectMismatch("pragma_count".clone());
+        return DoSideEffectMismatch("pragma_count");
     }
-    DoMatch
+    match first_unmatched(&loom.effects.pragmas_after, &c.effects.pragmas_after, same_pragma) {
+        Some(_) => DoSideEffectMismatch("pragma_value"),
+        None => DoMatch,
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -218,7 +216,7 @@ fn bytes_equal(a: &List<Byte>, b: &List<Byte>) -> Bool {
 }
 
 fn render_row(r: &DifferentialResultRow) -> Text {
-    let mut out = "[".clone();
+    let mut out = "[";
     let mut i: Int = 0;
     while i < r.values.len() {
         if i > 0 {

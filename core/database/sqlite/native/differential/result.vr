@@ -34,10 +34,10 @@ public type RunStatus is
 
 public fn status_name(s: &RunStatus) -> Text {
     match s {
-        RsOk        => "ok".clone(),
-        RsError(_)  => "error".clone(),
-        RsTimeout   => "timeout".clone(),
-        RsCrash(_)  => "crash".clone(),
+        RsOk        => "ok",
+        RsError(_)  => "error",
+        RsTimeout   => "timeout",
+        RsCrash(_)  => "crash",
     }
 }
 
@@ -45,7 +45,7 @@ public fn status_name(s: &RunStatus) -> Text {
 // DifferentialResultRow — one row of a result set
 // -----------------------------------------------------------------------------
 
-public type DifferentialResultRow is { values: List<ExportValue> }
+public type DifferentialResultRow is { public(in core.database.sqlite.native.differential) values: List<ExportValue> }
 
 public fn result_row(values: List<ExportValue>) -> DifferentialResultRow {
     DifferentialResultRow { values: values }
@@ -61,11 +61,11 @@ implement DifferentialResultRow {
 
 public type SideEffect is {
     /// PRAGMA values queried after the SQL ran (key → text repr).
-    pragmas_after: List<PragmaState>,
+    public(in core.database.sqlite.native.differential) pragmas_after: List<PragmaState>,
     /// Last `changes()` value (rows affected by latest write).
-    changes: Int64,
+    public(in core.database.sqlite.native.differential) changes: Int64,
     /// Last_insert_rowid().
-    last_insert_rowid: Int64,
+    public(in core.database.sqlite.native.differential) last_insert_rowid: Int64,
 }
 
 public type PragmaState is { name: Text, value: Text }
@@ -74,12 +74,16 @@ public fn pragma_state(name: Text, value: Text) -> PragmaState {
     PragmaState { name: name, value: value }
 }
 
+public(in core.database.sqlite.native.differential) fn same_pragma(a: &PragmaState, b: &PragmaState) -> Bool {
+    a.name == b.name && a.value == b.value
+}
+
+public fn side_effect(changes: Int64, last_insert_rowid: Int64, pragmas_after: List<PragmaState>) -> SideEffect {
+    SideEffect { changes, last_insert_rowid, pragmas_after }
+}
+
 public fn side_effect_zero() -> SideEffect {
-    SideEffect {
-        pragmas_after: List.new(),
-        changes: 0 as Int64,
-        last_insert_rowid: 0 as Int64,
-    }
+    side_effect(0_i64, 0_i64, [])
 }
 
 // -----------------------------------------------------------------------------
@@ -89,9 +93,9 @@ public fn side_effect_zero() -> SideEffect {
 public type RunResult is {
     /// "loom" or "c-sqlite" — used purely for reporting.
     end_label: Text,
-    status: RunStatus,
-    rows: List<DifferentialResultRow>,
-    effects: SideEffect,
+    public(in core.database.sqlite.native.differential) status: RunStatus,
+    public(in core.database.sqlite.native.differential) rows: List<DifferentialResultRow>,
+    public(in core.database.sqlite.native.differential) effects: SideEffect,
     /// Wall-clock the case took.
     public(in core.database.sqlite.native.differential) elapsed_ns: Int64,
 }
