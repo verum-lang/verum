@@ -925,9 +925,14 @@ impl VbcCodegen {
             }
             let Some(actual) = self.callable_argument_witness(function, index, argument, expected, |id| bindings.get(id))? else { continue; };
             let id = slot.ok_or_else(|| invalid("generic argument has no declared slot"))?;
-            if !self.bind_source_declaration(&TypeRef::Generic(id), &actual, bindings) {
+            // The caller supplied this witness explicitly. A normalization for
+            // value compatibility must not turn `Source<Key>` into `Source<Int>`.
+            if !self.declared_type_in_scope(&actual)
+                || bindings.get(id).is_some_and(|bound| bound != &actual)
+            {
                 return Err(invalid("explicit generic argument conflicts with its declared witness"));
             }
+            bindings.bind(id, actual);
         }
         Ok(())
     }
@@ -935,17 +940,21 @@ impl VbcCodegen {
     /// An in-scope callee shadows every module declaration, even when its
     /// result cannot be recovered. The outer option records that distinction.
     pub(super) fn lexical_call_result(&self, expr: &Expr) -> Option<Option<TypeRef>> {
+        self.lexical_call_output(expr, false)
+    }
+
+    fn lexical_call_output(&self, expr: &Expr, awaited: bool) -> Option<Option<TypeRef>> {
         let ExprKind::Call { func, .. } = &expr.kind else { return None };
         let ExprKind::Path(path) = &Self::normalized_place(func).kind else { return None };
         let name = path.as_ident()?;
         self.ctx.lookup_var(name.as_str())?;
-        let result = self.declared_expression_result(func, None, 0, 0).and_then(|ty| match ty {
-            TypeRef::Function { return_type, .. } => Some(*return_type),
-            TypeRef::Generic(id) => self.ctx.registers.callable_bound_signatures.get(&id).and_then(|signature| {
-                let TypeRef::Function { return_type, .. } = signature else { return None };
-                Some((**return_type).clone())
-            }),
-            _ => None,
+        let result = self.declared_expression_result(func, None, 0, 0).and_then(|ty| {
+            let signature = match &ty {
+                TypeRef::Generic(id) => self.ctx.registers.callable_bound_signatures.get(id)?,
+                _ => &ty,
+            };
+            let TypeRef::Function { is_async, return_type, .. } = signature else { return None };
+            (!awaited || *is_async).then(|| (**return_type).clone())
         });
         Some(result)
     }
@@ -968,12 +977,35 @@ impl VbcCodegen {
         expected: Option<&TypeRef>,
         depth: usize,
     ) -> Option<TypeRef> {
+        self.source_call_output(expr, expected, depth, false)
+    }
+
+    /// An eager async callable produces its declared output at the first await.
+    /// A synchronous factory may return a Future that has a separate poll output.
+    pub(super) fn eager_call_output(
+        &self, expr: &Expr, expected: Option<&TypeRef>, depth: usize,
+    ) -> CodegenResult<Option<TypeRef>> {
+        if depth >= 64 { return Ok(None); }
+        if let Some(output) = self.source_call_output(expr, expected, depth, true) {
+            return Ok(Some(output));
+        }
+        self.bound_async_method_output(expr).transpose()
+    }
+
+    fn source_call_output(
+        &self, expr: &Expr, expected: Option<&TypeRef>, depth: usize, awaited: bool,
+    ) -> Option<TypeRef> {
         if depth >= 64 {
             return None;
         }
-        if let Some(result) = self.lexical_call_result(expr) {
+        if let Some(result) = self.lexical_call_output(expr, awaited) {
             return result;
         }
+        let output = |function: &FunctionInfo, owner: Option<&TypeRef>,
+                      type_args: &[verum_ast::ty::GenericArg], args: &[Expr]| {
+            if awaited && !function.is_async { return None; }
+            self.source_call_result(function, owner, type_args, args, expected, depth)
+        };
         let (name, type_args, args) = match &expr.kind {
             ExprKind::Call {
                 func,
@@ -981,7 +1013,7 @@ impl VbcCodegen {
                 args,
             } => {
                 if let Some(function) = self.selected_function_path(func).ok()? {
-                    return self.source_call_result(function, None, type_args, args, expected, depth);
+                    return output(function, None, type_args, args);
                 }
                 let ExprKind::Path(path) = &func.kind else {
                     return None;
@@ -1000,11 +1032,11 @@ impl VbcCodegen {
                     // A bare nominal can be specialized by the surrounding
                     // call. Explicit Self always denotes this implementation.
                     if Self::named_place_binding(receiver) != Some("Self")
-                        && let Some(result) = self.source_call_result(callable, None, type_args, args, expected, depth)
+                        && let Some(result) = output(callable, None, type_args, args)
                     {
                         return Some(result);
                     }
-                    return self.source_call_result(callable, Some(&owner), type_args, args, expected, depth);
+                    return output(callable, Some(&owner), type_args, args);
                 }
                 if let ExprKind::Path(path) = &receiver.kind
                     && let Some(ident) = path.as_ident()
@@ -1016,20 +1048,20 @@ impl VbcCodegen {
                     if callable.param_names.first().is_some_and(|name| name == "self") {
                         return None;
                     }
-                    return self.source_call_result(callable, None, type_args, args, expected, depth);
+                    return output(callable, None, type_args, args);
                 }
                 if let Some(receiver) = self.source_expression_declaration(receiver, None, depth + 1) {
                     if let Some((function, owner)) = self.declared_static_receiver_method(&receiver, method.as_str(), args.len()).ok()? {
-                        return self.source_call_result(function, Some(&owner), type_args, args, expected, depth);
+                        return output(function, Some(&owner), type_args, args);
                     }
                     let selected = self.declared_receiver_method(
                         &receiver, method.name.as_str(), args.len() + 1,
                     ).ok()??;
                     return match selected {
                         super::expressions::index_projection::DeclaredReceiverMethod::Function(function, owner) =>
-                            self.source_call_result(function, Some(&owner), type_args, args, expected, depth),
+                            output(function, Some(&owner), type_args, args),
                         super::expressions::index_projection::DeclaredReceiverMethod::Protocol(member) =>
-                            (type_args.is_empty() && !member.is_async).then_some(member.output),
+                            (type_args.is_empty() && member.is_async == awaited).then_some(member.output),
                     };
                 }
                 // Dotted free functions and static methods use the same source
@@ -1041,7 +1073,7 @@ impl VbcCodegen {
             _ => return None,
         };
         let function = self.lookup_source_function(&name, args.len())?;
-        self.source_call_result(function, None, type_args, args, expected, depth)
+        output(function, None, type_args, args)
     }
 
     pub(super) fn source_call_result(

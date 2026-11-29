@@ -68,15 +68,15 @@ fn run(body: &str, expected: i64) {
     for bootstrap in [false, true] {
         let module = compile(body, bootstrap)
             .unwrap_or_else(|error| panic!("bootstrap={bootstrap}: {error}"));
-        let module = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
-        let entry = module
-            .find_function_by_name("future_declarations.probe")
-            .unwrap();
-        let result = Interpreter::new(Arc::new(module))
-            .execute_function(entry)
-            .unwrap_or_else(|error| panic!("bootstrap={bootstrap}: {error}"));
-        assert!(result.is_int(), "bootstrap={bootstrap}: {result:?}");
-        assert_eq!(result.as_i64(), expected, "bootstrap={bootstrap}");
+        let decoded = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+        for (route, module) in [("source", module), ("serialized", decoded)] {
+            let entry = module.find_function_by_name("future_declarations.probe").unwrap();
+            let result = Interpreter::new(Arc::new(module))
+                .execute_function(entry)
+                .unwrap_or_else(|error| panic!("{route} bootstrap={bootstrap}: {error}"));
+            assert!(result.is_int(), "{route} bootstrap={bootstrap}: {result:?}");
+            assert_eq!(result.as_i64(), expected, "{route} bootstrap={bootstrap}");
+        }
     }
 }
 
@@ -86,6 +86,39 @@ fn refuse(body: &str, message: &str) {
             .expect_err("missing/conflicting declaration must refuse compilation");
         assert!(error.contains(message), "bootstrap={bootstrap}: {error}");
     }
+}
+
+#[test]
+fn awaited_calls_preserve_the_selected_payload_for_methods_and_owned_parameters() {
+    run(
+        r#"
+type Packet<T> is { value: T };
+implement<T> Packet<T> {
+    fn take(self) -> T { self.value }
+}
+async fn packet<T>(value: T) -> Packet<T> { Packet { value: value } }
+fn unpack<T>(packet: Packet<T>) -> T { packet.value }
+async fn delayed(value: Int) -> Ready<Int> { Ready { value: value } }
+fn ready_value(value: Int) -> Ready<Int> { Ready { value: value } }
+async fn probe() -> Int {
+    let nested = delayed(7).await;
+    packet(23).await.take() + unpack(packet(4).await) + nested.await + ready_value(3).await
+}
+        "#,
+        37,
+    );
+}
+
+#[test]
+fn an_awaited_call_cannot_claim_an_incompatible_return_type() {
+    refuse(
+        r#"
+async fn number() -> Int { 37 }
+async fn wrong() -> Bool { number().await }
+fn probe() -> Int { 0 }
+        "#,
+        "awaited call output conflicts with its contextual declaration",
+    );
 }
 
 #[test]

@@ -26367,12 +26367,35 @@ impl VbcCodegen {
     /// at the handler level so recursive `.await` chains don't
     /// blow the stack. Full state-machine lowering is V2.
     fn compile_await(&mut self, inner: &Expr, demand: ResultDemand, span: verum_ast::Span) -> CodegenResult<Option<Reg>> {
-        let expected = if self.ctx.expected_value_span == Some(span) {
-            self.ctx.expected_value_type.clone().or_else(|| self.ctx.current_return_type_full.as_ref()
-                .and_then(|name| self.semantic_type_in_current_scope(name)))
-        } else if demand.is_callable_return() {
-            self.ctx.function_return_type_name.as_ref().and_then(|name| self.semantic_type_in_current_scope(name))
-        } else { None };
+        let expected = self.result_declaration(span, demand).or_else(|| {
+            if self.ctx.expected_value_span == Some(span) {
+                self.ctx.current_return_type_full.as_ref()
+                    .and_then(|name| self.semantic_type_in_current_scope(name))
+            } else {
+                None
+            }
+        });
+        let call = Self::normalized_place(inner);
+        let eager = match self.eager_call_output(call, None, 0)? {
+            Some(output) => Some(output),
+            None if expected.is_some() => self.eager_call_output(call, expected.as_ref(), 0)?,
+            None => None,
+        };
+        if let Some(output) = eager {
+            let output = self.body_declaration_type(&output)
+                .ok_or_else(|| CodegenError::internal("awaited call has no complete output declaration"))?;
+            if let Some(expected) = expected.as_ref()
+                && self.body_declaration_type(expected).as_ref() != Some(&output)
+            {
+                return Err(CodegenError::internal(format!(
+                    "awaited call output conflicts with its contextual declaration: expected {expected:?}, found {output:?}"
+                )));
+            }
+            self.ctx.declared_result_types.insert(span, Some(output));
+            let reg = self.compile_expr(inner)?.or_internal("awaited call has no value")?;
+            self.ctx.emit(Instruction::AsyncYield);
+            return Ok(Some(reg));
+        }
         if let Some(poll) = self.resolve_protocol_poll(inner, expected.as_ref())? {
             self.ctx.declared_result_types.insert(span, Some(poll.output_type.clone()));
             let owned = Self::future_is_owned(inner);
@@ -26380,9 +26403,6 @@ impl VbcCodegen {
                 else { self.compile_unary(UnOp::RefMut, inner)? }
                 .or_internal("Future await has no value")?;
             return self.compile_protocol_future_await(future, poll, owned);
-        }
-        if let Some(output) = self.bound_async_method_output(Self::normalized_place(inner)).transpose()? {
-            self.ctx.declared_result_types.insert(span, Some(output));
         }
         let task_reg = self
             .compile_expr(inner)?

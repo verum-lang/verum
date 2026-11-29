@@ -193,8 +193,12 @@ impl VbcCodegen {
             ExprKind::Block(block) | ExprKind::Unsafe(block) =>
                 self.ctx.declared_result_types.get(&block.span).cloned().flatten(),
             ExprKind::Cast { ty, .. } => self.source_type_in_current_scope(ty),
-            ExprKind::Match { .. } | ExprKind::Select { .. } | ExprKind::Await(_) =>
+            ExprKind::Match { .. } | ExprKind::Select { .. } =>
                 self.ctx.declared_result_types.get(&expr.span).cloned().flatten(),
+            ExprKind::Await(inner) => match self.ctx.declared_result_types.get(&expr.span) {
+                Some(declared) => declared.clone(),
+                None => self.eager_call_output(Self::normalized_place(inner), None, depth + 1).ok()?,
+            },
             ExprKind::Try(inner) => {
                 if let Some(result) = self.ctx.declared_result_types.get(&expr.span) {
                     return result.clone();
