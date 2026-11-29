@@ -23,7 +23,7 @@ use super::ffi::{FfiLowering, ffi_subop_to_calling_convention};
 use super::runtime::RuntimeLowering;
 use super::types::RefTier;
 use super::target_triple::{target_is_aarch64, target_is_darwin, target_is_x86_64};
-use super::vbc_lowering::is_primitive_type_name;
+use super::vbc_lowering::{coerce_to_bool, is_primitive_type_name};
 use super::well_known_types::{WellKnownType as WKT, WellKnownTypeExt};
 use verum_common::well_known_types::type_names as tn;
 
@@ -3510,13 +3510,8 @@ fn lower_instruction_impl<'ctx>(
         }
 
         Instruction::JmpIf { cond, offset } => {
-            let cond_val = as_i64(ctx, ctx.get_register(cond.0)?, "cond_val")?;
-            // Truncate i64 condition to i1 for branch and llvm.expect
             let i1_type = ctx.llvm_context().bool_type();
-            let mut cond_i1 = ctx
-                .builder()
-                .build_int_truncate(cond_val, i1_type, "cond_i1")
-                .or_llvm_err()?;
+            let mut cond_i1 = coerce_to_bool(ctx, ctx.get_register(cond.0)?, "cond_i1")?;
             // Apply pending branch hint via llvm.expect.i1(i1 %cond, i1 %expected)
             if let Some(expected) = ctx.pending_branch_hint.take() {
                 use verum_llvm::intrinsics::Intrinsic;
@@ -3548,13 +3543,8 @@ fn lower_instruction_impl<'ctx>(
         }
 
         Instruction::JmpNot { cond, offset } => {
-            let cond_val = as_i64(ctx, ctx.get_register(cond.0)?, "cond_val")?;
-            // Truncate i64 condition to i1 for branch and llvm.expect
             let i1_type = ctx.llvm_context().bool_type();
-            let mut cond_i1 = ctx
-                .builder()
-                .build_int_truncate(cond_val, i1_type, "cond_i1")
-                .or_llvm_err()?;
+            let mut cond_i1 = coerce_to_bool(ctx, ctx.get_register(cond.0)?, "cond_i1")?;
             // Apply pending branch hint via llvm.expect.i1
             if let Some(expected) = ctx.pending_branch_hint.take() {
                 use verum_llvm::intrinsics::Intrinsic;

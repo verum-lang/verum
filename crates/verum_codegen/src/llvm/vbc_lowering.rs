@@ -652,36 +652,24 @@ pub struct VbcToLlvmLowering<'ctx> {
 /// pointer values (e.g. from C runtime string-comparison calls) or float
 /// values. Calling `into_int_value()` on those panics, so we handle every
 /// possible LLVM value kind explicitly.
-fn coerce_to_bool<'ctx>(
+pub(super) fn coerce_to_bool<'ctx>(
     ctx: &FunctionContext<'_, 'ctx>,
     val: BasicValueEnum<'ctx>,
     name: &str,
 ) -> Result<verum_llvm::values::IntValue<'ctx>> {
     let bool_type = ctx.types().bool_type(); // i1
-    let i64_type = ctx.types().i64_type();
     match val {
         BasicValueEnum::IntValue(iv) => {
             let bw = iv.get_type().get_bit_width();
             if bw == 1 {
                 Ok(iv)
             } else {
-                // Non-zero → true. Truncate to i1 (keeps the LSB which is
-                // the boolean value for well-formed VBC).
                 ctx.builder()
-                    .build_int_truncate(iv, bool_type, name)
+                    .build_int_compare(IntPredicate::NE, iv, iv.get_type().const_zero(), name)
                     .or_llvm_err()
             }
         }
-        BasicValueEnum::PointerValue(pv) => {
-            // ptr != null → true
-            let as_int = ctx
-                .builder()
-                .build_ptr_to_int(pv, i64_type, &format!("{}_p2i", name))
-                .or_llvm_err()?;
-            ctx.builder()
-                .build_int_truncate(as_int, bool_type, name)
-                .or_llvm_err()
-        }
+        BasicValueEnum::PointerValue(pv) => ctx.builder().build_is_not_null(pv, name).or_llvm_err(),
         BasicValueEnum::FloatValue(fv) => {
             // float != 0.0 → true
             let zero = ctx.types().f64_type().const_float(0.0);

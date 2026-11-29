@@ -163,6 +163,58 @@ fn capture_refusal_keeps_its_recovery_handler_reachable() {
 }
 
 #[test]
+fn integer_branch_conditions_observe_every_bit() {
+    use verum_vbc::{
+        Instruction as I, Value,
+        instruction::{BinaryIntOp, Reg},
+    };
+
+    let mut module = compile("fn probe(word: Int) -> Int { word }");
+    let entry = module.find_function_by_name("probe").unwrap();
+    assert_eq!(module.functions.len(), 1);
+    let function = &mut module.functions[entry.0 as usize];
+    // Each branch contributes a different bit when the input is nonzero.
+    let body = [
+        I::LoadI { dst: Reg(1), value: 1 },
+        I::LoadI { dst: Reg(2), value: 0 },
+        I::JmpIf { cond: Reg(0), offset: 2 },
+        I::LoadI { dst: Reg(1), value: 0 },
+        I::JmpNot { cond: Reg(0), offset: 2 },
+        I::LoadI { dst: Reg(2), value: 2 },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(3), a: Reg(1), b: Reg(2) },
+        I::Ret { value: Reg(3) },
+    ];
+    module.bytecode.clear();
+    function.register_count = 4;
+    function.bytecode_offset = 0;
+    function.bytecode_length =
+        verum_vbc::bytecode::encode_instructions_with_fixup(&body, &mut module.bytecode) as u32;
+    function.instructions = Some(body.into());
+    let wire =
+        attach_bodies(deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap());
+    let cases = [(0, 0), (1, 3), (2, 3), (-4, 3), (1_i64 << 34, 3)];
+    for module in [module, wire] {
+        let mut vm = Interpreter::try_new_validated(Arc::new(module.clone())).unwrap();
+        for (word, expected) in cases {
+            let value = vm
+                .execute_function_with_args(entry, &[Value::from_i64(word)])
+                .unwrap();
+            assert_eq!(value.as_i64(), expected, "{word}");
+        }
+        native_library::with_library(&module, &[("probe", "integer_branch")], |library| {
+            // SAFETY: the generated adapter preserves the declaration (Int) -> Int.
+            let probe = unsafe {
+                library.get::<unsafe extern "C" fn(i64) -> i64>(b"integer_branch")
+            }.unwrap();
+            for (word, expected) in cases {
+                // SAFETY: the library containing this typed entry remains loaded.
+                assert_eq!(unsafe { probe(word) }, expected, "{word}");
+            }
+        });
+    }
+}
+
+#[test]
 fn fused_integer_branches_use_instruction_targets_on_both_edges() {
     use verum_vbc::{Instruction as I, instruction::CompareOp};
     let mut module = compile(
