@@ -123,6 +123,18 @@ implement Spki {
     public(in core.security.x509) fn subject_key_octets(&self) -> &[Byte] { self.key_octets.as_slice() }
 
     public(in core.security.x509) fn parsed_key(&self) -> &SubjectPublicKey { &self.public_key }
+
+    /// Transfer the unsigned big-endian modulus and exponent of an RSA key.
+    public(in core) fn into_rsa_components(self) -> Maybe<(List<Byte>, List<Byte>)> {
+        let Spki { public_key, .. } = self;
+        match public_key {
+            SubjectPublicKey.Rsa(parts) => {
+                let SpkiRsaPublicKey { modulus, exponent } = parts;
+                Maybe.Some((modulus, exponent))
+            }
+            _ => Maybe.None,
+        }
+    }
 }
 
 // =============================================================================

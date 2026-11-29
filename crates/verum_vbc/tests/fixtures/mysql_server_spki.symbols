@@ -1,0 +1,11 @@
+base/result.vr Result<T,E>.map Result<T,E>.is_err
+base/mod.vr Text
+collections/list.vr Clone@List<T>.clone PartialEq@List<T>.eq
+base/primitives.vr Clone@Byte.clone PartialEq@Byte.eq Clone@UInt32.clone PartialEq@UInt32.eq
+security/x509/spki.vr SubjectPublicKey SpkiRsaPublicKey EcPublicKeyBytes Ed25519PublicKeyBytes Ed448PublicKeyBytes X25519PublicKeyBytes X448PublicKeyBytes Spki Spki.into_rsa_components parse_spki decode_public_key decode_rsa decode_ec_uncompressed strip_leading_zero copy_fixed_32 copy_fixed_56 copy_fixed_57
+security/x509/algorithm.vr PublicKeyAlg EcNamedCurve parse_public_key_alg consume_null_or_absent expect_absent_params drain
+security/x509/oid.vr Oid Oid.from PartialEq@Oid.eq ec_public_key ec_curve_p256 ec_curve_p384 ec_curve_p521 rsa_encryption x25519 x448 ed25519 ed448
+encoding/der.vr TagClass Tag DerErrorKind DerError BitString DerReader err BitString.into_parts DerReader.new DerReader.remaining DerReader.is_at_end DerReader.skip_to_end DerReader.position DerReader.buffer_copy_region DerReader.peek_element_span DerReader.expect_end DerReader.peek_byte DerReader.take_byte DerReader.take_bytes DerReader.read_tag_length DerReader.read_universal DerReader.read_integer_raw DerReader.read_null DerReader.read_bit_string DerReader.read_oid DerReader.read_sequence DerReader.peek_tag TAG_INTEGER TAG_BIT_STRING TAG_NULL TAG_OID TAG_SEQUENCE DerReader.subreader
+collections/mod.vr List
+text/text.vr Text Text.from Text.new Clone@Text.clone
+intrinsics/runtime/text.vr text_copy text_adopt_owned
