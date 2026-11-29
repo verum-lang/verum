@@ -1256,14 +1256,12 @@ implement Resolver {
         self
     }
 
-    /// Get effective nameservers (use defaults if none configured).
-    fn effective_nameservers(&self) -> &List<Ipv4Addr> {
-        if self.nameservers.is_empty() {
-            // Return static default (can't return local in this fn).
-            &self.nameservers
-        } else {
-            &self.nameservers
+    fn effective_nameservers(&self, system: &mut List<Ipv4Addr>) -> &List<Ipv4Addr> {
+        if !self.nameservers.is_empty() {
+            return &self.nameservers;
         }
+        *system = read_system_nameservers();
+        &*system
     }
 
     /// Perform a raw DNS query over UDP.
@@ -1413,11 +1411,8 @@ implement Resolver {
 
     /// Direct resolution without search domains.
     fn resolve_direct(&self, hostname: &Text) -> Result<List<IpAddr>, DnsError> {
-        let nameservers = if self.nameservers.is_empty() {
-            read_system_nameservers()
-        } else {
-            self.nameservers.clone()
-        };
+        let mut system: List<Ipv4Addr> = List.new();
+        let nameservers = self.effective_nameservers(&mut system);
 
         if nameservers.is_empty() {
             return Result.Err(DnsError.NetworkError("no nameservers configured".to_text()));
@@ -1427,7 +1422,7 @@ implement Resolver {
         let mut last_err = DnsError.NotFound;
 
         // Try each nameserver.
-        for ns in &nameservers {
+        for ns in nameservers {
             let server = SocketAddr.new_v4(*ns, DNS_PORT);
             // Query for A records.
             match self.query_nameserver(hostname, &server, DNS_TYPE_A) {
@@ -1473,11 +1468,8 @@ implement Resolver {
     public fn query(&self, name: &Text, record_type: DnsRecordType) -> Result<List<DnsRecordEntry>, DnsError> {
         let qtype = record_type.to_wire();
 
-        let nameservers = if self.nameservers.is_empty() {
-            read_system_nameservers()
-        } else {
-            self.nameservers.clone()
-        };
+        let mut system: List<Ipv4Addr> = List.new();
+        let nameservers = self.effective_nameservers(&mut system);
 
         if nameservers.is_empty() {
             return Result.Err(DnsError.NetworkError("no nameservers configured".to_text()));
@@ -1780,12 +1772,7 @@ public async fn lookup_host_async(hostname: &Text) -> Result<List<IpAddr>, DnsEr
     }
 
     // Use async UDP for DNS query.
-    let resolver = Resolver.system();
-    let nameservers = if resolver.nameservers.is_empty() {
-        read_system_nameservers()
-    } else {
-        resolver.nameservers.clone()
-    };
+    let nameservers = read_system_nameservers();
 
     if nameservers.is_empty() {
         return Result.Err(DnsError.NetworkError("no nameservers configured".to_text()));
@@ -2020,6 +2007,27 @@ fn test_resolver_builder() {
     assert_eq(resolver.nameservers.len(), 2);
     assert_eq(resolver.timeout_ms, 3000);
     assert_eq(resolver.retries, 2);
+}
+
+@test
+fn test_effective_nameservers() {
+    let resolver = Resolver.new()
+        .nameserver_ip(Ipv4Addr.new(192, 0, 2, 73))
+        .nameserver_ip(Ipv4Addr.new(198, 51, 100, 19));
+    let mut system: List<Ipv4Addr> = List.new();
+    {
+        let configured = resolver.effective_nameservers(&mut system);
+        assert_eq(configured.len(), 2);
+        assert_eq(configured[0].to_u32(), 0xC0000249);
+        assert_eq(configured[1].to_u32(), 0xC6336413);
+    }
+    assert(system.is_empty());
+
+    let unconfigured = Resolver.new();
+    let defaults = unconfigured.effective_nameservers(&mut system);
+    assert(!defaults.is_empty());
+    assert_eq(defaults.len(), system.len());
+    assert_eq(defaults[0].to_u32(), system[0].to_u32());
 }
 
 @test
