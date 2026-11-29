@@ -347,16 +347,10 @@ fn connect_with_optional_replication(
         Maybe.None       => {}
     }
     let payload = startup(&params);
-    if let Result.Err(error) = write_all(&mut conn.stream, payload.as_slice()) {
-        conn.stream.tcp_mut().drop();
-        return Result.Err(error);
-    }
+    write_all(&mut conn.stream, payload.as_slice())?;
 
     conn.state = PcsAuthenticating;
-    if let Result.Err(error) = drive_until_ready(&mut conn, config) {
-        conn.stream.tcp_mut().drop();
-        return Result.Err(error);
-    }
+    drive_until_ready(&mut conn, config)?;
     Result.Ok(conn)
 }
 
@@ -1524,7 +1518,7 @@ implement PgConnection {
     public fn set_recv_timeout_ms(&mut self, timeout_ms: Maybe<Int>)
         -> Result<(), DbError>
     {
-        match self.stream.tcp_mut().set_read_timeout(timeout_ms) {
+        match self.stream.set_read_timeout(timeout_ms) {
             Result.Ok(())  => Result.Ok(()),
             Result.Err(_)  => Result.Err(DbError.Adapter(AdapterSpecific.new(
                 AdPostgres,
@@ -1877,8 +1871,6 @@ implement PgConnection {
         let payload = terminate();
         let _ = write_all(&mut self.stream, payload.as_slice());
         self.state = PcsClosed;
-        // Terminate closes the server session; release our socket as well.
-        self.stream.tcp_mut().drop();
         Result.Ok(())
     }
 }
