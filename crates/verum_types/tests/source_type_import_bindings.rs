@@ -9,6 +9,38 @@ fn check(source: &str, providers: &[(&str, &str)]) -> List<Text> {
     check_in("cog", source, providers)
 }
 
+#[test]
+fn range_operators_construct_the_declaring_record_under_shadowing() {
+    let protocols = "public type Iterator is protocol { type Item; };
+        public type IntoIterator is protocol { type Item; type IntoIter: Iterator<Item = Self.Item>; };
+        public type Range<T> is { current: T, end: T, inclusive: Bool };
+        implement Iterator for Range<Int> { type Item = Int; }
+        implement<I: Iterator> IntoIterator for I { type Item = I.Item; type IntoIter = I; }";
+    let providers = [
+        ("core.base.iterator", protocols),
+        ("other", "public type Range<T> is { public marker: T };"),
+    ];
+    let source = "mount core.base.iterator.{Range as Interval, Iterator, IntoIterator};
+        mount other.Range;
+        fn observe(bytes: &[Byte]) {}
+        fn slice(bytes: &[Byte]) { observe(&bytes[1..]); observe(&bytes[0..=1]); }
+        fn inclusive() -> Interval<Int> { 2..=5 }
+        fn total() -> Int {
+            let mut result = 0;
+            for i in 0..2 { result += i; }
+            for i in inclusive() { result += i; }
+            result
+        }";
+    let errors = check(source, &providers);
+    assert!(errors.is_empty(), "{errors:?}");
+    let foreign = source.replace("fn inclusive() -> Interval<Int>", "fn inclusive() -> Range<Int>");
+    assert!(!check(&foreign, &providers).is_empty(), "foreign Range captured the literal");
+    for providers in [providers.as_slice(), &[]] {
+        let errors = check("fn visit() { for x in true..false {} }", providers);
+        assert!(!errors.is_empty(), "Boolean range iterated without a witness");
+    }
+}
+
 fn check_in(owner: &str, source: &str, providers: &[(&str, &str)]) -> List<Text> {
     let mut registry = ModuleRegistry::new();
     for (owner, body) in providers.iter().chain(std::iter::once(&(owner, source))) {

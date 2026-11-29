@@ -4912,7 +4912,7 @@ impl TypeChecker {
         let ExprKind::Range {
             start,
             end,
-            inclusive,
+            ..
         } = &expr.kind
         else {
             unreachable!()
@@ -4931,10 +4931,20 @@ impl TypeChecker {
             (None, Some(end_expr)) => self.synth_expr(end_expr)?.ty,
             (None, None) => Type::Var(TypeVar::fresh()),
         };
-        Ok(InferResult::new(Type::Generic {
-            name: Self::range_literal_constructor(*inclusive).into(),
-            args: vec![elem_ty].into(),
-        }))
+        // Both operators construct the same record. Its inclusive field is a
+        // value, while the element type and methods belong to the declaration.
+        let role = WKT::Range;
+        let args = List::from_single(elem_ty);
+        if let Some(owner) = role.canonical_archive_modules().first() {
+            let key = Self::source_type_declaration_key(owner, role.as_str());
+            let in_source = self.registered_type_declaration(owner, role.as_str()).is_some();
+            let in_archive = self.core_metadata.as_ref().and_then(|metadata| metadata.types.get(&key))
+                .is_some_and(|descriptor| Self::metadata_declaring_key(descriptor) == key);
+            if in_source || in_archive {
+                return Ok(InferResult::new(Type::Named { path: Self::text_to_path(&key), args }));
+            }
+        }
+        Ok(InferResult::new(Type::Generic { name: role.as_str().into(), args }))
     }
 
     /// A mutable fact from outside a loop is unavailable on its back edge.
@@ -6443,10 +6453,6 @@ impl TypeChecker {
         Ok(InferResult::new(func_ty))
     }
 
-    fn range_literal_constructor(inclusive: bool) -> &'static str {
-        if inclusive { "RangeInclusive" } else { WKT::Range.as_str() }
-    }
-
     /// Resolve the same synchronous iteration contract for loops and comprehensions.
     fn synchronous_iteration_item(&mut self, iter: &Expr, ty: &Type) -> Result<Type> {
         let ty = self.unifier.apply(ty);
@@ -6462,9 +6468,11 @@ impl TypeChecker {
         // Grammar-produced ranges retain their endpoint type across bindings.
         // Imported nominal declarations carry their owner and cannot claim this constructor.
         if let Type::Generic { name, args } = &ty
-            && [Self::range_literal_constructor(false), Self::range_literal_constructor(true)]
-                .contains(&name.as_str())
+            && name.as_str() == WKT::Range.as_str()
             && let [element] = args.as_slice()
+            && self.get_type_name(element).is_some_and(|name| {
+                verum_common::well_known_types::type_names::is_integer_type(&name)
+            })
         {
             return Ok(element.clone());
         }
@@ -9605,12 +9613,12 @@ impl TypeChecker {
             if let Some(element) = self.contiguous_range_element(&resolved_main, arr.span)? {
                 // Both inclusive and exclusive bounds are integer offsets into
                 // contiguous storage. The index expression was evaluated once.
-                let Type::Generic { args, .. } = &index_ty else {
+                let Some([endpoint]) = index_ty.nominal_arguments() else {
                     return Err(TypeError::InvalidIndex {
                         message: "range expression has no bound type".into(), span: index.span,
                     });
                 };
-                self.unifier.unify(&args[0], &Type::int(), index.span)?;
+                self.unifier.unify(endpoint, &Type::int(), index.span)?;
                 let slice = Type::slice(element);
                 if usage == IndexUse::ExplicitRangeBorrow { return Ok(InferResult::new(slice)); }
                 self.track_reference_borrow(expr, false, expr.span)?;

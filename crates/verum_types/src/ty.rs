@@ -1500,13 +1500,14 @@ impl Type {
         Ok((renamed, scoped))
     }
 
-    pub fn bind_params(head: &Type, recv: &Type) -> Map<Text, Type> {
-        fn args_of(t: &Type) -> Option<&List<Type>> {
-            match t {
-                Type::Named { args, .. } | Type::Generic { args, .. } => Some(args),
-                _ => None,
-            }
+    pub(crate) fn nominal_arguments(&self) -> Option<&[Type]> {
+        match self {
+            Type::Named { args, .. } | Type::Generic { args, .. } => Some(args.as_slice()),
+            _ => None,
         }
+    }
+
+    pub fn bind_params(head: &Type, recv: &Type) -> Map<Text, Type> {
         fn bare_name(t: &Type) -> Option<Text> {
             match t {
                 Type::Named { path, args } if args.is_empty() => {
@@ -1526,7 +1527,7 @@ impl Type {
             }
         }
         let mut subst: Map<Text, Type> = Map::new();
-        if let (Some(params), Some(actuals)) = (args_of(head), args_of(recv)) {
+        if let (Some(params), Some(actuals)) = (head.nominal_arguments(), recv.nominal_arguments()) {
             for (p, a) in params.iter().zip(actuals.iter()) {
                 if let Some(n) = bare_name(p) {
                     subst.insert(n, a.clone());
