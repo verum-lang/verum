@@ -31,15 +31,26 @@ use super::bytecode_io::read_reg;
 use super::path_ops_runtime::extract_string_if_text;
 use super::string_helpers::alloc_string_value;
 use crate::interpreter::script_engine::{
-    HandleMagic, ScriptEngine, ScriptError, ScriptOutcome, ScriptSession, ScriptValueOwned,
+    HandleMagic, HostCallable, ScriptEngine, ScriptError, ScriptOutcome, ScriptSession, ScriptValueOwned,
     ScriptWorld,
 };
+use crate::{drop_plan::DropPlan, types::{TypeId, TypeRef}};
 use crate::value::Value;
 
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn engine_error(message: &str) -> InterpreterError {
     InterpreterError::Panic { message: message.into() }
+}
+
+fn host_callback_signature() -> TypeRef {
+    let int = TypeRef::Concrete(TypeId::INT);
+    TypeRef::Function {
+        is_async: false,
+        params: vec![int.clone()],
+        return_type: Box::new(int),
+        contexts: Default::default(),
+    }
 }
 
 fn next_engine_id(counter: &AtomicU64) -> InterpreterResult<u64> {
@@ -128,9 +139,21 @@ pub(in super::super) fn handle_script_engine_free(
     let engine_reg = read_reg(state)?;
     let value = state.get_reg(engine_reg);
     let owner = engine_owner(state, value)?;
-    let lease = lease_engine(&owner)?;
+    let mut lease = lease_engine(&owner)?;
+    let plan = DropPlan::Callable { signature: host_callback_signature() };
+    for registered in lease.host_fns.values() {
+        super::cbgr::validate_typed_drop(state, registered.resolve(state)?, &plan)?;
+    }
     state.script_engines.remove(&engine_id(value)?);
-    drop(lease);
+    // Retire the engine before a captured destructor can re-enter. Each
+    // installed handle still owes its release when another destructor traps.
+    let mut result = Ok(());
+    for (_, registered) in lease.host_fns.drain() {
+        let release = registered.resolve(state)
+            .and_then(|callback| super::cbgr::execute_typed_drop(state, callback, &plan));
+        result = result.and(release);
+    }
+    result?;
     Ok(DispatchResult::Continue)
 }
 
@@ -925,7 +948,22 @@ pub(in super::super) fn handle_script_engine_register(
     let fn_reg = read_reg(state)?;
     let callable = state.get_reg(fn_reg);
     let owner = engine_owner(state, state.get_reg(engine_reg))?;
-    lease_engine(&owner)?.register_callable(name, callable, state)?;
+    let mut engine = lease_engine(&owner)?;
+    let signature = host_callback_signature();
+    let (callable, receipt) = state.heap.persistent_callable(&state.module, callable, &signature)?;
+    let registration = HostCallable::from_host(state, callable)?;
+    let previous = engine.host_fns.get(&name).map(|previous| previous.resolve(state)).transpose()?;
+    let plan = DropPlan::Callable { signature: signature.clone() };
+    if let Some(previous) = previous {
+        super::cbgr::validate_typed_drop(state, previous, &plan)?;
+    }
+    if let Some(receipt) = receipt {
+        state.heap.retain_callable(receipt)?;
+    }
+    engine.host_fns.insert(name, registration);
+    if let Some(previous) = previous {
+        super::cbgr::execute_typed_drop(state, previous, &plan)?;
+    }
     Ok(DispatchResult::Continue)
 }
 

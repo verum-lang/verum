@@ -14,6 +14,9 @@ pub fn source_unit(path: &str, symbols: &str, index: usize) -> Module {
     let mut unit = FastParser::new()
         .parse_module_str(&source, FileId::new(index as u32 + 1))
         .unwrap();
+    if symbols == "*" {
+        return unit;
+    }
     let selected = |name: &str| symbols.split_whitespace().any(|symbol| symbol == name);
     let keep_requirement = |owner: &str, item: &ProtocolItem| {
         let prefix = format!("{owner}#");

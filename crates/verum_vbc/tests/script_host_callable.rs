@@ -12,6 +12,10 @@ use verum_vbc::{
     types::{TypeId, TypeParamDescriptor, TypeParamId, TypeRef},
 };
 
+#[allow(dead_code)]
+#[path = "fixtures/list_storage.rs"]
+mod list_storage;
+
 fn compile(source: &str) -> Result<VbcModule, String> {
     let ast = Parser::new(source).parse_module().map_err(|e| format!("{e:?}"))?;
     VbcCodegen::with_config(CodegenConfig::new("script_callable"))
@@ -50,25 +54,127 @@ const CAPTURED: &str = "fn make() -> fn(Int) -> Int { let offset = 8; |x: Int| x
 #[test]
 fn standard_library_engine_preserves_opaque_ids_and_callbacks() {
     install_compiler_hook(Arc::new(compile));
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let path = root.join("core/script/engine.vr");
-    let source = std::fs::read_to_string(&path).unwrap() + r#"
+    let source = r#"module script_client;
+        mount core.script.engine.{Engine, ScriptResult, ScriptValue};
         fn probe() -> Int {
             let engine = Engine.new();
             let offset = 8;
             engine.register("callback", |x: Int| x + offset);
             match engine.eval("fn main() -> Int { @intrinsic(\"script_host_call_int\", \"callback\", 34) }") {
                 ScriptResult.Ok(ScriptValue.Int(value)) => value,
+                ScriptResult.Err(message) => panic(message),
                 _ => -1,
             }
         }
     "#;
+    let module = list_storage::source_module_with_dependencies(source, false, &[
+        ("collections/map.vr", "Map Slot"),
+        ("base/protocols.vr", "Hash Hasher Eq PartialEq"),
+        ("intrinsics/runtime/scripting.vr", "*"),
+        ("script/engine.vr", "*"),
+    ]);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [module, wire] {
+        let entry = module.find_function_by_name("script_client.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(42));
+    }
+}
+
+#[test]
+fn mounted_script_result_requires_the_declared_collection_destructor() {
+    let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
+    let path = core.join("script/engine.vr");
+    let source = std::fs::read_to_string(&path).unwrap();
     let ast = Parser::new(&source).parse_module().unwrap();
-    let module = VbcCodegen::new().compile_module_with_mounts(
-        &ast, path.to_str().unwrap(), root.join("core").to_str().unwrap(),
-    ).unwrap();
-    let entry = module.find_function_by_unique_bare_suffix("probe").unwrap();
-    assert_eq!(Interpreter::new(Arc::new(module)).execute_function(entry).unwrap().as_i64(), 42);
+    let module = VbcCodegen::new()
+        .compile_module_with_mounts(&ast, path.to_str().unwrap(), core.to_str().unwrap())
+        .unwrap();
+    let declaration = |name: &str, owner: &str| {
+        module.types.iter().find(|declaration| {
+            module.get_string(declaration.name) == Some(name)
+                && declaration.origin_module.and_then(|id| module.get_string(id)) == Some(owner)
+        }).unwrap()
+    };
+    let result = declaration("ScriptResult", "core.script.engine");
+    let list_drop = declaration("List", "core.collections.list").drop_fn.unwrap();
+    assert!(module.get_function(module.resolved_function_id(list_drop)).is_none());
+    let error = verum_vbc::drop_plan::build(&module, &TypeRef::Concrete(result.id)).unwrap_err();
+    assert_eq!(error.as_str(), format!("typed destruction of List refers to missing Drop function {list_drop}"));
+}
+
+#[test]
+fn replacing_and_closing_registered_callbacks_retires_their_owned_environments() {
+    let module = compile(r#"
+        fn create() -> Int { @intrinsic("script_engine_new") }
+        fn capture(n: Int) -> fn(Int) -> Int { |x: Int| x + n }
+        fn install(e: Int, f: fn(Int) -> Int) {
+            @intrinsic("script_engine_register", e, "callback", f);
+        }
+        fn incompatible(x: Float) -> Float { x }
+        fn replace_with_incompatible(e: Int) {
+            @intrinsic("script_engine_register", e, "callback", incompatible);
+        }
+        fn close(e: Int) { @intrinsic("script_engine_free", e); }
+    "#).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [module, wire] {
+        let entry = |name| module.find_function_by_unique_bare_suffix(name).unwrap();
+        let (create, capture, install, close) =
+            (entry("create"), entry("capture"), entry("install"), entry("close"));
+        let incompatible = entry("replace_with_incompatible");
+        let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+        let engine = vm.execute_function(create).unwrap();
+        let first = vm.call(capture, &[Value::from_i64(8)]).unwrap();
+        vm.call(install, &[engine, first]).unwrap();
+        assert!(vm.state.heap.contains(first.as_ptr()));
+        let error = vm.call(incompatible, &[engine]).unwrap_err().to_string();
+        assert!(error.contains("does not match the parameter signature"), "{error}");
+        assert!(vm.state.heap.contains(first.as_ptr()));
+        let second = vm.call(capture, &[Value::from_i64(9)]).unwrap();
+        vm.call(install, &[engine, second]).unwrap();
+        assert!(!vm.state.heap.contains(first.as_ptr()));
+        assert!(vm.state.heap.contains(second.as_ptr()));
+        vm.call(close, &[engine]).unwrap();
+        assert!(!vm.state.heap.contains(second.as_ptr()));
+        assert!(vm.call(close, &[engine]).unwrap_err().to_string().contains("foreign or expired"));
+    }
+}
+
+#[test]
+fn callback_registration_requires_ownership_of_a_witnessed_environment() {
+    let mut module = compile(r#"
+        fn factory<T>() -> fn(Int) -> Int { |x: Int| x + 1 }
+        fn main() {
+            let e: Int = @intrinsic("script_engine_new");
+            @intrinsic("script_engine_register", e, "callback", factory<Int>());
+        }
+    "#).unwrap();
+    let factory = module.find_function_by_unique_bare_suffix("factory").unwrap();
+    let function = &mut module.functions[factory.0 as usize];
+    let body = function.instructions.as_mut().unwrap();
+    let owned = body.iter_mut().find_map(|instruction| match instruction {
+        Instruction::NewClosure { owns_captures, captures, lexical_types, .. }
+            if captures.is_empty() && !lexical_types.is_empty() => Some(owns_captures),
+        _ => None,
+    }).expect("the generic function must produce an environment with a lexical witness");
+    assert!(*owned);
+    *owned = false;
+    let start = module.bytecode.len();
+    verum_vbc::bytecode::encode_instructions_with_fixup(body, &mut module.bytecode);
+    function.bytecode_offset = start as u32;
+    function.bytecode_length = (module.bytecode.len() - start) as u32;
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [module, wire] {
+        let entry = module.find_function_by_unique_bare_suffix("main").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+        let error = vm.execute_function(entry).unwrap_err().to_string();
+        assert!(error.contains("persistent callable requires an owned environment"), "{error}");
+    }
 }
 
 #[test]

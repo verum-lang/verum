@@ -63,6 +63,23 @@ impl Heap {
         self.check_callable(module, value, expected, true)
     }
 
+    /// A persistent registration can retain an owned environment or store a
+    /// function identity that needs no captures or lexical witnesses.
+    pub(crate) fn persistent_callable(&self, module: &VbcModule, value: Value, expected: &TypeRef)
+        -> InterpreterResult<(Value, Option<CallableOwner>)>
+    {
+        let owner = self.validate_callable(module, value, expected)?;
+        if owner.is_some() || value.is_func_ref() {
+            return Ok((value, owner));
+        }
+        let receipt = self.callables.get(&(value.as_ptr::<u8>() as usize))
+            .ok_or_else(|| invalid("persistent callable has no producer receipt"))?;
+        if !receipt.capture_types.is_empty() || !receipt.lexical_types.is_empty() {
+            return Err(invalid("persistent callable requires an owned environment"));
+        }
+        Ok((Value::from_function(receipt.function), None))
+    }
+
     /// Invocation borrows a live environment. Only copying or destroying a
     /// captured environment needs its producer's independent owner counter.
     pub(crate) fn validate_callable_call(&self, module: &VbcModule, value: Value, expected: &TypeRef)

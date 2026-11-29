@@ -273,6 +273,18 @@ impl HostCallable {
         Ok(allocation)
     }
 
+    pub(super) fn from_host(host: &InterpreterState, value: Value) -> InterpreterResult<Self> {
+        let allocation = Self::inspect(host, value)?;
+        Ok(Self {
+            value,
+            origin: Some(HostCallableOrigin {
+                lifetime: Arc::downgrade(&host.host_callable_lifetime),
+                module: Arc::downgrade(&host.module),
+                allocation,
+            }),
+        })
+    }
+
     pub(crate) fn resolve(&self, host: &InterpreterState) -> InterpreterResult<Value> {
         if let Some(origin) = &self.origin {
             if !origin.lifetime.ptr_eq(&Arc::downgrade(&host.host_callable_lifetime))
@@ -294,8 +306,8 @@ impl HostCallable {
 pub struct ScriptEngine {
     config: InterpreterConfig,
     globals: HashMap<String, ScriptValueOwned>,
-    /// Host callables retain their environments and lexical type evidence.
-    host_fns: HashMap<String, HostCallable>,
+    /// Host-call targets. The VBC engine handle owns a typed copy of each registration.
+    pub(super) host_fns: HashMap<String, HostCallable>,
     /// Capability grants enforced on each run (see [`ScriptCaps`]).
     caps: ScriptCaps,
     cancel: Arc<AtomicBool>,
@@ -363,19 +375,12 @@ impl ScriptEngine {
         });
     }
 
-    /// Register a callable owned by `host`. The engine retains its value, not
-    /// the host itself; invocation requires the same live host and module.
+    /// Register a host-owned callable for synchronous re-entry. The embedding
+    /// caller keeps its environment live and supplies the same host on invocation.
     pub fn register_callable(
         &mut self, name: impl Into<String>, callable: Value, host: &InterpreterState,
     ) -> InterpreterResult<()> {
-        let allocation = HostCallable::inspect(host, callable)?;
-        self.host_fns.insert(name.into(), HostCallable {
-            value: callable,
-            origin: Some(HostCallableOrigin {
-                lifetime: Arc::downgrade(&host.host_callable_lifetime),
-                module: Arc::downgrade(&host.module), allocation,
-            }),
-        });
+        self.host_fns.insert(name.into(), HostCallable::from_host(host, callable)?);
         Ok(())
     }
 

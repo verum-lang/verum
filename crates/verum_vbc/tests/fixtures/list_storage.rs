@@ -6,6 +6,9 @@ use verum_ast::{
 };
 use verum_fast_parser::FastParser;
 
+#[path = "../support/selected_stdlib.rs"]
+mod selected_stdlib;
+
 pub const RETAIN_OWNERSHIP: &str =
     include_str!("../../../../core-tests/collections/list/retain_ownership_test.vr");
 pub const RETAIN_PROBES: &[&str] = &[
@@ -72,6 +75,14 @@ fn is_header(item: &verum_ast::Item) -> bool {
 }
 
 pub fn source_module(source: &str, rename_methods: bool) -> verum_vbc::VbcModule {
+    source_module_with_dependencies(source, rename_methods, &[])
+}
+
+pub fn source_module_with_dependencies(
+    source: &str,
+    rename_methods: bool,
+    dependencies: &[(&str, &str)],
+) -> verum_vbc::VbcModule {
     let parser = FastParser::new();
     let mut files = 0..;
     let mut parse = |source: &str| {
@@ -216,7 +227,10 @@ pub fn source_module(source: &str, rename_methods: bool) -> verum_vbc::VbcModule
     });
     let mut collections = parse(include_str!("../../../../core/collections/mod.vr"));
     collections.items.retain(is_header);
-    let units = [
+    let dependencies: verum_common::List<_> = dependencies.iter().map(|(path, symbols)| {
+        selected_stdlib::source_unit(path, symbols, files.next().unwrap() as usize)
+    }).collect();
+    let units: verum_common::List<_> = [
         &root,
         &collections,
         &protocols,
@@ -227,8 +241,11 @@ pub fn source_module(source: &str, rename_methods: bool) -> verum_vbc::VbcModule
         &arithmetic,
         &primitives,
         &core,
-        &ast,
-    ];
+    ]
+    .into_iter()
+    .chain(dependencies.iter())
+    .chain(std::iter::once(&ast))
+    .collect();
     let mut codegen = VbcCodegen::new();
     codegen.register_builtin_variants();
     codegen.register_stdlib_constants();
