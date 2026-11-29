@@ -1338,7 +1338,7 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     // the owners of an outer one. The outer packet stays in this call until
     // the original handler executes its rethrow.
     let pending = state.current_exception.take();
-    let dropped = execute_typed_drop(state, value, &plan);
+    let dropped = execute_drop_plan(state, value, &plan, pending.is_some());
     if let Some(original) = pending {
         super::exceptions::discard_unread_panic(state)?;
         state.current_exception = Some(original);
@@ -1570,6 +1570,12 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
 pub(super) fn execute_typed_drop(state: &mut InterpreterState, value: Value, plan: &crate::drop_plan::DropPlan)
     -> InterpreterResult<()>
 {
+    execute_drop_plan(state, value, plan, false)
+}
+
+fn execute_drop_plan(state: &mut InterpreterState, value: Value, plan: &crate::drop_plan::DropPlan,
+    unwinding: bool) -> InterpreterResult<()>
+{
     use crate::drop_plan::DropPlan;
     let mut work = verum_common::List::new();
     let mut budget = state.config.typed_copy_limits.max_work;
@@ -1644,7 +1650,7 @@ pub(super) fn execute_typed_drop(state: &mut InterpreterState, value: Value, pla
             }
             continue;
         }
-        if let DropPlan::Glue { function, type_args, .. } = &plan {
+        if let DropPlan::Glue { owner, function, type_args, .. } = &plan {
             typed_drop_fields(state, value, &plan)?;
             // SAFETY: the declared receiver and its complete extent were validated above.
             let generation = unsafe { (*value.as_ptr::<heap::ObjectHeader>()).generation };
@@ -1653,7 +1659,13 @@ pub(super) fn execute_typed_drop(state: &mut InterpreterState, value: Value, pla
             // The method borrows self. The owning drop retires its outer storage
             // after the call, including when the destructor raises an exception.
             release_drop_owner(state, value, generation)?;
-            result?;
+            if let Err(error) = result {
+                if !unwinding || super::panic_runtime::panic_class_message(&error).is_none() {
+                    return Err(error);
+                }
+                let name = state.module.display_type_ref(&crate::TypeRef::Concrete(*owner));
+                state.writeln_stderr(&format!("Exception in Drop for {name} during unwind: {error}"));
+            }
         } else if let Some((payload, fields)) = typed_drop_fields(state, value, &plan)? {
             let pointer = value.as_ptr::<heap::ObjectHeader>();
             // SAFETY: typed_drop_fields established this complete live owner.

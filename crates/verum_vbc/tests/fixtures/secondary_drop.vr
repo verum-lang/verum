@@ -1,0 +1,41 @@
+module core.base.protocols;
+mount core.intrinsics.control.panic_impl;
+
+fn retirement(digit: Int) -> Int {
+    static mut ORDER: Int = 0;
+    if digit < 0 { ORDER = 0; }
+    if digit > 0 { ORDER = ORDER * 10 + digit; }
+    ORDER
+}
+
+type affine Fragile is { digit: Int };
+implement Drop for Fragile {
+    fn drop(&mut self) {
+        let _ = retirement(self.digit);
+        if self.digit == 3 { throw 99; }
+        if self.digit == 2 { panic_impl("release failed", "secondary.vr", 12, 7); }
+        let handled: Int = try { throw 81 } recover |_inner| { 1 };
+        if handled != 1 { throw 82; }
+    }
+}
+
+type affine Pair is { first: Fragile, second: Fragile };
+fn fail(earlier: Fragile, pair: Pair) -> Int { throw 17 }
+fn finish(earlier: Fragile, later: Fragile) -> Int { 1 }
+
+fn unhandled() -> Int {
+    fail(Fragile { digit: 1 }, Pair {
+        first: Fragile { digit: 3 }, second: Fragile { digit: 2 },
+    })
+}
+
+fn observe_recovery() -> Int {
+    let _ = retirement(-1);
+    let observed: Int = try { unhandled() }
+        recover |cause| { if cause == 17 { retirement(0) } else { -1 } };
+    if observed != 321 { return 40; }
+    let ordinary: Int = try { finish(Fragile { digit: 1 }, Fragile { digit: 3 }) }
+        recover |_error| { 5 };
+    if ordinary != 5 || retirement(0) != 32131 { return 41; }
+    73
+}
