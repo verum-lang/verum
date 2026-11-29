@@ -37,6 +37,13 @@ fn main() {
     assert(conn.tx_status() is TxInTransaction);
     conn.close_prepared(&mixed).unwrap();
     let good = conn.prepare(&"SELECT 71::bigint").unwrap();
+    let mut surplus: List<Maybe<TypedValue>> = List.new();
+    surplus.push(Maybe.Some(TypedValue.TvInt4(1)));
+    match conn.execute_prepared_typed(&good, &surplus) {
+        Result.Err(DbError.EncodeFailed { fault: _ }) => {},
+        _ => panic("unexpected parameter count did not return its encoding error"),
+    }
+    assert(conn.state() is PcsReady);
     let good_rows = conn.execute_prepared_typed(&good, &empty).unwrap().rows;
     assert_eq(good_rows.len(), 1);
     match &good_rows[0][0] {

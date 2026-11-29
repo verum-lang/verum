@@ -1,4 +1,8 @@
-mount core.database.postgres.wire.frontend.{ssl_request, cancel_request};
+mount core.database.postgres.wire.frontend.{
+    StartupParams, startup, ssl_request, cancel_request, parse, bind,
+    describe_statement, describe_portal, close_statement, close_portal, execute,
+    simple_query, flush, sync, terminate, copy_done, copy_fail, sasl_initial_response,
+};
 
 fn expect_packet(actual: &[Byte], expected: &[Byte]) {
     assert_eq(actual.len(), expected.len());
@@ -15,4 +19,50 @@ fn ssl_and_cancel_requests_preserve_codes_and_keys_in_network_order() {
     expect_packet(ssl_request().as_slice(), ssl.as_slice());
     let cancel: List<Byte> = [0, 0, 0, 16, 4, 210, 22, 46, 1, 35, 69, 103, 255, 255, 255, 254];
     expect_packet(cancel_request(0x01234567, -2).as_slice(), cancel.as_slice());
+}
+
+@test
+fn startup_preserves_default_and_optional_parameters() {
+    let defaults = StartupParams.new("u");
+    expect_packet(startup(&defaults).as_slice(),
+        b"\0\0\0\x44\0\x03\0\0user\0u\0application_name\0verum-spindle\0client_encoding\0UTF8\0\0");
+    let configured = StartupParams.new("u").with_database("db")
+        .with_application_name("app").with_replication("database");
+    expect_packet(startup(&configured).as_slice(),
+        b"\0\0\0\x5b\0\x03\0\0user\0u\0database\0db\0application_name\0app\0client_encoding\0UTF8\0replication\0database\0\0");
+}
+
+@test
+fn parse_and_bind_preserve_oids_formats_empty_values_and_null() {
+    let oids: [Int; 2] = [23, 17];
+    expect_packet(parse(&"s", &"select retry", &oids[..]).as_slice(),
+        b"P\0\0\0\x1ds\0select retry\0\0\x02\0\0\0\x17\0\0\0\x11");
+
+    let mut params: List<Maybe<List<Byte>>> = List.new();
+    let data: List<Byte> = [100, 97, 116, 97];
+    let empty: List<Byte> = [];
+    params.push(Maybe.Some(data));
+    params.push(Maybe.Some(empty));
+    params.push(Maybe.None);
+    let formats: [Int; 1] = [1];
+    let result_formats: [Int; 2] = [0, 1];
+    expect_packet(bind(&"", &"s", &formats[..], &params, &result_formats[..]).as_slice(),
+        b"B\0\0\0\x23\0s\0\0\x01\0\x01\0\x03\0\0\0\x04data\0\0\0\0\xff\xff\xff\xff\0\x02\0\0\0\x01");
+}
+
+@test
+fn control_messages_preserve_tags_and_payloads() {
+    expect_packet(describe_statement(&"s").as_slice(), b"D\0\0\0\x07Ss\0");
+    expect_packet(describe_portal(&"p").as_slice(), b"D\0\0\0\x07Pp\0");
+    expect_packet(close_statement(&"s").as_slice(), b"C\0\0\0\x07Ss\0");
+    expect_packet(close_portal(&"p").as_slice(), b"C\0\0\0\x07Pp\0");
+    expect_packet(execute(&"p", 257).as_slice(), b"E\0\0\0\x0ap\0\0\0\x01\x01");
+    expect_packet(simple_query(&"select 1").as_slice(), b"Q\0\0\0\x0dselect 1\0");
+    expect_packet(sasl_initial_response(&"m", b"xyz").as_slice(), b"p\0\0\0\x0dm\0\0\0\0\x03xyz");
+    expect_packet(sasl_initial_response(&"m", b"").as_slice(), b"p\0\0\0\x0am\0\0\0\0\0");
+    expect_packet(copy_fail(&"error").as_slice(), b"f\0\0\0\x0aerror\0");
+    expect_packet(copy_done().as_slice(), b"c\0\0\0\x04");
+    expect_packet(flush().as_slice(), b"H\0\0\0\x04");
+    expect_packet(sync().as_slice(), b"S\0\0\0\x04");
+    expect_packet(terminate().as_slice(), b"X\0\0\0\x04");
 }

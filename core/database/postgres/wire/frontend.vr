@@ -4,10 +4,8 @@
 // Spec: postgresql.org/docs/16/protocol-message-formats.html
 //
 
-// Pure encoders — every function returns the wire bytes ready to be
-// shipped to the socket. The closure-based `frame` helper takes care
-// of length-self-adjustment, so every payload builder writes only
-// the post-length body.
+// Each encoder writes its payload, then frame_payload prefixes the wire length
+// and the message tag for messages after startup.
 // =============================================================================
 
 @arch_module(
@@ -20,8 +18,7 @@ module core.database.postgres.wire.frontend;
 mount base.{Text, Maybe, None, Some};
 mount collections.List;
 mount core.database.common.types.WireBuf;
-mount core.database.postgres.wire.frame.{frame, frame_payload};
-mount core.database.postgres.wire.frame.frame_untagged;
+mount core.database.postgres.wire.frame.frame_payload;
 mount core.database.postgres.wire.types.{
     FE_QUERY, FE_PARSE, FE_BIND, FE_DESCRIBE, FE_EXECUTE, FE_FLUSH,
     FE_SYNC, FE_TERMINATE, FE_CLOSE, FE_PASSWORD,
@@ -57,8 +54,8 @@ implement StartupParams {
         StartupParams {
             user: user,
             database: Maybe.None,
-            application_name: "verum-spindle".clone(),
-            client_encoding: "UTF8".clone(),
+            application_name: "verum-spindle",
+            client_encoding: "UTF8",
             replication: Maybe.None,
         }
     }
@@ -77,36 +74,24 @@ implement StartupParams {
 }
 
 public fn startup(params: &StartupParams) -> List<Byte> {
-    let user = params.user.clone();
-    let app_name = params.application_name.clone();
-    let client_enc = params.client_encoding.clone();
-    let database = params.database.clone();
-    let replication = params.replication.clone();
-    frame_untagged(|buf: &mut WireBuf| {
-        buf.put_i32_be(PROTO_V3_0);
-        buf.put_cstr(&"user".clone());
-        buf.put_cstr(&user);
-        match database {
-            Maybe.Some(db) => {
-                buf.put_cstr(&"database".clone());
-                buf.put_cstr(&db);
-            }
-            Maybe.None => {}
-        }
-        buf.put_cstr(&"application_name".clone());
-        buf.put_cstr(&app_name);
-        buf.put_cstr(&"client_encoding".clone());
-        buf.put_cstr(&client_enc);
-        match replication {
-            Maybe.Some(r) => {
-                buf.put_cstr(&"replication".clone());
-                buf.put_cstr(&r);
-            }
-            Maybe.None => {}
-        }
-        // Empty key terminates the parameter list.
-        buf.put_u8(0);
-    })
+    let mut payload = WireBuf.new();
+    payload.put_i32_be(PROTO_V3_0);
+    payload.put_cstr(&"user");
+    payload.put_cstr(&params.user);
+    if let Maybe.Some(database) = &params.database {
+        payload.put_cstr(&"database");
+        payload.put_cstr(database);
+    }
+    payload.put_cstr(&"application_name");
+    payload.put_cstr(&params.application_name);
+    payload.put_cstr(&"client_encoding");
+    payload.put_cstr(&params.client_encoding);
+    if let Maybe.Some(mode) = &params.replication {
+        payload.put_cstr(&"replication");
+        payload.put_cstr(mode);
+    }
+    payload.put_u8(0);
+    frame_payload(0 as Byte, payload.as_bytes())
 }
 
 // -----------------------------------------------------------------------------
@@ -117,20 +102,20 @@ public fn startup(params: &StartupParams) -> List<Byte> {
 /// server replies with a single byte (`'S'` accept / `'N'` decline)
 /// outside the normal frame stream.
 public fn ssl_request() -> List<Byte> {
-    frame_untagged(|buf: &mut WireBuf| {
-        buf.put_i32_be(80877103);    // 0x04D2162F  (SSL request magic)
-    })
+    let mut payload = WireBuf.new();
+    payload.put_i32_be(80877103);
+    frame_payload(0 as Byte, payload.as_bytes())
 }
 
 /// Cancel a running query. Sent on a *separate* TCP connection using
 /// the (process_id, secret_key) pair captured from the original
 /// startup handshake's BackendKeyData.
 public fn cancel_request(process_id: Int, secret_key: Int) -> List<Byte> {
-    frame_untagged(|buf: &mut WireBuf| {
-        buf.put_i32_be(80877102);    // 0x04D2162E  (CancelRequest magic)
-        buf.put_i32_be(process_id);
-        buf.put_i32_be(secret_key);
-    })
+    let mut payload = WireBuf.new();
+    payload.put_i32_be(80877102);
+    payload.put_i32_be(process_id);
+    payload.put_i32_be(secret_key);
+    frame_payload(0 as Byte, payload.as_bytes())
 }
 
 // -----------------------------------------------------------------------------
@@ -139,10 +124,9 @@ public fn cancel_request(process_id: Int, secret_key: Int) -> List<Byte> {
 // -----------------------------------------------------------------------------
 
 public fn simple_query(sql: &Text) -> List<Byte> {
-    let s = sql.clone();
-    frame(FE_QUERY, |buf: &mut WireBuf| {
-        buf.put_cstr(&s);
-    })
+    let mut payload = WireBuf.new();
+    payload.put_cstr(sql);
+    frame_payload(FE_QUERY, payload.as_bytes())
 }
 
 // -----------------------------------------------------------------------------
@@ -151,7 +135,7 @@ public fn simple_query(sql: &Text) -> List<Byte> {
 // -----------------------------------------------------------------------------
 
 public fn terminate() -> List<Byte> {
-    frame(FE_TERMINATE, |_buf: &mut WireBuf| {})
+    frame_payload(FE_TERMINATE, b"")
 }
 
 // -----------------------------------------------------------------------------
@@ -159,7 +143,7 @@ public fn terminate() -> List<Byte> {
 // -----------------------------------------------------------------------------
 
 public fn sync() -> List<Byte> {
-    frame(FE_SYNC, |_buf: &mut WireBuf| {})
+    frame_payload(FE_SYNC, b"")
 }
 
 // -----------------------------------------------------------------------------
@@ -168,7 +152,7 @@ public fn sync() -> List<Byte> {
 // -----------------------------------------------------------------------------
 
 public fn flush() -> List<Byte> {
-    frame(FE_FLUSH, |_buf: &mut WireBuf| {})
+    frame_payload(FE_FLUSH, b"")
 }
 
 // -----------------------------------------------------------------------------
@@ -193,17 +177,16 @@ public fn copy_data(bytes: &[Byte]) -> List<Byte> {
 /// CopyDone (`c`) — terminate a COPY FROM stream successfully.
 /// Server then emits CommandComplete + ReadyForQuery.
 public fn copy_done() -> List<Byte> {
-    frame(FE_COPY_DONE, |_buf: &mut WireBuf| {})
+    frame_payload(FE_COPY_DONE, b"")
 }
 
 /// CopyFail (`f`) — abort a COPY FROM stream with an error message.
 /// `reason` is logged server-side and propagated to the client as
 /// ErrorResponse.
 public fn copy_fail(reason: &Text) -> List<Byte> {
-    let s = reason.clone();
-    frame(FE_COPY_FAIL, |buf: &mut WireBuf| {
-        buf.put_cstr(&s);
-    })
+    let mut payload = WireBuf.new();
+    payload.put_cstr(reason);
+    frame_payload(FE_COPY_FAIL, payload.as_bytes())
 }
 
 // -----------------------------------------------------------------------------
@@ -215,15 +198,13 @@ public fn password_message(payload: &[Byte]) -> List<Byte> {
 }
 
 /// SASL initial response: mechanism name + NUL + 4-byte BE length +
-/// initial-response bytes (or `-1` for empty).
+/// initial-response bytes. An empty initial response has length zero.
 public fn sasl_initial_response(mechanism: &Text, initial_response: &[Byte]) -> List<Byte> {
-    let mech = mechanism.clone();
-    let body = bytes_to_list(initial_response);
-    frame(FE_PASSWORD, |buf: &mut WireBuf| {
-        buf.put_cstr(&mech);
-        buf.put_i32_be(body.len() as Int);
-        buf.put_bytes(body.as_slice());
-    })
+    let mut payload = WireBuf.new();
+    payload.put_cstr(mechanism);
+    payload.put_i32_be(initial_response.len() as Int);
+    payload.put_bytes(initial_response);
+    frame_payload(FE_PASSWORD, payload.as_bytes())
 }
 
 /// SASL response: subsequent client SCRAM messages after the initial.
@@ -253,19 +234,16 @@ public fn sasl_response(client_message: &[Byte]) -> List<Byte> {
 /// `param_oids` empty to let the server infer parameter types (it
 /// will then send `ParameterDescription` after Sync).
 public fn parse(name: &Text, sql: &Text, param_oids: &[Int]) -> List<Byte> {
-    let n = name.clone();
-    let q = sql.clone();
-    let oids = ints_to_list(param_oids);
-    frame(FE_PARSE, |buf: &mut WireBuf| {
-        buf.put_cstr(&n);
-        buf.put_cstr(&q);
-        buf.put_u16_be(oids.len() as Int);
-        let mut i = 0;
-        while i < oids.len() as Int {
-            buf.put_i32_be(oids[i]);
-            i = i + 1;
-        }
-    })
+    let mut payload = WireBuf.new();
+    payload.put_cstr(name);
+    payload.put_cstr(sql);
+    payload.put_u16_be(param_oids.len() as Int);
+    let mut i = 0;
+    while i < param_oids.len() as Int {
+        payload.put_i32_be(param_oids[i]);
+        i = i + 1;
+    }
+    frame_payload(FE_PARSE, payload.as_bytes())
 }
 
 /// Bind — bind values to a previously-parsed statement.
@@ -286,121 +264,67 @@ public fn bind(
     params: &List<Maybe<List<Byte>>>,
     result_formats: &[Int],
 ) -> List<Byte> {
-    let p = portal.clone();
-    let s = stmt_name.clone();
-    let pf = ints_to_list(param_formats);
-    let rf = ints_to_list(result_formats);
-    let owned_params = clone_params(params);
-    frame(FE_BIND, |buf: &mut WireBuf| {
-        buf.put_cstr(&p);
-        buf.put_cstr(&s);
-        // Param formats
-        buf.put_u16_be(pf.len() as Int);
-        let mut i = 0;
-        while i < pf.len() as Int {
-            buf.put_u16_be(pf[i]);
-            i = i + 1;
-        }
-        // Param values
-        buf.put_u16_be(owned_params.len() as Int);
-        let mut k = 0;
-        while k < owned_params.len() as Int {
-            match &owned_params[k] {
-                Maybe.None    => { buf.put_i32_be(-1); }
-                Maybe.Some(v) => {
-                    buf.put_i32_be(v.len() as Int);
-                    buf.put_bytes(v.as_slice());
-                }
-            }
-            k = k + 1;
-        }
-        // Result formats
-        buf.put_u16_be(rf.len() as Int);
-        let mut j = 0;
-        while j < rf.len() as Int {
-            buf.put_u16_be(rf[j]);
-            j = j + 1;
-        }
-    })
+    let mut payload = WireBuf.new();
+    payload.put_cstr(portal);
+    payload.put_cstr(stmt_name);
+    put_formats(&mut payload, param_formats);
+    payload.put_u16_be(params.len() as Int);
+    let mut i = 0;
+    while i < params.len() as Int {
+        let bytes: Maybe<&[Byte]> = match &params[i] {
+            Maybe.Some(value) => Maybe.Some(value.as_slice()),
+            Maybe.None => Maybe.None,
+        };
+        payload.put_lp_bytes(bytes);
+        i = i + 1;
+    }
+    put_formats(&mut payload, result_formats);
+    frame_payload(FE_BIND, payload.as_bytes())
 }
 
 /// Describe — kind 'S' (statement) or 'P' (portal).
 public fn describe_statement(name: &Text) -> List<Byte> {
-    let n = name.clone();
-    frame(FE_DESCRIBE, |buf: &mut WireBuf| {
-        buf.put_u8(0x53);     // 'S'
-        buf.put_cstr(&n);
-    })
+    named_object_frame(FE_DESCRIBE, 0x53, name)
 }
 
 public fn describe_portal(name: &Text) -> List<Byte> {
-    let n = name.clone();
-    frame(FE_DESCRIBE, |buf: &mut WireBuf| {
-        buf.put_u8(0x50);     // 'P'
-        buf.put_cstr(&n);
-    })
+    named_object_frame(FE_DESCRIBE, 0x50, name)
 }
 
 /// Execute — run a portal until it produces `max_rows` rows (0 = all).
 public fn execute(portal: &Text, max_rows: Int) -> List<Byte> {
-    let p = portal.clone();
-    frame(FE_EXECUTE, |buf: &mut WireBuf| {
-        buf.put_cstr(&p);
-        buf.put_i32_be(max_rows);
-    })
+    let mut payload = WireBuf.new();
+    payload.put_cstr(portal);
+    payload.put_i32_be(max_rows);
+    frame_payload(FE_EXECUTE, payload.as_bytes())
 }
 
 /// Close — kind 'S' (statement) or 'P' (portal). Caller picks one
 /// per the slot they want to release; the server emits CloseComplete.
 public fn close_statement(name: &Text) -> List<Byte> {
-    let n = name.clone();
-    frame(FE_CLOSE, |buf: &mut WireBuf| {
-        buf.put_u8(0x53);
-        buf.put_cstr(&n);
-    })
+    named_object_frame(FE_CLOSE, 0x53, name)
 }
 
 public fn close_portal(name: &Text) -> List<Byte> {
-    let n = name.clone();
-    frame(FE_CLOSE, |buf: &mut WireBuf| {
-        buf.put_u8(0x50);
-        buf.put_cstr(&n);
-    })
+    named_object_frame(FE_CLOSE, 0x50, name)
 }
 
 // -----------------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------------
 
-fn ints_to_list(xs: &[Int]) -> List<Int> {
-    let mut out: List<Int> = List.new();
+fn put_formats(payload: &mut WireBuf, formats: &[Int]) {
+    payload.put_u16_be(formats.len() as Int);
     let mut i = 0;
-    while i < xs.len() {
-        out.push(xs[i]);
+    while i < formats.len() as Int {
+        payload.put_u16_be(formats[i]);
         i = i + 1;
     }
-    out
 }
 
-fn clone_params(src: &List<Maybe<List<Byte>>>) -> List<Maybe<List<Byte>>> {
-    let mut out: List<Maybe<List<Byte>>> = List.new();
-    let mut i = 0;
-    while i < src.len() as Int {
-        match &src[i] {
-            Maybe.None    => out.push(Maybe.None),
-            Maybe.Some(v) => out.push(Maybe.Some(v.clone())),
-        }
-        i = i + 1;
-    }
-    out
-}
-
-fn bytes_to_list(buf: &[Byte]) -> List<Byte> {
-    let mut out: List<Byte> = List.new();
-    let mut i = 0;
-    while i < buf.len() {
-        out.push(buf[i]);
-        i = i + 1;
-    }
-    out
+fn named_object_frame(tag: Byte, kind: Int, name: &Text) -> List<Byte> {
+    let mut payload = WireBuf.new();
+    payload.put_u8(kind);
+    payload.put_cstr(name);
+    frame_payload(tag, payload.as_bytes())
 }
