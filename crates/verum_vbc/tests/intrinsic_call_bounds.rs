@@ -105,6 +105,17 @@ fn moving_heap_storage_does_not_invoke_the_stored_value() {
 }
 
 #[test]
+fn cbgr_block_allocation_excludes_suspension() {
+    for name in ["cbgr_alloc", "cbgr_alloc_zeroed"] {
+        let mut operation = lookup_intrinsic(name).unwrap().intrinsic.clone();
+        operation.name = "other_surface_name";
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Synchronous);
+        operation.strategy = lookup_intrinsic("drop_in_place").unwrap().intrinsic.strategy.clone();
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Unknown);
+    }
+}
+
+#[test]
 fn list_storage_operations_exclude_suspension_without_certifying_element_cleanup() {
     for name in ["null_ptr", "null_ptr_mut"] {
         assert_eq!(lookup_intrinsic(name).unwrap().intrinsic.call_bound(), IntrinsicCallBound::Pure);

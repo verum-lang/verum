@@ -1633,6 +1633,9 @@ impl Intrinsic {
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::TextAdoptOwned | InlineSequenceId::TextReleaseStorage,
             )
+            // CBGR issues raw storage and constructs the allocation result on
+            // the calling stack. Neither tier runs a user allocation callback.
+            | CodegenStrategy::InlineSequence(InlineSequenceId::CbgrAlloc | InlineSequenceId::CbgrAllocZeroed)
             // These operations compute or compare addresses without accessing the pointee.
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::PtrOffset | InlineSequenceId::PtrSubSeq | InlineSequenceId::PtrIsNull,
