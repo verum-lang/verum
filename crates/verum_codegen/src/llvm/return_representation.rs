@@ -34,6 +34,8 @@ pub(super) enum Representation {
     Sum(TypeId, List<(u32, List<Representation>)>),
     Allocation(usize),
     Test(Heap<Representation>, u32),
+    /// A discriminant checked on this particular live register.
+    RegisterTest(Reg, u32),
 }
 use Representation as R;
 const MAX_FACT_NODES: usize = 512;
@@ -171,7 +173,7 @@ impl R {
                 }
                 // A native local cannot outlive its issuing frame. A forwarded
                 // caller slot enters through the Parameter substitution above.
-                R::MutableLocalSlot | R::SharedLocalSlot | R::Allocation(_) | R::Test(..) => R::Unknown,
+                R::MutableLocalSlot | R::SharedLocalSlot | R::Allocation(_) | R::Test(..) | R::RegisterTest(..) => R::Unknown,
                 leaf => leaf.clone(),
             })
         }
@@ -302,12 +304,31 @@ impl State {
         expand(self, value, &mut Nodes(MAX_FACT_NODES), 0).unwrap_or(R::Unknown)
     }
     fn put(&mut self, reg: Reg, value: R) {
+        // A copied boolean still describes the old source word once that
+        // register is rebound. No later branch may narrow its replacement.
+        self.registers.retain(|_, fact| !matches!(fact, R::RegisterTest(source, _) if *source == reg));
         self.parameter_origins.remove(&reg.0);
         if let R::Parameter(index, _) = value {
             self.parameter_origins.entry(reg.0).or_default().insert(index);
         }
         self.registers.insert(reg.0, value);
         self.cells.insert(reg.0, false);
+    }
+    fn assume_variant_test(&mut self, condition: Reg) {
+        match self.raw(condition) {
+            R::Test(value, tag) if matches!(*value, R::Parameter(..) | R::Allocation(_)) => {
+                // These words have object identity, so their aliases share the guard.
+                self.guards.push((*value, tag));
+            }
+            R::RegisterTest(subject, tag) => {
+                // A returned sum has a known layout but no symbolic identity.
+                // Narrow only the word whose discriminant was actually checked.
+                if let Some(R::Sum(_, variants)) = self.registers.get_mut(&subject.0) {
+                    variants.retain(|(actual, _)| *actual == tag);
+                }
+            }
+            _ => {}
+        }
     }
     fn tag(&self, reg: Reg) -> Option<u32> {
         let raw = self.raw(reg);
@@ -331,7 +352,7 @@ impl State {
     // extracted from that storage. This distinction matters for call effects.
     fn invalidate_storage(&mut self) {
         for value in self.registers.values_mut() {
-            if matches!(value, R::Parameter(..) | R::Allocation(_) | R::Sum(..)) {
+            if matches!(value, R::Parameter(..) | R::Allocation(_) | R::Sum(..) | R::RegisterTest(..)) {
                 *value = R::Unknown;
             }
         }
@@ -804,7 +825,13 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 }
                 I::IsVar { dst, value, tag } => {
                     use_input(*value, 1, &state);
-                    write = Some((*dst, R::Test(Heap::new(state.raw(*value)), *tag)));
+                    let subject = state.raw(*value);
+                    let test = if dst != value && matches!(subject, R::Sum(..)) {
+                        R::RegisterTest(*value, *tag)
+                    } else {
+                        R::Test(Heap::new(subject), *tag)
+                    };
+                    write = Some((*dst, test));
                 }
                 I::Jmp { offset } => {
                     let target = pc as i64 + i64::from(*offset);
@@ -820,14 +847,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     let target = pc as i64 + i64::from(*offset);
                     use_input(*cond, 8, &state);
                     let mut yes = state.clone();
-                    if let R::Test(value, tag) = state.raw(*cond) {
-                        // Equal representation does not imply the same object.
-                        // Only symbolic parameters and fresh allocation sites
-                        // carry identity through a tag guard; joined sums do not.
-                        if matches!(*value, R::Parameter(..) | R::Allocation(_)) {
-                            yes.guards.push((*value, tag));
-                        }
-                    }
+                    yes.assume_variant_test(*cond);
                     if matches!(instruction, I::JmpIf { .. }) {
                         edges.push((target as usize, yes));
                     } else {

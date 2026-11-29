@@ -56,6 +56,32 @@ fn mutation_invalidates_future_reads_but_not_the_already_read_word() {
 }
 
 #[test]
+fn a_returned_discriminant_only_narrows_the_live_tested_word() {
+    let variants = [(0, List::new()), (1, List::from_elem(R::ObjectFieldSlot, 1))];
+    let returned = R::Sum(TypeId(600), variants.into_iter().collect());
+    let mut state = State::default();
+    state.put(Reg(0), returned.clone());
+    state.put(Reg(1), returned.clone());
+    state.put(Reg(2), R::RegisterTest(Reg(0), 1));
+    state.put(Reg(3), state.raw(Reg(2)));
+    let mut taken = state.clone();
+    taken.assume_variant_test(Reg(3));
+    assert_eq!(taken.projection(Reg(0), 0), R::ObjectFieldSlot);
+    assert_eq!(taken.projection(Reg(1), 0), R::Unknown);
+    assert_eq!(state.projection(Reg(0), 0), R::Unknown);
+
+    let mut overwritten = state.clone();
+    overwritten.put(Reg(0), returned);
+    overwritten.assume_variant_test(Reg(2));
+    overwritten.assume_variant_test(Reg(3));
+    assert_eq!(overwritten.projection(Reg(0), 0), R::Unknown);
+
+    state.invalidate_storage();
+    assert_eq!(state.raw(Reg(2)), R::Unknown);
+    assert_eq!(R::RegisterTest(Reg(0), 1).substitute(&[], 0), R::Unknown);
+}
+
+#[test]
 fn absent_or_adapted_payload_receipt_is_not_a_raw_word_proof() {
     let mut state = State::default();
     state.put(Reg(0), R::Parameter(0, Some(TypeId(600))));
