@@ -2840,6 +2840,20 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         }
     }
 
+    pub(crate) fn record_scalar_reference_load(&mut self, register: u16, word: IntValue<'ctx>, load: IntValue<'ctx>) {
+        use super::native_call::{MAX_RECEIPTS, ReferenceSite, ReferenceSiteKind};
+        if self.reference_sites.len() + 2 > MAX_RECEIPTS { return; }
+        let (Some(word), Some(load)) = (word.as_instruction_value(), load.as_instruction_value()) else { return; };
+        for (kind, anchor) in [
+            (ReferenceSiteKind::ScalarReferenceWord(register), word),
+            (ReferenceSiteKind::ScalarReferenceLoad(register), load),
+        ] {
+            self.reference_sites.push(ReferenceSite {
+                instruction: self.current_vbc_instr_idx, kind, anchor: Some(anchor),
+            });
+        }
+    }
+
     /// A use-local view. Its register and original-cell sidecar are unchanged.
     /// The identity is replaced only after all native bodies are validated.
     pub(crate) fn reference_value_view(

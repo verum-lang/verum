@@ -18,6 +18,8 @@ use verum_vbc::{
 pub(super) enum Representation {
     Unknown,
     Value,
+    /// The selected shared indexed projection already read the backing slot.
+    LoadedElement,
     Slot,
     /// The selected native producer computed the address of a boxed field.
     ObjectFieldSlot,
@@ -230,6 +232,7 @@ impl R {
 pub(super) struct BodyFacts {
     pub result: Representation,
     pub value_inputs: Map<usize, Map<u16, bool>>,
+    pub preloaded_scalars: Map<usize, u16>,
     pub parameter_uses: List<u8>,
     pub call_inputs: Map<usize, Map<usize, bool>>,
     pub may_write: bool,
@@ -239,6 +242,7 @@ impl BodyFacts {
         Self {
             result: R::Unknown,
             value_inputs: Map::new(),
+            preloaded_scalars: Map::new(),
             parameter_uses: List::new(),
             call_inputs: Map::new(),
             may_write: true,
@@ -351,6 +355,11 @@ impl State {
     // Invalidate future reads of possibly changed storage, not a word already
     // extracted from that storage. This distinction matters for call effects.
     fn invalidate_storage(&mut self) {
+        // A mutable alias could change which word a local register holds.
+        self.registers.retain(|_, fact| *fact != R::LoadedElement);
+        self.invalidate_heap();
+    }
+    fn invalidate_heap(&mut self) {
         for value in self.registers.values_mut() {
             if matches!(value, R::Parameter(..) | R::Allocation(_) | R::Sum(..) | R::RegisterTest(..)) {
                 *value = R::Unknown;
@@ -575,6 +584,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
         pending.insert(0, initial);
         let mut returns: Option<R> = None;
         let mut value_inputs: Map<usize, Map<u16, bool>> = Map::new();
+        let mut preloaded_scalars = Map::new();
         let mut parameter_uses = List::from_elem(0_u8, fd.params.len());
         let mut call_inputs: Map<usize, Map<usize, bool>> = Map::new();
         let mut may_write = false;
@@ -616,14 +626,19 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             }
             let instruction = &instructions[pc];
             value_inputs.remove(&pc);
+            preloaded_scalars.remove(&pc);
             call_inputs.remove(&pc);
             let mut edges: List<(usize, State)> = List::new();
             if let Some(&handler) = readonly_recoveries.get(&pc) {
                 // The selected callee cannot write through an alias. The
                 // exceptional edge precedes its result assignment. Carry only
-                // possible input identities, never heap or tag facts.
+                // possible input identities and completed element reads. Heap
+                // and variant facts do not cross this exceptional edge.
                 edges.push((handler, State {
                     parameter_origins: state.parameter_origins.clone(),
+                    registers: state.registers.iter().filter_map(|(&reg, fact)|
+                        (*fact == R::LoadedElement).then_some((reg, R::LoadedElement))
+                    ).collect(),
                     ..State::default()
                 }));
             }
@@ -683,7 +698,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     use_input(index, 8, &state);
                     let indexed = access == verum_vbc::encoding::ElementProjectionAccess::Mutable
                         && sites.get(&pc).is_some_and(|markers| markers.contains(&ReferenceSiteKind::SlotOutput(dst.0)));
-                    write = Some((dst, if indexed { R::IndexedSlot } else { R::Unknown }));
+                    let loaded = access != verum_vbc::encoding::ElementProjectionAccess::Mutable
+                        && sites.get(&pc).is_some_and(|markers| markers.contains(&ReferenceSiteKind::LoadedElement(dst.0)));
+                    write = Some((dst, if indexed { R::IndexedSlot } else if loaded { R::LoadedElement } else { R::Unknown }));
                 }
                 I::CbgrExtended { sub_op, operands }
                     if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefSlice.to_byte() =>
@@ -949,7 +966,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::DiscardException { dst } => {
                     // Native discard frees only the runtime-owned panic packet
                     // and its Text fields. A raw throw runs no user destructor.
-                    state.invalidate_storage();
+                    state.invalidate_heap();
                     write = Some((*dst, R::Value));
                 }
                 I::Throw { error } => {
@@ -1215,6 +1232,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         return BodyFacts::unknown(instructions.len());
                     }
                     use_input(source, 2, &state);
+                    if state.raw(source) == R::LoadedElement {
+                        preloaded_scalars.insert(pc, source.0);
+                    }
                     write = Some((dst, R::Value));
                 }
                 I::MemExtended { sub_op, operands } if *sub_op == Mem::DerefValue as u8 => {
@@ -1383,7 +1403,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     // same instruction. A word's carrier and argument origins
                     // survive, but a previous allocation's tag cannot prove it.
                     incoming.registers.retain(|_, value| {
-                        matches!(value, R::Value | R::Slot | R::IndexedSlot | R::ObjectFieldSlot | R::ReadOnlyFieldSlot | R::MutableLocalSlot | R::SharedLocalSlot | R::Parameter(..))
+                        matches!(value, R::Value | R::LoadedElement | R::Slot | R::IndexedSlot | R::ObjectFieldSlot | R::ReadOnlyFieldSlot | R::MutableLocalSlot | R::SharedLocalSlot | R::Parameter(..))
                     });
                     incoming.guards.clear();
                     incoming.objects.clear();
@@ -1412,6 +1432,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
         BodyFacts {
             result,
             value_inputs,
+            preloaded_scalars,
             parameter_uses,
             call_inputs,
             may_write,
@@ -1429,7 +1450,7 @@ pub(super) fn apply<'ctx>(
     calls: Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
 ) -> super::error::Result<()> {
     use super::error::{BuildExt, LlvmLoweringError};
-    use verum_llvm::values::{AsValueRef, BasicValue, BasicValueEnum, InstructionValue};
+    use verum_llvm::values::{AsValueRef, BasicValue, BasicValueEnum, InstructionOpcode, InstructionValue, IntValue};
     // This value-slot ABI is currently 64 bits. A different target needs its
     // own exact storage authority, never an implicit i64 pointer assumption.
     if !super::target_triple::target_is_x86_64(module)
@@ -1440,12 +1461,32 @@ pub(super) fn apply<'ctx>(
     let sites = authority.resolve_reference_sites(&calls);
     let mut analysis = Analysis::for_bodies(vbc, &calls, &sites, authority.declarations());
     let mut plans: List<(InstructionValue<'ctx>, Option<u32>, BasicValueEnum<'ctx>, bool)> = List::new();
+    let mut scalar_reads = List::new();
     let mut ids: List<_> = sites.keys().copied().collect();
     ids.sort_unstable();
     for id in ids {
         let body_sites = &sites[&id];
         let facts = analysis.emitted_body(id);
+        let mut scalar_words = Map::new();
         for site in body_sites {
+            match site.kind {
+                ReferenceSiteKind::ScalarReferenceWord(reg) if facts.preloaded_scalars.get(&site.instruction) == Some(&reg) => {
+                    if let Some(word) = site.anchor.and_then(|anchor| IntValue::try_from(anchor).ok()) {
+                        scalar_words.insert((site.instruction, reg), word);
+                    }
+                    continue;
+                }
+                ReferenceSiteKind::ScalarReferenceLoad(reg) => {
+                    if let Some(word) = scalar_words.remove(&(site.instruction, reg))
+                        && let Some(load) = site.anchor
+                        && load.get_opcode() == InstructionOpcode::Load
+                    {
+                        scalar_reads.push((load, word));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let ReferenceSiteKind::ValueInput(register) = site.kind else {
                 continue;
             };
@@ -1483,6 +1524,17 @@ pub(super) fn apply<'ctx>(
         }
     }
     let builder = context.create_builder();
+    // Keep the consumer's sign/zero extension. Only its ordinary, nonvolatile
+    // memory read is replaced, using the word from this exact emission site.
+    for (load, word) in scalar_reads {
+        let Ok(typed_load) = IntValue::try_from(load) else { continue; };
+        let ty = typed_load.get_type();
+        if word.get_type().get_bit_width() != 64 || !matches!(ty.get_bit_width(), 8 | 16 | 32) { continue; }
+        builder.position_before(&load);
+        let scalar = builder.build_int_truncate(word, ty, "preloaded_element").or_llvm_err()?;
+        typed_load.replace_all_uses_with(scalar);
+        load.erase_from_basic_block();
+    }
     for (instruction, operand, value, indexed) in plans {
         builder.position_before(&instruction);
         let pointer = match value {

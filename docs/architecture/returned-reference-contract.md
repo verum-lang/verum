@@ -94,6 +94,10 @@ The shared native lowering performs the load and marks the register
 `interior_list_ref`, so its `Deref` arm passes the value through instead
 of loading a second time (`DEREF-INTERIOR-1`). Native consumers rely on
 that register mark within a function and on its preservation at call boundaries.
+For `DerefScalarRef`, the selected shared projection records its completed
+load. When every incoming path carries that word, the consumer narrows it to
+the declared scalar width and applies its signed or unsigned extension. A
+handler for a single read-only call also preserves completed element reads.
 The table records the current handler and lowering paths; an interpreter
 result does not validate the native carrier.
 

@@ -80,6 +80,11 @@ pub(crate) enum ReferenceSiteKind {
     /// Every implementation arm in a source-witnessed object switch emits a native call.
     ObjectMethodArms { receiver: u16, count: usize },
     SlotOutput(u16),
+    /// This projection has already read the element's physical storage.
+    LoadedElement(u16),
+    /// The native word and the proposed narrow load from that same VBC use.
+    ScalarReferenceWord(u16),
+    ScalarReferenceLoad(u16),
     PassthroughOutput {
         register: u16,
         source: u16,

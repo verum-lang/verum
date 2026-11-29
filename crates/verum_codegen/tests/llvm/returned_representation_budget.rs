@@ -214,6 +214,38 @@ fn only_a_single_call_can_supply_a_precise_recovery_edge() {
 }
 
 #[test]
+fn a_scalar_read_requires_the_shared_load_on_every_incoming_path() {
+    use verum_vbc::instruction::CbgrSubOpcode;
+    let ast = verum_fast_parser::Parser::new("fn probe(xs: Int, index: Int) -> Int { index }")
+        .parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("probe").unwrap();
+    let mut calls = Map::new();
+    calls.insert(id.0, List::new());
+    for (access, selected, alternative, expected) in [
+        (1, 2, I::Nop, true),
+        (1, 3, I::Nop, false),
+        (2, 2, I::Nop, false),
+        (1, 2, I::LoadI { dst: Reg(3), value: 17 }, false),
+        (1, 2, I::DerefMut { ref_reg: Reg(0), value: Reg(1) }, false),
+    ] {
+        module.functions.iter_mut().find(|f| f.id == id).unwrap().instructions = Some(vec![
+            I::CbgrExtended { sub_op: CbgrSubOpcode::RefListElement.to_byte(), operands: vec![2, 0, 1, access] },
+            I::Mov { dst: Reg(3), src: Reg(2) },
+            I::JmpIf { cond: Reg(1), offset: 2 },
+            alternative,
+            I::MemExtended { sub_op: Mem::DerefScalarRef.to_byte(), operands: vec![4, 3, TypeId::U8.0 as u8] },
+            I::Ret { value: Reg(4) },
+        ]);
+        let mut sites = Map::new();
+        sites.insert(id.0, List::from_iter([ReferenceSite {
+            instruction: 0, kind: ReferenceSiteKind::LoadedElement(selected), anchor: None,
+        }]));
+        assert_eq!(Analysis::new(&module, &calls, &sites).body(id).preloaded_scalars.get(&4), expected.then_some(&3));
+    }
+}
+
+#[test]
 fn raw_place_requires_the_selected_local_borrow_and_conversion() {
     use verum_vbc::instruction::CbgrSubOpcode;
 

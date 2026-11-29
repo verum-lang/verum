@@ -24661,6 +24661,7 @@ fn lower_cbgr_extended<'ctx>(
                 rle_phi.add_incoming(&[(&(*val), *bb)]);
             }
             ctx.set_register(dst, rle_phi.as_basic_value());
+            ctx.record_reference_site(super::native_call::ReferenceSiteKind::LoadedElement(dst));
             // Track that this register originated from an interior list
             // ref so downstream passes can special-case if needed.
             ctx.mark_interior_list_ref(dst);
@@ -27499,10 +27500,14 @@ fn lower_mem_extended<'ctx>(
             }
 
             let value = ctx.get_register(ptr_reg)?;
-            let ptr = if sub_op == MemSubOpcode::DerefScalarRef as u8 {
-                managed_ref_storage(ctx, value)?.0
-            } else { as_ptr(ctx, value, "ptr")? };
+            let (ptr, reference_word) = if sub_op == MemSubOpcode::DerefScalarRef as u8 {
+                let word = as_i64(ctx, value, "scalar_reference")?;
+                (managed_ref_storage(ctx, word.into())?.0, Some(word))
+            } else { (as_ptr(ctx, value, "ptr")?, None) };
             let value = ffi.lower_deref_raw(ctx.builder(), ptr, size_bytes)?;
+            if let Some(word) = reference_word {
+                ctx.record_scalar_reference_load(ptr_reg, word, value);
+            }
 
             let i64_type = ctx.types().i64_type();
             let value_i64 = if value.get_type().get_bit_width() == 64 {
