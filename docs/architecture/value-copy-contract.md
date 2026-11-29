@@ -64,6 +64,13 @@ Affinely owned locals transfer their obligation instead of invoking the copy
 operation. References preserve their referent, and fresh temporaries become
 the destination directly.
 
+When a callable requires an owned `T`, a borrowed `T` can supply the
+pointee. The argument or return edge reads through the declared reference
+tiers and applies the pointee's copy discipline while its source is live.
+An integer becomes an integer value. An unrestricted record supplies an
+independent record. A parameter instantiated with a reference type receives
+the reference itself.
+
 This is an implementation boundary, not a claim that every copy producer has
 been migrated. Runtime-intercepted container arguments, repeat initialization
 and other remaining untyped `Clone` sites still require their own integration.

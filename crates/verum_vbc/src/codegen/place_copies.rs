@@ -109,6 +109,14 @@ impl VbcCodegen {
         use crate::types::{CbgrTier, Mutability};
         if depth >= 64 { return None; }
         let expr = Self::normalized_place(expr);
+        // These leaves can deliver an owned pointee at a callable return. The
+        // branch joins that result even though its source binding is still a borrow.
+        if matches!(expr.kind, ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::TupleIndex { .. }
+            | ExprKind::Index { .. } | ExprKind::Unary { .. })
+            && let Some(Some(declared)) = self.ctx.declared_result_types.get(&expr.span)
+        {
+            return Some(declared.clone());
+        }
         if let Some(result) = self.type_property_result(expr) { return Some(result); }
         if let Some(name) = Self::literal_default_type_name(expr)
             && let Some(id) = crate::types::TypeId::from_well_known_scalar_name(&name) {
@@ -193,7 +201,7 @@ impl VbcCodegen {
             ExprKind::Block(block) | ExprKind::Unsafe(block) =>
                 self.ctx.declared_result_types.get(&block.span).cloned().flatten(),
             ExprKind::Cast { ty, .. } => self.source_type_in_current_scope(ty),
-            ExprKind::Match { .. } | ExprKind::Select { .. } =>
+            ExprKind::Match { .. } | ExprKind::Select { .. } | ExprKind::Loop { .. } =>
                 self.ctx.declared_result_types.get(&expr.span).cloned().flatten(),
             ExprKind::Await(inner) => match self.ctx.declared_result_types.get(&expr.span) {
                 Some(declared) => declared.clone(),

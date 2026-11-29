@@ -566,7 +566,8 @@ impl VbcCodegen {
                 }
             }
             let start = self.ctx.instructions.len();
-            let value = self.compile_expr_with_demand(&arm.body, demand)?;
+            let value = self.with_forwarded_result(span, Self::normalized_place(&arm.body).span, |cg|
+                cg.compile_expr_with_demand(&arm.body, demand))?;
             result_type = super::super::place_copies::join_result_types(
                 result_type,
                 self.declared_expression_result(

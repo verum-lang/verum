@@ -449,11 +449,91 @@ fn borrowed_and_raw_parameters_never_receive_the_referent_obligation() {
 
 #[test]
 fn a_borrowed_affine_place_cannot_supply_an_owned_parameter() {
-    let source = "fn take(value: Ticket) {} fn invalid(value: &Ticket) { take(*value); }";
-    for unit in [false, true] {
-        let result = compile(source, unit);
-        assert!(result.is_err(), "borrowed affine source cannot become a parameter owner, unit={unit}");
+    for source in [
+        "fn take(value: Ticket) {} fn invalid(value: &Ticket) { take(*value); }",
+        "fn take(value: Ticket) {} fn invalid(value: &Ticket) { take(value); }",
+        "fn invalid(value: &Ticket) -> Ticket { value }",
+    ] {
+        for unit in [false, true] {
+            assert!(compile(source, unit).is_err_and(|error| error.to_string().contains("exclusive borrowed owner")),
+                "expected borrowed-owner rejection for {source}, unit={unit}");
+        }
     }
+}
+
+#[test]
+fn borrowed_indices_reach_value_parameters_and_returns_as_integers() {
+    run(r#"
+        type Branch is Target(Int) | Stop;
+        fn at(index: Int) -> Int { let slots = [17, 73]; slots[index] }
+        fn direct(source: &Branch) -> Int {
+            match source { Branch.Target(index) => at(index), Branch.Stop => 0 }
+        }
+        fn selected(source: &Branch) -> Int {
+            match source { Branch.Target(index) => index, Branch.Stop => 0 }
+        }
+        fn probe() -> Int {
+            let branch = Branch.Target(1);
+            if direct(&branch) != 73 || at(selected(&Branch.Stop)) != 17 { return 3; }
+            at(selected(&branch))
+        }
+    "#);
+}
+
+#[test]
+fn value_parameters_read_the_operand_once_and_reference_parameters_preserve_its_place() {
+    run(r#"
+        fn at(index: Int) -> Int { let slots = [17, 73]; slots[index] }
+        fn traced(index: &mut Int) -> &mut Int { *index = *index + 1; index }
+        fn forward<T>(source: T) -> T { source }
+        fn nested(source: &(&Int)) -> Int { return source; }
+        fn through(call: fn(Int) -> Int, index: &Int) -> Int { call(index) }
+        fn probe() -> Int {
+            let mut index = 0;
+            if at(traced(&mut index)) != 73 || index != 1 { return 1; }
+            let same = forward<&mut Int>(&mut index);
+            *same = 0;
+            if index != 0 || at(nested(&(&index))) != 17 { return 2; }
+            if through(at, &index) != 17 || at(forward<Int>(&index)) != 17 { return 4; }
+            73
+        }
+    "#);
+}
+
+#[test]
+fn borrowed_values_supply_distinct_parameter_and_result_owners() {
+    run(r#"
+        fn receive(mut value: Copyable) { value.value = 0; }
+        fn read(source: &Copyable) -> Copyable { source }
+        fn probe() -> Int {
+            let mut drops = Count { value: 0 };
+            {
+                let source = Copyable { counter: &mut drops, value: 73 };
+                receive(&source);
+                if drops.value != 1 || source.value != 73 { return 1; }
+                { let mut result = read(&source); result.value = 0; }
+                if drops.value != 2 || source.value != 73 { return 2; }
+            }
+            if drops.value == 3 { 73 } else { 3 }
+        }
+    "#);
+}
+
+#[test]
+fn arguments_read_borrows_before_the_producing_scope_retires() {
+    run(r#"
+        fn at(index: Int) -> Int { let slots = [17, 73]; slots[index] }
+        fn choose(flag: Bool) -> Int {
+            at(if flag { let i = 1; &i } else { let j = 0; &j })
+        }
+        fn from_loop() -> Int { loop { let i = 1; break &i; } }
+        fn probe() -> Int {
+            if at({ let i = 1; let p = &i; p }) != 73 { return 1; }
+            if choose(true) != 73 || choose(false) != 17 { return 2; }
+            if at(loop { let i = 0; break &i; }) != 17 || at(from_loop()) != 73 { return 3; }
+            at(match true { true => { let i = 1; &i }, false => { let j = 0; &j } })
+        }
+    "#);
 }
 
 #[test]

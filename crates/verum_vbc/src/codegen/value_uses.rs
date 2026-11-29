@@ -501,6 +501,51 @@ impl super::VbcCodegen {
         Err(super::CodegenError::unsupported_expr("parameter ownership alias depth exceeds the type limit"))
     }
 
+    /// The argument witness and its emitted loads must agree on the exact
+    /// pointee. An unbound formal can itself stand for a reference.
+    pub(super) fn borrowed_pointee_for<'a>(actual: &'a TypeRef, destination: &TypeRef) -> Option<&'a TypeRef> {
+        if matches!(destination, TypeRef::Reference { .. }) { return None; }
+        let TypeRef::Reference { inner, .. } = actual else { return None; };
+        let mut pointee = inner.as_ref();
+        for _ in 0..crate::types::MAX_TYPE_REF_DEPTH {
+            match pointee {
+                TypeRef::Reference { inner, .. } => pointee = inner,
+                _ => return (pointee == destination).then_some(pointee),
+            }
+        }
+        None
+    }
+
+    /// Evaluate the operand once. Intermediate reference reads remain borrows
+    /// and only the final value can acquire a new ownership obligation.
+    pub(super) fn receive_borrowed_pointee(
+        &mut self, source: Reg, actual: Option<&TypeRef>, destination: Option<&TypeRef>,
+        span: verum_ast::Span,
+    ) -> super::CodegenResult<Option<Reg>> {
+        let (Some(actual), Some(destination)) = (actual, destination) else { return Ok(None); };
+        let Some(pointee) = Self::borrowed_pointee_for(actual, destination) else { return Ok(None); };
+        if self.ctx.is_raw_pointer(source)
+            || self.parameter_ownership(Some(destination), None)? != ParameterOwnership::Value {
+            return Ok(None);
+        }
+        let copy = self.borrowed_value_needs_copy(pointee, span)?;
+        let mut value = source;
+        let mut layer = actual;
+        while let TypeRef::Reference { inner, tier, .. } = layer {
+            let next = self.ctx.alloc_temp();
+            self.emit_declared_reference_load(next, value, inner, *tier);
+            if value != source { self.ctx.free_temp(value); }
+            value = next;
+            layer = inner;
+        }
+        if copy {
+            let owned = self.copy_place_storage(value, Some(pointee), None, span)?;
+            self.ctx.free_temp(value);
+            value = owned;
+        }
+        Ok(Some(value))
+    }
+
     /// The selected callable owns this semantic slot. No ABI carrier, method
     /// spelling or destructor lookup can authorize argument ownership.
     pub(super) fn emit_owned_call_argument(
@@ -510,6 +555,7 @@ impl super::VbcCodegen {
         argument: &verum_ast::Expr,
         source: Reg,
         actual: Option<&TypeRef>,
+        instantiated: Option<&TypeRef>,
     ) -> super::CodegenResult<Reg> {
         if callable.is_generator || callable.external_intrinsic().is_some()
             || callable.foreign_declaration.is_some() {
@@ -518,6 +564,10 @@ impl super::VbcCodegen {
         let parameter = self.ctx.semantic_fn_params.get(&callable.id)
             .and_then(|params| params.get(index)).cloned().flatten()
             .or_else(|| self.refined_parameter_carrier(callable, index));
+        let destination = instantiated.or_else(|| parameter.as_ref().filter(|ty| !ty.is_generic()));
+        if let Some(value) = self.receive_borrowed_pointee(source, actual, destination, argument.span)? {
+            return Ok(value);
+        }
         // The name registry may contain a forward declaration or a flattened
         // overload key. Only the selected callable's retained source signature
         // can establish a raw parameter when no semantic TypeRef exists.
@@ -559,7 +609,7 @@ impl super::VbcCodegen {
         if convention != ParameterOwnership::Value {
             return Ok(source);
         }
-        self.emit_declared_call_argument(parameter.as_ref(), argument, source, actual)
+        self.transfer_value_call_argument(argument, source, actual)
     }
 
     /// The one argument boundary used by direct, method and callable-value
@@ -572,8 +622,17 @@ impl super::VbcCodegen {
         source: Reg,
         actual: Option<&TypeRef>,
     ) -> super::CodegenResult<Reg> {
+        if let Some(value) = self.receive_borrowed_pointee(source, actual, parameter, argument.span)? {
+            return Ok(value);
+        }
         if !self.ctx.registers.emits_owned_parameter_calls { return Ok(source); }
         if self.parameter_ownership(parameter, None)? != ParameterOwnership::Value { return Ok(source); }
+        self.transfer_value_call_argument(argument, source, actual)
+    }
+
+    fn transfer_value_call_argument(
+        &mut self, argument: &verum_ast::Expr, source: Reg, actual: Option<&TypeRef>,
+    ) -> super::CodegenResult<Reg> {
         // A refined named place can supply its storage for this copy while
         // its full semantic domain remains absent from the callable metadata.
         let storage = actual.is_none().then(|| {

@@ -937,6 +937,9 @@ pub struct LoopContext {
     /// Register for break value (if any).
     pub break_value_reg: Option<Reg>,
 
+    /// The value-producing loop's source span and selected destination.
+    pub(super) result_expression: Option<(verum_ast::Span, Option<TypeRef>)>,
+
     /// Scope level at loop entry.
     pub scope_level: usize,
 }
@@ -2337,6 +2340,13 @@ impl CodegenContext {
         source_label: Option<String>,
         break_value_reg: Option<Reg>,
     ) -> LoopContext {
+        self.enter_loop_with_result(source_label, break_value_reg, None)
+    }
+
+    pub(super) fn enter_loop_with_result(
+        &mut self, source_label: Option<String>, break_value_reg: Option<Reg>,
+        result_expression: Option<(verum_ast::Span, Option<TypeRef>)>,
+    ) -> LoopContext {
         let continue_label = self.new_label("loop_continue");
         let break_label = self.new_label("loop_break");
         let scope_level = self.registers.scope_level();
@@ -2346,6 +2356,7 @@ impl CodegenContext {
             break_label: break_label.clone(),
             source_label,
             break_value_reg,
+            result_expression,
             scope_level,
         };
 
@@ -2390,6 +2401,7 @@ impl CodegenContext {
             break_label,
             source_label: Some(source_label),
             break_value_reg: None,
+            result_expression: None,
             scope_level,
         };
 

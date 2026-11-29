@@ -716,9 +716,17 @@ pub(super) enum ResultDemand {
     /// The value crosses this callable's declared return boundary. Only
     /// value-forwarding syntax carries this demand into nested expressions.
     CallableReturn,
-    /// A selected branch produces one owned result. Its leaf must retain the
-    /// callable ABI demand when this join also crosses a return boundary.
-    Branch { callable_return: bool },
+    /// The argument's producing scope must read the pointee before its locals retire.
+    CallArgument,
+    /// A selected branch produces one owned result for the enclosing boundary.
+    Branch(ResultBoundary),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResultBoundary {
+    Expression,
+    CallableReturn,
+    CallArgument,
 }
 
 impl ResultDemand {
@@ -727,22 +735,24 @@ impl ResultDemand {
     }
 
     fn is_callable_return(self) -> bool {
-        matches!(self, Self::CallableReturn | Self::Branch { callable_return: true })
+        matches!(self, Self::CallableReturn | Self::Branch(ResultBoundary::CallableReturn))
     }
 
     fn for_branch(self) -> Self {
-        if self.is_used() {
-            Self::Branch { callable_return: self.is_callable_return() }
-        } else {
-            Self::Discarded
+        match self {
+            Self::Used => Self::Branch(ResultBoundary::Expression),
+            Self::CallableReturn => Self::Branch(ResultBoundary::CallableReturn),
+            Self::CallArgument => Self::Branch(ResultBoundary::CallArgument),
+            demand => demand,
         }
     }
 
     /// The producer transfers the only ownership obligation across this edge.
     fn for_transferred_value(self) -> Self {
         match self {
-            Self::Branch { callable_return: true } => Self::CallableReturn,
-            Self::Branch { callable_return: false } => Self::Used,
+            Self::Branch(ResultBoundary::Expression) => Self::Used,
+            Self::Branch(ResultBoundary::CallableReturn) => Self::CallableReturn,
+            Self::Branch(ResultBoundary::CallArgument) => Self::CallArgument,
             demand => demand,
         }
     }
@@ -20548,7 +20558,7 @@ impl VbcCodegen {
             // The outgoing scope already hands this exact local to its
             // consumer and omits its destructor. A branch must not clone it
             // first; cells, pattern views and outer bindings retain their owner.
-            let owned_tail = matches!(demand, ResultDemand::Branch { .. })
+            let owned_tail = matches!(demand, ResultDemand::Branch(_))
                 && !self.ctx.has_pending_defers()
                 && Self::named_place_binding(expr).and_then(|name| self.ctx.lookup_var(name))
                     .is_some_and(|binding| binding.kind == RegisterKind::Local

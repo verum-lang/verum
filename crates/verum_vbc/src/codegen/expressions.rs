@@ -1433,6 +1433,14 @@ impl VbcCodegen {
         }
     }
 
+    fn callable_value_destination(&self, span: verum_ast::Span, demand: ResultDemand) -> Option<crate::types::TypeRef> {
+        match demand.for_transferred_value() {
+            ResultDemand::CallableReturn => self.ctx.function_return_declaration.clone(),
+            ResultDemand::CallArgument => self.result_declaration(span, demand),
+            _ => None,
+        }
+    }
+
     fn compile_expr_in_result_scope(
         &mut self, expr: &Expr, demand: ResultDemand,
     ) -> CodegenResult<Option<Reg>> {
@@ -1521,7 +1529,7 @@ impl VbcCodegen {
                 arms,
             } => self.compile_match(scrutinee, arms, demand, expr.span),
             ExprKind::Loop { label, body, .. } => {
-                self.compile_loop(label.as_ref().map(|l| l.as_str()), body, demand)
+                self.compile_loop(label.as_ref().map(|l| l.as_str()), body, demand, expr.span)
             }
             ExprKind::While {
                 label,
@@ -1841,6 +1849,16 @@ impl VbcCodegen {
             }
         }
         let Some(mut reg) = result else { return Ok(None); };
+        let span = Self::normalized_place(expr).span;
+        if let Some(expected) = self.callable_value_destination(span, demand) {
+            let actual = self.copy_source_type(expr, reg, start, self.ctx.instructions.len());
+            if let Some(value) = self.receive_borrowed_pointee(reg, actual.as_ref(), Some(&expected), span)? {
+                if span.start < span.end { self.ctx.declared_result_types.insert(span, Some(expected)); }
+                self.ctx.free_temp(reg);
+                return if demand.is_callable_return() { self.materialize_list_return(value).map(Some) }
+                    else { Ok(Some(value)) };
+            }
+        }
         if demand.is_callable_return() {
             let returned = self.materialize_list_return(reg)?;
             // A representation conversion already produced independent storage.
@@ -1857,7 +1875,7 @@ impl VbcCodegen {
                 && binding.pattern_alias == Some(super::registers::PatternAlias::Scrutinee));
         let projection = pattern_projection || matches!(expr.kind, ExprKind::Field { .. } | ExprKind::TupleIndex { .. }
             | ExprKind::Index { .. } | ExprKind::Unary { op: UnOp::Deref, .. });
-        let branch = matches!(demand, ResultDemand::Branch { .. });
+        let branch = matches!(demand, ResultDemand::Branch(_));
         if ((projection || persistent) && (branch || demand.is_callable_return()))
             || (branch && matches!(expr.kind, ExprKind::Path(_))) {
             let declared = self.copy_source_type(expr, reg, start, self.ctx.instructions.len());
@@ -3477,10 +3495,10 @@ impl VbcCodegen {
                     // resolves the correct type's method when multiple types
                     // have the same operator method name.
                     let receiver = self.emit_owned_call_argument(
-                        &callable, 0, left, left_reg, left_declaration.as_ref(),
+                        &callable, 0, left, left_reg, left_declaration.as_ref(), None,
                     )?;
                     let argument = self.emit_owned_call_argument(
-                        &callable, 1, right, right_reg, right_declaration.as_ref(),
+                        &callable, 1, right, right_reg, right_declaration.as_ref(), None,
                     )?;
                     let method_id = self.intern_string(&qualified);
                     self.ctx.emit(Instruction::CallM {
@@ -6191,21 +6209,16 @@ impl VbcCodegen {
                 // pointee. Retain the pointee width before the ABI erases it.
                 let reference = self.source_call_declaration(inner, None, 0)
                     .or_else(|| self.declared_expression_result(inner, None, 0, 0));
-                let typed_deref = match &reference {
-                    Some(crate::types::TypeRef::Reference { inner, tier, .. }) => match inner.as_ref() {
-                        crate::types::TypeRef::Concrete(id) => Some((*id, *tier == CbgrTier::Tier2)),
-                        _ => None,
-                    },
-                    _ if !is_heap_deref => inner_type.as_deref().and_then(|ty| {
-                        let raw = raw_pointer_pointee_type_name(ty);
-                        let pointee = raw.or_else(|| reference_pointee_type_name(ty))?;
-                        let id = self.nominal_type_id(pointee)?;
-                        Some((id, raw.is_some() || ty.starts_with("&unsafe ")))
-                    }),
-                    _ => None,
-                };
+                let hinted_scalar = inner_type.as_deref().filter(|_| !is_heap_deref).and_then(|ty| {
+                    let raw = raw_pointer_pointee_type_name(ty);
+                    let pointee = raw.or_else(|| reference_pointee_type_name(ty))?;
+                    let id = self.nominal_type_id(pointee)?;
+                    Some((id, raw.is_some() || ty.starts_with("&unsafe ")))
+                });
 
-                if let Some(load) = typed_deref.and_then(|(id, native_pointer)|
+                if let Some(crate::types::TypeRef::Reference { inner: pointee, tier, .. }) = &reference {
+                    self.emit_declared_reference_load(dest, inner_reg, pointee, *tier);
+                } else if let Some(load) = hinted_scalar.and_then(|(id, native_pointer)|
                     Self::narrow_scalar_load(dest, inner_reg, id, native_pointer))
                 {
                     self.ctx.emit(load);
@@ -8072,8 +8085,9 @@ impl VbcCodegen {
                         .and_then(|t| Self::function_type_arity(t));
 
                     let argument_start = self.ctx.instructions.len();
+                    let parameter = contexts.as_ref().and_then(|types| types.get(i)?.as_ref());
                     let arg_val = self
-                        .compile_call_operand(arg, contexts.as_ref().and_then(|types| types.get(i)?.as_ref()))?
+                        .compile_call_operand(arg, parameter)?
                         .or_internal("call arg has no value")?;
                     self.ctx.expected_fn_value_arity = saved_arity;
                     if let Some(saved) = saved {
@@ -8089,7 +8103,7 @@ impl VbcCodegen {
                         {
                             *slot = actual.clone();
                         }
-                        self.emit_owned_call_argument(func_info, i, arg, arg_val, actual.as_ref())?
+                        self.emit_owned_call_argument(func_info, i, arg, arg_val, actual.as_ref(), parameter)?
                     };
                     arg_results.push(arg_val);
                 }
@@ -8554,12 +8568,23 @@ impl VbcCodegen {
             return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
                 "selected parameter has no declared array construction".into()), argument.span));
         }
-        if !Self::admits_constructor_context(value) && !matches!(value.kind, ExprKind::Closure { .. }) {
+        let scoped_argument = expected.is_some() && matches!(value.kind, ExprKind::Block(_) | ExprKind::Unsafe(_)
+            | ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Loop { .. }
+            | ExprKind::Select { .. } | ExprKind::TryRecover { .. }
+            | ExprKind::TryFinally { .. } | ExprKind::TryRecoverFinally { .. });
+        if !scoped_argument && !Self::admits_constructor_context(value) && !matches!(value.kind, ExprKind::Closure { .. }) {
             return self.compile_expr(argument);
         }
+        let demand = if scoped_argument { ResultDemand::CallArgument } else { ResultDemand::Used };
+        self.compile_contextual_operand(argument, expected, demand)
+    }
+
+    fn compile_contextual_operand(
+        &mut self, operand: &Expr, expected: Option<&crate::types::TypeRef>, demand: ResultDemand,
+    ) -> CodegenResult<Option<Reg>> {
         let prior_type = std::mem::replace(&mut self.ctx.expected_value_type, expected.cloned());
-        let prior_span = std::mem::replace(&mut self.ctx.expected_value_span, expected.map(|_| value.span));
-        let result = self.compile_expr(argument);
+        let prior_span = std::mem::replace(&mut self.ctx.expected_value_span, expected.map(|_| Self::normalized_place(operand).span));
+        let result = self.compile_expr_with_demand(operand, demand);
         self.ctx.expected_value_type = prior_type;
         self.ctx.expected_value_span = prior_span;
         result
@@ -16480,7 +16505,7 @@ impl VbcCodegen {
                     || (stores_arguments && type_prefix_intercepted_by_runtime(&effective_method_name));
                 let source = arg_val;
                 let arg_val = if let Some(callable) = resolved_method.as_ref().filter(|_| receives_value) {
-                    self.emit_owned_call_argument(callable, i + receiver_slots, arg, source, copy_type.as_ref())?
+                    self.emit_owned_call_argument(callable, i + receiver_slots, arg, source, copy_type.as_ref(), expected)?
                 } else if let Some(member) = dynamic.as_ref() {
                     self.emit_declared_call_argument(member.inputs.get(i), arg, source, copy_type.as_ref())?
                 } else { source };
@@ -16596,7 +16621,7 @@ impl VbcCodegen {
             && let Some(callable) = resolved_method.as_ref()
             && (devirt_func_id.is_some() || type_prefix_intercepted_by_runtime(&effective_method_name))
         {
-            self.emit_owned_call_argument(callable, 0, receiver, actual_receiver, receiver_result_declaration.as_ref())?
+            self.emit_owned_call_argument(callable, 0, receiver, actual_receiver, receiver_result_declaration.as_ref(), None)?
         } else if actual_receiver == receiver_reg && !receiver_is_borrowed
             && dynamic.as_ref().is_some_and(|member| member.receiver.meta().is_by_value)
         {
@@ -18157,11 +18182,12 @@ impl VbcCodegen {
                     None
                 };
                 let argument_start = self.ctx.instructions.len();
+                let parameter = contexts.as_ref().and_then(|types| types.get(i)?.as_ref());
                 let arg_val = self
-                    .compile_call_operand(arg, contexts.as_ref().and_then(|types| types.get(i)?.as_ref()))?
+                    .compile_call_operand(arg, parameter)?
                     .or_internal("static method arg has no value")?;
                 let actual = self.copy_source_type(arg, arg_val, argument_start, self.ctx.instructions.len());
-                let arg_val = self.emit_owned_call_argument(func_info, i, arg, arg_val, actual.as_ref())?;
+                let arg_val = self.emit_owned_call_argument(func_info, i, arg, arg_val, actual.as_ref(), parameter)?;
                 if let Some(saved) = saved_disambig {
                     self.ctx.pop_disambig_context(saved);
                 }
@@ -18507,16 +18533,19 @@ impl VbcCodegen {
             .ok_or_else(|| CodegenError::new(CodegenErrorKind::BreakOutsideLoop))?
             .clone();
 
-        // Compile break value if present
+        let mut declared = Some(crate::types::TypeRef::Concrete(crate::types::TypeId::UNIT));
         if let Some(expr) = value {
-            let demand = if loop_ctx.break_value_reg.is_some() {
-                ResultDemand::Used
+            let start = self.ctx.instructions.len();
+            let reg = if let Some((_, Some(expected))) = &loop_ctx.result_expression {
+                self.compile_contextual_operand(expr, Some(expected), ResultDemand::CallArgument)?
             } else {
-                ResultDemand::Discarded
+                let demand = if loop_ctx.break_value_reg.is_some() { ResultDemand::Used } else { ResultDemand::Discarded };
+                self.compile_expr_with_demand(expr, demand)?
             };
-            let val_reg = self
-                .compile_expr_with_demand(expr, demand)?
-                .or_internal("break value has no value")?;
+            let val_reg = reg.or_internal("break value has no value")?;
+            if loop_ctx.result_expression.is_some() {
+                declared = self.declared_expression_result(expr, reg, start, self.ctx.instructions.len());
+            }
 
             if let Some(break_reg) = loop_ctx.break_value_reg {
                 self.ctx.emit(Instruction::Mov {
@@ -18525,6 +18554,10 @@ impl VbcCodegen {
                 });
             }
             self.ctx.free_temp(val_reg);
+        }
+        if let Some((span, _)) = loop_ctx.result_expression {
+            let joined = self.ctx.declared_result_types.entry(span).or_default();
+            *joined = super::place_copies::join_result_types(joined.take(), declared);
         }
 
         self.retire_conditional_owners(loop_ctx.scope_level);
@@ -18561,11 +18594,19 @@ impl VbcCodegen {
         label: Option<&str>,
         body: &Block,
         demand: ResultDemand,
+        span: verum_ast::Span,
     ) -> CodegenResult<Option<Reg>> {
         let result = self.ctx.alloc_temp();
-        let loop_ctx = self.ctx.enter_loop(
+        // A break can target an outer labeled loop. Keep that loop's exact
+        // destination while the body and each nested loop compile their operands.
+        let boundary = (demand.is_used() && span.start < span.end).then(|| {
+            self.ctx.declared_result_types.insert(span, Some(crate::types::TypeRef::Concrete(crate::types::TypeId::NEVER)));
+            (span, self.callable_value_destination(span, demand))
+        });
+        let loop_ctx = self.ctx.enter_loop_with_result(
             label.map(|s| s.to_string()),
             demand.is_used().then_some(result),
+            boundary,
         );
 
         // Loop start
@@ -32750,6 +32791,20 @@ impl VbcCodegen {
         Some(Instruction::MemExtended { sub_op: operation as u8, operands })
     }
 
+    /// An explicit dereference and an implicit pointee read select the same
+    /// width, representation and validation tier from the source declaration.
+    pub(super) fn emit_declared_reference_load(
+        &mut self, dst: Reg, source: Reg, pointee: &crate::types::TypeRef, tier: CbgrTier,
+    ) {
+        if let crate::types::TypeRef::Concrete(id) = pointee
+            && let Some(load) = Self::narrow_scalar_load(dst, source, *id, tier == CbgrTier::Tier2)
+        {
+            self.ctx.emit(load);
+        } else {
+            self.emit_deref_instruction(dst, source, tier);
+        }
+    }
+
     fn declared_native_referent(&self, reference: &Expr) -> bool {
         matches!(self.projection_operand_declaration(reference),
             Some(crate::types::TypeRef::Reference { tier: CbgrTier::Tier2, .. }))
@@ -33577,7 +33632,7 @@ impl VbcCodegen {
                     let value = self.compile_call_operand(argument, parameter)?
                         .or_internal("spawn argument has no value")?;
                     let actual = self.copy_source_type(argument, value, start, self.ctx.instructions.len());
-                    arg_results.push(self.emit_owned_call_argument(&func, index, argument, value, actual.as_ref())?);
+                    arg_results.push(self.emit_owned_call_argument(&func, index, argument, value, actual.as_ref(), parameter)?);
                 }
 
                 // Phase 2: Allocate consecutive fresh registers

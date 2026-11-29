@@ -846,6 +846,12 @@ impl VbcCodegen {
             _ => None,
         };
         let actual = adapted.as_ref().unwrap_or(actual);
+        // Only a parameter already bound in the caller's scope can require
+        // the pointee. An unconstrained T retains the supplied borrow as T.
+        let destination = (matches!(actual, TypeRef::Reference { .. }) && fully_bound(formal, bindings))
+            .then(|| bindings.apply(formal).ok()).flatten();
+        let actual = destination.as_ref().and_then(|expected| Self::borrowed_pointee_for(actual, expected))
+            .unwrap_or(actual);
         // A checked call can adapt the outer reference carrier. Its witness
         // still describes the same pointee. Keep nested qualifiers exact and
         // never infer write capability from an immutable argument.
