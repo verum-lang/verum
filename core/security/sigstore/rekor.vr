@@ -423,24 +423,27 @@ fn parse_inclusion_proof(value: &JsonValue) -> Result<RekorInclusionProof, Rekor
 
 /// Decode a known canonical Rekor body or retain every field of an unknown schema.
 public fn decode_entry_body(value: JsonValue) -> Result<EntryBody, RekorError> {
-    let fields = value.as_object().ok_or(RekorError.InvalidJson("entry body must be an object"))?;
-    let kind = required_text(fields, &"kind")?;
-    let version = required_text(fields, &"apiVersion")?;
-    if !fields.contains_key(&"spec") { return Result.Err(RekorError.InvalidEntry("missing spec")); }
+    let fields = match value {
+        JsonValue.JsonObject(fields) => fields,
+        _ => return Result.Err(RekorError.InvalidJson("entry body must be an object")),
+    };
+    let kind = required_text(&fields, &"kind")?;
+    let version = required_text(&fields, &"apiVersion")?;
+    if !fields.contains_key("spec") { return Result.Err(RekorError.InvalidEntry("missing spec")); }
     match (kind.as_str(), version.as_str()) {
         ("hashedrekord", "0.0.1") => {
-            let spec = required_object(fields, &"spec")?;
+            let spec = required_object(&fields, &"spec")?;
             Result.Ok(EntryBody.HashedRekord_(decode_hashed_rekord(&spec)?))
         },
         ("intoto", "0.0.2") => {
-            let spec = required_object(fields, &"spec")?;
+            let spec = required_object(&fields, &"spec")?;
             Result.Ok(EntryBody.Intoto_(decode_intoto(&spec)?))
         },
         ("dsse", "0.0.1") => {
-            let spec = required_object(fields, &"spec")?;
+            let spec = required_object(&fields, &"spec")?;
             Result.Ok(EntryBody.Dsse_(decode_dsse(&spec)?))
         },
-        _ => Result.Ok(EntryBody.Raw(value)),
+        _ => Result.Ok(EntryBody.Raw(JsonValue.JsonObject(fields))),
     }
 }
 

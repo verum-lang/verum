@@ -9,7 +9,8 @@ mount core.security.sigstore.rekor.{
     MAX_ENTRY_RESPONSE_BYTES, CONTENT_TYPE_JSON, decode_entry_body, parse_log_entry_response,
 };
 mount core.security.sigstore.types.{EntryBody};
-mount core.encoding.json.{decode_bytes_strict, encode, JsonValue};
+mount core.encoding.json.{decode_bytes_strict, encode, JsonMap, JsonValue};
+mount core.collections.map.Map;
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
@@ -116,6 +117,22 @@ fn test_unknown_schema_retains_the_original_json() {
             EntryBody.Raw(value) => assert_eq(encode(&value), expected),
             _ => panic("unknown schema cannot claim a decoded known body"),
         }
+    }
+}
+
+@test
+fn test_unknown_entry_kind_preserves_extension_fields() {
+    let mut fields: JsonMap = Map.new();
+    fields.insert("kind", JsonValue.JsonString("newkind"));
+    fields.insert("apiVersion", JsonValue.JsonString("0.0.1"));
+    fields.insert("spec", JsonValue.JsonInt(43));
+    fields.insert("future", JsonValue.JsonInt(71));
+    match decode_entry_body(JsonValue.JsonObject(fields)).unwrap() {
+        EntryBody.Raw(JsonValue.JsonObject(body)) => {
+            assert(body.get("future") is Maybe.Some(JsonValue.JsonInt(71)));
+            assert(body.get("spec") is Maybe.Some(JsonValue.JsonInt(43)));
+        },
+        _ => panic("unknown entry kind must retain its original object"),
     }
 }
 
