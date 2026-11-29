@@ -1958,7 +1958,9 @@ inject_expr     = 'inject' , path ;
 (* Example: typeof(value) returns TypeInfo { id, name, kind, protocols }*)
 typeof_expr     = 'typeof' , '(' , expression , ')' ;
 
-path_expr       = path ;
+(* A specialized nominal type can be the receiver of a member expression,
+   including in a match scrutinee or loop condition: List<T>.new(). *)
+path_expr       = path | generic_type ;
 
 (* Tuple expression: (a,) for single-element, (a, b, ...) for multi-element    *)
 (* Unit expression '()' is handled separately in primary_expr                  *)

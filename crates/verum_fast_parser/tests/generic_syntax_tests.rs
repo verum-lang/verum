@@ -235,6 +235,37 @@ fn test_comparison_not_confused_with_generics() {
 }
 
 #[test]
+fn generic_receivers_keep_their_type_arguments_in_control_flow_heads() {
+    use verum_ast::expr::ConditionKind;
+    use verum_ast::ty::{GenericArg, TypeKind};
+    use verum_ast::ExprKind;
+    for source in [
+        "List<&Int>.inspect()",
+        "match List<&Int>.inspect() { _ => 1 }",
+        "if List<&Int>.inspect() { 1 } else { 0 }",
+        "while List<&Int>.inspect() { break; }",
+    ] {
+        let expression = parse_expr_fully(source).unwrap();
+        let call = match &expression.kind {
+            ExprKind::Match { expr, .. } => expr.as_ref(),
+            ExprKind::If { condition, .. } => match condition.conditions.as_slice() {
+                [ConditionKind::Expr(test)] => test,
+                _ => panic!("unexpected condition: {source}"),
+            },
+            ExprKind::While { condition, .. } => condition.as_ref(),
+            _ => &expression,
+        };
+        let ExprKind::MethodCall { receiver, method, .. } = &call.kind else { panic!("{source}"); };
+        assert_eq!(method.as_str(), "inspect");
+        let ExprKind::TypeExpr(owner) = &receiver.kind else { panic!("{source}"); };
+        let TypeKind::Generic { args, .. } = &owner.kind else { panic!("{source}"); };
+        assert!(matches!(args.as_slice(), [GenericArg::Type(t)] if matches!(t.kind, TypeKind::Reference { .. })));
+    }
+    assert!(parses_fully_ok("if a < b { 1 } else { 0 }"));
+    assert!(parses_fully_err("match List<&>.inspect() { _ => 1 }"));
+}
+
+#[test]
 fn test_generic_type_in_let_binding() {
     // let x: List<Int> = ...
     let input = "List<Int>.new()";

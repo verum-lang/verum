@@ -32,6 +32,38 @@ fn try_execute_with_method_names(
 }
 
 #[test]
+fn fallible_generic_capacity_preserves_borrowed_elements_across_relocation() {
+    let source = r#"fn probe() -> Int {
+        let anchor = 73;
+        let mut items: List<&Int> = match List<&Int>.try_with_capacity(2) {
+            Result.Ok(ready) => ready,
+            Result.Err(_) => return 0,
+        };
+        items.push(&anchor);
+        items.reserve(9);
+        assert(items.capacity() >= 10);
+        assert_eq(items.len(), 1);
+        match List<Int>.try_with_capacity(-1) {
+            Result.Err(AllocError.CapacityOverflow { requested }) => assert_eq(requested, -1),
+            _ => return 0,
+        };
+        match items.get(0) {
+            Maybe.Some(stored) => *stored,
+            Maybe.None => 0,
+        }
+    }"#;
+    let module = list_storage::compile(source, false);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for image in [module, verum_vbc::deserialize::deserialize_module(&bytes).unwrap()] {
+        let entry = image.find_function_by_name("probe").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(
+            verum_common::Shared::new(image).into_arc(),
+        ).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
 fn actual_list_raw_pointer_access_uses_elements_on_source_and_wire() {
     let module = list_storage::compile(list_storage::LIST_RAW_POINTERS, false);
     let wire = verum_vbc::serialize::serialize_module(&module).unwrap();

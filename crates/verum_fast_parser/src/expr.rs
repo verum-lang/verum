@@ -1080,7 +1080,7 @@ impl<'a> RecursiveParser<'a> {
     }
 
     /// Parse a primary expression without allowing struct literals.
-    /// This is identical to parse_primary_expr but calls parse_path_only() instead of parse_path_or_record().
+    /// A following brace belongs to the enclosing condition or match.
     fn parse_primary_expr_no_struct(&mut self) -> ParseResult<Expr> {
         let start_pos = self.stream.position();
 
@@ -1129,7 +1129,7 @@ impl<'a> RecursiveParser<'a> {
                             self.parse_simple_expr_path()?
                         }
                     };
-                    Ok(Expr::path(path))
+                    self.finish_path_expression(path, start_pos, false)
                 }
             }
 
@@ -3786,16 +3786,15 @@ impl<'a> RecursiveParser<'a> {
         // :: qualified path) but NOT consume `.` as that's for postfix field access.
         let start_pos = self.stream.position();
         let path = self.parse_simple_expr_path()?;
+        self.finish_path_expression(path, start_pos, true)
+    }
 
-        // Check if this looks like a generic type expression: Identifier<Type>.method()
-        // This handles patterns like Repository<User>.find() or List<Int>.new()
+    fn finish_path_expression(&mut self, path: Path, start_pos: usize, allow_record: bool) -> ParseResult<Expr> {
         if self.stream.check(&TokenKind::Lt) && self.is_generic_type_expr_lookahead() {
-            // Parse the generic type args and create a TypeExpr
             let args = self.parse_generic_args()?;
             let span = self.stream.make_span(start_pos);
-
-            // Construct the generic type
-            let base_type = Type::new(TypeKind::Path(path.clone()), path.span);
+            let path_span = path.span;
+            let base_type = Type::new(TypeKind::Path(path), path_span);
             let generic_type = Type::new(
                 TypeKind::Generic {
                     base: Box::new(base_type),
@@ -3810,7 +3809,7 @@ impl<'a> RecursiveParser<'a> {
         // Check if this is a record literal or a trailing block expression
         // If `{` is followed by a statement keyword (let, if, return, etc.),
         // it's a block expression, not a record literal.
-        if self.stream.check(&TokenKind::LBrace) {
+        if allow_record && self.stream.check(&TokenKind::LBrace) {
             // Peek at what's inside the brace
             match self.stream.peek_nth_kind(1) {
                 // Statement keywords indicate a block, not a record literal
