@@ -1,0 +1,9 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E400
+// @tags: core, maybe, types
+
+mount core.base.maybe.Maybe;
+
+fn invalid(value: Maybe<Int>) -> Int { value.flatten() }

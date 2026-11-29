@@ -1,0 +1,54 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L1
+// @tags: core, maybe, result, ownership
+
+module nested_flatten;
+
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.base.protocols.{Default, Drop};
+
+type affine Receipt is { id: Int };
+static mut drops: Int = 0;
+implement Drop for Receipt {
+    fn drop(&mut self) { drops += self.id; }
+}
+
+type Baseline is { value: Int };
+implement Default for Baseline {
+    fn default() -> Baseline { Baseline { value: 73 } }
+}
+
+fn main() {
+    let present: Maybe<Maybe<Receipt>> = Maybe.Some(Maybe.Some(Receipt { id: 3 }));
+    {
+        let once = present.flatten();
+        assert(drops == 0);
+        match once { Maybe.Some(item) => assert(item.id == 3), _ => panic("missing receipt") };
+    }
+    assert(drops == 3);
+    let absent: Maybe<Maybe<Receipt>> = Maybe.None;
+    let empty: Maybe<Maybe<Receipt>> = Maybe.Some(Maybe.None);
+    assert(absent.flatten() is Maybe.None);
+    assert(empty.flatten() is Maybe.None);
+
+    let ok: Result<Result<Receipt, Int>, Int> = Result.Ok(Result.Ok(Receipt { id: 7 }));
+    {
+        let once = ok.flatten();
+        assert(drops == 3);
+        match once { Result.Ok(item) => assert(item.id == 7), _ => panic("missing receipt") };
+    }
+    let inner: Result<Result<Receipt, Int>, Int> = Result.Ok(Result.Err(17));
+    let outer: Result<Result<Receipt, Int>, Int> = Result.Err(29);
+    assert(inner.flatten() is Result.Err(17));
+    assert(outer.flatten() is Result.Err(29));
+    assert(drops == 10);
+
+    let absent_value: Maybe<Baseline> = Maybe.None;
+    let present_value: Maybe<Baseline> = Maybe.Some(Baseline { value: 11 });
+    assert(absent_value.unwrap_or_default().value == 73);
+    assert(present_value.unwrap_or_default().value == 11);
+    let missing_text: Maybe<Text> = Maybe.None;
+    assert(missing_text.unwrap_or_default().is_empty());
+}

@@ -152,10 +152,7 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Return Ok value || the type's default.
-    ///
-    /// Mirrors `Maybe.unwrap_or_default`; see the note there on why the
-    /// literal-`0` substitution this used to carry is gone (T0622).
+    /// Return the success value or construct the default for its type.
     @inline(always)
     public fn unwrap_or_default(self) -> T
     where T: Default {
@@ -289,18 +286,6 @@ implement<T, E> Result<T, E> {
     }
 
     // =========================================================================
-    // Flattening
-    // =========================================================================
-
-    /// Flatten nested Result<Result<U, E>, E> to Result<U, E>.
-    public fn flatten<U>(self) -> Result<U, E> {
-        match self {
-            Ok(inner) => inner,
-            Err(e) => Err(e),
-        }
-    }
-
-    // =========================================================================
     // Iteration
     // =========================================================================
 
@@ -312,6 +297,16 @@ implement<T, E> Result<T, E> {
     /// Create a mutable iterator.
     public fn iter_mut(&mut self) -> ResultIter<&mut T> {
         ResultIter { inner: self.as_mut().ok() }
+    }
+}
+
+implement<T, E> Result<Result<T, E>, E> {
+    /// Remove one result layer, preserving the first error.
+    public fn flatten(self) -> Result<T, E> {
+        match self {
+            Ok(inner) => inner,
+            Err(error) => Err(error),
+        }
     }
 }
 

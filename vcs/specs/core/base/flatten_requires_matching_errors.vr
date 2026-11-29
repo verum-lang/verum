@@ -1,0 +1,9 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E400
+// @tags: core, result, types
+
+mount core.base.result.Result;
+
+fn invalid(value: Result<Result<Int, Text>, Bool>) -> Result<Int, Text> { value.flatten() }
