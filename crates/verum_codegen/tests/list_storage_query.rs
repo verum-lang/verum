@@ -197,6 +197,33 @@ fn an_address_taken_callback_reads_a_list_value() {
 }
 
 #[test]
+fn a_mutable_callback_can_read_fields_and_replace_the_whole_indexed_value() {
+    with_source(
+        r#"
+        type Cell is { payload: Int };
+        fn replace_at(values: &mut List<Cell>, callback: fn(&mut Cell) -> Int) -> Int {
+            callback(&mut values[0])
+        }
+        fn probe() -> Int {
+            let mut values: List<Cell> = List.new();
+            values.push(Cell { payload: 19 });
+            let initial = replace_at(&mut values, |cell| {
+                let previous = cell.payload;
+                *cell = Cell { payload: 73 };
+                previous
+            });
+            initial * 100 + values[0].payload
+        }
+        "#,
+        |_, engine| {
+            // SAFETY: probe is a nullary Verum function returning one native Int.
+            let probe = unsafe { engine.get_function::<unsafe extern "C" fn() -> i64>("probe").unwrap() };
+            assert_eq!(unsafe { probe.call() }, 1973);
+        },
+    );
+}
+
+#[test]
 fn value_slot_push_and_read_agree_after_growth() {
     with_source(
         r#"
@@ -1057,4 +1084,15 @@ fn source_clear_truncate_release_and_regrow_keep_owner_valid() {
             }
         },
     );
+}
+
+#[test]
+fn native_retain_preserves_element_ownership() {
+    with_methods(list_storage::RETAIN_OWNERSHIP, false, |_, engine| {
+        for name in list_storage::RETAIN_PROBES {
+            let entry = format!("core.collections.tests.list_retain_ownership.{name}");
+            // SAFETY: each compiled Verum assertion probe takes no arguments and returns Unit.
+            unsafe { engine.get_function::<unsafe extern "C" fn()>(&entry).unwrap().call(); }
+        }
+    });
 }

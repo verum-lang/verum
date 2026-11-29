@@ -425,35 +425,54 @@ pub(super) struct Analysis<'a, 'ctx> {
     module: &'a VbcModule,
     calls: &'a Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
     sites: &'a Map<u32, List<ReferenceSite<'ctx>>>,
-    cache: Map<FunctionId, BodyFacts>,
-    active: Set<FunctionId>,
+    declarations: Map<u32, FunctionId>,
+    cache: Map<u32, BodyFacts>,
+    active: Set<u32>,
     work: usize,
 }
 impl<'a, 'ctx> Analysis<'a, 'ctx> {
-    pub fn new(
+    #[cfg(test)]
+    fn new(
         module: &'a VbcModule,
         calls: &'a Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
         sites: &'a Map<u32, List<ReferenceSite<'ctx>>>,
+    ) -> Self {
+        Self::for_bodies(module, calls, sites, calls.keys().map(|&id| (id, FunctionId(id))).collect())
+    }
+
+    fn for_bodies(
+        module: &'a VbcModule,
+        calls: &'a Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
+        sites: &'a Map<u32, List<ReferenceSite<'ctx>>>,
+        declarations: Map<u32, FunctionId>,
     ) -> Self {
         Self {
             module,
             calls,
             sites,
+            declarations,
             cache: Map::new(),
             active: Set::new(),
             work: 0,
         }
     }
-    pub fn body(&mut self, id: FunctionId) -> BodyFacts {
+    #[cfg(test)]
+    pub fn body(&mut self, id: FunctionId) -> BodyFacts { self.emitted_body(id.0) }
+
+    fn declaration(&self, instance: u32) -> Option<&'a FunctionDescriptor> {
+        self.module.get_function(*self.declarations.get(&instance)?)
+    }
+
+    fn emitted_body(&mut self, instance: u32) -> BodyFacts {
         // Presence proves a surviving sealed native source body, including a
         // body with no calls. A readable VBC body alone confers no authority.
-        if !self.calls.contains_key(&id.0) {
+        if !self.calls.contains_key(&instance) {
             return BodyFacts::unknown(0);
         }
-        if let Some(cached) = self.cache.get(&id) {
+        if let Some(cached) = self.cache.get(&instance) {
             return cached.clone();
         }
-        let Some(fd) = self.module.get_function(id) else {
+        let Some(fd) = self.declaration(instance) else {
             return BodyFacts::unknown(0);
         };
         let Some(instructions) = fd.instructions.as_deref() else {
@@ -464,16 +483,16 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             || instructions.len() > 16_384
             || self.active.len() >= 32
             || self.work >= 2_000_000
-            || !self.active.insert(id)
+            || !self.active.insert(instance)
         {
             return BodyFacts::unknown(instructions.len());
         }
-        let result = self.analyze(fd, instructions);
-        self.active.remove(&id);
-        self.cache.insert(id, result.clone());
+        let result = self.analyze(instance, fd, instructions);
+        self.active.remove(&instance);
+        self.cache.insert(instance, result.clone());
         result
     }
-    fn analyze(&mut self, fd: &FunctionDescriptor, instructions: &[I]) -> BodyFacts {
+    fn analyze(&mut self, instance: u32, fd: &FunctionDescriptor, instructions: &[I]) -> BodyFacts {
         let mut initial = State::default();
         for (i, param) in fd.params.iter().enumerate() {
             initial.put(
@@ -510,7 +529,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
         let mut may_write = false;
         let sites: Map<usize, List<ReferenceSiteKind>> = self
             .sites
-            .get(&fd.id.0)
+            .get(&instance)
             .into_iter()
             .flatten()
             .fold(Map::new(), |mut map, site| {
@@ -519,7 +538,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             });
         let mut calls = Map::new();
         let mut object_calls: Map<usize, List<_>> = Map::new();
-        for (id, call) in self.calls.get(&fd.id.0).into_iter().flatten() {
+        for (id, call) in self.calls.get(&instance).into_iter().flatten() {
             if sites.get(&call.instruction).is_some_and(|markers|
                 markers.iter().any(|marker| matches!(marker, ReferenceSiteKind::ObjectMethodArms { .. }))) {
                 object_calls.entry(call.instruction).or_default().push((*id, call.clone()));
@@ -879,7 +898,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                             writes = true;
                             break;
                         }
-                        let body = self.body(FunctionId(*target));
+                        let body = self.emitted_body(*target);
                         writes |= body.may_write;
                         for (index, reg) in registers.iter().enumerate() {
                             let identity = matches!(receipt.arguments[index].view,
@@ -908,7 +927,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 }
                 I::Call { dst, .. } | I::CallG { dst, .. } | I::CallM { dst, .. } => {
                     let result = if let Some((id, receipt)) = calls.get(&pc) {
-                        let callee = self.body(FunctionId(*id));
+                        let callee = self.emitted_body(*id);
                         let inputs: List<_> = receipt
                             .arguments
                             .iter()
@@ -942,7 +961,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                 // argument when the selected body only reads it.
                                 let reads_shared = !callee.may_write
                                     && matches!(value, R::SharedLocalSlot | R::ReadOnlyFieldSlot)
-                                    && self.module.get_function(FunctionId(*id))
+                                    && self.declaration(*id)
                                         .and_then(|f| f.semantic_params.as_ref()?.get(index)?.as_ref())
                                         .is_some_and(|param| matches!(param, TypeRef::Reference {
                                             mutability: verum_vbc::types::Mutability::Immutable, ..
@@ -1167,6 +1186,21 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     state.invalidate_storage();
                     write = Some((dst, R::Unknown));
                 }
+                I::CallClosure { dst, closure, args } => {
+                    // The callee can write through published storage and every
+                    // actual argument. Its unknown return has no representation proof.
+                    use_input(*closure, 8, &state);
+                    for reg in args.iter() { use_input(reg, 8, &state); }
+                    may_write = true;
+                    state.invalidate_storage();
+                    write = Some((*dst, R::Unknown));
+                }
+                I::NewClosure { dst, captures, .. } => {
+                    for &reg in captures { use_input(reg, 8, &state); }
+                    may_write = true;
+                    state.invalidate_storage();
+                    write = Some((*dst, R::Value));
+                }
                 I::DropTyped { src, type_ref } if verum_vbc::drop_plan::has_trivial_cleanup(type_ref) => {
                     // Retiring this register observes neither its bits nor any other parameter.
                     write = Some((*src, R::Value));
@@ -1307,13 +1341,13 @@ pub(super) fn apply<'ctx>(
         return Ok(());
     }
     let sites = authority.resolve_reference_sites(&calls);
-    let mut analysis = Analysis::new(vbc, &calls, &sites);
+    let mut analysis = Analysis::for_bodies(vbc, &calls, &sites, authority.declarations());
     let mut plans: List<(InstructionValue<'ctx>, Option<u32>, BasicValueEnum<'ctx>, bool)> = List::new();
     let mut ids: List<_> = sites.keys().copied().collect();
     ids.sort_unstable();
     for id in ids {
         let body_sites = &sites[&id];
-        let facts = analysis.body(FunctionId(id));
+        let facts = analysis.emitted_body(id);
         for site in body_sites {
             let ReferenceSiteKind::ValueInput(register) = site.kind else {
                 continue;

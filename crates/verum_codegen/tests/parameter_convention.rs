@@ -243,6 +243,31 @@ fn nested_callbacks_retain_their_selected_capture_until_the_last_owner() {
     });
 }
 
+#[test]
+fn moving_a_callback_cannot_keep_a_consumed_owner_alive() {
+    use verum_vbc::{Instruction, Reg, TypeId, TypeRef};
+
+    let mut module = compile("fn probe()->Int { let callback = || 73; callback() }");
+    let probe = module.find_function_by_name("probe").unwrap();
+    let function = module.get_function_mut(probe).unwrap();
+    let alias = Reg(function.register_count);
+    function.register_count += 1;
+    let body = function.instructions.as_mut().unwrap();
+    let call = body.iter().position(|op| matches!(op, Instruction::CallClosure { .. })).unwrap();
+    let Instruction::CallClosure { closure, .. } = &mut body[call] else { unreachable!() };
+    let original = *closure;
+    *closure = alias;
+    body.insert(call, Instruction::Mov { dst: alias, src: original });
+    body.insert(call + 1, Instruction::DropTyped { src: original, type_ref: TypeRef::Function {
+        is_async: false, params: Default::default(), return_type: Box::new(TypeRef::Concrete(TypeId::INT)),
+        contexts: Default::default(),
+    } });
+    let context = Context::create();
+    let mut lower = VbcToLlvmLowering::new(&context, LoweringConfig::debug("consumed_callback"));
+    let error = lower.lower_module(&module).unwrap_err();
+    assert!(error.to_string().contains("producer-issued parameter convention"), "{error}");
+}
+
 const JOINED: &str = r#"
     fn known()->Int {73}
     fn other()->Int {19}

@@ -560,6 +560,7 @@ pub struct FunctionContext<'a, 'ctx> {
     closure_return_types: HashMap<u16, verum_vbc::types::TypeRef>,
     /// Exact environment producers in the current basic block. A
     /// callable signature alone never establishes this executable identity.
+    pub(super) current_indexed_places: Set<Reg>,
     pub(super) emitted_callable_formations: verum_common::Map<usize, CallableProducer>,
     pub(super) callable_entries: super::callable_entries::SharedEntries<'a, 'ctx>,
     selected_callable_targets: verum_common::Map<u16, CallableProducer>,
@@ -963,6 +964,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             closure_return_types: HashMap::new(),
             callable_entries: None,
             emitted_callable_formations: Default::default(),
+            current_indexed_places: Default::default(),
             selected_callable_targets: verum_common::Map::new(),
             pending_closure_captures: Vec::new(),
             reg_types: RegisterTypeMap::new(),
@@ -1091,6 +1093,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             closure_return_types: HashMap::new(),
             callable_entries: None,
             emitted_callable_formations: Default::default(),
+            current_indexed_places: Default::default(),
             selected_callable_targets: verum_common::Map::new(),
             pending_closure_captures: Vec::new(),
             reg_types: RegisterTypeMap::new(),
@@ -2830,6 +2833,21 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         register: u16,
         value: BasicValueEnum<'ctx>,
     ) -> Result<BasicValueEnum<'ctx>> {
+        if self.current_indexed_places.contains(&Reg(register)) {
+            let bits = match value {
+                BasicValueEnum::IntValue(value) if value.get_type().get_bit_width() == 64 => value,
+                BasicValueEnum::PointerValue(value) => self.builder.build_ptr_to_int(
+                    value, self.types.i64_type(), "callback_place_word").or_llvm_err()?,
+                _ => return Err(LlvmLoweringError::unsupported("indexed callback place is not a native word")),
+            };
+            let (address, width) = super::element_reference::decode(self, bits)?;
+            let valid = self.builder.build_int_compare(verum_llvm::IntPredicate::EQ, width,
+                self.types.i64_type().const_int(8, false), "callback_object_slot").or_llvm_err()?;
+            super::instruction::guard_callback_storage(self, valid)?;
+            let pointer = self.builder.build_int_to_ptr(address, self.types.ptr_type(), "callback_place")
+                .or_llvm_err()?;
+            return self.builder.build_load(self.types.i64_type(), pointer, "callback_object").or_llvm_err();
+        }
         if self.reference_sites.len() >= super::native_call::MAX_RECEIPTS {
             return Ok(value);
         }

@@ -122,7 +122,8 @@ struct StoredCall {
 
 #[derive(Debug)]
 struct SourceBody<'ctx> {
-    id: u32,
+    instance: u32,
+    declaration: verum_vbc::FunctionId,
     function: FunctionValue<'ctx>,
     seal: blake3::Hash,
     calls: List<StoredCall>,
@@ -134,6 +135,7 @@ struct SourceBody<'ctx> {
 #[derive(Debug, Default)]
 pub(crate) struct NativeCallAuthority<'ctx> {
     bodies: Map<Text, SourceBody<'ctx>>,
+    next_instance: u32,
     receipt_count: usize,
     argument_count: usize,
     reference_count: usize,
@@ -199,6 +201,7 @@ fn body_seal(function: FunctionValue<'_>) -> Option<blake3::Hash> {
 impl<'ctx> NativeCallAuthority<'ctx> {
     pub(crate) fn clear(&mut self) {
         self.bodies.clear();
+        self.next_instance = 0;
         self.receipt_count = 0;
         self.argument_count = 0;
         self.reference_count = 0;
@@ -291,10 +294,14 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         self.reference_count += reference_sites.len();
         self.receipt_count += calls.len();
         self.argument_count += calls.iter().map(|call| call.arguments.len()).sum::<usize>();
+        let instance = self.next_instance;
+        let Some(next) = instance.checked_add(1) else { return };
+        self.next_instance = next;
         self.bodies.insert(
             name,
             SourceBody {
-                id,
+                instance,
+                declaration: verum_vbc::FunctionId(id),
                 function,
                 seal,
                 calls,
@@ -311,7 +318,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
     ) -> Map<u32, List<(u32, NativeCallReceipt<'ctx>)>> {
         let valid = self.resolve(module);
         self.bodies.retain(|_, body| {
-            let Some(calls) = valid.get(&body.id) else {
+            let Some(calls) = valid.get(&body.instance) else {
                 return false;
             };
             let sites: verum_common::Set<_> =
@@ -334,6 +341,12 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         valid
     }
 
+    /// Each physically selected body has its own seal, call edges and reference
+    /// sites. Several entries may implement the same VBC declaration.
+    pub(crate) fn declarations(&self) -> Map<u32, verum_vbc::FunctionId> {
+        self.bodies.values().map(|body| (body.instance, body.declaration)).collect()
+    }
+
     pub(crate) fn resolve_reference_sites(
         &self,
         live: &Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
@@ -343,7 +356,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         self.bodies
             .values()
             .filter_map(|body| {
-                if !live.contains_key(&body.id) {
+                if !live.contains_key(&body.instance) {
                     return None;
                 }
                 let current = body.function;
@@ -366,7 +379,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                         })
                     })
                     .collect();
-                Some((body.id, sites))
+                Some((body.instance, sites))
             })
             .collect()
     }
@@ -449,7 +462,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                             None
                         };
                         Some((
-                            callee.id,
+                            callee.instance,
                             NativeCallReceipt {
                                 instruction: stored.instruction,
                                 destination: stored.destination,
@@ -471,7 +484,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                         ))
                     })
                     .collect();
-                (body.id, calls)
+                (body.instance, calls)
             })
             .collect()
     }

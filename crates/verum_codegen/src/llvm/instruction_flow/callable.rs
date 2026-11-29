@@ -1,6 +1,5 @@
-//! Reaching declarations for capture-free function values. Such a formation
-//! needs no environment lifetime receipt. Captured environments continue to
-//! use the emitter's local ownership proof for allocation, retain and release.
+//! Reaching callable formations, ownership and indexed argument places. Every
+//! owned formation and copy requires the emitter's actual environment receipt.
 use super::{Edges, InstructionFlow};
 use crate::llvm::Result;
 use smallvec::{SmallVec, smallvec};
@@ -10,8 +9,8 @@ use verum_vbc::{
     copy_plan::{self, CopyNode, NodeId},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(in crate::llvm) enum Origin { Declaration(u32), Formation(usize), Input(u16) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(in crate::llvm) enum Origin { Declaration(u32), Formation(usize), Input(u16), IndexedPlace }
 type Producers = SmallVec<[Origin; 1]>;
 type Declarations = Map<Reg, Producers>;
 
@@ -22,6 +21,26 @@ fn copied_register(facts: &mut Declarations, dst: Reg, src: Reg) {
     facts.remove(&dst);
     if let Some(producer) = producer {
         facts.insert(dst, producer);
+    }
+}
+
+/// Moves alias the same owner. A checked clone has its own retain, so it
+/// survives consumption of the original even though both point at the same
+/// environment. Capture-free unowned declarations need no lifetime receipt.
+fn release_aliases(facts: &mut Declarations, consumed: impl Iterator<Item = Reg>) {
+    let released: Set<_> = consumed.filter_map(|reg| facts.get(&reg)).flatten()
+        .filter(|origin| matches!(origin, Origin::Formation(_) | Origin::Input(_)))
+        .copied().collect();
+    if !released.is_empty() {
+        facts.retain(|_, origins| !origins.iter().any(|origin| released.contains(origin)));
+    }
+}
+
+fn record_copy(facts: &mut Declarations, pc: usize, dst: Reg, src: Reg) {
+    copied_register(facts, dst, src);
+    if let Some(origins) = facts.get_mut(&dst)
+        && matches!(origins.as_slice(), [Origin::Formation(_) | Origin::Input(_)]) {
+        *origins = smallvec![Origin::Formation(pc)];
     }
 }
 
@@ -115,7 +134,7 @@ fn transfer(
             if !facts.contains_key(src) {
                 facts.retain(|slot, _| !exposed.contains(slot));
             }
-            copied_register(facts, *dst, *src);
+            record_copy(facts, pc, *dst, *src);
         }
         I::CloneTyped { dst, src, type_ref } => {
             // The emitter checks the complete callable signature before this
@@ -134,7 +153,7 @@ fn transfer(
                     false
                 });
             if callable {
-                copied_register(facts, *dst, *src);
+                record_copy(facts, pc, *dst, *src);
             } else {
                 facts.remove(dst);
                 facts.retain(|slot, _| !exposed.contains(slot));
@@ -168,11 +187,14 @@ fn transfer(
         | I::CvtBI { dst, .. } => {
             facts.remove(dst);
         }
-        I::Call { dst, .. } | I::CallG { dst, .. } | I::CallM { dst, .. } | I::CallClosure { dst, .. } => {
+        I::Call { dst, args, .. } | I::CallG { dst, args, .. } | I::CallM { dst, args, .. }
+        | I::CallClosure { dst, args, .. } => {
+            release_aliases(facts, args.iter());
             facts.remove(dst);
             facts.retain(|slot, _| !exposed.contains(slot));
         }
         I::DropTyped { src, .. } | I::DropRef { src } => {
+            release_aliases(facts, std::iter::once(*src));
             facts.remove(src);
             facts.retain(|slot, _| !exposed.contains(slot));
         }
@@ -186,10 +208,15 @@ fn transfer(
         | I::TryEnd => {}
         I::CbgrExtended { sub_op, operands } if verum_vbc::instruction::CbgrSubOpcode::from_byte(*sub_op)
             == Some(verum_vbc::instruction::CbgrSubOpcode::RefListElement) => {
-            if let Ok(dst) = verum_vbc::encoding::decode_reg(operands, &mut 0) {
+            if let Ok(([dst, _, _], access)) = verum_vbc::encoding::decode_element_projection(operands, &mut 0) {
                 facts.remove(&dst);
+                if access == verum_vbc::encoding::ElementProjectionAccess::Mutable && !exposed.contains(&dst) {
+                    facts.insert(dst, smallvec![Origin::IndexedPlace]);
+                }
             } else { facts.clear(); }
         }
+        I::SetF { .. } => facts.retain(|slot, origins| !exposed.contains(slot)
+            && origins.as_slice() == [Origin::IndexedPlace]),
         I::SysExtended { sub_op, operands }
             if verum_vbc::instruction::SysSubOpcode::from_byte(*sub_op)
                 == Some(verum_vbc::instruction::SysSubOpcode::LinuxSignalWatch) =>
@@ -210,7 +237,8 @@ fn transfer(
 
 pub(in crate::llvm) fn consumers(instruction: &I) -> SmallVec<[Reg; 4]> {
     match instruction {
-        I::CallClosure { closure, .. } => smallvec![*closure],
+        I::CallClosure { closure, args, .. } => std::iter::once(*closure).chain(args.iter()).collect(),
+        I::GetF { obj, .. } | I::SetF { obj, .. } => smallvec![*obj],
         I::Clone { src, .. } | I::CloneTyped { src, .. } | I::DropTyped { src, .. } => smallvec![*src],
         I::NewClosure { captures, .. } => captures.iter().copied().collect(),
         I::Call { args, .. } | I::CallG { args, .. } => args.iter().collect(),
@@ -227,15 +255,18 @@ impl InstructionFlow {
         module: &VbcModule,
         instructions: &[I],
         initial: &[(Reg, usize)],
+        places: &[Reg],
     ) -> Result<CallableInputs> {
         let mut inputs = Map::new();
-        if initial.is_empty() && !instructions.iter().any(|op| matches!(op, I::NewClosure { .. })) {
+        if places.is_empty() && initial.is_empty() && !instructions.iter().any(|op| matches!(op, I::NewClosure { .. })) {
             return Ok(inputs);
         }
         let exposed: Set<_> = instructions.iter().filter_map(borrowed_slot).collect();
         let mut incoming = List::from_iter(self.starts.iter().map(|_| None));
         incoming[0] = Some(initial.iter().filter(|(reg, _)| !exposed.contains(reg))
-            .map(|(reg, _)| (*reg, smallvec![Origin::Input(reg.0)])).collect::<Declarations>());
+             .map(|(reg, _)| (*reg, smallvec![Origin::Input(reg.0)]))
+            .chain(places.iter().filter(|r| !exposed.contains(r)).map(|r| (*r, smallvec![Origin::IndexedPlace])))
+            .collect::<Declarations>());
         let mut pending = List::from_iter([0usize]);
         let mut queued = List::from_iter(self.starts.iter().map(|_| false));
         queued[0] = true;

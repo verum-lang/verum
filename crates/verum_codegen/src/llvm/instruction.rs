@@ -2454,6 +2454,52 @@ pub(super) fn native_capture_admission(
     }
 }
 
+/// Keep a writable element cell available for whole-place assignment. Its
+/// selected callback loads the contained object only at field-consuming uses.
+fn call_indexed_callback<'ctx>(ctx: &FunctionContext<'_, 'ctx>, callable: Reg, carrier: PointerValue<'ctx>,
+    registers: &verum_vbc::instruction::RegRange, words: &[IntValue<'ctx>]) -> Result<Option<IntValue<'ctx>>> {
+    let Some(producer) = ctx.callable_producer(callable) else { return Ok(None) };
+    let Some(entries) = ctx.callable_entries else { return Ok(None) };
+    let module = ctx.vbc_module().or_internal("indexed callback requires declaration metadata")?;
+    let declaration = module.get_function(producer.target).or_internal("selected callback declaration is absent")?;
+    let Some(params) = declaration.semantic_parameter_types() else { return Ok(None) };
+    let env = usize::from(declaration.closure_capture_count.is_some());
+    let captures = declaration.closure_capture_count.unwrap_or(0);
+    let mut places = verum_common::List::new();
+    for (index, (reg, ty)) in registers.iter().zip(&params[env..]).enumerate() {
+        let Some(TypeRef::Reference { inner, .. }) = ty else { continue; };
+        if ctx.current_indexed_places.contains(&reg)
+            && inner.base_type_id().and_then(|id| module.get_type(id)).is_some_and(|ty|
+                matches!(ty.kind, verum_vbc::types::TypeKind::Record | verum_vbc::types::TypeKind::Sum)) {
+            places.push(Reg(captures + index as u16));
+        }
+    }
+    if places.is_empty() { return Ok(None); }
+    let original = ctx.resolve_declared_function(declaration)?;
+    let selected = entries.borrow_mut().select(ctx.get_module(), declaration.id, original,
+        producer.captured.clone(), places)?;
+    let types = selected.get_type().get_param_types();
+    let mut args = verum_common::List::new();
+    if env != 0 {
+        args.push(RuntimeLowering::closure_environment(ctx.llvm_context(), ctx.builder(), carrier)?.into());
+    }
+    for (word, ty) in words.iter().zip(&types[env..]) {
+        let expected = meta_type_to_basic(*ty).or_internal("callback cannot pass metadata")?;
+        args.push(coerce_value(ctx, (*word).into(), expected, "checked_callback_arg")?.into());
+    }
+    let call = ctx.builder().build_call(selected, &args, "checked_callback").or_llvm_err()?;
+    call.set_call_convention(selected.get_call_conventions());
+    let word = match call.try_as_basic_value().basic() {
+        Some(value) => native_slot_value(ctx, value, "checked_callback_word")?,
+        None => ctx.types().i64_type().const_zero(),
+    };
+    Ok(Some(word))
+}
+
+pub(super) fn guard_callback_storage(ctx: &FunctionContext<'_, '_>, valid: IntValue<'_>) -> Result<()> {
+    callable_lifecycle::guard(ctx, valid, "callback record reference requires a native value slot")
+}
+
 /// Comparison for a fused native branch; target selection belongs to the
 /// function's checked instruction-index control-flow graph.
 pub(super) fn integer_branch_condition<'ctx>(
@@ -2503,7 +2549,12 @@ pub(super) fn lower_instruction_with_producers<'ctx>(
     if let Some((reg, value)) = grant {
         ctx.local_borrow_grants.set(ctx.builder(), reg, value)?;
     }
-    if matches!(instr, Instruction::CallClosure { .. } | Instruction::Call { .. } | Instruction::CallM { .. } | Instruction::CallG { .. }) {
+    if let Instruction::Clone { dst, .. } | Instruction::CloneTyped { dst, .. } = instr
+        && let Some(producer) = ctx.callable_producer(*dst) {
+        ctx.emitted_callable_formations.insert(ctx.current_vbc_instr_idx(), producer);
+    }
+    if matches!(instr, Instruction::DropTyped { .. } | Instruction::DropRef { .. }
+        | Instruction::CallClosure { .. } | Instruction::Call { .. } | Instruction::CallM { .. } | Instruction::CallG { .. }) {
         ctx.clear_callable_producers();
     }
     ctx.finish_array_storage_instruction(instr)?;
@@ -3688,11 +3739,11 @@ fn lower_instruction_impl<'ctx>(
                     "closure_arg",
                 )?);
             }
-            let result = RuntimeLowering::new(ctx.llvm_context()).lower_call_closure(
-                ctx.builder(),
-                closure_ptr,
-                &call_args,
-            )?;
+            let result = if let Some(result) = call_indexed_callback(ctx, *closure, closure_ptr, args, &call_args)? {
+                result
+            } else {
+                RuntimeLowering::new(ctx.llvm_context()).lower_call_closure(ctx.builder(), closure_ptr, &call_args)?
+            };
             ctx.set_register(dst.0, result.into());
             // Mark dst register based on the closure's tracked return type.
             // This enables correct dispatch for List/Text/Map/etc. results from closures.
@@ -3814,7 +3865,7 @@ fn lower_instruction_impl<'ctx>(
                 }
             }
             let llvm_fn = if let Some(entries) = ctx.callable_entries {
-                entries.borrow_mut().select(ctx.get_module(), func_desc.id, llvm_fn, captured_callables.clone())?
+                entries.borrow_mut().select(ctx.get_module(), func_desc.id, llvm_fn, captured_callables.clone(), Default::default())?
             } else { llvm_fn };
 
             func_desc.validate_closure_environment(captures.len())
