@@ -19,10 +19,19 @@ pub fn module_with_units(path_to_probe: &str, probe: &str, extra: &[(&str, &str)
     use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
 
     let mut units = verum_common::List::new();
-    let base = include_str!("joined_task.symbols").lines()
-        .map(|line| line.split_once(' ').unwrap_or((line, "")));
-    for (index, (path, symbols)) in base.chain(extra.iter().copied()).enumerate() {
-        let mut unit = selected_stdlib::source_unit(path, symbols, index);
+    let mut inputs: verum_common::List<(&str, String)> = include_str!("joined_task.symbols").lines()
+        .map(|line| line.split_once(' ').unwrap_or((line, "")))
+        .map(|(path, symbols)| (path, symbols.to_owned())).collect();
+    for &(path, more) in extra {
+        if let Some((_, symbols)) = inputs.iter_mut().find(|(existing, _)| *existing == path) {
+            symbols.push(' ');
+            symbols.push_str(more);
+        } else {
+            inputs.push((path, more.to_owned()));
+        }
+    }
+    for (index, (path, symbols)) in inputs.into_iter().enumerate() {
+        let mut unit = selected_stdlib::source_unit(path, &symbols, index);
         if path == path_to_probe {
             let child = FastParser::new()
                 .parse_module_str(probe, FileId::new(100))
@@ -41,6 +50,13 @@ pub fn module_with_units(path_to_probe: &str, probe: &str, extra: &[(&str, &str)
     let mut module = compiler.finalize_module().unwrap();
     module.resolve_protocol_dispatch();
     module
+}
+
+pub fn module_with_rosters(path: &str, probe: &str, rosters: &[&str]) -> verum_vbc::VbcModule {
+    let contents: verum_common::List<_> = rosters.iter().map(|name| probe_source(name)).collect();
+    let roots: verum_common::List<_> = contents.iter().flat_map(|roster| roster.lines())
+        .map(|line| line.split_once(' ').expect("module and selected symbols")).collect();
+    module_with_units(path, probe, roots.as_slice())
 }
 
 pub fn probe_source(name: &str) -> String {

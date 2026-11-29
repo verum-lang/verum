@@ -571,7 +571,6 @@ impl VbcCodegen {
                 TypeRef::Concrete(TypeId::BYTE_LIST) => Some(Some(TypeRef::Concrete(TypeId::U8))),
                 _ => match nominal {
                     Some(WKT::List) => Some(args.first().cloned()),
-                    Some(WKT::Deque) if !range => Some(args.first().cloned()),
                     Some(WKT::Map) if !range => Some(args.get(1).cloned()),
                     Some(WKT::Text) if !range => Some(Some(TypeRef::Concrete(TypeId::CHAR))),
                     _ => None,
