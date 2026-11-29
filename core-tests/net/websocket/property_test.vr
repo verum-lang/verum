@@ -244,12 +244,11 @@ fn law_payload_beyond_limit_rejected() {
 // Section 7: L8 RFC 6455 §4.2.2 accept-key vector
 // =============================================================================
 
-@ignore
 @test
 fn law_accept_key_rfc_vector() {
     let key = "dGhlIHNhbXBsZSBub25jZQ==".clone();
     let accept = accept_key(&key);
-    assert_eq(accept.as_str(), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    assert_eq(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
 }
 
 fn main() {

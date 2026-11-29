@@ -4,23 +4,18 @@
 //
 // LOCK-IN regression pins for `core/net/websocket.vr` — RFC 6455.
 //
-// Active pins anchor the wire-format constants — drift here breaks
-// every WebSocket peer:
-//
 //   * WS-1 WsOpcode wire constants — Continuation 0x0, Textual 0x1,
 //     Binary 0x2, Close 0x8, Ping 0x9, Pong 0xA (RFC 6455 §5.2).
 //   * WS-2 CloseCode variants pairwise disjoint via UInt16 code.
+//   * WS-3 Opening handshake headers, RFC 6455 accept key and rejection.
 //
-// @ignore'd pins gated on the precompile-cascade SIGSEGV class
-// (CIDR-1 family) or live transport harnesses:
-//
-//   * WS-3 WebSocket Upgrade handshake over HTTP/1.1.
+// Deferred checks:
 //   * WS-4 Permessage-deflate negotiation (RFC 7692).
 //   * WS-5 Fragmented message reassembly across Continuation frames.
 // =============================================================================
 
-mount core.net.websocket.{WsOpcode, CloseCode, WsFrame, accept_key};
-mount core.collections.List;
+mount core.net.websocket.{WsOpcode, CloseCode, accept_key, validate_server_handshake};
+mount core.net.http.Headers;
 
 // =============================================================================
 // WS-1 — WsOpcode wire-byte constants (RFC 6455 §5.2)
@@ -95,31 +90,44 @@ fn regression_ws_close_code_new_preserves_code() {
 }
 
 // =============================================================================
-// WS-3 — WebSocket Upgrade handshake (gated on transport harness)
+// WS-3 — Opening handshake headers and accept key (RFC 6455 §1.3)
 // =============================================================================
 
-@ignore("WS-3: WebSocket Upgrade handshake needs an HTTP/1.1 transport harness. See audit.md §3.1.")
-@test
-fn regression_ws_handshake_over_http_upgrade() {
-    // Placeholder for the eventual end-to-end:
-    //   let req = HttpRequest.builder()
-    //       .method(Method.Get)
-    //       .header("Upgrade", "websocket")
-    //       .header("Connection", "Upgrade")
-    //       .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-    //       .header("Sec-WebSocket-Version", "13")
-    //       .build();
-    //   let resp = ws_handshake(req).unwrap();
-    //   assert_eq(resp.status, StatusCode.switching_protocols());
-    assert(true);
+fn opening_headers(connection: &Text, version: &Text) -> Headers {
+    let mut headers = Headers.new();
+    headers.append(&"Upgrade", &"WebSocket");
+    headers.append(&"Connection", connection);
+    headers.append(&"Sec-WebSocket-Version", version);
+    headers
 }
 
-@ignore("WS-3b: accept_key RFC 6455 §1.3 test vector — gated on SIGSEGV class. See audit.md §3.1.")
 @test
-fn regression_ws_accept_key_rfc6455_test_vector() {
-    // accept_key("dGhlIHNhbXBsZSBub25jZQ==") must yield
-    // "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" per RFC 6455 §1.3.
-    assert(true);
+fn regression_ws_handshake_uses_the_client_key() {
+    let mut headers = opening_headers(&"keep-alive,  UpGrade", &"13");
+    headers.append(&"Sec-WebSocket-Key", &"dGhlIHNhbXBsZSBub25jZQ==");
+    match validate_server_handshake(&headers) {
+        Maybe.Some(key) => assert_eq(accept_key(&key), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        Maybe.None => assert(false),
+    }
+}
+
+@test
+fn regression_ws_handshake_rejects_missing_key_wrong_version_and_partial_token() {
+    let missing = opening_headers(&"Upgrade", &"13");
+    assert(validate_server_handshake(&missing).is_none());
+
+    let mut old_version = opening_headers(&"Upgrade", &"12");
+    old_version.append(&"Sec-WebSocket-Key", &"dGhlIHNhbXBsZSBub25jZQ==");
+    assert(validate_server_handshake(&old_version).is_none());
+
+    let mut partial = opening_headers(&"keep-alive, notupgrade", &"13");
+    partial.append(&"Sec-WebSocket-Key", &"dGhlIHNhbXBsZSBub25jZQ==");
+    assert(validate_server_handshake(&partial).is_none());
+}
+
+@test
+fn regression_ws_accept_key_empty_hashes_the_guid() {
+    assert_eq(accept_key(&""), "Kfh9QIsMVZcl6xEPYxPHzW8SZ8w=");
 }
 
 // =============================================================================
@@ -154,43 +162,4 @@ fn regression_ws_fragmented_message_reassembly() {
     //   * Interleaved control frames (Ping/Pong) MUST NOT close
     //     the reassembly window.
     assert(true);
-}
-
-// =============================================================================
-// WS-6 — accept_key cascade stack-overflow in Sha1 / base64 dispatch
-// =============================================================================
-//
-// **Stable trigger**: calling `accept_key(&Text)` from a USER test
-// module triggers `StackOverflow { depth: 16384, max_depth: 16384 }`
-// under `--interp`. Empty-key probe also stack-overflows — so the
-// defect is in the Sha1 / base64 dispatch path, not size-dependent.
-//
-// **RFC 6455 §1.3 / §4.2.2 test vector** (locked-in here):
-//     Sec-WebSocket-Key:    "dGhlIHNhbXBsZSBub25jZQ=="
-//     Sec-WebSocket-Accept: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-//
-// Derivation: base64(sha1(key || MAGIC)).
-//
-// **Likely root cause**: Sha1.new() / Sha1.update / Sha1.finalize
-// or base64.encode loops via a self-referential method dispatch
-// path. Same defect-class family as the precompile-cascade SIGSEGV
-// (CIDR-1 / URL-1 / URITPL-1) — through-stdlib `?` operator + Text
-// payload iteration triggers either codegen miscompile or VBC
-// dispatch loop.
-
-@ignore("WS-6: accept_key cascade stack-overflow in Sha1/base64 dispatch — depth 16384. RFC 6455 §1.3 test vector pinned here.")
-@test
-fn regression_ws_accept_key_rfc6455_canonical() {
-    let key = "dGhlIHNhbXBsZSBub25jZQ==".clone();
-    let expect = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".clone();
-    assert(accept_key(&key) == expect);
-}
-
-@ignore("WS-6: accept_key stack-overflows even with empty key — defect is in Sha1/base64 dispatch path, not size-dependent.")
-@test
-fn regression_ws_accept_key_empty_succeeds() {
-    let key = "".clone();
-    let derived = accept_key(&key);
-    // SHA-1 output is 20 bytes → base64 with padding is 28 chars
-    assert_eq(derived.len(), 28);
 }

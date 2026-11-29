@@ -16,12 +16,10 @@ Tests cover the algebraic data-surface:
 * `WsFrame` factory ctors (text / binary) with FIN/RSV/opcode
   field preservation.
 
-`encode(&WsFrame, mask_key, &mut out)`, `decode(buf, expect_masked,
-max_payload) -> WebSocketDecodeResult`, `accept_key`,
-`validate_server_handshake` functional paths are subject to the
-precompile-cascade SIGSEGV class shared with CIDR-1 family — not
-explicitly pinned here because data-surface coverage is the
-primary correctness signal.
+The handshake regressions build HTTP headers with a mixed-case Upgrade token and
+derive the RFC 6455 §1.3 accept value from the returned client key. Rejection
+cases cover a missing key, an unsupported version and a partial Connection token.
+The digest helper also has an empty-input vector.
 
 ## 1. Cross-stdlib usage
 
@@ -43,62 +41,10 @@ RFC 6455 §7.4.
 
 ## 3. Language-implementation gaps
 
-### §3.1 WS-1 — `encode` / `decode` / `accept_key` /
-       `validate_server_handshake` functional paths
+### §3.1 Frame codec
 
-Subject to the precompile-cascade SIGSEGV class (CIDR-1 family).
-Data-surface tests pass; live frame codec round-trips are at
-L2 specs.
-
-> **Defect-class catalogue**: WS-6 is the
-> [CHAINMETHOD-1](docs/architecture/defect-class-catalogue.md#6-chained-wrapping_add-on-primitive-types)
-> chained-`.wrapping_add(...)` class — chain-break workaround applied
-> in `Sha1.compress_block` / `Sha256.compress_block` / `Sha512.compress_block`
-> but defect persists in a different code path within `finalize`.
-
-### §3.6 WS-6 — `accept_key` Sha1.finalize VBC method-dispatch defect (ROOT CAUSE FOUND 2026-05-28)
-
-**Pre-fix trigger**: `accept_key(&Text)` cascade panicked with
-"method 'UInt32.wrapping_add' not found on receiver of runtime kind
-`SkipWhileIter`" at depth 16384 (which presents as a stack overflow
-due to dispatch retry loop).
-
-**Root cause isolated by probe matrix**:
-
-| Probe | Result |
-|---|---|
-| `Sha1.new()` | ✅ |
-| `Sha1.finalize()` | ❌ Panic |
-| `base64.encode(&empty)` | ✅ |
-
-The defect is in `Sha1.finalize` → `compress_block` chain at
-`core/security/hash/sha1.vr:157`:
-
-```verum
-let temp = rotl32(a, 5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[t]);
-```
-
-Chained `.wrapping_add(...)` calls on UInt32 values dispatch through
-a method-resolution path where the receiver type gets misidentified
-as `SkipWhileIter` (an iterator type) instead of `UInt32`. The
-resulting method-not-found panic combined with the dispatch retry
-loop produces the stack-overflow symptom.
-
-**Fix path**: VBC codegen method-dispatch resolution for chained
-calls on primitive types. Multi-day work in `verum_vbc::codegen`
-method-table lookup.
-
-**Source-side workaround attempted 2026-05-28** (commits `92a85244b`
-+ `400dccb78`): broke chained `.wrapping_add(...)` expressions in
-Sha1.compress_block + Sha256.compress_block + Sha512.compress_block
-into sequential let-bindings.
-
-**Post-rebuild verification 2026-05-28**: WS-6 STILL stack-overflows
-at depth 16384. The chain-breaking workaround DID NOT close WS-6.
-The dispatch defect is in a DIFFERENT code path within Sha1 (candidate:
-the `[0; 64]` array initialization producing a SkipWhileIter type, or
-the hot loop's array indexing). Multi-day VBC codegen investigation
-required.
+The property suite exercises masked and unmasked frames. Fragmented message
+reassembly with interleaved control frames still needs a session-level check.
 
 ### §3.2 RFC 7692 permessage-deflate — not implemented
 
@@ -125,10 +71,6 @@ no fragmentation. The decoder enforces this — tested at L2 specs.
   wire round-trip + control/data partition, truncation safety (every
   strict prefix → NeedMore), mask-expectation lattice (server rejects
   unmasked, client rejects masked), DoS payload cap.
-* `law_accept_key_rfc_vector` is `@ignore`'d on WS-6 — `accept_key`
-  (`base64(sha1(key||MAGIC))`) produces the wrong digest; the defect is
-  in the `core.security` Sha1/base64 chain, out of net scope.
-
 ## Legacy action items — original landing branch
 
 * `core-tests/net/websocket/unit_test.vr` — 38 unit tests
@@ -146,7 +88,5 @@ no fragmentation. The decoder enforces this — tested at L2 specs.
 | WebSocketDecodeError variant Eq + disjointness | this folder | 1h |
 | WebSocketDecodeResult 3-variant (NeedMore / Decoded / Err) | this folder | 30 min |
 | encode / decode round-trip for text + binary frames | this folder | 2h, gated on WS-1 |
-| accept_key against RFC 6455 §1.3 test vector "dGhlIHNhbXBsZSBub25jZQ==" → "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" | this folder | 1h, gated on WS-1 |
-| validate_server_handshake against canonical Upgrade headers | this folder | 1h, gated on WS-1 |
 | RFC 7692 permessage-deflate | stdlib + tests | 1 week |
 | Control-frame size + fragmentation invariants property tests | this folder | 2h |

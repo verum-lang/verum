@@ -16,14 +16,11 @@
 //     header field preservation.
 //   * WebSocketDecodeError + WebSocketDecodeResult shape.
 //
-// `encode(&WsFrame, ..., &mut out)` / `decode(buf, ...)` / `accept_key`
-// /  `validate_server_handshake` functional paths are gated behind
-// WS-1 — calling them from a user test module is subject to the same
-// precompile-cascade SIGSEGV class as CIDR-1 family.
+// Opening handshake and frame codec coverage lives in the regression and property suites.
 // =============================================================================
 
 mount core.net.websocket.{
-    WsOpcode, CloseCode, WsFrame, accept_key, WEBSOCKET_MAGIC
+    WsOpcode, CloseCode, WsFrame, WEBSOCKET_MAGIC
 };
 mount core.collections.List;
 
@@ -312,11 +309,3 @@ fn test_websocket_magic_dashes_at_canonical_positions() {
     assert_eq(WEBSOCKET_MAGIC[18], 0x2D_u8);   // '-'
     assert_eq(WEBSOCKET_MAGIC[23], 0x2D_u8);   // '-'
 }
-
-// =============================================================================
-// Section 9: accept_key — see regression_test.vr WS-6
-// =============================================================================
-//
-// `accept_key(&Text)` stack-overflows in Sha1/base64 cascade at depth
-// 16384 — even with empty key — under `--interp`. Tracked as WS-6 in
-// regression_test.vr; RFC 6455 §1.3 test vector pinned there.
