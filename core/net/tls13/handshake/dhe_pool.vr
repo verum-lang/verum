@@ -53,6 +53,12 @@ public type DheKeyPair is {
 };
 
 implement DheKeyPair {
+    pub(in core.net.tls13.handshake) fn exchange(self, peer: &KeyShareEntry) -> Result<(List<Byte>, List<Byte>), TlsError> {
+        if self.group.to_u16() != peer.named_group().to_u16() { return Result.Err(TlsError.IllegalParameter); }
+        let secret = compute_dhe(&self.group, self.private_bytes.as_slice(), peer.public_bytes())?;
+        Result.Ok((self.public_bytes, secret))
+    }
+
     /// Derive a TLS key share from a fresh, caller-supplied X25519 private key.
     public fn from_x25519_secret(raw: &[Byte; 32]) -> DheKeyPair {
         let sk = X25519.secret_key_from_bytes(raw);
@@ -151,4 +157,64 @@ public(in core.net.tls13.handshake) fn generate_offered_keyshares(
         i = i + 1;
     }
     Result.Ok((shares, privs))
+}
+
+/// Derive the shared secret for the negotiated group. Reject unsupported
+/// groups, malformed public points and forbidden all-zero exchanges.
+pub(in core.net.tls13.handshake) fn compute_dhe(
+    group: &NamedGroup,
+    priv_bytes: &[Byte],
+    peer_pub_bytes: &[Byte],
+) -> Result<List<Byte>, TlsError> {
+    match group {
+        NamedGroup.X25519 => {
+            if priv_bytes.len() != 32 || peer_pub_bytes.len() != 32 {
+                return Result.Err(TlsError.IllegalParameter);
+            }
+            let mut sk_raw: [Byte; 32] = [0_u8; 32];
+            let mut pk_raw: [Byte; 32] = [0_u8; 32];
+            let mut i: Int = 0;
+            while i < 32 {
+                sk_raw[i] = priv_bytes[i];
+                pk_raw[i] = peer_pub_bytes[i];
+                i = i + 1;
+            }
+            let sk = X25519.secret_key_from_bytes(&sk_raw);
+            match X25519.diffie_hellman(&sk, &pk_raw) {
+                Result.Ok(shared) => {
+                    let mut out: List<Byte> = List.with_capacity(32);
+                    out.extend_from_slice(&shared[..]);
+                    Result.Ok(out)
+                },
+                Result.Err(_) => Result.Err(TlsError.IllegalParameter),
+            }
+        },
+
+        NamedGroup.Secp256r1 => {
+            // Private half is a 32-byte scalar; public half is an
+            // uncompressed 65-byte point (0x04 || X || Y).
+            if priv_bytes.len() != 32 {
+                return Result.Err(TlsError.IllegalParameter);
+            }
+            let mut sk_raw: [Byte; 32] = [0_u8; 32];
+            let mut i: Int = 0;
+            while i < 32 { sk_raw[i] = priv_bytes[i]; i = i + 1; }
+            let sk = match P256.private_key_from_bytes(&sk_raw) { Result.Ok(key) => key, Result.Err(_) => return Result.Err(TlsError.IllegalParameter) };
+            let pk = match P256.public_key_from_bytes(peer_pub_bytes) { Result.Ok(key) => key, Result.Err(_) => return Result.Err(TlsError.IllegalParameter) };
+            match P256.ecdh(&sk, &pk) {
+                Result.Ok(shared) => {
+                    // P256SharedSecret is a [Byte; 32] — same shape as X25519.
+                    let mut out: List<Byte> = List.with_capacity(32);
+                    out.extend_from_slice(&shared[..]);
+                    Result.Ok(out)
+                },
+                Result.Err(_) => Result.Err(TlsError.IllegalParameter),
+            }
+        },
+
+        // P-384 / P-521 / X448 — not in v1 (spec §1.1). These groups
+        // should never be selected if Tls13ClientConfig.groups was built
+        // via default_offer_list.
+        _ => Result.Err(TlsError.IllegalParameter),
+    }
 }

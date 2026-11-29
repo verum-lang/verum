@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: tls13, handshake, visibility
+// @expected-error: E202 "'signer' is private"
+// @expected-error-count: 1
+
+mount core.net.tls13.handshake.server_sm.ServerConfig;
+
+fn replace_signer(config: &mut ServerConfig) {
+    let _ = &mut config.signer;
+}
+
+fn main() {}

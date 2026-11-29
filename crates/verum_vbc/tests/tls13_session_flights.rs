@@ -50,20 +50,42 @@ mount core.net.tls13.session.state.Handshaking;
 type IdleSigner is { marker: Byte };
 implement CertSigner for IdleSigner {
     fn sign(&self, scheme: SignatureScheme, input: &[Byte]) -> Result<List<Byte>, TlsError> { panic("idle server requested a signature") }
-    fn scheme(&self) -> SignatureScheme { panic("idle server selected a signature") }
+    fn scheme(&self) -> SignatureScheme { SignatureScheme.Ed25519Scheme }
 }
-type IdleKeySource is { marker: Byte };
-implement DhePool for IdleKeySource {
-    fn take(&mut self, group: NamedGroup) -> Result<DheKeyPair, TlsError> { panic("idle server requested a key share") }
+type CountingKeySource is { marker: Byte };
+implement DhePool for CountingKeySource {
+    fn take(&mut self, group: NamedGroup) -> Result<DheKeyPair, TlsError> {
+        self.marker = self.marker + 1_u8;
+        if self.marker == 3_u8 { Result.Err(TlsError.IllegalParameter) } else { Result.Err(TlsError.DecodeError) }
+    }
+}
+fn test_server_config() -> ServerConfig {
+    ServerConfig.new([], Heap.new(IdleSigner { marker: 1_u8 }) as Heap<dyn CertSigner>,
+        Heap.new(CountingKeySource { marker: 2_u8 }) as Heap<dyn DhePool>,
+        [NamedGroup.X25519], [], [CipherSuite.TlsAes128GcmSha256])
 }
 pub(in core.net.tls13) fn waiting_test_server() -> TlsServer<Handshaking> {
-    let config = ServerConfig {
-        cert_chain: [], signer: Heap.new(IdleSigner { marker: 1_u8 }) as Heap<dyn CertSigner>,
-        dhe_pool: Heap.new(IdleKeySource { marker: 2_u8 }) as Heap<dyn DhePool>,
-        random: [69_u8; 32], accepted_groups: [NamedGroup.X25519],
-        alpn_prefs: [], suites: [CipherSuite.TlsAes128GcmSha256],
-    };
-    TlsServer.new(config)
+    TlsServer.new(test_server_config())
+}
+fn independent_sessions() -> Int {
+    let policy = Shared.new(test_server_config());
+    let first = ServerSm.new_session(policy.clone());
+    let second = ServerSm.new_session(policy);
+    match (first, second) {
+        (ServerSm.WaitClientHelloSm(a), ServerSm.WaitClientHelloSm(b)) => {
+            if !a.config.ptr_eq(&b.config) { return 0; }
+            if !(b.config.get().signer.as_ref().scheme() is SignatureScheme.Ed25519Scheme) { return 0; }
+            if !(a.config.get().take_key(NamedGroup.X25519) is Result.Err(TlsError.IllegalParameter)) { return 0; }
+            if !(b.config.get().take_key(NamedGroup.X25519) is Result.Err(TlsError.DecodeError)) { return 0; }
+            let mut i = 0;
+            while i < 32 {
+                if a.random[i] != b.random[i] { return 1; }
+                i = i + 1;
+            }
+            0
+        },
+        _ => 0,
+    }
 }
 "#;
 
@@ -113,6 +135,7 @@ fn sessions_transfer_pending_flights_and_keep_record_directions_independent() {
     for function in [
         "core.net.tls13.session.client.client_flight",
         "core.net.tls13.session.server.server_flight",
+        "core.net.tls13.handshake.server_sm.independent_sessions",
         "core.net.tls13.record.aead.record_directions",
     ] {
         joined_task::check_both_images(image.clone(), function, 1);

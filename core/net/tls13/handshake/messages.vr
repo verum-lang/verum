@@ -103,7 +103,7 @@ public const HRR_RANDOM: [Byte; 32] = [
 ];
 
 public type EncryptedExtensions is {
-    extensions: List<Extension>,
+    public(in core.net.tls13.handshake) extensions: List<Extension>,
 };
 
 public type CertificateEntry is {

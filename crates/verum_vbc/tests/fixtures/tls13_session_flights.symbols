@@ -3,17 +3,17 @@ base/mod.vr Maybe Result Text Byte
 base/maybe.vr Maybe Maybe<T>.is_none Maybe<T>.as_ref Maybe<T>.take
 base/result.vr Result
 base/protocols.vr Clone Clone#clone Drop Drop#drop Index Index#index
-base/memory.vr replace Clone@Shared<T>.clone Shared SharedInner Heap Heap<T>.new
+base/memory.vr GEN_OFFSET EPOCH_CAPS_OFFSET ALLOC_HEADER_SIZE replace Shared<T>.get Shared<T>.ptr_eq Shared<T>.new Clone@Shared<T>.clone Shared SharedInner Heap Heap<T>.new Heap<T>.as_ref Heap<T>.as_mut DerefMut@Heap<T>.deref_mut Heap<T>.validate_cbgr
 collections/mod.vr List
 collections/list.vr List List<T>.new List<T>.with_capacity List<T>.push List<T>.len List<T>.as_slice List<T>.clear List<T>.truncate List<T>.free_buffer List<T>.next_cap List<T>.grow List<T>.resize_buffer List<T>.is_empty list_max_len Drop@List<T>.drop
-intrinsics/memory.vr null_ptr_mut list_storage_read list_storage_write list_storage_move list_storage_resize list_storage_stride list_storage_as_slice slice_len
+intrinsics/memory.vr ptr_write null_ptr_mut list_storage_read list_storage_write list_storage_move list_storage_resize list_storage_stride list_storage_as_slice slice_len
 base/primitives.vr Int.checked_mul
 intrinsics/arithmetic.vr checked_mul
 net/tls13/session/state.vr Closed Established Handshaking
 net/tls13/session/client.vr TlsClient TlsClient<S>.take_pending mount:AeadState mount:ClientSession mount:ClientSm mount:Closed mount:Connected mount:Established mount:Handshaking mount:Instant mount:List mount:PostHandshakeOutcome mount:Tls13ClientConfig mount:TlsError mount:TrafficDirection mount:replace
 net/tls13/session/server.vr TlsServer TlsServer<Handshaking>.new TlsServer<S>.take_pending TlsServer<Closed>.connected_summary mount:AeadState mount:Closed mount:Established mount:Handshaking mount:List mount:ServerConfig mount:ServerConnected mount:ServerSm mount:TlsError mount:TrafficDirection mount:replace
 net/tls13/handshake/client_sm.vr ClientSm ClientSm.new Connected PostHandshakeOutcome ConnectedData Tls13ClientConfig Tls13ClientConfig.new WaitServerHello WaitEncryptedExtensions WaitCertOrCr WaitCert WaitCertVerify WaitFinished mount:CertificateRequest mount:CipherSuite mount:ClientSession mount:DhePool mount:Extension mount:HandshakeSecret mount:HashKind mount:Instant mount:KeyShareEntry mount:List mount:MasterSecret mount:NamedGroup mount:ProtocolVersion mount:RsaPssHash mount:RsaPssParams mount:SecretBytes mount:ServerName mount:Sha256 mount:Sha384 mount:Shared mount:SignatureAlg mount:SignatureScheme mount:TlsError mount:TrafficSecret mount:Transcript mount:TrustStore mount:X509Certificate
-net/tls13/handshake/server_sm.vr ServerSm ServerSm.new ServerConnected WaitClientHello ServerConfig CertSigner WaitClientFinished mount:CipherSuite mount:DheKeyPair mount:DhePool mount:Extension mount:HandshakeSecret mount:HashKind mount:KeyShareEntry mount:List mount:MasterSecret mount:NamedGroup mount:ProtocolVersion mount:SecretBytes mount:ServerName mount:Sha256 mount:Sha384 mount:SignatureScheme mount:TlsError mount:TrafficSecret mount:Transcript
+net/tls13/handshake/server_sm.vr ServerSm ServerSm.new ServerSm.new_session ServerConfig.new ServerConfig.take_key draw_ephemeral mount:MutexGuard mount:Mutex mount:Shared mount:fill_secure_array ServerConnected WaitClientHello ServerConfig CertSigner WaitClientFinished mount:CipherSuite mount:DheKeyPair mount:DhePool mount:Extension mount:HandshakeSecret mount:HashKind mount:KeyShareEntry mount:List mount:MasterSecret mount:NamedGroup mount:ProtocolVersion mount:SecretBytes mount:ServerName mount:Sha256 mount:Sha384 mount:SignatureScheme mount:TlsError mount:TrafficSecret mount:Transcript
 net/tls13/handshake/resumption.vr ClientSession
 net/tls13/cipher_suite.vr AeadKind CipherSuite HashKind
 net/tls13/keyschedule/schedule.vr SecretBytes SecretBytes.from SecretBytes.as_slice TrafficKeys TrafficKeys.into_record_material MasterSecret TrafficSecret HandshakeSecret TrafficPhase TrafficDirection
@@ -50,3 +50,16 @@ security/x509/ext/name_constraints.vr NameConstraints GeneralSubtree
 mem/allocator.vr AllocError AllocError.message cbgr_alloc
 text/text.vr Text Text.is_empty Text.len Text.as_ptr Drop@Text.drop
 intrinsics/runtime/text.vr text_byte_len text_as_bytes text_release_storage
+sync/mutex.vr Mutex MutexGuard PoisonError Mutex<T>.new Mutex<T>.lock PoisonError<T>.new Drop@MutexGuard<T>.drop DerefMut@MutexGuard<T>.deref_mut MutexGuard<T>.data_mut
+sync/atomic.vr AtomicInt AtomicInt.new AtomicBool AtomicBool.new AtomicBool.load FutexLock FutexLock.new FutexLock.lock FutexLock.unlock FutexLock.try_lock FutexLock.lock_slow AtomicInt.compare_exchange AtomicInt.load AtomicInt.swap AtomicInt.fetch_sub AtomicInt.store ordering_to_u8 MemoryOrdering FUTEX_UNLOCKED FUTEX_LOCKED FUTEX_LOCKED_CONTENDED
+intrinsics/atomic.vr atomic_load_u32 atomic_load_u64 atomic_cas_u64 atomic_fetch_sub_u64 atomic_load_u8 atomic_store_u64 ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST
+intrinsics/runtime/sync.vr futex_wait futex_wake
+sys/darwin/thread.vr futex_wait futex_wake __ulock_wait __ulock_wake
+random/secure.vr fill_secure_array
+base/ops.vr Try FromResidual ControlFlow Never
+base/result.vr Result<T,E>.map_err Result<T,E>.is_ok Try@Result<T,E>.branch FromResidual@Result<T,E>.from_residual ResultResidual
+base/protocols.vr From From#from From@T.from DerefMut DerefMut#deref_mut Deref Deref#deref
+sys/common.vr OSError OSError.from_code
+sys/error.vr OSErrorKind native_error_kind native_error_message
+sys/darwin/errno.vr *const errno_name
+mem/header.vr HEADER_SIZE AllocationHeader
