@@ -1929,8 +1929,12 @@ pub(super) fn lower<'ctx>(
                 return super::lower_value_identity(ctx, dst, src);
             }
             CopyNode::Callable(signature) => {
-                ctx.require_callable_copy(src, signature)?;
-                super::callable_lifecycle::retain(ctx, src)?;
+                if ctx.callable_producer(src).is_some() {
+                    ctx.require_callable_copy(src, signature)?;
+                    super::callable_lifecycle::retain(ctx, src)?;
+                } else {
+                    super::callable_lifecycle::transition(ctx, source, signature, true)?;
+                }
                 return super::lower_mov(ctx, dst, src);
             }
             CopyNode::Array { length, packed, .. } => match ctx.array_storage_fact(src) {
@@ -2017,8 +2021,15 @@ pub(super) fn capture_values<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
             .borrow().producer(producer).owned_captures.is_some();
         callable_roots.push((node, index, owner));
     }
-    let size = RuntimeLowering::OWNED_CLOSURE_PREFIX + 8 * fields.len() as u64;
-    Ok(lower_roots(ctx, sources, &plan, fields, callable_roots, Some((allocation, size)))?
+    let prefix = if ctx.callable_entries.is_some_and(|entries| entries.borrow().registry.is_some()) {
+        super::super::callable_registry::PREFIX
+    } else { 0 };
+    // SAFETY: rollback owns the complete unpublished formation, including
+    // the receipt prefix allocated immediately before its public carrier.
+    let base = unsafe { ctx.builder().build_in_bounds_gep(ctx.types().i8_type(), allocation,
+        &[ctx.types().i64_type().const_int(0u64.wrapping_sub(prefix), true)], "capture_allocation").or_llvm_err()? };
+    let size = prefix + RuntimeLowering::OWNED_CLOSURE_PREFIX + 8 * fields.len() as u64;
+    Ok(lower_roots(ctx, sources, &plan, fields, callable_roots, Some((base, size)))?
         .into_iter().map(Into::into).collect())
 }
 

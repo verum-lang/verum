@@ -52,8 +52,12 @@ pub(super) fn release<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, src: Reg,
         Finish(PointerValue<'ctx>, u64, BasicBlock<'ctx>),
     }
     let Some(producer) = ctx.callable_producer(src) else { return Ok(false); };
-    if producer.owned_captures.is_none() { return Ok(false); }
     ctx.require_callable_copy(src, expected)?;
+    if producer.owned_captures.is_none() {
+        // The exact producer has no environment and no owner counter.
+        ctx.set_register(src.0, ctx.types().i64_type().const_zero().into());
+        return Ok(true);
+    }
     let module = ctx.vbc_module().or_internal("callable cleanup requires declarations")?;
     let value = ctx.get_register(src.0)?;
     ctx.set_register(src.0, ctx.types().i64_type().const_zero().into());
@@ -83,6 +87,9 @@ pub(super) fn release<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, src: Reg,
                 let done = ctx.llvm_context().append_basic_block(ctx.function(), "callable_release_done");
                 ctx.builder().build_conditional_branch(final_owner, destroy, done).or_llvm_err()?;
                 ctx.builder().position_at_end(destroy);
+                if let Some(registry) = ctx.callable_entries.and_then(|entries| entries.borrow().registry) {
+                    ctx.builder().build_call(registry.revoke, &[pointer.into()], "").or_llvm_err()?;
+                }
                 let bytes = RuntimeLowering::OWNED_CLOSURE_PREFIX + declarations.len() as u64 * 8;
                 pending.push(Work::Finish(pointer, bytes, done));
                 for (index, declared) in declarations.iter().enumerate().rev() {
@@ -115,12 +122,72 @@ pub(super) fn release<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, src: Reg,
                 }
             }
             Work::Finish(pointer, bytes, done) => {
+                let prefix = if ctx.callable_entries.is_some_and(|entries| entries.borrow().registry.is_some()) {
+                    super::super::callable_registry::PREFIX
+                } else { 0 };
+                // SAFETY: this owned NewClosure allocated exactly this module's prefix.
+                let base = unsafe { ctx.builder().build_in_bounds_gep(ctx.types().i8_type(), pointer,
+                    &[ctx.types().i64_type().const_int(0u64.wrapping_sub(prefix), true)], "closure_allocation").or_llvm_err()? };
                 super::super::object_storage::release_os(ctx.llvm_context(), ctx.builder(),
-                    ctx.get_module(), pointer, bytes)?;
+                    ctx.get_module(), base, bytes + prefix)?;
                 ctx.builder().build_unconditional_branch(done).or_llvm_err()?;
                 ctx.builder().position_at_end(done);
             }
         }
     }
     Ok(true)
+}
+
+/// The emitter publishes this address only after constructing the exact captured
+/// environment. Code outside this module can ask for the live adapter but cannot
+/// install an ownership recipe for a declared signature.
+pub(super) fn adapter<'ctx>(ctx: &FunctionContext<'_, 'ctx>, producer: &super::super::context::CallableProducer)
+    -> Result<PointerValue<'ctx>> {
+    let ptr = ctx.types().ptr_type();
+    if producer.owned_captures.is_none() { return Ok(ptr.const_null()); }
+    let c = ctx.llvm_context();
+    let ty = c.void_type().fn_type(&[ptr.into(), c.bool_type().into()], false);
+    let f = ctx.get_module().add_function("verum.closure.ownership", ty, Some(verum_llvm::module::Linkage::Private));
+    let mut issued = ctx.formation_context(f)?;
+    let entry = c.append_basic_block(f, "entry");
+    let increment = c.append_basic_block(f, "retain");
+    let decrement = c.append_basic_block(f, "release");
+    let value = f.get_first_param().or_internal("callable ownership carrier")?;
+    let more = f.get_nth_param(1).or_internal("callable ownership transition")?.into_int_value();
+    issued.position_at_end(entry);
+    issued.builder().build_conditional_branch(more, increment, decrement).or_llvm_err()?;
+    issued.position_at_end(increment);
+    issued.set_register(0, value);
+    issued.record_callable_producer(Reg(0), producer.clone());
+    retain(&issued, Reg(0))?;
+    issued.builder().build_return(None).or_llvm_err()?;
+    issued.position_at_end(decrement);
+    let expected = issued.producer_signature(producer)?;
+    release(&mut issued, Reg(0), &expected)?;
+    issued.builder().build_return(None).or_llvm_err()?;
+    Ok(f.as_global_value().as_pointer_value())
+}
+
+pub(super) fn transition<'ctx>(ctx: &FunctionContext<'_, 'ctx>, value: BasicValueEnum<'ctx>,
+    expected: &TypeRef, increment: bool) -> Result<()> {
+    let registry = ctx.callable_entries.and_then(|entries| entries.borrow().registry)
+        .ok_or_else(|| LlvmLoweringError::unsupported("native callable copy requires its exact environment producer"))?;
+    let ptr = ctx.types().ptr_type();
+    let pointer = as_ptr(ctx, value, "stored_callable")?;
+    super::check_stored_contract(ctx, pointer, expected, None)?;
+    let word = ctx.builder().build_call(registry.lifecycle, &[pointer.into()], "issued_lifecycle")
+        .or_llvm_err()?.basic_value_or("callable lifecycle")?.into_int_value();
+    let adapter = ctx.builder().build_int_to_ptr(word, ptr, "ownership_adapter").or_llvm_err()?;
+    let present = ctx.builder().build_is_not_null(adapter, "owned_environment").or_llvm_err()?;
+    let c = ctx.llvm_context();
+    let act = c.append_basic_block(ctx.function(), "stored_callable_transition");
+    let done = c.append_basic_block(ctx.function(), "stored_callable_done");
+    ctx.builder().build_conditional_branch(present, act, done).or_llvm_err()?;
+    ctx.position_at_end(act);
+    let ty = c.void_type().fn_type(&[ptr.into(), c.bool_type().into()], false);
+    ctx.builder().build_indirect_call(ty, adapter, &[pointer.into(), c.bool_type().const_int(u64::from(increment), false).into()], "")
+        .or_llvm_err()?;
+    ctx.builder().build_unconditional_branch(done).or_llvm_err()?;
+    ctx.position_at_end(done);
+    Ok(())
 }

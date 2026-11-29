@@ -1318,8 +1318,9 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
 
     pub(super) fn callable_signature(&self, register: Reg) -> Result<verum_vbc::TypeRef> {
         let producer = self.selected_callable_targets.get(&register.0)
-            .ok_or_else(|| LlvmLoweringError::unsupported(
-                "native callable copy requires its exact environment producer"))?;
+            .ok_or_else(|| LlvmLoweringError::unsupported(format!(
+                "native callable copy requires its exact environment producer: {} at VBC instruction {} (r{})",
+                self.function_name(), self.current_vbc_instr_idx(), register.0)))?;
         self.producer_signature(producer)
     }
 
@@ -1358,7 +1359,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             | Instruction::Call { .. } | Instruction::CallM { .. } | Instruction::CallG { .. } | Instruction::SetCallWitness { .. }
             | Instruction::CloneTyped { .. } | Instruction::DropTyped { .. }
             | Instruction::Clone { .. } | Instruction::DropRef { .. }
-            | Instruction::CallClosure { .. } | Instruction::LoadK { .. }
+            | Instruction::CallClosure { .. } | Instruction::CallClosureTyped { .. } | Instruction::LoadK { .. }
             | Instruction::LoadI { .. } | Instruction::LoadSmallI { .. }
             | Instruction::LoadF { .. } | Instruction::LoadTrue { .. }
             | Instruction::LoadFalse { .. } | Instruction::LoadUnit { .. }
@@ -1393,6 +1394,19 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                 declaration.id.0,
             ).into())
         })
+    }
+
+    /// A formation's private ownership adapter uses the issuer's exact
+    /// declaration table and the same module-owned atomic counter bodies.
+    pub(super) fn formation_context(&self, function: FunctionValue<'ctx>) -> Result<FunctionContext<'_, 'ctx>> {
+        let mut ctx = FunctionContext::with_vbc_module(self.llvm_context(), self.get_module(),
+            self.vbc_module.or_internal("callable formation requires VBC declarations")?,
+            function, "callable ownership adapter");
+        ctx.vbc_function_id = self.vbc_function_id;
+        ctx.func_id_map = self.func_id_map.clone();
+        ctx.callable_entries = self.callable_entries;
+        ctx.retained_counters = self.retained_counters.as_ref().map(|counters| counters.borrowed());
+        Ok(ctx)
     }
 
     /// Install the AOT permission policy for this function. Called by

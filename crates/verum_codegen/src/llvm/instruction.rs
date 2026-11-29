@@ -2454,6 +2454,49 @@ pub(super) fn native_capture_admission(
     }
 }
 
+/// Only a registered formation can select a target on the late-bound path.
+/// The semantic signature and both ownership conventions are checked against
+/// each candidate declaration; an unissued or incompatible carrier aborts.
+fn validate_stored_callback(ctx: &FunctionContext<'_, '_>, carrier: PointerValue<'_>,
+    expected: &TypeRef, arguments: &verum_vbc::instruction::RegRange) -> Result<()> {
+    check_stored_contract(ctx, carrier, expected, Some(arguments))
+}
+
+fn check_stored_contract(ctx: &FunctionContext<'_, '_>, carrier: PointerValue<'_>, expected: &TypeRef,
+    arguments: Option<&verum_vbc::instruction::RegRange>) -> Result<()> {
+    let module = ctx.vbc_module().or_internal("typed callback requires VBC declarations")?;
+    let registry = ctx.callable_entries.and_then(|entries| entries.borrow().registry)
+        .or_internal("typed callback requires its module's formation registry")?;
+    let lookup = if arguments.is_some() { registry.lookup } else { registry.owned };
+    let issued = ctx.builder().build_call(lookup, &[carrier.into()], "closure_producer")
+        .or_llvm_err()?.basic_value_or("formation identity")?.into_int_value();
+    let mut cases = verum_common::List::new();
+    let accepted = ctx.llvm_context().append_basic_block(ctx.function(), "closure_signature_accepted");
+    let refused = ctx.llvm_context().append_basic_block(ctx.function(), "closure_signature_refused");
+    for declaration in &module.functions {
+        if !matches!(expected, TypeRef::Function {params, ..} if declaration.callable_parameter_count() == Some(params.len())) { continue; }
+        let captures = usize::from(declaration.closure_capture_count.unwrap_or(0));
+        let Ok(producer) = module.resolve_callable_producer(declaration.id, captures, &[]) else { continue };
+        if module.validate_callable_contract(&producer.signature, expected).is_err()
+            || ctx.resolve_declared_function(declaration).is_err() { continue; }
+        // A place-sensitive parameter needs a native entry selected for that
+        // incoming representation. Generic erased storage has no such entry.
+        if let Some(arguments) = arguments
+            && let TypeRef::Function {params, ..} = &producer.signature
+            && arguments.iter().zip(params).any(|(reg, ty)| ctx.current_indexed_places.contains(&reg)
+                && matches!(ty, TypeRef::Reference {inner, ..} if inner.base_type_id()
+                    .and_then(|id| module.get_type(id)).is_some_and(|ty| matches!(ty.kind,
+                        verum_vbc::types::TypeKind::Record | verum_vbc::types::TypeKind::Sum)))) { continue; }
+        cases.push((ctx.types().i64_type().const_int(u64::from(declaration.id.0) + 1, false), accepted));
+    }
+    ctx.builder().build_switch(issued, refused, &cases).or_llvm_err()?;
+    ctx.builder().position_at_end(refused);
+    emit_runtime_abort(ctx, "stored callable has no compatible live formation", "callable_contract")?;
+    ctx.builder().build_unreachable().or_llvm_err()?;
+    ctx.builder().position_at_end(accepted);
+    Ok(())
+}
+
 /// Keep a writable element cell available for whole-place assignment. Its
 /// selected callback loads the contained object only at field-consuming uses.
 fn call_indexed_callback<'ctx>(ctx: &FunctionContext<'_, 'ctx>, callable: Reg, carrier: PointerValue<'ctx>,
@@ -2554,7 +2597,7 @@ pub(super) fn lower_instruction_with_producers<'ctx>(
         ctx.emitted_callable_formations.insert(ctx.current_vbc_instr_idx(), producer);
     }
     if matches!(instr, Instruction::DropTyped { .. } | Instruction::DropRef { .. }
-        | Instruction::CallClosure { .. } | Instruction::Call { .. } | Instruction::CallM { .. } | Instruction::CallG { .. }) {
+        | Instruction::CallClosure { .. } | Instruction::CallClosureTyped { .. } | Instruction::Call { .. } | Instruction::CallM { .. } | Instruction::CallG { .. }) {
         ctx.clear_callable_producers();
     }
     ctx.finish_array_storage_instruction(instr)?;
@@ -3708,13 +3751,8 @@ fn lower_instruction_impl<'ctx>(
             Ok(())
         }
 
-        Instruction::CallClosure { dst, closure, args } => {
+        Instruction::CallClosure { dst, closure, args } | Instruction::CallClosureTyped {dst, closure, args, ..} => {
             let count = usize::from(args.count);
-            let joined_result = if reaching_callables.len() > 1 {
-                Some(ctx.joined_callable_result(reaching_callables, count)?)
-            } else { None };
-            let known = joined_result.is_some() || ctx.check_closure_parameter_convention(*closure, count)?;
-            let return_type = joined_result.or_else(|| ctx.get_closure_return_type(closure.0).cloned());
             let closure_val = ctx.get_register(closure.0)?;
             let closure_ptr = match closure_val {
                 BasicValueEnum::PointerValue(p) => p,
@@ -3726,6 +3764,29 @@ fn lower_instruction_impl<'ctx>(
                 }
                 _ => return Err(LlvmLoweringError::unsupported(
                     "native closure call requires a callable carrier")),
+            };
+            let (known, return_type) = if let Instruction::CallClosureTyped {type_ref, ..} = instr {
+                let TypeRef::Function {params, return_type, ..} = type_ref else {
+                    return Err(LlvmLoweringError::unsupported("typed closure call requires a function signature"));
+                };
+                if params.len() != count {
+                    return Err(LlvmLoweringError::unsupported("typed closure call requires its closed parameter contract"));
+                }
+                let module = ctx.vbc_module().or_internal("typed closure call requires a VBC module")?;
+                module.validate_callable_contract(type_ref, type_ref).map_err(LlvmLoweringError::unsupported)?;
+                if let Some(producer) = ctx.callable_producer(*closure) {
+                    module.validate_callable_contract(&ctx.producer_signature(&producer)?, type_ref)
+                        .map_err(LlvmLoweringError::unsupported)?;
+                } else {
+                    validate_stored_callback(ctx, closure_ptr, type_ref, args)?;
+                }
+                (true, Some((**return_type).clone()))
+            } else {
+                let joined_result = if reaching_callables.len() > 1 {
+                    Some(ctx.joined_callable_result(reaching_callables, count)?)
+                } else { None };
+                let known = joined_result.is_some() || ctx.check_closure_parameter_convention(*closure, count)?;
+                (known, joined_result.or_else(|| ctx.get_closure_return_type(closure.0).cloned()))
             };
             if !known {
                 let present = ctx.builder().build_is_not_null(closure_ptr, "closure_present").or_llvm_err()?;
@@ -3981,12 +4042,14 @@ fn lower_instruction_impl<'ctx>(
                 .collect::<Result<Vec<_>>>()?;
 
             let runtime = RuntimeLowering::new(ctx.llvm_context());
+            let registry = ctx.callable_entries.and_then(|entries| entries.borrow().registry);
             let closure_ptr = runtime.lower_new_closure(
                 ctx.builder(),
                 ctx.get_module(),
                 fn_ptr,
                 &capture_vals,
                 *owns_captures,
+                if registry.is_some() { super::callable_registry::PREFIX } else { 0 },
             )?;
             let owned_declarations = if *owns_captures {
                 let declarations = capture_types.as_ref().into_iter().flatten()
@@ -4017,7 +4080,18 @@ fn lower_instruction_impl<'ctx>(
                 ctx.record_selected_callable(*dst, func_desc.id);
             }
             if let Some(producer) = ctx.callable_producer(*dst) {
+                if let Some(registry) = registry {
+                    let id = ctx.types().i64_type().const_int(u64::from(producer.target.0) + 1, false);
+                    let adapter = callable_lifecycle::adapter(ctx, &producer)?;
+                    ctx.builder().build_call(registry.issue, &[closure_ptr.into(), id.into(), adapter.into()], "").or_llvm_err()?;
+                }
                 ctx.emitted_callable_formations.insert(ctx.current_vbc_instr_idx(), producer);
+            } else if let Some(registry) = registry {
+                // An environment with shared borrows may execute while live.
+                // Its receipt cannot authorize ownership of captured values.
+                let id = ctx.types().i64_type().const_int((u64::from(func_desc.id.0) + 1) | (1 << 63), false);
+                ctx.builder().build_call(registry.issue,
+                    &[closure_ptr.into(), id.into(), ctx.types().ptr_type().const_null().into()], "").or_llvm_err()?;
             }
             // T0241 facet-2: record each capture's kind from the enclosing fn's
             // live register marks, keyed by the closure's func-id, so the
@@ -24233,6 +24307,7 @@ fn slot_address_fate(
             | verum_vbc::Instruction::CallM { dst: d, .. }
             | verum_vbc::Instruction::CallG { dst: d, .. }
             | verum_vbc::Instruction::CallClosure { dst: d, .. }
+            | verum_vbc::Instruction::CallClosureTyped { dst: d, .. }
             | verum_vbc::Instruction::CallV { dst: d, .. }
             | verum_vbc::Instruction::CallC { dst: d, .. }
             | verum_vbc::Instruction::CallR { dst: d, .. }
@@ -30324,6 +30399,8 @@ fn lower_extended<'ctx>(
         Some(ExtendedSubOpcode::NewClosureTyped | ExtendedSubOpcode::NewClosureWitnessed) => Err(LlvmLoweringError::unsupported(
             "typed NewClosure must be structurally decoded before lowering",
         )),
+        Some(ExtendedSubOpcode::CallClosureTyped) => Err(LlvmLoweringError::unsupported(
+            "typed closure call requires its decoded signature and argument range")),
         Some(ExtendedSubOpcode::PanicAt | ExtendedSubOpcode::TakePanic) => Err(LlvmLoweringError::unsupported(
             "structured panic requires the canonical decoded instruction",
         )),

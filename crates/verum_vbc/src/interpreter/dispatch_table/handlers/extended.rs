@@ -153,6 +153,18 @@ pub(in super::super) fn handle_extended(
             let column = read_reg(state)?;
             super::panic_runtime::raise_at(state, message, file, line, column)
         }
+        Some(ExtendedSubOpcode::CallClosureTyped) => {
+            let dst = read_reg(state)?;
+            let closure = read_reg(state)?;
+            let start = read_reg(state)?;
+            let count = read_u8(state)?;
+            let signature = read_type_ref(state)?;
+            if !matches!(&signature, crate::TypeRef::Function { params, .. } if params.len() == usize::from(count)) {
+                return Err(InterpreterError::InvalidOperand { message: "typed closure call argument count mismatch".into() });
+            }
+            state.heap.validate_callable_call(&state.module, state.get_reg(closure), &signature)?;
+            super::calls::call_closure(state, dst, closure, start, count)
+        }
         Some(ExtendedSubOpcode::TakePanic) => {
             let message = read_reg(state)?;
             let file = read_reg(state)?;

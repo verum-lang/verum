@@ -9881,6 +9881,8 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     PanicAt = 0x16,
     /// Transfer the message and source site of a runtime panic at catch entry.
     TakePanic = 0x17,
+    /// Call a stored function value under a closed source signature.
+    CallClosureTyped = 0x18,
 
     // ========================================================================
     // Embedded scripting engine (0x20-0x5C) — backing for `core.script`.
@@ -10139,6 +10141,7 @@ impl ExtendedSubOpcode {
             0x11 => Some(Self::PanicValue),
             0x16 => Some(Self::PanicAt),
             0x17 => Some(Self::TakePanic),
+            0x18 => Some(Self::CallClosureTyped),
             0x20 => Some(Self::ScriptEngineNew),
             0x21 => Some(Self::ScriptEngineFree),
             0x22 => Some(Self::ScriptEngineEval),
@@ -10242,6 +10245,7 @@ impl ExtendedSubOpcode {
             Self::PanicValue => "EXT_PANIC_VALUE",
             Self::PanicAt => "EXT_PANIC_AT",
             Self::TakePanic => "EXT_TAKE_PANIC",
+            Self::CallClosureTyped => "EXT_CALL_CLOSURE_TYPED",
             Self::ScriptEngineNew => "EXT_SCRIPT_ENGINE_NEW",
             Self::ScriptEngineFree => "EXT_SCRIPT_ENGINE_FREE",
             Self::ScriptEngineEval => "EXT_SCRIPT_ENGINE_EVAL",
@@ -11104,6 +11108,8 @@ pub enum Instruction {    // ===================================================
         /// Argument registers.
         args: RegRange,
     },
+    /// Call a producer-issued function carrier under its consumer's closed signature.
+    CallClosureTyped { dst: Reg, closure: Reg, args: RegRange, type_ref: TypeRef },
     /// Create closure.
     ///
     /// Creates a new closure object on the heap with the specified function ID

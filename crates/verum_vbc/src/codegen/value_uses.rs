@@ -197,7 +197,7 @@ impl ValueUseRecorder {
             }
             Instruction::Call { args, .. }
             | Instruction::CallG { args, .. }
-            | Instruction::CallClosure { args, .. } => {
+            | Instruction::CallClosure { args, .. } | Instruction::CallClosureTyped { args, .. } => {
                 for i in 0..args.count {
                     self.capture_affine_operand(Reg(args.start.0 + u16::from(i)));
                 }
@@ -702,6 +702,14 @@ impl super::VbcCodegen {
     ) {
         use verum_ast::{ExprKind, UnOp};
         if self.ctx.registers.is_local_register(reg) { return; }
+        let mut expr = Self::normalized_place(expr);
+        // An observation of a persistent cell through a transparent scope
+        // still borrows that cell. Its MOV out of the scope creates no owner.
+        while let ExprKind::Unsafe(block) | ExprKind::Block(block) = &expr.kind {
+            if !block.stmts.is_empty() { break; }
+            let Some(tail) = block.expr.as_deref() else { break };
+            expr = Self::normalized_place(tail);
+        }
         let named = Self::named_place_binding(expr)
             .is_some_and(|name| self.ctx.lookup_var(name).is_some() || self.static_place_slot(name).is_some());
         let projection = !self.is_declared_unit_constructor_value(Self::normalized_place(expr))

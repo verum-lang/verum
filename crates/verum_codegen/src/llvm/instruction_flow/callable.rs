@@ -172,6 +172,11 @@ fn transfer(
         | I::UnaryI { dst, .. }
         | I::UnaryF { dst, .. }
         | I::GetF { dst, .. }
+        | I::GetTag { dst, .. }
+        | I::GetVariantData { dst, .. }
+        | I::MakeVariant { dst, .. }
+        | I::MakeVariantTyped { dst, .. }
+        | I::TlsGet { dst, .. }
         | I::IsVar { dst, .. }
         | I::GetException { dst }
         | I::Ref { dst, .. } | I::RefMut { dst, .. } | I::RefLocal { dst, .. }
@@ -188,7 +193,7 @@ fn transfer(
             facts.remove(dst);
         }
         I::Call { dst, args, .. } | I::CallG { dst, args, .. } | I::CallM { dst, args, .. }
-        | I::CallClosure { dst, args, .. } => {
+        | I::CallClosure { dst, args, .. } | I::CallClosureTyped { dst, args, .. } => {
             release_aliases(facts, args.iter());
             facts.remove(dst);
             facts.retain(|slot, _| !exposed.contains(slot));
@@ -196,6 +201,16 @@ fn transfer(
         I::DropTyped { src, .. } | I::DropRef { src } => {
             release_aliases(facts, std::iter::once(*src));
             facts.remove(src);
+            facts.retain(|slot, _| !exposed.contains(slot));
+        }
+        I::SetVariantData { variant, value, .. } => {
+            // The published value can be consumed through the sum. Separate
+            // retains of the same closure still own their local environment.
+            release_aliases(facts, [*value, *variant].into_iter());
+            facts.retain(|slot, _| !exposed.contains(slot));
+        }
+        I::TlsSet { val, .. } => {
+            release_aliases(facts, std::iter::once(*val));
             facts.retain(|slot, _| !exposed.contains(slot));
         }
         I::SetCallWitness { .. } | I::Nop
@@ -237,9 +252,10 @@ fn transfer(
 
 pub(in crate::llvm) fn consumers(instruction: &I) -> SmallVec<[Reg; 4]> {
     match instruction {
-        I::CallClosure { closure, args, .. } => std::iter::once(*closure).chain(args.iter()).collect(),
+        I::CallClosure { closure, args, .. } | I::CallClosureTyped { closure, args, .. } => std::iter::once(*closure).chain(args.iter()).collect(),
         I::GetF { obj, .. } | I::SetF { obj, .. } => smallvec![*obj],
-        I::Clone { src, .. } | I::CloneTyped { src, .. } | I::DropTyped { src, .. } => smallvec![*src],
+        I::Clone { src, .. } | I::CloneTyped { src, .. } | I::DropTyped { src, .. }
+        | I::DropRef { src } => smallvec![*src],
         I::NewClosure { captures, .. } => captures.iter().copied().collect(),
         I::Call { args, .. } | I::CallG { args, .. } => args.iter().collect(),
         I::CallM { receiver, args, .. } => std::iter::once(*receiver).chain(args.iter()).collect(),

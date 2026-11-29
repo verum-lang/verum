@@ -2265,6 +2265,13 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
         // ====================================================================
         // Closures
         // ====================================================================
+        Instruction::CallClosureTyped { dst, closure, args, type_ref } => {
+            output.extend_from_slice(&[Opcode::Extended.to_byte(), ExtendedSubOpcode::CallClosureTyped.to_byte()]);
+            encode_reg(*dst, output);
+            encode_reg(*closure, output);
+            encode_reg_range(*args, output);
+            encode_type_ref(type_ref, output);
+        }
         Instruction::CallClosure { dst, closure, args } => {
             output.push(Opcode::CallClosure.to_byte());
             encode_reg(*dst, output);
@@ -5467,6 +5474,13 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     message: decode_reg(data, offset)?, file: decode_reg(data, offset)?,
                     line: decode_reg(data, offset)?, column: decode_reg(data, offset)?,
                 }),
+                Some(ExtendedSubOpcode::CallClosureTyped) => {
+                    let dst = decode_reg(data, offset)?;
+                    let closure = decode_reg(data, offset)?;
+                    let args = decode_reg_range(data, offset)?;
+                    let type_ref = decode_type_ref(data, offset)?;
+                    Ok(Instruction::CallClosureTyped { dst, closure, args, type_ref })
+                }
                 Some(ExtendedSubOpcode::TakePanic) => Ok(Instruction::TakePanic {
                     message: decode_reg(data, offset)?, file: decode_reg(data, offset)?, line: decode_reg(data, offset)?, column: decode_reg(data, offset)?,
                 }),

@@ -985,6 +985,10 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         };
         self.native_calls.clear();
         *self.callable_entries.get_mut() = Default::default();
+        if vbc_module.functions.iter().filter_map(|function| function.instructions.as_ref())
+            .flatten().any(|op| matches!(op, Instruction::CallClosureTyped { .. })) {
+            self.callable_entries.get_mut().registry = Some(super::callable_registry::Registry::emit(&self.module)?);
+        }
         // Phase 0.4: Pre-declare every POSIX syscall under the
         // canonical Verum-ABI signature from the
         // `syscall_registry::POSIX_SYSCALLS` table. This MUST happen
@@ -4430,7 +4434,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     if let Some(exact) = exact {
                         ctx.record_callable_producer(register, exact);
                     }
-                } else if matches!(instr, Instruction::CallClosure { closure, .. } if *closure == register)
+                } else if matches!(instr, Instruction::CallClosure { closure, .. } | Instruction::CallClosureTyped { closure, .. } if *closure == register)
                     && origins.iter().all(|origin| matches!(origin, Origin::Declaration(_))) {
                     reaching_callables.extend(origins.iter().filter_map(|origin| match origin {
                         Origin::Declaration(id) => Some(verum_vbc::FunctionId(*id)), _ => None,

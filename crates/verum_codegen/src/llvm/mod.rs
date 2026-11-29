@@ -92,6 +92,7 @@ pub mod retained_counter;
 pub mod context;
 pub mod target_settings;
 mod native_call;
+mod callable_registry;
 mod linux_signal;
 mod array_storage;
 mod object_storage;

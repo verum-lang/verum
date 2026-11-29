@@ -4246,10 +4246,19 @@ impl VbcCodegen {
                         dst: slot_reg,
                         value: slot as i64,
                     });
-                    self.ctx.emit(Instruction::TlsSet {
-                        slot: slot_reg,
-                        val: value_reg,
-                    });
+                    // The cell owns the previous value until the new owner is
+                    // installed. A destructor may reenter and read this cell.
+                    let previous = self.static_cell_type(slot).filter(|ty| self.declaration_requires_drop(ty))
+                        .map(|ty| {
+                            let old = self.ctx.alloc_temp();
+                            self.ctx.emit(Instruction::TlsGet { dst: old, slot: slot_reg });
+                            (old, ty)
+                        });
+                    self.ctx.emit(Instruction::TlsSet { slot: slot_reg, val: value_reg });
+                    if let Some((old, ty)) = previous {
+                        self.emit_local_drop(old, Some(&ty));
+                        self.ctx.free_temp(old);
+                    }
                     // Note: slot_reg NOT freed — must remain valid through TlsSet lowering
                     return Ok(Some(value_reg));
                 }
@@ -10936,7 +10945,7 @@ impl VbcCodegen {
             crate::types::TypeRef::Generic(id) => self.ctx.registers.callable_bound_signatures.get(&id).cloned(),
             signature => Some(signature),
         });
-        let parameters = match signature {
+        let parameters = match &signature {
             Some(crate::types::TypeRef::Function { params, .. }) => Some(params),
             _ => None,
         };
@@ -10980,14 +10989,12 @@ impl VbcCodegen {
         // Allocate result register
         let result = self.ctx.alloc_temp();
 
-        // Emit call_closure instruction
-        self.ctx.emit(Instruction::CallClosure {
-            dst: result,
-            closure: func_reg,
-            args: crate::instruction::RegRange {
-                start: args_start,
-                count: args.len() as u8,
-            },
+        let arguments = crate::instruction::RegRange::new(args_start, args.len() as u8);
+        let closed = signature.filter(|ty| matches!(ty, crate::TypeRef::Function { params, .. } if params.len() == args.len())
+            && crate::mono::closed_signature(ty));
+        self.ctx.emit(match closed {
+            Some(type_ref) => Instruction::CallClosureTyped { dst: result, closure: func_reg, args: arguments, type_ref },
+            None => Instruction::CallClosure { dst: result, closure: func_reg, args: arguments },
         });
 
         self.ctx.free_temp(func_reg);

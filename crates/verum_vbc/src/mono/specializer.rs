@@ -663,7 +663,7 @@ impl<'a> BytecodeSpecializer<'a> {
                 *receiver = self.instantiate_witness(receiver)?;
                 *application = self.instantiate_witness(application)?;
             }
-            I::BindMethodReceiver { type_ref }
+            I::CallClosureTyped { type_ref, .. } | I::BindMethodReceiver { type_ref }
             | I::RetainCopy { type_ref, .. }
             | I::CloneTyped { type_ref, .. }
             | I::PtrWriteRecord { type_ref, .. }

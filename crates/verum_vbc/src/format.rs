@@ -175,7 +175,10 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.74 records the write grant of checked and unsafe reference creation.
 /// VBC 2.75 retains the implementation scope of protocols with zero type parameters.
 /// VBC 2.76 carries a runtime panic's source site through a typed catch.
-pub const VERSION_MINOR: u16 = 76;
+/// VBC 2.77 carries the consumer signature on stored callable invocations.
+pub const VERSION_MINOR: u16 = 77;
+/// The expected signature travels with indirect calls across mutable storage.
+pub const TYPED_CALLABLE_VERSION: u16 = 77;
 pub const PANIC_SITE_VERSION: u16 = 76;
 pub const NULLARY_IMPLEMENTATION_SCOPE_VERSION: u16 = 75;
 pub const MUTABLE_REFERENCE_TIER_VERSION: u16 = 74;

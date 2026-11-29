@@ -488,6 +488,8 @@ fn write_instruction(
             method_id,
             reg_range(args)
         ),
+        CallClosureTyped { dst, closure, args, type_ref } => write!(out, "CALL_CLS_TYPED {}, {} {} {:?}", r(dst),
+            r(closure), reg_range(args), type_ref),
         CallClosure { dst, closure, args } => write!(
             out,
             "CALL_CLS  {}, {} {}",

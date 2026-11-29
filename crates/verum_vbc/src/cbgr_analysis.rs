@@ -379,7 +379,7 @@ impl VbcEscapeAnalyzer {
                 }
 
                 // Closure call: closure + arguments escape.
-                Instruction::CallClosure { closure, args, .. } => {
+                Instruction::CallClosure { closure, args, .. } | Instruction::CallClosureTyped { closure, args, .. } => {
                     escaping.insert(closure.0);
                     for i in 0..args.count as u16 {
                         escaping.insert(args.start.0 + i);

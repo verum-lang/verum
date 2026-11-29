@@ -1193,7 +1193,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     state.invalidate_storage();
                     write = Some((dst, R::Unknown));
                 }
-                I::CallClosure { dst, closure, args } => {
+                I::CallClosure { dst, closure, args } | I::CallClosureTyped { dst, closure, args, .. } => {
                     // The callee can write through published storage and every
                     // actual argument. Its unknown return has no representation proof.
                     use_input(*closure, 8, &state);

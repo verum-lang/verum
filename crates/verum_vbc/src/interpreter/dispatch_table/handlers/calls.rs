@@ -1078,7 +1078,12 @@ pub(in super::super) fn handle_call_closure(
     let closure_reg = read_reg(state)?;
     let args_start = read_reg(state)?;
     let arg_count = read_u8(state)?;
+    call_closure(state, dst, closure_reg, args_start, arg_count)
+}
 
+pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: Reg, args_start: Reg, arg_count: u8)
+    -> InterpreterResult<DispatchResult>
+{
     let closure_val = state.get_reg(closure_reg);
 
     // Extract function ID and captures from closure object.

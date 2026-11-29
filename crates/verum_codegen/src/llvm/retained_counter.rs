@@ -62,6 +62,14 @@ impl<'module, 'ctx> RetainedCounters<'module, 'ctx> {
         }
     }
 
+    pub(super) fn borrowed(&self) -> RetainedCounters<'_, 'ctx> {
+        let functions = match &self.functions {
+            CounterCache::Owned(cell) => cell,
+            CounterCache::Lowering(cell) => cell,
+        };
+        RetainedCounters::for_lowering(self.module, functions)
+    }
+
     /// Obtain the generated retain/release identities. The module is fixed at
     /// construction, never recovered by an address or supplied by a consumer.
     pub fn get(&self) -> Result<(FunctionValue<'ctx>, FunctionValue<'ctx>)> {

@@ -1092,7 +1092,16 @@ impl<'a> Validator<'a> {
                 self.check_reg(*dst, max_reg, &func_name);
                 self.check_reg(*func, max_reg, &func_name);
             }
-            Instruction::CallClosure { dst, closure, args } => {
+            Instruction::CallClosure { dst, closure, args } | Instruction::CallClosureTyped { dst, closure, args, .. } => {
+                if let Instruction::CallClosureTyped { type_ref, .. } = instr {
+                    self.validate_type_ref(type_ref, 0);
+                    if self.module.header.version_minor < crate::format::TYPED_CALLABLE_VERSION
+                        || !crate::mono::closed_signature(type_ref)
+                        || !matches!(type_ref, TypeRef::Function { params, .. } if params.len() == usize::from(args.count)) {
+                        self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start,
+                            reason: "typed closure call requires VBC 2.77 and a closed signature of the declared arity".into() });
+                    }
+                }
                 self.check_reg(*dst, max_reg, &func_name);
                 self.check_reg(*closure, max_reg, &func_name);
                 self.check_reg_range(*args, max_reg, &func_name);

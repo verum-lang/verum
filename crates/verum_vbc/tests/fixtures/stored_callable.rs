@@ -1,0 +1,112 @@
+//! Use the same ordinary source program and wire mutation in both executors.
+#[path = "canonical_drop.rs"]
+mod canonical_drop;
+use verum_fast_parser::Parser;
+use verum_vbc::{
+    Instruction, Reg, TypeId, TypeRef, VbcModule,
+    codegen::{CodegenConfig, VbcCodegen},
+    instruction::RegRange,
+};
+
+pub const SOURCE: &str = r#"
+module stored;
+mount core.base.protocols.Drop;
+type Token is { value: Int };
+static mut DROPS: Int = 0;
+implement Drop for Token { fn drop(&mut self) { unsafe { DROPS = DROPS + 1; } } }
+type Hook is Off | On(fn(Int) -> Int);
+static mut SELECTED: Hook = Hook.Off;
+fn first(n: Int) -> Int { n + 3 }
+fn second(n: Int) -> Int { n + 7 }
+fn install(which: Bool) {
+    if which { unsafe { SELECTED = Hook.On(first); } }
+    else { unsafe { SELECTED = Hook.On(second); } }
+}
+fn install_captured(shift: Int) {
+    let token = Token { value: shift };
+    let callback: fn(Int) -> Int = |n: Int| n + token.value;
+    unsafe { SELECTED = Hook.On(callback); }
+}
+fn invoke(n: Int) -> Int {
+    match unsafe { SELECTED } {
+        Hook.On(action) => action(n),
+        Hook.Off => 1,
+    }
+}
+fn main() -> Int {
+    if invoke(0) != 1 { return 2; }
+    install(true);
+    if invoke(66) != 69 || invoke(67) != 70 { return 3; }
+    install_captured(11);
+    if invoke(10) != 21 || invoke(11) != 22 || unsafe { DROPS } != 1 { return 4; }
+    install(false);
+    if unsafe { DROPS } != 2 { return 5; }
+    invoke(66)
+}
+"#;
+
+#[derive(Clone, Copy)]
+pub enum Change {
+    None,
+    WrongParameter,
+    WrongResult,
+    WrongArity,
+    Legacy,
+}
+
+pub fn program(change: Change) -> VbcModule {
+    let ast = Parser::new(SOURCE).parse_module().unwrap();
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("stored"));
+    canonical_drop::initialize(&mut compiler);
+    let mut module = compiler.compile_additional_module(&ast).unwrap();
+    let id = module.find_function_by_name("stored.invoke").unwrap();
+    let function = &mut module.functions[id.0 as usize];
+    let ops = function.instructions.as_mut().unwrap();
+    let call = ops
+        .iter_mut()
+        .find(|i| matches!(i, Instruction::CallClosureTyped { .. }))
+        .expect("the stored function must carry its declared signature");
+    let Instruction::CallClosureTyped {
+        dst,
+        closure,
+        args,
+        type_ref,
+    } = call
+    else {
+        unreachable!()
+    };
+    let TypeRef::Function {
+        params,
+        return_type,
+        ..
+    } = type_ref
+    else {
+        unreachable!()
+    };
+    assert_eq!(params.as_slice(), &[TypeRef::Concrete(TypeId::INT)]);
+    assert_eq!(**return_type, TypeRef::Concrete(TypeId::INT));
+    match change {
+        Change::None => return module,
+        Change::WrongParameter => params[0] = TypeRef::Concrete(TypeId::BOOL),
+        Change::WrongResult => **return_type = TypeRef::Concrete(TypeId::BOOL),
+        Change::WrongArity => *args = RegRange::new(Reg(0), 0),
+        Change::Legacy => {
+            *call = Instruction::CallClosure {
+                dst: *dst,
+                closure: *closure,
+                args: *args,
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    verum_vbc::bytecode::encode_instructions_with_fixup(ops, &mut bytes);
+    function.bytecode_offset = module.bytecode.len() as u32;
+    function.bytecode_length = bytes.len() as u32;
+    module.bytecode.extend_from_slice(&bytes);
+    module
+}
+
+pub fn wire(module: &VbcModule) -> VbcModule {
+    let bytes = verum_vbc::serialize::serialize_module(module).unwrap();
+    verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()
+}

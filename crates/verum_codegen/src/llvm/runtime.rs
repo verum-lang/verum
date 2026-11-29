@@ -1532,6 +1532,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
         fn_ptr: PointerValue<'ctx>,
         captures: &[BasicValueEnum<'ctx>],
         owns_captures: bool,
+        formation_prefix: u64,
     ) -> Result<PointerValue<'ctx>> {
         let i64_type = self.context.i64_type();
         let i8_type = self.context.i8_type();
@@ -1543,8 +1544,34 @@ impl<'ctx> RuntimeLowering<'ctx> {
             super::object_storage::check_extent(bytes)?;
             bytes
         } else { Self::CLOSURE_SIZE };
-        let closure_size = i64_type.const_int(bytes, false);
-        let closure_ptr = self.emit_checked_malloc(&builder, module, closure_size, "closure")?;
+        if formation_prefix != 0 && !owns_captures && captures.is_empty() {
+            // Named and other environment-free functions have no owner whose
+            // release could retire an allocation. Give this formation a static
+            // carrier so repeated evaluation can issue the same identity.
+            let layout = self.context.struct_type(&[ptr_type.into(), i64_type.into(),
+                ptr_type.into(), ptr_type.into(), ptr_type.into(), ptr_type.into(), ptr_type.into()], false);
+            let storage = module.add_global(layout, None, "verum.closure.static");
+            storage.set_linkage(verum_llvm::module::Linkage::Private);
+            let null = ptr_type.const_null();
+            storage.set_initializer(&layout.const_named_struct(&[null.into(), i64_type.const_zero().into(),
+                null.into(), null.into(), null.into(), fn_ptr.into(), null.into()]));
+            // SAFETY: the static layout ends with the canonical two-word pair.
+            return unsafe { builder.build_in_bounds_gep(i8_type, storage.as_pointer_value(),
+                &[i64_type.const_int(formation_prefix, false)], "static_closure").or_llvm_err() };
+        }
+        let closure_size = i64_type.const_int(bytes + formation_prefix, false);
+        let allocation = self.emit_checked_malloc(builder, module, closure_size, "closure")?;
+        if formation_prefix != 0 {
+            // SAFETY: the private receipt prefix contains its unpublished identity at byte eight.
+            let identity = unsafe { builder.build_in_bounds_gep(i8_type, allocation,
+                &[i64_type.const_int(8, false)], "empty_formation").or_llvm_err()? };
+            builder.build_store(identity, i64_type.const_zero()).or_llvm_err()?;
+        }
+        let closure_ptr = if formation_prefix == 0 { allocation } else {
+            // SAFETY: this formation allocated the registry prefix before the public carrier.
+            unsafe { builder.build_in_bounds_gep(i8_type, allocation,
+                &[i64_type.const_int(formation_prefix, false)], "closure_carrier").or_llvm_err()? }
+        };
 
         // Store fn_ptr at offset 0
         builder.build_store(closure_ptr, fn_ptr).or_llvm_err()?;

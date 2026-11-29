@@ -27,6 +27,7 @@ struct Formation {
 
 #[derive(Default)]
 pub(super) struct CallableEntries<'ctx> {
+    pub registry: Option<super::callable_registry::Registry<'ctx>>,
     formations: List<CallableProducer>,
     by_formation: Map<Formation, usize>,
     entries: Map<(FunctionId, Inputs, List<Reg>), FunctionValue<'ctx>>,
@@ -142,11 +143,8 @@ pub(super) fn select_call<'ctx>(
         let Some(producer) = ctx.callable_producer(reg) else {
             continue;
         };
-        // Passing an owning parameter requires its actual retain/release
-        // recipe. A legacy unowned formation has no environment receipt.
-        if producer.owned_captures.is_none() {
-            continue;
-        }
+        // A proven capture-free formation also has a complete lifecycle.
+        // Unowned captured carriers never receive a CallableProducer.
         ctx.require_callable_copy(reg, signature)?;
         inputs.push((Reg(index as u16), entries.borrow_mut().intern(producer)));
     }
@@ -182,7 +180,7 @@ pub(super) fn may_take_callable(function: &FunctionDescriptor) -> bool {
     // This pass only schedules templates. A generic parameter unrelated to
     // the callable must not cause an otherwise ordinary body to be refused.
     body.iter().any(|op| match op {
-        Instruction::CallClosure { closure, .. } => possible.contains(closure),
+        Instruction::CallClosure { closure, .. } | Instruction::CallClosureTyped { closure, .. } => possible.contains(closure),
         Instruction::NewClosure { captures, .. } => {
             captures.iter().any(|reg| possible.contains(reg))
         }

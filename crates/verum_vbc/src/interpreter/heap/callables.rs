@@ -60,6 +60,18 @@ impl Heap {
         value: Value,
         expected: &TypeRef,
     ) -> InterpreterResult<Option<CallableOwner>> {
+        self.check_callable(module, value, expected, true)
+    }
+
+    /// Invocation borrows a live environment. Only copying or destroying a
+    /// captured environment needs its producer's independent owner counter.
+    pub(crate) fn validate_callable_call(&self, module: &VbcModule, value: Value, expected: &TypeRef)
+        -> InterpreterResult<()> {
+        self.check_callable(module, value, expected, false).map(|_| ())
+    }
+
+    fn check_callable(&self, module: &VbcModule, value: Value, expected: &TypeRef, needs_owner: bool)
+        -> InterpreterResult<Option<CallableOwner>> {
         let (function, witnesses, captures, owner) = if value.is_func_ref() {
             (value.as_func_id(), &[][..], 0, None)
         } else if value.is_regular_ptr() {
@@ -87,7 +99,7 @@ impl Heap {
                     "callable ownership carrier disagrees with its producer receipt",
                 ));
             }
-            if receipt.owners.is_none() && !receipt.capture_types.is_empty() {
+            if needs_owner && receipt.owners.is_none() && !receipt.capture_types.is_empty() {
                 return Err(invalid(
                     "callable ownership of a captured environment requires an owned lifecycle",
                 ));

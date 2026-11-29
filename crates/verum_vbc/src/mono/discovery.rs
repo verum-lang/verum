@@ -181,7 +181,7 @@ pub(super) fn discover_with_limit(
                 super::substitution::validate_witness_shape(application).map_err(super::SpecializationError::from)?;
                 std::slice::from_ref(receiver)
             }
-            Instruction::BindMethodReceiver { type_ref } | Instruction::DropTyped { type_ref, .. } =>
+            Instruction::CallClosureTyped { type_ref, .. } | Instruction::BindMethodReceiver { type_ref } | Instruction::DropTyped { type_ref, .. } =>
                 std::slice::from_ref(type_ref),
             _ => continue,
         };
