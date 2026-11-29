@@ -2,7 +2,7 @@
 use verum_fast_parser::Parser;
 use verum_types::TypeChecker;
 
-fn errors(source: &str) -> Vec<String> {
+fn checked(source: &str) -> (TypeChecker, Vec<String>) {
     let module = Parser::new(source).parse_module().unwrap();
     let mut checker = TypeChecker::new();
     checker.set_generic_associated_types_enabled(true);
@@ -31,7 +31,10 @@ fn errors(source: &str) -> Vec<String> {
             .filter(|d| d.is_error())
             .map(|error| format!("{error:?}")),
     );
-    errors
+    (checker, errors)
+}
+fn errors(source: &str) -> Vec<String> {
+    checked(source).1
 }
 fn source(
     item: &str,
@@ -417,4 +420,38 @@ fn refined_value_protocol_is_not_an_empty_constraint_scope() {
     );
     assert!(diagnostics.iter().any(|error| error.contains("E405")
         && error.contains("refined protocol values") && error.contains("refinement witness")), "{diagnostics:#?}");
+}
+
+#[test]
+fn owned_iterator_projection_ignores_only_disjoint_blanket_domains() {
+    let declarations = r#"module families;
+        type Cursor is protocol {};
+        type Owned is protocol { type Steps: Cursor; fn into_steps(self) -> Self.Steps; };
+        type Values<T> is { value: T };
+        type Steps<T> is { value: T };
+        implement<T> Cursor for Steps<T> {}
+        implement<T> Owned for Values<T> {
+            type Steps = Steps<T>;
+            fn into_steps(self) -> Steps<T> { Steps { value: self.value } }
+        }
+        implement<I: Cursor> Owned for I {
+            type Steps = I;
+            fn into_steps(self) -> I { self }
+        }
+    "#;
+    accept(&format!("{declarations}
+        fn owned<T>(values: Values<T>) -> Steps<T> {{ values.into_steps() }}
+        fn identity<T>(cursor: Steps<T>) -> Steps<T> {{ cursor.into_steps() }}"));
+    let (checker, diagnostics) = checked(&format!("{declarations}
+        type Mark is protocol {{}};
+        implement<T: Mark> Cursor for Values<T> {{}}"));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let receiver = verum_types::Type::Generic {
+        name: "families.Values".into(),
+        args: [verum_types::Type::Var(verum_types::ty::TypeVar::fresh())].into_iter().collect(),
+    };
+    let result = checker.protocol_checker.read().resolve_associated_family(
+        &receiver, &"Steps".into(), &[], &[],
+    );
+    assert!(matches!(result, Err(reason) if reason.contains("Mark")));
 }

@@ -14,6 +14,11 @@ use verum_common::{List, Text};
 mod components;
 use components::ComponentPlan;
 
+enum FamilyCandidate {
+    Applicable(FamilyApplication),
+    Disjoint(Text),
+}
+
 /// A resolved family application also records completed local arguments. A
 /// symbolic application must retain these arguments when emitted or substituted.
 pub(super) struct AssignmentFailure {
@@ -483,6 +488,7 @@ impl ProtocolChecker {
     ) -> Result<Option<FamilyApplication>, Text> {
         let mut receiver_scope = None;
         let mut selected: Option<(Text, List<Type>, FamilyApplication)> = None;
+        let mut excluded_domain = None;
         for (key, index) in indices {
             if owner.is_none() && !self.has_associated_declaration(key, name, false, &mut Vec::new()) {
                 continue;
@@ -522,7 +528,7 @@ impl ProtocolChecker {
                         &inferred
                     }
                 };
-                let application = self.instantiate_declared_family(
+                let application = match self.instantiate_declared_family(
                     implementation,
                     &declaration.declaration,
                     receiver,
@@ -531,7 +537,13 @@ impl ProtocolChecker {
                     arguments,
                     &substitution,
                     environment,
-                )?;
+                )? {
+                    FamilyCandidate::Applicable(application) => application,
+                    FamilyCandidate::Disjoint(reason) => {
+                        excluded_domain.get_or_insert(reason);
+                        continue;
+                    }
+                };
                 if let Some((prior_protocol, prior_owner, prior)) = &mut selected {
                     if prior_protocol != &declaration.owner
                         || prior_owner != &declaration.arguments
@@ -551,6 +563,9 @@ impl ProtocolChecker {
                     selected = Some((declaration.owner.clone(), declaration.arguments.clone(), application));
                 }
             }
+        }
+        if selected.is_none() && let Some(reason) = excluded_domain {
+            return Err(reason);
         }
         Ok(selected.map(|(_, _, application)| application))
     }
@@ -647,6 +662,27 @@ impl ProtocolChecker {
         Ok((arguments, declaration_scope))
     }
 
+    /// A fixed nominal constructor cannot acquire a witness by specializing its
+    /// arguments if every registered receiver head is disjoint. Any candidate
+    /// with that constructor (even a conditional one) keeps the domain open.
+    fn disjoint_nominal_requirement(
+        &self, subject: &Type, bound: &ProtocolBound, environment: ConstraintEnvironment<'_>,
+    ) -> Result<bool, Text> {
+        if bound.is_negative || !bound.args.is_empty() || !bound.associated_types.is_empty()
+            || super::ImplOverlapIndex::nominal_head(subject).is_none()
+            || self.requires_unfiltered_type_candidates(subject)
+        {
+            return Ok(false);
+        }
+        let key = self.make_protocol_key(&bound.protocol);
+        if !self.has_protocol(&key) || self.impls_by_protocol.get(&key)
+            .is_some_and(|index| !index.candidates(subject, false).is_empty())
+        {
+            return Ok(false);
+        }
+        Ok(!self.bound_follows_from_assumptions(subject, bound, environment.protocols)?)
+    }
+
     fn instantiate_declared_family(
         &self,
         implementation: &ProtocolImpl,
@@ -657,7 +693,7 @@ impl ProtocolChecker {
         supplied: &[Type],
         implementation_scope: &Substitution,
         environment: ConstraintEnvironment<'_>,
-    ) -> Result<FamilyApplication, Text> {
+    ) -> Result<FamilyCandidate, Text> {
         let (arguments, declaration_scope) = self.complete_associated_family_arguments_in(
             declaration,
             receiver,
@@ -675,7 +711,14 @@ impl ProtocolChecker {
                 .iter()
                 .map(|bound| bound.try_apply_subst(implementation_scope))
                 .collect::<Result<_, _>>()?;
-            self.check_universal_bounds_in(&subject, &bounds, environment)?;
+            if let Err(reason) = self.check_universal_bounds_in(&subject, &bounds, environment) {
+                for bound in &bounds {
+                    if self.disjoint_nominal_requirement(&subject, bound, environment)? {
+                        return Ok(FamilyCandidate::Disjoint(reason));
+                    }
+                }
+                return Err(reason);
+            }
         }
         let protocol = ProtocolBound::positive(
             implementation.protocol.clone(),
@@ -731,7 +774,7 @@ impl ProtocolChecker {
         } else {
             self.check_universal_bounds_in(&application.result, &bounds, environment)?;
         }
-        Ok(application)
+        Ok(FamilyCandidate::Applicable(application))
     }
 
     fn family_result_bounds(
