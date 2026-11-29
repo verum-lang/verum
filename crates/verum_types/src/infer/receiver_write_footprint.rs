@@ -218,6 +218,22 @@ impl TypeChecker {
                         return false;
                     }
                     match &source.body {
+                        TypeDeclBody::Unit => (),
+                        TypeDeclBody::Tuple(_) | TypeDeclBody::Newtype(_) => {
+                            if let Some(Type::Tuple(fields)) =
+                                self.ctx.lookup_type(&format!("__tuple_fields_{name}"))
+                            {
+                                pending.extend(fields.iter().map(|field| {
+                                    self.substitute_with_params(&name, field, arguments)
+                                }));
+                            } else if let Some(inner) =
+                                self.ctx.lookup_type(&format!("__newtype_inner_{name}"))
+                            {
+                                pending.push(self.substitute_with_params(&name, inner, arguments));
+                            } else {
+                                return false;
+                            }
+                        }
                         TypeDeclBody::Record(_) => {
                             let Some(Type::Record(fields)) = self.expand_generic_to_record(&ty)
                             else { return false; };

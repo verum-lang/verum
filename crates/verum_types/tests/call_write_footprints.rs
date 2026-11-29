@@ -1627,3 +1627,20 @@ fn replacing_a_recursive_collection_checks_every_owned_component() {
         assert!(found.iter().any(|e| e.contains(rejection)), "{storage}: {found:?}");
     }
 }
+
+#[test]
+fn discarded_positional_owners_use_their_instantiated_components() {
+    let products = "type Stamp is (Int); type Pair<T> is (T,Stamp);
+        type Envelope<T> is {public owner:&mut T,public borrowed:&Int,public route:Pair<Int>};
+        @inline(always) fn finish<T>(unused:T) {}";
+    let caller = "fn release(owner:&mut Cell, route:Pair<Int>) { let local=7;
+        let value=Envelope{owner,borrowed:&local,route}; finish(value); }";
+    let plain = errors(products, caller);
+    assert!(plain.is_empty(), "{plain:?}");
+    for retired in ["Stamp", "Pair<Int>"] {
+        let with_drop = format!("{products} type Drop is protocol {{fn drop(&mut self);}};
+            implement Drop for {retired} {{fn drop(&mut self) {{}}}}");
+        let found = errors(&with_drop, caller);
+        assert!(found.iter().any(|error| error.contains("does not live long enough")), "{retired}: {found:?}");
+    }
+}
