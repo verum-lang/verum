@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 use verum_common::Text;
-use verum_fast_parser::Parser;
 use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
 use verum_vbc::interpreter::Interpreter;
 
@@ -47,12 +46,7 @@ fn value(body: &str, expected: i64) {
 }
 
 fn source_value(source: &str, expected: i64) {
-    let ast = Parser::new(source)
-        .parse_module()
-        .expect("source grammar");
-    let module = VbcCodegen::with_config(CodegenConfig::new("residual_boundaries"))
-        .compile_module(&ast)
-        .expect("source VBC");
+    let module = compile_with_try_carriers(source).expect("source VBC");
     assert_probe_value(module, expected);
 }
 
@@ -629,7 +623,7 @@ fn probe() -> Int {
 
 #[test]
 fn success_projection_through_a_match_keeps_its_declared_field_owner() {
-    let ast = Parser::new(r#"
+    let module = compile_with_try_carriers(r#"
 module receipts;
 type Row is { marker: Int, rows: Int };
 type Other is { owner: Text, slot: Int, state: Bool, rows: Int };
@@ -662,10 +656,7 @@ fn inspect() -> Int {
     let other = match remap() { Result.Ok(i) => i, _ => 0 };
     if ok == 42 && mapped == 12 && inactive == 39 && other == 57 { 1 } else { 0 }
 }
-"#).parse_module().unwrap();
-    let module = VbcCodegen::with_config(CodegenConfig::new("receipts"))
-        .compile_module(&ast)
-        .unwrap();
+"#).expect("source VBC");
     let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
     let wire = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
     for module in [module, wire] {
@@ -732,7 +723,13 @@ fn compile_with_try_carriers(source: &str) -> verum_vbc::codegen::CodegenResult<
     let result = carrier(1, include_str!("../../../core/base/result.vr"), "Result");
     let maybe = carrier(2, include_str!("../../../core/base/maybe.vr"), "Maybe");
     let caller = parser.parse_module_str(source, FileId::new(3)).expect("caller syntax");
-    let units = [&result, &maybe, &caller];
+    let supplies_result = caller.file_header_index().is_some_and(|index| {
+        matches!(&caller.items[index].kind, ItemKind::Module(header) if header.name.as_str() == "core.base.result")
+    }) && caller.items.iter().any(|item| {
+        matches!(&item.kind, ItemKind::Type(ty) if ty.name.as_str() == "Result")
+    });
+    let units: verum_common::List<_> = (!supplies_result).then_some(&result).into_iter()
+        .chain([&maybe, &caller]).collect();
     let mut generator = VbcCodegen::with_config(CodegenConfig::new(""));
     generator.initialize();
     generator.collect_unit_declarations(&units)?;
@@ -792,4 +789,64 @@ fn a_next_method_without_a_try_carrier_is_rejected() {
         }
     "#).expect_err("a method name cannot declare a Try carrier");
     assert!(error.to_string().contains("no declared Try carrier"), "{error}");
+}
+
+#[test]
+fn refined_success_preserves_the_selected_generic_error() {
+    let module = compile_with_try_carriers(r#"
+        module verified_count;
+        mount core.base.result.Result;
+        type Rejected is { code: Int };
+        type Report is { value: Int };
+        implement Report {
+            fn from(error: Rejected) -> Report { Report { value: error.code + 1 } }
+        }
+        implement<T, E> Result<T, E> {
+            fn from_residual(residual: Result<Never, E>) -> Result<T, E> {
+                match residual {
+                    Result.Err(error) => Result.Err(error),
+                    Result.Ok(_) => panic("impossible"),
+                }
+            }
+        }
+        fn read<E>(n: Int, error: E) -> Result<Int { >= 0 }, E> {
+            if n >= 0 { Result.Ok(n) } else { Result.Err(error) }
+        }
+        fn retain(n: Int) -> Result<Bool, Rejected> {
+            let count = read<Rejected>(n, Rejected { code: 17 })?;
+            Result.Ok(count == 42)
+        }
+        fn convert() -> Result<Bool, Report> {
+            let count = read<Rejected>(-1, Rejected { code: 31 })?;
+            Result.Ok(count == 42)
+        }
+        fn probe() -> Int {
+            if retain(42) is Result.Ok(true) && retain(-1) is Result.Err(Rejected { code: 17 })
+                && convert() is Result.Err(Report { value: 32 }) { 1 } else { 0 }
+        }
+    "#).expect("the error arm does not depend on the successful value's refinement");
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for image in [module, verum_vbc::deserialize::deserialize_module(&wire).unwrap()] {
+        let entry = image.find_function_by_name("verified_count.probe").unwrap();
+        let result = Interpreter::new(Arc::new(image)).execute_function(entry).unwrap();
+        assert_eq!(result.try_as_i64(), Some(1));
+    }
+}
+
+#[test]
+fn a_refined_success_cannot_authorize_an_unrelated_error_conversion() {
+    let error = compile_with_try_carriers(r#"
+        module refused_count;
+        mount core.base.result.Result;
+        type Rejected is { code: Int };
+        type Unrelated is { code: Int };
+        fn read<E>(n: Int, error: E) -> Result<Int { >= 0 }, E> {
+            if n >= 0 { Result.Ok(n) } else { Result.Err(error) }
+        }
+        fn invalid() -> Result<Bool, Unrelated> {
+            let count = read<Rejected>(-1, Rejected { code: 31 })?;
+            Result.Ok(count == 42)
+        }
+    "#).expect_err("equal layouts do not establish an error conversion");
+    assert!(error.to_string().contains("no declared conversion"), "{error}");
 }

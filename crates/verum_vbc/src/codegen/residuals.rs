@@ -137,7 +137,7 @@ impl VbcCodegen {
         self.residual_method(registered.chain(primary), input, output, span)
     }
 
-    fn residual_method(
+    pub(super) fn residual_method(
         &self,
         methods: impl Iterator<Item = FunctionId>,
         input: &TypeRef,

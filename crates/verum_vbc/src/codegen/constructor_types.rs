@@ -84,6 +84,53 @@ impl VbcCodegen {
         self.declared_type_in_scope(&result).then_some(result)
     }
 
+    /// A projection needs only the type arguments used by its field. A sibling
+    /// carrying a refinement that VBC cannot express as a type witness must
+    /// neither erase independent fields nor confer its base type as evidence.
+    pub(super) fn selected_call_variant_field(
+        &self, producer: &crate::Instruction, owner_id: crate::types::TypeId, tag: u32, field: usize,
+    ) -> Option<TypeRef> {
+        use verum_ast::ty::{GenericArg, TypeKind};
+
+        let (id, witnesses) = match producer {
+            crate::Instruction::Call { func_id, .. } => (*func_id, &[][..]),
+            crate::Instruction::CallG { func_id, type_args, .. } => (*func_id, type_args.as_slice()),
+            _ => return None,
+        };
+        let function = self.ctx.lookup_function_by_id(crate::module::FunctionId(id))?;
+        let descriptor = self.declared_callable_descriptors.get(&function.id)?;
+        let signature = descriptor.source_signature.as_ref()?;
+        if signature.is_async || signature.is_generator || function.type_param_ids.len() != witnesses.len() {
+            return None;
+        }
+        let TypeKind::Generic { base, args } = &signature.return_type.as_ref()?.kind else { return None; };
+        if self.retained_formal_type(function, descriptor, signature, base)?.base_type_id()? != owner_id {
+            return None;
+        }
+        let owner = self.type_by_id(owner_id)?;
+        if owner.kind != crate::types::TypeKind::Sum || owner.type_params.len() != args.len() {
+            return None;
+        }
+        let member = owner.variants.iter().find(|arm| arm.tag == tag)?
+            .fields.get(field)?.declaration_type.as_ref()?;
+        let mut call = TypeSubstitution::empty();
+        for (id, witness) in function.type_param_ids.iter().zip(witnesses) {
+            call.bind(*id, witness.clone());
+        }
+        let mut fields = TypeSubstitution::empty();
+        for (parameter, arg) in owner.type_params.iter().zip(args) {
+            if let GenericArg::Type(arg) = arg
+                && let Some(ty) = self.retained_formal_type(function, descriptor, signature, arg)
+                && fully_bound(&ty, &call)
+            {
+                fields.bind(parameter.id, call.apply(&ty).ok()?);
+            }
+        }
+        if !fully_bound(member, &fields) { return None; }
+        let projected = fields.apply(member).ok()?;
+        self.declared_type_in_scope(&projected).then_some(projected)
+    }
+
     pub(super) fn future_implementation_for_type(
         &self,
         owner: crate::types::TypeId,
@@ -182,6 +229,16 @@ impl VbcCodegen {
         output: Option<&TypeRef>,
         depth: usize,
     ) -> Option<TypeRef> {
+        self.constructor_application(expr, expected, output, depth)?.complete()
+    }
+
+    pub(super) fn constructor_application(
+        &self,
+        expr: &Expr,
+        expected: Option<&TypeRef>,
+        output: Option<&TypeRef>,
+        depth: usize,
+    ) -> Option<super::formal_parameters::ReturnEvidence> {
         if depth >= 64 {
             return None;
         }
@@ -317,13 +374,13 @@ impl VbcCodegen {
         let arguments = variant.fields.iter().zip(operands)
             .map(|(field, operand)| Some((field.declaration_type.as_ref()?, Cow::Borrowed(operand))))
             .collect::<Option<verum_common::List<_>>>()?;
-        self.instantiate_constructor_fields(owner, arguments, expected, None, 0)
+        self.instantiate_constructor_fields(owner, arguments, expected, None, 0)?.complete()
     }
 
     fn instantiate_constructor_fields(
         &self, owner: TypeId, arguments: verum_common::List<(&TypeRef, Cow<'_, Expr>)>,
         expected: Option<&TypeRef>, output: Option<&TypeRef>, depth: usize,
-    ) -> Option<TypeRef> {
+    ) -> Option<super::formal_parameters::ReturnEvidence> {
         let declaration = self.type_by_id(owner)?;
         let template = if declaration.type_params.is_empty() {
             TypeRef::Concrete(owner)
@@ -380,17 +437,8 @@ impl VbcCodegen {
                 return None;
             }
         }
-        let args = declaration
-            .type_params
-            .iter()
-            .map(|p| bindings.get(p.id).cloned())
-            .collect::<Option<Vec<_>>>()?;
-        let result = if args.is_empty() {
-            TypeRef::Concrete(owner)
-        } else {
-            TypeRef::Instantiated { base: owner, args }
-        };
-        Some(result)
+        let args = declaration.type_params.iter().map(|p| bindings.get(p.id).cloned()).collect();
+        Some(super::formal_parameters::ReturnEvidence::application(owner, args))
     }
 
     /// Numeric literals obtain their carrier from an already resolved source
@@ -520,7 +568,7 @@ impl VbcCodegen {
         matches!(Self::normalized_place(expr).kind,
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Record { .. }
                 | ExprKind::Array(verum_ast::ArrayExpr::List(_)) | ExprKind::Tuple(_)
-                | ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Block(_)
+                | ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Block(_) | ExprKind::Closure { .. }
                 | ExprKind::Unsafe(_) | ExprKind::If { .. } | ExprKind::Match { .. })
     }
 

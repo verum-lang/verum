@@ -4167,6 +4167,8 @@ impl VbcCodegen {
         let copy_start = self.ctx.instructions.len();
         let value_reg = if copied_pointee.is_some() {
             self.compile_unary(UnOp::Deref, value)?
+        } else if matches!(Self::normalized_place(value).kind, ExprKind::Closure { .. }) {
+            self.compile_call_operand(value, destination_declaration.as_ref())?
         } else {
             self.compile_expr(value)?
         }.or_internal("assignment value has no value")?;
@@ -26813,9 +26815,20 @@ impl VbcCodegen {
         };
 
         let payload_field = 0;
+        let selected = self.copy_result_producer(inner_reg, start, self.ctx.instructions.len())
+            .map(|(_, producer)| producer);
+        let selected_field = |tag| self.selected_call_variant_field(selected?, carrier?, tag, 0);
+        let known_failure = if is_result_type
+            && matches!(declared, Some(crate::types::TypeRef::Concrete(_)))
+        {
+            selected_field(success_tag ^ 1)
+        } else {
+            None
+        };
         let projected = declared
             .as_ref()
             .and_then(|ty| self.projected_variant_field(ty, success_tag, payload_field))
+            .or_else(|| selected_field(success_tag))
             .or_else(|| {
                 // An unmapped error parameter does not erase a closed success type.
                 let ExprKind::MethodCall {
@@ -26899,8 +26912,15 @@ impl VbcCodegen {
                     if *base == crate::types::TypeId::RESULT => args.get(1).cloned(),
                 _ => None,
             };
+            // On the failure edge of Result only the error is inhabited. This
+            // residual is never used as the type of the original expression.
+            let residual_carrier = known_failure.map(|error| crate::types::TypeRef::Instantiated {
+                base: crate::types::TypeId::RESULT,
+                args: vec![crate::types::TypeRef::Concrete(crate::types::TypeId::NEVER), error],
+            });
+            let residual_input = residual_carrier.as_ref().or(declared.as_ref());
             let result_err_args_agree = match (
-                declared.as_ref().and_then(error_type),
+                residual_input.and_then(error_type),
                 outer_declared.as_ref().and_then(error_type),
             ) {
                 (Some(inner), Some(outer)) => inner == outer,
@@ -26917,7 +26937,7 @@ impl VbcCodegen {
             // implementation. An annotated result never takes this path.
             let inferred_result_residual = self.ctx.return_type.is_none()
                 && outer_declared == Some(crate::types::TypeRef::Concrete(crate::types::TypeId::RESULT))
-                && is_result_type && declared.as_ref().and_then(error_type).is_some();
+                && is_result_type && residual_input.and_then(error_type).is_some();
             if std::env::var("VERUM_TRACE_PAT").is_ok() {
                 eprintln!(
                     "[try-trace] fn={:?} inner_ty={:?} outer_rtn={:?} outer_base={:?} is_res={} is_maybe={} declarations=({:?},{:?}) same={}",
@@ -26933,21 +26953,35 @@ impl VbcCodegen {
                 );
             }
 
-            let emit_residual_return = |codegen: &mut Self, value| {
-                codegen.emit_lexical_return(Some(value), Some(inner_reg), true, true);
+            let failure_type = if is_maybe_type {
+                Some(crate::types::TypeRef::instantiated(crate::types::TypeId::MAYBE,
+                    [crate::types::TypeRef::Concrete(crate::types::TypeId::NEVER)]))
+            } else {
+                residual_input.and_then(error_type).map(|error| crate::types::TypeRef::instantiated(
+                    crate::types::TypeId::RESULT, [crate::types::TypeRef::Concrete(crate::types::TypeId::NEVER), error]))
             };
+            use super::formal_parameters::ReturnEvidence;
+            let emit_residual_return = |codegen: &mut Self, value, evidence| {
+                codegen.emit_lexical_return(Some(value), Some(inner_reg), true, true);
+                codegen.ctx.registers.source_returns.record_evidence(codegen.ctx.instructions.len() - 1, evidence);
+            };
+            let target = outer_declared.clone().map(ReturnEvidence::Exact);
             if same_type || inferred_result_residual {
-                emit_residual_return(self, inner_reg);
+                let evidence = if inferred_result_residual {
+                    Some(ReturnEvidence::application(crate::types::TypeId::RESULT,
+                        [None, residual_input.and_then(error_type)].into_iter().collect()))
+                } else { target };
+                emit_residual_return(self, inner_reg, evidence);
             } else if (is_result_type || is_maybe_type)
-                && let (Some(input), Some(output)) = (declared.as_ref(), outer_declared.as_ref())
+                && let (Some(input), Some(output)) = (residual_input, outer_declared.as_ref())
                 && let Some(conversion) = self.declared_residual_conversion(input, output, span)?
             {
                 let converted = self.emit_residual_conversion(conversion, inner_reg);
-                emit_residual_return(self, converted);
+                emit_residual_return(self, converted, target);
                 self.ctx.free_temp(converted);
             } else if is_result_type
                 && outer_nominal == Some(crate::types::TypeId::RESULT)
-                && let (Some(input), Some(output)) = (declared.as_ref().and_then(error_type), outer_declared.as_ref().and_then(error_type))
+                && let (Some(input), Some(output)) = (residual_input.and_then(error_type), outer_declared.as_ref().and_then(error_type))
                 && let Some(conversion) = self.declared_error_conversion(&input, &output, span)?
             {
                 let error = self.ctx.alloc_temp();
@@ -26956,7 +26990,7 @@ impl VbcCodegen {
                 let returned = self.ctx.alloc_temp();
                 self.emit_make_variant(returned, result_success_tag() ^ 1, 1, Some("Result"));
                 self.ctx.emit(Instruction::SetVariantData { variant: returned, field: 0, value: converted });
-                emit_residual_return(self, returned);
+                emit_residual_return(self, returned, target);
                 self.ctx.free_temp(error);
                 self.ctx.free_temp(converted);
                 self.ctx.free_temp(returned);
@@ -26983,36 +27017,15 @@ impl VbcCodegen {
                         .find_map(|key| self.ctx.lookup_function(key).map(|fi| fi.id.0))
                     });
 
-                let from_residual_ret = self.ctx.alloc_temp();
-                if let Some(fid) = from_residual_id {
-                    // This synthesized call returns from the callable, so its
-                    // expected type is the callable result, never a surrounding
-                    // record field or let-binding hint.
-                    let prior = std::mem::replace(&mut self.ctx.expected_value_type, outer_declared);
-                    let witnesses = self.infer_call_instantiation(fid, None, std::slice::from_ref(inner), &[]);
-                    self.ctx.expected_value_type = prior;
-                    let args = crate::instruction::RegRange::new(inner_reg, 1);
-                    if let Some(type_args) = self.call_witnesses_for(Some(fid), witnesses.unwrap_or_default())? {
-                        self.ctx.emit(Instruction::CallG {
-                            dst: from_residual_ret, func_id: fid, args, type_args,
-                        });
-                    } else {
-                        self.ctx.emit(Instruction::Call { dst: from_residual_ret, func_id: fid, args });
-                    }
-                    emit_residual_return(self, from_residual_ret);
-                } else {
-                    // from_residual not yet registered (stdlib not loaded yet or
-                    // user-defined type without an explicit impl).  Fall back to
-                    // direct Ret — correct when the type checker already verified
-                    // residual compatibility (same-layout residuals).
-                    tracing::trace!(
-                        "compile_try: from_residual not found for {} → {}; direct Ret fallback",
-                        base_name.unwrap_or("?"),
-                        outer_name,
-                    );
-                    emit_residual_return(self, inner_reg);
-                }
-                self.ctx.free_temp(from_residual_ret);
+                let conversion = match (from_residual_id, failure_type.as_ref(), outer_declared.as_ref()) {
+                    (Some(fid), Some(failure), Some(output)) =>
+                        self.residual_method(std::iter::once(crate::module::FunctionId(fid)), failure, output, span)?,
+                    _ => None,
+                }.ok_or_else(|| CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                    "no declared conversion from the failure arm into the callable result".into()), span))?;
+                let converted = self.emit_residual_conversion(conversion, inner_reg);
+                emit_residual_return(self, converted, target);
+                self.ctx.free_temp(converted);
             }
         }
 
@@ -32398,13 +32411,17 @@ impl VbcCodegen {
                 .and_then(|index| param_type_refs.get(index)).cloned().flatten(),
             _ => None,
         };
-        let inferred_return_type = parameter_result
+        use super::formal_parameters::ReturnEvidence;
+        let return_evidence = parameter_result
             .or_else(|| self.declared_expression_result(body, result, body_start, self.ctx.instructions.len()))
+            .map(ReturnEvidence::Exact)
+            .or_else(|| self.constructor_application(tail, self.ctx.function_return_declaration.as_ref(), None, 0))
             .or_else(|| {
                 self.extract_expr_type_name(body)
                     .or_else(|| self.infer_expr_type_name(body))
                     .or_else(|| Self::literal_default_type_name(body))
                     .and_then(|name| self.type_name_to_type_ref_mono(&name))
+                    .map(ReturnEvidence::Exact)
             });
         if let Some(saved) = saved_closure_rtn_wp {
             self.ctx.pop_disambig_context(saved);
@@ -32417,7 +32434,7 @@ impl VbcCodegen {
         } else {
             self.emit_parameter_return(None);
         }
-        self.ctx.registers.source_returns.record(self.ctx.instructions.len() - 1, inferred_return_type);
+        self.ctx.registers.source_returns.record_evidence(self.ctx.instructions.len() - 1, return_evidence);
 
         let inferred_return_type = self.ctx.registers.source_returns.completed(&self.ctx.instructions);
         let closure_return_type_ref = closure_return_type_ref.or(inferred_return_type);

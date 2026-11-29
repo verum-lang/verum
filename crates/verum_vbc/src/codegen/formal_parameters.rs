@@ -6,34 +6,92 @@ use crate::types::{CbgrTier, Mutability, TypeId, TypeParamId, TypeRef};
 use verum_ast::{FunctionDecl, FunctionParamKind};
 use verum_common::List;
 
-/// Result facts come from source expressions while their bindings are live.
-/// Missing or disagreeing exits invalidate the result; an emitted return with
-/// no source fact (for example a residual edge) cannot acquire a unit default.
+/// A freshly constructed sum can leave a parameter unconstrained when its
+/// selected arm contains no field of that type. An unknown field or return
+/// is different: it supplies no typing evidence at all.
+#[derive(Debug, Clone)]
+pub(super) enum ReturnEvidence {
+    Exact(TypeRef),
+    Constructor { owner: TypeId, args: List<Option<TypeRef>> },
+}
+
+impl ReturnEvidence {
+    pub(super) fn application(owner: TypeId, args: List<Option<TypeRef>>) -> Self {
+        if args.is_empty() { return Self::Exact(TypeRef::Concrete(owner)); }
+        if let Some(complete) = args.iter().cloned().collect::<Option<List<_>>>() {
+            Self::Exact(TypeRef::instantiated(owner, complete))
+        } else {
+            Self::Constructor { owner, args }
+        }
+    }
+
+    pub(super) fn complete(self) -> Option<TypeRef> {
+        match self { Self::Exact(ty) => Some(ty), Self::Constructor { .. } => None }
+    }
+
+    fn join(self, other: Self) -> Option<Self> {
+        use ReturnEvidence::{Constructor, Exact};
+        let (owner, mut args, other) = match (self, other) {
+            (Exact(left), Exact(right)) => return super::place_copies::join_result_types(
+                Some(left), Some(right)).map(Exact),
+            (Constructor { owner, args }, other) | (other, Constructor { owner, args }) =>
+                (owner, args, other),
+        };
+        match other {
+            Exact(TypeRef::Concrete(TypeId::NEVER)) => return Some(Constructor { owner, args }),
+            Exact(TypeRef::Instantiated { base, args: known }) if base == owner && known.len() == args.len() => {
+                for (slot, ty) in args.iter_mut().zip(known) {
+                    if slot.as_ref().is_some_and(|existing| existing != &ty) { return None; }
+                    *slot = Some(ty);
+                }
+            }
+            Constructor { owner: base, args: known } if base == owner && known.len() == args.len() => {
+                for (slot, ty) in args.iter_mut().zip(known) {
+                    if let Some(ty) = ty {
+                        if slot.as_ref().is_some_and(|existing| existing != &ty) { return None; }
+                        *slot = Some(ty);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(Self::application(owner, args))
+    }
+}
+
+/// Every emitted return must have a matching source edge. Only constructor
+/// slots left open by one edge may acquire evidence from another.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SourceReturnTypes {
-    exits: List<(usize, Option<TypeRef>)>,
+    exits: List<(usize, Option<ReturnEvidence>)>,
 }
 
 impl SourceReturnTypes {
     pub(super) fn record(&mut self, instruction: usize, result: Option<TypeRef>) {
+        self.record_evidence(instruction, result.map(ReturnEvidence::Exact));
+    }
+
+    pub(super) fn record_evidence(&mut self, instruction: usize, result: Option<ReturnEvidence>) {
         self.exits.push((instruction, result));
     }
 
     pub(super) fn completed(&self, instructions: &[crate::Instruction]) -> Option<TypeRef> {
         let mut facts = self.exits.iter();
-        let mut result = None;
-        let mut seen = false;
+        let mut result: Option<ReturnEvidence> = None;
         for (offset, instruction) in instructions.iter().enumerate() {
             if !matches!(instruction, crate::Instruction::Ret { .. } | crate::Instruction::RetV) {
                 continue;
             }
             let (source_offset, source_type) = facts.next()?;
             if *source_offset != offset { return None; }
-            result = if seen { super::place_copies::join_result_types(result, source_type.clone()) }
-                else { source_type.clone() };
-            seen = true;
+            let current = source_type.clone()?;
+            result = Some(match result {
+                Some(previous) => previous.join(current)?,
+                None => current,
+            });
         }
-        (seen && facts.next().is_none()).then_some(result).flatten()
+        if facts.next().is_some() { return None; }
+        result?.complete()
     }
 }
 
