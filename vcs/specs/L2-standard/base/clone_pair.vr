@@ -1,0 +1,27 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: protocols, clone, tuple
+mount core.base.protocols.Clone;
+
+type Left is { n: Int };
+type Right is { n: Int };
+implement Clone for Left {
+    fn clone(&self) -> Self { Left { n: self.n + 1 } }
+}
+implement Clone for Right {
+    fn clone(&self) -> Self { Right { n: self.n * 3 } }
+}
+
+fn duplicate<T: Clone>(value: &T) -> T { value.clone() }
+
+fn probe_clone_pair() -> Int {
+    let original = (Left { n: 10 }, Right { n: 4 });
+    let copy = duplicate(&original);
+    if original.0.n == 10 && original.1.n == 4 && copy.0.n == 11 && copy.1.n == 12 {
+        1
+    } else { 0 }
+}
+
+fn main() { assert(probe_clone_pair() == 1); }

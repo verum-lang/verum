@@ -1,0 +1,16 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E405
+// @expected-error-count: 1
+// @tags: protocols, clone, tuple
+mount core.base.protocols.Clone;
+
+type Opaque is { n: Int };
+implement Opaque {
+    fn clone(&self) -> Self { Opaque { n: self.n } }
+}
+
+fn duplicate<T: Clone>(value: &T) -> T { value.clone() }
+
+fn clone_product(value: &(Int, Opaque)) -> (Int, Opaque) { duplicate(value) }
