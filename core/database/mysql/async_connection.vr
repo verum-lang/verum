@@ -42,6 +42,9 @@
 )
 module core.database.mysql.async_connection;
 
+mount core.base.memory.{Shared, replace};
+
+mount core.database.mysql.error.is_unknown_stmt_handler;
 mount core.database.common.actor.finish_shutdown;
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
@@ -130,7 +133,7 @@ public type MysqlRequest is
     /// COM_STMT_EXECUTE.
     | MyReqExecutePrepared {
         stmt: MysqlPreparedStatement,
-        params: List<StmtParam>,
+        params: Shared<List<StmtParam>>,
         reply: OneshotSender<Result<MysqlPreparedResult, DbError>>,
     }
     /// COM_STMT_CLOSE — frees the server-side statement_id.
@@ -378,19 +381,28 @@ implement AsyncMysqlConnection {
     public async fn execute_prepared(
         &self,
         stmt: &AsyncMysqlPreparedStatement,
-        params: List<StmtParam>,
+        mut params: List<StmtParam>,
+    ) -> Result<MysqlPreparedResult, DbError> {
+        let bindings = Shared.new(replace(&mut params, List.new()));
+        self.execute_prepared_request(stmt, &bindings).await
+    }
+
+    public(in core.database.mysql) async fn execute_prepared_request(
+        &self,
+        stmt: &AsyncMysqlPreparedStatement,
+        bindings: &Shared<List<StmtParam>>,
     ) -> Result<MysqlPreparedResult, DbError> {
         let (rs, rr) = oneshot<Result<MysqlPreparedResult, DbError>>();
         match self.tx.send_async(MyReqExecutePrepared {
             stmt: stmt.inner.clone(),
-            params: params,
+            params: bindings.clone(),
             reply: rs,
         }).await {
             Result.Ok(()) => {}
             Result.Err(_) => { return Result.Err(actor_dropped("execute_prepared")); }
         }
         match rr.await {
-            Result.Ok(r)  => r,
+            Result.Ok(result) => result,
             Result.Err(_) => Result.Err(actor_dropped("execute_prepared reply")),
         }
     }
@@ -490,9 +502,8 @@ public async fn connect(
 fn run_actor(mut conn: MysqlConnection, mut rx: Receiver<MysqlRequest>) {
     let mut cache = MysqlStmtCache.new();
     loop {
-        let req = match rx.recv() {
-            Maybe.Some(r) => r,
-            Maybe.None    => {
+        match rx.recv() {
+            Maybe.None => {
                 // Every sender dropped — drain the cache + close
                 // each cached statement on the wire before disposing
                 // the socket. Mirrors the explicit MyReqShutdown path.
@@ -504,75 +515,73 @@ fn run_actor(mut conn: MysqlConnection, mut rx: Receiver<MysqlRequest>) {
                 }
                 break;
             }
-        };
-        match req {
-            MyReqSimpleQuery { sql, reply } => {
+            Maybe.Some(MyReqSimpleQuery { sql, reply }) => {
                 let r = conn.simple_query(&sql);
                 let _ = reply.send(r);
             }
-            MyReqExecute { sql, reply } => {
+            Maybe.Some(MyReqExecute { sql, reply }) => {
                 let r = conn.execute(&sql);
                 let _ = reply.send(r);
             }
-            MyReqMultiQuery { sql, reply } => {
+            Maybe.Some(MyReqMultiQuery { sql, reply }) => {
                 let r = conn.multi_query(&sql);
                 let _ = reply.send(r);
             }
-            MyReqPing { reply } => {
+            Maybe.Some(MyReqPing { reply }) => {
                 let r = conn.ping();
                 let _ = reply.send(r);
             }
-            MyReqBeginTx { begin_sql, reply } => {
-                let r = match conn.execute(&begin_sql) {
+            Maybe.Some(MyReqBeginTx { begin_sql, reply }) => {
+                let r: Result<(), DbError> = match conn.execute(&begin_sql) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            MyReqCommitTx { reply } => {
-                let r = match conn.execute(&"COMMIT".clone()) {
+            Maybe.Some(MyReqCommitTx { reply }) => {
+                let r: Result<(), DbError> = match conn.execute(&"COMMIT".clone()) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            MyReqRollbackTx { reply } => {
-                let r = match conn.execute(&"ROLLBACK".clone()) {
+            Maybe.Some(MyReqRollbackTx { reply }) => {
+                let r: Result<(), DbError> = match conn.execute(&"ROLLBACK".clone()) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            MyReqSavepoint { name, reply } => {
+            Maybe.Some(MyReqSavepoint { name, reply }) => {
                 let sql = f"SAVEPOINT {name}";
-                let r = match conn.execute(&sql) {
+                let r: Result<(), DbError> = match conn.execute(&sql) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            MyReqReleaseSavepoint { name, reply } => {
+            Maybe.Some(MyReqReleaseSavepoint { name, reply }) => {
                 let sql = f"RELEASE SAVEPOINT {name}";
-                let r = match conn.execute(&sql) {
+                let r: Result<(), DbError> = match conn.execute(&sql) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            MyReqRollbackToSavepoint { name, reply } => {
+            Maybe.Some(MyReqRollbackToSavepoint { name, reply }) => {
                 let sql = f"ROLLBACK TO SAVEPOINT {name}";
-                let r = match conn.execute(&sql) {
+                let r: Result<(), DbError> = match conn.execute(&sql) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            MyReqLoadDataLocalOpen { sql, chunk_rx, ack } => {
+            Maybe.Some(MyReqLoadDataLocalOpen { sql, chunk_rx, ack }) => {
                 run_load_data_subloop(&mut conn, &sql, chunk_rx, ack);
             }
-            MyReqPrepare { sql, reply } => {
+            Maybe.Some(MyReqPrepare { sql, reply }) => {
                 let fp = core.database.mysql.stmt_cache.fingerprint(&sql);
-                let r = match cache.lookup(fp) {
+                let r: Result<MysqlPreparedStatement, DbError> = match cache.lookup(fp) {
                     Maybe.Some(cached) => Result.Ok(cached),
                     Maybe.None => {
                         match conn.prepare(&sql) {
@@ -590,19 +599,19 @@ fn run_actor(mut conn: MysqlConnection, mut rx: Receiver<MysqlRequest>) {
                 };
                 let _ = reply.send(r);
             }
-            MyReqExecutePrepared { stmt, params, reply } => {
-                let r = conn.execute_prepared(&stmt, &params);
-                let _ = reply.send(r);
+            Maybe.Some(MyReqExecutePrepared { stmt, params, reply }) => {
+                let result: Result<MysqlPreparedResult, DbError> = conn.execute_prepared(&stmt, params.get());
+                if let Result.Err(error) = &result {
+                    if is_unknown_stmt_handler(error) { let _ = cache.invalidate_statement(&stmt); }
+                }
+                let _ = reply.send(result);
             }
-            MyReqClosePrepared { stmt, reply } => {
-                // Drop the cache slot first so a subsequent
-                // MyReqPrepare(same sql) re-prepares cleanly.
-                let fp = core.database.mysql.stmt_cache.fingerprint(&stmt.sql);
-                let _ = cache.invalidate(fp);
+            Maybe.Some(MyReqClosePrepared { stmt, reply }) => {
+                let _ = cache.invalidate_statement(&stmt);
                 let r = conn.close_prepared(&stmt);
                 let _ = reply.send(r);
             }
-            MyReqShutdown { reply } => {
+            Maybe.Some(MyReqShutdown { reply }) => {
                 // Drain + close every cached statement before
                 // the wire goes down. Reduces server-side
                 // statement count on graceful shutdown.
@@ -639,17 +648,14 @@ fn run_load_data_subloop(
     }
 
     loop {
-        let chunk = match chunk_rx.recv() {
-            Maybe.Some(c) => c,
-            Maybe.None    => {
+        match chunk_rx.recv() {
+            Maybe.None => {
                 // Writer dropped without explicit Done/Cancel —
                 // best-effort cancel on the wire.
                 let _ = conn.cancel_load_data_local_session(&"writer dropped".clone());
                 return;
             }
-        };
-        match chunk {
-            LdcBytes(b) => {
+            Maybe.Some(LdcBytes(b)) => {
                 match conn.write_load_data_chunk(b.as_slice()) {
                     Result.Ok(())  => {}
                     Result.Err(_)  => {
@@ -658,12 +664,12 @@ fn run_load_data_subloop(
                     }
                 }
             }
-            LdcDone(reply) => {
+            Maybe.Some(LdcDone(reply)) => {
                 let r = conn.finish_load_data_local_session();
                 let _ = reply.send(r);
                 return;
             }
-            LdcCancel { reason, reply } => {
+            Maybe.Some(LdcCancel { reason, reply }) => {
                 let r = conn.cancel_load_data_local_session(&reason);
                 let _ = reply.send(r);
                 return;

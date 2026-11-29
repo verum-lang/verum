@@ -36,9 +36,10 @@ module core.database.mysql.async_prepared_session;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
-mount core.database.common.error.{
-    DbError, AdapterId, AdMysql, AdapterSpecific,
-};
+mount core.database.common.error.DbError;
+mount core.base.memory.{Shared, replace};
+mount core.database.mysql.error.is_unknown_stmt_handler;
+public mount core.database.mysql.error.MY_ER_UNKNOWN_STMT_HANDLER;
 mount core.database.mysql.connection.{
     MysqlPreparedStatement, MysqlPreparedResult,
 };
@@ -51,16 +52,6 @@ mount core.database.mysql.stmt_cache.{
     DEFAULT_MYSQL_STMT_CACHE_CAP,
     fingerprint as compute_fingerprint,
 };
-
-// =============================================================================
-// MySQL ER_UNKNOWN_STMT_HANDLER constant
-// =============================================================================
-
-/// Server-side prepared statement vanished (e.g. after stmt-cache
-/// eviction on the server side or DDL invalidating a plan).
-/// Maps to MySQL errno 1243. Cache entry must be dropped and
-/// the call retried with a fresh prepare.
-public const MY_ER_UNKNOWN_STMT_HANDLER: Int = 1243;
 
 // =============================================================================
 // Async session
@@ -117,20 +108,20 @@ implement AsyncMysqlPreparedSession {
         &mut self,
         conn: &AsyncMysqlConnection,
         sql: &Text,
-        params: List<StmtParam>,
+        mut params: List<StmtParam>,
     ) -> Result<MysqlPreparedResult, DbError> {
         let fp = compute_fingerprint(sql);
-        let stmt = self.prepare_cached(conn, sql).await?;
-        let params_clone = params.clone();
-        match conn.execute_prepared(&stmt, params).await {
-            Result.Ok(r)  => Result.Ok(r),
-            Result.Err(e) => {
-                if is_unknown_stmt_handler(&e) {
+        let bindings = Shared.new(replace(&mut params, List.new()));
+        let mut retried = false;
+        loop {
+            let stmt = self.prepare_cached(conn, sql).await?;
+            match conn.execute_prepared_request(&stmt, &bindings).await {
+                Result.Ok(value) => { return Result.Ok(value); }
+                Result.Err(error) => {
+                    if !is_unknown_stmt_handler(&error) { return Result.Err(error); }
                     let _ = self.cache.invalidate(fp);
-                    let fresh = self.prepare_cached(conn, sql).await?;
-                    conn.execute_prepared(&fresh, params_clone).await
-                } else {
-                    Result.Err(e)
+                    if retried { return Result.Err(error); }
+                    retried = true;
                 }
             }
         }
@@ -164,44 +155,4 @@ implement AsyncMysqlPreparedSession {
         }
         closed
     }
-}
-
-/// Detect MySQL's ER_UNKNOWN_STMT_HANDLER (1243). Mirror of sync
-/// PreparedSession.is_unknown_stmt_handler — probes the
-/// adapter-specific error text since DbError doesn't carry an
-/// errno field.
-fn is_unknown_stmt_handler(e: &DbError) -> Bool {
-    match e {
-        DbError.QueryFailed { message, .. } => {
-            text_contains_errno(message, MY_ER_UNKNOWN_STMT_HANDLER)
-        }
-        DbError.Adapter(a) => {
-            text_contains_errno(a.message(), MY_ER_UNKNOWN_STMT_HANDLER)
-        }
-        _ => false,
-    }
-}
-
-fn text_contains_errno(t: &Text, code: Int) -> Bool {
-    let needle = f"Error {code}";
-    let bytes = t.as_bytes();
-    let needle_bytes = needle.as_bytes();
-    let n = bytes.len() as Int;
-    let m = needle_bytes.len() as Int;
-    if m == 0 || m > n { return false; }
-    let mut i: Int = 0;
-    while i + m <= n {
-        let mut j: Int = 0;
-        let mut all_match: Bool = true;
-        while j < m {
-            if bytes[i + j] != needle_bytes[j] {
-                all_match = false;
-                break;
-            }
-            j = j + 1;
-        }
-        if all_match { return true; }
-        i = i + 1;
-    }
-    false
 }

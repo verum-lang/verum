@@ -59,6 +59,10 @@
 )
 module core.database.postgres.async_connection;
 
+mount core.base.memory.{Shared, replace};
+mount core.database.postgres.async_copy.CopyOutEvent;
+
+mount core.database.postgres.error.is_invalid_stmt_name;
 mount core.database.common.actor.finish_shutdown;
 mount core.net.addr.SocketAddr;
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
@@ -160,7 +164,7 @@ public type PgRequest is
     /// reply carries decoded TypedValues.
     | ReqExecutePreparedTyped {
         stmt: PgPreparedStatement,
-        typed_params: List<Maybe<core.database.postgres.wire.typed.TypedValue>>,
+        typed_params: Shared<List<Maybe<core.database.postgres.wire.typed.TypedValue>>>,
         reply: OneshotSender<Result<core.database.postgres.connection.PgTypedQueryResult, DbError>>,
     }
     /// Free the server-side slot for a prepared statement.
@@ -434,19 +438,28 @@ implement AsyncPgConnection {
     public async fn execute_prepared_typed(
         &self,
         stmt: &AsyncPgPreparedStatement,
-        typed_params: List<Maybe<core.database.postgres.wire.typed.TypedValue>>,
+        mut typed_params: List<Maybe<core.database.postgres.wire.typed.TypedValue>>,
+    ) -> Result<core.database.postgres.connection.PgTypedQueryResult, DbError> {
+        let bindings = Shared.new(replace(&mut typed_params, List.new()));
+        self.execute_prepared_typed_request(stmt, &bindings).await
+    }
+
+    public(in core.database.postgres) async fn execute_prepared_typed_request(
+        &self,
+        stmt: &AsyncPgPreparedStatement,
+        bindings: &Shared<List<Maybe<core.database.postgres.wire.typed.TypedValue>>>,
     ) -> Result<core.database.postgres.connection.PgTypedQueryResult, DbError> {
         let (rs, rr) = oneshot<Result<core.database.postgres.connection.PgTypedQueryResult, DbError>>();
         match self.tx.send_async(ReqExecutePreparedTyped {
             stmt: stmt.inner.clone(),
-            typed_params: typed_params,
+            typed_params: bindings.clone(),
             reply: rs,
         }).await {
             Result.Ok(()) => {}
             Result.Err(_) => { return Result.Err(actor_dropped("execute_prepared_typed")); }
         }
         match rr.await {
-            Result.Ok(r)  => r,
+            Result.Ok(result) => result,
             Result.Err(_) => Result.Err(actor_dropped("execute_prepared_typed reply")),
         }
     }
@@ -553,9 +566,8 @@ public async fn connect(
 fn run_actor(mut conn: PgConnection, mut rx: Receiver<PgRequest>) {
     let mut cache = PgStmtCache.new();
     loop {
-        let req = match rx.recv() {
-            Maybe.Some(r) => r,
-            Maybe.None    => {
+        match rx.recv() {
+            Maybe.None => {
                 // Every sender dropped — shut down. Best-effort
                 // drain of cached statements before disposing the
                 // socket, mirroring the explicit `ReqShutdown` path.
@@ -567,77 +579,75 @@ fn run_actor(mut conn: PgConnection, mut rx: Receiver<PgRequest>) {
                 }
                 break;
             }
-        };
-        match req {
-            ReqSimpleQuery { sql, reply } => {
+            Maybe.Some(ReqSimpleQuery { sql, reply }) => {
                 let r = conn.simple_query(&sql);
                 let _ = reply.send(r);
             }
-            ReqExecute { sql, reply } => {
+            Maybe.Some(ReqExecute { sql, reply }) => {
                 let r = conn.execute(&sql);
                 let _ = reply.send(r);
             }
-            ReqPing { reply } => {
-                let r = match conn.simple_query(&"SELECT 1".clone()) {
+            Maybe.Some(ReqPing { reply }) => {
+                let r: Result<(), DbError> = match conn.simple_query(&"SELECT 1".clone()) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            ReqBeginTx { begin_sql, reply } => {
-                let r = match conn.execute(&begin_sql) {
+            Maybe.Some(ReqBeginTx { begin_sql, reply }) => {
+                let r: Result<(), DbError> = match conn.execute(&begin_sql) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            ReqCommitTx { reply } => {
-                let r = match conn.execute(&"COMMIT".clone()) {
+            Maybe.Some(ReqCommitTx { reply }) => {
+                let r: Result<(), DbError> = match conn.execute(&"COMMIT".clone()) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            ReqRollbackTx { reply } => {
-                let r = match conn.execute(&"ROLLBACK".clone()) {
+            Maybe.Some(ReqRollbackTx { reply }) => {
+                let r: Result<(), DbError> = match conn.execute(&"ROLLBACK".clone()) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            ReqSavepoint { name, reply } => {
+            Maybe.Some(ReqSavepoint { name, reply }) => {
                 let sql = f"SAVEPOINT {name}";
-                let r = match conn.execute(&sql) {
+                let r: Result<(), DbError> = match conn.execute(&sql) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            ReqReleaseSavepoint { name, reply } => {
+            Maybe.Some(ReqReleaseSavepoint { name, reply }) => {
                 let sql = f"RELEASE SAVEPOINT {name}";
-                let r = match conn.execute(&sql) {
+                let r: Result<(), DbError> = match conn.execute(&sql) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            ReqRollbackToSavepoint { name, reply } => {
+            Maybe.Some(ReqRollbackToSavepoint { name, reply }) => {
                 let sql = f"ROLLBACK TO SAVEPOINT {name}";
-                let r = match conn.execute(&sql) {
+                let r: Result<(), DbError> = match conn.execute(&sql) {
                     Result.Ok(_)  => Result.Ok(()),
                     Result.Err(e) => Result.Err(e),
                 };
                 let _ = reply.send(r);
             }
-            ReqCopyInOpen { sql, chunk_rx, ack } => {
+            Maybe.Some(ReqCopyInOpen { sql, chunk_rx, ack }) => {
                 run_copy_in_subloop(&mut conn, &sql, chunk_rx, ack);
             }
-            ReqCopyOutOpen { sql, chunk_tx, ack } => {
+            Maybe.Some(ReqCopyOutOpen { sql, chunk_tx, ack }) => {
                 run_copy_out_subloop(&mut conn, &sql, chunk_tx, ack);
             }
-            ReqPrepare { sql, reply } => {
+            Maybe.Some(ReqPrepare { sql, reply }) => {
                 let fp = core.database.postgres.pg_stmt_cache.fingerprint(&sql);
-                let r = match cache.lookup(fp) {
+                let r: Result<PgPreparedStatement, DbError> = match cache.lookup(fp) {
                     Maybe.Some(cached) => Result.Ok(cached),
                     Maybe.None => {
                         match conn.prepare(&sql) {
@@ -655,24 +665,27 @@ fn run_actor(mut conn: PgConnection, mut rx: Receiver<PgRequest>) {
                 };
                 let _ = reply.send(r);
             }
-            ReqExecutePrepared { stmt, params, reply } => {
+            Maybe.Some(ReqExecutePrepared { stmt, params, reply }) => {
                 let r = conn.execute_prepared(&stmt, &params);
+                match &r {
+                    Result.Err(error) if is_invalid_stmt_name(error) => { let _ = cache.invalidate_statement(&stmt); }
+                    _ => {}
+                }
                 let _ = reply.send(r);
             }
-            ReqExecutePreparedTyped { stmt, typed_params, reply } => {
-                let r = conn.execute_prepared_typed(&stmt, &typed_params);
-                let _ = reply.send(r);
+            Maybe.Some(ReqExecutePreparedTyped { stmt, typed_params, reply }) => {
+                let result: Result<core.database.postgres.connection.PgTypedQueryResult, DbError> = conn.execute_prepared_typed(&stmt, typed_params.get());
+                if let Result.Err(error) = &result {
+                    if is_invalid_stmt_name(error) { let _ = cache.invalidate_statement(&stmt); }
+                }
+                let _ = reply.send(result);
             }
-            ReqClosePrepared { stmt, reply } => {
-                // Drop the cache slot so a subsequent `prepare(same sql)`
-                // re-prepares cleanly. Wire-level Close still goes
-                // through.
-                let fp = core.database.postgres.pg_stmt_cache.fingerprint(stmt.sql());
-                let _ = cache.invalidate(fp);
+            Maybe.Some(ReqClosePrepared { stmt, reply }) => {
+                let _ = cache.invalidate_statement(&stmt);
                 let r = conn.close_prepared(&stmt);
                 let _ = reply.send(r);
             }
-            ReqShutdown { reply } => {
+            Maybe.Some(ReqShutdown { reply }) => {
                 // Drain the cache + close every cached statement on
                 // the wire BEFORE closing the connection. Reduces
                 // server-side statement-count on graceful shutdown
@@ -711,17 +724,14 @@ fn run_copy_in_subloop(
     }
 
     loop {
-        let chunk = match chunk_rx.recv() {
-            Maybe.Some(c) => c,
-            Maybe.None    => {
+        match chunk_rx.recv() {
+            Maybe.None => {
                 // Channel closed without an explicit Done/Cancel —
                 // writer dropped. Best-effort cancel on the wire.
                 let _ = conn.cancel_copy_in_session(&"writer dropped".clone());
                 return;
             }
-        };
-        match chunk {
-            CicBytes(b) => {
+            Maybe.Some(CicBytes(b)) => {
                 match conn.write_copy_in_chunk(b.as_slice()) {
                     Result.Ok(())  => {}
                     Result.Err(_)  => {
@@ -731,12 +741,12 @@ fn run_copy_in_subloop(
                     }
                 }
             }
-            CicDone(reply) => {
+            Maybe.Some(CicDone(reply)) => {
                 let r = conn.finish_copy_in_session();
                 let _ = reply.send(r);
                 return;
             }
-            CicCancel { reason, reply } => {
+            Maybe.Some(CicCancel { reason, reply }) => {
                 let r = conn.cancel_copy_in_session(&reason);
                 let _ = reply.send(r);
                 return;
@@ -767,20 +777,20 @@ fn run_copy_out_subloop(
         match conn.read_copy_out_chunk() {
             Result.Ok(Maybe.Some(bytes)) => {
                 let _ = chunk_tx.send(
-                    core.database.postgres.async_copy.CoeBytes(bytes),
+                    CopyOutEvent.CoeBytes(bytes),
                 );
             }
             Result.Ok(Maybe.None) => {
                 // CopyDone observed — drain to RFQ for the row count.
                 let r = conn.finish_copy_out_session();
                 let _ = chunk_tx.send(
-                    core.database.postgres.async_copy.CoeDone(r),
+                    CopyOutEvent.CoeDone(r),
                 );
                 return;
             }
             Result.Err(e) => {
                 let _ = chunk_tx.send(
-                    core.database.postgres.async_copy.CoeDone(Result.Err(e)),
+                    CopyOutEvent.CoeDone(Result.Err(e)),
                 );
                 return;
             }

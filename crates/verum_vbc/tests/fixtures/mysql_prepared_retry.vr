@@ -1,0 +1,83 @@
+mount core.base.memory.Shared;
+mount core.sync.mutex.Mutex;
+mount core.async.channel.TryRecvError;
+mount core.database.mysql.connection.{fixture_prepared, fixture_prepared_result};
+mount core.database.mysql.async_prepared_session.AsyncMysqlPreparedSession;
+mount core.database.mysql.wire.frontend.StmtParam;
+mount core.database.mysql.wire.backend.parse_err;
+mount core.database.mysql.error.dberr_from_mysql;
+
+type Exchange is { rx: Receiver<MysqlRequest>, step: Int, ok: Bool, first: Maybe<Shared<List<StmtParam>>> };
+fn next_message(shared: &Shared<Mutex<Exchange>>) -> Result<MysqlRequest, TryRecvError> {
+    let mut state = shared.get().lock().unwrap();
+    state.rx.try_recv()
+}
+fn check_bindings(bindings: &List<StmtParam>) -> Bool {
+    if bindings.len() != 3 { return false; }
+    if !(bindings[0] is StmtParam.SpLongLong(73)) || !(bindings[2] is StmtParam.SpNull) { return false; }
+    match &bindings[1] { StmtParam.SpBlob(bytes) => bytes.len() == 4 && bytes[0] == b'd' && bytes[1] == b'a' && bytes[2] == b't' && bytes[3] == b'a', _ => false }
+}
+fn fixture_error(missing: Bool) -> DbError {
+    if missing { dberr_from_mysql(parse_err(b"\xff\xdb\x04#HY000absent", 512).unwrap()) }
+    else { dberr_from_mysql(parse_err(b"\xff\x28\x04#42000Error 1243: deceptive", 512).unwrap()) }
+}
+fn serve(shared: Shared<Mutex<Exchange>>) {
+    let mut again = true;
+    match next_message(&shared) {
+        Result.Ok(MyReqPrepare { sql, reply }) => {
+            let step = { let mut state = shared.get().lock().unwrap(); state.step += 1; state.step };
+            let serial = match step { 1 => 17, 3 => 18, 6 => 19, 8 => 20, 10 => 21, _ => 0 };
+            if serial == 0 { let mut state = shared.get().lock().unwrap(); state.ok = false; }
+            let _ = reply.send(Result.Ok(fixture_prepared(&sql, serial)));
+        }
+        Result.Ok(MyReqExecutePrepared { stmt, params, reply }) => {
+            let step = {
+                let mut state = shared.get().lock().unwrap();
+                state.step += 1;
+                let n = state.step;
+                let serial = match n { 2 => 17, 4 | 5 => 18, 7 => 19, 9 => 20, 11 => 21, _ => 0 };
+                if !(stmt.statement_id == serial) || !check_bindings(params.get()) { state.ok = false; }
+                if n == 2 || n == 9 { state.first = Maybe.Some(params.clone()); }
+                if n == 4 || n == 11 {
+                    let same = match &state.first { Maybe.Some(earlier) => params.ptr_eq(earlier), _ => false };
+                    if !same { state.ok = false; }
+                }
+                n
+            };
+            if step == 4 || step == 5 { let _ = reply.send(Result.Ok(fixture_prepared_result())); }
+            else { let _ = reply.send(Result.Err(fixture_error(step != 7))); }
+            if step == 11 { again = false; }
+        }
+        Result.Err(TryRecvError.Empty) => {}
+        _ => { let mut state = shared.get().lock().unwrap(); state.ok = false; again = false; }
+    }
+    if again { let _ = spawn serve(shared); }
+}
+fn sample() -> List<StmtParam> {
+    let mut values: List<StmtParam> = List.new();
+    values.push(StmtParam.SpLongLong(73)); values.push(StmtParam.SpBlob(b"data".to_list())); values.push(StmtParam.SpNull);
+    values
+}
+async fn probe_prepared_exchange() -> Int {
+    let runtime = AsyncRuntime.new();
+    let worker = runtime.spawn(ReadyConnectionWorker {});
+    if runtime.run_until_idle() != 1 { return 2; }
+    let (tx, rx) = bounded_channel<MysqlRequest>(2);
+    let shared = Shared.new(Mutex.new(Exchange { rx, step: 0, ok: true, first: Maybe.None }));
+    let cfg = MysqlConfig.new("127.0.0.1", 3306, "", "", "test");
+    let connection = AsyncMysqlConnection { tx, join: worker, connection_id: 7301, cancel_cfg: cfg };
+    let other = connection.clone();
+    if other.connection_id() != 7301 { return 3; }
+    let _ = spawn serve(shared.clone());
+    let mut session = AsyncMysqlPreparedSession.new();
+    if session.query_cached(&connection, &"select retry", sample()).await.is_err() { return 4; }
+    if session.query_cached(&other, &"select retry", sample()).await.is_err() || session.cache_len() != 1 { return 5; }
+    match session.query_cached(&other, &"select ordinary failure", sample()).await {
+        Result.Err(DbError.QueryFailed { sql_state, .. }) if *sql_state.code() == "42000" => {}, _ => { return 6; }
+    }
+    match session.query_cached(&connection, &"select twice missing", sample()).await {
+        Result.Err(e) if is_unknown_stmt_handler(&e) => {}, _ => { return 7; }
+    }
+    let state = shared.get().lock().unwrap();
+    if state.ok && state.step == 11 && session.cache_len() == 2 { 1 } else { 8 }
+}

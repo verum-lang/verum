@@ -1,0 +1,82 @@
+mount core.base.memory.Shared;
+mount core.sync.mutex.Mutex;
+mount core.async.channel.TryRecvError;
+mount core.database.postgres.connection.{fixture_prepared, fixture_prepared_result};
+mount core.database.postgres.pg_prepared_session.AsyncPgPreparedSession;
+mount core.database.postgres.wire.typed.TypedValue;
+mount core.database.postgres.wire.backend.parse_error_response;
+mount core.database.postgres.error.dberr_from_pg;
+
+type Exchange is { rx: Receiver<PgRequest>, step: Int, ok: Bool, first: Maybe<Shared<List<Maybe<TypedValue>>>> };
+fn next_message(shared: &Shared<Mutex<Exchange>>) -> Result<PgRequest, TryRecvError> {
+    let mut state = shared.get().lock().unwrap();
+    state.rx.try_recv()
+}
+fn check_bindings(bindings: &List<Maybe<TypedValue>>) -> Bool {
+    if bindings.len() != 3 { return false; }
+    if !(bindings[0] is Maybe.Some(TypedValue.TvInt4(73))) || !(bindings[2] is Maybe.None) { return false; }
+    match &bindings[1] { Maybe.Some(TypedValue.TvBytea(bytes)) => bytes.len() == 4 && bytes[0] == b'd' && bytes[1] == b'a' && bytes[2] == b't' && bytes[3] == b'a', _ => false }
+}
+fn fixture_error(missing: Bool) -> DbError {
+    if missing { dberr_from_pg(parse_error_response(b"C26000\0Mabsent\0\0".to_list()).unwrap()) }
+    else { dberr_from_pg(parse_error_response(b"C42601\0M26000 in message\0\0".to_list()).unwrap()) }
+}
+fn serve(shared: Shared<Mutex<Exchange>>) {
+    let mut again = true;
+    match next_message(&shared) {
+        Result.Ok(ReqPrepare { sql, reply }) => {
+            let step = { let mut state = shared.get().lock().unwrap(); state.step += 1; state.step };
+            let serial = match step { 1 => 17, 3 => 18, 6 => 19, 8 => 20, 10 => 21, _ => 0 };
+            if serial == 0 { let mut state = shared.get().lock().unwrap(); state.ok = false; }
+            let _ = reply.send(Result.Ok(fixture_prepared(&sql, serial)));
+        }
+        Result.Ok(ReqExecutePreparedTyped { stmt, typed_params, reply }) => {
+            let step = {
+                let mut state = shared.get().lock().unwrap();
+                state.step += 1;
+                let n = state.step;
+                let serial = match n { 2 => 17, 4 | 5 => 18, 7 => 19, 9 => 20, 11 => 21, _ => 0 };
+                if !(*stmt.name() == f"s{serial}") || !check_bindings(typed_params.get()) { state.ok = false; }
+                if n == 2 || n == 9 { state.first = Maybe.Some(typed_params.clone()); }
+                if n == 4 || n == 11 {
+                    let same = match &state.first { Maybe.Some(earlier) => typed_params.ptr_eq(earlier), _ => false };
+                    if !same { state.ok = false; }
+                }
+                n
+            };
+            if step == 4 || step == 5 { let _ = reply.send(Result.Ok(fixture_prepared_result())); }
+            else { let _ = reply.send(Result.Err(fixture_error(step != 7))); }
+            if step == 11 { again = false; }
+        }
+        Result.Err(TryRecvError.Empty) => {}
+        _ => { let mut state = shared.get().lock().unwrap(); state.ok = false; again = false; }
+    }
+    if again { let _ = spawn serve(shared); }
+}
+fn sample() -> List<Maybe<TypedValue>> {
+    let mut values: List<Maybe<TypedValue>> = List.new();
+    values.push(Maybe.Some(TypedValue.TvInt4(73))); values.push(Maybe.Some(TypedValue.TvBytea(b"data".to_list()))); let none: Maybe<TypedValue> = Maybe.None; values.push(none);
+    values
+}
+async fn probe_prepared_exchange() -> Int {
+    let runtime = AsyncRuntime.new();
+    let worker = runtime.spawn(ReadyConnectionWorker {});
+    if runtime.run_until_idle() != 1 { return 2; }
+    let (tx, rx) = bounded_channel<PgRequest>(2);
+    let shared = Shared.new(Mutex.new(Exchange { rx, step: 0, ok: true, first: Maybe.None }));
+    let connection = AsyncPgConnection { tx, join: worker, cancel_host: "127.0.0.1", cancel_port: 5432, backend_key: Maybe.Some((7302, 79)) };
+    let other = connection.clone();
+    if !(other.backend_key() is Maybe.Some((7302, 79))) { return 3; }
+    let _ = spawn serve(shared.clone());
+    let mut session = AsyncPgPreparedSession.new();
+    if session.query_cached(&connection, &"select retry", sample()).await.is_err() { return 4; }
+    if session.query_cached(&other, &"select retry", sample()).await.is_err() { return 5; }
+    match session.query_cached(&other, &"select ordinary failure", sample()).await {
+        Result.Err(DbError.QueryFailed { sql_state, .. }) if *sql_state.code() == "42601" => {}, _ => { return 6; }
+    }
+    match session.query_cached(&connection, &"select twice missing", sample()).await {
+        Result.Err(e) if is_invalid_stmt_name(&e) => {}, _ => { return 7; }
+    }
+    let state = shared.get().lock().unwrap();
+    if state.ok && state.step == 11 && session.invalidate(&"select retry") && session.invalidate(&"select ordinary failure") && !session.invalidate(&"select twice missing") { 1 } else { 8 }
+}

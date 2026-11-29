@@ -18,6 +18,10 @@ pub fn module_with_units(path_to_probe: &str, probe: &str, extra: &[(&str, &str)
 }
 
 pub fn module_from_units(manifest: &str, path_to_probe: &str, probe: &str, extra: &[(&str, &str)]) -> verum_vbc::VbcModule {
+    module_with_source_probes(manifest, &[(path_to_probe, probe)], extra)
+}
+
+pub fn module_with_source_probes(manifest: &str, probes: &[(&str, &str)], extra: &[(&str, &str)]) -> verum_vbc::VbcModule {
     use verum_ast::{FileId, cfg::TargetConfig};
     use verum_fast_parser::FastParser;
     use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
@@ -36,9 +40,9 @@ pub fn module_from_units(manifest: &str, path_to_probe: &str, probe: &str, extra
     }
     for (index, (path, symbols)) in inputs.into_iter().enumerate() {
         let mut unit = selected_stdlib::source_unit(path, &symbols, index);
-        if path == path_to_probe {
+        for (probe_index, (_, source)) in probes.iter().enumerate().filter(|(_, (module, _))| *module == path) {
             let child = FastParser::new()
-                .parse_module_str(probe, FileId::new(100))
+                .parse_module_str(source, FileId::new(10_000 + probe_index as u32))
                 .unwrap();
             unit.items.extend(child.items);
         }

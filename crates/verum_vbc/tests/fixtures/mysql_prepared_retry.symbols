@@ -1,0 +1,19 @@
+base/result.vr Try@Result<T,E>.branch FromResidual@Result<T,E>.from_residual Result<T,E>.unwrap
+base/protocols.vr From From@T.from Default
+collections/list.vr Clone@List<T>.clone List<T>.as_ptr
+base/ops.vr ControlFlow Never Try FromResidual Index Index#index IndexMut IndexMut#index_mut
+base/primitives.vr PartialEq@Bool.eq Clone@Byte.clone Clone@Int.clone Char.encode_utf8
+database/common/error.vr ConstraintKind ErrorCategory ViolationDetection ConstraintViolation AdapterSpecific.message AdapterSpecific.matches_code SqlState.parse SqlState.code SqlState.is_retryable DbError.is_retryable PartialEq@AdapterId.eq SqlState.class
+text/text.vr Text.eq PartialEq@Text.eq Text.as_bytes Text.as_str Text.push Text.push_byte Text.grow
+intrinsics/runtime/text.vr text_eq char_encode_utf8
+database/mysql/async_connection.vr AsyncMysqlConnection.close_prepared AsyncMysqlConnection.execute_prepared_request AsyncMysqlPreparedStatement.inner
+database/mysql/connection.vr Clone@MysqlPreparedStatement.clone
+database/mysql/wire/backend.vr ErrPacket ErrPacket.into_parts parse_err
+database/mysql/wire/frame.vr read_bytes
+database/mysql/wire/types.vr PKT_ERROR
+database/mysql/error/mod.vr dberr_from_mysql is_unknown_stmt_handler infer_state_from_code MY_ER_UNKNOWN_STMT_HANDLER MYSQL_ER_ACCESS_DENIED MYSQL_ER_BAD_DB MYSQL_ER_DUP_ENTRY MYSQL_ER_LOCK_DEADLOCK MYSQL_ER_LOCK_WAIT_TIMEOUT MYSQL_ER_NO_SUCH_TABLE MYSQL_ER_PARSE_ERROR
+database/mysql/stmt_cache.vr MysqlStmtCache MysqlStmtCacheMetrics MyCacheEntry fingerprint canonicalise fnv1a_64 MysqlStmtCache.with_cap MysqlStmtCache.insert MysqlStmtCache.invalidate_statement MysqlStmtCache.invalidate MysqlStmtCache.invalidate_matching MysqlStmtCache.evict_one_internal MysqlStmtCache.remove_at MysqlStmtCache.lookup MysqlStmtCache.len MysqlStmtCache.metrics MysqlStmtCache.new DEFAULT_MYSQL_STMT_CACHE_CAP
+database/mysql/async_prepared_session.vr AsyncMysqlPreparedSession AsyncMysqlPreparedSession.new AsyncMysqlPreparedSession.prepare_cached AsyncMysqlPreparedSession.query_cached AsyncMysqlPreparedSession.cache_len
+collections/slice.vr [T].len [T].to_list [T].as_ptr
+base/mod.vr Text
+intrinsics/memory.vr slice_len slice_as_ptr

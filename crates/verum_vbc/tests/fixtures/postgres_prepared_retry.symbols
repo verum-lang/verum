@@ -1,0 +1,18 @@
+base/result.vr Try@Result<T,E>.branch FromResidual@Result<T,E>.from_residual Result<T,E>.unwrap Result<T,E>.unwrap_or
+base/protocols.vr From From@T.from Default
+collections/list.vr Clone@List<T>.clone List<T>.as_ptr
+base/ops.vr ControlFlow Never Try FromResidual Index Index#index IndexMut IndexMut#index_mut
+base/primitives.vr PartialEq@Bool.eq Clone@Byte.clone Clone@Int.clone Char.encode_utf8
+database/common/error.vr ConstraintKind ErrorCategory ViolationDetection ConstraintViolation AdapterSpecific.message AdapterSpecific.matches_code SqlState.parse SqlState.code SqlState.is_retryable DbError.is_retryable PartialEq@AdapterId.eq SqlState.class
+text/text.vr Text.eq PartialEq@Text.eq Text.as_bytes Text.as_str Text.push Text.push_byte Text.grow
+intrinsics/runtime/text.vr text_eq char_encode_utf8
+database/postgres/async_connection.vr AsyncPgConnection.close_prepared AsyncPgConnection.execute_prepared_typed_request AsyncPgPreparedStatement.inner
+database/postgres/connection.vr Clone@PgPreparedStatement.clone PgPreparedStatement.name PgPreparedStatement.sql
+database/postgres/wire/backend.vr Diagnostic Diagnostic.empty Diagnostic.into_error_fields parse_error_response BackendDecodeError Clone@RowDescription.clone Clone@ColumnDesc.clone
+database/common/types.vr WireReader WireReader.new WireReader.read_u8 WireReader.read_cstr WireReadError WireReader.need WireReader.remaining
+database/postgres/error/mod.vr dberr_from_pg is_invalid_stmt_name take_first_two parse_optional_int PG_INVALID_SQL_STATEMENT_NAME
+database/postgres/pg_stmt_cache.vr PgStmtCache PgStmtCacheMetrics PgCacheEntry fingerprint canonicalise fnv1a_64 PgStmtCache.with_cap PgStmtCache.insert PgStmtCache.invalidate_statement PgStmtCache.invalidate PgStmtCache.invalidate_matching PgStmtCache.evict_one_internal PgStmtCache.remove_at PgStmtCache.lookup PgStmtCache.len PgStmtCache.metrics PgStmtCache.new DEFAULT_PG_STMT_CACHE_CAP
+database/postgres/pg_prepared_session.vr AsyncPgPreparedSession AsyncPgPreparedSession.new AsyncPgPreparedSession.prepare_cached AsyncPgPreparedSession.query_cached AsyncPgPreparedSession.invalidate
+collections/slice.vr [T].len [T].to_list [T].as_ptr
+base/mod.vr Text
+intrinsics/memory.vr slice_len slice_as_ptr

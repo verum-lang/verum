@@ -40,9 +40,10 @@ module core.database.postgres.pg_prepared_session;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
-mount core.database.common.error.{
-    DbError, AdapterId, AdPostgres, AdapterSpecific,
-};
+mount core.database.common.error.DbError;
+mount core.base.memory.{Shared, replace};
+mount core.database.postgres.error.is_invalid_stmt_name;
+public mount core.database.postgres.error.PG_INVALID_SQL_STATEMENT_NAME;
 mount core.database.postgres.connection.{
     PgConnection, PgPreparedStatement, PgSimpleQueryResult,
     PgTypedQueryResult,
@@ -56,17 +57,6 @@ mount core.database.postgres.pg_stmt_cache.{
     DEFAULT_PG_STMT_CACHE_CAP,
     fingerprint as compute_fingerprint,
 };
-
-// =============================================================================
-// PG SQLSTATE — invalidated statement name
-// =============================================================================
-
-/// Server-side prepared statement vanished (e.g. ALTER TABLE
-/// invalidated the plan, or DEALLOCATE was issued). Maps to PG's
-/// SQLSTATE 26000 / errcode `INVALID_SQL_STATEMENT_NAME`. Cache
-/// entry must be dropped and the call retried with a fresh
-/// prepare.
-public const PG_INVALID_SQL_STATEMENT_NAME: Text = "26000".clone();
 
 // =============================================================================
 // Sync session
@@ -260,20 +250,20 @@ implement AsyncPgPreparedSession {
         &mut self,
         conn: &AsyncPgConnection,
         sql: &Text,
-        typed_params: List<Maybe<TypedValue>>,
+        mut typed_params: List<Maybe<TypedValue>>,
     ) -> Result<PgTypedQueryResult, DbError> {
         let fp = compute_fingerprint(sql);
-        let stmt = self.prepare_cached(conn, sql).await?;
-        let typed_clone = typed_params.clone();
-        match conn.execute_prepared_typed(&stmt, typed_params).await {
-            Result.Ok(r)  => Result.Ok(r),
-            Result.Err(e) => {
-                if is_invalid_stmt_name(&e) {
+        let bindings = Shared.new(replace(&mut typed_params, List.new()));
+        let mut retried = false;
+        loop {
+            let stmt = self.prepare_cached(conn, sql).await?;
+            match conn.execute_prepared_typed_request(&stmt, &bindings).await {
+                Result.Ok(value) => { return Result.Ok(value); }
+                Result.Err(error) => {
+                    if !is_invalid_stmt_name(&error) { return Result.Err(error); }
                     let _ = self.cache.invalidate(fp);
-                    let fresh = self.prepare_cached(conn, sql).await?;
-                    conn.execute_prepared_typed(&fresh, typed_clone).await
-                } else {
-                    Result.Err(e)
+                    if retried { return Result.Err(error); }
+                    retried = true;
                 }
             }
         }
@@ -298,20 +288,5 @@ implement AsyncPgPreparedSession {
             i = i + 1;
         }
         closed
-    }
-}
-
-/// Detect the canonical "server forgot the statement" error so
-/// `query_cached` / `execute_cached` can drop their cache entry
-/// and retry once. PG SQLSTATE 26000 is the spec answer.
-fn is_invalid_stmt_name(e: &DbError) -> Bool {
-    match e {
-        DbError.Adapter(spec) => {
-            let code = spec.code();
-            // PG diagnostic SQLSTATE field surfaces as the
-            // adapter-specific code via dberr_from_pg.
-            *code == PG_INVALID_SQL_STATEMENT_NAME
-        }
-        _ => false,
     }
 }

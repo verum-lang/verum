@@ -1,0 +1,2 @@
+public(in core.database.postgres) fn fixture_prepared(sql: &Text, serial: Int) -> PgPreparedStatement { PgPreparedStatement { name: f"s{serial}", sql: sql.clone(), param_oids: List.new(), row_description: Maybe.None } }
+public(in core.database.postgres) fn fixture_prepared_result() -> PgTypedQueryResult { PgTypedQueryResult { command_tag: "UPDATE 1", rows: List.new(), row_description: Maybe.None } }
