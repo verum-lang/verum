@@ -1,0 +1,9 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: net, tcp, ownership, negative
+// @expected-error: E310
+// @description: A shared loan of a TCP listener cannot transfer the bound descriptor.
+mount core.net.tcp.TcpListener;
+
+fn steal(listener: &TcpListener) -> TcpListener { *listener }

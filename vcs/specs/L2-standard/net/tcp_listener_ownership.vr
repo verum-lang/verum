@@ -1,0 +1,34 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @tags: net, tcp, ownership
+// @expected-exit: 0
+// @description: A returned listener holds its bound port until the owner drops it.
+mount core.io.IoError;
+mount core.net.addr.{Ipv4Addr, SocketAddr};
+mount core.net.resolve.ToSocketAddrs;
+mount core.net.tcp.TcpListener;
+
+fn listen(addr: SocketAddr) -> Result<TcpListener, IoError> {
+    TcpListener.bind(addr)
+}
+
+fn main() -> Int {
+    let mut address = SocketAddr.new_v4(Ipv4Addr.localhost(), 0);
+    {
+        let listener = match listen(address) {
+            Result.Ok(value) => value,
+            Result.Err(_) => return 1,
+        };
+        address = match listener.local_addr() {
+            Result.Ok(actual) => actual,
+            Result.Err(_) => return 2,
+        };
+        if address.port() == 0 || listener.set_nonblocking(true).is_err() { return 3; }
+        if listen(address).is_ok() { return 4; }
+    }
+    match listen(address) {
+        Result.Ok(listener) => if listener.set_nonblocking(true).is_ok() { 0 } else { 5 },
+        Result.Err(_) => 6,
+    }
+}

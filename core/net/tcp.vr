@@ -1017,7 +1017,7 @@ implement Display for TcpStream {
 ///  };
 /// }
 /// ```
-public type TcpListener is {
+public type affine TcpListener is {
     fd: FileDesc,
     local_addr: SocketAddr,
 };
@@ -1053,8 +1053,9 @@ implement TcpListener {
         let mut last_err = IoError.Other("No addresses resolved");
 
         for socket_addr in addrs {
-            match TcpListener.bind_addr_with_backlog(&socket_addr, backlog) {
-                Result.Ok(listener) => return Result.Ok(listener),
+            let attempt = TcpListener.bind_addr_with_backlog(&socket_addr, backlog);
+            match attempt {
+                Result.Ok(_) => return attempt,
                 Result.Err(e) => last_err = e,
             }
         }
@@ -1073,8 +1074,9 @@ implement TcpListener {
         let mut last_err = IoError.Other("No addresses resolved");
 
         for socket_addr in addrs {
-            match TcpListener.bind_addr_reuseport(&socket_addr, DEFAULT_BACKLOG) {
-                Result.Ok(listener) => return Result.Ok(listener),
+            let attempt = TcpListener.bind_addr_reuseport(&socket_addr, DEFAULT_BACKLOG);
+            match attempt {
+                Result.Ok(_) => return attempt,
                 Result.Err(e) => last_err = e,
             }
         }
