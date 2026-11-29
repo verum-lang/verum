@@ -194,7 +194,7 @@ impl ProtocolChecker {
     /// Borrow ordinary heads. Only an actual alias allocates its instantiated
     /// body. An incomplete declaration, malformed application or cycle has no
     /// resolved head and cannot supply evidence of either equality or disjointness.
-    pub(super) fn resolve_alias_head<'a>(&self, ty: &'a Type) -> Option<Cow<'a, Type>> {
+    pub(crate) fn resolve_alias_head<'a>(&self, ty: &'a Type) -> Option<Cow<'a, Type>> {
         let mut current = Cow::Borrowed(ty);
         let mut applications: Map<&Text, Cow<'a, Type>> = Map::new();
         while let Some((key, arity)) = nominal_key(&current) {

@@ -441,8 +441,9 @@ impl TypeChecker {
             }
             // A matched header's prerequisites can be declared in the same
             // unpublished source as the outer goal, including after its use.
-            self.load_protocol_owner_candidates(&name, &subject)?;
-            self.load_scoped_bound_implementations(&subject, &bound)?;
+            let structural = self.structural_protocol_head(proof_receiver, span)?;
+            self.load_protocol_owner_candidates(&name, structural)?;
+            self.load_scoped_bound_implementations(&subject, &bound, structural)?;
             let registry = self.protocol_checker.read();
             let environment = self.source_type_registration.proof_environment(assumptions, callables);
             let requirements = registry.source_bound_requirements(&subject, proof_receiver, &bound, environment)

@@ -141,12 +141,29 @@ impl TypeChecker {
         result
     }
 
+    /// Use only a checked transparent alias to find the declaration shape.
+    /// The original named receiver is still needed for its own implementations.
+    pub(super) fn structural_protocol_head(
+        &self,
+        receiver: &Type,
+        span: verum_ast::Span,
+    ) -> Result<Option<StructuralProtocolHead>> {
+        if !matches!(receiver, Type::Named { .. } | Type::Generic { .. }) {
+            return Ok(StructuralProtocolHead::of(receiver));
+        }
+        let staged = self.staged_proof_receiver(receiver, span)?;
+        let registry = self.protocol_checker.read();
+        Ok(registry.resolve_alias_head(staged.as_ref().unwrap_or(receiver))
+            .as_deref().and_then(StructuralProtocolHead::of))
+    }
+
     /// A protocol can own implementations for receivers with no declaring
     /// module of their own. Admit relevant headers in the protocol's scope.
-    pub(super) fn load_protocol_owner_candidates(&mut self, protocol: &Text, receiver: &Type) -> Result<()> {
+    pub(super) fn load_protocol_owner_candidates(
+        &mut self, protocol: &Text, structural: Option<StructuralProtocolHead>,
+    ) -> Result<()> {
         use verum_ast::{ItemKind, decl::ImplKind};
         let Some((owner, _)) = protocol.rsplit_once('.') else { return Ok(()) };
-        let structural = StructuralProtocolHead::of(receiver);
         if structural.is_none() && self.blanket_impls_registered_modules.contains(owner) { return Ok(()); }
         let Some(module) = self.module_registry.read().get_by_path(owner) else { return Ok(()) };
         let key = (protocol.clone(), structural);

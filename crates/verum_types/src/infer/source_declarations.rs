@@ -996,10 +996,9 @@ impl TypeChecker {
         let Some(owner) = self.source_operator_name(WellKnownProtocol::Future) else { return Ok(None) };
         let bound = crate::protocol::ProtocolBound::simple(Self::text_to_path(&owner));
         let (protocols, callables) = self.method_dispatch_premises(span)?;
-        if super::implementation_sources::StructuralProtocolHead::of(receiver).is_some() {
-            self.load_scoped_bound_implementations(receiver, &bound)?;
-        } else {
-            self.load_source_bound_implementations(receiver, &bound, &protocols, &callables, span)?;
+        self.load_source_bound_implementations(receiver, &bound, &protocols, &callables, span)?;
+        if let Some(structural) = self.structural_protocol_head(receiver, span)? {
+            self.load_scoped_bound_implementations(receiver, &bound, Some(structural))?;
         }
         self.protocol_checker.read().future_output_in(
             receiver, &bound.protocol,

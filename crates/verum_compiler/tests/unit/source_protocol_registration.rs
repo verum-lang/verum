@@ -261,3 +261,43 @@ fn loading_a_protocol_dependency_does_not_mount_its_context_name() {
         "wrong refusal: {errors:?}"
     );
 }
+
+#[test]
+fn structural_protocol_source_is_visible_through_transparent_aliases() {
+    let parser = FastParser::new();
+    let protocol = parser.parse_module_str(
+        "module realm.rules;
+         public type Signal is protocol { fn signal(&self)->Int; };
+         public type Mark is ();
+         implement Signal for Mark { fn signal(&self)->Int { 11 } }
+         implement<T:Signal, const N:Int> Signal for [T;N] {
+             fn signal(&self)->Int { N }
+         }", FileId::new(0)).unwrap();
+    let domains = parser.parse_module_str(
+        "module realm.domains; mount realm.rules.Mark;
+         public type Marks is [Mark;4];
+         public type MarkBuffer is Marks;
+         public type Opaque is ();
+         public type Missing is [Opaque;4];
+         public type Wrapped is {items:Marks};", FileId::new(1)).unwrap();
+    for (carrier, accepted) in [("MarkBuffer", true), ("Missing", false), ("Wrapped", false)] {
+        let client = parser.parse_module_str(&format!(
+            "module realm.client; mount realm.rules.Signal; mount realm.domains.{carrier};
+             fn read<T:Signal>(value:&T)->Int {{ value.signal() }}
+             fn observe(value:&{carrier})->Int {{ read(value) }}"
+        ), FileId::new(2)).unwrap();
+        let registry = source_registry([
+            ("realm.rules", "rules.vr", &protocol),
+            ("realm.domains", "domains.vr", &domains),
+            ("realm.client", "client.vr", &client),
+        ]).unwrap();
+        let result = check_source_module(&mut TypeChecker::with_minimal_context(), "realm.client", &client, &registry);
+        if accepted {
+            result.unwrap_or_else(|errors| panic!("{carrier}: {errors:?}"));
+        } else {
+            let errors = result.expect_err(carrier);
+            assert!(errors.iter().any(|error| error.code() == Some("E405")
+                && error.message().contains("Signal")), "{carrier}: {errors:?}");
+        }
+    }
+}

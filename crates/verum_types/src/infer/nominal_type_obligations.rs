@@ -432,7 +432,8 @@ impl TypeChecker {
                     // Normalization can erase the declaration which owns an
                     // implementation. Retain that source alongside the normalized goal.
                     if source.ty != requirement.ty || source_bound != &bound {
-                        self.load_scoped_bound_implementations(&source.ty, source_bound)?;
+                        let structural = self.structural_protocol_head(&source.ty, span)?;
+                        self.load_scoped_bound_implementations(&source.ty, source_bound, structural)?;
                     }
                     remaining.push(bound);
                 }
@@ -452,9 +453,9 @@ impl TypeChecker {
         &mut self,
         subject: &Type,
         bound: &crate::protocol::ProtocolBound,
+        structural: Option<super::implementation_sources::StructuralProtocolHead>,
     ) -> Result<()> {
         let subject_name = self.get_type_name(subject);
-        let structural = super::implementation_sources::StructuralProtocolHead::of(subject);
         let protocol = self.path_to_string(&bound.protocol);
         let protocol_owner = protocol
             .rsplit_once('.')
