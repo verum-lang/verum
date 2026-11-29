@@ -11,22 +11,21 @@ use verum_vbc::{
     types::{CbgrTier, TypeRef},
 };
 const TYPES: &str = r#"
-type Choice<T> is Empty | Value(T);
-type Holder<T> is { item: T };
+public type Choice<T> is Empty | Value(T);
+public type Holder<T> is { item: T };
 implement<T> Holder<T> {
-    fn new(item: T) -> Holder<T> { Holder { item: item } }
+    public fn new(item: T) -> Holder<T> { Holder { item: item } }
 }
 "#;
 fn compile(sources: &[Text], bootstrap: bool) -> VbcModule {
     let modules: List<_> = sources.iter().map(|s| Parser::new(s).parse_module().unwrap()).collect();
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("static_generic"));
-    let mut module = if bootstrap {
+    let module = if bootstrap {
         let modules: List<_> = modules.iter().collect();
         codegen.collect_unit_declarations(&modules).unwrap();
         codegen.compile_unit_items(&modules, ItemFailurePolicy::Strict).unwrap();
         codegen.finalize_module_from_state().unwrap()
     } else { codegen.compile_module(&modules[0]).unwrap() };
-    for f in &mut module.functions { f.value_uses = None; }
     verum_vbc::deserialize::deserialize_module(
         &verum_vbc::serialize::serialize_module(&module).unwrap()).unwrap()
 }
@@ -44,7 +43,7 @@ fn witness(module: &VbcModule, initializer: &str) -> TypeRef {
 }
 fn run(module: VbcModule) {
     let id = module.find_function_by_name("static_generic.probe").unwrap();
-    let mut interpreter = Interpreter::new(Arc::new(module));
+    let mut interpreter = Interpreter::try_new_validated(Arc::new(module)).unwrap();
     interpreter.run_global_ctors().unwrap();
     assert_eq!(interpreter.execute_function(id).unwrap().as_i64(),42);
 }
@@ -99,6 +98,21 @@ static SECOND: static_generic.common.Holder<static_generic.common.Choice<Payload
             .map(|ty| (ty.id,module.strings.get(ty.name),ty.resource_discipline,ty.type_params.clone(),ty.variants.clone())).collect();
         assert_eq!(module.resource_discipline(&first), ResourceDiscipline::Affine, "witness={first:?}; descriptors={descriptors:?}");
         assert_eq!(module.resource_discipline(&witness(&module,"__tls_init_SECOND")), ResourceDiscipline::Unrestricted);
-        Interpreter::new(Arc::new(module)).run_global_ctors().unwrap();
+        Interpreter::try_new_validated(Arc::new(module)).unwrap().run_global_ctors().unwrap();
+    }
+}
+
+#[test]
+fn a_qualified_factory_cannot_expose_a_private_nominal_owner() {
+    let provider = Parser::new("module common; type Secret is { value: Int }; implement Secret { public fn new() -> Int { 73 } }")
+        .parse_module().unwrap();
+    let consumer = Parser::new("module client; static ROOT: Int = static_generic.common.Secret.new();")
+        .parse_module().unwrap();
+    for sources in [[&provider, &consumer], [&consumer, &provider]] {
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new("static_generic"));
+        codegen.collect_unit_declarations(&sources).unwrap();
+        let error = codegen.compile_unit_items(&sources, ItemFailurePolicy::Strict).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("static_generic.common.Secret") && message.contains("not visible"), "{message}");
     }
 }
