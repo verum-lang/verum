@@ -39,6 +39,7 @@ fn main() {
     test_set_subtract();
     test_contains_boundaries();
     test_add_gtid_merge();
+    test_unsigned_sid_order();
     test_empty_set();
 
     pass(&"t20_gtid_algebra".clone());
@@ -178,7 +179,7 @@ fn test_add_gtid_merge() {
     // Build 1, 2, 3, 4, 5 by inserts; should collapse to 1-5.
     let mut g: Int = 1;
     while g <= 5 {
-        set.add_gtid(Uuid { hi: uuid.hi, lo: uuid.lo }, g);
+        set.add_gtid(uuid.clone(), g);
         g = g + 1;
     }
     let rendered = format_gtid_set(&set);
@@ -201,4 +202,14 @@ fn test_empty_set() {
         Err(_) => { expect(false, &"decode empty".clone()); return; }
     };
     expect(decoded.is_empty(), &"empty round-trips".clone());
+}
+
+fn test_unsigned_sid_order() {
+    let low = "7fffffff-ffff-ffff-ffff-ffffffffffff";
+    let high = "80000000-0000-0000-0000-000000000000";
+    let set = match parse_gtid_set(&f"{high}:4,{low}:9") {
+        Ok(value) => value,
+        Err(_) => panic("could not parse the two GTID source identifiers"),
+    };
+    assert(format_gtid_set(&set) == f"{low}:9,{high}:4");
 }

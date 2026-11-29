@@ -55,7 +55,7 @@
 module core.database.mysql.gtid;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
-mount core.id.uuid.{Uuid, UuidError};
+mount core.id.uuid.Uuid;
 mount collections.List;
 mount core.database.common.error.{
     DbError, AdapterSpecific, AdMysql,
@@ -241,19 +241,13 @@ implement GtidSet {
     }
 
     public fn add_interval(&mut self, uuid: Uuid, iv: GnoInterval) {
-        match find_entry(self, &uuid) {
-            Maybe.Some(idx) => {
-                self.entries[idx].intervals.add(iv);
-            }
-            Maybe.None => {
-                let mut s = GnoIntervalSet.new();
-                s.add(iv);
-                let pos = insert_position(self, &uuid);
-                self.entries.insert(pos as Size, GtidEntry {
-                    uuid: uuid,
-                    intervals: s,
-                });
-            }
+        let pos = insert_position(self, &uuid);
+        if pos < self.entries.len() && self.entries[pos].uuid.eq(&uuid) {
+            self.entries[pos].intervals.add(iv);
+        } else {
+            let mut intervals = GnoIntervalSet.new();
+            intervals.add(iv);
+            self.entries.insert(pos, GtidEntry { uuid, intervals });
         }
     }
 
@@ -266,7 +260,7 @@ implement GtidSet {
             let mut j: Int = 0;
             while j < (e.intervals.intervals.len() as Int) {
                 out.add_interval(
-                    Uuid { hi: e.uuid.hi, lo: e.uuid.lo },
+                    e.uuid.clone(),
                     GnoInterval {
                         start: e.intervals.intervals[j].start,
                         end:   e.intervals.intervals[j].end,
@@ -291,7 +285,7 @@ implement GtidSet {
                     let common = intersect_intervals(&mine.intervals, theirs);
                     if !common.is_empty() {
                         out.entries.push(GtidEntry {
-                            uuid: Uuid { hi: mine.uuid.hi, lo: mine.uuid.lo },
+                            uuid: mine.uuid.clone(),
                             intervals: common,
                         });
                     }
@@ -315,7 +309,7 @@ implement GtidSet {
             };
             if !result.is_empty() {
                 out.entries.push(GtidEntry {
-                    uuid: Uuid { hi: mine.uuid.hi, lo: mine.uuid.lo },
+                    uuid: mine.uuid.clone(),
                     intervals: result,
                 });
             }
@@ -329,10 +323,7 @@ implement GtidSet {
         let mut i: Int = 0;
         while i < (self.entries.len() as Int) {
             out.push(GtidEntry {
-                uuid: Uuid {
-                    hi: self.entries[i].uuid.hi,
-                    lo: self.entries[i].uuid.lo,
-                },
+                uuid: self.entries[i].uuid.clone(),
                 intervals: self.entries[i].intervals.clone(),
             });
             i = i + 1;
@@ -405,7 +396,7 @@ public fn parse_gtid_set(s: &Text) -> Result<GtidSet, DbError> {
             Result.Err(e) => {
                 return Result.Err(gtid_error(
                     "GTID_PARSE_BAD_UUID".clone(),
-                    f"bad UUID at byte {i}: {e.message}",
+                    f"bad UUID at byte {i}: {e}",
                 ));
             }
         };
@@ -458,7 +449,7 @@ public fn parse_gtid_set(s: &Text) -> Result<GtidSet, DbError> {
         }
         // Place the entry in canonical position.
         let pos = insert_position(&out, &uuid);
-        out.entries.insert(pos as Size, GtidEntry {
+        out.entries.insert(pos, GtidEntry {
             uuid: uuid,
             intervals: intervals,
         });
@@ -586,7 +577,7 @@ public fn decode_wire(buf: &[Byte]) -> Result<GtidSet, DbError> {
             j = j + 1;
         }
         let pos = insert_position(&out, &uuid);
-        out.entries.insert(pos as Size, GtidEntry {
+        out.entries.insert(pos, GtidEntry {
             uuid: uuid,
             intervals: intervals,
         });
@@ -615,36 +606,22 @@ fn read_u64_le(buf: &[Byte], off: Int) -> Result<Int, DbError> {
 // Internal — entry lookup + position ordering
 // =============================================================================
 
-/// O(log N) — `entries` sorted by (uuid.hi, uuid.lo).
-fn find_entry(set: &GtidSet, uuid: &Uuid) -> Maybe<Int> {
-    let mut lo: Int = 0;
-    let mut hi: Int = set.entries.len() as Int;
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let cmp = compare_uuid(&set.entries[mid].uuid, uuid);
-        if cmp == 0 { return Maybe.Some(mid); }
-        if cmp < 0 { lo = mid + 1; } else { hi = mid; }
-    }
-    Maybe.None
-}
-
+/// The first source identifier greater than or equal to the key.
 fn insert_position(set: &GtidSet, uuid: &Uuid) -> Int {
-    let mut lo: Int = 0;
-    let mut hi: Int = set.entries.len() as Int;
+    let mut lo = 0;
+    let mut hi = set.entries.len();
     while lo < hi {
-        let mid = (lo + hi) / 2;
-        if compare_uuid(&set.entries[mid].uuid, uuid) < 0 { lo = mid + 1; }
-        else                                              { hi = mid; }
+        let mid = lo + (hi - lo) / 2;
+        if set.entries[mid].uuid.cmp(uuid) is Less { lo = mid + 1; }
+        else { hi = mid; }
     }
     lo
 }
 
-fn compare_uuid(a: &Uuid, b: &Uuid) -> Int {
-    if a.hi < b.hi { return -1; }
-    if a.hi > b.hi { return 1; }
-    if a.lo < b.lo { return -1; }
-    if a.lo > b.lo { return 1; }
-    0
+fn find_entry(set: &GtidSet, uuid: &Uuid) -> Maybe<Int> {
+    let pos = insert_position(set, uuid);
+    if pos < set.entries.len() && set.entries[pos].uuid.eq(uuid) { Maybe.Some(pos) }
+    else { Maybe.None }
 }
 
 // =============================================================================
