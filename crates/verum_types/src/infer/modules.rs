@@ -11670,7 +11670,7 @@ impl TypeChecker {
         let final_return_type = self.unifier.apply(&final_return_type);
 
         // Typed call targets contribute bounds; absent finite evidence stays unknown.
-        let body_bound = self.callable_declaration_bound(func);
+        let body_bound = self.callable_declaration_bound(func, &param_types, &final_return_type);
         let inferred_bound = Self::callable_bound_with_marker(body_bound.clone(), func.is_async);
         let inferred_properties = inferred_bound.finite_footprint().cloned();
 

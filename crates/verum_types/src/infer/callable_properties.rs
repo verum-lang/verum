@@ -505,12 +505,40 @@ impl TypeChecker {
     /// A callable executes more than its explicit body. Defaults and runtime
     /// contracts retain the same selected-call evidence; an unchecked call in
     /// those expressions remains unknown instead of becoming a pure wrapper.
-    pub(super) fn callable_declaration_bound(&mut self, function: &FunctionDecl) -> PropertyRequirement {
+    pub(super) fn callable_declaration_bound(&mut self, function: &FunctionDecl, inputs: &[Type], result: &Type) -> PropertyRequirement {
         let mut bound = match &function.body {
             Some(body) => self.callable_function_body_bound(body),
             None => intrinsic_declaration_bound(function).unwrap_or_else(||
                 PropertyRequirement::declared_function(function.is_pure, function.is_meta)),
         };
+        if function.body.is_some() && !bound.may_be_async() {
+            // A checked body also retires its parameters. Publishing a finite
+            // footprint here makes it authoritative for later local calls.
+            let stored = self.returned_record_inputs(function, Some(result));
+            let transferred = Self::source_forwarding_expression(function)
+                .and_then(|value| forwarded_parameter_index(function, value));
+            for (position, (parameter, input)) in function.params.iter().zip(inputs).enumerate() {
+                use verum_ast::FunctionParamKind::*;
+                let (ty, binding) = match &parameter.kind {
+                    Regular { pattern, .. } => (self.unifier.apply(input), match &pattern.kind {
+                        PatternKind::Ident { name, .. } => Some(&name.name),
+                        _ => None,
+                    }),
+                    SelfValue | SelfValueMut | SelfOwn | SelfOwnMut => {
+                        let Some(ty) = self.type_registry.lookup_var(parameter.span, &Text::from("self")) else {
+                            return PropertyRequirement::Unrestricted;
+                        };
+                        (self.unifier.apply(ty), None)
+                    }
+                    _ => continue,
+                };
+                if self.return_value_has_trivial_cleanup(&ty) || self.storage_cleanup(&ty, parameter.span, None)
+                    || (Some(position) == transferred && self.returned_input_type_matches(&ty, result)) { continue; }
+                if let Some(field) = binding.and_then(|name| stored.as_ref()?.get(name))
+                    && self.returned_copy_keeps_callables(&ty, field, parameter.span) { continue; }
+                return PropertyRequirement::Unrestricted;
+            }
+        }
         for parameter in &function.params {
             if let verum_ast::FunctionParamKind::Regular { default_value: Some(value), .. } = &parameter.kind {
                 bound = bound.join(&self.callable_body_bound(value));
@@ -849,6 +877,19 @@ impl TypeChecker {
         if let Some(bound) = intrinsic_declaration_bound(function) {
             return (!bound.may_be_async()).then(List::new);
         }
+        // A lexical call graph has no instantiated field types or destructor
+        // targets. Leave an owned argument to the selected body checker.
+        if function.body.is_some() && function.params.iter().any(|parameter| {
+            use verum_ast::{FunctionParamKind as Param, TypeKind};
+            match &parameter.kind {
+                Param::Regular { ty, .. } => !matches!(ty.kind, TypeKind::Unit | TypeKind::Never
+                    | TypeKind::Bool | TypeKind::Int | TypeKind::Float | TypeKind::Char | TypeKind::Text
+                    | TypeKind::Reference { .. } | TypeKind::CheckedReference { .. } | TypeKind::UnsafeReference { .. }
+                    | TypeKind::Pointer { .. } | TypeKind::VolatilePointer { .. }),
+                Param::SelfValue | Param::SelfValueMut | Param::SelfOwn | Param::SelfOwnMut => true,
+                _ => false,
+            }
+        }) { return None; }
         // Before inference the values retired at locals and discarded
         // expressions have no checked types. They belong to the selected-body
         // pass, even when the syntax contains no explicit call.

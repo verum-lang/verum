@@ -200,6 +200,17 @@ impl TypeChecker {
             };
             let checked = if matches!(retirement, Retirement::Iterator(_)) {
                 pending.as_deref_mut().is_some_and(|pending| self.iteration_cleanup(&ty, site, pending))
+            } else if matches!(retirement, Retirement::Value(..)) && matches!(ty, Type::Function { .. })
+                && self.write_value_has_no_selected_drop(&ty, site)
+                && let Some(Some(captures)) = self.source_type_registration.callable_inputs.get(&site).cloned()
+            {
+                // Dropping a closure releases its actual captures. The code it
+                // would execute on invocation is independent of that cleanup.
+                captures.iter().all(|capture| {
+                    let capture = instance.map_or_else(|| capture.clone(), |matcher| matcher.apply(capture));
+                    self.return_value_has_trivial_cleanup(&capture)
+                        || self.storage_cleanup(&capture, site, pending.as_deref_mut())
+                })
             } else if let Retirement::Match(_, _, _, cases) = &retirement
                 && cases.iter().any(|case| case.field.is_some())
                 && let Some(pending) = pending.as_deref_mut()

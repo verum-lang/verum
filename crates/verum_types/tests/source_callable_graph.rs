@@ -80,7 +80,15 @@ fn a_declared_callback_bounds_calls_through_its_parameter() {
         "fn invoke<F:fn(Int)->Int>(callback:F)->Int {callback(4)}",
         "fn invoke<F>(callback:F)->Int where F:fn(Int)->Int {callback(4)}",
     ] {
-        assert!(!bound(&checker(source), "invoke").may_be_async(), "{source}");
+        // Invocation is bounded, but an unknown owned callback can run a
+        // captured destructor when this function releases its last handle.
+        assert!(bound(&checker(source), "invoke").may_be_async(), "{source}");
+        let provider = format!("public {source}");
+        let client = "mount provider.invoke; fn scalar(n:Int)->Int { n }
+            fn check() { let selected:fn()->Int = || invoke(scalar); }";
+        assert_callback_check(registry(&[
+            ("provider", &provider), ("client", client),
+        ]), true, source);
     }
     for source in [
         "fn invoke(callback:async fn(Int)->Int)->Int {callback(4)}",
@@ -100,8 +108,8 @@ fn a_declared_callback_bounds_calls_through_its_parameter() {
 
 #[test]
 fn lexical_variant_construction_keeps_the_selected_payload_call() {
-    let source = "type Answer is Good(Int) | Bad(Int);
-        fn mapped<F:fn(Int)->Int>(value:Answer, f:F)->Answer {
+    let source = "public type Answer is Good(Int) | Bad(Int);
+        public fn mapped<F:fn(Int)->Int>(value:Answer, f:F)->Answer {
             match value { Good(n) => Good(f(n)), Bad(e) => Bad(e) }
         }
         fn pending(value:Answer, f:async fn(Int)->Int)->Answer {
@@ -109,9 +117,14 @@ fn lexical_variant_construction_keeps_the_selected_payload_call() {
         }
         fn shadow(Good:async fn(Int)->Answer)->Answer { Good(3) }";
     let prepared = checker(source);
-    assert!(!bound(&prepared, "mapped").may_be_async());
+    assert!(bound(&prepared, "mapped").may_be_async());
     assert!(bound(&prepared, "pending").may_be_async());
     assert!(bound(&prepared, "shadow").may_be_async());
+    let client = "mount provider.{mapped,Answer}; fn scalar(n:Int)->Int { n }
+        fn check() { let selected:fn()->Answer = || mapped(Answer.Good(4), scalar); }";
+    assert_callback_check(registry(&[
+        ("provider", source), ("client", client),
+    ]), true, source);
 }
 
 #[test]
@@ -739,6 +752,49 @@ fn a_matched_temporary_retires_only_the_payload_that_stays_in_the_callback() {
                 fn request() {{ let selected:fn({arg})->{result}={name}; }}");
             assert_callback_check(registry(&[("core.base.protocols", protocol), ("provider", &provider),
                 ("client", &client)]), valid, &format!("{name} / {drop_body}"));
+        }
+    }
+}
+
+#[test]
+fn returning_a_copy_of_a_callback_table_keeps_its_captures_alive() {
+    let provider = r#"mount core.base.protocols.Drop;
+        public type Table is { call:fn(Int)->Int };
+        public type Receiver is { tag:Int, table:Table };
+        public type Custom is { table:Table };
+        implement Drop for Custom { fn drop(&mut self) { @intrinsic("syscall0", 17); } }
+        public type Owned is { custom:Custom };
+        public fn store(tag:Int, input:Table)->Receiver { Receiver{tag,table:input} }
+        public fn discard(input:Table)->Int { let gone=store(1,input); 7 }
+        public fn discard_original(input:Custom)->Owned { Owned{custom:input} }
+        public fn unused(input:Custom)->Int { 7 }
+        public fn generic<T>(input:T)->Int { 7 }
+        public fn identity<T>(input:T)->T { input }
+        fn scalar(n:Int)->Int { n }
+        public fn indirect()->Int { unused(Custom{table:Table{call:scalar}}) }
+        public fn other(tag:Int, input:Table, replacement:Table)->Receiver { Receiver{tag,table:replacement} }"#;
+    for (name, args, result, valid) in [
+        ("store", "Int,Table", "Receiver", true),
+        ("discard", "Table", "Int", false),
+        ("discard_original", "Custom", "Owned", false),
+        ("unused", "Custom", "Int", false),
+        ("generic", "Custom", "Int", false),
+        ("generic", "Int", "Int", true),
+        ("identity", "Custom", "Custom", true),
+        ("indirect", "", "Int", false),
+        ("other", "Int,Table,Table", "Receiver", false),
+    ] {
+        let request = format!("fn request() {{ let selected:fn({args})->{result}={name}; }}");
+        let client = format!("mount provider.{{Table,Receiver,Custom,Owned,{name}}}; {request}");
+        let protocols = "public type Drop is protocol { fn drop(&mut self); };";
+        assert_callback_check(registry(&[
+            ("core.base.protocols", protocols),
+            ("provider", provider), ("client", &client),
+        ]), valid, &format!("imported {name}"));
+        for local in [format!("{provider} {request}"), format!("{request} {provider}")] {
+            assert_callback_check(registry(&[
+                ("core.base.protocols", protocols), ("client", &local),
+            ]), valid, &format!("local {name}"));
         }
     }
 }

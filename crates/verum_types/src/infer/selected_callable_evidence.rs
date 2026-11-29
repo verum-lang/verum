@@ -460,6 +460,70 @@ impl TypeChecker {
             && members.len() == 1 && members.get(&field.name.name).is_some_and(|ty| self.type_contains_affine(ty))
     }
 
+    /// Parameters stored directly in the fresh result of a record constructor.
+    pub(super) fn returned_record_inputs(&self, function: &FunctionDecl, result: Option<&Type>) -> Option<Map<Text, Type>> {
+        let value = Self::source_forwarding_expression(function)?;
+        let ExprKind::Record { fields, base: None, .. } = &value.kind else { return None; };
+        if fields.len().saturating_add(function.params.len()) > MAX_SOURCE_CALL_STEPS { return None; }
+        let Type::Record(mut members) = self.expand_generic_to_record(result?)? else { return None; };
+        let parameters: Set<_> = function.params.iter().filter_map(|param| match &param.kind {
+            verum_ast::FunctionParamKind::Regular { pattern, .. }
+                if let PatternKind::Ident { name, by_ref: false, subpattern: None, .. } = &pattern.kind => Some(&name.name),
+            _ => None,
+        }).collect();
+        let mut stored = Map::new();
+        for field in fields {
+            if !field.attributes.is_empty() { return None; }
+            let source = match &field.value {
+                None => &field.name.name,
+                Some(Expr { kind: ExprKind::Path(path), .. }) => &path.as_ident()?.name,
+                _ => return None,
+            };
+            if !parameters.contains(&source)
+                || stored.insert(source.clone(), members.swap_remove(&field.name.name)?).is_some()
+            { return None; }
+        }
+        members.is_empty().then_some(stored)
+    }
+
+    pub(super) fn returned_input_type_matches(&self, input: &Type, result: &Type) -> bool {
+        // Separate source references to the same nominal declaration carry
+        // different spans. Type arguments must still be identical.
+        input == result || self.conversion_nominal_head(input).zip(self.conversion_nominal_head(result))
+            .is_some_and(|(left, right)| left == right)
+    }
+
+    /// Releasing the local copy cannot release a callable's last handle while
+    /// its returned field still owns another. A record with a custom Drop can
+    /// run that destructor independently before either copy releases its fields.
+    pub(super) fn returned_copy_keeps_callables(&mut self, ty: &Type, target: &Type, site: Span) -> bool {
+        if !self.returned_input_type_matches(ty, target) { return false; }
+        let mut pending = List::from_single(ty.clone());
+        let mut remaining = MAX_SOURCE_CALL_STEPS;
+        while let Some(component) = pending.pop() {
+            let Some(next) = remaining.checked_sub(1) else { return false; };
+            remaining = next;
+            if self.return_value_has_trivial_cleanup(&component) { continue; }
+            if !self.write_value_has_no_selected_drop(&component, site) { return false; }
+            match component {
+                Type::Function { .. } => (),
+                Type::Tuple(parts) => pending.extend(parts),
+                Type::Named { .. } | Type::Generic { .. } => {
+                    let Some((name, _)) = self.conversion_nominal_head(&component) else { return false; };
+                    if self.declared_runtime_storage_carrier(&name).is_some()
+                        || !self.source_type_registration.completed_declaration(&name).is_some_and(|decl|
+                            decl.resource_modifier.is_none() && matches!(decl.body, verum_ast::decl::TypeDeclBody::Record(_)))
+                    { return false; }
+                    let Some(Type::Record(parts)) = self.expand_generic_to_record(&component) else { return false; };
+                    pending.extend(parts.into_values());
+                }
+                _ => return false,
+            }
+            if pending.len() > remaining { return false; }
+        }
+        true
+    }
+
     fn collect_callable_evidence(
         &mut self,
         function: &FunctionDecl,
@@ -473,6 +537,9 @@ impl TypeChecker {
         };
         if !retire_result && self.returns_entire_affine_field(function, instance) { return true; }
         let result = instance.result.as_ref();
+        let stored = self.returned_record_inputs(function, result);
+        let transferred = Self::source_forwarding_expression(function)
+            .and_then(|value| forwarded_parameter_index(function, value));
         let receiver = instance.receiver.as_ref();
         let mut matcher = crate::unify::Unifier::new();
         // A generic producer can retire a different value at each call. Only its
@@ -490,7 +557,7 @@ impl TypeChecker {
         let mut actuals = instance.parameters.iter().enumerate();
         let self_name = Text::from("self");
         let mut retired = List::new();
-        for parameter in &function.params {
+        for (position, parameter) in function.params.iter().enumerate() {
             use verum_ast::FunctionParamKind::*;
             let (name, actual, index) = match &parameter.kind {
                 Regular { pattern, .. } => {
@@ -528,7 +595,15 @@ impl TypeChecker {
                 return false;
             }
             let formal = matcher.apply(&formal);
-            if matches!(formal, Type::Function { .. })
+            if Some(position) == transferred && result.is_some_and(|ty| self.returned_input_type_matches(&formal, ty)) {
+                continue;
+            }
+            if index.is_some() && !self.return_value_has_trivial_cleanup(&formal)
+                && let Some(target) = stored.as_ref().and_then(|fields| fields.get(name))
+                && self.returned_copy_keeps_callables(&formal, target, parameter.span)
+            {
+                continue;
+            } else if matches!(formal, Type::Function { .. })
                 && self.write_value_has_no_selected_drop(&formal, parameter.span)
                 && let Some(index) = index
                 && let Some((_, captures)) = instance.environments.iter().find(|(position, _)| *position == index)
