@@ -49,3 +49,64 @@ fn extraction_with_observer() -> Int {
     }
     if allocation_is_live() { -4 } else { 1 }
 }
+
+type affine CowValue is { number: Int };
+static mut COW_COPIES: Int = 0;
+static mut COW_DROPS: Int = 0;
+
+implement Clone for CowValue {
+    fn clone(&self) -> CowValue {
+        COW_COPIES += 1;
+        CowValue { number: self.number }
+    }
+}
+
+implement Drop for CowValue {
+    fn drop(&mut self) { COW_DROPS += 1; }
+}
+
+fn mutate_sole_owner() -> Int {
+    let copies = COW_COPIES;
+    let drops = COW_DROPS;
+    {
+        let mut owner = Shared.new(CowValue { number: 17 });
+        remember(&owner);
+        { let changed = owner.make_unique(); changed.number = 41; }
+        if owner.get().number != 41 || !allocation_is_live() { return -1; }
+    }
+    if COW_COPIES == copies && COW_DROPS == drops + 1 && !allocation_is_live() { 1 } else { -2 }
+}
+
+fn detach_strong_peer() -> Int {
+    let copies = COW_COPIES;
+    let drops = COW_DROPS;
+    {
+        let mut owner = Shared.new(CowValue { number: 17 });
+        let peer = owner.clone();
+        let observer = peer.downgrade();
+        if owner.get_mut().is_some() { return -1; }
+        remember(&peer);
+        { let changed = owner.make_unique(); changed.number = 41; }
+        if owner.ptr_eq(&peer) || !allocation_is_live() { return -2; }
+        if owner.get().number != 41 || peer.get().number != 17 { return -3; }
+        if owner.strong_count() != 1 || observer.strong_count() != 1 || observer.weak_count() != 1 { return -4; }
+        if COW_COPIES != copies + 1 || COW_DROPS != drops { return -5; }
+    }
+    if COW_DROPS == drops + 2 && !allocation_is_live() { 1 } else { -6 }
+}
+
+fn detach_weak_observer() -> Int {
+    let copies = COW_COPIES;
+    let drops = COW_DROPS;
+    {
+        let mut owner = Shared.new(CowValue { number: 17 });
+        let observer = owner.downgrade();
+        remember(&owner);
+        if owner.get_mut().is_some() { return -1; }
+        { let changed = owner.make_unique(); changed.number = 41; }
+        if owner.get().number != 41 || owner.weak_count() != 0 { return -2; }
+        if observer.strong_count() != 0 || observer.upgrade().is_some() { return -3; }
+        if !allocation_is_live() || COW_COPIES != copies + 1 || COW_DROPS != drops + 1 { return -4; }
+    }
+    if COW_DROPS == drops + 2 && !allocation_is_live() { 1 } else { -5 }
+}

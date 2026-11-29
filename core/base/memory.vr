@@ -628,13 +628,18 @@ type SharedInner<T> is {
 // The low bit holds the allocation for all strong owners, including while the
 // last owner is destroying or extracting T. Each external Weak holds two units.
 // Only the thread removing the last units may release the backing allocation.
+// An owner attempting to retain always contributes at least one unit. Zero
+// temporarily blocks downgrades during the exclusive-access check.
+const WEAK_COUNT_LOCKED: UInt32 = 0;
+
 fn retain_weak_owner<T>(address: &unsafe mut SharedInner<T>, generation: UInt32, epoch: UInt16) -> Weak<T> {
     unsafe {
         loop {
             let count = atomic_load_u32(&(*address).weak_count as *const UInt32, ORDERING_RELAXED);
+            if count == WEAK_COUNT_LOCKED { continue; }
             if count >= 0xffff_fffe { panic("too many weak references"); }
             let claim = atomic_cas_u32(&(*address).weak_count as *mut UInt32,
-                count, count + 2, ORDERING_RELAXED, ORDERING_RELAXED);
+                count, count + 2, ORDERING_ACQUIRE, ORDERING_RELAXED);
             if claim.1 { break; }
         }
     }
@@ -736,31 +741,44 @@ implement<T> Shared<T> {
         self.strong_count() == 1
     }
 
+    fn has_exclusive_access(&self) -> Bool {
+        let address = self.ptr;
+        // SAFETY: this strong owner keeps both aligned atomic counters live.
+        unsafe {
+            // A concurrent downgrade must finish before the weak check or wait
+            // until after the strong check. Existing weak owners prevent the claim.
+            let claim = atomic_cas_u32(&(*address).weak_count as *mut UInt32,
+                1, WEAK_COUNT_LOCKED, ORDERING_ACQUIRE, ORDERING_RELAXED);
+            if !claim.1 { return false; }
+            let strong = atomic_load_u32(&(*address).strong_count as *const UInt32, ORDERING_ACQUIRE);
+            atomic_store_u32(&(*address).weak_count as *mut UInt32, 1, ORDERING_RELEASE);
+            strong == 1
+        }
+    }
+
     /// Try to get mutable reference (only if unique and no weak refs).
     public fn get_mut(&mut self) -> Maybe<&mut T> {
-        if self.is_unique() && self.weak_count() == 0 {
+        if self.has_exclusive_access() {
             Maybe.Some(unsafe { &mut (*self.ptr).value })
         } else {
             Maybe.None
         }
     }
 
-    /// Make the value unique by cloning if shared.
+    /// Make the value unique by cloning if another strong or weak owner exists.
     public fn make_unique(&mut self) -> &mut T
     where T: Clone {
-        if !self.is_unique() {
-            // Clone the value
-            let new_value = unsafe { (*self.ptr).value.clone() };
-
-            // Decrement old count (atomic)
-            unsafe {
-                atomic_fetch_sub_u32(&(*self.ptr).strong_count as *mut UInt32, 1, ORDERING_RELEASE);
-            }
-
-            // Create new allocation
-            *self = Shared.new(new_value);
+        if self.has_exclusive_access() {
+            return unsafe { &mut (*self.ptr).value };
         }
-        unsafe { &mut (*self.ptr).value }
+        {
+            let value = unsafe { (*self.ptr).value.clone() };
+            let previous: Shared<T> = replace(self, Shared.new(value));
+        }
+        match self.get_mut() {
+            Maybe.Some(value) => value,
+            Maybe.None => panic("new Shared allocation is not unique"),
+        }
     }
 
     /// Move the value out when this is the last strong owner.

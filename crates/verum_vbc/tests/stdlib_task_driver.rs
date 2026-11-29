@@ -201,21 +201,31 @@ fn local_futures_follow_their_wakers_and_can_submit_during_poll() {
 #[path = "fixtures/joined_task.rs"]
 mod joined_task;
 
-#[test]
-fn last_weak_releases_the_allocation_after_its_value_retires() {
+fn check_shared_ownership(probes: &[&str]) {
     let module = joined_task::module_with_probe_in("base/memory.vr", include_str!("fixtures/shared_retirement.vr"));
     let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
     let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
-    for module in [module, wire] {
-        let entries = ["reentrant_weak_release", "extraction_with_observer"].map(|name| {
+    for (layer, module) in [("source", module), ("wire", wire)] {
+        let entries: verum_common::List<_> = probes.iter().map(|name| {
             (name, module.find_function_by_name(&format!("core.base.memory.{name}")).unwrap())
-        });
+        }).collect();
         let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
         vm.run_global_ctors().unwrap();
         for (name, entry) in entries {
-            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(1), "{name}");
+            let result = vm.execute_function(entry).unwrap_or_else(|err| panic!("{layer} {name}: {err}"));
+            assert_eq!(result.try_as_i64(), Some(1), "{layer} {name}");
         }
     }
+}
+
+#[test]
+fn last_weak_releases_the_allocation_after_its_value_retires() {
+    check_shared_ownership(&["reentrant_weak_release", "extraction_with_observer"]);
+}
+
+#[test]
+fn copy_on_write_isolates_strong_and_weak_owners() {
+    check_shared_ownership(&["mutate_sole_owner", "detach_strong_peer", "detach_weak_observer"]);
 }
 
 #[test]
