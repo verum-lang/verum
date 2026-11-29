@@ -1402,3 +1402,51 @@ fn returning_an_exclusive_field_consumes_that_part_of_its_owner() {
         }}").into())]);
     assert!(found.is_empty(), "{found:?}");
 }
+
+#[test]
+fn qualified_module_functions_have_the_same_capture_and_write_footprint_as_mounts() {
+    let provider = r#"public type Cell is { public item: &Int };
+        public type Report is Good | Bad(Int);
+        implement Report {
+            public fn convert<F: fn(Int) -> Text>(self, f: F) -> Text {
+                match self { Report.Good => "", Report.Bad(e) => f(e), }
+            }
+        }
+        public fn read(n: &Int) -> Report { if *n > 0 { Report.Good } else { Report.Bad(7) } }
+        public fn write(c: &mut Cell, n: &Int) { c.item = n; }"#;
+    for call in ["selected", "service.read", "app.external.read"] {
+        let source = format!(r#"mount app.external.{{self as service, read as selected}};
+            fn retain(input: &Int, other: &Int) -> Text {{
+                {call}(input).convert(|e| f"{{other}} {{e}}")
+            }}"#);
+        let found = registered_errors([
+            ("app.external", provider.into()),
+            ("consumer", source.into()),
+        ]);
+        assert!(found.is_empty(), "{call}: {found:?}");
+    }
+    for call in ["selected", "service.write", "app.external.write"] {
+        let source = format!("mount app.external.{{self as service, Cell, write as selected}};
+            fn escape(mut c: Cell) -> Cell {{ let local = 9; {call}(&mut c, &local); c }}");
+        let found = registered_errors([
+            ("app.external", provider.into()),
+            ("consumer", source.into()),
+        ]);
+        assert!(
+            found.iter().any(|e| e.contains("local") && e.contains("does not live long enough")),
+            "{call}: {found:?}"
+        );
+    }
+    let shadowed = registered_errors([
+        ("app.external", provider.into()),
+        ("consumer", r#"mount app.external.{Report, read};
+            fn warm(n: &Int) -> Report { app.external.read(n) }
+            fn unknown(read: fn(&Int) -> Report, input: &Int, other: &Int) -> Text {
+                read(input).convert(|e| f"{other} {e}")
+            }"#.into()),
+    ]);
+    assert!(
+        shadowed.iter().any(|e| e.contains("other") && e.contains("possible write")),
+        "{shadowed:?}"
+    );
+}

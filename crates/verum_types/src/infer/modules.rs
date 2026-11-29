@@ -23082,9 +23082,10 @@ impl TypeChecker {
                 }
                 return Err(TypeError::UnboundVariable { name: written_path.clone(), span });
             };
-            // Publish only this qualified callable, never the namespace's bare
-            // items. Ordinary call inference then retains its generic bounds.
-            self.ctx.env.insert(qualified, scheme);
+            // This declaration belongs to the selected module even when
+            // its first lookup occurs inside a function. Publish that exact
+            // qualified name at module scope, preserving its capture provenance.
+            self.ctx.env.insert_root(qualified, scheme);
         } else if self.inline_namespace_prefix(&path).is_some() {
             let scheme = self.resolve_inline_module_scheme(&path, span)?;
             self.ctx.env.insert(qualified, scheme);
@@ -23926,7 +23927,7 @@ impl TypeChecker {
                 }
             }
             if let Some(scheme) = scheme {
-                self.ctx.env.insert(cand.as_str(), scheme);
+                self.ctx.env.insert_root(cand.as_str(), scheme);
                 let path = verum_ast::Path::new(cand.split('.')
                     .map(|name| verum_ast::PathSegment::Name(Ident::new(name, span))).collect(), span);
                 return self.infer_namespace_callable(path, type_args, args, span).map(Some);
