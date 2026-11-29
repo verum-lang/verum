@@ -1166,8 +1166,7 @@ public type Validated<E, A> is
 
 fn map_owned<T, U, F: fn(T) -> U>(items: List<T>, f: F) -> List<U> {
     let mut mapped: List<U> = List.with_capacity(items.len());
-    let mut cursor = items.into_iter();
-    while let Maybe.Some(item) = cursor.next() {
+    for item in items {
         mapped.push(f(item));
     }
     mapped
@@ -1283,7 +1282,9 @@ implement<E, A> Validated<E, A> {
         for item in items {
             match item {
                 Valid(a) => values.push(a),
-                Invalid(errors) => all_errors.extend(errors.into_iter()),
+                Invalid(errors) => {
+                    for error in errors { all_errors.push(error); }
+                },
             }
         }
 
@@ -1363,7 +1364,9 @@ public module Validated {
         for item in items {
             match item {
                 Valid(a) => values.push(a),
-                Invalid(errors) => all_errors.extend(errors.into_iter()),
+                Invalid(errors) => {
+                    for error in errors { all_errors.push(error); }
+                },
             }
         }
 

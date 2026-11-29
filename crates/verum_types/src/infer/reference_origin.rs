@@ -953,9 +953,18 @@ impl TypeChecker {
             }
             self.collect_evaluated_operand_origins(receiver, &mut found);
         }
-        // A data constructor can only store its explicit fields. Read their
-        // evaluation-time evidence before the enclosing call retires its operands.
-        let complete = self.type_registry.constructed_value(span).is_some()
+        // A caller-supplied value of a rigid callable type can re-expose
+        // loans in its environment and in its inputs. These were observed
+        // when each operand was evaluated, before any later argument wrote.
+        let quantified_callable = callable.is_some_and(|operation| {
+            let Some(Type::Var(variable)) = self.observed_operand_type(operation) else { return false; };
+            let Some(Type::Function { contexts, params, .. }) = self.unifier.rigid_fn_bound_ref(variable)
+                else { return false; };
+            contexts.as_ref().is_none_or(|contexts| contexts.is_empty())
+                && params.iter().all(|param| param.reference_parts().is_none())
+                && self.observed_known_owned_payload(operation)
+        });
+        let complete = (self.type_registry.constructed_value(span).is_some() || quantified_callable)
             && args.iter().all(|argument| self.operand_has_complete_payload(argument));
         self.record_owned_value_origins(span, Some(found), complete);
         Ok(())

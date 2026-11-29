@@ -1280,3 +1280,32 @@ fn nested_constructors_keep_the_loan_inside_each_transferred_input() {
         let local=7; let ticket=Ticket{parent,local:&local}; let receipt=discard(5,ticket); }");
     assert!(discarded.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{discarded:?}");
 }
+
+#[test]
+fn a_quantified_mapper_retains_argument_and_capture_loans_in_its_output() {
+    let list = list_with_push();
+    let declarations = "mount core.collections.list.List;
+        type Entry is {public ptr:&Int};
+        fn convert<T,U,F:fn(T)->U>(value:T,f:F)->List<U> {
+            let mut out:List<U> = []; out.push(f(value)); out
+        }";
+    for (client, expected) in [
+        ("fn collect(input:&Int)->List<Entry> {convert(input, |ptr| Entry{ptr})}", None),
+        ("fn collect(input:&Int)->List<Entry> {convert(3, |n| Entry{ptr: input})}", None),
+        ("fn leak()->List<Entry> {let local=23;convert(&local, |ptr| Entry{ptr})}", Some("local")),
+        ("fn leak()->List<Entry> {let local=23;let ptr=&local;convert(3, |n| Entry{ptr})}", Some("local")),
+        ("fn leak()->List<Entry> {let local=23;let ptr=&local;convert(3, |n| Entry{ptr:(ptr)})}", Some("local")),
+        ("fn leak()->List<Entry> {let local=23;let ptr=&local;convert(3, |n| (|| Entry{ptr})())}", Some("local")),
+        ("fn leak()->List<Entry> {let local=23;let ptr=&local;let mapper=|n:Int| Entry{ptr:ptr};convert(3,mapper)}", Some("local")),
+        ("fn changed<T,U,F:fn(T)->U>(input:&mut Entry, t:T, f:F)->&Int {let value=f(t);input.ptr}", Some("cannot establish the lifetime")),
+    ] {
+        let found = registered_errors([
+            ("core.collections.list", list.clone()),
+            ("consumer", format!("{declarations} {client}").into()),
+        ]);
+        match expected {
+            None => assert!(found.is_empty(), "{client}: {found:?}"),
+            Some(message) => assert!(found.iter().any(|error| error.contains(message)), "{client}: {found:?}"),
+        }
+    }
+}

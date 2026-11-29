@@ -8742,7 +8742,7 @@ impl TypeChecker {
             }
 
             // Field access - track as separate capture with field path
-            ExprKind::Field { .. } => {
+            ExprKind::Field { expr: base, .. } => {
                 let (base_var, field_path) = self.extract_capture_target(expr);
                 if let Some(var_name) = base_var {
                     // Skip if base variable is local
@@ -8776,6 +8776,8 @@ impl TypeChecker {
                             }
                         })
                         .or_insert((mode, expr.span));
+                } else {
+                    self.find_captures_in_expr_with_fields(base, local_bindings, var_uses, is_move);
                 }
             }
 
@@ -8948,10 +8950,12 @@ impl TypeChecker {
                 self.find_captures_in_block_with_fields(block, local_bindings, var_uses, is_move);
             }
 
-            // Nested closure - don't recurse into it (it has its own capture set)
-            ExprKind::Closure { .. } => {
-                // Nested closures have their own captures; they capture from this closure's scope
-                // For now, we just skip analyzing nested closures
+            // Constructing a nested closure reads its free variables from this
+            // environment. Its own parameters shadow the enclosing bindings.
+            ExprKind::Closure { params, body, .. } => {
+                let mut nested = local_bindings.clone();
+                for param in params { self.collect_capture_pattern_bindings(&param.pattern, &mut nested); }
+                self.find_captures_in_expr_with_fields(body, &nested, var_uses, is_move);
             }
 
             // For loop
@@ -9038,14 +9042,17 @@ impl TypeChecker {
             // Record literal
             ExprKind::Record { fields, base, .. } => {
                 for field in fields {
-                    if let verum_common::Maybe::Some(ref value) = field.value {
-                        self.find_captures_in_expr_with_fields(
-                            value,
-                            local_bindings,
-                            var_uses,
-                            is_move,
-                        );
-                    }
+                    // A shorthand initializer reads the binding of the same
+                    // name just as an explicit field expression does.
+                    let shorthand;
+                    let value = match &field.value {
+                        Some(value) => value,
+                        None => {
+                            shorthand = Expr::ident(field.name.clone());
+                            &shorthand
+                        }
+                    };
+                    self.find_captures_in_expr_with_fields(value, local_bindings, var_uses, is_move);
                 }
                 if let verum_common::Maybe::Some(base_expr) = base {
                     self.find_captures_in_expr_with_fields(
@@ -9077,14 +9084,28 @@ impl TypeChecker {
                 self.find_captures_in_expr_with_fields(inner, local_bindings, var_uses, is_move);
             }
 
-            // Other expressions that don't introduce captures or are handled elsewhere
-            ExprKind::Literal(_)
-            | ExprKind::Paren(_)
-            | ExprKind::Break { .. }
-            | ExprKind::Continue { .. } => {}
-
-            // For any other expression kinds, recursively check sub-expressions
-            _ => {}
+            _ => {
+                // Delegate operand enumeration to the AST, including new
+                // expression forms. Each nested expression still applies the
+                // binding and permission rules above.
+                struct Operands<'a> {
+                    checker: &'a TypeChecker,
+                    locals: &'a std::collections::HashSet<Text>,
+                    used: &'a mut std::collections::HashMap<(Text, Option<Text>), (CaptureMode, Span)>,
+                    is_move: bool,
+                }
+                impl verum_ast::visitor::Visitor for Operands<'_> {
+                    fn visit_expr(&mut self, expr: &Expr) {
+                        self.checker.find_captures_in_expr_with_fields(expr, self.locals, self.used, self.is_move);
+                    }
+                    fn visit_block(&mut self, block: &Block) {
+                        self.checker.find_captures_in_block_with_fields(block, self.locals, self.used, self.is_move);
+                    }
+                }
+                verum_ast::visitor::walk_expr(&mut Operands {
+                    checker: self, locals: local_bindings, used: var_uses, is_move,
+                }, expr);
+            }
         }
     }
 
