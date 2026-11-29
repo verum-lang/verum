@@ -27874,6 +27874,13 @@ impl VbcCodegen {
                 op: UnOp::RefMut,
                 expr: inner,
             } => inner.as_ref(),
+            // A pointer-valued field already contains an address. A cast of
+            // that value must load the field; borrowing the field explicitly
+            // above is the operation that addresses the pointer slot itself.
+            ExprKind::Field { .. } if matches!(self.projection_operand_declaration(expr),
+                Some(crate::types::TypeRef::Reference { tier: CbgrTier::Tier2, .. })) => {
+                return Ok(None);
+            }
             ExprKind::Field { .. } => expr,
             _ => return Ok(None),
         };
