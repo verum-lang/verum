@@ -109,7 +109,8 @@ public fn run_dce(prog: &mut SsaProgram) -> DceReport {
     let mut defs: List<Maybe<List<SsaValue>>> = List.new();
     let mut live = LiveValues { marked: List.new(), pending: List.new() };
     while defs.len() < prog.value_count() {
-        defs.push(Maybe.None);
+        let missing: Maybe<List<SsaValue>> = Maybe.None;
+        defs.push(missing);
         live.marked.push(false);
     }
     let mut b = 0;

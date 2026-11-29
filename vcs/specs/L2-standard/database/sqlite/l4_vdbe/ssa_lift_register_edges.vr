@@ -15,10 +15,12 @@ mount core.database.sqlite.native.l4_vdbe.program.{VdbeProgram, program_new};
 mount core.database.sqlite.native.l4_vdbe.register.Register;
 mount core.database.sqlite.native.l4_vdbe.interpreter.{VdbeState, StepResult, vdbe_state_new, run_until_row};
 mount core.database.sqlite.native.l4_vdbe.ssa.from_register_vm.lift_vdbe_to_ssa;
+mount core.database.sqlite.native.l4_vdbe.ssa.optimizer.optimize_ssa;
 mount core.database.sqlite.native.l4_vdbe.ssa.to_register_vm.lower_ssa_to_vdbe;
 
-fn round_trip(input: &VdbeProgram) -> VdbeProgram {
-    let ssa = lift_vdbe_to_ssa(input).unwrap();
+fn round_trip(input: &VdbeProgram, optimize: Bool) -> VdbeProgram {
+    let mut ssa = lift_vdbe_to_ssa(input).unwrap();
+    if optimize { let _ = optimize_ssa(&mut ssa); }
     let out = lower_ssa_to_vdbe(&ssa);
     assert(*out.sql_text() == *input.sql_text());
     assert_eq(out.result_column_count(), input.result_column_count());
@@ -47,8 +49,8 @@ fn rows(program: &VdbeProgram, expected: &List<Maybe<Int64>>) {
 
 fn compare(program: &VdbeProgram, expected: List<Maybe<Int64>>) {
     rows(program, &expected);
-    let out = round_trip(program);
-    rows(&out, &expected);
+    rows(&round_trip(program, false), &expected);
+    rows(&round_trip(program, true), &expected);
 }
 
 fn diamond(flag: Int, initialize: Bool) {
@@ -129,18 +131,20 @@ fn entry_backedge() {
     compare(&p, expected);
 }
 
+fn check_caller_input(p: &VdbeProgram) {
+    let mut state = vdbe_state_new(p);
+    state.set_reg(1, Register.RInt(-51_i64));
+    assert_eq(row(&mut state, p), Maybe.Some(-51_i64));
+}
+
 fn caller_supplied_input() {
     let mut p = program_new("entry registers", 2);
     let _ = p.emit(Opcode.Integer(1, 0));
     let _ = p.emit(Opcode.ResultRow(1, 1));
     let _ = p.emit(Opcode.Halt(0, 0));
-    let out = round_trip(&p);
-    let mut original = vdbe_state_new(&p);
-    let mut lowered = vdbe_state_new(&out);
-    original.set_reg(1, Register.RInt(-51_i64));
-    lowered.set_reg(1, Register.RInt(-51_i64));
-    assert_eq(row(&mut original, &p), Maybe.Some(-51_i64));
-    assert_eq(row(&mut lowered, &out), Maybe.Some(-51_i64));
+    check_caller_input(&p);
+    check_caller_input(&round_trip(&p, false));
+    check_caller_input(&round_trip(&p, true));
 }
 
 fn unknown_definition() {
