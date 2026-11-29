@@ -17,9 +17,6 @@
 //   * `MsTls(TlsStream)`   — TLS established after the
 //     CLIENT_SSL handshake mid-flight.
 //
-// Async TLS read/write is bridged through `core.async.executor.block_on`
-// to keep MysqlConnection's synchronous wire surface — same pattern as
-// PgStream.
 // =============================================================================
 
 @arch_module(
@@ -32,12 +29,10 @@
 module core.database.mysql.mysql_stream;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
-mount collections.List;
 mount core.net.tcp.TcpStream;
 mount core.net.tls.{TlsStream, TlsConfig, LegacyTlsError};
 mount core.net.addr.SocketAddr;
 mount core.io.IoError;
-mount core.async.executor.block_on;
 
 // =============================================================================
 // MysqlStream
@@ -48,25 +43,12 @@ public type MysqlStream is
     | MsTls(TlsStream);
 
 implement MysqlStream {
-    /// Borrow the inner TCP stream — for socket-level operations
-    /// (local_addr, set_*_timeout) that don't care about
-    /// encryption.
-    public fn tcp(&self) -> &TcpStream {
-        match self {
-            MsPlain(t)  => t,
-            MsTls(tls)  => &tls.inner,
-        }
-    }
-
-    public fn tcp_mut(&mut self) -> &mut TcpStream {
-        match self {
-            MsPlain(t)  => t,
-            MsTls(tls)  => &mut tls.inner,
-        }
-    }
-
+    /// Read the local endpoint without exposing the transport.
     public fn local_addr(&self) -> Result<SocketAddr, IoError> {
-        self.tcp().local_addr()
+        match self {
+            MsPlain(tcp) => tcp.local_addr(),
+            MsTls(tls) => tls.local_addr(),
+        }
     }
 
     public fn is_tls(&self) -> Bool {
@@ -88,29 +70,11 @@ implement MysqlStream {
         }
     }
 
-    /// Read into `buf`. Bridges async `TlsStream.read` through
-    /// `block_on` so MysqlConnection's synchronous wire surface
-    /// keeps working.
+    /// Read plaintext through the selected transport.
     public fn read(&mut self, buf: &mut [Byte]) -> Result<Int, IoError> {
         match self {
             MsPlain(t) => t.read(buf),
-            MsTls(tls) => {
-                let mut tmp: List<Byte> = List.with_capacity(buf.len() as Int);
-                let mut i: Int = 0;
-                while i < buf.len() as Int { tmp.push(0_u8); i = i + 1; }
-                let result = block_on(tls.read(&mut tmp));
-                match result {
-                    Result.Ok(n) => {
-                        let mut k: Int = 0;
-                        while k < n {
-                            buf[k] = tmp[k];
-                            k = k + 1;
-                        }
-                        Result.Ok(n)
-                    }
-                    Result.Err(e) => Result.Err(IoError.Other(f"TLS read: {e}")),
-                }
-            }
+            MsTls(tls) => tls.read_into(buf).map_err(|e| IoError.Other(f"TLS read: {e}")),
         }
     }
 
@@ -119,13 +83,7 @@ implement MysqlStream {
     public fn write(&mut self, data: &[Byte]) -> Result<Int, IoError> {
         match self {
             MsPlain(t) => t.write(data),
-            MsTls(tls) => {
-                let result = block_on(tls.write(data));
-                match result {
-                    Result.Ok(n)  => Result.Ok(n),
-                    Result.Err(e) => Result.Err(IoError.Other(f"TLS write: {e}")),
-                }
-            }
+            MsTls(tls) => tls.write(data).map_err(|e| IoError.Other(f"TLS write: {e}")),
         }
     }
 }
@@ -136,15 +94,13 @@ implement MysqlStream {
 
 /// Drive a TLS client handshake over an existing TCP stream. On
 /// success, returns a `MysqlStream.MsTls(...)` ready for encrypted
-/// reads/writes. Bridged through `block_on` because
-/// `TlsStream.connect` is async and MysqlConnection is currently
-/// synchronous.
+/// reads and writes. A failed handshake consumes and closes the socket.
 public fn upgrade_to_tls(
     tcp: TcpStream,
     server_name: &Text,
     config: &TlsConfig,
 ) -> Result<MysqlStream, LegacyTlsError> {
-    match block_on(TlsStream.connect(tcp, server_name, config)) {
+    match TlsStream.connect(tcp, server_name, config) {
         Result.Ok(tls)  => Result.Ok(MsTls(tls)),
         Result.Err(e)   => Result.Err(e),
     }

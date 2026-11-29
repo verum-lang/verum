@@ -1,0 +1,55 @@
+mount core.database.mysql.mysql_stream.{MysqlStream, upgrade_to_tls as mysql_upgrade};
+mount core.database.postgres.pg_stream.{PgStream, upgrade_to_tls as pg_upgrade};
+mount core.net.tls.{TlsConfig, TlsStream, LegacyTlsError, Certificate, PrivateKey, KeyType};
+
+fn connected_fd(fd: Int) -> TcpStream {
+    TcpStream {
+        fd: FileDesc.from_raw(fd),
+        peer_addr: SocketAddr.new_v4(Ipv4Addr.localhost(), 5432),
+    }
+}
+
+fn mysql_plain(fd: Int) -> Int {
+    let mut stream = MysqlStream.MsPlain(connected_fd(fd));
+    if stream.is_tls() { return 1; }
+    let payload: [Byte; 3] = [77_u8, 0_u8, 255_u8];
+    if !(stream.write(&payload[..]) is Result.Ok(3)) { return 2; }
+    let mut reply: [Byte; 4] = [37; 4];
+    if !(stream.read(&mut reply[1..3]) is Result.Ok(1)) { return 3; }
+    if reply[0] == 37 && reply[1] == 255 && reply[2] == 37 && reply[3] == 37 { 73 } else { 4 }
+}
+
+fn pg_plain(fd: Int) -> Int {
+    let mut stream = PgStream.PsPlain(connected_fd(fd));
+    if stream.is_tls() { return 1; }
+    if !(stream.set_read_timeout(Maybe.Some(1000)) is Result.Ok(_)) { return 2; }
+    let payload: [Byte; 3] = [80_u8, 0_u8, 255_u8];
+    if !(stream.write(&payload[..]) is Result.Ok(3)) { return 3; }
+    let mut reply: [Byte; 4] = [37; 4];
+    if !(stream.read(&mut reply[1..3]) is Result.Ok(1)) { return 4; }
+    if reply[0] == 37 && reply[1] == 255 && reply[2] == 37 && reply[3] == 37 { 73 } else { 5 }
+}
+
+fn reject_client_role(fd: Int) -> Int {
+    match TlsStream.accept(connected_fd(fd), &TlsConfig.client()) {
+        Result.Err(LegacyTlsError.HandshakeFailed(reason))
+            if reason == "accept requires a server TLS configuration" => 73,
+        _ => 0,
+    }
+}
+
+fn reject_server_role(fd: Int) -> Int {
+    match pg_upgrade(connected_fd(fd), &"localhost", &TlsConfig.server()) {
+        Result.Err(LegacyTlsError.HandshakeFailed(reason))
+            if reason == "connect requires a client TLS configuration" => 73,
+        _ => 0,
+    }
+}
+
+fn reject_missing_identity(fd: Int) -> Int {
+    match TlsStream.accept(connected_fd(fd), &TlsConfig.server()) {
+        Result.Err(LegacyTlsError.HandshakeFailed(reason))
+            if reason == "server requires identity certificate and key" => 73,
+        _ => 0,
+    }
+}

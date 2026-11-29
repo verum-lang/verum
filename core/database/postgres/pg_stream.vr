@@ -21,13 +21,6 @@
 //     accessible via `peer_cert_hash_sha256()` for SCRAM-SHA-256-
 //     PLUS channel binding (spec §6.1.2).
 //
-// `core.net.tls.TlsStream`'s public API is async (read / write
-// return Futures). PgConnection is currently synchronous; the
-// bridge happens here via `core.async.executor.block_on`. Once
-// PgConnection migrates to async, the `block_on` wrappers
-// disappear and the surface becomes uniformly async — the
-// PgStream sum type stays.
-//
 // Caller pattern:
 //
 //   match conn.stream {
@@ -49,12 +42,10 @@
 module core.database.postgres.pg_stream;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
-mount collections.List;
 mount core.net.tcp.TcpStream;
 mount core.net.tls.{TlsStream, TlsConfig, LegacyTlsError};
 mount core.net.addr.SocketAddr;
 mount core.io.IoError;
-mount core.async.executor.block_on;
 
 // =============================================================================
 // PgStream
@@ -65,30 +56,12 @@ public type PgStream is
     | PsTls(TlsStream);
 
 implement PgStream {
-    /// Borrow the inner TCP stream — every transport variant has
-    /// one underneath. Used for socket-level operations (local_addr
-    /// for cancel source-IP-bind, set_*_timeout) that don't care
-    /// about the encryption layer.
-    public fn tcp(&self) -> &TcpStream {
-        match self {
-            PsPlain(t)  => t,
-            PsTls(tls)  => &tls.inner,
-        }
-    }
-
-    /// Mutable borrow of the inner TCP stream — same caveats as
-    /// `tcp()`.
-    public fn tcp_mut(&mut self) -> &mut TcpStream {
-        match self {
-            PsPlain(t)  => t,
-            PsTls(tls)  => &mut tls.inner,
-        }
-    }
-
-    /// Local address — pass-through to TcpStream.local_addr. Used by
-    /// CancelRequest source-IP-bind (spec §6.1.7).
+    /// Read the local endpoint without exposing the transport.
     public fn local_addr(&self) -> Result<SocketAddr, IoError> {
-        self.tcp().local_addr()
+        match self {
+            PsPlain(tcp) => tcp.local_addr(),
+            PsTls(tls) => tls.local_addr(),
+        }
     }
 
     /// Set the receive timeout on the connection's socket.
@@ -99,8 +72,6 @@ implement PgStream {
         }
     }
 
-    /// True iff the stream is encrypted (currently in `PsTls(...)`
-    /// state).
     public fn is_tls(&self) -> Bool {
         match self {
             PsPlain(_) => false,
@@ -120,33 +91,11 @@ implement PgStream {
         }
     }
 
-    /// Read into `buf`, returning the number of bytes read. Bridges
-    /// the async `TlsStream.read` through `block_on` so PgConnection
-    /// keeps its synchronous wire surface. On TLS, the bytes
-    /// returned are decrypted plaintext.
+    /// Read plaintext through the selected transport.
     public fn read(&mut self, buf: &mut [Byte]) -> Result<Int, IoError> {
         match self {
             PsPlain(t) => t.read(buf),
-            PsTls(tls) => {
-                // TlsStream.read takes a `&mut List<Byte>`. Resize
-                // a temp list to the buf's len, await through
-                // block_on, copy back into the caller's slice.
-                let mut tmp: List<Byte> = List.with_capacity(buf.len() as Int);
-                let mut i: Int = 0;
-                while i < buf.len() as Int { tmp.push(0_u8); i = i + 1; }
-                let result = block_on(tls.read(&mut tmp));
-                match result {
-                    Result.Ok(n) => {
-                        let mut k: Int = 0;
-                        while k < n {
-                            buf[k] = tmp[k];
-                            k = k + 1;
-                        }
-                        Result.Ok(n)
-                    }
-                    Result.Err(e) => Result.Err(IoError.Other(f"TLS read: {e}")),
-                }
-            }
+            PsTls(tls) => tls.read_into(buf).map_err(|e| IoError.Other(f"TLS read: {e}")),
         }
     }
 
@@ -155,13 +104,7 @@ implement PgStream {
     public fn write(&mut self, data: &[Byte]) -> Result<Int, IoError> {
         match self {
             PsPlain(t) => t.write(data),
-            PsTls(tls) => {
-                let result = block_on(tls.write(data));
-                match result {
-                    Result.Ok(n)  => Result.Ok(n),
-                    Result.Err(e) => Result.Err(IoError.Other(f"TLS write: {e}")),
-                }
-            }
+            PsTls(tls) => tls.write(data).map_err(|e| IoError.Other(f"TLS write: {e}")),
         }
     }
 }
@@ -179,15 +122,12 @@ implement PgStream {
 /// `server_name` is used for SNI + hostname verification when
 /// `config.verify_mode = Full`. Pass the connect-string host (NOT
 /// an IP literal — SNI is only meaningful for DNS names).
-///
-/// Bridged through `block_on` because `TlsStream.connect` is async
-/// and PgConnection is currently synchronous.
 public fn upgrade_to_tls(
     tcp: TcpStream,
     server_name: &Text,
     config: &TlsConfig,
 ) -> Result<PgStream, LegacyTlsError> {
-    match block_on(TlsStream.connect(tcp, server_name, config)) {
+    match TlsStream.connect(tcp, server_name, config) {
         Result.Ok(tls)  => Result.Ok(PsTls(tls)),
         Result.Err(e)   => Result.Err(e),
     }

@@ -6,14 +6,8 @@
 // =============================================================================
 //
 
-// Provides types and protocols for TLS/SSL encrypted communication.
-// This module defines the interface; actual cryptographic operations
-// are delegated to platform-native TLS libraries:
-//
-
-// - Linux: OpenSSL / rustls-style pure implementation
-// - macOS: Security.framework (SecureTransport)
-// - Windows: SChannel (Schannel SSP)
+// The session provider owns the TLS handshake and record operations.
+// A provider failure is reported before the transport becomes a TlsStream.
 //
 
 // # Example
@@ -429,12 +423,11 @@ implement TlsStream {
         if config.is_server() {
             return Err(LegacyTlsError.HandshakeFailed("connect requires a client TLS configuration"));
         }
-        // Platform-specific TLS handshake
-        let session = @intrinsic("verum.tls.client_handshake",
+        let session: TlsSession = @intrinsic("verum.tls.client_handshake",
             &tcp, server_name, config);
 
-        let alpn = @intrinsic("verum.tls.get_alpn", &session);
-        let version = @intrinsic("verum.tls.get_version", &session);
+        let alpn: Maybe<Text> = @intrinsic("verum.tls.get_alpn", &session);
+        let version: Maybe<TlsVersion> = @intrinsic("verum.tls.get_version", &session);
 
         Ok(TlsStream {
             inner: tcp,
@@ -456,11 +449,11 @@ implement TlsStream {
             return Err(LegacyTlsError.HandshakeFailed("server requires identity certificate and key"));
         }
 
-        let session = @intrinsic("verum.tls.server_handshake",
+        let session: TlsSession = @intrinsic("verum.tls.server_handshake",
             &tcp, config);
 
-        let alpn = @intrinsic("verum.tls.get_alpn", &session);
-        let version = @intrinsic("verum.tls.get_version", &session);
+        let alpn: Maybe<Text> = @intrinsic("verum.tls.get_alpn", &session);
+        let version: Maybe<TlsVersion> = @intrinsic("verum.tls.get_version", &session);
 
         Ok(TlsStream {
             inner: tcp,
@@ -473,6 +466,23 @@ implement TlsStream {
     /// Read decrypted data from the TLS stream.
     public async fn read(&self, buf: &mut List<Byte>) -> Result<Int, LegacyTlsError> {
         @intrinsic("verum.tls.read", &self.session, buf)
+    }
+
+    /// Read decrypted bytes into a caller-owned slice.
+    public fn read_into(&mut self, buf: &mut [Byte]) -> Result<Int, LegacyTlsError> {
+        if buf.len() == 0 { return Ok(0); }
+        let mut bytes: List<Byte> = List.with_capacity(buf.len());
+        bytes.resize(buf.len(), 0_u8);
+        let n = self.read(&mut bytes)?;
+        if n < 0 || n > buf.len() || n > bytes.len() {
+            return Err(LegacyTlsError.IoFailure("invalid TLS read count"));
+        }
+        let mut i = 0;
+        while i < n {
+            buf[i] = bytes[i];
+            i = i + 1;
+        }
+        Ok(n)
     }
 
     /// Write data to the TLS stream (encrypts before sending).
@@ -526,11 +536,6 @@ implement TlsStream {
         self.inner.set_read_timeout(timeout_ms)
     }
 
-    /// Get a reference to the underlying TCP stream.
-    public fn get_ref(&self) -> &TcpStream {
-        &self.inner
-    }
-
     /// Get the peer's certificate, if available.
     public fn peer_certificate(&self) -> Maybe<Certificate> {
         @intrinsic("verum.tls.peer_cert", &self.session)
@@ -566,7 +571,7 @@ implement TlsStream {
     /// hardware. Requires Linux ≥ 6.0 + OpenSSL ≥ 3.2 / rustls ktls-feature
     /// backend. Returns Err(Unsupported) if backend doesn't expose keys.
     public fn enable_ktls(&mut self) -> Result<(), LegacyTlsError> {
-        @intrinsic("verum.tls.enable_ktls", &self.session, self.inner.fd)
+        @intrinsic("verum.tls.enable_ktls", &self.session, self.inner.as_raw_fd())
     }
 }
 
