@@ -467,6 +467,61 @@ impl TypeChecker {
         self.bind_place_pattern(pattern, scheme, false)
     }
 
+    /// Both pattern passes project the same fields from the selected declaration.
+    /// A rest pattern skips the middle of the product without changing the
+    /// suffix positions. The caller applies the subject's reference permissions.
+    fn tuple_pattern_fields<'p>(
+        &mut self, subject: &Type, patterns: &'p [Pattern], span: Span,
+    ) -> Result<List<(&'p Pattern, Type)>> {
+        use verum_ast::pattern::PatternKind;
+        let rest = patterns.iter().position(|part| matches!(part.kind, PatternKind::Rest));
+        let required = patterns.len() - usize::from(rest.is_some());
+        let resolved = self.reduce_projection_shape(&self.unifier.apply(pattern_referent(subject)));
+        let shape = match &resolved {
+            Type::Unit if patterns.is_empty() => Type::Tuple(List::new()),
+            Type::Tuple(_) => resolved,
+            Type::Var(_) => {
+                let inferred = Type::Tuple((0..required).map(|_| Type::Var(TypeVar::fresh())).collect());
+                self.unifier.unify(&resolved, &inferred, span)?;
+                inferred
+            }
+            _ => {
+                let head = self.record_conversion_head(&resolved);
+                if let Some((owner, args)) = self.conversion_nominal_head(&head)
+                    && let Some(template) = self.ctx.lookup_type(&format!("__tuple_fields_{owner}"))
+                {
+                    self.instantiate_declared_type(&owner, template, args)?
+                } else {
+                    self.normalize_type(&head)
+                }
+            }
+        };
+        let Type::Tuple(fields) = shape else {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E400".into(), msg: format!("tuple pattern requires a tuple, found {subject}").into(), span,
+            });
+        };
+        if required > fields.len() || (rest.is_none() && required != fields.len()) {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E400".into(),
+                msg: format!("tuple pattern selects {required} fields from a tuple with {} fields", fields.len()).into(),
+                span,
+            });
+        }
+        let mut selected = List::new();
+        for (i, part) in patterns.iter().enumerate() {
+            if Some(i) == rest { continue; }
+            if matches!(part.kind, PatternKind::Rest) {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: "E400".into(), msg: "a tuple pattern can have only one rest".into(), span: part.span,
+                });
+            }
+            let slot = if rest.is_some_and(|skip| i > skip) { fields.len() - (patterns.len() - i) } else { i };
+            selected.push((part, fields[slot].clone()));
+        }
+        Ok(selected)
+    }
+
     fn bind_projected_field(
         &mut self, pattern: &Pattern, scrutinee: &Type, field: &Type,
     ) -> Result<()> {
@@ -555,208 +610,10 @@ impl TypeChecker {
             }
 
             PatternKind::Tuple(patterns) => {
-                // Auto-deref through references to find underlying tuple type
-                // This handles for loops like `for (a, b) in items.iter()` where
-                // the iterator yields &(T, U) but the pattern expects (T, U)
-                //
-
-                // When destructuring through a reference, each element gets the
-                // reference wrapper applied. So &(T, U) -> pattern (a, b) gives
-                // a: &T and b: &U (not T and U directly).
-                let referent = pattern_referent(&scheme.ty);
-                let tuple_ty = referent.clone();
-
-                // Resolve type variables and named type aliases to find underlying tuple type
-                let tuple_ty = {
-                    // First, apply current substitution to resolve type variables.
-                    // ITER-ITEM-TUPLE-PROJECTION-1 (T0701): then reduce
-                    // associated-type projections through the ONE resolver —
-                    // `for (i, x) in xs.enumerate()` binds against
-                    // `Item<EnumerateIter<_>>`, which IS `(Int, Item<_>)`
-                    // once reduced; without the reduction the arm below
-                    // rejects with "Expected tuple type for tuple pattern".
-                    let resolved = self
-                        .reduce_projection_shape(&self.unifier.apply(&tuple_ty));
-                    match &resolved {
-                        Type::Tuple(_) => resolved,
-                        // Resolve Named/Generic type aliases that may resolve to tuples
-                        Type::Named { path, .. } => {
-                            let name: Option<&str> =
-                                path.as_ident().map(|id| id.as_str()).or_else(|| {
-                                    path.segments.last().and_then(|s| match s {
-                                        verum_ast::ty::PathSegment::Name(id) => {
-                                            Some(id.name.as_str())
-                                        }
-                                        _ => None,
-                                    })
-                                });
-                            if let Some(n) = name {
-                                // First check __tuple_fields_<Name> for named tuple types
-                                // e.g., `type Rgb is (Byte, Byte, Byte)` stores fields at __tuple_fields_Rgb
-                                let tuple_key = format!("__tuple_fields_{}", n);
-                                if let Some(Type::Tuple(tup_fields)) =
-                                    self.ctx.lookup_type(&tuple_key)
-                                {
-                                    Type::Tuple(tup_fields.clone())
-                                } else if let Some(resolved_ty) = self.ctx.lookup_type(n) {
-                                    match resolved_ty {
-                                        Type::Tuple(_) => resolved_ty.clone(),
-                                        _ => {
-                                            // Also try normalizing to resolve deeper aliases
-                                            let normalized = self.normalize_type(&resolved);
-                                            if matches!(&normalized, Type::Tuple(_)) {
-                                                normalized
-                                            } else {
-                                                // Also check unifier type alias resolution
-                                                let alias_resolved = self.unifier.apply(&resolved);
-                                                if matches!(&alias_resolved, Type::Tuple(_)) {
-                                                    alias_resolved
-                                                } else if let Some(expanded) =
-                                                    self.unifier.try_expand_alias(&resolved)
-                                                {
-                                                    if matches!(&expanded, Type::Tuple(_)) {
-                                                        expanded
-                                                    } else {
-                                                        resolved
-                                                    }
-                                                } else {
-                                                    resolved
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // Try normalizing even if lookup_type fails
-                                    let normalized = self.normalize_type(&resolved);
-                                    if matches!(&normalized, Type::Tuple(_)) {
-                                        normalized
-                                    } else {
-                                        // Also check unifier type alias resolution
-                                        let alias_resolved = self.unifier.apply(&resolved);
-                                        if matches!(&alias_resolved, Type::Tuple(_)) {
-                                            alias_resolved
-                                        } else if let Some(expanded) =
-                                            self.unifier.try_expand_alias(&resolved)
-                                        {
-                                            if matches!(&expanded, Type::Tuple(_)) {
-                                                expanded
-                                            } else {
-                                                resolved
-                                            }
-                                        } else {
-                                            resolved
-                                        }
-                                    }
-                                }
-                            } else {
-                                resolved
-                            }
-                        }
-                        Type::Generic { name, .. } => {
-                            if let Some(resolved_ty) = self.ctx.lookup_type(name.as_str()) {
-                                match resolved_ty {
-                                    Type::Tuple(_) => resolved_ty.clone(),
-                                    _ => {
-                                        let normalized = self.normalize_type(&resolved);
-                                        if matches!(&normalized, Type::Tuple(_)) {
-                                            normalized
-                                        } else {
-                                            resolved
-                                        }
-                                    }
-                                }
-                            } else {
-                                let normalized = self.normalize_type(&resolved);
-                                if matches!(&normalized, Type::Tuple(_)) {
-                                    normalized
-                                } else {
-                                    resolved
-                                }
-                            }
-                        }
-                        // For unresolved type variables or Unknown types, create fresh tuple
-                        // type variables matching the pattern arity so type inference can proceed
-                        Type::Var(_) | Type::Unknown => {
-                            let fresh_types: verum_common::List<Type> = patterns
-                                .iter()
-                                .filter(|p| !matches!(p.kind, PatternKind::Rest))
-                                .map(|_| Type::Var(crate::ty::TypeVar::fresh()))
-                                .collect();
-                            let tuple = Type::Tuple(fresh_types);
-                            // Unify the variable with the fresh tuple so downstream inference works
-                            let _ = self.unifier.unify(&resolved, &tuple, pattern.span);
-                            tuple
-                        }
-                        _ => {
-                            // Also try normalizing unknown types to find underlying tuples
-                            let normalized = self.normalize_type(&resolved);
-                            if matches!(&normalized, Type::Tuple(_)) {
-                                normalized
-                            } else {
-                                resolved
-                            }
-                        }
-                    }
-                };
-
-                if let Type::Tuple(types) = &tuple_ty {
-                    // Check if the pattern contains a rest pattern (..)
-                    let has_rest = patterns.iter().any(|p| matches!(p.kind, PatternKind::Rest));
-
-                    if has_rest {
-                        // With rest pattern, we bind the non-rest patterns positionally.
-                        // Patterns before `..` bind to the front of the tuple,
-                        // patterns after `..` bind to the end.
-                        let rest_idx = patterns
-                            .iter()
-                            .position(|p| matches!(p.kind, PatternKind::Rest))
-                            .unwrap_or(0);
-                        let pat_slice: &[verum_ast::Pattern] = patterns.as_slice();
-                        let before = &pat_slice[..rest_idx];
-                        let after = &pat_slice[rest_idx + 1..];
-                        let non_rest_count = before.len() + after.len();
-
-                        if non_rest_count > types.len() {
-                            return Err(TypeError::Other(verum_common::Text::from(format!(
-                                "Pattern length mismatch: tuple has {} elements, but pattern requires at least {}",
-                                types.len(),
-                                non_rest_count
-                            ))));
-                        }
-
-                        // Bind front patterns
-                        for (pat, ty) in before.iter().zip(types.iter()) {
-                            self.bind_projected_field(pat, &scheme.ty, ty)?;
-                        }
-
-                        // Bind back patterns from the end of the tuple
-                        for (pat, ty) in after
-                            .iter()
-                            .zip(types.iter().skip(types.len() - after.len()))
-                        {
-                            self.bind_projected_field(pat, &scheme.ty, ty)?;
-                        }
-                    } else {
-                        if patterns.len() != types.len() {
-                            return Err(TypeError::Other(verum_common::Text::from(format!(
-                                "Pattern length mismatch: expected {} elements, found {}",
-                                types.len(),
-                                patterns.len()
-                            ))));
-                        }
-                        for (pat, ty) in patterns.iter().zip(types.iter()) {
-                            // Apply reference wrapper if we auto-deref'd through a reference
-                            self.bind_projected_field(pat, &scheme.ty, ty)?;
-                        }
-                    }
-                    Ok(())
-                } else {
-                    Err(TypeError::Other(verum_common::Text::from(format!(
-                        "Expected tuple type for tuple pattern at {}, found {}",
-                        span_to_line_col(pattern.span),
-                        scheme.ty
-                    ))))
+                for (part, field) in self.tuple_pattern_fields(&scheme.ty, patterns, pattern.span)? {
+                    self.bind_projected_field(part, &scheme.ty, &field)?;
                 }
+                Ok(())
             }
 
             PatternKind::Record {
@@ -2905,31 +2762,11 @@ impl TypeChecker {
             }
 
             PatternKind::Tuple(patterns) => {
-                let referent = pattern_referent(ty);
-                if patterns.is_empty() && matches!(referent, Type::Unit) {
-                    return Ok(List::new());
+                let mut bindings = List::new();
+                for (part, field) in self.tuple_pattern_fields(ty, patterns, pattern.span)? {
+                    bindings.extend(self.collect_field_bindings(part, ty, &field)?);
                 }
-                if let Type::Tuple(types) = referent {
-                    if patterns.len() != types.len() {
-                        return Err(TypeError::Other(verum_common::Text::from(format!(
-                            "tuple pattern has {} elements but type has {}",
-                            patterns.len(),
-                            types.len()
-                        ))));
-                    }
-
-                    let mut all_bindings = List::new();
-                    for (pat, field) in patterns.iter().zip(types.iter()) {
-                        let mut bindings = self.collect_field_bindings(pat, ty, field)?;
-                        all_bindings.append(&mut bindings);
-                    }
-                    Ok(all_bindings)
-                } else {
-                    Err(TypeError::Other(verum_common::Text::from(format!(
-                        "tuple pattern requires tuple type, found {}",
-                        ty
-                    ))))
-                }
+                Ok(bindings)
             }
 
             PatternKind::Variant { path, data } => {

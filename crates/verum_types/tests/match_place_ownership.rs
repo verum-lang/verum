@@ -2,6 +2,21 @@ use verum_common::{List, Text};
 use verum_fast_parser::Parser;
 use verum_types::TypeChecker;
 
+#[test]
+fn nested_nominal_product_patterns_use_the_instantiated_field_types() {
+    let declarations = "type Snapshot<T> is (Int, T, Bool); type State<T> is Stored(Snapshot<T>) | Empty;";
+    for (source, valid) in [
+        ("fn item(s: State<Char>) -> Char { match s { Stored((_, c, _)) => c, Empty => 'x' } }", true),
+        ("fn tail(s: State<Char>) -> Bool { match s { Stored((_, .., flag)) => flag, Empty => false } }", true),
+        ("fn bad(s: State<Char>) -> Bool { match s { Stored((_, c, _)) => c, Empty => false } }", false),
+        ("fn bad(s: State<Char>) -> Bool { match s { Stored((x, y)) => true, Empty => false } }", false),
+        ("fn bad(s: &State<Char>) { match s { Stored((_, ref mut c, _)) => { *c = 'a'; }, Empty => {} }; }", false),
+    ] {
+        let found = errors(&format!("{declarations} {source}"));
+        assert_eq!(found.is_empty(), valid, "{source}: {found:?}");
+    }
+}
+
 fn errors(source: &str) -> List<Text> {
     let module = Parser::new(source).parse_module().expect("grammar");
     let mut checker = TypeChecker::with_minimal_context();
