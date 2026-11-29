@@ -1823,14 +1823,12 @@ implement<T> List<T> {
         true
     }
 
-    /// Fill all elements with a value.
-    public fn fill(&mut self, value: T)
+    /// Replace each element with a clone of the borrowed value.
+    public fn fill(&mut self, value: &T)
     where T: Clone
     {
         for i in range(0, self.len) {
-            unsafe {
-                ptr_write(self.ptr.offset(i) as &unsafe T, value.clone());
-            }
+            self[i] = (*value).clone();
         }
     }
 

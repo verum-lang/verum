@@ -43,3 +43,39 @@ fn initialized_slots_release_the_displaced_owner_after_installing_each_replaceme
     );
     source::check_both_images(module, "core.probe", 73);
 }
+
+#[test]
+fn fill_borrows_the_template_and_clones_once_per_initialized_slot() {
+    let client = r#"
+        mount core.collections.list.List;
+        mount core.base.protocols.Clone;
+        static mut CLONES: Int = 0;
+        type Mark is { item: Int };
+        implement Clone for Mark {
+            fn clone(&self) -> Self {
+                unsafe { CLONES = CLONES + 1; }
+                Mark { item: self.item }
+            }
+        }
+        fn probe() -> Int {
+            let template = Mark { item: 73 };
+            let mut marks: List<Mark> = List.new();
+            marks.fill(&template);
+            marks.push(Mark { item: 1 });
+            marks.push(Mark { item: 2 });
+            marks.fill(&template);
+            assert(unsafe { CLONES == 2 });
+            assert(template.item == 73 && marks[0].item == 73 && marks[1].item == 73);
+            let mut xs: List<Int> = [1, 2, 3, 4];
+            xs.fill(0);
+            assert_eq(xs.get(0), Maybe.Some(0));
+            assert_eq(xs.get(3), Maybe.Some(0));
+            template.item
+        }
+    "#;
+    let module = source::module_with_units("mod.vr", client, &[
+        ("collections/list.vr", "List<T>.fill List<T>.get"),
+        ("base/primitives.vr", "Clone@Int.clone"),
+    ]);
+    source::check_both_images(module, "core.probe", 73);
+}

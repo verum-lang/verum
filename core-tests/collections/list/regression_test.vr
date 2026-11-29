@@ -129,21 +129,11 @@ fn regression_list_rotate_left_through_stdlib_body() {
 }
 
 // =============================================================================
-// §D  Residual cross-class defects exposed AFTER the layout fix landed
-//     (the fix unblocked the code path to reach them).
-//
-//   These are NOT layout-drift defects — they live in adjacent layers
-//   (Clone-dispatch, ref-deref equality) that the now-reachable code
-//   paths exercise. Tracked separately.
+// §D  Cloning and comparing elements through the List implementation
 // =============================================================================
 
-@ignore
 @test
 fn regression_list_fill_value_clone_dispatch() {
-    // Expected: fill(0) writes 0 into every slot.
-    // Actual: `value.clone()` dispatch for Int returns a wrong NaN-
-    // boxed Value — the resulting writes are uniform but not equal to
-    // the source value. Not a layout issue.
     let mut xs: List<Int> = [1, 2, 3, 4];
     xs.fill(0);
     assert_eq(xs.get(0), Maybe.Some(0));
