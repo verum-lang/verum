@@ -1747,6 +1747,15 @@ impl Type {
             crate::computational_properties::PropertyRequirement::Unrestricted)
     }
 
+    /// A selected data constructor transfers its operands into the result.
+    pub(crate) fn data_constructor(params: List<Type>, result: Type) -> Self {
+        Self::function_with_requirement(
+            params,
+            result,
+            crate::computational_properties::PropertyRequirement::value_construction(),
+        )
+    }
+
     /// The ordinary associated type carrier keeps its receiver as its sole operand.
     pub(crate) fn ordinary_projection(&self) -> Option<(&Type, &str)> {
         match self {

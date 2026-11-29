@@ -1,8 +1,6 @@
 //! Selected data constructors share argument, ownership and callable evidence.
 use super::{InferResult, TypeChecker};
-use crate::{
-    Result, Type, TypeError, computational_properties::PropertyRequirement, context::TypeScheme,
-};
+use crate::{Result, Type, TypeError, context::TypeScheme};
 use verum_ast::{Expr, Span};
 use verum_common::{List, Text};
 
@@ -19,11 +17,7 @@ impl TypeChecker {
             args: parameters.iter().cloned().collect(),
         };
         let ty = match params {
-            Some(params) => Type::function_with_requirement(
-                params,
-                result,
-                PropertyRequirement::value_construction(),
-            ),
+            Some(params) => Type::data_constructor(params, result),
             None => result,
         };
         let mut scheme = TypeScheme::mono(ty);
@@ -122,6 +116,11 @@ impl TypeChecker {
     ) -> Result<Type> {
         let owner = self.canonical_alias_target(owner);
         let owner = self.declared_sum_key(&owner).unwrap_or(owner);
+        if let Some(scheme) = self.source_type_registration.constructor_values
+            .get(&Text::from(format!("{owner}.{case}"))).cloned()
+        {
+            return self.instantiate_value_scheme(&scheme, span);
+        }
         let unavailable = || TypeError::OtherWithCodeSpanned {
             code: "E405".into(),
             msg: format!("constructor `{owner}.{case}` has no declaration-owned carrier").into(),
@@ -189,13 +188,12 @@ impl TypeChecker {
         };
         // Only the selected data constructor owns this bound. Arguments retain
         // their own properties in ordinary expression traversal.
-        let target = Type::function_with_requirement(
+        let target = Type::data_constructor(
             params
                 .iter()
                 .map(|ty| self.unifier.apply(ty))
                 .collect::<List<_>>(),
             result.clone(),
-            PropertyRequirement::value_construction(),
         );
         self.type_registry.register_data_constructor_target(span, target, result.clone());
         self.observe_call_result_origins(span, &result, args, Some(params), None, None, None)?;

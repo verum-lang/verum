@@ -237,8 +237,9 @@ impl TypeChecker {
         value: &mut crate::context::InstantiatedScheme,
     ) -> crate::Result<()> {
         if !span.is_empty() && self.source_type_registration.direct_callee != Some(span)
-            && scheme.callable_source.as_ref().is_some_and(|(_, declaration)| declaration.params.iter().all(
-                |p| matches!(p.kind, verum_ast::FunctionParamKind::Regular { .. })))
+            && (scheme.value_declaration.as_ref().is_some_and(|value| value.constructor.is_some())
+                || scheme.callable_source.as_ref().is_some_and(|(_, declaration)| declaration.params.iter().all(
+                    |p| matches!(p.kind, verum_ast::FunctionParamKind::Regular { .. }))))
         {
             self.source_type_registration.observe_callable_inputs(span, Some(List::new()));
         }

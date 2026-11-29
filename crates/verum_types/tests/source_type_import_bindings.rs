@@ -345,6 +345,42 @@ fn lazy_sum_load_retains_every_qualified_constructor_form() {
 }
 
 #[test]
+fn imported_constructor_values_keep_their_construction_contract() {
+    let providers = [("provider", "public type Packet<T> is Empty | Wrap(T);")];
+    let common = "mount provider.{Packet, Wrap};
+        fn apply<T, U, Make: fn(T) -> U>(value: T, make: Make) -> U { make(value) }";
+    for expression in [
+        "apply(value, Wrap)",
+        "apply(value, Packet.Wrap)",
+        "apply(value, provider.Packet.Wrap)",
+        "let make = Wrap; apply(value, make)",
+    ] {
+        let source = format!("{common} fn package(value: Int) -> Packet<Int> {{ {expression} }}");
+        let errors = check(&source, &providers);
+        assert!(errors.is_empty(), "{expression}: {errors:?}");
+    }
+    let renamed = common.replace("Packet, Wrap", "Packet, Wrap as Pack");
+    let errors = check(
+        &format!("{renamed} fn package(value: Int) -> Packet<Int> {{ apply(value, Pack) }}"),
+        &providers,
+    );
+    assert!(errors.is_empty(), "renamed constructor: {errors:?}");
+    for body in [
+        "fn reject(Wrap: async fn(Int) -> Packet<Int>) -> Packet<Int> { apply(1, Wrap) }",
+        "fn foreign(value: Int) -> Packet<Int>;
+         fn reject() -> Packet<Int> { let Wrap = foreign; apply(1, Wrap) }",
+    ] {
+        let errors = check(&format!("{common} {body}"), &providers);
+        assert!(errors.iter().any(|error| error.contains("excludes {Async}")), "{body}: {errors:?}");
+    }
+    let private = [("provider", "public type Packet<T> is Empty | Wrap { hidden: T };")];
+    let errors = check(
+        &format!("{common} fn reject() -> Packet<Int> {{ apply(1, Wrap) }}"), &private,
+    );
+    assert!(errors.iter().any(|error| error.contains("Visibility") && error.contains("hidden")), "{errors:?}");
+}
+
+#[test]
 fn namespace_qualified_tuple_constructors_keep_the_selected_owner() {
     let providers = [("provider", "public type Wrapped is (Int); public type Marker is ();")];
     for (mount, namespace) in [

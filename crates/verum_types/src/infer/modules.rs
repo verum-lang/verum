@@ -1339,16 +1339,7 @@ impl TypeChecker {
                 if let ItemKind::Type(type_decl) = &item.kind {
                     if let verum_ast::decl::TypeDeclBody::Variant(ref variants) = type_decl.body {
                         if variants.iter().any(|v| v.name.name.as_str() == item_name) {
-                            let (_, key) = self.load_source_type_declaration_with_parameter_key(
-                                type_decl, &owner, type_decl.span,
-                            )?;
-                            let constructor_key: Text = format!("{key}.{item_name}").into();
-                            let constructor = self.source_type_registration.constructor_values
-                                .get(&constructor_key)
-                                .or_else(|| self.ctx.env.lookup(&constructor_key)).cloned()
-                                .ok_or_else(|| TypeError::UnboundVariable {
-                                    name: constructor_key, span: type_decl.span,
-                                })?;
+                            let constructor = self.source_sum_case_scheme(type_decl, &owner, item_name)?;
                             self.ctx.env.insert(register_name, constructor);
                             return Ok(());
                         }
@@ -9144,6 +9135,21 @@ impl TypeChecker {
                 }
             };
         }
+        for item in &ast.items {
+            if self.cfg_evaluator.should_include_item(item)
+                && let verum_ast::ItemKind::Type(declaration) = &item.kind
+                && let TypeDeclBody::Variant(cases) = &declaration.body
+                && cases.iter().any(|case| case.name.name == func_name)
+            {
+                return match self.source_sum_case_scheme(declaration, &source_module.into(), func_name) {
+                    Ok(scheme) => Some(scheme),
+                    Err(error) => {
+                        self.deferred_soundness_errors.push(error);
+                        None
+                    }
+                };
+            }
+        }
         let saved_owner = std::mem::replace(&mut self.current_module_path, source_module.into());
         let saved_scope = std::mem::replace(&mut self.resolving_source_signature, true);
         self.push_decl_param_frame(indexmap::IndexMap::new());
@@ -9210,6 +9216,17 @@ impl TypeChecker {
         result
     }
 
+    /// A mounted case uses the signature, visibility and generic obligations of its sum.
+    fn source_sum_case_scheme(
+        &mut self, declaration: &TypeDecl, owner: &Text, case: &str,
+    ) -> Result<TypeScheme> {
+        let (_, key) = self.load_source_type_declaration_with_parameter_key(declaration, owner, declaration.span)?;
+        let constructor: Text = format!("{key}.{case}").into();
+        self.source_type_registration.constructor_values.get(&constructor)
+            .or_else(|| self.ctx.env.lookup(&constructor)).cloned()
+            .ok_or(TypeError::UnboundVariable { name: constructor, span: declaration.span })
+    }
+
     fn extract_function_type_in_source_scope(
         &mut self,
         ast: &verum_ast::Module,
@@ -9218,7 +9235,7 @@ impl TypeChecker {
         use crate::context::{TypeParam as ContextTypeParam, Variance};
         use crate::protocol::ProtocolBound;
         use verum_ast::ItemKind;
-        use verum_ast::decl::{FunctionParamKind, TypeDeclBody, VariantData};
+        use verum_ast::decl::FunctionParamKind;
         use verum_ast::ty::GenericParamKind;
         use verum_ast::ty::TypeBoundKind;
 
@@ -9336,135 +9353,6 @@ impl TypeChecker {
                 ));
             }
 
-            // Check for variant constructors in type declarations
-            // e.g., `type Maybe<T> is None | Some(T)` exports `Some` as a constructor function
-            if let ItemKind::Type(type_decl) = &item.kind {
-                if let TypeDeclBody::Variant(variants) = &type_decl.body {
-                    for variant in variants {
-                        if variant.name.name.as_str() == func_name {
-                            // Build the constructor function type
-                            // Constructor: fn(args...) -> ParentType<generics>
-                            // First, collect the type parameter names from the parent type
-                            let type_param_names: std::collections::HashMap<Text, Type> = type_decl
-                                .generics
-                                .iter()
-                                .filter_map(|g| {
-                                    use verum_ast::ty::GenericParamKind;
-                                    if let GenericParamKind::Type { name, .. } = &g.kind {
-                                        Some((name.name.clone(), Type::Var(TypeVar::fresh())))
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-
-                            let param_types: List<Type> = match &variant.data {
-                                verum_common::Maybe::Some(VariantData::Tuple(types)) => {
-                                    types
-                                        .iter()
-                                        .filter_map(|ty| {
-                                            // First try to resolve as type parameter
-                                            if let verum_ast::ty::TypeKind::Path(path) = &ty.kind {
-                                                if path.segments.len() == 1 {
-                                                    if let verum_ast::ty::PathSegment::Name(ident) =
-                                                        &path.segments[0]
-                                                    {
-                                                        if let Some(param_type) =
-                                                            type_param_names.get(&ident.name)
-                                                        {
-                                                            return Some(param_type.clone());
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            // Fall back to regular type resolution
-                                            self.declared_type(ty).ok()
-                                        })
-                                        .collect()
-                                }
-                                verum_common::Maybe::Some(VariantData::Record(fields)) => {
-                                    // Record variants take a record as argument
-                                    let field_types: List<(Text, Type)> = fields
-                                        .iter()
-                                        .filter_map(|f| {
-                                            self.ast_to_type(&f.ty)
-                                                .ok()
-                                                .map(|t| (f.name.name.clone(), t))
-                                        })
-                                        .collect();
-                                    List::from(vec![Type::Record(
-                                        field_types.into_iter().collect(),
-                                    )])
-                                }
-                                verum_common::Maybe::None => {
-                                    // Unit variant (like None) - takes no arguments
-                                    List::new()
-                                }
-                            };
-
-                            // Build return type: ParentType<generics>
-                            // Use the same type variables we created for type parameters
-                            let return_type = if type_decl.generics.is_empty() {
-                                Type::Named {
-                                    path: Self::text_to_path(&type_decl.name.name),
-                                    args: List::new(),
-                                }
-                            } else {
-                                // Map generics to the same type variables we used for params
-                                let type_args: List<Type> = type_decl
-                                    .generics
-                                    .iter()
-                                    .filter_map(|g| {
-                                        use verum_ast::ty::GenericParamKind;
-                                        if let GenericParamKind::Type { name, .. } = &g.kind {
-                                            type_param_names.get(&name.name).cloned()
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .collect();
-                                Type::Named {
-                                    path: Self::text_to_path(&type_decl.name.name),
-                                    args: type_args,
-                                }
-                            };
-
-                            // Variant constructors are polymorphic if parent type has generics
-                            let variant_type_vars: List<TypeVar> = type_param_names
-                                .values()
-                                .filter_map(|ty| {
-                                    if let Type::Var(tv) = ty {
-                                        Some(*tv)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-
-                            // Unit variants (like None) have the type directly (e.g., Maybe<T>),
-                            // not a function type (e.g., fn() -> Maybe<T>).
-                            // Non-unit variants are constructor functions.
-                            if param_types.is_empty() {
-                                // Unit variant: type is the parent type directly
-                                return Some((return_type, variant_type_vars));
-                            } else {
-                                // Non-unit variant: type is a constructor function
-                                return Some((
-                                    Type::Function {
-                                        property_requirement: crate::computational_properties::PropertyRequirement::Unrestricted,
-                                        params: param_types,
-                                        return_type: Box::new(return_type),
-                                        contexts: None,
-                                        type_params: List::new(),
-                                        properties: None,
-                                    },
-                                    variant_type_vars,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         None
@@ -16320,7 +16208,7 @@ impl TypeChecker {
             // constructed value directly, not a function.
             Some(return_type)
         } else {
-            Some(Type::function(params, return_type))
+            Some(Type::data_constructor(params, return_type))
         }
     }
 
