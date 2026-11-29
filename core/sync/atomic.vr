@@ -742,7 +742,7 @@ implement AtomicU32 {
 
     // Compare and park on the same 32-bit word used by load and fetch_add.
     // Zero nanoseconds denotes an indefinite wait. Only -ETIMEDOUT sets the flag.
-    public(in core.sync) fn park_if_equal(&self, expected: UInt32, timeout_ns: UInt64) -> Result<Bool, Int32> {
+    public(in core) fn park_if_equal(&self, expected: UInt32, timeout_ns: UInt64) -> Result<Bool, Int32> {
         let status = wait_on_word(&self.value as *const UInt32, expected, timeout_ns);
         if status == 0 || status == -11 || status == -4 {
             Result.Ok(false)   // Woken, changed value, or interrupted.
@@ -753,7 +753,7 @@ implement AtomicU32 {
         }
     }
 
-    public(in core.sync) fn wake_waiters(&self, count: UInt32) {
+    public(in core) fn wake_waiters(&self, count: UInt32) {
         let status = wake_word(&self.value as *const UInt32, count);
         if status < 0 { panic(f"futex wake failed with status {status}"); }
     }

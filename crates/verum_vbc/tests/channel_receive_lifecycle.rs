@@ -15,3 +15,12 @@ fn a_dropped_endpoint_wakes_its_peer_and_preserves_an_unsent_value() {
     );
     joined_task::check_both_images(module, "core.async.channel.probe_oneshot", 73);
 }
+
+#[test]
+fn cancelled_readers_release_the_next_waiter_and_deliver_each_item_once() {
+    let module = joined_task::module_with_rosters(
+        "async/channel.vr", &joined_task::probe_source("serialized_receive.vr"),
+        &["deque_operations.symbols", "mpsc_receive.symbols"],
+    );
+    joined_task::check_both_images(module, "core.async.channel.probe_serialized_receive", 73);
+}

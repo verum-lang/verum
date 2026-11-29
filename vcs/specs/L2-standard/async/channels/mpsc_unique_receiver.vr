@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, channels, ownership
+// @expected-error: E310
+// @expected-error-count: 1
+// @description: A channel has one owning receiver.
+
+mount core.async.channel.Receiver;
+
+fn duplicate(receiver: Receiver<Int>) -> (Receiver<Int>, Receiver<Int>) {
+    (receiver, receiver)
+}

@@ -1,0 +1,75 @@
+mount core.async.waker.{noop_waker, RawWaker, RawWakerVTable, noop_drop};
+
+static mut NOTIFIED: Int = 0;
+fn note_wake(data: &unsafe Byte) { unsafe { NOTIFIED += 1; } }
+fn note_clone(data: &unsafe Byte) -> RawWaker {
+    RawWaker.new(data, RawWakerVTable.new(note_clone, note_wake, note_wake, noop_drop))
+}
+
+fn receive_once() -> Int {
+    let (tx, rx) = bounded<Int>(1);
+    let shared = SerializedReceiver.new(rx);
+    let mut active = shared.recv();
+    let mut cancelled = shared.recv();
+    let mut next = shared.recv();
+    let quiet = noop_waker();
+    let mut first_cx = Context.from_waker(&quiet);
+    let loud = Waker.from_raw(note_clone(0 as &unsafe Byte));
+    let mut next_cx = Context.from_waker(&loud);
+    if !active.poll(&mut first_cx).is_pending() { return -1; }
+    if !cancelled.poll(&mut first_cx).is_pending() { return -2; }
+    if !next.poll(&mut next_cx).is_pending() { return -3; }
+    drop(cancelled);
+    drop(active);
+    if unsafe { NOTIFIED } != 0 { return -4; }
+    if !next.poll(&mut next_cx).is_pending() { return -5; }
+    if !(tx.try_send(73) is Result.Ok(())) { return -6; }
+    if unsafe { NOTIFIED } != 1 { return -7; }
+    if !(next.poll(&mut next_cx) is Poll.Ready(Maybe.Some(73))) { return -8; }
+    drop(tx);
+    let mut end = shared.recv();
+    match end.poll(&mut next_cx) { Poll.Ready(Maybe.None) => 73, _ => -9 }
+}
+
+fn waiting_senders() -> Int {
+    unsafe { NOTIFIED = 0; }
+    let (tx, mut rx) = bounded<Int>(1);
+    if !(tx.try_send(41) is Result.Ok(())) { return -11; }
+    let quiet = noop_waker();
+    let loud = Waker.from_raw(note_clone(0 as &unsafe Byte));
+    let mut first = Context.from_waker(&quiet);
+    let mut current = Context.from_waker(&loud);
+    let mut send = tx.send_async(73);
+    let mut abandoned = tx.send_async(92);
+    let mut closed = tx.closed();
+    if !closed.poll(&mut current).is_pending() || !send.poll(&mut first).is_pending() { return -12; }
+    if !abandoned.poll(&mut current).is_pending() || !send.poll(&mut current).is_pending() { return -13; }
+    drop(abandoned);
+    if unsafe { NOTIFIED } != 0 || !(rx.try_recv() is Result.Ok(41)) { return -14; }
+    if unsafe { NOTIFIED } != 1 || !(send.poll(&mut current) is Poll.Ready(Result.Ok(()))) { return -15; }
+    let mut refused = tx.send_async(92);
+    if !refused.poll(&mut current).is_pending() { return -16; }
+    rx.close();
+    if unsafe { NOTIFIED } != 3 { return -17; }
+    if !(closed.poll(&mut current) is Poll.Ready(())) { return -18; }
+    if !(refused.poll(&mut current) is Poll.Ready(Result.Err(SendError(92)))) { return -19; }
+    let batch = rx.recv_batch(2);
+    if batch.len() != 1 || batch[0] != 73 { return -20; }
+    if !rx.recv_batch(2).is_empty() { return -21; }
+    73
+}
+
+fn probe_serialized_receive() -> Int {
+    let first = receive_once();
+    if first != 73 { return first; }
+    let send = waiting_senders();
+    if send != 73 { return send; }
+    let (tx, mut rx) = bounded<Int>(3);
+    if !(tx.try_send(10) is Result.Ok(())) || !(tx.try_send(20) is Result.Ok(())) ||
+        !(tx.try_send(30) is Result.Ok(())) { return -22; }
+    if !rx.recv_batch(0).is_empty() || !rx.recv_batch(-1).is_empty() { return -23; }
+    let two = rx.recv_batch(2);
+    if two.len() != 2 || two[0] != 10 || two[1] != 20 { return -24; }
+    if !(rx.try_recv() is Result.Ok(30)) || !(rx.try_recv() is Result.Err(TryRecvError.Empty)) { return -25; }
+    73
+}

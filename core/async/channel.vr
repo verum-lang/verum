@@ -24,22 +24,9 @@ mount sync.*;
 mount super.poll.*;
 mount super.waker.*;
 mount super.future.*;
-mount super.stream.{Stream, StreamNext};
+mount super.stream.Stream;
 mount super.async_iterator.{AsyncIterator};
 mount super.cancellation.{CancellationToken, CancellationError, CancelReason};
-
-// Cross-platform futex for blocking recv
-@cfg(target_os = "linux")
-mount sys.linux.thread.{
-    futex_wait as sys_futex_wait,
-    futex_wake as sys_futex_wake,
-};
-
-@cfg(target_os = "macos")
-mount sys.darwin.thread.{
-    futex_wait as sys_futex_wait,
-    futex_wake as sys_futex_wake,
-};
 
 // Synchronous sleep for the bounded-channel send/recv timeout
 // busy-loops below. Imported under the historic `sleep_millis` alias
@@ -50,14 +37,14 @@ mount sys.time_ops.{sleep_ms as sleep_millis};
 // the LANGUAGE requires, and this is library API.
 mount core.time.{Duration};
 mount core.time.instant.{Instant};
-mount core.sync.{Mutex, AtomicInt, AtomicBool};
+mount core.sync.{Mutex, MutexGuard, AtomicInt, AtomicBool, AtomicU32};
 mount core.sync.atomic.FutexLock;
 
-@cfg(target_os = "windows")
-mount sys.windows.thread.{
-    futex_wait as sys_futex_wait,
-    futex_wake as sys_futex_wake,
-};
+fn park_channel(sequence: &AtomicU32, expected: UInt32) {
+    if let Result.Err(status) = sequence.park_if_equal(expected, 0) {
+        panic(f"channel wait failed with status {status}");
+    }
+}
 
 // =============================================================================
 // Channel<T> - Bounded channel for interpreter/AOT
@@ -66,20 +53,9 @@ mount sys.windows.thread.{
 
 // Simple bounded channel with ring buffer storage.
 //
-// Tier 1 intercepts BOTH `Channel.new(cap)` and the methods at the LLVM
-// layer, routing them to its own C runtime (`verum_chan_new`,
-// `verum_chan_send`, ...). Tier 0 intercepts NEITHER: the interpreter
-// once carried a five-slot channel of its own behind the same type id
-// and read this record through it — `send` took `data` for `closed`,
-// `recv` took `tail` for the buffer pointer — so the builtin was
-// retired and this body is the whole Tier-0 implementation. See
-// `docs/architecture/intrinsic-dispatch-contract.md` section 9.
+// The interpreter executes this ring from source. Native lowering emits
+// the corresponding ring operations in LLVM IR for this Channel type.
 //
-
-// This implementation provides correct behavior when the stdlib is compiled
-// natively (self-hosting), using a ring buffer with futex-based blocking.
-//
-
 // Layout: [len, cap, head, tail, buffer_ptr, closed, notify_seq]
 //
 
@@ -91,7 +67,7 @@ public type Channel<T> is {
     data: &unsafe T,
     closed: AtomicInt,
     /// Notification counter for futex-based blocking
-    notify_seq: AtomicInt,
+    notify_seq: AtomicU32,
     /// Lock for ring buffer mutations
     lock: FutexLock,
 };
@@ -115,7 +91,7 @@ implement Channel<T> {
             tail: 0,
             data: buf,
             closed: AtomicInt.new(0),
-            notify_seq: AtomicInt.new(0),
+            notify_seq: AtomicU32.new(0),
             lock: FutexLock.new(),
         }
     }
@@ -131,15 +107,15 @@ implement Channel<T> {
         }
         // Store value at tail position in ring buffer
         let offset = self.tail * T.size;
-        let dst = (self.data as Int + offset) as &mut T;
-        *dst = value;
+        let dst = (self.data as Int + offset) as *mut T;
+        unsafe { core.intrinsics.memory.ptr_write(dst, value); }
         self.tail = (self.tail + 1) % self.cap;
         self.len.fetch_add(1, MemoryOrdering.Release);
         self.lock.unlock();
 
         // Wake blocked receiver
         self.notify_seq.fetch_add(1, MemoryOrdering.Release);
-        let _ = sys_futex_wake(&self.notify_seq.value, 1);
+        self.notify_seq.wake_waiters(1);
         true
     }
 
@@ -152,8 +128,8 @@ implement Channel<T> {
             if self.len.load(MemoryOrdering.Relaxed) > 0 {
                 // Read value from head position
                 let offset = self.head * T.size;
-                let src = (self.data as Int + offset) as &T;
-                let value = *src;
+                let src = (self.data as Int + offset) as *const T;
+                let value = unsafe { core.intrinsics.memory.ptr_read(src) };
                 self.head = (self.head + 1) % self.cap;
                 self.len.fetch_sub(1, MemoryOrdering.Release);
                 self.lock.unlock();
@@ -167,7 +143,7 @@ implement Channel<T> {
             }
 
             // Block until sender wakes us
-            let _ = sys_futex_wait(&self.notify_seq.value, seq, Maybe.None);
+            park_channel(&self.notify_seq, seq);
         }
     }
 
@@ -176,8 +152,8 @@ implement Channel<T> {
         self.lock.lock();
         if self.len.load(MemoryOrdering.Relaxed) > 0 {
             let offset = self.head * T.size;
-            let src = (self.data as Int + offset) as &T;
-            let value = *src;
+            let src = (self.data as Int + offset) as *const T;
+            let value = unsafe { core.intrinsics.memory.ptr_read(src) };
             self.head = (self.head + 1) % self.cap;
             self.len.fetch_sub(1, MemoryOrdering.Release);
             self.lock.unlock();
@@ -191,7 +167,7 @@ implement Channel<T> {
         self.closed.store(1, MemoryOrdering.Release);
         // Wake any blocked receiver
         self.notify_seq.fetch_add(1, MemoryOrdering.Release);
-        let _ = sys_futex_wake(&self.notify_seq.value, 1);
+        self.notify_seq.wake_waiters(1);
     }
 
     @inline(always)
@@ -224,20 +200,265 @@ implement Channel<T> {
 // Channel Core (Internal MPSC implementation)
 // =============================================================================
 
-// Shared state for channel.
+type ChannelOffer is Sent | Full | Closed;
+
+type ChannelWatch is { ticket: Shared<AtomicBool>, waker: Waker };
+
+type ChannelState<T> is {
+    queue: Deque<T>,
+    reader: Maybe<Waker>,
+    readers: Deque<ChannelWatch>,
+    senders: Deque<ChannelWatch>,
+    close_waiters: List<ChannelWatch>,
+};
+
+fn lock_channel_state<T>(cell: &Mutex<ChannelState<T>>) -> MutexGuard<ChannelState<T>> {
+    cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn pending_watcher(entries: &Deque<ChannelWatch>, ticket: &Shared<AtomicBool>) -> Maybe<Int> {
+    let mut i = 0;
+    while i < entries.len() {
+        if entries[i].ticket.ptr_eq(ticket) { return Maybe.Some(i); }
+        i += 1;
+    }
+    Maybe.None
+}
+
+implement<T> ChannelState<T> {
+    fn close_watcher(&self, ticket: &Shared<AtomicBool>) -> Maybe<Int> {
+        let mut i = 0;
+        while i < self.close_waiters.len() {
+            if self.close_waiters[i].ticket.ptr_eq(ticket) { return Maybe.Some(i); }
+            i += 1;
+        }
+        Maybe.None
+    }
+}
+
 type ChannelInner<T> is {
-    // Held behind a mutex: every reader and writer below takes the
-    // lock, and the bounded-capacity check shares that lock with the
-    // push so there is no window between deciding and doing.
-    queue: Mutex<Deque<T>>,
-    capacity: Maybe<Int>,  // Maybe.None = unbounded
+    state: Mutex<ChannelState<T>>,
+    capacity: Maybe<Int>,
     closed: AtomicBool,
     sender_count: AtomicInt,
-    receiver_waker: Mutex<Maybe<Waker>>,
-    sender_wakers: Mutex<List<Waker>>,
-    /// Notification counter — incremented by send(), waited on by recv()
-    notify_seq: AtomicInt,
+    data_seq: AtomicU32,
+    space_seq: AtomicU32,
 };
+
+implement<T> ChannelInner<T> {
+    fn buffered(&self) -> Int {
+        let state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+        state.queue.len()
+    }
+
+    fn try_push(&self, value: T) -> Result<(), TrySendError<T>> {
+        let waiter: Maybe<Waker> = {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            if self.closed.load(MemoryOrdering.Acquire) { return Result.Err(TrySendError.Disconnected(value)); }
+            if let Maybe.Some(cap) = self.capacity {
+                if state.queue.len() >= cap { return Result.Err(TrySendError.Full(value)); }
+            }
+            state.queue.push_back(value);
+            state.reader.take()
+        };
+        self.data_published(waiter);
+        Result.Ok(())
+    }
+
+    fn take_oldest(&self) -> Maybe<T> {
+        let cap = match self.capacity { Maybe.Some(n) => n, Maybe.None => return Maybe.None };
+        let oldest: Maybe<T> = {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            if state.queue.len() < cap || self.closed.load(MemoryOrdering.Acquire) { return Maybe.None; }
+            state.queue.pop_front()
+        };
+        if oldest.is_some() { self.slots_freed(1); }
+        oldest
+    }
+
+    fn try_take(&self) -> Result<T, TryRecvError> {
+        let event: Maybe<T> = {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            let event: Maybe<T> = state.queue.pop_front();
+            if event.is_none() && self.closed.load(MemoryOrdering.Acquire) {
+                return Result.Err(TryRecvError.Disconnected);
+            }
+            event
+        };
+        match event {
+            Maybe.Some(value) => { self.slots_freed(1); Result.Ok(value) },
+            Maybe.None => Result.Err(TryRecvError.Empty),
+        }
+    }
+
+    fn drain_into(&self, out: &mut List<T>, max: Int) -> Int {
+        let mut n = 0;
+        {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            while n < max {
+                match state.queue.pop_front() {
+                    Maybe.Some(value) => { out.push(value); n += 1; }
+                    Maybe.None => break,
+                }
+            }
+        }
+        self.slots_freed(n);
+        n
+    }
+
+    fn take_batch(&self, max: Int) -> List<T> {
+        if max <= 0 { return List.new(); }
+        loop {
+            let seq = self.data_seq.load(MemoryOrdering.Acquire);
+            let out: List<T> = {
+                let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+                let batch: List<T> = state.queue.drain_front(max);
+                if batch.is_empty() && self.closed.load(MemoryOrdering.Acquire) { return batch; }
+                batch
+            };
+            if !out.is_empty() { self.slots_freed(out.len()); return out; }
+            park_channel(&self.data_seq, seq);
+        }
+    }
+
+    fn slots_freed(&self, count: Int) {
+        if count <= 0 || self.capacity.is_none() { return; }
+        self.space_seq.fetch_add(1, MemoryOrdering.Release);
+        self.space_seq.wake_waiters(count as UInt32);
+        self.wake_senders();
+    }
+
+    fn wake_senders(&self) {
+        let mut pending = {
+            let state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            state.senders.len()
+        };
+        while pending > 0 {
+            let sender: Maybe<ChannelWatch> = {
+                let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+                state.senders.pop_front()
+            };
+            match &sender { Maybe.Some(watch) => watch.waker.wake_by_ref(), Maybe.None => return }
+            pending -= 1;
+        }
+    }
+
+    fn wake_readers(&self) {
+        let mut pending = {
+            let state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            state.readers.len()
+        };
+        while pending > 0 {
+            let reader: Maybe<ChannelWatch> = {
+                let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+                state.readers.pop_front()
+            };
+            match &reader { Maybe.Some(watch) => watch.waker.wake_by_ref(), Maybe.None => return }
+            pending -= 1;
+        }
+    }
+
+    fn data_published(&self, waiter: Maybe<Waker>) {
+        self.data_seq.fetch_add(1, MemoryOrdering.Release);
+        self.data_seq.wake_waiters(1);
+        self.wake_readers();
+        if let Maybe.Some(waker) = &waiter { waker.wake_by_ref(); }
+    }
+
+    fn close_receiver(&self) {
+        let reader: Maybe<Waker> = {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            if self.closed.swap(true, MemoryOrdering.AcqRel) { return; }
+            state.reader.take()
+        };
+        self.space_seq.fetch_add(1, MemoryOrdering.Release);
+        self.space_seq.wake_waiters(0x7fffffff);
+        self.data_published(reader);
+        self.wake_senders();
+        loop {
+            let watch: Maybe<ChannelWatch> = {
+                let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+                state.close_waiters.pop()
+            };
+            match &watch { Maybe.Some(entry) => entry.waker.wake_by_ref(), Maybe.None => break }
+        }
+    }
+
+    fn poll_shared(&self, ticket: &Shared<AtomicBool>, cx: &mut Context) -> Poll<Maybe<T>> {
+        if ticket.get().load(MemoryOrdering.Relaxed) { panic("receive future polled after completion"); }
+        let watch = ChannelWatch { ticket: ticket.clone(), waker: cx.waker().clone() };
+        let mut previous: Maybe<ChannelWatch> = Maybe.None;
+        let item: Maybe<T> = {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            if let Maybe.Some(i) = pending_watcher(&state.readers, ticket) { previous = state.readers.remove(i); }
+            let item: Maybe<T> = state.queue.pop_front();
+            if item.is_some() || self.closed.load(MemoryOrdering.Acquire) {
+                ticket.get().store(true, MemoryOrdering.Relaxed);
+            } else {
+                state.readers.push_back(watch);
+            }
+            item
+        };
+        drop(previous);
+        if !ticket.get().load(MemoryOrdering.Relaxed) { return Poll.Pending; }
+        if item.is_some() { self.slots_freed(1); }
+        Poll.Ready(item)
+    }
+
+    fn cancel_reader(&self, ticket: &Shared<AtomicBool>) {
+        let removed: Maybe<ChannelWatch> = {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            match pending_watcher(&state.readers, ticket) { Maybe.Some(i) => state.readers.remove(i), Maybe.None => Maybe.None }
+        };
+        drop(removed);
+    }
+
+    fn offer(&self, message: &mut Maybe<T>, next: ChannelWatch) -> ChannelOffer {
+        let mut previous: Maybe<ChannelWatch> = Maybe.None;
+        let waiter: Maybe<Waker> = {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            if let Maybe.Some(i) = pending_watcher(&state.senders, &next.ticket) { previous = state.senders.remove(i); }
+            if self.closed.load(MemoryOrdering.Acquire) { return ChannelOffer.Closed; }
+            if let Maybe.Some(cap) = self.capacity {
+                if state.queue.len() >= cap { state.senders.push_back(next); return ChannelOffer.Full; }
+            }
+            match message.take() {
+                Maybe.Some(value) => state.queue.push_back(value),
+                Maybe.None => panic("send future polled after completion"),
+            }
+            state.reader.take()
+        };
+        drop(previous);
+        self.data_published(waiter);
+        ChannelOffer.Sent
+    }
+
+    fn cancel_sender(&self, ticket: &Shared<AtomicBool>) {
+        let removed: Maybe<ChannelWatch> = {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            match pending_watcher(&state.senders, ticket) { Maybe.Some(i) => state.senders.remove(i), Maybe.None => Maybe.None }
+        };
+        drop(removed);
+    }
+
+    fn poll_receive(&self, cx: &mut Context) -> Poll<Maybe<T>> {
+        let next = cx.waker().clone();
+        let mut previous: Maybe<Waker> = Maybe.None;
+        let event: Maybe<T> = {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            let event: Maybe<T> = state.queue.pop_front();
+            if event.is_none() {
+                if self.closed.load(MemoryOrdering.Acquire) { return Poll.Ready(Maybe.None); }
+                previous = state.reader.replace(next);
+            }
+            event
+        };
+        drop(previous);
+        if event.is_none() { return Poll.Pending; }
+        self.slots_freed(1);
+        Poll.Ready(event)
+    }
+}
 
 // =============================================================================
 // Sender<T>
@@ -254,39 +475,15 @@ implement<T> Sender<T> {
     // frees (or channel closes). Use `send_async(value).await` for the
     // async equivalent that yields to the executor instead of blocking.
     public fn send(&self, value: T) -> Result<(), SendError<T>> {
-        if self.inner.closed.load(MemoryOrdering.Acquire) {
-            return Result.Err(SendError(value));
-        }
-
+        let mut pending = value;
         loop {
-            let seq = self.inner.notify_seq.load(MemoryOrdering.Acquire);
-
-            let mut guard = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-            // Bounded-capacity check under the same lock as the push — no TOCTOU.
-            if let Maybe.Some(cap) = self.inner.capacity {
-                if guard.len() >= cap {
-                    drop(guard);
-                    if self.inner.closed.load(MemoryOrdering.Acquire) {
-                        return Result.Err(SendError(value));
-                    }
-                    // Wait until a receiver pops.
-                    let _ = sys_futex_wait(&self.inner.notify_seq.value, seq, Maybe.None);
-                    continue;
-                }
+            let seq = self.inner.space_seq.load(MemoryOrdering.Acquire);
+            match self.try_send(pending) {
+                Result.Ok(()) => return Result.Ok(()),
+                Result.Err(TrySendError.Disconnected(value)) => return Result.Err(SendError(value)),
+                Result.Err(TrySendError.Full(value)) => { pending = value; }
             }
-
-            guard.push_back(value);
-            drop(guard);
-
-            self.inner.notify_seq.fetch_add(1, MemoryOrdering.Release);
-            let _ = sys_futex_wake(&self.inner.notify_seq.value, 1);
-
-            let waker_guard = self.inner.receiver_waker.lock().unwrap_or_else(|p| p.into_inner());
-            if let Maybe.Some(waker) = waker_guard.as_ref() {
-                waker.wake_by_ref();
-            }
-
-            return Result.Ok(());
+            park_channel(&self.inner.space_seq, seq);
         }
     }
 
@@ -296,7 +493,7 @@ implement<T> Sender<T> {
         SendFut {
             inner: self.inner.clone(),
             value: Maybe.Some(value),
-            waker_registered: false,
+            ticket: Shared.new(AtomicBool.new(false)),
         }
     }
 
@@ -349,50 +546,14 @@ implement<T> Sender<T> {
     // Try to send without waiting. Capacity-check + push under one lock
     // to avoid TOCTOU between check and push.
     public fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
-        if self.inner.closed.load(MemoryOrdering.Acquire) {
-            return Result.Err(TrySendError.Disconnected(value));
-        }
-
-        let mut guard = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-
-        if let Maybe.Some(cap) = self.inner.capacity {
-            if guard.len() >= cap {
-                return Result.Err(TrySendError.Full(value));
-            }
-        }
-
-        guard.push_back(value);
-        drop(guard);
-
-        self.inner.notify_seq.fetch_add(1, MemoryOrdering.Release);
-        let _ = sys_futex_wake(&self.inner.notify_seq.value, 1);
-
-        let waker_guard = self.inner.receiver_waker.lock().unwrap_or_else(|p| p.into_inner());
-        if let Maybe.Some(waker) = waker_guard.as_ref() {
-            waker.wake_by_ref();
-        }
-
-        Result.Ok(())
+        self.inner.get().try_push(value)
     }
 
     /// Remove the oldest pending message only when this bounded queue is full.
     /// A producer can perform expensive merging after the queue lock is released.
     /// A removed slot is also made available to other waiting senders.
     public fn take_oldest_if_full(&self) -> Maybe<T> {
-        let cap = match self.inner.capacity { Maybe.Some(n) => n, Maybe.None => return Maybe.None };
-        let mut guard = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.len() < cap || self.inner.closed.load(MemoryOrdering.Acquire) { return Maybe.None; }
-        let oldest = guard.pop_front();
-        drop(guard);
-        if oldest.is_some() {
-            self.inner.notify_seq.fetch_add(1, MemoryOrdering.Release);
-            let _ = sys_futex_wake(&self.inner.notify_seq.value, 1);
-            let mut wakers = self.inner.sender_wakers.lock().unwrap_or_else(|p| p.into_inner());
-            let next = wakers.pop();
-            drop(wakers);
-            if let Maybe.Some(waker) = next { waker.wake(); }
-        }
-        oldest
+        self.inner.get().take_oldest()
     }
 
     // Alias for is_closed — matches tokio naming.
@@ -403,7 +564,7 @@ implement<T> Sender<T> {
     // Future that resolves when the channel closes (all senders or receiver
     // dropped). Composable with `select { ... }` on the sender side.
     public fn closed(&self) -> ChannelClosed<T> {
-        ChannelClosed { inner: self.inner.clone() }
+        ChannelClosed { inner: self.inner.clone(), ticket: Shared.new(AtomicBool.new(false)) }
     }
 
     // Check if receiver has been dropped.
@@ -414,12 +575,12 @@ implement<T> Sender<T> {
 
     // Get number of messages in channel.
     public fn len(&self) -> Int {
-        self.inner.queue.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.inner.get().buffered()
     }
 
     // Check if channel is empty.
     public fn is_empty(&self) -> Bool {
-        self.inner.queue.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+        self.inner.get().buffered() == 0
     }
 
     // Get capacity (Maybe.None for unbounded).
@@ -433,7 +594,7 @@ implement<T> Sender<T> {
     // and L2 rendezvous/bounded test scenarios that gate `send` on space.
     public fn is_full(&self) -> Bool {
         match self.inner.capacity {
-            Maybe.Some(cap) => self.inner.queue.lock().unwrap_or_else(|p| p.into_inner()).len() >= cap,
+            Maybe.Some(cap) => self.inner.get().buffered() >= cap,
             Maybe.None => false,
         }
     }
@@ -475,20 +636,7 @@ implement<T> Drop for Sender<T> {
     /// on the "I'm last" observation.
     fn drop(&mut self) {
         let count = self.inner.sender_count.fetch_sub(1, MemoryOrdering.AcqRel) - 1;
-        if count == 0 {
-            // Last sender dropped - close channel
-            self.inner.closed.store(true, MemoryOrdering.Release);
-
-            // Wake receiver via futex so it notices closure
-            self.inner.notify_seq.fetch_add(1, MemoryOrdering.Release);
-            let _ = sys_futex_wake(&self.inner.notify_seq.value, 1);
-
-            // Also wake async receiver
-            let waker_guard = self.inner.receiver_waker.lock().unwrap_or_else(|p| p.into_inner());
-            if let Maybe.Some(waker) = waker_guard.as_ref() {
-                waker.wake_by_ref();
-            }
-        }
+        if count == 0 { self.inner.get().close_receiver(); }
     }
 }
 
@@ -497,7 +645,7 @@ implement<T> Drop for Sender<T> {
 // =============================================================================
 
 // Receiving end of a channel. Only one receiver per channel.
-public type Receiver<T> is {
+public type affine Receiver<T> is {
     inner: Shared<ChannelInner<T>>,
 };
 
@@ -505,96 +653,45 @@ implement<T> Receiver<T> {
     // Receive value, blocking via futex if empty.
     public fn recv(&mut self) -> Maybe<T> {
         loop {
-            // Snapshot notification counter before checking queue
-            let seq = self.inner.notify_seq.load(MemoryOrdering.Acquire);
-
-            let mut guard = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-            if let Maybe.Some(value) = guard.pop_front() {
-                // Wake a waiting sender
-                let mut wakers = self.inner.sender_wakers.lock().unwrap_or_else(|p| p.into_inner());
-                if let Maybe.Some(waker) = wakers.pop() {
-                    waker.wake();
-                }
-                return Maybe.Some(value);
+            let seq = self.inner.data_seq.load(MemoryOrdering.Acquire);
+            match self.try_recv() {
+                Result.Ok(value) => return Maybe.Some(value),
+                Result.Err(TryRecvError.Disconnected) => return Maybe.None,
+                Result.Err(TryRecvError.Empty) => park_channel(&self.inner.data_seq, seq),
             }
-
-            // Check if closed
-            if self.inner.closed.load(MemoryOrdering.Acquire) {
-                return Maybe.None;
-            }
-
-            // Release lock before blocking
-            drop(guard);
-
-            // Block until a sender increments notify_seq — real OS sleep
-            let _ = sys_futex_wait(&self.inner.notify_seq.value, seq, Maybe.None);
         }
     }
 
-    // Try to receive without waiting.
     public fn try_recv(&mut self) -> Result<T, TryRecvError> {
-        let mut guard = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.pop_front() {
-            Maybe.Some(value) => Result.Ok(value),
-            Maybe.None => {
-                if self.inner.closed.load(MemoryOrdering.Acquire) {
-                    Result.Err(TryRecvError.Disconnected)
-                } else {
-                    Result.Err(TryRecvError.Empty)
-                }
-            }
-        }
+        self.inner.get().try_take()
     }
 
     // Check if channel is closed && empty.
     public fn is_closed(&self) -> Bool {
-        self.inner.closed.load(MemoryOrdering.Relaxed) && self.inner.queue.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+        self.inner.closed.load(MemoryOrdering.Relaxed) && self.inner.get().buffered() == 0
     }
 
     // Get number of messages in channel.
     public fn len(&self) -> Int {
-        self.inner.queue.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.inner.get().buffered()
     }
 
     // Check if channel is empty.
     public fn is_empty(&self) -> Bool {
-        self.inner.queue.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+        self.inner.get().buffered() == 0
     }
 
     // Close the channel, preventing further sends.
-    public fn close(&mut self) {
-        self.inner.closed.store(true, MemoryOrdering.Release);
-    }
+    public fn close(&mut self) { self.inner.get().close_receiver(); }
 }
 
 implement<T> Future for Receiver<T> {
     type Output = Maybe<T>;
-
-    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<T>> {
-        // Try to receive
-        let mut guard = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-        if let Maybe.Some(value) = guard.pop_front() {
-            return Poll.Ready(Maybe.Some(value));
-        }
-
-        // Check if closed
-        if self.inner.closed.load(MemoryOrdering.Acquire) {
-            return Poll.Ready(Maybe.None);
-        }
-
-        // Register waker for when data arrives
-        let mut waker_guard = self.inner.receiver_waker.lock().unwrap_or_else(|p| p.into_inner());
-        *waker_guard = Maybe.Some(cx.waker().clone());
-
-        Poll.Pending
-    }
+    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<T>> { self.inner.get().poll_receive(cx) }
 }
 
 implement<T> Drop for Receiver<T> {
-    fn drop(&mut self) {
-        // Close channel
-        self.inner.closed.store(true, MemoryOrdering.Release);
-    }
+    fn drop(&mut self) { self.inner.get().close_receiver(); }
 }
 
 implement<T> Debug for Receiver<T> {
@@ -608,15 +705,7 @@ implement<T> Receiver<T> {
     // `out` via push_back; returns number of items drained. Zero indicates
     // empty-and-still-open or closed — distinguish via `is_closed`.
     public fn recv_many(&mut self, out: &mut List<T>, max: Int) -> Int {
-        let mut guard = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-        let mut n = 0;
-        while n < max {
-            match guard.pop_front() {
-                Maybe.Some(value) => { out.push(value); n = n + 1; }
-                Maybe.None => break,
-            }
-        }
-        n
+        self.inner.get().drain_into(out, max)
     }
 
     // Async batch-receive: blocks until at least one item is available (via
@@ -629,38 +718,16 @@ implement<T> Receiver<T> {
     // best-effort drain — it wakes exactly once per batch rather than
     // spinning on an empty queue.
     public fn recv_batch(&mut self, max: Int) -> List<T> {
-        let mut out: List<T> = List.new();
-        if max <= 0 { return out; }
-        loop {
-            let seq = self.inner.notify_seq.load(MemoryOrdering.Acquire);
-            let mut guard = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.len() > 0 {
-                let mut n = 0;
-                while n < max {
-                    match guard.pop_front() {
-                        Maybe.Some(value) => { out.push(value); n = n + 1; }
-                        Maybe.None => break,
-                    }
-                }
-                // Wake one waiting sender per popped item-class — same
-                // policy as recv(): a single wake is sufficient because
-                // futex_wake with count=1 is coalesced; the sender loop
-                // re-snapshots on wake.
-                let mut wakers = self.inner.sender_wakers.lock().unwrap_or_else(|p| p.into_inner());
-                if let Maybe.Some(waker) = wakers.pop() { waker.wake(); }
-                return out;
-            }
-            if self.inner.closed.load(MemoryOrdering.Acquire) {
-                return out;
-            }
-            drop(guard);
-            let _ = sys_futex_wait(&self.inner.notify_seq.value, seq, Maybe.None);
-        }
+        self.inner.get().take_batch(max)
     }
 
     // Explicit awaitable recv future (same semantics as using Receiver as
     // a Future directly, but more readable in select-bodies).
     public fn recv_fut(&mut self) -> RecvFut<T> {
+        self.receive_future()
+    }
+
+    fn receive_future(&self) -> RecvFut<T> {
         RecvFut { inner: self.inner.clone() }
     }
 
@@ -681,40 +748,22 @@ implement<T> Stream for Receiver<T> {
     type Item = T;
 
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<T>> {
-        let mut guard = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-        if let Maybe.Some(value) = guard.pop_front() {
-            let mut wakers = self.inner.sender_wakers.lock().unwrap_or_else(|p| p.into_inner());
-            if let Maybe.Some(waker) = wakers.pop() {
-                waker.wake();
-            }
-            return Poll.Ready(Maybe.Some(value));
-        }
-
-        if self.inner.closed.load(MemoryOrdering.Acquire) {
-            return Poll.Ready(Maybe.None);
-        }
-
-        let mut waker_guard = self.inner.receiver_waker.lock().unwrap_or_else(|p| p.into_inner());
-        *waker_guard = Maybe.Some(cx.waker().clone());
-        Poll.Pending
+        self.inner.get().poll_receive(cx)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
-        let g = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-        (g.len(), self.inner.capacity)
+        let state = lock_channel_state(&self.inner.state);
+        (state.queue.len(), self.inner.capacity)
     }
 }
 
-// AsyncIterator<Item = T> — for-await loop target. Stream ∘ StreamNext
-// bridge; zero-extra allocation. (A blanket `impl<S: Stream> AsyncIterator
-// for S` would collapse this, but current compiler can't project `S.Item`
-// through blanket impls — see core/async/async_iterator.vr.)
+// Iteration uses the same pending receive as a direct await.
 implement<T> AsyncIterator for Receiver<T> {
     type Item = T;
 
     @inline
     async fn next(&mut self) -> Maybe<T> {
-        StreamNext { stream: self }.await
+        self.recv_fut().await
     }
 }
 
@@ -722,55 +771,60 @@ implement<T> AsyncIterator for Receiver<T> {
 // SendFut<T> — async-backpressure future for bounded channels
 // =============================================================================
 
-public type SendFut<T> is {
+public type affine SendFut<T> is {
     inner: Shared<ChannelInner<T>>,
     value: Maybe<T>,
-    waker_registered: Bool,
+    ticket: Shared<AtomicBool>,
 };
 
 implement<T> Future for SendFut<T> {
     type Output = Result<(), SendError<T>>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<(), SendError<T>>> {
-        if self.inner.closed.load(MemoryOrdering.Acquire) {
-            let v = self.value.take()
-                .expect("SendFut.poll: self.value is_some until first successful poll consumes it");
-            return Poll.Ready(Result.Err(SendError(v)));
+        let SendFut { inner, value, ticket } = self;
+        if value.is_none() { panic("send future polled after completion"); }
+        let watch = ChannelWatch { ticket: ticket.clone(), waker: cx.waker().clone() };
+        match inner.get().offer(value, watch) {
+            ChannelOffer.Sent => Poll.Ready(Result.Ok(())),
+            ChannelOffer.Full => Poll.Pending,
+            ChannelOffer.Closed => match value.take() {
+                Maybe.Some(value) => Poll.Ready(Result.Err(SendError(value))),
+                Maybe.None => unreachable(),
+            },
         }
-
-        let mut guard = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-
-        if let Maybe.Some(cap) = self.inner.capacity {
-            if guard.len() >= cap {
-                if !self.waker_registered {
-                    let mut wakers = self.inner.sender_wakers.lock().unwrap_or_else(|p| p.into_inner());
-                    wakers.push(cx.waker().clone());
-                    self.waker_registered = true;
-                }
-                return Poll.Pending;
-            }
-        }
-
-        let v = self.value.take()
-            .expect("SendFut.poll: self.value is_some until first successful poll consumes it");
-        guard.push_back(v);
-        drop(guard);
-
-        self.inner.notify_seq.fetch_add(1, MemoryOrdering.Release);
-        let _ = sys_futex_wake(&self.inner.notify_seq.value, 1);
-
-        let waker_guard = self.inner.receiver_waker.lock().unwrap_or_else(|p| p.into_inner());
-        if let Maybe.Some(waker) = waker_guard.as_ref() {
-            waker.wake_by_ref();
-        }
-
-        Poll.Ready(Result.Ok(()))
     }
+}
+
+implement<T> Drop for SendFut<T> {
+    fn drop(&mut self) { if self.value.is_some() { self.inner.get().cancel_sender(&self.ticket); } }
 }
 
 // =============================================================================
 // RecvFut<T> — explicit awaitable recv future
 // =============================================================================
+
+// Multiple callers share this one receiving endpoint. Each pending read owns
+// its registration; the channel lock selects exactly one reader per item.
+public(in core) type affine SerializedReceiver<T> is { receiver: Receiver<T> };
+
+implement<T> SerializedReceiver<T> {
+    public(in core) fn new(receiver: Receiver<T>) -> SerializedReceiver<T> { SerializedReceiver { receiver } }
+
+    public(in core) fn recv(&self) -> SerializedRecvFut<T> {
+        SerializedRecvFut { inner: self.receiver.inner.clone(), ticket: Shared.new(AtomicBool.new(false)) }
+    }
+}
+
+public(in core) type affine SerializedRecvFut<T> is { inner: Shared<ChannelInner<T>>, ticket: Shared<AtomicBool> };
+
+implement<T> Future for SerializedRecvFut<T> {
+    type Output = Maybe<T>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<T>> { self.inner.get().poll_shared(&self.ticket, cx) }
+}
+
+implement<T> Drop for SerializedRecvFut<T> {
+    fn drop(&mut self) { self.inner.get().cancel_reader(&self.ticket); }
+}
 
 public type RecvFut<T> is {
     inner: Shared<ChannelInner<T>>,
@@ -780,22 +834,7 @@ implement<T> Future for RecvFut<T> {
     type Output = Maybe<T>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<T>> {
-        let mut guard = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-        if let Maybe.Some(value) = guard.pop_front() {
-            let mut wakers = self.inner.sender_wakers.lock().unwrap_or_else(|p| p.into_inner());
-            if let Maybe.Some(waker) = wakers.pop() {
-                waker.wake();
-            }
-            return Poll.Ready(Maybe.Some(value));
-        }
-
-        if self.inner.closed.load(MemoryOrdering.Acquire) {
-            return Poll.Ready(Maybe.None);
-        }
-
-        let mut waker_guard = self.inner.receiver_waker.lock().unwrap_or_else(|p| p.into_inner());
-        *waker_guard = Maybe.Some(cx.waker().clone());
-        Poll.Pending
+        self.inner.get().poll_receive(cx)
     }
 }
 
@@ -803,20 +842,43 @@ implement<T> Future for RecvFut<T> {
 // ChannelClosed<T> — sender-side awaitable for disconnect detection
 // =============================================================================
 
-public type ChannelClosed<T> is {
-    inner: Shared<ChannelInner<T>>,
-};
+public type affine ChannelClosed<T> is { inner: Shared<ChannelInner<T>>, ticket: Shared<AtomicBool> };
 
 implement<T> Future for ChannelClosed<T> {
     type Output = ();
 
     fn poll(&mut self, cx: &mut Context) -> Poll<()> {
-        if self.inner.closed.load(MemoryOrdering.Acquire) {
-            return Poll.Ready(());
-        }
-        let mut waker_guard = self.inner.receiver_waker.lock().unwrap_or_else(|p| p.into_inner());
-        *waker_guard = Maybe.Some(cx.waker().clone());
+        let next = ChannelWatch { ticket: self.ticket.clone(), waker: cx.waker().clone() };
+        let previous: Maybe<ChannelWatch> = {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.inner.state);
+            if self.inner.closed.load(MemoryOrdering.Acquire) { return Poll.Ready(()); }
+            match state.close_watcher(&self.ticket) {
+                Maybe.Some(i) => {
+                    let previous = state.close_waiters.swap_remove(i);
+                    state.close_waiters.push(next);
+                    Maybe.Some(previous)
+                },
+                Maybe.None => {
+                    state.close_waiters.push(next);
+                    Maybe.None
+                }
+            }
+        };
+        drop(previous);
         Poll.Pending
+    }
+}
+
+implement<T> Drop for ChannelClosed<T> {
+    fn drop(&mut self) {
+        let removed: Maybe<ChannelWatch> = {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.inner.state);
+            match state.close_watcher(&self.ticket) {
+                Maybe.Some(i) => Maybe.Some(state.close_waiters.swap_remove(i)),
+                Maybe.None => Maybe.None,
+            }
+        };
+        drop(removed);
     }
 }
 
@@ -988,20 +1050,10 @@ implement Deref for ChannelInner {
 
 // Create unbounded channel.
 public fn channel<T>() -> (Sender<T>, Receiver<T>) {
-    // Typed locals + mounted-name statics: the relative qualified form
-    // `sync.mutex.Mutex.new(Maybe.None as Maybe<Waker>)` mis-lowers at
-    // runtime (NPE inside the constructor) — cast-typed variant
-    // literals and relative module paths are both fragile here.
-    let no_waker: Maybe<Waker> = Maybe.None;
-    let no_wakers: List<Waker> = List.new();
+    let initial: ChannelState<T> = ChannelState { queue: Deque.new(), reader: Maybe.None, readers: Deque.new(), senders: Deque.new(), close_waiters: List.new() };
     let state: ChannelInner<T> = ChannelInner {
-        queue: Mutex.new(Deque.new()),
-        capacity: Maybe.None,
-        closed: AtomicBool.new(false),
-        sender_count: AtomicInt.new(1),
-        receiver_waker: Mutex.new(no_waker),
-        sender_wakers: Mutex.new(no_wakers),
-        notify_seq: AtomicInt.new(0),
+        state: Mutex.new(initial), capacity: Maybe.None, closed: AtomicBool.new(false),
+        sender_count: AtomicInt.new(1), data_seq: AtomicU32.new(0), space_seq: AtomicU32.new(0),
     };
     let inner = Shared.new(state);
 
@@ -1012,16 +1064,10 @@ public fn channel<T>() -> (Sender<T>, Receiver<T>) {
 public fn bounded<T>(capacity: Int) -> (Sender<T>, Receiver<T>) {
     assert(capacity > 0, "Channel capacity must be positive");
 
-    let no_waker: Maybe<Waker> = Maybe.None;
-    let no_wakers: List<Waker> = List.new();
+    let initial: ChannelState<T> = ChannelState { queue: Deque.with_capacity(capacity), reader: Maybe.None, readers: Deque.new(), senders: Deque.new(), close_waiters: List.new() };
     let state: ChannelInner<T> = ChannelInner {
-        queue: Mutex.new(Deque.with_capacity(capacity)),
-        capacity: Maybe.Some(capacity),
-        closed: AtomicBool.new(false),
-        sender_count: AtomicInt.new(1),
-        receiver_waker: Mutex.new(no_waker),
-        sender_wakers: Mutex.new(no_wakers),
-        notify_seq: AtomicInt.new(0),
+        state: Mutex.new(initial), capacity: Maybe.Some(capacity), closed: AtomicBool.new(false),
+        sender_count: AtomicInt.new(1), data_seq: AtomicU32.new(0), space_seq: AtomicU32.new(0),
     };
     let inner = Shared.new(state);
 

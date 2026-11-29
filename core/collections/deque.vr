@@ -635,6 +635,19 @@ implement<T> Deque<T> {
         result
     }
 
+    /// Move up to max elements from the front, preserving their order.
+    public(in core) fn drain_front(&mut self, max: Int) -> List<T> {
+        let count = if max < 0 { 0 } else { self.len.min(max) };
+        let mut result: List<T> = List.with_capacity(count);
+        while result.len() < count {
+            let value = unsafe { deque_storage_take(self, self.head) };
+            self.head = self.wrap_index(self.head + 1);
+            self.len -= 1;
+            result.push(value);
+        }
+        result
+    }
+
     /// Create a deque from a List.
     public fn from_list(list: &List<T>) -> Deque<T>
     where T: Clone

@@ -60,7 +60,8 @@ pub fn module_with_rosters(path: &str, probe: &str, rosters: &[&str]) -> verum_v
 }
 
 pub fn probe_source(name: &str) -> String {
-    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap()
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../verum_vbc/tests/fixtures");
+    std::fs::read_to_string(fixtures.join(name)).unwrap()
 }
 
 pub fn check_both_images(module: verum_vbc::VbcModule, probe: &str, expected: i64) {
