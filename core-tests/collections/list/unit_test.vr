@@ -1127,38 +1127,50 @@ fn test_list_try_push_succeeds_under_normal_growth() {
 @test
 fn test_list_get_mut_in_bounds_returns_some() {
     let mut xs: List<Int> = [10, 20, 30];
-    let v = xs.get_mut(1);
-    assert_eq(v, Maybe.Some(20));
+    match xs.get_mut(1) {
+        Maybe.Some(item) => *item = *item + 3,
+        Maybe.None => panic("missing middle element"),
+    };
+    assert_eq(xs[1], 23);
 }
 
 @test
 fn test_list_get_mut_out_of_bounds_returns_none() {
     let mut xs: List<Int> = [1, 2, 3];
-    assert_eq(xs.get_mut(99), Maybe.None);
+    assert(xs.get_mut(-1) is Maybe.None);
+    assert(xs.get_mut(99) is Maybe.None);
 }
 
 @test
 fn test_list_first_mut_of_non_empty() {
     let mut xs: List<Int> = [10, 20, 30];
-    assert_eq(xs.first_mut(), Maybe.Some(10));
+    match xs.first_mut() {
+        Maybe.Some(item) => *item = *item + 1,
+        Maybe.None => panic("missing first element"),
+    };
+    assert_eq(xs[0], 11);
 }
 
 @test
 fn test_list_first_mut_of_empty_is_none() {
     let mut xs: List<Int> = [];
-    assert_eq(xs.first_mut(), Maybe.None);
+    assert(xs.first_mut() is Maybe.None);
 }
 
 @test
 fn test_list_last_mut_of_non_empty() {
     let mut xs: List<Int> = [10, 20, 30];
-    assert_eq(xs.last_mut(), Maybe.Some(30));
+    match xs.last_mut() {
+        Maybe.Some(item) => *item = *item + 2,
+        Maybe.None => panic("missing last element"),
+    };
+    assert_eq(xs[2], 32);
 }
 
 @test
 fn test_list_last_mut_of_empty_is_none() {
     let mut xs: List<Int> = [];
-    assert_eq(xs.last_mut(), Maybe.None);
+    assert(xs.last_mut() is Maybe.None);
 }
 
 // =============================================================================

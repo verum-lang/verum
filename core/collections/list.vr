@@ -326,17 +326,11 @@ implement<T> List<T> {
         }
     }
 
-    // Get mutable element by index (returns copy of element value).
+    /// Borrow the element exclusively, or return None if the index is out of bounds.
     @inline(always)
-    public fn get_mut(&mut self, idx: Int) -> Maybe<T> {
-        // Route through `self.get(idx)` which is intercept-routed
-        // through the canonical [len@0, cap@1, backing_ptr@2] layout
-        // (see `method_dispatch.rs`). The historical raw
-        // `*self.ptr.offset(idx)` returned bytes from the heap object
-        // header (codegen resolves `self.ptr` to the start of the
-        // backing heap object, not past `OBJECT_HEADER_SIZE`). Same
-        // defect class as `pop_front` / `split_off`.
-        self.get(idx)
+    public fn get_mut(&mut self, idx: Int) -> Maybe<&mut T> {
+        if idx < 0 || idx >= self.len { return Maybe.None; }
+        Maybe.Some(&mut self[idx])
     }
 
     // Set element at index.
@@ -380,18 +374,15 @@ implement<T> List<T> {
 
     // First element mutable.
     @inline(always)
-    public fn first_mut(&mut self) -> Maybe<T> {
+    public fn first_mut(&mut self) -> Maybe<&mut T> {
         self.get_mut(0)
     }
 
     // Last element mutable.
     @inline(always)
-    public fn last_mut(&mut self) -> Maybe<T> {
-        if self.len > 0 {
-            self.get_mut(self.len - 1)
-        } else {
-            Maybe.None
-        }
+    public fn last_mut(&mut self) -> Maybe<&mut T> {
+        let idx = self.len - 1;
+        self.get_mut(idx)
     }
 
     // =========================================================================

@@ -189,6 +189,9 @@ pub fn source_module_with_dependencies(
                     [
                         "new",
                         "len",
+                        "get_mut",
+                        "first_mut",
+                        "last_mut",
                         "capacity",
                         "reserve",
                         "shrink_to_fit",

@@ -3,6 +3,44 @@
 #[path = "fixtures/list_storage.rs"]
 mod list_storage;
 
+#[test]
+fn safe_optional_mutation_updates_exact_slots_in_packed_and_record_lists() {
+    let client = r#"
+        type Item is { value: Int };
+        fn probe() -> Int {
+            let mut bytes: List<Byte> = [17_u8, 35_u8, 201_u8];
+            assert(bytes.get_mut(-1) is Maybe.None);
+            assert(bytes.get_mut(3) is Maybe.None);
+            match bytes.first_mut() {
+                Maybe.Some(b) => *b = *b + 1_u8, Maybe.None => return 1,
+            };
+            match bytes.get_mut(1) {
+                Maybe.Some(b) => *b = *b + 2_u8, Maybe.None => return 2,
+            };
+            match bytes.last_mut() {
+                Maybe.Some(b) => *b = *b + 3_u8, Maybe.None => return 3,
+            };
+            assert(bytes[0] == 18_u8 && bytes[1] == 37_u8 && bytes[2] == 204_u8);
+            let mut records: List<Item> = List.new();
+            assert(records.first_mut() is Maybe.None && records.last_mut() is Maybe.None);
+            records.push(Item { value: 11 }); records.push(Item { value: 42 });
+            match records.last_mut() {
+                Maybe.Some(item) => item.value = 73, Maybe.None => return 4,
+            };
+            assert(records[0].value == 11);
+            records[1].value
+        }
+    "#;
+    let module = list_storage::compile(client, false);
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+    for image in [module, decoded] {
+        let entry = image.find_function_by_name("probe").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+}
+
 fn execute(source: &str) -> i64 {
     execute_with_method_names(source, true)
 }
