@@ -1321,6 +1321,9 @@ impl Default for UniverseContext {
 pub(crate) enum ReferenceOrigin {
     Parameter,
     Exact(crate::ty::RecordReceiver),
+    /// The address lies inside this storage. A dynamic element index gives a
+    /// lifetime bound, but cannot identify a field for writes or type witnesses.
+    Interior(crate::ty::RecordReceiver),
     /// An immutable raw pointer still designates these observed managed places.
     /// Its value does not itself carry a managed loan.
     RawAddress(Box<[crate::ty::RecordReceiver]>),
@@ -1395,7 +1398,7 @@ impl RecordPlace {
     /// A store into a reference slot can replace the reference itself.
     /// Its previous referent remains a candidate on paths that skip the store.
     fn may_replace_reference(&mut self) {
-        if let Some(ReferenceOrigin::Exact(origin)) = &self.reference {
+        if let Some(ReferenceOrigin::Exact(origin) | ReferenceOrigin::Interior(origin)) = &self.reference {
             self.reference = Some(ReferenceOrigin::Candidates(Box::new([origin.clone()])));
         }
     }
@@ -1929,7 +1932,7 @@ impl TypeEnv {
         if reference {
             match place.reference.as_ref()? {
                 ReferenceOrigin::Exact(source) => return Some(source.clone()),
-                ReferenceOrigin::RawAddress(_) | ReferenceOrigin::Candidates(_) | ReferenceOrigin::OwnedPayload(_)
+                ReferenceOrigin::Interior(_) | ReferenceOrigin::RawAddress(_) | ReferenceOrigin::Candidates(_) | ReferenceOrigin::OwnedPayload(_)
                 | ReferenceOrigin::OwnedRecord { .. } => return None,
                 ReferenceOrigin::Parameter => {}
             }
@@ -1949,6 +1952,7 @@ impl TypeEnv {
             Some(ReferenceOrigin::Parameter | ReferenceOrigin::Exact(_))
         ) {
             let mut origins = match &place.reference {
+                Some(ReferenceOrigin::Interior(storage)) => List::from_single(storage.clone()),
                 Some(
                     ReferenceOrigin::Candidates(inputs) | ReferenceOrigin::OwnedPayload(inputs),
                 ) => List::from(inputs.as_ref()),
@@ -2032,6 +2036,12 @@ impl TypeEnv {
             place.unverified_writes.0.is_empty()
                 && matches!(place.reference, Some(ReferenceOrigin::OwnedPayload(_) | ReferenceOrigin::OwnedRecord { .. }))
         })
+    }
+
+    pub(crate) fn interior_borrow_storage(&mut self, name: &str) -> Option<crate::ty::RecordReceiver> {
+        let place = self.local_record_place(name)?;
+        let Some(ReferenceOrigin::Interior(storage)) = &place.reference else { return None; };
+        place.unverified_writes.0.is_empty().then(|| storage.clone())
     }
 
     pub(crate) fn storage_has_payload_origins(&self, binding: u64) -> bool {
@@ -2127,7 +2137,7 @@ impl TypeEnv {
         let mut scope = self;
         while scope.parent.is_some() {
             for place in scope.record_places.values_mut() {
-                if matches!(place.reference, Some(ReferenceOrigin::Parameter | ReferenceOrigin::Exact(_)
+                if matches!(place.reference, Some(ReferenceOrigin::Parameter | ReferenceOrigin::Exact(_) | ReferenceOrigin::Interior(_)
                     | ReferenceOrigin::Candidates(_) | ReferenceOrigin::OwnedPayload(_) | ReferenceOrigin::OwnedRecord { .. })) {
                     place.may_replace_reference();
                     place.unverified_writes.insert(&[], span);
@@ -2186,7 +2196,7 @@ impl TypeEnv {
                 .find(|place| place.id == Some(source.binding))
             {
                 let mut origins = match &place.reference {
-                    Some(ReferenceOrigin::Exact(origin)) => List::from_iter([origin.clone()]),
+                    Some(ReferenceOrigin::Exact(origin) | ReferenceOrigin::Interior(origin)) => List::from_iter([origin.clone()]),
                     Some(ReferenceOrigin::Candidates(origins) | ReferenceOrigin::OwnedPayload(origins)) => List::from(origins.as_ref()),
                     Some(ReferenceOrigin::OwnedRecord { origins, fields }) => source.fields.first()
                         .and_then(|field| fields.get(field)).cloned()

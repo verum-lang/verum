@@ -615,8 +615,12 @@ impl TypeChecker {
         }
         let value = unparen(expr);
         let origins = if let ExprKind::Unary { op: UnOp::Ref, expr: place } = &value.kind {
-            let (origin, stored) = self.call_input_place(place)?;
-            if self.reference_mode(&stored, place.span).ok()?.is_some() { return None; }
+            let origin = if let Some((origin, stored)) = self.call_input_place(place) {
+                if self.reference_mode(&stored, place.span).ok()?.is_some() { return None; }
+                origin
+            } else {
+                self.interior_storage_of_place(place)?
+            };
             List::from_single(origin)
         } else {
             let complete = self.evaluated_value_origins.get(&value.span)
@@ -652,6 +656,11 @@ impl TypeChecker {
                 self.retain_origin(&origin, Some(holder), value.span)?;
             }
             return Ok(Some(ReferenceOrigin::Exact(origin)));
+        }
+        if shared && let Some(storage) = self.interior_storage_of_reference(value) {
+            self.check_temporary_binding(std::slice::from_ref(&storage), value.span)?;
+            self.retain_origin(&storage, Some(holder), value.span)?;
+            return Ok(Some(ReferenceOrigin::Interior(storage)));
         }
         let mut candidates = List::new();
         self.collect_reference_candidates(value, &mut candidates);
@@ -1198,6 +1207,7 @@ impl TypeChecker {
         match &value.kind {
             ExprKind::Path(_) => {
                 self.reference_result_origin(value).is_some()
+                    || self.interior_storage_of_reference(value).is_some()
                     || lexical_place_root(value)
                         .is_some_and(|name| self.ctx.env.binding_has_payload_origins(name))
             }
@@ -1211,7 +1221,8 @@ impl TypeChecker {
             ExprKind::Unary {
                 op: UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut,
                 ..
-            } => self.reference_result_origin(value).is_some(),
+            } => self.reference_result_origin(value).is_some()
+                || self.interior_storage_of_reference(value).is_some(),
             ExprKind::Record {
                 fields, base: None, ..
             } => fields.iter().all(|field| {
@@ -1515,7 +1526,9 @@ impl TypeChecker {
     pub(super) fn collect_borrowed_place_candidates(
         &mut self, expr: &Expr, found: &mut List<RecordReceiver>,
     ) {
-        if let Some((root, path)) = self.borrow_place(expr) {
+        if let Some(storage) = self.interior_storage_of_place(expr) {
+            if !found.contains(&storage) { found.push(storage); }
+        } else if let Some((root, path)) = self.borrow_place(expr) {
             let referents = self.ctx.env.reference_candidates(&root);
             let slot = if !referents.is_empty() && self.projected_referent_mode(expr).is_some() {
                 None
@@ -2575,6 +2588,45 @@ impl TypeChecker {
         self.record_place_for_auto_borrow(expr, AutoBorrowRoot::IncludeExclusive)
     }
 
+    fn interior_storage_of_reference(&mut self, value: &Expr) -> Option<RecordReceiver> {
+        let value = unparen(value);
+        match &value.kind {
+            ExprKind::Unary { op: UnOp::Ref | UnOp::RefChecked, expr } => self.interior_storage_of_place(expr),
+            ExprKind::Path(_) => self.ctx.env.interior_borrow_storage(lexical_place_root(value)?),
+            _ => None,
+        }
+    }
+
+    /// Follow a built-in element borrow and its inline fields. Loading a
+    /// stored reference changes referent and needs separate payload evidence.
+    fn interior_storage_of_place(&mut self, place: &Expr) -> Option<RecordReceiver> {
+        let (root, fields) = field_root(place);
+        let (storage, element) = match &root.kind {
+            ExprKind::Index { expr: owner, index } if !matches!(unparen(index).kind, ExprKind::Range { .. }) => {
+                let (storage, ty) = self.call_input_place(owner)?;
+                let head = self.place_reference_head(&ty, owner.span).ok()?;
+                let container = head.reference_parts().map_or(&head, |(inner, _, _)| inner);
+                (storage, self.inline_sequence_element(container)?)
+            }
+            ExprKind::Path(_) if !fields.is_empty() => {
+                let name = lexical_place_root(root)?;
+                let storage = self.ctx.env.interior_borrow_storage(name)?;
+                let head = self.place_reference_head(&self.ctx.env.lookup(name)?.ty, root.span).ok()?;
+                let (element, _, _) = head.reference_parts()?;
+                (storage, element.clone())
+            }
+            _ => return None,
+        };
+        if self.reference_mode(&element, root.span).ok()?.is_some() { return None; }
+        self.project_inline_fields(element, fields, &mut [])?;
+        Some(storage)
+    }
+
+    fn inline_sequence_element(&self, storage: &Type) -> Option<Type> {
+        storage.sequence_domain().map(|(element, _)| element.clone())
+            .or_else(|| self.declared_list_element(storage))
+    }
+
     /// A call borrowing an indexed element can return a reference into its
     /// container. The container is a lifetime bound even when the selected
     /// index is dynamic; it does not identify an exact field for a later write.
@@ -2614,8 +2666,7 @@ impl TypeChecker {
             .or_else(|| self.type_registry.lookup_expr(owner.span).cloned())?;
         let head = self.place_reference_head(&ty, owner.span).ok()?;
         let storage = head.reference_parts().map_or(&head, |(inner, _, _)| inner);
-        let element = storage.sequence_domain().map(|(element, _)| element.clone())
-            .or_else(|| self.declared_list_element(storage))?;
+        let element = self.inline_sequence_element(storage)?;
         self.project_inline_fields(element, fields, &mut [])?;
         if let Some((place, _)) = place { return Some(List::from_single(place)); }
         if head.reference_parts().is_some() {

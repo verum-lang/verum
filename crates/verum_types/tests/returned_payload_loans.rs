@@ -135,6 +135,41 @@ fn free_lookup_preserves_only_proved_input_loans_across_modules() {
 }
 
 #[test]
+fn indexed_borrows_keep_the_container_alive_across_module_boundaries() {
+    let provider = "public type Row is { public value:Text };
+        public type Rows is { public cells:[Row;2] };
+        public type Hit is Miss | Found(&Text);
+        public fn lookup(rows:&Rows,key:&Text)->Hit {
+            let mut i=0;
+            while i<2 {
+                let row=&rows.cells[i];
+                if &row.value==key {return Hit.Found(&row.value);}
+                i=i+1;
+            } Hit.Miss
+        }";
+    for (body, expired) in [
+        ("fn query(rows:&Rows)->Hit { let key=\"one\"; lookup(rows,&key) }", None),
+        ("fn query(key:&Text)->Hit { let rows=Rows{cells:[Row{value:\"one\"},Row{value:\"two\"}]}; lookup(&rows,key) }", Some("rows")),
+    ] {
+        let errors = imported_diagnostics([
+            ("table", provider.into()),
+            ("consumer", format!("mount table.{{Row,Rows,Hit,lookup}}; {body}").into()),
+        ]);
+        match expired {
+            None => assert!(errors.is_empty(), "{errors:?}"),
+            Some(name) => assert!(errors.iter().any(|e| e.contains(name) && e.contains("does not live long enough")), "{errors:?}"),
+        }
+    }
+    for selection in ["if i==0 {return Hit.Found(key);}", "if i==1 {return Hit.Found(key);}"] {
+        let errors = imported_diagnostics([
+            ("table", provider.replace("let row=", &format!("{selection} let row=")).into()),
+            ("consumer", "mount table.{Rows,Hit,lookup}; fn query(rows:&Rows)->Hit { let key=\"two\"; lookup(rows,&key) }".into()),
+        ]);
+        assert!(errors.iter().any(|e| e.contains("key") && e.contains("does not live long enough")), "{errors:?}");
+    }
+}
+
+#[test]
 fn shared_lookup_returns_only_the_inputs_reached_by_its_return_paths() {
     for (found, missing, accepted) in [
         ("&self.value", "&self.value", true),
