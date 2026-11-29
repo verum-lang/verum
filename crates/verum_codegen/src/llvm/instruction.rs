@@ -2503,7 +2503,7 @@ pub(super) fn lower_instruction_with_producers<'ctx>(
     if let Some((reg, value)) = grant {
         ctx.local_borrow_grants.set(ctx.builder(), reg, value)?;
     }
-    if matches!(instr, Instruction::CallClosure { .. }) {
+    if matches!(instr, Instruction::CallClosure { .. } | Instruction::Call { .. } | Instruction::CallM { .. } | Instruction::CallG { .. }) {
         ctx.clear_callable_producers();
     }
     ctx.finish_array_storage_instruction(instr)?;
@@ -3802,6 +3802,20 @@ fn lower_instruction_impl<'ctx>(
                 return Ok(());
             }
             let llvm_fn = ctx.resolve_declared_function(func_desc)?;
+            let mut captured_callables = super::callable_entries::Inputs::new();
+            if let Some(entries) = ctx.callable_entries {
+                for (index, (reg, declared)) in captures.iter()
+                    .zip(capture_types.iter().flatten()).enumerate() {
+                    if let Some(signature @ TypeRef::Function { .. }) = declared.as_ref() {
+                        ctx.require_callable_copy(*reg, signature)?;
+                        let actual = ctx.callable_producer(*reg).or_internal("capture lost its producer")?;
+                        captured_callables.push((Reg(index as u16), entries.borrow_mut().intern(actual)));
+                    }
+                }
+            }
+            let llvm_fn = if let Some(entries) = ctx.callable_entries {
+                entries.borrow_mut().select(ctx.get_module(), func_desc.id, llvm_fn, captured_callables.clone())?
+            } else { llvm_fn };
 
             func_desc.validate_closure_environment(captures.len())
                 .map_err(LlvmLoweringError::UnprovenCallableEnvironment)?;
@@ -3927,7 +3941,15 @@ fn lower_instruction_impl<'ctx>(
                 let declarations = capture_types.as_ref().into_iter().flatten()
                     .cloned().collect::<Option<verum_common::List<_>>>()
                     .or_internal("owned closure lost its checked capture telescope")?;
-                let copied = copy_typed::capture_values(ctx, &capture_vals, &declarations)?;
+                let copied = if let ([(register, _)], [signature @ TypeRef::Function { .. }]) =
+                    (captured_callables.as_slice(), declarations.as_slice()) {
+                    let source = captures[usize::from(register.0)];
+                    ctx.require_callable_copy(source, signature)?;
+                    callable_lifecycle::retain(ctx, source)?;
+                    verum_common::List::from_iter(capture_vals.iter().copied())
+                } else {
+                    copy_typed::capture_values(ctx, &capture_vals, &declarations)?
+                };
                 let environment = RuntimeLowering::closure_environment(
                     ctx.llvm_context(), ctx.builder(), closure_ptr)?;
                 for (index, value) in copied.into_iter().enumerate() {
@@ -3945,10 +3967,13 @@ fn lower_instruction_impl<'ctx>(
             ctx.set_closure_return_type(dst.0, func_desc.return_type.clone());
             if owned_declarations.is_some() {
                 ctx.record_callable_producer(*dst, super::context::CallableProducer {
-                    target: func_desc.id, owned_captures: owned_declarations,
+                    target: func_desc.id, owned_captures: owned_declarations, captured: captured_callables,
                 });
             } else if captures.is_empty() {
                 ctx.record_selected_callable(*dst, func_desc.id);
+            }
+            if let Some(producer) = ctx.callable_producer(*dst) {
+                ctx.emitted_callable_formations.insert(ctx.current_vbc_instr_idx(), producer);
             }
             // T0241 facet-2: record each capture's kind from the enclosing fn's
             // live register marks, keyed by the closure's func-id, so the
@@ -6774,7 +6799,7 @@ fn lower_instruction_impl<'ctx>(
                 .is_some_and(|n| n == "Generator" || n.starts_with("Generator<"));
 
             let llvm_fn = ctx.resolve_declared_function(func_desc)?;
-            let (arg_vals, native_arguments) = declared_call_arguments(ctx, llvm_fn, func_desc, args)?;
+            let (llvm_fn, arg_vals, native_arguments) = declared_call_arguments(ctx, llvm_fn, func_desc, args)?;
             let call_site = ctx.builder().build_call(llvm_fn, &arg_vals, "callg_result").or_llvm_err()?;
             let native_receipt = ctx.record_native_call(dst.0, call_site, native_arguments);
             let returned = call_site.try_as_basic_value().basic();
@@ -10802,7 +10827,7 @@ fn declared_call_arguments<'ctx>(
     function: FunctionValue<'ctx>,
     declaration: &verum_vbc::module::FunctionDescriptor,
     arguments: &verum_vbc::instruction::RegRange,
-) -> Result<(verum_common::List<BasicMetadataValueEnum<'ctx>>, verum_common::List<super::native_call::NativeArgument<'ctx>>)> {
+) -> Result<(FunctionValue<'ctx>, verum_common::List<BasicMetadataValueEnum<'ctx>>, verum_common::List<super::native_call::NativeArgument<'ctx>>)> {
     use super::native_call::{ArgumentView, NativeArgument};
     let signature = function.get_type();
     let parameters = signature.get_param_types();
@@ -10816,6 +10841,7 @@ fn declared_call_arguments<'ctx>(
     }
     let mut values = verum_common::List::with_capacity(count);
     let mut receipts = verum_common::List::with_capacity(count);
+    let mut callable_args = smallvec::SmallVec::<[Option<Reg>; 4]>::new();
     for (index, register) in arguments.iter().enumerate() {
         let mut value = ctx.get_register(register.0)?;
         let mut view = ArgumentView::Register(register.0);
@@ -10833,10 +10859,12 @@ fn declared_call_arguments<'ctx>(
             }
             None => value.into(), // Declared variadic tail.
         };
+        callable_args.push(super::callable_entries::carrier_register(view, value, adapted));
         receipts.push(NativeArgument { view: view.after_coercion(value, adapted), value: adapted });
         values.push(adapted);
     }
-    Ok((values, receipts))
+    let target = super::callable_entries::select_call(ctx, function, declaration, callable_args.into_iter())?;
+    Ok((target, values, receipts))
 }
 
 fn field_address_or_value<'ctx>(
@@ -14307,7 +14335,7 @@ fn lower_call<'ctx>(
     // Use the selected descriptor, including archive/band resolution above.
     let llvm_fn = ctx.resolve_declared_function(func_desc)?;
 
-    let (arg_vals, native_arguments) = declared_call_arguments(ctx, llvm_fn, func_desc, args)?;
+    let (llvm_fn, arg_vals, native_arguments) = declared_call_arguments(ctx, llvm_fn, func_desc, args)?;
     let call_site = ctx
         .builder()
         .build_call(llvm_fn, &arg_vals, "call_result")
@@ -20752,6 +20780,11 @@ fn lower_selected_method<'ctx>(
         super::native_call::NativeArgument { view: view.after_coercion(*before, *value), value: *value }
     }).collect();
 
+    let llvm_fn = if let Some(declaration) = declaration {
+        let registers = views_to_pass.iter().zip(values_to_pass).zip(call_args.iter())
+            .map(|((view, before), after)| super::callable_entries::carrier_register(*view, *before, *after));
+        super::callable_entries::select_call(ctx, llvm_fn, declaration, registers)?
+    } else { llvm_fn };
     let call_site = ctx
         .builder()
         .build_call(llvm_fn, &call_args, "method_call")

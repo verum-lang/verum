@@ -10,10 +10,12 @@ use verum_vbc::{
     copy_plan::{self, CopyNode, NodeId},
 };
 
-type Producers = SmallVec<[FunctionId; 1]>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::llvm) enum Origin { Declaration(u32), Formation(usize), Input(u16) }
+type Producers = SmallVec<[Origin; 1]>;
 type Declarations = Map<Reg, Producers>;
 
-pub(in crate::llvm) type CallableInputs = Map<usize, (Reg, Producers)>;
+pub(in crate::llvm) type CallableInputs = Map<(usize, Reg), Producers>;
 
 fn copied_register(facts: &mut Declarations, dst: Reg, src: Reg) {
     let producer = facts.get(&src).cloned();
@@ -41,6 +43,7 @@ fn borrowed_slot(instruction: &I) -> Option<Reg> {
 fn transfer(
     module: &VbcModule,
     instruction: &I,
+    pc: usize,
     exposed: &Set<Reg>,
     facts: &mut Declarations,
     fresh_record: &mut Option<(Reg, u32)>,
@@ -95,11 +98,16 @@ fn transfer(
                     && declaration.type_params.is_empty()
                     && declaration.validate_closure_environment(0).is_ok()
                 {
-                    facts.insert(*dst, smallvec![id]);
+                    facts.insert(*dst, smallvec![Origin::Declaration(id.0)]);
                 }
             } else {
-                // Captured values may enter user-defined retain code.
-                facts.clear();
+                // Retaining the environment can run user code and invalidate
+                // exposed slots. Only an actually emitted formation can later
+                // supply the contract associated with this instruction.
+                facts.retain(|slot, _| !exposed.contains(slot));
+                if *owns_captures && lexical_types.is_empty() && *func_id != i32::MAX as u32 {
+                    facts.insert(*dst, smallvec![Origin::Formation(pc)]);
+                }
             }
         }
         I::Mov { dst, src } => copied_register(facts, *dst, *src),
@@ -144,6 +152,10 @@ fn transfer(
         | I::BinaryF { dst, .. }
         | I::UnaryI { dst, .. }
         | I::UnaryF { dst, .. }
+        | I::GetF { dst, .. }
+        | I::IsVar { dst, .. }
+        | I::GetException { dst }
+        | I::Ref { dst, .. } | I::RefMut { dst, .. } | I::RefLocal { dst, .. }
         | I::Not { dst, .. }
         | I::Bitwise { dst, .. }
         | I::CmpI { dst, .. }
@@ -156,7 +168,7 @@ fn transfer(
         | I::CvtBI { dst, .. } => {
             facts.remove(dst);
         }
-        I::Call { dst, .. } | I::CallClosure { dst, .. } => {
+        I::Call { dst, .. } | I::CallG { dst, .. } | I::CallM { dst, .. } | I::CallClosure { dst, .. } => {
             facts.remove(dst);
             facts.retain(|slot, _| !exposed.contains(slot));
         }
@@ -164,7 +176,7 @@ fn transfer(
             facts.remove(src);
             facts.retain(|slot, _| !exposed.contains(slot));
         }
-        I::Nop
+        I::SetCallWitness { .. } | I::Nop
         | I::Jmp { .. }
         | I::JmpIf { .. }
         | I::JmpNot { .. }
@@ -172,6 +184,12 @@ fn transfer(
         | I::Switch { .. }
         | I::TryBegin { .. }
         | I::TryEnd => {}
+        I::CbgrExtended { sub_op, operands } if verum_vbc::instruction::CbgrSubOpcode::from_byte(*sub_op)
+            == Some(verum_vbc::instruction::CbgrSubOpcode::RefListElement) => {
+            if let Ok(dst) = verum_vbc::encoding::decode_reg(operands, &mut 0) {
+                facts.remove(&dst);
+            } else { facts.clear(); }
+        }
         I::SysExtended { sub_op, operands }
             if verum_vbc::instruction::SysSubOpcode::from_byte(*sub_op)
                 == Some(verum_vbc::instruction::SysSubOpcode::LinuxSignalWatch) =>
@@ -190,11 +208,14 @@ fn transfer(
     }
 }
 
-fn consumer(instruction: &I) -> Option<Reg> {
+pub(in crate::llvm) fn consumers(instruction: &I) -> SmallVec<[Reg; 4]> {
     match instruction {
-        I::CallClosure { closure, .. } => Some(*closure),
-        I::Clone { src, .. } | I::CloneTyped { src, .. } => Some(*src),
-        _ => None,
+        I::CallClosure { closure, .. } => smallvec![*closure],
+        I::Clone { src, .. } | I::CloneTyped { src, .. } | I::DropTyped { src, .. } => smallvec![*src],
+        I::NewClosure { captures, .. } => captures.iter().copied().collect(),
+        I::Call { args, .. } | I::CallG { args, .. } => args.iter().collect(),
+        I::CallM { receiver, args, .. } => std::iter::once(*receiver).chain(args.iter()).collect(),
+        _ => SmallVec::new(),
     }
 }
 
@@ -205,20 +226,16 @@ impl InstructionFlow {
         &self,
         module: &VbcModule,
         instructions: &[I],
+        initial: &[(Reg, usize)],
     ) -> Result<CallableInputs> {
         let mut inputs = Map::new();
-        if !instructions.iter().any(|instruction| {
-            matches!(instruction,
-            I::NewClosure { owns_captures: false, captures, .. } if captures.is_empty())
-        }) || !instructions
-            .iter()
-            .any(|instruction| consumer(instruction).is_some())
-        {
+        if initial.is_empty() && !instructions.iter().any(|op| matches!(op, I::NewClosure { .. })) {
             return Ok(inputs);
         }
         let exposed: Set<_> = instructions.iter().filter_map(borrowed_slot).collect();
         let mut incoming = List::from_iter(self.starts.iter().map(|_| None));
-        incoming[0] = Some(Declarations::new());
+        incoming[0] = Some(initial.iter().filter(|(reg, _)| !exposed.contains(reg))
+            .map(|(reg, _)| (*reg, smallvec![Origin::Input(reg.0)])).collect::<Declarations>());
         let mut pending = List::from_iter([0usize]);
         let mut queued = List::from_iter(self.starts.iter().map(|_| false));
         queued[0] = true;
@@ -241,14 +258,14 @@ impl InstructionFlow {
                     break;
                 }
                 let instruction = &instructions[pc];
-                if let Some(reg) = consumer(instruction) {
+                for reg in consumers(instruction) {
                     if let Some(target) = facts.get(&reg) {
-                        inputs.insert(pc, (reg, target.clone()));
+                        inputs.insert((pc, reg), target.clone());
                     } else {
-                        inputs.remove(&pc);
+                        inputs.remove(&(pc, reg));
                     }
                 }
-                transfer(module, instruction, &exposed, &mut facts, &mut fresh_record);
+                transfer(module, instruction, pc, &exposed, &mut facts, &mut fresh_record);
                 last = Some(pc);
             }
             let Some(pc) = last else {
@@ -283,7 +300,7 @@ impl InstructionFlow {
                         previous.retain(|reg, targets| {
                             let Some(additional) = offered.get(reg) else { return false };
                             for target in additional {
-                                if let Err(index) = targets.binary_search_by_key(&target.0, |id| id.0) {
+                                if let Err(index) = targets.binary_search(target) {
                                     targets.insert(index, *target);
                                     changed = true;
                                 }

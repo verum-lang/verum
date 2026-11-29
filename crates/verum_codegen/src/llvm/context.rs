@@ -185,6 +185,7 @@ pub enum CaptureKind {
 pub(super) struct CallableProducer {
     pub target: verum_vbc::module::FunctionId,
     pub owned_captures: Option<verum_common::Shared<verum_common::List<verum_vbc::TypeRef>>>,
+    pub captured: super::callable_entries::Inputs,
 }
 
 /// Per-function lowering context.
@@ -559,6 +560,8 @@ pub struct FunctionContext<'a, 'ctx> {
     closure_return_types: HashMap<u16, verum_vbc::types::TypeRef>,
     /// Exact environment producers in the current basic block. A
     /// callable signature alone never establishes this executable identity.
+    pub(super) emitted_callable_formations: verum_common::Map<usize, CallableProducer>,
+    pub(super) callable_entries: super::callable_entries::SharedEntries<'a, 'ctx>,
     selected_callable_targets: verum_common::Map<u16, CallableProducer>,
 
     /// Capture kinds recorded per closure func-id at `NewClosure`, from the
@@ -958,6 +961,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             variant_extraction: HashMap::new(),
 
             closure_return_types: HashMap::new(),
+            callable_entries: None,
+            emitted_callable_formations: Default::default(),
             selected_callable_targets: verum_common::Map::new(),
             pending_closure_captures: Vec::new(),
             reg_types: RegisterTypeMap::new(),
@@ -1084,6 +1089,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             variant_extraction: HashMap::new(),
 
             closure_return_types: HashMap::new(),
+            callable_entries: None,
+            emitted_callable_formations: Default::default(),
             selected_callable_targets: verum_common::Map::new(),
             pending_closure_captures: Vec::new(),
             reg_types: RegisterTypeMap::new(),
@@ -1310,6 +1317,10 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         let producer = self.selected_callable_targets.get(&register.0)
             .ok_or_else(|| LlvmLoweringError::unsupported(
                 "native callable copy requires its exact environment producer"))?;
+        self.producer_signature(producer)
+    }
+
+    pub(super) fn producer_signature(&self, producer: &CallableProducer) -> Result<verum_vbc::TypeRef> {
         let module = self.vbc_module.or_internal("native callable producer requires a VBC module")?;
         let captures = producer.owned_captures.as_ref().map_or(0, |types| types.len());
         let declared = module.resolve_callable_producer(producer.target, captures, &[])
@@ -1328,7 +1339,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     }
 
     pub(super) fn record_selected_callable(&mut self, register: Reg, target: verum_vbc::module::FunctionId) {
-        self.record_callable_producer(register, CallableProducer { target, owned_captures: None });
+        self.record_callable_producer(register, CallableProducer { target, owned_captures: None, captured: Default::default() });
     }
 
     pub(super) fn clear_callable_producers(&mut self) {
@@ -1341,6 +1352,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     pub(super) fn begin_callable_instruction(&mut self, instruction: &Instruction) {
         if !matches!(instruction,
             Instruction::Mov { .. } | Instruction::NewClosure { .. }
+            | Instruction::Call { .. } | Instruction::CallM { .. } | Instruction::CallG { .. } | Instruction::SetCallWitness { .. }
             | Instruction::CloneTyped { .. } | Instruction::DropTyped { .. }
             | Instruction::Clone { .. } | Instruction::DropRef { .. }
             | Instruction::CallClosure { .. } | Instruction::LoadK { .. }

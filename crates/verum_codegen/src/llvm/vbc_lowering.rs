@@ -608,6 +608,7 @@ pub struct VbcToLlvmLowering<'ctx> {
     functions: HashMap<u32, FunctionValue<'ctx>>,
     signal_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
     retained_counters: std::cell::OnceCell<super::retained_counter::EmittedCounters<'ctx>>,
+    callable_entries: std::cell::RefCell<super::callable_entries::CallableEntries<'ctx>>,
     native_calls: super::native_call::NativeCallAuthority<'ctx>,
     array_returns: verum_common::Shared<super::array_storage::ArrayReturns<'ctx>>,
     /// Capture kinds per closure func-id (T0241 facet-2), harvested from each
@@ -878,6 +879,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             functions: HashMap::new(),
             signal_runtime: Default::default(),
             retained_counters: Default::default(),
+            callable_entries: Default::default(),
             native_calls: super::native_call::NativeCallAuthority::default(),
             array_returns: verum_common::Shared::new(Map::new()),
             closure_capture_kinds: std::cell::RefCell::new(HashMap::new()),
@@ -982,6 +984,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             _ => None,
         };
         self.native_calls.clear();
+        *self.callable_entries.get_mut() = Default::default();
         // Phase 0.4: Pre-declare every POSIX syscall under the
         // canonical Verum-ABI signature from the
         // `syscall_registry::POSIX_SYSCALLS` table. This MUST happen
@@ -1222,6 +1225,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
 
         let mut opcode_declarations = Set::new();
         let mut skipped_unreachable = 0usize;
+        let mut callable_defaults = verum_common::List::new();
         for (_idx, func_desc) in vbc_module.functions.iter().enumerate() {
             // T0682 — do not build IR for code that cannot run. The
             // function keeps its declaration (emitted in Phase 1), so
@@ -1320,6 +1324,10 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 if std::env::var_os("VERUM_AOT_TRACE_LOWER").is_some() {
                     eprintln!("[aot-lower] id={} name={}", func_desc.id.0, func_name);
                 }
+                if super::callable_entries::may_take_callable(func_desc) {
+                    callable_defaults.push(func_desc);
+                    continue;
+                }
                 let vbc_func = VbcFunction::new(func_desc.clone(), instructions.clone());
                 self.lower_vbc_function(vbc_module, &vbc_func)?;
                 if is_tracked {
@@ -1354,6 +1362,30 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             }
         }
 
+        while let Some((id, inputs, target)) = self.callable_entries.get_mut().pending.pop() {
+            let desc = vbc_module.get_function(id).or_internal("checked callable body is absent")?;
+            let instructions = desc.instructions.as_ref().or_internal("checked callable instructions are absent")?;
+            self.lower_vbc_function_as(vbc_module, &VbcFunction::new(desc.clone(), instructions.clone()),
+                Some(target), &inputs)?;
+        }
+        for desc in callable_defaults {
+            let target = self.functions[&desc.id.0];
+            if self.callable_entries.borrow().selected(desc.id) || !desc.type_params.is_empty() {
+                let mut refusal = FunctionContext::with_vbc_module(self.context, &self.module, vbc_module,
+                    target, target.get_name().to_string_lossy().as_ref());
+                let entry = self.context.append_basic_block(target, "unproved_callable_entry");
+                refusal.position_at_end(entry);
+                let message = if !desc.type_params.is_empty() {
+                    "native callable requires an exact lexical specialization"
+                } else {
+                    "native indirect call requires a producer-issued parameter convention; native callable cleanup requires a producer-issued environment ownership receipt"
+                };
+                super::instruction::emit_runtime_abort(&refusal, message, "unproved_callable_entry")?;
+                refusal.builder().build_unreachable().or_llvm_err()?;
+            } else {
+                self.lower_vbc_function(vbc_module, &VbcFunction::new(desc.clone(), desc.instructions.clone().unwrap()))?;
+            }
+        }
         if skipped_unreachable > 0 {
             // Say what was skipped, at info level: the saving is the
             // point of the pass, and a silent filter is indistinguishable
@@ -2478,8 +2510,13 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
     }
 
     fn lower_vbc_function(&mut self, vbc_module: &VbcModule, vbc_func: &VbcFunction) -> Result<()> {
+        self.lower_vbc_function_as(vbc_module, vbc_func, None, &[])
+    }
+
+    fn lower_vbc_function_as(&mut self, vbc_module: &VbcModule, vbc_func: &VbcFunction,
+        selected: Option<FunctionValue<'ctx>>, inputs: &[(verum_vbc::Reg, usize)]) -> Result<()> {
         let func_id = vbc_func.descriptor.id.0;
-        let llvm_fn = self.functions.get(&func_id).copied().ok_or_else(|| {
+        let llvm_fn = selected.or_else(|| self.functions.get(&func_id).copied()).ok_or_else(|| {
             let name = vbc_module
                 .strings
                 .get(vbc_func.descriptor.name)
@@ -2649,6 +2686,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             func_name,
         );
         ctx.signal_runtime = Some(&self.signal_runtime);
+        ctx.callable_entries = Some(&self.callable_entries);
         ctx.retained_counters = Some(super::retained_counter::RetainedCounters::for_lowering(&self.module, &self.retained_counters));
         ctx.typed_copy_limits = self.config.typed_copy_limits;
         ctx.target_machine = self.target_machine.as_ref();
@@ -2826,7 +2864,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // Block boundaries and executable reachability use one bounded graph of
         // decoded instruction offsets, including recovery and comparison branches.
         let flow = InstructionFlow::build(vbc_module, &vbc_func.instructions)?;
-        let callable_inputs = flow.callable_inputs(vbc_module, &vbc_func.instructions)?;
+        let callable_inputs = flow.callable_inputs(vbc_module, &vbc_func.instructions, inputs)?;
         let entry_is_jump_target = flow.entry_is_target;
         let block_starts = flow.starts;
         let block_id_offset: u32 = if entry_is_jump_target { 1 } else { 0 };
@@ -4368,12 +4406,29 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 continue;
             }
 
-            let reaching_callables = callable_inputs.get(&instr_idx).map_or(&[][..], |(register, targets)| {
-                if let [target] = targets.as_slice() {
-                    ctx.record_selected_callable(*register, *target);
+            use instruction_flow::callable::{consumers, Origin};
+            let mut reaching_callables = smallvec::SmallVec::<[verum_vbc::FunctionId; 2]>::new();
+            for register in consumers(instr) {
+                let Some(origins) = callable_inputs.get(&(instr_idx, register)) else { continue };
+                if let [origin] = origins.as_slice() {
+                    let exact = match *origin {
+                        Origin::Declaration(id) => Some(super::context::CallableProducer {
+                            target: verum_vbc::FunctionId(id), owned_captures: None, captured: Default::default(),
+                        }),
+                        Origin::Formation(pc) => ctx.emitted_callable_formations.get(&pc).cloned(),
+                        Origin::Input(reg) => inputs.iter().find(|(r, _)| r.0 == reg)
+                            .map(|(_, id)| self.callable_entries.borrow().producer(*id)),
+                    };
+                    if let Some(exact) = exact {
+                        ctx.record_callable_producer(register, exact);
+                    }
+                } else if matches!(instr, Instruction::CallClosure { .. })
+                    && origins.iter().all(|origin| matches!(origin, Origin::Declaration(_))) {
+                    reaching_callables.extend(origins.iter().filter_map(|origin| match origin {
+                        Origin::Declaration(id) => Some(verum_vbc::FunctionId(*id)), _ => None,
+                    }));
                 }
-                targets.as_slice()
-            });
+            }
             lowered_instructions += 1;
             // For Jmp/JmpNot/JmpIf, resolve the offset to a block
             match instr {
@@ -4678,7 +4733,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                         ctx.builder().set_current_debug_location(loc);
                     }
 
-                    lower_instruction_with_producers(&mut ctx, instr, reaching_callables)?;
+                    lower_instruction_with_producers(&mut ctx, instr, &reaching_callables)?;
 
                 }
             }
@@ -4742,10 +4797,10 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             ).into()));
         }
 
-        self.native_calls.capture(
-            func_id, llvm_fn, std::mem::take(&mut ctx.native_calls),
-            std::mem::take(&mut ctx.reference_sites),
-        );
+        if selected.is_none() {
+            self.native_calls.capture(func_id, llvm_fn, std::mem::take(&mut ctx.native_calls),
+                std::mem::take(&mut ctx.reference_sites));
+        }
 
         // T0241 facet-2: fold this function's NewClosure capture records into
         // the cross-function map so each closure body prologue can re-mark its

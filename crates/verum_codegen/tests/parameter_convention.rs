@@ -192,6 +192,57 @@ fn callable_parameters_require_their_own_producer_proof() {
     assert!(error.to_string().contains("producer-issued parameter convention"), "{error}");
 }
 
+#[test]
+fn an_owned_callback_keeps_its_producer_at_a_private_call_entry() {
+    let module = compile(r#"
+        fn invoke(callback:fn()->Int)->Int {callback()}
+        fn probe()->Int {
+            let first = invoke(|| 19);
+            let second = invoke(|| 73);
+            first * 100 + second
+        }
+    "#);
+    const CHILD: &str = "VERUM_TEST_EXTERNAL_CALLBACK_INPUT";
+    if std::env::var_os(CHILD).is_some() {
+        native_library::with_library(&module, &[("invoke", "external_invoke")], |image| {
+            // SAFETY: the external entry accepts a machine-word carrier; it
+            // must reject it before inspecting any caller-owned memory.
+            let invoke = unsafe {
+                image.get::<unsafe extern "C" fn(usize) -> i64>(b"external_invoke").unwrap()
+            };
+            let _ = unsafe { invoke(1) };
+        });
+        panic!("the external entry returned");
+    }
+    native_library::with_library(&module, &[("probe", "checked_probe")], |image| {
+        // SAFETY: the generated adapter has the nullary Int result ABI.
+        let probe = unsafe { image.get::<unsafe extern "C" fn() -> i64>(b"checked_probe").unwrap() };
+        assert_eq!(unsafe { probe() }, 1973);
+    });
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "an_owned_callback_keeps_its_producer_at_a_private_call_entry", "--nocapture"])
+        .env(CHILD, "1").output().unwrap();
+    assert!(!output.status.success());
+    let error = verum_common::Text::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("producer-issued parameter convention"), "{error}");
+}
+
+#[test]
+fn nested_callbacks_retain_their_selected_capture_until_the_last_owner() {
+    let module = compile(r#"
+        fn apply(callback:fn(Int)->Int, value:Int)->Int { callback(value) }
+        fn forward(original:fn(Int)->Int, value:Int)->Int {
+            apply(|item| original(item), value)
+        }
+        fn probe()->Int { forward(|item| item + 7, 66) }
+    "#);
+    native_library::with_library(&module, &[("probe", "nested_callback")], |image| {
+        // SAFETY: the exported adapter has the source probe's nullary Int ABI.
+        let probe = unsafe { image.get::<unsafe extern "C" fn() -> i64>(b"nested_callback").unwrap() };
+        assert_eq!(unsafe { probe() }, 73);
+    });
+}
+
 const JOINED: &str = r#"
     fn known()->Int {73}
     fn other()->Int {19}

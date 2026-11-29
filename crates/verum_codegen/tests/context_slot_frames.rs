@@ -13,6 +13,13 @@ fn slots_and_lexical_providers_share_native_inherited_context_frames() {
 }
 
 #[test]
+fn forked_context_restores_the_native_parent_after_return_panic_and_overflow() {
+    let bytes = verum_vbc::serialize::serialize_module(&fixture::forked_module()).unwrap();
+    let module = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    source_image::run_module(module, |_| {});
+}
+
+#[test]
 fn existing_named_handler_images_keep_native_scope_order() {
     let mut bytes = verum_vbc::serialize::serialize_module(&fixture::legacy_module()).unwrap();
     bytes[6..8].copy_from_slice(&70u16.to_le_bytes());
