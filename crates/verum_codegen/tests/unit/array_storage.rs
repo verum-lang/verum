@@ -183,14 +183,7 @@ fn only_an_independent_slice_parameter_can_cross_an_unrelated_array_allocation()
 #[test]
 fn native_array_admission_uses_the_receiver_of_each_source_index() {
     use crate::llvm::{LoweringConfig, VbcToLlvmLowering};
-    let independent = r#"
-        fn sample(input: &[Byte], high: Bool) -> Int {
-            let pair: [Int; 2] = [4; 2];
-            let octet = if high { input[1] } else { input[0] };
-            pair[0] + octet as Int
-        }
-        fn main() -> Int { sample(b"AB", false) }
-    "#;
+    let independent = include_str!("../fixtures/independent_array_slice.vr");
     let mixed = r#"
         fn sample(input: &[Byte], other: [Byte; 2], high: Bool) -> Int {
             let octet = if high { input[1] } else { other[0] };

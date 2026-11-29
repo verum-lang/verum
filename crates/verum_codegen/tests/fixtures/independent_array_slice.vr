@@ -1,0 +1,11 @@
+fn sample(input: &[Byte], high: Bool) -> Int {
+    let pair: [Int; 2] = [4; 2];
+    let octet = if high { input[1] } else { input[0] };
+    pair[0] + octet as Int
+}
+
+fn main() -> Int {
+    if sample(b"AB", false) != 69 { return 1; }
+    if sample(b"a\x80", true) != 132 { return 2; }
+    73
+}

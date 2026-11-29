@@ -2872,6 +2872,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // Block boundaries and executable reachability use one bounded graph of
         // decoded instruction offsets, including recovery and comparison branches.
         let flow = InstructionFlow::build(vbc_module, &vbc_func.instructions)?;
+        let packed_projections = flow.packed_projections(&vbc_func.instructions)?;
         let callable_inputs = flow.callable_inputs(vbc_module, &vbc_func.instructions, inputs, places)?;
         let entry_is_jump_target = flow.entry_is_target;
         let block_starts = flow.starts;
@@ -4414,6 +4415,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 continue;
             }
 
+            ctx.set_array_projection(packed_projections.get(&instr_idx).copied());
             use instruction_flow::callable::{consumers, Origin};
             let mut reaching_callables = smallvec::SmallVec::<[verum_vbc::FunctionId; 2]>::new();
             ctx.current_indexed_places.clear();

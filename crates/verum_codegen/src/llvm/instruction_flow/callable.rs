@@ -1,9 +1,9 @@
 //! Reaching callable formations, ownership and indexed argument places. Every
 //! owned formation and copy requires the emitter's actual environment receipt.
-use super::{Edges, InstructionFlow};
+use super::InstructionFlow;
 use crate::llvm::Result;
 use smallvec::{SmallVec, smallvec};
-use verum_common::{List, Map, Set};
+use verum_common::{Map, Set};
 use verum_vbc::{
     FunctionId, Instruction as I, Reg, VbcModule,
     copy_plan::{self, CopyNode, NodeId},
@@ -278,32 +278,13 @@ impl InstructionFlow {
             return Ok(inputs);
         }
         let exposed: Set<_> = instructions.iter().filter_map(borrowed_slot).collect();
-        let mut incoming = List::from_iter(self.starts.iter().map(|_| None));
-        incoming[0] = Some(initial.iter().filter(|(reg, _)| !exposed.contains(reg))
-             .map(|(reg, _)| (*reg, smallvec![Origin::Input(reg.0)]))
-            .chain(places.iter().filter(|r| !exposed.contains(r)).map(|r| (*r, smallvec![Origin::IndexedPlace])))
-            .collect::<Declarations>());
-        let mut pending = List::from_iter([0usize]);
-        let mut queued = List::from_iter(self.starts.iter().map(|_| false));
-        queued[0] = true;
-        let empty = Declarations::new();
-        while let Some(block) = pending.pop() {
-            queued[block] = false;
-            let mut facts = incoming[block]
-                .clone()
-                .expect("a queued block has an incoming edge");
-            let start = self.starts[block];
-            let end = self
-                .starts
-                .get(block + 1)
-                .copied()
-                .unwrap_or(instructions.len());
-            let mut last = None;
+        let entry = initial.iter().filter(|(reg, _)| !exposed.contains(reg))
+            .map(|(reg, _)| (*reg, smallvec![Origin::Input(reg.0)]))
+            .chain(places.iter().filter(|reg| !exposed.contains(reg)).map(|reg| (*reg, smallvec![Origin::IndexedPlace])))
+            .collect::<Declarations>();
+        self.propagate(instructions, entry, &Declarations::new(), |block, facts| {
             let mut fresh_record = None;
-            for pc in start..end {
-                if !self.reachable[pc] {
-                    break;
-                }
+            for pc in block {
                 let instruction = &instructions[pc];
                 for reg in consumers(instruction) {
                     if let Some(target) = facts.get(&reg) {
@@ -312,57 +293,25 @@ impl InstructionFlow {
                         inputs.remove(&(pc, reg));
                     }
                 }
-                transfer(module, instruction, pc, &exposed, &mut facts, &mut fresh_record);
-                last = Some(pc);
+                transfer(module, instruction, pc, &exposed, facts, &mut fresh_record);
             }
-            let Some(pc) = last else {
-                continue;
-            };
-            let instruction = &instructions[pc];
-            let handler = match instruction {
-                I::TryBegin { handler_offset } => pc.checked_add_signed(*handler_offset as isize),
-                _ => None,
-            };
-            Edges::of(instruction).successors(pc, instructions.len(), |next| {
-                let Ok(successor) = self.starts.binary_search(&next) else {
-                    return;
-                };
-                // TryBegin describes reachability of recovery, not the state
-                // of the protected body at the actual throwing instruction.
-                let offered = if handler == Some(next) {
-                    &empty
-                } else {
-                    &facts
-                };
-                let changed = match &mut incoming[successor] {
-                    None => {
-                        incoming[successor] = Some(offered.clone());
-                        true
+        }, |previous, offered| {
+            // Every edge must supply a producer. Keep all possible targets for
+            // a proven register, including those on backedges.
+            let count = previous.len();
+            let mut changed = false;
+            previous.retain(|reg, targets| {
+                let Some(additional) = offered.get(reg) else { return false };
+                for target in additional {
+                    if let Err(index) = targets.binary_search(target) {
+                        targets.insert(index, *target);
+                        changed = true;
                     }
-                    Some(previous) => {
-                        // Every edge must supply a producer. Keep all possible
-                        // targets for a proven register, including backedges.
-                        let count = previous.len();
-                        let mut changed = false;
-                        previous.retain(|reg, targets| {
-                            let Some(additional) = offered.get(reg) else { return false };
-                            for target in additional {
-                                if let Err(index) = targets.binary_search(target) {
-                                    targets.insert(index, *target);
-                                    changed = true;
-                                }
-                            }
-                            true
-                        });
-                        changed || previous.len() != count
-                    }
-                };
-                if changed && !queued[successor] {
-                    pending.push(successor);
-                    queued[successor] = true;
                 }
-            })?;
-        }
+                true
+            });
+            changed || previous.len() != count
+        })?;
         Ok(inputs)
     }
 }

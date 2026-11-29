@@ -1,5 +1,9 @@
-//! Physical array results selected from the final native callable, not its name
-//! or declared array shape. This first consumer slice is straight-line only.
+//! Array storage follows the selected allocation or callable. Slice parameters
+//! use their own ABI, and range projections can carry a proven producer across
+//! native basic blocks.
+#[path = "array_storage/operands.rs"]
+pub(in crate::llvm) mod operands;
+
 use verum_common::{Map, Maybe, Set};
 use verum_llvm::values::FunctionValue;
 use verum_vbc::{
@@ -25,8 +29,6 @@ fn generic_container(instruction: &Instruction) -> Maybe<Reg> {
 /// denote a local fixed-array allocation when no path can rebind or address
 /// its parameter slot. Check the entire body, including backedges.
 fn only_stable_slice_operands(body: &[Instruction], parameters: &[verum_vbc::module::ParamDescriptor]) -> bool {
-    use verum_vbc::encoding::{PackedArrayLayout, SliceProjectionLayout, decode_reg};
-    use verum_vbc::instruction::{CbgrSubOpcode, Instruction as I};
     let mut inputs = Set::new();
     for register in body.iter().filter_map(generic_container) {
         let Some(parameter) = parameters.get(usize::from(register.0)) else { return false; };
@@ -40,47 +42,8 @@ fn only_stable_slice_operands(body: &[Instruction], parameters: &[verum_vbc::mod
         if inputs.len() > 64 { return false; }
     }
     if inputs.is_empty() { return false; }
-    let separate = |reg: &Reg| !inputs.contains(reg);
-    body.iter().all(|op| match op {
-        I::LoadI { dst, .. } | I::LoadSmallI { dst, .. } | I::LoadK { dst, .. }
-        | I::LoadUnit { dst } | I::LoadTrue { dst } | I::LoadFalse { dst }
-        | I::LoadNil { dst } | I::Len { dst, .. } => separate(dst),
-        I::GetE { dst, idx, .. } => separate(dst) && separate(idx),
-        I::SetE { idx, value, .. } => separate(idx) && separate(value),
-        I::BinaryI { dst, a, b, .. } | I::CmpI { dst, a, b, .. }
-        | I::CmpU { dst, a, b, .. } | I::Bitwise { dst, a, b, .. } =>
-            separate(dst) && separate(a) && separate(b),
-        I::Mov { dst, src } | I::CloneTyped { dst, src, .. }
-        | I::UnaryI { dst, src, .. } | I::CvtToI { dst, src } | I::Not { dst, src }
-        | I::Ref { dst, src } | I::RefMut { dst, src } | I::RefLocal { dst, src }
-        | I::RefObj { dst, src } => separate(dst) && separate(src),
-        I::DropTyped { src, .. } | I::DropRef { src } => separate(src),
-        I::Call { dst, args, .. } | I::CallG { dst, args, .. } | I::CallM { dst, args, .. } => {
-            let start = u32::from(args.start.0);
-            let end = start + u32::from(args.count);
-            separate(dst) && end <= u32::from(u16::MAX) + 1
-                && inputs.iter().all(|r| !(start..end).contains(&u32::from(r.0)))
-                && !matches!(op, I::CallM { receiver, .. } if inputs.contains(receiver))
-        }
-        I::MemExtended { sub_op, operands } => {
-            let mut at = 0;
-            PackedArrayLayout::for_subopcode(*sub_op).and_then(|layout| layout.decode(operands, &mut at).ok())
-                .is_some_and(|array| at == operands.len() && array.regs.iter().all(separate))
-        }
-        I::CbgrExtended { sub_op, operands } => {
-            let mut at = 0;
-            match CbgrSubOpcode::from_byte(*sub_op) {
-                Some(CbgrSubOpcode::RefSlice) => SliceProjectionLayout::decode(operands, &mut at)
-                    .is_ok_and(|(regs, _)| at == operands.len() && regs.iter().all(separate)),
-                Some(CbgrSubOpcode::SliceLen) => decode_reg(operands, &mut at).is_ok_and(|dst|
-                    separate(&dst) && decode_reg(operands, &mut at).is_ok() && at == operands.len()),
-                _ => false,
-            }
-        }
-        I::Jmp { .. } | I::JmpIf { .. } | I::JmpNot { .. } | I::JmpCmp { .. }
-        | I::Ret { .. } | I::RetV | I::Nop => true,
-        _ => false,
-    })
+    body.iter().all(|op| operands::Operands::decode(op)
+        .is_some_and(|operands| operands.preserves_slice_parameters(&inputs)))
 }
 
 /// The backend's existing function-ID map supplies the actual LLVM target. If
@@ -229,6 +192,7 @@ pub(super) struct ArrayStorage {
     facts: ArrayResultFacts,
     private_packed: Maybe<PrivatePackedArrays>,
     array_values: Set<Reg>,
+    projection: Maybe<(Reg, Maybe<ArrayResultFact>)>,
     pending_result: Maybe<(Reg, ArrayResultFact)>,
     moved_array: Maybe<Reg>,
     has_generic_access: bool,
@@ -284,13 +248,21 @@ impl ArrayStorage {
     }
 
     pub(super) fn get(&self, register: Reg) -> Maybe<ArrayResultFact> {
+        if let Some((source, fact)) = self.projection
+            && source == register {
+            return fact;
+        }
         self.facts.get(register).or_else(|| {
             self.private_packed.as_ref()?.aliases.get(&register).map(|&(_, fact)| fact)
         })
     }
 
     pub(super) fn is_array(&self, register: Reg) -> bool {
-        self.array_values.contains(&register)
+        self.array_values.contains(&register) || self.projection.is_some_and(|(source, _)| source == register)
+    }
+
+    pub(super) fn set_projection(&mut self, input: Maybe<(Reg, Maybe<ArrayResultFact>)>) {
+        self.projection = input;
     }
 
     pub(super) fn forget_value(&mut self, register: Reg) {

@@ -1,0 +1,166 @@
+//! Decoded array operand roles shared by native admission and range projection.
+use smallvec::{SmallVec, smallvec};
+use verum_common::{Maybe, Set};
+use verum_vbc::{
+    encoding::{PackedArrayLayout, SliceProjectionLayout, decode_reg},
+    instruction::{CbgrSubOpcode, Instruction as I, MemSubOpcode, Reg},
+};
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::llvm) enum Assignment {
+    #[default]
+    None,
+    Overwrite(Reg),
+    Move(Reg, Reg),
+    Allocate(Reg),
+}
+
+#[derive(Default)]
+pub(in crate::llvm) struct Operands {
+    pub(in crate::llvm) assignment: Assignment,
+    // A release or publication of any alias ends proof for the allocation.
+    pub(in crate::llvm) escapes: SmallVec<[Reg; 3]>,
+    pub(in crate::llvm) takes_places: bool,
+    pub(in crate::llvm) projection: Maybe<Reg>,
+    packed_base: Maybe<Reg>,
+}
+
+impl Operands {
+    pub(in crate::llvm) fn preserves_slice_parameters(&self, inputs: &Set<Reg>) -> bool {
+        let writes_input = match self.assignment {
+            Assignment::None => false,
+            Assignment::Overwrite(dst) | Assignment::Allocate(dst) => inputs.contains(&dst),
+            Assignment::Move(dst, src) => inputs.contains(&dst) || inputs.contains(&src),
+        };
+        !writes_input
+            && !self.escapes.iter().any(|reg| inputs.contains(reg))
+            && !self.projection.is_some_and(|reg| inputs.contains(&reg))
+            && !self.packed_base.is_some_and(|reg| inputs.contains(&reg))
+    }
+
+    pub(in crate::llvm) fn decode(op: &I) -> Maybe<Self> {
+        use Assignment::*;
+        let mut result = Self::default();
+        let mut escapes = SmallVec::new();
+        result.assignment = match op {
+            I::LoadI { dst, .. }
+            | I::LoadSmallI { dst, .. }
+            | I::LoadK { dst, .. }
+            | I::LoadUnit { dst }
+            | I::LoadTrue { dst }
+            | I::LoadFalse { dst }
+            | I::LoadNil { dst }
+            | I::NewList { dst, .. }
+            | I::Len { dst, .. } => Overwrite(*dst),
+            I::Mov { dst, src } => Move(*dst, *src),
+            I::CloneTyped { dst, src, .. }
+            | I::UnaryI { dst, src, .. }
+            | I::Not { dst, src }
+            | I::CvtToI { dst, src } => {
+                escapes.push(*src);
+                Overwrite(*dst)
+            }
+            I::Ref { dst, src }
+            | I::RefMut { dst, src }
+            | I::RefLocal { dst, src }
+            | I::RefObj { dst, src }
+            | I::RefChecked { dst, src, .. }
+            | I::RefUnsafe { dst, src, .. } => {
+                result.takes_places = true;
+                escapes.push(*src);
+                Overwrite(*dst)
+            }
+            I::BinaryI { dst, a, b, .. }
+            | I::CmpI { dst, a, b, .. }
+            | I::CmpU { dst, a, b, .. }
+            | I::Bitwise { dst, a, b, .. } => {
+                escapes = smallvec![*a, *b];
+                Overwrite(*dst)
+            }
+            I::GetE { dst, idx, .. } => {
+                escapes.push(*idx);
+                Overwrite(*dst)
+            }
+            I::SetE { idx, value, .. } => {
+                escapes = smallvec![*idx, *value];
+                None
+            }
+            I::DropRef { src } | I::DropTyped { src, .. } => {
+                escapes.push(*src);
+                None
+            }
+            I::Call { dst, args, .. } | I::CallG { dst, args, .. } | I::CallM { dst, args, .. } => {
+                args.start
+                    .0
+                    .checked_add(u16::from(args.count.saturating_sub(1)))?;
+                result.takes_places = true;
+                escapes.extend(args.iter());
+                if let I::CallM { receiver, .. } = op {
+                    escapes.push(*receiver);
+                }
+                Overwrite(*dst)
+            }
+            I::MemExtended { sub_op, operands } => {
+                let array = PackedArrayLayout::for_subopcode(*sub_op)?
+                    .decode(operands, &mut 0)
+                    .ok()?;
+                let [a, b, c] = array.regs;
+                match MemSubOpcode::from_byte(*sub_op)? {
+                    MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray => {
+                        escapes = smallvec![b, c];
+                        Allocate(a)
+                    }
+                    MemSubOpcode::ByteArrayStore | MemSubOpcode::TypedArrayStore => {
+                        result.packed_base = Some(a);
+                        escapes = smallvec![b, c];
+                        None
+                    }
+                    MemSubOpcode::ByteArrayLoad | MemSubOpcode::TypedArrayLoad => {
+                        result.packed_base = Some(b);
+                        escapes.push(c);
+                        Overwrite(a)
+                    }
+                    MemSubOpcode::ByteArrayElementAddr | MemSubOpcode::TypedArrayElementAddr => {
+                        escapes = smallvec![b, c];
+                        Overwrite(a)
+                    }
+                    _ => return Option::None,
+                }
+            }
+            I::CbgrExtended { sub_op, operands } => {
+                let mut cursor = 0;
+                match CbgrSubOpcode::from_byte(*sub_op)? {
+                    CbgrSubOpcode::RefSlice => {
+                        let ([dst, source, start, len], _) =
+                            SliceProjectionLayout::decode(operands, &mut cursor).ok()?;
+                        if cursor != operands.len() {
+                            return Option::None;
+                        }
+                        result.projection = Some(source);
+                        escapes = smallvec![start, len];
+                        Overwrite(dst)
+                    }
+                    CbgrSubOpcode::SliceLen => {
+                        let dst = decode_reg(operands, &mut cursor).ok()?;
+                        decode_reg(operands, &mut cursor).ok()?;
+                        if cursor != operands.len() {
+                            return Option::None;
+                        }
+                        Overwrite(dst)
+                    }
+                    _ => return Option::None,
+                }
+            }
+            I::Jmp { .. }
+            | I::JmpIf { .. }
+            | I::JmpNot { .. }
+            | I::JmpCmp { .. }
+            | I::Ret { .. }
+            | I::RetV
+            | I::Nop => None,
+            _ => return Option::None,
+        };
+        result.escapes = escapes;
+        Some(result)
+    }
+}

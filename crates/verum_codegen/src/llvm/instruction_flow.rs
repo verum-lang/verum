@@ -3,6 +3,8 @@
 //! indirect call. This is conservative reachability, never proof that a call succeeds.
 #[path = "instruction_flow/callable.rs"]
 pub(super) mod callable;
+#[path = "instruction_flow/packed.rs"]
+mod packed;
 
 use super::{LlvmLoweringError, Result};
 use verum_common::List;
@@ -95,6 +97,53 @@ pub(in crate::llvm) fn has_linear_fallthrough(body: &[Instruction]) -> bool {
 }
 
 impl InstructionFlow {
+    /// Propagate facts through the same reachable blocks used by the emitter.
+    /// Recovery has a separate entry state: the throwing instruction can be
+    /// anywhere inside the protected body.
+    fn propagate<State: Clone>(
+        &self,
+        instructions: &[Instruction],
+        entry: State,
+        recovery: &State,
+        mut visit: impl FnMut(std::ops::Range<usize>, &mut State),
+        mut merge: impl FnMut(&mut State, &State) -> bool,
+    ) -> Result<()> {
+        let mut entries = List::from_iter(self.starts.iter().map(|_| None));
+        entries[0] = Some(entry);
+        let mut pending = List::from_iter([0usize]);
+        let mut queued = List::from_elem(false, self.starts.len());
+        queued[0] = true;
+        while let Some(block) = pending.pop() {
+            queued[block] = false;
+            let mut state = entries[block].clone().expect("reachable incoming edge");
+            let start = self.starts[block];
+            let limit = self.starts.get(block + 1).copied().unwrap_or(instructions.len());
+            let end = (start..limit).find(|&pc| !self.reachable[pc]).unwrap_or(limit);
+            if start == end { continue; }
+            visit(start..end, &mut state);
+            let last = end - 1;
+            let handler = match instructions[last] {
+                Instruction::TryBegin { handler_offset } => last.checked_add_signed(handler_offset as isize),
+                _ => None,
+            };
+            Edges::of(&instructions[last]).successors(last, instructions.len(), |next| {
+                let Ok(successor) = self.starts.binary_search(&next) else { return };
+                let offered = if handler == Some(next) { recovery } else { &state };
+                let changed = if let Some(previous) = &mut entries[successor] {
+                    merge(previous, offered)
+                } else {
+                    entries[successor] = Some(offered.clone());
+                    true
+                };
+                if changed && !queued[successor] {
+                    queued[successor] = true;
+                    pending.push(successor);
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn build(module: &VbcModule, instructions: &[Instruction]) -> Result<Self> {
         let mut starts = List::new();
         let mut reachable = List::new();

@@ -3048,6 +3048,10 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         self.array_storage.clear_at_join();
     }
 
+    pub(super) fn set_array_projection(&mut self, input: Maybe<(Reg, Maybe<ArrayResultFact>)>) {
+        self.array_storage.set_projection(input);
+    }
+
     pub(super) fn array_storage_fact(&self, register: Reg) -> Maybe<ArrayResultFact> {
         self.array_storage.get(register)
     }

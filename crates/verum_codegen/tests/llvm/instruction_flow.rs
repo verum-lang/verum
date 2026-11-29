@@ -122,3 +122,52 @@ fn invalid_targets_are_rejected_even_after_a_terminal_instruction() {
         );
     }
 }
+
+#[test]
+fn array_projections_require_one_live_allocation_on_every_path() {
+    use verum_vbc::{array_storage::ArrayResultFact, instruction::{CbgrSubOpcode, MemSubOpcode, RegRange}};
+    let allocate = I::MemExtended {
+        sub_op: MemSubOpcode::NewTypedArray as u8,
+        operands: vec![10, 1, 4, 2],
+    };
+    let read = |src: u8| I::CbgrExtended {
+        sub_op: CbgrSubOpcode::RefSlice as u8,
+        operands: vec![18, src, 2, 1, 4, 1],
+    };
+    let origin = |middle: &[I], register: u8| {
+        let mut body = List::from_iter([
+            I::LoadI { dst: Reg(1), value: 7 },
+            I::LoadI { dst: Reg(2), value: 0 },
+            allocate.clone(),
+            I::Mov { dst: Reg(11), src: Reg(10) },
+        ]);
+        body.extend_from_slice(middle);
+        let pc = body.len();
+        body.push(read(register));
+        body.push(I::RetV);
+        flow(&body).unwrap().packed_projections(&body).unwrap().get(&pc).copied()
+    };
+    let geometry = ArrayResultFact::Packed { width: 4, float: false, count: 7 };
+    let branch = I::JmpIf { cond: Reg(0), offset: 3 };
+    let opaque = |reg| I::Call { dst: Reg(19), func_id: 42, args: RegRange { start: Reg(reg), count: 1 } };
+    // A projected element view may escape. It gives the callee no address
+    // through which it could replace the local array handle.
+    assert_eq!(origin(&[read(11), opaque(18), I::JmpIf { cond: Reg(0), offset: -2 }], 11),
+        Some((Reg(11), Some(geometry))));
+    assert_eq!(origin(&[branch.clone(), I::DropRef { src: Reg(10) }, I::RetV], 11),
+        Some((Reg(11), Some(geometry))));
+    let mut alternatives = List::from_iter([
+        branch, I::Mov { dst: Reg(12), src: Reg(11) }, I::Jmp { offset: 2 },
+        I::LoadUnit { dst: Reg(12) },
+    ]);
+    assert_eq!(origin(&alternatives, 12), Some((Reg(12), None)));
+    alternatives.push(I::DropRef { src: Reg(12) });
+    assert_eq!(origin(&alternatives, 11), Some((Reg(11), None)));
+    for exposure in [
+        I::DropRef { src: Reg(10) },
+        I::RefMut { dst: Reg(14), src: Reg(11) },
+        opaque(10),
+    ] {
+        assert_eq!(origin(&[exposure], 11), Some((Reg(11), None)));
+    }
+}
