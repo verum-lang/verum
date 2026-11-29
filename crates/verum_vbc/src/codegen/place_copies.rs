@@ -261,10 +261,10 @@ impl VbcCodegen {
                 if let Some(result) = self.ctx.declared_result_types.get(&expr.span) {
                     return result.clone();
                 }
-                let left = nested(left, None)?;
-                let right = nested(right, None)?;
-                let primitive_left = self.expand_declared_alias(left.clone())?;
-                let primitive_right = self.expand_declared_alias(right.clone())?;
+                let left_type = nested(left, None)?;
+                let right_type = nested(right, None)?;
+                let primitive_left = self.expand_declared_alias(left_type.clone())?;
+                let primitive_right = self.expand_declared_alias(right_type.clone())?;
                 // A primitive shift takes its result width from the shifted value.
                 // The integer count can have an independent declaration.
                 if matches!(op, verum_ast::expr::BinOp::Shl | verum_ast::expr::BinOp::Shr)
@@ -281,9 +281,20 @@ impl VbcCodegen {
                             || (op.category() == BinOpCategory::Bitwise && id.is_integer())) {
                         return Some(TypeRef::Concrete(id));
                     }
+                } else if matches!(op, verum_ast::expr::BinOp::BitAnd | verum_ast::expr::BinOp::BitOr | verum_ast::expr::BinOp::BitXor)
+                    && matches!((&primitive_left, &primitive_right),
+                        (TypeRef::Concrete(a), TypeRef::Concrete(b)) if a.is_integer() && b.is_integer())
+                {
+                    // These primitive operations are homogeneous. A representable
+                    // unsuffixed literal takes the other operand's integer type.
+                    if let Some(result) = self.contextual_numeric_literal(right, &primitive_left)
+                        .or_else(|| self.contextual_numeric_literal(left, &primitive_right))
+                    {
+                        return result;
+                    }
                 }
                 let (protocol, member) = op.standard_protocol_member()?;
-                self.bounded_binary_output(&left, protocol, member, &right)
+                self.bounded_binary_output(&left_type, protocol, member, &right_type)
             }
             ExprKind::Unary { op: UnOp::Not | UnOp::Neg | UnOp::BitNot, expr: operand } => {
                 let operand = self.expand_declared_alias(nested(operand, None)?)?;

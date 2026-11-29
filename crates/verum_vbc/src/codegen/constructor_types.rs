@@ -456,7 +456,7 @@ impl VbcCodegen {
     /// a user record's name or size cannot authorize numeric construction.
     /// `Some(None)` is a refused numeric context, not permission to retry the
     /// literal's default type (which can have the very same primitive ID).
-    fn contextual_numeric_literal(
+    pub(super) fn contextual_numeric_literal(
         &self,
         expression: &Expr,
         expected: &TypeRef,
