@@ -127,13 +127,13 @@ public type CompressError is
     /// Invalid input — corrupt data, bad header, premature EOF.
     | CorruptInput(Text)
     /// Output buffer too small; includes required size.
-    | BufferTooSmall { need: Int, have: Int }
+    | BufferTooSmall { public need: Int, public have: Int }
     /// Level out of range for the algorithm.
-    | InvalidLevel { algo: Algorithm, level: Int }
+    | InvalidLevel { public algo: Algorithm, public level: Int }
     /// Dictionary doesn't match encoder/decoder expectations.
     | DictionaryMismatch
     /// Decompressed output would exceed `max_output_bytes` (DoS guard).
-    | OutputTooLarge { limit: Int }
+    | OutputTooLarge { public limit: Int }
     /// Underlying I/O error propagated from inner writer/reader.
     | IoFailure(Text);
 
