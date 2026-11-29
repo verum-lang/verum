@@ -652,8 +652,37 @@ fn list_with_push() -> Text {
 }
 
 #[test]
+fn growing_list_retains_the_contents_of_moved_record_fields() {
+    let list = list_with_push();
+    let record = "type Payload<T> is { value:T };";
+    for (caller, expected) in [
+        ("fn collect<T>(dst:Payload<List<T>>,src:Payload<T>)->List<T> {let mut out=dst.value;out.push(src.value);out}", None),
+        ("fn collect<T>(mut out:List<T>,src:Payload<[T;2]>)->List<T> {for item in src.value {out.push(item);}out}", None),
+        ("fn collect(dst:Payload<List<&Int>>,src:Payload<&Int>)->List<&Int> {let mut out=dst.value;out.push(src.value);out}", None),
+        ("fn collect(dst:Payload<List<&Int>>)->List<&Int> {let mut out=dst.value;let local=11;let src=Payload {value:&local};out.push(src.value);out}", Some("local")),
+        ("fn borrow_argument<T>(mut out:List<&T>,src:Payload<T>)->List<&T> {out.push(&src.value);out}", Some("src")),
+        ("fn leak(mut out:List<&Int>,f:fn(&Int)->&Int)->List<&Int> {let local=11;out.push(f(&local));out}", Some("local")),
+        ("fn collect(mut src:Payload<List<&Int>>,change:fn(&mut Payload<List<&Int>>))->List<&Int> {change(&mut src);src.value}", Some("cannot establish the lifetime")),
+    ] {
+        let found = registered_errors([
+            ("core.collections.list", list.clone()),
+            ("consumer", format!("mount core.collections.list.List; {record} {caller}").into()),
+        ]);
+        match expected {
+            Some(message) => assert!(found.iter().any(|error| error.contains(message)), "{caller}: {found:?}"),
+            None => assert!(found.is_empty(), "{caller}: {found:?}"),
+        }
+    }
+}
+
+#[test]
 fn dynamic_list_push_retains_the_inserted_value_in_its_canonical_owner() {
     let list = list_with_push();
+    // The foreign owner must actually carry T. The canonical backing pointer
+    // alone does not give a look-alike any managed element slots.
+    let foreign = "public type List<T> is { value:T, write:fn(&mut T,T) }; implement<T> List<T> {
+        public fn push(&mut self,value:T) { (self.write)(&mut self.value,value); }
+    }";
     for (provider, caller, expected) in [
         ("core.collections.list", "fn collect<T>(mut items:List<T>, a:T, b:T)->List<T> {items.push(a);items.push(b);items}", None),
         ("core.collections.list", "fn collect<T>(item:T)->List<T> {let mut items=[];items.push(item);items}", None),
@@ -669,7 +698,7 @@ fn dynamic_list_push_retains_the_inserted_value_in_its_canonical_owner() {
         ("other", "fn collect<T>(mut items:List<T>, a:T, b:T)->List<T> {items.push(a);items.push(b);items}", Some("cannot establish the lifetime")),
     ] {
         let found = registered_errors([
-            (provider, list.clone()),
+            (provider, if provider == "other" { foreign.into() } else { list.clone() }),
             ("consumer", format!("mount {provider}.List; {caller}").into()),
         ]);
         match expected {

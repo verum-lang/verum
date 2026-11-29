@@ -1200,6 +1200,13 @@ impl TypeChecker {
                     || lexical_place_root(value)
                         .is_some_and(|name| self.ctx.env.binding_has_payload_origins(name))
             }
+            ExprKind::Field { expr, .. } | ExprKind::TupleIndex { expr, .. } => {
+                // Moving an inline field carries its owner's stored loans. An
+                // implicit dereference or an opaque earlier write needs its own proof.
+                let (root, _) = field_root(value);
+                lexical_place_root(root).is_some_and(|name| self.ctx.env.binding_has_payload_origins(name))
+                    && self.call_input_place(expr).is_some()
+            }
             ExprKind::Unary {
                 op: UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut,
                 ..
