@@ -1,0 +1,18 @@
+// @test: typecheck-pass
+// @tier: 0
+// @level: L2
+// @tags: database, mysql, postgres, send
+
+mount core.database.mysql.config.MysqlConfig;
+mount core.database.postgres.config.PgConfig;
+mount core.sync.Send;
+
+fn handoff<T: Send>(value: T) -> T { value }
+
+fn main() -> Int {
+    let mysql = handoff(MysqlConfig.local_dev());
+    let postgres = handoff(PgConfig.local_dev());
+    if mysql.target_label() != "127.0.0.1:53306" { return 1; }
+    if postgres.target_label() != "127.0.0.1:55432" { return 2; }
+    0
+}

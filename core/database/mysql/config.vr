@@ -14,6 +14,7 @@
 module core.database.mysql.config;
 
 mount base.{Text, Maybe, None, Some};
+mount core.sync.Send;
 mount collections.List;
 
 /// MySQL TLS posture per libmysqlclient's `--ssl-mode` taxonomy
@@ -89,6 +90,8 @@ public type MysqlConfig is {
     public(in core.database.mysql) tls_mode: MysqlTlsMode,
     public(in core.database.mysql) connect_timeout_ms: Int,
 };
+
+implement Send for MysqlConfig {}
 
 implement MysqlConfig {
     public fn local_dev() -> MysqlConfig {

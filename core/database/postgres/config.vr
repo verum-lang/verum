@@ -21,6 +21,7 @@
 module core.database.postgres.config;
 
 mount base.{Text, Maybe, None, Some};
+mount core.sync.Send;
 
 // -----------------------------------------------------------------------------
 // PgTlsMode
@@ -110,6 +111,8 @@ public type PgConfig is {
     /// Startup and authentication use the connected stream’s blocking reads.
     public(in core.database.postgres) connect_timeout_ms: Int,
 };
+
+implement Send for PgConfig {}
 
 implement PgConfig {
     /// Sensible local-dev defaults — pointing at the docker rig
