@@ -129,7 +129,7 @@ implement Clone for CancelReason {
     fn clone(&self) -> CancelReason {
         match self {
             Cancelled => Cancelled,
-            Timeout { deadline } => Timeout { deadline: *deadline },
+            Timeout { deadline } => CancelReason.Timeout { deadline: *deadline },
             ParentCancelled => ParentCancelled,
             Aborted(msg) => Aborted(msg.clone()),
         }
