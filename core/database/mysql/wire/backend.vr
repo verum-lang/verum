@@ -383,14 +383,15 @@ public fn parse_binary_row(
     let mut row: List<Maybe<List<Byte>>> = List.with_capacity(n);
     let mut k: Int = 0;
     while k < n {
-        if nulls[k] {
-            row.push(Maybe.None);
+        let value: Maybe<List<Byte>> = if nulls[k] {
+            Maybe.None
         } else {
             let ty = column_types[k];
             let (bytes, consumed) = decode_binary_value(payload, off, ty)?;
             off = off + consumed;
-            row.push(Maybe.Some(bytes));
-        }
+            Maybe.Some(bytes)
+        };
+        row.push(value);
         k = k + 1;
     }
     Result.Ok(row)
@@ -408,34 +409,34 @@ fn decode_binary_value(
     // Fixed-width integers + floats.
     if column_type == 0x01 {           // TINY
         let v = read_u8(payload, off)?;
-        let mut b = List.new(); b.push(v as Byte); return Result.Ok((b, 1));
+        let mut b: List<Byte> = List.new(); b.push(v as Byte); return Result.Ok((b, 1));
     }
     if column_type == 0x02 {           // SHORT
-        let mut b = List.with_capacity(2);
+        let mut b: List<Byte> = List.with_capacity(2);
         b.push(read_u8(payload, off)? as Byte);
         b.push(read_u8(payload, off + 1)? as Byte);
         return Result.Ok((b, 2));
     }
     if column_type == 0x03 || column_type == 0x09 {   // LONG / INT24
-        let mut b = List.with_capacity(4);
+        let mut b: List<Byte> = List.with_capacity(4);
         let mut j: Int = 0;
         while j < 4 { b.push(read_u8(payload, off + j)? as Byte); j = j + 1; }
         return Result.Ok((b, 4));
     }
     if column_type == 0x08 {           // LONGLONG
-        let mut b = List.with_capacity(8);
+        let mut b: List<Byte> = List.with_capacity(8);
         let mut j: Int = 0;
         while j < 8 { b.push(read_u8(payload, off + j)? as Byte); j = j + 1; }
         return Result.Ok((b, 8));
     }
     if column_type == 0x04 {           // FLOAT
-        let mut b = List.with_capacity(4);
+        let mut b: List<Byte> = List.with_capacity(4);
         let mut j: Int = 0;
         while j < 4 { b.push(read_u8(payload, off + j)? as Byte); j = j + 1; }
         return Result.Ok((b, 4));
     }
     if column_type == 0x05 {           // DOUBLE
-        let mut b = List.with_capacity(8);
+        let mut b: List<Byte> = List.with_capacity(8);
         let mut j: Int = 0;
         while j < 8 { b.push(read_u8(payload, off + j)? as Byte); j = j + 1; }
         return Result.Ok((b, 8));
@@ -443,7 +444,7 @@ fn decode_binary_value(
     // VARCHAR / VAR_STRING / STRING / BLOB / DECIMAL / NEWDECIMAL —
     // length-encoded.
     let (opt, consumed) = read_lenenc_string(payload, off)?;
-    let bytes = match opt {
+    let bytes: List<Byte> = match opt {
         Maybe.Some(v) => v,
         Maybe.None    => List.new(),
     };

@@ -1,0 +1,41 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+module core.database.mysql.binary_row_check;
+
+mount core.database.mysql.wire.backend.parse_binary_row;
+
+fn bytes_at(row: &List<Maybe<List<Byte>>>, i: Int, expected: &[Byte]) -> Bool {
+    match &row[i] {
+        Maybe.Some(bytes) => {
+            if bytes.len() != expected.len() { return false; }
+            let mut j = 0;
+            while j < expected.len() {
+                if bytes[j] != expected[j] { return false; }
+                j += 1;
+            }
+            true
+        }
+        Maybe.None => false,
+    }
+}
+
+fn main() {
+    let field_types: [Int; 9] = [1, 2, 3, 9, 8, 4, 5, 252, 2];
+    let kinds: List<Int> = (&field_types[..]).to_list();
+    let row = parse_binary_row(b"\x00\x00\x04ABBCCCCDDDDEEEEEEEEFFFFGGGGGGGG\x03raw", &kinds).unwrap();
+    assert(row.len() == 9);
+    assert(bytes_at(&row, 0, b"A"));
+    assert(bytes_at(&row, 1, b"BB"));
+    assert(bytes_at(&row, 2, b"CCCC"));
+    assert(bytes_at(&row, 3, b"DDDD"));
+    assert(bytes_at(&row, 4, b"EEEEEEEE"));
+    assert(bytes_at(&row, 5, b"FFFF"));
+    assert(bytes_at(&row, 6, b"GGGGGGGG"));
+    assert(bytes_at(&row, 7, b"raw"));
+    assert(row[8] is Maybe.None);
+    let mut wide: List<Int> = List.new();
+    wide.push(8);
+    assert(parse_binary_row(b"\x00\x00short", &wide).is_err());
+}
