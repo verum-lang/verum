@@ -1,5 +1,7 @@
 #![cfg(target_os = "macos")]
 
+use verum_common::Text;
+
 #[allow(dead_code)]
 #[path = "../../verum_vbc/tests/fixtures/joined_task.rs"]
 mod joined_task;
@@ -28,4 +30,49 @@ fn a_borrowed_record_updates_fields_and_can_replace_its_original_cell() {
 #[test]
 fn a_conditional_replacement_observes_the_live_contents_of_the_same_cell() {
     execute_record_client("conditional_replacement");
+}
+
+#[test]
+fn environment_iterators_advance_the_original_snapshot() {
+    const CHILD: &str = "VERUM_VARS_ITERATOR_FIXTURE";
+    const TEST: &str = "environment_iterators_advance_the_original_snapshot";
+    let module = joined_task::module_from_units(
+        &joined_task::probe_source("public_environment_iterator.symbols"),
+        "base/env.vr",
+        include_str!("fixtures/public_environment_iterator.vr"),
+        &[],
+    );
+    if std::env::var_os(CHILD).is_some() {
+        joined_task::check_both_images(module, "core.base.env.main", 73);
+        return;
+    }
+    let vm = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env_clear()
+        .env(CHILD, "1")
+        .env("A", "")
+        .env("B", "x=y")
+        .output()
+        .unwrap();
+    assert!(
+        vm.status.success(),
+        "{}\n{}",
+        Text::from_utf8_lossy(&vm.stdout),
+        Text::from_utf8_lossy(&vm.stderr)
+    );
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let native = source_image::execute_with_command(
+        wire,
+        |_| {},
+        |command| {
+            command.env_clear().env("A", "").env("B", "x=y");
+        },
+    );
+    assert_eq!(
+        native.status.code(),
+        Some(73),
+        "{}",
+        Text::from_utf8_lossy(&native.stderr)
+    );
 }

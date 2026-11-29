@@ -1,0 +1,18 @@
+mod.vr
+collections/mod.vr
+base/mod.vr Maybe Result Text
+base/env.vr Vars Iterator@Vars.next vars next_environment_entry set_var set_env_impl remove_var unset_env_impl
+base/maybe.vr Maybe Maybe<T>.is_none
+base/result.vr Result
+base/protocols.vr Drop Clone
+base/iterator.vr Iterator Iterator#next
+base/memory.vr alloc is_null try_alloc
+base/primitives.vr Int.checked_mul Int.MAX
+collections/list.vr List Drop@List<T>.drop List<T>.as_slice List<T>.new List<T>.with_capacity List<T>.len List<T>.grow List<T>.next_cap List<T>.push List<T>.resize_buffer List<T>.try_resize_buffer List<T>.free_buffer List<T>.clear List<T>.truncate List<T>.pop List<T>.is_empty list_max_len
+text/text.vr Text Text.as_bytes Text.len Text.new Text.from_utf8_lossy Text.from_utf8_unchecked utf8_sequence utf8_valid_prefix_len
+mem/allocator.vr AllocError AllocError.message cbgr_alloc
+intrinsics/arithmetic.vr checked_mul
+intrinsics/memory.vr null_ptr null_ptr_mut ptr_offset ptr_is_null list_storage_read list_storage_move list_storage_resize list_storage_stride list_storage_write
+intrinsics/runtime/mem_raw.vr __store_byte memset_addr
+intrinsics/runtime/text.vr text_adopt_owned text_as_bytes text_byte_len
+intrinsics/runtime/os.vr __environment_bytes_raw

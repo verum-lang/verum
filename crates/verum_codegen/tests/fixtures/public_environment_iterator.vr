@@ -1,0 +1,64 @@
+module core.base.env;
+
+public fn probe_public_environment() -> Int {
+    let mut iter = vars();
+    set_var(&"C", &"added");
+    let mut after = vars();
+    remove_var(&"C");
+    let mut appeared = 0;
+    loop {
+        match after.next() {
+            Maybe.Some((key, value)) => {
+                let data = key.as_bytes();
+                if data.len() == 1 && data[0] == 67 as Byte && value.len() == 5 { appeared = appeared + 1; }
+            }
+            Maybe.None => break,
+        }
+    }
+    let mut leaked = 0;
+    let mut empty = 0;
+    let mut equals = 0;
+    loop {
+        match iter.next() {
+            Maybe.Some((key, value)) => {
+                let raw_key = key.as_bytes();
+                let raw_value = value.as_bytes();
+                if raw_key.len() == 1 && raw_key[0] == 67 as Byte { leaked = leaked + 1; }
+                if raw_key.len() == 1 && raw_key[0] == 65 as Byte &&
+                    raw_value.len() == 0 { empty = empty + 1; }
+                if raw_key.len() == 1 && raw_key[0] == 66 as Byte &&
+                    raw_value.len() == 3 && raw_value[0] == 120 as Byte &&
+                    raw_value[1] == 61 as Byte && raw_value[2] == 121 as Byte { equals = equals + 1; }
+            }
+            Maybe.None => break,
+        }
+    }
+    if appeared == 1 && leaked == 0 && empty == 1 && equals == 1 && iter.next().is_none() { 1 } else { 0 }
+}
+
+public fn probe_malformed_entries() -> Int {
+    let mut block: List<Byte> = List.with_capacity(16388);
+    let mut i = 0;
+    while i < 4096 {
+        block.push(70 as Byte);
+        block.push(0 as Byte);
+        block.push(61 as Byte);
+        block.push(0 as Byte);
+        i = i + 1;
+    }
+    block.push(65 as Byte);
+    block.push(61 as Byte);
+    block.push(0 as Byte);
+    let mut iter = Vars { bytes: block, pos: 0 };
+    match iter.next() {
+        Maybe.Some((key, value)) => {
+            if key.len() == 1 && key.as_bytes()[0] == 65 as Byte && value.len() == 0 &&
+                iter.next().is_none() { 1 } else { 0 }
+        }
+        Maybe.None => 0,
+    }
+}
+
+fn main() -> Int {
+    if probe_public_environment() == 1 && probe_malformed_entries() == 1 { 73 } else { 2 }
+}
