@@ -6,7 +6,7 @@
 // =============================================================================
 //
 
-// Loom (`core.database.sqlite.native.l7_api.database.DbError`) carries
+// Loom (`core.database.sqlite.native.l7_api.SqliteApiDbError`) carries
 // SQLite-shaped tags (DbBusy, DbLocked, DbConstraint, ...). The Spindle
 // surface speaks `core.database.common.error.DbError`. This module is
 // the boundary translator — every public-API failure crosses through
@@ -29,161 +29,50 @@
 )
 module core.database.sqlite.error;
 
-mount base.{Result, Ok, Err, Text, Maybe, None, Some};
-mount core.database.common.error.{
-    DbError,
-    AdapterId, AdapterSpecific, SqlState,
-    ConnectionErrorKind, AuthErrorKind, TimeoutPhase,
-    EncodeFault,
-};
-// Loom's own SQLite-specific error type lives in a sibling namespace.
-// It is `SqliteApiDbError` (l7_api/database.vr:66) — the bare name
-// `DbError` belongs to the common cross-adapter surface, and this
-// comment used to claim the two SHARED it, which stopped being true
-// when loom's was renamed. We import loom's variants directly so
-// pattern arms can name them, without bringing its type into scope
-// (the function signature references it via the fully-qualified path).
-mount core.database.sqlite.native.l7_api.{
-    DbOk, DbGeneric, DbBusy, DbLocked, DbOutOfMemory, DbReadonly,
-    DbInterrupted, DbIoError, DbCorrupt, DbFull, DbCannotOpen,
-    DbConstraint, DbDataTypeMismatch, DbMisuse, DbAuthDenied,
-    DbBindRange, DbNotADatabase, DbCompileError, DbConnectionError,
-    DbStmtError, DbUnsupported,
-};
+mount core.database.common.error.{DbError, AdapterId, AdapterSpecific, SqlState, AuthErrorKind, EncodeFault};
+mount core.database.sqlite.native.l7_api.SqliteApiDbError;
 
-// -----------------------------------------------------------------------------
-// SQLSTATE constants for the specific tags loom can raise. SQLite's
-// own SQLSTATE table (sqlite3.h) maps to these.
-// -----------------------------------------------------------------------------
-
-const SQLSTATE_BUSY:        Text = "55006";    // object_in_use
-const SQLSTATE_LOCKED:      Text = "55006";
-const SQLSTATE_READONLY:    Text = "25006";    // read_only_sql_transaction
-const SQLSTATE_CORRUPT:     Text = "XX001";    // data_corrupted
-const SQLSTATE_FULL:        Text = "53100";    // disk_full
-const SQLSTATE_CONSTRAINT:  Text = "23000";    // integrity_constraint_violation
-const SQLSTATE_DATATYPE:    Text = "22023";    // invalid_parameter_value
-const SQLSTATE_MISUSE:      Text = "0Z002";    // diagnostics_exception
-const SQLSTATE_AUTH:        Text = "28000";    // invalid_authorization
-const SQLSTATE_BIND:        Text = "07002";    // dynamic_sql_error
-const SQLSTATE_NOT_DB:      Text = "XX002";
-const SQLSTATE_GENERIC:     Text = "XX000";
-const SQLSTATE_INTERRUPTED: Text = "57014";    // query_canceled
-
-fn make_sqlstate(s: &Text) -> SqlState {
-    match SqlState.parse(s) {
-        Maybe.Some(state) => state,
-        // Constants above are all 5-char ASCII so this branch is
-        // unreachable in practice; we still avoid panicking and fall
-        // back to XX000 (generic).
-        Maybe.None => match SqlState.parse(&SQLSTATE_GENERIC) {
-            Maybe.Some(s2) => s2,
-            // Truly unreachable — XX000 is a known-valid 5-char ASCII.
-            Maybe.None => SqlState.parse(&"XX000".clone())
-                .expect("make_sqlstate: \"XX000\" is a known-valid 5-char SQLSTATE — parse must succeed (defensive double-fallback)"),
-        }
-    }
-}
-
-// -----------------------------------------------------------------------------
-// loom → common
-// -----------------------------------------------------------------------------
-
-/// Translate one loom-side DbError into a Spindle-surface DbError.
-///
-
-/// Retryable tags (DbBusy, DbLocked, DbInterrupted) become
-/// `Adapter(AdapterSpecific{ retryable: true })` so `run_with_retry`
-/// picks them up while preserving the original tag for debugging.
-public fn dberr_from_loom(e: core.database.sqlite.native.l7_api.DbError) -> DbError {
+/// Map a native result at the adapter error boundary. Busy and locked
+/// retain their retry flag. An interrupted statement carries cancellation.
+public fn dberr_from_loom(e: SqliteApiDbError) -> DbError {
     match e {
-        DbOk => {
-            // loom returns DbOk only at the API boundary as a "no error"
-            // pad. We never wrap an Ok in an Err — but if we somehow are
-            // given one, surface as a misuse adapter error tagged
-            // against the sqlite adapter (this conversion is the
-            // sqlite-native → unified-DbError boundary).
-            DbError.Adapter(AdapterSpecific.new(
-                AdSqlite,
-                "OK".clone(),
-                "loom DbOk reached the error path".clone(),
-                false,
-            ))
-        }
-        DbGeneric(msg) => adapter_err(SQLSTATE_GENERIC.clone(), msg, false),
-        DbBusy         => adapter_err("BUSY".clone(),     "database is busy".clone(),       true),
-        DbLocked       => adapter_err("LOCKED".clone(),   "database is locked".clone(),     true),
-        DbOutOfMemory  => adapter_err("NOMEM".clone(),    "out of memory".clone(),          false),
-        DbReadonly     => DbError.QueryFailed {
-            sql_state: make_sqlstate(&SQLSTATE_READONLY),
-            message: "attempt to write a read-only database".clone(),
-            position: Maybe.None,
+        SqliteApiDbError.DbOk => adapter_err("OK", "successful SQLite result on the error path", false),
+        SqliteApiDbError.DbGeneric(message) => adapter_err("XX000", message, false),
+        SqliteApiDbError.DbBusy => adapter_err("BUSY", "database is busy", true),
+        SqliteApiDbError.DbLocked => adapter_err("LOCKED", "database is locked", true),
+        SqliteApiDbError.DbOutOfMemory => adapter_err("NOMEM", "out of memory", false),
+        SqliteApiDbError.DbReadonly => query_error(&"25006", "attempt to write a read-only database"),
+        SqliteApiDbError.DbInterrupted => DbError.Cancelled,
+        SqliteApiDbError.DbIoError(message) => adapter_err("IOERR", message, false),
+        SqliteApiDbError.DbCorrupt(message) => query_error(&"XX001", message),
+        SqliteApiDbError.DbFull => query_error(&"53100", "database or disk is full"),
+        SqliteApiDbError.DbCannotOpen(message) => adapter_err("CANTOPEN", message, false),
+        SqliteApiDbError.DbConstraint(message) => query_error(&"23000", message),
+        SqliteApiDbError.DbDataTypeMismatch => query_error(&"22023", "datatype mismatch"),
+        SqliteApiDbError.DbMisuse(message) => query_error(&"0Z002", message),
+        SqliteApiDbError.DbAuthDenied => DbError.AuthFailed {
+            kind: AuthErrorKind.AekRoleNotPermitted("operation"),
         },
-        DbInterrupted  => DbError.Cancelled,
-        DbIoError(msg) => DbError.ConnectionFailed {
-            source: ConnectionErrorKind.CekServerTerminated,
-            adapter: AdSqlite,
+        SqliteApiDbError.DbBindRange(index) => DbError.EncodeFailed {
+            fault: EncodeFault {
+                param_index: index,
+                type_name: "<unknown>",
+                reason: "bind parameter index out of range",
+            },
         },
-        DbCorrupt(msg) => DbError.QueryFailed {
-            sql_state: make_sqlstate(&SQLSTATE_CORRUPT),
-            message: msg,
-            position: Maybe.None,
-        },
-        DbFull         => DbError.QueryFailed {
-            sql_state: make_sqlstate(&SQLSTATE_FULL),
-            message: "database or disk is full".clone(),
-            position: Maybe.None,
-        },
-        DbCannotOpen(msg) => DbError.ConnectionFailed {
-            source: ConnectionErrorKind.CekConnectRefused,
-            adapter: AdSqlite,
-        },
-        DbConstraint(msg) => DbError.QueryFailed {
-            sql_state: make_sqlstate(&SQLSTATE_CONSTRAINT),
-            message: msg,
-            position: Maybe.None,
-        },
-        DbDataTypeMismatch => DbError.QueryFailed {
-            sql_state: make_sqlstate(&SQLSTATE_DATATYPE),
-            message: "datatype mismatch".clone(),
-            position: Maybe.None,
-        },
-        DbMisuse(msg) => DbError.QueryFailed {
-            sql_state: make_sqlstate(&SQLSTATE_MISUSE),
-            message: msg,
-            position: Maybe.None,
-        },
-        DbAuthDenied => DbError.AuthFailed {
-            kind: AuthErrorKind.AekRoleNotPermitted("operation".clone()),
-        },
-        DbBindRange(idx) => DbError.EncodeFailed {
-            fault: error_module_fault(idx),
-        },
-        DbNotADatabase => DbError.QueryFailed {
-            sql_state: make_sqlstate(&SQLSTATE_NOT_DB),
-            message: "file is not a database".clone(),
-            position: Maybe.None,
-        },
-        DbCompileError(c)    => adapter_err("COMPILE".clone(),  f"{c}", false),
-        DbConnectionError(c) => adapter_err("CONN".clone(),     f"{c}", false),
-        DbStmtError(c)       => adapter_err("STMT".clone(),     f"{c}", false),
-        DbUnsupported(msg)   => adapter_err("UNSUPPORTED".clone(), msg, false),
+        SqliteApiDbError.DbNotADatabase => query_error(&"XX002", "file is not a database"),
+        SqliteApiDbError.DbCompileError(error) => adapter_err("COMPILE", f"{error}", false),
+        SqliteApiDbError.DbConnectionError(error) => adapter_err("CONN", f"{error}", false),
+        SqliteApiDbError.DbStmtError(error) => adapter_err("STMT", f"{error}", false),
+        SqliteApiDbError.DbUnsupported(message) => adapter_err("UNSUPPORTED", message, false),
     }
 }
 
-fn adapter_err(code: Text, msg: Text, retryable: Bool) -> DbError {
-    DbError.Adapter(AdapterSpecific.new(
-        AdSqlite,
-        code,
-        msg,
-        retryable,
-    ))
+fn query_error(code: &Text, message: Text) -> DbError {
+    let state = SqlState.parse(code).expect("invalid SQLite adapter SQLSTATE");
+    DbError.QueryFailed { sql_state: state, message, position: Maybe.None }
 }
 
-fn error_module_fault(param_index: Int) -> EncodeFault {
-    EncodeFault {
-        param_index: param_index,
-        type_name: "<unknown>".clone(),
-        reason: "bind parameter index out of range".clone(),
-    }
+fn adapter_err(code: Text, message: Text, retryable: Bool) -> DbError {
+    DbError.Adapter(AdapterSpecific.new(AdapterId.AdSqlite, code, message, retryable))
 }

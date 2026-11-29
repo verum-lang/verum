@@ -1,6 +1,6 @@
 use verum_ast::{
     FileId, ItemKind, Module,
-    decl::{ImplItemKind, ImplKind, MountTreeKind, ProtocolItem, ProtocolItemKind, TypeDeclBody},
+    decl::{ImplItemKind, ImplKind, MountTree, MountTreeKind, ProtocolItem, ProtocolItemKind, TypeDeclBody},
     pretty::format_type,
 };
 use verum_fast_parser::FastParser;
@@ -27,6 +27,10 @@ pub fn source_unit(path: &str, symbols: &str, index: usize) -> Module {
         return unit;
     }
     let selected = |name: &str| symbols.split_whitespace().any(|symbol| symbol == name);
+    // Partial source images can select the imports their declarations use.
+    // Keep the original paths, aliases and visibility of every selected leaf.
+    let mounts: verum_common::Set<_> = symbols.split_whitespace()
+        .filter_map(|symbol| symbol.strip_prefix("mount:")).collect();
     let keep_requirement = |owner: &str, item: &ProtocolItem| {
         let prefix = format!("{owner}#");
         if !symbols.split_whitespace().any(|symbol| symbol.starts_with(&prefix)) {
@@ -43,6 +47,7 @@ pub fn source_unit(path: &str, symbols: &str, index: usize) -> Module {
             true
         }
         ItemKind::Module(decl) => decl.items.is_none(),
+        ItemKind::Mount(decl) if !mounts.is_empty() => retain_selected_mounts(&mut decl.tree, &mounts),
         ItemKind::Mount(decl) if matches!(path, "base/mod.vr" | "intrinsics/mod.vr") => {
             match &decl.tree.kind {
                 MountTreeKind::Glob(prefix) => selected(&format!("{}.*", prefix.last_segment_name())),
@@ -89,4 +94,18 @@ pub fn source_unit(path: &str, symbols: &str, index: usize) -> Module {
         _ => false,
     });
     unit
+}
+
+fn retain_selected_mounts(tree: &mut MountTree, names: &verum_common::Set<&str>) -> bool {
+    match &mut tree.kind {
+        MountTreeKind::Path(path) => {
+            let binding = tree.alias.as_ref().map_or_else(|| path.last_segment_name(), |alias| alias.as_str());
+            names.contains(&binding)
+        }
+        MountTreeKind::Nested { trees, .. } => {
+            trees.retain_mut(|child| retain_selected_mounts(child, names));
+            !trees.is_empty()
+        }
+        MountTreeKind::Glob(_) | MountTreeKind::File { .. } => false,
+    }
 }

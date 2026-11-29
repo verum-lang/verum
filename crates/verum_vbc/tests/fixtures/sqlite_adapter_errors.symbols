@@ -1,0 +1,19 @@
+base/mod.vr Byte
+base/maybe.vr Maybe<T>.expect
+base/protocols.vr Formatter Formatter.new Formatter.write_str FormatError FormatSpec FormatSpec.new Sign TextAlignment Display Display#fmt Formatter.write_padded
+text/text.vr Clone@Text.clone Text.eq PartialEq@Text.eq Text.as_str Text.from Text.char_count Text.chars Chars Chars.next Iterator@Chars.next IntoIterator@Chars.into_iter utf8_char_len utf8_decode_char_len Text.from_utf8_unchecked
+intrinsics/runtime/text.vr text_copy text_eq
+database/common/error.vr DbError DbError.is_retryable AdapterId AdapterSpecific AdapterSpecific.new AdapterSpecific.code AdapterSpecific.message SqlState SqlState.parse SqlState.code SqlState.class SqlState.is_retryable ConnectionErrorKind DecodeFault EncodeFault TimeoutPhase PoolErrorKind AuthErrorKind
+database/sqlite/native/l5_sql/lexer.vr SqlLexError
+database/sqlite/native/l5_sql/parser/token_stream.vr SqlParseError
+database/sqlite/native/l5_sql/parser/mod.vr mount:SqlParseError
+database/sqlite/native/l5_sql/planner.vr PlanError
+database/sqlite/native/l5_sql/codegen.vr CodegenError
+database/sqlite/native/l5_sql/compile.vr CompileError mount:LexError mount:SqlParseError mount:PlanError mount:CodegenError
+database/sqlite/native/l5_sql/mod.vr mount:CompileError
+database/sqlite/native/l6_session/connection.vr ConnectionError mount:Text
+database/sqlite/native/l6_session/statement.vr StmtError mount:CompileError mount:Text
+database/sqlite/native/l6_session/mod.vr mount:ConnectionError mount:StmtError
+database/sqlite/native/l7_api/database.vr SqliteApiDbError db_error_from_conn mount:ConnectionError mount:StmtError mount:CompileError mount:Text
+database/sqlite/native/l7_api/mod.vr mount:SqliteApiDbError
+database/sqlite/error.vr *

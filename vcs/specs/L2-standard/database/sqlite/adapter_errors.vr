@@ -1,0 +1,54 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: sqlite, errors
+// @expected-exit: 0
+
+mount core.database.common.error.DbError;
+mount core.database.sqlite.error.dberr_from_loom;
+mount core.database.sqlite.native.l6_session.connection.ConnectionError;
+mount core.database.sqlite.native.l7_api.database.{SqliteApiDbError, db_error_from_conn};
+
+fn verify_sqlite_error_bridge() -> Int {
+    let io = db_error_from_conn(ConnectionError.IoFailure("disk-full"));
+    match &io {
+        SqliteApiDbError.DbIoError(message) => assert(*message == "disk-full"),
+        _ => panic("VFS error lost its I/O classification"),
+    };
+    let storage = dberr_from_loom(io);
+    assert(!storage.is_retryable());
+    match storage {
+        DbError.Adapter(detail) => {
+            assert(*detail.code() == "IOERR");
+            assert(*detail.message() == "disk-full");
+        }
+        _ => panic("expected storage failure"),
+    };
+    let open = dberr_from_loom(SqliteApiDbError.DbCannotOpen("missing-path"));
+    assert(!open.is_retryable());
+    match open {
+        DbError.Adapter(detail) => {
+            assert(*detail.code() == "CANTOPEN");
+            assert(*detail.message() == "missing-path");
+        }
+        _ => panic("expected open failure"),
+    };
+    assert(dberr_from_loom(SqliteApiDbError.DbBusy).is_retryable());
+    assert(dberr_from_loom(SqliteApiDbError.DbLocked).is_retryable());
+    assert(dberr_from_loom(SqliteApiDbError.DbInterrupted) is DbError.Cancelled);
+    match dberr_from_loom(SqliteApiDbError.DbConstraint("unique user")) {
+        DbError.QueryFailed { sql_state, message, position } => {
+            assert(*sql_state.code() == "23000");
+            assert(message == "unique user");
+            assert(position is Maybe.None);
+        }
+        _ => panic("expected a query failure"),
+    };
+    match dberr_from_loom(SqliteApiDbError.DbBindRange(7)) {
+        DbError.EncodeFailed { fault } => assert(fault.param_index == 7),
+        _ => panic("expected a bind failure"),
+    };
+    73
+}
+
+fn main() { assert(verify_sqlite_error_bridge() == 73); }
