@@ -228,10 +228,11 @@ public fn encode_bundle(blocks: &List<PemBlock>) -> Text {
 /// is validated. Use a PemReader to stop after the first block.
 public fn decode_one(input: &Text) -> Result<PemBlock, PemError> {
     let mut reader = PemReader.new(input)?;
-    let block = reader.next_block()?;
-    let first = block.ok_or(PemError.NoBlockFound)?;
-    while let Maybe.Some(_) = reader.next_block()? {}
-    Result.Ok(first)
+    let mut first: Maybe<PemBlock> = Maybe.None;
+    while let Maybe.Some(block) = reader.next_block()? {
+        if first.is_none() { first = Maybe.Some(block); }
+    }
+    first.ok_or(PemError.NoBlockFound)
 }
 
 /// Parse every PEM block in the input in order. Preamble text
@@ -263,16 +264,18 @@ implement PemReader {
     }
 
     public fn next_block(&mut self) -> Result<Maybe<PemBlock>, PemError> {
-        let bytes = self.bytes;
+        let (block, next) = PemReader.scan_block(self.bytes, self.pos)?;
+        self.pos = next;
+        Result.Ok(block)
+    }
+
+    fn scan_block(bytes: &[Byte], pos: Int) -> Result<(Maybe<PemBlock>, Int), PemError> {
         let begin_marker = b"-----BEGIN ";
         let end_marker = b"-----END ";
         let dashes = b"-----";
-        let s = match find_sub(bytes, begin_marker, self.pos) {
+        let s = match find_sub(bytes, begin_marker, pos) {
             Maybe.Some(at) => at,
-            Maybe.None => {
-                self.pos = bytes.len();
-                return Result.Ok(Maybe.None);
-            },
+            Maybe.None => return Result.Ok((Maybe.None, bytes.len())),
         };
         let label_start = s + begin_marker.len();
         let label_end = find_sub(bytes, dashes, label_start);
@@ -324,8 +327,8 @@ implement PemReader {
         let decoded = b64_decode(&body_text)
             .map_err(|_| PemError.Base64Failed)?;
 
-        self.pos = end_label_end_pos + dashes.len();
-        Result.Ok(Maybe.Some(PemBlock { label: label_begin, contents: decoded }))
+        let block = PemBlock { label: label_begin, contents: decoded };
+        Result.Ok((Maybe.Some(block), end_label_end_pos + dashes.len()))
     }
 }
 

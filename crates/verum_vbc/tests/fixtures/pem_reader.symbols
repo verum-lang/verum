@@ -1,0 +1,8 @@
+base/maybe.vr Maybe<T>.ok_or
+base/result.vr Result<T,E>.map_err
+base/mod.vr Text
+encoding/pem.vr PemError PemBlock PemReader PemReader.new PemReader.next_block decode_one find_sub slice_text text_eq trim_base64_bytes PEM_MAX_BODY_BYTES PEM_MAX_INPUT_BYTES PEM_MAX_LABEL_BYTES PemReader.scan_block
+encoding/base64.vr Base64Error Base64ErrorKind decode decode_with decode_byte
+collections/mod.vr List
+text/text.vr Text Text.from Text.new Text.from_utf8_unchecked Text.as_bytes Text.len Clone@Text.clone Utf8Error
+intrinsics/runtime/text.vr text_from_bytes text_adopt_owned text_as_bytes text_byte_len text_copy

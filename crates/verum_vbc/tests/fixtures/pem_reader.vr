@@ -1,0 +1,49 @@
+module core.encoding.pem;
+
+fn first_byte(block: &PemBlock, label: &Text, byte: Byte) -> Bool {
+    block.label == *label && block.contents.len() == 1 && block.contents[0] == byte
+}
+
+fn probe_stream() -> Int {
+    let input = "preamble\n-----BEGIN A-----\nAQ==\n-----END A-----\ninterlude\n-----BEGIN B-----\n/w==\n-----END B-----\nend";
+    let mut reader = match PemReader.new(&input) {
+        Result.Ok(reader) => reader,
+        _ => return 1,
+    };
+    let first = match reader.next_block() {
+        Result.Ok(Maybe.Some(block)) => block,
+        _ => return 2,
+    };
+    let second = match reader.next_block() {
+        Result.Ok(Maybe.Some(block)) => block,
+        _ => return 3,
+    };
+    if !(reader.next_block() is Result.Ok(Maybe.None)) { return 4; }
+    if !(reader.next_block() is Result.Ok(Maybe.None)) { return 5; }
+    if !first_byte(&first, &"A", 1_u8) || !first_byte(&second, &"B", 255_u8) { return 6; }
+    match decode_one(&input) {
+        Result.Ok(block) if first_byte(&block, &"A", 1_u8) => 73,
+        _ => 7,
+    }
+}
+
+fn probe_retry() -> Int {
+    let input = "-----BEGIN A-----\nAA==\n-----END A-----\n-----BEGIN B-----\nAQ==\n-----END OTHER-----";
+    let mut reader = match PemReader.new(&input) {
+        Result.Ok(reader) => reader,
+        _ => return 1,
+    };
+    if !(reader.next_block() is Result.Ok(Maybe.Some(_))) { return 2; }
+    let mut attempts = 0;
+    while attempts < 2 {
+        match reader.next_block() {
+            Result.Err(PemError.MismatchedLabels(label)) if label == "B" => {},
+            _ => return 3,
+        }
+        attempts = attempts + 1;
+    }
+    match decode_one(&input) {
+        Result.Err(PemError.MismatchedLabels(label)) if label == "B" => 73,
+        _ => 4,
+    }
+}
