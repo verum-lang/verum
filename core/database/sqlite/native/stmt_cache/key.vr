@@ -41,6 +41,11 @@ public type CacheKey is {
     named_params: List<Text>,
 }
 
+implement CacheKey {
+    public fn positional_parameter_count(&self) -> Int { self.positional_params }
+    public fn named_parameter_count(&self) -> Int { self.named_params.len() }
+}
+
 public fn key_for(sql: &Text) -> CacheKey {
     let normal = normalise(sql);
     let bs = sql.as_bytes();

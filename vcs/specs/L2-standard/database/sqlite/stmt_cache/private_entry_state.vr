@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, stmt_cache, visibility
+// @expected-error: E202
+// @expected-error-count: 2
+
+module tests.sqlite.private_entry_state;
+mount core.database.sqlite.native.stmt_cache.entry.CachedStatement;
+mount core.database.sqlite.native.stmt_cache.cache.StatementCache;
+mount core.database.sqlite.native.stmt_cache.policy.Lru;
+
+fn replace_handle(entry: &mut CachedStatement) { entry.program_id = 9; }
+fn discard_entries(cache: &mut StatementCache<Lru>) { cache.entries.clear(); }
+fn main() {}

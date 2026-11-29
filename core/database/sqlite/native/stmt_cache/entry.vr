@@ -24,7 +24,7 @@
 module core.database.sqlite.native.stmt_cache.entry;
 
 mount base.{Bool};
-mount core.database.sqlite.native.stmt_cache.key.{CacheKey};
+mount core.database.sqlite.native.stmt_cache.key.{CacheKey, keys_equal};
 
 public type CachedStatement is {
     key: CacheKey,
@@ -45,6 +45,23 @@ public fn entry_new(key: CacheKey, program_id: Int, now_ns: Int64) -> CachedStat
 }
 
 implement CachedStatement {
+    public(in core.database.sqlite.native.stmt_cache) fn matches_key(&self, key: &CacheKey) -> Bool {
+        keys_equal(&self.key, key)
+    }
+
+    public(in core.database.sqlite.native.stmt_cache) fn reuse(&mut self, now_ns: Int64) -> Int {
+        self.touch(now_ns);
+        self.program_id
+    }
+
+    public(in core.database.sqlite.native.stmt_cache) fn replace_program(&mut self, program_id: Int, now_ns: Int64) {
+        self.program_id = program_id;
+        self.touch(now_ns);
+    }
+
+    public fn last_used_ns(&self) -> Int64 { self.last_used_ns }
+    public fn use_count(&self) -> Int { self.use_count }
+
     public fn touch(&mut self, now_ns: Int64) {
         self.last_used_ns = now_ns;
         self.use_count = self.use_count + 1;

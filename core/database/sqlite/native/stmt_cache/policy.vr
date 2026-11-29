@@ -32,6 +32,20 @@ public type EvictionPolicy is protocol {
     fn pick_victim(&self, entries: &List<CachedStatement>) -> Maybe<Int>;
 };
 
+/// Borrow a policy selected at run time for the lifetime of this cache.
+public type BorrowedPolicy is { policy: &dyn EvictionPolicy };
+
+public fn borrow_policy(policy: &dyn EvictionPolicy) -> BorrowedPolicy {
+    BorrowedPolicy { policy: policy }
+}
+
+implement EvictionPolicy for BorrowedPolicy {
+    fn name(&self) -> Text { self.policy.name() }
+    fn pick_victim(&self, entries: &List<CachedStatement>) -> Maybe<Int> {
+        self.policy.pick_victim(entries)
+    }
+}
+
 // -----------------------------------------------------------------------------
 // LRU
 // -----------------------------------------------------------------------------
@@ -42,19 +56,7 @@ public fn lru() -> Lru { Lru { unit: true } }
 implement EvictionPolicy for Lru {
     fn name(&self) -> Text { "lru".clone() }
     fn pick_victim(&self, entries: &List<CachedStatement>) -> Maybe<Int> {
-        let mut best: Int = -1;
-        let mut best_ts: Int64 = 0 as Int64;
-        let mut i: Int = 0;
-        while i < entries.len() {
-            if entries[i].evictable() {
-                if best < 0 || entries[i].last_used_ns < best_ts {
-                    best = i;
-                    best_ts = entries[i].last_used_ns;
-                }
-            }
-            i = i + 1;
-        }
-        if best < 0 { Maybe.None } else { Maybe.Some(best) }
+        pick_ranked(entries, |entry, best| entry.last_used_ns() < best.last_used_ns())
     }
 }
 
@@ -68,27 +70,23 @@ public fn lfu() -> Lfu { Lfu { unit: true } }
 implement EvictionPolicy for Lfu {
     fn name(&self) -> Text { "lfu".clone() }
     fn pick_victim(&self, entries: &List<CachedStatement>) -> Maybe<Int> {
-        let mut best: Int = -1;
-        let mut best_count: Int = 0;
-        let mut best_ts: Int64 = 0 as Int64;
-        let mut i: Int = 0;
-        while i < entries.len() {
-            if entries[i].evictable() {
-                let pick: Bool =
-                    if best < 0 { true }
-                    else if entries[i].use_count < best_count { true }
-                    else if entries[i].use_count == best_count && entries[i].last_used_ns < best_ts { true }
-                    else { false };
-                if pick {
-                    best = i;
-                    best_count = entries[i].use_count;
-                    best_ts = entries[i].last_used_ns;
-                }
-            }
-            i = i + 1;
-        }
-        if best < 0 { Maybe.None } else { Maybe.Some(best) }
+        pick_ranked(entries, |entry, best| {
+            entry.use_count() < best.use_count() ||
+                (entry.use_count() == best.use_count() && entry.last_used_ns() < best.last_used_ns())
+        })
     }
+}
+
+fn pick_ranked(entries: &List<CachedStatement>, precedes: fn(&CachedStatement, &CachedStatement) -> Bool) -> Maybe<Int> {
+    let mut best = -1;
+    let mut i = 0;
+    while i < entries.len() {
+        if entries[i].evictable() && (best < 0 || precedes(&entries[i], &entries[best])) {
+            best = i;
+        }
+        i = i + 1;
+    }
+    if best < 0 { Maybe.None } else { Maybe.Some(best) }
 }
 
 // -----------------------------------------------------------------------------

@@ -1,17 +1,10 @@
 // =============================================================================
-// stmt_cache/cache.vr — LRU container with size cap + statistics
+// stmt_cache/cache.vr — bounded cache of opaque compiled statement IDs
 // =============================================================================
 // Spec: sqlite-native.md §11.1
 //
-
-// `StatementCache` is the container — capped at `max_entries`, with
-// pluggable `EvictionPolicy`. The L7 façade calls `lookup(sql)`
-// before parsing; on hit, the cached `program_id` is reused. On
-// miss, the caller compiles and `insert`s.
-//
-
-// Statistics surface (`hits`, `misses`, `evictions`, `pin_failures`)
-// are exposed via `pragma stmt_cache_stats`.
+// Lookups reuse IDs by normalized SQL. The supplied policy selects among
+// unpinned entries when a new statement would exceed the configured capacity.
 // =============================================================================
 
 @arch_module(
@@ -24,7 +17,7 @@ module core.database.sqlite.native.stmt_cache.cache;
 mount base.{Text, Bool, Maybe, Result, Ok, Err};
 mount collections.List;
 mount core.database.sqlite.native.stmt_cache.key.{
-    CacheKey, key_for, keys_equal,
+    CacheKey, key_for,
 };
 mount core.database.sqlite.native.stmt_cache.entry.{
     CachedStatement, entry_new,
@@ -74,11 +67,11 @@ implement Eq for CacheError {}
 // -----------------------------------------------------------------------------
 
 public type StmtCacheStats is {
-    hits: Int64,
-    misses: Int64,
-    evictions: Int64,
-    pinned_count: Int,
-    capacity: Int,
+    public hits: Int64,
+    public misses: Int64,
+    public evictions: Int64,
+    public pinned_count: Int,
+    public capacity: Int,
 }
 
 public fn stats_zero(capacity: Int) -> StmtCacheStats {
@@ -101,14 +94,14 @@ public fn hit_ratio(stats: &StmtCacheStats) -> Float64 {
 // StatementCache
 // -----------------------------------------------------------------------------
 
-public type StatementCache is {
+public type StatementCache<P: EvictionPolicy> is {
     max_entries: Int,
     entries: List<CachedStatement>,
-    policy: Heap<dyn EvictionPolicy>,
+    policy: P,
     stats: StmtCacheStats,
 }
 
-public fn cache_new(max_entries: Int, policy: Heap<dyn EvictionPolicy>) -> StatementCache {
+public fn cache_new<P: EvictionPolicy>(max_entries: Int, policy: P) -> StatementCache<P> {
     let cap = if max_entries <= 0 { 64 } else { max_entries };
     StatementCache {
         max_entries: cap,
@@ -118,7 +111,7 @@ public fn cache_new(max_entries: Int, policy: Heap<dyn EvictionPolicy>) -> State
     }
 }
 
-implement StatementCache {
+implement<P: EvictionPolicy> StatementCache<P> {
     public fn capacity(&self) -> Int { self.max_entries }
     public fn current_size(&self) -> Int { self.entries.len() }
     public fn stats_snapshot(&self) -> StmtCacheStats {
@@ -134,7 +127,7 @@ implement StatementCache {
     fn find_idx(&self, key: &CacheKey) -> Maybe<Int> {
         let mut i: Int = 0;
         while i < self.entries.len() {
-            if keys_equal(&self.entries[i].key, key) { return Maybe.Some(i); }
+            if self.entries[i].matches_key(key) { return Maybe.Some(i); }
             i = i + 1;
         }
         Maybe.None
@@ -145,9 +138,9 @@ implement StatementCache {
         let key = key_for(sql);
         match self.find_idx(&key) {
             Maybe.Some(i) => {
-                self.entries[i].touch(now_ns);
+                let program_id = self.entries[i].reuse(now_ns);
                 self.stats.hits = self.stats.hits + 1_i64;
-                Maybe.Some(self.entries[i].program_id)
+                Maybe.Some(program_id)
             }
             Maybe.None => {
                 self.stats.misses = self.stats.misses + 1_i64;
@@ -162,26 +155,20 @@ implement StatementCache {
         // If already present — overwrite.
         match self.find_idx(&key) {
             Maybe.Some(i) => {
-                self.entries[i].program_id = program_id;
-                self.entries[i].touch(now_ns);
+                self.entries[i].replace_program(program_id, now_ns);
                 return Result.Ok(());
             }
             Maybe.None => {}
         }
         if self.entries.len() >= self.max_entries {
             // Evict.
-            let victim = (&*self.policy).pick_victim(&self.entries);
+            let victim = self.policy.pick_victim(&self.entries);
             match victim {
                 Maybe.Some(idx) => {
-                    let mut new_entries: List<CachedStatement> = List.new();
-                    let mut k: Int = 0;
-                    while k < self.entries.len() {
-                        if k != idx {
-                            new_entries.push(clone_entry(&self.entries[k]));
-                        }
-                        k = k + 1;
+                    if idx < 0 || idx >= self.entries.len() || !self.entries[idx].evictable() {
+                        return Result.Err(CeNoSpace);
                     }
-                    self.entries = new_entries;
+                    self.entries.remove(idx);
                     self.stats.evictions = self.stats.evictions + 1_i64;
                 }
                 Maybe.None => { return Result.Err(CeNoSpace); }
@@ -196,7 +183,7 @@ implement StatementCache {
         let key = key_for(sql);
         match self.find_idx(&key) {
             Maybe.Some(i) => {
-                if !self.entries[i].is_pinned {
+                if self.entries[i].evictable() {
                     self.entries[i].pin();
                     self.stats.pinned_count = self.stats.pinned_count + 1;
                 }
@@ -210,7 +197,7 @@ implement StatementCache {
         let key = key_for(sql);
         match self.find_idx(&key) {
             Maybe.Some(i) => {
-                if self.entries[i].is_pinned {
+                if !self.entries[i].evictable() {
                     self.entries[i].unpin();
                     self.stats.pinned_count = self.stats.pinned_count - 1;
                 }
@@ -222,45 +209,14 @@ implement StatementCache {
 
     /// Clear every entry except pinned ones (used by ATTACH/DETACH).
     public fn clear_unpinned(&mut self) -> Int {
-        let mut new_entries: List<CachedStatement> = List.new();
-        let mut dropped: Int = 0;
-        let mut i: Int = 0;
-        while i < self.entries.len() {
-            if self.entries[i].is_pinned {
-                new_entries.push(clone_entry(&self.entries[i]));
-            } else {
-                dropped = dropped + 1;
-            }
-            i = i + 1;
-        }
-        self.entries = new_entries;
-        dropped
+        let before = self.entries.len();
+        self.entries.retain(|entry| !entry.evictable());
+        before - self.entries.len()
     }
 
     /// Drop every entry — pinned included. Used at connection close.
     public fn drop_all(&mut self) {
-        self.entries = List.new();
+        self.entries.clear();
         self.stats.pinned_count = 0;
-    }
-}
-
-fn clone_entry(e: &CachedStatement) -> CachedStatement {
-    CachedStatement {
-        key: clone_key(&e.key),
-        program_id: e.program_id,
-        last_used_ns: e.last_used_ns,
-        use_count: e.use_count,
-        is_pinned: e.is_pinned,
-    }
-}
-
-fn clone_key(k: &CacheKey) -> CacheKey {
-    let mut named: List<Text> = List.new();
-    let mut i: Int = 0;
-    while i < k.named_params.len() { named.push(k.named_params[i].clone()); i = i + 1; }
-    CacheKey {
-        normalised_sql: k.normalised_sql.clone(),
-        positional_params: k.positional_params,
-        named_params: named,
     }
 }

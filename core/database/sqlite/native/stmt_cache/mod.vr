@@ -1,20 +1,8 @@
 // =============================================================================
 // core/database/sqlite/native/stmt_cache/mod.vr
 // =============================================================================
-// Layer: 6 (per-SqliteNativeConnection)
-// Spec: sqlite-native.md §11.1, §22 (operational tooling)
-//
-
-// LRU cache of prepared statements keyed by normalised SQL +
-// parameter shape. Reuse across multiple `prepare(sql)` calls
-// avoids re-parsing + re-planning + re-emitting bytecode.
-//
-
-// Submodules:
-//  * `key` — normalisation + cache key
-//  * `entry` — CachedStatement record
-//  * `cache` — LRU container with size cap + statistics
-//  * `policy` — eviction policies (LRU / LFU / size-bound)
+// A bounded cache of opaque compiled program IDs keyed by normalized SQL.
+// Callers choose an eviction policy when constructing the cache.
 // =============================================================================
 
 @arch_module(
