@@ -26,9 +26,31 @@ pub(super) enum ParameterOwnership {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(super) enum PatternProjection {
+    Variant(u32),
+    Tuple(u32),
+}
+
+impl PatternProjection {
+    pub(super) fn read(self, owner: Reg, dst: Reg) -> Instruction {
+        match self {
+            Self::Variant(field) => Instruction::GetVariantData { dst, variant: owner, field },
+            Self::Tuple(field_idx) => Instruction::GetF { dst, obj: owner, field_idx },
+        }
+    }
+
+    pub(super) fn clear(self, owner: Reg, value: Reg) -> Instruction {
+        match self {
+            Self::Variant(field) => Instruction::SetVariantData { variant: owner, field, value },
+            Self::Tuple(field_idx) => Instruction::SetF { obj: owner, field_idx, value },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct RetiringVariantField {
     pub owner: Reg,
-    pub field: u32,
+    pub projections: List<PatternProjection>,
     /// The selected arm evaluates exactly one occurrence and cannot revisit it.
     pub final_use: bool,
 }
@@ -854,7 +876,7 @@ impl super::VbcCodegen {
 
     fn takes_final_variant_field(&self, reg: Reg) -> bool {
         self.ctx.registers.value_uses.active.get(&reg)
-            .and_then(|fact| fact.retiring_variant_field).is_some_and(|field| field.final_use)
+            .and_then(|fact| fact.retiring_variant_field.as_ref()).is_some_and(|field| field.final_use)
     }
 
     /// A pattern alias has no owned cleanup only when the current binding's

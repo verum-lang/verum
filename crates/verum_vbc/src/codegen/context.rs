@@ -2235,10 +2235,22 @@ impl CodegenContext {
     }
 
     pub(super) fn clear_transferred_source(&mut self, source: Reg) {
-        let field = self.registers.value_uses.active.get(&source).and_then(|fact| fact.retiring_variant_field);
+        let field = self.registers.value_uses.active.get(&source).and_then(|fact| fact.retiring_variant_field.clone());
         self.emit(Instruction::LoadUnit { dst: source });
-        if let Some(field) = field {
-            self.emit(Instruction::SetVariantData { variant: field.owner, field: field.field, value: source });
+        if let Some(field) = field
+            && let Some((slot, parents)) = field.projections.split_last()
+        {
+            // Pattern-test temporaries can be recycled before the arm body.
+            // Reconstruct the storage from the live scrutinee when it moves.
+            let mut parent = field.owner;
+            for projection in parents {
+                let next = self.alloc_temp();
+                self.emit(projection.read(parent, next));
+                if parent != field.owner { self.free_temp(parent); }
+                parent = next;
+            }
+            self.emit(slot.clear(parent, source));
+            if parent != field.owner { self.free_temp(parent); }
         }
     }
 

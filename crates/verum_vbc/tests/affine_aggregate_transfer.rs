@@ -243,3 +243,32 @@ fn probe() -> Int {
         assert_eq!(run(source, bootstrap), 2);
     }
 }
+
+#[test]
+fn nested_temporary_fields_transfer_separately_and_drop_the_remaining_sibling() {
+    let source = r#"
+        type Slot<T> is Full(T) | Empty;
+        type Packet<T> is Pair((Slot<T>, Slot<T>));
+        fn packet<T>(one: T, two: T) -> Packet<T> {
+            Packet.Pair((Slot.Full(one), Slot.Full(two)))
+        }
+        fn dispose<T>(value: T) {}
+        fn consume<T>(one: T, two: T) {
+            match packet(one, two) {
+                Packet.Pair((Slot.Full(first), _)) => { dispose(first); },
+                _ => {},
+            }
+        }
+        fn probe() -> Int {
+            let mut first = Count { value: 0 };
+            let mut second = Count { value: 0 };
+            let a = Handle { counter: &mut first, digit: 1 };
+            let b = Handle { counter: &mut second, digit: 2 };
+            consume(a, b);
+            first.value * 10 + second.value
+        }
+    "#;
+    for bootstrap in [false, true] {
+        assert_eq!(run(source, bootstrap), 12);
+    }
+}
