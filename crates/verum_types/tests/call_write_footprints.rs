@@ -134,6 +134,40 @@ fn changed_function_value_does_not_keep_the_previous_write_plan() {
 }
 
 #[test]
+fn erased_mutable_arguments_retain_only_loans_that_fit_the_actual_storage() {
+    let declarations = "
+        type Row is { public version:Int };
+        type Recorder is protocol { fn write(&mut self, row:&Row); };
+        type Owned is { version:Int };
+        type Borrowed is { saved:&Row };
+        type Generic<T> is { saved:T };
+        implement Recorder for Owned { fn write(&mut self, row:&Row) { self.version=row.version; } }
+        implement Recorder for Borrowed { fn write(&mut self, row:&Row) { self.saved=row; } }
+        implement<T> Recorder for Generic<T> { fn write(&mut self, row:&Row) {} }
+        fn submit(target:&mut dyn Recorder, row:&Row) { target.write(row); }
+        fn made()->Row { Row{version:1} }
+    ";
+    for caller in [
+        "fn send(store:&mut Owned) { let local=made(); submit(store,&local); }",
+        "fn send()->Int { let mut store=Owned{version:0}; submit(&mut store,&made()); store.version }",
+        "fn send(store:&mut Generic<Int>) { let local=made(); submit(store,&local); }",
+    ] {
+        let found = errors(declarations, caller);
+        assert!(found.is_empty(), "{caller}: {found:?}");
+    }
+    for target in ["Borrowed", "dyn Recorder", "Generic<&Row>"] {
+        let caller = format!("fn send(store:&mut {target}) {{ let local=made(); submit(store,&local); }}");
+        let found = errors(declarations, &caller);
+        assert!(found.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{target}: {found:?}");
+    }
+    let unknown = errors(
+        declarations,
+        "fn send<T>(store:&mut Generic<T>) { let local=made(); submit(store,&local); }",
+    );
+    assert!(unknown.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{unknown:?}");
+}
+
+#[test]
 fn a_shared_alias_still_blocks_the_exclusive_scalar_write() {
     let found = errors(
         "fn update(cell:&mut Cell) { cell.value=73; }",

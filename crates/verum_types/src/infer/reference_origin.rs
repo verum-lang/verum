@@ -2364,7 +2364,24 @@ impl TypeChecker {
                 let source = (origin.clone(), writable_source);
                 if !sources.contains(&source) { sources.push(source); }
             }
-            let writes_payload = mode == Some(true) && self.carries_stored_loan(payload);
+            // Coercing &mut T to &mut dyn Protocol changes dispatch, while the
+            // borrow still addresses T. Inspect that concrete storage when
+            // deciding which other arguments the call could retain in it.
+            let concrete = if matches!(payload, Type::DynProtocol { .. })
+                && !self.deref_adjustments.contains_key(&argument.span)
+            {
+                match &unparen(argument).kind {
+                    ExprKind::Unary { op: UnOp::RefMut | UnOp::RefCheckedMut | UnOp::RefUnsafeMut, expr } =>
+                        self.call_input_place(expr).map(|(_, ty)| ty),
+                    _ => self.call_input_place(argument).and_then(|(_, ty)| {
+                        let head = self.place_reference_head(&ty, argument.span).ok()?;
+                        let (referent, true, _) = head.reference_parts()? else { return None };
+                        Some(referent.clone())
+                    }),
+                }
+            } else { None };
+            let storage = concrete.as_ref().unwrap_or(payload);
+            let writes_payload = mode == Some(true) && self.carries_stored_loan(storage);
             let writes_through_value = mode.is_none() && writable_source
                 && !self.callable_has_closed_environment(argument);
             // Even a scalar referent can change value, although it cannot
@@ -2379,7 +2396,7 @@ impl TypeChecker {
             if writes_payload || writes_through_value {
                 // A known destination needs one bounded layout traversal.
                 // An opaque captured destination remains conservative.
-                let retains_shared = !writes_payload || self.may_retain_shared_loan(payload);
+                let retains_shared = !writes_payload || self.may_retain_shared_loan(storage);
                 if origins.is_empty() {
                     unknown_write = Some(argument.span);
                     // The argument's own opaque payload was actually passed.
