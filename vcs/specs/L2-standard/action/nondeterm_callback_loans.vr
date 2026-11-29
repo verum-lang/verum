@@ -1,0 +1,30 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: action, closures, references
+// @expected-error: E312
+// @expected-error-count: 4
+
+mount core.action.monads.nondeterm.{Nondeterm, nondeterm_bind, nondeterm_combine, nondeterm_from_list, nondeterm_map, nondeterm_unit};
+
+fn escaped_map() -> Nondeterm<&Int> {
+    let mapped_local = 17;
+    let tag = &mapped_local;
+    nondeterm_map(nondeterm_unit(1), |n: Int| tag)
+}
+
+fn escaped_bind() -> Nondeterm<&Int> {
+    let bound_local = 23;
+    let tag = &bound_local;
+    nondeterm_bind(nondeterm_unit(1), |n: Int| nondeterm_from_list([tag]))
+}
+
+fn duplicate(cell: &mut Int) -> Nondeterm<&mut Int> {
+    let two = nondeterm_combine(nondeterm_unit(0), nondeterm_unit(1));
+    nondeterm_map(two, |n: Int| cell)
+}
+
+fn escaped_argument() -> Nondeterm<&Int> {
+    let argument_local = 41;
+    nondeterm_bind(nondeterm_unit(&argument_local), |n: &Int| nondeterm_from_list([n]))
+}

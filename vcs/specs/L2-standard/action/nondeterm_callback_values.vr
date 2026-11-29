@@ -1,0 +1,31 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @tags: action, closures, references
+// @expected-exit: 0
+// @description: Map and bind preserve candidate order and references from their callbacks.
+module tests.nondeterm_callback_values;
+
+mount core.action.monads.nondeterm.{Nondeterm, nondeterm_bind, nondeterm_combine, nondeterm_from_list, nondeterm_map, nondeterm_to_list, nondeterm_unit, nondeterm_zero};
+mount core.collections.list.List;
+
+fn flatten(group: Nondeterm<&Int>) -> Nondeterm<&Int> { group }
+
+fn named_and_captured_values() -> Bool {
+    let left = 23;
+    let right = 41;
+    let first = &left;
+    let second = &right;
+    let seeds = nondeterm_combine(nondeterm_unit(0), nondeterm_unit(1));
+    let tagged = nondeterm_map(seeds, |n: Int| if n == 0 { first } else { second });
+    let pairs = nondeterm_bind(tagged, |item: &Int| {
+        let entries: List<&Int> = [item, second];
+        nondeterm_from_list(entries)
+    });
+    let empty: Nondeterm<&Int> = nondeterm_zero();
+    let groups = nondeterm_combine(nondeterm_unit(empty), nondeterm_unit(pairs));
+    let out = nondeterm_to_list(nondeterm_bind(groups, flatten));
+    out.len() == 4 && *out[0] == 23 && *out[1] == 41 && *out[2] == 41 && *out[3] == 41
+}
+
+fn main() { assert(named_and_captured_values()); }

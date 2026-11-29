@@ -70,9 +70,9 @@ public fn nondeterm_zero<A>() -> Nondeterm<A> {
 /// flat-map: for each candidate outcome of `m`, run `f` and
 /// concatenate the resulting enumerations. The Kleisli composition
 /// for non-determinism.
-public fn nondeterm_bind<A, B>(
+public fn nondeterm_bind<A, B, F: fn(A) -> Nondeterm<B>>(
     m: Nondeterm<A>,
-    f: fn(A) -> Nondeterm<B>,
+    f: F,
 ) -> Nondeterm<B> {
     let mut joined: List<B> = List.new();
     for a in m.candidates {
@@ -159,7 +159,7 @@ public fn nondeterm_guard(condition: Bool) -> Nondeterm<()> {
 /// function to every candidate. Equivalent to
 /// `bind(m, |a| unit(f(a)))` but spelled out for the common case
 /// where the transformation introduces no further non-determinism.
-public fn nondeterm_map<A, B>(m: Nondeterm<A>, f: fn(A) -> B) -> Nondeterm<B> {
+public fn nondeterm_map<A, B, F: fn(A) -> B>(m: Nondeterm<A>, f: F) -> Nondeterm<B> {
     let mut mapped: List<B> = List.new();
     for a in m.candidates { mapped.push(f(a)); }
     Nondeterm { candidates: mapped }
