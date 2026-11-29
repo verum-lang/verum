@@ -60,6 +60,54 @@ mount core.intrinsics.runtime.text.{
 // Native UTF-8 Helper Functions
 // =============================================================================
 
+// Both the integer significand and each power of ten through 10^22 are
+// exactly representable in binary64. Only the final multiply or divide rounds.
+fn small_decimal_magnitude(bytes: &[Byte], start: Int) -> Maybe<Float> {
+    let mut i = start;
+    let mut magnitude: Int = 0;
+    let mut fractional = 0;
+    let mut point = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 48 && b <= 57 {
+            let digit = b as Int - 48;
+            if magnitude > (9_007_199_254_740_992 - digit) / 10 { return Maybe.None; }
+            magnitude = magnitude * 10 + digit;
+            if point { fractional = fractional + 1; }
+        } else if b == 46 && !point {
+            point = true;
+        } else { break; }
+        i = i + 1;
+    }
+    let mut exponent = 0;
+    let mut negative_exponent = false;
+    if i < bytes.len() && (bytes[i] == 69 || bytes[i] == 101) {
+        i = i + 1;
+        if i < bytes.len() && (bytes[i] == 43 || bytes[i] == 45) {
+            negative_exponent = bytes[i] == 45;
+            i = i + 1;
+        }
+        while i < bytes.len() && bytes[i] >= 48 && bytes[i] <= 57 {
+            let digit = bytes[i] as Int - 48;
+            if exponent > (9_223_372_036_854_775_807 - digit) / 10 { return Maybe.None; }
+            exponent = exponent * 10 + digit;
+            i = i + 1;
+        }
+    }
+    if magnitude == 0 { return Maybe.Some(0.0); }
+    if negative_exponent {
+        if exponent > 22 || fractional > 22 { return Maybe.None; }
+        exponent = -exponent;
+    }
+    let scale = exponent - fractional;
+    if scale < -22 || scale > 22 { return Maybe.None; }
+    let mut shifts = if scale < 0 { -scale } else { scale };
+    let mut power = 1.0;
+    while shifts > 0 { power = power * 10.0; shifts = shifts - 1; }
+    let number = magnitude as Float;
+    Maybe.Some(if scale < 0 { number / power } else { number * power })
+}
+
 /// Get UTF-8 character length from leading byte.
 ///
 
@@ -1810,6 +1858,9 @@ implement Text {
         let mut sign = 1.0;
         if bytes[i] == 45 { sign = -1.0; i = i + 1; }
         else if bytes[i] == 43 { i = i + 1; }
+        if let Maybe.Some(number) = small_decimal_magnitude(bytes, i) {
+            return sign * number;
+        }
         let mut integer_part = 0.0;
         while i < blen && bytes[i] >= 48 && bytes[i] <= 57 {
             integer_part = integer_part * 10.0 + ((bytes[i] as Int - 48) as Float);
