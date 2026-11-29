@@ -1,0 +1,52 @@
+module core.base.tests.cause_clone;
+
+mount core.base.memory.Heap;
+mount core.base.protocols.Clone;
+mount core.base.result.Cause;
+
+fn leaf_value(child: &Heap<Cause<Int>>) -> Int {
+    match child.as_ref() {
+        Cause.Fail(value) => *value,
+        _ => -1,
+    }
+}
+
+fn leaves(node: &Cause<Int>) -> (Int, Int) {
+    match node {
+        Cause.Then(a, b) => (leaf_value(a), leaf_value(b)),
+        Cause.Both(a, b) => (leaf_value(a), leaf_value(b)),
+        _ => (-1, -1),
+    }
+}
+
+fn check_copy(mut original: Cause<Int>) {
+    let duplicate = original.clone();
+    match &mut original {
+        Cause.Then(first, _) => { *first.as_mut() = Cause.Fail(9); },
+        Cause.Both(first, _) => { *first.as_mut() = Cause.Fail(9); },
+        _ => {},
+    }
+    let (new_first, new_second) = leaves(&original);
+    let (old_first, old_second) = leaves(&duplicate);
+    assert(new_first == 9 && new_second == 2);
+    assert(old_first == 1 && old_second == 2);
+}
+
+@test
+fn sequence_owns_its_cloned_children() {
+    let a: Cause<Int> = Cause.Fail(1);
+    let b: Cause<Int> = Cause.Fail(2);
+    check_copy(a.then(b));
+}
+
+@test
+fn parallel_branches_own_their_cloned_children() {
+    let a: Cause<Int> = Cause.Fail(1);
+    let b: Cause<Int> = Cause.Fail(2);
+    check_copy(a.both(b));
+}
+
+fn main() {
+    sequence_owns_its_cloned_children();
+    parallel_branches_own_their_cloned_children();
+}
