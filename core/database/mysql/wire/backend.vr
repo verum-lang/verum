@@ -38,13 +38,13 @@ mount core.database.mysql.wire.types.{
 
 public type InitialHandshake is {
     protocol_version: Int,
-    server_version: Text,
-    connection_id: Int,
-    auth_plugin_data: List<Byte>,
-    capabilities: Int,
+    public(in core.database.mysql) server_version: Text,
+    public(in core.database.mysql) connection_id: Int,
+    public(in core.database.mysql) auth_plugin_data: List<Byte>,
+    public(in core.database.mysql) capabilities: Int,
     character_set: Int,
     status_flags: Int,
-    auth_plugin_name: Text,
+    public(in core.database.mysql) auth_plugin_name: Text,
 };
 
 fn check_packet_header(payload: &[Byte], expected: Byte, minimum: Int{it > 0}) -> Result<Byte, MyFrameError> {
@@ -128,11 +128,11 @@ public fn parse_initial_handshake(payload: &[Byte]) -> Result<InitialHandshake, 
 // -----------------------------------------------------------------------------
 
 public type OkPacket is {
-    affected_rows: Int,
-    last_insert_id: Int,
-    status_flags: Int,
+    public(in core.database.mysql) affected_rows: Int,
+    public(in core.database.mysql) last_insert_id: Int,
+    public(in core.database.mysql) status_flags: Int,
     warnings: Int,
-    info: Text,
+    public(in core.database.mysql) info: Text,
 };
 
 public fn parse_ok(payload: &[Byte], capabilities: Int) -> Result<OkPacket, MyFrameError> {
@@ -150,7 +150,8 @@ public fn parse_ok(payload: &[Byte], capabilities: Int) -> Result<OkPacket, MyFr
         warnings = read_u16_le(payload, off)?;
         off = off + 2;
     }
-    let info = match Text.from_utf8(&payload[off..]) {
+    let decoded: Result<Text, core.text.text.Utf8Error> = Text.from_utf8(&payload[off..]);
+    let info = match decoded {
         Result.Ok(t)  => t,
         Result.Err(_) => "".clone(),
     };
@@ -207,7 +208,7 @@ public fn parse_err(payload: &[Byte], capabilities: Int) -> Result<ErrPacket, My
 // -----------------------------------------------------------------------------
 
 public type AuthSwitch is {
-    plugin_name: Text,
+    public(in core.database.mysql) plugin_name: Text,
     auth_data: List<Byte>,
 };
 
@@ -226,7 +227,7 @@ public fn parse_auth_switch(payload: &[Byte]) -> Result<AuthSwitch, MyFrameError
     Result.Ok(AuthSwitch { plugin_name: name, auth_data: data })
 }
 
-public type AuthMore is { data: List<Byte> };
+public type AuthMore is { public(in core.database.mysql) data: List<Byte> };
 
 public fn parse_auth_more(payload: &[Byte]) -> Result<AuthMore, MyFrameError> {
     check_packet_header(payload, PKT_AUTH_MORE, 1)?;
@@ -251,7 +252,7 @@ public type MyColumnDef is {
     org_name: Text,
     character_set: Int,
     column_length: Int,
-    column_type: Int,
+    public(in core.database.mysql) column_type: Int,
     flags: Int,
     decimals: Int,
 };
@@ -318,9 +319,9 @@ fn bytes_to_text(o: &Maybe<List<Byte>>) -> Text {
 // loop MyColumnDefs from the COM_QUERY result-set path).
 
 public type StmtPrepareOk is {
-    statement_id: Int,
-    num_columns: Int,
-    num_params: Int,
+    public(in core.database.mysql) statement_id: Int,
+    public(in core.database.mysql) num_columns: Int,
+    public(in core.database.mysql) num_params: Int,
     warning_count: Int,
 };
 

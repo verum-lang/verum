@@ -1,0 +1,7 @@
+database/mysql/connection.vr MysqlConnState
+database/mysql/wire/frame.vr MysqlPacket MysqlPacket.sequence MysqlPacket.payload FrameParseOutcome FrameParseOutcome.into_parts MyFrameError LeiKind try_parse_packet decode_lei read_u8 read_u16_le read_u32_le
+database/mysql/wire/backend.vr OkPacket StmtPrepareOk parse_ok parse_stmt_prepare_ok check_packet_header
+database/mysql/wire/types.vr PKT_OK CAP_PROTOCOL_41
+collections/mod.vr List
+text/text.vr Text Text.new Clone@Text.clone Text.from Text.from_utf8 Text.from_utf8_unchecked Utf8Error Utf8Error.new utf8_sequence utf8_valid_prefix_len
+intrinsics/runtime/text.vr text_adopt_owned text_copy text_byte_len text_as_bytes

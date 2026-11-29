@@ -117,6 +117,14 @@ public type FrameParseOutcome is {
     bytes_consumed: Int,
 };
 
+implement FrameParseOutcome {
+    /// Return the decoded packet and the length of its complete wire frame.
+    public fn into_parts(self) -> (MysqlPacket, Int) {
+        let FrameParseOutcome { packet, bytes_consumed } = self;
+        (packet, bytes_consumed)
+    }
+}
+
 /// Try to parse one complete packet from the front of `buf`.
 public fn try_parse_packet(buf: &[Byte]) -> Result<Maybe<FrameParseOutcome>, MyFrameError> {
     if (buf.len() as Int) < 4 {

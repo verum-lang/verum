@@ -1,0 +1,31 @@
+mount core.database.mysql.wire.frame.MyFrameError;
+
+fn probe_connection_packets() -> Int {
+    let prefix: List<Byte> = [1, 0, 0];
+    if !(try_parse_packet(prefix.as_slice()) is Result.Ok(Maybe.None)) { return -1; }
+    let frames: List<Byte> = [1, 0, 0, 254, 73, 1, 0, 0, 255, 41];
+    let (packet, consumed) = match try_parse_packet(frames.as_slice()) {
+        Result.Ok(Maybe.Some(outcome)) => outcome.into_parts(),
+        _ => return -2,
+    };
+    if consumed != 5 || packet.sequence() != 254 || packet.payload()[0] != 73 { return -3; }
+    let (next, size) = match try_parse_packet(&frames[consumed..]) {
+        Result.Ok(Maybe.Some(outcome)) => outcome.into_parts(),
+        _ => return -4,
+    };
+    if size != 5 || next.sequence() != 255 || next.payload()[0] != 41 { return -5; }
+
+    let bytes: List<Byte> = [0, 73, 41, 2, 0, 0, 0, b'x'];
+    let ok = match parse_ok(bytes.as_slice(), CAP_PROTOCOL_41) {
+        Result.Ok(ok) => ok, _ => return -6,
+    };
+    if ok.affected_rows != 73 || ok.last_insert_id != 41 || ok.status_flags != 2 || ok.info != "x" { return -7; }
+    let prepared: List<Byte> = [0, 73, 1, 0, 0, 2, 0, 3, 0, 0, 0, 0];
+    let stmt = match parse_stmt_prepare_ok(prepared.as_slice()) {
+        Result.Ok(stmt) => stmt, _ => return -8,
+    };
+    if stmt.statement_id != 329 || stmt.num_columns != 2 || stmt.num_params != 3 { return -9; }
+    let short: List<Byte> = [0, 1];
+    if !(parse_stmt_prepare_ok(short.as_slice()) is Result.Err(MyFrameError.FeShort { .. })) { return -10; }
+    73
+}

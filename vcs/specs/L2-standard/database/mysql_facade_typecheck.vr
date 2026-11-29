@@ -41,8 +41,10 @@ fn check_config_builders() {
     .with_tls(MtmRequired)
     .with_connect_timeout_ms(20_000);
     let _ = cfg2;
-    assert(MtmRequired.is_encrypted());
-    assert(!MtmDisable.is_encrypted());
+    let required: MysqlTlsMode = MtmRequired;
+    let disabled: MysqlTlsMode = MtmDisable;
+    assert(required.is_encrypted());
+    assert(!disabled.is_encrypted());
 }
 
 fn check_adapter_identity() {
@@ -79,9 +81,10 @@ fn check_packet_roundtrip() {
     let pkt = frame_packet(7, payload.as_slice());
     match try_parse_packet(pkt.as_slice()) {
         Ok(Some(outcome)) => {
-            assert(outcome.packet.sequence() == 7);
-            assert(outcome.packet.payload().len() == 3);
-            assert(outcome.bytes_consumed == 7);     // 4-byte header + 3 payload
+            let (packet, consumed) = outcome.into_parts();
+            assert(packet.sequence() == 7);
+            assert(packet.payload().len() == 3);
+            assert(consumed == 7);
         }
         Ok(None) => panic("packet incomplete"),
         Err(_)   => panic("packet parse error"),
