@@ -6,8 +6,12 @@ use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from
 use verum_types::TypeChecker;
 
 fn check(source: &str, providers: &[(&str, &str)]) -> List<Text> {
+    check_in("cog", source, providers)
+}
+
+fn check_in(owner: &str, source: &str, providers: &[(&str, &str)]) -> List<Text> {
     let mut registry = ModuleRegistry::new();
-    for (owner, body) in providers.iter().chain(std::iter::once(&("cog", source))) {
+    for (owner, body) in providers.iter().chain(std::iter::once(&(owner, source))) {
         let id = registry.allocate_id();
         let file = FileId::new(id.as_u32());
         let ast = VerumParser::new()
@@ -19,14 +23,14 @@ fn check(source: &str, providers: &[(&str, &str)]) -> List<Text> {
         info.exports = exports;
         registry.register(info);
     }
-    let module = registry.get_by_path("cog").unwrap();
+    let module = registry.get_by_path(owner).unwrap();
     let mut checker = TypeChecker::with_minimal_context();
     checker.register_primitives();
     checker.set_module_registry_direct(registry.clone());
-    checker.set_current_module_path("cog");
+    checker.set_current_module_path(owner);
     for item in &module.ast.items {
         if let ItemKind::Module(declaration) = &item.kind {
-            checker.pre_register_module_public(declaration, "cog");
+            checker.pre_register_module_public(declaration, owner);
         }
     }
     let mut errors: List<Text> = checker
@@ -64,6 +68,48 @@ const RECORD_PROVIDERS: &[(&str, &str)] = &[
         "public type Token is { public value: Bool }; implement Token { public fn get(&self)->Bool {self.value} }",
     ),
 ];
+
+#[test]
+fn file_module_declarations_select_static_members_in_their_own_namespace() {
+    let providers = [
+        ("cog.package.codec", "public type Packet is (); implement Packet {
+            public fn size() -> Int { 7 }
+            private fn secret() -> Int { 3 }
+        }"),
+        ("cog.other.codec", "public type Packet is (); implement Packet { public fn size() -> Bool { true } }"),
+    ];
+    let source = "public module codec; fn payload() -> Int { codec.Packet.size() }";
+    let errors = check_in("cog.package", source, &providers);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check_in("cog.package", &source.replace("size()", "secret()"), &providers);
+    assert!(errors.iter().any(|error| error.contains("MethodNotFound")
+        && error.contains("cog.package.codec.Packet") && error.contains("secret")), "{errors:?}");
+    let errors = check_in("cog.package", &source.replace("public module codec;", ""), &providers);
+    assert!(!errors.is_empty(), "a registered file alone cannot introduce a local namespace");
+    let errors = check_in("cog.package", &source.replace("payload()", "payload(codec: Bool)"), &providers);
+    assert!(!errors.is_empty(), "a file namespace cannot capture a local value");
+}
+
+#[test]
+fn an_imported_unit_type_owns_its_static_call_beside_a_variant_of_the_same_name() {
+    let libraries = [
+        ("providers.packet", "public type Packet is (); implement Packet {
+            public fn encode(bytes: &[Byte]) -> Int { bytes.len() }
+            fn secret() -> Int { 7 }
+        }"),
+        ("providers.spell", "public type Packet is (); implement Packet {
+            public fn encode(bytes: &[Byte]) -> Bool { true }
+        }"),
+    ];
+    let source = "mount providers.packet.Packet; type Kind is Packet | Empty;
+        fn encode(kind: Kind, bytes: &[Byte]) -> Int {
+            match kind { Kind.Packet => Packet.encode(bytes), Kind.Empty => 0 }
+        }";
+    let errors = check(source, &libraries);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source.replace("Packet.encode(bytes)", "Packet.secret()"), &libraries);
+    assert!(errors.iter().any(|error| error.contains("Visibility") && error.contains("secret")), "{errors:?}");
+}
 const MOUNTS: &[&str] = &[
     "mount providers.early.*; mount providers.late.Token as Second;",
     "mount providers.late.Token as Second; mount providers.early.*;",
@@ -239,7 +285,8 @@ fn declared_names_and_real_primitives_remain_available() {
 
 #[test]
 fn lazy_sum_load_retains_every_qualified_constructor_form() {
-    let providers = [("provider", "public type Packet<T> is Idle | One(T) | Pair(Int, Bool) | Record { value: Int };")];
+    let declaration = "public type Packet<T> is Idle | One(T) | Pair(Int, Bool) | Record { public value: Int };";
+    let providers = [("provider", declaration)];
     for (mount, spelling) in [
         ("mount provider.Packet;", "Packet"),
         ("mount provider.Packet as Message;", "Message"),
@@ -257,6 +304,12 @@ fn lazy_sum_load_retains_every_qualified_constructor_form() {
         let errors = check(&source, &providers);
         assert!(errors.is_empty(), "{source}: {errors:?}");
     }
+    let private = declaration.replace("public value", "value");
+    let errors = check(
+        "mount provider.Packet; fn record()->Packet<Int> { provider.Packet.Record { value: 7 } }",
+        &[("provider", &private)],
+    );
+    assert!(errors.iter().any(|error| error.contains("Visibility") && error.contains("value")), "{errors:?}");
 }
 
 #[test]

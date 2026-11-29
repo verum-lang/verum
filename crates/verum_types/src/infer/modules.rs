@@ -22981,13 +22981,22 @@ impl TypeChecker {
         if self.ctx.env.lookup(name.as_str()).is_some() || self.ctx.lookup_type(name.as_str()).is_some() {
             return None;
         }
-        self.inline_namespace_owner(name.as_str()).or_else(|| {
-            self.inline_modules.contains_key(name)
-                .then(|| self.inline_module_declaration_path(name.as_str()).into())
-        }).or_else(|| {
-            self.module_registry.read().get_by_path_aliased(name.as_str())
-                .map(|module| module.path.to_string().into())
-        })
+        if let Some(owner) = self.inline_namespace_owner(name) { return Some(owner); }
+        let registry = self.module_registry.read();
+        // An out-of-line child has no inline body. Its declaration selects
+        // a name in this scope; the registered file supplies its contents.
+        let parent = self.current_module_path.as_str();
+        let child = format!("{parent}.{name}");
+        if let Some(file) = registry.get_by_path(&child)
+            && registry.get_by_path(parent).is_some_and(|module| module.ast.items.iter().any(|item| {
+                matches!(&item.kind, verum_ast::ItemKind::Module(declaration)
+                    if &declaration.name.name == name && declaration.items.is_none())
+                    && self.cfg_evaluator.should_include_item(item)
+            }))
+        {
+            return Some(file.path.to_string().into());
+        }
+        registry.get_by_path_aliased(name.as_str()).map(|module| module.path.to_string().into())
     }
 
     /// Auto-dereference for method calls on references and Heap<T>
