@@ -1047,20 +1047,13 @@ public fn unbounded_channel<T>() -> (Sender<T>, Receiver<T>) {
 
 // Shared inner state for oneshot channel.
 type OneshotInner<T> is {
-    sent: AtomicBool,
-    value: Mutex<Maybe<T>>,
-    waker: Mutex<Maybe<Waker>>,
+    closed: Bool,
+    value: Maybe<T>,
+    waiter: Maybe<Waker>,
 };
 
-// Sender for oneshot channel.
-public type OneshotSender<T> is {
-    inner: Shared<OneshotInner<T>>,
-};
-
-// Receiver for oneshot channel.
-public type OneshotReceiver<T> is {
-    inner: Shared<OneshotInner<T>>,
-};
+public type affine OneshotSender<T> is { inner: Shared<Mutex<OneshotInner<T>>> };
+public type affine OneshotReceiver<T> is { inner: Shared<Mutex<OneshotInner<T>>> };
 
 implement<T> Debug for OneshotSender<T> {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
@@ -1074,58 +1067,58 @@ implement<T> Debug for OneshotReceiver<T> {
     }
 }
 
+fn close_oneshot<T>(cell: &Mutex<OneshotInner<T>>) -> Maybe<Waker> {
+    let mut state = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.closed = true;
+    state.waiter.take()
+}
+
 implement<T> OneshotSender<T> {
-    // Send value. Can only be called once.
+    // Publication and closure use the same lock as registration in poll.
     public fn send(self, value: T) -> Result<(), T> {
-        if self.inner.sent.swap(true, MemoryOrdering.AcqRel) {
-            return Result.Err(value);
-        }
-
-        *self.inner.value.lock().unwrap_or_else(|p| p.into_inner()) = Maybe.Some(value);
-
-        // Wake receiver
-        if let Maybe.Some(waker) = self.inner.waker.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            waker.wake();
-        }
-
+        let waiter: Maybe<Waker> = {
+            let mut state = self.inner.get().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.closed { return Result.Err(value); }
+            state.value = Maybe.Some(value);
+            state.closed = true;
+            state.waiter.take()
+        };
+        if let Maybe.Some(waker) = &waiter { waker.wake_by_ref(); }
         Result.Ok(())
     }
+}
+
+implement<T> Drop for OneshotSender<T> {
+    fn drop(&mut self) {
+        let waiter = close_oneshot(self.inner.get());
+        if let Maybe.Some(waker) = &waiter { waker.wake_by_ref(); }
+    }
+}
+
+implement<T> Drop for OneshotReceiver<T> {
+    fn drop(&mut self) { let _ = close_oneshot(self.inner.get()); }
 }
 
 implement<T> Future for OneshotReceiver<T> {
     type Output = Result<T, RecvError>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<T, RecvError>> {
-        // Check if value is available
-        let mut value_guard = self.inner.value.lock().unwrap_or_else(|p| p.into_inner());
-        if let Maybe.Some(value) = value_guard.take() {
-            return Poll.Ready(Result.Ok(value));
-        }
-
-        // Check if sender was dropped without sending
-        if self.inner.sent.load(MemoryOrdering.Acquire) {
-            return Poll.Ready(Result.Err(RecvError));
-        }
-
-        // Register waker
-        *self.inner.waker.lock().unwrap_or_else(|p| p.into_inner()) = Maybe.Some(cx.waker().clone());
-
+        let next = cx.waker().clone();
+        let previous: Maybe<Waker> = {
+            let mut state = self.inner.get().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Maybe.Some(value) = state.value.take() { return Poll.Ready(Result.Ok(value)); }
+            if state.closed { return Poll.Ready(Result.Err(RecvError)); }
+            state.waiter.replace(next)
+        };
+        drop(previous);
         Poll.Pending
     }
 }
 
-// Create oneshot channel.
 public fn oneshot<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
-    let no_value: Maybe<T> = Maybe.None;
-    let no_waker: Maybe<Waker> = Maybe.None;
-    let inner = Shared.new(OneshotInner {
-        sent: AtomicBool.new(false),
-        value: Mutex.new(no_value),
-        waker: Mutex.new(no_waker),
-    });
-
-    (
-        OneshotSender { inner: inner.clone() },
-        OneshotReceiver { inner: inner }
-    )
+    let state: OneshotInner<T> = OneshotInner {
+        closed: false, value: Maybe.None, waiter: Maybe.None,
+    };
+    let inner = Shared.new(Mutex.new(state));
+    (OneshotSender { inner: inner.clone() }, OneshotReceiver { inner })
 }

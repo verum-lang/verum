@@ -1,0 +1,29 @@
+mount core.async.waker.{RawWaker, RawWakerVTable, Waker, Context, noop_drop};
+
+static mut WAKE_COUNT: Int = 0;
+fn counted_wake(data: &unsafe Byte) { unsafe { WAKE_COUNT += 1; } }
+fn counted_clone(data: &unsafe Byte) -> RawWaker {
+    RawWaker.new(data, RawWakerVTable.new(counted_clone, counted_wake, counted_wake, noop_drop))
+}
+fn counted_waker() -> Waker { Waker.from_raw(counted_clone(0 as &unsafe Byte)) }
+
+fn probe_oneshot() -> Int {
+    let waker = counted_waker();
+    let mut cx = Context.from_waker(&waker);
+    unsafe { WAKE_COUNT = 0; }
+    let (tx, mut rx) = oneshot<Int>();
+    if !rx.poll(&mut cx).is_pending() { return -1; }
+    if !rx.poll(&mut cx).is_pending() { return -2; }
+    drop(tx);
+    if unsafe { WAKE_COUNT } != 1 { return -3; }
+    if !(rx.poll(&mut cx) is Poll.Ready(Result.Err(_))) { return -4; }
+
+    let (tx, mut rx) = oneshot<Int>();
+    if !rx.poll(&mut cx).is_pending() { return -5; }
+    if !(tx.send(73) is Result.Ok(())) { return -6; }
+    if unsafe { WAKE_COUNT } != 2 { return -7; }
+    if !(rx.poll(&mut cx) is Poll.Ready(Result.Ok(73))) { return -8; }
+    let (tx, mut rx) = oneshot<Int>();
+    drop(rx);
+    match tx.send(71) { Result.Err(71) => 73, _ => -9 }
+}
