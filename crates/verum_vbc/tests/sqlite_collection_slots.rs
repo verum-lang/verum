@@ -6,6 +6,23 @@
 mod source;
 
 #[test]
+fn zero_blob_rebind_clear_and_connection_limits_reach_the_parameter_storage() {
+    let client = include_str!(
+        "../../../vcs/specs/L2-standard/database/sqlite/bind_zeroblob/zeroblob_smoke.vr"
+    );
+    let client = format!("{client}\nfn check_bindings() -> Int {{ main(); 73 }}");
+    let dependencies = [
+        ("collections/mod.vr", "mount:List"),
+        ("database/sqlite/native/bind_zeroblob/engine.vr", "*"),
+        ("database/sqlite/native/bind_zeroblob/spec.vr", "*"),
+        ("database/sqlite/native/limits_api/budget.vr", "*"),
+        ("database/sqlite/native/limits_api/category.vr", "*"),
+    ];
+    let module = source::module_with_units("mod.vr", &client, &dependencies);
+    source::check_both_images(module, "core.check_bindings", 73);
+}
+
+#[test]
 fn drivers_update_the_original_parameter_connection_and_transaction_slots() {
     let dependencies = [
         ("collections/mod.vr", "mount:List"),
