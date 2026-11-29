@@ -99,70 +99,50 @@ fn rtrim_spaces(t: &Text) -> Text {
 /// per comparison.
 public type UserCollationFn is fn(&Text, &Text) -> Ordering;
 
-/// Name → collation metadata + optional fn-pointer for UserDefined
-/// kinds.  Seeded with BINARY / NOCASE / RTRIM;  user code registers
-/// further entries via `register_user(name, fn)`.
+type RegisteredCollation is Declared(CollationKind) | Custom(UserCollationFn);
+
+/// Each name has one active registration. Replacing it also replaces its comparator.
 public type CollationRegistry is {
-    entries: Map<Text, Collation>,
-    /// Parallel map: name → comparator fn.  Populated only for
-    /// `UserDefined(name)` entries; built-ins (BINARY / NOCASE /
-    /// RTRIM) dispatch through their CollationKind variant directly
-    /// at the L3 comparator and skip this lookup.
-    user_fns: Map<Text, UserCollationFn>,
+    entries: Map<Text, RegisteredCollation>,
 };
 
 public fn collation_registry_new() -> CollationRegistry {
-    let mut entries: Map<Text, Collation> = Map.new();
-    let _ = entries.insert(
-        "BINARY".clone(),
-        Collation { name: "BINARY".clone(), kind: Binary },
-    );
-    let _ = entries.insert(
-        "NOCASE".clone(),
-        Collation { name: "NOCASE".clone(), kind: Nocase },
-    );
-    let _ = entries.insert(
-        "RTRIM".clone(),
-        Collation { name: "RTRIM".clone(), kind: Rtrim },
-    );
-    CollationRegistry { entries: entries, user_fns: Map.new() }
+    let entries: Map<Text, RegisteredCollation> = Map.from([
+        ("BINARY", RegisteredCollation.Declared(Binary)),
+        ("NOCASE", RegisteredCollation.Declared(Nocase)),
+        ("RTRIM", RegisteredCollation.Declared(Rtrim)),
+    ]);
+    CollationRegistry { entries: entries }
 }
 
 implement CollationRegistry {
-    /// Register (or replace) a named collation.  For built-in
-    /// kinds prefer the `register_user` shorthand below, which also
-    /// records the comparator fn.
+    /// Register a named collation kind. Any previous callback for the name is released.
     public fn register(&mut self, coll: Collation) {
-        let _ = self.entries.insert(coll.name.clone(), coll);
+        let _ = self.entries.insert(coll.name, RegisteredCollation.Declared(coll.kind));
     }
 
-    /// Register (or replace) a user-defined collation via its name +
-    /// comparator fn.  The metadata kind is set to
-    /// `UserDefined(name)` automatically.  Names should be passed
-    /// upper-case for case-insensitive lookup.
+    /// Register or replace the comparator for an upper-case collation name.
     public fn register_user(&mut self, name: Text, cmp: UserCollationFn) {
-        let _ = self.entries.insert(
-            name.clone(),
-            Collation { name: name.clone(), kind: UserDefined(name.clone()) },
-        );
-        let _ = self.user_fns.insert(name, cmp);
+        let _ = self.entries.insert(name, RegisteredCollation.Custom(cmp));
     }
 
     /// Look up by name. SQLite collations are case-insensitive; we
     /// upper-case the key by convention — user registrations should
     /// pass upper-case names.
     public fn find(&self, name: &Text) -> Bool {
-        self.entries.contains_key(name.clone())
+        self.entries.get_key_value(name).is_some()
     }
 
     /// Look up the comparator fn for a user-defined collation.
     /// Returns `Maybe.None` for built-ins (which the caller should
     /// dispatch through `CollationKind` directly).
     public fn user_fn_for(&self, name: &Text) -> Maybe<UserCollationFn> {
-        if self.user_fns.contains_key(name.clone()) {
-            Maybe.Some(self.user_fns.get(name.clone()))
-        } else {
-            Maybe.None
+        match self.entries.get_key_value(name) {
+            Maybe.Some((_, entry)) => match entry {
+                RegisteredCollation.Custom(cmp) => Maybe.Some(*cmp),
+                RegisteredCollation.Declared(_) => Maybe.None,
+            },
+            _ => Maybe.None,
         }
     }
 

@@ -1,0 +1,6 @@
+database/sqlite/native/l2_record/collation.vr CollationKind Collation UserCollationFn RegisteredCollation CollationRegistry collation_registry_new CollationRegistry.register CollationRegistry.register_user CollationRegistry.find CollationRegistry.user_fn_for CollationRegistry.len
+base/ordering.vr Ordering
+collections/mod.vr mount:Map
+collections/map.vr Map<K,V>.from Map<K,V>.with_capacity Map<K,V>.try_with_capacity Map<K,V>.get_key_value Map<K,V>.occupied_pair_at Map<K,V>.len
+text/text.vr Text Text.as_bytes Text.eq PartialEq@Text.eq Eq@Text Hash@Text.hash
+intrinsics/runtime/text.vr text_as_bytes text_byte_len

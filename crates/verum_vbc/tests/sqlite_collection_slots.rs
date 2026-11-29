@@ -6,6 +6,33 @@
 mod source;
 
 #[test]
+fn replacing_a_collation_replaces_its_comparator_in_the_same_entry() {
+    let client = r#"
+        fn lower(a: &Text, b: &Text) -> Ordering { Ordering.Less }
+        fn higher(a: &Text, b: &Text) -> Ordering { Ordering.Greater }
+        fn check_registry() -> Int {
+            let mut registry = collation_registry_new();
+            assert(registry.len() == 3 && registry.find(&"BINARY"));
+            assert(registry.user_fn_for(&"NOCASE").is_none());
+            assert(registry.user_fn_for(&"UNREGISTERED").is_none());
+            registry.register_user("LOCAL", lower);
+            let first = registry.user_fn_for(&"LOCAL").unwrap();
+            assert(first(&"a", &"b") is Ordering.Less);
+            registry.register_user("LOCAL", higher);
+            let second = registry.user_fn_for(&"LOCAL").unwrap();
+            assert(second(&"a", &"b") is Ordering.Greater);
+            registry.register(Collation { name: "LOCAL", kind: Binary });
+            assert(registry.len() == 4 && registry.find(&"LOCAL"));
+            assert(registry.user_fn_for(&"LOCAL").is_none());
+            73
+        }
+    "#;
+    let unit = "database/sqlite/native/l2_record/collation.vr";
+    let module = source::module_with_rosters(unit, client, &["sqlite_collation_registry.symbols"]);
+    source::check_both_images(module, "core.database.sqlite.native.l2_record.collation.check_registry", 73);
+}
+
+#[test]
 fn pager_bitmap_preserves_adjacent_bits_and_counts_changes() {
     let client = include_str!(
         "../../../vcs/specs/L2-standard/database/sqlite/bitvec_test_api/bitvec_smoke.vr"
