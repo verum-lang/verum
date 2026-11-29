@@ -198,6 +198,7 @@ impl VbcCodegen {
             }
             ExprKind::Return(_) | ExprKind::Throw(_) | ExprKind::Break { .. } | ExprKind::Continue { .. } =>
                 Some(TypeRef::Concrete(crate::types::TypeId::NEVER)),
+            ExprKind::While { .. } => Some(TypeRef::Concrete(crate::types::TypeId::UNIT)),
             ExprKind::Block(block) | ExprKind::Unsafe(block) =>
                 self.ctx.declared_result_types.get(&block.span).cloned().flatten(),
             ExprKind::Cast { ty, .. } => self.source_type_in_current_scope(ty),

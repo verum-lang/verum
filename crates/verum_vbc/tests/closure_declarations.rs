@@ -92,3 +92,35 @@ fn formation_cannot_substitute_a_different_environment_layout() {
     let error = Interpreter::new(module.into()).execute_function(entry).unwrap_err();
     assert!(error.to_string().contains("capture count differs from its declared environment"), "{error}");
 }
+
+#[test]
+fn a_terminal_while_supplies_the_declared_unit_result_to_a_generic_writer() {
+    let writer = r#"
+        fn write<F: fn(&mut Int) -> ()>(writer: F) -> Int {
+            let mut value = 0;
+            writer(&mut value);
+            value
+        }
+        fn count(limit: Int) -> Int {
+            write(|value: &mut Int| {
+                let mut index = 0;
+                while index < limit {
+                    *value = *value + 1;
+                    index = index + 1;
+                }
+            })
+        }
+        fn main() -> Int { count(0) + count(73) }
+    "#;
+    let original = compile(writer);
+    let wire = deserialize_module(&serialize_module(&original).unwrap()).unwrap();
+    for module in [original, wire] {
+        let entry = module.find_function_by_name("main").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+    let incompatible = writer.replace("fn(&mut Int) -> ()", "fn(&mut Int) -> Int");
+    let ast = Parser::new(&incompatible).parse_module().unwrap();
+    let error = VbcCodegen::new().compile_module(&ast).unwrap_err();
+    assert!(error.to_string().contains("conflicting source argument evidence for `writer`"), "{error}");
+}
