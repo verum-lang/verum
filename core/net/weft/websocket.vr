@@ -448,11 +448,14 @@ public type WsRequestInfo is {
 // =============================================================================
 
 public type WsRunner<H> is {
-    handler: Heap<H>,
+    handler: Shared<H>,
     token: CancellationToken,
     draining: Shared<AtomicBool>,
     config: WsConfig,
 };
+
+implement<H: Send + Sync> Send for WsRunner<H> {}
+implement<H: Send + Sync> Sync for WsRunner<H> {}
 
 implement<H: WsHandler + Send + Sync + 'static> WsRunner<H> {
     public fn new(
@@ -460,6 +463,12 @@ implement<H: WsHandler + Send + Sync + 'static> WsRunner<H> {
         token: CancellationToken,
         draining: Shared<AtomicBool>,
         config: WsConfig,
+    ) -> WsRunner<H> {
+        WsRunner.from_shared(Shared.new(handler.into_inner()), token, draining, config)
+    }
+
+    fn from_shared(
+        handler: Shared<H>, token: CancellationToken, draining: Shared<AtomicBool>, config: WsConfig,
     ) -> WsRunner<H> {
         WsRunner { handler: handler, token: token, draining: draining, config: config }
     }
