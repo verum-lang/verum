@@ -479,7 +479,7 @@ impl AttributeValidator {
             }
 
             // Field-only attributes
-            "skip_serialize" | "skip_deserialize" | "flatten" => {
+            "clone" | "skip_serialize" | "skip_deserialize" | "flatten" => {
                 target.contains(AttributeTarget::Field)
             }
 

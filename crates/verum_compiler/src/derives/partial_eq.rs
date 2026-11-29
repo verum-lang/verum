@@ -1,7 +1,7 @@
 //! Structural equality visits matching variant payloads and declared fields in source order.
 
 use super::common::{
-    DeriveContext, borrow, component_conditions, field_obligation, protocol_bound, reference,
+    DeriveContext, borrow, component_conditions, field_obligation, protocol_bound, reference, refinement_carrier,
 };
 use super::{
     DeriveError, DeriveMacro, DeriveResult, binary_op, bool_lit, ident_expr, method_call, self_ref,
@@ -56,7 +56,7 @@ impl DeriveMacro for DeriveEq {
             ctx.generate_impl_inner(
                 EQ,
                 List::new(),
-                component_conditions(ctx, EQ, comparison_carrier),
+                equality_conditions(ctx, EQ),
                 ctx.span,
             ),
         ]))
@@ -74,18 +74,15 @@ impl DeriveMacro for DeriveEq {
 
 /// Comparing shared borrows only observes a field. Restrict the carrier's
 /// relation to its refinement, retaining nominal wrappers and every nested type.
-fn comparison_carrier(mut ty: &Type) -> &Type {
-    while let TypeKind::Refined { base, .. } = &ty.kind {
-        ty = base;
-    }
-    ty
+fn equality_conditions(ctx: &DeriveContext, protocol: &str) -> Option<WhereClause> {
+    component_conditions(ctx, |field| field_obligation(refinement_carrier(&field.ty).clone(), protocol))
 }
 
 fn compare(helper: &str, field: &Type, left: Expr, right: Expr, span: Span) -> Expr {
     Expr::new(
         ExprKind::Call {
             func: Heap::new(ident_expr(helper, span)),
-            type_args: List::from_iter([GenericArg::Type(comparison_carrier(field).clone())]),
+            type_args: List::from_iter([GenericArg::Type(refinement_carrier(field).clone())]),
             args: List::from_iter([left, right]),
         },
         span,
@@ -262,7 +259,7 @@ fn comparison_impl(ctx: &DeriveContext, total: bool) -> Item {
     ctx.generate_impl_inner(
         PARTIAL_EQ,
         List::from_iter([method]),
-        component_conditions(ctx, if total { EQ } else { PARTIAL_EQ }, comparison_carrier),
+        equality_conditions(ctx, if total { EQ } else { PARTIAL_EQ }),
         span,
     )
 }

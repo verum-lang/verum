@@ -1,11 +1,12 @@
 //! Generate the canonical Clone implementation from the nominal constructors.
 
 use super::common::{
-    DeriveContext, FieldInfo, VariantInfo, borrow, component_conditions, protocol_bound, reference,
+    DeriveContext, FieldInfo, VariantInfo, borrow, component_conditions, field_obligation,
+    protocol_bound, reference, refinement_carrier,
 };
-use super::{DeriveMacro, DeriveResult, ident_expr, method_call, self_ref};
+use super::{DeriveError, DeriveMacro, DeriveResult, ident_expr, method_call, self_ref};
 use verum_ast::decl::{Item, ItemKind, TypeDeclBody, Visibility};
-use verum_ast::expr::{Block, Expr, ExprKind, FieldInit};
+use verum_ast::expr::{Block, Expr, ExprKind, FieldInit, UnOp};
 use verum_ast::pattern::MatchArm;
 use verum_ast::ty::{
     GenericArg, GenericParam, GenericParamKind, Ident, Path, PathSegment, Type, TypeKind,
@@ -14,6 +15,7 @@ use verum_ast::{Span, Stmt};
 use verum_common::{Heap, List};
 
 const CLONE: &str = "core.base.protocols.Clone";
+const COPY: &str = "core.base.protocols.Copy";
 
 /// Derive Clone by invoking each stored component's protocol implementation.
 pub struct DeriveClone;
@@ -37,6 +39,15 @@ impl DeriveMacro for DeriveClone {
             span.start
         );
         let owner = info.as_path(span);
+        let mut needs_clone_witness = false;
+        for field in info
+            .fields
+            .iter()
+            .chain(info.variants.iter().flat_map(|v| &v.fields))
+        {
+            validate_clone_option(field)?;
+            needs_clone_witness |= !copy_field(field);
+        }
         let expression = if info.is_enum {
             Expr::new(
                 ExprKind::Match {
@@ -61,13 +72,8 @@ impl DeriveMacro for DeriveClone {
                 clone_field(&helper, field, borrow(field.access_on_self(field.span)))
             })
         };
-        let has_fields = !info.fields.is_empty()
-            || info
-                .variants
-                .iter()
-                .any(|variant| !variant.fields.is_empty());
         let body = Block {
-            stmts: has_fields
+            stmts: needs_clone_witness
                 .then(|| field_cloner(ctx, &helper))
                 .into_iter()
                 .collect(),
@@ -84,7 +90,13 @@ impl DeriveMacro for DeriveClone {
         Ok(ctx.generate_impl_inner(
             CLONE,
             List::from_iter([method]),
-            component_conditions(ctx, CLONE, |ty| ty),
+            component_conditions(ctx, |field| {
+                if copy_field(field) {
+                    field_obligation(refinement_carrier(&field.ty).clone(), COPY)
+                } else {
+                    field_obligation(field.ty.clone(), CLONE)
+                }
+            }),
             span,
         ))
     }
@@ -94,10 +106,50 @@ impl DeriveMacro for DeriveClone {
     }
 }
 
+fn copy_field(field: &FieldInfo) -> bool {
+    field
+        .attributes
+        .iter()
+        .any(|attribute| attribute.is_named("clone"))
+}
+
+fn validate_clone_option(field: &FieldInfo) -> DeriveResult<()> {
+    let mut options = field
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.is_named("clone"));
+    let Some(option) = options.next() else {
+        return Ok(());
+    };
+    if options.next().is_none()
+        && let Some([value]) = option.args.as_deref()
+        && let ExprKind::Path(path) = &value.kind
+        && path.as_ident().is_some_and(|name| name.as_str() == "copy")
+    {
+        return Ok(());
+    }
+    Err(DeriveError::InvalidFieldOption {
+        field: field.name.clone(),
+        message: "expected one `@clone(copy)`".into(),
+        span: option.span,
+    })
+}
+
 /// The generic call requires a canonical witness even when the field also has
 /// an inherent method named clone. Each call retains its own source span.
 fn clone_field(helper: &str, field: &FieldInfo, borrowed: Expr) -> Expr {
     let span = field.ty.span;
+    if copy_field(field) {
+        // A Copy witness permits an exact value read. The dereference keeps
+        // the field's full type and hence its predicate at reconstruction.
+        return Expr::new(
+            ExprKind::Unary {
+                op: UnOp::Deref,
+                expr: Heap::new(borrowed),
+            },
+            span,
+        );
+    }
     Expr::new(
         ExprKind::Call {
             func: Heap::new(ident_expr(helper, span)),

@@ -79,8 +79,7 @@ pub fn path_from_str(s: &str, span: Span) -> Path {
 /// from an implementation for the type argument inside it.
 pub(super) fn component_conditions(
     ctx: &DeriveContext,
-    protocol: &str,
-    carrier: impl Fn(&Type) -> &Type,
+    condition: impl Fn(&FieldInfo) -> WherePredicate,
 ) -> Option<WhereClause> {
     let info = &ctx.type_info;
     let mut predicates = ctx
@@ -94,9 +93,17 @@ pub(super) fn component_conditions(
         .iter()
         .chain(info.variants.iter().flat_map(|variant| &variant.fields))
     {
-        predicates.push(field_obligation(carrier(&field.ty).clone(), protocol));
+        predicates.push(condition(field));
     }
     (!predicates.is_empty()).then(|| WhereClause::new(predicates, ctx.span))
+}
+
+/// The value carrier of an inline subset. Preserve every nominal and nested type.
+pub(super) fn refinement_carrier(mut ty: &Type) -> &Type {
+    while let TypeKind::Refined { base, .. } = &ty.kind {
+        ty = base;
+    }
+    ty
 }
 
 pub(super) fn field_obligation(ty: Type, protocol: &str) -> WherePredicate {
@@ -806,6 +813,9 @@ pub enum DeriveError {
     /// Unsupported type kind
     UnsupportedTypeKind { kind: Text, hint: Text, span: Span },
 
+    /// A named field has a malformed derive option.
+    InvalidFieldOption { field: Text, message: Text, span: Span },
+
     /// Field doesn't implement required protocol
     FieldNotImplement {
         field_name: Text,
@@ -843,6 +853,9 @@ impl std::fmt::Display for DeriveError {
             }
             DeriveError::UnsupportedTypeKind { kind, hint, .. } => {
                 write!(f, "Cannot derive for {}: {}", kind.as_str(), hint.as_str())
+            }
+            DeriveError::InvalidFieldOption { field, message, .. } => {
+                write!(f, "Field `{field}`: {message}")
             }
             DeriveError::FieldNotImplement {
                 field_name,

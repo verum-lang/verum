@@ -1102,6 +1102,18 @@ fn register_module_attributes(registry: &mut AttributeRegistry) {
 // =============================================================================
 
 fn register_language_core_attributes(registry: &mut AttributeRegistry) {
+    registry
+        .register(
+            AttributeMetadata::new("clone")
+                .targets(AttributeTarget::Field)
+                .args(ArgSpec::Required(ArgType::Ident))
+                .category(AttributeCategory::LanguageCore)
+                .doc("Read a Copy field by value in a derived Clone: @clone(copy)")
+                .builtin()
+                .build(),
+        )
+        .expect("clone field option registration");
+
     // @derive
     registry
         .register(

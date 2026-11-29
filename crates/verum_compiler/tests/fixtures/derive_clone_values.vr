@@ -1,10 +1,22 @@
 @no_implicit_prelude module core.base.protocols;
 public type Clone is protocol { fn clone(&self) -> Self; };
+public type Copy is protocol extends Clone {};
+implement Clone for Int { fn clone(&self)->Int { *self } }
+implement Copy for Int {}
 type Stamp is { n:Int };
 implement Clone for Stamp { fn clone(&self)->Stamp { Stamp { n:self.n + 7 } } }
+implement Copy for Stamp {}
+@derive(Clone) type Mixed is { @clone(copy) exact:Stamp, observed:Stamp, @clone(copy) depth:Int{>= 1} };
 @derive(Clone) type Tag is First | Last;
 @derive(Clone) type Envelope<T> is { item:T };
 @derive(Clone) type Packet is End | Data(Stamp) | Pair { left:Stamp, right:Stamp };
+@derive(Clone)
+type Sample<T> is { @clone(copy) sequence: Int { >= 1 }, value: T };
+
+fn copy_sample<T: Clone>(sample: &Sample<T>) -> Sample<T> {
+    sample.clone()
+}
+
 fn duplicate<T:Clone>(v:&T)->T { v.clone() }
 fn read(p:&Packet)->Int { match p {
     Packet.End => 0, Packet.Data(x) => x.n,
@@ -19,5 +31,12 @@ fn probe()->Int {
     let b = duplicate(&data);
     let pair:Packet = Packet.Pair { left:Stamp {n:2}, right:Stamp {n:6} };
     let c = duplicate(&pair);
+    let mixed = Mixed { exact:Stamp { n:3 }, observed:Stamp { n:4 }, depth:9 };
+    let copied = duplicate(&mixed);
+    assert(copied.exact.n == 3);
+    assert(copied.observed.n == 11);
+    assert(copied.depth == 9);
+    let sample = copy_sample(&Sample { sequence: 1, value: 42 });
+    assert(sample.sequence == 1 && sample.value == 42);
     chosen * 100000 + a.item.n * 1000 + read(&b) * 10 + read(&c)
 }

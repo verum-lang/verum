@@ -25,7 +25,7 @@ pub(crate) fn run_payloads(expand_directly: bool) {
                 generated.push(registry.expand("Clone", decl, attribute.span).unwrap());
             }
         }
-        assert_eq!(generated.len(), 3);
+        assert_eq!(generated.len(), 5);
         ast.items.extend(generated);
         ast
     } else {
