@@ -1,4 +1,4 @@
-mount core.async.channel.RecvError;
+mount core.async.channel.oneshot;
 mount core.async.executor.AsyncRuntime;
 mount core.async.future.Future;
 mount core.async.poll.Poll;
@@ -21,7 +21,8 @@ async fn probe_shutdown(acknowledged: Bool, completed: Bool) -> Int {
 
     let reply: Result<(), DbError> = if acknowledged { Result.Ok(()) }
                                      else { Result.Err(DbError.Cancelled) };
-    let delivered: Result<Result<(), DbError>, RecvError> = Result.Ok(reply);
+    let (ack, delivered) = oneshot<Result<(), DbError>>();
+    if !(ack.send(reply) is Result.Ok(())) { return -11; }
     let result = finish_shutdown(worker, delivered).await;
     match result {
         Result.Ok(Result.Ok(())) if acknowledged && completed => {},
@@ -30,7 +31,8 @@ async fn probe_shutdown(acknowledged: Bool, completed: Bool) -> Int {
         _ => return -1,
     }
     // Both handles carry the same Task. A second poll would panic.
-    let missing: Result<Result<(), DbError>, RecvError> = Result.Err(RecvError);
+    let (unused, missing) = oneshot<Result<(), DbError>>();
+    drop(unused);
     match finish_shutdown(other, missing).await {
         Result.Err(ShutdownFailure.ReplyClosed) => 73,
         _ => -2,

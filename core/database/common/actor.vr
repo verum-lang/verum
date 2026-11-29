@@ -1,6 +1,6 @@
 module core.database.common.actor;
 
-mount core.async.channel.RecvError;
+mount core.async.channel.OneshotReceiver;
 mount core.async.task.JoinHandle;
 mount core.database.common.error.DbError;
 
@@ -18,9 +18,9 @@ implement ShutdownFailure {
 // Only the acknowledged caller may consume the worker's one completion.
 public(in core.database) async fn finish_shutdown(
     worker: JoinHandle<()>,
-    received: Result<Result<(), DbError>, RecvError>,
+    response: OneshotReceiver<Result<(), DbError>>,
 ) -> Result<Result<(), DbError>, ShutdownFailure> {
-    let reply = match received {
+    let reply = match response.await {
         Result.Ok(reply) => reply,
         Result.Err(_) => return Result.Err(ShutdownFailure.ReplyClosed),
     };

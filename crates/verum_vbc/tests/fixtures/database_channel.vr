@@ -7,7 +7,14 @@ fn counted_clone(data: &unsafe Byte) -> RawWaker {
 }
 fn counted_waker() -> Waker { Waker.from_raw(counted_clone(0 as &unsafe Byte)) }
 
-fn probe_oneshot() -> Int {
+async fn one_reply() -> Result<Int, RecvError> {
+    let (sender, receiver) = oneshot<Int>();
+    let _ = sender.send(73);
+    receiver.await
+}
+
+async fn probe_oneshot() -> Int {
+    if !(one_reply().await is Result.Ok(73)) { return -10; }
     let waker = counted_waker();
     let mut cx = Context.from_waker(&waker);
     unsafe { WAKE_COUNT = 0; }

@@ -18,7 +18,7 @@ fn an_acknowledged_worker_returns_one_outcome_to_its_receivers() {
                 "database/common/error.vr",
                 "DbError AdapterId AdapterSpecific SqlState ConnectionErrorKind DecodeFault EncodeFault TimeoutPhase PoolErrorKind AuthErrorKind",
             ),
-            ("async/channel.vr", "RecvError"),
+            ("async/channel.vr", "RecvError OneshotInner OneshotSender OneshotReceiver close_oneshot oneshot OneshotSender<T>.send Drop@OneshotSender<T>.drop Drop@OneshotReceiver<T>.drop Future@OneshotReceiver<T>.poll"),
         ],
     );
     joined_task::check_both_images(
