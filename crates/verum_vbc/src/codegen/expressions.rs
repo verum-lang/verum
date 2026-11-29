@@ -15461,13 +15461,20 @@ impl VbcCodegen {
         // For primitive types (Byte, Int32, UInt64), use type$ prefix.
         // For named struct types (MapFlags, MemProt, etc.), use Type:: prefix.
         let selected = receiver_result_declaration.as_ref().map(|receiver|
-            self.declared_receiver_method(receiver, method.name.as_str(), args.len() + 1)).transpose()?.flatten();
-        let dynamic = if let Some(index_projection::DeclaredReceiverMethod::Protocol(member)) = selected {
-            Some(member)
-        } else {
-            receiver_declaration.as_deref().and_then(|name|
-                self.dynamic_method(name, method.name.as_str(), args.len())).transpose()?
+            self.declared_receiver_call(receiver, method.name.as_str(), args, type_args, 0)).transpose()?.flatten();
+        let (member, function_owner) = match selected {
+            Some(index_projection::DeclaredReceiverMethod::Protocol(member)) => (Some(member), None),
+            Some(index_projection::DeclaredReceiverMethod::Function(_, owner)) => (None, Some(owner)),
+            None => (None, None),
         };
+        let dynamic = match member {
+            Some(member) => Some(member),
+            None => receiver_declaration.as_deref().and_then(|name|
+                self.dynamic_method(name, method.name.as_str(), args.len())).transpose()?,
+        };
+        if let (Some(member), Some(owner)) = (dynamic.as_ref(), receiver_result_declaration.as_ref()) {
+            self.prove_method_type_arguments(member, owner, method.span)?;
+        }
         let effective_method_name = if let Some(member) = dynamic.as_ref()
             && let Some(identity) = self.type_by_id(member.owner).and_then(|ty| self.type_declaration_identity(ty))
         {
@@ -16214,8 +16221,7 @@ impl VbcCodegen {
         // A declared alias can carry arguments that have no parseable display
         // spelling. Select its callable and self witness structurally. A Deref
         // adjustment must already have been emitted before using the target.
-        let typed_receiver = if let Some(receiver) = receiver_result_declaration.as_ref()
-            && let Some(index_projection::DeclaredReceiverMethod::Function(_, owner)) = self.declared_receiver_method(receiver, method.name.as_str(), args.len() + 1)?
+        let typed_receiver = if let (Some(receiver), Some(owner)) = (receiver_result_declaration.as_ref(), function_owner)
             && (crate::receiver_methods::pointee(receiver) == &owner
                 || self.expand_declared_alias(receiver.clone())
                     .is_some_and(|expanded| crate::receiver_methods::pointee(&expanded) == &owner))
@@ -16797,7 +16803,12 @@ impl VbcCodegen {
         };
 
         let selected = resolvable_fid.and_then(|id| self.ctx.lookup_function_by_id(crate::module::FunctionId(id))).cloned();
-        let sidecar_args = self.apply_explicit_generic_args(selected.as_ref(), type_args, sidecar_args)?;
+        let member_arguments = dynamic.as_ref().filter(|member| !member.method_arguments.is_empty());
+        let sidecar_args = if let Some(member) = member_arguments {
+            Some(member.method_arguments.iter().cloned().map(|ty| self.runtime_member_witness(ty)).collect())
+        } else {
+            self.apply_explicit_generic_args(selected.as_ref(), type_args, sidecar_args)?
+        };
 
         if std::env::var_os("VERUM_TRACE_TPCALL").is_some() {
             eprintln!(
@@ -16891,10 +16902,11 @@ impl VbcCodegen {
                     sidecar_args.as_ref().map(|v| v.len()),
                 );
             }
+            let bind_receiver = member_arguments.is_some() || (sidecar_args.is_none() && type_args.is_empty());
             if let Some(type_args) = sidecar_args {
                 self.ctx.emit(Instruction::SetCallWitness { type_args });
-            } else if type_args.is_empty()
-                && let Some(type_ref) = self.bound_receiver_declaration(receiver)
+            }
+            if bind_receiver && let Some(type_ref) = self.bound_receiver_declaration(receiver)
             {
                 if let Some(member) = &dynamic
                     && matches!(member.application, crate::types::TypeRef::Instantiated { .. })

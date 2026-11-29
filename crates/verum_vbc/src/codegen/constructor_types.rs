@@ -1059,14 +1059,14 @@ impl VbcCodegen {
                     if let Some((function, owner)) = self.declared_static_receiver_method(&receiver, method.as_str(), args.len()).ok()? {
                         return output(function, Some(&owner), type_args, args);
                     }
-                    let selected = self.declared_receiver_method(
-                        &receiver, method.name.as_str(), args.len() + 1,
+                    let selected = self.declared_receiver_call(
+                        &receiver, method.name.as_str(), args, type_args, depth + 1,
                     ).ok()??;
                     return match selected {
                         super::expressions::index_projection::DeclaredReceiverMethod::Function(function, owner) =>
                             output(function, Some(&owner), type_args, args),
                         super::expressions::index_projection::DeclaredReceiverMethod::Protocol(member) =>
-                            (type_args.is_empty() && member.is_async == awaited).then_some(member.output),
+                            (member.is_async == awaited).then_some(member.output),
                     };
                 }
                 // Dotted free functions and static methods use the same source

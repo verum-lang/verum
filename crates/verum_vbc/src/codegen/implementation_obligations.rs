@@ -323,7 +323,7 @@ impl VbcCodegen {
         &mut self,
         subject: &ImplReceiverWitness,
         bounds: &[TypeBound],
-        declaration: &ImplDecl,
+        generics: &[verum_ast::ty::GenericParam],
         scope: &std::collections::HashMap<String, u16>,
         premises: &mut Premises,
     ) -> CodegenResult<()> {
@@ -334,7 +334,7 @@ impl VbcCodegen {
                     path,
                     &[],
                     scope,
-                    &declaration.generics,
+                    generics,
                 )?),
                 TypeBoundKind::Callable(ty)
                     if matches!(ty.kind, TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) =>
@@ -355,7 +355,7 @@ impl VbcCodegen {
                         path,
                         args,
                         scope,
-                        &declaration.generics,
+                        generics,
                     )?);
                 }
                 TypeBoundKind::Equality(ty) => {
@@ -378,9 +378,23 @@ impl VbcCodegen {
         declaration: &ImplDecl,
         scope: &std::collections::HashMap<String, u16>,
     ) -> CodegenResult<Premises> {
+        let clauses = declaration.generic_where_clause.iter().chain(declaration.meta_where_clause.iter());
+        let mut premises = self.generic_premises(&declaration.generics, clauses, scope)?;
+        if declaration.specialize_attr.is_some() {
+            premises.unknown =
+                Some("implementation specialization requires its selection evidence".into());
+        }
+        Ok(premises)
+    }
+
+    fn generic_premises<'a>(
+        &mut self, generics: &[verum_ast::ty::GenericParam],
+        clauses: impl Iterator<Item = &'a verum_ast::ty::WhereClause>,
+        scope: &std::collections::HashMap<String, u16>,
+    ) -> CodegenResult<Premises> {
         let mut premises = Premises::default();
         let ids: List<_> = scope.values().copied().map(TypeParamId).collect();
-        for parameter in &declaration.generics {
+        for parameter in generics {
             match &parameter.kind {
                 GenericParamKind::Type { name, bounds, .. } => {
                     let subject = self.resolve_source_type_witness(
@@ -391,7 +405,7 @@ impl VbcCodegen {
                         scope,
                         &ids,
                     )?;
-                    self.obligation_bounds(&subject, bounds, declaration, scope, &mut premises)?;
+                    self.obligation_bounds(&subject, bounds, generics, scope, &mut premises)?;
                 }
                 GenericParamKind::Lifetime { .. } => {}
                 _ => {
@@ -401,16 +415,12 @@ impl VbcCodegen {
                 }
             }
         }
-        for clause in declaration
-            .generic_where_clause
-            .iter()
-            .chain(declaration.meta_where_clause.iter())
-        {
+        for clause in clauses {
             for predicate in &clause.predicates {
                 match &predicate.kind {
                     WherePredicateKind::Type { ty, bounds } => {
                         let subject = self.resolve_source_type_witness(ty, scope, &ids)?;
-                        self.obligation_bounds(&subject, bounds, declaration, scope, &mut premises)?;
+                        self.obligation_bounds(&subject, bounds, generics, scope, &mut premises)?;
                     }
                     _ => {
                         premises.unknown =
@@ -419,11 +429,60 @@ impl VbcCodegen {
                 }
             }
         }
-        if declaration.specialize_attr.is_some() {
-            premises.unknown =
-                Some("implementation specialization requires its selection evidence".into());
-        }
         Ok(premises)
+    }
+
+    /// Prove the method's own requirements after instantiating both its
+    /// protocol and method binders. The caller's bounds remain the premises.
+    pub(super) fn prove_method_type_arguments(
+        &mut self, member: &super::protocol_results::ProtocolMethod, receiver: &TypeRef, span: Span,
+    ) -> CodegenResult<()> {
+        if member.method_arguments.is_empty() { return Ok(()); }
+        let missing = || invalid("missing source declaration for generic protocol method", span);
+        let protocol = self.type_by_id(member.owner).ok_or_else(missing)?;
+        let source = protocol.source_declaration.as_ref().ok_or_else(missing)?;
+        let verum_ast::decl::TypeDeclBody::Protocol(body) = &source.body else { return Err(missing()); };
+        let function = body.items.iter().filter_map(|item| match &item.kind {
+            verum_ast::decl::ProtocolItemKind::Function { decl, .. } => Some(decl),
+            _ => None,
+        }).nth(member.slot as usize).ok_or_else(missing)?;
+        if function.generics.len() != member.method_arguments.len() { return Err(missing()); }
+        if function.generic_where_clause.is_none() && function.meta_where_clause.is_none()
+            && function.generics.iter().all(|p| matches!(&p.kind, GenericParamKind::Type { bounds, .. } if bounds.is_empty()))
+        { return Ok(()); }
+        let mut substitution = SourceTypeSubstitution::default();
+        let witness = |ty: &TypeRef| ImplReceiverWitness { ty: ty.clone(), semantic: true };
+        let owner = protocol.origin_module.and_then(|id| self.ctx.strings.get(id.0 as usize)).cloned()
+            .unwrap_or_else(|| self.config.module_name.clone());
+        let application = match &member.application {
+            TypeRef::Concrete(_) => &[][..],
+            TypeRef::Instantiated { args, .. } => args.as_slice(),
+            _ => return Err(missing()),
+        };
+        if application.len() != protocol.type_params.len() { return Err(missing()); }
+        for (param, actual) in protocol.type_params.iter().zip(application) {
+            let name = self.ctx.strings.get(param.name.0 as usize).ok_or_else(missing)?;
+            substitution.insert(name.clone(), witness(actual));
+        }
+        for (param, actual) in function.generics.iter().zip(&member.method_arguments) {
+            let GenericParamKind::Type { name, .. } = &param.kind else { return Err(missing()); };
+            substitution.insert(name.name.to_string(), witness(actual));
+        }
+        let generics = function.generics.clone();
+        let generic_where = function.generic_where_clause.clone();
+        let meta_where = function.meta_where_clause.clone();
+        let assumptions = self.current_implementation_premises();
+        let receiver = witness(crate::receiver_methods::pointee(receiver));
+        let required = self.with_protocol_source_scope(Some(owner), substitution, Some(receiver), |cg| {
+            cg.generic_premises(&generics, generic_where.iter().chain(meta_where.iter()), &Default::default())
+        })?;
+        if required.impossible || required.unknown.is_some()
+            || !required.callables.iter().all(|bound| callable_is_proven(bound, &assumptions.callables))
+            || !self.prove_implementation_goals(required.goals, &assumptions, span, &mut ImplementationPreparation::default())?
+        {
+            return Err(invalid("method arguments do not establish the declared protocol requirements", span));
+        }
+        Ok(())
     }
 
     /// A head mismatch is independent of receiver and argument substitution.

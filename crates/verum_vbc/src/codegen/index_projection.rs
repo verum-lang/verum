@@ -71,24 +71,33 @@ impl VbcCodegen {
     /// Select the method using the declared receiver, retaining every argument
     /// through alias expansion and Deref. Rendered names identify declarations;
     /// they never carry the receiver's generic evidence.
-    pub(in crate::codegen) fn declared_receiver_method(
-        &self,
-        receiver: &crate::types::TypeRef,
-        method: &str,
-        arity: usize,
+    pub(in crate::codegen) fn declared_receiver_call(
+        &self, receiver: &crate::types::TypeRef, method: &str, operands: &[Expr],
+        explicit: &[verum_ast::ty::GenericArg], depth: usize,
     ) -> CodegenResult<verum_common::Maybe<DeclaredReceiverMethod<'_>>> {
+        use crate::codegen::protocol_results::MethodCall;
+        let call = MethodCall { operands, explicit, depth };
+        let arity = operands.len() + 1;
         let mut owner = self.body_declaration_type(receiver).ok_or_else(|| CodegenError::new(
             CodegenErrorKind::InvalidSourceSignature("receiver has no consistent declaration under the callable's equalities".into()),
         ))?;
         let mut seen = verum_common::List::new();
         for _ in 0..64 {
-            if let Some(member) = self.declared_bound_method(&owner, method, arity.saturating_sub(1)) {
+            if let Some(member) = self.declared_bound_method(&owner, method, operands.len(), call) {
                 return member.map(|member| Some(DeclaredReceiverMethod::Protocol(member)));
             }
             let pointee = crate::receiver_methods::pointee(&owner);
             if pointee != &owner {
                 owner = pointee.clone();
                 continue;
+            }
+            if !explicit.is_empty() && (matches!(owner, crate::types::TypeRef::Dynamic(_))
+                || owner.base_type_id().and_then(|id| self.type_by_id(id))
+                    .is_some_and(|declaration| declaration.kind == crate::types::TypeKind::Protocol))
+            {
+                return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(format!(
+                    "the erased protocol method `{method}` has no declared method argument binding"
+                ))));
             }
             if let crate::types::TypeRef::Dynamic(object) = &owner {
                 return self.declared_dynamic_method(object, method, arity.saturating_sub(1))

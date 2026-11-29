@@ -1638,14 +1638,15 @@ impl VbcModule {
         else {
             return Ok(None);
         };
-        if let Some(TypeRef::Instantiated { base, args }) = applied
-            && method_arguments.is_empty()
-            && parameterized
-            && base.0 == protocol.0
-            && self
-                .get_type(*base)
-                .is_some_and(|ty| ty.type_params.len() == args.len())
-        {
+        let application_arguments = match applied {
+            Some(TypeRef::Instantiated { base, args })
+                if parameterized && base.0 == protocol.0
+                    && self.get_type(*base).is_some_and(|ty| ty.type_params.len() == args.len()) =>
+                Some(args.as_slice()),
+            None if !parameterized && !method_arguments.is_empty() => Some(&[][..]),
+            _ => None,
+        };
+        if let Some(args) = application_arguments {
             return self.select_implementation_member(head, protocol, member, |row, target| {
                 let application = row.application.as_ref()?;
                 if row.source_implementation.is_none()
@@ -1654,6 +1655,7 @@ impl VbcModule {
                     || application.arguments.len() != args.len()
                     || target.source_definition?.implementation_scope != Some(application.scope)
                     || target.params.len() != usize::from(argc) + 1
+                    || target.explicit_type_param_ids.len() != method_arguments.len()
                     || target.params.first().and_then(|p| self.get_string(p.name)) != Some("self")
                     || target
                         .source_signature
@@ -1672,6 +1674,9 @@ impl VbcModule {
                         .all(|(pattern, actual)| {
                             crate::mono::unify_declared_types(pattern, actual, &mut binding)
                         })
+                    || !target.explicit_type_param_ids.iter().zip(method_arguments).all(|(slot, ty)| {
+                        slot.is_some_and(|id| crate::mono::unify_declared_types(&TypeRef::Generic(id), ty, &mut binding))
+                    })
                 {
                     return None;
                 }

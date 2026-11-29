@@ -168,7 +168,7 @@ impl VbcCodegen {
                 continue;
             }
             if let Some(owner) = types.callable.as_ref() {
-                let selected = self.declared_receiver_method(owner, method.name.as_str(), args.len() + 1);
+                let selected = self.declared_receiver_call(owner, method.name.as_str(), args, type_args, 0);
                 // A parametric receiver has no ambient method family. Its
                 // bounds are the complete evidence, including an absent or
                 // ambiguous result. Do not recover a foreign same-leaf result.
@@ -180,7 +180,7 @@ impl VbcCodegen {
                     Ok(Some(index_projection::DeclaredReceiverMethod::Function(function, owner))) =>
                         self.source_call_result(function, Some(&owner), type_args, args, None, 0),
                     Ok(Some(index_projection::DeclaredReceiverMethod::Protocol(member))) =>
-                        (type_args.is_empty() && !member.is_async).then_some(member.output),
+                        (!member.is_async).then_some(member.output),
                     _ => None,
                 }.and_then(|ty| self.body_declaration_type(&ty));
                 if authoritative || result.is_some() {

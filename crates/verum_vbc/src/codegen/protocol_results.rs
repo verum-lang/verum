@@ -32,16 +32,17 @@ impl BoundProtocol {
 
 #[derive(Clone, Copy)]
 enum Receiver<'a> {
-    Value(Option<&'a TypeRef>),
-    Static(&'a TypeRef, Option<StaticMethodCall<'a>>),
+    Value,
+    Instance(&'a TypeRef, MethodCall<'a>),
+    Static(&'a TypeRef, Option<MethodCall<'a>>),
     Operator { value: &'a TypeRef, owner: crate::types::TypeId },
 }
 
 #[derive(Clone, Copy)]
-struct StaticMethodCall<'a> {
-    operands: &'a [Expr],
-    explicit: &'a [verum_ast::ty::GenericArg],
-    depth: usize,
+pub(super) struct MethodCall<'a> {
+    pub(super) operands: &'a [Expr],
+    pub(super) explicit: &'a [verum_ast::ty::GenericArg],
+    pub(super) depth: usize,
 }
 
 pub(super) struct ProtocolMethod {
@@ -96,7 +97,7 @@ impl VbcCodegen {
     pub(super) fn nominal_protocol_method(
         &self, application: TypeRef, method: &str, arity: usize,
     ) -> CodegenResult<Maybe<ProtocolMethod>> {
-        self.protocol_method(List::from_single(application.into()), method, arity, Receiver::Value(None))
+        self.protocol_method(List::from_single(application.into()), method, arity, Receiver::Value)
             .transpose()
     }
 
@@ -106,7 +107,7 @@ impl VbcCodegen {
         &self, object: &crate::types::DynamicProtocolType, method: &str, arity: usize,
     ) -> CodegenResult<Maybe<ProtocolMethod>> {
         let protocols = self.open_dynamic_protocols(object, None)?;
-        self.protocol_method(protocols, method, arity, Receiver::Value(None)).transpose()
+        self.protocol_method(protocols, method, arity, Receiver::Value).transpose()
     }
 
     /// Open the existential telescope for dispatch or for introduction of a
@@ -411,11 +412,11 @@ impl VbcCodegen {
     }
 
     pub(super) fn declared_bound_method(
-        &self, receiver: &TypeRef, method: &str, arity: usize,
+        &self, receiver: &TypeRef, method: &str, arity: usize, call: MethodCall,
     ) -> Maybe<CodegenResult<ProtocolMethod>> {
         let subject = self.protocol_bound_subject(receiver)?;
         let protocols = self.current_protocol_bounds.get(&subject)?.clone();
-        self.protocol_method(protocols, method, arity, Receiver::Value(Some(&subject)))
+        self.protocol_method(protocols, method, arity, Receiver::Instance(&subject, call))
     }
 
     /// An async protocol method declares the value produced by await. Resolve
@@ -430,16 +431,13 @@ impl VbcCodegen {
         else {
             return None;
         };
-        if !type_args.is_empty() {
-            return None;
-        }
         let selected = if let Some(declaration) = self.source_expression_declaration(receiver, None, 0) {
-            match self.declared_receiver_method(&declaration, method.as_str(), args.len() + 1) {
+            match self.declared_receiver_call(&declaration, method.as_str(), args, type_args, 0) {
                 Ok(Some(super::expressions::index_projection::DeclaredReceiverMethod::Protocol(member))) => Ok(member),
                 Ok(_) => return None,
                 Err(error) => Err(error),
             }
-        } else if let Some(name) = self.extract_expr_type_name(receiver)
+        } else if type_args.is_empty() && let Some(name) = self.extract_expr_type_name(receiver)
             && Self::dyn_receiver_bounds(&name).is_some()
         {
             self.dynamic_method(&name, method.as_str(), args.len())?
@@ -486,7 +484,7 @@ impl VbcCodegen {
             .split('+')
             .map(|name| self.nominal_type_id(name).map(|id| BoundProtocol::from(TypeRef::Concrete(id))))
             .collect::<Option<List<_>>>()?;
-        self.protocol_method(protocols, method, arity, Receiver::Value(None))
+        self.protocol_method(protocols, method, arity, Receiver::Value)
     }
 
     /// Synchronous static members return a type instantiated with the actual
@@ -498,7 +496,7 @@ impl VbcCodegen {
         if depth >= 64 { return None; }
         let subject = self.protocol_bound_subject(receiver)?;
         let bounds = self.current_protocol_bounds.get(&subject)?.clone();
-        let call = StaticMethodCall { operands, explicit, depth };
+        let call = MethodCall { operands, explicit, depth };
         self.protocol_method(bounds, member, operands.len(), Receiver::Static(&subject, Some(call)))
     }
 
@@ -589,20 +587,20 @@ impl VbcCodegen {
     /// Bind the method's own parameters in its protocol telescope before
     /// substituting caller types. An implementation can choose different names
     /// and witness slots for the same positional parameters.
-    fn bind_static_method_arguments(
+    fn bind_protocol_method_arguments(
         &self,
         protocol: &crate::types::TypeDescriptor,
         member: &crate::types::VariantDescriptor,
         name: &str,
         formals: &[TypeRef],
-        call: StaticMethodCall<'_>,
+        call: MethodCall<'_>,
         bindings: &mut crate::mono::TypeSubstitution,
     ) -> CodegenResult<Vec<(crate::types::TypeParamId, TypeRef)>> {
         use verum_ast::decl::{ProtocolItemKind, TypeDeclBody};
         use crate::types::TypeParamId;
 
         let invalid = |reason: &str| CodegenError::new(CodegenErrorKind::TypeInference(
-            format!("static protocol method `{name}`: {reason}")));
+            format!("protocol method `{name}`: {reason}")));
         let source = protocol.source_declaration.as_ref().ok_or_else(|| invalid("missing protocol source declaration"))?;
         let TypeDeclBody::Protocol(body) = &source.body else { return Err(invalid("invalid protocol declaration")); };
         let declaration = body.items.iter().filter_map(|item| match &item.kind {
@@ -653,7 +651,8 @@ impl VbcCodegen {
         receiver: Receiver,
     ) -> Maybe<CodegenResult<ProtocolMethod>> {
         let subject = match receiver {
-            Receiver::Value(value) => value,
+            Receiver::Value => None,
+            Receiver::Instance(ty, _) => Some(ty),
             Receiver::Static(ty, _) | Receiver::Operator { value: ty, .. } => Some(ty),
         };
         let protocols = self.protocol_hierarchy(protocols, subject)?;
@@ -705,7 +704,8 @@ impl VbcCodegen {
                     .collect();
                 let mut substitution = crate::mono::TypeSubstitution::new(&declaration.type_params, arguments);
                 let actual = match receiver {
-                    Receiver::Value(value) => value,
+                    Receiver::Value => None,
+                    Receiver::Instance(ty, _) => Some(ty),
                     Receiver::Static(ty, _) | Receiver::Operator { value: ty, .. } => Some(ty),
                 };
                 let self_id = declaration.source_declaration.as_ref()
@@ -718,17 +718,17 @@ impl VbcCodegen {
                     None
                 };
                 let method_arguments = if dispatch.has_generics {
-                    let Receiver::Static(_, Some(call)) = receiver else { return None; };
-                    match self.bind_static_method_arguments(declaration, member, method, params, call, &mut substitution) {
+                    let (Receiver::Static(_, Some(call)) | Receiver::Instance(_, call)) = receiver else { return None; };
+                    match self.bind_protocol_method_arguments(declaration, member, method, params, call, &mut substitution) {
                         Ok(arguments) => {
                             ids.extend(arguments.iter().map(|(id, _)| *id));
                             arguments.into_iter().map(|(_, ty)| ty).collect()
                         }
                         Err(error) => return Some(Err(error)),
                     }
-                } else if matches!(receiver, Receiver::Static(_, Some(call)) if !call.explicit.is_empty()) {
+                } else if matches!(receiver, Receiver::Static(_, Some(call)) | Receiver::Instance(_, call) if !call.explicit.is_empty()) {
                     return Some(Err(CodegenError::new(CodegenErrorKind::TypeInference(format!(
-                        "non-generic static protocol method `{method}` takes no type arguments"
+                        "non-generic protocol method `{method}` takes no type arguments"
                     )))));
                 } else { Vec::new() };
                 if !super::formal_parameters::resolved(return_type, &ids, 0) {

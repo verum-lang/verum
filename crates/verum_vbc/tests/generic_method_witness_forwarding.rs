@@ -24,6 +24,49 @@ implement<T> Sink<T> {
 "#;
 
 #[test]
+fn protocol_instance_methods_bind_the_receivers_and_methods_own_arguments() {
+    let source = r#"
+        type Label is protocol { fn number(&self) -> Int; };
+        type Mark is { value: Int };
+        implement Label for Mark { fn number(&self) -> Int { self.value } }
+        type Blank is {};
+        type Reader<P> is protocol {
+            async fn read<T: Label>(&self, left: &T, right: &T, prior: &P) -> Int;
+        };
+        type Store<K> is { marker: K };
+        implement<K> Reader<K> for Store<K> {
+            async fn read<U: Label>(&self, left: &U, right: &U, prior: &K) -> Int {
+                if U.id == Mark.id && K.id == Bool.id { left.number() + right.number() } else { -1 }
+            }
+        }
+        async fn forward<H: Reader<Bool>>(reader: &H) -> Int {
+            let mark = Mark { value: 9 };
+            reader.read(&mark, &mark, &true).await + reader.read<Mark>(&mark, &mark, &true).await
+        }
+        async fn probe() -> Int { let store = Store { marker: true }; forward(&store).await }
+    "#;
+    for bootstrap in [false, true] {
+        let ast = Parser::new(source).parse_module().unwrap();
+        let module = lower(&ast, bootstrap).unwrap();
+        let wire = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+        for module in [module, wire] {
+            let entry = module.find_function_by_name("forwarding.probe").unwrap();
+            let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(36));
+        }
+        for (invalid, diagnostic) in [
+            (source.replace("read(&mark, &mark", "read(&mark, &true"), "operand does not establish its declared type"),
+            (source.replace("Mark { value: 9 }", "Blank {}").replace("read<Mark>", "read<Blank>"),
+             "method arguments do not establish the declared protocol requirements"),
+        ] {
+            let ast = Parser::new(&invalid).parse_module().unwrap();
+            let error = lower(&ast, bootstrap).unwrap_err().to_string();
+            assert!(error.contains(diagnostic), "{error}");
+        }
+    }
+}
+
+#[test]
 fn specialized_instance_edges_require_an_adjacent_witness_and_one_exact_source_declaration() {
     use verum_vbc::{
         Instruction, Reg, RegRange,
