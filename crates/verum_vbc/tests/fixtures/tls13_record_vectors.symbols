@@ -1,5 +1,5 @@
 mod.vr
-base/protocols.vr Clone Clone#clone Drop Drop#drop Index Index#index IndexMut IndexMut#index_mut PartialEq PartialEq#eq
+base/protocols.vr Clone Clone#clone Drop Drop#drop Index Index#index IndexMut IndexMut#index_mut PartialEq PartialEq#eq Integer Numeric Copy Sized
 base/maybe.vr Maybe Maybe<T>.is_none
 base/result.vr Result Result<T,E>.map_err
 base/iterator.vr Iterator Iterator#next IntoIterator IntoIterator#into_iter Range range IntoIterator@Range<Int>.into_iter Iterator@Range<Int>.next
@@ -10,7 +10,8 @@ base/mod.vr Maybe Result Text From Byte
 collections/mod.vr List mount:List
 intrinsics/memory.vr null_ptr_mut list_storage_read list_storage_write list_storage_move list_storage_resize list_storage_stride list_storage_as_mut_slice list_storage_as_slice slice_len
 base/primitives.vr UInt64.to_be_bytes UInt32.wrapping_add UInt64.wrapping_sub UInt64.wrapping_add Clone@Byte.clone Bool.not Int.checked_mul mount:checked_mul mount:to_be_bytes_8 mount:wrapping_sub mount:wrapping_add UInt32.to_be_bytes mount:to_be_bytes_4
-intrinsics/arithmetic.vr wrapping_add wrapping_sub checked_mul
+intrinsics/bitwise.vr shl ashr lshr
+intrinsics/arithmetic.vr wrapping_add wrapping_sub checked_mul normalize_wrapping_word mount:Integer mount:Maybe mount:shl mount:ashr mount:lshr
 security/cipher/aes.vr BLOCK_SIZE AES128_KEY_SIZE AES128_NR AES128_NK AES128_RK_WORDS AES256_KEY_SIZE AES256_NR AES256_NK AES256_RK_WORDS AesKey128 AesKey256 RoundKeys128 RoundKeys256 SBOX RCON sub_byte sub_word rot_word bytes_to_word xtime RoundKeys128.expand RoundKeys256.expand sub_shift_mix_round sub_shift_final add_round_key aes128_encrypt_block aes256_encrypt_block
 security/cipher/chacha20.vr KEY_SIZE NONCE_SIZE BLOCK_SIZE ChaChaKey ChaChaNonce SIGMA rotl32 quarter_round chacha20_block chacha20_xor
 mac/poly1305.vr KEY_SIZE TAG_SIZE Poly1305Key Poly1305Tag Poly1305 Poly1305.new Poly1305.update Poly1305.finalize process_block poly1305_mac

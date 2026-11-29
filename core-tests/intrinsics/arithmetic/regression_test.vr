@@ -12,7 +12,7 @@ mount core.prelude.*;
 mount core.intrinsics.arithmetic.{
     checked_neg, checked_abs,
     saturating_add, saturating_sub,
-    wrapping_div, wrapping_rem, wrapping_abs,
+    wrapping_add, wrapping_sub, wrapping_mul, wrapping_div, wrapping_rem, wrapping_abs,
     overflowing_add, overflowing_sub, overflowing_mul, overflowing_neg, overflowing_shr,
     widening_mul, widening_mul_signed, carrying_add, borrowing_sub,
     checked_shl, checked_shr, checked_next_power_of_two,
@@ -149,6 +149,8 @@ fn regression_widening_mul_u64() {
 @test
 fn regression_limb_arithmetic_uses_the_full_declared_width() {
     let byte = 255_u8;
+    assert(wrapping_add(byte, 1_u8) == 0_u8 && wrapping_sub(0_u8, 1_u8) == byte);
+    assert(wrapping_mul(byte, byte) == 1_u8 && wrapping_mul(-100_i8, 2_i8) == 56_i8);
     let (low, high) = widening_mul(byte, byte);
     assert(low == 1_u8 && high == 254_u8);
     let (sum, carry) = carrying_add(byte, 0_u8, true);

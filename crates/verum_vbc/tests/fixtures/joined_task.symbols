@@ -7,7 +7,7 @@ async/future.vr Future Future#poll
 async/waker.vr RawWakerVTable RawWakerVTable.new RawWaker RawWaker.new Waker Context Context.from_waker Context.waker noop_clone noop_wake noop_wake_by_ref noop_drop noop_vtable noop_waker Waker.wake Waker.wake_by_ref Clone@Waker.clone Drop@Waker.drop Waker.from_raw Waker.will_wake
 mod.vr
 base/mod.vr Maybe Result
-base/protocols.vr Drop Clone Deref DerefMut Send Sync PartialEq Eq Hash Hash#hash Hash#hash_value Hasher#write Hasher#write_byte Hasher#write_int DefaultHasher DefaultHasher.new Hasher@DefaultHasher.write Hasher@DefaultHasher.write_byte Hasher@DefaultHasher.write_int Hasher@DefaultHasher.finish Hasher Hasher#finish Index Index#index IndexMut IndexMut#index_mut
+base/protocols.vr Drop Clone Deref DerefMut Send Sync PartialEq Eq Hash Hash#hash Hash#hash_value Hasher#write Hasher#write_byte Hasher#write_int DefaultHasher DefaultHasher.new Hasher@DefaultHasher.write Hasher@DefaultHasher.write_byte Hasher@DefaultHasher.write_int Hasher@DefaultHasher.finish Hasher Hasher#finish Index Index#index IndexMut IndexMut#index_mut Integer Numeric Copy Sized
 sync/mutex.vr LockResult PoisonError<T>.get_mut Mutex MutexGuard PoisonError Mutex<T>.new Mutex<T>.into_inner Mutex<T>.poison Mutex<T>.lock PoisonError<T>.into_inner Drop@MutexGuard<T>.drop lock_contended Deref@MutexGuard<T>.deref DerefMut@MutexGuard<T>.deref_mut MutexGuard<T>.data MutexGuard<T>.data_mut PoisonError<T>.new
 sync/atomic.vr AtomicInt AtomicInt.new AtomicInt.fetch_add MemoryOrdering ordering_to_u8 FutexLock AtomicBool AtomicBool.new FutexLock.lock AtomicBool.load FutexLock.new FutexLock.unlock AtomicU32 FUTEX_UNLOCKED FutexLock.try_lock AtomicInt.compare_exchange FUTEX_LOCKED FutexLock.lock_slow AtomicInt.load AtomicInt.swap FUTEX_LOCKED_CONTENDED AtomicBool.store AtomicInt.store AtomicInt.fetch_sub AtomicU32.fetch_add AtomicU32.wake_waiters AtomicBool.swap
 sync/mod.vr Condvar Mutex MutexGuard AtomicInt MemoryOrdering Send Sync AtomicBool Send@Int
@@ -31,10 +31,10 @@ time/duration.vr Duration Duration.zero Duration.from_millis Duration.as_millis 
 sys/io_engine.vr CompletionResult CompletionResult.zeroed DEFAULT_SQ_ENTRIES
 runtime/thread.vr ThreadJoinHandle
 base/ops.vr ControlFlow
-intrinsics/arithmetic.vr checked_add wrapping_mul eq
+intrinsics/arithmetic.vr checked_add wrapping_mul eq normalize_wrapping_word mount:Integer mount:Maybe mount:shl mount:ashr mount:lshr
 intrinsics/runtime/mem_raw.vr memset_addr memcpy_addr __load_byte __store_byte
 mem/header.vr HEADER_SIZE AllocationHeader
 base/primitives.vr Hash@Int.hash Hash@Int.hash_value PartialEq@Int.eq Int.rotate_left Int.wrapping_mul Int.checked_add Int.MAX Int.min
-intrinsics/bitwise.vr rotl
+intrinsics/bitwise.vr rotl shl ashr lshr
 runtime/pool.vr ThreadPool ThreadPool.global_dispatch __pool_global_dispatch_raw
 intrinsics/runtime/time.vr monotonic_nanos sleep_ns

@@ -248,13 +248,22 @@ public fn overflowing_shr<T>(x: T, n: UInt32) -> (T, Bool) {
 // These operations wrap on overflow (modular arithmetic).
 
 /// Wrapping addition
-public fn wrapping_add<T: Integer>(a: T, b: T) -> T { @intrinsic("wrapping_add", a, b) }
+public fn wrapping_add<T: Integer>(a: T, b: T) -> T {
+    let word: T = @intrinsic("wrapping_add", a, b);
+    normalize_wrapping_word(word)
+}
 
 /// Wrapping subtraction
-public fn wrapping_sub<T: Integer>(a: T, b: T) -> T { @intrinsic("wrapping_sub", a, b) }
+public fn wrapping_sub<T: Integer>(a: T, b: T) -> T {
+    let word: T = @intrinsic("wrapping_sub", a, b);
+    normalize_wrapping_word(word)
+}
 
 /// Wrapping multiplication
-public fn wrapping_mul<T: Integer>(a: T, b: T) -> T { @intrinsic("wrapping_mul", a, b) }
+public fn wrapping_mul<T: Integer>(a: T, b: T) -> T {
+    let word: T = @intrinsic("wrapping_mul", a, b);
+    normalize_wrapping_word(word)
+}
 
 /// Wrapping division.
 ///
@@ -283,11 +292,16 @@ public fn wrapping_abs<T>(x: T) -> T { @intrinsic("wrapping_abs", x) }
 public fn wrapping_shl<T>(x: T, n: UInt32) -> T {
     let width = T.size * 8;
     let shifted = shl(x, n & ((width - 1) as UInt32));
-    if width >= 64 { return shifted; }
-    // Narrow values occupy a machine word. Recover the declared signed or
-    // unsigned value from its low bits after the left shift.
+    normalize_wrapping_word(shifted)
+}
+
+// Narrow values occupy a machine word. Recover the declared signed or
+// unsigned value from the low bits of a wrapping operation.
+fn normalize_wrapping_word<T>(word: T) -> T {
+    let width = T.size * 8;
+    if width >= 64 { return word; }
     let excess = (64 - width) as UInt32;
-    let aligned = shl(shifted, excess);
+    let aligned = shl(word, excess);
     if T.is_signed { ashr(aligned, excess) } else { lshr(aligned, excess) }
 }
 
