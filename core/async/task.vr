@@ -458,8 +458,8 @@ implement<T> JoinSet<T> {
     }
 
     // Cancel all tasks.
-    public fn cancel_all(&mut self) {
-        for handle in self.handles.iter_mut() {
+    public fn cancel_all(&self) {
+        for handle in self.handles.iter() {
             handle.cancel();
         }
     }

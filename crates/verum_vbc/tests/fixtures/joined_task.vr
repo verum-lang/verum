@@ -118,7 +118,9 @@ fn probe_join_set() -> Int {
     runtime.run_until_idle();
     if !(jobs.poll(&mut cx) is Poll.Ready(Result.Ok(73))) || jobs.len() != 1 { return -2; }
     if !jobs.poll(&mut cx).is_pending() { return -3; }
-    jobs.cancel_all();
+    let pending = &jobs;
+    pending.cancel_all();
+    if pending.len() != 1 { return -6; }
     runtime.run_until_idle();
     if !(jobs.poll(&mut cx) is Poll.Ready(Result.Err(JoinError.Cancelled))) { return -4; }
     if !jobs.is_empty() || !jobs.poll(&mut cx).is_pending() { return -5; }
