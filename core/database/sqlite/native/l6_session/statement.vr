@@ -94,7 +94,6 @@ implement Eq for StmtError {}
 public type PreparedStatement is {
     program: VdbeProgram,
     state: VdbeState,
-    sql: Text,
     done: Bool,
     finalized: Bool,
     successful: Bool,
@@ -111,7 +110,7 @@ public fn prepare(sql: &Text) -> Result<PreparedStatement, StmtError> {
         Result.Ok(p)  => p,
         Result.Err(e) => { return Result.Err(StmtCompile(e)); }
     };
-    Result.Ok(prepared_program(sql, program))
+    Result.Ok(prepared_program(program))
 }
 
 /// Schema-aware prepare. Resolves column references against the
@@ -122,20 +121,20 @@ public fn prepare_with_schema(sql: &Text, schema: &SchemaCache) -> Result<Prepar
         Result.Ok(p)  => p,
         Result.Err(e) => { return Result.Err(StmtCompile(e)); }
     };
-    Result.Ok(prepared_program(sql, program))
+    Result.Ok(prepared_program(program))
 }
 
-public(in core.database.sqlite.native) fn prepared_program(sql: &Text, program: VdbeProgram) -> PreparedStatement {
+public(in core.database.sqlite.native) fn prepared_program(program: VdbeProgram) -> PreparedStatement {
     let state = vdbe_state_new(&program);
     PreparedStatement {
-        program, state, sql: sql.clone(),
+        program, state,
         done: false, finalized: false, successful: false, published: false, row_scope: Maybe.None,
         last_row_start: 0, last_row_cols: 0,
     }
 }
 
 implement PreparedStatement {
-    public fn sql_text(&self) -> &Text { &self.sql }
+    public fn sql_text(&self) -> &Text { self.program.sql_text() }
     public fn is_done(&self) -> Bool { self.done }
     public(in core.database.sqlite.native.l6_session) fn is_finalized(&self) -> Bool { self.finalized }
     public fn result_column_count(&self) -> Int { self.program.result_column_count() }

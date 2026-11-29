@@ -17,7 +17,7 @@ mount core.database.sqlite.native.l6_session.statement_lifecycle.{
 
 fn main() {
     let sql = "SELECT ?1 AS pos, :n AS named".clone();
-    let mut program = program_new(sql.clone(), 3);
+    let mut program = program_new(sql, 3);
     program.declare_result_column("pos".clone(), "INTEGER".clone());
     program.declare_result_column("named".clone(), "TEXT".clone());
     let key = program.add_constant(ConstantEntry.KText("n".clone()));
@@ -26,7 +26,8 @@ fn main() {
     let _ = program.emit(Opcode.ResultRow(1, 2));
     let _ = program.emit(Opcode.Halt(0, 0));
 
-    let mut stmt = prepared_program(&sql, program);
+    let mut stmt = prepared_program(program);
+    assert_eq(*stmt.sql_text(), "SELECT ?1 AS pos, :n AS named");
     assert_eq(column_count(&stmt), 2);
     assert_eq(column_name(&stmt, 0), "pos");
     assert_eq(column_declared_type(&stmt, 1), "TEXT");
@@ -51,6 +52,7 @@ fn main() {
     assert(column_value(&stmt, 0) is Register.RNull);
 
     assert(reset(&mut stmt, false).is_ok());
+    assert_eq(*stmt.sql_text(), "SELECT ?1 AS pos, :n AS named");
     assert(step_one(&mut stmt) is StepOutcome.SoRowReady);
     assert(column_value(&stmt, 0) is Register.RInt(_));
     assert(column_value(&stmt, 1) is Register.RText(_));
