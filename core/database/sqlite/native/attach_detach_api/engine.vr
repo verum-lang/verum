@@ -11,21 +11,17 @@
 )
 module core.database.sqlite.native.attach_detach_api.engine;
 
-mount base.{Bool, Text};
+mount base.{Bool, Maybe, Text};
 mount collections.List;
 mount core.database.sqlite.native.attach_detach_api.directive.{
     AttachDirective, DetachDirective, is_reserved_alias,
 };
+mount core.text.case_fold.equal_ascii_nocase;
 
 public const DEFAULT_MAX_ATTACHED: Int = 10;
 
-public type AttachedSchema is {
-    alias: Text,
-    filename: Text,
-}
-
 public type AttachEngine is {
-    schemas: List<AttachedSchema>,
+    schemas: List<AttachDirective>,
     max_attached: Int,
     attaches_performed: Int64,
     detaches_performed: Int64,
@@ -72,35 +68,44 @@ implement AttachEngine {
         true
     }
 
-    fn find(&self, alias: &Text) -> Int {
+    fn index_of(&self, alias: &Text) -> Maybe<Int> {
         let mut i: Int = 0;
         while i < self.schemas.len() {
-            if self.schemas.get(i).alias == *alias { return i; }
+            if equal_ascii_nocase(&self.schemas[i].alias, alias) { return Some(i); }
             i = i + 1;
         }
-        -1
+        None
     }
 
-    public fn attach(&mut self, d: &AttachDirective) -> AttachOutcome {
-        if is_reserved_alias(&d.alias) { return AoReservedAlias; }
-        if self.find(&d.alias) >= 0 { return AoDuplicateAlias; }
+    public fn get(&self, alias: &Text) -> Maybe<&AttachDirective> {
+        match self.index_of(alias) {
+            Some(i) => Some(&self.schemas[i]),
+            None => None,
+        }
+    }
+
+    public fn attach(&mut self, directive: AttachDirective) -> AttachOutcome {
+        if is_reserved_alias(&directive.alias) { return AoReservedAlias; }
+        if self.index_of(&directive.alias) is Some(_) { return AoDuplicateAlias; }
         if self.schemas.len() >= self.max_attached { return AoAtLimit; }
-        self.schemas.push(AttachedSchema {
-            alias: d.alias.clone(),
-            filename: d.filename.clone(),
-        });
+        self.schemas.push(directive);
         self.attaches_performed = self.attaches_performed + 1_i64;
         AoOk
     }
 
     public fn detach(&mut self, d: &DetachDirective) -> DetachOutcome {
         if is_reserved_alias(&d.alias) { return DoReservedAlias; }
-        let idx = self.find(&d.alias);
-        if idx < 0 { return DoUnknownAlias; }
-        let _ = self.schemas.remove(idx);
-        self.detaches_performed = self.detaches_performed + 1_i64;
-        DoOk
+        match self.index_of(&d.alias) {
+            Some(idx) => {
+                let _ = self.schemas.remove(idx);
+                self.detaches_performed = self.detaches_performed + 1_i64;
+                DoOk
+            },
+            None => DoUnknownAlias,
+        }
     }
 
     public fn len(&self) -> Int { self.schemas.len() }
+    public fn attach_count(&self) -> Int64 { self.attaches_performed }
+    public fn detach_count(&self) -> Int64 { self.detaches_performed }
 }

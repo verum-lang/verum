@@ -1,4 +1,4 @@
-// @test: typecheck-pass
+// @test: run-interpreter
 // @tier: 0
 // @level: L2
 // @tags: sqlite, attach_detach_api, capi
@@ -23,30 +23,39 @@ fn test_default_max_attached() {
 }
 
 fn test_is_reserved_main_and_temp() {
-    assert(is_reserved_alias(&"main".clone()));
-    assert(is_reserved_alias(&"MAIN".clone()));
-    assert(is_reserved_alias(&"temp".clone()));
-    assert(!is_reserved_alias(&"aux1".clone()));
+    assert(is_reserved_alias(&"main"));
+    assert(is_reserved_alias(&"MAIN"));
+    assert(is_reserved_alias(&"tEmP"));
+    assert(!is_reserved_alias(&"main1"));
 }
 
 fn test_new_attach_uri_mode() {
-    let d = new_attach_uri("file:/tmp/x.db?cache=shared".clone(), "aux1".clone());
-    assert(d.uri_mode);
+    let mut e = new_engine();
+    let d = new_attach_uri("file:x.db?mode=ro", "aUx");
+    assert(attach_is_ok(&e.attach(d)));
+    match e.get(&"Aux") {
+        Some(schema) => {
+            assert(schema.uri_mode);
+            assert_eq(schema.filename, "file:x.db?mode=ro");
+            assert_eq(schema.alias, "aUx");
+        },
+        None => assert(false),
+    }
 }
 
 fn test_attach_ok_path() {
     let mut e = new_engine();
-    let d = new_attach("/tmp/x.db".clone(), "aux1".clone());
-    let o = e.attach(&d);
+    let d = new_attach("/tmp/x.db", "aux1");
+    let o = e.attach(d);
     assert(attach_is_ok(&o));
     assert_eq(e.len(), 1);
-    assert_eq(e.attaches_performed, 1 as Int64);
+    assert_eq(e.attach_count(), 1 as Int64);
 }
 
 fn test_attach_rejects_reserved_alias() {
     let mut e = new_engine();
-    let d = new_attach("/tmp/x.db".clone(), "main".clone());
-    match e.attach(&d) {
+    let d = new_attach("/tmp/x.db", "MaiN");
+    match e.attach(d) {
         AoReservedAlias => {},
         _ => assert(false),
     }
@@ -54,36 +63,45 @@ fn test_attach_rejects_reserved_alias() {
 
 fn test_attach_rejects_duplicate_alias() {
     let mut e = new_engine();
-    let _ = e.attach(&new_attach("/tmp/x.db".clone(), "aux1".clone()));
-    match e.attach(&new_attach("/tmp/y.db".clone(), "aux1".clone())) {
+    let _ = e.attach(new_attach("/tmp/x.db", "aux1"));
+    match e.attach(new_attach("/tmp/y.db", "AUx1")) {
         AoDuplicateAlias => {},
         _ => assert(false),
     }
+    assert_eq(e.len(), 1);
+    assert_eq(e.attach_count(), 1 as Int64);
 }
 
 fn test_attach_hits_limit() {
     let mut e = new_engine();
-    let _ = e.set_max_attached(2);
-    let _ = e.attach(&new_attach("/a".clone(), "a1".clone()));
-    let _ = e.attach(&new_attach("/b".clone(), "a2".clone()));
-    match e.attach(&new_attach("/c".clone(), "a3".clone())) {
+    assert(e.set_max_attached(2));
+    assert(!e.set_max_attached(-1));
+    assert(attach_is_ok(&e.attach(new_attach("/a", "Ä"))));
+    assert(attach_is_ok(&e.attach(new_attach("/b", "ä"))));
+    match e.attach(new_attach("/c", "a3")) {
         AoAtLimit => {},
         _ => assert(false),
     }
+    assert_eq(e.attach_count(), 2 as Int64);
+    assert(detach_is_ok(&e.detach(&new_detach("Ä"))));
+    assert(e.get(&"Ä") is None);
+    assert(e.get(&"ä") is Some(_));
+    assert(attach_is_ok(&e.attach(new_attach("/c", "a3"))));
 }
 
 fn test_detach_ok_path() {
     let mut e = new_engine();
-    let _ = e.attach(&new_attach("/tmp/x.db".clone(), "aux1".clone()));
-    let d = new_detach("aux1".clone());
+    let _ = e.attach(new_attach("/tmp/x.db", "aux1"));
+    let d = new_detach("AUX1");
     let o = e.detach(&d);
     assert(detach_is_ok(&o));
     assert_eq(e.len(), 0);
+    assert_eq(e.detach_count(), 1 as Int64);
 }
 
 fn test_detach_rejects_main() {
     let mut e = new_engine();
-    match e.detach(&new_detach("main".clone())) {
+    match e.detach(&new_detach("MAIN")) {
         DoReservedAlias => {},
         _ => assert(false),
     }
@@ -91,10 +109,11 @@ fn test_detach_rejects_main() {
 
 fn test_detach_unknown_alias() {
     let mut e = new_engine();
-    match e.detach(&new_detach("ghost".clone())) {
+    match e.detach(&new_detach("ghost")) {
         DoUnknownAlias => {},
         _ => assert(false),
     }
+    assert_eq(e.detach_count(), 0 as Int64);
 }
 
 fn main() {
