@@ -1,36 +1,5 @@
-// =============================================================================
-// core/database/postgres/composite_introspect.vr — pg_type → CompositeRegistry
-// =============================================================================
-// Layer: 3 (Database — postgres adapter)
-// Spec: database spec §6.1.4 (typed wire / composite registry).
-// =============================================================================
-//
-// Discover the structure of a Postgres composite type at runtime via
-// `pg_type` + `pg_attribute`, build a `CompositeSchema`, and register
-// it on a caller-supplied `CompositeRegistry`. Closes the V1 follow-up
-// declared in `composite_registry.vr` lines 32-33.
-//
-// Surface:
-//   * populate_from_pg_type(registry, conn, type_name)
-//   * populate_from_pg_type_async(registry, conn, type_name)
-//
-// `type_name` may be unqualified ("smoke_pair" → resolved against
-// search_path, picking the first match) or schema-qualified
-// ("public.smoke_pair").
-//
-// Returns the registered schema (cloned). Subsequent calls to
-// `lookup_by_oid` / `lookup_by_name` will find it.
-//
-// V0 errors:
-//   * `PG_TYPE_NOT_FOUND`     — no row in pg_type for the name.
-//   * `PG_TYPE_NOT_COMPOSITE` — pg_type row exists but `typrelid = 0`
-//     (e.g. base type, domain over a base type).
-//   * `PG_INTROSPECT_BAD_OID` — atttypid couldn't be parsed as Int
-//     (catalog corruption — should never happen in practice).
-//
-// Lives in its own module so callers who only hand-register schemas
-// don't pull in the PgConnection / AsyncPgConnection dependencies.
-// =============================================================================
+// Resolve PostgreSQL composite types and their ordered fields in a single
+// catalog snapshot. Both connection modes use the same query and decoder.
 
 @arch_module(
     exposes: [Capability.Read(ResourceTag.Database("*"))],
@@ -51,344 +20,96 @@ mount core.database.postgres.connection.PgConnection;
 mount core.database.postgres.introspect.quote_literal;
 mount core.database.postgres.async_connection.AsyncPgConnection;
 mount core.database.postgres.composite_registry.{
-    CompositeFieldDef, CompositeSchema, CompositeRegistry,
+    CompositeSchema, CompositeRegistry,
 };
 
-// =============================================================================
-// Sync entry point
-// =============================================================================
-
-/// Discover composite layout for `type_name` via pg_type +
-/// pg_attribute and register it on `registry`. See module header
-/// for the error taxonomy.
+/// Register the composite layout visible on this connection's search path.
+/// Schema qualification and quoted identifiers use PostgreSQL's type grammar.
 public fn populate_from_pg_type(
     registry: &CompositeRegistry,
     conn: &mut PgConnection,
     type_name: &Text,
 ) -> Result<CompositeSchema, DbError> {
-    let (schema_filter, name_only) = split_qualified(type_name);
-    let probe = probe_pg_type_sync(conn, &schema_filter, &name_only)?;
-    if probe.typrelid == 0 {
-        return Result.Err(pg_error(
-            "PG_TYPE_NOT_COMPOSITE".clone(),
-            f"pg_type entry for {type_name} is not a composite (typrelid=0)",
-        ));
-    }
-    let fields = read_pg_attribute_sync(conn, probe.typrelid)?;
-    let schema = build_schema(probe.oid, probe.canonical_name, fields);
-    registry.register(clone_schema(&schema));
-    Result.Ok(schema)
+    let sql = catalog_query(type_name)?;
+    let rows = conn.query_all(&sql)?;
+    register_catalog_rows(registry, type_name, &rows)
 }
 
-// =============================================================================
-// Async entry point
-// =============================================================================
-
-/// Async counterpart of `populate_from_pg_type`. Issues two
-/// `simple_query` round-trips through the actor.
 public async fn populate_from_pg_type_async(
     registry: &CompositeRegistry,
     conn: &AsyncPgConnection,
     type_name: &Text,
 ) -> Result<CompositeSchema, DbError> {
-    let (schema_filter, name_only) = split_qualified(type_name);
-    let probe = probe_pg_type_async(conn, &schema_filter, &name_only).await?;
-    if probe.typrelid == 0 {
-        return Result.Err(pg_error(
-            "PG_TYPE_NOT_COMPOSITE".clone(),
-            f"pg_type entry for {type_name} is not a composite (typrelid=0)",
-        ));
+    let sql = catalog_query(type_name)?;
+    let result = conn.simple_query(&sql).await?;
+    register_catalog_rows(registry, type_name, &result.rows)
+}
+
+fn catalog_query(type_name: &Text) -> Result<Text, DbError> {
+    for ch in type_name.chars() {
+        if ch == '\0' {
+            return Result.Err(pg_error("PG_INTROSPECT_BAD_NAME", "a type name cannot contain NUL"));
+        }
     }
-    let fields = read_pg_attribute_async(conn, probe.typrelid).await?;
-    let schema = build_schema(probe.oid, probe.canonical_name, fields);
-    registry.register(clone_schema(&schema));
+    let name = quote_literal(type_name);
+    Result.Ok(f"SELECT t.oid::text, t.typrelid::text, pg_catalog.format('%I.%I', n.nspname, t.typname), a.attname, a.atttypid::text FROM pg_catalog.pg_type AS t JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace LEFT JOIN pg_catalog.pg_attribute AS a ON a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped WHERE t.oid = pg_catalog.to_regtype({name}) ORDER BY a.attnum")
+}
+
+fn register_catalog_rows(
+    registry: &CompositeRegistry,
+    type_name: &Text,
+    rows: &List<List<WireValue>>,
+) -> Result<CompositeSchema, DbError> {
+    if rows.is_empty() {
+        return Result.Err(pg_error("PG_TYPE_NOT_FOUND", f"PostgreSQL type {type_name} was not found"));
+    }
+    let first = &rows[0];
+    if first.len() != 5 { return Result.Err(bad_row()); }
+    let oid = catalog_oid(&first[0])?;
+    let relation = catalog_oid(&first[1])?;
+    if relation == 0 {
+        return Result.Err(pg_error("PG_TYPE_NOT_COMPOSITE", f"PostgreSQL type {type_name} has no composite relation"));
+    }
+    let mut schema = CompositeSchema.new(oid, catalog_text(&first[2])?);
+    for i in range(0, rows.len()) {
+        let row = &rows[i];
+        if row.len() != 5 { return Result.Err(bad_row()); }
+        if row[3] is WvNull {
+            // A composite can have zero live attributes. The outer join then
+            // supplies exactly one row with both attribute columns NULL.
+            if rows.len() != 1 || !(row[4] is WvNull) { return Result.Err(bad_row()); }
+        } else {
+            let name = catalog_text(&row[3])?;
+            let field_oid = catalog_oid(&row[4])?;
+            schema = schema.with_field(name, field_oid);
+        }
+    }
+    registry.register(schema.clone());
     Result.Ok(schema)
 }
 
-// =============================================================================
-// Probe — pg_type lookup
-// =============================================================================
-
-type PgTypeProbe is {
-    oid: Int,
-    typrelid: Int,
-    /// Always schema-qualified — `nspname.typname`. Used as the
-    /// schema's `name` field for diagnostic logging and
-    /// `lookup_by_name` resolution.
-    canonical_name: Text,
-};
-
-fn probe_pg_type_sync(
-    conn: &mut PgConnection,
-    schema_filter: &Maybe<Text>,
-    name_only: &Text,
-) -> Result<PgTypeProbe, DbError> {
-    let sql = build_pg_type_sql(schema_filter, name_only);
-    match conn.query_first(&sql) {
-        Result.Ok(opt)  => decode_pg_type_row(opt, name_only),
-        Result.Err(e)   => Result.Err(e),
+fn catalog_text(value: &WireValue) -> Result<Text, DbError> {
+    match value {
+        WvNull => Result.Err(bad_row()),
+        WvPresent { bytes, .. } => match Text.from_utf8(bytes.as_slice()) {
+            Result.Ok(text) => Result.Ok(text),
+            Result.Err(_) => Result.Err(bad_row()),
+        },
     }
 }
 
-async fn probe_pg_type_async(
-    conn: &AsyncPgConnection,
-    schema_filter: &Maybe<Text>,
-    name_only: &Text,
-) -> Result<PgTypeProbe, DbError> {
-    let sql = build_pg_type_sql(schema_filter, name_only);
-    match conn.simple_query(&sql).await {
-        Result.Ok(result) => {
-            let opt = if (result.rows.len() as Int) == 0 {
-                Maybe.None
-            } else {
-                Maybe.Some(result.rows[0].clone())
-            };
-            decode_pg_type_row(opt, name_only)
-        }
-        Result.Err(e) => Result.Err(e),
+fn catalog_oid(value: &WireValue) -> Result<Int, DbError> {
+    let text = catalog_text(value)?;
+    match text.parse_int() {
+        Result.Ok(oid) if oid >= 0 && oid <= 4294967295 => Result.Ok(oid),
+        _ => Result.Err(pg_error("PG_INTROSPECT_BAD_OID", f"invalid catalog OID {text}")),
     }
 }
 
-fn build_pg_type_sql(schema_filter: &Maybe<Text>, name_only: &Text) -> Text {
-    let mut sql: Text =
-        "SELECT t.oid::text, t.typrelid::text, n.nspname, t.typname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typname = ".clone();
-    sql.push_str(&quote_literal(name_only));
-    match schema_filter {
-        Maybe.Some(s) => {
-            sql.push_str(&" AND n.nspname = ".clone());
-            sql.push_str(&quote_literal(s));
-        }
-        Maybe.None => {
-            // Caller didn't qualify — restrict to namespaces on
-            // the active search_path so we don't resolve a stray
-            // shadowed type from an out-of-scope schema.
-            sql.push_str(
-                &" AND n.nspname = ANY (current_schemas(false))".clone(),
-            );
-        }
-    }
-    sql.push_str(&" ORDER BY n.nspname LIMIT 1".clone());
-    sql
-}
-
-fn decode_pg_type_row(
-    opt: Maybe<List<WireValue>>,
-    name_only: &Text,
-) -> Result<PgTypeProbe, DbError> {
-    let row = match opt {
-        Maybe.Some(r) => r,
-        Maybe.None    => {
-            return Result.Err(pg_error(
-                "PG_TYPE_NOT_FOUND".clone(),
-                f"no pg_type entry for {name_only}",
-            ));
-        }
-    };
-    if (row.len() as Int) < 4 {
-        return Result.Err(pg_error(
-            "PG_INTROSPECT_BAD_ROW".clone(),
-            "pg_type probe returned < 4 columns".clone(),
-        ));
-    }
-    let oid_text      = value_to_text(&row[0]);
-    let typrelid_text = value_to_text(&row[1]);
-    let nspname       = value_to_text(&row[2]);
-    let typname       = value_to_text(&row[3]);
-    let oid = match parse_int_text(&oid_text) {
-        Maybe.Some(n) => n,
-        Maybe.None    => {
-            return Result.Err(pg_error(
-                "PG_INTROSPECT_BAD_OID".clone(),
-                f"unparseable pg_type.oid: {oid_text}",
-            ));
-        }
-    };
-    let typrelid = match parse_int_text(&typrelid_text) {
-        Maybe.Some(n) => n,
-        Maybe.None    => {
-            return Result.Err(pg_error(
-                "PG_INTROSPECT_BAD_OID".clone(),
-                f"unparseable pg_type.typrelid: {typrelid_text}",
-            ));
-        }
-    };
-    let mut canonical = nspname;
-    canonical.push_str(&".".clone());
-    canonical.push_str(&typname);
-    Result.Ok(PgTypeProbe {
-        oid: oid,
-        typrelid: typrelid,
-        canonical_name: canonical,
-    })
-}
-
-// =============================================================================
-// pg_attribute fan-out
-// =============================================================================
-
-fn read_pg_attribute_sync(
-    conn: &mut PgConnection,
-    typrelid: Int,
-) -> Result<List<CompositeFieldDef>, DbError> {
-    let sql = build_pg_attribute_sql(typrelid);
-    match conn.query_all(&sql) {
-        Result.Ok(rows) => decode_pg_attribute_rows(rows),
-        Result.Err(e)   => Result.Err(e),
-    }
-}
-
-async fn read_pg_attribute_async(
-    conn: &AsyncPgConnection,
-    typrelid: Int,
-) -> Result<List<CompositeFieldDef>, DbError> {
-    let sql = build_pg_attribute_sql(typrelid);
-    match conn.simple_query(&sql).await {
-        Result.Ok(result) => decode_pg_attribute_rows(result.rows),
-        Result.Err(e)     => Result.Err(e),
-    }
-}
-
-fn build_pg_attribute_sql(typrelid: Int) -> Text {
-    // attnum > 0 skips system columns (ctid / cmin / cmax / oid / etc).
-    // attisdropped = false skips soft-deleted columns left behind by
-    // ALTER TYPE … DROP ATTRIBUTE.
-    let mut sql: Text =
-        "SELECT a.attname, a.atttypid::text FROM pg_attribute a WHERE a.attrelid = ".clone();
-    sql.push_str(&int_to_text(typrelid));
-    sql.push_str(
-        &" AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum".clone(),
-    );
-    sql
-}
-
-fn decode_pg_attribute_rows(
-    rows: List<List<WireValue>>,
-) -> Result<List<CompositeFieldDef>, DbError> {
-    let mut out: List<CompositeFieldDef> = List.with_capacity(rows.len());
-    let mut i: Int = 0;
-    while i < (rows.len() as Int) {
-        let row = &rows[i];
-        if (row.len() as Int) < 2 {
-            return Result.Err(pg_error(
-                "PG_INTROSPECT_BAD_ROW".clone(),
-                "pg_attribute row had < 2 columns".clone(),
-            ));
-        }
-        let name = value_to_text(&row[0]);
-        let oid_text = value_to_text(&row[1]);
-        let oid = match parse_int_text(&oid_text) {
-            Maybe.Some(n) => n,
-            Maybe.None    => {
-                return Result.Err(pg_error(
-                    "PG_INTROSPECT_BAD_OID".clone(),
-                    f"unparseable pg_attribute.atttypid: {oid_text}",
-                ));
-            }
-        };
-        out.push(CompositeFieldDef { name: name, type_oid: oid });
-        i = i + 1;
-    }
-    Result.Ok(out)
-}
-
-// =============================================================================
-// Schema assembly
-// =============================================================================
-
-fn build_schema(
-    oid: Int,
-    canonical_name: Text,
-    fields: List<CompositeFieldDef>,
-) -> CompositeSchema {
-    let mut s = CompositeSchema.new(oid, canonical_name);
-    s.fields = fields;
-    s
-}
-
-fn clone_schema(s: &CompositeSchema) -> CompositeSchema {
-    let mut fields: List<CompositeFieldDef> = List.with_capacity(s.fields.len());
-    let mut i: Int = 0;
-    while i < (s.fields.len() as Int) {
-        fields.push(CompositeFieldDef {
-            name: s.fields[i].name.clone(),
-            type_oid: s.fields[i].type_oid,
-        });
-        i = i + 1;
-    }
-    CompositeSchema {
-        type_oid: s.type_oid,
-        name: s.name.clone(),
-        fields: fields,
-    }
-}
-
-// =============================================================================
-// Helpers — quoting / parsing / error wrap
-// =============================================================================
-
-/// Split a possibly-qualified type name into `(schema?, name)`.
-/// Splits on the FIRST '.' — multi-dot identifiers are unsupported
-/// (PG syntactically disallows them anyway).
-fn split_qualified(name: &Text) -> (Maybe<Text>, Text) {
-    let bytes = name.as_bytes();
-    let mut dot: Int = -1;
-    let mut i: Int = 0;
-    while i < (bytes.len() as Int) {
-        if (bytes[i] as Int) == ('.' as Int) { dot = i; break; }
-        i = i + 1;
-    }
-    if dot < 0 {
-        return (Maybe.None, name.clone());
-    }
-    let schema = sub_text(name, 0, dot);
-    let only   = sub_text(name, dot + 1, bytes.len() as Int);
-    (Maybe.Some(schema), only)
-}
-
-fn sub_text(s: &Text, start: Int, end: Int) -> Text {
-    let bytes = s.as_bytes();
-    let mut out: List<Byte> = List.new();
-    let mut i = start;
-    while i < end && i < (bytes.len() as Int) {
-        out.push(bytes[i]);
-        i = i + 1;
-    }
-    Text.from_utf8(out.as_slice()).unwrap_or("".clone())
-}
-
-fn int_to_text(n: Int) -> Text {
-    f"{n}"
-}
-
-fn parse_int_text(s: &Text) -> Maybe<Int> {
-    let bytes = s.as_bytes();
-    let mut i: Int = 0;
-    let n = bytes.len() as Int;
-    let mut neg = false;
-    if n > 0 && (bytes[0] as Int) == ('-' as Int) { neg = true; i = 1; }
-    if i >= n { return Maybe.None; }
-    let mut acc: Int = 0;
-    while i < n {
-        let b = bytes[i] as Int;
-        if b < ('0' as Int) || b > ('9' as Int) { return Maybe.None; }
-        acc = acc * 10 + (b - ('0' as Int));
-        i = i + 1;
-    }
-    Maybe.Some(if neg { -acc } else { acc })
-}
-
-fn value_to_text(v: &WireValue) -> Text {
-    match v {
-        WvNull => "".clone(),
-        WvPresent { bytes, .. } => Text.from_utf8(bytes.as_slice()).unwrap_or("".clone()),
-    }
+fn bad_row() -> DbError {
+    pg_error("PG_INTROSPECT_BAD_ROW", "invalid PostgreSQL composite catalog row")
 }
 
 fn pg_error(code: Text, message: Text) -> DbError {
-    DbError.Adapter(AdapterSpecific.new(
-        AdPostgres,
-        code,
-        message,
-        false,
-    ))
+    DbError.Adapter(AdapterSpecific.new(AdPostgres, code, message, false))
 }

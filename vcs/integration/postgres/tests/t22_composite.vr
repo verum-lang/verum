@@ -55,15 +55,15 @@ fn main() {
     expect_eq_int(row.len() as Int, 1, &"anon record col count".clone());
     match &row[0] {
         TvComposite(c) => {
-            expect_eq_int(c.fields.len() as Int, 3,
+            expect_eq_int(c.arity(), 3,
                 &"anon record field count".clone());
             // Field 0 — int4 42.
-            match &c.fields[0].value {
+            match c.field_at(0).unwrap().value() {
                 Some(TvInt4(n)) => expect_eq_int(*n, 42, &"anon[0] int4".clone()),
                 _ => expect(false, &"anon[0] not TvInt4(42)".clone()),
             }
             // Field 1 — text "spindle".
-            match &c.fields[1].value {
+            match c.field_at(1).unwrap().value() {
                 Some(TvText(s)) => expect_eq_int(s.len() as Int, 7,
                     &"anon[1] text len".clone()),
                 _ => expect(false, &"anon[1] not TvText".clone()),
@@ -73,7 +73,7 @@ fn main() {
             // we only assert presence here since the OID dispatch
             // depends on server's coercion).
             expect(
-                c.fields[2].value.is_some(),
+                c.field_at(2).unwrap().value().is_some(),
                 &"anon[2] missing".clone(),
             );
         }
@@ -116,9 +116,9 @@ fn main() {
         TvComposite(c) => {
             // If we got here, the dispatch fell through to
             // composite decode (bonus for the V0 path).
-            expect_eq_int(c.fields.len() as Int, 2,
+            expect_eq_int(c.arity(), 2,
                 &"smoke_pair field count".clone());
-            match &c.fields[0].value {
+            match c.field_at(0).unwrap().value() {
                 Some(TvInt4(n)) => expect_eq_int(*n, 99,
                     &"smoke_pair.n".clone()),
                 _ => {}        // tolerate dispatch shape

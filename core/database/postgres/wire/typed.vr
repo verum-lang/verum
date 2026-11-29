@@ -164,6 +164,20 @@ public type TypedComposite is {
     fields: List<TypedField>,
 };
 
+implement TypedField {
+    public fn type_oid(&self) -> Int { self.type_oid }
+    public fn value(&self) -> &Maybe<TypedValue> { &self.value }
+}
+
+implement TypedComposite {
+    public fn arity(&self) -> Int { self.fields.len() }
+
+    public fn field_at(&self, index: Int) -> Maybe<&TypedField> {
+        if index < 0 || index >= self.arity() { return Maybe.None; }
+        Maybe.Some(&self.fields[index])
+    }
+}
+
 implement TypedValue {
     public fn is_null(&self) -> Bool {
         match self { TvNull => true, _ => false }

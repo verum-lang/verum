@@ -1,0 +1,56 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: database, postgres, binary, composite
+mount core.*;
+mount core.database.common.arena.SpindleArena;
+mount core.database.common.types.ArenaWireBuf;
+mount core.database.postgres.wire.typed.{decode_composite_at, TypedComposite, TvComposite, TvInt4};
+mount core.database.postgres.composite_registry.{CompositeSchema, field_by_name};
+
+fn probe_postgres_named_fields() -> Int {
+    // PostgreSQL record_send(ROW(23::integer, NULL::text)).
+    let packet: List<Byte> = [
+        0_u8, 0_u8, 0_u8, 2_u8, 0_u8, 0_u8, 0_u8, 23_u8,
+        0_u8, 0_u8, 0_u8, 4_u8, 0_u8, 0_u8, 0_u8, 23_u8,
+        0_u8, 0_u8, 0_u8, 25_u8, 255_u8, 255_u8, 255_u8, 255_u8,
+    ];
+    let mut arena = SpindleArena.new_connection(1);
+    let mut buf = ArenaWireBuf.with_arena(&mut arena, packet.len());
+    assert(buf.put_bytes(&mut arena, packet.as_slice()));
+    let number = "n";
+    let label = "label";
+    let schema = CompositeSchema.new(2249, "record".clone())
+        .with_field(number.clone(), 23).with_field(label.clone(), 25);
+    let composite: TypedComposite = match decode_composite_at(&buf.as_slice(), &arena) {
+        Result.Ok(TvComposite(fields)) => fields,
+        _ => return 0,
+    };
+    assert(composite.arity() == 2);
+    assert(composite.field_at(-1).is_none());
+    assert(composite.field_at(2).is_none());
+    match field_by_name(&composite, &schema, &number) {
+        Maybe.Some(field) => match field.value() {
+            Maybe.Some(TvInt4(n)) => assert(*n == 23),
+            _ => return 0,
+        },
+        Maybe.None => return 0,
+    }
+    match field_by_name(&composite, &schema, &label) {
+        Maybe.Some(field) => assert(field.type_oid() == 25 && field.value().is_none()),
+        Maybe.None => return 0,
+    }
+    assert(field_by_name(&composite, &schema, &"missing").is_none());
+    let stale = CompositeSchema.new(2249, "record".clone())
+        .with_field(number.clone(), 20).with_field(label.clone(), 25);
+    assert(field_by_name(&composite, &stale, &number).is_none());
+    let short = CompositeSchema.new(2249, "record".clone()).with_field(number.clone(), 23);
+    assert(field_by_name(&composite, &short, &number).is_none());
+    arena.destroy();
+    1
+}
+
+fn main() {
+    assert(probe_postgres_named_fields() == 1);
+}

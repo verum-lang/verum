@@ -21,8 +21,8 @@ mount conn_config.{
 };
 mount core.database.postgres.{
     PgConnection, PgPreparedStatement, PgTypedQueryResult,
-    CompositeFieldDef, CompositeSchema, CompositeRegistry,
-    field_value_by_name, field_index_by_name,
+    CompositeSchema, CompositeRegistry,
+    field_by_name, field_value_by_name, field_index_by_name,
 };
 mount core.database.postgres.wire.typed.{
     TypedValue, TypedComposite,
@@ -56,7 +56,7 @@ fn main() {
     // -------------------------------------------------------------------------
     let stmt = expect_ok(
         conn.prepare(&
-            "SELECT ROW(99, 'beta', 1234567890::int8)::record AS r".clone()
+            "SELECT ROW(99, 'beta'::text, 1234567890::int8, NULL::int4)::record AS r".clone()
         ),
         &"prepare failed".clone(),
     );
@@ -68,14 +68,14 @@ fn main() {
     expect_eq_int(result.rows.len() as Int, 1, &"row count".clone());
 
     // Extract the composite value.
-    let composite: TypedComposite = match &result.rows[0][0] {
-        TvComposite(c) => c.clone(),
+    let composite: &TypedComposite = match &result.rows[0][0] {
+        TvComposite(c) => c,
         _ => {
             expect(false, &"col not TvComposite".clone());
             return;
         }
     };
-    expect_eq_int(composite.fields.len() as Int, 3,
+    expect_eq_int(composite.arity(), 4,
         &"composite arity".clone());
 
     // -------------------------------------------------------------------------
@@ -88,21 +88,24 @@ fn main() {
             .with_field("n".clone(),   PG_TYPE_INT4)
             .with_field("s".clone(),   PG_TYPE_TEXT)
             .with_field("big".clone(), PG_TYPE_INT8)
+            .with_field("missing_value".clone(), PG_TYPE_INT4)
     );
 
-    let schema = expect_ok(
-        registry.lookup_by_oid(PG_TYPE_RECORD).ok_or(
-            core.database.common.error.DbError.Adapter(
-                core.database.common.error.AdapterSpecific {
-                    adapter: core.database.common.error.AdPostgres,
-                    code: "TEST".clone(),
-                    message: "schema lookup failed".clone(),
-                    retryable: false,
-                }
-            )
-        ),
-        &"registry lookup".clone(),
-    );
+    let schema = match registry.lookup_by_oid(PG_TYPE_RECORD) {
+        Some(found) => found,
+        None => panic("registered composite schema missing"),
+    };
+    match field_value_by_name(composite, &schema, &"missing_value".clone()) {
+        Some(value) => expect(value.is_none(), &"SQL NULL has a schema field".clone()),
+        None => panic("declared nullable field missing"),
+    }
+    let stale = CompositeSchema.new(PG_TYPE_RECORD, "stale")
+        .with_field("n", PG_TYPE_TEXT)
+        .with_field("s", PG_TYPE_TEXT)
+        .with_field("big", PG_TYPE_INT8)
+        .with_field("missing_value", PG_TYPE_INT4);
+    expect(field_by_name(composite, &stale, &"n".clone()).is_none(),
+        &"stale field OID must not select a value".clone());
 
     // -------------------------------------------------------------------------
     // Field-index probes.
@@ -127,7 +130,7 @@ fn main() {
     // -------------------------------------------------------------------------
     // Named-field value accessors.
     // -------------------------------------------------------------------------
-    match field_value_by_name(&composite, &schema, &"n".clone()) {
+    match field_value_by_name(composite, &schema, &"n".clone()) {
         Some(maybe_v) => {
             match maybe_v {
                 Some(TvInt4(n)) => expect_eq_int(*n, 99,
@@ -138,7 +141,7 @@ fn main() {
         None => expect(false, &"composite.n lookup returned None".clone()),
     }
 
-    match field_value_by_name(&composite, &schema, &"s".clone()) {
+    match field_value_by_name(composite, &schema, &"s".clone()) {
         Some(maybe_v) => {
             match maybe_v {
                 Some(TvText(s)) => expect_eq_int(s.len() as Int, 4,
@@ -149,7 +152,7 @@ fn main() {
         None => expect(false, &"composite.s lookup returned None".clone()),
     }
 
-    match field_value_by_name(&composite, &schema, &"big".clone()) {
+    match field_value_by_name(composite, &schema, &"big".clone()) {
         Some(maybe_v) => {
             match maybe_v {
                 Some(TvInt8(n)) => expect_eq_int(*n, 1234567890,

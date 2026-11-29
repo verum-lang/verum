@@ -57,20 +57,20 @@ fn main() {
         &"populate_from_pg_type unqualified".clone(),
     );
 
-    expect_eq_int(schema.fields.len() as Int, 3,
+    expect_eq_int(schema.arity(), 3,
         &"discovered arity".clone());
 
     // canonical_name has the form "<schema>.<typname>".
     expect(
-        schema.name.len() > "public.smoke_introspect".len() - 1,
-        &"canonical_name non-empty".clone(),
+        *schema.name() == "public.smoke_introspect",
+        &"catalog supplied qualified name".clone(),
     );
 
     // -------------------------------------------------------------------------
     // Registry round-trip — lookup by the discovered OID.
     // -------------------------------------------------------------------------
-    match registry.lookup_by_oid(schema.type_oid) {
-        Some(s) => expect_eq_int(s.fields.len() as Int, 3,
+    match registry.lookup_by_oid(schema.type_oid()) {
+        Some(s) => expect_eq_int(s.arity(), 3,
             &"lookup_by_oid arity".clone()),
         None    => expect(false, &"lookup_by_oid returned None".clone()),
     }
@@ -106,7 +106,7 @@ fn main() {
             &"public.smoke_introspect".clone()),
         &"populate_from_pg_type qualified".clone(),
     );
-    expect_eq_int(qualified.type_oid, schema.type_oid,
+    expect_eq_int(qualified.type_oid(), schema.type_oid(),
         &"qualified OID matches unqualified".clone());
     expect_eq_int(registry.len(), len_before,
         &"register() replaces same-OID entry".clone());
