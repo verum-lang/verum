@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn a_place_convention_requires_all_direct_calls_of_a_private_body() {
+    use verum_llvm::{context::Context, module::Linkage, values::AsValueRef};
+    let context = Context::create();
+    let module = context.create_module("place_arguments");
+    let signature = context.void_type().fn_type(&[], false);
+    let target = module.add_function("target", signature, Some(Linkage::Internal));
+    let caller = module.add_function("caller", signature, None);
+    let builder = context.create_builder();
+    builder.position_at_end(context.append_basic_block(caller, "entry"));
+    let first = builder.build_call(target, &[], "").unwrap();
+    let second = builder.build_call(target, &[], "").unwrap();
+    builder.build_return(None).unwrap();
+    let mut direct = Set::new();
+    direct.insert(first.as_value_ref() as usize);
+    assert!(!mixed_inputs::all_uses_are_calls(target, &direct));
+    direct.insert(second.as_value_ref() as usize);
+    assert!(mixed_inputs::all_uses_are_calls(target, &direct));
+    target.set_linkage(Linkage::External);
+    assert!(!mixed_inputs::all_uses_are_calls(target, &direct));
+    target.set_linkage(Linkage::Internal);
+    let address = target.as_global_value().as_pointer_value();
+    module.add_global(address.get_type(), None, "published").set_initializer(&address);
+    assert!(!mixed_inputs::all_uses_are_calls(target, &direct));
+}
+
+#[test]
 fn a_shared_aggregate_dag_does_not_expand_exponentially() {
     let mut state = State::default();
     state.objects.insert(0, R::Slot);

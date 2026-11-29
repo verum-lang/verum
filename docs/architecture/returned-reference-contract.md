@@ -875,6 +875,14 @@ itself contain a reference. Existing eager returned-slot and payload loads are
 recorded as already adapted and cannot be reclassified as the raw slot by this
 consumer. This unit does not certify or replace all older normalization paths.
 
+When a selected native body both observes an object and can replace its
+referent, it keeps the original address for validation and replacement.
+If every entry into that private body supplies a proven cell, each field
+observation loads the object currently held there. This includes reads after
+a conditional replacement and forwarding through another proven parameter.
+An exported or address-taken function, an omitted call, or an unresolved
+argument prevents this inference.
+
 A native `RefLocal` can issue the address of a mutable local holding a record.
 When `ToRawPtr` forwards that exact word, a field access loads the current
 record handle from the local. Whole-value replacement writes to the original

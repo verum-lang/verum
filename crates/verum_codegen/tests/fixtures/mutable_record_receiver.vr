@@ -9,11 +9,24 @@ implement Counter {
         self.count
     }
     fn install(&mut self, value: Int) { *self = Counter { count: value }; }
+    fn replace_or_read(&mut self, enabled: Bool) -> Int {
+        if enabled { *self = Counter { count: 31 }; }
+        self.count
+    }
 }
 fn update_and_replace() -> Int {
     let mut counter = Counter { count: 4 };
     if counter.add(true) != 11 || counter.count != 11 { return -1; }
     counter.install(23);
     if counter.count != 23 { return -2; }
+    73
+}
+fn forward_replacement(place: &mut Counter, enabled: Bool) -> Int {
+    place.replace_or_read(enabled)
+}
+fn conditional_replacement() -> Int {
+    let mut counter = Counter { count: 23 };
+    if counter.replace_or_read(false) != 23 { return -2; }
+    if forward_replacement(&mut counter, true) != 31 || counter.count != 31 { return -3; }
     73
 }

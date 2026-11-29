@@ -235,6 +235,9 @@ pub(super) struct BodyFacts {
     pub preloaded_scalars: Map<usize, u16>,
     pub parameter_uses: List<u8>,
     pub call_inputs: Map<usize, Map<usize, bool>>,
+    /// Physical word passed to a selected formal that needs both the owning
+    /// place and its current object. An absent fact is an unknown carrier.
+    receiving_cells: Map<usize, Map<usize, mixed_inputs::Incoming>>,
     pub may_write: bool,
 }
 impl BodyFacts {
@@ -245,6 +248,7 @@ impl BodyFacts {
             preloaded_scalars: Map::new(),
             parameter_uses: List::new(),
             call_inputs: Map::new(),
+            receiving_cells: Map::new(),
             may_write: true,
         }
     }
@@ -547,18 +551,24 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
         {
             return BodyFacts::unknown(instructions.len());
         }
-        let result = self.analyze(instance, fd, instructions);
+        let result = self.analyze(instance, fd, instructions, None);
         self.active.remove(&instance);
         self.cache.insert(instance, result.clone());
         result
     }
-    fn analyze(&mut self, instance: u32, fd: &FunctionDescriptor, instructions: &[I]) -> BodyFacts {
+    fn analyze(&mut self, instance: u32, fd: &FunctionDescriptor, instructions: &[I],
+        incoming_cells: Option<&Map<usize, bool>>) -> BodyFacts {
         let mut initial = State::default();
         for (i, param) in fd.params.iter().enumerate() {
             initial.put(
                 Reg(i as u16),
                 R::Parameter(i as u16, nominal(&param.type_ref)),
             );
+            if let Some(indexed) = incoming_cells.and_then(|cells| cells.get(&i)) {
+                // The parameter still designates its original caller slot even
+                // when a replacement invalidates the object's earlier contents.
+                initial.registers.insert(i as u16, if *indexed { R::IndexedSlot } else { R::Slot });
+            }
         }
         // Keep incoming facts at branch targets. Every other instruction has at
         // most one predecessor and needs storage only while it is queued.
@@ -600,6 +610,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             if let Some(usage) = parameter_uses.get_mut(usize::from(reg.0)) { *usage |= 4; }
         }
         let mut call_inputs: Map<usize, Map<usize, bool>> = Map::new();
+        let mut receiving_cells: Map<usize, Map<usize, mixed_inputs::Incoming>> = Map::new();
         let mut may_write = false;
         let sites: Map<usize, List<ReferenceSiteKind>> = self
             .sites
@@ -641,6 +652,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             value_inputs.remove(&pc);
             preloaded_scalars.remove(&pc);
             call_inputs.remove(&pc);
+            receiving_cells.remove(&pc);
             let mut edges: List<(usize, State)> = List::new();
             if let Some(&handler) = readonly_recoveries.get(&pc) {
                 // The selected callee cannot write through an alias. The
@@ -667,7 +679,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     for &origin in origins {
                         parameter_uses[usize::from(origin)] |= demand;
                     }
-                } else if demand == 1 && state.registers.get(&reg.0).is_some_and(|value| {
+                }
+                if demand == 1 && state.registers.get(&reg.0).is_some_and(|value| {
                     value.permits_object_view()
                         || (matches!(value, R::ReadOnlyFieldSlot | R::SharedLocalSlot)
                             && (reads_text_object || matches!(instruction, I::Deref { .. } | I::GetF { .. } | I::IsVar { .. }
@@ -1111,6 +1124,18 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                     ArgumentView::Adjusted(reg) => (reg, R::Unknown),
                                 };
                                 let demand = callee.parameter_uses.get(index).copied().unwrap_or(8);
+                                if demand == mixed_inputs::OBJECT_AND_PLACE
+                                    && matches!(argument.view, ArgumentView::Register(_))
+                                {
+                                    let incoming = if value.permits_object_view() {
+                                        Some(mixed_inputs::Incoming::Cell { indexed: matches!(value, R::IndexedSlot) })
+                                    } else if let R::Parameter(source, _) = &value {
+                                        Some(mixed_inputs::Incoming::Parameter(usize::from(*source)))
+                                    } else { None };
+                                    if let Some(incoming) = incoming {
+                                        receiving_cells.entry(pc).or_default().insert(index, incoming);
+                                    }
+                                }
                                 // An adapted cell is not the caller register's carrier.
                                 let identity = matches!(argument.view, ArgumentView::Register(_))
                                     || (matches!(
@@ -1398,7 +1423,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     may_write = true;
                     state.invalidate_storage();
                 }
-                I::ChkRef { ref_reg } => use_input(*ref_reg, 8, &state),
+                // CBGR validates the original reference. Loading its pointee
+                // before this check would validate a different word.
+                I::ChkRef { ref_reg } => use_input(*ref_reg, 2, &state),
                 I::Nop | I::SetCallWitness { .. } | I::BindMethodReceiver { .. } | I::BindProtocolReceiver { .. } => {}
                 I::FfiExtended { sub_op, operands }
                     if *sub_op == verum_vbc::instruction::SystemSubOpcode::StructFieldAddr as u8 =>
@@ -1505,10 +1532,13 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             preloaded_scalars,
             parameter_uses,
             call_inputs,
+            receiving_cells,
             may_write,
         }
     }
 }
+
+mod mixed_inputs;
 
 /// Compute the complete edit plan before changing any sealed body. Each load
 /// is a use-local view; original registers and cell addresses remain untouched.
@@ -1534,9 +1564,22 @@ pub(super) fn apply<'ctx>(
     let mut scalar_reads = List::new();
     let mut ids: List<_> = sites.keys().copied().collect();
     ids.sort_unstable();
+    for &id in &ids {
+        if !analysis.cache.contains_key(&id) { analysis.emitted_body(id); }
+    }
+    let mut refined = Map::new();
+    for (id, cells) in mixed_inputs::resolve(&calls, &analysis.cache) {
+        if let Some(fd) = analysis.declaration(id)
+            && let Some(instructions) = fd.instructions.as_deref()
+        {
+            refined.insert(id, analysis.analyze(id, fd, instructions, Some(&cells)));
+        }
+    }
     for id in ids {
         let body_sites = &sites[&id];
-        let facts = analysis.emitted_body(id);
+        let Some(facts) = refined.remove(&id).or_else(|| analysis.cache.remove(&id)) else {
+            continue;
+        };
         let mut scalar_words = Map::new();
         for site in body_sites {
             match site.kind {
