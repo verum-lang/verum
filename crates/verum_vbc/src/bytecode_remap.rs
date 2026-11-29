@@ -138,7 +138,8 @@ pub fn rewrite_instruction_ids(instr: &mut Instruction, remap: &dyn IdRemap) {
         Instruction::SetCallWitness { type_args } => {
             for ty in type_args { rewrite_type_ref_ids(ty, remap); }
         }
-        Instruction::CallG { func_id, type_args, .. } => {
+        Instruction::CallG { func_id, type_args, .. }
+        | Instruction::Spawn { func_id, lexical_types: type_args, .. } => {
             *func_id = remap.map_function(FunctionId(*func_id)).0;
             for ty in type_args { rewrite_type_ref_ids(ty, remap); }
         }
@@ -159,7 +160,6 @@ pub fn rewrite_instruction_ids(instr: &mut Instruction, remap: &dyn IdRemap) {
         // --- Function table index ---
         Instruction::Call { func_id, .. }
         | Instruction::TailCall { func_id, .. }
-        | Instruction::Spawn { func_id, .. }
         | Instruction::GenCreate { func_id, .. } => {
             *func_id = remap.map_function(FunctionId(*func_id)).0;
         }

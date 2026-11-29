@@ -9883,6 +9883,8 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     TakePanic = 0x17,
     /// Call a stored function value under a closed source signature.
     CallClosureTyped = 0x18,
+    /// Deferred task carrying its target's complete declaration-ordered type arguments.
+    SpawnWitnessed = 0x19,
 
     // ========================================================================
     // Embedded scripting engine (0x20-0x5C) — backing for `core.script`.
@@ -10142,6 +10144,7 @@ impl ExtendedSubOpcode {
             0x16 => Some(Self::PanicAt),
             0x17 => Some(Self::TakePanic),
             0x18 => Some(Self::CallClosureTyped),
+            0x19 => Some(Self::SpawnWitnessed),
             0x20 => Some(Self::ScriptEngineNew),
             0x21 => Some(Self::ScriptEngineFree),
             0x22 => Some(Self::ScriptEngineEval),
@@ -10246,6 +10249,7 @@ impl ExtendedSubOpcode {
             Self::PanicAt => "EXT_PANIC_AT",
             Self::TakePanic => "EXT_TAKE_PANIC",
             Self::CallClosureTyped => "EXT_CALL_CLOSURE_TYPED",
+            Self::SpawnWitnessed => "EXT_SPAWN_WITNESSED",
             Self::ScriptEngineNew => "EXT_SCRIPT_ENGINE_NEW",
             Self::ScriptEngineFree => "EXT_SCRIPT_ENGINE_FREE",
             Self::ScriptEngineEval => "EXT_SCRIPT_ENGINE_EVAL",
@@ -11585,6 +11589,9 @@ pub enum Instruction {    // ===================================================
         dst: Reg,
         /// Async function table index.
         func_id: u32,
+        /// Witnesses resolved in the spawning frame, ordered by target declaration.
+        #[serde(default)]
+        lexical_types: Vec<TypeRef>,
         /// Argument registers.
         args: RegRange,
     },
@@ -15983,12 +15990,13 @@ mod tests {
     #[test]
     fn test_instruction_spawn() {
         let instr = Instruction::Spawn {
+            lexical_types: Vec::new(),
             dst: Reg(0),
             func_id: 42,
             args: RegRange::new(Reg(1), 2),
         };
 
-        if let Instruction::Spawn { dst, func_id, args } = instr {
+        if let Instruction::Spawn { dst, func_id, args, .. } = instr {
             assert_eq!(dst, Reg(0));
             assert_eq!(func_id, 42);
             assert_eq!(args.start, Reg(1));

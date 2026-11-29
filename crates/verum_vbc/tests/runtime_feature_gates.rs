@@ -48,6 +48,7 @@ fn module_with_body(body: &[Instruction]) -> Arc<VbcModule> {
 fn spawn_rejected_when_futures_disabled() {
     let body = [
         Instruction::Spawn {
+            lexical_types: Vec::new(),
             dst: Reg(0),
             func_id: 0,
             args: RegRange {
@@ -104,6 +105,7 @@ fn spawn_passes_when_futures_enabled() {
     // task-id sentinel that we don't otherwise inspect.
     let body = [
         Instruction::Spawn {
+            lexical_types: Vec::new(),
             dst: Reg(0),
             func_id: 0,
             args: RegRange {

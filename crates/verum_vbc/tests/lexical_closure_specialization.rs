@@ -141,3 +141,27 @@ fn named_generic_callable_uses_exact_expected_signature() {
         assert_eq!(execute(specialize(module)), 17);
     }
 }
+
+#[test]
+fn deferred_spawns_specialize_the_selected_body_and_keep_distinct_arguments() {
+    let source = include_str!("fixtures/deferred_generic_spawn.vr");
+    for bootstrap in [false, true] {
+        let module = compile(source, bootstrap);
+        assert_eq!(execute(module.clone()), 11_22_13_24);
+        let specialized = specialize(module);
+        let mut count = 0;
+        for function in &specialized.functions {
+            if !specialized.get_string(function.name).unwrap().contains("$mono$") { continue; }
+            for instruction in body(&specialized, function) {
+                if let Instruction::Spawn { func_id, lexical_types, .. } = instruction {
+                    let target = specialized.get_function(verum_vbc::FunctionId(func_id)).unwrap();
+                    assert!(lexical_types.is_empty());
+                    assert!(target.type_params.is_empty());
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(count, 4);
+        assert_eq!(execute(specialized), 11_22_13_24);
+    }
+}

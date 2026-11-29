@@ -525,6 +525,9 @@ impl<'a> BytecodeSpecializer<'a> {
     ) -> Result<(), SpecializationError> {
         use crate::instruction::Instruction as I;
         match instr {
+            I::Spawn { lexical_types, .. } => {
+                for ty in lexical_types { *ty = self.instantiate_witness(ty)?; }
+            }
             I::NewClosure {
                 capture_types,
                 lexical_types,

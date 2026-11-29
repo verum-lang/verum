@@ -27,6 +27,7 @@ fn producer_ir(count: u8) -> Result<Text, Text> {
     lower_instruction(
         &mut ctx,
         &Instruction::Spawn {
+            lexical_types: Vec::new(),
             dst: Reg(count as u16),
             func_id: fid.0,
             args: RegRange::new(Reg(0), count),

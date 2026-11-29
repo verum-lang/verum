@@ -926,6 +926,13 @@ pub(crate) fn call_function_sync_with_witnesses(
     args: &[Value],
     witnesses: Option<Box<[crate::types::TypeRef]>>,
 ) -> InterpreterResult<Value> {
+    enter_function_sync(state, func_id, args, witnesses, false)
+}
+
+fn enter_function_sync(
+    state: &mut InterpreterState, func_id: FunctionId, args: &[Value],
+    witnesses: Option<Box<[crate::types::TypeRef]>>, spawn_parameters_checked: bool,
+) -> InterpreterResult<Value> {
     let func = state
         .module
         .get_function(func_id)
@@ -934,6 +941,10 @@ pub(crate) fn call_function_sync_with_witnesses(
     let reg_count = func.register_count;
 
     run_sync_frame(state, func_id, reg_count, |state, base| {
+        if spawn_parameters_checked {
+            // The argument handoff belonged to the spawning frame. A different task may await it.
+            state.call_stack.current_mut().expect("new task frame").parameter_convention_checked = true;
+        }
         for (i, value) in args.iter().enumerate() {
             state.registers.set(base, Reg(i as u16), *value);
         }
@@ -949,6 +960,8 @@ pub(crate) fn execute_pending_task(
     let exec_info = state.tasks.take_task_exec_info(task_id);
 
     if let Some((func_id, args, closure_val, mut saved_contexts)) = exec_info {
+        let running = state.tasks.get_mut(task_id).expect("task just entered Running");
+        let call = std::mem::take(&mut running.call);
         // A task sees its spawn-time snapshot, including an empty snapshot.
         // Await-time providers belong to the observing task, not the child.
         let observing_contexts = std::mem::take(&mut state.context_stack);
@@ -961,7 +974,8 @@ pub(crate) fn execute_pending_task(
         let result = if let Some(closure) = closure_val {
             call_closure_sync(state, closure, &args)
         } else {
-            call_function_sync(state, func_id, &args)
+            let witnesses = (!call.witnesses.is_empty()).then_some(call.witnesses);
+            enter_function_sync(state, func_id, &args, witnesses, call.parameters_checked)
         };
         state.tasks.begin_diagnostic_task(previous_task);
         state.context_stack = observing_contexts;

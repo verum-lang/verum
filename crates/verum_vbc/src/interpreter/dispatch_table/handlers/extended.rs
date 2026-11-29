@@ -178,6 +178,7 @@ pub(in super::super) fn handle_extended(
             let message = super::string_helpers::extract_string(&value, state);
             Err(InterpreterError::Panic { message })
         }
+        Some(ExtendedSubOpcode::SpawnWitnessed) => super::async_nursery::spawn(state, true),
         Some(ExtendedSubOpcode::NewClosureTyped) => super::calls::handle_new_closure_typed(state),
         Some(ExtendedSubOpcode::NewClosureWitnessed) => super::calls::handle_new_closure_witnessed(state),
         Some(ExtendedSubOpcode::Reserved) => {

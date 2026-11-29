@@ -50,6 +50,12 @@ pub(in super::super) fn decode_task_id(val: i64) -> Option<TaskId> {
 pub(in super::super) fn handle_spawn(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
+    spawn(state, false)
+}
+
+pub(super) fn spawn(
+    state: &mut InterpreterState, witnessed: bool,
+) -> InterpreterResult<DispatchResult> {
     // Honour the `[runtime].futures` feature gate from verum.toml.
     // When the user opted out of futures the dispatch handler must
     // refuse the operation rather than silently spawning a task the
@@ -63,10 +69,55 @@ pub(in super::super) fn handle_spawn(
                 .to_string(),
         });
     }
+    if witnessed && state.module.header.version_minor < crate::format::WITNESSED_SPAWN_VERSION {
+        return Err(InterpreterError::InvalidBytecode {
+            pc: state.pc() as usize, message: "deferred spawn witnesses require VBC 2.78".into(),
+        });
+    }
     let dst = read_reg(state)?;
-    let func_id_raw = read_varint(state)? as u32;
+    let raw = u32::try_from(read_varint(state)?).map_err(|_| InterpreterError::InvalidBytecode {
+        pc: state.pc() as usize, message: "invalid spawn target".into(),
+    })?;
+    let func_id = state.module.resolve_band_id(raw).unwrap_or(FunctionId(raw));
+    let expected = state.module.get_function(func_id)
+        .ok_or(InterpreterError::FunctionNotFound(func_id))?.type_params.len();
+    let count = if witnessed { read_varint(state)? } else { 0 };
+    if count != expected as u64 || (witnessed && !(1..=u64::from(u16::MAX)).contains(&count)) {
+        return Err(InterpreterError::InvalidBytecode {
+            pc: state.pc() as usize, message: "spawn witness count differs from target declaration".into(),
+        });
+    }
+    let mut witnesses = Vec::with_capacity(expected.min(16));
+    for _ in 0..count {
+        let operand = read_type_ref(state)?;
+        let resolved = state.resolve_generic_witness(&operand)?;
+        if !crate::mono::is_concrete_type(&resolved) {
+            return Err(InterpreterError::InvalidBytecode {
+                pc: state.pc() as usize, message: "spawn requires a concrete argument for each target type parameter".into(),
+            });
+        }
+        witnesses.push(resolved);
+    }
     let args = read_reg_range(state)?;
-    let func_id = FunctionId(func_id_raw);
+    let target = state.module.get_function(func_id).ok_or(InterpreterError::FunctionNotFound(func_id))?;
+    if target.params.len() != usize::from(args.count) || target.register_count < u16::from(args.count) {
+        return Err(InterpreterError::InvalidBytecode {
+            pc: state.pc() as usize, message: "spawn argument count differs from target declaration".into(),
+        });
+    }
+    let validity = if let Some(frame) = state.call_stack.current() {
+        let caller = state.module.get_function(frame.function)
+            .ok_or(InterpreterError::FunctionNotFound(frame.function))?;
+        state.module.validate_parameter_call(caller, target)
+    } else {
+        crate::parameter_convention::validate_body(target)
+    };
+    validity.map_err(|message| InterpreterError::InvalidBytecode {
+        pc: state.pc() as usize, message: message.into_string(),
+    })?;
+    let call = super::super::super::state::SpawnCall {
+        parameters_checked: true, witnesses: witnesses.into_boxed_slice(),
+    };
 
     // Collect arguments (register base may change when task runs later)
     let mut arg_values = Vec::with_capacity(args.count as usize);
@@ -81,7 +132,7 @@ pub(in super::super) fn handle_spawn(
     // Register task in the queue -- deferred, NOT executed
     let task_id = state
         .tasks
-        .spawn_deferred_with_contexts(func_id, arg_values, parent_contexts);
+        .spawn_function(func_id, arg_values, parent_contexts, call);
 
     state.set_reg(dst, Value::from_i64(encode_task_id(task_id)));
 

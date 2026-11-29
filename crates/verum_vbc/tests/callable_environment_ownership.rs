@@ -74,7 +74,7 @@ fn immutable_mutable_and_nested_environments_keep_content_declarations() {
 fn spawned_function_descriptor_preserves_declared_element_types() {
     for (declaration, expected) in [
         ("probe(values: List<Bool>)", TypeRef::instantiated(TypeId::LIST, [TypeRef::Concrete(TypeId::BOOL)])),
-        ("probe<T>(values: List<T>)", TypeRef::Concrete(TypeId::LIST)),
+        ("probe<T>(values: List<T>)", TypeRef::instantiated(TypeId::LIST, [TypeRef::Generic(TypeParamId(0))])),
     ] {
         let source = format!("async fn {declaration} -> Int {{
             let task = spawn {{ values.len() }};
@@ -87,6 +87,11 @@ fn spawned_function_descriptor_preserves_declared_element_types() {
             ).unwrap();
             assert_eq!(worker.params.len(), 1);
             assert_eq!(worker.params[0].type_ref, expected);
+            let caller = module.functions.iter().find(|f|
+                module.get_string(f.name).is_some_and(|name| name.ends_with(".probe"))
+            ).unwrap();
+            assert_eq!(worker.type_params.iter().map(|p| p.id).collect::<Vec<_>>(),
+                       caller.type_params.iter().map(|p| p.id).collect::<Vec<_>>());
         }
     }
 }

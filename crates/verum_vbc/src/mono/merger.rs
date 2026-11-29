@@ -747,9 +747,10 @@ impl ModuleMerger {
                         continue;
                     }
                 }
-                if let Instruction::NewClosure { func_id, lexical_types, .. } = instr {
+                if let Instruction::NewClosure { func_id, lexical_types, .. }
+                    | Instruction::Spawn { func_id, lexical_types, .. } = instr {
                     // Discovery and routing share the exact target/binder
-                    // check. A specialized closure needs no dynamic witnesses.
+                    // check. A specialized target needs no dynamic witnesses.
                     let target = super::discovery::call_target(
                         &self.user_module, *func_id, func.func_id_base,
                     );

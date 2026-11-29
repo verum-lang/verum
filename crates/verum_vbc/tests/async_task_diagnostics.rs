@@ -44,6 +44,7 @@ fn fixture(await_failure: bool) -> (Interpreter, FunctionId) {
     );
     let mut code = vec![
         I::Spawn {
+            lexical_types: Vec::new(),
             dst: Reg(1),
             func_id: bad.0,
             args: RegRange::new(Reg(0), 0),
@@ -165,6 +166,7 @@ fn context_fixture(inherit: bool, fail: bool) -> (VbcModule, FunctionId) {
         ]);
     }
     parent.push(I::Spawn {
+        lexical_types: Vec::new(),
         dst: Reg(1),
         func_id: worker.0,
         args: RegRange::new(Reg(0), 0),
@@ -333,6 +335,7 @@ fn nested_tasks_record_their_own_entry_not_their_parents_helpers() {
         "child_parent",
         &[
             I::Spawn {
+                lexical_types: Vec::new(),
                 dst: Reg(1),
                 func_id: leaf.0,
                 args: RegRange::new(Reg(0), 0),
@@ -350,6 +353,7 @@ fn nested_tasks_record_their_own_entry_not_their_parents_helpers() {
         "main",
         &[
             I::Spawn {
+                lexical_types: Vec::new(),
                 dst: Reg(1),
                 func_id: parent.0,
                 args: RegRange::new(Reg(0), 0),

@@ -31756,6 +31756,23 @@ impl VbcCodegen {
         Ok(ids)
     }
 
+    fn record_lexical_parameters(
+        &mut self, descriptor: &mut crate::module::FunctionDescriptor,
+        lexical_param_ids: &[crate::types::TypeParamId],
+    ) {
+        descriptor.is_generic = !lexical_param_ids.is_empty();
+        for &id in lexical_param_ids {
+            let name = self.ctx.current_generic_param_ids.iter()
+                .find(|(_, pid)| **pid == id.0).map(|(name, _)| name.clone())
+                .unwrap_or_else(|| format!("__generic_{}", id.0));
+            descriptor.type_params.push(crate::types::TypeParamDescriptor {
+                id,
+                name: crate::types::StringId(self.intern_string(&name)),
+                ..Default::default()
+            });
+        }
+    }
+
     /// Compiles a closure expression.
     ///
     /// Closures are compiled by:
@@ -32364,18 +32381,8 @@ impl VbcCodegen {
         descriptor.id = crate::module::FunctionId(func_id);
         descriptor.has_source_body = true;
         descriptor.owned_value_parameters = true;
-        descriptor.is_generic = !lexical_param_ids.is_empty();
         if is_async { descriptor.properties |= crate::types::PropertySet::ASYNC; }
-        for &id in lexical_param_ids {
-            let name = self.ctx.current_generic_param_ids.iter()
-                .find(|(_, pid)| **pid == id.0).map(|(name, _)| name.clone())
-                .unwrap_or_else(|| format!("__generic_{}", id.0));
-            descriptor.type_params.push(crate::types::TypeParamDescriptor {
-                id,
-                name: crate::types::StringId(self.intern_string(&name)),
-                ..Default::default()
-            });
-        }
+        self.record_lexical_parameters(&mut descriptor, lexical_param_ids);
         descriptor.register_count = register_count;
         descriptor.locals_count = all_params.len() as u16;
 
@@ -33489,15 +33496,10 @@ impl VbcCodegen {
     /// Creates an async task that executes the expression concurrently.
     /// Returns a task handle (future) that can be awaited.
     fn compile_spawn(&mut self, expr: &Expr) -> CodegenResult<Option<Reg>> {
-        // Cooperative scheduling: emit a Spawn instruction that defers execution.
-        // The task is registered but NOT executed until .await is called.
-        //
-
-        // If the spawned expression is a function call, emit a proper Spawn
-        // instruction with the function ID and arguments. Otherwise, fall back
-        // to compiling the expression inline (eager evaluation).
+        // Evaluate direct-call arguments at spawn time. A block executes in a lifted
+        // body with its own parameter owners and the creator's lexical witnesses.
         if let ExprKind::Call {
-            func: callee, args, ..
+            func: callee, args, type_args
         } = &expr.kind
             && let ExprKind::Path(ref path) = callee.kind
         {
@@ -33538,17 +33540,26 @@ impl VbcCodegen {
                 && let Some(func) = self
                     .ctx
                     .lookup_function_with_arity_in_scope(&func_name, args.len())
-                    .or_else(|| self.ctx.lookup_function_in_scope(&func_name))
+                    .or_else(|| self.ctx.lookup_function_in_scope(&func_name)).cloned()
             {
                 let func_id = func.id.0;
 
-                // Phase 1: Compile all argument expressions
+                if args.len() != func.param_count || args.len() > u8::MAX as usize {
+                    return Err(CodegenError::with_span(CodegenErrorKind::WrongArgumentCount {
+                        expected: func.param_count.min(u8::MAX as usize), found: args.len(), function: func_name,
+                    }, expr.span));
+                }
+                let contexts = self.contextual_call_parameters(&func, type_args, args)?;
+                self.stage_selected_closure_parameters(&func, args, type_args);
+                // Arguments are evaluated and handed off in the spawning frame.
                 let mut arg_results: Vec<Reg> = Vec::with_capacity(args.len());
-                for arg in args.iter() {
-                    let reg = self
-                        .compile_expr(arg)?
-                        .or_internal("spawn arg has no value")?;
-                    arg_results.push(reg);
+                for (index, argument) in args.iter().enumerate() {
+                    let start = self.ctx.instructions.len();
+                    let parameter = contexts.as_ref().and_then(|types| types.get(index)?.as_ref());
+                    let value = self.compile_call_operand(argument, parameter)?
+                        .or_internal("spawn argument has no value")?;
+                    let actual = self.copy_source_type(argument, value, start, self.ctx.instructions.len());
+                    arg_results.push(self.emit_owned_call_argument(&func, index, argument, value, actual.as_ref())?);
                 }
 
                 // Phase 2: Allocate consecutive fresh registers
@@ -33571,10 +33582,15 @@ impl VbcCodegen {
                     Reg(0)
                 };
 
+                let instantiation = self.infer_call_instantiation(func_id, None, args, type_args);
+                let lexical_types = self.apply_explicit_generic_args(Some(&func), type_args, instantiation)?
+                    .unwrap_or_default();
+                if lexical_types.len() != func.type_param_ids.len() {
+                    return Err(self.missing_call_witness(Some(func_id), lexical_types.len()));
+                }
                 let dst = self.ctx.alloc_temp();
                 self.ctx.emit(Instruction::Spawn {
-                    dst,
-                    func_id,
+                    dst, func_id, lexical_types,
                     args: RegRange {
                         start: args_start,
                         count: args.len() as u8,
@@ -33599,10 +33615,24 @@ impl VbcCodegen {
             if let Some(info) = self.ctx.lookup_var(var_name) {
                 capture_regs.push(info.reg);
                 capture_names.push((var_name.clone(), info.is_mutable));
-                capture_type_names.push(self.ctx.variable_type_names.get(var_name).cloned());
-                capture_types.push(self.ctx.registers.value_uses.captured_declaration(info));
+                let name = self.ctx.variable_type_names.get(var_name).cloned();
+                let declared = self.ctx.registers.value_uses.captured_declaration(info)
+                    .or_else(|| name.as_deref().and_then(|name| self.type_name_to_type_ref_mono(name)));
+                if owns_captures && declared.is_none() {
+                    return Err(CodegenError::with_span(CodegenErrorKind::TypeInference(
+                        format!("spawn capture `{var_name}` requires its source declaration").into(),
+                    ), expr.span));
+                }
+                capture_type_names.push(name);
+                capture_types.push(declared);
             }
         }
+
+        if capture_names.len() > u8::MAX as usize {
+            return Err(CodegenError::with_span(CodegenErrorKind::UnsupportedExpr(
+                "too many captured arguments for a spawned task".into()), expr.span));
+        }
+        let lexical_param_ids = self.current_callable_param_ids()?;
 
         // Step 2: Create synthetic spawn function
         let spawn_func_name = format!(
@@ -33617,10 +33647,10 @@ impl VbcCodegen {
 
         let param_names: Vec<String> = capture_names.iter().map(|(n, _)| n.clone()).collect();
         let info = super::FunctionInfo {
-            has_source_body: false,
+            has_source_body: owns_captures,
             foreign_declaration: None,
             callable_signature: None,
-            type_param_ids: Vec::new(),
+            type_param_ids: lexical_param_ids.clone(),
             explicit_type_param_ids: Vec::new(),
             id: crate::module::FunctionId(func_id),
             param_count: param_names.len(),
@@ -33685,11 +33715,13 @@ impl VbcCodegen {
             }
         }
         for (index, ty) in capture_types.iter().enumerate() {
-            if owns_captures && let Some(ty) = ty && !ty.is_generic() {
+            if owns_captures && let Some(ty) = ty {
                 self.establish_parameter_owner(Reg(index as u16), ty)?;
             }
         }
+        let start = self.ctx.instructions.len();
         let result = self.compile_expr(expr)?;
+        let result_type = self.declared_expression_result(expr, result, start, self.ctx.instructions.len());
         self.emit_parameter_return(result);
         let (spawn_instructions, register_count) = self.ctx.end_function();
 
@@ -33707,21 +33739,12 @@ impl VbcCodegen {
         descriptor.id = crate::module::FunctionId(func_id);
         descriptor.register_count = register_count;
         descriptor.locals_count = capture_names.len() as u16;
+        self.record_lexical_parameters(&mut descriptor, &lexical_param_ids);
         descriptor.has_source_body = owns_captures;
         descriptor.owned_value_parameters = owns_captures;
         for (i, pname) in param_names.iter().enumerate() {
             let pname_id = crate::types::StringId(self.intern_string(pname));
-            // A spawn frame has no lexical type-parameter roster. Keep concrete
-            // declarations intact in its ABI. The legacy untyped word fallback
-            // is never evidence for callable capture admission.
             let type_ref = capture_types[i].clone()
-                .or_else(|| capture_type_names[i].as_deref()
-                    .and_then(|name| self.type_name_to_type_ref_mono(name)))
-                .and_then(|ty| if ty.is_generic() {
-                    ty.base_type_id().map(crate::types::TypeRef::Concrete)
-                } else {
-                    Some(ty)
-                })
                 .unwrap_or(crate::types::TypeRef::Concrete(crate::types::TypeId::INT));
             descriptor.params.push(crate::module::ParamDescriptor {
                 name: pname_id,
@@ -33731,7 +33754,9 @@ impl VbcCodegen {
                 type_name: crate::types::StringId::EMPTY,
             });
         }
-        descriptor.return_type = crate::types::TypeRef::Concrete(crate::types::TypeId::INT);
+        if let Some(result_type) = result_type {
+            descriptor.return_type = result_type;
+        }
         let vbc_func = crate::module::VbcFunction::new(descriptor, spawn_instructions);
         self.functions.push(vbc_func);
 
@@ -33744,7 +33769,7 @@ impl VbcCodegen {
             for (i, &source) in capture_regs.iter().enumerate() {
                 let destination = Reg(first.0 + i as u16);
                 let declared = capture_types[i].as_ref();
-                let captured = if let Some(ty) = declared && !ty.is_generic() {
+                let captured = if let Some(ty) = declared {
                     let place = Expr::ident(verum_ast::Ident::new(capture_names[i].0.clone(), expr.span));
                     self.emit_declared_call_argument(Some(ty), &place, source, Some(ty))?
                 } else {
@@ -33760,8 +33785,8 @@ impl VbcCodegen {
 
         let dst = self.ctx.alloc_temp();
         self.ctx.emit(Instruction::Spawn {
-            dst,
-            func_id,
+            dst, func_id,
+            lexical_types: lexical_param_ids.into_iter().map(crate::types::TypeRef::Generic).collect(),
             args: RegRange {
                 start: args_start,
                 count: capture_regs.len() as u8,

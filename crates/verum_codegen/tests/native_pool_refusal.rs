@@ -656,3 +656,14 @@ mod native {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[path = "support/source_image.rs"]
+mod source_image;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_deferred_generic_call_runs_its_specialized_worker() {
+    let source = include_str!("../../verum_vbc/tests/fixtures/deferred_generic_spawn.vr");
+    source_image::run(source);
+}

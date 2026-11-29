@@ -362,3 +362,24 @@ fn a_spawned_reference_observes_the_referent_until_its_owner_drops_it() {
         assert_eq!(run(source, bootstrap), 7);
     }
 }
+
+#[test]
+fn a_direct_spawn_moves_an_owned_argument_and_observes_a_borrowed_one() {
+    let source = r#"
+        fn observe(handle: &Handle) -> Int { handle.digit }
+        fn consume(handle: Handle) -> Int { handle.digit }
+        async fn probe() -> Int {
+            let mut count = Count { value: 0 };
+            let handle = Handle { counter: &mut count, digit: 7 };
+            let borrowed = spawn observe(&handle);
+            if borrowed.await != 7 || count.value != 0 { return -1; }
+            let owned = spawn consume(handle);
+            if count.value != 0 { return -2; }
+            let digit = owned.await;
+            count.value * 10 + digit
+        }
+    "#;
+    for bootstrap in [false, true] {
+        assert_eq!(run(source, bootstrap), 77);
+    }
+}

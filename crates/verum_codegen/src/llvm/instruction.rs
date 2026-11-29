@@ -6408,7 +6408,14 @@ fn lower_instruction_impl<'ctx>(
         // Performance: spawn dispatches to global thread pool (~100ns) instead of
         // creating a new OS thread per task (~50μs). Pool is lazily initialized
         // with num_cpus workers on first spawn. Work-stealing deque per worker.
-        Instruction::Spawn { dst, func_id, args } => lower_spawn(ctx, *dst, *func_id, args),
+        Instruction::Spawn { dst, func_id, args, lexical_types } => {
+            if !lexical_types.is_empty() {
+                return Err(LlvmLoweringError::UnsupportedInstruction(
+                    "deferred generic spawn requires its specialized target".into(),
+                ));
+            }
+            lower_spawn(ctx, *dst, *func_id, args)
+        }
 
         Instruction::Await { dst, task } => {
             // Pool await: spin-wait on done flag, load result, dealloc handle.
@@ -30392,6 +30399,9 @@ fn lower_extended<'ctx>(
     use verum_vbc::instruction::ExtendedSubOpcode;
 
     match ExtendedSubOpcode::from_byte(sub_op) {
+        Some(ExtendedSubOpcode::SpawnWitnessed) => Err(LlvmLoweringError::unsupported(
+            "generic spawn requires its decoded target and type arguments",
+        )),
         Some(ExtendedSubOpcode::Reserved) => {
             // No-op anchor — encoders shouldn't emit, but tolerate.
             Ok(())

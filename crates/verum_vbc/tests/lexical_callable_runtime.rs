@@ -100,3 +100,49 @@ fn malformed_lexical_wire_counts_and_markers_refuse() {
     bytes.pop();
     assert!(verum_vbc::bytecode::decode_instructions(&bytes).is_err());
 }
+
+#[test]
+fn spawn_validates_scope_arity_and_wire_version_before_enqueuing() {
+    fn module(lexical_types: Vec<TypeRef>) -> VbcModule {
+        let mut module = VbcModule::new("spawn_scope".into());
+        add(&mut module, "creator", &[], &[
+            Instruction::Spawn { dst: Reg(1), func_id: 1, lexical_types, args: RegRange::new(Reg(0), 0) },
+            Instruction::Await { dst: Reg(0), task: Reg(1) },
+            Instruction::Ret { value: Reg(0) },
+        ]);
+        add(&mut module, "consumer", &[7], &[
+            Instruction::TypeLayout { dst: Reg(0), type_ref: TypeRef::Generic(TypeParamId(7)),
+                property: LayoutProperty::Size },
+            Instruction::Ret { value: Reg(0) },
+        ]);
+        deserialize_module(&serialize_module(&module).unwrap()).unwrap()
+    }
+    for args in [
+        Vec::new(), vec![TypeRef::Concrete(TypeId::INT); 2], vec![TypeRef::Generic(TypeParamId(7))],
+    ] {
+        let invalid = module(args);
+        assert!(verum_vbc::validate::validate_module(&invalid).is_err());
+        let mut vm = Interpreter::new(Arc::new(invalid));
+        assert!(vm.execute_function(FunctionId(0)).is_err());
+        assert_eq!(vm.state.tasks.len(), 0);
+    }
+    let valid = module(vec![TypeRef::Concrete(TypeId::BOOL)]);
+    verum_vbc::validate::validate_module(&valid).unwrap();
+    let mut old = valid.clone();
+    old.header.version_minor = verum_vbc::format::WITNESSED_SPAWN_VERSION - 1;
+    assert!(verum_vbc::validate::validate_module(&old).is_err());
+    let mut vm = Interpreter::new(Arc::new(valid));
+    assert_eq!(vm.execute_function(FunctionId(0)).unwrap().as_i64(), 1);
+
+    let ordinary = Instruction::Spawn { dst: Reg(0), func_id: 1,
+        lexical_types: Vec::new(), args: RegRange::new(Reg(0), 0) };
+    let mut bytes = Vec::new();
+    encode_instruction(&ordinary, &mut bytes);
+    assert_eq!(bytes, [0xA0, 0, 1, 0, 0]);
+    assert_eq!(verum_vbc::bytecode::decode_instructions(&bytes).unwrap(), [ordinary]);
+    let header = [verum_vbc::Opcode::Extended.to_byte(),
+        verum_vbc::instruction::ExtendedSubOpcode::SpawnWitnessed.to_byte(), 0, 1];
+    for tail in [&[0][..], &[0x80, 0x80, 4], &[1]] {
+        assert!(verum_vbc::bytecode::decode_instructions(&[&header[..], tail].concat()).is_err());
+    }
+}

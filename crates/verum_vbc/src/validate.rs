@@ -1044,6 +1044,26 @@ impl<'a> Validator<'a> {
                 self.validate_call_witnesses(type_args, func);
                 self.check_reg_range(*args, max_reg, &func_name);
             }
+            Instruction::Spawn { dst, func_id, args, lexical_types } => {
+                if let Some(target) = self.call_target(*func_id, function_count) {
+                    self.check_call_arity(target, u32::from(args.count), &func_name);
+                    if self.module.get_function(crate::FunctionId(target))
+                        .is_some_and(|function| function.type_params.len() != lexical_types.len())
+                    {
+                        self.errors.push(VbcError::InvalidInstructionEncoding {
+                            offset: instr_start, reason: "spawn witness count differs from target declaration".into(),
+                        });
+                    }
+                }
+                if !lexical_types.is_empty() && self.module.header.version_minor < crate::format::WITNESSED_SPAWN_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "deferred spawn witnesses require VBC 2.78".into(),
+                    });
+                }
+                self.validate_call_witnesses(lexical_types, func);
+                self.check_reg(*dst, max_reg, &func_name);
+                self.check_reg_range(*args, max_reg, &func_name);
+            }
             Instruction::TailCall { func_id, args } => {
                 if let Some(target) = self.call_target(*func_id, function_count) {
                     self.check_call_arity(target, args.count as u32, &func_name);

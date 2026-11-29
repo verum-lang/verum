@@ -176,7 +176,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.75 retains the implementation scope of protocols with zero type parameters.
 /// VBC 2.76 carries a runtime panic's source site through a typed catch.
 /// VBC 2.77 carries the consumer signature on stored callable invocations.
-pub const VERSION_MINOR: u16 = 77;
+/// VBC 2.78 carries the callee's generic arguments across deferred spawn.
+pub const VERSION_MINOR: u16 = 78;
+pub const WITNESSED_SPAWN_VERSION: u16 = 78;
 /// The expected signature travels with indirect calls across mutable storage.
 pub const TYPED_CALLABLE_VERSION: u16 = 77;
 pub const PANIC_SITE_VERSION: u16 = 76;

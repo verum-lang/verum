@@ -176,7 +176,8 @@ pub(super) fn discover_with_limit(
         // the call generic. Check before canonicalization can defer the edge.
         let operands = match instr {
             Instruction::CallG { type_args, .. } | Instruction::SetCallWitness { type_args } => type_args.as_slice(),
-            Instruction::NewClosure { lexical_types, .. } => lexical_types.as_slice(),
+            Instruction::NewClosure { lexical_types, .. }
+            | Instruction::Spawn { lexical_types, .. } => lexical_types.as_slice(),
             Instruction::BindProtocolReceiver { receiver, application } => {
                 super::substitution::validate_witness_shape(application).map_err(super::SpecializationError::from)?;
                 std::slice::from_ref(receiver)
@@ -305,16 +306,17 @@ pub(super) fn concrete_call(
     instr: &Instruction,
     base: u32,
 ) -> Option<(FunctionId, Vec<TypeRef>)> {
-    let (func_id, type_args, closure) = match instr {
+    let (func_id, type_args, requires_full_roster) = match instr {
         Instruction::CallG { func_id, type_args, .. } => (func_id, type_args, false),
-        Instruction::NewClosure { func_id, lexical_types, .. } => (func_id, lexical_types, true),
+        Instruction::NewClosure { func_id, lexical_types, .. }
+        | Instruction::Spawn { func_id, lexical_types, .. } => (func_id, lexical_types, true),
         _ => return None,
     };
     let callee = call_target(module, *func_id, base)?;
     let func = module.get_function(callee)?;
     // Creation operands are always compact declaration-ordered arguments,
     // unlike legacy CallG padding. Missing or surplus entries are not an edge.
-    if closure && (type_args.is_empty() || type_args.len() != func.type_params.len()) {
+    if requires_full_roster && (type_args.is_empty() || type_args.len() != func.type_params.len()) {
         return None;
     }
     if func.bytecode_length == 0

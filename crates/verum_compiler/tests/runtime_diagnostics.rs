@@ -150,7 +150,7 @@ fn actual_entry_retains_a_detached_task_failure_in_the_same_measurement_capture(
         Instruction::Ret { value: Reg(1) },
     ]);
     add_function(&mut module, "main", &[
-        Instruction::Spawn { dst: Reg(1), func_id: child.0, args: RegRange::new(Reg(0), 0) },
+        Instruction::Spawn { dst: Reg(1), func_id: child.0, lexical_types: Vec::new(), args: RegRange::new(Reg(0), 0) },
         Instruction::AsyncYield,
         Instruction::LoadSmallI { dst: Reg(0), value: 0 },
         Instruction::Ret { value: Reg(0) },

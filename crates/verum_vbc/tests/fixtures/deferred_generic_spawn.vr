@@ -1,0 +1,25 @@
+type Sample is protocol { fn sample(&self) -> Int; };
+type A is { digit: Int };
+type B is { digit: Int };
+implement Sample for A { fn sample(&self) -> Int { self.digit + 10 } }
+implement Sample for B { fn sample(&self) -> Int { self.digit + 20 } }
+fn measure<T: Sample>(value: T) -> Int { value.sample() }
+async fn block<T: Sample>(value: T) -> Int {
+    let task = spawn { value.sample() };
+    task.await
+}
+async fn direct<T: Sample>(value: T) -> Int {
+    let task = spawn measure<T>(value);
+    task.await
+}
+async fn probe() -> Int {
+    let a = block(A { digit: 1 }).await;
+    let b = block(B { digit: 2 }).await;
+    let c = direct(A { digit: 3 }).await;
+    let d = direct(B { digit: 4 }).await;
+    a * 1000000 + b * 10000 + c * 100 + d
+}
+
+async fn main() -> Int {
+    if probe().await == 11221324 { 73 } else { 1 }
+}

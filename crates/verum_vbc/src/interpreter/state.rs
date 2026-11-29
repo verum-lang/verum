@@ -1546,6 +1546,13 @@ pub enum TaskStatus {
     Failed,
 }
 
+/// The spawning frame proves the parameter handoff and closes the target's type arguments.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SpawnCall {
+    pub parameters_checked: bool,
+    pub witnesses: Box<[crate::types::TypeRef]>,
+}
+
 /// An async task.
 #[derive(Debug, Clone)]
 pub struct Task {
@@ -1563,6 +1570,7 @@ pub struct Task {
     pub result: Option<Value>,
     /// Original execution failure for observers that arrive after a scheduler turn.
     pub(super) error: Option<Box<InterpreterError>>,
+    pub(crate) call: SpawnCall,
     /// Deferred argument values (for cooperative scheduling).
     /// Stored at spawn time, consumed when the task is actually executed.
     pub arg_values: Vec<Value>,
@@ -1651,6 +1659,7 @@ impl TaskQueue {
             saved_pc: 0,
             result: None,
             error: None,
+            call: SpawnCall::default(),
             arg_values: Vec::new(),
             closure_val: None,
             saved_contexts: Vec::new(),
@@ -1676,6 +1685,12 @@ impl TaskQueue {
         args: Vec<Value>,
         contexts: Vec<ContextEntry>,
     ) -> TaskId {
+        self.spawn_function(func_id, args, contexts, SpawnCall::default())
+    }
+
+    pub(crate) fn spawn_function(
+        &mut self, func_id: FunctionId, args: Vec<Value>, contexts: Vec<ContextEntry>, call: SpawnCall,
+    ) -> TaskId {
         let id = TaskId(self.next_id);
         self.next_id += 1;
 
@@ -1687,6 +1702,7 @@ impl TaskQueue {
             saved_pc: 0,
             result: None,
             error: None,
+            call,
             arg_values: args,
             closure_val: None,
             saved_contexts: contexts,
@@ -1721,6 +1737,7 @@ impl TaskQueue {
             saved_pc: 0,
             result: None,
             error: None,
+            call: SpawnCall::default(),
             arg_values: Vec::new(),
             closure_val: Some(closure_val),
             saved_contexts: contexts,
@@ -1815,7 +1832,7 @@ impl TaskQueue {
     }
 
     /// Takes the execution info from a pending task, marking it as Running.
-    /// Returns (func_id, arg_values, closure_val) or None if the task is not pending.
+    /// Returns the target, arguments, closure and inherited contexts recorded at spawn time.
     #[allow(clippy::type_complexity)]
     pub fn take_task_exec_info(
         &mut self,

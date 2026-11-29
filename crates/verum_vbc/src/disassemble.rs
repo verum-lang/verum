@@ -718,11 +718,12 @@ fn write_instruction(
         GenHasNext { dst, generator } => write!(out, "GEN_HAS   {}, {}", r(dst), r(generator)),
 
         // ── Async ──
-        Spawn { dst, func_id, args } => write!(
+        Spawn { dst, func_id, args, lexical_types } => write!(
             out,
-            "SPAWN     {}, {} {}",
+            "SPAWN     {}, {}{} {}",
             r(dst),
             func_name(module, *func_id),
+            if lexical_types.is_empty() { String::new() } else { format!("<{lexical_types:?}>") },
             reg_range(args)
         ),
         Await { dst, task } => write!(out, "AWAIT     {}, {}", r(dst), r(task)),

@@ -697,10 +697,19 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
         // ====================================================================
         // Async
         // ====================================================================
-        Instruction::Spawn { dst, func_id, args } => {
-            output.push(Opcode::Spawn.to_byte());
+        Instruction::Spawn { dst, func_id, lexical_types, args } => {
+            if lexical_types.is_empty() {
+                output.push(Opcode::Spawn.to_byte());
+            } else {
+                output.push(Opcode::Extended.to_byte());
+                output.push(ExtendedSubOpcode::SpawnWitnessed.to_byte());
+            }
             encode_reg(*dst, output);
             encode_varint(*func_id as u64, output);
+            if !lexical_types.is_empty() {
+                encode_varint(lexical_types.len() as u64, output);
+                for ty in lexical_types { encode_type_ref(ty, output); }
+            }
             encode_reg_range(*args, output);
         }
 
@@ -4307,7 +4316,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
             let dst = decode_reg(data, offset)?;
             let func_id = decode_varint(data, offset)? as u32;
             let args = decode_reg_range(data, offset)?;
-            Ok(Instruction::Spawn { dst, func_id, args })
+            Ok(Instruction::Spawn { dst, func_id, lexical_types: Vec::new(), args })
         }
 
         Opcode::Await => {
@@ -5400,6 +5409,19 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
             // `Instruction::Extended { sub_op, operands: vec![] }`.
             let sub_op = decode_u8(data, offset)?;
             match ExtendedSubOpcode::from_byte(sub_op) {
+                Some(ExtendedSubOpcode::SpawnWitnessed) => {
+                    let dst = decode_reg(data, offset)?;
+                    let func_id = u32::try_from(decode_varint(data, offset)?)
+                        .map_err(|_| VbcError::Deserialization("invalid spawn target".into()))?;
+                    let count = decode_varint(data, offset)?;
+                    if !(1..=u64::from(u16::MAX)).contains(&count) {
+                        return Err(VbcError::Deserialization("invalid spawn witness count".into()));
+                    }
+                    let mut lexical_types = decode_vec_with_capacity(count as usize, data, *offset);
+                    for _ in 0..count { lexical_types.push(decode_type_ref(data, offset)?); }
+                    let args = decode_reg_range(data, offset)?;
+                    Ok(Instruction::Spawn { dst, func_id, lexical_types, args })
+                }
                 Some(kind @ (ExtendedSubOpcode::NewClosureTyped | ExtendedSubOpcode::NewClosureWitnessed)) => {
                     let dst = decode_reg(data, offset)?;
                     let func_id = decode_varint(data, offset)? as u32;
@@ -7705,6 +7727,7 @@ mod tests {
     #[test]
     fn test_spawn_await_roundtrip() {
         test_roundtrip(&Instruction::Spawn {
+            lexical_types: Vec::new(),
             dst: Reg(0),
             func_id: 42,
             args: RegRange::new(Reg(1), 2),
