@@ -985,8 +985,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         };
         self.native_calls.clear();
         *self.callable_entries.get_mut() = Default::default();
-        if vbc_module.functions.iter().filter_map(|function| function.instructions.as_ref())
-            .flatten().any(|op| matches!(op, Instruction::CallClosureTyped { .. })) {
+        if vbc_module.header.version_minor >= verum_vbc::format::TYPED_CALLABLE_VERSION
+            && vbc_module.functions.iter().filter_map(|function| function.instructions.as_ref())
+                .flatten().any(|op| matches!(op, Instruction::CallClosureTyped { .. } | Instruction::NewClosure { .. })) {
             self.callable_entries.get_mut().registry = Some(super::callable_registry::Registry::emit(&self.module)?);
         }
         // Phase 0.4: Pre-declare every POSIX syscall under the
