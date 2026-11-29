@@ -1091,7 +1091,8 @@ impl super::VbcCodegen {
             if self.ctx.is_raw_pointer(binding.reg) {
                 continue;
             }
-            if self.binding_is_declared_reference(&binding) {
+            if binding.pattern_alias == Some(super::registers::PatternAlias::Scrutinee)
+                || self.binding_is_declared_reference(&binding) {
                 continue;
             }
             let declared = self.ctx.registers.value_uses.active.get(&binding.reg)

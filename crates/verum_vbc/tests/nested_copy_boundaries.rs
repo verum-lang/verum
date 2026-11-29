@@ -200,6 +200,64 @@ fn a_consuming_call_takes_only_its_selected_temporary_field_on_that_edge() {
 }
 
 #[test]
+fn an_early_return_hands_off_one_temporary_field_and_drops_its_sibling() {
+    run(r#"
+        mount core.base.protocols.Drop;
+        static mut dropped: Int = 0;
+        type affine Ticket is { weight: Int };
+        implement Drop for Ticket { fn drop(&mut self) { dropped = dropped + self.weight; } }
+        type Batch<T> is Pair(T, T) | Closed;
+        type Choice<T> is Value(T) | Empty;
+        fn next(open: Bool) -> Batch<Ticket> {
+            if open { Batch.Pair(Ticket { weight: 7 }, Ticket { weight: 66 }) }
+            else { Batch.Closed }
+        }
+        fn select_one(open: Bool) -> Choice<Ticket> {
+            match next(open) {
+                Batch.Pair(chosen, sibling) => {
+                    assert_eq(sibling.weight, 66);
+                    return Choice.Value(chosen);
+                },
+                Batch.Closed => {},
+            };
+            Choice.Empty
+        }
+        fn probe() -> Int {
+            dropped = 0;
+            assert(select_one(false) is Choice.Empty);
+            assert_eq(dropped, 0);
+            {
+                let selected: Choice<Ticket> = select_one(true);
+                assert_eq(dropped, 66);
+                match &selected {
+                    Choice.Value(ticket) => assert_eq(ticket.weight, 7),
+                    _ => panic("missing selection"),
+                };
+            }
+            dropped
+        }
+    "#);
+}
+
+#[test]
+fn an_early_return_cannot_repackage_a_borrowed_variant_field() {
+    let source = r#"
+        type affine Ticket is { weight: Int };
+        type Batch is Pair(Ticket, Ticket) | Closed;
+        fn first(input: &Batch) -> Batch {
+            match *input {
+                Batch.Pair(a, b) => return Batch.Pair(b, a),
+                _ => {},
+            };
+            Batch.Closed
+        }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let error = VbcCodegen::new().compile_module(&ast).expect_err("the borrowed shell owns both fields");
+    assert!(error.to_string().contains("owned") || error.to_string().contains("affine return"), "{error}");
+}
+
+#[test]
 fn nested_named_variant_fields_transfer_by_declaration_and_only_on_the_selected_edge() {
     run(r#"
         mount core.base.protocols.Drop;

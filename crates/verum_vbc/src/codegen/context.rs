@@ -2252,7 +2252,12 @@ impl CodegenContext {
                 if parent != field.owner { self.free_temp(parent); }
                 parent = next;
             }
-            self.emit(slot.clear(parent, source));
+            // The payload slot receives Unit. Its former binding keeps its
+            // declared affine type for the other control-flow edges.
+            let retired = self.alloc_temp();
+            self.emit(Instruction::LoadUnit { dst: retired });
+            self.emit(slot.clear(parent, retired));
+            self.free_temp(retired);
             if parent != field.owner { self.free_temp(parent); }
         }
     }

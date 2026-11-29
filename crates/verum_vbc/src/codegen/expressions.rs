@@ -19515,6 +19515,14 @@ impl VbcCodegen {
         let retires_owner = returning_parameter == Some(scrutinee_reg) || temporary;
         let mut can_transfer = retires_owner
             && scrutinee_type.as_ref().is_some_and(|ty| self.can_extract_sum_field(ty));
+        let owned_shell = scrutinee_type.as_ref().filter(|ty| temporary
+            && !matches!(ty, crate::TypeRef::Reference { .. })
+            && ty.base_type_id().and_then(|id| self.type_by_id(id))
+                .is_some_and(|decl| decl.kind == crate::types::TypeKind::Sum));
+        let scrutinee_reg = if let Some(ty) = owned_shell {
+            self.ctx.enter_scope();
+            self.own_pattern_subject(scrutinee_reg, ty)
+        } else { scrutinee_reg };
 
         // Record the scrutinee's static type (+ tuple element types, +
         // Heap<T>/Shared<T> unwrap) for the payload-type inference in
@@ -19648,7 +19656,12 @@ impl VbcCodegen {
         // Restore previous scrutinee type
         self.exit_scrutinee_type_for_bind(bind_prev);
 
-        self.retire_observed_operand(scrutinee, scrutinee_reg, scrutinee_type.as_ref());
+        if let Some(ty) = owned_shell {
+            self.emit_local_drop(scrutinee_reg, Some(ty));
+            self.ctx.exit_scope(false);
+        } else {
+            self.retire_observed_operand(scrutinee, scrutinee_reg, scrutinee_type.as_ref());
+        }
 
         Ok(Some(result))
     }
