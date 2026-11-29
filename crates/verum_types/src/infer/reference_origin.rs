@@ -982,10 +982,10 @@ impl TypeChecker {
             // An incoming reference already outlives the caller's local storage.
             // Ask for the selected implementation when an argument could lend
             // an owned local or expression temporary to the result.
-            if receiver.is_some() && argument_origins.iter().any(|origin|
+            if argument_origins.iter().any(|origin|
                 self.ctx.env.dropping_loan_storage(origin.binding, true, self.closure_return_depth()).is_some())
             {
-                let used = returned_parameters.get_or_insert_with(|| self.checked_method_return_parameters(span));
+                let used = returned_parameters.get_or_insert_with(|| self.checked_return_parameters(span, receiver.is_some()));
                 if used.as_ref().and_then(|inputs| inputs.get(index)) == Some(&false) { continue; }
             }
             for origin in argument_origins {

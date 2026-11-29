@@ -108,6 +108,33 @@ fn copied_payload_return_does_not_borrow_the_local_container_or_lookup_key() {
 }
 
 #[test]
+fn free_lookup_preserves_only_proved_input_loans_across_modules() {
+    for (found, missing, accepted) in [
+        ("&row.value", "&row.value", true),
+        ("key", "&row.value", false),
+        ("&row.value", "key", false),
+    ] {
+        let provider = format!("public type Row is {{ value:Text }};
+            public fn lookup<'a>(row:&'a Row,key:&Text)->&'a Text {{
+                if row.value == *key {{ return {found}; }}
+                {missing}
+            }}");
+        let errors = imported_diagnostics([
+            ("rows", provider.into()),
+            ("consumer", "mount rows.{Row, lookup}; fn query(row:&Row)->&Text {
+                let key = \"search\"; lookup(row, &key)
+            }".into()),
+        ]);
+        if accepted {
+            assert!(errors.is_empty(), "{errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains("key") && e.contains("does not live long enough")),
+                "{found} / {missing}: {errors:?}");
+        }
+    }
+}
+
+#[test]
 fn shared_lookup_returns_only_the_inputs_reached_by_its_return_paths() {
     for (found, missing, accepted) in [
         ("&self.value", "&self.value", true),
