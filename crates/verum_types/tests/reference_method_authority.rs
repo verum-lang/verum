@@ -34,6 +34,32 @@ fn errors(source: &str, providers: &[(&str, &str)]) -> List<Text> {
 }
 
 #[test]
+fn a_missing_method_names_the_parameter_that_requires_its_declaration() {
+    let bounds = r#"
+        public type Shape is protocol { fn shape(&self) -> Int; };
+        public type Duplicate is protocol { fn copy_value(&self) -> Self; };
+    "#;
+    let accepted = errors(r#"
+        mount geometry.{Shape, Duplicate};
+        fn dimensions<Input: Shape>(x: &Input) -> Int { x.shape() }
+        fn duplicate<Key: Duplicate>(x: &Key) -> Key { x.copy_value() }
+    "#, &[("geometry", bounds)]);
+    assert!(accepted.is_empty(), "{accepted:?}");
+
+    for (source, parameter, method) in [
+        ("fn probe<Input>(x: &Input) -> Int { x.shape() }", "Input", "shape"),
+        ("fn probe<Key, Other>(x: Key, spare: Other) -> Key { x.clone() }", "Key", "clone"),
+        ("mount geometry.Duplicate; fn probe<Key, Other: Duplicate>(x: Key, spare: Other) -> Key { x.copy_value() }", "Key", "copy_value"),
+        ("type Sample<Model> is { item: Model }; implement<Model> Sample<Model> { fn probe(&self) -> Int { self.item.shape() } }", "Model", "shape"),
+    ] {
+        let refused = errors(source, &[("geometry", bounds)]);
+        assert!(refused.iter().any(|error| error.contains("MethodNotFound")
+            && error.contains(&format!("ty: Text {{ inner: \"{parameter}\" }}"))
+            && error.contains(&format!("method: Text {{ inner: \"{method}\" }}"))), "{refused:?}");
+    }
+}
+
+#[test]
 fn declared_inherent_metadata_names_keep_their_result_and_receiver() {
     for name in ["capabilities", "generation", "epoch", "stored_generation", "epoch_caps", "is_valid", "can_read", "can_write", "raw_ptr", "header_size", "allocation_generation", "to_checked", "to_unsafe", "as_ref", "is_null"] {
         for reference in ["&", "&checked ", "&unsafe "] {

@@ -408,6 +408,10 @@ impl Unifier {
             .unwrap_or_else(|| Type::Var(var).to_text())
     }
 
+    pub(crate) fn diagnostic_type(&self, ty: &Type) -> Text {
+        ty.diagnostic_text_with_parameters(&|var| self.rigid_vars.get(&var).map(|entry| &entry.name))
+    }
+
     /// Whether a rigid parameter carries a protocol or structural bound.
     fn rigid_is_bounded(&self, var: TypeVar) -> bool {
         self.rigid_vars

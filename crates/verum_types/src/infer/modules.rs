@@ -22418,7 +22418,7 @@ impl TypeChecker {
     ) -> Result<InferResult> {
         if specialization_rejected {
             return Err(TypeError::MethodNotFound {
-                ty: recv_ty.to_string().into(),
+                ty: self.unifier.diagnostic_type(&recv_ty),
                 method: method.name.clone(),
                 span,
                 did_you_mean: None,
@@ -22516,7 +22516,7 @@ impl TypeChecker {
                         if let Maybe::Some(proto) = checker.get_protocol(&proto_name) {
                             if proto.methods.contains_key(&method_name_for_hint) {
                                 return Err(TypeError::MethodNotFound {
-                                    ty: recv_ty.to_text(),
+                                    ty: self.unifier.diagnostic_type(&recv_ty),
                                     method: method.name.as_str().to_text(),
                                     span,
                                     did_you_mean: verum_common::Maybe::Some(
@@ -22580,7 +22580,7 @@ impl TypeChecker {
             None
         };
         return Err(TypeError::MethodNotFound {
-            ty: recv_ty.to_text(),
+            ty: self.unifier.diagnostic_type(&recv_ty),
             method: method.name.as_str().to_text(),
             span,
             did_you_mean,

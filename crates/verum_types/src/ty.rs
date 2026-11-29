@@ -2934,24 +2934,32 @@ impl Type {
     /// Human-readable type evidence for diagnostics, including unknown callable
     /// properties. This is not source syntax or a descriptor serialization.
     pub fn diagnostic_text(&self) -> Text {
-        format!("{}", TypeDisplay { ty: self, diagnostic: true }).into()
+        format!("{}", TypeDisplay { ty: self, diagnostic: true, parameter_name: None }).into()
+    }
+
+    pub(crate) fn diagnostic_text_with_parameters<'a>(
+        &'a self,
+        parameter_name: &'a dyn Fn(TypeVar) -> Option<&'a Text>,
+    ) -> Text {
+        format!("{}", TypeDisplay { ty: self, diagnostic: true, parameter_name: Some(parameter_name) }).into()
     }
 }
 
 struct TypeDisplay<'a> {
     ty: &'a Type,
     diagnostic: bool,
+    parameter_name: Option<&'a dyn Fn(TypeVar) -> Option<&'a Text>>,
 }
 
 impl<'a> TypeDisplay<'a> {
     fn child(&self, ty: &'a Type) -> Self {
-        Self { ty, diagnostic: self.diagnostic }
+        Self { ty, diagnostic: self.diagnostic, parameter_name: self.parameter_name }
     }
 }
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        TypeDisplay { ty: self, diagnostic: false }.fmt(f)
+        TypeDisplay { ty: self, diagnostic: false, parameter_name: None }.fmt(f)
     }
 }
 
@@ -3001,7 +3009,10 @@ impl fmt::Display for TypeDisplay<'_> {
             Type::Float => write!(f, "Float"),
             Type::Char => write!(f, "Char"),
             Type::Text => write!(f, "Text"),
-            Type::Var(v) => write!(f, "{}", v),
+            Type::Var(v) => match self.parameter_name.and_then(|name| name(*v)) {
+                Some(name) => write!(f, "{name}"),
+                None => write!(f, "{v}"),
+            },
             Type::RecordField { slot, receiver, .. } => {
                 if let Some(receiver) = receiver {
                     write!(f, "{receiver}.")?;
