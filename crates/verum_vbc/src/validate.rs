@@ -267,7 +267,7 @@ impl<'a> Validator<'a> {
             let Some(application) = &row.application else { continue };
             if row.source_implementation.is_none() || self.module.get_type(TypeId(row.protocol.0))
                 .is_none_or(|protocol| protocol.kind != crate::types::TypeKind::Protocol
-                    || application.arguments.is_empty() || protocol.type_params.len() != application.arguments.len())
+                    || protocol.type_params.len() != application.arguments.len())
             {
                 self.errors.push(VbcError::Deserialization("applied implementation lacks its declared protocol arguments".into()));
             }

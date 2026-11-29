@@ -1039,7 +1039,9 @@ impl<'a> Deserializer<'a> {
              scope.copy_from_slice(self.data.get(self.offset..self.offset + 32).ok_or_else(|| VbcError::eof(self.offset, 32))?);
              self.offset += 32;
              let count = decode_varint(self.data, &mut self.offset)?;
-             if count == 0 || count > MAX_TYPE_REF_INSTANTIATION_ARGS as u64 {
+             let supports_nullary = self.header.as_ref().is_some_and(|header|
+                 header.version_minor >= crate::format::NULLARY_IMPLEMENTATION_SCOPE_VERSION);
+             if (!supports_nullary && count == 0) || count > MAX_TYPE_REF_INSTANTIATION_ARGS as u64 {
                  return Err(VbcError::Deserialization("invalid applied protocol type argument count".into()));
              }
              let mut arguments = Vec::with_capacity(count as usize);

@@ -45,8 +45,12 @@ impl VbcCodegen {
     pub(super) fn retained_implementation_application(
         &self, application: &ProtocolApplication, definition: Option<crate::module::SourceDefinitionIdentity>,
     ) -> Option<crate::types::ImplementationApplication> {
-        let TypeRef::Instantiated { args, .. } = self.declared_protocol_application(application)? else { return None; };
-        Some(crate::types::ImplementationApplication { scope: definition?.implementation_scope?, arguments: args })
+        let arguments = match self.declared_protocol_application(application)? {
+            TypeRef::Instantiated { args, .. } => args,
+            TypeRef::Concrete(_) => Vec::new(),
+            _ => return None,
+        };
+        Some(crate::types::ImplementationApplication { scope: definition?.implementation_scope?, arguments })
     }
 
     pub(super) fn protocol_application_parts(ty: &Type) -> CodegenResult<(&Path, &[GenericArg])> {

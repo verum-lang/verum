@@ -49,7 +49,8 @@ fn protocol_instance_methods_bind_the_receivers_and_methods_own_arguments() {
         let ast = Parser::new(source).parse_module().unwrap();
         let module = lower(&ast, bootstrap).unwrap();
         let wire = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
-        for module in [module, wire] {
+        let legacy = decode_previous_protocol_format(module.clone());
+        for module in [module, wire, legacy] {
             let entry = module.find_function_by_name("forwarding.probe").unwrap();
             let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
             assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(36));
@@ -64,6 +65,64 @@ fn protocol_instance_methods_bind_the_receivers_and_methods_own_arguments() {
             assert!(error.contains(diagnostic), "{error}");
         }
     }
+}
+
+#[test]
+fn a_generic_method_of_a_nullary_protocol_requires_its_implementations_scope() {
+    let ast = Parser::new(r#"
+        type Port is protocol { fn send<T>(&self, packet: &T) -> Int; };
+        type Distractor is protocol { fn send<T>(&self, packet: &T) -> Int; };
+        type Server is {};
+        implement Distractor for Server { fn send<T>(&self, packet: &T) -> Int { 0 } }
+        implement Port for Server {
+            fn send<T>(&self, packet: &T) -> Int { if T.id == Int.id { 73 } else { 0 } }
+        }
+        fn forward<H: Port>(handler: &H) -> Int { handler.send(&13) }
+        fn probe() -> Int { let server = Server {}; forward(&server) }
+    "#).parse_module().unwrap();
+    for bootstrap in [false, true] {
+        let source = lower(&ast, bootstrap).unwrap();
+        let bytes = serialize_module(&source).unwrap();
+        let wire = deserialize_module(&bytes).unwrap();
+        let entry = source.find_function_by_name("forwarding.probe").unwrap();
+        let find_type = |name| source.types.iter()
+            .find(|ty| source.get_string(ty.name) == Some(name)).unwrap().id;
+        let (server, port, distractor) = (find_type("Server"), find_type("Port"), find_type("Distractor"));
+        for module in [source.clone(), wire] {
+            let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+        }
+        let mut tampered = source.clone();
+        let owner = tampered.types.iter_mut().find(|ty| ty.id == server).unwrap();
+        let foreign = owner.protocols.iter().find(|row| row.protocol.0 == distractor.0).unwrap().methods[0];
+        let row = owner.protocols.iter_mut().find(|row| row.protocol.0 == port.0).unwrap();
+        assert!(row.application.as_ref().unwrap().arguments.is_empty());
+        row.methods[0] = foreign;
+        let mut vm = Interpreter::try_new_validated(tampered.into()).unwrap();
+        assert!(vm.execute_function(entry).unwrap_err().to_string().contains("no implementation"));
+
+        let previous_minor = verum_vbc::format::NULLARY_IMPLEMENTATION_SCOPE_VERSION - 1;
+        let mut invalid_old = bytes;
+        invalid_old[6..8].copy_from_slice(&previous_minor.to_le_bytes());
+        assert!(deserialize_module(&invalid_old).unwrap_err().to_string()
+            .contains("invalid applied protocol type argument count"));
+        let mut vm = Interpreter::try_new_validated(decode_previous_protocol_format(source).into()).unwrap();
+        assert!(vm.execute_function(entry).unwrap_err().to_string().contains("no implementation"));
+    }
+}
+
+fn decode_previous_protocol_format(mut module: verum_vbc::VbcModule) -> verum_vbc::VbcModule {
+    for ty in module.types.iter_mut() {
+        for row in &mut ty.protocols {
+            if row.application.as_ref().is_some_and(|head| head.arguments.is_empty()) {
+                row.application = None;
+            }
+        }
+    }
+    let mut bytes = serialize_module(&module).unwrap();
+    let minor = verum_vbc::format::NULLARY_IMPLEMENTATION_SCOPE_VERSION - 1;
+    bytes[6..8].copy_from_slice(&minor.to_le_bytes());
+    deserialize_module(&bytes).expect("VBC 2.74 protocol implementations")
 }
 
 #[test]
