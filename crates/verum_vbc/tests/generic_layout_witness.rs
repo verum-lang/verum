@@ -138,6 +138,40 @@ fn ordinary_sums_reserve_the_tag_and_the_largest_payload() {
 }
 
 #[test]
+fn nominal_unit_layout_is_known_for_every_marker_argument() {
+    let module = compile("
+        type Marker is ();
+        type Kind<T> is ();
+        fn layout<T>() -> Int { T.size + T.alignment + T.stride + T.bits }
+        fn marker() -> Int { layout<Marker>() }
+        fn generic_marker() -> Int { layout<Kind<Int>>() }
+    ");
+    for image in [roundtrip(&module), module] {
+        for name in ["Marker", "Kind"] {
+            let descriptor = image.types.iter()
+                .find(|ty| image.get_string(ty.name) == Some(name)).unwrap();
+            let layout = descriptor.declared_layout.unwrap();
+            assert_eq!((layout.size, layout.alignment), (0, 1));
+        }
+        assert_eq!(run(image.clone(), "marker"), 1);
+        assert_eq!(run(image, "generic_marker"), 1);
+    }
+}
+
+#[test]
+fn explicitly_aligned_unit_requires_its_own_layout_proof() {
+    let module = compile("@align(32) type Aligned is (); fn probe() -> Int { Aligned.alignment }");
+    for image in [roundtrip(&module), module] {
+        let marker = image.types.iter()
+            .find(|ty| image.get_string(ty.name) == Some("Aligned")).unwrap();
+        assert!(marker.declared_layout.is_none());
+        let probe = image.find_function_by_name("probe").unwrap();
+        let error = Interpreter::new(Arc::new(image)).execute_function(probe).unwrap_err();
+        assert!(error.to_string().contains("unresolved declared type layout"), "{error}");
+    }
+}
+
+#[test]
 fn explicit_sum_representations_do_not_inherit_the_default_layout() {
     for attribute in ["@repr(C)", "@repr(UInt8)", "@align(32)"] {
         let source = format!(

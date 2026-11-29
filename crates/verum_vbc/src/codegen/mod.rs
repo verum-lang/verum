@@ -16470,6 +16470,9 @@ impl VbcCodegen {
                     id: type_id,
                     name: StringId(self.ctx.intern_string_raw(&type_name)),
                     kind: crate::types::TypeKind::Unit,
+                    declared_layout: (!type_decl.attributes.iter().any(|attr|
+                        matches!(attr.name.as_str(), "repr" | "align" | "bitfield")
+                    )).then_some(crate::types::DeclaredTypeLayout { size: 0, alignment: 1 }),
                     origin_module: self.current_origin_module_sid(),
                     type_params: generics.parameters,
                     ..Default::default()

@@ -47,7 +47,7 @@ const SERVER_CONFIG: &str = r#"
 mount core.net.tls13.session.server.TlsServer;
 mount core.net.tls13.session.state.Handshaking;
 
-type IdleSigner is { marker: Byte };
+type IdleSigner is ();
 implement CertSigner for IdleSigner {
     fn sign(&self, scheme: SignatureScheme, input: &[Byte]) -> Result<List<Byte>, TlsError> { panic("idle server requested a signature") }
     fn scheme(&self) -> SignatureScheme { SignatureScheme.Ed25519Scheme }
@@ -60,7 +60,7 @@ implement DhePool for CountingKeySource {
     }
 }
 fn test_server_config() -> ServerConfig {
-    ServerConfig.new([], Heap.new(IdleSigner { marker: 1_u8 }) as Heap<dyn CertSigner>,
+    ServerConfig.new([], Heap.new(IdleSigner()) as Heap<dyn CertSigner>,
         Heap.new(CountingKeySource { marker: 2_u8 }) as Heap<dyn DhePool>,
         [NamedGroup.X25519], [], [CipherSuite.TlsAes128GcmSha256])
 }
