@@ -537,7 +537,10 @@ fn callback_cleanup_checks_the_selected_affine_destructor_and_nested_owners() {
             async fn later() {{}}
             fn consume(owner:Packet)->Int {{ 7 }}
             fn create(n:Int)->Packet {{ Data{{value:Handle{{n}}}} }}
-            public fn run(n:Int)->Int {{ let request=create(n); consume(request) }}"#);
+            public fn run(n:Int)->Int {{
+                let direct = Data {{value:Handle{{n}}}};
+                let request=create(n); consume(request)
+            }}"#);
         let client = "mount provider.run; fn worker() { let callback:fn(Int)->Int=|n:Int| run(n); }";
         let graph = registry(&[
             ("core.base.protocols", "public type Drop is protocol { fn drop(&mut self); };"),

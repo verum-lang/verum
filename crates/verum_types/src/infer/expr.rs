@@ -10065,7 +10065,12 @@ impl TypeChecker {
             {
                 let ty = match &nominal_result {
                     Option::Some(n) if !matches!(n, Type::Variant(_)) => n.clone(),
-                    _ => ty.clone(),
+                    _ => self.declared_sum_key(&parent_name)
+                        .map(|owner| Type::Named {
+                            path: Self::text_to_path(&owner),
+                            args: List::new(),
+                        })
+                        .unwrap_or_else(|| ty.clone()),
                 };
                 if let Some(variant_payload_ty) = variants.get(variant_name) {
                     // Verify the payload is a record type. Metadata ctor
