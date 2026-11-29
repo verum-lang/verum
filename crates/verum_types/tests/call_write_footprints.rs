@@ -1309,3 +1309,32 @@ fn a_quantified_mapper_retains_argument_and_capture_loans_in_its_output() {
         }
     }
 }
+
+#[test]
+fn a_repeatable_mapper_cannot_duplicate_its_captured_exclusive_reference() {
+    let list = list_with_push();
+    let declarations = "mount core.collections.list.List;
+        fn both<T,U,F:fn(T)->U>(a:T,b:T,f:F)->List<U>{
+            let mut out:List<U> = []; out.push(f(a)); out.push(f(b)); out
+        }";
+    for caller in [
+        "fn duplicate(cell:&mut Int)->List<&mut Int>{both(1,2,|n| &mut *cell)}",
+        "fn duplicate(cell:&mut Int)->List<&mut Int>{both(1,2,|n| cell)}",
+        "fn duplicate(mut cell:&mut Int)->List<&mut Int>{both(1,2,|n| &mut *cell)}",
+        "fn duplicate(mut cell:&mut Int)->List<&mut Int>{both(1,2,|n| cell)}",
+        "fn duplicate(cell:&mut Int)->List<(&mut Int, Int)>{both(1,2,|n| (cell,n))}",
+    ] {
+        let found = registered_errors([
+            ("core.collections.list", list.clone()),
+            ("consumer", format!("{declarations} {caller}").into()),
+        ]);
+        assert!(found.iter().any(|error| error.contains("cell") && error.contains("does not live long enough")), "{caller}: {found:?}");
+    }
+    let found = registered_errors([
+        ("core.collections.list", list),
+        ("consumer", format!("{declarations}
+            fn pass(a:&mut Int,b:&mut Int)->List<&mut Int> {{both(a,b,|p| p)}}
+            fn observe(cell:&mut Int)->List<Int> {{both(1,2,|n| *cell+n)}}").into()),
+    ]);
+    assert!(found.is_empty(), "{found:?}");
+}

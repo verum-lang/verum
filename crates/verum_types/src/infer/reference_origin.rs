@@ -77,6 +77,16 @@ pub(super) struct CopiedCapture {
     origins: List<RecordReceiver>,
 }
 
+pub(super) struct ClosureReturnScope {
+    pub depth: usize,
+    pub mutable_origins: List<RecordReceiver>,
+}
+
+pub(super) struct ClosureCaptures {
+    pub copied: List<CopiedCapture>,
+    pub mutable_origins: List<RecordReceiver>,
+}
+
 fn reference_mutability(ty: &Type) -> Option<bool> {
     match ty {
         Type::Reference { mutable, .. }
@@ -317,7 +327,7 @@ impl TypeChecker {
         if self.ctx.env.is_incoming_referent(destination.binding) {
             for origin in origins {
                 if let Some(var) = self.ctx.env.dropping_loan_storage(
-                    origin.binding, true, self.closure_return_depth,
+                    origin.binding, true, self.closure_return_depth(),
                 ) {
                     return Err(crate::TypeError::DanglingReference {
                         var, ref_span: span, drop_span: None,
@@ -499,6 +509,10 @@ impl TypeChecker {
         }
     }
 
+    pub(super) fn closure_return_depth(&self) -> Option<usize> {
+        self.closure_return_scope.as_ref().map(|scope| scope.depth)
+    }
+
     pub(super) fn check_aggregate_escape(
         &mut self,
         expr: &Expr,
@@ -506,10 +520,19 @@ impl TypeChecker {
         returning: bool,
     ) -> crate::Result<()> {
         for source in self.aggregate_origins(expr, ty) {
+            if returning && self.closure_return_scope.as_ref().is_some_and(|scope| scope.mutable_origins.iter().any(|capture|
+                capture.binding == source.binding
+                    && (capture.fields.starts_with(&source.fields) || source.fields.starts_with(&capture.fields))))
+                && let Some(var) = self.ctx.env.record_storage_name(source.binding)
+            {
+                return Err(crate::TypeError::DanglingReference {
+                    var, ref_span: self.escaping_operand_span(expr, &source), drop_span: None,
+                });
+            }
             if let Some(var) = self
                 .ctx
                 .env
-                .dropping_loan_storage(source.binding, returning, self.closure_return_depth)
+                .dropping_loan_storage(source.binding, returning, self.closure_return_depth())
             {
                 return Err(crate::TypeError::DanglingReference {
                     var,
@@ -720,9 +743,10 @@ impl TypeChecker {
         &mut self,
         span: verum_ast::Span,
         captures: &[(verum_common::Text, Option<verum_common::Text>, crate::aliasing::CaptureMode, verum_ast::Span)],
-    ) -> List<CopiedCapture> {
+    ) -> ClosureCaptures {
         let mut origins = List::new();
         let mut copied = List::new();
+        let mut mutable_origins = List::new();
         for (name, _, mode, capture_span) in captures {
             let Some(scheme) = self.ctx.env.lookup(name).cloned() else { continue; };
             let carries_loans = self.carries_stored_loan(&scheme.ty);
@@ -733,7 +757,8 @@ impl TypeChecker {
             if mutable
                 && let Some(origin) = self.ctx.env.record_source(name, false)
             {
-                if !origins.contains(&origin) { origins.push(origin); }
+                if !origins.contains(&origin) { origins.push(origin.clone()); }
+                if !mutable_origins.contains(&origin) { mutable_origins.push(origin); }
             }
             // Immutable captures copy their values, including any references
             // in those values. A scalar capture does not borrow its old slot.
@@ -745,6 +770,9 @@ impl TypeChecker {
             } else { List::new() };
             for origin in &payloads {
                 if !origins.contains(origin) { origins.push(origin.clone()); }
+                if mutable && self.may_store_writable_reference(&scheme.ty) && !mutable_origins.contains(origin) {
+                    mutable_origins.push(origin.clone());
+                }
             }
             if !mutable && self.ctx.env.binding_loan_region(name).is_some()
                 && !copied.iter().any(|capture: &CopiedCapture| &capture.name == name)
@@ -753,16 +781,23 @@ impl TypeChecker {
             }
         }
         self.record_evaluated_origins(span, Some(origins));
-        copied
+        ClosureCaptures { copied, mutable_origins }
     }
 
     pub(super) fn bind_copied_capture_values(&mut self, captures: List<CopiedCapture>) {
-        for capture in captures {
+        for mut capture in captures {
             // Formation copies an immutable capture into distinct owned
             // storage. Its payload keeps the old loans; taking its address
             // borrows this new slot, not the captured reference's referent.
+            let can_lend_exclusively = self.may_store_writable_reference(&capture.scheme.ty);
             self.ctx.env.insert(capture.name.clone(), capture.scheme);
             self.ctx.env.set_binding_loan_region(&capture.name, self.borrow_tracker.scope_depth());
+            // The same closure can be called again while a previous result
+            // is live. A writable capability held by the closure may only
+            // be reborrowed for this invocation.
+            if can_lend_exclusively && let Some(slot) = self.ctx.env.record_source(&capture.name, false) {
+                capture.origins.push(slot);
+            }
             let origin = if capture.origins.len() == 1 {
                 ReferenceOrigin::Exact(capture.origins.into_iter().next().expect("one origin"))
             } else {
@@ -929,7 +964,7 @@ impl TypeChecker {
             // Ask for the selected implementation when an argument could lend
             // an owned local or expression temporary to the result.
             if receiver.is_some() && argument_origins.iter().any(|origin|
-                self.ctx.env.dropping_loan_storage(origin.binding, true, self.closure_return_depth).is_some())
+                self.ctx.env.dropping_loan_storage(origin.binding, true, self.closure_return_depth()).is_some())
             {
                 let used = returned_parameters.get_or_insert_with(|| self.checked_method_return_parameters(span));
                 if used.as_ref().and_then(|inputs| inputs.get(index)) == Some(&false) { continue; }
@@ -2355,7 +2390,7 @@ impl TypeChecker {
         }
         if let Some(span) = unknown_raw_write {
             for (origin, _) in &sources {
-                if let Some(var) = self.ctx.env.dropping_loan_storage(origin.binding, true, self.closure_return_depth) {
+                if let Some(var) = self.ctx.env.dropping_loan_storage(origin.binding, true, self.closure_return_depth()) {
                     return Err(crate::TypeError::DanglingReference { var, ref_span: span, drop_span: None });
                 }
             }

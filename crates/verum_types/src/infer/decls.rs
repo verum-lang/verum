@@ -8286,7 +8286,7 @@ impl TypeChecker {
                         // a name-based held-loan lookup would borrow that slot.
                         for origin in origins {
                             if let Some(var) = self.ctx.env.dropping_loan_storage(
-                                origin.binding, true, self.closure_return_depth,
+                                origin.binding, true, self.closure_return_depth(),
                             ) {
                                 return Err(TypeError::DanglingReference {
                                     var, ref_span: return_span, drop_span: None,
@@ -8350,7 +8350,7 @@ impl TypeChecker {
     /// Local variables are dropped when the function returns, so returning
     /// references to them creates dangling references.
     fn is_local_variable(&self, var_name: &Text) -> bool {
-        if let Some(minimum) = self.closure_return_depth {
+        if let Some(minimum) = self.closure_return_depth() {
             return self.ctx.env.binding_scope_depth(var_name)
                 .is_none_or(|depth| depth >= minimum);
         }

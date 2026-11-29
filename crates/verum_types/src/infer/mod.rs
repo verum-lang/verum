@@ -623,7 +623,7 @@ pub struct TypeChecker {
     analysis_control: Option<crate::AnalysisControl>,
     /// Origins of evaluated values are local to the current function's binding identities.
     evaluated_value_origins: Map<Span, reference_origin::EvaluatedValueOrigins>,
-    closure_return_depth: Maybe<usize>,
+    closure_return_scope: Maybe<reference_origin::ClosureReturnScope>,
     place_operands: List<Map<usize, write_places::PlaceOperand>>,
     /// Type context
     pub(crate) ctx: TypeContext,

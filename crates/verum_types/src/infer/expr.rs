@@ -6158,7 +6158,7 @@ impl TypeChecker {
         body: &Expr,
         params: &[verum_ast::expr::ClosureParam],
         is_move: bool,
-    ) -> Result<(crate::aliasing::RefId, List<super::reference_origin::CopiedCapture>)> {
+    ) -> Result<(crate::aliasing::RefId, super::reference_origin::ClosureCaptures)> {
         // Determine which outer variables the closure references. Must run
         // BEFORE entering closure scope, or the lookup sees the closure's own
         // bindings instead of the enclosing ones.
@@ -6248,10 +6248,13 @@ impl TypeChecker {
         else {
             unreachable!()
         };
-        let (closure_id, copied) = self.enter_closure_capture_tracking(expression.span, body, params, *move_)?;
+        let (closure_id, captures) = self.enter_closure_capture_tracking(expression.span, body, params, *move_)?;
         let saved = (
             self.residual_loan_target.take(),
-            self.closure_return_depth.replace(self.ctx.env.scope_depth() + 1),
+            self.closure_return_scope.replace(super::reference_origin::ClosureReturnScope {
+                depth: self.ctx.env.scope_depth() + 1,
+                mutable_origins: captures.mutable_origins,
+            }),
             std::mem::replace(&mut self.in_call_arg_context, false),
             self.current_function_return_type.take(),
             self.current_function_name.take(),
@@ -6271,7 +6274,7 @@ impl TypeChecker {
                 checker.borrow_tracker.enter_async_scope();
             }
             let result = checker.with_lexical_scope(|checker| {
-                checker.bind_copied_capture_values(copied);
+                checker.bind_copied_capture_values(captures.copied);
                 let value = check(checker)?;
                 checker.exit_closure_capture_tracking(closure_id, *async_)?;
                 Ok(value)
@@ -6287,7 +6290,7 @@ impl TypeChecker {
         }
         (
             self.residual_loan_target,
-            self.closure_return_depth,
+            self.closure_return_scope,
             self.in_call_arg_context,
             self.current_function_return_type,
             self.current_function_name,
