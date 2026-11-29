@@ -92,6 +92,24 @@ fn probe_fifo() -> Int {
     1
 }
 
+fn probe_lfu_replacement_and_tie() -> Int {
+    let mut cache = cache_new(2, lfu());
+    inserted(cache.insert(&"A", 10, 1_i64));
+    inserted(cache.insert(&"A", 11, 2_i64));
+    inserted(cache.insert(&"B", 20, 3_i64));
+    // Replacement counts as a reuse, so the newer but unused B goes.
+    inserted(cache.insert(&"C", 30, 4_i64));
+    assert(missing(cache.lookup(&"B", 5_i64)));
+    assert(found(cache.lookup(&"C", 6_i64), 30));
+    // Both survivors now have one reuse. A has the older timestamp.
+    inserted(cache.insert(&"D", 40, 7_i64));
+    assert(missing(cache.lookup(&"A", 8_i64)));
+    assert(found(cache.lookup(&"C", 8_i64), 30));
+    assert(found(cache.lookup(&"D", 8_i64), 40));
+    assert(cache.stats_snapshot().evictions == 2_i64);
+    1
+}
+
 fn probe_pins_and_replacement() -> Int {
     let a = "SELECT 1";
     let same = "select   1; ";
@@ -168,6 +186,7 @@ fn main() {
     assert(probe_key_and_entry() == 1);
     assert(probe_lru() == 1);
     assert(probe_lfu() == 1);
+    assert(probe_lfu_replacement_and_tie() == 1);
     assert(probe_fifo() == 1);
     assert(probe_pins_and_replacement() == 1);
     assert(probe_custom_policy() == 1);
