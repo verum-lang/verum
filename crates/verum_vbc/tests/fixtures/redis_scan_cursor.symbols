@@ -1,0 +1,11 @@
+redis/commands.vr expect_text_int parse_text_int mount:Result mount:RedisError mount:RespValue
+redis/client.vr RedisError
+redis/protocol.vr RespValue mount:List
+collections/mod.vr mount:List
+collections/list.vr List List<T>.as_slice
+base/protocols.vr ParseError ParseError.from_message Integer Numeric Copy Sized From From#from From@T.from
+base/ops.vr Try FromResidual ControlFlow Never
+base/result.vr Result<T,E>.map_err Try@Result<T,E>.branch FromResidual@Result<T,E>.from_residual ResultResidual
+text/text.vr Text.parse_int Text.parse_int_radix Text.integer_magnitude Text.from_utf8 Text.from_utf8_unchecked Utf8Error Utf8Error.new utf8_valid_prefix_len utf8_sequence Text.to_text Text.clone Clone@Text.clone Text.from
+intrinsics/arithmetic.vr mount:Integer mount:Maybe
+intrinsics/runtime/text.vr text_copy

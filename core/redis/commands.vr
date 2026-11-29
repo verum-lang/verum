@@ -573,25 +573,22 @@ fn expect_optional_bulk(v: RespValue, cmd: &Text) -> Result<Maybe<List<Byte>>, R
     }
 }
 
+fn parse_text_int(text: &Text) -> Result<Int, RedisError> {
+    match text.parse_int() {
+        Result.Ok(number) => Result.Ok(number),
+        Result.Err(_) => Result.Err(RedisError.InvalidReply(f"int parse: {text}")),
+    }
+}
+
 fn expect_text_int(v: &RespValue) -> Result<Int, RedisError> {
-    // Workaround for AOT closure-capture defect on let-binding named
-    // `s` inside the closure body (task #11-class — same shape as
-    // shell/stream `max_memory`).  Rebound to `str_val` /
-    // `simple_str` to sidestep the capture analysis bug.
     match v {
         RespValue.Integer(n) => Result.Ok(*n),
         RespValue.BulkString(b) => {
-            let str_val = Text.from_utf8(b.as_slice())
+            let text = Text.from_utf8(b.as_slice())
                 .map_err(|e| RedisError.InvalidReply(f"utf8: {e}"))?;
-            match str_val.parse_int() {
-                Result.Ok(n)  => Result.Ok(n),
-                Result.Err(_) => Result.Err(RedisError.InvalidReply(f"int parse: {str_val}")),
-            }
+            parse_text_int(&text)
         }
-        RespValue.SimpleString(simple_str) => match Int.parse(simple_str) {
-            Result.Ok(n)  => Result.Ok(n),
-            Result.Err(_) => Result.Err(RedisError.InvalidReply(f"int parse: {simple_str}")),
-        },
+        RespValue.SimpleString(text) => parse_text_int(text),
         _ => Result.Err(RedisError.InvalidReply("expected integer or text-int".to_text())),
     }
 }
