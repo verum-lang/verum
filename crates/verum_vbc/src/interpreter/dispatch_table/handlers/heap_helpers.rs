@@ -32,7 +32,7 @@
 //! Any change to these layouts must update BOTH this module AND the
 //! `memory_collections` GetE/SetE handlers in lockstep.
 
-use super::super::super::error::InterpreterResult;
+use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref};
 use super::string_helpers::extract_string;
 use crate::interpreter::heap;
@@ -227,9 +227,8 @@ pub(super) fn alloc_byte_list_packed(
     Ok(Value::from_ptr(list.as_ptr() as *mut u8))
 }
 
-/// Decode a `&[Byte]` argument into an owned `Vec<u8>`. Walks
-/// either a FatRef-shaped slice (elem_size 0 = NaN-boxed Values, 1
-/// = packed bytes) or a `List<Byte>` Value-per-element backing.
+/// Copy the elements of a byte argument, including borrowed subranges.
+/// Managed projections check the issuing owner's lifetime and read permission.
 /// Empty Vec when the value isn't a byte container.
 pub(super) fn extract_byte_slice(state: &InterpreterState, reg: u16, caller_base: u32) -> InterpreterResult<Vec<u8>> {
     let v = state
@@ -259,6 +258,18 @@ pub(super) fn extract_byte_slice(state: &InterpreterState, reg: u16, caller_base
     // T0911: a deref helper that knows register-refs and not interior
     // pointers is a latent `&field`-argument corruptor.
     let unwrapped = super::cbgr_helpers::resolve_arg_value(state, v)?;
+    if let Some(len) = state.heap.projection_len(unwrapped)? {
+        let mut bytes = Vec::with_capacity(len);
+        for index in 0..len {
+            let value = state.heap.read_projected_index(unwrapped, index)?;
+            let byte = value.try_as_i64().and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "byte slice contains a value outside the Byte range".into(),
+                })?;
+            bytes.push(byte);
+        }
+        return Ok(bytes);
+    }
     Ok(bytes_from_resolved_slice(unwrapped))
 }
 
@@ -518,6 +529,10 @@ pub(super) fn is_record_typed_as(state: &InterpreterState, v: Value, name: &str)
 #[cfg(test)]
 #[path = "../../../../tests/unit/record_probe_tests.rs"]
 mod record_probe_tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/byte_slice_projection.rs"]
+mod byte_slice_projection;
 
 #[cfg(test)]
 mod host_variant_tests {
