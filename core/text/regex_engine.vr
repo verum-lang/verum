@@ -31,13 +31,7 @@
 //   * alternation `|` at top level and inside groups, leftmost-first;
 //   * anchors `^` `$`; positional capture groups (group 0 = whole match;
 //     non-participating groups capture as empty Text).
-//   * Malformed patterns (unclosed group/class, dangling or anchored
-//     quantifier, stray `)`) are REJECTED at parse — `RxProg.ok = false`
-//     — never mis-accepted.
-//
-// Pattern compilation is per call (the documented Regex v1 trade-off);
-// `RxProg` is a plain value, so a future `Regex.compile` can cache it
-// without engine changes.
+//   * Malformed patterns report the byte offset where parsing stopped.
 //
 // Complexity: worst-case exponential like every backtracker; the stdlib
 // conformance corpus and typical validation patterns are linear-ish.  A
@@ -63,12 +57,11 @@ public type RxItem is {
     alt_starts: List<Int>,
 };
 
-public type RxProg is {
+public(in core.text) type RxProg is {
     items: List<RxItem>,
     seqs: List<List<Int>>,
     top_alts: List<Int>,
     group_count: Int,
-    ok: Bool,
 };
 
 fn mk_item(kind: Int, data0: Int) -> RxItem {
@@ -333,7 +326,7 @@ fn parse_seq(st: &mut RxParser) -> Int {
     st.seqs.len() - 1
 }
 
-public fn rx_parse(pattern: &Text) -> RxProg {
+public(in core.text) fn rx_parse(pattern: &Text) -> Result<RxProg, Int> {
     let mut st = RxParser {
         p: bytes_of(pattern),
         pos: 0,
@@ -356,15 +349,14 @@ public fn rx_parse(pattern: &Text) -> RxProg {
         }
     }
     if st.failed {
-        return RxProg { items: [], seqs: [], top_alts: [], group_count: 0, ok: false };
+        return Result.Err(st.pos);
     }
-    RxProg {
+    Result.Ok(RxProg {
         items: st.items,
         seqs: st.seqs,
         top_alts: top_alts,
         group_count: st.group_count,
-        ok: true,
-    }
+    })
 }
 
 // ---------- Matcher ----------
@@ -496,10 +488,7 @@ fn no_match() -> RxMatch {
     RxMatch { found: false, start: 0, end: 0, caps: [] }
 }
 
-public fn rx_search(prog: &RxProg, t: &List<Int>, from: Int) -> RxMatch {
-    if !prog.ok {
-        return no_match();
-    }
+fn rx_search(prog: &RxProg, t: &List<Int>, from: Int) -> RxMatch {
     let n = t.len();
     let mut start = from;
     while start <= n {
@@ -528,16 +517,14 @@ public fn rx_search(prog: &RxProg, t: &List<Int>, from: Int) -> RxMatch {
 
 // ---------- Public operations (same surface as v1) ----------
 
-public fn rxe_is_match(pattern: &Text, text: &Text) -> Bool {
-    let prog = rx_parse(pattern);
+public(in core.text) fn rxe_is_match(prog: &RxProg, text: &Text) -> Bool {
     let bytes = bytes_of(text);
-    rx_search(&prog, &bytes, 0).found
+    rx_search(prog, &bytes, 0).found
 }
 
-public fn rxe_find(pattern: &Text, text: &Text) -> Maybe<Text> {
-    let prog = rx_parse(pattern);
+public(in core.text) fn rxe_find(prog: &RxProg, text: &Text) -> Maybe<Text> {
     let bytes = bytes_of(text);
-    let m = rx_search(&prog, &bytes, 0);
+    let m = rx_search(prog, &bytes, 0);
     if m.found {
         Maybe.Some(text.slice(m.start, m.end))
     } else {
@@ -545,14 +532,13 @@ public fn rxe_find(pattern: &Text, text: &Text) -> Maybe<Text> {
     }
 }
 
-public fn rxe_find_all(pattern: &Text, text: &Text) -> List<Text> {
-    let prog = rx_parse(pattern);
+public(in core.text) fn rxe_find_all(prog: &RxProg, text: &Text) -> List<Text> {
     let bytes = bytes_of(text);
     let mut out: List<Text> = [];
     let mut pos: Int = 0;
     let n = bytes.len();
     while pos <= n {
-        let m = rx_search(&prog, &bytes, pos);
+        let m = rx_search(prog, &bytes, pos);
         if !m.found {
             break;
         }
@@ -594,10 +580,9 @@ fn append_replacement(out: &mut Text, replacement: &Text, text: &Text, caps: &Li
     }
 }
 
-public fn rxe_replace(pattern: &Text, text: &Text, replacement: &Text) -> Text {
-    let prog = rx_parse(pattern);
+public(in core.text) fn rxe_replace(prog: &RxProg, text: &Text, replacement: &Text) -> Text {
     let bytes = bytes_of(text);
-    let m = rx_search(&prog, &bytes, 0);
+    let m = rx_search(prog, &bytes, 0);
     if !m.found {
         return text.clone();
     }
@@ -608,14 +593,13 @@ public fn rxe_replace(pattern: &Text, text: &Text, replacement: &Text) -> Text {
     out
 }
 
-public fn rxe_replace_all(pattern: &Text, text: &Text, replacement: &Text) -> Text {
-    let prog = rx_parse(pattern);
+public(in core.text) fn rxe_replace_all(prog: &RxProg, text: &Text, replacement: &Text) -> Text {
     let bytes = bytes_of(text);
     let n = bytes.len();
     let mut out = Text.with_capacity(text.len());
     let mut pos: Int = 0;
     while pos <= n {
-        let m = rx_search(&prog, &bytes, pos);
+        let m = rx_search(prog, &bytes, pos);
         if !m.found {
             break;
         }
@@ -636,15 +620,14 @@ public fn rxe_replace_all(pattern: &Text, text: &Text, replacement: &Text) -> Te
     out
 }
 
-public fn rxe_split(pattern: &Text, text: &Text) -> List<Text> {
-    let prog = rx_parse(pattern);
+public(in core.text) fn rxe_split(prog: &RxProg, text: &Text) -> List<Text> {
     let bytes = bytes_of(text);
     let n = bytes.len();
     let mut out: List<Text> = [];
     let mut pos: Int = 0;
     let mut seg_start: Int = 0;
     while pos <= n {
-        let m = rx_search(&prog, &bytes, pos);
+        let m = rx_search(prog, &bytes, pos);
         if !m.found {
             break;
         }
@@ -660,10 +643,9 @@ public fn rxe_split(pattern: &Text, text: &Text) -> List<Text> {
     out
 }
 
-public fn rxe_captures(pattern: &Text, text: &Text) -> Maybe<List<Text>> {
-    let prog = rx_parse(pattern);
+public(in core.text) fn rxe_captures(prog: &RxProg, text: &Text) -> Maybe<List<Text>> {
     let bytes = bytes_of(text);
-    let m = rx_search(&prog, &bytes, 0);
+    let m = rx_search(prog, &bytes, 0);
     if !m.found {
         return Maybe.None;
     }

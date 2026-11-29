@@ -19,6 +19,29 @@ mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 mount core.collections.list.List;
 
+@test
+fn compiled_pattern_is_reusable_across_operations() {
+    assert(Regex.new("(").is_err());
+    assert(Regex.new("[abc").is_err());
+    let regex = Regex.new("(ab)+").unwrap();
+    assert(regex.is_match("ab"));
+    assert(!regex.is_match("x"));
+    assert_eq(regex.find("xabab").unwrap(), "abab");
+    let captures = regex.captures("abab").unwrap();
+    assert_eq(captures[0], "abab");
+    assert_eq(captures[1], "ab");
+    let matches = regex.find_all("ab-x-abab");
+    assert_eq(matches.len(), 2);
+    assert_eq(matches[1], "abab");
+    let parts = regex.split("xababy");
+    assert_eq(parts.len(), 2);
+    assert_eq(parts[0], "x");
+    assert_eq(parts[1], "y");
+    assert_eq(regex.replace("abxab", "($1)"), "(ab)xab");
+    assert_eq(regex.replace_all("abxab", "($1)"), "(ab)x(ab)");
+    assert_eq(regex.as_str(), "(ab)+");
+}
+
 // =============================================================================
 // §A — Regex.is_match wrong Bool on common patterns (audit.md §A)
 // REGRESSION: every regex feature beyond literal matching falls through
