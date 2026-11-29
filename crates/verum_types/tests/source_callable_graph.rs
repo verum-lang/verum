@@ -649,3 +649,19 @@ fn nested_sum_fields_retire_the_declared_owner() {
         }
     }
 }
+
+#[test]
+fn inserting_the_prelude_checks_the_selected_neighbouring_function() {
+    for (body, accepts) in [
+        ("let step = n + 1; step", true),
+        ("@intrinsic(\"syscall0\", n); n", false),
+    ] {
+        let provider = format!("fn step(n:Int)->Int {{ {body} }}
+            public fn dispatch(n:Int)->Int {{ let ticket = n; step(ticket) }}");
+        let client = "mount provider.dispatch;
+            fn verify() { let work:fn(Int)->Int = dispatch; }";
+        assert_callback_check(registry(&[
+            ("core.prelude", ""), ("provider", &provider), ("client", client),
+        ]), accepts, body);
+    }
+}

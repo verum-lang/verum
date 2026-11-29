@@ -3,6 +3,52 @@
 //! the result. An unresolved or dynamic call keeps the callback unrestricted.
 use super::*;
 
+/// Item indices are local to one immutable AST. Registering a source file and
+/// preparing it with its implicit prelude can give the same item different
+/// indices. Cache checks in the one snapshot whose declarations are in scope.
+struct PreparedCallableOwner {
+    checker: TypeChecker,
+    source: CallableSource,
+    offsets: Map<usize, (CallableSource, usize)>,
+}
+
+impl PreparedCallableOwner {
+    fn new(checker: TypeChecker, owner: &Text, original: &CallableSource) -> Option<Self> {
+        let source = checker.callable_source_module(owner)?;
+        // prepare_callable_evidence clones original and may prepend the
+        // implicit mount. All original items remain in their original order.
+        let offset = source.module().items.len().checked_sub(original.module().items.len())?;
+        let mut offsets = Map::new();
+        offsets.insert(std::ptr::from_ref(original.module()) as usize, (original.clone(), offset));
+        Some(Self { checker, source, offsets })
+    }
+
+    fn selected_function(&mut self, selected: &SourceFunction, remaining: &mut usize) -> Option<SourceFunction> {
+        let original = selected.source.module();
+        let prepared = self.source.module();
+        if std::ptr::eq(original, prepared) { return Some(selected.clone()); }
+        let key = std::ptr::from_ref(original) as usize;
+        let offset = if let Some((_, offset)) = self.offsets.get(&key) {
+            *offset
+        } else {
+            *remaining = remaining.checked_sub(original.items.len())?;
+            let offset = prepared.items.len().checked_sub(original.items.len())?;
+            let mut normalized = original.clone();
+            if offset != 0 {
+                verum_ast::prelude::inject_implicit_prelude_mount(&mut normalized);
+            }
+            if &normalized != prepared { return None; }
+            self.offsets.insert(key, (selected.source.clone(), offset));
+            offset
+        };
+        Some(SourceFunction {
+            source: self.source.clone(),
+            item: selected.item.checked_add(offset)?,
+            member: selected.member,
+        })
+    }
+}
+
 impl CallInstance {
     pub(super) fn specialize(&mut self, matcher: &crate::unify::Unifier) {
         for parameter in &mut self.parameters {
@@ -288,7 +334,7 @@ impl TypeChecker {
         let graph = Shared::new(parking_lot::RwLock::new(
             self.module_registry.read().clone(),
         ));
-        let mut prepared: Map<Text, TypeChecker> = Map::new();
+        let mut prepared: Map<Text, PreparedCallableOwner> = Map::new();
         let mut visited: Map<_, (SourceFunction, List<(CallInstance, bool)>)> = Map::new();
         let mut nested_calls: Map<_, List<CallObligation>> = Map::new();
         let mut remaining = MAX_SOURCE_CALL_STEPS;
@@ -304,14 +350,6 @@ impl TypeChecker {
                 return false;
             };
             remaining = next;
-            let key = (owner.clone(), selected.identity());
-            let specialization = (instance, retire_result);
-            if visited
-                .get(&key)
-                .is_some_and(|(_, instances)| instances.contains(&specialization))
-            {
-                continue;
-            }
             if has_implicit_call_computation(&declaration) || declaration.body.is_none() {
                 tracing::debug!(target: "verum_types::callable_contract", %owner, name = %declaration.name.name,
                     "selected declaration has no explicit synchronous body");
@@ -326,9 +364,18 @@ impl TypeChecker {
                 let Some(context) = self.prepare_callable_evidence(&owner, source, &graph) else {
                     return false;
                 };
-                prepared.insert(owner.clone(), context);
+                let Some(prepared_owner) = PreparedCallableOwner::new(context, &owner, &selected.source)
+                else { return false; };
+                prepared.insert(owner.clone(), prepared_owner);
             }
-            let checker = prepared.get_mut(&owner).expect("prepared callable owner");
+            let prepared_owner = prepared.get_mut(&owner).expect("prepared callable owner");
+            let Some(selected) = prepared_owner.selected_function(&selected, &mut remaining) else { return false; };
+            let key = (owner.clone(), selected.identity());
+            let specialization = (instance, retire_result);
+            if visited.get(&key).is_some_and(|(_, instances)| instances.contains(&specialization)) {
+                continue;
+            }
+            let checker = &mut prepared_owner.checker;
             let item = &selected.source.module().items[selected.item];
             // Checking the same syntax twice creates distinct inference
             // variables at its call spans. Keep the original selected targets
@@ -517,6 +564,8 @@ impl TypeChecker {
         }
         for (ty, site) in retired {
             if !self.return_value_has_trivial_cleanup(&ty) && !self.storage_cleanup(&ty, site, Some(pending)) {
+                tracing::debug!(target: "verum_types::callable_contract", owner = %self.current_module_path,
+                    name = %function.name.name, ?site, %ty, "parameter or discarded result has unresolved cleanup");
                 return false;
             }
         }
