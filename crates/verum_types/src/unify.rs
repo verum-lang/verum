@@ -3080,13 +3080,6 @@ impl Unifier {
                 },
             ) if named_args.is_empty() => Ok(Substitution::new()),
 
-            // Tuple ↔ Named type coercion for tuple-like newtypes
-            (Tuple(_), Named { .. }) | (Named { .. }, Tuple(_)) => {
-                // Allow tuple ↔ named type when it looks like a newtype pattern
-                // e.g., VisibleRow = (List<Int>, Int, Line, Bool, Bool)
-                Ok(Substitution::new())
-            }
-
             // Generic/Named collection ↔ scalar coercion
             // List<USize> vs Int, Range<Int> vs (Maybe<USize>, Maybe<USize>), etc.
             // These arise from type inference through indexing and slicing operations.

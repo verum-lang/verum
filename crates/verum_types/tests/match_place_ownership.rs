@@ -17,6 +17,23 @@ fn nested_nominal_product_patterns_use_the_instantiated_field_types() {
     }
 }
 
+#[test]
+fn tuple_record_values_require_the_declared_constructor() {
+    let types = "type Point is (Int, Bool); type Pixel is (Int, Bool); type Flag is Enabled | Disabled;";
+    for (body, accepted) in [
+        ("fn make() -> Point { Point(3, true) }", true),
+        ("fn parts(p: Point) -> (Int, Bool) { let (x, y) = p; (x, y) }", true),
+        ("fn bad() -> Point { (3, true) }", false),
+        ("fn bad() -> Point { (false, 7, 9) }", false),
+        ("fn bad() -> Flag { (3, true) }", false),
+        ("fn bad(p: Point) -> (Int, Bool) { p }", false),
+        ("fn bad(p: Pixel) -> Point { p }", false),
+    ] {
+        let errors = errors(&format!("{types} {body}"));
+        assert_eq!(errors.is_empty(), accepted, "{body}: {errors:?}");
+    }
+}
+
 fn errors(source: &str) -> List<Text> {
     let module = Parser::new(source).parse_module().expect("grammar");
     let mut checker = TypeChecker::with_minimal_context();
