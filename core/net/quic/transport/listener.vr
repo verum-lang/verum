@@ -58,6 +58,7 @@ mount core.net.quic.version.VERSION_1;
 mount core.net.quic.crypto.initial.derive_initial_secrets;
 mount core.net.quic.connection_sm.{ConnState, QuicRole, QuicSpaceKeys};
 mount core.net.quic.connection_sm.handshake_driver.{HandshakeDriver};
+mount core.net.quic.connection_sm.rx.{InboundPacket, parse_long_packet};
 mount core.net.quic.transport.abstraction.{
     UdpTransport, InboundDatagram, EcnCodepoint, TransportError,
 };
@@ -283,7 +284,7 @@ implement ServerListener {
             return Result.Err(ListenerError.TooManyConnections(current));
         }
 
-        let (peer_id, server_tx, server_rx) = server_initial_protection(dg.bytes())?;
+        let (peer_id, server_tx, server_rx, _) = open_client_initial(dg.bytes())?;
 
         // Allocate a fresh local (SCID → server-issued CID).
         let local_cid = self.mint_cid()?;
@@ -408,6 +409,18 @@ fn extract_dcid(data: &[Byte], is_long: Bool) -> Result<ConnectionId, ListenerEr
         while i < dcid_len { cid.push(data[1 + i]); i = i + 1; }
         ConnectionId.from_bytes(cid.as_slice())
             .map_err(|_| ListenerError.MalformedInitial(Text.from("CID construct")))
+    }
+}
+
+/// Check the first packet before minting a server CID or allocating a TLS session.
+fn open_client_initial(wire: &[Byte]) -> Result<(ConnectionId, QuicSpaceKeys, QuicSpaceKeys, InboundPacket), ListenerError> {
+    if wire.len() < 1200 || wire[5] < 8_u8 {
+        return Result.Err(ListenerError.MalformedInitial("short datagram or initial destination connection ID"));
+    }
+    let (peer_id, tx, rx) = server_initial_protection(wire)?;
+    match parse_long_packet(wire, &rx, Maybe.None) {
+        Result.Ok(InboundPacket.Long(packet)) => Result.Ok((peer_id, tx, rx, InboundPacket.Long(packet))),
+        _ => Result.Err(ListenerError.MalformedInitial("invalid Initial packet protection")),
     }
 }
 

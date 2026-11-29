@@ -1,0 +1,15 @@
+fn check_first_initial(mut wire: [Byte; 1200]) -> Int {
+    let (peer, _, _, decoded) = match open_client_initial(&wire[..]) {
+        Result.Ok(parts) => parts,
+        Result.Err(_) => return 0,
+    };
+    let packet = match decoded { InboundPacket.Long(p) => p, _ => return 0 };
+    let plain = packet.payload();
+    if peer.len() != 0 || packet.packet_number() != 2_u64 || packet.consumed() != 1200
+        || plain.len() != 1162 || plain[0] != 6_u8 || plain[4] != 1_u8 {
+        return 0;
+    }
+    if open_client_initial(&wire[..1199]) is Result.Ok(_) { return 0; }
+    wire[1199] = wire[1199] ^ 1_u8;
+    if open_client_initial(&wire[..]) is Result.Err(ListenerError.MalformedInitial(_)) { 1 } else { 0 }
+}
