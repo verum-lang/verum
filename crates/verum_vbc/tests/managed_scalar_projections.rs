@@ -82,6 +82,8 @@ fn fixture() -> Interpreter {
         &[cbgr(C::RefListElement, &[4, 0, 1, 2]), I::Ret { value: Reg(4) }],
     );
     function(&mut module, "swap", &[mem(M::Swap, &[0, 1]), I::RetV]);
+    function(&mut module, "value", &[I::Deref { dst: Reg(1), ref_reg: Reg(0) }, I::Ret { value: Reg(1) }]);
+
     for width in [1, 2, 4, 8] {
         function(
             &mut module,
@@ -459,4 +461,40 @@ fn a_writable_indexed_borrow_requires_an_exclusive_live_source() {
     let reference = call(&mut vm, "mutable_element", &[span, index]).unwrap();
     call(&mut vm, "write1", &[reference, Value::from_i64(73)]).unwrap();
     assert_bytes(&backing, 73);
+}
+
+#[test]
+fn packed_array_element_borrows_retain_the_owner_format_and_permissions() {
+    let mut vm = fixture();
+    let owner = vm.state.heap.alloc(TypeId::F32, 8).unwrap();
+    // SAFETY: the fresh inline buffer has space for the two f32 values.
+    unsafe {
+        owner.data_ptr().cast::<f32>().write(1.25);
+        owner.data_ptr().cast::<f32>().add(1).write(3.5);
+    }
+    let extent = call(&mut vm, "span", &[Value::from_ptr(owner.as_ptr()), Value::from_i64(0), Value::from_i64(2)]).unwrap();
+    let left = call(&mut vm, "mutable_element", &[extent, Value::from_i64(0)]).unwrap();
+    let right = call(&mut vm, "mutable_element", &[extent, Value::from_i64(1)]).unwrap();
+    call(&mut vm, "swap", &[left, right]).unwrap();
+    assert_eq!(call(&mut vm, "value", &[right]).unwrap().try_as_f64(), Some(1.25));
+
+    assert_eq!(call(&mut vm, "read4", &[right]).unwrap().try_as_i64(), Some(i64::from(1.25_f32.to_bits())));
+    let shared = call(&mut vm, "readonly", &[extent]).unwrap();
+    denied(call(&mut vm, "mutable_element", &[shared, Value::from_i64(1)]), Capabilities::WRITE);
+    let other = call(&mut vm, "element", &[shared, Value::from_i64(1)]).unwrap();
+    stale(call(&mut vm, "read4", &[right]));
+    assert_eq!(call(&mut vm, "value", &[left]).unwrap().try_as_f64(), Some(3.5));
+    invalid(call(&mut vm, "read8", &[other]));
+
+    let mut unowned = extent.as_fat_ref();
+    unowned.offset = 0;
+    invalid(call(&mut vm, "element", &[Value::from_fat_ref(unowned), Value::from_i64(0)]));
+    let mut wrong = extent.as_fat_ref();
+    wrong.reserved = 4;
+    invalid(call(&mut vm, "element", &[Value::from_fat_ref(wrong), Value::from_i64(0)]));
+
+    // SAFETY: the remaining operations consult checked tickets and never dereference freed storage.
+    unsafe { vm.state.heap.free(owner); }
+    stale(call(&mut vm, "read4", &[left]));
+    stale(call(&mut vm, "element", &[extent, Value::from_i64(0)]));
 }

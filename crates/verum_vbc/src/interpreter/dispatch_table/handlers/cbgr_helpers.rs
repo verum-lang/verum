@@ -253,6 +253,7 @@ pub(super) enum MutableValueSlot {
     Register(u32),
     Memory(*mut Value),
     Byte(*mut u8),
+    Packed(*mut u8, crate::TypeId),
 }
 
 impl MutableValueSlot {
@@ -269,6 +270,7 @@ impl MutableValueSlot {
             return Ok(match encoding {
                 ProjectionEncoding::Value => Self::Memory(pointer.cast()),
                 ProjectionEncoding::Byte => Self::Byte(pointer),
+                ProjectionEncoding::Packed(id) => Self::Packed(pointer, id),
             });
         }
         require_reference_capability(state, reference, Capabilities::READ | Capabilities::WRITE)?;
@@ -287,7 +289,7 @@ impl MutableValueSlot {
                 }
                 Ok(RetainCounter::Register(index))
             }
-            Self::Byte(_) => Err(InterpreterError::InvalidOperand {
+            Self::Byte(_) | Self::Packed(_, _) => Err(InterpreterError::InvalidOperand {
                 message: "retain_copy counter requires a complete UInt32 slot".into(),
             }),
             Self::Memory(address) => {
@@ -314,10 +316,16 @@ impl MutableValueSlot {
             Self::Memory(address) => unsafe { address.read() },
             // SAFETY: resolution checked the live single-byte element and its read permission.
             Self::Byte(address) => Value::from_i64(i64::from(unsafe { address.read() })),
+            // SAFETY: resolution checked the full scalar's alignment, extent and access.
+            Self::Packed(address, id) => unsafe { super::super::super::heap::typed_array_element(id, address, 0) }
+                .expect("checked packed scalar"),
         }
     }
 
     fn validate_write(&self, value: Value) -> InterpreterResult<()> {
+        if let Self::Packed(_, id) = self {
+            return super::super::super::heap::validate_packed_write(*id, value);
+        }
         if matches!(self, Self::Byte(_))
             && !value.try_as_i64().is_some_and(|n| u8::try_from(n).is_ok())
         {
@@ -335,6 +343,11 @@ impl MutableValueSlot {
             Self::Memory(address) => unsafe { address.write(value); },
             // SAFETY: both destinations and incoming values were checked before either write.
             Self::Byte(address) => unsafe { address.write(value.as_i64() as u8) },
+            // SAFETY: both destinations and values were checked before the exchange.
+            Self::Packed(address, id) => {
+                unsafe { super::super::super::heap::typed_array_store_element(id, address, 0, value) }
+                    .expect("checked packed scalar");
+            }
         }
     }
 }
@@ -560,7 +573,7 @@ pub(super) fn resolve_receiver_place(
             if reference.is_null() { return Err(InterpreterError::NullPointer); }
             reference.capabilities()
         } else if place.is_fat_ref() {
-            place.as_fat_ref().capabilities()
+            state.heap.readable_slice_access(place.as_fat_ref())?
         } else {
             Capabilities::FULL
         };

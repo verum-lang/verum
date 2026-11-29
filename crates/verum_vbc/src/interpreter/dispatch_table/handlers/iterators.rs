@@ -430,6 +430,7 @@ pub(in super::super) fn handle_iter_next(
             });
         }
         let fat_ref = source.as_fat_ref();
+        state.heap.readable_slice_access(fat_ref)?;
         let len = fat_ref.len() as usize;
         if current_idx >= len {
             state.set_reg(dst, Value::unit());

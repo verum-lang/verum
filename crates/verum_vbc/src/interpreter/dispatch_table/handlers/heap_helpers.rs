@@ -293,7 +293,7 @@ fn bytes_from_resolved_slice(unwrapped: Value) -> Vec<u8> {
         }
         return match fr.reserved {
             1 => unsafe { std::slice::from_raw_parts(fr.ptr(), len) }.to_vec(),
-            _ => {
+            0 => {
                 let mut out = Vec::with_capacity(len);
                 for i in 0..len {
                     let elem = unsafe { *(fr.ptr() as *const Value).add(i) };
@@ -301,6 +301,7 @@ fn bytes_from_resolved_slice(unwrapped: Value) -> Vec<u8> {
                 }
                 out
             }
+            _ => Vec::new(),
         };
     }
     if unwrapped.is_ptr() && !unwrapped.is_nil() {
@@ -395,12 +396,13 @@ pub(super) fn write_into_byte_slice(v: Value, bytes: &[u8]) {
             1 => unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), fr.ptr(), n);
             },
-            _ => {
+            0 => {
                 let dst = fr.ptr() as *mut Value;
                 for i in 0..n {
                     unsafe { *dst.add(i) = Value::from_i64(bytes[i] as i64) };
                 }
             }
+            _ => {}
         }
         return;
     }

@@ -278,9 +278,7 @@ fn write_fat_ref_int_element(fat: &crate::value::FatRef, index: usize, v: i64) {
         8 => unsafe {
             std::ptr::write_unaligned((base_ptr as *mut i64).add(index), v);
         },
-        _ => unsafe {
-            *(base_ptr as *mut Value).add(index) = Value::from_i64(v);
-        },
+        _ => {},
     }
 }
 

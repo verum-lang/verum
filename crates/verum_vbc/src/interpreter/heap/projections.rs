@@ -3,7 +3,7 @@
 //! from reviving a borrow.
 use super::{Heap, OBJECT_HEADER_SIZE, ObjectHeader};
 use crate::interpreter::{CbgrViolationKind, InterpreterError, InterpreterResult};
-use crate::value::{Capabilities, ThinRef, Value};
+use crate::value::{Capabilities, FatRef, ThinRef, Value};
 use verum_common::Map;
 
 #[derive(Debug, Default)]
@@ -41,12 +41,14 @@ impl HeapSlotRef {
 pub(crate) enum ProjectionEncoding {
     Value,
     Byte,
+    Packed(crate::TypeId),
 }
 impl ProjectionEncoding {
     fn width(self) -> usize {
         match self {
             Self::Value => std::mem::size_of::<Value>(),
             Self::Byte => 1,
+            Self::Packed(id) => super::typed_array_element_spec(id).expect("checked packed scalar").0,
         }
     }
 }
@@ -124,20 +126,74 @@ impl Heap {
                 epoch: header.epoch,
             },
         };
+        self.issue_independent_element(target)
+    }
+
+    /// An exclusive borrow conflicts with earlier grants to the same physical
+    /// cell. Separate slots retain their grants until the allocation retires.
+    fn issue_independent_element(&mut self, target: HeapSlotRef) -> InterpreterResult<Value> {
         self.resolve_slot(target)?;
-        // A checked flat bucket holds separate Value cells. A mutable grant
-        // conflicts only with grants to this same cell. Replacing the table
-        // or removing an entry still retires every ticket of its owner.
-        if let Some(grants) = self.projections.owners.get_mut(&owner)
+        if let Some(grants) = self.projections.owners.get_mut(&target.owner)
             .and_then(|owned| owned.slots.get_mut(&target.place()))
         {
             grants.retain(|(previous, id)| {
-                let conflict = caps.has(Capabilities::WRITE) || previous.has(Capabilities::WRITE);
+                let conflict = target.caps.has(Capabilities::WRITE) || previous.has(Capabilities::WRITE);
                 if conflict { self.projections.slots.remove(id); }
                 !conflict
             });
         }
         self.cache_projection(target)
+    }
+
+    /// A packed slice issued by this heap carries the byte offset from its
+    /// allocation base and that allocation's generation and epoch.
+    fn packed_slice_owner(&self, slice: FatRef) -> InterpreterResult<(usize, crate::TypeId, Capabilities)> {
+        let pointer = slice.ptr() as usize;
+        let stale = || InterpreterError::CbgrViolation { kind: CbgrViolationKind::UseAfterFree, ptr: pointer };
+        let offset = slice.offset as usize;
+        if offset < OBJECT_HEADER_SIZE { return Err(invalid("packed element reference requires its allocation owner")); }
+        let owner = pointer.checked_sub(offset).ok_or_else(stale)?;
+        if !self.contains(owner as *const ObjectHeader) { return Err(stale()); }
+        // SAFETY: exact membership establishes a live allocation header.
+        let header = unsafe { &*(owner as *const ObjectHeader) };
+        if header.generation != slice.generation() || header.epoch != slice.epoch() || !header.is_valid() {
+            return Err(stale());
+        }
+        let (width, float) = super::typed_array_element_spec(header.type_id)
+            .ok_or_else(|| invalid("slice owner has no packed element format"))?;
+        let format = crate::array_storage::PackedElement { width, float }.format();
+        let bytes = usize::try_from(slice.len()).ok().and_then(|n| n.checked_mul(width)).ok_or_else(stale)?;
+        let data_offset = offset - OBJECT_HEADER_SIZE;
+        if slice.reserved != u32::from(format) || !data_offset.is_multiple_of(width)
+            || data_offset.checked_add(bytes).is_none_or(|n| n > header.size as usize) {
+            return Err(invalid("packed slice geometry differs from its owner"));
+        }
+        Ok((owner, header.type_id, restrict_storage_access(slice.capabilities(), header.capabilities)))
+    }
+
+    /// Recheck the owner before reading a packed range issued by this heap.
+    pub(crate) fn readable_slice_access(&self, slice: FatRef) -> InterpreterResult<Capabilities> {
+        let access = if slice.offset == 0 { slice.capabilities() } else { self.packed_slice_owner(slice)?.2 };
+        require(access, Capabilities::READ)?;
+        Ok(access)
+    }
+
+    pub(crate) fn project_packed_slice_element(
+        &mut self, slice: FatRef, index: usize, caps: Capabilities,
+    ) -> InterpreterResult<Value> {
+        let (owner, id, available) = self.packed_slice_owner(slice)?;
+        if index as u64 >= slice.len() {
+            return Err(InterpreterError::IndexOutOfBounds { index: index as i64, length: slice.len() as usize });
+        }
+        let encoding = if id == crate::TypeId::U8 { ProjectionEncoding::Byte } else { ProjectionEncoding::Packed(id) };
+        // packed_slice_owner checked the complete range against the allocation.
+        let offset = slice.offset as usize - OBJECT_HEADER_SIZE + index * encoding.width();
+        let target = HeapSlotRef { owner, offset, caps: caps.intersect(&available),
+            shape: ProjectionShape::Element(encoding), container: None, storage: SlotStorage::Object {
+                backing: owner, backing_field: None, generation: slice.generation(), epoch: slice.epoch(),
+            },
+        };
+        self.issue_independent_element(target)
     }
 
     /// Borrow a Value field of the exact managed object. Unlike a collection
@@ -572,9 +628,22 @@ impl Heap {
         value: Value,
         width: u8,
     ) -> InterpreterResult<Option<Value>> {
-        self.scalar_projection(value, width)?
-            .map(|target| self.read_projection(target))
-            .transpose()
+        let Some(target) = self.scalar_projection(value, width)? else { return Ok(None) };
+        if matches!(target.shape, ProjectionShape::Element(ProjectionEncoding::Packed(_))) {
+            let slot = self.resolve_slot(target)?;
+            require(slot.capabilities(), Capabilities::READ)?;
+            // SAFETY: scalar_projection matched the complete inline element width.
+            let bytes = unsafe { std::slice::from_raw_parts(slot.ptr, width as usize) };
+            let kind = match width {
+                2 => crate::module::CType::U16,
+                4 => crate::module::CType::U32,
+                8 => crate::module::CType::U64,
+                _ => return Err(invalid("invalid packed scalar width")),
+            };
+            return crate::ffi::read_native_scalar(kind, bytes).map(Some)
+                .ok_or_else(|| invalid("invalid packed scalar width"));
+        }
+        self.read_projection(target).map(Some)
     }
 
     /// A typed dereference reads the whole VM value from a slot, or decodes
@@ -589,13 +658,13 @@ impl Heap {
             return Ok(None);
         };
         let target = self.projection_target(id)?;
-        if target.shape == ProjectionShape::Element(ProjectionEncoding::Byte) {
-            if width != 1 {
-                return Err(invalid("scalar width exceeds packed element storage"));
-            }
-            let byte = self.read_projection(target)?.as_i64() as u8;
-            return crate::ffi::read_native_scalar(kind, &[byte])
-                .map(Some)
+        if let ProjectionShape::Element(encoding) = target.shape && encoding != ProjectionEncoding::Value {
+            if usize::from(width) != encoding.width() { return Err(invalid("scalar width differs from its packed element")); }
+            let slot = self.resolve_slot(target)?;
+            require(slot.capabilities(), Capabilities::READ)?;
+            // SAFETY: resolve_slot verified the complete scalar extent and lifetime.
+            let bytes = unsafe { std::slice::from_raw_parts(slot.ptr, encoding.width()) };
+            return crate::ffi::read_native_scalar(kind, bytes).map(Some)
                 .ok_or_else(|| invalid("invalid packed scalar type"));
         }
         self.read_projection(target).map(Some)
@@ -661,6 +730,8 @@ impl Heap {
             match encoding {
                 ProjectionEncoding::Value => reference.ptr.cast::<Value>().read(),
                 ProjectionEncoding::Byte => Value::from_i64(i64::from(reference.ptr.read())),
+                ProjectionEncoding::Packed(id) => super::typed_array_element(id, reference.ptr, 0)
+                    .expect("checked packed scalar"),
             }
         })
     }
@@ -712,6 +783,11 @@ impl Heap {
                     .ok_or_else(|| invalid("packed Byte projection requires a value in 0..=255"))?;
                 // SAFETY: the checked, writable extent is exactly one byte.
                 unsafe { reference.ptr.write(byte) };
+            }
+            ProjectionEncoding::Packed(id) => {
+                validate_packed_write(id, value)?;
+                // SAFETY: the checked writable extent contains one element of this format.
+                unsafe { super::typed_array_store_element(id, reference.ptr, 0, value) }.expect("checked packed scalar");
             }
         }
         Ok(())
@@ -828,6 +904,19 @@ impl Heap {
             restrict_storage_access(capabilities, header.capabilities),
         ))
     }
+}
+
+pub(crate) fn validate_packed_write(id: crate::TypeId, value: Value) -> InterpreterResult<()> {
+    let valid = match super::typed_array_element_spec(id) {
+        Some((_, true)) => value.try_as_f64().is_some(),
+        Some((8, false)) => value.try_as_i64().is_some(),
+        Some((width, false)) => value.try_as_i64().is_some_and(|n| {
+            let bits = width * 8;
+            (-(1_i64 << (bits - 1))..=(1_i64 << bits) - 1).contains(&n)
+        }),
+        None => false,
+    };
+    valid.then_some(()).ok_or_else(|| invalid("value differs from the packed scalar format"))
 }
 
 fn invalid(message: &str) -> InterpreterError {

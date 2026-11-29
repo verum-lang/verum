@@ -1,53 +1,34 @@
-//! T1615: integer and Float64 fixed-array method receivers preserve their layout.
-//! Float32 slice encoding remains tracked separately in T1621.
+//! Fixed-array methods preserve their element encoding and borrowed storage.
 #![cfg(feature = "codegen")]
-use verum_ast::{
-    ItemKind,
-    decl::{ImplItemKind, ImplKind},
-    ty::TypeKind,
-};
-use verum_fast_parser::Parser;
-use verum_vbc::codegen::VbcCodegen;
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
+
+use verum_ast::FileId;
+use verum_fast_parser::FastParser;
+use verum_vbc::codegen::{ItemFailurePolicy, VbcCodegen};
 
 fn execute(source: &str) -> verum_vbc::interpreter::InterpreterResult<verum_vbc::Value> {
-    // The declared fixed-array surface comes from the actual slice methods.
-    let mut ast = Parser::new(source)
-        .parse_module()
-        .expect("inline array grammar");
-    let mut core = Parser::new(include_str!("../../../core/collections/slice.vr"))
-        .parse_module()
-        .expect("actual slice grammar");
-    core.items.retain_mut(|item| {
-        let ItemKind::Impl(decl) = &mut item.kind else {
-            return false;
-        };
-        if !matches!(&decl.kind, ImplKind::Inherent(ty) if matches!(&ty.kind, TypeKind::Slice(_))) {
-            return false;
-        }
-        decl.items.retain(|item| {
-            matches!(&item.kind, ImplItemKind::Function(function)
-            if ["len", "swap", "reverse"].contains(&function.name.name.as_str()))
-        });
-        true
-    });
-    ast.items.extend(core.items);
-    let mut memory = Parser::new(include_str!("../../../core/intrinsics/memory.vr"))
-        .parse_module()
-        .expect("actual slice intrinsic grammar");
-    memory.items.retain(|item| matches!(&item.kind, ItemKind::Function(function) if function.name.name == "slice_len"));
-    ast.items.extend(memory.items);
+    let memory = selected_stdlib::source_unit("base/memory.vr", "swap", 0);
+    let intrinsics = selected_stdlib::source_unit(
+        "intrinsics/memory.vr", "slice_len slice_split_at_mut", 1,
+    );
+    let slice = selected_stdlib::source_unit(
+        "collections/slice.vr", "[T].len [T].swap [T].reverse [T].split_at_mut", 2,
+    );
+    let caller = FastParser::new().parse_module_str(
+        &format!("module array_dispatch_test;\n{source}"), FileId::new(4),
+    ).expect("inline array grammar");
     let mut codegen = VbcCodegen::new();
-    codegen.register_stdlib_intrinsics();
-    let module = codegen.compile_module(&ast).expect("inline array VBC");
+    codegen.initialize();
+    let units = [&memory, &intrinsics, &slice, &caller];
+    codegen.collect_unit_declarations(&units).unwrap();
+    codegen.resolve_pending_imports();
+    codegen.compile_unit_items(&units, ItemFailurePolicy::Strict).expect("inline array VBC");
+    let module = codegen.finalize_module().unwrap();
     let wire = verum_vbc::serialize::serialize_module(&module).expect("inline array wire");
-    let module = verum_vbc::deserialize::deserialize_module(&wire).expect("inline array roundtrip");
-    let entry = module
-        .functions
-        .iter()
-        .find(|function| module.get_string(function.name) == Some("probe"))
-        .unwrap()
-        .id;
-    verum_vbc::interpreter::Interpreter::new(verum_common::Shared::new(module).into_arc())
+    let module = verum_vbc::deserialize::deserialize_module_validated(&wire).expect("inline array roundtrip");
+    let entry = module.find_function_by_name("array_dispatch_test.probe").unwrap();
+    verum_vbc::interpreter::Interpreter::try_new_validated(verum_common::Shared::new(module).into_arc())?
         .execute_function(entry)
 }
 
@@ -67,8 +48,8 @@ fn fixed_array_methods_preserve_packed_element_widths() {
 }
 
 #[test]
-fn fixed_array_methods_preserve_float64_elements() {
-    for ty in ["Float"] {
+fn fixed_array_methods_preserve_float_elements() {
+    for ty in ["Float32", "Float"] {
         let source = format!(
             "fn probe()->Int {{let mut values:[{ty};3]=[1.5 as {ty},3.25 as {ty},9.75 as {ty}]; values.swap(0,1); values.reverse(); (values[0]*100.0) as Int+(values[1]*10.0) as Int+values[2] as Int}}"
         );

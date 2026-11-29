@@ -54,7 +54,7 @@ mod callables;
 mod owned_packets;
 pub(crate) use callables::CallableOwner;
 pub(crate) use owned_packets::OwnedPayload;
-pub(crate) use projections::ProjectionEncoding;
+pub(crate) use projections::{ProjectionEncoding, validate_packed_write};
 
 /// Size of object header in bytes.
 ///

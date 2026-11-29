@@ -2240,27 +2240,42 @@ fn container_slice_descriptor(
             let len = u64::from(header.size) / std::mem::size_of::<Value>() as u64;
             Some(FatRef::slice(data, 0, epoch, Capabilities::MUT_EXCLUSIVE, len))
         }
-        TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64 => {
-            let stride: u32 = match header.type_id {
-                TypeId::U8 => 1,
-                TypeId::U16 => 2,
-                TypeId::U32 => 4,
-                _ => 8,
-            };
-            let data_ptr = unsafe { base_ptr.add(heap::OBJECT_HEADER_SIZE) };
-            let len = (header.size as u64) / stride as u64;
-            let mut fat_ref = FatRef::slice(
-                data_ptr,
-                0,
-                epoch,
-                Capabilities::MUT_EXCLUSIVE,
-                len,
-            );
-            fat_ref.reserved = stride;
-            Some(fat_ref)
+        element => {
+            let (width, float) = heap::typed_array_element_spec(element)?;
+            let format = crate::array_storage::PackedElement { width, float }.format();
+            // SAFETY: a stamped packed allocation contains its inline payload.
+            let data = unsafe { base_ptr.add(heap::OBJECT_HEADER_SIZE) };
+            let len = u64::from(header.size) / width as u64;
+            let mut slice = FatRef::slice(data, header.generation, header.epoch, Capabilities::MUT_EXCLUSIVE, len);
+            if state.heap.contains(base_ptr.cast()) {
+                slice.offset = heap::OBJECT_HEADER_SIZE as u32;
+            }
+            slice.reserved = u32::from(format);
+            Some(slice)
         }
-        _ => None,
     }
+}
+
+/// Keep the producing allocation's base offset and incarnation across reslicing.
+fn fat_subslice(source: FatRef, start: usize, len: u64, allowed: Capabilities) -> InterpreterResult<FatRef> {
+    validate_slice_range(start, len, source.len())?;
+    let overflow = || InterpreterError::InvalidOperand { message: "slice byte offset overflow".into() };
+    let offset = start.checked_mul(source.slice_element_size()).ok_or_else(overflow)?;
+    let pointer = if offset == 0 {
+        source.ptr()
+    } else {
+        if source.ptr().is_null() { return Err(InterpreterError::NullPointer); }
+        // SAFETY: the source descriptor and checked range cover this byte offset.
+        unsafe { source.ptr().add(offset) }
+    };
+    let mut result = FatRef::slice(pointer, source.generation(), source.epoch(),
+        source.capabilities().intersect(&allowed), len);
+    result.reserved = source.reserved;
+    if source.offset != 0 {
+        result.offset = (source.offset as usize).checked_add(offset)
+            .and_then(|n| u32::try_from(n).ok()).ok_or_else(overflow)?;
+    }
+    Ok(result)
 }
 
 fn validate_slice_range(start: usize, len: u64, available: u64) -> InterpreterResult<()> {
@@ -2345,14 +2360,8 @@ fn cbgr_extended_body(
                 return Err(InterpreterError::NullPointer);
             }
 
-            // FATREF-INTERIOR-REF-1 (#51 unification tail): the slice
-            // representation is now uniformly a FatRef, so
-            // `&self.slice[i]` (SliceIter.next) arrives here with a
-            // FatRef base. Value-stride slices hand out the exact
-            // element address (same cbgr_mutable_ptrs contract as the
-            // LIST arm below); raw-stride slices cannot back a `&T`
-            // interior ref (Deref would read Value bits out of raw
-            // bytes) — loud typed error, never silent corruption.
+            // A managed packed range retains its allocation, offset and encoding.
+            // Value-stride references already point to a complete register-sized slot.
             if list_val.is_fat_ref() {
                 let fr = list_val.as_fat_ref();
                 let len = fr.len() as i64;
@@ -2363,15 +2372,9 @@ fn cbgr_extended_body(
                     });
                 }
                 if fr.reserved != 0 {
-                    return Err(InterpreterError::Panic {
-                        message: format!(
-                            "interior reference into a raw-element slice \
-                             (stride {}) is not representable — index the \
-                             slice by value instead (FATREF-INTERIOR-REF-1 / \
-                             AOT-SLICE-ELEMSIZE-CARRY-1 #48)",
-                            fr.reserved
-                        ),
-                    });
+                    let reference = state.heap.project_packed_slice_element(fr, index as usize, receiver.capabilities)?;
+                    state.set_reg(dst, reference);
+                    return Ok(DispatchResult::Continue);
                 }
                 let elem_ptr = unsafe {
                     fr.ptr().add((index as usize) * std::mem::size_of::<Value>())
@@ -2816,33 +2819,8 @@ fn cbgr_extended_body(
             // element stride in `reserved` (1/2/4/8 for raw integers, 0 =
             // NaN-boxed Value) so we don't walk past the end of a byte slice.
             if let Some(fat_ref) = container_slice_descriptor(state, src) {
-                validate_slice_range(start, len, fat_ref.len())?;
-                let element_size = if fat_ref.reserved == 0 {
-                    std::mem::size_of::<Value>()
-                } else {
-                    fat_ref.reserved as usize
-                };
-                let offset = start.checked_mul(element_size).ok_or_else(|| {
-                    InterpreterError::Panic {
-                        message: "slice byte offset exceeds the addressable range".into(),
-                    }
-                })?;
-                let new_ptr = if offset == 0 {
-                    fat_ref.ptr()
-                } else if fat_ref.ptr().is_null() {
-                    return Err(InterpreterError::NullPointer);
-                } else {
-                    unsafe { fat_ref.ptr().add(offset) }
-                };
-                let mut new_fat_ref = crate::value::FatRef::new(
-                    new_ptr,
-                    fat_ref.generation(),
-                    fat_ref.epoch(),
-                    receiver.capabilities.intersect(&fat_ref.capabilities()),
-                    len,
-                );
-                new_fat_ref.reserved = fat_ref.reserved;
-                state.set_reg(dst, Value::from_fat_ref(new_fat_ref));
+                let view = fat_subslice(fat_ref, start, len, receiver.capabilities)?;
+                state.set_reg(dst, Value::from_fat_ref(view));
                 return Ok(DispatchResult::Continue);
             }
 
@@ -3037,6 +3015,7 @@ fn cbgr_extended_body(
             let ptr_value = if slice.is_fat_ref() {
                 // For FatRef (slice), extract the pointer from the thin ref portion
                 let fat_ref = slice.as_fat_ref();
+                state.heap.readable_slice_access(fat_ref)?;
                 Value::from_ptr(fat_ref.ptr())
             } else if slice.is_thin_ref() {
                 // For ThinRef, extract the pointer directly
@@ -3132,6 +3111,7 @@ fn cbgr_extended_body(
                         8 => Value::from_i64(unsafe {
                             std::ptr::read_unaligned(base.add(index * 8) as *const i64)
                         }),
+                        0x84 | 0x88 => super::memory_collections::fat_ref_read_element(&fat_ref, index),
                         _ => unsafe { *(base as *const Value).add(index) },
                     }
                 } else {
@@ -3190,6 +3170,7 @@ fn cbgr_extended_body(
                     8 => Value::from_i64(unsafe {
                         std::ptr::read_unaligned(base.add(index * 8) as *const i64)
                     }),
+                    0x84 | 0x88 => super::memory_collections::fat_ref_read_element(&fat_ref, index),
                     _ => unsafe { *(base as *const Value).add(index) },
                 }
             } else if let Some((base, _len)) = heap::value_as_byte_slice(&slice) {
@@ -3246,23 +3227,8 @@ fn cbgr_extended_body(
                 let fat_ref = src.as_fat_ref();
                 let len = fat_ref.len();
                 if start <= end && end <= len {
-                    let element_size = if fat_ref.reserved == 0 {
-                        std::mem::size_of::<Value>()
-                    } else {
-                        fat_ref.reserved as usize
-                    };
-                    let new_ptr =
-                        unsafe { (fat_ref.ptr() as *const u8).add(start as usize * element_size) };
-                    let new_len = end - start;
-                    let mut new_fat_ref = crate::value::FatRef::new(
-                        new_ptr as *mut u8,
-                        fat_ref.generation(),
-                        fat_ref.epoch(),
-                        fat_ref.capabilities(),
-                        new_len,
-                    );
-                    new_fat_ref.reserved = fat_ref.reserved;
-                    Value::from_fat_ref(new_fat_ref)
+                    let view = fat_subslice(fat_ref, start as usize, end - start, place.capabilities)?;
+                    Value::from_fat_ref(view)
                 } else {
                     return Err(crate::interpreter::InterpreterError::IndexOutOfBounds {
                         index: end as i64,
@@ -3342,37 +3308,8 @@ fn cbgr_extended_body(
                 let fat_ref = src.as_fat_ref();
                 let len = fat_ref.len();
                 if mid <= len {
-                    // Honour the reserved elem-size (0 = NaN-boxed
-                    // Value, 1/2/4/8 = raw widths) — a fixed
-                    // sizeof(Value) stride walks 8x past byte slices.
-                    let element_size = if fat_ref.reserved == 0 {
-                        std::mem::size_of::<Value>()
-                    } else {
-                        fat_ref.reserved as usize
-                    };
-
-                    // Left slice: [0, mid)
-                    let mut left_ref = crate::value::FatRef::new(
-                        fat_ref.ptr(),
-                        fat_ref.generation(),
-                        fat_ref.epoch(),
-                        fat_ref.capabilities(),
-                        mid,
-                    );
-                    left_ref.reserved = fat_ref.reserved;
-
-                    // Right slice: [mid, len)
-                    let right_ptr =
-                        unsafe { (fat_ref.ptr() as *const u8).add(mid as usize * element_size) };
-                    let mut right_ref = crate::value::FatRef::new(
-                        right_ptr as *mut u8,
-                        fat_ref.generation(),
-                        fat_ref.epoch(),
-                        fat_ref.capabilities(),
-                        len - mid,
-                    );
-                    right_ref.reserved = fat_ref.reserved;
-
+                    let left_ref = fat_subslice(fat_ref, 0, mid, place.capabilities)?;
+                    let right_ref = fat_subslice(fat_ref, mid as usize, len - mid, place.capabilities)?;
                     state.set_reg(dst1, Value::from_fat_ref(left_ref));
                     state.set_reg(dst2, Value::from_fat_ref(right_ref));
                 } else {

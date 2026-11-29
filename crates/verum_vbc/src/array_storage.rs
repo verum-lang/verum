@@ -16,6 +16,11 @@ pub struct PackedElement {
 }
 
 impl PackedElement {
+    /// Format carried by NewTypedArray. Width one uses NewByteArray.
+    pub(crate) fn format(self) -> u8 {
+        self.width as u8 | if self.float { 0x80 } else { 0 }
+    }
+
     /// An inline scalar has no nested ownership and uses a supported VBC width.
     pub fn for_element(element: &TypeRef) -> Maybe<Self> {
         let TypeRef::Concrete(id) = element else { return None; };

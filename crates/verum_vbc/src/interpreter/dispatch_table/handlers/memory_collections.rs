@@ -1013,6 +1013,10 @@ pub(in super::super) fn fat_ref_read_element(
             let p = unsafe { base_ptr.add(idx * 8) as *const i64 };
             Value::from_i64(unsafe { std::ptr::read_unaligned(p) })
         }
+        // SAFETY: the producer tagged the physical float format, and the caller
+        // checked this index against the slice's element count.
+        0x84 => Value::from_f64(f64::from(unsafe { base_ptr.cast::<f32>().add(idx).read_unaligned() })),
+        0x88 => Value::from_f64(unsafe { base_ptr.cast::<f64>().add(idx).read_unaligned() }),
         _ => unsafe { *(base_ptr as *const Value).add(idx) },
     }
 }
@@ -1042,6 +1046,9 @@ pub(in super::super) fn fat_ref_write_element(
             let p = unsafe { base_ptr.add(idx * 8) as *mut i64 };
             unsafe { std::ptr::write_unaligned(p, value.as_i64()) }
         }
+        // SAFETY: these format tags describe one float at this checked index.
+        0x84 => unsafe { base_ptr.cast::<f32>().add(idx).write_unaligned(value.as_f64() as f32) },
+        0x88 => unsafe { base_ptr.cast::<f64>().add(idx).write_unaligned(value.as_f64()) },
         _ => unsafe { *(base_ptr as *mut Value).add(idx) = value },
     }
 }
@@ -1547,37 +1554,8 @@ pub(in super::super) fn handle_set_index(
             if base_ptr.is_null() {
                 return Err(InterpreterError::NullPointer);
             }
-            let value = state.get_reg(val);
-            let i = idx_val as usize;
-            match fat.reserved {
-                0 => unsafe {
-                    *(base_ptr as *mut Value).add(i) = value;
-                },
-                1 => unsafe {
-                    *base_ptr.add(i) = value.as_i64() as u8;
-                },
-                2 => unsafe {
-                    std::ptr::write_unaligned(
-                        (base_ptr as *mut u16).add(i),
-                        value.as_i64() as u16,
-                    );
-                },
-                4 => unsafe {
-                    std::ptr::write_unaligned(
-                        (base_ptr as *mut u32).add(i),
-                        value.as_i64() as u32,
-                    );
-                },
-                8 => unsafe {
-                    std::ptr::write_unaligned(
-                        (base_ptr as *mut i64).add(i),
-                        value.as_i64(),
-                    );
-                },
-                _ => unsafe {
-                    *(base_ptr as *mut Value).add(i) = value;
-                },
-            }
+            place.require_write()?;
+            fat_ref_write_element(&fat, idx_val as usize, state.get_reg(val));
             state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
             return Ok(DispatchResult::Continue);
         }

@@ -636,6 +636,18 @@ impl FatRef {
         self.thin.capabilities()
     }
 
+    /// Physical element stride of a slice. Packed float formats retain their
+    /// scalar interpretation separately from the byte width.
+    #[inline]
+    pub(crate) fn slice_element_size(&self) -> usize {
+        match self.reserved {
+            0 => std::mem::size_of::<Value>(),
+            0x84 => 4,
+            0x88 => 8,
+            width => width as usize,
+        }
+    }
+
     /// Returns the metadata (interpreted as length for slices).
     #[inline]
     pub fn len(&self) -> u64 {
