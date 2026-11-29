@@ -1,0 +1,25 @@
+mount core.database.postgres.pg_stream.upgrade_to_tls as pg_upgrade;
+mount core.net.tls.{TlsConfig, LegacyTlsError};
+mount core.sys.darwin.libsystem.read;
+
+fn connected_fd(fd: Int) -> TcpStream {
+    TcpStream {
+        fd: FileDesc.from_raw(fd),
+        peer_addr: SocketAddr.new_v4(Ipv4Addr.localhost(), 5432),
+    }
+}
+
+fn pg_upgrade_request(fd: Int) -> Int {
+    match pg_upgrade(connected_fd(fd), &"localhost", &TlsConfig.client()) {
+        Result.Err(LegacyTlsError.HandshakeFailed(message))
+            if message.contains("verum.tls.client_handshake") => 73,
+        _ => 0,
+    }
+}
+
+fn main() -> Int {
+    let failed = pg_upgrade_request(1);
+    let mut permit: Byte = 0;
+    let observed = unsafe { read(0_i32, (&unsafe mut permit) as &unsafe Byte, 1) };
+    if failed == 73 && observed == 1 && permit == 73 { 73 } else { 0 }
+}

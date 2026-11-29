@@ -1,5 +1,5 @@
 //! Execute serialized source bytecode through the complete native runtime.
-use std::process::Command;
+use std::process::{Command, Stdio};
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering, verum_llvm};
 use verum_common::Text;
 use verum_fast_parser::Parser;
@@ -128,7 +128,13 @@ pub fn execute_with_command(
         "{}",
         Text::from_utf8_lossy(&link.stderr)
     );
-    let mut child = Command::new(executable);
-    configure_command(&mut child);
-    child.output().expect("native execution")
+    let child = {
+        let mut command = Command::new(executable);
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        configure_command(&mut command);
+        // Release the harness's copies of any explicitly transferred descriptors
+        // before waiting for the guest.
+        command.spawn().expect("native execution")
+    };
+    child.wait_with_output().expect("native output")
 }
