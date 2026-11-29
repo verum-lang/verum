@@ -8,6 +8,35 @@ use verum_vbc::{
 };
 
 #[test]
+fn declared_product_fields_and_rest_positions_survive_nested_payloads() {
+    let ast = Parser::new(r#"
+        module consumer;
+        type Product<T> is (Int, Bool, T, Int, Bool);
+        type State<T> is Present(Product<T>) | Empty;
+        fn pick(s: State<Int>) -> Int {
+            match s {
+                State.Present((first, .., last, true)) => first + last,
+                _ => -1,
+            }
+        }
+        fn suffix(p: &Product<Int>) -> Int { let (_, .., last, _) = p; *last }
+        fn main() -> Int {
+            let p = Product(5, false, 400, 17, true);
+            let q = Product(5, false, 400, 17, false);
+            pick(State.Present(p)) + suffix(&q) - pick(State.Present(q))
+        }
+    "#).parse_module().unwrap();
+    let module = VbcCodegen::with_config(CodegenConfig::new("consumer")).compile_module(&ast).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(
+        &verum_vbc::serialize::serialize_module(&module).unwrap()).unwrap();
+    for image in [module, wire] {
+        let main = image.find_function_by_name("consumer.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        assert_eq!(vm.execute_function(main).unwrap().try_as_i64(), Some(40));
+    }
+}
+
+#[test]
 fn destructuring_a_conditional_preserves_the_selected_slice_pair() {
     use verum_vbc::{deserialize::deserialize_module, serialize::serialize_module};
 

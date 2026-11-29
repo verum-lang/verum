@@ -490,9 +490,14 @@ impl VbcCodegen {
     ) {
         use verum_ast::PatternKind;
         match (&pattern.kind, ty) {
-            (PatternKind::Tuple(parts), crate::types::TypeRef::Tuple(elements)) if parts.len() == elements.len() => {
-                for (part, element) in parts.iter().zip(elements) {
-                    self.bind_pattern_declaration(part, element, borrow);
+            (PatternKind::Tuple(parts), _) => {
+                let Some(arity) = self.positional_arity(ty) else { return; };
+                let Ok(layout) = verum_ast::pattern::TuplePattern::new(parts) else { return; };
+                let Some(fields) = layout.fields(arity) else { return; };
+                for (ordinal, part) in fields {
+                    if let Some(element) = self.positional_field(ty, ordinal) {
+                        self.bind_pattern_declaration(part, &element, borrow);
+                    }
                 }
             }
             (PatternKind::Ident { name, by_ref: false, subpattern: None, .. }, _) => {

@@ -90,6 +90,47 @@ impl Spanned for Pattern {
     }
 }
 
+/// Maps tuple-pattern members to declaration fields on either side of `..`.
+#[derive(Debug)]
+pub struct TuplePattern<'a> {
+    parts: &'a [Pattern],
+    rest: Option<usize>,
+}
+
+impl<'a> TuplePattern<'a> {
+    /// A second rest has no unambiguous field alignment.
+    pub fn new(parts: &'a [Pattern]) -> Result<Self, Span> {
+        let mut rest = None;
+        for (index, part) in parts.iter().enumerate() {
+            if matches!(part.kind, PatternKind::Rest) && rest.replace(index).is_some() {
+                return Err(part.span);
+            }
+        }
+        Ok(Self { parts, rest })
+    }
+
+    pub fn minimum_arity(&self) -> usize {
+        self.parts.len() - usize::from(self.rest.is_some())
+    }
+
+    /// When a rest is present, the declaration supplies the width.
+    pub fn exact_arity(&self) -> Option<usize> {
+        self.rest.is_none().then_some(self.parts.len())
+    }
+
+    pub fn fields(&self, arity: usize) -> Option<impl Iterator<Item = (usize, &'a Pattern)> + use<'a>> {
+        if arity < self.minimum_arity() || self.exact_arity().is_some_and(|width| width != arity) {
+            return None;
+        }
+        let (parts, rest) = (self.parts, self.rest);
+        Some(parts.iter().enumerate().filter_map(move |(index, pattern)| {
+            if rest == Some(index) { return None; }
+            let ordinal = if rest.is_some_and(|skip| index > skip) { arity - (parts.len() - index) } else { index };
+            Some((ordinal, pattern))
+        }))
+    }
+}
+
 /// The kind of pattern.
 ///
 /// # Dependent Pattern Matching Extensions (v2.0+ planned)

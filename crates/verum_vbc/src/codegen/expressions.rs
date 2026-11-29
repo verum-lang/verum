@@ -19772,6 +19772,24 @@ impl VbcCodegen {
         Self::split_tuple_type_name(subject)
     }
 
+    fn tuple_pattern_slots<'p>(
+        &self, parts: &'p [verum_ast::Pattern], owner: Option<&crate::types::TypeRef>, span: verum_ast::Span,
+    ) -> CodegenResult<(u8, impl Iterator<Item = (usize, &'p verum_ast::Pattern)> + use<'p>)> {
+        let invalid = |message: &str| CodegenError::with_span(
+            CodegenErrorKind::InvalidSourceSignature(message.into()), span);
+        let layout = verum_ast::pattern::TuplePattern::new(parts).map_err(|rest|
+            CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                "a tuple pattern can have only one rest".into()), rest))?;
+        let arity = owner.and_then(|ty| self.positional_arity(ty)).or_else(|| layout.exact_arity())
+            .or_else(|| {
+                let ty = self.semantic_type_in_current_scope(self.ctx.match_scrutinee_type.as_deref()?)?;
+                self.positional_arity(crate::receiver_methods::pointee(&ty))
+            }).ok_or_else(|| invalid("tuple rest pattern requires a declared product width"))?;
+        let count = u8::try_from(arity).map_err(|_| invalid("tuple pattern exceeds the VBC unpacking width"))?;
+        let fields = layout.fields(arity).ok_or_else(|| invalid("tuple pattern has incompatible arity"))?;
+        Ok((count, fields))
+    }
+
     /// Set [`CodegenContext::match_scrutinee_type`]
     /// for a pattern binding against `scrutinee`, applying the
     /// `Heap<T>`/`Shared<T>` transparent-wrapper unwrap.
@@ -20234,25 +20252,27 @@ impl VbcCodegen {
                 self.ctx.emit(Instruction::LoadTrue { dst: result });
 
                 if !elements.is_empty() {
+                    let (count, slots) = self.tuple_pattern_slots(elements, None, pattern.span)?;
+                    if count == 0 { return Ok(()); }
                     // Unpack tuple into consecutive registers
                     // IMPORTANT: Use alloc_fresh() to guarantee consecutive registers.
                     // alloc_temp() can return non-consecutive registers from the free list,
                     // which would cause the Unpack instruction to write to wrong registers.
                     let first_elem = self.ctx.registers.alloc_fresh();
                     // Reserve consecutive registers for unpacking
-                    for _ in 1..elements.len() {
+                    for _ in 1..count {
                         self.ctx.registers.alloc_fresh();
                     }
 
                     self.ctx.emit(Instruction::Unpack {
                         dst_start: first_elem,
                         tuple: scrutinee,
-                        count: elements.len() as u8,
+                        count,
                     });
 
                     let element_types = self.pattern_tuple_types();
                     let parent = self.ctx.match_scrutinee_type.take();
-                    for (i, elem) in elements.iter().enumerate() {
+                    for (i, elem) in slots {
                         self.ctx.match_scrutinee_type =
                             element_types.as_ref().and_then(|types| types.get(i)?.clone());
                         let elem_reg = Reg(first_elem.0 + i as u16);
@@ -20278,7 +20298,7 @@ impl VbcCodegen {
                     self.ctx.match_scrutinee_type = parent;
 
                     // Free unpacked registers
-                    for i in 0..elements.len() {
+                    for i in 0..count {
                         self.ctx.free_temp(Reg(first_elem.0 + i as u16));
                     }
                 }
@@ -21526,26 +21546,22 @@ impl VbcCodegen {
 
             PatternKind::Tuple(elements) => {
                 if !elements.is_empty() {
+                    let (count, slots) = self.tuple_pattern_slots(elements, declaration, pattern.span)?;
+                    if count == 0 { return Ok(()); }
                     // Unpack tuple into consecutive registers
                     // IMPORTANT: Use alloc_fresh() to guarantee consecutive registers.
                     // alloc_temp() can return non-consecutive registers from the free list,
                     // which would cause the Unpack instruction to write to wrong registers.
                     let first_elem = self.ctx.registers.alloc_fresh();
-                    for _ in 1..elements.len() {
+                    for _ in 1..count {
                         self.ctx.registers.alloc_fresh();
                     }
 
-                    if mode.is_borrowed() {
-                        for (i, part) in elements.iter().enumerate() {
-                            if !matches!(part.kind, PatternKind::Wildcard) {
-                                self.emit_field_reference(Reg(first_elem.0 + i as u16), scrutinee, i as u32);
-                            }
-                        }
-                    } else {
+                    if !mode.is_borrowed() {
                         self.ctx.emit(Instruction::Unpack {
                             dst_start: first_elem,
                             tuple: scrutinee,
-                            count: elements.len() as u8,
+                            count,
                         });
                     }
 
@@ -21554,18 +21570,19 @@ impl VbcCodegen {
                     let elem_types = declared.or_else(|| self.pattern_tuple_types());
                     let prev_st = self.ctx.match_scrutinee_type.take();
                     let owned_mode = PatternBindingMode::Value;
-                    for (i, elem) in elements.iter().enumerate() {
+                    for (i, elem) in slots {
                         let elem_reg = Reg(first_elem.0 + i as u16);
+                        if mode.is_borrowed() && !matches!(elem.kind, PatternKind::Wildcard) {
+                            self.emit_field_reference(elem_reg, scrutinee, i as u32);
+                        }
                         self.ctx.match_scrutinee_type =
                             elem_types.as_ref().and_then(|types| types.get(i)?.clone());
                         let element_mode = match mode {
                             PatternBindingMode::Tuple(modes) => modes.get(i).unwrap_or(&owned_mode),
                             _ => mode,
                         };
-                        let element_type = match declaration {
-                            Some(crate::types::TypeRef::Tuple(parts)) => parts.get(i),
-                            _ => None,
-                        };
+                        let field_type = declaration.and_then(|owner| self.positional_field(owner, i));
+                        let element_type = field_type.as_ref();
                         // A tuple expression supplies each element's own
                         // reference mode. An inherited tuple borrow instead
                         // borrows the field itself, including a reference field.

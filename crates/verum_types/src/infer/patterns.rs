@@ -473,9 +473,11 @@ impl TypeChecker {
     fn tuple_pattern_fields<'p>(
         &mut self, subject: &Type, patterns: &'p [Pattern], span: Span,
     ) -> Result<List<(&'p Pattern, Type)>> {
-        use verum_ast::pattern::PatternKind;
-        let rest = patterns.iter().position(|part| matches!(part.kind, PatternKind::Rest));
-        let required = patterns.len() - usize::from(rest.is_some());
+        let layout = verum_ast::pattern::TuplePattern::new(patterns).map_err(|span|
+            TypeError::OtherWithCodeSpanned {
+                code: "E400".into(), msg: "a tuple pattern can have only one rest".into(), span,
+            })?;
+        let required = layout.minimum_arity();
         let resolved = self.reduce_projection_shape(&self.unifier.apply(pattern_referent(subject)));
         let shape = match &resolved {
             Type::Unit if patterns.is_empty() => Type::Tuple(List::new()),
@@ -501,25 +503,12 @@ impl TypeChecker {
                 code: "E400".into(), msg: format!("tuple pattern requires a tuple, found {subject}").into(), span,
             });
         };
-        if required > fields.len() || (rest.is_none() && required != fields.len()) {
-            return Err(TypeError::OtherWithCodeSpanned {
+        let selected = layout.fields(fields.len()).ok_or_else(|| TypeError::OtherWithCodeSpanned {
                 code: "E400".into(),
                 msg: format!("tuple pattern selects {required} fields from a tuple with {} fields", fields.len()).into(),
                 span,
-            });
-        }
-        let mut selected = List::new();
-        for (i, part) in patterns.iter().enumerate() {
-            if Some(i) == rest { continue; }
-            if matches!(part.kind, PatternKind::Rest) {
-                return Err(TypeError::OtherWithCodeSpanned {
-                    code: "E400".into(), msg: "a tuple pattern can have only one rest".into(), span: part.span,
-                });
-            }
-            let slot = if rest.is_some_and(|skip| i > skip) { fields.len() - (patterns.len() - i) } else { i };
-            selected.push((part, fields[slot].clone()));
-        }
-        Ok(selected)
+            })?;
+        Ok(selected.map(|(ordinal, part)| (part, fields[ordinal].clone())).collect())
     }
 
     fn bind_projected_field(

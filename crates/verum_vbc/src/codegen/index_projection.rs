@@ -1,5 +1,6 @@
 //! Resolve record and index projections against the declarations that own their storage.
 use super::*;
+use crate::types::TypeRef;
 
 pub(in crate::codegen) enum DeclaredReceiverMethod<'a> {
     Function(&'a FunctionInfo, crate::types::TypeRef),
@@ -484,6 +485,25 @@ impl VbcCodegen {
             return None;
         }
         crate::mono::TypeSubstitution::new(&descriptor.type_params, arguments).apply(member).ok()
+    }
+
+    /// Positional products have either a tuple signature or fields from the
+    /// selected nominal declaration. A named record's layout is insufficient.
+    pub(in crate::codegen) fn positional_arity(&self, owner: &TypeRef) -> Option<usize> {
+        if let TypeRef::Tuple(fields) = owner { return Some(fields.len()); }
+        let descriptor = self.type_by_id(owner.base_type_id()?)?;
+        let positional = descriptor.is_transparent_wrapper || descriptor.source_declaration.as_ref()
+            .is_some_and(|decl| matches!(decl.body,
+                verum_ast::TypeDeclBody::Tuple(_) | verum_ast::TypeDeclBody::SigmaTuple(_)));
+        positional.then_some(descriptor.fields.len())
+    }
+
+    pub(in crate::codegen) fn positional_field(&self, owner: &TypeRef, ordinal: usize) -> Option<TypeRef> {
+        match owner {
+            TypeRef::Tuple(fields) => fields.get(ordinal).cloned(),
+            _ if ordinal < self.positional_arity(owner)? => self.declared_field_at(owner, ordinal),
+            _ => None,
+        }
     }
 
     pub(super) fn compile_field_storage(
