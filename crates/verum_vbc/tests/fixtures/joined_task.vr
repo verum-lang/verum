@@ -104,6 +104,37 @@ implement Future for SetChild {
     }
 }
 
+type affine SetOutput is { value: Int };
+implement Send for SetOutput {}
+implement Drop for SetOutput {
+    fn drop(&mut self) { let _ = drop_count(1); }
+}
+
+type OwnedChild is { value: Int };
+implement Send for OwnedChild {}
+implement Future for OwnedChild {
+    type Output = SetOutput;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<SetOutput> {
+        if self.value < 0 { Poll.Pending } else { Poll.Ready(SetOutput { value: self.value }) }
+    }
+}
+
+fn probe_scheduler_owned_output() -> Int {
+    let before = drop_count(0);
+    let runtime = AsyncRuntime.new();
+    let mut handle = runtime.spawn(OwnedChild { value: 73 });
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    if !handle.poll(&mut cx).is_pending() || runtime.run_until_idle() != 1 { return -1; }
+    let output = handle.poll(&mut cx);
+    match &output {
+        Poll.Ready(Result.Ok(value)) if value.value == 73 && drop_count(0) == before => {},
+        _ => return -2,
+    }
+    drop(output);
+    if drop_count(0) == before + 1 { 1 } else { -3 }
+}
+
 fn probe_join_set() -> Int {
     let runtime = AsyncRuntime.new();
     let mut jobs: core.async.task.JoinSet<Int> = core.async.task.JoinSet.new();

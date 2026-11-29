@@ -361,34 +361,40 @@ fn abandon_joined<F: Future>(slot: &mut Maybe<F>, task: &Shared<Task<F.Output>>)
     }
 }
 
-fn drive_joined<F: Future>(slot: &mut Maybe<F>, task: &Shared<Task<F.Output>>, cx: &mut Context) -> Poll<()> {
-    if task.get().cancellation_requested() {
-        abandon_joined<F>(slot, task);
-        return Poll.Ready(());
+fn complete_joined<F: Future>(slot: &mut Maybe<F>, task: &Shared<Task<F.Output>>, value: F.Output) -> Poll<()> {
+    if !release_joined_future<F>(slot) {
+        let _ = try { drop<F.Output>(value); } recover |_| {};
+        task.get().fail(JoinError.Panicked);
+    } else if let Result.Err(rejected) = task.get().try_complete(value) {
+        let released = try { drop<F.Output>(rejected); true } recover |_| { false };
+        task.get().fail(if released { JoinError.Cancelled } else { JoinError.Panicked });
     }
+    Poll.Ready(())
+}
 
-    let polled = poll_joined_future<F>(slot, cx);
+fn finish_joined_poll<F: Future>(slot: &mut Maybe<F>, task: &Shared<Task<F.Output>>, polled: Poll<F.Output>) -> Poll<()> {
     match polled {
-        Result.Ok(Poll.Pending) => {
+        Poll.Pending => {
             if task.get().cancellation_requested() {
                 abandon_joined<F>(slot, task);
                 return Poll.Ready(());
             }
             Poll.Pending
         },
+        Poll.Ready(value) => complete_joined<F>(slot, task, value),
+    }
+}
+
+fn drive_joined<F: Future>(slot: &mut Maybe<F>, task: &Shared<Task<F.Output>>, cx: &mut Context) -> Poll<()> {
+    if task.get().cancellation_requested() {
+        abandon_joined<F>(slot, task);
+        return Poll.Ready(());
+    }
+    match poll_joined_future<F>(slot, cx) {
+        Result.Ok(polled) => finish_joined_poll<F>(slot, task, polled),
         Result.Err(_) => {
             let _ = release_joined_future<F>(slot);
             task.get().fail(JoinError.Panicked);
-            Poll.Ready(())
-        },
-        Result.Ok(Poll.Ready(value)) => {
-            if !release_joined_future<F>(slot) {
-                let _ = try { drop<F.Output>(value); } recover |_| {};
-                task.get().fail(JoinError.Panicked);
-            } else if let Result.Err(rejected) = task.get().try_complete(value) {
-                let released = try { drop<F.Output>(rejected); true } recover |_| { false };
-                task.get().fail(if released { JoinError.Cancelled } else { JoinError.Panicked });
-            }
             Poll.Ready(())
         },
     }
