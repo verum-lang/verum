@@ -9,7 +9,7 @@ mount core.shell.interactive.{
     password, confirm, confirm_default_yes,
     select, multi_select,
 };
-mount core.shell.progress.{Progress, ProgressStyle, Spinner};
+mount core.shell.progress.{Progress, ProgressStyle, Spinner, SpinnerStop};
 mount core.shell.signal.{
     trap, on_interrupt, on_terminate, cleanup_on_exit,
     with_trap, SignalGuard,
@@ -48,9 +48,9 @@ fn exercise_progress() {
 }
 
 async fn exercise_spinner() {
-    let mut s = Spinner.new("Working".into());
-    s.start().await;
-    s.stop("done".into()).await;
+    let s = Spinner.start("Working");
+    let stopped: SpinnerStop = s.stop("done");
+    stopped.await;
 }
 
 fn exercise_signal() {

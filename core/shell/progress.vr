@@ -31,8 +31,8 @@
 )
 module core.shell.progress;
 
-mount core.{Maybe, Result, List, Text};
-mount core.base.protocols.{Display, Debug, Clone, Drop};
+mount core.{List, Text};
+mount core.base.protocols.{Display, Clone, Drop};
 mount core.io.stdio.{print, println};
 mount core.time.duration.{Duration};
 mount core.time.instant.{Instant};
@@ -169,8 +169,7 @@ fn format_duration_ms(ms: Int) -> Text {
 
 @must_consume
 public type Spinner is {
-    label:  Text,
-    task:   Maybe<JoinHandle<()>>,
+    task: JoinHandle<()>,
     stopped: Bool,
 }
 
@@ -200,35 +199,37 @@ implement Future for SpinnerAnimation {
 }
 
 implement Spinner {
-    public fn new(label: Text) -> Spinner {
-        Spinner {
-            label,
-            task: Maybe.None,
-            stopped: false,
-        }
-    }
-
-    /// Start the animation in the background.
-    public async fn start(&mut self) {
-        if self.task.is_some() { return; }
+    /// Schedule the animation on the current runtime and return its owner.
+    public fn start(label: Text) -> Spinner {
         let (frames, interval_ms) = SpinnerFrames.dots().into_parts();
-        self.task = Maybe.Some(core.async.task.spawn(SpinnerAnimation {
-            label: self.label.clone(), frames, frame: 0,
+        let task = core.async.task.spawn(SpinnerAnimation {
+            label, frames, frame: 0,
             interval: Duration.from_millis(interval_ms), deadline: Instant.now(),
-        }));
+        });
+        Spinner { task, stopped: false }
     }
 
-    /// Stop, optionally print a final message in place of the spinner.
-    public async fn stop(mut self, message: Text) {
-        if self.stopped { return; }
-        if let Maybe.Some(task) = self.task.take() {
-            task.cancel();
-            let _ = task.await;
-        }
-        // Clear line and write final message
+    /// Request cancellation. The returned future prints the final message
+    /// once the scheduler has retired the animation.
+    public fn stop(self, message: Text) -> SpinnerStop {
+        self.task.cancel();
+        SpinnerStop { spinner: self, message }
+    }
+}
+
+@must_consume
+public type SpinnerStop is { spinner: Spinner, message: Text };
+
+implement Future for SpinnerStop {
+    type Output = ();
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> {
+        if self.spinner.stopped { return Poll.Ready(()); }
+        if self.spinner.task.poll(cx).is_pending() { return Poll.Pending; }
+        self.spinner.stopped = true;
         print(&"\r\u{001b}[2K");
-        if !message.is_empty() { println(&message); }
-        self.stopped = true;
+        if !self.message.is_empty() { println(&self.message); }
+        Poll.Ready(())
     }
 }
 
@@ -236,7 +237,7 @@ implement Drop for Spinner {
     fn drop(&mut self) {
         if !self.stopped {
             // Best-effort: cancel the spawned task and clear the line.
-            if let Maybe.Some(task) = &self.task { task.cancel(); }
+            self.task.cancel();
             print(&"\r\u{001b}[2K");
             self.stopped = true;
         }

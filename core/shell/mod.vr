@@ -163,7 +163,7 @@ public mount .interactive.{
     password, confirm, confirm_default_yes,
     select, multi_select,
 };
-public mount .progress.{ Progress, ProgressStyle, Spinner };
+public mount .progress.{ Progress, ProgressStyle, Spinner, SpinnerStop };
 public mount .signal.{
     trap, on_interrupt, on_terminate, cleanup_on_exit,
     with_trap, with_interrupt_trap, with_signal_ignored,
