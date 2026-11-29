@@ -250,14 +250,14 @@ public fn encode(algo: Algorithm, input: &[Byte], level: Int, out: &mut List<Byt
     -> Result<Int, CompressError>
 {
     match algo {
-        Gzip    => mod_gzip.Gzip.encode(input, level, out),
-        Deflate => mod_gzip.Deflate.encode(input, level, out),
-        Zlib    => mod_gzip.Zlib.encode(input, level, out),
-        Brotli  => mod_brotli.Brotli.encode(input, level, out),
-        Zstd    => mod_zstd.Zstd.encode(input, level, out),
-        Lz4     => mod_lz4.Lz4.encode(input, level, out),
-        Identity => {
-            for b in input { out.push(*b); }
+        Algorithm.Gzip => mod_gzip.Gzip.encode(input, level, out),
+        Algorithm.Deflate => mod_gzip.Deflate.encode(input, level, out),
+        Algorithm.Zlib => mod_gzip.Zlib.encode(input, level, out),
+        Algorithm.Brotli => mod_brotli.Brotli.encode(input, level, out),
+        Algorithm.Zstd => mod_zstd.Zstd.encode(input, level, out),
+        Algorithm.Lz4 => mod_lz4.Lz4.encode(input, level, out),
+        Algorithm.Identity => {
+            out.extend_from_slice(input);
             Result.Ok(input.len())
         }
     }
@@ -272,17 +272,17 @@ public fn decode(algo: Algorithm, input: &[Byte], max_output_bytes: Int, out: &m
     }
 
     match algo {
-        Gzip    => mod_gzip.Gzip.decode(input, max_output_bytes, out),
-        Deflate => mod_gzip.Deflate.decode(input, max_output_bytes, out),
-        Zlib    => mod_gzip.Zlib.decode(input, max_output_bytes, out),
-        Brotli  => mod_brotli.Brotli.decode(input, max_output_bytes, out),
-        Zstd    => mod_zstd.Zstd.decode(input, max_output_bytes, out),
-        Lz4     => mod_lz4.Lz4.decode(input, max_output_bytes, out),
-        Identity => {
+        Algorithm.Gzip => mod_gzip.Gzip.decode(input, max_output_bytes, out),
+        Algorithm.Deflate => mod_gzip.Deflate.decode(input, max_output_bytes, out),
+        Algorithm.Zlib => mod_gzip.Zlib.decode(input, max_output_bytes, out),
+        Algorithm.Brotli => mod_brotli.Brotli.decode(input, max_output_bytes, out),
+        Algorithm.Zstd => mod_zstd.Zstd.decode(input, max_output_bytes, out),
+        Algorithm.Lz4 => mod_lz4.Lz4.decode(input, max_output_bytes, out),
+        Algorithm.Identity => {
             if input.len() > max_output_bytes {
                 return Result.Err(CompressError.OutputTooLarge { limit: max_output_bytes });
             }
-            for b in input { out.push(*b); }
+            out.extend_from_slice(input);
             Result.Ok(input.len())
         }
     }

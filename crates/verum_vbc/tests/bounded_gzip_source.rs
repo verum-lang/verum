@@ -1,61 +1,102 @@
 //! T1740: execute the production gzip decoder with its source CRC implementation.
 #![cfg(feature = "codegen")]
-use std::sync::Arc;
-use verum_fast_parser::Parser;
+use verum_ast::FileId;
+use verum_common::List;
+use verum_fast_parser::FastParser;
 use verum_vbc::codegen::{ItemFailurePolicy, VbcCodegen};
 use verum_vbc::interpreter::Interpreter;
+
+#[allow(dead_code)]
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
 
 fn run(caller: &str) {
     run_with_dispatch(caller, false);
 }
 
 fn run_with_dispatch(caller: &str, dispatch: bool) {
-    let gzip = Parser::new(include_str!("../../../core/compress/mod_gzip.vr"))
-        .parse_module()
-        .expect("gzip source grammar");
-    let crc = Parser::new(include_str!("../../../core/hash/checksum/crc32.vr"))
-        .parse_module()
-        .expect("CRC source grammar");
-    let compress = Parser::new(include_str!("../../../core/compress/mod.vr"))
-        .parse_module()
-        .expect("compression dispatch source grammar");
-    let maybe = Parser::new(include_str!("../../../core/base/maybe.vr"))
-        .parse_module()
-        .expect("Maybe source grammar");
-    let result = Parser::new(include_str!("../../../core/base/result.vr"))
-        .parse_module()
-        .expect("Result source grammar");
-    let caller = Parser::new(caller).parse_module().expect("fixture grammar");
-    let mut codegen = VbcCodegen::new();
-    codegen
-        .compile_module_with_mounts(
-            &gzip,
+    // Link the production codec and the stdlib bodies it calls. Register and
+    // lower the same source units so no private dependency can be satisfied
+    // by a declaration from a second parse of the file.
+    let dependencies = [
+        ("mod.vr", ""),
+        ("base/mod.vr", "Maybe Result Byte Text"),
+        ("base/maybe.vr", "Maybe Maybe<T>.unwrap"),
+        ("base/result.vr", "Result Result<T,E>.unwrap"),
+        ("base/protocols.vr", "Drop Clone"),
+        ("base/primitives.vr", "Int.checked_mul Clone@Byte.clone"),
+        ("mem/allocator.vr", "AllocError"),
+        ("collections/mod.vr", "List"),
+        (
+            "collections/list.vr",
             concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../core/compress/mod_gzip.vr"
+                "List list_max_len List<T>.new List<T>.len List<T>.push List<T>.as_slice ",
+                "List<T>.is_empty List<T>.reserve List<T>.extend_from_slice List<T>.grow ",
+                "List<T>.next_cap List<T>.resize_buffer List<T>.try_resize_buffer ",
+                "List<T>.clear List<T>.truncate List<T>.free_buffer Drop@List<T>.drop"
             ),
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../core"),
-        )
-        .expect("complete production gzip source");
-    let mut modules = vec![&maybe, &result, &crc];
-    if dispatch {
-        modules.push(&compress);
+        ),
+        ("collections/slice.vr", "[T].len [T].is_empty"),
+        (
+            "intrinsics/memory.vr",
+            concat!(
+                "list_storage_stride list_storage_read list_storage_write list_storage_move ",
+                "list_storage_resize slice_len null_ptr_mut slice_from_raw_parts"
+            ),
+        ),
+        ("intrinsics/arithmetic.vr", "checked_mul"),
+        ("hash/checksum/crc32.vr", "*"),
+        ("compress/mod_gzip.vr", "*"),
+        (
+            "compress/mod.vr",
+            if dispatch {
+                "Algorithm CompressError encode decode"
+            } else {
+                "Algorithm CompressError"
+            },
+        ),
+    ];
+    let companions = [
+        ("compress/mod_brotli.vr", "*"),
+        ("compress/mod_zstd.vr", "*"),
+        ("compress/mod_lz4.vr", "*"),
+    ];
+    let mut units: List<_> = dependencies
+        .iter()
+        .chain(companions.iter().filter(|_| dispatch))
+        .enumerate()
+        .map(|(index, (path, symbols))| selected_stdlib::source_unit(path, symbols, index))
+        .collect();
+    units.push(
+        FastParser::new()
+            .parse_module_str(caller, FileId::new(0))
+            .unwrap(),
+    );
+    for unit in &mut units {
+        verum_ast::prelude::inject_implicit_prelude_mount(unit);
     }
-    modules.push(&caller);
+    let modules: List<_> = units.iter().collect();
+    let mut codegen = VbcCodegen::new();
+    codegen.initialize();
     codegen
         .collect_unit_declarations(&modules)
-        .expect("declared runtime dependencies");
+        .expect("source declarations");
+    codegen.resolve_pending_imports();
     codegen
         .compile_unit_items(&modules, ItemFailurePolicy::Strict)
-        .expect("production CRC and controls");
-    let module = codegen.finalize_module().expect("source VBC");
-    let wire = verum_vbc::deserialize::deserialize_module(
-        &verum_vbc::serialize::serialize_module(&module).expect("serialize source VBC"),
-    )
-    .expect("decode source VBC");
+        .expect("source bodies");
+    let mut module = codegen.finalize_module().expect("source VBC");
+    module.resolve_protocol_dispatch();
+    let image = verum_vbc::serialize::serialize_module(&module).expect("serialize source VBC");
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&image)
+        .expect("validate serialized VBC");
     for (route, module) in [("source", module), ("wire", wire)] {
         let entry = module.find_function_by_name("main").expect("fixture main");
-        let mut interpreter = Interpreter::new(Arc::new(module));
+        let mut interpreter =
+            Interpreter::try_new_validated(module.into()).expect("validated source VBC");
+        interpreter
+            .run_global_ctors()
+            .expect("production checksum table");
         interpreter
             .execute_function(entry)
             .unwrap_or_else(|error| panic!("{route}: {error:?}"));
@@ -85,6 +126,28 @@ fn single_gzip_requires_complete_input() {
 fn public_algorithm_dispatch_uses_bounded_decoder() {
     run_with_dispatch(
         include_str!("../../../vcs/specs/L2-standard/compress/dispatch_decode.vr"),
+        true,
+    );
+}
+
+#[test]
+fn identity_appends_bytes_and_preserves_the_destination_on_limit_failure() {
+    run_with_dispatch(
+        r#"
+        mount core.compress.{Algorithm, CompressError, encode, decode};
+        fn main() {
+            let bytes: [Byte; 2] = [0_u8, 255_u8];
+            let mut out: List<Byte> = [17_u8];
+            assert(encode(Algorithm.Identity, &bytes, 0, &mut out).unwrap() == 2);
+            match decode(Algorithm.Identity, &bytes, 1, &mut out) {
+                Result.Err(CompressError.OutputTooLarge { limit }) => assert(limit == 1),
+                _ => panic("an oversized identity payload was accepted"),
+            };
+            assert(out.len() == 3 && out[1] == 0_u8 && out[2] == 255_u8);
+            assert(decode(Algorithm.Identity, &bytes, 2, &mut out).unwrap() == 2);
+            assert(out.len() == 5 && out[0] == 17_u8 && out[3] == 0_u8 && out[4] == 255_u8);
+        }
+    "#,
         true,
     );
 }
