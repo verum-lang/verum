@@ -91,6 +91,14 @@ implement PgStream {
         self.tcp().local_addr()
     }
 
+    /// Set the receive timeout on the connection's socket.
+    public fn set_read_timeout(&self, timeout_ms: Maybe<Int>) -> Result<(), IoError> {
+        match self {
+            PsPlain(tcp) => tcp.set_read_timeout(timeout_ms),
+            PsTls(tls) => tls.set_read_timeout(timeout_ms),
+        }
+    }
+
     /// True iff the stream is encrypted (currently in `PsTls(...)`
     /// state).
     public fn is_tls(&self) -> Bool {

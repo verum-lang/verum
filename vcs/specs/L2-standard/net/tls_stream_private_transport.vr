@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: tls, net, visibility
+// @expected-error: E202
+// @expected-error-count: 2
+
+mount core.net.tls.{TlsConfig, TlsStream};
+mount core.net.tcp.TcpStream;
+
+fn corrupt_role(config: &mut TlsConfig) {
+    config.is_server = true;
+}
+
+fn detach_plaintext(stream: &mut TlsStream) -> &mut TcpStream {
+    &mut stream.inner
+}
+
+fn main() {}

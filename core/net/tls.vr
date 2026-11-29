@@ -45,6 +45,7 @@ mount core.async.waker.{Context};
 mount core.async.future.{Future};
 mount core.async.cancellation.{CancellationToken, CancellationError};
 mount core.net.tcp.{TcpStream};
+mount core.net.addr.SocketAddr;
 
 // =============================================================================
 // TLS Protocol Version
@@ -218,6 +219,9 @@ implement TlsConfig {
             is_server: true,
         }
     }
+
+    /// Whether this configuration accepts inbound TLS handshakes.
+    public fn is_server(&self) -> Bool { self.is_server }
 
     /// Set the minimum TLS version.
     public fn with_min_version(self, version: TlsVersion) -> TlsConfig {
@@ -422,6 +426,9 @@ implement TlsStream {
         server_name: &Text,
         config: &TlsConfig,
     ) -> Result<TlsStream, LegacyTlsError> {
+        if config.is_server() {
+            return Err(LegacyTlsError.HandshakeFailed("connect requires a client TLS configuration"));
+        }
         // Platform-specific TLS handshake
         let session = @intrinsic("verum.tls.client_handshake",
             &tcp, server_name, config);
@@ -442,6 +449,9 @@ implement TlsStream {
         tcp: TcpStream,
         config: &TlsConfig,
     ) -> Result<TlsStream, LegacyTlsError> {
+        if !config.is_server() {
+            return Err(LegacyTlsError.HandshakeFailed("accept requires a server TLS configuration"));
+        }
         if config.identity_cert.is_none() || config.identity_key.is_none() {
             return Err(LegacyTlsError.HandshakeFailed("server requires identity certificate and key"));
         }
@@ -504,6 +514,16 @@ implement TlsStream {
     /// Get the negotiated TLS version.
     public fn negotiated_version(&self) -> Maybe<TlsVersion> {
         self.negotiated_version
+    }
+
+    /// Local socket address of this TLS connection.
+    public fn local_addr(&self) -> Result<SocketAddr, IoError> {
+        self.inner.local_addr()
+    }
+
+    /// Set the socket read timeout in milliseconds.
+    public fn set_read_timeout(&self, timeout_ms: Maybe<Int>) -> Result<(), IoError> {
+        self.inner.set_read_timeout(timeout_ms)
     }
 
     /// Get a reference to the underlying TCP stream.

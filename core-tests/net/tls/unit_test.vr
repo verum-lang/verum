@@ -17,7 +17,7 @@
 // =============================================================================
 
 mount core.net.tls.{
-    TlsVersion, KeyType, CertVerifyMode, Certificate, PrivateKey
+    TlsVersion, KeyType, CertVerifyMode, Certificate, PrivateKey, TlsConfig
 };
 mount core.collections.List;
 
@@ -265,4 +265,11 @@ fn test_private_key_key_type_accessor() {
     let data: List<Byte> = [];
     let k = PrivateKey.from_der(data, KeyType.Ec);
     assert(k.key_type() == KeyType.Ec);
+}
+
+
+@test
+fn test_tls_configuration_preserves_its_role() {
+    assert(TlsConfig.server().with_min_version(TlsVersion.Tls13).is_server());
+    assert(!TlsConfig.client().with_min_version(TlsVersion.Tls13).is_server());
 }
