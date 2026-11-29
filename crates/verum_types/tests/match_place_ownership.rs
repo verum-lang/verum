@@ -24,6 +24,33 @@ fn errors(source: &str) -> List<Text> {
 
 const TYPES: &str = "type affine Token is {value:Int}; type Choice is Scalar(Int) | Owned(Token); type Holder is {choice:Choice};";
 
+
+#[test]
+fn subject_loan_lives_as_long_as_the_match_result_or_an_outer_store() {
+    let mut failures = List::new();
+    let prelude = format!("{TYPES} fn consume(value:Choice)->Int {{7}} ");
+    for branch in [
+        "match &value {Choice.Scalar(n)=>*n, Choice.Owned(token)=>token.value};",
+        "let n:Int=match &value {Choice.Scalar(n)=>*n, Choice.Owned(token)=>token.value};",
+        "match &value {Choice.Scalar(n)=>n,Choice.Owned(token)=>&token.value};",
+        "match &value {Choice.Scalar(n)=>assert(*n==1), _=>panic(\"wrong variant\")};",
+    ] {
+        let found = errors(&format!("{prelude} fn verify(value:Choice)->Int {{{branch} consume(value)}}"));
+        if !found.is_empty() { failures.push(format!("{branch}: {found:?}")); }
+    }
+    for branch in [
+        "let result=match &value {Choice.Scalar(n)=>n, Choice.Owned(token)=>&token.value}; consume(value); *result",
+        "let alias=&value; match &value {Choice.Scalar(n)=>*n, Choice.Owned(token)=>token.value}; consume(value); match alias {Choice.Scalar(n)=>*n, Choice.Owned(token)=>token.value}",
+        "let mut saved=&other; match &value {Choice.Scalar(n)=>{saved=n;}, Choice.Owned(token)=>{saved=&token.value;}}; consume(value); *saved",
+    ] {
+        let found = errors(&format!("{prelude} fn verify(value:Choice, other:Int)->Int {{{branch}}}"));
+        if !found.iter().any(|e| e.contains("borrow") || e.contains("outlives")) {
+            failures.push(format!("expected live loan for {branch}: {found:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 #[test]
 fn borrowed_match_place_reads_only_the_selected_payload() {
     let mut failed = List::new();

@@ -9932,7 +9932,17 @@ impl TypeChecker {
             }
 
             StmtKind::Expr { expr, has_semi } => {
-                let result = self.synth_expr(expr)?;
+                let result = if *has_semi {
+                    // The temporary result is dropped at the semicolon. A store
+                    // into an enclosing binding has already transferred its
+                    // loans to that binding's region during expression checking.
+                    self.borrow_tracker.enter_scope();
+                    let result = self.synth_expr(expr);
+                    self.borrow_tracker.exit_scope();
+                    result?
+                } else {
+                    self.synth_expr(expr)?
+                };
 
                 // G2 — no-effect expression statement.
                 // Spec: diagnostic-totality §3 (G2), the "class-killer".

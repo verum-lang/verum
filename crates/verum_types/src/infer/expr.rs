@@ -5633,14 +5633,17 @@ impl TypeChecker {
         }
         let borrowed_place = self.borrow_place_projection(scrutinee);
         let mut borrowed_sources = List::new();
-        if !ref_bindings.is_empty() {
-            self.collect_borrowed_place_candidates(scrutinee, &mut borrowed_sources);
-        }
         let ownership = self.affine_tracker.enter_pattern_scope(bindings.iter().map(|(name, _)| name.clone()));
         self.borrow_tracker.enter_scope();
         self.ctx.enter_scope();
         self.refinement_evidence.push_scope();
         let installed = (|| -> Result<()> {
+            // An owned computed subject is temporary storage for this arm.
+            // Resolve its place before binding pattern names, in the region
+            // whose exit checks references projected from that storage.
+            if !ref_bindings.is_empty() {
+                self.collect_borrowed_place_candidates(scrutinee, &mut borrowed_sources);
+            }
             if let Some(name) = scrutinee_name {
                 self.add_pattern_evidence(pattern, name.clone(), pattern.span);
             }
