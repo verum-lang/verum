@@ -16,7 +16,7 @@ pub(super) struct ProjectionTable {
 }
 #[derive(Debug, Default)]
 struct OwnerProjections {
-    slots: Map<HeapSlotRef, u64>,
+    slots: Map<HeapSlotRef, smallvec::SmallVec<[(Capabilities, u64); 2]>>,
     exclusive: bool,
 }
 
@@ -30,6 +30,10 @@ struct HeapSlotRef {
     storage: SlotStorage,
     shape: ProjectionShape,
     container: Option<ContainerLink>,
+}
+
+impl HeapSlotRef {
+    fn place(self) -> Self { Self { caps: Capabilities(0), ..self } }
 }
 
 /// Physical encoding comes from the existing runtime storage descriptor.
@@ -120,7 +124,20 @@ impl Heap {
                 epoch: header.epoch,
             },
         };
-        self.issue_projection(target)
+        self.resolve_slot(target)?;
+        // A checked flat bucket holds separate Value cells. A mutable grant
+        // conflicts only with grants to this same cell. Replacing the table
+        // or removing an entry still retires every ticket of its owner.
+        if let Some(grants) = self.projections.owners.get_mut(&owner)
+            .and_then(|owned| owned.slots.get_mut(&target.place()))
+        {
+            grants.retain(|(previous, id)| {
+                let conflict = caps.has(Capabilities::WRITE) || previous.has(Capabilities::WRITE);
+                if conflict { self.projections.slots.remove(id); }
+                !conflict
+            });
+        }
+        self.cache_projection(target)
     }
 
     /// Borrow a Value field of the exact managed object. Unlike a collection
@@ -234,20 +251,20 @@ impl Heap {
         static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
         let owner_slots = self.projections.owners.entry(target.owner).or_default();
         owner_slots.exclusive |= target.caps.has(Capabilities::WRITE);
-        let id = match owner_slots.slots.entry(target) {
-            std::collections::hash_map::Entry::Occupied(previous) => *previous.get(),
-            std::collections::hash_map::Entry::Vacant(vacant) => {
-                let id = NEXT_TICKET
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                        id.checked_add(1)
-                            .filter(|next| Value::projected_slot(*next).is_some())
-                    })
-                    .map_err(|_| InterpreterError::InvalidOperand {
-                        message: "managed projection tickets exhausted".into(),
-                    })?;
-                self.projections.slots.insert(id, target);
-                *vacant.insert(id)
-            }
+        let grants = owner_slots.slots.entry(target.place()).or_default();
+        let id = if let Some((_, id)) = grants.iter().find(|(caps, _)| *caps == target.caps) {
+            *id
+        } else {
+            let id = NEXT_TICKET
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                    id.checked_add(1).filter(|next| Value::projected_slot(*next).is_some())
+                })
+                .map_err(|_| InterpreterError::InvalidOperand {
+                    message: "managed projection tickets exhausted".into(),
+                })?;
+            self.projections.slots.insert(id, target);
+            grants.push((target.caps, id));
+            id
         };
         Ok(Value::projected_slot(id).expect("ticket bounded by the handle format"))
     }
@@ -272,8 +289,10 @@ impl Heap {
 
     pub(crate) fn revoke_projections(&mut self, owner: usize) {
         if let Some(slots) = self.projections.owners.remove(&owner) {
-            for (target, id) in slots.slots {
-                self.projections.slots.remove(&id);
+            for (target, grants) in slots.slots {
+                for (_, id) in grants {
+                    self.projections.slots.remove(&id);
+                }
                 if let SlotStorage::Object { backing_field: None, backing, .. } = target.storage
                     && backing == owner
                     && !self.projections.exposed_fields.is_empty()

@@ -133,3 +133,46 @@ fn permuted_retirement_releases_every_owner_exactly_once() {
     assert_eq!(heap.stats().total_allocs, COUNT as u64);
     assert_eq!(heap.stats().total_frees, COUNT as u64);
 }
+
+#[test]
+fn flat_bucket_grants_conflict_only_on_the_same_live_cell() {
+    use crate::value::{Capabilities, Value};
+    use crate::interpreter::{CbgrViolationKind, InterpreterError};
+
+    let mut heap = Heap::new();
+    let stride = std::mem::size_of::<Value>();
+    let owner = heap.alloc_array(TypeId::MAP, 4).unwrap();
+    let entries = heap.alloc_array(TypeId::ARRAY, 4).unwrap();
+    let owner_base = owner.as_ptr() as usize;
+    let entry_base = entries.as_ptr() as usize;
+    // SAFETY: the fresh owner and entry arrays each contain four live Value slots.
+    unsafe {
+        owner.data_ptr().cast::<Value>().add(2).write(Value::from_ptr(entries.as_ptr()));
+        for (index, n) in [1, 11, 17, 21].into_iter().enumerate() {
+            entries.data_ptr().cast::<Value>().add(index).write(Value::from_i64(n));
+        }
+    }
+    let read = Capabilities::READ_ONLY;
+    let write = Capabilities::new(Capabilities::READ | Capabilities::WRITE);
+    let key = heap.project_slot(owner_base, 2, entry_base, 0, read).unwrap();
+    let first = heap.project_slot(owner_base, 2, entry_base, stride, write).unwrap();
+    let second = heap.project_slot(owner_base, 2, entry_base, 3 * stride, write).unwrap();
+    heap.write_projected_element(first, Value::from_i64(12)).unwrap();
+    heap.write_projected_element(second, Value::from_i64(38)).unwrap();
+    assert_eq!(heap.read_projected_element(key).unwrap().as_i64(), 1);
+    assert_eq!(heap.read_projected_element(second).unwrap().as_i64(), 38);
+    assert!(matches!(heap.write_projected_element(key, Value::from_i64(99)),
+        Err(InterpreterError::CapabilityDenied { .. })));
+
+    let same = heap.project_slot(owner_base, 2, entry_base, stride, read).unwrap();
+    assert_eq!(heap.read_projected_element(same).unwrap().as_i64(), 12);
+    assert!(matches!(heap.read_projected_element(first),
+        Err(InterpreterError::CbgrViolation { kind: CbgrViolationKind::UseAfterFree, .. })));
+    assert_eq!(heap.read_projected_element(second).unwrap().as_i64(), 38);
+
+    heap.revoke_projections(owner_base);
+    for ticket in [same, second, key] {
+        assert!(matches!(heap.read_projected_element(ticket),
+            Err(InterpreterError::CbgrViolation { kind: CbgrViolationKind::UseAfterFree, .. })));
+    }
+}
