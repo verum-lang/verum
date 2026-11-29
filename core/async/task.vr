@@ -337,7 +337,10 @@ where F.Output: Send
 }
 
 fn active_runtime() -> &AsyncRuntime {
-    current_runtime().expect("spawning a task requires an active AsyncRuntime")
+    match current_runtime() {
+        Maybe.Some(runtime) => runtime,
+        Maybe.None => panic("spawning a task requires an active AsyncRuntime"),
+    }
 }
 
 // =============================================================================
