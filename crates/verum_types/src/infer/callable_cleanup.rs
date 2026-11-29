@@ -7,6 +7,59 @@ use super::*;
 pub(super) enum Retirement {
     Value(Span, Option<Span>, List<Span>),
     Iterator(Span),
+    Match(Span, Option<Span>, List<Span>, List<ReturnedCase>),
+}
+
+/// A whole affine binding returned from this match outlives the callback.
+/// The other fields of the same constructor still leave scope here.
+pub(super) struct ReturnedCase {
+    tag: Text,
+    field: Option<ReturnedField>,
+}
+
+enum ReturnedField {
+    Payload,
+    Position(usize),
+    Name(Text),
+}
+
+fn plain_tail(mut expr: &Expr) -> &Expr {
+    loop {
+        expr = match &expr.kind {
+            ExprKind::Paren(inner) | ExprKind::Return(Some(inner)) => inner,
+            ExprKind::Block(block) if block.stmts.is_empty() && let Some(tail) = block.expr.as_deref() => tail,
+            _ => return expr,
+        };
+    }
+}
+
+fn temporary_owner(mut expression: &Expr) -> Option<&Expr> {
+    while let ExprKind::Paren(inner) = &expression.kind { expression = inner; }
+    (!matches!(expression.kind, ExprKind::Path(_) | ExprKind::TypeExpr(_) | ExprKind::Field { .. }
+        | ExprKind::TupleIndex { .. } | ExprKind::Index { .. }
+        | ExprKind::Unary { op: UnOp::Deref, .. })).then_some(expression)
+}
+
+impl ReturnedCase {
+    fn from_arm(arm: &verum_ast::pattern::MatchArm) -> Option<Self> {
+        use verum_ast::pattern::VariantPatternData;
+        let PatternKind::Variant { path, data } = &arm.pattern.kind else { return None; };
+        let result = match &plain_tail(&arm.body).kind {
+            ExprKind::Path(path) => path.as_ident().map(|id| &id.name),
+            _ => None,
+        };
+        let returned = |pattern: &Pattern| matches!(&pattern.kind,
+            PatternKind::Ident { name, by_ref: false, subpattern: None, .. } if Some(&name.name) == result);
+        let field = match data {
+            Some(VariantPatternData::Tuple(fields)) => fields.iter().position(returned).map(|index|
+                if fields.len() == 1 { ReturnedField::Payload } else { ReturnedField::Position(index) }),
+            Some(VariantPatternData::Record { fields, .. }) => fields.iter().find(|field|
+                field.pattern.as_ref().map_or(Some(&field.name.name) == result, returned))
+                .map(|field| ReturnedField::Name(field.name.name.clone())),
+            None => None,
+        };
+        Some(Self { tag: path.last_segment_name().into(), field })
+    }
 }
 
 impl Retirement {
@@ -18,6 +71,7 @@ impl Retirement {
 pub(super) struct ScopeCleanup<'a> {
     cfg: &'a verum_ast::cfg::CfgEvaluator,
     sites: List<Retirement>,
+    returned: Set<*const Expr>,
 }
 
 impl<'a> ScopeCleanup<'a> {
@@ -28,7 +82,13 @@ impl<'a> ScopeCleanup<'a> {
         let mut scope = Self {
             cfg,
             sites: List::new(),
+            returned: Set::new(),
         };
+        let tail = match body {
+            verum_ast::FunctionBody::Block(block) => block.expr.as_deref(),
+            verum_ast::FunctionBody::Expr(expression) => Some(expression),
+        };
+        if let Some(tail) = tail { scope.returned.insert(std::ptr::from_ref(plain_tail(tail))); }
         match body {
             verum_ast::FunctionBody::Block(block) => scope.visit_block(block),
             verum_ast::FunctionBody::Expr(expression) => scope.visit_expr(expression),
@@ -43,6 +103,7 @@ impl<'a> ScopeCleanup<'a> {
         let mut scope = Self {
             cfg,
             sites: List::new(),
+            returned: [std::ptr::from_ref(plain_tail(expression))].into_iter().collect(),
         };
         scope.visit_expr(expression);
         scope.sites
@@ -68,6 +129,16 @@ impl Visitor for ScopeCleanup<'_> {
     fn visit_expr(&mut self, expression: &Expr) {
         match &expression.kind {
             ExprKind::Closure { .. } => return,
+            ExprKind::Return(Some(value)) => { self.returned.insert(std::ptr::from_ref(plain_tail(value))); }
+            ExprKind::Match { expr, arms } if let Some(subject) = temporary_owner(expr) => {
+                let cases = if arms.len() <= MAX_SOURCE_CALL_STEPS
+                    && self.returned.contains(&std::ptr::from_ref(expression)) {
+                    arms.iter().filter(|arm| self.cfg.should_include(&arm.attributes))
+                        .map(ReturnedCase::from_arm).collect::<Option<List<_>>>()
+                } else { None };
+                self.sites.push(Retirement::Match(subject.span, method_receiver_site(subject),
+                    argument_sites(subject), cases.unwrap_or_default()));
+            }
             ExprKind::For { iter, .. } => self.sites.push(Retirement::Iterator(iter.span)),
             ExprKind::Field { expr: owner, .. }
             | ExprKind::TupleIndex { expr: owner, .. }
@@ -80,22 +151,7 @@ impl Visitor for ScopeCleanup<'_> {
                 op: UnOp::Ref | UnOp::RefMut,
                 expr: owner,
             } => {
-                let mut owner = owner.as_ref();
-                while let ExprKind::Paren(inner) = &owner.kind {
-                    owner = inner;
-                }
-                if !matches!(
-                    owner.kind,
-                    ExprKind::Path(_)
-                        | ExprKind::TypeExpr(_)
-                        | ExprKind::Field { .. }
-                        | ExprKind::TupleIndex { .. }
-                        | ExprKind::Index { .. }
-                        | ExprKind::Unary {
-                            op: UnOp::Deref,
-                            ..
-                        }
-                ) {
+                if let Some(owner) = temporary_owner(owner) {
                     self.sites.push(Retirement::value(owner));
                 }
             }
@@ -121,14 +177,15 @@ impl TypeChecker {
         }
         sites.into_iter().all(|retirement| {
             let (site, receiver, arguments) = match &retirement {
-                Retirement::Value(site, receiver, arguments) => (*site, *receiver, arguments.as_slice()),
+                Retirement::Value(site, receiver, arguments) | Retirement::Match(site, receiver, arguments, _) =>
+                    (*site, *receiver, arguments.as_slice()),
                 Retirement::Iterator(site) => (*site, None, &[][..]),
             };
             let ty = self.type_registry.lookup_expr(site).map(|ty| {
                 let inferred = self.unifier.apply(ty);
                 match instance { Some(matcher) => matcher.apply(&inferred), None => inferred }
             });
-            if matches!(retirement, Retirement::Value(..)) && ty.as_ref().is_none_or(|ty| !ty.free_vars().is_empty())
+            if !matches!(retirement, Retirement::Iterator(_)) && ty.as_ref().is_none_or(|ty| !ty.free_vars().is_empty())
                 && let Some(pending) = pending.as_deref_mut()
                 && let Some(mut call) = self.call_obligation(site, receiver, arguments, true)
             {
@@ -143,6 +200,11 @@ impl TypeChecker {
             };
             let checked = if matches!(retirement, Retirement::Iterator(_)) {
                 pending.as_deref_mut().is_some_and(|pending| self.iteration_cleanup(&ty, site, pending))
+            } else if let Retirement::Match(_, _, _, cases) = &retirement
+                && cases.iter().any(|case| case.field.is_some())
+                && let Some(pending) = pending.as_deref_mut()
+            {
+                self.returned_case_cleanup(&ty, site, cases, pending)
             } else {
                 self.return_value_has_trivial_cleanup(&ty)
                     || self.storage_cleanup(&ty, site, pending.as_deref_mut())
@@ -153,6 +215,36 @@ impl TypeChecker {
             }
             checked
         })
+    }
+
+    fn returned_case_cleanup(&mut self, ty: &Type, site: Span, arms: &[ReturnedCase], pending: &mut List<CallObligation>) -> bool {
+        if self.return_value_has_trivial_cleanup(ty) { return true; }
+        let declared_sum = self.conversion_nominal_head(ty).and_then(|(name, _)|
+            self.source_type_registration.completed_declaration(&name)).is_some_and(|source|
+            matches!(source.body, verum_ast::decl::TypeDeclBody::Variant(_))
+                && source.resource_modifier != Some(verum_ast::ResourceModifier::Linear));
+        if !declared_sum || !self.write_value_has_no_selected_drop(ty, site) {
+            return self.storage_cleanup(ty, site, Some(pending));
+        }
+        let Ok(Type::Variant(cases)) = self.expand_generic_to_variant(ty)
+        else { return self.storage_cleanup(ty, site, Some(pending)); };
+        let analyzed: Set<_> = arms.iter().map(|arm| &arm.tag).collect();
+        if !cases.keys().all(|tag| analyzed.contains(&tag)) { return self.storage_cleanup(ty, site, Some(pending)); }
+        for arm in arms {
+            let Some(payload) = cases.get(&arm.tag) else { return false; };
+            let mut field = |ty: &Type, transferred: bool|
+                (transferred && self.type_contains_affine(ty)) || self.storage_cleanup(ty, site, Some(pending));
+            let complete = match (&arm.field, payload) {
+                (Some(ReturnedField::Payload), ty) => field(ty, true),
+                (Some(ReturnedField::Position(index)), Type::Tuple(parts)) =>
+                    parts.iter().enumerate().all(|(i, ty)| field(ty, i == *index)),
+                (Some(ReturnedField::Name(name)), Type::Record(parts)) =>
+                    parts.iter().all(|(key, ty)| field(ty, key == name)),
+                _ => field(payload, false),
+            };
+            if !complete { return false; }
+        }
+        true
     }
 
     /// Owned iteration invokes the selected IntoIterator and Iterator methods

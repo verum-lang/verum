@@ -703,3 +703,42 @@ fn an_owned_recursive_element_preserves_every_reachable_destructor() {
     assert!(errors.iter().chain(checker.diagnostic_sources()).any(|error|
         matches!(error, verum_types::TypeError::TypeCycle { .. })));
 }
+
+#[test]
+fn a_matched_temporary_retires_only_the_payload_that_stays_in_the_callback() {
+    let protocol = "public type Drop is protocol { fn drop(&mut self); };";
+    for (drop_body, can_retire) in [("", true), ("@intrinsic(\"syscall0\", self.n);", false), ("later();", false)] {
+        let provider = format!("mount core.base.protocols.Drop;
+            public type affine Ticket is {{ n:Int }};
+            async fn later() {{}}
+            implement Drop for Ticket {{ fn drop(&mut self) {{ {drop_body} }} }}
+            public type Envelope is Sent(Ticket) | Empty;
+            public type Pair is Packed {{ item:Ticket, n:Int }} | Empty;
+            type Tickets is Both {{ first:Ticket, second:Ticket }} | Empty;
+            fn create(n:Int)->Envelope {{ Envelope.Sent(Ticket{{n}}) }}
+            fn named(n:Int)->Pair {{ Pair.Packed{{item:Ticket{{n}},n}} }}
+            fn pair(n:Int)->Tickets {{ Tickets.Both{{first:Ticket{{n}},second:Ticket{{n}}}} }}
+            public fn discard(n:Int)->Int {{ match create(n) {{ Envelope.Sent(_) => 7, Envelope.Empty => 0 }} }}
+            public fn named_discard(n:Int)->Int {{ match named(n) {{ Pair.Packed{{n, ..}} => n, Pair.Empty => 0 }} }}
+            public fn forward(n:Int)->Ticket {{ match create(n) {{
+                Envelope.Sent(item) => item, Envelope.Empty => Ticket{{n}} }} }}
+            public fn named_forward(n:Int)->Ticket {{ match named(n) {{
+                Pair.Packed{{item, ..}} => item, Pair.Empty => Ticket{{n}} }} }}
+            public fn leave_sibling(n:Int)->Ticket {{ match pair(n) {{
+                Tickets.Both{{first, ..}} => first, Tickets.Empty => Ticket{{n}} }} }}
+            public fn shadowed(n:Int)->Ticket {{ match create(n) {{
+                Envelope.Sent(item) => {{ let item=Ticket{{n}}; item }}, Envelope.Empty => Ticket{{n}} }} }}
+            public fn borrowed(input:&Envelope)->Int {{ match input {{ Envelope.Sent(_) => 7, Envelope.Empty => 0 }} }}");
+        for (name, arg, result, valid) in [
+            ("discard", "Int", "Int", can_retire), ("named_discard", "Int", "Int", can_retire),
+            ("forward", "Int", "Ticket", true), ("named_forward", "Int", "Ticket", true),
+            ("leave_sibling", "Int", "Ticket", can_retire), ("shadowed", "Int", "Ticket", can_retire),
+            ("borrowed", "&Envelope", "Int", true),
+        ] {
+            let client = format!("mount provider.{{Ticket,Envelope,{name}}};
+                fn request() {{ let selected:fn({arg})->{result}={name}; }}");
+            assert_callback_check(registry(&[("core.base.protocols", protocol), ("provider", &provider),
+                ("client", &client)]), valid, &format!("{name} / {drop_body}"));
+        }
+    }
+}
