@@ -119,18 +119,22 @@ impl TypeChecker {
         Ok(())
     }
 
-    /// Retain the domains of a selected value or nominal construction until contextual inference completes.
+    /// Retain construction and storage obligations until contextual inference completes.
     pub(super) fn retain_instance_domains(
-        &mut self, parameters: List<Type>, nominal_applications: List<crate::context::NominalApplication>, span: Span,
+        &mut self,
+        parameters: List<Type>,
+        nominal_applications: List<crate::context::NominalApplication>,
+        referent_overwrites: List<crate::context::ReferentOverwrite>,
+        span: Span,
     ) -> Result<()> {
-        if parameters.is_empty() && nominal_applications.is_empty() { return Ok(()); }
+        if parameters.is_empty() && nominal_applications.is_empty() && referent_overwrites.is_empty() { return Ok(()); }
         if self.value_obligation_scope_depth == 0 {
             return Err(TypeError::UniverseBinding { message: "domain checking requires an inference obligation scope".into(), span });
         }
         self.pending_value_obligations.push(PendingValueObligation {
             inference_variables: List::new(),
             value_parameters: parameters, type_bounds: Map::new(), protocol_bounds: Map::new(),
-            where_clauses: List::new(), type_equalities: List::new(), nominal_applications, referent_overwrites: List::new(), span,
+            where_clauses: List::new(), type_equalities: List::new(), nominal_applications, referent_overwrites, span,
         });
         Ok(())
     }

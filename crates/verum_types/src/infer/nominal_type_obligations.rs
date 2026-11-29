@@ -286,7 +286,7 @@ impl TypeChecker {
         }
         let resolved: List<_> = resolved.iter().map(|arg| self.unifier.apply(arg)).collect();
         let application = crate::context::NominalApplication { owner: owner.clone(), arguments: resolved.clone() };
-        self.retain_instance_domains(List::new(), List::from_single(application), span)?;
+        self.retain_instance_domains(List::new(), List::from_single(application), List::new(), span)?;
         Ok(resolved)
     }
 

@@ -2704,8 +2704,10 @@ fn substitute_refinement_binder(
         if scheme.impl_self_type.is_none() {
             scheme.impl_self_type = self.current_self_type.clone();
         }
-        if matches!(&scheme.impl_self_type, Some(Type::Slice { .. })) {
-            scheme.indexed_receiver_writes = super::structural_clone::indexed_receiver_writes(func);
+        if let Some(owner) = &scheme.impl_self_type
+            && (matches!(owner, Type::Slice { .. }) || !owner.free_vars().is_empty())
+        {
+            scheme.receiver_writes = super::structural_clone::receiver_writes(func, owner);
         }
         scheme.value_parameters = scheme.impl_self_type.as_ref()
             .map(Type::value_parameters).unwrap_or_default();

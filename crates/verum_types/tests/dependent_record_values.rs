@@ -127,9 +127,15 @@ fn overwriting_a_place_cannot_reinterpret_an_existing_witness() {
 }
 
 #[test]
+fn overwriting_an_existential_witness_requires_disposal_evidence() {
+    let problems = errors("implement Pack { fn overwrite(&mut self, y: Pack) { *self = y; } }");
+    assert!(problems.iter().any(|e| e.contains("cannot overwrite") && e.contains("discarded")), "{problems:?}");
+}
+
+#[test]
 fn method_receivers_preserve_the_carrier_of_an_existing_witness() {
     let methods = "implement Pack {
-        public fn swap_in(&mut self, y: Pack) { *self = y; }
+        public fn swap_in(&mut self, y: Pack) -> Pack { @intrinsic(\"replace\", self, y) }
         public fn inspect(&self) -> Int { 1 }
     }";
     let shared = format!("{methods}
@@ -149,7 +155,7 @@ fn method_receivers_preserve_the_carrier_of_an_existing_witness() {
 #[test]
 fn method_autoref_respects_the_complete_access_path() {
     let methods = "implement Pack {
-        fn overwrite(&mut self, y: Pack) { *self = y; }
+        fn overwrite(&mut self, y: Pack) -> Pack { @intrinsic(\"replace\", self, y) }
         fn view(&self) -> &Pack { self }
         fn separate(&self, y: Pack) -> Pack { y }
     }";
@@ -166,7 +172,7 @@ fn method_autoref_respects_the_complete_access_path() {
         );
     }
     for body in [
-        "fn allow(x: &mut Pack, y: Pack) { x.overwrite(y); }",
+        "fn allow(x: &mut Pack, y: Pack) -> Pack { x.overwrite(y) }",
         "fn allow(x: &Pack, y: Pack, z: Pack) { let w = x.witness; x.separate(y).overwrite(z); }",
     ] {
         assert_eq!(
@@ -225,7 +231,7 @@ fn reference_results_preserve_the_origin_of_a_dependent_projection() {
         fn relay(x: &Pack) -> &Pack { let a = x; let b = a; return b; }
         fn second(a: &Pack, b: &Pack) -> &Pack { b }
         fn choose(c: Bool, a: &Pack, b: &Pack) -> &Pack { if c { a } else { b } }
-        implement Pack { fn swap_in(&mut self, y: Pack) { *self = y; } }";
+        implement Pack { fn swap_in(&mut self, y: Pack) -> Pack { @intrinsic(\"replace\", self, y) } }";
     for body in [
         "fn same(x: Pack) -> Pack { let r = borrow(&x); Pack { carrier: x.carrier, witness: r.witness } }",
         "fn chain(x: &Pack) -> Pack { let a = borrow(x); let b = borrow(a); Pack { carrier: b.carrier, witness: x.witness } }",

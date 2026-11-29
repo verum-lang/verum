@@ -805,6 +805,41 @@ fn whole_referent_writes_preserve_linear_and_stored_reference_obligations() {
 }
 
 #[test]
+fn inherent_receiver_overwrites_check_the_instantiated_sum() {
+    let owner = r#"
+        public type Slot<T> is Empty | Full(T);
+        implement<T> Slot<T> {
+            public fn store(&mut self, item: T) { *self = Slot.Full(item); }
+        }
+    "#;
+    let imports = "mount owner.Slot; type linear Ticket is {id:Int};";
+    for (client, expected) in [
+        ("fn update(s:&mut Slot<Int>){s.store(73);}", None),
+        ("fn update(s:&mut Slot<Ticket>, t:Ticket){s.store(t);}", Some("linear")),
+        ("fn erase<T>(s:&mut Slot<T>, t:T){s.store(t);}", Some("cannot overwrite")),
+        ("fn escape(x:&Int)->&Int {let mut s=Slot.Full(x); {let local=73; s.store(&local);} match s {Slot.Full(v)=>v, Slot.Empty=>x}}", Some("does not live long enough")),
+    ] {
+        let found = registered_errors([("owner", owner.into()), ("consumer", format!("{imports} {client}").into())]);
+        match expected {
+            Some(message) => assert!(found.iter().any(|e| e.contains(message)), "{client}: {found:?}"),
+            None => assert!(found.is_empty(), "{client}: {found:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_protocol_implementation_cannot_impose_a_hidden_overwrite_on_its_callers() {
+    let found = module_errors("consumer", r#"
+        type Slot<T> is Empty | Full(T);
+        type Store<T> is protocol { fn store(&mut self, item: T); };
+        implement<T> Store<T> for Slot<T> {
+            fn store(&mut self, item: T) { *self = Slot.Full(item); }
+        }
+    "#);
+    assert!(found.iter().any(|error| error.contains("cannot overwrite")), "{found:?}");
+}
+
+#[test]
 fn overwriting_a_field_preserves_owned_linear_siblings_and_rejects_linear_sum_payloads() {
     for (declarations, caller, rejected) in [
         (

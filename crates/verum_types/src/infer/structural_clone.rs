@@ -27,6 +27,7 @@ impl TypeChecker {
     fn overwritten_value_type(&self, write: &ReferentOverwrite, span: Span) -> Option<Type> {
         let mut field = self.unifier.apply(&write.owner);
         let fields = match &write.projection {
+            OverwriteProjection::WholeReceiver => return Some(field),
             OverwriteProjection::SliceElement => {
                 let Type::Slice { element } = field else { return None; };
                 return Some(*element);
@@ -231,8 +232,11 @@ impl TypeChecker {
 
 /// Track writes directly rooted at the lexical receiver across statement blocks.
 /// An unrecognized place or nested callable retains its ordinary body check.
-pub(super) fn indexed_receiver_writes(function: &verum_ast::FunctionDecl) -> List<Span> {
-    use verum_ast::{Block, Expr, ExprKind, FunctionParamKind, PathSegment, StmtKind, decl::FunctionBody};
+pub(super) fn receiver_writes(
+    function: &verum_ast::FunctionDecl,
+    owner: &Type,
+) -> List<(Span, OverwriteProjection)> {
+    use verum_ast::{Block, Expr, ExprKind, FunctionParamKind, PathSegment, StmtKind, UnOp, decl::FunctionBody};
     enum Scope<'a> { Expr(&'a Expr), Block(&'a Block) }
     if !matches!(function.params.first().map(|parameter| &parameter.kind),
         Some(FunctionParamKind::SelfRefMut | FunctionParamKind::SelfRefCheckedMut | FunctionParamKind::SelfRefUnsafeMut))
@@ -259,10 +263,16 @@ pub(super) fn indexed_receiver_writes(function: &verum_ast::FunctionDecl) -> Lis
             }
             Scope::Expr(expr) => match &expr.kind {
                 ExprKind::Binary { op, left, .. } if op.is_assignment() => {
-                    if let ExprKind::Index { expr, .. } = &left.kind
-                        && let ExprKind::Path(path) = &expr.kind
-                        && matches!(path.segments.as_slice(), [PathSegment::SelfValue])
-                    { writes.push(left.span); }
+                    let (base, projection) = match &left.kind {
+                        ExprKind::Unary { op: UnOp::Deref, expr } => (expr, OverwriteProjection::WholeReceiver),
+                        ExprKind::Index { expr, .. } if matches!(owner, Type::Slice { .. }) =>
+                            (expr, OverwriteProjection::SliceElement),
+                        _ => continue,
+                    };
+                    if let ExprKind::Path(path) = &base.kind
+                        && matches!(path.segments.as_slice(), [PathSegment::SelfValue]) {
+                        writes.push((left.span, projection));
+                    }
                 }
                 ExprKind::Block(block) | ExprKind::Loop { body: block, .. }
                 | ExprKind::While { body: block, .. } | ExprKind::For { body: block, .. } =>

@@ -262,8 +262,8 @@ pub struct TypeScheme {
     pub(crate) callable_source: Option<(Text, Shared<verum_ast::FunctionDecl>)>,
     /// A directly declared receiver method takes precedence over protocol entries in the dispatch cache.
     pub(crate) declared_inherent: bool,
-    /// Direct indexed writes in this source receiver's body, in its lexical scope.
-    pub(crate) indexed_receiver_writes: List<Span>,
+    /// Writes through the declared mutable receiver, in this callable's own body.
+    pub(crate) receiver_writes: List<(Span, OverwriteProjection)>,
     pub(crate) value_declaration: Option<Shared<ValueDeclaration>>,
     /// Universally quantified type variables
     pub vars: List<TypeVar>,
@@ -329,6 +329,7 @@ pub(crate) struct ReferentOverwrite {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum OverwriteProjection {
     Fields(List<Text>),
+    WholeReceiver,
     SliceElement,
 }
 
@@ -381,11 +382,11 @@ impl TypeScheme {
     /// Only a source-selected free function or inherent method can impose
     /// body-derived obligations on its caller. A protocol owns its own contract.
     pub(crate) fn referent_overwrites(&self, inherent: bool) -> List<ReferentOverwrite> {
-        if inherent && let Some(owner @ Type::Slice { .. }) = &self.impl_self_type {
-            return self.indexed_receiver_writes.iter().map(|place| ReferentOverwrite {
+        if inherent && let Some(owner) = &self.impl_self_type {
+            return self.receiver_writes.iter().map(|(place, projection)| ReferentOverwrite {
                 place: *place,
                 owner: owner.clone(),
-                projection: OverwriteProjection::SliceElement,
+                projection: projection.clone(),
             }).collect();
         }
         let (Some(body), Some((_, source)), Type::Function { params, .. }) = (
@@ -585,7 +586,7 @@ impl TypeScheme {
             universe_params: List::new(),
             callable_source: None,
             declared_inherent: false,
-            indexed_receiver_writes: List::new(),
+            receiver_writes: List::new(),
             value_declaration: None,
         }
     }
