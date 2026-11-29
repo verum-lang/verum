@@ -349,6 +349,21 @@ fn test_type_mismatch_reference() {
 }
 
 #[test]
+fn reference_help_keeps_the_selected_permission_and_never_replaces_the_operand_with_a_placeholder() {
+    let recovery = ErrorRecovery::new();
+    for expected in ["&mut _", "&checked Int", "&unsafe mut Int"] {
+        let actions = recovery.suggest_fixes_for_type_mismatch(expected, "Int", "function_call");
+        let action = actions.iter().find(|action| action.description.contains(expected)).unwrap();
+        assert!(action.code_change.is_none());
+    }
+    let dereference = recovery.suggest_fixes_for_type_mismatch("Int", "&checked mut Int", "");
+    assert!(dereference.iter().any(|action| action.description.contains("Dereference") && action.code_change.is_none()));
+    for (expected, found) in [("Bool", "&Text"), ("&mut Text", "Int")] {
+        assert!(recovery.suggest_fixes_for_type_mismatch(expected, found, "").is_empty());
+    }
+}
+
+#[test]
 fn test_type_mismatch_maybe() {
     let recovery = ErrorRecovery::new();
 

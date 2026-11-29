@@ -371,12 +371,12 @@ impl ErrorRecovery {
         }
 
         // Check for reference mode mismatch
-        if self.is_reference_mismatch(expected, found)
-            && let Maybe::Some(fix) = self.suggest_reference_fix(expected, found)
-        {
+        if let Some(description) = self.suggest_reference_fix(expected, found) {
             suggestions.push(RecoveryAction {
-                description: fix.0,
-                code_change: Maybe::Some(fix.1),
+                description,
+                // These are rendered types. There is no source expression
+                // here from which to construct an applicable replacement.
+                code_change: Maybe::None,
                 confidence: 85,
                 applicability: Applicability::Recommended,
             });
@@ -543,19 +543,18 @@ impl ErrorRecovery {
         false
     }
 
-    /// Check if this is a reference mode mismatch.
-    fn is_reference_mismatch(&self, expected: &str, found: &str) -> bool {
-        expected.starts_with('&') || found.starts_with('&')
-    }
-
-    /// Suggest fix for reference mode mismatch.
-    fn suggest_reference_fix(&self, expected: &str, found: &str) -> Maybe<(Text, Text)> {
-        match (expected.starts_with('&'), found.starts_with('&')) {
-            (true, false) => {
-                Maybe::Some((Text::from("Add reference: &value"), Text::from("&value")))
-            }
-            (false, true) => Maybe::Some((Text::from("Dereference: *value"), Text::from("*value"))),
-            _ => Maybe::None,
+    fn suggest_reference_fix(&self, expected: &str, found: &str) -> Maybe<Text> {
+        fn referent(rendered: &str) -> Option<&str> {
+            let inner = rendered.strip_prefix('&')?;
+            let inner = inner.strip_prefix("checked ").or_else(|| inner.strip_prefix("unsafe ")).unwrap_or(inner);
+            Some(inner.strip_prefix("mut ").unwrap_or(inner))
+        }
+        match (referent(expected), referent(found)) {
+            (Some(inner), _) if inner == found || inner == "_" =>
+                Some(format!("Add reference with the required type `{expected}`").into()),
+            (_, Some(inner)) if inner == expected =>
+                Some(format!("Dereference the `{found}` operand to obtain `{expected}`").into()),
+            _ => None,
         }
     }
 
