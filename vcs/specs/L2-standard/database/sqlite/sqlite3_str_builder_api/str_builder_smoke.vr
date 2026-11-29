@@ -9,7 +9,7 @@ mount core.database.sqlite.native.sqlite3_str_builder_api.builder.{
     Builder, default_max_length, new_with_default_cap, new_with_cap,
     errcode, length, is_ok, toobig_code, nomem_code,
     append, append_char, reset,
-    Finish, FOk, FErr, finish, finish_kind, finished_ok,
+    Finish, FOk, FErr, finish, finish_bytes, finish_kind, finished_ok,
 };
 mount base.{Bool};
 
@@ -27,8 +27,9 @@ fn test_error_code_constants() {
 }
 
 fn test_new_with_cap_clamps_negative() {
-    let b = new_with_cap(-1);
-    assert_eq(b.max_bytes, 0);
+    let b = append_char(new_with_cap(-1), 1, 65);
+    assert_eq(errcode(&b), toobig_code());
+    assert_eq(length(&b), 0);
 }
 
 fn test_append_grows_length() {
@@ -67,6 +68,26 @@ fn test_append_char_over_cap_toobig() {
     let mut b = new_with_cap(3);
     b = append_char(b, 10, 0x42);
     assert_eq(errcode(&b), toobig_code());
+    assert_eq(length(&b), 0);
+}
+
+fn test_finish_bytes_and_utf8() {
+    let mut b = new_with_cap(3);
+    b = append(b, "λ");
+    b = append_char(b, 1, 0);
+    assert_eq(length(&b), 3);
+    match finish(&b) {
+        FOk(text) => assert_eq(text.len(), 3),
+        _ => assert(false),
+    };
+    let raw = finish_bytes(b).unwrap();
+    assert(raw[0] == 0xce_u8 && raw[1] == 0xbb_u8 && raw[2] == 0_u8);
+    let invalid = append_char(new_with_cap(1), 1, 255);
+    match finish(&invalid) {
+        FErr(code) => assert_eq(code, 20),
+        _ => assert(false),
+    };
+    assert(finish_bytes(invalid).unwrap()[0] == 0xff_u8);
 }
 
 fn test_reset_clears_state() {
@@ -109,6 +130,7 @@ fn main() {
     test_append_after_error_is_noop();
     test_append_char();
     test_append_char_over_cap_toobig();
+    test_finish_bytes_and_utf8();
     test_reset_clears_state();
     test_finish_ok();
     test_finish_err_after_overflow();

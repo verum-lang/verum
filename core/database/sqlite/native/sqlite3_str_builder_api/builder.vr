@@ -8,74 +8,69 @@
 module core.database.sqlite.native.sqlite3_str_builder_api.builder;
 
 mount base.{Bool, Text};
+mount core.database.sqlite.native.errors.code.{PrimaryCode, primary_numeric};
 
 // Hard cap (SQLITE_MAX_LENGTH) — bytes the builder will accept before TOOBIG.
 public fn default_max_length() -> Int { 1_000_000_000 }
 
 public type Builder is {
-    contents: Text,
+    contents: List<Byte>,
     err: Int,            // 0=ok, SQLITE_TOOBIG=18, SQLITE_NOMEM=7
     max_bytes: Int,
 };
 
 public fn new_with_default_cap() -> Builder {
-    Builder {
-        contents: Text.new(),
-        err: 0,
-        max_bytes: default_max_length(),
-    }
+    new_with_cap(default_max_length())
 }
 
 public fn new_with_cap(max: Int) -> Builder {
-    let mut m = max;
-    if m < 0 { m = 0; }
-    Builder { contents: Text.new(), err: 0, max_bytes: m }
+    Builder { contents: List.new(), err: 0, max_bytes: max.max(0) }
 }
 
 public fn errcode(b: &Builder) -> Int { b.err }
 
 public fn length(b: &Builder) -> Int {
-    let bs = b.contents.as_bytes();
-    bs.len()
+    b.contents.len()
 }
 
 public fn is_ok(b: &Builder) -> Bool { b.err == 0 }
 
-public fn toobig_code() -> Int { 18 }
-public fn nomem_code() -> Int  { 7 }
+public fn toobig_code() -> Int { primary_numeric(&PrimaryCode.PcTooBig) }
+public fn nomem_code() -> Int  { primary_numeric(&PrimaryCode.PcNoMem) }
 
-// Append n raw bytes (modeled here as a Text snippet).
-public fn append(mut b: Builder, snippet: Text) -> Builder {
-    if b.err != 0 { return b; }
-    let cur_len = length(&b);
-    let snip_bytes = snippet.as_bytes();
-    let snip_len = snip_bytes.len();
-    if cur_len + snip_len > b.max_bytes {
+// Reserve before writing so a rejected append preserves the whole prefix.
+fn prepare_append(b: &mut Builder, count: Int) -> Bool {
+    if b.err != 0 || count <= 0 { return false; }
+    if count > b.max_bytes - b.contents.len() {
         b.err = toobig_code();
-        return b;
+        return false;
     }
-    b.contents = b.contents.append(snippet);
+    if b.contents.try_reserve(count).is_err() {
+        b.err = nomem_code();
+        return false;
+    }
+    true
+}
+
+public fn append(mut b: Builder, snippet: Text) -> Builder {
+    if prepare_append(&mut b, snippet.len()) {
+        b.contents.extend_from_slice(snippet.as_bytes());
+    }
     b
 }
 
 // Append a single byte n times.
 public fn append_char(mut b: Builder, n: Int, c: Int) -> Builder {
-    if b.err != 0 { return b; }
-    let mut i = 0;
-    while i < n {
-        if length(&b) >= b.max_bytes {
-            b.err = toobig_code();
-            return b;
-        }
-        b.contents.push_byte(c & 0xFF);
-        i = i + 1;
+    if prepare_append(&mut b, n) {
+        let byte = c as Byte;
+        for _ in 0..n { b.contents.push(byte); }
     }
     b
 }
 
 // Reset clears contents but leaves cap and clears error.
 public fn reset(mut b: Builder) -> Builder {
-    b.contents = Text.new();
+    b.contents.clear();
     b.err = 0;
     b
 }
@@ -83,12 +78,21 @@ public fn reset(mut b: Builder) -> Builder {
 // Outcome of finish().
 public type Finish is
     | FOk(Text)
-    | FErr(Int)        // SQLITE_TOOBIG or SQLITE_NOMEM
+    | FErr(Int)
     ;
+
+/// Transfer all bytes, including embedded NULs and non-UTF-8 input.
+public fn finish_bytes(b: Builder) -> Result<List<Byte>, Int> {
+    if b.err != 0 { return Result.Err(b.err); }
+    Result.Ok(b.contents)
+}
 
 public fn finish(b: &Builder) -> Finish {
     if b.err != 0 { return FErr(b.err); }
-    FOk(b.contents.clone())
+    match Text.from_utf8(b.contents.as_slice()) {
+        Result.Ok(text) => FOk(text),
+        Result.Err(_) => FErr(primary_numeric(&PrimaryCode.PcMismatch)),
+    }
 }
 
 public fn finish_kind(f: &Finish) -> Text {

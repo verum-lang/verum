@@ -1,0 +1,9 @@
+database/sqlite/native/sqlite3_str_builder_api/builder.vr *
+database/sqlite/native/errors/code.vr PrimaryCode primary_numeric
+collections/list.vr List<T>.try_reserve List<T>.try_resize_buffer List<T>.extend_from_slice list_max_len
+intrinsics/memory.vr list_storage_stride
+base/maybe.vr Maybe<T>.unwrap
+base/result.vr Result<T,E>.unwrap Result<T,E>.is_err
+base/primitives.vr Int.max Clone@Byte.clone
+text/text.vr Text.from Text.from_utf8 Text.from_utf8_unchecked Utf8Error Utf8Error.new utf8_valid_prefix_len utf8_sequence Clone@Text.clone PartialEq@Text.eq
+intrinsics/runtime/text.vr text_copy
