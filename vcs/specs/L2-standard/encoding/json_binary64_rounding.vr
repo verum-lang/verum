@@ -1,0 +1,22 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: encoding, json, numeric
+
+mount core.encoding.json.{JsonValue, parse};
+mount core.intrinsics.conversion.f64_to_bits;
+
+fn decodes_to(input: &Text, bits: UInt64) -> Bool {
+    match parse(input) {
+        Result.Ok(JsonValue.JsonFloat(value)) => f64_to_bits(value) == bits,
+        _ => false,
+    }
+}
+
+fn main() {
+    assert(decodes_to(&"0.75", 0x3fe8_0000_0000_0000_u64));
+    assert(decodes_to(&"5e-324", 1_u64));
+    assert(decodes_to(&"1.00000000000000011102230246251565404236316680908203125", 0x3ff0_0000_0000_0000_u64));
+    assert(decodes_to(&"1.00000000000000033306690738754696212708950042724609375", 0x3ff0_0000_0000_0002_u64));
+}
