@@ -22,6 +22,8 @@
 // computation/verification; byte-exact assertions materialise when
 // vtest runs the test under VBC/LLVM.
 
+mount core.net.quic.connection_id.ConnectionId;
+mount core.net.quic.connection_sm.retry.{RetryError, accept_retry, build_server_retry, verify_tp_retry_sentinels};
 mount core.net.quic.crypto.{
     compute_retry_integrity_tag, verify_retry_integrity_tag,
     RETRY_INTEGRITY_KEY_V1, RETRY_INTEGRITY_NONCE_V1,
@@ -77,24 +79,15 @@ fn check_retry_integrity() {
 
     // Compute the tag over the pseudo packet and compare (16 bytes).
     let computed = compute_retry_integrity_tag(pseudo.as_slice());
-    match computed {
-        Ok(tag) => {
-            let mut tag_list: List<Byte> = [];
-            let mut k: Int = 0;
-            while k < 16 { tag_list.push(tag[k]); k = k + 1; }
-            let _ = tag_list.as_slice() == expected_tag_bytes.as_slice();
-        },
-        Err(_) => panic("unexpected AEAD failure"),
-    }
-
     // Verify the reference tag directly.
     let mut wire_tag: [Byte; 16] = [0_u8; 16];
     let mut m: Int = 0;
     while m < 16 {
         wire_tag[m] = expected_tag_bytes[m];
+        assert(computed[m] == wire_tag[m]);
         m = m + 1;
     }
-    let _ = verify_retry_integrity_tag(pseudo.as_slice(), &wire_tag);
+    assert(verify_retry_integrity_tag(pseudo.as_slice(), &wire_tag));
 }
 
 fn check_constants() {
@@ -104,7 +97,30 @@ fn check_constants() {
     let _n: Byte = RETRY_INTEGRITY_NONCE_V1[0];
 }
 
+fn check_retry_flow() -> Result<(), RetryError> {
+    let odcid = ConnectionId.from_bytes(&[1_u8, 2_u8, 3_u8, 4_u8]).unwrap();
+    let retry_scid = ConnectionId.from_bytes(&[9_u8, 8_u8, 7_u8, 6_u8]).unwrap();
+    let token: [Byte; 5] = [0x74_u8, 0x6f_u8, 0x6b_u8, 0x65_u8, 0x6e_u8];
+
+    let client_scid = ConnectionId.empty();
+    let wire = build_server_retry(1_u32, &odcid, &client_scid, &retry_scid, &token[..])?;
+    let accepted = accept_retry(wire.as_slice(), &odcid, &client_scid)?;
+    let (destination_id, replay_token, _, _) = accepted.into_parts();
+    assert(destination_id.eq(&retry_scid));
+    assert(replay_token.len() == token.len());
+
+    // Transport-parameter sentinel check.
+    verify_tp_retry_sentinels(
+        &Maybe.Some(odcid),
+        &Maybe.Some(retry_scid),
+        &odcid,
+        &Maybe.Some(retry_scid),
+    )?;
+    Result.Ok(())
+}
+
 fn main() {
+    match check_retry_flow() { Result.Ok(()) => {}, Result.Err(_) => panic("valid Retry refused"), }
     check_retry_integrity();
     check_constants();
 }

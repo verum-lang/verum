@@ -1,0 +1,65 @@
+module core.net.quic.transport.listener;
+
+mount core.net.quic.connection_sm.aead.{seal, open};
+mount core.net.quic.connection_sm.retry.{RetryError, accept_retry, build_server_retry};
+
+fn bytes_match(actual: &[Byte], expected: &[Byte]) -> Bool {
+    if actual.len() != expected.len() { return false; }
+    let mut i = 0;
+    while i < actual.len() {
+        if actual[i] != expected[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn probe_directional_retry_keys() -> Int {
+    // RFC 9001 Appendix A.4. The low four header bits are all set.
+    let original: [Byte; 8] = [0x83,0x94,0xc8,0xf0,0x3e,0x51,0x57,0x08];
+    let wire: [Byte; 36] = [
+        0xff,0,0,0,1,0,8,0xf0,0x67,0xa5,0x50,0x2a,0x42,0x62,0xb5,0x74,0x6f,0x6b,0x65,0x6e,
+        0x04,0xa2,0x65,0xba,0x2e,0xff,0x4d,0x82,0x90,0x58,0xfb,0x3f,0x0f,0x24,0x96,0xba,
+    ];
+    let original_id = match ConnectionId.from_bytes(&original[..]) {
+        Result.Ok(v) => v, _ => return 2,
+    };
+    let client_id = ConnectionId.empty();
+    let received = match accept_retry(&wire[..], &original_id, &client_id) {
+        Result.Ok(v) => v, _ => return 3,
+    };
+    let (retry_id, token, client_tx, client_rx) = received.into_parts();
+    if !bytes_match(retry_id.as_slice(), &wire[7..15]) || !bytes_match(token.as_slice(), &wire[15..20]) { return 4; }
+    // A retried Initial uses the authenticated Retry source ID for key
+    // derivation. Its distinct client source ID addresses the server's reply.
+    let initial: [Byte; 17] = [0xc3,0,0,0,1,8,0xf0,0x67,0xa5,0x50,0x2a,0x42,0x62,0xb5,2,0xaa,0xbb];
+    let (reply_id, server_tx, server_rx) = match server_initial_protection(&initial[..]) {
+        Result.Ok(v) => v, _ => return 5,
+    };
+    if !bytes_match(reply_id.as_slice(), &initial[15..]) { return 6; }
+    let aad: [Byte; 2] = [0x40,1];
+    let message: [Byte; 4] = [0x51,0x55,0x49,0x43];
+    // Independent HKDF-SHA256 and AES-128-GCM using the Retry source ID.
+    let expected_client: [Byte; 20] = [0xb5,0x1c,0xaf,0x21,0x86,0x72,0x39,0xb0,0x6e,0x0b,0xdd,0x39,0x45,0x1c,0xc1,0x02,0x91,0xcb,0xde,0xdf];
+    let expected_server: [Byte; 20] = [0xd6,0x46,0xb5,0x39,0x1d,0xff,0x60,0x1f,0x95,0x2c,0xb3,0x88,0xab,0x1e,0x47,0xc3,0x5e,0x05,0x4e,0xce];
+    let sent = match seal(&client_tx, 1_u64, &aad[..], &message[..]) { Result.Ok(v) => v, _ => return 7 };
+    let reply = match seal(&server_tx, 1_u64, &aad[..], &message[..]) { Result.Ok(v) => v, _ => return 8 };
+    if !bytes_match(sent.as_slice(), &expected_client[..]) || !bytes_match(reply.as_slice(), &expected_server[..]) { return 9; }
+    let opened = match open(&server_rx, 1_u64, &aad[..], sent.as_slice()) { Result.Ok(v) => v, _ => return 10 };
+    let answered = match open(&client_rx, 1_u64, &aad[..], reply.as_slice()) { Result.Ok(v) => v, _ => return 11 };
+    if !bytes_match(opened.as_slice(), &message[..]) || !bytes_match(answered.as_slice(), &message[..]) { return 12; }
+    match accept_retry(&wire[..], &original_id, &original_id) {
+        Result.Err(RetryError.MalformedPseudo) => {}, _ => return 13,
+    }
+    match accept_retry(&wire[..], &client_id, &client_id) {
+        Result.Err(RetryError.IntegrityTagMismatch) => {}, _ => return 17,
+    }
+    let mut damaged = wire;
+    damaged[35] = 0_u8;
+    match accept_retry(&damaged[..], &original_id, &client_id) {
+        Result.Err(RetryError.IntegrityTagMismatch) => {}, _ => return 14,
+    }
+    let generated = match build_server_retry(1_u32, &original_id, &reply_id, &retry_id, token.as_slice()) {
+        Result.Ok(v) => v, _ => return 15,
+    };
+    match accept_retry(generated.as_slice(), &original_id, &reply_id) { Result.Ok(_) => 1, _ => 16 }
+}

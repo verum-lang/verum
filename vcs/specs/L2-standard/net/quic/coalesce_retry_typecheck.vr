@@ -1,17 +1,13 @@
 // @test: typecheck-pass
 // @tier: 0
 // @level: L2
-// @tags: quic, coalesce, retry, rfc9000, typecheck
+// @tags: quic, coalesce, rfc9000, typecheck
 // @timeout: 10000
 
 mount core.net.quic.connection_sm.coalesce.{
     CoalescePlan, CoalescedPacket, CoalesceError,
     assemble, pad_initial_frames,
     MIN_INITIAL_DATAGRAM_SIZE,
-};
-mount core.net.quic.connection_sm.retry.{
-    RetryPacket, RetryError, RetryAcceptOutcome,
-    accept_retry, build_server_retry, verify_tp_retry_sentinels,
 };
 mount core.net.quic.connection_id.{ConnectionId};
 mount core.net.quic.connection_sm.{QuicSpaceKeys};
@@ -61,35 +57,6 @@ fn check_coalesce_shape() -> Result<(), CoalesceError> {
     Ok(())
 }
 
-fn check_retry_flow() -> Result<(), RetryError> {
-    let odcid = ConnectionId.from_bytes(&[1_u8, 2_u8, 3_u8, 4_u8]).unwrap();
-    let retry_scid = ConnectionId.from_bytes(&[9_u8, 8_u8, 7_u8, 6_u8]).unwrap();
-    let token: [Byte; 5] = [0x74_u8, 0x6f_u8, 0x6b_u8, 0x65_u8, 0x6e_u8];
-
-    // Server builds a Retry wire packet.
-    let _ = build_server_retry(0x00000001_u32, &odcid, &retry_scid, &token)?;
-
-    // Client accepts it (wire-level verify + key re-derive).
-    let pkt = RetryPacket {
-        version:        0x00000001_u32,
-        destination_id: odcid.clone(),
-        source_id:      retry_scid.clone(),
-        retry_token:    List.from_slice(&token[..]),
-        integrity_tag:  [0_u8; 16],
-    };
-    let _ = accept_retry(&pkt, &odcid);
-
-    // Transport-parameter sentinel check.
-    let _ = verify_tp_retry_sentinels(
-        &Some(odcid.clone()),
-        &Some(retry_scid.clone()),
-        &odcid,
-        &Some(retry_scid),
-    );
-    Ok(())
-}
-
 fn main() {
     let _ = check_coalesce_shape();
-    let _ = check_retry_flow();
 }

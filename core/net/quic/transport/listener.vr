@@ -53,13 +53,11 @@ mount core.net.addr.{SocketAddr};
 mount core.net.quic.connection_id.{ConnectionId, MAX_CID_LEN};
 mount core.net.quic.transport_params.{TransportParams};
 mount core.net.quic.error.{QuicError};
-mount core.net.quic.packet.{LongPacketType};
-mount core.net.quic.version as qv;
-mount core.net.quic.crypto.initial.{derive_initial_secrets, derive_initial_keys};
-mount core.net.quic.connection_sm.{ConnState, QuicRole, QuicSpaceKeys, QuicKeys};
+mount core.net.quic.packet.{LongPacketType, parse_long_prefix};
+mount core.net.quic.version.VERSION_1;
+mount core.net.quic.crypto.initial.derive_initial_secrets;
+mount core.net.quic.connection_sm.{ConnState, QuicRole, QuicSpaceKeys};
 mount core.net.quic.connection_sm.handshake_driver.{HandshakeDriver};
-mount core.net.quic.recovery.{LossDetection, NewReno};
-mount core.net.quic.stream_sm.{ConnFlowControl};
 mount core.net.quic.transport.abstraction.{
     UdpTransport, InboundDatagram, EcnCodepoint, TransportError,
 };
@@ -231,12 +229,12 @@ implement ServerListener {
     }
 
     async fn route_datagram(&self, dg: InboundDatagram) -> Result<(), ListenerError> {
-        if dg.data.len() < 1 { return Result.Ok(()); }
-        let first_byte = dg.data[0];
+        if dg.bytes().len() < 1 { return Result.Ok(()); }
+        let first_byte = dg.bytes()[0];
         let is_long = (first_byte & 0x80_u8) != 0_u8;
 
         // Extract DCID for lookup.
-        let dcid = extract_dcid(&dg.data, is_long)?;
+        let dcid = extract_dcid(dg.bytes(), is_long)?;
 
         // Dispatch to existing connection.
         match self.find_connection(&dcid) {
@@ -258,7 +256,7 @@ implement ServerListener {
         let type_bits = (first_byte >> 4) & 0x03_u8;
         let ptype = LongPacketType.from_bits(type_bits);
         match ptype {
-            LongPacketType.Initial => self.spawn_new_connection(dg, dcid).await,
+            LongPacketType.Initial => self.spawn_new_connection(dg).await,
             _ => Result.Ok(()),     // drop Handshake/0-RTT on unknown DCID
         }
     }
@@ -278,7 +276,6 @@ implement ServerListener {
     async fn spawn_new_connection(
         &self,
         dg: InboundDatagram,
-        peer_dcid: ConnectionId,
     ) -> Result<(), ListenerError> {
         // Cap check.
         let current = self.connections.lock().unwrap_or_else(|p| p.into_inner()).len() as UInt64;
@@ -286,15 +283,7 @@ implement ServerListener {
             return Result.Err(ListenerError.TooManyConnections(current));
         }
 
-        // Derive server-side initial keys from the client's DCID (this
-        // is *their* DCID which is the secret-derivation input per
-        // RFC 9001 §5.2).
-        let secrets = derive_initial_secrets(peer_dcid.as_slice())
-            .map_err(|_| ListenerError.MalformedInitial(Text.from("derive initial secrets")))?;
-        let server_keys_tx = derive_initial_keys(secrets.server.as_slice())
-            .map_err(|_| ListenerError.MalformedInitial(Text.from("derive server initial keys")))?;
-        let server_keys_rx = derive_initial_keys(secrets.client.as_slice())
-            .map_err(|_| ListenerError.MalformedInitial(Text.from("derive client initial keys")))?;
+        let (peer_id, server_tx, server_rx) = server_initial_protection(dg.bytes())?;
 
         // Allocate a fresh local (SCID → server-issued CID).
         let local_cid = self.mint_cid()?;
@@ -304,42 +293,8 @@ implement ServerListener {
         let server_sm = ServerSm.new(tls_cfg);
         let handshake = HandshakeDriver.server(server_sm);
 
-        // Build ConnState.
-        let flow = ConnFlowControl.new(
-            self.transport_params.initial_max_data,
-            self.transport_params.initial_max_data,
-            self.transport_params.initial_max_streams_bidi,
-            self.transport_params.initial_max_streams_bidi,
-            self.transport_params.initial_max_streams_uni,
-            self.transport_params.initial_max_streams_uni,
-        );
-
-        let mut keys = QuicKeys.empty();
-        keys.initial = Maybe.Some((
-            build_space_keys(server_keys_tx),
-            build_space_keys(server_keys_rx),
-        ));
-
-        let conn_state = ConnState {
-            role:          QuicRole.ServerEnd,
-            version:       qv.VERSION_1,
-            dcid_peer:     peer_dcid.clone(),         // client's SCID becomes our DCID-to-peer
-            scid_local:    local_cid.clone(),
-            retry_src_cid: Maybe.None,
-            params_local:  self.transport_params.clone(),
-            params_remote: Maybe.None,
-            keys:          keys,
-            loss:          LossDetection.new(),
-            cc:            NewReno.new(),
-            flow:          flow,
-            send_streams:  [],
-            recv_streams:  [],
-            opened_at:     Instant.now(),
-            idle_deadline: Maybe.None,
-            close_reason:  Maybe.None,
-            close_sent_at: Maybe.None,
-            drain_expiry:  Maybe.None,
-        };
+        let conn_state = ConnState.initial(QuicRole.ServerEnd, peer_id, local_cid,
+            self.transport_params, server_tx, server_rx, Instant.now());
 
         // Per-listener pump — writes through our transport; reads go
         // through a per-connection inbound channel the listener fills
@@ -350,7 +305,7 @@ implement ServerListener {
         let pump_transport = self.transport.clone();
         let pump = ConnectionPump.new_server(
             pump_transport,
-            dg.peer_addr.clone(),
+            dg.peer_address(),
             conn_state,
             handshake,
         );
@@ -365,7 +320,7 @@ implement ServerListener {
             let mut conns = self.connections.lock().unwrap_or_else(|p| p.into_inner());
             conns.push(TrackedConnection {
                 local_cid:  local_cid.clone(),
-                peer_addr:  dg.peer_addr.clone(),
+                peer_addr:  dg.peer_address(),
                 pump:       pump_shared.clone(),
                 completion: done_tx.clone(),
             });
@@ -373,7 +328,7 @@ implement ServerListener {
 
         // Queue for accept() pickup.
         let accepted = AcceptedConnection {
-            peer_addr:  dg.peer_addr.clone(),
+            peer_addr:  dg.peer_address(),
             local_cid:  local_cid,
             ready:      done_rx,
             pump:       pump_shared,
@@ -423,7 +378,7 @@ implement ServerListener {
 // Helpers
 // =============================================================================
 
-fn extract_dcid(data: &List<Byte>, is_long: Bool) -> Result<ConnectionId, ListenerError> {
+fn extract_dcid(data: &[Byte], is_long: Bool) -> Result<ConnectionId, ListenerError> {
     if is_long {
         // Long header: version(4) | DCID-len(1) | DCID(0..=20)
         if data.len() < 6 {
@@ -456,19 +411,21 @@ fn extract_dcid(data: &List<Byte>, is_long: Bool) -> Result<ConnectionId, Listen
     }
 }
 
-fn build_space_keys(ik: core.net.quic.crypto.initial.InitialKeys) -> QuicSpaceKeys {
-    QuicSpaceKeys {
-        aead_key: ik.key,
-        aead_iv:  ik.iv,
-        hp_key:   core.net.quic.crypto.header_protection.HpKey.AesEcb128(
-            to_16_bytes(ik.hp)
-        ),
+/// The client's destination ID supplies the Initial secret. Its source ID
+/// addresses the server's reply. Only the packet protection handles leave here.
+fn server_initial_protection(wire: &[Byte]) -> Result<(ConnectionId, QuicSpaceKeys, QuicSpaceKeys), ListenerError> {
+    let (first, version, original_dcid, client_scid, _) = match parse_long_prefix(wire) {
+        Result.Ok(header) => header,
+        Result.Err(_) => return Result.Err(ListenerError.MalformedInitial("invalid long header")),
+    };
+    if version != VERSION_1 || (first & 0xf0_u8) != 0xc0_u8 {
+        return Result.Err(ListenerError.MalformedInitial("expected a QUIC v1 Initial"));
     }
-}
-
-fn to_16_bytes(v: List<Byte>) -> [Byte; 16] {
-    let mut out: [Byte; 16] = [0_u8; 16];
-    let mut i: Int = 0;
-    while i < 16 && i < v.len() { out[i] = v[i]; i = i + 1; }
-    out
+    let secrets = derive_initial_secrets(original_dcid.as_slice())
+        .map_err(|_| ListenerError.MalformedInitial("derive Initial secrets"))?;
+    let server_tx = secrets.server_packet_keys()
+        .map_err(|_| ListenerError.MalformedInitial("derive server Initial keys"))?;
+    let server_rx = secrets.client_packet_keys()
+        .map_err(|_| ListenerError.MalformedInitial("derive client Initial keys"))?;
+    Result.Ok((client_scid, server_tx, server_rx))
 }

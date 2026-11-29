@@ -98,6 +98,7 @@ public type InboundDatagram is {
 
 implement InboundDatagram {
     pub(in core.net.quic) fn bytes(&self) -> &[Byte] { self.data.as_slice() }
+    pub(in core.net.quic) fn peer_address(&self) -> SocketAddr { self.peer_addr }
 }
 
 public type EcnCodepoint is NotEct | Ect1 | Ect0 | Ce;

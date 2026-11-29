@@ -196,7 +196,7 @@ public type Packet is
 // Returns (first_byte, version, dcid, scid, cursor_after_scid).
 // =============================================================================
 
-fn parse_long_prefix(buf: &[Byte]) -> Result<(UInt8, UInt32, ConnectionId, ConnectionId, Int), PacketError> {
+pub(in core.net.quic) fn parse_long_prefix(buf: &[Byte]) -> Result<(UInt8, UInt32, ConnectionId, ConnectionId, Int), PacketError> {
     if buf.len() < 7 { return Result.Err(PacketError.Truncated); }
     let first = buf[0];
     if (first & 0x80_u8) == 0_u8 { return Result.Err(PacketError.InvalidHeaderForm); }
@@ -212,20 +212,16 @@ fn parse_long_prefix(buf: &[Byte]) -> Result<(UInt8, UInt32, ConnectionId, Conne
     if dcid_len > MAX_CID_LEN { return Result.Err(PacketError.CidTooLong(dcid_len)); }
     let dcid_end = 6 + dcid_len;
     if dcid_end + 1 > buf.len() { return Result.Err(PacketError.Truncated); }
-    let mut dcid_bytes: List<Byte> = List.with_capacity(dcid_len);
-    dcid_bytes.extend_from_slice(&buf[6..dcid_end]);
 
     // SCID length
     let scid_len = buf[dcid_end] as Int;
     if scid_len > MAX_CID_LEN { return Result.Err(PacketError.CidTooLong(scid_len)); }
     let scid_end = dcid_end + 1 + scid_len;
     if scid_end > buf.len() { return Result.Err(PacketError.Truncated); }
-    let mut scid_bytes: List<Byte> = List.with_capacity(scid_len);
-    scid_bytes.extend_from_slice(&buf[dcid_end + 1..scid_end]);
 
-    let dcid = ConnectionId.from_bytes(dcid_bytes.as_slice())
+    let dcid = ConnectionId.from_bytes(&buf[6..dcid_end])
         .map_err(|_| PacketError.CidTooLong(dcid_len))?;
-    let scid = ConnectionId.from_bytes(scid_bytes.as_slice())
+    let scid = ConnectionId.from_bytes(&buf[dcid_end + 1..scid_end])
         .map_err(|_| PacketError.CidTooLong(scid_len))?;
 
     Result.Ok((first, version, dcid, scid, scid_end))
