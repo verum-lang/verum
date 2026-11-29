@@ -1,0 +1,21 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: encoding, json, patch, equality
+mount core.base.result.Result;
+mount core.encoding.json.{JsonValue, parse as parse_json};
+mount core.encoding.json_patch.{JsonPatchError, apply, parse as parse_patch};
+
+fn main() {
+    let mut document = parse_json(&"{\"numbers\":[1,9007199254740993],\"flag\":true}").unwrap();
+    let same = parse_patch(&"[{\"op\":\"test\",\"path\":\"\",\"value\":{\"flag\":true,\"numbers\":[1.0,9007199254740993]}}]").unwrap();
+    assert(apply(&mut document, &same).is_ok());
+
+    let rounded = parse_patch(&"[{\"op\":\"test\",\"path\":\"/numbers/1\",\"value\":9007199254740992.0}]").unwrap();
+    match apply(&mut document, &rounded) {
+        Result.Err(JsonPatchError.TestFailed(_)) => {},
+        _ => panic("the adjacent integer passed the test"),
+    }
+    assert(document is JsonValue.JsonObject);
+}

@@ -224,6 +224,9 @@ implement JsonPointer {
     public fn is_root(&self) -> Bool { self.tokens.len() == 0 }
     public fn depth(&self) -> Int { self.tokens.len() }
 
+    /// Decoded path segments used when applying a patch to a document.
+    public(in core.encoding) fn tokens(&self) -> &List<Text> { &self.tokens }
+
     /// Append a token. Returns a new pointer; the original is
     /// unchanged (immutable-by-convention API).
     public fn push(&self, token: Text) -> JsonPointer {

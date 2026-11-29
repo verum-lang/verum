@@ -157,7 +157,7 @@ fn parse_op(v: &JsonValue) -> Result<JsonPatchOp, JsonPatchError> {
         _ => return Result.Err(JsonPatchError.Malformed(Text.from("op must be object"))),
     };
     let op_str = match obj.get(&Text.from("op")) {
-        Maybe.Some(JsonValue.JsonString(s)) => s.clone(),
+        Maybe.Some(JsonValue.JsonString(s)) => s,
         _ => return Result.Err(JsonPatchError.MissingField(Text.from("op"))),
     };
 
@@ -196,7 +196,7 @@ fn parse_op(v: &JsonValue) -> Result<JsonPatchOp, JsonPatchError> {
         }
         return Result.Ok(JsonPatchOp.Copy { from: from, path: path });
     }
-    Result.Err(JsonPatchError.InvalidOp(op_str))
+    Result.Err(JsonPatchError.InvalidOp(op_str.clone()))
 }
 
 fn get_required_value(obj: &Map<Text, JsonValue>) -> Result<JsonValue, JsonPatchError> {
@@ -256,7 +256,7 @@ fn apply_op(doc: &mut JsonValue, op: &JsonPatchOp) -> Result<(), JsonPatchError>
         },
         JsonPatchOp.Test { path, value } => {
             let actual = read_at(doc, path)?;
-            if !json_equal(&actual, value) {
+            if !actual.eq(value) {
                 return Result.Err(JsonPatchError.TestFailed(Text.from("test value mismatch")));
             }
             Result.Ok(())
@@ -291,9 +291,10 @@ fn read_at(doc: &JsonValue, path: &JsonPointer) -> Result<JsonValue, JsonPatchEr
 
 fn walk_path(doc: &JsonValue, path: &JsonPointer) -> Maybe<JsonValue> {
     let mut cursor = clone_value(doc);
+    let tokens = path.tokens();
     let mut i: Int = 0;
-    while i < path.tokens.len() {
-        let tok = &path.tokens[i];
+    while i < tokens.len() {
+        let tok = &tokens[i];
         cursor = match cursor {
             JsonValue.JsonObject(m) => {
                 match m.get(tok) {
@@ -321,13 +322,13 @@ fn walk_path(doc: &JsonValue, path: &JsonPointer) -> Maybe<JsonValue> {
 fn set_at(
     doc: &mut JsonValue, path: &JsonPointer, value: JsonValue, replace: Bool,
 ) -> Result<(), JsonPatchError> {
-    if path.tokens.len() == 0 {
+    if path.is_root() {
         // Replacing the document root.
         *doc = value;
         return Result.Ok(());
     }
     // Clone-path-and-rebuild strategy.
-    let replaced = rebuild_with_set(doc, &path.tokens, 0, value, replace)?;
+    let replaced = rebuild_with_set(doc, path.tokens(), 0, value, replace)?;
     *doc = replaced;
     Result.Ok(())
 }
@@ -419,11 +420,11 @@ fn rebuild_with_set(
 }
 
 fn remove_at(doc: &mut JsonValue, path: &JsonPointer) -> Result<(), JsonPatchError> {
-    if path.tokens.len() == 0 {
+    if path.is_root() {
         *doc = JsonValue.JsonNull;
         return Result.Ok(());
     }
-    let rebuilt = rebuild_with_remove(doc, &path.tokens, 0)?;
+    let rebuilt = rebuild_with_remove(doc, path.tokens(), 0)?;
     *doc = rebuilt;
     Result.Ok(())
 }
@@ -552,44 +553,5 @@ fn clone_value(v: &JsonValue) -> JsonValue {
             }
             JsonValue.JsonObject(out)
         },
-    }
-}
-
-fn json_equal(a: &JsonValue, b: &JsonValue) -> Bool {
-    match (a, b) {
-        (JsonValue.JsonNull, JsonValue.JsonNull) => true,
-        (JsonValue.JsonBool(x), JsonValue.JsonBool(y)) => *x == *y,
-        (JsonValue.JsonInt(x), JsonValue.JsonInt(y)) => *x == *y,
-        (JsonValue.JsonFloat(x), JsonValue.JsonFloat(y)) => *x == *y,
-        (JsonValue.JsonString(x), JsonValue.JsonString(y)) => x.as_bytes() == y.as_bytes(),
-        (JsonValue.JsonArray(xs), JsonValue.JsonArray(ys)) => {
-            if xs.len() != ys.len() { return false; }
-            let mut i: Int = 0;
-            while i < xs.len() {
-                if !json_equal(&xs[i], &ys[i]) { return false; }
-                i = i + 1;
-            }
-            true
-        },
-        (JsonValue.JsonObject(xm), JsonValue.JsonObject(ym)) => {
-            if xm.len() != ym.len() { return false; }
-            let keys = xm.keys();
-            let mut iter = keys;
-            loop {
-                match iter.next() {
-                    Maybe.Some(k) => {
-                        match (xm.get(k), ym.get(k)) {
-                            (Maybe.Some(vx), Maybe.Some(vy)) => {
-                                if !json_equal(vx, vy) { return false; }
-                            },
-                            _ => return false,
-                        }
-                    },
-                    Maybe.None => break,
-                }
-            }
-            true
-        },
-        _ => false,
     }
 }

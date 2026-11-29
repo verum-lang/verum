@@ -40,4 +40,8 @@ fn main() {
     assert(!equal(&object, &JsonValue.JsonObject(reversed)));
     let nested_nan = JsonValue.JsonArray([JsonValue.JsonArray([nan])]);
     assert(!equal(&nested_nan, &nested_nan));
+    let mut with_nan: Map<Text, JsonValue> = Map.new();
+    with_nan.insert("reading", nested_nan);
+    let object_nan = JsonValue.JsonObject(with_nan);
+    assert(!equal(&object_nan, &object_nan));
 }
