@@ -41,20 +41,13 @@
 module core.search.meilisearch.client;
 
 mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int, Float};
-mount collections.{List, Map};
+mount collections.List;
 mount core.encoding.json.{
     JsonValue, JsonMap,
-    json_object, json_string, json_array, json_number, json_bool,
+    json_object, json_string, json_array, json_int, json_bool,
     encode, decode,
 };
-mount net.http.{HttpClient, Request, Response, Method, StatusCode, HttpError,
-                // T1367 — the literals below omitted `version`, and an
-                // omitted field is not a compile error today: it reads
-                // back as a float zero whatever the declared type.
-                Version};
-// Fix: was `mount async_.sleep_seconds;` — non-existent module path
-// + function name.  The canonical async sleep accepting whole seconds
-// is `core.async.timer.sleep_secs`.
+mount net.http.{HttpClient, Request, Response, Method};
 mount core.async.timer.sleep_secs;
 
 mount core.search.types.{
@@ -76,7 +69,7 @@ public type MeiliConfig is {
     /// Index UID this client targets (e.g., `"packages"`).
     index_uid: Text,
     /// Per-request timeout (ms).
-    timeout_ms: Int { >= 1 },
+    @clone(copy) timeout_ms: Int { >= 1 },
 };
 
 pub fn meili_config(base_url: Text, api_key: Text, index_uid: Text) -> MeiliConfig {
@@ -105,22 +98,22 @@ implement<C: HttpClient> SearchIndex for MeiliClient<C> {
     async fn search(&self, query: &SearchQuery) -> Result<SearchResults, SearchError> {
         let body = build_search_body(query);
         let url  = compose_url(&self.config, &f"/indexes/{self.config.index_uid}/search");
-        let raw  = post_json(&self.http, &self.config, &url, &body).await?;
-        parse_search_results(&raw)
+        let raw  = request(&self.http, &self.config, Method.Post, url, Maybe.Some(&body)).await?;
+        parse_search_results(raw)
     }
 
     async fn upsert_documents(&self, docs: &List<Document>) -> Result<(), SearchError> {
         if docs.is_empty() { return Result.Ok(()); }
         let body_arr = documents_to_json_array(docs);
         let url = compose_url(&self.config, &f"/indexes/{self.config.index_uid}/documents");
-        let _ = post_json(&self.http, &self.config, &url, &body_arr).await?;
+        let _ = request(&self.http, &self.config, Method.Post, url, Maybe.Some(&body_arr)).await?;
         Result.Ok(())
     }
 
     async fn delete_document(&self, id: &Text) -> Result<(), SearchError> {
         let url = compose_url(&self.config,
             &f"/indexes/{self.config.index_uid}/documents/{id}");
-        let _ = delete(&self.http, &self.config, &url).await?;
+        let _ = request(&self.http, &self.config, Method.Delete, url, Maybe.None).await?;
         Result.Ok(())
     }
 
@@ -129,7 +122,8 @@ implement<C: HttpClient> SearchIndex for MeiliClient<C> {
         body_obj.insert("filter".to_text(), json_string(filter_to_text(filter)));
         let url = compose_url(&self.config,
             &f"/indexes/{self.config.index_uid}/documents/delete");
-        let resp = post_json(&self.http, &self.config, &url, &json_object(body_obj)).await?;
+        let body = json_object(body_obj);
+        let resp = request(&self.http, &self.config, Method.Post, url, Maybe.Some(&body)).await?;
         // The server returns { "taskUid": <n>, ... } — we surface 0
         // because the actual deleted-count requires polling
         // /tasks/<n>. Callers that need an exact count call
@@ -142,13 +136,13 @@ implement<C: HttpClient> SearchIndex for MeiliClient<C> {
         let body = config_to_json(config);
         let url = compose_url(&self.config,
             &f"/indexes/{self.config.index_uid}/settings");
-        let _ = patch_json(&self.http, &self.config, &url, &body).await?;
+        let _ = request(&self.http, &self.config, Method.Patch, url, Maybe.Some(&body)).await?;
         Result.Ok(())
     }
 
     async fn health(&self) -> Result<(), SearchError> {
         let url = compose_url(&self.config, "/health");
-        let _ = get(&self.http, &self.config, &url).await?;
+        let _ = request(&self.http, &self.config, Method.Get, url, Maybe.None).await?;
         Result.Ok(())
     }
 }
@@ -160,8 +154,8 @@ implement<C: HttpClient> SearchIndex for MeiliClient<C> {
 fn build_search_body(q: &SearchQuery) -> JsonValue {
     let mut obj: JsonMap = JsonMap.new();
     obj.insert("q".to_text(), json_string(q.q.clone()));
-    obj.insert("limit".to_text(), json_number(q.limit as Float));
-    obj.insert("offset".to_text(), json_number(q.offset as Float));
+    obj.insert("limit".to_text(), json_int(q.limit));
+    obj.insert("offset".to_text(), json_int(q.offset));
     if let Maybe.Some(filter) = &q.filter {
         obj.insert("filter".to_text(), json_string(filter_to_text(filter)));
     }
@@ -180,24 +174,36 @@ fn build_search_body(q: &SearchQuery) -> JsonValue {
         obj.insert("sort".to_text(), json_array(arr));
     }
     if !q.facets.is_empty() {
-        let mut arr: List<JsonValue> = List.with_capacity(q.facets.len());
-        let mut i: Int = 0;
-        while i < q.facets.len() { arr.push(json_string(q.facets[i].clone())); i = i + 1; }
-        obj.insert("facets".to_text(), json_array(arr));
+        obj.insert("facets".to_text(), text_list_to_json(&q.facets));
     }
     if !q.fields.is_empty() {
-        let mut arr: List<JsonValue> = List.with_capacity(q.fields.len());
-        let mut i: Int = 0;
-        while i < q.fields.len() { arr.push(json_string(q.fields[i].clone())); i = i + 1; }
-        obj.insert("attributesToRetrieve".to_text(), json_array(arr));
+        obj.insert("attributesToRetrieve".to_text(), text_list_to_json(&q.fields));
     }
     if !q.highlight.is_empty() {
-        let mut arr: List<JsonValue> = List.with_capacity(q.highlight.len());
-        let mut i: Int = 0;
-        while i < q.highlight.len() { arr.push(json_string(q.highlight[i].clone())); i = i + 1; }
-        obj.insert("attributesToHighlight".to_text(), json_array(arr));
+        obj.insert("attributesToHighlight".to_text(), text_list_to_json(&q.highlight));
     }
     json_object(obj)
+}
+
+@test
+fn test_query_encodes_integer_pagination_and_selected_attributes() {
+    let query = SearchQuery {
+        q: "rust", filter: Maybe.None,
+        sort: [SortSpec { field: "score", direction: SortDirection.Desc },
+               SortSpec { field: "id", direction: SortDirection.Asc }],
+        facets: ["topic"], limit: 1000, offset: 9007199254740993,
+        fields: ["id", "title"], highlight: ["title"],
+    };
+    let body = build_search_body(&query);
+    let obj = body.as_object().unwrap();
+    assert_eq(obj.get("limit").unwrap().as_int().unwrap(), 1000);
+    assert_eq(obj.get("offset").unwrap().as_int().unwrap(), 9007199254740993);
+    assert_eq(obj.get("q").unwrap().as_string().unwrap(), "rust");
+    assert(!obj.contains_key("filter"));
+    assert_eq(encode(&obj.get("sort").unwrap()), "[\"score:desc\",\"id:asc\"]");
+    assert_eq(encode(&obj.get("facets").unwrap()), "[\"topic\"]");
+    assert_eq(encode(&obj.get("attributesToRetrieve").unwrap()), "[\"id\",\"title\"]");
+    assert_eq(encode(&obj.get("attributesToHighlight").unwrap()), "[\"title\"]");
 }
 
 // =============================================================================
@@ -343,55 +349,83 @@ fn documents_to_json_array(docs: &List<Document>) -> JsonValue {
 // Response parsing
 // =============================================================================
 
-fn parse_search_results(v: &JsonValue) -> Result<SearchResults, SearchError> {
-    let obj = v.as_object()
-        .ok_or_else(|| SearchError.Backend("response not object".to_text()))?;
-    let hits_arr = obj.get("hits").and_then(|x| x.as_array())
-        .ok_or_else(|| SearchError.Backend("response.hits missing".to_text()))?;
-    let mut hits: List<SearchHit> = List.with_capacity(hits_arr.len());
-    let mut i: Int = 0;
-    while i < hits_arr.len() {
-        let hit_obj = hits_arr[i].as_object()
-            .ok_or_else(|| SearchError.Backend(f"hits[{i}] not object"))?;
-        let id = hit_obj.get("id").and_then(|v| v.as_string())
-            .unwrap_or_else(|| "".to_text());
-        let score = hit_obj.get("_score").and_then(|v| v.as_number());
-        let formatted = hit_obj.get("_formatted").cloned();
-        hits.push(SearchHit {
-            id,
-            document: hits_arr[i].clone(),
-            score,
-            formatted,
-        });
-        i = i + 1;
+fn result_count(obj: &JsonMap, key: Text) -> Result<Int { >= 0 }, SearchError> {
+    match obj.get(key.clone()) {
+        Maybe.Some(JsonValue.JsonInt(n)) if n >= 0 => Result.Ok(n),
+        _ => Result.Err(SearchError.Backend(f"expected a nonnegative integer at {key}")),
     }
-    let estimated_total = obj.get("estimatedTotalHits").and_then(|v| v.as_int())
-        .or_else(|| obj.get("totalHits").and_then(|v| v.as_int()))
-        .unwrap_or(hits.len());
-    let offset = obj.get("offset").and_then(|v| v.as_int()).unwrap_or(0);
-    let processing_ms = obj.get("processingTimeMs").and_then(|v| v.as_int()).unwrap_or(0);
+}
 
+fn parse_search_results(value: JsonValue) -> Result<SearchResults, SearchError> {
+    let mut obj = match value {
+        JsonValue.JsonObject(fields) => fields,
+        _ => return Result.Err(SearchError.Backend("response must be an object")),
+    };
+    let items = match obj.remove("hits") {
+        Maybe.Some(JsonValue.JsonArray(items)) => items,
+        _ => return Result.Err(SearchError.Backend("response.hits must be an array")),
+    };
+    let mut hits: List<SearchHit> = List.with_capacity(items.len());
+    for document in items {
+        let fields = match document.as_object() {
+            Maybe.Some(fields) => fields,
+            Maybe.None => return Result.Err(SearchError.Backend("search hit must be an object")),
+        };
+        let id = match fields.get("id") {
+            Maybe.Some(JsonValue.JsonString(id)) => id,
+            Maybe.Some(JsonValue.JsonInt(id)) => id.to_text(),
+            _ => return Result.Err(SearchError.Backend("search hit needs a string or integer id")),
+        };
+        let score = fields.get("_rankingScore").and_then(|v| v.as_float());
+        let formatted = fields.get("_formatted");
+        hits.push(SearchHit { id, document, score, formatted });
+    }
     let mut facets: List<FacetDistribution> = List.new();
-    if let Maybe.Some(fd_obj) = obj.get("facetDistribution").and_then(|v| v.as_object()) {
-        for (field, dist_v) in fd_obj.iter() {
-            if let Maybe.Some(dist_obj) = dist_v.as_object() {
-                let mut values: List<(Text, Int)> = List.new();
-                for (val, count_v) in dist_obj.iter() {
-                    if let Maybe.Some(n) = count_v.as_int() {
-                        values.push((val.clone(), n));
+    match obj.remove("facetDistribution") {
+        Maybe.Some(JsonValue.JsonObject(distribution)) => {
+            for (field, counts) in distribution {
+                match counts {
+                    JsonValue.JsonObject(entries) => {
+                        let mut values: List<(Text, Int)> = List.with_capacity(entries.len());
+                        for (name, count) in entries {
+                            match count {
+                                JsonValue.JsonInt(n) if n >= 0 => values.push((name, n)),
+                                _ => return Result.Err(SearchError.Backend("invalid facet count")),
+                            }
+                        }
+                        facets.push(FacetDistribution { field, values });
                     }
+                    _ => return Result.Err(SearchError.Backend("facet values must be an object")),
                 }
-                facets.push(FacetDistribution { field: field.clone(), values });
             }
         }
+        Maybe.None | Maybe.Some(JsonValue.JsonNull) => {}
+        _ => return Result.Err(SearchError.Backend("facetDistribution must be an object")),
     }
+    let total_key = if obj.contains_key("estimatedTotalHits") { "estimatedTotalHits" } else { "totalHits" };
     Result.Ok(SearchResults {
         hits,
-        estimated_total_hits: estimated_total,
-        offset,
+        estimated_total_hits: result_count(&obj, total_key)?,
+        offset: result_count(&obj, "offset")?,
         facets,
-        processing_ms,
+        processing_ms: result_count(&obj, "processingTimeMs")?,
     })
+}
+
+@test
+fn test_results_preserve_hit_identity_and_validate_counts() {
+    let json = decode(&"{\"hits\":[{\"id\":2770,\"_rankingScore\":0.75,\"_formatted\":{\"name\":\"match\"}}],\"estimatedTotalHits\":9007199254740993,\"offset\":0,\"processingTimeMs\":12,\"facetDistribution\":{\"tag\":{\"verum\":7}}}").unwrap();
+    let page = parse_search_results(json).unwrap();
+    assert_eq(page.hits[0].id, "2770");
+    assert(page.hits[0].score.unwrap() == 0.75, "the ranking score is 0.75");
+    assert(page.hits[0].formatted.is_some(), "the backend supplied highlighted fields");
+    assert(page.estimated_total_hits == 9007199254740993, "the estimated hit count retains all integer bits");
+    assert_eq(page.facets[0].field, "tag");
+    assert_eq(page.facets[0].values[0].1, 7);
+    let negative = decode(&"{\"hits\":[],\"estimatedTotalHits\":0,\"offset\":-1,\"processingTimeMs\":0}").unwrap();
+    assert(parse_search_results(negative).is_err(), "negative pagination must be refused");
+    let missing_id = decode(&"{\"hits\":[{}],\"estimatedTotalHits\":1,\"offset\":0,\"processingTimeMs\":0}").unwrap();
+    assert(parse_search_results(missing_id).is_err(), "a hit without an identifier must be refused");
 }
 
 // =============================================================================
@@ -408,93 +442,34 @@ fn compose_url(cfg: &MeiliConfig, path: &Text) -> Text {
     }
 }
 
-fn auth_headers(cfg: &MeiliConfig, content_type: Maybe<&Text>) -> Map<Text, Text> {
-    let mut h: Map<Text, Text> = Map.new();
-    h.insert("authorization".to_text(), f"Bearer {cfg.api_key}");
-    h.insert("user-agent".to_text(), "verum-meilisearch/0.1".to_text());
-    h.insert("accept".to_text(), "application/json".to_text());
-    if let Maybe.Some(ct) = content_type {
-        h.insert("content-type".to_text(), ct.to_text());
-    }
-    h
-}
-
-async fn get<C: HttpClient>(
-    http: &C, cfg: &MeiliConfig, url: &Text,
+async fn request<C: HttpClient>(
+    http: &C, cfg: &MeiliConfig, method: Method, url: Text, body: Maybe<&JsonValue>,
 ) -> Result<JsonValue, SearchError> {
-    let req = Request {
-        method:  Method.Get,
-        url:     url.clone(),
-        version: Version.Http11,
-        headers: auth_headers(cfg, Maybe.None),
-        body:    List.new(),
+    let req = Request.new(method, url)
+        .header("authorization", &f"Bearer {cfg.api_key}")
+        .header("user-agent", "verum-meilisearch/0.1")
+        .header("accept", "application/json");
+    let req = match body {
+        Maybe.Some(json) => req.body_json(encode(json)),
+        Maybe.None => req,
     };
-    let resp = http.send(&req).await
-        .map_err(|e| SearchError.Network(f"{e}"))?;
-    handle_response(resp).await
+    let response = http.send(req).await.map_err(|e| SearchError.Network(f"{e}"))?;
+    handle_response(response)
 }
 
-async fn delete<C: HttpClient>(
-    http: &C, cfg: &MeiliConfig, url: &Text,
-) -> Result<JsonValue, SearchError> {
-    let req = Request {
-        method:  Method.Delete,
-        url:     url.clone(),
-        version: Version.Http11,
-        headers: auth_headers(cfg, Maybe.None),
-        body:    List.new(),
-    };
-    let resp = http.send(&req).await
-        .map_err(|e| SearchError.Network(f"{e}"))?;
-    handle_response(resp).await
-}
-
-async fn post_json<C: HttpClient>(
-    http: &C, cfg: &MeiliConfig, url: &Text, body: &JsonValue,
-) -> Result<JsonValue, SearchError> {
-    let body_bytes = encoding.json.encode(body).as_bytes().to_list();
-    let req = Request {
-        method:  Method.Post,
-        url:     url.clone(),
-        version: Version.Http11,
-        headers: auth_headers(cfg, Maybe.Some("application/json")),
-        body:    body_bytes,
-    };
-    let resp = http.send(&req).await
-        .map_err(|e| SearchError.Network(f"{e}"))?;
-    handle_response(resp).await
-}
-
-async fn patch_json<C: HttpClient>(
-    http: &C, cfg: &MeiliConfig, url: &Text, body: &JsonValue,
-) -> Result<JsonValue, SearchError> {
-    let body_bytes = encoding.json.encode(body).as_bytes().to_list();
-    let req = Request {
-        method:  Method.Patch,
-        url:     url.clone(),
-        version: Version.Http11,
-        headers: auth_headers(cfg, Maybe.Some("application/json")),
-        body:    body_bytes,
-    };
-    let resp = http.send(&req).await
-        .map_err(|e| SearchError.Network(f"{e}"))?;
-    handle_response(resp).await
-}
-
-async fn handle_response(resp: Response) -> Result<JsonValue, SearchError> {
-    if resp.status.is_404() {
-        return Result.Err(SearchError.IndexNotFound("404".to_text()));
+fn handle_response(response: Response) -> Result<JsonValue, SearchError> {
+    let status = response.status_code();
+    if status.code() == 404 {
+        return Result.Err(SearchError.IndexNotFound("404"));
     }
-    if !resp.status.is_success() {
-        let text = Text.from_utf8(resp.body.as_slice())
-            .unwrap_or_else(|_| f"<{resp.body.len()} bytes>");
-        return Result.Err(SearchError.Backend(f"HTTP {resp.status} body={text}"));
+    if !status.is_success() {
+        return Result.Err(SearchError.Backend(f"HTTP {status.code()} body={response.body_text()}"));
     }
-    if resp.body.is_empty() {
-        return Result.Ok(JsonValue.JsonNull);
-    }
-    encoding.json.decode(resp.body.as_slice())
-        .map_err(|e| SearchError.Backend(f"json: {e}"))
+    let bytes = response.body_bytes();
+    if bytes.len() == 0 { return Result.Ok(JsonValue.JsonNull); }
+    let text = Text.from_utf8(bytes)
+        .map_err(|_| SearchError.Backend("response is not valid UTF-8"))?;
+    decode(&text).map_err(|e| SearchError.Backend(f"json: {e}"))
 }
 
 // =============================================================================
@@ -512,19 +487,23 @@ pub async fn wait_for_task<C: HttpClient>(
     let url = compose_url(&client.config, &f"/tasks/{task_uid}");
     let mut elapsed: Int = 0;
     while elapsed < timeout_s {
-        let v = get(&client.http, &client.config, &url).await?;
-        let status = v.as_object()
-            .and_then(|o| o.get("status"))
-            .and_then(|s| s.as_string())
-            .unwrap_or_else(|| "".to_text());
+        let v = request(&client.http, &client.config, Method.Get, url.clone(), Maybe.None).await?;
+        let status = match v {
+            JsonValue.JsonObject(fields) => match fields.get("status") {
+                Maybe.Some(JsonValue.JsonString(status)) => status,
+                _ => return Result.Err(SearchError.Backend("task response needs a status")),
+            },
+            _ => return Result.Err(SearchError.Backend("task response must be an object")),
+        };
         match status.as_str() {
             "succeeded" => return Result.Ok(()),
             "failed"    => return Result.Err(SearchError.Backend("task failed".to_text())),
             "canceled"  => return Result.Err(SearchError.Backend("task canceled".to_text())),
-            _ => {
+            "enqueued" | "processing" => {
                 sleep_secs(1).await;
                 elapsed = elapsed + 1;
             }
+            _ => return Result.Err(SearchError.Backend(f"unknown task status {status}")),
         }
     }
     Result.Err(SearchError.Backend(f"task {task_uid} did not complete within {timeout_s}s"))
