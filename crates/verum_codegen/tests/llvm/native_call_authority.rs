@@ -469,6 +469,36 @@ fn native_argument_conversions_never_reuse_an_unchanged_register_fact() {
 }
 
 #[test]
+fn address_word_receipts_require_the_original_register_and_full_target_width() {
+    use crate::llvm::target_settings::TargetSettings;
+    let context = Context::create();
+    let module = context.create_module("address_word");
+    let i64_type = context.i64_type();
+    let ptr_type = context.ptr_type(verum_llvm::AddressSpace::default());
+    let function = module.add_function("probe", context.void_type().fn_type(&[i64_type.into(), ptr_type.into()], false), None);
+    let builder = context.create_builder();
+    builder.position_at_end(context.append_basic_block(function, "entry"));
+    let input = function.get_first_param().unwrap().into_int_value();
+    let pointer = function.get_nth_param(1).unwrap().into_pointer_value();
+    let as_pointer = builder.build_int_to_ptr(input, ptr_type, "as_pointer").unwrap();
+    let as_word = builder.build_ptr_to_int(pointer, i64_type, "as_word").unwrap();
+    let changed = builder.build_int_add(input, i64_type.const_int(8, false), "offset").unwrap();
+    let changed_pointer = builder.build_int_to_ptr(changed, ptr_type, "changed_pointer").unwrap();
+    builder.build_return(None).unwrap();
+    let original = ArgumentView::Register(7);
+    for (triple, expected) in [
+        ("x86_64-unknown-linux-gnu", original),
+        ("i686-unknown-linux-gnu", ArgumentView::Adjusted(7)),
+    ] {
+        let machine = TargetSettings::resolve(Some(triple), None, None).unwrap().machine().unwrap();
+        assert_eq!(original.after_coercion(input.into(), as_pointer.into(), Some(&machine)), expected);
+        assert_eq!(original.after_coercion(pointer.into(), as_word.into(), Some(&machine)), expected);
+        assert_eq!(original.after_coercion(input.into(), changed_pointer.into(), Some(&machine)), ArgumentView::Adjusted(7));
+    }
+    assert_eq!(original.after_coercion(input.into(), as_pointer.into(), None), ArgumentView::Adjusted(7));
+}
+
+#[test]
 fn retained_abi_attributes_do_not_claim_a_transparent_parameter_or_result_adapter() {
     use verum_llvm::attributes::{Attribute, AttributeLoc};
     let vbc = compile(

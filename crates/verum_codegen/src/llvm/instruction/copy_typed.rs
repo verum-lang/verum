@@ -2008,6 +2008,13 @@ pub(super) fn lower<'ctx>(
             _ => break,
         }
     }
+    // Text copy reads the source descriptor even when its shared reference
+    // arrived as a projected field cell. Keep the original reference intact.
+    let source = if matches!(plan.nodes[root.0], CopyNode::Text) {
+        ctx.reference_value_view(src.0, source)?
+    } else {
+        source
+    };
     // A structural copy can invoke declared retain code, whose writes are
     // outside the local environment producer proof.
     ctx.clear_callable_producers();

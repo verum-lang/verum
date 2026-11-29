@@ -865,8 +865,12 @@ consume the object value.
 Actual argument positions and adaptations govern parameter composition. A
 callee that only consumes an object value may receive a temporary loaded view
 of a proved slot. Forwarding, mutable-cell and mixed-use parameters keep the
-original operand. Field-address sidecars are included at the use site; ABI
-coercions remain Unknown. `GetF` results are Unknown because a record field can
+original operand. Field-address sidecars are included at the use site. A direct
+cast between a 64-bit word and a default-address-space pointer preserves the
+carrier when the selected target has 64-bit pointers and the emitted cast
+uses that exact word. Numeric conversions and address arithmetic remain
+Unknown. Copying a borrowed `Text` or observing its bytes consumes the
+descriptor through this same proof. `GetF` results are Unknown because a record field can
 itself contain a reference. Existing eager returned-slot and payload loads are
 recorded as already adapted and cannot be reclassified as the raw slot by this
 consumer. This unit does not certify or replace all older normalization paths.

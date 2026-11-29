@@ -646,6 +646,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             let mut write: Option<(Reg, R)> = None;
             let mut written_cell = Some(false);
             let mut written_origin = None;
+            let reads_text_object = matches!(instruction, I::TextExtended { sub_op, .. }
+                if matches!(TextSubOpcode::from_byte(*sub_op), Some(TextSubOpcode::Copy | TextSubOpcode::AsBytes)))
+                || matches!(instruction, I::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. });
             let mut use_input = |reg: Reg, demand: u8, state: &State| {
                 if let Some(origins) = state.parameter_origins.get(&reg.0) {
                     for &origin in origins {
@@ -654,8 +657,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 } else if demand == 1 && state.registers.get(&reg.0).is_some_and(|value| {
                     value.permits_object_view()
                         || (matches!(value, R::ReadOnlyFieldSlot | R::SharedLocalSlot)
-                            && matches!(instruction, I::Deref { .. } | I::GetF { .. } | I::IsVar { .. }
-                                | I::GetVariantData { .. } | I::GetVariantDataRef { .. } | I::AsVar { .. }))
+                            && (reads_text_object || matches!(instruction, I::Deref { .. } | I::GetF { .. } | I::IsVar { .. }
+                                | I::GetVariantData { .. } | I::GetVariantDataRef { .. } | I::AsVar { .. })))
                 }) {
                     let indexed = matches!(state.registers.get(&reg.0), Some(R::IndexedSlot));
                     value_inputs.entry(pc).or_default().insert(reg.0, indexed);
@@ -687,6 +690,17 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::AtomicLoad { dst, ptr, .. } => {
                     use_input(*ptr, 2, &state);
                     write = Some((*dst, R::Value));
+                }
+                I::CbgrExtended { sub_op, operands }
+                    if *sub_op == verum_vbc::instruction::CbgrSubOpcode::SliceLen.to_byte() =>
+                {
+                    let Ok([dst, slice]) = super::instruction::exact_operand_registers(operands) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    // The emitted slice classifier only reads its input. Its
+                    // different slice layouts still require the original word.
+                    use_input(slice, 8, &state);
+                    write = Some((dst, R::Value));
                 }
                 I::CbgrExtended { sub_op, operands }
                     if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefListElement.to_byte() =>
@@ -785,19 +799,24 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     write = Some((dst, value));
                 }
                 I::TextExtended { sub_op, operands }
-                    if TextSubOpcode::from_byte(*sub_op)
+                    if reads_text_object || TextSubOpcode::from_byte(*sub_op)
                         .is_some_and(|op| op.meta().category == TextCategory::ConvertToText) =>
                 {
-                    let mut pos = 0;
-                    let mut reg = || verum_vbc::encoding::decode_reg(operands, &mut pos);
-                    let (Ok(dst), Ok(src)) = (reg(), reg()) else {
+                    let Ok([dst, src]) = super::instruction::exact_operand_registers(operands) else {
                         return BodyFacts::unknown(instructions.len());
                     };
-                    if pos != operands.len() { return BodyFacts::unknown(instructions.len()); }
-                    use_input(src, 8, &state);
+                    let reads_descriptor = reads_text_object && sites.get(&pc)
+                        .is_some_and(|site| site.contains(&ReferenceSiteKind::ValueInput(src.0)));
+                    use_input(src, if reads_descriptor { 1 } else { 8 }, &state);
                     write = Some((dst, R::Value));
                 }
                 I::Assert { cond, .. } => use_input(*cond, 8, &state),
+                I::CloneTyped { dst, src, .. } if reads_text_object && sites.get(&pc)
+                    .is_some_and(|site| site.contains(&ReferenceSiteKind::ValueInput(src.0))) =>
+                {
+                    use_input(*src, 1, &state);
+                    write = Some((*dst, R::Value));
+                }
                 I::CloneTyped { dst, src, type_ref } => {
                     use_input(*src, 4, &state);
                     if verum_vbc::drop_plan::has_trivial_cleanup(type_ref) {

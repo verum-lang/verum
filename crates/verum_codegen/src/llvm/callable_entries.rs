@@ -9,10 +9,7 @@ use std::cell::RefCell;
 use verum_common::{List, Map, Set};
 use verum_llvm::{
     module::{Linkage, Module},
-    values::{
-        AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue,
-        InstructionOpcode,
-    },
+    values::FunctionValue,
 };
 use verum_vbc::{FunctionId, Instruction, Reg, TypeRef, module::FunctionDescriptor};
 
@@ -91,35 +88,6 @@ impl<'ctx> CallableEntries<'ctx> {
         self.pending.push((id, inputs, places, entry));
         Ok(entry)
     }
-}
-
-/// Only the same carrier word, or its lossless native ptr/i64 ABI cast, can
-/// deliver a formation. Loading a referenced cell or adapting a scalar cannot.
-pub(super) fn carrier_register<'ctx>(
-    view: super::native_call::ArgumentView,
-    before: BasicValueEnum<'ctx>,
-    after: BasicMetadataValueEnum<'ctx>,
-) -> Option<Reg> {
-    let super::native_call::ArgumentView::Register(reg) = view else {
-        return None;
-    };
-    let after = BasicValueEnum::try_from(after).ok()?;
-    let word = |value: BasicValueEnum| {
-        value.is_pointer_value()
-            || value.is_int_value() && value.into_int_value().get_type().get_bit_width() == 64
-    };
-    if !word(before) || !word(after) {
-        return None;
-    }
-    if before.as_value_ref() == after.as_value_ref() {
-        return Some(Reg(reg));
-    }
-    let cast = after.as_instruction_value()?;
-    (matches!(
-        cast.get_opcode(),
-        InstructionOpcode::PtrToInt | InstructionOpcode::IntToPtr
-    ) && cast.get_operand(0)?.value()?.as_value_ref() == before.as_value_ref())
-    .then_some(Reg(reg))
 }
 
 pub(super) fn select_call<'ctx>(

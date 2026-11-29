@@ -7,7 +7,8 @@ use verum_common::{List, Map, Text};
 use verum_llvm::{
     module::Module,
     values::{
-        AnyValue, AsValueRef, BasicMetadataValueEnum, BasicValueEnum, CallSiteValue, FunctionValue,
+        AnyValue, AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, CallSiteValue,
+        FunctionValue, InstructionOpcode,
     },
 };
 
@@ -23,15 +24,18 @@ pub(crate) enum ArgumentView {
 }
 
 impl ArgumentView {
-    /// A conversion is not evidence that the original register's representation
-    /// survived. Keep the emitted operand, but require an explicit future
-    /// adapter rule before substituting its original register fact.
+    /// An integral pointer and a register word carry the same address only
+    /// across a direct cast at the selected target's full pointer width.
     pub(crate) fn after_coercion(
         self,
-        before: BasicValueEnum<'_>,
+        before: BasicMetadataValueEnum<'_>,
         after: BasicMetadataValueEnum<'_>,
+        target: Option<&verum_llvm::targets::TargetMachine>,
     ) -> Self {
         if before.as_value_ref() == after.as_value_ref() {
+            return self;
+        }
+        if matches!(self, Self::Register(_)) && preserves_address_word(before, after, target) {
             return self;
         }
         self.opaque()
@@ -48,10 +52,40 @@ impl ArgumentView {
     }
 }
 
+fn preserves_address_word(
+    before: BasicMetadataValueEnum<'_>,
+    after: BasicMetadataValueEnum<'_>,
+    target: Option<&verum_llvm::targets::TargetMachine>,
+) -> bool {
+    let (Ok(before), Ok(after)) = (BasicValueEnum::try_from(before), BasicValueEnum::try_from(after)) else {
+        return false;
+    };
+    let Some(cast) = after.as_instruction_value() else { return false; };
+    let (word, address) = match (cast.get_opcode(), before, after) {
+        (InstructionOpcode::IntToPtr, BasicValueEnum::IntValue(word), BasicValueEnum::PointerValue(address))
+        | (InstructionOpcode::PtrToInt, BasicValueEnum::PointerValue(address), BasicValueEnum::IntValue(word)) => (word, address),
+        _ => return false,
+    };
+    word.get_type().get_bit_width() == 64
+        && address.get_type().get_address_space() == verum_llvm::AddressSpace::default()
+        && cast.get_operand(0).and_then(|operand| operand.value())
+            .is_some_and(|input| input.as_value_ref() == before.as_value_ref())
+        && target.is_some_and(|machine| machine.get_target_data().get_pointer_byte_size(None) == 8)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct NativeArgument<'ctx> {
     pub view: ArgumentView,
     pub value: BasicMetadataValueEnum<'ctx>,
+}
+
+impl NativeArgument<'_> {
+    pub(super) fn carrier_register(&self) -> Option<verum_vbc::Reg> {
+        let ArgumentView::Register(register) = self.view else { return None; };
+        let word = BasicValueEnum::try_from(self.value).ok()?;
+        (word.is_pointer_value() || word.is_int_value() && word.into_int_value().get_type().get_bit_width() == 64)
+            .then_some(verum_vbc::Reg(register))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

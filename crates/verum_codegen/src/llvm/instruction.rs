@@ -11013,8 +11013,9 @@ fn declared_call_arguments<'ctx>(
             }
             None => value.into(), // Declared variadic tail.
         };
-        callable_args.push(super::callable_entries::carrier_register(view, value, adapted));
-        receipts.push(NativeArgument { view: view.after_coercion(value, adapted), value: adapted });
+        let argument = NativeArgument { view: view.after_coercion(value.into(), adapted, ctx.target_machine), value: adapted };
+        callable_args.push(argument.carrier_register());
+        receipts.push(argument);
         values.push(adapted);
     }
     let target = super::callable_entries::select_call(ctx, function, declaration, callable_args.into_iter())?;
@@ -15709,14 +15710,11 @@ fn lower_call_method<'ctx>(
                             .or_llvm_err()?;
                         if object_dispatch.is_some() {
                             use super::native_call::{ArgumentView, NativeArgument, ResultView};
-                            use verum_llvm::values::AsValueRef;
                             let registers = std::iter::once(receiver.0)
                                 .chain((0..args.count).map(|i| args.start.0 + u16::from(i)));
                             let arguments = registers.zip(arg_vals.iter()).zip(call_args.iter())
                                 .map(|((reg, original), actual)| NativeArgument {
-                                    view: if original.as_value_ref() == actual.as_value_ref() {
-                                        ArgumentView::Register(reg)
-                                    } else { ArgumentView::Adjusted(reg) },
+                                    view: ArgumentView::Register(reg).after_coercion(*original, *actual, ctx.target_machine),
                                     value: *actual,
                                 }).collect();
                             let receipt = ctx.record_native_call(dst.0, result, arguments);
@@ -20930,13 +20928,12 @@ fn lower_selected_method<'ctx>(
     }
 
     let views_to_pass = if param_count == args.count as usize { &all_views.as_slice()[1..] } else { all_views.as_slice() };
-    let native_arguments = views_to_pass.iter().zip(values_to_pass).zip(call_args.iter()).map(|((view, before), value)| {
-        super::native_call::NativeArgument { view: view.after_coercion(*before, *value), value: *value }
+    let native_arguments: verum_common::List<_> = views_to_pass.iter().zip(values_to_pass).zip(call_args.iter()).map(|((view, before), value)| {
+        super::native_call::NativeArgument { view: view.after_coercion((*before).into(), *value, ctx.target_machine), value: *value }
     }).collect();
 
     let llvm_fn = if let Some(declaration) = declaration {
-        let registers = views_to_pass.iter().zip(values_to_pass).zip(call_args.iter())
-            .map(|((view, before), after)| super::callable_entries::carrier_register(*view, *before, *after));
+        let registers = native_arguments.iter().map(super::native_call::NativeArgument::carrier_register);
         super::callable_entries::select_call(ctx, llvm_fn, declaration, registers)?
     } else { llvm_fn };
     let call_site = ctx
@@ -21363,7 +21360,7 @@ fn read_reg_varlen(operands: &[u8], pos: &mut usize) -> Result<u16> {
 /// of varint-encoded register numbers ≥128 — silently miscompiling
 /// any function with 128+ live registers.
 #[inline]
-fn exact_operand_registers<const N: usize>(operands: &[u8]) -> Result<[Reg; N]> {
+pub(super) fn exact_operand_registers<const N: usize>(operands: &[u8]) -> Result<[Reg; N]> {
     let mut registers = [Reg(0); N];
     let mut offset = 0;
     for register in &mut registers {
@@ -24025,12 +24022,9 @@ fn lower_text_extended<'ctx>(
             // simply reuse the stored ptr/len. The helper `verum_text_get_ptr`
             // substitutes an empty-string pointer for nulls to keep downstream
             // byte reads safe.
-            if operands.len() < 2 {
-                return Ok(());
-            }
-            let dst = op_reg(operands, 0);
-            let text_reg = op_reg(operands, 1);
-            let text_val = ctx.get_register(text_reg)?;
+            let [dst, source] = exact_operand_registers(operands)?;
+            let text = ctx.get_register(source.0)?;
+            let text_val = ctx.reference_value_view(source.0, text)?;
             let module = ctx.get_module();
             let i64_ty = ctx.types().i64_type();
             let ptr_ty = ctx.types().ptr_type();
@@ -24089,8 +24083,8 @@ fn lower_text_extended<'ctx>(
                 &[ptr_as_i64.into(), len_val.into()],
                 TypeId::BYTE_SLICE.0,
             )?;
-            ctx.set_register(dst, slice_ptr.into());
-            ctx.mark_slice_register(dst);
+            ctx.set_register(dst.0, slice_ptr.into());
+            ctx.mark_slice_register(dst.0);
             Ok(())
         }
         _ => {
@@ -25705,15 +25699,11 @@ fn lower_cbgr_extended<'ctx>(
             // (0) for `&list[..]` views. The classifier discriminates
             // at RUNTIME (word0 header vs data-pointer plausibility),
             // mirroring the interpreter's value-kind dispatch.
-            if operands.len() < 2 {
-                return Ok(());
-            }
-            let dst = op_reg(operands, 0);
-            let src_reg = op_reg(operands, 1);
-            let fat_ref = ctx.get_register(src_reg)?;
+            let [dst, source] = exact_operand_registers(operands)?;
+            let fat_ref = ctx.get_register(source.0)?;
             let fat_ref_ptr = as_ptr(ctx, fat_ref, "fat_ref_ptr")?;
             let (_data, len, _elem) = emit_container_view(ctx, fat_ref_ptr, "slen")?;
-            ctx.set_register(dst, len.into());
+            ctx.set_register(dst.0, len.into());
             Ok(())
         }
         0x06 | 0x07 => {
