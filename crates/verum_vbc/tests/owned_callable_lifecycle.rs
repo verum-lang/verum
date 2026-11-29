@@ -23,10 +23,13 @@ fn wrap(callback: fn() -> Int) -> fn() -> Int { || callback() }
 "#;
 
 fn compile(source: &str, unit: bool) -> VbcModule {
-    let source = format!("{DECLARATIONS}\n{source}");
-    let ast = Parser::new(&source).parse_module().unwrap();
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("owned_callables"));
     canonical_drop::initialize(&mut codegen);
+    compile_source(&mut codegen, &format!("{DECLARATIONS}\n{source}"), unit)
+}
+
+fn compile_source(codegen: &mut VbcCodegen, source: &str, unit: bool) -> VbcModule {
+    let ast = Parser::new(source).parse_module().unwrap();
     if unit {
         codegen.collect_unit_declarations(&[&ast]).unwrap();
         codegen.compile_unit_items(&[&ast], ItemFailurePolicy::Strict).unwrap();
@@ -120,6 +123,34 @@ fn callable_field_binding_retains_the_environment_owned_by_the_record() {
 }
 
 #[test]
+fn a_returned_callback_table_keeps_its_capture_but_each_custom_record_runs_drop() {
+    check(r#"
+        type Table is { call: fn() -> Int };
+        type Stored is { table: Table };
+        type StoredPayload is { payload: Payload };
+        fn store(input: Table) -> Stored { Stored { table: input } }
+        fn store_payload(input: Payload) -> StoredPayload { StoredPayload { payload: input } }
+        fn probe() -> Int {
+            let mut count = Count { value: 0 };
+            {
+                let kept = store(Table { call: make(&mut count) });
+                if count.value != 1 || (kept.table.call)() != 73 { return 10; }
+            }
+            if count.value != 2 { return 20; }
+            let mut copies = Count { value: 0 };
+            {
+                let kept = store_payload(Payload { count: &mut copies, value: 73 });
+                if copies.value != 1 { return 30; }
+            }
+            if copies.value != 2 { return 40; }
+            let mut last = Count { value: 0 };
+            if invoke(make(&mut last)) != 73 || last.value != 2 { return 50; }
+            73
+        }
+    "#);
+}
+
+#[test]
 fn an_earlier_field_destructor_observes_the_not_yet_retired_sibling() {
     check(r#"
         type Watch is { sibling: &Int, count: &mut Count };
@@ -142,7 +173,12 @@ fn an_earlier_field_destructor_observes_the_not_yet_retired_sibling() {
 #[test]
 fn owned_capture_instructions_require_their_declared_wire_version() {
     for unit in [false, true] {
-        let module = compile("fn probe()->Int {let value=73; let callback=||value; invoke(callback)}", unit);
+        // This floor predates later record layouts and typed closure calls.
+        // Construct and release an owned Int capture using only its own ABI.
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new("owned_callables"));
+        codegen.initialize();
+        let module = compile_source(&mut codegen,
+            "fn probe()->Int { let value=73; let callback=||value; value }", unit);
         let current = serialize_module(&module).unwrap();
         let floor = verum_vbc::format::OWNED_CLOSURE_ENVIRONMENT_VERSION;
         for minor in [floor - 1, floor] {
