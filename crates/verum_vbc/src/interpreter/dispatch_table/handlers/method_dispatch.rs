@@ -10566,6 +10566,12 @@ pub(super) fn dispatch_array_method(
         return Ok(Some(Value::from_i64(data as i64)));
     }
 
+    // These List operations produce independent owners. Their source bodies
+    // use the element's selected Clone implementation for each retained slot.
+    if header.type_id.is_list_like() && matches!(method, "skip" | "take" | "slice") {
+        return Ok(None);
+    }
+
     if matches!(method, "as_slice" | "as_mut_slice") {
         return Ok(super::cbgr::container_to_slice_fat_ref(state, receiver));
     }

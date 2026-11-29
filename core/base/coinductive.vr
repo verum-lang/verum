@@ -139,6 +139,7 @@ implement ProductivityResult {
 // =============================================================================
 
 /// A single observation: which destructor was applied + payload.
+@derive(Clone)
 public type Observation is {
     label: Text,
     payload: Text,
@@ -149,6 +150,7 @@ public fn observation(label: Text, payload: Text) -> Observation {
 }
 
 /// A finite trace of observations on a coinductive value.
+@derive(Clone)
 public type ObservationTrace is { steps: List<Observation> };
 
 public fn trace(steps: List<Observation>) -> ObservationTrace {
@@ -157,14 +159,7 @@ public fn trace(steps: List<Observation>) -> ObservationTrace {
 
 /// Take the first `n` observations of a trace.
 public fn trace_prefix(t: ObservationTrace, n: Int{>= 0}) -> ObservationTrace {
-    let mut out: List<Observation> = [];
-    let mut i: Int = 0;
-    let limit = if n < t.steps.len() { n } else { t.steps.len() };
-    while i < limit {
-        out.push(t.steps[i]);
-        i = i + 1;
-    }
-    trace(out)
+    t.prefix(n)
 }
 
 implement Observation {
@@ -207,7 +202,7 @@ implement ObservationTrace {
 
     /// Method form of [`trace_prefix`].
     public fn prefix(&self, n: Int{>= 0}) -> ObservationTrace {
-        trace_prefix(ObservationTrace { steps: self.steps.clone() }, n)
+        trace(self.steps.take(n))
     }
 }
 

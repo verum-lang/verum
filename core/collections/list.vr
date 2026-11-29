@@ -1540,10 +1540,8 @@ implement<T> List<T> {
         let mut out: List<T> = List.with_capacity(hi - lo);
         let mut i: Int = lo;
         while i < hi {
-            match self.get(i) {
-                Maybe.Some(item) => out.push(item.clone()),
-                Maybe.None => break,
-            }
+            let item: &T = &self[i];
+            out.push(item.clone());
             i = i + 1;
         }
         out

@@ -12,7 +12,7 @@ mount core.prelude.*;
 mount core.base.coinductive.{
     CorecursiveCall, corec_call, is_guarded,
     ProductivityResult, check_productivity,
-    Observation, observation,
+    Observation, observation, observations_equal,
     ObservationTrace, trace, trace_prefix,
 };
 mount core.collections.list.List;
@@ -123,6 +123,35 @@ fn regression_trace_prefix_zero_returns_empty_not_full() {
     ]);
     let p = trace_prefix(t, 0);
     assert_eq(p.steps.len(), 0);
+}
+
+@test
+fn regression_prefix_preserves_the_source_and_can_be_chained() {
+    let original = trace([observation("a", "one"), observation("b", "two"), observation("c", "three")]);
+    let first_two = original.prefix(2);
+    assert_eq(first_two.len(), 2);
+    assert_eq(first_two.prefix(1).len(), 1);
+    assert_eq(original.prefix(0).len(), 0);
+    assert_eq(original.prefix(90).len(), 3);
+    assert_eq(original.len(), 3);
+}
+
+fn independent_prefix() -> ObservationTrace {
+    let original = trace([observation("first", "one"), observation("second", "two")]);
+    original.prefix(2)
+}
+
+@test
+fn regression_prefix_owns_labels_and_payloads_after_the_source_exits() {
+    let copy = independent_prefix();
+    match copy.get(0) {
+        Maybe.Some(first) => assert(observations_equal(first, observation("first", "one"))),
+        Maybe.None => panic("first observation missing"),
+    }
+    match copy.get(1) {
+        Maybe.Some(second) => assert(observations_equal(second, observation("second", "two"))),
+        Maybe.None => panic("second observation missing"),
+    }
 }
 
 // =============================================================================

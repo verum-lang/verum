@@ -1,0 +1,40 @@
+mount core.prelude.*;
+mount core.base.protocols.Clone;
+mount core.collections.list.List;
+
+static mut SUBRANGE_CLONES: Int = 0;
+type SubrangeElement is { value: Int };
+
+implement Clone for SubrangeElement {
+    fn clone(&self) -> SubrangeElement {
+        unsafe { SUBRANGE_CLONES = SUBRANGE_CLONES + 1; }
+        SubrangeElement { value: self.value + 10 }
+    }
+}
+
+@test
+fn subranges_clone_each_selected_element_once() {
+    unsafe { SUBRANGE_CLONES = 0; }
+    let xs: List<SubrangeElement> = [
+        SubrangeElement { value: 2 },
+        SubrangeElement { value: 3 },
+        SubrangeElement { value: 5 },
+    ];
+    let front = xs.take(2);
+    assert_eq(front[0].value, 12);
+    assert_eq(front[1].value, 13);
+    assert_eq(unsafe { SUBRANGE_CLONES }, 2);
+    let back = xs.skip(1);
+    assert_eq(back[0].value, 13);
+    assert_eq(back[1].value, 15);
+    assert_eq(unsafe { SUBRANGE_CLONES }, 4);
+    let middle = xs.slice(1, 2);
+    assert_eq(middle[0].value, 13);
+    assert_eq(unsafe { SUBRANGE_CLONES }, 5);
+    assert_eq(xs.take(0).len(), 0);
+    assert_eq(xs.skip(9).len(), 0);
+    assert_eq(xs.slice(2, 1).len(), 0);
+    assert_eq(unsafe { SUBRANGE_CLONES }, 5);
+    assert_eq(xs[0].value, 2);
+    assert_eq(xs[2].value, 5);
+}

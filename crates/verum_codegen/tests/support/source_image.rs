@@ -1,6 +1,6 @@
 //! Execute serialized source bytecode through the complete native runtime.
 use std::process::Command;
-use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
+use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering, verum_llvm};
 use verum_common::Text;
 use verum_fast_parser::Parser;
 use verum_llvm::{
