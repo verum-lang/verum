@@ -444,16 +444,11 @@ implement<T> Maybe<T> {
     /// Takes the value if it satisfies the predicate, leaving None in its place.
     /// If the predicate returns false, the value is left unchanged.
     public fn take_if<P: fn(&T) -> Bool>(&mut self, predicate: P) -> Maybe<T> {
-        match self {
-            Some(ref v) => {
-                if predicate(v) {
-                    self.take()
-                } else {
-                    None
-                }
-            }
-            None => None,
-        }
+        let should_take = match self {
+            Some(ref value) => predicate(value),
+            None => false,
+        };
+        if should_take { self.take() } else { None }
     }
 
     /// Gets the contained value or inserts the default value.
