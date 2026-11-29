@@ -27,6 +27,12 @@ public type BindTextSpec is {
     destructor: BindDestructorKind,
 }
 
+implement BindTextSpec {
+    public(in core.database.sqlite.native.bind_text_v2) fn byte_length(&self) -> Int64 {
+        self.byte_len
+    }
+}
+
 public fn utf8_spec(byte_len: Int64, destructor: BindDestructorKind) -> BindTextSpec {
     BindTextSpec {
         encoding: TeUtf8,

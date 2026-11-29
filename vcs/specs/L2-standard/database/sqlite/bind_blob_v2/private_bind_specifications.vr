@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, bindings, visibility
+// @expected-error: E202
+// @expected-error-count: 4
+
+module core.database.sqlite.native.binding_tests.private_specifications;
+
+mount core.database.sqlite.native.bind_blob_v2.spec.BindBlobSpec;
+mount core.database.sqlite.native.bind_blob_v2.engine.BindBlobEngine;
+mount core.database.sqlite.native.bind_text_v2.spec.BindTextSpec;
+mount core.database.sqlite.native.bind_text_v2.engine.BindTextEngine;
+
+fn forge_blob(spec: &mut BindBlobSpec) { spec.byte_len = -1_i64; }
+fn forge_text(spec: &mut BindTextSpec) { spec.byte_len = 7_i64; }
+fn forgive_blob(engine: &mut BindBlobEngine) { engine.rejections = 0_i64; }
+fn forgive_text(engine: &mut BindTextEngine) { engine.rejections = 0_i64; }
+
+fn main() {}

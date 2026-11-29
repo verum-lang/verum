@@ -26,6 +26,12 @@ public type BindBlobSpec is {
     api: BindApi,
 }
 
+implement BindBlobSpec {
+    public(in core.database.sqlite.native.bind_blob_v2) fn byte_length(&self) -> Int64 {
+        self.byte_len
+    }
+}
+
 public fn v1_spec(byte_len: Int, destructor: BindDestructorKind) -> BindBlobSpec {
     BindBlobSpec {
         byte_len: byte_len as Int64,

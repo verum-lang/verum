@@ -47,7 +47,7 @@ implement BindBlobEngine {
             self.rejections = self.rejections + 1_i64;
             return 25;
         }
-        if spec.byte_len < 0_i64 {
+        if spec.byte_length() < 0_i64 {
             self.rejections = self.rejections + 1_i64;
             return 21;
         }
@@ -55,13 +55,24 @@ implement BindBlobEngine {
             self.rejections = self.rejections + 1_i64;
             return 18;
         }
-        self.slots.get_mut(index).spec = Maybe.Some(spec);
+        self.slots[index] = BindBlobSlot { index: index, spec: Maybe.Some(spec) };
         0
     }
 
     public fn clear(&mut self, index: Int) -> Bool {
         if index <= 0 || index >= self.slots.len() { return false; }
-        self.slots.get_mut(index).spec = Maybe.None;
+        self.slots[index] = empty_slot(index);
         true
+    }
+
+    public fn rejection_count(&self) -> Int64 { self.rejections }
+
+    /// Returns the registered byte length, including zero, for a bound parameter.
+    public fn bound_size(&self, index: Int) -> Maybe<Int64> {
+        if index <= 0 || index >= self.slots.len() { return Maybe.None; }
+        match &self.slots[index].spec {
+            Maybe.Some(spec) => Maybe.Some(spec.byte_length()),
+            Maybe.None => Maybe.None,
+        }
     }
 }
