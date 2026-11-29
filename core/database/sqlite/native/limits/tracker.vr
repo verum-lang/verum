@@ -4,8 +4,7 @@
 // Spec: sqlite-native.md §22 (operational tooling — quotas)
 //
 
-// `LimitTracker` is a per-SqliteNativeConnection accumulator that the L4
-// interpreter, L1 pager, and L7 façade all bump as work progresses.
+// `LimitTracker` accumulates the values its caller reports per dimension.
 // On `check(dimension, current_value)`:
 //
 
@@ -52,10 +51,11 @@ public type DimensionState is {
 }
 
 public fn dimension_state(cfg: PolicyConfig) -> DimensionState {
+    let (dimension, cap, policy) = cfg.into_parts();
     DimensionState {
-        dimension: cfg.dimension,
-        cap: cfg.cap,
-        policy: cfg.policy,
+        dimension,
+        cap,
+        policy,
         current: 0 as Int64,
         breach_count: 0,
     }
@@ -77,20 +77,20 @@ implement LimitTracker {
     public fn dimension_count(&self) -> Int { self.states.len() }
     public fn breach_journal_size(&self) -> Int { self.journal.count() }
 
-    /// Configure (or reconfigure) one dimension. Idempotent — calling
-    /// twice with different policy/cap replaces the existing entry.
+    /// Set a dimension's cap and policy, keeping its usage and breach count.
     public fn configure(&mut self, cfg: PolicyConfig) {
-        let dim_name = dimension_name(&cfg.dimension);
+        let state = dimension_state(cfg);
+        let dim_name = dimension_name(&state.dimension);
         let mut i: Int = 0;
         while i < self.states.len() {
             if dimension_name(&self.states[i].dimension) == dim_name {
-                self.states[i].cap = cfg.cap;
-                self.states[i].policy = clone_policy(&cfg.policy);
+                self.states[i].cap = state.cap;
+                self.states[i].policy = state.policy;
                 return;
             }
             i = i + 1;
         }
-        self.states.push(dimension_state(cfg));
+        self.states.push(state);
     }
 
     /// Look up the configured policy for a dimension, defaulting to
@@ -170,9 +170,9 @@ implement LimitTracker {
     public fn rearm_soft_warn(&mut self) {
         let mut i: Int = 0;
         while i < self.states.len() {
-            match &self.states[i].policy {
-                LpSoftWarn => { self.states[i].breach_count = 0; }
-                _ => {}
+            let soft_warn = self.states[i].policy is LimitPolicy.LpSoftWarn;
+            if soft_warn {
+                self.states[i].breach_count = 0;
             }
             i = i + 1;
         }

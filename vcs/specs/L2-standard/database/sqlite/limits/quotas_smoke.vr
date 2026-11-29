@@ -1,4 +1,4 @@
-// @test: typecheck-pass
+// @test: run-interpreter
 // @tier: 0
 // @level: L2
 // @tags: sqlite, limits, quotas, breach, policy
@@ -111,7 +111,10 @@ fn test_journal_last_returns_some() {
     let mut j = journal_new();
     j.record(breach(LdRowsScanned, 100 as Int64, 200 as Int64, 1 as Int64, "q1".clone()));
     match j.last() {
-        Some(_) => {},
+        Some(record) => {
+            assert_eq(record.overage(), 100_i64);
+            assert_eq(record.dimension_label(), "rows_scanned");
+        }
         None    => panic("last present"),
     }
 }
@@ -185,6 +188,40 @@ fn test_tracker_rearm_soft_warn() {
     assert_eq(t.breach_count(&LdRowsScanned), 0);
 }
 
+fn test_reconfiguration_and_rearm_preserve_other_dimensions() {
+    let mut t = tracker_new();
+    t.configure(policy_config(LdRowsScanned, 4_i64, LpStrict));
+    t.configure(policy_config(LdRecursionDepth, 2_i64, LpStrict));
+    assert(t.check(LdRowsScanned, 4_i64, 1_i64, "equal") is EnforcementDecision.EdAllow);
+    assert(t.check(LdRowsScanned, 5_i64, 2_i64, "scan") is EnforcementDecision.EdDeny);
+    assert(t.check(LdRecursionDepth, 3_i64, 3_i64, "nested") is EnforcementDecision.EdDeny);
+
+    t.configure(policy_config(LdRowsScanned, 8_i64, LpSoftWarn));
+    assert_eq(t.dimension_count(), 2);
+    assert_eq(t.current_value(&LdRowsScanned).unwrap(), 5_i64);
+    assert(t.check(LdRowsScanned, 7_i64, 4_i64, "scan") is EnforcementDecision.EdAllow);
+    assert(t.check(LdRowsScanned, 9_i64, 5_i64, "scan") is EnforcementDecision.EdDeny);
+    t.rearm_soft_warn();
+    assert_eq(t.breach_count(&LdRecursionDepth), 1);
+    assert_eq(t.breach_count(&LdRowsScanned), 0);
+    assert_eq(t.current_value(&LdRecursionDepth).unwrap(), 3_i64);
+    assert(t.check(LdRowsScanned, 10_i64, 6_i64, "scan") is EnforcementDecision.EdAllowOnceWithWarning);
+    t.reset_running_values();
+    assert_eq(t.current_value(&LdRowsScanned).unwrap(), 0_i64);
+    assert_eq(t.current_value(&LdRecursionDepth).unwrap(), 0_i64);
+    assert_eq(t.breach_count(&LdRowsScanned), 1);
+    assert_eq(t.breach_journal_size(), 4);
+
+    assert(t.current_value(&LdMemoryBytes).is_none());
+    let cap = default_limit(&LdMemoryBytes);
+    assert(t.check(LdMemoryBytes, cap + 1_i64, 7_i64, "allocation") is EnforcementDecision.EdDeny);
+    assert_eq(t.breach_journal_size(), 5);
+    t.configure(policy_config(LdMemoryBytes, cap, LpPermissive));
+    assert(t.check(LdMemoryBytes, cap + 2_i64, 8_i64, "allocation") is EnforcementDecision.EdAllow);
+    assert_eq(t.breach_count(&LdMemoryBytes), 2);
+    assert_eq(t.breach_journal_size(), 6);
+}
+
 fn main() {
     test_dimension_names();
     test_default_caps_positive();
@@ -203,4 +240,5 @@ fn main() {
     test_tracker_configure_is_idempotent();
     test_tracker_reset_running_values_keeps_breaches();
     test_tracker_rearm_soft_warn();
+    test_reconfiguration_and_rearm_preserve_other_dimensions();
 }

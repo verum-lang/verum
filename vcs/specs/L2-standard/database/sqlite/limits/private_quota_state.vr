@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, limits, visibility
+// @expected-error: E202
+// @expected-error: E400 "into_parts"
+// @expected-error-count: 4
+
+module core.database.sqlite.native.quota_client;
+
+mount core.database.sqlite.native.limits.policy.PolicyConfig;
+mount core.database.sqlite.native.limits.breach.journal_new;
+mount core.database.sqlite.native.limits.tracker.{DimensionState, LimitTracker};
+
+fn change_cap(config: &mut PolicyConfig) { config.cap = 0_i64; }
+fn open_config(config: PolicyConfig) { let _ = config.into_parts(); }
+fn erase_breaches(state: &mut DimensionState) { state.breach_count = 0; }
+fn remove_journal(tracker: &mut LimitTracker) { tracker.journal = journal_new(); }
+
+fn main() {}

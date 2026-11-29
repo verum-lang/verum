@@ -66,3 +66,9 @@ public type PolicyConfig is {
 public fn policy_config(dim: LimitDimension, cap: Int64, policy: LimitPolicy) -> PolicyConfig {
     PolicyConfig { dimension: dim, cap: cap, policy: policy }
 }
+
+implement PolicyConfig {
+    public(in core.database.sqlite.native.limits) fn into_parts(self) -> (LimitDimension, Int64, LimitPolicy) {
+        (self.dimension, self.cap, self.policy)
+    }
+}
