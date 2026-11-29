@@ -6271,6 +6271,12 @@ fn lower_instruction_impl<'ctx>(
                     phi.add_incoming(&[(&val64, cur_bb), (&probe_res, probe_end)]);
                     ctx.set_register(dst.0, phi.as_basic_value());
                 } else {
+                    // A Text handle is a value, but a selected field accessor
+                    // may hand back the address of its slot. Request the value
+                    // at this dereference without changing the original place.
+                    let val = if ctx.is_text_register(ref_reg.0) || ctx.is_string_register(ref_reg.0) {
+                        ctx.reference_value_view(ref_reg.0, val)?
+                    } else { val };
                     ctx.set_register(dst.0, val);
                 }
                 if is_inline {

@@ -573,7 +573,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 } else if demand == 1 && state.registers.get(&reg.0).is_some_and(|value| {
                     value.permits_object_view()
                         || (matches!(value, R::ReadOnlyFieldSlot | R::SharedLocalSlot)
-                            && matches!(instruction, I::GetF { .. } | I::IsVar { .. }
+                            && matches!(instruction, I::Deref { .. } | I::GetF { .. } | I::IsVar { .. }
                                 | I::GetVariantData { .. } | I::GetVariantDataRef { .. } | I::AsVar { .. }))
                 }) {
                     let indexed = matches!(state.registers.get(&reg.0), Some(R::IndexedSlot));
