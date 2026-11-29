@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn retaining_a_wrapper_reads_only_its_selected_object_and_updates_its_counter_place() {
+    let ast = verum_fast_parser::Parser::new("fn retain(handle: Int, count: Int, other: Int) {}")
+        .parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("retain").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    for (marker, counter, expected) in [(0, 1, [1, 2, 0]), (1, 1, [8, 2, 0]), (0, 0, [3, 0, 0])] {
+        module.functions.iter_mut().find(|f| f.id == id).unwrap().instructions = Some(vec![
+            I::RetainCopy { dst: Reg(3), src: Reg(0), counter: Reg(counter), type_ref: TypeRef::Concrete(TypeId(700)) },
+            I::RetV,
+        ]);
+        let sites = Map::from_iter([(id.0, List::from_iter([ReferenceSite {
+            instruction: 0, kind: ReferenceSiteKind::ValueInput(marker), anchor: None,
+        }]))]);
+        let facts = Analysis::new(&module, &calls, &sites).body(id);
+        assert_eq!(facts.parameter_uses.as_slice(), expected);
+        assert!(facts.may_write);
+    }
+}
+
+#[test]
 fn a_place_convention_requires_all_direct_calls_of_a_private_body() {
     use verum_llvm::{context::Context, module::Linkage, values::AsValueRef};
     let context = Context::create();

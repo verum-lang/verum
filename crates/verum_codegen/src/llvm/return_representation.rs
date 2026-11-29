@@ -717,6 +717,17 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     use_input(*ptr, 2, &state);
                     write = Some((*dst, R::Value));
                 }
+                I::RetainCopy { dst, src, counter, .. } => {
+                    // The selected native operation reads the wrapper object
+                    // and updates the separate counter through its own place.
+                    let object = sites.get(&pc).is_some_and(|markers|
+                        markers.contains(&ReferenceSiteKind::ValueInput(src.0)));
+                    use_input(*src, if object { 1 } else { 8 }, &state);
+                    use_input(*counter, 2, &state);
+                    may_write = true;
+                    state.invalidate_storage();
+                    write = Some((*dst, R::Value));
+                }
                 I::Pack { dst, src_start, count } => {
                     if src_start.0.checked_add(u16::from(count.saturating_sub(1))).is_none() {
                         return BodyFacts::unknown(instructions.len());

@@ -37,6 +37,11 @@ fn retained_handle_runs_in_native_image() {
 }
 
 #[test]
+fn retaining_through_a_mutable_place_reads_the_handle_and_preserves_the_counter() {
+    native(&SOURCE.replace("retain(&handle,", "retain(&mut handle,"));
+}
+
+#[test]
 fn retained_field_preserves_the_allocation_write_grant_in_native_image() {
     native(include_str!("../../verum_vbc/tests/fixtures/retained_allocation.vr"));
 }
