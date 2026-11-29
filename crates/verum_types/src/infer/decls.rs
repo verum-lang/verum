@@ -281,6 +281,88 @@ impl TypeChecker {
         }
     }
 
+    /// Store a nested sum under its declared name so its methods and
+    /// destructor are selected for that same owner.
+    fn declared_variant_payload(
+        &mut self,
+        data: Option<&verum_ast::decl::VariantData>,
+        allow_forward: bool,
+    ) -> Result<Type> {
+        use verum_ast::decl::VariantData;
+        match data {
+            None => Ok(Type::Unit),
+            Some(VariantData::Tuple(types)) => match types.as_slice() {
+                [one] => self.declared_type_reference(one),
+                fields => fields.iter().map(|field| self.declared_type_reference(field))
+                    .collect::<Result<List<_>>>().map(Type::Tuple),
+            },
+            Some(VariantData::Record(fields)) => {
+                let mut payload = indexmap::IndexMap::with_capacity(fields.len());
+                for field in fields {
+                    let ty = match self.declared_type_reference(&field.ty) {
+                        Err(TypeError::TypeNotFound { .. }) if allow_forward && !self.resolving_source_signature =>
+                            self.ast_to_type_lenient(&field.ty),
+                        other => other?,
+                    };
+                    payload.insert(field.name.name.clone(), ty);
+                }
+                Ok(Type::Record(payload))
+            }
+        }
+    }
+
+    /// Inspect a specialized nested sum when it carries this recursive type.
+    /// Its declaration can place a type argument on the left of an arrow.
+    fn check_declared_variant_positivity(
+        &self,
+        name: &Text,
+        cases: &indexmap::IndexMap<Text, Type>,
+        span: Span,
+    ) -> Result<()> {
+        let check_cases = |cases: &indexmap::IndexMap<Text, Type>| {
+            crate::positivity::check_variant_body_positivity(name, cases)
+                .map_err(|violation| TypeError::PositivityViolation {
+                    type_name: name.clone(),
+                    constructor: violation.constructor.into(),
+                    position: violation.position.into(),
+                    span,
+                })
+        };
+        check_cases(cases)?;
+        let recursive = |ty: &Type| crate::positivity::name_appears_in(name, None, ty);
+        let mut pending: List<_> = cases.values().filter(|ty| recursive(ty)).cloned().collect();
+        let mut visited = List::new();
+        let mut remaining = 4096usize;
+        let exhausted = || TypeError::RecursionLimit(
+            "nested sum positivity exceeds the declaration work budget".into(),
+        );
+        let current = self.declared_type_key(name);
+        while let Some(mut component) = pending.pop() {
+            remaining = remaining.checked_sub(1).ok_or_else(exhausted)?;
+            if let Some((owner, arguments)) = self.conversion_nominal_head(&component)
+                && owner != current && owner != *name
+                && arguments.iter().any(recursive)
+                && let Some((_, template)) = self.unifier.declared_variant_template(&owner)
+                && !visited.contains(&component)
+            {
+                visited.push(component.clone());
+                if let Type::Variant(nested) = self.instantiate_declared_type(&owner, template, arguments)? {
+                    check_cases(&nested)?;
+                    pending.extend(nested.into_values().filter(recursive));
+                }
+            }
+            component.for_each_child_mut(|child| {
+                if recursive(child) {
+                    pending.push(std::mem::replace(child, Type::Unit));
+                }
+            });
+            if pending.len() > remaining {
+                return Err(exhausted());
+            }
+        }
+        Ok(())
+    }
+
     fn register_source_alias_parameters(
         &mut self,
         name: &Text,
@@ -1234,36 +1316,7 @@ impl TypeChecker {
                         hit_constructors.push(pc);
                     }
 
-                    // Convert variant data to type
-                    let payload_type = match &variant.data {
-                        None => Type::Unit, // Unit variant (no payload)
-                        Some(VariantData::Tuple(types)) => {
-                            if types.len() == 1 {
-                                // Single payload: Some(T) -> T
-                                self.ast_to_type(&types[0])?
-                            } else {
-                                // Multiple payloads: Point(Float, Float) -> (Float, Float)
-                                let converted: Result<List<Type>> =
-                                    types.iter().map(|t| self.ast_to_type(t)).collect();
-                                Type::Tuple(converted?)
-                            }
-                        }
-                        Some(VariantData::Record(fields)) => {
-                            // Record variant: Error { code: Int, message: Text }
-                            // Use lenient resolution fallback for cross-module imports
-                            let mut record_map: IndexMap<Text, Type> = IndexMap::new();
-                            for field in fields {
-                                let field_name: Text = field.name.name.as_str().into();
-                                let field_type = match self.ast_to_type(&field.ty) {
-                                    Ok(ty) => ty,
-                                    Err(error) if self.resolving_source_signature => return Err(error),
-                                    Err(_) => self.ast_to_type_lenient(&field.ty),
-                                };
-                                record_map.insert(field_name, field_type);
-                            }
-                            Type::Record(record_map)
-                        }
-                    };
+                    let payload_type = self.declared_variant_payload(variant.data.as_ref(), true)?;
 
                     // Register record variant fields for pattern matching + construction:
                     if let Type::Record(ref fields) = payload_type {
@@ -1283,24 +1336,7 @@ impl TypeChecker {
                     variant_map.insert(variant_name, payload_type);
                 }
 
-                // C2-WIRE V1+#154 unified call site —
-                // strict-positivity check on the variant body via
-                // the canonical `check_variant_body_positivity`
-                // helper. Mirrors the kernel's CoreTerm-level
-                // walker so any path that bypasses one still hits
-                // the other. Five sites previously inlined this
-                // pattern; #154 collapsed them into the helper.
-                if let Err(violation) = crate::positivity::check_variant_body_positivity(
-                    type_name.as_str(),
-                    &variant_map,
-                ) {
-                    return Err(TypeError::PositivityViolation {
-                        type_name: verum_common::Text::from(violation.type_name.as_str()),
-                        constructor: verum_common::Text::from(violation.constructor.as_str()),
-                        position: verum_common::Text::from(violation.position.as_str()),
-                        span: type_decl.span,
-                    });
-                }
+                self.check_declared_variant_positivity(&type_name, &variant_map, type_decl.span)?;
 
                 let variant_type = Type::Variant(variant_map.clone());
                 // Module-aware registration: the same name (e.g. `RecvError`)
@@ -1372,21 +1408,16 @@ impl TypeChecker {
                 let mut inductive_constructors = List::new();
                 for variant in variants {
                     let ctor_name: Text = variant.name.name.as_str().into();
-                    let ctor_args: List<Box<Type>> = match &variant.data {
-                        None => List::new(),
-                        Some(VariantData::Tuple(types)) => types
-                            .iter()
-                            .filter_map(|t| self.ast_to_type(t).ok())
-                            .map(Box::new)
-                            .collect(),
-                        Some(VariantData::Record(fields)) => {
-                            // For record variants, collect field types as args
-                            fields
-                                .iter()
-                                .filter_map(|f| self.ast_to_type(&f.ty).ok())
-                                .map(Box::new)
-                                .collect()
-                        }
+                    let payload = &variant_map[&ctor_name];
+                    let ctor_args: List<Box<Type>> = match (&variant.data, payload) {
+                        (None, _) => List::new(),
+                        (Some(VariantData::Tuple(types)), _) if types.len() == 1 =>
+                            List::from_single(Box::new(payload.clone())),
+                        (Some(VariantData::Tuple(_)), Type::Tuple(fields)) =>
+                            fields.iter().cloned().map(Box::new).collect(),
+                        (Some(VariantData::Record(_)), Type::Record(fields)) =>
+                            fields.values().cloned().map(Box::new).collect(),
+                        _ => unreachable!("case payload was built from the same declaration"),
                     };
 
                     // Build return type: TypeName or TypeName<TypeVars...>
@@ -2742,7 +2773,7 @@ impl TypeChecker {
     ) -> Result<()> {
         use crate::context::TypeScheme;
         use indexmap::IndexMap;
-        use verum_ast::decl::{TypeDeclBody, VariantData};
+        use verum_ast::decl::TypeDeclBody;
         use verum_ast::ty::Path;
         use verum_common::Text;
         let verum_ast::decl::TypeDeclBody::Variant(variants) = &type_decl.body
@@ -2802,29 +2833,7 @@ impl TypeChecker {
                 for variant in variants {
                     let variant_name: Text = variant.name.name.as_str().into();
 
-                    let payload_type = match &variant.data {
-                        None => Type::Unit,
-                        Some(VariantData::Tuple(types)) => {
-                            if types.len() == 1 {
-                                self.ast_to_type(&types[0])?
-                            } else {
-                                let converted: Result<List<Type>> =
-                                    types.iter().map(|t| self.ast_to_type(t)).collect();
-                                Type::Tuple(converted?)
-                            }
-                        }
-                        Some(VariantData::Record(fields)) => {
-                            let mut record_map: IndexMap<Text, Type> = IndexMap::new();
-                            for field in fields {
-                                let field_name: Text = field.name.name.as_str().into();
-                                // Final resolution has the same obligation for
-                                // named payload fields as tuple payloads.
-                                let field_type = self.ast_to_type(&field.ty)?;
-                                record_map.insert(field_name, field_type);
-                            }
-                            Type::Record(record_map)
-                        }
-                    };
+                    let payload_type = self.declared_variant_payload(variant.data.as_ref(), false)?;
 
                     // Note: __struct_fields_<VariantName> is registered AFTER the full
                     // variant_map is built (below) to avoid recursion in resolve_type_definition.
@@ -2843,24 +2852,7 @@ impl TypeChecker {
                     }
                 }
 
-                // C2-WIRE V2 + #154 unified call site —
-                // strict-positivity on the resolved variant body for
-                // the `verum build` two-pass type-resolution loop
-                // (Pass 1b — see phase_type_check). Routes through
-                // the same canonical helper as the
-                // register_type_declaration_inner site so both
-                // paths agree on what counts as positive.
-                if let Err(violation) = crate::positivity::check_variant_body_positivity(
-                    type_name.as_str(),
-                    &variant_map,
-                ) {
-                    return Err(crate::TypeError::PositivityViolation {
-                        type_name: verum_common::Text::from(violation.type_name.as_str()),
-                        constructor: verum_common::Text::from(violation.constructor.as_str()),
-                        position: verum_common::Text::from(violation.position.as_str()),
-                        span: type_decl.span,
-                    });
-                }
+                self.check_declared_variant_positivity(&type_name, &variant_map, type_decl.span)?;
 
                 let variant_type = Type::Variant(variant_map.clone());
 

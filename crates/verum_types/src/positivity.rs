@@ -167,7 +167,7 @@ pub fn check_record_body_positivity(
 /// of that variable as a target reference, which is necessary to
 /// catch Berardi-shaped record types where field-type elaboration
 /// has already substituted the placeholder.
-fn name_appears_in(target: &str, self_var: Option<TypeVar>, ty: &Type) -> bool {
+pub(crate) fn name_appears_in(target: &str, self_var: Option<TypeVar>, ty: &Type) -> bool {
     match ty {
         Type::Var(tv) => self_var == Some(*tv),
         Type::Inductive {

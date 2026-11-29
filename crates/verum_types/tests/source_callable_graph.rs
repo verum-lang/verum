@@ -629,3 +629,23 @@ fn moving_an_entire_affine_field_preserves_the_returned_destructor() {
         assert_callback_check(graph, accepts, body);
     }
 }
+
+#[test]
+fn nested_sum_fields_retire_the_declared_owner() {
+    for (cleanup, accepts) in [("", true), ("@intrinsic(\"syscall0\", 17);", false)] {
+        for case in ["Named { public field: Slot<Int> }", "Single(Slot<Int>)", "Pair(Slot<Int>, Bool)"] {
+            let provider = format!(r#"mount core.base.protocols.Drop;
+                public type Slot<T> is Vacant | Occupied(T);
+                implement<T> Drop for Slot<T> {{ fn drop(&mut self) {{ {cleanup} }} }}
+                public type Packet is {case} | Closed;
+                public fn retire(value:Packet)->Int {{ let stored = value; 7 }}"#);
+            let client = "mount provider.{Packet, retire};
+                fn verify() { let callback:fn(Packet)->Int = retire; }";
+            let graph = registry(&[
+                ("core.base.protocols", "public type Drop is protocol { fn drop(&mut self); };"),
+                ("provider", &provider), ("client", client),
+            ]);
+            assert_callback_check(graph, accepts, &format!("{case} / {cleanup}"));
+        }
+    }
+}

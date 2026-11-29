@@ -58,6 +58,42 @@ fn errors(source: &str) -> List<Text> {
 const SUMS: &str = "type First<T> is Take(T) | Skip; type Second<T> is Take(T) | Skip;";
 
 #[test]
+fn nested_case_payloads_distinguish_sums_with_identical_cases() {
+    let declarations = format!("{SUMS}
+        type Packet is Single(First<Int>) | Pair(First<Int>, Bool) | Named {{ public value: First<Int> }};");
+    for result in ["First<Int>", "Second<Int>"] {
+        let found = errors(&format!("{declarations} fn extract(p:Packet)->{result} {{
+            match p {{ Packet.Single(v)=>v, Packet.Pair(v,_)=>v, Packet.Named {{value}}=>value }}
+        }}"));
+        if result == "First<Int>" {
+            assert!(found.is_empty(), "{found:?}");
+        } else {
+            assert!(found.iter().any(|error| error.contains("Mismatch")), "{found:?}");
+        }
+    }
+}
+
+#[test]
+fn a_nested_nominal_payload_keeps_the_polarity_of_its_recursive_parameter() {
+    for (field, allowed) in [("fn(Int)->T", true), ("fn(T)->Int", false)] {
+        let source = format!("type Hidden<T> is Store({field});
+            type Layer<T> is Child(Hidden<T>); type Recursive is Carry(Layer<Recursive>);");
+        let found = errors(&source);
+        if allowed {
+            assert!(found.is_empty(), "{found:?}");
+        } else {
+            assert!(found.iter().any(|error| error.contains("PositivityViolation")), "{found:?}");
+        }
+    }
+    let repeated = errors("type Chain<T> is End | Link(T, Chain<T>);
+        type Tree is Leaf | Branch(Chain<Tree>);");
+    assert!(repeated.is_empty(), "{repeated:?}");
+    let expanding = errors("type Spiral<T> is Done | Turn(Spiral<(T,T)>);
+        type Tree is Leaf | Branch(Spiral<Tree>);");
+    assert!(expanding.iter().any(|error| error.contains("RecursionLimit")), "{expanding:?}");
+}
+
+#[test]
 fn explicit_call_arguments_select_the_declared_sum_implementation() {
     let declarations = format!("{SUMS}
         type Marked is protocol {{}};
