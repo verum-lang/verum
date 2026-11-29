@@ -763,7 +763,7 @@ impl VbcCodegen {
                 self.constructor_declaration(arg, expected.as_ref(), None, 0)
             } else if matches!(
                 Self::normalized_place(arg).kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. }
-                    | ExprKind::Array(_)
+                    | ExprKind::Field { .. } | ExprKind::Array(_)
             ) {
                 self.source_expression_declaration(arg, expected.as_ref(), 0)
             } else {

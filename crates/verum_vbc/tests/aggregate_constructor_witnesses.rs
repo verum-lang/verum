@@ -189,3 +189,32 @@ fn complementary_match_arms_keep_the_constructor_arguments_in_stored_fields() {
         assert!(VbcCodegen::new().compile_module(&ast).is_err(), "{wrong}");
     }
 }
+
+#[test]
+fn receiver_arguments_supply_the_type_of_a_fieldless_sum_case() {
+    let source = r#"
+        type Choice<T> is Empty | Present(T);
+        type Other<T> is Empty | Present(T);
+        type Bucket<T> is { value: T };
+        implement<T> Bucket<T> {
+            fn set(&mut self, value: T) { self.value = value; }
+        }
+        fn main() -> Int {
+            let mut bucket: Bucket<Choice<Int>> = Bucket { value: Choice.Present(31) };
+            bucket.set(Choice.Empty);
+            match bucket.value { Choice.Empty => 73, _ => 0 }
+        }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let original = VbcCodegen::new().compile_module(&ast).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&original).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [original, wire] {
+        let entry = module.find_function_by_name("main").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+    let wrong = source.replace("set(Choice.Empty)", "set(Other.Empty)");
+    let ast = Parser::new(&wrong).parse_module().unwrap();
+    assert!(VbcCodegen::new().compile_module(&ast).is_err());
+}
