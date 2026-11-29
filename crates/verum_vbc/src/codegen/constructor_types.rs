@@ -248,7 +248,11 @@ impl VbcCodegen {
         if depth >= 64 {
             return None;
         }
-        let expr = Self::normalized_place(expr);
+        let mut expr = Self::normalized_place(expr);
+        while let ExprKind::Block(block) | ExprKind::Unsafe(block) = &expr.kind {
+            if !block.stmts.is_empty() { return None; }
+            expr = Self::normalized_place(block.expr.as_deref()?);
+        }
         if let ExprKind::Field { expr: receiver, .. } | ExprKind::MethodCall { receiver, .. } = &expr.kind
             && Self::named_place_binding(receiver).is_some_and(|name| self.is_value_receiver_binding(name)) {
             return None;

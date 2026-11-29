@@ -19533,7 +19533,8 @@ impl VbcCodegen {
 
         let result = self.ctx.alloc_temp();
         let end_label = self.ctx.new_label("match_end");
-        let mut result_type = Some(crate::types::TypeRef::Concrete(crate::types::TypeId::NEVER));
+        use super::formal_parameters::ReturnEvidence;
+        let mut result_type = Some(ReturnEvidence::Exact(crate::types::TypeRef::Concrete(crate::types::TypeId::NEVER)));
 
         // Compile each arm
         for (i, arm) in arms.iter().enumerate() {
@@ -19596,7 +19597,10 @@ impl VbcCodegen {
             let arm_type = self.declared_expression_result(
                 &arm.body, arm_result, arm_start, self.ctx.instructions.len(),
             );
-            result_type = super::place_copies::join_result_types(result_type, arm_type);
+            let arm_evidence = arm_type.map(ReturnEvidence::Exact).or_else(|| {
+                self.constructor_application(&arm.body, None, None, 0)
+            });
+            result_type = result_type.and_then(|previous| previous.join(arm_evidence?));
             if std::env::var("VERUM_TRACE_MATCH_ARM").is_ok() {
                 eprintln!(
                     "[match-arm {}] result_reg={} arm_result={:?} joined_type={:?}",
@@ -19647,7 +19651,7 @@ impl VbcCodegen {
         self.ctx.emit(Instruction::Panic { message_id });
         self.ctx.define_label(&end_label);
         if span.start < span.end {
-            self.ctx.declared_result_types.insert(span, result_type);
+            self.ctx.declared_result_types.insert(span, result_type.and_then(ReturnEvidence::complete));
         }
 
         // Clear all active pattern cache at end of match expression

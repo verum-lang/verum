@@ -146,3 +146,46 @@ fn record_fields_use_instantiated_arguments_even_when_caller_slots_collide() {
         if matches!(type_args.as_slice(), [TypeRef::Instantiated { base, args }] if *base == choice.id
             && args.as_slice() == [TypeRef::Generic(item.id)]))), "{body:?}");
 }
+
+#[test]
+fn complementary_match_arms_keep_the_constructor_arguments_in_stored_fields() {
+    const PRELUDE: &str = r#"
+        type Choice<T> is Empty | Present(T);
+        type Other<T> is Empty | Present(T);
+        type Item is { code: Int };
+        type Field is { value: Choice<Item> };
+        fn wrap(input: Choice<Int>) -> Field {
+            let value = match input {
+                ARMS
+            };
+            Field { value: value }
+        }
+        fn read(field: Field) -> Int {
+            match field.value {
+                Choice.Empty => 0,
+                Choice.Present(item) => item.code,
+            }
+        }
+        fn main() -> Int { read(wrap(Choice.Empty)) + read(wrap(Choice.Present(73))) }
+    "#;
+    const EMPTY: &str = "Choice.Empty => { Choice.Empty },";
+    const VALUE: &str = "Choice.Present(code) => Choice.Present(Item { code: code }),";
+    for arms in [format!("{EMPTY} {VALUE}"), format!("{VALUE} {EMPTY}")] {
+        let source = PRELUDE.replace("ARMS", &arms);
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let original = VbcCodegen::new().compile_module(&ast).unwrap();
+        let wire = verum_vbc::serialize::serialize_module(&original).unwrap();
+        let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+        for module in [original, decoded] {
+            let entry = module.find_function_by_name("main").unwrap();
+            let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+        }
+    }
+    for wrong in ["Other.Empty", "Choice.Present(true)"] {
+        let arms = format!("Choice.Empty => {wrong}, {VALUE}");
+        let source = PRELUDE.replace("ARMS", &arms);
+        let ast = Parser::new(&source).parse_module().unwrap();
+        assert!(VbcCodegen::new().compile_module(&ast).is_err(), "{wrong}");
+    }
+}

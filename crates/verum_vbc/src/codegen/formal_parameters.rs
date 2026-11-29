@@ -29,7 +29,7 @@ impl ReturnEvidence {
         match self { Self::Exact(ty) => Some(ty), Self::Constructor { .. } => None }
     }
 
-    fn join(self, other: Self) -> Option<Self> {
+    pub(super) fn join(self, other: Self) -> Option<Self> {
         use ReturnEvidence::{Constructor, Exact};
         let (owner, mut args, other) = match (self, other) {
             (Exact(left), Exact(right)) => return super::place_copies::join_result_types(
