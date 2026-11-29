@@ -26201,7 +26201,12 @@ impl VbcCodegen {
                     None => self
                         .named_place_requires_copy(&field.name.name, value_reg, copy_type.as_ref(), field.span)?,
                 };
-                let stored = if let Some(ty) = generic {
+                // An applied type can contain generic arguments and already have
+                // a known consuming discipline. Its one live register supplies
+                // both the field store and the invalidation of the source.
+                let stored = if transfer {
+                    value_reg
+                } else if let Some(ty) = generic {
                     self.emit_generic_value_handoff(value_reg, ty, true)
                 } else if is_place {
                     let name = field.value.as_ref().map_or(Some(field.name.name.as_str()), Self::named_place_binding);

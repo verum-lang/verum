@@ -16,11 +16,8 @@ type Count is { value: Int };
 type affine Handle is { counter: &mut Count, digit: Int };
 implement Drop for Handle { fn drop(&mut self) { self.counter.value = self.counter.value * 10 + self.digit; } }
 type Envelope<T> is { value: T };
-implement<T> Drop for Envelope<T> { fn drop(&mut self) { self.value.drop(); } }
 type Named<T> is Held { value: T } | Empty;
-implement<T> Drop for Named<T> { fn drop(&mut self) { match &mut self { Named.Held { value } => value.drop(), Named.Empty => {} } } }
 type Choice<T> is Held(T) | Empty;
-implement<T> Drop for Choice<T> { fn drop(&mut self) { match &mut self { Choice.Held(value) => value.drop(), Choice.Empty => {} } } }
 "#;
 fn compile(body: &str, bootstrap: bool) -> VbcModule {
     let ast = Parser::new(&format!("{DECLARATIONS}\n{body}"))
@@ -165,5 +162,37 @@ fn probe() -> Int {{
         for bootstrap in [false, true] {
             assert_eq!(run(&source, bootstrap), 8, "branch={flag}");
         }
+    }
+}
+
+#[test]
+fn applied_affine_fields_retire_once_on_construction_and_replacement() {
+    let source = r#"
+type affine Packet<T> is { counter: &mut Count, digit: Int };
+implement<T> Drop for Packet<T> {
+    fn drop(&mut self) { self.counter.value = self.counter.value * 10 + self.digit; }
+}
+type Holder<T> is { packet: Packet<T> };
+fn packet<T>(counter: &mut Count, digit: Int) -> Packet<T> { Packet { counter, digit } }
+fn shorthand<T>(packet: Packet<T>) -> Holder<T> { Holder { packet } }
+fn explicit<T>(item: Packet<T>) -> Holder<T> { Holder { packet: item } }
+fn updated<T>(original: Holder<T>, next: Packet<T>) -> Holder<T> {
+    Holder { packet: next, ..original }
+}
+fn probe() -> Int {
+    let mut counter = Count { value: 0 };
+    {
+        let first = shorthand<Int>(packet<Int>(&mut counter, 7));
+        if counter.value != 0 { return -1; }
+        let second = updated<Int>(first, packet<Int>(&mut counter, 3));
+        if counter.value != 7 || second.packet.digit != 3 { return -2; }
+    }
+    if counter.value != 73 { return -3; }
+    { let third = explicit<Int>(packet<Int>(&mut counter, 4)); }
+    counter.value
+}
+"#;
+    for bootstrap in [false, true] {
+        assert_eq!(run(source, bootstrap), 734, "bootstrap={bootstrap}");
     }
 }
