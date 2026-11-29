@@ -112,6 +112,23 @@ fn one_physical_source_is_registered_once_across_entry_and_both_maps() {
 }
 
 #[test]
+fn an_unsaved_document_uses_its_project_identity_without_a_cli_input() {
+    let directory = fixture();
+    let path = directory.path().join("src/draft.vr");
+    let source = "public fn answer() -> Int { 42 }";
+    let mut session = Session::new(CompilerOptions::default());
+    let file = session.load_source_string(source, path.clone()).unwrap();
+    let mut pipeline = CompilationPipeline::new_check(&mut session);
+    let mut ast = pipeline.phase_parse(file).unwrap();
+    pipeline.check_parsed_module(&mut ast).unwrap();
+    assert!(!path.exists());
+    let registry = session.module_registry();
+    let graph = registry.read();
+    let entry = graph.get_by_path("fixture.draft").expect("unsaved project member");
+    assert_eq!(entry.file_id, file);
+}
+
+#[test]
 fn distinct_files_with_the_same_owner_keep_their_overlap_diagnostic() {
     let directory = fixture();
     let entry_path = write(

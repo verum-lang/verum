@@ -460,7 +460,14 @@ impl<'s> CompilationPipeline<'s> {
         // - Or the parent of "core/" for stdlib files
         // Resolve the input and source file in the same filesystem namespace.
         // In-memory entries still have a logical pathname when materialisation is absent.
-        let input = &self.session.options().input;
+        let source = self.session.get_source(module.file_id);
+        let configured_input = &self.session.options().input;
+        let input = if configured_input.as_os_str().is_empty() {
+            source.as_ref().and_then(|source| source.path.as_deref())
+                .unwrap_or_else(|| std::path::Path::new("."))
+        } else {
+            configured_input.as_path()
+        };
         let project_root = input.canonicalize().or_else(|_| std::path::absolute(input))?;
         let src_root = if project_root.is_dir() {
             let src_dir = project_root.join("src");
@@ -520,7 +527,7 @@ impl<'s> CompilationPipeline<'s> {
         // Its own lexical declarations and mounts still belong to the registry
         // used for type checking, under the same owner as in check_project.
         let mut current_module_path_str = String::new();
-        if let Some(source) = self.session.get_source(module.file_id)
+        if let Some(source) = source
             && let Some(file_path) = &source.path
         {
             let entry = file_path.canonicalize().or_else(|_| std::path::absolute(file_path))?;
