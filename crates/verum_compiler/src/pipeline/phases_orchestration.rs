@@ -458,7 +458,10 @@ impl<'s> CompilationPipeline<'s> {
         // - A directory named "src" that contains .vr files
         // - Or a directory containing Verum.toml
         // - Or the parent of "core/" for stdlib files
-        let project_root = self.session.options().input.clone();
+        // Resolve the input and source file in the same filesystem namespace.
+        // In-memory entries still have a logical pathname when materialisation is absent.
+        let input = &self.session.options().input;
+        let project_root = input.canonicalize().or_else(|_| std::path::absolute(input))?;
         let src_root = if project_root.is_dir() {
             let src_dir = project_root.join("src");
             if src_dir.exists() && src_dir.is_dir() {
@@ -520,13 +523,13 @@ impl<'s> CompilationPipeline<'s> {
         if let Some(source) = self.session.get_source(module.file_id)
             && let Some(file_path) = &source.path
         {
-            current_module_path_str = if let Some(entry) = file_path.canonicalize().ok()
-                && let Some(dir) = entry.parent()
+            let entry = file_path.canonicalize().or_else(|_| std::path::absolute(file_path))?;
+            current_module_path_str = if let Some(dir) = entry.parent()
                 && let Some(root) = Self::nearest_manifest_root(dir).filter(|root| Self::owns_source_dir(root, dir))
             {
                 Self::project_module_path_for(root, &Self::project_prefix_for(root), &entry)
             } else {
-                self.file_path_to_module_path(file_path, &src_root).to_string()
+                verum_modules::ModulePath::for_source_file(&src_root, "", &entry).to_string()
             };
             current_module_path_str = crate::owned_source_semantics::declared_owner(
                 module, &current_module_path_str,

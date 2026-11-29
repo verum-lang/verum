@@ -10,7 +10,6 @@
 //!  * `expand_module` — Pass-2 macro expansion entry; walks
 //!  every item, collects macro/meta invocations, dispatches
 //!  to `MacroExpander`.
-//!  * `file_path_to_module_path` — fs path → dotted module path.
 //!  * `load_imported_modules` — recursive loader that resolves
 //!  `mount foo.bar` import statements.
 //!  * `extract_import_module_path` — `MountTreeKind` → string.
@@ -110,52 +109,6 @@ impl<'s> CompilationPipeline<'s> {
         }
 
         Ok(())
-    }
-
-    /// Convert a file path to a module path.
-    ///
-    /// Examples:
-    /// - `/Users/.../src/domain/errors.vr` with src_root `/Users/.../src` -> `domain.errors`
-    /// - `/Users/.../src/main.vr` with src_root `/Users/.../src` -> `main`
-    /// - `/Users/.../src/services/mod.vr` with src_root `/Users/.../src` -> `services`
-    ///
-    /// File-to-module path mapping: strip src_root prefix, replace `/` with `.`,
-    /// strip `.vr` extension, and treat `mod.vr` as the directory module name.
-    pub(super) fn file_path_to_module_path(
-        &self,
-        file_path: &std::path::Path,
-        src_root: &std::path::Path,
-    ) -> verum_modules::ModulePath {
-        use verum_modules::ModulePath;
-
-        // Strip the src_root prefix to get relative path
-        let relative_path = file_path.strip_prefix(src_root).unwrap_or(file_path);
-
-        // Remove .vr extension and convert path separators to dots
-        let path_str = relative_path
-            .with_extension("")
-            .to_string_lossy()
-            .replace(std::path::MAIN_SEPARATOR, ".");
-
-        // Handle "mod" files - they represent their parent directory
-        // e.g., "domain/mod" -> "domain"
-        let module_path_str = if path_str.ends_with(".mod") || path_str.ends_with("/mod") {
-            path_str
-                .trim_end_matches(".mod")
-                .trim_end_matches("/mod")
-                .to_string()
-        } else if path_str == "mod" {
-            // Root mod.vr -> empty (root module)
-            String::new()
-        } else {
-            path_str
-        };
-
-        if module_path_str.is_empty() {
-            ModulePath::root()
-        } else {
-            ModulePath::from_str(&module_path_str)
-        }
     }
 
     /// Load imported modules into the module registry for single-file checking.

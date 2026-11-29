@@ -118,3 +118,32 @@ fn valid_generic_calls_and_variant_fields_remain_valid() {
         None,
     );
 }
+
+#[test]
+fn standalone_files_keep_the_same_owner_with_relative_and_absolute_paths() {
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let directory = tempfile::tempdir_in(&cwd).unwrap();
+    let root = directory.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("Verum.toml"), "[package]\nname = \"project\"\n").unwrap();
+    let examples = root.join("examples/deep");
+    std::fs::create_dir_all(&examples).unwrap();
+    let absolute = examples.join("sample.vr");
+    let relative = absolute.strip_prefix(&cwd).unwrap();
+    std::fs::write(&absolute, r#"
+        module sample;
+        type Factory is protocol { fn create() -> Self; };
+        type Packet is { value: Int };
+        implement Factory for Packet { fn create() -> Packet { Packet { value: 73 } } }
+    "#).unwrap();
+    for path in [relative, absolute.as_path()] {
+        let mut session = Session::new(CompilerOptions {
+            input: path.into(),
+            verify_mode: VerifyMode::Runtime,
+            ..Default::default()
+        });
+        CompilationPipeline::new_check(&mut session).run_check_only().unwrap();
+        assert!(!session.has_errors(), "{}", path.display());
+        assert!(session.module_registry().read().get_by_path("sample").is_some());
+    }
+}
