@@ -15137,6 +15137,7 @@ impl<'ctx> PlatformIR<'ctx> {
     const EC_SIZE: u64 = Self::EC_EXCEPTION_ORIGINS + Self::EXCEPTION_CAPACITY;
     const EXCEPTION_RAW: u64 = 1;
     const EXCEPTION_RUNTIME_PANIC: u64 = 2;
+    const EXCEPTION_LOCATED_PANIC: u64 = 3;
     #[allow(dead_code)] // parked, T0310
     const EC_CACHED_EPOCH: u64 = 0;
     const EC_EXECUTION_TIER: u64 = 8;
@@ -15739,22 +15740,7 @@ impl<'ctx> PlatformIR<'ctx> {
                     &[msg.into(), write_len.into(), i64_type.const_int(1, false).into()],
                     "panic_message",
                 ).or_llvm_err()?.basic_value_or("panic message returned void")?;
-                let runtime = super::runtime::RuntimeLowering::new(ctx);
-                let packet = runtime.lower_new_object(&builder, module, 1)?;
-                builder.build_store(packet, ctx.i32_type().const_int(
-                    verum_common::layout::SYNTHETIC_RECORD_TYPE_ID as u64, false,
-                )).or_llvm_err()?;
-                // SAFETY: the private packet has one Value field after the
-                // canonical object header; both slots are in the allocation.
-                let (size_slot, message_slot) = unsafe {
-                    (
-                        builder.build_gep(ctx.i8_type(), packet, &[i64_type.const_int(12, false)], "panic_size").or_llvm_err()?,
-                        builder.build_gep(ctx.i8_type(), packet, &[i64_type.const_int(super::runtime::RuntimeLowering::OBJECT_HEADER_SIZE, false)], "panic_message_slot").or_llvm_err()?,
-                    )
-                };
-                builder.build_store(size_slot, ctx.i32_type().const_int(super::runtime::RuntimeLowering::OBJECT_HEADER_SIZE + 8, false)).or_llvm_err()?;
-                builder.build_store(message_slot, message).or_llvm_err()?;
-                let packet_value = builder.build_ptr_to_int(packet, i64_type, "panic_packet").or_llvm_err()?;
+                let packet_value = self.panic_packet(&builder, module, &[message.into_int_value()])?;
                 let throw_fn = self.get_or_declare_fn(
                     module,
                     "verum_exception_raise",
@@ -15786,6 +15772,117 @@ impl<'ctx> PlatformIR<'ctx> {
         Ok(())
     }
 
+    /// The two runtime panic issuers create private records with known extents.
+    fn panic_packet(&self, b: &Builder<'ctx>, module: &Module<'ctx>, fields: &[IntValue<'ctx>])
+        -> super::error::Result<IntValue<'ctx>>
+    {
+        let ctx = self.context;
+        let word = ctx.i64_type();
+        let header = super::runtime::RuntimeLowering::OBJECT_HEADER_SIZE;
+        let ptr = super::runtime::RuntimeLowering::new(ctx).lower_new_object(b, module, fields.len() as u32)?;
+        b.build_store(ptr, ctx.i32_type().const_int(verum_common::layout::SYNTHETIC_RECORD_TYPE_ID as u64, false)).or_llvm_err()?;
+        // SAFETY: the exact allocation above contains the native header and all source fields.
+        unsafe {
+            let field = b.build_in_bounds_gep(ctx.i8_type(), ptr, &[word.const_int(12, false)], "panic_size").or_llvm_err()?;
+            b.build_store(field, ctx.i32_type().const_int(header + fields.len() as u64 * 8, false)).or_llvm_err()?;
+            for (index, value) in fields.iter().enumerate() {
+                let slot = b.build_in_bounds_gep(ctx.i8_type(), ptr, &[word.const_int(header + index as u64 * 8, false)],
+                    "panic_field").or_llvm_err()?;
+                b.build_store(slot, *value).or_llvm_err()?;
+            }
+        }
+        b.build_ptr_to_int(ptr, word, "panic_packet").or_llvm_err()
+    }
+
+    fn emit_located_panic(&self, module: &Module<'ctx>) -> super::error::Result<()> {
+        let ctx = self.context;
+        let word = ctx.i64_type();
+        let ptr = ctx.ptr_type(AddressSpace::default());
+        let void = ctx.void_type();
+        let function = self.get_or_declare_fn(module, "verum_panic_at", void.fn_type(&[word.into(); 4], false));
+        if function.count_basic_blocks() != 0 { return Ok(()); }
+        let b = ctx.create_builder();
+        b.position_at_end(ctx.append_basic_block(function, "entry"));
+        if self.panic_strategy == super::vbc_lowering::PanicStrategy::Abort {
+            let exit = self.get_or_declare_fn(module, "_exit", void.fn_type(&[ctx.i32_type().into()], false));
+            b.build_call(exit, &[ctx.i32_type().const_int(101, false).into()], "").or_llvm_err()?;
+        } else {
+            let data = self.get_or_declare_fn(module, "verum_text_get_ptr", ptr.fn_type(&[word.into()], false));
+            let length = self.get_or_declare_fn(module, "verum_text_byte_len", word.fn_type(&[word.into()], false));
+            let copy = self.get_or_declare_fn(module, "verum_text_from_stride", word.fn_type(&[ptr.into(), word.into(), word.into()], false));
+            let mut fields = [word.const_zero(); 4];
+            for (index, field) in fields.iter_mut().enumerate() {
+                let argument = function.get_nth_param(index as u32).or_internal("panic operand")?;
+                *field = if index < 2 {
+                    let bytes = b.build_call(data, &[argument.into()], "bytes").or_llvm_err()?.basic_value_or("panic text data")?;
+                    let size = b.build_call(length, &[argument.into()], "size").or_llvm_err()?.basic_value_or("panic text size")?;
+                    b.build_call(copy, &[bytes.into(), size.into(), word.const_int(1, false).into()], "owned_text").or_llvm_err()?
+                        .basic_value_or("owned panic text")?.into_int_value()
+                } else { argument.into_int_value() };
+            }
+            let packet = self.panic_packet(&b, module, &fields)?;
+            let raise = self.get_or_declare_fn(module, "verum_exception_raise", void.fn_type(&[word.into(), ctx.i8_type().into()], false));
+            b.build_call(raise, &[packet.into(), ctx.i8_type().const_int(Self::EXCEPTION_LOCATED_PANIC, false).into()], "").or_llvm_err()?;
+        }
+        b.build_unreachable().or_llvm_err()?;
+        Ok(())
+    }
+
+    /// Transfer both Text owners after validating the issuer-specific extent.
+    fn emit_panic_unpack(&self, module: &Module<'ctx>) -> super::error::Result<FunctionValue<'ctx>> {
+        let ctx = self.context;
+        let word = ctx.i64_type();
+        let ptr = ctx.ptr_type(AddressSpace::default());
+        let fields = ctx.struct_type(&[word.into(); 4], false);
+        let function = self.get_or_declare_fn(module, "verum_panic_unpack",
+            fields.fn_type(&[word.into(), ctx.i8_type().into()], false));
+        function.set_linkage(verum_llvm::module::Linkage::Internal);
+        if function.count_basic_blocks() != 0 { return Ok(function); }
+        let b = ctx.create_builder();
+        b.position_at_end(ctx.append_basic_block(function, "entry"));
+        let value = function.get_nth_param(0).or_internal("panic packet")?.into_int_value();
+        let packet = b.build_int_to_ptr(value, ptr, "packet").or_llvm_err()?;
+        let origin = function.get_nth_param(1).or_internal("panic issuer")?.into_int_value();
+        let invalid = ctx.append_basic_block(function, "invalid");
+        let plain = ctx.append_basic_block(function, "plain");
+        let located = ctx.append_basic_block(function, "located");
+        b.build_switch(origin, invalid, &[
+            (ctx.i8_type().const_int(Self::EXCEPTION_RUNTIME_PANIC, false), plain),
+            (ctx.i8_type().const_int(Self::EXCEPTION_LOCATED_PANIC, false), located),
+        ]).or_llvm_err()?;
+        b.position_at_end(invalid);
+        let trap = self.get_or_declare_fn(module, "llvm.trap", ctx.void_type().fn_type(&[], false));
+        b.build_call(trap, &[], "").or_llvm_err()?;
+        b.build_unreachable().or_llvm_err()?;
+        for (entry, count) in [(plain, 1_u32), (located, 4)] {
+            b.position_at_end(entry);
+            let header = super::runtime::RuntimeLowering::OBJECT_HEADER_SIZE;
+            let bytes = header + u64::from(count) * 8;
+            let valid = super::object_storage::matches_os(ctx, &b, packet, bytes)?;
+            let take = ctx.append_basic_block(function, "take");
+            b.build_conditional_branch(valid, take, invalid).or_llvm_err()?;
+            b.position_at_end(take);
+            super::object_storage::consume(ctx, &b, packet)?;
+            let mut result = fields.const_zero();
+            for index in 0..count {
+                // SAFETY: the selected panic issuer and exact native receipt prove every slot.
+                let slot = unsafe { b.build_in_bounds_gep(ctx.i8_type(), packet,
+                    &[word.const_int(header + u64::from(index) * 8, false)], "slot") }.or_llvm_err()?;
+                let field = b.build_load(word, slot, "value").or_llvm_err()?;
+                result = b.build_insert_value(result, field, index, "result").or_llvm_err()?.into_struct_value();
+            }
+            if count == 1 {
+                let copy = self.get_or_declare_fn(module, "verum_text_from_stride", word.fn_type(&[ptr.into(), word.into(), word.into()], false));
+                let empty = b.build_call(copy, &[ptr.const_null().into(), word.const_zero().into(), word.const_int(1, false).into()],
+                    "empty_file").or_llvm_err()?.basic_value_or("empty panic file")?;
+                result = b.build_insert_value(result, empty, 1, "plain_fields").or_llvm_err()?.into_struct_value();
+            }
+            super::object_storage::release_os(ctx, &b, module, packet, bytes)?;
+            b.build_return(Some(&result)).or_llvm_err()?;
+        }
+        Ok(function)
+    }
+
     // ========================================================================
     // GROUP 3: Exception handling — full LLVM IR
     // ========================================================================
@@ -15814,6 +15911,9 @@ impl<'ctx> PlatformIR<'ctx> {
         );
         take_origin.set_linkage(verum_llvm::module::Linkage::Internal);
         let trap = self.get_or_declare_fn(module, "llvm.trap", void_type.fn_type(&[], false));
+
+        self.emit_located_panic(module)?;
+        let unpack = self.emit_panic_unpack(module)?;
 
         // 8. verum_exception_push() -> ptr
         // Returns pointer to jmp_buf for setjmp. Entry: { jmp_buf(192), value(i64), active(i32), defer_depth(i64) } = 208 bytes
@@ -16137,6 +16237,11 @@ impl<'ctx> PlatformIR<'ctx> {
                 builder.build_unreachable().or_llvm_err()?;
 
                 builder.position_at_end(no_handler);
+                let located = builder.build_int_compare(IntPredicate::EQ,
+                    func.get_nth_param(1).or_internal("exception issuer")?.into_int_value(),
+                    origin_type.const_int(Self::EXCEPTION_LOCATED_PANIC, false), "public_panic").or_llvm_err()?;
+                let code = builder.build_select(located, i32_type.const_int(101, false), i32_type.const_int(134, false),
+                    "uncaught_exit_code").or_llvm_err()?;
                 // No handler: call _exit
                 let exit_fn = self.get_or_declare_fn(
                     module,
@@ -16145,7 +16250,7 @@ impl<'ctx> PlatformIR<'ctx> {
                     void_type.fn_type(&[ctx.i32_type().into()], false),
                 );
                 builder
-                    .build_call(exit_fn, &[ctx.i32_type().const_int(134, false).into()], "")
+                    .build_call(exit_fn, &[code.into()], "")
                     .or_llvm_err()?;
                 builder.build_unreachable().or_llvm_err()?;
             }
@@ -16273,6 +16378,33 @@ impl<'ctx> PlatformIR<'ctx> {
             i64_type.fn_type(&[], false),
         );
         read.set_linkage(verum_llvm::module::Linkage::Internal);
+        let fields = ctx.struct_type(&[i64_type.into(); 4], false);
+        let take = self.get_or_declare_fn(module, "verum_exception_take_panic", fields.fn_type(&[], false));
+        if take.count_basic_blocks() == 0 {
+            let b = ctx.create_builder();
+            b.position_at_end(ctx.append_basic_block(take, "entry"));
+            let origin = b.build_call(take_origin, &[], "origin").or_llvm_err()?.basic_value_or("panic issuer")?.into_int_value();
+            let decode = ctx.append_basic_block(take, "panic");
+            let forward = ctx.append_basic_block(take, "forward_throw");
+            let invalid = ctx.append_basic_block(take, "invalid");
+            b.build_switch(origin, invalid, &[
+                (origin_type.const_int(Self::EXCEPTION_RAW, false), forward),
+                (origin_type.const_int(Self::EXCEPTION_RUNTIME_PANIC, false), decode),
+                (origin_type.const_int(Self::EXCEPTION_LOCATED_PANIC, false), decode),
+            ]).or_llvm_err()?;
+            b.position_at_end(invalid);
+            b.build_call(trap, &[], "").or_llvm_err()?;
+            b.build_unreachable().or_llvm_err()?;
+            b.position_at_end(forward);
+            let value = b.build_call(read, &[], "value").or_llvm_err()?.basic_value_or("panic value")?;
+            b.build_call(raise, &[value.into(), origin.into()], "").or_llvm_err()?;
+            b.build_unreachable().or_llvm_err()?;
+            b.position_at_end(decode);
+            let value = b.build_call(read, &[], "value").or_llvm_err()?.basic_value_or("panic value")?;
+            let fields = b.build_call(unpack, &[value.into(), origin.into()], "fields").or_llvm_err()?
+                .basic_value_or("panic fields")?;
+            b.build_return(Some(&fields)).or_llvm_err()?;
+        }
         let get =
             self.get_or_declare_fn(module, "verum_exception_get", i64_type.fn_type(&[], false));
         if get.count_basic_blocks() == 0 {
@@ -16305,7 +16437,23 @@ impl<'ctx> PlatformIR<'ctx> {
                 .build_call(read, &[], "value")
                 .or_llvm_err()?
                 .basic_value_or("missing exception value")?;
+            let legacy = ctx.append_basic_block(get, "legacy");
+            let located = ctx.append_basic_block(get, "located");
+            let owns_site = builder.build_int_compare(IntPredicate::EQ, origin,
+                origin_type.const_int(Self::EXCEPTION_LOCATED_PANIC, false), "owns_site").or_llvm_err()?;
+            builder.build_conditional_branch(owns_site, located, legacy).or_llvm_err()?;
+            builder.position_at_end(legacy);
             builder.build_return(Some(&value)).or_llvm_err()?;
+            builder.position_at_end(located);
+            // GetException retains its one-field packet ABI for older handlers.
+            let fields = builder.build_call(unpack, &[value.into(), origin.into()], "fields").or_llvm_err()?
+                .basic_value_or("located panic fields")?.into_struct_value();
+            let message = builder.build_extract_value(fields, 0, "message").or_llvm_err()?.into_int_value();
+            let file = builder.build_extract_value(fields, 1, "file").or_llvm_err()?;
+            let free = self.get_or_declare_fn(module, "verum_text_free", void_type.fn_type(&[i64_type.into()], false));
+            builder.build_call(free, &[file.into()], "").or_llvm_err()?;
+            let packet = self.panic_packet(&builder, module, &[message])?;
+            builder.build_return(Some(&packet)).or_llvm_err()?;
         }
 
         for (name, forward) in [
@@ -16331,6 +16479,7 @@ impl<'ctx> PlatformIR<'ctx> {
                     invalid,
                     &[
                         (origin_type.const_int(Self::EXCEPTION_RAW, false), issued),
+                        (origin_type.const_int(Self::EXCEPTION_LOCATED_PANIC, false), issued),
                         (
                             origin_type.const_int(Self::EXCEPTION_RUNTIME_PANIC, false),
                             issued,
@@ -16354,6 +16503,21 @@ impl<'ctx> PlatformIR<'ctx> {
                 builder.build_unreachable().or_llvm_err()?;
                 continue;
             }
+            let located = ctx.append_basic_block(function, "located");
+            let other = ctx.append_basic_block(function, "legacy_or_raw");
+            let owns_site = builder.build_int_compare(IntPredicate::EQ, origin,
+                origin_type.const_int(Self::EXCEPTION_LOCATED_PANIC, false), "owns_site").or_llvm_err()?;
+            builder.build_conditional_branch(owns_site, located, other).or_llvm_err()?;
+            builder.position_at_end(located);
+            let fields = builder.build_call(unpack, &[value.into(), origin.into()], "fields").or_llvm_err()?
+                .basic_value_or("located panic fields")?.into_struct_value();
+            let free = self.get_or_declare_fn(module, "verum_text_free", void_type.fn_type(&[i64_type.into()], false));
+            for index in 0..2 {
+                let text = builder.build_extract_value(fields, index, "owned_text").or_llvm_err()?;
+                builder.build_call(free, &[text.into()], "").or_llvm_err()?;
+            }
+            builder.build_return(None).or_llvm_err()?;
+            builder.position_at_end(other);
             let raw = ctx.append_basic_block(function, "raw");
             let panic = ctx.append_basic_block(function, "runtime_panic");
             let owns_packet = builder

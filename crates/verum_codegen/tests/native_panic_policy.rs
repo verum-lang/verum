@@ -422,3 +422,21 @@ fn regular_panic_homonyms_return_under_both_panic_policies() {
         assert_eq!(child.status.code(), Some(73), "{}", String::from_utf8_lossy(&child.stderr));
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_located_panic_preserves_fields_and_keeps_exit_fatal() {
+    let source = include_str!("../../verum_vbc/tests/fixtures/located_panic.vr");
+    for (entry, policy, expected) in [
+        ("main", PanicStrategy::Unwind, 73),
+        ("pass_throw", PanicStrategy::Unwind, 39),
+        ("fatal", PanicStrategy::Unwind, 37),
+        ("main", PanicStrategy::Abort, 101),
+    ] {
+        let selected = source.replace("fn main()", "fn located()");
+        let entry = if entry == "main" { "located" } else { entry };
+        let selected = format!("{selected}\nfn main()->Int {{ {entry}() }}");
+        let result = native_process(&selected, policy, false);
+        assert_eq!(result.status.code(), Some(expected), "{entry}: {}", String::from_utf8_lossy(&result.stderr));
+    }
+}

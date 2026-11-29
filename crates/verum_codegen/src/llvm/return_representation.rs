@@ -855,6 +855,13 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     );
                     next = false;
                 }
+                I::TakePanic { message, file, line, column } => {
+                    for register in [message, file, line, column] { state.put(*register, R::Value); }
+                }
+                I::PanicAt { message, file, line, column } => {
+                    for register in [message, file, line, column] { use_input(*register, 8, &state); }
+                    next = false;
+                }
                 I::PanicValue { message } => {
                     use_input(*message, 8, &state);
                     next = false;

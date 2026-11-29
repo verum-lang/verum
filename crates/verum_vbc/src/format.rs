@@ -174,7 +174,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.73 retains the type arguments of applied protocol implementations.
 /// VBC 2.74 records the write grant of checked and unsafe reference creation.
 /// VBC 2.75 retains the implementation scope of protocols with zero type parameters.
-pub const VERSION_MINOR: u16 = 75;
+/// VBC 2.76 carries a runtime panic's source site through a typed catch.
+pub const VERSION_MINOR: u16 = 76;
+pub const PANIC_SITE_VERSION: u16 = 76;
 pub const NULLARY_IMPLEMENTATION_SCOPE_VERSION: u16 = 75;
 pub const MUTABLE_REFERENCE_TIER_VERSION: u16 = 74;
 pub const PROTOCOL_IMPLEMENTATION_ARGUMENT_VERSION: u16 = 73;

@@ -973,6 +973,7 @@ pub enum PendingException {
 /// Only the runtime panic producer can publish this handle.
 #[derive(Debug)]
 pub struct PendingPanic {
+    pub(super) site: Option<super::error::PanicSite>,
     pub(super) ticket: Value,
     pub(super) handler_depth: usize,
 }

@@ -146,6 +146,20 @@ pub(in super::super) fn handle_extended(
 ) -> InterpreterResult<DispatchResult> {
     let sub_op_byte = read_u8(state)?;
     match ExtendedSubOpcode::from_byte(sub_op_byte) {
+        Some(ExtendedSubOpcode::PanicAt) => {
+            let message = read_reg(state)?;
+            let file = read_reg(state)?;
+            let line = read_reg(state)?;
+            let column = read_reg(state)?;
+            super::panic_runtime::raise_at(state, message, file, line, column)
+        }
+        Some(ExtendedSubOpcode::TakePanic) => {
+            let message = read_reg(state)?;
+            let file = read_reg(state)?;
+            let line = read_reg(state)?;
+            let column = read_reg(state)?;
+            super::panic_runtime::take_panic(state, message, file, line, column)
+        }
         Some(ExtendedSubOpcode::PanicValue) => {
             let source = read_reg(state)?;
             let value = super::cbgr_helpers::resolve_arg_value(state, state.get_reg(source))?;

@@ -1135,6 +1135,8 @@ pub enum InlineSequenceId {
     Rdtsc,
     /// catch_unwind: catch panics and convert to Result
     CatchUnwind,
+    /// Raise a recoverable panic carrying all four source operands.
+    PanicAt,
     /// ptr_to_ref: convert raw pointer to reference
     PtrToRef,
 
@@ -1627,6 +1629,7 @@ impl Intrinsic {
                 | InlineSequenceId::FutexWakeOneSeq | InlineSequenceId::FutexWakeAllSeq,
             )
             | CodegenStrategy::InlineSequence(InlineSequenceId::FenceSeq | InlineSequenceId::CompilerFenceSeq)
+            | CodegenStrategy::InlineSequence(InlineSequenceId::PanicAt)
             | CodegenStrategy::DirectOpcode(Opcode::Panic | Opcode::AtomicFence) => IntrinsicCallBound::Synchronous,
             _ => IntrinsicCallBound::Unknown,
         }
@@ -5088,11 +5091,11 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         name: "panic_impl",
         category: IntrinsicCategory::Control,
         hints: &[IntrinsicHint::Cold, IntrinsicHint::MayTrap],
-        param_count: 1,
+        param_count: 4,
         return_count: 0,
-        strategy: CodegenStrategy::DirectOpcode(Opcode::Panic),
-        mlir_op: Some("verum.trap"),
-        doc: "Panic implementation",
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::PanicAt),
+        mlir_op: Some("verum.panic_at"),
+        doc: "Raise a panic with its message, source file, line and column",
     },
     Intrinsic {
         name: "unreachable",

@@ -9877,6 +9877,11 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     /// Raise a panic using the Text stored in the operand register.
     PanicValue = 0x11,
 
+    /// Raise a panic with a dynamic message, source file, line and column.
+    PanicAt = 0x16,
+    /// Transfer the message and source site of a runtime panic at catch entry.
+    TakePanic = 0x17,
+
     // ========================================================================
     // Embedded scripting engine (0x20-0x5C) — backing for `core.script`.
     // ========================================================================
@@ -10132,6 +10137,8 @@ impl ExtendedSubOpcode {
             0x0f => Some(Self::CloneTyped),
             0x10 => Some(Self::ProcessExit),
             0x11 => Some(Self::PanicValue),
+            0x16 => Some(Self::PanicAt),
+            0x17 => Some(Self::TakePanic),
             0x20 => Some(Self::ScriptEngineNew),
             0x21 => Some(Self::ScriptEngineFree),
             0x22 => Some(Self::ScriptEngineEval),
@@ -10233,6 +10240,8 @@ impl ExtendedSubOpcode {
             Self::SetFieldNamed => "EXT_SET_FIELD_NAMED",
             Self::ProcessExit => "EXT_PROCESS_EXIT",
             Self::PanicValue => "EXT_PANIC_VALUE",
+            Self::PanicAt => "EXT_PANIC_AT",
+            Self::TakePanic => "EXT_TAKE_PANIC",
             Self::ScriptEngineNew => "EXT_SCRIPT_ENGINE_NEW",
             Self::ScriptEngineFree => "EXT_SCRIPT_ENGINE_FREE",
             Self::ScriptEngineEval => "EXT_SCRIPT_ENGINE_EVAL",
@@ -11791,6 +11800,11 @@ pub enum Instruction {    // ===================================================
         /// Register holding the message.
         message: Reg,
     },
+    /// Raise a panic with the two Text and two Int source operands.
+    PanicAt { message: Reg, file: Reg, line: Reg, column: Reg },
+    /// Transfer the pending panic's message and source site. An empty file means
+    /// that its issuer supplied no site. A language throw continues unwinding.
+    TakePanic { message: Reg, file: Reg, line: Reg, column: Reg },
     /// Unreachable marker.
     Unreachable,
     /// Debug print value.

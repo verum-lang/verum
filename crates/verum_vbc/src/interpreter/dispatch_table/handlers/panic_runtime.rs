@@ -81,7 +81,8 @@ use crate::value::Value;
 /// for "what is a panic" on the Tier-0 catch path.
 pub(in super::super) fn panic_class_message(err: &InterpreterError) -> Option<String> {
     match err {
-        InterpreterError::Panic { message } | InterpreterError::CbgrPanic { message, .. } => Some(message.clone()),
+        InterpreterError::Panic { message } | InterpreterError::LocatedPanic { message, .. }
+        | InterpreterError::CbgrPanic { message, .. } => Some(message.clone()),
         InterpreterError::AssertionFailed { message, .. } => Some(message.clone()),
         InterpreterError::Unreachable { .. } => Some("entered unreachable code".to_string()),
         _ => None,
@@ -122,6 +123,61 @@ fn canonical_panic_function(module: &VbcModule, function: &FunctionDescriptor, l
         None => (origin, name),
     };
     declared == leaf && matches!(owner, "core.base.panic" | "core.intrinsics.control")
+}
+
+/// Decode the source operands before an exception owns either string.
+pub(super) fn raise_at(state: &InterpreterState, message: Reg, file: Reg, line: Reg, column: Reg)
+    -> InterpreterResult<super::super::DispatchResult>
+{
+    fn text(state: &InterpreterState, register: Reg) -> InterpreterResult<String> {
+        let value = super::cbgr_helpers::resolve_arg_value(state, state.get_reg(register))?;
+        if !value.is_small_string() { super::text_storage::TextStorage::checked(state, value)?; }
+        state.read_text(value).ok_or_else(|| InterpreterError::InvalidOperand {
+            message: "panic site requires UTF-8 Text".into(),
+        })
+    }
+    let number = |register| {
+        let value = super::cbgr_helpers::resolve_arg_value(state, state.get_reg(register))?;
+        value.try_as_i64().ok_or_else(|| InterpreterError::InvalidOperand {
+            message: "panic site coordinate must be an Int".into(),
+        })
+    };
+    let message = text(state, message)?;
+    let file = text(state, file)?;
+    let (line, column) = (number(line)?, number(column)?);
+    if file.is_empty() { return Err(InterpreterError::Panic { message }); }
+    Err(InterpreterError::LocatedPanic {
+        message, site: crate::interpreter::error::PanicSite { file: file.into(), line, column },
+    })
+}
+
+/// Only an exception issued as a runtime panic may enter a panic catcher.
+/// Validate the issuer before transferring any result.
+pub(super) fn take_panic(state: &mut InterpreterState, message: Reg, file: Reg, line: Reg, column: Reg)
+    -> InterpreterResult<super::super::DispatchResult>
+{
+    use crate::interpreter::state::PendingException;
+    let operands = [message, file, line, column];
+    if operands.iter().enumerate().any(|(index, register)| operands[..index].contains(register)) {
+        return Err(InterpreterError::InvalidOperand { message: "panic site results overlap".into() });
+    }
+    let (ticket, location) = match state.current_exception.as_ref() {
+        Some(PendingException::RuntimePanic(owner)) => (owner.ticket, owner.site.clone()),
+        Some(PendingException::Thrown(_)) => return super::exceptions::handle_rethrow_exception(state),
+        None => return Err(InterpreterError::InvalidOperand { message: "no panic to recover".into() }),
+    };
+    state.heap.borrow_owned_packet(ticket)?;
+    let (name, row, col) = match location {
+        Some(site) => (alloc_string_value(state, &site.file)?, site.line, site.column),
+        None => (Value::from_small_string("").expect("empty inline Text"), 0, 0),
+    };
+    let payload = state.heap.take_owned_packet(ticket)?;
+    state.current_exception = None;
+    state.set_reg(message, payload.value);
+    state.set_reg(file, name);
+    state.set_reg(line, Value::from_i64(row));
+    state.set_reg(column, Value::from_i64(col));
+    Ok(super::super::DispatchResult::Continue)
 }
 
 /// Try to intercept a `catch_unwind(f)` call.
@@ -235,7 +291,7 @@ pub(in super::super) fn try_intercept_panic_impl(
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
     let Some(function) = state.module.get_function(callee_id) else { return Ok(None); };
-    if arg_count != 4 || !canonical_panic_function(&state.module, function, "panic_impl") {
+    if arg_count != 4 || state.module.header.version_minor >= crate::format::PANIC_SITE_VERSION || !canonical_panic_function(&state.module, function, "panic_impl") {
         return Ok(None);
     }
 

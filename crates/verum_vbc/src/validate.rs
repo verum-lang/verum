@@ -716,7 +716,7 @@ impl<'a> Validator<'a> {
             if let Instruction::TryBegin { handler_offset } = &instr {
                 handler_edges.insert((instr_start as u32, (offset as i64 + i64::from(*handler_offset)) as u32));
             }
-            if matches!(instr, Instruction::DiscardException { .. } | Instruction::RethrowException) {
+            if matches!(instr, Instruction::DiscardException { .. } | Instruction::RethrowException | Instruction::TakePanic { .. }) {
                 dispositions.insert(instr_start as u32);
                 if falls_through {
                     self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start,
@@ -725,7 +725,7 @@ impl<'a> Validator<'a> {
             }
             falls_through = !matches!(instr, Instruction::Jmp { .. } | Instruction::Switch { .. }
                 | Instruction::Ret { .. } | Instruction::RetV | Instruction::TailCall { .. }
-                | Instruction::Panic { .. } | Instruction::PanicValue { .. } | Instruction::Unreachable
+                | Instruction::Panic { .. } | Instruction::PanicValue { .. } | Instruction::PanicAt { .. } | Instruction::Unreachable
                 | Instruction::Throw { .. } | Instruction::RethrowException);
             self.validate_instruction(
                 &instr,
@@ -919,6 +919,19 @@ impl<'a> Validator<'a> {
                             reason: format!("invalid packed array instruction: {error}"),
                         }),
                     }
+                }
+            }
+            Instruction::PanicAt { message, file, line, column } | Instruction::TakePanic { message, file, line, column } => {
+                if self.module.header.version_minor < crate::format::PANIC_SITE_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start,
+                        reason: "structured panic site requires VBC minor 76 or newer".into() });
+                }
+                let operands = [message, file, line, column];
+                for register in operands { self.check_reg(*register, max_reg, &func_name); }
+                if matches!(instr, Instruction::TakePanic { .. }) && operands.iter().enumerate()
+                    .any(|(index, register)| operands[..index].contains(register)) {
+                    self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start,
+                        reason: "panic site result registers must be distinct".into() });
                 }
             }
             Instruction::DiscardException { .. } | Instruction::RethrowException => {

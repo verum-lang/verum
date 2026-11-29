@@ -225,6 +225,7 @@ impl crate::module::VbcModule {
                 | Instruction::RetV
                 | Instruction::Panic { .. }
                 | Instruction::PanicValue { .. }
+                | Instruction::PanicAt { .. }
                 | Instruction::Unreachable => successors.push(exit),
                 Instruction::Switch { .. }
                 | Instruction::TryBegin { .. }

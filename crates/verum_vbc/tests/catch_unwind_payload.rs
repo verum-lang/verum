@@ -296,3 +296,52 @@ fn qualified_user_functions_do_not_receive_the_panic_primitive() {
         assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
     }
 }
+
+#[test]
+fn located_panic_preserves_owned_fields_and_rethrows_nonpanic_issuers() {
+    let original = compile(include_str!("fixtures/located_panic.vr")).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&original).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [original, wire] {
+        let mut vm = Interpreter::try_new_validated(module.clone().into()).unwrap();
+        for (name, expected) in [("main", 73), ("pass_throw", 39)] {
+            let entry = module.find_function_by_name(&format!("core.intrinsics.control.{name}")).unwrap();
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(expected), "{name}");
+        }
+        let fatal = module.find_function_by_name("core.intrinsics.control.fatal").unwrap();
+        assert!(matches!(vm.execute_function(fatal), Err(heap::InterpreterError::ProcessExit(37))));
+    }
+}
+
+#[test]
+fn incompatible_catch_location_and_older_panic_wire_are_rejected() {
+    use verum_vbc::{Instruction, instruction::{ExtendedSubOpcode, Reg}};
+    let source = include_str!("fixtures/located_panic.vr");
+    let invalid = source.replace("column: Int, file: Text", "column: Text, file: Text");
+    assert!(compile(&invalid).unwrap_err().contains("invalid catch_unwind location field"));
+    let mut image = compile(source).unwrap();
+    image.header.version_minor = 75;
+    let err = verum_vbc::validate::validate_module(&image).unwrap_err();
+    assert!(format!("{err:?}").contains("requires VBC minor 76"));
+    let image = compile(source).unwrap();
+    let mut invalid = image.clone();
+    let f = invalid.functions.iter().find(|function| function.instructions.as_ref()
+        .is_some_and(|ops| ops.iter().any(|op| matches!(op, Instruction::TakePanic { .. })))).unwrap();
+    let start = f.bytecode_offset as usize;
+    let end = start + f.bytecode_length as usize;
+    let mut instructions = verum_vbc::bytecode::decode_instructions(&invalid.bytecode[start..end]).unwrap();
+    let take = instructions.iter_mut().find(|i| matches!(i, Instruction::TakePanic { .. })).unwrap();
+    *take = Instruction::TakePanic { message: Reg(0), file: Reg(0), line: Reg(1), column: Reg(2) };
+    let mut encoded = Vec::new();
+    verum_vbc::bytecode::encode_instructions(&instructions, &mut encoded);
+    assert_eq!(encoded.len(), end - start);
+    invalid.bytecode[start..end].copy_from_slice(&encoded);
+    assert!(format!("{:?}", verum_vbc::validate::validate_module(&invalid).unwrap_err()).contains("result registers must be distinct"));
+    assert_eq!(ExtendedSubOpcode::from_byte(0x16), Some(ExtendedSubOpcode::PanicAt));
+    assert_eq!(ExtendedSubOpcode::from_byte(0x17), Some(ExtendedSubOpcode::TakePanic));
+    let mut legacy = compile("fn probe()->Int { 71 }").unwrap();
+    legacy.header.version_minor = 75;
+    let bytes = verum_vbc::serialize::serialize_module(&legacy).unwrap();
+    let legacy = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    assert_eq!(run(legacy).1.try_as_i64(), Some(71));
+}

@@ -45,6 +45,7 @@ impl<'a> Edges<'a> {
             | Instruction::TailCall { .. }
             | Instruction::Panic { .. }
             | Instruction::PanicValue { .. }
+            | Instruction::PanicAt { .. }
             | Instruction::Unreachable
             | Instruction::Throw { .. }
             | Instruction::RethrowException => Self::Stop,

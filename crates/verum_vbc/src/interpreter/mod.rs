@@ -258,7 +258,7 @@ pub fn execute_table_with_args(
     dispatch_table::dispatch_loop_table_with_entry_depth(state, entry_depth)
 }
 pub use cbgr_heap::{OBJECT_META_SIZE, ObjectMeta};
-pub use error::{CbgrFailure, CbgrTarget, CbgrViolationKind, InterpreterError, InterpreterResult};
+pub use error::{CbgrFailure, CbgrTarget, CbgrViolationKind, InterpreterError, InterpreterResult, PanicSite};
 
 use crate::module::{FunctionId, VbcModule};
 use crate::value::Value;

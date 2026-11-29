@@ -6632,6 +6632,32 @@ fn lower_instruction_impl<'ctx>(
             Ok(())
         }
 
+        Instruction::PanicAt { message, file, line, column } => {
+            let word = ctx.types().i64_type();
+            let function = super::error::get_or_declare_function(ctx.get_module(), "verum_panic_at",
+                ctx.llvm_context().void_type().fn_type(&[word.into(); 4], false));
+            let mut arguments = Vec::with_capacity(4);
+            for register in [message, file, line, column] {
+                arguments.push(as_i64(ctx, ctx.get_register(register.0)?, "panic_operand")?.into());
+            }
+            ctx.builder().build_call(function, &arguments, "").or_llvm_err()?;
+            ctx.builder().build_unreachable().or_llvm_err()?;
+            Ok(())
+        }
+        Instruction::TakePanic { message, file, line, column } => {
+            let fields = ctx.llvm_context().struct_type(&[ctx.types().i64_type().into(); 4], false);
+            let function = super::error::get_or_declare_function(ctx.get_module(), "verum_exception_take_panic",
+                fields.fn_type(&[], false));
+            let payload = ctx.builder().build_call(function, &[], "panic_fields").or_llvm_err()?
+                .basic_value_or("missing caught panic fields")?.into_struct_value();
+            for (index, register) in [message, file, line, column].into_iter().enumerate() {
+                let value = ctx.builder().build_extract_value(payload, index as u32, "panic_field").or_llvm_err()?;
+                ctx.set_register(register.0, value);
+            }
+            ctx.mark_text_register(message.0);
+            ctx.mark_text_register(file.0);
+            Ok(())
+        }
         Instruction::PanicValue { message } => {
             let text = as_i64(ctx, ctx.get_register(message.0)?, "panic_text")?;
             let i64_type = ctx.types().i64_type();
@@ -30297,6 +30323,9 @@ fn lower_extended<'ctx>(
         }
         Some(ExtendedSubOpcode::NewClosureTyped | ExtendedSubOpcode::NewClosureWitnessed) => Err(LlvmLoweringError::unsupported(
             "typed NewClosure must be structurally decoded before lowering",
+        )),
+        Some(ExtendedSubOpcode::PanicAt | ExtendedSubOpcode::TakePanic) => Err(LlvmLoweringError::unsupported(
+            "structured panic requires the canonical decoded instruction",
         )),
         Some(ExtendedSubOpcode::PanicValue) => Err(LlvmLoweringError::unsupported(
             "PanicValue requires the canonical decoded instruction",

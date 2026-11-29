@@ -811,6 +811,8 @@ fn write_instruction(
             str_name(module, *message_id)
         ),
         Panic { message_id } => write!(out, "PANIC     {}", str_name(module, *message_id)),
+        PanicAt { message, file, line, column } => write!(out, "PANIC_AT {}, {}, {}, {}", r(message), r(file), r(line), r(column)),
+        TakePanic { message, file, line, column } => write!(out, "TAKE_PANIC {}, {}, {}, {}", r(message), r(file), r(line), r(column)),
         PanicValue { message } => write!(out, "PANIC_VALUE {}", r(message)),
         Unreachable => write!(out, "UNREACHABLE"),
         DebugPrint { value } => write!(out, "DBG_PRINT {}", r(value)),

@@ -1454,7 +1454,13 @@ fn dispatch_until_return(
             let packet = handlers::panic_runtime::panic_packet(state, &message)?;
             let handler = state.exception_handlers.pop().expect("handler checked above");
             state.current_exception = Some(super::state::PendingException::RuntimePanic(
-                super::state::PendingPanic { ticket: packet, handler_depth: handler.stack_depth },
+                super::state::PendingPanic {
+                    ticket: packet, handler_depth: handler.stack_depth,
+                    site: match error {
+                        InterpreterError::LocatedPanic { site, .. } => Some(site.clone()),
+                        _ => None,
+                    },
+                },
             ));
             handlers::exceptions::unwind_to_handler(state, handler)?;
             continue;

@@ -1,0 +1,35 @@
+module core.intrinsics.control;
+
+type Site is { column: Int, file: Text, line: Int, offset: Int };
+type IntrinsicPanicInfo is { message: Text, location: Maybe<Site> };
+
+@intrinsic("catch_unwind")
+fn fence<T>(f: fn() -> T) -> Result<T, IntrinsicPanicInfo>;
+
+fn raise_site(message: Text, file: Text, line: Int, column: Int) -> Never {
+    @intrinsic("panic_impl", message, file, line, column)
+}
+
+fn verify(info: &IntrinsicPanicInfo) -> Int {
+    if info.message != "сообщение с местом" { return 21; }
+    match &info.location {
+        Maybe.Some(site) => if site.file == "исходник.vr" && site.line == 719 && site.column == 23 && site.offset == 0 { 73 } else { 22 },
+        Maybe.None => 23,
+    }
+}
+
+fn main() -> Int {
+    match fence(|| { raise_site("сообщение с местом", "исходник.vr", 719, 23); 0 }) {
+        Result.Err(info) => verify(&info),
+        Result.Ok(_) => 24,
+    }
+}
+
+fn pass_throw() -> Int {
+    try { let r = fence(|| { throw 39; 0 }); 11 } recover |value| { value }
+}
+
+fn fatal() -> Int {
+    let result = fence(|| { @intrinsic("verum.process.exit", 37); 0 });
+    17
+}

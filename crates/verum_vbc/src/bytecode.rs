@@ -824,6 +824,16 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             encode_varint(*message_id as u64, output);
         }
 
+        Instruction::PanicAt { message, file, line, column } => {
+            output.push(Opcode::Extended.to_byte());
+            output.push(ExtendedSubOpcode::PanicAt.to_byte());
+            for register in [message, file, line, column] { encode_reg(*register, output); }
+        }
+        Instruction::TakePanic { message, file, line, column } => {
+            output.push(Opcode::Extended.to_byte());
+            output.push(ExtendedSubOpcode::TakePanic.to_byte());
+            for register in [message, file, line, column] { encode_reg(*register, output); }
+        }
         Instruction::PanicValue { message } => {
             output.push(Opcode::Extended.to_byte());
             output.push(ExtendedSubOpcode::PanicValue.to_byte());
@@ -5453,6 +5463,13 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     dst: decode_reg(data, offset)?,
                 }),
                 Some(ExtendedSubOpcode::RethrowException) => Ok(Instruction::RethrowException),
+                Some(ExtendedSubOpcode::PanicAt) => Ok(Instruction::PanicAt {
+                    message: decode_reg(data, offset)?, file: decode_reg(data, offset)?,
+                    line: decode_reg(data, offset)?, column: decode_reg(data, offset)?,
+                }),
+                Some(ExtendedSubOpcode::TakePanic) => Ok(Instruction::TakePanic {
+                    message: decode_reg(data, offset)?, file: decode_reg(data, offset)?, line: decode_reg(data, offset)?, column: decode_reg(data, offset)?,
+                }),
                 Some(ExtendedSubOpcode::PanicValue) => Ok(Instruction::PanicValue {
                     message: decode_reg(data, offset)?,
                 }),

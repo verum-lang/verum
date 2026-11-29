@@ -13,6 +13,14 @@ use crate::types::TypeId;
 // capability violation (read/write/execute permission), and null dereference.
 pub use verum_common::CbgrViolationKind;
 
+/// Coordinates supplied by the panic issuer. An empty filename has no location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanicSite {
+    pub file: verum_common::Text,
+    pub line: i64,
+    pub column: i64,
+}
+
 /// A rejected reference may identify a VM register rather than a native
 /// address. Keeping the two distinct prevents diagnostic pointer inspection
 /// from treating a stale register index as accessible memory.
@@ -226,6 +234,8 @@ pub enum InterpreterError {
     },
 
     /// Explicit panic.
+    LocatedPanic { message: String, site: PanicSite },
+
     Panic {
         /// Panic message.
         message: String,
@@ -526,6 +536,9 @@ impl fmt::Display for InterpreterError {
                     write!(f, " in {}", function)?;
                 }
                 write!(f, ": {}", message)
+            }
+            Self::LocatedPanic { message, site } => {
+                write!(f, "Panic: {message} at {}:{}:{}", site.file, site.line, site.column)
             }
             Self::Panic { message } => {
                 write!(f, "Panic: {}", message)

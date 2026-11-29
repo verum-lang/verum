@@ -98,6 +98,10 @@ pub(in super::super) fn handle_rethrow_exception(
         unwind_to_handler(state, handler)?;
         return Ok(DispatchResult::Continue);
     }
+    let site = match &*pending {
+        PendingException::RuntimePanic(owner) => owner.site.clone(),
+        PendingException::Thrown(_) => None,
+    };
     let message = match pending {
         PendingException::Thrown(value) => {
             let value = *value;
@@ -113,7 +117,10 @@ pub(in super::super) fn handle_rethrow_exception(
     };
     discard_unread_panic(state)?;
     state.current_exception = None;
-    Err(InterpreterError::Panic { message })
+    match site {
+        Some(site) => Err(InterpreterError::LocatedPanic { message, site }),
+        None => Err(InterpreterError::Panic { message }),
+    }
 }
 
 // ============================================================================

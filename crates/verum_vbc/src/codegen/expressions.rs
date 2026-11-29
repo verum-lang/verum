@@ -1488,7 +1488,7 @@ impl VbcCodegen {
                     && expr.span.start < expr.span.end
                     && matches!(
                         self.ctx.instructions.last(),
-                        Some(Instruction::Panic { .. } | Instruction::PanicValue { .. } | Instruction::Unreachable)
+                        Some(Instruction::Panic { .. } | Instruction::PanicValue { .. } | Instruction::PanicAt { .. } | Instruction::Unreachable)
                     )
                     && !self.ctx.has_label_in_instruction_range(end, end)
                 {
@@ -36700,7 +36700,7 @@ impl VbcCodegen {
     fn catch_unwind_error_type(
         &self,
         declared_return: Option<&crate::types::TypeRef>,
-    ) -> CodegenResult<crate::types::TypeId> {
+    ) -> CodegenResult<(crate::types::TypeId, crate::types::TypeId, Vec<String>)> {
         use crate::types::{TypeId, TypeKind, TypeRef};
         let id = if let Some(return_type) = declared_return {
             match return_type {
@@ -36733,7 +36733,29 @@ impl VbcCodegen {
         if !valid {
             return Err(CodegenError::internal("catch_unwind error descriptor must declare { message: Text, location: Maybe<Location> }"));
         }
-        Ok(id)
+        let TypeRef::Instantiated { args, .. } = &td.fields[1].type_ref else { unreachable!() };
+        let TypeRef::Concrete(site_id) = args[0] else {
+            return Err(CodegenError::internal("catch_unwind location must be a concrete record"));
+        };
+        let site = self.type_by_id(site_id).filter(|ty| ty.kind == TypeKind::Record)
+            .ok_or_else(|| CodegenError::internal("catch_unwind location descriptor is missing"))?;
+        // Construct the selected declaration in its own field order. The raw
+        // control intrinsic also declares a byte offset, unknown to panic_at.
+        let mut names = Vec::new();
+        for field in &site.fields {
+            let name = self.ctx.strings.get(field.name.0 as usize)
+                .ok_or_else(|| CodegenError::internal("catch_unwind location field name is missing"))?;
+            let ty = match name.as_str() {
+                "file" => TypeId::TEXT,
+                "line" | "column" | "offset" => TypeId::INT,
+                _ => return Err(CodegenError::internal("unsupported catch_unwind location field")),
+            };
+            if field.type_ref != TypeRef::Concrete(ty) || names.contains(name) {
+                return Err(CodegenError::internal("invalid catch_unwind location field"));
+            }
+            names.push(name.clone());
+        }
+        Ok((id, site_id, names))
     }
 
     /// Emits an inline sequence for optimized intrinsic operations.
@@ -38724,6 +38746,12 @@ impl VbcCodegen {
                 // Read timestamp counter - use monotonic nanos as approximation
                 self.emit_intrinsic_library_call("verum_rdtsc", args, dest)?;
             }
+            InlineSequenceId::PanicAt => {
+                let &[message, file, line, column] = args else {
+                    return Err(CodegenError::internal("panic_impl requires message, file, line and column"));
+                };
+                self.ctx.emit(Instruction::PanicAt { message, file, line, column });
+            }
             InlineSequenceId::CatchUnwind => {
                 // catch_unwind(closure) -> Result<T, PanicInfo>.
                 //
@@ -38744,7 +38772,7 @@ impl VbcCodegen {
                 } else {
                     // Validate the declaration before emitting any constructor.
                     // The declaration owns the public panic payload nominal.
-                    let panic_type = self.catch_unwind_error_type(declared_return)?;
+                    let (panic_type, site_type, site_fields) = self.catch_unwind_error_type(declared_return)?;
                     let hl = self.ctx.new_label("catch_unwind_h");
                     let el = self.ctx.new_label("catch_unwind_e");
                     self.ctx.emit_forward_jump(&hl, |o| {
@@ -38768,15 +38796,39 @@ impl VbcCodegen {
                     self.ctx
                         .emit_forward_jump(&el, |o| Instruction::Jmp { offset: o });
                     self.ctx.define_label(&hl);
-                    let ex = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::GetException { dst: ex });
-                    // T1536: the runtime packet owns a message, not a public
-                    // PanicInfo nominal. The catch declaration owns that type.
                     let message = self.ctx.alloc_temp();
+                    let file = self.ctx.alloc_temp();
+                    let line = self.ctx.alloc_temp();
+                    let column = self.ctx.alloc_temp();
+                    self.ctx.emit(Instruction::TakePanic { message, file, line, column });
                     let location = self.ctx.alloc_temp();
-                    let public_error = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::GetF { dst: message, obj: ex, field_idx: 0 });
+                    let length = self.ctx.alloc_temp();
+                    self.emit_intrinsic_inline_sequence(InlineSequenceId::TextByteLen,
+                        &[file], length, 0, None)?;
+                    let absent = self.ctx.new_label("panic_site_absent");
+                    let done = self.ctx.new_label("panic_site_ready");
+                    self.ctx.emit_forward_jump(&absent, |offset| Instruction::JmpNot { cond: length, offset });
+                    let site = self.ctx.alloc_temp();
+                    self.ctx.emit(Instruction::New { dst: site, type_id: site_type.0, field_count: site_fields.len() as u32 });
+                    for (index, name) in site_fields.iter().enumerate() {
+                        let value = match name.as_str() {
+                            "file" => file, "line" => line, "column" => column,
+                            _ => { self.ctx.emit(Instruction::LoadI { dst: length, value: 0 }); length }
+                        };
+                        self.ctx.emit(Instruction::SetF { obj: site, field_idx: index as u32, value });
+                    }
+                    if !site_fields.iter().any(|name| name == "file") {
+                        self.ctx.emit(Instruction::DropTyped { src: file, type_ref: crate::TypeRef::Concrete(crate::TypeId::TEXT) });
+                    }
+                    self.emit_make_variant(location, verum_common::well_known_types::maybe_success_tag(), 1, Some("Maybe"));
+                    self.ctx.emit(Instruction::SetVariantData { variant: location, field: 0, value: site });
+                    self.ctx.emit_forward_jump(&done, |offset| Instruction::Jmp { offset });
+                    self.ctx.define_label(&absent);
+                    self.ctx.emit(Instruction::DropTyped { src: file, type_ref: crate::TypeRef::Concrete(crate::TypeId::TEXT) });
                     self.emit_make_variant(location, verum_common::well_known_types::maybe_none_tag(), 0, Some("Maybe"));
+                    self.ctx.define_label(&done);
+                    for reg in [site, length, column, line, file] { self.ctx.free_temp(reg); }
+                    let public_error = self.ctx.alloc_temp();
                     self.ctx.emit(Instruction::New { dst: public_error, type_id: panic_type.0, field_count: 2 });
                     self.ctx.emit(Instruction::SetF { obj: public_error, field_idx: 0, value: message });
                     self.ctx.emit(Instruction::SetF { obj: public_error, field_idx: 1, value: location });
@@ -38784,7 +38836,6 @@ impl VbcCodegen {
                     self.ctx.free_temp(public_error);
                     self.ctx.free_temp(location);
                     self.ctx.free_temp(message);
-                    self.ctx.free_temp(ex);
                     self.ctx.define_label(&el);
                 }
             }

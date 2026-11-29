@@ -3300,6 +3300,13 @@ impl IntrinsicLowering {
                 operands: operands.to_vec(),
                 region: None,
             }),
+            InlineSequenceId::PanicAt => self.emit(MlirOp {
+                name: "verum.panic_at".into(),
+                attrs: vec![],
+                result_types: vec![],
+                operands: operands.to_vec(),
+                region: None,
+            }),
             InlineSequenceId::CatchUnwind => self.emit(MlirOp {
                 name: "verum.catch_unwind".to_string(),
                 attrs: vec![],
