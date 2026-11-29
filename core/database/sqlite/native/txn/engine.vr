@@ -50,7 +50,7 @@ implement TxnEngine {
     fn find_index(&self, name: &Text) -> Maybe<Int> {
         let mut i: Int = 0;
         while i < self.schemas.len() {
-            if self.schemas.get(i).name == *name {
+            if self.schemas[i].name == *name {
                 return Maybe.Some(i);
             }
             i = i + 1;
@@ -61,7 +61,7 @@ implement TxnEngine {
     /// -1 iff the named schema is unknown.
     public fn sqlite3_txn_state(&self, name: &Text) -> Int {
         match self.find_index(name) {
-            Maybe.Some(i) => state_numeric(&self.schemas.get(i).state),
+            Maybe.Some(i) => state_numeric(&self.schemas[i].state),
             Maybe.None => -1,
         }
     }
@@ -87,7 +87,7 @@ implement TxnEngine {
     fn set_state_inner(&mut self, name: &Text, next: TxnState) -> Bool {
         match self.find_index(name) {
             Maybe.Some(i) => {
-                self.schemas.get_mut(i).state = next;
+                self.schemas[i].state = next;
                 let autocommit_should_hold = self.all_none();
                 self.autocommit = if autocommit_should_hold { on() } else { off() };
                 true
@@ -99,7 +99,7 @@ implement TxnEngine {
     fn all_none(&self) -> Bool {
         let mut i: Int = 0;
         while i < self.schemas.len() {
-            match &self.schemas.get(i).state {
+            match &self.schemas[i].state {
                 TxNone => {}
                 _ => return false,
             }

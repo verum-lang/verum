@@ -36,9 +36,9 @@ implement MutexAssertEngine {
     public fn acquire(&mut self, mutex_id: Int64, owner: Int64) -> Bool {
         let mut i: Int = 0;
         while i < self.held.len() {
-            if self.held.get(i).id == mutex_id {
-                if self.held.get(i).owner != 0_i64 { return false; }
-                self.held.get_mut(i).owner = owner;
+            if self.held[i].id == mutex_id {
+                if self.held[i].owner != 0_i64 { return false; }
+                self.held[i].owner = owner;
                 return true;
             }
             i = i + 1;
@@ -50,8 +50,8 @@ implement MutexAssertEngine {
     public fn release(&mut self, mutex_id: Int64) -> Bool {
         let mut i: Int = 0;
         while i < self.held.len() {
-            if self.held.get(i).id == mutex_id {
-                self.held.get_mut(i).owner = 0 as Int64;
+            if self.held[i].id == mutex_id {
+                self.held[i].owner = 0 as Int64;
                 return true;
             }
             i = i + 1;
@@ -65,8 +65,8 @@ implement MutexAssertEngine {
         if always_true_in_release(&self.mode) { return 1; }
         let mut i: Int = 0;
         while i < self.held.len() {
-            if self.held.get(i).id == mutex_id {
-                return if self.held.get(i).owner != 0_i64 { 1 } else { 0 };
+            if self.held[i].id == mutex_id {
+                return if self.held[i].owner != 0_i64 { 1 } else { 0 };
             }
             i = i + 1;
         }

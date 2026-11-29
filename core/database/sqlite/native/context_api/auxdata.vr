@@ -42,9 +42,9 @@ implement AuxRegistry {
     public fn set(&mut self, arg_index: Int, handle: Int64) -> Int64 {
         let mut i: Int = 0;
         while i < self.slots.len() {
-            if self.slots.get(i).arg_index == arg_index {
-                let prev = self.slots.get(i).handle;
-                self.slots.get_mut(i).handle = handle;
+            if self.slots[i].arg_index == arg_index {
+                let prev = self.slots[i].handle;
+                self.slots[i].handle = handle;
                 return prev;
             }
             i = i + 1;
@@ -56,8 +56,8 @@ implement AuxRegistry {
     public fn get(&self, arg_index: Int) -> Int64 {
         let mut i: Int = 0;
         while i < self.slots.len() {
-            if self.slots.get(i).arg_index == arg_index {
-                return self.slots.get(i).handle;
+            if self.slots[i].arg_index == arg_index {
+                return self.slots[i].handle;
             }
             i = i + 1;
         }

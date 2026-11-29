@@ -46,7 +46,7 @@ implement VtabInRegistry {
     fn find(&self, index: Int) -> Int {
         let mut i: Int = 0;
         while i < self.states.len() {
-            if self.states.get(i).index == index { return i; }
+            if self.states[i].index == index { return i; }
             i = i + 1;
         }
         -1
@@ -59,19 +59,19 @@ implement VtabInRegistry {
         if idx < 0 { return 0; }
         match mode {
             RmQuery => {
-                if self.states.get(idx).eligible { 1 } else { 0 }
+                if self.states[idx].eligible { 1 } else { 0 }
             }
             RmCommit => {
-                if self.states.get(idx).eligible {
-                    self.states.get_mut(idx).handled = true;
+                if self.states[idx].eligible {
+                    self.states[idx].handled = true;
                     1
                 } else {
                     0
                 }
             }
             RmRevert => {
-                self.states.get_mut(idx).handled = false;
-                if self.states.get(idx).eligible { 1 } else { 0 }
+                self.states[idx].handled = false;
+                if self.states[idx].eligible { 1 } else { 0 }
             }
         }
     }
@@ -79,7 +79,7 @@ implement VtabInRegistry {
     public fn any_handled(&self) -> Bool {
         let mut i: Int = 0;
         while i < self.states.len() {
-            if self.states.get(i).handled { return true; }
+            if self.states[i].handled { return true; }
             i = i + 1;
         }
         false

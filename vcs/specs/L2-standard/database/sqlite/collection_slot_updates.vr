@@ -1,0 +1,52 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: sqlite, collections
+// @expected-exit: 0
+
+mount core.database.sqlite.native.bind_clear_api.engine.new_engine as clear_engine;
+mount core.database.sqlite.native.context_api.auxdata.new_registry as aux_registry;
+mount core.database.sqlite.native.mutex_assertions.engine.new_engine as mutex_engine;
+mount core.database.sqlite.native.mutex_assertions.mode.BuildMode;
+mount core.database.sqlite.native.txn.engine.new_engine as txn_engine;
+mount core.database.sqlite.native.vtab_in.registry.{new_registry as in_registry, new_state};
+mount core.database.sqlite.native.vtab_in.mode.RequestMode;
+
+fn verify_slot_updates() -> Int {
+    let mut binds = clear_engine(2);
+    assert(!binds.mark_bound(0, 4_i64));
+    assert(binds.mark_bound(2, 12_i64));
+    assert(binds.bound_count() == 1);
+    assert(binds.sqlite3_clear_bindings() == 0 && binds.bound_count() == 0);
+
+    let mut aux = aux_registry();
+    assert(aux.set(3, 41_i64) == 0_i64);
+    assert(aux.set(3, 73_i64) == 41_i64);
+    assert(aux.get(3) == 73_i64 && aux.get(4) == 0_i64 && aux.len() == 1);
+
+    let mut locks = mutex_engine(BuildMode.BmDebug);
+    assert(locks.acquire(5_i64, 71_i64));
+    assert(!locks.acquire(5_i64, 72_i64));
+    assert(locks.release(5_i64));
+    assert(locks.sqlite3_mutex_held(5_i64) == 0);
+    assert(locks.acquire(5_i64, 72_i64) && locks.sqlite3_mutex_held(5_i64) == 1);
+
+    let mut txn = txn_engine();
+    assert(txn.begin_read("main") && txn.sqlite3_txn_state(&"main") == 1);
+    assert(txn.promote_to_write("main") && txn.sqlite3_txn_state(&"main") == 2);
+    assert(txn.sqlite3_txn_state(&"temp") == 0);
+    assert(txn.rollback("main") && txn.sqlite3_get_autocommit() == 1);
+
+    let mut constraints = in_registry();
+    constraints.register(new_state(2, true));
+    constraints.register(new_state(3, false));
+    assert(constraints.sqlite3_vtab_in(3, &RequestMode.RmCommit) == 0);
+    assert(!constraints.any_handled());
+    assert(constraints.sqlite3_vtab_in(2, &RequestMode.RmCommit) == 1);
+    assert(constraints.any_handled());
+    assert(constraints.sqlite3_vtab_in(2, &RequestMode.RmRevert) == 1);
+    assert(!constraints.any_handled());
+    73
+}
+
+fn main() { assert(verify_slot_updates() == 73); }

@@ -46,7 +46,7 @@ public fn new_engine(n_params: Int) -> ClearEngine {
 implement ClearEngine {
     public fn mark_bound(&mut self, index: Int, byte_estimate: Int64) -> Bool {
         if index <= 0 || index >= self.slots.len() { return false; }
-        self.slots.get_mut(index).bound = true;
+        self.slots[index].bound = true;
         self.bytes_released_estimate = self.bytes_released_estimate + byte_estimate;
         true
     }
@@ -58,7 +58,7 @@ implement ClearEngine {
         self.clears = self.clears + 1_i64;
         let mut i: Int = 0;
         while i < self.slots.len() {
-            self.slots.get_mut(i).bound = false;
+            self.slots[i].bound = false;
             i = i + 1;
         }
         self.bytes_released_estimate = 0 as Int64;
@@ -69,7 +69,7 @@ implement ClearEngine {
         let mut n: Int = 0;
         let mut i: Int = 0;
         while i < self.slots.len() {
-            if self.slots.get(i).bound { n = n + 1; }
+            if self.slots[i].bound { n = n + 1; }
             i = i + 1;
         }
         n
