@@ -37,15 +37,24 @@ fn word_width_requires_a_word_on_every_loop_and_recovery_edge() {
     let use_value = I::UnaryI { op: UnaryIntOp::Neg, dst: Reg(3), src: Reg(2) };
     let words_at = |body: &[I]| {
         InstructionFlow::build(&module, body).unwrap()
-            .integer_word_inputs(&module, body, Set::new(), &Set::from_iter([2])).unwrap()
+            .integer_word_inputs(&module, body, Set::new(), Set::new(), &Set::from_iter([2])).unwrap()
     };
     for (producer, word_expected) in [(word.clone(), true), (wide, false)] {
         let backedge = [
             word.clone(), use_value.clone(), I::JmpNot { cond: Reg(0), offset: 3 },
             producer, I::Jmp { offset: -3 }, I::RetV,
         ];
-        assert_eq!(words_at(&backedge).contains_key(&1), word_expected);
+        let plan = words_at(&backedge)[&1];
+        assert_eq!(plan.words[0] == Some(Reg(2)), word_expected);
+        assert_eq!(plan.conditional[0] == Some(Reg(2)), !word_expected);
     }
+    let opaque_write = [
+        word.clone(),
+        I::Call { dst: Reg(4), func_id: 0, args: verum_vbc::instruction::RegRange::new(Reg(0), 1) },
+        use_value.clone(),
+        I::RetV,
+    ];
+    assert!(!words_at(&opaque_write).contains_key(&2));
     let recovery = [
         word, I::TryBegin { handler_offset: 3 }, use_value.clone(), I::RetV, use_value, I::RetV,
     ];

@@ -36,6 +36,7 @@ mod target_query;
 mod environment;
 mod field_carrier;
 mod flat_record;
+mod integer_width;
 
 /// Emit a diagnosable runtime abort for an operation that has no honest
 /// Tier-1 lowering.
@@ -2595,7 +2596,11 @@ pub(super) fn lower_instruction_with_producers<'ctx>(
     ctx.begin_array_storage_instruction(instr);
     ctx.begin_callable_instruction(instr);
     let grant = super::local_borrow_grants::before(ctx, instr)?;
-    lower_instruction_impl(ctx, instr, reaching_callables)?;
+    if ctx.conditional_integer_inputs == [None; 2] {
+        lower_instruction_impl(ctx, instr, reaching_callables)?;
+    } else {
+        integer_width::lower(ctx, instr, reaching_callables)?;
+    }
     if let Some((reg, value)) = grant {
         ctx.local_borrow_grants.set(ctx.builder(), reg, value)?;
     }
@@ -41592,7 +41597,9 @@ fn lower_value_identity<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src
 
 fn lower_mov<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> Result<()> {
     let callable = ctx.callable_producer(src);
+    let width = ctx.tracks_integer_width(dst).then(|| ctx.read_integer_width(src)).transpose()?;
     lower_value_identity(ctx, dst, src)?;
+    if let Some(wide) = width { ctx.write_integer_width(dst, wide)?; }
     if let Some(producer) = callable {
         ctx.record_callable_producer(dst, producer);
     }

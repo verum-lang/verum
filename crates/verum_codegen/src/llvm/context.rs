@@ -291,6 +291,9 @@ pub struct FunctionContext<'a, 'ctx> {
     wide_int_registers: std::collections::HashSet<u16>,
     /// Machine-word operands proven on every incoming edge at the current operation.
     pub(super) integer_word_inputs: [Maybe<Reg>; 2],
+    pub(super) conditional_integer_inputs: [Maybe<Reg>; 2],
+    /// Runtime width accompanies numeric values only in functions with a mixed-width use.
+    integer_width_flags: Map<Reg, PointerValue<'ctx>>,
 
     /// Registers that hold string pointers (for correct DebugPrint dispatch).
     /// NOTE: Being replaced by text_registers. Kept during migration.
@@ -916,6 +919,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             alloca_register_types: HashMap::new(),
             wide_int_registers: std::collections::HashSet::new(),
             integer_word_inputs: [None; 2],
+            conditional_integer_inputs: [None; 2],
+            integer_width_flags: Map::new(),
             string_registers: std::collections::HashSet::new(),
             text_registers: std::collections::HashSet::new(),
             bool_registers: std::collections::HashSet::new(),
@@ -1047,6 +1052,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             alloca_register_types: HashMap::new(),
             wide_int_registers: std::collections::HashSet::new(),
             integer_word_inputs: [None; 2],
+            conditional_integer_inputs: [None; 2],
+            integer_width_flags: Map::new(),
             string_registers: std::collections::HashSet::new(),
             text_registers: std::collections::HashSet::new(),
             bool_registers: std::collections::HashSet::new(),
@@ -2060,6 +2067,33 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     /// See the `wide_int_registers` field docs for the invariant.
     pub fn set_wide_int_registers(&mut self, regs: std::collections::HashSet<u16>) {
         self.wide_int_registers = regs;
+    }
+
+    pub(super) fn initialize_integer_width_flags(&mut self, registers: &[Reg]) -> Result<()> {
+        let ty = self.llvm_context().bool_type();
+        for &reg in registers {
+            let slot = self.builder.build_alloca(ty, &format!("r{}_is_wide", reg.0)).or_llvm_err()?;
+            self.builder.build_store(slot, ty.const_zero()).or_llvm_err()?;
+            self.integer_width_flags.insert(reg, slot);
+        }
+        Ok(())
+    }
+
+    pub(super) fn tracks_integer_width(&self, reg: Reg) -> bool {
+        self.integer_width_flags.contains_key(&reg)
+    }
+
+    pub(super) fn read_integer_width(&self, reg: Reg) -> Result<IntValue<'ctx>> {
+        let ty = self.llvm_context().bool_type();
+        let Some(slot) = self.integer_width_flags.get(&reg) else { return Ok(ty.const_zero()) };
+        Ok(self.builder.build_load(ty, *slot, "is_wide").or_llvm_err()?.into_int_value())
+    }
+
+    pub(super) fn write_integer_width(&self, reg: Reg, wide: IntValue<'ctx>) -> Result<()> {
+        if let Some(slot) = self.integer_width_flags.get(&reg) {
+            self.builder.build_store(*slot, wide).or_llvm_err()?;
+        }
+        Ok(())
     }
 
     /// True iff this register's alloca slot is the 128-bit wide slot (T0272).
@@ -3133,6 +3167,13 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     pub fn set_register(&mut self, reg: u16, value: BasicValueEnum<'ctx>) {
         if self.register_write_error.is_some() {
             return;
+        }
+        if self.tracks_integer_width(Reg(reg)) {
+            let wide = value.is_int_value() && value.into_int_value().get_type().get_bit_width() == 128;
+            if let Err(error) = self.write_integer_width(Reg(reg), self.llvm_context().bool_type().const_int(u64::from(wide), false)) {
+                self.register_write_error = Some(error);
+                return;
+            }
         }
         if self.local_borrow_grants.tracks(Reg(reg))
             && let Err(error) = self.local_borrow_grants.set(

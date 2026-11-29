@@ -2,11 +2,11 @@
 //! particular value reaching an integer operation is an ordinary machine word.
 use super::InstructionFlow;
 use crate::llvm::Result;
-use verum_common::{Map, Maybe, Set};
+use verum_common::{List, Map, Maybe, Set};
 use verum_vbc::{
     VbcModule,
     encoding::decode_reg,
-    instruction::{ArithSubOpcode, BitwiseOp, Instruction as I, Reg},
+    instruction::{ArithSubOpcode, BitwiseOp, Instruction as I, Reg, TypeInspection},
     module::Constant,
 };
 
@@ -17,23 +17,100 @@ fn truncated_word(operands: &[u8]) -> Maybe<Reg> {
     matches!(&operands[cursor..], [1..=64]).then_some(dst)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Width {
+    Word,
+    Wide,
+    Either,
+}
+
+impl Width {
+    fn union(self, other: Self) -> Self {
+        if self == other { self } else { Self::Either }
+    }
+
+    fn arithmetic(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Wide, _) | (_, Self::Wide) => Self::Wide,
+            (Self::Word, Self::Word) => Self::Word,
+            _ => Self::Either,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::llvm) struct IntegerInputs {
+    pub words: [Maybe<Reg>; 2],
+    pub conditional: [Maybe<Reg>; 2],
+}
+
+impl IntegerInputs {
+    pub fn has_condition(&self) -> bool {
+        self.conditional != [None; 2]
+    }
+}
+
 impl InstructionFlow {
+    /// A width bit is needed only at an ambiguous input or on a move feeding it.
+    pub(in crate::llvm) fn integer_width_flags(
+        &self,
+        body: &[I],
+        inputs: &Map<usize, IntegerInputs>,
+        wide_slots: &Set<u16>,
+    ) -> List<Reg> {
+        let mut required: Set<_> = inputs
+            .values()
+            .flat_map(|input| input.conditional.into_iter().flatten())
+            .collect();
+        if required.is_empty() {
+            return List::new();
+        }
+        let mut sources: Map<Reg, List<Reg>> = Map::new();
+        for (pc, op) in body.iter().enumerate() {
+            if let I::Mov { dst, src } = op
+                && self.reachable[pc]
+                && wide_slots.contains(&src.0)
+            {
+                sources.entry(*dst).or_default().push(*src);
+            }
+        }
+        let mut pending: List<_> = required.iter().copied().collect();
+        while let Some(dst) = pending.pop() {
+            if let Some(moves) = sources.get(&dst) {
+                for &src in moves {
+                    if required.insert(src) {
+                        pending.push(src);
+                    }
+                }
+            }
+        }
+        let mut ordered: List<_> = required.into_iter().collect();
+        ordered.sort_unstable_by_key(|r| r.0);
+        ordered
+    }
+
     pub(in crate::llvm) fn integer_word_inputs(
         &self,
         module: &VbcModule,
         body: &[I],
         entry: Set<Reg>,
+        wide_parameters: Set<Reg>,
         wide_slots: &Set<u16>,
-    ) -> Result<Map<usize, [Maybe<Reg>; 2]>> {
+    ) -> Result<Map<usize, IntegerInputs>> {
         let mut inputs = Map::new();
         if wide_slots.is_empty() {
             return Ok(inputs);
         }
+        let entry: Map<_, _> = entry
+            .into_iter()
+            .map(|r| (r, Width::Word))
+            .chain(wide_parameters.into_iter().map(|r| (r, Width::Wide)))
+            .collect();
         self.propagate(
             body,
             entry,
-            &Set::new(),
-            |block, words| {
+            &Map::new(),
+            |block, widths| {
                 for pc in block {
                     let op = &body[pc];
                     let reads = match op {
@@ -42,21 +119,30 @@ impl InstructionFlow {
                         }
                         I::UnaryI { src, .. }
                         | I::Bitwise {
-                            op: BitwiseOp::Not,
+                            op: BitwiseOp::Not | BitwiseOp::Shl | BitwiseOp::Shr | BitwiseOp::Ushr,
                             a: src,
                             ..
                         } => [Some(*src), None],
                         I::Bitwise { a, b, .. } => [Some(*a), Some(*b)],
                         _ => [None; 2],
                     };
-                    let narrow = reads
-                        .map(|reg| reg.filter(|r| wide_slots.contains(&r.0) && words.contains(r)));
-                    if narrow != [None; 2] {
-                        inputs.insert(pc, narrow);
+                    let reaching = |width| {
+                        reads.map(|reg| {
+                            reg.filter(|r| {
+                                wide_slots.contains(&r.0) && widths.get(r) == Some(&width)
+                            })
+                        })
+                    };
+                    let plan = IntegerInputs {
+                        words: reaching(Width::Word),
+                        conditional: reaching(Width::Either),
+                    };
+                    if plan.words != [None; 2] || plan.has_condition() {
+                        inputs.insert(pc, plan);
                     } else {
                         inputs.remove(&pc);
                     }
-                    let (dst, word) = match op {
+                    let (dst, width) = match op {
                         I::LoadI { dst, .. }
                         | I::LoadSmallI { dst, .. }
                         | I::LoadTrue { dst }
@@ -66,36 +152,61 @@ impl InstructionFlow {
                         | I::TypeResource { dst, .. }
                         | I::CmpI { dst, .. }
                         | I::CmpU { dst, .. }
-                        | I::CmpF { dst, .. } => (*dst, true),
+                        | I::CmpF { dst, .. } => (*dst, Some(Width::Word)),
                         I::LoadK { dst, const_id } => (
                             *dst,
-                            matches!(
-                                module.constants.get(*const_id as usize),
-                                Some(Constant::Int(_))
-                            ),
+                            match module.constants.get(*const_id as usize) {
+                                Some(Constant::Int(_)) => Some(Width::Word),
+                                Some(Constant::Int128 { .. }) => Some(Width::Wide),
+                                _ => None,
+                            },
                         ),
-                        I::Mov { dst, src } => (*dst, words.contains(src)),
-                        I::Bitwise {
-                            op: BitwiseOp::Shl | BitwiseOp::Shr | BitwiseOp::Ushr,
+                        I::DerefWideRef { dst, .. } => (*dst, Some(Width::Wide)),
+                        I::TypeInspect {
                             dst,
-                            a,
-                            ..
-                        } => (*dst, words.contains(a)),
-                        I::BinaryI { dst, .. } | I::Bitwise { dst, .. } | I::UnaryI { dst, .. } => {
-                            (
-                                *dst,
-                                reads.into_iter().flatten().all(|reg| words.contains(&reg)),
-                            )
+                            type_ref,
+                            query: TypeInspection::Min | TypeInspection::Max,
+                        } => {
+                            let width = match verum_vbc::type_layout::numeric_representation_with(
+                                type_ref,
+                                |id| module.get_type(id),
+                            ) {
+                                Some(verum_vbc::type_layout::NumericRepresentation::Integer {
+                                    bits: 128,
+                                    ..
+                                }) => Some(Width::Wide),
+                                Some(verum_vbc::type_layout::NumericRepresentation::Integer {
+                                    bits: 1..=64,
+                                    ..
+                                }) => Some(Width::Word),
+                                _ => None,
+                            };
+                            (*dst, width)
                         }
+                        I::Mov { dst, src }
+                        | I::UnaryI { dst, src, .. }
+                        | I::Bitwise {
+                            op: BitwiseOp::Not | BitwiseOp::Shl | BitwiseOp::Shr | BitwiseOp::Ushr,
+                            dst,
+                            a: src,
+                            ..
+                        } => (*dst, widths.get(src).copied()),
+                        I::BinaryI { dst, a, b, .. } | I::Bitwise { dst, a, b, .. } => (
+                            *dst,
+                            widths
+                                .get(a)
+                                .zip(widths.get(b))
+                                .map(|(a, b)| a.arithmetic(*b)),
+                        ),
                         I::ArithExtended { sub_op, operands }
                             if ArithSubOpcode::from_byte(*sub_op)
                                 == Some(ArithSubOpcode::IntTrunc) =>
                         {
                             let Some(dst) = truncated_word(operands) else {
-                                words.clear();
+                                widths.clear();
                                 continue;
                             };
-                            (dst, true)
+                            (dst, Some(Width::Word))
                         }
                         I::Nop
                         | I::Jmp { .. }
@@ -109,21 +220,30 @@ impl InstructionFlow {
                         | I::RetV => continue,
                         // An unmodelled operation may write through an exposed place.
                         _ => {
-                            words.clear();
+                            widths.clear();
                             continue;
                         }
                     };
-                    if word {
-                        words.insert(dst);
+                    if let Some(width) = width {
+                        widths.insert(dst, width);
                     } else {
-                        words.remove(&dst);
+                        widths.remove(&dst);
                     }
                 }
             },
             |previous, incoming| {
                 let count = previous.len();
-                previous.retain(|r| incoming.contains(r));
-                previous.len() != count
+                let mut changed = false;
+                previous.retain(|r, width| {
+                    let Some(other) = incoming.get(r) else {
+                        return false;
+                    };
+                    let joined = width.union(*other);
+                    changed |= *width != joined;
+                    *width = joined;
+                    true
+                });
+                changed || previous.len() != count
             },
         )?;
         Ok(inputs)
