@@ -1,0 +1,26 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @expected-error-count: 3
+// @tags: collections, list, references
+mount core.collections.list.{List, ListIter, ListIterMut};
+
+fn borrowed_value() -> List<&Int> {
+    let local: Int = 37;
+    let mut values: List<&Int> = List.new();
+    values.push(&local);
+    values
+}
+
+fn borrowed_iterator() -> ListIter<Int> {
+    let mut values: List<Int> = List.new();
+    values.push(37);
+    values.iter()
+}
+
+fn borrowed_mutable_iterator() -> ListIterMut<Int> {
+    let mut values: List<Int> = List.new();
+    values.push(37);
+    values.iter_mut()
+}

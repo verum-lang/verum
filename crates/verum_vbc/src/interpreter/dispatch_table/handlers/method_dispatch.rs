@@ -10550,16 +10550,11 @@ pub(super) fn dispatch_array_method(
     // SAFETY: exact heap membership establishes a live object header.
     let header = unsafe { &*ptr.cast::<heap::ObjectHeader>() };
 
-    // Only byte views and actual collection storage provide an element pointer.
-    // A record with a homonymous method must retain its declared dispatch.
+    // Lists use their declared pointer methods to check the element layout.
+    // Bare arrays and byte views carry their own element representation.
     if matches!(method, "as_ptr" | "as_mut_ptr") {
         let data = if let Some((bytes, _)) = heap::value_as_byte_slice(&receiver) {
             bytes
-        } else if header.type_id.is_list_like() {
-            // SAFETY: a List record stores its backing allocation in its third slot.
-            let backing = unsafe { ptr.add(heap::LIST_PTR_OFFSET).cast::<Value>().read() };
-            let address = super::ffi_extended::value_as_addr(backing) as *mut u8;
-            state.heap.backing_view(address).data
         } else if header.type_id == TypeId::ARRAY
             || heap::typed_array_element_spec(header.type_id).is_some()
         {

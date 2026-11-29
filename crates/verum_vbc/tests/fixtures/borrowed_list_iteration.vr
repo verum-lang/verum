@@ -120,7 +120,10 @@ fn main() -> Int {
     if shared != 73 { return 10 + shared; }
     let positions = independent_positions();
     if positions != 1 { return 20 - positions; }
-    let mut wide: List<Byte> = [44 as Byte, 46 as Byte, 45 as Byte];
+    let mut wide: List<Byte> = @list_with_capacity(3);
+    wide.push(44 as Byte);
+    wide.push(46 as Byte);
+    wide.push(45 as Byte);
     let mut packed = List<Byte>.with_capacity(3);
     packed.push(44 as Byte);
     packed.push(46 as Byte);

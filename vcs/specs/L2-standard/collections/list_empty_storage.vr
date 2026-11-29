@@ -1,0 +1,24 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: collections, list, pointers
+mount core.collections.list.List;
+mount core.intrinsics.memory.{ptr_read, ptr_write};
+
+fn three<T>(first: T, second: T, third: T) -> List<T> {
+    let mut values: List<T> = List.new();
+    values.push(first);
+    values.push(second);
+    values.push(third);
+    values
+}
+
+fn main() {
+    let mut values = three(19_u8, 93_u8, 201_u8);
+    unsafe {
+        assert(ptr_read<Byte>(values.as_ptr().offset(1)) == 93_u8);
+        ptr_write<Byte>(values.as_mut_ptr().offset(1), 37_u8);
+    }
+    assert(values[0] == 19_u8 && values[1] == 37_u8 && values[2] == 201_u8);
+}

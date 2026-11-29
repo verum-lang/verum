@@ -112,6 +112,7 @@ pub fn compile_consumer(source: &str) -> VbcModule {
         select(
             parse(include_str!("../../../../core/intrinsics/memory.vr")),
             &[
+                "null_ptr_mut",
                 "list_storage_read",
                 "list_storage_write",
                 "list_storage_stride",

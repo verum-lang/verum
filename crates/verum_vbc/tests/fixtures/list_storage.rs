@@ -9,6 +9,49 @@ use verum_fast_parser::FastParser;
 #[path = "../support/selected_stdlib.rs"]
 mod selected_stdlib;
 
+pub const LIST_RAW_POINTERS: &str = r#"
+    mount core.intrinsics.memory.{ptr_read, ptr_write};
+    fn verify(xs: &mut List<Byte>) -> Int {
+        let read = xs.as_ptr();
+        if unsafe { ptr_read<Byte>(read.offset(1)) } != 93_u8 { return 1; }
+        let write = xs.as_mut_ptr();
+        unsafe { ptr_write<Byte>(write.offset(1), 37_u8); }
+        if xs[0] != 19_u8 || xs[1] != 37_u8 || xs[2] != 201_u8 { return 2; }
+        73
+    }
+    fn three<T>(first: T, second: T, third: T) -> List<T> {
+        let mut xs: List<T> = List.new();
+        xs.push(first); xs.push(second); xs.push(third); xs
+    }
+    fn probe() -> Int {
+        let mut xs: List<Byte> = List<Byte>.new();
+        xs.shrink_to_fit();
+        if !xs.as_ptr().is_null() || !xs.as_mut_ptr().is_null() { return 3; }
+        xs.push(19_u8); xs.push(93_u8); xs.push(201_u8);
+        verify(&mut xs)
+    }
+    fn generic_probe() -> Int {
+        let mut xs = three(19_u8, 93_u8, 201_u8);
+        verify(&mut xs)
+    }
+    fn literal_probe() -> Int {
+        let mut xs: List<Byte> = [19_u8,93_u8,201_u8];
+        verify(&mut xs)
+    }
+    fn repeat_probe() -> Int {
+        let mut xs: List<Byte> = [93_u8; 3];
+        xs[0] = 19_u8; xs[2] = 201_u8;
+        verify(&mut xs)
+    }
+    fn word_probe() -> Int {
+        let mut xs: List<Int> = [19,93,201];
+        let mut cell: List<UInt32> = [93_u32];
+        if unsafe { ptr_read<Int>(xs.as_ptr().offset(1)) } != 93 { return 1; }
+        unsafe { ptr_write<Int>(xs.as_mut_ptr().offset(1),37); }
+        unsafe { ptr_write<UInt32>(cell.as_mut_ptr(),3_000_000_000_u32); }
+        if xs[0] == 19 && xs[1] == 37 && xs[2] == 201 && cell[0] == 3_000_000_000_u32 { 73 } else { 2 }
+    }
+"#;
 pub const RETAIN_OWNERSHIP: &str =
     include_str!("../../../../core-tests/collections/list/retain_ownership_test.vr");
 pub const RETAIN_PROBES: &[&str] = &[
@@ -157,6 +200,9 @@ pub fn source_module_with_dependencies(
                         "reverse",
                         "is_empty",
                         "as_slice",
+                        "raw_data_offset",
+                        "as_ptr",
+                        "as_mut_ptr",
                     ]
                     .contains(&f.name.name.as_str())
                         || (client.retain && matches!(f.name.name.as_str(), "retain" | "retain_mut"))
@@ -182,7 +228,7 @@ pub fn source_module_with_dependencies(
                 .is_some_and(|name| name.as_str() == "Drop" || (client.clone && name.as_str() == "Clone"))
     });
     let mut memory = parse(include_str!("../../../../core/intrinsics/memory.vr"));
-    memory.items.retain(|item| is_header(item) || matches!(&item.kind, ItemKind::Function(f) if ["slice_from_raw_parts", "list_storage_stride", "list_storage_read", "list_storage_write", "list_storage_move", "list_storage_resize"].contains(&f.name.name.as_str())));
+    memory.items.retain(|item| is_header(item) || matches!(&item.kind, ItemKind::Function(f) if ["null_ptr_mut", "ptr_read", "ptr_write", "slice_from_raw_parts", "list_storage_stride", "list_storage_read", "list_storage_write", "list_storage_move", "list_storage_resize"].contains(&f.name.name.as_str())));
     let mut primitives = parse(include_str!("../../../../core/base/primitives.vr"));
     primitives.items.retain_mut(|item| {
         if is_header(item) { return true; }
@@ -227,6 +273,7 @@ pub fn source_module_with_dependencies(
     });
     let mut collections = parse(include_str!("../../../../core/collections/mod.vr"));
     collections.items.retain(is_header);
+    let platform = selected_stdlib::source_unit("intrinsics/platform.vr", "target_is_little_endian", files.next().unwrap() as usize);
     let dependencies: verum_common::List<_> = dependencies.iter().map(|(path, symbols)| {
         selected_stdlib::source_unit(path, symbols, files.next().unwrap() as usize)
     }).collect();
@@ -238,6 +285,7 @@ pub fn source_module_with_dependencies(
         &maybe_owner,
         &allocation,
         &memory,
+        &platform,
         &arithmetic,
         &primitives,
         &core,

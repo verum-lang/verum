@@ -33,6 +33,59 @@ fn packed_byte_constructor_uses_the_declared_storage_allocator() {
 }
 
 #[test]
+fn a_generic_byte_list_publishes_its_mutated_bytes_at_the_darwin_write_boundary() {
+    let module = fixture::module_with_client(r#"
+        @ffi("libSystem.B.dylib")
+        extern "C" { fn write(fd: Int32, data: *const Byte, count: Int) -> Int; }
+
+        fn three<T>(a: T, b: T, c: T) -> List<T> {
+            let mut values = List<T>.with_capacity(18);
+            values.push(a); values.push(b); values.push(c);
+            values
+        }
+        fn refused_with_live_positions(values: &List<Byte>) -> Bool {
+            let first = &values[0];
+            let last = &values[2];
+            let refused = try { values.as_ptr(); false } recover |_| { true };
+            refused && *first == 65_u8 && *last == 67_u8
+        }
+        fn signed_element_and_local(local: &Int16) -> Bool {
+            let values: List<Int16> = [(-1050) as Int16, 300 as Int16];
+            let first = &values[0];
+            let last = &values[1];
+            (*first as Int) == -1050 && (*last as Int) == 300 && (*local as Int) == -405
+        }
+        fn main() -> Int {
+            let mut slots: List<Byte> = @list_with_capacity(3);
+            slots.push(65_u8); slots.push(66_u8); slots.push(67_u8);
+            let literal: List<Byte> = [65_u8,66_u8,67_u8];
+            if @intrinsic("list_storage_stride", literal) != 1 ||
+                unsafe { ptr_read<Byte>(literal.as_ptr().offset(2)) } != 67_u8 { return 6; }
+            if !refused_with_live_positions(&slots) { return 3; }
+            let refused = try { slots.as_mut_ptr(); false } recover |_| { true };
+            if !refused || slots[1] != 66_u8 { return 4; }
+            let narrow = (-405) as Int16;
+            if !signed_element_and_local(&narrow) { return 9; }
+            let mut cell: List<UInt32> = [42_u32];
+            unsafe { ptr_write<UInt32>(cell.as_mut_ptr(),3_000_000_000_u32); }
+            if cell[0] != 3_000_000_000_u32 { return 5; }
+            let mut values = three(65_u8, 66_u8, 67_u8);
+            let data = values.as_mut_ptr();
+            unsafe { ptr_write<Byte>(data.offset(1), 120_u8); }
+            let read = values.as_ptr();
+            if values[1] != 120_u8 { return 7; }
+            if unsafe { ptr_read<Byte>(read.offset(2)) } != 67_u8 { return 8; }
+            if write(1 as Int32, read, 3) == 3 { 73 } else { 2 }
+        }
+    "#);
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let image = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+    let output = source_image::execute_module(image, |_| {});
+    assert_eq!(output.status.code(), Some(73), "{}", verum_common::Text::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"AxC");
+}
+
+#[test]
 fn packed_element_keeps_its_address_at_the_darwin_write_boundary() {
     let module = fixture::module_with_client(r#"
         @ffi("libSystem.B.dylib")

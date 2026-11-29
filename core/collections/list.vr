@@ -50,7 +50,8 @@ mount core.intrinsics.arithmetic.{ilog2};
 // bare variant `Equal` (e.g. the `cmp` chain), so the variants must
 // come in alongside the type.
 mount core.base.ordering.{Ordering, Less, Equal, Greater};
-mount core.intrinsics.memory.{ptr_read, ptr_write, list_storage_stride, list_storage_read, list_storage_write, list_storage_move, list_storage_resize};
+mount core.intrinsics.memory.{null_ptr_mut, ptr_read, ptr_write, list_storage_stride, list_storage_read, list_storage_write, list_storage_move, list_storage_resize};
+mount core.intrinsics.platform.target_is_little_endian;
 
 // =============================================================================
 // List<T>
@@ -113,7 +114,7 @@ public type List<T> is {
     // Allocated capacity (slot 1 — runtime layout).
     cap: Int,
     // Pointer to data; null when cap == 0 (slot 2 — runtime layout).
-    ptr: &unsafe T,
+    ptr: *mut T,
 };
 
 // IntCoercible: `list.len() == 0` and similar contexts unify Int ↔
@@ -162,7 +163,7 @@ implement<T> List<T> {
     @inline(always)
     public fn new() -> List<T> {
         List {
-            ptr: null_ptr(),
+            ptr: null_ptr_mut(),
             len: 0,
             cap: 0,
         }
@@ -279,12 +280,26 @@ implement<T> List<T> {
         self.len > 0
     }
 
-    // Get raw pointer to data.
-    // # Safety
-    // The returned pointer is valid only while the List is not mutated.
+    // A walk through the initialized elements needs their declared stride.
+    // A single narrow unsigned integer also fits in the low bytes of a value
+    // slot. Writes to those bytes preserve its unsigned value and tag.
+    fn raw_data_offset(&self) -> Int {
+        if self.len == 0 { return 0; }
+        let width = list_storage_stride(self);
+        if width == T.stride { return 0; }
+        if self.len == 1 && width == 8 &&
+            (T.id == Byte.id || T.id == UInt16.id || T.id == UInt32.id) {
+            return if target_is_little_endian() { 0 } else { width - T.size };
+        }
+        panic("List raw pointer requires contiguous element storage")
+    }
+
+    // The pointer remains valid while the List is live and unmodified.
+    // An incompatible initialized span panics before publishing an address.
     @inline(always)
-    public fn as_ptr(&self) -> &unsafe T {
-        self.ptr
+    public fn as_ptr(&self) -> *const T {
+        let offset = self.raw_data_offset();
+        unsafe { (self.ptr as *const Byte).offset(offset) as *const T }
     }
 
     // Get mutable raw pointer to data.
@@ -292,8 +307,9 @@ implement<T> List<T> {
     // The returned pointer is valid only while no other references exist.
     // Takes &mut self to ensure exclusive access to the list.
     @inline(always)
-    public fn as_mut_ptr(&mut self) -> &unsafe T {
-        self.ptr
+    public fn as_mut_ptr(&mut self) -> *mut T {
+        let offset = self.raw_data_offset();
+        unsafe { (self.ptr as *mut Byte).offset(offset) as *mut T }
     }
 
     // =========================================================================
@@ -747,7 +763,7 @@ implement<T> List<T> {
     {
         // Direct iteration to avoid associated type issues
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             if *item == *value {
                 return true;
             }
@@ -908,14 +924,14 @@ implement<T> List<T> {
     {
         assert(index >= 0 && index < self.len, "select_nth_unstable index out of bounds");
         self.quickselect(0, self.len - 1, index, |a, b| a.cmp(b));
-        unsafe { &*self.ptr.offset(index) }
+        &self[index]
     }
 
     /// Like `select_nth_unstable`, but with a custom comparator.
     public fn select_nth_unstable_by(&mut self, index: Int, compare: fn(&T, &T) -> Ordering) -> &T {
         assert(index >= 0 && index < self.len, "select_nth_unstable_by index out of bounds");
         self.quickselect(0, self.len - 1, index, compare);
-        unsafe { &*self.ptr.offset(index) }
+        &self[index]
     }
 
     // Quickselect: find the k-th smallest element in [lo, hi].
@@ -935,8 +951,8 @@ implement<T> List<T> {
                 loop {
                     i = i + 1;
                     while i < hi {
-                        let item_i: &T = unsafe { &*self.ptr.offset(i) };
-                        let pivot: &T = unsafe { &*self.ptr.offset(pivot_idx) };
+                        let item_i: &T = &self[i];
+                        let pivot: &T = &self[pivot_idx];
                         match compare(item_i, pivot) {
                             Ordering.Less => { i = i + 1; },
                             _ => { break; },
@@ -944,8 +960,8 @@ implement<T> List<T> {
                     }
                     j = j - 1;
                     while j > lo {
-                        let item_j: &T = unsafe { &*self.ptr.offset(j) };
-                        let pivot: &T = unsafe { &*self.ptr.offset(pivot_idx) };
+                        let item_j: &T = &self[j];
+                        let pivot: &T = &self[pivot_idx];
                         match compare(pivot, item_j) {
                             Ordering.Less => { j = j - 1; },
                             _ => { break; },
@@ -967,8 +983,8 @@ implement<T> List<T> {
                 }
             } else {
                 // Two elements: just compare and swap if needed
-                let a_val: &T = unsafe { &*self.ptr.offset(lo) };
-                let b_val: &T = unsafe { &*self.ptr.offset(hi) };
+                let a_val: &T = &self[lo];
+                let b_val: &T = &self[hi];
                 match compare(a_val, b_val) {
                     Ordering.Greater => { self.swap(lo, hi); },
                     _ => {},
@@ -1012,8 +1028,8 @@ implement<T> List<T> {
             loop {
                 i = i + 1;
                 while i < hi {
-                    let item_i: &T = unsafe { &*self.ptr.offset(i) };
-                    let pivot: &T = unsafe { &*self.ptr.offset(pivot_idx) };
+                    let item_i: &T = &self[i];
+                    let pivot: &T = &self[pivot_idx];
                     match compare(item_i, pivot) {
                         Ordering.Less => { i = i + 1; },
                         _ => { break; },
@@ -1021,8 +1037,8 @@ implement<T> List<T> {
                 }
                 j = j - 1;
                 while j >= lo {
-                    let item_j: &T = unsafe { &*self.ptr.offset(j) };
-                    let pivot: &T = unsafe { &*self.ptr.offset(pivot_idx) };
+                    let item_j: &T = &self[j];
+                    let pivot: &T = &self[pivot_idx];
                     match compare(pivot, item_j) {
                         Ordering.Less => { j = j - 1; },
                         _ => { break; },
@@ -1051,20 +1067,20 @@ implement<T> List<T> {
 
     // Sort 3 elements and place median at mid.
     fn sort3(&mut self, a: Int, b: Int, c: Int, compare: fn(&T, &T) -> Ordering) {
-        let va: &T = unsafe { &*self.ptr.offset(a) };
-        let vb: &T = unsafe { &*self.ptr.offset(b) };
+        let va: &T = &self[a];
+        let vb: &T = &self[b];
         match compare(va, vb) {
             Ordering.Greater => { self.swap(a, b); },
             _ => {},
         }
-        let va: &T = unsafe { &*self.ptr.offset(a) };
-        let vc: &T = unsafe { &*self.ptr.offset(c) };
+        let va: &T = &self[a];
+        let vc: &T = &self[c];
         match compare(va, vc) {
             Ordering.Greater => { self.swap(a, c); },
             _ => {},
         }
-        let vb: &T = unsafe { &*self.ptr.offset(b) };
-        let vc: &T = unsafe { &*self.ptr.offset(c) };
+        let vb: &T = &self[b];
+        let vc: &T = &self[c];
         match compare(vb, vc) {
             Ordering.Greater => { self.swap(b, c); },
             _ => {},
@@ -1076,8 +1092,8 @@ implement<T> List<T> {
         for i in range(lo + 1, hi) {
             let mut j = i;
             while j > lo {
-                let curr: &T = unsafe { &*self.ptr.offset(j) };
-                let prev: &T = unsafe { &*self.ptr.offset(j - 1) };
+                let curr: &T = &self[j];
+                let prev: &T = &self[j - 1];
                 match compare(curr, prev) {
                     Ordering.Less => {
                         self.swap(j, j - 1);
@@ -1118,16 +1134,16 @@ implement<T> List<T> {
             let right = left + 1;
             let mut largest = parent;
 
-            let parent_val: &T = unsafe { &*self.ptr.offset(lo + largest) };
-            let left_val: &T = unsafe { &*self.ptr.offset(lo + left) };
+            let parent_val: &T = &self[lo + largest];
+            let left_val: &T = &self[lo + left];
             match compare(left_val, parent_val) {
                 Ordering.Greater => { largest = left; },
                 _ => {},
             }
 
             if right < n {
-                let largest_val: &T = unsafe { &*self.ptr.offset(lo + largest) };
-                let right_val: &T = unsafe { &*self.ptr.offset(lo + right) };
+                let largest_val: &T = &self[lo + largest];
+                let right_val: &T = &self[lo + right];
                 match compare(right_val, largest_val) {
                     Ordering.Greater => { largest = right; },
                     _ => {},
@@ -1450,8 +1466,8 @@ implement<T> List<T> {
         }
         let mut write = 1;
         for read in range(1, self.len) {
-            let prev: &T = unsafe { &*self.ptr.offset(write - 1) };
-            let curr: &T = unsafe { &*self.ptr.offset(read) };
+            let prev: &T = &self[write - 1];
+            let curr: &T = &self[read];
             if *prev != *curr {
                 if write != read {
                     unsafe {
@@ -1957,7 +1973,7 @@ implement<T> List<T> {
         let mut result: List<T> = List.with_capacity(self.len * n);
         for _ in range(0, n) {
             for i in range(0, self.len) {
-                let item: &T = unsafe { &*self.ptr.offset(i) };
+                let item: &T = &self[i];
                 result.push(item.clone());
             }
         }
@@ -1971,7 +1987,7 @@ implement<T> List<T> {
         let min_len = if self.len < other.len() { self.len } else { other.len() };
         let mut result: List<(T, U)> = List.with_capacity(min_len);
         for i in range(0, min_len) {
-            let a: &T = unsafe { &*self.ptr.offset(i) };
+            let a: &T = &self[i];
             let b: &U = other.get(i).expect("List.zip: i < min_len ≤ other.len() guaranteed by loop bound");
             result.push((a.clone(), b.clone()));
         }
@@ -1984,7 +2000,7 @@ implement<T> List<T> {
     {
         let mut result: List<(Int, T)> = List.with_capacity(self.len);
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             result.push((i, item.clone()));
         }
         result
@@ -2002,7 +2018,7 @@ implement<T> List<T> {
     public fn map<U, F: fn(&T) -> U>(&self, f: F) -> List<U> {
         let mut result: List<U> = List.with_capacity(self.len);
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             result.push(f(item));
         }
         result
@@ -2022,7 +2038,7 @@ implement<T> List<T> {
     {
         let mut result: List<T> = List.new();
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             if f(item) {
                 result.push(item.clone());
             }
@@ -2048,7 +2064,7 @@ implement<T> List<T> {
         // `core-tests/base/iterator/regression_test.vr.regression_bare_none_in_closure_body`.
         let mut result: List<U> = List.new();
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             match f(item) {
                 Maybe.Some(val) => result.push(val),
                 Maybe.None => {},
@@ -2070,7 +2086,7 @@ implement<T> List<T> {
     public fn collect_some(&self) -> List<T> {
         let mut result: List<T> = List.new();
         for i in range(0, self.len) {
-            let item = unsafe { ptr_read(self.ptr.offset(i)) };
+            let item = self[i];
             match item {
                 Maybe.Some(val) => result.push(val),
                 Maybe.None => {},
@@ -2093,7 +2109,7 @@ implement<T> List<T> {
     where T: Clone
     {
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             if predicate(item) {
                 return Maybe.Some(item.clone());
             }
@@ -2112,7 +2128,7 @@ implement<T> List<T> {
     /// ```
     public fn find_index(&self, predicate: fn(&T) -> Bool) -> Maybe<Int> {
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             if predicate(item) {
                 return Maybe.Some(i);
             }
@@ -2134,7 +2150,7 @@ implement<T> List<T> {
         let count = if n < self.len { n } else { self.len };
         let mut result: List<T> = List.with_capacity(count);
         for i in range(0, count) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             result.push(item.clone());
         }
         result
@@ -2154,7 +2170,7 @@ implement<T> List<T> {
         let start = if n < self.len { n } else { self.len };
         let mut result: List<T> = List.with_capacity(self.len - start);
         for i in range(start, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             result.push(item.clone());
         }
         result
@@ -2176,7 +2192,7 @@ implement<T> List<T> {
         let mut matching: List<T> = List.new();
         let mut non_matching: List<T> = List.new();
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             if predicate(item) {
                 matching.push(item.clone());
             } else {
@@ -2200,7 +2216,7 @@ implement<T> List<T> {
     {
         let mut result: Map<K, List<T>> = Map.new();
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             let key = key_fn(item);
             match result.get_mut(&key) {
                 Maybe.Some(group) => {
@@ -2228,7 +2244,7 @@ implement<T> List<T> {
     public fn flat_map<U, F: fn(&T) -> List<U>>(&self, f: F) -> List<U> {
         let mut result: List<U> = List.new();
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             let sub = f(item);
             for j in range(0, sub.len()) {
                 result.push(sub[j]);
@@ -2249,7 +2265,7 @@ implement<T> List<T> {
     public fn fold<B, F: fn(B, &T) -> B>(&self, init: B, f: F) -> B {
         let mut acc = init;
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             acc = f(acc, item);
         }
         acc
@@ -2258,7 +2274,7 @@ implement<T> List<T> {
     /// Apply a function to each element for side effects.
     public fn for_each<F: fn(&T)>(&self, f: F) {
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             f(item);
         }
     }
@@ -2270,10 +2286,10 @@ implement<T> List<T> {
         if self.len == 0 {
             return Maybe.None;
         }
-        let first: &T = unsafe { &*self.ptr.offset(0) };
+        let first: &T = &self[0];
         let mut acc: T = first.clone();
         for i in range(1, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             acc = f(acc, item);
         }
         Maybe.Some(acc)
@@ -2286,9 +2302,9 @@ implement<T> List<T> {
         if self.len == 0 {
             return Maybe.None;
         }
-        let mut min_ref: &T = unsafe { &*self.ptr.offset(0) };
+        let mut min_ref: &T = &self[0];
         for i in range(1, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             if item < min_ref {
                 min_ref = item;
             }
@@ -2303,9 +2319,9 @@ implement<T> List<T> {
         if self.len == 0 {
             return Maybe.None;
         }
-        let mut max_ref: &T = unsafe { &*self.ptr.offset(0) };
+        let mut max_ref: &T = &self[0];
         for i in range(1, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             if item > max_ref {
                 max_ref = item;
             }
@@ -2373,8 +2389,8 @@ implement<T> List<T> {
             return true;
         }
         for i in range(0, self.len - 1) {
-            let a: &T = unsafe { &*self.ptr.offset(i) };
-            let b: &T = unsafe { &*self.ptr.offset(i + 1) };
+            let a: &T = &self[i];
+            let b: &T = &self[i + 1];
             if a > b {
                 return false;
             }
@@ -2388,8 +2404,8 @@ implement<T> List<T> {
             return true;
         }
         for i in range(0, self.len - 1) {
-            let a: &T = unsafe { &*self.ptr.offset(i) };
-            let b: &T = unsafe { &*self.ptr.offset(i + 1) };
+            let a: &T = &self[i];
+            let b: &T = &self[i + 1];
             match compare(a, b) {
                 Ordering.Greater => { return false; }
                 _ => {}
@@ -2404,8 +2420,8 @@ implement<T> List<T> {
             return true;
         }
         for i in range(0, self.len - 1) {
-            let a: &T = unsafe { &*self.ptr.offset(i) };
-            let b: &T = unsafe { &*self.ptr.offset(i + 1) };
+            let a: &T = &self[i];
+            let b: &T = &self[i + 1];
             if key_fn(a) > key_fn(b) {
                 return false;
             }
@@ -2434,7 +2450,7 @@ implement<T> List<T> {
         let mut write_idx = 0;
         let mut read_idx = 0;
         while read_idx < self.len {
-            let item: &T = unsafe { &*self.ptr.offset(read_idx) };
+            let item: &T = &self[read_idx];
             if f(item) {
                 // Extract this element
                 extracted.push(unsafe { ptr_read(self.ptr.offset(read_idx) as &unsafe T) });
@@ -2485,8 +2501,8 @@ implement<T> List<T> {
         }
         let mut write_idx = 1;
         for i in range(1, self.len) {
-            let prev: &T = unsafe { &*self.ptr.offset(write_idx - 1) };
-            let curr: &T = unsafe { &*self.ptr.offset(i) };
+            let prev: &T = &self[write_idx - 1];
+            let curr: &T = &self[i];
             if key_fn(prev) != key_fn(curr) {
                 if write_idx != i {
                     unsafe {
@@ -2523,7 +2539,7 @@ implement<T> List<T> {
             let mut chunk: List<T> = List.with_capacity(size);
             let start = chunk_idx * size;
             for i in range(start, start + size) {
-                let item: &T = unsafe { &*self.ptr.offset(i) };
+                let item: &T = &self[i];
                 chunk.push(item.clone());
             }
             result.push(chunk);
@@ -2540,7 +2556,7 @@ implement<T> List<T> {
         let remainder_start = (self.len / size) * size;
         let mut result: List<T> = List.new();
         for i in range(remainder_start, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             result.push(item.clone());
         }
         result
@@ -2561,7 +2577,7 @@ implement<T> List<T> {
             let start = if end >= size { end - size } else { 0 };
             let mut chunk: List<T> = List.with_capacity(end - start);
             for i in range(start, end) {
-                let item: &T = unsafe { &*self.ptr.offset(i) };
+                let item: &T = &self[i];
                 chunk.push(item.clone());
             }
             result.push(chunk);
@@ -2583,7 +2599,7 @@ implement<T> List<T> {
             let start = end - size;
             let mut chunk: List<T> = List.with_capacity(size);
             for i in range(start, end) {
-                let item: &T = unsafe { &*self.ptr.offset(i) };
+                let item: &T = &self[i];
                 chunk.push(item.clone());
             }
             result.push(chunk);
@@ -2602,7 +2618,7 @@ implement<T> List<T> {
         let remainder_len = self.len % size;
         let mut result: List<T> = List.new();
         for i in range(0, remainder_len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             result.push(item.clone());
         }
         result
@@ -2623,7 +2639,7 @@ implement<T> List<T> {
                 if i > 0 {
                     result.push(separator.clone());
                 }
-                let item: &T = unsafe { &*self.ptr.offset(i) };
+                let item: &T = &self[i];
                 result.push(item.clone());
             }
             result
@@ -2645,7 +2661,7 @@ implement<T> List<T> {
                 if i > 0 {
                     result.push(separator_fn());
                 }
-                let item: &T = unsafe { &*self.ptr.offset(i) };
+                let item: &T = &self[i];
                 result.push(item.clone());
             }
             result
@@ -2666,7 +2682,7 @@ implement<T> List<T> {
                 if i > 0 {
                     result = result + &separator;
                 }
-                let item: &T = unsafe { &*self.ptr.offset(i) };
+                let item: &T = &self[i];
                 result = result + &item.to_text();
             }
             result
@@ -2691,7 +2707,7 @@ implement<T> List<T> {
     {
         let mut acc: T = 0;
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             acc = acc + *item;
         }
         acc
@@ -2738,7 +2754,7 @@ implement<T> List<T> {
     {
         let mut result: List<T> = List.new();
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             if f(item) {
                 result.push(item.clone());
             } else {
@@ -2763,7 +2779,7 @@ implement<T> List<T> {
         let mut skipping = true;
         let mut result: List<T> = List.new();
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             if skipping {
                 if !f(item) {
                     skipping = false;
@@ -2789,7 +2805,7 @@ implement<T> List<T> {
         let mut acc = init;
         let mut result: List<B> = List.with_capacity(self.len);
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             acc = f(acc.clone(), item);
             result.push(acc.clone());
         }
@@ -2810,8 +2826,8 @@ implement<T> List<T> {
         let min_len = if self.len < other.len { self.len } else { other.len };
         let mut result: List<R> = List.with_capacity(min_len);
         for i in range(0, min_len) {
-            let a: &T = unsafe { &*self.ptr.offset(i) };
-            let b: &U = unsafe { &*other.ptr.offset(i) };
+            let a: &T = &self[i];
+            let b: &U = &other[i];
             result.push(f(a, b));
         }
         result
@@ -2834,7 +2850,7 @@ implement<T> List<T> {
         }
         let mut result: List<T> = List.with_capacity(self.len - 1);
         for i in range(1, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             result.push(item.clone());
         }
         result
@@ -2867,7 +2883,7 @@ implement<T> List<T> {
     /// ```
     public fn get_or(&self, idx: Int, default: T) -> T {
         if idx >= 0 && idx < self.len {
-            unsafe { *self.ptr.offset(idx) }
+            self[idx]
         } else {
             default
         }
@@ -2902,10 +2918,10 @@ implement<T> List<T> {
     {
         let mut result: List<T> = List.new();
         for i in range(0, self.len) {
-            let item: &T = unsafe { &*self.ptr.offset(i) };
+            let item: &T = &self[i];
             let mut found = false;
             for j in range(0, result.len()) {
-                let existing: &T = unsafe { &*result.ptr.offset(j) };
+                let existing: &T = &result[j];
                 if *existing == *item {
                     found = true;
                     break;
@@ -2958,7 +2974,7 @@ implement<T> Index<Int> for List<T> {
     @inline(always)
     fn index(&self, idx: Int) -> &T {
         assert(idx >= 0 && idx < self.len, "List index out of bounds");
-        unsafe { &*self.ptr.offset(idx) }
+        &self[idx]
     }
 }
 
@@ -2966,7 +2982,7 @@ implement<T> IndexMut<Int> for List<T> {
     @inline(always)
     fn index_mut(&mut self, idx: Int) -> &mut T {
         assert(idx >= 0 && idx < self.len, "List index out of bounds");
-        unsafe { &mut *self.ptr.offset(idx) }
+        &mut self[idx]
     }
 }
 
@@ -3094,8 +3110,8 @@ implement<T: Ord> List<T> {
     public fn cmp_lexicographic(&self, other: &List<T>) -> Ordering {
         let min_len = if self.len < other.len { self.len } else { other.len };
         for i in range(0, min_len) {
-            let a: &T = unsafe { &*self.ptr.offset(i) };
-            let b: &T = unsafe { &*other.ptr.offset(i) };
+            let a: &T = &self[i];
+            let b: &T = &other[i];
             let c = a.cmp(b);
             if c != Equal { return c; }
         }

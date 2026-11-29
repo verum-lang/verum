@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: "cannot write through a shared reference"
+// @expected-error-count: 1
+// @tags: collections, list, pointers
+mount core.collections.list.List;
+
+fn overwrite(values: &List<Int>) {
+    unsafe { *values.as_ptr() = 99; }
+}

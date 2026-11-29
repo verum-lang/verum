@@ -32,6 +32,52 @@ fn try_execute_with_method_names(
 }
 
 #[test]
+fn actual_list_raw_pointer_access_uses_elements_on_source_and_wire() {
+    let module = list_storage::compile(list_storage::LIST_RAW_POINTERS, false);
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for image in [module, verum_vbc::deserialize::deserialize_module(&wire).unwrap()] {
+        let results = ["probe", "generic_probe", "literal_probe", "repeat_probe", "word_probe"].map(|name| {
+            let id = image.find_function_by_name(name).unwrap();
+            let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(
+                verum_common::Shared::new(image.clone()).into_arc(),
+            ).unwrap();
+            vm.execute_function(id).unwrap_or_else(|error| panic!("{name}: {error}")).try_as_i64()
+        });
+        assert_eq!(results, [Some(73); 5]);
+    }
+}
+
+#[test]
+fn a_strided_host_byte_list_keeps_its_loans_and_refuses_a_raw_span() {
+    use verum_vbc::{Value, interpreter::Interpreter};
+    let client = r#"
+        mount core.intrinsics.memory.ptr_read;
+        fn refuse_shared(xs: &List<Byte>) -> Bool {
+            let first = &xs[0];
+            let last = &xs[2];
+            let refused = try { xs.as_ptr(); false } recover |_| { true };
+            refused && *first == 19_u8 && *last == 201_u8
+        }
+        fn probe(mut xs: List<Byte>) -> Int {
+            if !refuse_shared(&xs) { return 1; }
+            let refused = try { xs.as_mut_ptr(); false } recover |_| { true };
+            if !refused || xs[0] != 19_u8 || xs[1] != 93_u8 || xs[2] != 201_u8 { return 2; }
+            let mut packed: List<Byte> = List.with_capacity(xs.len());
+            for i in 0..xs.len() { packed.push(xs[i]); }
+            if unsafe { ptr_read<Byte>(packed.as_ptr().offset(2)) } == 201_u8 { 73 } else { 3 }
+        }
+    "#;
+    let module = list_storage::compile(client, false);
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for image in [module, verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap()] {
+        let entry = image.find_function_by_name("probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        let list = vm.alloc_list(&[19, 93, 201].map(Value::from_i64)).unwrap();
+        assert_eq!(vm.execute_function_with_args(entry, &[list]).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
 fn host_lists_are_readable_and_copyable_by_source_programs() {
     use verum_common::Shared;
     use verum_vbc::{Value, interpreter::Interpreter};
