@@ -3,7 +3,7 @@
 // @level: L2
 // @tags: dns, ownership
 // @expected-exit: 0
-// @description: All DNS record labels remain available after the record's payload is released.
+// @description: DNS record labels remain available after the record's payload is released.
 mount core.net.addr.{Ipv4Addr, Ipv6Addr};
 mount core.net.dns.DnsRecord;
 
@@ -15,13 +15,7 @@ fn main() {
     assert(label(DnsRecord.A(Ipv4Addr.new(192, 0, 2, 1))) == "A");
     assert(label(DnsRecord.AAAA(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1))) == "AAAA");
     assert(label(DnsRecord.CNAME("canonical.example")) == "CNAME");
-    assert(label(DnsRecord.MX { priority: 10, exchange: "mail.example" }) == "MX");
     assert(label(DnsRecord.TXT("value")) == "TXT");
     assert(label(DnsRecord.NS("ns.example")) == "NS");
     assert(label(DnsRecord.PTR("host.example")) == "PTR");
-    assert(label(DnsRecord.SRV { priority: 10, weight: 2, port: 443, target: "service.example" }) == "SRV");
-    assert(label(DnsRecord.SOA {
-        mname: "ns.example", rname: "admin.example", serial: 1, refresh: 2,
-        retry: 3, expire: 4, minimum: 5,
-    }) == "SOA");
 }

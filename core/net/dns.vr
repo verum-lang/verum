@@ -2077,8 +2077,15 @@ fn test_dns_record_type() {
     let address: DnsRecord = DnsRecord.A(Ipv4Addr.new(192, 168, 1, 1));
     assert_eq(address.record_type(), "A");
 
-    let mail: DnsRecord = DnsRecord.MX { priority: 10, exchange: "mail.example.com".to_text() };
-    assert_eq(mail.record_type(), "MX");
+    let mail = (DnsRecord.MX { priority: 10, exchange: "mail.example" }).record_type();
+    assert_eq(mail, "MX");
+    let service = (DnsRecord.SRV { priority: 10, weight: 2, port: 443, target: "service.example" }).record_type();
+    assert_eq(service, "SRV");
+    let authority = (DnsRecord.SOA {
+        mname: "ns.example", rname: "admin.example", serial: 1, refresh: 2,
+        retry: 3, expire: 4, minimum: 5,
+    }).record_type();
+    assert_eq(authority, "SOA");
 }
 
 @test
