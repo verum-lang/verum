@@ -175,3 +175,43 @@ fn probe_blocking_join(panics: Bool) -> Int {
         _ => -2,
     }
 }
+
+fn probe_shared_payload() -> Int {
+    let before = drop_count(0);
+    let mut owner = Maybe.Some(Shared.new(SetOutput { value: 79 }));
+    let observed = owner.as_ref().unwrap().downgrade();
+    {
+        let second = owner.as_ref().unwrap().clone();
+        match second.try_unwrap() {
+            Result.Err(remaining) if remaining.get().value == 79 => {},
+            _ => return -1,
+        }
+    }
+    let acquired = owner.take().unwrap().try_unwrap();
+    if observed.weak_count() != 1 || observed.upgrade().is_some() || drop_count(0) != before { return -2; }
+    match &acquired {
+        Result.Ok(value) if value.value == 79 => {},
+        _ => return -3,
+    }
+    drop(acquired);
+    if drop_count(0) == before + 1 { 1 } else { -4 }
+}
+
+fn probe_mutex_payload() -> Int {
+    let before = drop_count(0);
+    let value = Mutex.new(SetOutput { value: 51 }).into_inner();
+    match &value {
+        Result.Ok(owned) if owned.value == 51 && drop_count(0) == before => {},
+        _ => return -1,
+    }
+    drop(value);
+    let poisoned = Mutex.new(SetOutput { value: 71 });
+    poisoned.poison();
+    let rescued = match poisoned.into_inner() {
+        Result.Err(error) => error.into_inner(),
+        Result.Ok(_) => return -2,
+    };
+    if rescued.value != 71 || drop_count(0) != before + 1 { return -2; }
+    drop(rescued);
+    if drop_count(0) == before + 2 { 1 } else { -3 }
+}

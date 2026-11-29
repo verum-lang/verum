@@ -625,6 +625,13 @@ type SharedInner<T> is {
     value: T,
 };
 
+// A weak owner retains the allocation independently of the handle carrying
+// its address. The caller still owns a strong reference during this increment.
+fn retain_weak_owner<T>(address: &unsafe mut SharedInner<T>, generation: UInt32, epoch: UInt16) -> Weak<T> {
+    unsafe { atomic_fetch_add_u32(&(*address).weak_count as *mut UInt32, 1, ORDERING_RELAXED); }
+    Weak { ptr: address, generation, epoch }
+}
+
 implement<T> Shared<T> {
     /// Create a new shared value.
     public fn new(value: T) -> Shared<T> {
@@ -737,53 +744,31 @@ implement<T> Shared<T> {
         unsafe { &mut (*self.ptr).value }
     }
 
-    /// Try to unwrap if this is the only reference.
-    public fn try_unwrap(self) -> Result<T, Shared<T>> {
-        // Check if we're the only strong reference
-        // Use acquire to synchronize with other threads' releases
-        if self.strong_count() == 1 {
-            // We need to ensure no other thread incremented while we checked
-            // Try CAS to set count to 0
-            unsafe {
-                let result = atomic_cas_u32(
-                    &(*self.ptr).strong_count as *mut UInt32,
-                    1,
-                    0,
-                    ORDERING_ACQ_REL,
-                    ORDERING_ACQUIRE
-                );
-
-                if result.1 {
-                    // Success - we're the only owner
-                    let value = ptr_read(&(*self.ptr).value);
-
-                    // If no weak references, free memory
-                    if atomic_load_u32(&(*self.ptr).weak_count as *const UInt32, ORDERING_ACQUIRE) == 0 {
-                        match cbgr_dealloc(self.ptr as &unsafe Byte) {
-                            Result.Ok(()) => {}
-                            Result.Err(_) => {}
-                        }
-                    }
-
-                    forget(self);
-                    return Result.Ok(value);
-                }
-            }
+    /// Move the value out when this is the last strong owner.
+    public fn try_unwrap(mut self) -> Result<T, Shared<T>> {
+        // Keep the allocation live across the last strong transition. A weak
+        // observer may release its own reference on another thread.
+        let address = self.ptr;
+        let _allocation = retain_weak_owner(address, self.generation, self.epoch);
+        let claim = unsafe {
+            atomic_cas_u32(
+                &(*address).strong_count as *mut UInt32, 1, 0,
+                ORDERING_ACQ_REL, ORDERING_ACQUIRE
+            )
+        };
+        if claim.1 {
+            // This handle has surrendered its strong count. SharedInner stores
+            // T at the selected field address.
+            self.ptr = 0 as &unsafe mut SharedInner<T>;
+            Result.Ok(unsafe { ptr_read(&(*address).value as *const T) })
+        } else {
+            Result.Err(self)
         }
-
-        Result.Err(self)
     }
 
     /// Create a weak reference.
     public fn downgrade(&self) -> Weak<T> {
-        unsafe {
-            atomic_fetch_add_u32(&(*self.ptr).weak_count as *mut UInt32, 1, ORDERING_RELAXED);
-        }
-        Weak {
-            ptr: self.ptr,
-            generation: self.generation,
-            epoch: self.epoch,
-        }
+        retain_weak_owner(self.ptr, self.generation, self.epoch)
     }
 
     /// Get the stored generation (for debugging/testing).
@@ -833,6 +818,7 @@ implement<T> Clone for Shared<T> {
 
 implement<T> Drop for Shared<T> {
     fn drop(&mut self) {
+        if self.ptr as Int == 0 { return; }
         unsafe {
             // Atomically decrement strong count
             let old_count = atomic_fetch_sub_u32(&(*self.ptr).strong_count as *mut UInt32, 1, ORDERING_RELEASE);

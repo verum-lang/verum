@@ -148,10 +148,11 @@ implement<T> Mutex<T> {
 
     // Consume mutex && return inner value.
     public fn into_inner(self) -> LockResult<T> {
-        if self.poisoned.load(MemoryOrdering.Acquire) {
-            Result.Err(PoisonError.new(self.data))
+        let Mutex { futex, data, poisoned } = self;
+        if poisoned.load(MemoryOrdering.Acquire) {
+            Result.Err(PoisonError.new(data))
         } else {
-            Result.Ok(self.data)
+            Result.Ok(data)
         }
     }
 
@@ -264,7 +265,8 @@ implement<T> PoisonError<T> {
 
     // Consume error && return data.
     public fn into_inner(self) -> T {
-        self.guard
+        let PoisonError { guard } = self;
+        guard
     }
 }
 
