@@ -1,0 +1,32 @@
+mount core.term.widget.textarea.TextAreaState;
+mount core.term.event.types.KeyEvent;
+mount core.term.event.keys.{KeyCode, Modifiers};
+
+fn check_edits() -> Int {
+    let mut editor = TextAreaState.from_text(&"áx");
+    editor.move_document_start(false);
+    assert(editor.handle_key(KeyEvent.press(KeyCode.Delete)));
+    assert(editor.to_text() == "x");
+    editor.insert_text(&"π\nβ");
+    assert(editor.to_text() == "π\nβx");
+    assert(editor.handle_key(KeyEvent.with_mods(KeyCode.Char('z'), Modifiers.CTRL)));
+    assert(editor.to_text() == "x");
+    assert(editor.redo());
+    assert(editor.to_text() == "π\nβx");
+    editor.move_line_start(false);
+    editor.delete_backward();
+    assert(editor.to_text() == "πβx");
+    editor.select_all();
+    editor.insert_text(&"done");
+    assert(editor.to_text() == "done");
+    let mut rows = TextAreaState.from_text(&"ab\nπx\náx\n");
+    rows.move_document_start(false);
+    rows.move_right(false);
+    rows.move_down(false);
+    rows.insert_text(&"!");
+    assert(rows.to_text() == "ab\n!πx\náx\n");
+    rows.move_down(false);
+    rows.insert_text(&"!");
+    assert(rows.to_text() == "ab\n!πx\n!áx\n");
+    73
+}

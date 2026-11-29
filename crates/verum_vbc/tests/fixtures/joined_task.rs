@@ -27,10 +27,8 @@ pub fn module_with_source_probes(manifest: &str, probes: &[(&str, &str)], extra:
     use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
 
     let mut units = verum_common::List::new();
-    let mut inputs: verum_common::List<(&str, String)> = manifest.lines()
-        .map(|line| line.split_once(' ').unwrap_or((line, "")))
-        .map(|(path, symbols)| (path, symbols.to_owned())).collect();
-    for &(path, more) in extra {
+    let mut inputs: verum_common::List<(&str, String)> = verum_common::List::new();
+    for (path, more) in roster_entries(manifest).chain(extra.iter().copied()) {
         if let Some((_, symbols)) = inputs.iter_mut().find(|(existing, _)| *existing == path) {
             symbols.push(' ');
             symbols.push_str(more);
@@ -62,9 +60,13 @@ pub fn module_with_source_probes(manifest: &str, probes: &[(&str, &str)], extra:
 
 pub fn module_with_rosters(path: &str, probe: &str, rosters: &[&str]) -> verum_vbc::VbcModule {
     let contents: verum_common::List<_> = rosters.iter().map(|name| probe_source(name)).collect();
-    let roots: verum_common::List<_> = contents.iter().flat_map(|roster| roster.lines())
-        .map(|line| line.split_once(' ').expect("module and selected symbols")).collect();
+    let roots: verum_common::List<_> = contents.iter().flat_map(|roster| roster_entries(roster)).collect();
     module_with_units(path, probe, roots.as_slice())
+}
+
+fn roster_entries(manifest: &str) -> impl Iterator<Item = (&str, &str)> {
+    manifest.lines().filter(|line| !line.is_empty())
+        .map(|line| line.split_once(' ').unwrap_or((line, "")))
 }
 
 pub fn probe_source(name: &str) -> String {

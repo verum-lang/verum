@@ -142,7 +142,7 @@ implement TextAreaState {
 
     public fn from_text(text: &Text) -> TextAreaState {
         let mut s = TextAreaState.new();
-        s.lines = split_lines(text);
+        s.lines = text.split_char('\n');
         let last = s.lines.len() - 1;
         s.cursor = Pos.new(last, s.lines[last].len());
         s.anchor = s.cursor;
@@ -153,13 +153,7 @@ implement TextAreaState {
 
     /// Assemble the full value as a single Text with '\n' separators.
     public fn to_text(&self) -> Text {
-        let mut out = "";
-        let n = self.lines.len();
-        for i in 0..n {
-            out = out + &self.lines[i];
-            if i + 1 < n { out = out + "\n"; }
-        }
-        out
+        Text.join(self.lines.as_slice(), "\n")
     }
 
     // ---- selection ---------------------------------------------------------
@@ -187,14 +181,14 @@ implement TextAreaState {
 
     fn snapshot(&mut self) {
         if self.undo.len() >= HISTORY_CAP { self.undo.remove(0); }
-        self.undo.push((self.lines.clone(), self.cursor, self.anchor));
+        self.undo.push(Snapshot(self.lines.clone(), self.cursor, self.anchor));
         self.redo.clear();
     }
 
     public fn undo(&mut self) -> Bool {
         match self.undo.pop() {
             Maybe.Some((ls, c, a)) => {
-                self.redo.push((self.lines.clone(), self.cursor, self.anchor));
+                self.redo.push(Snapshot(self.lines.clone(), self.cursor, self.anchor));
                 self.lines = ls; self.cursor = c; self.anchor = a;
                 true
             }
@@ -205,7 +199,7 @@ implement TextAreaState {
     public fn redo(&mut self) -> Bool {
         match self.redo.pop() {
             Maybe.Some((ls, c, a)) => {
-                self.undo.push((self.lines.clone(), self.cursor, self.anchor));
+                self.undo.push(Snapshot(self.lines.clone(), self.cursor, self.anchor));
                 self.lines = ls; self.cursor = c; self.anchor = a;
                 true
             }
@@ -219,14 +213,11 @@ implement TextAreaState {
         let (s, e) = self.selection_range();
         if s.eq(&e) { return; }
         if s.line == e.line {
-            let line = &self.lines[s.line];
-            let before = line.slice(0, s.col);
-            let after = line.slice(e.col, line.len());
-            self.lines[s.line] = before + &after;
+            self.lines[s.line].replace_range(s.col, e.col, "");
         } else {
-            let first = self.lines[s.line].slice(0, s.col);
             let last = self.lines[e.line].slice(e.col, self.lines[e.line].len());
-            self.lines[s.line] = first + &last;
+            self.lines[s.line].truncate(s.col);
+            self.lines[s.line].push_str(&last);
             // Remove lines s.line+1 .. e.line (inclusive)
             let to_remove = e.line - s.line;
             for _ in 0..to_remove { self.lines.remove(s.line + 1); }
@@ -242,26 +233,22 @@ implement TextAreaState {
         self.snapshot();
         if self.has_selection() { self.delete_selection_no_snapshot(); }
         // Split `text` into lines and splice.
-        let parts = split_lines(text);
+        let parts = text.split_char('\n');
         if parts.len() == 1 {
-            let line = &self.lines[self.cursor.line];
-            let before = line.slice(0, self.cursor.col);
-            let after = line.slice(self.cursor.col, line.len());
-            self.lines[self.cursor.line] = before + &parts[0] + &after;
-            self.cursor.col = self.cursor.col + parts[0].len();
+            self.lines[self.cursor.line].insert_str(self.cursor.col, text);
+            self.cursor.col += text.len();
         } else {
-            let line = &self.lines[self.cursor.line];
-            let before = line.slice(0, self.cursor.col);
-            let after = line.slice(self.cursor.col, line.len());
-            // New first line = before + parts[0]
-            self.lines[self.cursor.line] = before + &parts[0];
+            let after = self.lines[self.cursor.line].slice(self.cursor.col, self.lines[self.cursor.line].len());
+            self.lines[self.cursor.line].truncate(self.cursor.col);
+            self.lines[self.cursor.line].push_str(&parts[0]);
             // Middle lines inserted as-is
             for i in 1..(parts.len() - 1) {
                 self.lines.insert(self.cursor.line + i, parts[i].clone());
             }
             // New last line = parts.last + after
             let last_idx = parts.len() - 1;
-            let new_last = parts[last_idx].clone() + &after;
+            let mut new_last = parts[last_idx].clone();
+            new_last.push_str(&after);
             self.lines.insert(self.cursor.line + last_idx, new_last);
             self.cursor.line = self.cursor.line + last_idx;
             self.cursor.col = parts[last_idx].len();
@@ -279,19 +266,15 @@ implement TextAreaState {
         }
         if self.cursor.col > 0 {
             self.snapshot();
-            let line = &self.lines[self.cursor.line];
-            let prev = grapheme_prev(line, self.cursor.col);
-            let before = line.slice(0, prev);
-            let after = line.slice(self.cursor.col, line.len());
-            self.lines[self.cursor.line] = before + &after;
+            let prev = grapheme_prev(&self.lines[self.cursor.line], self.cursor.col);
+            self.lines[self.cursor.line].replace_range(prev, self.cursor.col, "");
             self.cursor.col = prev;
             self.anchor = self.cursor;
         } else if self.cursor.line > 0 {
             self.snapshot();
-            let curr = self.lines[self.cursor.line].clone();
+            let curr = self.lines.remove(self.cursor.line);
             let prev_len = self.lines[self.cursor.line - 1].len();
-            self.lines[self.cursor.line - 1] = self.lines[self.cursor.line - 1].clone() + &curr;
-            self.lines.remove(self.cursor.line);
+            self.lines[self.cursor.line - 1].push_str(&curr);
             self.cursor.line = self.cursor.line - 1;
             self.cursor.col = prev_len;
             self.anchor = self.cursor;
@@ -305,16 +288,12 @@ implement TextAreaState {
         let line_len = self.lines[self.cursor.line].len();
         if self.cursor.col < line_len {
             self.snapshot();
-            let line = &self.lines[self.cursor.line];
-            let next = grapheme_next(line, self.cursor.col);
-            let before = line.slice(0, self.cursor.col);
-            let after = line.slice(next, line.len());
-            self.lines[self.cursor.line] = before + &after;
+            let next = grapheme_next(&self.lines[self.cursor.line], self.cursor.col);
+            self.lines[self.cursor.line].replace_range(self.cursor.col, next, "");
         } else if self.cursor.line + 1 < self.lines.len() {
             self.snapshot();
-            let next_line = self.lines[self.cursor.line + 1].clone();
-            self.lines[self.cursor.line] = self.lines[self.cursor.line].clone() + &next_line;
-            self.lines.remove(self.cursor.line + 1);
+            let next_line = self.lines.remove(self.cursor.line + 1);
+            self.lines[self.cursor.line].push_str(&next_line);
         }
     }
 
@@ -345,20 +324,23 @@ implement TextAreaState {
 
     public fn move_up(&mut self, ext: Bool) {
         if self.cursor.line > 0 {
-            self.cursor.line = self.cursor.line - 1;
-            let new_len = self.lines[self.cursor.line].len();
-            if self.cursor.col > new_len { self.cursor.col = new_len; }
+            self.move_to_row(self.cursor.line - 1);
         }
         if !ext { self.anchor = self.cursor; }
     }
 
     public fn move_down(&mut self, ext: Bool) {
         if self.cursor.line + 1 < self.lines.len() {
-            self.cursor.line = self.cursor.line + 1;
-            let new_len = self.lines[self.cursor.line].len();
-            if self.cursor.col > new_len { self.cursor.col = new_len; }
+            self.move_to_row(self.cursor.line + 1);
         }
         if !ext { self.anchor = self.cursor; }
+    }
+
+    fn move_to_row(&mut self, row: Int) {
+        let line = &self.lines[row];
+        let col = if self.cursor.col >= line.len() { line.len() }
+                  else { grapheme_prev(line, self.cursor.col + 1) };
+        self.cursor = Pos.new(row, col);
     }
 
     public fn move_line_start(&mut self, ext: Bool) {
@@ -409,11 +391,12 @@ implement TextAreaState {
     // ---- key dispatcher ----------------------------------------------------
 
     public fn handle_key(&mut self, ke: KeyEvent) -> Bool {
-        let ctrl = ke.modifiers.contains(Modifiers.CTRL);
-        let shift = ke.modifiers.contains(Modifiers.SHIFT);
-        let alt = ke.modifiers.contains(Modifiers.ALT);
+        let modifiers = ke.modifiers();
+        let ctrl = modifiers.contains(Modifiers.CTRL);
+        let shift = modifiers.contains(Modifiers.SHIFT);
+        let alt = modifiers.contains(Modifiers.ALT);
 
-        match ke.code {
+        match ke.code() {
             KeyCode.Char(c) => {
                 if ctrl && !alt {
                     match c {
@@ -527,9 +510,7 @@ implement StatefulWidget for TextArea {
                     let cell = buf.get_mut(content_x + col, y);
                     cell.set_char(&g, st);
                     if w == 2 && col + 1 < content_w {
-                        let next_cell = buf.get_mut(content_x + col + 1, y);
-                        next_cell.set_char(" ", st);
-                        next_cell.skip = true;
+                        buf.get_mut(content_x + col + 1, y).set_continuation(st);
                     }
                     col = col + w;
                 }
@@ -544,7 +525,7 @@ implement StatefulWidget for TextArea {
             let col = column_in_line(line, state.cursor.col, self.tab_width) - state.scroll_col;
             let x = content_x + col;
             if x >= content_x && x < content_x + content_w {
-                buf.get_mut(x, text_area.y + cr).style = self.cursor_style;
+                buf.get_mut(x, text_area.y + cr).set_style(self.cursor_style);
             }
         }
     }
@@ -553,22 +534,6 @@ implement StatefulWidget for TextArea {
 // =============================================================================
 // Helpers
 // =============================================================================
-
-fn split_lines(text: &Text) -> List<Text> {
-    let mut out = List.new();
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x0A {
-            out.push(text.slice(start, i));
-            start = i + 1;
-        }
-        i = i + 1;
-    }
-    out.push(text.slice(start, bytes.len()));
-    out
-}
 
 fn sel_pos_in_range(p: Pos, s: Pos, e: Pos) -> Bool {
     // Strict: p in [s, e)

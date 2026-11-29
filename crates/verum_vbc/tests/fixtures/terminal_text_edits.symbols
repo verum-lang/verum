@@ -1,0 +1,9 @@
+term/widget/textarea.vr TextAreaState Pos Pos.new Pos.eq Pos.lt Snapshot HISTORY_CAP TextAreaState.new TextAreaState.from_text TextAreaState.to_text TextAreaState.has_selection TextAreaState.selection_range TextAreaState.select_all TextAreaState.snapshot TextAreaState.undo TextAreaState.redo TextAreaState.delete_selection_no_snapshot TextAreaState.insert_char TextAreaState.insert_text TextAreaState.insert_newline TextAreaState.delete_backward TextAreaState.delete_forward TextAreaState.move_left TextAreaState.move_right TextAreaState.move_to_row TextAreaState.move_up TextAreaState.move_down TextAreaState.move_line_start TextAreaState.move_line_end TextAreaState.move_document_start TextAreaState.move_document_end TextAreaState.handle_key
+term/widget/input.vr grapheme_next grapheme_prev utf8_lead_len decode_cp is_grapheme_extender
+term/event/types.vr KeyEvent KeyEventKind KeyEvent.code KeyEvent.modifiers KeyEvent.press KeyEvent.with_mods
+term/event/keys.vr KeyCode Modifiers Modifiers.NONE Modifiers.SHIFT Modifiers.CTRL Modifiers.ALT Modifiers.contains
+term/event/mod.vr mount:KeyCode mount:Modifiers mount:KeyEvent
+collections/list.vr Clone@List<T>.clone
+text/text.vr Text.join Text.split_char Text.replace_range Text.insert_str Text.is_char_boundary Text.from_utf8_unchecked Text.from PartialEq@Text.eq Clone@Text.clone
+base/primitives.vr Char.to_text Int.min Int.max
+intrinsics/runtime/text.vr text_copy

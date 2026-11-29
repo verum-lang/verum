@@ -42,6 +42,18 @@ implement RenderCell {
         self.skip = false;
     }
 
+    /// Occupy the trailing column of a wide grapheme.
+    public fn set_continuation(&mut self, style: Style) {
+        self.grapheme = " ";
+        self.style = style;
+        self.skip = true;
+    }
+
+    /// Replace the style while preserving the glyph and its column role.
+    public fn set_style(&mut self, style: Style) {
+        self.style = style;
+    }
+
     /// Reset to empty space with default style.
     public fn reset(&mut self) {
         self.grapheme = " ";

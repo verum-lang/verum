@@ -185,14 +185,14 @@ implement TextInputState {
         if self.undo.len() >= self.history_cap {
             self.undo.remove(0);
         }
-        self.undo.push((self.value.clone(), self.cursor, self.anchor));
+        self.undo.push(Snapshot(self.value.clone(), self.cursor, self.anchor));
         self.redo.clear();
     }
 
     public fn undo(&mut self) -> Bool {
         match self.undo.pop() {
             Maybe.Some((v, c, a)) => {
-                self.redo.push((self.value.clone(), self.cursor, self.anchor));
+                self.redo.push(Snapshot(self.value.clone(), self.cursor, self.anchor));
                 self.value = v;
                 self.cursor = c;
                 self.anchor = a;
@@ -205,7 +205,7 @@ implement TextInputState {
     public fn redo(&mut self) -> Bool {
         match self.redo.pop() {
             Maybe.Some((v, c, a)) => {
-                self.undo.push((self.value.clone(), self.cursor, self.anchor));
+                self.undo.push(Snapshot(self.value.clone(), self.cursor, self.anchor));
                 self.value = v;
                 self.cursor = c;
                 self.anchor = a;
@@ -403,11 +403,12 @@ implement TextInputState {
     /// Convenience: default key dispatcher. Returns `true` iff the key was
     /// handled. Unhandled keys bubble up to the application.
     public fn handle_key(&mut self, ke: KeyEvent) -> Bool {
-        let ctrl = ke.modifiers.contains(Modifiers.CTRL);
-        let shift = ke.modifiers.contains(Modifiers.SHIFT);
-        let alt = ke.modifiers.contains(Modifiers.ALT);
+        let modifiers = ke.modifiers();
+        let ctrl = modifiers.contains(Modifiers.CTRL);
+        let shift = modifiers.contains(Modifiers.SHIFT);
+        let alt = modifiers.contains(Modifiers.ALT);
 
-        match ke.code {
+        match ke.code() {
             KeyCode.Char(c) => {
                 if ctrl && !alt {
                     match c {
@@ -530,9 +531,7 @@ implement StatefulWidget for TextInput {
                 let cell = buf.get_mut(text_area.x + col, text_area.y);
                 cell.set_char(&g, st);
                 if w == 2 && col + 1 < text_area.width() {
-                    let next = buf.get_mut(text_area.x + col + 1, text_area.y);
-                    next.set_char(" ", st);
-                    next.skip = true;
+                    buf.get_mut(text_area.x + col + 1, text_area.y).set_continuation(st);
                 }
                 col = col + w.max(1);
                 byte = end;
@@ -543,7 +542,7 @@ implement StatefulWidget for TextInput {
         let cursor_rel = cursor_col - column_at(&display, state.scroll_offset);
         let cursor_x = text_area.x + cursor_rel;
         if cursor_x >= text_area.x && cursor_x < text_area.right() {
-            buf.get_mut(cursor_x, text_area.y).style = self.cursor_style;
+            buf.get_mut(cursor_x, text_area.y).set_style(self.cursor_style);
         }
     }
 }
