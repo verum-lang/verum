@@ -1,0 +1,19 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+module core.database.postgres.prepared_error_check;
+
+mount core.database.postgres.error.{dberr_from_pg, is_invalid_stmt_name};
+mount core.database.postgres.wire.backend.parse_error_response;
+
+fn checks(payload: &[Byte], expected: Bool) -> Bool {
+    let error = dberr_from_pg(parse_error_response(payload.to_list()).unwrap());
+    is_invalid_stmt_name(&error) == expected && !error.is_retryable()
+}
+
+fn main() {
+    assert(checks(b"C26000\0Mabsent\0\0", true));
+    assert(checks(b"C26001\0M26000 in message\0\0", false));
+    assert(checks(b"C42601\0M26000 in message\0\0", false));
+}

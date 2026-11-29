@@ -25,22 +25,26 @@ const MYSQL_ER_BAD_DB:           Int = 1049;
 const MYSQL_ER_DUP_ENTRY:        Int = 1062;
 const MYSQL_ER_NO_SUCH_TABLE:    Int = 1146;
 const MYSQL_ER_PARSE_ERROR:      Int = 1064;
+/// The server no longer recognizes the supplied prepared-statement ID.
+public const MY_ER_UNKNOWN_STMT_HANDLER: Int = 1243;
 
 /// Fold an `ErrPacket` (post-decode) into the unified Spindle DbError.
 ///
 
 ///  * 1213 / 1205 → Adapter(retryable=true) — retry combinator picks them up
+///  * 1243 → Adapter(retryable=false) — a cached statement can be prepared again
 ///  * 1045 → AuthFailed(role-not-permitted with ER_ACCESS_DENIED message)
 ///  * 1062 (dup entry) → QueryFailed with SQLSTATE 23000 — is_constraint_violation = true
 ///  * everything else → QueryFailed with the decoded SQLSTATE if the server provided one
 public fn dberr_from_mysql(err: ErrPacket) -> DbError {
     let (code, sql_state, message) = err.into_parts();
-    if code == MYSQL_ER_LOCK_DEADLOCK || code == MYSQL_ER_LOCK_WAIT_TIMEOUT {
+    let retryable = code == MYSQL_ER_LOCK_DEADLOCK || code == MYSQL_ER_LOCK_WAIT_TIMEOUT;
+    if retryable || code == MY_ER_UNKNOWN_STMT_HANDLER {
         return DbError.Adapter(AdapterSpecific.new(
             AdapterId.AdMysql,
             f"{code}",
             message,
-            true,
+            retryable,
         ));
     }
     if code == MYSQL_ER_ACCESS_DENIED {
@@ -61,6 +65,13 @@ public fn dberr_from_mysql(err: ErrPacket) -> DbError {
         sql_state: state,
         message,
         position: Maybe.None,
+    }
+}
+
+public(in core.database.mysql) fn is_unknown_stmt_handler(error: &DbError) -> Bool {
+    match error {
+        DbError.Adapter(detail) => detail.matches_code(AdapterId.AdMysql, &f"{MY_ER_UNKNOWN_STMT_HANDLER}"),
+        _ => false,
     }
 }
 

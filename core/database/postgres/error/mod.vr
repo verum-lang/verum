@@ -70,6 +70,16 @@ public fn dberr_from_pg(d: Diagnostic) -> DbError {
     }
 }
 
+/// PostgreSQL reports this SQLSTATE when the named statement is absent.
+public const PG_INVALID_SQL_STATEMENT_NAME: Text = "26000";
+
+public(in core.database.postgres) fn is_invalid_stmt_name(error: &DbError) -> Bool {
+    match error {
+        DbError.QueryFailed { sql_state, .. } => *sql_state.code() == PG_INVALID_SQL_STATEMENT_NAME,
+        _ => false,
+    }
+}
+
 fn take_first_two(s: &Text) -> Text {
     let bytes = s.as_bytes();
     let mut out: List<Byte> = List.new();

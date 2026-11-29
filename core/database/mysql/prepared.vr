@@ -58,7 +58,9 @@ module core.database.mysql.prepared;
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
 mount collections.List;
 
-mount core.database.common.error.{DbError, AdapterSpecific};
+mount core.database.common.error.DbError;
+mount core.database.mysql.error.is_unknown_stmt_handler;
+public mount core.database.mysql.error.MY_ER_UNKNOWN_STMT_HANDLER;
 mount core.database.mysql.connection.{
     MysqlConnection, MysqlPreparedStatement, MysqlPreparedResult,
 };
@@ -70,17 +72,6 @@ mount core.database.mysql.wire.frontend.{
     SpDouble, SpFloat, SpString, SpBlob,
     param_null, param_int, param_text, param_blob, param_double,
 };
-
-// -----------------------------------------------------------------------------
-// MySQL server error codes consumed here
-// -----------------------------------------------------------------------------
-
-/// `ER_UNKNOWN_STMT_HANDLER` — emitted by EXECUTE / CLOSE when the
-/// server has forgotten the statement_id (typically because the
-/// server's own prepared-statement cache evicted it under memory
-/// pressure). On this error we drop the client-side cache entry and
-/// retry once with a fresh prepare.
-public const MY_ER_UNKNOWN_STMT_HANDLER: Int = 1243;
 
 // -----------------------------------------------------------------------------
 // PreparedSession — connection + cache pair
@@ -264,63 +255,6 @@ implement PreparedSession {
     public fn clear_cache_no_close(&mut self) {
         let _ = self.cache.drain();
     }
-}
-
-// -----------------------------------------------------------------------------
-// Error inspection — recognise the recoverable cache-pressure error
-// -----------------------------------------------------------------------------
-
-/// True iff `e` is a `DbError` describing
-/// `ER_UNKNOWN_STMT_HANDLER` (1243). Used by `query_cached` to
-/// decide whether to retry once with a fresh prepare.
-fn is_unknown_stmt_handler(e: &DbError) -> Bool {
-    match e {
-        DbError.QueryFailed { sql_state, message, .. } => {
-            // The MySQL adapter encodes the server errno into the
-            // `message` slot as "Error <code>: <text>" by
-            // `dberr_from_mysql`. We probe the text directly to
-            // avoid depending on a dedicated `errno` field that the
-            // common error type does not carry.
-            text_contains_errno(message, MY_ER_UNKNOWN_STMT_HANDLER) ||
-            sql_state_is_42000(sql_state)
-        }
-        DbError.Adapter(a) => {
-            text_contains_errno(a.message(), MY_ER_UNKNOWN_STMT_HANDLER)
-        }
-        _ => false,
-    }
-}
-
-fn text_contains_errno(t: &Text, code: Int) -> Bool {
-    let needle = f"Error {code}";
-    let bytes = t.as_bytes();
-    let needle_bytes = needle.as_bytes();
-    let n = bytes.len() as Int;
-    let m = needle_bytes.len() as Int;
-    if m == 0 || m > n { return false; }
-    let mut i: Int = 0;
-    while i + m <= n {
-        let mut j: Int = 0;
-        let mut all_match: Bool = true;
-        while j < m {
-            if bytes[i + j] != needle_bytes[j] {
-                all_match = false;
-                break;
-            }
-            j = j + 1;
-        }
-        if all_match { return true; }
-        i = i + 1;
-    }
-    false
-}
-
-/// SQLSTATE 42000 (syntax error or access violation) is the class
-/// MySQL reports for unknown statement handler. We only return true
-/// for *exactly* 42000 — broader 42*** classes are real syntax
-/// errors that MUST NOT trigger silent retry.
-fn sql_state_is_42000(s: &core.database.common.error.SqlState) -> Bool {
-    *s.code() == "42000"
 }
 
 // -----------------------------------------------------------------------------

@@ -1,0 +1,23 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+module core.database.mysql.prepared_error_check;
+
+mount core.database.common.error.{DbError, AdapterId, AdapterSpecific};
+mount core.database.mysql.error.{dberr_from_mysql, is_unknown_stmt_handler};
+mount core.database.mysql.wire.backend.parse_err;
+mount core.database.mysql.wire.types.CAP_PROTOCOL_41;
+
+fn checks(payload: &[Byte], expected: Bool) -> Bool {
+    let error = dberr_from_mysql(parse_err(payload, CAP_PROTOCOL_41).unwrap());
+    is_unknown_stmt_handler(&error) == expected && !error.is_retryable()
+}
+
+fn main() {
+    assert(checks(b"\xff\xdb\x04#HY000absent", true));
+    assert(checks(b"\xff\x28\x04#42000Error 1243: deceptive", false));
+    assert(checks(b"\xff\x15\x04#28000Error 1243", false));
+    let other = DbError.Adapter(AdapterSpecific.new(AdapterId.AdPostgres, "1243", "absent", false));
+    assert(!is_unknown_stmt_handler(&other));
+}

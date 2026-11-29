@@ -233,6 +233,10 @@ implement AdapterSpecific {
     public fn code(&self) -> &Text { &self.code }
 
     public fn message(&self) -> &Text { &self.message }
+
+    public(in core.database) fn matches_code(&self, adapter: AdapterId, code: &Text) -> Bool {
+        self.adapter == adapter && self.code == *code
+    }
 }
 
 // -----------------------------------------------------------------------------
