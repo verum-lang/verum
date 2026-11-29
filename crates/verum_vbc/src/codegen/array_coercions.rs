@@ -20,9 +20,9 @@ impl VbcCodegen {
     /// Only the callable's structural contract selects conversion. Expression
     /// hints belong to initializers/arguments/fields and are not return targets.
     pub(super) fn materialize_list_return(&mut self, source: Reg) -> CodegenResult<Reg> {
-        let (returns_list, signed_bits) = match self.ctx.return_type.as_ref() {
+        let (returns_list, element) = match self.ctx.return_type.as_ref() {
             Some(target @ TypeRef::Instantiated { .. }) => self.nominal_array_element(target)
-                .map(|element| (true, self.array_element_signed_bits(element)))
+                .map(|element| (true, Some(element.clone())))
                 .unwrap_or((false, None)),
             Some(TypeRef::Concrete(base)) => (
                 self.declared_runtime_carrier(*base)
@@ -39,7 +39,8 @@ impl VbcCodegen {
             }) = self.ctx.array_result_facts.get(source)
         {
             // Zero is known empty storage, which still needs a growable List.
-            self.emit_unpack_packed_into_list(source, width, float, count, signed_bits)
+            let signed_bits = element.as_ref().and_then(|ty| self.array_element_signed_bits(ty));
+            self.emit_unpack_packed_into_list(source, width, float, count, signed_bits, element.as_ref())
         } else {
             Ok(source)
         }

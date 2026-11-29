@@ -129,8 +129,11 @@ fn list_slice_methods_preserve_both_byte_storage_layouts() {
             let mut packed:List<Byte> = List<Byte>.new();
             packed.push(11_u8); packed.push(97_u8); packed.push(211_u8);
             let mut generic = triple(11_u8,97_u8,211_u8);
-            let mut slots: List<Byte> = [11_u8,97_u8,211_u8];
-            if check(&mut packed,1) && check(&mut generic,1) && check(&mut slots,8) { 73 } else { 0 }
+            let mut literal: List<Byte> = [11_u8,97_u8,211_u8];
+            let mut slots: List<Byte> = @list_with_capacity(3);
+            slots.push(11_u8); slots.push(97_u8); slots.push(211_u8);
+            if check(&mut packed,1) && check(&mut generic,1) &&
+                check(&mut literal,1) && check(&mut slots,8) { 73 } else { 0 }
         }
     "#;
     assert_eq!(execute(source), 73);

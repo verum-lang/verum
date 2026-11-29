@@ -8567,7 +8567,7 @@ impl VbcCodegen {
             return Ok(Some(slice));
         }
         let value = Self::normalized_place(argument);
-        if matches!(value.kind, ExprKind::Array(verum_ast::ArrayExpr::List(_)))
+        if matches!(value.kind, ExprKind::Array(_))
             && let Some(target) = expected.and_then(|ty| self.expand_declared_alias(ty.clone()))
             && matches!(target, crate::types::TypeRef::Instantiated { .. } | crate::types::TypeRef::Concrete(_))
             && self.array_literal_element(&target).is_none()
@@ -13037,8 +13037,6 @@ impl VbcCodegen {
         element: Option<&crate::types::TypeRef>,
         capacity: Option<&Expr>,
     ) -> CodegenResult<Reg> {
-        use crate::instruction::{CompareOp, LayoutProperty, MemSubOpcode};
-        use crate::types::TypeId;
         let hint = capacity
             .and_then(|expr| match &expr.kind {
                 ExprKind::Literal(lit) => match &lit.kind {
@@ -13054,17 +13052,32 @@ impl VbcCodegen {
                     .and_then(|value| value.or_internal("List capacity requires an integer value"))
             })
             .transpose()?;
+        let result = self.emit_empty_list(element, cap, hint);
+        if let Some(cap) = cap {
+            self.ctx.free_temp(cap);
+        }
+        Ok(result)
+    }
+
+    fn emit_empty_list(
+        &mut self,
+        element: Option<&crate::types::TypeRef>,
+        capacity: Option<Reg>,
+        hint: u16,
+    ) -> Reg {
+        use crate::instruction::{CompareOp, LayoutProperty, MemSubOpcode};
+        use crate::types::TypeId;
         let dst = self.ctx.alloc_temp();
         let slots = Instruction::NewList {
             dst,
             capacity_hint: hint,
         };
         let emit_packed = |codegen: &mut Self| {
-            let n = cap.unwrap_or_else(|| {
+            let n = capacity.unwrap_or_else(|| {
                 let temporary = codegen.ctx.alloc_temp();
                 codegen.ctx.emit(Instruction::LoadI {
                     dst: temporary,
-                    value: 16,
+                    value: i64::from(hint.max(16)),
                 });
                 temporary
             });
@@ -13075,7 +13088,7 @@ impl VbcCodegen {
                 sub_op: MemSubOpcode::NewByteList as u8,
                 operands,
             });
-            if cap.is_none() {
+            if capacity.is_none() {
                 codegen.ctx.free_temp(n);
             }
         };
@@ -13133,10 +13146,7 @@ impl VbcCodegen {
             }
             _ => self.ctx.emit(slots),
         }
-        if let Some(cap) = cap {
-            self.ctx.free_temp(cap);
-        }
-        Ok(dst)
+        dst
     }
 
     fn compile_method_call(
@@ -22967,23 +22977,12 @@ impl VbcCodegen {
 
     /// Compiles an array expression.
     fn compile_array(&mut self, array: &verum_ast::ArrayExpr, span: verum_ast::Span) -> CodegenResult<Option<Reg>> {
+        let target = self.ctx.expected_value_type.clone().and_then(|ty| self.expand_declared_alias(ty));
+        let list_element = target.as_ref().and_then(|ty| self.nominal_array_element(ty));
         match array {
             verum_ast::ArrayExpr::List(elements) => {
-                let result = self.ctx.alloc_temp();
-
-                // Create list with the literal's exact element count as the
-                // capacity hint so the backing buffer is allocated EAGERLY
-                // (calloc, via lower_new_list_with_capacity) rather than lazily
-                // on first push. The lazy path (capacity_hint=0 → header-only,
-                // then verum_list_grow on push) leaves the PTR field (offset 40)
-                // null until the first grow, and under AOT the grow/realloc path
-                // is unreliable — so `[100].as_mut_ptr()` saw a stale/null
-                // backing pointer (MEM-LIST-LITERAL-PTR-1 #24). Pre-sizing makes
-                // the buffer present and the elements visible immediately.
                 let cap_hint = elements.len().min(u16::MAX as usize) as u16;
-                self.ctx.emit(Instruction::NewList { dst: result , capacity_hint: cap_hint });
-
-                let target = self.ctx.expected_value_type.clone().and_then(|ty| self.expand_declared_alias(ty));
+                let result = self.emit_empty_list(list_element, None, cap_hint);
                 let element = target.as_ref().and_then(|ty| self.array_literal_element(ty));
                 for elem in elements.iter() {
                     self.push_array_element(result, elem, element)?;
@@ -22995,20 +22994,23 @@ impl VbcCodegen {
                 Ok(Some(result))
             }
             verum_ast::ArrayExpr::Repeat { value, count } => {
-                let result = self.ctx.alloc_temp();
-
-                // Compile size
                 let size_reg = self
                     .compile_expr(count)?
                     .or_internal("array size has no value")?;
+                let result = self.emit_empty_list(list_element, Some(size_reg), 0);
 
-                // Create list
-                self.ctx.emit(Instruction::NewList { dst: result , capacity_hint: 0 });
-
-                // Compile value template
+                // A repeated List element has the same declaration as a
+                // single literal element; the count is evaluated only once.
                 let val_reg = self
-                    .compile_expr(value)?
+                    .compile_call_operand(value, list_element)?
                     .or_internal("array value has no value")?;
+                if let Some(element) = list_element
+                    && self.source_expression_declaration(value, Some(element), 0).as_ref() != Some(element)
+                {
+                    return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                        "repeated value does not establish the declared List element type".into(),
+                    ), value.span));
+                }
 
                 // Create loop to push elements
                 let loop_counter = self.ctx.alloc_temp();
@@ -25357,13 +25359,10 @@ impl VbcCodegen {
         is_float: bool,
         len: u64,
         signed_bits: Option<u8>,
+        list_element: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Reg> {
-        let result = self.ctx.alloc_temp();
         let cap_hint = len.min(u16::MAX as u64) as u16;
-        self.ctx.emit(Instruction::NewList {
-            dst: result,
-            capacity_hint: cap_hint,
-        });
+        let result = self.emit_empty_list(list_element, None, cap_hint);
 
         let count_reg = self.ctx.alloc_temp();
         self.ctx.emit(Instruction::LoadI {
@@ -26200,7 +26199,7 @@ impl VbcCodegen {
                 });
                 let value_reg = if let Some((name, (width, float, count, signed))) = unpack {
                     let source = self.ctx.get_var_reg(name)?;
-                    self.emit_unpack_packed_into_list(source, width, float, count, signed)?
+                    self.emit_unpack_packed_into_list(source, width, float, count, signed, None)?
                 } else if let Some(ref v) = field.value {
                     if matches!(v.kind, ExprKind::Closure { .. } | ExprKind::Paren(_))
                         && let Some(hint) = self.field_type_name(&type_name, &field.name.name)

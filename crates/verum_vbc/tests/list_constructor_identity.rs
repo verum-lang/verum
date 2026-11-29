@@ -48,6 +48,36 @@ fn canonical_byte_keeps_packed_storage_for_both_constructors() {
         assert_eq!(stride("", "Byte", constructor), 1, "{constructor}");
     }
 }
+
+#[test]
+fn declared_byte_list_literals_repeats_and_conversions_share_the_constructor_layout() {
+    let module = compile(r#"
+        fn from_array() -> List<Byte> {
+            let bytes: [Byte; 3] = [19_u8,93_u8,201_u8];
+            bytes
+        }
+        fn repeated<T>(x:T) -> List<T> { let values: List<T> = [x; 3]; values }
+        fn probe() -> Int {
+            let literal: List<Byte> = [19_u8,93_u8,201_u8];
+            let repeat = repeated(93_u8);
+            let converted = from_array();
+            if @intrinsic("list_storage_stride", literal) != 1 ||
+               @intrinsic("list_storage_stride", repeat) != 1 ||
+               @intrinsic("list_storage_stride", converted) != 1 { return 1; }
+            if literal[2] == 201_u8 && repeat[2] == 93_u8 && converted[1] == 93_u8 { 73 } else { 2 }
+        }
+    "#);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for image in [module, verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()] {
+        let entry = image.find_function_by_name("probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+    let bad = Parser::new("fn bad() { let bytes: List<Byte> = [true; 3]; }")
+        .parse_module().unwrap();
+    let error = VbcCodegen::new().compile_module(&bad).unwrap_err().to_string();
+    assert!(error.contains("repeated value does not establish the declared List element type"), "{error}");
+}
 #[test]
 fn qualified_same_leaf_element_keeps_its_declaration_identity() {
     for declarations in [
