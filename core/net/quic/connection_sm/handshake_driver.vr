@@ -230,16 +230,16 @@ implement HandshakeDriver {
     /// handshake message is now available.
     public fn on_crypto_chunk(&mut self, chunk: &CryptoChunk) -> Result<(), TlsError> {
         let (space, offset) = chunk.location();
-        self.stream_for(&space).insert(offset, chunk.bytes())?;
+        self.stream_for(space).insert(offset, chunk.bytes())?;
 
         // Drain any ready bytes and feed to the TLS SM one message at
         // a time. The SM's decode layer picks message boundaries off
         // the uint24 length field in the Handshake record header.
         loop {
-            let data = match self.stream_for(&space).take_message() {
+            let data = match self.stream_for(space).take_message() {
                 Maybe.Some(message) => message, Maybe.None => break,
             };
-            let (outbound, connected) = self.feed_tls(data.as_slice())?;
+            let (outbound, connected) = self.feed_tls(data)?;
             self.enqueue_flight(outbound)?;
             match connected {
                 Maybe.Some(ho) => { self.connected_secrets = Maybe.Some(ho); },
@@ -249,7 +249,7 @@ implement HandshakeDriver {
         Result.Ok(())
     }
 
-    fn stream_for(&mut self, space: &PnSpaceKind) -> &mut CryptoStream {
+    fn stream_for(&mut self, space: PnSpaceKind) -> &mut CryptoStream {
         match space {
             PnSpaceKind.Initial     => &mut self.initial,
             PnSpaceKind.Handshake   => &mut self.handshake,
@@ -257,7 +257,7 @@ implement HandshakeDriver {
         }
     }
 
-    fn feed_tls(&mut self, wire: &[Byte]) ->
+    fn feed_tls(&mut self, wire: List<Byte>) ->
         Result<(List<Byte>, Maybe<HandshakeOutput>), TlsError>
     {
         let (next, outbound, connected) = advance_role(
@@ -281,7 +281,7 @@ implement HandshakeDriver {
                 _ => PnSpaceKind.Handshake,
             };
             let bytes = List<Byte>.from_slice(wire.as_slice()[pos..end]);
-            let offset = self.stream_for(&space).reserve_outbound(end - pos)?;
+            let offset = self.stream_for(space).reserve_outbound(end - pos)?;
             self.outbound.push((space, QuicFrame.crypto_at(offset, bytes)));
             pos = end;
         }
@@ -292,12 +292,7 @@ implement HandshakeDriver {
     /// them batched so the caller can route to the right packet type
     /// (Initial / Handshake packets for their respective frames).
     public fn take_outbound(&mut self) -> List<(PnSpaceKind, QuicFrame)> {
-        let mut out: List<(PnSpaceKind, QuicFrame)> = [];
-        while self.outbound.len() > 0 {
-            let item = self.outbound.remove(0);
-            out.push(item);
-        }
-        out
+        replace(&mut self.outbound, [])
     }
 
     public fn handshake_complete(&self) -> Bool {
@@ -316,11 +311,11 @@ fn start_client_role(role: Maybe<HandshakeRole>) -> Result<(ClientSm, List<Byte>
     }
 }
 
-fn advance_role(role: Maybe<HandshakeRole>, wire: &[Byte])
+fn advance_role(role: Maybe<HandshakeRole>, wire: List<Byte>)
     -> Result<(HandshakeRole, List<Byte>, Maybe<HandshakeOutput>), TlsError> {
     match role {
         Maybe.Some(HandshakeRole.AsClient(sm)) => {
-            let (sm2, step) = sm.on_handshake(wire)?;
+            let (sm2, step) = sm.on_handshake(wire.as_slice())?;
             let connected: Maybe<HandshakeOutput> = match step.connected {
                 Maybe.Some(c) => Maybe.Some(HandshakeOutput.ClientHandshakeOutput(c)),
                 Maybe.None    => Maybe.None,
@@ -328,7 +323,7 @@ fn advance_role(role: Maybe<HandshakeRole>, wire: &[Byte])
             Result.Ok((HandshakeRole.AsClient(sm2), step.outbound_handshake, connected))
         },
         Maybe.Some(HandshakeRole.AsServer(sm)) => {
-            let (sm2, step) = sm.on_handshake(wire)?;
+            let (sm2, step) = sm.on_handshake(wire.as_slice())?;
             let (outbound, completion) = step.into_output();
             let connected: Maybe<HandshakeOutput> = match completion {
                 Maybe.Some(c) => Maybe.Some(HandshakeOutput.ServerHandshakeOutput(c)),
