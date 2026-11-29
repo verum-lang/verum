@@ -8,6 +8,9 @@ pub(super) struct DeclarationEqualities {
     /// Definitions belonging to the one implementation selected for this body.
     /// A different protocol on the same receiver can own a homonymous member.
     members: List<(TypeRef, TypeRef)>,
+    /// A unique lexical bound can name a projection's protocol before a
+    /// nominal implementation provides a same-named member from another one.
+    qualified_members: List<(TypeRef, TypeRef)>,
     rules: List<(TypeRef, TypeRef)>,
 }
 
@@ -28,7 +31,7 @@ impl DeclarationEqualities {
         for (subject, _) in &members {
             if !seen.insert(subject) { return Err(invalid("duplicate associated member definition")); }
         }
-        let scope = Self { members, rules: List::new() };
+        let scope = Self { members, ..Self::default() };
         for (subject, _) in &scope.members {
             scope.normalize(codegen, subject)?;
         }
@@ -37,7 +40,7 @@ impl DeclarationEqualities {
 
     fn normalize(&self, codegen: &VbcCodegen, ty: &TypeRef) -> CodegenResult<TypeRef> {
         Normalizer {
-            codegen, equalities: self, active: List::new(), remaining: MAX_TYPE_REF_NODES,
+            codegen, equalities: self, active: List::new(), matching: List::new(), remaining: MAX_TYPE_REF_NODES,
         }.resolve(ty, 0, 0)
     }
 
@@ -108,10 +111,11 @@ struct Normalizer<'a> {
     codegen: &'a VbcCodegen,
     equalities: &'a DeclarationEqualities,
     active: List<(TypeRef, u32)>,
+    matching: List<&'a TypeRef>,
     remaining: usize,
 }
 
-impl Normalizer<'_> {
+impl<'a> Normalizer<'a> {
     fn resolve(&mut self, ty: &TypeRef, binders: u32, depth: usize) -> CodegenResult<TypeRef> {
         self.remaining = self.remaining.checked_sub(1).ok_or_else(|| invalid("declared type equality exceeds the component limit"))?;
         if depth >= MAX_TYPE_REF_DEPTH {
@@ -130,6 +134,10 @@ impl Normalizer<'_> {
             return self.resolve(&expanded, binders, depth + 1);
         }
         let equalities = self.equalities;
+        if let TypeRef::AssociatedProjection { qualifier: None, .. } = &ty
+            && let Some(value) = self.rewrite(&ty, binders, depth, &equalities.qualified_members)? {
+            return Ok(value);
+        }
         if let TypeRef::AssociatedProjection { .. } = &ty
             && let Some(value) = self.rewrite(&ty, binders, depth, &equalities.members)? {
             return Ok(value);
@@ -142,19 +150,30 @@ impl Normalizer<'_> {
     }
 
     fn rewrite(
-        &mut self, ty: &TypeRef, binders: u32, depth: usize, rules: &[(TypeRef, TypeRef)],
+        &mut self, ty: &TypeRef, binders: u32, depth: usize, rules: &'a [(TypeRef, TypeRef)],
     ) -> CodegenResult<Maybe<TypeRef>> {
         let mut selected = None;
         for (subject, target) in rules {
-            if !matches!((ty, subject),
-                (TypeRef::Generic(_), TypeRef::Generic(_)) |
-                (TypeRef::AssociatedProjection { .. }, TypeRef::AssociatedProjection { .. })) { continue; }
+            match (ty, subject) {
+                (TypeRef::Generic(_), TypeRef::Generic(_)) => {}
+                (TypeRef::AssociatedProjection { assoc, .. }, TypeRef::AssociatedProjection { assoc: member, .. })
+                    if assoc == member => {}
+                _ => continue,
+            }
+            if self.matching.iter().any(|pending| std::ptr::eq(*pending, subject)) { continue; }
             let lift = |ty| crate::mono::lift_free_parameters(ty, binders)
                 .map_err(|error| invalid(error.to_string()));
-            // Normalize the subject's children without applying its own rule
-            // at the root; a later premise may refine a projection's base.
-            let subject = map_children(&lift(subject)?, binders,
-                &mut |child, scope| self.resolve(child, scope, depth + 1))?;
+            // Other premises can refine the subject's base. Consulting this
+            // same rule while matching its own base would normalize that base
+            // again before establishing a match (for example T.Item.Item).
+            let lifted = lift(subject)?;
+            self.matching.push(subject);
+            let active = std::mem::take(&mut self.active);
+            let subject = map_children(&lifted, binders,
+                &mut |child, scope| self.resolve(child, scope, depth + 1));
+            self.active = active;
+            self.matching.pop();
+            let subject = subject?;
             if &subject != ty { continue; }
             if self.active.iter().any(|(subject, scope)| *scope == binders && subject == ty) {
                 return Err(invalid("cyclic declared type equality"));
@@ -456,6 +475,7 @@ impl VbcCodegen {
         // A bound such as Source: Family<Tag, Item = T> supplies exactly
         // the same body premise as a where equality on that application.
         // The bare projection is licensed only by a unique lexical owner.
+        let mut qualified_members = List::new();
         for (subject, bounds) in &self.current_protocol_bounds {
             for bound in bounds {
                 for (member, target) in &bound.associated {
@@ -464,15 +484,17 @@ impl VbcCodegen {
                     let projection = |qualifier| TypeRef::AssociatedProjection {
                         base: Box::new(subject.clone()), qualifier, assoc: member.clone(), args: Vec::new(),
                     };
+                    let qualified = projection(Some(owner.clone()));
                     if self.projection_owner(subject, member, bounds.clone()).as_ref() == Some(&owner) {
-                        equations.push((projection(None), target.clone()));
+                        qualified_members.push((projection(None), qualified.clone()));
                     }
-                    equations.push((projection(Some(owner)), target.clone()));
+                    equations.push((qualified, target.clone()));
                 }
             }
         }
         if !equations.is_empty() {
             let mut equalities = std::mem::take(&mut self.current_type_equalities);
+            equalities.qualified_members = qualified_members;
             for (subject, target) in equations {
                 equalities.add(self, subject, target)?;
             }

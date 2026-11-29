@@ -33,6 +33,40 @@ fn selected_member_definitions_reject_conflicting_premises_and_cycles() {
 }
 
 #[test]
+fn a_nested_projection_rewrites_only_its_complete_subject() {
+    let cg = VbcCodegen::new();
+    let item = projection(generic(0));
+    let nested = projection(item.clone());
+    let result = TypeRef::Concrete(TypeId::INT);
+    let mut equalities = DeclarationEqualities::default();
+    equalities.add(&cg, nested.clone(), result.clone()).unwrap();
+    assert_eq!(equalities.normalize(&cg, &item).unwrap(), item);
+    assert_eq!(equalities.normalize(&cg, &nested).unwrap(), result);
+    let foreign = projection(projection(generic(1)));
+    assert_eq!(equalities.normalize(&cg, &foreign).unwrap(), foreign);
+
+    // An independent premise can still refine the base of an earlier rule.
+    let refined = TypeRef::Concrete(TypeId::BOOL);
+    equalities.add(&cg, item, refined.clone()).unwrap();
+    assert_eq!(equalities.normalize(&cg, &projection(refined)).unwrap(), result);
+    assert!(equalities.add(&cg, nested, TypeRef::Concrete(TypeId::TEXT)).is_err());
+}
+
+#[test]
+fn matching_another_equation_does_not_make_a_finite_definition_recursive() {
+    let cg = VbcCodegen::new();
+    let from = projection(generic(0));
+    let to = projection(generic(1));
+    let result = TypeRef::Concrete(TypeId::INT);
+    let scope = DeclarationEqualities::with_members(&cg, List::from_iter([
+        (from.clone(), to.clone()),
+        (projection(from.clone()), result.clone()),
+    ])).unwrap();
+    assert_eq!(scope.normalize(&cg, &from).unwrap(), to);
+    assert_eq!(scope.normalize(&cg, &projection(to)).unwrap(), result);
+}
+
+#[test]
 fn equality_substitution_lifts_outer_parameters_under_nested_binders() {
     let codegen = VbcCodegen::new();
     let mut equalities = DeclarationEqualities::default();

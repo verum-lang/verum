@@ -108,6 +108,42 @@ fn projected_and_transitive_equalities_keep_the_exact_subject() {
 }
 
 #[test]
+fn a_default_method_bound_owns_the_output_of_a_nested_receiver() {
+    let module = compile(r#"
+        type Lookup is protocol { type Output; };
+        type Project is protocol { type Output; fn project(self) -> Self.Output; };
+        type Source is protocol {
+            type Item;
+            fn read(self) -> Self.Item;
+            fn projected(self) -> Self.Item where Self.Item: Project<Output = Self.Item> {
+                self.read().project()
+            }
+        };
+        type Wrapper<F: Family> is { value: Shell<F.Item> };
+        type Number is ();
+        implement Family for Number { type Item = Int; }
+        implement<T> Lookup for Shell<T> { type Output = T; }
+        implement Project for Shell<Int> {
+            type Output = Shell<Int>;
+            fn project(self) -> Shell<Int> { Shell { item: self.item + 1 } }
+        }
+        implement<F: Family> Source for Wrapper<F> {
+            type Item = Shell<F.Item>;
+            fn read(self) -> Shell<F.Item> { self.value }
+        }
+        fn run() -> Int {
+            let source: Wrapper<Number> = Wrapper { value: Shell { item: 72 } };
+            source.projected().item
+        }
+    "#).unwrap();
+    for module in source_and_wire(module) {
+        let entry = module.find_function_by_name("consumer.run").unwrap();
+        let value = Interpreter::new(module.into()).execute_function(entry).unwrap();
+        assert_eq!(value.try_as_i64(), Some(73));
+    }
+}
+
+#[test]
 fn missing_or_unrelated_equalities_cannot_supply_a_pattern_payload() {
     for header in [
         "fn rejected<T>(item: T) -> Int",
