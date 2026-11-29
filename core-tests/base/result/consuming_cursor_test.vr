@@ -1,0 +1,127 @@
+module core.base.tests.consuming_cursor;
+
+mount core.base.iterator.{ConsumingIterator, DoubleEndedIterator, IntoIterator, Iterator};
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Drop;
+mount core.base.result.{Result, collect_results, partition_results};
+mount core.collections.list.List;
+
+static mut ADVANCES: Int = 0;
+static mut DROPS: Int = 0;
+
+type Counting is { position: Int };
+
+implement ConsumingIterator for Counting {
+    type Item = Result<Int, Int>;
+
+    fn into_next(mut self) -> Maybe<(Result<Int, Int>, Counting)> {
+        self.position += 1;
+        unsafe { ADVANCES += 1; }
+        if self.position == 2 { return Maybe.Some((Result.Err(7), self)); }
+        if self.position > 3 { return Maybe.None; }
+        let value = self.position;
+        Maybe.Some((Result.Ok(value), self))
+    }
+}
+
+type affine Ticket is { value: Int };
+
+implement Drop for Ticket {
+    fn drop(&mut self) { unsafe { DROPS += 1; } }
+}
+
+fn collect_loan(input: &Int) -> Result<List<&Int>, Int> {
+    let items: List<Result<&Int, Int>> = [Result.Ok(input)];
+    collect_results(items.into_iter())
+}
+
+@test
+fn collection_stops_at_the_first_error() {
+    unsafe { ADVANCES = 0; }
+    let result: Result<List<Int>, Int> = collect_results(Counting { position: 0 });
+    match result {
+        Result.Err(error) => assert(error == 7 && unsafe { ADVANCES == 2 }),
+        Result.Ok(_) => panic("expected the first error"),
+    }
+}
+
+@test
+fn partition_preserves_nested_results_and_each_output_order() {
+    let items: List<Result<Result<Int, Text>, Int>> = [
+        Result.Ok(Result.Err("inner")), Result.Err(8),
+        Result.Ok(Result.Ok(3)), Result.Err(9),
+    ];
+    let (mut values, errors) = partition_results(items.into_iter());
+    assert(values.len() == 2 && errors.len() == 2 && errors[0] == 8 && errors[1] == 9);
+    match values.pop().expect("second success") {
+        Result.Ok(n) => assert(n == 3),
+        _ => panic("expected inner success"),
+    }
+    match values.pop().expect("first success") {
+        Result.Err(message) => assert(message == "inner"),
+        _ => panic("expected inner error"),
+    }
+}
+
+@test
+fn collection_transfers_external_references() {
+    let source = 41;
+    match collect_loan(&source) {
+        Result.Ok(mut values) => {
+            match values.pop() {
+                Maybe.Some(retained) => assert(*retained == 41),
+                Maybe.None => panic("expected an external value"),
+            }
+        },
+        _ => panic("expected a reference"),
+    };
+}
+
+@test
+fn early_exit_releases_the_remaining_affine_elements() {
+    unsafe { DROPS = 0; }
+    let items: List<Result<Ticket, Int>> = [
+        Result.Ok(Ticket { value: 1 }), Result.Err(7),
+        Result.Ok(Ticket { value: 3 }), Result.Ok(Ticket { value: 4 }),
+    ];
+    let mut cursor = items.into_iter();
+    {
+        let end = cursor.next_back().expect("last result");
+        match end {
+            Result.Ok(ticket) => assert(ticket.value == 4),
+            _ => panic("expected the last ticket"),
+        }
+    }
+    assert(unsafe { DROPS == 1 });
+    match collect_results(cursor) {
+        Result.Err(error) => assert(error == 7),
+        _ => panic("expected the first error"),
+    }
+    assert(unsafe { DROPS == 3 });
+}
+
+@test
+fn partition_transfers_affine_values_and_errors_to_the_outputs() {
+    unsafe { DROPS = 0; }
+    {
+        let items: List<Result<Ticket, Ticket>> = [
+            Result.Err(Ticket { value: 1 }), Result.Ok(Ticket { value: 2 }),
+            Result.Err(Ticket { value: 3 }),
+        ];
+        let (mut values, mut errors) = partition_results(items.into_iter());
+        assert(unsafe { DROPS == 0 });
+        let success = values.pop().expect("success");
+        let last_error = errors.pop().expect("last error");
+        let first_error = errors.pop().expect("first error");
+        assert(success.value == 2 && last_error.value == 3 && first_error.value == 1);
+    }
+    assert(unsafe { DROPS == 3 });
+}
+
+fn main() {
+    collection_stops_at_the_first_error();
+    partition_preserves_nested_results_and_each_output_order();
+    collection_transfers_external_references();
+    early_exit_releases_the_remaining_affine_elements();
+    partition_transfers_affine_values_and_errors_to_the_outputs();
+}

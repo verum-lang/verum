@@ -1,0 +1,24 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E405
+// @tags: core, result, iterator, ownership
+
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.result.{Result, collect_results};
+mount core.collections.list.List;
+
+type Cursor is { cell: Int };
+
+implement Iterator for Cursor {
+    type Item = Result<&Int, Int>;
+
+    fn next(&mut self) -> Maybe<Result<&Int, Int>> {
+        Maybe.Some(Result.Ok(&self.cell))
+    }
+}
+
+fn escape() -> Result<List<&Int>, Int> {
+    collect_results(Cursor { cell: 7 })
+}

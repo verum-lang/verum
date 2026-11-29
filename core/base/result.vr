@@ -13,7 +13,7 @@
     lifecycle: Lifecycle.Definition
 )
 module core.base.result;
-mount core.base.memory.{Heap, replace};
+mount core.base.memory.{Heap, drop, replace};
 
 // Import types from other core modules
 mount core.base.maybe.{Maybe, Some, None};
@@ -23,7 +23,7 @@ mount core.base.protocols.{
     Eq, Ord, PartialEq, Clone, Copy, Default, Debug, Display, Hash, Hasher, From, Into,
     Formatter, FormatError, Describable, ErrorSource,
 };
-mount core.base.iterator.{IntoIterator, Iterator};
+mount core.base.iterator.{ConsumingIterator, IntoIterator, Iterator};
 
 /// Result of an operation: either Ok(value) or Err(error).
 /// The fundamental way to handle recoverable errors in Verum.
@@ -1465,80 +1465,57 @@ public fn transpose_maybe<T, E>(maybe: Maybe<Result<T, E>>) -> Result<Maybe<T>, 
 // Collection Utilities for Result
 // =============================================================================
 
-/// Collects an iterator of Results into a Result of a List.
-/// Returns the first Err encountered, or Ok(List) if all are Ok.
+/// Collects the successful values in source order. Stops on the first error.
+/// The cursor transfers each result and the remaining cursor together.
 ///
-
-/// # Example
-///
-
 /// ```verum
-/// let results = [Ok(1), Ok(2), Ok(3)];
-/// assert_eq(collect_results(results.iter()), Ok([1, 2, 3]));
+/// let results: List<Result<Int, Text>> = [Ok(1), Ok(2), Ok(3)];
+/// assert_eq(collect_results(results.into_iter()), Ok([1, 2, 3]));
 ///
-
-/// let results = [Ok(1), Err("bad"), Ok(3)];
-/// assert_eq(collect_results(results.iter()), Err("bad"));
+/// let mixed: List<Result<Int, Text>> = [Ok(1), Err("bad"), Ok(3)];
+/// assert_eq(collect_results(mixed.into_iter()), Err("bad"));
 /// ```
-public fn collect_results<T, E, I: Iterator<Item = Result<T, E>>>(mut iter: I) -> Result<List<T>, E> {
-    // Pre-allocate using the iterator's size hint when available.
-    // For exact-size iterators (`(n, Some(n))`), this avoids the
-    // entire reallocation chain on the happy path. For loose
-    // hints, the lower bound is still a useful starting capacity.
-    let (lo, _hi) = iter.size_hint();
-    let mut collected: List<T> = List.with_capacity(lo);
+public fn collect_results<T, E, I: ConsumingIterator<Item = Result<T, E>>>(mut iter: I) -> Result<List<T>, E> {
+    let mut collected: List<T> = List.with_capacity(iter.remaining_lower_bound());
     loop {
-        match iter.next() {
-            None => break,
-            Some(item) => {
-                match item {
-                    Ok(v) => {
-                        collected.push(v);
-                    }
-                    Err(e) => {
-                        return Err(e);
-                    }
-                }
+        match iter.into_next() {
+            Some((Ok(value), next)) => {
+                collected.push(value);
+                iter = next;
             }
+            Some((Err(error), remaining)) => {
+                drop(remaining);
+                return Err(error);
+            }
+            None => break,
         }
     }
     Ok(collected)
 }
 
-/// Partitions an iterator of Results into two lists:
-/// a list of Ok values and a list of Err values.
+/// Consumes the cursor and partitions its results in source order.
 ///
-
-/// # Example
-///
-
 /// ```verum
-/// let results = [Ok(1), Err("a"), Ok(2), Err("b")];
-/// let (oks, errs) = partition_results(results.iter());
+/// let results: List<Result<Int, Text>> = [Ok(1), Err("a"), Ok(2), Err("b")];
+/// let (oks, errs) = partition_results(results.into_iter());
 /// assert_eq(oks, [1, 2]);
 /// assert_eq(errs, ["a", "b"]);
 /// ```
-public fn partition_results<T, E, I: Iterator<Item = Result<T, E>>>(mut iter: I) -> (List<T>, List<E>) {
-    // Pre-allocate by the iterator's lower-bound size hint. We
-    // can't predict the Ok/Err split, so we hint each list at
-    // the same conservative cap; even if the actual split is
-    // skewed, this still beats starting at zero capacity.
-    let (lo, _hi) = iter.size_hint();
+public fn partition_results<T, E, I: ConsumingIterator<Item = Result<T, E>>>(mut iter: I) -> (List<T>, List<E>) {
+    let lo = iter.remaining_lower_bound();
     let mut oks: List<T> = List.with_capacity(lo);
     let mut errs: List<E> = List.with_capacity(lo);
     loop {
-        match iter.next() {
-            None => break,
-            Some(item) => {
-                match item {
-                    Ok(v) => {
-                        oks.push(v);
-                    }
-                    Err(e) => {
-                        errs.push(e);
-                    }
-                }
+        match iter.into_next() {
+            Some((Ok(value), next)) => {
+                oks.push(value);
+                iter = next;
             }
+            Some((Err(error), next)) => {
+                errs.push(error);
+                iter = next;
+            }
+            None => break,
         }
     }
     (oks, errs)

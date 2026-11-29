@@ -1202,6 +1202,17 @@ public type ExactSizeIterator is protocol extends Iterator {
 /// subsequent calls will also return `Maybe.None`.
 public type FusedIterator is protocol extends Iterator {};
 
+/// A cursor that transfers one item and the remaining cursor to its caller.
+/// Each item can be kept while the caller advances or drops the remaining cursor.
+public type ConsumingIterator is protocol {
+    type Item;
+
+    /// Lower bound on the number of remaining items.
+    fn remaining_lower_bound(&self) -> Int { 0 }
+
+    fn into_next(self) -> Maybe<(Self.Item, Self)>;
+};
+
 // =============================================================================
 // FusedIterator Implementations
 // =============================================================================

@@ -269,6 +269,7 @@ public mount .cell.{
 // From iterator
 public mount .iterator.{
     Iterator,
+    ConsumingIterator,
     DoubleEndedIterator,
     Rev,
     IntoIterator,

@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E302
+// @tags: core, iterator, ownership
+
+mount core.base.iterator.ConsumingIterator;
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+
+type Cursor is { cell: &mut Int };
+
+implement ConsumingIterator for Cursor {
+    type Item = Result<&mut Int, Int>;
+
+    fn into_next(self) -> Maybe<(Result<&mut Int, Int>, Cursor)> {
+        Maybe.Some((Result.Ok(self.cell), self))
+    }
+}

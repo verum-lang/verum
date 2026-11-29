@@ -31,7 +31,7 @@
 module core.collections.list;
 mount core.collections.slice.*;
 
-mount core.base.iterator.{FromIterator, Extend};
+mount core.base.iterator.{ConsumingIterator, FromIterator, Extend};
 mount core.mem.allocator.AllocError;
 mount core.base.coercion.{IntCoercible, Indexable, ArrayCoercible};
 // Allocator primitives for typed-OOM (#65, #68). `mount core.*`
@@ -3300,6 +3300,22 @@ implement<T> Iterator for IntoList<T> {
     fn size_hint(&self) -> (Int, Maybe<Int>) {
         let remaining = self.back - self.idx;
         (remaining, Maybe.Some(remaining))
+    }
+}
+
+implement<T> ConsumingIterator for IntoList<T> {
+    type Item = T;
+
+    fn remaining_lower_bound(&self) -> Int {
+        self.back - self.idx
+    }
+
+    fn into_next(mut self) -> Maybe<(T, IntoList<T>)> {
+        if self.idx >= self.back { return Maybe.None; }
+        let front = self.idx;
+        self.idx += 1;
+        let item: T = unsafe { list_storage_read(&self.list, front) };
+        Maybe.Some((item, self))
     }
 }
 

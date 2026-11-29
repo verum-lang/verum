@@ -577,7 +577,7 @@ public module prelude {
     // iteration.
     public mount super.base.iterator.{
         Iterator, DoubleEndedIterator, ExactSizeIterator,
-        FusedIterator, IntoIterator,
+        ConsumingIterator, FusedIterator, IntoIterator,
         Range, RangeInclusive,
         range, range_inclusive, count_from, repeat, repeat_n, once,
         empty, repeat_with, once_with, from_fn, unfold, successors,
