@@ -8095,7 +8095,7 @@ impl VbcCodegen {
                     let argument_start = self.ctx.instructions.len();
                     let parameter = contexts.as_ref().and_then(|types| types.get(i)?.as_ref());
                     let arg_val = self
-                        .compile_call_operand(arg, parameter)?
+                        .compile_invocation_operand(arg, parameter)?
                         .or_internal("call arg has no value")?;
                     self.ctx.expected_fn_value_arity = saved_arity;
                     if let Some(saved) = saved {
@@ -8148,7 +8148,7 @@ impl VbcCodegen {
                     .and_then(|defaults| defaults.get(slot)).and_then(Option::as_ref)
                 {
                     let default_start = self.ctx.instructions.len();
-                    let r = self.compile_call_operand(dexpr,
+                    let r = self.compile_invocation_operand(dexpr,
                         contexts.as_ref().and_then(|types| types.get(slot)?.as_ref()))?
                         .or_internal("default argument has no value")?;
                     if let Some(declarations) = generic_operand_declarations.as_mut() {
@@ -8536,7 +8536,23 @@ impl VbcCodegen {
             .then(|| self.method_expression_types(expr).callable).flatten()
     }
 
-    /// Scope a nested call's expected result to this particular expression.
+    /// Lower an implicit borrow through the same place projection as an explicit one.
+    fn compile_invocation_operand(
+        &mut self, argument: &Expr, parameter: Option<&crate::types::TypeRef>,
+    ) -> CodegenResult<Option<Reg>> {
+        if let Some(parameter) = parameter
+            && Self::implicit_borrow_target(parameter).is_some()
+            && let Some(source) = self.source_expression_declaration(argument, None, 0)
+            && let Some((_, operator)) = self.bind_implicit_call_borrow(
+                parameter, &source, &mut crate::mono::TypeSubstitution::empty(),
+            )
+        {
+            return self.compile_unary(operator, Self::normalized_place(argument));
+        }
+        self.compile_call_operand(argument, parameter)
+    }
+
+    /// Scope a nested operand's expected result to this particular expression.
     pub(super) fn compile_call_operand(
         &mut self, argument: &Expr, expected: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
@@ -11000,7 +11016,7 @@ impl VbcCodegen {
             for (index, arg) in args.iter().enumerate() {
                 let parameter = parameters.as_ref().and_then(|params| params.get(index));
                 let start = self.ctx.instructions.len();
-                let arg_val = self.compile_call_operand(arg, parameter)?
+                let arg_val = self.compile_invocation_operand(arg, parameter)?
                     .or_internal("indirect call arg has no value")?;
                 let actual = self.copy_source_type(arg, arg_val, start, self.ctx.instructions.len());
                 let arg_val = self.emit_declared_call_argument(parameter, arg, arg_val, actual.as_ref())?;
@@ -13786,7 +13802,7 @@ impl VbcCodegen {
                 let parameter = member.as_ref().and_then(|m| m.inputs.get(index));
                 let start = self.ctx.instructions.len();
                 let source = self
-                    .compile_call_operand(arg, parameter)?
+                    .compile_invocation_operand(arg, parameter)?
                     .or_internal("type-param method call: arg has no value")?;
                 let actual = self.copy_source_type(arg, source, start, self.ctx.instructions.len());
                 arg_regs.push(self.emit_declared_call_argument(parameter, arg, source, actual.as_ref())?);
@@ -14013,7 +14029,7 @@ impl VbcCodegen {
             let inferred = selected.as_ref()
                 .and_then(|info| self.infer_call_instantiation(info.id.0, None, args, type_args));
             let argument_start = self.ctx.instructions.len();
-            let inner = self.compile_call_operand(&args[0], expected)?
+            let inner = self.compile_invocation_operand(&args[0], expected)?
                 .or_internal("allocation argument has no value")?;
             let declared = self.copy_source_type(&args[0], inner, argument_start, self.ctx.instructions.len());
             let inferred = inferred.or_else(|| {
@@ -16433,7 +16449,7 @@ impl VbcCodegen {
                 let expected = dynamic.as_ref().and_then(|member| member.inputs.get(i))
                     .or_else(|| contexts.as_ref().and_then(|types| types.get(i + receiver_slots)?.as_ref()));
                 let arg_val = self
-                    .compile_call_operand(arg, expected)?
+                    .compile_invocation_operand(arg, expected)?
                     .or_internal("method arg has no value")?;
                 let copy_type = self.copy_source_type(arg, arg_val, copy_start, self.ctx.instructions.len());
                 // CallM can enter the selected source body, including a helper
@@ -18123,7 +18139,7 @@ impl VbcCodegen {
                 let argument_start = self.ctx.instructions.len();
                 let parameter = contexts.as_ref().and_then(|types| types.get(i)?.as_ref());
                 let arg_val = self
-                    .compile_call_operand(arg, parameter)?
+                    .compile_invocation_operand(arg, parameter)?
                     .or_internal("static method arg has no value")?;
                 let actual = self.copy_source_type(arg, arg_val, argument_start, self.ctx.instructions.len());
                 let arg_val = self.emit_owned_call_argument(func_info, i, arg, arg_val, actual.as_ref(), parameter)?;
@@ -33577,7 +33593,7 @@ impl VbcCodegen {
                 for (index, argument) in args.iter().enumerate() {
                     let start = self.ctx.instructions.len();
                     let parameter = contexts.as_ref().and_then(|types| types.get(index)?.as_ref());
-                    let value = self.compile_call_operand(argument, parameter)?
+                    let value = self.compile_invocation_operand(argument, parameter)?
                         .or_internal("spawn argument has no value")?;
                     let actual = self.copy_source_type(argument, value, start, self.ctx.instructions.len());
                     arg_results.push(self.emit_owned_call_argument(&func, index, argument, value, actual.as_ref(), parameter)?);

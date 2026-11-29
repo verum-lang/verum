@@ -619,7 +619,17 @@ impl VbcCodegen {
             && count == operands.len() + 1);
         for (index, argument) in operands.iter().enumerate() {
             let Some(formal) = parameter(index + offset) else { continue; };
-            if !formal.is_generic() || self.slice_parameter_element(formal).is_none() { continue; }
+            if !formal.is_generic() { continue; }
+            if self.slice_parameter_element(formal).is_none() {
+                // A shared parameter can borrow an owned operand even before
+                // the call's generic arguments have all been determined.
+                if Self::implicit_borrow_target(formal).is_some()
+                    && let Some(source) = self.source_expression_declaration(argument, None, 0)
+                {
+                    self.bind_implicit_call_borrow(formal, &source, &mut bindings);
+                }
+                continue;
+            }
             let invalid = |message: &str| CodegenError::with_span(
                 CodegenErrorKind::InvalidSourceSignature(message.into()), argument.span);
             let actual = self.source_expression_declaration(argument, None, 0)
@@ -787,9 +797,8 @@ impl VbcCodegen {
                 invalid(message).at_source(arg.span)
             };
             let actual = actual.ok_or_else(|| diagnosis("missing", None))?;
-            // Only an owned receiver needs an implicit borrow. An existing
-            // reference goes through the ordinary argument adaptation, which
-            // preserves permission and can borrow a fixed array as a slice.
+            // Method receiver syntax also permits an exclusive borrow. All
+            // regular operands use the selected call's shared-borrow rule.
             let formal = match formal {
                 TypeRef::Reference { inner, .. } if index == 0
                     && !matches!(actual, TypeRef::Reference { .. })
@@ -917,15 +926,17 @@ impl VbcCodegen {
         // A checked call can adapt the outer reference carrier. Its witness
         // still describes the same pointee. Keep nested qualifiers exact and
         // never infer write capability from an immutable argument.
-        let (formal, actual) = match (formal, actual) {
-            (TypeRef::Reference { inner: expected, mutability: expected_access, .. },
-             TypeRef::Reference { inner: supplied, mutability: supplied_access, .. }) => {
-                if *expected_access == Mutability::Mutable && *supplied_access != Mutability::Mutable {
-                    return None;
-                }
-                (expected.as_ref(), supplied.as_ref())
+        let (formal, actual) = if let Some((pointee, _)) = self.bind_implicit_call_borrow(formal, actual, bindings) {
+            (pointee, actual)
+        } else if let (TypeRef::Reference { inner: expected, mutability: expected_access, .. },
+            TypeRef::Reference { inner: supplied, mutability: supplied_access, .. }) = (formal, actual)
+        {
+            if *expected_access == Mutability::Mutable && *supplied_access != Mutability::Mutable {
+                return None;
             }
-            _ => (formal, actual),
+            (expected.as_ref(), supplied.as_ref())
+        } else {
+            (formal, actual)
         };
         self.bind_callable_operand(formal, actual, bindings).then_some(())?;
         if matches!(formal, TypeRef::Generic(_)) && matches!(actual, TypeRef::Function { .. })
@@ -935,6 +946,35 @@ impl VbcCodegen {
             self.bind_callable_operand(&bound, actual, bindings).then_some(())?;
         }
         Some(())
+    }
+
+    pub(super) fn implicit_borrow_target(formal: &TypeRef) -> Option<(&TypeRef, verum_ast::UnOp)> {
+        use crate::types::CbgrTier;
+        let TypeRef::Reference { inner, mutability: Mutability::Immutable, tier } = formal else { return None };
+        if matches!(inner.as_ref(), TypeRef::Slice(_) | TypeRef::Dynamic(_)) { return None; }
+        let op = match tier {
+            CbgrTier::Tier0 => verum_ast::UnOp::Ref,
+            CbgrTier::Tier1 => verum_ast::UnOp::RefChecked,
+            CbgrTier::Tier2 => return None,
+        };
+        Some((inner, op))
+    }
+
+    /// Prefer a borrow already supplied by the caller. Only an exact match
+    /// for the pointee can introduce another reference at the call boundary.
+    pub(super) fn bind_implicit_call_borrow<'a>(&self, formal: &'a TypeRef, source: &TypeRef,
+        bindings: &mut TypeSubstitution) -> Option<(&'a TypeRef, verum_ast::UnOp)> {
+        let (inner, op) = Self::implicit_borrow_target(formal)?;
+        if *source == TypeRef::Concrete(crate::types::TypeId::NEVER)
+            || matches!(source, TypeRef::Reference { inner: supplied, .. }
+                if self.bind_source_declaration(inner, supplied, &mut bindings.clone()))
+        {
+            return None;
+        }
+        let mut inferred = bindings.clone();
+        if !self.bind_source_declaration(inner, source, &mut inferred) { return None; }
+        *bindings = inferred;
+        Some((inner, op))
     }
 
     /// A diverging callback supplies no result, so it satisfies a selected
