@@ -1,0 +1,34 @@
+module core.database.mysql.auth.caching_sha2;
+
+fn probe_server_key() -> Int {
+    let rsa = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAz+rtOP52qUebUBA/DwHc\nc4AhGRk6NuHbiATKGqPK/GdFXn+W892h24C+2VFYlHt2kpvsSNkHBEbu8qTf92iO\nS8zM8z8EIFk5Yar4FecmAcP5tytoQxZV6NvKGhCNpLYF7ocrKVl1seGBLDdWespE\nUuhZTf9db2Qd+YzK5zN9tKM6dkAMPNB54dVr/0MnIVcXbespzj1ng2wcFOx1q8j5\nlLoKFvmt6paJejCff/dT/oKhPqkFJNfcHlg/KZ/Hnd2d+TqWx9zlnJd0uXdVTpY4\nEZt3HxQ4nI3HQK0Bniyg6rDOrccUxLk4BfRcrfYqoHBrNxAuXpw9QUgoTR1ud8R9\n4QIDAQAB\n-----END PUBLIC KEY-----\n";
+    let key = match parse_server_pubkey(&rsa) {
+        Result.Ok(key) => key,
+        Result.Err(_) => return 2,
+    };
+    if key.modulus_bytes() != 256 { return 3; }
+    let ed = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAmWAfVt0ApmXxrh0HAUXQkfKwduLwKJ45M3zVxLRrAs0=\n-----END PUBLIC KEY-----\n";
+    match parse_server_pubkey(&ed) {
+        Result.Err(FaeNotRsaKey) => {},
+        _ => return 4,
+    }
+    let trailing = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAmWAfVt0ApmXxrh0HAUXQkfKwduLwKJ45M3zVxLRrAs0A\n-----END PUBLIC KEY-----\n";
+    match parse_server_pubkey(&trailing) {
+        Result.Err(FaeDerDecode) => {},
+        _ => return 5,
+    }
+    let short_der = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAmWAfVt0ApmXxrh0HAUXQkfKwduLwKJ45M3zVxLRrAg==\n-----END PUBLIC KEY-----\n";
+    match parse_server_pubkey(&short_der) {
+        Result.Err(FaeDerDecode) => {},
+        _ => return 6,
+    }
+    let wrong_label = "-----BEGIN CERTIFICATE-----\nMCowBQYDK2VwAyEAmWAfVt0ApmXxrh0HAUXQkfKwduLwKJ45M3zVxLRrAs0=\n-----END CERTIFICATE-----\n";
+    match parse_server_pubkey(&wrong_label) {
+        Result.Err(FaePemDecode(PemError.Malformed(_))) => {},
+        _ => return 7,
+    }
+    match parse_server_pubkey(&"this is not PEM") {
+        Result.Err(FaePemDecode(PemError.NoBlockFound)) => 73,
+        _ => 8,
+    }
+}

@@ -39,9 +39,7 @@ mount core.encoding.pem.{PemBlock, PemError};
 // Use fully-qualified path `core.encoding.pem.decode_one` at the
 // call site below instead.
 mount core.encoding.der.{DerReader};
-mount core.security.x509.spki.{
-    parse_spki, Spki, SubjectPublicKey, SpkiRsaPublicKey, Rsa,
-};
+mount core.security.x509.spki.{parse_spki, Spki};
 mount core.security.sig.rsa.RsaPublicKey;
 mount core.security.encrypt.rsa_oaep.{
     encrypt_oaep_sha1, OaepError,
@@ -231,17 +229,20 @@ public fn parse_server_pubkey(pem_text: &Text) -> Result<RsaPublicKey, FullAuthE
         Result.Ok(b)  => b,
         Result.Err(e) => return Result.Err(FaePemDecode(e)),
     };
-    let mut reader = DerReader.from_bytes(block.contents);
+    if block.label != "PUBLIC KEY" {
+        return Result.Err(FaePemDecode(PemError.Malformed("expected PUBLIC KEY")));
+    }
+    let mut reader = DerReader.new(block.contents.as_slice());
     let spki: Spki = match parse_spki(&mut reader) {
         Result.Ok(s)  => s,
         Result.Err(_) => return Result.Err(FaeDerDecode),
     };
-    match spki.public_key {
-        Rsa(rsa_spki) => Result.Ok(RsaPublicKey {
-            n: rsa_spki.modulus.clone(),
-            e: rsa_spki.exponent.clone(),
-        }),
-        _ => Result.Err(FaeNotRsaKey),
+    if let Result.Err(_) = reader.expect_end() {
+        return Result.Err(FaeDerDecode);
+    }
+    match spki.into_rsa_components() {
+        Maybe.Some((n, e)) => Result.Ok(RsaPublicKey.new(n, e)),
+        Maybe.None => Result.Err(FaeNotRsaKey),
     }
 }
 

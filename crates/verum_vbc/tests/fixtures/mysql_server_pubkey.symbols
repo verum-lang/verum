@@ -1,0 +1,3 @@
+database/mysql/auth/caching_sha2.vr FullAuthError parse_server_pubkey
+security/sig/rsa.vr RsaPublicKey RsaPublicKey.new RsaPublicKey.modulus_bytes
+security/encrypt/rsa_oaep.vr OaepError
