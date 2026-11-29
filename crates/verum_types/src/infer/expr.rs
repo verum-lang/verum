@@ -7002,6 +7002,12 @@ impl TypeChecker {
             ExprKind::Path(path) => Some(self.path_to_string(path)),
             _ => None,
         };
+        let static_method = if let ExprKind::Path(path) = &func.kind {
+            self.qualified_static_method(path, expr.span)?
+        } else { None };
+        if let Some((target, scheme)) = &static_method {
+            self.record_resolved_static_call(expr.span, target.clone(), scheme);
+        }
 
         // Record call site for call graph building
         if let Some(ref name) = callee_name {
@@ -7280,7 +7286,8 @@ impl TypeChecker {
             // IMPORTANT: Explicit type args should only bind to EXPLICIT params.
             // Implicit parameters (marked with {T}) are inferred from context.
             if let Some(ref name) = callee_name {
-                if let Some(scheme) = self.callee_scheme_with_mount_authority(name.as_str()) {
+                if let Some(scheme) = static_method.as_ref().map(|(_, scheme)| scheme.clone())
+                    .or_else(|| self.callee_scheme_with_mount_authority(name.as_str())) {
                     let instance = self.instantiate_call_scheme(&scheme, expr.span)?;
                     let ty = instance.ty;
                     let fresh_vars = instance.fresh_vars;
@@ -7383,10 +7390,11 @@ impl TypeChecker {
             // unrelated variant (canonically `Backend.None` over
             // `Maybe.None`).
             if let Some(ref name) = callee_name {
-                if let Some(scheme) = self.callee_scheme_with_mount_authority(name.as_str()) {
+                if let Some(scheme) = static_method.as_ref().map(|(_, scheme)| scheme.clone())
+                    .or_else(|| self.callee_scheme_with_mount_authority(name.as_str())) {
                     let has_proto_bounds = !scheme.var_protocol_bounds.is_empty();
                     let has_type_bounds = !scheme.var_type_bounds.is_empty();
-                    if has_proto_bounds || has_type_bounds {
+                    if static_method.is_some() || has_proto_bounds || has_type_bounds {
                         let instance = self.instantiate_call_scheme(&scheme, expr.span)?;
                         pending_protocol_bounds = instance.protocol_bounds;
                         pending_type_bounds = instance.type_bounds;
@@ -8193,6 +8201,9 @@ impl TypeChecker {
             verum_ast::PathSegment::Name(verum_ast::Ident::new(*part, span))).collect(), span);
         if let Some(constructor) = self.declared_constructor_path(&path, span)? {
             return Ok(Some(constructor.ty));
+        }
+        if let Some((_, scheme)) = self.qualified_static_method(&path, span)? {
+            return self.instantiate_value_scheme(&scheme, span).map(Some);
         }
         let item_name = verum_common::Text::from(*segments.last().expect("nonempty qualified path"));
         // Value access and calls use the same declaration-owned metadata. An

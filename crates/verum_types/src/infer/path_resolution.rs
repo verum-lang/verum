@@ -1272,6 +1272,9 @@ impl TypeChecker {
         {
             return Ok(value);
         }
+        if let Some((_, scheme)) = self.qualified_static_method(path, span)? {
+            return self.instantiate_value_scheme(&scheme, span).map(InferResult::new);
+        }
 
         // Extract path segments as strings
         let temp_segments: Vec<Text> = path
@@ -1549,12 +1552,42 @@ impl TypeChecker {
     }
 
     pub(super) fn declared_constructor_owner(&mut self, path: &Path, span: Span) -> Result<Option<Text>> {
+        let Some(verum_ast::PathSegment::Name(case)) = path.segments.last() else { return Ok(None); };
+        let Some(owner) = self.qualified_member_type(path, span)? else { return Ok(None); };
+        let declared_case = self.unifier.declared_variant_template(&owner)
+            .is_some_and(|(_, body)| matches!(body, Type::Variant(cases) if cases.contains_key(&case.name)));
+        Ok(declared_case.then_some(owner))
+    }
+
+    pub(super) fn qualified_static_method(
+        &mut self, path: &Path, span: Span,
+    ) -> Result<Option<(Text, TypeScheme)>> {
+        let Some(verum_ast::PathSegment::Name(member)) = path.segments.last() else { return Ok(None); };
+        let Some(owner) = self.qualified_member_type(path, span)? else { return Ok(None); };
+        let receiver = Type::Named { path: Self::text_to_path(&owner), args: List::new() };
+        self.load_source_receiver_methods(&receiver)?;
+        self.check_source_method_visibility(&receiver, member.name.as_str(), span)?;
+        let qualified: Text = format!("{owner}.{}", member.name).into();
+        let slot: Text = format!("$static${}", member.name).into();
+        let source_scheme = self.inherent_methods.read().get(&owner)
+            .and_then(|methods| methods.get(&slot)).cloned();
+        let scheme = source_scheme.or_else(|| self.lookup_static_or_load_from_metadata(&qualified))
+            .filter(|scheme| scheme.receiver_kind.is_none_or(|kind| kind == crate::core_metadata::ReceiverKind::None));
+        Ok(scheme.map(|scheme| (qualified, scheme)))
+    }
+
+    fn qualified_member_type(&mut self, path: &Path, span: Span) -> Result<Option<Text>> {
         use verum_ast::ty::PathSegment;
         use verum_modules::{ModulePath, visibility::VisibilityChecker};
-        let Some((PathSegment::Name(case), prefix)) = path.segments.split_last() else {
+        let Some((PathSegment::Name(_), prefix)) = path.segments.split_last() else {
             return Ok(None);
         };
         if prefix.len() < 2 { return Ok(None); }
+        if let Some(PathSegment::Name(first)) = prefix.first()
+            && self.ctx.env.is_locally_bound_value(first.name.as_str())
+        {
+            return Ok(None);
+        }
         let prefix = Path::new(prefix.iter().cloned().collect(), span);
         let owner_scope = ModulePath::from_str(self.current_module_path.as_str());
         let qualified = verum_modules::imports::path_to_module_path_resolved(&prefix, &owner_scope).to_string();
@@ -1563,7 +1596,11 @@ impl TypeChecker {
         // in other lookup paths cannot authorize this qualified request.
         let source_exists = self.module_registry.read().get_by_path_aliased(module_name).is_some();
         let inline = self.inline_modules.get(&Text::from(module_name));
-        if !source_exists && inline.is_none() { return Ok(None); }
+        if !source_exists && inline.is_none() && !self.core_metadata.as_ref()
+            .is_some_and(|metadata| Self::metadata_type_with_declaring_key(metadata, &qualified.as_str().into()).is_some())
+        {
+            return Ok(None);
+        }
         if let Some(declaration) = inline.and_then(|module| module.items.as_ref())
             .and_then(|items| items.iter().find_map(|item| match &item.kind {
                 verum_ast::ItemKind::Type(decl) if decl.name.name.as_str() == type_name => Some(decl),
@@ -1588,9 +1625,7 @@ impl TypeChecker {
             Err(TypeError::TypeNotFound { name, .. }) if name.as_str() == qualified => return Ok(None),
             Err(error) => return Err(error),
         };
-        let declared_case = self.unifier.declared_variant_template(&selected)
-            .is_some_and(|(_, body)| matches!(body, Type::Variant(cases) if cases.contains_key(&case.name)));
-        Ok(declared_case.then_some(selected))
+        Ok(Some(selected))
     }
 
     /// Resolve cog-rooted path (cog.module.item)

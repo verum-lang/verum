@@ -60,6 +60,47 @@ fn a_missing_method_names_the_parameter_that_requires_its_declaration() {
 }
 
 #[test]
+fn qualified_static_methods_keep_their_source_owner_and_requirements() {
+    let providers = [
+        ("lib.alpha", r#"
+            public type Measure is protocol { fn read(&self) -> Int; };
+            public type Builder is { value: Int };
+            implement Builder {
+                public fn new() -> Builder { Builder { value: 73 } }
+                public fn measured<T: Measure>(value: &T) -> Int { value.read() }
+                public fn get(&self) -> Int { self.value }
+                fn hidden() -> Int { 10 }
+            }
+        "#),
+        ("lib.beta", r#"
+            public type Builder is { flag: Bool };
+            implement Builder { public fn new() -> Builder { Builder { flag: true } }
+                public fn get(&self) -> Bool { self.flag } public fn foreign() -> Int { 7 } }
+        "#),
+    ];
+    let good = r#"
+        fn number() -> Int { let builder = lib.alpha.Builder.new(); builder.get() }
+        fn flag() -> Bool { lib.beta.Builder.new().get() }
+        fn factory() -> fn() -> lib.alpha.Builder { lib.alpha.Builder.new }
+        fn read<T: lib.alpha.Measure>(value: &T) -> Int { lib.alpha.Builder.measured<T>(value) }
+    "#;
+    let accepted = errors(good, &providers);
+    assert!(accepted.is_empty(), "{accepted:?}");
+    for source in [
+        "fn bad() -> Bool { lib.alpha.Builder.new().get() }",
+        "fn bad() -> Int { lib.alpha.Builder.foreign() }",
+        "mount lib.beta.Builder; fn bad() -> Int { let n = Builder.foreign(); lib.alpha.Builder.foreign() }",
+        "mount lib.beta.Builder; fn bad() -> Int { let n = Builder.foreign(); lib.unknown.Builder.foreign() }",
+        "fn bad() -> Int { lib.alpha.Builder.hidden() }",
+        "fn bad<T>(value: &T) -> Int { lib.alpha.Builder.measured<T>(value) }",
+        "fn bad() -> Int { lib.alpha.Builder.measured<Int, Bool>(&4) }",
+        "fn bad() -> Int { lib.unknown.Builder.new().get() }",
+    ] {
+        assert!(!errors(source, &providers).is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn declared_inherent_metadata_names_keep_their_result_and_receiver() {
     for name in ["capabilities", "generation", "epoch", "stored_generation", "epoch_caps", "is_valid", "can_read", "can_write", "raw_ptr", "header_size", "allocation_generation", "to_checked", "to_unsafe", "as_ref", "is_null"] {
         for reference in ["&", "&checked ", "&unsafe "] {

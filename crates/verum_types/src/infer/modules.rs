@@ -23798,6 +23798,12 @@ impl TypeChecker {
             return Ok(None);
         }
         let joined = segments.join(".");
+        let path = verum_ast::Path::new(segments.iter()
+            .map(|name| verum_ast::PathSegment::Name(Ident::new(*name, span)))
+            .chain(std::iter::once(verum_ast::PathSegment::Name(method.clone()))).collect(), span);
+        if self.qualified_static_method(&path, span)?.is_some() {
+            return self.infer_namespace_callable(path, type_args, args, span).map(Some);
+        }
         let mut candidates: Vec<String> = vec![format!("{}.{}", joined, method.name)];
         let mut rest = joined.as_str();
         while let Some((_, tail)) = rest.split_once('.') {
