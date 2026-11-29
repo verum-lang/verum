@@ -80,12 +80,12 @@ public type H3Request is {
 };
 
 public type H3Response is {
-    status:    UInt16,
-    headers:   List<QpackHeaderField>,
-    body:      List<Byte>,
+    public status:    UInt16,
+    public headers:   List<QpackHeaderField>,
+    public body:      List<Byte>,
     /// Trailing headers section (sent as a second HEADERS frame
     /// after DATA). Empty when peer didn't send trailers.
-    trailers:  List<QpackHeaderField>,
+    public trailers:  List<QpackHeaderField>,
 };
 
 implement H3Request {

@@ -105,6 +105,12 @@ public type QpackHeaderField is {
     public value: Text,
 };
 
+implement Clone for QpackHeaderField {
+    fn clone(&self) -> Self {
+        QpackHeaderField { name: self.name.clone(), value: self.value.clone() }
+    }
+}
+
 // =============================================================================
 // Entry point
 // =============================================================================

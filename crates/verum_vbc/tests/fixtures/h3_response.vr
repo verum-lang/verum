@@ -1,0 +1,55 @@
+module core.net.h3.connection;
+
+// An application builds a response in another module; the connection emits
+// its ordered field sections and body on the selected request stream.
+fn probe_response_frames() -> Int {
+    let mut response = H3Response.status(404_u16)
+        .with_header("vary", "accept-encoding")
+        .with_header("vary", "origin");
+    let body: List<Byte> = [0_u8, 255_u8];
+    response.body = body;
+    response.trailers.push(QpackHeaderField { name: "server", value: "" });
+    let mut server = H3Connection.new_server(H3Settings.defaults());
+    let _ = server.drain_outbound();
+    match server.send_response(8_u64, &response) {
+        Result.Err(_) => return 2,
+        Result.Ok(_) => {},
+    }
+    let writes = server.drain_outbound();
+    if writes.len() != 1 { return 3; }
+    let outgoing = &writes[0];
+    if outgoing.stream_id != 8_u64 || !outgoing.fin { return 4; }
+    // RFC 9204 static indices 27, 59, 60 and 92, framed per RFC 9114.
+    let expected: [Byte; 17] = [
+        1, 5, 0, 0, 0xdb, 0xfb, 0xfc,
+        0, 2, 0, 255,
+        1, 4, 0, 0, 0xff, 0x1d,
+    ];
+    if outgoing.bytes.len() != expected.len() { return 5; }
+    let mut i = 0;
+    while i < expected.len() {
+        if outgoing.bytes[i] != expected[i] { return 6; }
+        i = i + 1;
+    }
+    if response.status != 404_u16 || response.headers[1].value != "origin" { return 7; }
+    if response.body[1] != 255_u8 || response.trailers[0].name != "server" { return 8; }
+    1
+}
+
+fn probe_returned_response() -> Int {
+    let fields: List<QpackHeaderField> = [
+        QpackHeaderField { name: ":status", value: "206" },
+        QpackHeaderField { name: "vary", value: "accept-encoding" },
+        QpackHeaderField { name: "vary", value: "origin" },
+    ];
+    let bytes: List<Byte> = [255_u8, 7_u8];
+    match parse_response_from_fields(&fields, bytes) {
+        Maybe.Some(response) => {
+            if response.status != 206_u16 || response.body[0] != 255_u8 { return 2; }
+            if response.headers.len() != 2 || response.headers[0].name != "vary" { return 3; }
+            if response.headers[1].value != "origin" || response.trailers.len() != 0 { return 4; }
+            1
+        },
+        Maybe.None => 5,
+    }
+}
