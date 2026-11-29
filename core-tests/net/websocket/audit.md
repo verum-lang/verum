@@ -19,7 +19,7 @@ Tests cover the algebraic data-surface:
 The handshake regressions build HTTP headers with a mixed-case Upgrade token and
 derive the RFC 6455 §1.3 accept value from the returned client key. Rejection
 cases cover a missing key, an unsupported version and a partial Connection token.
-The digest helper also has an empty-input vector.
+The digest helper also has an empty-input vector. A Weft session regression feeds masked text and continuation frames three bytes per read. Its transport checks the unmasked Pong before delivering the rest of the message.
 
 ## 1. Cross-stdlib usage
 

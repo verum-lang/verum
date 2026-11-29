@@ -221,6 +221,7 @@ public type WsSession<T> is {
     /// Read buffer — persistent across recv calls for zero extra
     /// allocations on the hot path.
     read_buf: List<Byte>,
+    read_chunk: List<Byte>,
     /// Peer address recorded at accept time — handy for per-client
     /// rate-limiting logic in the user's handler.
     peer: SocketAddr,
@@ -238,6 +239,7 @@ implement<T: WeftTransport> WsSession<T> {
             max_message_bytes: max_message_bytes,
             partial: Maybe.None,
             read_buf: List.new(),
+            read_chunk: List.new(),
             peer: peer,
         }
     }
@@ -249,77 +251,65 @@ implement<T: WeftTransport> WsSession<T> {
     pub async fn recv(&mut self, token: &CancellationToken) -> Result<WsMessage, WsError> {
         loop {
             let frame = self.read_next_frame(token).await?;
-            match frame.opcode {
+            let (fin, opcode, payload) = frame.into_parts();
+            match opcode {
                 Opcode.Close => {
                     // Echo Close back per RFC §5.5.1 before surfacing.
-                    let reply = WsFrame {
-                        fin: true, rsv1: false, rsv2: false, rsv3: false,
-                        opcode: Opcode.Close, payload: frame.payload.clone(),
-                    };
-                    let _ = self.write_frame(&reply).await;
-                    let (code, reason) = parse_close_payload(&frame.payload);
+                    let (code, reason) = parse_close_payload(&payload);
+                    let reply = WsFrame.close_payload(payload);
+                    let _ = write_ws_frame(&mut self.transport, reply).await;
                     return Result.Ok(WsMessage.CloseMsg { code: code, reason: reason });
                 }
                 Opcode.Ping => {
                     // Auto-PONG.
-                    let pong = WsFrame {
-                        fin: true, rsv1: false, rsv2: false, rsv3: false,
-                        opcode: Opcode.Pong, payload: frame.payload.clone(),
-                    };
-                    let _ = self.write_frame(&pong).await;
-                    return Result.Ok(WsMessage.PingMsg(frame.payload));
+                    let pong = WsFrame.pong(payload.clone());
+                    let _ = write_ws_frame(&mut self.transport, pong).await;
+                    return Result.Ok(WsMessage.PingMsg(payload));
                 }
                 Opcode.Pong => {
-                    return Result.Ok(WsMessage.PongMsg(frame.payload));
+                    return Result.Ok(WsMessage.PongMsg(payload));
                 }
                 Opcode.Textual | Opcode.Binary => {
-                    if frame.fin && self.partial.is_none() {
-                        return Result.Ok(decode_data_message(frame));
+                    if fin && self.partial.is_none() {
+                        return Result.Ok(decode_data_message(opcode, payload));
                     }
                     // Start a partial.
+                    let attempted = payload.len();
                     self.partial = Maybe.Some(PartialMessage {
-                        opcode: frame.opcode,
-                        payload: frame.payload,
+                        opcode: opcode,
+                        payload: payload,
                     });
-                    if self.overflow_check().is_err() {
+                    if attempted > self.max_message_bytes {
                         return Result.Err(WsError.MessageTooBig {
                             limit: self.max_message_bytes,
-                            attempted: self.partial.as_ref()
-                                .expect("WS overflow_check: self.partial = Maybe.Some(...) just stored above")
-                                .payload.len(),
+                            attempted: attempted,
                         });
                     }
                 }
                 Opcode.Continuation => {
                     match &mut self.partial {
                         Maybe.None => return Result.Err(WsError.ProtocolError(
-                            "CONT with no initial data frame".into()
+                            "CONT with no initial data frame"
                         )),
                         Maybe.Some(p) => {
-                            for i in 0..frame.payload.len() {
-                                p.payload.push(frame.payload[i]);
+                            for i in 0..payload.len() {
+                                p.payload.push(payload[i]);
                             }
-                            if self.overflow_check().is_err() {
+                            if p.payload.len() > self.max_message_bytes {
                                 return Result.Err(WsError.MessageTooBig {
                                     limit: self.max_message_bytes,
                                     attempted: p.payload.len(),
                                 });
                             }
-                            if frame.fin {
-                                let assembled = self.partial.take()
-                                    .expect("WS continuation: self.partial = Maybe.Some(...) by Maybe.Some(p) outer match arm");
-                                let dummy = WsFrame {
-                                    fin: true, rsv1: false, rsv2: false, rsv3: false,
-                                    opcode: assembled.opcode,
-                                    payload: assembled.payload,
-                                };
-                                return Result.Ok(decode_data_message(dummy));
-                            }
                         }
+                    }
+                    if fin {
+                        let assembled: PartialMessage = self.partial.take().expect("missing partial message");
+                        return Result.Ok(decode_data_message(assembled.opcode, assembled.payload));
                     }
                 }
                 Opcode.Reserved(_) => {
-                    return Result.Err(WsError.ProtocolError("reserved opcode".into()));
+                    return Result.Err(WsError.ProtocolError("reserved opcode"));
                 }
             }
         }
@@ -329,21 +319,22 @@ implement<T: WeftTransport> WsSession<T> {
         let mut payload: List<Byte> = List.with_capacity(s.len());
         let bytes = s.into_bytes();
         for i in 0..bytes.len() { payload.push(bytes[i]); }
-        self.write_frame(&WsFrame.text(payload)).await
+        write_ws_frame(&mut self.transport, WsFrame.text(payload)).await
     }
 
     pub async fn send_binary(&mut self, data: List<Byte>) -> Result<(), WsError> {
-        self.write_frame(&WsFrame.binary(data)).await
+        write_ws_frame(&mut self.transport, WsFrame.binary(data)).await
     }
 
     pub async fn ping(&mut self, data: List<Byte>) -> Result<(), WsError> {
-        self.write_frame(&WsFrame.ping(data)).await
+        write_ws_frame(&mut self.transport, WsFrame.ping(data)).await
     }
 
     pub async fn close(&mut self, code: UInt16, reason: Text) -> Result<(), WsError> {
         let frame = WsFrame.close(CloseCode.new(code), &reason);
-        let r = self.write_frame(&frame).await;
-        let _ = self.transport.shutdown_write().await;
+        let transport = &mut self.transport;
+        let r = write_ws_frame(transport, frame).await;
+        let _ = transport.shutdown_write().await;
         r
     }
 
@@ -355,7 +346,7 @@ implement<T: WeftTransport> WsSession<T> {
 
     async fn read_next_frame(&mut self, token: &CancellationToken) -> Result<WsFrame, WsError> {
         loop {
-            match ws_decode(&self.read_buf, true, self.max_message_bytes) {
+            match ws_decode(self.read_buf.as_slice(), true, self.max_message_bytes) {
                 // The variant is `Decoded`, not `Complete`, and the error
                 // variant is `Err`, not `Error` (see
                 // core/net/websocket.vr). Both names were invented here, so
@@ -375,16 +366,17 @@ implement<T: WeftTransport> WsSession<T> {
                 DecodeResult.NeedMore => {
                     // Post-#316 follow-up: transport hands out
                     // `List<Byte>` directly — append without mask + cast.
-                    let mut chunk: List<Byte> = List.with_capacity(4096);
-                    match self.transport.read_cancellable(&mut chunk, token).await {
+                    self.read_chunk.clear();
+                    self.read_chunk.reserve(4096);
+                    match self.transport.read_cancellable(&mut self.read_chunk, token).await {
                         Result.Err(_) => return Result.Err(WsError.Cancelled),
                         Result.Ok(Result.Err(e)) => return Result.Err(WsError.Transport(f"{e}")),
                         Result.Ok(Result.Ok(n)) => {
                             if n == 0 {
-                                return Result.Err(WsError.Transport("peer closed".into()));
+                                return Result.Err(WsError.Transport("peer closed"));
                             }
                             for i in 0..n {
-                                self.read_buf.push(chunk[i]);
+                                self.read_buf.push(self.read_chunk[i]);
                             }
                         }
                     }
@@ -394,47 +386,33 @@ implement<T: WeftTransport> WsSession<T> {
         }
     }
 
-    async fn write_frame(&mut self, frame: &WsFrame) -> Result<(), WsError> {
-        // Post-#316 follow-up: transport accepts bytes directly —
-        // emit straight into the byte buffer with no Byte→Int repack.
-        let mut bytes: List<Byte> = List.new();
-        ws_encode(frame, Maybe.None, &mut bytes);   // server never masks
-        match self.transport.write_async(&bytes).await {
-            Result.Err(e) => Result.Err(WsError.Transport(f"{e}")),
-            Result.Ok(_)  => Result.Ok(()),
-        }
-    }
+}
 
-    fn overflow_check(&self) -> Result<(), ()> {
-        match &self.partial {
-            Maybe.None => Result.Ok(()),
-            Maybe.Some(p) => {
-                if p.payload.len() > self.max_message_bytes { Result.Err(()) }
-                else { Result.Ok(()) }
-            }
-        }
+async fn write_ws_frame<T: WeftTransport>(transport: &mut T, frame: WsFrame) -> Result<(), WsError> {
+    let mut bytes: List<Byte> = List.new();
+    ws_encode(&frame, Maybe.None, &mut bytes);
+    match transport.write_frame(bytes).await {
+        Result.Err(e) => Result.Err(WsError.Transport(f"{e}")),
+        Result.Ok(()) => Result.Ok(()),
     }
 }
 
-fn decode_data_message(frame: WsFrame) -> WsMessage {
-    match frame.opcode {
-        Opcode.Textual => WsMessage.TextMsg(Text.from_utf8_lossy(&frame.payload)),
-        Opcode.Binary  => WsMessage.BinaryMsg(frame.payload),
-        _              => WsMessage.BinaryMsg(frame.payload),
+fn decode_data_message(opcode: Opcode, payload: List<Byte>) -> WsMessage {
+    match opcode {
+        Opcode.Textual => WsMessage.TextMsg(Text.from_utf8_lossy(payload.as_slice())),
+        _ => WsMessage.BinaryMsg(payload),
     }
 }
 
 fn parse_close_payload(payload: &List<Byte>) -> (UInt16, Text) {
     if payload.len() < 2 {
-        return (CloseCode.NORMAL, "".into());
+        return (CloseCode.NORMAL, "");
     }
     let code = ((payload[0] as UInt16) << 8) | (payload[1] as UInt16);
     let reason = if payload.len() > 2 {
-        let mut slice: List<Byte> = List.with_capacity(payload.len() - 2);
-        for i in 2..payload.len() { slice.push(payload[i]); }
-        Text.from_utf8_lossy(&slice)
+        Text.from_utf8_lossy(&payload[2..])
     } else {
-        "".into()
+        ""
     };
     (code, reason)
 }
@@ -580,17 +558,18 @@ async fn read_handshake(
                 for i in 0..n { accum.push(chunk[i]); }
             }
         }
-        match parser.feed(&accum) {
+        match parser.feed(&accum[..]) {
             ParseProgress.NeedMore     => continue,
             ParseProgress.Error(e)     => return Result.Err(f"parse: {e}"),
             ParseProgress.Done { .. }  => break,
         }
     }
-    let (path, raw_query) = split_path_query(parser.path(&accum));
+    let received = &accum[..];
+    let (path, raw_query) = split_path_query(parser.path(received));
     let mut headers = Headers.with_capacity(parser.headers().len());
     for v in parser.headers().iter() {
-        let k = Text.from_utf8_lossy(v.key(&accum));
-        let val = Text.from_utf8_lossy(v.value(&accum));
+        let k = Text.from_utf8_lossy(v.key(received));
+        let val = Text.from_utf8_lossy(v.value(received));
         headers.append(&k, &val);
     }
     let client_key = match validate_server_handshake(&headers) {

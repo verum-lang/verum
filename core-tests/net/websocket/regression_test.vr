@@ -8,15 +8,22 @@
 //     Binary 0x2, Close 0x8, Ping 0x9, Pong 0xA (RFC 6455 §5.2).
 //   * WS-2 CloseCode variants pairwise disjoint via UInt16 code.
 //   * WS-3 Opening handshake headers, RFC 6455 accept key and rejection.
+//   * WS-5 Message reassembly across an interleaved Ping.
 //
 // Deferred checks:
 //   * WS-4 Permessage-deflate negotiation (RFC 7692).
-//   * WS-5 Fragmented message reassembly across Continuation frames.
 // =============================================================================
 
 mount core.net.websocket.{WsOpcode, CloseCode, accept_key, validate_server_handshake};
 mount core.net.http.Headers;
 mount core.net.http_parser.{HttpParser, ParseProgress};
+mount core.net.weft.websocket.{WsMessage, WsSession};
+mount core.net.weft.transport.{WeftTransport, transport_read_cancellable};
+mount core.net.addr.{Ipv4Addr, SocketAddr};
+mount core.io.IoError;
+mount core.async.cancellation.{CancellationError, CancellationToken};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
 
 // =============================================================================
 // WS-1 — WsOpcode wire-byte constants (RFC 6455 §5.2)
@@ -120,13 +127,14 @@ fn regression_ws_handshake_parses_the_key_from_a_received_byte_list() {
     let mut bytes: List<Byte> = List.with_capacity(request.len());
     for i in 0..request.len() { bytes.push(request[i]); }
     let mut parser = HttpParser.request();
-    assert(parser.feed(&bytes) is ParseProgress.Done { .. });
+    let received = &bytes[..];
+    assert(parser.feed(received) is ParseProgress.Done { .. });
     let views = parser.headers();
     assert_eq(views.len(), 5);
     let mut headers = Headers.with_capacity(views.len());
     for header in views.iter() {
-        let name = Text.from_utf8_lossy(header.key(&bytes));
-        let value = Text.from_utf8_lossy(header.value(&bytes));
+        let name = Text.from_utf8_lossy(header.key(received));
+        let value = Text.from_utf8_lossy(header.value(received));
         headers.append(&name, &value);
     }
     match validate_server_handshake(&headers) {
@@ -175,15 +183,59 @@ fn regression_ws_permessage_deflate_extension_negotiation() {
 // WS-5 — Fragmented message reassembly across Continuation frames
 // =============================================================================
 
-@ignore("WS-5: fragmented Continuation-frame reassembly needs a decoder-state harness. See audit.md §3.1.")
+type FragmentTransport is { offset: Int, wrote_pong: Bool };
+
+implement WeftTransport for FragmentTransport {
+    fn peer_addr(&self) -> Result<SocketAddr, IoError> {
+        Result.Ok(SocketAddr.new_v4(Ipv4Addr.localhost(), 0))
+    }
+
+    fn poll_transport_read(&mut self, cx: &mut Context, bytes: &mut List<Byte>) -> Poll<Result<Int, IoError>> {
+        // Masked TEXT("he", FIN=0), PING("p"), CONT("llo", FIN=1).
+        let frames = b"\x01\x82\x01\x02\x03\x04ig\x89\x81\x05\x06\x07\x08u\x80\x83\x09\x0a\x0b\x0cefd";
+        let start = self.offset;
+        if start >= 15 { assert(self.wrote_pong); }
+        while self.offset < frames.len() && self.offset - start < 3 {
+            bytes.push(frames[self.offset]);
+            self.offset = self.offset + 1;
+        }
+        Poll.Ready(Result.Ok(self.offset - start))
+    }
+
+    async fn read_cancellable(&mut self, bytes: &mut List<Byte>, token: &CancellationToken)
+        -> Result<Result<Int, IoError>, CancellationError> {
+        transport_read_cancellable(self, bytes, token).await
+    }
+
+    async fn write_async(&mut self, bytes: &List<Byte>) -> Result<Int, IoError> {
+        assert_eq(bytes.len(), 3);
+        assert_eq(bytes[0], 0x8a_u8);
+        assert_eq(bytes[1], 1_u8);
+        assert_eq(bytes[2], 0x70_u8);
+        self.wrote_pong = true;
+        Result.Ok(bytes.len())
+    }
+
+    async fn write_frame(&mut self, bytes: List<Byte>) -> Result<(), IoError> {
+        let count = self.write_async(&bytes).await?;
+        assert_eq(count, bytes.len());
+        Result.Ok(())
+    }
+
+    async fn shutdown_write(&mut self) -> Result<(), IoError> { Result.Ok(()) }
+}
+
 @test
-fn regression_ws_fragmented_message_reassembly() {
-    // Placeholder. Once the harness lands:
-    //   * frame1 = Textual, FIN=0, payload="Hel"
-    //   * frame2 = Continuation, FIN=0, payload="lo, "
-    //   * frame3 = Continuation, FIN=1, payload="world"
-    //   * reassemble(frame1, frame2, frame3) yields "Hello, world".
-    //   * Interleaved control frames (Ping/Pong) MUST NOT close
-    //     the reassembly window.
-    assert(true);
+async fn regression_ws_fragmented_message_reassembly() {
+    let peer = SocketAddr.new_v4(Ipv4Addr.localhost(), 0);
+    let mut session = WsSession.new(FragmentTransport { offset: 0, wrote_pong: false }, peer, 16);
+    let token = CancellationToken.new();
+    match session.recv(&token).await {
+        Result.Ok(WsMessage.PingMsg(bytes)) => assert_eq(Text.from_utf8_lossy(bytes.as_slice()), "p"),
+        _ => assert(false),
+    }
+    match session.recv(&token).await {
+        Result.Ok(WsMessage.TextMsg(text)) => assert_eq(text, "hello"),
+        _ => assert(false),
+    }
 }
