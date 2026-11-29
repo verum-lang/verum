@@ -17,34 +17,34 @@ mount core.shell.signal.{
 mount core.sys.signal.{Signal, SignalError};
 
 fn exercise_input_signatures() {
-    let _: Text = input(&"name: ".into());
-    let _: Maybe<Text> = input_opt(&"optional: ".into());
-    let _: Text = input_default(&"name".into(), &"alice".into());
-    let _: Text = input_required(&"required: ".into());
-    let _: Text = password(&"password: ".into());
-    let _: Bool = confirm(&"continue?".into());
-    let _: Bool = confirm_default_yes(&"continue?".into());
-    let _: Text = input_validated(&"age: ".into(), |s: &Text| {
-        s.parse_int().map(|n| f"{n}").map_err(|_| "not a number".into())
+    let _: Text = input(&"name: ");
+    let _: Maybe<Text> = input_opt(&"optional: ");
+    let _: Text = input_default(&"name", &"alice");
+    let _: Text = input_required(&"required: ");
+    let _: Text = password(&"password: ");
+    let _: Bool = confirm(&"continue?");
+    let _: Bool = confirm_default_yes(&"continue?");
+    let _: Text = input_validated(&"age: ", |s: Text| {
+        s.parse_int().map(|n| f"{n}").map_err(|_| "not a number")
     });
 }
 
 fn exercise_select() {
     let opts: List<(Text, Int)> = [
-        ("Small".into(),  1),
-        ("Medium".into(), 2),
-        ("Large".into(),  3),
+        ("Small",  1),
+        ("Medium", 2),
+        ("Large",  3),
     ];
-    let _: Int = select(&"size: ".into(), &opts);
-    let labels: List<Text> = ["a".into(), "b".into(), "c".into()];
-    let _: List<Int> = multi_select(&"choose: ".into(), &labels);
+    let _: Int = select(&"size: ", opts.as_slice());
+    let labels: List<Text> = ["a", "b", "c"];
+    let _: List<Int> = multi_select(&"choose: ", labels.as_slice());
 }
 
 fn exercise_progress() {
-    let mut p = Progress.new("Building".into(), 10).with_style(ProgressStyle.Bar);
+    let mut p = Progress.new("Building", 10).with_style(ProgressStyle.Bar);
     p.advance();
     p.set(5);
-    p.done("ok".into());
+    p.done("ok");
 }
 
 async fn exercise_spinner() {
