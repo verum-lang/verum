@@ -4415,10 +4415,12 @@ impl VbcCodegen {
                 let index_reg = self.compile_expr(index)?.or_internal("index has no value")?;
                 if let Some(method) = projection {
                     let reference = self.emit_projection_method(base_reg, method, Some(index_reg));
-                    self.ctx.emit(Instruction::DerefMut { ref_reg: reference, value: value_reg });
+                    self.replace_referent(reference, value_reg, destination_declaration.as_ref())?;
                     self.ctx.free_temp(reference);
                 } else {
-                    self.ctx.emit(Instruction::SetE { arr: base_reg, idx: index_reg, value: value_reg });
+                    self.emit_declared_replacement(value_reg, destination_declaration.as_ref(),
+                        |dst| Instruction::GetE { dst, arr: base_reg, idx: index_reg },
+                        |value| Instruction::SetE { arr: base_reg, idx: index_reg, value })?;
                 }
 
                 self.ctx.free_temp(base_reg);

@@ -10806,36 +10806,6 @@ pub(super) fn dispatch_array_method(
             }
             Ok(Some(removed))
         }
-        // `xs.set(idx, value)` — write-in-place. Without this intercept the
-        // call falls through to the stdlib body which reads `self.ptr` from
-        // field 0, but the runtime List layout puts `len` at field 0 and the
-        // backing pointer at field 2 (see `List.new()` / `List.with_capacity()`
-        // intercepts above). The result is a silent no-op write to a stack
-        // slot derived from the encoded `len` value — set never sticks.
-        "set" => {
-            if header.type_id != TypeId::LIST {
-                return Ok(None);
-            }
-            let idx_raw = state.registers.get(caller_base, Reg(args.start.0));
-            let idx = resolve_arg_value(state, idx_raw)?.as_i64() as usize;
-            let value_raw = state.registers.get(caller_base, Reg(args.start.0 + 1));
-            let value = resolve_arg_value(state, value_raw)?;
-            let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
-            let current_len = unsafe { (*data_ptr).as_i64() } as usize;
-            if idx >= current_len {
-                return Err(InterpreterError::TypeMismatch {
-                    expected: "valid index",
-                    got: "out of bounds",
-                    operation: "List.set",
-                });
-            }
-            let backing_ptr = unsafe { (*data_ptr.add(2)).as_ptr::<u8>() };
-            let backing_data = unsafe { backing_ptr.add(heap::OBJECT_HEADER_SIZE) as *mut Value };
-            unsafe {
-                *backing_data.add(idx) = value;
-            }
-            Ok(Some(Value::unit()))
-        }
         // `xs.swap_remove(idx)` — O(1) remove by overwriting with last.
         // Without this intercept the stdlib body does
         // `ptr_read(self.ptr.offset(idx))` against the wrong slot, returning
