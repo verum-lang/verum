@@ -112,16 +112,16 @@ implement PgPreparedSession {
         typed_params: &List<Maybe<TypedValue>>,
     ) -> Result<PgTypedQueryResult, DbError> {
 
-        let stmt = self.prepare_cached(conn, sql)?;
-        match conn.execute_prepared_typed(&stmt, typed_params) {
-            Result.Ok(r)  => Result.Ok(r),
-            Result.Err(e) => {
-                if is_invalid_stmt_name(&e) {
+        let mut retried = false;
+        loop {
+            let stmt = self.prepare_cached(conn, sql)?;
+            match conn.execute_prepared_typed(&stmt, typed_params) {
+                Result.Ok(value) => { return Result.Ok(value); }
+                Result.Err(error) => {
+                    if !is_invalid_stmt_name(&error) { return Result.Err(error); }
                     let _ = self.cache.invalidate(sql);
-                    let fresh = self.prepare_cached(conn, sql)?;
-                    conn.execute_prepared_typed(&fresh, typed_params)
-                } else {
-                    Result.Err(e)
+                    if retried { return Result.Err(error); }
+                    retried = true;
                 }
             }
         }
@@ -138,16 +138,16 @@ implement PgPreparedSession {
         params: &List<Maybe<List<Byte>>>,
     ) -> Result<PgSimpleQueryResult, DbError> {
 
-        let stmt = self.prepare_cached(conn, sql)?;
-        match conn.execute_prepared(&stmt, params) {
-            Result.Ok(r)  => Result.Ok(r),
-            Result.Err(e) => {
-                if is_invalid_stmt_name(&e) {
+        let mut retried = false;
+        loop {
+            let stmt = self.prepare_cached(conn, sql)?;
+            match conn.execute_prepared(&stmt, params) {
+                Result.Ok(value) => { return Result.Ok(value); }
+                Result.Err(error) => {
+                    if !is_invalid_stmt_name(&error) { return Result.Err(error); }
                     let _ = self.cache.invalidate(sql);
-                    let fresh = self.prepare_cached(conn, sql)?;
-                    conn.execute_prepared(&fresh, params)
-                } else {
-                    Result.Err(e)
+                    if retried { return Result.Err(error); }
+                    retried = true;
                 }
             }
         }
