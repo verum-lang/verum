@@ -268,12 +268,10 @@ impl TypeChecker {
         Ok(())
     }
 
-    /// Alias application substitutes every retained declaration slot in source
-    /// order. Lifetime annotations erase; value parameters retain their identity.
-    /// A forward-declared target has a nominal identity before its fields
-    /// and inherent methods are complete. An alias must retain that
-    /// identity so later users look up the completed declaration.
-    fn declared_alias_target(&mut self, source: &verum_ast::Type) -> Result<Type> {
+    /// A declaration can refer to a known nominal before its body is complete.
+    /// Keep its resolved owner in stored fields and alias targets so subsequent
+    /// operations use the completed declaration in its original namespace.
+    fn declared_type_reference(&mut self, source: &verum_ast::Type) -> Result<Type> {
         match self.declared_type(source)? {
             Type::Placeholder { name, .. } => Ok(Type::Named {
                 path: Self::text_to_path(&name),
@@ -679,7 +677,7 @@ impl TypeChecker {
         match effective_body {
             TypeDeclBody::Alias(aliased_type) => {
                 // Register the type alias in the type context
-                let resolved_type = self.declared_alias_target(aliased_type)?;
+                let resolved_type = self.declared_type_reference(aliased_type)?;
 
                 // CRITICAL: Store the RESOLVED type in the alias table, but store a NAMED type
                 // reference in type_defs. This ensures that when `Reducer<Int, Int>` is looked up:
@@ -1604,7 +1602,7 @@ impl TypeChecker {
             if entries.contains_key(name) {
                 return Err(TypeError::Other(format!("duplicate field `{name}` in `{owner}`").into()));
             }
-            let ty = match self.declared_type(&field.ty) {
+            let ty = match self.declared_type_reference(&field.ty) {
                 Ok(ty) => ty,
                 Err(TypeError::TypeNotFound { name: missing, span })
                     if allow_forward_declarations && !self.resolving_source_signature =>
@@ -2499,7 +2497,7 @@ impl TypeChecker {
 
         match effective_body {
             TypeDeclBody::Alias(aliased_type) => {
-                let resolved_type = self.declared_alias_target(aliased_type)?;
+                let resolved_type = self.declared_type_reference(aliased_type)?;
                 // Register as alias for proper resolution (stores resolved type)
                 self.declare_type_alias_target(type_name.clone(), resolved_type.clone());
                 // Also register in the unifier for transparent alias unification

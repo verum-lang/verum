@@ -147,6 +147,43 @@ fn check(consumer: &str, modules: &[(&str, &str)]) -> (TypeChecker, List<Text>) 
     (checker, errors)
 }
 
+#[test]
+fn nested_record_field_dispatch_preserves_its_declared_owner() {
+    let modules = [
+        ("demo.model", r#"
+            public type Mark is { value: Int };
+            implement Mark {
+                public fn read(&self) -> Int { self.value }
+                fn internal_read(&self) -> Int { self.value }
+            }
+        "#),
+        ("demo.packet", r#"
+            mount demo.model.{Mark as Position};
+            public type Packet is | At(Body);
+            public type Body is { public position: Position };
+        "#),
+        ("demo.other", r#"
+            public type Mark is { value: Bool };
+            implement Mark { public fn foreign_only(&self) -> Bool { self.value } }
+        "#),
+    ];
+    for (method, output, accepted) in [
+        ("read", "Int", true),
+        ("read", "Bool", false),
+        ("internal_read", "Int", false),
+        ("foreign_only", "Bool", false),
+    ] {
+        let consumer = format!(
+            "mount demo.packet.Packet; mount demo.other.Mark; \
+             fn probe(p: Packet) -> {output} {{ \
+                 match p {{ Packet.At(body) => body.position.{method}() }} \
+             }}"
+        );
+        let (_, errors) = check(&consumer, &modules);
+        assert_eq!(errors.is_empty(), accepted, "{method}: {errors:?}");
+    }
+}
+
 fn assert_registered_owner(checker: &TypeChecker, owner: &str, protocol_owner: &str) {
     let protocol = path(protocol_owner);
     let leaf = owner.rsplit('.').next().expect("owner leaf");
