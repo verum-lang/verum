@@ -22,3 +22,15 @@ fn signed_debug_keeps_the_minimum_value() {
     }
     assert_eq(text, "-170141183460469231731687303715884105728");
 }
+
+@test
+fn power_of_two_formats_keep_the_sign_and_complete_magnitude() {
+    assert_eq(0.to_hex(), "0");
+    assert_eq((-175).to_hex(), "-af");
+    assert_eq(8.to_octal(), "10");
+    assert_eq(16.to_binary(), "10000");
+    assert_eq(Int.MAX.to_hex(), "7fffffffffffffff");
+    assert_eq(Int.MIN.to_hex(), "-8000000000000000");
+    assert_eq(Int.MIN.to_octal(), "-1000000000000000000000");
+    assert_eq(Int.MIN.to_binary(), "-1000000000000000000000000000000000000000000000000000000000000000");
+}

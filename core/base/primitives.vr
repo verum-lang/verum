@@ -465,23 +465,21 @@ implement Int {
     ///
 
     /// Correctly handles `Int.MIN`: the magnitude `2^63` doesn't
-    /// fit in `Int`, so we accumulate digits in `UInt64`. The
-    /// previous implementation used `self.abs()` which itself
-    /// panics on `Int.MIN` (per intrinsics/arithmetic.vr).
+    /// fit in `Int`, so digits are extracted from its unsigned magnitude.
     public fn to_binary(self) -> Text {
-        format_radix_signed(self, 2)
+        format_power_of_two(self, 1)
     }
 
     /// Convert to hexadecimal string (lowercase digits, math
     /// convention for negatives — see [`to_binary`]).
     public fn to_hex(self) -> Text {
-        format_radix_signed(self, 16)
+        format_power_of_two(self, 4)
     }
 
     /// Convert to octal string (math convention for negatives —
     /// see [`to_binary`]).
     public fn to_octal(self) -> Text {
-        format_radix_signed(self, 8)
+        format_power_of_two(self, 3)
     }
 
     /// Checked remainder (returns Maybe.None on division by zero).
@@ -745,47 +743,23 @@ fn char_to_digit(ch: Char, radix: Int) -> Int {
     }
 }
 
-/// Helper: format `n` in the given `radix` (2..=36) using math
-/// convention for negative values (`-magnitude`, not
-/// two's-complement bits). The shared backend for
-/// [`Int.to_binary`], [`Int.to_hex`], and [`Int.to_octal`].
-///
-
-/// Magnitude is computed in `UInt64` so `Int.MIN`'s magnitude
-/// (`2^63`, unrepresentable as a positive `Int`) is exact.
-/// The previous per-radix implementations called `self.abs()`,
-/// which panics on `Int.MIN` per the intrinsic contract; this
-/// helper sidesteps the trap.
-fn format_radix_signed(n: Int, radix: Int) -> Text {
-    if n == 0 { return "0".clone(); }
-
-    let hex_chars = "0123456789abcdefghijklmnopqrstuvwxyz";
-
-    let mut mag = n.unsigned_abs();
-    let radix_u: UInt64 = radix as UInt64;
-
-    // Collect digits low-to-high in a List<Char>, then iterate
-    // backwards into the result Text. Earlier impl used a fixed
-    // `[Byte; 64]` buffer + `Text.from_utf8_unchecked` — that path
-    // doesn't survive the Tier-0 interpreter (no byte-array
-    // primitive at the @intrinsic surface), causing every
-    // `to_hex / to_octal / to_binary` call to silently produce
-    // empty output. Discovered while validating task #38 (f-string
-    // `:x` spec wrapping); the wrap was correct, the underlying
-    // formatter was the load-bearing bug.
-    let mut digits = List<Char>.new();
-    while mag > 0_u64 {
-        let digit = (mag % radix_u) as Int;
-        digits.push(hex_chars.nth_char(digit).expect("format_radix_signed: digit < radix ≤ hex_chars.len() guaranteed by caller (radix in 2..=16)"));
-        mag = mag / radix_u;
-    }
-
-    let mut out = "".clone();
-    if n < 0 { out.push('-'); }
-    let mut i: Int = (digits.len() as Int) - 1;
-    while i >= 0 {
-        out.push(digits[i]);
-        i = i - 1;
+/// Format the signed magnitude in binary, octal or hexadecimal. Each output
+/// digit is one group of bits. Emit it in display order, including at Int.MIN.
+fn format_power_of_two(value: Int, bits_per_digit: Int) -> Text {
+    if value == 0 { return "0"; }
+    let magnitude = value.unsigned_abs();
+    let used_bits = (UInt64.bits as Int) - magnitude.leading_zeros();
+    let digit_count = (used_bits + bits_per_digit - 1) / bits_per_digit;
+    let negative = value < 0;
+    let mut out = Text.with_capacity(digit_count + if negative { 1 } else { 0 });
+    if negative { out.push_byte(0x2D); }
+    let mask = (1_u64 << (bits_per_digit as UInt64)) - 1_u64;
+    let mut remaining = digit_count;
+    while remaining > 0 {
+        remaining -= 1;
+        let shift = (remaining * bits_per_digit) as UInt64;
+        let digit = ((magnitude >> shift) & mask) as Int;
+        out.push_byte(if digit < 10 { (0x30 + digit) as Byte } else { (0x61 + digit - 10) as Byte });
     }
     out
 }
