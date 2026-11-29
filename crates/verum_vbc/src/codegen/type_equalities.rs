@@ -40,7 +40,7 @@ impl DeclarationEqualities {
 
     fn normalize(&self, codegen: &VbcCodegen, ty: &TypeRef) -> CodegenResult<TypeRef> {
         Normalizer {
-            codegen, equalities: self, active: List::new(), matching: List::new(), remaining: MAX_TYPE_REF_NODES,
+            codegen, equalities: Some(self), active: List::new(), matching: List::new(), remaining: MAX_TYPE_REF_NODES,
         }.resolve(ty, 0, 0)
     }
 
@@ -109,7 +109,7 @@ impl DeclarationEqualities {
 
 struct Normalizer<'a> {
     codegen: &'a VbcCodegen,
-    equalities: &'a DeclarationEqualities,
+    equalities: Option<&'a DeclarationEqualities>,
     active: List<(TypeRef, u32)>,
     matching: List<&'a TypeRef>,
     remaining: usize,
@@ -133,7 +133,7 @@ impl<'a> Normalizer<'a> {
                 .ok_or_else(|| invalid("declared type equality requires a complete acyclic alias application"))?;
             return self.resolve(&expanded, binders, depth + 1);
         }
-        let equalities = self.equalities;
+        let Some(equalities) = self.equalities else { return Ok(ty); };
         if let TypeRef::AssociatedProjection { qualifier: None, .. } = &ty
             && let Some(value) = self.rewrite(&ty, binders, depth, &equalities.qualified_members)? {
             return Ok(value);
@@ -501,6 +501,13 @@ impl VbcCodegen {
             self.current_type_equalities = equalities;
         }
         Ok(())
+    }
+
+    /// A callee's open telescope can expand its nominal aliases. Caller
+    /// equalities and associated projections cannot reinterpret its binders.
+    pub(super) fn expand_signature_aliases(&self, ty: &TypeRef) -> Maybe<TypeRef> {
+        Normalizer { codegen: self, equalities: None, active: List::new(),
+            matching: List::new(), remaining: MAX_TYPE_REF_NODES }.resolve(ty, 0, 0).ok()
     }
 
     /// Body uses may refine a declaration under this callable's premises.

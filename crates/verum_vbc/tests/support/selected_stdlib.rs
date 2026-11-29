@@ -4,6 +4,15 @@ use verum_ast::{
     pretty::format_type,
 };
 use verum_fast_parser::FastParser;
+
+/// Isolate a source carrier's data declaration when a fixture supplies its own
+/// protocols and conversion implementations.
+pub fn nominal_declaration(path: &str, name: &str, index: usize) -> Module {
+    let mut unit = source_unit(path, name, index);
+    unit.items.retain(|item| matches!(item.kind, ItemKind::Module(_) | ItemKind::Type(_)));
+    unit
+}
+
 pub fn source_unit(path: &str, symbols: &str, index: usize) -> Module {
     let source = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

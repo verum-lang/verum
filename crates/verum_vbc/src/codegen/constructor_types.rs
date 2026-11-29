@@ -214,10 +214,16 @@ impl VbcCodegen {
             let Some(actual) = self.qualify_bound_projections(&actual, &self.current_protocol_bounds) else { return false };
             return crate::mono::match_declared_types(&expected, &actual, &mut rigid);
         }
-        let mut selected = bindings.clone();
-        if !crate::mono::match_declared_types(pattern, &actual, &mut selected)
-            || !fully_bound(pattern, &selected)
-        { return false; }
+        let try_bind = |pattern: &TypeRef| {
+            let mut selected = bindings.clone();
+            (crate::mono::match_declared_types(pattern, &actual, &mut selected)
+                && fully_bound(pattern, &selected)).then_some(selected)
+        };
+        let selected = try_bind(pattern).or_else(|| {
+            let expanded = self.expand_signature_aliases(pattern)?;
+            (expanded != *pattern).then(|| try_bind(&expanded)).flatten()
+        });
+        let Some(selected) = selected else { return false; };
         *bindings = selected;
         true
     }

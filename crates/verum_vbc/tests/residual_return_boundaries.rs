@@ -2,6 +2,9 @@
 //! Parse, lower, serialize and execute local declarations without a stdlib archive.
 #![cfg(feature = "codegen")]
 
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
+
 use std::sync::Arc;
 use verum_common::Text;
 use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
@@ -711,17 +714,8 @@ fn compile_with_try_carriers(source: &str) -> verum_vbc::codegen::CodegenResult<
     use verum_vbc::codegen::ItemFailurePolicy;
 
     let parser = FastParser::new();
-    let carrier = |file, source, name: &str| {
-        let mut unit = parser.parse_module_str(source, FileId::new(file)).expect("carrier syntax");
-        unit.items.retain(|item| match &item.kind {
-            ItemKind::Module(module) => module.items.is_none(),
-            ItemKind::Type(declaration) => declaration.name.as_str() == name,
-            _ => false,
-        });
-        unit
-    };
-    let result = carrier(1, include_str!("../../../core/base/result.vr"), "Result");
-    let maybe = carrier(2, include_str!("../../../core/base/maybe.vr"), "Maybe");
+    let result = selected_stdlib::nominal_declaration("base/result.vr", "Result", 0);
+    let maybe = selected_stdlib::nominal_declaration("base/maybe.vr", "Maybe", 1);
     let caller = parser.parse_module_str(source, FileId::new(3)).expect("caller syntax");
     let supplies_result = caller.file_header_index().is_some_and(|index| {
         matches!(&caller.items[index].kind, ItemKind::Module(header) if header.name.as_str() == "core.base.result")

@@ -26961,9 +26961,14 @@ impl VbcCodegen {
             };
             use super::formal_parameters::ReturnEvidence;
             let emit_residual_return = |codegen: &mut Self, value, evidence| {
-                codegen.emit_lexical_return(Some(value), Some(inner_reg), true, true);
+                codegen.emit_lexical_return(Some(value), Some(value), true, true);
                 codegen.ctx.registers.source_returns.record_evidence(codegen.ctx.instructions.len() - 1, evidence);
             };
+            // A residual conversion is a by-value call on this edge. A named
+            // input may still be observed by a defer or owned by its parameter.
+            let receive_residual = |codegen: &mut Self| codegen.emit_declared_call_argument(
+                failure_type.as_ref(), inner, inner_reg, declared.as_ref().or(failure_type.as_ref()),
+            );
             let target = outer_declared.clone().map(ReturnEvidence::Exact);
             if same_type || inferred_result_residual {
                 let evidence = if inferred_result_residual {
@@ -26975,21 +26980,30 @@ impl VbcCodegen {
                 && let (Some(input), Some(output)) = (residual_input, outer_declared.as_ref())
                 && let Some(conversion) = self.declared_residual_conversion(input, output, span)?
             {
-                let converted = self.emit_residual_conversion(conversion, inner_reg);
+                let argument = receive_residual(self)?;
+                let converted = self.emit_residual_conversion(conversion, argument);
                 emit_residual_return(self, converted, target);
+                if argument != inner_reg { self.ctx.free_temp(argument); }
                 self.ctx.free_temp(converted);
             } else if is_result_type
                 && outer_nominal == Some(crate::types::TypeId::RESULT)
                 && let (Some(input), Some(output)) = (residual_input.and_then(error_type), outer_declared.as_ref().and_then(error_type))
                 && let Some(conversion) = self.declared_error_conversion(&input, &output, span)?
             {
+                let argument = receive_residual(self)?;
                 let error = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::GetVariantData { dst: error, variant: inner_reg, field: 0 });
+                self.ctx.emit(Instruction::GetVariantData { dst: error, variant: argument, field: 0 });
+                let retired = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::LoadUnit { dst: retired });
+                self.ctx.emit(Instruction::SetVariantData { variant: argument, field: 0, value: retired });
+                self.ctx.free_temp(retired);
+                self.emit_local_drop(argument, failure_type.as_ref());
                 let converted = self.emit_residual_conversion(conversion, error);
                 let returned = self.ctx.alloc_temp();
                 self.emit_make_variant(returned, result_success_tag() ^ 1, 1, Some("Result"));
                 self.ctx.emit(Instruction::SetVariantData { variant: returned, field: 0, value: converted });
                 emit_residual_return(self, returned, target);
+                if argument != inner_reg { self.ctx.free_temp(argument); }
                 self.ctx.free_temp(error);
                 self.ctx.free_temp(converted);
                 self.ctx.free_temp(returned);
@@ -27022,8 +27036,10 @@ impl VbcCodegen {
                     _ => None,
                 }.ok_or_else(|| CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
                     "no declared conversion from the failure arm into the callable result".into()), span))?;
-                let converted = self.emit_residual_conversion(conversion, inner_reg);
+                let argument = receive_residual(self)?;
+                let converted = self.emit_residual_conversion(conversion, argument);
                 emit_residual_return(self, converted, target);
+                if argument != inner_reg { self.ctx.free_temp(argument); }
                 self.ctx.free_temp(converted);
             }
         }

@@ -2,6 +2,8 @@
 #![cfg(feature = "codegen")]
 #[path = "fixtures/canonical_drop.rs"]
 mod canonical_drop;
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
 
 use std::sync::Arc;
 use verum_common::Text;
@@ -14,6 +16,7 @@ use verum_vbc::{
 
 const DECLARATIONS: &str = r#"
 mount core.base.protocols.Drop;
+mount core.base.result.Result;
 type Count is { value: Int };
 type affine Watch is { counter: &mut Count, digit: Int };
 implement Drop for Watch {
@@ -25,6 +28,13 @@ fn compile(body: &str, bootstrap: bool) -> Result<VbcModule, Text> {
     let ast = Parser::new(&source).parse_module().expect("source grammar");
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("return_transfer"));
     canonical_drop::initialize(&mut codegen);
+    static RESULT: std::sync::OnceLock<VbcModule> = std::sync::OnceLock::new();
+    let result = RESULT.get_or_init(|| {
+        let unit = selected_stdlib::nominal_declaration("base/result.vr", "Result", 1);
+        VbcCodegen::with_config(CodegenConfig::new("core.base.result"))
+            .compile_module(&unit).expect("canonical Result declaration")
+    });
+    codegen.import_archive_module_types(result);
     if bootstrap {
         codegen
             .collect_unit_declarations(&[&ast])
@@ -136,7 +146,6 @@ fn probe() -> Int {
 #[test]
 fn residual_return_releases_owners_on_the_propagating_edge() {
     let source = r#"
-type Result<T, E> is | Ok(T) | Err(E);
 fn source(fail: Bool) -> Result<Int, Int> {
     if fail { Result.Err(7) } else { Result.Ok(8) }
 }
@@ -161,7 +170,6 @@ fn probe() -> Int {
 #[test]
 fn residual_defers_precede_cleanup_in_each_exited_scope() {
     let source = r#"
-type Result<T, E> is | Ok(T) | Err(E);
 fn missing() -> Result<Int, Int> { Result.Err(9) }
 fn guarded(counter: &mut Count) -> Result<Int, Int> {
     let outer: Watch = Watch { counter, digit: 1 };
