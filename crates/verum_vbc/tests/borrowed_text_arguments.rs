@@ -351,3 +351,38 @@ fn reserve_from_tracked_field_preserves_partial_utf8_bytes() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[allow(dead_code)]
+#[path = "fixtures/joined_task.rs"]
+mod joined_task;
+
+#[test]
+fn text_from_evaluates_the_argument_once_with_or_without_a_utf8_constructor() {
+    let source = r#"
+        fn produce(count: &mut Int) -> Text {
+            *count = *count + 1;
+            "a\0λ"
+        }
+        fn selected_copy() -> Int {
+            let mut count = 0;
+            let mut original = Text.from(&produce(&mut count));
+            let saved = Text.from(&original);
+            original = "replacement";
+            let bytes = saved.as_bytes();
+            let lambda = Text.from_char('λ');
+            let encoded = lambda.as_bytes();
+            if count == 1 && bytes.len() == 4 && bytes[0] == 97 && bytes[1] == 0
+                && bytes[2] == 206 && bytes[3] == 187 && encoded.len() == 2
+                && encoded[0] == 206 && encoded[1] == 187 { 73 } else { 0 }
+        }
+    "#;
+    for utf8 in ["", "Text.from_utf8_unchecked"] {
+        let module = joined_task::module_from_units(
+            include_str!("fixtures/text_from_selection.symbols"),
+            "text/text.vr",
+            source,
+            &[("text/text.vr", utf8)],
+        );
+        joined_task::check_both_images(module, "core.text.text.selected_copy", 73);
+    }
+}

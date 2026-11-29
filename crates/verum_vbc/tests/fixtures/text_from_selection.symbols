@@ -1,0 +1,13 @@
+mod.vr
+base/mod.vr Text Result Maybe
+base/maybe.vr Maybe
+base/result.vr Result
+base/protocols.vr From From#from Clone Clone#clone Drop Drop#drop
+base/memory.vr alloc is_null try_alloc
+mem/allocator.vr AllocError AllocError.message cbgr_alloc
+intrinsics/memory.vr null_ptr ptr_is_null ptr_offset
+intrinsics/runtime/mem_raw.vr memset_addr memcpy_addr __load_byte __store_byte load_byte store_byte
+intrinsics/runtime/text.vr text_capacity text_byte_len text_as_bytes text_copy text_release_storage text_adopt_owned char_encode_utf8
+base/iterator.vr range Range Iterator Iterator#next IntoIterator IntoIterator#into_iter IntoIterator@Range<Int>.into_iter Iterator@Range<Int>.next
+base/primitives.vr Char.encode_utf8
+text/text.vr Text Text.new Text.as_bytes Text.from Text.from_char Text.push Text.push_byte Text.grow Text.as_ptr Text.len Text.capacity From@Text.from Clone@Text.clone Drop@Text.drop
