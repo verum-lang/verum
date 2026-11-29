@@ -18,118 +18,25 @@
 )
 module core.base.panic;
 
-// Import intrinsics. `unreachable` is renamed to avoid shadowing
-// our own user-facing `unreachable(msg)` defined below — the
-// intrinsic is the LLVM `unreachable` UB-hint, distinct from the
-// panicking diagnostic surface.
-mount core.intrinsics.{spin_hint, catch_unwind};
-// `unreachable as intrinsic_unreachable` rename dropped per task #11
-// (mount-rename doesn't surface to AOT codegen).  The only call site
-// uses fully-qualified `core.intrinsics.unreachable()` instead.
-// Explicit Result/Ok/Err mounts ensure AOT codegen's catch_unwind
-// internal Result.Ok/Result.Err lookup succeeds — these are
-// implicitly in scope via prelude but the codegen's variant-tag
-// lookup needs them in the local function table.
+mount core.intrinsics.platform.{spin_hint};
+mount core.intrinsics.runtime.os.{exit_process};
+mount core.intrinsics.control.{panic_impl as raise_panic};
 mount core.base.result.{Result, Ok, Err};
-
-// `write_stderr` and `exit_process` were originally mounted mid-file,
-// but the codegen-side mount processing for `panic_impl` (which calls
-// `write_stderr` at line 56) needs the symbols registered BEFORE the
-// function body is compiled. Hoisted to module top so call-sites
-// resolve at codegen time. (#119 audit pass 3 — surfaced as
-// `[lenient] SKIP top-level fn panic_impl (bug-class):
-// undefined function: write_stderr` under VERUM_STRICT_CODEGEN=1.)
-mount core.intrinsics.runtime.os.{write_stderr, exit_process};
-
-// =============================================================================
-// I/O and Process Exit
-// =============================================================================
-//
-
-// `write_stderr` and `exit_process` are resolved through the
-// platform_ir layer of `verum_codegen`: the AOT path emits these
-// as wrappers over libc `write(2, ...)` / `_exit(...)` (POSIX) or
-// kernel32 `WriteFile` / `ExitProcess` (Windows). The interpreter
-// path resolves `verum.io.write_stderr` / `verum.process.exit`
-// through `intrinsics.registry`. No platform-specific extern
-// declarations are needed in this file — the platform shims live
-// at the codegen layer where they belong.
-
-// =============================================================================
-// Panic Functions
-// =============================================================================
+mount core.sys.init.{SysInitPanicInfo, notify_panic_handler};
 
 /// Unconditionally panic with the given message.
 /// This function never returns.
 public fn panic(msg: Text) -> ! {
-    panic_impl(msg, "", 0, 0)
+    panic_at(msg, "", 0, 0)
 }
 
 /// Panic with location information.
 /// Called by the compiler when a panic occurs.
 public fn panic_at(msg: Text, file: Text, line: Int, column: Int) -> ! {
-    panic_impl(msg, file, line, column)
+    let info = SysInitPanicInfo { message: msg, file: file, line: line, column: column };
+    notify_panic_handler(&info);
+    raise_panic(info.message, info.file, info.line, info.column)
 }
-
-/// Internal panic implementation.
-/// Prints the panic message to stderr and exits.
-fn panic_impl(msg: Text, file: Text, line: Int, column: Int) -> ! {
-    // Write panic prefix
-    write_stderr("panic: ");
-    write_stderr(&msg);
-
-    // Write location if available
-    if file.len() > 0 {
-        write_stderr(" at ");
-        write_stderr(&file);
-        write_stderr(":");
-        write_int_stderr(line);
-        write_stderr(":");
-        write_int_stderr(column);
-    }
-
-    write_stderr("\n");
-
-    // Exit with panic code
-    exit_process(101)
-}
-
-/// Write an integer to stderr.
-///
-
-/// Correctly handles `Int.MIN`: `-Int.MIN` overflows back to
-/// `Int.MIN` in two's-complement, so the naïve `let num = -n; while
-/// num > 0 { ... }` silently produces an empty digit run for the
-/// most-negative value. We work in unsigned magnitude (`UInt64`)
-/// so the absolute value of every `Int` is representable.
-fn write_int_stderr(n: Int) {
-    if n == 0 {
-        write_stderr("0");
-        return;
-    }
-
-    if n < 0 { write_stderr("-"); }
-    let mut mag = n.unsigned_abs();
-
-    // Convert to digits (max 20 digits for 64-bit unsigned).
-    let mut buf: [Byte; 20] = [0; 20];
-    let mut i: Int = 19;
-
-    while mag > 0_u64 {
-        buf[i] = ('0' as Byte) + ((mag % 10_u64) as Byte);
-        mag = mag / 10_u64;
-        i = i - 1;
-    }
-
-    // Write digits as slice
-    let start = i + 1;
-    let digit_slice = &buf[start..20];
-    let digit_str = Text.from_utf8_unchecked(digit_slice);
-    write_stderr(&digit_str);
-}
-
-// (write_stderr + exit_process mounts hoisted to module top — see
-// the lengthy explanation there on the codegen ordering issue.)
 
 /// Panic with a formatted message.
 public fn panic_fmt(args: FormatArgs) -> ! {
@@ -362,7 +269,7 @@ public fn todo(msg: Text = "not yet implemented") -> ! {
 
 /// Print a debug message to stderr.
 public fn debug_print(msg: &Text) {
-    write_stderr(msg);
+    core.io.stdio.eprint(msg);
 }
 
 /// Print a value using its Debug implementation.
@@ -475,9 +382,7 @@ public type CatchResult<T> is Result<T, PanicInfo>;
 /// Attempt to run a function, catching any panic.
 /// Returns Result.Ok(res) if successful, Result.Err(panic_info) if a panic occurred.
 @intrinsic("catch_unwind")
-public fn catch_unwind<T, F: fn() -> T>(f: F) -> Result<T, PanicInfo> {
-    @vbc(CATCH_UNWIND, f)
-}
+public fn catch_unwind<T, F: fn() -> T>(f: F) -> Result<T, PanicInfo>;
 
 /// Resume an unwinding panic, preserving its full provenance.
 ///
@@ -489,8 +394,8 @@ public fn catch_unwind<T, F: fn() -> T>(f: F) -> Result<T, PanicInfo> {
 /// sub-program's failure point becomes harder to bisect.
 public fn resume_unwind(panic_info: PanicInfo) -> ! {
     match panic_info.location {
-        Maybe.Some(loc) => panic_at(panic_info.message, loc.file, loc.line, loc.column),
-        Maybe.None => panic(panic_info.message),
+        Maybe.Some(loc) => raise_panic(panic_info.message, loc.file, loc.line, loc.column),
+        Maybe.None => raise_panic(panic_info.message, "", 0, 0),
     }
 }
 

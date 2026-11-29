@@ -342,46 +342,17 @@ fn shutdown_allocator() {
 // Step 4: Panic Handler Initialization
 // =============================================================================
 
-/// Default panic handler that writes to stderr and aborts.
+/// Write the default diagnostic at the point where the panic begins.
 fn default_panic_handler(info: &SysInitPanicInfo) {
-    // Write panic message to stderr
-    let msg = f"panic: {info.message}\n";
-
-    @cfg(target_os = "linux")
-    {
-        let bytes = msg.as_bytes();
-        super.linux.syscall.write(2, bytes.as_ptr(), bytes.len());
-        super.linux.syscall.exit_group(1);
-    }
-
-    @cfg(target_os = "macos")
-    {
-        // `sys.darwin` deliberately does NOT re-export `write` — the
-        // module says so in place: a bare, method-name-shaped alias
-        // shadows user methods at VBC dispatch. Naming the real
-        // function is the point of that rule, not an inconvenience.
-        let bytes = msg.as_bytes();
-        let _ = super.darwin.libsystem.safe_write_raw(
-            FileDesc(2), bytes.as_ptr(), bytes.len());
-        super.darwin.libsystem.safe_exit(1);
-    }
-
-    @cfg(target_os = "windows")
-    {
-        // Write to stderr handle
-        super.windows.write_stderr(&msg);
-        super.windows.ExitProcess(1);
-    }
-
-    @cfg(runtime = "embedded")
-    {
-        // Embedded: infinite loop (watchdog will reset)
-        loop { spin_hint(); }
-    }
+    let message = if info.file.len() == 0 {
+        f"panic: {info.message}\n"
+    } else {
+        f"panic: {info.message} at {info.file}:{info.line}:{info.column}\n"
+    };
+    core.io.stdio.eprint(&message);
 }
 
-/// Current panic handler.
-static mut PANIC_HANDLER: fn(&SysInitPanicInfo) = default_panic_handler;
+static mut PANIC_HANDLER: Maybe<fn(&SysInitPanicInfo)> = Maybe.None;
 
 /// Panic information passed to handler.
 public type SysInitPanicInfo is {
@@ -400,7 +371,7 @@ fn init_panic_handler() -> Result<(), InitError> {
         if INIT_PANIC_HANDLER_INITIALIZED {
             return Result.Ok(());
         }
-        PANIC_HANDLER = default_panic_handler;
+        PANIC_HANDLER = Maybe.None;
         INIT_PANIC_HANDLER_INITIALIZED = true;
     }
     Result.Ok(())
@@ -408,6 +379,7 @@ fn init_panic_handler() -> Result<(), InitError> {
 
 fn shutdown_panic_handler() {
     unsafe {
+        PANIC_HANDLER = Maybe.None;
         INIT_PANIC_HANDLER_INITIALIZED = false;
     }
 }
@@ -426,10 +398,30 @@ fn shutdown_panic_handler() {
 
 /// The handler must not panic itself (double-panic is undefined behavior).
 public unsafe fn set_panic_handler(handler: fn(&SysInitPanicInfo)) {
-    PANIC_HANDLER = handler;
+    PANIC_HANDLER = Maybe.Some(handler);
 }
 
-/// Trigger a panic with the given message.
+// Keep an independent owner until a running handler returns. The handler may
+// install a replacement or shut down the runtime from inside its callback.
+fn current_panic_handler() -> Maybe<fn(&SysInitPanicInfo)> {
+    unsafe {
+        match PANIC_HANDLER {
+            Maybe.Some(handler) => Maybe.Some(handler),
+            Maybe.None => Maybe.None,
+        }
+    }
+}
+
+/// Invoke the installed hook once. The fatal platform entry also uses the
+/// return value to select its exit status after reporting.
+pub(in core) fn notify_panic_handler(info: &SysInitPanicInfo) -> Bool {
+    match current_panic_handler() {
+        Maybe.Some(handler) => { handler(info); true }
+        Maybe.None => { default_panic_handler(info); false }
+    }
+}
+
+/// Trigger a fatal platform panic with the given message.
 ///
 
 /// This is called by the panic() built-in function.
@@ -443,29 +435,11 @@ public fn panic_impl(message: Text, file: Text, line: Int, column: Int) -> ! {
         column: column,
     };
 
-    unsafe {
-        (PANIC_HANDLER)(&info);
-    }
-
-    // If handler returns (it shouldn't), abort
-    @cfg(target_os = "linux")
-    { super.linux.syscall.exit_group(134); }  // SIGABRT
-
-    @cfg(target_os = "macos")
-    { super.darwin.libsystem.safe_exit(134); }
-
-    @cfg(target_os = "windows")
-    { super.windows.ExitProcess(134); }
+    let code = if notify_panic_handler(&info) { 134 } else { 1 };
 
     @cfg(runtime = "embedded")
     { loop { spin_hint(); } }
-
-    // No @cfg block matched: panic_impl has nowhere to abort to on
-    // this target. Surface a descriptive message so a future cross-
-    // compile to a target without an exit-syscall lowering shows the
-    // failing function in the crash dump rather than the generic
-    // "entered unreachable code".
-    unreachable("panic_impl: no exit-process lowering for this target OS")
+    core.intrinsics.runtime.os.exit_process(code)
 }
 
 // =============================================================================

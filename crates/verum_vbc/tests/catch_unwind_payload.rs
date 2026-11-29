@@ -345,3 +345,25 @@ fn incompatible_catch_location_and_older_panic_wire_are_rejected() {
     let legacy = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
     assert_eq!(run(legacy).1.try_as_i64(), Some(71));
 }
+
+#[path = "fixtures/public_panic.rs"]
+mod public_panic;
+
+#[test]
+fn public_panic_hook_and_resume_preserve_the_original_owner() {
+    let original = public_panic::program(include_str!("fixtures/public_panic.vr"));
+    let bytes = verum_vbc::serialize::serialize_module(&original).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [original, wire] {
+        for (name, result) in [("default_entry", 74), ("no_site_entry", 75), ("cleared_entry", 76), ("captured_entry", 77), ("main", 73)] {
+            let mut vm = Interpreter::try_new_validated(module.clone().into()).unwrap();
+            vm.run_global_ctors().unwrap();
+            let entry = module.find_function_by_name(&format!("app.panic_probe.{name}")).unwrap();
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(result), "{name}");
+        }
+        let fatal = module.find_function_by_name("app.panic_probe.fatal_entry").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert!(matches!(vm.execute_function(fatal), Err(heap::InterpreterError::ProcessExit(134))));
+    }
+}

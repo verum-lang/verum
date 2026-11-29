@@ -1,0 +1,88 @@
+module app.panic_probe;
+mount core.base.protocols.Drop;
+mount core.base.panic.{panic, panic_at, catch_unwind, resume_unwind, matches_site_for_test};
+mount core.sys.init.{SysInitPanicInfo, set_panic_handler, clear_hook_for_test, panic_impl as fatal_panic};
+
+static mut CALLS: Int = 0;
+
+fn hook(info: &SysInitPanicInfo) {
+    if info.message == "исходная паника" && info.file == "сквозной.vr" && info.line == 37 && info.column == 11 {
+        unsafe { CALLS = CALLS + 1; }
+    } else {
+        unsafe { CALLS = 99; }
+    }
+}
+
+fn main() -> Int {
+    unsafe { set_panic_handler(hook); }
+    let first = catch_unwind(|| { panic_at("исходная паника", "сквозной.vr", 37, 11); 0 });
+    match first {
+        Result.Err(info) => {
+            let second = catch_unwind(|| { resume_unwind(info); 0 });
+            match second {
+                Result.Err(again) => {
+                    if unsafe { CALLS } != 1 { return 30; }
+                    if *again.message() != "исходная паника" { return 31; }
+                    if !matches_site_for_test(&again, "сквозной.vr", 37, 11) { return 32; }
+                    73
+                }
+                Result.Ok(_) => 33,
+            }
+        }
+        Result.Ok(_) => 34,
+    }
+}
+
+fn fatal_entry() -> Int {
+    unsafe { set_panic_handler(hook); }
+    let caught = catch_unwind(|| { fatal_panic("исходная паника", "сквозной.vr", 37, 11); 0 });
+    19
+}
+
+fn default_entry() -> Int {
+    match catch_unwind(|| { panic_at("обычная паника", "файл проверки.vr", 47, 5); 0 }) {
+        Result.Err(info) => if *info.message() == "обычная паника" { 74 } else { 35 },
+        Result.Ok(_) => 36,
+    }
+}
+
+fn no_site_entry() -> Int {
+    match catch_unwind(|| { panic("без позиции"); 0 }) {
+        Result.Err(info) => if *info.message() == "без позиции" && info.location() is Maybe.None { 75 } else { 37 },
+        Result.Ok(_) => 38,
+    }
+}
+
+
+fn cleared_entry() -> Int {
+    clear_hook_for_test();
+    unsafe { set_panic_handler(hook); }
+    let first = catch_unwind(|| { panic_at("исходная паника", "сквозной.vr", 37, 11); 0 });
+    clear_hook_for_test();
+    if first is Result.Err(_) && default_entry() == 74 && unsafe { CALLS } == 1 { 76 } else { 39 }
+}
+
+static mut RETIRED: Int = 0;
+type Marker is { line: Int };
+implement Drop for Marker {
+    fn drop(&mut self) { unsafe { RETIRED = RETIRED + 1; } }
+}
+
+fn install_captured_hook(line: Int) {
+    let marker = Marker { line };
+    let callback: fn(&SysInitPanicInfo) = |info: &SysInitPanicInfo| {
+        clear_hook_for_test();
+        if info.line == marker.line && info.message == "исходная паника" && unsafe { RETIRED } == 1 {
+            unsafe { CALLS = CALLS + 1; }
+        }
+    };
+    unsafe { set_panic_handler(callback); }
+}
+
+fn captured_entry() -> Int {
+    install_captured_hook(37);
+    let first = catch_unwind(|| { panic_at("исходная паника", "сквозной.vr", 37, 11); 0 });
+    if first is Result.Err(_) && unsafe { RETIRED } == 2 && unsafe { CALLS } == 1 && default_entry() == 74 {
+        77
+    } else { 40 }
+}

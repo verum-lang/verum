@@ -1,4 +1,8 @@
 //! T1536: explicit Panic uses the configured common runtime policy.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "support/source_image.rs"]
+mod source_image;
 use verum_codegen::llvm::context::FunctionContext;
 use verum_codegen::llvm::instruction::lower_instruction;
 use verum_codegen::llvm::vbc_lowering::{LoweringConfig, PanicStrategy, VbcToLlvmLowering};
@@ -29,11 +33,15 @@ fn assert_try_begin_returns_twice(triple: &str, callee_name: &str, predeclare: b
     vbc.add_function(function);
     let config = LoweringConfig::new("try_begin_contract").with_target(triple);
     let mut lowering = VbcToLlvmLowering::new(&context, config);
-    lowering.module().add_function(
+    let ordinary = lowering.module().add_function(
         "unmarked_internal",
         context.i32_type().fn_type(&[], false),
         None,
     );
+    let entry = context.append_basic_block(ordinary, "entry");
+    let builder = context.create_builder();
+    builder.position_at_end(entry);
+    builder.build_return(Some(&context.i32_type().const_int(47, false))).unwrap();
     if predeclare {
         lowering.module().add_function(
             callee_name,
@@ -92,13 +100,9 @@ fn assert_try_begin_returns_twice(triple: &str, callee_name: &str, predeclare: b
         assert!(module.get_function("_setjmp").is_none());
         assert!(module.get_function("longjmp").is_none());
     }
-    assert!(
-        module
-            .get_function("unmarked_internal")
-            .expect("negative control")
-            .count_basic_blocks()
-            > 0
-    );
+    let ordinary = module.get_function("unmarked_internal").expect("negative control");
+    assert!(ordinary.get_enum_attribute(AttributeLoc::Function, kind).is_none());
+    assert!(ordinary.print_to_string().to_string().contains("ret i32 47"));
 }
 
 #[test]
@@ -261,27 +265,21 @@ fn native_process(
     strategy: PanicStrategy,
     trace_releases: bool,
 ) -> std::process::Output {
+    let ast = verum_fast_parser::Parser::new(source).parse_module().unwrap();
+    let module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    native_image(module, strategy, trace_releases)
+}
+
+#[cfg(target_os = "macos")]
+fn native_image(module: verum_vbc::VbcModule, strategy: PanicStrategy, trace_releases: bool) -> std::process::Output {
     use std::process::Command;
-    use verum_fast_parser::Parser;
     use verum_llvm::OptimizationLevel;
     use verum_llvm::targets::{CodeModel, FileType, RelocMode, TargetMachine};
-    use verum_vbc::{
-        codegen::VbcCodegen, deserialize::deserialize_module_validated, serialize::serialize_module,
-    };
+    use verum_vbc::{deserialize::deserialize_module_validated, serialize::serialize_module};
 
     Target::initialize_native(&InitializationConfig::default()).unwrap();
-    let module = VbcCodegen::new()
-        .compile_module(&Parser::new(source).parse_module().unwrap())
-        .unwrap();
-    let mut wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
-    for function in &mut wire.functions {
-        let start = function.bytecode_offset as usize;
-        let end = start + function.bytecode_length as usize;
-        let mut instructions =
-            verum_vbc::bytecode::decode_instructions(&wire.bytecode[start..end]).unwrap();
-        verum_vbc::bytecode::jump_offsets_to_instr_indices(&mut instructions);
-        function.instructions = Some(instructions);
-    }
+    let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    let wire = source_image::specialize(wire);
     let context = Context::create();
     let mut config = LoweringConfig::debug("panic_value").with_debug_info(false);
     config.panic_strategy = strategy;
@@ -439,4 +437,39 @@ fn native_located_panic_preserves_fields_and_keeps_exit_fatal() {
         let result = native_process(&selected, policy, false);
         assert_eq!(result.status.code(), Some(expected), "{entry}: {}", String::from_utf8_lossy(&result.stderr));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[path = "../../verum_vbc/tests/fixtures/public_panic.rs"]
+mod public_panic;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn public_panic_handler_notifies_once_and_fatal_entry_terminates() {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../verum_vbc/tests/fixtures/public_panic.vr"),
+    ).unwrap();
+    let renamed = source.replace("fn main()", "fn recover_entry()");
+    let mut failures = verum_common::List::new();
+    for (entry, policy, expected) in [
+        ("recover_entry", PanicStrategy::Unwind, 73),
+        ("recover_entry", PanicStrategy::Abort, 101),
+        ("fatal_entry", PanicStrategy::Unwind, 134),
+        ("default_entry", PanicStrategy::Unwind, 74),
+        ("no_site_entry", PanicStrategy::Unwind, 75),
+        ("cleared_entry", PanicStrategy::Unwind, 76),
+        ("captured_entry", PanicStrategy::Unwind, 77),
+    ] {
+        let module = public_panic::program(&format!("{renamed}\nfn main()->Int {{ {entry}() }}"));
+        let out = native_image(module, policy, false);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(expected) {
+            failures.push(format!("{entry} returned {:?}, expected {expected}: {stderr}", out.status.code()));
+        } else if matches!(entry, "default_entry" | "cleared_entry" | "captured_entry") {
+            assert_eq!(stderr, "panic: обычная паника at файл проверки.vr:47:5\n");
+        }
+        if entry == "no_site_entry" { assert_eq!(stderr, "panic: без позиции\n"); }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }

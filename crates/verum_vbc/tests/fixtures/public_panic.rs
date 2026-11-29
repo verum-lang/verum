@@ -1,0 +1,54 @@
+#[path = "../support/selected_stdlib.rs"]
+mod selected_stdlib;
+
+pub fn program(probe: &str) -> verum_vbc::VbcModule {
+    use verum_ast::{FileId, cfg::TargetConfig};
+    use verum_fast_parser::FastParser;
+    use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
+
+    let sources = [
+        ("base/maybe.vr", "Maybe Maybe<T>.as_ref"),
+        ("base/protocols.vr", "Drop Drop.drop"),
+        ("base/result.vr", "Result"),
+        ("base/panic.vr", "panic panic_at resume_unwind catch_unwind PanicInfo PanicInfo.message PanicInfo.location Location"),
+        ("sys/init.vr", "PANIC_HANDLER INIT_PANIC_HANDLER_INITIALIZED SysInitPanicInfo set_panic_handler shutdown_panic_handler current_panic_handler notify_panic_handler default_panic_handler panic_impl"),
+        ("intrinsics/control.vr", "panic_impl"),
+        ("intrinsics/runtime/os.vr", "exit_process"),
+        ("io/stdio.vr", "eprint"),
+        ("sys/common.vr", "FileDesc FileDesc.as_raw OSError OSError.new"),
+        ("sys/darwin/libsystem.vr", "write __error errno errno_to_message safe_write"),
+        ("sys/darwin/errno.vr", "*const errno_name"),
+        ("text/text.vr", "Text Text.len Text.as_bytes"),
+        ("collections/slice.vr", "[T].len [T].as_ptr"),
+        ("intrinsics/mod.vr", ""),
+        ("intrinsics/memory.vr", "slice_len slice_as_ptr"),
+        ("intrinsics/runtime/text.vr", "text_byte_len text_as_bytes"),
+    ];
+    let mut units: verum_common::List<_> = sources.iter().enumerate().map(|(i, (p, names))|
+        selected_stdlib::source_unit(p, names, i)).collect();
+    let client = FastParser::new().parse_module_str(probe, FileId::new(100)).unwrap();
+    units.push(client);
+    // Exercise the actual private lifecycle entry without starting another OS heap.
+    units.push(FastParser::new().parse_module_str(
+        "module core.sys.init; public fn clear_hook_for_test() { shutdown_panic_handler(); }",
+        FileId::new(101)).unwrap());
+    // The public location accessor lends the private source coordinates.
+    units.push(FastParser::new().parse_module_str(
+        r#"module core.base.panic;
+        public fn matches_site_for_test(info: &PanicInfo, file: Text, line: Int, column: Int) -> Bool {
+            match info.location() {
+                Maybe.Some(site) => site.file == file && site.line == line && site.column == column,
+                Maybe.None => false,
+            }
+        }"#,
+        FileId::new(102)).unwrap());
+    let units: verum_common::List<_> = units.iter().collect();
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("").with_target(TargetConfig::macos_aarch64()));
+    compiler.initialize();
+    compiler.collect_unit_declarations(&units).unwrap();
+    compiler.resolve_pending_imports();
+    compiler.compile_unit_items(&units, ItemFailurePolicy::Strict).unwrap();
+    let mut module = compiler.finalize_module().unwrap();
+    module.resolve_protocol_dispatch();
+    module
+}
