@@ -330,7 +330,7 @@ pub(crate) struct ReferentOverwrite {
 pub(crate) enum OverwriteProjection {
     Fields(List<Text>),
     WholeReceiver,
-    SliceElement,
+    IndexedElement,
 }
 
 /// One call's fresh body and obligations. All fields use the same simultaneous

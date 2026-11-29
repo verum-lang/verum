@@ -441,3 +441,30 @@ fn an_invalid_declaring_extent_cannot_use_the_consumers_constant() {
         assert!(errors.iter().any(|error| error.contains("array length")), "{owner}: {errors:?}");
     }
 }
+
+#[test]
+fn indexed_receiver_replacement_uses_the_selected_output_independently_of_the_key() {
+    let declarations = r#"
+        mount core.base.protocols.{Index, IndexMut};
+        type Table<K, V> is { entry: V };
+        implement<K,V> Index<K> for Table<K,V> {
+            type Output = V;
+            fn index(&self, key: K) -> &V { &self.entry }
+        }
+        implement<K,V> IndexMut<K> for Table<K,V> {
+            fn index_mut(&mut self, key: K) -> &mut V { &mut self.entry }
+        }
+        implement<K,V> Table<K,V> {
+            fn replace_at(&mut self, key: K, next: V) { self[key] = next; }
+        }
+        type linear Ticket is { id: Int };
+    "#;
+    let providers = [("core.base.protocols", r#"
+        public type Index<K> is protocol { type Output; fn index(&self, key: K) -> &Self.Output; };
+        public type IndexMut<K> is protocol extends Index<K> { fn index_mut(&mut self, key: K) -> &mut Self.Output; };
+    "#)];
+    let ok = check(&format!("{declarations} fn update(t: &mut Table<Int, Bool>) {{ t.replace_at(1, true); }}"), &providers);
+    assert!(ok.is_empty(), "{ok:?}");
+    let linear = check(&format!("{declarations} fn lose(t: &mut Table<Int, Ticket>, next: Ticket) {{ t.replace_at(1, next); }}"), &providers);
+    assert!(linear.iter().any(|e| e.contains("overwrite") && e.contains("linear")), "{linear:?}");
+}

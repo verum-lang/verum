@@ -28,9 +28,12 @@ impl TypeChecker {
         let mut field = self.unifier.apply(&write.owner);
         let fields = match &write.projection {
             OverwriteProjection::WholeReceiver => return Some(field),
-            OverwriteProjection::SliceElement => {
-                let Type::Slice { element } = field else { return None; };
-                return Some(*element);
+            OverwriteProjection::IndexedElement => {
+                if let Some(element) = self.declared_list_element(&field) {
+                    return Some(element);
+                }
+                return self.protocol_checker.read().resolve_index_protocol(&field)
+                    .map(|selected| self.unifier.apply(&selected.output));
             }
             OverwriteProjection::Fields(fields) => fields,
         };
@@ -234,7 +237,6 @@ impl TypeChecker {
 /// An unrecognized place or nested callable retains its ordinary body check.
 pub(super) fn receiver_writes(
     function: &verum_ast::FunctionDecl,
-    owner: &Type,
 ) -> List<(Span, OverwriteProjection)> {
     use verum_ast::{Block, Expr, ExprKind, FunctionParamKind, PathSegment, StmtKind, UnOp, decl::FunctionBody};
     enum Scope<'a> { Expr(&'a Expr), Block(&'a Block) }
@@ -265,8 +267,7 @@ pub(super) fn receiver_writes(
                 ExprKind::Binary { op, left, .. } if op.is_assignment() => {
                     let (base, projection) = match &left.kind {
                         ExprKind::Unary { op: UnOp::Deref, expr } => (expr, OverwriteProjection::WholeReceiver),
-                        ExprKind::Index { expr, .. } if matches!(owner, Type::Slice { .. }) =>
-                            (expr, OverwriteProjection::SliceElement),
+                        ExprKind::Index { expr, .. } => (expr, OverwriteProjection::IndexedElement),
                         _ => continue,
                     };
                     if let ExprKind::Path(path) = &base.kind
