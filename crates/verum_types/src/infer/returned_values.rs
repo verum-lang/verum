@@ -1736,6 +1736,9 @@ impl TypeChecker {
     }
 
     pub(super) fn has_builtin_cleanup(&self, ty: &Type) -> bool {
+        if let Type::Var(var) = ty {
+            return self.has_integer_representation_bound(*var);
+        }
         let primitive = ty.primitive_name().or_else(|| {
             if !self.has_registered_scalar_storage(ty) { return None; }
             match ty {

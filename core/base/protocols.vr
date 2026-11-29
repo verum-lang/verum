@@ -1245,6 +1245,8 @@ implement Atomic for Bool   {}
 // =============================================================================
 
 /// Marker protocol for integer arithmetic, independently of atomic support.
+/// Implementations require a primitive integer representation. Transparent
+/// aliases retain the Integer membership of their target.
 ///
 
 /// Types implementing both Integer and Atomic can use fetch-and-modify atomics:

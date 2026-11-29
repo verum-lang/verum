@@ -26,6 +26,7 @@ mod implementation_match;
 mod type_authority;
 pub(crate) use implementation_match::{ConstraintEnvironment, inherent_receiver_view};
 pub(crate) use type_authority::DeclarationHeads;
+pub(crate) const MACHINE_INTEGER_PROTOCOL: &str = "core.base.protocols.Integer";
 #[path = "protocol_obligations.rs"]
 mod obligations;
 pub use associated_assignment::AssociatedTypeAssignment;
@@ -5461,6 +5462,17 @@ impl ProtocolChecker {
         // The protocol identity is the same one used by check_overlap.
         // Only proven disjoint nominal target constructors are filtered out.
         let protocol_identity = self.make_protocol_key(&impl_.protocol);
+        // Integer operations use the primitive representation directly. The
+        // declaration and its aliases own that representation in every mode.
+        if protocol_identity == MACHINE_INTEGER_PROTOCOL
+            && !self.resolve_alias_head(&impl_.for_type).and_then(|target|
+                self.builtin_source_receiver_name(&target)
+            ).is_some_and(|name| verum_common::well_known_types::type_names::is_integer_type(&name))
+        {
+            return Err(CoherenceError::InvalidIntegerRepresentation {
+                for_type: impl_.for_type.to_text(),
+            });
+        }
         match self.coherence_mode {
             CoherenceMode::Strict => {
                 // Current behaviour — both checks are hard errors.
@@ -13625,6 +13637,8 @@ impl ConformanceError {
 /// Protocol system: method resolution, associated types, default implementations, protocol objects (&dyn Protocol) — .6 - Coherence Rules (lines 10746-10966)
 #[derive(Debug, Clone)]
 pub enum CoherenceError {
+    /// Machine arithmetic requires the canonical integer carrier.
+    InvalidIntegerRepresentation { for_type: Text },
     /// Orphan rule violation: neither protocol nor type is local to current cog
     /// Protocol coherence orphan rules: local protocol + foreign type OK, foreign protocol + local type OK, foreign protocol + foreign type NOT OK. Type parameters make the implementing type local.
     OrphanRuleViolation {
@@ -13651,6 +13665,9 @@ pub enum CoherenceError {
 impl std::fmt::Display for CoherenceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            CoherenceError::InvalidIntegerRepresentation { for_type } => {
+                write!(f, "{MACHINE_INTEGER_PROTOCOL} requires a primitive integer representation, found `{for_type}`")
+            }
             CoherenceError::OrphanRuleViolation {
                 protocol,
                 for_type,

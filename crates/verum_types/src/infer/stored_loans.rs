@@ -212,6 +212,21 @@ impl TypeChecker {
         })
     }
 
+    /// Every implementation of the canonical Integer protocol has a primitive
+    /// integer carrier. A lexical premise about this exact binder extends
+    /// that fact to its generic body.
+    pub(super) fn has_integer_representation_bound(&self, var: crate::ty::TypeVar) -> bool {
+        use crate::protocol::{MACHINE_INTEGER_PROTOCOL, ProtocolBound, WhereClause};
+        if !self.unifier.is_rigid(var) { return false; }
+        let Some(bounds) = self.type_var_bounds.get(&var) else { return false; };
+        let ty = Type::Var(var);
+        let premise = WhereClause { ty: ty.clone(), bounds: bounds.clone() };
+        let integer = ProtocolBound::object(MACHINE_INTEGER_PROTOCOL);
+        self.protocol_checker.read()
+            .bound_follows_from_assumptions(&ty, &integer, std::slice::from_ref(&premise))
+            .unwrap_or(false)
+    }
+
     fn stored_loan_shape(&self, ty: &Type, inspection: LoanInspection) -> bool {
         if let Some(present) = immediate(ty, inspection) {
             return present;
@@ -241,6 +256,7 @@ impl TypeChecker {
                 scope: node.scope,
             };
             match node.ty {
+                Type::Var(var) if self.has_integer_representation_bound(*var) => continue,
                 Type::Reference { mutable: true, inner }
                 | Type::CheckedReference { mutable: true, inner }
                 | Type::UnsafeReference { mutable: true, inner }

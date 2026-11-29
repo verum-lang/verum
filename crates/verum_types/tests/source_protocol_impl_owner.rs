@@ -148,6 +148,49 @@ fn check(consumer: &str, modules: &[(&str, &str)]) -> (TypeChecker, List<Text>) 
 }
 
 #[test]
+fn machine_integer_membership_uses_the_language_carrier() {
+    let arithmetic = r#"
+        public type Integer is protocol {};
+        implement Integer for Int {}
+        implement Integer for UInt8 {}
+        implement Integer for UInt128 {}
+    "#;
+    let providers = [("core.base.protocols", arithmetic)];
+    let (_, errors) = check(r#"
+        mount core.base.protocols.Integer;
+        type Word is UInt128;
+        fn read<T: Integer>(x: T, action: fn(T)) -> T { action(x); x }
+        fn forwarded<T: Integer>(x: T, action: fn(T)) -> T { read(x, action) }
+        fn word(x: Word) -> Word { forwarded(x, |unused| {}) }
+        fn byte(x: UInt8) -> UInt8 { read(x, |unused| {}) }
+    "#, &providers);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    for (declaration, implementation) in [
+        ("type Packet is { value: Int };", "implement Integer for Packet {}"),
+        ("type UInt8 is { value: Int };", "implement Integer for UInt8 {}"),
+        ("", "implement Integer for Float {}"),
+        ("", "implement<T> Integer for T {}"),
+    ] {
+        let (_, errors) = check(
+            &format!("mount core.base.protocols.Integer; {declaration} {implementation}"), &providers,
+        );
+        assert!(errors.iter().any(|error| error.contains("primitive integer representation")),
+            "{implementation}: {errors:?}");
+    }
+    let (_, errors) = check(r#"
+        type Integer is protocol {};
+        type Packet is { value: Int };
+        implement Integer for Packet {}
+        fn marker<T: Integer>(x: T, action: fn(T)) -> T { action(x); x }
+    "#, &[]);
+    assert!(errors.iter().any(|error| error.contains("UnverifiedPayloadLoan")),
+        "{errors:?}");
+    assert!(!errors.iter().any(|error| error.contains("primitive integer representation")),
+        "{errors:?}");
+}
+
+#[test]
 fn nested_record_field_dispatch_preserves_its_declared_owner() {
     let modules = [
         ("demo.model", r#"
