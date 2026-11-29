@@ -209,12 +209,7 @@ pub async fn watch_native(pattern: &Text)
 
         return Result.Ok(WatchHandle {
             receiver: rx,
-            job: JobHandle {
-                inner:   task,
-                cancel,
-                command: f"watch_native({pattern})",
-                grace:   Duration.from_millis(1000),
-            },
+            job: JobHandle.from_task(task, cancel, f"watch_native({pattern})"),
         });
     }
     @cfg(target_os = "windows")
@@ -290,12 +285,7 @@ pub async fn watch_with(
 
     Result.Ok(WatchHandle {
         receiver: rx,
-        job: JobHandle {
-            inner:   task,
-            cancel,
-            command: f"watch({pattern})",
-            grace:   Duration.from_millis(1000),
-        },
+        job: JobHandle.from_task(task, cancel, f"watch({pattern})"),
     })
 }
 

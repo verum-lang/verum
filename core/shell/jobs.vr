@@ -35,83 +35,101 @@ module core.shell.jobs;
 mount core.{List, Text};
 mount core.base.{Maybe, Result};
 mount core.base.protocols.{Display, Debug, Clone};
-mount core.async.task.{JoinHandle, JoinError, spawn};
-mount core.async.cancellation.{CancellationToken, CancellationTokenSource, CancelReason};
+mount core.async.task.{JoinHandle, JoinError};
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.async.cancellation.CancellationTokenSource;
 mount core.async.nursery.{TaskHandle, Nursery, NurseryOptions, NurseryErrorBehavior};
 mount core.time.duration.{Duration};
-mount core.shell.exec.{sh, sh_check, sh_with_cancel};
+mount core.shell.exec.{JobCancellation, background_process, sh_check};
 mount core.shell.result.{ShellResult, ShellError};
 
 // =============================================================================
 // JobHandle — a running shell command
 // =============================================================================
 
+type JobStop is Process(JobCancellation) | Stream(CancellationTokenSource);
+
+implement JobStop {
+    fn cancel(&self) {
+        match self {
+            JobStop.Process(signal) => signal.cancel(),
+            JobStop.Stream(token) => token.cancel(),
+        }
+    }
+}
+
 public type JobHandle is {
-    /// Inner async task. Only the resolution matters; we don't expose the
-    /// task surface directly to keep the contract focused on Result.
-    inner: JoinHandle<Result<ShellResult, ShellError>>,
-    /// Source of cancellation for this specific job. Calling `kill()` /
-    /// `terminate()` triggers it.
-    cancel: CancellationTokenSource,
-    /// Diagnostic — the command line as dispatched.
+    completion: JobWait,
+    cancel: JobStop,
+}
+
+/// Drives a job to its terminal shell result through the caller's scheduler.
+public type JobWait is {
+    task: JoinHandle<Result<ShellResult, ShellError>>,
     command: Text,
 }
 
-implement JobHandle {
-    public(super) fn from_task(
-        inner: JoinHandle<Result<ShellResult, ShellError>>, cancel: CancellationTokenSource, command: Text,
-    ) -> JobHandle {
-        JobHandle { inner, cancel, command }
-    }
+implement Future for JobWait {
+    type Output = Result<ShellResult, ShellError>;
 
-    /// Awaits the job to completion. Returns the typed result or error.
-    public async fn wait(self) -> Result<ShellResult, ShellError> {
-        match self.inner.await {
-            Result.Ok(r)  => r,
-            Result.Err(e) => Result.Err(ShellError.SpawnFailed {
-                command: self.command,
-                reason:  match e {
-                    JoinError.Panicked  => "task panicked",
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<ShellResult, ShellError>> {
+        match self.task.poll(cx) {
+            Poll.Pending => Poll.Pending,
+            Poll.Ready(Result.Ok(result)) => Poll.Ready(result),
+            Poll.Ready(Result.Err(error)) => Poll.Ready(Result.Err(ShellError.SpawnFailed {
+                command: self.command.clone(),
+                reason: match error {
+                    JoinError.Panicked => "task panicked",
                     JoinError.Cancelled => "task cancelled",
                 },
-            }),
+            })),
         }
     }
+}
 
-    /// Sends SIGTERM, waits up to `grace` for clean exit, then SIGKILL.
-    /// Returns the eventual result (typically `Result.Err(Cancelled)`).
-    public async fn kill(self) -> Result<ShellResult, ShellError> {
-        self.cancel.cancel_with(CancelReason.Cancelled);
-        self.wait().await
+implement JobHandle {
+    public(in super) fn from_task(
+        inner: JoinHandle<Result<ShellResult, ShellError>>, cancel: CancellationTokenSource, command: Text,
+    ) -> JobHandle {
+        JobHandle { completion: JobWait { task: inner, command }, cancel: JobStop.Stream(cancel) }
+    }
+
+    /// Observe completion, including the exit status of a nonzero exit.
+    public fn wait(self) -> JobWait { self.completion }
+
+    /// Request cancellation now. Poll the returned future to observe child cleanup.
+    public fn kill(self) -> JobWait {
+        self.cancel.cancel();
+        self.completion
     }
 
     /// True if the underlying task has resolved.
-    public fn is_finished(&self) -> Bool { self.inner.is_finished() }
+    public fn is_finished(&self) -> Bool { self.completion.task.is_finished() }
 
     /// Underlying command line. Useful for logging.
-    public fn command(&self) -> &Text { &self.command }
+    public fn command(&self) -> &Text { &self.completion.command }
 }
 
 // =============================================================================
 // background() — fire-and-keep-handle
 // =============================================================================
 
-/// Spawns a shell command and returns a `JobHandle`. The handle must be
-/// `await()`ed (or `kill()`ed) eventually — `JobHandle` is `@must_consume`.
-public fn background(cmd_text: &Text) -> JobHandle {
-    background_with_grace(cmd_text, Duration.from_millis(5000))
+/// Schedule a shell command on the active runtime. Use the handle to wait or cancel.
+public fn background(command: Text) -> JobHandle {
+    background_with_grace(command, Duration.from_millis(5000))
 }
 
 /// Variant that lets the caller pick the SIGTERM→SIGKILL grace window.
-public fn background_with_grace(cmd_text: &Text, grace: Duration)
-    -> JobHandle
+public fn background_with_grace(command: Text, grace: Duration) -> JobHandle {
+    start_job_with_signal(command, grace, JobCancellation.new())
+}
 
-{
-    let cmd = cmd_text.clone();
-    let cancel = CancellationTokenSource.new();
-    let token = cancel.token();
-    let task = spawn(async move { sh_with_cancel(&cmd, &token, grace).await });
-    JobHandle.from_task(task, cancel, cmd_text.clone())
+fn start_job_with_signal(command: Text, grace: Duration, cancel: JobCancellation) -> JobHandle {
+    let process = background_process(command.clone(), cancel.clone(), grace);
+    let task = core.async.task.spawn(process);
+    JobHandle { completion: JobWait { task, command }, cancel: JobStop.Process(cancel) }
 }
 
 // =============================================================================
@@ -137,7 +155,7 @@ public async fn parallel(cmds: List<Text>)
 
 {
     let mut jobs: List<JobHandle> = [];
-    for cmd in cmds.iter() { jobs.push(background(cmd)); }
+    for command in cmds.into_iter() { jobs.push(background(command)); }
     wait_all(jobs).await
 }
 
@@ -152,8 +170,8 @@ public async fn parallel_bounded(cmds: List<Text>, max_in_flight: Int)
     }
     let mut out: List<Result<ShellResult, ShellError>> = [];
     let mut buffer: List<JobHandle> = [];
-    for cmd in cmds.iter() {
-        buffer.push(background(cmd));
+    for command in cmds.into_iter() {
+        buffer.push(background(command));
         if buffer.len() as Int >= max_in_flight {
             // Drain one slot before queuing more
             let head = buffer.remove(0);
@@ -179,11 +197,11 @@ public async fn fail_fast(cmds: List<Text>)
 
 {
     let mut jobs: List<JobHandle> = [];
-    for cmd in cmds.iter() { jobs.push(background(cmd)); }
+    for command in cmds.into_iter() { jobs.push(background(command)); }
     // Watch every job; on first error, cancel the rest.
     let mut results: List<Result<ShellResult, ShellError>> = [];
     for j in jobs.iter() { results.push(Result.Ok(ShellResult.from_error(
-        ShellError.SpawnFailed { command: j.command.clone(), reason: "pending" }
+        ShellError.SpawnFailed { command: j.command().clone(), reason: "pending" }
     ))); }
     let mut error: Maybe<ShellError> = Maybe.None;
     for (i, job) in jobs.into_iter().enumerate() {

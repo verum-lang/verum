@@ -98,7 +98,7 @@ public mount .exec.{
 public mount .executor.{ Executor, ShellRetryPolicy };
 
 public mount .jobs.{
-    JobHandle, background, background_with_grace,
+    JobHandle, JobWait, background, background_with_grace,
     wait_all, parallel, parallel_bounded,
     fail_fast, fanout,
 };
