@@ -405,7 +405,7 @@ fn typed_method_chains_use_the_implementation_selected_by_the_consumer() {
     }
 }
 
-fn assert_callback_check(graph: ModuleRegistry, accepts: bool, case: &str) {
+fn check_callback_client(graph: ModuleRegistry) -> (TypeChecker, verum_common::List<verum_types::TypeError>) {
     let module = graph.get_by_path("client").unwrap();
     let mut checker = TypeChecker::with_minimal_context();
     checker.register_builtins();
@@ -419,6 +419,11 @@ fn assert_callback_check(graph: ModuleRegistry, accepts: bool, case: &str) {
         }
     });
     errors.extend(checker.take_deferred_errors());
+    (checker, errors)
+}
+
+fn assert_callback_check(graph: ModuleRegistry, accepts: bool, case: &str) {
+    let (checker, errors) = check_callback_client(graph);
     let errors: verum_common::List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();
     if accepts {
         assert!(errors.is_empty(), "{case}: {errors:?}");
@@ -664,4 +669,37 @@ fn inserting_the_prelude_checks_the_selected_neighbouring_function() {
             ("core.prelude", ""), ("provider", &provider), ("client", client),
         ]), accepts, body);
     }
+}
+
+#[test]
+fn an_owned_recursive_element_preserves_every_reachable_destructor() {
+    let protocols = "public type Drop is protocol { fn drop(&mut self); };";
+    let lists = "public type List<T> is { count:Int };";
+    for (declaration, target, cleanup, accepts) in [
+        ("Tree is End(LeafValue) | Children(List<Tree>);", "Tree", "", true),
+        ("Tree is End(LeafValue) | Children(List<Tree>);", "Tree", "@intrinsic(\"syscall0\", 17);", false),
+        ("Tree is End(LeafValue) | Children(List<Tree>);", "Tree", "later();", false),
+        ("Tree<T> is End(T) | Children(List<Tree<(T,T)>>);", "Tree<Int>", "", false),
+    ] {
+        let provider = format!("mount core.base.protocols.Drop; mount core.collections.list.List;
+            public type LeafValue is {{ n:Int }};
+            async fn later() {{}}
+            implement Drop for LeafValue {{ fn drop(&mut self) {{ {cleanup} }} }}
+            public type {declaration}
+            public fn retire(tree:{target})->Int {{ let stored = tree; 7 }}");
+        let client = format!("mount provider.{{Tree, retire}};
+            fn verify() {{ let task:fn({target})->Int = retire; }}");
+        let graph = registry(&[
+            ("core.base.protocols", protocols), ("core.collections.list", lists),
+            ("provider", &provider), ("client", &client),
+        ]);
+        assert_callback_check(graph, accepts, &format!("{declaration} / {cleanup}"));
+    }
+    let graph = registry(&[
+        ("provider", "public type Tree is End | More(Tree);"),
+        ("client", "mount provider.Tree; fn verify(tree:Tree) {}"),
+    ]);
+    let (checker, errors) = check_callback_client(graph);
+    assert!(errors.iter().chain(checker.diagnostic_sources()).any(|error|
+        matches!(error, verum_types::TypeError::TypeCycle { .. })));
 }

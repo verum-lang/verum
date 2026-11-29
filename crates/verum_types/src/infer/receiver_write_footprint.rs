@@ -237,6 +237,7 @@ impl TypeChecker {
         mut calls: Option<&mut List<CallObligation>>,
     ) -> bool {
         let mut pending = List::from_single(self.unifier.apply(ty));
+        let mut elements = List::new();
         let mut remaining = MAX_SOURCE_CALL_STEPS;
         while let Some(ty) = pending.pop() {
             let Some(next) = remaining.checked_sub(1) else {
@@ -286,21 +287,35 @@ impl TypeChecker {
                         // Retiring an owned backing allocation retires each owned
                         // element. Check their actual cleanup before admitting it.
                         let owned = storage.owned_storage_parameters();
-                        if storage.runtime_copy_storage().is_some() && !owned.is_empty()
+                        let builtin_spine = storage.runtime_copy_storage().is_some() && !owned.is_empty()
                             && owned == storage.retained_storage_parameters() && owned.len() == arguments.len()
-                            && !self.may_return_input_loan(&ty)
-                        {
-                            pending.extend(arguments.iter().cloned());
-                            continue;
-                        }
+                            && !self.may_return_input_loan(&ty);
                         // A final shared or unique allocation can retire the
                         // payload as well as run its declared handle destructor.
-                        if calls.is_none() || storage.retained_storage_parameters().is_empty()
-                            || storage.retained_storage_parameters().len() != arguments.len()
+                        if !builtin_spine && (calls.is_none() || storage.retained_storage_parameters().is_empty()
+                            || storage.retained_storage_parameters().len() != arguments.len())
                         {
                             return false;
                         }
-                        pending.extend(arguments.iter().cloned());
+                        for argument in arguments {
+                            if calls.is_some() {
+                                // A live allocation owns smaller runtime values. Every
+                                // distinct element type and its destructor are still
+                                // checked once, including other cases of a recursive sum.
+                                if elements.contains(argument) { continue; }
+                                let mut element = argument.clone();
+                                let mut shape = List::from_single(&mut element);
+                                while let Some(node) = shape.pop() {
+                                    let Some(next) = remaining.checked_sub(1) else { return false; };
+                                    remaining = next;
+                                    node.for_each_child_mut(|child| shape.push(child));
+                                }
+                                drop(shape);
+                                elements.push(element);
+                            }
+                            pending.push(argument.clone());
+                        }
+                        if builtin_spine { continue; }
                     }
                     if !self.write_value_has_no_selected_drop(&ty, span) {
                         let Some(calls) = calls.as_deref_mut() else { return false; };
