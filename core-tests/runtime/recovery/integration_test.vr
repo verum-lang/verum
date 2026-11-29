@@ -61,11 +61,11 @@ fn det_config(max: Int, delay: UInt64) -> RuntimeRetryConfig {
 fn rcv_it_retry_lifecycle_exhaustion() {
     let mut p = RecoveryRetryPolicy.new(det_config(3, 100_u64));
     assert(p.should_retry());           // 0 < 3
-    p.record_retry(&"err1");
+    p.record_retry("err1");
     assert(p.should_retry());           // 1 < 3
-    p.record_retry(&"err2");
+    p.record_retry("err2");
     assert(p.should_retry());           // 2 < 3
-    p.record_retry(&"err3");
+    p.record_retry("err3");
     assert(!p.should_retry());          // 3 < 3 false
     assert_eq(p.current_attempt, 3);
     assert_eq(p.total_retries, 3);
@@ -74,8 +74,8 @@ fn rcv_it_retry_lifecycle_exhaustion() {
 @test
 fn rcv_it_retry_reset_preserves_total() {
     let mut p = RecoveryRetryPolicy.new(det_config(5, 100_u64));
-    p.record_retry(&"e1");
-    p.record_retry(&"e2");
+    p.record_retry("e1");
+    p.record_retry("e2");
     assert_eq(p.current_attempt, 2);
     p.reset();
     assert_eq(p.current_attempt, 0);    // attempt counter reset
@@ -87,8 +87,11 @@ fn rcv_it_retry_reset_preserves_total() {
 @test
 fn rcv_it_retry_last_error_tracks_latest() {
     let mut p = RecoveryRetryPolicy.new(det_config(5, 100_u64));
-    p.record_retry(&"first");
-    p.record_retry(&"second");
+    p.record_retry("first");
+    {
+        let message = "second";
+        p.record_retry(message);
+    }
     match p.last_error {
         Maybe.Some(msg) => assert_eq(msg, "second"),
         Maybe.None => assert(false),
@@ -118,9 +121,9 @@ fn rcv_it_next_delay_progresses_with_attempts() {
     };
     let mut p = RecoveryRetryPolicy.new(cfg);
     assert_eq(p.next_delay_ms(), 100_u64);    // attempt 0
-    p.record_retry(&"e");
+    p.record_retry("e");
     assert_eq(p.next_delay_ms(), 200_u64);    // attempt 1
-    p.record_retry(&"e");
+    p.record_retry("e");
     assert_eq(p.next_delay_ms(), 400_u64);    // attempt 2
 }
 

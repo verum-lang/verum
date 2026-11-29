@@ -127,11 +127,11 @@ implement RecoveryRetryPolicy {
         self.config.jitter.apply(base_delay)
     }
 
-    /// Record a retry attempt
-    public fn record_retry(&mut self, error_msg: &Text) {
+    /// Record a retry and keep its message until the next retry or reset.
+    public fn record_retry(&mut self, error_msg: Text) {
         self.current_attempt += 1;
         self.total_retries += 1;
-        self.last_error = Maybe.Some(error_msg.clone());
+        self.last_error = Maybe.Some(error_msg);
     }
 
     /// Reset policy for new operation
@@ -157,7 +157,7 @@ implement RecoveryRetryPolicy {
         if !self.config.retry_on.accepts(&message) {
             return Maybe.None;
         }
-        self.record_retry(&message);
+        self.record_retry(message);
         let delay_ms = self.next_delay_ms();
         if delay_ms > Duration.max_value().as_millis() as UInt64 {
             panic("retry delay exceeds Duration range");
