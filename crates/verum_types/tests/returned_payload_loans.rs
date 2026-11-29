@@ -682,6 +682,38 @@ fn whole_parameter_transfer_does_not_erase_a_local_payload_loan() {
 }
 
 #[test]
+fn a_consuming_identity_method_transfers_only_its_receivers_loans() {
+    for receiver in ["self", "mut self"] {
+        let method = format!("implement Payload {{fn through({receiver}, ignored:&Int)->Payload {{self}}}}");
+        let valid = diagnostics(&method, "fn keep(input:&Int)->Payload {
+            let local=7; let ticket=Payload{ptr:input,marker:2}; ticket.through(&local)
+        }");
+        assert!(valid.is_empty(), "{receiver}: {valid:?}");
+        let invalid = diagnostics(&method, "fn leak(input:&Int)->Payload {
+            let local=7; let ticket=Payload{ptr:&local,marker:2}; ticket.through(input)
+        }");
+        assert!(invalid.iter().any(|error|
+            error.contains("local") && error.contains("does not live long enough")), "{receiver}: {invalid:?}");
+    }
+}
+
+#[test]
+fn returning_self_still_checks_cleanup_of_each_other_argument() {
+    let declarations = "type Drop is protocol {fn drop(&mut self);};
+        type affine Pending is {target:&mut Payload,source:&Int};
+        implement Drop for Pending {fn drop(&mut self) {self.target.ptr=self.source;}}
+        implement Payload {fn through(self,pending:Pending)->Payload {self}}";
+    assert!(diagnostics(declarations, "").is_empty());
+    let errors = diagnostics(declarations, "fn leak(input:&Int)->Payload {
+        let mut result=Payload{ptr:input,marker:3}; let ticket=Payload{ptr:input,marker:5};
+        {let local=7; ticket.through(Pending{target:&mut result,source:&local});}
+        Payload{ptr:result.ptr,marker:result.marker}
+    }");
+    assert!(errors.iter().any(|error| error.contains("does not live long enough")
+        || error.contains("cannot establish the lifetime")), "{errors:?}");
+}
+
+#[test]
 fn transferred_parameter_does_not_erase_another_parameters_cleanup() {
     let declarations = "type Drop is protocol {fn drop(&mut self);};
         type affine DeferredWrite is {target:&mut Payload,source:&Int};

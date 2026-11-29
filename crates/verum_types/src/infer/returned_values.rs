@@ -131,7 +131,8 @@ pub(super) fn returned_value(
                 argument += 1;
                 (name.name.clone(), node)
             }
-            FunctionParamKind::SelfRef | FunctionParamKind::SelfRefMut if index == 0 => {
+            FunctionParamKind::SelfValue | FunctionParamKind::SelfValueMut
+            | FunctionParamKind::SelfRef | FunctionParamKind::SelfRefMut if index == 0 => {
                 (Text::from("self"), ReturnedValueNode::Receiver)
             }
             _ => return None,
@@ -173,12 +174,19 @@ pub(super) fn returned_value(
             index
         }
     };
-    Some(Shared::new(ReturnedValue {
+    let body = ReturnedValue {
         nodes,
         result,
         locals,
         writes,
-    }))
+    };
+    // A whole receiver transfers its destruction obligation to the caller.
+    // Moving a field out requires a proof about the remaining fields.
+    if function.params.first().is_some_and(|parameter| matches!(parameter.kind,
+        FunctionParamKind::SelfValue | FunctionParamKind::SelfValueMut)) && !body.forwards_receiver() {
+        return None;
+    }
+    Some(Shared::new(body))
 }
 
 /// Do not invent a Unit result for an unannotated value-producing branch.
@@ -1123,7 +1131,13 @@ impl TypeChecker {
                     };
                     self.closed_call_input_origins(args.get(*parameter)?, ty, usage)?
                 }
-                ReturnedValueNode::Receiver => self.closed_call_input_origins(receiver?, ty, CallInputUse::Observed)?,
+                ReturnedValueNode::Receiver => {
+                    let returned_whole = derivation.forwards_receiver()
+                        && self.reference_mode(ty, span).ok()?.is_none()
+                        && self.protocol_checker.read().types_structurally_equal(ty, &return_type);
+                    let usage = if returned_whole { CallInputUse::Transferred } else { CallInputUse::Observed };
+                    self.closed_call_input_origins(receiver?, ty, usage)?
+                }
                 ReturnedValueNode::RetainedCopy { handle, .. } => {
                     self.read_value_origins(
                         facts.nodes.get(*handle)?.clone(), values.get(*handle)?.clone(), span, true,

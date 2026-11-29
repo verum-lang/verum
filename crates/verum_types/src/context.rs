@@ -236,6 +236,10 @@ pub(crate) enum CounterAccess {
 }
 
 impl ReturnedValue {
+    pub(crate) fn forwards_receiver(&self) -> bool {
+        self.writes.is_empty() && matches!(self.nodes.get(self.result), Some(ReturnedValueNode::Receiver))
+    }
+
     pub(crate) fn forwarded_parameter(&self) -> Option<usize> {
         // The shorthand is not a substitute for validating a write footprint.
         if !self.writes.is_empty() { return None; }

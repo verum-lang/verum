@@ -183,6 +183,11 @@ impl TypeRegistry {
             let mutable = match &source.params.first()?.kind {
                 FunctionParamKind::SelfRef => false,
                 FunctionParamKind::SelfRefMut => true,
+                FunctionParamKind::SelfValue | FunctionParamKind::SelfValueMut
+                    if scheme.returned_value.as_ref().is_some_and(|body| body.forwards_receiver()) =>
+                {
+                    return Some(receiver);
+                }
                 _ => return None,
             };
             Some(Type::Reference { inner: Box::new(receiver), mutable })

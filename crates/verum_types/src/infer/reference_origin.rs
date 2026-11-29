@@ -823,8 +823,13 @@ impl TypeChecker {
             // A checked whole-value forward transfers exactly the payload
             // observed at its argument, including any uncertainty.
             let complete = self.type_registry.returned_value(span)
-                .and_then(|body| body.forwarded_parameter())
-                .and_then(|index| args.get(index))
+                .and_then(|body| {
+                    if body.forwards_receiver() && self.type_registry.consumes_receiver(span) {
+                        receiver.map(|(expression, _)| expression)
+                    } else {
+                        args.get(body.forwarded_parameter()?)
+                    }
+                })
                 .is_some_and(|argument| self.operand_has_complete_payload(argument));
             self.record_owned_value_origins(span, Some(origins), complete);
             return Ok(());
