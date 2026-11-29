@@ -42,6 +42,14 @@ fn compiled_pattern_is_reusable_across_operations() {
     assert_eq(regex.as_str(), "(ab)+");
 }
 
+@test
+fn replacement_escapes_and_group_indices() {
+    let regex = Regex.new("(a)(b)").unwrap();
+    assert_eq(regex.replace("ab", "$$:$0:$1$2:$02:$9:$"), "$:ab:ab:b::$");
+    assert_eq(regex.replace("ab", "$x$123456789012345678901234567890z"), "$xz");
+    assert_eq(regex.replace_all("abab", "$$$2"), "$b$b");
+}
+
 // =============================================================================
 // §A — Regex.is_match wrong Bool on common patterns (audit.md §A)
 // REGRESSION: every regex feature beyond literal matching falls through
