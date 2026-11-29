@@ -1,0 +1,46 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L1
+// @tags: core, maybe, result, hash
+
+module sum_hash_bytes;
+
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.base.protocols.{Hash, Hasher};
+
+type Recorder is { state: Int };
+implement Hasher for Recorder {
+    fn write(&mut self, bytes: &[Byte]) {
+        let mut index = 0;
+        while index < bytes.len() {
+            self.state = self.state * 257 + (bytes[index] as Int);
+            index += 1;
+        }
+    }
+    fn finish(&self) -> Int { self.state }
+}
+
+type Payload is { byte: Byte };
+implement Hash for Payload {
+    fn hash(&self, out: &mut Hasher) { out.write_byte(self.byte); }
+}
+
+fn main() {
+    let absent: Maybe<Payload> = Maybe.None;
+    let present: Maybe<Payload> = Maybe.Some(Payload { byte: 11 });
+    let ok: Result<Payload, Payload> = Result.Ok(Payload { byte: 12 });
+    let err: Result<Payload, Payload> = Result.Err(Payload { byte: 13 });
+    let mut out = Recorder { state: 1 };
+    absent.hash(&mut out);
+    assert(out.state == 257);
+    out.state = 1;
+    present.hash(&mut out);
+    assert(out.state == (257 + 1) * 257 + 11);
+    out.state = 1;
+    ok.hash(&mut out);
+    assert(out.state == 257 * 257 + 12);
+    out.state = 1;
+    err.hash(&mut out);
+    assert(out.state == (257 + 1) * 257 + 13);
+}

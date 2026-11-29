@@ -563,9 +563,9 @@ implement<T: Copy> Copy for Maybe<T> {}
 implement<T: Hash> Hash for Maybe<T> {
     fn hash(&self, hasher: &mut Hasher) {
         match self {
-            None => hasher.write(&[0]),
+            None => hasher.write_byte(0),
             Some(v) => {
-                hasher.write(&[1]);
+                hasher.write_byte(1);
                 v.hash(hasher);
             }
         }

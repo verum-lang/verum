@@ -398,11 +398,11 @@ implement<T: Hash, E: Hash> Hash for Result<T, E> {
     fn hash(&self, hasher: &mut Hasher) {
         match self {
             Ok(v) => {
-                hasher.write(&[0]);
+                hasher.write_byte(0);
                 v.hash(hasher);
             }
             Err(e) => {
-                hasher.write(&[1]);
+                hasher.write_byte(1);
                 e.hash(hasher);
             }
         }
