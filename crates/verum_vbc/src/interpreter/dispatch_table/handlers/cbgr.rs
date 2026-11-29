@@ -680,16 +680,15 @@ pub(super) fn load_referent_into(
         return Ok(DispatchResult::Continue);
     }
 
-    // Handle FatRef values (CBGR references with metadata)
+    // A FatRef denotes the whole sequence. Keep its length, physical format
+    // and read authority for the subsequent index or declared value copy.
     if ref_val.is_fat_ref() {
-        let fat_ref = ref_val.as_fat_ref();
-        if !fat_ref.is_null() {
-            // Read Value from the memory location
-            let value = unsafe { *(fat_ref.ptr() as *const Value) };
-            state.set_reg(dst, value);
-        } else {
-            state.set_reg(dst, Value::nil());
-        }
+        let view = ref_val.try_as_fat_ref().ok_or_else(|| InterpreterError::InvalidOperand {
+            message: "invalid sequence reference".into(),
+        })?;
+        state.heap.readable_slice_access(view)?;
+        if view.is_null() && view.len() != 0 { return Err(InterpreterError::NullPointer); }
+        state.set_reg(dst, ref_val);
         return Ok(DispatchResult::Continue);
     }
 
@@ -2234,16 +2233,14 @@ fn container_slice_descriptor(
             fat_ref.reserved = if header.type_id == TypeId::BYTE_LIST { 1 } else { 0 };
             Some(fat_ref)
         }
-        TypeId::ARRAY => {
-            // A boxed array stores Value-sized slots inline.
-            let data = unsafe { base_ptr.add(heap::OBJECT_HEADER_SIZE) };
-            let len = u64::from(header.size) / std::mem::size_of::<Value>() as u64;
-            Some(FatRef::slice(data, 0, epoch, Capabilities::MUT_EXCLUSIVE, len))
-        }
         element => {
-            let (width, float) = heap::typed_array_element_spec(element)?;
-            let format = crate::array_storage::PackedElement { width, float }.format();
-            // SAFETY: a stamped packed allocation contains its inline payload.
+            let (width, format) = if element == TypeId::ARRAY {
+                (std::mem::size_of::<Value>(), 0)
+            } else {
+                let (width, float) = heap::typed_array_element_spec(element)?;
+                (width, crate::array_storage::PackedElement { width, float }.format())
+            };
+            // SAFETY: a stamped inline array allocation contains its payload.
             let data = unsafe { base_ptr.add(heap::OBJECT_HEADER_SIZE) };
             let len = u64::from(header.size) / width as u64;
             let mut slice = FatRef::slice(data, header.generation, header.epoch, Capabilities::MUT_EXCLUSIVE, len);

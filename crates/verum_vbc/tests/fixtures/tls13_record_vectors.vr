@@ -37,9 +37,7 @@ fn verify(outgoing: AeadKind, incoming: AeadKind, width: Int,
     while i < width { key.push(i as Byte); i = i + 1; }
     let mut tx = AeadState.new(outgoing, SecretBytes.from(key.clone()), [0_u8; 12]);
     let mut rx = AeadState.new(incoming, SecretBytes.from(key), [0_u8; 12]);
-    let mut damaged: [Byte; 35] = [0; 35];
-    i = 0;
-    while i < 35 { damaged[i] = first[i]; i = i + 1; }
+    let mut damaged: [Byte; 35] = *first;
     damaged[34] = damaged[34] ^ 1;
     match rx.open(&damaged[..]) {
         Result.Err(Tls13RecordError.AeadFailure) => {},

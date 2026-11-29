@@ -218,6 +218,112 @@ fn packed_array_copies_preserve_their_encoding_and_own_their_bytes() {
 }
 
 #[test]
+fn dereferenced_arrays_copy_the_entire_borrowed_range() {
+    let source = r#"
+        type Leaf is { value: Int };
+        fn change(first: &[Byte; 35]) -> Byte {
+            let mut second: [Byte; 35] = *first;
+            second[34] = second[34] ^ 1;
+            second[34]
+        }
+        fn change_words(first: &[UInt16; 2]) -> UInt16 {
+            let mut copy = *first;
+            copy[1] = copy[0];
+            copy[1]
+        }
+        fn change_leaves(first: &[Leaf; 2]) -> Int {
+            let mut copy = *first;
+            copy[1].value = copy[0].value;
+            copy[1].value
+        }
+        fn empty(first: &[Byte; 0]) -> [Byte; 0] { *first }
+        fn main() -> Int {
+            let bytes = [71_u8; 35];
+            let words: [UInt16; 2] = [65535, 32768];
+            let leaves: [Leaf; 2] = [Leaf { value: 8 }, Leaf { value: 12 }];
+            let zero: [Byte; 0] = [0_u8; 0];
+            if change(&bytes) != 70_u8 || bytes[34] != 71_u8 { return -1; }
+            if change_words(&words) != 65535 || words[1] != 32768 { return -2; }
+            if change_leaves(&leaves) != 8 || leaves[1].value != 12 { return -3; }
+            if empty(&zero).len() != 0 { return -4; }
+            73
+        }
+    "#;
+    let product = VbcCodegen::new().compile_module(&Parser::new(source).parse_module().unwrap()).unwrap();
+    for module in declared_list::source_and_wire(product) {
+        let entry = module.find_function_by_name("main").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
+fn borrowed_array_copies_check_the_live_owner_format_and_exact_extent() {
+    use verum_vbc::value::{Capabilities, ThinRef, Value};
+    let source = r#"
+        fn range(xs: &[Byte; 36]) -> &[Byte] { &xs[1..] }
+        fn words(xs: &[UInt32; 36]) -> &[UInt32] { &xs[1..] }
+        fn copy(xs: &[Byte; 35]) -> [Byte; 35] { *xs }
+        fn floats(xs: &[Float32; 35]) -> [Float32; 35] { *xs }
+        fn ends(xs: &[Byte; 35]) -> Int { (xs[0] as Int) * 100 + (xs[34] as Int) }
+        fn empty_words(xs: [UInt32; 0]) -> [UInt32; 0] { let copied = xs; copied }
+    "#;
+    let product = VbcCodegen::new().compile_module(&Parser::new(source).parse_module().unwrap()).unwrap();
+    for module in declared_list::source_and_wire(product) {
+        let copy = module.find_function_by_name("copy").unwrap();
+        let range = module.find_function_by_name("range").unwrap();
+        let words = module.find_function_by_name("words").unwrap();
+        let floats = module.find_function_by_name("floats").unwrap();
+        let ends = module.find_function_by_name("ends").unwrap();
+        let empty_words = module.find_function_by_name("empty_words").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        let owner = vm.state.heap.alloc_with_init(TypeId::U8, 36, |bytes| {
+            for (index, byte) in bytes.iter_mut().enumerate() { *byte = index as u8; }
+        }).unwrap();
+        let bytes = Value::from_ptr(owner.as_ptr());
+        let view = vm.execute_function_with_args(range, &[bytes]).unwrap();
+        let copied = vm.execute_function_with_args(copy, &[view]).unwrap();
+        assert_eq!(vm.execute_function_with_args(ends, &[copied]).unwrap().try_as_i64(), Some(135));
+
+        let mut shorter = view.try_as_fat_ref().unwrap();
+        shorter.metadata -= 1;
+        let error = vm.execute_function_with_args(copy, &[Value::from_fat_ref(shorter)]).unwrap_err();
+        assert!(error.to_string().contains("extent differs"), "{error}");
+
+        let integers = vm.state.heap.alloc(TypeId::U32, 36 * 4).unwrap();
+        let wrong_format = vm.execute_function_with_args(words, &[Value::from_ptr(integers.as_ptr())]).unwrap();
+        let error = vm.execute_function_with_args(copy, &[wrong_format]).unwrap_err();
+        assert!(error.to_string().contains("encoding or extent differs"), "{error}");
+        let error = vm.execute_function_with_args(floats, &[wrong_format]).unwrap_err();
+        assert!(error.to_string().contains("encoding or extent differs"), "{error}");
+
+        let empty_bytes = vm.state.heap.alloc_with_init(TypeId::BYTE_LIST, 3 * 8, |fields| {
+            for field in fields.chunks_exact_mut(8) {
+                field.copy_from_slice(&Value::from_i64(0).bits().to_ne_bytes());
+            }
+        }).unwrap();
+        let error = vm.execute_function_with_args(empty_words, &[Value::from_ptr(empty_bytes.as_ptr())]).unwrap_err();
+        assert!(error.to_string().contains("packed byte storage differs"), "{error}");
+
+        let mut raw = view.try_as_fat_ref().unwrap();
+        raw.offset = 0;
+        let error = vm.execute_function_with_args(copy, &[Value::from_fat_ref(raw)]).unwrap_err();
+        assert!(error.to_string().contains("requires its allocation owner"), "{error}");
+
+        let mut unreadable = view.try_as_fat_ref().unwrap();
+        unreadable.thin = ThinRef::new(unreadable.ptr(), unreadable.generation(), unreadable.epoch(), Capabilities(0));
+        let error = vm.execute_function_with_args(copy, &[Value::from_fat_ref(unreadable)]).unwrap_err();
+        assert!(matches!(error, verum_vbc::interpreter::InterpreterError::CapabilityDenied { .. }), "{error}");
+
+        // SAFETY: this is the live allocation returned above. The next
+        // invocation must validate its retired generation before reading it.
+        unsafe { vm.state.heap.free(owner) };
+        let error = vm.execute_function_with_args(copy, &[view]).unwrap_err();
+        assert!(matches!(error, verum_vbc::interpreter::InterpreterError::CbgrViolation { .. }), "{error}");
+    }
+}
+
+#[test]
 fn copy_wire_preserves_borrowed_qualifiers_and_truncation_is_refused() {
     let instruction = Instruction::CloneTyped {
         dst: Reg(300), src: Reg(301),

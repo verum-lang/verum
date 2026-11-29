@@ -44,6 +44,22 @@ pub(crate) enum ProjectionEncoding {
     Packed(crate::TypeId),
 }
 impl ProjectionEncoding {
+    fn inline_array(owner: crate::TypeId) -> Option<Self> {
+        match owner {
+            crate::TypeId::ARRAY => Some(Self::Value),
+            crate::TypeId::U8 => Some(Self::Byte),
+            id => super::typed_array_element_spec(id).map(|_| Self::Packed(id)),
+        }
+    }
+
+    pub(crate) fn packed_type(self) -> Option<crate::TypeId> {
+        match self {
+            Self::Value => None,
+            Self::Byte => Some(crate::TypeId::U8),
+            Self::Packed(id) => Some(id),
+        }
+    }
+
     fn width(self) -> usize {
         match self {
             Self::Value => std::mem::size_of::<Value>(),
@@ -145,13 +161,13 @@ impl Heap {
         self.cache_projection(target)
     }
 
-    /// A packed slice issued by this heap carries the byte offset from its
+    /// An inline array slice issued by this heap carries the byte offset from its
     /// allocation base and that allocation's generation and epoch.
-    fn packed_slice_owner(&self, slice: FatRef) -> InterpreterResult<(usize, crate::TypeId, Capabilities)> {
+    fn array_slice_owner(&self, slice: FatRef) -> InterpreterResult<(usize, ProjectionEncoding, Capabilities)> {
         let pointer = slice.ptr() as usize;
         let stale = || InterpreterError::CbgrViolation { kind: CbgrViolationKind::UseAfterFree, ptr: pointer };
         let offset = slice.offset as usize;
-        if offset < OBJECT_HEADER_SIZE { return Err(invalid("packed element reference requires its allocation owner")); }
+        if offset < OBJECT_HEADER_SIZE { return Err(invalid("array view requires its allocation owner")); }
         let owner = pointer.checked_sub(offset).ok_or_else(stale)?;
         if !self.contains(owner as *const ObjectHeader) { return Err(stale()); }
         // SAFETY: exact membership establishes a live allocation header.
@@ -159,21 +175,61 @@ impl Heap {
         if header.generation != slice.generation() || header.epoch != slice.epoch() || !header.is_valid() {
             return Err(stale());
         }
-        let (width, float) = super::typed_array_element_spec(header.type_id)
-            .ok_or_else(|| invalid("slice owner has no packed element format"))?;
-        let format = crate::array_storage::PackedElement { width, float }.format();
+        let encoding = ProjectionEncoding::inline_array(header.type_id)
+            .ok_or_else(|| invalid("slice owner has no inline array format"))?;
+        let width = encoding.width();
+        let format = super::typed_array_element_spec(header.type_id)
+            .map_or(0, |(width, float)| crate::array_storage::PackedElement { width, float }.format());
         let bytes = usize::try_from(slice.len()).ok().and_then(|n| n.checked_mul(width)).ok_or_else(stale)?;
         let data_offset = offset - OBJECT_HEADER_SIZE;
-        if slice.reserved != u32::from(format) || !data_offset.is_multiple_of(width)
+        if slice.reserved != u32::from(format) || !(header.size as usize).is_multiple_of(width)
+            || !data_offset.is_multiple_of(width)
             || data_offset.checked_add(bytes).is_none_or(|n| n > header.size as usize) {
             return Err(invalid("packed slice geometry differs from its owner"));
         }
-        Ok((owner, header.type_id, restrict_storage_access(slice.capabilities(), header.capabilities)))
+        Ok((owner, encoding, restrict_storage_access(slice.capabilities(), header.capabilities)))
+    }
+
+    /// Return the initialized range whose contents a fixed-array value copy may
+    /// inspect. Raw ranges lack the allocation identity required by an owned copy.
+    pub(crate) fn array_copy_view(
+        &self, value: Value,
+    ) -> InterpreterResult<Option<(*const u8, usize, ProjectionEncoding)>> {
+        if let Some(id) = value.projection_id() {
+            let target = self.projection_target(id)?;
+            let ProjectionShape::Slice { len, encoding } = target.shape else {
+                return Err(invalid("fixed array copy requires a sequence view"));
+            };
+            let reference = self.resolve_slot(target)?;
+            require(reference.capabilities(), Capabilities::READ)?;
+            return Ok(Some((reference.ptr, len, encoding)));
+        }
+        if value.is_fat_ref() {
+            let view = value.try_as_fat_ref().ok_or_else(|| invalid("invalid array view"))?;
+            let (_, encoding, access) = self.array_slice_owner(view)?;
+            require(access, Capabilities::READ)?;
+            let len = usize::try_from(view.len()).map_err(|_| invalid("array length overflow"))?;
+            return Ok(Some((view.ptr(), len, encoding)));
+        }
+        if !value.is_regular_ptr() || !self.contains(value.as_ptr()) {
+            return Err(invalid("typed copy requires a live owned object"));
+        }
+        // SAFETY: exact membership establishes a live allocation header.
+        let header = unsafe { &*value.as_ptr::<ObjectHeader>() };
+        if !header.is_valid() { return Err(invalid("typed copy requires a live owned object")); }
+        let Some(encoding) = ProjectionEncoding::inline_array(header.type_id) else { return Ok(None); };
+        if !(header.size as usize).is_multiple_of(encoding.width()) {
+            return Err(invalid("invalid inline array storage extent"));
+        }
+        require(Capabilities(header.capabilities), Capabilities::READ)?;
+        // SAFETY: the live allocation contains this entire inline payload.
+        let data = unsafe { value.as_ptr::<u8>().add(OBJECT_HEADER_SIZE) };
+        Ok(Some((data, header.size as usize / encoding.width(), encoding)))
     }
 
     /// Recheck the owner before reading a packed range issued by this heap.
     pub(crate) fn readable_slice_access(&self, slice: FatRef) -> InterpreterResult<Capabilities> {
-        let access = if slice.offset == 0 { slice.capabilities() } else { self.packed_slice_owner(slice)?.2 };
+        let access = if slice.offset == 0 { slice.capabilities() } else { self.array_slice_owner(slice)?.2 };
         require(access, Capabilities::READ)?;
         Ok(access)
     }
@@ -181,12 +237,11 @@ impl Heap {
     pub(crate) fn project_packed_slice_element(
         &mut self, slice: FatRef, index: usize, caps: Capabilities,
     ) -> InterpreterResult<Value> {
-        let (owner, id, available) = self.packed_slice_owner(slice)?;
+        let (owner, encoding, available) = self.array_slice_owner(slice)?;
         if index as u64 >= slice.len() {
             return Err(InterpreterError::IndexOutOfBounds { index: index as i64, length: slice.len() as usize });
         }
-        let encoding = if id == crate::TypeId::U8 { ProjectionEncoding::Byte } else { ProjectionEncoding::Packed(id) };
-        // packed_slice_owner checked the complete range against the allocation.
+        // array_slice_owner checked the complete range against the allocation.
         let offset = slice.offset as usize - OBJECT_HEADER_SIZE + index * encoding.width();
         let target = HeapSlotRef { owner, offset, caps: caps.intersect(&available),
             shape: ProjectionShape::Element(encoding), container: None, storage: SlotStorage::Object {

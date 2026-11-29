@@ -60,6 +60,9 @@ The following emitters carry declaration authority into `CloneTyped`:
 
 These boundaries use the source's declared type for both named values and
 explicit dereferences. Owned array elements follow their element declaration.
+In the interpreter, copying through `&[T; N]` checks the range's read grant,
+live allocation, physical element format and exact length. The copy gets
+fresh storage. For arrays of records, each element follows its own copy plan.
 Affinely owned locals transfer their obligation instead of invoking the copy
 operation. References preserve their referent, and fresh temporaries become
 the destination directly.

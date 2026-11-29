@@ -587,13 +587,19 @@ pub(super) fn resize(state: &mut InterpreterState) -> InterpreterResult<Dispatch
 /// OwnedElements this view does not retire any part of the source allocation.
 #[derive(Clone, Copy)]
 pub(super) struct CopyElements {
-    pub(super) data: *mut u8,
+    pub(super) data: *const u8,
     pub(super) len: usize,
     pub(super) width: usize,
     pub(super) capacity: usize,
     pub(super) encoding: crate::types::TypeId,
 }
 impl CopyElements {
+    /// An owner-checked array range has no spare capacity to duplicate. Its
+    /// initialized Value slots use the ordinary array construction and drop ABI.
+    pub(super) fn slots(data: *const u8, len: usize) -> Self {
+        Self { data, len, width: std::mem::size_of::<Value>(), capacity: len, encoding: crate::TypeId::LIST }
+    }
+
     pub(super) fn resolve(state: &InterpreterState, value: Value) -> InterpreterResult<Self> {
         let storage = Storage::resolve(state, value)?;
         let owner = value.as_ptr::<heap::ObjectHeader>();

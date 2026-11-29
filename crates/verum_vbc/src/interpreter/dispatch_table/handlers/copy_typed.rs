@@ -12,6 +12,7 @@ use super::{
     retain_copy::{PreparedRetain, RetainedCopy},
 };
 use crate::{
+    array_storage::PackedElement,
     copy_plan::{self, CopyFailure, CopyLimits, CopyNode, CopyPlan, NodeId},
     types::{CbgrTier, TypeId, TypeRef},
     value::Value,
@@ -189,7 +190,7 @@ impl Children<'_> {
     }
 }
 struct Frame<'a> {
-    owner: usize,
+    owner: Option<Value>,
     operation: usize,
     next: usize,
     children: Children<'a>,
@@ -217,6 +218,7 @@ enum Operation {
         extent: usize,
     },
     Object(ObjectCopy),
+    PackedArray { data: *const u8, bytes: usize, owner: TypeId },
     List(list_storage::CopyElements),
     Backed {
         object: ObjectCopy,
@@ -469,24 +471,36 @@ fn inspect<'a>(
                 return Ok((operation, children, allocations, true));
             }
             CopyNode::List { element, .. } | CopyNode::Array { element, .. } => {
-                if let CopyNode::Array { length, packed, .. } = &plan.nodes[node.0] {
-                    let copy = live_object(state, source)?;
-                    if let Some((width, float)) = heap::typed_array_element_spec(copy.owner) {
-                        let actual = crate::array_storage::PackedElement { width, float };
-                        if *packed != Some(actual) || length.checked_mul(width as u64) != Some(copy.bytes as u64) {
+                let shape = if let CopyNode::Array { length, packed, .. } = &plan.nodes[node.0]
+                    && let Some((data, len, encoding)) = state.heap.array_copy_view(source)?
+                {
+                    if let Some(owner) = encoding.packed_type() {
+                        let (width, float) = heap::typed_array_element_spec(owner)
+                            .ok_or_else(|| invalid("unknown packed array encoding"))?;
+                        if *packed != Some(PackedElement { width, float })
+                            || u64::try_from(len).ok() != Some(*length)
+                        {
                             return Err(invalid("packed array encoding or extent differs from its declaration"));
                         }
-                        budget.allocation(copy.bytes)?;
-                        return Ok((Operation::Object(copy), Children::None, 1, false));
+                        let bytes = len.checked_mul(width).ok_or_else(|| invalid("array extent overflow"))?;
+                        budget.allocation(bytes)?;
+                        let op = Operation::PackedArray { data, bytes, owner };
+                        return Ok((op, Children::None, 1, false));
                     }
-                }
-                let shape = list_storage::CopyElements::resolve(state, source)
-                    .map_err(preparation_error)?;
-                if let CopyNode::Array { length, .. } = &plan.nodes[node.0] {
+                    list_storage::CopyElements::slots(data, len)
+                } else {
+                    list_storage::CopyElements::resolve(state, source).map_err(preparation_error)?
+                };
+                if let CopyNode::Array { length, packed, .. } = &plan.nodes[node.0] {
                     if u64::try_from(shape.len).ok() != Some(*length) {
                         return Err(invalid(
                             "typed copy array length differs from its declaration",
                         ));
+                    }
+                    if shape.encoding == TypeId::BYTE_LIST
+                        && *packed != Some(PackedElement { width: 1, float: false })
+                    {
+                        return Err(invalid("packed byte storage differs from the declared array element"));
                     }
                 }
                 let scalar = matches!(plan.nodes.get(element.0), Some(CopyNode::Identity));
@@ -742,12 +756,8 @@ fn preflight_sources(
             budget.step()?;
             let (operation, children, allocations, owning) =
                 inspect(state, source, plan, node, &mut budget)?;
-            let owner = if owning {
-                source.as_ptr::<u8>() as usize
-            } else {
-                0
-            };
-            if owning {
+            let owner = owning.then_some(source);
+            if let Some(owner) = owner {
                 active
                     .try_reserve(1)
                     .map_err(|_| failed(CopyFailure::AllocationFailure))?;
@@ -810,7 +820,7 @@ fn preflight_sources(
         } else {
             let owner = frame.owner;
             stack.pop();
-            if owner != 0 {
+            if let Some(owner) = owner {
                 active.remove(&owner);
             }
         }
@@ -940,6 +950,15 @@ impl Transaction {
                 Ok(output)
             }
             Operation::Object(copy) => self.object(state, *copy),
+            Operation::PackedArray { data, bytes, owner } => {
+                let output = self.managed(state, *owner, *bytes)?;
+                if *bytes != 0 {
+                    // SAFETY: preflight checked this initialized range. The new
+                    // allocation is disjoint, and no callback can retire the view.
+                    unsafe { std::ptr::copy_nonoverlapping(*data, output.fields.cast(), *bytes) };
+                }
+                Ok(output)
+            }
             Operation::Retained {
                 source,
                 counter,
