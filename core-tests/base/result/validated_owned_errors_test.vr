@@ -93,6 +93,31 @@ fn traverse_appends_each_error_in_order() {
 }
 
 @test
+fn and_keeps_the_second_success_and_accumulates_errors_in_order() {
+    unsafe { INPUT_DROPS = 0; }
+    let first: Validated<Int, Ticket> = Validated.Valid(Ticket { code: 37 });
+    let second: Validated<Int, Int> = Validated.Valid(11);
+    assert(first.and(second) is Validated.Valid(11));
+    assert(unsafe { INPUT_DROPS } == 1);
+
+    let invalid: Validated<Int, Int> = Validated.Invalid([3]);
+    let later: Validated<Int, Int> = Validated.Invalid([7]);
+    assert(single_error(invalid.and(second), 3));
+    assert(single_error(second.and(invalid), 3));
+    match invalid.and(later) {
+        Validated.Invalid(errors) => assert(errors.len() == 2 && errors[0] == 3 && errors[1] == 7),
+        _ => panic("expected both errors"),
+    }
+}
+
+fn single_error(result: Validated<Int, Int>, expected: Int) -> Bool {
+    match result {
+        Validated.Invalid(errors) => errors.len() == 1 && errors[0] == expected,
+        _ => false,
+    }
+}
+
+@test
 fn owning_cursor_drops_only_unclaimed_elements() {
     unsafe { INPUT_DROPS = 0; }
     {
@@ -112,6 +137,7 @@ fn owning_cursor_drops_only_unclaimed_elements() {
 }
 
 fn main() {
+    and_keeps_the_second_success_and_accumulates_errors_in_order();
     map_consumes_affine_errors_in_source_order();
     map_preserves_valid_and_empty_variants();
     owning_cursor_drops_only_unclaimed_elements();

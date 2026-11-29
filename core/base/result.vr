@@ -1264,9 +1264,15 @@ implement<E, A> Validated<E, A> {
         }
     }
 
-    /// Combine two Validated, keeping the first value if both valid.
+    /// Keep the second value when both are valid and accumulate errors in input order.
     public fn and<B>(self, other: Validated<E, B>) -> Validated<E, B> {
-        self.zip_with(other, |_, b| b)
+        match self {
+            Valid(_) => other,
+            Invalid(first) => match other {
+                Valid(_) => Invalid(first),
+                Invalid(second) => Invalid(first.concat(second)),
+            },
+        }
     }
 
     /// Sequential validation - short-circuits on first invalid.
