@@ -1,0 +1,51 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, cancellation, runtime, timer
+// @description: The runtime fires deadline callbacks on their owner and preserves the first reason.
+
+mount core.async.cancellation.{CancellationToken, CancelReason, CancelScope};
+mount core.async.executor.AsyncRuntime;
+mount core.intrinsics.runtime.time.{monotonic_nanos, sleep_ns};
+mount core.time.duration.Duration;
+mount core.time.instant.Instant;
+
+@thread_local
+static mut OWNER_MARKER: Int = 0;
+static mut CALLBACK_ORDER: Int = 0;
+
+fn first_callback() { CALLBACK_ORDER = CALLBACK_ORDER * 10 + OWNER_MARKER; }
+fn second_callback() { CALLBACK_ORDER = CALLBACK_ORDER * 10 + 2; }
+
+fn main() {
+    let runtime = AsyncRuntime.new();
+    OWNER_MARKER = 1;
+    let deadline = monotonic_nanos() + 500_000_000;
+    let token = CancellationToken.with_deadline(Instant.from_nanos(deadline as Int));
+    let first = token.register(first_callback);
+    let second = token.register(second_callback);
+    let child = CancelScope.linked_to(&token);
+    runtime.run_until_idle();
+    assert(!token.is_cancelled() && CALLBACK_ORDER == 0);
+    match runtime.next_timer_deadline() {
+        Maybe.Some(registered) => assert(registered == deadline),
+        Maybe.None => panic("missing owner timer"),
+    }
+    let now = monotonic_nanos();
+    if now < deadline { sleep_ns(deadline - now); }
+    runtime.run_until_idle();
+    assert(token.reason() is Maybe.Some(CancelReason.Timeout { .. }));
+    assert(child.token().reason() is Maybe.Some(CancelReason.ParentCancelled));
+    assert(CALLBACK_ORDER == 12);
+    token.cancel_with(CancelReason.Cancelled);
+    let late = token.register(first_callback);
+    assert(CALLBACK_ORDER == 121);
+    assert(token.reason() is Maybe.Some(CancelReason.Timeout { .. }));
+    drop(late);
+    drop(second);
+    drop(first);
+
+    let scope = CancelScope.with_timeout(Duration.from_millis(0));
+    scope.dismiss();
+    assert(scope.token().reason() is Maybe.Some(CancelReason.Timeout { .. }));
+}

@@ -87,9 +87,11 @@ module core.async.cancellation;
 mount sync.atomic.{AtomicInt, AtomicBool, MemoryOrdering};
 mount sync.mutex.Mutex;
 mount base.memory.{Shared, Weak, replace};
+mount core.collections.list.List;
 mount super.poll.{Poll};
 mount super.waker.{Waker, Context};
 mount super.future.{Future};
+mount super.timer.{SleepUntil, sleep_until};
 mount core.time.{Duration, Instant};
 
 // -----------------------------------------------------------------------------
@@ -258,6 +260,12 @@ public type CancellationFlag is {
 const STATE_ACTIVE: Int = 0;
 const STATE_CANCELLED: Int = 2;
 
+// Detach a whole observer queue before invoking any user callback.
+fn drain_observers<T>(queue: &Mutex<List<T>>) -> List<T> {
+    let mut guard = queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    replace(&mut *guard, List.new())
+}
+
 implement CancellationFlag {
     public fn new() -> CancellationFlag {
         CancellationFlag {
@@ -298,31 +306,20 @@ implement CancellationFlag {
         }
 
         // Transfer each queue before invoking user code outside its lock.
-        let waiters_drained = {
-            let mut wg = self.waiters.lock().unwrap_or_else(|p| p.into_inner());
-            let list = replace(&mut *wg, List.new());
-            list
-        };
-        for WaiterEntry { waker, .. } in waiters_drained.into_iter() {
+        let waiters = drain_observers(&self.waiters);
+        for WaiterEntry { waker, .. } in waiters.into_iter() {
             waker.wake();
         }
 
         // Drain callbacks.
-        let callbacks_drained = {
-            let mut cg = self.callbacks.lock().unwrap_or_else(|p| p.into_inner());
-            let list = replace(&mut *cg, List.new());
-            list
-        };
-        for entry in callbacks_drained {
+        let callbacks = drain_observers(&self.callbacks);
+        for entry in callbacks.into_iter() {
             (entry.callback)();
         }
 
         // Propagate to children (weak → strong upgrade; skip dead).
-        let children = {
-            let mut cg = self.children.lock().unwrap_or_else(|p| p.into_inner());
-            replace(&mut *cg, List.new())
-        };
-        for weak in children {
+        let children = drain_observers(&self.children);
+        for weak in children.into_iter() {
             if let Maybe.Some(child) = weak.upgrade() {
                 // Propagated reason — children see ParentCancelled,
                 // not the parent's own reason (structured traceability).
@@ -543,21 +540,21 @@ implement CancellationToken {
     /// Convenience: create a token that auto-cancels after `duration`.
     /// The timer is driven by the current runtime via `core.async.timer`.
     public fn with_timeout(duration: Duration) -> CancellationToken {
-        let src = CancellationTokenSource.new();
-        let token_clone = src.token.clone();
-        let deadline = Instant.now() + duration;
-        let _ = core.async.task.spawn_detached(async move {
-            core.async.timer.sleep(duration).await;
-            token_clone.cancel_with(CancelReason.Timeout { deadline: deadline });
-        });
-        src.token
+        CancellationToken.with_deadline(Instant.now() + duration)
     }
 
     /// Convenience: create a token that auto-cancels at an absolute deadline.
     public fn with_deadline(deadline: Instant) -> CancellationToken {
-        let now = Instant.now();
-        let d = if deadline > now { deadline - now } else { Duration.zero() };
-        CancellationToken.with_timeout(d)
+        let scheduled = CancellationToken.new();
+        let token = scheduled.clone();
+        if Instant.now() >= deadline {
+            scheduled.cancel_with(CancelReason.Timeout { deadline });
+        } else {
+            core.async.executor.spawn_on_owner(DeadlineCancellation {
+                timer: sleep_until(deadline), deadline, token: scheduled,
+            });
+        }
+        token
     }
 
     /// A token that is never cancelled. Useful as a placeholder in generic APIs
@@ -565,6 +562,22 @@ implement CancellationToken {
     public fn never() -> CancellationToken {
         static NEVER_FLAG: Shared<CancellationFlag> = Shared.new(CancellationFlag.new());
         CancellationToken { inner: NEVER_FLAG.clone() }
+    }
+}
+
+type DeadlineCancellation is { timer: SleepUntil, deadline: Instant, token: CancellationToken };
+
+implement Future for DeadlineCancellation {
+    type Output = ();
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> {
+        match self.timer.poll(cx) {
+            Poll.Pending => Poll.Pending,
+            Poll.Ready(()) => {
+                self.token.cancel_with(CancelReason.Timeout { deadline: self.deadline });
+                Poll.Ready(())
+            },
+        }
     }
 }
 
@@ -730,14 +743,10 @@ implement CancelScope {
 
     /// Scope that auto-cancels after `duration` OR on drop — whichever first.
     public fn with_timeout(duration: Duration) -> CancelScope {
-        let scope = CancelScope.new();
-        let token_clone = scope.source.token.clone();
-        let deadline = Instant.now() + duration;
-        let _ = core.async.task.spawn_detached(async move {
-            core.async.timer.sleep(duration).await;
-            token_clone.cancel_with(CancelReason.Timeout { deadline: deadline });
-        });
-        scope
+        CancelScope {
+            source: CancellationTokenSource { token: CancellationToken.with_timeout(duration) },
+            dismissed: AtomicBool.new(false),
+        }
     }
 
     /// Hand out an observer token for this scope.
