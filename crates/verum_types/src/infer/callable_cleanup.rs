@@ -140,7 +140,8 @@ impl TypeChecker {
             if matches!(retirement, Retirement::Iterator(_)) {
                 return pending.as_deref_mut().is_some_and(|pending| self.iteration_cleanup(&ty, site, pending));
             }
-            self.return_value_has_trivial_cleanup(&ty) || self.footprint_cleanup(&ty, site)
+            self.return_value_has_trivial_cleanup(&ty)
+                || self.storage_cleanup(&ty, site, pending.as_deref_mut())
         })
     }
 
@@ -157,7 +158,7 @@ impl TypeChecker {
             return false;
         };
         // A yielded value may be retired by the loop binding on any iteration.
-        if !self.footprint_cleanup(&iteration.item, site) {
+        if !self.storage_cleanup(&iteration.item, site, Some(pending)) {
             return false;
         }
         let cursor = &iteration.iter;
@@ -170,25 +171,10 @@ impl TypeChecker {
             };
             pending.push(call);
         }
-        if !self.footprint_cleanup(cursor, site) {
-            let Some(drop) = self.implicit_protocol_call(Role::Drop, "drop", cursor, site) else {
-                return false;
-            };
-            let Some(Type::Record(fields)) = self.expand_generic_to_record(cursor) else {
-                return false;
-            };
-            if !fields
-                .values()
-                .all(|field| self.footprint_cleanup(field, site))
-            {
-                return false;
-            }
-            pending.push(drop);
-        }
-        true
+        self.storage_cleanup(cursor, site, Some(pending))
     }
 
-    fn implicit_protocol_call(
+    pub(super) fn implicit_protocol_call(
         &mut self,
         role: verum_common::well_known_types::WellKnownProtocol,
         name: &str,

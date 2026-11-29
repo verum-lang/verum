@@ -19835,7 +19835,11 @@ impl TypeChecker {
             for impl_ in impls {
                 // Check if this implementation has the method directly
                 let method_ty_opt = impl_.methods.get(&method_name).cloned();
-                let own_method_ordinal_here = if method_ty_opt.is_some() {
+                // A declaration-only import publishes the implementation
+                // telescope before its method signatures. Its exact source
+                // member still identifies an override of the protocol method.
+                let declared_method = protocol_checker_guard.method_source_for_implementation(impl_, &method_name);
+                let own_method_ordinal_here = if method_ty_opt.is_some() || declared_method.is_some() {
                     own_method_ordinal += 1;
                     own_method_ordinal
                 } else {
@@ -19862,38 +19866,13 @@ impl TypeChecker {
                 // of the registered impl), not a hardcoded list of
                 // protocols/methods. Adding `Functor::map` works the
                 // same way without compiler change.
-                let proto_name_str = impl_
-                    .protocol
-                    .as_ident()
-                    .map(|id| id.name.as_str().to_string());
-                let method_ty_with_source = if let Some(ty) = method_ty_opt {
-                    Some((ty, impl_.protocol.clone()))
-                } else if let Some(name) = proto_name_str.as_ref().and_then(|n| {
-                    protocol_checker_guard
-                        .get_protocol_definition(n)
-                        .and_then(|p| p.methods.get(&method_name))
-                        .map(|m| m.ty.clone())
-                }) {
-                    Some((name, impl_.protocol.clone()))
-                } else {
-                    // Look in superprotocol hierarchy for this method (recursive BFS).
-                    // When Eq extends PartialEq, and PartialEq extends some other protocol,
-                    // methods from any ancestor should be available.
-                    if let Some(name) = proto_name_str {
-                        if let Some(proto_def) =
-                            protocol_checker_guard.get_protocol_definition(&name)
-                        {
-                            // Use find_superprotocol_method which does full BFS traversal
-                            protocol_checker_guard
-                                .find_superprotocol_method(proto_def, &method_name)
-                                .map(|method_info| (method_info.ty.clone(), impl_.protocol.clone()))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
+                let protocol_name = self.path_to_string(&impl_.protocol);
+                let method_ty_with_source = method_ty_opt.or_else(|| {
+                    let protocol = protocol_checker_guard.get_protocol_definition(&protocol_name)?;
+                    protocol.methods.get(&method_name)
+                        .or_else(|| protocol_checker_guard.find_superprotocol_method(protocol, &method_name))
+                        .map(|method| method.ty.clone())
+                }).map(|ty| (ty, impl_.protocol.clone()));
 
                 if let Some((method_ty, source_protocol)) = method_ty_with_source {
                     // Deduplicate by protocol name to avoid "AmbiguousMethod" for same protocol.
@@ -20035,7 +20014,7 @@ impl TypeChecker {
                         if own_method_ordinal_here > 0 {
                             overload_candidates.push((source_protocol.clone(), own_method_ordinal_here, signature.clone(), instance.clone()));
                             if own_method_ordinal_here == 1 {
-                                source_method = protocol_checker_guard.method_source_for_implementation(impl_, &method_name);
+                                source_method = declared_method;
                             }
                         }
                         candidates.push((source_protocol, signature, instance));
@@ -20379,13 +20358,14 @@ impl TypeChecker {
             && let verum_ast::decl::ImplItemKind::Function(source) = &implementation.items[index].kind
             && let Some(kind) = instance.as_ref().and_then(|candidate| candidate.receiver_kind)
             && kind == crate::core_metadata::ReceiverKind::from_declaration(source)
-            && let Some(body) = self.with_source_signature_scope(&owner, |checker|
-                super::returned_values::returned_value(checker, source))
         {
             let mut scheme = crate::TypeScheme::mono(method_ty.clone());
             scheme.receiver_kind = Some(kind);
+            // The selected implementation is callable evidence even when its
+            // return value or write footprint cannot be summarized.
+            scheme.returned_value = self.with_source_signature_scope(&owner, |checker|
+                super::returned_values::returned_value(checker, source));
             scheme.callable_source = Some((owner, Shared::new(source.clone())));
-            scheme.returned_value = Some(body);
             self.type_registry.register_declared_method_target(span, method_ty.clone(), resolved_ty.clone(), &scheme);
         } else {
             self.type_registry.register_call_target(span, method_ty.clone());

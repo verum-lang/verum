@@ -521,3 +521,50 @@ fn owned_iteration_checks_conversion_next_and_cursor_cleanup() {
         assert_callback_check(graph, accepts, &format!("{conversion} / {advance} / {cleanup} / {component_cleanup}"));
     }
 }
+
+#[test]
+fn callback_cleanup_checks_the_selected_affine_destructor_and_nested_owners() {
+    for (step, accepts) in [
+        ("self.n = self.n + 1;", true),
+        ("opaque();", false),
+        ("later();", false),
+    ] {
+        let provider = format!(r#"mount core.base.protocols.Drop;
+            type affine Handle is {{n: Int}};
+            implement Drop for Handle {{fn drop(&mut self) {{{step}}}}}
+            type HandleAlias is Handle; type Packet is Data {{ public value:HandleAlias }} | Empty;
+            fn opaque() {{ @intrinsic("syscall0", 1); }}
+            async fn later() {{}}
+            fn consume(owner:Packet)->Int {{ 7 }}
+            fn create(n:Int)->Packet {{ Data{{value:Handle{{n}}}} }}
+            public fn run(n:Int)->Int {{ let request=create(n); consume(request) }}"#);
+        let client = "mount provider.run; fn worker() { let callback:fn(Int)->Int=|n:Int| run(n); }";
+        let graph = registry(&[
+            ("core.base.protocols", "public type Drop is protocol { fn drop(&mut self); };"),
+            ("provider", &provider), ("client", client),
+        ]);
+        assert_callback_check(graph, accepts, step);
+    }
+}
+
+
+#[test]
+fn a_tuple_protocol_method_keeps_its_body_without_a_returned_value_summary() {
+    for (call, accepts) in [("", true), ("later();", false), ("opaque();", false)] {
+        let provider = format!(r#"public type Measure is protocol {{fn number(&self)->Int;}};
+            async fn later() {{}}
+            fn opaque() {{ @intrinsic("syscall0", 1); }}
+            implement Measure for (Int, Bool) {{
+                fn number(&self)->Int {{
+                    let (n, enabled) = *self;
+                    let mut count = n;
+                    while count > 2 {{ count = count - 1; }}
+                    {call}
+                    if enabled {{count}} else {{0}}
+                }}
+            }}"#);
+        let client = "mount provider.Measure; fn request(value:(Int,Bool))->Int {value.number()}
+            fn start() {let callback:fn((Int,Bool))->Int=|pair:(Int,Bool)| request(pair);}";
+        assert_callback_check(registry(&[("provider", &provider), ("client", client)]), accepts, call);
+    }
+}

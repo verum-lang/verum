@@ -445,7 +445,7 @@ impl TypeChecker {
             return false;
         }
         for (ty, site) in retired {
-            if !self.return_value_has_trivial_cleanup(&ty) && !self.footprint_cleanup(&ty, site) {
+            if !self.return_value_has_trivial_cleanup(&ty) && !self.storage_cleanup(&ty, site, Some(pending)) {
                 return false;
             }
         }
@@ -551,6 +551,8 @@ impl TypeChecker {
             .iter()
             .rev()
             .find(|(path, _)| path == owner)
+            .or_else(|| self.source_type_registration.prepared_source.as_ref()
+                .filter(|(path, _)| path == owner && owner == &self.current_module_path))
             .map(|(_, ast)| CallableSource::Lexical(ast.clone()))
             .or_else(|| {
                 self.module_registry
@@ -642,7 +644,9 @@ impl TypeChecker {
         let Ok((premises, callables)) = self.method_dispatch_premises(span) else { return false };
         let environment = self.source_type_registration.proof_environment(&premises, &callables);
         let candidates = protocols.get_implementations_in_environment(&receiver, environment);
-        let mut declaring = candidates.into_iter().filter(|implementation| implementation.methods.contains_key(method));
+        let mut declaring = candidates.into_iter().filter(|implementation|
+            implementation.methods.contains_key(method)
+                || protocols.method_source_for_implementation(implementation, method).is_some());
         declaring.next().is_some_and(|candidate| std::ptr::eq(candidate, selected)) && declaring.next().is_none()
     }
 }

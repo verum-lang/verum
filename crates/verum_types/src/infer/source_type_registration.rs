@@ -20,6 +20,9 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) scalar_binary_operands: Map<verum_ast::Span, bool>,
     /// Lexical source declarations available while preparing one module.
     pub local_declarations: List<(Text, verum_common::Shared<verum_ast::Module>)>,
+    /// Source of the last complete preparation, available to subsequent
+    /// `check_item` calls even for a file outside the module registry.
+    pub(super) prepared_source: Option<(Text, Shared<verum_ast::Module>)>,
     /// Exact source methods index their published lookup locations. Body
     /// checking updates these locations without scanning unrelated methods.
     pub method_publications: Map<(Text, verum_ast::Span), List<(Text, Text)>>,

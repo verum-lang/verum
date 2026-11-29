@@ -224,6 +224,18 @@ impl TypeChecker {
     /// Keep managed values whose cleanup is known, including unused owned
     /// locals. Retiring a reference handle does not drop its referent.
     pub(in crate::infer) fn footprint_cleanup(&mut self, ty: &Type, span: Span) -> bool {
+        self.storage_cleanup(ty, span, None)
+    }
+
+    /// A write footprint needs destruction without user code. A callback that
+    /// only excludes suspension may run destructors whose actual bodies satisfy
+    /// that contract. Both proofs visit all owned components.
+    pub(super) fn storage_cleanup(
+        &mut self,
+        ty: &Type,
+        span: Span,
+        mut calls: Option<&mut List<CallObligation>>,
+    ) -> bool {
         let mut pending = List::from_single(self.unifier.apply(ty));
         let mut remaining = MAX_SOURCE_CALL_STEPS;
         while let Some(ty) = pending.pop() {
@@ -231,7 +243,7 @@ impl TypeChecker {
                 return false;
             };
             remaining = next;
-            if matches!(
+            if calls.is_none() && matches!(
                 ty,
                 Type::Pointer { .. } | Type::VolatilePointer { .. } | Type::UnsafeReference { .. }
             ) {
@@ -261,23 +273,50 @@ impl TypeChecker {
                     let Some((name, arguments)) = self.conversion_nominal_head(&ty) else {
                         return false;
                     };
+                    if calls.is_some()
+                        && self.source_type_registration.completed_declaration(&name)
+                            .is_some_and(|declaration| matches!(declaration.body, TypeDeclBody::Alias(_)))
+                    {
+                        let Some(target) = self.expand_type_alias(&ty) else { return false; };
+                        if target == ty { return false; }
+                        pending.push(target);
+                        continue;
+                    }
                     if let Some(storage) = self.declared_runtime_storage_carrier(&name) {
                         // Retiring an owned backing allocation retires each owned
                         // element. Check their actual cleanup before admitting it.
                         let owned = storage.owned_storage_parameters();
-                        if storage.runtime_copy_storage().is_none() || owned.is_empty()
-                            || owned != storage.retained_storage_parameters() || owned.len() != arguments.len()
-                            || self.may_return_input_loan(&ty)
-                        { return false; }
+                        if storage.runtime_copy_storage().is_some() && !owned.is_empty()
+                            && owned == storage.retained_storage_parameters() && owned.len() == arguments.len()
+                            && !self.may_return_input_loan(&ty)
+                        {
+                            pending.extend(arguments.iter().cloned());
+                            continue;
+                        }
+                        // A final shared or unique allocation can retire the
+                        // payload as well as run its declared handle destructor.
+                        if calls.is_none() || storage.retained_storage_parameters().is_empty()
+                            || storage.retained_storage_parameters().len() != arguments.len()
+                        {
+                            return false;
+                        }
                         pending.extend(arguments.iter().cloned());
-                        continue;
                     }
-                    if !self.write_value_has_no_selected_drop(&ty, span) { return false; }
+                    if !self.write_value_has_no_selected_drop(&ty, span) {
+                        let Some(calls) = calls.as_deref_mut() else { return false; };
+                        if calls.len() >= MAX_SOURCE_CALL_STEPS { return false; }
+                        let Some(drop) = self.implicit_protocol_call(
+                            verum_common::well_known_types::WellKnownProtocol::Drop, "drop", &ty, span,
+                        ) else { return false; };
+                        calls.push(drop);
+                    }
                     let Some(source) = self.source_type_registration.completed_declaration(&name)
                     else {
                         return false;
                     };
-                    if source.resource_modifier.is_some() {
+                    if source.resource_modifier.is_some_and(|modifier|
+                        calls.is_none() || modifier == verum_ast::ResourceModifier::Linear)
+                    {
                         return false;
                     }
                     match &source.body {
@@ -302,9 +341,21 @@ impl TypeChecker {
                             else { return false; };
                             pending.extend(fields.into_values());
                         }
-                        TypeDeclBody::Variant(_) => {
-                            let Ok(Type::Variant(cases)) = self.expand_generic_to_variant(&ty)
+                        TypeDeclBody::Variant(variants) => {
+                            let Ok(Type::Variant(mut cases)) = self.expand_generic_to_variant(&ty)
                             else { return false; };
+                            if calls.is_some() {
+                                // Named fields of a sum case belong directly to
+                                // the sum whose destructor we already selected.
+                                for variant in variants.iter().filter(|variant|
+                                    self.cfg_evaluator.should_include(&variant.attributes)
+                                        && matches!(variant.data, Some(verum_ast::decl::VariantData::Record(_)))
+                                ) {
+                                    let Some(Type::Record(fields)) = cases.remove(&variant.name.name)
+                                    else { return false; };
+                                    pending.extend(fields.into_values());
+                                }
+                            }
                             pending.extend(cases.into_values());
                         }
                         _ => return false,

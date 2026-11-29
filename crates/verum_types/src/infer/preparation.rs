@@ -27,6 +27,8 @@ impl TypeChecker {
         errors.extend(self.with_module_declarations(module, |checker| {
             let mut errors = checker.prepare_module_types_in_source_scope(module);
             errors.extend(checker.prepare_module_values_in_source_scope(module));
+            checker.source_type_registration.prepared_source = checker
+                .source_type_registration.local_declarations.last().cloned();
             errors
         }));
         errors
