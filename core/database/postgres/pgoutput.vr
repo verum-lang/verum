@@ -29,15 +29,15 @@
 //                     't' len:i32 bytes:[len]   (text format)
 //                     'b' len:i32 bytes:[len]   (binary format)
 //
-// V0 SCOPE: B / C / R / I / U / D + tuple-data decoder. Enough for
-// every CDC consumer pattern — relation cache + DML stream.
+// Stream control messages (protocol 2+) use 'S' / 'E' / 'c' / 'A'.
+// The DML and relation layouts above are the non-streamed layouts.
 //
 // OUT of scope V0:
 //   * 'O' Origin (replication-origin tracking).
 //   * 'Y' Type (custom-type metadata).
 //   * 'T' Truncate (multi-relation operation).
 //   * 'M' Logical decoding message.
-//   * Streaming-tx variants 'S' / 'E' / 'c' / 'A' (proto v2+).
+//   * DML and relation layouts carrying a streamed transaction ID.
 //   * Two-phase commit prepare / commit-prepared.
 //
 // Each unhandled tag surfaces as `PgoUnknown { tag, payload }` so
@@ -185,11 +185,14 @@ public type StreamAbortMessage is {
     /// Subtransaction xid that aborted (== xid for top-level
     /// abort; nested savepoint xid for partial abort).
     public subtxn_xid: Int,
-    /// proto_version 4+ adds abort_lsn + abort_timestamp.
-    /// V0 always emits Maybe.None for these — caller connecting at v4
-    /// should re-parse via decode_stream_abort_v4 (TODO).
-    public abort_lsn: Maybe<Lsn>,
-    public abort_timestamp_us: Maybe<Int>,
+    /// Sent with parallel streaming from protocol version 4 onward.
+    public position: Maybe<StreamAbortPosition>,
+};
+
+public type StreamAbortPosition is {
+    public lsn: Lsn,
+    /// Microseconds since the PostgreSQL epoch.
+    public timestamp_us: Int,
 };
 
 public type TupleData is {
@@ -216,32 +219,28 @@ public type TupleColumn is
 public const PG_EPOCH_OFFSET_US: Int = 946684800_000_000;
 
 public fn decode_pgoutput(payload: List<Byte>) -> Result<PgoMessage, DbError> {
-    if payload.len() == 0 {
-        return Result.Err(decode_err("empty pgoutput payload"));
-    }
-    let tag = payload[0];
     let mut r = WireReader.new(payload);
-    let _ = match r.read_u8() {
-        Result.Ok(v)  => v,
-        Result.Err(_) => { return Result.Err(decode_err("pgoutput tag read failed")); }
+    let tag = match r.read_u8() {
+        Result.Ok(v) => v as Byte,
+        Result.Err(_) => return Result.Err(decode_err("empty pgoutput payload")),
     };
-
-    let t = (tag as Int) & 0xFF;
-    if t == ('B' as Int) { return decode_begin(&mut r); }
-    if t == ('C' as Int) { return decode_commit(&mut r); }
-    if t == ('R' as Int) { return decode_relation(&mut r); }
-    if t == ('I' as Int) { return decode_insert(&mut r); }
-    if t == ('U' as Int) { return decode_update(&mut r); }
-    if t == ('D' as Int) { return decode_delete(&mut r); }
-    // Streaming-transaction (proto_version 2+).
-    if t == ('S' as Int) { return decode_stream_start(&mut r); }
-    if t == ('E' as Int) { return Result.Ok(PgoStreamStop); }
-    if t == ('c' as Int) { return decode_stream_commit(&mut r); }
-    if t == ('A' as Int) { return decode_stream_abort(&mut r); }
-
-    // Drain rest as opaque bytes for downstream dispatch.
-    let rest = r.remaining_bytes();
-    Result.Ok(PgoUnknown { tag: tag, payload: rest })
+    let message = match tag {
+        b'B' => decode_begin(&mut r)?,
+        b'C' => decode_commit(&mut r)?,
+        b'R' => decode_relation(&mut r)?,
+        b'I' => decode_insert(&mut r)?,
+        b'U' => decode_update(&mut r)?,
+        b'D' => decode_delete(&mut r)?,
+        b'S' => decode_stream_start(&mut r)?,
+        b'E' => PgoStreamStop,
+        b'c' => decode_stream_commit(&mut r)?,
+        b'A' => decode_stream_abort(&mut r)?,
+        _ => return Result.Ok(PgoUnknown { tag, payload: r.remaining_bytes() }),
+    };
+    if r.remaining() != 0 {
+        return Result.Err(decode_err(&f"unexpected trailing bytes for pgoutput tag {tag}"));
+    }
+    Result.Ok(message)
 }
 
 // =============================================================================
@@ -284,10 +283,13 @@ fn decode_stream_start(r: &mut WireReader) -> Result<PgoMessage, DbError> {
         Result.Ok(v)  => v,
         Result.Err(_) => { return Result.Err(decode_err("StreamStart.xid truncated")); }
     };
-    let first_seg = read_u8(r, "StreamStart.first_segment")?;
+    let first_segment = match read_u8(r, "StreamStart.first_segment")? {
+        0 => false,
+        1 => true,
+        _ => return Result.Err(decode_err("StreamStart.first_segment must be 0 or 1")),
+    };
     Result.Ok(PgoStreamStart(StreamStartMessage {
-        xid: xid,
-        first_segment: first_seg != 0,
+        xid, first_segment,
     }))
 }
 
@@ -318,23 +320,15 @@ fn decode_stream_abort(r: &mut WireReader) -> Result<PgoMessage, DbError> {
         Result.Ok(v)  => v,
         Result.Err(_) => { return Result.Err(decode_err("StreamAbort.subtxn_xid truncated")); }
     };
-    // proto_version 4+ adds abort_lsn (i64) + abort_timestamp (i64).
-    // V0 detects this opportunistically — if the wire still has
-    // ≥ 16 bytes after the two xids, parse them; otherwise leave
-    // Maybe.None (proto v2 / v3).
-    let abort_lsn: Maybe<Lsn> = match r.read_i64_be() {
-        Result.Ok(v)  => Maybe.Some(Lsn.from_int(v)),
-        Result.Err(_) => Maybe.None,
-    };
-    let abort_ts: Maybe<Int> = match r.read_i64_be() {
-        Result.Ok(v)  => Maybe.Some(v),
-        Result.Err(_) => Maybe.None,
+    let position = if r.remaining() == 0 {
+        Maybe.None
+    } else {
+        let lsn = read_lsn(r, "StreamAbort.abort_lsn")?;
+        let timestamp_us = read_i64(r, "StreamAbort.abort_timestamp")?;
+        Maybe.Some(StreamAbortPosition { lsn, timestamp_us })
     };
     Result.Ok(PgoStreamAbort(StreamAbortMessage {
-        xid: xid,
-        subtxn_xid: subtxn_xid,
-        abort_lsn: abort_lsn,
-        abort_timestamp_us: abort_ts,
+        xid, subtxn_xid, position,
     }))
 }
 

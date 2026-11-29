@@ -143,7 +143,7 @@ public mount .pgoutput.{
     PgoStreamStart, PgoStreamStop, PgoStreamCommit, PgoStreamAbort,
     BeginMessage, CommitMessage, RelationMessage, RelationColumn,
     InsertMessage, UpdateMessage, DeleteMessage,
-    StreamStartMessage, StreamCommitMessage, StreamAbortMessage,
+    StreamStartMessage, StreamCommitMessage, StreamAbortMessage, StreamAbortPosition,
     OldTupleVariant, OtvKey, OtvOld,
     OldTupleKind, OtkKey, OtkOld,
     TupleData, TupleColumn, TcNull, TcUnchangedToast, TcText, TcBinary,

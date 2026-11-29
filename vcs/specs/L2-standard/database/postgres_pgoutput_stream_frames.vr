@@ -1,0 +1,63 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: postgres, replication, wire
+// @expected-exit: 0
+
+mount core.database.postgres.pgoutput.{
+    decode_pgoutput, PgoStreamAbort, PgoStreamStart, PgoStreamStop, PgoUnknown,
+};
+
+fn main() {
+    match decode_pgoutput([83, 1, 2, 3, 4, 1]) {
+        Ok(PgoStreamStart(s)) => assert(s.xid == 16909060 && s.first_segment),
+        _ => panic("missing first segment"),
+    }
+    match decode_pgoutput([83, 1, 2, 3, 4, 0]) {
+        Ok(PgoStreamStart(s)) => assert(!s.first_segment),
+        _ => panic("missing continuation"),
+    }
+    assert(decode_pgoutput([83, 0, 0, 0, 1, 2]) is Err(_));
+    assert(decode_pgoutput([83, 0, 0, 0, 1, 255]) is Err(_));
+    assert(decode_pgoutput([83, 1]) is Err(_));
+    assert(decode_pgoutput([69]) is Ok(PgoStreamStop));
+    assert(decode_pgoutput([69, 0]) is Err(_));
+
+    match decode_pgoutput([65, 0, 0, 0, 9, 0, 0, 0, 8]) {
+        Ok(PgoStreamAbort(a)) => assert(a.xid == 9 && a.subtxn_xid == 8 && a.position.is_none()),
+        _ => panic("missing base abort"),
+    }
+    match decode_pgoutput([
+        65, 0, 0, 0, 9, 0, 0, 0, 8,
+        0, 0, 0, 1, 0, 0, 0, 2,
+        255, 255, 255, 255, 255, 255, 255, 254,
+    ]) {
+        Ok(PgoStreamAbort(a)) => {
+            let p = a.position.expect("missing parallel abort position");
+            assert(p.lsn.raw() == 4294967298);
+            assert(p.timestamp_us == -2);
+        }
+        _ => panic("missing extended abort"),
+    }
+    assert(decode_pgoutput([65, 0, 0, 0, 9, 0, 0, 0]) is Err(_));
+    let mut length = 1;
+    while length <= 17 {
+        let mut payload: List<Byte> = [65, 0, 0, 0, 9, 0, 0, 0, 8];
+        let mut i = 0;
+        while i < length {
+            payload.push(0);
+            i = i + 1;
+        }
+        let decoded = decode_pgoutput(payload);
+        assert((decoded is Ok(PgoStreamAbort(_))) == (length == 16));
+        length = length + 1;
+    }
+
+    match decode_pgoutput([255, 0, 31, 255]) {
+        Ok(PgoUnknown { tag, payload }) => {
+            assert(tag == 255 && payload.len() == 3);
+            assert(payload[0] == 0 && payload[1] == 31 && payload[2] == 255);
+        }
+        _ => panic("unknown tag lost its payload"),
+    }
+}
