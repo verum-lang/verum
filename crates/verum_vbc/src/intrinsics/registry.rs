@@ -1633,6 +1633,10 @@ impl Intrinsic {
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::TextAdoptOwned | InlineSequenceId::TextReleaseStorage,
             )
+            // Pointer arithmetic computes an address without accessing its pointee.
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::PtrOffset | InlineSequenceId::PtrSubSeq,
+            )
             // Constructs a slice descriptor from pointer and length on the
             // calling stack. This bound establishes only absence of suspension.
             | CodegenStrategy::InlineSequence(InlineSequenceId::MakeSlice { .. })

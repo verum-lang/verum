@@ -127,3 +127,22 @@ fn text_storage_retirement_and_adoption_complete_on_the_calling_stack() {
         assert_eq!(operation.call_bound(), IntrinsicCallBound::Unknown);
     }
 }
+
+#[test]
+fn pointer_arithmetic_excludes_suspension_without_certifying_the_pointee() {
+    for name in ["ptr_offset", "ptr_offset_mut", "ptr_add", "ptr_sub"] {
+        let operation = &lookup_intrinsic(name).unwrap().intrinsic;
+        assert_eq!(
+            operation.call_bound(),
+            IntrinsicCallBound::Synchronous,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        lookup_intrinsic("drop_in_place")
+            .unwrap()
+            .intrinsic
+            .call_bound(),
+        IntrinsicCallBound::Unknown
+    );
+}
