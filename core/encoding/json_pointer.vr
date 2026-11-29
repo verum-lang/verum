@@ -256,8 +256,8 @@ public fn resolve(p: &JsonPointer, doc: &JsonValue) -> Maybe<JsonValue> {
         let tok = &p.tokens[i];
         cursor = match cursor {
             JsonValue.JsonObject(m) => {
-                match m.get(tok) {
-                    Maybe.Some(v) => clone_value(v),
+                match m.get_key_value(tok) {
+                    Maybe.Some((_, v)) => clone_value(v),
                     Maybe.None    => return Maybe.None,
                 }
             },
@@ -340,8 +340,8 @@ fn clone_value(v: &JsonValue) -> JsonValue {
             loop {
                 match keys.next() {
                     Maybe.Some(k) => {
-                        match m.get(k) {
-                            Maybe.Some(val) => { out.insert(k.clone(), clone_value(val)); },
+                        match m.get_key_value(&k) {
+                            Maybe.Some((_, val)) => { out.insert(k.clone(), clone_value(val)); },
                             Maybe.None => {},
                         }
                     },

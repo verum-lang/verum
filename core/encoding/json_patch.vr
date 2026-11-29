@@ -156,13 +156,13 @@ fn parse_op(v: &JsonValue) -> Result<JsonPatchOp, JsonPatchError> {
         JsonValue.JsonObject(m) => m,
         _ => return Result.Err(JsonPatchError.Malformed(Text.from("op must be object"))),
     };
-    let op_str = match obj.get(&Text.from("op")) {
+    let op_str = match obj.get("op") {
         Maybe.Some(JsonValue.JsonString(s)) => s,
         _ => return Result.Err(JsonPatchError.MissingField(Text.from("op"))),
     };
 
-    let path_str = match obj.get(&Text.from("path")) {
-        Maybe.Some(JsonValue.JsonString(s)) => s.clone(),
+    let path_str = match obj.get("path") {
+        Maybe.Some(JsonValue.JsonString(s)) => s,
         _ => return Result.Err(JsonPatchError.MissingField(Text.from("path"))),
     };
     let path = pointer_parse(&path_str)
@@ -185,8 +185,8 @@ fn parse_op(v: &JsonValue) -> Result<JsonPatchOp, JsonPatchError> {
         return Result.Ok(JsonPatchOp.Test { path: path, value: value });
     }
     if name == b"move" || name == b"copy" {
-        let from_str = match obj.get(&Text.from("from")) {
-            Maybe.Some(JsonValue.JsonString(s)) => s.clone(),
+        let from_str = match obj.get("from") {
+            Maybe.Some(JsonValue.JsonString(s)) => s,
             _ => return Result.Err(JsonPatchError.MissingField(Text.from("from"))),
         };
         let from = pointer_parse(&from_str)
@@ -200,8 +200,8 @@ fn parse_op(v: &JsonValue) -> Result<JsonPatchOp, JsonPatchError> {
 }
 
 fn get_required_value(obj: &Map<Text, JsonValue>) -> Result<JsonValue, JsonPatchError> {
-    match obj.get(&Text.from("value")) {
-        Maybe.Some(v) => Result.Ok(clone_value(v)),
+    match obj.get("value") {
+        Maybe.Some(v) => Result.Ok(v),
         Maybe.None    => Result.Err(JsonPatchError.MissingField(Text.from("value"))),
     }
 }
@@ -297,8 +297,8 @@ fn walk_path(doc: &JsonValue, path: &JsonPointer) -> Maybe<JsonValue> {
         let tok = &tokens[i];
         cursor = match cursor {
             JsonValue.JsonObject(m) => {
-                match m.get(tok) {
-                    Maybe.Some(v) => clone_value(v),
+                match m.get_key_value(tok) {
+                    Maybe.Some((_, v)) => clone_value(v),
                     Maybe.None    => return Maybe.None,
                 }
             },
@@ -348,16 +348,16 @@ fn rebuild_with_set(
             loop {
                 match iter.next() {
                     Maybe.Some(k) => {
-                        match m.get(k) {
-                            Maybe.Some(v) => { out.insert(k.clone(), clone_value(v)); },
+                        match m.get_key_value(&k) {
+                            Maybe.Some((_, v)) => { out.insert(k.clone(), clone_value(v)); },
                             Maybe.None => {},
                         }
                     },
                     Maybe.None => break,
                 }
             }
-            let child_base = match m.get(tok) {
-                Maybe.Some(v) => clone_value(v),
+            let child_base = match m.get_key_value(tok) {
+                Maybe.Some((_, v)) => clone_value(v),
                 Maybe.None    => JsonValue.JsonNull,
             };
             let new_child = if at + 1 == tokens.len() {
@@ -444,8 +444,8 @@ fn rebuild_with_remove(
                         if at + 1 == tokens.len() && k.as_bytes() == tok.as_bytes() {
                             // Skip this key — that's the removal.
                         } else {
-                            match m.get(k) {
-                                Maybe.Some(v) => {
+                            match m.get_key_value(&k) {
+                                Maybe.Some((_, v)) => {
                                     if k.as_bytes() == tok.as_bytes() {
                                         let new_v = rebuild_with_remove(v, tokens, at + 1)?;
                                         out.insert(k.clone(), new_v);
@@ -543,8 +543,8 @@ fn clone_value(v: &JsonValue) -> JsonValue {
             loop {
                 match iter.next() {
                     Maybe.Some(k) => {
-                        match m.get(k) {
-                            Maybe.Some(v) => { out.insert(k.clone(), clone_value(v)); },
+                        match m.get_key_value(&k) {
+                            Maybe.Some((_, v)) => { out.insert(k.clone(), clone_value(v)); },
                             Maybe.None => {},
                         }
                     },
