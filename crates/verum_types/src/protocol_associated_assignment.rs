@@ -279,7 +279,7 @@ impl super::ProtocolBound {
         &self,
         self_var: Option<TypeVar>,
         substitution: &Substitution,
-        member: impl Fn(&str) -> Result<Type, Text>,
+        mut member: impl FnMut(&str) -> Result<Type, Text>,
     ) -> Result<Self, Text> {
         Ok(Self {
             protocol: self.protocol.clone(),
@@ -287,7 +287,7 @@ impl super::ProtocolBound {
             args: self
                 .args
                 .iter()
-                .map(|ty| instantiate_result_type(ty, self_var, substitution, &member))
+                .map(|ty| instantiate_result_type(ty, self_var, substitution, &mut member))
                 .collect::<Result<_, _>>()?,
             associated_types: self
                 .associated_types
@@ -295,7 +295,7 @@ impl super::ProtocolBound {
                 .map(|(name, ty)| {
                     Ok((
                         name.clone(),
-                        instantiate_result_type(ty, self_var, substitution, &member)?,
+                        instantiate_result_type(ty, self_var, substitution, &mut member)?,
                     ))
                 })
                 .collect::<Result<_, Text>>()?,
@@ -308,7 +308,7 @@ fn instantiate_result_type(
     ty: &Type,
     self_var: Option<TypeVar>,
     substitution: &Substitution,
-    member: &impl Fn(&str) -> Result<Type, Text>,
+    member: &mut impl FnMut(&str) -> Result<Type, Text>,
 ) -> Result<Type, Text> {
     let Some(receiver) = self_var else { return ty.try_apply_subst(substitution) };
     let sibling = |ty: &Type, receiver| {

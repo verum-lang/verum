@@ -624,6 +624,44 @@ fn actual_iterator_product_by_preserves_its_generic_accumulator_argument() {
 }
 
 #[test]
+fn a_bounded_iterator_returned_by_a_generic_method_executes_its_own_next() {
+    let mut iterator = actual_iterator(&[]);
+    iterator.items.extend(parse("mount core.base.maybe.Maybe;").items);
+    let mut maybe = parse(include_str!("../../../core/base/maybe.vr"));
+    maybe.items.retain(|item| matches!(&item.kind,
+        ItemKind::Module(decl) if decl.items.is_none())
+        || matches!(&item.kind, ItemKind::Type(decl) if decl.name.as_str() == "Maybe"));
+    let source = parse(r#"
+        module consumer;
+        mount core.base.iterator.Iterator;
+        mount core.base.maybe.Maybe;
+        type Weight is protocol { fn weight(&self) -> Int; };
+        type Sample is { amount: Int };
+        implement Weight for Sample { fn weight(&self) -> Int { self.amount } }
+        type Series<T> is { item: T };
+        type Cursor<T> is { item: T, left: Int };
+        implement<T> Series<T> {
+            fn entries(self) -> Cursor<T> { Cursor { item: self.item, left: 2 } }
+        }
+        implement<T: Weight> Iterator for Cursor<T> {
+            type Item = Int;
+            fn next(&mut self) -> Maybe<Int> {
+                if self.left == 0 { return Maybe.None; }
+                self.left = self.left - 1;
+                Maybe.Some(self.item.weight() + self.left)
+            }
+        }
+        fn total<T: Weight>(series: Series<T>) -> Int {
+            let mut sum = 0;
+            for value in series.entries() { sum = sum + value; }
+            sum
+        }
+        fn run() -> Int { total(Series { item: Sample { amount: 36 } }) }
+    "#);
+    execute_source_and_wire(compile(&[&maybe, &iterator, &source]).unwrap(), 73);
+}
+
+#[test]
 fn a_static_protocol_result_supplies_the_callers_generic_argument() {
     let module = parse(r#"
         module consumer;

@@ -2323,22 +2323,21 @@ impl TypeChecker {
         if let Some(name) = head_name {
             self.ensure_stdlib_type_loaded_transitive(&name);
         }
-        if let Some(resolution) = self.protocol_checker.read().resolve_into_iterator_protocol(ty) {
-            return Ok(Some(resolution));
-        }
-        self.load_source_operator_implementation(head, WellKnownProtocol::IntoIterator, span)?;
-        Ok(self.protocol_checker.read().resolve_into_iterator_protocol(ty))
+        let role = WellKnownProtocol::IntoIterator;
+        let Some(name) = self.source_operator_name(role) else {
+            return Ok(self.protocol_checker.read().resolve_into_iterator_protocol(ty));
+        };
+        self.with_source_operator(head, name, span, |checker, protocol, environment| {
+            checker.into_iterator_in(ty, protocol, environment)
+        })
     }
 
     pub(super) fn declared_iterator_item(&mut self, ty: &Type, span: Span) -> Result<Option<Type>> {
         use verum_common::well_known_types::WellKnownProtocol;
-        let role = WellKnownProtocol::Iterator;
-        self.load_source_operator_implementation(ty, role, span)?;
-        let Some(name) = self.source_operator_name(role) else { return Ok(None); };
-        let protocol = Self::text_to_path(&name);
-        let checker = self.protocol_checker.read();
-        Ok(checker.resolve_associated_type(ty, &protocol, &Text::from("Item")).ok()
-            .map(|item| checker.normalize_projection_type(&item)))
+        let Some(name) = self.source_operator_name(WellKnownProtocol::Iterator) else { return Ok(None); };
+        self.with_source_operator(ty, name, span, |checker, protocol, environment| {
+            checker.operator_member_in(ty, protocol, "Item", environment)
+        })
     }
 
     /// MOUNT-TYPE-AUTHORITY-1 — mount-scoped lazy type load.

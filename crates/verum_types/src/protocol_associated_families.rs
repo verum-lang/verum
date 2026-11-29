@@ -61,6 +61,8 @@ pub struct FamilyApplication {
     pub arguments: List<Type>,
     pub result: Type,
     components: Option<ComponentPlan>,
+    /// Applicable declarations whose results still require component reduction.
+    alternatives: List<FamilyApplication>,
 }
 
 impl ProtocolChecker {
@@ -256,17 +258,6 @@ impl ProtocolChecker {
             .ok_or_else(|| Text::from("dynamic receiver lacks the selected associated equality"))
     }
 
-    fn same_family_application(&self, left: &FamilyApplication, right: &FamilyApplication) -> bool {
-        left.arguments.len() == right.arguments.len()
-            && left.arguments.iter().zip(&right.arguments).all(|(a, b)| self.types_structurally_equal(a, b))
-            && self.types_structurally_equal(&left.result, &right.result)
-            && match (&left.components, &right.components) {
-                (Some(left), Some(right)) => left.agrees_with(right, self),
-                (None, None) => true,
-                _ => false,
-            }
-    }
-
     /// Equations supplied by actual declaration premises for one selected
     /// associated member. A same-spelling member on another protocol is not
     /// evidence: both routes must reach the same declaration-owned family.
@@ -438,6 +429,7 @@ impl ProtocolChecker {
                 };
                 let application = FamilyApplication {
                     components: None,
+                    alternatives: List::new(),
                     result: equality.cloned().unwrap_or_else(|| {
                         if completed.is_empty() { projection } else {
                             Type::TypeApp { constructor: Box::new(projection), args: completed.clone() }
@@ -545,19 +537,22 @@ impl ProtocolChecker {
                     }
                 };
                 if let Some((prior_protocol, prior_owner, prior)) = &mut selected {
-                    if prior_protocol != &declaration.owner
-                        || prior_owner != &declaration.arguments
-                        || !self.same_family_application(prior, &application)
+                    if prior_protocol != &declaration.owner || prior_owner != &declaration.arguments
+                        || prior.arguments.len() != application.arguments.len()
+                        || !prior.arguments.iter().zip(&application.arguments)
+                            .all(|(left, right)| self.types_structurally_equal(left, right))
                     {
-                        return Err(
-                            "associated family application has competing declaration bindings"
-                                .into(),
-                        );
+                        return Err(format!("associated family `{receiver}.{name}` has competing declaration owners or arguments").into());
                     }
-                    if let (Some(kept), Some(additional)) = (&mut prior.components, application.components) {
-                        for bound in additional.result_bounds {
-                            if !kept.result_bounds.contains(&bound) { kept.result_bounds.push(bound); }
-                        }
+                    if prior.components.is_some() || application.components.is_some() {
+                        // Each applicable instance must prove its own projected
+                        // bounds before its normal result can agree with the first.
+                        prior.alternatives.push(application);
+                    } else if !self.types_structurally_equal(&prior.result, &application.result) {
+                        return Err(format!(
+                            "associated family `{receiver}.{name}` has competing declaration bindings: `{}` and `{}`",
+                            prior.result, application.result
+                        ).into());
                     }
                 } else {
                     selected = Some((declaration.owner.clone(), declaration.arguments.clone(), application));
@@ -765,10 +760,11 @@ impl ProtocolChecker {
         if result.has_value_inference() || result.value_ids().iter().any(|id| !allowed_values.contains(id)) {
             return Err("associated family result contains an unbound declaration value".into());
         }
+        let mut application = FamilyApplication { arguments, result, components, alternatives: List::new() };
         let bounds = self.family_result_bounds(
-            implementation, name, declaration, &declaration_scope, implementation_scope,
+            implementation, name, declaration, &declaration_scope,
+            |member| application.bound_component(self, &member, implementation_scope, implementation),
         )?;
-        let mut application = FamilyApplication { arguments, result, components };
         if let Some(plan) = &mut application.components {
             plan.result_bounds = bounds;
         } else {
@@ -779,7 +775,7 @@ impl ProtocolChecker {
 
     fn family_result_bounds(
         &self, implementation: &ProtocolImpl, name: &Text, declaration: &AssociatedType,
-        declaration_scope: &Substitution, implementation_scope: &Substitution,
+        declaration_scope: &Substitution, mut instantiate: impl FnMut(Type) -> Result<Type, Text>,
     ) -> Result<List<ProtocolBound>, Text> {
         declaration.bounds.iter().map(|bound| {
             bound.instantiate_family_result(declaration.binders.self_type, declaration_scope, |member| {
@@ -789,10 +785,10 @@ impl ProtocolChecker {
                 let owner = self.associated_declaration_application(
                     &key, &implementation.protocol_args, &implementation.for_type, name, &mut Vec::new(),
                 )?.ok_or_else(|| Text::from("associated result bound has no declaring protocol"))?;
-                self.source_impl_projection(
+                instantiate(self.source_impl_projection(
                     implementation, &owner.owner, &owner.arguments, &Text::from(member),
                     &[], &implementation.where_clauses,
-                )?.try_apply_subst(implementation_scope)
+                )?)
             })
         }).collect()
     }
@@ -894,7 +890,7 @@ impl ProtocolChecker {
         }
         let result = assignment.instantiate(&arguments, &Substitution::new())?;
         let bounds = self.family_result_bounds(
-            implementation, name, &declaration, &scope, &Substitution::new(),
+            implementation, name, &declaration, &scope, Ok,
         )?;
         for bound in bounds {
             self.check_universal_bounds(&result, std::slice::from_ref(&bound), &assumptions)
@@ -1110,7 +1106,7 @@ impl ProtocolChecker {
         supplied: &[Type],
         assumptions: &[WhereClause],
     ) -> Result<Type, Text> {
-        let key = self.extract_protocol_name(&implementation.protocol);
+        let key = self.make_protocol_key(&implementation.protocol);
         let selected = self
             .associated_declaration_application(
                 method_owner,

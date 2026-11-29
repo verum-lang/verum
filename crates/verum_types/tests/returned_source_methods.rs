@@ -1414,6 +1414,81 @@ fn imported_for_loop_items_follow_into_iterator_even_with_another_item_first() {
 }
 
 #[test]
+fn conditional_iteration_uses_the_callers_rigid_bounds_and_the_declared_item() {
+    let protocols = "public type IntoIterator is protocol { type Item; type IntoIter; }; public type Iterator is protocol { type Item; };";
+    for (role, members) in [
+        ("IntoIterator", "type Item = T; type IntoIter = Self;"),
+        ("Iterator", "type Item = T;"),
+    ] {
+        let library = format!("mount core.base.iterator.{role};
+            public type Eligible is protocol {{ }};
+            public type Batch<T> is {{ public count: Int }};
+            implement<T: Eligible> {role} for Batch<T> {{ {members} }}
+            public type Group<T> is {{ public count: Int }};
+            implement<T> Group<T> {{ public fn entries(&self) -> Batch<T> {{ Batch {{ count: self.count }} }} }}");
+        let modules = [("core.base.iterator", protocols), ("fixture.groups", library.as_str())];
+        let imports = "mount fixture.groups.{Group, Eligible};";
+        let iterate = "for item in group.entries() { consume(item); }";
+        let bounded = format!("{imports} fn visit<T: Eligible>(group: &Group<T>, consume: fn(T)) {{ {iterate} }}");
+        let errors = check(&bounded, &modules);
+        assert!(errors.is_empty(), "{role}: {errors:?}");
+
+        let unbounded = bounded.replace("T: Eligible", "T");
+        let errors = check(&unbounded, &modules);
+        assert!(errors.iter().any(|error| error.contains("E405")), "{role}: {errors:?}");
+
+        let wrong_item = bounded.replace("consume: fn(T)", "consume: fn(Bool)");
+        let errors = check(&wrong_item, &modules);
+        assert!(errors.iter().any(|error| error.contains("Mismatch") || error.contains("Rigid")), "{role}: {errors:?}");
+    }
+}
+
+#[test]
+fn overlapping_iteration_witnesses_must_agree_after_projection() {
+    let protocols = "public type Iterator is protocol { type Item; };
+        public type IntoIterator is protocol { type Item; type IntoIter: Iterator<Item = Self.Item>; };
+        implement<I: Iterator> IntoIterator for I { type Item = I.Item; type IntoIter = I; }";
+    let library = "mount core.base.iterator.{Iterator, IntoIterator};
+        public type Key is protocol { };
+        public type Pairs<T> is { public count: Int };
+        implement<T: Key> Iterator for Pairs<T> { type Item = (T, Bool); }
+        implement<T: Key> IntoIterator for Pairs<T> { type Item = (T, Bool); type IntoIter = Pairs<T>; }";
+    let source = "mount core.base.iterator.*; mount fixture.pairs.{Key, Pairs};
+        fn visit<T: Key>(pairs: Pairs<T>, accept: fn(T, Bool)) {
+            for (item, flag) in pairs { accept(item, flag); }
+        }";
+    let run = |source: &str, protocols: &str, library: &str|
+        check(source, &[("core.base.iterator", protocols), ("fixture.pairs", library)]);
+    let errors = run(source, protocols, library);
+    assert!(errors.is_empty(), "{errors:?}");
+    let conflicting = library.replace("type Item = (T, Bool); type IntoIter", "type Item = (Bool, T); type IntoIter");
+    let unused_items = source.replace("accept(item, flag);", "");
+    let errors = run(&unused_items, protocols, &conflicting);
+    assert!(errors.iter().any(|error| error.contains("E405")
+        && error.contains("sets Item") && error.contains("expected (Bool,")), "{errors:?}");
+    // With no sibling result constraint, the conflicting instances themselves
+    // must still reject the loop even when its body never observes an item.
+    let independent = protocols.replace("type IntoIter: Iterator<Item = Self.Item>", "type IntoIter");
+    let errors = run(&unused_items, &independent, &conflicting);
+    assert!(errors.iter().any(|error| error.contains("E405") && error.contains("competing")), "{errors:?}");
+}
+
+#[test]
+fn iteration_of_a_type_parameter_requires_its_own_membership_and_item() {
+    let protocols = [("core.base.iterator", "public type Iterator is protocol { type Item; };")];
+    let source = "mount core.base.iterator.Iterator;
+        fn visit<I: Iterator<Item = Int>>(xs: I, consume: fn(Int)) {
+            for item in xs { consume(item); }
+        }";
+    let errors = check(source, &protocols);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source.replace("I: Iterator<Item = Int>", "I"), &protocols);
+    assert!(errors.iter().any(|error| error.contains("E405")), "{errors:?}");
+    let errors = check(&source.replace("consume: fn(Int)", "consume: fn(Bool)"), &protocols);
+    assert!(errors.iter().any(|error| error.contains("Mismatch")), "{errors:?}");
+}
+
+#[test]
 fn a_nominal_with_an_unrelated_item_member_is_not_an_iterable() {
     let sources = [("fixture.pretend", r#"
         public type Other is protocol { type Item; };

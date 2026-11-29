@@ -9558,102 +9558,52 @@ impl ProtocolChecker {
     /// * `Some(IntoIteratorResolution)` with Item and Iter types
     /// * `None` if the type doesn't implement IntoIterator
     pub fn resolve_into_iterator_protocol(&self, ty: &Type) -> Option<IntoIteratorResolution> {
-        // Handle type variables by creating fresh associated type variables
-        if let Type::Var(_) = ty {
-            let item = Type::Var(TypeVar::fresh());
-            let iter = Type::Var(TypeVar::fresh());
-            return Some(IntoIteratorResolution { item, iter });
+        self.into_iterator_in(
+            ty, &self.operator_protocol_path(WellKnownProtocol::IntoIterator),
+            ConstraintEnvironment::new(&[], &Default::default()),
+        ).ok().flatten()
+    }
+
+    pub(crate) fn into_iterator_in(
+        &self, ty: &Type, protocol: &Path, environment: ConstraintEnvironment<'_>,
+    ) -> Result<Option<IntoIteratorResolution>, Text> {
+        let mut references = List::new();
+        let mut base = ty;
+        while let Type::Reference { inner, mutable } | Type::CheckedReference { inner, mutable }
+            | Type::UnsafeReference { inner, mutable } = base
+        {
+            references.push((base, *mutable));
+            base = inner;
         }
 
-        // =========================================================================
-        // PRIMITIVE TYPE HANDLING
-        // These are language-level primitive types, not stdlib types.
-        // Their IntoIterator semantics are defined by the language, not the library.
-        // =========================================================================
-
-        // Handle arrays: [T; N] is a primitive type, not a stdlib type
-        // Arrays have built-in iteration semantics: Item = T (by value)
-        // This is language-level support, not stdlib-dependent.
-        if let Type::Array { element, .. } = ty {
-            return Some(IntoIteratorResolution {
-                item: *element.clone(),
-                // The iterator type is opaque at this level - we just need Item type
-                // for pattern matching in for-loops
-                iter: ty.clone(),
-            });
-        }
-
-        // Handle slices: &[T] is a primitive type
-        // Slices iterate by reference: Item = &T
-        if let Type::Slice { element } = ty {
-            return Some(IntoIteratorResolution {
-                item: Type::Reference {
-                    inner: element.clone(),
-                    mutable: false,
-                },
-                iter: ty.clone(),
-            });
-        }
-
-        // Handle Generator type (primitive coroutine type)
-        // Generator<Yield, Return> is iterable with Item = Yield
-        if let Type::Generator { yield_ty, .. } = ty {
-            return Some(IntoIteratorResolution {
-                item: *yield_ty.clone(),
-                iter: ty.clone(), // Generator is its own iterator
-            });
-        }
-
-        // Handle Text type (primitive string type)
-        // Text is iterable over its UTF-8 bytes as Int values.
-        // This is a language-level primitive, not stdlib-dependent.
-        if matches!(ty, Type::Text) {
-            return Some(IntoIteratorResolution {
-                item: Type::Int,
-                iter: ty.clone(),
-            });
-        }
-
-        // Handle references: &T, &mut T
-        // References to iterables have special borrowing semantics
-        let inner_and_mutable = match ty {
-            Type::Reference { inner, mutable } => Some((inner.as_ref(), *mutable)),
-            Type::CheckedReference { inner, mutable } => Some((inner.as_ref(), *mutable)),
-            Type::UnsafeReference { inner, mutable } => Some((inner.as_ref(), *mutable)),
+        let declared = |receiver: &Type| -> Result<Option<IntoIteratorResolution>, Text> {
+            let Some(item) = self.operator_member_in(receiver, protocol, "Item", environment)? else {
+                return Ok(None);
+            };
+            Ok(self.operator_member_in(receiver, protocol, "IntoIter", environment)?
+                .map(|iter| IntoIteratorResolution { item, iter }))
+        };
+        let primitive = match base {
+            Type::Array { element, .. } => Some(element.as_ref().clone()),
+            Type::Slice { element } => Some(Type::Reference { inner: element.clone(), mutable: false }),
+            Type::Generator { yield_ty, .. } => Some(yield_ty.as_ref().clone()),
+            Type::Text => Some(Type::Int),
             _ => None,
         };
-
-        if let Some((inner, mutable)) = inner_and_mutable {
-            // For references, try to resolve the inner type's IntoIterator
-            // and wrap the Item type in a reference
-            if let Some(inner_resolution) = self.resolve_into_iterator_protocol(inner) {
-                let ref_item = Type::Reference {
-                    inner: Box::new(inner_resolution.item),
-                    mutable,
-                };
-                return Some(IntoIteratorResolution {
-                    item: ref_item,
-                    iter: inner_resolution.iter,
-                });
-            }
-        }
-
-        // =========================================================================
-        // Protocol-based resolution (stdlib-agnostic)
-        // All other types (List, Range, Map, etc.) must have their IntoIterator
-        // implementations registered via `implement IntoIterator for T { ... }`
-        // =========================================================================
-        // Try to resolve IntoIterator via registered protocol implementation.
-        // This is the preferred method as it doesn't require hardcoded type knowledge.
-        let protocol = self.operator_protocol_path(WellKnownProtocol::IntoIterator);
-        let (implementation, substitution) =
-            self.find_impl_with_substitution(ty, &protocol)?;
-        let member = |name: &str| {
-            let template = implementation.ordinary_associated_type(&name.into()).ok()??;
-            let item = template.try_apply_subst(&substitution).ok()?;
-            Some(self.normalize_projection_type(&item))
+        let mut resolved = match primitive {
+            Some(item) => Some(IntoIteratorResolution { item, iter: base.clone() }),
+            None => declared(base)?,
         };
-        Some(IntoIteratorResolution { item: member("Item")?, iter: member("IntoIter")? })
+        for (reference, mutable) in references.into_iter().rev() {
+            resolved = match resolved {
+                Some(resolution) => Some(IntoIteratorResolution {
+                    item: Type::Reference { inner: Box::new(resolution.item), mutable },
+                    iter: resolution.iter,
+                }),
+                None => declared(reference)?,
+            };
+        }
+        Ok(resolved)
     }
 
     // =========================================================================
@@ -9683,25 +9633,31 @@ impl ProtocolChecker {
         if let Type::Future { output } = ty {
             return Ok(Some(FutureResolution { output: output.as_ref().clone() }));
         }
+        Ok(self.operator_member_in(ty, protocol, "Output", environment)?
+            .map(|output| FutureResolution { output }))
+    }
+
+    /// Resolve syntax-owned associated members in the same proof environment
+    /// as an ordinary method call. An abstract operand needs a universal
+    /// implementation or a declared premise before it supplies a result type.
+    pub(crate) fn operator_member_in(
+        &self, ty: &Type, protocol: &Path, name: &str, environment: ConstraintEnvironment<'_>,
+    ) -> Result<Option<Type>, Text> {
         if !self.has_protocol(&self.make_protocol_key(protocol)) { return Ok(None); }
         let owner = ProtocolBound::simple(protocol.clone());
-        // An abstract operand cannot gain an output by matching one future
-        // instantiation of its type variable. A universal blanket or a caller
-        // premise can establish membership independently of such a choice.
         if matches!(ty, Type::Var(_))
             && self.check_universal_bounds_in(ty, std::slice::from_ref(&owner), environment).is_err()
         {
             return Ok(None);
         }
-        let member = Text::from("Output");
+        let member = Text::from(name);
         if matches!(ty, Type::DynProtocol { .. })
             && self.bound_follows_from_assumptions(ty, &owner, environment.protocols)?
         {
-            return self.resolve_dynamic_associated_family(ty, protocol, Some(&[]), &member)
-                .map(|output| Some(FutureResolution { output }));
+            return self.resolve_dynamic_associated_family(ty, protocol, Some(&[]), &member).map(Some);
         }
         Ok(self.resolve_owned_associated_family_in(ty, &owner, &member, &[], environment)?
-            .map(|family| FutureResolution { output: family.result }))
+            .map(|family| family.result))
     }
 
     pub(crate) fn operator_protocol_source_name(role: WellKnownProtocol) -> Option<Text> {

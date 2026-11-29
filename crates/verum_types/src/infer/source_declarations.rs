@@ -994,16 +994,27 @@ impl TypeChecker {
             return Ok(Some(crate::protocol::FutureResolution { output: output.as_ref().clone() }));
         }
         let Some(owner) = self.source_operator_name(WellKnownProtocol::Future) else { return Ok(None) };
+        self.with_source_operator(receiver, owner, span, |checker, protocol, environment| {
+            checker.future_output_in(receiver, protocol, environment)
+        })
+    }
+
+    /// Source loading and projection must agree on both the selected protocol
+    /// and the declaration premises available at the operator site.
+    pub(super) fn with_source_operator<R>(
+        &mut self, receiver: &Type, owner: Text, span: Span,
+        resolve: impl FnOnce(&crate::protocol::ProtocolChecker, &verum_ast::Path,
+            crate::protocol::ConstraintEnvironment<'_>) -> std::result::Result<R, Text>,
+    ) -> Result<R> {
         let bound = crate::protocol::ProtocolBound::simple(Self::text_to_path(&owner));
         let (protocols, callables) = self.method_dispatch_premises(span)?;
         self.load_source_bound_implementations(receiver, &bound, &protocols, &callables, span)?;
         if let Some(structural) = self.structural_protocol_head(receiver, span)? {
             self.load_scoped_bound_implementations(receiver, &bound, Some(structural))?;
         }
-        self.protocol_checker.read().future_output_in(
-            receiver, &bound.protocol,
-            crate::protocol::ConstraintEnvironment::new(&protocols, &callables),
-        ).map_err(|msg| TypeError::OtherWithCodeSpanned { code: "E405".into(), msg, span })
+        let environment = self.source_type_registration.proof_environment(&protocols, &callables);
+        resolve(&self.protocol_checker.read(), &bound.protocol, environment)
+            .map_err(|msg| TypeError::OtherWithCodeSpanned { code: "E405".into(), msg, span })
     }
 
     /// Retain private methods for checking their owner's implementation, but
