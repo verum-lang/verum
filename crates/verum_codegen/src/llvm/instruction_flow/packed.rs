@@ -75,12 +75,22 @@ impl InstructionFlow {
         let mut shapes = List::new();
         let mut exposed = Set::new();
         let mut local = ArrayResultFacts::default();
+        let cleanups = super::unwind_cleanup_ranges(body);
         for (pc, op) in body.iter().enumerate() {
             if !self.reachable[pc] {
                 operations.push(Operands::default());
                 continue;
             }
-            let Some(operands) = Operands::decode(op) else {
+            // A compiler cleanup ends in rethrow and has no normal successor.
+            // Its exception edge cannot carry a stale allocation into a later
+            // projection. A general recovery body still needs its own proof.
+            let cleanup_control = match op {
+                I::TryBegin { handler_offset } => pc.checked_add_signed(*handler_offset as isize)
+                    .is_some_and(|handler| cleanups.contains_key(&handler)),
+                I::TryEnd | I::RethrowException => !cleanups.is_empty(),
+                _ => false,
+            };
+            let Some(operands) = (if cleanup_control { Some(Operands::default()) } else { Operands::decode(op) }) else {
                 return Ok(inputs);
             };
             if self.starts.binary_search(&pc).is_ok() {

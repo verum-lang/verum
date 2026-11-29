@@ -64,7 +64,7 @@ use super::instruction::{integer_branch_condition, lower_instruction_with_produc
 #[path = "instruction_flow.rs"]
 mod instruction_flow;
 use instruction_flow::InstructionFlow;
-pub(super) use instruction_flow::has_linear_fallthrough;
+pub(super) use instruction_flow::{has_linear_fallthrough, unwind_cleanup_ranges};
 use super::types::{RefTier, TypeLowering};
 use super::well_known_types::WellKnownType as WKT;
 use verum_common::well_known_types::type_names as tn;
@@ -4512,24 +4512,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // A validated cleanup prefix has only its exceptional predecessor.
         // Taking the packet into SSA prevents a destructor's own caught panic
         // from reusing the runtime entry which contained the original packet.
-        let handler_entries: verum_common::Set<_> = vbc_func.instructions.iter().enumerate()
-            .filter_map(|(pc, op)| match op {
-                Instruction::TryBegin { handler_offset } => pc.checked_add_signed(*handler_offset as isize),
-                _ => None,
-            })
-            .collect();
-        let mut cleanup_entries = verum_common::Set::new();
-        let mut first_drop = None;
-        for (pc, instruction) in vbc_func.instructions.iter().enumerate() {
-            if matches!(instruction, Instruction::DropTyped { .. }) {
-                first_drop.get_or_insert(pc);
-            } else if let Some(start) = first_drop.take()
-                && matches!(instruction, Instruction::RethrowException)
-                && handler_entries.contains(&start)
-            {
-                cleanup_entries.insert(start);
-            }
-        }
+        let cleanup_entries = unwind_cleanup_ranges(&vbc_func.instructions);
         let mut pending_cleanup = None;
         let mut lowered_instructions = 0usize;
         for (instr_idx, instr) in vbc_func.instructions.iter().enumerate() {
@@ -4590,7 +4573,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 }
             }
             lowered_instructions += 1;
-            if cleanup_entries.contains(&instr_idx) {
+            if cleanup_entries.contains_key(&instr_idx) {
                 let origin_type = ctx.types().context().i8_type();
                 let take_origin = super::error::get_or_declare_function(ctx.get_module(),
                     "verum_exception_take_origin", origin_type.fn_type(&[], false));

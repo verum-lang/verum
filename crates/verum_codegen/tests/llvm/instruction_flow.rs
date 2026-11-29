@@ -200,6 +200,9 @@ fn array_projections_require_one_live_allocation_on_every_path() {
     assert_eq!(origin(&aggregate, 11), Some((Reg(11), Some(geometry))));
     let branch = I::JmpIf { cond: Reg(0), offset: 3 };
     let opaque = |reg| I::Call { dst: Reg(19), func_id: 42, args: RegRange { start: Reg(reg), count: 1 } };
+    let receiver = I::BindMethodReceiver { type_ref: verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::INT) };
+    assert_eq!(origin(&[receiver.clone(), opaque(14)], 11), Some((Reg(11), Some(geometry))));
+    assert_eq!(origin(&[receiver, opaque(10)], 11), Some((Reg(11), None)));
     // A projected element view may escape. It gives the callee no address
     // through which it could replace the local array handle.
     assert_eq!(origin(&[read(11), opaque(18), I::JmpIf { cond: Reg(0), offset: -2 }], 11),
@@ -222,4 +225,24 @@ fn array_projections_require_one_live_allocation_on_every_path() {
     ] {
         assert_eq!(origin(&[exposure], 11), Some((Reg(11), None)));
     }
+}
+
+#[test]
+fn a_rethrow_only_owner_cleanup_preserves_the_normal_packed_projection() {
+    use verum_vbc::{TypeId, TypeRef, array_storage::ArrayResultFact, instruction::{CbgrSubOpcode, MemSubOpcode}};
+    let mut body = [
+        I::LoadI { dst: Reg(1), value: 7 },
+        I::LoadI { dst: Reg(2), value: 0 },
+        I::MemExtended { sub_op: MemSubOpcode::NewByteArray.to_byte(), operands: vec![3, 1, 2] },
+        I::TryBegin { handler_offset: 4 },
+        I::CbgrExtended { sub_op: CbgrSubOpcode::RefSlice.to_byte(), operands: vec![6, 3, 2, 1, 1, 1] },
+        I::TryEnd,
+        I::RetV,
+        I::DropTyped { src: Reg(5), type_ref: TypeRef::Concrete(TypeId::TEXT) },
+        I::RethrowException,
+    ];
+    let known = flow(&body).unwrap().packed_projections(&body).unwrap();
+    assert_eq!(known.get(&4), Some(&(Reg(3), Some(ArrayResultFact::Packed { width: 1, float: false, count: 7 }))));
+    body[8] = I::RetV;
+    assert!(flow(&body).unwrap().packed_projections(&body).unwrap().is_empty());
 }

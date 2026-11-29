@@ -167,7 +167,12 @@ impl Operands {
                     _ => return Option::None,
                 }
             }
-            I::Jmp { .. }
+            // Witness selection carries only type descriptors. The following
+            // call still exposes all of its actual register arguments.
+            I::BindMethodReceiver { .. }
+            | I::BindProtocolReceiver { .. }
+            | I::SetCallWitness { .. }
+            | I::Jmp { .. }
             | I::JmpIf { .. }
             | I::JmpNot { .. }
             | I::JmpCmp { .. }

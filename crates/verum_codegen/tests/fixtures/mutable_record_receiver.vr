@@ -1,0 +1,19 @@
+module core.base.protocols;
+type Counter is { count: Int };
+implement Counter {
+    fn add(&mut self, enabled: Bool) -> Int {
+        let mut digits: [Byte; 4] = [0; 4];
+        digits[2] = 7;
+        let pair = (1, 2);
+        if enabled { self.count = self.count + (digits[pair.1] as Int); }
+        self.count
+    }
+    fn install(&mut self, value: Int) { *self = Counter { count: value }; }
+}
+fn update_and_replace() -> Int {
+    let mut counter = Counter { count: 4 };
+    if counter.add(true) != 11 || counter.count != 11 { return -1; }
+    counter.install(23);
+    if counter.count != 23 { return -2; }
+    73
+}

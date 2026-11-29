@@ -92,6 +92,30 @@ impl<'a> Edges<'a> {
     }
 }
 
+/// Start and exclusive end of the typed drops in each exceptional rethrow
+/// prefix. The bytecode validator enforces the single exceptional entry.
+pub(in crate::llvm) fn unwind_cleanup_ranges(body: &[Instruction]) -> verum_common::Map<usize, usize> {
+    let handler_entries: verum_common::Set<_> = body.iter().enumerate()
+        .filter_map(|(pc, op)| match op {
+            Instruction::TryBegin { handler_offset } => pc.checked_add_signed(*handler_offset as isize),
+            _ => None,
+        })
+        .collect();
+    let mut ranges = verum_common::Map::new();
+    let mut first_drop = None;
+    for (pc, instruction) in body.iter().enumerate() {
+        if matches!(instruction, Instruction::DropTyped { .. }) {
+            first_drop.get_or_insert(pc);
+        } else if let Some(start) = first_drop.take()
+            && matches!(instruction, Instruction::RethrowException)
+            && handler_entries.contains(&start)
+        {
+            ranges.insert(start, pc);
+        }
+    }
+    ranges
+}
+
 pub(in crate::llvm) fn has_linear_fallthrough(body: &[Instruction]) -> bool {
     let Some((last, prefix)) = body.split_last() else { return false };
     prefix.iter().all(|op| matches!(Edges::of(op), Edges::Next))

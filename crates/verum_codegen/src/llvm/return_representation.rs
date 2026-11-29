@@ -586,6 +586,19 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
         let mut value_inputs: Map<usize, Map<u16, bool>> = Map::new();
         let mut preloaded_scalars = Map::new();
         let mut parameter_uses = List::from_elem(0_u8, fd.params.len());
+        let cleanups = super::vbc_lowering::unwind_cleanup_ranges(instructions);
+        let cleanup_owners: Set<_> = cleanups.iter().flat_map(|(&start, &end)| {
+            instructions[start..end].iter().filter_map(|op| match op {
+                I::DropTyped { src, type_ref } if !verum_vbc::drop_plan::has_trivial_cleanup(type_ref) => Some(*src),
+                _ => None,
+            })
+        }).collect();
+        // A cleanup can run after any throwing operation. Account for every
+        // parameter that can occupy one of its owner registers, including
+        // copies made after TryBegin and on either side of a control-flow join.
+        for reg in &cleanup_owners {
+            if let Some(usage) = parameter_uses.get_mut(usize::from(reg.0)) { *usage |= 4; }
+        }
         let mut call_inputs: Map<usize, Map<usize, bool>> = Map::new();
         let mut may_write = false;
         let sites: Map<usize, List<ReferenceSiteKind>> = self
@@ -690,6 +703,37 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::AtomicLoad { dst, ptr, .. } => {
                     use_input(*ptr, 2, &state);
                     write = Some((*dst, R::Value));
+                }
+                I::Pack { dst, src_start, count } => {
+                    if src_start.0.checked_add(u16::from(count.saturating_sub(1))).is_none() {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    // Each element retains its actual word in the tuple.
+                    for reg in verum_vbc::instruction::RegRange::new(*src_start, *count).iter() {
+                        use_input(reg, 8, &state);
+                    }
+                    write = Some((*dst, R::Value));
+                }
+                I::MemExtended { sub_op, operands }
+                    if verum_vbc::encoding::PackedArrayLayout::for_subopcode(*sub_op).is_some() =>
+                {
+                    use verum_vbc::encoding::PackedArrayLayout;
+                    let layout = PackedArrayLayout::for_subopcode(*sub_op).expect("packed array operation");
+                    let Ok(array) = layout.decode(operands, &mut 0) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    let [first, second, third] = array.regs;
+                    use_input(second, 8, &state);
+                    use_input(third, 8, &state);
+                    if matches!(Mem::from_byte(*sub_op), Some(Mem::ByteArrayStore | Mem::TypedArrayStore)) {
+                        // A store can affect aliased contents, but observes only its
+                        // base, index and value. Other parameter words keep their identity.
+                        use_input(first, 8, &state);
+                        may_write = true;
+                        state.invalidate_storage();
+                    } else {
+                        write = Some((first, R::Value));
+                    }
                 }
                 I::CbgrExtended { sub_op, operands }
                     if *sub_op == verum_vbc::instruction::CbgrSubOpcode::SliceLen.to_byte() =>
@@ -970,7 +1014,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::Panic { .. } | I::Unreachable => next = false,
                 I::TryBegin { handler_offset } => {
                     let handler = (pc as i64 + i64::from(*handler_offset)) as usize;
-                    if let Some(&call) = protected_calls.get(&pc)
+                    if cleanups.contains_key(&handler) {
+                        edges.push((handler, State::default()));
+                    } else if let Some(&call) = protected_calls.get(&pc)
                         && let Some((target, _)) = calls.get(&call)
                         && !self.emitted_body(*target).may_write
                     {
@@ -1406,6 +1452,11 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 state.put(dst, value);
                 if let Some(origin) = written_origin {
                     state.parameter_origins.insert(dst.0, origin);
+                }
+                if cleanup_owners.contains(&dst)
+                    && let Some(origins) = state.parameter_origins.get(&dst.0)
+                {
+                    for &origin in origins { parameter_uses[usize::from(origin)] |= 4; }
                 }
                 if let Some(cell) = written_cell {
                     state.cells.insert(dst.0, cell);

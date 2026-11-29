@@ -246,6 +246,68 @@ fn a_scalar_read_requires_the_shared_load_on_every_incoming_path() {
 }
 
 #[test]
+fn tuple_and_packed_array_operations_observe_their_actual_inputs() {
+    let ast = verum_fast_parser::Parser::new(
+        "type Cell is { value: Int }; fn probe(input: &mut Cell, count: Int, fill: Byte) -> Int { input.value }"
+    ).parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("probe").unwrap();
+    let mut calls = Map::new();
+    calls.insert(id.0, List::new());
+    let sites = Map::new();
+    let memory = |operation: Mem, operands| I::MemExtended { sub_op: operation.to_byte(), operands };
+    let pack = |start| I::Pack { dst: Reg(4), src_start: Reg(start), count: 2 };
+    for (operation, sees_receiver) in [
+        (memory(Mem::NewByteArray, vec![3, 1, 2]), false),
+        (memory(Mem::NewTypedArray, vec![3, 1, 4, 2]), false),
+        (memory(Mem::ByteArrayStore, vec![3, 1, 2]), false),
+        (memory(Mem::TypedArrayStore, vec![3, 1, 2, 4]), false),
+        (memory(Mem::TypedArrayLoad, vec![3, 1, 2, 4]), false),
+        (memory(Mem::ByteArrayElementAddr, vec![3, 1, 2]), false),
+        (pack(1), false), (pack(0), true),
+        (memory(Mem::NewByteArray, vec![3, 1, 0]), true),
+        (memory(Mem::TypedArrayStore, vec![0, 1, 2, 4]), true),
+        (memory(Mem::TypedArrayLoad, vec![3, 0, 2, 4]), true),
+    ] {
+        module.get_function_mut(id).unwrap().instructions = Some(vec![
+            operation.clone(),
+            I::GetF { dst: Reg(5), obj: Reg(0), field_idx: 0 },
+            I::Ret { value: Reg(5) },
+        ]);
+        let facts = Analysis::new(&module, &calls, &sites).body(id);
+        assert_eq!(facts.parameter_uses[0], if sees_receiver { 1 | 8 } else { 1 }, "{operation:?}");
+    }
+}
+
+#[test]
+fn exceptional_cleanup_observes_every_possible_occupant_of_its_drop_slot() {
+    let ast = verum_fast_parser::Parser::new(
+        "type Cell is { value: Int }; fn probe(input: &mut Cell, payload: Text, branch: Bool) -> Int { input.value }"
+    ).parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("probe").unwrap();
+    let mut calls = Map::new();
+    calls.insert(id.0, List::new());
+    let sites = Map::new();
+    for (source, exceptional_owner) in [(Reg(1), false), (Reg(0), true)] {
+        module.get_function_mut(id).unwrap().instructions = Some(vec![
+            I::TryBegin { handler_offset: 7 },
+            I::Mov { dst: Reg(4), src: Reg(1) },
+            I::JmpNot { cond: Reg(2), offset: 2 },
+            I::Mov { dst: Reg(4), src: source },
+            I::GetF { dst: Reg(5), obj: Reg(0), field_idx: 0 },
+            I::TryEnd,
+            I::Ret { value: Reg(5) },
+            I::DropTyped { src: Reg(4), type_ref: TypeRef::Concrete(TypeId::TEXT) },
+            I::RethrowException,
+        ]);
+        let facts = Analysis::new(&module, &calls, &sites).body(id);
+        assert_eq!(facts.parameter_uses[0], if exceptional_owner { 1 | 4 } else { 1 });
+        assert_eq!(facts.parameter_uses[1], 4);
+    }
+}
+
+#[test]
 fn raw_place_requires_the_selected_local_borrow_and_conversion() {
     use verum_vbc::instruction::CbgrSubOpcode;
 
