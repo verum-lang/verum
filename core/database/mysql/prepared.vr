@@ -165,18 +165,16 @@ implement PreparedSession {
         params: &List<StmtParam>,
     ) -> Result<MysqlPreparedResult, DbError> {
 
-        let stmt = self.prepare_cached(conn, sql)?;
-        match conn.execute_prepared(&stmt, params) {
-            Result.Ok(r)  => Result.Ok(r),
-            Result.Err(e) => {
-                if is_unknown_stmt_handler(&e) {
-                    // Server forgot the slot — drop our entry,
-                    // re-prepare, retry once.
+        let mut retried = false;
+        loop {
+            let stmt = self.prepare_cached(conn, sql)?;
+            match conn.execute_prepared(&stmt, params) {
+                Result.Ok(value) => { return Result.Ok(value); }
+                Result.Err(error) => {
+                    if !is_unknown_stmt_handler(&error) { return Result.Err(error); }
                     let _ = self.cache.invalidate(sql);
-                    let fresh = self.prepare_cached(conn, sql)?;
-                    conn.execute_prepared(&fresh, params)
-                } else {
-                    Result.Err(e)
+                    if retried { return Result.Err(error); }
+                    retried = true;
                 }
             }
         }
