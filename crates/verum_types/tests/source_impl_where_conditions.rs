@@ -181,6 +181,23 @@ fn blanket_source_condition_preserves_compound_subject() {
     refuses(&provider);
     accepts(&format!("implement Marker for Wrap<Int> {{}} {provider}"));
 }
+
+#[test]
+fn a_sum_in_an_implementation_condition_uses_its_declaring_owner() {
+    let provider = format!(
+        "{BASE}
+        public type Entry<T> is Absent | Present(T);
+        public type Other<T> is Absent | Present(T);
+        implement<T> Marker for Other<T> {{}}
+        implement<T> Stream for Wrap<T> where Entry<T>: Marker {{ type Item = T; }}
+        implement Factory for Box {{ type Rows = Wrap<Int>; }}"
+    );
+    refuses(&provider);
+    accepts(&provider.replace(
+        "implement Factory for Box",
+        "implement<T> Marker for Entry<T> {} implement Factory for Box",
+    ));
+}
 #[test]
 fn unsupported_equality_condition_is_not_silently_erased() {
     refuses(&source("Int = Text", ""));

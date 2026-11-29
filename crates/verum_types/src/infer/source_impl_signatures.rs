@@ -92,7 +92,10 @@ impl TypeChecker {
                         return Err(invalid(predicate.span,
                             "implementation predicate has no checked condition carrier"));
                     };
-                    let subject = self.ast_to_type(ty)?;
+                    // An implementation premise selects evidence for the same
+                    // nominal declaration as an implementation head. Expanding
+                    // a sum here would discard its owner before candidate lookup.
+                    let subject = self.ast_to_type_for_protocol_impl(ty)?;
                     if self.proves_derived_equality_component(source, &receiver, ty, &subject, bounds)? {
                         continue;
                     }
