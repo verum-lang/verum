@@ -203,7 +203,7 @@ implement Debug for ManifestError {
 /// Parse a TOML manifest source into a typed `CogManifest`.
 public fn parse_text(source: &Text) -> Result<CogManifest, ManifestError> {
     let cv = match toml_format.parse(source) {
-        Result.Ok(t) => t,
+        Result.Ok(t) => toml_format.to_config_value(&t),
         Result.Err(e) => return Result.Err(ManifestError.InvalidToml(f"{e}")),
     };
     parse_value(&cv)
@@ -226,10 +226,10 @@ public fn parse_value(value: &ConfigValue) -> Result<CogManifest, ManifestError>
     let dev_dependencies = parse_dependencies(root, &"dev-dependencies".to_text())?;
     let build_dependencies = parse_dependencies(root, &"build-dependencies".to_text())?;
     let (features, default_features) = parse_features(root);
-    let meta = root.get(&"meta".to_text()).map_or(
-        ConfigValue.ConfigTable(Map.new()),
-        |v| v.clone(),
-    );
+    let meta = match root.get_key_value(&"meta") {
+        Maybe.Some((_, value)) => value.clone(),
+        Maybe.None => configuration.value.empty_table(),
+    };
     Result.Ok(CogManifest {
         cog: cog,
         language: language,
@@ -245,8 +245,8 @@ public fn parse_value(value: &ConfigValue) -> Result<CogManifest, ManifestError>
 /// Render a `CogManifest` back to TOML text.
 public fn format_text(m: &CogManifest) -> Result<Text, ManifestError> {
     let cv = format_value(m);
-    match toml_format.stringify_pretty_value(&cv) {
-        Result.Ok(t)  => Result.Ok(t),
+    match toml_format.from_config_value(&cv) {
+        Result.Ok(t)  => Result.Ok(toml_format.stringify_pretty(&t)),
         Result.Err(e) => Result.Err(ManifestError.InvalidToml(f"{e}")),
     }
 }
@@ -271,7 +271,7 @@ public fn format_value(m: &CogManifest) -> ConfigValue {
         root.insert("build-dependencies".to_text(), format_dependencies(&m.build_dependencies));
     }
     // [features]
-    if !m.features.is_empty() {
+    if !m.features.is_empty() || !m.default_features.is_empty() {
         let mut feats: Map<Text, ConfigValue> = Map.new();
         let keys = m.features.keys_list();
         let mut i = 0;
@@ -482,7 +482,7 @@ fn parse_features(root: &Map<Text, ConfigValue>) -> (Map<Text, List<Text>>, List
             let v = t.get(k).unwrap();
             if let ConfigValue.ConfigArray(a) = v {
                 let arr = string_array(a);
-                if k == &"default".to_text() { defaults = arr.clone(); }
+                if k == &"default".to_text() { defaults = arr; }
                 else { feats.insert(k.clone(), arr); }
             }
             i = i + 1;
@@ -544,14 +544,15 @@ fn format_dep_spec(s: &DependencySpec) -> ConfigValue {
         t.insert("version".to_text(), ConfigValue.ConfigString(format_constraint(c)));
     }
     match &s.source {
-        DependencySource.Path { rel_path } =>
-            t.insert("path".to_text(), ConfigValue.ConfigString(rel_path.clone())),
+        DependencySource.Path { rel_path } => {
+            t.insert("path".to_text(), ConfigValue.ConfigString(rel_path.clone()));
+        },
         DependencySource.Git { url, revision } => {
             t.insert("git".to_text(), ConfigValue.ConfigString(url.clone()));
             match revision {
-                GitRevision.Branch(b) => t.insert("branch".to_text(), ConfigValue.ConfigString(b.clone())),
-                GitRevision.Tag(g)    => t.insert("tag".to_text(),    ConfigValue.ConfigString(g.clone())),
-                GitRevision.Commit(c) => t.insert("rev".to_text(),    ConfigValue.ConfigString(c.clone())),
+                GitRevision.Branch(b) => { t.insert("branch".to_text(), ConfigValue.ConfigString(b.clone())); },
+                GitRevision.Tag(g)    => { t.insert("tag".to_text(), ConfigValue.ConfigString(g.clone())); },
+                GitRevision.Commit(c) => { t.insert("rev".to_text(), ConfigValue.ConfigString(c.clone())); },
                 GitRevision.Default   => {}
             }
         }

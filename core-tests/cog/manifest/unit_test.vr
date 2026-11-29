@@ -13,8 +13,27 @@
 
 mount core.cog.manifest.{
     LanguageProfile, language_profile_tag, parse_language_profile,
-    GitRevision, DependencySource, ManifestError,
+    GitRevision, DependencySource, ManifestError, parse_text, format_text, format_value,
 };
+
+@test
+fn manifest_toml_round_trip() {
+    let source = "[cog]\nname = \"demo\"\nversion = \"1.2.3\"\n[features]\ndefault = [\"dep:io\"]\n[meta]\nowner = \"λ\"\n";
+    let first = parse_text(&source).unwrap();
+    let rendered = format_text(&first).unwrap();
+    assert(rendered.contains(&"dep:io"));
+    assert(rendered.contains(&"λ"));
+    let second = parse_text(&rendered).unwrap();
+    assert(format_value(&first) == format_value(&second));
+}
+
+@test
+fn malformed_toml_returns_a_manifest_error() {
+    match parse_text(&"[cog") {
+        Result.Err(ManifestError.InvalidToml(_)) => {},
+        _ => panic("expected a TOML parse error"),
+    }
+}
 
 // =============================================================================
 // Section 1: LanguageProfile 3-variant
