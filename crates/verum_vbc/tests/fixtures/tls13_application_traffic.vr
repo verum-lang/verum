@@ -1,0 +1,139 @@
+// RFC 8448 section 3, client and server application traffic secrets and records.
+mount core.net.tls13.cipher_suite.CipherSuite;
+mount core.net.tls13.error.TlsError;
+mount core.net.tls13.record.aead.{AeadState, Tls13RecordError};
+mount core.net.tls13.record.content_type.ContentType;
+
+fn application_secret(bytes: List<Byte>, direction: TrafficDirection, hash: HashKind) -> TrafficSecret {
+    TrafficSecret {
+        secret: SecretBytes.from(bytes), hash: hash,
+        phase: TrafficPhase.ApplicationPhase, dir: direction,
+    }
+}
+
+fn equal_bytes(left: &[Byte], right: &[Byte]) -> Bool {
+    if left.len() != right.len() { return false; }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] != right[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn receives(state: &mut AeadState, wire: &[Byte], message: &[Byte]) -> Bool {
+    match state.open(wire) {
+        Result.Ok((kind, bytes)) => kind.to_u8() == 23 && equal_bytes(bytes.as_slice(), message),
+        Result.Err(_) => false,
+    }
+}
+
+fn probe_application_keys() -> Int {
+    let client = application_secret([
+        0x9e, 0x40, 0x64, 0x6c, 0xe7, 0x9a, 0x7f, 0x9d, 0xc0, 0x5a, 0xf8, 0x88, 0x9b, 0xce, 0x65, 0x52,
+        0x87, 0x5a, 0xfa, 0x0b, 0x06, 0xdf, 0x00, 0x87, 0xf7, 0x92, 0xeb, 0xb7, 0xc1, 0x75, 0x04, 0xa5,
+    ], TrafficDirection.ClientToServer, HashKind.Sha256);
+    let server = application_secret([
+        0xa1, 0x1a, 0xf9, 0xf0, 0x55, 0x31, 0xf8, 0x56, 0xad, 0x47, 0x11, 0x6b, 0x45, 0xa9, 0x50, 0x32,
+        0x82, 0x04, 0xb4, 0xf4, 0x4b, 0xfb, 0x6b, 0x3a, 0x4b, 0x4f, 0x1f, 0x3f, 0xcb, 0x63, 0x16, 0x43,
+    ], TrafficDirection.ServerToClient, HashKind.Sha256);
+    let suite = CipherSuite.TlsAes128GcmSha256;
+    let (mut client_write, mut client_read) =
+        match AeadState.traffic_pair(&suite, &client, &server, TrafficDirection.ClientToServer) {
+            Result.Ok(pair) => pair, Result.Err(_) => return 2,
+        };
+    let (mut server_write, mut server_read) =
+        match AeadState.traffic_pair(&suite, &client, &server, TrafficDirection.ServerToClient) {
+            Result.Ok(pair) => pair, Result.Err(_) => return 3,
+        };
+    let client_record: [Byte; 72] = [
+        0x17, 0x03, 0x03, 0x00, 0x43, 0xa2, 0x3f, 0x70, 0x54, 0xb6, 0x2c, 0x94,
+        0xd0, 0xaf, 0xfa, 0xfe, 0x82, 0x28, 0xba, 0x55, 0xcb, 0xef, 0xac, 0xea,
+        0x42, 0xf9, 0x14, 0xaa, 0x66, 0xbc, 0xab, 0x3f, 0x2b, 0x98, 0x19, 0xa8,
+        0xa5, 0xb4, 0x6b, 0x39, 0x5b, 0xd5, 0x4a, 0x9a, 0x20, 0x44, 0x1e, 0x2b,
+        0x62, 0x97, 0x4e, 0x1f, 0x5a, 0x62, 0x92, 0xa2, 0x97, 0x70, 0x14, 0xbd,
+        0x1e, 0x3d, 0xea, 0xe6, 0x3a, 0xee, 0xbb, 0x21, 0x69, 0x49, 0x15, 0xe4,
+    ];
+    let server_record: [Byte; 72] = [
+        0x17, 0x03, 0x03, 0x00, 0x43, 0x2e, 0x93, 0x7e, 0x11, 0xef, 0x4a, 0xc7,
+        0x40, 0xe5, 0x38, 0xad, 0x36, 0x00, 0x5f, 0xc4, 0xa4, 0x69, 0x32, 0xfc,
+        0x32, 0x25, 0xd0, 0x5f, 0x82, 0xaa, 0x1b, 0x36, 0xe3, 0x0e, 0xfa, 0xf9,
+        0x7d, 0x90, 0xe6, 0xdf, 0xfc, 0x60, 0x2d, 0xcb, 0x50, 0x1a, 0x59, 0xa8,
+        0xfc, 0xc4, 0x9c, 0x4b, 0xf2, 0xe5, 0xf0, 0xa2, 0x1c, 0x00, 0x47, 0xc2,
+        0xab, 0xf3, 0x32, 0x54, 0x0d, 0xd0, 0x32, 0xe1, 0x67, 0xc2, 0x95, 0x5d,
+    ];
+    let mut payload: List<Byte> = [];
+    let mut i = 0;
+    while i < 50 { payload.push(i as Byte); i = i + 1; }
+    let sent = match client_write.seal(payload.as_slice(), ContentType.ApplicationData, 0) {
+        Result.Ok(wire) => wire, Result.Err(_) => return 4,
+    };
+    if !equal_bytes(sent.as_slice(), &client_record[..]) { return 5; }
+    match client_read.open(&client_record[..]) {
+        Result.Err(Tls13RecordError.AeadFailure) => {}, _ => return 6,
+    }
+    if client_read.seq() != 0_u64 || !receives(&mut server_read, &client_record[..], payload.as_slice()) {
+        return 7;
+    }
+    // The published server application record follows one protected server record.
+    let prior: [Byte; 1] = [73];
+    let first = match server_write.seal(&prior[..], ContentType.ApplicationData, 0) {
+        Result.Ok(wire) => wire, Result.Err(_) => return 8,
+    };
+    if !receives(&mut client_read, first.as_slice(), &prior[..]) { return 9; }
+    let reply = match server_write.seal(payload.as_slice(), ContentType.ApplicationData, 0) {
+        Result.Ok(wire) => wire, Result.Err(_) => return 10,
+    };
+    if !equal_bytes(reply.as_slice(), &server_record[..]) { return 11; }
+    if receives(&mut client_read, &server_record[..], payload.as_slice()) { 1 } else { 12 }
+}
+
+fn probe_unusable_traffic() -> Int {
+    let short = application_secret([2_u8], TrafficDirection.ClientToServer, HashKind.Sha256);
+    match short.derive_keys(16, 12) {
+        Result.Err(HkdfError.InvalidPrk { len }) => if len != 1 { return 2; },
+        _ => return 3,
+    }
+    match AeadState.traffic_pair(&CipherSuite.TlsAes128CcmSha256, &short, &short, TrafficDirection.ClientToServer) {
+        Result.Err(TlsError.HandshakeFailure) => 1,
+        _ => 4,
+    }
+}
+
+fn suite_record(suite: CipherSuite, secret_len: Int, expected: &[Byte]) -> Bool {
+    let mut left: List<Byte> = [];
+    let mut right: List<Byte> = [];
+    let mut i = 0;
+    while i < secret_len {
+        left.push(i as Byte);
+        right.push((secret_len - i) as Byte);
+        i = i + 1;
+    }
+    let client = application_secret(left, TrafficDirection.ClientToServer, suite.hash_kind());
+    let server = application_secret(right, TrafficDirection.ServerToClient, suite.hash_kind());
+    let (mut sender, _) = match AeadState.traffic_pair(&suite, &client, &server, TrafficDirection.ClientToServer) {
+        Result.Ok(pair) => pair, Result.Err(_) => return false,
+    };
+    let (_, mut receiver) = match AeadState.traffic_pair(&suite, &client, &server, TrafficDirection.ServerToClient) {
+        Result.Ok(pair) => pair, Result.Err(_) => return false,
+    };
+    let value: [Byte; 1] = [73];
+    match sender.seal(&value[..], ContentType.ApplicationData, 0) {
+        Result.Ok(wire) => equal_bytes(wire.as_slice(), expected) && receives(&mut receiver, expected, &value[..]),
+        Result.Err(_) => false,
+    }
+}
+
+// OpenSSL HMAC-Expand and AEAD, client secret bytes 0 through Hash.length - 1.
+fn probe_wide_keys() -> Int {
+    let aes: [Byte; 23] = [
+        0x17, 0x03, 0x03, 0x00, 0x12, 0x01, 0x20, 0xf6, 0x07, 0xb7, 0xb2, 0xcb,
+        0x70, 0x31, 0xab, 0x30, 0xe6, 0xf9, 0x79, 0xb4, 0xef, 0x34, 0xdd,
+    ];
+    let chacha: [Byte; 23] = [
+        0x17, 0x03, 0x03, 0x00, 0x12, 0xfb, 0xb9, 0x20, 0x2c, 0xff, 0x71, 0x65,
+        0x28, 0xdc, 0xd9, 0x3f, 0x54, 0x85, 0xf2, 0x48, 0x07, 0xff, 0x36,
+    ];
+    if !suite_record(CipherSuite.TlsAes256GcmSha384, 48, &aes[..]) { return 2; }
+    if suite_record(CipherSuite.TlsChaCha20Poly1305Sha256, 32, &chacha[..]) { 1 } else { 3 }
+}

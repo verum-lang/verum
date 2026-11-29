@@ -50,13 +50,14 @@ mount core.security.aead.aes_gcm.{
 mount core.security.aead.chacha20_poly1305.{
     chacha20_poly1305_seal, chacha20_poly1305_open,
 };
-mount core.net.tls13.cipher_suite.{AeadKind};
+mount core.net.tls13.cipher_suite.{AeadKind, CipherSuite};
+mount core.net.tls13.error.TlsError;
 mount core.net.tls13.record.content_type.{ContentType};
 mount core.net.tls13.record.plaintext.{
     MAX_PLAINTEXT_SIZE, MAX_CIPHERTEXT_SIZE,
     build_inner_plaintext, parse_inner_plaintext, RecordDecodeError,
 };
-mount core.net.tls13.keyschedule.schedule.{SecretBytes, TrafficKeys};
+mount core.net.tls13.keyschedule.schedule.{SecretBytes, TrafficDirection, TrafficKeys, TrafficSecret};
 
 // =============================================================================
 // Error
@@ -135,6 +136,27 @@ implement AeadState {
     pub(in core.net.tls13) fn from_traffic_keys(kind: AeadKind, keys: TrafficKeys) -> AeadState {
         let (key, iv) = keys.into_record_material();
         AeadState.new(kind, key, iv)
+    }
+
+    /// Install independent write and read keys for the local endpoint.
+    pub(in core.net.tls13) fn traffic_pair(
+        suite: &CipherSuite, client: &TrafficSecret, server: &TrafficSecret,
+        sending: TrafficDirection,
+    ) -> Result<(AeadState, AeadState), TlsError> {
+        if !suite.is_supported() { return Result.Err(TlsError.HandshakeFailure); }
+        let kind = suite.aead_kind();
+        let key_len = kind.key_len();
+        let iv_len = kind.iv_len();
+        let client_keys = client.derive_keys(key_len, iv_len)
+            .map_err(|_| TlsError.InternalError(Text.from("client traffic derive")))?;
+        let server_keys = server.derive_keys(key_len, iv_len)
+            .map_err(|_| TlsError.InternalError(Text.from("server traffic derive")))?;
+        let client_write = AeadState.from_traffic_keys(kind, client_keys);
+        let server_write = AeadState.from_traffic_keys(suite.aead_kind(), server_keys);
+        match sending {
+            TrafficDirection.ClientToServer => Result.Ok((client_write, server_write)),
+            TrafficDirection.ServerToClient => Result.Ok((server_write, client_write)),
+        }
     }
 
     /// V8 theorem helper (spec §9): the sequence counter is strictly
