@@ -193,6 +193,46 @@ fn probe_detached_join_set() -> Int {
 
 fn blocking_failure() -> Int { panic("worker failed") }
 
+fn read_blocking_output(input: SetOutput) -> Int { input.value }
+
+type FailedInput is {};
+implement Send for FailedInput {}
+fn reject_blocking_input(input: FailedInput) -> Int { panic("blocking input failed") }
+
+implement core.async.task.BlockingJob<Int> for FailedInput {
+    pure fn entry() -> &fn(FailedInput) -> Int { &reject_blocking_input }
+}
+
+implement core.async.task.BlockingJob<Int> for SetOutput {
+    pure fn entry() -> &fn(SetOutput) -> Int { &read_blocking_output }
+}
+
+fn probe_owned_blocking_input() -> Int {
+    let before = drop_count(0);
+    let runtime = AsyncRuntime.new();
+    let mut handle = {
+        let _scope = RuntimeScope.enter(&runtime);
+        let input = SetOutput { value: 73 };
+        core.async.task.spawn_blocking_job<SetOutput, Int>(input)
+    };
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    runtime.run_until_idle();
+    match handle.poll(&mut cx) {
+        Poll.Ready(Result.Ok(73)) if drop_count(0) == before + 1 => {},
+        _ => return -1,
+    }
+    let mut failed = {
+        let _scope = RuntimeScope.enter(&runtime);
+        core.async.task.spawn_blocking_job<FailedInput, Int>(FailedInput {})
+    };
+    runtime.run_until_idle();
+    match failed.poll(&mut cx) {
+        Poll.Ready(Result.Err(JoinError.Panicked)) => 1,
+        _ => -2,
+    }
+}
+
 fn probe_blocking_join(panics: Bool) -> Int {
     let runtime = AsyncRuntime.new();
     let mut handle = {

@@ -372,13 +372,48 @@ implement<T> Future for BlockingFuture<T> {
     }
 }
 
-type BlockingArg<F, T> is { task: Shared<Task<T>>, operation: F };
+// A job transfers its data to the worker by value. Its selected code has a
+// synchronous signature and stays in the worker's borrowed function reference.
+public(in core) type BlockingJob<T> is protocol {
+    pure fn entry() -> &fn(Self) -> T;
+};
+
+type BlockingArg<J, T> is { task: Shared<Task<T>>, job: J };
+
+implement<J: Send, T: Send> BlockingArg<J, T> {
+    fn dispatch(job: J, entry: fn(Int)) -> JoinHandle<T> {
+        let runtime = active_runtime();
+        let task: Shared<Task<T>> = Shared.new(Task.new(TaskId.new(), noop_waker()));
+        let observer: BlockingFuture<T> = BlockingFuture { task: task.clone() };
+        let handle: JoinHandle<T> = runtime.spawn(observer);
+        let allocation: Heap<BlockingArg<J, T>> = Heap.new(BlockingArg { task, job });
+        ThreadPool.global_dispatch(entry, allocation.into_raw() as Int);
+        handle
+    }
+}
 
 implement<F: fn() -> T, T> BlockingArg<F, T> {
     fn execute(address: Int) {
-        let allocation = unsafe { Heap.from_raw(address as &unsafe mut BlockingArg<F, T>) };
-        let BlockingArg { task, operation } = allocation.into_inner();
-        let value = try { operation() } recover |_| {
+        let BlockingArg { task, job } = unsafe {
+            Heap.from_raw(address as &unsafe mut BlockingArg<F, T>)
+        }.into_inner();
+        let value: T = try { job() } recover |_| {
+            task.fail(JoinError.Panicked);
+            return;
+        };
+        let _ = task.try_complete(value);
+    }
+}
+
+implement<J: BlockingJob<T>, T> BlockingArg<J, T> {
+    fn execute_job(address: Int) {
+        let BlockingArg { task, job } = unsafe {
+            Heap.from_raw(address as &unsafe mut BlockingArg<J, T>)
+        }.into_inner();
+        let value: T = try {
+            let operation: &fn(J) -> T = J.entry();
+            (*operation)(job)
+        } recover |_| {
             task.fail(JoinError.Panicked);
             return;
         };
@@ -388,13 +423,11 @@ implement<F: fn() -> T, T> BlockingArg<F, T> {
 
 // Submit blocking work after the runtime has admitted its observing future.
 public fn spawn_blocking<F: fn() -> T + Send, T: Send>(f: F) -> JoinHandle<T> {
-    let runtime = active_runtime();
-    let task: Shared<Task<T>> = Shared.new(Task.new(TaskId.new(), noop_waker()));
-    let observer: BlockingFuture<T> = BlockingFuture { task: task.clone() };
-    let handle: JoinHandle<T> = runtime.spawn(observer);
-    let job: Heap<BlockingArg<F, T>> = Heap.new(BlockingArg { task, operation: f });
-    ThreadPool.global_dispatch(BlockingArg<F, T>.execute, job.into_raw() as Int);
-    handle
+    BlockingArg<F, T>.dispatch(f, BlockingArg<F, T>.execute)
+}
+
+public(in core) fn spawn_blocking_job<J: BlockingJob<T> + Send, T: Send>(job: J) -> JoinHandle<T> {
+    BlockingArg<J, T>.dispatch(job, |address: Int| { BlockingArg<J, T>.execute_job(address); })
 }
 
 // Spawn a future as a detached task (fire-and-forget).

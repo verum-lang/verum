@@ -287,7 +287,7 @@ fn joined_task_retires_the_pending_future_before_publishing_its_result() {
         let queued = [
             "probe_scheduler_join", "probe_scheduler_cancellation", "probe_scheduler_owned_output",
             "probe_shared_payload", "probe_released_shared_payload", "probe_mutex_payload",
-            "probe_join_set", "probe_detached_join_set",
+            "probe_join_set", "probe_detached_join_set", "probe_owned_blocking_input",
         ].map(|name| (name, module.find_function_by_name(&format!("core.async.executor.{name}")).unwrap()));
         let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
         vm.run_global_ctors().unwrap();

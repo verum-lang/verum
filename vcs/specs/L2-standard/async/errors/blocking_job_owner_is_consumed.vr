@@ -1,0 +1,27 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, ownership
+// @expected-error: E310
+// @expected-error-count: 1
+
+module core.async.worker_input_test;
+
+mount core.async.task.{BlockingJob, spawn_blocking_job};
+mount core.sync.Send;
+
+type affine Ticket is { value: Int };
+implement Send for Ticket {}
+
+fn read_ticket(ticket: Ticket) -> Int { ticket.value }
+
+implement BlockingJob<Int> for Ticket {
+    pure fn entry() -> &fn(Ticket) -> Int { &read_ticket }
+}
+
+fn enqueue_twice(ticket: Ticket) {
+    let first = spawn_blocking_job<Ticket, Int>(ticket);
+    let second = spawn_blocking_job<Ticket, Int>(ticket);
+}
+
+fn main() {}
