@@ -19,7 +19,7 @@ module core.database.sqlite.native.fts5.query.executor;
 mount base.{Text, Bool};
 mount collections.List;
 mount core.database.sqlite.native.fts5.posting.{
-    Posting, PostingList, posting_list_empty,
+    PostingList, posting_list_empty,
 };
 mount core.database.sqlite.native.fts5.index.{InvertedIndex};
 mount core.database.sqlite.native.fts5.query.ast.{
@@ -30,7 +30,7 @@ mount core.database.sqlite.native.fts5.query.ast.{
 // MatchedRowid — rowid + term-frequency for ranking
 // -----------------------------------------------------------------------------
 
-public type MatchedRowid is { rowid: Int64, tf: Int }
+public type MatchedRowid is { public rowid: Int64, public tf: Int }
 
 public fn matched(rowid: Int64, tf: Int) -> MatchedRowid {
     MatchedRowid { rowid: rowid, tf: tf }
@@ -64,13 +64,13 @@ public fn execute(ast: &MatchAst, idx: &InvertedIndex) -> List<MatchedRowid> {
             collapse(&near_filter(&p1, &p2, *max_dist))
         }
         MaAnd(l, r) => {
-            let lr = execute(l, idx);
-            let rr = execute(r, idx);
+            let lr = execute(l.as_ref(), idx);
+            let rr = execute(r.as_ref(), idx);
             intersect(&lr, &rr)
         }
         MaOr(l, r) => {
-            let lr = execute(l, idx);
-            let rr = execute(r, idx);
+            let lr = execute(l.as_ref(), idx);
+            let rr = execute(r.as_ref(), idx);
             union_rows(&lr, &rr)
         }
         MaNot(_inner) => {
@@ -87,15 +87,14 @@ public fn execute(ast: &MatchAst, idx: &InvertedIndex) -> List<MatchedRowid> {
 
 fn collapse(p: &PostingList) -> List<MatchedRowid> {
     let mut out: List<MatchedRowid> = List.new();
-    let mut last: Int64 = -1 as Int64;
-    let mut i: Int = 0;
-    while i < p.entries.len() {
-        if p.entries[i].rowid != last {
-            out.push(matched(p.entries[i].rowid, 1));
-            last = p.entries[i].rowid;
+    let mut i = 0;
+    while i < p.len() {
+        let item = p.get(i).unwrap();
+        let n = out.len();
+        if n > 0 && out[n - 1].rowid == item.rowid {
+            out[n - 1].tf = out[n - 1].tf + 1;
         } else {
-            let n = out.len() - 1;
-            out[n].tf = out[n].tf + 1;
+            out.push(matched(item.rowid, 1));
         }
         i = i + 1;
     }
@@ -154,17 +153,13 @@ fn union_rows(a: &List<MatchedRowid>, b: &List<MatchedRowid>) -> List<MatchedRow
 fn phrase_advance(p1: &PostingList, p2: &PostingList) -> PostingList {
     let mut out = posting_list_empty();
     let mut i: Int = 0;
-    while i < p1.entries.len() {
-        let a = &p1.entries[i];
+    while i < p1.len() {
+        let a = p1.get(i).unwrap();
         let mut j: Int = 0;
-        while j < p2.entries.len() {
-            let b = &p2.entries[j];
+        while j < p2.len() {
+            let b = p2.get(j).unwrap();
             if a.rowid == b.rowid && a.column == b.column && (a.position + 1) == b.position {
-                out.push(Posting {
-                    rowid: b.rowid,
-                    column: b.column,
-                    position: b.position,
-                });
+                out.push(b);
                 break;
             }
             j = j + 1;
@@ -177,20 +172,16 @@ fn phrase_advance(p1: &PostingList, p2: &PostingList) -> PostingList {
 fn near_filter(p1: &PostingList, p2: &PostingList, max_dist: Int) -> PostingList {
     let mut out = posting_list_empty();
     let mut i: Int = 0;
-    while i < p1.entries.len() {
-        let a = &p1.entries[i];
+    while i < p1.len() {
+        let a = p1.get(i).unwrap();
         let mut j: Int = 0;
-        while j < p2.entries.len() {
-            let b = &p2.entries[j];
+        while j < p2.len() {
+            let b = p2.get(j).unwrap();
             if a.rowid == b.rowid && a.column == b.column {
                 let diff = if a.position > b.position { a.position - b.position }
                            else                       { b.position - a.position };
                 if diff <= max_dist {
-                    out.push(Posting {
-                        rowid: a.rowid,
-                        column: a.column,
-                        position: a.position,
-                    });
+                    out.push(a);
                     break;
                 }
             }

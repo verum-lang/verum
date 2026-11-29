@@ -16,14 +16,14 @@
 )
 module core.database.sqlite.native.fts5.posting;
 
-mount base.{Bool};
+mount base.{Bool, Maybe};
 mount collections.List;
 
 public type Posting is {
-    rowid: Int64,
-    column: Int,
+    public rowid: Int64,
+    public column: Int,
     /// Token offset within the column's tokenized stream (0-based).
-    position: Int,
+    public position: Int,
 }
 
 public fn posting(rowid: Int64, column: Int, position: Int) -> Posting {
@@ -49,22 +49,57 @@ public fn posting_list_empty() -> PostingList { PostingList { entries: List.new(
 implement PostingList {
     public fn len(&self) -> Int { self.entries.len() }
 
-    /// Append. Caller is responsible for keeping the list sorted; this
-    /// is the construction-time path. For arbitrary insertion use
-    /// `merge_in`.
+    /// Read one occurrence in (rowid, column, position) order.
+    public fn get(&self, index: Int) -> Maybe<Posting> { self.entries.get(index) }
+
+    /// Append in constant time for sorted input, or insert at the ordered position.
     public fn push(&mut self, p: Posting) {
-        self.entries.push(p);
+        let count = self.entries.len();
+        if count == 0 || !p.precedes(&self.entries[count - 1]) {
+            self.entries.push(p);
+            return;
+        }
+        let mut lo = 0;
+        let mut hi = count - 1;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if p.precedes(&self.entries[mid]) { hi = mid; }
+            else { lo = mid + 1; }
+        }
+        self.entries.insert(lo, p);
+    }
+
+    public(in core.database.sqlite.native.fts5) fn merge_from(&mut self, other: &PostingList) {
+        if other.len() == 0 { return; }
+        let mut merged: List<Posting> = List.with_capacity(self.len() + other.len());
+        let mut left = 0;
+        let mut right = 0;
+        while left < self.len() && right < other.len() {
+            if other.entries[right].precedes(&self.entries[left]) {
+                merged.push(other.entries[right]);
+                right = right + 1;
+            } else {
+                merged.push(self.entries[left]);
+                left = left + 1;
+            }
+        }
+        while left < self.len() {
+            merged.push(self.entries[left]);
+            left = left + 1;
+        }
+        while right < other.len() {
+            merged.push(other.entries[right]);
+            right = right + 1;
+        }
+        self.entries = merged;
     }
 
     public fn unique_rowids(&self) -> Int {
-        let mut seen: Int64 = -1 as Int64;
-        let mut count: Int = 0;
-        let mut i: Int = 0;
+        if self.entries.is_empty() { return 0; }
+        let mut count = 1;
+        let mut i = 1;
         while i < self.entries.len() {
-            if self.entries[i].rowid != seen {
-                count = count + 1;
-                seen = self.entries[i].rowid;
-            }
+            if self.entries[i].rowid != self.entries[i - 1].rowid { count = count + 1; }
             i = i + 1;
         }
         count

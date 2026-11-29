@@ -20,7 +20,7 @@ module core.database.sqlite.native.fts5.segment;
 mount base.{Text, Bool, Maybe};
 mount collections.List;
 mount core.database.sqlite.native.fts5.posting.{
-    Posting, PostingList, posting_list_empty,
+    Posting, PostingList,
 };
 
 // -----------------------------------------------------------------------------
@@ -34,6 +34,28 @@ public type SegmentEntry is {
 
 public fn segment_entry(term: Text, postings: PostingList) -> SegmentEntry {
     SegmentEntry { term: term, postings: postings }
+}
+
+implement SegmentEntry {
+    public(in core.database.sqlite.native.fts5) fn add_posting(&mut self, p: Posting) {
+        self.postings.push(p);
+    }
+
+    public(in core.database.sqlite.native.fts5) fn collect_into(&self, out: &mut PostingList) {
+        out.merge_from(&self.postings);
+    }
+}
+
+// Both live and frozen term dictionaries use the same binary search.
+public(in core.database.sqlite.native.fts5) fn term_slot(entries: &List<SegmentEntry>, term: &Text) -> (Int, Bool) {
+    let mut lo = 0;
+    let mut hi = entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if entries[mid].term < *term { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    (lo, lo < entries.len() && entries[lo].term == *term)
 }
 
 // -----------------------------------------------------------------------------
@@ -63,7 +85,7 @@ public type Segment is {
     entries: List<SegmentEntry>,
     /// Sum of all posting-list lengths — used by merger heuristic.
     total_postings: Int,
-    /// True iff this segment has been written to disk.
+    /// Whether the writer has marked the segment as persisted.
     persisted: Bool,
 }
 
@@ -77,25 +99,43 @@ public fn segment_new(id: Int64, level: SegmentLevel) -> Segment {
     }
 }
 
+public(in core.database.sqlite.native.fts5) fn freeze_buffer(id: Int64, entries: List<SegmentEntry>) -> Segment {
+    let mut total = 0;
+    let mut i = 0;
+    while i < entries.len() {
+        total = total + entries[i].postings.len();
+        i = i + 1;
+    }
+    Segment { id: id, level: L0, entries: entries, total_postings: total, persisted: true }
+}
+
 implement Segment {
     public fn term_count(&self) -> Int { self.entries.len() }
 
     public fn append(&mut self, e: SegmentEntry) {
         self.total_postings = self.total_postings + e.postings.len();
-        self.entries.push(e);
+        let (index, present) = term_slot(&self.entries, &e.term);
+        if present {
+            self.entries[index].postings.merge_from(&e.postings);
+        } else {
+            self.entries.insert(index, e);
+        }
     }
 
     public fn lookup(&self, term: &Text) -> Maybe<Int> {
-        // Binary search assumes sorted entries.
-        let mut lo: Int = 0;
-        let mut hi: Int = self.entries.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.entries[mid].term == *term { return Maybe.Some(mid); }
-            if self.entries[mid].term < *term { lo = mid + 1; }
-            else                              { hi = mid; }
+        let (index, present) = term_slot(&self.entries, term);
+        if present { Maybe.Some(index) } else { Maybe.None }
+    }
+
+    public(in core.database.sqlite.native.fts5) fn collect_term(&self, term: &Text, out: &mut PostingList) {
+        match self.lookup(term) {
+            Maybe.Some(index) => self.entries[index].collect_into(out),
+            Maybe.None => {},
         }
-        Maybe.None
+    }
+
+    public(in core.database.sqlite.native.fts5) fn at_level(&self, level: &SegmentLevel) -> Bool {
+        level_index(&self.level) == level_index(level)
     }
 
     public fn mark_persisted(&mut self) { self.persisted = true; }

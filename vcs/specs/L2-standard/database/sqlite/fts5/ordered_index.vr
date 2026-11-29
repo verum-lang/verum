@@ -1,0 +1,92 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @tags: sqlite, fts5, index, posting
+// @timeout: 5000
+// @expected-exit: 0
+
+module tests.sqlite.fts5_ordered_index;
+mount core.database.sqlite.native.fts5.posting.{PostingList, posting, posting_list_empty};
+mount core.database.sqlite.native.fts5.segment.{L0, L1, segment_new, segment_entry};
+mount core.database.sqlite.native.fts5.index.index_new;
+mount core.database.sqlite.native.fts5.query.ast.{term, phrase, near, and_op, or_op};
+mount core.database.sqlite.native.fts5.query.executor.execute;
+mount core.base.maybe.{Maybe, Some, None};
+
+fn occurrence(list: &PostingList, index: Int, row: Int64, column: Int, position: Int) -> Bool {
+    match list.get(index) {
+        Some(item) => item.rowid == row && item.column == column && item.position == position,
+        None => false,
+    }
+}
+
+fn probe_index_across_segments() -> Int {
+    let mut idx = index_new();
+    idx.add_posting("zeta", posting(9_i64, 0, 1));
+    idx.add_posting("term", posting(4_i64, 1, 8));
+    idx.add_posting("alpha", posting(2_i64, 1, 0));
+    idx.add_posting("term", posting(-1_i64, 0, 3));
+    assert(idx.buffer_size() == 3);
+    assert(idx.flush() == 1_i64 && idx.buffer_size() == 0);
+    idx.add_posting("term", posting(4_i64, 0, 9));
+    idx.add_posting("term", posting(-1_i64, 0, 1));
+    assert(idx.flush() == 2_i64);
+    idx.add_posting("term", posting(2_i64, 0, 0));
+    idx.add_posting("term", posting(4_i64, 1, 4));
+    assert(idx.segment_count() == 2 && idx.segments_at(&L0) == 2 && idx.segments_at(&L1) == 0);
+    let hits = idx.lookup(&"term");
+    assert(hits.term_frequency() == 6 && hits.unique_rowids() == 3);
+    assert(occurrence(&hits, 0, -1_i64, 0, 1));
+    assert(occurrence(&hits, 1, -1_i64, 0, 3));
+    assert(occurrence(&hits, 2, 2_i64, 0, 0));
+    assert(occurrence(&hits, 3, 4_i64, 0, 9));
+    assert(occurrence(&hits, 4, 4_i64, 1, 4));
+    assert(occurrence(&hits, 5, 4_i64, 1, 8));
+    assert(!occurrence(&hits, 6, 4_i64, 1, 8));
+    assert(idx.lookup(&"unknown").len() == 0);
+    assert(occurrence(&idx.lookup(&"alpha"), 0, 2_i64, 1, 0));
+    assert(occurrence(&idx.lookup(&"zeta"), 0, 9_i64, 0, 1));
+    assert(idx.flush() == 3_i64 && idx.segment_count() == 3);
+    assert(occurrence(&idx.lookup(&"term"), 5, 4_i64, 1, 8));
+    1
+}
+
+fn probe_segment_dictionary() -> Int {
+    let mut segment = segment_new(1_i64, L1);
+    segment.append(segment_entry("z", posting_list_empty()));
+    segment.append(segment_entry("a", posting_list_empty()));
+    segment.append(segment_entry("z", posting_list_empty()));
+    assert(segment.term_count() == 2);
+    match segment.lookup(&"a") { Some(i) => assert(i == 0), None => panic("missing a"), }
+    match segment.lookup(&"z") { Some(i) => assert(i == 1), None => panic("missing z"), }
+    match segment.lookup(&"m") { Some(_) => panic("unexpected m"), None => {}, }
+    1
+}
+
+fn probe_match_across_segments() -> Int {
+    let mut idx = index_new();
+    idx.add_posting("red", posting(-1_i64, 0, 1));
+    idx.add_posting("red", posting(9_i64, 0, 7));
+    idx.flush();
+    idx.add_posting("blue", posting(-1_i64, 0, 2));
+    idx.add_posting("red", posting(-1_i64, 1, 0));
+    idx.add_posting("blue", posting(9_i64, 1, 8));
+    let red = execute(&term("red"), &idx);
+    assert(red.len() == 2 && red[0].rowid == -1_i64 && red[0].tf == 2);
+    assert(red[1].rowid == 9_i64 && red[1].tf == 1);
+    let phrase_rows = execute(&phrase(["red", "blue"]), &idx);
+    assert(phrase_rows.len() == 1 && phrase_rows[0].rowid == -1_i64);
+    let near_rows = execute(&near("red", "blue", 2), &idx);
+    assert(near_rows.len() == 1 && near_rows[0].rowid == -1_i64);
+    let both = execute(&and_op(term("red"), term("blue")), &idx);
+    assert(both.len() == 2 && both[0].tf == 3);
+    let either = execute(&or_op(term("unknown"), term("blue")), &idx);
+    assert(either.len() == 2);
+    1
+}
+
+fn main() {
+    assert(probe_index_across_segments() == 1);
+    assert(probe_match_across_segments() == 1);
+    assert(probe_segment_dictionary() == 1);
+}
