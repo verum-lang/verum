@@ -31,6 +31,52 @@ fn check_module(checker: &mut TypeChecker, module: &verum_ast::Module) -> List<T
         .collect()
 }
 
+#[test]
+fn consuming_an_owner_preserves_the_loans_in_an_exchanged_variant() {
+    let types = r#"
+        type Stash<T> is Empty | Filled(T);
+        type Selected<T> is Absent | Present(T);
+        fn exchange<T>(slot:&mut T, value:T)->T { @intrinsic("replace",slot,value) }
+        implement<T> Stash<T> {
+            fn take(&mut self)->Selected<T> {
+                let empty:Stash<T> = Stash.Empty;
+                match exchange(self,empty) {
+                    Stash.Filled(value) => Selected.Present(value),
+                    Stash.Empty => Selected.Absent,
+                }
+            }
+            fn release(mut self)->Selected<T> { self.take() }
+        }
+    "#;
+    let check = |caller: &str| imported_diagnostics([("consumer",
+        format!("type Payload is {{public ptr:&Int, public marker:Int}}; {types} {caller}").into())]);
+    let valid = check("fn collect(input:&Int)->Selected<Payload> {
+        Stash.Filled(Payload{ptr:input,marker:4}).release()
+    }");
+    assert!(valid.is_empty(), "{valid:?}");
+    let short = check("fn collect()->Selected<Payload> {
+        let short=29; Stash.Filled(Payload{ptr:&short,marker:4}).release()
+    }");
+    assert!(short.iter().any(|e| e.contains("short") && e.contains("does not live long enough")), "{short:?}");
+    let lent = check("implement<T> Stash<T> {
+        fn lend(&mut self)->Selected<&Stash<T>> {
+            let empty:Stash<T> = Stash.Empty;
+            match exchange(self,empty) { _ => Selected.Present(&*self) }
+        }
+    }
+    fn escape<T>(mut owned:Stash<T>)->Selected<&Stash<T>> { owned.lend() }");
+    assert!(lent.iter().any(|e| e.contains("owned") && e.contains("does not live long enough")), "{lent:?}");
+    let early = check("implement<T> Stash<T> {
+        fn lend_early(&mut self)->Selected<&Stash<T>> {
+            if true { return Selected.Present(&*self); }
+            let empty:Stash<T> = Stash.Empty;
+            match exchange(self,empty) { _ => Selected.Absent }
+        }
+    }
+    fn escape<T>(mut owned:Stash<T>)->Selected<&Stash<T>> { owned.lend_early() }");
+    assert!(early.iter().any(|e| e.contains("owned") && e.contains("does not live long enough")), "{early:?}");
+}
+
 fn imported_diagnostics<const N: usize>(sources: [(&str, Text); N]) -> List<Text> {
     use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module};
     let mut registry = ModuleRegistry::new();

@@ -834,6 +834,16 @@ impl TypeChecker {
             self.record_owned_value_origins(span, Some(origins), complete);
             return Ok(());
         }
+        if let Some((receiver, true)) = receiver
+            && args.is_empty()
+            && let Some((place, _)) = self.call_input_place(receiver)
+            && self.ctx.env.storage_has_payload_origins(place.binding)
+            && self.checked_receiver_exchange_result(span)
+            && let Some(origins) = self.ctx.env.referent_value_origins(&place)
+        {
+            self.record_owned_value_origins(span, Some(origins), true);
+            return Ok(());
+        }
         if matches!(self.type_registry.lookup_call_target(span),
             Some(Type::Function { contexts: Some(contexts), .. }) if !contexts.is_empty())
         {
@@ -1421,7 +1431,7 @@ impl TypeChecker {
 
     pub(super) fn reference_result_origin(&mut self, expr: &Expr) -> Option<RecordReceiver> {
         match &unparen(expr).kind {
-            ExprKind::Path(path) => self.ctx.env.record_source(&path.as_ident()?.name, true),
+            ExprKind::Path(_) => self.ctx.env.record_source(lexical_place_root(expr)?, true),
             ExprKind::Unary {
                 op: UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut,
                 expr,

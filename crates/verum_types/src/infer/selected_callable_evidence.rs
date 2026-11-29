@@ -4,6 +4,29 @@
 use super::*;
 
 impl TypeChecker {
+    /// A selected destructive read may return the loans in the old value
+    /// without lending its receiver. The source checker resolves the exchange
+    /// and its constructors in the method's own module.
+    pub(in crate::infer) fn checked_receiver_exchange_result(&self, call: Span) -> bool {
+        let Some((_, declaration)) = self.type_registry.callable_declaration(call) else { return false; };
+        let [parameter] = declaration.params.as_slice() else { return false; };
+        if self.source_type_registration.checking_callable_evidence
+            || !has_explicit_source_semantics(declaration)
+            || !matches!(parameter.kind, verum_ast::FunctionParamKind::SelfRefMut)
+        { return false; }
+        let Some(verum_ast::FunctionBody::Block(block)) = declaration.body.as_ref() else { return false; };
+        let Some(Expr { kind: ExprKind::Match { expr: subject, arms }, .. }) = block.expr.as_deref() else { return false; };
+        let ExprKind::Call { args, .. } = &subject.kind else { return false; };
+        let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        let mut remaining = MAX_SOURCE_CALL_STEPS;
+        let Some(checker) = self.checked_projection_owner(call, &graph, &mut remaining) else { return false; };
+        let Some((slot, Some(replacement))) = checker.exchange_parameters(subject.span) else { return false; };
+        args.get(slot).is_some_and(|argument| matches!(&argument.kind, ExprKind::Path(path)
+            if matches!(path.segments.as_slice(), [verum_ast::PathSegment::SelfValue])))
+            && args.get(replacement).is_some_and(|value|
+                crate::infer::returned_values::exchange_transfers_values(&checker, &block.stmts, value, arms))
+    }
+
     pub(in crate::infer) fn checked_source_calls_are_synchronous(
         &mut self,
         expression: &Expr,

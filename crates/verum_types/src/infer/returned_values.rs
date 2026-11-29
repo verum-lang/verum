@@ -386,6 +386,71 @@ fn declared_tuple_variant_owner(checker: &TypeChecker, path: &str, name: &Text, 
     Some(TypeChecker::source_type_declaration_key(&owner, &declaration.name.name))
 }
 
+/// After an exchange, successful arms may repackage values moved out of the
+/// old variant. A newly formed reference or an opaque accessor is a different
+/// source even when its nominal result has the same type.
+pub(super) fn exchange_transfers_values(
+    checker: &TypeChecker, statements: &[verum_ast::Stmt], replacement: &Expr,
+    arms: &[verum_ast::pattern::MatchArm],
+) -> bool {
+    use ReturnedValueNode as Node;
+    let constructor_value = |node: &Node| matches!(node, Node::Parameter(_) | Node::Literal(_)
+        | Node::Tuple(_) | Node::Variant { .. } | Node::Record { .. });
+    let mut remaining = MAX_RETURNED_VALUE_STEPS;
+    // Construct the replacement from closed data. An earlier write or return,
+    // or a call evaluated while forming the replacement, can change the old
+    // value or supply a separate result.
+    let mut locals = Map::new();
+    let mut values = List::new();
+    for statement in statements {
+        let Some(next) = remaining.checked_sub(1) else { return false; };
+        remaining = next;
+        let StmtKind::Let { pattern, value: Some(value), .. } = &statement.kind else { return false; };
+        let PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None } = &pattern.kind else { return false; };
+        if !statement.attributes.is_empty() { return false; }
+        let Some(index) = append_expression(checker, value, &locals, &mut values) else { return false; };
+        if locals.insert(name.name.clone(), index).is_some() { return false; }
+    }
+    if append_expression(checker, replacement, &locals, &mut values).is_none()
+        || !values.iter().all(constructor_value)
+    { return false; }
+    let Some(next) = remaining.checked_sub(values.len()) else { return false; };
+    remaining = next;
+    for arm in arms {
+        let Some(next) = remaining.checked_sub(1) else { return false; };
+        remaining = next;
+        if arm.guard.is_some() || arm.with_clause.is_some() || !arm.attributes.is_empty() {
+            return false;
+        }
+        let mut bindings = Map::new();
+        let mut nodes = List::new();
+        let parts = match &arm.pattern.kind {
+            PatternKind::Wildcard | PatternKind::Variant { data: None, .. } => &[][..],
+            PatternKind::Variant { data: Some(verum_ast::VariantPatternData::Tuple(parts)), .. } => parts.as_slice(),
+            _ => return false,
+        };
+        let Some(next) = remaining.checked_sub(parts.len()) else { return false; };
+        remaining = next;
+        for part in parts {
+            match &part.kind {
+                PatternKind::Wildcard => (),
+                PatternKind::Ident { name, by_ref: false, mutable: false, subpattern: None } => {
+                    let index = nodes.len();
+                    if bindings.insert(name.name.clone(), index).is_some() { return false; }
+                    nodes.push(ReturnedValueNode::Parameter(index));
+                }
+                _ => return false,
+            }
+        }
+        if append_expression(checker, &arm.body, &bindings, &mut nodes).is_none()
+            || !nodes.iter().all(constructor_value)
+        { return false; }
+        let Some(next) = remaining.checked_sub(nodes.len()) else { return false; };
+        remaining = next;
+    }
+    true
+}
+
 /// A borrowed sum lends its payload in place. Recognize all returning arms
 /// and inspect the complete body of every terminal arm. Computed patterns,
 /// guards, local cleanup and unproved calls keep the unknown-write rule.
