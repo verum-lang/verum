@@ -29,11 +29,27 @@ pub(crate) struct ConstraintEnvironment<'a> {
     pub protocols: &'a [WhereClause],
     pub callables: &'a verum_common::Map<crate::ty::TypeVar, Type>,
     pub local_heads: Option<&'a super::DeclarationHeads>,
+    nested_equalities: u8,
 }
 
 impl<'a> ConstraintEnvironment<'a> {
     pub fn new(protocols: &'a [WhereClause], callables: &'a verum_common::Map<crate::ty::TypeVar, Type>) -> Self {
-        Self { protocols, callables, local_heads: None }
+        Self { protocols, callables, local_heads: None, nested_equalities: 0 }
+    }
+
+    /// Component traversal runs on its own work queue. Only a proof of a
+    /// component's conditional implementation can re-enter equality checking.
+    pub(super) fn nested_equality(mut self) -> Result<Self, verum_common::Text> {
+        if self.nested_equalities >= 16 {
+            return Err("associated equality proof exceeds nested obligation limit".into());
+        }
+        self.nested_equalities += 1;
+        Ok(self)
+    }
+
+    pub(crate) fn with_local_heads(mut self, heads: Option<&'a super::DeclarationHeads>) -> Self {
+        self.local_heads = heads;
+        self
     }
 
     /// Reachable premise owners carry their whole declared contracts. Follow

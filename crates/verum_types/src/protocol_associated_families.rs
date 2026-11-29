@@ -66,6 +66,39 @@ pub struct FamilyApplication {
 }
 
 impl ProtocolChecker {
+    fn applied_assignment(
+        &self,
+        implementation: &ProtocolImpl,
+        assignment: &super::AssociatedTypeAssignment,
+        arguments: List<Type>,
+        owners: &Substitution,
+    ) -> Result<FamilyApplication, Text> {
+        let (body, scope) = assignment.application_scope(&arguments, owners)?;
+        Ok(FamilyApplication {
+            arguments,
+            result: body.try_apply_subst(&scope)?,
+            components: self.family_component_plan(body, &scope, implementation)?,
+            alternatives: List::new(),
+        })
+    }
+
+    /// Use the candidate's declaration to interpret each projected component.
+    /// An overlapping candidate has to satisfy the equality in its own right.
+    pub(super) fn equality_assignment(
+        &self,
+        implementation: &ProtocolImpl,
+        assignment: &super::AssociatedTypeAssignment,
+        owners: &Substitution,
+        environment: ConstraintEnvironment<'_>,
+    ) -> Result<Type, Text> {
+        let application = self.applied_assignment(implementation, assignment, List::new(), owners)?;
+        if application.components.is_none() {
+            return Ok(application.result);
+        }
+        let environment = environment.nested_equality()?;
+        Ok(self.complete_family_components(application, environment)?.result)
+    }
+
     pub(crate) fn same_associated_owner(&self, left: &ProtocolBound, right: &ProtocolBound) -> bool {
         self.paths_equal(&left.protocol, &right.protocol)
             && left.args.len() == right.args.len()
@@ -724,19 +757,19 @@ impl ProtocolChecker {
                 .collect::<Result<_, _>>()?,
         );
         self.check_universal_bounds_in(receiver, &[protocol], environment)?;
-        let (result, components) = if let Some(body) = implementation.associated_types.get(name) {
-            let (body, scope) = body.application_scope(&arguments, implementation_scope)?;
-            let result = body.try_apply_subst(&scope)?;
-            let components = self.family_component_plan(body, &scope, implementation)?;
-            (result, components)
+        let mut application = if let Some(body) = implementation.associated_types.get(name) {
+            self.applied_assignment(implementation, body, arguments, implementation_scope)?
         } else if let Some(body) = &declaration.default {
-            (body.try_apply_subst(&declaration_scope)?, None)
+            FamilyApplication {
+                arguments, result: body.try_apply_subst(&declaration_scope)?,
+                components: None, alternatives: List::new(),
+            }
         } else {
             return Err("associated family has no assignment or declared default".into());
         };
         let mut allowed = receiver.free_vars();
         let mut allowed_values = receiver.value_ids();
-        for argument in owner_arguments.iter().chain(&arguments) {
+        for argument in owner_arguments.iter().chain(&application.arguments) {
             allowed.extend(argument.free_vars());
             allowed_values.extend(argument.value_ids());
         }
@@ -750,17 +783,16 @@ impl ProtocolChecker {
                 allowed.extend(argument.free_vars());
             }
         }
-        if result
+        if application.result
             .free_vars()
             .iter()
             .any(|variable| !allowed.contains(variable))
         {
             return Err("associated family result contains an unbound declaration variable".into());
         }
-        if result.has_value_inference() || result.value_ids().iter().any(|id| !allowed_values.contains(id)) {
+        if application.result.has_value_inference() || application.result.value_ids().iter().any(|id| !allowed_values.contains(id)) {
             return Err("associated family result contains an unbound declaration value".into());
         }
-        let mut application = FamilyApplication { arguments, result, components, alternatives: List::new() };
         let bounds = self.family_result_bounds(
             implementation, name, declaration, &declaration_scope,
             |member| application.bound_component(self, &member, implementation_scope, implementation),

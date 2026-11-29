@@ -241,7 +241,8 @@ impl<'a> Obligations<'a> {
         }
         let mut assumptions = std::borrow::Cow::Borrowed(self.environment.protocols);
         for (projection, receiver, member) in path.into_iter().rev() {
-            let environment = ConstraintEnvironment { protocols: &assumptions, ..self.environment };
+            let mut environment = self.environment;
+            environment.protocols = &assumptions;
             let bounds = self.checker.ordinary_projection_bounds(receiver, member, environment)?;
             if !bounds.is_empty() {
                 assumptions.to_mut().push(WhereClause { ty: projection.clone(), bounds });
@@ -456,7 +457,7 @@ impl<'a> Obligations<'a> {
     ) -> Result<(), Text> {
         for (name, expected) in &bound.associated_types {
             let actual = if let Some(actual) = implementation.associated_types.get(name) {
-                actual.instantiate(&[], substitution)?
+                self.checker.equality_assignment(implementation, actual, substitution, self.environment)?
             } else {
                 let key = self.checker.make_protocol_key(&bound.protocol);
                 let protocol = self

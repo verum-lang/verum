@@ -1474,6 +1474,29 @@ fn overlapping_iteration_witnesses_must_agree_after_projection() {
 }
 
 #[test]
+fn nested_iterator_equalities_reduce_items_under_their_declared_owner() {
+    let protocols = "public type Iterator is protocol { type Item; };
+        public type IntoIterator is protocol { type Item; type IntoIter: Iterator<Item = Self.Item>; };
+        implement<I: Iterator> IntoIterator for I { type Item = I.Item; type IntoIter = I; }";
+    let library = "mount core.base.iterator.Iterator;
+        public type Other is protocol { type Item; };
+        public type Entries<T> is { public first: T };
+        implement<T> Other for Entries<T> { type Item = Bool; }
+        implement<T> Iterator for Entries<T> { type Item = &T; }
+        public type Indexed<I> is { public iter: I };
+        implement<I: Iterator> Iterator for Indexed<I> { type Item = (Int, I.Item); }";
+    let modules = [("core.base.iterator", protocols), ("demo.entries", library)];
+    let source = "mount core.base.iterator.*; mount demo.entries.{Entries, Indexed};
+        fn visit<T>(it: Indexed<Indexed<Entries<T>>>, take: fn(Int, Int, &T)) {
+            for (outer, pair) in it { take(outer, pair.0, pair.1); }
+        }";
+    let errors = check(source, &modules);
+    assert!(errors.is_empty(), "{errors:?}");
+    let wrong_item = source.replace("fn(Int, Int, &T)", "fn(Int, Int, Bool)");
+    assert!(check(&wrong_item, &modules).iter().any(|e| e.contains("Mismatch")));
+}
+
+#[test]
 fn iteration_of_a_type_parameter_requires_its_own_membership_and_item() {
     let protocols = [("core.base.iterator", "public type Iterator is protocol { type Item; };")];
     let source = "mount core.base.iterator.Iterator;
