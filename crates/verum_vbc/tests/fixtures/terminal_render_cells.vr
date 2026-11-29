@@ -1,0 +1,34 @@
+mount core.term.render.buffer.Buffer;
+mount core.term.render.cell.RenderCell;
+mount core.term.style.style.Style;
+mount core.term.style.color.Color;
+mount core.term.layout.rect.Rect;
+
+fn check_cells() -> Int {
+    let red = Style.new().underline_color(Color.Red);
+    let blue = Style.new().underline_color(Color.Blue);
+    let mut cell = RenderCell.EMPTY;
+    cell.set_char(&"界", red);
+    let mut other = RenderCell.EMPTY;
+    other.set_char(&"界", blue);
+    assert(!cell.eq(&other));
+    other.set_style(red);
+    assert(cell.eq(&other));
+    other.set_continuation(red);
+    assert(other.is_continuation());
+    assert(*other.grapheme() == " ");
+    other.set_char(&"x", red);
+    assert(!other.is_continuation());
+    let mut src = Buffer.new(2, 1);
+    src.get_mut(0, 0).set_char(&"界", red);
+    src.get_mut(1, 0).set_continuation(red);
+    let mut dst = Buffer.new(3, 1);
+    dst.merge(&src, Rect.new(1, 0, 2, 1));
+    assert(dst.get(1, 0).eq(&cell));
+    assert(dst.get(2, 0).is_continuation());
+    assert(dst.to_lines()[0] == " 界");
+    let mut clipped = Buffer.new(1, 1);
+    clipped.merge(&src, Rect.new(0, 0, 1, 1));
+    assert(*clipped.get(0, 0).grapheme() == " ");
+    27
+}

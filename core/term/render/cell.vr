@@ -35,6 +35,10 @@ implement RenderCell {
         grapheme_width(&self.grapheme)
     }
 
+    public fn grapheme(&self) -> &Text { &self.grapheme }
+    public fn style(&self) -> Style { self.style }
+    public fn is_continuation(&self) -> Bool { self.skip }
+
     /// Set grapheme and style.
     public fn set_char(&mut self, ch: &Text, style: Style) {
         self.grapheme = ch.clone();
@@ -63,12 +67,7 @@ implement RenderCell {
 
     /// Equality for diffing. Must be cheap.
     public fn eq(&self, other: &RenderCell) -> Bool {
-        self.grapheme == other.grapheme
-            && self.style.fg == other.style.fg
-            && self.style.bg == other.style.bg
-            && self.style.add_modifier.bits == other.style.add_modifier.bits
-            && self.style.sub_modifier.bits == other.style.sub_modifier.bits
-            && self.skip == other.skip
+        self.skip == other.skip && self.style == other.style && self.grapheme == other.grapheme
     }
 }
 

@@ -35,6 +35,10 @@ public type Modifier is {
     bits: UInt16,
 };
 
+implement PartialEq for Modifier {
+    fn eq(&self, other: &Modifier) -> Bool { self.bits == other.bits }
+}
+
 implement Modifier {
     // Predefined modifier constants
     public const NONE:               Modifier = Modifier { bits: 0 };

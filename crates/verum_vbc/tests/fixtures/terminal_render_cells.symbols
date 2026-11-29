@@ -1,0 +1,12 @@
+term/render/cell.vr *
+term/render/buffer.vr Buffer Buffer.new Buffer.get Buffer.get_mut Buffer.in_bounds Buffer.merge Buffer.to_lines
+term/style/style.vr Style Style.DEFAULT Style.new Style.underline_color PartialEq@Style.eq
+term/style/modifier.vr Modifier Modifier.NONE PartialEq@Modifier.eq
+term/style/color.vr Color Rgb Hsl PartialEq@Color.eq PartialEq@Rgb.eq PartialEq@Hsl.eq
+term/style/mod.vr mount:Style mount:Color mount:Modifier
+term/layout/rect.vr Rect Rect.new Rect.height Rect.width
+term/layout/mod.vr mount:Rect
+base/primitives.vr Int.min Int.max
+base/maybe.vr PartialEq@Maybe<T>.eq
+text/text.vr PartialEq@Text.eq Text.from Clone@Text.clone
+intrinsics/runtime/text.vr text_copy

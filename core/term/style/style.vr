@@ -37,6 +37,14 @@ public type Style is {
     sub_modifier: Modifier,        // Modifiers to disable (for patch semantics)
 };
 
+implement PartialEq for Style {
+    fn eq(&self, other: &Style) -> Bool {
+        self.fg == other.fg && self.bg == other.bg
+            && self.underline_color == other.underline_color
+            && self.add_modifier == other.add_modifier && self.sub_modifier == other.sub_modifier
+    }
+}
+
 implement Style {
     /// Default style: no colors, no modifiers.
     public const DEFAULT: Style = Style {

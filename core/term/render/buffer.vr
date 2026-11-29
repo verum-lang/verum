@@ -38,6 +38,9 @@ implement Buffer {
         Buffer.new(area.width(), area.height())
     }
 
+    public fn width(&self) -> Int { self.width }
+    public fn height(&self) -> Int { self.height }
+
     /// Access a cell by coordinates.
     public fn get(&self, x: Int, y: Int) -> &RenderCell {
         &self.cells[y * self.width + x]
@@ -90,9 +93,7 @@ implement Buffer {
 
             self.get_mut(col, y).set_char(&g, style);
             if w == 2 && col + 1 < self.width {
-                let trailing = self.get_mut(col + 1, y);
-                trailing.set_char(" ", style);
-                trailing.skip = true;
+                self.get_mut(col + 1, y).set_continuation(style);
             }
             col = col + w;
         }
@@ -109,7 +110,8 @@ implement Buffer {
 
         for y in y_start..y_end {
             for x in x_start..x_end {
-                self.get_mut(x, y).style = self.get_mut(x, y).style.patch(style);
+                let cell = self.get_mut(x, y);
+                cell.set_style(cell.style().patch(style));
             }
         }
     }
@@ -119,14 +121,13 @@ implement Buffer {
         for y in 0..other.height.min(area.height()) {
             for x in 0..other.width.min(area.width()) {
                 let src = other.get(x, y);
-                if !src.skip && src.grapheme != " " {
+                if !src.is_continuation() && *src.grapheme() != " " {
                     let dx = area.x + x;
                     let dy = area.y + y;
-                    if dx >= 0 && dx < self.width && dy >= 0 && dy < self.height {
-                        let dst = self.get_mut(dx, dy);
-                        dst.grapheme = src.grapheme.clone();
-                        dst.style = src.style;
-                        dst.skip = src.skip;
+                    let width = src.width().max(1);
+                    if self.in_bounds(dx, dy) && width <= self.width - dx && width <= area.width() - x {
+                        self.get_mut(dx, dy).set_char(src.grapheme(), src.style());
+                        if width == 2 { self.get_mut(dx + 1, dy).set_continuation(src.style()); }
                     }
                 }
             }
@@ -154,9 +155,7 @@ implement Buffer {
             let mut line = "";
             for x in 0..self.width {
                 let cell = self.get(x, y);
-                if !cell.skip {
-                    line = line + &cell.grapheme;
-                }
+                if !cell.is_continuation() { line.push_str(cell.grapheme()); }
             }
             lines.push(line);
         }

@@ -82,7 +82,12 @@ pub fn source_unit(path: &str, symbols: &str, index: usize) -> Module {
             };
             if decl.items.is_empty() { return selected(&owner); }
             let keep_method = |f: &verum_ast::FunctionDecl| selected(&format!("{owner}.{}", f.name));
-            let keep_impl = decl.items.iter().any(|item| matches!(&item.kind, ImplItemKind::Function(f) if keep_method(f)));
+            let keep_impl = decl.items.iter().any(|item| match &item.kind {
+                ImplItemKind::Function(f) => keep_method(f),
+                ImplItemKind::Type { name, .. } | ImplItemKind::Const { name, .. } =>
+                    selected(&format!("{owner}.{name}")),
+                _ => false,
+            });
             if keep_impl {
                 decl.items.retain(|item| match &item.kind {
                     ImplItemKind::Function(f) => keep_method(f),
