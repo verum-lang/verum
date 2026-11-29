@@ -148,6 +148,17 @@ fn array_projections_require_one_live_allocation_on_every_path() {
         flow(&body).unwrap().packed_projections(&body).unwrap().get(&pc).copied()
     };
     let geometry = ArrayResultFact::Packed { width: 4, float: false, count: 7 };
+    let aggregate = [
+        I::New { dst: Reg(14), type_id: 42, field_count: 1 },
+        I::MakeVariantTyped { dst: Reg(15), type_id: 43, tag: 1, field_count: 1 },
+        I::SetVariantData { variant: Reg(15), field: 0, value: Reg(14) },
+        I::GetVariantData { dst: Reg(16), variant: Reg(15), field: 0 },
+        I::GetF { dst: Reg(17), obj: Reg(16), field_idx: 0 },
+        I::IsVar { dst: Reg(16), value: Reg(15), tag: 1 },
+        I::JmpIf { cond: Reg(16), offset: 2 },
+        I::Panic { message_id: 0 },
+    ];
+    assert_eq!(origin(&aggregate, 11), Some((Reg(11), Some(geometry))));
     let branch = I::JmpIf { cond: Reg(0), offset: 3 };
     let opaque = |reg| I::Call { dst: Reg(19), func_id: 42, args: RegRange { start: Reg(reg), count: 1 } };
     // A projected element view may escape. It gives the callee no address
@@ -166,6 +177,8 @@ fn array_projections_require_one_live_allocation_on_every_path() {
     for exposure in [
         I::DropRef { src: Reg(10) },
         I::RefMut { dst: Reg(14), src: Reg(11) },
+        I::SetF { obj: Reg(14), field_idx: 0, value: Reg(10) },
+        I::SetVariantData { variant: Reg(15), field: 0, value: Reg(11) },
         opaque(10),
     ] {
         assert_eq!(origin(&[exposure], 11), Some((Reg(11), None)));

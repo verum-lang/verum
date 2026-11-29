@@ -51,6 +51,9 @@ impl Operands {
             | I::LoadFalse { dst }
             | I::LoadNil { dst }
             | I::NewList { dst, .. }
+            | I::New { dst, .. }
+            | I::MakeVariant { dst, .. }
+            | I::MakeVariantTyped { dst, .. }
             | I::Len { dst, .. } => Overwrite(*dst),
             I::Mov { dst, src } => Move(*dst, *src),
             I::CloneTyped { dst, src, .. }
@@ -80,6 +83,19 @@ impl Operands {
             I::GetE { dst, idx, .. } => {
                 escapes.push(*idx);
                 Overwrite(*dst)
+            }
+            I::GetF { dst, obj, .. }
+            | I::GetFieldNamed { dst, obj, .. }
+            | I::GetVariantData { dst, variant: obj, .. }
+            | I::IsVar { dst, value: obj, .. } => {
+                escapes.push(*obj);
+                Overwrite(*dst)
+            }
+            I::SetF { obj, value, .. }
+            | I::SetFieldNamed { obj, value, .. }
+            | I::SetVariantData { variant: obj, value, .. } => {
+                escapes = smallvec![*obj, *value];
+                None
             }
             I::SetE { idx, value, .. } => {
                 escapes = smallvec![*idx, *value];
@@ -155,6 +171,7 @@ impl Operands {
             | I::JmpIf { .. }
             | I::JmpNot { .. }
             | I::JmpCmp { .. }
+            | I::Panic { .. }
             | I::Ret { .. }
             | I::RetV
             | I::Nop => None,
