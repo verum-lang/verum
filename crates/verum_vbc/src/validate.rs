@@ -1001,6 +1001,15 @@ impl<'a> Validator<'a> {
                 self.check_reg(*src, max_reg, &func_name);
                 self.validate_type_ref(type_ref, 0);
             }
+            Instruction::TypeLayout { dst, type_ref, property: crate::instruction::LayoutProperty::PackedArrayFormat }
+                if self.module.header.version_minor < crate::format::PACKED_ARRAY_FORMAT_VERSION =>
+            {
+                self.errors.push(VbcError::InvalidInstructionEncoding {
+                    offset: instr_start, reason: "packed array format requires VBC 2.79".into(),
+                });
+                self.check_reg(*dst, max_reg, &func_name);
+                self.validate_type_ref(type_ref, 0);
+            }
             Instruction::LoadT { dst, type_ref }
             | Instruction::TypeResource { dst, type_ref }
             | Instruction::TargetHasAtomic { dst, type_ref }

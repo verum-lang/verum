@@ -151,3 +151,25 @@ fn fixed_storage_cannot_gain_capacity_and_inferred_elements_cannot_change_type()
         assert!(!errors(source).is_empty(), "{source}");
     }
 }
+
+#[test]
+fn fixed_comprehensions_prove_the_exact_extent() {
+    for source in [
+        "fn build<const N:Int>()->[Int;N] { [i for i in 0..N] }",
+        "fn build()->[Int;3] { [i for i in 1..4] }",
+        "fn build()->[Int;0] { [i for i in 0..0] }",
+    ] {
+        let actual = errors(source);
+        assert!(actual.is_empty(), "{source}: {actual:?}");
+    }
+    for source in [
+        "fn build()->[Int;3] { [i for i in 0..2] }",
+        "fn build(count:Int)->[Int;3] { [i for i in 0..count] }",
+        "fn build<const N:Int,const M:Int>()->[Int;N] { [i for i in 0..M] }",
+        "fn build<const N:Int>()->[Int;N] { [i for i in 0..N if i != 1] }",
+        "fn build<const N:Int>(x:Int)->[Int;N] { let N=x; [i for i in 0..N] }",
+    ] {
+        let actual = errors(source);
+        assert!(!actual.is_empty(), "unproven fixed length: {source}");
+    }
+}

@@ -281,6 +281,10 @@ implement<A: Clone, B: Clone> Clone for (A, B) {
     fn clone(&self) -> Self { (self.0.clone(), self.1.clone()) }
 }
 
+implement<T: Clone, const N: Int> Clone for [T; N] {
+    fn clone(&self) -> Self { [self[i].clone() for i in 0..N] }
+}
+
 // =============================================================================
 // Copy Protocol (Marker)
 // =============================================================================

@@ -764,6 +764,11 @@ impl TypeChecker {
             // When expected is [T; N], check each element against T instead of synthesizing
             // This enables: `let bytes: [Byte; 8] = [0x01, 0x02, ...]` with coercion
             Array(arr_expr) => self.check_array_expr(expr, expected, arr_expr),
+            Comprehension { expr: element, clauses } if matches!(expected, Type::Array { size: Some(_), .. }) => {
+                self.with_repeated_body(|checker| checker.check_fixed_array_comprehension(
+                    element, clauses, expected, expr.span,
+                ))
+            }
 
             // Bare variant path with expected variant type (e.g., `None` when return type is `Maybe<Int>`):
             // When the expected type is a variant and the expression is a bare path matching
@@ -6481,7 +6486,9 @@ impl TypeChecker {
             let (_, ref_bindings) = checker.match_pattern_use(pattern, &bindings);
             let stored = checker.sequence_iteration_origins(iter, &iter_result.ty, &elem_ty);
             let mut sources = stored.clone().unwrap_or_else(|| checker.aggregate_origins(iter, &iter_result.ty));
-            if sources.is_empty() {
+            // A complete empty payload describes an owned element with no
+            // local loans. Only an unproved iterator needs a backing place.
+            if stored.is_none() && sources.is_empty() {
                 if let Some((source, _)) = checker.borrowed_record_place(iter) {
                     sources.push(source);
                 } else if checker.carries_stored_loan(&elem_ty) {
@@ -10837,6 +10844,47 @@ impl TypeChecker {
             Type::list(element)
         };
         Ok(InferResult::new(ty))
+    }
+
+    /// A single half-open integer range has a statically known cardinality.
+    /// Filters, additional generators and run-time bounds cannot establish a fixed extent.
+    fn check_fixed_array_comprehension(
+        &mut self, element: &Expr, clauses: &[verum_ast::expr::ComprehensionClause],
+        expected: &Type, span: Span,
+    ) -> Result<InferResult> {
+        use crate::ty::ArrayLength;
+        use verum_ast::expr::ComprehensionClauseKind;
+        let invalid = || TypeError::OtherWithCodeSpanned {
+            code: "E405".into(),
+            msg: "fixed array comprehension must produce exactly its declared number of elements".into(),
+            span,
+        };
+        let [clause] = clauses else { return Err(invalid()) };
+        let ComprehensionClauseKind::For { iter, pattern } = &clause.kind else {
+            return Err(invalid());
+        };
+        let ExprKind::Range { start: Some(start), end: Some(end), inclusive: false } = &iter.kind else {
+            return Err(invalid());
+        };
+        if !matches!(pattern.kind, verum_ast::PatternKind::Ident { .. } | verum_ast::PatternKind::Wildcard) {
+            return Err(invalid());
+        }
+        let begin = self.checked_integer_in_scope(start).map_err(|_| invalid())?;
+        let bound = self.checked_array_length(end).map_err(|_| invalid())?.ok_or_else(invalid)?;
+        let count = match (begin, bound) {
+            (0, bound) => bound,
+            (start, ArrayLength::Known(end)) => {
+                let length = (end as i128).checked_sub(i128::from(start)).ok_or_else(invalid)?.max(0);
+                ArrayLength::Known(usize::try_from(length).map_err(|_| invalid())?)
+            }
+            _ => return Err(invalid()),
+        };
+        self.ctx.enter_scope();
+        let item = self.infer_comprehension_element(element, clauses);
+        self.ctx.exit_scope();
+        let actual = Type::Array { element: Box::new(item?), size: Some(count) };
+        self.unifier.unify(&actual, expected, span)?;
+        Ok(InferResult::new(expected.clone()))
     }
 
     fn infer_comprehension_element(

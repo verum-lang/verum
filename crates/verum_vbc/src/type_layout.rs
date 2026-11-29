@@ -19,6 +19,11 @@ pub fn query_with<'a>(
     property: LayoutProperty,
     lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
 ) -> Option<u64> {
+    if property == LayoutProperty::PackedArrayFormat {
+        if ty.is_generic() { return None; }
+        let layout = crate::array_storage::PackedElement::for_declaration(ty, lookup);
+        return Some(layout.map_or(0, |scalar| u64::from(scalar.format())));
+    }
     if property == LayoutProperty::IsSigned {
         return signedness(ty, &lookup, 0).map(u64::from);
     }
@@ -33,7 +38,7 @@ pub fn query_with<'a>(
         LayoutProperty::Stride => size
             .checked_add(alignment - 1)
             .map(|n| n & !(alignment - 1)),
-        LayoutProperty::IsSigned => unreachable!("handled before layout"),
+        LayoutProperty::IsSigned | LayoutProperty::PackedArrayFormat => unreachable!("handled before layout"),
     };
     // Source properties return Int; never wrap an extent into a negative count.
     result.filter(|value| i64::try_from(*value).is_ok())

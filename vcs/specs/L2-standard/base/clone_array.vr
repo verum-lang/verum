@@ -1,0 +1,65 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: protocols, clone, fixed-arrays
+mount core.base.protocols.Clone;
+
+type Cell is { value: Int };
+static mut VISITS: Int = 0;
+implement Clone for Cell {
+    fn clone(&self) -> Self {
+        unsafe { VISITS = VISITS * 10 + self.value; }
+        Cell { value: self.value + 10 }
+    }
+}
+fn duplicate<T: Clone>(input: &T) -> T { input.clone() }
+fn probe_clone_array() -> Int {
+    let original: [Cell; 3] = [Cell { value: 2 }, Cell { value: 7 }, Cell { value: 4 }];
+    let mut result = duplicate(&original);
+    if result[0].value != 12 || result[1].value != 17 || result[2].value != 14 { return -1; }
+    result[1].value = 41;
+    if original[1].value != 7 { return -2; }
+    let empty: [Cell; 0] = [];
+    let empty_copy: [Cell; 0] = duplicate(&empty);
+    if empty_copy.len() != 0 || unsafe { VISITS } != 274 { return -3; }
+    let bytes: [Byte; 4] = [7_u8, 93_u8, 201_u8, 17_u8];
+    let mut cloned_bytes: [Byte; 4] = duplicate(&bytes);
+    if borrow_byte(&cloned_bytes, 2) != 201_u8 { return -4; }
+    cloned_bytes[1] = 29_u8;
+    if borrow_byte(&bytes, 1) != 93_u8 || borrow_byte(&cloned_bytes, 1) != 29_u8 { return -5; }
+    if packed(&cloned_bytes) != 201_u8 || packed(&bytes) != 201_u8 { return -6; }
+
+    let words: [UInt16; 2] = [513_u16, 61921_u16];
+    let copied_words = duplicate(&words);
+    if copied_words[0] != 513_u16 || copied_words[1] != 61921_u16 { return -7; }
+    let floats: [Float32; 2] = [1.25_f32, 3.5_f32];
+    let mut copied_floats = duplicate(&floats);
+    if copied_floats[0] != 1.25_f32 || copied_floats[1] != 3.5_f32 { return -8; }
+
+    set_second_float(&mut copied_floats);
+    if copied_floats[1] != 6.75_f32 || floats[1] != 3.5_f32 { return -12; }
+
+    let i = 11;
+    let sequence: [Int; 3] = [i for i in 1..4];
+    if i != 11 || sequence[0] != 1 || sequence[2] != 3 { return -9; }
+    let mut repeated = repeat_cell(&original[0]);
+    repeated[0].value = 99;
+    if repeated[1].value != 2 || original[0].value != 2 { return -10; }
+    if unsafe { VISITS } != 274 { return -11; }
+    1
+}
+
+fn set_second_float(input: &mut [Float32]) {
+    let tail = &mut input[1..2];
+    tail[0] = 6.75_f32;
+}
+
+fn repeat_cell(cell: &Cell) -> [Cell; 2] { [*cell for _ in 0..2] }
+fn borrow_byte(input: &[Byte], index: Int) -> Byte { input[index] }
+fn packed(input: &[Byte]) -> Byte {
+    let data: *const UInt8 = input.as_ptr();
+    unsafe { *data.offset(2) }
+}
+
+fn main() { assert(probe_clone_array() == 1); }

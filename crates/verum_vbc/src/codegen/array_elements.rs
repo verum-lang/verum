@@ -30,6 +30,95 @@ impl VbcCodegen {
         self.ctx.emit(Instruction::MemExtended { sub_op: opcode.to_byte(), operands });
     }
 
+    /// A comprehension owns its initialized prefix in a fresh List. Once the exact
+    /// length is established, scalar arrays get their packed representation;
+    /// other elements move with the spine and keep their original ownership.
+    pub(super) fn finish_fixed_comprehension(
+        &mut self, list: Reg, element: &TypeRef, extent: crate::types::ArrayExtent,
+        span: verum_ast::Span,
+    ) -> super::CodegenResult<Reg> {
+        use crate::instruction::{CompareOp, LayoutProperty};
+        use crate::types::ArrayExtent;
+        let count = self.ctx.alloc_temp();
+        match extent {
+            ArrayExtent::Known(n) => {
+                let n = Self::checked_packed_count(n, 1, span)?;
+                self.ctx.emit(Instruction::LoadI { dst: count, value: n as i64 });
+            }
+            ArrayExtent::Parameter(id) => {
+                self.ctx.emit(Instruction::LoadT { dst: count, type_ref: TypeRef::Generic(id) });
+            }
+        }
+        let length = self.ctx.alloc_temp();
+        let matched = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::Len { dst: length, arr: list, type_hint: 0 });
+        self.ctx.emit(Instruction::CmpI { op: CompareOp::Eq, dst: matched, a: length, b: count });
+        let checked = self.ctx.new_label("fixed_comprehension_length");
+        self.ctx.emit_forward_jump(&checked, |offset| Instruction::JmpIf { cond: matched, offset });
+        let message_id = self.intern_string("fixed array comprehension produced an incorrect number of elements");
+        self.ctx.emit(Instruction::Panic { message_id });
+        self.ctx.define_label(&checked);
+        self.ctx.free_temp(length);
+
+        let result = self.ctx.alloc_temp();
+        if element.is_generic() {
+            let format = self.ctx.alloc_temp();
+            let candidate = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::TypeLayout {
+                dst: format, type_ref: element.clone(), property: LayoutProperty::PackedArrayFormat,
+            });
+            let ready = self.ctx.new_label("fixed_comprehension_result");
+            // The integer and floating-point encodings have different stores.
+            for packed in [1u8, 2, 4, 8, 0x84, 0x88] {
+                let next = self.ctx.new_label("next_array_format");
+                self.ctx.emit(Instruction::LoadI { dst: candidate, value: i64::from(packed) });
+                self.ctx.emit(Instruction::CmpI { op: CompareOp::Eq, dst: matched, a: format, b: candidate });
+                self.ctx.emit_forward_jump(&next, |offset| Instruction::JmpNot { cond: matched, offset });
+                self.pack_comprehension_elements(list, result, count, packed)?;
+                self.ctx.emit_forward_jump(&ready, |offset| Instruction::Jmp { offset });
+                self.ctx.define_label(&next);
+            }
+            self.ctx.emit(Instruction::Mov { dst: result, src: list });
+            self.ctx.define_label(&ready);
+            self.ctx.free_temp(candidate);
+            self.ctx.free_temp(format);
+        } else if let Some(packed) = crate::array_storage::PackedElement::for_declaration(
+            element, |id| self.type_by_id(id),
+        ) {
+            self.pack_comprehension_elements(list, result, count, packed.format())?;
+        } else {
+            self.ctx.emit(Instruction::Mov { dst: result, src: list });
+        }
+        for reg in [matched, count, list] { self.ctx.free_temp(reg); }
+        Ok(result)
+    }
+
+    /// Every element in this fresh spine is a scalar of the selected format.
+    /// Moving its bits into the fixed buffer calls no user methods.
+    fn pack_comprehension_elements(
+        &mut self, list: Reg, result: Reg, count: Reg, format: u8,
+    ) -> super::CodegenResult<()> {
+        use crate::instruction::{CompareOp, UnaryIntOp};
+        let index = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::LoadI { dst: index, value: 0 });
+        self.emit_packed_allocation(result, count, index, (format != 1).then_some(format));
+        let next = self.ctx.new_label("pack_comprehension_element");
+        let done = self.ctx.new_label("packed_comprehension");
+        let more = self.ctx.alloc_temp();
+        let value = self.ctx.alloc_temp();
+        self.ctx.define_label(&next);
+        self.ctx.emit(Instruction::CmpI { op: CompareOp::Lt, dst: more, a: index, b: count });
+        self.ctx.emit_forward_jump(&done, |offset| Instruction::JmpNot { cond: more, offset });
+        self.ctx.emit(Instruction::GetE { dst: value, arr: list, idx: index });
+        self.emit_packed_store(result, index, value, (format != 1).then_some(format & 0x7f));
+        self.ctx.emit(Instruction::UnaryI { op: UnaryIntOp::Inc, dst: index, src: index });
+        self.ctx.emit_backward_jump(&next, |offset| Instruction::Jmp { offset })?;
+        self.ctx.define_label(&done);
+        self.ctx.emit(Instruction::DropRef { src: list });
+        for reg in [value, more, index] { self.ctx.free_temp(reg); }
+        Ok(())
+    }
+
     /// Only canonical signed IDs, including exact declaration-owned aliases,
     /// authorize normalization. A same-spelled record or generic parameter does
     /// not become a signed scalar merely because its storage has that width.

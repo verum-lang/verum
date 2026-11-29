@@ -1711,7 +1711,11 @@ impl VbcCodegen {
             } => self.compile_attenuate(context, capabilities),
 
             // === Comprehensions ===
-            ExprKind::Comprehension { expr, clauses } => self.compile_comprehension(expr, clauses),
+            ExprKind::Comprehension { expr: element, clauses } => {
+                let expected = self.result_declaration(expr.span, demand)
+                    .and_then(|ty| self.expand_declared_alias(ty));
+                self.compile_comprehension(element, clauses, expected.as_ref(), expr.span)
+            }
 
             ExprKind::StreamComprehension { expr, clauses } => {
                 self.compile_stream_comprehension(expr, clauses)
@@ -22934,6 +22938,29 @@ impl VbcCodegen {
         Ok(Some(result))
     }
 
+    fn push_array_element(
+        &mut self, array: Reg, element: &Expr, expected: Option<&crate::types::TypeRef>,
+    ) -> CodegenResult<()> {
+        let start = self.ctx.instructions.len();
+        let value = self.compile_call_operand(element, expected)?
+            .or_internal("array element has no value")?;
+        let actual = self.copy_source_type(element, value, start, self.ctx.instructions.len());
+        let declared = match expected {
+            Some(ty) if actual.as_ref() != Some(ty) => Some(
+                self.source_expression_declaration(element, Some(ty), 0)
+                    .filter(|actual| actual == ty)
+                    .ok_or_else(|| CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                        "array element does not establish the declared container element type".into(),
+                    ), element.span))?,
+            ),
+            _ => actual,
+        };
+        self.emit_declared_value_store(element, value, declared.as_ref(), |val|
+            Instruction::ListPush { list: array, val })?;
+        self.ctx.free_temp(value);
+        Ok(())
+    }
+
     /// Compiles an array expression.
     fn compile_array(&mut self, array: &verum_ast::ArrayExpr, span: verum_ast::Span) -> CodegenResult<Option<Reg>> {
         match array {
@@ -22955,24 +22982,7 @@ impl VbcCodegen {
                 let target = self.ctx.expected_value_type.clone().and_then(|ty| self.expand_declared_alias(ty));
                 let element = target.as_ref().and_then(|ty| self.array_literal_element(ty));
                 for elem in elements.iter() {
-                    let start = self.ctx.instructions.len();
-                    let elem_reg = self
-                        .compile_call_operand(elem, element)?
-                        .or_internal("array element has no value")?;
-                    let actual = self.copy_source_type(elem, elem_reg, start, self.ctx.instructions.len());
-                    let declared = match element {
-                        Some(expected) if actual.as_ref() == Some(expected) => Some(expected.clone()),
-                        Some(expected) => Some(self.source_expression_declaration(elem, Some(expected), 0)
-                            .filter(|ty| ty == expected)
-                            .ok_or_else(|| CodegenError::with_span(
-                                CodegenErrorKind::InvalidSourceSignature("array element does not establish the declared container element type".into()), elem.span))?),
-                        None => actual,
-                    };
-                    self.emit_declared_value_store(elem, elem_reg, declared.as_ref(), |val| Instruction::ListPush {
-                        list: result,
-                        val,
-                    })?;
-                    self.ctx.free_temp(elem_reg);
+                    self.push_array_element(result, elem, element)?;
                 }
                 if element.is_some() {
                     self.ctx.declared_result_types.insert(span, self.ctx.expected_value_type.clone());
@@ -42132,17 +42142,23 @@ impl VbcCodegen {
         &mut self,
         expr: &Expr,
         clauses: &verum_common::List<verum_ast::ComprehensionClause>,
+        expected: Option<&crate::types::TypeRef>,
+        span: verum_ast::Span,
     ) -> CodegenResult<Option<Reg>> {
-        // Create result list
         let result = self.ctx.alloc_temp();
-        self.ctx.emit(Instruction::NewList {
-            dst: result,
-            capacity_hint: 0,
-            });
-
-        // Recursively compile clauses
-        self.compile_comprehension_clauses(expr, clauses, 0, result)?;
-
+        self.ctx.emit(Instruction::NewList { dst: result, capacity_hint: 0 });
+        let fixed = expected.and_then(|array| array.fixed_array_parts());
+        self.ctx.enter_scope();
+        let compiled = self.compile_comprehension_clauses(
+            expr, clauses, 0, result, fixed.map(|(element, _)| element),
+        );
+        self.ctx.exit_scope(false);
+        compiled?;
+        if let Some((element, extent)) = fixed {
+            let fixed = self.finish_fixed_comprehension(result, element, extent, span)?;
+            self.ctx.declared_result_types.insert(span, expected.cloned());
+            return Ok(Some(fixed));
+        }
         Ok(Some(result))
     }
 
@@ -42153,10 +42169,14 @@ impl VbcCodegen {
         clauses: &verum_common::List<verum_ast::ComprehensionClause>,
         index: usize,
         result: Reg,
+        element: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<()> {
         use verum_ast::ComprehensionClauseKind;
 
         if index >= clauses.len() {
+            if element.is_some() {
+                return self.push_array_element(result, expr, element);
+            }
             // No more clauses - evaluate expr and append to result
             let value = self
                 .compile_expr(expr)?
@@ -42208,11 +42228,20 @@ impl VbcCodegen {
                 self.ctx.free_temp(has_next);
 
                 // Bind pattern - item now contains the actual value
-                self.compile_pattern_bind(pattern, item)?;
+                let index_type = match (&iter.kind, element) {
+                    (ExprKind::Range { start: Some(start), .. }, Some(_)) =>
+                        self.source_expression_declaration(start, None, 0),
+                    _ => None,
+                };
+                if let Some(ty) = index_type {
+                    self.bind_typed_pattern(pattern, item, &ty, None)?;
+                } else {
+                    self.compile_pattern_bind(pattern, item)?;
+                }
                 self.ctx.free_temp(item);
 
                 // Compile remaining clauses
-                self.compile_comprehension_clauses(expr, clauses, index + 1, result)?;
+                self.compile_comprehension_clauses(expr, clauses, index + 1, result, element)?;
 
                 // Loop back
                 self.ctx.emit(Instruction::Jmp {
@@ -42242,7 +42271,7 @@ impl VbcCodegen {
                 self.ctx.free_temp(cond_reg);
 
                 // Compile remaining clauses
-                self.compile_comprehension_clauses(expr, clauses, index + 1, result)?;
+                self.compile_comprehension_clauses(expr, clauses, index + 1, result, element)?;
 
                 self.ctx.define_label(&skip_label);
             }
@@ -42257,7 +42286,7 @@ impl VbcCodegen {
                 self.ctx.free_temp(value_reg);
 
                 // Compile remaining clauses
-                self.compile_comprehension_clauses(expr, clauses, index + 1, result)?;
+                self.compile_comprehension_clauses(expr, clauses, index + 1, result, element)?;
             }
         }
 
@@ -42408,7 +42437,7 @@ impl VbcCodegen {
         clauses: &verum_common::List<verum_ast::ComprehensionClause>,
     ) -> CodegenResult<Option<Reg>> {
         // Compile as eager list
-        let list = self.compile_comprehension(expr, clauses)?;
+        let list = self.compile_comprehension(expr, clauses, None, expr.span)?;
         let list_reg =
             list.or_internal("stream comprehension has no value")?;
 

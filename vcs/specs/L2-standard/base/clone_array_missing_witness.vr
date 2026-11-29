@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E405
+// @expected-error-count: 1
+// @tags: protocols, clone, fixed-arrays
+mount core.base.protocols.Clone;
+
+type Opaque is { value: Int };
+implement Opaque {
+    fn clone(&self) -> Self { Opaque { value: self.value } }
+}
+
+fn duplicate<T: Clone>(values: &T) -> T { values.clone() }
+fn clone_array(values: &[Opaque; 0]) -> [Opaque; 0] { duplicate(values) }

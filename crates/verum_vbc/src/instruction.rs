@@ -10706,13 +10706,15 @@ pub enum LayoutProperty {
     IsSigned = 3,
     /// Declared storage size in bits.
     Bits = 4,
+    /// Packed-array scalar format, or zero for elements held in ordinary Value slots.
+    PackedArrayFormat = 5,
 }
 
 impl LayoutProperty {
     /// Decode the canonical wire discriminant; unknown queries are rejected.
     pub fn from_byte(value: u8) -> Option<Self> {
         match value { 0 => Some(Self::Size), 1 => Some(Self::Alignment), 2 => Some(Self::Stride),
-            3 => Some(Self::IsSigned), 4 => Some(Self::Bits), _ => None }
+            3 => Some(Self::IsSigned), 4 => Some(Self::Bits), 5 => Some(Self::PackedArrayFormat), _ => None }
     }
 }
 
