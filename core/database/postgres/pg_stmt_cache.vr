@@ -201,20 +201,30 @@ implement PgStmtCache {
     /// SQLSTATE 26000 where the server has already forgotten
     /// the slot).
     public fn invalidate(&mut self, fingerprint: Int) -> Maybe<PgPreparedStatement> {
-        let mut victim: Int = -1;
-        let mut i: Int = 0;
-        while i < self.entries.len() as Int {
-            if self.entries[i].fingerprint == fingerprint {
-                victim = i;
-                break;
+        self.invalidate_matching(fingerprint, Maybe.None)
+    }
+
+    /// A delayed execution or close can still refer to an older server handle.
+    public(in core.database.postgres) fn invalidate_statement(&mut self, statement: &PgPreparedStatement) -> Maybe<PgPreparedStatement> {
+        self.invalidate_matching(fingerprint(statement.sql()), Maybe.Some(statement))
+    }
+
+    fn invalidate_matching(&mut self, fp: Int, expected: Maybe<&PgPreparedStatement>) -> Maybe<PgPreparedStatement> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].fingerprint == fp {
+                let same = match &expected {
+                    Maybe.Some(statement) => *self.entries[i].stmt.name() == *(*statement).name(),
+                    Maybe.None => true,
+                };
+                if same {
+                    self.total_invalidations = self.total_invalidations + 1;
+                    return self.remove_at(i);
+                }
             }
             i = i + 1;
         }
-        if victim < 0 {
-            return Maybe.None;
-        }
-        self.total_invalidations = self.total_invalidations + 1;
-        self.remove_at(victim)
+        Maybe.None
     }
 
     /// Drain every cached statement. Caller issues Close(S, name)

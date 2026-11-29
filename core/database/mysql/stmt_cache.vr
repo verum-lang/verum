@@ -253,20 +253,30 @@ implement MysqlStmtCache {
     /// in response to ER_UNKNOWN_STMT_HANDLER, where the server has
     /// already forgotten the slot).
     public fn invalidate(&mut self, fingerprint: Int) -> Maybe<MysqlPreparedStatement> {
-        let mut victim: Int = -1;
-        let mut i: Int = 0;
-        while i < self.entries.len() as Int {
-            if self.entries[i].fingerprint == fingerprint {
-                victim = i;
-                break;
+        self.invalidate_matching(fingerprint, Maybe.None)
+    }
+
+    /// A delayed execution or close can still refer to an older server handle.
+    public(in core.database.mysql) fn invalidate_statement(&mut self, statement: &MysqlPreparedStatement) -> Maybe<MysqlPreparedStatement> {
+        self.invalidate_matching(fingerprint(&statement.sql), Maybe.Some(statement))
+    }
+
+    fn invalidate_matching(&mut self, fp: Int, expected: Maybe<&MysqlPreparedStatement>) -> Maybe<MysqlPreparedStatement> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].fingerprint == fp {
+                let same = match &expected {
+                    Maybe.Some(statement) => self.entries[i].stmt.statement_id == statement.statement_id,
+                    Maybe.None => true,
+                };
+                if same {
+                    self.total_invalidations = self.total_invalidations + 1;
+                    return self.remove_at(i);
+                }
             }
             i = i + 1;
         }
-        if victim < 0 {
-            return Maybe.None;
-        }
-        self.total_invalidations = self.total_invalidations + 1;
-        self.remove_at(victim)
+        Maybe.None
     }
 
     /// Drain every cached statement. Returns the list so the caller
