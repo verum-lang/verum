@@ -3,7 +3,6 @@
 //! Transforms Verum AST statements into VBC instructions.
 
 use super::error::CodegenOptionExt;
-use super::context::VarTypeKind;
 use super::{CodegenError, CodegenResult, ResultDemand, VbcCodegen};
 use crate::instruction::{Instruction, Reg};
 
@@ -39,26 +38,8 @@ impl VbcCodegen {
         let branch_hint = self.extract_branch_hint_from_attrs(&stmt.attributes);
 
         match &stmt.kind {
-            StmtKind::Let { pattern, ty, value } => {
-                let result = self.compile_let(pattern, ty.as_ref(), value.as_ref(), binding_result)?;
-                // T0262: enforce the annotation's refinement predicates
-                // at runtime, the same way parameter entry, return sites
-                // and record-field writes already do. Emitted here rather
-                // than inside `compile_let` because that function binds
-                // the pattern on several different paths; by this point
-                // every bound name is a defined variable on all of them.
-                //
-                // Only when the binding has an initializer: the grammar
-                // admits `let x: T;`, and asserting a predicate against a
-                // register that has not been written yet would test
-                // whatever happened to be in it. The obligation for a
-                // deferred-initialization binding belongs at its
-                // assignment, not here.
-                if let (Some(annotation), Some(_)) = (ty.as_ref(), value.as_ref()) {
-                    self.emit_let_refinement_asserts(pattern, annotation)?;
-                }
-                Ok(result)
-            }
+            StmtKind::Let { pattern, ty, value } =>
+                self.compile_let(pattern, ty.as_ref(), value.as_ref(), binding_result),
 
             StmtKind::LetElse {
                 pattern,
@@ -519,7 +500,23 @@ impl VbcCodegen {
         }
     }
 
-    fn compile_let(
+    pub(super) fn compile_let(
+        &mut self,
+        pattern: &verum_ast::Pattern,
+        ty: Option<&verum_ast::Type>,
+        value: Option<&verum_ast::Expr>,
+        binding_result: Option<&crate::types::TypeRef>,
+    ) -> CodegenResult<Option<Reg>> {
+        let result = self.compile_let_value(pattern, ty, value, binding_result)?;
+        // Check a refinement once the initialized pattern has bound its names.
+        // Deferred initialization checks the predicate at the assignment.
+        if let (Some(annotation), Some(_)) = (ty, value) {
+            self.emit_let_refinement_asserts(pattern, annotation)?;
+        }
+        Ok(result)
+    }
+
+    fn compile_let_value(
         &mut self,
         pattern: &verum_ast::Pattern,
         ty: Option<&verum_ast::Type>,

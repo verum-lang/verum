@@ -59,6 +59,19 @@ mod or_patterns;
 pub(super) mod index_projection;
 #[path = "integer_cast.rs"]
 mod integer_cast;
+#[path = "eager_comprehensions.rs"]
+mod eager_comprehensions;
+
+struct ActiveIteration {
+    control: super::context::LoopContext,
+    element: Reg,
+    cursor: IterationCursor,
+}
+
+enum IterationCursor {
+    Native { iterable: Reg, cursor: Reg, limit: Option<Reg> },
+    Protocol { cursor: Reg, step: Reg, owned: Option<crate::types::TypeRef> },
+}
 
 type FieldWriteback = (Reg, u32, bool, verum_common::Text);
 
@@ -1727,10 +1740,10 @@ impl VbcCodegen {
                 key_expr,
                 value_expr,
                 clauses,
-            } => self.compile_map_comprehension(key_expr, value_expr, clauses),
+            } => self.compile_map_comprehension(key_expr, value_expr, clauses, expr.span),
 
-            ExprKind::SetComprehension { expr, clauses } => {
-                self.compile_set_comprehension(expr, clauses)
+            ExprKind::SetComprehension { expr: value, clauses } => {
+                self.compile_set_comprehension(value, clauses, expr.span)
             }
 
             ExprKind::GeneratorComprehension { expr, clauses } => {
@@ -18802,7 +18815,7 @@ impl VbcCodegen {
         // `ITER_TYPE_LIST` and then reads the adapter record's fields as a
         // `List` `[count, cap, entries_ptr]` header → SIGSEGV.
         //
-        // Route these adapters to `compile_for_custom_iterator` (the
+        // Route these adapters to `begin_protocol_iteration` (the
         // `loop { match it.next() { Some(x)=>…, None=>break } }` form), which
         // calls the record's own `.next()` — now correct after the
         // ADAPTER-TRY-NEXT-1 `?` fix. The intercepted adapters
@@ -18843,7 +18856,7 @@ impl VbcCodegen {
         // compile_call emits GenCreate which marks the result as a gen_register.
         // IterNew detects gen_register and passes the handle through.
         // IterNext detects gen_register and calls verum_gen_next_maybe.
-        // Using compile_for_custom_iterator would emit CallM{has_next}/CallM{next}
+        // Using begin_protocol_iteration would emit CallM{has_next}/CallM{next}
         // which dispatches to Generator.has_next from generator.vr with wrong ABI.
         if let ExprKind::Call { func, .. } = &iter.kind
             && let ExprKind::Path(path) = &func.kind
@@ -18877,7 +18890,7 @@ impl VbcCodegen {
         // resolve method-chain return types (`xs.iter().enumerate()` →
         // `EnumerateIter<…>`), so fall back to it; an adapter type isn't
         // in the builtin set below, so it correctly routes to the custom
-        // `.next()` loop (`compile_for_custom_iterator`), which yields via
+        // `.next()` loop (`begin_protocol_iteration`), which yields via
         // the now-correct `self.iter.next()?` (ADAPTER-TRY-NEXT-1).
         let classified = self
             .infer_expr_type_name(iter)
@@ -18995,14 +19008,13 @@ impl VbcCodegen {
     /// `MAYBE_VARIANT_LAYOUT`), exit the loop on match, and otherwise
     /// project the `Some` payload via `GetVariantData` field 0.
     /// Works in both interpreter and AOT without special iterator dispatch.
-    fn compile_for_custom_iterator(
+    fn begin_protocol_iteration(
         &mut self,
         label: Option<&str>,
         pattern: &verum_ast::Pattern,
         iter: &Expr,
-        body: &Block,
         converted: Option<crate::types::TypeRef>,
-    ) -> CodegenResult<Option<Reg>> {
+    ) -> CodegenResult<ActiveIteration> {
         // Compile the iterator expression and store in a proper mutable variable.
         // This is critical: temp registers in alloca mode use stack slots, and
         // RefMut on a stack slot creates a pointer to the alloca (not the heap
@@ -19121,34 +19133,13 @@ impl VbcCodegen {
             self.compile_pattern_bind(pattern, elem_reg)?;
         }
 
-        // Compile body
-        self.compile_block_with_demand(body, ResultDemand::Discarded)?;
-
-        let (_, defers) = self.ctx.exit_scope(false);
-        for defer_instrs in defers {
-            for instr in defer_instrs {
-                self.ctx.emit(instr);
-            }
-        }
-
-        // Jump back to start
-        self.ctx
-            .emit_backward_jump(&loop_ctx.continue_label, |offset| Instruction::Jmp {
-                offset,
-            })?;
-
-        // Loop end
-        self.ctx.define_label(&loop_ctx.break_label);
-        self.ctx.exit_loop();
-
-        if owns_cursor { self.emit_local_drop(iter_reg, iterator.as_ref()); }
-        self.ctx.exit_scope(false);
-        self.ctx.free_temp(opt_reg);
-        self.ctx.free_temp(elem_reg);
-
-        let result = self.ctx.alloc_temp();
-        self.ctx.emit(Instruction::LoadUnit { dst: result });
-        Ok(Some(result))
+        Ok(ActiveIteration {
+            control: loop_ctx,
+            element: elem_reg,
+            cursor: IterationCursor::Protocol {
+                cursor: iter_reg, step: opt_reg, owned: iterator.filter(|_| owns_cursor),
+            },
+        })
     }
 
     /// Destructuring a reference projects its fields without taking ownership.
@@ -19178,6 +19169,17 @@ impl VbcCodegen {
         iter: &Expr,
         body: &Block,
     ) -> CodegenResult<Option<Reg>> {
+        let iteration = self.begin_iteration(label, pattern, iter)?;
+        self.compile_block_with_demand(body, ResultDemand::Discarded)?;
+        self.finish_iteration(iteration)?;
+        let result = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::LoadUnit { dst: result });
+        Ok(Some(result))
+    }
+
+    fn begin_iteration(
+        &mut self, label: Option<&str>, pattern: &verum_ast::Pattern, iter: &Expr,
+    ) -> CodegenResult<ActiveIteration> {
         use crate::types::{Mutability, TypeRef};
 
         // An owned iterable controls the transfer of each element through its
@@ -19197,7 +19199,7 @@ impl VbcCodegen {
             })
         });
         if converted.is_some() || (borrowed_list_item.is_none() && self.is_custom_iterator_type(iter)) {
-            return self.compile_for_custom_iterator(label, pattern, iter, body, converted);
+            return self.begin_protocol_iteration(label, pattern, iter, converted);
         }
 
         // Compile iterator (built-in collections: List, Map, Set, Deque, Range)
@@ -19262,7 +19264,10 @@ impl VbcCodegen {
                     && (*base == TypeId::ARRAY || matches!(self.declared_runtime_carrier(*base),
                         Some(WKT::List | WKT::Set | WKT::Deque))) => args.first().cloned(),
                 Some(TypeRef::Array { element, .. } | TypeRef::Slice(element)) => Some(element.as_ref().clone()),
-                _ => None,
+                _ => match &iter.kind {
+                    ExprKind::Range { start: Some(start), .. } => self.source_expression_declaration(start, None, 0),
+                    _ => None,
+                },
             }
         } else {
             None
@@ -19387,35 +19392,33 @@ impl VbcCodegen {
             }
         }
 
-        // Compile body
-        self.compile_block_with_demand(body, ResultDemand::Discarded)?;
+        Ok(ActiveIteration {
+            control: loop_ctx,
+            element: elem_reg,
+            cursor: IterationCursor::Native { iterable: iter_reg, cursor, limit },
+        })
+    }
 
+    fn finish_iteration(&mut self, iteration: ActiveIteration) -> CodegenResult<()> {
         let (_, defers) = self.ctx.exit_scope(false);
-        for defer_instrs in defers {
-            for instr in defer_instrs {
-                self.ctx.emit(instr);
+        for instruction in defers.into_iter().flatten() { self.ctx.emit(instruction); }
+        self.ctx.emit_backward_jump(&iteration.control.continue_label, |offset| Instruction::Jmp { offset })?;
+        self.ctx.define_label(&iteration.control.break_label);
+        self.ctx.exit_loop();
+        match iteration.cursor {
+            IterationCursor::Native { iterable, cursor, limit } => {
+                self.ctx.free_temp(iterable);
+                self.ctx.free_temp(cursor);
+                if let Some(limit) = limit { self.ctx.free_temp(limit); }
+            }
+            IterationCursor::Protocol { cursor, step, owned } => {
+                if let Some(ty) = &owned { self.emit_local_drop(cursor, Some(ty)); }
+                self.ctx.exit_scope(false);
+                self.ctx.free_temp(step);
             }
         }
-
-        // Jump back to start
-        self.ctx
-            .emit_backward_jump(&loop_ctx.continue_label, |offset| Instruction::Jmp {
-                offset,
-            })?;
-
-        // Loop end
-        self.ctx.define_label(&loop_ctx.break_label);
-        self.ctx.exit_loop();
-
-        self.ctx.free_temp(iter_reg);
-        self.ctx.free_temp(cursor);
-        self.ctx.free_temp(elem_reg);
-        if let Some(limit) = limit { self.ctx.free_temp(limit); }
-
-        // For always returns unit
-        let result = self.ctx.alloc_temp();
-        self.ctx.emit(Instruction::LoadUnit { dst: result });
-        Ok(Some(result))
+        self.ctx.free_temp(iteration.element);
+        Ok(())
     }
 
     // ==================== Pattern Matching ====================
@@ -22953,7 +22956,7 @@ impl VbcCodegen {
 
     fn push_array_element(
         &mut self, array: Reg, element: &Expr, expected: Option<&crate::types::TypeRef>,
-    ) -> CodegenResult<()> {
+    ) -> CodegenResult<Option<crate::types::TypeRef>> {
         let start = self.ctx.instructions.len();
         let value = self.compile_call_operand(element, expected)?
             .or_internal("array element has no value")?;
@@ -22971,7 +22974,7 @@ impl VbcCodegen {
         self.emit_declared_value_store(element, value, declared.as_ref(), |val|
             Instruction::ListPush { list: array, val })?;
         self.ctx.free_temp(value);
-        Ok(())
+        Ok(declared)
     }
 
     /// Compiles an array expression.
@@ -42217,162 +42220,6 @@ impl VbcCodegen {
 
     // ==================== Comprehensions ====================
 
-    /// Compiles list comprehension: [x * 2 for x in list if x > 0]
-    fn compile_comprehension(
-        &mut self,
-        expr: &Expr,
-        clauses: &verum_common::List<verum_ast::ComprehensionClause>,
-        expected: Option<&crate::types::TypeRef>,
-        span: verum_ast::Span,
-    ) -> CodegenResult<Option<Reg>> {
-        let result = self.ctx.alloc_temp();
-        self.ctx.emit(Instruction::NewList { dst: result, capacity_hint: 0 });
-        let fixed = expected.and_then(|array| array.fixed_array_parts());
-        self.ctx.enter_scope();
-        let compiled = self.compile_comprehension_clauses(
-            expr, clauses, 0, result, fixed.map(|(element, _)| element),
-        );
-        self.ctx.exit_scope(false);
-        compiled?;
-        if let Some((element, extent)) = fixed {
-            let fixed = self.finish_fixed_comprehension(result, element, extent, span)?;
-            self.ctx.declared_result_types.insert(span, expected.cloned());
-            return Ok(Some(fixed));
-        }
-        Ok(Some(result))
-    }
-
-    /// Helper to compile comprehension clauses recursively
-    fn compile_comprehension_clauses(
-        &mut self,
-        expr: &Expr,
-        clauses: &verum_common::List<verum_ast::ComprehensionClause>,
-        index: usize,
-        result: Reg,
-        element: Option<&crate::types::TypeRef>,
-    ) -> CodegenResult<()> {
-        use verum_ast::ComprehensionClauseKind;
-
-        if index >= clauses.len() {
-            if element.is_some() {
-                return self.push_array_element(result, expr, element);
-            }
-            // No more clauses - evaluate expr and append to result
-            let value = self
-                .compile_expr(expr)?
-                .or_internal("comprehension expr has no value")?;
-            self.ctx.emit(Instruction::ListPush {
-                list: result,
-                val: value,
-            });
-            self.ctx.free_temp(value);
-            return Ok(());
-        }
-
-        let clause = &clauses[index];
-        match &clause.kind {
-            ComprehensionClauseKind::For { pattern, iter } => {
-                // Compile iterator
-                let iter_reg = self
-                    .compile_expr(iter)?
-                    .or_internal("comprehension iter has no value")?;
-
-                // Get iterator
-                let iterator = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::Iter {
-                    dst: iterator,
-                    iterable: iter_reg,
-                });
-                self.ctx.free_temp(iter_reg);
-
-                let loop_label = self.ctx.new_label("comp_loop");
-                let end_label = self.ctx.new_label("comp_end");
-
-                self.ctx.define_label(&loop_label);
-
-                // Get next item
-                let item = self.ctx.alloc_temp();
-                let has_next = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::IterNext {
-                    dst: item,
-                    has_next,
-                    iter: iterator,
-                });
-
-                // Check if done - jump to end if has_next is false
-                self.ctx
-                    .emit_forward_jump(&end_label, |offset| Instruction::JmpNot {
-                        cond: has_next,
-                        offset,
-                    });
-                self.ctx.free_temp(has_next);
-
-                // Bind pattern - item now contains the actual value
-                let index_type = match (&iter.kind, element) {
-                    (ExprKind::Range { start: Some(start), .. }, Some(_)) =>
-                        self.source_expression_declaration(start, None, 0),
-                    _ => None,
-                };
-                if let Some(ty) = index_type {
-                    self.bind_typed_pattern(pattern, item, &ty, None)?;
-                } else {
-                    self.compile_pattern_bind(pattern, item)?;
-                }
-                self.ctx.free_temp(item);
-
-                // Compile remaining clauses
-                self.compile_comprehension_clauses(expr, clauses, index + 1, result, element)?;
-
-                // Loop back
-                self.ctx.emit(Instruction::Jmp {
-                    offset: self
-                .ctx
-                .calculate_backward_offset(&loop_label)
-                .or_internal_else(|| format!("backward jump to undefined label {}", &loop_label))?,
-                });
-
-                self.ctx.define_label(&end_label);
-                self.ctx.free_temp(iterator);
-            }
-            ComprehensionClauseKind::If(condition) => {
-                // Compile condition
-                let cond_reg = self
-                    .compile_expr(condition)?
-                    .or_internal("comprehension if has no value")?;
-
-                let skip_label = self.ctx.new_label("comp_skip");
-
-                // Skip if condition is false
-                self.ctx
-                    .emit_forward_jump(&skip_label, |offset| Instruction::JmpNot {
-                        cond: cond_reg,
-                        offset,
-                    });
-                self.ctx.free_temp(cond_reg);
-
-                // Compile remaining clauses
-                self.compile_comprehension_clauses(expr, clauses, index + 1, result, element)?;
-
-                self.ctx.define_label(&skip_label);
-            }
-            ComprehensionClauseKind::Let { pattern, value, .. } => {
-                // Compile value
-                let value_reg = self
-                    .compile_expr(value)?
-                    .or_internal("comprehension let has no value")?;
-
-                // Bind pattern
-                self.compile_pattern_bind(pattern, value_reg)?;
-                self.ctx.free_temp(value_reg);
-
-                // Compile remaining clauses
-                self.compile_comprehension_clauses(expr, clauses, index + 1, result, element)?;
-            }
-        }
-
-        Ok(())
-    }
-
     /// Compiles stream comprehension to a lazy Stream/Iterator.
     ///
     /// `stream[expr for x in source if pred]` creates a lazy iterator that:
@@ -42984,297 +42831,6 @@ impl VbcCodegen {
 
                 // Recursively process remaining clauses
                 self.compile_stream_clauses_recursive(output_expr, clauses, clause_idx + 1)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Compiles map comprehension: {k: v for (k, v) in pairs if condition}
-    ///
-    /// Returns a Map<K, V> containing all key-value pairs generated.
-    fn compile_map_comprehension(
-        &mut self,
-        key_expr: &Expr,
-        value_expr: &Expr,
-        clauses: &verum_common::List<verum_ast::ComprehensionClause>,
-    ) -> CodegenResult<Option<Reg>> {
-        // Create result map
-        let result = self.ctx.alloc_temp();
-        self.ctx.emit(Instruction::NewMap {
-            dst: result,
-            capacity_hint: 0,
-            });
-
-        // Recursively compile clauses
-        self.compile_map_comprehension_clauses(key_expr, value_expr, clauses, 0, result)?;
-
-        Ok(Some(result))
-    }
-
-    /// Helper to compile map comprehension clauses recursively
-    fn compile_map_comprehension_clauses(
-        &mut self,
-        key_expr: &Expr,
-        value_expr: &Expr,
-        clauses: &verum_common::List<verum_ast::ComprehensionClause>,
-        index: usize,
-        result: Reg,
-    ) -> CodegenResult<()> {
-        use verum_ast::ComprehensionClauseKind;
-
-        if index >= clauses.len() {
-            // No more clauses - evaluate key and value, insert into map
-            let key = self
-                .compile_expr(key_expr)?
-                .or_internal("map comprehension key has no value")?;
-            let val = self
-                .compile_expr(value_expr)?
-                .or_internal("map comprehension value has no value")?;
-            self.ctx.emit(Instruction::MapSet {
-                map: result,
-                key,
-                val,
-            });
-            self.ctx.free_temp(key);
-            self.ctx.free_temp(val);
-            return Ok(());
-        }
-
-        let clause = &clauses[index];
-        match &clause.kind {
-            ComprehensionClauseKind::For { pattern, iter } => {
-                // Compile iterator
-                let iter_reg = self
-                    .compile_expr(iter)?
-                    .or_internal("map comprehension iter has no value")?;
-
-                // Get iterator
-                let iterator = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::Iter {
-                    dst: iterator,
-                    iterable: iter_reg,
-                });
-                self.ctx.free_temp(iter_reg);
-
-                let loop_label = self.ctx.new_label("map_comp_loop");
-                let end_label = self.ctx.new_label("map_comp_end");
-
-                self.ctx.define_label(&loop_label);
-
-                // Get next item
-                let item = self.ctx.alloc_temp();
-                let has_next = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::IterNext {
-                    dst: item,
-                    has_next,
-                    iter: iterator,
-                });
-
-                // Check if done - jump to end if has_next is false
-                self.ctx
-                    .emit_forward_jump(&end_label, |offset| Instruction::JmpNot {
-                        cond: has_next,
-                        offset,
-                    });
-                self.ctx.free_temp(has_next);
-
-                // Bind pattern
-                self.compile_pattern_bind(pattern, item)?;
-                self.ctx.free_temp(item);
-
-                // Compile remaining clauses
-                self.compile_map_comprehension_clauses(
-                    key_expr,
-                    value_expr,
-                    clauses,
-                    index + 1,
-                    result,
-                )?;
-
-                // Loop back
-                self.ctx.emit(Instruction::Jmp {
-                    offset: self
-                .ctx
-                .calculate_backward_offset(&loop_label)
-                .or_internal_else(|| format!("backward jump to undefined label {}", &loop_label))?,
-                });
-
-                self.ctx.define_label(&end_label);
-                self.ctx.free_temp(iterator);
-            }
-            ComprehensionClauseKind::If(condition) => {
-                // Compile condition
-                let cond_reg = self
-                    .compile_expr(condition)?
-                    .or_internal("map comprehension if has no value")?;
-
-                let skip_label = self.ctx.new_label("map_comp_skip");
-
-                // Skip if condition is false
-                self.ctx
-                    .emit_forward_jump(&skip_label, |offset| Instruction::JmpNot {
-                        cond: cond_reg,
-                        offset,
-                    });
-                self.ctx.free_temp(cond_reg);
-
-                // Condition true - process remaining clauses
-                self.compile_map_comprehension_clauses(
-                    key_expr,
-                    value_expr,
-                    clauses,
-                    index + 1,
-                    result,
-                )?;
-
-                self.ctx.define_label(&skip_label);
-            }
-            ComprehensionClauseKind::Let { pattern, value, .. } => {
-                let value_reg = self
-                    .compile_expr(value)?
-                    .or_internal("map comprehension let has no value")?;
-
-                self.compile_pattern_bind(pattern, value_reg)?;
-                self.ctx.free_temp(value_reg);
-
-                self.compile_map_comprehension_clauses(
-                    key_expr,
-                    value_expr,
-                    clauses,
-                    index + 1,
-                    result,
-                )?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Compiles set comprehension: set{x for x in items if condition}
-    ///
-    /// Returns a Set<T> containing all unique elements generated.
-    fn compile_set_comprehension(
-        &mut self,
-        expr: &Expr,
-        clauses: &verum_common::List<verum_ast::ComprehensionClause>,
-    ) -> CodegenResult<Option<Reg>> {
-        // Create result set
-        let result = self.ctx.alloc_temp();
-        self.ctx.emit(Instruction::NewSet {
-            dst: result,
-            capacity_hint: 0,
-            });
-
-        // Recursively compile clauses
-        self.compile_set_comprehension_clauses(expr, clauses, 0, result)?;
-
-        Ok(Some(result))
-    }
-
-    /// Helper to compile set comprehension clauses recursively
-    fn compile_set_comprehension_clauses(
-        &mut self,
-        expr: &Expr,
-        clauses: &verum_common::List<verum_ast::ComprehensionClause>,
-        index: usize,
-        result: Reg,
-    ) -> CodegenResult<()> {
-        use verum_ast::ComprehensionClauseKind;
-
-        if index >= clauses.len() {
-            // No more clauses - evaluate expr and insert into set
-            let elem = self
-                .compile_expr(expr)?
-                .or_internal("set comprehension expr has no value")?;
-            self.ctx.emit(Instruction::SetInsert { set: result, elem });
-            self.ctx.free_temp(elem);
-            return Ok(());
-        }
-
-        let clause = &clauses[index];
-        match &clause.kind {
-            ComprehensionClauseKind::For { pattern, iter } => {
-                // Compile iterator
-                let iter_reg = self
-                    .compile_expr(iter)?
-                    .or_internal("set comprehension iter has no value")?;
-
-                // Get iterator
-                let iterator = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::Iter {
-                    dst: iterator,
-                    iterable: iter_reg,
-                });
-                self.ctx.free_temp(iter_reg);
-
-                let loop_label = self.ctx.new_label("set_comp_loop");
-                let end_label = self.ctx.new_label("set_comp_end");
-
-                self.ctx.define_label(&loop_label);
-
-                // Get next item
-                let item = self.ctx.alloc_temp();
-                let has_next = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::IterNext {
-                    dst: item,
-                    has_next,
-                    iter: iterator,
-                });
-
-                // Check if done
-                self.ctx
-                    .emit_forward_jump(&end_label, |offset| Instruction::JmpNot {
-                        cond: has_next,
-                        offset,
-                    });
-                self.ctx.free_temp(has_next);
-
-                // Bind pattern
-                self.compile_pattern_bind(pattern, item)?;
-                self.ctx.free_temp(item);
-
-                // Compile remaining clauses
-                self.compile_set_comprehension_clauses(expr, clauses, index + 1, result)?;
-
-                // Loop back
-                self.ctx.emit(Instruction::Jmp {
-                    offset: self
-                .ctx
-                .calculate_backward_offset(&loop_label)
-                .or_internal_else(|| format!("backward jump to undefined label {}", &loop_label))?,
-                });
-
-                self.ctx.define_label(&end_label);
-                self.ctx.free_temp(iterator);
-            }
-            ComprehensionClauseKind::If(condition) => {
-                let cond_reg = self
-                    .compile_expr(condition)?
-                    .or_internal("set comprehension if has no value")?;
-
-                let skip_label = self.ctx.new_label("set_comp_skip");
-
-                self.ctx
-                    .emit_forward_jump(&skip_label, |offset| Instruction::JmpNot {
-                        cond: cond_reg,
-                        offset,
-                    });
-                self.ctx.free_temp(cond_reg);
-
-                self.compile_set_comprehension_clauses(expr, clauses, index + 1, result)?;
-
-                self.ctx.define_label(&skip_label);
-            }
-            ComprehensionClauseKind::Let { pattern, value, .. } => {
-                let value_reg = self
-                    .compile_expr(value)?
-                    .or_internal("set comprehension let has no value")?;
-
-                self.compile_pattern_bind(pattern, value_reg)?;
-                self.ctx.free_temp(value_reg);
-
-                self.compile_set_comprehension_clauses(expr, clauses, index + 1, result)?;
             }
         }
 

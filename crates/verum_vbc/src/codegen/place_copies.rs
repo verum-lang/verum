@@ -111,7 +111,8 @@ impl VbcCodegen {
         let expr = Self::normalized_place(expr);
         // These leaves can deliver an owned pointee at a callable return. The
         // branch joins that result even though its source binding is still a borrow.
-        if matches!(expr.kind, ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::TupleIndex { .. }
+        if matches!(expr.kind, ExprKind::Comprehension { .. } | ExprKind::MapComprehension { .. }
+            | ExprKind::SetComprehension { .. } | ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::TupleIndex { .. }
             | ExprKind::Index { .. } | ExprKind::Unary { .. })
             && let Some(Some(declared)) = self.ctx.declared_result_types.get(&expr.span)
         {

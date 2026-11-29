@@ -730,11 +730,15 @@ impl super::VbcCodegen {
             .filter(|(_, binding)| binding.is_initialized)
             .filter_map(|(name, binding)| self.unwind_local(name, binding).map(|(reg, _)| reg))
             .collect();
+        Some(self.begin_initialized_unwind(initialized))
+    }
+
+    pub(super) fn begin_initialized_unwind(&mut self, initialized: verum_common::Set<Reg>) -> LocalUnwind {
         let entry = self.ctx.current_pc();
         // The set of later lexical declarations becomes known at scope exit.
         self.ctx.emit(Instruction::Nop);
         self.ctx.unwind_cleanup_depth += 1;
-        Some(LocalUnwind { entry, initialized })
+        LocalUnwind { entry, initialized }
     }
 
     fn ordered_unwind_locals<'a>(

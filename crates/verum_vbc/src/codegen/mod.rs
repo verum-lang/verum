@@ -20647,6 +20647,27 @@ impl VbcCodegen {
             None
         };
 
+        let transferred = result.filter(|_| demand.is_used() && block.expr.is_some());
+        self.finish_value_scope(transferred, local_unwind, |cg, name| {
+            if let Some(outer) = &outer_type_names {
+                if let Some(ty) = outer.get(name) {
+                    cg.ctx.variable_type_names.insert(name.to_owned(), ty.clone());
+                } else {
+                    cg.ctx.variable_type_names.remove(name);
+                }
+            }
+        });
+
+        if let (Some(reg), Some(fact)) = (final_result, result_fact) {
+            self.ctx.registers.value_uses.forward_result(reg, fact);
+        }
+        Ok(final_result)
+    }
+
+    fn finish_value_scope(
+        &mut self, transferred: Option<Reg>, local_unwind: Option<value_uses::LocalUnwind>,
+        mut on_exit: impl FnMut(&mut Self, &str),
+    ) {
         // Exit scope (handles defers and drops)
         let unwind = local_unwind.map(|region| (region, self.scope_unwind_owners()));
         let (vars, defers) = self.ctx.exit_scope_with_locals(false, |name, reg, ty| (name, reg, ty));
@@ -20680,7 +20701,7 @@ impl VbcCodegen {
             // Dropping its local slot here would destroy that same object
             // before the enclosing expression/caller can use it. Other
             // locals retain their ordinary reverse declaration cleanup.
-            if demand.is_used() && block.expr.is_some() && result == Some(*var_reg) {
+            if transferred == Some(*var_reg) {
                 continue;
             }
             if self.ctx.current_fn_escaping_vars.contains(name) {
@@ -20729,23 +20750,7 @@ impl VbcCodegen {
             self.end_local_unwind(region, owners);
         }
 
-        if let Some(outer_type_names) = outer_type_names {
-            // Restore only bindings declared in the scope being left.
-            // Refinements of an outer binding (e.g. List -> List<Record>
-            // after push) remain valid when no local shadows that binding.
-            for (name, _, _) in &vars {
-                if let Some(outer_type) = outer_type_names.get(name) {
-                    self.ctx.variable_type_names.insert(name.clone(), outer_type.clone());
-                } else {
-                    self.ctx.variable_type_names.remove(name);
-                }
-            }
-        }
-
-        if let (Some(reg), Some(fact)) = (final_result, result_fact) {
-            self.ctx.registers.value_uses.forward_result(reg, fact);
-        }
-        Ok(final_result)
+        for (name, _, _) in vars { on_exit(self, &name); }
     }
 
     pub(super) fn emit_return_refinement_assert(

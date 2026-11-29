@@ -181,6 +181,12 @@ impl VbcCodegen {
         })
     }
 
+    pub(super) fn source_collection_id(&self, collection: WellKnownType) -> Option<crate::types::TypeId> {
+        collection.canonical_archive_modules().iter().find_map(|module| {
+            self.nominal_type_id(&format!("{module}.{}", collection.as_str()))
+        })
+    }
+
     /// Only an open nominal receiver and its actual empty allocation introduce
     /// a fresh element variable. An explicit type argument remains rigid.
     pub(super) fn unbound_list_allocation(
@@ -195,10 +201,7 @@ impl VbcCodegen {
         if *dst != output { return None; }
         let owner = match &Self::normalized_place(initializer).kind {
             ExprKind::Array(verum_ast::ArrayExpr::List(items)) if items.is_empty() => {
-                let list = WellKnownType::List;
-                list.canonical_archive_modules().iter().find_map(|module| {
-                    self.nominal_type_id(&format!("{module}.{}", list.as_str()))
-                })?
+                self.source_collection_id(WellKnownType::List)?
             }
             ExprKind::MethodCall { receiver, type_args, .. } if type_args.is_empty() => {
                 let ExprKind::Path(path) = &receiver.kind else { return None; };
