@@ -78,16 +78,16 @@ implement MysqlTlsMode {
 }
 
 public type MysqlConfig is {
-    host: Text,
-    port: Int,
-    user: Text,
-    password: Text,
-    database: Text,
+    public(in core.database.mysql) host: Text,
+    public(in core.database.mysql) port: Int,
+    public(in core.database.mysql) user: Text,
+    public(in core.database.mysql) password: Text,
+    public(in core.database.mysql) database: Text,
     /// MySQL character-set ID — 255 = utf8mb4_0900_ai_ci (the 8.0
     /// default), 33 = utf8_general_ci (legacy 5.x default).
-    character_set: Int,
-    tls_mode: MysqlTlsMode,
-    connect_timeout_ms: Int,
+    public(in core.database.mysql) character_set: Int,
+    public(in core.database.mysql) tls_mode: MysqlTlsMode,
+    public(in core.database.mysql) connect_timeout_ms: Int,
 };
 
 implement MysqlConfig {

@@ -1,0 +1,29 @@
+module core.database.mysql.connection;
+
+fn probe_connect_errors() -> Int {
+    let host = "mysql.test";
+    match connect_error(IoError.new(IoErrorKind.TimedOut), &host) {
+        DbError.TimedOut { phase: TimeoutPhase.TpConnect } => {},
+        _ => return 1,
+    }
+    match connect_error(IoError.new(IoErrorKind.ConnectionRefused), &host) {
+        DbError.ConnectionFailed { source: ConnectionErrorKind.CekConnectRefused, adapter: AdMysql } => {},
+        _ => return 2,
+    }
+    match connect_error(IoError.new(IoErrorKind.NotFound), &host) {
+        DbError.ConnectionFailed { source: ConnectionErrorKind.CekDnsFailure(endpoint), adapter: AdMysql }
+            if endpoint == host => {},
+        _ => return 3,
+    }
+    let err = IoError.with_message(IoErrorKind.InvalidInput, "port outside supported range");
+    match connect_error(err, &host) {
+        DbError.Adapter(detail) if *detail.code() == "CONNECT_FAILED"
+            && *detail.message() == "port outside supported range" => {},
+        _ => return 4,
+    }
+    match connect_error(IoError.new(IoErrorKind.PermissionDenied), &host) {
+        DbError.Adapter(detail) if *detail.code() == "CONNECT_FAILED"
+            && *detail.message() == "permission denied" => 73,
+        _ => 5,
+    }
+}

@@ -45,7 +45,8 @@ mount core.base.maybe.{Maybe, None, Some};
 mount core.text.text.Text;
 mount core.collections.list.List;
 mount core.net.tcp.TcpStream;
-mount core.database.common.error.{DbError, AdapterId, AdapterSpecific};
+mount core.io.{IoError, IoErrorKind};
+mount core.database.common.error.{DbError, AdapterId, AdapterSpecific, ConnectionErrorKind, TimeoutPhase};
 mount core.database.mysql.config.{
     MysqlConfig, MysqlTlsMode,
     MtmDisable, MtmPreferred, MtmRequired, MtmVerifyCa, MtmVerifyIdentity,
@@ -192,16 +193,7 @@ public type MysqlConnection is {
 // -----------------------------------------------------------------------------
 
 public fn connect(config: &MysqlConfig) -> Result<MysqlConnection, DbError> {
-    let target = format_host_port(&config.host, config.port);
-    let tcp = match TcpStream.connect(target.as_str()) {
-        Result.Ok(s)  => s,
-        Result.Err(_) => {
-            return Result.Err(DbError.ConnectionFailed {
-                source: core.database.common.error.ConnectionErrorKind.CekConnectRefused,
-                adapter: AdMysql,
-            });
-        }
-    };
+    let tcp = connect_transport(config)?;
 
     // MySQL TLS upgrade is mid-handshake (after Initial Handshake,
     // before HandshakeResponse41), unlike PG's pre-startup
@@ -220,6 +212,32 @@ public fn connect(config: &MysqlConfig) -> Result<MysqlConnection, DbError> {
 
     drive_handshake(&mut conn, config)?;
     Result.Ok(conn)
+}
+
+fn connect_transport(config: &MysqlConfig) -> Result<TcpStream, DbError> {
+    match TcpStream.connect_timeout((&config.host, config.port), config.connect_timeout_ms) {
+        Result.Ok(stream) => Result.Ok(stream),
+        Result.Err(error) => Result.Err(connect_error(error, &config.host)),
+    }
+}
+
+fn connect_error(error: IoError, host: &Text) -> DbError {
+    match error.kind() {
+        IoErrorKind.TimedOut => DbError.TimedOut { phase: TimeoutPhase.TpConnect },
+        IoErrorKind.NotFound => DbError.ConnectionFailed {
+            source: ConnectionErrorKind.CekDnsFailure(*host), adapter: AdMysql,
+        },
+        IoErrorKind.ConnectionRefused => DbError.ConnectionFailed {
+            source: ConnectionErrorKind.CekConnectRefused, adapter: AdMysql,
+        },
+        kind => {
+            let detail: Text = match error.message() {
+                Maybe.Some(message) => *message,
+                Maybe.None => f"{kind}",
+            };
+            DbError.Adapter(AdapterSpecific.new(AdMysql, "CONNECT_FAILED", detail, false))
+        }
+    }
 }
 
 implement MysqlConnection {
@@ -1505,9 +1523,10 @@ fn recv_packet(conn: &mut MysqlConnection) -> Result<MysqlPacket, DbError> {
     loop {
         match try_parse_packet(conn.recv.as_slice()) {
             Result.Ok(Maybe.Some(out)) => {
-                conn.sequence = (out.packet.sequence() + 1) & 0xFF;
-                drop_front(&mut conn.recv, out.bytes_consumed);
-                return Result.Ok(out.packet);
+                let (packet, consumed) = out.into_parts();
+                conn.sequence = (packet.sequence() + 1) & 0xFF;
+                drop_front(&mut conn.recv, consumed);
+                return Result.Ok(packet);
             }
             Result.Ok(Maybe.None) => {
                 let mut tmp: List<Byte> = List.new();
@@ -1590,29 +1609,6 @@ fn drop_front(buf: &mut List<Byte>, n: Int) {
         buf.push(tmp[k]);
         k = k + 1;
     }
-}
-
-fn format_host_port(host: &Text, port: Int) -> Text {
-    let mut out = host.clone();
-    out.push_str(&":".clone());
-    out.push_str(&itoa(port));
-    out
-}
-
-fn itoa(n: Int) -> Text {
-    if n == 0 { return "0".clone(); }
-    let neg = n < 0;
-    let mut abs = if neg { -n } else { n };
-    let mut digits: List<Byte> = List.new();
-    while abs > 0 {
-        digits.push(((abs % 10) + 0x30) as Byte);
-        abs = abs / 10;
-    }
-    let mut out: List<Byte> = List.new();
-    if neg { out.push(0x2D as Byte); }
-    let mut i = (digits.len() as Int) - 1;
-    while i >= 0 { out.push(digits[i]); i = i - 1; }
-    Text.from_utf8(out.as_slice()).unwrap_or("0".clone())
 }
 
 fn bad_decode(label: &Text) -> DbError {
@@ -1765,20 +1761,7 @@ fn swap_to_tls(
 fn build_tls_config(config: &MysqlConfig) -> TlsConfig {
     let base = TlsConfig.client();
     match config.tls_mode {
-        MtmPreferred | MtmRequired => {
-            TlsConfig {
-                verify_mode: core.net.tls.CertVerifyMode.None,
-                use_system_certs: false,
-                .. base
-            }
-        }
-        MtmVerifyCa | MtmVerifyIdentity => {
-            TlsConfig {
-                verify_mode: core.net.tls.CertVerifyMode.Full,
-                use_system_certs: true,
-                .. base
-            }
-        }
+        MtmPreferred | MtmRequired => base.with_verify_mode(core.net.tls.CertVerifyMode.None).with_system_certs(false),
         _ => base,
     }
 }
