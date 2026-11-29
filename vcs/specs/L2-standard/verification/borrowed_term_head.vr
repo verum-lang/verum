@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @expected-error-count: 1
+// @tags: verification, references
+mount core.verify.kernel_soundness.model.{CoreTerm, CoreType, core_term_head};
+
+fn escaping_head(local: CoreTerm) -> CoreType {
+    core_term_head(&local)
+}

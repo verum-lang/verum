@@ -21,7 +21,7 @@ public type UniverseLevel is
     | Prop;
 
 /// Whether this level denotes the propositional sort.
-public pure fn universe_is_prop(u: UniverseLevel) -> Bool {
+public pure fn universe_is_prop(u: &UniverseLevel) -> Bool {
     match u {
         UniverseLevel.Prop => true,
         _ => false,
@@ -29,9 +29,9 @@ public pure fn universe_is_prop(u: UniverseLevel) -> Bool {
 }
 
 /// Return the integer stored in a concrete level.
-public pure fn universe_concrete_level(u: UniverseLevel) -> Maybe<Int> {
+public pure fn universe_concrete_level(u: &UniverseLevel) -> Maybe<Int> {
     match u {
-        UniverseLevel.Concrete { level } => Maybe.Some(level),
+        UniverseLevel.Concrete { level } => Maybe.Some(*level),
         _ => Maybe.None,
     }
 }
@@ -174,15 +174,15 @@ public type CoreTerm is
 // CoreType — structural type heads
 // =============================================================================
 
-/// Heads distinguished by the structural projection of a term.
+/// A view of a term's outer constructor. Payloads borrow that term.
 public type CoreType is
-    | UniverseTy { level: UniverseLevel }
+    | UniverseTy { level: &UniverseLevel }
     | PiTy
     | SigmaTy
     | PathTyHead
     | RefineTy
     | GlueTy
-    | InductiveTy { path: Text }
+    | InductiveTy { path: &Text }
     | OtherTy;
 
 // =============================================================================
@@ -190,7 +190,7 @@ public type CoreType is
 // =============================================================================
 
 /// Classify the outer constructor of a term.
-public pure fn core_term_head(t: CoreTerm) -> CoreType {
+public pure fn core_term_head(t: &CoreTerm) -> CoreType {
     match t {
         CoreTerm.Universe { level } => CoreType.UniverseTy { level: level },
         CoreTerm.Pi { binder: _, domain: _, codomain: _ } => CoreType.PiTy,
