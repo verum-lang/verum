@@ -38,7 +38,10 @@
     lifecycle: Lifecycle.Definition
 )
 module core.time.system_time;
-mount time.duration.{Duration, NANOS_PER_SEC, NANOS_PER_MILLI, NANOS_PER_MICRO, MILLIS_PER_SEC};
+mount core.time.duration.{
+    Duration, NANOS_PER_SEC, NANOS_PER_MILLI, NANOS_PER_MICRO, MILLIS_PER_SEC,
+    format_seconds_with_millis
+};
 
 // =============================================================================
 // V-LLSI Native Time Imports
@@ -402,9 +405,7 @@ implement Debug for SystemTime {
 
 implement Display for SystemTime {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
-        // Display as Unix timestamp with subsecond precision
-        let ms = self.nanos / NANOS_PER_MILLI;
-        f.write_str(f"{self.secs}.{ms:03}s")
+        f.write_str(&format_seconds_with_millis(self.secs, self.nanos))
     }
 }
 

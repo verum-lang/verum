@@ -1,0 +1,35 @@
+mount core.base.protocols.{Debug, Display, Formatter};
+mount core.time.duration.Duration;
+mount core.time.instant.Instant;
+mount core.time.system_time.SystemTime;
+
+@test
+fn time_format_duration_preserves_sign_units_and_precision() {
+    let mut text: Text = "";
+    {
+        let mut f = Formatter.new(&mut text);
+        Duration.from_nanos(-1_005_999_999).fmt(&mut f).unwrap();
+        f.write_str("/").unwrap();
+        Duration.from_nanos(123_456).fmt_debug(&mut f).unwrap();
+        f.write_str("/").unwrap();
+        Duration.from_secs(2).fmt(&mut f).unwrap();
+        f.write_str("/").unwrap();
+        Duration.from_nanos(Int.MIN).fmt_debug(&mut f).unwrap();
+    }
+    assert_eq(text, "-1.005s/123µs/2s/-9223372036854775808ns");
+}
+
+@test
+fn time_format_instant_truncates_submillisecond_digits() {
+    let one_millis = Instant.from_nanos(12_001_999_999);
+    let before = Instant.from_nanos(12_999_999_999);
+    let after = Instant.from_nanos(13_000_000_000);
+    assert_eq(f"{one_millis}/{before}/{after}", "12.001s/12.999s/13.000s");
+}
+
+@test
+fn time_format_system_clock_keeps_whole_seconds_and_three_decimal_places() {
+    let fraction = SystemTime.from_timestamp_millis(5_025);
+    let whole = SystemTime.from_timestamp(9_007_199_254_740_993);
+    assert_eq(f"{fraction}/{whole}", "5.025s/9007199254740993.000s");
+}

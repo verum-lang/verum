@@ -40,6 +40,7 @@
 )
 module core.time.duration;
 mount core.base.coercion.{IntCoercible, SizedNumeric};
+mount core.base.protocols.{ToString};
 
 // =============================================================================
 // Constants
@@ -577,6 +578,11 @@ implement Hash for Duration {
     }
 }
 
+public(in core.time) fn format_seconds_with_millis(secs: Int, subsec_nanos: Int) -> Text {
+    let millis = subsec_nanos / NANOS_PER_MILLI;
+    f"{secs}.{millis:03}s"
+}
+
 implement Debug for Duration {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
         // Signed rendering: format the MAGNITUDE with the existing unit
@@ -608,8 +614,7 @@ implement Debug for Duration {
             if subsec_nanos == 0 {
                 f.write_str(f"{secs}s")
             } else {
-                let ms = subsec_nanos / NANOS_PER_MILLI;
-                f.write_str(f"{secs}.{ms:03}s")
+                f.write_str(&format_seconds_with_millis(secs, subsec_nanos))
             }
         }
     }
