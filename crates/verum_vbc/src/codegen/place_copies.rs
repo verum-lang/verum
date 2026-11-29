@@ -363,13 +363,13 @@ impl VbcCodegen {
                 },
             }),
             ExprKind::MethodCall { receiver, method, type_args, args } => {
-                // A fixed array length can fold to LoadI. Its Int declaration
-                // comes from the structural operation, including at generic
-                // argument boundaries where an immediate alone has no type.
+                // A structural length has an Int result when queried before
+                // emission as well as after selecting Len, SliceLen or LoadI.
                 if method.name == "len" && args.is_empty() && type_args.is_empty()
                     && let Some(declaration) = nested(receiver, None)
                         .and_then(|ty| self.expand_declared_alias(ty))
-                    && matches!(crate::receiver_methods::pointee(&declaration), TypeRef::Array { .. })
+                    && matches!(crate::receiver_methods::pointee(&declaration),
+                        TypeRef::Slice(_) | TypeRef::Array { .. })
                 {
                     return Some(TypeRef::Concrete(crate::types::TypeId::INT));
                 }

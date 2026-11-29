@@ -178,3 +178,28 @@ fn byte_and_character_literals_supply_distinct_generic_witnesses() {
         assert!(compile(&source).is_err(), "accepted mismatched literal: {call}");
     }
 }
+
+#[test]
+fn byte_strings_retain_their_shared_slice_and_structural_length() {
+    let module = compile(r#"
+        fn same<T>(value:T) -> T { value }
+        fn offset(pos:Int) -> Int { pos }
+        fn first(bytes:&[Byte]) -> Int { bytes[0] as Int }
+        fn probe() -> Int {
+            let marker = b"\xFF\0A";
+            let saved = same(marker);
+            let start = 7 + marker.len();
+            offset(start) + first(saved) + (saved[1] as Int) + b"".len()
+        }
+    "#).unwrap();
+    source_and_wire(module, 265);
+
+    for call in [r#"same<Text>(b"\xFF")"#, r#"change(b"\xFF")"#] {
+        let source = format!(r#"
+            fn same<T>(value:T) -> T {{ value }}
+            fn change(bytes:&mut [Byte]) {{ bytes[0] = 0_u8; }}
+            fn probe() {{ {call}; }}
+        "#);
+        assert!(compile(&source).is_err(), "accepted incompatible byte string: {call}");
+    }
+}

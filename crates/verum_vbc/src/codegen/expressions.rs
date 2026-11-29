@@ -8462,6 +8462,7 @@ impl VbcCodegen {
             LiteralKind::Bool(_) => Some("Bool"),
             LiteralKind::Char(_) => Some("Char"),
             LiteralKind::ByteChar(_) => Some("Byte"),
+            LiteralKind::ByteString(_) => Some("&[Byte]"),
             LiteralKind::Text(_) => Some("Text"),
             _ => None,
         }
@@ -29585,12 +29586,12 @@ impl VbcCodegen {
             ExprKind::Literal(lit) => {
                 use verum_ast::literal::LiteralKind;
                 match &lit.kind {
-                    LiteralKind::Text(_)
-                    | LiteralKind::ByteString(_)
-                    | LiteralKind::InterpolatedString(_) => Some("Text".to_string()),
+                    LiteralKind::Text(_) | LiteralKind::InterpolatedString(_) => {
+                        Some("Text".to_string())
+                    }
                     LiteralKind::Float(_) => Some("Float".to_string()),
                     LiteralKind::Bool(_) => Some("Bool".to_string()),
-                    LiteralKind::Char(_) | LiteralKind::ByteChar(_) => {
+                    LiteralKind::Char(_) | LiteralKind::ByteChar(_) | LiteralKind::ByteString(_) => {
                         Self::literal_type_name(lit, false).map(str::to_owned)
                     }
                     _ => None, // Int literals default to Int (already the default)
