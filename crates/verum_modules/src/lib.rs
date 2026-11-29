@@ -354,6 +354,17 @@ pub struct ModuleRegistry {
 }
 
 impl ModuleRegistry {
+    /// A prepared analysis may issue further reads only against the same
+    /// declarations and the same active dependency recorder.
+    pub fn shares_read_context(&self, other: &Self) -> bool {
+        std::ptr::eq(&*self.data, &*other.data)
+            && match (&self.observations, &other.observations) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+
     pub fn new() -> Self {
         Self {
             data: Shared::new(RegistryData::default()),

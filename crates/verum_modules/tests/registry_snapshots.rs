@@ -20,6 +20,20 @@ fn module(id: u32, owner: &str, source: &str) -> ModuleInfo {
 }
 
 #[test]
+fn prepared_reads_require_the_same_generation_and_recorder() {
+    let mut source = ModuleRegistry::new();
+    let snapshot = source.clone();
+    let (tracked, _) = source.observe_snapshot();
+    let (other_reader, _) = source.observe_snapshot();
+    assert!(source.shares_read_context(&snapshot));
+    assert!(tracked.shares_read_context(&tracked.clone()));
+    assert!(!source.shares_read_context(&tracked));
+    assert!(!tracked.shares_read_context(&other_reader));
+    source.register(module(1, "app.input", "public fn value() -> Int {1}"));
+    assert!(!source.shares_read_context(&snapshot));
+}
+
+#[test]
 fn aliases_namespaces_exports_and_clear_stay_in_the_mutating_branch() {
     let mut base = ModuleRegistry::new();
     base.set_cog_name("app");

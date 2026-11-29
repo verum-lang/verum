@@ -73,7 +73,10 @@ use verum_modules::{ModulePath, ModuleRegistry, NameResolver, resolve_import, re
 impl TypeChecker {
     /// Type check an item declaration using the bounded inference traversal.
     pub fn check_item(&mut self, item: &verum_ast::Item) -> Result<()> {
-        self.check_item_in_scope(item, false)
+        let outer = self.source_type_registration.receiver_proofs.replace(Default::default());
+        let result = self.check_item_in_scope(item, false);
+        self.source_type_registration.receiver_proofs = outer;
+        result
     }
 
     pub(super) fn check_local_item(&mut self, item: &verum_ast::Item) -> Result<()> {

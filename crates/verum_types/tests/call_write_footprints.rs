@@ -443,6 +443,10 @@ fn a_nominal_value_with_cleanup_is_not_a_primitive_scalar_write() {
 }
 
 fn registered_errors<const N: usize>(sources: [(&str, Text); N]) -> List<Text> {
+    registered_owner_errors("consumer", sources)
+}
+
+fn registered_owner_errors<const N: usize>(owner: &str, sources: [(&str, Text); N]) -> List<Text> {
     use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module};
     let mut registry = ModuleRegistry::new();
     for (owner, source) in sources {
@@ -455,10 +459,10 @@ fn registered_errors<const N: usize>(sources: [(&str, Text); N]) -> List<Text> {
         info.exports = exports;
         registry.register(info);
     }
-    let module = registry.get_by_path("consumer").unwrap();
+    let module = registry.get_by_path(owner).unwrap();
     let mut checker = TypeChecker::with_minimal_context();
     checker.register_primitives();
-    checker.set_current_module_path("consumer");
+    checker.set_current_module_path(owner);
     checker.set_module_registry_direct(registry);
     let mut found = checker.prepare_module_declarations(&module.ast);
     for item in &module.ast.items {
@@ -478,21 +482,26 @@ fn declaration<'a>(source: &'a str, name: &str) -> &'a str {
     let module = FastParser::new()
         .parse_module_str(source, FileId::new(1))
         .unwrap();
-    let item = module
+    let span = module
         .items
         .iter()
-        .find(|item| match &item.kind {
-            verum_ast::ItemKind::Type(ty) => ty.name.as_str() == name,
-            verum_ast::ItemKind::Function(function) => function.name.as_str() == name,
-            _ => false,
+        .find_map(|item| match &item.kind {
+            verum_ast::ItemKind::Type(ty) if ty.name.as_str() == name => Some(item.span),
+            verum_ast::ItemKind::Function(f) if f.name.as_str() == name => Some(item.span),
+            verum_ast::ItemKind::Impl(block) => block.items.iter().find_map(|member| match &member.kind {
+                verum_ast::decl::ImplItemKind::Function(f) if f.name.as_str() == name => Some(f.span),
+                verum_ast::decl::ImplItemKind::Const { name: field, .. } if field.as_str() == name => Some(member.span),
+                _ => None,
+            }),
+            _ => None,
         })
         .unwrap();
     // The item span starts at `type` / `fn`. Retain its source-line
     // modifiers so the ordinary mount checks its actual visibility.
-    let start = source[..item.span.start as usize]
+    let start = source[..span.start as usize]
         .rfind('\n')
         .map_or(0, |line| line + 1);
-    &source[start..item.span.end as usize]
+    &source[start..span.end as usize]
 }
 
 #[test]
@@ -565,6 +574,67 @@ fn storage_layout_operations_preserve_only_existing_element_origins() {
             Some(message) => assert!(found.iter().any(|e| e.contains(message)), "{caller}: {found:?}"),
         }
     }
+}
+
+#[test]
+fn collection_methods_inherit_layout_evidence_from_their_actual_body() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    let memory = include_str!("../../../core/intrinsics/memory.vr");
+    let resize = declaration(memory, "list_storage_resize");
+    let stride = declaration(memory, "list_storage_stride");
+    let operations = format!("mount core.collections.list.List; {resize} {stride}");
+    let methods = r#"
+        mount core.intrinsics.memory.{list_storage_resize as change, list_storage_stride as width};
+        implement<T> List<T> {
+            public fn adjust(&mut self, n:Int) {
+                let step=width(self);
+                if n >= step { unsafe { change(self,n); } }
+            }
+            public fn grow_again(&mut self, n:Int) {self.adjust(n);}
+            public fn unknown(&mut self, n:Int, alter:fn(&mut List<T>)) {
+                self.adjust(n); alter(self);
+            }
+        }"#;
+    for (caller, accepted) in [
+        ("fn keep<T>(mut xs:List<T>, n:Int)->List<T> { xs.grow_again(n); xs }", true),
+        ("fn change<T>(mut xs:List<T>, alter:fn(&mut List<T>))->List<T> {xs.unknown(4,alter); xs}", false),
+    ] {
+        let found = registered_errors([
+            ("core.collections.list", format!("{list} {methods}").into()),
+            ("core.intrinsics.memory", operations.as_str().into()),
+            ("consumer", format!("mount core.collections.list.List; {caller}").into()),
+        ]);
+        if accepted {
+            assert!(found.is_empty(), "{caller}: {found:?}");
+        } else {
+            assert!(found.iter().any(|e| e.contains("cannot establish the lifetime")), "{caller}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn the_fallible_list_constructor_keeps_the_owners_initialized_element_loans() {
+    let collections = include_str!("../../../core/collections/list.vr");
+    let memory = include_str!("../../../core/intrinsics/memory.vr");
+    let alloc = declaration(include_str!("../../../core/mem/allocator.vr"), "AllocError");
+    let result = declaration(include_str!("../../../core/base/result.vr"), "Result");
+    let max = declaration(include_str!("../../../core/base/primitives.vr"), "MAX");
+    let functions = ["list_storage_resize", "list_storage_stride", "null_ptr_mut"]
+        .map(|name| declaration(memory, name)).join("\n");
+    let list = declaration(collections, "List");
+    let limit = declaration(collections, "list_max_len");
+    let methods = ["new", "try_with_capacity", "try_resize_buffer"]
+        .map(|name| declaration(collections, name)).join("\n");
+    let found = registered_owner_errors("core.collections.list", [
+        ("core.base.primitives", format!("implement Int {{ {max} }}").into()),
+        ("core.base.result", result.into()),
+        ("core.mem.allocator", alloc.into()),
+        ("core.intrinsics.memory", format!("mount core.collections.list.List; {functions}").into()),
+        ("core.collections.list", format!("mount core.base.primitives.*; mount core.intrinsics.memory.{{list_storage_resize,list_storage_stride,null_ptr_mut}};
+            mount core.base.result.Result; mount core.mem.allocator.AllocError; {list} {limit}
+            implement<T> List<T> {{ {methods} }}").into()),
+    ]);
+    assert!(found.is_empty(), "{found:?}");
 }
 
 #[test]

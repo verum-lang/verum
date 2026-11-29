@@ -277,6 +277,7 @@ mod callable_cleanup;
 use callable_cleanup::ScopeCleanup;
 #[path = "receiver_write_footprint.rs"]
 mod receiver_write_footprint;
+pub(super) use receiver_write_footprint::ReceiverProofs;
 
 struct Calls<'a> {
     checker: &'a TypeChecker,

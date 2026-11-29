@@ -28,6 +28,26 @@ enum BodyNode<'a> {
     Pattern(&'a Pattern),
 }
 
+#[derive(Default)]
+pub(in crate::infer) struct ReceiverProofs {
+    prepared: Option<PreparedReceiver>,
+}
+
+impl std::fmt::Debug for ReceiverProofs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceiverProofs")
+            .field("prepared", &self.prepared.is_some())
+            .finish()
+    }
+}
+
+struct PreparedReceiver {
+    source: CallableSource,
+    checker: Heap<TypeChecker>,
+    last_checked: Option<SourceFunction>,
+    reusable: bool,
+}
+
 impl TypeChecker {
     pub(in crate::infer) fn selected_receiver_loan_writes(&mut self, span: Span) -> Option<List<Text>> {
         if self.source_type_registration.checking_callable_evidence {
@@ -49,21 +69,49 @@ impl TypeChecker {
         ) {
             return None;
         }
-        let fields = self.extract_record_fields(&inner).ok()?;
-        if !fields.values().any(|field| match field {
-            Type::Reference { mutable: true, inner } => !self.may_supply_call_borrow(inner),
-            Type::Reference { mutable: false, .. } => true,
-            _ => false,
-        }) {
-            return None;
+        if self.declared_runtime_storage_carrier(&record).is_none() {
+            let fields = self.extract_record_fields(&inner).ok()?;
+            if !fields.values().any(|field| match field {
+                Type::Reference { mutable: true, inner } => !self.may_supply_call_borrow(inner),
+                Type::Reference { mutable: false, .. } => true,
+                _ => false,
+            }) {
+                return None;
+            }
         }
         let (owner, source) = self.receiver_forwarding_target(span, &inner)?;
-        let graph = Shared::new(parking_lot::RwLock::new(
-            self.module_registry.read().clone(),
-        ));
-        let mut remaining =
-            MAX_SOURCE_CALL_STEPS.checked_sub(source.source.module().items.len())?;
-        let mut checker = self.prepare_callable_evidence(&owner, source.source.module(), &graph)?;
+        let previous = self.source_type_registration.receiver_proofs.as_mut()
+            .and_then(|scope| scope.prepared.take());
+        let snapshot = self.module_registry.read().clone();
+        let mut prepared = match previous {
+            Some(entry) if std::ptr::eq(entry.source.module(), source.source.module())
+                && entry.checker.module_registry.read().shares_read_context(&snapshot) => entry,
+            _ => {
+                let graph = Shared::new(parking_lot::RwLock::new(snapshot.clone()));
+                let checker = self.prepare_callable_evidence(&owner, source.source.module(), &graph)?;
+                PreparedReceiver {
+                    source: source.source.clone(),
+                    checker: Heap::new(checker),
+                    last_checked: None,
+                    reusable: true,
+                }
+            }
+        };
+        let result = prepared.prove(&owner, &inner, source);
+        if !snapshot.shares_read_context(&self.module_registry.read()) {
+            return None;
+        }
+        if prepared.reusable && let Some(scope) = &mut self.source_type_registration.receiver_proofs {
+            scope.prepared = Some(prepared);
+        }
+        result
+    }
+}
+
+impl PreparedReceiver {
+    fn prove(&mut self, owner: &Text, receiver: &Type, source: SourceFunction) -> Option<List<Text>> {
+        let mut remaining = MAX_SOURCE_CALL_STEPS.checked_sub(source.source.module().items.len())?;
+        let checker = &mut self.checker;
         enum Visit {
             Enter(SourceFunction),
             Leave(SourceFunction),
@@ -88,20 +136,27 @@ impl TypeChecker {
             if !active.insert(selected.identity()) {
                 return None;
             }
-            let item = selected.inherent_method_item()?;
-            checker.check_item(&item).ok()?;
-            if !checker.take_deferred_errors().is_empty()
-                || !checker.diagnostic_sources().is_empty()
-                || checker.diagnostics().iter().any(|d| d.is_error())
-            {
-                return None;
+            // Only the last checked body still owns every expression receipt
+            // in this registry. Generated declarations can share source spans.
+            if self.last_checked.as_ref().map(SourceFunction::identity) != Some(selected.identity()) {
+                let item = selected.inherent_method_item()?;
+                if checker.check_item(&item).is_err()
+                    || !checker.take_deferred_errors().is_empty()
+                    || !checker.diagnostic_sources().is_empty()
+                    || checker.diagnostics().iter().any(|d| d.is_error())
+                {
+                    // A failed body may have left partial inference state.
+                    self.reusable = false;
+                    return None;
+                }
+                self.last_checked = Some(selected.clone());
             }
             let calls =
-                checker.receiver_body_footprint(&inner, selected.declaration(), &mut remaining, &mut writes)?;
+                checker.receiver_body_footprint(receiver, selected.declaration(), &mut remaining, &mut writes)?;
             pending.push(Visit::Leave(selected));
-            for call in calls {
-                let (nested_owner, nested) = checker.receiver_forwarding_target(call, &inner)?;
-                if nested_owner != owner {
+            for (call, receiver) in calls {
+                let (nested_owner, nested) = checker.receiver_forwarding_target(call, &receiver)?;
+                if &nested_owner != owner {
                     return None;
                 }
                 pending.push(Visit::Enter(nested));
@@ -109,7 +164,9 @@ impl TypeChecker {
         }
         Some(writes)
     }
+}
 
+impl TypeChecker {
     fn receiver_forwarding_target(
         &mut self,
         span: Span,
@@ -197,6 +254,9 @@ impl TypeChecker {
                 Type::Tuple(fields) if self.write_value_has_no_selected_drop(&ty, span) => {
                     pending.extend(fields.iter().cloned());
                 }
+                Type::Record(fields) if self.write_value_has_no_selected_drop(&ty, span) => {
+                    pending.extend(fields.values().cloned());
+                }
                 Type::Named { .. } | Type::Generic { .. } => {
                     let Some((name, arguments)) = self.conversion_nominal_head(&ty) else {
                         return false;
@@ -265,7 +325,7 @@ impl TypeChecker {
         declaration: &FunctionDecl,
         remaining: &mut usize,
         writes: &mut List<Text>,
-    ) -> Option<List<Span>> {
+    ) -> Option<List<(Span, Type)>> {
         use BodyNode::{Block as Body, Expression as Value, Pattern as Binding};
         let mut calls = List::new();
         let mut pending = List::from_single(match declaration.body.as_ref()? {
@@ -341,6 +401,19 @@ impl TypeChecker {
                         ()
                     }
                     ExprKind::Continue { .. } => (),
+                    ExprKind::InterpolatedString { handler, exprs, .. }
+                        if handler.as_str() == "f" && exprs.len() <= *remaining =>
+                    {
+                        // Formatting a language scalar cannot forward an
+                        // address into the receiver. Check every expression
+                        // that computed those scalars independently.
+                        for part in exprs {
+                            if !self.forwarding_scalar(self.type_registry.lookup_expr(part.span)?) {
+                                return None;
+                            }
+                            pending.push(Value(part));
+                        }
+                    }
                     ExprKind::Field { expr, field } if is_receiver(expr) => {
                         let ty = self.lookup_field_type(receiver_ty, &field.name)?;
                         if (!matches!(ty, Type::Reference { mutable: false, .. }) && self.may_supply_call_borrow(&ty))
@@ -507,7 +580,17 @@ impl TypeChecker {
                         if args.len() > *remaining {
                             return None;
                         }
-                        let Type::Function { params, .. } = self.type_registry.lookup_call_target(value.span)?.clone() else { return None; };
+                        let Type::Function { params, return_type, .. } = self.type_registry.lookup_call_target(value.span)?.clone() else { return None; };
+                        if matches!(value.kind, ExprKind::Call { .. })
+                            && let Some((owner, _)) = self.declared_storage_layout_operand(value.span, args, &params, &return_type)
+                            && is_receiver(&args[owner])
+                        {
+                            // Only the forwarded owner is protected by this
+                            // operation. Evaluating capacity can still call code.
+                            pending.push(Value(func));
+                            pending.extend(args.iter().enumerate().filter_map(|(index, arg)| (index != owner).then_some(Value(arg))));
+                            continue;
+                        }
                         for (index, argument) in args.iter().enumerate().filter(|(_, arg)| rooted_in_receiver(arg)) {
                             // Only a copied field with the exact selected parameter
                             // type can leave the receiver here. An automatic borrow
@@ -523,7 +606,15 @@ impl TypeChecker {
                             return None;
                         }
                         if is_receiver(func) && matches!(value.kind, ExprKind::MethodCall { .. }) {
-                            calls.push(value.span);
+                            // The checked callee owns fresh rigid parameters.
+                            // Its lexical self, before any receiver adaptation,
+                            // establishes the identity of this nested call.
+                            if self.deref_adjustments.contains_key(&func.span) {
+                                return None;
+                            }
+                            let actual = self.type_registry.lookup_expr(func.span)?;
+                            let actual = self.unwrap_reference_type(actual);
+                            calls.push((value.span, actual.clone()));
                         } else if let ExprKind::Field { expr, field } = &func.kind
                             && is_receiver(expr)
                             && let Type::Reference {
