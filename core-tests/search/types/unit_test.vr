@@ -12,7 +12,7 @@
 // =============================================================================
 
 mount core.search.types.{
-    Document, SortDirection, SearchError,
+    Document, SearchFilter, SearchQuery, SearchHit, SearchResults, SortDirection, SortSpec, SearchError,
 };
 mount core.encoding.json.JsonValue;
 
@@ -21,6 +21,29 @@ fn test_document_exposes_its_identity_and_payload_to_backends() {
     let document = Document { id: "entry".to_text(), fields: JsonValue.JsonNull };
     assert_eq(document.id, "entry");
     assert(document.fields is JsonValue.JsonNull);
+}
+
+@test
+fn test_adapters_can_construct_queries_and_consume_results() {
+    let query = SearchQuery {
+        q: "compiler", filter: Maybe.Some(SearchFilter.Eq { field: "stable", value: JsonValue.JsonBool(true) }),
+        sort: [SortSpec { field: "name", direction: SortDirection.Asc }],
+        facets: [], limit: 1, offset: 0, fields: ["id"], highlight: [],
+    };
+    assert_eq(query.sort[0].field, "name");
+    match query.filter {
+        Maybe.Some(SearchFilter.Eq { field, value }) => {
+            assert_eq(field, "stable");
+            assert(value is JsonValue.JsonBool(true));
+        }
+        _ => panic("expected equality filter"),
+    }
+    let results = SearchResults {
+        hits: [SearchHit { id: "entry", document: JsonValue.JsonNull, score: Maybe.None, formatted: Maybe.None }],
+        estimated_total_hits: 1, offset: 0, facets: [], processing_ms: 5,
+    };
+    assert_eq(results.hits[0].id, "entry");
+    assert(results.processing_ms == 5);
 }
 
 // =============================================================================

@@ -62,17 +62,17 @@ public type Document is {
 @derive(Clone, Debug)
 public type SearchFilter is
     /// `field == value`.
-    | Eq { field: Text, value: JsonValue }
+    | Eq { public field: Text, public value: JsonValue }
     /// `field > value`.
-    | Gt { field: Text, value: JsonValue }
+    | Gt { public field: Text, public value: JsonValue }
     /// `field >= value`.
-    | Gte { field: Text, value: JsonValue }
+    | Gte { public field: Text, public value: JsonValue }
     /// `field < value`.
-    | Lt { field: Text, value: JsonValue }
+    | Lt { public field: Text, public value: JsonValue }
     /// `field <= value`.
-    | Lte { field: Text, value: JsonValue }
+    | Lte { public field: Text, public value: JsonValue }
     /// `field IN [values...]`.
-    | In { field: Text, values: List<JsonValue> }
+    | In { public field: Text, public values: List<JsonValue> }
     /// AND-combination.
     | And(List<SearchFilter>)
     /// OR-combination.
@@ -102,8 +102,8 @@ implement SortDirection {
 
 @derive(Clone, Debug)
 public type SortSpec is {
-    field: Text,
-    direction: SortDirection,
+    public field: Text,
+    public direction: SortDirection,
 };
 
 /// A search query. `q` is the free-text query (empty = match all);
@@ -111,21 +111,21 @@ public type SortSpec is {
 /// requests faceted aggregations.
 @derive(Clone, Debug)
 public type SearchQuery is {
-    q:        Text,
-    filter:   Maybe<SearchFilter>,
-    sort:     List<SortSpec>,
-    facets:   List<Text>,
-    @clone(copy) limit:    Int { >= 1, <= 1000 },
-    @clone(copy) offset:   Int { >= 0 },
+    public q:        Text,
+    public filter:   Maybe<SearchFilter>,
+    public sort:     List<SortSpec>,
+    public facets:   List<Text>,
+    @clone(copy) public limit:    Int { >= 1, <= 1000 },
+    @clone(copy) public offset:   Int { >= 0 },
     /// Restrict the document fields returned (empty = all fields).
     /// Useful for trimming wire size on large records.
-    fields:   List<Text>,
+    public fields:   List<Text>,
     /// Highlight matching terms in these attributes. Producer-side
     /// only — the result is a per-hit `_formatted` JSON object.
-    highlight: List<Text>,
+    public highlight: List<Text>,
 };
 
-pub fn search_query_match_all(limit: Int, offset: Int) -> SearchQuery {
+pub fn search_query_match_all(limit: Int { >= 1, <= 1000 }, offset: Int { >= 0 }) -> SearchQuery {
     SearchQuery {
         q: "".to_text(),
         filter: Maybe.None,
@@ -144,33 +144,33 @@ pub fn search_query_match_all(limit: Int, offset: Int) -> SearchQuery {
 
 @derive(Clone, Debug)
 public type SearchHit is {
-    id:        Text,
-    document:  JsonValue,
+    public id:        Text,
+    public document:  JsonValue,
     /// Backend-supplied relevance score in [0, 1] when available.
-    score:     Maybe<Float>,
+    public score:     Maybe<Float>,
     /// Highlighted excerpts per highlighted field — present when
     /// the query requested highlighting.
-    formatted: Maybe<JsonValue>,
+    public formatted: Maybe<JsonValue>,
 };
 
 /// Faceted-aggregation result — a count for each value of a faceted
 /// attribute that appears in the (filtered) result set.
 @derive(Clone, Debug)
 public type FacetDistribution is {
-    field:  Text,
-    values: List<(Text, Int)>,
+    public field:  Text,
+    public values: List<(Text, Int)>,
 };
 
 @derive(Clone, Debug)
 public type SearchResults is {
-    hits:                List<SearchHit>,
+    public hits:                List<SearchHit>,
     /// Total matching documents, NOT just the ones in `hits`.
-    @clone(copy) estimated_total_hits: Int { >= 0 },
+    @clone(copy) public estimated_total_hits: Int { >= 0 },
     /// Pagination — the offset of the FIRST hit in `hits`.
-    @clone(copy) offset:              Int { >= 0 },
-    facets:              List<FacetDistribution>,
+    @clone(copy) public offset:              Int { >= 0 },
+    public facets:              List<FacetDistribution>,
     /// Backend-reported processing time in milliseconds.
-    @clone(copy) processing_ms:       Int { >= 0 },
+    @clone(copy) public processing_ms:       Int { >= 0 },
 };
 
 // =============================================================================
@@ -180,21 +180,21 @@ public type SearchResults is {
 @derive(Clone, Debug)
 public type IndexConfig is {
     /// Document field used as the unique identifier.
-    primary_key:           Text,
+    public primary_key:           Text,
     /// Fields searched by the free-text query (empty = all string fields).
-    searchable_attributes: List<Text>,
+    public searchable_attributes: List<Text>,
     /// Fields available as facets in queries.
-    filterable_attributes: List<Text>,
+    public filterable_attributes: List<Text>,
     /// Fields available for sorting.
-    sortable_attributes:   List<Text>,
+    public sortable_attributes:   List<Text>,
     /// Fields excluded from full-text indexing (still stored).
-    stop_words:            List<Text>,
+    public stop_words:            List<Text>,
     /// Synonyms — `(canonical, [alts...])`.
-    synonyms:              List<(Text, List<Text>)>,
+    public synonyms:              List<(Text, List<Text>)>,
     /// Distinct attribute — deduplicate hits by this field's value.
-    distinct_attribute:    Maybe<Text>,
+    public distinct_attribute:    Maybe<Text>,
     /// Ranking rules — order matters, default is words-typo-proximity.
-    ranking_rules:         List<Text>,
+    public ranking_rules:         List<Text>,
 };
 
 pub fn index_config_default(primary_key: Text) -> IndexConfig {
@@ -227,7 +227,7 @@ public type SearchError is
     | IndexNotFound(Text)
     | DocumentNotFound(Text)
     | SchemaConflict(Text)
-    | TooManyDocuments { count: Int, limit: Int }
+    | TooManyDocuments { public count: Int, public limit: Int }
     | Backend(Text);
 
 implement Display for SearchError {
