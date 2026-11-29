@@ -154,6 +154,19 @@ implement CryptoStream {
         Maybe.Some(head.bytes)
     }
 
+    fn take_message_at_level(&mut self, space: PnSpaceKind) -> Result<Maybe<List<Byte>>, TlsError> {
+        match self.take_message() {
+            Maybe.Some(bytes) => {
+                let level = handshake_space(bytes[0])?;
+                if level.as_index() != space.as_index() {
+                    return Result.Err(TlsError.UnexpectedMessage);
+                }
+                Result.Ok(Maybe.Some(bytes))
+            },
+            Maybe.None => Result.Ok(Maybe.None),
+        }
+    }
+
     public fn reserve_outbound(&mut self, n: Int) -> Result<UInt64, TlsError> {
         let max_offset: UInt64 = (1_u64 << 62) - 1_u64;
         if n < 0 || (n as UInt64) > max_offset - self.tx_offset { return Result.Err(TlsError.IllegalParameter); }
@@ -213,7 +226,7 @@ implement HandshakeDriver {
     /// pumps `on_crypto_chunk` with peer responses.
     public fn start_client(&mut self) -> Result<(), TlsError> {
         if !self.can_start_client() { return Result.Err(TlsError.UnexpectedMessage); }
-        let (sm, wire) = start_client_role(replace(&mut self.role, Maybe<HandshakeRole>.None))?;
+        let (sm, wire) = start_client_role(self.role.take())?;
         self.role = Maybe.Some(HandshakeRole.AsClient(sm));
         self.enqueue_flight(wire)
     }
@@ -236,7 +249,7 @@ implement HandshakeDriver {
         // a time. The SM's decode layer picks message boundaries off
         // the uint24 length field in the Handshake record header.
         loop {
-            let data = match self.stream_for(space).take_message() {
+            let data = match self.stream_for(space).take_message_at_level(space)? {
                 Maybe.Some(message) => message, Maybe.None => break,
             };
             let (outbound, connected) = self.feed_tls(data)?;
@@ -261,7 +274,7 @@ implement HandshakeDriver {
         Result<(List<Byte>, Maybe<HandshakeOutput>), TlsError>
     {
         let (next, outbound, connected) = advance_role(
-            replace(&mut self.role, Maybe<HandshakeRole>.None), wire)?;
+            self.role.take(), wire)?;
         self.role = Maybe.Some(next);
         Result.Ok((outbound, connected))
     }
@@ -275,11 +288,7 @@ implement HandshakeDriver {
                            + (wire[pos + 3] as Int);
             if body_len > wire.len() - pos - 4 { return Result.Err(TlsError.DecodeError); }
             let end = pos + 4 + body_len;
-            let space = match wire[pos] {
-                1_u8 | 2_u8 => PnSpaceKind.Initial,
-                4_u8 => PnSpaceKind.Application,
-                _ => PnSpaceKind.Handshake,
-            };
+            let space = handshake_space(wire[pos])?;
             let bytes = List<Byte>.from_slice(wire.as_slice()[pos..end]);
             let offset = self.stream_for(space).reserve_outbound(end - pos)?;
             self.outbound.push((space, QuicFrame.crypto_at(offset, bytes)));
@@ -301,6 +310,17 @@ implement HandshakeDriver {
 
     public fn completion(&self) -> Maybe<&HandshakeOutput> {
         match &self.connected_secrets { Maybe.Some(output) => Maybe.Some(output), Maybe.None => Maybe.None }
+    }
+}
+
+/// RFC 9001 §4 places each on-the-wire TLS message at one encryption level.
+/// QUIC forbids the TLS EndOfEarlyData and KeyUpdate messages.
+fn handshake_space(tag: Byte) -> Result<PnSpaceKind, TlsError> {
+    match tag {
+        1_u8 | 2_u8 => Result.Ok(PnSpaceKind.Initial),
+        8_u8 | 11_u8 | 13_u8 | 15_u8 | 20_u8 => Result.Ok(PnSpaceKind.Handshake),
+        4_u8 => Result.Ok(PnSpaceKind.Application),
+        _ => Result.Err(TlsError.UnexpectedMessage),
     }
 }
 
