@@ -531,6 +531,120 @@ mod llvm_calling_conventions {
     pub const X86_INTR: u32 = 83;
 }
 
+/// Install a handler in the current execution context. setjmp must execute in
+/// the protected function so its saved frame outlives the protected call.
+pub(super) fn branch_to_handler<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    handler_block: verum_llvm::basic_block::BasicBlock<'ctx>,
+    fallthrough_block: verum_llvm::basic_block::BasicBlock<'ctx>,
+) -> Result<()> {
+    let module = ctx.get_module();
+    let ptr_type = ctx.types().ptr_type();
+    let i32_type = ctx.types().context().i32_type();
+
+    let push_fn = super::error::get_or_declare_function(
+        module,
+        "verum_exception_push",
+        ptr_type.fn_type(&[], false),
+    );
+    let jmp_buf_ptr = ctx
+        .builder()
+        .build_call(push_fn, &[], "exception_push")
+        .or_llvm_err()?
+        .basic_value_or("exception_push returned void")?;
+
+    // Darwin uses libSystem. On the other targets SJLJ saves this
+    // function's frame and stack pointers before entering the handler.
+    let setjmp_result = if super::target_triple::target_is_darwin(module) {
+        let setjmp_fn = super::error::get_or_declare_returns_twice_function(
+            module,
+            ctx.llvm_context(),
+            "_setjmp",
+            i32_type.fn_type(&[ptr_type.into()], false),
+        );
+        ctx.builder()
+            .build_call(setjmp_fn, &[jmp_buf_ptr.into()], "setjmp_result")
+            .or_llvm_err()?
+            .basic_value_or("setjmp returned void")?
+            .into_int_value()
+    } else {
+        let jmp_buf_p = jmp_buf_ptr.into_pointer_value();
+        // buf[0] = frameaddress(0)  (overloaded on the ptr type)
+        let frameaddr_fn = verum_llvm::intrinsics::Intrinsic::find("llvm.frameaddress")
+            .and_then(|i| i.get_declaration(module, &[ptr_type.into()]))
+            .ok_or_else(|| {
+                LlvmLoweringError::internal("llvm.frameaddress intrinsic unavailable (sjlj setjmp)")
+            })?;
+        let fp = ctx
+            .builder()
+            .build_call(
+                frameaddr_fn,
+                &[i32_type.const_int(0, false).into()],
+                "sjlj_fp",
+            )
+            .or_llvm_err()?
+            .basic_value_or("frameaddress returned void")?;
+        ctx.builder().build_store(jmp_buf_p, fp).or_llvm_err()?;
+        // buf[2] = stacksave()
+        let stacksave_fn = verum_llvm::intrinsics::Intrinsic::find("llvm.stacksave")
+            .and_then(|i| i.get_declaration(module, &[ptr_type.into()]))
+            .ok_or_else(|| {
+                LlvmLoweringError::internal("llvm.stacksave intrinsic unavailable (sjlj setjmp)")
+            })?;
+        let sp = ctx
+            .builder()
+            .build_call(stacksave_fn, &[], "sjlj_sp")
+            .or_llvm_err()?
+            .basic_value_or("stacksave returned void")?;
+        // sp_slot = &buf[2] (ptr-strided GEP → +2*sizeof(ptr))
+        let sp_slot = unsafe {
+            ctx.builder()
+                .build_gep(
+                    ptr_type,
+                    jmp_buf_p,
+                    &[i32_type.const_int(2, false)],
+                    "sjlj_sp_slot",
+                )
+                .or_llvm_err()?
+        };
+        ctx.builder().build_store(sp_slot, sp).or_llvm_err()?;
+        // The intrinsic itself (non-overloaded) → i32.
+        let sjlj_setjmp_fn = verum_llvm::intrinsics::Intrinsic::find("llvm.eh.sjlj.setjmp")
+            .and_then(|i| i.get_declaration(module, &[]))
+            .ok_or_else(|| {
+                LlvmLoweringError::internal("llvm.eh.sjlj.setjmp intrinsic unavailable")
+            })?;
+        let sjlj_setjmp_fn = super::error::get_or_declare_returns_twice_function(
+            module,
+            ctx.llvm_context(),
+            "llvm.eh.sjlj.setjmp",
+            sjlj_setjmp_fn.get_type(),
+        );
+        ctx.builder()
+            .build_call(sjlj_setjmp_fn, &[jmp_buf_p.into()], "setjmp_result")
+            .or_llvm_err()?
+            .basic_value_or("eh.sjlj.setjmp returned void")?
+            .into_int_value()
+    };
+
+    // Compare setjmp result with 0
+    let is_exception = ctx
+        .builder()
+        .build_int_compare(
+            verum_llvm::IntPredicate::NE,
+            setjmp_result,
+            i32_type.const_zero(),
+            "is_exception",
+        )
+        .or_llvm_err()?;
+
+    // Branch: normal (0) → fallthrough, exception (non-zero) → handler
+    ctx.builder()
+        .build_conditional_branch(is_exception, handler_block, fallthrough_block)
+        .or_llvm_err()?;
+    Ok(())
+}
+
 /// Preserve the declared sign when a narrow native parameter enters the
 /// uniform register carrier. This is shared by ordinary and closure arguments;
 /// register storage itself cannot recover signedness from an LLVM integer.
@@ -4623,142 +4737,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     };
                     ctx.push_exception_handler(handler);
 
-                    let module = ctx.get_module();
-                    let _i64_type = ctx.types().i64_type();
-                    let ptr_type = ctx.types().ptr_type();
-                    let i32_type = ctx.types().context().i32_type();
-
-                    // Declare verum_exception_push() -> ptr
-                    let push_fn =
-                        module
-                            .get_function("verum_exception_push")
-                            .unwrap_or_else(|| {
-                                let fn_type = ptr_type.fn_type(&[], false);
-                                module.add_function("verum_exception_push", fn_type, None)
-                            });
-
-                    // Call verum_exception_push() to get jmp_buf pointer
-                    let jmp_buf_ptr = ctx
-                        .builder()
-                        .build_call(push_fn, &[], "exception_push")
-                        .or_llvm_err()?
-            .basic_value_or("exception_push returned void")?;
-
-                    // setjmp — cross-compilation-correct dispatch on the LLVM
-                    // module's TARGET triple (never host `cfg!`), returns i32
-                    // (0 on the direct return, non-zero when reached via
-                    // longjmp).
-                    //
-                    //  * macOS: libSystem `_setjmp` (non-signal-saving variant
-                    //    — acceptable per the no-libc boundary rule; libSystem
-                    //    is the Apple-required layer).
-                    //  * Linux / other Unix: libc-free, emitted INLINE via
-                    //    LLVM's `llvm.eh.sjlj.setjmp` intrinsic — exactly the
-                    //    sequence clang lowers `__builtin_setjmp` to (store
-                    //    frameaddress→buf[0], stacksave→buf[2], then call the
-                    //    intrinsic, which lowers to inline asm in the backend —
-                    //    no libc symbol).  It MUST be inline here, NOT a
-                    //    `verum_internal_setjmp` wrapper: the frameaddress /
-                    //    stacksave it saves must belong to THIS function's
-                    //    frame; a helper's frame is dead after it returns, so a
-                    //    later longjmp would restore a stale frame and crash.
-                    //    See `docs/architecture/no-libc-architecture.md`.
-                    let setjmp_result = if super::target_triple::target_is_darwin(&module) {
-                        let setjmp_fn = super::error::get_or_declare_returns_twice_function(
-                            module,
-                            self.context,
-                            "_setjmp",
-                            i32_type.fn_type(&[ptr_type.into()], false),
-                        );
-                        ctx.builder()
-                            .build_call(setjmp_fn, &[jmp_buf_ptr.into()], "setjmp_result")
-                            .or_llvm_err()?
-                            .basic_value_or("setjmp returned void")?
-                            .into_int_value()
-                    } else {
-                        let jmp_buf_p = jmp_buf_ptr.into_pointer_value();
-                        // buf[0] = frameaddress(0)  (overloaded on the ptr type)
-                        let frameaddr_fn =
-                            verum_llvm::intrinsics::Intrinsic::find("llvm.frameaddress")
-                                .and_then(|i| i.get_declaration(&module, &[ptr_type.into()]))
-                                .ok_or_else(|| {
-                                    LlvmLoweringError::internal(
-                                        "llvm.frameaddress intrinsic unavailable (sjlj setjmp)",
-                                    )
-                                })?;
-                        let fp = ctx
-                            .builder()
-                            .build_call(
-                                frameaddr_fn,
-                                &[i32_type.const_int(0, false).into()],
-                                "sjlj_fp",
-                            )
-                            .or_llvm_err()?
-                            .basic_value_or("frameaddress returned void")?;
-                        ctx.builder().build_store(jmp_buf_p, fp).or_llvm_err()?;
-                        // buf[2] = stacksave()
-                        let stacksave_fn =
-                            verum_llvm::intrinsics::Intrinsic::find("llvm.stacksave")
-                                .and_then(|i| i.get_declaration(&module, &[ptr_type.into()]))
-                                .ok_or_else(|| {
-                                    LlvmLoweringError::internal(
-                                        "llvm.stacksave intrinsic unavailable (sjlj setjmp)",
-                                    )
-                                })?;
-                        let sp = ctx
-                            .builder()
-                            .build_call(stacksave_fn, &[], "sjlj_sp")
-                            .or_llvm_err()?
-                            .basic_value_or("stacksave returned void")?;
-                        // sp_slot = &buf[2] (ptr-strided GEP → +2*sizeof(ptr))
-                        let sp_slot = unsafe {
-                            ctx.builder()
-                                .build_gep(
-                                    ptr_type,
-                                    jmp_buf_p,
-                                    &[i32_type.const_int(2, false)],
-                                    "sjlj_sp_slot",
-                                )
-                                .or_llvm_err()?
-                        };
-                        ctx.builder().build_store(sp_slot, sp).or_llvm_err()?;
-                        // The intrinsic itself (non-overloaded) → i32.
-                        let sjlj_setjmp_fn =
-                            verum_llvm::intrinsics::Intrinsic::find("llvm.eh.sjlj.setjmp")
-                                .and_then(|i| i.get_declaration(&module, &[]))
-                                .ok_or_else(|| {
-                                    LlvmLoweringError::internal(
-                                        "llvm.eh.sjlj.setjmp intrinsic unavailable",
-                                    )
-                                })?;
-                        let sjlj_setjmp_fn = super::error::get_or_declare_returns_twice_function(
-                            module,
-                            self.context,
-                            "llvm.eh.sjlj.setjmp",
-                            sjlj_setjmp_fn.get_type(),
-                        );
-                        ctx.builder()
-                            .build_call(sjlj_setjmp_fn, &[jmp_buf_p.into()], "setjmp_result")
-                            .or_llvm_err()?
-                            .basic_value_or("eh.sjlj.setjmp returned void")?
-                            .into_int_value()
-                    };
-
-                    // Compare setjmp result with 0
-                    let is_exception = ctx
-                        .builder()
-                        .build_int_compare(
-                            verum_llvm::IntPredicate::NE,
-                            setjmp_result,
-                            i32_type.const_zero(),
-                            "is_exception",
-                        )
-                        .or_llvm_err()?;
-
-                    // Branch: normal (0) → fallthrough, exception (non-zero) → handler
-                    ctx.builder()
-                        .build_conditional_branch(is_exception, handler_block, fallthrough_block)
-                        .or_llvm_err()?;
+                    branch_to_handler(&ctx, handler_block, fallthrough_block)?;
                 }
                 _ => {
                     // Regular instruction — lower normally
@@ -4778,7 +4757,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                         ctx.builder().set_current_debug_location(loc);
                     }
 
+                    ctx.emitting_unwind_cleanup = pending_cleanup.map(|_| ctx.llvm_context().bool_type().const_int(1, false));
                     lower_instruction_with_producers(&mut ctx, instr, &reaching_callables)?;
+                    ctx.emitting_unwind_cleanup = None;
 
                 }
             }

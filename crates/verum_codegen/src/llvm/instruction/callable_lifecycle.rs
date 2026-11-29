@@ -146,7 +146,7 @@ pub(super) fn adapter<'ctx>(ctx: &FunctionContext<'_, 'ctx>, producer: &super::s
     let ptr = ctx.types().ptr_type();
     if producer.owned_captures.is_none() { return Ok(ptr.const_null()); }
     let c = ctx.llvm_context();
-    let ty = c.void_type().fn_type(&[ptr.into(), c.bool_type().into()], false);
+    let ty = c.void_type().fn_type(&[ptr.into(), c.bool_type().into(), c.bool_type().into()], false);
     let f = ctx.get_module().add_function("verum.closure.ownership", ty, Some(verum_llvm::module::Linkage::Private));
     let mut issued = ctx.formation_context(f)?;
     let entry = c.append_basic_block(f, "entry");
@@ -162,6 +162,7 @@ pub(super) fn adapter<'ctx>(ctx: &FunctionContext<'_, 'ctx>, producer: &super::s
     retain(&issued, Reg(0))?;
     issued.builder().build_return(None).or_llvm_err()?;
     issued.position_at_end(decrement);
+    issued.emitting_unwind_cleanup = Some(f.get_nth_param(2).or_internal("callable cleanup policy")?.into_int_value());
     let expected = issued.producer_signature(producer)?;
     release(&mut issued, Reg(0), &expected)?;
     issued.builder().build_return(None).or_llvm_err()?;
@@ -184,8 +185,9 @@ pub(super) fn transition<'ctx>(ctx: &FunctionContext<'_, 'ctx>, value: BasicValu
     let done = c.append_basic_block(ctx.function(), "stored_callable_done");
     ctx.builder().build_conditional_branch(present, act, done).or_llvm_err()?;
     ctx.position_at_end(act);
-    let ty = c.void_type().fn_type(&[ptr.into(), c.bool_type().into()], false);
-    ctx.builder().build_indirect_call(ty, adapter, &[pointer.into(), c.bool_type().const_int(u64::from(increment), false).into()], "")
+    let ty = c.void_type().fn_type(&[ptr.into(), c.bool_type().into(), c.bool_type().into()], false);
+    let unwinding = ctx.emitting_unwind_cleanup.unwrap_or_else(|| c.bool_type().const_zero());
+    ctx.builder().build_indirect_call(ty, adapter, &[pointer.into(), c.bool_type().const_int(u64::from(increment), false).into(), unwinding.into()], "")
         .or_llvm_err()?;
     ctx.builder().build_unconditional_branch(done).or_llvm_err()?;
     ctx.position_at_end(done);

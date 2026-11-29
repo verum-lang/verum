@@ -415,11 +415,7 @@ pub(super) fn emit<'ctx>(
                     "DropTyped unsupported destructor receiver ABI".into(),
                 ));
             }
-            let call = ctx
-                .builder()
-                .build_call(target, &[argument.into()], "")
-                .or_llvm_err()?;
-            call.set_call_convention(target.get_call_conventions());
+            call_destructor(ctx, owner, target, argument)?;
             if storage_list {
                 // The source destructor retires the elements and their backing.
                 // The native allocator separately owns the descriptor itself.
@@ -492,5 +488,85 @@ pub(super) fn emit<'ctx>(
         .build_unconditional_branch(end)
         .or_llvm_err()?;
     ctx.builder().position_at_end(end);
+    Ok(())
+}
+
+fn call_destructor<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    owner: TypeId,
+    target: FunctionValue<'ctx>,
+    receiver: BasicValueEnum<'ctx>,
+) -> Result<()> {
+    let call = || -> Result<()> {
+        let site = ctx
+            .builder()
+            .build_call(target, &[receiver.into()], "")
+            .or_llvm_err()?;
+        site.set_call_convention(target.get_call_conventions());
+        Ok(())
+    };
+    let Some(unwinding) = ctx.emitting_unwind_cleanup else {
+        return call();
+    };
+    // A stored closure gets its mode from the active cleanup caller. Only an
+    // outstanding primary packet can turn a failing destructor into a diagnostic.
+    let block = |name| ctx.llvm_context().append_basic_block(ctx.function(), name);
+    let install = block("drop_protect");
+    let invoke = block("drop_invoke");
+    let report = block("drop_secondary");
+    let pop = block("drop_handler_pop");
+    let done = block("drop_resume");
+    ctx.builder()
+        .build_conditional_branch(unwinding, install, invoke)
+        .or_llvm_err()?;
+    ctx.position_at_end(install);
+    super::super::vbc_lowering::branch_to_handler(ctx, report, invoke)?;
+    ctx.position_at_end(invoke);
+    call()?;
+    ctx.builder()
+        .build_conditional_branch(unwinding, pop, done)
+        .or_llvm_err()?;
+    ctx.position_at_end(pop);
+    let pop_handler = super::super::error::get_or_declare_function(
+        ctx.get_module(),
+        "verum_exception_pop",
+        ctx.types().void_type().fn_type(&[], false),
+    );
+    ctx.builder()
+        .build_call(pop_handler, &[], "")
+        .or_llvm_err()?;
+    ctx.builder()
+        .build_unconditional_branch(done)
+        .or_llvm_err()?;
+    ctx.position_at_end(report);
+    let name = ctx
+        .vbc_module()
+        .or_internal("missing Drop declaration")?
+        .display_type_ref(&TypeRef::Concrete(owner));
+    let prefix = format!("Exception in Drop for {name} during unwind: ");
+    let literal = ctx
+        .builder()
+        .build_global_string_ptr(&prefix, "drop_diagnostic_prefix")
+        .or_llvm_err()?;
+    let length = ctx.types().i64_type().const_int(prefix.len() as u64, false);
+    let diagnostic = super::super::error::get_or_declare_function(
+        ctx.get_module(),
+        "verum_exception_report_secondary",
+        ctx.types().void_type().fn_type(
+            &[ctx.types().ptr_type().into(), ctx.types().i64_type().into()],
+            false,
+        ),
+    );
+    ctx.builder()
+        .build_call(
+            diagnostic,
+            &[literal.as_pointer_value().into(), length.into()],
+            "",
+        )
+        .or_llvm_err()?;
+    ctx.builder()
+        .build_unconditional_branch(done)
+        .or_llvm_err()?;
+    ctx.position_at_end(done);
     Ok(())
 }

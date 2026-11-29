@@ -264,6 +264,8 @@ pub struct FunctionContext<'a, 'ctx> {
 
     /// Stack of exception handlers for structured exception handling.
     exception_handlers: Vec<ExceptionHandler<'ctx>>,
+    /// Emitting a validated sequence of DropTyped instructions before rethrow.
+    pub(super) emitting_unwind_cleanup: Option<IntValue<'ctx>>,
 
     /// Pointer to the current exception value (allocated on first use).
 
@@ -906,6 +908,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             function_name: function_name.into(),
             cbgr_elimination_stats: CbgrEliminationStats::default(),
             exception_handlers: Vec::new(),
+            emitting_unwind_cleanup: None,
             alloca_mode: false,
             alloca_registers: HashMap::new(),
             alloca_register_types: HashMap::new(),
@@ -1035,6 +1038,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             function_name: function_name.into(),
             cbgr_elimination_stats: CbgrEliminationStats::default(),
             exception_handlers: Vec::new(),
+            emitting_unwind_cleanup: None,
             alloca_mode: false,
             alloca_registers: HashMap::new(),
             alloca_register_types: HashMap::new(),

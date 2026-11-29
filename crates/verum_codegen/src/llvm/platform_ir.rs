@@ -16378,6 +16378,7 @@ impl<'ctx> PlatformIR<'ctx> {
             i64_type.fn_type(&[], false),
         );
         read.set_linkage(verum_llvm::module::Linkage::Internal);
+        self.emit_secondary_exception_report(module, take_origin, read, unpack)?;
         let fields = ctx.struct_type(&[i64_type.into(); 4], false);
         let take = self.get_or_declare_fn(module, "verum_exception_take_panic", fields.fn_type(&[], false));
         if take.count_basic_blocks() == 0 {
@@ -16570,6 +16571,176 @@ impl<'ctx> PlatformIR<'ctx> {
             super::object_storage::release_os(ctx, &builder, module, packet, bytes)?;
             builder.build_return(None).or_llvm_err()?;
         }
+        Ok(())
+    }
+
+    /// Consume a second exception after a user destructor has unwound. The first
+    /// packet is held by its cleanup frame. Only runtime-issued panic packets
+    /// carry the provenance needed to extract Text and a source location.
+    fn emit_secondary_exception_report(
+        &self,
+        module: &Module<'ctx>,
+        take_origin: FunctionValue<'ctx>,
+        read: FunctionValue<'ctx>,
+        unpack: FunctionValue<'ctx>,
+    ) -> super::error::Result<()> {
+        let ctx = self.context;
+        let ptr = ctx.ptr_type(AddressSpace::default());
+        let word = ctx.i64_type();
+        let void = ctx.void_type();
+        let function = self.get_or_declare_fn(
+            module,
+            "verum_exception_report_secondary",
+            void.fn_type(&[ptr.into(), word.into()], false),
+        );
+        function.set_linkage(verum_llvm::module::Linkage::Internal);
+        if function.count_basic_blocks() != 0 {
+            return Ok(());
+        }
+        let b = ctx.create_builder();
+        let block = |name| ctx.append_basic_block(function, name);
+        b.position_at_end(block("entry"));
+        let write = self.get_or_declare_fn(
+            module,
+            "write_stderr",
+            void.fn_type(&[ptr.into(), word.into()], false),
+        );
+        let number = self.get_or_declare_fn(
+            module,
+            "write_stderr_int",
+            void.fn_type(&[word.into()], false),
+        );
+        let bytes = self.get_or_declare_fn(
+            module,
+            "verum_text_get_ptr",
+            ptr.fn_type(&[word.into()], false),
+        );
+        let length = self.get_or_declare_fn(
+            module,
+            "verum_text_byte_len",
+            word.fn_type(&[word.into()], false),
+        );
+        let free = self.get_or_declare_fn(
+            module,
+            "verum_text_free",
+            void.fn_type(&[word.into()], false),
+        );
+        let literal = |text: &str| -> super::error::Result<()> {
+            let value = b
+                .build_global_string_ptr(text, "secondary_text")
+                .or_llvm_err()?;
+            b.build_call(
+                write,
+                &[
+                    value.as_pointer_value().into(),
+                    word.const_int(text.len() as u64, false).into(),
+                ],
+                "",
+            )
+            .or_llvm_err()?;
+            Ok(())
+        };
+        let print_text =
+            |value: BasicValueEnum<'ctx>, len: BasicValueEnum<'ctx>| -> super::error::Result<()> {
+                let data = b
+                    .build_call(bytes, &[value.into()], "text_data")
+                    .or_llvm_err()?
+                    .basic_value_or("Text data")?;
+                b.build_call(write, &[data.into(), len.into()], "")
+                    .or_llvm_err()?;
+                Ok(())
+            };
+        let origin = b
+            .build_call(take_origin, &[], "origin")
+            .or_llvm_err()?
+            .basic_value_or("exception origin")?
+            .into_int_value();
+        let value = b
+            .build_call(read, &[], "value")
+            .or_llvm_err()?
+            .basic_value_or("exception value")?;
+        let prefix = function.get_nth_param(0).or_internal("Drop name")?;
+        let len = function.get_nth_param(1).or_internal("Drop name length")?;
+        b.build_call(write, &[prefix.into(), len.into()], "")
+            .or_llvm_err()?;
+        let raw = block("raw_throw");
+        let panic = block("issued_panic");
+        let bad = block("invalid_origin");
+        let end = block("done");
+        b.build_switch(
+            origin,
+            bad,
+            &[
+                (ctx.i8_type().const_int(Self::EXCEPTION_RAW, false), raw),
+                (
+                    ctx.i8_type()
+                        .const_int(Self::EXCEPTION_RUNTIME_PANIC, false),
+                    panic,
+                ),
+                (
+                    ctx.i8_type()
+                        .const_int(Self::EXCEPTION_LOCATED_PANIC, false),
+                    panic,
+                ),
+            ],
+        )
+        .or_llvm_err()?;
+        b.position_at_end(bad);
+        let trap = self.get_or_declare_fn(module, "llvm.trap", void.fn_type(&[], false));
+        b.build_call(trap, &[], "").or_llvm_err()?;
+        b.build_unreachable().or_llvm_err()?;
+        b.position_at_end(raw);
+        literal("raw throw, payload word ")?;
+        b.build_call(number, &[value.into()], "").or_llvm_err()?;
+        b.build_unconditional_branch(end).or_llvm_err()?;
+        b.position_at_end(panic);
+        let fields = b
+            .build_call(unpack, &[value.into(), origin.into()], "panic")
+            .or_llvm_err()?
+            .basic_value_or("panic fields")?
+            .into_struct_value();
+        let message = b.build_extract_value(fields, 0, "message").or_llvm_err()?;
+        let file = b.build_extract_value(fields, 1, "file").or_llvm_err()?;
+        let message_len = b
+            .build_call(length, &[message.into()], "message_len")
+            .or_llvm_err()?
+            .basic_value_or("message length")?;
+        print_text(message, message_len)?;
+        let file_len = b
+            .build_call(length, &[file.into()], "file_len")
+            .or_llvm_err()?
+            .basic_value_or("file length")?;
+        let has_file = b
+            .build_int_compare(
+                IntPredicate::NE,
+                file_len.into_int_value(),
+                word.const_zero(),
+                "has_file",
+            )
+            .or_llvm_err()?;
+        let location = block("location");
+        let release = block("release");
+        b.build_conditional_branch(has_file, location, release)
+            .or_llvm_err()?;
+        b.position_at_end(location);
+        literal(" at ")?;
+        print_text(file, file_len)?;
+        for index in 2..4 {
+            literal(":")?;
+            let position = b
+                .build_extract_value(fields, index, "position")
+                .or_llvm_err()?;
+            b.build_call(number, &[position.into()], "").or_llvm_err()?;
+        }
+        b.build_unconditional_branch(release).or_llvm_err()?;
+        b.position_at_end(release);
+        for text in [message, file] {
+            b.build_call(free, &[text.into()], "").or_llvm_err()?;
+        }
+        b.build_unconditional_branch(end).or_llvm_err()?;
+        b.position_at_end(end);
+        literal("\n")?;
+        b.build_return(None).or_llvm_err()?;
         Ok(())
     }
 
