@@ -7578,7 +7578,7 @@ mod tests {
     /// (non-zero-length) bytecode body.  When `stdlib_bootstrap`
     /// processes `implement Hasher for DefaultHasher`,
     /// `generate_default_protocol_methods` queues `DefaultHasher.write_int`
-    /// and `DefaultHasher.write_byte` (default bodies on the Hasher
+    /// and `DefaultHasher.write` (default bodies on the Hasher
     /// protocol that DefaultHasher does NOT override) into
     /// `pending_default_methods`.  `compile_pending_default_methods`
     /// MUST then run before module finalisation so each queued
@@ -7606,11 +7606,11 @@ mod tests {
         let required = [
             (
                 "DefaultHasher.write_int",
-                "Hasher.write_int default — DefaultHasher overrides only `write`",
+                "Hasher.write_int default — DefaultHasher supplies the byte update",
             ),
             (
-                "DefaultHasher.write_byte",
-                "Hasher.write_byte default — DefaultHasher overrides only `write`",
+                "DefaultHasher.write",
+                "Hasher.write default — DefaultHasher supplies the byte update",
             ),
         ];
         let mut missing: Vec<&'static str> = Vec::new();

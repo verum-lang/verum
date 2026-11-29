@@ -454,14 +454,6 @@ fn test_hash_different_values() {
 type HashBytes is { count: Int, bytes: Int };
 
 implement Hasher for HashBytes {
-    fn write(&mut self, bytes: &[Byte]) {
-        let mut i = 0;
-        while i < bytes.len() {
-            self.write_byte(bytes[i]);
-            i = i + 1;
-        }
-    }
-
     fn write_byte(&mut self, byte: Byte) {
         self.bytes = (self.bytes << 8) | (byte as Int);
         self.count = self.count + 1;

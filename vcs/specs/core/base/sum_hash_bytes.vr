@@ -7,16 +7,12 @@ module sum_hash_bytes;
 
 mount core.base.maybe.Maybe;
 mount core.base.result.Result;
-mount core.base.protocols.{Hash, Hasher};
+mount core.base.protocols.{DefaultHasher, Hash, Hasher};
 
 type Recorder is { state: Int };
 implement Hasher for Recorder {
-    fn write(&mut self, bytes: &[Byte]) {
-        let mut index = 0;
-        while index < bytes.len() {
-            self.state = self.state * 257 + (bytes[index] as Int);
-            index += 1;
-        }
+    fn write_byte(&mut self, byte: Byte) {
+        self.state = self.state * 257 + (byte as Int);
     }
     fn finish(&self) -> Int { self.state }
 }
@@ -27,6 +23,20 @@ implement Hash for Payload {
 }
 
 fn main() {
+    let mut bulk = Recorder { state: 0 };
+    let octets: [Byte; 3] = [128, 0, 255];
+    bulk.write(&octets);
+    assert(bulk.finish() == (128 * 257 * 257 + 255));
+    let mut fx = DefaultHasher.new();
+    fx.write(&octets);
+    assert(fx.finish() == -3030304796389489349);
+    let mut word = Recorder { state: 0 };
+    word.write_int(0x0102030405060708);
+    let mut bytes = Recorder { state: 0 };
+    let little_endian: [Byte; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
+    bytes.write(&little_endian);
+    assert(word.finish() == bytes.finish());
+
     let absent: Maybe<Payload> = Maybe.None;
     let present: Maybe<Payload> = Maybe.Some(Payload { byte: 11 });
     let ok: Result<Payload, Payload> = Result.Ok(Payload { byte: 12 });
