@@ -13,4 +13,11 @@ fn wal_positions_are_ordered_across_the_signed_boundary() {
     assert(!last.follows(&last));
 }
 
+@test
+fn wal_positions_format_as_two_unpadded_uppercase_words() {
+    assert_eq(Lsn.zero().format(), "0/0");
+    assert_eq(Lsn.from_int(0xAB0000000C).format(), "AB/C");
+    assert_eq(Lsn.from_int(-1).format(), "FFFFFFFF/FFFFFFFF");
+}
+
 fn main() {}
