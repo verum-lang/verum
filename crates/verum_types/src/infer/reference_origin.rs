@@ -1861,6 +1861,16 @@ impl TypeChecker {
             let place = unparen(expr);
             match &place.kind {
                 ExprKind::Path(path) => self.ctx.env.record_source(path.as_ident()?.as_str(), false)?,
+                ExprKind::Unary { op: UnOp::Deref, expr: reference } => {
+                    // A built-in exclusive reborrow designates the same slot.
+                    // A user-defined DerefMut can select different storage.
+                    let reference = unparen(reference);
+                    let ty = self.type_registry.lookup_expr(reference.span)?;
+                    let Type::Reference { mutable: true, inner: pointee } =
+                        self.place_reference_head(ty, reference.span).ok()? else { return None; };
+                    if !self.types_equivalent(&pointee, &inner) { return None; }
+                    self.reference_result_origin(reference)?
+                }
                 ExprKind::Field { expr: owner, field } => {
                     let (mut origin, ty) = self.call_input_place(owner)?;
                     let field_ty = self.lookup_field_type(&self.record_conversion_head(&ty), &field.name)?;

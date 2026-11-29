@@ -293,6 +293,50 @@ fn typed_raw_stores_retain_the_value_in_the_addressed_record_field() {
 }
 
 #[test]
+fn an_exchange_through_an_exclusive_reborrow_keeps_old_and_new_loans_separate() {
+    let exchange = r#"fn exchange<T>(slot:&mut T, value:T)->T { @intrinsic("replace",slot,value) }"#;
+    for (previous, replacement, result, escapes) in [
+        ("input", "input", "old", false),
+        ("&short", "input", "old", true),
+        ("input", "&short", "old", false),
+        ("input", "&short", "slot", true),
+    ] {
+        let caller = format!(r#"fn read(input:&Int)->Payload {{
+            let short=7;
+            let mut slot=Payload{{ptr:{previous},marker:1}};
+            let destination=&mut slot;
+            let old=exchange(&mut *destination,Payload{{ptr:{replacement},marker:2}});
+            {result}
+        }}"#);
+        let errors = diagnostics(exchange, &caller);
+        if escapes {
+            assert!(errors.iter().any(|error| error.contains("short") && error.contains("does not live long enough")),
+                "{caller}: {errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{caller}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn an_exchange_through_a_user_dereference_cannot_erase_the_inner_loan() {
+    let declarations = r#"
+        type Deref is protocol { type Target; fn deref(&self)->&Self.Target; };
+        type DerefMut is protocol { type Target; fn deref_mut(&mut self)->&mut Self.Target; };
+        type Holder is { item:Payload };
+        implement Deref for Holder { type Target=Payload; fn deref(&self)->&Payload { &self.item } }
+        implement DerefMut for Holder { type Target=Payload; fn deref_mut(&mut self)->&mut Payload { &mut self.item } }
+        fn exchange<T>(slot:&mut T, value:T)->T { @intrinsic("replace",slot,value) }
+    "#;
+    assert!(diagnostics(declarations, "").is_empty());
+    let errors = diagnostics(declarations, r#"fn escape(input:&Int)->Payload {
+        let short=7; let mut holder=Holder{item:Payload{ptr:&short,marker:1}};
+        exchange(&mut *holder,Payload{ptr:input,marker:2})
+    }"#);
+    assert!(errors.iter().any(|error| error.contains("does not live long enough")), "{errors:?}");
+}
+
+#[test]
 fn a_raw_pointer_argument_cannot_hide_writes_by_an_opaque_callee() {
     let declarations = r#"type Pair is { public left:&Int, public right:&Int };
         fn exchange<T>(slot:&mut T, value:T)->T { @intrinsic("replace",slot,value) }
