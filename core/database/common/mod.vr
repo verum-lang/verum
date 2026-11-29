@@ -46,6 +46,8 @@
 )
 module core.database.common;
 
+public(in core.database) module actor;
+
 public module error;
 public module arena;
 public module types;

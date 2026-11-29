@@ -1,0 +1,35 @@
+module core.database.common.actor;
+
+mount core.async.channel.RecvError;
+mount core.async.task.JoinHandle;
+mount core.database.common.error.DbError;
+
+public(in core.database) type ShutdownFailure is ReplyClosed | WorkerFailed;
+
+implement ShutdownFailure {
+    public(in core.database) fn operation(&self) -> Text {
+        match self {
+            ReplyClosed => "close reply",
+            WorkerFailed => "close: worker join",
+        }
+    }
+}
+
+// Only the acknowledged caller may consume the worker's one completion.
+public(in core.database) async fn finish_shutdown(
+    worker: JoinHandle<()>,
+    received: Result<Result<(), DbError>, RecvError>,
+) -> Result<Result<(), DbError>, ShutdownFailure> {
+    let reply = match received {
+        Result.Ok(reply) => reply,
+        Result.Err(_) => return Result.Err(ShutdownFailure.ReplyClosed),
+    };
+    let joined = worker.await;
+    match reply {
+        Result.Err(error) => Result.Ok(Result.Err(error)),
+        Result.Ok(()) => match joined {
+            Result.Ok(()) => Result.Ok(Result.Ok(())),
+            Result.Err(_) => Result.Err(ShutdownFailure.WorkerFailed),
+        },
+    }
+}

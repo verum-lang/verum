@@ -1,0 +1,45 @@
+mount core.async.channel.RecvError;
+mount core.async.executor.AsyncRuntime;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type ShutdownWorker is { ready: Bool };
+implement Send for ShutdownWorker {}
+implement Future for ShutdownWorker {
+    type Output = ();
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> { if self.ready { Poll.Ready(()) } else { Poll.Pending } }
+}
+mount core.database.common.error.DbError;
+
+async fn probe_shutdown(acknowledged: Bool, completed: Bool) -> Int {
+    let runtime = AsyncRuntime.new();
+    let worker = runtime.spawn(ShutdownWorker { ready: true });
+    let other = worker;
+    if !completed { worker.cancel(); }
+    if runtime.run_until_idle() != 1 { return -10; }
+
+    let reply: Result<(), DbError> = if acknowledged { Result.Ok(()) }
+                                     else { Result.Err(DbError.Cancelled) };
+    let delivered: Result<Result<(), DbError>, RecvError> = Result.Ok(reply);
+    let result = finish_shutdown(worker, delivered).await;
+    match result {
+        Result.Ok(Result.Ok(())) if acknowledged && completed => {},
+        Result.Ok(Result.Err(DbError.Cancelled)) if !acknowledged => {},
+        Result.Err(ShutdownFailure.WorkerFailed) if acknowledged && !completed => {},
+        _ => return -1,
+    }
+    // Both handles carry the same Task. A second poll would panic.
+    let missing: Result<Result<(), DbError>, RecvError> = Result.Err(RecvError);
+    match finish_shutdown(other, missing).await {
+        Result.Err(ShutdownFailure.ReplyClosed) => 73,
+        _ => -2,
+    }
+}
+
+async fn probe_shutdown_outcomes() -> Int {
+    if probe_shutdown(true, true).await != 73 { return -1; }
+    if probe_shutdown(true, false).await != 73 { return -2; }
+    if probe_shutdown(false, true).await != 73 { return -3; }
+    probe_shutdown(false, false).await
+}
