@@ -2,6 +2,14 @@
 mod selected_stdlib;
 
 pub fn module() -> verum_vbc::VbcModule {
+    compile(include_str!("context_slots.vr"), &[])
+}
+
+pub fn forked_module() -> verum_vbc::VbcModule {
+    compile(include_str!("context_forked.vr"), &[("async/executor.vr", "with_forked_env")])
+}
+
+fn compile(program: &str, providers: &[(&str, &str)]) -> verum_vbc::VbcModule {
     use verum_ast::FileId;
     use verum_fast_parser::FastParser;
     use verum_vbc::codegen::{ItemFailurePolicy, VbcCodegen};
@@ -16,15 +24,17 @@ pub fn module() -> verum_vbc::VbcModule {
             "SysContextError CONTEXT_STACK_DEPTH ctx_get ctx_set ctx_clear ctx_has ctx_push_frame ctx_pop_frame __ctx_slot_get_pointer __ctx_slot_set_pointer __ctx_slot_clear_raw __ctx_frame_push_raw __ctx_frame_pop_raw",
         ),
     ];
-    let mut units: verum_common::List<_> = selection
+    let mut units: verum_common::List<_> = providers
         .iter()
+        .chain(&selection)
         .enumerate()
         .map(|(index, (path, names))| selected_stdlib::source_unit(path, names, index))
         .collect();
-    let test = FastParser::new()
-        .parse_module_str(include_str!("context_slots.vr"), FileId::new(10))
-        .unwrap();
-    units.last_mut().unwrap().items.extend(test.items);
+    for (index, source) in [include_str!("context_slot_io.vr"), program].into_iter().enumerate() {
+        let file = FileId::new((units.len() + index + 1) as u32);
+        let test = FastParser::new().parse_module_str(source, file).unwrap();
+        units.last_mut().unwrap().items.extend(test.items);
+    }
     let sources: verum_common::List<_> = units.iter().collect();
     let mut generator = VbcCodegen::new();
     generator.initialize();

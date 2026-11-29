@@ -3,17 +3,6 @@ type Reading is { value: Int };
 implement Counter for Reading { fn number(&self) -> Int { self.value } }
 fn observe() -> Int using [Counter] { Counter.number() }
 
-fn read_slot(slot: UInt8) -> Int {
-    match ctx_get(slot) {
-        Maybe.Some(pointer) => pointer as Int,
-        Maybe.None => 0,
-    }
-}
-
-fn write_slot(slot: UInt8, value: Int) {
-    ctx_set(slot, unsafe { value as &unsafe Byte });
-}
-
 fn use_context_pointer() -> Int {
     let mut reading = Reading { value: 17 };
     let slot = 18 as UInt8;

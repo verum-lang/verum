@@ -1,0 +1,10 @@
+fn read_slot(slot: UInt8) -> Int {
+    match ctx_get(slot) {
+        Maybe.Some(pointer) => pointer as Int,
+        Maybe.None => 0,
+    }
+}
+
+fn write_slot(slot: UInt8, value: Int) {
+    ctx_set(slot, unsafe { value as &unsafe Byte });
+}

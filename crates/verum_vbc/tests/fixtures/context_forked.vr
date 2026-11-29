@@ -1,0 +1,52 @@
+mount core.async.executor.with_forked_env;
+
+fn check_forked_context() -> Int {
+    let slot = 21 as UInt8;
+    write_slot(slot, 19);
+    let inherited = with_forked_env(|| {
+        let prior = read_slot(21 as UInt8);
+        write_slot(21 as UInt8, 41);
+        prior
+    });
+    if inherited != 19 { return 22; }
+    if read_slot(slot) != 19 { return 23; }
+    let caught = try {
+        with_forked_env(|| -> Int {
+            write_slot(21 as UInt8, 43);
+            panic("child context failed")
+        });
+        false
+    } recover |_| { true };
+    let restored = read_slot(slot);
+    ctx_clear(slot);
+    if !caught { return 24; }
+    if restored != 19 { return 25; }
+    0
+}
+
+fn main() -> Int {
+    let failed = check_forked_context();
+    if failed != 0 { return failed; }
+    let last = 255 as UInt8;
+    write_slot(last, 42);
+    let mut depth = 1;
+    while depth <= CONTEXT_STACK_DEPTH {
+        if ctx_push_frame() is Result.Err(_) { return 26; }
+        write_slot(last, depth);
+        depth += 1;
+    }
+    let refused = try {
+        with_forked_env(|| { write_slot(255 as UInt8, 99); });
+        false
+    } recover |_| { true };
+    if !refused || read_slot(last) != CONTEXT_STACK_DEPTH { return 21; }
+    let mut expected = CONTEXT_STACK_DEPTH;
+    while expected > 0 {
+        if read_slot(last) != expected { return 27; }
+        ctx_pop_frame();
+        expected -= 1;
+    }
+    if read_slot(last) != 42 { return 28; }
+    ctx_clear(last);
+    73
+}

@@ -26,6 +26,18 @@ fn slots_and_lexical_providers_share_inherited_context_frames() {
 }
 
 #[test]
+fn forked_context_restores_the_parent_after_return_panic_and_overflow() {
+    let source = fixture::forked_module();
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let loaded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [source, loaded] {
+        let entry = module.find_function_by_name("core.sys.common.main").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
 fn numeric_slots_execute_on_2_71_and_require_their_original_minor() {
     let mut bytes = verum_vbc::serialize::serialize_module(&fixture::numeric_module()).unwrap();
     bytes[6..8].copy_from_slice(&71u16.to_le_bytes());
