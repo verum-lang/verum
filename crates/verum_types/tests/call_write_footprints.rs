@@ -1770,3 +1770,28 @@ fn appending_an_opaque_return_cannot_invalidate_its_source_operand() {
     let refused = registered_errors([("core.collections.list", list_with_push()), ("consumer", escaping.into())]);
     assert!(refused.iter().any(|e| e.contains("value") && e.contains("does not live long enough")), "{refused:?}");
 }
+
+#[test]
+fn factory_results_keep_the_origin_of_each_stored_value() {
+    let slots = "type Deque<T> is { head:Int };
+        unsafe fn place<T>(value:T, output:&mut Deque<T>, index:Int) {
+            @intrinsic(\"deque_storage_write\",output,index,value)
+        }";
+    for (caller, accepted) in [
+        ("fn collect<T>(mut out:Deque<T>, value:T)->Deque<T> {
+            unsafe {place((|item:T| item)(value), &mut out, 0);} out }", true),
+        ("fn collect<T,F:fn()->T>(mut out:Deque<T>, make:F)->Deque<T> {
+            unsafe {place(make(), &mut out, 0);} out }", true),
+        ("fn escape(mut out:Deque<&Int>)->Deque<&Int> { let short=3;
+            let borrowed=&short; let make:fn()->&Int=|| borrowed;
+            unsafe {place(make(), &mut out, 0);} out }", false),
+    ] {
+        let found = module_errors("core.collections.deque", &format!("{slots} {caller}"));
+        if accepted {
+            assert!(found.is_empty(), "{caller}: {found:?}");
+        } else {
+            assert!(found.iter().any(|error| error.contains("short")
+                && error.contains("does not live long enough")), "{found:?}");
+        }
+    }
+}

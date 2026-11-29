@@ -1016,10 +1016,16 @@ impl TypeChecker {
             }
             self.collect_evaluated_operand_origins(receiver, &mut found);
         }
-        // A caller-supplied value of a rigid callable type can re-expose
-        // loans in its environment and in its inputs. These were observed
-        // when each operand was evaluated, before any later argument wrote.
-        let quantified_callable = callable.is_some_and(|operation| {
+        // A quantified callback may carry its observed environment. A structural
+        // closure with no captures can only forward its observed inputs. An
+        // erased function value needs separate evidence about its producer.
+        let closed_inputs = callable.is_some_and(|operation| {
+            if matches!(unparen(operation).kind, ExprKind::Closure { .. })
+                && self.callable_has_closed_environment(operation)
+            {
+                return params.is_some_and(|parameters| parameters.iter().all(|parameter|
+                    parameter.reference_parts().is_none()));
+            }
             let Some(Type::Var(variable)) = self.observed_operand_type(operation) else { return false; };
             let Some(Type::Function { contexts, params, .. }) = self.unifier.rigid_fn_bound_ref(variable)
                 else { return false; };
@@ -1027,7 +1033,7 @@ impl TypeChecker {
                 && params.iter().all(|param| param.reference_parts().is_none())
                 && self.observed_known_owned_payload(operation)
         });
-        let complete = (self.type_registry.constructed_value(span).is_some() || quantified_callable)
+        let complete = (self.type_registry.constructed_value(span).is_some() || closed_inputs)
             && args.iter().all(|argument| self.operand_has_complete_payload(argument));
         self.record_owned_value_origins(span, Some(found), complete);
         Ok(())
