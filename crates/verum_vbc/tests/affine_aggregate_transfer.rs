@@ -383,3 +383,28 @@ fn a_direct_spawn_moves_an_owned_argument_and_observes_a_borrowed_one() {
         assert_eq!(run(source, bootstrap), 77);
     }
 }
+
+#[test]
+fn destructuring_the_only_affine_field_moves_cleanup_to_the_returned_owner() {
+    let body = r#"
+        type Wrapped<T> is { item: T };
+        implement<T> Wrapped<T> {
+            fn unwrap(self) -> T { let Wrapped { item } = self; item }
+        }
+        fn probe() -> Int {
+            let mut counter = Count { value: 0 };
+            {
+                let held: Wrapped<Handle> = Wrapped { item: Handle { counter: &mut counter, digit: 7 } };
+                let moved: Handle = held.unwrap();
+                if counter.value != 0 { return 99; }
+            }
+            counter.value
+        }"#;
+    let source = compile(body, true);
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    for module in [source, wire] {
+        let probe = module.find_function_by_name("aggregate_transfer.probe").unwrap();
+        let value = Interpreter::try_new_validated(Arc::new(module)).unwrap().execute_function(probe).unwrap();
+        assert_eq!(value.try_as_i64(), Some(7));
+    }
+}

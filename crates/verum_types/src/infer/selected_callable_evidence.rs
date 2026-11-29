@@ -8,6 +8,9 @@ impl CallInstance {
         for parameter in &mut self.parameters {
             *parameter = matcher.apply(parameter);
         }
+        for (_, captures) in &mut self.environments {
+            for capture in captures { *capture = matcher.apply(capture); }
+        }
         if let Some(result) = &mut self.result {
             *result = matcher.apply(result);
         }
@@ -22,6 +25,7 @@ impl TypeChecker {
         &self,
         span: Span,
         receiver_site: Option<Span>,
+        arguments: &[Span],
         retire_result: bool,
     ) -> Option<CallObligation> {
         use verum_ast::FunctionParamKind;
@@ -57,6 +61,8 @@ impl TypeChecker {
             .map(|ty| self.unifier.apply(ty));
         let instance = CallInstance {
             parameters: params,
+            environments: arguments.iter().enumerate().filter_map(|(index, site)|
+                self.source_type_registration.callable_inputs.get(site).and_then(Option::as_ref).cloned().map(|captures| (index, captures))).collect(),
             result: Some(*return_type),
             receiver,
         };
@@ -137,7 +143,8 @@ impl TypeChecker {
         &mut self,
         expression: &Expr,
     ) -> bool {
-        if self.source_type_registration.checking_callable_evidence { return false; }
+        if self.source_type_registration.checking_callable_evidence
+            && self.source_type_registration.nested_callable_calls.is_none() { return false; }
         let mut pending = List::new();
         if !self.synchronous_cleanup(ScopeCleanup::for_expression(&self.cfg_evaluator, expression), None, Some(&mut pending)) { return false; }
         let local = self.property_inferrer.infer_local_operations(expression);
@@ -151,6 +158,9 @@ impl TypeChecker {
         if calls.bound.may_be_async() || pending.is_empty() {
             return false;
         }
+        if self.source_type_registration.checking_callable_evidence {
+            return self.defer_nested_callable_calls(pending);
+        }
         let selected_sites: List<_> = pending.iter().map(|call| (call.span, call.target.clone())).collect();
         if !self.prove_synchronous_calls(pending) { return false; }
         for (span, target) in selected_sites {
@@ -159,14 +169,27 @@ impl TypeChecker {
         true
     }
 
+    fn defer_nested_callable_calls(&mut self, calls: List<CallObligation>) -> bool {
+        let Some(nested) = &mut self.source_type_registration.nested_callable_calls else { return false; };
+        if calls.len() > MAX_SOURCE_CALL_STEPS.saturating_sub(nested.len()) { return false; }
+        nested.extend(calls);
+        true
+    }
+
     /// Taking a named function as a value needs the same checked body as a
     /// closure calling it. A lexical function parameter has no source identity.
     pub(in crate::infer) fn check_named_callable_contract(
-        &self,
+        &mut self,
         scheme: &crate::TypeScheme,
         span: Span,
         value: &mut crate::context::InstantiatedScheme,
     ) -> crate::Result<()> {
+        if !span.is_empty() && self.source_type_registration.direct_callee != Some(span)
+            && scheme.callable_source.as_ref().is_some_and(|(_, declaration)| declaration.params.iter().all(
+                |p| matches!(p.kind, verum_ast::FunctionParamKind::Regular { .. })))
+        {
+            self.source_type_registration.observe_callable_inputs(span, Some(List::new()));
+        }
         let Type::Function {
             params,
             return_type,
@@ -179,7 +202,8 @@ impl TypeChecker {
         };
         if *property_requirement != PropertyRequirement::Unrestricted
             || span.is_empty()
-            || self.source_type_registration.checking_callable_evidence
+            || (self.source_type_registration.checking_callable_evidence
+                && self.source_type_registration.nested_callable_calls.is_none())
             || self.source_type_registration.direct_callee == Some(span)
         {
             return Ok(());
@@ -195,6 +219,7 @@ impl TypeChecker {
         };
         let mut instance = CallInstance {
             parameters: params.clone(),
+            environments: List::new(),
             result: Some(return_type.as_ref().clone()),
             receiver: None,
         };
@@ -247,7 +272,13 @@ impl TypeChecker {
             instance,
             retire_result: false,
         };
-        if self.prove_synchronous_calls(List::from_single(selected)) {
+        let calls = List::from_single(selected);
+        let proven = if self.source_type_registration.checking_callable_evidence {
+            self.defer_nested_callable_calls(calls)
+        } else {
+            self.prove_synchronous_calls(calls)
+        };
+        if proven {
             *property_requirement = PropertyRequirement::source_callable(false);
         }
         Ok(())
@@ -259,7 +290,7 @@ impl TypeChecker {
         ));
         let mut prepared: Map<Text, TypeChecker> = Map::new();
         let mut visited: Map<_, (SourceFunction, List<(CallInstance, bool)>)> = Map::new();
-        let mut checked_implementations = Set::new();
+        let mut nested_calls: Map<_, List<CallObligation>> = Map::new();
         let mut remaining = MAX_SOURCE_CALL_STEPS;
         while let Some(CallObligation {
             target: (owner, declaration),
@@ -282,6 +313,8 @@ impl TypeChecker {
                 continue;
             }
             if has_implicit_call_computation(&declaration) || declaration.body.is_none() {
+                tracing::debug!(target: "verum_types::callable_contract", %owner, name = %declaration.name.name,
+                    "selected declaration has no explicit synchronous body");
                 return false;
             }
             if !prepared.contains_key(&owner) {
@@ -300,45 +333,42 @@ impl TypeChecker {
             // Checking the same syntax twice creates distinct inference
             // variables at its call spans. Keep the original selected targets
             // and apply each new concrete instance to those checked types.
-            let checked = match (&item.kind, selected.member) {
-                _ if visited.contains_key(&key) => Ok(()),
-                (ItemKind::Impl(implementation), Some(_))
-                    if matches!(implementation.kind, verum_ast::decl::ImplKind::Inherent(_)) =>
-                {
-                    let Some(item) = selected.inherent_method_item() else {
-                        return false;
-                    };
-                    checker.check_item(&item)
-                }
-                (ItemKind::Impl(implementation), _) => {
-                    // Protocol conformance and its published identity belong to the
-                    // complete implementation, including its associated types.
-                    if checked_implementations.insert((owner.clone(), selected.item)) {
-                        let Some(next) = remaining.checked_sub(implementation.items.len()) else {
-                            return false;
-                        };
-                        remaining = next;
-                        checker.check_item(item)
-                    } else {
-                        Ok(())
-                    }
-                }
-                _ => checker.check_item(item),
+            let method = match &item.kind {
+                ItemKind::Impl(implementation) if matches!(implementation.kind, verum_ast::decl::ImplKind::Inherent(_))
+                    => selected.member,
+                _ => None,
             };
-            if checked.is_err()
-                || !checker.take_deferred_errors().is_empty()
-                || !checker.diagnostic_sources().is_empty()
-                || checker
-                    .diagnostics()
-                    .iter()
-                    .any(|diagnostic| diagnostic.is_error())
-            {
-                return false;
+            let checked_item = (owner.clone(), selected.item, method);
+            if !nested_calls.contains_key(&checked_item) {
+                checker.source_type_registration.nested_callable_calls = Some(List::new());
+                let checked = if method.is_some() {
+                    let Some(item) = selected.inherent_method_item() else { return false; };
+                    checker.check_item(&item)
+                } else {
+                    // Protocol conformance includes every member and associated type.
+                    if let ItemKind::Impl(implementation) = &item.kind {
+                        let Some(next) = remaining.checked_sub(implementation.items.len()) else { return false; };
+                        remaining = next;
+                    }
+                    checker.check_item(item)
+                };
+                let deferred = checker.take_deferred_errors();
+                if checked.is_err() || !deferred.is_empty() || !checker.diagnostic_sources().is_empty()
+                    || checker.diagnostics().iter().any(|diagnostic| diagnostic.is_error())
+                {
+                    tracing::debug!(target: "verum_types::callable_contract", %owner, name = %declaration.name.name,
+                        error = ?checked.as_ref().err().or_else(|| deferred.first()).or_else(|| checker.diagnostic_sources().first()),
+                        "selected declaration failed ordinary body checking");
+                    return false;
+                }
+                nested_calls.insert(checked_item.clone(), checker.source_type_registration.nested_callable_calls
+                    .take().expect("the selected body owns its nested call obligations"));
             }
             if !checker.collect_callable_evidence(
                 &declaration,
                 &specialization.0,
                 retire_result,
+                &nested_calls[&checked_item],
                 &mut pending,
             ) {
                 tracing::debug!(target: "verum_types::callable_contract", %owner, name = %declaration.name.name,
@@ -354,16 +384,47 @@ impl TypeChecker {
         true
     }
 
+    /// Destructuring an owned record with one affine field transfers that
+    /// field into the return value. The selected body has no remaining owner
+    /// to retire until the returned value's own consumer reaches its boundary.
+    fn returns_entire_affine_field(&mut self, function: &FunctionDecl, instance: &CallInstance) -> bool {
+        let [parameter] = function.params.as_slice() else { return false; };
+        let Some(receiver) = &instance.receiver else { return false; };
+        if !matches!(parameter.kind, verum_ast::FunctionParamKind::SelfValue | verum_ast::FunctionParamKind::SelfOwn)
+            || !self.type_contains_affine(receiver)
+            || !self.write_value_has_no_selected_drop(receiver, function.span) { return false; }
+        let Some(verum_ast::FunctionBody::Block(block)) = &function.body else { return false; };
+        let [statement] = block.stmts.as_slice() else { return false; };
+        let verum_ast::StmtKind::Let { pattern, value: Some(value), .. } = &statement.kind else { return false; };
+        if !statement.attributes.is_empty() || !matches!(&value.kind, ExprKind::Path(path)
+            if matches!(path.segments.as_slice(), [verum_ast::PathSegment::SelfValue])) { return false; }
+        let PatternKind::Record { fields, .. } = &pattern.kind else { return false; };
+        let [field] = fields.as_slice() else { return false; };
+        let name = match &field.pattern {
+            None => &field.name.name,
+            Some(pat) => match &pat.kind {
+                PatternKind::Ident { name, by_ref: false, subpattern: None, .. } => &name.name,
+                _ => return false,
+            }
+        };
+        let Some(Expr { kind: ExprKind::Path(result), .. }) = block.expr.as_deref() else { return false; };
+        let Some(Type::Record(members)) = self.expand_generic_to_record(receiver) else { return false; };
+        result.as_ident().is_some_and(|binding| &binding.name == name)
+            && members.len() == 1 && members.get(&field.name.name).is_some_and(|ty| self.type_contains_affine(ty))
+    }
+
     fn collect_callable_evidence(
         &mut self,
         function: &FunctionDecl,
         instance: &CallInstance,
         retire_result: bool,
+        nested: &[CallObligation],
         pending: &mut List<CallObligation>,
     ) -> bool {
         let Some(body) = &function.body else {
             return false;
         };
+        if !retire_result && self.returns_entire_affine_field(function, instance) { return true; }
         let result = instance.result.as_ref();
         let receiver = instance.receiver.as_ref();
         let mut matcher = crate::unify::Unifier::new();
@@ -375,25 +436,26 @@ impl TypeChecker {
                 .iter()
                 .chain(result)
                 .chain(receiver)
+                .chain(instance.environments.iter().flat_map(|(_, captures)| captures.iter()))
                 .flat_map(Type::free_vars)
                 .map(|variable| (variable, Text::from("caller"), false, None)),
         );
-        let mut actuals = instance.parameters.iter();
+        let mut actuals = instance.parameters.iter().enumerate();
         let self_name = Text::from("self");
         let mut retired = List::new();
         for parameter in &function.params {
             use verum_ast::FunctionParamKind::*;
-            let (name, actual) = match &parameter.kind {
+            let (name, actual, index) = match &parameter.kind {
                 Regular { pattern, .. } => {
                     let PatternKind::Ident { name, .. } = &pattern.kind else {
                         return false;
                     };
-                    let Some(actual) = actuals.next() else {
+                    let Some((index, actual)) = actuals.next() else {
                         return false;
                     };
-                    (&name.name, actual)
+                    (&name.name, actual, Some(index))
                 }
-                _ if receiver.is_some() => (&self_name, receiver.expect("matched receiver")),
+                _ if receiver.is_some() => (&self_name, receiver.expect("matched receiver"), None),
                 SelfRef | SelfRefMut | SelfRefChecked | SelfRefCheckedMut | SelfRefUnsafe
                 | SelfRefUnsafeMut => continue,
                 SelfValue | SelfValueMut | SelfOwn | SelfOwnMut => {
@@ -418,7 +480,16 @@ impl TypeChecker {
             {
                 return false;
             }
-            retired.push((matcher.apply(&formal), parameter.span));
+            let formal = matcher.apply(&formal);
+            if matches!(formal, Type::Function { .. })
+                && self.write_value_has_no_selected_drop(&formal, parameter.span)
+                && let Some(index) = index
+                && let Some((_, captures)) = instance.environments.iter().find(|(position, _)| *position == index)
+            {
+                retired.extend(captures.iter().map(|ty| (ty.clone(), parameter.span)));
+            } else {
+                retired.push((formal, parameter.span));
+            }
         }
         if actuals.next().is_some() {
             return false;
@@ -449,7 +520,9 @@ impl TypeChecker {
                 return false;
             }
         }
+        if nested.len() > MAX_SOURCE_CALL_STEPS.saturating_sub(pending.len()) { return false; }
         let first = pending.len();
+        pending.extend(nested.iter().cloned());
         let local = self.property_inferrer.infer_function_body(body);
         let mut calls = Calls {
             checker: self,

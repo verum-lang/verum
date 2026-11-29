@@ -173,7 +173,7 @@ fn synchronous_parameters(function: &FunctionDecl) -> Set<Text> {
 // limit. Exhaustion leaves the callable's contract open for ordinary checking.
 const MAX_SOURCE_CALL_STEPS: usize = 4096;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum CallableSource {
     Registered(Shared<verum_modules::ModuleInfo>),
     Lexical(Shared<verum_ast::Module>),
@@ -190,7 +190,7 @@ impl CallableSource {
 
 // Retain the immutable snapshot and the selected declaration's location.
 // Generated functions may share a name and span; neither identifies a node.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct SourceFunction {
     source: CallableSource,
     item: usize,
@@ -286,22 +286,32 @@ struct Calls<'a> {
     obligations: Option<&'a mut List<CallObligation>>,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct CallInstance {
     parameters: List<Type>,
+    /// Actual argument environments, indexed without the method receiver.
+    environments: List<(usize, List<Type>)>,
     /// An ordinary call has a contextual result. Implicit protocol calls
     /// obtain their result from the checked implementation and its receiver.
     result: Option<Type>,
     receiver: Option<Type>,
 }
 
-#[derive(Clone)]
-struct CallObligation {
+#[derive(Clone, Debug)]
+pub(super) struct CallObligation {
     span: Span,
     target: crate::type_registry::CallableDeclaration,
     source: SourceFunction,
     instance: CallInstance,
     retire_result: bool,
+}
+
+fn argument_sites(expression: &Expr) -> List<Span> {
+    match &expression.kind {
+        ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } =>
+            args.iter().map(|argument| argument.span).collect(),
+        _ => List::new(),
+    }
 }
 
 fn method_receiver_site(expression: &Expr) -> Option<Span> {
@@ -369,7 +379,7 @@ impl Visitor for Calls<'_> {
                     // A preliminary bound can predate cleanup checking. Retain the
                     // same selected source on every edge of this concrete proof.
                     if required.len() < MAX_SOURCE_CALL_STEPS
-                        && let Some(call) = self.checker.call_obligation(expression.span, method_receiver_site(expression), false) {
+                        && let Some(call) = self.checker.call_obligation(expression.span, method_receiver_site(expression), &argument_sites(expression), false) {
                         required.push(call);
                         PropertyRequirement::source_callable(false)
                     } else {
@@ -814,6 +824,11 @@ impl TypeChecker {
             };
             let key = (owner.clone(), declaration.identity());
             if visited.contains_key(&key) { continue; }
+            // A callee can invoke its parameter under the declared bound.
+            // The actual argument needs its own proof in the caller's scope.
+            if !synchronous_parameters(declaration.declaration()).is_empty() {
+                return false;
+            }
             let Some(mut calls) = self.source_body_calls(declaration.declaration()) else {
                 return false;
             };

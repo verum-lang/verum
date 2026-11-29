@@ -6205,6 +6205,22 @@ impl TypeChecker {
             self.borrow_tracker.cancel_closure(closure_id);
             return Err(first_error);
         }
+        if !span.is_empty() {
+            let mut owners = List::new();
+            let mut complete = true;
+            for name in verum_vbc::closure_inputs::closure_input_names(body, params) {
+                if !self.ctx.env.is_locally_bound_value(&name) { continue; }
+                // VBC places mutable captures in shared cells. Their last
+                // owner is an independent boundary from this callback value.
+                if self.ctx.env.binding_place_is_mutable(&name) {
+                    complete = false;
+                    break;
+                }
+                let Some(scheme) = self.ctx.env.lookup(&name) else { complete = false; break; };
+                owners.push(self.unifier.apply(&scheme.ty));
+            }
+            self.source_type_registration.observe_callable_inputs(span, complete.then_some(owners));
+        }
         let copied = self.observe_closure_capture_origins(span, &captures);
         Ok((closure_id, copied))
     }

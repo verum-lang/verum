@@ -77,6 +77,7 @@ pub mod target;
 pub mod const_sequence;
 pub mod drop_plan;
 pub mod copy_plan;
+pub mod closure_inputs;
 pub mod retain_copy;
 pub mod retain_forward;
 pub mod types;

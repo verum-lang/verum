@@ -8,6 +8,12 @@ use verum_modules::ModuleDependencies;
 pub(crate) struct SourceTypeRegistration {
     /// A source evidence query checks its obligations on an iterative worklist.
     pub(super) checking_callable_evidence: bool,
+    /// Dependencies of callbacks checked inside a selected declaration. Only
+    /// its enclosing synchrony proof may discharge these on its worklist.
+    pub(super) nested_callable_calls: Option<List<super::callable_properties::CallObligation>>,
+    /// Environment slots known at a literal or static function value. An
+    /// erased callable parameter has no such receipt.
+    pub(super) callable_inputs: Map<verum_ast::Span, Option<List<Type>>>,
     /// Isolated source evidence retained during a single top-level item.
     pub(super) receiver_proofs: Option<super::callable_properties::ReceiverProofs>,
     /// The callee of a direct call has its own selected-call receipt.
@@ -72,6 +78,12 @@ struct AcceptedSourceType {
 }
 
 impl SourceTypeRegistration {
+    pub(super) fn observe_callable_inputs(&mut self, site: verum_ast::Span, inputs: Option<List<Type>>) {
+        self.callable_inputs.entry(site).and_modify(|previous| {
+            if *previous != inputs { *previous = None; }
+        }).or_insert(inputs);
+    }
+
     pub(super) fn proof_environment<'a>(
         &'a self, protocols: &'a [crate::protocol::WhereClause],
         callables: &'a Map<crate::ty::TypeVar, Type>,

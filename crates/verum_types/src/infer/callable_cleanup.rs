@@ -5,13 +5,13 @@ use super::*;
 /// can invoke Drop while a function is executing. A nested closure owns its
 /// own execution scope.
 pub(super) enum Retirement {
-    Value(Span, Option<Span>),
+    Value(Span, Option<Span>, List<Span>),
     Iterator(Span),
 }
 
 impl Retirement {
     fn value(expression: &Expr) -> Self {
-        Self::Value(expression.span, method_receiver_site(expression))
+        Self::Value(expression.span, method_receiver_site(expression), argument_sites(expression))
     }
 }
 
@@ -120,9 +120,9 @@ impl TypeChecker {
             return false;
         }
         sites.into_iter().all(|retirement| {
-            let (site, receiver) = match retirement {
-                Retirement::Value(site, receiver) => (site, receiver),
-                Retirement::Iterator(site) => (site, None),
+            let (site, receiver, arguments) = match &retirement {
+                Retirement::Value(site, receiver, arguments) => (*site, *receiver, arguments.as_slice()),
+                Retirement::Iterator(site) => (*site, None, &[][..]),
             };
             let ty = self.type_registry.lookup_expr(site).map(|ty| {
                 let inferred = self.unifier.apply(ty);
@@ -130,18 +130,28 @@ impl TypeChecker {
             });
             if matches!(retirement, Retirement::Value(..)) && ty.as_ref().is_none_or(|ty| !ty.free_vars().is_empty())
                 && let Some(pending) = pending.as_deref_mut()
-                && let Some(mut call) = self.call_obligation(site, receiver, true)
+                && let Some(mut call) = self.call_obligation(site, receiver, arguments, true)
             {
                 if let Some(matcher) = instance { call.instance.specialize(matcher); }
                 pending.push(call);
                 return true;
             }
-            let Some(ty) = ty else { return false; };
-            if matches!(retirement, Retirement::Iterator(_)) {
-                return pending.as_deref_mut().is_some_and(|pending| self.iteration_cleanup(&ty, site, pending));
+            let Some(ty) = ty else {
+                tracing::debug!(target: "verum_types::callable_contract", owner = %self.current_module_path, ?site,
+                    "scope retirement has no checked type");
+                return false;
+            };
+            let checked = if matches!(retirement, Retirement::Iterator(_)) {
+                pending.as_deref_mut().is_some_and(|pending| self.iteration_cleanup(&ty, site, pending))
+            } else {
+                self.return_value_has_trivial_cleanup(&ty)
+                    || self.storage_cleanup(&ty, site, pending.as_deref_mut())
+            };
+            if !checked && pending.is_some() {
+                tracing::debug!(target: "verum_types::callable_contract", owner = %self.current_module_path, ?site, %ty,
+                    "scope retirement has no synchronous operation");
             }
-            self.return_value_has_trivial_cleanup(&ty)
-                || self.storage_cleanup(&ty, site, pending.as_deref_mut())
+            checked
         })
     }
 
@@ -220,6 +230,7 @@ impl TypeChecker {
         };
         let instance = CallInstance {
             parameters: List::new(),
+            environments: List::new(),
             result: None,
             receiver: Some(receiver),
         };

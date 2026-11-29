@@ -571,3 +571,61 @@ fn a_tuple_protocol_method_keeps_its_body_without_a_returned_value_summary() {
         assert_callback_check(registry(&[("provider", &provider), ("client", client)]), accepts, call);
     }
 }
+
+#[test]
+fn nested_callback_evidence_checks_the_inner_selected_body() {
+    for (cleanup, accepts) in [
+        ("self.n = self.n + 1;", true),
+        ("opaque();", false),
+        ("later();", false),
+    ] {
+        let source = format!(r#"mount core.base.protocols.Drop;
+            type affine Handle is {{ n: Int }};
+            implement Drop for Handle {{ fn drop(&mut self) {{ {cleanup} }} }}
+            fn opaque() {{ @intrinsic("syscall0", 1); }}
+            async fn later() {{}}
+            fn cleanup_value(n: Int) -> Int {{ let h = Handle {{ n }}; n }}
+            fn invoke<F: fn(Int) -> Int>(f: F, n: Int) -> Int {{ f(n) }}
+            public fn dispatch(n: Int) -> Int {{ invoke(|x: Int| cleanup_value(x), n) }}
+            public fn named(n: Int) -> Int {{ invoke(cleanup_value, n) }}
+            public fn captured(n: Int) -> Int {{ invoke(move |x: Int| n + cleanup_value(x), n) }}
+            public fn mutable_cell(n: Int) -> Int {{
+                let mut value = n; invoke(|x: Int| {{ value = x; value }}, n)
+            }}
+            public fn erased(op: fn(Int) -> Int) -> Int {{ invoke(op, 1) }}"#);
+        for (target, parameter, authorized) in [
+            ("dispatch", "Int", accepts), ("named", "Int", accepts), ("captured", "Int", accepts),
+            ("mutable_cell", "Int", false), ("erased", "fn(Int)->Int", false),
+        ] {
+            let client = format!("mount provider.{target}; fn verify() {{ let task: fn({parameter})->Int = {target}; }}");
+            let graph = registry(&[
+                ("core.base.protocols", "public type Drop is protocol { fn drop(&mut self); };"),
+                ("provider", &source), ("client", &client),
+            ]);
+            assert_callback_check(graph, authorized, &format!("{target} / {cleanup}"));
+        }
+    }
+}
+
+#[test]
+fn moving_an_entire_affine_field_preserves_the_returned_destructor() {
+    let provider = r#"mount core.base.protocols.Drop;
+        public type affine Guard is { n:Int };
+        implement Drop for Guard { fn drop(&mut self) { @intrinsic("syscall0", 42); } }
+        public type Tagged<T> is { item:T };
+        public type Pair<T> is { first:T, second:T };
+        implement<T> Tagged<T> { public fn unwrap(self)->T { let Tagged { item } = self; item } }
+        implement<T> Pair<T> { public fn left(self)->T { let Pair { first, second } = self; first } }"#;
+    for (body, accepts) in [
+        ("let task:fn(Tagged<Guard>)->Guard = |x| x.unwrap();", true),
+        ("let task:fn(Pair<Guard>)->Guard = |x| x.left();", false),
+        ("let task:fn(Tagged<Guard>)->Int = |x| { let discarded = x.unwrap(); 1 };", false),
+    ] {
+        let client = format!("mount provider.{{Guard, Tagged, Pair}}; fn verify() {{ {body} }}");
+        let graph = registry(&[
+            ("core.base.protocols", "public type Drop is protocol { fn drop(&mut self); };"),
+            ("provider", provider), ("client", &client),
+        ]);
+        assert_callback_check(graph, accepts, body);
+    }
+}
