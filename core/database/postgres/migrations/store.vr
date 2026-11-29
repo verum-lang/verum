@@ -304,10 +304,10 @@ implement MigrationStore for PostgresMigrationStore {
         read_relation(&mut self.conn, &table, oid)
     }
 
-    async fn upsert_entry(&mut self, entry: &JournalEntry) -> Result<(), DbError> {
+    async fn upsert_entry(&mut self, entry: JournalEntry) -> Result<(), DbError> {
         require_idle(&self.conn)?;
         let (table, oid) = self.initialized_table()?;
-        persist_entry(&mut self.conn, &table, oid, Maybe.None, entry)
+        persist_entry(&mut self.conn, &table, oid, Maybe.None, &entry)
     }
 
     async fn acquire_lock(&mut self) -> Result<(), DbError> {
@@ -356,16 +356,16 @@ implement MigrationStore for PostgresMigrationStore {
         finish_transaction(&mut self.conn, tx, result)
     }
 
-    async fn execute_step(&mut self, sql: &Text, entry: &JournalEntry) -> Result<(), DbError> {
+    async fn execute_step(&mut self, sql: &Text, entry: JournalEntry) -> Result<(), DbError> {
         require_idle(&self.conn)?;
         let (table, oid) = self.initialized_table()?;
         if self.config.transactional {
-            return persist_entry(&mut self.conn, &table, oid, Maybe.Some(sql), entry);
+            return persist_entry(&mut self.conn, &table, oid, Maybe.Some(sql), &entry);
         }
         require_table_identity(&mut self.conn, &table, oid)?;
         execute_sequential_sql(&mut self.conn, sql)?;
         // Nontransactional SQL has committed. Journal only the original table.
-        persist_entry(&mut self.conn, &table, oid, Maybe.None, entry)
+        persist_entry(&mut self.conn, &table, oid, Maybe.None, &entry)
     }
 
     async fn drop_tracking_table(&mut self) -> Result<(), DbError> {

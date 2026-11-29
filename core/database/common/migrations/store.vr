@@ -96,8 +96,8 @@ public type MigrationStore is protocol {
     /// Load every row of the tracking table into a `MigrationJournal`.
     async fn load_journal(&mut self) -> Result<MigrationJournal, DbError>;
 
-    /// Persist a journal entry (INSERT or UPDATE on `(version)` conflict).
-    async fn upsert_entry(&mut self, entry: &JournalEntry) -> Result<(), DbError>;
+    /// Insert the owned entry, or update the existing row with the same version.
+    async fn upsert_entry(&mut self, entry: JournalEntry) -> Result<(), DbError>;
 
     /// Acquire the adapter's runner lock. PostgreSQL uses a session advisory
     /// lock tied to the tracking relation. Native SQLite currently has no
@@ -113,14 +113,14 @@ public type MigrationStore is protocol {
     /// `config.transactional`).
     async fn execute_sql(&mut self, sql: &Text) -> Result<(), DbError>;
 
-    /// Execute one migration statement and persist its resulting journal entry.
+    /// Execute one migration statement and persist its owned journal entry.
     /// With transactional=true transactional database changes and this entry
     /// share one commit. Nontransactional SQL effects (such as sequence
     /// increments or external calls) are outside this rollback guarantee.
     /// An adapter without that capability must fail before executing SQL.
     /// With transactional=false the statement precedes the journal write; a
     /// journal failure can therefore leave SQL effects committed.
-    async fn execute_step(&mut self, sql: &Text, entry: &JournalEntry) -> Result<(), DbError>;
+    async fn execute_step(&mut self, sql: &Text, entry: JournalEntry) -> Result<(), DbError>;
 
     /// Drop the entire migration tracking table. Used by tooling
     /// ("reset migrations") and by tests. Idempotent.

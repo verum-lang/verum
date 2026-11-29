@@ -83,7 +83,7 @@ implement MigrationStore for SqliteMigrationStore {
         Result.Ok(journal_from_entries(entries))
     }
 
-    async fn upsert_entry(&mut self, entry: &JournalEntry) -> Result<(), DbError> {
+    async fn upsert_entry(&mut self, entry: JournalEntry) -> Result<(), DbError> {
         let (status_str, applied_at_opt, error_opt) = render_status(&entry.status);
         // SQLite's "UPSERT" — `INSERT ... ON CONFLICT DO UPDATE`.
         let table = tracking_table(&self.config.table_name)?;
@@ -114,7 +114,7 @@ implement MigrationStore for SqliteMigrationStore {
         }
     }
 
-    async fn execute_step(&mut self, sql: &Text, entry: &JournalEntry) -> Result<(), DbError> {
+    async fn execute_step(&mut self, sql: &Text, entry: JournalEntry) -> Result<(), DbError> {
         // The current native connection resets transaction state on rollback
         // but does not restore its schema/table store. Do not execute any SQL
         // while promising atomic migration+journal persistence.

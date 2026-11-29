@@ -45,16 +45,16 @@ implement FaultStore {
         Result.Ok(())
     }
 
-    fn record(&mut self, entry: &JournalEntry) {
+    fn record(&mut self, entry: JournalEntry) {
         let mut i = 0;
         while i < self.entries.len() {
             if self.entries[i].version == entry.version {
-                self.entries[i] = clone_entry(entry);
+                self.entries[i] = entry;
                 return;
             }
             i = i + 1;
         }
-        self.entries.push(clone_entry(entry));
+        self.entries.push(entry);
     }
 }
 
@@ -77,7 +77,7 @@ implement MigrationStore for FaultStore {
         for entry in self.entries.iter() { entries.push(clone_entry(entry)); }
         Result.Ok(journal_from_entries(entries))
     }
-    async fn upsert_entry(&mut self, entry: &JournalEntry) -> Result<(), DbError> {
+    async fn upsert_entry(&mut self, entry: JournalEntry) -> Result<(), DbError> {
         let status = match &entry.status {
             MsPending => "pending",
             MsFailed(_) => "failed",
@@ -87,7 +87,7 @@ implement MigrationStore for FaultStore {
         self.record(entry);
         Result.Ok(())
     }
-    async fn execute_step(&mut self, sql: &Text, entry: &JournalEntry) -> Result<(), DbError> {
+    async fn execute_step(&mut self, sql: &Text, entry: JournalEntry) -> Result<(), DbError> {
         let direction = match &entry.status {
             MsApplied(t) => { assert_eq(*t, 123_i64); "up" },
             MsRolledBack(t) => { assert_eq(*t, 123_i64); "down" },

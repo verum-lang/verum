@@ -4,7 +4,7 @@
 module postgres_migration_relation_race.main;
 
 mount core.base.env.var;
-mount core.database.common.migrations.journal.JournalEntry;
+mount core.database.common.migrations.journal.{JournalEntry, clone_entry};
 mount core.database.common.migrations.migration.MsApplied;
 mount core.database.common.migrations.store.{MigrationStore, store_config_default};
 mount core.database.postgres.config.{PgConfig, PgTlsMode};
@@ -37,7 +37,7 @@ async fn main() {
     // independently. The rival commits only when its DDL blocks this writer.
     rival.start_copy_out_session(&f"COPY (SELECT repeat('x',32768)) TO STDOUT; DO $$ BEGIN WHILE NOT pg_backend_pid()=ANY(pg_blocking_pids({pid})) LOOP PERFORM pg_sleep(0.01); END LOOP; END $$; COMMIT").unwrap();
     let entry = JournalEntry { version: 1, name: "contended", status: MsApplied(1_i64), checksum: 2_i64 };
-    let recorded = store.upsert_entry(&entry).await;
+    let recorded = store.upsert_entry(clone_entry(&entry)).await;
     assert(rival.read_copy_out_chunk().unwrap() is Maybe.Some(_));
     assert(rival.read_copy_out_chunk().unwrap() is Maybe.None);
     rival.finish_copy_out_session().unwrap();
@@ -45,7 +45,7 @@ async fn main() {
     rival.execute(&"DO $$ BEGIN IF EXISTS (SELECT FROM t41_original) OR EXISTS (SELECT FROM t41_journal) THEN RAISE EXCEPTION 'stale writer persisted a journal row'; END IF; END $$").unwrap();
 
     store.init().await.unwrap();
-    store.upsert_entry(&entry).await.unwrap();
+    store.upsert_entry(entry).await.unwrap();
     assert_eq(store.load_journal().await.unwrap().entry_count(), 1);
     store.drop_tracking_table().await.unwrap();
     rival.execute(&"DROP TABLE t41_original").unwrap();

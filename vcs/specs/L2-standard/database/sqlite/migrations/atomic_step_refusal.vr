@@ -11,11 +11,12 @@ mount core.database.sqlite.native.l6_session.connection.open_admin_memory;
 mount core.database.sqlite.native.migrations.store.store_new;
 
 async fn main() {
+    let sql = "CREATE TABLE refused(value INTEGER)";
     let conn = open_admin_memory().unwrap();
     let mut store = store_new(conn, store_config_default());
     assert(store.adapter_id() is AdSqlite);
     let entry = JournalEntry { version: 1, name: "refusal", status: MsPending, checksum: 1_i64 };
-    match store.execute_step(&"CREATE TABLE refused(value INTEGER)", &entry).await {
+    match store.execute_step(&sql, entry).await {
         Result.Err(error) => {
             assert(error.message().contains(&"native SQLite migration rollback does not restore schema and row changes"));
             assert(!error.is_retryable());
