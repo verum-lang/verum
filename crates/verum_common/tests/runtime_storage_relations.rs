@@ -7,6 +7,8 @@ fn allocation_handles_retain_payloads_without_inheriting_their_resource_mode() {
         assert_eq!(carrier.retained_storage_parameters(), &[0]);
         assert!(carrier.owned_storage_parameters().is_empty());
     }
+    assert_eq!(WellKnownType::Heap.structural_child_parameters(), &[0]);
+    assert!(WellKnownType::Shared.structural_child_parameters().is_empty());
 }
 
 #[test]

@@ -1,5 +1,5 @@
-//! Induction for a derived comparison of finite, owned data. The induction
-//! step must hold for an arbitrary smaller element with the same relation.
+//! Evidence for structural derivation over finite, owned data. The container's
+//! implementation must work for an arbitrary smaller element with the required witness.
 use super::TypeChecker;
 use crate::{Result, Type, protocol::WhereClause, ty::TypeVar};
 use verum_ast::{
@@ -11,9 +11,10 @@ use verum_common::{List, Map};
 
 const PARTIAL_EQ: &str = "core.base.protocols.PartialEq";
 const EQ: &str = "core.base.protocols.Eq";
+const CLONE: &str = "core.base.protocols.Clone";
 
 impl TypeChecker {
-    pub(super) fn proves_derived_equality_component(
+    pub(super) fn proves_recursive_derived_component(
         &mut self,
         source: &ImplDecl,
         receiver: &Type,
@@ -40,7 +41,7 @@ impl TypeChecker {
         };
         // Generated field obligations carry the actual field's source location.
         // Written where predicates have their own source location and must keep
-        // their ordinary meaning, including on a structural equality impl.
+        // their ordinary meaning, including in an explicit protocol implementation.
         if field.span.is_empty()
             || *span != field.span
             || for_type.span != source.span
@@ -50,7 +51,7 @@ impl TypeChecker {
                     self.path_to_string(protocol).as_str(),
                     self.path_to_string(requirement).as_str()
                 ),
-                (PARTIAL_EQ, PARTIAL_EQ | EQ) | (EQ, EQ)
+                (PARTIAL_EQ, PARTIAL_EQ | EQ) | (EQ, EQ) | (CLONE, CLONE)
             )
         {
             return Ok(false);
@@ -159,7 +160,7 @@ impl TypeChecker {
                         }
                         for (position, arg) in args.iter().enumerate() {
                             if arg.free_vars().contains(&element) {
-                                if !carrier.owned_storage_parameters().contains(&position) {
+                                if !carrier.structural_child_parameters().contains(&position) {
                                     return false;
                                 }
                                 pending.push(arg.clone());
@@ -184,7 +185,7 @@ impl TypeChecker {
                     }
                 }
                 // A callable, borrowed, erased or opaque occurrence supplies
-                // no owned structural descent to the recursive comparison.
+                // no owned structural descent.
                 _ => return false,
             }
         }

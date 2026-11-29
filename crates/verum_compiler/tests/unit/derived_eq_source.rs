@@ -11,7 +11,7 @@ public type Eq is protocol extends PartialEq {};
 fn recursive_derived_equality_requires_uniform_owned_descent() {
     let session = crate::Session::new(crate::CompilerOptions::default());
     let (registry, phase) = release_stdlib_graph(&session);
-    let imports = "mount core.base.protocols.{PartialEq,Eq}; mount core.collections.list.List;";
+    let imports = "mount core.base.protocols.{PartialEq,Eq}; mount core.collections.list.List; mount core.base.memory.{Heap,Shared};";
     for (name, body, expected) in [
         (
             "children",
@@ -32,6 +32,16 @@ fn recursive_derived_equality_requires_uniform_owned_descent() {
             fn need_total<T:Eq>(v:&T)->Bool {true}
             fn total_tree(v:&Tree)->Bool {need_total(v)}",
             None,
+        ),
+        (
+            "unique_allocation",
+            "@derive(Eq) type Tree is Leaf(Int) | Branch(Heap<Tree>);",
+            None,
+        ),
+        (
+            "shared_allocation",
+            "@derive(Eq) type Tree is Leaf(Int) | Branch(Shared<Tree>);",
+            Some("Eq"),
         ),
         (
             "specialized",

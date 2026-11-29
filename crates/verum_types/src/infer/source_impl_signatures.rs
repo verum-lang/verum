@@ -96,7 +96,7 @@ impl TypeChecker {
                     // nominal declaration as an implementation head. Expanding
                     // a sum here would discard its owner before candidate lookup.
                     let subject = self.ast_to_type_for_protocol_impl(ty)?;
-                    if self.proves_derived_equality_component(source, &receiver, ty, &subject, bounds)? {
+                    if self.proves_recursive_derived_component(source, &receiver, ty, &subject, bounds)? {
                         continue;
                     }
                     self.append_source_impl_conditions(&subject, bounds, owner, &mut clauses, &mut callable_bounds)?;

@@ -270,17 +270,25 @@ impl WellKnownType {
         }
     }
 
+    /// Type arguments reached by descending into an exclusively owned value.
+    /// A unique allocation is an owned child even though the handle has its
+    /// own resource discipline.
+    pub const fn structural_child_parameters(self) -> &'static [usize] {
+        match self {
+            Self::Heap => &[0],
+            _ => self.owned_storage_parameters(),
+        }
+    }
+
     /// Type arguments whose values remain reachable through this storage owner.
     /// Their nested loans remain live even when the allocation address itself is
     /// owned. The declaring owner and its complete parameter roster must already
     /// be established; a matching short name supplies no storage authority.
-    ///
-    /// Unique and shared allocation handles retain their payloads. This relation
-    /// does not grant copy permission, transfer capability or a longer lifetime.
+    /// Shared and unique allocation handles both retain their payload.
     pub const fn retained_storage_parameters(self) -> &'static [usize] {
         match self {
-            Self::Heap | Self::Shared => &[0],
-            _ => self.owned_storage_parameters(),
+            Self::Shared => &[0],
+            _ => self.structural_child_parameters(),
         }
     }
 
