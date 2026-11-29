@@ -1932,17 +1932,17 @@ public fn cancel_running_query_at(
     secret_key: Int,
     bind_local: Maybe<SocketAddr>,
 ) -> Result<(), DbError> {
-    let target = format_host_port(host, port);
+    let endpoint = (host, port);
     // Open the cancel socket. If the caller supplied a local addr,
     // pre-bind via the syscall-composed connect_from path; otherwise
     // fall back to the kernel-picks-source path.
-    let sock_result = match bind_local {
+    let sock_result: Result<TcpStream, IoError> = match bind_local {
         Maybe.Some(local_addr) => {
-            // Resolve the target string to a SocketAddr. We reuse
+            // Resolve the host and port to socket addresses. We reuse
             // the same DNS / parser path TcpStream.connect uses,
             // then iterate addresses (IPv4 / IPv6 / multiple A
             // records) until one connects from the bound source.
-            match target.as_str().to_socket_addrs() {
+            match endpoint.to_socket_addrs() {
                 Result.Ok(peer_iter) => {
                     let mut last_err = IoError.Other("cancel: no addresses resolved");
                     let mut connected: Maybe<TcpStream> = Maybe.None;
@@ -1952,7 +1952,7 @@ public fn cancel_running_query_at(
                             Result.Err(e) => { last_err = e; }
                         }
                     }
-                    match connected {
+                    match connected.take() {
                         Maybe.Some(s) => Result.Ok(s),
                         Maybe.None    => Result.Err(last_err),
                     }
@@ -1960,21 +1960,11 @@ public fn cancel_running_query_at(
                 Result.Err(e) => Result.Err(e),
             }
         }
-        Maybe.None => TcpStream.connect(target.as_str()),
+        Maybe.None => TcpStream.connect(endpoint),
     };
-    let mut sock = match sock_result {
-        Result.Ok(s)  => s,
-        Result.Err(_) => {
-            return Result.Err(DbError.ConnectionFailed {
-                source: core.database.common.error.ConnectionErrorKind.CekConnectRefused,
-                adapter: AdPostgres,
-            });
-        }
-    };
+    let mut sock: TcpStream = sock_result.map_err(|error| DbError.from_connect_io(error, host, AdPostgres))?;
     let payload = cancel_request(process_id, secret_key);
-    let _ = write_all(&mut sock, payload.as_slice());
-    // Close the cancel socket — server doesn't reply on CancelRequest.
-    Result.Ok(())
+    write_all_tcp(&mut sock, payload.as_slice())
 }
 
 public type PgSimpleQueryResult is {
@@ -2440,10 +2430,7 @@ fn read_message_arena(conn: &mut PgConnection) -> Result<BackendMessageArena, Db
     }
 }
 
-/// Pre-handshake TCP write — used only for the SSLRequest packet
-/// before `PgStream` wraps the socket. Mirrors `write_all` but
-/// against the raw `TcpStream` because PgStream doesn't yet exist
-/// at that call site.
+/// Write an entire SSLRequest or CancelRequest directly to its TCP socket.
 fn write_all_tcp(stream: &mut TcpStream, buf: &[Byte]) -> Result<(), DbError> {
     let mut written: Int = 0;
     while written < buf.len() as Int {

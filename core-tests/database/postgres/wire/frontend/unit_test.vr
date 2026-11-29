@@ -1,0 +1,18 @@
+mount core.database.postgres.wire.frontend.{ssl_request, cancel_request};
+
+fn expect_packet(actual: &[Byte], expected: &[Byte]) {
+    assert_eq(actual.len(), expected.len());
+    let mut index = 0;
+    while index < actual.len() {
+        assert_eq(actual[index], expected[index]);
+        index = index + 1;
+    }
+}
+
+@test
+fn ssl_and_cancel_requests_preserve_codes_and_keys_in_network_order() {
+    let ssl: List<Byte> = [0, 0, 0, 8, 4, 210, 22, 47];
+    expect_packet(ssl_request().as_slice(), ssl.as_slice());
+    let cancel: List<Byte> = [0, 0, 0, 16, 4, 210, 22, 46, 1, 35, 69, 103, 255, 255, 255, 254];
+    expect_packet(cancel_request(0x01234567, -2).as_slice(), cancel.as_slice());
+}
