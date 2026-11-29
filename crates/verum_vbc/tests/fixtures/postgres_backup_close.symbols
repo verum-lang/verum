@@ -2,8 +2,3 @@ database/common/error.vr DbError AdapterId AdapterSpecific AdapterSpecific.new S
 database/postgres/base_backup.vr BackupTablespace
 collections/mod.vr List
 database/postgres/async_base_backup.vr BackupShared BackupStreamEvent AsyncBaseBackupSession AsyncBaseBackupSession.clone AsyncBaseBackupSession.close AsyncBaseBackupSession.next_event actor_dropped send_event
-sync/once.vr Once Once.new Once.is_completed OnceLock OnceLock<T>.new OnceLock<T>.get OnceLock<T>.set OnceLock<T>.try_get_or_set INCOMPLETE RUNNING COMPLETE POISONED
-intrinsics/atomic.vr compiler_fence
-intrinsics/mod.vr spin_hint atomic.* memory.*
-intrinsics/runtime/sync.vr spin_hint spin_loop_hint compiler_fence
-intrinsics/control.vr unreachable_unchecked

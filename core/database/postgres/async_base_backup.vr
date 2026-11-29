@@ -64,8 +64,7 @@
 )
 module core.database.postgres.async_base_backup;
 
-mount core.sync.once.OnceLock;
-mount core.async.semaphore.AsyncSemaphore;
+mount core.database.common.actor.StreamCompletion;
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
 mount core.database.common.error.{
@@ -79,10 +78,7 @@ mount core.database.postgres.base_backup.{
     BaseBackupOptions, BaseBackupSession, BackupTablespace,
     start,
 };
-mount core.async.channel.{
-    Sender, Receiver, OneshotSender, SerializedReceiver,
-    bounded_channel, oneshot,
-};
+mount core.async.channel.{Sender, SerializedReceiver, bounded_channel};
 mount core.async.task.{spawn_blocking, JoinHandle};
 
 // =============================================================================
@@ -117,9 +113,7 @@ type BackupShared is {
     /// receive buffer or reserving disk per tablespace.
     tablespaces: List<BackupTablespace>,
     event_rx: SerializedReceiver<BackupStreamEvent>,
-    join: JoinHandle<Result<(), DbError>>,
-    close_permit: AsyncSemaphore,
-    result: OnceLock<Result<(), DbError>>,
+    completion: StreamCompletion,
 };
 
 public type AsyncBaseBackupSession is {
@@ -145,25 +139,16 @@ implement AsyncBaseBackupSession {
     /// Drain unread events and return the worker's final result to every caller.
     public async fn close(&self) -> Result<(), DbError> {
         let state = self.inner.get();
-        let permit = match state.close_permit.acquire().await {
-            Result.Ok(permit) => permit,
-            Result.Err(_) => return Result.Err(actor_dropped("close semaphore")),
-        };
-        if let Maybe.Some(saved) = state.result.get() { return *saved; }
         loop {
             match self.next_event().await {
                 Maybe.Some(BseFinished) | Maybe.Some(BseFailed(_)) | Maybe.None => break,
                 Maybe.Some(_) => {},
             }
         }
-        let worker = state.join;
-        let result: Result<(), DbError> = match worker.await {
+        match state.completion.wait().await {
             Result.Ok(result) => result,
-            Result.Err(_) => Result.Err(actor_dropped("close: worker join")),
-        };
-        let _ = state.result.set(result);
-        drop(permit);
-        result
+            Result.Err(failure) => Result.Err(actor_dropped(&failure.operation())),
+        }
     }
 }
 
@@ -180,12 +165,10 @@ public async fn connect_and_start_async(
     opts: BaseBackupOptions,
 ) -> Result<AsyncBaseBackupSession, DbError> {
     // Phase 1 — sync connect + sync start (offloaded to blocking pool).
-    let cfg_owned = cfg.clone();
-    let opts_owned = opts.clone();
     let init_jh: JoinHandle<Result<BaseBackupSession, DbError>> =
         spawn_blocking(move || -> Result<BaseBackupSession, DbError> {
-        let conn = core.database.postgres.replication.connect_replication(&cfg_owned)?;
-        core.database.postgres.base_backup.start(conn, &opts_owned)
+        let conn = core.database.postgres.replication.connect_replication(&cfg)?;
+        core.database.postgres.base_backup.start(conn, &opts)
     });
     let session: BaseBackupSession = match init_jh.await {
         Result.Ok(r)  => r?,
@@ -204,9 +187,7 @@ public async fn connect_and_start_async(
     let shared = BackupShared {
         tablespaces: tablespaces,
         event_rx: SerializedReceiver.new(event_rx),
-        join: join,
-        close_permit: AsyncSemaphore.new(1),
-        result: OnceLock.new(),
+        completion: StreamCompletion.new(join),
     };
     Result.Ok(AsyncBaseBackupSession { inner: Shared.new(shared) })
 }

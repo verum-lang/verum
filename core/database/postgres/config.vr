@@ -99,8 +99,8 @@ implement PgTlsMode {
 // -----------------------------------------------------------------------------
 
 public type PgConfig is {
-    host: Text,
-    port: Int,
+    public(in core.database.postgres) host: Text,
+    public(in core.database.postgres) port: Int,
     user: Text,
     password: Text,
     database: Text,

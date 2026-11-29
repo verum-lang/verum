@@ -59,7 +59,7 @@
 )
 module core.database.postgres.async_connection;
 
-mount core.sync.mutex.{Mutex};
+mount core.database.common.actor.finish_shutdown;
 mount core.net.addr.SocketAddr;
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
@@ -196,7 +196,7 @@ public type AsyncPgConnection is {
     /// Join handle for the actor task — kept so `close()` can
     /// await the actor's clean shutdown after dispatching
     /// `ReqShutdown`.
-    join: Shared<Mutex<Maybe<JoinHandle<()>>>>,
+    join: JoinHandle<()>,
     /// Cached server endpoint for issuing CancelRequest from a
     /// fresh socket without round-tripping through the busy
     /// actor. Captured once at connect time.
@@ -234,7 +234,7 @@ implement AsyncPgConnection {
     public fn clone(&self) -> AsyncPgConnection {
         AsyncPgConnection {
             tx: self.tx.clone(),
-            join: self.join.clone(),
+            join: self.join,
             cancel_host: self.cancel_host.clone(),
             cancel_port: self.cancel_port,
             backend_key: self.backend_key(),
@@ -293,7 +293,7 @@ implement AsyncPgConnection {
                 &host, port, pid, secret, bind_local,
             )
         });
-        match jh.join().await {
+        match jh.await {
             Result.Ok(r)  => r,
             Result.Err(_) => Result.Err(actor_dropped("cancel: blocking-pool join")),
         }
@@ -316,10 +316,10 @@ implement AsyncPgConnection {
         token: core.async.cancellation.CancellationToken,
     ) {
         let conn_clone = self.clone();
-        let _ = core.async.task.spawn(async move {
+        let _ = spawn {
             let _ = token.cancelled().await;
             let _ = conn_clone.cancel_running_query().await;
-        });
+        };
     }
 
     /// Borrow the request channel for layered modules
@@ -474,20 +474,16 @@ implement AsyncPgConnection {
     /// Subsequent calls on any clone fail with
     /// `ACTOR_CLOSED`.
     public async fn close(&self) -> Result<(), DbError> {
+        let worker = self.join;
         let (rs, rr) = oneshot<Result<(), DbError>>();
         match self.tx.send_async(ReqShutdown { reply: rs }).await {
             Result.Ok(())  => {}
             Result.Err(_)  => { return Result.Err(actor_dropped("close")); }
         }
-        let _ = rr.await;     // clean response
-        // Take the JoinHandle and await it (best-effort — actor
-        // may have already exited).
-        let mut guard = self.join.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.take() {
-            Maybe.Some(jh) => { let _ = jh.join().await; }
-            Maybe.None     => {}
+        match finish_shutdown(worker, rr).await {
+            Result.Ok(reply) => reply,
+            Result.Err(failure) => Result.Err(actor_dropped(&failure.operation())),
         }
-        Result.Ok(())
     }
 }
 
@@ -508,11 +504,11 @@ public async fn connect(
 ) -> Result<AsyncPgConnection, DbError> {
     // Connection setup is itself a sync call; offload to a
     // blocking pool thread so the caller doesn't block.
-    let cfg_owned = cfg.clone();
+    let cfg_owned: PgConfig = *cfg;
     let conn_jh = spawn_blocking(move || -> Result<PgConnection, DbError> {
         core.database.postgres.connection.connect(&cfg_owned)
     });
-    let conn = match conn_jh.join().await {
+    let conn: PgConnection = match conn_jh.await {
         Result.Ok(r)  => r?,
         Result.Err(_) => { return Result.Err(actor_dropped("connect: blocking-pool join")); }
     };
@@ -533,7 +529,7 @@ public async fn connect(
 
     Result.Ok(AsyncPgConnection {
         tx: tx,
-        join: Shared.new(Mutex.new(Maybe.Some(join))),
+        join: join,
         cancel_host: cancel_host,
         cancel_port: cancel_port,
         backend_key: backend_key,
@@ -646,7 +642,7 @@ fn run_actor(mut conn: PgConnection, mut rx: Receiver<PgRequest>) {
                     Maybe.None => {
                         match conn.prepare(&sql) {
                             Result.Ok(stmt) => {
-                                let evicted = cache.insert(fp, clone_prepared(&stmt));
+                                let evicted = cache.insert(fp, stmt.clone());
                                 match evicted {
                                     Maybe.Some(e) => { let _ = conn.close_prepared(&e); }
                                     Maybe.None    => {}
@@ -671,7 +667,7 @@ fn run_actor(mut conn: PgConnection, mut rx: Receiver<PgRequest>) {
                 // Drop the cache slot so a subsequent `prepare(same sql)`
                 // re-prepares cleanly. Wire-level Close still goes
                 // through.
-                let fp = core.database.postgres.pg_stmt_cache.fingerprint(&stmt.sql);
+                let fp = core.database.postgres.pg_stmt_cache.fingerprint(stmt.sql());
                 let _ = cache.invalidate(fp);
                 let r = conn.close_prepared(&stmt);
                 let _ = reply.send(r);
@@ -688,9 +684,9 @@ fn run_actor(mut conn: PgConnection, mut rx: Receiver<PgRequest>) {
                     k = k + 1;
                 }
                 // Clean wire shutdown — best-effort.
-                let r = conn.close();
-                let _ = reply.send(r);
-                break;
+                let result = conn.close();
+                let _ = reply.send(result);
+                return;
             }
         }
     }
@@ -803,17 +799,4 @@ fn actor_dropped(what: &Text) -> DbError {
         f"async PG actor unavailable during {what}",
         false,
     ))
-}
-
-/// Clone a `PgPreparedStatement` for the actor's stmt-cache flow.
-/// `name` / `sql` / `param_oids` / `row_description` clone cheaply
-/// (the heavy bits are heap-shared via the underlying List/Text
-/// reference-counting).
-fn clone_prepared(s: &PgPreparedStatement) -> PgPreparedStatement {
-    PgPreparedStatement {
-        name: s.name.clone(),
-        sql: s.sql.clone(),
-        param_oids: s.param_oids.clone(),
-        row_description: s.row_description.clone(),
-    }
 }

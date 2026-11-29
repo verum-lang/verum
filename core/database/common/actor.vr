@@ -1,8 +1,10 @@
 module core.database.common.actor;
 
 mount core.async.channel.OneshotReceiver;
+mount core.async.semaphore.AsyncSemaphore;
 mount core.async.task.JoinHandle;
 mount core.database.common.error.DbError;
+mount core.sync.once.OnceLock;
 
 public(in core.database) type ShutdownFailure is ReplyClosed | WorkerFailed;
 
@@ -12,6 +14,35 @@ implement ShutdownFailure {
             ReplyClosed => "close reply",
             WorkerFailed => "close: worker join",
         }
+    }
+}
+
+/// Every holder of a streaming actor observes its one terminal outcome.
+public(in core.database) type StreamCompletion is {
+    worker: JoinHandle<Result<(), DbError>>,
+    permit: AsyncSemaphore,
+    result: OnceLock<Result<Result<(), DbError>, ShutdownFailure>>,
+};
+
+implement StreamCompletion {
+    public(in core.database) fn new(worker: JoinHandle<Result<(), DbError>>) -> StreamCompletion {
+        StreamCompletion { worker, permit: AsyncSemaphore.new(1), result: OnceLock.new() }
+    }
+
+    public(in core.database) async fn wait(&self) -> Result<Result<(), DbError>, ShutdownFailure> {
+        let permit = match self.permit.acquire().await {
+            Result.Ok(permit) => permit,
+            Result.Err(_) => return Result.Err(ShutdownFailure.WorkerFailed),
+        };
+        if let Maybe.Some(saved) = self.result.get() { return *saved; }
+        let worker = self.worker;
+        let outcome: Result<Result<(), DbError>, ShutdownFailure> = match worker.await {
+            Result.Ok(result) => Result.Ok(result),
+            Result.Err(_) => Result.Err(ShutdownFailure.WorkerFailed),
+        };
+        let _ = self.result.set(outcome);
+        drop(permit);
+        outcome
     }
 }
 

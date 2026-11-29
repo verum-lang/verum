@@ -129,9 +129,9 @@ public type MySimpleQueryResult is {
 /// Client-side it's a plain handle (not affine) — matches MySQL's
 /// session-local lifecycle and SQLite's prepared-statement shape.
 public type MysqlPreparedStatement is {
-    statement_id: Int,
-    num_params: Int,
-    num_columns: Int,
+    public(in core.database.mysql) statement_id: Int,
+    public(in core.database.mysql) num_params: Int,
+    public(in core.database.mysql) num_columns: Int,
     /// MySQL field-type byte per parameter — used by the binary
     /// protocol type vector. v0.1 trusts whatever the user supplies
     /// in `StmtParam` rather than coercing; spec parity with
@@ -141,7 +141,7 @@ public type MysqlPreparedStatement is {
     /// binary-row decoder to know each column's wire format.
     column_types: List<Int>,
     /// Original SQL — stored for tracing / EXPLAIN replay.
-    sql: Text,
+    public(in core.database.mysql) sql: Text,
 };
 
 implement Clone for MysqlPreparedStatement {

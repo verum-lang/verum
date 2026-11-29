@@ -1,0 +1,16 @@
+async fn probe_connection_shutdown() -> Int {
+    let runtime = AsyncRuntime.new();
+    let worker = runtime.spawn(ReadyConnectionWorker {});
+    if runtime.run_until_idle() != 1 { return -1; }
+    let (tx, gone) = bounded_channel<PgRequest>(1);
+    let connection = AsyncPgConnection {
+        tx, join: worker, cancel_host: "127.0.0.1", cancel_port: 5432, backend_key: Maybe.Some((41, 73)),
+    };
+    let other = connection.clone();
+    drop(gone);
+    if !(other.backend_key() is Maybe.Some((41, 73))) { return -2; }
+    if !closed_actor(connection.close().await) || !closed_actor(other.close().await) { return -3; }
+    if !closed_actor(other.ping().await) { return -4; }
+    if !(other.prepare(&"SELECT 1").await is Result.Err(DbError.Adapter(_))) { return -5; }
+    73
+}

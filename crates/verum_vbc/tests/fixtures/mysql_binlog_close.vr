@@ -1,0 +1,40 @@
+mount core.async.executor.AsyncRuntime;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type CompletedBinlogWorker is { outcome: Result<(), DbError> };
+implement Send for CompletedBinlogWorker {}
+implement Future for CompletedBinlogWorker {
+    type Output = Result<(), DbError>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<(), DbError>> { Poll.Ready(self.outcome) }
+}
+
+async fn binlog_outcome(failed: Bool) -> Bool {
+    let (signal, mut worker_commands) = bounded_channel<()>(1);
+    let (tx, rx) = bounded_channel<MysqlBinlogActorEvent>(1);
+    let outcome: Result<(), DbError> = if failed { Result.Err(DbError.Cancelled) } else { Result.Ok(()) };
+    let terminal = publish_outcome(&tx, outcome);
+    drop(tx);
+    let rt = AsyncRuntime.new();
+    let worker = rt.spawn(CompletedBinlogWorker { outcome: terminal });
+    if rt.run_until_idle() != 1 { return false; }
+    let handle = AsyncMysqlBinlogStream { inner: Shared.new(BinlogShared {
+        shutdown: signal, events: SerializedReceiver.new(rx), completion: StreamCompletion.new(worker),
+    }) };
+    let cloned = handle.clone();
+    if failed && !(handle.next_event_message().await is Result.Err(DbError.Cancelled)) { return false; }
+    let first = cloned.close().await;
+    let second = handle.close().await;
+    if failed {
+        if !(first is Result.Err(DbError.Cancelled)) || !(second is Result.Err(DbError.Cancelled)) { return false; }
+    } else if !(first is Result.Ok(())) || !(second is Result.Ok(())) { return false; }
+    (worker_commands.try_recv() is Result.Ok(()))
+        && (worker_commands.try_recv() is Result.Err(TryRecvError.Empty))
+        && (handle.next_event().await is Maybe.None)
+}
+
+async fn probe_binlog_close() -> Int {
+    if !binlog_outcome(false).await || !binlog_outcome(true).await { return -1; }
+    73
+}

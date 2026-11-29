@@ -57,7 +57,7 @@
 )
 module core.database.mysql.async_binlog;
 
-mount core.sync.mutex.{Mutex};
+mount core.database.common.actor.StreamCompletion;
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
 mount core.database.common.error.{
@@ -68,11 +68,8 @@ mount core.database.mysql.binlog.{
     BinlogConfig, BinlogStream, BinlogEvent,
     connect_binlog,
 };
-mount core.async.channel.{
-    Sender, Receiver, OneshotSender,
-    bounded_channel, oneshot,
-};
-mount core.async.task.{spawn_blocking, JoinHandle};
+mount core.async.channel.{Sender, Receiver, SerializedReceiver, TryRecvError, bounded_channel};
+mount core.async.task.spawn_blocking;
 
 // =============================================================================
 // Tunables
@@ -92,31 +89,21 @@ public type MysqlBinlogActorEvent is
     | MbaTerminated(DbError)
     | MbaClosed;
 
-/// Single shutdown command — V0 has no other control variants
-/// because the wire is single-direction streaming once
-/// COM_BINLOG_DUMP[_GTID] is in flight.
-type BinlogActorCommand is
-      BcShutdown {
-        ack: OneshotSender<Result<(), DbError>>,
-    };
-
 // =============================================================================
 // Public handle
 // =============================================================================
 
-public type AsyncMysqlBinlogStream is {
-    cmd_tx: Sender<BinlogActorCommand>,
-    event_rx: Shared<Mutex<Receiver<MysqlBinlogActorEvent>>>,
-    join: Shared<Mutex<Maybe<JoinHandle<()>>>>,
+type BinlogShared is {
+    shutdown: Sender<()>,
+    events: SerializedReceiver<MysqlBinlogActorEvent>,
+    completion: StreamCompletion,
 };
+
+public type AsyncMysqlBinlogStream is { inner: Shared<BinlogShared> };
 
 implement AsyncMysqlBinlogStream {
     public fn clone(&self) -> AsyncMysqlBinlogStream {
-        AsyncMysqlBinlogStream {
-            cmd_tx: self.cmd_tx.clone(),
-            event_rx: self.event_rx.clone(),
-            join: self.join.clone(),
-        }
+        AsyncMysqlBinlogStream { inner: self.inner.clone() }
     }
 
     /// Pull the next actor event. Returns:
@@ -126,10 +113,7 @@ implement AsyncMysqlBinlogStream {
     ///   * Maybe.Some(MbaClosed) — clean shutdown observed.
     ///   * Maybe.None — channel closed unexpectedly.
     public async fn next_event(&self) -> Maybe<MysqlBinlogActorEvent> {
-        let mut g = self.event_rx.lock().unwrap_or_else(|p| p.into_inner());
-        let fut = g.recv_fut();
-        drop(g);
-        fut.await
+        self.inner.get().events.recv().await
     }
 
     /// Convenience — flattens MbaEvent into Maybe.Some(ev),
@@ -143,21 +127,23 @@ implement AsyncMysqlBinlogStream {
         }
     }
 
-    /// Tear down the actor cleanly. Sends Shutdown, awaits the
-    /// actor's reply, then joins the actor task.
+    /// Request shutdown and drain buffered events so the worker can finish.
+    /// All holders receive the worker's final result.
     public async fn close(&self) -> Result<(), DbError> {
-        let (rs, rr) = oneshot<Result<(), DbError>>();
-        match self.cmd_tx.send_async(BcShutdown { ack: rs }).await {
-            Result.Ok(())  => {}
-            Result.Err(_)  => { return Result.Err(actor_dropped("close")); }
+        let state = self.inner.get();
+        // A full queue already contains the shutdown signal. A disconnected
+        // worker has already closed its event channel.
+        let _ = state.shutdown.try_send(());
+        loop {
+            match self.next_event().await {
+                Maybe.Some(MbaEvent(_)) => {},
+                Maybe.Some(MbaClosed) | Maybe.Some(MbaTerminated(_)) | Maybe.None => break,
+            }
         }
-        let _ = rr.await;
-        let mut guard = self.join.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.take() {
-            Maybe.Some(jh) => { let _ = jh.join().await; }
-            Maybe.None     => {}
+        match state.completion.wait().await {
+            Result.Ok(reply) => reply,
+            Result.Err(failure) => Result.Err(actor_dropped(&failure.operation())),
         }
-        Result.Ok(())
     }
 }
 
@@ -172,36 +158,26 @@ public async fn connect_binlog_async(
     mysql_cfg: MysqlConfig,
     binlog_cfg: BinlogConfig,
 ) -> Result<AsyncMysqlBinlogStream, DbError> {
-    let mysql_cfg_owned = mysql_cfg.clone();
-    let binlog_cfg_owned = binlog_cfg.clone();
     let conn_jh = spawn_blocking(move || -> Result<BinlogStream, DbError> {
-        // FUNDAMENTAL — drop the `as sync_connect_binlog` mount-rename
-        // alias (closes AOT-stdlib blocker tracked in
-        // `core-tests/context/scope/audit.md` §3.4). The pattern
-        // mirrors many recent commits (json_parse/cursor_new/run_actor/
-        // raw_write/jcs_canonicalize/b64_encode/etc.) where mount-
-        // rename aliases failed to register in the AOT pipeline,
-        // surfacing as `undefined function: <alias>` at AOT codegen.
-        // Use the qualified `connect_binlog` in-body call instead.
-        connect_binlog(&mysql_cfg_owned, binlog_cfg_owned)
+        connect_binlog(&mysql_cfg, binlog_cfg)
     });
-    let stream = match conn_jh.join().await {
+    let stream: BinlogStream = match conn_jh.await {
         Result.Ok(r)  => r?,
         Result.Err(_) => { return Result.Err(actor_dropped("connect: blocking-pool join")); }
     };
 
-    let (cmd_tx, cmd_rx) = bounded_channel<BinlogActorCommand>(4);
+    let (cmd_tx, cmd_rx) = bounded_channel<()>(1);
     let (event_tx, event_rx) = bounded_channel<MysqlBinlogActorEvent>(DEFAULT_EVENT_CAPACITY);
 
-    let join = spawn_blocking(move || -> () {
-        run_actor(stream, cmd_rx, event_tx);
+    let join = spawn_blocking(move || -> Result<(), DbError> {
+        run_actor(stream, cmd_rx, event_tx)
     });
 
-    Result.Ok(AsyncMysqlBinlogStream {
-        cmd_tx: cmd_tx,
-        event_rx: Shared.new(Mutex.new(event_rx)),
-        join: Shared.new(Mutex.new(Maybe.Some(join))),
-    })
+    let state = BinlogShared {
+        shutdown: cmd_tx, events: SerializedReceiver.new(event_rx),
+        completion: StreamCompletion.new(join),
+    };
+    Result.Ok(AsyncMysqlBinlogStream { inner: Shared.new(state) })
 }
 
 // =============================================================================
@@ -209,69 +185,35 @@ public async fn connect_binlog_async(
 // =============================================================================
 
 fn run_actor(
-    stream: BinlogStream,
-    mut cmd_rx: Receiver<BinlogActorCommand>,
+    mut stream: BinlogStream,
+    mut shutdown: Receiver<()>,
     event_tx: Sender<MysqlBinlogActorEvent>,
-) {
-    // BinlogStream.close consumes self, so we wrap it in an Option
-    // and take() at the exit branches. Between iterations we hold
-    // it via &mut for next_event.
-    let mut slot: Maybe<BinlogStream> = Maybe.Some(stream);
-
+) -> Result<(), DbError> {
     loop {
-        // Drain any pending control commands first.
-        match cmd_rx.try_recv() {
-            Result.Ok(BcShutdown { ack }) => {
-                let r = match slot.take() {
-                    Maybe.Some(s) => s.close(),
-                    Maybe.None    => Result.Ok(()),
-                };
-                let _ = ack.send(r);
-                let _ = event_tx.send(MbaClosed);
-                return;
-            }
-            Result.Err(_) => {}
+        match shutdown.try_recv() {
+            Result.Ok(()) | Result.Err(TryRecvError.Disconnected) => break,
+            Result.Err(TryRecvError.Empty) => {},
         }
-
-        // Borrow the stream mutably for the read.
-        let next_outcome = match &mut slot {
-            Maybe.Some(s) => s.next_event(),
-            Maybe.None    => { return; }
-        };
-
-        match next_outcome {
+        match stream.next_event() {
             Result.Ok(Maybe.Some(ev)) => {
-                match event_tx.send(MbaEvent(ev)) {
-                    Result.Ok(())  => {}
-                    Result.Err(_)  => {
-                        // Caller dropped the receiver — clean up.
-                        match slot.take() {
-                            Maybe.Some(s) => { let _ = s.close(); }
-                            Maybe.None    => {}
-                        }
-                        return;
-                    }
-                }
+                if event_tx.send(MbaEvent(ev)) is Result.Err(_) { break; }
             }
-            Result.Ok(Maybe.None) => {
-                // EOF — server closed the stream cleanly.
-                match slot.take() {
-                    Maybe.Some(s) => { let _ = s.close(); }
-                    Maybe.None    => {}
-                }
-                let _ = event_tx.send(MbaClosed);
-                return;
-            }
+            Result.Ok(Maybe.None) => break,
             Result.Err(e) => {
-                match slot.take() {
-                    Maybe.Some(s) => { let _ = s.close(); }
-                    Maybe.None    => {}
-                }
-                let _ = event_tx.send(MbaTerminated(e));
-                return;
+                let _ = stream.close();
+                return publish_outcome(&event_tx, Result.Err(e));
             }
         }
     }
+    publish_outcome(&event_tx, stream.close())
+}
+
+fn publish_outcome(events: &Sender<MysqlBinlogActorEvent>, result: Result<(), DbError>) -> Result<(), DbError> {
+    match &result {
+        Result.Ok(()) => { let _ = events.send(MbaClosed); }
+        Result.Err(error) => { let _ = events.send(MbaTerminated(*error)); }
+    }
+    result
 }
 
 // =============================================================================

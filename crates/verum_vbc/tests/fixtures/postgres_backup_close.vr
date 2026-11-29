@@ -21,8 +21,7 @@ async fn probe_backup_final_result() -> Int {
     drop(tx);
     let handle = AsyncBaseBackupSession {
         inner: Shared.new(BackupShared {
-            tablespaces: List.new(), event_rx: SerializedReceiver.new(rx), join: worker,
-            close_permit: AsyncSemaphore.new(1), result: OnceLock.new(),
+            tablespaces: List.new(), event_rx: SerializedReceiver.new(rx), completion: StreamCompletion.new(worker),
         }),
     };
     let other = handle.clone();

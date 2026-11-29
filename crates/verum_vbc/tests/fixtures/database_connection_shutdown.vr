@@ -1,0 +1,18 @@
+mount core.async.executor.AsyncRuntime;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type ReadyConnectionWorker is {};
+implement Send for ReadyConnectionWorker {}
+implement Future for ReadyConnectionWorker {
+    type Output = ();
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> { Poll.Ready(()) }
+}
+
+fn closed_actor(result: Result<(), DbError>) -> Bool {
+    match result {
+        Result.Err(DbError.Adapter(error)) => *error.code() == "ACTOR_CLOSED",
+        _ => false,
+    }
+}

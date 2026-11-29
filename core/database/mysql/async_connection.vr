@@ -42,7 +42,7 @@
 )
 module core.database.mysql.async_connection;
 
-mount core.sync.mutex.{Mutex};
+mount core.database.common.actor.finish_shutdown;
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
 mount core.database.common.error.{
@@ -157,7 +157,7 @@ public type LoadDataChunk is
 
 public type AsyncMysqlConnection is {
     tx: Sender<MysqlRequest>,
-    join: Shared<Mutex<Maybe<JoinHandle<()>>>>,
+    join: JoinHandle<()>,
     /// MySQL thread-id (server's `connection_id` from initial
     /// handshake). Required input to `KILL QUERY <id>`. Captured
     /// once at connect time so cancel doesn't round-trip the
@@ -176,9 +176,9 @@ implement AsyncMysqlConnection {
     public fn clone(&self) -> AsyncMysqlConnection {
         AsyncMysqlConnection {
             tx: self.tx.clone(),
-            join: self.join.clone(),
+            join: self.join,
             connection_id: self.connection_id,
-            cancel_cfg: self.cancel_cfg.clone(),
+            cancel_cfg: self.cancel_cfg,
         }
     }
 
@@ -229,7 +229,7 @@ implement AsyncMysqlConnection {
     }
 
     async fn fire_kill(&self, full_session: Bool) -> Result<(), DbError> {
-        let cfg = self.cancel_cfg.clone();
+        let cfg: MysqlConfig = self.cancel_cfg;
         let conn_id = self.connection_id;
         let jh = spawn_blocking(move || -> Result<(), DbError> {
             let mut side = core.database.mysql.connection.connect(&cfg)?;
@@ -245,7 +245,7 @@ implement AsyncMysqlConnection {
                 Result.Err(e) => Result.Err(e),
             }
         });
-        match jh.join().await {
+        match jh.await {
             Result.Ok(r)  => r,
             Result.Err(_) => Result.Err(actor_dropped("cancel: blocking-pool join")),
         }
@@ -267,10 +267,10 @@ implement AsyncMysqlConnection {
         token: core.async.cancellation.CancellationToken,
     ) {
         let conn_clone = self.clone();
-        let _ = core.async.task.spawn(async move {
+        let _ = spawn {
             let _ = token.cancelled().await;
             let _ = conn_clone.cancel_running_query().await;
-        });
+        };
     }
 
     public async fn simple_query(&self, sql: &Text)
@@ -339,18 +339,16 @@ implement AsyncMysqlConnection {
     }
 
     public async fn close(&self) -> Result<(), DbError> {
+        let worker = self.join;
         let (rs, rr) = oneshot<Result<(), DbError>>();
         match self.tx.send_async(MyReqShutdown { reply: rs }).await {
             Result.Ok(()) => {}
             Result.Err(_) => { return Result.Err(actor_dropped("close")); }
         }
-        let _ = rr.await;
-        let mut guard = self.join.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.take() {
-            Maybe.Some(jh) => { let _ = jh.join().await; }
-            Maybe.None     => {}
+        match finish_shutdown(worker, rr).await {
+            Result.Ok(reply) => reply,
+            Result.Err(failure) => Result.Err(actor_dropped(&failure.operation())),
         }
-        Result.Ok(())
     }
 
     /// COM_STMT_PREPARE — server-side prepared statement.
@@ -447,13 +445,13 @@ public async fn connect(
     cfg: &MysqlConfig,
     mailbox_capacity: Int,
 ) -> Result<AsyncMysqlConnection, DbError> {
-    let cfg_owned = cfg.clone();
-    let cancel_cfg = cfg.clone();
+    let cfg_owned: MysqlConfig = *cfg;
+    let cancel_cfg: MysqlConfig = *cfg;
     let conn_jh: JoinHandle<Result<MysqlConnection, DbError>> =
         spawn_blocking(move || -> Result<MysqlConnection, DbError> {
         core.database.mysql.connection.connect(&cfg_owned)
     });
-    let conn = match conn_jh.join().await {
+    let conn: MysqlConnection = match conn_jh.await {
         Result.Ok(r)  => r?,
         Result.Err(_) => { return Result.Err(actor_dropped("connect: blocking-pool join")); }
     };
@@ -472,7 +470,7 @@ public async fn connect(
 
     Result.Ok(AsyncMysqlConnection {
         tx: tx,
-        join: Shared.new(Mutex.new(Maybe.Some(join))),
+        join: join,
         connection_id: connection_id,
         cancel_cfg: cancel_cfg,
     })
@@ -579,7 +577,7 @@ fn run_actor(mut conn: MysqlConnection, mut rx: Receiver<MysqlRequest>) {
                     Maybe.None => {
                         match conn.prepare(&sql) {
                             Result.Ok(stmt) => {
-                                let evicted = cache.insert(fp, clone_my_prepared(&stmt));
+                                let evicted = cache.insert(fp, stmt.clone());
                                 match evicted {
                                     Maybe.Some(e) => { let _ = conn.close_prepared(&e); }
                                     Maybe.None    => {}
@@ -616,7 +614,7 @@ fn run_actor(mut conn: MysqlConnection, mut rx: Receiver<MysqlRequest>) {
                 }
                 let r = conn.close();
                 let _ = reply.send(r);
-                break;
+                return;
             }
         }
     }
@@ -681,19 +679,4 @@ fn actor_dropped(what: &Text) -> DbError {
         f"async MySQL actor unavailable during {what}",
         false,
     ))
-}
-
-/// Clone a `MysqlPreparedStatement` for the actor's stmt-cache
-/// flow. Param/column type vectors clone cheaply (List shares
-/// the underlying buffer via reference-counting); SQL is a Text
-/// clone for tracing parity.
-fn clone_my_prepared(s: &MysqlPreparedStatement) -> MysqlPreparedStatement {
-    MysqlPreparedStatement {
-        statement_id: s.statement_id,
-        num_params:   s.num_params,
-        num_columns:  s.num_columns,
-        param_types:  s.param_types.clone(),
-        column_types: s.column_types.clone(),
-        sql:          s.sql.clone(),
-    }
 }

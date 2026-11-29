@@ -1,0 +1,6 @@
+database/common/actor.vr ShutdownFailure ShutdownFailure.operation StreamCompletion StreamCompletion.new StreamCompletion.wait
+sync/once.vr Once Once.new Once.is_completed OnceLock OnceLock<T>.new OnceLock<T>.get OnceLock<T>.set OnceLock<T>.try_get_or_set INCOMPLETE RUNNING COMPLETE POISONED
+intrinsics/atomic.vr compiler_fence
+intrinsics/mod.vr spin_hint atomic.* memory.*
+intrinsics/runtime/sync.vr spin_hint spin_loop_hint compiler_fence
+intrinsics/control.vr unreachable_unchecked
