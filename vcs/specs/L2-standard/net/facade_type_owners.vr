@@ -1,0 +1,15 @@
+// @test: typecheck-pass
+// @tier: 0
+// @level: L2
+// @tags: net, tls, x509, imports
+
+mount core.net.{Url, HttpUrl};
+mount core.net.tls13.Tls13RecordError;
+mount core.security.x509.SpkiRsaPublicKey;
+
+fn general_url(value: Url) -> core.net.url.Url { value }
+fn http_url(value: HttpUrl) -> core.net.http.HttpUrl { value }
+fn tls_record(value: Tls13RecordError) -> core.net.tls13.record.aead.Tls13RecordError { value }
+fn public_key(value: SpkiRsaPublicKey) -> core.security.x509.spki.SpkiRsaPublicKey { value }
+
+fn main() {}

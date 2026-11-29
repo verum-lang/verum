@@ -102,7 +102,7 @@ public mount .name.{DistinguishedName, RelativeDistinguishedName, NameAttribute,
 // Re-exports — SPKI
 public mount .spki.{
     Spki, SubjectPublicKey,
-    RsaPublicKey, EcPublicKeyBytes,
+    SpkiRsaPublicKey, EcPublicKeyBytes,
     Ed25519PublicKeyBytes, Ed448PublicKeyBytes,
     X25519PublicKeyBytes,  X448PublicKeyBytes,
 };

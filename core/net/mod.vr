@@ -129,6 +129,7 @@ public mount .addr.SocketAddr;
 public mount .addr.SocketAddrV4;
 public mount .addr.SocketAddrV6;
 public mount .resolve.ToSocketAddrs;
+public mount .url.Url;
 
 // From tcp
 public mount .tcp.TcpStream;
@@ -156,7 +157,7 @@ public mount .http.Response;
 public mount .http.HttpClient;
 public mount .http.HttpHandler;
 public mount .http.HttpError;
-public mount .http.Url;
+public mount .http.HttpUrl;
 public mount .http.Cookie;
 public mount .http.ClientConfig;
 public mount .http.HttpPoolConfig;

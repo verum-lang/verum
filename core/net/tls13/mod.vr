@@ -117,7 +117,7 @@ public mount .keyschedule.{
     SecretBytes, EarlySecret, HandshakeSecret, MasterSecret,
     TrafficSecret, TrafficKeys, TrafficPhase, TrafficDirection,
 };
-public mount .record.{ContentType, AeadState, RecordError,
+public mount .record.{ContentType, AeadState, Tls13RecordError,
                       MAX_PLAINTEXT_SIZE, MAX_CIPHERTEXT_SIZE};
 public mount .handshake.{
     HandshakeMessage, ClientHello, ServerHello, EncryptedExtensions,
