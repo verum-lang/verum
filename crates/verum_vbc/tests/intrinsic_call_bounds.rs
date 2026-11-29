@@ -129,8 +129,10 @@ fn text_storage_retirement_and_adoption_complete_on_the_calling_stack() {
 }
 
 #[test]
-fn pointer_arithmetic_excludes_suspension_without_certifying_the_pointee() {
-    for name in ["ptr_offset", "ptr_offset_mut", "ptr_add", "ptr_sub"] {
+fn pointer_address_operations_exclude_suspension_without_certifying_the_pointee() {
+    for name in [
+        "ptr_offset", "ptr_offset_mut", "ptr_add", "ptr_sub", "ptr_is_null", "intrinsic_ptr_is_null",
+    ] {
         let operation = &lookup_intrinsic(name).unwrap().intrinsic;
         assert_eq!(
             operation.call_bound(),
