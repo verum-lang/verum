@@ -47,6 +47,7 @@
 module core.net.weft.listener;
 
 mount core.net.tcp.{TcpListener, TcpStream};
+mount core.io.IoError;
 mount core.net.addr.{SocketAddr, IpAddr};
 mount core.async.cancellation.{CancellationToken};
 mount core.async.io_protocols.{WriteFuture};
@@ -54,6 +55,7 @@ mount core.async.timer;
 mount core.sync.atomic.{AtomicBool, AtomicInt, MemoryOrdering};
 mount core.net.weft.handler.{Handler};
 mount core.net.weft.connection.{serve_http1, ConnectionConfig};
+mount core.net.weft.transport.WeftTransport;
 mount core.net.weft.io_uring_accept.{IoUringAcceptConfig};
 // Reached through ambient visibility rather than a request
 // until now (T0780 census).
@@ -115,6 +117,10 @@ implement ListenerConfig {
         ListenerConfig { reuseport: enabled, ..self }
     }
 
+    public(in core.net.weft) fn bind_listener(&self, addr: Text) -> Result<TcpListener, IoError> {
+        if self.reuseport { TcpListener.bind_reuseport(addr) } else { TcpListener.bind(addr) }
+    }
+
     public fn with_per_ip_max(self, max: Int) -> ListenerConfig {
         ListenerConfig { per_ip_max: max, ..self }
     }
@@ -167,6 +173,9 @@ public type PlainHttp1Runner<H> is {
     draining: Shared<AtomicBool>,
     connection_cfg: ConnectionConfig,
 };
+
+implement<H: Send + Sync> Send for PlainHttp1Runner<H> {}
+implement<H: Send + Sync> Sync for PlainHttp1Runner<H> {}
 
 implement<H: Handler + Send + Sync + 'static> PlainHttp1Runner<H> {
     public fn new(
@@ -240,6 +249,16 @@ public async fn accept_loop<R: ConnectionRunner + Clone + Send + Sync + 'static>
     draining: Shared<AtomicBool>,
     runner: R,
 ) -> Result<(), Text> {
+    accept_connections(listener, config, &token, &*draining, runner).await
+}
+
+public(in core.net.weft) async fn accept_connections<R: ConnectionRunner + Clone + Send + Sync + 'static>(
+    listener: TcpListener,
+    config: ListenerConfig,
+    token: &CancellationToken,
+    draining: &AtomicBool,
+    runner: R,
+) -> Result<(), Text> {
     // ConnectionLimiter + PerIpLimiter: shared atomic + RAII ticket
     // pattern. The accept loop *acquires* a ticket before spawning
     // the per-conn task; the ticket's `Drop` impl decrements both
@@ -267,7 +286,7 @@ public async fn accept_loop<R: ConnectionRunner + Clone + Send + Sync + 'static>
         if token.is_cancelled() { break; }
         if draining.load(MemoryOrdering.Acquire) { break; }
 
-        match listener.accept_cancellable(&token).await {
+        match listener.accept_cancellable(token).await {
             Result.Err(_cancelled) => break,
             Result.Ok(Result.Err(_e)) => {
                 // Back off briefly on listener-level errors (EMFILE
@@ -413,7 +432,7 @@ implement ConnectionLimiter {
 
 /// RAII guard for one occupied slot. Dropping releases the slot.
 /// Move-only by design — cloning would double-release.
-public type ConnectionTicket is {
+public type affine ConnectionTicket is {
     in_flight: Shared<AtomicInt>,
     /// Per-IP slot the ticket also owns (Maybe.None if per-IP limit
     /// disabled). The Drop impl releases both atomically — global
@@ -471,7 +490,7 @@ implement PerIpLimiter {
             Maybe.Some((_, counter)) => (*counter).clone(),
             Maybe.None => {
                 let s = Shared.new(AtomicInt.new(0));
-                self.counters.insert((*peer).clone(), s.clone());
+                self.counters.insert(*peer, s.clone());
                 s
             }
         };
@@ -511,11 +530,7 @@ implement<H: Handler + Send + Sync + 'static> Server<H> {
     /// Bind a TCP listener and wrap it with the given handler
     /// (typically a `Router`). Honours `config.reuseport`.
     public fn bind(addr: Text, app: H, config: ListenerConfig) -> Result<Server<H>, Text> {
-        let listener_res = if config.reuseport {
-            TcpListener.bind_reuseport(addr)
-        } else {
-            TcpListener.bind(addr)
-        };
+        let listener_res = config.bind_listener(addr);
         match listener_res {
             Result.Err(e) => Result.Err(f"bind failed: {e}"),
             Result.Ok(listener) => Result.Ok(Server {
@@ -558,10 +573,10 @@ implement<H: Handler + Send + Sync + 'static> Server<H> {
         let Server { listener, app, config, token, draining } = self;
         let runner = PlainHttp1Runner.new(
             app,
-            token.clone(),
-            draining.clone(),
+            token,
+            draining,
             config.connection.clone(),
         );
-        accept_loop(listener, config, token, draining, runner).await
+        accept_connections(listener, config, &runner.token, &*runner.draining, runner.clone()).await
     }
 }

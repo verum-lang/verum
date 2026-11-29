@@ -94,7 +94,7 @@ mount core.async.cancellation.{CancellationToken};
 mount core.sync.atomic.{AtomicBool, MemoryOrdering};
 mount core.io.{IoError};
 mount core.net.weft.transport.{WeftTransport};
-mount core.net.weft.listener.{ConnectionRunner, Server, accept_loop};
+mount core.net.weft.listener.{ConnectionRunner, Server, accept_connections};
 mount core.net.weft.connection.{ConnectionConfig};
 
 // =============================================================================
@@ -493,13 +493,9 @@ implement<H: WsHandler + Send + Sync + 'static> ConnectionRunner for WsRunner<H>
     }
 
     async fn refuse_overloaded(&self, stream: TcpStream) {
-        // Mirror the HTTP/1.1 plaintext 503. Post-#316: emit bytes
-        // straight into the byte buffer.
         let msg = "HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 11\r\n\r\noverloaded\n";
-        let mut buf: List<Byte> = List.with_capacity(msg.len());
-        for b in msg.as_bytes().iter() { buf.push(*b); }
         let mut s = stream;
-        let _ = s.write_async(&buf).await;
+        let _ = s.write_all_bytes(msg.as_bytes()).await;
     }
 }
 
@@ -610,7 +606,7 @@ fn negotiate_subprotocol(req_headers: &Headers, offered: &List<Text>) -> Maybe<T
     for raw in client_offer.split(",") {
         let c = raw.trim();
         for s in offered.iter() {
-            if s == &c { return Maybe.Some(c); }
+            if s == &c { return Maybe.Some(s.clone()); }
         }
     }
     Maybe.None
@@ -654,7 +650,7 @@ mount core.net.weft.listener.{ListenerConfig};
 
 public type WsServer<H> is {
     listener: TcpListener,
-    handler: Heap<H>,
+    handler: Shared<H>,
     listener_cfg: ListenerConfig,
     ws_cfg: WsConfig,
     token: CancellationToken,
@@ -668,17 +664,13 @@ implement<H: WsHandler + Send + Sync + 'static> WsServer<H> {
         listener_cfg: ListenerConfig,
         ws_cfg: WsConfig,
     ) -> Result<WsServer<H>, Text> {
-        let listener = match (if listener_cfg.reuseport {
-            TcpListener.bind_reuseport(addr)
-        } else {
-            TcpListener.bind(addr)
-        }) {
+        let listener = match listener_cfg.bind_listener(addr) {
             Result.Err(e) => return Result.Err(f"bind failed: {e}"),
             Result.Ok(l)  => l,
         };
         Result.Ok(WsServer {
             listener: listener,
-            handler: Heap.new(handler),
+            handler: Shared.new(handler),
             listener_cfg: listener_cfg,
             ws_cfg: ws_cfg,
             token: CancellationToken.new(),
@@ -696,13 +688,8 @@ implement<H: WsHandler + Send + Sync + 'static> WsServer<H> {
     }
 
     pub async fn serve(self) -> Result<(), Text> {
-        let runner = WsRunner.new(
-            self.handler.clone(),
-            self.token.clone(),
-            self.draining.clone(),
-            self.ws_cfg.clone(),
-        );
-        let WsServer { listener, listener_cfg, token, draining, .. } = self;
-        accept_loop(listener, listener_cfg, token, draining, runner).await
+        let WsServer { listener, handler, listener_cfg, ws_cfg, token, draining } = self;
+        let runner = WsRunner.from_shared(handler, token, draining, ws_cfg);
+        accept_connections(listener, listener_cfg, &runner.token, &*runner.draining, runner.clone()).await
     }
 }

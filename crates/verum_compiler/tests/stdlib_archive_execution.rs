@@ -174,6 +174,56 @@ fn weft_overload_sends_the_complete_http_response() {
 }
 
 #[test]
+#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive and loopback TCP"]
+fn websocket_bind_shares_one_non_clone_handler_across_sessions() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = reservation.local_addr().unwrap();
+    let source = include_str!("fixtures/weft_shared_handler.vr")
+        .replace("TEST_PORT", &address.port().to_string());
+    let module = compile_from_archive(&source);
+    drop(reservation);
+    let (done, result) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        done.send(execute_main(module)).unwrap();
+    });
+
+    for sequence in [1, 2] {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut peer = loop {
+            match TcpStream::connect(address) {
+                Ok(peer) => break peer,
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused
+                    && Instant::now() < deadline && !server.is_finished() =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("connection {sequence} failed: {err}"),
+            }
+        };
+        peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        peer.write_all(b"GET /session HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
+        let mut response = BufReader::new(peer);
+        let mut headers = String::new();
+        loop {
+            let n = response.read_line(&mut headers).unwrap();
+            assert!(n > 0 && headers.len() < 16_384, "incomplete handshake");
+            if headers.ends_with("\r\n\r\n") { break; }
+        }
+        assert!(headers.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        assert!(headers.contains("\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+        let mut frame = [0; 3];
+        response.read_exact(&mut frame).unwrap();
+        assert_eq!(frame, [0x82, 1, sequence]);
+    }
+    assert_eq!(result.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
+    server.join().unwrap();
+}
+
+#[test]
 #[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn rwlock_methods_preserve_the_declared_lock_result() {
     let source = r#"
@@ -486,7 +536,10 @@ fn compile_from_archive(source: &str) -> verum_vbc::module::VbcModule {
 }
 
 fn execute_from_archive(source: &str) -> i64 {
-    let module = compile_from_archive(source);
+    execute_main(compile_from_archive(source))
+}
+
+fn execute_main(module: verum_vbc::module::VbcModule) -> i64 {
     let main = module.find_function_by_name("app.main").unwrap();
     let mut vm = Interpreter::new(Arc::new(module));
     vm.run_global_ctors().unwrap();

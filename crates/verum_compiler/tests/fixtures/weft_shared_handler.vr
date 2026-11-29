@@ -1,0 +1,39 @@
+module app;
+
+mount core.net.weft.websocket.{WsHandler, WsSession, WsRequestInfo, WsConfig, WsServer};
+mount core.net.weft.listener.ListenerConfig;
+mount core.net.weft.transport.WeftTransport;
+mount core.async.cancellation.CancellationToken;
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
+mount core.base.protocols.{Send, Sync};
+
+type CountingHandler is { count: AtomicInt };
+implement Send for CountingHandler {}
+implement Sync for CountingHandler {}
+
+implement WsHandler for CountingHandler {
+    async fn on_connect<T: WeftTransport>(
+        &self, session: &mut WsSession<T>, info: &WsRequestInfo, token: &CancellationToken,
+    ) {
+        let sequence = self.count.fetch_add(1, MemoryOrdering.AcqRel) + 1;
+        let mut message: List<Byte> = [];
+        message.push(sequence as Byte);
+        match session.send_binary(message).await {
+            Result.Ok(()) => {},
+            Result.Err(_) => panic("binary reply failed"),
+        }
+        if sequence == 2 { token.cancel(); }
+    }
+}
+
+async fn main() -> Int {
+    let handler = CountingHandler { count: AtomicInt.new(0) };
+    let server = match WsServer.bind("127.0.0.1:TEST_PORT", handler, ListenerConfig.default(), WsConfig.default()) {
+        Result.Ok(server) => server,
+        Result.Err(reason) => panic(reason),
+    };
+    match server.serve().await {
+        Result.Ok(()) => 1,
+        Result.Err(reason) => panic(reason),
+    }
+}
