@@ -451,9 +451,39 @@ pub(super) struct Analysis<'a, 'ctx> {
     active: Set<u32>,
     work: usize,
 }
+
+/// Return the only instruction which can enter this recovery handler. Scalar
+/// moves and witness selection cannot throw. An incoming branch could have
+/// entered with a different exception handler, even at the same call site.
+fn single_protected_call(
+    body: &[I],
+    begin: usize,
+    handler: usize,
+    targets: &Set<usize>,
+) -> Option<usize> {
+    let mut call = None;
+    for pc in begin + 1..handler {
+        if targets.contains(&pc) {
+            return None;
+        }
+        match body.get(pc)? {
+            I::Nop | I::SetCallWitness { .. } | I::BindMethodReceiver { .. }
+            | I::BindProtocolReceiver { .. } => {}
+            I::Call { .. } | I::CallG { .. } | I::CallM { .. } if call.is_none() => {
+                call = Some(pc);
+            }
+            I::Mov { .. } | I::LoadUnit { .. } | I::LoadTrue { .. } | I::LoadFalse { .. }
+            | I::LoadI { .. } | I::LoadSmallI { .. } => {}
+            I::TryEnd => return call,
+            _ => return None,
+        }
+    }
+    None
+}
+
 impl<'a, 'ctx> Analysis<'a, 'ctx> {
     #[cfg(test)]
-    fn new(
+    pub(super) fn new(
         module: &'a VbcModule,
         calls: &'a Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
         sites: &'a Map<u32, List<ReferenceSite<'ctx>>>,
@@ -559,6 +589,12 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             });
         let mut calls = Map::new();
         let mut object_calls: Map<usize, List<_>> = Map::new();
+        let protected_calls: Map<_, _> = instructions.iter().enumerate().filter_map(|(pc, op)| {
+            let I::TryBegin { handler_offset } = op else { return None };
+            let handler = pc.checked_add_signed(*handler_offset as isize)?;
+            Some((pc, single_protected_call(instructions, pc, handler, &branch_targets)?))
+        }).collect();
+        let mut readonly_recoveries = Map::new();
         for (id, call) in self.calls.get(&instance).into_iter().flatten() {
             if sites.get(&call.instruction).is_some_and(|markers|
                 markers.iter().any(|marker| matches!(marker, ReferenceSiteKind::ObjectMethodArms { .. }))) {
@@ -582,6 +618,15 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             value_inputs.remove(&pc);
             call_inputs.remove(&pc);
             let mut edges: List<(usize, State)> = List::new();
+            if let Some(&handler) = readonly_recoveries.get(&pc) {
+                // The selected callee cannot write through an alias. The
+                // exceptional edge precedes its result assignment. Carry only
+                // possible input identities, never heap or tag facts.
+                edges.push((handler, State {
+                    parameter_origins: state.parameter_origins.clone(),
+                    ..State::default()
+                }));
+            }
             let mut next = true;
             let mut write: Option<(Reg, R)> = None;
             let mut written_cell = Some(false);
@@ -616,7 +661,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 | I::LoadSmallI { dst, .. }
                 | I::New { dst, .. }
                 | I::NewG { dst, .. } => write = Some((*dst, R::Value)),
-                I::TypeResource { dst, .. } | I::TypeIdentity { dst, .. } => {
+                I::TypeResource { dst, .. } | I::TypeIdentity { dst, .. } | I::TypeLayout { dst, .. } => {
                     write = Some((*dst, R::Value));
                 }
                 I::Not { dst, src } | I::CvtToI { dst, src }
@@ -888,15 +933,22 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 }
                 I::Panic { .. } | I::Unreachable => next = false,
                 I::TryBegin { handler_offset } => {
-                    // Recovery can run after any call in the protected body. No
-                    // register or heap facts at entry prove the state at catch.
-                    edges.push(((pc as i64 + i64::from(*handler_offset)) as usize, State::default()));
-                    for uses in &mut parameter_uses { *uses |= 8; }
+                    let handler = (pc as i64 + i64::from(*handler_offset)) as usize;
+                    if let Some(&call) = protected_calls.get(&pc)
+                        && let Some((target, _)) = calls.get(&call)
+                        && !self.emitted_body(*target).may_write
+                    {
+                        readonly_recoveries.insert(call, handler);
+                    } else {
+                        for uses in &mut parameter_uses { *uses |= 8; }
+                        edges.push((handler, State::default()));
+                    }
                 }
                 I::TryEnd => {}
                 I::GetException { dst } => write = Some((*dst, R::Unknown)),
                 I::DiscardException { dst } => {
-                    may_write = true;
+                    // Native discard frees only the runtime-owned panic packet
+                    // and its Text fields. A raw throw runs no user destructor.
                     state.invalidate_storage();
                     write = Some((*dst, R::Value));
                 }
@@ -952,7 +1004,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     }
                     write = Some((*dst, R::Unknown));
                 }
-                I::Call { dst, .. } | I::CallG { dst, .. } | I::CallM { dst, .. } => {
+                I::Call { dst, args, .. } | I::CallG { dst, args, .. } | I::CallM { dst, args, .. } => {
                     let result = if let Some((id, receipt)) = calls.get(&pc) {
                         let callee = self.emitted_body(*id);
                         let inputs: List<_> = receipt
@@ -1010,9 +1062,12 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                             ResultView::LoadedSlot | ResultView::Opaque => R::Unknown,
                         }
                     } else {
-                        for uses in &mut parameter_uses {
-                            *uses |= 8;
+                        // An opaque call can inspect its actual operands and mutate
+                        // published storage. Unrelated parameters keep their carrier.
+                        if let I::CallM { receiver, .. } = instruction {
+                            use_input(*receiver, 8, &state);
                         }
+                        for reg in args.iter() { use_input(reg, 8, &state); }
                         may_write = true;
                         state.invalidate_storage();
                         R::Unknown
@@ -1146,6 +1201,21 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     use_input(right, 2, &state);
                     may_write = true;
                     state.invalidate_storage();
+                }
+                I::MemExtended { sub_op, operands } if *sub_op == Mem::DerefScalarRef.to_byte() => {
+                    let mut pos = 0;
+                    let mut reg = || verum_vbc::encoding::decode_reg(operands, &mut pos);
+                    let (Ok(dst), Ok(source)) = (reg(), reg()) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    let [representation] = operands[pos..] else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if verum_vbc::module::CType::narrow_scalar(TypeId(u32::from(representation))).is_none() {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    use_input(source, 2, &state);
+                    write = Some((dst, R::Value));
                 }
                 I::MemExtended { sub_op, operands } if *sub_op == Mem::DerefValue as u8 => {
                     let mut cursor = 0;

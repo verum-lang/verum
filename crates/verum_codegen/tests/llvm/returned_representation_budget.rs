@@ -161,6 +161,59 @@ fn reference_opcode_does_not_prove_a_native_passthrough() {
 }
 
 #[test]
+fn type_layout_and_an_unrelated_opaque_argument_preserve_the_object_receiver() {
+    let ast = verum_fast_parser::Parser::new(r#"
+        type Cell is { value: Int };
+        fn inspect(input: &Cell) -> Int { input.value }
+        fn separate(owner: &Cell, other: &Cell) -> Int {
+            let width = Int.stride;
+            inspect(other);
+            owner.value + width
+        }
+        fn exposed(owner: &Cell) -> Int { inspect(owner); owner.value }
+    "#).parse_module().unwrap();
+    let module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let separate = module.find_function_by_name("separate").unwrap();
+    let exposed = module.find_function_by_name("exposed").unwrap();
+    let mut calls = Map::new();
+    calls.insert(separate.0, List::new());
+    calls.insert(exposed.0, List::new());
+    let sites = Map::new();
+    let mut analysis = Analysis::new(&module, &calls, &sites);
+    let distinct = analysis.body(separate);
+    assert_eq!(distinct.parameter_uses[0], 1);
+    assert_ne!(distinct.parameter_uses[1] & 8, 0);
+    assert!(distinct.may_write && distinct.call_inputs.is_empty());
+    let shared = analysis.body(exposed);
+    assert_ne!(shared.parameter_uses[0] & 8, 0);
+    assert!(shared.call_inputs.is_empty());
+}
+
+#[test]
+fn only_a_single_call_can_supply_a_precise_recovery_edge() {
+    let call = I::Call {
+        dst: Reg(1), func_id: 2,
+        args: verum_vbc::instruction::RegRange { start: Reg(0), count: 1 },
+    };
+    let movement = I::Mov { dst: Reg(0), src: Reg(1) };
+    let mut body = vec![I::TryBegin { handler_offset: 5 }, I::Nop, call.clone(), movement.clone(),
+        I::TryEnd, I::RetV];
+    let mut targets = Set::new();
+    assert_eq!(single_protected_call(&body, 0, 5, &targets), Some(2));
+    targets.insert(3);
+    assert_eq!(single_protected_call(&body, 0, 5, &targets), None);
+    targets.clear();
+    body[1] = movement;
+    assert_eq!(single_protected_call(&body, 0, 5, &targets), Some(2));
+    body[1] = I::Nop;
+    body[3] = call;
+    assert_eq!(single_protected_call(&body, 0, 5, &targets), None);
+    body[3] = I::DerefMut { ref_reg: Reg(0), value: Reg(1) };
+    assert_eq!(single_protected_call(&body, 0, 5, &targets), None);
+    assert_eq!(single_protected_call(&body, 0, 2, &targets), None);
+}
+
+#[test]
 fn raw_place_requires_the_selected_local_borrow_and_conversion() {
     use verum_vbc::instruction::CbgrSubOpcode;
 

@@ -25,6 +25,41 @@ fn id(module: &VbcModule, name: &str) -> u32 {
 }
 
 #[test]
+fn recovery_keeps_the_uses_of_the_selected_callee_and_handler() {
+    let vbc = compile(r#"
+        type Cell is { value: Int };
+        fn read(cell: &Cell) -> Int { cell.value }
+        fn write(cell: &mut Cell) -> Int { cell.value = 7; cell.value }
+        fn read_or_recover(cell: &Cell) -> Int {
+            try { read(cell) } recover |_| { cell.value }
+        }
+        fn write_or_recover(cell: &mut Cell) -> Int {
+            try { write(cell) } recover |_| { cell.value }
+        }
+        fn publish_on_recovery(cell: &Cell, other: &Cell) -> &Cell {
+            try { read(cell); other } recover |_| { cell }
+        }
+    "#);
+    let context = Context::create();
+    let mut lower = VbcToLlvmLowering::new(
+        &context, LoweringConfig::debug("recovery").with_debug_info(false),
+    );
+    lower.lower_module(&vbc).unwrap();
+    let calls = lower.native_calls.resolve(lower.module());
+    let sites = lower.native_calls.resolve_reference_sites(&calls);
+    let mut analysis = crate::llvm::return_representation::Analysis::new(&vbc, &calls, &sites);
+    let mut facts = |name| analysis.body(vbc.find_function_by_name(name).unwrap());
+    let read = facts("read_or_recover");
+    assert_eq!(read.parameter_uses[0], 1);
+    assert!(!read.may_write);
+    let write = facts("write_or_recover");
+    assert!(write.may_write);
+    assert_ne!(write.parameter_uses[0], 1);
+    let published = facts("publish_on_recovery");
+    assert_ne!(published.parameter_uses[0], 1);
+}
+
+#[test]
 fn native_receipts_follow_forward_calls_and_actual_result_words() {
     let vbc = compile(
         "fn probe(value: Int) -> Int { later(value) } fn later(value: Int) -> Int { value + 7 }",
