@@ -95,15 +95,6 @@ fn probe_scheduler_cancellation() -> Int {
 
 fn blocking_value() -> Int { 73 }
 
-type SetChild is {value: Int};
-implement Send for SetChild {}
-implement Future for SetChild {
-    type Output = Int;
-    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
-        if self.value < 0 { Poll.Pending } else { Poll.Ready(self.value) }
-    }
-}
-
 type affine SetOutput is { value: Int };
 implement Send for SetOutput {}
 implement Drop for SetOutput {
@@ -135,27 +126,69 @@ fn probe_scheduler_owned_output() -> Int {
     if drop_count(0) == before + 1 { 1 } else { -3 }
 }
 
+fn count_set_wakes(increment: Int) -> Int {
+    static WAKES: AtomicInt = AtomicInt.new(0);
+    WAKES.fetch_add(increment, MemoryOrdering.Relaxed)
+}
+
+fn clone_set_waker(data: &unsafe Byte) -> RawWaker {
+    RawWaker.new(data, RawWakerVTable.new(clone_set_waker, wake_set, wake_set, noop_drop))
+}
+
+fn wake_set(_data: &unsafe Byte) { let _ = count_set_wakes(1); }
+
 fn probe_join_set() -> Int {
     let runtime = AsyncRuntime.new();
-    let mut jobs: core.async.task.JoinSet<Int> = core.async.task.JoinSet.new();
+    let before = drop_count(0);
+    let mut jobs: core.async.task.JoinSet<SetOutput> = core.async.task.JoinSet.new();
     {
         let _scope = RuntimeScope.enter(&runtime);
-        jobs.spawn(SetChild {value: -1});
-        jobs.spawn(SetChild {value: 73});
+        jobs.spawn(OwnedChild {value: -1});
+        jobs.spawn(OwnedChild {value: 73});
     }
-    let waker = noop_waker();
+    let before_wakes = count_set_wakes(0);
+    let waker = unsafe { Waker.from_raw(clone_set_waker(0 as &unsafe Byte)) };
     let mut cx = Context.from_waker(&waker);
     if jobs.len() != 2 || !jobs.poll(&mut cx).is_pending() { return -1; }
-    runtime.run_until_idle();
-    if !(jobs.poll(&mut cx) is Poll.Ready(Result.Ok(73))) || jobs.len() != 1 { return -2; }
+    if runtime.run_until_idle() != 1 || count_set_wakes(0) != before_wakes + 1 { return -8; }
+    let output = jobs.poll(&mut cx);
+    match &output {
+        Poll.Ready(Result.Ok(output)) => {
+            if output.value != 73 || drop_count(0) != before { return -2; }
+        },
+        _ => return -2,
+    }
+    drop(output);
+    if jobs.len() != 1 || drop_count(0) != before + 1 { return -7; }
     if !jobs.poll(&mut cx).is_pending() { return -3; }
     let pending = &jobs;
     pending.cancel_all();
     if pending.len() != 1 { return -6; }
-    runtime.run_until_idle();
+    if runtime.run_until_idle() != 1 || count_set_wakes(0) != before_wakes + 2 { return -9; }
     if !(jobs.poll(&mut cx) is Poll.Ready(Result.Err(JoinError.Cancelled))) { return -4; }
-    if !jobs.is_empty() || !jobs.poll(&mut cx).is_pending() { return -5; }
+    if !jobs.is_empty() || !jobs.poll(&mut cx).is_pending() || drop_count(0) != before + 1 { return -5; }
     1
+}
+
+fn probe_detached_join_set() -> Int {
+    let runtime = AsyncRuntime.new();
+    let before = drop_count(0);
+    let mut jobs: JoinSet<SetOutput> = JoinSet.new();
+    let _scope = RuntimeScope.enter(&runtime);
+    jobs.spawn(OwnedChild { value: 17 });
+    jobs.detach_all();
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    if !jobs.is_empty() || !jobs.poll(&mut cx).is_pending() { return -1; }
+    jobs.spawn(OwnedChild { value: 73 });
+    if !jobs.poll(&mut cx).is_pending() || runtime.run_until_idle() != 2 { return -2; }
+    let output = jobs.poll(&mut cx);
+    match &output {
+        Poll.Ready(Result.Ok(value)) if value.value == 73 && drop_count(0) == before + 1 => {},
+        _ => return -3,
+    }
+    drop(output);
+    if jobs.is_empty() && jobs.poll(&mut cx).is_pending() && drop_count(0) == before + 2 { 1 } else { -4 }
 }
 
 fn blocking_failure() -> Int { panic("worker failed") }

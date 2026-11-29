@@ -274,13 +274,16 @@ fn joined_task_retires_the_pending_future_before_publishing_its_result() {
     for module in [module, wire] {
         let drive = module.find_function_by_name("core.async.executor.drive_join").unwrap();
         let blocking = module.find_function_by_name("core.async.executor.probe_blocking_join").unwrap();
-        let queued = ["probe_scheduler_join", "probe_scheduler_cancellation", "probe_scheduler_owned_output", "probe_shared_payload", "probe_released_shared_payload", "probe_mutex_payload", "probe_join_set"].map(|name| {
-            module.find_function_by_name(&format!("core.async.executor.{name}")).unwrap()
-        });
+        let queued = [
+            "probe_scheduler_join", "probe_scheduler_cancellation", "probe_scheduler_owned_output",
+            "probe_shared_payload", "probe_released_shared_payload", "probe_mutex_payload",
+            "probe_join_set", "probe_detached_join_set",
+        ].map(|name| (name, module.find_function_by_name(&format!("core.async.executor.{name}")).unwrap()));
         let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
         vm.run_global_ctors().unwrap();
-        for entry in queued {
-            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(1));
+        for (name, entry) in queued {
+            let result = vm.execute_function(entry).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(result.try_as_i64(), Some(1), "{name}");
         }
         for (panics, expected) in [(false, 73), (true, -1)] {
             let args = [verum_vbc::Value::from_bool(panics)];

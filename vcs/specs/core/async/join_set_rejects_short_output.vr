@@ -1,0 +1,30 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E312
+// @tags: core, async, lifetimes
+
+mount core.async.task.JoinSet;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.base.protocols.Send;
+
+type Payload is { value: &Int };
+implement Send for Payload {}
+
+type Produces is { output: Payload };
+implement Send for Produces {}
+implement Future for Produces {
+    type Output = Payload;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Payload> { Poll.Ready(self.output) }
+}
+
+fn keep_input(set: &mut JoinSet<Payload>, input: &Int) {
+    set.spawn(Produces { output: Payload { value: input } });
+}
+
+fn escape(set: &mut JoinSet<Payload>) {
+    let short = 37;
+    set.spawn(Produces { output: Payload { value: &short } });
+}

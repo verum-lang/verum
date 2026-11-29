@@ -25,7 +25,7 @@ mount super.future.*;
 // `spawn_blocking` routes through the dedicated blocking thread
 // pool. Its observer parks on the task completion cell.
 mount core.runtime.pool.{ThreadPool};
-mount core.base.memory.{Heap, Shared, replace, swap};
+mount core.base.memory.{Heap, Shared, drop, replace};
 mount core.collections.list.List;
 mount super.executor.{AsyncRuntime, current_runtime};
 // Mounted rather than inherited: §4ter — the prelude carries only what
@@ -43,6 +43,13 @@ type TaskOutcome<T> is Pending | CancelRequested | Ready(Result<T, JoinError>) |
 type TaskCompletion<T> is { outcome: TaskOutcome<T>, waiter: Maybe<Waker> };
 
 implement<T> TaskOutcome<T> {
+    fn into_ready_result(self) -> Result<T, JoinError> {
+        match self {
+            TaskOutcome.Ready(value) => value,
+            _ => panic("retired task has no join result"),
+        }
+    }
+
     fn is_finished(&self) -> Bool {
         match self {
             TaskOutcome.Ready(_) | TaskOutcome.Consumed(_) => true,
@@ -429,23 +436,83 @@ implement Future for YieldNow {
 // JoinSet - Manage multiple tasks
 // =============================================================================
 
+type RetiredTasks is { ids: List<Int>, waiter: Maybe<Waker> };
+public(in super) type SetCompletion is { state: Mutex<RetiredTasks> };
+
+implement SetCompletion {
+    fn new() -> SetCompletion {
+        SetCompletion { state: Mutex.new(RetiredTasks { ids: List.new(), waiter: Maybe.None }) }
+    }
+
+    public(in super) fn retire(&self, id: Int) {
+        let waiter: Maybe<Waker> = {
+            let mut state: MutexGuard<RetiredTasks> = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.ids.push(id);
+            state.waiter.take()
+        };
+        if let Maybe.Some(waker) = &waiter { waker.wake_by_ref(); }
+    }
+
+    fn poll(&self, cx: &mut Context) -> Maybe<Int> {
+        let waiter = cx.waker().clone();
+        let mut ready: Maybe<Int> = Maybe.None;
+        let old: Maybe<Waker> = {
+            let mut state: MutexGuard<RetiredTasks> = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.ids.is_empty() {
+                state.waiter.replace(waiter)
+            } else {
+                ready = Maybe.Some(state.ids.remove(0));
+                Maybe.None
+            }
+        };
+        drop(old);
+        ready
+    }
+}
+
+// Retirement releases the producer before notifying the set. Its member
+// then owns the original task and can move the stored result out.
+type affine SetMember<T> is { handle: JoinHandle<T> };
+implement<T> SetMember<T> {
+    fn into_task(self) -> Shared<Task<T>> { self.handle.task }
+
+    fn into_result(self) -> Poll<Result<T, JoinError>> {
+        let task: Task<T> = match self.into_task().try_unwrap() {
+            Result.Ok(task) => task,
+            Result.Err(_) => panic("retired task still has another owner"),
+        };
+        let Task { id, completion, scheduler } = task;
+        let state: TaskCompletion<T> = match completion.into_inner() {
+            Result.Ok(state) => state,
+            Result.Err(poison) => poison.into_inner(),
+        };
+        let TaskCompletion { outcome, waiter } = state;
+        Poll.Ready(outcome.into_ready_result())
+    }
+}
+
+fn spawn_set_member<F: Future<Output = T> + Send, T: Send>(future: F, completion: &Shared<SetCompletion>) -> SetMember<T> {
+    SetMember { handle: active_runtime().spawn_joined(future, Maybe.Some(completion)) }
+}
+
 // A collection of spawned tasks.
 public type JoinSet<T> is {
-    handles: List<JoinHandle<T>>,
+    handles: List<SetMember<T>>,
+    completion: Shared<SetCompletion>,
 };
 
 implement<T> JoinSet<T> {
     // Create empty join set.
     @inline(always)
     public fn new() -> JoinSet<T> {
-        JoinSet { handles: List.new() }
+        JoinSet { handles: List.new(), completion: Shared.new(SetCompletion.new()) }
     }
 
     // Spawn a task && add to set.
     public fn spawn<F: Future<Output = T> + Send>(&mut self, future: F)
     where T: Send
     {
-        self.handles.push(active_runtime().spawn(future));
+        self.handles.push(spawn_set_member<F, T>(future, &self.completion));
     }
 
     // Number of tasks in set.
@@ -462,14 +529,15 @@ implement<T> JoinSet<T> {
 
     // Cancel all tasks.
     public fn cancel_all(&self) {
-        for handle in self.handles.iter() {
-            handle.cancel();
+        for member in self.handles.iter() {
+            member.handle.cancel();
         }
     }
 
     // Detach all tasks.
     public fn detach_all(&mut self) {
         self.handles.clear();
+        self.completion = Shared.new(SetCompletion.new());
     }
 }
 
@@ -478,13 +546,16 @@ implement<T> Future for JoinSet<T> {
 
     // Poll until any task completes.
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<T, JoinError>> {
+        if self.handles.is_empty() { return Poll.Pending; }
+        let id = match self.completion.get().poll(cx) {
+            Maybe.Some(id) => id,
+            Maybe.None => return Poll.Pending,
+        };
         for i in range(0, self.handles.len()) {
-            let outcome: Poll<Result<T, JoinError>> = self.handles[i].poll(cx);
-            if let Poll.Ready(res) = outcome {
-                self.handles.remove(i);
-                return Poll.Ready(res);
+            if self.handles[i].handle.id().as_int() == id {
+                return self.handles.remove(i).into_result();
             }
         }
-        Poll.Pending
+        panic("retired task is missing from its join set")
     }
 }

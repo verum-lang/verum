@@ -1225,6 +1225,8 @@ implement TaskQueues {
 /// returns `Maybe<Heap<TaskEntry>>`.
 public type TaskEntry is {
     id: TaskId,
+    // The observing set receives this ID after the owned producer is dropped.
+    set_completion: Maybe<Weak<SetCompletion>>,
     /// Boxed future (type-erased). See struct-level SAFETY contract.
     future_ptr: &unsafe mut Byte,
     /// Poll function pointer
@@ -1236,6 +1238,14 @@ public type TaskEntry is {
     /// Is task completed
     completed: Bool,
 };
+
+implement TaskEntry {
+    fn notify_join_set(&self) {
+        if let Maybe.Some(notice) = &self.set_completion {
+            if let Maybe.Some(set) = notice.upgrade() { set.retire(self.id.as_int()); }
+        }
+    }
+}
 
 implement AsyncRuntime {
     /// Create new runtime with default configuration.
@@ -1530,6 +1540,7 @@ implement AsyncRuntime {
                 self.task_count.fetch_sub(1, MemoryOrdering.Relaxed);
                 self.total_completions.fetch_add(1, MemoryOrdering.Relaxed);
                 (entry.drop_fn)(entry.future_ptr);
+                entry.notify_join_set();
                 true
             }
             Poll.Pending => {
@@ -1748,6 +1759,12 @@ implement AsyncRuntime {
     public fn spawn<F: Future + Send>(&self, future: F) -> JoinHandle<F.Output>
     where F.Output: Send
     {
+        self.spawn_joined(future, Maybe.None)
+    }
+
+    public(in super) fn spawn_joined<F: Future + Send>(&self, future: F, completion: Maybe<&Shared<SetCompletion>>) -> JoinHandle<F.Output>
+    where F.Output: Send
+    {
         // Publish the entry before shutdown may close admission and drain.
         let admission = self.queues.admission.lock().unwrap_or_else(|p| p.into_inner());
         if self.shutdown.load(MemoryOrdering.Acquire) {
@@ -1786,6 +1803,10 @@ implement AsyncRuntime {
         // at spawn time and restored when the task runs on a worker thread.
         let entry = Heap.new(TaskEntry {
             id,
+            set_completion: match completion {
+                Maybe.Some(set) => Maybe.Some(set.downgrade()),
+                Maybe.None => Maybe.None,
+            },
             future_ptr: state_ptr,
             poll_fn: poll_fn,
             drop_fn: drop_fn,
@@ -2009,6 +2030,7 @@ implement AsyncRuntime {
         self.queues.retire(entry.id.as_int());
         (entry.drop_fn)(entry.future_ptr);
         self.task_count.fetch_sub(1, MemoryOrdering.Relaxed);
+        entry.notify_join_set();
     }
 
     /// Remove both queues under the wake-path lock order. Future destructors
@@ -2398,6 +2420,7 @@ implement LocalExecutor {
 
         let notified = Shared.new(AtomicBool.new(true));
         let entry = Heap.new(TaskEntry {
+            set_completion: Maybe.None,
             id,
             future_ptr: state_ptr,
             poll_fn: poll_fn,
