@@ -517,7 +517,7 @@ pub(in super::super) fn handle_call(
             // raises the panic via Err, which `?` propagates.)
             let _ = super::panic_runtime::try_intercept_panic_impl(
                 state,
-                &func_name,
+                func_id,
                 args.start.0,
                 args.count,
                 caller_base,
@@ -529,7 +529,6 @@ pub(in super::super) fn handle_call(
             // not reachable (none currently).
             if let Some(result) = super::panic_runtime::try_intercept_catch_unwind(
                 state,
-                &func_name,
                 func_id,
                 args.start.0,
                 args.count,

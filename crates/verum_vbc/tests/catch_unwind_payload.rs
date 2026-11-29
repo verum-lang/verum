@@ -283,3 +283,16 @@ fn runtime_panic_text_crosses_calls_and_keeps_its_utf8_bytes() {
         ));
     }
 }
+
+#[test]
+fn qualified_user_functions_do_not_receive_the_panic_primitive() {
+    let source = include_str!("fixtures/panic_homonyms.vr");
+    let original = compile(source).expect("source image");
+    let bytes = verum_vbc::serialize::serialize_module(&original).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [original, wire] {
+        let entry = image.find_function_by_name("application.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+}

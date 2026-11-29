@@ -73,7 +73,7 @@ use super::super::super::state::InterpreterState;
 use super::heap_helpers::{alloc_record_n_fields, extract_text_arg, wrap_in_variant};
 use super::string_helpers::alloc_string_value;
 use crate::instruction::Reg;
-use crate::module::FunctionId;
+use crate::module::{FunctionDescriptor, FunctionId, VbcModule};
 use crate::value::Value;
 
 /// The panic-class subset of interpreter errors — the errors
@@ -110,34 +110,40 @@ pub(in super::super) fn panic_packet(
     }
 }
 
+/// Legacy bytecode can name its defining module in the descriptor or in the
+/// packed function name. An explicitly conflicting origin is never an alias.
+fn canonical_panic_function(module: &VbcModule, function: &FunctionDescriptor, leaf: &str) -> bool {
+    let Some(name) = module.get_string(function.name) else { return false; };
+    let Ok(origin) = crate::module::declaration_origin(&module.name, function.origin_module, |id| module.get_string(id))
+        else { return false; };
+    let (owner, declared) = match name.rsplit_once('.') {
+        Some((owner, declared)) if function.origin_module.is_none() || origin == owner => (owner, declared),
+        Some(_) => return false,
+        None => (origin, name),
+    };
+    declared == leaf && matches!(owner, "core.base.panic" | "core.intrinsics.control")
+}
+
 /// Try to intercept a `catch_unwind(f)` call.
 ///
 /// Returns `Some(Result<T, PanicInfo>)` when the call is recognised,
 /// `None` otherwise.
 pub(in super::super) fn try_intercept_catch_unwind(
     state: &mut InterpreterState,
-    func_name: &str,
     callee_id: FunctionId,
     args_start_reg: u16,
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
-    if bare != "catch_unwind" {
+    let Some(function) = state.module.get_function(callee_id) else { return Ok(None); };
+    if arg_count != 1 || function.bytecode_length != 0 || function.has_source_body {
         return Ok(None);
     }
-    if arg_count != 1 {
-        return Ok(None);
-    }
-    // A compiled intrinsic body owns its public return type. Let it execute
-    // the common TryBegin path instead of allocating the legacy bare type.
-    if state.module.get_function(callee_id).is_some_and(|fd| {
-        fd.bytecode_length > 0
-            && state.module.get_string(fd.name) == Some(func_name)
-            && fd.intrinsic_name.and_then(|name| state.module.get_string(name)) == Some("catch_unwind")
-    }) {
-        return Ok(None);
-    }
+    let declared = match function.intrinsic_name {
+        Some(id) => state.module.get_string(id) == Some("catch_unwind"),
+        None => canonical_panic_function(&state.module, function, "catch_unwind"),
+    };
+    if !declared { return Ok(None); }
 
     // Retrieve the closure argument. Two callable shapes reach us
     // (CATCH-UNWIND-CLOSURE-1): bare FuncRef and heap closure.
@@ -223,16 +229,13 @@ pub(in super::super) fn try_intercept_catch_unwind(
 /// harness prints uncaught panics, so no diagnostic is lost.
 pub(in super::super) fn try_intercept_panic_impl(
     state: &mut InterpreterState,
-    func_name: &str,
+    callee_id: FunctionId,
     args_start_reg: u16,
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
-    if bare != "panic_impl" {
-        return Ok(None);
-    }
-    if arg_count != 4 {
+    let Some(function) = state.module.get_function(callee_id) else { return Ok(None); };
+    if arg_count != 4 || !canonical_panic_function(&state.module, function, "panic_impl") {
         return Ok(None);
     }
 

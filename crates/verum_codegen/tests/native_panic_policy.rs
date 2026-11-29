@@ -412,3 +412,13 @@ fn native_process_discards_and_forwards_with_the_original_issuer() {
         );
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn regular_panic_homonyms_return_under_both_panic_policies() {
+    let source = include_str!("../../verum_vbc/tests/fixtures/panic_homonyms.vr");
+    for policy in [PanicStrategy::Unwind, PanicStrategy::Abort] {
+        let child = native_process(source, policy, false);
+        assert_eq!(child.status.code(), Some(73), "{}", String::from_utf8_lossy(&child.stderr));
+    }
+}

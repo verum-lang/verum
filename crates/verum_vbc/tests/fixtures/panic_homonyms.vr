@@ -1,0 +1,12 @@
+module application;
+
+fn panic_impl(message: Text, file: Text, line: Int, column: Int) -> Int {
+    line * 10 + column
+}
+
+fn catch_unwind(operation: fn() -> Int) -> Int { operation() + 4 }
+
+fn main() -> Int {
+    let place = panic_impl("normal function", "source.vr", 6, 4);
+    place + catch_unwind(|| 5)
+}
