@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use verum_fast_parser::Parser;
 use verum_vbc::{codegen::VbcCodegen, interpreter::Interpreter, value::Value};
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
 
 fn check(ty: &str, pointer: *mut u8, expected: i64) {
     let source = format!(r#"
@@ -28,6 +30,62 @@ fn returned_addresses_preserve_scalar_width_and_sign() {
     check("Byte", [0u8, 201].as_mut_ptr(), 201);
     check("Int16", [0i16, -130].as_mut_ptr().cast(), -130);
     check("UInt32", [0u32, 4_000_000_000].as_mut_ptr().cast(), 4_000_000_000);
+}
+
+#[test]
+fn generic_raw_memory_operations_use_the_declared_scalar_width() {
+    let source = r#"
+        module scalar_access;
+        mount core.intrinsics.memory.{ptr_read, ptr_write};
+        fn exchange<T>(address: *mut T, value: T) -> T {
+            unsafe {
+                let before = ptr_read<T>(address);
+                ptr_write<T>(address, value);
+                before
+            }
+        }
+        fn byte(address: *mut Byte) -> Byte { exchange<Byte>(address, 37_u8) }
+        fn signed(address: *mut Int16) -> Int16 { exchange<Int16>(address, -311_i16) }
+        fn large(address: *mut UInt32) -> UInt32 { exchange<UInt32>(address, 3900000000_u32) }
+        fn single(address: *mut Float32, replacement: Float32) -> Float32 {
+            exchange<Float32>(address, replacement)
+        }
+    "#;
+    let memory = selected_stdlib::source_unit("intrinsics/memory.vr", "ptr_read ptr_write", 1);
+    let client = Parser::new(source).parse_module().unwrap();
+    let units = [&memory, &client];
+    let mut generator = VbcCodegen::new();
+    generator.initialize();
+    generator.collect_unit_declarations(&units).unwrap();
+    generator.resolve_pending_imports();
+    generator.compile_unit_items(&units, verum_vbc::codegen::ItemFailurePolicy::Strict).unwrap();
+    let module = generator.finalize_module().unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for image in [module, verum_vbc::deserialize::deserialize_module(&bytes).unwrap()] {
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        let run = |vm: &mut Interpreter, name, args: &[Value]| {
+            let id = vm.state.module.find_function_by_name(name).unwrap();
+            vm.execute_function_with_args(id, args).unwrap()
+        };
+        // Every address has eight readable/writable bytes. Neighbors diagnose
+        // an incorrectly wide access without reading beyond the allocation.
+        let mut bytes = [19_u8, 201, 57, 58, 59, 60, 61, 62, 63];
+        let ptr = Value::from_ptr((&mut bytes[1]) as *mut u8);
+        assert_eq!(run(&mut vm, "scalar_access.byte", &[ptr]).try_as_i64(), Some(201));
+        assert_eq!(bytes, [19, 37, 57, 58, 59, 60, 61, 62, 63]);
+        let mut halves = [112_i16, -130, 151, -223, 311];
+        let ptr = Value::from_ptr(std::ptr::from_mut(&mut halves[1]).cast::<u8>());
+        assert_eq!(run(&mut vm, "scalar_access.signed", &[ptr]).try_as_i64(), Some(-130));
+        assert_eq!(halves, [112, -311, 151, -223, 311]);
+        let mut words = [17_u32, 4_000_000_000, 0x1122_3344];
+        let ptr = Value::from_ptr(std::ptr::from_mut(&mut words[1]).cast::<u8>());
+        assert_eq!(run(&mut vm, "scalar_access.large", &[ptr]).try_as_i64(), Some(4_000_000_000));
+        assert_eq!(words, [17, 3_900_000_000, 0x1122_3344]);
+        let mut floats = [2.5_f32, -7.25, 31.5];
+        let ptr = Value::from_ptr(std::ptr::from_mut(&mut floats[1]).cast::<u8>());
+        assert_eq!(run(&mut vm, "scalar_access.single", &[ptr, Value::from_f64(9.75)]).as_f64(), -7.25);
+        assert_eq!(floats, [2.5, 9.75, 31.5]);
+    }
 }
 
 #[test]

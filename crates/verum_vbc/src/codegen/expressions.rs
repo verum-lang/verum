@@ -35983,6 +35983,14 @@ impl VbcCodegen {
         use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
         use crate::types::{Mutability, TypeRef};
         let pointer = operands.first();
+        if let CodegenStrategy::InlineSequence(operation @ (
+            InlineSequenceId::PtrReadRaw | InlineSequenceId::PtrWriteRaw
+        )) = strategy
+            && let Some(TypeRef::Reference { inner, tier: CbgrTier::Tier2, .. }) =
+                pointer.and_then(|operand| self.projection_operand_declaration(operand))
+        {
+            return self.emit_declared_raw_numeric(*operation, args, dest, &inner);
+        }
         if let CodegenStrategy::InlineSequence(InlineSequenceId::MakeSlice { mutable }) = strategy {
             let [ptr, len] = args else {
                 return Err(CodegenError::internal(
@@ -36061,6 +36069,97 @@ impl VbcCodegen {
         };
         self.emit_declared_pointer_offset(dest, *address, *count, *inner, subtract);
         Ok(true)
+    }
+
+    /// A raw pointer to a machine scalar addresses its declared bytes. The
+    /// pointee of a generic memory function is supplied by its call witness.
+    fn emit_declared_raw_numeric(
+        &mut self, operation: crate::intrinsics::registry::InlineSequenceId,
+        args: &[Reg], dst: Reg, pointee: &crate::types::TypeRef,
+    ) -> CodegenResult<bool> {
+        use crate::instruction::{CompareOp, LayoutProperty};
+        use crate::intrinsics::registry::InlineSequenceId;
+        let (address, value) = match (operation, args) {
+            (InlineSequenceId::PtrReadRaw, [address]) => (*address, None),
+            (InlineSequenceId::PtrWriteRaw, [address, value]) => (*address, Some(*value)),
+            _ => return Err(CodegenError::internal("invalid raw memory operands")),
+        };
+        if let Some(format) = crate::type_layout::query_with(
+            pointee, LayoutProperty::PackedArrayFormat, |id| self.type_by_id(id),
+        ) {
+            if !matches!(format, 1 | 2 | 4 | 0x84) {
+                return Ok(false);
+            }
+            self.emit_narrow_raw_access(dst, address, value, pointee, format as u8);
+        } else {
+            let format = self.ctx.alloc_temp();
+            let candidate = self.ctx.alloc_temp();
+            let matched = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::TypeLayout {
+                dst: format, type_ref: pointee.clone(), property: LayoutProperty::PackedArrayFormat,
+            });
+            let ready = self.ctx.new_label("raw_access_done");
+            for packed in [1u8, 2, 4, 0x84] {
+                let next = self.ctx.new_label("raw_access_next_format");
+                self.ctx.emit(Instruction::LoadI { dst: candidate, value: i64::from(packed) });
+                self.ctx.emit(Instruction::CmpI { op: CompareOp::Eq, dst: matched, a: format, b: candidate });
+                self.ctx.emit_forward_jump(&next, |offset| Instruction::JmpNot { cond: matched, offset });
+                self.emit_narrow_raw_access(dst, address, value, pointee, packed);
+                self.ctx.emit_forward_jump(&ready, |offset| Instruction::Jmp { offset });
+                self.ctx.define_label(&next);
+            }
+            // Full VM slots and record transfers keep their existing carrier.
+            self.emit_intrinsic_inline_sequence(operation, args, dst, 8, None)?;
+            self.ctx.define_label(&ready);
+            for temp in [matched, candidate, format] { self.ctx.free_temp(temp); }
+        }
+        if value.is_some() { self.ctx.emit(Instruction::LoadUnit { dst }); }
+        Ok(true)
+    }
+
+    fn emit_narrow_raw_access(
+        &mut self, dst: Reg, address: Reg, value: Option<Reg>,
+        pointee: &crate::types::TypeRef, format: u8,
+    ) {
+        use crate::instruction::{ArithSubOpcode, LayoutProperty, MemSubOpcode};
+        let float = format == 0x84;
+        let width = format & 0x7f;
+        let mem = |op: MemSubOpcode, first: Reg, second: Reg| {
+            let mut operands = Vec::new();
+            Self::write_reg(&mut operands, first.0);
+            Self::write_reg(&mut operands, second.0);
+            operands.push(width);
+            Instruction::MemExtended { sub_op: op as u8, operands }
+        };
+        if let Some(value) = value {
+            let source = if float {
+                self.emit_arith_extended_reg2(ArithSubOpcode::F32ToBits, dst, value);
+                dst
+            } else { value };
+            self.ctx.emit(mem(MemSubOpcode::DerefMutRaw, address, source));
+        } else if float {
+            self.ctx.emit(mem(MemSubOpcode::DerefRaw, dst, address));
+            self.emit_arith_extended_reg2(ArithSubOpcode::F32FromBits, dst, dst);
+        } else if let Some(signed) = crate::type_layout::query_with(
+            pointee, LayoutProperty::IsSigned, |id| self.type_by_id(id),
+        ) {
+            let op = if signed != 0 { MemSubOpcode::DerefRawSigned } else { MemSubOpcode::DerefRaw };
+            self.ctx.emit(mem(op, dst, address));
+        } else {
+            let signed = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::TypeLayout {
+                dst: signed, type_ref: pointee.clone(), property: LayoutProperty::IsSigned,
+            });
+            let unsigned = self.ctx.new_label("raw_unsigned_load");
+            let done = self.ctx.new_label("raw_integer_loaded");
+            self.ctx.emit_forward_jump(&unsigned, |offset| Instruction::JmpNot { cond: signed, offset });
+            self.ctx.emit(mem(MemSubOpcode::DerefRawSigned, dst, address));
+            self.ctx.emit_forward_jump(&done, |offset| Instruction::Jmp { offset });
+            self.ctx.define_label(&unsigned);
+            self.ctx.emit(mem(MemSubOpcode::DerefRaw, dst, address));
+            self.ctx.define_label(&done);
+            self.ctx.free_temp(signed);
+        }
     }
 
     fn emit_declared_pointer_offset(
