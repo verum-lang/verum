@@ -56,3 +56,27 @@ fn call_coercion_refuses_write_escalation_and_a_different_pointee() {
         assert!(errors.iter().any(|error| error.contains("mismatch")), "{source}: {errors:?}");
     }
 }
+
+#[test]
+fn owned_arguments_support_only_implicit_shared_borrows() {
+    for parameter in ["&mut T", "&checked mut T", "&unsafe T", "&unsafe mut T"] {
+        for argument in ["value", "17"] {
+            let source = format!(
+                "unsafe fn observe<T>(p: {parameter}) {{}} fn probe() {{ let mut value: Int = 17; unsafe {{ observe({argument}); }} }}"
+            );
+            let messages = errors(&source);
+            assert!(messages.iter().any(|message| message.contains("mismatch")), "{source}: {messages:?}");
+        }
+    }
+    let source = r#"
+        fn read(v: &Int) -> Int { *v }
+        fn checked_read(v: &checked Int) -> Int { *v }
+        fn set(v: &mut Int) { *v = 17; }
+        fn probe() -> Int {
+            let mut value: Int = 3;
+            set(&mut value);
+            read(value) + checked_read(value)
+        }
+    "#;
+    assert!(errors(source).is_empty(), "{:?}", errors(source));
+}

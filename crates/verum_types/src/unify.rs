@@ -2454,12 +2454,13 @@ impl Unifier {
                 self.unify_inner(inner, other, span)
             }
 
-            // AUTO-DEREF COERCION (reversed): T expected, &T found
+            // An owned value can supply an implicit shared borrow. Reversing
+            // the read above for an exclusive or unsafe destination would
+            // manufacture an access permission the source never supplied.
             (
                 other,
-                Reference { inner, .. }
-                | CheckedReference { inner, .. }
-                | UnsafeReference { inner, .. },
+                Reference { inner, mutable: false }
+                | CheckedReference { inner, mutable: false },
             ) if !matches!(
                 other,
                 Reference { .. }
