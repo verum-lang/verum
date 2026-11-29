@@ -644,6 +644,8 @@ impl<'a> Validator<'a> {
         let mut pending_jumps: Vec<(u32, u32)> = Vec::new();
         let mut handler_edges = verum_common::Set::new();
         let mut dispositions = verum_common::Set::new();
+        let mut cleanup_prefixes = verum_common::List::new();
+        let mut cleanup_start = None;
         let mut falls_through = true;
 
         let mut offset = func_start;
@@ -730,11 +732,27 @@ impl<'a> Validator<'a> {
             if let Instruction::TryBegin { handler_offset } = &instr {
                 handler_edges.insert((instr_start as u32, (offset as i64 + i64::from(*handler_offset)) as u32));
             }
-            if matches!(instr, Instruction::DiscardException { .. } | Instruction::RethrowException | Instruction::TakePanic { .. }) {
-                dispositions.insert(instr_start as u32);
-                if falls_through {
-                    self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start,
-                        reason: "exception disposition must start an exclusively exceptional handler".into() });
+            if matches!(instr, Instruction::DropTyped { .. }) {
+                if !falls_through { cleanup_start = Some(instr_start as u32); }
+            } else {
+                let cleanup = cleanup_start.take();
+                if matches!(instr, Instruction::RethrowException) && let Some(start) = cleanup {
+                    // A linear series of typed retirements belongs to this one
+                    // handler. No ordinary edge, nor a second handler, may enter it.
+                    if self.module.header.version_minor < crate::format::TYPED_UNWIND_CLEANUP_VERSION {
+                        self.errors.push(VbcError::InvalidInstructionEncoding {
+                            offset: start as usize,
+                            reason: "typed unwind cleanup requires VBC minor 81 or newer".into(),
+                        });
+                    }
+                    dispositions.insert(start);
+                    cleanup_prefixes.push((start, instr_start as u32));
+                } else if matches!(instr, Instruction::DiscardException { .. } | Instruction::RethrowException | Instruction::TakePanic { .. }) {
+                    dispositions.insert(instr_start as u32);
+                    if falls_through {
+                        self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start,
+                            reason: "exception disposition must start an exclusively exceptional handler".into() });
+                    }
                 }
             }
             falls_through = !matches!(instr, Instruction::Jmp { .. } | Instruction::Switch { .. }
@@ -773,7 +791,10 @@ impl<'a> Validator<'a> {
             }
         }
         for &(source_offset, target) in &pending_jumps {
-            if dispositions.contains(&target) && !handler_edges.contains(&(source_offset, target)) {
+            let earlier = cleanup_prefixes.as_slice().partition_point(|(start, _)| *start < target);
+            let inside_cleanup = cleanup_prefixes.as_slice()[..earlier].last()
+                .is_some_and(|(_, end)| target <= *end);
+            if inside_cleanup || (dispositions.contains(&target) && !handler_edges.contains(&(source_offset, target))) {
                 self.errors.push(VbcError::InvalidInstructionEncoding { offset: source_offset as usize,
                     reason: "ordinary control flow cannot enter an exception disposition".into() });
             }

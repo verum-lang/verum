@@ -1334,7 +1334,16 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     validate_typed_drop(state, value, &plan)?;
     // Consume the owner before a destructor can reenter the interpreter.
     retire_typed_slot(state, src);
-    execute_typed_drop(state, value, &plan)?;
+    // A destructor can catch a separate panic while this frame is retiring
+    // the owners of an outer one. The outer packet stays in this call until
+    // the original handler executes its rethrow.
+    let pending = state.current_exception.take();
+    let dropped = execute_typed_drop(state, value, &plan);
+    if let Some(original) = pending {
+        super::exceptions::discard_unread_panic(state)?;
+        state.current_exception = Some(original);
+    }
+    dropped?;
     Ok(DispatchResult::Continue)
 }
 

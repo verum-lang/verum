@@ -179,7 +179,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.78 carries the callee's generic arguments across deferred spawn.
 /// VBC 2.79 queries the physical element format for fixed-array construction.
 /// VBC 2.80 retains open implementations on their declaring protocol.
-pub const VERSION_MINOR: u16 = 80;
+/// VBC 2.81 permits a typed cleanup sequence at a rethrowing handler entry.
+pub const VERSION_MINOR: u16 = 81;
+pub const TYPED_UNWIND_CLEANUP_VERSION: u16 = 81;
 /// Open protocol implementations retained on the declaring protocol.
 pub const OPEN_PROTOCOL_IMPLEMENTATIONS_VERSION: u16 = 80;
 pub const PACKED_ARRAY_FORMAT_VERSION: u16 = 79;

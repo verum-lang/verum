@@ -1,0 +1,41 @@
+module core.base.protocols;
+
+fn retirement(digit: Int) -> Int {
+    static mut ORDER: Int = 0;
+    if digit < 0 { ORDER = 0; }
+    if digit > 0 { ORDER = ORDER * 10 + digit; }
+    ORDER
+}
+
+type affine Ticket is { value: Int };
+implement Drop for Ticket {
+    fn drop(&mut self) {
+        let digit: Int = try { throw 99 } recover |inner| {
+            if inner == 99 { self.value } else { 9 }
+        };
+        let _ = retirement(digit);
+    }
+}
+
+fn leaf(first: Ticket, second: Ticket) -> Int {
+    throw 17;
+}
+
+fn forward(third: Ticket, fourth: Ticket) -> Int {
+    leaf(fourth, Ticket { value: 2 })
+}
+
+fn observe(referral: &Ticket) -> Int { referral.value }
+
+fn handle_locally(outer: Ticket) -> Int {
+    let inner: Int = try { forward(Ticket { value: 3 }, Ticket { value: 1 }) }
+        recover |cause| { if cause == 17 { retirement(0) } else { -2 } };
+    if inner != 213 || observe(&outer) != 4 { return -1; }
+    return 73;
+}
+
+fn main() -> Int {
+    let _ = retirement(-1);
+    let result = handle_locally(Ticket { value: 4 });
+    if result == 73 && retirement(0) == 2134 { 73 } else { 11 }
+}

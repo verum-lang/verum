@@ -796,6 +796,7 @@ pub struct CodegenContext {
     /// the error is caught by the enclosing try/recover handler rather than
     /// returning from the function.
     pub try_recover_depth: u32,
+    pub(super) has_parameter_unwind_handler: bool,
 
     /// Required contexts from the current function's `using [...]` clause.
     ///
@@ -1006,6 +1007,7 @@ pub struct ClosureCompilationContext {
     pub(super) function_return_declaration: Option<TypeRef>,
     /// Recovery handlers belong to the enclosing callable's instruction stream.
     pub try_recover_depth: u32,
+    pub(super) has_parameter_unwind_handler: bool,
     /// T0701: the let-annotation / return-context stash.  Closure
     /// compilation runs begin_function/end_function INSIDE an
     /// expression, and end_function nulls this channel — the sidecar's
@@ -1762,6 +1764,7 @@ impl CodegenContext {
             current_fn_escaping_vars: HashSet::new(),
             typed_array_vars: HashMap::new(),
             try_recover_depth: 0,
+            has_parameter_unwind_handler: false,
             required_contexts: HashSet::new(),
             declared_context_types: HashSet::new(),
             explicit_mount_names: HashSet::new(),
@@ -2215,6 +2218,13 @@ impl CodegenContext {
 
     /// Emits an instruction, recording the current source span for debug info.
     pub fn emit(&mut self, instr: Instruction) {
+        if self.has_parameter_unwind_handler && matches!(instr, Instruction::Ret { .. } | Instruction::RetV) {
+            // A return exits every protected region still live in this function.
+            // The exceptional edge pops its own handler before invoking its cleanup.
+            for _ in 0..=self.try_recover_depth {
+                self.emit_with_transfer(Instruction::TryEnd, None);
+            }
+        }
         self.emit_with_transfer(instr, None);
     }
 
@@ -2901,6 +2911,7 @@ impl CodegenContext {
         self.function_return_declaration = None;
         // T1689: a nested callable cannot throw through its creator's handler.
         self.try_recover_depth = 0;
+        self.has_parameter_unwind_handler = false;
         self.current_impl_type_name = None;
         self.suspend_point_count = 0; // Reset for generators
 
@@ -2920,6 +2931,7 @@ impl CodegenContext {
         self.function_return_type_name = None;
         self.function_return_declaration = None;
         self.try_recover_depth = 0;
+        self.has_parameter_unwind_handler = false;
         self.current_return_type_name = None;
         self.current_return_type_full = None;
         self.expected_value_type = None;
@@ -4845,6 +4857,7 @@ impl CodegenContext {
             function_return_type_name: self.function_return_type_name.clone(),
             function_return_declaration: self.function_return_declaration.clone(),
             try_recover_depth: self.try_recover_depth,
+            has_parameter_unwind_handler: self.has_parameter_unwind_handler,
             current_return_type_name: self.current_return_type_name.clone(),
             current_return_type_full: self.current_return_type_full.clone(),
             expected_value_type: self.expected_value_type.clone(),
@@ -4867,6 +4880,7 @@ impl CodegenContext {
         self.function_return_type_name = saved.function_return_type_name;
         self.function_return_declaration = saved.function_return_declaration;
         self.try_recover_depth = saved.try_recover_depth;
+        self.has_parameter_unwind_handler = saved.has_parameter_unwind_handler;
         self.current_return_type_name = saved.current_return_type_name;
         self.current_return_type_full = saved.current_return_type_full;
         self.expected_value_type = saved.expected_value_type;
@@ -5010,6 +5024,7 @@ impl CodegenContext {
         self.function_return_type_name = None;
         self.function_return_declaration = None;
         self.try_recover_depth = 0;
+        self.has_parameter_unwind_handler = false;
         self.compiled_closures.clear();
         self.closure_param_type_hints.clear();
         self.closure_return_type_hints.clear();

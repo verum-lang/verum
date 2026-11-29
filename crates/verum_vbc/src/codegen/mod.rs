@@ -19291,6 +19291,7 @@ impl VbcCodegen {
         }
 
         self.ctx.registers.emits_owned_parameter_calls = owns_parameters;
+        let parameter_unwind = self.begin_parameter_unwind();
 
         // Register parameter types for proper instruction selection
         // This is critical for generating correct float vs integer operations
@@ -19712,6 +19713,14 @@ impl VbcCodegen {
         let type_hints = self.ctx.collect_register_type_hints();
         let value_uses = self.ctx.registers.value_uses.uses.clone();
         let inferred_result = self.ctx.registers.source_returns.completed(&self.ctx.instructions);
+        if let Some((handler, owners)) = parameter_unwind {
+            self.ctx.has_parameter_unwind_handler = false;
+            self.ctx.define_label(&handler);
+            for (src, type_ref) in owners {
+                self.ctx.emit(Instruction::DropTyped { src, type_ref });
+            }
+            self.ctx.emit(Instruction::RethrowException);
+        }
 
         // End function compilation
         let (instructions, register_count) = self.ctx.end_function();

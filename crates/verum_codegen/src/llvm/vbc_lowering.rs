@@ -4377,6 +4377,28 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             );
         }
 
+        // A validated cleanup prefix has only its exceptional predecessor.
+        // Taking the packet into SSA prevents a destructor's own caught panic
+        // from reusing the runtime entry which contained the original packet.
+        let handler_entries: verum_common::Set<_> = vbc_func.instructions.iter().enumerate()
+            .filter_map(|(pc, op)| match op {
+                Instruction::TryBegin { handler_offset } => pc.checked_add_signed(*handler_offset as isize),
+                _ => None,
+            })
+            .collect();
+        let mut cleanup_entries = verum_common::Set::new();
+        let mut first_drop = None;
+        for (pc, instruction) in vbc_func.instructions.iter().enumerate() {
+            if matches!(instruction, Instruction::DropTyped { .. }) {
+                first_drop.get_or_insert(pc);
+            } else if let Some(start) = first_drop.take()
+                && matches!(instruction, Instruction::RethrowException)
+                && handler_entries.contains(&start)
+            {
+                cleanup_entries.insert(start);
+            }
+        }
+        let mut pending_cleanup = None;
         let mut lowered_instructions = 0usize;
         for (instr_idx, instr) in vbc_func.instructions.iter().enumerate() {
             if !flow.reachable[instr_idx] {
@@ -4433,8 +4455,28 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 }
             }
             lowered_instructions += 1;
+            if cleanup_entries.contains(&instr_idx) {
+                let origin_type = ctx.types().context().i8_type();
+                let take_origin = super::error::get_or_declare_function(ctx.get_module(),
+                    "verum_exception_take_origin", origin_type.fn_type(&[], false));
+                let take_value = super::error::get_or_declare_function(ctx.get_module(),
+                    "verum_exception_value", ctx.types().i64_type().fn_type(&[], false));
+                let origin = ctx.builder().build_call(take_origin, &[], "cleanup_origin")
+                    .or_llvm_err()?.basic_value_or("missing unwind origin")?;
+                let value = ctx.builder().build_call(take_value, &[], "cleanup_packet")
+                    .or_llvm_err()?.basic_value_or("missing unwind value")?;
+                pending_cleanup = Some((value, origin));
+            }
             // For Jmp/JmpNot/JmpIf, resolve the offset to a block
             match instr {
+                Instruction::RethrowException if pending_cleanup.is_some() => {
+                    let (value, origin) = pending_cleanup.take().expect("cleanup prefix");
+                    let ty = ctx.types().void_type().fn_type(
+                        &[ctx.types().i64_type().into(), ctx.types().context().i8_type().into()], false);
+                    let raise = super::error::get_or_declare_function(ctx.get_module(), "verum_exception_raise", ty);
+                    ctx.builder().build_call(raise, &[value.into(), origin.into()], "").or_llvm_err()?;
+                    ctx.builder().build_unreachable().or_llvm_err()?;
+                }
                 Instruction::Jmp { offset } => {
                     let target_pc = (instr_idx as i64 + *offset as i64) as usize;
                     if let Some(&target_block_id) = instr_to_block.get(&target_pc) {

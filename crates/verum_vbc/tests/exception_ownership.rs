@@ -90,6 +90,28 @@ fn wire_body(body: &[verum_vbc::Instruction]) -> verum_common::List<u8> {
 }
 
 #[test]
+fn cleanup_before_rethrow_allows_only_its_original_exceptional_entry() {
+    use verum_vbc::{Instruction as I, Reg, TypeId, TypeRef};
+    let drop = I::DropTyped { src: Reg(0), type_ref: TypeRef::Concrete(TypeId::TEXT) };
+    let body = [I::TryBegin { handler_offset: 3 }, I::Unreachable, I::RetV,
+        drop.clone(), drop, I::RethrowException];
+    let mut prior = wire_body(&body);
+    deserialize_module_validated(&prior).expect("typed cleanup from its handler");
+    prior.as_mut_slice()[6..8].copy_from_slice(&80u16.to_le_bytes());
+    let error = deserialize_module_validated(&prior).unwrap_err();
+    assert!(error.to_string().contains("typed unwind cleanup requires VBC minor 81"), "{error}");
+    for offset in [2, 3, 4] {
+        let mut forged = body.clone();
+        forged[1] = I::Jmp { offset };
+        let error = deserialize_module_validated(&wire_body(&forged)).unwrap_err();
+        assert!(error.to_string().contains("ordinary control flow"), "{error}");
+    }
+    let mut secondary = body;
+    secondary[1] = I::TryBegin { handler_offset: 3 };
+    assert!(deserialize_module_validated(&wire_body(&secondary)).is_err());
+}
+
+#[test]
 fn dispositions_require_the_new_wire_version_a_handler_edge_and_valid_registers() {
     use verum_vbc::{Instruction as I, instruction::Reg};
     for disposition in [I::DiscardException { dst: Reg(0) }, I::RethrowException] {
@@ -101,6 +123,8 @@ fn dispositions_require_the_new_wire_version_a_handler_edge_and_valid_registers(
         ]);
         deserialize_module_validated(&valid).expect("dedicated handler entry");
         let mut old = valid;
+        old.as_mut_slice()[6..8].copy_from_slice(&80u16.to_le_bytes());
+        deserialize_module_validated(&old).expect("bare handler from before typed cleanup");
         old.as_mut_slice()[6..8].copy_from_slice(&64u16.to_le_bytes());
         let error = deserialize_module_validated(&old).unwrap_err().to_string();
         assert!(error.contains("requires VBC minor 65"), "{error}");

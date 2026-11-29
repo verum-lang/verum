@@ -686,6 +686,28 @@ impl super::VbcCodegen {
             sum.kind == crate::types::TypeKind::Sum && sum.drop_fn.is_none() && !sum.is_transparent_wrapper)
     }
 
+    /// The same input registers own the parameters on a caught unwind. A
+    /// transfer clears its register before issuing the receiving instruction.
+    pub(super) fn begin_parameter_unwind(&mut self) -> Option<(String, verum_common::List<(Reg, TypeRef)>)> {
+        let owners: verum_common::List<_> = self.ctx.registers.function_exit_bindings()
+            .into_iter()
+            .filter_map(|(_, binding)| {
+                let (identity, ty) = self.ctx.registers.parameter_owners.get(&binding.reg)?.clone();
+                // Mutable captures can replace their slot with an environment
+                // cell. Its payload has a different owner from this input.
+                (binding.kind == super::RegisterKind::Parameter && identity == binding.binding_id
+                    && !binding.is_mutable && !binding.is_cell && binding.pattern_alias.is_none()
+                    && self.declaration_requires_drop(&ty))
+                    .then(|| (binding.reg, self.runtime_member_witness(ty)))
+            })
+            .collect();
+        if owners.is_empty() { return None; }
+        let handler = self.ctx.new_label("unwind_parameters");
+        self.ctx.emit_forward_jump(&handler, |handler_offset| Instruction::TryBegin { handler_offset });
+        self.ctx.has_parameter_unwind_handler = true;
+        Some((handler, owners))
+    }
+
     fn emit_parameter_cleanup(&mut self, returned: Option<BindingId>) {
         for (_, binding) in self.ctx.registers.function_exit_bindings() {
             let Some((identity, ty)) = self.ctx.registers.parameter_owners.get(&binding.reg).cloned()
