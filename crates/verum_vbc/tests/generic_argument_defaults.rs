@@ -32,6 +32,36 @@ fn source_and_wire(module: VbcModule, expected: i64) {
 }
 
 #[test]
+fn returned_record_infers_each_local_from_its_instantiated_field() {
+    let declarations = r#"
+        type Witness<T> is { bytes: Int };
+        type Pair<A, B> is { small: Witness<A>, wide: Witness<B> };
+        fn witness<T>() -> Witness<T> { Witness { bytes: T.size } }
+    "#;
+    let correct = format!(r#"{declarations}
+        fn assemble() -> Pair<UInt8, UInt64> {{
+            let wide = witness<UInt16>();
+            assert(wide.bytes == 2);
+            let wide = witness();
+            let small = witness();
+            Pair {{ wide: wide, small }}
+        }}
+        fn probe() -> Int {{
+            let pair = assemble();
+            pair.small.bytes * 100 + pair.wide.bytes
+        }}
+    "#);
+    source_and_wire(compile(&correct).unwrap(), 108);
+    let conflicting = format!(r#"{declarations}
+        fn assemble() -> Pair<UInt8, UInt64> {{
+            let both = witness();
+            Pair {{ wide: both, small: both }}
+        }}
+    "#);
+    assert!(compile(&conflicting).is_err(), "conflicting fields selected an arbitrary type argument");
+}
+
+#[test]
 fn omitted_concrete_default_preserves_inferred_and_explicit_witnesses() {
     source_and_wire(compile(r#"
         fn selected<T>(value: T, extra: Int = 41) -> Int { extra + T.size }

@@ -10,6 +10,40 @@ use std::borrow::Cow;
 use verum_ast::{Expr, ExprKind};
 
 impl VbcCodegen {
+    /// A returned record constrains a local only through its own field.
+    /// Two incompatible demands on one binding supply no usable context.
+    pub(super) fn result_local_declarations<'a>(
+        &self, value: &'a Expr, expected: &TypeRef,
+    ) -> Option<verum_common::Map<&'a str, Option<TypeRef>>> {
+        let mut names = verum_common::Map::new();
+        if let Some(name) = Self::named_place_binding(value) {
+            names.insert(name, Some(expected.clone()));
+            return Some(names);
+        }
+        let ExprKind::Record { path, fields, .. } = &Self::normalized_place(value).kind else { return None };
+        let result = self.expand_declared_alias(expected.clone())?;
+        let declared = self.semantic_type_in_current_scope(&path.to_string())?;
+        let owner = self.type_by_id(result.base_type_id()?)?;
+        if owner.kind != TypeKind::Record || declared.base_type_id() != Some(owner.id) { return None; }
+        for field in fields {
+            if !field.attributes.is_empty() { continue; }
+            let name = match field.value.as_ref() {
+                Some(operand) => match Self::named_place_binding(operand) {
+                    Some(name) => name,
+                    None => continue,
+                },
+                None => field.name.as_str(),
+            };
+            let Some(ordinal) = owner.fields.iter().position(|member|
+                self.ctx.strings.get(member.name.0 as usize).is_some_and(|n| n == field.name.as_str()))
+            else { continue };
+            let Some(ty) = self.declared_field_at(&result, ordinal).filter(|ty| self.declared_type_in_scope(ty)) else { continue };
+            let slot = names.entry(name).or_insert_with(|| Some(ty.clone()));
+            if slot.as_ref() != Some(&ty) { *slot = None; }
+        }
+        Some(names)
+    }
+
     pub(super) fn declaration_type_name(&self, ty: &TypeRef, depth: usize) -> Option<String> {
         if depth >= 64 {
             return None;

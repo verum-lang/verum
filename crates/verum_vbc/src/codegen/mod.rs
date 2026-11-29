@@ -20518,9 +20518,9 @@ impl VbcCodegen {
         self.in_constant_scope(block, |cg| cg.compile_block_contents(block, demand))
     }
 
-    /// A block returning a local directly constrains the initializer of that
-    /// particular binding. A later destructuring or typed binding shadows it.
-    fn result_binding_statement(&self, block: &Block, demand: ResultDemand) -> Option<(usize, TypeRef)> {
+    /// Carry the result declaration back to the bindings actually returned.
+    /// A shadow consumes its name even when its initializer needs no context.
+    fn result_binding_statements(&self, block: &Block, demand: ResultDemand) -> Option<verum_common::Map<usize, TypeRef>> {
         use verum_ast::{ExprKind, PatternKind, StmtKind};
         let tail = block.expr.as_deref().or_else(|| {
             let stmt = block.stmts.iter().rev().find(|stmt| self.should_compile_stmt(stmt))?;
@@ -20536,18 +20536,26 @@ impl VbcCodegen {
             _ if demand.is_callable_return() => (tail, self.ctx.function_return_declaration.as_ref()?),
             _ => return None,
         };
-        let name = Self::named_place_binding(value)?;
+        let mut names = self.result_local_declarations(value, expected)?;
+        let mut bindings = verum_common::Map::new();
         for (index, stmt) in block.stmts.iter().enumerate().rev() {
+            if names.is_empty() { break; }
             let pattern = match &stmt.kind {
                 StmtKind::Let { pattern, .. } | StmtKind::LetElse { pattern, .. } => pattern,
                 _ => continue,
             };
-            if !pattern.binds_name(name) || !self.should_compile_stmt(stmt) { continue; }
-            return (matches!(stmt.kind, StmtKind::Let { ty: None, value: Some(_), .. })
-                && matches!(&pattern.kind, PatternKind::Ident { name: bound, by_ref: false, subpattern: None, .. }
-                    if bound.as_str() == name)).then(|| (index, expected.clone()));
+            if !self.should_compile_stmt(stmt) { continue; }
+            if let PatternKind::Ident { name, by_ref: false, subpattern: None, .. } = &pattern.kind {
+                if let Some(Some(ty)) = names.remove(&name.as_str())
+                    && matches!(stmt.kind, StmtKind::Let { ty: None, value: Some(_), .. })
+                {
+                    bindings.insert(index, ty);
+                }
+            } else {
+                names.retain(|name, _| !pattern.binds_name(name));
+            }
         }
-        None
+        Some(bindings)
     }
 
     fn compile_block_contents(&mut self, block: &Block, demand: ResultDemand) -> CodegenResult<Option<Reg>> {
@@ -20557,7 +20565,7 @@ impl VbcCodegen {
 
         let mut result = None;
         let block_start = self.ctx.instructions.len();
-        let result_binding = self.result_binding_statement(block, demand);
+        let result_bindings = self.result_binding_statements(block, demand);
 
         // Compile statements.
         // Only update result when a statement produces a value (Some).
@@ -20569,9 +20577,7 @@ impl VbcCodegen {
             } else {
                 ResultDemand::Discarded
             };
-            let binding_result = result_binding.as_ref()
-                .filter(|(binding, _)| *binding == index)
-                .map(|(_, ty)| ty);
+            let binding_result = result_bindings.as_ref().and_then(|bindings| bindings.get(&index));
             if let Some(reg) = self.compile_stmt_with_demand(stmt, statement_demand, binding_result)? {
                 result = Some(reg);
             }
