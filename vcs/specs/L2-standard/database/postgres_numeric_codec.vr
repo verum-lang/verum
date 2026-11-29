@@ -8,15 +8,15 @@
 // binary codecs (last three deferred types in postgres/wire/codec.vr,
 // all shipped 2026-05-04).  Validates the full type contract of:
 //
-//   * `decode_numeric(&ArenaSlice) -> Result<PgNumeric, DbError>` +
+//   * `decode_numeric(&ArenaSlice, &SpindleArena) -> Result<PgNumeric, DbError>` +
 //     `PgNumeric.to_text(&self) -> Text` + predicates +
 //     `encode_numeric_from_int(buf, arena, i64) -> Bool` +
 //     `PG_NUMERIC_{POS,NEG,NAN,PINF,NINF}` constants +
 //     `supports_binary(PG_TYPE_NUMERIC)`.
-//   * `decode_tsvector(&ArenaSlice) -> Result<PgTsVector, DbError>` +
+//   * `decode_tsvector(&ArenaSlice, &SpindleArena) -> Result<PgTsVector, DbError>` +
 //     `PgTsLexeme` / `PgTsPosition` shapes + `PG_TS_WEIGHT_{D,C,B,A}` +
 //     `supports_binary(PG_TYPE_TSVECTOR)`.
-//   * `decode_composite(&ArenaSlice) -> Result<PgComposite, DbError>` +
+//   * `decode_composite(&ArenaSlice, &SpindleArena) -> Result<PgComposite, DbError>` +
 //     `encode_composite(buf, arena, fields) -> Bool` +
 //     `PgCompositeField` shape + `supports_binary(PG_TYPE_RECORD)`.
 
@@ -43,8 +43,8 @@ mount core.database.postgres.wire.codec.{
 };
 mount core.text.numeric.{Decimal, BigDecimal};
 
-fn check_decode_signature(slice: &ArenaSlice) -> Result<PgNumeric, DbError> {
-    decode_numeric(slice)
+fn check_decode_signature(slice: &ArenaSlice, arena: &SpindleArena) -> Result<PgNumeric, DbError> {
+    decode_numeric(slice, arena)
 }
 
 fn check_text_render(n: &PgNumeric) -> Text {
@@ -75,28 +75,28 @@ fn check_encode_bigdecimal(buf: &mut ArenaWireBuf, arena: &mut SpindleArena, bd:
     encode_numeric_from_bigdecimal(buf, arena, bd)
 }
 
-fn check_decode_to_bigdecimal(slice: &ArenaSlice) -> Result<BigDecimal, DbError> {
-    decode_numeric_to_bigdecimal(slice)
+fn check_decode_to_bigdecimal(slice: &ArenaSlice, arena: &SpindleArena) -> Result<BigDecimal, DbError> {
+    decode_numeric_to_bigdecimal(slice, arena)
 }
 
-fn check_decode_tsvector(slice: &ArenaSlice) -> Result<PgTsVector, DbError> {
-    decode_tsvector(slice)
+fn check_decode_tsvector(slice: &ArenaSlice, arena: &SpindleArena) -> Result<PgTsVector, DbError> {
+    decode_tsvector(slice, arena)
 }
 
 fn check_lexeme_shape(lex: &PgTsLexeme) -> Int {
-    lex.positions.len()
+    lex.positions().len()
 }
 
 fn check_position_shape(p: &PgTsPosition) -> Int {
-    p.position + p.weight
+    p.position() + p.weight()
 }
 
-fn check_decode_composite(slice: &ArenaSlice) -> Result<PgComposite, DbError> {
-    decode_composite(slice)
+fn check_decode_composite(slice: &ArenaSlice, arena: &SpindleArena) -> Result<PgComposite, DbError> {
+    decode_composite(slice, arena)
 }
 
 fn check_composite_field_shape(f: &PgCompositeField) -> Int {
-    f.type_oid
+    f.type_oid()
 }
 
 fn check_composite_field_count(c: &PgComposite) -> Int {

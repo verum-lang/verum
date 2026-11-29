@@ -51,7 +51,6 @@ module core.database.postgres.wire.codec;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
 mount collections.List;
-mount core.intrinsics.runtime.mem_raw.{load_byte, store_byte};
 mount core.database.common.error.{DbError, DecodeFault, EncodeFault};
 mount core.database.common.arena.{SpindleArena};
 mount core.database.common.types.{
@@ -295,74 +294,26 @@ fn encode_fault(reason: Text) -> DbError {
 }
 
 // -----------------------------------------------------------------------------
-// Slice helpers — read big-endian primitives directly out of an
-// ArenaSlice. The slice's `ptr` already lives in the connection
-// arena; reads are pure pointer math.
+// Network-order reads from a generation-checked arena range.
 // -----------------------------------------------------------------------------
 
-/// Extract one byte at `off`. Returns `Maybe.None` if `off` is past the
-/// slice's end.
-fn slice_byte(s: &ArenaSlice, off: Int) -> Maybe<Int> {
-    if off < 0 || off >= s.len {
-        Maybe.None
-    } else {
-        Maybe.Some(load_byte(s.ptr + off) & 0xFF)
+public(in core.database.postgres.wire) fn wire_bits(s: &ArenaSlice, off: Int, width: Int, arena: &SpindleArena) -> Result<Int, DbError> {
+    match s.read_be(off, width, arena) {
+        Maybe.Some(bits) => Result.Ok(bits),
+        Maybe.None => Result.Err(decode_fault(f"unavailable {width}-byte field at offset {off}")),
     }
 }
 
-/// Read a 16-bit big-endian integer at `off`. Returns the value or
-/// a decode fault if the slice is too short.
-fn slice_u16_be(s: &ArenaSlice, off: Int) -> Result<Int, DbError> {
-    if off < 0 || off + 2 > s.len {
-        return Result.Err(decode_fault("short read: u16 BE".clone()));
-    }
-    let hi = load_byte(s.ptr + off)     & 0xFF;
-    let lo = load_byte(s.ptr + off + 1) & 0xFF;
-    Result.Ok((hi << 8) | lo)
+public(in core.database.postgres.wire) fn slice_i32_be(s: &ArenaSlice, off: Int, arena: &SpindleArena) -> Result<Int, DbError> {
+    let raw = wire_bits(s, off, 4, arena)?;
+    if raw >= 0x8000_0000 { Result.Ok(raw - 0x1_0000_0000) } else { Result.Ok(raw) }
 }
 
-/// Read a 32-bit big-endian integer (signed two's-complement).
-fn slice_i32_be(s: &ArenaSlice, off: Int) -> Result<Int, DbError> {
-    if off < 0 || off + 4 > s.len {
-        return Result.Err(decode_fault("short read: i32 BE".clone()));
-    }
-    let b0 = (load_byte(s.ptr + off)     & 0xFF) << 24;
-    let b1 = (load_byte(s.ptr + off + 1) & 0xFF) << 16;
-    let b2 = (load_byte(s.ptr + off + 2) & 0xFF) << 8;
-    let b3 = (load_byte(s.ptr + off + 3) & 0xFF);
-    let u = b0 | b1 | b2 | b3;
-    if (u & 0x8000_0000) != 0 {
-        Result.Ok(u | (-1 ^ 0xFFFF_FFFF))    // sign-extend
-    } else {
-        Result.Ok(u)
-    }
-}
-
-/// Read a 64-bit big-endian integer.
-fn slice_i64_be(s: &ArenaSlice, off: Int) -> Result<Int, DbError> {
-    if off < 0 || off + 8 > s.len {
-        return Result.Err(decode_fault("short read: i64 BE".clone()));
-    }
-    let mut v: Int = 0;
-    let mut i: Int = 0;
-    while i < 8 {
-        v = (v << 8) | (load_byte(s.ptr + off + i) & 0xFF);
-        i = i + 1;
-    }
-    Result.Ok(v)
-}
-
-/// Carve a sub-slice. Generation is inherited — invalidates with the
-/// parent.
 fn subslice(parent: &ArenaSlice, off: Int, len: Int) -> Result<ArenaSlice, DbError> {
-    if off < 0 || len < 0 || off + len > parent.len {
-        return Result.Err(decode_fault("subslice out of range".clone()));
+    match parent.subslice(off, len) {
+        Maybe.Some(part) => Result.Ok(part),
+        Maybe.None => Result.Err(decode_fault("subslice out of range".clone())),
     }
-    Result.Ok(ArenaSlice {
-        ptr: parent.ptr + off,
-        len: len,
-        generation: parent.generation,
-    })
 }
 
 // -----------------------------------------------------------------------------
@@ -403,12 +354,19 @@ implement PgJsonb {
     /// pass the document into a JSON parser that expects a `Text`.
     /// Returns `Maybe.None` if the underlying arena slice is stale.
     public fn into_canonical(&self, arena: &SpindleArena) -> Maybe<JsonbValue> {
+        match self.to_text(arena) {
+            Maybe.Some(text) => Maybe.Some(JsonbValue.new(text)),
+            Maybe.None => Maybe.None,
+        }
+    }
+
+    public fn to_text(&self, arena: &SpindleArena) -> Maybe<Text> {
         match self.text.to_owned(arena) {
-            Maybe.None       => Maybe.None,
-            Maybe.Some(body) => match Text.from_utf8(body.as_slice()) {
-                Result.Ok(t)  => Maybe.Some(JsonbValue { version: self.version, json_text: t }),
+            Maybe.Some(bytes) => match Text.from_utf8(bytes.as_slice()) {
+                Result.Ok(text) => Maybe.Some(text),
                 Result.Err(_) => Maybe.None,
-            }
+            },
+            Maybe.None => Maybe.None,
         }
     }
 }
@@ -418,15 +376,15 @@ implement PgJsonb {
 /// version-byte gate matches `core.encoding.jsonb.decode` byte-for-
 /// byte — both paths are required to reject the same set of
 /// payloads.
-public fn decode_jsonb(slice: &ArenaSlice) -> Result<PgJsonb, DbError> {
-    let version = match slice_byte(slice, 0) {
+public fn decode_jsonb(slice: &ArenaSlice, arena: &SpindleArena) -> Result<PgJsonb, DbError> {
+    let version = match slice.byte_at(0, arena) {
         Maybe.Some(v) => v,
         Maybe.None    => return Result.Err(decode_fault("jsonb: empty payload".clone())),
     };
     if version != JSONB_VERSION_1 {
         return Result.Err(decode_fault(f"jsonb: unsupported version {version}"));
     }
-    let body = subslice(slice, 1, slice.len - 1)?;
+    let body = subslice(slice, 1, slice.len() - 1)?;
     Result.Ok(PgJsonb { version: version, text: body })
 }
 
@@ -446,7 +404,7 @@ public fn encode_jsonb(buf: &mut ArenaWireBuf, arena: &mut SpindleArena, json_te
 /// JSON (legacy) decode — pure UTF-8 text, no version prefix. The
 /// caller treats it as a text-typed column for downstream use.
 public fn decode_json(slice: &ArenaSlice) -> Result<ArenaSlice, DbError> {
-    Result.Ok(ArenaSlice { ptr: slice.ptr, len: slice.len, generation: slice.generation })
+    Result.Ok(slice.clone())
 }
 
 public fn encode_json(buf: &mut ArenaWireBuf, arena: &mut SpindleArena, json_text: &Text) -> Bool {
@@ -490,6 +448,10 @@ public type PgRange is {
 };
 
 implement PgRange {
+    public fn into_parts(self) -> (Int, Maybe<ArenaSlice>, Maybe<ArenaSlice>) {
+        (self.flags, self.lower, self.upper)
+    }
+
     public fn is_empty(&self)      -> Bool { (self.flags & PG_RANGE_FLAG_EMPTY) != 0 }
     public fn lower_inclusive(&self) -> Bool { (self.flags & PG_RANGE_FLAG_LB_INC) != 0 }
     public fn upper_inclusive(&self) -> Bool { (self.flags & PG_RANGE_FLAG_UB_INC) != 0 }
@@ -497,8 +459,8 @@ implement PgRange {
     public fn upper_unbounded(&self) -> Bool { (self.flags & PG_RANGE_FLAG_UB_INF) != 0 }
 }
 
-public fn decode_range(slice: &ArenaSlice) -> Result<PgRange, DbError> {
-    let flags = match slice_byte(slice, 0) {
+public fn decode_range(slice: &ArenaSlice, arena: &SpindleArena) -> Result<PgRange, DbError> {
+    let flags = match slice.byte_at(0, arena) {
         Maybe.Some(v) => v,
         Maybe.None    => return Result.Err(decode_fault("range: empty payload".clone())),
     };
@@ -507,7 +469,7 @@ public fn decode_range(slice: &ArenaSlice) -> Result<PgRange, DbError> {
     }
     let mut off: Int = 1;
     let lower = if (flags & PG_RANGE_FLAG_LB_INF) == 0 {
-        let len = slice_i32_be(slice, off)?;
+        let len = slice_i32_be(slice, off, arena)?;
         off = off + 4;
         let body = subslice(slice, off, len)?;
         off = off + len;
@@ -516,7 +478,7 @@ public fn decode_range(slice: &ArenaSlice) -> Result<PgRange, DbError> {
         Maybe.None
     };
     let upper = if (flags & PG_RANGE_FLAG_UB_INF) == 0 {
-        let len = slice_i32_be(slice, off)?;
+        let len = slice_i32_be(slice, off, arena)?;
         off = off + 4;
         let body = subslice(slice, off, len)?;
         off = off + len;
@@ -589,6 +551,11 @@ public const PG_ARRAY_MAX_NDIM: Int = 6;
 
 public type PgArrayDim is { length: Int, lower_bound: Int };
 
+implement PgArrayDim {
+    public fn length(&self) -> Int { self.length }
+    public fn lower_bound(&self) -> Int { self.lower_bound }
+}
+
 public type PgArrayHeader is {
     ndim: Int,
     has_nulls: Bool,
@@ -596,24 +563,29 @@ public type PgArrayHeader is {
     dimensions: List<PgArrayDim>,
 };
 
+implement PgArrayHeader {
+    public fn element_oid(&self) -> Int { self.element_oid }
+    public fn into_dimensions(self) -> List<PgArrayDim> { self.dimensions }
+}
+
 /// Decode the array header + element index. Returns the metadata
 /// plus a `List<Maybe<ArenaSlice>>` whose entries are the per-
 /// element payload slices in row-major order. A `Maybe.None` entry means
 /// SQL NULL.
-public fn decode_array(slice: &ArenaSlice) -> Result<(PgArrayHeader, List<Maybe<ArenaSlice>>), DbError> {
-    let ndim = slice_i32_be(slice, 0)?;
+public fn decode_array(slice: &ArenaSlice, arena: &SpindleArena) -> Result<(PgArrayHeader, List<Maybe<ArenaSlice>>), DbError> {
+    let ndim = slice_i32_be(slice, 0, arena)?;
     if ndim < 0 || ndim > PG_ARRAY_MAX_NDIM {
         return Result.Err(decode_fault(f"array: ndim {ndim} out of range"));
     }
-    let flags = slice_i32_be(slice, 4)?;
-    let element_oid = slice_i32_be(slice, 8)?;
+    let flags = slice_i32_be(slice, 4, arena)?;
+    let element_oid = slice_i32_be(slice, 8, arena)?;
     let mut off: Int = 12;
     let mut dims: List<PgArrayDim> = List.new();
     let mut total: Int = if ndim == 0 { 0 } else { 1 };
     let mut i: Int = 0;
     while i < ndim {
-        let length = slice_i32_be(slice, off)?;
-        let lo     = slice_i32_be(slice, off + 4)?;
+        let length = slice_i32_be(slice, off, arena)?;
+        let lo     = slice_i32_be(slice, off + 4, arena)?;
         if length < 0 {
             return Result.Err(decode_fault(f"array: dim {i} negative length"));
         }
@@ -625,7 +597,7 @@ public fn decode_array(slice: &ArenaSlice) -> Result<(PgArrayHeader, List<Maybe<
     let mut elements: List<Maybe<ArenaSlice>> = List.new();
     let mut k: Int = 0;
     while k < total {
-        let payload_len = slice_i32_be(slice, off)?;
+        let payload_len = slice_i32_be(slice, off, arena)?;
         off = off + 4;
         if payload_len < 0 {
             elements.push(Maybe.None);
@@ -643,6 +615,17 @@ public fn decode_array(slice: &ArenaSlice) -> Result<(PgArrayHeader, List<Maybe<
         dimensions: dims,
     };
     Result.Ok((hdr, elements))
+}
+
+public(in core.database.postgres.wire) fn write_array_1d_header(
+    buf: &mut ArenaWireBuf, arena: &mut SpindleArena, element_oid: Int, count: Int, has_nulls: Bool,
+) -> Bool {
+    let ndim = if count == 0 { 0 } else { 1 };
+    let flags = if has_nulls { 1 } else { 0 };
+    if !buf.put_i32_be(arena, ndim) || !buf.put_i32_be(arena, flags) || !buf.put_i32_be(arena, element_oid) {
+        return false;
+    }
+    count == 0 || (buf.put_i32_be(arena, count) && buf.put_i32_be(arena, 1))
 }
 
 /// Encode a one-dimensional array (the common case). `elements` is
@@ -665,30 +648,10 @@ public fn encode_array_1d(
         }
         i = i + 1;
     }
-    let flags = if has_nulls { 1 } else { 0 };
-    // Empty array shortcut — ndim = 0.
-    if n == 0 {
-        if !buf.put_i32_be(arena, 0)            { return false; }
-        if !buf.put_i32_be(arena, flags)        { return false; }
-        if !buf.put_i32_be(arena, element_oid)  { return false; }
-        return true;
-    }
-    if !buf.put_i32_be(arena, 1)            { return false; }   // ndim
-    if !buf.put_i32_be(arena, flags)        { return false; }
-    if !buf.put_i32_be(arena, element_oid)  { return false; }
-    if !buf.put_i32_be(arena, n)            { return false; }   // length
-    if !buf.put_i32_be(arena, 1)            { return false; }   // lower_bound = 1
+    if !write_array_1d_header(buf, arena, element_oid, n, has_nulls) { return false; }
     let mut k: Int = 0;
     while k < n {
-        match &elements[k] {
-            Maybe.None => {
-                if !buf.put_i32_be(arena, -1) { return false; }
-            }
-            Maybe.Some(b) => {
-                if !buf.put_i32_be(arena, b.len() as Int) { return false; }
-                if !buf.put_bytes(arena, b)               { return false; }
-            }
-        }
+        if !buf.put_lp_bytes(arena, elements[k]) { return false; }
         k = k + 1;
     }
     true
@@ -719,20 +682,20 @@ public type PgInet is {
     addr: ArenaSlice,        // 4 or 16 bytes; preserves alignment via arena
 };
 
-public fn decode_inet(slice: &ArenaSlice) -> Result<PgInet, DbError> {
-    let family = match slice_byte(slice, 0) {
+public fn decode_inet(slice: &ArenaSlice, arena: &SpindleArena) -> Result<PgInet, DbError> {
+    let family = match slice.byte_at(0, arena) {
         Maybe.Some(v) => v,
         Maybe.None    => return Result.Err(decode_fault("inet: short header".clone())),
     };
-    let prefix = match slice_byte(slice, 1) {
+    let prefix = match slice.byte_at(1, arena) {
         Maybe.Some(v) => v,
         Maybe.None    => return Result.Err(decode_fault("inet: missing prefix".clone())),
     };
-    let is_cidr = match slice_byte(slice, 2) {
+    let is_cidr = match slice.byte_at(2, arena) {
         Maybe.Some(v) => v != 0,
         Maybe.None    => return Result.Err(decode_fault("inet: missing is_cidr".clone())),
     };
-    let nb = match slice_byte(slice, 3) {
+    let nb = match slice.byte_at(3, arena) {
         Maybe.Some(v) => v,
         Maybe.None    => return Result.Err(decode_fault("inet: missing nb".clone())),
     };
@@ -949,14 +912,14 @@ fn decimal4(d: Int, pad: Bool) -> Text {
 /// malformed payloads as structured `DbError`. Special values (NaN /
 /// ±Inf) carry zero digits per PG convention — callers MUST consult
 /// `is_nan` / `is_pos_inf` / `is_neg_inf` before interpreting digits.
-public fn decode_numeric(slice: &ArenaSlice) -> Result<PgNumeric, DbError> {
-    if slice.len < 8 {
+public fn decode_numeric(slice: &ArenaSlice, arena: &SpindleArena) -> Result<PgNumeric, DbError> {
+    if slice.len() < 8 {
         return Result.Err(decode_fault("numeric: short header (need 8 bytes)".clone()));
     }
-    let ndigits = slice_i16_be(slice, 0)?;
-    let weight  = slice_i16_be(slice, 2)?;
-    let sign    = slice_u16_be(slice, 4)?;
-    let dscale  = slice_u16_be(slice, 6)?;
+    let ndigits = slice_i16_be(slice, 0, arena)?;
+    let weight  = slice_i16_be(slice, 2, arena)?;
+    let sign    = wire_bits(slice, 4, 2, arena)?;
+    let dscale  = wire_bits(slice, 6, 2, arena)?;
 
     // Validate sign — must be one of the known codes.
     if sign != PG_NUMERIC_POS && sign != PG_NUMERIC_NEG
@@ -977,14 +940,14 @@ public fn decode_numeric(slice: &ArenaSlice) -> Result<PgNumeric, DbError> {
 
     // Payload bytes = 8 + ndigits * 2.
     let need = 8 + ndigits * 2;
-    if slice.len < need {
-        return Result.Err(decode_fault(f"numeric: payload too short (have {slice.len}, need {need})"));
+    if slice.len() < need {
+        return Result.Err(decode_fault(f"numeric: payload too short (have {slice.len()}, need {need})"));
     }
 
     let mut digits: List<Int> = List.new();
     let mut i: Int = 0;
     while i < ndigits {
-        let d = slice_u16_be(slice, 8 + i * 2)?;
+        let d = wire_bits(slice, 8 + i * 2, 2, arena)?;
         if d < 0 || d > 9999 {
             return Result.Err(decode_fault(f"numeric: digit out of range [0,9999]: {d}"));
         }
@@ -1003,8 +966,8 @@ public fn decode_numeric(slice: &ArenaSlice) -> Result<PgNumeric, DbError> {
 
 /// Read a 16-bit big-endian SIGNED integer at `off`.  Returns the
 /// sign-extended value or a decode fault if the slice is too short.
-fn slice_i16_be(s: &ArenaSlice, off: Int) -> Result<Int, DbError> {
-    let raw = slice_u16_be(s, off)?;
+public(in core.database.postgres.wire) fn slice_i16_be(s: &ArenaSlice, off: Int, arena: &SpindleArena) -> Result<Int, DbError> {
+    let raw = wire_bits(s, off, 2, arena)?;
     // Sign-extend from 16 bits.
     if raw >= 0x8000 { Result.Ok(raw - 0x10000) } else { Result.Ok(raw) }
 }
@@ -1020,9 +983,8 @@ fn slice_i16_be(s: &ArenaSlice, off: Int) -> Result<Int, DbError> {
 //     lexeme  cstr  NUL-terminated UTF-8 token
 //     npos    i16   number of position pointers
 //     per position:
-//       packed  i16   high 14 bits = byte position in the original
-//                     document (1..16383, 0 = "no position"); low 2
-//                     bits = weight (0=D, 1=C, 2=B, 3=A)
+//       packed  u16   low 14 bits = word position in the document,
+//                     high 2 bits = weight (0=D, 1=C, 2=B, 3=A)
 //
 // V0 ships DECODE only — read the structured form for downstream
 // query / scoring. Encode is V1 (most callers don't construct
@@ -1037,8 +999,7 @@ public const PG_TS_WEIGHT_A: Int = 3;
 /// One position pointer inside a tsvector lexeme — decoded from the
 /// 16-bit packed wire form into its position + weight components.
 public type PgTsPosition is {
-    /// Byte position within the original document (1..16383).  `0`
-    /// means "no position" (lexeme without a position pointer).
+    /// One-based word position within the document (1..16383).
     position: Int,
     /// Lexeme weight: PG_TS_WEIGHT_{D,C,B,A}.
     weight: Int,
@@ -1060,15 +1021,29 @@ public type PgTsVector is {
     lexemes: List<PgTsLexeme>,
 };
 
+implement PgTsVector {
+    public fn lexemes(&self) -> &[PgTsLexeme] { self.lexemes.as_slice() }
+}
+
+implement PgTsLexeme {
+    public fn text(&self) -> &ArenaSlice { &self.text }
+    public fn positions(&self) -> &[PgTsPosition] { self.positions.as_slice() }
+}
+
+implement PgTsPosition {
+    public fn position(&self) -> Int { self.position }
+    public fn weight(&self) -> Int { self.weight }
+}
+
 /// Decode a tsvector binary payload from an arena-borrowed slice.
 /// Validates header consistency (nlex non-negative, every lexeme has
 /// a NUL terminator within the slice, position counts match payload
 /// size) and surfaces malformed payloads as structured `DbError`.
-public fn decode_tsvector(slice: &ArenaSlice) -> Result<PgTsVector, DbError> {
-    if slice.len < 4 {
+public fn decode_tsvector(slice: &ArenaSlice, arena: &SpindleArena) -> Result<PgTsVector, DbError> {
+    if slice.len() < 4 {
         return Result.Err(decode_fault("tsvector: short header (need 4 bytes)".clone()));
     }
-    let nlex = slice_i32_be(slice, 0)?;
+    let nlex = slice_i32_be(slice, 0, arena)?;
     if nlex < 0 {
         return Result.Err(decode_fault(f"tsvector: negative nlex {nlex}"));
     }
@@ -1080,8 +1055,8 @@ public fn decode_tsvector(slice: &ArenaSlice) -> Result<PgTsVector, DbError> {
         // Locate the NUL terminator for this lexeme.
         let mut nul_off: Int = off;
         let mut found: Bool = false;
-        while nul_off < slice.len {
-            match slice_byte(slice, nul_off) {
+        while nul_off < slice.len() {
+            match slice.byte_at(nul_off, arena) {
                 Maybe.Some(b) => {
                     if b == 0 { found = true; break; }
                     nul_off = nul_off + 1;
@@ -1097,15 +1072,15 @@ public fn decode_tsvector(slice: &ArenaSlice) -> Result<PgTsVector, DbError> {
 
         // npos at nul_off + 1.
         let npos_off = nul_off + 1;
-        if npos_off + 2 > slice.len {
+        if npos_off + 2 > slice.len() {
             return Result.Err(decode_fault(f"tsvector: lexeme {i} missing npos field"));
         }
-        let npos = slice_u16_be(slice, npos_off)?;
+        let npos = wire_bits(slice, npos_off, 2, arena)?;
 
         // Each position is 2 bytes.
         let positions_off = npos_off + 2;
         let positions_size = npos * 2;
-        if positions_off + positions_size > slice.len {
+        if positions_off + positions_size > slice.len() {
             return Result.Err(decode_fault(
                 f"tsvector: lexeme {i} truncated positions (need {positions_size}b)"
             ));
@@ -1114,10 +1089,9 @@ public fn decode_tsvector(slice: &ArenaSlice) -> Result<PgTsVector, DbError> {
         let mut positions: List<PgTsPosition> = List.new();
         let mut p: Int = 0;
         while p < npos {
-            let packed = slice_u16_be(slice, positions_off + p * 2)?;
-            // High 14 bits = position; low 2 bits = weight.
-            let pos = packed >> 2;
-            let weight = packed & 0x3;
+            let packed = wire_bits(slice, positions_off + p * 2, 2, arena)?;
+            let pos = packed & 0x3fff;
+            let weight = packed >> 14;
             positions.push(PgTsPosition { position: pos, weight: weight });
             p = p + 1;
         }
@@ -1127,6 +1101,9 @@ public fn decode_tsvector(slice: &ArenaSlice) -> Result<PgTsVector, DbError> {
         i = i + 1;
     }
 
+    if off != slice.len() {
+        return Result.Err(decode_fault("tsvector: trailing bytes after last lexeme".clone()));
+    }
     Result.Ok(PgTsVector { lexemes: lexemes })
 }
 
@@ -1240,8 +1217,8 @@ public fn encode_numeric_from_bigdecimal(
 ///   * Returns a synthetic decode fault if `parse_bigdecimal`
 ///     fails to round-trip the canonical text (defensive — should
 ///     never fire for well-formed PgNumeric values).
-public fn decode_numeric_to_bigdecimal(slice: &ArenaSlice) -> Result<BigDecimal, DbError> {
-    let n = decode_numeric(slice)?;
+public fn decode_numeric_to_bigdecimal(slice: &ArenaSlice, arena: &SpindleArena) -> Result<BigDecimal, DbError> {
+    let n = decode_numeric(slice, arena)?;
     if n.is_nan() || n.is_pos_inf() || n.is_neg_inf() {
         return Result.Err(decode_fault("numeric: NaN/±Infinity not representable as BigDecimal".clone()));
     }
@@ -1484,6 +1461,11 @@ public type PgCompositeField is {
     value: Maybe<ArenaSlice>,
 };
 
+implement PgCompositeField {
+    public fn type_oid(&self) -> Int { self.type_oid }
+    public fn into_parts(self) -> (Int, Maybe<ArenaSlice>) { (self.type_oid, self.value) }
+}
+
 /// Decoded composite value as an ordered list of typed fields.  Fields
 /// are emitted in declaration order (matching the composite type's
 /// `attnum` ordering in `pg_attribute`).
@@ -1492,6 +1474,8 @@ public type PgComposite is {
 };
 
 implement PgComposite {
+    public fn into_fields(self) -> List<PgCompositeField> { self.fields }
+
     public fn field_count(&self) -> Int {
         self.fields.len()
     }
@@ -1501,11 +1485,11 @@ implement PgComposite {
 /// slice.  Validates header consistency (fieldcount non-negative, every
 /// field's payload length fits within the slice, NULL fields have
 /// length=-1) and surfaces malformed payloads as structured `DbError`.
-public fn decode_composite(slice: &ArenaSlice) -> Result<PgComposite, DbError> {
-    if slice.len < 4 {
+public fn decode_composite(slice: &ArenaSlice, arena: &SpindleArena) -> Result<PgComposite, DbError> {
+    if slice.len() < 4 {
         return Result.Err(decode_fault("composite: short header (need 4 bytes)".clone()));
     }
-    let nfields = slice_i32_be(slice, 0)?;
+    let nfields = slice_i32_be(slice, 0, arena)?;
     if nfields < 0 {
         return Result.Err(decode_fault(f"composite: negative fieldcount {nfields}"));
     }
@@ -1515,13 +1499,13 @@ public fn decode_composite(slice: &ArenaSlice) -> Result<PgComposite, DbError> {
     let mut i: Int = 0;
     while i < nfields {
         // Each field header is 8 bytes: type_oid i32 + length i32.
-        if off + 8 > slice.len {
+        if off + 8 > slice.len() {
             return Result.Err(decode_fault(
-                f"composite: field {i} header truncated (off={off}, len={slice.len})"
+                f"composite: field {i} header truncated (off={off}, len={slice.len()})"
             ));
         }
-        let type_oid = slice_i32_be(slice, off)?;
-        let length   = slice_i32_be(slice, off + 4)?;
+        let type_oid = slice_i32_be(slice, off, arena)?;
+        let length   = slice_i32_be(slice, off + 4, arena)?;
         off = off + 8;
 
         // length == -1 ⇒ NULL field, no payload follows.
@@ -1532,9 +1516,9 @@ public fn decode_composite(slice: &ArenaSlice) -> Result<PgComposite, DbError> {
                 f"composite: field {i} negative non-NULL length {length}"
             ));
         } else {
-            if off + length > slice.len {
+            if off + length > slice.len() {
                 return Result.Err(decode_fault(
-                    f"composite: field {i} payload truncated (need {length}b, have {slice.len - off}b)"
+                    f"composite: field {i} payload truncated (need {length}b, have {slice.len() - off}b)"
                 ));
             }
             let payload = subslice(slice, off, length)?;
@@ -1576,18 +1560,17 @@ public fn encode_composite(
                 if !buf.put_i32_be(arena, -1) { return false; }
             }
             Maybe.Some(payload) => {
-                let plen = payload.len;
+                let plen = payload.len();
                 if plen < 0 { return false; }
                 if !buf.put_i32_be(arena, plen) { return false; }
-                // Walk the arena-borrowed slice byte-by-byte into the
-                // output buffer.  ArenaSlice doesn't expose a raw
-                // `&[Byte]` view, so we copy explicitly via load_byte.
-                let mut k: Int = 0;
+                let mut k = 0;
                 while k < plen {
-                    if !buf.put_u8(arena, load_byte(payload.ptr + k) & 0xFF) {
-                        return false;
-                    }
-                    k = k + 1;
+                    let byte = match payload.byte_at(k, arena) {
+                        Maybe.Some(value) => value,
+                        Maybe.None => return false,
+                    };
+                    if !buf.put_u8(arena, byte) { return false; }
+                    k += 1;
                 }
             }
         }

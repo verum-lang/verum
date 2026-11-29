@@ -1,0 +1,48 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: database, postgres, binary, tsvector
+mount core.*;
+mount core.database.common.arena.SpindleArena;
+mount core.database.common.types.ArenaWireBuf;
+mount core.database.postgres.wire.codec.decode_tsvector;
+
+fn probe_postgres_word_positions() -> Int {
+    // PostgreSQL tsvectorsend for 'a':3A,12B,99C,150D.
+    let packet: List<Byte> = [0_u8, 0_u8, 0_u8, 1_u8, 97_u8, 0_u8, 0_u8, 4_u8,
+                              192_u8, 3_u8, 128_u8, 12_u8, 64_u8, 99_u8, 0_u8, 150_u8];
+    let mut arena = SpindleArena.new_connection(7);
+    let mut buf = ArenaWireBuf.with_arena(&mut arena, 16);
+    assert(buf.put_bytes(&mut arena, packet.as_slice()));
+    let field = buf.as_slice();
+    match decode_tsvector(&field, &arena) {
+        Result.Ok(vector) => {
+            let lexemes = vector.lexemes();
+            assert(lexemes.len() == 1);
+            let lexeme = &lexemes[0];
+            assert(lexeme.text().byte_at(0, &arena) == Maybe.Some(97));
+            let positions = lexeme.positions();
+            assert(positions.len() == 4);
+            assert(positions[0].position() == 3 && positions[0].weight() == 3);
+            assert(positions[1].position() == 12 && positions[1].weight() == 2);
+            assert(positions[2].position() == 99 && positions[2].weight() == 1);
+            assert(positions[3].position() == 150 && positions[3].weight() == 0);
+        }
+        Result.Err(_) => return 0,
+    }
+    match field.subslice(0, 15) {
+        Maybe.Some(short) => assert(decode_tsvector(&short, &arena).is_err()),
+        Maybe.None => return 0,
+    }
+    assert(buf.put_u8(&mut arena, 1));
+    assert(decode_tsvector(&buf.as_slice(), &arena).is_err());
+    arena.reset();
+    assert(decode_tsvector(&field, &arena).is_err());
+    arena.destroy();
+    1
+}
+
+fn main() {
+    assert(probe_postgres_word_positions() == 1);
+}

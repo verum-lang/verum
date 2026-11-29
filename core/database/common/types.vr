@@ -563,6 +563,27 @@ implement ArenaSlice {
         ArenaSlice { ptr: 0, len: 0, generation: 0 }
     }
 
+    /// Copy bytes into the current arena generation. Empty input needs no allocation.
+    public(in core.database) fn copy_from(arena: &mut SpindleArena, bytes: &[Byte]) -> Maybe<ArenaSlice> {
+        let len = bytes.len() as Int;
+        let ptr = if len == 0 { 0 } else { arena.alloc_bytes(len) };
+        if len > 0 && ptr == 0 { return Maybe.None; }
+        let mut i = 0;
+        while i < len {
+            let _ = store_byte(ptr + i, bytes[i] as Int);
+            i += 1;
+        }
+        Maybe.Some(ArenaSlice { ptr: ptr, len: len, generation: arena.generation() })
+    }
+
+    /// A subrange shares the parent's storage and expires at the same time.
+    public fn subslice(&self, off: Int, len: Int) -> Maybe<ArenaSlice> {
+        if off < 0 || len < 0 || off > self.len || len > self.len - off {
+            return Maybe.None;
+        }
+        Maybe.Some(ArenaSlice { ptr: self.ptr + off, len: len, generation: self.generation })
+    }
+
     /// True if this slice predates the current arena generation. The
     /// CBGR generation check on the underlying memory will catch any
     /// dereference, but adapters call this proactively to surface a
@@ -602,6 +623,22 @@ implement ArenaSlice {
             return Maybe.None;
         }
         Maybe.Some(load_byte(self.ptr + off) & 0xFF)
+    }
+
+    /// Read one through eight bytes in network order. Eight bytes preserve
+    /// the full bit pattern of an Int, including its sign bit.
+    public(in core.database) fn read_be(&self, off: Int, width: Int, arena: &SpindleArena) -> Maybe<Int> {
+        if width < 1 || width > 8 || off < 0 || off > self.len || width > self.len - off
+           || self.is_stale(arena) {
+            return Maybe.None;
+        }
+        let mut bits: Int = 0;
+        let mut i = 0;
+        while i < width {
+            bits = (bits << 8) | (load_byte(self.ptr + off + i) & 0xFF);
+            i += 1;
+        }
+        Maybe.Some(bits)
     }
 
     public fn equals(&self, other: &ArenaSlice) -> Bool {
@@ -844,16 +881,10 @@ implement ArenaWireValue {
     public(in core.database) fn copy_from(
         arena: &mut SpindleArena, bytes: &[Byte], format: WireFormat,
     ) -> Maybe<ArenaWireValue> {
-        let len = bytes.len() as Int;
-        let ptr = if len == 0 { 0 } else { arena.alloc_bytes(len) };
-        if len > 0 && ptr == 0 { return Maybe.None; }
-        let mut i = 0;
-        while i < len {
-            let _ = store_byte(ptr + i, bytes[i] as Int);
-            i = i + 1;
+        match ArenaSlice.copy_from(arena, bytes) {
+            Maybe.Some(slice) => Maybe.Some(ArenaWireValue.AvPresent { slice: slice, format: format }),
+            Maybe.None => Maybe.None,
         }
-        let slice = ArenaSlice { ptr: ptr, len: len, generation: arena.generation() };
-        Maybe.Some(ArenaWireValue.AvPresent { slice: slice, format: format })
     }
 
     public fn is_null(&self) -> Bool {
