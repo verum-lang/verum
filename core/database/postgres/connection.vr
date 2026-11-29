@@ -1825,9 +1825,10 @@ implement PgConnection {
                 )));
             }
         };
-        // Reuse the known local endpoint when the transport reports it.
-        let bind_local = match self.stream.local_addr() {
-            Result.Ok(addr) => Maybe.Some(addr),
+        // The established session owns its port. Bind cancellation to the same
+        // source IP and interface, letting the kernel allocate another port.
+        let bind_local: Maybe<SocketAddr> = match self.stream.local_addr() {
+            Result.Ok(addr) => Maybe.Some(addr.with_port(0)),
             Result.Err(_)   => Maybe.None,
         };
         cancel_running_query_at(host, port, key.0, key.1, bind_local)

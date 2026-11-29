@@ -707,6 +707,16 @@ fn test_socket_addr_v4_port() {
 }
 
 @test
+fn replacing_socket_ports_preserves_the_ip_and_ipv6_routing_fields() {
+    let ipv4 = Ipv4Addr.new(127_u8, 0_u8, 0_u8, 2_u8);
+    assert_eq(SocketAddr.new_v4(ipv4, 5432).with_port(0), SocketAddr.new_v4(ipv4, 0));
+    let ipv6 = Ipv6Addr.localhost();
+    let scoped = SocketAddr.V6(SocketAddrV6.new(ipv6, 5432, 19, 7));
+    assert_eq(scoped.with_port(0), SocketAddr.V6(SocketAddrV6.new(ipv6, 0, 19, 7)));
+    assert_eq(scoped.port(), 5432);
+}
+
+@test
 fn test_socket_addr_v6_port() {
     let s = SocketAddr.new_v6(Ipv6Addr.localhost(), 443);
     assert_eq(s.port(), 443);

@@ -767,6 +767,14 @@ implement SocketAddr {
         }
     }
 
+    /// Replace the port while preserving the address and its IPv6 routing metadata.
+    public fn with_port(self, port: Int) -> SocketAddr {
+        match self {
+            V4(addr) => SocketAddr.new_v4(addr.ip, port),
+            V6(addr) => SocketAddr.V6(SocketAddrV6.new(addr.ip, port, addr.flowinfo, addr.scope_id)),
+        }
+    }
+
     /// Check if this is IPv4.
     public fn is_ipv4(&self) -> Bool {
         match *self {
