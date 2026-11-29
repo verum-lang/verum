@@ -1,5 +1,5 @@
 base/maybe.vr Maybe<T>.ok_or
-base/result.vr Result<T,E>.map_err
+base/result.vr Result<T,E>.map_err Result<T,E>.unwrap
 base/mod.vr Text
 encoding/pem.vr PemError PemBlock PemReader PemReader.new PemReader.next_block decode_one find_sub slice_text text_eq trim_base64_bytes PEM_MAX_BODY_BYTES PEM_MAX_INPUT_BYTES PEM_MAX_LABEL_BYTES PemReader.scan_block
 encoding/base64.vr Base64Error Base64ErrorKind decode decode_with decode_byte

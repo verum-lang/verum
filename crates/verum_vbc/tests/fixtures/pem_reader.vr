@@ -10,14 +10,8 @@ fn probe_stream() -> Int {
         Result.Ok(reader) => reader,
         _ => return 1,
     };
-    let first = match reader.next_block() {
-        Result.Ok(Maybe.Some(block)) => block,
-        _ => return 2,
-    };
-    let second = match reader.next_block() {
-        Result.Ok(Maybe.Some(block)) => block,
-        _ => return 3,
-    };
+    let first = reader.next_block().unwrap().unwrap();
+    let second = reader.next_block().unwrap().unwrap();
     if !(reader.next_block() is Result.Ok(Maybe.None)) { return 4; }
     if !(reader.next_block() is Result.Ok(Maybe.None)) { return 5; }
     if !first_byte(&first, &"A", 1_u8) || !first_byte(&second, &"B", 255_u8) { return 6; }
