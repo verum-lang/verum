@@ -27463,24 +27463,45 @@ impl VbcCodegen {
         };
         let target_kind = normalized_target.as_ref().unwrap_or(target_kind);
 
+        let mut source_type = self.declared_expression_result(inner, Some(src_reg), source_start, source_end);
         if matches!(
             target_kind,
             TypeKind::Int | TypeKind::Float | TypeKind::Char | TypeKind::Bool
         ) {
-            let mut source_type =
-                self.declared_expression_result(inner, Some(src_reg), source_start, source_end);
-            while let Some(crate::types::TypeRef::Reference { inner, tier, .. }) = source_type {
+            while let Some(crate::types::TypeRef::Reference { inner, tier, .. }) = source_type.as_ref() {
                 // Tier-2 carries the raw address. A numeric cast observes that
                 // address; only a checked/reference value conversion reads its
                 // pointee. Source raw-pointer declarations retain Tier-2 through
                 // calls and casts instead of erasing to an untyped PTR carrier.
-                if tier == crate::types::CbgrTier::Tier2 { break; }
+                if *tier == crate::types::CbgrTier::Tier2 { break; }
                 let value = self.ctx.alloc_temp();
-                self.emit_deref_instruction(value, src_reg, tier);
+                self.emit_deref_instruction(value, src_reg, *tier);
                 self.ctx.free_temp(src_reg);
                 src_reg = value;
-                source_type = Some(*inner);
+                source_type = Some((**inner).clone());
             }
+        }
+
+        // A wide integer has a distinct register representation on both tiers.
+        // Bring its low word back to the ordinary integer carrier before the
+        // target's own signedness and width are applied.
+        use crate::types::{TypeId, TypeRef};
+        if matches!(source_type.and_then(|ty| self.expand_declared_alias(ty)),
+            Some(TypeRef::Concrete(TypeId::I128 | TypeId::U128)))
+            && let Some(TypeRef::Concrete(target)) = self.ast_type_to_type_ref(ty).ok()
+                .and_then(|ty| self.expand_declared_alias(ty))
+            && target.is_integer() && !matches!(target, TypeId::I128 | TypeId::U128)
+        {
+            let word = self.ctx.alloc_temp();
+            let mut operands = Vec::new();
+            Self::write_reg(&mut operands, word.0);
+            Self::write_reg(&mut operands, src_reg.0);
+            operands.push(64);
+            self.ctx.emit(Instruction::ArithExtended { sub_op: ArithSubOpcode::IntTrunc.to_byte(), operands });
+            self.ctx.free_temp(src_reg);
+            let result = self.narrow_integer_result(target, word)?;
+            if result != word { self.ctx.free_temp(word); }
+            return Ok(Some(result));
         }
 
         // Normalize source type similarly for path-based aliases

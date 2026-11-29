@@ -22793,38 +22793,18 @@ fn lower_arith_extended<'ctx>(
 
         // ==== Integer Truncation ====
         Some(ArithSubOpcode::IntTrunc) => {
-            // Truncate to narrower width by masking. Operand[2] encodes target bit width.
-            if operands.len() < 2 {
-                return Ok(());
-            }
-            let dst = op_reg(operands, 0);
-            let val = as_i64(ctx, ctx.get_register(op_reg(operands, 1))?, "trunc_val")?;
-            let target_width = if operands.len() >= 3 {
-                operands[2] as u32
-            } else {
-                64
+            let mut cursor = 0;
+            let dst = read_reg_varlen(operands, &mut cursor)?;
+            let src = read_reg_varlen(operands, &mut cursor)?;
+            let Some([width @ 1..=64]) = operands.get(cursor..) else {
+                return Err(LlvmLoweringError::internal("IntTrunc requires a target width between 1 and 64"));
             };
-            if target_width > 0 && target_width < 64 {
-                let i64_type = ctx.types().i64_type();
-                let mask = if target_width == 32 {
-                    i64_type.const_int(0xFFFFFFFF, false)
-                } else if target_width == 16 {
-                    i64_type.const_int(0xFFFF, false)
-                } else if target_width == 8 {
-                    i64_type.const_int(0xFF, false)
-                } else {
-                    // General case: (1 << width) - 1
-                    i64_type.const_int((1u64 << target_width) - 1, false)
-                };
-                let result = ctx
-                    .builder()
-                    .build_and(val, mask, "int_trunc")
-                    .or_llvm_err()?;
-                ctx.set_register(dst, result.into());
-            } else {
-                // 64-bit or unknown width — identity
-                ctx.set_register(dst, val.into());
-            }
+            let low = as_i64(ctx, ctx.get_register(src)?, "trunc_val")?;
+            let result = if *width == 64 { low } else {
+                let mask = ctx.types().i64_type().const_int((1_u64 << width) - 1, false);
+                ctx.builder().build_and(low, mask, "int_trunc").or_llvm_err()?
+            };
+            ctx.set_register(dst, result.into());
             Ok(())
         }
 

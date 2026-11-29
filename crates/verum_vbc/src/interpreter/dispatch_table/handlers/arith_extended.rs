@@ -1005,22 +1005,20 @@ fn arith_extended_body(
         }
 
         Some(ArithSubOpcode::IntTrunc) => {
-            // Truncate integer to narrower type
-            // Format: dst:reg, src:reg, to_bits:u8
             let dst = read_reg(state)?;
             let src = read_reg(state)?;
             let to_bits = read_u8(state)?;
-
-            let v = lenient_i64(state.get_reg(src)) as u64;
-
-            // Truncate by masking to to_bits
-            let mask = if to_bits >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << to_bits) - 1
-            };
-            let result = (v & mask) as i64;
-
+            if !(1..=64).contains(&to_bits) {
+                return Err(InterpreterError::InvalidBytecode {
+                    pc: state.pc() as usize,
+                    message: "IntTrunc requires a target width between 1 and 64".into(),
+                });
+            }
+            let low = state.get_reg(src).try_as_i64().ok_or(InterpreterError::TypeMismatch {
+                expected: "integer", got: "non-integer", operation: "IntTrunc",
+            })?;
+            let mask = u64::MAX >> (64 - to_bits);
+            let result = (low as u64 & mask) as i64;
             state.set_reg(dst, Value::from_i64(result));
             Ok(DispatchResult::Continue)
         }
