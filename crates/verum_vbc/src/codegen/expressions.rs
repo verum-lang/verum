@@ -9312,7 +9312,7 @@ impl VbcCodegen {
                     contexts: Default::default(),
                 })
             }
-            TypeKind::AssociatedType { .. } | TypeKind::Qualified { .. } => {
+            TypeKind::AssociatedType { .. } | TypeKind::Qualified { .. } | TypeKind::DynProtocol { .. } => {
                 self.source_type_in_current_scope(ty)
             }
             TypeKind::Tuple(items) => {
@@ -13815,7 +13815,8 @@ impl VbcCodegen {
                     let type_args = member.method_arguments.into_iter().map(|ty| self.runtime_member_witness(ty)).collect();
                     self.ctx.emit(Instruction::SetCallWitness { type_args });
                 }
-                self.ctx.emit(Instruction::BindMethodReceiver { type_ref });
+                let application = self.runtime_member_witness(member.application);
+                self.ctx.emit(Instruction::BindProtocolReceiver { receiver: type_ref, application });
             } else {
                 self.ctx.emit(Instruction::LoadT { dst: recv_reg, type_ref });
             }

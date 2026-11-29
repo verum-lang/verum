@@ -263,7 +263,12 @@ impl<'a> Validator<'a> {
 
         // The implementation owns these binders independently of the nominal
         // receiver. Its argument count belongs to the declared protocol.
-        for row in &desc.protocols {
+        if !desc.blanket_implementations.is_empty()
+            && self.module.header.version_minor < crate::format::OPEN_PROTOCOL_IMPLEMENTATIONS_VERSION
+        {
+            self.errors.push(VbcError::Deserialization("open implementations require VBC 2.80".into()));
+        }
+        for row in desc.protocols.iter().chain(&desc.blanket_implementations) {
             let Some(application) = &row.application else { continue };
             if row.source_implementation.is_none() || self.module.get_type(TypeId(row.protocol.0))
                 .is_none_or(|protocol| protocol.kind != crate::types::TypeKind::Protocol
@@ -693,11 +698,20 @@ impl<'a> Validator<'a> {
                 if let Instruction::BindProtocolReceiver { application, .. } = &instr {
                     self.validate_call_witnesses(std::slice::from_ref(type_ref), func);
                     self.validate_call_witnesses(std::slice::from_ref(application), func);
-                    if self.module.header.version_minor < crate::format::PROTOCOL_IMPLEMENTATION_ARGUMENT_VERSION
-                        || !matches!(application, TypeRef::Instantiated { base, args }
-                            if self.module.get_type(*base).is_some_and(|ty| ty.kind == crate::types::TypeKind::Protocol
-                                && !args.is_empty() && ty.type_params.len() == args.len()))
-                    {
+                    let declared = match application {
+                        TypeRef::Instantiated { base, args } if !args.is_empty() => {
+                            self.module.header.version_minor >= crate::format::PROTOCOL_IMPLEMENTATION_ARGUMENT_VERSION
+                                && self.module.get_type(*base).is_some_and(|ty| ty.kind == crate::types::TypeKind::Protocol
+                                    && ty.type_params.len() == args.len())
+                        }
+                        TypeRef::Concrete(protocol) => {
+                            self.module.header.version_minor >= crate::format::OPEN_PROTOCOL_IMPLEMENTATIONS_VERSION
+                                && self.module.get_type(*protocol).is_some_and(|ty| ty.kind == crate::types::TypeKind::Protocol
+                                    && ty.type_params.is_empty())
+                        }
+                        _ => false,
+                    };
+                    if !declared {
                         self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start,
                             reason: "applied receiver requires a complete declared protocol".into() });
                     }

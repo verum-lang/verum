@@ -925,13 +925,142 @@ impl<'a> Deserializer<'a> {
  let drop_fn = self.parse_optional_u32()?;
  let clone_fn = self.parse_optional_u32()?;
 
- // Protocol implementations have no language-level count limit. Bound their
- // count by the bytes that could encode them, before narrowing or allocating.
- let protocols_count = self.parse_protocol_count()?;
- // Grow only after reading complete records. A forged count followed by an
- // unrelated large section cannot force a count-sized speculative allocation.
- let mut protocols = SmallVec::new();
- for _ in 0..protocols_count {
+ let protocols = self.parse_protocol_rows()?;
+ let blanket_implementations = if kind == crate::types::TypeKind::Protocol
+     && self.header.as_ref().is_some_and(|header| header.version_minor >= crate::format::OPEN_PROTOCOL_IMPLEMENTATIONS_VERSION) {
+     self.parse_protocol_rows()?.into_iter().collect()
+ } else { verum_common::List::new() };
+
+ // Alias target (Option<TypeRef>) — encoded for every
+ // descriptor as discriminant byte + optional payload.
+ let alias_target = if decode_u8(self.data, &mut self.offset)? == 1 {
+ Some(self.parse_type_ref()?)
+ } else {
+ None
+ };
+
+ // `is_transparent_wrapper` is encoded after `alias_target` as a
+ // single-byte flag; legacy archives without this trailing byte
+ // (decoded from streams that ran out before reaching it) default
+ // to `false` — record-form representation is the safe default.
+ let is_transparent_wrapper = if self.offset < self.data.len() {
+ decode_u8(self.data, &mut self.offset)? == 1
+ } else {
+ false
+ };
+
+ // v2.9 — ALIAS-TARGET-NAME-CARRY (T0533): version-gated trailing
+ // Option<StringId>.  Pre-2.9 archives decode as `None` and keep
+ // the legacy TypeRef-only render.  Mirrors `return_type_name`.
+ let alias_target_name = if self
+ .header
+ .as_ref()
+ .map_or(0, |h| h.version_minor)
+ >= 9
+ {
+ self.parse_optional_u32()?.map(StringId)
+ } else {
+ None
+ };
+ // v2.12 — TYPE-ORIGIN-MODULE carry (T0555): version-gated trailing
+ // Option<StringId>. Pre-2.12 archives decode as `None` (entry-name
+ // fallback in archive_metadata).
+ let origin_module = if self
+ .header
+ .as_ref()
+ .map_or(0, |h| h.version_minor)
+ >= 12
+ {
+ self.parse_optional_u32()?.map(StringId)
+ } else {
+ None
+ };
+ let declared_layout = if self.header.as_ref().map_or(0, |h| h.version_minor) >= 17 {
+     match decode_u8(self.data, &mut self.offset)? {
+         0 => None,
+         1 => Some(crate::types::DeclaredTypeLayout {
+             size: decode_u64(self.data, &mut self.offset)?,
+             alignment: decode_u64(self.data, &mut self.offset)?,
+         }),
+         _ => return Err(VbcError::InvalidHeader { field: "declared_layout", offset: self.offset }),
+     }
+ } else { None };
+ let resource_discipline = if self.header.as_ref().map_or(0, |h| h.version_minor) >= 18 {
+     let value = decode_u8(self.data, &mut self.offset)?;
+     verum_common::ResourceDiscipline::from_wire(value).ok_or_else(|| VbcError::InvalidHeader {
+         field: "resource_discipline",
+         offset: self.offset,
+     })?
+ } else {
+     verum_common::ResourceDiscipline::Unknown
+ };
+ let source_declaration = if self.header.as_ref().map_or(0, |h| h.version_minor) >= 31 {
+     match decode_u8(self.data, &mut self.offset)? {
+         0 => None,
+         1 => {
+             let length = decode_varint(self.data, &mut self.offset)?;
+             if length > crate::source_signature_codec::MAX_SOURCE_SIGNATURE_BYTES as u64 {
+                 return Err(VbcError::Deserialization("source type declaration exceeds byte budget".into()));
+             }
+             let end = self.offset.checked_add(length as usize)
+                 .filter(|end| *end <= self.data.len())
+                 .ok_or_else(|| VbcError::Deserialization("truncated source type declaration".into()))?;
+             let declaration = crate::source_signature_codec::decode_type(&self.data[self.offset..end], self.header.as_ref().map_or(0, |header| header.version_minor))?;
+             self.offset = end;
+             Some(declaration)
+         }
+         _ => return Err(VbcError::Deserialization("invalid source type declaration presence tag".into())),
+     }
+ } else { None };
+ let mut source_inherent_implementations = verum_common::List::new();
+ if self.header.as_ref().is_some_and(|header| header.version_minor >= 42) {
+     let count = decode_varint(self.data, &mut self.offset)?;
+     if count > crate::source_signature_codec::MAX_INHERENT_IMPLEMENTATIONS as u64 {
+         return Err(VbcError::Deserialization("too many inherent implementation declarations".into()));
+     }
+     for _ in 0..count {
+         let source = self.parse_source_implementation()?;
+         if !matches!(source.declaration().map_err(|error| VbcError::Deserialization(error.to_string()))?.kind, verum_ast::decl::ImplKind::Inherent(_)) {
+             return Err(VbcError::Deserialization("inherent carrier contains a protocol implementation".into()));
+         }
+         source_inherent_implementations.push(source);
+     }
+ }
+ Ok(TypeDescriptor {
+ blanket_implementations,
+ source_inherent_implementations,
+ source_declaration,
+ declared_layout,
+ resource_discipline,
+ id,
+ name,
+ kind,
+ type_params,
+ fields,
+ variants,
+ size,
+ alignment,
+ drop_fn,
+ clone_fn,
+ protocols,
+ visibility,
+ alias_target,
+ alias_target_name,
+ origin_module,
+ is_transparent_wrapper,
+ })
+ }
+
+ fn parse_protocol_rows(&mut self) -> VbcResult<SmallVec<[ProtocolImpl; 2]>> {
+ let count = self.parse_protocol_count()?;
+ let mut rows = SmallVec::new();
+ for _ in 0..count {
+     rows.push(self.parse_protocol_row()?);
+ }
+ Ok(rows)
+ }
+
+ fn parse_protocol_row(&mut self) -> VbcResult<ProtocolImpl> {
  let protocol = ProtocolId(decode_u32(self.data, &mut self.offset)?);
  let methods_count = decode_varint(self.data, &mut self.offset)? as usize;
  if methods_count > MAX_METHODS_PER_PROTOCOL_IMPL {
@@ -1051,7 +1180,7 @@ impl<'a> Deserializer<'a> {
          _ => return Err(VbcError::Deserialization("invalid protocol application presence tag".into())),
      }
  } else { None };
- protocols.push(ProtocolImpl {
+ Ok(ProtocolImpl {
  application,
  source_implementation,
  protocol,
@@ -1059,125 +1188,6 @@ impl<'a> Deserializer<'a> {
  associated_types,
  protocol_args_text,
      type_param_fn_bounds,
- });
- }
-
- // Alias target (Option<TypeRef>) — encoded for every
- // descriptor as discriminant byte + optional payload.
- let alias_target = if decode_u8(self.data, &mut self.offset)? == 1 {
- Some(self.parse_type_ref()?)
- } else {
- None
- };
-
- // `is_transparent_wrapper` is encoded after `alias_target` as a
- // single-byte flag; legacy archives without this trailing byte
- // (decoded from streams that ran out before reaching it) default
- // to `false` — record-form representation is the safe default.
- let is_transparent_wrapper = if self.offset < self.data.len() {
- decode_u8(self.data, &mut self.offset)? == 1
- } else {
- false
- };
-
- // v2.9 — ALIAS-TARGET-NAME-CARRY (T0533): version-gated trailing
- // Option<StringId>.  Pre-2.9 archives decode as `None` and keep
- // the legacy TypeRef-only render.  Mirrors `return_type_name`.
- let alias_target_name = if self
- .header
- .as_ref()
- .map_or(0, |h| h.version_minor)
- >= 9
- {
- self.parse_optional_u32()?.map(StringId)
- } else {
- None
- };
- // v2.12 — TYPE-ORIGIN-MODULE carry (T0555): version-gated trailing
- // Option<StringId>. Pre-2.12 archives decode as `None` (entry-name
- // fallback in archive_metadata).
- let origin_module = if self
- .header
- .as_ref()
- .map_or(0, |h| h.version_minor)
- >= 12
- {
- self.parse_optional_u32()?.map(StringId)
- } else {
- None
- };
- let declared_layout = if self.header.as_ref().map_or(0, |h| h.version_minor) >= 17 {
-     match decode_u8(self.data, &mut self.offset)? {
-         0 => None,
-         1 => Some(crate::types::DeclaredTypeLayout {
-             size: decode_u64(self.data, &mut self.offset)?,
-             alignment: decode_u64(self.data, &mut self.offset)?,
-         }),
-         _ => return Err(VbcError::InvalidHeader { field: "declared_layout", offset: self.offset }),
-     }
- } else { None };
- let resource_discipline = if self.header.as_ref().map_or(0, |h| h.version_minor) >= 18 {
-     let value = decode_u8(self.data, &mut self.offset)?;
-     verum_common::ResourceDiscipline::from_wire(value).ok_or_else(|| VbcError::InvalidHeader {
-         field: "resource_discipline",
-         offset: self.offset,
-     })?
- } else {
-     verum_common::ResourceDiscipline::Unknown
- };
- let source_declaration = if self.header.as_ref().map_or(0, |h| h.version_minor) >= 31 {
-     match decode_u8(self.data, &mut self.offset)? {
-         0 => None,
-         1 => {
-             let length = decode_varint(self.data, &mut self.offset)?;
-             if length > crate::source_signature_codec::MAX_SOURCE_SIGNATURE_BYTES as u64 {
-                 return Err(VbcError::Deserialization("source type declaration exceeds byte budget".into()));
-             }
-             let end = self.offset.checked_add(length as usize)
-                 .filter(|end| *end <= self.data.len())
-                 .ok_or_else(|| VbcError::Deserialization("truncated source type declaration".into()))?;
-             let declaration = crate::source_signature_codec::decode_type(&self.data[self.offset..end], self.header.as_ref().map_or(0, |header| header.version_minor))?;
-             self.offset = end;
-             Some(declaration)
-         }
-         _ => return Err(VbcError::Deserialization("invalid source type declaration presence tag".into())),
-     }
- } else { None };
- let mut source_inherent_implementations = verum_common::List::new();
- if self.header.as_ref().is_some_and(|header| header.version_minor >= 42) {
-     let count = decode_varint(self.data, &mut self.offset)?;
-     if count > crate::source_signature_codec::MAX_INHERENT_IMPLEMENTATIONS as u64 {
-         return Err(VbcError::Deserialization("too many inherent implementation declarations".into()));
-     }
-     for _ in 0..count {
-         let source = self.parse_source_implementation()?;
-         if !matches!(source.declaration().map_err(|error| VbcError::Deserialization(error.to_string()))?.kind, verum_ast::decl::ImplKind::Inherent(_)) {
-             return Err(VbcError::Deserialization("inherent carrier contains a protocol implementation".into()));
-         }
-         source_inherent_implementations.push(source);
-     }
- }
- Ok(TypeDescriptor {
- source_inherent_implementations,
- source_declaration,
- declared_layout,
- resource_discipline,
- id,
- name,
- kind,
- type_params,
- fields,
- variants,
- size,
- alignment,
- drop_fn,
- clone_fn,
- protocols,
- visibility,
- alias_target,
- alias_target_name,
- origin_module,
- is_transparent_wrapper,
  })
  }
 

@@ -107,7 +107,15 @@ pub(crate) fn validate_type_descriptor_diagnostic(
     descriptor: &TypeDescriptor,
     strings: &StringTable,
 ) -> Result<(), SourceDeclarationDiagnostic> {
-    for implementation in &descriptor.protocols {
+    for row in &descriptor.blanket_implementations {
+        if descriptor.kind != TypeKind::Protocol || descriptor.source_declaration.is_none()
+            || row.protocol.0 != descriptor.id.0 || row.application.is_none()
+            || row.source_implementation.as_ref().and_then(|source| source.unconstrained_receiver()).is_none()
+        {
+            return Err("open protocol implementation lacks its declaration, application or unconstrained receiver".into());
+        }
+    }
+    for implementation in descriptor.protocols.iter().chain(&descriptor.blanket_implementations) {
         validate_impl_function_bounds(implementation, strings)?;
     }
     if descriptor.kind != TypeKind::Protocol

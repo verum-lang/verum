@@ -1,0 +1,20 @@
+module consumer;
+type Object is protocol { fn value(&self) -> Int; };
+type UnitMark is protocol { fn score() -> Int; };
+implement<V> UnitMark for V { fn score() -> Int { 3 } }
+fn score_of<V: UnitMark>() -> Int { V.score() }
+type Build<A> is protocol { fn build(input: A) -> Self; };
+implement<T> Build<T> for T { fn build(input: T) -> T { input } }
+type Number is { value: Int };
+type Label is { value: Int };
+implement Build<Number> for Label {
+    fn build(input: Number) -> Label { Label { value: input.value + 1 } }
+}
+fn convert<A,B: Build<A>>(input: A) -> B { B.build(input) }
+fn run() -> Int {
+    let exact = convert<Number,Number>(Number { value: 21 });
+    let explicit = convert<Number,Label>(Number { value: 42 });
+    exact.value + explicit.value + score_of<Label>() + score_of<(Int, Int)>() + score_of<dyn Object>()
+}
+
+fn main() -> Int { run() }

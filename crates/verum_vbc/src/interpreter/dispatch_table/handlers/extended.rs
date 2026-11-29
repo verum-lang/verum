@@ -907,6 +907,7 @@ mod make_variant_typed_validation_tests {
             is_transparent_wrapper: false,
         declared_layout: None,
         source_declaration: None,
+        blanket_implementations: Default::default(),
         source_inherent_implementations: Default::default(),
         };
         module.add_type(td);

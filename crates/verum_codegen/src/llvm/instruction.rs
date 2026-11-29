@@ -15143,13 +15143,13 @@ fn lower_call_method<'ctx>(
         return refuse_unresolved_witness(ctx, dst);
     }
     let object_dispatch =
-        if let Some((TypeRef::Dynamic(object), application)) = &receiver_declaration {
+        if let Some(object) = receiver_type.and_then(|ty| vbc_mod.object_method_receiver(ty, StringId(method_id))) {
             let candidates = vbc_mod
                 .object_method_candidates(
                     object,
                     StringId(method_id),
                     args.count,
-                    application.as_ref(),
+                    protocol,
                     call_witness.as_deref().unwrap_or_default(),
                 )
                 .map_err(LlvmLoweringError::unsupported)?;

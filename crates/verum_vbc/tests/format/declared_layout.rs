@@ -57,3 +57,24 @@ fn v217_layout_tail_rejects_unknown_tags_and_truncation() {
     assert_eq!(reader.parse_type_descriptor().unwrap().declared_layout, None);
     assert_eq!(reader.offset, bytes.len());
 }
+
+#[test]
+fn protocol_rows_remain_aligned_across_versions_279_and_280() {
+    // A 2.79 protocol adds layout, ownership, source declaration and inherent
+    // implementation markers to the fixed old descriptor. It has no open table.
+    let mut legacy = V216_RECORD.to_vec();
+    legacy[8] = TypeKind::Protocol as u8;
+    legacy.extend([0, 0, 0, 0]);
+    let mut current = legacy.clone();
+    current.insert(24, 0);
+    for (minor, record) in [(79, legacy), (80, current)] {
+        let bytes = [record.as_slice(), record.as_slice()].concat();
+        let mut parser = reader(&bytes, minor);
+        for boundary in [record.len(), bytes.len()] {
+            let protocol = parser.parse_type_descriptor().unwrap();
+            assert_eq!(protocol.kind, TypeKind::Protocol);
+            assert!(protocol.blanket_implementations.is_empty());
+            assert_eq!(parser.offset, boundary);
+        }
+    }
+}

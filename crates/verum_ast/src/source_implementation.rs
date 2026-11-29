@@ -40,6 +40,8 @@ pub struct AssociatedImplementationSource {
     /// Rebuilt from the validated source on every decode.
     #[serde(skip)]
     uniform_head: Option<UniformImplementation>,
+    #[serde(skip)]
+    open_receiver: Option<(usize, Text)>,
 }
 
 /// A nominal head covering every receiver argument exactly once. Requirements
@@ -60,6 +62,31 @@ fn parse(payload: &str) -> Result<ImplDecl, Text> {
     })?;
     crate::source_signature::validate_source_associated_implementation(&declaration)?;
     Ok(declaration)
+}
+
+/// A universally applicable receiver is a declared type parameter with no
+/// conditions anywhere on the implementation. Protocol arguments still unify
+/// independently with the caller's selected application.
+pub fn unconstrained_receiver(declaration: &ImplDecl) -> Option<(usize, &str)> {
+    use crate::ty::{GenericParamKind, PathSegment, TypeKind};
+    let ImplKind::Protocol { for_type, .. } = &declaration.kind else { return None; };
+    let TypeKind::Path(path) = &for_type.kind else { return None; };
+    let [PathSegment::Name(receiver)] = path.segments.as_slice() else { return None; };
+    if declaration.specialize_attr.is_some()
+        || declaration.generic_where_clause.iter().chain(&declaration.meta_where_clause)
+            .any(|clause| !clause.predicates.is_empty())
+    {
+        return None;
+    }
+    let mut selected = None;
+    let parameters = declaration.generics.iter().filter(|parameter|
+        !matches!(parameter.kind, GenericParamKind::Lifetime { .. }));
+    for (index, parameter) in parameters.enumerate() {
+        let GenericParamKind::Type { name, bounds, .. } = &parameter.kind else { return None; };
+        if !bounds.is_empty() { return None; }
+        if name.name == receiver.name && selected.replace((index, name.as_str())).is_some() { return None; }
+    }
+    selected
 }
 
 impl AssociatedImplementationSource {
@@ -96,7 +123,13 @@ impl AssociatedImplementationSource {
             origin_module,
             declaration: payload.into(),
             uniform_head: Self::uniform_head(declaration),
+            open_receiver: unconstrained_receiver(declaration).map(|(index, name)| (index, name.into())),
         })
+    }
+
+    /// The receiver's ordinal and name in the implementation's type telescope.
+    pub fn unconstrained_receiver(&self) -> Option<(usize, &str)> {
+        self.open_receiver.as_ref().map(|(index, name)| (*index, name.as_str()))
     }
 
     pub fn origin_module(&self) -> &str {

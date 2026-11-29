@@ -1414,6 +1414,10 @@ pub struct TypeDescriptor {
     pub clone_fn: Option<u32>, // FunctionId.0
     /// Protocol implementations.
     pub protocols: SmallVec<[ProtocolImpl; 2]>,
+    /// Open implementations declared for an unconstrained receiver parameter.
+    /// The protocol owns this table so receivers introduced by clients can select it.
+    #[serde(default)]
+    pub blanket_implementations: verum_common::List<ProtocolImpl>,
     /// Visibility.
     pub visibility: Visibility,
     /// Alias target shape, only present for `kind ==
@@ -1528,6 +1532,11 @@ impl TypeDescriptor {
         self.drop_fn = self.drop_fn.or(other.drop_fn);
         self.clone_fn = self.clone_fn.or(other.clone_fn);
         for implementation in &other.protocols { self.register_implementation(implementation.clone()); }
+        for implementation in &other.blanket_implementations {
+            if !self.blanket_implementations.contains(implementation) {
+                self.blanket_implementations.push(implementation.clone());
+            }
+        }
         for source in &other.source_inherent_implementations {
             if !self.source_inherent_implementations.contains(source) {
                 self.source_inherent_implementations.push(source.clone());
@@ -1598,6 +1607,7 @@ impl Default for TypeDescriptor {
             is_transparent_wrapper: false,
             declared_layout: None,
             source_declaration: None,
+            blanket_implementations: Default::default(),
             source_inherent_implementations: Default::default(),
         }
     }

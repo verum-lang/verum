@@ -691,7 +691,7 @@ fn execute_method_call(
         });
     }
     let (declared_receiver, declared_protocol) =
-        if let Some(crate::types::TypeRef::Dynamic(object)) = &declared_receiver {
+        if let Some(object) = declared_receiver.as_ref().and_then(|ty| state.module.object_method_receiver(ty, StringId(method_id))) {
             let invalid = |message| InterpreterError::InvalidBytecode { pc: instruction_pc as usize, message };
             let protocol = state.module.object_member_application(object, StringId(method_id), declared_protocol.as_ref())
                 .map_err(invalid)?;

@@ -221,30 +221,23 @@ pub(super) fn bound_method_call(
         return Ok(Vec::new());
     };
     let method = crate::types::StringId(*method_id);
-    let (receiver, application, method_arguments) = match witness {
-        Instruction::BindProtocolReceiver {
-            receiver,
-            application,
-        } if concrete(receiver) && concrete(application) => (receiver, Some(application), &[][..]),
-        Instruction::BindMethodReceiver { type_ref } if concrete(type_ref) => {
-            let arguments = match previous {
-                Some(Instruction::SetCallWitness { type_args }) => type_args.as_slice(),
-                _ => &[],
-            };
-            if !arguments.iter().all(concrete) {
-                return Ok(Vec::new());
-            }
-            (type_ref, None, arguments)
-        }
+    let (receiver, application) = match witness {
+        Instruction::BindProtocolReceiver { receiver, application } if concrete(receiver) && concrete(application) =>
+            (receiver, Some(application)),
+        Instruction::BindMethodReceiver { type_ref } if concrete(type_ref) => (type_ref, None),
         Instruction::SetCallWitness { type_args } => {
-            return Ok(module
-                .witnessed_source_method(method, args.count, type_args)?
-                .into_iter()
-                .collect());
+            return Ok(module.witnessed_source_method(method, args.count, type_args)?.into_iter().collect());
         }
         _ => return Ok(Vec::new()),
     };
-    if let TypeRef::Dynamic(object) = receiver {
+    let method_arguments = match previous {
+        Some(Instruction::SetCallWitness { type_args }) => type_args.as_slice(),
+        _ => &[],
+    };
+    if !method_arguments.iter().all(concrete) {
+        return Ok(Vec::new());
+    }
+    if let Some(object) = module.object_method_receiver(receiver, method) {
         return Ok(module
             .object_method_candidates(object, method, args.count, application, method_arguments)?
             .into_iter()

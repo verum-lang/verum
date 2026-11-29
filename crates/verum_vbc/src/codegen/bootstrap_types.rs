@@ -125,7 +125,7 @@ fn descriptor_ids(ty: &TypeDescriptor) -> Vec<TypeId> {
     if let Some(target) = &ty.alias_target {
         type_ids(target, &mut ids);
     }
-    for implementation in &ty.protocols {
+    for implementation in ty.protocols.iter().chain(&ty.blanket_implementations) {
         ids.push(TypeId(implementation.protocol.0));
         if let Some(head) = &implementation.application {
             for argument in &head.arguments { type_ids(argument, &mut ids); }
@@ -650,7 +650,7 @@ impl VbcCodegen {
             let remap = &maps[mi];
             let tr = |value: &TypeRef| remap_type_ref_archive(value, remap);
             copy_remapped_data_type_carriers(&module.types[ti], &mut ty, remap);
-            for implementation in &mut ty.protocols {
+            for implementation in ty.protocols.iter_mut().chain(&mut ty.blanket_implementations) {
                 implementation.methods = self.import_protocol_slots(module, &module.types[ti], implementation)?;
                 implementation.protocol.0 = *remap
                     .get(&implementation.protocol.0)
@@ -956,7 +956,7 @@ impl VbcCodegen {
                 .or_else(|| module.functions.iter().find(|f| f.id.0 == id)) else { continue };
             let Some(signature) = &function.source_signature else { continue };
             let Some(identity) = &function.declaration_identity else { continue };
-            if function.parent_type != Some(receiver.id) || identity.lexical_parent.is_some()
+            if !module.implementation_owns_method_receiver(receiver, row, function) || identity.lexical_parent.is_some()
                 || module.strings.get(identity.source_name) != Some(signature.name.name.as_str())
                 || function.origin_module.and_then(|owner| module.strings.get(owner)) != Some(source.origin_module())
                 || module.strings.get(member.name) != Some(signature.name.name.as_str())

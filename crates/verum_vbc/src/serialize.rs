@@ -382,53 +382,9 @@ impl Serializer {
         self.serialize_optional_u32(desc.drop_fn);
         self.serialize_optional_u32(desc.clone_fn);
 
-        // Protocols
-        encode_varint(desc.protocols.len() as u64, &mut self.output);
-        for proto_impl in &desc.protocols {
-            encode_u32(proto_impl.protocol.0, &mut self.output);
-            encode_varint(proto_impl.methods.len() as u64, &mut self.output);
-            for &method in &proto_impl.methods {
-                encode_u32(method, &mut self.output);
-            }
-            // minor >= 4: associated-type bindings (`type Item = &T;`)
-            // — varint count + [u32 name-StringId, TypeRef]*.  The
-            // reader gates on header.version_minor, so pre-4 readers
-            // reject the archive cleanly via is_version_compatible
-            // rather than mis-parsing mid-stream (Pillar-3 increment 1
-            // / ARRAY-ITER-CONCRETIZE-1).
-            encode_varint(proto_impl.associated_types.len() as u64, &mut self.output);
-            for (name, tref) in &proto_impl.associated_types {
-                encode_u32(name.0, &mut self.output);
-                self.serialize_type_ref(tref)?;
-            }
-            // v7: per-impl protocol type-args as source-rendered
-            // string ids (see ProtocolImpl.protocol_args_text).
-            // Readers gate on header.version_minor >= 7.
-            encode_varint(proto_impl.protocol_args_text.len() as u64, &mut self.output);
-            for sid in &proto_impl.protocol_args_text {
-                encode_u32(sid.0, &mut self.output);
-            }
-            // v14: impl generic params with FUNCTION-typed bounds —
-            // varint count + [u32 name-StringId, TypeRef]*. Same shape and
-            // same gating as the associated-type bindings above; pre-14
-            // data has none and defaults EMPTY (T0997).
-            encode_varint(proto_impl.type_param_fn_bounds.len() as u64, &mut self.output);
-            for (name, bound) in &proto_impl.type_param_fn_bounds {
-                encode_u32(name.0, &mut self.output);
-                encode_u32(bound.0, &mut self.output);
-            }
-            self.output.push(u8::from(proto_impl.source_implementation.is_some()));
-            if let Some(source) = &proto_impl.source_implementation {
-                let bytes = crate::source_signature_codec::encode_implementation(source)?;
-                encode_varint(bytes.len() as u64, &mut self.output);
-                self.output.extend_from_slice(&bytes);
-            }
-            self.output.push(u8::from(proto_impl.application.is_some()));
-            if let Some(head) = &proto_impl.application {
-                self.output.extend_from_slice(&head.scope);
-                encode_varint(head.arguments.len() as u64, &mut self.output);
-                for argument in &head.arguments { self.serialize_type_ref(argument)?; }
-            }
+        self.serialize_protocol_rows(&desc.protocols)?;
+        if desc.kind == crate::types::TypeKind::Protocol {
+            self.serialize_protocol_rows(desc.blanket_implementations.as_slice())?;
         }
 
         // Alias target (TypeKind::Alias only — encoded for every
@@ -483,6 +439,62 @@ impl Serializer {
             self.output.extend_from_slice(&bytes);
         }
 
+        Ok(())
+    }
+
+    fn serialize_protocol_rows(&mut self, rows: &[crate::types::ProtocolImpl]) -> VbcResult<()> {
+        encode_varint(rows.len() as u64, &mut self.output);
+        for row in rows {
+            self.serialize_protocol_row(row)?;
+        }
+        Ok(())
+    }
+
+    fn serialize_protocol_row(&mut self, proto_impl: &crate::types::ProtocolImpl) -> VbcResult<()> {
+        encode_u32(proto_impl.protocol.0, &mut self.output);
+        encode_varint(proto_impl.methods.len() as u64, &mut self.output);
+        for &method in &proto_impl.methods {
+            encode_u32(method, &mut self.output);
+        }
+        // minor >= 4: associated-type bindings (`type Item = &T;`)
+        // — varint count + [u32 name-StringId, TypeRef]*.  The
+        // reader gates on header.version_minor, so pre-4 readers
+        // reject the archive cleanly via is_version_compatible
+        // rather than mis-parsing mid-stream (Pillar-3 increment 1
+        // / ARRAY-ITER-CONCRETIZE-1).
+        encode_varint(proto_impl.associated_types.len() as u64, &mut self.output);
+        for (name, tref) in &proto_impl.associated_types {
+            encode_u32(name.0, &mut self.output);
+            self.serialize_type_ref(tref)?;
+        }
+        // v7: per-impl protocol type-args as source-rendered
+        // string ids (see ProtocolImpl.protocol_args_text).
+        // Readers gate on header.version_minor >= 7.
+        encode_varint(proto_impl.protocol_args_text.len() as u64, &mut self.output);
+        for sid in &proto_impl.protocol_args_text {
+            encode_u32(sid.0, &mut self.output);
+        }
+        // v14: impl generic params with FUNCTION-typed bounds —
+        // varint count + [u32 name-StringId, TypeRef]*. Same shape and
+        // same gating as the associated-type bindings above; pre-14
+        // data has none and defaults EMPTY (T0997).
+        encode_varint(proto_impl.type_param_fn_bounds.len() as u64, &mut self.output);
+        for (name, bound) in &proto_impl.type_param_fn_bounds {
+            encode_u32(name.0, &mut self.output);
+            encode_u32(bound.0, &mut self.output);
+        }
+        self.output.push(u8::from(proto_impl.source_implementation.is_some()));
+        if let Some(source) = &proto_impl.source_implementation {
+            let bytes = crate::source_signature_codec::encode_implementation(source)?;
+            encode_varint(bytes.len() as u64, &mut self.output);
+            self.output.extend_from_slice(&bytes);
+        }
+        self.output.push(u8::from(proto_impl.application.is_some()));
+        if let Some(head) = &proto_impl.application {
+            self.output.extend_from_slice(&head.scope);
+            encode_varint(head.arguments.len() as u64, &mut self.output);
+            for argument in &head.arguments { self.serialize_type_ref(argument)?; }
+        }
         Ok(())
     }
 

@@ -408,7 +408,11 @@ impl VbcLinker {
                 shared.type_.insert(src_desc.id.0, new_id);
             }
             for src_desc in &src.types {
-                for proto_impl in &src_desc.protocols {
+                if src_desc.kind == crate::types::TypeKind::Protocol {
+                    let declared = shared.map_type_id(src_desc.id)?;
+                    shared.protocol.insert(src_desc.id.0, ProtocolId(declared.0));
+                }
+                for proto_impl in src_desc.protocols.iter().chain(&src_desc.blanket_implementations) {
                     shared
                         .protocol
                         .entry(proto_impl.protocol.0)
@@ -773,7 +777,7 @@ impl VbcLinker {
                 vf.declaration_type = vf.declaration_type.as_ref().map(|ty| self.remap_type_ref(ty, remap)).transpose()?;
             }
         }
-        for proto_impl in out.protocols.iter_mut() {
+        for proto_impl in out.protocols.iter_mut().chain(&mut out.blanket_implementations) {
             proto_impl.remap_strings(|id| {
                 remap.string.get(&id.0).copied().ok_or(LinkError::DanglingReference {
                     kind: "string",

@@ -1134,6 +1134,7 @@ impl<'a> BytecodeSpecializer<'a> {
             declared_layout: base_desc.and_then(|d| d.declared_layout),
             // A specialized runtime carrier is not a new source declaration.
             source_declaration: None,
+            blanket_implementations: Default::default(),
             source_inherent_implementations: Default::default(),
         };
 

@@ -1750,3 +1750,32 @@ fn the_receiver_selects_its_unparameterized_protocol_with_a_byte_argument() {
         assert!(error.to_string().contains(reason), "{error}");
     }
 }
+
+#[test]
+fn an_open_static_implementation_unifies_both_sides_of_its_protocol_application() {
+    let source = parse(concat!(
+        include_str!("fixtures/open_static_implementation.vr"),
+        "\nfn invalid() -> Int { convert<Label,Number>(Label { value: 31 }).value }",
+    ));
+    let module = compile(&[&source]).unwrap();
+    let image = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&image).unwrap();
+    let mut legacy = wire.clone();
+    legacy.header.version_minor = 79;
+    let old = verum_vbc::validate::validate_module(&legacy).unwrap_err().to_string();
+    assert!(old.contains("2.80"), "{old}");
+    let mut missing = wire.clone();
+    for declaration in &mut missing.types { declaration.blanket_implementations.clear(); }
+    let entry = missing.find_function_by_name("consumer.run").unwrap();
+    let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(missing.into()).unwrap();
+    let absent = vm.execute_function(entry).unwrap_err().to_string();
+    assert!(absent.contains("no static implementation"), "{absent}");
+    for module in [module, wire] {
+        let good = module.find_function_by_name("consumer.run").unwrap();
+        let bad = module.find_function_by_name("consumer.invalid").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(good).unwrap().try_as_i64(), Some(73));
+        let wrong = vm.execute_function(bad).unwrap_err().to_string();
+        assert!(wrong.contains("no static implementation") && wrong.contains("Build.build"), "{wrong}");
+    }
+}

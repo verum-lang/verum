@@ -7535,9 +7535,11 @@ impl VbcCodegen {
                     let mut declared_shape = existing.clone();
                     declared_shape.source_declaration = None;
                     declared_shape.protocols.clear();
+                    declared_shape.blanket_implementations.clear();
                     declared_shape.source_inherent_implementations.clear();
                     let mut incoming_shape = ty.clone();
                     incoming_shape.protocols.clear();
+                    incoming_shape.blanket_implementations.clear();
                     incoming_shape.source_inherent_implementations.clear();
                     if declared_shape != incoming_shape {
                         if let Some(owner) = incoming_owner.as_ref() {
@@ -10083,9 +10085,13 @@ impl VbcCodegen {
                 } else {
                     false
                 };
+                // Unconditional implementations own an executable template even
+                // when no nominal type owns their receiver. The selected
+                // protocol stores these slots separately from its superprotocols.
+                let open_receiver = verum_ast::source_implementation::unconstrained_receiver(impl_decl).is_some();
                 if let verum_ast::decl::ImplKind::Protocol { protocol, .. } = &impl_decl.kind
                     && let Some(ref ty_name) = type_name
-                    && !for_type_is_generic_param
+                    && (!for_type_is_generic_param || open_receiver)
                 {
                     // Get the last segment of the protocol path (e.g., "Hasher" from "core.protocols.Hasher")
                     let protocol_name = protocol.segments.last().and_then(|s| match s {
@@ -10289,11 +10295,19 @@ impl VbcCodegen {
                             // good id with NO descriptor behind it in this
                             // module.  Ask for the DESCRIPTOR, which is what
                             // actually carries the impl.
-                            self.attach_declared_implementation(
-                                &impl_decl.kind, ty_name, protocol_attachments::ImplementationAttachment::Protocol {
-                                    implementation: impl_record, lifecycle,
-                                },
-                            )?;
+                            if open_receiver {
+                                let descriptor = self.types.iter_mut().find(|ty| ty.id == proto_type_id)
+                                    .ok_or_else(|| CodegenError::internal("open implementation has no protocol declaration"))?;
+                                if !descriptor.blanket_implementations.contains(&impl_record) {
+                                    descriptor.blanket_implementations.push(impl_record);
+                                }
+                            } else {
+                                self.attach_declared_implementation(
+                                    &impl_decl.kind, ty_name, protocol_attachments::ImplementationAttachment::Protocol {
+                                        implementation: impl_record, lifecycle,
+                                    },
+                                )?;
+                            }
                         }
                     }
                 }
@@ -16273,6 +16287,7 @@ impl VbcCodegen {
                     is_transparent_wrapper: false,
                     declared_layout: None,
                     source_declaration: None,
+                    blanket_implementations: Default::default(),
                     source_inherent_implementations: Default::default(),
                 };
                 self.push_declared_type(type_desc, type_decl)?;
@@ -23920,7 +23935,7 @@ impl VbcCodegen {
                     tp.name = *mapped;
                 }
             }
-            for implementation in &mut remapped_ty.protocols {
+            for implementation in remapped_ty.protocols.iter_mut().chain(&mut remapped_ty.blanket_implementations) {
                 implementation.remap_strings(|id| {
                     string_id_map.get(id.0 as usize).copied().ok_or_else(|| {
                         CodegenError::internal(format!("unknown implementation string slot {}", id.0))
@@ -25021,7 +25036,7 @@ impl VbcCodegen {
         // Skip only an already represented declaration with no new implementation
         // facts. Protocol records need normal identity remapping before merging.
         if scalar_id.is_none()
-            && ty.protocols.is_empty()
+            && ty.protocols.is_empty() && ty.blanket_implementations.is_empty()
             && let Some(q) = qualified_key.as_deref()
             && let Some(&qid) = self.type_name_to_id.get(q)
             && self.type_by_id(qid).is_some_and(|existing| {
@@ -25203,46 +25218,43 @@ impl VbcCodegen {
         // runtime's `find_method_by_receiver_type` protocol-default-
         // method fallback can't reach `Iterator.collect` from
         // `Range`'s `protocols` list.
-        let new_protocols: smallvec::SmallVec<[crate::types::ProtocolImpl; 2]> = ty
-            .protocols
-            .iter()
-            .map(|pi| {
-                let new_protocol = protocol_id_remap
-                    .get(&crate::types::TypeId(pi.protocol.0))
-                    .map(|tid| crate::types::ProtocolId(tid.0))
-                    .unwrap_or(pi.protocol);
-                crate::types::ProtocolImpl {
-                    source_implementation: pi.source_implementation.clone(),
-                    protocol: new_protocol,
-                    methods: pi.methods.clone(),
-                    // Import-remap preserves the carried bindings as-is
-                    // (TypeParamIds are parent-type-local, unaffected by
-                    // the protocol-id remap).
-                    associated_types: pi.associated_types.iter()
-                        .map(|(name, ty)| (intern(self, *name), ty.clone())).collect(),
-                    application: pi.application.clone(),
-                    // Source-rendered arg text must be re-interned into
-                    // the importing module's string table.
-                    protocol_args_text: pi
-                        .protocol_args_text
-                        .iter()
-                        .map(|sid| intern(self, *sid))
-                        .collect(),
-                    // Both halves are StringIds into the SOURCE module's
-                    // table, so they need re-interning here exactly like
-                    // `protocol_args_text` above. Dropping them instead —
-                    // which an "empty default" on this path does — erases
-                    // the carry on every import remap, which is where the
-                    // baked stdlib's impls come through (T0997).
-                    type_param_fn_bounds: pi
-                        .type_param_fn_bounds
-                        .iter()
-                        .map(|(n, b)| (intern(self, *n), intern(self, *b)))
-                        .collect(),
-                }
-            })
-            .collect();
-
+        let mut remap_protocol = |pi: &crate::types::ProtocolImpl| {
+            let new_protocol = protocol_id_remap
+                .get(&crate::types::TypeId(pi.protocol.0))
+                .map(|tid| crate::types::ProtocolId(tid.0))
+                .unwrap_or(pi.protocol);
+            crate::types::ProtocolImpl {
+                source_implementation: pi.source_implementation.clone(),
+                protocol: new_protocol,
+                methods: pi.methods.clone(),
+                // Import-remap preserves the carried bindings as-is
+                // (TypeParamIds are parent-type-local, unaffected by
+                // the protocol-id remap).
+                associated_types: pi.associated_types.iter()
+                    .map(|(name, ty)| (intern(self, *name), ty.clone())).collect(),
+                application: pi.application.clone(),
+                // Source-rendered arg text must be re-interned into
+                // the importing module's string table.
+                protocol_args_text: pi
+                    .protocol_args_text
+                    .iter()
+                    .map(|sid| intern(self, *sid))
+                    .collect(),
+                // Both halves are StringIds into the SOURCE module's
+                // table, so they need re-interning here exactly like
+                // `protocol_args_text` above. Dropping them instead —
+                // which an "empty default" on this path does — erases
+                // the carry on every import remap, which is where the
+                // baked stdlib's impls come through (T0997).
+                type_param_fn_bounds: pi
+                    .type_param_fn_bounds
+                    .iter()
+                    .map(|(n, b)| (intern(self, *n), intern(self, *b)))
+                    .collect(),
+            }
+        };
+        let new_protocols = ty.protocols.iter().map(&mut remap_protocol).collect();
+        let blanket_implementations = ty.blanket_implementations.iter().map(remap_protocol).collect();
         let imported = crate::types::TypeDescriptor {
             id: new_id,
             name: new_name_id,
@@ -25282,6 +25294,7 @@ impl VbcCodegen {
             is_transparent_wrapper: ty.is_transparent_wrapper,
             declared_layout: ty.declared_layout,
             source_declaration: ty.source_declaration.clone(),
+            blanket_implementations,
             source_inherent_implementations: ty.source_inherent_implementations.clone(),
         };
 
@@ -25690,6 +25703,7 @@ impl VbcCodegen {
                     is_transparent_wrapper: false,
                     declared_layout: ty.declared_layout,
                     source_declaration: None,
+                    blanket_implementations: Default::default(),
                     source_inherent_implementations: Default::default(),
                 });
             }
@@ -25735,12 +25749,12 @@ impl VbcCodegen {
                 }
                 let target = &mut self.types[index];
                 copy_remapped_data_type_carriers(source, target, &type_id_remap);
-                if source.protocols.iter().any(|row| row.application.is_some()) {
-                    let applications: HashMap<_, _> = source.protocols.iter().filter_map(|row| {
+                if source.protocols.iter().chain(&source.blanket_implementations).any(|row| row.application.is_some()) {
+                    let applications: HashMap<_, _> = source.protocols.iter().chain(&source.blanket_implementations).filter_map(|row| {
                         let head = row.application.as_ref()?;
                         Some((head.scope, &head.arguments))
                     }).collect();
-                    for head in target.protocols.iter_mut().filter_map(|row| row.application.as_mut()) {
+                    for head in target.protocols.iter_mut().chain(&mut target.blanket_implementations).filter_map(|row| row.application.as_mut()) {
                         if let Some(arguments) = applications.get(&head.scope) {
                             head.arguments = arguments.iter().map(|ty| remap_type_ref_archive(ty, &type_id_remap)).collect();
                         }

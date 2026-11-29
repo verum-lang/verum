@@ -62,7 +62,8 @@ pub fn declaration_type_scope_owners<'a>(
     descriptor: &TypeDescriptor, module: &'a str, string: impl Fn(StringId) -> Option<&'a str>,
 ) -> Result<std::collections::BTreeSet<Text>, Text> {
     let mut owners: std::collections::BTreeSet<Text> = descriptor.source_inherent_implementations.iter()
-        .chain(descriptor.protocols.iter().filter_map(|implementation| implementation.source_implementation.as_ref()))
+        .chain(descriptor.protocols.iter().chain(&descriptor.blanket_implementations)
+            .filter_map(|implementation| implementation.source_implementation.as_ref()))
         .map(|source| source.origin_module().into())
         .collect();
     if descriptor.source_declaration.is_some() {
@@ -1757,10 +1758,17 @@ impl VbcModule {
         &self, receiver: &TypeRef, method: StringId, argc: u8,
         applied: Option<&TypeRef>, method_arguments: &[TypeRef],
     ) -> Result<Option<(FunctionId, Vec<TypeRef>)>, String> {
-        if applied.is_none()
-            && let Some(selected) = self.bound_static_protocol_method(receiver, method, argc, method_arguments)?
+        if let Some(selector) = self.get_string(method)
+            && let Some(qualified) = selector.strip_prefix(crate::receiver_methods::STATIC_PROTOCOL_PREFIX)
         {
-            return Ok(Some(selected));
+            if let Some(application) = applied {
+                return self.applied_static_method(receiver, qualified, application, argc, method_arguments)
+                    .and_then(|selected| selected.map(Some)
+                        .ok_or_else(|| format!("no static implementation of `{selector}` for {receiver:?} and {application:?}")));
+            }
+            if let Some(selected) = self.bound_static_protocol_method(receiver, method, argc, method_arguments)? {
+                return Ok(Some(selected));
+            }
         }
         // A source protocol owns its member even if another protocol on the
         // receiver has the same name. Legacy dyn:<type parameter> selectors
@@ -1817,12 +1825,24 @@ impl VbcModule {
         self.try_applied_bound_method(receiver, method, argc, None, method_arguments)
     }
 
+    /// Only an instance dispatch opens the erased value inside a protocol object.
+    /// A static member binds the object type itself without receiving a value.
+    pub fn object_method_receiver<'a>(
+        &self, receiver: &'a TypeRef, method: StringId,
+    ) -> Option<&'a crate::types::DynamicProtocolType> {
+        match receiver {
+            TypeRef::Dynamic(object) if !self.get_string(method)
+                .is_some_and(|name| name.starts_with(crate::receiver_methods::STATIC_PROTOCOL_PREFIX)) => Some(object),
+            _ => None,
+        }
+    }
+
     /// Resolve the same typed method prefix during interpretation and native specialization.
     pub fn try_applied_bound_method(
         &self, receiver: &TypeRef, method: StringId, argc: u8,
         application: Option<&TypeRef>, method_arguments: &[TypeRef],
     ) -> Result<Option<(FunctionId, Vec<TypeRef>)>, String> {
-        if let TypeRef::Dynamic(object) = receiver {
+        if let Some(object) = self.object_method_receiver(receiver, method) {
             self.object_member_application(object, method, application)?;
             return Ok(None);
         }
@@ -1850,6 +1870,13 @@ impl VbcModule {
         if !selector.starts_with(crate::receiver_methods::STATIC_PROTOCOL_PREFIX) { return Ok(None); }
         let head = receiver.base_type_id().ok_or_else(||
             format!("static method `{selector}` requires a nominal receiver, found {receiver:?}"))?;
+        if self.header.version_minor >= crate::format::OPEN_PROTOCOL_IMPLEMENTATIONS_VERSION
+            && let Some((qualifier, name)) = selector.strip_prefix(crate::receiver_methods::STATIC_PROTOCOL_PREFIX)
+                .and_then(|member| member.rsplit_once('.'))
+            && self.protocol_member_owner(head, Some(qualifier), name, true)?.is_some_and(|(_, parameterized)| parameterized)
+        {
+            return Err(format!("static method `{selector}` requires its declared protocol application"));
+        }
         let id = self.static_protocol_method(head, selector, argc)?
             .ok_or_else(|| format!("missing static method `{selector}` for {receiver:?}"))?;
         let function = self.get_function(id).ok_or_else(|| format!("missing static method {id:?}"))?;
@@ -1872,6 +1899,75 @@ impl VbcModule {
             .collect::<Option<Vec<_>>>().ok_or_else(|| format!(
                 "receiver {receiver:?} and method arguments do not establish the parameters of {selector}"))?;
         Ok(Some((id, arguments)))
+    }
+
+    /// Check the receiver that owns this method when restoring implementation slots.
+    pub fn implementation_owns_method_receiver(
+        &self, owner: &TypeDescriptor, row: &crate::types::ProtocolImpl, function: &FunctionDescriptor,
+    ) -> bool {
+        let Some((_, name)) = row.source_implementation.as_ref().and_then(|source| source.unconstrained_receiver()) else {
+            return function.parent_type == Some(owner.id);
+        };
+        owner.kind == crate::types::TypeKind::Protocol && row.protocol.0 == owner.id.0
+            && row.application.as_ref().is_some_and(|head|
+                function.source_definition.and_then(|identity| identity.implementation_scope) == Some(head.scope))
+            && function.type_params.iter().any(|parameter|
+                self.get_string(parameter.name) == Some(name)
+                    && function.source_receiver == Some(TypeRef::Generic(parameter.id)))
+    }
+
+    fn applied_static_method(
+        &self, receiver: &TypeRef, selector: &str, application: &TypeRef, argc: u8, method_arguments: &[TypeRef],
+    ) -> Result<Option<(FunctionId, Vec<TypeRef>)>, String> {
+        let (qualifier, name) = selector.rsplit_once('.')
+            .ok_or_else(|| format!("invalid static protocol member `{selector}`"))?;
+        let (base, actual) = match application {
+            TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
+            TypeRef::Concrete(id) => (*id, &[][..]),
+            _ => return Err(format!("invalid static protocol application {application:?}")),
+        };
+        let protocol = self.get_type(base).filter(|ty| ty.kind == crate::types::TypeKind::Protocol
+            && ty.type_params.len() == actual.len()).ok_or_else(|| format!("unknown static protocol {application:?}"))?;
+        let protocol_name = self.get_string(protocol.name).unwrap_or("");
+        let origin = declaration_origin(&self.name, protocol.origin_module, |id| self.get_string(id))
+            .map_err(|err| err.to_string())?;
+        if qualify_module_name(origin, protocol_name) != qualifier
+            || !protocol.variants.iter().any(|member| self.get_string(member.name) == Some(name)
+                && member.method_dispatch.is_some_and(|dispatch| dispatch.receiver == verum_ast::method_dispatch::ReceiverKind::None))
+        {
+            return Err(format!("application {application:?} does not declare static member `{selector}`"));
+        }
+        let bind = |owner: &TypeDescriptor, row: &crate::types::ProtocolImpl, target: &FunctionDescriptor| {
+            row.source_implementation.as_ref()?;
+            let head = row.application.as_ref()?;
+            if !target.has_source_body || head.arguments.len() != actual.len()
+                || target.source_definition?.implementation_scope != Some(head.scope)
+                || target.params.len() != usize::from(argc)
+                || target.params.first().and_then(|p| self.get_string(p.name)) == Some("self")
+                || target.explicit_type_param_ids.len() != method_arguments.len()
+                || target.source_signature.as_ref().is_none_or(|signature| signature.name.as_str() != name)
+                || !self.implementation_owns_method_receiver(owner, row, target)
+            {
+                return None;
+            }
+            let mut binding = crate::mono::TypeSubstitution::empty();
+            if !crate::mono::unify_declared_types(target.source_receiver.as_ref()?, receiver, &mut binding)
+                || !head.arguments.iter().zip(actual).all(|(expected, actual)|
+                    crate::mono::unify_declared_types(expected, actual, &mut binding))
+                || !target.explicit_type_param_ids.iter().zip(method_arguments).all(|(slot, actual)|
+                    slot.is_some_and(|id| crate::mono::unify_declared_types(&TypeRef::Generic(id), actual, &mut binding)))
+            {
+                return None;
+            }
+            let parameters = target.type_params.iter().map(|p| binding.get(p.id).cloned()).collect::<Option<Vec<_>>>()?;
+            Some((target.id, parameters))
+        };
+        if let Some(owner) = receiver.base_type_id().and_then(|id| self.get_type(id))
+            && let Some(selected) = self.select_implementation_rows(protocol, name, owner.protocols.as_slice(), |row, target| bind(owner, row, target))?
+        {
+            return Ok(Some(selected));
+        }
+        self.select_implementation_rows(protocol, name, protocol.blanket_implementations.as_slice(), |row, target| bind(protocol, row, target))
     }
 
     fn bind_instance_receiver(
@@ -1994,11 +2090,18 @@ impl VbcModule {
     ) -> Result<Option<T>, String> {
         let Some(owner) = self.get_type(receiver) else { return Ok(None) };
         let Some(declaration) = self.get_type(crate::types::TypeId(protocol.0)) else { return Ok(None) };
+        self.select_implementation_rows(declaration, method, owner.protocols.as_slice(), candidate)
+    }
+
+    fn select_implementation_rows<T: PartialEq>(
+        &self, declaration: &TypeDescriptor, method: &str, rows: &[crate::types::ProtocolImpl],
+        candidate: impl Fn(&crate::types::ProtocolImpl, &FunctionDescriptor) -> Option<T>,
+    ) -> Result<Option<T>, String> {
         let mut slots = declaration.variants.iter().filter(|member| self.get_string(member.name) == Some(method));
         let Some(member) = slots.next() else { return Ok(None) };
         if slots.next().is_some() { return Err(format!("protocol declares competing members named `{method}`")); }
         let mut selected = None;
-        for implementation in owner.protocols.iter().filter(|row| row.protocol == protocol) {
+        for implementation in rows.iter().filter(|row| row.protocol.0 == declaration.id.0) {
             let Some(&raw) = implementation.methods.get(member.tag as usize) else { continue };
             if raw == u32::MAX { continue; }
             let id = FunctionId(raw);
@@ -2006,7 +2109,7 @@ impl VbcModule {
                 .ok_or_else(|| format!("protocol member `{method}` has no local definition in slot {raw}"))?;
             let Some(value) = candidate(implementation, target) else { continue };
             if selected.as_ref().is_some_and(|other| other != &value) {
-                return Err(format!("multiple implementations of `{method}` apply to {receiver:?}"));
+                return Err(format!("multiple implementations of `{method}` apply"));
             }
             selected = Some(value);
         }

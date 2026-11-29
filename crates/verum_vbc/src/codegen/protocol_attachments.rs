@@ -70,7 +70,7 @@ pub(super) fn finish_protocol_slots(
         let mut keep = keep.into_iter();
         target.protocols.retain(|_| keep.next().expect("one decision per protocol row"));
     }
-    for row in &mut target.protocols {
+    for row in target.protocols.iter_mut().chain(&mut target.blanket_implementations) {
         for slot in &mut row.methods {
             if let Some(&id) = functions.get(slot) { *slot = id; }
         }

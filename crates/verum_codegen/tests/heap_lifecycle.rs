@@ -343,3 +343,10 @@ fn owned_slots_require_the_declared_raw_place_and_an_exact_encoding() {
         assert!(decode_instructions(&bytes).is_err());
     }
 }
+
+#[test]
+fn open_static_methods_bind_their_protocol_and_receiver_in_native_code() {
+    source_image::run(include_str!(
+        "../../verum_vbc/tests/fixtures/open_static_implementation.vr"
+    ));
+}
