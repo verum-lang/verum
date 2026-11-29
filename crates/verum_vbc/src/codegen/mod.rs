@@ -19714,7 +19714,7 @@ impl VbcCodegen {
         let value_uses = self.ctx.registers.value_uses.uses.clone();
         let inferred_result = self.ctx.registers.source_returns.completed(&self.ctx.instructions);
         if let Some((handler, owners)) = parameter_unwind {
-            self.ctx.has_parameter_unwind_handler = false;
+            self.ctx.unwind_cleanup_depth -= 1;
             self.ctx.define_label(&handler);
             for (src, type_ref) in owners {
                 self.ctx.emit(Instruction::DropTyped { src, type_ref });
@@ -20564,6 +20564,7 @@ impl VbcCodegen {
         self.ctx.enter_scope();
 
         let mut result = None;
+        let mut local_unwind = None;
         let block_start = self.ctx.instructions.len();
         let result_bindings = self.result_binding_statements(block, demand);
 
@@ -20572,6 +20573,7 @@ impl VbcCodegen {
         // This handles @cfg filtered statements that return None - they should
         // not overwrite the result from a previous statement that did compile.
         for (index, stmt) in block.stmts.iter().enumerate() {
+            let declaration_start = self.ctx.registers.scope_declaration_count();
             let statement_demand = if block.expr.is_none() && index + 1 == block.stmts.len() {
                 demand
             } else {
@@ -20580,6 +20582,9 @@ impl VbcCodegen {
             let binding_result = result_bindings.as_ref().and_then(|bindings| bindings.get(&index));
             if let Some(reg) = self.compile_stmt_with_demand(stmt, statement_demand, binding_result)? {
                 result = Some(reg);
+            }
+            if local_unwind.is_none() && self.ctx.registers.scope_declaration_count() > declaration_start {
+                local_unwind = self.begin_local_unwind(declaration_start);
             }
         }
 
@@ -20643,6 +20648,7 @@ impl VbcCodegen {
         };
 
         // Exit scope (handles defers and drops)
+        let unwind = local_unwind.map(|region| (region, self.scope_unwind_owners()));
         let (vars, defers) = self.ctx.exit_scope_with_locals(false, |name, reg, ty| (name, reg, ty));
 
         // Emit defer instructions
@@ -20718,6 +20724,9 @@ impl VbcCodegen {
                 continue;
             }
             self.emit_local_drop(*var_reg, declared.as_ref());
+        }
+        if let Some((region, owners)) = unwind {
+            self.end_local_unwind(region, owners);
         }
 
         if let Some(outer_type_names) = outer_type_names {

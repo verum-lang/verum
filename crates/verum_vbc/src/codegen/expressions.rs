@@ -18489,6 +18489,7 @@ impl VbcCodegen {
             .clone();
 
         let mut declared = Some(crate::types::TypeRef::Concrete(crate::types::TypeId::UNIT));
+        let mut returned = None;
         if let Some(expr) = value {
             let start = self.ctx.instructions.len();
             let reg = if let Some((_, Some(expected))) = &loop_ctx.result_expression {
@@ -18503,6 +18504,7 @@ impl VbcCodegen {
             }
 
             if let Some(break_reg) = loop_ctx.break_value_reg {
+                returned = Some(val_reg);
                 self.ctx.emit(Instruction::Mov {
                     dst: break_reg,
                     src: val_reg,
@@ -18518,6 +18520,8 @@ impl VbcCodegen {
         self.retire_conditional_owners(loop_ctx.scope_level);
 
         // Jump to loop end
+        self.retire_loop_locals(loop_ctx.scope_level, returned);
+        self.ctx.leave_handlers_to(loop_ctx.handler_depth);
         self.ctx
             .emit_forward_jump(&loop_ctx.break_label, |offset| Instruction::Jmp { offset });
 
@@ -18535,6 +18539,8 @@ impl VbcCodegen {
         self.retire_conditional_owners(loop_ctx.scope_level);
 
         // Jump to loop start
+        self.retire_loop_locals(loop_ctx.scope_level, None);
+        self.ctx.leave_handlers_to(loop_ctx.handler_depth);
         self.ctx
             .emit_backward_jump(&loop_ctx.continue_label, |offset| Instruction::Jmp {
                 offset,
@@ -18607,6 +18613,18 @@ impl VbcCodegen {
         }
     }
 
+    /// A captured mutable binding can leave the frame through its environment.
+    /// Give the cell its own register and clear the previous owning place only
+    /// once its contents have actually reached the cell on this path.
+    fn box_mutable_capture(&mut self, name: &str, source: Reg) -> Reg {
+        let cell = self.ctx.registers.alloc_fresh();
+        self.ctx.emit(Instruction::New { dst: cell, type_id: 0, field_count: 1 });
+        self.ctx.emit(Instruction::SetF { obj: cell, field_idx: 0, value: source });
+        self.ctx.emit(Instruction::LoadUnit { dst: source });
+        self.ctx.registers.bind_capture_cell(name, source, cell);
+        cell
+    }
+
     fn scan_expr_for_mutable_captures(&mut self, expr: &Expr) {
         use verum_ast::ExprKind;
         match &expr.kind {
@@ -18625,26 +18643,8 @@ impl VbcCodegen {
                         && info.is_mutable
                         && !info.is_cell
                     {
-                        // Pre-wrap this mutable variable in a cell
-                        let var_reg = info.reg;
-                        let cell_reg = self.ctx.alloc_temp();
-                        self.ctx.emit(Instruction::New {
-                            dst: cell_reg,
-                            type_id: 0,
-                            field_count: 1,
-                        });
-                        self.ctx.emit(Instruction::SetF {
-                            obj: cell_reg,
-                            field_idx: 0,
-                            value: var_reg,
-                        });
-                        self.ctx.emit(Instruction::Mov {
-                            dst: var_reg,
-                            src: cell_reg,
-                        });
-                        if let Some(outer_info) = self.ctx.lookup_var_mut(var_name) {
-                            outer_info.is_cell = true;
-                        }
+                        let source = info.reg;
+                        self.box_mutable_capture(var_name, source);
                     }
                 }
             }
@@ -31959,35 +31959,12 @@ impl VbcCodegen {
                 // cell representation must not turn owned data into a borrow.
                 capture_types.push(self.ctx.registers.value_uses.captured_declaration(info));
 
-                if is_mut && !already_cell {
-                    // Mutable capture: allocate a heap cell to share state between
-                    // the outer scope and the closure. Cell is a 1-field object.
-                    let cell_reg = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::New {
-                        dst: cell_reg,
-                        type_id: 0,
-                        field_count: 1,
-                    });
-                    // Store current value into the cell
-                    self.ctx.emit(Instruction::SetF {
-                        obj: cell_reg,
-                        field_idx: 0,
-                        value: var_reg,
-                    });
-                    // Rebind the outer variable to point to the cell
-                    self.ctx.emit(Instruction::Mov {
-                        dst: var_reg,
-                        src: cell_reg,
-                    });
-                    // Mark the outer variable as cell-wrapped
-                    if let Some(outer_info) = self.ctx.lookup_var_mut(var_name) {
-                        outer_info.is_cell = true;
-                    }
-                    // Pass the cell register as the capture
-                    capture_regs.push(var_reg);
+                let capture = if is_mut && !already_cell {
+                    self.box_mutable_capture(var_name, var_reg)
                 } else {
-                    capture_regs.push(var_reg);
-                }
+                    var_reg
+                };
+                capture_regs.push(capture);
                 captures_with_mut.push((var_name.to_string(), is_mut));
             }
             // If variable not found, it's a builtin/global - don't add as capture

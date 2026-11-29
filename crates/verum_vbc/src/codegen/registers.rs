@@ -138,6 +138,8 @@ pub struct RegisterInfo {
     /// When true, the register holds a pointer to a 1-field object, and reads/writes
     /// must go through GetF/SetF at field index 0.
     pub is_cell: bool,
+    /// The owning register is cleared only on paths which install a capture cell.
+    pub(super) unboxed_home: Option<Reg>,
 
     /// The source of a pattern view, when this binding has no independent owner.
     pub(super) pattern_alias: Option<PatternAlias>,
@@ -246,6 +248,7 @@ impl RegisterAllocator {
                     kind: RegisterKind::Parameter,
                     conditional_owner: false,
                     is_cell: false,
+                    unboxed_home: None,
                     pattern_alias: None,
                 },
             );
@@ -303,6 +306,7 @@ impl RegisterAllocator {
                 kind: RegisterKind::Local,
                 conditional_owner: false,
                 is_cell: false,
+                unboxed_home: None,
                 pattern_alias: None,
             },
         );
@@ -419,6 +423,17 @@ impl RegisterAllocator {
         self.lookup(name).map(|info| info.reg)
     }
 
+    pub(super) fn bind_capture_cell(&mut self, name: &str, source: Reg, cell: Reg) {
+        let binding = self.variables.get_mut(name).expect("captured source binding");
+        debug_assert_eq!(binding.reg, source);
+        binding.unboxed_home = Some(source);
+        binding.reg = cell;
+        binding.is_cell = true;
+        if let Some(fact) = self.value_uses.active.get(&source).cloned() {
+            self.value_uses.active.insert(cell, fact);
+        }
+    }
+
     /// Enters a new scope.
     ///
     /// Variables defined in the new scope will be removed when the scope exits.
@@ -447,32 +462,35 @@ impl RegisterAllocator {
     ) -> Vec<V> {
         let mut removed = Vec::new();
 
-        if let Some(scope) = self.scope_stack.pop() {
-            // First, remove all variables defined in this scope
-            for name in &scope.scope_vars {
-                if let Some(info) = self.variables.remove(name) {
+        if let Some(mut scope) = self.scope_stack.pop() {
+            for (reg, fact) in scope.shadowed_value_facts.into_iter().rev() {
+                self.value_uses.active.insert(reg, fact);
+            }
+            // Uncover each preceding declaration as its shadow leaves. Two
+            // declarations of one name in a block each own a distinct slot.
+            for name in scope.scope_vars.into_iter().rev() {
+                if let Some(info) = self.variables.remove(&name) {
                     let ty = self.value_uses.forget(info.reg).and_then(|fact| fact.declaration_type);
-                    removed.push(local(name.clone(), info.reg, ty));
+                    if let Some(home) = info.unboxed_home {
+                        self.value_uses.forget(home);
+                    }
+                    removed.push((name.clone(), info.reg, ty));
                     // Recycle the register
                     if self.recycle_temps && info.kind == RegisterKind::Local {
                         self.free_list.push(info.reg);
                     }
                 }
-            }
-
-            for (reg, fact) in scope.shadowed_value_facts.into_iter().rev() {
-                self.value_uses.active.insert(reg, fact);
-            }
-            // Restore shadowed variables in reverse order (LIFO)
-            for (name, info, hints) in scope.shadowed_vars.into_iter().rev() {
-                if let Some(hints) = hints {
-                    restore(&name, hints);
+                if scope.shadowed_vars.last().is_some_and(|(shadowed, _, _)| *shadowed == name) {
+                    let (_, previous, hints) = scope.shadowed_vars.pop().expect("shadowed declaration");
+                    if let Some(hints) = hints {
+                        restore(&name, hints);
+                    }
+                    self.variables.insert(name, previous);
                 }
-                self.variables.insert(name, info);
             }
         }
 
-        removed
+        removed.into_iter().rev().map(|(name, reg, ty)| local(name, reg, ty)).collect()
     }
 
     /// Exact lexical bindings still live at an abrupt function exit, including
@@ -512,6 +530,30 @@ impl RegisterAllocator {
         owners.sort_by_key(|binding| std::cmp::Reverse((binding.scope_level, binding.binding_id.0)));
         owners.dedup_by_key(|binding| binding.binding_id);
         owners
+    }
+
+    pub(super) fn scope_declaration_count(&self) -> usize {
+        self.scope_stack.last().map_or(0, |scope| scope.scope_vars.len())
+    }
+
+    /// Inspect storage declarations without observing a source-level use of a
+    /// binding. Same-scope shadows remain independent owners until scope exit.
+    pub(super) fn scope_declarations_after(&self, start: usize) -> impl Iterator<Item = (&str, &RegisterInfo)> {
+        let level = self.scope_level();
+        self.scope_stack.last().into_iter().flat_map(move |scope| {
+            scope.scope_vars.iter().skip(start)
+                .filter_map(|name| self.variables.get(name).map(|binding| (name.as_str(), binding)))
+                .chain(scope.shadowed_vars.iter()
+                    .filter(move |(_, binding, _)| start == 0 && binding.scope_level == level)
+                    .map(|(name, binding, _)| (name.as_str(), binding)))
+        })
+    }
+
+    pub(super) fn loop_exit_locals(&self, level: usize) -> impl Iterator<Item = (&str, &RegisterInfo)> {
+        self.variables.iter().map(|(name, binding)| (name.as_str(), binding))
+            .chain(self.scope_stack.iter().flat_map(|scope| scope.shadowed_vars.iter()
+                .map(|(name, binding, _)| (name.as_str(), binding))))
+            .filter(move |(_, binding)| binding.scope_level > level && !binding.conditional_owner)
     }
 
     /// Returns the current scope level.

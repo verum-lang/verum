@@ -34,8 +34,84 @@ fn handle_locally(outer: Ticket) -> Int {
     return 73;
 }
 
+fn make_ticket(fail: Bool, digit: Int) -> Ticket {
+    if fail { throw 55; }
+    Ticket { value: digit }
+}
+
+fn local_branch(input: Ticket, fail: Bool) -> Int {
+    let outside = Ticket { value: 3 };
+    let observed: Int = try {
+        let earlier = Ticket { value: 4 };
+        let transferred = make_ticket(fail, 5);
+        let later = Ticket { value: 6 };
+        leaf(transferred, Ticket { value: 8 })
+    } recover |cause| {
+        if (fail && cause == 55) || (!fail && cause == 17) { retirement(0) } else { -1 }
+    };
+    if observe(&outside) != 3 || observe(&input) != 1 { return -1; }
+    observed
+}
+
+fn shadowed() -> Int {
+    let ticket = Ticket { value: 2 };
+    {
+        let ticket = Ticket { value: 4 };
+        throw 51
+    }
+}
+
+fn redeclared(fail: Bool) -> Int {
+    let ticket = Ticket { value: 2 };
+    let ticket = Ticket { value: 4 };
+    if fail { throw 51; }
+    ticket.value
+}
+
+fn loop_exits() -> Int {
+    let mut turn = 0;
+    let result: Ticket = loop {
+        let held = Ticket { value: 2 };
+        if turn == 0 { turn = 1; continue; }
+        let returned = Ticket { value: 6 };
+        break returned;
+    };
+    if observe(&result) == 6 && retirement(0) == 22 { 73 } else { -1 }
+}
+
+type Sample is { value: Int };
+implement Drop for Sample {
+    fn drop(&mut self) { let _ = retirement(self.value); }
+}
+
+fn before_capture(mut input: Sample, stop: Bool) -> Int {
+    let mut owned = Sample { value: 2 };
+    input.value = 7;
+    owned.value = 3;
+    if stop { throw 41; }
+    let read = || input.value + owned.value;
+    read()
+}
+
 fn main() -> Int {
     let _ = retirement(-1);
     let result = handle_locally(Ticket { value: 4 });
-    if result == 73 && retirement(0) == 2134 { 73 } else { 11 }
+    if result != 73 || retirement(0) != 2134 { return 11; }
+    let _ = retirement(-1);
+    if local_branch(Ticket { value: 1 }, true) != 4 || retirement(0) != 431 { return 12; }
+    let _ = retirement(-1);
+    if local_branch(Ticket { value: 1 }, false) != 8564 || retirement(0) != 856431 { return 13; }
+    let _ = retirement(-1);
+    let caught: Int = try { shadowed() } recover |why| { why };
+    if caught != 51 || retirement(0) != 42 { return 14; }
+    let _ = retirement(-1);
+    if loop_exits() != 73 || retirement(0) != 226 { return 15; }
+    let _ = retirement(-1);
+    let original: Int = try { before_capture(Sample { value: 1 }, true) } recover |why| { why };
+    if original != 41 || retirement(0) != 37 { return 16; }
+    let _ = retirement(-1);
+    if redeclared(false) != 4 || retirement(0) != 42 { return 17; }
+    let _ = retirement(-1);
+    let why: Int = try { redeclared(true) } recover |cause| { cause };
+    if why == 51 && retirement(0) == 42 { 73 } else { 18 }
 }

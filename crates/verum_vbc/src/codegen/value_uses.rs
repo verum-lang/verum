@@ -25,6 +25,11 @@ pub(super) enum ParameterOwnership {
     RawAddress,
 }
 
+pub(super) struct LocalUnwind {
+    entry: usize,
+    initialized: verum_common::Set<Reg>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum PatternProjection {
     Variant(u32),
@@ -689,23 +694,100 @@ impl super::VbcCodegen {
     /// The same input registers own the parameters on a caught unwind. A
     /// transfer clears its register before issuing the receiving instruction.
     pub(super) fn begin_parameter_unwind(&mut self) -> Option<(String, verum_common::List<(Reg, TypeRef)>)> {
-        let owners: verum_common::List<_> = self.ctx.registers.function_exit_bindings()
-            .into_iter()
-            .filter_map(|(_, binding)| {
-                let (identity, ty) = self.ctx.registers.parameter_owners.get(&binding.reg)?.clone();
-                // Mutable captures can replace their slot with an environment
-                // cell. Its payload has a different owner from this input.
-                (binding.kind == super::RegisterKind::Parameter && identity == binding.binding_id
-                    && !binding.is_mutable && !binding.is_cell && binding.pattern_alias.is_none()
-                    && self.declaration_requires_drop(&ty))
-                    .then(|| (binding.reg, self.runtime_member_witness(ty)))
-            })
+        let mut inputs: List<_> = self.ctx.registers.parameter_owners.iter()
+            .filter(|(_, (_, ty))| self.declaration_requires_drop(ty))
+            .map(|(&reg, (binding, ty))| (*binding, reg, ty.clone()))
             .collect();
-        if owners.is_empty() { return None; }
+        if inputs.is_empty() { return None; }
+        inputs.sort_by_key(|(id, _, _)| std::cmp::Reverse(id.0));
+        let owners = inputs.into_iter()
+            .map(|(_, reg, ty)| (reg, self.runtime_member_witness(ty)))
+            .collect();
         let handler = self.ctx.new_label("unwind_parameters");
         self.ctx.emit_forward_jump(&handler, |handler_offset| Instruction::TryBegin { handler_offset });
-        self.ctx.has_parameter_unwind_handler = true;
+        self.ctx.unwind_cleanup_depth += 1;
         Some((handler, owners))
+    }
+
+    fn unwind_local(&self, name: &str, binding: &super::RegisterInfo) -> Option<(Reg, TypeRef)> {
+        if binding.kind != super::RegisterKind::Local || (binding.is_cell && binding.unboxed_home.is_none())
+            || binding.pattern_alias.is_some() || self.ctx.is_raw_pointer(binding.reg)
+            || self.ctx.current_fn_escaping_vars.contains(name)
+        {
+            return None;
+        }
+        let declaration = self.ctx.registers.value_uses.captured_declaration(binding)?;
+        let ty = self.local_drop_declaration(&declaration);
+        (!crate::drop_plan::has_trivial_cleanup(&ty))
+            .then_some((binding.unboxed_home.unwrap_or(binding.reg), ty))
+    }
+
+    pub(super) fn begin_local_unwind(&mut self, from: usize) -> Option<LocalUnwind> {
+        let pending = self.ctx.registers.scope_declarations_after(from)
+            .any(|(name, binding)| self.unwind_local(name, binding).is_some());
+        if !pending { return None; }
+        let initialized = self.ctx.registers.scope_declarations_after(0)
+            .filter(|(_, binding)| binding.is_initialized)
+            .filter_map(|(name, binding)| self.unwind_local(name, binding).map(|(reg, _)| reg))
+            .collect();
+        let entry = self.ctx.current_pc();
+        // The set of later lexical declarations becomes known at scope exit.
+        self.ctx.emit(Instruction::Nop);
+        self.ctx.unwind_cleanup_depth += 1;
+        Some(LocalUnwind { entry, initialized })
+    }
+
+    fn ordered_unwind_locals<'a>(
+        &self, bindings: impl Iterator<Item = (&'a str, &'a super::RegisterInfo)>,
+    ) -> List<(Reg, TypeRef)> {
+        let mut owners: List<_> = bindings
+            .filter_map(|(name, binding)| {
+                let (reg, ty) = self.unwind_local(name, binding)?;
+                Some((binding.binding_id, reg, ty))
+            })
+            .collect();
+        owners.sort_by_key(|(id, _, _)| std::cmp::Reverse(id.0));
+        owners.dedup_by_key(|(id, _, _)| *id);
+        owners.into_iter().map(|(_, reg, ty)| (reg, ty)).collect()
+    }
+
+    pub(super) fn scope_unwind_owners(&self) -> List<(Reg, TypeRef)> {
+        self.ordered_unwind_locals(self.ctx.registers.scope_declarations_after(0))
+    }
+
+    pub(super) fn retire_loop_locals(&mut self, level: usize, returned: Option<Reg>) {
+        let preserved = returned.and_then(|reg| self.ctx.registers.value_uses.fact(reg)).map(|fact| fact.id);
+        let owners = self.ordered_unwind_locals(self.ctx.registers.loop_exit_locals(level)
+            .filter(|(_, binding)| Some(binding.reg) != returned && Some(binding.binding_id) != preserved));
+        for (reg, ty) in owners {
+            self.emit_local_drop(reg, Some(&ty));
+        }
+    }
+
+    pub(super) fn end_local_unwind(&mut self, region: LocalUnwind, owners: List<(Reg, TypeRef)>) {
+        self.ctx.unwind_cleanup_depth -= 1;
+        self.ctx.emit(Instruction::TryEnd);
+        let end = self.ctx.new_label("end_unwind_locals");
+        self.ctx.emit_forward_jump(&end, |offset| Instruction::Jmp { offset });
+        let start = self.ctx.current_pc();
+        if owners.iter().any(|(reg, _)| !region.initialized.contains(reg)) {
+            // A later initializer can panic before its local has received a
+            // value, also on a subsequent iteration through this lexical block.
+            self.ctx.instructions[region.entry] = Instruction::Jmp { offset: start as i32 - region.entry as i32 };
+            for (reg, _) in &owners {
+                if !region.initialized.contains(reg) { self.ctx.emit(Instruction::LoadUnit { dst: *reg }); }
+            }
+            self.ctx.emit(Instruction::TryBegin { handler_offset: 2 });
+            self.ctx.emit(Instruction::Jmp { offset: region.entry as i32 + 1 - self.ctx.current_pc() as i32 });
+        } else {
+            self.ctx.instructions[region.entry] = Instruction::TryBegin { handler_offset: start as i32 - region.entry as i32 };
+        }
+        for (src, ty) in owners {
+            let type_ref = self.runtime_member_witness(ty);
+            self.ctx.emit(Instruction::DropTyped { src, type_ref });
+        }
+        self.ctx.emit(Instruction::RethrowException);
+        self.ctx.define_label(&end);
     }
 
     fn emit_parameter_cleanup(&mut self, returned: Option<BindingId>) {
