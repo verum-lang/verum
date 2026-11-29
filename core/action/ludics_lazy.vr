@@ -34,7 +34,6 @@ mount core.base.coinductive.{
     ProductivityResult,
     observation,
     trace,
-    trace_prefix,
     bisimilar_up_to,
     check_productivity,
     is_guarded,
@@ -79,7 +78,7 @@ public fn lazy_design(
 /// may diverge; the bounded depth-cap then surfaces it as
 /// `BisimulationResult.Unknown`.
 public fn lazy_design_is_productive(d: LazyDesign) -> Bool {
-    let verdict = check_productivity(d.corec_calls.clone());
+    let verdict = check_productivity(d.corec_calls);
     match verdict {
         Productive            => true,
         NonProductive { .. }  => false,
@@ -127,29 +126,13 @@ public fn bounded_cut_elim(
     // cut-elim cannot guarantee termination — fall straight to
     // DepthExceeded so the caller doesn't mistake a bounded
     // result for a true normal form.
-    if !lazy_design_is_productive(d1.clone()) {
+    if !lazy_design_is_productive(d1) {
         return DepthExceeded;
     }
-    if !lazy_design_is_productive(d2.clone()) {
+    if !lazy_design_is_productive(d2) {
         return DepthExceeded;
     }
-    // Trim both traces to the depth bound — sound because every
-    // productivity-checked design produces its k-th observation
-    // in finite steps.
-    let prefix1: ObservationTrace = trace_prefix(trace1.clone(), depth_bound);
-    let prefix2: ObservationTrace = trace_prefix(trace2.clone(), depth_bound);
-    // Bisimulation up to depth_bound.
-    let verdict: BisimulationResult = bisimilar_up_to(prefix1, prefix2, depth_bound);
-    // `BisimulationResult` (core/base/coinductive.vr) has exactly two
-    // variants: `Bisimilar { observed_depth }` and `Distinct { divergence_at }`.
-    // This match was written against a shape that does not exist — a `steps`
-    // field, a `NotBisimilar` variant and an `Unknown` variant — so the field
-    // read resolved through a positional GUESS (T0723) and the two extra arms
-    // matched nothing the callee can return.
-    //
-    // `DepthExceeded` is still produced above, where the depth bound is
-    // actually observed; it was never reachable from this verdict, because
-    // `bisimilar_up_to` has no way to say "unknown".
+    let verdict = bisimilar_up_to(trace1, trace2, depth_bound);
     match verdict {
         Bisimilar { observed_depth } => Normalised { steps_taken: observed_depth },
         Distinct { .. }              => NotBisimilar,

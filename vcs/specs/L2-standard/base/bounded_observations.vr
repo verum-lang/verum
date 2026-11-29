@@ -1,0 +1,39 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: coinductive, observations, bounded-bisimulation
+mount core.base.coinductive.{ObservationTrace, BisimulationResult, observation, trace, bisimilar_up_to};
+
+fn agrees(left: ObservationTrace, right: ObservationTrace, depth: Int{>= 0}, count: Int) -> Bool {
+    match bisimilar_up_to(left, right, depth) {
+        BisimulationResult.Bisimilar { observed_depth } => observed_depth == count,
+        BisimulationResult.Distinct { .. } => false,
+    }
+}
+
+fn diverges(left: ObservationTrace, right: ObservationTrace, depth: Int{>= 0}, index: Int) -> Bool {
+    match bisimilar_up_to(left, right, depth) {
+        BisimulationResult.Distinct { divergence_at } => divergence_at == index,
+        BisimulationResult.Bisimilar { .. } => false,
+    }
+}
+
+fn sample() -> ObservationTrace {
+    trace([observation("a", "x"), observation("b", "y")])
+}
+
+fn probe_bounded_observations() -> Int {
+    let first_diff = trace([observation("a", "z")]);
+    assert(diverges(sample(), first_diff, 3, 0));
+    let last_diff = trace([observation("a", "x"), observation("c", "y")]);
+    assert(diverges(last_diff, sample(), 2, 1));
+    assert(diverges(trace([observation("a", "x")]), sample(), 2, 1));
+    assert(agrees(sample(), trace([observation("a", "x")]), 1, 1));
+    assert(agrees(sample(), trace([]), 0, 0));
+    assert(diverges(trace([]), sample(), 1, 0));
+    assert(agrees(sample(), sample(), 9, 2));
+    1
+}
+
+fn main() { assert(probe_bounded_observations() == 1); }

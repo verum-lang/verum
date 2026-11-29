@@ -56,6 +56,10 @@ public type CorecursiveCall is {
     guard_depth: Int{>= 0},
 };
 
+implement Clone for CorecursiveCall {
+    fn clone(&self) -> Self { corec_call(self.callee.clone(), self.guard_depth) }
+}
+
 public fn corec_call(callee: Text, guard_depth: Int{>= 0}) -> CorecursiveCall {
     CorecursiveCall { callee, guard_depth }
 }
@@ -213,12 +217,16 @@ implement ObservationTrace {
 
 /// Result of a depth-bounded bisimilarity check.
 public type BisimulationResult is
-    | Bisimilar { observed_depth: Int }
-    | Distinct { divergence_at: Int };
+    | Bisimilar { public observed_depth: Int }
+    | Distinct { public divergence_at: Int };
 
-public fn observations_equal(a: Observation, b: Observation) -> Bool {
-    a.label == b.label && a.payload == b.payload
+implement PartialEq for Observation {
+    fn eq(&self, other: &Observation) -> Bool {
+        self.label == other.label && self.payload == other.payload
+    }
 }
+
+public fn observations_equal(a: Observation, b: Observation) -> Bool { a.eq(&b) }
 
 /// Two traces are bisimilar up to `depth` iff their first `depth`
 /// observations agree pairwise.
@@ -227,25 +235,18 @@ public fn bisimilar_up_to(
     right: ObservationTrace,
     depth: Int{>= 0},
 ) -> BisimulationResult {
-    let l = trace_prefix(left, depth);
-    let r = trace_prefix(right, depth);
-
-    if l.steps.len() != r.steps.len() {
-        let div = if l.steps.len() < r.steps.len() {
-            l.steps.len()
-        } else {
-            r.steps.len()
-        };
-        return BisimulationResult.Distinct { divergence_at: div };
-    }
-
+    let left_len = left.steps.len();
+    let right_len = right.steps.len();
     let mut i: Int = 0;
-    while i < l.steps.len() {
-        if !observations_equal(l.steps[i], r.steps[i]) {
+    while i < depth && i < left_len && i < right_len {
+        if !left.steps[i].eq(&right.steps[i]) {
             return BisimulationResult.Distinct { divergence_at: i };
         }
         i = i + 1;
     }
-
-    BisimulationResult.Bisimilar { observed_depth: l.steps.len() }
+    if i < depth && left_len != right_len {
+        BisimulationResult.Distinct { divergence_at: i }
+    } else {
+        BisimulationResult.Bisimilar { observed_depth: i }
+    }
 }
