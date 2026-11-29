@@ -86,7 +86,7 @@ public type CacheError is
     | NotFound(Text)
     | Network(Text)
     | Encoding(Text)
-    | TypeMismatch { expected: Text, found: Text }
+    | TypeMismatch { public expected: Text, public found: Text }
     | TooLarge { size: Int, limit: Int }
     | InvalidKey(Text)
     | Backend(Text);

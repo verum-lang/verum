@@ -59,8 +59,8 @@ public type RedisError is
     | Network(Text)
     | Auth(Text)
     | InvalidReply(Text)
-    | TypeMismatch { expected: Text, found: Text }
-    | RedirectLoop { hops: Int }
+    | TypeMismatch { public expected: Text, public found: Text }
+    | RedirectLoop { public hops: Int }
     | Backend(Text);
 
 implement Display for RedisError {
