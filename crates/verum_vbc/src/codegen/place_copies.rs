@@ -276,7 +276,7 @@ impl VbcCodegen {
                 let operand = self.expand_declared_alias(nested(operand, None)?)?;
                 let TypeRef::Concrete(id) = operand else { return None; };
                 let allowed = match &expr.kind {
-                    ExprKind::Unary { op: UnOp::Not, .. } => id == crate::types::TypeId::BOOL,
+                    ExprKind::Unary { op: UnOp::Not, .. } => id == crate::types::TypeId::BOOL || id.is_integer(),
                     ExprKind::Unary { op: UnOp::Neg, .. } => id.is_numeric(),
                     ExprKind::Unary { op: UnOp::BitNot, .. } => id.is_integer(),
                     _ => false,

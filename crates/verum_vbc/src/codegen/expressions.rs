@@ -3125,16 +3125,23 @@ impl VbcCodegen {
     fn narrow_numeric_result(
         &mut self, op: BinOp, id: crate::types::TypeId, reg: Reg,
     ) -> CodegenResult<Reg> {
+        // Only signed MIN / -1 can widen a sized division.
+        if op == BinOp::Div
+            && !id.well_known_name().is_some_and(type_names::is_signed_integer_type)
+        {
+            return Ok(reg);
+        }
+        self.narrow_integer_result(id, reg)
+    }
+
+    fn narrow_integer_result(&mut self, id: crate::types::TypeId, reg: Reg) -> CodegenResult<Reg> {
         if id.is_integer()
             && let Some(name) = id.well_known_name()
             && let Some(width) = type_names::numeric_bit_width(name)
             && width < 64
         {
             let signed = type_names::is_signed_integer_type(name);
-            // Signed MIN / -1 can exceed the target width by one.
-            if op != BinOp::Div || signed {
-                return self.emit_truncate_to_width(reg, width, signed);
-            }
+            return self.emit_truncate_to_width(reg, width, signed);
         }
         Ok(reg)
     }
@@ -5742,11 +5749,33 @@ impl VbcCodegen {
             return Ok(Some(dest));
         }
 
+        let operand_start = self.ctx.instructions.len();
         let inner_reg = self
             .compile_expr(inner)?
             .or_internal("unary operand has no value")?;
 
         let dest = self.ctx.alloc_temp();
+        if matches!(op, UnOp::Not | UnOp::BitNot)
+            && let Some(crate::types::TypeRef::Concrete(id)) = self
+                .declared_expression_result(
+                    inner, Some(inner_reg), operand_start, self.ctx.instructions.len(),
+                )
+                .and_then(|ty| self.expand_declared_alias(ty))
+            && id.is_integer()
+        {
+            self.ctx.emit(Instruction::Bitwise {
+                op: BitwiseOp::Not,
+                dst: dest,
+                a: inner_reg,
+                b: inner_reg,
+            });
+            self.ctx.free_temp(inner_reg);
+            let result = self.narrow_integer_result(id, dest)?;
+            if result != dest {
+                self.ctx.free_temp(dest);
+            }
+            return Ok(Some(result));
+        }
 
         match op {
             UnOp::Neg => {

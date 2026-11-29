@@ -46,6 +46,19 @@ fn primitive_method_owners_preserve_arithmetic_width_after_wire_roundtrip() {
         r#"
         module width_client;
         fn shift(x: UInt32, count: Int) -> UInt32 { x << count }
+        fn take_word(value: UInt32) -> UInt32 { value }
+        type Words is { data: [UInt32; 2] };
+        implement Words {
+            fn select(&self, first: Bool) -> UInt32 {
+                let word = self.data[0];
+                let (mask, index) = if first {
+                    (!word, 1_u32)
+                } else {
+                    (word, 0_u32)
+                };
+                take_word(mask) ^ index
+            }
+        }
         fn probe() -> Int {
             let values: [UInt32; 1] = [0x510e527f_u32];
             let word = values[0];
@@ -58,6 +71,10 @@ fn primitive_method_owners_preserve_arithmetic_width_after_wire_roundtrip() {
             if (signed + 1_i32) as Int != -2147483648 { return 4; }
             let wide = 4294967296_u64;
             if wide + 1_u64 != 4294967297_u64 { return 5; }
+            let words = Words { data: [0x01234567_u32, 0_u32] };
+            if words.select(true) as UInt64 != 0xFEDCBA99_u64 { return 6; }
+            if words.select(false) != 0x01234567_u32 || !true { return 7; }
+            if (~0_u8 as Int) != 255 { return 8; }
             0
         }
     "#,
@@ -84,6 +101,33 @@ fn primitive_method_owners_preserve_arithmetic_width_after_wire_roundtrip() {
         let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
         assert_eq!(vm.execute_function(entry).unwrap().as_i64(), 0, "{route}");
     }
+}
+
+#[test]
+fn incompatible_negated_tuple_fields_do_not_supply_a_call_argument_type() {
+    let ast = Parser::new(
+        r#"
+        module mixed;
+        fn word(value: UInt32) -> UInt32 { value }
+        fn invalid(value: UInt32, flag: Bool) -> UInt32 {
+            let (part, k) = if flag { (!value, 1_u32) } else { (!flag, 0_u32) };
+            word(part) ^ k
+        }
+        "#,
+    )
+    .parse_module()
+    .unwrap();
+    let mut generator = VbcCodegen::new();
+    generator.initialize();
+    generator.collect_unit_declarations(&[&ast]).unwrap();
+    generator.resolve_pending_imports();
+    let error = generator
+        .compile_unit_items(&[&ast], ItemFailurePolicy::Strict)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("call argument `part` requires its retained source type"),
+        "{error}"
+    );
 }
 
 #[test]
