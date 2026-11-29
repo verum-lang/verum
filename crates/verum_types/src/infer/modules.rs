@@ -19607,9 +19607,9 @@ impl TypeChecker {
         let mut source_method = None;
         let mut overload_candidates: Vec<(Path, usize, Type, Option<crate::context::InstantiatedScheme>)> = Vec::new();
 
-        // Scope the read guard tightly to avoid borrow conflicts later
-        {
-            let (premises, callables) = self.method_dispatch_premises(span)?;
+        let (premises, callables) = self.method_dispatch_premises(span)?;
+        let mut loaded_conditions = false;
+        loop {
             let environment = self.source_type_registration.proof_environment(&premises, &callables);
             let protocol_checker_guard = self.protocol_checker.read();
             let impls = protocol_checker_guard.get_implementations_in_environment(&resolved_ty, environment);
@@ -20040,7 +20040,38 @@ impl TypeChecker {
                     }
                 }
             }
-        } // protocol_checker_guard dropped here
+            if !candidates.is_empty() {
+                break;
+            }
+            if loaded_conditions {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: "E405".into(),
+                    msg: format!("cannot select declared method `{method_name}` on `{resolved_ty}` after checking its implementation requirements").into(),
+                    span,
+                });
+            }
+            let bounds = protocol_checker_guard.nominal_method_bounds(&resolved_ty, &method_name, environment)
+                .map_err(|msg| TypeError::OtherWithCodeSpanned { code: "E405".into(), msg, span })?;
+            drop(protocol_checker_guard);
+            if bounds.is_empty() {
+                break;
+            }
+            // A receiver-owned conditional declaration reserves this operation.
+            // Load its field/protocol witnesses once, then select the actual body.
+            let mut refused = None;
+            let mut established = false;
+            for bound in bounds {
+                match self.prove_associated_bounds(&resolved_ty, std::slice::from_ref(&bound), &premises, &callables, span) {
+                    Ok(()) => established = true,
+                    Err(error) => { refused.get_or_insert(error); }
+                }
+            }
+            if !established && let Some(error) = refused {
+                return Err(error);
+            }
+            seen_protocols.clear();
+            loaded_conditions = true;
+        }
 
         // A protocol signature also serves dynamic, default and overloaded
         // calls. Only one applicable, explicitly implemented source member

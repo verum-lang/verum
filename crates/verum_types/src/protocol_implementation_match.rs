@@ -58,6 +58,44 @@ impl<'a> ConstraintEnvironment<'a> {
 }
 
 impl ProtocolChecker {
+    /// A conditional member declared for this constructor takes precedence over
+    /// implicit operations on its layout. A blanket for an unrelated protocol
+    /// cannot reserve a method name on every value.
+    pub(crate) fn nominal_method_bounds(
+        &self,
+        receiver: &Type,
+        method: &verum_common::Text,
+        environment: ConstraintEnvironment<'_>,
+    ) -> Result<verum_common::List<super::ProtocolBound>, verum_common::Text> {
+        let mut bounds = verum_common::List::new();
+        let Some(actual) = self.resolve_alias_head(receiver) else { return Ok(bounds); };
+        let Some(head) = super::ImplOverlapIndex::nominal_head(&actual) else { return Ok(bounds); };
+        let mut indices = verum_common::List::new();
+        for index in self.impls_by_protocol.values() {
+            index.extend_nominal_candidates(&head, &mut indices);
+        }
+        indices.sort_unstable();
+        for index in indices {
+            let implementation = &self.impls[index];
+            if !implementation.methods.contains_key(method)
+                || (implementation.where_clauses.is_empty() && implementation.type_param_fn_bounds.is_empty())
+                || !self.resolve_alias_head(&implementation.for_type).is_some_and(|ty|
+                    super::ImplOverlapIndex::nominal_head(&ty).as_ref() == Some(&head))
+            {
+                continue;
+            }
+            let CandidateMatch::Matched(substitution) = self.match_implementation_candidate_in_environment(
+                implementation, receiver, None, true, &environment,
+            ) else { continue; };
+            let bound = super::ProtocolBound::positive(implementation.protocol.clone(), implementation.protocol_args.clone())
+                .try_apply_subst(&substitution)?;
+            if !bounds.contains(&bound) {
+                bounds.push(bound);
+            }
+        }
+        Ok(bounds)
+    }
+
     /// Applicability of the selected inherent declaration. This is a private
     /// inference probe, not evidence for its callable or protocol conditions;
     /// the selected call still discharges those in the caller's inference frame.

@@ -19,6 +19,29 @@ const PROVIDER: &str = r#"
 "#;
 
 #[test]
+fn receiver_owned_conditional_method_precedes_implicit_layout_operations() {
+    let modules = [("demo.model", r#"
+        public type Allowed is protocol {};
+        public type Rebuild is protocol { fn clone(&self) -> Self; };
+        public type Stamp is { n:Int };
+        public type Opaque is { n:Int };
+        public type Stored<T> is { data:T };
+        implement Allowed for Stamp {}
+        implement<T> Rebuild for Stored<T> where type T:Allowed {
+            fn clone(&self)->Self { Stored { data:self.data } }
+        }
+    "#)];
+    let use_model = "mount demo.model.{Stored, Stamp, Opaque};";
+    let allowed = format!("{use_model} fn take(v:&Stored<Stamp>)->Stored<Stamp> {{ v.clone() }}");
+    assert!(check(&allowed, &modules).is_empty());
+    let unrelated = format!("{use_model} fn take(v:&Opaque)->Opaque {{ v.clone() }}");
+    assert!(check(&unrelated, &modules).is_empty());
+    let refused = format!("{use_model} fn take(v:&Stored<Opaque>)->Stored<Opaque> {{ v.clone() }}");
+    let errors = check(&refused, &modules);
+    assert!(errors.iter().any(|error| error.contains("Opaque") && error.contains("Allowed")), "{errors:?}");
+}
+
+#[test]
 fn imported_generic_pointer_payloads_preserve_the_pointee_and_access_mode() {
     let modules = [
         (
