@@ -1,0 +1,30 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @tags: net, hash
+// @expected-exit: 0
+// @description: Address hashes preserve the family, component order, port, flow information and scope.
+mount core.base.protocols.{DefaultHasher, Hash, Hasher};
+mount core.net.addr.{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+
+fn words(values: &[Int]) -> Int {
+    let mut hasher = DefaultHasher.new();
+    let mut i = 0;
+    while i < values.len() {
+        hasher.write_int(values[i]);
+        i += 1;
+    }
+    hasher.finish()
+}
+
+fn main() {
+    let v4 = Ipv4Addr.new(192, 0, 2, 73);
+    assert(IpAddr.V4(v4).hash_value() == words(&[0, 0xC0000249]));
+    assert(SocketAddr.new_v4(v4, 5432).hash_value() == words(&[0, 0xC0000249, 5432]));
+
+    let v6 = Ipv6Addr.new(1, 2, 3, 4, 5, 6, 7, 8);
+    assert(v6.hash_value() == words(&[1, 2, 3, 4, 5, 6, 7, 8]));
+    assert(IpAddr.V6(v6).hash_value() == words(&[1, 1, 2, 3, 4, 5, 6, 7, 8]));
+    let endpoint = SocketAddr.V6(SocketAddrV6.new(v6, 443, 32, 7));
+    assert(endpoint.hash_value() == words(&[1, 1, 2, 3, 4, 5, 6, 7, 8, 443, 32, 7]));
+}

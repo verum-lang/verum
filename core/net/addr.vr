@@ -466,15 +466,14 @@ implement Eq for Ipv6Addr {}
 
 implement Hash for Ipv6Addr {
     fn hash(&self, hasher: &mut Hasher) {
-        let (a, b, c, d, e, f, g, h) = self.segments;
-        a.hash(hasher);
-        b.hash(hasher);
-        c.hash(hasher);
-        d.hash(hasher);
-        e.hash(hasher);
-        f.hash(hasher);
-        g.hash(hasher);
-        h.hash(hasher);
+        self.segments.0.hash(hasher);
+        self.segments.1.hash(hasher);
+        self.segments.2.hash(hasher);
+        self.segments.3.hash(hasher);
+        self.segments.4.hash(hasher);
+        self.segments.5.hash(hasher);
+        self.segments.6.hash(hasher);
+        self.segments.7.hash(hasher);
     }
 }
 
@@ -570,7 +569,7 @@ implement Eq for IpAddr {}
 
 implement Hash for IpAddr {
     fn hash(&self, hasher: &mut Hasher) {
-        match *self {
+        match self {
             V4(addr) => {
                 (0 as Int).hash(hasher);
                 addr.hash(hasher);
@@ -862,7 +861,7 @@ implement Eq for SocketAddr {}
 
 implement Hash for SocketAddr {
     fn hash(&self, hasher: &mut Hasher) {
-        match *self {
+        match self {
             V4(addr) => {
                 (0 as Int).hash(hasher);
                 addr.hash(hasher);
