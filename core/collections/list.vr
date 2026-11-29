@@ -337,13 +337,13 @@ implement<T> List<T> {
     // Index must be in bounds.
     @inline(always)
     public unsafe fn get_unchecked(&self, idx: Int) -> &T {
-        &*self.ptr.offset(idx)
+        &self[idx]
     }
 
     // Get mutable element without bounds check.
     @inline(always)
     public unsafe fn get_unchecked_mut(&mut self, idx: Int) -> &mut T {
-        &mut *self.ptr.offset(idx)
+        &mut self[idx]
     }
 
     // First element.

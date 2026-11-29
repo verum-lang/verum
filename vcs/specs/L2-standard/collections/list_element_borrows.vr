@@ -1,0 +1,30 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: collections, list, references
+mount core.collections.list.List;
+
+fn main() {
+    let mut bytes: List<Byte> = List<Byte>.new();
+    bytes.push(19_u8);
+    bytes.push(93_u8);
+    bytes.push(201_u8);
+    assert(unsafe { *bytes.get_unchecked(1) } == 93_u8);
+    {
+        let cell = unsafe { bytes.get_unchecked_mut(1) };
+        *cell = 37_u8;
+    }
+    assert(bytes[0] == 19_u8 && bytes[1] == 37_u8 && bytes[2] == 201_u8);
+
+    let mut words: List<Int> = List<Int>.new();
+    words.push(257);
+    words.push(65537);
+    words.push(-1025);
+    assert(unsafe { *words.get_unchecked(1) } == 65537);
+    {
+        let cell = unsafe { words.get_unchecked_mut(1) };
+        *cell = -513;
+    }
+    assert(words[0] == 257 && words[1] == -513 && words[2] == -1025);
+}
