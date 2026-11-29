@@ -1621,6 +1621,11 @@ impl Intrinsic {
                 | crate::instruction::SysSubOpcode::ContextFramePush
                 | crate::instruction::SysSubOpcode::ContextFramePop,
             )
+            // A futex blocks or wakes OS threads and returns on the caller's stack.
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::FutexWait | InlineSequenceId::FutexWake
+                | InlineSequenceId::FutexWakeOneSeq | InlineSequenceId::FutexWakeAllSeq,
+            )
             | CodegenStrategy::InlineSequence(InlineSequenceId::FenceSeq | InlineSequenceId::CompilerFenceSeq)
             | CodegenStrategy::DirectOpcode(Opcode::Panic | Opcode::AtomicFence) => IntrinsicCallBound::Synchronous,
             _ => IntrinsicCallBound::Unknown,

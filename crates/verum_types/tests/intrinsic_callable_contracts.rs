@@ -210,3 +210,34 @@ fn exchanging_an_owned_value_is_a_synchronous_mutation() {
     let impure = errors(&format!("{declarations} pure fn use_cell(cell: &mut Int) -> Int {{ exchange(cell, 37) }}"));
     assert!(impure.iter().any(|error| error.contains("ImpurePureFunction")), "{impure:?}");
 }
+
+#[test]
+fn futex_wait_and_wake_are_synchronous_operations_on_the_calling_thread() {
+    for (name, parameters, arguments) in [
+        ("futex_wait", ", expected: UInt32, timeout: UInt64", ", 0_u32, 1_u64"),
+        ("futex_wake", ", count: UInt32", ", 1_u32"),
+        ("futex_wake_one", "", ""),
+        ("futex_wake_all", "", ""),
+    ] {
+        let declarations = format!(r#"
+            @intrinsic("{name}") fn operation(address: *const UInt32{parameters}) -> Int32;
+            fn worker(address: *const UInt32) -> Int32 {{ operation(address{arguments}) }}
+            fn invoke<F: fn() -> Int32>(callback: F) -> Int32 {{ callback() }}
+        "#);
+        let accepted = errors(&format!(
+            "{declarations} static mut CALLBACK: fn(*const UInt32) -> Int32 = worker;"
+        ));
+        assert!(accepted.is_empty(), "{name}: {accepted:?}");
+        let impure = errors(&format!(
+            "{declarations} pure fn read(address: *const UInt32) -> Int32 {{ worker(address) }}"
+        ));
+        assert!(impure.iter().any(|error| error.contains("ImpurePureFunction")), "{name}: {impure:?}");
+        let suspending = errors(&format!(r#"{declarations}
+            fn use_worker(address: *const UInt32, next: async fn() -> Int32) -> Int32 {{
+                invoke(|| {{ let _ = worker(address); next() }})
+            }}"#));
+        assert!(suspending.iter().any(|error| {
+            error.contains("excludes {Async}") && error.contains("unrestricted")
+        }), "{name}: {suspending:?}");
+    }
+}
