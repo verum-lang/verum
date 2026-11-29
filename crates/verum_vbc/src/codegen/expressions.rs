@@ -13028,6 +13028,115 @@ impl VbcCodegen {
         }
     }
 
+    /// Construct the canonical growable owner using the element declaration,
+    /// including a type argument supplied to a generic caller.
+    fn compile_empty_list(
+        &mut self,
+        element: Option<&crate::types::TypeRef>,
+        capacity: Option<&Expr>,
+    ) -> CodegenResult<Reg> {
+        use crate::instruction::{CompareOp, LayoutProperty, MemSubOpcode};
+        use crate::types::TypeId;
+        let hint = capacity
+            .and_then(|expr| match &expr.kind {
+                ExprKind::Literal(lit) => match &lit.kind {
+                    LiteralKind::Int(value) => u16::try_from(value.value).ok(),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or(0);
+        let cap = capacity
+            .map(|expr| {
+                self.compile_expr(expr)
+                    .and_then(|value| value.or_internal("List capacity requires an integer value"))
+            })
+            .transpose()?;
+        let dst = self.ctx.alloc_temp();
+        let slots = Instruction::NewList {
+            dst,
+            capacity_hint: hint,
+        };
+        let emit_packed = |codegen: &mut Self| {
+            let n = cap.unwrap_or_else(|| {
+                let temporary = codegen.ctx.alloc_temp();
+                codegen.ctx.emit(Instruction::LoadI {
+                    dst: temporary,
+                    value: 16,
+                });
+                temporary
+            });
+            let mut operands = Vec::new();
+            Self::write_reg(&mut operands, dst.0);
+            Self::write_reg(&mut operands, n.0);
+            codegen.ctx.emit(Instruction::MemExtended {
+                sub_op: MemSubOpcode::NewByteList as u8,
+                operands,
+            });
+            if cap.is_none() {
+                codegen.ctx.free_temp(n);
+            }
+        };
+        match element {
+            Some(ty) if ty.is_generic() => {
+                // PackedArrayFormat includes only numeric scalars. Of its
+                // one-byte integers only the unsigned identity is a Byte.
+                let format = self.ctx.alloc_temp();
+                let one = self.ctx.alloc_temp();
+                let matched = self.ctx.alloc_temp();
+                let value_slots = self.ctx.new_label("list_value_slots");
+                let ready = self.ctx.new_label("list_allocated");
+                self.ctx.emit(Instruction::TypeLayout {
+                    dst: format,
+                    type_ref: ty.clone(),
+                    property: LayoutProperty::PackedArrayFormat,
+                });
+                self.ctx.emit(Instruction::LoadI { dst: one, value: 1 });
+                self.ctx.emit(Instruction::CmpI {
+                    op: CompareOp::Eq,
+                    dst: matched,
+                    a: format,
+                    b: one,
+                });
+                self.ctx
+                    .emit_forward_jump(&value_slots, |offset| Instruction::JmpNot {
+                        cond: matched,
+                        offset,
+                    });
+                self.ctx.emit(Instruction::TypeLayout {
+                    dst: matched,
+                    type_ref: ty.clone(),
+                    property: LayoutProperty::IsSigned,
+                });
+                self.ctx
+                    .emit_forward_jump(&value_slots, |offset| Instruction::JmpIf {
+                        cond: matched,
+                        offset,
+                    });
+                emit_packed(self);
+                self.ctx
+                    .emit_forward_jump(&ready, |offset| Instruction::Jmp { offset });
+                self.ctx.define_label(&value_slots);
+                self.ctx.emit(slots);
+                self.ctx.define_label(&ready);
+                for r in [matched, one, format] {
+                    self.ctx.free_temp(r);
+                }
+            }
+            Some(ty)
+                if crate::type_layout::numeric_identity_with(ty, |id| self.type_by_id(id))
+                    == Some(TypeId::U8) =>
+            {
+                emit_packed(self)
+            }
+            _ => self.ctx.emit(slots),
+        }
+        if let Some(cap) = cap {
+            self.ctx.free_temp(cap);
+        }
+        Ok(dst)
+    }
+
     fn compile_method_call(
         &mut self,
         receiver: &Expr,
@@ -13808,22 +13917,6 @@ impl VbcCodegen {
             return self.compile_variant_constructor_hinted(method.name.as_str(), args, Some(&owner));
         }
 
-        // Packed storage belongs to the canonical byte declaration. The
-        // lexical leaf `Byte` can also denote a user record or a caller's
-        // generic parameter; neither provides a concrete packed encoding.
-        // Keep the signature reference wrapper too: `&Byte` is a value slot.
-        let static_receiver_first_arg_is_byte = match &receiver.kind {
-            ExprKind::TypeExpr(ty) => match &ty.kind {
-                verum_ast::ty::TypeKind::Generic { args, .. } if args.len() == 1 => {
-                    matches!(&args[0], verum_ast::ty::GenericArg::Type(element)
-                        if self.explicit_type_witness(element, None)
-                            == Some(crate::types::TypeRef::Concrete(crate::types::TypeId::U8)))
-                }
-                _ => false,
-            },
-            _ => false,
-        };
-
         // Intercept `Q.of(x)` for quotient types (and any other type the
         // codegen has registered in `newtype_names` as a pass-through
         // carrier) — the quotient layer is compile-time only, so the
@@ -14060,125 +14153,33 @@ impl VbcCodegen {
         //
         // Deque constructors are selected declarations as well. In particular,
         // with_capacity must evaluate and reserve a runtime-provided capacity.
-        if method.name == "new"
-            && args.is_empty()
-            && let Some(ref tn) = static_receiver_type
-        {
-            if tn == type_names::LIST {
-                let dest = self.ctx.alloc_temp();
-                if static_receiver_first_arg_is_byte {
-                    // `List<Byte>::new()` → packed-byte list with
-                    // default capacity 16 (red-team §4 ergonomic
-                    // auto-routing).  Mirrors the runtime
-                    // `crate::instruction::MemSubOpcode::NewByteList = 0x06` path.
-                    let cap_reg = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::LoadI {
-                        dst: cap_reg,
-                        value: 16,
-                    });
-                    let mut operands = Vec::<u8>::new();
-                    Self::write_reg(&mut operands, dest.0);
-                    Self::write_reg(&mut operands, cap_reg.0);
-                    self.ctx.emit(Instruction::MemExtended {
-                        sub_op: 0x06,
-                        operands,
-                    });
-                    self.ctx.free_temp(cap_reg);
-                } else {
-                    self.ctx.emit(Instruction::NewList { dst: dest , capacity_hint: 0 });
-                }
-                return Ok(Some(dest));
-            }
-            if tn == type_names::SET {
-                let dest = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::NewSet { dst: dest , capacity_hint: 0 });
-                return Ok(Some(dest));
+        let constructor = (method.name == "new" && args.is_empty())
+            || (method.name == "with_capacity" && args.len() == 1);
+        if constructor && static_receiver_type.as_deref() == Some(type_names::LIST) {
+            let expected = self.ctx.expected_value_type.as_ref();
+            let owner = match &receiver.kind {
+                ExprKind::TypeExpr(ty) => self.explicit_type_witness(ty, expected),
+                _ => None,
+            };
+            let canonical = |id| self.declared_runtime_carrier(id)
+                == Some(verum_common::well_known_types::WellKnownType::List);
+            if owner.as_ref().and_then(crate::types::TypeRef::base_type_id).is_none_or(canonical) {
+                let element = owner.as_ref().or(expected).and_then(|owner| match owner {
+                    crate::types::TypeRef::Instantiated { base, args } if canonical(*base) => args.first().cloned(),
+                    _ => None,
+                });
+                return self.compile_empty_list(element.as_ref(), args.first()).map(Some);
             }
         }
-
-        // `List.with_capacity(n)` / `Map.with_capacity(n)` /
-        // `Set.with_capacity(n)` — the stdlib's compiled-function form
-        // returns a flat record (raw ptr + len/cap fields) that is NOT
-        // wired to the interpreter's TypeId::LIST handlers, so later
-        // `push`/`len`/`[i]` panic or silently read garbage
-        // (`len() = 51173805664` in the wild). Map the constructor to
-        // the same `NewList` / `NewMap` / `NewSet` opcodes used for
-        // `<Collection>.new()` and drop the capacity argument — our
-        // heap auto-grows, so the hint has no runtime effect.
-        if method.name == "with_capacity"
-            && args.len() == 1
-            && let Some(ref tn) = static_receiver_type
-        {
-            // `List<Byte>::with_capacity(N)` → packed-byte list with
-            // honoured capacity (red-team §4 ergonomic auto-routing).
-            // Routes to `crate::instruction::MemSubOpcode::NewByteList = 0x06` rather than
-            // `NewList`, so the heap actually allocates a
-            // `[u8; cap]` backing instead of a Value-per-element one.
-            if tn == type_names::LIST && static_receiver_first_arg_is_byte {
-                let cap_reg = self.compile_expr(&args[0])?.ok_or_else(|| {
-                    CodegenError::internal(
-                        "List<Byte>::with_capacity arg has no value",
-                    )
-                })?;
-                let dest = self.ctx.alloc_temp();
-                let mut operands = Vec::<u8>::new();
-                Self::write_reg(&mut operands, dest.0);
-                Self::write_reg(&mut operands, cap_reg.0);
-                self.ctx.emit(Instruction::MemExtended {
-                    sub_op: 0x06,
-                    operands,
-                });
-                self.ctx.free_temp(cap_reg);
-                return Ok(Some(dest));
+        if constructor && static_receiver_type.as_deref() == Some(type_names::SET) {
+            if let Some(capacity) = args.first()
+                && let Some(value) = self.compile_expr(capacity)?
+            {
+                self.ctx.free_temp(value);
             }
-            // Map intentionally omitted from this intercept — see the
-            // matching note at the `.new()` intercept above.  Map's
-            // stdlib `with_capacity` body constructs the 4-field
-            // record AND seeds the entries-table allocation; the
-            // legacy `NewMap` path produces an incompatible 3-field
-            // canonical layout.
-            let opcode = if tn == type_names::LIST {
-                Some(Instruction::NewList { dst: Reg(0) , capacity_hint: 0 })
-            } else if tn == type_names::SET {
-                Some(Instruction::NewSet { dst: Reg(0) , capacity_hint: 0 })
-
-            } else {
-                None
-            };
-            if let Some(template) = opcode {
-                // Honour a compile-time-constant capacity (the dominant form
-                // `with_capacity(32)`) as a real reservation: a constant in the
-                // encodable `u16` range becomes `NewList`'s `capacity_hint`, so
-                // both the interpreter (`handle_new_list`) and AOT
-                // (`lower_new_list_with_capacity`) report `capacity() >= n` and
-                // avoid reallocation through the first n pushes — the
-                // `with_capacity` contract. A non-constant / out-of-range
-                // capacity keeps the hint at 0 (the heap auto-grows; capacity is
-                // advisory). Only List honours the hint here.
-                let const_cap: u16 = if let ExprKind::Literal(lit) = &args[0].kind
-                    && let LiteralKind::Int(int_lit) = &lit.kind
-                    && int_lit.value >= 1
-                    && int_lit.value <= u16::MAX as i128
-                {
-                    int_lit.value as u16
-                } else {
-                    0
-                };
-                // Evaluate the capacity arg for its side effects
-                // (matches the compiled stdlib's observable behaviour),
-                // then drop it.
-                if let Some(cap_reg) = self.compile_expr(&args[0])? {
-                    self.ctx.free_temp(cap_reg);
-                }
-                let dest = self.ctx.alloc_temp();
-                let instr = match template {
-                    Instruction::NewList { .. } => Instruction::NewList { dst: dest , capacity_hint: const_cap },
-                    Instruction::NewSet { .. } => Instruction::NewSet { dst: dest , capacity_hint: 0 },
-                    other => other,
-                };
-                self.ctx.emit(instr);
-                return Ok(Some(dest));
-            }
+            let dst = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::NewSet { dst, capacity_hint: 0 });
+            return Ok(Some(dst));
         }
 
         // Generic static-method dispatch on a typed receiver: route `Foo.method` or

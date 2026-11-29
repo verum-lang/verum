@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use verum_fast_parser::Parser;
 use verum_vbc::{codegen::VbcCodegen, interpreter::Interpreter, module::VbcModule};
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
 
 fn compile(source: &str) -> VbcModule {
     let ast = Parser::new(source).parse_module().expect("source grammar");
@@ -66,23 +68,46 @@ fn a_reference_to_byte_is_a_value_slot_not_a_packed_byte() {
     assert_eq!(stride("", "&Byte", "new()"), 8);
 }
 #[test]
-fn generic_parameter_named_byte_does_not_select_a_concrete_encoding() {
-    let module = compile("fn construct<Byte>() -> List<Byte> { List<Byte>.new() }");
-    let function = module
-        .functions
-        .iter()
-        .find(|f| module.get_string(f.name) == Some("construct"))
-        .unwrap();
-    let body = &module.bytecode[function.bytecode_offset as usize
-        ..(function.bytecode_offset + function.bytecode_length) as usize];
-    let ops = verum_vbc::bytecode::decode_instructions(body).unwrap();
-    assert!(
-        !ops.iter().any(|op| matches!(
-            op,
-            verum_vbc::instruction::Instruction::MemExtended { sub_op: 0x06, .. }
-        )),
-        "unresolved parameter became canonical Byte: {ops:?}"
-    );
+fn generic_allocation_uses_the_actual_element_even_when_the_parameter_is_named_byte() {
+    let source = r#"
+        mount core.collections.list.List;
+        module alternate { public type Byte is { number: Int }; }
+        static mut CALLS: Int = 0;
+        fn requested_size() -> Int { unsafe { CALLS = CALLS + 1; } 40 }
+        fn fresh<Byte>() -> List<Byte> { List<Byte>.new() }
+        fn reserved<Byte>() -> List<Byte> { List<Byte>.with_capacity(requested_size()) }
+        fn widths<T>() -> Int {
+            let a = fresh<T>();
+            let b = reserved<T>();
+            @intrinsic("list_storage_stride", a) * 10 + @intrinsic("list_storage_stride", b)
+        }
+        fn probe() -> Int {
+            if widths<Byte>() != 11 || widths<Int8>() != 88 { return 1; }
+            if widths<alternate.Byte>() != 88 || widths<&Byte>() != 88 { return 2; }
+            let values: List<Byte> = reserved<Byte>();
+            if values.capacity() < 40 { return 1000 + values.capacity(); }
+            if unsafe { CALLS } != 5 { return 10 + unsafe { CALLS }; }
+            73
+        }
+    "#;
+    let list = selected_stdlib::source_unit("collections/list.vr", "List List<T>.capacity", 1);
+    let client = Parser::new(source).parse_module().unwrap();
+    let units = [&list, &client];
+    let mut generator = VbcCodegen::new();
+    generator.initialize();
+    generator.collect_unit_declarations(&units).unwrap();
+    generator.resolve_pending_imports();
+    generator.compile_unit_items(&units, verum_vbc::codegen::ItemFailurePolicy::Strict).unwrap();
+    let module = generator.finalize_module().unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for image in [module, verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()] {
+        let probe = image.find_function_by_name("probe").unwrap();
+        let open = image.find_function_by_name("fresh").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(probe).unwrap().try_as_i64(), Some(73));
+        assert!(vm.execute_function(open).is_err(), "open parameter needs an actual type witness");
+    }
 }
 #[test]
 fn alias_of_nominal_byte_does_not_acquire_packed_storage() {
