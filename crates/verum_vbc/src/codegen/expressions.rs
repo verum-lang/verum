@@ -1848,10 +1848,11 @@ impl VbcCodegen {
         }
         // A leaf supplies ownership once, while its binding is in scope.
         // Parentheses and control flow forward demand to that leaf.
+        let persistent = Self::named_place_binding(expr).is_some_and(|name| self.static_place_slot(name).is_some());
         let projection = matches!(expr.kind, ExprKind::Field { .. } | ExprKind::TupleIndex { .. }
             | ExprKind::Index { .. } | ExprKind::Unary { op: UnOp::Deref, .. });
         let branch = matches!(demand, ResultDemand::Branch { .. });
-        if (projection && (branch || demand.is_callable_return()))
+        if ((projection || persistent) && (branch || demand.is_callable_return()))
             || (branch && matches!(expr.kind, ExprKind::Path(_))) {
             let declared = self.copy_source_type(expr, reg, start, self.ctx.instructions.len());
             reg = self.receive_owned_place(expr, reg, declared.as_ref(), demand)?;
@@ -26057,12 +26058,16 @@ impl VbcCodegen {
                             .or_internal("field value has no value")?
                     }
                 } else {
-                    self.ctx.get_var_reg(&field.name.name)?
+                    self.compile_simple_path(&PathSegment::Name(field.name.clone()))?
+                        .or_internal("shorthand field has no value")?
                 };
 
                 let copy_type = match &field.value {
                     Some(expr) => self.copy_source_type(expr, value_reg, copy_start, self.ctx.instructions.len()),
-                    None => self.declared_named_binding_type(field.name.name.as_str(), value_reg),
+                    None => match self.static_place_slot(&field.name.name) {
+                        Some(slot) => self.static_cell_type(slot),
+                        None => self.declared_named_binding_type(field.name.name.as_str(), value_reg),
+                    },
                 };
                 self.pop_field_type_context(saved_field_type);
 
@@ -26090,7 +26095,7 @@ impl VbcCodegen {
                     // Shorthand (`Point { x, y }`) names its source
                     // without an expression node.
                     None => self
-                        .copies_from_named_place(field.name.name.as_str(), value_reg),
+                        .named_place_requires_copy(&field.name.name, value_reg, copy_type.as_ref(), field.span)?,
                 };
                 let stored = if let Some(ty) = generic {
                     self.emit_generic_value_handoff(value_reg, ty, true)
@@ -27892,15 +27897,8 @@ impl VbcCodegen {
             _ => return Ok(None),
         };
 
-        // The name must be a registered `static mut` slot.  Local
-        // variables, function parameters, and ordinary const-statics
-        // never enter `thread_local_vars`, so the lookup cleanly
-        // disambiguates without a separate predicate.
-        //
-        // FN-LOCAL-STATIC-ONCE-1: route through the scope-aware
-        // `is_thread_local` (not a raw map get) so `&STATIC` inside the
-        // declaring fn resolves the hoisted `<fn>$static$<name>` cell.
-        let slot = match self.ctx.is_thread_local(&name) {
+        // Address-taking follows the lexical binding used by ordinary reads.
+        let slot = match self.static_place_slot(&name) {
             Some(slot) => slot,
             None => return Ok(None),
         };

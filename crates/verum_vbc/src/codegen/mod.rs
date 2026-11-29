@@ -750,6 +750,11 @@ impl ResultDemand {
 
 type ConstantScope = std::sync::Arc<std::collections::HashMap<String, FunctionInfo>>;
 
+enum StaticCellType {
+    Source { owner: String, ty: verum_ast::Type },
+    Archived(crate::types::TypeRef),
+}
+
 struct PendingConstant {
     name: String,
     expr: verum_ast::Expr,
@@ -1308,8 +1313,9 @@ pub struct VbcCodegen {
     static_init_functions: Vec<FunctionId>,
 
     /// Pending @thread_local static initializations.
-    /// Retain the declaration type and owner until the initializer is lowered.
-    pending_tls_inits: Vec<(String, verum_ast::Expr, u16, verum_ast::Type, Option<String>)>,
+    pending_tls_inits: Vec<(String, verum_ast::Expr, u16, Option<String>)>,
+    /// A cell keeps its declared ownership and full type application after initialization.
+    static_cell_types: std::collections::HashMap<u16, StaticCellType>,
     collecting_declaration_interface: bool,
     /// Callable contracts retained from actual source or imported declarations.
     declared_callable_descriptors: Map<FunctionId, FunctionDescriptor>,
@@ -2612,6 +2618,7 @@ impl VbcCodegen {
             static_init_functions: Vec::new(),
             // Pending @thread_local static initializations
             pending_tls_inits: Vec::new(),
+            static_cell_types: Default::default(),
             collecting_declaration_interface: false,
             declared_callable_descriptors: Map::new(),
             declared_function_value_families: Map::new(),
@@ -10450,8 +10457,7 @@ impl VbcCodegen {
                     // Queue the init expression: compile_pending_tls_inits
                     // emits `__tls_init_<mangled>` and registers it in
                     // static_init_functions → module.global_ctors.
-                    self.pending_tls_inits
-                        .push((mangled, static_decl.value.clone(), slot, static_decl.ty.clone(), self.ctx.current_source_module.clone()));
+                    self.queue_static_cell(mangled, slot, static_decl);
                 } else if is_thread_local {
                     // Assign a TLS slot for this variable
                     let name = static_decl.name.name.to_string();
@@ -10516,8 +10522,7 @@ impl VbcCodegen {
                     }
 
                     // Queue the init expression for compilation as a TLS initializer
-                    self.pending_tls_inits
-                        .push((name, static_decl.value.clone(), slot, static_decl.ty.clone(), self.ctx.current_source_module.clone()));
+                    self.queue_static_cell(name, slot, static_decl);
                 } else {
                     self.register_constant_with_value(
                         &static_decl.name.name,
@@ -16936,6 +16941,30 @@ impl VbcCodegen {
         }
     }
 
+    fn queue_static_cell(&mut self, name: String, slot: u16, declaration: &verum_ast::decl::StaticDecl) {
+        let owner = self.ctx.current_source_module.as_deref().unwrap_or_else(|| self.source_module_root()).to_owned();
+        self.static_cell_types.insert(slot, StaticCellType::Source { owner, ty: declaration.ty.clone() });
+        self.pending_tls_inits.push((name, declaration.value.clone(), slot, self.ctx.current_source_module.clone()));
+    }
+
+    fn static_cell_type(&self, slot: u16) -> Option<crate::types::TypeRef> {
+        match self.static_cell_types.get(&slot)? {
+            StaticCellType::Archived(ty) => Some(ty.clone()),
+            StaticCellType::Source { owner, ty } => self.semantic_formal_type_in_declaration(
+                ty, &Default::default(), &[], &Default::default(), &formal_parameters::DeclarationTypeScope {
+                    owner, substitution: &Default::default(), receiver: None,
+                }),
+        }
+    }
+
+    /// Use the same precedence as a value path: lexical names shadow persistent cells.
+    fn static_place_slot(&self, name: &str) -> Option<u16> {
+        if self.ctx.lookup_var(name).is_some() || self.current_source_substitution.get(name).is_some() {
+            return None;
+        }
+        self.ctx.is_thread_local(name)
+    }
+
     /// Compiles pending @thread_local static initializations.
     ///
     /// Each @thread_local static gets an init function that:
@@ -16946,7 +16975,7 @@ impl VbcCodegen {
     fn compile_pending_tls_inits(&mut self) -> CodegenResult<()> {
         let mut tls_inits = std::mem::take(&mut self.pending_tls_inits).into_iter();
 
-        while let Some((name, init_expr, slot, declared_type, source_module)) = tls_inits.next() {
+        while let Some((name, init_expr, slot, source_module)) = tls_inits.next() {
             let saved_source_module = std::mem::replace(&mut self.ctx.current_source_module, source_module.clone());
             let init_name = format!("__tls_init_{}", name);
             let func_id = FunctionId(self.next_func_id);
@@ -16957,11 +16986,17 @@ impl VbcCodegen {
 
             // The annotation belongs to this static, even when a different
             // module was compiled between registration and deferred lowering.
-            let type_name = Self::extract_type_name_from_ast(&declared_type);
+            let Some(StaticCellType::Source { ty, .. }) = self.static_cell_types.get(&slot) else {
+                return Err(CodegenError::internal(format!("missing source declaration for static cell {name}")));
+            };
+            let type_name = Self::extract_type_name_from_ast(ty);
             let saved_disambig = self.ctx.push_disambig_context(Some(type_name.clone()));
-            self.ctx.current_return_type_full = Some(type_name);
-            self.ctx.expected_value_type = self.semantic_formal_type(&declared_type, &Default::default(), &[]);
-            let initialized = self.compile_expr(&init_expr);
+            self.ctx.current_return_type_full = Some(type_name.clone());
+            let result_type = self.semantic_formal_type(ty, &Default::default(), &[]);
+            self.ctx.expected_value_type = result_type.clone();
+            let initialized = self.compile_expr(&init_expr).and_then(|value| value.map(|reg|
+                self.copy_place_if_needed(&init_expr, reg, result_type.as_ref())
+            ).transpose());
             self.ctx.pop_disambig_context(saved_disambig);
             self.ctx.current_return_type_full = None;
             let initialized = match initialized {
@@ -16978,7 +17013,7 @@ impl VbcCodegen {
                     // keep the failed declaration, unvisited tail and any
                     // newly queued initializers in their original order.
                     let added = std::mem::take(&mut self.pending_tls_inits);
-                    self.pending_tls_inits.push((name, init_expr, slot, declared_type, source_module));
+                    self.pending_tls_inits.push((name, init_expr, slot, source_module));
                     self.pending_tls_inits.extend(tls_inits);
                     self.pending_tls_inits.extend(added);
                     return Err(error);
@@ -17032,7 +17067,6 @@ impl VbcCodegen {
                     });
                     self.ctx.free_temp(addr_reg);
                 }
-                // Return unit
                 self.ctx.emit(Instruction::Ret { value: result_reg });
             } else {
                 let nil_reg = self.ctx.alloc_temp();
@@ -17040,7 +17074,11 @@ impl VbcCodegen {
                 self.ctx.emit(Instruction::Ret { value: nil_reg });
             }
 
-            let (descriptor, instructions) = self.finish_initializer(&init_name, func_id);
+            let (mut descriptor, instructions) = self.finish_initializer(&init_name, func_id);
+            if let Some(ty) = result_type {
+                descriptor.return_type = ty;
+                descriptor.return_type_name = Some(StringId(self.intern_string(&type_name)));
+            }
             let vbc_func = VbcFunction::new(descriptor, instructions);
             self.push_function_dedup(vbc_func);
 
@@ -26501,6 +26539,10 @@ impl VbcCodegen {
                             let user_slot =
                                 self.ctx.register_thread_local(archive_name) as i64;
                             tls_slot_remap.insert(archive_slot, user_slot);
+                            if archive_desc.return_type_name.is_some() {
+                                let ty = remap_type_ref_archive(&archive_desc.return_type, &type_id_remap);
+                                self.static_cell_types.insert(user_slot as u16, StaticCellType::Archived(ty));
+                            }
 
                             // If the val we're about to store originated
                             // from a record `New { type_id }`, recover

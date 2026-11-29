@@ -234,6 +234,9 @@ impl VbcCodegen {
                     if let Some((witness, domain)) = self.current_source_substitution.get_value(name) {
                         return witness.semantic.then(|| domain.clone());
                     }
+                    if let Some(slot) = self.static_place_slot(name) {
+                        return self.static_cell_type(slot);
+                    }
                 }
                 self.constant_expression_result(expr)
             }

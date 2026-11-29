@@ -31,6 +31,90 @@ fn execute(source: &str) -> i64 {
 }
 
 #[test]
+fn a_static_record_retains_its_nested_storage_across_owned_uses() {
+    let source = r#"
+        type Leaf is { value: Int };
+        type Header<T> is { nested: T };
+        type Snapshot is { ORIGINAL: Header<Leaf> };
+        static ORIGINAL: Header<Leaf> = Header { nested: Leaf { value: 73 } };
+        static SAVED: Header<Leaf> = ORIGINAL;
+        fn alter(mut input: Header<Leaf>) -> Int { input.nested.value = 7; input.nested.value }
+        fn snapshot() -> Header<Leaf> { ORIGINAL }
+        fn shadow(ORIGINAL: Int) -> Int { let observed = &ORIGINAL; *observed }
+        fn main() -> Int {
+            if alter(ORIGINAL) != 7 || ORIGINAL.nested.value != 73 { return -1; }
+            let mut saved = snapshot();
+            saved.nested.value = 9;
+            let mut shorthand = Snapshot { ORIGINAL };
+            shorthand.ORIGINAL.nested.value = 17;
+            let mut other = ORIGINAL;
+            other.nested.value = 11;
+            if saved.nested.value != 9 || other.nested.value != 11 || shadow(13) != 13 { return -2; }
+            if alter(SAVED) != 7 || SAVED.nested.value != 73 { return -3; }
+            ORIGINAL.nested.value
+        }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let product = VbcCodegen::new().compile_module(&ast).unwrap();
+    for module in declared_list::source_and_wire(product) {
+        let initializer = module.find_function_by_name("__tls_init_ORIGINAL").unwrap();
+        assert!(matches!(module.get_function(initializer).unwrap().return_type, TypeRef::Instantiated { .. }));
+        let main = module.find_function_by_name("main").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(main).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
+fn imported_static_cells_use_the_relocated_declaration_for_owned_calls() {
+    use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy};
+    let mut producer = VbcCodegen::with_config(CodegenConfig::new("provider"));
+    let source = Parser::new(r#"
+        module provider;
+        public type Leaf is { value: Int };
+        public type Cell<T> is { item: T };
+        public static ORIGINAL: Cell<Leaf> = Cell { item: Leaf { value: 73 } };
+    "#).parse_module().unwrap();
+    let source = producer.compile_module(&source).unwrap();
+    let library = deserialize_module(&serialize_module(&source).unwrap()).unwrap();
+    let app = Parser::new(r#"
+        module app;
+        mount provider.{Cell, Leaf, ORIGINAL};
+        fn alter(mut cell: Cell<Leaf>) -> Int { cell.item.value = 7; cell.item.value }
+        fn probe() -> Int { if alter(ORIGINAL) == 7 { ORIGINAL.item.value } else { 0 } }
+    "#).parse_module().unwrap();
+    let mut consumer = VbcCodegen::with_config(CodegenConfig::new("app"));
+    let mut exports = verum_vbc::codegen::SourceExports::default();
+    producer.publish_source_exports(&mut exports);
+    consumer.set_source_exports(std::sync::Arc::new(exports));
+    consumer.import_functions(&producer.export_functions());
+    consumer.import_archive_module_types(&library);
+    let ids = library.functions.iter().map(|f| (f.id.0, f.id)).collect();
+    consumer.merge_archive_function_bodies(&library, &ids);
+    consumer.collect_unit_declarations(&[&app]).unwrap();
+    consumer.compile_unit_items(&[&app], ItemFailurePolicy::Strict).unwrap();
+    for module in declared_list::source_and_wire(consumer.finalize_module_from_state().unwrap()) {
+        let probe = module.find_function_by_name("app.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(probe).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
+fn a_static_exclusive_record_cannot_be_transferred_by_value() {
+    let ast = Parser::new(r#"
+        type affine Ticket is { value: Int };
+        static ORIGINAL: Ticket = Ticket { value: 73 };
+        fn use_ticket(ticket: Ticket) -> Int { ticket.value }
+        fn main() -> Int { use_ticket(ORIGINAL) }
+    "#).parse_module().unwrap();
+    let err = VbcCodegen::new().compile_module(&ast).expect_err("cell retains ownership");
+    assert!(err.to_string().contains("exclusive borrowed owner"), "{err}");
+}
+
+#[test]
 fn owned_record_fields_survive_an_independent_nested_mutation() {
     assert_eq!(execute(r#"
         type Leaf is { value: Int };

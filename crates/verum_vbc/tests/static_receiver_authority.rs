@@ -110,35 +110,15 @@ fn function_local_static_uses_its_scoped_value_identity() {
 }
 #[test]
 fn field_of_static_is_a_value_receiver_chain() {
-    let (module, entry) = value_receiver_module(
+    // The sentinel distinguishes the selected field from the receiver's first
+    // word. Both indirect and devirtualized calls must use the declared method.
+    verify_receiver(
         r#"
-type Holder is { inner: Cell };
-static HOLDER: Holder = Holder { inner: Cell { value: 7 } };
+type Holder is { other: Cell, inner: Cell };
+static HOLDER: Holder = Holder { other: Cell { value: 29 }, inner: Cell { value: 7 } };
 fn probe() -> Int { HOLDER.inner.read() }
 "#,
     );
-    let body = module
-        .get_function(entry)
-        .unwrap()
-        .instructions
-        .as_ref()
-        .unwrap();
-    // This checks the flattener's boundary: dispatch consumes the extracted
-    // field value. Exact field-method qualification is a separate producer fact.
-    let field = body
-        .iter()
-        .find_map(|op| match op {
-            Instruction::GetF { dst, .. } => Some(*dst),
-            _ => None,
-        })
-        .expect("the static's field must actually be evaluated");
-    assert!(
-        body.iter().any(|op| matches!(op,
-            Instruction::CallM { receiver, .. } if *receiver == field
-        )),
-        "call must receive the extracted field: {body:?}"
-    );
-    assert_eq!(execute_static(module, entry), 7);
 }
 #[test]
 fn ordinary_local_receiver_keeps_its_existing_precedence() {

@@ -526,7 +526,15 @@ impl super::VbcCodegen {
             }
             return Ok(source);
         }
-        if self.parameter_ownership(parameter.as_ref(), written)? != ParameterOwnership::Value {
+        let convention = self.parameter_ownership(parameter.as_ref(), written).map_err(|cause| {
+            let name = self.declared_callable_descriptors.get(&callable.id)
+                .and_then(|declaration| self.ctx.strings.get(declaration.name.0 as usize))
+                .map(String::as_str).unwrap_or("<unknown>");
+            super::CodegenError::with_span(super::CodegenErrorKind::InvalidSourceSignature(format!(
+                "{name} parameter {} of {}: {cause}", index + 1, callable.param_count,
+            )), argument.span)
+        })?;
+        if convention != ParameterOwnership::Value {
             return Ok(source);
         }
         self.emit_declared_call_argument(parameter.as_ref(), argument, source, actual)
@@ -668,7 +676,7 @@ impl super::VbcCodegen {
     ) {
         use verum_ast::{ExprKind, UnOp};
         let named = Self::named_place_binding(expr)
-            .is_some_and(|name| self.ctx.lookup_var(name).is_some());
+            .is_some_and(|name| self.ctx.lookup_var(name).is_some() || self.static_place_slot(name).is_some());
         let projection = !self.is_declared_unit_constructor_value(Self::normalized_place(expr))
             && matches!(&Self::normalized_place(expr).kind,
             ExprKind::Field { .. } | ExprKind::TupleIndex { .. } | ExprKind::Index { .. }
@@ -730,7 +738,7 @@ impl super::VbcCodegen {
         self.copy_place_if_needed(expr, value, declared)
     }
 
-    fn copy_place_if_needed(
+    pub(super) fn copy_place_if_needed(
         &mut self, expr: &verum_ast::Expr, value: Reg, declared: Option<&TypeRef>,
     ) -> super::CodegenResult<Reg> {
         Ok(if let Some(ty) = self.generic_named_place(expr, value) {

@@ -397,17 +397,7 @@ impl VbcCodegen {
         match &Self::normalized_place(init).kind {
             ExprKind::Path(_) => {
                 let Some(name) = Self::named_place_binding(init) else { return Ok(false); };
-                if !self.copies_from_named_place(name, reg) { return Ok(false); }
-                if self.ctx.lookup_var(name).is_some_and(|binding| binding.pattern_alias.is_some())
-                    && let Some(ty) = ty
-                    && matches!(self.value_resource_discipline(ty),
-                        verum_common::ResourceDiscipline::Affine | verum_common::ResourceDiscipline::Linear)
-                {
-                    return Err(CodegenError::with_span(super::error::CodegenErrorKind::UnsupportedExpr(
-                        "a pattern binding cannot transfer an exclusive value still owned by the scrutinee".into()
-                    ), init.span));
-                }
-                Ok(true)
+                self.named_place_requires_copy(name, reg, ty, init.span)
             }
             ExprKind::Field { .. } | ExprKind::TupleIndex { .. } | ExprKind::Index { .. }
                 | ExprKind::Unary { op: UnOp::Deref, .. } => {
@@ -418,6 +408,31 @@ impl VbcCodegen {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Explicit names and shorthand fields have the same ownership boundary.
+    pub(super) fn named_place_requires_copy(
+        &self, name: &str, reg: Reg, ty: Option<&crate::types::TypeRef>, span: verum_ast::Span,
+    ) -> CodegenResult<bool> {
+        if let Some(slot) = self.static_place_slot(name) {
+            let declared = self.static_cell_type(slot).ok_or_else(|| CodegenError::with_span(
+                super::error::CodegenErrorKind::InvalidSourceSignature(format!(
+                    "copying static cell `{name}` requires its declared type"
+                )), span,
+            ))?;
+            return self.borrowed_value_needs_copy(&declared, span);
+        }
+        if !self.copies_from_named_place(name, reg) { return Ok(false); }
+        if self.ctx.lookup_var(name).is_some_and(|binding| binding.pattern_alias.is_some())
+            && let Some(ty) = ty
+            && matches!(self.value_resource_discipline(ty),
+                verum_common::ResourceDiscipline::Affine | verum_common::ResourceDiscipline::Linear)
+        {
+            return Err(CodegenError::with_span(super::error::CodegenErrorKind::UnsupportedExpr(
+                "a pattern binding cannot transfer an exclusive value still owned by the scrutinee".into()
+            ), span));
+        }
+        Ok(true)
     }
 
     /// Both written dereferences and implicit value assignments preserve the
@@ -445,7 +460,7 @@ impl VbcCodegen {
     /// The same question asked about a NAME rather than an expression —
     /// record shorthand (`Point { x, y }`) names its source without an
     /// expression node to inspect.
-    pub(super) fn copies_from_named_place(&self, name: &str, reg: Reg) -> bool {
+    fn copies_from_named_place(&self, name: &str, reg: Reg) -> bool {
         if self.ctx.lookup_var(name).is_none()
             || self.ctx.reference_bindings.contains(name)
             || self.ctx.is_raw_pointer(reg)
