@@ -697,6 +697,8 @@ impl VbcCodegen {
                 literal
             } else if let Some(actual) = captured.and_then(|arguments| arguments.get(index)).and_then(Option::as_ref) {
                 Some(actual.clone())
+            } else if expected.is_some() && matches!(Self::normalized_place(arg).kind, ExprKind::Record { base: None, .. }) {
+                self.constructor_declaration(arg, expected.as_ref(), None, 0)
             } else if matches!(
                 Self::normalized_place(arg).kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. }
                     | ExprKind::Array(verum_ast::ArrayExpr::List(_))

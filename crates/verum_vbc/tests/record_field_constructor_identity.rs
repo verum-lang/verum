@@ -182,3 +182,36 @@ fn probe() -> Int {{
     });
     assert_eq!(run_module(&ast), 42);
 }
+
+#[test]
+fn a_bound_generic_operand_selects_the_declared_record_variant_and_checks_its_fields() {
+    let definitions = r#"
+type Command is Stop { ack: Int } | Open;
+type Pipe<T> is { initial: T };
+implement<T> Pipe<T> { fn send(&self, value: T) -> T { value } }
+"#;
+    let positive = format!(r#"{definitions}
+fn probe() -> Int {{
+    let pipe: Pipe<Command> = Pipe {{ initial: Command.Open }};
+    match pipe.send(Stop {{ ack: 73 }}) {{ Command.Stop {{ ack }} => ack, _ => 0 }}
+}}
+"#);
+    assert_eq!(run(&positive), 73);
+
+    for (other, argument) in [
+        ("", "Command.Stop { ack: false }"),
+        ("type Other is Stop { ack: Int } | Closed;", "Other.Stop { ack: 73 }"),
+    ] {
+        let source = format!(r#"{definitions}
+{other}
+fn probe() -> Command {{
+    let pipe: Pipe<Command> = Pipe {{ initial: Command.Open }};
+    pipe.send({argument})
+}}
+"#);
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let error = VbcCodegen::with_config(CodegenConfig::new("codec").with_strict_codegen())
+            .compile_module(&ast).expect_err("operand must match the selected nominal and its fields");
+        assert!(error.to_string().contains("source argument evidence"), "{argument}: {error}");
+    }
+}
