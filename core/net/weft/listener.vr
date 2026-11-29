@@ -56,6 +56,8 @@ mount core.sync.atomic.{AtomicBool, AtomicInt, MemoryOrdering};
 mount core.net.weft.handler.{Handler};
 mount core.net.weft.connection.{serve_http1, ConnectionConfig};
 mount core.net.weft.transport.WeftTransport;
+mount core.net.tls.TlsConfig;
+mount core.net.weft.tls.TlsHttp1Runner;
 mount core.net.weft.io_uring_accept.{IoUringAcceptConfig};
 // Reached through ambient visibility rather than a request
 // until now (T0780 census).
@@ -578,5 +580,15 @@ implement<H: Handler + Send + Sync + 'static> Server<H> {
             config.connection.clone(),
         );
         accept_connections(listener, config, &runner.token, &*runner.draining, runner.clone()).await
+    }
+
+    /// Accept TLS connections until the server is drained or cancelled.
+    public async fn serve_tls(self, tls: TlsConfig) -> Result<(), Text> {
+        if !tls.is_server() { return Result.Err("serve_tls requires a server TlsConfig"); }
+        let Server { listener, app, config, token, draining } = self;
+        let runner = TlsHttp1Runner.new(
+            app, token, draining, config.connection.clone(), tls,
+        );
+        runner.serve(listener, config).await
     }
 }
