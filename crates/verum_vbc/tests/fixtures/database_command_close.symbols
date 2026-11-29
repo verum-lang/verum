@@ -1,6 +1,7 @@
 database/common/error.vr DbError AdapterId AdapterSpecific AdapterSpecific.new AdapterSpecific.code SqlState ConnectionErrorKind DecodeFault EncodeFault TimeoutPhase PoolErrorKind AuthErrorKind
 database/common/actor.vr ShutdownFailure ShutdownFailure.operation finish_shutdown
-async/channel.vr RecvError OneshotInner OneshotSender OneshotReceiver close_oneshot oneshot OneshotSender<T>.send Drop@OneshotSender<T>.drop Drop@OneshotReceiver<T>.drop Future@OneshotReceiver<T>.poll
+async/channel.vr Receiver<T>.recv RecvError OneshotInner OneshotSender OneshotReceiver close_oneshot oneshot OneshotSender<T>.send Drop@OneshotSender<T>.drop Drop@OneshotReceiver<T>.drop Future@OneshotReceiver<T>.poll
 collections/mod.vr List
 text/text.vr Text Text.new Clone@Text.clone Text.from
 intrinsics/runtime/text.vr text_copy text_adopt_owned
+base/result.vr Result<T,E>.is_err

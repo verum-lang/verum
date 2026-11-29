@@ -108,8 +108,13 @@ fn connection_clones_keep_session_identity_and_report_closed_requests() {
             ],
         );
         joined_task::check_both_images(
-            module,
+            module.clone(),
             &format!("core.database.{family}.async_connection.probe_connection_shutdown"),
+            73,
+        );
+        joined_task::check_both_images(
+            module,
+            &format!("core.database.{family}.async_connection.probe_command_reply"),
             73,
         );
     }

@@ -277,17 +277,17 @@ implement<T> ChannelInner<T> {
     }
 
     fn try_take(&self) -> Result<T, TryRecvError> {
-        let event: Maybe<T> = {
-            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
-            let event: Maybe<T> = state.queue.pop_front();
-            if event.is_none() && self.closed.load(MemoryOrdering.Acquire) {
-                return Result.Err(TryRecvError.Disconnected);
+        let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+        match state.queue.pop_front() {
+            Maybe.Some(value) => {
+                drop(state);
+                self.slots_freed(1);
+                Result.Ok(value)
             }
-            event
-        };
-        match event {
-            Maybe.Some(value) => { self.slots_freed(1); Result.Ok(value) },
-            Maybe.None => Result.Err(TryRecvError.Empty),
+            Maybe.None => {
+                if self.closed.load(MemoryOrdering.Acquire) { Result.Err(TryRecvError.Disconnected) }
+                else { Result.Err(TryRecvError.Empty) }
+            }
         }
     }
 

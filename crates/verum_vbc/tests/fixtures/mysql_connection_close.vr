@@ -13,3 +13,17 @@ async fn probe_connection_shutdown() -> Int {
     if !(other.prepare(&"SELECT 1").await is Result.Err(DbError.Adapter(_))) { return -5; }
     73
 }
+
+async fn probe_command_reply() -> Int {
+    let (tx, mut rx) = bounded_channel<MysqlRequest>(1);
+    let (reply, receipt) = oneshot<Result<(), DbError>>();
+    if tx.try_send(MysqlRequest.MyReqPing { reply }).is_err() { return 2; }
+    match rx.recv() {
+        Maybe.Some(MyReqPing { reply }) => { let _ = reply.send(Result.Err(actor_dropped("server command"))); }
+        _ => { return 3; }
+    }
+    match receipt.await {
+        Result.Ok(Result.Err(DbError.Adapter(error))) if *error.code() == "ACTOR_CLOSED" => 73,
+        _ => 4,
+    }
+}
