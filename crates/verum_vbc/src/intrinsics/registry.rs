@@ -1603,7 +1603,10 @@ impl Intrinsic {
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake
                 | InlineSequenceId::HeapSlotBorrow { .. } | InlineSequenceId::Forget
-                | InlineSequenceId::CbgrDeallocUser,
+                | InlineSequenceId::CbgrDeallocUser
+                // The old and incoming owners exchange places without invoking
+                // either owner's Clone or Drop implementation.
+                | InlineSequenceId::Replace,
             )
             // Constructs a slice descriptor from pointer and length on the
             // calling stack. This bound establishes only absence of suspension.

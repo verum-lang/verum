@@ -196,3 +196,17 @@ fn runtime_and_unknown_operations_do_not_acquire_constant_contracts() {
         );
     }
 }
+
+#[test]
+fn exchanging_an_owned_value_is_a_synchronous_mutation() {
+    let declarations = r#"
+        fn exchange(cell: &mut Int, value: Int) -> Int { @intrinsic("replace", cell, value) }
+        fn invoke(cell: &mut Int, value: Int, callback: fn(&mut Int, Int) -> Int) -> Int {
+            callback(cell, value)
+        }
+    "#;
+    let accepted = errors(&format!("{declarations} fn use_cell(cell: &mut Int) -> Int {{ invoke(cell, 37, exchange) }}"));
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let impure = errors(&format!("{declarations} pure fn use_cell(cell: &mut Int) -> Int {{ exchange(cell, 37) }}"));
+    assert!(impure.iter().any(|error| error.contains("ImpurePureFunction")), "{impure:?}");
+}
