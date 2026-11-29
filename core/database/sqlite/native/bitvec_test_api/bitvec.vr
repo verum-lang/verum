@@ -1,5 +1,5 @@
 // =============================================================================
-// bitvec_test_api/bitvec.vr — sparse bitmap
+// bitvec_test_api/bitvec.vr — packed pager bitmap
 // =============================================================================
 // Spec: SQLite test-control PagerBitmap harness.
 // =============================================================================
@@ -11,72 +11,52 @@
 )
 module core.database.sqlite.native.bitvec_test_api.bitvec;
 
-mount base.{Bool};
 mount collections.List;
 
 public type PagerBitmap is {
-    bits: List<u8>,
-    /// Total bit capacity (always a multiple of 8).
-    capacity_bits: Int,
+    bits: List<Byte>,
     population: Int,
 }
 
-public fn new_bitvec(capacity_bits: Int) -> PagerBitmap {
-    let byte_count = (capacity_bits + 7) / 8;
-    let mut bytes: List<u8> = List.new();
-    let mut i: Int = 0;
-    while i < byte_count {
-        bytes.push(0 as u8);
-        i = i + 1;
-    }
-    PagerBitmap {
-        bits: bytes,
-        capacity_bits: byte_count * 8,
-        population: 0,
-    }
+implement PagerBitmap {
+    public fn capacity_bits(&self) -> Int { self.bits.len() * 8 }
+    public fn population(&self) -> Int { self.population }
 }
+
+/// Round to whole bytes. The rounded bit capacity must fit in an Int.
+public fn new_bitvec(capacity_bits: Int) -> PagerBitmap {
+    if capacity_bits < 0 || capacity_bits > Int.MAX - 7 {
+        panic("pager bitmap capacity is out of range");
+    }
+    let byte_count = (capacity_bits + 7) / 8;
+    PagerBitmap { bits: List<Byte>.from_elem(0_u8, byte_count), population: 0 }
+}
+
+fn bit_mask(index: Int) -> Byte { (1 << (index % 8)) as Byte }
 
 public fn get(v: &PagerBitmap, index: Int) -> Bool {
-    if index < 0 || index >= v.capacity_bits { return false; }
-    let byte_index = index / 8;
-    let bit_index = index - (byte_index * 8);
-    let b = v.bits[byte_index];
-    let mask: u8 = (1 << bit_index) as u8;
-    (b & mask) != (0 as u8)
+    if index < 0 || index >= v.capacity_bits() { return false; }
+    (v.bits[index / 8] & bit_mask(index)) != 0_u8
 }
 
-public fn set(v: &mut PagerBitmap, index: Int) -> Bool {
-    if index < 0 || index >= v.capacity_bits { return false; }
-    if get(v, index) { return false; }
+fn update(v: &mut PagerBitmap, index: Int, present: Bool) -> Bool {
+    if index < 0 || index >= v.capacity_bits() { return false; }
     let byte_index = index / 8;
-    let bit_index = index - (byte_index * 8);
-    let mask: u8 = (1 << bit_index) as u8;
+    let mask = bit_mask(index);
     let current = v.bits[byte_index];
-    let slot = v.bits.get_mut(byte_index);
-    *slot = current | mask;
-    v.population = v.population + 1;
+    if ((current & mask) != 0_u8) == present { return false; }
+    v.bits[byte_index] = current ^ mask;
+    if present { v.population += 1; } else { v.population -= 1; }
     true
 }
 
-public fn clear(v: &mut PagerBitmap, index: Int) -> Bool {
-    if index < 0 || index >= v.capacity_bits { return false; }
-    if !get(v, index) { return false; }
-    let byte_index = index / 8;
-    let bit_index = index - (byte_index * 8);
-    let mask: u8 = (1 << bit_index) as u8;
-    let current = v.bits[byte_index];
-    let slot = v.bits.get_mut(byte_index);
-    *slot = current & (!mask);
-    v.population = v.population - 1;
-    true
-}
+public fn set(v: &mut PagerBitmap, index: Int) -> Bool { update(v, index, true) }
+
+public fn clear(v: &mut PagerBitmap, index: Int) -> Bool { update(v, index, false) }
 
 public fn reset(v: &mut PagerBitmap) {
-    let mut i: Int = 0;
-    while i < v.bits.len() {
-        let slot = v.bits.get_mut(i);
-        *slot = 0 as u8;
-        i = i + 1;
+    if v.population != 0 {
+        v.bits.fill(&0_u8);
+        v.population = 0;
     }
-    v.population = 0;
 }

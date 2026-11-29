@@ -6,6 +6,23 @@
 mod source;
 
 #[test]
+fn pager_bitmap_preserves_adjacent_bits_and_counts_changes() {
+    let client = include_str!(
+        "../../../vcs/specs/L2-standard/database/sqlite/bitvec_test_api/bitvec_smoke.vr"
+    );
+    let client = format!("{client}\nfn check_bitmap() -> Int {{ main(); 73 }}");
+    let dependencies = [
+        ("collections/mod.vr", "mount:List"),
+        ("collections/list.vr", "List<T>.from_elem List<T>.fill"),
+        ("base/primitives.vr", "Clone@Byte.clone"),
+        ("database/sqlite/native/bitvec_test_api/bitvec.vr", "*"),
+        ("database/sqlite/native/bitvec_test_api/harness.vr", "*"),
+    ];
+    let module = source::module_with_units("mod.vr", &client, &dependencies);
+    source::check_both_images(module, "core.check_bitmap", 73);
+}
+
+#[test]
 fn zero_blob_rebind_clear_and_connection_limits_reach_the_parameter_storage() {
     let client = include_str!(
         "../../../vcs/specs/L2-standard/database/sqlite/bind_zeroblob/zeroblob_smoke.vr"

@@ -5,9 +5,8 @@
 // Spec: SQLite test-control PagerBitmap harness.
 //
 
-// The PagerBitmap is a sparse bitmap used by the pager to track dirty
-// pages. The test harness exercises get/set/clear over a pseudo-
-// random schedule and compares against a reference implementation.
+// PagerBitmap stores one bit per page and tracks its population. The
+// harness counts duplicate sets and missed clears in a supplied schedule.
 //
 
 // Submodules:

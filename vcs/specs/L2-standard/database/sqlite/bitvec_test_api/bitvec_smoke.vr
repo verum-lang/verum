@@ -1,4 +1,4 @@
-// @test: typecheck-pass
+// @test: run-interpreter
 // @tier: 0
 // @level: L2
 // @tags: sqlite, bitvec_test_api, testctrl, capi
@@ -10,16 +10,15 @@ mount core.database.sqlite.native.bitvec_test_api.bitvec.{
     new_bitvec, get, set, clear, reset,
 };
 mount core.database.sqlite.native.bitvec_test_api.harness.{
-    TestOp, ToSet, ToClear,
+    TestOp,
     TestResult,
     new_result, apply_op, finalize,
 };
-mount base.{Bool};
 
 fn test_new_bitvec_rounds_capacity_to_byte() {
     let v = new_bitvec(17);
-    assert_eq(v.capacity_bits, 24);
-    assert_eq(v.population, 0);
+    assert_eq(v.capacity_bits(), 24);
+    assert_eq(v.population(), 0);
 }
 
 fn test_set_and_get_round_trip() {
@@ -27,14 +26,14 @@ fn test_set_and_get_round_trip() {
     assert(set(&mut v, 5));
     assert(get(&v, 5));
     assert(!get(&v, 4));
-    assert_eq(v.population, 1);
+    assert_eq(v.population(), 1);
 }
 
 fn test_set_returns_false_on_duplicate() {
     let mut v = new_bitvec(32);
     let _ = set(&mut v, 0);
     assert(!set(&mut v, 0));
-    assert_eq(v.population, 1);
+    assert_eq(v.population(), 1);
 }
 
 fn test_clear_returns_false_on_miss() {
@@ -47,7 +46,7 @@ fn test_clear_drops_population() {
     let _ = set(&mut v, 1);
     let _ = set(&mut v, 2);
     assert(clear(&mut v, 1));
-    assert_eq(v.population, 1);
+    assert_eq(v.population(), 1);
     assert(!get(&v, 1));
     assert(get(&v, 2));
 }
@@ -58,7 +57,7 @@ fn test_reset_clears_everything() {
     let _ = set(&mut v, 5);
     let _ = set(&mut v, 10);
     reset(&mut v);
-    assert_eq(v.population, 0);
+    assert_eq(v.population(), 0);
     assert(!get(&v, 5));
 }
 
@@ -72,17 +71,32 @@ fn test_out_of_range_returns_false() {
 fn test_harness_counts_duplicates_and_misses() {
     let mut v = new_bitvec(32);
     let mut r = new_result();
-    apply_op(&mut v, &ToSet(1), &mut r);
-    apply_op(&mut v, &ToSet(1), &mut r);    // duplicate
-    apply_op(&mut v, &ToClear(2), &mut r);  // miss
+    apply_op(&mut v, &TestOp.ToSet(1), &mut r);
+    apply_op(&mut v, &TestOp.ToSet(1), &mut r);    // duplicate
+    apply_op(&mut v, &TestOp.ToClear(2), &mut r);  // miss
     finalize(&v, &mut r);
-    assert_eq(r.ops_applied, 3 as Int64);
-    assert_eq(r.set_duplicates, 1 as Int64);
-    assert_eq(r.clear_misses, 1 as Int64);
-    assert_eq(r.final_population, 1);
+    assert_eq(r.ops_applied(), 3 as Int64);
+    assert_eq(r.set_duplicates(), 1 as Int64);
+    assert_eq(r.clear_misses(), 1 as Int64);
+    assert_eq(r.final_population(), 1);
+    assert_eq(r.assertion_count(), 1_i64);
+}
+
+fn test_byte_boundaries_and_empty_bitmap() {
+    let empty = new_bitvec(0);
+    assert(empty.capacity_bits() == 0 && !get(&empty, 0));
+    let mut v = new_bitvec(17);
+    assert(set(&mut v, 0) && set(&mut v, 7));
+    assert(set(&mut v, 8) && set(&mut v, 23));
+    assert(!set(&mut v, -1) && !clear(&mut v, 24));
+    assert(clear(&mut v, 8) && v.population() == 3);
+    assert(get(&v, 0) && get(&v, 7) && get(&v, 23));
+    reset(&mut v);
+    assert(v.population() == 0 && !get(&v, 0) && !get(&v, 23));
 }
 
 fn main() {
+    test_byte_boundaries_and_empty_bitmap();
     test_new_bitvec_rounds_capacity_to_byte();
     test_set_and_get_round_trip();
     test_set_returns_false_on_duplicate();
