@@ -3184,16 +3184,22 @@ fn lower_instruction_impl<'ctx>(
         // ====================================================================
         Instruction::Bitwise { op, dst, a, b } => {
             let va = ctx.get_register(a.0)?;
-            let vb = ctx.get_register(b.0)?;
-            // T0272: a 128-bit operand keeps the whole op at 128 bits (the
-            // shift-family in particular: `1 << 100` must not wrap at 64).
-            let wide = value_is_i128(&va) || value_is_i128(&vb);
+            let vb = if *op == BitwiseOp::Not { va } else { ctx.get_register(b.0)? };
+            // Shift counts select a bit position within the left operand's
+            // width. Only the symmetric bitwise operations combine widths.
+            let shift = matches!(op, BitwiseOp::Shl | BitwiseOp::Shr | BitwiseOp::Ushr);
+            let wide = value_is_i128(&va) || (!shift && value_is_i128(&vb));
             let (lhs, rhs) = if wide {
                 (as_i128(ctx, va, "lhs_w")?, as_i128(ctx, vb, "rhs_w")?)
             } else {
                 (as_i64(ctx, va, "lhs")?, as_i64(ctx, vb, "rhs")?)
             };
 
+            let rhs = if shift {
+                let ty = lhs.get_type();
+                let mask = ty.const_int(u64::from(ty.get_bit_width() - 1), false);
+                ctx.builder().build_and(rhs, mask, "shift_count").or_llvm_err()?
+            } else { rhs };
             let result = match op {
                 BitwiseOp::And => ctx
                     .builder()

@@ -5,6 +5,8 @@
 pub(super) mod callable;
 #[path = "instruction_flow/packed.rs"]
 mod packed;
+#[path = "instruction_flow/integer.rs"]
+mod integer;
 
 use super::{LlvmLoweringError, Result};
 use verum_common::List;

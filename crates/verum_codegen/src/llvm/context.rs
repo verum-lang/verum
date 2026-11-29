@@ -289,6 +289,8 @@ pub struct FunctionContext<'a, 'ctx> {
     /// single-slot-per-register invariant the uniform-i64 model pins,
     /// widened to 16 bytes only where the pre-scan proves it is needed.
     wide_int_registers: std::collections::HashSet<u16>,
+    /// Machine-word operands proven on every incoming edge at the current operation.
+    pub(super) integer_word_inputs: [Maybe<Reg>; 2],
 
     /// Registers that hold string pointers (for correct DebugPrint dispatch).
     /// NOTE: Being replaced by text_registers. Kept during migration.
@@ -913,6 +915,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             alloca_registers: HashMap::new(),
             alloca_register_types: HashMap::new(),
             wide_int_registers: std::collections::HashSet::new(),
+            integer_word_inputs: [None; 2],
             string_registers: std::collections::HashSet::new(),
             text_registers: std::collections::HashSet::new(),
             bool_registers: std::collections::HashSet::new(),
@@ -1043,6 +1046,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             alloca_registers: HashMap::new(),
             alloca_register_types: HashMap::new(),
             wide_int_registers: std::collections::HashSet::new(),
+            integer_word_inputs: [None; 2],
             string_registers: std::collections::HashSet::new(),
             text_registers: std::collections::HashSet::new(),
             bool_registers: std::collections::HashSet::new(),
@@ -3025,9 +3029,17 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                     .get(&reg)
                     .copied()
                     .unwrap_or(BasicTypeEnum::IntType(self.types.i64_type()));
-                self.builder
+                let loaded = self.builder
                     .build_load(load_type, alloca_ptr, &format!("r{}", reg))
-                    .or_llvm_err()
+                    .or_llvm_err()?;
+                if self.integer_word_inputs.contains(&Some(Reg(reg)))
+                    && loaded.is_int_value() && loaded.into_int_value().get_type().get_bit_width() == 128
+                {
+                    return Ok(self.builder.build_int_truncate(
+                        loaded.into_int_value(), self.types.i64_type(), "integer_word",
+                    ).or_llvm_err()?.into());
+                }
+                Ok(loaded)
             } else {
                 // Register not yet allocated — return zero
                 Ok(self.types.i64_type().const_zero().into())

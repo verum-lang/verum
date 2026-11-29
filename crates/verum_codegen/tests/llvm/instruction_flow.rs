@@ -25,6 +25,36 @@ fn a_terminal_instruction_has_no_normal_successor() {
 }
 
 #[test]
+fn word_width_requires_a_word_on_every_loop_and_recovery_edge() {
+    use verum_common::Set;
+    use verum_vbc::instruction::UnaryIntOp;
+    use verum_vbc::module::Constant;
+
+    let mut module = VbcModule::new("integer_flow".into());
+    module.constants.push(Constant::Int128 { raw: 1 << 100, signed: false });
+    let word = I::LoadI { dst: Reg(2), value: -2 };
+    let wide = I::LoadK { dst: Reg(2), const_id: 0 };
+    let use_value = I::UnaryI { op: UnaryIntOp::Neg, dst: Reg(3), src: Reg(2) };
+    let words_at = |body: &[I]| {
+        InstructionFlow::build(&module, body).unwrap()
+            .integer_word_inputs(&module, body, Set::new(), &Set::from_iter([2])).unwrap()
+    };
+    for (producer, word_expected) in [(word.clone(), true), (wide, false)] {
+        let backedge = [
+            word.clone(), use_value.clone(), I::JmpNot { cond: Reg(0), offset: 3 },
+            producer, I::Jmp { offset: -3 }, I::RetV,
+        ];
+        assert_eq!(words_at(&backedge).contains_key(&1), word_expected);
+    }
+    let recovery = [
+        word, I::TryBegin { handler_offset: 3 }, use_value.clone(), I::RetV, use_value, I::RetV,
+    ];
+    let facts = words_at(&recovery);
+    assert!(facts.contains_key(&2));
+    assert!(!facts.contains_key(&4));
+}
+
+#[test]
 fn recovery_and_conditional_edges_keep_both_possible_successors() {
     for branch in [
         I::TryBegin { handler_offset: 3 },

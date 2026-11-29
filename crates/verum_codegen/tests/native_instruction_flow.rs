@@ -215,6 +215,73 @@ fn integer_branch_conditions_observe_every_bit() {
 }
 
 #[test]
+fn reused_integer_slots_read_the_width_reaching_each_operation() {
+    use verum_vbc::{
+        Instruction as I, Reg, Value,
+        instruction::{ArithSubOpcode, BinaryIntOp, BitwiseOp},
+        module::Constant,
+    };
+    let mut module = compile("fn probe(flag: Int) -> Int { flag }");
+    let entry = module.find_function_by_name("probe").unwrap();
+    let high = module.constants.len() as u32;
+    module.constants.push(Constant::Int128 { raw: 1 << 100, signed: false });
+    let count = module.constants.len() as u32;
+    module.constants.push(Constant::Int128 { raw: (1 << 100) + 65, signed: false });
+    let body = [
+        I::LoadI { dst: Reg(2), value: 56 },
+        I::JmpIf { cond: Reg(0), offset: 3 },
+        I::LoadI { dst: Reg(1), value: -2 },
+        I::Jmp { offset: 2 },
+        I::LoadI { dst: Reg(1), value: -4 },
+        // Both word producers reach this shift, although r1 also holds an i128 later.
+        I::Bitwise { op: BitwiseOp::Shl, dst: Reg(3), a: Reg(1), b: Reg(2) },
+        I::Bitwise { op: BitwiseOp::Ushr, dst: Reg(4), a: Reg(3), b: Reg(2) },
+        I::JmpIf { cond: Reg(0), offset: 3 },
+        I::LoadI { dst: Reg(1), value: 0 },
+        I::Jmp { offset: 2 },
+        I::LoadK { dst: Reg(1), const_id: high },
+        // This join can carry bit 100. Two shifts keep each count valid for a word too.
+        I::LoadI { dst: Reg(2), value: 50 },
+        I::Bitwise { op: BitwiseOp::Ushr, dst: Reg(1), a: Reg(1), b: Reg(2) },
+        I::Bitwise { op: BitwiseOp::Ushr, dst: Reg(1), a: Reg(1), b: Reg(2) },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(4), a: Reg(4), b: Reg(1) },
+        // A wide count of 65 shifts a machine word by one.
+        I::LoadI { dst: Reg(3), value: 1 },
+        I::LoadK { dst: Reg(2), const_id: count },
+        I::Bitwise { op: BitwiseOp::Shl, dst: Reg(3), a: Reg(3), b: Reg(2) },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(4), a: Reg(4), b: Reg(3) },
+        // A shift of 228 consumes bit 100 from a genuinely wide operand.
+        I::LoadK { dst: Reg(1), const_id: high },
+        I::LoadI { dst: Reg(2), value: 228 },
+        I::Bitwise { op: BitwiseOp::Ushr, dst: Reg(1), a: Reg(1), b: Reg(2) },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(4), a: Reg(4), b: Reg(1) },
+        I::ArithExtended { sub_op: ArithSubOpcode::IntTrunc.to_byte(), operands: vec![4, 4, 64] },
+        I::Ret { value: Reg(4) },
+    ];
+    let function = &mut module.functions[entry.0 as usize];
+    module.bytecode.clear();
+    function.register_count = 5;
+    function.bytecode_offset = 0;
+    function.bytecode_length =
+        verum_vbc::bytecode::encode_instructions_with_fixup(&body, &mut module.bytecode) as u32;
+    let wire = attach_bodies(deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap());
+    let mut vm = Interpreter::try_new_validated(Arc::new(wire.clone())).unwrap();
+    let cases = [(0, 257), (1, 256)];
+    for (flag, expected) in cases {
+        let result = vm.execute_function_with_args(entry, &[Value::from_i64(flag)]).unwrap();
+        assert_eq!(result.try_as_i64(), Some(expected));
+    }
+    native_library::with_library(&wire, &[("probe", "integer_width")], |library| {
+        // SAFETY: the exported adapter forwards the declared (Int) -> Int function.
+        let probe = unsafe { library.get::<unsafe extern "C" fn(i64) -> i64>(b"integer_width") }.unwrap();
+        for (flag, expected) in cases {
+            // SAFETY: the typed adapter is called while its library is loaded.
+            assert_eq!(unsafe { probe(flag) }, expected);
+        }
+    });
+}
+
+#[test]
 fn fused_integer_branches_use_instruction_targets_on_both_edges() {
     use verum_vbc::{Instruction as I, instruction::CompareOp};
     let mut module = compile(

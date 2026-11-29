@@ -2977,7 +2977,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         let packed_projections = flow.packed_projections(&vbc_func.instructions)?;
         let callable_inputs = flow.callable_inputs(vbc_module, &vbc_func.instructions, inputs, places)?;
         let entry_is_jump_target = flow.entry_is_target;
-        let block_starts = flow.starts;
+        let block_starts = &flow.starts;
         let block_id_offset: u32 = if entry_is_jump_target { 1 } else { 0 };
         // Map from instruction index to block ID for quick lookup
         let instr_to_block: std::collections::HashMap<usize, u32> = block_starts
@@ -3035,15 +3035,21 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // from the physical function ABI and declaration-owned producers;
         // no source spelling is used to guess an integer representation.
         let closure_captures = vbc_func.descriptor.closure_capture_count;
-        let is_closure = closure_captures.is_some();
         let mut wide_int_regs = Set::new();
+        let mut word_params = Set::new();
         for (index, param) in llvm_fn.get_param_iter().enumerate() {
-            if param.is_int_value() && param.into_int_value().get_type().get_bit_width() == 128 {
-                let reg = if is_closure {
-                    if index == 0 { continue; }
-                    usize::from(closure_captures.unwrap()) + index - 1
-                } else { index };
-                wide_int_regs.insert(reg as u16);
+            if !param.is_int_value() { continue; }
+            let register = if let Some(captures) = closure_captures {
+                if index == 0 { continue; }
+                usize::from(captures) + index - 1
+            } else { index } as u16;
+            if param.into_int_value().get_type().get_bit_width() == 128 {
+                wide_int_regs.insert(register);
+            } else if vbc_func.descriptor.params.get(index).is_some_and(|p| matches!(
+                verum_vbc::type_layout::numeric_representation_with(&p.type_ref, |id| vbc_module.get_type(id)),
+                Some(verum_vbc::type_layout::NumericRepresentation::Integer { bits: 1..=64, .. })
+            )) {
+                word_params.insert(verum_vbc::Reg(register));
             }
         }
         let mut copies: Map<u16, verum_common::List<u16>> = Map::new();
@@ -3104,6 +3110,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 }
             }
         }
+        let integer_word_inputs = flow.integer_word_inputs(
+            vbc_module, &vbc_func.instructions, word_params, &wide_int_regs,
+        )?;
         ctx.set_wide_int_registers(wide_int_regs.into_iter().collect());
 
         ctx.enable_alloca_mode();
@@ -4539,6 +4548,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 continue;
             }
 
+            ctx.integer_word_inputs = integer_word_inputs.get(&instr_idx).copied().unwrap_or_default();
             ctx.set_array_projection(packed_projections.get(&instr_idx).copied());
             use instruction_flow::callable::{consumers, Origin};
             let mut reaching_callables = smallvec::SmallVec::<[verum_vbc::FunctionId; 2]>::new();
