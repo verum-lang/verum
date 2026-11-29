@@ -4,15 +4,8 @@
 // Spec: SQLite C API
 //
 
-// Two-tier limit enforcement. `try_allocate(bytes)` walks:
-//
-
-//  1. If both limits disabled → succeed
-//  2. If `used + bytes ≤ soft.threshold` → succeed
-//  3. Fire SoftThresholdCrossing — handler reclaims K bytes; retry
-//  4. If `used + bytes ≤ hard.threshold` (after reclaim) → succeed
-//  5. Fire HardThresholdImminent → handler reclaims more; retry
-//  6. If still over hard → return SoftHeapAllocOutcome.Refused (NOMEM)
+// A soft crossing requests reclamation. The hard limit is checked again
+// against actual byte usage after the callback returns.
 // =============================================================================
 
 @arch_module(
@@ -23,9 +16,7 @@
 module core.database.sqlite.native.soft_heap.engine;
 
 mount base.{Bool};
-mount core.database.sqlite.native.soft_heap.limit.{
-    SoftHeapLimit, limit_unset,
-};
+mount core.database.sqlite.native.memory_stats.counter.{MemoryCounter, new_counter};
 mount core.database.sqlite.native.soft_heap.pressure.{
     PressureEvent, PeSoftThresholdCrossing, PeHardThresholdImminent,
 };
@@ -37,7 +28,7 @@ mount core.database.sqlite.native.soft_heap.pressure.{
 public type SoftHeapAllocOutcome is
       AoGranted
     | AoGrantedAfterReclaim(Int64)             // bytes reclaimed
-    | AoRefusedSoft                            // handler refused / no handler
+    | AoRefusedSoft                            // advisory pressure reported by plan
     | AoRefusedHard;
 
 public fn outcome_kind_name(o: &SoftHeapAllocOutcome) -> Text {
@@ -61,87 +52,52 @@ public fn is_granted(o: &SoftHeapAllocOutcome) -> Bool {
 // -----------------------------------------------------------------------------
 
 public type SoftHeapEngine is {
-    soft: SoftHeapLimit,
-    hard: SoftHeapLimit,
+    accounting: MemoryCounter,
 }
 
-public fn engine_new() -> SoftHeapEngine {
-    SoftHeapEngine { soft: limit_unset(), hard: limit_unset() }
-}
+public fn engine_new() -> SoftHeapEngine { SoftHeapEngine { accounting: new_counter() } }
 
 implement SoftHeapEngine {
     public fn set_soft_limit(&mut self, threshold: Int64) -> Int64 {
-        let prev = self.soft.set_threshold(threshold);
-        prev
+        self.accounting.set_soft_limit(threshold)
     }
 
     public fn set_hard_limit(&mut self, threshold: Int64) -> Int64 {
-        let prev = self.hard.set_threshold(threshold);
-        prev
+        self.accounting.set_hard_limit(threshold)
     }
 
-    public fn used_bytes(&self) -> Int64 { self.soft.used }
+    public fn used_bytes(&self) -> Int64 { self.accounting.used_bytes() }
 
-    /// Plan an allocation. The host applies the returned reclaim hint
-    /// and re-invokes if necessary.
+    /// Identify the highest-priority pressure event before charging an allocation.
     public fn plan(&self, bytes: Int64) -> SoftHeapAllocOutcome {
-        if self.soft.would_exceed(bytes) {
-            if self.hard.would_exceed(bytes) {
-                return AoRefusedHard;
-            }
-            return AoRefusedSoft;
-        }
+        if self.accounting.allocation_would_exceed_hard(bytes) { return AoRefusedHard; }
+        if self.accounting.allocation_would_exceed_soft(bytes) { return AoRefusedSoft; }
         AoGranted
     }
 
-    /// Apply a reclaim — the soft+hard limits drop their `used` by N.
-    public fn note_reclaim(&mut self, bytes: Int64) {
-        self.soft.sub(bytes);
-        self.hard.sub(bytes);
-    }
+    public fn note_reclaim(&mut self, bytes: Int64) { self.accounting.on_free(bytes); }
 
-    /// Commit an allocation — both limits' `used` rises.
-    public fn note_allocation(&mut self, bytes: Int64) {
-        self.soft.add(bytes);
-        self.hard.add(bytes);
-    }
+    public fn note_allocation(&mut self, bytes: Int64) { self.accounting.on_alloc(bytes); }
 
-    public fn note_free(&mut self, bytes: Int64) {
-        self.soft.sub(bytes);
-        self.hard.sub(bytes);
-    }
+    public fn note_free(&mut self, bytes: Int64) { self.accounting.on_free(bytes); }
 
-    /// Convenience: whole try-with-reclaim pipeline. Returns the outcome
-    /// + bytes reclaimed during the attempt.
+    /// Try reclamation once, then admit against the hard ceiling.
     public fn try_allocate(&mut self, bytes: Int64, reclaim_callback: fn(&PressureEvent) -> Int64) -> SoftHeapAllocOutcome {
-        match self.plan(bytes) {
-            AoGranted => {
+        let used = self.used_bytes();
+        let event = match self.plan(bytes) {
+            AoRefusedHard => PeHardThresholdImminent(used, bytes),
+            AoRefusedSoft => PeSoftThresholdCrossing(used, bytes),
+            AoGranted | AoGrantedAfterReclaim(_) => {
                 self.note_allocation(bytes);
                 return AoGranted;
             }
-            AoRefusedSoft => {
-                let used = self.soft.used;
-                let event = PeSoftThresholdCrossing(used, bytes);
-                let reclaimed = (reclaim_callback)(&event);
-                if reclaimed > 0_i64 { self.note_reclaim(reclaimed); }
-                if !self.soft.would_exceed(bytes) {
-                    self.note_allocation(bytes);
-                    return AoGrantedAfterReclaim(reclaimed);
-                }
-                AoRefusedSoft
-            }
-            AoRefusedHard => {
-                let used = self.hard.used;
-                let event = PeHardThresholdImminent(used, bytes);
-                let reclaimed = (reclaim_callback)(&event);
-                if reclaimed > 0_i64 { self.note_reclaim(reclaimed); }
-                if !self.hard.would_exceed(bytes) {
-                    self.note_allocation(bytes);
-                    return AoGrantedAfterReclaim(reclaimed);
-                }
-                AoRefusedHard
-            }
-            AoGrantedAfterReclaim(_) => AoGranted,
-        }
+        };
+        let reported = reclaim_callback(&event);
+        let reclaimed = if reported <= 0_i64 { 0_i64 }
+            else if reported > used { used } else { reported };
+        self.note_reclaim(reclaimed);
+        if self.accounting.allocation_would_exceed_hard(bytes) { return AoRefusedHard; }
+        self.note_allocation(bytes);
+        if reclaimed > 0_i64 { AoGrantedAfterReclaim(reclaimed) } else { AoGranted }
     }
 }

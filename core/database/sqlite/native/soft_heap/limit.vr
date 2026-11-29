@@ -27,41 +27,56 @@ public type SoftHeapLimit is {
     high_water: Int64,
 }
 
-public fn limit_unset() -> SoftHeapLimit {
-    SoftHeapLimit { threshold: 0 as Int64, used: 0 as Int64, high_water: 0 as Int64 }
-}
+public fn limit_unset() -> SoftHeapLimit { limit_with(0_i64) }
 
 public fn limit_with(threshold: Int64) -> SoftHeapLimit {
-    SoftHeapLimit { threshold: threshold, used: 0 as Int64, high_water: 0 as Int64 }
+    SoftHeapLimit {
+        threshold: if threshold > 0_i64 { threshold } else { 0_i64 },
+        used: 0_i64,
+        high_water: 0_i64,
+    }
 }
 
 implement SoftHeapLimit {
-    public fn is_disabled(&self) -> Bool { self.threshold <= 0_i64 }
+    public fn is_disabled(&self) -> Bool { self.threshold == 0_i64 }
 
-    /// Increase used and adjust HWM.
+    public(in core.database.sqlite.native) fn used_bytes(&self) -> Int64 { self.used }
+
     public fn add(&mut self, bytes: Int64) {
+        assert(bytes >= 0_i64 && bytes <= Int64.MAX - self.used);
         self.used = self.used + bytes;
         if self.used > self.high_water { self.high_water = self.used; }
     }
 
     public fn sub(&mut self, bytes: Int64) {
-        self.used = self.used - bytes;
-        if self.used < 0_i64 { self.used = 0 as Int64; }
+        assert(bytes >= 0_i64);
+        self.used = if bytes >= self.used { 0_i64 } else { self.used - bytes };
     }
 
-    /// True iff `used + delta` would exceed the threshold (when enabled).
+    /// Compare against the remaining headroom before adding to the counter.
+    public(in core.database.sqlite.native) fn exceeds_limit(&self, delta: Int64, limit: Int64) -> Bool {
+        assert(delta >= 0_i64);
+        let ceiling = if limit > 0_i64 { limit } else { Int64.MAX };
+        self.used > ceiling || delta > ceiling - self.used
+    }
+
     public fn would_exceed(&self, delta: Int64) -> Bool {
-        if self.is_disabled() { return false; }
-        (self.used + delta) > self.threshold
+        self.exceeds_limit(delta, self.threshold)
     }
 
-    public fn set_threshold(&mut self, new_threshold: Int64) -> Int64 {
-        let prev = self.threshold;
-        self.threshold = new_threshold;
-        prev
+    public fn set_threshold(&mut self, threshold: Int64) -> Int64 {
+        let previous = self.threshold;
+        if threshold >= 0_i64 { self.threshold = threshold; }
+        previous
     }
 
     public fn reset_high_water(&mut self) { self.high_water = self.used; }
+
+    public(in core.database.sqlite.native) fn highwater(&mut self, reset: Bool) -> Int64 {
+        let peak = self.high_water;
+        if reset { self.reset_high_water(); }
+        peak
+    }
 
     public fn snapshot(&self) -> (Int64, Int64, Int64) { (self.threshold, self.used, self.high_water) }
 }

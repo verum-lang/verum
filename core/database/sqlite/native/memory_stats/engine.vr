@@ -21,13 +21,11 @@ mount core.database.sqlite.native.memory_stats.counter.{
 };
 
 public fn sqlite3_memory_used(c: &MemoryCounter) -> Int64 {
-    c.bytes_used
+    c.used_bytes()
 }
 
 public fn sqlite3_memory_highwater(c: &mut MemoryCounter, reset_flag: Bool) -> Int64 {
-    let hw = c.highwater;
-    if reset_flag { c.reset_highwater(); }
-    hw
+    c.highwater(reset_flag)
 }
 
 public fn sqlite3_hard_heap_limit64(c: &mut MemoryCounter, n: Int64) -> Int64 {

@@ -1,0 +1,86 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: sqlite, allocator
+// @expected-exit: 0
+
+mount core.database.sqlite.native.memory_stats.counter.new_counter;
+mount core.database.sqlite.native.memory_stats.engine.{
+    sqlite3_memory_used, sqlite3_memory_highwater,
+    sqlite3_soft_heap_limit64, sqlite3_hard_heap_limit64,
+};
+mount core.database.sqlite.native.soft_heap.engine.{engine_new, SoftHeapAllocOutcome};
+mount core.database.sqlite.native.soft_heap.pressure.PressureEvent;
+
+fn no_space(event: &PressureEvent) -> Int64 {
+    match event {
+        PressureEvent.PeHardThresholdImminent(used, requested) => {
+            assert(used == 0_i64 && requested == 101_i64);
+        }
+        _ => panic("expected hard pressure"),
+    };
+    0_i64
+}
+
+fn keep_cache(event: &PressureEvent) -> Int64 {
+    match event {
+        PressureEvent.PeSoftThresholdCrossing(used, requested) => {
+            assert(used == 55_i64 && requested == 10_i64);
+        }
+        _ => panic("expected advisory pressure"),
+    };
+    0_i64
+}
+
+fn release_cache(event: &PressureEvent) -> Int64 {
+    match event {
+        PressureEvent.PeHardThresholdImminent(used, requested) => {
+            assert(used == 65_i64 && requested == 20_i64);
+        }
+        _ => panic("expected hard pressure"),
+    };
+    77_i64
+}
+
+fn verify_heap_accounting() -> Int {
+    let mut counter = new_counter();
+    counter.on_alloc(70_i64);
+    counter.on_free(35_i64);
+    assert(sqlite3_memory_highwater(&mut counter, true) == 70_i64);
+    assert(sqlite3_memory_highwater(&mut counter, false) == 35_i64);
+    assert(sqlite3_memory_used(&counter) == 35_i64);
+    assert(sqlite3_hard_heap_limit64(&mut counter, 100_i64) == 0_i64);
+    assert(sqlite3_soft_heap_limit64(&mut counter, -1_i64) == 100_i64);
+    assert(sqlite3_soft_heap_limit64(&mut counter, 120_i64) == 100_i64);
+    assert(sqlite3_soft_heap_limit64(&mut counter, 60_i64) == 100_i64);
+    assert(sqlite3_hard_heap_limit64(&mut counter, -1_i64) == 100_i64);
+    assert(sqlite3_soft_heap_limit64(&mut counter, 0_i64) == 60_i64);
+    assert(sqlite3_soft_heap_limit64(&mut counter, -1_i64) == 100_i64);
+
+    let mut heap = engine_new();
+    heap.set_hard_limit(100_i64);
+    assert(heap.try_allocate(101_i64, no_space) is SoftHeapAllocOutcome.AoRefusedHard);
+    assert(heap.used_bytes() == 0_i64);
+    assert(heap.plan(100_i64) is SoftHeapAllocOutcome.AoGranted);
+    heap.set_hard_limit(70_i64);
+    heap.set_soft_limit(60_i64);
+    heap.note_allocation(55_i64);
+    assert(heap.try_allocate(10_i64, keep_cache) is SoftHeapAllocOutcome.AoGranted);
+    match heap.try_allocate(20_i64, release_cache) {
+        SoftHeapAllocOutcome.AoGrantedAfterReclaim(bytes) => assert(bytes == 65_i64),
+        _ => panic("expected a successful allocation after reclamation"),
+    };
+    assert(heap.used_bytes() == 20_i64);
+    heap.note_free(100_i64);
+    assert(heap.used_bytes() == 0_i64);
+
+    let mut wide = new_counter();
+    wide.on_alloc(Int64.MAX - 3_i64);
+    assert(!wide.allocation_would_exceed_hard(3_i64));
+    assert(wide.allocation_would_exceed_hard(4_i64));
+    wide.on_alloc(3_i64);
+    assert(sqlite3_memory_used(&wide) == Int64.MAX);
+    73
+}
+
+fn main() { assert(verify_heap_accounting() == 73); }
