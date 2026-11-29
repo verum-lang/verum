@@ -436,7 +436,7 @@ implement H3Connection {
         match &self.peer_settings {
             Maybe.None => match frame {
                 H3Frame.SettingsFrame(entries) => {
-                    self.peer_settings = Maybe.Some(H3Settings.from_entries(&entries));
+                    self.peer_settings = Maybe.Some(H3Settings.from_entries(&entries)?);
                     self.phase = H3Phase.Established;
                     Result.Ok(())
                 },

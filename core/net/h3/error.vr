@@ -55,6 +55,7 @@ public type H3Error is
     | UnexpectedFrame { on_stream_kind: Text, frame_type: UInt64 }
     | MissingSettings
     | SettingsRepeat
+    | SettingOutOfRange
     | ConnectionClosed
     /// Streaming-body error — peer sent STOP_SENDING or the
     /// surrounding nursery was cancelled mid-stream. Writers MUST
@@ -106,6 +107,8 @@ implement Display for H3Error {
                 f.write_str("HTTP/3 missing SETTINGS frame"),
             SettingsRepeat =>
                 f.write_str("HTTP/3 SETTINGS frame repeated"),
+            SettingOutOfRange =>
+                f.write_str("HTTP/3 setting exceeds the QUIC variable-length integer range"),
             ConnectionClosed =>
                 f.write_str("HTTP/3 connection closed"),
             StreamCancelled =>
@@ -135,6 +138,8 @@ implement Debug for H3Error {
                 f.write_str("MissingSettings"),
             SettingsRepeat =>
                 f.write_str("SettingsRepeat"),
+            SettingOutOfRange =>
+                f.write_str("SettingOutOfRange"),
             ConnectionClosed =>
                 f.write_str("ConnectionClosed"),
             StreamCancelled =>
@@ -160,6 +165,7 @@ implement PartialEq for H3Error {
              UnexpectedFrame { on_stream_kind: kb, frame_type: tb }) => ka == kb && ta == tb,
             (MissingSettings,      MissingSettings)      => true,
             (SettingsRepeat,       SettingsRepeat)       => true,
+            (SettingOutOfRange,    SettingOutOfRange)    => true,
             (ConnectionClosed,     ConnectionClosed)     => true,
             (StreamCancelled,      StreamCancelled)      => true,
             (WriteAfterFinish,     WriteAfterFinish)     => true,

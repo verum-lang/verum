@@ -25,13 +25,15 @@
 module core.net.h3.settings;
 
 mount core.collections.list.{List};
+mount core.encoding.varint.QUIC_VARINT_MAX;
+mount core.net.h3.error.H3Error;
 
 public type H3Settings is {
     /// RFC 9204 §5 QPACK maximum dynamic-table capacity.
     qpack_max_table_capacity:  UInt64,
-    /// RFC 9114 §7.2.4.1 max encoded field-section size — bound on
-    /// total header bytes a peer may send on any request.
-    max_field_section_size:    UInt64,
+    /// RFC 9114 §4.2.2 size of the uncompressed field section. Absence
+    /// leaves the peer without an advertised limit.
+    max_field_section_size:    Maybe<UInt64>,
     /// RFC 9204 §2.1.2 max blocked streams our decoder will tolerate.
     qpack_blocked_streams:     UInt64,
     /// RFC 9220 — enable CONNECT-based UDP/IP proxying.
@@ -47,7 +49,7 @@ implement H3Settings {
     public fn defaults() -> H3Settings {
         H3Settings {
             qpack_max_table_capacity: 0_u64,
-            max_field_section_size:   0xFFFFFFFFFFFFFFFF_u64,    // unlimited
+            max_field_section_size:   Maybe.None,
             qpack_blocked_streams:    0_u64,
             enable_connect_protocol:  false,
             h3_datagram:              false,
@@ -55,16 +57,29 @@ implement H3Settings {
         }
     }
 
+    /// Advertise a finite limit in the next SETTINGS frame.
+    public fn with_field_section_limit(mut self, maximum: UInt64) -> Result<H3Settings, H3Error> {
+        if maximum > QUIC_VARINT_MAX { return Result.Err(H3Error.SettingOutOfRange); }
+        self.max_field_section_size = Maybe.Some(maximum);
+        Result.Ok(self)
+    }
+
+    /// Read the limit advertised by the peer, if present.
+    public fn field_section_limit(&self) -> Maybe<UInt64> { self.max_field_section_size }
+
     /// Collect a SETTINGS frame's (id, value) pairs into the typed
     /// struct. Unknown IDs accumulate in `extras`.
-    public fn from_entries(entries: &List<(UInt64, UInt64)>) -> H3Settings {
+    public fn from_entries(entries: &List<(UInt64, UInt64)>) -> Result<H3Settings, H3Error> {
         let mut out = H3Settings.defaults();
         let mut i: Int = 0;
         while i < entries.len() {
             let (id, value) = &entries[i];
+            if *id > QUIC_VARINT_MAX || *value > QUIC_VARINT_MAX {
+                return Result.Err(H3Error.SettingOutOfRange);
+            }
             match *id {
                 0x01_u64 => { out.qpack_max_table_capacity = *value; },
-                0x06_u64 => { out.max_field_section_size   = *value; },
+                0x06_u64 => { out.max_field_section_size   = Maybe.Some(*value); },
                 0x07_u64 => { out.qpack_blocked_streams    = *value; },
                 0x08_u64 => { out.enable_connect_protocol  = *value != 0_u64; },
                 0x33_u64 => { out.h3_datagram              = *value != 0_u64; },
@@ -72,22 +87,20 @@ implement H3Settings {
             }
             i = i + 1;
         }
-        out
+        Result.Ok(out)
     }
 
     /// Re-serialise to `(id, value)` pairs for encoding.
     public fn to_entries(&self) -> List<(UInt64, UInt64)> {
         let mut out: List<(UInt64, UInt64)> = [];
         out.push((0x01_u64, self.qpack_max_table_capacity));
-        out.push((0x06_u64, self.max_field_section_size));
+        if let Maybe.Some(limit) = self.max_field_section_size {
+            out.push((0x06_u64, limit));
+        }
         out.push((0x07_u64, self.qpack_blocked_streams));
         if self.enable_connect_protocol { out.push((0x08_u64, 1_u64)); }
         if self.h3_datagram             { out.push((0x33_u64, 1_u64)); }
-        let mut i: Int = 0;
-        while i < self.extras.len() {
-            out.push(self.extras[i].clone());
-            i = i + 1;
-        }
+        out.extend_from_slice(self.extras.as_slice());
         out
     }
 }

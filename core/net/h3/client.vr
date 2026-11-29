@@ -46,9 +46,6 @@ mount core.net.url.{Url, UrlError};
 mount core.net.h3.{H3Connection, H3Settings, H3Request, H3Response, H3Error, StreamWrite};
 mount core.net.h3.connection.{H3Role};
 mount core.security.x509.{TrustStore, TrustError};
-// Reached through ambient visibility rather than a request
-// until now (T0780 census).
-mount core.net.h3.{ReadBatch};
 
 // =============================================================================
 // Options
@@ -60,8 +57,8 @@ public type ClientOptions is {
     trust:            TrustStore,
     /// ALPN protocols we advertise — default is `[b"h3"]`.
     alpn:             List<List<Byte>>,
-    /// Maximum request/response header size we accept (bytes).
-    max_field_section_size: UInt64,
+    /// Settings advertised on this endpoint's control stream.
+    settings:         H3Settings,
     /// Idle-timeout before we close the connection (both sides).
     idle_timeout:     Duration,
     /// Connect timeout (handshake deadline).
@@ -75,11 +72,16 @@ implement ClientOptions {
         ClientOptions {
             trust:            TrustStore.empty(),
             alpn:             [default_alpn()],
-            max_field_section_size: 0xFFFFFFFFFFFFFFFF_u64,
+            settings:         H3Settings.defaults(),
             idle_timeout:     Duration.from_secs(30),
             connect_timeout:  Duration.from_secs(10),
             verify_hostname:  true,
         }
+    }
+
+    public fn with_settings(mut self, settings: H3Settings) -> ClientOptions {
+        self.settings = settings;
+        self
     }
 
     public fn with_system_trust() -> ClientOptions {
@@ -234,9 +236,7 @@ implement H3Client {
         // Build the H3Connection layer immediately — it produces its
         // initial unistreams (control / qpack encoder / decoder) that the
         // QUIC transport will ship once 1-RTT keys become available.
-        let mut settings = H3Settings.defaults();
-        settings.max_field_section_size = opts.max_field_section_size;
-        let h3 = H3Connection.new_client(settings);
+        let h3 = H3Connection.new_client(opts.settings);
 
         // Negotiate ALPN: use the first offered value; real ALPN echo
         // lands in the TLS record layer once connected.
@@ -283,9 +283,7 @@ implement H3Client {
         let authority = url.authority();
         let peer_addr = resolve_host(&url).await?;
 
-        let mut settings = H3Settings.defaults();
-        settings.max_field_section_size = opts.max_field_section_size;
-        let h3 = H3Connection.new_client(settings);
+        let h3 = H3Connection.new_client(opts.settings);
 
         let selected = opts.alpn.get(0).unwrap_or_else(|| default_alpn());
         let _ = session;        // stored in the resumed TLS client_sm — integration

@@ -75,8 +75,8 @@ public type ServerOptions is {
     idle_timeout:  Duration,
     /// Maximum concurrent requests per connection (default 100).
     max_concurrent_requests: Int,
-    /// Maximum accepted header section bytes.
-    max_field_section_size:  UInt64,
+    /// Settings advertised on each accepted connection's control stream.
+    settings:      H3Settings,
 };
 
 implement ServerOptions {
@@ -99,12 +99,17 @@ implement ServerOptions {
             dhe_pool:      Heap.new(LocalDhePool.new()) as Heap<dyn DhePool>,
             idle_timeout:  Duration.from_secs(30),
             max_concurrent_requests: 100,
-            max_field_section_size:  0xFFFFFFFFFFFFFFFF_u64,
+            settings:      H3Settings.defaults(),
         }
     }
 
     public fn with_alpn(mut self, alpn: List<List<Byte>>) -> ServerOptions {
         self.alpn_prefs = alpn;
+        self
+    }
+
+    public fn with_settings(mut self, settings: H3Settings) -> ServerOptions {
+        self.settings = settings;
         self
     }
 
@@ -238,12 +243,7 @@ implement H3Server {
         // Integration layer: block on QUIC listener accept, then wrap
         // the settled connection in `H3Connection.new_server`. Full
         // wire-up lands with the end-to-end pipeline.
-        let settings = {
-            let mut s = H3Settings.defaults();
-            s.max_field_section_size = self.opts.max_field_section_size;
-            s
-        };
-        Result.Ok(H3Connection.new_server(settings))
+        Result.Ok(H3Connection.new_server(self.opts.settings))
     }
 
     async fn drive_connection<F>(

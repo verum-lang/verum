@@ -1,0 +1,21 @@
+mod.vr
+base/protocols.vr Clone Clone#clone Clone@(A,B).clone Drop Drop#drop Index Index#index IndexMut IndexMut#index_mut PartialEq PartialEq#eq From From#from
+base/maybe.vr Maybe
+base/result.vr Result
+base/mod.vr Maybe Result Text From Byte
+base/iterator.vr Iterator Iterator#next IntoIterator IntoIterator#into_iter Range range IntoIterator@Range<Int>.into_iter Iterator@Range<Int>.next
+base/primitives.vr Int.checked_mul Bool.not Clone@Byte.clone Clone@UInt64.clone
+collections/mod.vr List mount:List
+collections/list.vr List List<T>.new List<T>.with_capacity List<T>.push List<T>.len List<T>.as_slice List<T>.as_mut_slice List<T>.clear List<T>.truncate List<T>.free_buffer List<T>.next_cap List<T>.grow List<T>.resize_buffer List<T>.remove List<T>.get List<T>.get_mut List<T>.is_empty List<T>.from_slice list_max_len Drop@List<T>.drop Clone@List<T>.clone Index@List<T>.index IndexMut@List<T>.index_mut List<T>.extend_from_slice List<T>.reserve
+text/text.vr Text Text.new Text.from Text.as_ptr Text.as_bytes Text.len Clone@Text.clone Drop@Text.drop PartialEq@Text.eq
+intrinsics/runtime/text.vr text_copy text_as_bytes text_release_storage text_byte_len text_adopt_owned
+intrinsics/memory.vr null_ptr null_ptr_mut ptr_is_null ptr_offset list_storage_read list_storage_write list_storage_move list_storage_resize list_storage_stride list_storage_as_mut_slice list_storage_as_slice slice_len
+intrinsics/arithmetic.vr checked_mul
+encoding/varint.vr quic_encode_into quic_encoded_len QUIC_VARINT_MAX quic_decode VarintError VarintErrorKind
+net/h3/frame.vr H3Frame UniStreamType encode_frame encode_stream_type append FT_DATA FT_HEADERS FT_CANCEL_PUSH FT_SETTINGS FT_PUSH_PROMISE FT_GOAWAY FT_MAX_PUSH_ID STREAM_TYPE_CONTROL STREAM_TYPE_PUSH STREAM_TYPE_QPACK_ENCODER STREAM_TYPE_QPACK_DECODER
+net/h3/error.vr H3Error H3ErrorCode
+net/h3/qpack/decoder.vr QpackHeaderField mount:List
+net/h3/qpack/mod.vr mount:QpackHeaderField
+net/h3/settings.vr H3Settings H3Settings.defaults H3Settings.to_entries H3Settings.field_section_limit H3Settings.with_field_section_limit H3Settings.from_entries
+net/h3/request.vr H3Method H3Request H3Response
+net/h3/connection.vr H3Connection H3Role H3Phase PeerUniKind PeerUniState RequestPhase RequestStreamState StreamWrite H3Connection.new_server H3Connection.emit_initial_unistreams H3Connection.alloc_uni_stream_id H3Connection.drain_outbound

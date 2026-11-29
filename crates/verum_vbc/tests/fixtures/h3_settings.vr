@@ -1,0 +1,71 @@
+module core.net.h3.connection;
+
+mount core.encoding.varint.quic_decode;
+
+fn control_limit(settings: H3Settings) -> Result<Maybe<UInt64>, H3Error> {
+    let mut conn = H3Connection.new_server(settings);
+    let writes = conn.drain_outbound();
+    let control = &writes[0];
+    if control.bytes[0] != 0_u8 || control.fin { return Result.Err(H3Error.MissingSettings); }
+    let bytes = control.bytes.as_slice();
+    let (frame_type, after_type) = match quic_decode(bytes, 1) {
+        Result.Ok(v) => v, _ => return Result.Err(H3Error.MissingSettings),
+    };
+    let (length, start) = match quic_decode(bytes, after_type) {
+        Result.Ok(v) => v, _ => return Result.Err(H3Error.MissingSettings),
+    };
+    if frame_type != 4_u64 || length != (bytes.len() - start) as UInt64 {
+        return Result.Err(H3Error.MissingSettings);
+    }
+    let mut entries: List<(UInt64, UInt64)> = [];
+    let mut pos = start;
+    while pos < bytes.len() {
+        let (id, next) = match quic_decode(bytes, pos) {
+            Result.Ok(v) => v, _ => return Result.Err(H3Error.MissingSettings),
+        };
+        let (value, end) = match quic_decode(bytes, next) {
+            Result.Ok(v) => v, _ => return Result.Err(H3Error.MissingSettings),
+        };
+        entries.push((id, value));
+        pos = end;
+    }
+    let decoded = H3Settings.from_entries(&entries)?;
+    Result.Ok(decoded.field_section_limit())
+}
+
+fn probe_field_section_limits() -> Int {
+    match control_limit(H3Settings.defaults()) {
+        Result.Ok(Maybe.None) => {},
+        _ => return 2,
+    }
+    let limits: [UInt64; 3] = [0, 64, 0x3fffffffffffffff];
+    let mut i = 0;
+    while i < limits.len() {
+        let settings = match H3Settings.defaults().with_field_section_limit(limits[i]) {
+            Result.Ok(v) => v,
+            _ => return 3,
+        };
+        match control_limit(settings) {
+            Result.Ok(Maybe.Some(value)) if value == limits[i] => {},
+            _ => return 4,
+        }
+        i = i + 1;
+    }
+    match H3Settings.defaults().with_field_section_limit(0x4000000000000000_u64) {
+        Result.Err(H3Error.SettingOutOfRange) => {},
+        _ => return 5,
+    }
+    let extensions: List<(UInt64, UInt64)> = [(0x21_u64, 73_u64)];
+    let settings = match H3Settings.from_entries(&extensions) {
+        Result.Ok(settings) => settings,
+        _ => return 6,
+    };
+    let reported = settings.to_entries();
+    let (id, value) = &reported[reported.len() - 1];
+    if *id != 0x21_u64 || *value != 73_u64 { return 7; }
+    let invalid: List<(UInt64, UInt64)> = [(6_u64, 0xffffffffffffffff_u64)];
+    match H3Settings.from_entries(&invalid) {
+        Result.Err(H3Error.SettingOutOfRange) => 1,
+        _ => 8,
+    }
+}
