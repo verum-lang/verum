@@ -313,7 +313,7 @@ implement Text {
     }
 
     /// Copy the UTF-8 content of an existing text into independently owned storage.
-    public fn from(s: &Text) -> Text {
+    public pure fn from(s: &Text) -> Text {
         text_copy(s)
     }
 
@@ -3505,7 +3505,7 @@ implement AddAssign<Text> for Text {
 // =============================================================================
 
 implement Clone for Text {
-    fn clone(&self) -> Text {
+    pure fn clone(&self) -> Text {
         Text.from(self)
     }
 }
