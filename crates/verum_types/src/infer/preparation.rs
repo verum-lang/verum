@@ -164,7 +164,7 @@ impl TypeChecker {
         }
     }
 
-    /// Register function, extern and constant signatures before checking bodies.
+    /// Register callable and module storage signatures before checking bodies.
     #[must_use]
     pub fn prepare_module_values(&mut self, module: &Module) -> List<TypeError> {
         self.with_module_declarations(module, |checker| checker.prepare_module_values_in_source_scope(module))
@@ -188,11 +188,24 @@ impl TypeChecker {
                 }
             }
         }
+        self.pre_register_module_storage(module);
+        errors
+    }
+
+    /// Publish forward references to module storage. Body checking validates
+    /// each initializer and reports declarations whose type fails to resolve.
+    pub fn pre_register_module_storage(&mut self, module: &Module) {
         for item in &module.items {
-            if let ItemKind::Const(decl) = &item.kind {
-                self.pre_register_const(decl);
+            if !self.cfg_evaluator.should_include_item(item) { continue; }
+            match &item.kind {
+                ItemKind::Const(decl) => self.pre_register_const(decl),
+                ItemKind::Static(decl) => {
+                    if let Ok(ty) = self.ast_to_type(&decl.ty) {
+                        self.pre_register_static(&decl.name.name, ty);
+                    }
+                }
+                _ => (),
             }
         }
-        errors
     }
 }

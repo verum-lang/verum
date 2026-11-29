@@ -1413,17 +1413,7 @@ impl<'s> CompilationPipeline<'s> {
 
                 // Pass 4.6: Pre-register const and static declarations (enables forward references)
                 // Constants and statics defined after functions should still be visible in function bodies.
-                for item in &module.items {
-                    if let verum_ast::ItemKind::Const(const_decl) = &item.kind {
-                        checker.pre_register_const(const_decl);
-                    }
-                    if let verum_ast::ItemKind::Static(static_decl) = &item.kind {
-                        // Pre-register static variable type for forward reference resolution
-                        if let Ok(ty) = checker.ast_to_type(&static_decl.ty) {
-                            checker.pre_register_static(&static_decl.name.name, ty);
-                        }
-                    }
-                }
+                checker.pre_register_module_storage(&module);
 
                 // Enable lenient context validation for files with @test annotations.
                 let has_test_annotation = module

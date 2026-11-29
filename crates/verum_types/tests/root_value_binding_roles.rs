@@ -85,6 +85,22 @@ fn declaration_roles_follow_the_nearest_binding_and_its_lifetime() {
 }
 
 #[test]
+fn prepared_bodies_see_the_enabled_module_static_signature() {
+    let module = parse(
+        "fn read_switch()->Bool {unsafe{SWITCH}}
+         static mut SWITCH:Bool=true;
+         @cfg(any()) static mut SWITCH:Int=7;",
+        1,
+    );
+    let mut checker = TypeChecker::new();
+    checker.register_primitives();
+    checker.set_current_module_path("consumer");
+    let errors = checker.prepare_module_declarations(&module);
+    assert!(errors.is_empty(), "{errors:?}");
+    checker.check_item(&module.items[0]).expect("read a forward Bool static");
+}
+
+#[test]
 fn source_const_static_and_function_registration_publish_value_roles() {
     let ast = parse(
         "const i32: Bool = true; static u64: Bool = true; fn f32() -> Bool { true }",

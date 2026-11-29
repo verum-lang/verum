@@ -300,16 +300,7 @@ impl<'s> CompilationPipeline<'s> {
         for (_, stdlib_mod) in &stdlib_modules {
             // ALIAS-VS-MARKER scope (#41).
             checker.set_alias_scope_from_items(&stdlib_mod.items);
-            for item in &stdlib_mod.items {
-                if let verum_ast::ItemKind::Const(const_decl) = &item.kind {
-                    checker.pre_register_const(const_decl);
-                }
-                if let verum_ast::ItemKind::Static(static_decl) = &item.kind {
-                    if let Ok(ty) = checker.ast_to_type(&static_decl.ty) {
-                        checker.pre_register_static(&static_decl.name.name, ty);
-                    }
-                }
-            }
+            checker.pre_register_module_storage(stdlib_mod);
         }
 
         // S6: Register platform intrinsics and module path stubs
