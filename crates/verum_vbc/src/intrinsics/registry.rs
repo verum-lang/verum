@@ -1629,6 +1629,10 @@ impl Intrinsic {
                 // either owner's Clone or Drop implementation.
                 | InlineSequenceId::Replace,
             )
+            // These transfer or release a Text byte buffer directly on both tiers.
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::TextAdoptOwned | InlineSequenceId::TextReleaseStorage,
+            )
             // Constructs a slice descriptor from pointer and length on the
             // calling stack. This bound establishes only absence of suspension.
             | CodegenStrategy::InlineSequence(InlineSequenceId::MakeSlice { .. })
