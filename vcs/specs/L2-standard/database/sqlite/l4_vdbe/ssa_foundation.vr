@@ -7,10 +7,8 @@
 //
 // Spec: sqlite-native spec §4.4 (VDBE как SSA IR)
 //
-// Asserts the SSA module surface compiles and lifting passes accept
-// real `VdbeProgram` inputs.  Does NOT yet assert semantic equivalence
-// after round-trip — that needs full phi resolution + jump patching
-// (tracked as #132 follow-ups).
+// Exercises the public CFG, dominator, lift and lower APIs on VdbeProgram.
+// ssa_lift_register_edges executes the register programs before and after lifting.
 
 mount core.*;
 mount collections.List;
@@ -26,14 +24,13 @@ mount core.database.sqlite.native.l4_vdbe.ssa.value.{
     ssa_value, value_id, kind_eq,
 };
 mount core.database.sqlite.native.l4_vdbe.ssa.block.{
-    block_id,
+    block_id, block_id_raw,
 };
 mount core.database.sqlite.native.l4_vdbe.ssa.cfg.cfg_new;
 mount core.database.sqlite.native.l4_vdbe.ssa.program.ssa_program_new;
 mount core.database.sqlite.native.l4_vdbe.ssa.dominator.build_dom_tree;
 mount core.database.sqlite.native.l4_vdbe.ssa.cfg_construction.build_cfg_skeleton;
 mount core.database.sqlite.native.l4_vdbe.ssa.from_register_vm.lift_vdbe_to_ssa;
-mount core.database.sqlite.native.l4_vdbe.ssa.phi_insertion.resolve_pending_phis;
 mount core.database.sqlite.native.l4_vdbe.ssa.to_register_vm.lower_ssa_to_vdbe;
 
 // -----------------------------------------------------------------------------
@@ -63,10 +60,10 @@ fn empty_ssa_program() {
 // -----------------------------------------------------------------------------
 
 fn cfg_skeleton_empty() {
-    let mut p: VdbeProgram = program_new("".clone(), 0);
-    let skel = build_cfg_skeleton(&p.instructions);
-    assert_eq(skel.spans.len(), 0);
-    assert_eq(skel.instr_to_block.len(), 0);
+    let instructions: List<Opcode> = List.new();
+    let skel = build_cfg_skeleton(&instructions);
+    assert_eq(skel.block_count(), 0);
+    assert(skel.block_for_instruction(0).is_none());
 }
 
 // -----------------------------------------------------------------------------
@@ -74,18 +71,12 @@ fn cfg_skeleton_empty() {
 // -----------------------------------------------------------------------------
 
 fn cfg_skeleton_straightline() {
-    let mut p = program_new("".clone(), 4);
-    let _ = p.emit(Integer(1, 0));
-    let _ = p.emit(Integer(2, 1));
-    let _ = p.emit(Add(0, 1, 2));
-    let _ = p.emit(Halt(0, 0));
-    let skel = build_cfg_skeleton(&p.instructions);
-    // 4 instructions, no branches → still 1 block (the only leader is
-    // index 0; Halt is a CF op but the instruction AFTER it is past
-    // the end so no new leader is added).
-    assert_eq(skel.spans.len(), 1);
-    assert_eq(skel.spans[0].start, 0);
-    assert_eq(skel.spans[0].end, 3);
+    let instructions: List<Opcode> = [Integer(1, 0), Integer(2, 1), Add(0, 1, 2), Halt(0, 0)];
+    let skel = build_cfg_skeleton(&instructions);
+    assert_eq(skel.block_count(), 1);
+    assert_eq(block_id_raw(&skel.block_for_instruction(0).unwrap()), 0);
+    assert_eq(block_id_raw(&skel.block_for_instruction(3).unwrap()), 0);
+    assert(skel.block_for_instruction(4).is_none());
 }
 
 // -----------------------------------------------------------------------------
@@ -99,20 +90,12 @@ fn lift_round_trip_smoke() {
     let _ = p.emit(Add(0, 1, 2));
     let _ = p.emit(Halt(0, 0));
 
-    let mut lifted = lift_vdbe_to_ssa(&p);
-    // value_count must have grown — at least 3 destinations (two
-    // IIntImm + one IAdd) plus the entry-block reservation.
-    assert(lifted.prog.value_count >= 4);
-
-    // Block count matches CFG skeleton (single block here).
-    assert_eq(lifted.prog.block_count(), 1);
-
-    // Phi resolution doesn't crash (no pending phis on this program).
-    resolve_pending_phis(&mut lifted);
-
-    // Back-translation produces a runnable VdbeProgram.
-    let out = lower_ssa_to_vdbe(&lifted.prog);
+    let ssa = lift_vdbe_to_ssa(&p).unwrap();
+    assert(ssa.value_count() >= 4);
+    assert_eq(ssa.block_count(), 1);
+    let out = lower_ssa_to_vdbe(&ssa);
     assert(out.instruction_count() >= 4);
+    assert(*out.sql_text() == *p.sql_text());
 }
 
 // -----------------------------------------------------------------------------

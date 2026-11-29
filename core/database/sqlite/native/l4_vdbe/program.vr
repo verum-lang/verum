@@ -154,6 +154,10 @@ implement VdbeProgram {
     public fn instruction_count(&self) -> Int { self.instructions.len() }
     public fn register_count(&self) -> Int { self.num_registers }
 
+    public(in core.database.sqlite.native.l4_vdbe) fn metadata(&self) -> (ConstantPool, List<ResultColumn>, List<CursorDecl>) {
+        (self.constants, self.result_columns, self.cursors)
+    }
+
     public(in core.database.sqlite.native.l4_vdbe) fn with_metadata(
         mut self, constants: ConstantPool, columns: List<ResultColumn>, cursors: List<CursorDecl>,
     ) -> VdbeProgram {

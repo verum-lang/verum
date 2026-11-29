@@ -174,7 +174,10 @@ public type SsaInst is
     | IReturn(ValueId)                                   // return-address register
 
     /// Yield to caller (used in step-by-step execution).
-    | IYield(BlockId);                                   // resume_block
+    | IYield(BlockId)                                    // resume_block
+
+    /// The value in an existing VDBE register when execution starts.
+    | IInputRegister(SsaValue);
 
 /// One incoming edge into a phi node.
 public type PhiOperand is {
@@ -226,6 +229,7 @@ public fn inst_terminator_targets(inst: &SsaInst) -> List<BlockId> {
 /// the instruction has no result (terminators, cursor ops, agg step).
 public fn inst_dst(inst: &SsaInst) -> Maybe<SsaValue> {
     match inst {
+        IInputRegister(d)       => Maybe.Some(d.clone()),
         IConst(d, _)            => Maybe.Some(d.clone()),
         INull(d)                => Maybe.Some(d.clone()),
         IIntImm(d, _)           => Maybe.Some(d.clone()),
@@ -275,6 +279,7 @@ public fn inst_dst(inst: &SsaInst) -> Maybe<SsaValue> {
 public fn inst_operands(inst: &SsaInst) -> List<SsaValue> {
     let mut out: List<SsaValue> = List.new();
     match inst {
+        IInputRegister(_)        => {}
         IConst(_, _)             => {}
         INull(_)                 => {}
         IIntImm(_, _)            => {}

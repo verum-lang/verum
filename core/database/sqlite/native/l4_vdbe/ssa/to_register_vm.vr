@@ -34,10 +34,16 @@ type LowerState is {
 
 fn slot(value: &SsaValue) -> Int { value_id_raw(&value.id()) - 1 }
 
-fn record_definition(defs: &mut List<Maybe<Definition>>, inst: &SsaInst, block: Int, pos: Int) {
+fn record_definition(defs: &mut List<Maybe<Definition>>, inst: &SsaInst, block: Int, pos: Int, inputs: Int) {
     if let Maybe.Some(dst) = inst_dst(inst) {
         let raw = value_id_raw(&dst.id());
         assert(raw > 0 && raw <= defs.len(), "invalid SQLite SSA definition ID");
+        if inst is SsaInst.IInputRegister(_) {
+            assert(block == 0 && raw <= inputs && kind_eq(&dst.kind(), &SValueKind.SkAny),
+                "invalid SQLite SSA caller input");
+        } else {
+            assert(raw > inputs, "SQLite SSA definition overwrites a caller input");
+        }
         assert(defs[raw - 1] is Maybe.None, "duplicate SQLite SSA definition");
         defs[raw - 1] = Maybe.Some(Definition { block: block, position: pos, kind: dst.kind() });
     }
@@ -146,12 +152,14 @@ fn constant_opcode(out: &VdbeProgram, dst: &SsaValue, index: Int, count: Int) ->
 }
 
 fn emit_body(st: &mut LowerState, out: &mut VdbeProgram, inst: &SsaInst) {
-    let op = match inst {
+    let op: Opcode = match inst {
+        // The input prefix is physically reserved in the register file.
+        IInputRegister(_) => return,
         IConst(d, idx) => constant_opcode(out, d, idx, st.constant_count),
         INull(d) => Opcode.Null(slot(d), slot(d)),
         IIntImm(d, value) => {
-            let small = value as Int;
-            if (small as Int64) == value { Opcode.Integer(small, slot(d)) }
+            let small = (*value) as Int;
+            if (small as Int64) == *value { Opcode.Integer(small, slot(d)) }
             else { Opcode.Int64(out.add_constant(ConstantEntry.KInt(value)), slot(d)) }
         }
         IAdd(d, a, b) => Opcode.Add(slot(a), slot(b), slot(d)),
@@ -199,7 +207,9 @@ fn resolve_edges(st: &mut LowerState, ssa: &SsaProgram, out: &mut VdbeProgram) {
     let mut positions: List<Int> = List.from_elem(-1, st.starts.len());
     let mut dest = 0;
     while dest < st.starts.len() {
-        let phis = ssa.graph().get(&block_id(dest)).phis();
+        let dest_id = block_id(dest);
+        let block = ssa.graph().get(&dest_id);
+        let phis = block.phis();
         assert(phis.is_empty() || dest != block_id_raw(&ssa.graph().entry_id()), "SQLite SSA entry phi has no initial value");
         let mut sources: List<List<Int>> = List.new();
         let mut e = 0;
@@ -271,17 +281,21 @@ public fn lower_ssa_to_vdbe(ssa: &SsaProgram) -> VdbeProgram {
     let cfg = ssa.graph();
     let count = cfg.block_count();
     let slots = ssa.value_count() - 1;
-    let mut defs: List<Maybe<Definition>> = List.new();
-    while defs.len() < slots { defs.push(Maybe.None); }
+    let mut defs: List<Maybe<Definition>> = List.with_capacity(slots);
+    while defs.len() < slots {
+        let missing: Maybe<Definition> = Maybe.None;
+        defs.push(missing);
+    }
     let mut incoming: List<List<IncomingEdge>> = List.new();
     let mut b = 0;
     while b < count {
         incoming.push(List.new());
-        let block = cfg.get(&block_id(b));
-        for phi in block.phis() { record_definition(&mut defs, phi, b, -1); }
+        let id = block_id(b);
+        let block = cfg.get(&id);
+        for phi in block.phis() { record_definition(&mut defs, phi, b, -1, ssa.input_register_count()); }
         let mut i = 0;
         while i < block.instructions().len() {
-            record_definition(&mut defs, &block.instructions()[i], b, i);
+            record_definition(&mut defs, &block.instructions()[i], b, i, ssa.input_register_count());
             i = i + 1;
         }
         b = b + 1;
@@ -294,7 +308,8 @@ public fn lower_ssa_to_vdbe(ssa: &SsaProgram) -> VdbeProgram {
     b = 0;
     while b < count {
         st.starts[b] = out.instruction_count();
-        let block = cfg.get(&block_id(b));
+        let id = block_id(b);
+        let block = cfg.get(&id);
         let mut i = 0;
         while i < block.instructions().len() {
             let inst = &block.instructions()[i];

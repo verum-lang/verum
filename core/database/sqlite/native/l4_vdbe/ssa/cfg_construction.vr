@@ -44,18 +44,35 @@ mount core.database.sqlite.native.l4_vdbe.ssa.block.{BlockId, block_id, block_id
 // -----------------------------------------------------------------------------
 
 public type BlockSpan is {
-    block: BlockId,
-    start: Int,        // first instruction index (inclusive)
-    end: Int,          // last instruction index (inclusive)
+    public(in super) block: BlockId,
+    public(in super) start: Int,        // first instruction index (inclusive)
+    public(in super) end: Int,          // last instruction index (inclusive)
 };
 
 public type CfgSkeleton is {
-    spans: List<BlockSpan>,
+    public(in super) spans: List<BlockSpan>,
     /// `instr_to_block[i]` is the BlockId of the basic block that
     /// CONTAINS instruction `i`.  -1 for indices that are out of
     /// range.  Used by the lifter to translate jump targets.
     instr_to_block: List<Int>,
+    exit: Maybe<BlockId>,
 };
+
+implement CfgSkeleton {
+    public fn block_count(&self) -> Int { self.spans.len() }
+
+    public(in super) fn target_block(&self, index: Int) -> Maybe<BlockId> {
+        if index == self.instr_to_block.len() { return self.exit; }
+        self.block_for_instruction(index)
+    }
+
+    public fn block_for_instruction(&self, index: Int) -> Maybe<BlockId> {
+        match self.instr_to_block.get(index) {
+            Maybe.Some(id) => Maybe.Some(block_id(id)),
+            Maybe.None => Maybe.None,
+        }
+    }
+}
 
 // -----------------------------------------------------------------------------
 // Public entry point
@@ -69,6 +86,7 @@ public fn build_cfg_skeleton(instructions: &List<Opcode>) -> CfgSkeleton {
         return CfgSkeleton {
             spans: List.new(),
             instr_to_block: List.new(),
+            exit: Maybe.None,
         };
     }
 
@@ -83,6 +101,8 @@ public fn build_cfg_skeleton(instructions: &List<Opcode>) -> CfgSkeleton {
     is_leader[0] = true;
 
     // 1b + 1c: scan instructions for jump targets + post-terminator.
+    let mut targets_entry = false;
+    let mut needs_exit = false;
     let mut idx: Int = 0;
     while idx < n {
         let op = &instructions[idx];
@@ -92,6 +112,9 @@ public fn build_cfg_skeleton(instructions: &List<Opcode>) -> CfgSkeleton {
         let ends_block = match jump_target(op) {
             Maybe.Some(tgt) => {
                 if tgt >= 0 && tgt < n { is_leader[tgt] = true; }
+                if tgt == 0 { targets_entry = true; }
+                if tgt == n { needs_exit = true; }
+                if idx == n - 1 && !(op is Opcode.Goto(_) || op is Opcode.Init(_)) { needs_exit = true; }
                 true
             }
             Maybe.None => op is Opcode.Return(_) || op is Opcode.Halt(_, _),
@@ -108,6 +131,12 @@ public fn build_cfg_skeleton(instructions: &List<Opcode>) -> CfgSkeleton {
     // -------------------------------------------------------------------------
     let mut spans: List<BlockSpan> = List.new();
     let mut next_block_id: Int = 0;
+    // Entry begins with the caller's register file. A jump to instruction
+    // zero on a later iteration must retain the values from that backedge.
+    if targets_entry {
+        spans.push(BlockSpan { block: block_id(0), start: 0, end: -1 });
+        next_block_id = 1;
+    }
     let mut span_start: Int = 0;
 
     let mut j: Int = 1;
@@ -129,6 +158,13 @@ public fn build_cfg_skeleton(instructions: &List<Opcode>) -> CfgSkeleton {
         start: span_start,
         end: n - 1,
     });
+
+    // A final conditional may fall through to the end of the program.
+    let exit = if needs_exit {
+        let id = block_id(next_block_id + 1);
+        spans.push(BlockSpan { block: id, start: n, end: n - 1 });
+        Maybe.Some(id)
+    } else { Maybe.None };
 
     // -------------------------------------------------------------------------
     // Phase 3: build instr_to_block mapping
@@ -152,5 +188,6 @@ public fn build_cfg_skeleton(instructions: &List<Opcode>) -> CfgSkeleton {
     CfgSkeleton {
         spans: spans,
         instr_to_block: instr_to_block,
+        exit: exit,
     }
 }

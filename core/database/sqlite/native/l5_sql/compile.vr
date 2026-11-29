@@ -52,10 +52,7 @@ mount core.database.sqlite.native.l5_sql.cost_annotated.{
 mount core.database.sqlite.native.l4_vdbe.{
     VdbeProgram, optimize,
 };
-mount core.database.sqlite.native.l4_vdbe.ssa.from_register_vm.{
-    lift_vdbe_to_ssa, LiftResult,
-};
-mount core.database.sqlite.native.l4_vdbe.ssa.phi_insertion.resolve_pending_phis;
+mount core.database.sqlite.native.l4_vdbe.ssa.from_register_vm.lift_vdbe_to_ssa;
 mount core.database.sqlite.native.l4_vdbe.ssa.optimizer.{
     optimize_ssa, SsaOptimizerReport,
 };
@@ -156,7 +153,7 @@ public type CompileOptions is {
     /// noop_elim, move-chain).  Equivalent to historical default.
     run_optimizer: Bool,
     /// `true` → route through the SSA-canonical pipeline per spec
-    /// §4.4: codegen → lift_vdbe_to_ssa → resolve_pending_phis →
+    /// §4.4: codegen → lift_vdbe_to_ssa (including phi construction) →
     /// optimize_ssa (DCE + jump-threading) → lower_ssa_to_vdbe.
     use_ssa_pipeline: Bool,
     /// `true` → run plan-level passes (flatten Project chains,
@@ -290,10 +287,12 @@ public fn compile_with_options(
     // VdbeProgram.  Adds O(N) lift+lower cost but enables the SSA
     // optimizer to see the full program shape.  Spec §4.4 promise.
     if opts.use_ssa_pipeline {
-        let mut lifted = lift_vdbe_to_ssa(&program);
-        resolve_pending_phis(&mut lifted);
-        let _report = optimize_ssa(&mut lifted.prog);
-        program = lower_ssa_to_vdbe(&lifted.prog);
+        let mut ssa = match lift_vdbe_to_ssa(&program) {
+            Result.Ok(result) => result,
+            Result.Err(reason) => return Result.Err(CeCodegen(CodegenError.Unsupported(reason))),
+        };
+        let _ = optimize_ssa(&mut ssa);
+        program = lower_ssa_to_vdbe(&ssa);
     }
 
     // L4 peephole optimizer (thread_jumps / DCE / noop_elim /

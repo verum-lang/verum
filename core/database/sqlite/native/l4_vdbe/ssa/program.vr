@@ -33,9 +33,9 @@ mount collections.List;
 mount base.{Text, Maybe};
 mount core.database.sqlite.native.l4_vdbe.program.{
     ConstantPool, ResultColumn, CursorDecl,
-    constant_pool_new, VdbeProgram, program_new
+    constant_pool_new, ConstantEntry, VdbeProgram, program_new
 };
-mount core.database.sqlite.native.l4_vdbe.ssa.value.{ValueId, value_id};
+mount core.database.sqlite.native.l4_vdbe.ssa.value.{ValueId, value_id, SsaValue, SValueKind, ssa_value};
 mount core.database.sqlite.native.l4_vdbe.ssa.cfg.{Cfg, cfg_new};
 
 // -----------------------------------------------------------------------------
@@ -47,22 +47,40 @@ public type affine SsaProgram is {
     constants: ConstantPool,
     result_columns: List<ResultColumn>,
     cursors: List<CursorDecl>,
+    inputs: Int,                 // caller-visible register prefix
     value_count: Int,            // next ValueId to allocate
     sql: Text,                   // original SQL for EXPLAIN / trace
 };
 
 public fn ssa_program_new(sql: Text) -> SsaProgram {
+    with_metadata(sql, constant_pool_new(), List.new(), List.new(), 0)
+}
+
+public(in super) fn lift_program_metadata(source: &VdbeProgram) -> SsaProgram {
+    let (constants, columns, cursors) = source.metadata();
+    with_metadata(source.sql_text().clone(), constants, columns, cursors, source.register_count())
+}
+
+fn with_metadata(sql: Text, constants: ConstantPool, columns: List<ResultColumn>, cursors: List<CursorDecl>, inputs: Int) -> SsaProgram {
     SsaProgram {
         cfg: cfg_new(),
-        constants: constant_pool_new(),
-        result_columns: List.new(),
-        cursors: List.new(),
-        value_count: 1,          // ValueId(0) is reserved (see value.vr)
+        constants: constants,
+        result_columns: columns,
+        cursors: cursors,
+        inputs: inputs,
+        value_count: inputs + 1, // Input r maps to ValueId(r + 1), before any new definitions.
         sql: sql,
     }
 }
 
 implement SsaProgram {
+    public(in super) fn input_register_count(&self) -> Int { self.inputs }
+
+    public(in super) fn input_register(&self, index: Int) -> SsaValue {
+        assert(index >= 0 && index < self.inputs, "invalid SQLite SSA input register");
+        ssa_value(value_id(index + 1), SValueKind.SkAny)
+    }
+
     public fn block_count(&self) -> Int { self.cfg.block_count() }
 
     /// The next value ID. Index zero is reserved.
@@ -77,6 +95,8 @@ implement SsaProgram {
     }
 
     public(in core.database.sqlite.native.l4_vdbe.ssa) fn constant_count(&self) -> Int { self.constants.len() }
+
+    public(in super) fn constant_at(&self, index: Int) -> ConstantEntry { self.constants.get(index) }
 
     /// Allocate a fresh ValueId.  Used by `SsaBuilder` and by
     /// peephole optimisations that introduce new computations.

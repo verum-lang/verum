@@ -1,0 +1,187 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: sqlite, vdbe, ssa, phi, control-flow
+// @timeout: 15000
+// @expected-exit: 0
+
+module tests.sqlite.ssa_lift_register_edges;
+
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
+mount core.database.sqlite.native.l4_vdbe.program.{VdbeProgram, program_new};
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.l4_vdbe.interpreter.{VdbeState, StepResult, vdbe_state_new, run_until_row};
+mount core.database.sqlite.native.l4_vdbe.ssa.from_register_vm.lift_vdbe_to_ssa;
+mount core.database.sqlite.native.l4_vdbe.ssa.to_register_vm.lower_ssa_to_vdbe;
+
+fn round_trip(input: &VdbeProgram) -> VdbeProgram {
+    let ssa = lift_vdbe_to_ssa(input).unwrap();
+    let out = lower_ssa_to_vdbe(&ssa);
+    assert(*out.sql_text() == *input.sql_text());
+    assert_eq(out.result_column_count(), input.result_column_count());
+    out
+}
+
+fn row(state: &mut VdbeState, program: &VdbeProgram) -> Maybe<Int64> {
+    match run_until_row(state, program, 120) {
+        StepResult.Row(start, count) => {
+            assert(count == 1);
+            match state.reg(start) {
+                Register.RInt(n) => Maybe.Some(n),
+                Register.RNull => Maybe.None,
+                _ => panic("expected an integer or SQL NULL"),
+            }
+        }
+        _ => panic("expected a row within the instruction budget"),
+    }
+}
+
+fn rows(program: &VdbeProgram, expected: &List<Maybe<Int64>>) {
+    let mut state = vdbe_state_new(program);
+    for value in expected { assert_eq(row(&mut state, program), *value); }
+    assert(run_until_row(&mut state, program, 120) is StepResult.Done);
+}
+
+fn compare(program: &VdbeProgram, expected: List<Maybe<Int64>>) {
+    rows(program, &expected);
+    let out = round_trip(program);
+    rows(&out, &expected);
+}
+
+fn diamond(flag: Int, initialize: Bool) {
+    let mut p = program_new(" /* diamond */ SELECT v ", 2);
+    p.declare_result_column("v", "INTEGER");
+    let _ = p.emit(Opcode.Integer(flag, 0));
+    let _ = p.emit(Opcode.If(0, 4));
+    let _ = p.emit(if initialize { Opcode.Integer(17, 1) } else { Opcode.Noop });
+    let _ = p.emit(Opcode.Goto(5));
+    let _ = p.emit(Opcode.Integer(29, 1));
+    let _ = p.emit(Opcode.ResultRow(1, 1));
+    let _ = p.emit(Opcode.Halt(0, 0));
+    let expected: Maybe<Int64> = if flag != 0 { Maybe.Some(29_i64) }
+        else if initialize { Maybe.Some(17_i64) } else { Maybe.None };
+    compare(&p, List.from_elem(expected, 1));
+}
+
+fn loop_values() {
+    let mut p = program_new("loop", 3);
+    let _ = p.emit(Opcode.Integer(1, 0));
+    let _ = p.emit(Opcode.Integer(3, 1));
+    let _ = p.emit(Opcode.Integer(0, 2));
+    let _ = p.emit(Opcode.Add(0, 2, 2));
+    let _ = p.emit(Opcode.ResultRow(2, 1));
+    let _ = p.emit(Opcode.Lt(2, 1, 3));
+    let _ = p.emit(Opcode.Halt(0, 0));
+    let mut expected: List<Maybe<Int64>> = List.new();
+    expected.push(Maybe.Some(1_i64));
+    expected.push(Maybe.Some(2_i64));
+    expected.push(Maybe.Some(3_i64));
+    compare(&p, expected);
+}
+
+fn overlap_rows(p: &mut VdbeProgram) {
+    let mut i = 0;
+    while i < 4 { let _ = p.emit(Opcode.ResultRow(i, 1)); i = i + 1; }
+}
+
+fn overlapping_ranges() {
+    let mut p = program_new("overlapping move and copy", 4);
+    let _ = p.emit(Opcode.Integer(11, 0));
+    let _ = p.emit(Opcode.Integer(22, 1));
+    let _ = p.emit(Opcode.Integer(33, 2));
+    let _ = p.emit(Opcode.Move(0, 1, 3));
+    overlap_rows(&mut p);
+    let _ = p.emit(Opcode.Move(1, 0, 3));
+    overlap_rows(&mut p);
+    let _ = p.emit(Opcode.Copy(0, 1, 3));
+    overlap_rows(&mut p);
+    let _ = p.emit(Opcode.Halt(0, 0));
+
+    let mut expected: List<Maybe<Int64>> = List.new();
+    let absent: Maybe<Int64> = Maybe.None;
+    expected.push(absent);
+    expected.push(Maybe.Some(11_i64));
+    expected.push(Maybe.Some(22_i64));
+    expected.push(Maybe.Some(33_i64));
+    expected.push(Maybe.Some(11_i64));
+    expected.push(Maybe.Some(22_i64));
+    expected.push(Maybe.Some(33_i64));
+    expected.push(absent);
+    let mut i = 0;
+    while i < 4 { expected.push(Maybe.Some(11_i64)); i = i + 1; }
+    compare(&p, expected);
+}
+
+fn entry_backedge() {
+    let mut p = program_new("entry backedge", 1);
+    let _ = p.emit(Opcode.ResultRow(0, 1));
+    let _ = p.emit(Opcode.If(0, 4));
+    let _ = p.emit(Opcode.Integer(1, 0));
+    let _ = p.emit(Opcode.Goto(0));
+    let _ = p.emit(Opcode.Halt(0, 0));
+    let mut expected: List<Maybe<Int64>> = List.new();
+    let absent: Maybe<Int64> = Maybe.None;
+    expected.push(absent);
+    expected.push(Maybe.Some(1_i64));
+    compare(&p, expected);
+}
+
+fn caller_supplied_input() {
+    let mut p = program_new("entry registers", 2);
+    let _ = p.emit(Opcode.Integer(1, 0));
+    let _ = p.emit(Opcode.ResultRow(1, 1));
+    let _ = p.emit(Opcode.Halt(0, 0));
+    let out = round_trip(&p);
+    let mut original = vdbe_state_new(&p);
+    let mut lowered = vdbe_state_new(&out);
+    original.set_reg(1, Register.RInt(-51_i64));
+    lowered.set_reg(1, Register.RInt(-51_i64));
+    assert_eq(row(&mut original, &p), Maybe.Some(-51_i64));
+    assert_eq(row(&mut lowered, &out), Maybe.Some(-51_i64));
+}
+
+fn unknown_definition() {
+    let mut p = program_new("bound parameter", 1);
+    let _ = p.emit(Opcode.Integer(42, 0));
+    let _ = p.emit(Opcode.Variable(0, 1));
+    let _ = p.emit(Opcode.ResultRow(0, 1));
+    match lift_vdbe_to_ssa(&p) {
+        Result.Err(reason) => assert_eq(reason, "SQLite SSA instruction 1 cannot lift Variable"),
+        Result.Ok(_) => panic("parameter binding silently inherited an earlier definition"),
+    }
+    p.replace(0, Opcode.Goto(2));
+    let absent: Maybe<Int64> = Maybe.None;
+    compare(&p, List.from_elem(absent, 1));
+}
+
+fn invalid_source() {
+    let mut p = program_new("bad register", 2);
+    let _ = p.emit(Opcode.ResultRow(1, 2));
+    match lift_vdbe_to_ssa(&p) {
+        Result.Err(reason) => assert_eq(reason, "SQLite SSA instruction 0 uses register 2 outside its register file"),
+        Result.Ok(_) => panic("invalid register range was accepted"),
+    }
+    p.replace(0, Opcode.Goto(3));
+    match lift_vdbe_to_ssa(&p) {
+        Result.Err(reason) => assert_eq(reason, "SQLite SSA instruction 0 has invalid jump target 3"),
+        Result.Ok(_) => panic("invalid jump target was accepted"),
+    }
+    p.replace(0, Opcode.Goto(1));
+    compare(&p, List.new());
+}
+
+fn main() {
+    diamond(0, true);
+    diamond(1, true);
+    diamond(0, false);
+    diamond(1, false);
+    loop_values();
+    overlapping_ranges();
+    entry_backedge();
+    caller_supplied_input();
+    unknown_definition();
+    invalid_source();
+}
