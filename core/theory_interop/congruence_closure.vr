@@ -205,12 +205,12 @@ public type CongruenceClosure is {
 /// True iff the two terms were merged by the closure (semantically
 /// equal under the input equations).
 public fn closure_merged(c: &CongruenceClosure, t1_id: Int, t2_id: Int) -> Bool {
-    c.uf.same_set(t1_id, t2_id)
+    closure_representative(c, t1_id) == closure_representative(c, t2_id)
 }
 
 /// Canonical representative of the term's equivalence class.
-public fn closure_representative(c: &mut CongruenceClosure, t_id: Int) -> Int {
-    c.uf.find(t_id)
+public fn closure_representative(c: &CongruenceClosure, t_id: Int) -> Int {
+    c.uf.representative(t_id)
 }
 
 // =============================================================================
@@ -367,13 +367,13 @@ public axiom congruence_close_sound(
     t2_id: Int,
 ) -> Bool
     requires {
-        let mut c = congruence_close(eqs.clone());
+        let c = congruence_close(eqs.clone());
         closure_merged(&c, t1_id, t2_id)
     }
     ensures  // soundness: representatives match
         {
-            let mut c = congruence_close(eqs);
-            closure_representative(&mut c, t1_id) == closure_representative(&mut c, t2_id)
+            let c = congruence_close(eqs);
+            closure_representative(&c, t1_id) == closure_representative(&c, t2_id)
         };
 
 /// **The procedure is complete**: terms semantically equal under the
@@ -387,12 +387,12 @@ public axiom congruence_close_complete(
     t2_id: Int,
 ) -> Bool
     requires {
-        let mut c = congruence_close(eqs.clone());
-        closure_representative(&mut c, t1_id) == closure_representative(&mut c, t2_id)
+        let c = congruence_close(eqs.clone());
+        closure_representative(&c, t1_id) == closure_representative(&c, t2_id)
     }
     ensures  // completeness: merger predicate confirms
         {
-            let mut c = congruence_close(eqs);
+            let c = congruence_close(eqs);
             closure_merged(&c, t1_id, t2_id)
         };
 
@@ -415,6 +415,6 @@ public axiom gauge_decidability_via_congruence_closure(
     requires true
     ensures  // decidability: the merger predicate is total
         {
-            let mut c = congruence_close(eqs);
+            let c = congruence_close(eqs);
             closure_merged(&c, t1_id, t2_id) || !closure_merged(&c, t1_id, t2_id)
         };

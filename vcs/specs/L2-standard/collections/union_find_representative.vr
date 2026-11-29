@@ -1,0 +1,79 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, union-find, ownership
+// @expected-exit: 0
+module integration.union_find_representative;
+
+mount core.collections.union_find.{UnionFind, UnionFindInt};
+mount core.base.protocols.{Hash, Hasher, Eq, PartialEq};
+
+fn connected(forest: &UnionFindInt, a: Int, b: Int) -> Bool {
+    forest.representative(a) == forest.representative(b)
+}
+
+fn probe_representatives() -> Int {
+    let mut forest = UnionFindInt.new(9);
+    for i in 0..4 { assert(forest.union(2 * i, 2 * i + 1)); }
+    assert(forest.union(0, 2));
+    assert(forest.union(4, 6));
+    assert(forest.union(0, 4));
+    let root = forest.representative(7);
+    for i in 0..8 {
+        assert(connected(&forest, i, 7));
+        assert(!connected(&forest, i, 8));
+        assert(forest.find(i) == root);
+    }
+    assert(forest.component_count() == 2);
+    assert(forest.component_size(7) == 8);
+    forest.clear();
+    for i in 0..9 { assert(forest.representative(i) == i); }
+    1
+}
+
+type Label is { id: Int };
+implement PartialEq for Label {
+    fn eq(&self, other: &Label) -> Bool { self.id == other.id }
+}
+implement Eq for Label {}
+implement Hash for Label {
+    fn hash(&self, sink: &mut Hasher) { sink.write_byte(7_u8); }
+}
+
+fn probe_hash_collisions() -> Int {
+    let mut forest: UnionFind<Label> = UnionFind.new();
+    for i in 0..10 { forest.make(Label { id: i }); }
+    for i in 0..10 { forest.make(Label { id: i }); }
+    assert(forest.len() == 10 && forest.component_count() == 10);
+    assert(forest.union(Label { id: 1 }, Label { id: 9 }));
+    assert(!forest.union(Label { id: 9 }, Label { id: 1 }));
+    assert(forest.component_count() == 9);
+    assert(forest.component_size(&Label { id: 1 }) == 2);
+    for i in 0..10 {
+        assert(forest.same_set(&Label { id: 1 }, &Label { id: i }) == (i == 1 || i == 9));
+    }
+    assert(forest.same_set(&Label { id: 10 }, &Label { id: 10 }));
+    assert(!forest.same_set(&Label { id: 10 }, &Label { id: 11 }));
+    assert(forest.component_size(&Label { id: 10 }) == 1 && forest.len() == 10);
+    1
+}
+
+fn probe_owned_label_lookup() -> Int {
+    let mut forest: UnionFind<Int> = UnionFind.new();
+    assert(forest.find(&37) == 37 && forest.len() == 0);
+    assert(forest.union(10, 11));
+    assert(forest.union(12, 13));
+    assert(forest.union(13, 11));
+    let root = forest.find(&13);
+    assert(root == 10 || root == 11 || root == 12 || root == 13);
+    for value in 10..14 { assert(forest.find(&value) == root); }
+    assert(forest.component_size(&root) == 4);
+    1
+}
+
+fn main() -> Int {
+    assert(probe_representatives() == 1);
+    assert(probe_hash_collisions() == 1);
+    assert(probe_owned_label_lookup() == 1);
+    0
+}

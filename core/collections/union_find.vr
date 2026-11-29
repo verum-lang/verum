@@ -81,28 +81,50 @@ public type UnionFindInt is {
 implement UnionFindInt {
     public fn new(n: Int) -> UnionFindInt {
         let count = if n < 0 { 0 } else { n };
-        let mut parent: List<Int> = [];
-        let mut rank:   List<Int> = [];
-        let mut size:   List<Int> = [];
-        let mut i: Int = 0;
-        while i < count {
-            parent.push(i);
-            rank.push(0);
-            size.push(1);
-            i = i + 1;
-        }
-        UnionFindInt {
-            parent: parent, rank: rank, size: size,
-            components: count,
+        let mut forest = UnionFindInt {
+            parent: List.with_capacity(count), rank: List.with_capacity(count),
+            size: List.with_capacity(count), components: 0,
+        };
+        for _ in 0..count { forest.add_singleton(); }
+        forest
+    }
+
+    fn reserve_singleton(&mut self) {
+        self.parent.reserve(1);
+        self.rank.reserve(1);
+        self.size.reserve(1);
+    }
+
+    fn add_singleton(&mut self) -> Int {
+        let index = self.parent.len();
+        self.parent.push(index);
+        self.rank.push(0);
+        self.size.push(1);
+        self.components = self.components + 1;
+        index
+    }
+
+    /// Observe the representative without modifying the forest. Union by
+    /// rank bounds the number of parent links by the logarithm of its size.
+    public fn representative(&self, x: Int) -> Int {
+        let mut node = x;
+        loop {
+            let parent = self.parent[node];
+            if parent == node { return node; }
+            node = parent;
         }
     }
 
-    /// Find the representative of `x`'s set, applying path
-    /// compression on the way.
+    /// Find the representative and compress the visited path.
     public fn find(&mut self, x: Int) -> Int {
-        if self.parent[x] == x { return x; }
-        let root = self.find(self.parent[x]);
-        self.parent[x] = root;
+        let root = self.representative(x);
+        let mut node = x;
+        while node != root {
+            let parent = self.parent[node];
+            if parent == root { break; }
+            self.parent[node] = root;
+            node = parent;
+        }
         root
     }
 
@@ -159,78 +181,89 @@ implement UnionFindInt {
 // Generic (map-backed)
 // =============================================================================
 
+// Each label is owned once. The integer link connects labels with the same
+// full hash; key equality still decides membership under hash collisions.
+type IndexedLabel<T> is { value: T, previous: Maybe<Int> };
+
 public type UnionFind<T: Hash + Eq> is {
-    parent:     Map<T, T>,
-    rank:       Map<T, Int>,
-    size:       Map<T, Int>,
-    components: Int,
+    heads: Map<Int, Int>,
+    labels: List<IndexedLabel<T>>,
+    forest: UnionFindInt,
 };
 
 implement<T: Hash + Eq> UnionFind<T> {
     public fn new() -> UnionFind<T> {
-        UnionFind {
-            parent:     Map.new(),
-            rank:       Map.new(),
-            size:       Map.new(),
-            components: 0,
+        UnionFind { heads: Map.new(), labels: List.new(), forest: UnionFindInt.new(0) }
+    }
+
+    fn locate(&self, start: Maybe<Int>, key: &T) -> Maybe<Int> {
+        let mut current = start;
+        while let Maybe.Some(index) = current {
+            let entry = &self.labels[index];
+            if entry.value.eq(key) { return current; }
+            current = entry.previous;
+        }
+        Maybe.None
+    }
+
+    fn index_of(&self, key: &T) -> Maybe<Int> {
+        self.locate(self.heads.get(key.hash_value()), key)
+    }
+
+    /// Each distinct label has one permanent index in the dense forest.
+    fn ensure_index(&mut self, key: T) -> Int {
+        let hash = key.hash_value();
+        let head = self.heads.get(hash);
+        match self.locate(head, &key) {
+            Maybe.Some(index) => index,
+            Maybe.None => {
+                self.heads.reserve(1);
+                self.forest.reserve_singleton();
+                self.labels.push(IndexedLabel { value: key, previous: head });
+                let index = self.forest.add_singleton();
+                self.heads.insert(hash, index);
+                index
+            },
         }
     }
 
-    /// Ensure `x` is known to the structure. New elements start as
-    /// their own singleton component.
     public fn make(&mut self, x: T) {
-        if self.parent.contains_key(x.clone()) { return; }
-        self.parent.insert(x.clone(), x.clone());
-        self.rank.insert(x.clone(), 0);
-        self.size.insert(x, 1);
-        self.components = self.components + 1;
+        self.ensure_index(x);
     }
 
-    public fn find(&mut self, x: &T) -> T {
-        let parent = match self.parent.get(x.clone()) {
-            Maybe.Some(p) => p.clone(),
-            Maybe.None    => return x.clone(),   // unregistered = own root
-        };
-        if parent == *x { return parent; }
-        let root = self.find(&parent);
-        self.parent.insert(x.clone(), root.clone());
-        root
+    public fn find(&mut self, x: &T) -> T where T: Clone {
+        match self.index_of(x) {
+            Maybe.Some(index) => {
+                let root = self.forest.find(index);
+                self.labels[root].value.clone()
+            },
+            Maybe.None => x.clone(),
+        }
     }
 
     public fn union(&mut self, a: T, b: T) -> Bool {
-        self.make(a.clone());
-        self.make(b.clone());
-        let ra = self.find(&a);
-        let rb = self.find(&b);
-        if ra == rb { return false; }
-        let ra_rank = match self.rank.get(ra.clone()) { Maybe.Some(n) => n, Maybe.None => 0 };
-        let rb_rank = match self.rank.get(rb.clone()) { Maybe.Some(n) => n, Maybe.None => 0 };
-        let (big, small) = if ra_rank < rb_rank { (rb, ra) } else { (ra, rb) };
-        self.parent.insert(small.clone(), big.clone());
-
-        let big_size = match self.size.get(big.clone()) { Maybe.Some(n) => n, Maybe.None => 1 };
-        let small_size = match self.size.get(small.clone()) { Maybe.Some(n) => n, Maybe.None => 1 };
-        self.size.insert(big.clone(), big_size + small_size);
-
-        if ra_rank == rb_rank {
-            let br = match self.rank.get(big.clone()) { Maybe.Some(n) => n, Maybe.None => 0 };
-            self.rank.insert(big, br + 1);
-        }
-        self.components = self.components - 1;
-        true
+        let left = self.ensure_index(a);
+        let right = self.ensure_index(b);
+        self.forest.union(left, right)
     }
 
     public fn same_set(&mut self, a: &T, b: &T) -> Bool {
-        self.find(a) == self.find(b)
+        match (self.index_of(a), self.index_of(b)) {
+            (Maybe.Some(left), Maybe.Some(right)) => self.forest.same_set(left, right),
+            (Maybe.None, Maybe.None) => a.eq(b),
+            _ => false,
+        }
     }
 
     public fn component_size(&mut self, x: &T) -> Int {
-        let r = self.find(x);
-        match self.size.get(r) { Maybe.Some(n) => n, Maybe.None => 1 }
+        match self.index_of(x) {
+            Maybe.Some(index) => self.forest.component_size(index),
+            Maybe.None => 1,
+        }
     }
 
-    public fn component_count(&self) -> Int { self.components }
-    public fn len(&self) -> Int { self.parent.len() }
+    public fn component_count(&self) -> Int { self.forest.component_count() }
+    public fn len(&self) -> Int { self.forest.len() }
 }
 
 // =============================================================================
@@ -247,6 +280,6 @@ implement Length for UnionFindInt {
 implement<T: Hash + Eq> Length for UnionFind<T> {
     @inline(always)
     fn len(&self) -> Int {
-        self.parent.len()
+        self.forest.len()
     }
 }
