@@ -135,6 +135,7 @@ struct BranchPatternScope {
     ownership: crate::affine::PatternScope,
     borrowed: bool,
     tracks_origins: bool,
+    binds_subject: bool,
 }
 
 #[derive(Default)]
@@ -5725,6 +5726,7 @@ impl TypeChecker {
         let scope = BranchPatternScope {
             ownership, borrowed: !ref_bindings.is_empty(),
             tracks_origins: !sources.is_empty() || !borrowed_sources.is_empty(),
+            binds_subject: !bindings.is_empty(),
         };
         if let Err(error) = installed {
             self.close_branch_pattern(scope, pattern.span, false);
@@ -5752,6 +5754,15 @@ impl TypeChecker {
         sources: &[crate::ty::RecordReceiver],
         pending_evidence: &mut crate::refinement_evidence::RefinementEvidence,
     ) -> Result<InferResult> {
+        let region = self.borrow_tracker.scope_depth();
+        let mut subject = scrutinee;
+        while let ExprKind::Paren(inner) = &subject.kind { subject = inner; }
+        let loans = match &subject.kind {
+            ExprKind::Unary { op: UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut
+                | UnOp::RefUnsafe | UnOp::RefUnsafeMut, .. } =>
+                self.borrow_tracker.expression_loans(subject.span),
+            _ => List::new(),
+        };
         let scope = self.open_branch_pattern(&arm.pattern, scrutinee, scrutinee_ty, scrutinee_name, sources)?;
         let result = (|| {
             if let Some(guard) = &arm.guard {
@@ -5759,6 +5770,9 @@ impl TypeChecker {
                 // The guard can write before failing and continuing to the next arm.
                 pending_evidence.intersect(&self.refinement_evidence);
                 self.observe_condition(guard, false);
+            }
+            if !scope.binds_subject {
+                self.borrow_tracker.end_unheld_loans(&loans, region);
             }
             match expected {
                 Some(ty) => self.check_expr(&arm.body, ty),

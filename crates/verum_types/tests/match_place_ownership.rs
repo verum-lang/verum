@@ -24,6 +24,24 @@ fn errors(source: &str) -> List<Text> {
 
 const TYPES: &str = "type affine Token is {value:Int}; type Choice is Scalar(Int) | Owned(Token); type Holder is {choice:Choice};";
 
+#[test]
+fn a_discriminant_only_arm_can_replace_its_subject_after_selection() {
+    for body in [
+        "match &h.choice {Choice.Scalar(_) => {h.choice = Choice.Scalar(2); 1}, Choice.Owned(_) => 0}",
+        "let changed = match &h.choice {Choice.Scalar(_) if ok => {h.choice = Choice.Scalar(2); 1}, _ => 0}; changed",
+    ] {
+        let found = errors(&format!("{TYPES} fn step(h:&mut Holder, ok:Bool)->Int {{{body}}}"));
+        assert!(found.is_empty(), "{body}: {found:?}");
+    }
+    for body in [
+        "let alias=&h.choice; match &h.choice {Choice.Scalar(_) => {h.choice=Choice.Scalar(2);},_=>{}}; match alias {_=>1}",
+        "match &h.choice {Choice.Scalar(n)=>{h.choice=Choice.Scalar(2); *n}, _=>0}",
+        "match &h.choice {Choice.Scalar(_) if {h.choice=Choice.Scalar(2); false} => 1, _=>0}",
+    ] {
+        let found = errors(&format!("{TYPES} fn invalid(h:&mut Holder)->Int {{{body}}}"));
+        assert!(found.iter().any(|e| e.contains("borrow")), "{body}: {found:?}");
+    }
+}
 
 #[test]
 fn subject_loan_lives_as_long_as_the_match_result_or_an_outer_store() {

@@ -315,6 +315,26 @@ impl BorrowTracker {
         self.scope_depth
     }
 
+    /// Loans created by this expression in its current evaluation region.
+    pub(crate) fn expression_loans(&self, expression: Span) -> List<RefId> {
+        self.borrows_by_scope.get(&self.scope_depth).into_iter().flatten()
+            .copied().filter(|id| self.ref_to_borrow.get(id).is_some_and(|loan|
+                loan.span == expression && loan.scope_depth == self.scope_depth))
+            .collect()
+    }
+
+    /// A selected pattern may finish observing its subject. A guard that
+    /// stored a loan into an outer place has already extended its region.
+    pub(crate) fn end_unheld_loans(&mut self, ids: &[RefId], region: usize) {
+        for id in ids {
+            if !self.ref_id_to_holder.contains_key(id)
+                && self.ref_to_borrow.get(id).is_some_and(|loan| loan.scope_depth == region)
+            {
+                self.release_borrow_by_id(*id);
+            }
+        }
+    }
+
     /// Storing a reference in an outer place transfers its live loans to that
     /// place's region. Preserve loan identity and access mode, including mutable
     /// loans; a scope boundary cannot turn an exclusive loan into a shared one.
