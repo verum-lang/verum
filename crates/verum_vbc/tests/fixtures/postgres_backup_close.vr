@@ -1,0 +1,36 @@
+mount core.async.executor.AsyncRuntime;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type FailedBackupWorker is {};
+implement Send for FailedBackupWorker {}
+implement Future for FailedBackupWorker {
+    type Output = Result<(), DbError>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<(), DbError>> {
+        Poll.Ready(Result.Err(DbError.Cancelled))
+    }
+}
+
+async fn probe_backup_final_result() -> Int {
+    let runtime = AsyncRuntime.new();
+    let worker = runtime.spawn(FailedBackupWorker {});
+    if runtime.run_until_idle() != 1 { return -1; }
+    let (tx, rx) = bounded_channel<BackupStreamEvent>(1);
+    if !(send_event(&tx, BseFailed(DbError.Cancelled)) is Result.Ok(())) { return -2; }
+    drop(tx);
+    let handle = AsyncBaseBackupSession {
+        inner: Shared.new(BackupShared {
+            tablespaces: List.new(), event_rx: SerializedReceiver.new(rx), join: worker,
+            close_permit: AsyncSemaphore.new(1), result: OnceLock.new(),
+        }),
+    };
+    let other = handle.clone();
+    if !(handle.next_event().await is Maybe.Some(BseFailed(DbError.Cancelled))) { return -3; }
+    if !(other.close().await is Result.Err(DbError.Cancelled)) { return -4; }
+    if !(handle.close().await is Result.Err(DbError.Cancelled)) { return -5; }
+    let (disconnected, gone) = bounded_channel<BackupStreamEvent>(1);
+    drop(gone);
+    if !(send_event(&disconnected, BseFinished) is Result.Err(DbError.Adapter(_))) { return -6; }
+    73
+}

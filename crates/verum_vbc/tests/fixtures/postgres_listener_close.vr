@@ -1,0 +1,63 @@
+mount core.async.executor.AsyncRuntime;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.database.postgres.wire.backend.parse_notification_response;
+
+type ReadyListenerWorker is {};
+implement Send for ReadyListenerWorker {}
+implement Future for ReadyListenerWorker {
+    type Output = ();
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> { Poll.Ready(()) }
+}
+
+fn closed_listener(result: Result<(), DbError>) -> Bool {
+    match result {
+        Result.Err(DbError.Adapter(error)) => *error.code() == "LISTENER_ACTOR_CLOSED",
+        _ => false,
+    }
+}
+
+fn receive_from_process(rx: &mut Receiver<Notification>, pid: Int) -> Bool {
+    match rx.try_recv() {
+        Result.Ok(event) => event.is_self_emitted(pid),
+        Result.Err(_) => false,
+    }
+}
+
+fn delivers_to_each_matching_subscriber() -> Bool {
+    let invalid: List<Byte> = [0, 0, 0, 73, 255, 0, 0];
+    if !(parse_notification_response(invalid) is Result.Err(_)) { return false; }
+    let bytes: List<Byte> = [0, 0, 0, 73, b'x', 0, b'y', 0];
+    let wire = match parse_notification_response(bytes) {
+        Result.Ok(wire) => wire,
+        Result.Err(_) => return false,
+    };
+    let event = Notification.from_wire(&wire);
+    let (full, mut full_rx) = bounded_channel<Notification>(1);
+    let (open, mut open_rx) = bounded_channel<Notification>(1);
+    let (other, mut other_rx) = bounded_channel<Notification>(1);
+    let mut subscriptions: List<(Text, Sender<Notification>)> = List.new();
+    subscriptions.push(("x", full));
+    subscriptions.push(("other", other));
+    subscriptions.push(("x", open));
+    dispatch(&subscriptions, &event);
+    if !receive_from_process(&mut open_rx, 73) { return false; }
+    dispatch(&subscriptions, &event);
+    if !receive_from_process(&mut open_rx, 73) || !receive_from_process(&mut full_rx, 73) { return false; }
+    !(full_rx.try_recv() is Result.Ok(_)) && !(other_rx.try_recv() is Result.Ok(_))
+}
+
+async fn probe_listener_disconnected() -> Int {
+    let runtime = AsyncRuntime.new();
+    let worker = runtime.spawn(ReadyListenerWorker {});
+    if runtime.run_until_idle() != 1 { return -1; }
+    let (tx, rx) = bounded_channel<ListenerCommand>(1);
+    let listener = AsyncPgListener { cmd_tx: tx, join: worker };
+    let other = listener.clone();
+    drop(rx);
+    if !closed_listener(listener.close().await) { return -2; }
+    if !closed_listener(other.close().await) { return -3; }
+    if !delivers_to_each_matching_subscriber() { return -4; }
+    73
+}

@@ -53,7 +53,7 @@
 )
 module core.database.postgres.async_listener;
 
-mount core.sync.mutex.{Mutex};
+mount core.database.common.actor.finish_shutdown;
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
 mount core.database.common.error.{
@@ -108,14 +108,14 @@ type ListenerCommand is
 
 public type AsyncPgListener is {
     cmd_tx: Sender<ListenerCommand>,
-    join: Shared<Mutex<Maybe<JoinHandle<()>>>>,
+    join: JoinHandle<()>,
 };
 
 implement AsyncPgListener {
     public fn clone(&self) -> AsyncPgListener {
         AsyncPgListener {
             cmd_tx: self.cmd_tx.clone(),
-            join: self.join.clone(),
+            join: self.join,
         }
     }
 
@@ -179,18 +179,16 @@ implement AsyncPgListener {
     }
 
     public async fn close(&self) -> Result<(), DbError> {
+        let worker = self.join;
         let (rs, rr) = oneshot<Result<(), DbError>>();
         match self.cmd_tx.send_async(LcShutdown { ack: rs }).await {
             Result.Ok(()) => {}
             Result.Err(_) => { return Result.Err(actor_dropped("close")); }
         }
-        let _ = rr.await;
-        let mut guard = self.join.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.take() {
-            Maybe.Some(jh) => { let _ = jh.join().await; }
-            Maybe.None     => {}
+        match finish_shutdown(worker, rr).await {
+            Result.Ok(reply) => reply,
+            Result.Err(failure) => Result.Err(actor_dropped(&failure.operation())),
         }
-        Result.Ok(())
     }
 }
 
@@ -214,7 +212,7 @@ public async fn connect_listener_async(
         // is a candidate AOT-breakage; route through the qualified path.
         core.database.postgres.connection.connect(&cfg_owned)
     });
-    let mut conn = match conn_jh.join().await {
+    let mut conn: PgConnection = match conn_jh.await {
         Result.Ok(r)  => r?,
         Result.Err(_) => { return Result.Err(actor_dropped("connect: blocking-pool join")); }
     };
@@ -231,7 +229,7 @@ public async fn connect_listener_async(
 
     Result.Ok(AsyncPgListener {
         cmd_tx: cmd_tx,
-        join: Shared.new(Mutex.new(Maybe.Some(join))),
+        join: join,
     })
 }
 
@@ -239,46 +237,12 @@ public async fn connect_listener_async(
 // Actor body
 // =============================================================================
 
-/// Per-channel subscriber set. Linear scan because typical apps
-/// listen on O(10) channels; HashMap overhead isn't worth it.
-type Subscribers is {
-    entries: List<(Text, List<Sender<Notification>>)>,
-};
-
-implement Subscribers {
-    fn new() -> Subscribers {
-        Subscribers { entries: List.new() }
-    }
-
-    fn add(&mut self, channel: Text, tx: Sender<Notification>) {
-        let mut i: Int = 0;
-        while i < (self.entries.len() as Int) {
-            if &self.entries[i].0 == &channel {
-                self.entries[i].1.push(tx);
-                return;
-            }
-            i = i + 1;
-        }
-        let mut subs: List<Sender<Notification>> = List.new();
-        subs.push(tx);
-        self.entries.push((channel, subs));
-    }
-
-    /// Dispatch a notification by matching channel name. Calls
-    /// try_send on each Sender — drops on full (slow consumer
-    /// must not block fast ones).
-    fn dispatch(&mut self, notif: &Notification) {
-        let mut i: Int = 0;
-        while i < (self.entries.len() as Int) {
-            if &self.entries[i].0 == &notif.channel {
-                let mut k: Int = 0;
-                while k < (self.entries[i].1.len() as Int) {
-                    let _ = self.entries[i].1[k].try_send(notif.clone());
-                    k = k + 1;
-                }
-                return;
-            }
-            i = i + 1;
+// Each subscription owns its sender. Multiple subscriptions for one channel
+// receive the notification independently. A full sender only drops its copy.
+fn dispatch(subscribers: &List<(Text, Sender<Notification>)>, notif: &Notification) {
+    for entry in subscribers.iter() {
+        if &entry.0 == &notif.channel {
+            let _ = entry.1.try_send(*notif);
         }
     }
 }
@@ -287,7 +251,7 @@ fn run_actor(
     mut conn: PgConnection,
     mut cmd_rx: Receiver<ListenerCommand>,
 ) {
-    let mut subscribers = Subscribers.new();
+    let mut subscribers: List<(Text, Sender<Notification>)> = List.new();
 
     loop {
         // Drain pending control commands.
@@ -310,7 +274,7 @@ fn run_actor(
                     let _ = ack.send(r);
                 }
                 Result.Ok(LcSubscribe { channel, tx }) => {
-                    subscribers.add(channel, tx);
+                    subscribers.push((channel, tx));
                 }
                 Result.Ok(LcShutdown { ack }) => {
                     let r = conn.close();
@@ -327,7 +291,7 @@ fn run_actor(
                 match msg {
                     BmNotification(n) => {
                         let notif = Notification.from_wire(&n);
-                        subscribers.dispatch(&notif);
+                        dispatch(&subscribers, &notif);
                     }
                     _ => {
                         // Ignore — only LISTEN/UNLISTEN execute

@@ -64,7 +64,8 @@
 )
 module core.database.postgres.async_base_backup;
 
-mount core.sync.mutex.{Mutex};
+mount core.sync.once.OnceLock;
+mount core.async.semaphore.AsyncSemaphore;
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
 mount core.database.common.error.{
@@ -79,7 +80,7 @@ mount core.database.postgres.base_backup.{
     start,
 };
 mount core.async.channel.{
-    Sender, Receiver, OneshotSender,
+    Sender, Receiver, OneshotSender, SerializedReceiver,
     bounded_channel, oneshot,
 };
 mount core.async.task.{spawn_blocking, JoinHandle};
@@ -110,58 +111,59 @@ public type BackupStreamEvent is
 // Public handle
 // =============================================================================
 
-public type AsyncBaseBackupSession is {
+type BackupShared is {
     /// Eagerly-read tablespace metadata. Available before the
     /// caller drains the chunk stream — useful for sizing a
     /// receive buffer or reserving disk per tablespace.
     tablespaces: List<BackupTablespace>,
-    event_rx: Shared<Mutex<Receiver<BackupStreamEvent>>>,
-    join: Shared<Mutex<Maybe<JoinHandle<()>>>>,
+    event_rx: SerializedReceiver<BackupStreamEvent>,
+    join: JoinHandle<Result<(), DbError>>,
+    close_permit: AsyncSemaphore,
+    result: OnceLock<Result<(), DbError>>,
+};
+
+public type AsyncBaseBackupSession is {
+    inner: Shared<BackupShared>,
 };
 
 implement AsyncBaseBackupSession {
     public fn clone(&self) -> AsyncBaseBackupSession {
-        AsyncBaseBackupSession {
-            tablespaces: self.tablespaces.clone(),
-            event_rx: self.event_rx.clone(),
-            join: self.join.clone(),
-        }
+        AsyncBaseBackupSession { inner: self.inner.clone() }
     }
 
     public fn tablespaces(&self) -> &List<BackupTablespace> {
-        &self.tablespaces
+        &self.inner.get().tablespaces
     }
 
     /// Pull the next backup-stream event. After observing
     /// BseFinished or BseFailed (or `Maybe.None` when the channel is
     /// drained) subsequent calls keep returning `Maybe.None`.
     public async fn next_event(&self) -> Maybe<BackupStreamEvent> {
-        let mut g = self.event_rx.lock().unwrap_or_else(|p| p.into_inner());
-        let fut = g.recv_fut();
-        drop(g);
-        fut.await
+        self.inner.get().event_rx.recv().await
     }
 
-    /// Drain remaining events (best-effort) and join the actor
-    /// task. Idempotent — safe to call after the stream has
-    /// already terminated.
+    /// Drain unread events and return the worker's final result to every caller.
     public async fn close(&self) -> Result<(), DbError> {
-        // Best-effort drain — pulls any remaining events into the
-        // ether so the actor can exit cleanly when the channel
-        // closes on the receiver side.
+        let state = self.inner.get();
+        let permit = match state.close_permit.acquire().await {
+            Result.Ok(permit) => permit,
+            Result.Err(_) => return Result.Err(actor_dropped("close semaphore")),
+        };
+        if let Maybe.Some(saved) = state.result.get() { return *saved; }
         loop {
             match self.next_event().await {
-                Maybe.Some(BseFinished) | Maybe.Some(BseFailed(_)) => { break; }
-                Maybe.Some(_) => { /* keep draining */ }
-                Maybe.None    => { break; }
+                Maybe.Some(BseFinished) | Maybe.Some(BseFailed(_)) | Maybe.None => break,
+                Maybe.Some(_) => {},
             }
         }
-        let mut guard = self.join.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.take() {
-            Maybe.Some(jh) => { let _ = jh.join().await; }
-            Maybe.None     => {}
-        }
-        Result.Ok(())
+        let worker = state.join;
+        let result: Result<(), DbError> = match worker.await {
+            Result.Ok(result) => result,
+            Result.Err(_) => Result.Err(actor_dropped("close: worker join")),
+        };
+        let _ = state.result.set(result);
+        drop(permit);
+        result
     }
 }
 
@@ -185,35 +187,45 @@ public async fn connect_and_start_async(
         let conn = core.database.postgres.replication.connect_replication(&cfg_owned)?;
         core.database.postgres.base_backup.start(conn, &opts_owned)
     });
-    let session = match init_jh.join().await {
+    let session: BaseBackupSession = match init_jh.await {
         Result.Ok(r)  => r?,
         Result.Err(_) => { return Result.Err(actor_dropped("init: blocking-pool join")); }
     };
 
-    let tablespaces = session.tablespaces().clone();
+    let tablespaces: List<BackupTablespace> = *session.tablespaces();
 
     // Phase 2 — launch drain actor.
     let (event_tx, event_rx) = bounded_channel<BackupStreamEvent>(DEFAULT_EVENT_CAPACITY);
 
-    let join = spawn_blocking(move || -> () {
-        run_drain(session, event_tx);
+    let join = spawn_blocking(move || -> Result<(), DbError> {
+        run_drain(session, event_tx)
     });
 
-    Result.Ok(AsyncBaseBackupSession {
+    let shared = BackupShared {
         tablespaces: tablespaces,
-        event_rx: Shared.new(Mutex.new(event_rx)),
-        join: Shared.new(Mutex.new(Maybe.Some(join))),
-    })
+        event_rx: SerializedReceiver.new(event_rx),
+        join: join,
+        close_permit: AsyncSemaphore.new(1),
+        result: OnceLock.new(),
+    };
+    Result.Ok(AsyncBaseBackupSession { inner: Shared.new(shared) })
 }
 
 // =============================================================================
 // Drain loop
 // =============================================================================
 
+fn send_event(tx: &Sender<BackupStreamEvent>, event: BackupStreamEvent) -> Result<(), DbError> {
+    match tx.send(event) {
+        Result.Ok(()) => Result.Ok(()),
+        Result.Err(_) => Result.Err(actor_dropped("event receiver")),
+    }
+}
+
 fn run_drain(
     mut session: BaseBackupSession,
     event_tx: Sender<BackupStreamEvent>,
-) {
+) -> Result<(), DbError> {
     // Phase A — drain every tablespace.
     let n_ts = session.tablespaces().len() as Int;
     let mut ts_idx: Int = 0;
@@ -221,18 +233,15 @@ fn run_drain(
         loop {
             match session.next_tablespace_data() {
                 Result.Ok(Maybe.Some(bytes)) => {
-                    match event_tx.send(BseTsChunk { ts_idx: ts_idx, bytes: bytes }) {
-                        Result.Ok(())  => {}
-                        Result.Err(_)  => { return; }    // receiver dropped
-                    }
+                    send_event(&event_tx, BseTsChunk { ts_idx: ts_idx, bytes: bytes })?;
                 }
                 Result.Ok(Maybe.None) => {
-                    let _ = event_tx.send(BseTsEnd { ts_idx: ts_idx });
+                    send_event(&event_tx, BseTsEnd { ts_idx: ts_idx })?;
                     break;
                 }
                 Result.Err(e) => {
                     let _ = event_tx.send(BseFailed(e));
-                    return;
+                    return Result.Err(e);
                 }
             }
         }
@@ -243,26 +252,23 @@ fn run_drain(
     loop {
         match session.manifest_bytes() {
             Result.Ok(Maybe.Some(bytes)) => {
-                match event_tx.send(BseManifestChunk { bytes: bytes }) {
-                    Result.Ok(())  => {}
-                    Result.Err(_)  => { return; }
-                }
+                send_event(&event_tx, BseManifestChunk { bytes: bytes })?;
             }
             Result.Ok(Maybe.None) => {
-                let _ = event_tx.send(BseManifestEnd);
+                send_event(&event_tx, BseManifestEnd)?;
                 break;
             }
             Result.Err(e) => {
                 let _ = event_tx.send(BseFailed(e));
-                return;
+                return Result.Err(e);
             }
         }
     }
 
     // Phase C — finalise (drain to RFQ, consume session).
     match session.finish() {
-        Result.Ok(())  => { let _ = event_tx.send(BseFinished); }
-        Result.Err(e)  => { let _ = event_tx.send(BseFailed(e)); }
+        Result.Ok(())  => send_event(&event_tx, BseFinished),
+        Result.Err(e)  => { let _ = event_tx.send(BseFailed(e)); Result.Err(e) }
     }
 }
 

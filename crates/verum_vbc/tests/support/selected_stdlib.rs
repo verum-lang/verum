@@ -35,9 +35,13 @@ pub fn source_unit(path: &str, symbols: &str, index: usize) -> Module {
         }
         ItemKind::Module(decl) => decl.items.is_none(),
         ItemKind::Mount(decl) if matches!(path, "base/mod.vr" | "intrinsics/mod.vr") => {
-            matches!(&decl.tree.kind, MountTreeKind::Nested { trees, .. } if trees.iter().any(|tree|
-                matches!(&tree.kind, MountTreeKind::Path(path) if selected(path.last_segment_name()))
-            ))
+            match &decl.tree.kind {
+                MountTreeKind::Glob(prefix) => selected(&format!("{}.*", prefix.last_segment_name())),
+                MountTreeKind::Nested { trees, .. } => trees.iter().any(|tree|
+                    matches!(&tree.kind, MountTreeKind::Path(path) if selected(path.last_segment_name()))
+                ),
+                _ => false,
+            }
         }
         ItemKind::Mount(_) => true,
         ItemKind::Const(decl) => selected(decl.name.as_str()) || selected("*const"),
