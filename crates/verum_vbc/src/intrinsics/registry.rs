@@ -1390,6 +1390,14 @@ pub enum IntrinsicCallBound {
     Unknown,
 }
 
+/// Operations on the backing allocation that neither observe nor replace
+/// references held by initialized elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageLayoutOp {
+    Stride,
+    Resize,
+}
+
 /// Exact argument and result types of system operations callable through VBC declarations.
 #[derive(Copy, Clone)]
 pub enum OpcodeType {
@@ -1541,6 +1549,16 @@ impl Intrinsic {
             CodegenStrategy::InlineSequence(InlineSequenceId::DequeStorageWrite) => Some(WellKnownType::Deque),
             _ => None,
         }
+    }
+
+    pub fn storage_layout_operation(&self) -> Option<(verum_common::well_known_types::WellKnownType, StorageLayoutOp)> {
+        use verum_common::well_known_types::WellKnownType;
+        let op = match self.strategy {
+            CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageStride) => StorageLayoutOp::Stride,
+            CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageResize) => StorageLayoutOp::Resize,
+            _ => return None,
+        };
+        Some((WellKnownType::List, op))
     }
 
     /// The result carries the value's stored loans. A take also vacates the

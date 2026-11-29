@@ -7957,6 +7957,9 @@ impl TypeChecker {
         }
         let known_writes = if self.check_declared_raw_store(expr.span, args, &params, &resolved_return)? {
             true
+        } else if let Some((owner, layout)) = self.declared_storage_layout_operand(expr.span, args, &params, &resolved_return) {
+            self.observe_storage_layout(&args[owner], layout);
+            true
         } else if let Some(origins) = self.imported_slot_read_origins(expr.span, args, &params, &resolved_return) {
             self.record_owned_value_origins(expr.span, Some(origins), true);
             true
@@ -11911,6 +11914,9 @@ impl TypeChecker {
             };
             if let Some(carrier) = operation.intrinsic.owned_slot_write_carrier() {
                 return self.check_slot_intrinsic(operation.intrinsic, carrier, args, expr);
+            }
+            if let Some((carrier, layout)) = operation.intrinsic.storage_layout_operation() {
+                return self.check_storage_layout(operation.intrinsic, carrier, layout, args, expr);
             }
             if let Some((carrier, take)) = operation.intrinsic.owned_slot_read_carrier() {
                 return self.check_slot_read(operation.intrinsic, carrier, take, args, expr);

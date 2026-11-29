@@ -5,6 +5,7 @@ use super::write_places::lexical_place_root;
 use crate::context::{RecordFieldOrigins, ReferenceOrigin};
 use crate::ty::{RecordReceiver, Type};
 use verum_common::{List, Text};
+use verum_vbc::intrinsics::registry::StorageLayoutOp;
 use verum_ast::{
     Expr, ExprKind, StmtKind, UnOp,
 };
@@ -1771,7 +1772,6 @@ impl TypeChecker {
             || source.is_async
             || source.is_generator
             || source.is_meta
-            || !source.is_unsafe
             || source.extern_abi.is_some()
             || source.is_variadic
             || !source.attributes.is_empty()
@@ -1784,7 +1784,8 @@ impl TypeChecker {
             return None;
         }
         let (operation, args) = super::callable_properties::direct_intrinsic_body(source)?;
-        if args.len() != arity {
+        if args.len() != arity || (!source.is_unsafe
+            && !matches!(operation.storage_layout_operation(), Some((_, StorageLayoutOp::Stride)))) {
             return None;
         }
         let mut positions = List::new();
@@ -1841,6 +1842,70 @@ impl TypeChecker {
         let (name, args) = self.conversion_nominal_head(&inner)?;
         let [element] = args else { return None };
         (self.declared_runtime_storage_carrier(&name)? == carrier).then(|| element.clone())
+    }
+
+    /// Return the actual backing argument only for a complete forwarding
+    /// declaration with the primitive's operand and result types.
+    pub(super) fn declared_storage_layout_operand(
+        &self, span: verum_ast::Span, args: &[Expr], params: &[Type], result: &Type,
+    ) -> Option<(usize, StorageLayoutOp)> {
+        if !(1..=2).contains(&args.len()) || args.iter().any(|arg| self.deref_adjustments.contains_key(&arg.span)) {
+            return None;
+        }
+        let (operation, positions) = self.direct_slot_operation(span, args.len())?;
+        let (carrier, layout) = operation.storage_layout_operation()?;
+        let owner = match (layout, positions.as_slice()) {
+            (StorageLayoutOp::Stride, [owner]) if self.types_equivalent(result, &Type::Int) => *owner,
+            (StorageLayoutOp::Resize, [owner, capacity]) if self.types_equivalent(result, &Type::Bool)
+                && self.types_equivalent(params.get(*capacity)?, &Type::Int) => *owner,
+            _ => return None,
+        };
+        self.owned_slot_element(params.get(owner)?, carrier, layout == StorageLayoutOp::Resize, span)?;
+        Some((owner, layout))
+    }
+
+    pub(super) fn observe_storage_layout(&mut self, owner: &Expr, layout: StorageLayoutOp) {
+        // A successful realloc invalidates addresses and facts about the
+        // allocation. Both outcomes preserve every initialized element loan.
+        if layout == StorageLayoutOp::Resize {
+            self.invalidate_input_referent_refinements(std::iter::once(owner));
+        }
+    }
+
+    pub(super) fn check_storage_layout(
+        &mut self, operation: &'static verum_vbc::intrinsics::registry::Intrinsic,
+        carrier: verum_common::well_known_types::WellKnownType, layout: StorageLayoutOp,
+        args: &[Expr], expression: &Expr,
+    ) -> crate::Result<Type> {
+        let span = expression.span;
+        let operands = &args[1..]; // the caller resolved the first operand to this operation
+        if operands.len() != usize::from(operation.param_count) {
+            return Err(crate::TypeError::wrong_arg_count(operation.name.into(),
+                usize::from(operation.param_count), operands.len(), span));
+        }
+        let exclusive = layout == StorageLayoutOp::Resize;
+        if exclusive {
+            self.require_slot_access(operation.name, span)?;
+        }
+        self.with_call_place_types(expression, operands, |checker| {
+            let owner = &operands[0];
+            let owner_type = checker.synth_expr(owner)?.ty;
+            if checker.owned_slot_element(&owner_type, carrier, exclusive, owner.span).is_none() {
+                return Err(crate::TypeError::OtherWithCodeSpanned {
+                    code: "E0444".into(),
+                    msg: format!("{} requires {}reference to its declared {} storage", operation.name,
+                        if exclusive { "an exclusive " } else { "a " }, carrier.as_str()).into(),
+                    span: owner.span,
+                });
+            }
+            let params = [owner_type, Type::Int];
+            if let [_, capacity] = operands {
+                checker.check_expr(capacity, &Type::Int)?;
+            }
+            checker.check_call_loans(operands, Some(&params[..operands.len()]), None)?;
+            checker.observe_storage_layout(owner, layout);
+            Ok(if exclusive { Type::Bool } else { Type::Int })
+        })
     }
 
     fn require_slot_access(&self, operation: &str, span: verum_ast::Span) -> crate::Result<()> {

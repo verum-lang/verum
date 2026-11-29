@@ -535,6 +535,39 @@ fn imported_list_storage_write_retains_only_the_source_payload() {
 }
 
 #[test]
+fn storage_layout_operations_preserve_only_existing_element_origins() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    let memory = include_str!("../../../core/intrinsics/memory.vr");
+    let resize = declaration(memory, "list_storage_resize");
+    let stride = declaration(memory, "list_storage_stride");
+    let put = declaration(memory, "list_storage_write");
+    let imports = "mount core.collections.list.List; mount core.intrinsics.memory.{list_storage_resize as grow, list_storage_stride as width, list_storage_write as put};";
+    for (caller, error) in [
+        ("fn keep<T>(mut xs:List<T>, n:Int)->List<T> { let w=width(&xs); unsafe {grow(&mut xs,n+w);} xs }", None),
+        ("fn keep(input:&Int)->List<&Int> { let mut xs:List<&Int> = [input]; unsafe {grow(&mut xs,8);} xs }", None),
+        ("fn leak(mut xs:List<&Int>)->List<&Int> { let local=7; unsafe {put(&mut xs,0,&local);grow(&mut xs,8);} xs }", Some("local")),
+        ("fn opaque<T>(mut xs:List<T>, replace:fn(&mut List<T>))->List<T> {replace(&mut xs);unsafe {grow(&mut xs,8);} xs}", Some("cannot establish the lifetime")),
+        ("fn live(mut xs:List<Int>)->Int {let saved=&xs;unsafe {grow(&mut xs,4);} width(saved)}", Some("borrow")),
+        (r#"fn wrong(xs:&List<Int>)->Bool {unsafe {@intrinsic("list_storage_resize",xs,8)}}"#, Some("exclusive")),
+        (r#"fn wrong(xs:&mut List<Int>)->Bool {@intrinsic("list_storage_resize",xs,8)}"#, Some("unsafe")),
+        (r#"fn wrong(xs:&mut List<Int>)->Bool {unsafe {@intrinsic("list_storage_resize",xs,true)}}"#, Some("Bool")),
+        (r#"fn wrong(xs:&mut List<Int>)->Int {unsafe {@intrinsic("list_storage_resize",xs,8)}}"#, Some("Bool")),
+        (r#"fn wrong(xs:&mut List<Int>)->Bool {unsafe {@intrinsic("list_storage_resize",xs)}}"#, Some("arguments")),
+        (r#"type Other<T> is {item:T}; fn wrong(xs:&Other<Int>)->Int {@intrinsic("list_storage_stride",xs)}"#, Some("declared List")),
+    ] {
+        let found = registered_errors([
+            ("core.collections.list", list.into()),
+            ("core.intrinsics.memory", format!("mount core.collections.list.List; {resize} {stride} {put}").into()),
+            ("consumer", format!("{imports} {caller}").into()),
+        ]);
+        match error {
+            None => assert!(found.is_empty(), "{caller}: {found:?}"),
+            Some(message) => assert!(found.iter().any(|e| e.contains(message)), "{caller}: {found:?}"),
+        }
+    }
+}
+
+#[test]
 fn a_checked_slot_read_transfers_existing_loans_without_borrowing_its_local_owner() {
     let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
     let memory = include_str!("../../../core/intrinsics/memory.vr");
