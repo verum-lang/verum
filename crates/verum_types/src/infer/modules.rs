@@ -17320,13 +17320,12 @@ impl TypeChecker {
                     && kind.is_some_and(|kind| kind.meta().is_borrowed && kind.meta().allows_mutation)
                     && tc.retain_runtime_append(span, receiver, method, args)?;
                 if !appended {
-                    let receiver_writes = if borrowed_deref_target.is_none()
+                    let fields = if borrowed_deref_target.is_none()
                         && borrow.is_some_and(|(_, mutable, _)| mutable)
-                        && tc.selected_receiver_preserves_stored_loans(span)
                     {
-                        tc.invalidate_input_referent_refinements(std::iter::once(receiver));
-                        None
-                    } else { borrow };
+                        tc.selected_receiver_loan_writes(span)
+                    } else { None };
+                    let receiver_writes = borrow.map(|(expr, mutable, ty)| (expr, mutable, ty, fields.as_deref()));
                     // Its stack slot moves, but a consumed receiver can still
                     // write through capabilities stored inside the value.
                     tc.retain_possible_call_writes(args, parameters, consumed_parameter.then_some(receiver), receiver_writes)?;

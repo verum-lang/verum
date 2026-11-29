@@ -4,7 +4,7 @@ use super::TypeChecker;
 use super::write_places::lexical_place_root;
 use crate::context::{RecordFieldOrigins, ReferenceOrigin};
 use crate::ty::{RecordReceiver, Type};
-use verum_common::List;
+use verum_common::{List, Text};
 use verum_ast::{
     Expr, ExprKind, StmtKind, UnOp,
 };
@@ -1566,7 +1566,24 @@ impl TypeChecker {
     }
 
     pub(super) fn reference_result_origin(&mut self, expr: &Expr) -> Option<RecordReceiver> {
-        match &unparen(expr).kind {
+        let mut expr = unparen(expr);
+        // Built-in &*r and &mut *r reborrow the address already held by r.
+        // A user-defined Deref can select a different object.
+        while let ExprKind::Unary {
+            op: op @ (UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut),
+            expr: place,
+        } = &expr.kind {
+            let ExprKind::Unary { op: UnOp::Deref, expr: source } = &unparen(place).kind
+                else { break; };
+            let source = unparen(source);
+            let ty = self.type_registry.lookup_expr(source.span)?;
+            let head = self.place_reference_head(ty, source.span).ok()?;
+            let (Type::Reference { mutable, .. } | Type::CheckedReference { mutable, .. }) = head
+                else { return None; };
+            if !mutable && matches!(op, UnOp::RefMut | UnOp::RefCheckedMut) { return None; }
+            expr = source;
+        }
+        match &expr.kind {
             ExprKind::Path(_) => self.ctx.env.record_source(lexical_place_root(expr)?, true),
             ExprKind::Unary {
                 op: UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut,
@@ -2294,17 +2311,17 @@ impl TypeChecker {
         args: &[Expr],
         params: Option<&[Type]>,
         callable: Option<&Expr>,
-        receiver: Option<(&Expr, bool, Option<&Type>)>,
+        receiver: Option<(&Expr, bool, Option<&Type>, Option<&[Text]>)>,
     ) -> crate::Result<()> {
         let mut sources = List::new();
         let mut destinations = List::new();
         let mut unknown_write = None;
         let mut unknown_raw_write = None;
-        for (argument, receiver_mode, declared, is_callee) in receiver.into_iter()
-            .map(|(value, mode, ty)| (value, Some(mode), ty, false))
-            .chain(callable.into_iter().map(|value| (value, None, None, true)))
+        for (argument, receiver_mode, declared, is_callee, fields) in receiver.into_iter()
+            .map(|(value, mode, ty, fields)| (value, Some(mode), ty, false, fields))
+            .chain(callable.into_iter().map(|value| (value, None, None, true, None)))
             .chain(args.iter().enumerate().map(|(index, value)|
-                (value, None, params.and_then(|params| params.get(index)), false)))
+                (value, None, params.and_then(|params| params.get(index)), false, None)))
         {
             let observed = self.observed_operand_type(argument)
                 .or_else(|| self.type_registry.lookup_expr(argument.span).cloned());
@@ -2394,13 +2411,16 @@ impl TypeChecker {
             // Even a scalar referent can change value, although it cannot
             // retain a loan. An opaque closure may mutate captured storage.
             if (mode == Some(true) || writes_through_value) && !self.refinement_evidence.is_empty() {
-                if origins.iter().any(|source| self.ctx.env.record_storage_name(source.binding).is_none()) {
+                if fields.is_some() {
+                    self.invalidate_input_referent_refinements(std::iter::once(argument));
+                } else if origins.iter().any(|source| self.ctx.env.record_storage_name(source.binding).is_none()) {
                     self.refinement_evidence.invalidate_write(&[]);
                 } else {
                     self.refinement_evidence.invalidate_write(&origins);
                 }
             }
             if writes_payload || writes_through_value {
+                if fields.is_some_and(|fields| fields.is_empty()) { continue; }
                 // A known destination needs one bounded layout traversal.
                 // An opaque captured destination remains conservative.
                 let retains_shared = !writes_payload || self.may_retain_shared_loan(storage);
@@ -2434,7 +2454,15 @@ impl TypeChecker {
                 } else { None };
                 for origin in origins {
                     let exact = inline.as_ref() == Some(&origin);
-                    destinations.push((origin, argument.span, retains_shared, exact));
+                    if exact && let Some(fields) = fields {
+                        for field in fields {
+                            let mut target = origin.clone();
+                            target.fields.push(field.clone());
+                            destinations.push((target, argument.span, retains_shared, true));
+                        }
+                    } else {
+                        destinations.push((origin, argument.span, retains_shared, exact));
+                    }
                 }
             }
         }

@@ -1,7 +1,6 @@
-//! Prove that a method only reborrows a stored reference. The selected body
-//! may branch or loop. Each use of the exclusive receiver must independently
-//! preserve its reference slots. A call on the whole receiver has the same
-//! obligation. A call on the referent of a slot receives no address of the slot.
+//! Identify the stored reference slots a selected method can overwrite.
+//! A reborrow of a referent leaves its slot intact. A call receiving the
+//! whole exclusive receiver must supply its own checked write footprint.
 use super::*;
 use verum_ast::expr::{ArrayExpr, ConditionKind, UnOp};
 use verum_ast::pattern::VariantPatternData;
@@ -30,17 +29,10 @@ enum BodyNode<'a> {
 }
 
 impl TypeChecker {
-    pub(in crate::infer) fn selected_receiver_preserves_stored_loans(
-        &mut self,
-        span: Span,
-    ) -> bool {
+    pub(in crate::infer) fn selected_receiver_loan_writes(&mut self, span: Span) -> Option<List<Text>> {
         if self.source_type_registration.checking_callable_evidence {
-            return false;
+            return None;
         }
-        self.receiver_footprint(span).is_some()
-    }
-
-    fn receiver_footprint(&mut self, span: Span) -> Option<()> {
         let Type::Reference {
             mutable: true,
             inner,
@@ -58,9 +50,10 @@ impl TypeChecker {
             return None;
         }
         let fields = self.extract_record_fields(&inner).ok()?;
-        if !fields.values().any(|field| {
-            matches!(field, Type::Reference { mutable: true, inner }
-            if !self.may_supply_call_borrow(inner))
+        if !fields.values().any(|field| match field {
+            Type::Reference { mutable: true, inner } => !self.may_supply_call_borrow(inner),
+            Type::Reference { mutable: false, .. } => true,
+            _ => false,
         }) {
             return None;
         }
@@ -78,6 +71,7 @@ impl TypeChecker {
         let mut pending = List::from_single(Visit::Enter(source));
         let mut active = Set::new();
         let mut proved = Map::new();
+        let mut writes = List::new();
         while let Some(visit) = pending.pop() {
             remaining = remaining.checked_sub(1)?;
             let selected = match visit {
@@ -103,7 +97,7 @@ impl TypeChecker {
                 return None;
             }
             let calls =
-                checker.receiver_body_footprint(&inner, selected.declaration(), &mut remaining)?;
+                checker.receiver_body_footprint(&inner, selected.declaration(), &mut remaining, &mut writes)?;
             pending.push(Visit::Leave(selected));
             for call in calls {
                 let (nested_owner, nested) = checker.receiver_forwarding_target(call, &inner)?;
@@ -113,7 +107,7 @@ impl TypeChecker {
                 pending.push(Visit::Enter(nested));
             }
         }
-        Some(())
+        Some(writes)
     }
 
     fn receiver_forwarding_target(
@@ -139,7 +133,7 @@ impl TypeChecker {
         else {
             return None;
         };
-        if self.may_supply_call_borrow(&return_type) || !self.footprint_cleanup(&return_type, span)
+        if self.may_return_input_loan(&return_type) || !self.footprint_cleanup(&return_type, span)
         {
             return None;
         }
@@ -201,14 +195,21 @@ impl TypeChecker {
                     pending.extend(fields.iter().cloned());
                 }
                 Type::Named { .. } | Type::Generic { .. } => {
-                    let Some((name, _)) = self.conversion_nominal_head(&ty) else {
+                    let Some((name, arguments)) = self.conversion_nominal_head(&ty) else {
                         return false;
                     };
-                    if self.declared_runtime_storage_carrier(&name).is_some()
-                        || !self.write_value_has_no_selected_drop(&ty, span)
-                    {
-                        return false;
+                    if let Some(storage) = self.declared_runtime_storage_carrier(&name) {
+                        // Retiring an owned backing allocation retires each owned
+                        // element. Check their actual cleanup before admitting it.
+                        let owned = storage.owned_storage_parameters();
+                        if storage.runtime_copy_storage().is_none() || owned.is_empty()
+                            || owned != storage.retained_storage_parameters() || owned.len() != arguments.len()
+                            || self.may_return_input_loan(&ty)
+                        { return false; }
+                        pending.extend(arguments.iter().cloned());
+                        continue;
                     }
+                    if !self.write_value_has_no_selected_drop(&ty, span) { return false; }
                     let Some(source) = self.source_type_registration.completed_declaration(&name)
                     else {
                         return false;
@@ -244,6 +245,7 @@ impl TypeChecker {
         receiver_ty: &Type,
         declaration: &FunctionDecl,
         remaining: &mut usize,
+        writes: &mut List<Text>,
     ) -> Option<List<Span>> {
         use BodyNode::{Block as Body, Expression as Value, Pattern as Binding};
         let mut calls = List::new();
@@ -322,7 +324,7 @@ impl TypeChecker {
                     ExprKind::Continue { .. } => (),
                     ExprKind::Field { expr, field } if is_receiver(expr) => {
                         let ty = self.lookup_field_type(receiver_ty, &field.name)?;
-                        if self.may_supply_call_borrow(&ty)
+                        if (!matches!(ty, Type::Reference { mutable: false, .. }) && self.may_supply_call_borrow(&ty))
                             || !self.footprint_cleanup(&ty, value.span)
                         {
                             return None;
@@ -349,6 +351,17 @@ impl TypeChecker {
                         pending.push(Value(expr));
                     }
                     ExprKind::Binary { op, left, right } => {
+                        if op.is_assignment() && rooted_in_receiver(left) {
+                            let ExprKind::Field { expr, field } = &left.kind else { return None; };
+                            if !is_receiver(expr) { return None; }
+                            let assigned = self.lookup_field_type(receiver_ty, &field.name)?;
+                            if self.carries_stored_loan(&assigned) {
+                                if !matches!(op, verum_ast::BinOp::Assign)
+                                    || !matches!(assigned, Type::Reference { mutable: false, .. })
+                                { return None; }
+                                if !writes.contains(&field.name) { writes.push(field.name.clone()); }
+                            }
+                        }
                         // Scalar operands cannot supply a reference to a slot of
                         // the receiver, even when the operator returns Bool.
                         if !matches!(op, verum_ast::BinOp::Assign)
@@ -439,6 +452,19 @@ impl TypeChecker {
                     ExprKind::Break { value, .. } | ExprKind::Return(value) => {
                         pending.extend(value.as_deref().map(Value))
                     }
+                    ExprKind::Try(inner) => {
+                        // A custom Try or error conversion can execute a different
+                        // operation. Only propagation of the same residual is closed.
+                        let returned = self.declared_type(declaration.return_type.as_ref()?).ok()?;
+                        let carrier = self.type_registry.lookup_expr(inner.span)?;
+                        let args = crate::protocol::TryProtocolResolution::core_sum_arguments;
+                        match (args(carrier, false)?, args(&returned, false)?) {
+                            ([_], [_]) => {}
+                            ([_, from], [_, to]) if self.types_equivalent(from, to) => {}
+                            _ => return None,
+                        }
+                        pending.push(Value(inner));
+                    }
                     ExprKind::Record {
                         fields, base: None, ..
                     } if fields.len() <= *remaining => {
@@ -459,8 +485,20 @@ impl TypeChecker {
                         args,
                         ..
                     } => {
-                        if args.len() > *remaining || args.iter().any(rooted_in_receiver) {
+                        if args.len() > *remaining {
                             return None;
+                        }
+                        let Type::Function { params, .. } = self.type_registry.lookup_call_target(value.span)?.clone() else { return None; };
+                        for (index, argument) in args.iter().enumerate().filter(|(_, arg)| rooted_in_receiver(arg)) {
+                            // Only a copied field with the exact selected parameter
+                            // type can leave the receiver here. An automatic borrow
+                            // would give the callee the address of the field's slot.
+                            let ExprKind::Field { expr, field } = &argument.kind else { return None; };
+                            let ty = self.lookup_field_type(receiver_ty, &field.name)?;
+                            if !is_receiver(expr) || self.may_store_writable_reference(&ty)
+                                || !self.protocol_checker.read().types_structurally_equal(&ty, params.get(index)?)
+                                || self.type_registry.callable_declaration(value.span).is_some_and(|(_, decl)| decl.is_unsafe)
+                            { return None; }
                         }
                         if !self.is_declared_footprint_operation(value.span) {
                             return None;
@@ -544,12 +582,17 @@ impl TypeChecker {
                         | Type::VolatilePointer { .. }
                         | Type::UnsafeReference { .. }
                         | Type::Function { .. }
+                        | Type::DynProtocol { .. }
                 )
             })
         }) {
             return false;
         }
         if !self.footprint_cleanup(&return_type, span) {
+            return false;
+        }
+        if self.type_registry.declared_receiver(span).is_some_and(|ty|
+            ty.contains_type(|part| matches!(part, Type::DynProtocol { .. }))) {
             return false;
         }
         if self.type_registry.constructed_value(span).is_some()

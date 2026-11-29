@@ -652,6 +652,80 @@ fn list_with_push() -> Text {
 }
 
 #[test]
+fn advancing_a_cursor_can_return_an_owned_buffer_and_keep_its_shared_input() {
+    let result = declaration(include_str!("../../../core/base/result.vr"), "Result");
+    let provider = r#"
+        mount core.collections.list.List;
+        mount core.base.result.Result;
+        public type Packet is { public bytes:List<Byte> };
+        public type Cursor is { public input:&[Byte], public pos:Int };
+        fn decode(input:&[Byte], pos:Int)->Result<(Packet,Int),Int> {
+            Result.Ok((Packet{bytes:[input[pos]]}, pos+1))
+        }
+        implement Cursor {
+            public fn next(&mut self)->Result<Packet,Int> {
+                let (packet, next) = decode(self.input,self.pos)?;
+                self.pos=next;
+                Result.Ok(packet)
+            }
+        }
+    "#;
+    let caller = "mount stream.{Cursor,Packet}; mount core.base.result.Result;
+        fn read(mut reader:Cursor)->Result<(Packet,Packet),Int> { let first=reader.next()?; let second=reader.next()?; Result.Ok((first,second)) }";
+    let found = registered_errors([("core.collections.list", list_with_push()), ("core.base.result", result.into()), ("stream", provider.into()), ("consumer", caller.into())]);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn replacement_and_dynamic_aliases_keep_their_receiver_write_authority() {
+    let provider = r#"
+        public type Pointers is { public first:&Int, public second:&Int, public pos:Int };
+        public type Writer is protocol { fn change(&mut self, slots:&mut Pointers); };
+        implement Pointers {
+            public fn set_first(&mut self, source:&Int) { self.first=source; }
+            public fn call_other(&mut self, change:fn(&mut Pointers), other:&mut Pointers) {
+                self.pos=1; change(other);
+            }
+        }
+    "#;
+    for (caller, expected) in [
+        ("fn keep(mut slots:Pointers, input:&Int)->&Int {slots.set_first(input);slots.second}", None),
+        ("fn keep(slots:&mut Pointers, input:&Int)->&Int {slots.set_first(input);slots.second}", None),
+        ("fn keep(slots:&mut Pointers, input:&Int)->&Int {let alias=&mut *slots;alias.set_first(input);slots.second}", None),
+        ("fn bad(mut slots:Pointers)->&Int {let local=1;slots.set_first(&local);slots.first}", Some("local")),
+        ("fn bad(slots:&mut Pointers)->&Int {let local=1;let alias=&mut *slots;alias.set_first(&local);slots.first}", Some("local")),
+        ("fn bad(slots:&mut Pointers, change:fn(&mut Pointers), other:&mut Pointers)->&Int {let alias=&mut *slots;other.call_other(change,alias);slots.first}", Some("cannot establish the lifetime")),
+        ("fn bad(mut slots:Pointers, change:fn(&mut Pointers))->&Int {change(&mut slots);slots.second}", Some("cannot establish the lifetime")),
+        ("fn bad(slots:&mut Pointers, writer:&mut dyn Writer)->&Int {let alias=&mut *slots;writer.change(alias);slots.second}", Some("cannot establish the lifetime")),
+    ] {
+        let found = registered_errors([("stream", provider.into()), ("consumer", format!("mount stream.{{Pointers,Writer}}; {caller}").into())]);
+        match expected {
+            None => assert!(found.is_empty(), "{caller}: {found:?}"),
+            Some(reason) => assert!(found.iter().any(|e| e.contains(reason)), "{caller}: {found:?}"),
+        }
+    }
+}
+
+#[test]
+fn later_cursor_results_cannot_release_a_borrowed_slice_or_a_reference_in_a_list() {
+    let provider = r#"
+        mount core.collections.list.List;
+        public type Cursor is { public input:&[Byte], public marker:&Int, public pos:Int };
+        implement Cursor {
+            public fn contents(&mut self)->&[Byte] { self.pos=1; self.input }
+            public fn markers(&mut self)->List<&Int> { self.pos=1; [self.marker] }
+        }
+    "#;
+    for (result, input, method) in [("&[Byte]", "&bytes[..]", "contents"), ("List<&Int>", "outside", "markers")] {
+        let source = format!("mount core.collections.list.List; mount stream.Cursor;
+            fn escape(outside:&[Byte])->{result} {{ let bytes:[Byte;1]=[3_u8]; let local=7;
+                let mut cursor=Cursor{{input:{input}, marker:&local, pos:0}};cursor.{method}() }}");
+        let found = registered_errors([("core.collections.list", list_with_push()), ("stream", provider.into()), ("consumer", source.into())]);
+        assert!(found.iter().any(|error| error.contains("does not live long enough")), "{method}: {found:?}");
+    }
+}
+
+#[test]
 fn growing_list_retains_the_contents_of_moved_record_fields() {
     let list = list_with_push();
     let record = "type Payload<T> is { value:T };";
