@@ -47,3 +47,11 @@ fn probe_retry() -> Int {
         _ => 4,
     }
 }
+
+fn check_input_size(input: Text) -> Int {
+    match PemReader.new(&input) {
+        Result.Ok(_) => 0,
+        Result.Err(PemError.TooLarge(size)) => size,
+        _ => -1,
+    }
+}
