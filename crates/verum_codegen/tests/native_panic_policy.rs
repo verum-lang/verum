@@ -445,6 +445,17 @@ mod public_panic;
 
 #[cfg(target_os = "macos")]
 #[test]
+fn async_callbacks_keep_their_own_results_and_panic_locations_across_tasks() {
+    let module = public_panic::program(include_str!(
+        "../../verum_vbc/tests/fixtures/async_panic_boundary.vr"
+    ));
+    let output = native_image(module, PanicStrategy::Unwind, false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(73), "{stderr}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn public_panic_handler_notifies_once_and_fatal_entry_terminates() {
     let source = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

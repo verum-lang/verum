@@ -1,0 +1,39 @@
+module app.async_panic_boundary;
+mount core.base.panic.{catch_unwind_async, panic_at, matches_site_for_test};
+
+async fn sample() -> Int { 37 }
+
+async fn child_result() -> Int {
+    let caught = catch_unwind_async(async || -> Int {
+        let value = spawn sample();
+        if value.await == 37 { panic_at("child operation", "child.vr", 18, 9); }
+        0
+    }).await;
+    match caught {
+        Result.Err(info) if *info.message() == "child operation" &&
+            matches_site_for_test(&info, "child.vr", 18, 9) => 36,
+        _ => 0,
+    }
+}
+
+async fn main() -> Int {
+    let child = spawn child_result();
+    let parent = catch_unwind_async(async || -> Int {
+        panic_at("parent operation", "parent.vr", 27, 13);
+        0
+    }).await;
+    let parent_ok = match parent {
+        Result.Err(info) => *info.message() == "parent operation" &&
+            matches_site_for_test(&info, "parent.vr", 27, 13),
+        Result.Ok(_) => false,
+    };
+    let result = catch_unwind_async(async || -> Int {
+        let value = spawn sample();
+        value.await
+    }).await;
+    let child_value = child.await;
+    match result {
+        Result.Ok(n) if parent_ok => child_value + n,
+        _ => 0,
+    }
+}

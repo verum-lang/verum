@@ -384,6 +384,11 @@ public type CatchResult<T> is Result<T, PanicInfo>;
 @intrinsic("catch_unwind")
 public fn catch_unwind<T, F: fn() -> T>(f: F) -> Result<T, PanicInfo>;
 
+/// Run an async callback. A normal return yields its value in Ok.
+/// A panic unwinding through the callback yields its original PanicInfo in Err.
+@intrinsic("catch_unwind")
+public async fn catch_unwind_async<T>(operation: async fn() -> T) -> Result<T, PanicInfo>;
+
 /// Resume an unwinding panic, preserving its full provenance.
 ///
 

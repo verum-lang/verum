@@ -10,7 +10,7 @@ pub fn program(probe: &str) -> verum_vbc::VbcModule {
         ("base/maybe.vr", "Maybe Maybe<T>.as_ref"),
         ("base/protocols.vr", "Drop Drop.drop"),
         ("base/result.vr", "Result"),
-        ("base/panic.vr", "panic panic_at resume_unwind catch_unwind PanicInfo PanicInfo.message PanicInfo.location Location"),
+        ("base/panic.vr", "panic panic_at resume_unwind catch_unwind catch_unwind_async PanicInfo PanicInfo.message PanicInfo.location Location"),
         ("sys/init.vr", "PANIC_HANDLER INIT_PANIC_HANDLER_INITIALIZED SysInitPanicInfo set_panic_handler shutdown_panic_handler current_panic_handler notify_panic_handler default_panic_handler panic_impl"),
         ("intrinsics/control.vr", "panic_impl"),
         ("intrinsics/runtime/os.vr", "exit_process"),

@@ -350,6 +350,19 @@ fn incompatible_catch_location_and_older_panic_wire_are_rejected() {
 mod public_panic;
 
 #[test]
+fn async_callbacks_keep_their_own_results_and_panic_locations_across_tasks() {
+    let source = public_panic::program(include_str!("fixtures/async_panic_boundary.vr"));
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [source, wire] {
+        let entry = module.find_function_by_name("app.async_panic_boundary.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
 fn public_panic_hook_and_resume_preserve_the_original_owner() {
     let original = public_panic::program(include_str!("fixtures/public_panic.vr"));
     let bytes = verum_vbc::serialize::serialize_module(&original).unwrap();
