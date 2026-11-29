@@ -29,6 +29,7 @@
 module core.database.common.error;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
+mount core.io.{IoError, IoErrorKind};
 
 // -----------------------------------------------------------------------------
 // AdapterId — which vendor produced the error / wire frame.
@@ -272,6 +273,25 @@ public type DbError is
     | Adapter(AdapterSpecific);
 
 implement DbError {
+    public(in core.database) fn from_connect_io(error: IoError, host: &Text, adapter: AdapterId) -> DbError {
+        match error.kind() {
+            IoErrorKind.TimedOut => DbError.TimedOut { phase: TimeoutPhase.TpConnect },
+            IoErrorKind.NotFound => DbError.ConnectionFailed {
+                source: ConnectionErrorKind.CekDnsFailure(*host), adapter: adapter,
+            },
+            IoErrorKind.ConnectionRefused => DbError.ConnectionFailed {
+                source: ConnectionErrorKind.CekConnectRefused, adapter: adapter,
+            },
+            kind => {
+                let detail: Text = match error.message() {
+                    Maybe.Some(message) => *message,
+                    Maybe.None => f"{kind}",
+                };
+                DbError.Adapter(AdapterSpecific.new(adapter, "CONNECT_FAILED", detail, false))
+            }
+        }
+    }
+
     /// Summarize this error for diagnostics. Adapter errors include the vendor message.
     public fn message(&self) -> Text {
         match self {

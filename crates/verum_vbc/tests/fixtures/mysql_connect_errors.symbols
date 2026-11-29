@@ -1,7 +1,6 @@
 base/protocols.vr Formatter Formatter.new Formatter.write_str FormatError FormatSpec FormatSpec.new Sign TextAlignment Display Display#fmt Formatter.write_padded
 base/primitives.vr Char.encode_utf8
-database/mysql/connection.vr connect_error
-database/common/error.vr DbError AdapterId AdapterSpecific AdapterSpecific.new AdapterSpecific.code AdapterSpecific.message SqlState ConnectionErrorKind DecodeFault EncodeFault TimeoutPhase PoolErrorKind AuthErrorKind ConstraintKind ErrorCategory ViolationDetection ConstraintViolation
+database/common/error.vr DbError DbError.from_connect_io AdapterId AdapterSpecific AdapterSpecific.new AdapterSpecific.code AdapterSpecific.message SqlState ConnectionErrorKind DecodeFault EncodeFault TimeoutPhase PoolErrorKind AuthErrorKind ConstraintKind ErrorCategory ViolationDetection ConstraintViolation
 io/mod.vr IoError
 io/protocols.vr IoErrorKind StreamError StreamError.kind StreamError.message StreamError.new StreamError.with_message Display@IoErrorKind.fmt
 text/text.vr Text Text.len Clone@Text.clone Text.from Text.new Text.char_count Text.as_bytes utf8_char_len Text.push_str Text.reserve Text.grow Text.push Text.push_byte Text.as_ptr Text.capacity Text.with_capacity Text.try_with_capacity Text.chars Chars Chars.next Iterator@Chars.next IntoIterator@Chars.into_iter utf8_decode_char_len Text.from_utf8_unchecked

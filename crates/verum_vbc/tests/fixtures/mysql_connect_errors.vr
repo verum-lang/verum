@@ -1,27 +1,32 @@
-module core.database.mysql.connection;
+module core.database.common.error;
 
 fn probe_connect_errors() -> Int {
     let host = "mysql.test";
-    match connect_error(IoError.new(IoErrorKind.TimedOut), &host) {
+    match DbError.from_connect_io(IoError.new(IoErrorKind.TimedOut), &host, AdMysql) {
         DbError.TimedOut { phase: TimeoutPhase.TpConnect } => {},
         _ => return 1,
     }
-    match connect_error(IoError.new(IoErrorKind.ConnectionRefused), &host) {
+    match DbError.from_connect_io(IoError.new(IoErrorKind.ConnectionRefused), &host, AdMysql) {
         DbError.ConnectionFailed { source: ConnectionErrorKind.CekConnectRefused, adapter: AdMysql } => {},
         _ => return 2,
     }
-    match connect_error(IoError.new(IoErrorKind.NotFound), &host) {
+    match DbError.from_connect_io(IoError.new(IoErrorKind.NotFound), &host, AdMysql) {
         DbError.ConnectionFailed { source: ConnectionErrorKind.CekDnsFailure(endpoint), adapter: AdMysql }
             if endpoint == host => {},
         _ => return 3,
     }
+    match DbError.from_connect_io(IoError.new(IoErrorKind.NotFound), &host, AdPostgres) {
+        DbError.ConnectionFailed { source: ConnectionErrorKind.CekDnsFailure(endpoint), adapter: AdPostgres }
+            if endpoint == host => {},
+        _ => return 6,
+    }
     let err = IoError.with_message(IoErrorKind.InvalidInput, "port outside supported range");
-    match connect_error(err, &host) {
+    match DbError.from_connect_io(err, &host, AdMysql) {
         DbError.Adapter(detail) if *detail.code() == "CONNECT_FAILED"
             && *detail.message() == "port outside supported range" => {},
         _ => return 4,
     }
-    match connect_error(IoError.new(IoErrorKind.PermissionDenied), &host) {
+    match DbError.from_connect_io(IoError.new(IoErrorKind.PermissionDenied), &host, AdMysql) {
         DbError.Adapter(detail) if *detail.code() == "CONNECT_FAILED"
             && *detail.message() == "permission denied" => 73,
         _ => 5,

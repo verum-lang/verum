@@ -27,5 +27,17 @@ fn probe_connection_packets() -> Int {
     if stmt.statement_id != 329 || stmt.num_columns != 2 || stmt.num_params != 3 { return -9; }
     let short: List<Byte> = [0, 1];
     if !(parse_stmt_prepare_ok(short.as_slice()) is Result.Err(MyFrameError.FeShort { .. })) { return -10; }
+    let result = MySimpleQueryResult {
+        columns: [], rows: [[MtvNull, MtvBytes([9, 0, 255])], [MtvBytes([18])]],
+        affected_rows: 0, last_insert_id: 0, info: "",
+    };
+    let row = match result.into_first_row() { Maybe.Some(row) => row, _ => return -11 };
+    if row.len() != 2 || !(row[0] is MtvNull) { return -12; }
+    match &row[1] {
+        MtvBytes(data) if data.len() == 3 && data[0] == 9 && data[1] == 0 && data[2] == 255 => {},
+        _ => return -13,
+    }
+    let empty = MySimpleQueryResult { columns: [], rows: [], affected_rows: 0, last_insert_id: 0, info: "" };
+    if !(empty.into_first_row() is Maybe.None) { return -14; }
     73
 }

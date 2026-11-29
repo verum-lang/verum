@@ -45,8 +45,7 @@ mount core.base.maybe.{Maybe, None, Some};
 mount core.text.text.Text;
 mount core.collections.list.List;
 mount core.net.tcp.TcpStream;
-mount core.io.{IoError, IoErrorKind};
-mount core.database.common.error.{DbError, AdapterId, AdapterSpecific, ConnectionErrorKind, TimeoutPhase};
+mount core.database.common.error.{DbError, AdapterId, AdapterSpecific};
 mount core.database.mysql.config.{
     MysqlConfig, MysqlTlsMode,
     MtmDisable, MtmPreferred, MtmRequired, MtmVerifyCa, MtmVerifyIdentity,
@@ -120,6 +119,16 @@ public type MySimpleQueryResult is {
     last_insert_id: Int,
     info: Text,
 };
+
+implement MySimpleQueryResult {
+    fn into_first_row(mut self) -> Maybe<List<MysqlTextValue>> {
+        if self.rows.is_empty() {
+            Maybe.None
+        } else {
+            Maybe.Some(self.rows.swap_remove(0))
+        }
+    }
+}
 
 // -----------------------------------------------------------------------------
 // MysqlPreparedStatement — handle returned by COM_STMT_PREPARE
@@ -217,26 +226,7 @@ public fn connect(config: &MysqlConfig) -> Result<MysqlConnection, DbError> {
 fn connect_transport(config: &MysqlConfig) -> Result<TcpStream, DbError> {
     match TcpStream.connect_timeout((&config.host, config.port), config.connect_timeout_ms) {
         Result.Ok(stream) => Result.Ok(stream),
-        Result.Err(error) => Result.Err(connect_error(error, &config.host)),
-    }
-}
-
-fn connect_error(error: IoError, host: &Text) -> DbError {
-    match error.kind() {
-        IoErrorKind.TimedOut => DbError.TimedOut { phase: TimeoutPhase.TpConnect },
-        IoErrorKind.NotFound => DbError.ConnectionFailed {
-            source: ConnectionErrorKind.CekDnsFailure(*host), adapter: AdMysql,
-        },
-        IoErrorKind.ConnectionRefused => DbError.ConnectionFailed {
-            source: ConnectionErrorKind.CekConnectRefused, adapter: AdMysql,
-        },
-        kind => {
-            let detail: Text = match error.message() {
-                Maybe.Some(message) => *message,
-                Maybe.None => f"{kind}",
-            };
-            DbError.Adapter(AdapterSpecific.new(AdMysql, "CONNECT_FAILED", detail, false))
-        }
+        Result.Err(error) => Result.Err(DbError.from_connect_io(error, &config.host, AdMysql)),
     }
 }
 
@@ -558,16 +548,8 @@ implement MysqlConnection {
 
     /// Convenience — first row of a SELECT or `Result.Ok(Maybe.None)` if empty.
     public fn query_first(&mut self, sql: &Text) -> Result<Maybe<List<MysqlTextValue>>, DbError> {
-        match self.simple_query(sql) {
-            Result.Ok(result) => {
-                if (result.rows.len() as Int) == 0 {
-                    Result.Ok(Maybe.None)
-                } else {
-                    Result.Ok(Maybe.Some(result.rows[0].clone()))
-                }
-            }
-            Result.Err(e) => Result.Err(e),
-        }
+        let result = self.simple_query(sql)?;
+        Result.Ok(result.into_first_row())
     }
 
     // -------------------------------------------------------------------------
