@@ -26,7 +26,7 @@ mod implementation_match;
 mod type_authority;
 pub(crate) use implementation_match::{ConstraintEnvironment, inherent_receiver_view};
 pub(crate) use type_authority::DeclarationHeads;
-pub(crate) const MACHINE_INTEGER_PROTOCOL: &str = "core.base.protocols.Integer";
+pub(crate) use verum_common::well_known_types::MACHINE_INTEGER_PROTOCOL;
 #[path = "protocol_obligations.rs"]
 mod obligations;
 pub use associated_assignment::AssociatedTypeAssignment;

@@ -436,7 +436,7 @@ public fn clamp<T>(x: T, min_val: T, max_val: T) -> T {
 /// Multiply two unsigned bit patterns and return the low and high halves at the operand width.
 public fn widening_mul<T: Integer>(a: T, b: T) -> (T, T) {
     let (lo, hi) = widening_mul_words(a as UInt128, b as UInt128, T.size * 8);
-    (from_integer_word<T>(lo), from_integer_word<T>(hi))
+    (lo as T, hi as T)
 }
 
 // Split each operand in half so each partial product fits in UInt128.
@@ -467,17 +467,6 @@ fn integer_word_mask(width: Int) -> UInt128 {
     0xffffffffffffffffffffffffffffffff_u128 >> ((128 - width) as UInt128)
 }
 
-fn from_integer_word<T: Integer>(bits: UInt128) -> T {
-    let width = T.size * 8;
-    if width == 128 { return bits as T; }
-    let low = bits as Int;
-    if T.is_signed {
-        let shift = 64 - width;
-        return ((low << shift) >> shift) as T;
-    }
-    low as T
-}
-
 /// Multiply two signed bit patterns and return the low and high halves at the operand width.
 public fn widening_mul_signed<T: Integer>(a: T, b: T) -> (T, T) {
     let width = T.size * 8;
@@ -487,7 +476,7 @@ public fn widening_mul_signed<T: Integer>(a: T, b: T) -> (T, T) {
     let sign = 1_u128 << ((width - 1) as UInt128);
     if (left & sign) != 0_u128 { hi = wrapping_sub(hi, right); }
     if (right & sign) != 0_u128 { hi = wrapping_sub(hi, left); }
-    (from_integer_word<T>(lo), from_integer_word<T>(hi & integer_word_mask(width)))
+    (lo as T, hi as T)
 }
 
 /// Add two integer limbs and a carry-in bit, returning the low limb and unsigned carry-out.
@@ -497,7 +486,7 @@ public fn carrying_add<T: Integer>(a: T, b: T, carry: Bool) -> (T, Bool) {
     let right = (b as UInt128) & mask;
     let sum = wrapping_add(left, right) & mask;
     let result = if carry { wrapping_add(sum, 1_u128) & mask } else { sum };
-    (from_integer_word<T>(result), sum < left || (carry && result == 0_u128))
+    (result as T, sum < left || (carry && result == 0_u128))
 }
 
 /// Subtract two integer limbs and a borrow-in bit, returning the low limb and unsigned borrow-out.
@@ -507,7 +496,7 @@ public fn borrowing_sub<T: Integer>(a: T, b: T, borrow: Bool) -> (T, Bool) {
     let right = (b as UInt128) & mask;
     let difference = wrapping_sub(left, right);
     let result = if borrow { wrapping_sub(difference, 1_u128) } else { difference };
-    (from_integer_word<T>(result & mask), left < right || (borrow && difference == 0_u128))
+    (result as T, left < right || (borrow && difference == 0_u128))
 }
 
 // =============================================================================

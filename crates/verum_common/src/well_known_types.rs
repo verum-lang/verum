@@ -1042,6 +1042,9 @@ pub fn varerror_not_unicode_tag() -> u32 {
 /// catch the gap.
 pub const MARKER_PROTOCOL_NAMES: &[&str] = &["Sized", "Send", "Sync", "Unpin"];
 
+/// The source protocol whose implementations require a primitive integer carrier.
+pub const MACHINE_INTEGER_PROTOCOL: &str = "core.base.protocols.Integer";
+
 /// Look up a variant's canonical tag by name in any
 /// `*_VARIANT_LAYOUT` slice. Returns `None` when the name is absent —
 /// signalling drift between the caller's expectation and the

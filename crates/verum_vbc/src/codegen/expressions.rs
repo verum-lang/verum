@@ -57,6 +57,8 @@ mod conditional_patterns;
 mod or_patterns;
 #[path = "index_projection.rs"]
 pub(super) mod index_projection;
+#[path = "integer_cast.rs"]
+mod integer_cast;
 
 type FieldWriteback = (Reg, u32, bool, verum_common::Text);
 
@@ -27486,22 +27488,32 @@ impl VbcCodegen {
         // Bring its low word back to the ordinary integer carrier before the
         // target's own signedness and width are applied.
         use crate::types::{TypeId, TypeRef};
-        if matches!(source_type.and_then(|ty| self.expand_declared_alias(ty)),
-            Some(TypeRef::Concrete(TypeId::I128 | TypeId::U128)))
-            && let Some(TypeRef::Concrete(target)) = self.ast_type_to_type_ref(ty).ok()
+        if let Some(TypeRef::Concrete(source @ (TypeId::I128 | TypeId::U128))) =
+            source_type.and_then(|ty| self.expand_declared_alias(ty))
+            && let Some(target) = self.source_type_in_current_scope(ty)
                 .and_then(|ty| self.expand_declared_alias(ty))
-            && target.is_integer() && !matches!(target, TypeId::I128 | TypeId::U128)
         {
-            let word = self.ctx.alloc_temp();
-            let mut operands = Vec::new();
-            Self::write_reg(&mut operands, word.0);
-            Self::write_reg(&mut operands, src_reg.0);
-            operands.push(64);
-            self.ctx.emit(Instruction::ArithExtended { sub_op: ArithSubOpcode::IntTrunc.to_byte(), operands });
-            self.ctx.free_temp(src_reg);
-            let result = self.narrow_integer_result(target, word)?;
-            if result != word { self.ctx.free_temp(word); }
-            return Ok(Some(result));
+            if let TypeRef::Concrete(id @ (TypeId::I128 | TypeId::U128)) = target {
+                if id == source { return Ok(Some(src_reg)); }
+                let dst = self.ctx.alloc_temp();
+                self.copy_wide_integer_bits(dst, src_reg, id == TypeId::I128);
+                self.ctx.free_temp(src_reg);
+                return Ok(Some(dst));
+            }
+            if let TypeRef::Concrete(id) = target
+                && id.is_integer() && !matches!(id, TypeId::I128 | TypeId::U128)
+            {
+                let word = self.truncate_wide_integer(src_reg);
+                self.ctx.free_temp(src_reg);
+                let result = self.narrow_integer_result(id, word)?;
+                if result != word { self.ctx.free_temp(word); }
+                return Ok(Some(result));
+            }
+            if target.is_generic() && self.has_machine_integer_bound(&target) {
+                let result = self.cast_wide_to_integer_parameter(src_reg, &target);
+                self.ctx.free_temp(src_reg);
+                return Ok(Some(result));
+            }
         }
 
         // Normalize source type similarly for path-based aliases
