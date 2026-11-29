@@ -199,7 +199,23 @@ fn projected_payload_respects_owner_lifetime_field_bounds_and_shared_access() {
         variant,
         field,
     };
+    let mut element = Vec::new();
+    for register in [Reg(3), Reg(2), Reg(1)] {
+        verum_vbc::encoding::encode_reg(register, &mut element);
+    }
+    verum_vbc::encoding::ElementProjectionAccess::Mutable.encode(&mut element);
     for (name, body) in [
+        (
+            "borrow_nested",
+            vec![
+                payload(Reg(0), 0),
+                Instruction::CbgrExtended {
+                    sub_op: verum_vbc::instruction::CbgrSubOpcode::RefListElement as u8,
+                    operands: element,
+                },
+                Instruction::Ret { value: Reg(3) },
+            ],
+        ),
         (
             "borrow",
             vec![payload(Reg(0), 0), Instruction::Ret { value: Reg(2) }],
@@ -272,6 +288,18 @@ fn projected_payload_respects_owner_lifetime_field_bounds_and_shared_access() {
             call(&mut vm, "read", &[shared]).unwrap(),
             Value::from_i64(73)
         );
+        let sequence = vm.state.heap.alloc_array(TypeId::INT, 1).unwrap();
+        call(&mut vm, "write", &[mutable, Value::from_ptr(sequence.as_ptr())]).unwrap();
+        let mut cell = source;
+        let rights = Capabilities::READ | Capabilities::WRITE;
+        let nonexclusive = Value::from_thin_ref(ThinRef::new(
+            (&mut cell as *mut Value).cast(), 0, 0, Capabilities::new(rights),
+        ));
+        assert!(matches!(
+            call(&mut vm, "borrow_nested", &[nonexclusive, Value::from_i64(0)]),
+            Err(InterpreterError::CapabilityDenied { required, actual })
+                if actual == u64::from(rights) && required == u64::from(rights | Capabilities::EXCLUSIVE)
+        ));
         assert!(matches!(
             call(&mut vm, "out_of_bounds", &[source]),
             Err(InterpreterError::IndexOutOfBounds {

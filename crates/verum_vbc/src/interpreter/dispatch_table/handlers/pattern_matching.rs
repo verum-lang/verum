@@ -385,7 +385,6 @@ pub(in super::super) fn handle_get_variant_data_ref(
 ) -> InterpreterResult<DispatchResult> {
     use super::cbgr_helpers::resolve_receiver_place;
     use crate::interpreter::{CbgrViolationKind, InterpreterError};
-    use crate::value::Capabilities;
     use verum_common::layout::{VARIANT_PAYLOAD_OFFSET, VARIANT_TAG_OFFSET};
 
     let dst = read_reg(state)?;
@@ -429,13 +428,10 @@ pub(in super::super) fn handle_get_variant_data_ref(
             length: count as usize,
         });
     }
-    let access = place
-        .capabilities
-        .intersect(&Capabilities(Capabilities::READ | Capabilities::WRITE));
     let reference = state.heap.project_object_field(
         pointer as usize,
         prefix + field as usize * width,
-        access,
+        place.field_capabilities(),
     )?;
     state.set_reg(dst, reference);
     Ok(DispatchResult::Continue)

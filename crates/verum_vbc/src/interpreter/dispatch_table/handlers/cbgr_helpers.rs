@@ -494,6 +494,11 @@ pub(super) struct ReceiverPlace {
 }
 
 impl ReceiverPlace {
+    /// Projecting a field preserves only borrow permissions already held by its owner.
+    pub(super) fn field_capabilities(&self) -> Capabilities {
+        self.capabilities.intersect(&Capabilities::MUT_EXCLUSIVE)
+    }
+
     /// Open a record carrier only after checking a fat snapshot against its
     /// exact live allocation. Erasing the snapshot first would let a stale
     /// reference acquire a new projection ticket from the current owner.
