@@ -41,7 +41,7 @@ public pure fn corpus_row(r: KernelRule) -> CorpusRow {
 
 /// All declared rules in canonical definition order.
 public pure fn corpus_rows() -> List<CorpusRow> {
-    List.from([
+    [
         corpus_row(KernelRule.KVar),
         corpus_row(KernelRule.KUniv),
         corpus_row(KernelRule.KPiForm),
@@ -80,109 +80,99 @@ public pure fn corpus_rows() -> List<CorpusRow> {
         corpus_row(KernelRule.KShape),
         corpus_row(KernelRule.KFlat),
         corpus_row(KernelRule.KSharp),
-    ])
+    ]
 }
 
 // =============================================================================
 // Census + audit summaries
 // =============================================================================
 
+type CorpusCounts is {
+    total: Int, proved: Int, admitted: Int, unsupported: Int,
+    unverified_framework: Int, model_unavailable: Int,
+};
+
+pure fn count_rows(rows: &List<CorpusRow>) -> CorpusCounts {
+    let mut totals = CorpusCounts {
+        total: 0, proved: 0, admitted: 0, unsupported: 0,
+        unverified_framework: 0, model_unavailable: 0,
+    };
+    while totals.total < rows.len() {
+        match &rows[totals.total].status {
+            LemmaStatus.Proved => { totals.proved = totals.proved + 1; },
+            LemmaStatus.Admitted { reason: _ } => { totals.admitted = totals.admitted + 1; },
+            LemmaStatus.Unsupported { reason: _ } => { totals.unsupported = totals.unsupported + 1; },
+            LemmaStatus.ModelUnavailable { reason: _ } => { totals.model_unavailable = totals.model_unavailable + 1; },
+            LemmaStatus.UnverifiedFrameworkReference { lemma_path: _, framework: _, citation: _ } => {
+                totals.unverified_framework = totals.unverified_framework + 1;
+            },
+        }
+        totals.total = totals.total + 1;
+    }
+    totals
+}
+
 /// Count entries classified as Proved in the abstract schema inventory.
 public pure fn proved_rule_count() -> Int {
-    let mut n: Int = 0;
-    for row in corpus_rows() {
-        match row.status {
-            LemmaStatus.Proved => { n = n + 1; }
-            _ => {}
-        }
-    }
-    n
+    let rows = corpus_rows();
+    count_rows(&rows).proved
 }
 
 /// Count explicit admissions carrying a reason.
 public pure fn admitted_rule_count() -> Int {
-    let mut n: Int = 0;
-    for row in corpus_rows() {
-        match row.status {
-            LemmaStatus.Admitted { reason: _ } => { n = n + 1; }
-            _ => {}
-        }
+    let rows = corpus_rows();
+    count_rows(&rows).admitted
+}
+
+type ReportKind is Admission | Unsupported;
+
+pure fn report_reason(status: &LemmaStatus, kind: ReportKind) -> Maybe<&Text> {
+    match status {
+        LemmaStatus.Admitted { reason } if kind is ReportKind.Admission => Maybe.Some(reason),
+        LemmaStatus.Unsupported { reason } if kind is ReportKind.Unsupported => Maybe.Some(reason),
+        _ => Maybe.None,
     }
-    n
+}
+
+pure fn rule_reasons(kind: ReportKind) -> List<Tuple2<Text, Text>> {
+    let rows = corpus_rows();
+    [Tuple2 { first: row.rule_name.clone(), second: reason.clone() }
+        for row in &rows
+        for reason in report_reason(&row.status, kind)]
 }
 
 /// Return the rule name and reason for every explicit admission.
 public pure fn admitted_lemma_iou_list() -> List<Tuple2<Text, Text>> {
-    let mut out: List<Tuple2<Text, Text>> = List.new();
-    for row in corpus_rows() {
-        match row.status {
-            LemmaStatus.Admitted { reason } => {
-                out.push(Tuple2 { first: row.rule_name, second: reason });
-            }
-            _ => {}
-        }
-    }
-    out
+    rule_reasons(ReportKind.Admission)
 }
 
 /// Number of rules retaining an unverified external framework reference.
 public pure fn unverified_framework_rule_count() -> Int {
-    let mut n: Int = 0;
-    for row in corpus_rows() {
-        match row.status {
-            LemmaStatus.UnverifiedFrameworkReference { lemma_path: _, framework: _, citation: _ } => { n = n + 1; }
-            _ => {}
-        }
-    }
-    n
+    let rows = corpus_rows();
+    count_rows(&rows).unverified_framework
 }
 
 /// Count rules refused by the executable kernel.
 public pure fn unsupported_rule_count() -> Int {
-    let mut n: Int = 0;
-    for row in corpus_rows() {
-        match row.status {
-            LemmaStatus.Unsupported { reason: _ } => { n = n + 1; }
-            _ => {}
-        }
-    }
-    n
+    let rows = corpus_rows();
+    count_rows(&rows).unsupported
 }
 
 public pure fn unsupported_lemma_list() -> List<Tuple2<Text, Text>> {
-    let mut out: List<Tuple2<Text, Text>> = List.new();
-    for row in corpus_rows() {
-        match row.status {
-            LemmaStatus.Unsupported { reason } => {
-                out.push(Tuple2 { first: row.rule_name, second: reason });
-            }
-            _ => {}
-        }
-    }
-    out
+    rule_reasons(ReportKind.Unsupported)
 }
 
 /// Count native checks whose judgment the abstract export cannot express.
 public pure fn model_unavailable_rule_count() -> Int {
-    let mut n: Int = 0;
-    for row in corpus_rows() {
-        match row.status {
-            LemmaStatus.ModelUnavailable { reason: _ } => { n = n + 1; }
-            _ => {}
-        }
-    }
-    n
+    let rows = corpus_rows();
+    count_rows(&rows).model_unavailable
 }
 
 /// Report whether every inventory row carries the Proved classification.
 public pure fn corpus_has_only_structural_lemmas() -> Bool {
-    for row in corpus_rows() {
-        match row.status {
-            LemmaStatus.Proved => {}
-            _ => { return false; }
-        }
-    }
-    true
+    let rows = corpus_rows();
+    let totals = count_rows(&rows);
+    totals.proved == totals.total
 }
 
 public pure fn corpus_admit_count() -> Int { admitted_rule_count() }
