@@ -529,20 +529,34 @@ impl VbcCodegen {
     pub(super) fn contextual_call_parameters(
         &self, info: &FunctionInfo, explicit: &[verum_ast::ty::GenericArg], operands: &[Expr],
     ) -> CodegenResult<Option<Vec<Option<TypeRef>>>> {
-        let Some(TypeRef::Function { params, return_type, .. }) = info.callable_signature.as_ref() else {
-            return Ok(None);
+        // Inputs remain authoritative while a body with an inferred result
+        // is waiting to compile. A forward call can already borrow its slice.
+        let signature = match &info.callable_signature {
+            Some(TypeRef::Function { params, return_type, .. }) => Some((params, return_type)),
+            _ => None,
+        };
+        let declarations = self.ctx.semantic_fn_params.get(&info.id);
+        let count = match (signature, declarations) {
+            (Some((params, _)), _) => params.len(),
+            (None, Some(params)) => params.len(),
+            (None, None) => return Ok(None),
+        };
+        let parameter = |index| match signature {
+            Some((params, _)) => params.get(index),
+            None => declarations?.get(index).and_then(Option::as_ref),
         };
         let mut bindings = TypeSubstitution::empty();
         self.bind_source_type_arguments(info, explicit, &mut bindings)?;
-        if let Some(expected) = self.ctx.expected_value_type.as_ref() {
+        if let (Some((_, return_type)), Some(expected)) = (signature, &self.ctx.expected_value_type) {
             let mut result_bindings = bindings.clone();
             if self.bind_source_declaration(return_type, expected, &mut result_bindings) {
                 bindings = result_bindings;
             }
         }
         let offset = usize::from(info.param_names.first().is_some_and(|name| name == "self")
-            && params.len() == operands.len() + 1);
-        for (index, (formal, argument)) in params.iter().skip(offset).zip(operands).enumerate() {
+            && count == operands.len() + 1);
+        for (index, argument) in operands.iter().enumerate() {
+            let Some(formal) = parameter(index + offset) else { continue; };
             if !formal.is_generic() || self.slice_parameter_element(formal).is_none() { continue; }
             let invalid = |message: &str| CodegenError::with_span(
                 CodegenErrorKind::InvalidSourceSignature(message.into()), argument.span);
@@ -551,7 +565,8 @@ impl VbcCodegen {
             self.bind_declared_operand(info, index + offset, formal, &actual, &mut bindings)
                 .ok_or_else(|| invalid("generic slice argument cannot satisfy its selected parameter declaration"))?;
         }
-        Ok(params.iter().map(|formal| {
+        Ok((0..count).map(|index| {
+            let Some(formal) = parameter(index) else { return Some(None); };
             if fully_bound(formal, &bindings) {
                 Some(Some(bindings.apply(formal).ok()?))
             } else {

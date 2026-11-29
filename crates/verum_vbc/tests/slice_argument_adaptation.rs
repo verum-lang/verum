@@ -103,6 +103,68 @@ fn inherited_method_borrows_an_inferred_fixed_buffer() {
 }
 
 #[test]
+fn protocol_slice_calls_preserve_the_contents_of_borrowed_literals() {
+    run(
+        r#"
+        type Reader is protocol {
+            fn read(&self, bytes: &[Byte]) -> Int;
+            fn read_byte(&self, byte: Byte) -> Int { self.read(&[byte]) }
+        };
+        type Digest is {};
+        implement Reader for Digest {
+            fn read(&self, bytes: &[Byte]) -> Int {
+                let mut total = bytes.len();
+                let mut index = 0;
+                while index < bytes.len() {
+                    total = 10 * total + (bytes[index] as Int);
+                    index += 1;
+                }
+                total
+            }
+        }
+        fn next_byte(counter: &mut Int) -> Byte {
+            *counter += 1;
+            *counter as Byte
+        }
+        fn read_pair(reader: &Reader, counter: &mut Int) -> Int {
+            reader.read(&[next_byte(counter), next_byte(counter)])
+        }
+        fn probe() -> Int {
+            let reader = Digest {};
+            let mut counter = 0;
+            let pair = read_pair(&reader, &mut counter);
+            pair + counter + reader.read_byte(5)
+        }
+        "#,
+        229,
+    );
+}
+
+#[test]
+fn a_forward_call_uses_declared_slice_inputs_before_its_result_is_inferred() {
+    run(
+        r#"
+        fn forward(total: &mut Int, byte: Byte) {
+            accumulate(total, &[byte, 3_u8]);
+        }
+        fn accumulate(total: &mut Int, bytes: &[Byte]) {
+            let mut index = 0;
+            while index < bytes.len() {
+                *total = *total * 10 + (bytes[index] as Int);
+                index += 1;
+            }
+        }
+        fn probe() -> Int {
+            let mut total = 1;
+            forward(&mut total, 7_u8);
+            total
+        }
+        "#,
+        173,
+    );
+}
+
+#[test]
 fn existing_subslices_keep_their_offset_when_forwarded() {
     run(
         r#"

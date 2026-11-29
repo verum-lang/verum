@@ -77,6 +77,15 @@ impl VbcCodegen {
         .transpose()
     }
 
+    /// A named protocol receiver supplies its own application, including type
+    /// arguments. Its concrete implementing type is hidden at the call site.
+    pub(super) fn nominal_protocol_method(
+        &self, application: TypeRef, method: &str, arity: usize,
+    ) -> CodegenResult<Maybe<ProtocolMethod>> {
+        self.protocol_method(List::from_single(application.into()), method, arity, Receiver::Value(None))
+            .transpose()
+    }
+
     /// Resolve an object's complete protocol applications without reparsing
     /// display names or assuming that a particular wrapper owns the object.
     pub(super) fn declared_dynamic_method(

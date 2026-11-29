@@ -94,6 +94,12 @@ impl VbcCodegen {
                 return self.declared_dynamic_method(object, method, arity.saturating_sub(1))
                     .map(|member| member.map(DeclaredReceiverMethod::Protocol));
             }
+            if owner.base_type_id().and_then(|id| self.type_by_id(id))
+                .is_some_and(|declaration| declaration.kind == crate::types::TypeKind::Protocol)
+            {
+                return self.nominal_protocol_method(owner, method, arity.saturating_sub(1))
+                    .map(|member| member.map(DeclaredReceiverMethod::Protocol));
+            }
             if matches!(owner, crate::types::TypeRef::Generic(_)
                 | crate::types::TypeRef::AssociatedProjection { .. }) {
                 return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(format!(
