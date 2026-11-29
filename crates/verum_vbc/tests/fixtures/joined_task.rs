@@ -2,6 +2,10 @@
 mod selected_stdlib;
 
 pub fn module() -> verum_vbc::VbcModule {
+    module_with_probe(include_str!("joined_task.vr"))
+}
+
+pub fn module_with_probe(probe: &str) -> verum_vbc::VbcModule {
     use verum_ast::{FileId, cfg::TargetConfig};
     use verum_fast_parser::FastParser;
     use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
@@ -12,7 +16,7 @@ pub fn module() -> verum_vbc::VbcModule {
         let mut unit = selected_stdlib::source_unit(path, symbols, index);
         if path == "async/executor.vr" {
             let child = FastParser::new()
-                .parse_module_str(include_str!("joined_task.vr"), FileId::new(100))
+                .parse_module_str(probe, FileId::new(100))
                 .unwrap();
             unit.items.extend(child.items);
         }

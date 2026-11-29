@@ -2016,14 +2016,17 @@ implement AsyncRuntime {
     /// or waiting for wakeup, then returns.
     ///
 
-    /// Useful for testing and for manually stepping the executor.
+    /// Each turn services timers that are already due. A future deadline
+    /// stays registered for a later turn without blocking this call.
     ///
 
     /// Returns the total number of tasks that completed.
     public fn run_until_idle(&self) -> Int {
         let active = RuntimeScope.enter(self);
         let mut total_completed = 0;
-        while self.queues_nonempty() {
+        loop {
+            self.drain_expired_timers(monotonic_nanos());
+            if !self.queues_nonempty() { break; }
             total_completed = total_completed + self.process_ready_tasks();
         }
         total_completed

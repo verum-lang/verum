@@ -224,6 +224,43 @@ fn task_driver_preserves_the_pending_future_and_its_concrete_output() {
 mod joined_task;
 
 #[test]
+fn idle_turn_fires_due_timers_and_leaves_future_deadlines_parked() {
+    let module = joined_task::module_with_probe(r#"
+        type TimerChild is { deadline: UInt64, registered: Bool };
+        implement Send for TimerChild {}
+        implement Future for TimerChild {
+            type Output = Int;
+            fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+                if self.registered { return Poll.Ready(73); }
+                self.registered = true;
+                let owner = current_runtime().expect("timer child polled outside its runtime");
+                owner.register_timer(self.deadline, cx.waker().clone());
+                Poll.Pending
+            }
+        }
+        fn probe_idle_timer() -> Int {
+            let runtime = AsyncRuntime.new();
+            let due = runtime.spawn(TimerChild { deadline: 0, registered: false });
+            if runtime.run_until_idle() != 1 || !due.is_finished() { return -1; }
+            let later = runtime.spawn(TimerChild { deadline: 0x7fff_ffff_ffff_ffff, registered: false });
+            if runtime.run_until_idle() != 0 || later.is_finished() { return -2; }
+            let polls = runtime.total_polls();
+            if runtime.run_until_idle() != 0 || runtime.total_polls() != polls { return -3; }
+            runtime.register_timer(0, create_runtime_waker(later.id().as_int(), &runtime));
+            if runtime.run_until_idle() == 1 && later.is_finished() { 1 } else { -4 }
+        }
+    "#);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [module, wire] {
+        let entry = module.find_function_by_name("core.async.executor.probe_idle_timer").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(1));
+    }
+}
+
+#[test]
 fn joined_task_retires_the_pending_future_before_publishing_its_result() {
     let module = joined_task::module();
     let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
