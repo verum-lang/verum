@@ -23,7 +23,7 @@ enum ReturnedField {
     Name(Text),
 }
 
-fn plain_tail(mut expr: &Expr) -> &Expr {
+pub(super) fn plain_tail(mut expr: &Expr) -> &Expr {
     loop {
         expr = match &expr.kind {
             ExprKind::Paren(inner) | ExprKind::Return(Some(inner)) => inner,

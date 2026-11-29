@@ -463,14 +463,21 @@ impl TypeChecker {
     /// Parameters stored directly in the fresh result of a record constructor.
     pub(super) fn returned_record_inputs(&self, function: &FunctionDecl, result: Option<&Type>) -> Option<Map<Text, Type>> {
         let value = Self::source_forwarding_expression(function)?;
-        let ExprKind::Record { fields, base: None, .. } = &value.kind else { return None; };
-        if fields.len().saturating_add(function.params.len()) > MAX_SOURCE_CALL_STEPS { return None; }
-        let Type::Record(mut members) = self.expand_generic_to_record(result?)? else { return None; };
-        let parameters: Set<_> = function.params.iter().filter_map(|param| match &param.kind {
+        if function.params.len() > MAX_SOURCE_CALL_STEPS { return None; }
+        let names = function.params.iter().filter_map(|param| match &param.kind {
             verum_ast::FunctionParamKind::Regular { pattern, .. }
                 if let PatternKind::Ident { name, by_ref: false, subpattern: None, .. } = &pattern.kind => Some(&name.name),
             _ => None,
-        }).collect();
+        });
+        self.returned_record_bindings(value, result?, names)
+    }
+
+    fn returned_record_bindings<'a>(&self, value: &Expr, result: &Type,
+        names: impl Iterator<Item = &'a Text>) -> Option<Map<Text, Type>> {
+        let ExprKind::Record { fields, base: None, .. } = &value.kind else { return None; };
+        if fields.len() > MAX_SOURCE_CALL_STEPS { return None; }
+        let Type::Record(mut members) = self.expand_generic_to_record(result)? else { return None; };
+        let parameters: Set<_> = names.collect();
         let mut stored = Map::new();
         for field in fields {
             if !field.attributes.is_empty() { return None; }
@@ -522,6 +529,79 @@ impl TypeChecker {
             if pending.len() > remaining { return false; }
         }
         true
+    }
+
+    /// Checked closure inputs belong to the invocation just like named
+    /// parameters. An unknown capture environment or destructor can run when
+    /// an unused input reaches this boundary.
+    pub(in crate::infer) fn include_closure_parameter_cleanup(
+        &mut self, params: &[verum_ast::expr::ClosureParam], inputs: &[Type], result: &Type,
+        body: &Expr, bound: &mut PropertyRequirement,
+    ) {
+        if params.is_empty() || bound.may_be_async() { return; }
+        if params.len() != inputs.len() || params.len() > MAX_SOURCE_CALL_STEPS {
+            *bound = PropertyRequirement::Unrestricted;
+            return;
+        }
+        fn binding(pattern: &Pattern) -> Option<&Text> {
+            match &pattern.kind {
+                PatternKind::Ident { name, by_ref: false, subpattern: None, .. } => Some(&name.name),
+                _ => None,
+            }
+        }
+        let tail = super::callable_cleanup::plain_tail(body);
+        let result = self.unifier.apply(result);
+        let stored = self.returned_record_bindings(tail, &result, params.iter().filter_map(|p| binding(&p.pattern)));
+        let mut calls = List::new();
+        let mut selected_cleanup = false;
+        for (parameter, input) in params.iter().zip(inputs) {
+            let ty = self.unifier.apply(input);
+            let site = parameter.pattern.span;
+            if self.return_value_has_trivial_cleanup(&ty) || self.storage_cleanup(&ty, site, None) { continue; }
+            if let Some(binding) = binding(&parameter.pattern) {
+                if matches!(&tail.kind, ExprKind::Path(path) if path.as_ident().is_some_and(|id| &id.name == binding))
+                    && self.returned_input_type_matches(&ty, &result) { continue; }
+                if let Some(field) = stored.as_ref().and_then(|fields| fields.get(binding))
+                    && self.returned_copy_keeps_callables(&ty, field, site) { continue; }
+                if self.type_contains_affine(&ty)
+                    && let Some(call) = self.consuming_parameter_call(tail, binding)
+                {
+                    calls.push(call);
+                    selected_cleanup = true;
+                    continue;
+                }
+            }
+            if !self.storage_cleanup(&ty, site, Some(&mut calls)) {
+                *bound = PropertyRequirement::Unrestricted;
+                return;
+            }
+            selected_cleanup = true;
+        }
+        if !selected_cleanup { return; }
+        let proven = if calls.is_empty() {
+            true
+        } else if self.source_type_registration.checking_callable_evidence {
+            self.defer_nested_callable_calls(calls)
+        } else {
+            self.prove_synchronous_calls(calls)
+        };
+        if proven {
+            *bound = bound.join(&PropertyRequirement::source_callable(false));
+        } else {
+            *bound = PropertyRequirement::Unrestricted;
+        }
+    }
+
+    fn consuming_parameter_call(&self, tail: &Expr, binding: &Text) -> Option<CallObligation> {
+        use verum_ast::FunctionParamKind::{SelfOwn, SelfOwnMut, SelfValue, SelfValueMut};
+        let ExprKind::MethodCall { receiver, .. } = &tail.kind else { return None; };
+        let ExprKind::Path(path) = &receiver.kind else { return None; };
+        if &path.as_ident()?.name != binding { return None; }
+        let (_, declaration) = self.type_registry.callable_declaration(tail.span)?;
+        if !matches!(declaration.params.first()?.kind, SelfValue | SelfValueMut | SelfOwn | SelfOwnMut) {
+            return None;
+        }
+        self.call_obligation(tail.span, Some(receiver.span), &argument_sites(tail), false)
     }
 
     fn collect_callable_evidence(

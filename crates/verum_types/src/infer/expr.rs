@@ -1598,11 +1598,15 @@ impl TypeChecker {
         &mut self,
         body: &Expr,
         is_async: bool,
+        params: &[verum_ast::expr::ClosureParam],
+        inputs: &[Type],
+        result: &Type,
     ) -> crate::computational_properties::PropertyRequirement {
         let mut bound = self.callable_body_bound(body);
         if !is_async && bound.may_be_async() && self.checked_source_calls_are_synchronous(body) {
             bound = crate::computational_properties::PropertyRequirement::source_callable(false);
         }
+        if !is_async { self.include_closure_parameter_cleanup(params, inputs, result, body, &mut bound); }
         Self::callable_bound_with_marker(bound, is_async)
     }
 
@@ -1708,7 +1712,7 @@ impl TypeChecker {
             }
             checker.current_function_return_type = Some(result.clone());
             checker.infer_closure_result(body, Some(&result))?;
-            let bound = checker.closure_callable_properties(body, *async_);
+            let bound = checker.closure_callable_properties(body, *async_, params, &actual_inputs, &result);
             let actual = Type::Function {
                 params: actual_inputs,
                 return_type: Box::new(result),
@@ -6430,7 +6434,7 @@ impl TypeChecker {
 
         // Async callables obey the same eager output law as
         // named functions. Only explicit Future values are polled.
-        let properties = self.closure_callable_properties(body, *async_);
+        let properties = self.closure_callable_properties(body, *async_, params, &param_types, &ret_ty);
         let func_ty = if !*async_
             && properties.finite_footprint().is_some_and(|p| p.is_pure())
             && let (true, Some(param_name)) =

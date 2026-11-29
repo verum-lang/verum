@@ -73,7 +73,7 @@ fn matching_annotations_remain_valid_for_both_contract_forms() {
     for source in [
         "fn accept(f: fn() -> Int) -> Int { f() } fn good() -> Int { accept(|| -> Int { 1 }) }",
         "fn accept<F: fn() -> Int>(f: F) -> Int { f() } fn good() -> Int { accept(|| -> Int { 1 }) }",
-        "fn accept(f: fn<T>(T) -> Bool) -> Bool { true } fn good() -> Bool { accept(|value| -> Bool { true }) }",
+        "fn accept(f: fn<T>(&T) -> Bool) -> Bool { true } fn good() -> Bool { accept(|value| -> Bool { true }) }",
     ] {
         let (errors, _, _) = check(source);
         assert!(errors.is_empty(), "{source}: {errors:?}");
@@ -117,7 +117,12 @@ fn a_local_universal_binder_cannot_infer_the_callers_result() {
     let choose = "fn choose<T>(f: fn<R>(R) -> T) -> T { f(7) }";
     let (errors, _, _) = check(&format!("{choose} fn bad() {{ let out = choose(|v| v); }}"));
     assert!(errors.iter().any(|e| e.contains("outer type")), "{errors:?}");
-    let (errors, _, _) = check(&format!("{choose} fn good() -> Bool {{ choose(|v| true) }}"));
+    let (errors, _, _) = check(&format!("{choose} fn discards_owner() -> Bool {{ choose(|v| true) }}"));
+    assert!(errors.iter().any(|e| e.contains("bound: unrestricted")), "{errors:?}");
+    let (errors, _, _) = check(
+        "fn choose<T>(n: &Int, f: fn<R>(&R) -> T) -> T { f(n) }
+         fn good(n: &Int) -> Bool { choose(n, |v| true) }",
+    );
     assert!(errors.is_empty(), "{errors:?}");
 }
 

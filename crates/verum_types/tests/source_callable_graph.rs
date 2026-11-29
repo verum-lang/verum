@@ -798,3 +798,26 @@ fn returning_a_copy_of_a_callback_table_keeps_its_captures_alive() {
         }
     }
 }
+
+#[test]
+fn closure_invocations_retire_their_own_parameters() {
+    let protocols = "public type Drop is protocol { fn drop(&mut self); };";
+    for (drop_body, can_drop) in [("", true), ("later();", false), ("@intrinsic(\"syscall0\", 17);", false)] {
+        let provider = format!("mount core.base.protocols.Drop;
+            public type Owner is {{ public n:Int }};
+            public type Stored is {{ public value:Owner }};
+            async fn later() {{}}
+            implement Drop for Owner {{ fn drop(&mut self) {{ {drop_body} }} }}");
+        for (body, valid) in [
+            ("let selected:fn(Owner)->Int = |input| 7;", can_drop),
+            ("let work = |input:Owner| 7; let selected:fn(Owner)->Int=work;", can_drop),
+            ("let selected:fn(Owner)->Stored = |input| Stored{value:input};", can_drop),
+            ("let selected:fn(Owner)->Owner = |input| input;", true),
+            ("let selected:fn(&Owner)->Int = |input| input.n;", true),
+        ] {
+            let client = format!("mount provider.{{Owner,Stored}}; fn verify() {{ {body} }}");
+            assert_callback_check(registry(&[("core.base.protocols", protocols),
+                ("provider", &provider), ("client", &client)]), valid, &format!("{drop_body} / {body}"));
+        }
+    }
+}
