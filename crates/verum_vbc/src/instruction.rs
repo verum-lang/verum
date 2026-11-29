@@ -10117,6 +10117,32 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
 }
 
 impl ExtendedSubOpcode {
+    /// The selected script operation fixes its input-register count and scalar or Text result.
+    /// Opaque handles and polymorphic script values require their own declarations.
+    pub(crate) fn script_value_signature(self) -> Option<(usize, crate::types::TypeId)> {
+        use crate::types::TypeId;
+        Some(match self {
+            Self::ScriptOutcomeKind | Self::ScriptOutcomeAsInt | Self::ScriptGlobalKind
+                | Self::ScriptGlobalInt | Self::ScriptOutcomeListLen | Self::ScriptOutcomeMapLen
+                | Self::ScriptEngineLastErrorKind => (1, TypeId::INT),
+            Self::ScriptOutcomeIsOk | Self::ScriptOutcomeAsBool | Self::ScriptGlobalBool => (1, TypeId::BOOL),
+            Self::ScriptOutcomeAsFloat | Self::ScriptGlobalFloat => (1, TypeId::FLOAT),
+            Self::ScriptOutcomeAsText | Self::ScriptOutcomeError | Self::ScriptOutcomeStdout
+                | Self::ScriptGlobalText | Self::ScriptEngineStdout | Self::ScriptEngineLastError => (1, TypeId::TEXT),
+            Self::ScriptHostCallInt | Self::ScriptOutcomeListElemKind
+                | Self::ScriptOutcomeListElemInt | Self::ScriptOutcomeMapKeyKind
+                | Self::ScriptOutcomeMapKeyInt | Self::ScriptOutcomeMapValueKind
+                | Self::ScriptOutcomeMapValueInt => (2, TypeId::INT),
+            Self::ScriptOutcomeListElemBool | Self::ScriptOutcomeMapKeyBool
+                | Self::ScriptOutcomeMapValueBool => (2, TypeId::BOOL),
+            Self::ScriptOutcomeListElemFloat | Self::ScriptOutcomeMapKeyFloat
+                | Self::ScriptOutcomeMapValueFloat => (2, TypeId::FLOAT),
+            Self::ScriptOutcomeListElemText | Self::ScriptOutcomeMapKeyText
+                | Self::ScriptOutcomeMapValueText => (2, TypeId::TEXT),
+            _ => return None,
+        })
+    }
+
     /// Creates an extension sub-opcode from a byte, or `None` if the byte
     /// is not a known sub-op.
     pub fn from_byte(byte: u8) -> Option<Self> {
@@ -14014,6 +14040,16 @@ impl Instruction {
     pub fn intrinsic_result_type(&self) -> Option<(Reg, TypeRef)> {
         let (destination, ty) = match self {
             Self::Len { dst, .. } => (*dst, crate::types::TypeId::I64),
+            Self::Extended { sub_op, operands } => {
+                let (inputs, ty) = ExtendedSubOpcode::from_byte(*sub_op)?.script_value_signature()?;
+                let mut cursor = 0;
+                let destination = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+                for _ in 0..inputs {
+                    crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+                }
+                if cursor != operands.len() { return None; }
+                (destination, ty)
+            }
             Self::CbgrExtended { sub_op, operands }
                 if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::SliceLen) =>
             {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use verum_fast_parser::Parser;
 use verum_vbc::{
     Instruction, Value,
-    bytecode::encode_instruction,
+    bytecode::{encode_instruction, decode_instruction},
     codegen::{CodegenConfig, VbcCodegen},
     instruction::{LayoutProperty, Reg},
     interpreter::{Interpreter, script_engine::{ScriptEngine, install_compiler_hook}},
@@ -20,9 +20,17 @@ fn compile(source: &str) -> Result<VbcModule, String> {
 
 fn run_source(source: &str) -> Value {
     install_compiler_hook(Arc::new(compile));
-    let module = Arc::new(compile(source).unwrap());
-    let entry = module.find_function_by_unique_bare_suffix("main").unwrap();
-    Interpreter::new(module).execute_function(entry).unwrap_or_else(|error| panic!("{error:?}\n{source}"))
+    let module = compile(source).unwrap();
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let restored = verum_vbc::deserialize::deserialize_module(&wire).unwrap();
+    let run = |module: VbcModule| {
+        let entry = module.find_function_by_unique_bare_suffix("main").unwrap();
+        Interpreter::new(Arc::new(module)).execute_function(entry)
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"))
+    };
+    let result = run(module);
+    assert_eq!(run(restored), result);
+    result
 }
 
 fn script() -> Arc<VbcModule> {
@@ -239,6 +247,43 @@ fn active_engine_free_register_and_eval_refuse_without_destroying_the_engine() {
             }}"#);
         assert_eq!(run_source(&source).as_i64(), 42, "{action}");
     }
+}
+
+#[test]
+fn script_results_identify_only_complete_value_producers() {
+    use verum_vbc::instruction::ExtendedSubOpcode as Ext;
+    for (operation, ty, inputs) in [
+        (Ext::ScriptOutcomeAsInt, TypeId::INT, 1),
+        (Ext::ScriptOutcomeAsBool, TypeId::BOOL, 1),
+        (Ext::ScriptGlobalFloat, TypeId::FLOAT, 1),
+        (Ext::ScriptOutcomeMapValueText, TypeId::TEXT, 2),
+    ] {
+        let mut operands = vec![0x81, 0x02];
+        operands.extend(std::iter::repeat_n(3, inputs));
+        let instruction = |operands| Instruction::Extended { sub_op: operation.to_byte(), operands };
+        let producer = instruction(operands.clone());
+        let mut bytes = Vec::new();
+        encode_instruction(&producer, &mut bytes);
+        let mut cursor = 0;
+        let decoded = decode_instruction(&bytes, &mut cursor).unwrap();
+        assert_eq!(cursor, bytes.len());
+        assert_eq!(decoded.intrinsic_result_type(), Some((Reg(258), TypeRef::Concrete(ty))));
+        operands.push(4);
+        assert_eq!(instruction(operands).intrinsic_result_type(), None);
+        assert_eq!(instruction(vec![0x81]).intrinsic_result_type(), None);
+    }
+    for operation in [Ext::ScriptEngineEval, Ext::ScriptOutcomeListElemSub,
+        Ext::ScriptOutcomeFree, Ext::ScriptGlobalList] {
+        let instruction = Instruction::Extended { sub_op: operation.to_byte(), operands: vec![1, 2, 3] };
+        assert_eq!(instruction.intrinsic_result_type(), None);
+    }
+    let refused = compile(r#"
+        fn wrong(reuse: Bool, engine: Int) -> Int {
+            let outcome = @intrinsic("script_engine_eval", engine, "fn main() -> Int { 0 }");
+            if reuse { outcome } else { 0 }
+        }
+    "#).unwrap_err();
+    assert!(refused.contains("retained source declaration"), "{refused}");
 }
 
 #[test]

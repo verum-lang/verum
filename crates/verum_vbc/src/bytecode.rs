@@ -5611,32 +5611,39 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     let operands = decode_extended_reg_operands(data, offset, 1)?;
                     Ok(Instruction::Extended { sub_op, operands })
                 }
-                Some(ExtendedSubOpcode::ScriptOutcomeIsOk)
-                | Some(ExtendedSubOpcode::ScriptOutcomeKind)
-                | Some(ExtendedSubOpcode::ScriptOutcomeAsInt)
-                | Some(ExtendedSubOpcode::ScriptOutcomeAsFloat)
-                | Some(ExtendedSubOpcode::ScriptOutcomeAsBool)
-                | Some(ExtendedSubOpcode::ScriptOutcomeAsText)
-                | Some(ExtendedSubOpcode::ScriptOutcomeError)
-                | Some(ExtendedSubOpcode::ScriptOutcomeStdout)
-                | Some(ExtendedSubOpcode::ScriptGlobalKind)
-                | Some(ExtendedSubOpcode::ScriptGlobalInt)
-                | Some(ExtendedSubOpcode::ScriptGlobalText)
-                | Some(ExtendedSubOpcode::ScriptGlobalBool)
-                | Some(ExtendedSubOpcode::ScriptGlobalFloat)
-                | Some(ExtendedSubOpcode::ScriptSetInt)
+                Some(operation @ (ExtendedSubOpcode::ScriptOutcomeKind | ExtendedSubOpcode::ScriptOutcomeAsInt
+                    | ExtendedSubOpcode::ScriptGlobalKind | ExtendedSubOpcode::ScriptGlobalInt
+                    | ExtendedSubOpcode::ScriptOutcomeListLen | ExtendedSubOpcode::ScriptOutcomeMapLen
+                    | ExtendedSubOpcode::ScriptEngineLastErrorKind | ExtendedSubOpcode::ScriptOutcomeIsOk
+                    | ExtendedSubOpcode::ScriptOutcomeAsBool | ExtendedSubOpcode::ScriptGlobalBool
+                    | ExtendedSubOpcode::ScriptOutcomeAsFloat | ExtendedSubOpcode::ScriptGlobalFloat
+                    | ExtendedSubOpcode::ScriptOutcomeAsText | ExtendedSubOpcode::ScriptOutcomeError
+                    | ExtendedSubOpcode::ScriptOutcomeStdout | ExtendedSubOpcode::ScriptGlobalText
+                    | ExtendedSubOpcode::ScriptEngineStdout | ExtendedSubOpcode::ScriptEngineLastError
+                    | ExtendedSubOpcode::ScriptHostCallInt | ExtendedSubOpcode::ScriptOutcomeListElemKind
+                    | ExtendedSubOpcode::ScriptOutcomeListElemInt | ExtendedSubOpcode::ScriptOutcomeMapKeyKind
+                    | ExtendedSubOpcode::ScriptOutcomeMapKeyInt | ExtendedSubOpcode::ScriptOutcomeMapValueKind
+                    | ExtendedSubOpcode::ScriptOutcomeMapValueInt | ExtendedSubOpcode::ScriptOutcomeListElemBool
+                    | ExtendedSubOpcode::ScriptOutcomeMapKeyBool | ExtendedSubOpcode::ScriptOutcomeMapValueBool
+                    | ExtendedSubOpcode::ScriptOutcomeListElemFloat
+                    | ExtendedSubOpcode::ScriptOutcomeMapKeyFloat
+                    | ExtendedSubOpcode::ScriptOutcomeMapValueFloat
+                    | ExtendedSubOpcode::ScriptOutcomeListElemText | ExtendedSubOpcode::ScriptOutcomeMapKeyText
+                    | ExtendedSubOpcode::ScriptOutcomeMapValueText)) => {
+                    let (inputs, _) = operation.script_value_signature().ok_or_else(|| {
+                        VbcError::Deserialization("missing script value operation signature".into())
+                    })?;
+                    let operands = decode_extended_reg_operands(data, offset, inputs + 1)?;
+                    Ok(Instruction::Extended { sub_op, operands })
+                }
+                Some(ExtendedSubOpcode::ScriptSetInt)
                 | Some(ExtendedSubOpcode::ScriptSetText)
                 | Some(ExtendedSubOpcode::ScriptSetBool)
                 | Some(ExtendedSubOpcode::ScriptSetFloat)
-                | Some(ExtendedSubOpcode::ScriptOutcomeListLen)
-                | Some(ExtendedSubOpcode::ScriptOutcomeMapLen)
                 | Some(ExtendedSubOpcode::ScriptGlobalList)
                 | Some(ExtendedSubOpcode::ScriptGlobalMap)
                 | Some(ExtendedSubOpcode::ScriptSetList)
-                | Some(ExtendedSubOpcode::ScriptSetMap)
-                | Some(ExtendedSubOpcode::ScriptEngineStdout)
-                | Some(ExtendedSubOpcode::ScriptEngineLastError)
-                | Some(ExtendedSubOpcode::ScriptEngineLastErrorKind) => {
+                | Some(ExtendedSubOpcode::ScriptSetMap) => {
                     let operands = decode_extended_reg_operands(data, offset, 2)?;
                     Ok(Instruction::Extended { sub_op, operands })
                 }
@@ -5649,23 +5656,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 | Some(ExtendedSubOpcode::ScriptEngineSetGlobalFloat)
                 | Some(ExtendedSubOpcode::ScriptEngineSetGlobalValue)
                 | Some(ExtendedSubOpcode::ScriptEngineRegister)
-                | Some(ExtendedSubOpcode::ScriptHostCallInt)
                 | Some(ExtendedSubOpcode::ScriptWorldEval)
-                | Some(ExtendedSubOpcode::ScriptOutcomeListElemKind)
-                | Some(ExtendedSubOpcode::ScriptOutcomeListElemInt)
-                | Some(ExtendedSubOpcode::ScriptOutcomeListElemFloat)
-                | Some(ExtendedSubOpcode::ScriptOutcomeListElemBool)
-                | Some(ExtendedSubOpcode::ScriptOutcomeListElemText)
-                | Some(ExtendedSubOpcode::ScriptOutcomeMapKeyKind)
-                | Some(ExtendedSubOpcode::ScriptOutcomeMapKeyInt)
-                | Some(ExtendedSubOpcode::ScriptOutcomeMapKeyFloat)
-                | Some(ExtendedSubOpcode::ScriptOutcomeMapKeyBool)
-                | Some(ExtendedSubOpcode::ScriptOutcomeMapKeyText)
-                | Some(ExtendedSubOpcode::ScriptOutcomeMapValueKind)
-                | Some(ExtendedSubOpcode::ScriptOutcomeMapValueInt)
-                | Some(ExtendedSubOpcode::ScriptOutcomeMapValueFloat)
-                | Some(ExtendedSubOpcode::ScriptOutcomeMapValueBool)
-                | Some(ExtendedSubOpcode::ScriptOutcomeMapValueText)
                 | Some(ExtendedSubOpcode::ScriptOutcomeListElemSub)
                 | Some(ExtendedSubOpcode::ScriptOutcomeMapKeySub)
                 | Some(ExtendedSubOpcode::ScriptOutcomeMapValueSub)
