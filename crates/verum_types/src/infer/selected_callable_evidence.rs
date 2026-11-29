@@ -3,7 +3,72 @@
 //! the result. An unresolved or dynamic call keeps the callback unrestricted.
 use super::*;
 
+impl CallInstance {
+    pub(super) fn specialize(&mut self, matcher: &crate::unify::Unifier) {
+        for parameter in &mut self.parameters {
+            *parameter = matcher.apply(parameter);
+        }
+        if let Some(result) = &mut self.result {
+            *result = matcher.apply(result);
+        }
+        if let Some(receiver) = &mut self.receiver {
+            *receiver = matcher.apply(receiver);
+        }
+    }
+}
+
 impl TypeChecker {
+    pub(super) fn call_obligation(
+        &self,
+        span: Span,
+        receiver_site: Option<Span>,
+        retire_result: bool,
+    ) -> Option<CallObligation> {
+        use verum_ast::FunctionParamKind;
+        let target = self.type_registry.callable_declaration(span)?;
+        let source = self.selected_callable_source(span, &target.0, &target.1)?;
+        let Type::Function {
+            params,
+            return_type,
+            ..
+        } = self
+            .unifier
+            .apply(self.type_registry.lookup_call_target(span)?)
+        else {
+            return None;
+        };
+        let receiver = self
+            .type_registry
+            .declared_receiver(span)
+            .or_else(|| {
+                // The write/loan receipt publishes borrowed and forwarded
+                // receivers. Other consuming methods own their typed operand.
+                if !matches!(
+                    target.1.params.first()?.kind,
+                    FunctionParamKind::SelfValue
+                        | FunctionParamKind::SelfValueMut
+                        | FunctionParamKind::SelfOwn
+                        | FunctionParamKind::SelfOwnMut
+                ) {
+                    return None;
+                }
+                self.type_registry.lookup_expr(receiver_site?)
+            })
+            .map(|ty| self.unifier.apply(ty));
+        let instance = CallInstance {
+            parameters: params,
+            result: Some(*return_type),
+            receiver,
+        };
+        Some(CallObligation {
+            span,
+            target: target.clone(),
+            source,
+            instance,
+            retire_result,
+        })
+    }
+
     /// Retain only argument loans present at a checked return of this shared
     /// method. The receiver and its stored loans stay live at the call site.
     pub(in crate::infer) fn checked_method_return_parameters(&self, call: Span) -> Option<List<bool>> {
@@ -72,11 +137,10 @@ impl TypeChecker {
         &mut self,
         expression: &Expr,
     ) -> bool {
-        if self.source_type_registration.checking_callable_evidence {
-            return false;
-        }
-        let local = self.property_inferrer.infer_local_operations(expression);
+        if self.source_type_registration.checking_callable_evidence { return false; }
         let mut pending = List::new();
+        if !self.synchronous_cleanup(ScopeCleanup::for_expression(&self.cfg_evaluator, expression), None, Some(&mut pending)) { return false; }
+        let local = self.property_inferrer.infer_local_operations(expression);
         let mut calls = Calls {
             checker: self,
             bound: PropertyRequirement::AtMost(local),
@@ -87,27 +151,137 @@ impl TypeChecker {
         if calls.bound.may_be_async() || pending.is_empty() {
             return false;
         }
-
         let selected_sites: List<_> = pending.iter().map(|call| (call.span, call.target.clone())).collect();
+        if !self.prove_synchronous_calls(pending) { return false; }
+        for (span, target) in selected_sites {
+            self.type_registry.publish_synchronous_call(span, &target);
+        }
+        true
+    }
+
+    /// Taking a named function as a value needs the same checked body as a
+    /// closure calling it. A lexical function parameter has no source identity.
+    pub(in crate::infer) fn check_named_callable_contract(
+        &self,
+        scheme: &crate::TypeScheme,
+        span: Span,
+        value: &mut crate::context::InstantiatedScheme,
+    ) -> crate::Result<()> {
+        let Type::Function {
+            params,
+            return_type,
+            property_requirement,
+            properties: None,
+            ..
+        } = &mut value.ty
+        else {
+            return Ok(());
+        };
+        if *property_requirement != PropertyRequirement::Unrestricted
+            || span.is_empty()
+            || self.source_type_registration.checking_callable_evidence
+            || self.source_type_registration.direct_callee == Some(span)
+        {
+            return Ok(());
+        }
+        let Some((owner, declaration)) = &scheme.callable_source else {
+            return Ok(());
+        };
+        if declaration.body.is_none() || has_implicit_call_computation(declaration) {
+            return Ok(());
+        }
+        let Some(source) = self.selected_callable_source(span, owner, declaration) else {
+            return Ok(());
+        };
+        let mut instance = CallInstance {
+            parameters: params.clone(),
+            result: Some(return_type.as_ref().clone()),
+            receiver: None,
+        };
+        if let Some((
+            site,
+            Type::Function {
+                params: inputs,
+                return_type: output,
+                ..
+            },
+        )) = &self.source_type_registration.expected_callable
+            && *site == span
+            && params
+                .iter()
+                .chain([return_type.as_ref()])
+                .any(|ty| !ty.free_vars().is_empty())
+        {
+            // Context fixes the generic value's instance. Do not bind outer
+            // variables or assume the requested computational property here.
+            let mut matcher = crate::unify::Unifier::new();
+            matcher.enter_rigid_scope(
+                inputs
+                    .iter()
+                    .chain([output.as_ref()])
+                    .flat_map(Type::free_vars)
+                    .map(|variable| (variable, Text::from("caller"), false, None)),
+            );
+            if inputs.len() != params.len()
+                || params
+                    .iter()
+                    .chain([return_type.as_ref()])
+                    .zip(inputs.iter().chain([output.as_ref()]))
+                    .any(|(term, required)| matcher.unify(term, required, span).is_err())
+            {
+                return Ok(());
+            }
+            instance.specialize(&matcher);
+            // An inadmissible replacement of a live value invalidates this
+            // instance before its computational properties come into play.
+            for write in &value.referent_overwrites {
+                let mut write = write.clone();
+                write.owner = matcher.apply(&write.owner);
+                self.check_instantiated_referent_overwrite(&write, span)?;
+            }
+        }
+        let selected = CallObligation {
+            span,
+            target: (owner.clone(), declaration.clone()),
+            source,
+            instance,
+            retire_result: false,
+        };
+        if self.prove_synchronous_calls(List::from_single(selected)) {
+            *property_requirement = PropertyRequirement::source_callable(false);
+        }
+        Ok(())
+    }
+
+    fn prove_synchronous_calls(&self, mut pending: List<CallObligation>) -> bool {
         let graph = Shared::new(parking_lot::RwLock::new(
             self.module_registry.read().clone(),
         ));
         let mut prepared: Map<Text, TypeChecker> = Map::new();
-        let mut visited = Map::new();
+        let mut visited: Map<_, (SourceFunction, List<(CallInstance, bool)>)> = Map::new();
         let mut checked_implementations = Set::new();
         let mut remaining = MAX_SOURCE_CALL_STEPS;
-        while let Some(CallObligation { target: (owner, declaration), source: selected, .. }) = pending.pop() {
+        while let Some(CallObligation {
+            target: (owner, declaration),
+            source: selected,
+            instance,
+            retire_result,
+            ..
+        }) = pending.pop()
+        {
             let Some(next) = remaining.checked_sub(1) else {
                 return false;
             };
             remaining = next;
             let key = (owner.clone(), selected.identity());
-            if visited.contains_key(&key) {
+            let specialization = (instance, retire_result);
+            if visited
+                .get(&key)
+                .is_some_and(|(_, instances)| instances.contains(&specialization))
+            {
                 continue;
             }
-            if has_implicit_call_computation(&declaration)
-                || declaration.body.is_none()
-            {
+            if has_implicit_call_computation(&declaration) || declaration.body.is_none() {
                 return false;
             }
             if !prepared.contains_key(&owner) {
@@ -123,9 +297,17 @@ impl TypeChecker {
             }
             let checker = prepared.get_mut(&owner).expect("prepared callable owner");
             let item = &selected.source.module().items[selected.item];
+            // Checking the same syntax twice creates distinct inference
+            // variables at its call spans. Keep the original selected targets
+            // and apply each new concrete instance to those checked types.
             let checked = match (&item.kind, selected.member) {
-                (ItemKind::Impl(implementation), Some(_)) if matches!(implementation.kind, verum_ast::decl::ImplKind::Inherent(_)) => {
-                    let Some(item) = selected.inherent_method_item() else { return false; };
+                _ if visited.contains_key(&key) => Ok(()),
+                (ItemKind::Impl(implementation), Some(_))
+                    if matches!(implementation.kind, verum_ast::decl::ImplKind::Inherent(_)) =>
+                {
+                    let Some(item) = selected.inherent_method_item() else {
+                        return false;
+                    };
                     checker.check_item(&item)
                 }
                 (ItemKind::Impl(implementation), _) => {
@@ -143,19 +325,31 @@ impl TypeChecker {
                 }
                 _ => checker.check_item(item),
             };
-            if checked.is_err() || !checker.take_deferred_errors().is_empty()
+            if checked.is_err()
+                || !checker.take_deferred_errors().is_empty()
                 || !checker.diagnostic_sources().is_empty()
-                || checker.diagnostics().iter().any(|diagnostic| diagnostic.is_error()) {
+                || checker
+                    .diagnostics()
+                    .iter()
+                    .any(|diagnostic| diagnostic.is_error())
+            {
                 return false;
             }
-            if !checker.collect_callable_evidence(&declaration, &mut pending) {
+            if !checker.collect_callable_evidence(
+                &declaration,
+                &specialization.0,
+                retire_result,
+                &mut pending,
+            ) {
+                tracing::debug!(target: "verum_types::callable_contract", %owner, name = %declaration.name.name,
+                    "selected source body retains an open callback contract");
                 return false;
             }
-            visited.insert(key, selected);
-        }
-        for (span, target) in selected_sites {
-            self.type_registry
-                .publish_synchronous_call(span, &target);
+            visited
+                .entry(key)
+                .or_insert_with(|| (selected, List::new()))
+                .1
+                .push(specialization);
         }
         true
     }
@@ -163,11 +357,99 @@ impl TypeChecker {
     fn collect_callable_evidence(
         &mut self,
         function: &FunctionDecl,
+        instance: &CallInstance,
+        retire_result: bool,
         pending: &mut List<CallObligation>,
     ) -> bool {
         let Some(body) = &function.body else {
             return false;
         };
+        let result = instance.result.as_ref();
+        let receiver = instance.receiver.as_ref();
+        let mut matcher = crate::unify::Unifier::new();
+        // A generic producer can retire a different value at each call. Only its
+        // own variables may be specialized by the selected client's signature.
+        matcher.enter_rigid_scope(
+            instance
+                .parameters
+                .iter()
+                .chain(result)
+                .chain(receiver)
+                .flat_map(Type::free_vars)
+                .map(|variable| (variable, Text::from("caller"), false, None)),
+        );
+        let mut actuals = instance.parameters.iter();
+        let self_name = Text::from("self");
+        let mut retired = List::new();
+        for parameter in &function.params {
+            use verum_ast::FunctionParamKind::*;
+            let (name, actual) = match &parameter.kind {
+                Regular { pattern, .. } => {
+                    let PatternKind::Ident { name, .. } = &pattern.kind else {
+                        return false;
+                    };
+                    let Some(actual) = actuals.next() else {
+                        return false;
+                    };
+                    (&name.name, actual)
+                }
+                _ if receiver.is_some() => (&self_name, receiver.expect("matched receiver")),
+                SelfRef | SelfRefMut | SelfRefChecked | SelfRefCheckedMut | SelfRefUnsafe
+                | SelfRefUnsafeMut => continue,
+                SelfValue | SelfValueMut | SelfOwn | SelfOwnMut => {
+                    let Some(ty) = self.type_registry.lookup_var(parameter.span, &self_name) else {
+                        return false;
+                    };
+                    let ty = self.unifier.apply(ty);
+                    if !ty.free_vars().is_empty() {
+                        return false;
+                    }
+                    retired.push((ty, parameter.span));
+                    continue;
+                }
+                _ => return false,
+            };
+            let Some(formal) = self.type_registry.lookup_var(parameter.span, name) else {
+                return false;
+            };
+            let formal = self.unifier.apply(formal);
+            if !formal.free_vars().is_empty()
+                && matcher.unify(&formal, actual, parameter.span).is_err()
+            {
+                return false;
+            }
+            retired.push((matcher.apply(&formal), parameter.span));
+        }
+        if actuals.next().is_some() {
+            return false;
+        }
+        if let Some(formal) = self.type_registry.lookup_func_return(function.span) {
+            let formal = self.unifier.apply(formal);
+            if let Some(result) = result
+                && !formal.free_vars().is_empty()
+                && matcher.unify(&formal, result, function.span).is_err()
+            {
+                return false;
+            }
+            if retire_result {
+                retired.push((matcher.apply(&formal), function.span));
+            }
+        } else if retire_result {
+            return false;
+        }
+        if !self.synchronous_cleanup(
+            ScopeCleanup::for_body(&self.cfg_evaluator, body),
+            Some(&matcher),
+            Some(pending),
+        ) {
+            return false;
+        }
+        for (ty, site) in retired {
+            if !self.return_value_has_trivial_cleanup(&ty) && !self.footprint_cleanup(&ty, site) {
+                return false;
+            }
+        }
+        let first = pending.len();
         let local = self.property_inferrer.infer_function_body(body);
         let mut calls = Calls {
             checker: self,
@@ -179,7 +461,13 @@ impl TypeChecker {
             verum_ast::FunctionBody::Block(block) => calls.visit_block(block),
             verum_ast::FunctionBody::Expr(expression) => calls.visit_expr(expression),
         }
-        !calls.bound.may_be_async()
+        if calls.bound.may_be_async() {
+            return false;
+        }
+        for call in pending.iter_mut().skip(first) {
+            call.instance.specialize(&matcher);
+        }
+        true
     }
 
     /// Check a selected inherent method in its declaring module. Its body can
@@ -256,16 +544,8 @@ impl TypeChecker {
         Some(checker)
     }
 
-    /// Resolve in the checker's call-site environment before traversing a
-    /// provider's body. Generated declarations can share names and spans.
-    pub(super) fn selected_callable_source(
-        &self,
-        span: Span,
-        owner: &Text,
-        selected: &FunctionDecl,
-    ) -> Option<SourceFunction> {
-        use verum_ast::decl::{ImplItemKind, ImplKind};
-        let source = self
+    pub(super) fn callable_source_module(&self, owner: &Text) -> Option<CallableSource> {
+        self
             .source_type_registration
             .local_declarations
             .iter()
@@ -277,7 +557,19 @@ impl TypeChecker {
                     .read()
                     .get_by_path_aliased(owner)
                     .map(CallableSource::Registered)
-            })?;
+            })
+    }
+
+    /// Resolve in the checker's call-site environment before traversing a
+    /// provider's body. Generated declarations can share names and spans.
+    pub(super) fn selected_callable_source(
+        &self,
+        span: Span,
+        owner: &Text,
+        selected: &FunctionDecl,
+    ) -> Option<SourceFunction> {
+        use verum_ast::decl::{ImplItemKind, ImplKind};
+        let source = self.callable_source_module(owner)?;
         let mut found = None;
         for (item, entry) in source.module().items.iter().enumerate() {
             if !self.cfg_evaluator.should_include(&entry.attributes) {

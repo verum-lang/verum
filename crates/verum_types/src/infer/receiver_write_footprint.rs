@@ -186,6 +186,9 @@ impl TypeChecker {
                 continue;
             }
             match &ty {
+                // A refinement narrows which values of the base type occur.
+                // Its predicate does not introduce another runtime owner.
+                Type::Refined { base, .. } => pending.push(base.as_ref().clone()),
                 Type::Array { element, size: Some(_) }
                     if self.write_value_has_no_selected_drop(&ty, span) =>
                 {

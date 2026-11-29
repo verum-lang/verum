@@ -11974,6 +11974,8 @@ with .to_float() or .to_int() (at {:?})",
                     tc.check_place_replacement(left, &stored)?;
                     Ok(stored)
                 })?;
+                // Replacing an initialized destination retires its previous value.
+                self.type_registry.register_expr(left.span, stored_type.clone());
                 // Loan retention follows the checked destination value. Copying
                 // a scalar through a reference stores no reference to its input.
                 let origins = self.aggregate_origins(right, &stored_type);

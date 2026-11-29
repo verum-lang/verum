@@ -272,6 +272,9 @@ fn source_call_path(expression: &Expr) -> Option<verum_ast::Path> {
 
 #[path = "selected_callable_evidence.rs"]
 mod selected_callable_evidence;
+#[path = "callable_cleanup.rs"]
+mod callable_cleanup;
+use callable_cleanup::ScopeCleanup;
 #[path = "receiver_write_footprint.rs"]
 mod receiver_write_footprint;
 
@@ -282,12 +285,31 @@ struct Calls<'a> {
     obligations: Option<&'a mut List<CallObligation>>,
 }
 
+#[derive(Clone, PartialEq)]
+struct CallInstance {
+    parameters: List<Type>,
+    /// An ordinary call has a contextual result. Implicit protocol calls
+    /// obtain their result from the checked implementation and its receiver.
+    result: Option<Type>,
+    receiver: Option<Type>,
+}
+
 #[derive(Clone)]
 struct CallObligation {
     span: Span,
     target: crate::type_registry::CallableDeclaration,
     source: SourceFunction,
+    instance: CallInstance,
+    retire_result: bool,
 }
+
+fn method_receiver_site(expression: &Expr) -> Option<Span> {
+    match &expression.kind {
+        ExprKind::MethodCall { receiver, .. } => Some(receiver.span),
+        _ => None,
+    }
+}
+
 impl Visitor for Calls<'_> {
     fn visit_stmt(&mut self, statement: &verum_ast::Stmt) {
         if self.checker.cfg_evaluator.should_include(&statement.attributes) {
@@ -339,16 +361,19 @@ impl Visitor for Calls<'_> {
                     }
                     _ => PropertyRequirement::Unrestricted,
                 };
-                let requirement = if matches!(target.as_ref(), Some(Type::Function {
-                    properties: None, property_requirement: PropertyRequirement::Unrestricted, ..
-                }))
-                    && let Some(required) = self.obligations.as_deref_mut()
-                    && required.len() < MAX_SOURCE_CALL_STEPS
+                let requirement = if let Some(required) = self.obligations.as_deref_mut()
                     && let Some(selected) = self.checker.type_registry.callable_declaration(expression.span)
-                    && let Some(source) = self.checker.selected_callable_source(expression.span, &selected.0, &selected.1)
+                    && selected.1.body.is_some()
                 {
-                    required.push(CallObligation { span: expression.span, target: selected.clone(), source });
-                    PropertyRequirement::source_callable(false)
+                    // A preliminary bound can predate cleanup checking. Retain the
+                    // same selected source on every edge of this concrete proof.
+                    if required.len() < MAX_SOURCE_CALL_STEPS
+                        && let Some(call) = self.checker.call_obligation(expression.span, method_receiver_site(expression), false) {
+                        required.push(call);
+                        PropertyRequirement::source_callable(false)
+                    } else {
+                        PropertyRequirement::Unrestricted
+                    }
                 } else {
                     requirement
                 };
@@ -454,6 +479,7 @@ impl TypeChecker {
     }
 
     pub(super) fn callable_body_bound(&mut self, body: &Expr) -> PropertyRequirement {
+        if !self.synchronous_cleanup(ScopeCleanup::for_expression(&self.cfg_evaluator, body), None, None) { return PropertyRequirement::Unrestricted; }
         let local = self.property_inferrer.infer_local_operations(body);
         let mut calls = Calls {
             checker: self,
@@ -489,6 +515,7 @@ impl TypeChecker {
         &mut self,
         body: &verum_ast::FunctionBody,
     ) -> PropertyRequirement {
+        if !self.synchronous_cleanup(ScopeCleanup::for_body(&self.cfg_evaluator, body), None, None) { return PropertyRequirement::Unrestricted; }
         let local = self.property_inferrer.infer_function_body(body);
         let mut calls = Calls {
             checker: self,
@@ -805,6 +832,12 @@ impl TypeChecker {
         }
         if let Some(bound) = intrinsic_declaration_bound(function) {
             return (!bound.may_be_async()).then(List::new);
+        }
+        // Before inference the values retired at locals and discarded
+        // expressions have no checked types. They belong to the selected-body
+        // pass, even when the syntax contains no explicit call.
+        if function.body.as_ref().is_some_and(|body| !ScopeCleanup::for_body(&self.cfg_evaluator, body).is_empty()) {
+            return None;
         }
         // The ABI is carried by the declaration, including across imports and
         // metadata. Foreign calls return on the calling stack. They may perform

@@ -8,6 +8,10 @@ use verum_modules::ModuleDependencies;
 pub(crate) struct SourceTypeRegistration {
     /// A source evidence query checks its obligations on an iterative worklist.
     pub(super) checking_callable_evidence: bool,
+    /// The callee of a direct call has its own selected-call receipt.
+    pub(super) direct_callee: Option<verum_ast::Span>,
+    /// Concrete signature required at this one function-value expression.
+    pub(super) expected_callable: Option<(verum_ast::Span, Type)>,
     /// Collected only while checking one selected method in its declaring scope.
     pub(super) returned_loan_inputs: Option<super::reference_origin::ReturnedLoanInputs>,
     /// Each checked occurrence at this operator site received two scalar values.

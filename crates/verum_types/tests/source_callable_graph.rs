@@ -396,9 +396,128 @@ fn typed_method_chains_use_the_implementation_selected_by_the_consumer() {
             let refused_dispatch = errors.iter().any(|error| match error {
                 verum_types::TypeError::AmbiguousMethod { .. } => receiver == "Ambiguous",
                 verum_types::TypeError::MethodNotFound { .. } => receiver == "MeasuredOf<Bool>",
+                verum_types::TypeError::OtherWithCodeSpanned { code, msg, .. } => receiver == "MeasuredOf<Bool>"
+                    && code.as_str() == "E405" && msg.contains("Bool: provider::ScalarTag"),
                 _ => false,
             });
             assert!(unresolved || refused_dispatch, "{receiver}: {errors:?}");
         }
+    }
+}
+
+fn assert_callback_check(graph: ModuleRegistry, accepts: bool, case: &str) {
+    let module = graph.get_by_path("client").unwrap();
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_builtins();
+    checker.set_current_module_path("client");
+    checker.set_module_registry_direct(graph);
+    checker.register_stdlib_types_for_module(&module.ast);
+    let mut errors = checker.prepare_module_declarations(&module.ast);
+    checker.with_module_declarations(&module.ast, |checker| {
+        for item in &module.ast.items {
+            if let Err(error) = checker.check_item(item) { errors.push(error); }
+        }
+    });
+    errors.extend(checker.take_deferred_errors());
+    let errors: verum_common::List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();
+    if accepts {
+        assert!(errors.is_empty(), "{case}: {errors:?}");
+    } else {
+        assert!(errors.iter().any(|error| matches!(error, verum_types::TypeError::Mismatch {
+            expected, actual, ..
+        } if expected.contains("excludes {Async}") && actual.contains("unrestricted"))), "{case}: {errors:?}");
+    }
+}
+
+#[test]
+fn named_constructor_callbacks_preserve_their_checked_dependencies() {
+    let provider = "mount core.base.protocols.Drop;
+        public type Counter is { n:Int };
+        implement Counter { fn bump(&mut self) {self.n = self.n+1;} }
+        type Boxed<T> is {value:T};
+        implement<T> Boxed<T> {fn take(self)->T {self.value}}
+        public fn owned(n:Int)->Int {let item=Boxed{value:n}; item.take()}
+        type Guard is { step: async fn(Int)->Int, n:Int };
+        implement Drop for Guard { fn drop(&mut self) { (self.step)(1); } }
+        public fn hidden(n:Int)->Int {let guard=Guard{step:delayed,n}; make(n)}
+        public fn local_only(n:Int)->Int {let guard=Guard{step:delayed,n}; n}
+        public fn projected(n:Int)->Int {Guard{step:delayed,n}.n}
+        public fn fixed_slot(n:Int)->Int {let mut c=Counter{n}; c.bump(); unsafe{FIXED(c.n)}}
+        public fn open_slot(n:Int)->Int {let mut c=Counter{n}; c.bump(); unsafe{OPEN(c.n)}}
+        fn write(n:Int) {let mut c=Counter{n}; c.bump();}
+        fn report(n:Int) {write(n);}
+        public fn twice(n:Int)->Int {report(n); n}
+        public fn bounded(n:Int)->Int {let factor=if n>0 {n} else {1}; make(8/factor)}
+        static mut FIXED:fn(Int)->Int = make;
+        static mut OPEN:async fn(Int)->Int = delayed;
+        public fn forwarded(n:Int)->Int {local_only(n)}
+        public fn make(n:Int)->Int {let mut c=Counter{n}; c.bump(); c.n}
+        public fn opaque(n:Int)->Int {@intrinsic(\"syscall0\",n)}
+        public async fn delayed(n:Int)->Int {n}";
+    for (body, accepts) in [
+        ("let callback:fn(Int)->Int = build; callback(5)", true),
+        ("let saved=build; let callback:fn(Int)->Int=saved; callback(5)", true),
+        ("let callback:fn(Int)->Int = make; callback(5)", true),
+        ("let callback:fn(Int)->Int = hidden; callback(5)", false),
+        ("let callback:fn(Int)->Int = |n:Int| hidden(n); callback(5)", false),
+        ("let callback:fn(Int)->Int=forwarded; callback(5)", false),
+        ("let callback:fn(Int)->Int=|n:Int| forwarded(n); callback(5)", false),
+        ("let callback:fn(Int)->Int=|n:Int| projected(n); callback(5)", false),
+        ("let callback:fn(Int)->Int=fixed_slot; callback(5)", true),
+        ("let callback:fn(Int)->Int=open_slot; callback(5)", false),
+        ("let callback:fn(Int)->Int=twice; callback(5)", true),
+        ("let callback:fn(Int)->Int=bounded; callback(5)", true),
+        ("let callback:fn(Int)->Int=owned; callback(5)", true),
+        ("let callback:fn(Int)->Int = opaque; callback(5)", false),
+        ("let callback:fn(Int)->Int = delayed; callback(5)", false),
+        ("let build=pending; let callback:fn(Int)->Int=build; callback(5)", false),
+    ] {
+        let consumer = format!("mount provider.{{make, hidden, forwarded, projected, fixed_slot, open_slot, twice, bounded, owned, opaque, delayed}};
+            fn build(n:Int)->Int {{make(n)}} fn run(pending:async fn(Int)->Int)->Int {{{body}}}");
+        let graph = registry(&[
+            ("core.base.protocols", "public type Drop is protocol { fn drop(&mut self); };"),
+            ("provider", provider), ("client", &consumer),
+        ]);
+        assert_callback_check(graph, accepts, body);
+    }
+}
+
+#[test]
+fn owned_iteration_checks_conversion_next_and_cursor_cleanup() {
+    let protocols = "mount core.base.maybe.Maybe;
+        public type Iterator is protocol { type Item; fn next(&mut self)->Maybe<Self.Item>; };
+        public type IntoIterator is protocol { type Item; type IntoIter:Iterator<Item=Self.Item>;
+            fn into_iter(self)->Self.IntoIter; };";
+    for (conversion, advance, cleanup, component_cleanup, accepts) in [
+        ("", "", "", "", true),
+        ("opaque();", "", "", "", false),
+        ("", "opaque();", "", "", false),
+        ("", "", "opaque();", "", false),
+        ("", "", "", "implement Drop for Element {fn drop(&mut self){opaque();}}", false),
+        ("", "", "", "implement Drop for Stamp {fn drop(&mut self){opaque();}}", false),
+    ] {
+        let provider = format!(r#"mount core.base.iterator.{{Iterator,IntoIterator}};
+            mount core.base.maybe.Maybe; mount core.base.protocols.Drop;
+            type Items is {{ n:Int }}; type Cursor<T> is {{ n:Int, stamp:Stamp }};
+            type Element is {{ n:Int }}; type Stamp is {{}}; {component_cleanup}
+            fn opaque() {{ @intrinsic("syscall0",73); }}
+            implement IntoIterator for Items {{
+                type Item=Element; type IntoIter=Cursor<Element>;
+                fn into_iter(self)->Cursor<Element> {{ {conversion} Cursor {{n:self.n,stamp:Stamp{{}}}} }}
+            }}
+            implement<T> Iterator for Cursor<T> {{
+                type Item=T;
+                fn next(&mut self)->Maybe<T> {{ {advance} self.n=0; Maybe.None }}
+            }}
+            implement<T> Drop for Cursor<T> {{ fn drop(&mut self) {{ {cleanup} }} }}
+            public fn sum(n:Int)->Int {{ let input=Items{{n}}; let mut total=0;
+                for item in input {{total=total+item.n;}} total }}"#);
+        let client = "mount provider.sum; fn sample() {let op:fn(Int)->Int=sum;}";
+        let graph = registry(&[
+            ("core.base.maybe", "public type Maybe<T> is None | Some(T);"),
+            ("core.base.protocols", "public type Drop is protocol { fn drop(&mut self); };"),
+            ("core.base.iterator", protocols), ("provider", &provider), ("client", client),
+        ]);
+        assert_callback_check(graph, accepts, &format!("{conversion} / {advance} / {cleanup} / {component_cleanup}"));
     }
 }

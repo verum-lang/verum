@@ -2276,7 +2276,18 @@ impl TypeChecker {
     }
 
     fn synth_and_check(&mut self, expr: &Expr, expected: &Type) -> Result<InferResult> {
-        let result = self.synth_expr(expr)?;
+        let mut operand = expr;
+        while let ExprKind::Paren(inner) = &operand.kind { operand = inner; }
+        let result = if matches!(operand.kind, ExprKind::Path(_) | ExprKind::Field { .. })
+            && matches!(expected, Type::Function { .. })
+        {
+            let previous = self.source_type_registration.expected_callable.replace((operand.span, expected.clone()));
+            let inferred = self.synth_expr(expr);
+            self.source_type_registration.expected_callable = previous;
+            inferred?
+        } else {
+            self.synth_expr(expr)?
+        };
         self.check_synthesized_value(expr, expected, result)
     }
 
@@ -6896,7 +6907,13 @@ impl TypeChecker {
         // Callee resolution owns temporary instantiations; release its frame
         // before recursively checking arguments. The selected signature and
         // its obligations travel together into application checking.
-        match self.prepare_expr_call(expr)? {
+        let ExprKind::Call { func, .. } = &expr.kind else { unreachable!() };
+        let mut callee = func.as_ref();
+        while let ExprKind::Paren(inner) = &callee.kind { callee = inner; }
+        let previous = self.source_type_registration.direct_callee.replace(callee.span);
+        let prepared = self.prepare_expr_call(expr);
+        self.source_type_registration.direct_callee = previous;
+        match prepared? {
             CallPreparation::Inferred(result) => Ok(result),
             CallPreparation::Apply(prepared) => self.apply_expr_call(expr, prepared),
         }
