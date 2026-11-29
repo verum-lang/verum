@@ -200,17 +200,11 @@ public type PgConnection is {
 ///                        Cert NOT validated (caller trusts the
 ///                        network).
 ///   * `PtmVerifyCa`    — SSLRequest sent; `'S'` mandatory; cert
-///                        chain validated; hostname not checked.
+///                        checks use full verification while the transport
+///                        lacks a CA-only verifier.
 ///   * `PtmVerifyFull`  — SSLRequest sent; `'S'` mandatory; cert
 ///                        chain validated; hostname must match.
 ///
-/// SSLRequest negotiation is wired here. The actual TLS handshake
-/// driver (TlsClient<Handshaking> ↔ record-pump loop) is the next
-/// focused commit; until that lands, calls with
-/// `tls_mode != PtmDisable` either succeed via plaintext fallback
-/// (PtmAllow when server returns 'N') or fail cleanly with
-/// `TLS_HANDSHAKE_PENDING` so callers know exactly what's
-/// supported.
 public fn connect(config: &PgConfig) -> Result<PgConnection, DbError> {
     connect_with_optional_replication(config, Maybe.None)
 }
@@ -230,16 +224,13 @@ fn connect_with_optional_replication(
     config: &PgConfig,
     replication: Maybe<Text>,
 ) -> Result<PgConnection, DbError> {
-    let target = format_host_port(&config.host, config.port);
-    let mut tcp: TcpStream = match TcpStream.connect(target.as_str()) {
-        Result.Ok(s)  => s,
-        Result.Err(_) => {
-            return Result.Err(DbError.ConnectionFailed {
-                source: core.database.common.error.ConnectionErrorKind.CekConnectRefused,
-                adapter: AdPostgres,
-            });
-        }
+    let endpoint = (&config.host, config.port);
+    let connected = if config.connect_timeout_ms == 0 {
+        TcpStream.connect(endpoint)
+    } else {
+        TcpStream.connect_timeout(endpoint, config.connect_timeout_ms)
     };
+    let mut tcp: TcpStream = connected.map_err(|error| DbError.from_connect_io(error, &config.host, AdPostgres))?;
 
     // SSLRequest negotiation — spec §6.1.2. Skip entirely for
     // PtmDisable; for every other mode, send the 8-byte magic
@@ -252,13 +243,7 @@ fn connect_with_optional_replication(
         }
         _ => {
             let req = ssl_request();
-            if write_all_tcp(&mut tcp, req.as_slice()).is_err() {
-                tcp.drop();
-                return Result.Err(DbError.ConnectionFailed {
-                    source: core.database.common.error.ConnectionErrorKind.CekServerTerminated,
-                    adapter: AdPostgres,
-                });
-            }
+            write_all_tcp(&mut tcp, req.as_slice())?;
             // Read the single-byte verdict — 'S' = continue TLS,
             // 'N' = decline TLS. Anything else = protocol violation.
             let mut one_byte: List<Byte> = List.new();
@@ -266,7 +251,6 @@ fn connect_with_optional_replication(
             let verdict = match tcp.read(one_byte.as_mut_slice()) {
                 Result.Ok(n) if n == 1 => one_byte[0],
                 _ => {
-                    tcp.drop();
                     return Result.Err(DbError.ConnectionFailed {
                         source: core.database.common.error.ConnectionErrorKind.CekServerTerminated,
                         adapter: AdPostgres,
@@ -275,13 +259,8 @@ fn connect_with_optional_replication(
             };
             let v = (verdict as Int) & 0xFF;
             if v == 0x53 {
-                // 'S' — server agreed to TLS. Drive the handshake
-                // through `upgrade_to_tls` (which routes through
-                // `core.net.tls.TlsStream.connect` via
-                // `block_on`). Build the TLS config from the PG
-                // tls_mode posture: VerifyFull → CertVerifyMode.Full;
-                // VerifyCa / Require → custom CA-only / no-verify
-                // variants.
+                // The wire handshake continues on this TCP socket. A failed
+                // upgrade ends the connection even when plaintext is allowed.
                 let tls_config = build_tls_config(config);
                 match upgrade_to_tls(tcp, &config.host, &tls_config) {
                     Result.Ok(s) => s,
@@ -297,7 +276,6 @@ fn connect_with_optional_replication(
             } else if v == 0x4E {
                 // 'N' — server declined TLS. Per the mode:
                 if !config.tls_mode.permits_plaintext_fallback() {
-                    tcp.drop();
                     return Result.Err(DbError.Adapter(AdapterSpecific.new(
                         AdPostgres,
                         "TLS_REJECTED_BY_SERVER".clone(),
@@ -309,7 +287,6 @@ fn connect_with_optional_replication(
                 // with the same TCP socket.
                 PsPlain(tcp)
             } else {
-                tcp.drop();
                 return Result.Err(DbError.Adapter(AdapterSpecific.new(
                     AdPostgres,
                     "SSLREQUEST_PROTOCOL_VIOLATION".clone(),
@@ -1848,11 +1825,7 @@ implement PgConnection {
                 )));
             }
         };
-        // Source-IP-bind from this connection's own local address
-        // — once `TcpStream.connect_from` lands the cancel socket
-        // is created with the same source IP as the original
-        // connection, satisfying the server-side source-IP gate
-        // that secondary-protects the 32-bit secret_key.
+        // Reuse the known local endpoint when the transport reports it.
         let bind_local = match self.stream.local_addr() {
             Result.Ok(addr) => Maybe.Some(addr),
             Result.Err(_)   => Maybe.None,
@@ -1889,34 +1862,10 @@ implement PgConnection {
 /// server never sends a reply — closing immediately after the write
 /// is the protocol-correct behaviour.
 ///
-/// **Security note (spec §6.1.7).** Postgres's `secret_key` is only
-/// 32 bits — brute-forceable in seconds against a non-randomised
-/// counter. The protocol relies on a *secondary* gate: the cancel
-/// must come from an IP the server already trusts (typically the
-/// same source IP the original connection came from). This
-/// function takes an optional `bind_local: Maybe<SocketAddr>` —
-/// when `Some`, the cancel socket SHOULD be bound to that local
-/// address before connecting so the server-side source-IP check
-/// passes.
-///
-/// `bind_local`:
-///   * `Maybe.Some(addr)` — the cancel socket is created via
-///     `TcpStream.connect_from(addr, peer)`, which composes
-///     socket() + setsockopt(SO_REUSEADDR) + bind(addr) +
-///     connect(peer) at the syscall level. The server-side
-///     source-IP check sees the same source IP as the original
-///     connection, satisfying the secondary gate that
-///     secret_key alone cannot guarantee.
-///   * `Maybe.None` — the kernel picks the source address. Use only
-///     when the caller has no way to know the original
-///     connection's local addr (cross-process / cross-host
-///     cancel coordination). Documented as `@audit("cross-host
-///     cancel without source-IP-bind")`.
-///
-/// Production callers reach `cancel_running_query_at` through
-/// `PgConnection.cancel_running_query`, which automatically
-/// supplies `Maybe.Some(self.stream.local_addr())` so the security
-/// gate is in place by default.
+/// A supplied local address is bound before attempting each resolved peer.
+/// With `Maybe.None`, the operating system selects the source address.
+/// The backend process ID and secret key identify the session to cancel.
+/// A successful write leaves execution of the request to the server.
 public fn cancel_running_query_at(
     host: &Text,
     port: Int,
@@ -2473,39 +2422,15 @@ fn write_all(stream: &mut PgStream, buf: &[Byte]) -> Result<(), DbError> {
     Result.Ok(())
 }
 
-/// Convert `PgConfig.tls_mode` to a `TlsConfig` for the underlying
-/// `core.net.tls` handshake driver. Posture mapping per spec
-/// §8.13.1:
-///
-///   * `PtmAllow`     — `CertVerifyMode.None` (no validation).
-///   * `PtmRequire`   — `CertVerifyMode.None` (encryption only).
-///   * `PtmVerifyCa`  — `CertVerifyMode.Full` minus hostname check.
-///                      `core.net.tls` doesn't yet expose the
-///                      "ca-only" mode independently, so this
-///                      currently uses Full and documents the gap.
-///   * `PtmVerifyFull`— `CertVerifyMode.Full`. System certs.
+/// Construct the TLS policy after an accepted SSLRequest. Allow and
+/// Require request encryption without certificate verification. VerifyCa
+/// and VerifyFull use the secure client defaults, including hostname checks.
 fn build_tls_config(config: &PgConfig) -> TlsConfig {
     let base = TlsConfig.client();
     match config.tls_mode {
         PtmAllow | PtmRequire => {
             // No certificate verification.
-            TlsConfig {
-                verify_mode: core.net.tls.CertVerifyMode.None,
-                use_system_certs: false,
-                .. base
-            }
-        }
-        PtmVerifyCa | PtmVerifyFull => {
-            // CA validation + (for Full) hostname match. The
-            // hostname-match toggle is implicit in the underlying
-            // intrinsic for now; PtmVerifyCa accepts the slight
-            // over-validation as a documented trade-off until
-            // core.net.tls exposes the granularity.
-            TlsConfig {
-                verify_mode: core.net.tls.CertVerifyMode.Full,
-                use_system_certs: true,
-                .. base
-            }
+            base.with_verify_mode(core.net.tls.CertVerifyMode.None).with_system_certs(false)
         }
         _ => base,
     }
@@ -2614,30 +2539,4 @@ fn escape_single_quote(s: &Text) -> Text {
         i = i + 1;
     }
     out
-}
-
-fn format_host_port(host: &Text, port: Int) -> Text {
-    let mut out = host.clone();
-    out.push_str(&":".clone());
-    out.push_str(&itoa(port));
-    out
-}
-
-fn itoa(n: Int) -> Text {
-    if n == 0 { return "0".clone(); }
-    let neg = n < 0;
-    let mut abs = if neg { -n } else { n };
-    let mut digits: List<Byte> = List.new();
-    while abs > 0 {
-        digits.push(((abs % 10) + 0x30) as Byte);
-        abs = abs / 10;
-    }
-    let mut out: List<Byte> = List.new();
-    if neg { out.push(0x2D as Byte); }
-    let mut i = (digits.len() as Int) - 1;
-    while i >= 0 {
-        out.push(digits[i]);
-        i = i - 1;
-    }
-    Text.from_utf8(out.as_slice()).unwrap_or("0".clone())
 }
