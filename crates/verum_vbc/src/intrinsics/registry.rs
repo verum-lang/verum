@@ -1613,6 +1613,12 @@ impl Intrinsic {
             // Constructs a slice descriptor from pointer and length on the
             // calling stack. This bound establishes only absence of suspension.
             | CodegenStrategy::InlineSequence(InlineSequenceId::MakeSlice { .. })
+            // Raw scalar accesses return directly after one integer load or
+            // store. Memory contents and access faults remain observable.
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::RawLoadU8 | InlineSequenceId::RawLoadI32 | InlineSequenceId::RawLoadI64
+                | InlineSequenceId::RawStoreU8 | InlineSequenceId::RawStoreI32 | InlineSequenceId::RawStoreI64,
+            )
             // Reads process state and constructs the result on the calling stack.
             | CodegenStrategy::InlineSequence(InlineSequenceId::EnvGetSeq)
             | CodegenStrategy::SystemRegisters(

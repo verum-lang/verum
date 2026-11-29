@@ -80,6 +80,17 @@ fn raw_slice_construction_is_synchronous_for_both_permissions() {
 }
 
 #[test]
+fn scalar_memory_access_is_synchronous_only_for_its_issued_operation() {
+    for name in ["load_byte", "load_i32", "load_i64", "store_byte", "store_i32", "store_i64"] {
+        let mut intrinsic = lookup_intrinsic(name).expect(name).intrinsic.clone();
+        intrinsic.name = "unrelated_surface_name";
+        assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Synchronous, "{name}");
+        intrinsic.strategy = lookup_intrinsic("drop_in_place").unwrap().intrinsic.strategy.clone();
+        assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Unknown);
+    }
+}
+
+#[test]
 fn moving_heap_storage_does_not_invoke_the_stored_value() {
     for name in [
         "heap_slot_init", "heap_slot_take", "heap_slot_ref", "heap_slot_mut",
