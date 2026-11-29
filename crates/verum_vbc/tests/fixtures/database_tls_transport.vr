@@ -53,3 +53,30 @@ fn reject_missing_identity(fd: Int) -> Int {
         _ => 0,
     }
 }
+
+fn mysql_upgrade_request(fd: Int) -> Int {
+    match mysql_upgrade(connected_fd(fd), &"localhost", &TlsConfig.client()) {
+        Result.Err(LegacyTlsError.HandshakeFailed(message))
+            if message.contains("verum.tls.client_handshake") => 73,
+        _ => 0,
+    }
+}
+
+fn pg_upgrade_request(fd: Int) -> Int {
+    match pg_upgrade(connected_fd(fd), &"localhost", &TlsConfig.client()) {
+        Result.Err(LegacyTlsError.HandshakeFailed(message))
+            if message.contains("verum.tls.client_handshake") => 73,
+        _ => 0,
+    }
+}
+
+fn server_accept_request(fd: Int) -> Int {
+    let config = TlsConfig.server().with_identity(
+        Certificate.from_der([]), PrivateKey.from_der([], KeyType.Ed25519),
+    );
+    match TlsStream.accept(connected_fd(fd), &config) {
+        Result.Err(LegacyTlsError.HandshakeFailed(message))
+            if message.contains("verum.tls.server_handshake") => 73,
+        _ => 0,
+    }
+}

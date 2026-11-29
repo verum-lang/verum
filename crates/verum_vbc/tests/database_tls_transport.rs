@@ -16,12 +16,17 @@ use verum_vbc::{Value, interpreter::Interpreter};
 
 #[test]
 fn plain_database_streams_and_rejected_tls_configurations_release_their_sockets() {
+    let client = "verum.tls.client_handshake";
+    let server = "verum.tls.server_handshake";
     let cases = [
-        ("mysql_plain", Some(b'M')),
-        ("pg_plain", Some(b'P')),
-        ("reject_client_role", None),
-        ("reject_server_role", None),
-        ("reject_missing_identity", None),
+        ("mysql_plain", Some(b'M'), None),
+        ("pg_plain", Some(b'P'), None),
+        ("reject_client_role", None, None),
+        ("reject_server_role", None, None),
+        ("reject_missing_identity", None, None),
+        ("mysql_upgrade_request", None, Some(client)),
+        ("pg_upgrade_request", None, Some(client)),
+        ("server_accept_request", None, Some(server)),
     ];
     let module = joined_task::module_from_units(
         &joined_task::probe_source("database_tls_transport.symbols"),
@@ -34,7 +39,13 @@ fn plain_database_streams_and_rejected_tls_configurations_release_their_sockets(
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     for (image, module) in [("source", module), ("wire", wire)] {
         let module = Arc::new(module);
-        for (name, marker) in cases {
+        for (name, marker, missing_provider) in cases {
+            if missing_provider
+                .and_then(verum_vbc::intrinsics::lookup_intrinsic)
+                .is_some()
+            {
+                continue;
+            }
             let entry = module
                 .find_function_by_name(&format!("core.net.tcp.{name}"))
                 .unwrap();

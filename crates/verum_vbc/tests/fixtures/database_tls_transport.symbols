@@ -3,6 +3,7 @@ base/mod.vr Maybe Result Text Byte
 base/maybe.vr Maybe Maybe<T>.is_none Maybe<T>.as_ref Maybe<T>.take Maybe<T>.unwrap Maybe<T>.unwrap_or
 base/result.vr Result Result<T,E>.unwrap Result<T,E>.map_err
 base/memory.vr drop replace
+base/panic.vr PanicInfo PanicInfo.message Location catch_unwind_async
 base/protocols.vr Drop Clone Default PartialEq PartialEq#eq Display Display#fmt Formatter FormatError FormatSpec TextAlignment Sign
 base/iterator.vr range Iterator Iterator#next IntoIterator IntoIterator#into_iter Range IntoIterator@Range<Int>.into_iter Iterator@Range<Int>.next
 base/primitives.vr Int.checked_mul
@@ -11,7 +12,7 @@ collections/list.vr List List<T>.new List<T>.with_capacity List<T>.resize List<T
 intrinsics/memory.vr null_ptr_mut list_storage_read list_storage_write list_storage_move list_storage_resize list_storage_stride slice_len
 intrinsics/arithmetic.vr checked_mul
 intrinsics/runtime/text.vr text_byte_len text_copy text_as_bytes text_eq text_release_storage
-text/text.vr Text Text.from Text.as_bytes Text.as_ptr Text.len PartialEq@Text.eq Clone@Text.clone Drop@Text.drop
+text/text.vr Text Text.from Text.as_bytes Text.as_ptr Text.len Text.contains Text.find kmp_find kmp_failure_table Text.byte_at Text.is_empty PartialEq@Text.eq Clone@Text.clone Drop@Text.drop
 io/protocols.vr IoResult IoErrorKind StreamError StreamError.new StreamError.with_message StreamError.Other StreamError.from_os StreamError.from_raw_os_error io_error_kind_from_os_code Read Read#read Write Write#write
 io/mod.vr IoError
 sys/common.vr OSError OSError.new OSError.from_code FileDesc FileDesc.from_raw FileDesc.as_raw FileDesc.is_valid FileDesc.INVALID
@@ -21,6 +22,6 @@ sys/darwin/libsystem.vr SO_SNDTIMEO SO_RCVTIMEO SOL_SOCKET AF_INET AF_INET6 safe
 net/addr.vr SocketAddr SocketAddr.new_v4 SocketAddr.new_v6 SocketAddr.port SocketAddrV4 SocketAddrV4.new SocketAddrV4.port SocketAddrV6 SocketAddrV6.new SocketAddrV6.port Ipv4Addr Ipv4Addr.new Ipv4Addr.localhost Ipv6Addr Ipv6Addr.new
 net/tcp.vr TcpStream Drop@TcpStream.drop TcpStream.set_read_timeout Read@TcpStream.read Write@TcpStream.write
 security/x509/credential.vr Certificate Certificate.from_der PrivateKey PrivateKey.from_der KeyType
-net/tls.vr TlsConfig TlsConfig.client TlsConfig.server TlsConfig.is_server TlsConfig.with_identity TlsStream TlsSession TlsVersion CertVerifyMode LegacyTlsError TlsStream.connect TlsStream.accept TlsStream.read_into TlsStream.read TlsStream.write TlsStream.set_read_timeout
+net/tls.vr TlsConfig TlsConfig.client TlsConfig.server TlsConfig.is_server TlsConfig.with_identity TlsStream TlsSession TlsVersion CertVerifyMode LegacyTlsError negotiate TlsStream.connect TlsStream.accept TlsStream.read_into TlsStream.read TlsStream.write TlsStream.set_read_timeout
 database/mysql/mysql_stream.vr MysqlStream MysqlStream.is_tls MysqlStream.read MysqlStream.write upgrade_to_tls
 database/postgres/pg_stream.vr PgStream PgStream.is_tls PgStream.set_read_timeout PgStream.read PgStream.write upgrade_to_tls

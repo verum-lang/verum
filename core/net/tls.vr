@@ -31,6 +31,7 @@
 )
 module core.net.tls;
 
+mount core.base.panic.{catch_unwind_async, PanicInfo};
 mount core.io.IoError;
 mount core.io.protocols.{Read, Write};
 mount core.async.io_protocols.{AsyncRead, AsyncWrite};
@@ -409,6 +410,25 @@ type TlsSession is {
     handle: Int,  // Platform-specific handle
 };
 
+async fn negotiate(
+    tcp: &TcpStream, server_name: Maybe<&Text>, config: &TlsConfig,
+) -> Result<(TlsSession, Maybe<Text>, Maybe<TlsVersion>), LegacyTlsError> {
+    let attempted: Result<(TlsSession, Maybe<Text>, Maybe<TlsVersion>), PanicInfo> =
+        catch_unwind_async(async || -> (TlsSession, Maybe<Text>, Maybe<TlsVersion>) {
+            let session: TlsSession = match server_name {
+                Maybe.Some(name) => @intrinsic("verum.tls.client_handshake", tcp, name, config),
+                Maybe.None => @intrinsic("verum.tls.server_handshake", tcp, config),
+            };
+            let alpn: Maybe<Text> = @intrinsic("verum.tls.get_alpn", &session);
+            let version: Maybe<TlsVersion> = @intrinsic("verum.tls.get_version", &session);
+            (session, alpn, version)
+        }).await;
+    match attempted {
+        Result.Ok(negotiated) => Result.Ok(negotiated),
+        Result.Err(info) => Result.Err(LegacyTlsError.HandshakeFailed(info.message().clone())),
+    }
+}
+
 implement TlsStream {
     /// Perform a TLS client handshake over an existing TCP connection.
     ///
@@ -423,11 +443,7 @@ implement TlsStream {
         if config.is_server() {
             return Err(LegacyTlsError.HandshakeFailed("connect requires a client TLS configuration"));
         }
-        let session: TlsSession = @intrinsic("verum.tls.client_handshake",
-            &tcp, server_name, config);
-
-        let alpn: Maybe<Text> = @intrinsic("verum.tls.get_alpn", &session);
-        let version: Maybe<TlsVersion> = @intrinsic("verum.tls.get_version", &session);
+        let (session, alpn, version) = negotiate(&tcp, Maybe.Some(server_name), config).await?;
 
         Ok(TlsStream {
             inner: tcp,
@@ -449,11 +465,7 @@ implement TlsStream {
             return Err(LegacyTlsError.HandshakeFailed("server requires identity certificate and key"));
         }
 
-        let session: TlsSession = @intrinsic("verum.tls.server_handshake",
-            &tcp, config);
-
-        let alpn: Maybe<Text> = @intrinsic("verum.tls.get_alpn", &session);
-        let version: Maybe<TlsVersion> = @intrinsic("verum.tls.get_version", &session);
+        let (session, alpn, version) = negotiate(&tcp, Maybe.None, config).await?;
 
         Ok(TlsStream {
             inner: tcp,
