@@ -14,7 +14,7 @@ mount core.intrinsics.arithmetic.{
     saturating_add, saturating_sub,
     wrapping_div, wrapping_rem, wrapping_abs,
     overflowing_add, overflowing_sub, overflowing_mul, overflowing_neg, overflowing_shr,
-    widening_mul, carrying_add, borrowing_sub,
+    widening_mul, widening_mul_signed, carrying_add, borrowing_sub,
     checked_shl, checked_shr, checked_next_power_of_two,
     ilog10, leading_sign_bits,
     saturating_div,
@@ -144,6 +144,29 @@ fn regression_widening_mul_u64() {
     let (lo, hi) = widening_mul(0xFFFFFFFF as UInt64, 0xFFFFFFFF as UInt64);
     assert_eq(lo, 0xFFFFFFFE00000001 as UInt64);
     assert_eq(hi, 0 as UInt64);
+}
+
+@test
+fn regression_limb_arithmetic_uses_the_full_declared_width() {
+    let byte = 255_u8;
+    let (low, high) = widening_mul(byte, byte);
+    assert(low == 1_u8 && high == 254_u8);
+    let (sum, carry) = carrying_add(byte, 0_u8, true);
+    assert(sum == 0_u8 && carry);
+    let (difference, borrow) = borrowing_sub(0_u8, 0_u8, true);
+    assert(difference == byte && borrow);
+    let (signed_low, signed_high) = widening_mul_signed(-100_i8, 2_i8);
+    assert(signed_low == 56_i8 && signed_high == -1_i8);
+
+    let big = 0xffffffffffffffffffffffffffffffff_u128;
+    let (lo, hi) = widening_mul(big, big);
+    assert(lo == 1_u128 && hi == big - 1_u128);
+    let (zero, overflow) = carrying_add(big, 1_u128, false);
+    assert(zero == 0_u128 && overflow);
+    let (max, underflow) = borrowing_sub(0_u128, 0_u128, true);
+    assert(max == big && underflow);
+    let (negative, sign) = widening_mul_signed(-2_i128, 1_i128);
+    assert(negative < 0_i128 && negative == -2_i128 && sign == -1_i128);
 }
 
 @test

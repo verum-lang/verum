@@ -34,6 +34,7 @@ module core.intrinsics.arithmetic;
 // leading_sign_bits, checked_next_power_of_two) build on the registered
 // bitwise primitives.
 mount core.base.maybe.Maybe;
+mount core.base.protocols.Integer;
 mount core.intrinsics.bitwise.{ashr, lshr, shl, clz};
 
 // =============================================================================
@@ -247,13 +248,13 @@ public fn overflowing_shr<T>(x: T, n: UInt32) -> (T, Bool) {
 // These operations wrap on overflow (modular arithmetic).
 
 /// Wrapping addition
-public fn wrapping_add<T>(a: T, b: T) -> T { @intrinsic("wrapping_add", a, b) }
+public fn wrapping_add<T: Integer>(a: T, b: T) -> T { @intrinsic("wrapping_add", a, b) }
 
 /// Wrapping subtraction
-public fn wrapping_sub<T>(a: T, b: T) -> T { @intrinsic("wrapping_sub", a, b) }
+public fn wrapping_sub<T: Integer>(a: T, b: T) -> T { @intrinsic("wrapping_sub", a, b) }
 
 /// Wrapping multiplication
-public fn wrapping_mul<T>(a: T, b: T) -> T { @intrinsic("wrapping_mul", a, b) }
+public fn wrapping_mul<T: Integer>(a: T, b: T) -> T { @intrinsic("wrapping_mul", a, b) }
 
 /// Wrapping division.
 ///
@@ -336,7 +337,7 @@ public fn saturating_mul<T>(a: T, b: T) -> T { @intrinsic("saturating_mul", a, b
 /// Division by zero keeps the `/` operator's panic contract.
 /// ARITH-PURE-BODY-1 (2026-07-15): pure body (was an unregistered
 /// @intrinsic → LoadNil).
-public fn saturating_div<T>(a: T, b: T) -> T {
+public fn saturating_div<T: Integer>(a: T, b: T) -> T {
     let min = shl(1 as T, 63 as UInt32);
     let neg_one = (0 as T) - (1 as T);
     if a == min && b == neg_one {
@@ -418,77 +419,81 @@ public fn clamp<T>(x: T, min_val: T, max_val: T) -> T {
 // SECTION 7: Wide/Extended Arithmetic
 // =============================================================================
 
-/// Full-width multiply: returns (low_bits, high_bits)
-/// Unsigned full-width multiply: `(lo, hi)` halves of the 128-bit
-/// product of the operands' 64-bit patterns.
-///
-/// ARITH-PURE-BODY-1 (2026-07-15): pure body via the textbook 32-bit
-/// split (was an unregistered @intrinsic → LoadNil).  Every partial
-/// product of two 32-bit halves fits in 64 bits, so the recomposition
-/// is carry-exact with plain wrapping adds; LLVM folds this shape to a
-/// single `umulh`/`mul` pair at Tier-1.
-public fn widening_mul<T>(a: T, b: T) -> (T, T) {
-    let mask = (0xFFFFFFFF) as T;
+/// Multiply two unsigned bit patterns and return the low and high halves at the operand width.
+public fn widening_mul<T: Integer>(a: T, b: T) -> (T, T) {
+    let (lo, hi) = widening_mul_words(a as UInt128, b as UInt128, T.size * 8);
+    (from_integer_word<T>(lo), from_integer_word<T>(hi))
+}
+
+// Split each operand in half so each partial product fits in UInt128.
+fn widening_mul_words(a: UInt128, b: UInt128, width: Int) -> (UInt128, UInt128) {
+    if width <= 64 {
+        let mask = integer_word_mask(width);
+        let product = (a & mask) * (b & mask);
+        return (product & mask, product >> (width as UInt128));
+    }
+    let shift = (width / 2) as UInt128;
+    let mask = (1_u128 << shift) - 1_u128;
     let a_lo = a & mask;
-    let a_hi = lshr(a, 32 as UInt32);
+    let a_hi = (a >> shift) & mask;
     let b_lo = b & mask;
-    let b_hi = lshr(b, 32 as UInt32);
+    let b_hi = (b >> shift) & mask;
 
-    let p_ll = wrapping_mul(a_lo, b_lo);
-    let p_lh = wrapping_mul(a_lo, b_hi);
-    let p_hl = wrapping_mul(a_hi, b_lo);
-    let p_hh = wrapping_mul(a_hi, b_hi);
-
-    // mid collects the two cross products plus ll's high half; each term
-    // is < 2^32 (a 32×32 product's half), so the sum fits without carry.
-    let mid = wrapping_add(wrapping_add(lshr(p_ll, 32 as UInt32), p_lh & mask), p_hl & mask);
-
-    let lo = (p_ll & mask) | shl(mid, 32 as UInt32);
-    let hi = wrapping_add(
-        wrapping_add(p_hh, lshr(p_lh, 32 as UInt32)),
-        wrapping_add(lshr(p_hl, 32 as UInt32), lshr(mid, 32 as UInt32)),
-    );
+    let p_ll = a_lo * b_lo;
+    let p_lh = a_lo * b_hi;
+    let p_hl = a_hi * b_lo;
+    let p_hh = a_hi * b_hi;
+    let mid = (p_ll >> shift) + (p_lh & mask) + (p_hl & mask);
+    let lo = (p_ll & mask) | ((mid & mask) << shift);
+    let hi = p_hh + (p_lh >> shift) + (p_hl >> shift) + (mid >> shift);
     (lo, hi)
 }
 
-/// Signed full-width multiply: `(lo, hi)` of the 128-bit two's-complement
-/// product.  Standard `mulh`-from-`mulhu` correction: subtract each
-/// operand from the unsigned high half when the OTHER operand is
-/// negative.  ARITH-PURE-BODY-1: pure body.
-public fn widening_mul_signed<T>(a: T, b: T) -> (T, T) {
-    let (lo, hi_u) = widening_mul(a, b);
-    let mut hi = hi_u;
-    if a < (0 as T) { hi = wrapping_sub(hi, b); }
-    if b < (0 as T) { hi = wrapping_sub(hi, a); }
-    (lo, hi)
+fn integer_word_mask(width: Int) -> UInt128 {
+    0xffffffffffffffffffffffffffffffff_u128 >> ((128 - width) as UInt128)
 }
 
-/// Carrying add: (a + b + carry_in) -> (sum, carry_out).
-///
-/// ARITH-PURE-BODY-1 (2026-07-15): pure body (was an unregistered
-/// @intrinsic → LoadNil).  Carry-out is the UNSIGNED wrap of the 64-bit
-/// patterns — detected with the sign-bias compare (`x ^ 2^63` orders
-/// bit patterns unsigned under the signed comparator).  LLVM folds the
-/// chain to `adds`/`adcs` at Tier-1.
-public fn carrying_add<T>(a: T, b: T, carry: Bool) -> (T, Bool) {
-    let bias = shl(1 as T, 63 as UInt32);
-    let s1 = wrapping_add(a, b);
-    let c1 = (s1 ^ bias) < (a ^ bias);
-    let s2 = if carry { wrapping_add(s1, 1 as T) } else { s1 };
-    let c2 = carry && s2 == (0 as T);
-    (s2, c1 || c2)
+fn from_integer_word<T: Integer>(bits: UInt128) -> T {
+    let width = T.size * 8;
+    if width == 128 { return bits as T; }
+    let low = bits as Int;
+    if T.is_signed {
+        let shift = 64 - width;
+        return ((low << shift) >> shift) as T;
+    }
+    low as T
 }
 
-/// Borrowing sub: (a - b - borrow_in) -> (diff, borrow_out).
-/// Borrow-out is the unsigned underflow of the 64-bit patterns.
-/// ARITH-PURE-BODY-1: pure body; see `carrying_add`.
-public fn borrowing_sub<T>(a: T, b: T, borrow: Bool) -> (T, Bool) {
-    let bias = shl(1 as T, 63 as UInt32);
-    let d1 = wrapping_sub(a, b);
-    let b1 = (a ^ bias) < (b ^ bias);
-    let d2 = if borrow { wrapping_sub(d1, 1 as T) } else { d1 };
-    let b2 = borrow && d1 == (0 as T);
-    (d2, b1 || b2)
+/// Multiply two signed bit patterns and return the low and high halves at the operand width.
+public fn widening_mul_signed<T: Integer>(a: T, b: T) -> (T, T) {
+    let width = T.size * 8;
+    let left = a as UInt128;
+    let right = b as UInt128;
+    let (lo, mut hi) = widening_mul_words(left, right, width);
+    let sign = 1_u128 << ((width - 1) as UInt128);
+    if (left & sign) != 0_u128 { hi = wrapping_sub(hi, right); }
+    if (right & sign) != 0_u128 { hi = wrapping_sub(hi, left); }
+    (from_integer_word<T>(lo), from_integer_word<T>(hi & integer_word_mask(width)))
+}
+
+/// Add two integer limbs and a carry-in bit, returning the low limb and unsigned carry-out.
+public fn carrying_add<T: Integer>(a: T, b: T, carry: Bool) -> (T, Bool) {
+    let mask = integer_word_mask(T.size * 8);
+    let left = (a as UInt128) & mask;
+    let right = (b as UInt128) & mask;
+    let sum = wrapping_add(left, right) & mask;
+    let result = if carry { wrapping_add(sum, 1_u128) & mask } else { sum };
+    (from_integer_word<T>(result), sum < left || (carry && result == 0_u128))
+}
+
+/// Subtract two integer limbs and a borrow-in bit, returning the low limb and unsigned borrow-out.
+public fn borrowing_sub<T: Integer>(a: T, b: T, borrow: Bool) -> (T, Bool) {
+    let mask = integer_word_mask(T.size * 8);
+    let left = (a as UInt128) & mask;
+    let right = (b as UInt128) & mask;
+    let difference = wrapping_sub(left, right);
+    let result = if borrow { wrapping_sub(difference, 1_u128) } else { difference };
+    (from_integer_word<T>(result & mask), left < right || (borrow && difference == 0_u128))
 }
 
 // =============================================================================
@@ -528,7 +533,7 @@ public fn ilog10<T>(x: T) -> Int {
 /// Check if value is a power of 2 (signed contract: positive with exactly
 /// one bit set).  ARITH-PURE-BODY-1 (2026-07-15): pure body (was an
 /// unregistered @intrinsic → LoadNil).
-public fn is_power_of_two<T>(x: T) -> Bool {
+public fn is_power_of_two<T: Integer>(x: T) -> Bool {
     x > (0 as T) && (x & wrapping_sub(x, 1 as T)) == (0 as T)
 }
 
@@ -536,7 +541,7 @@ public fn is_power_of_two<T>(x: T) -> Bool {
 /// 2^62 for the signed 64-bit generic domain; `x <= 1` yields 1).
 /// ARITH-PURE-BODY-1 (2026-07-15): pure body via `clz` (was an
 /// unregistered @intrinsic → LoadNil).
-public fn checked_next_power_of_two<T>(x: T) -> Maybe<T> {
+public fn checked_next_power_of_two<T: Integer>(x: T) -> Maybe<T> {
     if x <= (1 as T) { return Maybe.Some(1 as T); }
     let max_pow = shl(1 as T, 62 as UInt32);
     if x > max_pow { return Maybe.None; }
@@ -548,7 +553,7 @@ public fn checked_next_power_of_two<T>(x: T) -> Maybe<T> {
 /// past the top bit).  ARITH-PURE-BODY-1 discipline (T0116): pure body
 /// delegating to `checked_next_power_of_two` above — this was the last
 /// unregistered `@intrinsic` in the family (→ LoadNil at runtime).
-public fn wrapping_next_power_of_two<T>(x: T) -> T {
+public fn wrapping_next_power_of_two<T: Integer>(x: T) -> T {
     match checked_next_power_of_two(x) {
         Maybe.Some(v) => v,
         Maybe.None => 0 as T,
