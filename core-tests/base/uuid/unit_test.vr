@@ -122,4 +122,23 @@ fn test_nil_uuid_has_zero_variant_and_version() {
     }
 }
 
+@test
+fn test_uuid_order_compares_both_halves_as_unsigned_network_bytes() {
+    let mut bytes: [Byte; 16] = [0_u8; 16];
+    bytes[8] = 127_u8;
+    let low = Uuid.from_bytes(&bytes);
+    bytes[8] = 128_u8;
+    let high = Uuid.from_bytes(&bytes);
+    bytes[0] = 127_u8;
+    let before = Uuid.from_bytes(&bytes);
+    bytes[0] = 128_u8;
+    bytes[8] = 0_u8;
+    let after = Uuid.from_bytes(&bytes);
+    assert(low.cmp(&high) is Less);
+    assert(before.cmp(&after) is Less);
+    assert(after.cmp(&before) is Greater);
+    assert(after.cmp(&after.clone()) is Equal);
+    assert(after.eq(&after.clone()));
+}
+
 fn main() {}

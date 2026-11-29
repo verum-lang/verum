@@ -53,10 +53,19 @@ mount core.sync.atomic.{AtomicInt, MemoryOrdering};
 static mut V7_STATE: AtomicInt = AtomicInt.new(0);
 
 // A 128-bit UUID stored as two 64-bit halves (big-endian byte view).
+@derive(Clone, PartialEq, Eq)
 public type Uuid is {
     hi: Int,
     lo: Int,
 };
+
+/// UUIDs are ordered lexicographically by their sixteen network-order bytes.
+implement Ord for Uuid {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let high = (self.hi as UInt64).cmp(&(other.hi as UInt64));
+        if high is Equal { (self.lo as UInt64).cmp(&(other.lo as UInt64)) } else { high }
+    }
+}
 
 public type UuidError is {
     position: Int,
