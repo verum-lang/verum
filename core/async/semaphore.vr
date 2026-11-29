@@ -66,7 +66,7 @@ module core.async.semaphore;
 mount core.collections.list.{List};
 mount core.collections.deque.{Deque};
 mount core.base.memory.Shared;
-mount core.sync.mutex.Mutex;
+mount core.sync.mutex.{Mutex, MutexGuard};
 mount core.async.waker.{Waker, Context};
 mount core.async.poll.{Poll};
 mount core.async.future.Future;
@@ -75,14 +75,60 @@ mount core.async.future.Future;
 // Internal state
 // =============================================================================
 
+type SemaphoreRegistration is { waiter: Maybe<Waker> };
+type SemaphoreWaiter is { registration: Mutex<SemaphoreRegistration> };
+
+fn lock_semaphore<T>(cell: &Mutex<T>) -> MutexGuard<T> {
+    cell.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+implement SemaphoreWaiter {
+    fn register(&self, cx: &Context) {
+        let next = cx.waker().clone();
+        let previous: Maybe<Waker> = {
+            let mut state: MutexGuard<SemaphoreRegistration> = self.registration.lock().unwrap_or_else(|p| p.into_inner());
+            state.waiter.replace(next)
+        };
+        drop(previous);
+    }
+
+    fn wake(&self) {
+        let pending: Maybe<Waker> = {
+            let mut state: MutexGuard<SemaphoreRegistration> = self.registration.lock().unwrap_or_else(|p| p.into_inner());
+            state.waiter.take()
+        };
+        if let Maybe.Some(waker) = &pending { waker.wake_by_ref(); }
+    }
+}
+
 type SemaphoreInner is {
-    /// Remaining permits. `0` = fully saturated.
     permits: Int,
-    /// Parked wakers, FIFO — the first waiter to arrive is the
-    /// first to wake when a permit frees.
-    waiters: Deque<Waker>,
-    closed:  Bool,
+    waiters: Deque<Shared<SemaphoreWaiter>>,
+    closed: Bool,
 };
+
+implement SemaphoreInner {
+    fn index_of(&self, ticket: &Shared<SemaphoreWaiter>) -> Maybe<Int> {
+        let mut i = 0;
+        while i < self.waiters.len() {
+            if let Maybe.Some(entry) = self.waiters.get(i) {
+                if entry.ptr_eq(ticket) { return Maybe.Some(i); }
+            }
+            i += 1;
+        }
+        Maybe.None
+    }
+}
+
+fn release_permits(cell: &Mutex<SemaphoreInner>, n: Int) {
+    if n <= 0 { return; }
+    let next: Maybe<Shared<SemaphoreWaiter>> = {
+        let mut inner: MutexGuard<SemaphoreInner> = cell.lock().unwrap_or_else(|p| p.into_inner());
+        inner.permits += n;
+        inner.waiters.front()
+    };
+    if let Maybe.Some(waiter) = next { waiter.get().wake(); }
+}
 
 // =============================================================================
 // Semaphore
@@ -110,11 +156,11 @@ implement AsyncSemaphore {
     /// releases on drop. Errors with `SemaphoreError.Closed` if
     /// `close()` was called before a permit was granted.
     public async fn acquire(&self) -> Result<SemaphorePermit, SemaphoreError> {
-        let fut = SemaphoreFuture {
-            sem: self.inner.clone(),
-            waker_registered: false,
-        };
-        fut.await
+        self.acquire_future().await
+    }
+
+    fn acquire_future(&self) -> SemaphoreFuture {
+        SemaphoreFuture { sem: self.inner.clone(), ticket: Maybe.None }
     }
 
     /// Non-blocking try-acquire. Returns `Maybe.None` when no permits
@@ -122,7 +168,7 @@ implement AsyncSemaphore {
     public fn try_acquire(&self) -> Maybe<SemaphorePermit> {
         let shared = self.inner.clone();
         let mut inner = (*shared).lock().unwrap_or_else(|p| p.into_inner());
-        if inner.closed || inner.permits <= 0 {
+        if inner.closed || inner.permits <= 0 || !inner.waiters.is_empty() {
             Maybe.None
         } else {
             inner.permits = inner.permits - 1;
@@ -133,33 +179,23 @@ implement AsyncSemaphore {
     /// Grant additional permits at runtime — useful for dynamic
     /// resize (e.g. pool warm-up, admission-control widening).
     public fn add_permits(&self, n: Int) {
-        if n <= 0 { return; }
-        let shared = self.inner.clone();
-        let mut inner = (*shared).lock().unwrap_or_else(|p| p.into_inner());
-        inner.permits = inner.permits + n;
-        // Wake up to n waiters.
-        let mut i: Int = 0;
-        while i < n && inner.waiters.len() > 0 {
-            match inner.waiters.pop_front() {
-                Maybe.Some(w) => w.wake(),
-                Maybe.None    => break,
-            }
-            i = i + 1;
-        }
+        release_permits(self.inner.get(), n);
     }
 
-    /// Close the semaphore — every pending + future `acquire` fails
-    /// with `Closed`. Already-issued permits continue to hold until
-    /// their drop.
+    /// Wake all pending acquirers with Closed. An issued permit remains owned.
     public fn close(&self) {
-        let shared = self.inner.clone();
-        let mut inner = (*shared).lock().unwrap_or_else(|p| p.into_inner());
-        inner.closed = true;
-        // Wake every waiter so they observe the closed state.
-        while inner.waiters.len() > 0 {
-            match inner.waiters.pop_front() {
-                Maybe.Some(w) => w.wake(),
-                Maybe.None    => break,
+        {
+            let mut inner: MutexGuard<SemaphoreInner> = lock_semaphore(self.inner.get());
+            inner.closed = true;
+        }
+        loop {
+            let waiter: Maybe<Shared<SemaphoreWaiter>> = {
+                let mut inner: MutexGuard<SemaphoreInner> = lock_semaphore(self.inner.get());
+                inner.waiters.pop_front()
+            };
+            match waiter {
+                Maybe.Some(entry) => entry.get().wake(),
+                Maybe.None => return,
             }
         }
     }
@@ -190,30 +226,14 @@ implement SemaphorePermit {
 // Drop hook — returns the permit to the pool and wakes one waiter.
 implement Drop for SemaphorePermit {
     fn drop(&mut self) {
-        let mut inner = (*self.sem).lock().unwrap_or_else(|p| p.into_inner());
-        inner.permits = inner.permits + 1;
-        match inner.waiters.pop_front() {
-            Maybe.Some(w) => w.wake(),
-            Maybe.None    => {},
-        }
+        release_permits(self.sem.get(), 1);
     }
 }
 
-// =============================================================================
-// Future for acquire()
-// =============================================================================
-
-public type SemaphoreFuture is {
+public type affine SemaphoreFuture is {
     sem: Shared<Mutex<SemaphoreInner>>,
-    /// Register-once flag — same convention as
-    /// core/async/channel.vr's senders/receivers. Without this, every
-    /// poll of the same future pushed a fresh waker clone onto
-    /// `inner.waiters`; spurious wakes / multi-pass executors /
-    /// select! polling were accumulating duplicate stale entries that
-    /// later add_permits / Drop iterations would pop and consume,
-    /// "wasting" wake budget without actually waking new acquirers
-    /// and growing the deque unboundedly across the future's lifetime.
-    waker_registered: Bool,
+    // A stable ticket is allocated only if this future has to wait.
+    ticket: Maybe<Shared<SemaphoreWaiter>>,
 };
 
 public type SemaphoreError is
@@ -245,27 +265,60 @@ implement PartialEq for SemaphoreError {
 
 implement Eq for SemaphoreError {}
 
-// The Future impl: on first poll, try to grab a permit; if not
-// available, register the waker once and return Pending. Subsequent
-// polls re-check permits but skip waker registration — the existing
-// entry remains valid because cx.waker() for a given future returns
-// a wake-equivalent value across polls.
+implement SemaphoreFuture {
+    fn poll_registered(&self, cx: &mut Context) -> Poll<Result<SemaphorePermit, SemaphoreError>> {
+        let ticket = match &self.ticket { Maybe.Some(ticket) => ticket, Maybe.None => unreachable() };
+        let shared = self.sem.clone();
+        let next: Maybe<Shared<SemaphoreWaiter>> = {
+            let mut inner: MutexGuard<SemaphoreInner> = lock_semaphore(shared.get());
+            if inner.closed { return Poll.Ready(Result.Err(SemaphoreError.Closed)); }
+            let index = match inner.index_of(ticket) {
+                Maybe.Some(index) => index,
+                Maybe.None => panic("semaphore future polled after completion"),
+            };
+            if inner.permits == 0 || index != 0 {
+                ticket.get().register(cx);
+                return Poll.Pending;
+            }
+            inner.permits -= 1;
+            let _ = inner.waiters.pop_front();
+            if inner.permits > 0 { inner.waiters.front() } else { Maybe.None }
+        };
+        if let Maybe.Some(waiter) = next { waiter.get().wake(); }
+        Poll.Ready(Result.Ok(SemaphorePermit { sem: shared }))
+    }
+}
+
 implement Future for SemaphoreFuture {
     type Output = Result<SemaphorePermit, SemaphoreError>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Self.Output> {
-        let mut inner = (*self.sem).lock().unwrap_or_else(|p| p.into_inner());
-        if inner.closed {
-            Poll.Ready(Result.Err(SemaphoreError.Closed))
-        } else if inner.permits > 0 {
-            inner.permits = inner.permits - 1;
-            Poll.Ready(Result.Ok(SemaphorePermit { sem: self.sem.clone() }))
-        } else {
-            if !self.waker_registered {
-                inner.waiters.push_back(cx.waker().clone());
-                self.waker_registered = true;
-            }
-            Poll.Pending
+        if self.ticket.is_some() { return self.poll_registered(cx); }
+        let shared = self.sem.clone();
+        let mut inner: MutexGuard<SemaphoreInner> = lock_semaphore(shared.get());
+        if inner.closed { return Poll.Ready(Result.Err(SemaphoreError.Closed)); }
+        if inner.permits > 0 && inner.waiters.is_empty() {
+            inner.permits -= 1;
+            return Poll.Ready(Result.Ok(SemaphorePermit { sem: self.sem.clone() }));
         }
+        let ticket = Shared.new(SemaphoreWaiter {
+            registration: Mutex.new(SemaphoreRegistration { waiter: Maybe.Some(cx.waker().clone()) }),
+        });
+        inner.waiters.push_back(ticket.clone());
+        self.ticket = Maybe.Some(ticket);
+        Poll.Pending
+    }
+}
+
+implement Drop for SemaphoreFuture {
+    fn drop(&mut self) {
+        let ticket = match self.ticket.take() { Maybe.Some(ticket) => ticket, Maybe.None => return };
+        let next: Maybe<Shared<SemaphoreWaiter>> = {
+            let mut inner: MutexGuard<SemaphoreInner> = lock_semaphore(self.sem.get());
+            let index = match inner.index_of(&ticket) { Maybe.Some(index) => index, Maybe.None => return };
+            let _ = inner.waiters.remove(index);
+            if index == 0 && inner.permits > 0 { inner.waiters.front() } else { Maybe.None }
+        };
+        if let Maybe.Some(waiter) = next { waiter.get().wake(); }
     }
 }
