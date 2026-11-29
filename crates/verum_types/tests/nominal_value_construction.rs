@@ -33,6 +33,14 @@ fn errors(source: &str) -> List<Text> {
 }
 const TYPES: &str =
     "type Cell<N: meta Int> is { value: () }; type Frame<N: meta Int> is { cell: Cell<N> };";
+
+#[test]
+fn product_constructor_preserves_the_live_loan_of_an_independent_input() {
+    let decl = "type Mark is (Int, Bool); type Entry<T> is { value: T };";
+    accept(&format!("{decl} fn take<T>(item: &Entry<T>) -> &T {{ let mark = Mark(1, true); &item.value }}"));
+    let escaped = errors("type Link is (&Int, Int); fn bad(n: Int) -> Link { Link(&n, 4) }");
+    assert!(escaped.iter().any(|error| error.contains("DanglingReference") || error.contains("outlives")), "{escaped:?}");
+}
 fn accept(source: &str) {
     let es = errors(source);
     assert!(es.is_empty(), "{es:?}");

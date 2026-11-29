@@ -230,11 +230,7 @@ impl TypeChecker {
             }
             _ => None,
         };
-        let mut scheme = self.nominal_constructor_scheme(&owner, &parameters, params, declaration.span)?;
-        scheme.value_declaration = Some(verum_common::Shared::new(crate::context::ValueDeclaration {
-            name: name.clone(), owner: self.current_module_path.clone(),
-            visibility: declaration.visibility.clone(), constructor_owner: Some(owner.clone()),
-        }));
+        let scheme = self.declared_constructor_scheme(declaration, &owner, name, &parameters, params)?;
         if publish_short { self.ctx.env.insert(name.clone(), scheme.clone()); }
         // Lazy source loading uses a temporary lexical scope. Keep the exact
         // constructor with the same transaction as its owning declaration;
@@ -592,12 +588,29 @@ impl TypeChecker {
 
     /// Tuple/newtype constructors return the same nominal declaration that
     /// owns their field metadata, and are reachable through its exact path.
+    fn declared_constructor_scheme(
+        &self, declaration: &TypeDecl, owner: &Text, name: &Text, parameters: &[Type],
+        params: Option<List<Type>>,
+    ) -> Result<TypeScheme> {
+        let mut scheme = self.nominal_constructor_scheme(owner, parameters, params, declaration.span)?;
+        scheme.value_declaration = Some(verum_common::Shared::new(crate::context::ValueDeclaration {
+            name: name.clone(), owner: self.current_module_path.clone(),
+            visibility: declaration.visibility.clone(),
+            constructor: Some(match declaration.body {
+                TypeDeclBody::Variant(_) | TypeDeclBody::Inductive(_) => crate::context::ConstructorIdentity::Case(owner.clone()),
+                _ => crate::context::ConstructorIdentity::Nominal,
+            }),
+        }));
+        Ok(scheme)
+    }
+
     fn register_declared_nominal_constructor(
         &mut self,
-        name: &verum_common::Text,
+        declaration: &TypeDecl,
         params: Option<List<Type>>,
-        span: Span,
     ) -> Result<()> {
+        let name = &declaration.name.name;
+        let span = declaration.span;
         let owner = self.declared_type_key(name.as_str());
         let parameters: List<Type> = self.declared_parameter_roster(name, span)?.iter()
             .map(|(name, parameter)| match parameter {
@@ -613,7 +626,7 @@ impl TypeChecker {
                 _ => unreachable!("tuple constructor parameter list"),
             }
         }).transpose()?;
-        let scheme = self.nominal_constructor_scheme(&owner, &parameters, params, span)?;
+        let scheme = self.declared_constructor_scheme(declaration, &owner, name, &parameters, params)?;
         self.ctx.env.insert(name.clone(), scheme.clone());
         // Publish its canonical value only when the enclosing load commits.
         self.source_type_registration.constructor_values.insert(owner, scheme);
@@ -870,7 +883,7 @@ impl TypeChecker {
 
                     // Register constructor that takes no arguments: Signal: fn() -> Signal
                     // This allows both `Signal()` and `()` coercion via newtype rules
-                    self.register_declared_nominal_constructor(&type_name, Some(List::new()), type_decl.span)?;
+                    self.register_declared_nominal_constructor(type_decl, Some(List::new()))?;
                 } else if resolved_types.len() == 1 {
                     // Single-element "tuple" is a newtype with constructor
                     // type UserId is (Int); should allow UserId(42)
@@ -891,7 +904,7 @@ impl TypeChecker {
                     self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), inner_type.clone());
 
                     // Register constructor function: UserId: fn(Int) -> UserId
-                    self.register_declared_nominal_constructor(&type_name, Some(vec![inner_type].into_iter().collect()), type_decl.span)?;
+                    self.register_declared_nominal_constructor(type_decl, Some(vec![inner_type].into_iter().collect()))?;
                 } else {
                     // Multi-element tuple: create Named type with constructor
                     let named_tuple_ty = Type::Named {
@@ -904,7 +917,7 @@ impl TypeChecker {
                     self.define_declared_type_metadata("__tuple_fields_", type_name.as_str(), Type::Tuple(resolved_types.clone()));
 
                     // Register constructor function: Color: fn(Int, Int, Int) -> Color
-                    self.register_declared_nominal_constructor(&type_name, Some(resolved_types), type_decl.span)?;
+                    self.register_declared_nominal_constructor(type_decl, Some(resolved_types))?;
                 }
             }
             TypeDeclBody::Newtype(inner_type) => {
@@ -925,7 +938,7 @@ impl TypeChecker {
 
                 // Register a constructor function: UserId: fn(Int) -> UserId
                 // This allows UserId(42) syntax
-                self.register_declared_nominal_constructor(&type_name, Some(vec![inner_resolved].into_iter().collect()), type_decl.span)?;
+                self.register_declared_nominal_constructor(type_decl, Some(vec![inner_resolved].into_iter().collect()))?;
             }
             TypeDeclBody::Protocol(_) => self.register_protocol_type_body(type_decl, &type_name)?,
             TypeDeclBody::Unit => {
@@ -941,7 +954,7 @@ impl TypeChecker {
                 // This allows `let s: Signal = ();` without explicit wrapping
                 self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), Type::Unit);
 
-                self.register_declared_nominal_constructor(&type_name, None, type_decl.span)?;
+                self.register_declared_nominal_constructor(type_decl, None)?;
             }
 
             TypeDeclBody::Inductive(_) => {
@@ -2588,7 +2601,7 @@ impl TypeChecker {
                     self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), inner_type.clone());
 
                     // Register constructor function: UserId: fn(Int) -> UserId
-                    self.register_declared_nominal_constructor(&type_name, Some(vec![inner_type].into_iter().collect()), type_decl.span)?;
+                    self.register_declared_nominal_constructor(type_decl, Some(vec![inner_type].into_iter().collect()))?;
                 } else {
                     // Multi-element tuple: create Named type with constructor
                     let named_tuple_ty = Type::Named {
@@ -2601,7 +2614,7 @@ impl TypeChecker {
                     self.define_declared_type_metadata("__tuple_fields_", type_name.as_str(), Type::Tuple(resolved_types.clone()));
 
                     // Register constructor function: Color: fn(Int, Int, Int) -> Color
-                    self.register_declared_nominal_constructor(&type_name, Some(resolved_types), type_decl.span)?;
+                    self.register_declared_nominal_constructor(type_decl, Some(resolved_types))?;
                 }
             }
             TypeDeclBody::Newtype(inner_type) => {
@@ -2620,7 +2633,7 @@ impl TypeChecker {
                 self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), inner_resolved.clone());
 
                 // Register a constructor function: UserId: fn(Int) -> UserId
-                self.register_declared_nominal_constructor(&type_name, Some(vec![inner_resolved].into_iter().collect()), type_decl.span)?;
+                self.register_declared_nominal_constructor(type_decl, Some(vec![inner_resolved].into_iter().collect()))?;
             }
             TypeDeclBody::Protocol(_) => self.resolve_protocol_type_body(type_decl, type_name)?,
             TypeDeclBody::Unit => {
@@ -2633,7 +2646,7 @@ impl TypeChecker {
 
                 // Store inner type as Unit for newtype coercion checks
                 self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), Type::Unit);
-                self.register_declared_nominal_constructor(&type_name, None, type_decl.span)?;
+                self.register_declared_nominal_constructor(type_decl, None)?;
             }
             TypeDeclBody::SigmaTuple(types) => {
                 // Dependent pair / sigma type - similar to Tuple but with named components
@@ -5277,7 +5290,7 @@ impl TypeChecker {
                             inherit_domain(&mut const_scheme);
                             const_scheme.value_declaration = Some(verum_common::Shared::new(crate::context::ValueDeclaration {
                                 name: name.name.clone(), owner: self.current_module_path.clone(),
-                                visibility: item.visibility.clone(), constructor_owner: None,
+                                visibility: item.visibility.clone(), constructor: None,
                             }));
 
                             // Register in environment with qualified name

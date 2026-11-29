@@ -5319,7 +5319,7 @@ impl TypeChecker {
                     };
                     const_scheme.value_declaration = Some(verum_common::Shared::new(crate::context::ValueDeclaration {
                         name: name.name.clone(), owner: self.current_module_path.clone(),
-                        visibility: item.visibility.clone(), constructor_owner: None,
+                        visibility: item.visibility.clone(), constructor: None,
                     }));
 
                     // Collect for registration after scope exit
@@ -24170,7 +24170,7 @@ impl TypeChecker {
 
                         self.retain_value_instance_obligations(&instance, span)?;
                         if scheme.value_declaration.as_ref()
-                            .is_some_and(|declaration| declaration.constructor_owner.is_some())
+                            .is_some_and(|declaration| declaration.constructor.is_some())
                         {
                             return self.check_constructor_call(args, params, return_type, span).map(Some);
                         }

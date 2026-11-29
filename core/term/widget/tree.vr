@@ -183,7 +183,7 @@ fn flatten_visible<T>(
     let mut sibling_counts: List<Int> = [items.len()];
     while !path.is_empty() {
         let level = path.len() - 1;
-        result.push((path.clone(), path[level] + 1 == sibling_counts[level]));
+        result.push(VisibleRow(path.clone(), path[level] + 1 == sibling_counts[level]));
 
         if is_path_expanded(&path, expanded) {
             let children = item_at_path(items, &path).children.len();

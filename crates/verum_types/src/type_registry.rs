@@ -140,7 +140,7 @@ impl TypeRegistry {
                 && source.body.is_some()
         });
         let constructed_value = scheme.value_declaration.as_ref()
-            .filter(|declaration| declaration.constructor_owner.is_some())
+            .filter(|declaration| declaration.constructor.is_some())
             .and_then(|_| match &ty {
                 Type::Function { return_type, .. } => Some(return_type.as_ref().clone()),
                 _ => None,

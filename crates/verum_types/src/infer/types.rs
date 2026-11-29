@@ -2672,7 +2672,7 @@ fn substitute_refinement_binder(
             name: function.name.name.clone(),
             owner: self.current_module_path.clone(),
             visibility: function.visibility.clone(),
-            constructor_owner: None,
+            constructor: None,
         }));
     }
 

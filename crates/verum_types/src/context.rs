@@ -153,9 +153,15 @@ pub(crate) struct ValueDeclaration {
     pub name: Text,
     pub owner: Text,
     pub visibility: verum_ast::Visibility,
-    /// A data constructor retains the exact sum declaration independently of
-    /// its callable signature. Ordinary functions and constants have no case.
-    pub constructor_owner: Option<Text>,
+    pub constructor: Option<ConstructorIdentity>,
+}
+
+/// A nominal constructor is named by its own declaration. A case also
+/// carries the enclosing sum's key for its payload visibility check.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ConstructorIdentity {
+    Nominal,
+    Case(Text),
 }
 
 /// Well-formedness required by one exact nominal declaration application.

@@ -195,7 +195,7 @@ impl TypeChecker {
                 &declaration.owner, &declaration.name,
                 &Some(declaration.visibility.clone()), span, || None,
             )?;
-            if let Some(owner) = &declaration.constructor_owner {
+            if let Some(crate::context::ConstructorIdentity::Case(owner)) = &declaration.constructor {
                 self.check_variant_construction_visibility(
                     &Type::Named { path: Self::text_to_path(owner), args: List::new() },
                     declaration.name.as_str(), span,
