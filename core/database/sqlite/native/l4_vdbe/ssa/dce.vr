@@ -114,7 +114,8 @@ public fn run_dce(prog: &mut SsaProgram) -> DceReport {
     }
     let mut b = 0;
     while b < prog.block_count() {
-        let block = prog.graph().get(&block_id(b));
+        let id = block_id(b);
+        let block = prog.graph().get(&id);
         for phi in block.phis() { record_instruction(phi, &mut defs, &mut live); }
         for inst in block.instructions() { record_instruction(inst, &mut defs, &mut live); }
         record_instruction(block.terminator(), &mut defs, &mut live);
@@ -124,7 +125,8 @@ public fn run_dce(prog: &mut SsaProgram) -> DceReport {
     let marked = &live.marked;
     b = 0;
     while b < prog.block_count() {
-        prog.graph_mut().get_mut(&block_id(b)).retain_instructions(|inst| keep_instruction(marked, inst));
+        let block = prog.graph_mut().try_get_mut(block_id(b)).unwrap();
+        block.retain_instructions(|inst| keep_instruction(marked, inst));
         b = b + 1;
     }
     let after = prog.total_instr_count();

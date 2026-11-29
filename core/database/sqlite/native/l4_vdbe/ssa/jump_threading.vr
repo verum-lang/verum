@@ -45,7 +45,8 @@ fn branch_constants(cfg: &Cfg) -> Map<Int, Bool> {
     let mut constants: Map<Int, Bool> = Map.new();
     let mut b = 0;
     while b < cfg.block_count() {
-        let insts = cfg.get(&block_id(b)).instructions();
+        let id = block_id(b);
+        let insts = cfg.get(&id).instructions();
         let mut i = 0;
         while i < insts.len() {
             match &insts[i] {
@@ -96,7 +97,8 @@ fn fold_constant_branches(cfg: &mut Cfg, constants: &Map<Int, Bool>) -> Int {
 // Return the next transparent edge. Crossing into a phi block would change
 // which predecessor supplies its value, so the preceding jump is an endpoint.
 fn next_target(cfg: &Cfg, source: Int) -> Maybe<Int> {
-    let block = cfg.get(&block_id(source));
+    let id = block_id(source);
+    let block = cfg.get(&id);
     if block.instr_count() == 1 {
         match block.terminator() {
             SsaInst.IJump(target) => {
