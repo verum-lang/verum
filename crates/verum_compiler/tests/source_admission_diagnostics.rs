@@ -1,6 +1,51 @@
 use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
 
 #[test]
+fn a_failed_method_preserves_independent_sibling_diagnostics() {
+    let root = tempfile::tempdir().unwrap();
+    let core = root.path().join("core");
+    std::fs::create_dir(&core).unwrap();
+    std::fs::write(core.join("mod.vr"), "module core; public module inherent; public module conforming;").unwrap();
+    std::fs::write(core.join("inherent.vr"), r#"module core.inherent;
+public type Counter<T> is { value: T };
+implement<T> Counter<T> {
+    fn first(&self, only_first: T) -> Int { self.missing_first() }
+    fn valid(&self) -> &T { &self.value }
+    @cfg(any()) fn omitted(&self) -> Int { self.missing_inactive() }
+    fn last(&self) -> Int { self.missing_last() }
+    fn leaked(&self) -> Int { only_first }
+}"#).unwrap();
+    std::fs::write(core.join("conforming.vr"), r#"module core.conforming;
+public type Inspect is protocol { fn first(&self) -> Int; fn last(&self) -> Int; };
+public type Counter is { value: Int };
+implement Inspect for Counter {
+    fn first(&self) -> Int { self.missing_first() }
+    fn last(&self) -> Int { self.missing_last() }
+}"#).unwrap();
+
+    let output = root.path().join("runtime.vbca");
+    let mut serial = None;
+    for threads in [1, 2] {
+        let mut session = Session::new(CompilerOptions {
+            input: core.join("mod.vr"), num_threads: threads, ..Default::default()
+        });
+        CompilationPipeline::new_core(&mut session, CoreConfig::new(&core).with_output(&output))
+            .compile_core().expect_err("invalid methods admitted");
+        let diagnostics = session.format_diagnostics();
+        assert_eq!(session.error_count(), 5, "{diagnostics}");
+        for location in ["inherent.vr:4:", "inherent.vr:7:", "inherent.vr:8:", "conforming.vr:5:", "conforming.vr:6:"] {
+            assert!(diagnostics.contains(location), "{location}: {diagnostics}");
+        }
+        let reported = session.diagnostics();
+        assert!(reported.iter().all(|d| !d.message().contains("missing_inactive")));
+        assert!(reported.iter().any(|d| d.code() == Some("E100") && d.message().contains("only_first")));
+        assert!(!output.exists());
+        if let Some(first) = &serial { assert_eq!(&diagnostics, first); }
+        serial = Some(diagnostics);
+    }
+}
+
+#[test]
 fn independent_source_failures_are_reported_together_without_an_archive() {
     let root = tempfile::tempdir().unwrap();
     let core = root.path().join("core");

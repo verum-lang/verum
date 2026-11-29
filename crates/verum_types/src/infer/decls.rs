@@ -6663,7 +6663,7 @@ impl TypeChecker {
         impl_decl: &verum_ast::decl::ImplDecl,
         owner: &indexmap::IndexMap<Text, Type>,
     ) -> Result<()> {
-        use verum_ast::decl::{ImplItemKind, ImplKind};
+        use verum_ast::decl::ImplKind;
 
         // Inline bounds and where clauses can constrain the same parameter.
         // Install all of its proved premises together for body method lookup.
@@ -6688,136 +6688,74 @@ impl TypeChecker {
             }
         }
 
-        match &impl_decl.kind {
-            ImplKind::Inherent(for_type) => {
-                // Inherent impl: register methods directly on the type
+        let (receiver, inherent) = match &impl_decl.kind {
+            ImplKind::Inherent(target) => (self.declared_type(target)?, true),
+            ImplKind::Protocol { protocol, for_type, .. } => {
                 let ty = self.declared_type(for_type)?;
-
-                // Get the type name for registering qualified method names
-                let type_name = match &for_type.kind {
-                    verum_ast::ty::TypeKind::Path(path) => {
-                        path.as_ident().map(|id| id.name.as_str().to_string())
-                    }
-                    verum_ast::ty::TypeKind::Generic { base, .. } => {
-                        // For generic types like List<T>, extract the base type name
-                        match &base.kind {
-                            verum_ast::ty::TypeKind::Path(path) => {
-                                path.as_ident().map(|id| id.name.as_str().to_string())
-                            }
-                            _ => None,
+                self.resolve_protocol_conformance_identity(protocol)?;
+                // A nominal record keeps its declaration identity. Older source
+                // registrations can carry the structural record itself.
+                let receiver = match &ty {
+                    Type::Named { path, .. } => path.as_ident().and_then(|id| {
+                        let name = id.as_str();
+                        if self.ctx.lookup_type(&format!("__struct_fields_{name}")).is_some() {
+                            return None;
                         }
-                    }
+                        self.ctx.lookup_type(name).filter(|ty| matches!(ty, Type::Record(_))).cloned()
+                    }),
                     _ => None,
                 };
-
-                // Set self type for method context
-                let previous_self_type = self.current_self_type.clone();
-                self.set_current_self_type(Maybe::Some(ty.clone()));
-
-                // Type-check all method bodies
-                // Method signatures were already registered in register_impl_block (Pass 3 of pipeline)
-                let prev_in_impl = self.in_impl_block;
-                self.in_impl_block = true;
-                let prev_inherent = self.in_inherent_impl;
-                self.in_inherent_impl = true;
-                for item in &impl_decl.items {
-                    // Skip impl items gated by @cfg that don't match the current platform
-                    if !self.cfg_evaluator.should_include(&item.attributes) {
-                        continue;
-                    }
-                    if let ImplItemKind::Function(func) = &item.kind {
-                        if let Some(checked) = self.check_function(func)? {
-                            self.publish_checked_method_contract(impl_decl, func, &checked)?;
-                        }
-                        self.trace_impl_param_pinning(owner, &func.name.name);
-                        tracing::debug!("Type-checked method {}.{}", ty, func.name.name);
-                    }
-                }
-                self.in_impl_block = prev_in_impl;
-                self.in_inherent_impl = prev_inherent;
-
-                // Restore previous self type
-                self.set_current_self_type(previous_self_type);
+                (receiver.unwrap_or(ty), false)
             }
-            ImplKind::Protocol {
-                protocol,
-                for_type,
-                ..
-            } => {
-                // Protocol impl: register in protocol checker
-                let ty = self.declared_type(for_type)?;
-                let protocol_name = self.resolve_protocol_conformance_identity(protocol)?;
+        };
 
-                // CRITICAL FIX: Resolve Named types to ensure field access works in method bodies.
-                // When `ty` is a Named type like `Location`, we need to ensure the type's fields
-                // are accessible. If the type is registered as a Record, use that for self type.
-                // This fixes: "Cannot access field 'file' on non-record type: _"
-                let resolved_ty = match &ty {
-                    Type::Named { path, args } => {
-                        // Try to look up the type's record definition
-                        if let Some(type_name) = path.as_ident().map(|i| i.name.as_str()) {
-                            // First check if there's a struct fields registration
-                            let struct_key = format!("__struct_fields_{}", type_name);
-                            if self.ctx.lookup_type(&struct_key).is_some() {
-                                // Type has fields registered - keep as Named (field access will work)
-                                ty.clone()
-                            } else if let Maybe::Some(registered_ty) =
-                                self.ctx.lookup_type(type_name)
-                            {
-                                // Use the registered type if it's more concrete
-                                match registered_ty {
-                                    Type::Record(_) => registered_ty.clone(),
-                                    Type::Var(_) => ty.clone(), // Keep Named if registered as TypeVar
-                                    _ => ty.clone(),
-                                }
-                            } else {
-                                ty.clone()
-                            }
-                        } else {
-                            ty.clone()
-                        }
-                    }
-                    _ => ty.clone(),
-                };
+        let previous_self = self.current_self_type.clone();
+        let previous_mode = (self.in_impl_block, self.in_inherent_impl);
+        self.set_current_self_type(Some(receiver));
+        (self.in_impl_block, self.in_inherent_impl) = (true, inherent);
+        let result = self.check_method_sequence(impl_decl, owner);
+        self.set_current_self_type(previous_self);
+        (self.in_impl_block, self.in_inherent_impl) = previous_mode;
+        result
+    }
 
-                // Set self type for method context FIRST
-                let previous_self_type = self.current_self_type.clone();
-                self.set_current_self_type(Maybe::Some(resolved_ty.clone()));
+    fn check_method_sequence(
+        &mut self,
+        implementation: &verum_ast::decl::ImplDecl,
+        owner: &indexmap::IndexMap<Text, Type>,
+    ) -> Result<()> {
+        use verum_ast::decl::ImplItemKind;
 
-                // The selected source declaration is already published by
-                // register_impl_block. Body checking never creates a second instance.
+        let mut first_failure = None;
+        for item in &implementation.items {
+            let ImplItemKind::Function(method) = &item.kind else { continue; };
+            if !self.cfg_evaluator.should_include(&item.attributes) { continue; }
 
-                // Type-check method bodies
-                let prev_inherent = self.in_inherent_impl;
-                self.in_inherent_impl = false;
-                let prev_in_impl = self.in_impl_block;
-                self.in_impl_block = true;
-                for item in &impl_decl.items {
-                    // Skip impl items gated by @cfg that don't match the current platform
-                    if !self.cfg_evaluator.should_include(&item.attributes) {
-                        continue;
-                    }
-                    if let ImplItemKind::Function(func) = &item.kind {
-                        if let Some(checked) = self.check_function(func)? {
-                            self.publish_checked_method_contract(impl_decl, func, &checked)?;
-                        }
-                        tracing::debug!(
-                            "Type-checked protocol method {}.{} for {}",
-                            protocol_name,
-                            func.name.name,
-                            ty
-                        );
-                    }
+            // check_function isolates the lexical environment, body and rigid
+            // type parameters on every exit. After a failure the remaining
+            // bodies may supply diagnostics, but cannot publish inferred contracts.
+            let before = self.diagnostics.len();
+            let result = self.check_function(method).and_then(|checked| {
+                if let Some(checked) = checked
+                    && first_failure.is_none()
+                    && !self.diagnostics.as_slice()[before..].iter().any(|diagnostic| diagnostic.is_error())
+                {
+                    self.publish_checked_method_contract(implementation, method, &checked)?;
                 }
-                self.in_impl_block = prev_in_impl;
-                self.in_inherent_impl = prev_inherent;
-
-                // Restore previous self type
-                self.set_current_self_type(previous_self_type);
+                Ok(())
+            });
+            if let Err(error) = result {
+                self.check_analysis_control()?;
+                if first_failure.is_none() {
+                    first_failure = Some(error);
+                } else {
+                    self.push_diagnostic_for(error);
+                }
+            } else if self.in_inherent_impl {
+                self.trace_impl_param_pinning(owner, &method.name.name);
             }
         }
-
-        Ok(())
+        first_failure.map_or(Ok(()), Err)
     }
 
     /// Resolve a protocol reference in its declaring lexical scope, before the
