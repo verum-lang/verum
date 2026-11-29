@@ -64,6 +64,13 @@ pub(super) struct ResidualLoanTarget {
     origins: List<RecordReceiver>,
 }
 
+#[derive(Debug)]
+pub(super) struct ReturnedLoanInputs {
+    pub signature: verum_ast::Span,
+    pub names: Option<verum_common::Set<verum_common::Text>>,
+    pub saw_return: bool,
+}
+
 pub(super) struct CopiedCapture {
     name: verum_common::Text,
     scheme: crate::context::TypeScheme,
@@ -555,7 +562,51 @@ impl TypeChecker {
         if self.reference_mode(ty, span)?.is_some() {
             self.check_return_lifetime(expr, span)?;
         }
+        if self.collects_returned_loan_inputs() {
+            let names = self.return_loan_input_names(expr, ty);
+            let proof = self.source_type_registration.returned_loan_inputs.as_mut().unwrap();
+            proof.saw_return = true;
+            match (proof.names.as_mut(), names) {
+                (Some(all), Some(names)) => all.extend(names),
+                _ => proof.names = None,
+            }
+        }
         Ok(())
+    }
+
+    fn collects_returned_loan_inputs(&self) -> bool {
+        self.source_type_registration.returned_loan_inputs.as_ref().is_some_and(|proof|
+            Some(proof.signature) == self.current_function_return_span
+                && self.borrow_tracker.current_closure_id().is_none())
+    }
+
+    /// Read the evaluated return while all pattern bindings still exist. Only
+    /// exhaustive payload observations or actual incoming reference places
+    /// can exclude a different argument from the result.
+    fn return_loan_input_names(&mut self, expr: &Expr, ty: &Type) -> Option<List<verum_common::Text>> {
+        if !self.carries_stored_loan(ty)
+            || super::returned_values::is_empty_source_variant(self, expr, ty)
+        {
+            return Some(List::new());
+        }
+        let value = unparen(expr);
+        let origins = if let ExprKind::Unary { op: UnOp::Ref, expr: place } = &value.kind {
+            let (origin, stored) = self.call_input_place(place)?;
+            if self.reference_mode(&stored, place.span).ok()?.is_some() { return None; }
+            List::from_single(origin)
+        } else {
+            let complete = self.evaluated_value_origins.get(&value.span)
+                .is_some_and(|observed| observed.complete && observed.origins.is_some())
+                || matches!(value.kind, ExprKind::Path(_)) && self.complete_slot_value_origins(value);
+            if !complete { return None; }
+            self.aggregate_origins(value, ty)
+        };
+        origins.into_iter().map(|origin| {
+            let name = self.ctx.env.record_storage_name(origin.binding)?;
+            let parameter = self.ctx.env.record_source(&name, true)?;
+            (parameter.binding == origin.binding && self.current_function_params.contains(&name))
+                .then_some(name)
+        }).collect()
     }
 
     /// Unlike a witness identity, a lifetime restriction may conservatively
@@ -852,7 +903,9 @@ impl TypeChecker {
             return Ok(());
         }
         let mut found = List::new();
+        let mut returned_parameters = None;
         for (index, argument) in args.iter().enumerate() {
+            let mut argument_origins = List::new();
             let actual = self.observed_operand_type(argument)
                 .or_else(|| self.type_registry.lookup_expr(argument.span).cloned());
             let borrowed = params.and_then(|params| params.get(index))
@@ -864,15 +917,25 @@ impl TypeChecker {
                 if let Some(origins) = self.borrowed_call_input_origins(
                     argument, AutoBorrowRoot::IncludeExclusive,
                 ) {
-                    for origin in origins {
-                        if !found.contains(&origin) { found.push(origin); }
-                    }
+                    argument_origins = origins;
                 } else {
                     self.record_evaluated_origins(span, None);
                     return Ok(());
                 }
             } else {
-                self.collect_evaluated_operand_origins(argument, &mut found);
+                self.collect_evaluated_operand_origins(argument, &mut argument_origins);
+            }
+            // An incoming reference already outlives the caller's local storage.
+            // Ask for the selected implementation when an argument could lend
+            // an owned local or expression temporary to the result.
+            if receiver.is_some() && argument_origins.iter().any(|origin|
+                self.ctx.env.dropping_loan_storage(origin.binding, true, self.closure_return_depth).is_some())
+            {
+                let used = returned_parameters.get_or_insert_with(|| self.checked_method_return_parameters(span));
+                if used.as_ref().and_then(|inputs| inputs.get(index)) == Some(&false) { continue; }
+            }
+            for origin in argument_origins {
+                if !found.contains(&origin) { found.push(origin); }
             }
         }
         if let Some(callable) = callable {
@@ -993,6 +1056,10 @@ impl TypeChecker {
     pub(super) fn check_residual_loans(
         &mut self, operand: &Expr, carrier: &Type, residual: &Type, target_residual: &Type,
     ) -> crate::Result<()> {
+        if self.collects_returned_loan_inputs() && self.residual_loan_target.is_none() {
+            // A propagated residual is a distinct exit from the method.
+            self.source_type_registration.returned_loan_inputs.as_mut().unwrap().names = None;
+        }
         if !self.carries_stored_loan(residual) || !self.carries_stored_loan(target_residual) {
             return Ok(());
         }

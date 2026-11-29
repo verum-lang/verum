@@ -369,6 +369,12 @@ fn variant_constructor(
     declared_tuple_variant_owner(checker, &path, name, count)
 }
 
+pub(super) fn is_empty_source_variant(checker: &TypeChecker, value: &Expr, ty: &Type) -> bool {
+    let ExprKind::Field { expr, field } = &unparen(value).kind else { return false; };
+    let Some(owner) = variant_constructor(checker, expr, &field.name, 0, &Map::new()) else { return false; };
+    checker.conversion_nominal_head(ty).is_some_and(|(result, _)| owner == result)
+}
+
 fn declared_tuple_variant_owner(checker: &TypeChecker, path: &str, name: &Text, count: usize) -> Option<Text> {
     let (declaration, owner) = checker.declaring_source_type_declaration(path)?;
     let TypeDeclBody::Variant(variants) = &declaration.body else { return None; };

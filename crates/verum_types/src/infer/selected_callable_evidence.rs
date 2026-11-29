@@ -4,6 +4,47 @@
 use super::*;
 
 impl TypeChecker {
+    /// Retain only argument loans present at a checked return of this shared
+    /// method. The receiver and its stored loans stay live at the call site.
+    pub(in crate::infer) fn checked_method_return_parameters(&self, call: Span) -> Option<List<bool>> {
+        use verum_ast::FunctionParamKind;
+        if self.source_type_registration.checking_callable_evidence { return None; }
+        let (owner, declaration) = self.type_registry.callable_declaration(call)?;
+        if !has_explicit_source_semantics(declaration) || declaration.params.len() < 2
+            || !matches!(declaration.params.first()?.kind, FunctionParamKind::SelfRef)
+        { return None; }
+        let Type::Function { ref params, .. } = *self.type_registry.lookup_call_target(call)? else { return None; };
+        if params.len() + 1 != declaration.params.len()
+            || !params.iter().all(|ty| matches!(ty, Type::Reference { mutable: false, .. }))
+        { return None; }
+        let selected = self.selected_callable_source(call, owner, declaration)?;
+        let item = selected.inherent_method_item()?;
+        let module = selected.source.module();
+        if module.items.len() > MAX_SOURCE_CALL_STEPS { return None; }
+        let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        let mut checker = self.prepare_callable_evidence(owner, module, &graph)?;
+        checker.source_type_registration.returned_loan_inputs = Some(
+            crate::infer::reference_origin::ReturnedLoanInputs {
+                signature: declaration.return_type.as_ref()?.span,
+                names: Some(Set::new()), saw_return: false,
+            },
+        );
+        checker.check_item(&item).ok()?;
+        if !checker.take_deferred_errors().is_empty() || !checker.diagnostic_sources().is_empty()
+            || checker.diagnostics().iter().any(|error| error.is_error()) { return None; }
+        let proof = checker.source_type_registration.returned_loan_inputs?;
+        if !proof.saw_return { return None; }
+        let names = proof.names?;
+        declaration.params.iter().skip(1).map(|param| match &param.kind {
+            FunctionParamKind::Regular { pattern, default_value: None, .. } => match &pattern.kind {
+                PatternKind::Ident { name, by_ref: false, subpattern: None, .. } =>
+                    Some(names.contains(&name.name)),
+                _ => None,
+            },
+            _ => None,
+        }).collect()
+    }
+
     /// A selected destructive read may return the loans in the old value
     /// without lending its receiver. The source checker resolves the exchange
     /// and its constructors in the method's own module.

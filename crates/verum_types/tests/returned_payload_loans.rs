@@ -108,6 +108,38 @@ fn copied_payload_return_does_not_borrow_the_local_container_or_lookup_key() {
 }
 
 #[test]
+fn shared_lookup_returns_only_the_inputs_reached_by_its_return_paths() {
+    for (found, missing, accepted) in [
+        ("&self.value", "&self.value", true),
+        ("key", "&self.value", false),
+        ("&self.value", "key", false),
+    ] {
+        let provider = format!("public type Row is {{ value:Text }};
+            implement Row {{
+                public fn lookup(&self,key:&Text)->&Text {{
+                    if self.value == *key {{ return {found}; }}
+                    {missing}
+                }}
+            }}");
+        for (lookup, source) in [
+            (r#"let value = row.lookup(&"search"); value"#, "<temporary value>"),
+            (r#"let key = "search"; row.lookup(&key)"#, "key"),
+        ] {
+            let errors = imported_diagnostics([
+                ("rows", provider.as_str().into()),
+                ("consumer", format!("mount rows.Row; fn query(row:&Row)->&Text {{ {lookup} }}").into()),
+            ]);
+            if accepted {
+                assert!(errors.is_empty(), "{found} / {missing}: {errors:?}");
+            } else {
+                assert!(errors.iter().any(|e| e.contains(source)
+                    && e.contains("does not live long enough")), "{found} / {missing}: {errors:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_borrow_of_a_computed_receiver_expires_but_its_stored_referent_can_escape() {
     let declarations = r#"
         implement Payload {
