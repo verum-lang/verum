@@ -165,6 +165,52 @@ fn a_forward_call_uses_declared_slice_inputs_before_its_result_is_inferred() {
 }
 
 #[test]
+fn a_borrowed_literal_constructs_each_element_in_the_selected_slice_type() {
+    run(
+        r#"
+        type Oid is {};
+        implement Oid {
+            fn read(arcs: &[UInt32]) -> Int {
+                if arcs.len() == 0 { return 0; }
+                (arcs[0] as Int) + (arcs[arcs.len() - 1] as Int)
+            }
+        }
+        fn replace(values: &mut [Byte]) -> Int {
+            values[0] = 17_u8;
+            (values[0] as Int) + (values[1] as Int)
+        }
+        fn probe() -> Int {
+            Oid.read(&[1, 3, 101, 112]) + Oid.read(&[]) + Oid.read(&[1024; 2])
+                + replace(&mut [9, 201])
+        }
+        "#,
+        2379,
+    );
+}
+
+#[test]
+fn slice_context_rejects_rigid_elements_out_of_range_values_and_shared_borrows() {
+    for body in [
+        "let values: [Int; 2] = [1, 3]; inspect(&values)",
+        "let values: [Int; 2] = [1, 3]; let saved = &values[..]; inspect(saved)",
+        "inspect(&[1, 3_i64])",
+        "inspect(&[1, -1])",
+        "inspect(&[1, 4294967296])",
+        "inspect(&[-1; 2])",
+        "write(&[1, 3])",
+    ] {
+        let source = format!("fn inspect(values: &[UInt32]) -> Int {{ values.len() }}
+            fn write(values: &mut [UInt32]) -> Int {{ values.len() }}
+            fn probe() -> Int {{ {body} }}");
+        for unit in [false, true] {
+            let error = compile(&source, unit).expect_err(body);
+            assert!(error.to_string().contains("slice") || error.to_string().contains("array element"),
+                "{body}, unit={unit}: {error}");
+        }
+    }
+}
+
+#[test]
 fn existing_subslices_keep_their_offset_when_forwarded() {
     run(
         r#"

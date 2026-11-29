@@ -314,6 +314,39 @@ impl VbcCodegen {
                 argument.span,
             )
         };
+        let TypeRef::Reference { mutability: wanted, .. } =
+            self.expand_declared_alias(expected.clone()).unwrap()
+        else { unreachable!() };
+        if let ExprKind::Unary { op: op @ (UnOp::Ref | UnOp::RefMut), expr } =
+            &Self::normalized_place(argument).kind
+            && let ExprKind::Array(array) = &Self::normalized_place(expr).kind
+        {
+            if wanted == Mutability::Mutable && *op != UnOp::RefMut {
+                return Err(invalid("a mutable slice parameter requires a mutable source borrow"));
+            }
+            // A fresh literal has no prior element declaration. Construct its
+            // storage using the same element contract as an array initializer.
+            let storage = TypeRef::Instantiated {
+                base: crate::types::TypeId::ARRAY,
+                args: vec![element.clone()],
+            };
+            if let verum_ast::ArrayExpr::Repeat { value, .. } = array
+                && self.source_expression_declaration(value, Some(&element), 0).as_ref() != Some(&element)
+            {
+                return Err(invalid("array element differs from its selected slice declaration"));
+            }
+            let source = self.compile_call_operand(expr, Some(&storage))?
+                .ok_or_else(|| invalid("array literal requires a value"))?;
+            let start = self.ctx.alloc_temp();
+            let length = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::LoadSmallI { dst: start, value: 0 });
+            self.ctx.emit(Instruction::Len { dst: length, arr: source, type_hint: 0 });
+            let view = self.emit_slice_projection(source, start, length, 0, wanted == Mutability::Mutable);
+            for register in [source, start, length] {
+                self.ctx.free_temp(register);
+            }
+            return Ok(Some(view));
+        }
         if let ExprKind::Unary {
             op: UnOp::Ref | UnOp::RefMut,
             expr,
@@ -339,12 +372,6 @@ impl VbcCodegen {
         } = &actual
         else {
             return Err(invalid("slice argument requires an explicit source borrow"));
-        };
-        let TypeRef::Reference {
-            mutability: wanted, ..
-        } = self.expand_declared_alias(expected.clone()).unwrap()
-        else {
-            unreachable!()
         };
         if wanted == Mutability::Mutable && *supplied != Mutability::Mutable {
             return Err(invalid(

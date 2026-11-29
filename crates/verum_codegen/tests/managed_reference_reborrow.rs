@@ -4,6 +4,22 @@
 mod source_image;
 
 #[test]
+fn a_borrowed_literal_reaches_native_code_with_its_declared_elements() {
+    source_image::run(r#"
+        fn last(arcs: &[UInt32]) -> UInt32 { arcs[arcs.len() - 1] }
+        fn update(bytes: &mut [Byte]) -> Int {
+            bytes[1] = 73_u8;
+            if bytes[0] != 201_u8 { return 0; }
+            bytes[1] as Int
+        }
+        fn main() -> Int {
+            if last(&[1, 3, 101, 4294967295]) != 4294967295_u32 { return 0; }
+            update(&mut [201, 42])
+        }
+    "#);
+}
+
+#[test]
 fn scalar_reborrow_updates_the_original_field_after_return() {
     source_image::run(r#"
         type Pair is { padding: Int, value: Int };
