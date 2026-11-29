@@ -994,41 +994,35 @@ pub(crate) fn execute_pending_task(
     Ok(())
 }
 
-/// Allocate a new List from a Vec of Values, returning a pointer Value.
+/// Materialize resolved values in the managed, value-slot List representation.
 pub(crate) fn alloc_list_from_values(
     state: &mut InterpreterState,
-    values: Vec<Value>,
+    values: impl AsRef<[Value]>,
 ) -> InterpreterResult<Value> {
-    let len = values.len();
-    let cap = len.max(1);
-
-    let obj = state
-        .heap
-        .alloc(TypeId::LIST, 3 * std::mem::size_of::<Value>())?;
+    let values = values.as_ref();
+    let capacity = values.len().max(1);
+    let owner = state.heap.alloc(TypeId::LIST, 3 * std::mem::size_of::<Value>())?;
     state.record_allocation();
-
-    let backing = state.heap.alloc_array(TypeId::LIST, cap)?;
+    let backing = match state.heap.alloc_array(TypeId::LIST, capacity) {
+        Ok(backing) => backing,
+        Err(error) => {
+            // SAFETY: the unpublished owner belongs to this heap and has no initialized fields.
+            unsafe { state.heap.free(owner) };
+            return Err(error);
+        }
+    };
     state.record_allocation();
-
-    // SAFETY: backing was allocated with space for `cap` Values after the header.
-    let backing_data =
-        unsafe { (backing.as_ptr() as *mut u8).add(super::heap::OBJECT_HEADER_SIZE) as *mut Value };
-    for (i, val) in values.into_iter().enumerate() {
-        // SAFETY: i < len <= cap, so backing_data.add(i) is within the allocation.
-        unsafe { *backing_data.add(i) = val };
-    }
-
-    // SAFETY: obj was allocated with 3 * sizeof(Value) data space for the list header.
-    let data_ptr =
-        unsafe { (obj.as_ptr() as *mut u8).add(super::heap::OBJECT_HEADER_SIZE) as *mut Value };
-    // SAFETY: Writing list header fields (len, cap, backing_ptr) into the 3-Value data region.
+    // SAFETY: both objects are fresh and Value-aligned. The backing holds at
+    // least values.len() slots, and the owner was allocated with three slots.
     unsafe {
-        *data_ptr = Value::from_i64(len as i64);
-        *data_ptr.add(1) = Value::from_i64(cap as i64);
-        *data_ptr.add(2) = Value::from_ptr(backing.as_ptr() as *mut u8);
+        std::ptr::copy_nonoverlapping(values.as_ptr(), backing.data_ptr().cast::<Value>(), values.len());
+        owner.data_ptr().cast::<[Value; 3]>().write([
+            Value::from_i64(values.len() as i64),
+            Value::from_i64(capacity as i64),
+            Value::from_ptr(backing.as_ptr().cast::<u8>()),
+        ]);
     }
-
-    Ok(Value::from_ptr(obj.as_ptr() as *mut u8))
+    Ok(Value::from_ptr(owner.as_ptr().cast::<u8>()))
 }
 
 // ============================================================================

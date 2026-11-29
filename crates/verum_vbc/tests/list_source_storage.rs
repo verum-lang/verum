@@ -32,6 +32,56 @@ fn try_execute_with_method_names(
 }
 
 #[test]
+fn host_lists_are_readable_and_copyable_by_source_programs() {
+    use verum_common::Shared;
+    use verum_vbc::{Value, interpreter::Interpreter};
+
+    let source = r#"
+        fn probe(values: List<Byte>) -> Int {
+            if values.len() == 0 { return 17; }
+            let mut copy = values;
+            copy[0] = 97_u8;
+            (values[0] as Int) * 1000 + (copy[0] as Int) + (values[1] as Int)
+        }
+        fn last_word(words: List<Text>) -> Text { words[words.len() - 1] }
+    "#;
+    let module = list_storage::compile(source, false);
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module(&wire).unwrap();
+    for module in [module, decoded] {
+        let find = |name| {
+            module.functions.iter()
+                .find(|f| module.get_string(f.name) == Some(name))
+                .expect("compiled Verum consumer").id
+        };
+        let byte_probe = find("probe");
+        let word_probe = find("last_word");
+        let mut vm = Interpreter::try_new_validated(Shared::new(module).into_arc()).unwrap();
+
+        let empty = vm.alloc_list(&[]).unwrap();
+        assert!(vm.state.list_elements(empty).unwrap().is_empty());
+        assert_eq!(vm.execute_function_with_args(byte_probe, &[empty]).unwrap().as_i64(), 17);
+        let values = [Value::from_i64(23), Value::from_i64(241)];
+        let objects_before_list = vm.state.heap.object_count();
+        let list = vm.alloc_list(&values).unwrap();
+        assert_eq!(vm.state.heap.object_count(), objects_before_list + 2);
+        assert_eq!(vm.state.list_elements(list).unwrap(), values);
+        assert_eq!(vm.execute_function_with_args(byte_probe, &[list]).unwrap().as_i64(), 23_338);
+
+        let words = vm.alloc_string_list(&["short", "heap-backed argument"]).unwrap();
+        assert!(vm.state.heap.contains(words.as_ptr()));
+        let before = vm.state.list_elements(words).unwrap();
+        assert_eq!(vm.read_text(before[0]).as_deref(), Some("short"));
+        let last = vm.execute_function_with_args(word_probe, &[words]).unwrap();
+        assert_eq!(vm.read_text(last).as_deref(), Some("heap-backed argument"));
+        assert!(!vm.state.heap.contains(words.as_ptr()), "the by-value parameter was dropped");
+        vm.reset();
+        assert_eq!(vm.state.heap.object_count(), 0);
+        assert_eq!(vm.state.heap.allocated(), 0);
+    }
+}
+
+#[test]
 fn packed_and_slot_source_methods_preserve_values_and_capacity() {
     for ty in ["Byte", "Int"] {
         let source = format!(

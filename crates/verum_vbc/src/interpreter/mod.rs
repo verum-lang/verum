@@ -679,45 +679,27 @@ impl Interpreter {
 
     /// Allocates a List<Text> from Rust strings and returns it as a Value.
     pub fn alloc_string_list(&mut self, strings: &[impl AsRef<str>]) -> InterpreterResult<Value> {
-        let count = strings.len();
-        // Allocate each string first
-        let mut elements = Vec::with_capacity(count);
-        for s in strings {
-            elements.push(self.alloc_string(s.as_ref())?);
+        let mut elements = verum_common::List::with_capacity(strings.len());
+        let result = (|| {
+            for string in strings {
+                elements.push(self.alloc_string(string.as_ref())?);
+            }
+            self.alloc_list(&elements)
+        })();
+        if result.is_err() {
+            for value in elements {
+                if value.is_regular_ptr() {
+                    // SAFETY: alloc_string created this unique heap Text in this call.
+                    // The failed list has never taken ownership of the elements.
+                    unsafe {
+                        if let Some(text) = heap::Object::from_raw(value.as_ptr()) {
+                            self.state.heap.free(text);
+                        }
+                    }
+                }
+            }
         }
-        // Allocate list header: [length, capacity, backing_ptr]
-        let header_size = 3 * std::mem::size_of::<i64>();
-        let obj = self
-            .state
-            .heap
-            .alloc(crate::types::TypeId::LIST, header_size)?;
-        self.state.record_allocation();
-        let data_ptr =
-            unsafe { (obj.as_ptr() as *mut u8).add(heap::OBJECT_HEADER_SIZE) as *mut i64 };
-        // Allocate backing array
-        let backing_layout =
-            std::alloc::Layout::from_size_align(count.max(1) * std::mem::size_of::<Value>(), 8)
-                .map_err(|_| InterpreterError::Panic {
-                    message: "args list layout overflow".into(),
-                })?;
-        let backing_ptr = unsafe { std::alloc::alloc_zeroed(backing_layout) };
-        if backing_ptr.is_null() && count > 0 {
-            return Err(InterpreterError::Panic {
-                message: "args list allocation failed".into(),
-            });
-        }
-        // Fill backing array
-        let value_ptr = backing_ptr as *mut Value;
-        for (i, val) in elements.iter().enumerate() {
-            unsafe { *value_ptr.add(i) = *val };
-        }
-        // Write header: [length, capacity, backing_ptr]
-        unsafe {
-            *data_ptr = count as i64;
-            *data_ptr.add(1) = count as i64;
-            *data_ptr.add(2) = backing_ptr as i64;
-        }
-        Ok(Value::from_ptr(obj.as_ptr() as *mut u8))
+        result
     }
 
     // =========================================================================
@@ -752,38 +734,10 @@ impl Interpreter {
 
     /// Allocate a `List<T>` from a slice of already-resolved VBC Values.
     ///
-    /// Mirrors the layout of `alloc_string_list` and the `MakeList` opcode:
-    /// `[len: i64, cap: i64, backing_ptr: *Value]` in the data area.
+    /// Scripting, argument marshalling and bytecode use the same tagged slots
+    /// and interpreter-owned backing allocation.
     pub fn alloc_list(&mut self, elements: &[Value]) -> InterpreterResult<Value> {
-        let count = elements.len();
-        let header_size = 3 * std::mem::size_of::<i64>();
-        let obj = self
-            .state
-            .heap
-            .alloc(crate::types::TypeId::LIST, header_size)?;
-        self.state.record_allocation();
-        let backing_layout =
-            std::alloc::Layout::from_size_align(count.max(1) * std::mem::size_of::<Value>(), 8)
-                .map_err(|_| InterpreterError::Panic {
-                    message: "list layout overflow".into(),
-                })?;
-        let backing_ptr = unsafe { std::alloc::alloc_zeroed(backing_layout) };
-        if backing_ptr.is_null() && count > 0 {
-            return Err(InterpreterError::Panic {
-                message: "list allocation failed".into(),
-            });
-        }
-        let value_ptr = backing_ptr as *mut Value;
-        for (i, v) in elements.iter().enumerate() {
-            unsafe { *value_ptr.add(i) = *v; }
-        }
-        let data_ptr = obj.data_ptr() as *mut i64;
-        unsafe {
-            *data_ptr = count as i64;
-            *data_ptr.add(1) = count as i64;
-            *data_ptr.add(2) = backing_ptr as i64;
-        }
-        Ok(Value::from_ptr(obj.as_ptr() as *mut u8))
+        dispatch_table::alloc_list_from_values(&mut self.state, elements)
     }
 
     /// Allocate a Tuple from an ordered slice of VBC Values.

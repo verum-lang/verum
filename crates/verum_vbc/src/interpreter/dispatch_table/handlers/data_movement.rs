@@ -158,12 +158,12 @@ pub(in super::super) fn handle_loadt(
 
 fn load_const_sequence(state: &mut InterpreterState, value: &crate::const_sequence::ConstSequence) -> InterpreterResult<Value> {
     use crate::const_sequence::ConstSequence;
-    let elements = match value {
+    let elements: verum_common::List<Value> = match value {
         ConstSequence::Integers(values) => values.iter().copied().map(Value::from_i64).collect(),
         ConstSequence::Arrays(arrays) => arrays.iter().map(|array| load_const_sequence(state, array))
             .collect::<InterpreterResult<_>>()?,
     };
-    super::super::alloc_list_from_values(state, elements)
+    super::super::alloc_list_from_values(state, elements.as_slice())
 }
 
 pub(in super::super) fn handle_load_smalli(
