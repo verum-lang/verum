@@ -7,7 +7,6 @@
 //! - DeriveContext: Complete context for derive expansion
 //! - DeriveError: Error types for derive failures
 
-use verum_ast::Span;
 use verum_ast::decl::{
     FunctionBody, FunctionDecl, FunctionParam, FunctionParamKind, ImplDecl, ImplItem, ImplItemKind,
     ImplKind, Item, ItemKind, RecordField, TypeDecl, TypeDeclBody, Variant, VariantData,
@@ -15,8 +14,12 @@ use verum_ast::decl::{
 };
 use verum_ast::expr::{Block, Expr, ExprKind};
 use verum_ast::pattern::{FieldPattern, Pattern, PatternKind, VariantPatternData};
-use verum_ast::ty::{GenericParam, GenericParamKind, Ident, Path, PathSegment, Type, TypeKind};
-use verum_common::{List, Text};
+use verum_ast::ty::{
+    GenericParam, GenericParamKind, Ident, Path, PathSegment, Type, TypeBound, TypeBoundKind,
+    TypeKind, WhereClause, WherePredicate, WherePredicateKind,
+};
+use verum_ast::{Span, UnOp};
+use verum_common::{Heap, List, Text};
 
 /// Walk `ty` collecting any path-segment whose name matches a
 /// declared generic type-param (`param_names`). Recurses into
@@ -69,6 +72,70 @@ pub fn path_from_str(s: &str, span: Span) -> Path {
         .map(|part| PathSegment::Name(Ident::new(part, span)))
         .collect();
     Path::new(segments.into(), span)
+}
+
+/// Publish the protocol requirements of the stored components at their source
+/// locations. An implementation for a wrapper can have different bounds
+/// from an implementation for the type argument inside it.
+pub(super) fn component_conditions(
+    ctx: &DeriveContext,
+    protocol: &str,
+    carrier: impl Fn(&Type) -> &Type,
+) -> Option<WhereClause> {
+    let info = &ctx.type_info;
+    let mut predicates = ctx
+        .type_decl
+        .generic_where_clause
+        .as_ref()
+        .map(|clause| clause.predicates.clone())
+        .unwrap_or_default();
+    for field in info
+        .fields
+        .iter()
+        .chain(info.variants.iter().flat_map(|variant| &variant.fields))
+    {
+        predicates.push(field_obligation(carrier(&field.ty).clone(), protocol));
+    }
+    (!predicates.is_empty()).then(|| WhereClause::new(predicates, ctx.span))
+}
+
+pub(super) fn field_obligation(ty: Type, protocol: &str) -> WherePredicate {
+    let span = ty.span;
+    WherePredicate {
+        kind: WherePredicateKind::Type {
+            ty,
+            bounds: List::from_iter([protocol_bound(protocol, span)]),
+        },
+        span,
+    }
+}
+
+pub(super) fn protocol_bound(protocol: &str, span: Span) -> TypeBound {
+    TypeBound {
+        kind: TypeBoundKind::Protocol(path_from_str(protocol, span)),
+        span,
+    }
+}
+
+pub(super) fn reference(ty: Type, span: Span) -> Type {
+    Type::new(
+        TypeKind::Reference {
+            mutable: false,
+            inner: Heap::new(ty),
+        },
+        span,
+    )
+}
+
+pub(super) fn borrow(value: Expr) -> Expr {
+    let span = value.span;
+    Expr::new(
+        ExprKind::Unary {
+            op: UnOp::Ref,
+            expr: Heap::new(value),
+        },
+        span,
+    )
 }
 
 /// Information about a field in a struct/record

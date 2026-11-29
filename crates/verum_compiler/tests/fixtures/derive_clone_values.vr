@@ -1,0 +1,23 @@
+@no_implicit_prelude module core.base.protocols;
+public type Clone is protocol { fn clone(&self) -> Self; };
+type Stamp is { n:Int };
+implement Clone for Stamp { fn clone(&self)->Stamp { Stamp { n:self.n + 7 } } }
+@derive(Clone) type Tag is First | Last;
+@derive(Clone) type Envelope<T> is { item:T };
+@derive(Clone) type Packet is End | Data(Stamp) | Pair { left:Stamp, right:Stamp };
+fn duplicate<T:Clone>(v:&T)->T { v.clone() }
+fn read(p:&Packet)->Int { match p {
+    Packet.End => 0, Packet.Data(x) => x.n,
+    Packet.Pair { left, right } => 100 * left.n + right.n,
+} }
+fn probe()->Int {
+    let tag:Tag = duplicate(&Tag.Last);
+    let chosen = match tag { Tag.First => 0, Tag.Last => 1, };
+    let wrapped:Envelope<Stamp> = Envelope { item:Stamp {n:3} };
+    let a = duplicate(&wrapped);
+    let data:Packet = Packet.Data(Stamp {n:5});
+    let b = duplicate(&data);
+    let pair:Packet = Packet.Pair { left:Stamp {n:2}, right:Stamp {n:6} };
+    let c = duplicate(&pair);
+    chosen * 100000 + a.item.n * 1000 + read(&b) * 10 + read(&c)
+}

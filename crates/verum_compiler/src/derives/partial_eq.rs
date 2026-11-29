@@ -1,16 +1,17 @@
 //! Structural equality visits matching variant payloads and declared fields in source order.
 
-use super::common::{DeriveContext, path_from_str};
+use super::common::{
+    DeriveContext, borrow, component_conditions, field_obligation, protocol_bound, reference,
+};
 use super::{
     DeriveError, DeriveMacro, DeriveResult, binary_op, bool_lit, ident_expr, method_call, self_ref,
 };
 use verum_ast::decl::{Item, ItemKind, Visibility};
 use verum_ast::pattern::{MatchArm, Pattern, PatternKind};
 use verum_ast::ty::{
-    GenericArg, GenericParam, GenericParamKind, Ident, Path, Type, TypeBound, TypeBoundKind,
-    TypeKind, WhereClause, WherePredicate, WherePredicateKind,
+    GenericArg, GenericParam, GenericParamKind, Ident, Path, Type, TypeKind, WhereClause,
 };
-use verum_ast::{BinOp, Block, Expr, ExprKind, Span, Stmt, UnOp};
+use verum_ast::{BinOp, Block, Expr, ExprKind, Span, Stmt};
 use verum_common::{Heap, List};
 
 const PARTIAL_EQ: &str = "core.base.protocols.PartialEq";
@@ -52,7 +53,12 @@ impl DeriveMacro for DeriveEq {
         let comparison = DeriveContext::from_type_decl(&ctx.type_decl, ctx.type_decl.name.span)?;
         Ok(List::from_iter([
             comparison_impl(&comparison, true),
-            ctx.generate_impl_inner(EQ, List::new(), component_conditions(ctx, EQ), ctx.span),
+            ctx.generate_impl_inner(
+                EQ,
+                List::new(),
+                component_conditions(ctx, EQ, comparison_carrier),
+                ctx.span,
+            ),
         ]))
     }
     fn expand(&self, ctx: &DeriveContext) -> DeriveResult<Item> {
@@ -73,70 +79,6 @@ fn comparison_carrier(mut ty: &Type) -> &Type {
         ty = base;
     }
     ty
-}
-
-// Importers consult both declarations before the source owner is checked.
-// Require equality of the stored types, including wrappers that can implement
-// equality independently of their type arguments. Preserve the field's source
-// location so the checker can verify a recursive predicate against its owner.
-fn component_conditions(ctx: &DeriveContext, protocol: &str) -> Option<WhereClause> {
-    let info = &ctx.type_info;
-    let mut predicates = ctx
-        .type_decl
-        .generic_where_clause
-        .as_ref()
-        .map(|clause| clause.predicates.clone())
-        .unwrap_or_default();
-    for field in info
-        .fields
-        .iter()
-        .chain(info.variants.iter().flat_map(|variant| &variant.fields))
-    {
-        predicates.push(field_obligation(
-            comparison_carrier(&field.ty).clone(),
-            protocol,
-        ));
-    }
-    (!predicates.is_empty()).then(|| WhereClause::new(predicates, ctx.span))
-}
-
-fn field_obligation(ty: Type, protocol: &str) -> WherePredicate {
-    let span = ty.span;
-    WherePredicate {
-        kind: WherePredicateKind::Type {
-            ty,
-            bounds: List::from_iter([protocol_bound(protocol, span)]),
-        },
-        span,
-    }
-}
-
-fn protocol_bound(protocol: &str, span: Span) -> TypeBound {
-    TypeBound {
-        kind: TypeBoundKind::Protocol(path_from_str(protocol, span)),
-        span,
-    }
-}
-
-fn reference(ty: Type, span: Span) -> Type {
-    Type::new(
-        TypeKind::Reference {
-            mutable: false,
-            inner: Heap::new(ty),
-        },
-        span,
-    )
-}
-
-fn borrow(value: Expr) -> Expr {
-    let span = value.span;
-    Expr::new(
-        ExprKind::Unary {
-            op: UnOp::Ref,
-            expr: Heap::new(value),
-        },
-        span,
-    )
 }
 
 fn compare(helper: &str, field: &Type, left: Expr, right: Expr, span: Span) -> Expr {
@@ -320,7 +262,7 @@ fn comparison_impl(ctx: &DeriveContext, total: bool) -> Item {
     ctx.generate_impl_inner(
         PARTIAL_EQ,
         List::from_iter([method]),
-        component_conditions(ctx, if total { EQ } else { PARTIAL_EQ }),
+        component_conditions(ctx, if total { EQ } else { PARTIAL_EQ }, comparison_carrier),
         span,
     )
 }
