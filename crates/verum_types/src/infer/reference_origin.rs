@@ -2267,40 +2267,19 @@ impl TypeChecker {
     fn retain_slot_payload_at(
         &mut self, destination: RecordReceiver, value: &Expr, element: &Type, span: verum_ast::Span,
     ) -> crate::Result<bool> {
-        // Installing a slot does not read any other slot. An earlier unknown
-        // write keeps its evidence boundary until the contents are observed.
-        if self.carries_stored_loan(element)
-            && !self
-                .ctx
-                .env
-                .storage_has_payload_origins(destination.binding)
-        {
-            return Ok(false);
-        }
-        let incoming = if self.carries_stored_loan(element) {
-            let Some(origins) = self.observed_operand_origins(value) else {
-                return Ok(false);
-            };
-            // A missing proof of generic payload origins cannot license a
-            // previously unknown write simply because no loan was observed.
-            if !self.observed_known_owned_payload(value) {
-                return Ok(false);
-            }
-            origins
-        } else {
-            List::new()
-        };
-        let Some(region) = self.ctx.env.storage_loan_region(destination.binding) else {
-            return Ok(false);
-        };
-        self.check_input_storage_retention(&incoming, &destination, span)?;
-        self.retain_origins_in_region(&incoming, region, span)?;
-        self.refinement_evidence
-            .invalidate_write(std::slice::from_ref(&destination));
-        Ok(self
-            .ctx
-            .env
-            .insert_owned_slot_origins(&destination, &incoming))
+        // Appending has a proven write destination even when the incoming
+        // value's loans are incomplete. The uncertainty belongs to that slot,
+        // just as for a checked store. It cannot turn the argument into an
+        // arbitrary callback that may rewrite the caller's other bindings.
+        let carries = self.carries_stored_loan(element);
+        let mut incoming = List::new();
+        if carries { self.collect_evaluated_operand_origins(value, &mut incoming); }
+        let complete = !carries || self.observed_known_owned_payload(value);
+        self.retain_addressed_store(
+            Some(List::from_iter([destination.clone()])), Some(&destination),
+            &incoming, complete, span,
+        )?;
+        Ok(true)
     }
 
     /// An unknown callee can store an incoming loan in each writable carrier.

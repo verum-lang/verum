@@ -1644,3 +1644,26 @@ fn discarded_positional_owners_use_their_instantiated_components() {
         assert!(found.iter().any(|error| error.contains("does not live long enough")), "{retired}: {found:?}");
     }
 }
+
+#[test]
+fn appending_an_opaque_return_cannot_invalidate_its_source_operand() {
+    let list = list_with_push();
+    let source = r#"
+        mount core.collections.list.List;
+        public type Duplicate is protocol { fn duplicate(&self) -> Self; };
+        fn ignore<T>(_value: &T) {}
+        fn keep<T: Duplicate>(value: T) -> Int {
+            let mut temporary: List<T> = [];
+            temporary.push(value.duplicate());
+            ignore(&value);
+            17
+        }
+    "#;
+    let found = registered_errors([("core.collections.list", list), ("consumer", source.into())]);
+    assert!(found.is_empty(), "{found:?}");
+    let escaping = format!("{source} fn escape<T: Duplicate>(value: T, out: &mut List<T>) {{
+        out.push(value.duplicate());
+    }}");
+    let refused = registered_errors([("core.collections.list", list_with_push()), ("consumer", escaping.into())]);
+    assert!(refused.iter().any(|e| e.contains("value") && e.contains("does not live long enough")), "{refused:?}");
+}
