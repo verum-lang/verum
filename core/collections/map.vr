@@ -1862,7 +1862,7 @@ implement<K: Hash + Eq, V> Index<K> for Map<K, V> {
 // Eq && Debug
 // =============================================================================
 
-implement<K: Hash + Eq + Debug, V: Eq + Debug> PartialEq for Map<K, V> {
+implement<K: Hash + Eq, V: PartialEq> PartialEq for Map<K, V> {
     fn eq(&self, other: &Map<K, V>) -> Bool {
         if self.len() != other.len() { return false; }
         let mut index = 0;
@@ -1882,13 +1882,9 @@ implement<K: Hash + Eq + Debug, V: Eq + Debug> PartialEq for Map<K, V> {
         }
         true
     }
-
-    fn ne(&self, other: &Map<K, V>) -> Bool {
-        !self.eq(other)
-    }
 }
 
-implement<K: Hash + Eq + Debug, V: Eq + Debug> Eq for Map<K, V> {}
+implement<K: Hash + Eq, V: Eq> Eq for Map<K, V> {}
 
 implement<K: Hash + Eq, V: Hash> Hash for Map<K, V> {
     fn hash(&self, hasher: &mut Hasher) {

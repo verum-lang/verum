@@ -1,0 +1,51 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: collections, map, equality
+mount core.collections.map.Map;
+mount core.base.protocols.{PartialEq, Eq, Hash, Hasher};
+
+type Key is { number: Int };
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Key) -> Bool { self.number == other.number }
+}
+implement Eq for Key {}
+implement Hash for Key {
+    fn hash(&self, hasher: &mut Hasher) { hasher.write_int(self.number); }
+}
+
+type Reading is { available: Bool, value: Int };
+
+implement PartialEq for Reading {
+    fn eq(&self, other: &Reading) -> Bool {
+        self.available && other.available && self.value == other.value
+    }
+}
+
+fn comparable<T: PartialEq>(a: &T, b: &T) -> Bool { a.eq(b) }
+fn total<T: Eq>(a: &T, b: &T) -> Bool { a.eq(b) }
+
+fn main() {
+    let mut left: Map<Key, Reading> = Map.new();
+    let mut right: Map<Key, Reading> = Map.new();
+    left.insert(Key { number: 1 }, Reading { available: true, value: 10 });
+    left.insert(Key { number: 2 }, Reading { available: true, value: 20 });
+    right.insert(Key { number: 2 }, Reading { available: true, value: 20 });
+    right.insert(Key { number: 1 }, Reading { available: true, value: 10 });
+    assert(comparable(&left, &right));
+
+    right.insert(Key { number: 1 }, Reading { available: true, value: 11 });
+    assert(!comparable(&left, &right));
+    right.remove(Key { number: 1 });
+    assert(!comparable(&left, &right));
+    right.insert(Key { number: 3 }, Reading { available: true, value: 10 });
+    assert(!comparable(&left, &right));
+    left.insert(Key { number: 1 }, Reading { available: false, value: 10 });
+    assert(!comparable(&left, &left));
+
+    let mut counts: Map<Key, Int> = Map.new();
+    counts.insert(Key { number: 4 }, 42);
+    assert(total(&counts, &counts));
+}
