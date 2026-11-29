@@ -126,7 +126,7 @@ public type TufKeyScheme is
     | RsassaPssSha256
     | Other(Text);
 
-@derive(Eq, Clone, Debug)
+@derive(PartialEq, Clone, Debug)
 public type TufKey is {
     /// Key type identifier as it appears on the wire.
     public(in core.security.tuf) keytype: TufKeyType,

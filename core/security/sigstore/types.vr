@@ -215,7 +215,7 @@ public type DsseBody is {
 // Common
 // =============================================================================
 
-@derive(Eq, Clone, Debug)
+@derive(PartialEq, Clone, Debug)
 public type EntryBody is
     | HashedRekord_(HashedRekordBody)
     | Intoto_(IntotoBody)

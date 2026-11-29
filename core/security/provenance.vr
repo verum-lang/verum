@@ -244,7 +244,7 @@ public fn statement_from_json(value: &JsonValue) -> Result<Statement, Text> {
 // All fields are typed; serialization is mechanical via
 // `slsa_provenance_to_json`.
 
-@derive(Eq, Clone, Debug)
+@derive(PartialEq, Clone, Debug)
 public type ResourceDescriptor is {
     name:    Maybe<Text>,
     uri:     Maybe<Text>,
@@ -253,7 +253,7 @@ public type ResourceDescriptor is {
     annotations: Map<Text, JsonValue>,
 };
 
-@derive(Eq, Clone, Debug)
+@derive(PartialEq, Clone, Debug)
 public type BuildDefinition is {
     /// Identifier for the build type — declares the schema of
     /// `external_parameters` + `internal_parameters`.
@@ -269,7 +269,7 @@ public type BuildDefinition is {
     resolved_dependencies: List<ResourceDescriptor>,
 };
 
-@derive(Eq, Clone, Debug)
+@derive(PartialEq, Clone, Debug)
 public type Builder is {
     /// Stable identifier for the builder service (URI).
     id: Text,
@@ -285,7 +285,7 @@ public type BuildMetadata is {
     finished_on:   Maybe<Rfc3339Time>,
 };
 
-@derive(Eq, Clone, Debug)
+@derive(PartialEq, Clone, Debug)
 public type RunDetails is {
     builder:   Builder,
     metadata:  BuildMetadata,
@@ -294,7 +294,7 @@ public type RunDetails is {
     byproducts: List<ResourceDescriptor>,
 };
 
-@derive(Eq, Clone, Debug)
+@derive(PartialEq, Clone, Debug)
 public type SlsaProvenance is {
     build_definition: BuildDefinition,
     run_details:      RunDetails,

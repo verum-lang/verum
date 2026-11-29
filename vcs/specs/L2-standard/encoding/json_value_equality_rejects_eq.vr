@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: encoding, json, equality
+// @expected-error: E405
+mount core.base.protocols.Eq;
+mount core.encoding.json.JsonValue;
+
+fn require_total<T: Eq>(value: &T) {}
+
+fn main() {
+    require_total(&JsonValue.JsonNull);
+}

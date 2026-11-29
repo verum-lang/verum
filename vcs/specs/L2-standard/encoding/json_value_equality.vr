@@ -1,0 +1,43 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: encoding, json, equality
+mount core.base.protocols.PartialEq;
+mount core.collections.map.Map;
+mount core.encoding.json.JsonValue;
+
+fn equal<T: PartialEq>(left: &T, right: &T) -> Bool { left.eq(right) }
+
+fn main() {
+    let exact = JsonValue.JsonInt(9007199254740992);
+    let adjacent = JsonValue.JsonInt(9007199254740993);
+    let binary = JsonValue.JsonFloat(9007199254740992.0);
+    assert(equal(&exact, &binary) && equal(&binary, &exact));
+    assert(!equal(&adjacent, &binary) && !equal(&binary, &adjacent));
+    assert(JsonValue.JsonInt(-9007199254740993) != JsonValue.JsonFloat(-9007199254740992.0));
+    assert(JsonValue.JsonInt(0) == JsonValue.JsonFloat(-0.0));
+    assert(JsonValue.JsonInt(3) != JsonValue.JsonFloat(3.5));
+    assert(JsonValue.JsonInt(-9223372036854775808) == JsonValue.JsonFloat(-9223372036854775808.0));
+    assert(JsonValue.JsonInt(9223372036854775807) != JsonValue.JsonFloat(9223372036854775808.0));
+    let nan = JsonValue.JsonFloat(Float.nan());
+    assert(!equal(&nan, &nan) && !equal(&nan, &JsonValue.JsonInt(0)));
+    assert(JsonValue.JsonBool(false) != JsonValue.JsonNull);
+    assert(JsonValue.JsonString("1") != JsonValue.JsonInt(1));
+
+    let mut left: Map<Text, JsonValue> = Map.new();
+    left.insert("a", JsonValue.JsonArray([JsonValue.JsonInt(1), JsonValue.JsonString("é")]));
+    left.insert("b", JsonValue.JsonBool(false));
+    let mut right: Map<Text, JsonValue> = Map.new();
+    right.insert("b", JsonValue.JsonBool(false));
+    right.insert("a", JsonValue.JsonArray([JsonValue.JsonFloat(1.0), JsonValue.JsonString("é")]));
+    let object = JsonValue.JsonObject(left);
+    assert(equal(&object, &JsonValue.JsonObject(right)));
+
+    let mut reversed: Map<Text, JsonValue> = Map.new();
+    reversed.insert("a", JsonValue.JsonArray([JsonValue.JsonString("é"), JsonValue.JsonFloat(1.0)]));
+    reversed.insert("b", JsonValue.JsonBool(false));
+    assert(!equal(&object, &JsonValue.JsonObject(reversed)));
+    let nested_nan = JsonValue.JsonArray([JsonValue.JsonArray([nan])]);
+    assert(!equal(&nested_nan, &nested_nan));
+}

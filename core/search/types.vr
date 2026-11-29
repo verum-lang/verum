@@ -46,7 +46,7 @@ mount encoding.json.JsonValue;
 /// A search document. The `id` field is the stable identifier the
 /// index uses for upsert / delete; the other fields are the indexed
 /// payload (full-text + facet attributes + sort attributes).
-@derive(Eq, Clone, Debug)
+@derive(PartialEq, Clone, Debug)
 public type Document is {
     public id:     Text,
     public fields: JsonValue,

@@ -57,6 +57,32 @@ public type JsonValue is
     | JsonArray(List<JsonValue>)
     | JsonObject(Map<Text, JsonValue>);
 
+// Both bounds are exact in binary64. The positive bound is the first
+// integer above Int.MAX, so the conversion below always fits in Int.
+fn json_int_float_equal(integer: Int, number: Float) -> Bool {
+    let limit = 9223372036854775808.0;
+    number >= -limit && number < limit && number.trunc() == number && (number as Int) == integer
+}
+
+/// Compare JSON numbers by value, arrays in order and objects by their members.
+/// A directly constructed JsonFloat containing NaN compares unequal to itself.
+implement PartialEq for JsonValue {
+    fn eq(&self, other: &JsonValue) -> Bool {
+        match (self, other) {
+            (JsonValue.JsonNull, JsonValue.JsonNull) => true,
+            (JsonValue.JsonBool(a), JsonValue.JsonBool(b)) => *a == *b,
+            (JsonValue.JsonInt(a), JsonValue.JsonInt(b)) => *a == *b,
+            (JsonValue.JsonFloat(a), JsonValue.JsonFloat(b)) => *a == *b,
+            (JsonValue.JsonInt(a), JsonValue.JsonFloat(b)) => json_int_float_equal(*a, *b),
+            (JsonValue.JsonFloat(a), JsonValue.JsonInt(b)) => json_int_float_equal(*b, *a),
+            (JsonValue.JsonString(a), JsonValue.JsonString(b)) => a.eq(b),
+            (JsonValue.JsonArray(a), JsonValue.JsonArray(b)) => a.eq(b),
+            (JsonValue.JsonObject(a), JsonValue.JsonObject(b)) => a.eq(b),
+            _ => false,
+        }
+    }
+}
+
 // Note: prior `pub type Json is JsonValue` alias removed —
 // the user-facing name `Json` is reserved for the framework extractor
 // `core.net.weft.json_extractor.Json<T>` per net-framework spec §5.3.
