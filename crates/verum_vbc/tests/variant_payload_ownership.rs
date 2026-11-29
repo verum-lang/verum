@@ -465,6 +465,77 @@ fn a_condition_transfers_a_producer_owned_generic_field() {
 }
 
 #[test]
+fn an_owned_record_returned_by_a_conditional_pattern_survives_its_shell() {
+    run(r#"
+        mount core.base.protocols.Drop;
+        type Record is { number: Int };
+        type Slot is Filled(Record) | Empty;
+        fn count(delta: Int) -> Int {
+            static mut DROPS: Int = 0;
+            DROPS += delta;
+            DROPS
+        }
+        implement Drop for Record {
+            fn drop(&mut self) { let _ = count(self.number); }
+        }
+        fn wrap(n: Int) -> Slot { Slot.Filled(Record { number: n }) }
+        fn positive(item: &Record) -> Bool { item.number > 0 }
+        fn direct(n: Int) -> Record {
+            if let Slot.Filled(item) = wrap(n) { return item; }
+            panic("missing direct field")
+        }
+        fn guarded(n: Int) -> Record {
+            if let Slot.Filled(item) = wrap(n) && positive(&item) { return item; }
+            panic("missing guarded field")
+        }
+        fn tail(n: Int) -> Record {
+            if let Slot.Filled(item) = wrap(n) { item } else { panic("missing tail field") }
+        }
+        fn probe() -> Int {
+            {
+                let out = direct(7);
+                if count(0) != 0 || out.number != 7 { return -1; }
+            }
+            if count(0) != 7 { return -2; }
+            {
+                let out = guarded(11);
+                if count(0) != 18 || out.number != 11 { return -3; }
+            }
+            if count(0) != 29 { return -4; }
+            let out = tail(44);
+            out.number + 29
+        }
+    "#);
+}
+
+#[test]
+fn returning_an_observed_exclusive_pattern_field_requires_its_owner() {
+    for guard in [" && positive(&item)", ""] {
+        let shell_drop = if guard.is_empty() {
+            "implement Drop for Slot { fn drop(&mut self) {} }"
+        } else {
+            ""
+        };
+        let source = format!(r#"
+            mount core.base.protocols.Drop;
+            type affine Ticket is {{ number: Int }};
+            type Slot is Filled(Ticket) | Empty;
+            {shell_drop}
+            fn wrap() -> Slot {{ Slot.Filled(Ticket {{ number: 1 }}) }}
+            fn positive(item: &Ticket) -> Bool {{ item.number > 0 }}
+            fn take() -> Ticket {{
+                if let Slot.Filled(item) = wrap(){guard} {{ return item; }}
+                panic("empty")
+            }}
+        "#);
+        for unit in [false, true] {
+            let error = compile(&source, unit).expect_err("the sum still owns this ticket");
+            assert!(error.to_string().contains("still owned by the scrutinee"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn a_condition_preserves_a_field_observed_by_its_guard_or_subject_destructor() {
     let prefix = r#"
         mount core.base.protocols.Drop;

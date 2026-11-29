@@ -106,8 +106,8 @@ impl VbcCodegen {
         self.compile_pattern_bind_from_expr(pattern, subject.register, expr)?;
         self.exit_scrutinee_type_for_bind(previous);
 
-        // Only a direct, exclusive or type-parameter field of a shell without user Drop can
-        // change owners. References and nested patterns stay with the subject.
+        // A direct owned field can outlive its temporary shell, including an
+        // unrestricted record with storage of its own.
         if subject
             .declared
             .as_ref()
@@ -146,7 +146,7 @@ impl VbcCodegen {
                                 ) || fact
                                     .declaration_type
                                     .as_ref()
-                                    .is_some_and(TypeRef::is_generic))
+                                    .is_some_and(|ty| self.declaration_requires_drop(ty)))
                         })
                     && let Some(reads) = self.ctx.registers.observe_binding_lookups(name.as_str())
                 {

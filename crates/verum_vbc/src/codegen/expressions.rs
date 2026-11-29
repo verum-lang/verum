@@ -1849,7 +1849,13 @@ impl VbcCodegen {
         // A leaf supplies ownership once, while its binding is in scope.
         // Parentheses and control flow forward demand to that leaf.
         let persistent = Self::named_place_binding(expr).is_some_and(|name| self.static_place_slot(name).is_some());
-        let projection = matches!(expr.kind, ExprKind::Field { .. } | ExprKind::TupleIndex { .. }
+        // A by-value pattern name still projects its scrutinee until its field
+        // has been acquired. Returning that projection must outlive the shell.
+        let pattern_projection = demand.is_callable_return() && Self::named_place_binding(expr)
+            .and_then(|name| self.ctx.lookup_var(name))
+            .is_some_and(|binding| binding.reg == reg
+                && binding.pattern_alias == Some(super::registers::PatternAlias::Scrutinee));
+        let projection = pattern_projection || matches!(expr.kind, ExprKind::Field { .. } | ExprKind::TupleIndex { .. }
             | ExprKind::Index { .. } | ExprKind::Unary { op: UnOp::Deref, .. });
         let branch = matches!(demand, ResultDemand::Branch { .. });
         if ((projection || persistent) && (branch || demand.is_callable_return()))
