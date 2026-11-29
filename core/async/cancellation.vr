@@ -303,8 +303,8 @@ implement CancellationFlag {
             let list = replace(&mut *wg, List.new());
             list
         };
-        for entry in waiters_drained {
-            entry.waker.wake();
+        for WaiterEntry { waker, .. } in waiters_drained.into_iter() {
+            waker.wake();
         }
 
         // Drain callbacks.
@@ -344,8 +344,8 @@ implement CancellationFlag {
 
         if previous_id != 0 {
             let wg = self.waiters.lock().unwrap_or_else(|p| p.into_inner());
-            for entry in wg.iter() {
-                if entry.id == previous_id && entry.waker.will_wake(waker) {
+            for i in range(0, wg.len()) {
+                if wg[i].id == previous_id && wg[i].waker.will_wake(waker) {
                     return previous_id;
                 }
             }
@@ -360,19 +360,16 @@ implement CancellationFlag {
             return 0;
         }
 
-        let mut existing_index: Maybe<Int> = Maybe.None;
-        for (index, entry) in wg.iter().enumerate() {
-            if entry.id == previous_id {
-                existing_index = Maybe.Some(index);
-                break;
+        if previous_id != 0 {
+            for index in range(0, wg.len()) {
+                if wg[index].id == previous_id {
+                    let next = WaiterEntry { id: previous_id, waker: replacement };
+                    let previous: WaiterEntry = replace(&mut wg[index], next);
+                    drop(wg);
+                    drop(previous);
+                    return previous_id;
+                }
             }
-        }
-        if let Maybe.Some(index) = existing_index {
-            let entry: &mut WaiterEntry = wg.get_mut(index).unwrap();
-            let previous = replace(&mut entry.waker, replacement);
-            drop(wg);
-            drop(previous);
-            return previous_id;
         }
 
         let id = self.next_id.fetch_add(1, MemoryOrdering.Relaxed);
@@ -383,17 +380,13 @@ implement CancellationFlag {
     fn deregister_waiter(&self, id: RegistrationId) {
         if id == 0 { return; }
         let mut wg = self.waiters.lock().unwrap_or_else(|p| p.into_inner());
-        let mut existing_index: Maybe<Int> = Maybe.None;
-        for (index, entry) in wg.iter().enumerate() {
-            if entry.id == id {
-                existing_index = Maybe.Some(index);
-                break;
+        for index in range(0, wg.len()) {
+            if wg[index].id == id {
+                let removed: WaiterEntry = wg.remove(index);
+                drop(wg);
+                drop(removed);
+                return;
             }
-        }
-        if let Maybe.Some(index) = existing_index {
-            let removed = wg.remove(index);
-            drop(wg);
-            drop(removed);
         }
     }
 
@@ -666,9 +659,7 @@ implement CancellationTokenSource {
     /// this source's token fires with `ParentCancelled`.
     /// This source can still be cancelled independently.
     public fn linked_to(parent: &CancellationToken) -> CancellationTokenSource {
-        let src = CancellationTokenSource.new();
-        parent.inner.attach_child(src.token.inner.downgrade());
-        src
+        parent.child_source()
     }
 
     /// Handle out a fresh observer token. Cloning is O(1).
