@@ -17,12 +17,13 @@
 // =============================================================================
 
 mount core.database.mysql.auth.caching_sha2.{
-    CachingSha2State, FullAuthError,
+    CachingSha2State, FullAuthError, ServerPubkeyCache,
     CsFastAuthOk, CsFullAuthRequired, CsFailed,
     FaePemDecode, FaeDerDecode, FaeNotRsaKey, FaeOaep,
     classify_auth_more, make_cleartext_password,
     FULL_AUTH_REQUEST_PUBKEY,
 };
+mount core.security.sig.rsa.RsaPublicKey;
 
 // =============================================================================
 // Section 1: CachingSha2State 3-variant
@@ -204,6 +205,22 @@ fn test_full_auth_error_der_disjoint_from_not_rsa() {
     let nr: FullAuthError = FaeNotRsaKey;
     assert(de is FaeDerDecode && !(de is FaeNotRsaKey));
     assert(nr is FaeNotRsaKey && !(nr is FaeDerDecode));
+}
+
+@test
+fn a_cached_key_outlives_replacement_and_invalidation() {
+    let mut cache = ServerPubkeyCache.new();
+    cache.insert("one", RsaPublicKey.new([1_u8, 2_u8], [3_u8]));
+    cache.insert("two", RsaPublicKey.new([4_u8], [3_u8]));
+    let saved = cache.lookup(&"one").unwrap();
+    cache.insert("one", RsaPublicKey.new([5_u8, 6_u8, 7_u8], [3_u8]));
+    assert_eq(cache.len(), 2);
+    assert_eq(cache.lookup(&"one").unwrap().modulus_bytes(), 3);
+    assert(cache.invalidate(&"one"));
+    assert(!cache.invalidate(&"one"));
+    assert(cache.lookup(&"one").is_none());
+    assert_eq(cache.lookup(&"two").unwrap().modulus_bytes(), 1);
+    assert_eq(saved.modulus_bytes(), 2);
 }
 
 fn main() {}

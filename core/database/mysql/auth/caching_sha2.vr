@@ -308,17 +308,12 @@ implement ServerPubkeyCache {
         ServerPubkeyCache { entries: List.new() }
     }
 
-    /// Look up by server-host. Returns a clone of the cached
-    /// `RsaPublicKey` on hit (cheap — `RsaPublicKey { n, e }` is
-    /// two `List<Byte>` clones, ~512 bytes total for RSA-2048).
+    /// Return a separately owned copy of the cached key for this host.
     public fn lookup(&self, server_host: &Text) -> Maybe<RsaPublicKey> {
         let mut i: Int = 0;
         while i < self.entries.len() as Int {
             if self.entries[i].server_host == *server_host {
-                return Maybe.Some(RsaPublicKey {
-                    n: self.entries[i].pubkey.n.clone(),
-                    e: self.entries[i].pubkey.e.clone(),
-                });
+                return Maybe.Some(self.entries[i].pubkey.clone());
             }
             i = i + 1;
         }
@@ -347,33 +342,15 @@ implement ServerPubkeyCache {
     /// freshly-built full_auth response (the cached pubkey is
     /// presumed stale).
     public fn invalidate(&mut self, server_host: &Text) -> Bool {
-        let mut victim: Int = -1;
         let mut i: Int = 0;
         while i < self.entries.len() as Int {
             if self.entries[i].server_host == *server_host {
-                victim = i;
-                break;
+                self.entries.swap_remove(i);
+                return true;
             }
             i = i + 1;
         }
-        if victim < 0 { return false; }
-        let n = self.entries.len() as Int;
-        let mut new_entries: List<ServerPubkeyEntry> = List.with_capacity(n - 1);
-        let mut k: Int = 0;
-        while k < n {
-            if k != victim {
-                new_entries.push(ServerPubkeyEntry {
-                    server_host: self.entries[k].server_host.clone(),
-                    pubkey: RsaPublicKey {
-                        n: self.entries[k].pubkey.n.clone(),
-                        e: self.entries[k].pubkey.e.clone(),
-                    },
-                });
-            }
-            k = k + 1;
-        }
-        self.entries = new_entries;
-        true
+        false
     }
 
     public fn len(&self) -> Int { self.entries.len() as Int }
