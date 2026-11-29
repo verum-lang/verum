@@ -150,4 +150,24 @@ fn test_is_bool_false_for_other() {
     assert_eq(is_bool(&v), false);
 }
 
+@test
+fn tagged_clone_owns_its_payload() {
+    let source = ConfigValue.ConfigTagged("tag", Heap.new(ConfigValue.ConfigString("original")));
+    let duplicate = source.clone();
+    match source {
+        ConfigValue.ConfigTagged(_, mut inner) => { *inner.as_mut() = ConfigValue.ConfigInt(7); },
+        _ => panic("expected tag"),
+    };
+    match duplicate {
+        ConfigValue.ConfigTagged(name, inner) => {
+            assert(name == "tag");
+            match *inner.as_ref() {
+                ConfigValue.ConfigString(text) => assert(text == "original"),
+                _ => panic("shared clone payload"),
+            };
+        },
+        _ => panic("clone lost tag"),
+    };
+}
+
 fn main() {}

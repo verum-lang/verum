@@ -79,6 +79,7 @@ mount time.duration.{Duration};
 // **Key ordering.** `ConfigTable` is a `Map<Text, ConfigValue>` whose
 // iteration order is **insertion order** by Verum stdlib convention — this
 // preserves the source-text key order for round-trip fidelity.
+@derive(Clone)
 public type ConfigValue is
       ConfigNull
     | ConfigBool(Bool)
