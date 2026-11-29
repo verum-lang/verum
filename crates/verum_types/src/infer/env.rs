@@ -1534,6 +1534,21 @@ impl TypeChecker {
         self.type_contains_affine_impl(ty, &mut std::collections::HashSet::new())
     }
 
+    /// A stored managed or checked mutable reference transfers exclusive
+    /// access to its referent when the enclosing value changes owners.
+    pub(super) fn is_exclusive_owned_component(&self, ty: &Type) -> bool {
+        let exclusive = |ty: &Type| matches!(ty,
+            Type::Reference { mutable: true, .. } | Type::CheckedReference { mutable: true, .. });
+        if exclusive(ty) { return true; }
+        let transparent = matches!(ty, Type::Refined { .. } | Type::CapabilityRestricted { .. })
+            || self.conversion_nominal_head(ty).is_some_and(|(name, _)| self.ctx.type_aliases.contains_key(&name));
+        transparent && self.place_reference_head(ty, Span::dummy()).is_ok_and(|head| exclusive(&head))
+    }
+
+    fn owned_component_contains_affine(&self, ty: &Type, visited: &mut std::collections::HashSet<Text>) -> bool {
+        self.is_exclusive_owned_component(ty) || self.type_contains_affine_impl(ty, visited)
+    }
+
     fn type_contains_affine_impl(
         &self,
         ty: &Type,
@@ -1603,14 +1618,14 @@ impl TypeChecker {
             }
             Type::Tuple(types) => types
                 .iter()
-                .any(|t| self.type_contains_affine_impl(t, visited)),
+                .any(|t| self.owned_component_contains_affine(t, visited)),
             Type::Record(fields) => fields
                 .values()
-                .any(|t| self.type_contains_affine_impl(t, visited)),
+                .any(|t| self.owned_component_contains_affine(t, visited)),
             Type::Variant(variants) => variants
                 .values()
-                .any(|t| self.type_contains_affine_impl(t, visited)),
-            Type::Array { element, .. } => self.type_contains_affine_impl(element, visited),
+                .any(|t| self.owned_component_contains_affine(t, visited)),
+            Type::Array { element, .. } => self.owned_component_contains_affine(element, visited),
             Type::Slice { element } => self.type_contains_affine_impl(element, visited),
             // References retain access to a referent; they do not own it.
             // Their lifetimes and aliasing permissions are checked separately.
@@ -1635,9 +1650,9 @@ impl TypeChecker {
         {
             return carrier.owned_storage_parameters().iter().any(|position|
                 args.get(*position).is_none_or(|argument|
-                    self.type_contains_affine_impl(argument, visited)));
+                    self.owned_component_contains_affine(argument, visited)));
         }
-        args.iter().any(|argument| self.type_contains_affine_impl(argument, visited))
+        args.iter().any(|argument| self.owned_component_contains_affine(argument, visited))
     }
 
     /// Inspect the resolved type namespace without parsing or inventing a signature.
@@ -1888,7 +1903,7 @@ impl TypeChecker {
     ) -> Result<()> {
         // Check if the field type is affine or contains affine types
         // Use type_contains_affine which does a deep check with cycle detection
-        if self.affine_tracker.is_type_affine(field_ty) || self.type_contains_affine(field_ty) {
+        if self.owned_component_contains_affine(field_ty, &mut std::collections::HashSet::new()) {
             self.affine_tracker
                 .use_field_value(var_name, field_name, span)?;
         }
@@ -2233,44 +2248,15 @@ impl TypeChecker {
     }
 
     fn infer_field_operand(&mut self, expr: &Expr) -> Result<InferResult> {
-        use verum_ast::expr::ExprKind;
-
-        // For simple paths, skip the full initialization check - the caller handles field-specific checks
-        if let ExprKind::Path(path) = &expr.kind {
-            if path.segments.len() == 1 {
-                if let verum_ast::ty::PathSegment::Name(id) = &path.segments[0] {
-                    let name = id.name.as_str();
-                    // Just look up the type without initialization checking
-                    if let Some(scheme) = self.ctx.env.lookup(name) {
-                        let ty = scheme.instantiate();
-
-                        // CRITICAL: Apply unifier to resolve type variables
-                        // When we have `wrapper: Wrapper<τ59>` and τ59 was unified with Text,
-                        // we need to return `Wrapper<Text>` so field access works correctly.
-                        let resolved_ty = self.unifier.apply(&ty);
-                        // For GAT/HKT types: if the resolved type contains TypeApp projections,
-                        // normalize to reduce them (e.g., C.Item<T> → List<Int> after C and T
-                        // have been unified with concrete types).
-                        let resolved_ty = if Self::contains_type_app(&resolved_ty) {
-                            self.normalize_type(&resolved_ty)
-                        } else {
-                            resolved_ty
-                        };
-
-                        // Check affine usage - detect use after move
-                        // Spec: L0-critical/reference_system/value_transfer - Affine type safety
-                        // Field access BORROWS the value rather than consuming it.
-                        // This allows multiple field accesses on the same affine value:
-                        //  assert(handle.id == 1);
-                        //  assert(handle.name == "resource");
-                        // Only full value transfer (let x = handle) consumes the value.
-                        self.affine_tracker.borrow_value(name, expr.span)?;
-
-                        return Ok(InferResult::new(resolved_ty.into_expression_type()));
-                    }
-                    // Fall through to full synth_expr for module lookups
-                }
-            }
+        if let Some(name) = super::write_places::lexical_place_root(expr)
+            && let Some(scheme) = self.ctx.env.lookup(name)
+        {
+            // Selecting a field only borrows its root. The caller checks the
+            // actual projection, including initialization and partial moves.
+            let resolved = self.unifier.apply(&scheme.instantiate());
+            let ty = if Self::contains_type_app(&resolved) { self.normalize_type(&resolved) } else { resolved };
+            self.affine_tracker.borrow_value(name, expr.span)?;
+            return Ok(InferResult::new(ty.into_expression_type()));
         }
 
         self.synth_place_use(expr, super::expr::PlaceUse::Operand)

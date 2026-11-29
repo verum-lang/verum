@@ -517,6 +517,14 @@ fn a_checked_slot_read_transfers_existing_loans_without_borrowing_its_local_owne
             None,
         ),
         (
+            "type Cursor<T> is {public items:List<T>}; unsafe fn extract<T>(source:Cursor<T>)->T {unsafe {read_slot(&source.items,0)}}",
+            None,
+        ),
+        (
+            "type Cursor<T> is {public items:List<T>}; unsafe fn leak()->&Int {let local=19; let values:List<&Int> = [&local]; let source=Cursor{items:values}; unsafe {read_slot(&source.items,0)}}",
+            Some("local"),
+        ),
+        (
             "unsafe fn move_slot<T>(items:List<T>,mut out:List<T>)->List<T> {unsafe {put(&mut out,0,read_slot(&items,0));} out}",
             None,
         ),
@@ -1336,5 +1344,61 @@ fn a_repeatable_mapper_cannot_duplicate_its_captured_exclusive_reference() {
             fn pass(a:&mut Int,b:&mut Int)->List<&mut Int> {{both(a,b,|p| p)}}
             fn observe(cell:&mut Int)->List<Int> {{both(1,2,|n| *cell+n)}}").into()),
     ]);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_consuming_generic_method_transfers_loans_in_its_receiver() {
+    let list = list_with_push();
+    let declarations = "mount core.collections.list.List;
+        type Source is protocol {type Item; fn read(self)->Self.Item;};
+        type Borrowed is {public value:&Int};
+        implement Source for Borrowed {type Item=&Int; fn read(self)->&Int {self.value}}
+        fn take_one<T,S:Source<Item=T>>(source:S)->List<T> {
+            let mut out:List<T> = []; out.push(source.read()); out
+        }";
+    for (body, expected) in [
+        ("fn good(input:&Int)->List<&Int>{take_one(Borrowed{value:input})}", None),
+        ("fn bad()->List<&Int>{let local=5;take_one(Borrowed{value:&local})}", Some("local")),
+    ] {
+        let found = registered_errors([
+            ("core.collections.list", list.clone()),
+            ("consumer", format!("{declarations} {body}").into()),
+        ]);
+        match expected {
+            None => assert!(found.is_empty(), "{found:?}"),
+            Some(name) => assert!(found.iter().any(|error| error.contains(name) && error.contains("does not live long enough")), "{found:?}"),
+        }
+    }
+    let wrong = registered_errors([
+        ("core.collections.list", list),
+        ("consumer", format!("{declarations} fn wrong(input:&Int)->List<Bool>{{take_one(Borrowed{{value:input}})}}").into()),
+    ]);
+    assert!(!wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn returning_an_exclusive_field_consumes_that_part_of_its_owner() {
+    let declarations = "type Maybe<T> is None | Some(T); type Result<T,E> is Ok(T) | Err(E); type Cursor is { public cell: &mut Int, public shared: &Int };";
+    for body in [
+        "fn bad(c: Cursor)->(&mut Int,Cursor){(c.cell,c)}",
+        "implement Cursor { fn bad(self)->(&mut Int,Cursor){(self.cell,self)} }",
+        "implement Cursor { fn bad(self)->(&mut Int,Cursor){let extracted=self.cell; (extracted,self)} }",
+        "implement Cursor { fn bad(self)->(Maybe<&mut Int>,Cursor){(Maybe.Some(self.cell),self)} }",
+        "implement Cursor { fn bad(self)->Maybe<(Result<&mut Int,Int>,Cursor)>{Maybe.Some((Result.Ok(self.cell),self))} }",
+    ] {
+        let found = registered_errors([("consumer", format!("{declarations} {body}").into())]);
+        assert!(found.iter().any(|e| e.contains("moved") && e.contains("cell")), "{body}: {found:?}");
+    }
+    let alias = registered_errors([("consumer", "type Loan is &mut Int;
+        type Cursor is { public cell: Loan };
+        fn bad(c:Cursor)->(Loan,Cursor){(c.cell,c)}".into())]);
+    assert!(alias.iter().any(|e| e.contains("moved") && e.contains("cell")), "{alias:?}");
+    let found = registered_errors([("consumer", format!("{declarations}
+        implement Cursor {{
+            fn shared(self)->(&Int,Cursor){{(self.shared,self)}}
+            fn consume(self)->&mut Int{{self.cell}}
+            fn reborrow(&mut self)->&mut Int{{&mut *self.cell}}
+        }}").into())]);
     assert!(found.is_empty(), "{found:?}");
 }

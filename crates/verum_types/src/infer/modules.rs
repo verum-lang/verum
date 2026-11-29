@@ -10583,6 +10583,9 @@ impl TypeChecker {
                             .env
                             .insert("self", TypeScheme::mono(param_ty.clone()));
                         self.ctx.env.set_binding_loan_region("self", self.borrow_tracker.scope_depth());
+                        if self.type_contains_affine(&param_ty) {
+                            self.affine_tracker.bind_container("self", param_ty.clone(), param.span);
+                        }
                         self.bind_parameter_origin("self", &param_ty, param.span)?;
                         if matches!(param.kind, FunctionParamKind::SelfValueMut | FunctionParamKind::SelfOwnMut) {
                             self.ctx.env.mark_mutable_place("self");
@@ -17302,10 +17305,16 @@ impl TypeChecker {
                 }
             }
             tc.type_registry.record_receiver_kind(span, kind);
-            tc.observe_call_result_origins(
-                span, &result.ty, args, parameters, None,
-                Some((receiver, kind.is_none_or(|kind| kind.meta().is_borrowed))), precise_origins,
-            )?;
+            let consumed_parameter = precise_origins.is_none() && args.is_empty()
+                && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
+                && borrowed_deref_target.is_none()
+                && tc.observe_consumed_parameter_result(span, receiver, &result.ty);
+            if !consumed_parameter {
+                tc.observe_call_result_origins(
+                    span, &result.ty, args, parameters, None,
+                    Some((receiver, kind.is_none_or(|kind| kind.meta().is_borrowed))), precise_origins,
+                )?;
+            }
             if !preserves_input_payloads {
                 let appended = borrowed_deref_target.is_none()
                     && kind.is_some_and(|kind| kind.meta().is_borrowed && kind.meta().allows_mutation)
@@ -17318,7 +17327,9 @@ impl TypeChecker {
                         tc.invalidate_input_referent_refinements(std::iter::once(receiver));
                         None
                     } else { borrow };
-                    tc.retain_possible_call_writes(args, parameters, None, receiver_writes)?;
+                    // Its stack slot moves, but a consumed receiver can still
+                    // write through capabilities stored inside the value.
+                    tc.retain_possible_call_writes(args, parameters, consumed_parameter.then_some(receiver), receiver_writes)?;
                 }
             }
             Ok(result)

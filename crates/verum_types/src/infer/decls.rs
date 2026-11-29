@@ -8460,9 +8460,9 @@ impl TypeChecker {
                 self.affine_tracker.use_index_value(name.name.as_str(), *index as usize, arg.span)?;
             }
             // Extract the variable name from the argument expression
-            if let ExprKind::Path(path) = &place.kind && let Some(ident) = path.as_ident() {
-                let name = &ident.name;
-                self.check_borrowed_move(name, &resolved_param, arg.span)?;
+            if let Some(root) = super::write_places::lexical_place_root(place) {
+                let name = Text::from(root);
+                self.check_borrowed_move(&name, &resolved_param, arg.span)?;
                 // Check if this variable is affine and consume it
                 if self.affine_tracker.is_affine_binding(name.as_str()) {
                     self.affine_tracker.use_value(name.as_str(), arg.span)?;

@@ -831,6 +831,24 @@ impl TypeChecker {
             !self.carries_stored_loan(&ty) || self.observed_known_owned_payload(value))
     }
 
+    /// A bound method that consumes its only input cannot lend its local
+    /// receiver slot. The result may retain every loan already in that input.
+    pub(super) fn observe_consumed_parameter_result(
+        &mut self, span: verum_ast::Span, receiver: &Expr, result: &Type,
+    ) -> bool {
+        let Some(Type::Var(parameter)) = self.observed_operand_type(receiver) else { return false; };
+        if !self.unifier.is_rigid(parameter) || !self.carries_stored_loan(result)
+            || !self.observed_known_owned_payload(receiver)
+            || !matches!(self.type_registry.lookup_call_target(span),
+                Some(Type::Function { params, contexts, .. }) if params.is_empty()
+                    && contexts.as_ref().is_none_or(|contexts| contexts.is_empty()))
+        { return false; }
+        let mut origins = List::new();
+        self.collect_evaluated_operand_origins(receiver, &mut origins);
+        self.record_owned_value_origins(span, Some(origins), true);
+        true
+    }
+
     /// Aggregate fields are evaluated individually, before later fields can
     /// replace the places from which earlier field values were copied.
     pub(super) fn observe_aggregate_result_origins(&mut self, value: &Expr, ty: &Type) {
@@ -1921,10 +1939,21 @@ impl TypeChecker {
             return Some(List::new());
         }
         if !self.check_payload_origin_observation(backing, span)
-            || !backing.fields.is_empty()
             || !self.ctx.env.storage_has_payload_origins(backing.binding)
         {
             return None;
+        }
+        if !backing.fields.is_empty() {
+            // An inline collection owns its elements. A field containing a
+            // reference to some other collection needs that referent's facts.
+            let [field] = backing.fields.as_slice() else { return None; };
+            let name = self.ctx.env.record_storage_name(backing.binding)?;
+            if self.ctx.env.record_source(&name, false)?.binding != backing.binding { return None; }
+            let record = self.record_conversion_head(&self.ctx.env.lookup(&name)?.ty);
+            let stored = self.lookup_field_type(&record, field)?;
+            let (carrier, [item]) = self.conversion_nominal_head(&stored)? else { return None; };
+            self.declared_runtime_storage_carrier(&carrier)?;
+            if !self.types_equivalent(item, element) { return None; }
         }
         self.ctx.env.collection_element_origins(backing)
     }

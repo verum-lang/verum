@@ -165,6 +165,15 @@ impl TypeChecker {
                     parameter
                 };
                 checker.check_expr(arg, &parameter)?;
+                // A data constructor retains a reference argument by value.
+                // Moving an exclusive field out of an owned record prevents
+                // the same record from returning that capability a second time.
+                if checker.is_exclusive_owned_component(&checker.unifier.apply(&parameter))
+                    && let Some((root, field)) = Self::named_field_place(arg)
+                    && checker.affine_tracker.is_affine_binding(&root)
+                {
+                    checker.affine_tracker.use_field_value(&root, &field, arg.span)?;
+                }
             }
             Ok(())
         })?;

@@ -4205,6 +4205,15 @@ impl TypeChecker {
         Ok(InferResult::new(result_ty))
     }
 
+    fn use_affine_path(&mut self, name: &str, span: Span) -> Result<()> {
+        if !self.affine_tracker.is_affine_binding(name) { return Ok(()); }
+        if self.in_call_arg_context {
+            self.affine_tracker.borrow_value(name, span)
+        } else {
+            self.affine_tracker.use_value(name, span)
+        }
+    }
+
     /// Helper to infer type for a path expression.
     /// Extracted to reduce code duplication in iterative inference.
     fn infer_path_expr(&mut self, path: &Path, span: Span) -> Result<Type> {
@@ -4220,6 +4229,7 @@ impl TypeChecker {
                         if let Maybe::Some(ref self_ty) = self.current_self_type {
                             // Look up 'self' in the environment
                             if let Some(scheme) = self.ctx.env.lookup("self").cloned() {
+                                self.use_affine_path("self", span)?;
                                 let ty = self.instantiate_value_scheme(&scheme, span)?;
                                 return Ok(ty);
                             }
@@ -4296,13 +4306,7 @@ impl TypeChecker {
                 // Only affine types have move semantics. Regular types use copy semantics
                 // in Verum, so they can be used multiple times without being consumed.
                 // When in call/method receiver context, use borrow_value instead of use_value.
-                if self.affine_tracker.is_affine_binding(name) {
-                    if self.in_call_arg_context {
-                        self.affine_tracker.borrow_value(name, span)?;
-                    } else {
-                        self.affine_tracker.use_value(name, span)?;
-                    }
-                }
+                self.use_affine_path(name, span)?;
 
                 // If we're currently checking a constant and this is an imported constant,
                 // record the dependency for cycle detection.
@@ -6583,6 +6587,7 @@ impl TypeChecker {
                         if let Maybe::Some(ref self_ty) = self.current_self_type {
                             // Look up 'self' in the environment
                             if let Some(scheme) = self.ctx.env.lookup("self").cloned() {
+                                self.use_affine_path("self", expr.span)?;
                                 let ty = self.instantiate_value_scheme(&scheme, expr.span)?;
                                 return Ok(InferResult::new(ty));
                             }
