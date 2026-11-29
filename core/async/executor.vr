@@ -787,6 +787,9 @@ implement WorkerSlot {
 @thread_local
 static mut CURRENT_WORKER_ID: Int = 0;
 
+@thread_local
+static mut OWNER_TASKS: Maybe<LocalExecutor> = Maybe.None;
+
 // Per-thread runtime identity distinguishes equal slot numbers in different
 // pools, including a worker that drives a nested runtime on the same thread.
 @thread_local
@@ -1437,7 +1440,15 @@ implement AsyncRuntime {
             return ParkAction.Stop;
         }
 
-        let _wait = park_cv.wait_timeout(mu_guard, WORKER_PARK_TIMEOUT_NS);
+        let mut wait_ns = WORKER_PARK_TIMEOUT_NS;
+        if owner_has_tasks() {
+            if let Maybe.Some(deadline) = self.next_timer_deadline() {
+                let now = monotonic_nanos();
+                if deadline <= now { wait_ns = 0; }
+                else if deadline - now < wait_ns as UInt64 { wait_ns = (deadline - now) as Int; }
+            }
+        }
+        let _wait = park_cv.wait_timeout(mu_guard, wait_ns);
 
         self.decrement_parked_count();
         if self.shutdown.load(MemoryOrdering.Acquire) {
@@ -1919,6 +1930,7 @@ implement AsyncRuntime {
         // Tasks yield at .await points. The executor never preempts a task
         // mid-execution -- cooperation is required for fairness.
         loop {
+            drive_owner_tasks();
             // Increment tick counter
             self.tick_count.fetch_add(1, MemoryOrdering.Relaxed);
 
@@ -2172,8 +2184,9 @@ implement AsyncRuntime {
             };
             // A callback can register a new timer or resume another task.
             // Invoke it after releasing the queue and bound one drain to count.
-            match &due { Maybe.Some(entry) => entry.waker.wake_by_ref(), Maybe.None => return }
+            match &due { Maybe.Some(entry) => entry.waker.wake_by_ref(), Maybe.None => break }
         }
+        drive_owner_tasks();
     }
 
     /// Wake a task by ID (called by waker).
@@ -2215,6 +2228,7 @@ public fn block_on<F: Future>(future: F) -> F.Output {
     let mut fut = future;
 
     loop {
+        drive_owner_tasks();
         match fut.poll(&mut cx) {
             Poll.Ready(res) => return res,
             Poll.Pending => sleep_ns(50_000),
@@ -2279,42 +2293,69 @@ implement RuntimeBuilder {
 // LocalExecutor - Lightweight Single-Threaded Executor
 // =============================================================================
 
-/// A lightweight single-threaded executor for `!Send` futures.
-///
+type LocalTask is {
+    entry: Heap<TaskEntry>,
+    notified: Shared<AtomicBool>,
+};
 
-/// Unlike `AsyncRuntime`, `LocalExecutor` does not use Mutex-protected queues.
-/// All operations happen on a single thread, making it suitable for:
-/// - `!Send` futures (e.g., futures capturing `Rc` or raw pointers)
-/// - Minimal overhead when multi-threading is not needed
-/// - Embedding an executor inside a library without global state
-///
+implement Drop for LocalTask {
+    fn drop(&mut self) {
+        (self.entry.drop_fn)(self.entry.future_ptr);
+    }
+}
 
-/// # Design
-///
+// A timer or another thread can set the notification bit. Only the owning
+// executor has the future, its captures, and the authority to poll or drop it.
+type LocalWakeData is { notified: Shared<AtomicBool>, handles: AtomicInt };
 
-/// The executor maintains two lists:
-/// - `ready`: tasks that have been woken and need polling
-/// - `pending`: tasks waiting for external events
-///
+fn local_waker(notified: Shared<AtomicBool>) -> Waker {
+    let owner = Heap.new(LocalWakeData { notified, handles: AtomicInt.new(1) });
+    Waker.from_raw(RawWaker.new(owner.into_raw() as &unsafe Byte, LOCAL_WAKE_VTABLE))
+}
 
-/// Each call to `tick()` polls all ready tasks once. Tasks that return
-/// `Pending` are moved back to the pending list. Tasks that complete
-/// are dropped. Wakers move tasks from pending to ready.
-///
+unsafe fn local_wake_data(data: &unsafe Byte) -> &LocalWakeData {
+    // SAFETY: every live raw waker retains this allocation until its consuming wake or drop.
+    unsafe { @intrinsic("heap_slot_ref", data as &unsafe LocalWakeData) }
+}
 
-/// # Example
-/// ```verum
-/// let mut exec = LocalExecutor.new();
-/// exec.spawn_local(async { compute_something() });
-/// exec.spawn_local(async { compute_other() });
-/// // Drive all tasks to completion
-/// exec.run_until_complete();
-/// ```
+fn local_wake_clone(data: &unsafe Byte) -> RawWaker {
+    let owner = unsafe { local_wake_data(data) };
+    owner.handles.fetch_add(1, MemoryOrdering.Relaxed);
+    RawWaker.new(data, LOCAL_WAKE_VTABLE)
+}
+
+fn local_wake_by_ref(data: &unsafe Byte) {
+    let owner = unsafe { local_wake_data(data) };
+    owner.notified.store(true, MemoryOrdering.Release);
+}
+
+fn local_wake_drop(data: &unsafe Byte) {
+    let owner = unsafe { local_wake_data(data) };
+    if owner.handles.fetch_sub(1, MemoryOrdering.AcqRel) == 1 {
+        // SAFETY: the last waker owns the Heap created by local_waker.
+        drop(unsafe { Heap.from_raw(data as &unsafe mut LocalWakeData) });
+    }
+}
+
+fn local_wake(data: &unsafe Byte) {
+    local_wake_by_ref(data);
+    local_wake_drop(data);
+}
+
+static LOCAL_WAKE_VTABLE: RawWakerVTable = RawWakerVTable {
+    clone: local_wake_clone, wake: local_wake, wake_by_ref: local_wake_by_ref, drop: local_wake_drop,
+};
+
+/// A single-threaded executor for futures that can capture thread-local state.
+/// Each task is ready for its first poll at submission and for subsequent
+/// polls after its waker fires.
+/// A tick processes the current ready tasks, and leaves pending tasks owned
+/// by this executor until they are woken or the executor is dropped.
 public type LocalExecutor is {
     /// Tasks ready to be polled
-    ready: List<Heap<TaskEntry>>,
-    /// Tasks waiting for wakeup
-    pending: List<Heap<TaskEntry>>,
+    ready: List<LocalTask>,
+    /// Tasks waiting for their notification
+    pending: List<LocalTask>,
     /// Total polls performed
     polls: Int,
     /// Total tasks completed
@@ -2339,31 +2380,34 @@ implement LocalExecutor {
     /// be polled on the current thread.
     public fn spawn_local<F: Future>(&mut self, future: F) {
         let id = TaskId.new();
-        let state = Heap.new(TaskState.new(future));
-        let state_ptr = state.into_raw() as &unsafe mut Byte;
-
-        // Define poll function (type-erased)
-        let poll_fn: fn(&unsafe mut Byte, &mut Context) -> Poll<()> = |state_ptr: &unsafe mut Byte, cx: &mut Context| -> Poll<()> {
-            let state = unsafe { borrow_task_state<TaskState<F>>(state_ptr) };
-            state.poll(cx)
+        let state_ptr = Heap.new(future).into_raw() as &unsafe mut Byte;
+        let poll_fn = |ptr: &unsafe mut Byte, cx: &mut Context| -> Poll<()> {
+            let future = unsafe { borrow_task_state<F>(ptr) };
+            // The local executor discards the result. Consume the whole poll
+            // so that an affine output is dropped under its concrete type.
+            let polled: Poll<F.Output> = future.poll(cx);
+            let ready = polled is Poll.Ready(_);
+            drop<Poll<F.Output>>(polled);
+            if ready { Poll.Ready(()) } else { Poll.Pending }
+        };
+        let drop_fn = |ptr: &unsafe mut Byte| {
+            let allocation = unsafe { Heap.from_raw(ptr as &unsafe mut F) };
+            let future: F = allocation.into_inner();
+            drop<F>(future);
         };
 
-        // Define drop function
-        let drop_fn = |state_ptr: &unsafe mut Byte| {
-            drop(unsafe { Heap.from_raw(state_ptr as &unsafe mut TaskState<F>) });
-        };
-
+        let notified = Shared.new(AtomicBool.new(true));
         let entry = Heap.new(TaskEntry {
             id,
             future_ptr: state_ptr,
             poll_fn: poll_fn,
             drop_fn: drop_fn,
-            waker: noop_waker(),
+            waker: local_waker(notified.clone()),
             completed: false,
         });
 
         // Newly spawned tasks go directly to ready queue for initial poll
-        self.ready.push(entry);
+        self.ready.push(LocalTask { entry, notified });
     }
 
     /// Perform one tick of the executor.
@@ -2372,82 +2416,45 @@ implement LocalExecutor {
     /// Polls all ready tasks once. Returns the number of tasks that
     /// completed during this tick.
     public fn tick(&mut self) -> Int {
+        drive_owner_tasks();
+        self.poll_ready()
+    }
+
+    // Callback code may submit more work, so one turn polls each ready task
+    // at most once. A wake racing the poll is retained for the next turn.
+    fn poll_ready(&mut self) -> Int {
+        let mut index = self.pending.len();
+        while index > 0 {
+            index -= 1;
+            if self.pending[index].notified.load(MemoryOrdering.Acquire) {
+                self.ready.push(self.pending.remove(index));
+            }
+        }
         let mut completed = 0;
-
-        // Take the ready list -- tasks woken during polling go back
-        let mut to_poll = List.new();
-        while !self.ready.is_empty() {
-            if let Maybe.Some(task) = self.ready.pop() {
-                to_poll.push(task);
-            }
-        }
-
-        // Also give pending tasks (newly spawned) their initial poll
-        // on the first tick, then only woken tasks get polled.
-        // Note: tasks in `pending` that haven't been polled yet
-        // are moved to ready on spawn, so pending only has
-        // tasks that returned Pending on a previous poll.
-
-        for mut entry in to_poll.into_iter() {
-            if entry.completed {
-                continue;
-            }
-
-            let mut cx = Context.from_waker(&entry.waker);
-            let poll_result = (entry.poll_fn)(entry.future_ptr, &mut cx);
-            self.polls = self.polls + 1;
-
-            match poll_result {
+        while let Maybe.Some(mut task) = self.ready.pop() {
+            task.notified.swap(false, MemoryOrdering.AcqRel);
+            let mut cx = Context.from_waker(&task.entry.waker);
+            let result = (task.entry.poll_fn)(task.entry.future_ptr, &mut cx);
+            self.polls += 1;
+            match result {
                 Poll.Ready(()) => {
-                    entry.completed = true;
-                    completed = completed + 1;
-                    self.completions = self.completions + 1;
-                    (entry.drop_fn)(entry.future_ptr);
-                }
-                Poll.Pending => {
-                    // Move to pending -- will be re-added to ready when woken
-                    self.pending.push(entry);
-                }
+                    drop(task);
+                    self.completions += 1;
+                    completed += 1;
+                },
+                Poll.Pending => self.pending.push(task),
             }
         }
-
         completed
     }
 
-    /// Run the executor until all tasks have completed.
-    ///
-
-    /// Repeatedly calls `tick()` until both the ready and pending
-    /// queues are empty. For tasks that depend on external wakeup,
-    /// this will poll pending tasks each iteration as a fallback.
-    ///
-
-    /// Returns the total number of tasks that completed.
+    /// Drive ready tasks until the remaining futures require an external wake.
     public fn run_until_complete(&mut self) -> Int {
         let mut total = 0;
         loop {
-            // Move all pending tasks to ready for re-polling
-            // (In a full waker-based system, only woken tasks would move.
-            //  For the local executor, we re-poll all pending tasks since
-            //  there is no external event source to wake them.)
-            while !self.pending.is_empty() {
-                if let Maybe.Some(task) = self.pending.pop() {
-                    self.ready.push(task);
-                }
-            }
-
-            if self.ready.is_empty() {
-                break;
-            }
-
-            let completed = self.tick();
-            total = total + completed;
-
-            // Safety valve: if we polled but nothing completed and
-            // nothing new was added, avoid infinite loop
-            if completed == 0 && self.ready.is_empty() {
-                break;
-            }
+            let before = self.polls;
+            total += self.tick();
+            if self.polls == before { break; }
         }
         total
     }
@@ -2485,6 +2492,41 @@ implement LocalExecutor {
 // NOTE: Sleep future and sleep_ms/sleep_secs/sleep are defined in
 // core/async/timer.vr as the canonical source. Use `mount async.timer.{Sleep, sleep, sleep_ms}`
 // instead of duplicating here.
+
+// The slot is private to this OS thread. Extract its executor before polling
+// so a callback may reenter the runtime or submit another local future.
+fn owner_has_tasks() -> Bool {
+    unsafe { OWNER_TASKS is Maybe.Some(_) }
+}
+
+public(in super) fn spawn_on_owner<F: Future>(future: F) {
+    unsafe {
+        if !owner_has_tasks() { OWNER_TASKS = Maybe.Some(LocalExecutor.new()); }
+        if let Maybe.Some(ref mut owner) = OWNER_TASKS { owner.spawn_local(future); }
+    }
+}
+
+fn drive_owner_tasks() {
+    if !owner_has_tasks() { return; }
+    let mut owner = LocalExecutor.new();
+    unsafe {
+        if let Maybe.Some(ref mut current) = OWNER_TASKS { swap(current, &mut owner); }
+        OWNER_TASKS = Maybe.None;
+    }
+    owner.poll_ready();
+    if owner.has_tasks() {
+        unsafe {
+            match OWNER_TASKS {
+                Maybe.Some(ref mut next) => {
+                    while !owner.pending.is_empty() {
+                        next.pending.push(owner.pending.pop().expect("pending local task"));
+                    }
+                },
+                Maybe.None => OWNER_TASKS = Maybe.Some(owner),
+            }
+        }
+    }
+}
 
 // =============================================================================
 // ExecutorTimeout Combinator
@@ -2590,8 +2632,12 @@ fn worker_main(runtime_ptr: &unsafe Byte, worker_id: Int) {
         // empty, the worker proceeds to `try_park`.
         let mut polled_any = false;
 
-        // Tier 1: local deque LIFO drain (own worker's slot).
+        // Timer notifications may arrive on other workers. Poll each local
+        // future only on this owner, including while its deque stays busy.
         loop {
+            if owner_has_tasks() {
+                runtime.drain_expired_timers(monotonic_nanos());
+            }
             let task_opt = runtime.pop_local_task(worker_id);
             match task_opt {
                 Maybe.Some(task) => {

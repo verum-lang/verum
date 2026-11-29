@@ -139,51 +139,10 @@ const PROBE: &str = r#"
 
 #[test]
 fn task_driver_preserves_the_pending_future_and_its_concrete_output() {
-    let memory = declarations(include_str!("../../../core/base/memory.vr"), &["replace"], &[]);
-    let maybe = declarations(include_str!("../../../core/base/maybe.vr"), &["Maybe"], &[]);
-    let poll = declarations(include_str!("../../../core/async/poll.vr"), &["Poll"], &[]);
-    let clock = declarations(
-        include_str!("../../../core/intrinsics/runtime/time.vr"), &["monotonic_nanos", "sleep_ns"], &[],
-    );
-    let waker = declarations(
-        include_str!("../../../core/async/waker.vr"),
-        &[
-            "RawWakerVTable",
-            "RawWaker",
-            "Waker",
-            "Context",
-            "noop_clone",
-            "noop_wake",
-            "noop_wake_by_ref",
-            "noop_drop",
-            "noop_vtable",
-            "noop_waker",
-        ],
-        &["RawWakerVTable", "RawWaker", "Context"],
-    );
-    let mut future = declarations(
-        include_str!("../../../core/async/future.vr"),
-        &["Future"],
-        &[],
-    );
-    future.items.extend(
-        Parser::new("mount core.async.poll.Poll; mount core.async.waker.Context;")
-            .parse_module()
-            .unwrap()
-            .items,
-    );
-    let mut executor = declarations(
-        include_str!("../../../core/async/executor.vr"),
-        &["TaskState", "poll_into_result", "block_on"],
-        &["TaskState"],
-    );
-    executor.items.extend(Parser::new("mount core.base.memory.replace; mount core.intrinsics.runtime.time.{monotonic_nanos, sleep_ns};")
-        .parse_module().unwrap().items);
-    executor
-        .items
-        .extend(Parser::new(PROBE).parse_module().unwrap().items);
-    let sources = [&memory, &maybe, &poll, &waker, &future, &clock, &executor];
-    for module in compiled_and_archived(&sources) {
+    let module = joined_task::module_with_probe(PROBE);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [module, wire] {
         let drive = module
             .find_function_by_name("core.async.executor.drive")
             .unwrap();
@@ -199,7 +158,8 @@ fn task_driver_preserves_the_pending_future_and_its_concrete_output() {
         ).unwrap();
         assert!(body.iter().any(|op| matches!(op, verum_vbc::Instruction::TimeExtended { sub_op, .. }
             if *sub_op == verum_vbc::instruction::TimeSubOpcode::SleepNanos as u8)), "{body:?}");
-        let mut vm = Interpreter::new(module.into());
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
         for (base, increase) in [(37, 36), (-9, 12)] {
             let arguments = [
                 verum_vbc::Value::from_i64(base),
@@ -217,6 +177,24 @@ fn task_driver_preserves_the_pending_future_and_its_concrete_output() {
         );
         let elapsed = vm.execute_function(pending_wait).unwrap().try_as_i64().unwrap();
         assert!(elapsed >= 50_000, "50 microsecond poll backoff took {elapsed}ns");
+    }
+}
+
+#[test]
+fn local_futures_follow_their_wakers_and_can_submit_during_poll() {
+    let module = joined_task::module_with_probe(include_str!("fixtures/owner_local_task.vr"));
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [module, wire] {
+        let entries = ["explicit_wake", "runtime_drives_local_timer", "affine_output"].map(|name| {
+            let entry = module.find_function_by_name(&format!("core.async.executor.probe_{name}")).unwrap();
+            (name, entry)
+        });
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        for (name, entry) in entries {
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(1), "{name}");
+        }
     }
 }
 

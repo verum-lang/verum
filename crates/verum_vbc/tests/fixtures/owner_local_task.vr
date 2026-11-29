@@ -1,0 +1,104 @@
+static mut SAVED: Maybe<Waker> = Maybe.None;
+static mut MANUAL_POLLS: Int = 0;
+static mut MANUAL_FINISHES: Int = 0;
+static mut MANUAL_DROPS: Int = 0;
+
+type affine ManualWake is { done: Bool };
+
+implement Drop for ManualWake {
+    fn drop(&mut self) { MANUAL_DROPS += 1; }
+}
+
+implement Future for ManualWake {
+    type Output = ();
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> {
+        MANUAL_POLLS += 1;
+        if self.done {
+            MANUAL_FINISHES += 1;
+            Poll.Ready(())
+        } else {
+            self.done = true;
+            let retained = cx.waker().clone();
+            assert(retained.will_wake(cx.waker()), "cloning a local waker retains its wake identity");
+            SAVED = Maybe.Some(retained);
+            Poll.Pending
+        }
+    }
+}
+
+fn probe_explicit_wake() -> Int {
+    MANUAL_POLLS = 0;
+    MANUAL_FINISHES = 0;
+    MANUAL_DROPS = 0;
+    let mut executor = LocalExecutor.new();
+    executor.spawn_local(ManualWake { done: false });
+    if executor.tick() != 0 || MANUAL_POLLS != 1 { return -1; }
+    if executor.run_until_complete() != 0 || MANUAL_POLLS != 1 || executor.pending_count() != 1 { return -2; }
+    let signal = match SAVED.take() { Maybe.Some(w) => w, Maybe.None => return -3 };
+    signal.wake_by_ref();
+    signal.wake_by_ref();
+    if executor.run_until_complete() != 1 || MANUAL_FINISHES != 1 || executor.has_tasks() { return -4; }
+    signal.wake();
+    if executor.tick() != 0 || MANUAL_POLLS != 2 || MANUAL_DROPS != 1 { return -5; }
+    executor.spawn_local(ManualWake { done: false });
+    executor.tick();
+    let pending_signal = SAVED.take().expect("pending local task retains its waker");
+    drop(executor);
+    pending_signal.wake();
+    if MANUAL_DROPS == 2 && MANUAL_FINISHES == 1 { 1 } else { -6 }
+}
+
+static mut LOCAL_POLLS: Int = 0;
+static mut FOLLOWUP_POLLS: Int = 0;
+type LocalTimerCheck is { waiting: Bool };
+type FollowupCheck is {};
+implement Future for FollowupCheck {
+    type Output = ();
+    fn poll(&mut self, _cx: &mut Context) -> Poll<()> {
+        FOLLOWUP_POLLS += 1;
+        Poll.Ready(())
+    }
+}
+implement Future for LocalTimerCheck {
+    type Output = ();
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> {
+        LOCAL_POLLS += 1;
+        if self.waiting { return Poll.Ready(()); }
+        self.waiting = true;
+        let runtime = current_runtime().expect("local timer polled outside its runtime");
+        runtime.register_timer(0, cx.waker().clone());
+        spawn_on_owner(FollowupCheck {});
+        Poll.Pending
+    }
+}
+fn probe_runtime_drives_local_timer() -> Int {
+    LOCAL_POLLS = 0;
+    FOLLOWUP_POLLS = 0;
+    let runtime = AsyncRuntime.new();
+    spawn_on_owner(LocalTimerCheck { waiting: false });
+    runtime.run_until_idle();
+    if LOCAL_POLLS != 1 { return -1; }
+    if !matches_deadline(&runtime) { return -2; }
+    runtime.run_until_idle();
+    if LOCAL_POLLS != 2 || FOLLOWUP_POLLS != 1 { return -3; }
+    runtime.run_until_idle();
+    if LOCAL_POLLS == 2 && FOLLOWUP_POLLS == 1 && !owner_has_tasks() { 1 } else { -4 }
+}
+fn matches_deadline(runtime: &AsyncRuntime) -> Bool {
+    match runtime.next_timer_deadline() { Maybe.Some(deadline) => deadline == 0, Maybe.None => false }
+}
+
+static mut OUTPUT_DROPS: Int = 0;
+type affine LocalOutput is {};
+implement Drop for LocalOutput { fn drop(&mut self) { OUTPUT_DROPS += 1; } }
+type ProduceOutput is {};
+implement Future for ProduceOutput {
+    type Output = LocalOutput;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<LocalOutput> { Poll.Ready(LocalOutput {}) }
+}
+fn probe_affine_output() -> Int {
+    OUTPUT_DROPS = 0;
+    let mut executor = LocalExecutor.new();
+    executor.spawn_local(ProduceOutput {});
+    if executor.run_until_complete() == 1 && OUTPUT_DROPS == 1 { 1 } else { -1 }
+}
