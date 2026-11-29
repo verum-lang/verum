@@ -266,28 +266,11 @@ fn parse_index_cols(def: &Text) -> List<Text> {
 fn parse_index_where(def: &Text) -> Maybe<Text> {
     // CREATE INDEX ... WHERE ( predicate ) — find " WHERE " (case-
     // sensitive in the indexdef Postgres returns).
-    let bytes = def.as_bytes();
-    let needle = " WHERE ".as_bytes();
-    let mut i: Int = 0;
-    while i + needle.len() <= bytes.len() {
-        let mut k: Int = 0;
-        let mut hit = true;
-        while k < needle.len() {
-            if bytes[i + k] != needle[k] { hit = false; break; }
-            k = k + 1;
-        }
-        if hit {
-            let mut tail: List<Byte> = List.new();
-            let mut j = i + needle.len();
-            while j < bytes.len() {
-                tail.push(bytes[j]);
-                j = j + 1;
-            }
-            return Maybe.Some(Text.from_utf8(tail.as_slice()).unwrap_or("".clone()));
-        }
-        i = i + 1;
+    let separator: Text = " WHERE ";
+    match def.find(&separator) {
+        Maybe.Some(start) => Maybe.Some(def.slice(start + separator.len(), def.len())),
+        Maybe.None => Maybe.None,
     }
-    Maybe.None
 }
 
 fn split_by_comma_trim_quotes(s: &Text) -> List<Text> {

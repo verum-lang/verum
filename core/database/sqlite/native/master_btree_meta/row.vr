@@ -88,13 +88,5 @@ public fn has_storage(r: &SchemaRow) -> Bool {
 // An internal-autoindex row has name "sqlite_autoindex_TABLE_N" — enforced at
 // parse time by the shadow-table rules.
 public fn is_internal_autoindex(r: &SchemaRow) -> Bool {
-    let bs = r.name.as_bytes();
-    let prefix = "sqlite_autoindex_".clone().as_bytes();
-    if bs.len() < prefix.len() { return false; }
-    let mut i: Int = 0;
-    while i < prefix.len() {
-        if bs[i] != prefix[i] { return false; }
-        i = i + 1;
-    }
-    true
+    r.name.starts_with("sqlite_autoindex_")
 }
