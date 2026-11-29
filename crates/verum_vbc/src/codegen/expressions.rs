@@ -8502,6 +8502,30 @@ impl VbcCodegen {
     pub(super) fn compile_call_operand(
         &mut self, argument: &Expr, expected: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
+        use crate::types::TypeRef;
+        if let Some(expected @ TypeRef::Reference { inner, mutability, tier }) = expected
+            && let TypeRef::Dynamic(object) = inner.as_ref()
+        {
+            let source = self.source_expression_declaration(argument, None, 0);
+            let result = self.compile_expr(argument)?;
+            let actual = source.or_else(||
+                self.ctx.declared_result_types.get(&argument.span).and_then(Clone::clone));
+            if actual == Some(TypeRef::Concrete(crate::types::TypeId::NEVER)) {
+                return Ok(result);
+            }
+            let Some(TypeRef::Reference { inner: subject, mutability: access, tier: actual_tier }) = actual else {
+                return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                    "protocol object parameter requires a declared source borrow".into()), argument.span));
+            };
+            if actual_tier != *tier || (*mutability == crate::types::Mutability::Mutable
+                && access != crate::types::Mutability::Mutable) {
+                return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                    "source borrow lacks the requested protocol object access".into()), argument.span));
+            }
+            self.prove_dynamic_borrow(&subject, object, argument.span)?;
+            self.ctx.declared_result_types.insert(argument.span, Some(expected.clone()));
+            return Ok(result);
+        }
         self.constrain_list_borrow(argument, expected)?;
         if let Some(slice) = self.compile_borrowed_slice_argument(argument, expected)? {
             return Ok(Some(slice));

@@ -71,6 +71,16 @@ struct Goal {
 }
 
 impl Goal {
+    fn from_bound(subject: &TypeRef, bound: super::protocol_results::BoundProtocol) -> Option<Self> {
+        let (protocol, arguments) = match bound.application {
+            TypeRef::Concrete(id) => (id, List::new()),
+            TypeRef::Instantiated { base, args } => (base, args.into()),
+            _ => return None,
+        };
+        let associated = bound.associated.into_iter().map(|(name, ty)| (name.into(), ty)).collect();
+        Some(Self { subject: subject.clone(), protocol, arguments, associated })
+    }
+
     fn validate_size(&self, span: Span) -> CodegenResult<()> {
         // Validate before hashing, cloning or declaration matching. A small
         // source rule can grow a type at every proof step without growing ASTs.
@@ -633,6 +643,50 @@ impl VbcCodegen {
         )
     }
 
+    fn current_implementation_premises(&self) -> Premises {
+        let mut assumptions = Premises::default();
+        for (subject, bounds) in &self.current_protocol_bounds {
+            let Some(hierarchy) = self.protocol_hierarchy(bounds.clone(), Some(subject)) else { continue; };
+            assumptions.goals.extend(hierarchy.into_iter().filter_map(|bound| Goal::from_bound(subject, bound)));
+        }
+        assumptions.callables.extend(self.ctx.registers.callable_bound_signatures.iter()
+            .map(|(id, signature)| (TypeRef::Generic(*id), signature.clone())));
+        assumptions
+    }
+
+    /// A concrete borrow can cross a protocol object boundary only if it
+    /// satisfies every applied protocol and its associated equalities.
+    pub(super) fn prove_dynamic_borrow(
+        &mut self, subject: &TypeRef, object: &crate::types::DynamicProtocolType, span: Span,
+    ) -> CodegenResult<()> {
+        use super::protocol_results::BoundProtocol;
+        let required = |subject: &TypeRef, rows: List<BoundProtocol>| rows.into_iter().map(|row| {
+            let goal = Goal::from_bound(subject, row).ok_or_else(|| invalid("invalid protocol object application", span))?;
+            goal.validate_size(span)?;
+            Ok(goal)
+        }).collect::<CodegenResult<List<_>>>();
+        let proved = if let TypeRef::Dynamic(source) = subject {
+            // Both rows use the same existential scope. Comparing inside it
+            // keeps the hidden Self distinct from every caller parameter.
+            let hidden = TypeRef::Generic(TypeParamId(0));
+            let rows = self.protocol_hierarchy(BoundProtocol::dynamic_rows(source), Some(&hidden))
+                .ok_or_else(|| invalid("unresolved source protocol object hierarchy", span))?;
+            let available = required(&hidden, rows)?;
+            let goals = required(&hidden, BoundProtocol::dynamic_rows(object))?;
+            !goals.is_empty() && goals.iter().all(|goal| available.iter().any(|have| have.entails(goal)))
+        } else {
+            let goals = required(subject, self.open_dynamic_protocols(object, Some(subject))?)?;
+            let assumptions = self.current_implementation_premises();
+            !goals.is_empty() && self.prove_implementation_goals(
+                goals, &assumptions, span, &mut ImplementationPreparation::default(),
+            )?
+        };
+        if !proved {
+            return Err(invalid("borrowed value does not establish the required protocol applications", span));
+        }
+        Ok(())
+    }
+
     /// Prove this assignment's own source row. Return its symbolic nominal
     /// premises so projections in the equation keep their declaring protocols.
     pub(super) fn proven_member_bounds(
@@ -644,21 +698,7 @@ impl VbcCodegen {
         let header = ImplementationHeader { source: source.clone(), declaration: Arc::new(declaration) };
         let goal = Goal { subject: subject.clone(), protocol, arguments: arguments.iter().cloned().collect(), associated: List::new() };
         goal.validate_size(span)?;
-        let mut assumptions = Premises::default();
-        for (subject, bounds) in &self.current_protocol_bounds {
-            let Some(hierarchy) = self.protocol_hierarchy(bounds.clone(), Some(subject)) else { continue; };
-            for bound in hierarchy {
-                let (protocol, arguments) = match bound.application {
-                    TypeRef::Concrete(id) => (id, List::new()),
-                    TypeRef::Instantiated { base, args } => (base, args.into()),
-                    _ => continue,
-                };
-                let associated = bound.associated.into_iter().map(|(name, ty)| (name.into(), ty)).collect();
-                assumptions.goals.push(Goal { subject: subject.clone(), protocol, arguments, associated });
-            }
-        }
-        assumptions.callables.extend(self.ctx.registers.callable_bound_signatures.iter()
-            .map(|(id, signature)| (TypeRef::Generic(*id), signature.clone())));
+        let assumptions = self.current_implementation_premises();
         let mut prepared = None;
         let Some((required, bindings)) = self.implementation_alternative(&header, &mut prepared, &goal, &assumptions)? else {
             return Ok(None);

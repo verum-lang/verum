@@ -688,7 +688,12 @@ impl VbcCodegen {
             // evaluated receipts even after a move consumes their source place.
             let contextual_literal = expected.as_ref()
                 .and_then(|expected| self.contextual_numeric_literal(arg, expected));
-            let actual = if let Some(literal) = contextual_literal {
+            let packed = expected.as_ref().filter(|ty|
+                matches!(ty, TypeRef::Reference { inner, .. } if matches!(inner.as_ref(), TypeRef::Dynamic(_)))
+                    && self.ctx.declared_result_types.get(&arg.span).and_then(Option::as_ref) == Some(*ty));
+            let actual = if let Some(packed) = packed {
+                Some(packed.clone())
+            } else if let Some(literal) = contextual_literal {
                 literal
             } else if let Some(actual) = captured.and_then(|arguments| arguments.get(index)).and_then(Option::as_ref) {
                 Some(actual.clone())

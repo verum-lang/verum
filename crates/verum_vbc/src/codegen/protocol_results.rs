@@ -16,6 +16,20 @@ impl From<TypeRef> for BoundProtocol {
     }
 }
 
+impl BoundProtocol {
+    /// The component types still live under the object's hidden Self binder.
+    pub(super) fn dynamic_rows(object: &crate::types::DynamicProtocolType) -> List<Self> {
+        object.bounds.iter().map(|bound| {
+            let owner = TypeId(bound.protocol.0);
+            let application = if bound.args.is_empty() { TypeRef::Concrete(owner) }
+                else { TypeRef::instantiated(owner, bound.args.iter().cloned()) };
+            let associated = object.bindings.iter().filter(|binding| &binding.owner == bound)
+                .map(|binding| (binding.member.to_string(), binding.value.clone())).collect();
+            Self { application, associated }
+        }).collect()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Receiver<'a> {
     Value(Option<&'a TypeRef>),
@@ -91,7 +105,16 @@ impl VbcCodegen {
     pub(super) fn declared_dynamic_method(
         &self, object: &crate::types::DynamicProtocolType, method: &str, arity: usize,
     ) -> CodegenResult<Maybe<ProtocolMethod>> {
-        use crate::types::{TypeId, TypeParamId};
+        let protocols = self.open_dynamic_protocols(object, None)?;
+        self.protocol_method(protocols, method, arity, Receiver::Value(None)).transpose()
+    }
+
+    /// Open the existential telescope for dispatch or for introduction of a
+    /// concrete implementation. Only introduction supplies its hidden Self.
+    pub(super) fn open_dynamic_protocols(
+        &self, object: &crate::types::DynamicProtocolType, subject: Option<&TypeRef>,
+    ) -> CodegenResult<List<BoundProtocol>> {
+        use crate::types::TypeParamId;
         let invalid = |message: &str| CodegenError::new(
             CodegenErrorKind::InvalidSourceSignature(message.into()));
         let mut outer_ids = List::new();
@@ -102,9 +125,10 @@ impl VbcCodegen {
             outer_ids.push(TypeParamId(shifted));
             opening.bind(TypeParamId(shifted), TypeRef::Generic(TypeParamId(id)));
         }
-        // The hidden subject is not the object interface itself. Calls that
-        // expose it require an existential opening witness; never substitute
-        // a caller's same-numbered parameter or invent an erased Self value.
+        if let Some(subject) = subject {
+            outer_ids.push(TypeParamId(0));
+            opening.bind(TypeParamId(0), subject.clone());
+        }
         let open = |ty: &TypeRef| -> CodegenResult<TypeRef> {
             if !super::formal_parameters::resolved(ty, &outer_ids, 0) {
                 return Err(invalid(
@@ -112,16 +136,11 @@ impl VbcCodegen {
             }
             opening.apply(ty).map_err(|error| invalid(&error.to_string()))
         };
-        let protocols = object.bounds.iter().map(|bound| {
-            let args = bound.args.iter().map(&open).collect::<CodegenResult<List<_>>>()?;
-            let application = if args.is_empty() { TypeRef::Concrete(TypeId(bound.protocol.0)) }
-                else { TypeRef::Instantiated { base: TypeId(bound.protocol.0), args: args.into() } };
-            let associated = object.bindings.iter().filter(|binding| &binding.owner == bound)
-                .map(|binding| open(&binding.value).map(|ty| (binding.member.to_string(), ty)))
-                .collect::<CodegenResult<_>>()?;
-            Ok(BoundProtocol { application, associated })
-        }).collect::<CodegenResult<List<_>>>()?;
-        self.protocol_method(protocols, method, arity, Receiver::Value(None)).transpose()
+        BoundProtocol::dynamic_rows(object).into_iter().map(|mut bound| {
+            bound.application = open(&bound.application)?;
+            for target in bound.associated.values_mut() { *target = open(target)?; }
+            Ok(bound)
+        }).collect()
     }
 
     /// Retain positive, nominal constraints on their complete declared subjects.

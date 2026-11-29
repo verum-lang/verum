@@ -219,6 +219,59 @@ fn dynamic_bound_lowers_caller_parameters_out_of_its_existential_scope() {
 }
 
 #[test]
+fn packing_a_borrow_requires_the_requested_protocol_arguments_and_access() {
+    for (required, argument) in [
+        ("&dyn Source<Bool>", "&value"),
+        ("&dyn Source<Key>", "&value"),
+        ("&dyn Other<Int>", "&value"),
+        ("&mut dyn Source<Int>", "&value"),
+        ("&dyn Source<Int>", "value"),
+        ("&dyn Sequence<Item = Bool>", "&value"),
+        ("&dyn Source<Int> + Other<Int>", "&value"),
+    ] {
+        let source = format!(r#"
+            module rejected;
+            type Source<T> is protocol {{ fn key(&self) -> T; }};
+            type Other<T> is protocol {{ fn key(&self) -> T; }};
+            type Sequence is protocol {{ type Item; fn first(&self) -> Self.Item; }};
+            type Key is Int {{ it >= 0 }};
+            type Value is {{ key: Int }};
+            implement Source<Int> for Value {{ fn key(&self) -> Int {{ self.key }} }}
+            implement Sequence for Value {{ type Item = Int; fn first(&self) -> Int {{ self.key }} }}
+            fn read(input: {required}) -> Int {{ 1 }}
+            fn run() -> Int {{ let value = Value {{ key: 73 }}; read({argument}) }}
+        "#);
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let error = canonical_deref::compile(CodegenConfig::new("rejected"), &ast)
+            .expect_err("an incompatible implementation must not be packed");
+        assert!(error.to_string().contains("protocol"), "{required} {argument}: {error}");
+    }
+}
+
+#[test]
+fn a_reborrow_can_forget_only_evidence_the_object_already_has() {
+    let declarations = r#"
+        type Source is protocol { type Item; fn read(&self) -> Self.Item; };
+        type Marker is protocol { fn marker(&self) -> Bool; };
+        fn take(x: &dyn Source<Item = Int>) -> Int { x.read() }
+    "#;
+    for (source, valid) in [
+        ("&dyn Marker + Source<Item = Int>", true),
+        ("&mut dyn Source<Item = Int>", true),
+        ("&dyn Source<Item = Bool>", false),
+        ("&dyn Marker", false),
+    ] {
+        let ast = Parser::new(&format!("{declarations} fn pass(x: {source}) -> Int {{ take(x) }}"))
+            .parse_module().unwrap();
+        let result = canonical_deref::compile(CodegenConfig::new("reborrow"), &ast);
+        if valid { result.unwrap(); } else {
+            let error = result.expect_err("an existential borrow cannot invent an implementation");
+            assert!(error.to_string().contains("protocol"), "{source}: {error}");
+        }
+    }
+}
+
+#[test]
 fn hidden_subject_cannot_become_the_callers_same_numbered_parameter() {
     let source = Parser::new(r#"
         type Source<T = Self> is protocol { fn key(&self) -> T; };
