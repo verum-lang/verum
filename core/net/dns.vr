@@ -752,17 +752,17 @@ public type DnsRecord is
 
 implement DnsRecord {
     /// Get the record type as a string.
-    public fn record_type(&self) -> &Text {
-        match *self {
-            A(_) => &"A",
-            AAAA(_) => &"AAAA",
-            CNAME(_) => &"CNAME",
-            MX { .. } => &"MX",
-            TXT(_) => &"TXT",
-            NS(_) => &"NS",
-            PTR(_) => &"PTR",
-            SRV { .. } => &"SRV",
-            SOA { .. } => &"SOA",
+    public fn record_type(&self) -> Text {
+        match self {
+            A(_) => "A",
+            AAAA(_) => "AAAA",
+            CNAME(_) => "CNAME",
+            MX { .. } => "MX",
+            TXT(_) => "TXT",
+            NS(_) => "NS",
+            PTR(_) => "PTR",
+            SRV { .. } => "SRV",
+            SOA { .. } => "SOA",
         }
     }
 
@@ -2067,10 +2067,10 @@ fn test_build_ptr_name() {
 @test
 fn test_dns_record_type() {
     let address: DnsRecord = DnsRecord.A(Ipv4Addr.new(192, 168, 1, 1));
-    assert_eq(*address.record_type(), "A");
+    assert_eq(address.record_type(), "A");
 
     let mail: DnsRecord = DnsRecord.MX { priority: 10, exchange: "mail.example.com".to_text() };
-    assert_eq(*mail.record_type(), "MX");
+    assert_eq(mail.record_type(), "MX");
 }
 
 @test
