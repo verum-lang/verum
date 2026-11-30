@@ -70,6 +70,7 @@ fn deque_callbacks_retain_loans_from_the_receiver_seed_and_capture() {
     let check = |body: &str| {
         let source = format!("module bounded_deque;
             mount core.collections.deque.Deque;
+            mount core.base.protocols.Clone;
             type Item is {{ number:Int }};
             fn marker(item:&Item)->&Int {{ &item.number }}
             fn latest(prev:&Int,item:&Item)->&Int {{ if *prev>item.number {{prev}} else {{&item.number}} }}
@@ -81,10 +82,15 @@ fn deque_callbacks_retain_loans_from_the_receiver_seed_and_capture() {
         .expect("the selected reference can come from either input");
     check("fn keep(q:&Deque<Item>, capture:&Int)->Deque<&Int> { q.map(|item| capture) }")
         .expect("the returned deque can retain the incoming captured loan");
+    check("fn build<T:Clone,F:fn()->T>(input:&T, make:F)->Deque<T> {
+        let mut out:Deque<T> = Deque.new(); out.push_back(make()); out.push_back(input.clone()); out }")
+        .expect("transferring a generated owner preserves the incoming shared exemplar");
     for (body, short) in [
         ("fn bad(q:&Deque<Item>)->&Int { let local=73; q.fold(&local,latest) }", "local"),
         ("fn bad(q:Deque<Item>)->Deque<&Int> { q.map(marker) }", "q"),
         ("fn bad(q:&Deque<Item>)->Deque<&Int> { let local=73; let p=&local; q.map(|item| p) }", "local"),
+        ("fn bad<T:Clone,F:fn()->T>(input:T, make:F)->Deque<T> {
+            let mut out:Deque<T> = Deque.new(); out.push_back(make()); out.push_back(input.clone()); out }", "input"),
     ] {
         let errors = check(body).expect_err("the callback can retain this source");
         assert!(errors.iter().any(|error| error.code() == Some("E312") && error.message().contains(short)),

@@ -17172,7 +17172,7 @@ impl TypeChecker {
                         // Its destructor can use its own capabilities, but it
                         // does not receive the caller's ring metadata.
                         if !tc.footprint_cleanup(element, input.span) {
-                            tc.retain_possible_call_writes(args, parameters, None, None)?;
+                            tc.retain_element_cleanup_writes(input, element)?;
                         }
                         tc.retain_slot_payload(receiver, input, element, span)?
                     } else { false };

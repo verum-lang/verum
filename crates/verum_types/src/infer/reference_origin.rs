@@ -1079,11 +1079,8 @@ impl TypeChecker {
                     }
                 }
                 scalar if self.forwarding_scalar(&scalar) => {}
-                Type::Var(variable) if self.unifier.is_rigid(variable)
-                    && matches!(self.observed_operand_type(argument), Some(Type::Var(actual)) if actual == variable)
-                    && self.operand_has_complete_payload(argument) =>
-                {
-                    for bound in self.observed_operand_origins(argument)? {
+                ty @ Type::Var(_) => {
+                    for bound in self.owned_generic_bounds(argument, &ty)? {
                         if !origins.contains(&bound) { origins.push(bound); }
                     }
                 }
@@ -1091,6 +1088,15 @@ impl TypeChecker {
             }
         }
         origins.iter().all(|origin| self.ctx.env.is_incoming_referent(origin.binding)).then_some(origins)
+    }
+
+    fn owned_generic_bounds(&mut self, input: &Expr, declared: &Type) -> Option<List<RecordReceiver>> {
+        let Type::Var(variable) = self.unifier.apply(declared) else { return None; };
+        if !self.unifier.is_rigid(variable)
+            || !matches!(self.observed_operand_type(input), Some(Type::Var(actual)) if actual == variable)
+            || !self.operand_has_complete_payload(input)
+        { return None; }
+        self.observed_operand_origins(input)
     }
 
     /// A selected safe method with no other borrow-carrying input can lend
@@ -2491,12 +2497,29 @@ impl TypeChecker {
         callable: Option<&Expr>,
         receiver: Option<(&Expr, bool, Option<&Type>, Option<&[Text]>)>,
     ) -> crate::Result<()> {
+        let bounds = callable.zip(params).and_then(|(operation, parameters)|
+            self.callback_shared_write_bounds(operation, args, parameters));
+        self.retain_input_writes(args, params, callable, receiver, bounds.as_deref())
+    }
+
+    /// If a checked element transfer fails before installing the value, its
+    /// destructor receives only that value and may write through its contents.
+    pub(super) fn retain_element_cleanup_writes(&mut self, input: &Expr, element: &Type) -> crate::Result<()> {
+        let bounds = self.owned_generic_bounds(input, element).filter(|origins|
+            origins.iter().all(|origin| self.ctx.env.is_incoming_referent(origin.binding)));
+        self.retain_input_writes(std::slice::from_ref(input), Some(std::slice::from_ref(element)),
+            None, None, bounds.as_deref())
+    }
+
+    fn retain_input_writes(
+        &mut self, args: &[Expr], params: Option<&[Type]>, callable: Option<&Expr>,
+        receiver: Option<(&Expr, bool, Option<&Type>, Option<&[Text]>)>,
+        shared_bounds: Option<&[RecordReceiver]>,
+    ) -> crate::Result<()> {
         let mut sources = List::new();
         let mut destinations = List::new();
         let mut unknown_write = None;
         let mut unknown_raw_write = None;
-        let callback_bounds = callable.zip(params).and_then(|(operation, parameters)|
-            self.callback_shared_write_bounds(operation, args, parameters));
         for (argument, receiver_mode, declared, is_callee, fields) in receiver.into_iter()
             .map(|(value, mode, ty, fields)| (value, Some(mode), ty, false, fields))
             .chain(callable.into_iter().map(|value| (value, None, None, true, None)))
@@ -2625,12 +2648,12 @@ impl TypeChecker {
                     if !is_callee && !self.is_callable_value(payload) && !self.is_callable_value(actual)
                         && let Some((source, _)) = self.call_input_place(argument)
                     {
-                        if let Some(bounds) = &callback_bounds && mode.is_none()
+                        if let Some(bounds) = shared_bounds && mode.is_none()
                             && matches!(head, Type::Var(var) if self.unifier.is_rigid(var))
                             && self.ctx.env.storage_has_payload_origins(source.binding)
                         {
-                            // Mutating the shared backing of this owned input
-                            // can add only the callback's observed incoming loans.
+                            // A write through the owned input can add only the
+                            // observed incoming loans to its shared backing.
                             self.ctx.env.insert_owned_slot_origins(&source, bounds);
                         } else {
                             self.ctx.env.invalidate_payload_origins(&source, &[], argument.span);
@@ -2662,7 +2685,7 @@ impl TypeChecker {
             }
         }
         if let Some(span) = unknown_write {
-            self.ctx.env.invalidate_unknown_referent_write(span, callback_bounds.as_deref());
+            self.ctx.env.invalidate_unknown_referent_write(span, shared_bounds);
         }
         if let Some(span) = unknown_raw_write {
             for (origin, _) in &sources {
