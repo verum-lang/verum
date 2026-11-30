@@ -1,0 +1,47 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+mount core.base.log.{Logger, LogLevel, NullLogger, trace, debug, info, warn, error};
+
+type Recorder is { id: Int };
+static mut HISTORY: Int = 0;
+
+implement Logger for Recorder {
+    fn log(&self, level: LogLevel, message: &Text) {
+        let expected = match level {
+            LogLevel.Trace => "trace",
+            LogLevel.Debug => "debug",
+            LogLevel.Info  => "info",
+            LogLevel.Warn  => "warn",
+            LogLevel.Error => "error",
+        };
+        assert_eq(*message, expected);
+        unsafe { HISTORY = HISTORY * 100 + self.id * 10 + level.severity(); }
+    }
+    fn is_enabled(&self, level: LogLevel) -> Bool { level.severity() >= self.id }
+}
+
+fn enabled<L: Logger>(logger: &L, level: LogLevel) -> Bool { logger.is_enabled(level) }
+
+fn emit_info() using [Logger] { info(&"info"); }
+
+fn main() {
+    unsafe { HISTORY = 0; }
+    let outer = Recorder { id: 1 };
+    let inner = Recorder { id: 2 };
+    assert(enabled(&outer, LogLevel.Debug));
+    assert(!enabled(&inner, LogLevel.Debug));
+    provide Logger = outer in {
+        trace(&"trace");
+        provide Logger = inner in {
+            debug(&"debug");
+            emit_info();
+            warn(&"warn");
+        }
+        provide Logger = NullLogger.new() in { error(&"discarded"); }
+        error(&"error");
+    }
+    assert_eq(unsafe { HISTORY }, 1021222314);
+}
