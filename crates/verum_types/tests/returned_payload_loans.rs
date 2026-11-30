@@ -1228,3 +1228,110 @@ fn an_uncertain_write_reaches_only_its_possible_successors() {
             "{body}: {errors:?}");
     }
 }
+
+#[test]
+fn a_method_result_holds_its_inline_field_until_the_last_use() {
+    let source = "
+        type Entry is { value: Int };
+        type Table is { entry: Entry, count: Int };
+        implement Entry {
+            fn get(&mut self) -> &Int { &self.value }
+        }";
+    let check = |statement: &str| {
+        let caller = format!(
+            "fn get(table: &mut Table) -> &Int {{
+                let held = table.entry.get();
+                {statement}
+                held
+            }}"
+        );
+        diagnostics(source, &caller)
+    };
+    assert!(check("table.count = 2;").is_empty());
+    for statement in ["table.entry.value = 2;", "table.entry = Entry { value: 2 };"] {
+        let errors = check(statement);
+        assert!(errors.iter().any(|e| e.contains("cannot borrow")), "{statement}: {errors:?}");
+    }
+}
+
+#[test]
+fn an_exclusive_input_with_one_lending_field_keeps_its_other_storage_independent() {
+    let source = "type Step<A> is Ready(A) | End;
+        type Cursor is protocol { type Item; fn step(&mut self) -> Step<Self.Item>; };
+        type CursorState<S> is { src: S, count: Int };";
+    let check = |statement: &str| {
+        let caller = format!("fn next<S: Cursor>(state: &mut CursorState<S>, replacement: S) -> Step<S.Item> {{
+            match state.src.step() {{
+                Step.Ready(item) => {{ {statement} Step.Ready(item) }},
+                Step.End => Step.End,
+            }}
+        }}");
+        diagnostics(source, &caller)
+    };
+    let errors = check("state.count = state.count + 1;");
+    assert!(errors.is_empty(), "{errors:?}");
+    for statement in ["state.src = replacement;", "let other = state.src.step();"] {
+        let errors = check(statement);
+        assert!(errors.iter().any(|e| e.contains("cannot borrow")), "{statement}: {errors:?}");
+    }
+    let errors = diagnostics(source, "
+        type Aliased<S> is { src: S, other: &mut Int };
+        fn next<S: Cursor>(state: &mut Aliased<S>) -> Step<S.Item> {
+            match state.src.step() {
+                Step.Ready(item) => { *state.other = 1; Step.Ready(item) },
+                Step.End => Step.End,
+            }
+        }");
+    assert!(errors.iter().any(|e| e.contains("cannot borrow")), "{errors:?}");
+}
+
+#[test]
+fn a_reborrowed_method_result_keeps_its_borrow_and_allows_use_through_the_handle() {
+    for (permission, borrow) in [("&Int", "&"), ("&mut Int", "&mut ")] {
+        let declarations=format!("type Entry is {{ value: Int }};
+            implement Entry {{
+                fn get(&mut self) -> {permission} {{ {borrow}self.value }}
+            }}");
+        for (access, expected_borrow) in [
+            ("", false),
+            ("owner.value=4;", true),
+            ("entry.value=4;", true),
+        ] {
+            let caller=format!("fn f()->Int {{
+                let mut entry=Entry{{value:2}};
+                let owner=&mut entry;
+                let held=owner.get();
+                {access}
+                *held
+            }}");
+            let errors=diagnostics(&declarations,&caller);
+            assert_eq!(errors.iter().any(|e|e.contains("cannot borrow")),expected_borrow,
+                "{permission} {access}: {errors:?}");
+            if !expected_borrow { assert!(errors.is_empty(), "{caller}: {errors:?}"); }
+        }
+    }
+}
+
+#[test]
+fn an_exclusive_field_result_rejects_a_competing_reader() {
+    let source = "type Entry is { value:Int, other:Int };
+        implement Entry {
+            fn get_mut(&mut self)->&mut Int { &mut self.value }
+            fn get(&self)->&Int { &self.value }
+        }";
+    let good = diagnostics(source, "fn run(entry:&mut Entry)->Int {
+        let held=entry.get_mut(); entry.other=7; *held=9; *held
+    }");
+    assert!(good.is_empty(), "{good:?}");
+    let readers = diagnostics(source, "fn read(entry:&Entry)->Int {
+        let first=entry.get(); let second=entry.get(); *first+*second
+    }");
+    assert!(readers.is_empty(), "{readers:?}");
+    for access in ["let other=&entry.value;", "entry.value=7;"] {
+        let caller = format!("fn run(entry:&mut Entry)->Int {{
+            let held=entry.get_mut(); {access} *held
+        }}");
+        let errors = diagnostics(source, &caller);
+        assert!(errors.iter().any(|e|e.contains("cannot borrow")), "{caller}: {errors:?}");
+    }
+}
