@@ -16,7 +16,7 @@
 module core.term.style.color;
 
 mount core.math.{sqrt, pow};
-mount super.convert.{srgb_to_linear, linear_to_srgb, rgb_to_hsl, hsl_to_rgb, parse_hex_pair};
+mount super.convert.{srgb_to_linear, linear_to_srgb, rgb_to_hsl, hsl_to_rgb, decode_hex_pair};
 
 // =============================================================================
 // Rgb — 24-bit true color
@@ -87,12 +87,16 @@ implement Rgb {
     /// Accepts "#FF8800" or "FF8800" formats.
     /// Returns Maybe.None for invalid input.
     public fn from_hex(hex: &Text) -> Maybe<Rgb> {
-        let s = if hex.starts_with("#") { hex.slice(1, hex.len()) } else { hex.clone() };
-        if s.len() != 6 { return Maybe.None; }
-        let r = parse_hex_pair(&s.slice(0, 2))?;
-        let g = parse_hex_pair(&s.slice(2, 4))?;
-        let b = parse_hex_pair(&s.slice(4, 6))?;
-        Maybe.Some(Rgb { r: r, g: g, b: b })
+        let bytes = hex.as_bytes();
+        let start = match bytes.len() {
+            6 => 0,
+            7 if bytes[0] == 0x23_u8 => 1,
+            _ => return Maybe.None,
+        };
+        let r = decode_hex_pair(bytes[start], bytes[start + 1])?;
+        let g = decode_hex_pair(bytes[start + 2], bytes[start + 3])?;
+        let b = decode_hex_pair(bytes[start + 4], bytes[start + 5])?;
+        Maybe.Some(Rgb.new(r, g, b))
     }
 
     /// Convert to CIELAB color space for perceptual comparison.

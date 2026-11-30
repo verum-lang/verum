@@ -124,25 +124,15 @@ fn hue_to_rgb(p: Float, q: Float, t_in: Float) -> Float {
 /// Parse a two-character hex string (e.g. "FF") into a UInt8 value.
 /// Returns Maybe.None if the string is not valid hex.
 public fn parse_hex_pair(s: &Text) -> Maybe<UInt8> {
-    if s.len() != 2 { return Maybe.None; }
-    let b0 = match s.byte_at(0) {
-        Maybe.Some(b) => b,
-        Maybe.None => return Maybe.None,
-    };
-    let b1 = match s.byte_at(1) {
-        Maybe.Some(b) => b,
-        Maybe.None => return Maybe.None,
-    };
-    let high_opt = hex_digit(b0);
-    let low_opt = hex_digit(b1);
-    match (high_opt, low_opt) {
-        (Maybe.Some(h), Maybe.Some(l)) => {
-            let val = h * 16 + l;
-            let byte_val = val as UInt8;
-            Maybe.Some(byte_val)
-        }
-        _ => Maybe.None,
-    }
+    let bytes = s.as_bytes();
+    if bytes.len() != 2 { return Maybe.None; }
+    decode_hex_pair(bytes[0], bytes[1])
+}
+
+public(in core.term.style) fn decode_hex_pair(high: Byte, low: Byte) -> Maybe<UInt8> {
+    let hi = hex_digit(high)?;
+    let lo = hex_digit(low)?;
+    Maybe.Some((hi * 16 + lo) as UInt8)
 }
 
 /// Convert a single ASCII hex digit to its integer value [0,15].
