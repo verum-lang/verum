@@ -15,25 +15,8 @@ module core.database.mysql.transaction;
 //  and Postgres affine PgTransaction (840fbcbd) for parity.
 //
 
-// MySQL flavour notes (vs Postgres):
-//
-
-//  * Default isolation level is REPEATABLE READ (Postgres is READ
-//  COMMITTED). Both surface in `MyTxKind`.
-//
-
-//  * Setting isolation requires a separate statement BEFORE START
-//  TRANSACTION — `SET TRANSACTION ISOLATION LEVEL ...` is a
-//  session-scope or next-tx-only command. We use the
-//  `START TRANSACTION ISOLATION LEVEL` shortcut introduced in
-//  MySQL 8.0 to keep it one round-trip.
-//
-
-//  * READ ONLY / READ WRITE clauses on START TRANSACTION are 8.0+.
-//
-
-//  * SAVEPOINT / RELEASE SAVEPOINT / ROLLBACK TO SAVEPOINT match
-//  SQL standard exactly.
+// SET TRANSACTION sets the isolation level of the next transaction on
+// this connection. START TRANSACTION selects its access mode.
 // =============================================================================
 
 mount base.{Result, Ok, Err, Text};
@@ -47,7 +30,7 @@ mount core.database.mysql.connection.{MysqlConnection};
 // -----------------------------------------------------------------------------
 
 public type MyTxKind is
-      MyTkRepeatableRead    // server-default
+      MyTkRepeatableRead
     | MyTkReadCommitted
     | MyTkReadUncommitted
     | MyTkSerializable;
@@ -74,20 +57,19 @@ implement MyTxOpts {
         self.mode = m; self
     }
 
-    /// Render the SQL clause that follows `START TRANSACTION`.
-    public fn render_sql(&self) -> Text {
-        let mut out: Text = Text.new();
-        match self.isolation {
-            MyTkRepeatableRead   => { out.push_str(" ISOLATION LEVEL REPEATABLE READ"); }
-            MyTkReadCommitted    => { out.push_str(" ISOLATION LEVEL READ COMMITTED"); }
-            MyTkReadUncommitted  => { out.push_str(" ISOLATION LEVEL READ UNCOMMITTED"); }
-            MyTkSerializable     => { out.push_str(" ISOLATION LEVEL SERIALIZABLE"); }
-        }
-        match self.mode {
-            MyAmReadWrite => { out.push_str(", READ WRITE"); }
-            MyAmReadOnly  => { out.push_str(", READ ONLY"); }
-        }
-        out
+    /// The two commands to execute in order on the same connection.
+    public fn begin_statements(&self) -> (Text, Text) {
+        let isolation = match self.isolation {
+            MyTkRepeatableRead  => "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+            MyTkReadCommitted   => "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            MyTkReadUncommitted => "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+            MyTkSerializable    => "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        };
+        let start = match self.mode {
+            MyAmReadWrite => "START TRANSACTION READ WRITE",
+            MyAmReadOnly  => "START TRANSACTION READ ONLY",
+        };
+        (isolation, start)
     }
 }
 
@@ -123,12 +105,18 @@ public fn begin_tx_with(
     conn: &mut MysqlConnection,
     opts: MyTxOpts,
 ) -> Result<MysqlTransaction, DbError> {
-    let mut sql: Text = "START TRANSACTION".clone();
-    sql.push_str(&opts.render_sql());
-    match conn.execute(&sql) {
-        Result.Ok(_)  => Result.Ok(my_tx_make(opts)),
-        Result.Err(e) => Result.Err(e),
-    }
+    start_transaction(conn, &opts)?;
+    Result.Ok(my_tx_make(opts))
+}
+
+public(in core.database.mysql) fn start_transaction(
+    conn: &mut MysqlConnection,
+    opts: &MyTxOpts,
+) -> Result<(), DbError> {
+    let (isolation, start) = opts.begin_statements();
+    conn.execute(&isolation)?;
+    conn.execute(&start)?;
+    Result.Ok(())
 }
 
 public fn begin_tx_serializable(conn: &mut MysqlConnection)
@@ -150,7 +138,6 @@ public fn commit_tx(
     conn: &mut MysqlConnection,
     tx: MysqlTransaction,
 ) -> Result<(), DbError> {
-    let _ = tx;
     match conn.execute(&"COMMIT".clone()) {
         Result.Ok(_)  => Result.Ok(()),
         Result.Err(e) => Result.Err(e),
@@ -162,7 +149,6 @@ public fn rollback_tx(
     conn: &mut MysqlConnection,
     tx: MysqlTransaction,
 ) -> Result<(), DbError> {
-    let _ = tx;
     match conn.execute(&"ROLLBACK".clone()) {
         Result.Ok(_)  => Result.Ok(()),
         Result.Err(e) => Result.Err(e),

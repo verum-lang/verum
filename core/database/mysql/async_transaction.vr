@@ -5,10 +5,7 @@
 // Spec: database spec §5.5 (affine Tx), §6.3.6 (async).
 // =============================================================================
 //
-// Mirror of `core/database/mysql/transaction.vr` over the async
-// actor surface. Reuses `MyTxOpts.render_sql()` so isolation /
-// access-mode rendering stays single-source-of-truth shared with
-// sync.
+// The actor applies both transaction commands before polling its next request.
 // =============================================================================
 
 @arch_module(
@@ -35,7 +32,7 @@ mount core.database.mysql.transaction.{
     MyAmReadWrite, MyAmReadOnly,
     my_tx_opts_default,
 };
-mount core.async.channel.oneshot;
+mount core.async.channel.{OneshotReceiver, oneshot};
 
 public type affine AsyncMysqlTransaction is {
     opts: MyTxOpts,
@@ -59,24 +56,9 @@ public async fn begin_tx_with_async(
     conn: &AsyncMysqlConnection,
     opts: MyTxOpts,
 ) -> Result<AsyncMysqlTransaction, DbError> {
-    // MySQL's BEGIN cannot carry isolation/access-mode in the same
-    // statement (PG style); it requires a preceding `SET SESSION
-    // TRANSACTION ISOLATION LEVEL …` plus optional `SET SESSION
-    // TRANSACTION READ ONLY/WRITE`. The sync transaction module
-    // already encodes this in `render_sql()` — we replay verbatim.
-    let mut sql: Text = opts.render_sql();
-    if sql.len() > 0 { sql.push_str("; "); }
-    sql.push_str("START TRANSACTION");
     let (rs, rr) = oneshot<Result<(), DbError>>();
-    let _ = conn.tx_ref().send_async(MyReqBeginTx {
-        begin_sql: sql,
-        reply: rs,
-    }).await;
-    match rr.await {
-        Result.Ok(Result.Ok(()))  => Result.Ok(make_tx(opts)),
-        Result.Ok(Result.Err(e))  => Result.Err(e),
-        Result.Err(_)      => Result.Err(actor_dropped("begin_tx")),
-    }
+    submit(conn, MyReqBeginTx { opts, reply: rs }, rr, "begin_tx").await?;
+    Result.Ok(make_tx(opts))
 }
 
 public async fn begin_tx_serializable_async(conn: &AsyncMysqlConnection)
@@ -101,26 +83,16 @@ public async fn commit_tx_async(
     conn: &AsyncMysqlConnection,
     tx: AsyncMysqlTransaction,
 ) -> Result<(), DbError> {
-    let _ = tx;
     let (rs, rr) = oneshot<Result<(), DbError>>();
-    let _ = conn.tx_ref().send_async(MyReqCommitTx { reply: rs }).await;
-    match rr.await {
-        Result.Ok(r)  => r,
-        Result.Err(_) => Result.Err(actor_dropped("commit_tx")),
-    }
+    submit(conn, MyReqCommitTx { reply: rs }, rr, "commit_tx").await
 }
 
 public async fn rollback_tx_async(
     conn: &AsyncMysqlConnection,
     tx: AsyncMysqlTransaction,
 ) -> Result<(), DbError> {
-    let _ = tx;
     let (rs, rr) = oneshot<Result<(), DbError>>();
-    let _ = conn.tx_ref().send_async(MyReqRollbackTx { reply: rs }).await;
-    match rr.await {
-        Result.Ok(r)  => r,
-        Result.Err(_) => Result.Err(actor_dropped("rollback_tx")),
-    }
+    submit(conn, MyReqRollbackTx { reply: rs }, rr, "rollback_tx").await
 }
 
 public async fn savepoint_async(
@@ -128,14 +100,7 @@ public async fn savepoint_async(
     name: &Text,
 ) -> Result<(), DbError> {
     let (rs, rr) = oneshot<Result<(), DbError>>();
-    let _ = conn.tx_ref().send_async(MyReqSavepoint {
-        name: name.clone(),
-        reply: rs,
-    }).await;
-    match rr.await {
-        Result.Ok(r)  => r,
-        Result.Err(_) => Result.Err(actor_dropped("savepoint")),
-    }
+    submit(conn, MyReqSavepoint { name: name.clone(), reply: rs }, rr, "savepoint").await
 }
 
 public async fn release_savepoint_async(
@@ -143,14 +108,7 @@ public async fn release_savepoint_async(
     name: &Text,
 ) -> Result<(), DbError> {
     let (rs, rr) = oneshot<Result<(), DbError>>();
-    let _ = conn.tx_ref().send_async(MyReqReleaseSavepoint {
-        name: name.clone(),
-        reply: rs,
-    }).await;
-    match rr.await {
-        Result.Ok(r)  => r,
-        Result.Err(_) => Result.Err(actor_dropped("release_savepoint")),
-    }
+    submit(conn, MyReqReleaseSavepoint { name: name.clone(), reply: rs }, rr, "release_savepoint").await
 }
 
 public async fn rollback_to_savepoint_async(
@@ -158,13 +116,22 @@ public async fn rollback_to_savepoint_async(
     name: &Text,
 ) -> Result<(), DbError> {
     let (rs, rr) = oneshot<Result<(), DbError>>();
-    let _ = conn.tx_ref().send_async(MyReqRollbackToSavepoint {
-        name: name.clone(),
-        reply: rs,
-    }).await;
-    match rr.await {
-        Result.Ok(r)  => r,
-        Result.Err(_) => Result.Err(actor_dropped("rollback_to_savepoint")),
+    submit(conn, MyReqRollbackToSavepoint { name: name.clone(), reply: rs }, rr, "rollback_to_savepoint").await
+}
+
+async fn submit(
+    conn: &AsyncMysqlConnection,
+    request: MysqlRequest,
+    reply: OneshotReceiver<Result<(), DbError>>,
+    operation: &Text,
+) -> Result<(), DbError> {
+    match conn.tx_ref().send_async(request).await {
+        Result.Ok(()) => {}
+        Result.Err(_) => { return Result.Err(actor_dropped(operation)); }
+    }
+    match reply.await {
+        Result.Ok(result) => result,
+        Result.Err(_) => Result.Err(actor_dropped(operation)),
     }
 }
 

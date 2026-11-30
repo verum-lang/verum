@@ -60,6 +60,7 @@ mount core.database.mysql.stmt_cache.{
     MysqlStmtCache, fingerprint,
 };
 mount core.database.mysql.wire.frontend.StmtParam;
+mount core.database.mysql.transaction.{MyTxOpts, start_transaction};
 mount core.database.mysql.config.MysqlConfig;
 mount core.async.channel.{
     Sender, Receiver, OneshotSender,
@@ -93,26 +94,26 @@ public type MysqlRequest is
         reply: OneshotSender<Result<(), DbError>>,
     }
     | MyReqBeginTx {
-        begin_sql: Text,
-        reply: OneshotSender<Result<(), DbError>>,
+        public(in core.database.mysql) opts: MyTxOpts,
+        public(in core.database.mysql) reply: OneshotSender<Result<(), DbError>>,
     }
     | MyReqCommitTx {
-        reply: OneshotSender<Result<(), DbError>>,
+        public(in core.database.mysql) reply: OneshotSender<Result<(), DbError>>,
     }
     | MyReqRollbackTx {
-        reply: OneshotSender<Result<(), DbError>>,
+        public(in core.database.mysql) reply: OneshotSender<Result<(), DbError>>,
     }
     | MyReqSavepoint {
-        name: Text,
-        reply: OneshotSender<Result<(), DbError>>,
+        public(in core.database.mysql) name: Text,
+        public(in core.database.mysql) reply: OneshotSender<Result<(), DbError>>,
     }
     | MyReqReleaseSavepoint {
-        name: Text,
-        reply: OneshotSender<Result<(), DbError>>,
+        public(in core.database.mysql) name: Text,
+        public(in core.database.mysql) reply: OneshotSender<Result<(), DbError>>,
     }
     | MyReqRollbackToSavepoint {
-        name: Text,
-        reply: OneshotSender<Result<(), DbError>>,
+        public(in core.database.mysql) name: Text,
+        public(in core.database.mysql) reply: OneshotSender<Result<(), DbError>>,
     }
     /// Open a streaming LOAD DATA LOCAL INFILE session. Actor
     /// takes over the wire, acks via `ack`, then drives a sub-loop
@@ -531,11 +532,8 @@ fn run_actor(mut conn: MysqlConnection, mut rx: Receiver<MysqlRequest>) {
                 let r = conn.ping();
                 let _ = reply.send(r);
             }
-            Maybe.Some(MyReqBeginTx { begin_sql, reply }) => {
-                let r: Result<(), DbError> = match conn.execute(&begin_sql) {
-                    Result.Ok(_)  => Result.Ok(()),
-                    Result.Err(e) => Result.Err(e),
-                };
+            Maybe.Some(MyReqBeginTx { opts, reply }) => {
+                let r = start_transaction(&mut conn, &opts);
                 let _ = reply.send(r);
             }
             Maybe.Some(MyReqCommitTx { reply }) => {
