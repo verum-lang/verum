@@ -34,7 +34,7 @@ public module types;
 public module s3;
 
 public mount .types.{
-    ObjectStore, StorageError, ObjectMetadata,
+    ObjectStore, StorageError, ObjectMetadata, UserMetadata,
     PutOptions, GetOptions, ListOptions, ListPage,
     PresignOptions, PresignMethod,
     put_options_default, get_options_default, presign_options_get,

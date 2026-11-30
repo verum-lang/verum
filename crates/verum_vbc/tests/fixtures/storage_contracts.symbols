@@ -1,0 +1,7 @@
+storage/mod.vr mount:ObjectMetadata mount:UserMetadata mount:StorageError mount:GetOptions mount:ListOptions mount:ListPage mount:PresignMethod mount:PresignOptions mount:put_options_default mount:get_options_default mount:presign_options_get
+storage/types.vr StorageError UserMetadata UserMetadata.new UserMetadata.insert UserMetadata.get UserMetadata.as_map ObjectMetadata ObjectMetadata.new ObjectMetadata.key ObjectMetadata.content_length ObjectMetadata.etag ObjectMetadata.content_type ObjectMetadata.last_modified ObjectMetadata.user_metadata PutOptions put_options_default GetOptions get_options_default GetOptions.byte_range GetOptions.with_range ListOptions ListOptions.new ListOptions.max_keys ListPage PresignMethod PresignOptions PresignOptions.new PresignOptions.expires_seconds presign_options_get mount:Map mount:List mount:Rfc3339Time
+time/rfc3339.vr Rfc3339Time
+collections/mod.vr mount:Map mount:List
+text/text.vr Text.from Text.to_text Text.to_ascii_lowercase Text.chars utf8_decode_char_len utf8_char_len Chars Iterator@Chars.next IntoIterator@Chars.into_iter Clone@Text.clone Drop@Text.drop PartialEq@Text.eq Hash@Text.hash Eq@Text
+text/char.vr Char.to_ascii_lowercase Char.is_ascii_uppercase
+intrinsics/runtime/text.vr text_copy text_release_storage

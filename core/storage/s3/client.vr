@@ -15,9 +15,7 @@
 // `core.storage.s3.signing`. Supports permanent IAM-user keys + STS
 // session credentials (with `X-Amz-Security-Token`).
 //
-// **Multipart upload.** Single-shot `put` works up to 5 GiB; for
-// larger objects, callers use the multipart helpers
-// (`init_multipart` / `upload_part` / `complete_multipart`).
+// **Upload.** The client sends a buffered object in one PUT request.
 //
 // **Endpoint flavours.** Path-style (`<endpoint>/<bucket>/<key>`)
 // + virtual-hosted-style (`<bucket>.<endpoint>/<key>`). MinIO +
@@ -48,12 +46,13 @@ mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
 mount collections.{List, Map};
 mount core.encoding.hex.{encode as hex_encode};
 mount core.net.http.{Headers, HttpClient, Method, Request, Response};
+mount core.net.url.percent_encode;
 mount core.hash.crypto.sha256.{Sha256, digest};
 mount time.system_time.epoch_seconds;
 mount time.rfc3339.{Rfc3339Time};
 
 mount core.storage.types.{
-    ObjectStore, StorageError, ObjectMetadata,
+    ObjectStore, StorageError, ObjectMetadata, UserMetadata,
     PutOptions, GetOptions, ListOptions, ListPage,
     PresignOptions, PresignMethod,
     put_options_default, get_options_default,
@@ -77,7 +76,7 @@ public type S3Config is {
     /// Use path-style addressing (`<endpoint>/<bucket>/...`). Set
     /// to true for MinIO / older AWS regions; false for modern AWS.
     path_style:  Bool,
-    timeout_ms:  Int { >= 1 },
+    @clone(copy) timeout_ms: Int { >= 1 },
 };
 
 pub fn s3_config(
@@ -133,8 +132,8 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
         if let Maybe.Some(et) = &options.if_match_etag {
             headers.insert("if-match".to_text(), et.clone());
         }
-        for (k, v) in options.user_metadata.iter() {
-            headers.insert(f"x-amz-meta-{k.to_lower()}", v.clone());
+        for (k, v) in options.user_metadata.as_map().iter() {
+            headers.insert(f"x-amz-meta-{k}", v);
         }
 
         let signed = sign_request(
@@ -148,12 +147,12 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             &"s3".to_text(),
             &now,
         ).map_err(|e| StorageError.Backend(e))?;
-        for (k, v) in signed.headers.iter() { headers.insert(k.clone(), v.clone()); }
+        signed.apply_to(&mut headers);
 
         let req = request_with_signed_headers(Method.Put, url, &headers).body_bytes(data.clone());
         let resp = self.http.send(req).await
             .map_err(|e| StorageError.Network(f"{e}"))?;
-        if resp.status_code().code() == 409 {
+        if resp.status_code().code() == 409 || resp.status_code().code() == 412 {
             return Result.Err(StorageError.Conflict(extract_error_message(&resp)));
         }
         if resp.status_code().code() == 403 {
@@ -163,14 +162,8 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             return Result.Err(StorageError.Backend(f"PUT HTTP {resp.status_code()} {extract_error_message(&resp)}"));
         }
         let etag = header_etag(resp.headers());
-        Result.Ok(ObjectMetadata {
-            key:           key.clone(),
-            content_length: data.len(),
-            content_type:  options.content_type.clone(),
-            etag,
-            last_modified: now_rfc3339(),
-            user_metadata: options.user_metadata.clone(),
-        })
+        ObjectMetadata.new(key.clone(), data.len(), options.content_type.clone(), etag,
+            now_rfc3339(), options.user_metadata.clone())
     }
 
     async fn get(
@@ -185,7 +178,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
 
         let mut headers: Map<Text, Text> = Map.new();
         headers.insert("host".to_text(), host.clone());
-        if let Maybe.Some((start, end)) = options.range {
+        if let Maybe.Some((start, end)) = options.byte_range() {
             headers.insert("range".to_text(), f"bytes={start}-{end}");
         }
         if let Maybe.Some(etag) = &options.if_none_match {
@@ -204,7 +197,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             &"s3".to_text(),
             &now,
         ).map_err(|e| StorageError.Backend(e))?;
-        for (k, v) in signed.headers.iter() { headers.insert(k.clone(), v.clone()); }
+        signed.apply_to(&mut headers);
 
         let req = request_with_signed_headers(Method.Get, url, &headers).body_bytes(empty_body);
         let resp = self.http.send(req).await
@@ -215,7 +208,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
         if !resp.is_success() {
             return Result.Err(StorageError.Backend(f"GET HTTP {resp.status_code()} {extract_error_message(&resp)}"));
         }
-        let meta = parse_metadata_from_headers(key, resp.headers(), resp.body_bytes().len());
+        let meta = parse_metadata_from_headers(key, resp.headers(), resp.body_bytes().len())?;
         Result.Ok((meta, resp.into_body()))
     }
 
@@ -239,7 +232,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             &"s3".to_text(),
             &now,
         ).map_err(|e| StorageError.Backend(e))?;
-        for (k, v) in signed.headers.iter() { headers.insert(k.clone(), v.clone()); }
+        signed.apply_to(&mut headers);
 
         let req = request_with_signed_headers(Method.Head, url, &headers).body_bytes(empty_body);
         let resp = self.http.send(req).await
@@ -249,7 +242,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             return Result.Err(StorageError.Backend(f"HEAD HTTP {resp.status_code()}"));
         }
         let cl = resp.content_length().unwrap_or(0);
-        Result.Ok(parse_metadata_from_headers(key, resp.headers(), cl))
+        parse_metadata_from_headers(key, resp.headers(), cl)
     }
 
     async fn delete(&self, key: &Text) -> Result<(), StorageError> {
@@ -272,7 +265,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             &"s3".to_text(),
             &now,
         ).map_err(|e| StorageError.Backend(e))?;
-        for (k, v) in signed.headers.iter() { headers.insert(k.clone(), v.clone()); }
+        signed.apply_to(&mut headers);
 
         let req = request_with_signed_headers(Method.Delete, url, &headers).body_bytes(empty_body);
         let resp = self.http.send(req).await
@@ -296,7 +289,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
         if let Maybe.Some(t) = &options.continuation_token {
             q.push(("continuation-token".to_text(), t.clone()));
         }
-        q.push(("max-keys".to_text(), f"{options.max_keys}"));
+        q.push(("max-keys".to_text(), f"{options.max_keys()}"));
 
         let path = compose_bucket_path(&self.config);
         let url  = f"{compose_bucket_url(&self.config)}?{encode_query(&q)}";
@@ -317,7 +310,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             &"s3".to_text(),
             &now,
         ).map_err(|e| StorageError.Backend(e))?;
-        for (k, v) in signed.headers.iter() { headers.insert(k.clone(), v.clone()); }
+        signed.apply_to(&mut headers);
 
         let req = request_with_signed_headers(Method.Get, url, &headers).body_bytes(empty_body);
         let resp = self.http.send(req).await
@@ -351,7 +344,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             &self.config.region,
             &"s3".to_text(),
             &now,
-            options.expires_seconds,
+            options.expires_seconds(),
         ).map_err(|e| StorageError.Backend(e))?;
 
         let url = f"{compose_object_url(&self.config, key)}?{encode_query(&signed_q)}";
@@ -378,7 +371,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             &"s3".to_text(),
             &now,
         ).map_err(|e| StorageError.Backend(e))?;
-        for (k, v) in signed.headers.iter() { headers.insert(k.clone(), v.clone()); }
+        signed.apply_to(&mut headers);
 
         let req = request_with_signed_headers(Method.Head, url, &headers).body_bytes(empty_body);
         let resp = self.http.send(req).await
@@ -446,10 +439,13 @@ fn extract_host(endpoint: &Text) -> Text {
         Maybe.None    => 0,
     };
     let rest = endpoint.substring(after_scheme, endpoint.len());
-    let host_end = match rest.find_byte_any(b"/?#") {
-        Maybe.Some(p) => p,
-        Maybe.None    => rest.len(),
-    };
+    let bytes = rest.as_bytes();
+    let mut host_end = 0;
+    while host_end < bytes.len() {
+        let b = bytes[host_end];
+        if b == b'/' || b == b'?' || b == b'#' { break; }
+        host_end += 1;
+    }
     rest.substring(0, host_end)
 }
 
@@ -463,9 +459,9 @@ fn encode_query(pairs: &List<(Text, Text)>) -> Text {
     let mut i: Int = 0;
     while i < pairs.len() {
         if i > 0 { out = out.concat(&"&"); }
-        out = out.concat(&&core.storage.s3.signing.percent_encode_strict(&pairs[i].0));
+        out.push_str(&percent_encode(&pairs[i].0));
         out = out.concat(&"=");
-        out = out.concat(&&core.storage.s3.signing.percent_encode_strict(&pairs[i].1));
+        out.push_str(&percent_encode(&pairs[i].1));
         i = i + 1;
     }
     out
@@ -492,7 +488,7 @@ fn header_etag(headers: &Headers) -> Text {
 
 fn parse_metadata_from_headers(
     key: &Text, headers: &Headers, content_length: Int,
-) -> ObjectMetadata {
+) -> Result<ObjectMetadata, StorageError> {
     let etag = header_etag(headers);
     let content_type = match headers.get(&"content-type") {
         Maybe.Some(value) => value.clone(),
@@ -506,21 +502,14 @@ fn parse_metadata_from_headers(
         Maybe.Some(time) => time,
         Maybe.None => now_rfc3339(),
     };
-    let mut user_metadata: Map<Text, Text> = Map.new();
+    let mut user_metadata = UserMetadata.new();
     for (k, v) in headers.iter() {
         if k.starts_with("x-amz-meta-") {
             let stripped = k.substring(11, k.len());
             user_metadata.insert(stripped, v.clone());
         }
     }
-    ObjectMetadata {
-        key: key.clone(),
-        content_length,
-        content_type,
-        etag,
-        last_modified,
-        user_metadata,
-    }
+    ObjectMetadata.new(key.clone(), content_length, content_type, etag, last_modified, user_metadata)
 }
 
 fn strip_quotes(s: &Text) -> Text {
@@ -577,24 +566,24 @@ fn parse_list_v2_response(body: &[Byte]) -> Result<ListPage, StorageError> {
         };
         let end = match xml.find_str_after("</Contents>", start) {
             Maybe.Some(p) => p,
-            Maybe.None    => break,
+            Maybe.None    => return Err(StorageError.Backend("unterminated list entry")),
         };
         let block = xml.substring(start + 10, end);
-        let key = extract_xml_text(&block, "Key").unwrap_or_else(|| "".to_text());
-        let size_text = extract_xml_text(&block, "Size").unwrap_or_else(|| "0".to_text());
-        let size = size_text.parse_int().unwrap_or(0);
+        let key = match extract_xml_text(&block, "Key") {
+            Maybe.Some(value) => value,
+            Maybe.None => return Err(StorageError.Backend("list entry has no key")),
+        };
+        let size = match extract_xml_text(&block, "Size") {
+            Maybe.Some(value) => value.parse_int().map_err(|_| StorageError.Backend("invalid list entry size"))?,
+            Maybe.None => return Err(StorageError.Backend("list entry has no size")),
+        };
         let etag = strip_quotes(&extract_xml_text(&block, "ETag").unwrap_or_else(|| "".to_text()));
-        let last = extract_xml_text(&block, "LastModified")
-            .and_then(|s| core.time.rfc3339.parse(&s).ok())
-            .unwrap_or_else(|| now_rfc3339());
-        objects.push(ObjectMetadata {
-            key,
-            content_length: size,
-            content_type:   "application/octet-stream".to_text(),
-            etag,
-            last_modified:  last,
-            user_metadata:  Map.new(),
-        });
+        let last = match extract_xml_text(&block, "LastModified") {
+            Maybe.Some(value) => core.time.rfc3339.parse(&value)
+                .map_err(|_| StorageError.Backend("invalid list entry modification time"))?,
+            Maybe.None => return Err(StorageError.Backend("list entry has no modification time")),
+        };
+        objects.push(ObjectMetadata.new(key, size, "application/octet-stream", etag, last, UserMetadata.new())?);
         i = end + 11;
     }
 

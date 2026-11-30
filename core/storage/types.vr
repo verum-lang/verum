@@ -45,6 +45,24 @@ mount time.rfc3339.Rfc3339Time;
 // Object metadata
 // =============================================================================
 
+/// Object-store metadata names use ASCII case-insensitive lookup.
+@derive(Eq, Clone, Debug)
+public type UserMetadata is { entries: Map<Text, Text> };
+
+implement UserMetadata {
+    public fn new() -> UserMetadata { UserMetadata { entries: Map.new() } }
+
+    public fn insert(&mut self, name: Text, value: Text) {
+        self.entries.insert(name.to_ascii_lowercase(), value);
+    }
+
+    public fn get(&self, name: &Text) -> Maybe<Text> {
+        self.entries.get(name.to_ascii_lowercase())
+    }
+
+    public fn as_map(&self) -> &Map<Text, Text> { &self.entries }
+}
+
 @derive(Eq, Clone, Debug)
 public type ObjectMetadata is {
     /// Storage-side stable identifier (the key under which the
@@ -54,16 +72,31 @@ public type ObjectMetadata is {
     @clone(copy) content_length: Int { >= 0 },
     /// MIME type (defaults to `application/octet-stream`).
     content_type:  Text,
-    /// Hex-encoded ETag — typically MD5(content) for single-part
-    /// uploads or `MD5(MD5(part1) || MD5(part2) || ...)` for
-    /// multipart. Verifies content integrity on round-trip.
+    /// Opaque backend version identifier for conditional requests.
     etag:          Text,
     /// Last-modified timestamp.
     last_modified: Rfc3339Time,
     /// User-supplied metadata key-value pairs (`x-amz-meta-*` for S3,
     /// equivalent for other backends). Keys lowercase.
-    user_metadata: Map<Text, Text>,
+    user_metadata: UserMetadata,
 };
+
+implement ObjectMetadata {
+    public fn new(
+        key: Text, content_length: Int, content_type: Text,
+        etag: Text, last_modified: Rfc3339Time, user_metadata: UserMetadata,
+    ) -> Result<ObjectMetadata, StorageError> {
+        if content_length < 0 { return Err(StorageError.Backend("negative object length")); }
+        Ok(ObjectMetadata { key, content_length, content_type, etag, last_modified, user_metadata })
+    }
+
+    public fn key(&self) -> &Text { &self.key }
+    public fn content_length(&self) -> Int { self.content_length }
+    public fn content_type(&self) -> &Text { &self.content_type }
+    public fn etag(&self) -> &Text { &self.etag }
+    public fn last_modified(&self) -> &Rfc3339Time { &self.last_modified }
+    public fn user_metadata(&self) -> &UserMetadata { &self.user_metadata }
+}
 
 // =============================================================================
 // Errors
@@ -74,9 +107,10 @@ public type StorageError is
     | AccessDenied(Text)
     | Network(Text)
     | InvalidKey(Text)
-    | TooLarge { size: Int, limit: Int }
+    | InvalidOptions(Text)
+    | TooLarge { public size: Int, public limit: Int }
     | Conflict(Text)
-    | ChecksumMismatch { expected: Text, computed: Text }
+    | ChecksumMismatch { public expected: Text, public computed: Text }
     | Backend(Text);
 
 implement Display for StorageError {
@@ -86,6 +120,7 @@ implement Display for StorageError {
             StorageError.AccessDenied(reason)    => f.write_str(f"storage: access denied: {reason}".as_str()),
             StorageError.Network(reason)         => f.write_str(f"storage: network: {reason}".as_str()),
             StorageError.InvalidKey(reason)      => f.write_str(f"storage: invalid key: {reason}".as_str()),
+            StorageError.InvalidOptions(reason)  => f.write_str(f"storage: invalid options: {reason}".as_str()),
             StorageError.TooLarge { size, limit } => f.write_str(f"storage: object too large ({size} > {limit})".as_str()),
             StorageError.Conflict(reason)        => f.write_str(f"storage: conflict: {reason}".as_str()),
             StorageError.ChecksumMismatch { expected, computed } => f.write_str(
@@ -105,20 +140,20 @@ implement Debug for StorageError {
 
 @derive(Clone, Debug)
 public type PutOptions is {
-    content_type:  Text,
-    user_metadata: Map<Text, Text>,
+    public content_type:  Text,
+    public user_metadata: UserMetadata,
     /// If set, server-side enforces "key must not exist" and
     /// returns `Conflict` if it does — atomic upload-once semantics.
-    if_none_match: Bool,
+    public if_none_match: Bool,
     /// If set, server-side enforces matching ETag — used for
     /// optimistic-concurrency overwrites.
-    if_match_etag: Maybe<Text>,
+    public if_match_etag: Maybe<Text>,
 };
 
 pub fn put_options_default() -> PutOptions {
     PutOptions {
         content_type:  "application/octet-stream".to_text(),
-        user_metadata: Map.new(),
+        user_metadata: UserMetadata.new(),
         if_none_match: false,
         if_match_etag: Maybe.None,
     }
@@ -130,11 +165,23 @@ public type GetOptions is {
     range:        Maybe<(Int, Int)>,
     /// Conditional GET — return 304-equivalent if the object ETag
     /// matches.
-    if_none_match: Maybe<Text>,
+    public if_none_match: Maybe<Text>,
 };
 
 pub fn get_options_default() -> GetOptions {
     GetOptions { range: Maybe.None, if_none_match: Maybe.None }
+}
+
+implement GetOptions {
+    public fn with_range(mut self, start: Int, end_inclusive: Int) -> Result<GetOptions, StorageError> {
+        if start < 0 || end_inclusive < start {
+            return Err(StorageError.InvalidOptions("byte range requires 0 <= start <= end"));
+        }
+        self.range = Maybe.Some((start, end_inclusive));
+        Ok(self)
+    }
+
+    public fn byte_range(&self) -> Maybe<(Int, Int)> { self.range }
 }
 
 // =============================================================================
@@ -143,24 +190,35 @@ pub fn get_options_default() -> GetOptions {
 
 @derive(Clone, Debug)
 public type ListOptions is {
-    prefix:     Maybe<Text>,
+    public prefix:     Maybe<Text>,
     /// Hierarchy delimiter for "directory-style" listing (typically `/`).
     /// When set, common prefixes are returned separately from object keys.
-    delimiter:  Maybe<Text>,
+    public delimiter:  Maybe<Text>,
     /// Pagination — opaque token from a previous `list` call.
-    continuation_token: Maybe<Text>,
+    public continuation_token: Maybe<Text>,
     /// Cap on the number of objects returned in this page.
     @clone(copy) max_keys:   Int { >= 1, <= 1000 },
 };
 
+implement ListOptions {
+    public fn new(max_keys: Int) -> Result<ListOptions, StorageError> {
+        if max_keys < 1 || max_keys > 1000 {
+            return Err(StorageError.InvalidOptions("page size must be between 1 and 1000"));
+        }
+        Ok(ListOptions { prefix: Maybe.None, delimiter: Maybe.None, continuation_token: Maybe.None, max_keys })
+    }
+
+    public fn max_keys(&self) -> Int { self.max_keys }
+}
+
 @derive(Clone, Debug)
 public type ListPage is {
-    objects:        List<ObjectMetadata>,
+    public objects:        List<ObjectMetadata>,
     /// "Directory-style" prefixes when a delimiter was supplied.
-    common_prefixes: List<Text>,
+    public common_prefixes: List<Text>,
     /// Token to pass back as `continuation_token` for the next page.
     /// `Maybe.None` when the listing is complete.
-    next_token:     Maybe<Text>,
+    public next_token:     Maybe<Text>,
 };
 
 // =============================================================================
@@ -176,20 +234,27 @@ public type PresignMethod is
 
 @derive(Clone, Debug)
 public type PresignOptions is {
-    method:           PresignMethod,
+    public method:           PresignMethod,
     /// Validity duration in seconds (1 ≤ N ≤ 7 days for AWS S3).
     @clone(copy) expires_seconds:  Int { >= 1, <= 604800 },
     /// Optional overrides — Content-Type for PUT, response-Content-
     /// Disposition for GET, etc.
-    extra_query:      Map<Text, Text>,
+    public extra_query:      Map<Text, Text>,
 };
 
-pub fn presign_options_get(expires_seconds: Int) -> PresignOptions {
-    PresignOptions {
-        method:          PresignMethod.Get,
-        expires_seconds,
-        extra_query:     Map.new(),
+implement PresignOptions {
+    public fn new(method: PresignMethod, expires_seconds: Int) -> Result<PresignOptions, StorageError> {
+        if expires_seconds < 1 || expires_seconds > 604800 {
+            return Err(StorageError.InvalidOptions("expiry must be between 1 and 604800 seconds"));
+        }
+        Ok(PresignOptions { method, expires_seconds, extra_query: Map.new() })
     }
+
+    public fn expires_seconds(&self) -> Int { self.expires_seconds }
+}
+
+pub fn presign_options_get(expires_seconds: Int) -> Result<PresignOptions, StorageError> {
+    PresignOptions.new(PresignMethod.Get, expires_seconds)
 }
 
 // =============================================================================
@@ -197,9 +262,7 @@ pub fn presign_options_get(expires_seconds: Int) -> PresignOptions {
 // =============================================================================
 
 public type ObjectStore is protocol {
-    /// Single-shot upload — the entire payload is buffered into one
-    /// request. For very large objects (≥ 5 MiB on S3), use the
-    /// multipart upload helpers in concrete adapters.
+    /// Single-shot upload. The entire payload is buffered into one request.
     async fn put(
         &self,
         key:     &Text,

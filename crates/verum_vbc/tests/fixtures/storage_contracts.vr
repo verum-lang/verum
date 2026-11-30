@@ -1,0 +1,48 @@
+mount core.storage.{
+    ObjectMetadata, UserMetadata, StorageError, GetOptions, ListOptions, ListPage,
+    PresignMethod, PresignOptions, put_options_default, get_options_default, presign_options_get,
+};
+mount core.time.rfc3339.Rfc3339Time;
+
+fn probe_storage_options() -> Int {
+    if ListOptions.new(0) is Ok(_) || ListOptions.new(1001) is Ok(_) { return 2; }
+    let mut page = match ListOptions.new(1000) { Ok(value) => value, Err(_) => return 3 };
+    page.continuation_token = Some("opaque 1");
+    if page.max_keys() != 1000 || page.continuation_token != Some("opaque 1") { return 4; }
+    if !(ListOptions.new(1) is Ok(_)) { return 5; }
+    if !(get_options_default().byte_range() is None) { return 6; }
+    if get_options_default().with_range(-1, 1) is Ok(_) || get_options_default().with_range(2, 1) is Ok(_) { return 7; }
+    let mut get = match get_options_default().with_range(5, 5) { Ok(value) => value, Err(_) => return 8 };
+    get.if_none_match = Some("revision");
+    if !(get.byte_range() is Some((5, 5))) || get.if_none_match != Some("revision") { return 9; }
+    if presign_options_get(0) is Ok(_) || PresignOptions.new(PresignMethod.Put, 604801) is Ok(_) { return 10; }
+    let short = match presign_options_get(1) { Ok(value) => value, Err(_) => return 11 };
+    let long = match PresignOptions.new(PresignMethod.Put, 604800) { Ok(value) => value, Err(_) => return 12 };
+    if !(short.method is PresignMethod.Get) || short.expires_seconds() != 1 { return 13; }
+    if !(long.method is PresignMethod.Put) || long.expires_seconds() != 604800 { return 14; }
+    1
+}
+
+fn probe_storage_results() -> Int {
+    let timestamp = Rfc3339Time { unix_seconds: 71, nanos: 4, offset_minutes: 0 };
+    let mut put = put_options_default();
+    put.user_metadata.insert("Owner", "first");
+    put.user_metadata.insert("OWNER", "second");
+    if put.user_metadata.as_map().len() != 1 || put.user_metadata.get(&"oWnEr") != Some("second") { return 2; }
+    let result = ObjectMetadata.new("folder/été", 0, put.content_type, "opaque-etag", timestamp, put.user_metadata);
+    let meta = match result { Ok(value) => value, Err(_) => return 3 };
+    if *meta.key() != "folder/été" || meta.content_length() != 0 || *meta.etag() != "opaque-etag" { return 4; }
+    if *meta.content_type() != "application/octet-stream" || meta.last_modified().unix_seconds != 71 { return 5; }
+    if meta.user_metadata().get(&"owner") != Some("second") { return 6; }
+    let mut objects: List<ObjectMetadata> = List.new();
+    objects.push(meta);
+    let listing = ListPage { objects, common_prefixes: ["children/"], next_token: Some("next") };
+    if listing.objects.len() != 1 || listing.common_prefixes[0] != "children/" || listing.next_token != Some("next") { return 7; }
+    let invalid = ObjectMetadata.new("x", -1, "text/plain", "etag", timestamp, UserMetadata.new());
+    if !(invalid is Err(StorageError.Backend(_))) { return 8; }
+    let failure = StorageError.TooLarge { size: 9, limit: 7 };
+    match failure {
+        StorageError.TooLarge { size, limit } if size == 9 && limit == 7 => 1,
+        _ => 9,
+    }
+}

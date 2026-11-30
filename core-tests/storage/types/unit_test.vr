@@ -6,18 +6,21 @@
 // data ADTs. The `ObjectStore` protocol itself needs a backend
 // instance to test; this file covers the testable data surface:
 //
-//   * `StorageError` — 8-variant error ADT
+//   * `StorageError` construction and formatting
 //   * `PresignMethod` — 4-variant HTTP method enum
-//   * `PutOptions` / `GetOptions` / `ListOptions` / `PresignOptions`
-//     defaults
-//   * `ObjectMetadata` / `ListPage` field round-trip
 // =============================================================================
 
 mount core.storage.types.{StorageError, PresignMethod};
 
 // =============================================================================
-// Section 1: StorageError 8-variant construction
+// Section 1: StorageError construction
 // =============================================================================
+
+@test
+fn test_storage_error_invalid_options() {
+    let e = StorageError.InvalidOptions("page size");
+    assert(f"{e}".contains("page size"));
+}
 
 @test
 fn test_storage_error_not_found_construction() {

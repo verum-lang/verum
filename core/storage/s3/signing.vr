@@ -90,6 +90,14 @@ public type SignedHeaders is {
     headers: Map<Text, Text>,
 };
 
+implement SignedHeaders {
+    public fn as_map(&self) -> &Map<Text, Text> { &self.headers }
+
+    public fn apply_to(&self, target: &mut Map<Text, Text>) {
+        for (name, value) in self.headers.iter() { target.insert(name, value); }
+    }
+}
+
 // =============================================================================
 // Public entry — sign an HTTP request
 // =============================================================================
