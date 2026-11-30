@@ -1,0 +1,103 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @description: Access selection preserves unconsumed SQL syntax and honors the table's rowid declarations.
+
+module core.database.sqlite.native.l5_sql.access_plan_client;
+mount core.base.memory.Heap;
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l5_sql.access_planning.plan_access;
+mount core.database.sqlite.native.l5_sql.ast.{Expr, SqlLiteral, BinOp, ColumnDef, CreateTableStmt, TableRef, TableConstraint};
+mount core.database.sqlite.native.l5_sql.ast.{SelectStmt, SelectKind, SimpleSelect, ResultColumnItem, OrderTerm, OrderDirection};
+mount core.database.sqlite.native.planner_cost.cost.AccessMethod;
+mount core.database.sqlite.native.l6_session.schema_cache.{TableMeta, IndexMeta, table_meta_from_create};
+
+fn relation() -> TableRef { TableRef { schema: "main", name: "records", alias: "" } }
+
+fn make_table(without: Bool, shadow: Bool) -> TableMeta {
+    let mut cols: List<ColumnDef> = List.new();
+    cols.push(ColumnDef { name: "id", declared_type: "integer", constraints: [] });
+    cols.push(ColumnDef { name: "kind", declared_type: "TEXT", constraints: [] });
+    cols.push(ColumnDef { name: "detail", declared_type: "TEXT", constraints: [] });
+    if shadow { cols.push(ColumnDef { name: "rowid", declared_type: "TEXT", constraints: [] }); }
+    let stmt = CreateTableStmt {
+        if_not_exists: false, temporary: false, table: relation(), columns: cols,
+        constraints: [TableConstraint.TcPrimaryKey(["id"], Maybe.None, false)],
+        strict: false, without_rowid: without,
+    };
+    table_meta_from_create(&stmt, 3, "CREATE TABLE records")
+}
+
+fn column(name: Text) -> Expr { Expr.EColumn(relation(), name) }
+fn integer_seven() -> Expr { Expr.ELit(SqlLiteral.LInt(7 as Int64)) }
+fn equality(name: Text) -> Expr { Expr.EBinary(BinOp.BEq, Heap.new(column(name)), Heap.new(integer_seven())) }
+
+fn probe_access_residual() -> Int {
+    let table = make_table(false, false);
+    let ix = IndexMeta { schema: "main", name: "by_kind", table_name: "records", root_page: 11, columns: ["kind"], unique: false };
+    let mut indexes: List<IndexMeta> = List.new();
+    indexes.push(ix);
+    let requested: List<Text> = ["detail"];
+    let condition = Expr.EBinary(BinOp.BAnd, Heap.new(equality("kind")), Heap.new(Expr.EBinary(
+        BinOp.BIs, Heap.new(Expr.ELit(SqlLiteral.LNull)), Heap.new(column("detail")),
+    )));
+    let plan = plan_access(Maybe.Some(&condition), &table, &indexes, &requested);
+    let seek = match plan.access_method() { AccessMethod.AmIndexSeek(k) => *k == 1, _ => false };
+    let residual = match plan.residual_predicate() {
+        Maybe.Some(Expr.EBinary(BinOp.BIs, lhs, rhs)) => {
+            let has_null = lhs.as_ref() is Expr.ELit(SqlLiteral.LNull);
+            match rhs.as_ref() {
+                Expr.EColumn(t, name) => has_null && t.name == "records" && name == &"detail",
+                _ => false,
+            }
+        },
+        _ => false,
+    };
+    if seek && residual && plan.index_root_page() == 11 && plan.seek_keys().len() == 1 { 1 } else { 0 }
+}
+
+fn probe_rowid_aliases() -> Int {
+    let table = make_table(false, false);
+    let shadowed = make_table(false, true);
+    let without = make_table(true, false);
+    let none: List<IndexMeta> = [];
+    let projected: List<Text> = ["detail"];
+    let id = equality("ID");
+    let hidden = equality("RoWiD");
+    let identifier = plan_access(Maybe.Some(&id), &table, &none, &projected);
+    let hidden_alias = plan_access(Maybe.Some(&hidden), &table, &none, &projected);
+    let declared = plan_access(Maybe.Some(&hidden), &shadowed, &none, &projected);
+    let no_rowid = plan_access(Maybe.Some(&hidden), &without, &none, &projected);
+    if identifier.access_method() is AccessMethod.AmRowidLookup && hidden_alias.access_method() is AccessMethod.AmRowidLookup
+        && declared.access_method() is AccessMethod.AmFullScan && no_rowid.access_method() is AccessMethod.AmFullScan { 1 } else { 0 }
+}
+
+fn probe_subquery_residual() -> Int {
+    let table = make_table(false, false);
+    let none: List<IndexMeta> = [];
+    let projected: List<Text> = [];
+    let source = SimpleSelect {
+        distinct: false, result_columns: [ResultColumnItem.RcExpr(integer_seven(), "seven")],
+        from: Maybe.None, where_clause: Maybe.None, group_by: [], having: Maybe.None,
+    };
+    let order = OrderTerm { expr: integer_seven(), direction: OrderDirection.OdDesc, nulls_first: Maybe.None };
+    let mut ordering: List<OrderTerm> = List.new();
+    ordering.push(order);
+    let mut expr = Expr.ESubquery(Heap.new(SelectStmt { kind: SelectKind.SkSimple(source), order_by: ordering, limit: Maybe.None }));
+    let plan = plan_access(Maybe.Some(&expr), &table, &none, &projected);
+    match &mut expr { Expr.ESubquery(query) => { query.as_mut().order_by.clear(); }, _ => {} }
+    match plan.residual_predicate() {
+        Maybe.Some(Expr.ESubquery(copied)) => {
+            if copied.as_ref().order_by.len() == 1 && plan.access_method() is AccessMethod.AmFullScan { 1 } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+fn main() {
+    assert(probe_access_residual() == 1);
+    assert(probe_rowid_aliases() == 1);
+    assert(probe_subquery_residual() == 1);
+}

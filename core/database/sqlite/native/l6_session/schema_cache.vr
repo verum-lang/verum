@@ -84,6 +84,20 @@ implement TableMeta {
 
     public(in core.database.sqlite.native) fn root_page(&self) -> Int { self.root_page }
     public(in core.database.sqlite.native) fn has_rowid(&self) -> Bool { !self.without_rowid }
+
+    public(in core.database.sqlite.native) fn is_rowid_column(&self, name: &Text) -> Bool {
+        if !self.has_rowid() { return false; }
+        if let Maybe.Some(index) = self.column_index(name) {
+            // A declared column shadows the hidden rowid spelling. Only a
+            // single INTEGER primary key aliases rowid, including a table constraint.
+            return self.primary_key_cols.len() == 1
+                && equal_ascii_nocase(self.column_name(index), &self.primary_key_cols[0])
+                && equal_ascii_nocase(&self.columns[index].declared_type, &"INTEGER");
+        }
+        equal_ascii_nocase(name, &"rowid") || equal_ascii_nocase(name, &"_rowid_")
+            || equal_ascii_nocase(name, &"oid")
+    }
+
 }
 
 public type IndexMeta is {
