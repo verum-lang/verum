@@ -47,7 +47,6 @@ mount core.math.infinity_topos.{
 };
 mount core.math.infinity_category.{
     InfinityCategory,
-    InfinityFunctor,
 };
 mount core.math.kan_extension.{
     InfLeftKanExtension,
@@ -77,6 +76,7 @@ mount core.base.maybe.{Maybe, Some, None};
 /// accepted by fiat within the theory, while Conditional is above Definition
 /// because a conditional proof depends on explicit assumptions that have
 /// themselves been acknowledged.
+@derive(Clone)
 public type EpistemicStatus is
     Retracted
     | Interpretation
@@ -186,6 +186,7 @@ implement PartialOrd for EpistemicStatus {
 /// Classifies the logical role of a `Claim` within a theory.
 /// The distinction matters for the epistemic functor: an `Axiom` is
 /// taken as given while a `Conjecture` awaits proof.
+@derive(Clone)
 public type ClaimType is
     Axiom
     | Theorem
@@ -205,6 +206,7 @@ public type ClaimType is
 ///  * `claim_type` — logical category (Axiom, Theorem, …)
 ///  * `content` — the statement itself (opaque text or formula handle)
 ///  * `status` — current epistemic status (may change via propagation)
+@derive(Clone)
 public type Claim is {
     id:         Text,
     claim_type: ClaimType,
@@ -222,6 +224,8 @@ implement Claim {
     ) -> Claim {
         Claim { id, claim_type, content, status }
     }
+
+    public fn status_rank(&self) -> Int { self.status.rank() }
 
     /// A claim is sound iff its status is active and its type is not Retraction.
     public fn is_sound(&self) -> Bool {
@@ -242,37 +246,70 @@ implement Claim {
 // 4. Theory — ∞-category of claims with epistemic functor
 // =============================================================================
 
-/// A mathematical theory presented as:
-///  * `name` — display name
-///  * `claims` — an ∞-category whose objects are Claims
-///  * `functor` — the epistemic functor ε_T : C_T → EpistemicStatus
-///  * `statements` — flat list of claim ids in dependency order
-///  * `dependencies`— forward adjacency list: each claim id maps to the
-///  ids of claims it directly depends on
-///  * `claim_store` — runtime map from id to Claim for O(1) lookup
-///
-
-/// `dependencies` encodes the dependency ∞-functor. The `functor` field
-/// is an opaque handle to the associated InfinityFunctor value; concrete
-/// implementations supply it through `implement Theory`.
+/// A named graph of claims. Statement order defines the claim indices in a
+/// translation. Each dependency points from a statement to a prerequisite.
+@derive(Clone)
 public type Theory is {
-    name:         Text,
-    claims:       InfinityCategory,
-    functor:      InfinityFunctor<InfinityCategory, InfinityCategory>,
-    statements:   List<Text>,
+    name: Text,
+    statements: List<Text>,
     dependencies: Map<Text, List<Text>>,
-    claim_store:  Map<Text, Claim>,
+    claim_store: Map<Text, Claim>,
 };
 
 implement Theory {
+    public fn new(name: Text) -> Theory {
+        Theory { name, statements: List.new(), dependencies: Map.new(), claim_store: Map.new() }
+    }
+
+    public fn name(&self) -> Text { self.name.clone() }
+
+    public fn has_name(&self, name: &Text) -> Bool { self.name.eq(name) }
+
+    public fn claim_count(&self) -> Int { self.statements.len() }
+
+    public fn claim_id(&self, index: Int) -> Maybe<Text> { self.statements.get(index) }
+
+    public fn claim_index(&self, name: &Text) -> Maybe<Int> {
+        let mut i = 0;
+        while i < self.statements.len() {
+            if self.statements[i].eq(name) { return Maybe.Some(i); }
+            i += 1;
+        }
+        Maybe.None
+    }
+
+    /// Insert a claim once. Its position is stable for the lifetime of the graph.
+    public fn add_claim(&mut self, claim: Claim) -> Bool {
+        if claim.id.is_empty() || self.claim_store.contains_key(claim.id.clone()) { return false; }
+        self.statements.push(claim.id.clone());
+        self.claim_store.insert(claim.id.clone(), claim);
+        true
+    }
+
+    /// The source must exist. Retain missing targets so an audit can report them.
+    public fn add_dependency(&mut self, source: Text, target: Text) -> Bool {
+        if target.is_empty() || !self.claim_store.contains_key(source.clone()) { return false; }
+        let mut targets = self.deps_of(&source);
+        if targets.contains(&target) { return false; }
+        targets.push(target);
+        self.dependencies.insert(source, targets);
+        true
+    }
+
+    public fn dependency_count(&self) -> Int {
+        let mut count = 0;
+        for id in &self.statements { count += self.deps_of(id).len(); }
+        count
+    }
+
     /// Look up a claim by id. Returns Maybe.None if the id is not present.
     public fn get_claim(&self, id: &Text) -> Maybe<Claim> {
-        self.claim_store.get(id)
+        self.claim_store.get(id.clone())
     }
 
     /// All direct dependencies of claim `id`.
     public fn deps_of(&self, id: &Text) -> List<Text> {
-        match self.dependencies.get(id) {
+        match self.dependencies.get(id.clone()) {
             Maybe.Some(deps) => deps,
             Maybe.None       => [],
         }

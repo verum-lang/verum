@@ -10,6 +10,20 @@ use verum_vbc::{
 
 #[test]
 #[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
+fn theory_rpc_preserves_claims_mappings_and_rejected_state() {
+    let program = concat!(
+        "module app;\n",
+        include_str!("../../../vcs/specs/L3-extended/theory_interop/004_theory_interop_protocol.vr"),
+    );
+    let module = compile_from_archive(program);
+    let main = module.find_function_by_name("app.main").unwrap();
+    let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+    vm.run_global_ctors().unwrap();
+    vm.execute_function(main).unwrap();
+}
+
+#[test]
+#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn a_list_owns_its_transferred_cancellation_registration() {
     let source = r#"
         module app;

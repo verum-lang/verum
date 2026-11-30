@@ -1,86 +1,61 @@
-// @test: unit
+// @test: run
 // @tier: 0
 // @level: L3
 // @tags: theory_interop, protocol, mcp, json-rpc
 //
 // Test: theory-interop JSON-RPC protocol — all 6 methods.
 
-mount core.theory_interop.*;
+mount core.theory_interop.protocol.{JsonRpcRequest, JsonRpcResponse, TheoryInteropServer, new_server, handle_request, error_code};
+mount core.encoding.json.{JsonValue, parse_strict};
+
+fn request(server: &mut TheoryInteropServer, id: Int, method: Text, params: Text) -> JsonRpcResponse {
+    let resp = handle_request(server, JsonRpcRequest.new(id, method, params));
+    assert_eq(resp.id(), id);
+    resp
+}
+
+fn result_value(response: JsonRpcResponse) -> JsonValue {
+    let raw = response.result().unwrap();
+    parse_strict(&raw, raw.len()).unwrap()
+}
 
 fn main() {
     let mut server = new_server();
-
-    // 1. theory/list — empty registry
-    let resp = handle_request(&mut server, JsonRpcRequest {
-        id: 1,
-        method: "theory/list",
-        params: "{}",
-    });
-    assert(is_ok(&resp));
-
-    // 2. theory/load — load a theory
-    let resp = handle_request(&mut server, JsonRpcRequest {
-        id: 2,
-        method: "theory/load",
-        params: "{\"name\":\"TestTheory\",\"body\":\"{}\"}",
-    });
-    assert(is_ok(&resp));
-
-    // 3. theory/list — now has one theory
-    let resp = handle_request(&mut server, JsonRpcRequest {
-        id: 3,
-        method: "theory/list",
-        params: "{}",
-    });
-    assert(is_ok(&resp));
-
-    // 4. theory/audit — audit the loaded theory
-    let resp = handle_request(&mut server, JsonRpcRequest {
-        id: 4,
-        method: "theory/audit",
-        params: "{\"theory\":\"TestTheory\"}",
-    });
-    assert(is_ok(&resp));
-
-    // 5. meta/audit — audit T_meta
-    let resp = handle_request(&mut server, JsonRpcRequest {
-        id: 5,
-        method: "meta/audit",
-        params: "{}",
-    });
-    assert(is_ok(&resp));
-
-    // 6. Unknown method → error
-    let resp = handle_request(&mut server, JsonRpcRequest {
-        id: 6,
-        method: "nonexistent/method",
-        params: "{}",
-    });
-    assert(is_err(&resp));
-    assert(error_code(&resp) == -32601);
-
-    // 7. theory/audit — theory not found → error 1001
-    let resp = handle_request(&mut server, JsonRpcRequest {
-        id: 7,
-        method: "theory/audit",
-        params: "{\"theory\":\"NonExistent\"}",
-    });
-    assert(is_err(&resp));
-    assert(error_code(&resp) == 1001);
-
-    // 8. claim/translate — invalid params → error
-    let resp = handle_request(&mut server, JsonRpcRequest {
-        id: 8,
-        method: "claim/translate",
-        params: "{}",
-    });
-    assert(is_err(&resp));
-
-    // 9. theory/coherence
-    let resp = handle_request(&mut server, JsonRpcRequest {
-        id: 9,
-        method: "theory/coherence",
-        params: "{\"pairs\":\"[]\"}",
-    });
-    assert(is_ok(&resp));
+    let empty = result_value(request(&mut server, 1, "theory/list", "{}"));
+    assert_eq(empty.as_array().unwrap().len(), 0);
+    let a = result_value(request(&mut server, 2, "theory/load", "{\"name\":\"A\\\"line\\n\",\"body\":{\"claims\":[{\"id\":\"x\",\"claim_type\":\"Axiom\",\"content\":\"a \\\"quoted\\\" claim\",\"status\":\"Theorem\"},{\"id\":\"y\",\"claim_type\":\"Axiom\",\"content\":\"a \\\"quoted\\\" claim\",\"status\":\"Theorem\"}],\"dependencies\":[[\"x\",\"y\"]]}}"));
+    assert_eq(a.as_object().unwrap().get("handle").unwrap().as_int().unwrap(), 1);
+    let b = result_value(request(&mut server, 3, "theory/load", "{\"name\":\"B\",\"body\":\"{\\\"claims\\\":[{\\\"id\\\":\\\"z\\\",\\\"claim_type\\\":\\\"Axiom\\\",\\\"content\\\":\\\"a \\\\\\\"quoted\\\\\\\" claim\\\",\\\"status\\\":\\\"Theorem\\\"}]}\"}"));
+    assert_eq(b.as_object().unwrap().get("handle").unwrap().as_int().unwrap(), 2);
+    let audit = result_value(request(&mut server, 4, "theory/audit", "{\"theory\":\"A\\\"line\\n\"}"));
+    let fields = audit.as_object().unwrap();
+    assert_eq(fields.get("theory").unwrap().as_string().unwrap(), "A\"line\n");
+    assert_eq(fields.get("claims").unwrap().as_int().unwrap(), 2);
+    assert_eq(fields.get("dependencies").unwrap().as_int().unwrap(), 1);
+    assert_eq(error_code(&request(&mut server, 5, "theory/coherence", "{\"pairs\":[[\"A\\\"line\\n\",\"B\"]]}")), 1002);
+    let unmapped = result_value(request(&mut server, 6, "claim/translate", "{\"source\":\"A\\\"line\\n\",\"target\":\"B\",\"map\":[]}"));
+    assert(unmapped.as_object().unwrap().get("quality").unwrap().as_float().unwrap() == 0.0);
+    let mapped = result_value(request(&mut server, 7, "claim/translate", "{\"source\":\"A\\\"line\\n\",\"target\":\"B\",\"map\":\"[[1,0]]\"}"));
+    assert(mapped.as_object().unwrap().get("quality").unwrap().as_float().unwrap() == 1.0);
+    assert_eq(error_code(&request(&mut server, 8, "claim/translate", "{\"source\":\"A\\\"line\\n\",\"target\":\"B\",\"map\":[[2,0]]}")), -32602);
+    assert_eq(error_code(&request(&mut server, 9, "claim/translate", "{\"source\":\"A\\\"line\\n\",\"target\":\"B\",\"map\":[[1,0],[1,0]]}")), -32602);
+    let coherence = result_value(request(&mut server, 10, "theory/coherence", "{\"pairs\":[[\"A\\\"line\\n\",\"B\"]]}"));
+    assert(coherence.as_object().unwrap().get("coherent").unwrap().as_bool().unwrap());
+    assert(coherence.as_object().unwrap().get("global_quality").unwrap().as_float().unwrap() == 1.0);
+    assert_eq(error_code(&request(&mut server, 20, "theory/load", "{\"name\":\"bad\",\"body\":{\"claims\":[{\"id\":\"x\",\"claim_type\":\"Axiom\",\"content\":\"a \\\"quoted\\\" claim\",\"status\":\"Unknown\"}]}}")), -32602);
+    assert_eq(error_code(&request(&mut server, 21, "theory/load", "{\"name\":\"bad\",\"body\":{\"claims\":[{\"id\":\"x\",\"claim_type\":\"Axiom\",\"content\":\"a \\\"quoted\\\" claim\",\"status\":\"Theorem\"},{\"id\":\"x\",\"claim_type\":\"Axiom\",\"content\":\"a \\\"quoted\\\" claim\",\"status\":\"Theorem\"}]}}")), -32602);
+    assert_eq(error_code(&request(&mut server, 22, "theory/load", "{\"name\":\"bad\",\"body\":{\"dependencies\":[[\"missing\",\"x\"]]}}")), -32602);
+    assert_eq(error_code(&request(&mut server, 23, "theory/load", "{\"name\":\"bad\",\"body\":{\"unsupported\":1}}")), -32602);
+    assert_eq(error_code(&request(&mut server, 24, "theory/load", "{\"name\":\"bad\",\"body\":\"{\\\"claims\\\":[],\\\"claims\\\":[]}\"}")), -32602);
+    assert_eq(error_code(&request(&mut server, 30, "theory/load", "{\"name\":\"B\",\"body\":{}}")), -32602);
+    assert_eq(error_code(&request(&mut server, 31, "theory/audit", "{\"theory\":\"bad\"}")), 1001);
+    assert_eq(error_code(&request(&mut server, 32, "theory/list", "{} trailing")), -32602);
+    assert_eq(error_code(&request(&mut server, 33, "unknown/method", "{}")), -32601);
+    let names = result_value(request(&mut server, 34, "theory/list", "{}"));
+    let items = names.as_array().unwrap();
+    assert_eq(items.len(), 2);
+    assert_eq(items[0].as_string().unwrap(), "A\"line\n");
+    assert_eq(items[1].as_string().unwrap(), "B");
+    let meta = result_value(request(&mut server, 35, "meta/audit", "{}"));
+    assert_eq(meta.as_object().unwrap().get("claims").unwrap().as_int().unwrap(), 3);
 }

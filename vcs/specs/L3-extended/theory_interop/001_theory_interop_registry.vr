@@ -1,4 +1,4 @@
-// @test: unit
+// @test: run
 // @tier: 0
 // @level: L3
 // @tags: theory_interop, registry, theory
@@ -11,38 +11,22 @@ mount core.math.epistemic.{Theory, Claim, ClaimType, EpistemicStatus};
 fn main() {
     // Create registry
     let mut reg = new_registry();
-    assert(reg.theories.len() == 0);
+    assert(list_theories(&reg).len() == 0);
 
     // Create a minimal theory
-    let theory = Theory {
-        name: "TestTheory",
-        claims: List.new(),
-        statements: List.from([
-            Claim {
-                id: "axiom_1",
-                claim_type: ClaimType.Axiom,
-                content: "All A are B",
-                status: EpistemicStatus.Postulate,
-            },
-            Claim {
-                id: "thm_1",
-                claim_type: ClaimType.Theorem,
-                content: "Some A are B",
-                status: EpistemicStatus.Theorem,
-            },
-        ]),
-        dependencies: List.from([("thm_1", "axiom_1")]),
-    };
+    let mut theory = Theory.new("TestTheory");
+    assert(theory.add_claim(Claim.new("axiom_1", ClaimType.Axiom, "All A are B", EpistemicStatus.Postulate)));
+    assert(theory.add_claim(Claim.new("thm_1", ClaimType.Theorem, "Some A are B", EpistemicStatus.Theorem)));
+    assert(theory.add_dependency("thm_1", "axiom_1"));
 
     // Load theory
-    let loaded = load_theory(&mut reg, theory);
-    assert(loaded.claim_count == 2);
-    assert(loaded.dependency_count == 1);
-    assert(loaded.sheaf_handle == 1);
+    let loaded = load_theory(&mut reg, theory).unwrap();
+    assert(loaded.claim_count() == 2);
+    assert(loaded.dependency_count() == 1);
+    assert(loaded.handle() == 1);
 
     // Find theory
-    let found = find_theory(&reg, "TestTheory");
-    assert(found is Some(_));
+    assert(find_theory(&reg, &"TestTheory").is_some());
 
     // List theories
     let names = list_theories(&reg);
@@ -50,6 +34,11 @@ fn main() {
     assert(names[0] == "TestTheory");
 
     // Not found
-    let missing = find_theory(&reg, "NonExistent");
+    assert(load_theory(&mut reg, Theory.new("TestTheory")).is_none());
+    assert(load_theory(&mut reg, Theory.new("")).is_none());
+    assert_eq(list_theories(&reg).len(), 1);
+    assert_eq(load_theory(&mut reg, Theory.new("Second")).unwrap().handle(), 2);
+
+    let missing = find_theory(&reg, &"NonExistent");
     assert(missing is None);
 }

@@ -1,4 +1,4 @@
-// @test: unit
+// @test: run
 // @tier: 0
 // @level: L3
 // @tags: theory_interop, audit, epistemic, meta-theory
@@ -12,37 +12,40 @@ mount core.math.epistemic.{Theory, Claim, ClaimType, EpistemicStatus};
 fn main() {
     // Test 1: audit_meta always succeeds
     let meta_result = audit_meta();
-    assert(meta_result.theory_name == "T_meta");
-    assert(meta_result.health >= 0.0);
-    assert(meta_result.health <= 1.0);
+    assert(meta_result.name() == "T_meta");
+    assert(meta_result.health() >= 0.0);
+    assert(meta_result.health() <= 1.0);
 
     // Test 2: audit a well-formed theory
-    let mut good_theory = Theory {
-        name: "WellFormed",
-        claims: List.new(),
-        statements: List.from([
-            Claim { id: "ax1", claim_type: ClaimType.Axiom, content: "Base", status: EpistemicStatus.Postulate },
-            Claim { id: "thm1", claim_type: ClaimType.Theorem, content: "Derived", status: EpistemicStatus.Theorem },
-        ]),
-        dependencies: List.from([("thm1", "ax1")]),
-    };
+    let mut good_theory = Theory.new("WellFormed");
+    assert(good_theory.add_claim(Claim.new("ax1", ClaimType.Axiom, "Base", EpistemicStatus.Postulate)));
+    assert(good_theory.add_claim(Claim.new("thm1", ClaimType.Theorem, "Derived", EpistemicStatus.Theorem)));
+    assert(good_theory.add_dependency("thm1", "ax1"));
 
     let result = audit_theory(&mut good_theory);
-    assert(result.claim_count == 2);
-    assert(result.dependency_count == 1);
-    assert(result.dangling_references.len() == 0);
+    assert(result.claim_count() == 2);
+    assert(result.dependency_count() == 1);
+    assert(result.dangling_count() == 0);
+    assert_eq(result.status_change_count(), 1);
+    assert_eq(good_theory.get_claim(&"thm1").unwrap().status_rank(), 2);
 
     // Test 3: detect dangling references
-    let mut bad_theory = Theory {
-        name: "Dangling",
-        claims: List.new(),
-        statements: List.from([
-            Claim { id: "thm1", claim_type: ClaimType.Theorem, content: "Needs proof", status: EpistemicStatus.Theorem },
-        ]),
-        dependencies: List.from([("thm1", "nonexistent_axiom")]),
-    };
+    let mut bad_theory = Theory.new("Dangling");
+    assert(bad_theory.add_claim(Claim.new("thm1", ClaimType.Theorem, "Needs proof", EpistemicStatus.Theorem)));
+    assert(bad_theory.add_dependency("thm1", "nonexistent_axiom"));
 
     let result = audit_theory(&mut bad_theory);
-    assert(result.dangling_references.len() > 0);
-    assert(result.health < 1.0);
+    assert(result.dangling_count() > 0);
+    assert(result.health() < 1.0);
+
+    let mut cycle = Theory.new("Cycle");
+    for id in ["a", "b", "c"] {
+        assert(cycle.add_claim(Claim.new(id, ClaimType.Concept, "cycle", EpistemicStatus.Definition)));
+    }
+    assert(cycle.add_dependency("a", "b"));
+    assert(cycle.add_dependency("b", "c"));
+    assert(cycle.add_dependency("c", "a"));
+    let cycle_audit = audit_theory(&mut cycle);
+    assert_eq(cycle_audit.cycle_count(), 1);
+    assert_eq(cycle_audit.dependency_count(), 3);
 }

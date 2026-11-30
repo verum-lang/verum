@@ -1,36 +1,5 @@
-// =============================================================================
-// core.vr — Theory Interop: Computational ∞-Topos of Theories
-// =============================================================================
-// Layer: Application (Theory Interoperation)
-// Spec: Theory-interop core
-//
-
-// A computational ∞-topos where formally-represented theories live as
-// sheaves. This module provides the three fundamental operations:
-//
-
-//  1. load_theory() — Yoneda embedding: Theory → Sh_∞(Th, J_ep)
-//  2. translate() — Kan extension: partial functor → full translation
-//  3. check_coherence()— Descent verification: translations → global section
-//
-
-// The ∞-topos structure ensures that:
-//  - Theories are objects in Sh_∞(Th, J_ep)
-//  - Translations are morphisms (∞-functors between claim categories)
-//  - Coherence = descent condition on the Čech nerve of a covering
-//  - Obstruction = failure of the counit to be an equivalence
-//
-
-// Dependencies:
-//  core.math.epistemic — Theory, EpistemicStatus, EpistemicTopology
-//  core.math.infinity_topos — InfinityTopos, SheafInfinityTopos, descent
-//  core.math.kan_extension — compute_pointwise_lan/ran, compute_obstruction
-//  (core.math.hott was previously mounted for Path/Equiv/transport
-//  but none are referenced in this module; the mount was dropped
-//  to silence the `Path` import error after the hott rename to
-//  `HottPath`)
-//  core.math.giry — LlmOracle (for stochastic translation)
-// =============================================================================
+// Finite claim graphs, status translations, coherence checks and dependency
+// audits. The registry gives each unique theory name a stable handle.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -39,43 +8,34 @@
 )
 module core.theory_interop.core;
 
-mount core.math.epistemic.{
-    EpistemicStatus, Theory, Claim, ClaimType,
-    EpistemicTopology, propagate_status, StatusChange,
-    compute_kan_extension as epistemic_kan,
-    compute_obstruction as epistemic_obstruction,
-    theory_category, epistemic_topology,
-};
-mount core.math.infinity_topos.{
-    InfinityTopos, SheafInfinityTopos, Site,
-    InfSheaf, GeometricMorphism,
-    check_descent, DescentResult, DescentObstruction,
-    check_coherence as check_translation_coherence,
-    CoherenceViolation, Translation, CechNerve, compute_cech_nerve,
-};
-mount core.math.infinity_category.{InfinityCategory, InfinityFunctor};
-mount core.math.kan_extension.{
-    KanDirection, KanExtensionResult, ObstructionData,
-    compute_pointwise_lan, compute_pointwise_ran, compute_obstruction,
-};
-mount core.math.giry.{Giry, LlmOracle, sample_above, ContextEmbedding, FunctorProposal};
+mount core.math.epistemic.{EpistemicStatus, Theory, Claim, ClaimType, propagate_status, StatusChange};
+mount core.math.infinity_topos.{check_coherence as check_translation_coherence, CoherenceViolation, Translation};
+mount core.math.infinity_category.{InfinityCategory};
+mount core.math.giry.{LlmOracle, sample_above, ContextEmbedding};
 
 // =============================================================================
-// §1. Theory Registration and Yoneda Embedding
+// §1. Theory registration
 // =============================================================================
 
-/// A loaded theory in the theory ∞-topos: the result of Yoneda embedding.
-/// The sheaf F_T = y(T) represents the theory as an object in Sh_∞(Th, J_ep).
+/// A registered theory and its counts at admission.
+@derive(Clone)
 public type LoadedTheory is {
     /// The underlying theory data.
     theory: Theory,
-    /// Sheaf handle: the Yoneda image y(T) in the sheaf category.
-    sheaf_handle: Int,
+    /// Monotone identifier assigned by this registry.
+    registry_handle: Int,
     /// Number of claims in the theory.
     claim_count: Int,
     /// Number of dependency edges.
     dependency_count: Int,
 };
+
+implement LoadedTheory {
+    public fn handle(&self) -> Int { self.registry_handle }
+    public fn claim_count(&self) -> Int { self.claim_count }
+    public fn dependency_count(&self) -> Int { self.dependency_count }
+    public fn snapshot(&self) -> Theory { self.theory.clone() }
+}
 
 /// The theory registry: keeps track of all loaded theories.
 public type TheoryRegistry is {
@@ -93,52 +53,45 @@ public fn new_registry() -> TheoryRegistry {
     }
 }
 
-/// Load a theory into the theory ∞-topos via Yoneda embedding.
-///
-
-/// The Yoneda embedding y : Th → Sh_∞(Th, J_ep) sends each theory T
-/// to the representable sheaf y(T)(S) = Hom(S, T). This is the
-/// canonical way to "internalize" a theory into the topos.
-///
-
-/// Properties (verified by SMT):
-///  - y is fully faithful: Hom(T₁, T₂) ≃ Hom(y(T₁), y(T₂))
-///  - y preserves limits: y(lim T_i) = lim y(T_i)
-///  - y(T) is always a sheaf (representables are sheaves)
+/// Register a nonempty, unique name. A refused entry consumes no handle.
 public fn load_theory(
     registry: &mut TheoryRegistry,
     theory: Theory,
-) -> LoadedTheory {
+) -> Maybe<LoadedTheory> {
+    let name = theory.name();
+    if name.is_empty() || find_theory(registry, &name).is_some() { return Maybe.None; }
     let handle = registry.next_handle;
     registry.next_handle = handle + 1;
 
-    let claim_count = theory.statements.len();
-    let dep_count = theory.dependencies.len();
+    let claim_count = theory.claim_count();
+    let dep_count = theory.dependency_count();
 
     let loaded = LoadedTheory {
         theory: theory,
-        sheaf_handle: handle,
+        registry_handle: handle,
         claim_count: claim_count,
         dependency_count: dep_count,
     };
 
     registry.theories.push(loaded.clone());
-    loaded
+    Maybe.Some(loaded)
 }
 
 /// Find a loaded theory by name.
 public fn find_theory(registry: &TheoryRegistry, name: &Text) -> Maybe<&LoadedTheory> {
-    for t in registry.theories.iter() {
-        if t.theory.name == *name {
-            return Maybe.Some(t);
-        }
+    let mut i = 0;
+    while i < registry.theories.len() {
+        if registry.theories[i].theory.has_name(name) { return Maybe.Some(&registry.theories[i]); }
+        i += 1;
     }
     Maybe.None
 }
 
 /// List all loaded theories.
 public fn list_theories(registry: &TheoryRegistry) -> List<Text> {
-    registry.theories.iter().map(fn(t) -> t.theory.name.clone()).collect()
+    let mut names: List<Text> = [];
+    for theory in &registry.theories { names.push(theory.theory.name()); }
+    names
 }
 
 // =============================================================================
@@ -149,107 +102,143 @@ public fn list_theories(registry: &TheoryRegistry) -> List<Text> {
 public type TranslationRecord is {
     source_name: Text,
     target_name: Text,
-    result: TranslationResult,
+    mapping: List<(Text, Text)>,
+    deviation: Float,
 };
 
-/// The result of translating between theories via Kan extensions.
-///
+/// Extrema of the source statuses contributing to one target.
+type ClaimBounds is { populated: Bool, low: Int, high: Int };
 
-/// Given a partial functor F : C_S → C_T mapping some claims of the
-/// source theory S to claims of the target theory T, the translation
-/// produces three things:
-///
+implement ClaimBounds {
+    fn include(&mut self, rank: Int) {
+        if self.populated {
+            self.low = self.low.min(rank);
+            self.high = self.high.max(rank);
+        } else {
+            self.low = rank;
+            self.high = rank;
+            self.populated = true;
+        }
+    }
+}
 
-///  optimistic = Lan_F (left Kan extension) — the most generous reading
-///  conservative = Ran_F (right Kan extension) — the most cautious reading
-///  obstruction = deviation of Ran_F ∘ F* from Id — information loss measure
+/// Bounds on the status of each target in a finite partial claim mapping.
 public type TranslationResult is {
-    /// Left Kan extension: optimistic translation.
-    /// Maps each target claim to the colimit of matching source claims.
-    optimistic: List<KanExtensionResult>,
-    /// Right Kan extension: conservative translation.
-    /// Maps each target claim to the limit of matching source claims.
-    conservative: List<KanExtensionResult>,
-    /// Obstruction data: measures information loss per claim.
-    obstruction: ObstructionData,
-    /// Overall translation quality (0 = perfect, 1 = total loss).
-    quality: Float,
+    bounds: List<ClaimBounds>,
+    average_obstruction: Float,
+    maximum_obstruction: Float,
 };
 
-/// Translate between theories using Kan extensions.
-///
+implement TranslationResult {
+    public fn target_count(&self) -> Int { self.bounds.len() }
 
-/// Given:
-///  - source, target: loaded theories
-///  - partial_map: claim index pairs (source_idx, target_idx) for known correspondences
-///
+    /// The strongest contributing status, or None for an unmapped target.
+    public fn optimistic_rank(&self, index: Int) -> Maybe<Int> {
+        if index < 0 || index >= self.bounds.len() { return Maybe.None; }
+        let entry = &self.bounds[index];
+        if entry.populated { Maybe.Some(entry.high) } else { Maybe.None }
+    }
 
-/// Computes the optimistic (Lan) and conservative (Ran) translations
-/// together with the obstruction (how much information is lost).
+    /// The weakest contributing status, or None for an unmapped target.
+    public fn conservative_rank(&self, index: Int) -> Maybe<Int> {
+        if index < 0 || index >= self.bounds.len() { return Maybe.None; }
+        let entry = &self.bounds[index];
+        if entry.populated { Maybe.Some(entry.low) } else { Maybe.None }
+    }
+
+    public fn average_obstruction(&self) -> Float { self.average_obstruction }
+    public fn maximum_obstruction(&self) -> Float { self.maximum_obstruction }
+    public fn quality(&self) -> Float { 1.0 - self.average_obstruction }
+}
+
+implement TheoryRegistry {
+    fn translation_index(&self, source: &Text, target: &Text) -> Maybe<Int> {
+        let mut i = 0;
+        while i < self.translations.len() {
+            let item = &self.translations[i];
+            if item.source_name.eq(source) && item.target_name.eq(target) { return Maybe.Some(i); }
+            i += 1;
+        }
+        Maybe.None
+    }
+
+    public fn has_translation(&self, source: &Text, target: &Text) -> Bool {
+        self.translation_index(source, target).is_some()
+    }
+
+    fn prepared_translation(&self, source: &Text, target: &Text, mapping: &List<(Int, Int)>) -> Maybe<(TranslationRecord, TranslationResult)> {
+        let a = find_theory(self, source)?;
+        let b = find_theory(self, target)?;
+        let result = translate(a, b, mapping)?;
+        let mut names: List<(Text, Text)> = [];
+        for pair in mapping {
+            names.push((a.theory.claim_id(pair.0)?, b.theory.claim_id(pair.1)?));
+        }
+        let entry = TranslationRecord {
+            source_name: source.clone(), target_name: target.clone(), mapping: names,
+            deviation: result.average_obstruction(),
+        };
+        Maybe.Some((entry, result))
+    }
+
+    /// Validate the partial function before recording or replacing this pair.
+    public fn translate_claims(&mut self, source: &Text, target: &Text, mapping: &List<(Int, Int)>) -> Maybe<TranslationResult> {
+        let (entry, result) = self.prepared_translation(source, target, mapping)?;
+        match self.translation_index(source, target) {
+            Maybe.Some(index) => { self.translations[index] = entry; },
+            Maybe.None => self.translations.push(entry),
+        }
+        Maybe.Some(result)
+    }
+}
+
+/// Translate a finite partial function between ordered claim identifiers.
+/// In the status lattice the colimit is the join and the limit is the meet.
+/// Each target is compared with the meet of the statuses supplied for it.
+/// An unmapped target contributes full obstruction. Invalid indices or a
+/// repeated source make the mapping invalid.
 public fn translate(
     source: &LoadedTheory,
     target: &LoadedTheory,
     partial_map: &List<(Int, Int)>,
-) -> TranslationResult {
-    let n_source = source.claim_count;
-    let n_target = target.claim_count;
-
-    // Build the functor K: source_claims → target_claims from partial_map
-    // k_values[i] = target index that source claim i maps to (or -1 if unmapped)
-    let mut k_values = List.new();
-    let mut f_values = List.new();
-
-    // For each source claim, compute K(c_i) and F(c_i)
-    // K maps source objects to target objects
-    // F assigns epistemic rank values
+) -> Maybe<TranslationResult> {
+    let mut bounds: List<ClaimBounds> = [];
     let mut i = 0;
-    while i < n_source {
-        let mut mapped_to = -1;
-        for (src, tgt) in partial_map.iter() {
-            if *src == i {
-                mapped_to = *tgt;
-            }
-        }
-        k_values.push(mapped_to);
-        // F(c_i) = epistemic rank of source claim i
-        f_values.push(i);  // using index as proxy for rank
+    while i < target.claim_count {
+        bounds.push(ClaimBounds { populated: false, low: 0, high: 0 });
         i += 1;
     }
-
-    // Compute optimistic translation (Left Kan = colimit)
-    let mut optimistic = List.new();
-    let empty_morphisms = List.new();
-    let mut j = 0;
-    while j < n_target {
-        let result = compute_pointwise_lan(&k_values, &f_values, j, &empty_morphisms);
-        optimistic.push(result);
-        j += 1;
+    let mut seen: Map<Int, Bool> = Map.new();
+    for pair in partial_map {
+        let index = pair.1;
+        if index < 0 || index >= target.claim_count || seen.contains_key(pair.0) {
+            return Maybe.None;
+        }
+        let source_id = source.theory.claim_id(pair.0)?;
+        let claim = source.theory.get_claim(&source_id)?;
+        let rank = claim.status_rank();
+        seen.insert(pair.0, true);
+        bounds[index].include(rank);
     }
 
-    // Compute conservative translation (Right Kan = limit)
-    let mut conservative = List.new();
-    j = 0;
-    while j < n_target {
-        let result = compute_pointwise_ran(&k_values, &f_values, j, &empty_morphisms);
-        conservative.push(result);
-        j += 1;
+    let mut total = 0.0;
+    let mut maximum = 0.0;
+    i = 0;
+    while i < target.claim_count {
+        let id = target.theory.claim_id(i)?;
+        let claim = target.theory.get_claim(&id)?;
+        let original = claim.status_rank();
+        let entry = &bounds[i];
+        let difference = if entry.populated {
+            let distance = if entry.low >= original { entry.low - original } else { original - entry.low };
+            ((distance as Float) / (original.max(1) as Float)).min(1.0)
+        } else { 1.0 };
+        total += difference;
+        maximum = maximum.max(difference);
+        i += 1;
     }
-
-    // Compute obstruction: how much does Ran ∘ K* deviate from Id?
-    let mut original_values = List.new();
-    j = 0;
-    while j < n_target {
-        original_values.push(j);  // identity: each claim maps to itself
-        j += 1;
-    }
-    let obstruction = core.math.kan_extension.compute_obstruction(&k_values, &f_values, &original_values);
-
-    TranslationResult {
-        optimistic: optimistic,
-        conservative: conservative,
-        obstruction: obstruction,
-        quality: 1.0 - obstruction.average_severity,
-    }
+    let average = if target.claim_count == 0 { 0.0 } else { total / (target.claim_count as Float) };
+    Maybe.Some(TranslationResult { bounds, average_obstruction: average, maximum_obstruction: maximum })
 }
 
 /// Translate between theories with LLM-assisted partial mapping.
@@ -277,12 +266,12 @@ public fn translate(
 /// claim id (out-of-vocab) the pair is skipped — the partial map
 /// only contains entries the oracle is confident about, which is
 /// the documented "best-effort partial functor" semantic.
-public fn translate_with_oracle<C, D: InfinityCategory>(
+public fn translate_with_oracle<C: InfinityCategory, D: InfinityCategory>(
     source: &LoadedTheory,
     target: &LoadedTheory,
     oracle: &LlmOracle<C, D>,
     confidence: Float{> 0.0 && <= 1.0},
-) -> TranslationResult {
+) -> Maybe<TranslationResult> {
     // Use oracle to generate candidate mappings
     let mut partial_map: List<(Int, Int)> = List.new();
 
@@ -330,42 +319,14 @@ public fn translate_with_oracle<C, D: InfinityCategory>(
 /// site — the contract is just "produce a `ContextEmbedding` whose
 /// content depends on the source claim".
 fn source_claim_context(source: &LoadedTheory, claim_idx: Int) -> ContextEmbedding {
-    let claim_id = match source.theory.statements.get(claim_idx) {
-        Maybe.Some(id) => id,
-        Maybe.None => Text.from(""),
-    };
-    let mut values: List<Float> = List.new();
-    let n = claim_id.len();
-    let mut k = 0;
-    while k < n {
-        match claim_id.byte_at(k) {
-            Maybe.Some(b) => values.push((b as Float) / 255.0),
-            Maybe.None => {},
-        }
-        k += 1;
-    }
-    if values.len() == 0 {
-        values.push(0.0);
-    }
-    let dim = values.len();
-    ContextEmbedding {
-        values: values,
-        dimension: dim,
-    }
+    ContextEmbedding.from_text(&source.theory.claim_id(claim_idx).unwrap())
 }
 
 /// Find the index of a claim id within `target.theory.statements`.
 /// Returns `Maybe.None` when the name is not present (out-of-vocab from
 /// the oracle's point of view).
 fn find_claim_index(target: &LoadedTheory, name: &Text) -> Maybe<Int> {
-    let mut idx = 0;
-    for stmt in target.theory.statements.iter() {
-        if stmt == name {
-            return Maybe.Some(idx);
-        }
-        idx += 1;
-    }
-    Maybe.None
+    target.theory.claim_index(name)
 }
 
 // =============================================================================
@@ -379,66 +340,52 @@ public type CoherenceResult is
     /// Translations are incoherent: descent fails.
     | Obstruction { violations: List<CoherenceViolation>, severity: Float };
 
-/// Check coherence of a set of translations between theories.
-///
+implement CoherenceResult {
+    public fn violation_count(&self) -> Int {
+        match self {
+            Coherent { .. } => 0,
+            Obstruction { violations, .. } => violations.len(),
+        }
+    }
 
-/// Given a collection of translations {F_ij : T_i → T_j}, coherence
-/// requires that:
-///  1. Functorial composition: F_jk ∘ F_ij ≈ F_ik
-///  2. Descent condition: the Čech nerve of the covering resolves
-///  3. No circular contradictions in epistemic status
-///
+    public fn obstruction_severity(&self) -> Maybe<Float> {
+        match self {
+            Coherent { .. } => Maybe.None,
+            Obstruction { severity, .. } => Maybe.Some(*severity),
+        }
+    }
+}
 
-/// This is the computational heart of the theory-interop system: it verifies
-/// that a web of theory translations forms a consistent picture.
+/// Compare the recorded translations for the requested theory pairs.
+/// Missing records, unmapped intermediate claims, inconsistent targets
+/// and unequal composed deviations give rise to violations.
 public fn check_coherence(
     registry: &TheoryRegistry,
     translation_pairs: &List<(Text, Text)>,
 ) -> CoherenceResult {
-    // Build Translation objects from registry
-    let mut translations = List.new();
-
-    for (src_name, tgt_name) in translation_pairs.iter() {
-        let src_theory = find_theory(registry, src_name);
-        let tgt_theory = find_theory(registry, tgt_name);
-
-        match (src_theory, tgt_theory) {
-            (Maybe.Some(s), Maybe.Some(t)) => {
-                // Find the stored translation result
-                let mut dev = 0.0;
-                let mut claim_map = List.new();
-                for record in registry.translations.iter() {
-                    if record.source_name == *src_name && record.target_name == *tgt_name {
-                        dev = record.result.obstruction.average_severity;
-                    }
-                }
-                translations.push(Translation {
-                    source_theory: src_name.clone(),
-                    target_theory: tgt_name.clone(),
-                    functor_deviation: dev,
-                    claim_map: claim_map,
-                });
+    let mut translations: List<Translation> = [];
+    let mut missing: List<(Text, Text)> = [];
+    let mut total_dev = 0.0;
+    for pair in translation_pairs {
+        match registry.translation_index(&pair.0, &pair.1) {
+            Maybe.Some(index) => {
+                let entry = &registry.translations[index];
+                total_dev += entry.deviation;
+                translations.push(Translation.new(entry.source_name.clone(), entry.target_name.clone(),
+                    entry.deviation, entry.mapping.clone()));
             },
-            _ => {},
+            Maybe.None => missing.push((pair.0.clone(), pair.1.clone())),
         }
     }
-
-    // Delegate to the ∞-topos coherence checker
-    let violations = check_translation_coherence(&translations);
-
+    let mut violations = check_translation_coherence(&translations);
+    for pair in &missing {
+        violations.push(CoherenceViolation.missing_translation(pair.0.clone(), pair.1.clone()));
+    }
     if violations.is_empty() {
-        // Compute overall quality
-        let total_dev: Float = translations.iter()
-            .map(fn(t) -> t.functor_deviation)
-            .sum();
-        let avg_dev = if translations.len() > 0 {
-            total_dev / (translations.len() as Float)
-        } else {
-            0.0
-        };
+        let avg_dev = if translations.is_empty() { 0.0 } else { total_dev / (translations.len() as Float) };
         CoherenceResult.Coherent { global_quality: 1.0 - avg_dev }
     } else {
-        let severity = violations.len() as Float / translations.len().max(1) as Float;
+        let severity = violations.len() as Float / translation_pairs.len().max(1) as Float;
         CoherenceResult.Obstruction {
             violations: violations,
             severity: severity.min(1.0),
@@ -468,6 +415,16 @@ public type AuditResult is {
     health: Float,
 };
 
+implement AuditResult {
+    public fn name(&self) -> Text { self.theory_name.clone() }
+    public fn claim_count(&self) -> Int { self.claim_count }
+    public fn dependency_count(&self) -> Int { self.dependency_count }
+    public fn status_change_count(&self) -> Int { self.status_changes.len() }
+    public fn cycle_count(&self) -> Int { self.circular_dependencies.len() }
+    public fn dangling_count(&self) -> Int { self.dangling_references.len() }
+    public fn health(&self) -> Float { self.health }
+}
+
 /// Audit a theory for internal consistency.
 ///
 
@@ -477,33 +434,60 @@ public type AuditResult is {
 ///  3. Dangling references: all dependency targets exist
 ///  4. Epistemic coherence: theorem claims have valid proof chains
 public fn audit_theory(theory: &mut Theory) -> AuditResult {
-    let name = theory.name.clone();
-    let claim_count = theory.statements.len();
-    let dep_count = theory.dependencies.len();
+    let name = theory.name();
+    let claim_count = theory.claim_count();
+    let dep_count = theory.dependency_count();
 
     // Step 1: Propagate status and collect changes
     // propagate_status seeds its queue with every statement in
     // dependency order, so one whole-theory pass collects all changes.
     let changes = propagate_status(theory);
 
-    // Step 2: Detect circular dependencies via DFS
-    let mut circular = List.new();
-    // Simplified: check for self-loops and 2-cycles
-    for (from, to) in theory.dependencies.iter() {
-        for (from2, to2) in theory.dependencies.iter() {
-            if *from == *to2 && *to == *from2 {
-                circular.push(List.from([from.clone(), to.clone()]));
+    // A vertex on the active path closes a cycle. Exit frames keep the
+    // active indices valid when an adjacent branch finishes first.
+    let mut circular: List<List<Text>> = [];
+    let mut dangling: List<(Text, Text)> = [];
+    let mut finished: Map<Text, Bool> = Map.new();
+    let mut active: Map<Text, Int> = Map.new();
+    let mut path: List<Text> = [];
+    let mut pending: List<(Text, Bool)> = [];
+    let mut i = 0;
+    while i < claim_count {
+        pending.push((theory.claim_id(i).unwrap(), false));
+        i += 1;
+        while !pending.is_empty() {
+            let frame = pending.pop().unwrap();
+            let id = frame.0;
+            if frame.1 {
+                active.remove(id.clone());
+                path.pop();
+                finished.insert(id, true);
+            } else if !finished.contains_key(id.clone()) {
+                match active.get(id.clone()) {
+                    Maybe.Some(start) => {
+                        let mut cycle: List<Text> = [];
+                        let mut j = start;
+                        while j < path.len() { cycle.push(path[j].clone()); j += 1; }
+                        circular.push(cycle);
+                    },
+                    Maybe.None => {
+                        active.insert(id.clone(), path.len());
+                        path.push(id.clone());
+                        pending.push((id.clone(), true));
+                        let deps = theory.deps_of(&id);
+                        let mut j = deps.len();
+                        while j > 0 {
+                            j -= 1;
+                            let dep = deps[j].clone();
+                            if theory.get_claim(&dep).is_none() {
+                                dangling.push((id.clone(), dep));
+                            } else {
+                                pending.push((dep, false));
+                            }
+                        }
+                    },
+                }
             }
-        }
-    }
-
-    // Step 3: Detect dangling references
-    let mut dangling = List.new();
-    let claim_ids: List<Text> = theory.statements.iter()
-        .map(fn(c) -> c.id.clone()).collect();
-    for (from, to) in theory.dependencies.iter() {
-        if !claim_ids.contains(to) {
-            dangling.push((from.clone(), to.clone()));
         }
     }
 
@@ -534,34 +518,13 @@ public fn audit_theory(theory: &mut Theory) -> AuditResult {
 /// (Hypothesis), by Gödel's second incompleteness theorem.
 public fn audit_meta() -> AuditResult {
     // T_meta is a fixed theory with known structure
-    let mut meta_theory = Theory {
-        name: f"T_meta",
-        claims: List.new(),
-        statements: List.new(),
-        dependencies: List.new(),
-    };
-
-    // Add the meta-claims
-    meta_theory.statements.push(Claim {
-        id: f"meta_consistency",
-        claim_type: ClaimType.Conjecture,
-        content: f"The theory-interop layer is internally consistent",
-        status: EpistemicStatus.Hypothesis,
-    });
-
-    meta_theory.statements.push(Claim {
-        id: f"meta_completeness",
-        claim_type: ClaimType.Theorem,
-        content: f"Every theory can be loaded via Yoneda embedding",
-        status: EpistemicStatus.Theorem,
-    });
-
-    meta_theory.statements.push(Claim {
-        id: f"meta_goedel",
-        claim_type: ClaimType.Theorem,
-        content: f"T_meta cannot prove its own consistency (Gödel II)",
-        status: EpistemicStatus.Theorem,
-    });
+    let mut meta_theory = Theory.new("T_meta");
+    meta_theory.add_claim(Claim.new("meta_consistency", ClaimType.Conjecture,
+        "The theory-interop layer is internally consistent", EpistemicStatus.Hypothesis));
+    meta_theory.add_claim(Claim.new("meta_completeness", ClaimType.Theorem,
+        "Every theory can be loaded via Yoneda embedding", EpistemicStatus.Theorem));
+    meta_theory.add_claim(Claim.new("meta_goedel", ClaimType.Theorem,
+        "T_meta cannot prove its own consistency (Gödel II)", EpistemicStatus.Theorem));
 
     audit_theory(&mut meta_theory)
 }
@@ -578,7 +541,7 @@ theorem yoneda_fully_faithful()
 /// Translation quality is bounded in [0, 1].
 @verify(formal)
 theorem translation_quality_bounded(result: TranslationResult)
-    ensures result.quality >= 0.0 && result.quality <= 1.0
+    ensures result.quality() >= 0.0 && result.quality() <= 1.0
     proof by auto;
 
 /// Coherent translations compose: if T₁→T₂ and T₂→T₃ are coherent,
@@ -595,8 +558,8 @@ theorem meta_audit_succeeds()
 /// Zero obstruction implies exact translation.
 @verify(formal)
 theorem zero_obstruction_exact(result: TranslationResult)
-    requires result.obstruction.max_severity == 0.0
-    ensures result.quality == 1.0
+    requires result.maximum_obstruction() == 0.0
+    ensures result.quality() == 1.0
     proof by auto;
 
 // =============================================================================
@@ -617,18 +580,18 @@ mount core.theory_interop.coord.{
 /// Classify a `TranslationResult` against the §10.2 thresholds.
 ///
 
-///  • `result.obstruction.average_severity == 0` ⇒ `Morita`
+///  • `result.average_obstruction() == 0` ⇒ `Morita`
 ///  • `(0, 0.05]` ⇒ `Strong`
 ///  • `(0.05, 0.20]` ⇒ `Moderate`
 ///  • `(0.20, 0.50]` ⇒ `Weak`
 ///  • `(0.50, 1]` ⇒ `Untranslatable`
 ///
 
-/// Use this instead of inlining `verdict_of(result.obstruction.average_severity)`
+/// Use this instead of inlining `verdict_of(result.average_obstruction())`
 /// at every call site — the helper hides the obstruction internals so the
 /// spec's bucket boundaries can evolve without churning callers.
 public fn translation_verdict(result: &TranslationResult) -> TranslationVerdict {
-    verdict_of(result.obstruction.average_severity)
+    verdict_of(result.average_obstruction())
 }
 
 /// True iff the translation is admitted (anything other than `Untranslatable`).
