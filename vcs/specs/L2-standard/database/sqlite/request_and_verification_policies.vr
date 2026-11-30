@@ -1,0 +1,117 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @description: SQLite policies preserve their documented input boundaries and observable state.
+
+module sqlite_request_policies;
+
+mount core.database.sqlite.native.autovacuum_pages_api.request.new_request as vacuum_request;
+mount core.database.sqlite.native.autovacuum_pages_api.decision.{default_policy, threshold_policy, outcome_pages};
+mount core.collections.List;
+mount core.database.sqlite.native.fts5_ranking_api.params.{sqlite_default, permissive_default};
+mount core.database.sqlite.native.fts5_ranking_api.score.{term_score, sqlite_polarity};
+mount core.database.sqlite.native.sleep_api.request.{new_request, to_ns};
+mount core.database.sqlite.native.sleep_api.engine.new_engine as sleep_engine;
+mount core.database.sqlite.native.cksm_file.engine.new_engine as checksum_engine;
+mount core.database.sqlite.native.cksm_file.status.{is_ok, corrupt_count};
+mount core.database.sqlite.native.db_release_memory_api.lookaside.{new_lookaside, try_allocate};
+mount core.database.sqlite.native.db_release_memory_api.engine.new_engine as release_engine;
+mount core.database.sqlite.native.deserialize.image.db_image;
+mount core.database.sqlite.native.deserialize.flags.{flag_set_empty, DfResizeable, DfReadOnly};
+mount core.database.sqlite.native.deserialize.engine.{deserialize_engine, DaReject, DaMountReadWrite, DaMountReadOnly, DaMountResizeable};
+mount core.database.sqlite.native.log.level.{LlWarning, LlError};
+mount core.database.sqlite.native.log.sink.new_sink;
+mount core.database.sqlite.native.log.engine.new_engine as log_engine;
+
+fn probe_autovacuum_pages_api() -> Int {
+    let below = vacuum_request(Text.new(), 160_i64, 15_i64, 4096);
+    let boundary = vacuum_request(Text.new(), 160_i64, 16_i64, 4096);
+    let negative = vacuum_request(Text.new(), 160_i64, -16_i64, 4096);
+    if outcome_pages(&default_policy(&below)) != 0_i64 { return 0; }
+    if outcome_pages(&default_policy(&negative)) != 0_i64 { return 0; }
+    if outcome_pages(&threshold_policy(&boundary, 101)) != 0_i64 { return 0; }
+    if outcome_pages(&threshold_policy(&boundary, 100)) == 1_i64 { 1 } else { 0 }
+}
+
+fn probe_fts5_ranking_api() -> Int {
+    let normal = sqlite_default();
+    let soft = permissive_default();
+    let n = term_score(3_i64, 16_i64, 8.0, &normal, 2.0);
+    let s = term_score(3_i64, 16_i64, 8.0, &soft, 2.0);
+    if term_score(0_i64, 16_i64, 8.0, &normal, 2.0) != 0.0 { return 0; }
+    if n > 2.58 && n < 2.60 && s > 2.99 && s < 3.01 && sqlite_polarity(n) < 0.0 { 1 } else { 0 }
+}
+
+fn probe_sleep_api() -> Int {
+    let mut e = sleep_engine(5);
+    if e.sqlite3_sleep(&new_request(-1)) != 0 || e.sqlite3_sleep(&new_request(0)) != 0 { return 0; }
+    if e.sqlite3_sleep(&new_request(2)) != 5 || e.sqlite3_sleep(&new_request(9)) != 9 { return 0; }
+    if to_ns(&new_request(9)) == 9_000_000_i64 { 1 } else { 0 }
+}
+
+fn probe_cksm_file() -> Int {
+    let mut e = checksum_engine();
+    if e.set_reserve_bytes(-1) || e.set_reserve_bytes(256) { return 0; }
+    if !e.set_reserve_bytes(8) || !e.checksumming_enabled() { return 0; }
+    let empty: List<Int64> = List.new();
+    if e.sqlite3_file_control_cksm_file(9_i64, empty) != 0 || !is_ok(e.verification_status()) { return 0; }
+    let mut corrupt: List<Int64> = List.new();
+    corrupt.push(2_i64);
+    corrupt.push(7_i64);
+    if e.sqlite3_file_control_cksm_file(9_i64, corrupt) != 11 { return 0; }
+    if !is_ok(e.verification_status()) && corrupt_count(e.verification_status()) == 2 { 1 } else { 0 }
+}
+
+fn probe_db_release_memory_api() -> Int {
+    let mut slots = new_lookaside(64, 2);
+    if !try_allocate(&mut slots, 8) || !try_allocate(&mut slots, 64) { return 0; }
+    if try_allocate(&mut slots, 1) || try_allocate(&mut slots, 65) { return 0; }
+    let mut e = release_engine(slots);
+    e.note_page_cache(1024_i64);
+    if e.sqlite3_db_release_memory() != 0 || e.released_bytes() != 1152_i64 { return 0; }
+    if e.sqlite3_db_release_memory() == 0 && e.released_bytes() == 1152_i64 { 1 } else { 0 }
+}
+
+fn probe_deserialize() -> Int {
+    let e = deserialize_engine();
+    let empty: List<Byte> = List.new();
+    let empty_image = db_image(empty, 8);
+    let flags = flag_set_empty();
+    match e.deserialize(&empty_image, &flags) { DaReject(t) => { if t.len() != 11 { return 0; } }, _ => return 0, }
+    let mut bytes: List<Byte> = List.new();
+    bytes.push(8 as Byte);
+    let zero = db_image(bytes.clone(), 0);
+    match e.deserialize(&zero, &flags) { DaReject(t) => { if t.len() != 13 { return 0; } }, _ => return 0, }
+    let negative = db_image(bytes.clone(), -1);
+    match e.deserialize(&negative, &flags) { DaReject(_) => {}, _ => return 0, }
+    let positive = db_image(bytes, 1);
+    match e.deserialize(&positive, &flags) { DaMountReadWrite => {}, _ => return 0, }
+    let grow = flag_set_empty().include(DfResizeable);
+    match e.deserialize(&positive, &grow) { DaMountResizeable => {}, _ => return 0, }
+    let readonly = grow.include(DfReadOnly);
+    match e.deserialize(&positive, &readonly) { DaMountReadOnly => 1, _ => 0, }
+}
+
+fn probe_log() -> Int {
+    let mut e = log_engine();
+    if e.log(1, Text.new(), 0_i64) || e.dropped_count() != 1_i64 { return 0; }
+    e.install_sink(Maybe.Some(new_sink(Text.new(), LlWarning, 2)));
+    if e.log(27, Text.new(), 1_i64) || e.dropped_count() != 2_i64 { return 0; }
+    if !e.log(28, Text.new(), 2_i64) || !e.log(257, Text.new(), 3_i64) || !e.log(1, Text.new(), 4_i64) { return 0; }
+    if e.ring_len() != 2 { return 0; }
+    e.install_sink(Maybe.Some(new_sink(Text.new(), LlError, 0)));
+    if e.log(27, Text.new(), 5_i64) { return 0; }
+    if e.log(1, Text.new(), 6_i64) && e.ring_len() == 2 && e.dropped_count() == 3_i64 { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_autovacuum_pages_api() != 1 { return 1; }
+    if probe_fts5_ranking_api() != 1 { return 2; }
+    if probe_sleep_api() != 1 { return 3; }
+    if probe_cksm_file() != 1 { return 4; }
+    if probe_db_release_memory_api() != 1 { return 5; }
+    if probe_deserialize() != 1 { return 6; }
+    if probe_log() != 1 { return 7; }
+    0
+}

@@ -39,3 +39,8 @@ public fn length_normalization_disabled(p: &Bm25Params) -> Bool {
 public fn saturates_immediately(p: &Bm25Params) -> Bool {
     p.k1 == (0.0 as Float)
 }
+
+public(in core.database.sqlite.native.fts5_ranking_api) fn normalized_frequency(p: &Bm25Params, frequency: Float, length_ratio: Float) -> Float {
+    let denom = frequency + p.k1 * ((1.0 as Float) - p.b + p.b * length_ratio);
+    frequency * (p.k1 + (1.0 as Float)) / denom
+}

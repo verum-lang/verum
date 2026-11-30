@@ -41,3 +41,5 @@ public fn free_fraction_tenths(r: &AutoVacuumRequest) -> Int {
     let numer = r.free_pages * 1000_i64;
     (numer / r.total_pages) as Int
 }
+
+public(in core.database.sqlite.native.autovacuum_pages_api) fn free_page_count(r: &AutoVacuumRequest) -> Int64 { r.free_pages }

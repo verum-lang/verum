@@ -62,3 +62,8 @@ public fn drain_to_zero(l: &mut Lookaside) -> Int {
     l.slots_in_use = 0;
     released
 }
+
+public(in core.database.sqlite.native.db_release_memory_api) fn drain_bytes(l: &mut Lookaside) -> Int64 {
+    let released_slots = drain_to_zero(l);
+    (released_slots as Int64) * (l.slot_size_bytes as Int64)
+}

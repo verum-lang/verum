@@ -20,7 +20,7 @@ module core.database.sqlite.native.cksm_file.engine;
 mount base.{Bool};
 mount collections.List;
 mount core.database.sqlite.native.cksm_file.status.{
-    CksmStatus, CsNotChecked, CsVerified, CsCorrupted,
+    CksmStatus, CsNotChecked, CsVerified, corruption_status,
 };
 
 public const SQLITE_FCNTL_CKSM_FILE: Int      = 43;
@@ -47,6 +47,8 @@ implement CksmEngine {
         true
     }
 
+    public fn verification_status(&self) -> &CksmStatus { &self.status }
+
     public fn checksumming_enabled(&self) -> Bool {
         self.reserve_bytes >= 8
     }
@@ -63,11 +65,7 @@ implement CksmEngine {
             self.status = CsVerified(total_pages);
             return 0;
         }
-        let verified = total_pages - (corrupt_pages.len() as Int64);
-        self.status = CsCorrupted {
-            corrupt_pages: corrupt_pages,
-            verified: if verified < 0_i64 { 0 as Int64 } else { verified },
-        };
+        self.status = corruption_status(total_pages, corrupt_pages);
         11   // SQLITE_CORRUPT
     }
 }

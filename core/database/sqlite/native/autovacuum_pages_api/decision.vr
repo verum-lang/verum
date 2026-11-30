@@ -13,7 +13,7 @@ module core.database.sqlite.native.autovacuum_pages_api.decision;
 
 mount base.{Bool};
 mount core.database.sqlite.native.autovacuum_pages_api.request.{
-    AutoVacuumRequest, free_fraction_tenths,
+    AutoVacuumRequest, free_fraction_tenths, free_page_count,
 };
 
 public type DecisionOutcome is
@@ -29,9 +29,8 @@ public fn outcome_pages(o: &DecisionOutcome) -> Int64 {
 
 /// Default policy: reclaim 1/16 of the free pages, floored at 0.
 public fn default_policy(r: &AutoVacuumRequest) -> DecisionOutcome {
-    if r.free_pages <= 0_i64 { return DoSkip; }
-    let take = r.free_pages / 16_i64;
-    if take == 0_i64 { return DoSkip; }
+    let take = free_page_count(r) / 16_i64;
+    if take <= 0_i64 { return DoSkip; }
     DoReclaimPages(take)
 }
 

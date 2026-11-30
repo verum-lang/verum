@@ -7,8 +7,7 @@
 )
 module core.database.sqlite.native.fts5_ranking_api.score;
 
-mount core.database.sqlite.native.fts5_ranking_api.params.{Bm25Params};
-mount base.{Bool};
+mount core.database.sqlite.native.fts5_ranking_api.params.{Bm25Params, normalized_frequency};
 
 // IDF(term) = log((N - df + 0.5) / (df + 0.5) + 1)
 // where N = total docs and df = doc frequency of the term.
@@ -35,13 +34,8 @@ public fn term_score(
     params: &Bm25Params,
     idf: Float,
 ) -> Float {
-    let k1 = params.k1;
-    let b  = params.b;
-    let tf_f = tf as Float;
-    let dl_f = dl as Float;
-    let denom = tf_f + k1 * ((1.0 as Float) - b + b * (dl_f / avgdl));
-    let numer = tf_f * (k1 + (1.0 as Float));
-    idf * (numer / denom)
+    let length_ratio = (dl as Float) / avgdl;
+    idf * normalized_frequency(params, tf as Float, length_ratio)
 }
 
 // Accumulate contributions; absent-term contribution is 0 (tf == 0 → numer == 0).
