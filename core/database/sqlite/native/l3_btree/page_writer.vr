@@ -115,6 +115,37 @@ public fn materialized_page(
 }
 
 implement MaterializedPage {
+    public(in core.database.sqlite.native.l3_btree) fn is_leaf(&self) -> Bool {
+        !page_kind_is_interior(self.kind)
+    }
+
+    /// Return false when linking the encoded cell needs an overflow-chain transaction.
+    public(in core.database.sqlite.native.l3_btree) fn insert_local_cell(
+        &mut self, index: Int, bytes: &List<Byte>, budget: &LocalPayloadBudget,
+    ) -> Result<Bool, PageLayoutError> {
+        if !self.is_leaf() || index < 0 || index > self.cells.len() { return Result.Err(PageLayoutError.InvalidCell); }
+        let (size, overflow) = budget.cell_storage(bytes.as_slice(), 0, self.kind)?;
+        if size != bytes.len() { return Result.Err(PageLayoutError.InvalidCell); }
+        if overflow { return Result.Ok(false); }
+        self.insert_cell_at(index, materialized_cell(bytes.clone()));
+        Result.Ok(true)
+    }
+
+    /// Return false when retiring the selected cell also requires its overflow pages.
+    public(in core.database.sqlite.native.l3_btree) fn remove_local_cell(
+        &mut self, index: Int, budget: &LocalPayloadBudget,
+    ) -> Result<Bool, PageLayoutError> {
+        if !self.is_leaf() || index < 0 || index >= self.cells.len() { return Result.Err(PageLayoutError.InvalidCell); }
+        let (_, overflow) = budget.cell_storage(self.cells[index].raw_bytes.as_slice(), 0, self.kind)?;
+        if overflow { return Result.Ok(false); }
+        let _ = self.remove_cell_at(index);
+        Result.Ok(true)
+    }
+
+    public(in core.database.sqlite.native.l3_btree) fn fits_page(&self) -> Bool {
+        self.storage_cost() <= self.usable_size - self.db_header_offset
+    }
+
     public fn cell_count(&self) -> Int { self.cells.len() }
 
     public fn total_cell_bytes(&self) -> Int {

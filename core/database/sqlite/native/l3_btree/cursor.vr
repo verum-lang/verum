@@ -119,6 +119,17 @@ public fn cursor_current_cell(c: &BtreeCursor) -> Int {
 // -----------------------------------------------------------------------------
 
 implement BtreeCursor {
+    public(in core.database.sqlite.native.l3_btree) fn on_root_page(&self) -> Bool {
+        cursor_current_page(self) == self.root_page
+    }
+
+    public(in core.database.sqlite.native.l3_btree) fn seat_after_edit(&mut self, index: Int, count: Int) {
+        let delta = index - cursor_current_cell(self);
+        self.bump_cell(delta);
+        self.valid = index < count;
+        self.at_end = !self.valid;
+    }
+
     /// Copy the current position for an independent VDBE cursor snapshot.
     public(in core.database.sqlite.native) fn snapshot_position(&self) -> BtreeCursor {
         let mut path: List<PathStep> = List.with_capacity(self.path.len());
