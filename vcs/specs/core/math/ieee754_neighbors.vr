@@ -1,0 +1,40 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @expected-exit: 0
+// @tags: math, ieee754, ulp, subnormal
+// @description: Binary64 neighbours and representable distances across zero and infinities.
+
+module ieee754_neighbors;
+
+mount core.intrinsics.conversion.{f64_from_bits, f64_to_bits};
+mount core.math.ieee754.{infinity, is_nan, nan, neg_infinity, next_down, next_up, ulp_distance};
+
+fn main() {
+    let positive_zero = f64_from_bits(0);
+    let negative_zero = f64_from_bits(0x8000000000000000);
+    let small = f64_from_bits(1);
+    let negative_small = f64_from_bits(0x8000000000000001);
+    assert_eq(f64_to_bits(next_up(negative_zero)), 1);
+    assert_eq(f64_to_bits(next_up(positive_zero)), 1);
+    assert_eq(f64_to_bits(next_down(negative_zero)), 0x8000000000000001_u64);
+    assert_eq(f64_to_bits(next_down(positive_zero)), 0x8000000000000001_u64);
+    assert_eq(f64_to_bits(next_up(negative_small)), 0x8000000000000000_u64);
+    assert_eq(f64_to_bits(next_down(small)), 0);
+    assert_eq(ulp_distance(negative_zero, positive_zero), 0);
+    assert_eq(ulp_distance(negative_small, small), 2);
+    assert_eq(ulp_distance(small, negative_small), 2);
+    assert_eq(ulp_distance(-1.0, next_down(-1.0)), 1);
+
+    let pos_inf = infinity();
+    let neg_inf = neg_infinity();
+    assert_eq(f64_to_bits(neg_inf), 0xfff0000000000000_u64);
+    assert_eq(f64_to_bits(next_up(pos_inf)), 0x7ff0000000000000_u64);
+    assert_eq(f64_to_bits(next_down(neg_inf)), 0xfff0000000000000_u64);
+    assert_eq(f64_to_bits(next_down(pos_inf)), 0x7fefffffffffffff_u64);
+    assert_eq(f64_to_bits(next_up(neg_inf)), 0xffefffffffffffff_u64);
+    assert_eq(ulp_distance(neg_inf, pos_inf), 0xffe0000000000000_u64);
+    assert(is_nan(next_down(nan())));
+    assert(is_nan(next_up(nan())));
+    assert_eq(ulp_distance(nan(), positive_zero), UInt64.MAX);
+}
