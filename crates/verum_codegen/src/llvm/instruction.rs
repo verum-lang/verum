@@ -2551,6 +2551,18 @@ pub(super) fn guard_callback_storage(ctx: &FunctionContext<'_, '_>, valid: IntVa
     callable_lifecycle::guard(ctx, valid, "callback record reference requires a native value slot")
 }
 
+// IEEE inequality is true when either operand is NaN. All other scalar comparisons are ordered.
+fn scalar_float_predicate(op: CompareOp) -> FloatPredicate {
+    match op {
+        CompareOp::Eq => FloatPredicate::OEQ,
+        CompareOp::Ne => FloatPredicate::UNE,
+        CompareOp::Lt => FloatPredicate::OLT,
+        CompareOp::Le => FloatPredicate::OLE,
+        CompareOp::Gt => FloatPredicate::OGT,
+        CompareOp::Ge => FloatPredicate::OGE,
+    }
+}
+
 /// Comparison for a fused native branch; target selection belongs to the
 /// function's checked instruction-index control-flow graph.
 pub(super) fn integer_branch_condition<'ctx>(
@@ -3324,14 +3336,7 @@ fn lower_instruction_impl<'ctx>(
                 // ordered predicates (UNE for Ne so NaN != NaN holds).
                 let lhs = as_f64(ctx, ctx.get_register(a.0)?, "cmpi_f_lhs")?;
                 let rhs = as_f64(ctx, ctx.get_register(b.0)?, "cmpi_f_rhs")?;
-                let fpred = match op {
-                    CompareOp::Eq => FloatPredicate::OEQ,
-                    CompareOp::Ne => FloatPredicate::UNE,
-                    CompareOp::Lt => FloatPredicate::OLT,
-                    CompareOp::Le => FloatPredicate::OLE,
-                    CompareOp::Gt => FloatPredicate::OGT,
-                    CompareOp::Ge => FloatPredicate::OGE,
-                };
+                let fpred = scalar_float_predicate(*op);
                 ctx.builder()
                     .build_float_compare(fpred, lhs, rhs, "cmpi_fcmp")
                     .or_llvm_err()?
@@ -3406,14 +3411,7 @@ fn lower_instruction_impl<'ctx>(
             let lhs = as_f64(ctx, ctx.get_register(a.0)?, "fcmp_lhs")?;
             let rhs = as_f64(ctx, ctx.get_register(b.0)?, "fcmp_rhs")?;
 
-            let pred = match op {
-                CompareOp::Eq => FloatPredicate::OEQ,
-                CompareOp::Ne => FloatPredicate::ONE,
-                CompareOp::Lt => FloatPredicate::OLT,
-                CompareOp::Le => FloatPredicate::OLE,
-                CompareOp::Gt => FloatPredicate::OGT,
-                CompareOp::Ge => FloatPredicate::OGE,
-            };
+            let pred = scalar_float_predicate(*op);
 
             let result = ctx
                 .builder()

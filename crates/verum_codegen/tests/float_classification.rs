@@ -320,3 +320,50 @@ fn classification_rejects_malformed_operands_and_unproven_carriers() {
         );
     }
 }
+
+#[test]
+fn scalar_inequality_is_true_for_either_nan_operand() {
+    let ast = Parser::new("fn probe(a: Float, b: Float) -> Bool { a != b }")
+        .parse_module()
+        .unwrap();
+    let module = VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("probe").unwrap();
+    assert!(
+        module
+            .get_function(id)
+            .unwrap()
+            .instructions
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|instruction| matches!(
+                instruction,
+                Instruction::CmpF {
+                    op: verum_vbc::instruction::CompareOp::Ne,
+                    ..
+                }
+            ))
+    );
+    let mut vm = Interpreter::new(Arc::new(module.clone()));
+    with_native(&module, |engine| {
+        // SAFETY: probe has the source ABI (Float, Float) -> Bool and the engine is live.
+        let native =
+            unsafe { engine.get_function::<unsafe extern "C" fn(f64, f64) -> bool>("probe") }
+                .unwrap();
+        for (a, b) in [
+            (f64::NAN, f64::NAN),
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (1.0, 1.0),
+            (1.0, -1.0),
+            (0.0, -0.0),
+        ] {
+            let result = vm
+                .execute_function_with_args(id, &[Value::from_f64(a), Value::from_f64(b)])
+                .unwrap();
+            assert_eq!(result.as_bool(), a != b, "VBC {a} != {b}");
+            // SAFETY: both arguments match probe's declared Float parameters.
+            assert_eq!(unsafe { native.call(a, b) }, a != b, "native {a} != {b}");
+        }
+    });
+}
