@@ -8,7 +8,7 @@
 // Qualified `Type.Variant` form (BAREVAR-ADT-1 discipline).
 // =============================================================================
 
-mount core.net.h3.qpack.decoder.{QpackDecodeError};
+mount core.net.h3.qpack.decoder.{QpackDecodeError, decode_field_section};
 
 @test
 fn test_qpack_decode_error_truncated() {
@@ -45,4 +45,22 @@ fn test_qpack_decode_error_variants_pairwise_distinct() {
     assert(QpackDecodeError.DynamicTableNotSupported != QpackDecodeError.HuffmanError);
     assert(QpackDecodeError.HuffmanError != QpackDecodeError.IntegerError);
     assert(QpackDecodeError.IntegerError != QpackDecodeError.Truncated);
+}
+
+@test
+fn indexed_field_sections_preserve_static_entries_and_reject_unknown_indices() {
+    let method: List<Byte> = [0_u8, 0_u8, 0xd1_u8];
+    match decode_field_section(method.as_slice()) {
+        Result.Ok(fields) => {
+            assert_eq(fields.len(), 1);
+            assert_eq(fields[0].name, ":method");
+            assert_eq(fields[0].value, "GET");
+        },
+        Result.Err(_) => panic("expected static QPACK index 17"),
+    }
+
+    let absent_index: List<Byte> = [0_u8, 0_u8, 0xff_u8, 36_u8];
+    assert(decode_field_section(absent_index.as_slice()) is Result.Err(QpackDecodeError.InvalidIndex(99_u64)));
+    let dynamic: List<Byte> = [0_u8, 0_u8, 0x80_u8];
+    assert(decode_field_section(dynamic.as_slice()) is Result.Err(QpackDecodeError.DynamicTableNotSupported));
 }
