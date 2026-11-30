@@ -6,7 +6,10 @@
 //   * ImageFormat 4-variant (Png / Jpeg / Rgb24 / Rgba32)
 // =============================================================================
 
-mount core.term.render.graphics.ImageFormat;
+mount core.term.render.graphics.{BrailleGraphics, GraphicsRenderer, ImageFormat};
+mount core.term.layout.rect.Rect;
+mount core.term.raw.escape.{ClearMode, EscapeWriter};
+mount core.io.{IoResult, StreamError, Write};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
@@ -67,3 +70,59 @@ fn test_image_format_rgba32_disjoint() {
 }
 
 fn main() {}
+
+type BrailleScreen is { cell: Text, moves: Int };
+
+implement Write for BrailleScreen {
+    fn write(&mut self, bytes: &[Byte]) -> IoResult<Int> { panic("unexpected byte write") }
+    fn flush(&mut self) -> IoResult<()> { Result.Ok(()) }
+}
+
+implement EscapeWriter for BrailleScreen {
+    fn write_sequence(&mut self, sequence: Text) -> IoResult<()> {
+        self.cell = sequence;
+        Result.Ok(())
+    }
+    fn write_csi(&mut self, params: List<Int>, final_byte: Byte) -> IoResult<()> { panic("unexpected CSI") }
+    fn write_osc(&mut self, code: Int, data: Text) -> IoResult<()> { panic("unexpected OSC") }
+    fn write_dcs(&mut self, data: Text) -> IoResult<()> { panic("unexpected DCS") }
+    fn move_to(&mut self, col: Int, row: Int) -> IoResult<()> {
+        assert(col == 3 && row == 4);
+        self.moves = self.moves + 1;
+        Result.Ok(())
+    }
+    fn clear(&mut self, mode: ClearMode) -> IoResult<()> { panic("unexpected clear") }
+    fn begin_sync(&mut self) -> IoResult<()> { panic("unexpected sync") }
+    fn end_sync(&mut self) -> IoResult<()> { panic("unexpected sync") }
+}
+
+// The input mask uses row-major pixels. Braille assigns a different
+// bit order to the right column and the bottom-left dot.
+fn check_cell(mask: Int, expected: Text) {
+    let mut pixels: List<Byte> = [];
+    let mut i = 0;
+    while i < 8 {
+        let value: Byte = if (mask & (1 << i)) == 0 { 0_u8 } else { 255_u8 };
+        pixels.push(value);
+        pixels.push(value);
+        pixels.push(value);
+        i = i + 1;
+    }
+    let mut screen = BrailleScreen { cell: "", moves: 0 };
+    {
+        let mut graphics = BrailleGraphics.new(&mut screen);
+        let result: Result<(), StreamError> = graphics.render_image(pixels.as_slice(), ImageFormat.Rgb24, Rect.new(3, 4, 1, 1));
+        assert(result is Result.Ok);
+    }
+    assert_eq(screen.moves + 0, 1);
+    assert_eq(screen.cell, expected);
+}
+
+@test
+fn test_braille_output() {
+    check_cell(0, "⠀");
+    check_cell(1, "⠁");
+    check_cell(2, "⠈");
+    check_cell(64, "⡀");
+    check_cell(255, "⣿");
+}
