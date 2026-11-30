@@ -181,9 +181,7 @@ pub(super) fn cell_drop_payload(
         });
     };
     let element = match state.heap_cell_elements.get(&(cell.as_ptr::<Value>() as usize)) {
-        Some(issued) if issued == element => issued,
-        Some(issued) if let crate::types::TypeRef::Dynamic(object) = element
-            && crate::associated_types::allocation_satisfies(&state.module, issued, object)
+        Some(issued) if state.module.heap_element_matches(issued, element)
                 .map_err(|error| InterpreterError::InvalidOperand { message: error.to_string() })? => issued,
         Some(_) => return Err(InterpreterError::InvalidOperand {
             message: "Heap payload type differs from the allocating constructor".into(),

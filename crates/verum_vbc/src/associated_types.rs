@@ -139,9 +139,19 @@ fn bound_evidence(
     Ok(Some(evidence))
 }
 
-/// Recover a concrete allocation's destruction type only when its retained
-/// implementation declarations establish the entire existential contract.
-pub(crate) fn allocation_satisfies(
+impl VbcModule {
+    /// Check the requested Heap element against its allocating type, including
+    /// all declared protocol requirements when the owner has been erased.
+    pub fn heap_element_matches(&self, allocated: &TypeRef, requested: &TypeRef) -> VbcResult<bool> {
+        match requested {
+            TypeRef::Dynamic(object) if !matches!(allocated, TypeRef::Dynamic(_)) =>
+                allocation_satisfies(self, allocated, object),
+            _ => Ok(allocated == requested),
+        }
+    }
+}
+
+fn allocation_satisfies(
     module: &VbcModule, issued: &TypeRef, object: &crate::types::DynamicProtocolType,
 ) -> VbcResult<bool> {
     if object.bounds.is_empty() { return Ok(false); }

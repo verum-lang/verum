@@ -245,17 +245,44 @@ fn mem_extended_body(
                 return Err(InterpreterError::InvalidOperand { message: "Heap slot requires its complete live allocation".into() });
             };
             let source = if sub_op == crate::instruction::MemSubOpcode::HeapSlotInit.to_byte() { Some(read_reg(state)?) } else { None };
-            let _element = read_type_ref(state)?;
+            let element = read_type_ref(state)?;
+            let element = state.resolve_generic_witness(&element)?;
+            let invalid = |message: &str| InterpreterError::InvalidOperand { message: message.into() };
+            if element.is_generic() {
+                return Err(invalid("Heap slot requires its allocating type argument"));
+            }
             let result = if let Some(source) = source {
+                if matches!(element, crate::types::TypeRef::Dynamic(_)) {
+                    return Err(invalid("Heap initialization requires its concrete allocating type"));
+                }
+                if state.source_heap_slots.get(&address).is_some_and(Option::is_some) {
+                    return Err(invalid("Heap slot already contains an initialized value"));
+                }
                 // SAFETY: the producer owns this vacant, aligned Value slot in a live allocation.
                 unsafe { slot.write(state.get_reg(source)) };
+                state.source_heap_slots.insert(address, Some(element));
                 Value::unit()
-            } else if sub_op == crate::instruction::MemSubOpcode::HeapSlotTake.to_byte() {
-                // SAFETY: the owner transfers the initialized Value out of its checked slot.
-                unsafe { slot.replace(Value::nil()) }
             } else {
-                let mutable = sub_op == crate::instruction::MemSubOpcode::HeapSlotBorrowMut.to_byte();
-                super::wrapper_runtime::borrow_live_heap_slot(state, address, length, crate::value::Capabilities::FULL, mutable)?
+                match state.source_heap_slots.get(&address) {
+                    Some(Some(issued)) if state.module.heap_element_matches(issued, &element)
+                            .map_err(|error| invalid(&error.to_string()))? => {}
+                    Some(Some(_)) => return Err(invalid("Heap payload type differs from the allocating constructor")),
+                    Some(None) => return Err(invalid("Heap slot has already transferred its value")),
+                    None if matches!(element, crate::types::TypeRef::Dynamic(_)) => {
+                        return Err(invalid("Heap erasure requires an initialized allocating type"));
+                    }
+                    // Raw projections also serve callers such as the executor. Older
+                    // zeroed Heap images have a live extent without an initializer.
+                    None => {}
+                }
+                if sub_op == crate::instruction::MemSubOpcode::HeapSlotTake.to_byte() {
+                    state.source_heap_slots.insert(address, None);
+                    // SAFETY: the owner transfers the initialized Value out of its checked slot.
+                    unsafe { slot.replace(Value::nil()) }
+                } else {
+                    let mutable = sub_op == crate::instruction::MemSubOpcode::HeapSlotBorrowMut.to_byte();
+                    super::wrapper_runtime::borrow_live_heap_slot(state, address, length, crate::value::Capabilities::FULL, mutable)?
+                }
             };
             state.set_reg(dst, result);
             Ok(DispatchResult::Continue)

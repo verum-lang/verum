@@ -182,6 +182,56 @@ fn actual_heap_moves_and_borrows_its_declared_payload_in_both_tiers() {
 }
 
 #[test]
+fn raw_transfers_preserve_the_source_heap_initializer() {
+    let source = heap_program(r#"
+        module initialized;
+        mount core.base.memory.Heap;
+        mount core.mem.allocator.cbgr_dealloc;
+        fn issue() -> &unsafe mut Int { Heap.new(37).into_raw() }
+        fn fill(ptr: &unsafe mut Int, number: Int) {
+            unsafe { @intrinsic("heap_slot_init", ptr, number); }
+        }
+        fn shared(ptr: &unsafe Int) -> Int { unsafe { *@intrinsic("heap_slot_ref", ptr) } }
+        fn take(ptr: &unsafe mut Int) -> Int { unsafe { @intrinsic("heap_slot_take", ptr) } }
+        fn wrong(ptr: &unsafe mut UInt64) -> UInt64 { unsafe { @intrinsic("heap_slot_take", ptr) } }
+        fn resize(ptr: &unsafe mut Int, size: Int) -> Int {
+            unsafe { @intrinsic("cbgr_realloc_user", ptr as Int, size) }
+        }
+        fn retire(ptr: &unsafe mut Int) { let _ = cbgr_dealloc(ptr as &unsafe Byte); }
+    "#);
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [source, wire] {
+        let id = |name: &str| image.find_function_by_name(&format!("initialized.{name}")).unwrap();
+        let (issue, fill, shared, take, wrong, resize, retire) =
+            (id("issue"), id("fill"), id("shared"), id("take"), id("wrong"), id("resize"), id("retire"));
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        let ptr = vm.execute_function(issue).unwrap();
+        let new_value = verum_vbc::Value::from_i64(73);
+        let error = vm.call(fill, &[ptr, new_value]).unwrap_err();
+        assert!(error.to_string().contains("already contains"), "{error}");
+        assert_eq!(vm.call(resize, &[ptr, verum_vbc::Value::from_i64(4)]).unwrap().try_as_i64(), Some(0));
+        let moved = vm.call(resize, &[ptr, verum_vbc::Value::from_i64(32)]).unwrap();
+        assert!(moved.try_as_i64().is_some_and(|address| address != 0));
+        assert!(vm.call(shared, &[ptr]).is_err());
+        let ptr = moved;
+        let error = vm.call(wrong, &[ptr]).unwrap_err();
+        assert!(error.to_string().contains("differs from the allocating constructor"), "{error}");
+        assert_eq!(vm.call(shared, &[ptr]).unwrap().try_as_i64(), Some(37));
+        assert_eq!(vm.call(take, &[ptr]).unwrap().try_as_i64(), Some(37));
+        for access in [shared, take] {
+            let error = vm.call(access, &[ptr]).unwrap_err();
+            assert!(error.to_string().contains("already transferred"), "{error}");
+        }
+        vm.call(fill, &[ptr, new_value]).unwrap();
+        assert_eq!(vm.call(take, &[ptr]).unwrap(), new_value);
+        vm.call(retire, &[ptr]).unwrap();
+        let error = vm.call(shared, &[ptr]).unwrap_err();
+        assert!(error.to_string().contains("complete live allocation"), "{error}");
+    }
+}
+
+#[test]
 fn a_foreign_heap_constructor_retains_its_source_declaration() {
     source_image::run(
         r#"

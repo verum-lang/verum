@@ -2207,6 +2207,7 @@ pub(super) fn cbgr_user_invalidate(state: &mut InterpreterState, user: i64) -> O
     }
     state.heap.revoke_projections(user as usize);
     state.heap_cell_elements.remove(&(user as usize));
+    state.source_heap_slots.remove(&(user as usize));
     state.cbgr_bridge_extents.remove(&(user as usize));
     state.cbgr_mutable_ptrs.remove(&(user as usize));
     state.cbgr_ref_creation_epoch.remove(&(user as usize));
@@ -2239,9 +2240,20 @@ pub(super) fn cbgr_user_deallocate(state: &mut InterpreterState, user: i64) {
     }
 }
 
-/// Reallocate a bridge allocation to `new_size`, preserving
-/// `min(old, new)` bytes.  Returns the new user pointer, or 0 with the
-/// original allocation untouched on failure.
+/// A byte resize must transfer the whole initialized Heap element.
+pub(super) fn can_relocate_heap_slot(state: &InterpreterState, old: usize, copied: i64) -> bool {
+    let Some(Some(element)) = state.source_heap_slots.get(&old) else { return true; };
+    let required = crate::type_layout::query(&state.module, element, crate::instruction::LayoutProperty::Size);
+    required.is_some_and(|bytes| copied >= 0 && copied as u64 >= bytes.max(size_of::<Value>() as u64))
+}
+
+pub(super) fn relocate_heap_slot(state: &mut InterpreterState, old: usize, new: usize) {
+    if let Some(slot) = state.source_heap_slots.remove(&old) {
+        state.source_heap_slots.insert(new, slot);
+    }
+}
+
+/// A failed resize leaves the original allocation and its element live.
 pub(super) fn cbgr_user_realloc(state: &mut InterpreterState, user: i64, new_size: i64) -> i64 {
     use verum_common::layout as l;
     let hdr = l::ALLOCATION_HEADER_SIZE as usize;
@@ -2260,6 +2272,7 @@ pub(super) fn cbgr_user_realloc(state: &mut InterpreterState, user: i64, new_siz
             *((header_addr + l::ALLOCATION_HEADER_ALIGNMENT_OFFSET as usize) as *const u16) as i64,
         )
     };
+    if !can_relocate_heap_slot(state, user_addr, old_size.min(new_size)) { return 0; }
     let new_user = cbgr_user_allocate(state, new_size, align);
     if new_user == 0 {
         return 0;
@@ -2275,6 +2288,7 @@ pub(super) fn cbgr_user_realloc(state: &mut InterpreterState, user: i64, new_siz
             );
         }
     }
+    relocate_heap_slot(state, user_addr, new_user as usize);
     cbgr_user_deallocate(state, user);
     new_user
 }

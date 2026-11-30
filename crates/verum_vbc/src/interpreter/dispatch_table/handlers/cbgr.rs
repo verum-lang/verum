@@ -4259,7 +4259,8 @@ fn cbgr_extended_body(
             let new_size = state.get_reg(new_size_reg).as_integer_compatible();
             let raw_align = state.get_reg(align_reg).as_integer_compatible();
             const MAX_ALLOC: i64 = verum_common::layout::MAX_ALLOCATION_SIZE as i64;
-            if new_size <= 0 || new_size > MAX_ALLOC || raw_align <= 0 || raw_align > 4096 {
+            if new_size <= 0 || new_size > MAX_ALLOC || raw_align <= 0 || raw_align > 4096
+                || !super::ffi_extended::can_relocate_heap_slot(state, old_ptr as usize, old_size.min(new_size)) {
                 let err_val = make_alloc_err(
                     state, AllocatingOperation::Intrinsic("cbgr_realloc"),
                     AllocationFailure::InvalidSize, new_size,
@@ -4308,6 +4309,7 @@ fn cbgr_extended_body(
             // leak-over-double-free behaviour instead of freeing memory we
             // do not own.
             if !legacy {
+                super::ffi_extended::relocate_heap_slot(state, old_ptr as usize, ptr as usize);
                 cbgr_user_deallocate(state, old_ptr);
             }
             let (generation, epoch) = if legacy {

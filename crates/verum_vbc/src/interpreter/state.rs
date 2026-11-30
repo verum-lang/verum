@@ -773,6 +773,9 @@ pub struct InterpreterState {
     /// Element witness captured by an owning VBC cell constructor. Raw
     /// transfer preserves it until the allocation is retired.
     pub(super) heap_cell_elements: verum_common::Map<usize, crate::types::TypeRef>,
+    /// The initialized element of a source Heap's CBGR allocation. A retained
+    /// empty entry prevents a second take before a new initializer runs.
+    pub(super) source_heap_slots: verum_common::Map<usize, Option<crate::types::TypeRef>>,
 
     /// Interval index over the live **bridge allocations** — the packed byte
     /// blocks `cbgr_allocate` / `cbgr_alloc_zeroed` hand to Verum code
@@ -2787,6 +2790,7 @@ impl InterpreterState {
             cbgr_generation_counter: u64::from(verum_common::cbgr::GEN_INITIAL),
             cbgr_allocations: HashSet::new(),
             heap_cell_elements: Default::default(),
+            source_heap_slots: Default::default(),
             cbgr_bridge_extents: std::collections::BTreeMap::new(),
             user_tls_slots: std::collections::HashMap::new(),
             cbgr_deref_source: None,
@@ -3297,6 +3301,7 @@ impl InterpreterState {
         self.cbgr_bypass_depth = 0;
         self.cbgr_allocations.clear();
         self.heap_cell_elements.clear();
+        self.source_heap_slots.clear();
         self.cbgr_bridge_extents.clear();
         self.cbgr_deref_source = None;
         self.cbgr_mutable_ptrs.clear();
