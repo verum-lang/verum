@@ -906,7 +906,9 @@ The native receipt identifies the allocation and full-word store. Register
 copies in one basic block must lead to a single actual argument. A later
 store, call, alternative entry, opaque argument adaptation or second alias
 ends that proof. When these conditions hold, the callee can mutate another
-argument while continuing to observe the borrowed record correctly.
+argument while continuing to observe the borrowed record correctly. For a protocol
+call, each selected implementation checks its own parameter type, body
+uses and physical argument against the same spill.
 
 Within a native frame, a shared borrow or an explicit read-only attenuation
 retains its write restriction through raw address conversion, field projection

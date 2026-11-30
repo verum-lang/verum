@@ -592,6 +592,20 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
         self.module.get_function(*self.declarations.get(&instance)?)
     }
 
+    fn immutable_reference_parameter(&self, instance: u32, index: usize) -> bool {
+        self.declaration(instance)
+            .and_then(|fd| fd.semantic_params.as_ref()?.get(index)?.as_ref())
+            .is_some_and(|ty| {
+                matches!(
+                    ty,
+                    TypeRef::Reference {
+                        mutability: verum_vbc::types::Mutability::Immutable,
+                        ..
+                    }
+                )
+            })
+    }
+
     fn emitted_body(&mut self, instance: u32) -> BodyFacts {
         // Presence proves a surviving sealed native source body, including a
         // body with no calls. A readable VBC body alone confers no authority.
@@ -1178,8 +1192,15 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     if complete {
                         // Only the header lookup consumes the current object. Each
                         // selected method can independently require its storage cell.
+                        // The switch shares one VBC argument setup. A native arm can
+                        // use its private spill only when all physical operands carry
+                        // those same registers, including the receiver.
+                        let private_spill = private_spill_argument(instructions, pc, &branch_targets, &sites,
+                            registers.iter().copied().map(Some));
                         for (target, receipt) in arms {
                             let body = self.emitted_body(*target);
+                            let private_input = private_spill.filter(|_| receipt.arguments.iter()
+                                .zip(&registers).all(|(arg, reg)| arg.carrier_register() == Some(*reg)));
                             writes |= body.may_write;
                             for (index, &reg) in registers.iter().enumerate() {
                                 if !matches!(receipt.arguments[index].view, ArgumentView::Register(source) if source == reg.0) {
@@ -1189,8 +1210,10 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                 let demand = body.parameter_uses.get(index).copied().unwrap_or(8);
                                 use_input(reg, demand, &state);
                                 let value = state.value(reg);
-                                if demand == 1 && (value.permits_object_view()
-                                    || (!body.may_write && matches!(value, R::SharedLocalSlot | R::ReadOnlyFieldSlot))) {
+                                let reads_shared = matches!(value, R::SharedLocalSlot | R::ReadOnlyFieldSlot)
+                                    && (!body.may_write || (private_input == Some(index)
+                                        && self.immutable_reference_parameter(*target, index)));
+                                if demand == 1 && (value.permits_object_view() || reads_shared) {
                                     call_inputs.entry(pc).or_default().entry(*target).or_default().insert(index, matches!(value, R::IndexedSlot));
                                 } else if demand == mixed_inputs::OBJECT_AND_PLACE
                                     && let Some(place) = value.incoming_place()
@@ -1262,11 +1285,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                 // so writes through other inputs cannot replace its word.
                                 let reads_shared = matches!(value, R::SharedLocalSlot | R::ReadOnlyFieldSlot)
                                     && (!callee.may_write || private_spill == Some(index))
-                                    && self.declaration(*id)
-                                        .and_then(|f| f.semantic_params.as_ref()?.get(index)?.as_ref())
-                                        .is_some_and(|param| matches!(param, TypeRef::Reference {
-                                            mutability: verum_vbc::types::Mutability::Immutable, ..
-                                        }));
+                                    && self.immutable_reference_parameter(*id, index);
                                 if demand == 1 && (value.permits_object_view() || reads_shared) {
                                     call_inputs.entry(pc).or_default().entry(*id).or_default().insert(index, matches!(value, R::IndexedSlot));
                                     value = R::Unknown; // contents are not another proved cell

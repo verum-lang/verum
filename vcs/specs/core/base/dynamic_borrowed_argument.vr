@@ -1,0 +1,79 @@
+// @test: differential
+// @tier: 0,1
+// @level: L2
+// @expected-exit: 0
+// @description: The selected implementation can read or retain a shared record while updating its receiver.
+
+module dynamic_borrowed_argument;
+
+type Quota is { amount: Int64 };
+type Metering is protocol {
+    fn measure(&mut self, q: &Quota) -> Int64;
+};
+type First is { remaining: Int64, calls: Int64 };
+type Second is { remaining: Int64, calls: Int64 };
+
+fn quota(amount: Int64) -> Quota { Quota { amount: amount } }
+fn minimum(q: &Quota, remaining: Int64) -> Int64 {
+    if q.amount < remaining { q.amount } else { remaining }
+}
+implement Metering for First {
+    fn measure(&mut self, q: &Quota) -> Int64 {
+        self.calls = self.calls + 1_i64;
+        minimum(q, self.remaining)
+    }
+}
+implement Metering for Second {
+    fn measure(&mut self, q: &Quota) -> Int64 {
+        self.calls = self.calls + 2_i64;
+        minimum(q, self.remaining)
+    }
+}
+
+fn probe_first() -> Int {
+    let empty = quota(0_i64);
+    let target = quota(20_i64);
+    let mut counter = First { remaining: 50_i64, calls: 0_i64 };
+    let measured: &mut dyn Metering = &mut counter;
+    if measured.measure(&empty) != 0_i64 { return 0; }
+    if measured.measure(&target) != 20_i64 { return 0; }
+    if counter.calls == 2_i64 { 1 } else { 0 }
+}
+
+fn probe_second() -> Int {
+    let empty = quota(0_i64);
+    let target = quota(20_i64);
+    let mut counter = Second { remaining: 50_i64, calls: 0_i64 };
+    let measured: &mut dyn Metering = &mut counter;
+    if measured.measure(&empty) != 0_i64 { return 0; }
+    if measured.measure(&target) != 20_i64 { return 0; }
+    if counter.calls == 4_i64 { 1 } else { 0 }
+}
+
+type Retained is { held: &Quota, calls: Int64 };
+
+implement Metering for Retained {
+    fn measure(&mut self, q: &Quota) -> Int64 {
+        self.calls = self.calls + 2_i64;
+        let previous = self.held.amount;
+        self.held = q;
+        previous
+    }
+}
+
+fn probe_retained() -> Int {
+    let empty = quota(0_i64);
+    let target = quota(20_i64);
+    let mut counter = Retained { held: &empty, calls: 0_i64 };
+    let measured: &mut dyn Metering = &mut counter;
+    if measured.measure(&target) != 0_i64 { return 0; }
+    if measured.measure(&empty) != 20_i64 { return 0; }
+    if counter.calls == 4_i64 { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    let first = probe_first();
+    let second = probe_second();
+    let retained = probe_retained();
+    if first == 1 && second == 1 && retained == 1 { 0 } else { 1 }
+}
