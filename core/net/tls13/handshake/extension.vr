@@ -197,6 +197,12 @@ public type Extension is
     | PostHandshakeAuthExt
     | Unknown { ext_type: UInt16, data: List<Byte> };
 
+implement Extension {
+    pub(in core.net.tls13.handshake) fn opaque(code: UInt16, payload: List<Byte>) -> Extension {
+        Extension.Unknown { ext_type: code, data: payload }
+    }
+}
+
 // =============================================================================
 // Encode — writes extension list surrounded by u16 length prefix
 // =============================================================================
@@ -581,7 +587,7 @@ public fn decode_extension(r: &mut Tls13HandshakeReader, ctx: ExtensionContext) 
 
         _ => {
             let data = body.take_bytes(body.remaining())?;
-            Extension.Unknown { ext_type: ext_type, data: data }
+            Extension.opaque(ext_type, data)
         },
     };
     Result.Ok(result)
