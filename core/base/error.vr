@@ -45,13 +45,13 @@ mount core.base.ordering.{Ordering, Less, Equal, Greater};
 /// where the frame was captured.
 public type StackFrame is {
     /// The name of the function at this frame.
-    function: Text,
+    public function: Text,
     /// The source file path.
-    file: Text,
+    public file: Text,
     /// The line number in the source file.
-    line: Int,
+    public line: Int,
     /// The column number in the source file.
-    column: Int,
+    public column: Int,
 };
 
 implement StackFrame {
@@ -162,8 +162,7 @@ implement Backtrace {
     /// empty if capture is not supported or is disabled at runtime.
     @inline(always)
     public fn capture() -> Backtrace {
-        // Backtrace capture is provided by the runtime intrinsic.
-        // Returns empty backtrace when capture is not available.
+        // The interpreter supplies its live VBC frames. This body returns an empty trace.
         Backtrace { frames: List.new() }
     }
 
