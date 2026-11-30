@@ -42,6 +42,7 @@
 module core.net.tls13.handshake.messages;
 
 mount core.collections.list.{List};
+mount core.subtle.constant_time.constant_time_eq;
 mount core.net.tls13.handshake.codec.{
     Tls13HandshakeReader, CodecError,
     put_u8, put_u16, put_u24, put_u32, put_bytes,
@@ -52,7 +53,7 @@ mount core.net.tls13.handshake.extension.{
     encode_extensions_block, decode_extensions_block,
 };
 mount core.net.tls13.version.{ProtocolVersion, LEGACY_VERSION_TLS_1_2};
-mount core.net.tls13.cipher_suite.{CipherSuite};
+mount core.net.tls13.cipher_suite.{CipherSuite, HashKind};
 mount core.net.tls13.sig_scheme.{SignatureScheme};
 
 // =============================================================================
@@ -145,6 +146,12 @@ public type CertificateVerify is {
 public type Finished is {
     public(in core.net.tls13.handshake) verify_data: List<Byte>,    // HMAC-Hash-length bytes (32 for SHA-256, 48 for SHA-384)
 };
+
+implement Finished {
+    pub(in core.net.tls13.handshake) fn verifies(&self, hash: &HashKind, expected: &[Byte]) -> Bool {
+        expected.len() == hash.output_len() && constant_time_eq(self.verify_data.as_slice(), expected)
+    }
+}
 
 public type NewSessionTicket is {
     ticket_lifetime:    UInt32,

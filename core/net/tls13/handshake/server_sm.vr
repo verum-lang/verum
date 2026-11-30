@@ -133,7 +133,10 @@ public type WaitClientFinished is {
     master_secret_seed: SecretBytes,
 };
 
-public type ServerConnected is {
+/// The state machine and the completed session share one set of negotiated secrets.
+public type ServerConnected is { state: Shared<ServerConnectedData> };
+
+type ServerConnectedData is {
     suite:             CipherSuite,
     hash:              HashKind,
     master_secret:     MasterSecret,
@@ -143,10 +146,15 @@ public type ServerConnected is {
     exporter_master:   SecretBytes,
 };
 
+implement Clone for ServerConnected {
+    fn clone(&self) -> ServerConnected { ServerConnected { state: self.state.clone() } }
+}
+
 implement ServerConnected {
-    pub(in core.net) fn negotiated_suite(&self) -> &CipherSuite { &self.suite }
+    pub(in core.net) fn negotiated_suite(&self) -> &CipherSuite { &self.state.get().suite }
     pub(in core.net) fn application_traffic(&self) -> (&TrafficSecret, &TrafficSecret) {
-        (&self.client_ap_traffic, &self.server_ap_traffic)
+        let connection = self.state.get();
+        (&connection.client_ap_traffic, &connection.server_ap_traffic)
     }
 }
 
@@ -300,8 +308,8 @@ fn on_client_hello(
                 .map_err(|_| TlsError.InternalError(Text.from("encode Fin")))?;
             transcript.append(fin_wire.as_slice());
 
-            // Derive Master secret input once — final application keys
-            // are derived from the transcript at server Finished + client Finished.
+            // Application traffic uses the transcript through server Finished.
+            // Resumption also includes client Finished.
             let master_input = hs_secret.to_master_input()
                 .map_err(|_| TlsError.InternalError(Text.from("master input")))?;
 
@@ -346,7 +354,7 @@ fn on_client_finished(
                 .map_err(|_| TlsError.InternalError(Text.from("cli finished key")))?;
             let expected = hmac_for_hash(wf.hash.clone(), cli_fin_key.as_slice(),
                                           wf.transcript.snapshot().as_slice());
-            if !constant_time_bytes_eq(expected.as_slice(), fin.verify_data.as_slice()) {
+            if !fin.verifies(&wf.hash, expected.as_slice()) {
                 return Result.Err(TlsError.DecryptError);
             }
 
@@ -382,7 +390,7 @@ fn on_client_finished(
             let resumption = master_secret.resumption_master(t_after_client_fin.as_slice())
                 .map_err(|_| TlsError.InternalError(Text.from("resumption")))?;
 
-            let connected = ServerConnected {
+            let connected = ServerConnected { state: Shared.new(ServerConnectedData {
                 suite: wf.suite,
                 hash:  wf.hash,
                 master_secret:     master_secret,
@@ -390,7 +398,7 @@ fn on_client_finished(
                 server_ap_traffic: server_ap,
                 resumption_master: resumption,
                 exporter_master:   exporter,
-            };
+            }) };
 
             Result.Ok((ServerSm.ServerConnectedSm(connected.clone()),
                 ServerStepOutput {
@@ -551,17 +559,6 @@ fn hmac_for_hash(hash: HashKind, key: &[Byte], msg: &[Byte]) -> List<Byte> {
             mac.finalize().to_list()
         },
     }
-}
-
-fn constant_time_bytes_eq(a: &[Byte], b: &[Byte]) -> Bool {
-    if a.len() != b.len() { return false; }
-    let mut diff: UInt8 = 0_u8;
-    let mut i: Int = 0;
-    while i < a.len() {
-        diff = diff | (a[i] ^ b[i]);
-        i = i + 1;
-    }
-    diff == 0_u8
 }
 
 fn bytes_eq(a: &List<Byte>, b: &List<Byte>) -> Bool {

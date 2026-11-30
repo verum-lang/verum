@@ -92,6 +92,21 @@ fn server_flight() -> Int {
 }
 "#;
 
+#[test]
+fn verified_client_finished_publishes_one_server_session_and_directional_keys() {
+    let module = joined_task::module_from_units(
+        concat!(
+            include_str!("fixtures/tls13_record_vectors.symbols"),
+            include_str!("fixtures/tls13_session_flights.symbols"),
+            include_str!("fixtures/tls13_server_finished.symbols"),
+        ),
+        "net/tls13/handshake/server_sm.vr",
+        include_str!("fixtures/tls13_server_finished.vr"),
+        &[],
+    );
+    joined_task::check_both_images(module, "core.net.tls13.handshake.server_sm.probe_server_finished", 1);
+}
+
 const SERVER_CONFIG: &str = r#"
 mount core.net.tls13.session.server.TlsServer;
 mount core.net.tls13.session.state.Handshaking;

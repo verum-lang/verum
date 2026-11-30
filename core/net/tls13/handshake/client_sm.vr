@@ -51,7 +51,6 @@ mount core.security.x509.algorithm.{SignatureAlg, RsaPssParams, RsaPssHash};
 mount core.security.x509.chain.verify_subject_signature;
 mount core.security.ecc.x25519.{X25519, X25519SecretKey, X25519PublicKey};
 mount core.security.ecc.p256.{P256, P256PrivateKey, P256PublicKey, P256Signature};
-mount core.subtle.constant_time.{constant_time_eq};
 mount core.net.tls13.version.{ProtocolVersion, LEGACY_VERSION_TLS_1_2, TLS_1_3, DOWNGRADE_SENTINEL_TLS12, DOWNGRADE_SENTINEL_TLS11};
 mount core.net.tls13.cipher_suite.{CipherSuite, HashKind};
 mount core.net.tls13.named_group.{NamedGroup};
@@ -595,7 +594,7 @@ fn on_finished(
             let srv_fin_key = with_tls_error(inner.inner.server_hs_traffic.finished_key(), TlsError.InternalError(Text.from("server finished key")))?;
             let th = inner.inner.transcript.snapshot();
             let expected = hmac_for_hash(inner.inner.hash, srv_fin_key.as_slice(), th.as_slice());
-            if !constant_time_bytes_eq(expected.as_slice(), fin.verify_data.as_slice()) {
+            if !fin.verifies(&inner.inner.hash, expected.as_slice()) {
                 return Result.Err(TlsError.DecryptError);
             }
 
@@ -867,11 +866,4 @@ fn hmac_for_hash(hash: HashKind, key: &[Byte], msg: &[Byte]) -> List<Byte> {
             List.from_slice(&mac.finalize()[..])
         },
     }
-}
-
-/// Local alias retained for call-site readability — all callers now
-/// dispatch to `core.subtle.constant_time.constant_time_eq`
-/// which is the single audited implementation (spec §8.2).
-fn constant_time_bytes_eq(a: &[Byte], b: &[Byte]) -> Bool {
-    constant_time_eq(a, b)
 }

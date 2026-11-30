@@ -1,0 +1,65 @@
+mount core.security.kdf.hkdf.HkdfError;
+mount core.subtle.constant_time.constant_time_eq;
+
+fn waiting_for_client_finished() -> Result<WaitClientFinished, HkdfError> {
+    let salt: [Byte; 3] = [1, 2, 3];
+    let dhe: [Byte; 3] = [7, 8, 9];
+    let secret = HandshakeSecret.derive(HashKind.Sha256, &salt[..], &dhe[..])?;
+    let prefix: [Byte; 6] = [8, 0, 0, 2, 0, 0];
+    let mut transcript = Transcript.new(HashKind.Sha256);
+    transcript.append(&prefix[..]);
+    let before = transcript.snapshot();
+    let client = secret.client_traffic(before.as_slice())?;
+    let server = secret.server_traffic(before.as_slice())?;
+    let seed = secret.to_master_input()?;
+    Result.Ok(WaitClientFinished {
+        transcript: transcript, suite: CipherSuite.TlsAes128GcmSha256, hash: HashKind.Sha256,
+        handshake_secret: secret, client_hs_traffic: client, server_hs_traffic: server,
+        master_secret_seed: seed,
+    })
+}
+
+fn receive_test_finished(change_mac: Bool) -> Result<(ServerSm, ServerStepOutput), TlsError> {
+    let waiting = waiting_for_client_finished().map_err(|_| TlsError.DecodeError)?;
+    // Independent HMAC-SHA256 and HKDF answers for the salt, DHE input and transcript above.
+    let mut mac: List<Byte> = [
+        0x14, 0xc6, 0xc6, 0x6d, 0x7f, 0xc1, 0x1c, 0x8b, 0xa2, 0x8e, 0x7f, 0xc9, 0x82, 0xd0, 0xed, 0xf2,
+        0x10, 0xa3, 0x8f, 0x76, 0x6c, 0x83, 0x1e, 0x8b, 0x9b, 0xdc, 0xc9, 0x73, 0x29, 0x2b, 0xe7, 0x14,
+    ];
+    if change_mac { mac[0] = mac[0] ^ 1_u8; }
+    let mut wire: List<Byte> = [20, 0, 0, 32];
+    wire.extend_from_slice(mac.as_slice());
+    on_client_finished(waiting, HandshakeMessage.FinishedMsg(Finished { verify_data: mac }), wire.as_slice())
+}
+
+fn take_completed_session() -> Maybe<ServerConnected> {
+    match receive_test_finished(false) {
+        Result.Ok((ServerSm.ServerConnectedSm(machine), out)) => {
+            let (flight, completed) = out.into_output();
+            match completed {
+                Maybe.Some(session) => {
+                    if !flight.is_empty() || !session.state.ptr_eq(&machine.state) { return Maybe.None; }
+                    Maybe.Some(session)
+                },
+                Maybe.None => Maybe.None,
+            }
+        },
+        _ => Maybe.None,
+    }
+}
+
+fn probe_server_finished() -> Int {
+    let short = Finished { verify_data: [0_u8] };
+    let short_mac: [Byte; 1] = [0];
+    if short.verifies(&HashKind.Sha256, &short_mac[..]) { return 8; }
+    if !(receive_test_finished(true) is Result.Err(TlsError.DecryptError)) { return 2; }
+    let session = match take_completed_session() { Maybe.Some(state) => state, Maybe.None => return 3 };
+    if session.negotiated_suite().to_u16() != 0x1301 { return 4; }
+    let (client, server) = session.application_traffic();
+    let label: [Byte; 3] = [107, 101, 121];
+    let client_key = match client.expand_traffic_label(&label[..], 16) { Result.Ok(v) => v, _ => return 5 };
+    let server_key = match server.expand_traffic_label(&label[..], 16) { Result.Ok(v) => v, _ => return 6 };
+    let c: [Byte; 16] = [0xf1, 0x14, 0x76, 0xfb, 0x35, 0x57, 0xc6, 0xbc, 0x83, 0x0b, 0x58, 0xd5, 0xc0, 0x5f, 0x43, 0xca];
+    let s: [Byte; 16] = [0x42, 0x5a, 0x6a, 0xd1, 0x66, 0x72, 0x3d, 0x5e, 0x4e, 0x7a, 0xc0, 0xb5, 0x01, 0x50, 0xce, 0xfe];
+    if constant_time_eq(client_key.as_slice(), &c[..]) && constant_time_eq(server_key.as_slice(), &s[..]) { 1 } else { 7 }
+}
