@@ -32,9 +32,7 @@ fn a_conditional_replacement_observes_the_live_contents_of_the_same_cell() {
     execute_record_client("conditional_replacement");
 }
 
-#[test]
-fn erased_methods_can_mutate_fields_or_replace_the_original_place() {
-    let source = include_str!("../../../vcs/specs/core/base/dynamic_mutable_receiver.vr");
+fn execute_erased_client(source: &str) {
     let child = source_image::execute_module(source_image::module(source), |_| {});
     assert_eq!(
         child.status.code(),
@@ -42,6 +40,20 @@ fn erased_methods_can_mutate_fields_or_replace_the_original_place() {
         "{}",
         Text::from_utf8_lossy(&child.stderr)
     );
+}
+
+#[test]
+fn erased_methods_can_mutate_fields_or_replace_the_original_place() {
+    execute_erased_client(include_str!(
+        "../../../vcs/specs/core/base/dynamic_mutable_receiver.vr"
+    ));
+}
+
+#[test]
+fn erased_methods_read_a_fresh_shared_argument_while_updating_the_receiver() {
+    execute_erased_client(include_str!(
+        "../../../vcs/specs/core/base/dynamic_borrowed_argument.vr"
+    ));
 }
 
 #[test]
