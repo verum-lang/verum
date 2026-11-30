@@ -1,0 +1,20 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @description: Both ULID parsers preserve the big-endian payload and reject 130-bit overflow.
+
+mount core.id.ulid.{Ulid, UlidError, parse};
+
+fn main() {
+    let entropy: [Byte; 10] = [0x10,0x32,0x54,0x76,0x98,0xba,0xdc,0xfe,0x11,0x22];
+    let original = Ulid.from_parts(0x0123456789ab, &entropy);
+    assert(original.to_text().eq("014D2PF2DB20S58XMRQBEFW492"));
+    let decoded = Ulid.parse(&"014d2pf2db20s58xmrqbefw492").unwrap();
+    assert(decoded.timestamp_ms() == 0x0123456789ab && decoded.to_text().eq("014D2PF2DB20S58XMRQBEFW492"));
+    assert(parse(&"7ZZZZZZZZZZZZZZZZZZZZZZZZZ").unwrap().timestamp_ms() == 0xffffffffffff);
+    assert(parse(&"OOOOOOOOOOOOOOOOOOOOOOOOOI").unwrap().to_text().eq("00000000000000000000000001"));
+    assert(parse(&"80000000000000000000000000") is Result.Err(UlidError.Overflow));
+    assert(Ulid.parse(&"Z0000000000000000000000000") is Result.Err(UlidError.Overflow));
+    assert(parse(&"0").is_err());
+    assert(parse(&"0000000000000000000000000U").is_err());
+}
