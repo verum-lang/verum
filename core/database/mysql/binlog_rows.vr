@@ -90,7 +90,7 @@
 )
 module core.database.mysql.binlog_rows;
 
-mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
+mount base.{Result, Ok, Err, Text, Maybe, None, Some};
 mount collections.List;
 mount core.database.common.error.{
     DbError, AdapterId, AdMysql, AdapterSpecific,
@@ -746,6 +746,13 @@ public type DecodedRow is {
     /// if needed.
     columns: List<RowValue>,
 };
+
+implement DecodedRow {
+    /// Borrow the position-aligned column values of this row.
+    public fn as_slice(&self) -> &[RowValue] {
+        self.columns.as_slice()
+    }
+}
 
 /// Decode every row in a RowsEvent into DecodedRow tuples. UPDATE
 /// events return pairs; the `pairs` flavour encodes BEFORE then

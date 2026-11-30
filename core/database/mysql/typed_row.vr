@@ -8,7 +8,7 @@
 // Mirror of `core/database/postgres/typed_row.vr` for the MySQL
 // `RowValue` ADT (binlog ROW decoder output). After
 // `decode_with_table_map(rev, tm)` returns `DecodedRows`, callers
-// often want to lift each `DecodedRow.columns: List<RowValue>` into
+// often want to lift each decoded row into
 // a typed Verum value: a single scalar (e.g. `Int`, `Text`),
 // a tuple `(Int, Text, Float)`, or a user-defined struct.
 //
@@ -22,8 +22,8 @@
 //     plus `Maybe<T>` for nullable columns.
 //   * Tuples — `(T1,)`, `(T1, T2)`, `(T1, T2, T3)`, `(T1..T4)`.
 //
-// User-defined structs are out of V0 — they need either a derive
-// macro or hand-written impls. V1 will ship `@derive(MysqlTypedRow)`.
+// Records and newtypes can use `@derive(MysqlTypedRow)` or implement the
+// protocol directly.
 // =============================================================================
 
 @arch_module(
@@ -35,8 +35,9 @@
 )
 module core.database.mysql.typed_row;
 
-mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
-mount collections.List;
+mount base.{Result, Ok, Err, Text};
+mount core.base.maybe.{Maybe, None, Some};
+mount core.collections.list.List;
 mount core.database.common.error.{
     DbError, AdapterId, AdMysql, AdapterSpecific,
 };
@@ -55,7 +56,7 @@ mount core.database.mysql.binlog_rows.{
 /// as `DbError.Adapter("MYSQL_TYPED_ROW_DECODE", …)` with the
 /// failing column index + expected/actual variant.
 public type MysqlTypedRow is protocol {
-    fn from_mysql_row(row: &List<RowValue>) -> Result<Self, DbError>;
+    fn from_mysql_row(row: &[RowValue]) -> Result<Self, DbError>;
 };
 
 // =============================================================================
@@ -63,7 +64,7 @@ public type MysqlTypedRow is protocol {
 // =============================================================================
 
 implement MysqlTypedRow for Int {
-    fn from_mysql_row(row: &List<RowValue>) -> Result<Int, DbError> {
+    fn from_mysql_row(row: &[RowValue]) -> Result<Int, DbError> {
         expect_arity(row, 1)?;
         match &row[0] {
             RvInt(n) | RvUInt(n) => Result.Ok(*n),
@@ -73,7 +74,7 @@ implement MysqlTypedRow for Int {
 }
 
 implement MysqlTypedRow for Float {
-    fn from_mysql_row(row: &List<RowValue>) -> Result<Float, DbError> {
+    fn from_mysql_row(row: &[RowValue]) -> Result<Float, DbError> {
         expect_arity(row, 1)?;
         match &row[0] {
             RvFloat(f) => Result.Ok(*f),
@@ -86,7 +87,7 @@ implement MysqlTypedRow for Float {
 }
 
 implement MysqlTypedRow for Text {
-    fn from_mysql_row(row: &List<RowValue>) -> Result<Text, DbError> {
+    fn from_mysql_row(row: &[RowValue]) -> Result<Text, DbError> {
         expect_arity(row, 1)?;
         match &row[0] {
             RvText(s) => Result.Ok(s.clone()),
@@ -96,7 +97,7 @@ implement MysqlTypedRow for Text {
 }
 
 implement MysqlTypedRow for Bool {
-    fn from_mysql_row(row: &List<RowValue>) -> Result<Bool, DbError> {
+    fn from_mysql_row(row: &[RowValue]) -> Result<Bool, DbError> {
         expect_arity(row, 1)?;
         match &row[0] {
             // MySQL BOOL == TINYINT(1); arrives as RvInt.
@@ -107,7 +108,7 @@ implement MysqlTypedRow for Bool {
 }
 
 implement MysqlTypedRow for List<Byte> {
-    fn from_mysql_row(row: &List<RowValue>) -> Result<List<Byte>, DbError> {
+    fn from_mysql_row(row: &[RowValue]) -> Result<List<Byte>, DbError> {
         expect_arity(row, 1)?;
         match &row[0] {
             RvBytes(b) | RvRaw(b) => Result.Ok(b.clone()),
@@ -121,7 +122,7 @@ implement MysqlTypedRow for List<Byte> {
 // =============================================================================
 
 implement<T: MysqlTypedRow> MysqlTypedRow for Maybe<T> {
-    fn from_mysql_row(row: &List<RowValue>) -> Result<Maybe<T>, DbError> {
+    fn from_mysql_row(row: &[RowValue]) -> Result<Maybe<T>, DbError> {
         expect_arity(row, 1)?;
         match &row[0] {
             RvNull => Result.Ok(Maybe.None),
@@ -137,44 +138,37 @@ implement<T: MysqlTypedRow> MysqlTypedRow for Maybe<T> {
 // Tuple implementations — (T1,) / (T1, T2) / (T1, T2, T3) / (T1..T4)
 // =============================================================================
 
-/// Build a one-element row from `row[idx]`. Re-exported `public`
-/// so `@derive(MysqlTypedRow)` generated code (lives in user
-/// modules) can call it without inlining per call site. Mirror
-/// of the PG `typed_row.slice_one`.
-public fn slice_one(row: &List<RowValue>, idx: Int) -> List<RowValue> {
-    let mut out: List<RowValue> = List.with_capacity(1);
-    out.push(row[idx].clone());
-    out
-}
-
-/// One-call helper used by `@derive(MysqlTypedRow)` generated
-/// code — extracts a single cell at `idx` and decodes via the
-/// field type's existing `MysqlTypedRow` impl. Avoids forcing
-/// every derive-using module to mount both `expect_arity` and
-/// `slice_one`. Mirror of PG `typed_row.decode_field`.
-///
-/// Type parameter `T` is inferred from the call-site let
-/// binding (`let f: FieldType = decode_field(row, i)?`).
+/// Decode the column at `idx` from the caller's row using the field's
+/// own protocol implementation. An out-of-range index is a decode error.
 public fn decode_field<T: MysqlTypedRow>(
-    row: &List<RowValue>,
+    row: &[RowValue],
     idx: Int,
 ) -> Result<T, DbError> {
-    T.from_mysql_row(&slice_one(row, idx))
+    let len = row.len() as Int;
+    if idx < 0 || idx >= len {
+        return Result.Err(DbError.Adapter(AdapterSpecific.new(
+            AdMysql,
+            "MYSQL_TYPED_ROW_DECODE".clone(),
+            f"MysqlTypedRow: column {idx} is outside a row of {len} columns",
+            false,
+        )));
+    }
+    T.from_mysql_row(&row[idx..idx + 1])
 }
 
 implement<A: MysqlTypedRow> MysqlTypedRow for (A,) {
-    fn from_mysql_row(row: &List<RowValue>) -> Result<(A,), DbError> {
+    fn from_mysql_row(row: &[RowValue]) -> Result<(A,), DbError> {
         expect_arity(row, 1)?;
-        let a = A.from_mysql_row(&slice_one(row, 0))?;
+        let a = decode_field<A>(row, 0)?;
         Result.Ok((a,))
     }
 }
 
 implement<A: MysqlTypedRow, B: MysqlTypedRow> MysqlTypedRow for (A, B) {
-    fn from_mysql_row(row: &List<RowValue>) -> Result<(A, B), DbError> {
+    fn from_mysql_row(row: &[RowValue]) -> Result<(A, B), DbError> {
         expect_arity(row, 2)?;
-        let a = A.from_mysql_row(&slice_one(row, 0))?;
-        let b = B.from_mysql_row(&slice_one(row, 1))?;
+        let a = decode_field<A>(row, 0)?;
+        let b = decode_field<B>(row, 1)?;
         Result.Ok((a, b))
     }
 }
@@ -182,11 +176,11 @@ implement<A: MysqlTypedRow, B: MysqlTypedRow> MysqlTypedRow for (A, B) {
 implement<A: MysqlTypedRow, B: MysqlTypedRow, C: MysqlTypedRow>
     MysqlTypedRow for (A, B, C)
 {
-    fn from_mysql_row(row: &List<RowValue>) -> Result<(A, B, C), DbError> {
+    fn from_mysql_row(row: &[RowValue]) -> Result<(A, B, C), DbError> {
         expect_arity(row, 3)?;
-        let a = A.from_mysql_row(&slice_one(row, 0))?;
-        let b = B.from_mysql_row(&slice_one(row, 1))?;
-        let c = C.from_mysql_row(&slice_one(row, 2))?;
+        let a = decode_field<A>(row, 0)?;
+        let b = decode_field<B>(row, 1)?;
+        let c = decode_field<C>(row, 2)?;
         Result.Ok((a, b, c))
     }
 }
@@ -194,12 +188,12 @@ implement<A: MysqlTypedRow, B: MysqlTypedRow, C: MysqlTypedRow>
 implement<A: MysqlTypedRow, B: MysqlTypedRow, C: MysqlTypedRow, D: MysqlTypedRow>
     MysqlTypedRow for (A, B, C, D)
 {
-    fn from_mysql_row(row: &List<RowValue>) -> Result<(A, B, C, D), DbError> {
+    fn from_mysql_row(row: &[RowValue]) -> Result<(A, B, C, D), DbError> {
         expect_arity(row, 4)?;
-        let a = A.from_mysql_row(&slice_one(row, 0))?;
-        let b = B.from_mysql_row(&slice_one(row, 1))?;
-        let c = C.from_mysql_row(&slice_one(row, 2))?;
-        let d = D.from_mysql_row(&slice_one(row, 3))?;
+        let a = decode_field<A>(row, 0)?;
+        let b = decode_field<B>(row, 1)?;
+        let c = decode_field<C>(row, 2)?;
+        let d = decode_field<D>(row, 3)?;
         Result.Ok((a, b, c, d))
     }
 }
@@ -218,7 +212,7 @@ public fn rows_typed_my<R: MysqlTypedRow>(
     let mut out: List<R> = List.with_capacity(rows.len());
     let mut i: Int = 0;
     while i < (rows.len() as Int) {
-        let r = R.from_mysql_row(&rows[i].columns);
+        let r = R.from_mysql_row(rows[i].as_slice());
         match r {
             Result.Ok(v)  => { out.push(v); }
             Result.Err(e) => {
@@ -242,7 +236,7 @@ public fn rows_typed_my<R: MysqlTypedRow>(
 /// Validate `row.len() == want`; produce a MysqlTypedRow arity
 /// error otherwise. Re-exported `public` so `@derive(MysqlTypedRow)`
 /// generated code can call it. Mirror of PG `typed_row.expect_arity`.
-public fn expect_arity(row: &List<RowValue>, want: Int) -> Result<(), DbError> {
+public fn expect_arity(row: &[RowValue], want: Int) -> Result<(), DbError> {
     let got = row.len() as Int;
     if got != want {
         return Result.Err(DbError.Adapter(AdapterSpecific.new(

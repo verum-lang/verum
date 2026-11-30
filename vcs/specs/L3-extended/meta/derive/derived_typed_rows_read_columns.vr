@@ -1,0 +1,31 @@
+// @test: run
+// @tier: 0
+// @level: L3
+// @tags: meta, derive, mysql_typed_row, typed_row, database
+// @expected-exit: 0
+
+module typed_row_columns;
+mount core.database.mysql.MysqlTypedRow;
+mount core.database.mysql.binlog_rows.{RowValue, RvInt};
+mount core.database.postgres.TypedRow;
+mount core.database.postgres.wire.typed.{TypedValue, TvInt4};
+
+@derive(MysqlTypedRow, TypedRow)
+type Pair is { row: Int, desc: Int };
+
+fn probe_both() -> Int {
+    let mysql: [RowValue; 2] = [RvInt(17), RvInt(29)];
+    let postgres: [TypedValue; 2] = [TvInt4(29), TvInt4(17)];
+    let a = Pair.from_mysql_row(&mysql[0..2]);
+    let b = Pair.from_typed_row(&postgres[0..2], &Maybe.None);
+    match (a, b) {
+        (Result.Ok(left), Result.Ok(right)) => {
+            if left.row == right.desc && left.desc == right.row { left.row + left.desc } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+fn main() {
+    assert(probe_both() == 46);
+}

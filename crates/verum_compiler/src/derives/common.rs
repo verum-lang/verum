@@ -12,7 +12,7 @@ use verum_ast::decl::{
     ImplKind, Item, ItemKind, RecordField, TypeDecl, TypeDeclBody, Variant, VariantData,
     Visibility,
 };
-use verum_ast::expr::{Block, Expr, ExprKind};
+use verum_ast::expr::{Block, Expr, ExprKind, FieldInit};
 use verum_ast::pattern::{FieldPattern, Pattern, PatternKind, VariantPatternData};
 use verum_ast::ty::{
     GenericParam, GenericParamKind, Ident, Path, PathSegment, Type, TypeBound, TypeBoundKind,
@@ -20,6 +20,37 @@ use verum_ast::ty::{
 };
 use verum_ast::{Span, UnOp};
 use verum_common::{Heap, List, Text};
+
+pub(super) fn construct_fields(
+    path: Path,
+    fields: &[FieldInfo],
+    positional: bool,
+    span: Span,
+    mut value: impl FnMut(&FieldInfo) -> Expr,
+) -> Expr {
+    let kind = if positional {
+        ExprKind::Call {
+            func: Heap::new(Expr::new(ExprKind::Path(path), span)),
+            type_args: List::new(),
+            args: fields.iter().map(value).collect(),
+        }
+    } else {
+        ExprKind::Record {
+            path,
+            fields: fields
+                .iter()
+                .map(|field| FieldInit {
+                    attributes: List::new(),
+                    name: field.ident(field.span),
+                    value: Some(value(field)),
+                    span: field.span,
+                })
+                .collect(),
+            base: None,
+        }
+    };
+    Expr::new(kind, span)
+}
 
 /// Walk `ty` collecting any path-segment whose name matches a
 /// declared generic type-param (`param_names`). Recurses into

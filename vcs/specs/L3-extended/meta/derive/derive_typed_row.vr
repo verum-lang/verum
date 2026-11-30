@@ -3,13 +3,8 @@
 // @level: L3
 // @tags: meta, derive, typed_row, database
 
-/// Auto-generated TypedRow impl for record + newtype types.
-///
-/// `@derive(TypedRow)` closes the V1 follow-up declared in
-/// `core/database/postgres/typed_row.vr` line 27. Generated code
-/// dispatches per-field through
-/// `core.database.postgres.typed_row.decode_field`, which the
-/// language's stmt-cache absorbs (no per-field allocation surge).
+/// Records and newtypes decode each column through its declared field type.
+/// The generated decoder reads a slice of the caller's row.
 
 mount core.database.postgres.{TypedRow};
 mount core.database.postgres.wire.typed.TypedValue;
@@ -59,8 +54,8 @@ type Email is (Text);
 
 @derive(TypedRow)
 type Container<T> is {
-    id: Int,
-    val: T,
+    row: Int,
+    desc: T,
 };
 
 @derive(TypedRow)
@@ -73,6 +68,14 @@ type Pair<A, B> is {
 // USAGE — types instantiated to prove the impl is wired
 // ============================================================
 
+fn decode_user(row: &[TypedValue]) -> Result<User, core.database.common.error.DbError> {
+    User.from_typed_row(row, &Maybe.None)
+}
+
+fn decode_id(row: &[TypedValue]) -> Result<UserId, core.database.common.error.DbError> {
+    UserId.from_typed_row(row, &Maybe.None)
+}
+
 fn smoke() {
     let u = User { id: 1, name: "alice".clone(), age: 30 };
     let a = Account { id: 1, balance: 100.0, is_active: true };
@@ -80,7 +83,7 @@ fn smoke() {
     let uid = UserId(42);
     let em  = Email("a@b.c".clone());
     // Generic record instantiated with a bound-satisfying T.
-    let c: Container<Int> = Container { id: 1, val: 42 };
+    let c: Container<Int> = Container { row: 1, desc: 42 };
     let q: Pair<Int, Text> = Pair { first: 1, second: "x".clone() };
 }
 

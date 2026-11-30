@@ -1,17 +1,17 @@
 //! Generate the canonical Clone implementation from the nominal constructors.
 
 use super::common::{
-    DeriveContext, FieldInfo, VariantInfo, borrow, component_conditions, field_obligation,
+    DeriveContext, FieldInfo, VariantInfo, borrow, component_conditions, construct_fields, field_obligation,
     protocol_bound, reference, refinement_carrier,
 };
 use super::{DeriveError, DeriveMacro, DeriveResult, ident_expr, method_call, self_ref};
 use verum_ast::decl::{Item, ItemKind, TypeDeclBody, Visibility};
-use verum_ast::expr::{Block, Expr, ExprKind, FieldInit, UnOp};
+use verum_ast::expr::{Block, Expr, ExprKind, UnOp};
 use verum_ast::pattern::MatchArm;
 use verum_ast::ty::{
     GenericArg, GenericParam, GenericParamKind, Ident, Path, PathSegment, Type, TypeKind,
 };
-use verum_ast::{Span, Stmt};
+use verum_ast::Stmt;
 use verum_common::{Heap, List};
 
 const CLONE: &str = "core.base.protocols.Clone";
@@ -68,7 +68,7 @@ impl DeriveMacro for DeriveClone {
                     &ctx.type_decl.body,
                     TypeDeclBody::Tuple(_) | TypeDeclBody::SigmaTuple(_)
                 );
-            construct(owner, &info.fields, positional, span, |field| {
+            construct_fields(owner, &info.fields, positional, span, |field| {
                 clone_field(&helper, field, borrow(field.access_on_self(field.span)))
             })
         };
@@ -194,37 +194,6 @@ fn field_cloner(ctx: &DeriveContext, name: &str) -> Stmt {
     Stmt::item(Item::new(ItemKind::Function(function), span))
 }
 
-fn construct(
-    path: Path,
-    fields: &[FieldInfo],
-    positional: bool,
-    span: Span,
-    mut value: impl FnMut(&FieldInfo) -> Expr,
-) -> Expr {
-    let kind = if positional {
-        ExprKind::Call {
-            func: Heap::new(Expr::new(ExprKind::Path(path), span)),
-            type_args: List::new(),
-            args: fields.iter().map(value).collect(),
-        }
-    } else {
-        ExprKind::Record {
-            path,
-            fields: fields
-                .iter()
-                .map(|field| FieldInit {
-                    attributes: List::new(),
-                    name: field.ident(field.span),
-                    value: Some(value(field)),
-                    span: field.span,
-                })
-                .collect(),
-            base: None,
-        }
-    };
-    Expr::new(kind, span)
-}
-
 fn clone_variant(owner: &str, variant: &VariantInfo, helper: &str) -> MatchArm {
     let span = variant.span;
     let (pattern, names) = variant.binding_pattern(owner, "$member");
@@ -238,7 +207,7 @@ fn clone_variant(owner: &str, variant: &VariantInfo, helper: &str) -> MatchArm {
     let body = if variant.is_unit {
         Expr::new(ExprKind::Path(path), span)
     } else {
-        construct(path, &variant.fields, variant.is_tuple, span, |field| {
+        construct_fields(path, &variant.fields, variant.is_tuple, span, |field| {
             let binding = &names[field.index];
             clone_field(helper, field, ident_expr(binding.as_str(), binding.span))
         })
