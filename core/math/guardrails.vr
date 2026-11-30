@@ -105,15 +105,24 @@ implement ClassificationResult {
         ClassificationResult { labels: Map.new() }
     }
 
+    /// Record a label's confidence. A later score replaces its previous value.
+    public fn set_score(&mut self, label: Text, score: Float) {
+        assert(score >= 0.0 && score <= 1.0, "confidence must be in [0, 1]");
+        let _ = self.labels.insert(label, score);
+    }
+
     // Get confidence for a label
     public fn get(&self, label: &Text) -> Maybe<Float> {
-        self.labels.get(label).cloned()
+        match self.labels.get_key_value(label) {
+            Maybe.Some((_, score)) => Maybe.Some(*score),
+            Maybe.None => Maybe.None,
+        }
     }
 
     // Check if any label exceeds threshold
     public fn exceeds_threshold(&self, label: &Text, threshold: Float) -> Bool {
-        match self.labels.get(label) {
-            Maybe.Some(confidence) => *confidence >= threshold,
+        match self.get(label) {
+            Maybe.Some(confidence) => confidence >= threshold,
             Maybe.None => false,
         }
     }
@@ -179,8 +188,8 @@ implement ContentClassifier {
         let result = self.classify(text);
 
         for (label, threshold) in &self.thresholds {
-            if let Maybe.Some(confidence) = result.labels.get(label) {
-                if *confidence >= *threshold {
+            if let Maybe.Some(confidence) = result.get(label) {
+                if confidence >= *threshold {
                     return GuardrailResult.Block {
                         reason: f"Content flagged as {label} with confidence {confidence:.2}",
                     };
@@ -278,7 +287,7 @@ implement PIIFilter {
                 GuardrailPattern.new("phone".to_text(), "\\b\\d{3}[-.]?\\d{3}[-.]?\\d{4}\\b".to_text()),
                 GuardrailPattern.new("ssn".to_text(), "\\b\\d{3}-\\d{2}-\\d{4}\\b".to_text()),
                 GuardrailPattern.new("credit_card".to_text(), "\\b\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}\\b".to_text()),
-            ].to_list(),
+            ],
             replacement: "[REDACTED]".to_text(),
         }
     }
@@ -385,8 +394,8 @@ implement TopicGuardrail {
 
         // Check for blocked topics
         for topic in &self.blocked_topics {
-            if let Maybe.Some(conf) = result.labels.get(topic) {
-                if *conf > self.block_threshold {
+            if let Maybe.Some(conf) = result.get(topic) {
+                if conf > self.block_threshold {
                     return GuardrailResult.Block {
                         reason: f"Topic '{topic}' is not allowed",
                     };
@@ -396,9 +405,15 @@ implement TopicGuardrail {
 
         // Check that at least one allowed topic matches (if restrictions exist)
         if !self.allowed_topics.is_empty() {
-            let matches_allowed = self.allowed_topics.iter().any(|topic| {
-                result.labels.get(topic).map(|c| *c > self.match_threshold).unwrap_or(false)
-            });
+            let mut matches_allowed = false;
+            for topic in &self.allowed_topics {
+                if let Maybe.Some(score) = result.get(topic) {
+                    if score > self.match_threshold {
+                        matches_allowed = true;
+                        break;
+                    }
+                }
+            }
 
             if !matches_allowed {
                 return GuardrailResult.Block {
@@ -494,7 +509,7 @@ implement GuardrailChain {
                 }
                 GuardrailResult.Modify { modified, changes, .. } => {
                     current = modified;
-                    all_changes.extend(changes);
+                    all_changes.extend(changes.into_iter());
                 }
             }
         }
@@ -528,7 +543,7 @@ implement GuardrailChain {
                 }
                 GuardrailResult.Modify { modified, changes, .. } => {
                     current = modified;
-                    all_changes.extend(changes);
+                    all_changes.extend(changes.into_iter());
                 }
             }
         }
@@ -820,7 +835,7 @@ implement Guardrail for LengthGuardrail {
                 return GuardrailResult.Modify {
                     original: input.clone(),
                     modified: truncated,
-                    changes: [f"Truncated from {len} to {self.max_length} characters"].to_list(),
+                    changes: [f"Truncated from {len} to {self.max_length} characters"],
                 };
             } else {
                 return GuardrailResult.Block {
@@ -921,7 +936,7 @@ implement Guardrail for RateLimitGuardrail {
         } else {
             GuardrailResult.Block {
                 reason: f"rate limit exceeded: {self.max_requests} requests \
-                          per {self.window_seconds}s window".into(),
+                          per {self.window_seconds}s window",
             }
         }
     }
@@ -1040,7 +1055,7 @@ implement Guardrail for ClassifierGuardrail {
 // let input_guardrails = GuardrailBuilder.new()
 //  .strict()
 //  .with_pii_filter()
-//  .with_blocked_keywords(["password", "secret"].to_list())
+//  .with_blocked_keywords(["password", "secret"])
 //  .with_length_limits(1, 10000)
 //  .build();
 //
