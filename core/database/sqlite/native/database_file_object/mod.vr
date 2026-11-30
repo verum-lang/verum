@@ -8,8 +8,9 @@
 //  sqlite3_database_file_object(const char *zName) → sqlite3_file *
 //
 
-// Returns the VFS-level sqlite3_file* backing the named schema on the
-// connection, or NULL if the schema doesn't exist or is a memdb.
+// The Verum registry maps a connection's schema names to supplied file
+// addresses. An unregistered schema or a stored zero address yields a
+// null handle.
 //
 
 // Submodules:

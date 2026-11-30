@@ -1,0 +1,5 @@
+database/sqlite/native/database_file_object/handle.vr FileObjectHandle new_handle null_handle is_null FileObjectHandle.schema FileObjectHandle.file_ptr
+database/sqlite/native/database_file_object/registry.vr FileObjectRegistry new_registry FileObjectRegistry.index_of FileObjectRegistry.register FileObjectRegistry.unregister FileObjectRegistry.sqlite3_database_file_object FileObjectRegistry.len
+collections/mod.vr mount:List
+text/text.vr Text Text.as_bytes Text.from Clone@Text.clone Drop@Text.drop
+intrinsics/runtime/text.vr text_as_bytes text_copy text_release_storage

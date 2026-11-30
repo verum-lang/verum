@@ -20,6 +20,15 @@ public type FileObjectHandle is {
     file_ptr: Int64,
 }
 
+implement FileObjectHandle {
+    public(in core.database.sqlite.native.database_file_object) fn schema(&self) -> &Text {
+        &self.schema
+    }
+
+    /// Opaque address recorded by the registry; zero denotes an unbacked file.
+    public fn file_ptr(&self) -> Int64 { self.file_ptr }
+}
+
 public fn new_handle(schema: Text, file_ptr: Int64) -> FileObjectHandle {
     FileObjectHandle { schema: schema, file_ptr: file_ptr }
 }

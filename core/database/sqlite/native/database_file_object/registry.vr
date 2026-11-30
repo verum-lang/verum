@@ -11,7 +11,7 @@
 )
 module core.database.sqlite.native.database_file_object.registry;
 
-mount base.{Bool, Text};
+mount base.{Bool, Maybe, Text};
 mount collections.List;
 mount core.database.sqlite.native.database_file_object.handle.{
     FileObjectHandle, null_handle,
@@ -26,42 +26,37 @@ public fn new_registry() -> FileObjectRegistry {
 }
 
 implement FileObjectRegistry {
-    public fn register(&mut self, h: FileObjectHandle) -> Bool {
+    fn index_of(&self, schema: &Text) -> Maybe<Int> {
         let mut i: Int = 0;
         while i < self.handles.len() {
-            if self.handles.get(i).schema == h.schema { return false; }
+            if self.handles[i].schema() == schema { return Maybe.Some(i); }
             i = i + 1;
         }
+        Maybe.None
+    }
+
+    public fn register(&mut self, h: FileObjectHandle) -> Bool {
+        if self.index_of(h.schema()).is_some() { return false; }
         self.handles.push(h);
         true
     }
 
     public fn unregister(&mut self, schema: &Text) -> Bool {
-        let mut i: Int = 0;
-        while i < self.handles.len() {
-            if self.handles.get(i).schema == *schema {
+        match self.index_of(schema) {
+            Maybe.Some(i) => {
                 let _ = self.handles.remove(i);
-                return true;
+                true
             }
-            i = i + 1;
+            Maybe.None => false,
         }
-        false
     }
 
-    /// Returns a null handle if the schema is unknown or is memdb.
+    /// Returns the registered handle, or a null handle for an unknown schema.
     public fn sqlite3_database_file_object(&self, schema: &Text) -> FileObjectHandle {
-        let mut i: Int = 0;
-        while i < self.handles.len() {
-            if self.handles.get(i).schema == *schema {
-                let h = self.handles.get(i);
-                return FileObjectHandle {
-                    schema: h.schema.clone(),
-                    file_ptr: h.file_ptr,
-                };
-            }
-            i = i + 1;
+        match self.index_of(schema) {
+            Maybe.Some(i) => self.handles[i],
+            Maybe.None => null_handle(),
         }
-        null_handle()
     }
 
     public fn len(&self) -> Int { self.handles.len() }

@@ -16,3 +16,13 @@ fn classify_utf8_open_targets_and_return_owned_sidecar_names() {
     );
     joined_task::check_both_images(module, "core.probe_filenames", 1);
 }
+
+#[test]
+fn registered_file_outlives_its_entry_and_keeps_its_address() {
+    let module = joined_task::module_with_rosters(
+        "mod.vr",
+        include_str!("fixtures/sqlite_file_object.vr"),
+        &["text_mutation.symbols", "sqlite_file_object.symbols"],
+    );
+    joined_task::check_both_images(module, "core.probe_registered_files", 1);
+}

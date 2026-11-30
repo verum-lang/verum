@@ -44,9 +44,9 @@ fn test_registry_lookup_hit() {
     let _ = r.register(new_handle("temp".clone(), 77 as Int64));
     let h = r.sqlite3_database_file_object(&"main".clone());
     assert(!is_null(&h));
-    assert_eq(h.file_ptr, 42 as Int64);
+    assert_eq(h.file_ptr(), 42 as Int64);
     let h2 = r.sqlite3_database_file_object(&"temp".clone());
-    assert_eq(h2.file_ptr, 77 as Int64);
+    assert_eq(h2.file_ptr(), 77 as Int64);
 }
 
 fn test_registry_lookup_miss_returns_null() {

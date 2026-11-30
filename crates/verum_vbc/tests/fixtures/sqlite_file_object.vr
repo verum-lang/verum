@@ -1,0 +1,20 @@
+mount core.database.sqlite.native.database_file_object.handle.{new_handle, is_null};
+mount core.database.sqlite.native.database_file_object.registry.new_registry;
+
+fn probe_registered_files() -> Int {
+    let mut files = new_registry();
+    if !is_null(&files.sqlite3_database_file_object("missing")) { return 2; }
+    if !files.register(new_handle("main", 41_i64)) ||
+       !files.register(new_handle("основной-архив", 73_i64)) ||
+       !files.register(new_handle("memory", 0_i64)) { return 3; }
+    if files.register(new_handle("основной-архив", 11_i64)) || files.len() != 3 { return 4; }
+    if !is_null(&files.sqlite3_database_file_object("memory")) ||
+       files.register(new_handle("memory", 9_i64)) { return 5; }
+    let saved = files.sqlite3_database_file_object("основной-архив");
+    if saved.file_ptr() != 73_i64 || !files.unregister("основной-архив") { return 6; }
+    if files.unregister("основной-архив") ||
+       !is_null(&files.sqlite3_database_file_object("основной-архив")) { return 7; }
+    if !files.register(saved) || files.sqlite3_database_file_object("основной-архив").file_ptr() != 73_i64 { return 8; }
+    if files.sqlite3_database_file_object("main").file_ptr() != 41_i64 || files.len() != 3 { return 9; }
+    1
+}
