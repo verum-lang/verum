@@ -1,0 +1,48 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: quic, connection-id, rotation
+// @description: Retirement returns the previous active sequences and failed admissions preserve the pool.
+module quic_cid_rotation;
+mount core.base.result.Result;
+mount core.net.quic.connection_id.ConnectionId;
+mount core.net.quic.cid_pool.{CidPool, CidPoolError};
+
+fn probe_cid_retirement() -> Int {
+    let mut pool = CidPool.new(3);
+    let token: [Byte; 16] = [7_u8; 16];
+    pool.seed_initial(ConnectionId.empty(), token);
+    if pool.on_new_connection_id(1_u64, 0_u64, ConnectionId.empty(), token) is Result.Err(_) { return 0; }
+    if pool.on_new_connection_id(2_u64, 0_u64, ConnectionId.empty(), token) is Result.Err(_) { return 0; }
+    match pool.on_new_connection_id(3_u64, 2_u64, ConnectionId.empty(), token) {
+        Result.Ok(ids) => {
+            if ids.len() != 2 || ids[0] != 0_u64 || ids[1] != 1_u64 { return 0; }
+        }
+        Result.Err(_) => return 0,
+    }
+    if pool.active_count() != 2 || pool.retire_prior_to() != 2_u64 { return 0; }
+    if pool.on_retire_connection_id(1_u64) is Result.Ok(_) { return 0; }
+    if pool.on_retire_connection_id(2_u64) is Result.Err(_) { return 0; }
+    if pool.active_count() == 1 { 1 } else { 0 }
+}
+
+fn probe_cid_reject_is_atomic() -> Int {
+    let mut pool = CidPool.new(2);
+    let token: [Byte; 16] = [0_u8; 16];
+    if pool.on_new_connection_id(5_u64, 0_u64, ConnectionId.empty(), token) is Result.Err(_) { return 0; }
+    if pool.on_new_connection_id(6_u64, 0_u64, ConnectionId.empty(), token) is Result.Err(_) { return 0; }
+    match pool.on_new_connection_id(7_u64, 1_u64, ConnectionId.empty(), token) {
+        Result.Err(CidPoolError.LimitExceeded(count)) => if count != 2 { return 0; },
+        _ => return 0,
+    }
+    if pool.active_count() != 2 || pool.retire_prior_to() != 0_u64 { return 0; }
+    match pool.on_new_connection_id(6_u64, 0_u64, ConnectionId.empty(), token) {
+        Result.Err(CidPoolError.DuplicateSequence(seq)) => if seq == 6_u64 { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+fn main() {
+    assert(probe_cid_retirement() == 1);
+    assert(probe_cid_reject_is_atomic() == 1);
+}
