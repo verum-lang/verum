@@ -26,6 +26,8 @@
 )
 module core.math.libm;
 
+mount core.intrinsics.float.{asin_f64, acos_f64};
+
 // =============================================================================
 // Constants
 // =============================================================================
@@ -420,18 +422,14 @@ public fn tan(x: Float) -> Float {
     sin(x) / cos(x)
 }
 
-/// Arcsine: returns value in [-π/2, π/2].
+/// Arcsine in radians. Returns NaN outside [-1, 1].
 public fn asin(x: Float) -> Float {
-    if x < -1.0 { return NAN; }
-    if x > 1.0 { return NAN; }
-    if abs(x) < 1.0e-8 { return x; }
-    // asin(x) = atan(x / sqrt(1 - x²))
-    atan2(x, sqrt(1.0 - x * x))
+    asin_f64(x)
 }
 
-/// Arccosine: returns value in [0, π].
+/// Arccosine in radians. Returns NaN outside [-1, 1].
 public fn acos(x: Float) -> Float {
-    PI / 2.0 - asin(x)
+    acos_f64(x)
 }
 
 /// Arctangent.

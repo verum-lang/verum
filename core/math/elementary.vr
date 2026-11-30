@@ -58,6 +58,8 @@
 )
 module core.math.elementary;
 
+mount core.intrinsics.float.{asin_f64, acos_f64};
+
 mount core.collections.slice.*;
 
 mount super.constants.*;
@@ -244,58 +246,30 @@ public fn tan(x: Float) -> Float {
 // Inverse Trigonometric Functions
 // =============================================================================
 
-// Arcsine series for |x| <= 0.5
-fn asin_series(x: Float) -> Float {
-    let x2 = x * x;
-    let coeffs = [
-        1.0,
-        0.16666666666666696,
-        0.07500000000019711,
-        0.04464285714315085,
-        0.03038194444498,
-        0.02237215909574,
-    ];
-
-    x * horner(x2, &coeffs)
-}
-
-// Arcsine function
-// Domain: [-1, 1], Range: [-π/2, π/2]
+/// Arcsine in radians on [-1, 1].
 public fn asin(x: Float{it >= -1.0 && it <= 1.0}) -> Float{it >= -FRAC_PI_2 && it <= FRAC_PI_2} {
-    if x == 1.0 { return FRAC_PI_2; }
-    if x == -1.0 { return -FRAC_PI_2; }
-
-    if x.abs() <= 0.5 {
-        asin_series(x)
-    } else {
-        // Use identity: asin(x) = π/2 - 2*asin(sqrt((1-x)/2))
-        let sign = if x < 0.0 { -1.0 } else { 1.0 };
-        let y = sqrt((1.0 - x.abs()) / 2.0);
-        sign * (FRAC_PI_2 - 2.0 * asin_series(y))
-    }
+    asin_f64(x)
 }
 
 // Safe arcsine for potentially out-of-domain values
 @inline(always)
 public fn asin_safe(x: Float) -> Maybe<Float> {
-    if x < -1.0 || x > 1.0 {
+    if is_nan(x) || x < -1.0 || x > 1.0 {
         Maybe.None
     } else {
         Maybe.Some(asin(x))
     }
 }
 
-// Arccosine function
-// Domain: [-1, 1], Range: [0, π]
-@inline(always)
+/// Arccosine in radians on [-1, 1].
 public fn acos(x: Float{it >= -1.0 && it <= 1.0}) -> Float{it >= 0.0 && it <= PI} {
-    FRAC_PI_2 - asin(x)
+    acos_f64(x)
 }
 
 // Safe arccosine
 @inline(always)
 public fn acos_safe(x: Float) -> Maybe<Float> {
-    if x < -1.0 || x > 1.0 {
+    if is_nan(x) || x < -1.0 || x > 1.0 {
         Maybe.None
     } else {
         Maybe.Some(acos(x))

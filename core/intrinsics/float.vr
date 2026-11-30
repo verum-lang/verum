@@ -280,8 +280,8 @@ public fn trunc_f32(x: Float32) -> Float32 { @intrinsic("trunc", x) }
 public fn sin_f32(x: Float32) -> Float32 { @intrinsic("sin", x) }
 public fn cos_f32(x: Float32) -> Float32 { @intrinsic("cos", x) }
 public fn tan_f32(x: Float32) -> Float32 { @intrinsic("tan", x) }
-public fn asin_f32(x: Float32) -> Float32 { @intrinsic("asin", x) }
-public fn acos_f32(x: Float32) -> Float32 { @intrinsic("acos", x) }
+public fn asin_f32(x: Float32) -> Float32 { @intrinsic("asin_f32", x) }
+public fn acos_f32(x: Float32) -> Float32 { @intrinsic("acos_f32", x) }
 public fn atan_f32(x: Float32) -> Float32 { @intrinsic("atan", x) }
 public fn sinh_f32(x: Float32) -> Float32 { @intrinsic("sinh", x) }
 public fn cosh_f32(x: Float32) -> Float32 { @intrinsic("cosh", x) }

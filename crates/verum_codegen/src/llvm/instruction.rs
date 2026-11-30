@@ -37,6 +37,7 @@ mod environment;
 mod field_carrier;
 mod flat_record;
 mod integer_width;
+mod inverse_trig;
 
 /// Emit a diagnosable runtime abort for an operation that has no honest
 /// Tier-1 lowering.
@@ -22879,9 +22880,9 @@ fn lower_arith_extended<'ctx>(
 /// `llvm.*` extern that Darwin's dynamic_lookup links and dyld SIGSEGVs at load.
 /// (no-libc invariant; phantom-extern-dyld-startup-sigsegv class.)
 const GENERIC_MATH_F64_INTRINSICS: &[&str] = &[
-    // Trigonometric (LLVM 19+ added asin/acos/atan/atan2).
+    // Inverse sine and cosine have freestanding lowerings below.
     "llvm.sin.f64", "llvm.cos.f64", "llvm.tan.f64",
-    "llvm.asin.f64", "llvm.acos.f64", "llvm.atan.f64", "llvm.atan2.f64",
+    "llvm.atan.f64", "llvm.atan2.f64",
     // Hyperbolic (LLVM 19+ added sinh/cosh/tanh; the INVERSE hyperbolics
     // asinh/acosh/atanh are NOT intrinsics and are composed, not listed).
     "llvm.sinh.f64", "llvm.cosh.f64", "llvm.tanh.f64",
@@ -22911,6 +22912,9 @@ fn lower_math_extended<'ctx>(
 
     // --- Special cases that don't dispatch via a single @llvm.* intrinsic ---
     match op {
+        MathSubOpcode::AsinF64 | MathSubOpcode::AcosF64 | MathSubOpcode::AsinF32 | MathSubOpcode::AcosF32 => {
+            return inverse_trig::lower(ctx, op, operands);
+        }
         MathSubOpcode::FmaF64 | MathSubOpcode::FmaF32 => return lower_fma_via_f64(ctx, operands),
         MathSubOpcode::FmodF64 | MathSubOpcode::FmodF32 => {
             return lower_fmod_via_frem(ctx, operands);
@@ -45325,6 +45329,7 @@ mod phantom_math_intrinsic_guard {
         matches!(
             op,
             FmaF64 | FmaF32
+                | AsinF64 | AsinF32 | AcosF64 | AcosF32
                 | FmodF64 | FmodF32
                 | IsNanF64 | IsNanF32
                 | IsInfF64 | IsInfF32

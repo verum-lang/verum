@@ -1,0 +1,40 @@
+// @test: run
+// @tier: all
+// @level: L2
+// @tags: math, asin, acos
+// @expected-exit: 0
+// @description: Inverse trigonometric functions agree at the half-angle boundary and endpoints.
+
+mount core.math.elementary.{asin, acos, asin_safe, acos_safe};
+mount core.math.constants.NAN;
+
+fn close_angle(actual: Float, expected: Float, tolerance: Float) -> Bool {
+    let difference = actual - expected;
+    difference > -tolerance && difference < tolerance
+}
+
+fn check_angles(x: Float{it >= -1.0 && it <= 1.0}, sine_angle: Float, cosine_angle: Float) {
+    assert(close_angle(asin(x), sine_angle, 1.0e-12));
+    assert(close_angle(acos(x), cosine_angle, 1.0e-12));
+}
+
+fn main() -> Int {
+    check_angles(-1.0, -1.5707963267948966, 3.141592653589793);
+    check_angles(-0.5000000000000001, -0.523598775598299, 2.0943951023931957);
+    check_angles(-0.5, -0.5235987755982989, 2.0943951023931957);
+    check_angles(0.0, 0.0, 1.5707963267948966);
+    check_angles(0.49999999999999994, 0.5235987755982988, 1.0471975511965979);
+    check_angles(0.5, 0.5235987755982989, 1.0471975511965979);
+    check_angles(0.5000000000000001, 0.523598775598299, 1.0471975511965976);
+    check_angles(1.0, 1.5707963267948966, 0.0);
+
+    // Near +1 the result is small enough to expose cancellation in pi/2 - asin(x).
+    assert(close_angle(acos(0.9999999999999998), 2.1073424255447017e-8, 1.0e-22));
+    if asin_safe(1.0) is not Maybe.Some(_) { return 11; }
+    if acos_safe(-1.0) is not Maybe.Some(_) { return 12; }
+    if asin_safe(-1.01) is not Maybe.None { return 13; }
+    if acos_safe(1.01) is not Maybe.None { return 14; }
+    if asin_safe(NAN) is not Maybe.None { return 15; }
+    if acos_safe(NAN) is not Maybe.None { return 16; }
+    0
+}
