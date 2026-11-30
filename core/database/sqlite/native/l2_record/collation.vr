@@ -31,7 +31,8 @@ module core.database.sqlite.native.l2_record.collation;
 mount collections.{List, Map};
 mount base.{Text};
 mount core.base.ordering.Ordering;
-mount core.text.case_fold.compare_ascii_nocase;
+mount core.text.case_fold.fold_byte_ascii;
+mount core.text.text.Utf8Error;
 
 // -----------------------------------------------------------------------------
 // Types
@@ -48,67 +49,109 @@ public type Collation is {
 // Built-in comparators
 // -----------------------------------------------------------------------------
 
-/// BINARY — byte-for-byte UTF-8 comparison. Equivalent to `memcmp`;
-/// does NOT treat byte strings as Unicode code points (SQLite matches
-/// this behaviour — collation is not Unicode-aware without ICU).
+/// BINARY compares every byte, including embedded NULs.
 public fn binary_cmp(a: &Text, b: &Text) -> Ordering {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() };
-    let mut i: Int = 0;
+    compare_bytes(a.as_bytes(), b.as_bytes(), false)
+}
+
+/// NOCASE folds ASCII letters. The first NUL ends the prefix comparison,
+/// and SQLite uses the complete byte lengths to break a tie.
+public fn nocase_cmp(a: &Text, b: &Text) -> Ordering {
+    compare_bytes(a.as_bytes(), b.as_bytes(), true)
+}
+
+/// RTRIM ignores trailing ASCII space bytes.
+public fn rtrim_cmp(a: &Text, b: &Text) -> Ordering {
+    compare_trimmed_bytes(a.as_bytes(), b.as_bytes())
+}
+
+fn compare_bytes(a: &[Byte], b: &[Byte], nocase: Bool) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i = 0;
     while i < n {
-        if ab[i] < bb[i] { return Less; }
-        if ab[i] > bb[i] { return Greater; }
+        let x = if nocase { fold_byte_ascii(a[i]) } else { a[i] };
+        let y = if nocase { fold_byte_ascii(b[i]) } else { b[i] };
+        if x < y { return Less; }
+        if x > y { return Greater; }
+        if nocase && x == 0 { break; }
         i = i + 1;
     }
-    if ab.len() < bb.len() { Less }
-    else if ab.len() > bb.len() { Greater }
-    else { Equal }
+    Ordering.from_int(a.len() - b.len())
 }
 
-/// NOCASE — ASCII-case-insensitive. Non-ASCII bytes pass through.
-public fn nocase_cmp(a: &Text, b: &Text) -> Ordering {
-    compare_ascii_nocase(a, b)
+fn rtrim_len(bytes: &[Byte]) -> Int {
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == (0x20 as Byte) {
+        end = end - 1;
+    }
+    end
 }
 
-/// RTRIM — compare after stripping trailing 0x20 (ASCII space). Used
-/// by CHAR(N) and VARCHAR(N) columns where trailing blanks are
-/// semantically insignificant.
-public fn rtrim_cmp(a: &Text, b: &Text) -> Ordering {
-    let stripped_a = rtrim_spaces(a);
-    let stripped_b = rtrim_spaces(b);
-    binary_cmp(&stripped_a, &stripped_b)
+fn compare_trimmed_bytes(a: &[Byte], b: &[Byte]) -> Ordering {
+    compare_bytes(&a[..rtrim_len(a)], &b[..rtrim_len(b)], false)
 }
 
-// Record keys and sorter registers use the same collation selection.
-public(in core.database.sqlite.native) fn compare_collated_text(
-    kind: &CollationKind,
-    registry: Maybe<&CollationRegistry>,
-    a: &Text,
-    b: &Text,
-) -> Ordering {
+/// Built-in orderings operate on bytes. A named ordering may select
+/// a registered function that consumes valid Text.
+type ResolvedCollation is
+    BinaryOrder | NocaseOrder | RtrimOrder | UserOrder(UserCollationFn);
+
+fn resolve_collation(kind: &CollationKind, registry: Maybe<&CollationRegistry>) -> ResolvedCollation {
     match kind {
-        Binary => binary_cmp(a, b),
-        Nocase => nocase_cmp(a, b),
-        Rtrim => rtrim_cmp(a, b),
+        Binary => BinaryOrder,
+        Nocase => NocaseOrder,
+        Rtrim => RtrimOrder,
         UserDefined(ref name) => {
             if let Maybe.Some(registered) = registry {
                 if let Maybe.Some(compare) = registered.user_fn_for(name) {
-                    return compare(a, b);
+                    return UserOrder(compare);
                 }
             }
-            binary_cmp(a, b)
+            BinaryOrder
         }
     }
 }
 
-fn rtrim_spaces(t: &Text) -> Text {
-    let raw = t.as_bytes();
-    let mut end = raw.len();
-    while end > 0 && raw[end - 1] == (0x20 as Byte) {
-        end = end - 1;
+implement ResolvedCollation {
+    fn compare_text(&self, a: &Text, b: &Text) -> Ordering {
+        match self {
+            BinaryOrder => binary_cmp(a, b),
+            NocaseOrder => nocase_cmp(a, b),
+            RtrimOrder => rtrim_cmp(a, b),
+            UserOrder(stored) => {
+                let compare: UserCollationFn = *stored;
+                compare(a, b)
+            }
+        }
     }
-    Text.from_utf8(&raw[..end]).unwrap_or("".clone())
+
+    fn compare_encoded(&self, a: &[Byte], b: &[Byte]) -> Result<Ordering, Utf8Error> {
+        let order = match self {
+            BinaryOrder => compare_bytes(a, b, false),
+            NocaseOrder => compare_bytes(a, b, true),
+            RtrimOrder => compare_trimmed_bytes(a, b),
+            UserOrder(_) => {
+                let left = Text.from_utf8(a)?;
+                let right = Text.from_utf8(b)?;
+                self.compare_text(&left, &right)
+            }
+        };
+        Result.Ok(order)
+    }
+}
+
+public(in core.database.sqlite.native) fn compare_collated_text(
+    kind: &CollationKind, registry: Maybe<&CollationRegistry>, a: &Text, b: &Text,
+) -> Ordering {
+    resolve_collation(kind, registry).compare_text(a, b)
+}
+
+/// On-disk TEXT can contain arbitrary bytes. Decode only for an installed
+/// comparator whose declared parameters require valid Verum Text.
+public(in core.database.sqlite.native) fn compare_encoded_text(
+    kind: &CollationKind, registry: Maybe<&CollationRegistry>, a: &[Byte], b: &[Byte],
+) -> Result<Ordering, Utf8Error> {
+    resolve_collation(kind, registry).compare_encoded(a, b)
 }
 
 // -----------------------------------------------------------------------------

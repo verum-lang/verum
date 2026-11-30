@@ -1,0 +1,194 @@
+// @test: run
+// @level: L2
+// @tier: 0
+// @tags: sqlite, l2_record, l3_btree, collation, ordering
+// @description: Compare signed SQLite payloads and exact encoded text through the B-tree record API.
+
+mount core.base.maybe.{Maybe, Some, None};
+mount core.base.result.{Result, Ok, Err};
+mount core.base.ordering.{Ordering, Less, Equal, Greater};
+mount core.collections.list.List;
+mount core.database.sqlite.native.l2_record.collation.{
+    CollationKind, CollationRegistry, Binary, Nocase, Rtrim, UserDefined, collation_registry_new,
+};
+mount core.database.sqlite.native.l2_record.record.{RecordError, Corrupt};
+mount core.database.sqlite.native.l3_btree.record_compare.{
+    RecordSchema, RecordCompareError, RcRecord, record_schema_binary, record_schema_from_choices,
+    cmp_records_with_schema,
+};
+mount core.database.sqlite.native.l4_vdbe.cursor_table.cursor_table_new;
+mount core.database.sqlite.native.l4_vdbe.register.{Register, RInt, RRowId, RReal, RNull};
+
+fn record(tag: Byte, payload: &List<Byte>) -> List<Byte> {
+    let mut encoded: List<Byte> = [2, tag];
+    let mut i = 0;
+    while i < payload.len() {
+        encoded.push(payload[i]);
+        i = i + 1;
+    }
+    encoded
+}
+
+fn text_record(bytes: &List<Byte>) -> List<Byte> {
+    record((13 + 2 * bytes.len()) as Byte, bytes)
+}
+
+fn compare(a: &List<Byte>, b: &List<Byte>, schema: &RecordSchema) -> Ordering {
+    match cmp_records_with_schema(a, b, schema, None) {
+        Ok(order) => order,
+        Err(_) => panic("valid SQLite record rejected"),
+    }
+}
+
+fn signed_width(tag: Byte, width: Int, schema: &RecordSchema) {
+    let mut min: List<Byte> = [128];
+    let mut max: List<Byte> = [127];
+    let mut negative_one: List<Byte> = [255];
+    let mut i = 1;
+    while i < width {
+        min.push(0);
+        max.push(255);
+        negative_one.push(255);
+        i = i + 1;
+    }
+    let mut negative_two = negative_one.clone();
+    negative_two[width - 1] = 254;
+    let lo = record(tag, &min);
+    let hi = record(tag, &max);
+    let minus_two = record(tag, &negative_two);
+    let minus_one = record(tag, &negative_one);
+    let zero: List<Byte> = [2, 8];
+    assert(compare(&lo, &minus_two, schema) is Less);
+    assert(compare(&minus_two, &minus_one, schema) is Less);
+    assert(compare(&minus_one, &zero, schema) is Less);
+    assert(compare(&zero, &hi, schema) is Less);
+    assert(compare(&hi, &lo, schema) is Greater);
+    assert(compare(&lo, &lo, schema) is Equal);
+}
+
+fn numeric_records() {
+    let schema = record_schema_binary(1);
+    signed_width(1, 1, &schema);
+    signed_width(2, 2, &schema);
+    signed_width(3, 3, &schema);
+    signed_width(4, 4, &schema);
+    signed_width(5, 6, &schema);
+    signed_width(6, 8, &schema);
+    let minus_two = record(7, &[192, 0, 0, 0, 0, 0, 0, 0]);
+    let minus_one = record(7, &[191, 240, 0, 0, 0, 0, 0, 0]);
+    let integer_two = record(1, &[254]);
+    let signed_zero = record(7, &[128, 0, 0, 0, 0, 0, 0, 0]);
+    let zero: List<Byte> = [2, 8];
+    assert(compare(&minus_two, &minus_one, &schema) is Less);
+    assert(compare(&minus_two, &integer_two, &schema) is Equal);
+    assert(compare(&zero, &signed_zero, &schema) is Equal);
+    let above_2p53 = record(6, &[0, 32, 0, 0, 0, 0, 0, 1]);
+    let real_2p53 = record(7, &[67, 64, 0, 0, 0, 0, 0, 0]);
+    let max_i64 = record(6, &[127, 255, 255, 255, 255, 255, 255, 255]);
+    let real_2p63 = record(7, &[67, 224, 0, 0, 0, 0, 0, 0]);
+    let min_i64 = record(6, &[128, 0, 0, 0, 0, 0, 0, 0]);
+    let real_min = record(7, &[195, 224, 0, 0, 0, 0, 0, 0]);
+    let below_min = record(7, &[195, 224, 0, 0, 0, 0, 0, 1]);
+    assert(compare(&above_2p53, &real_2p53, &schema) is Greater);
+    assert(compare(&real_2p53, &above_2p53, &schema) is Less);
+    assert(compare(&max_i64, &real_2p63, &schema) is Less);
+    assert(compare(&min_i64, &real_min, &schema) is Equal);
+    assert(compare(&min_i64, &below_min, &schema) is Greater);
+    let fraction = record(7, &[63, 248, 0, 0, 0, 0, 0, 0]);
+    let negative_fraction = record(7, &[191, 248, 0, 0, 0, 0, 0, 0]);
+    let one: List<Byte> = [2, 9];
+    assert(compare(&one, &fraction, &schema) is Less);
+    assert(compare(&negative_fraction, &integer_two, &schema) is Greater);
+    let nan = record(7, &[127, 248, 0, 0, 0, 0, 0, 1]);
+    let null_record: List<Byte> = [2, 0];
+    let infinity = record(7, &[127, 240, 0, 0, 0, 0, 0, 0]);
+    assert(compare(&nan, &null_record, &schema) is Equal);
+    assert(compare(&nan, &min_i64, &schema) is Less);
+    assert(compare(&infinity, &max_i64, &schema) is Greater);
+}
+
+fn numeric_cursor_keys() {
+    let mut table = cursor_table_new(1, 4096, 0);
+    assert(table.open_sorter(0) is Ok(_));
+    let nan = Float64.from_bits(0x7ff8000000000001_u64);
+    let rows: List<List<Register>> = [
+        [RInt(9007199254740993_i64), RInt(8_i64)],
+        [RRowId(0_i64), RInt(5_i64)],
+        [RReal(1.5), RInt(6_i64)],
+        [RReal(9007199254740992.0), RInt(7_i64)],
+        [RReal(-1.5), RInt(4_i64)],
+        [RReal(nan), RInt(1_i64)],
+        [RNull, RInt(2_i64)],
+        [RInt(-2_i64), RInt(3_i64)],
+        [RRowId(9223372036854775807_i64), RInt(9_i64)],
+        [RReal(9223372036854775808.0), RInt(10_i64)],
+    ];
+    assert(table.install_rows(0, rows) is Ok(_));
+    assert(table.sort_by_prefix(0, 1, 0));
+    let mut i = 0;
+    while i < 10 {
+        let expected = (i + 1) as Int64;
+        match table.peek_cell_at(0, i, 1) {
+            RInt(id) => assert_eq(id, expected),
+            _ => panic("missing numeric cursor row"),
+        }
+        i = i + 1;
+    }
+}
+
+fn schema_for(kind: CollationKind) -> RecordSchema {
+    let kinds: List<CollationKind> = [kind];
+    let directions: List<Bool> = [false];
+    record_schema_from_choices(&kinds, &directions, 1)
+}
+
+fn encoded_collations() {
+    let binary = schema_for(Binary);
+    let nocase = schema_for(Nocase);
+    let rtrim = schema_for(Rtrim);
+    let ff = text_record(&[255]);
+    let fe = text_record(&[254]);
+    assert(compare(&ff, &fe, &binary) is Greater);
+    assert(compare(&ff, &fe, &nocase) is Greater);
+    let ff_zero = text_record(&[255, 0]);
+    assert(compare(&ff, &ff_zero, &binary) is Less);
+    let upper = text_record(&[255, 65]);
+    let lower = text_record(&[255, 97]);
+    assert(compare(&upper, &lower, &nocase) is Equal);
+    assert(compare(&upper, &lower, &binary) is Less);
+    let space = text_record(&[255, 32]);
+    let tab = text_record(&[255, 9]);
+    assert(compare(&space, &ff, &rtrim) is Equal);
+    assert(compare(&tab, &ff, &rtrim) is Greater);
+    let nul_a = text_record(&[65, 0, 97]);
+    let nul_b = text_record(&[65, 0, 98]);
+    let longer = text_record(&[65, 0, 97, 0]);
+    assert(compare(&nul_a, &nul_b, &binary) is Less);
+    assert(compare(&nul_a, &nul_b, &nocase) is Equal);
+    assert(compare(&nul_b, &longer, &nocase) is Less);
+    let missing = schema_for(UserDefined("MISSING"));
+    assert(compare(&ff, &fe, &missing) is Greater);
+}
+
+pure fn reversed(a: &Text, b: &Text) -> Ordering {
+    if *a == *b { Equal } else if *a < *b { Greater } else { Less }
+}
+
+fn user_text_validation() {
+    let mut registry = collation_registry_new();
+    registry.register_user("REVERSE", reversed);
+    let schema = schema_for(UserDefined("REVERSE"));
+    let a = text_record(&[65]);
+    let b = text_record(&[66]);
+    let invalid = text_record(&[192, 128]);
+    assert(cmp_records_with_schema(&a, &b, &schema, Some(&registry)) is Ok(Greater));
+    assert(cmp_records_with_schema(&a, &invalid, &schema, Some(&registry)) is Err(RcRecord(Corrupt)));
+    assert(cmp_records_with_schema(&invalid, &b, &schema, Some(&registry)) is Err(RcRecord(Corrupt)));
+}
+
+fn main() {
+    numeric_records();
+    numeric_cursor_keys();
+    encoded_collations();
+    user_text_validation();
+}

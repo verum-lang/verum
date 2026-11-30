@@ -72,6 +72,17 @@ public fn cmp_int64(a: Int64, b: Int64) -> Ordering {
     else { Equal }
 }
 
+/// Compare an exact signed integer to a non-NaN real. Only convert the
+/// integer to binary64 after it equals the real's integer part.
+public(in core.database.sqlite.native) fn cmp_integer_real(integer: Int64, real: Float64) -> Ordering {
+    if real < -9223372036854775808.0 { return Greater; }
+    if real >= 9223372036854775808.0 { return Less; }
+    let whole = real as Int64;
+    if integer != whole { return cmp_int64(integer, whole); }
+    let integral = whole as Float64;
+    if integral < real { Less } else if integral > real { Greater } else { Equal }
+}
+
 /// Lex-compare two byte sequences.  Used as the BINARY collation
 /// for index records and for blob columns.  Shorter sequence is
 /// less when prefixes are equal — standard memcmp semantics.
