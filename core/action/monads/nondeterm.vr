@@ -85,7 +85,9 @@ public fn nondeterm_bind<A, B, F: fn(A) -> Nondeterm<B>>(
 /// `strength : A -> Nondeterm<B> -> Nondeterm<(A, B)>` — tensor a
 /// pure value alongside a non-deterministic one. Each outcome `b`
 /// becomes `(a, b)`.
-public fn nondeterm_strength<A: Clone, B>(a: A, mb: Nondeterm<B>) -> Nondeterm<(A, B)> {
+/// Each item uses the declared Clone implementation. When its result borrows
+/// the seed, that seed must outlive the resulting collection.
+public fn nondeterm_strength<A: Clone, B>(a: &A, mb: Nondeterm<B>) -> Nondeterm<(A, B)> {
     let mut paired: List<(A, B)> = List.new();
     for b in mb.candidates { paired.push((a.clone(), b)); }
     Nondeterm { candidates: paired }
