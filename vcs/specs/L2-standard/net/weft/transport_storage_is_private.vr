@@ -1,0 +1,32 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: privacy, protocol, weft, proxy
+// @expected-error: E202
+// @expected-error-count: 5
+
+mount core.net.h3.push.PushReservation;
+mount core.net.h3.priority.H3Priority;
+mount core.net.weft.listener.ListenerConfig;
+mount core.net.http.Request;
+mount core.net.proxy.upstream_pool.Upstream;
+
+fn inspect_push(record: &PushReservation) {
+    let _ = record.push_id;
+}
+
+fn inspect_priority(record: &H3Priority) {
+    let _ = record.urgency;
+}
+
+fn inspect_app(record: &ListenerConfig) {
+    let _ = record.max_concurrent_connections;
+}
+
+fn inspect_handler(record: &Request) {
+    let _ = record.headers;
+}
+
+fn inspect_balance(record: &Upstream) {
+    let _ = record.weight;
+}

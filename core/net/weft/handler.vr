@@ -61,11 +61,14 @@ implement WeftRequest {
     }
 
     public fn path_param(&self, name: &Text) -> Maybe<&Text> {
-        self.path_params.get(name)
+        match self.path_params.get_key_value(name) {
+            Maybe.Some((_, value)) => Maybe.Some(value),
+            Maybe.None => Maybe.None,
+        }
     }
 
     public fn path_param_int(&self, name: &Text) -> Maybe<Int> {
-        match self.path_params.get(name) {
+        match self.path_param(name) {
             Maybe.Some(v) => v.parse_int().ok(),
             Maybe.None    => Maybe.None,
         }
@@ -95,14 +98,8 @@ implement WeftRequest {
     }
 
     public fn to_http_request(&self, url: Text) -> HttpRequest {
-        let mut req = HttpRequest.new(self.method.clone(), url);
-        req.headers = self.headers.clone();
-        req.body = if self.body.is_empty() {
-            Maybe.None
-        } else {
-            Maybe.Some(self.body.clone())
-        };
-        req
+        let req = HttpRequest.new(self.method.clone(), url).with_headers(self.headers.clone());
+        if self.body.is_empty() { req } else { req.body_bytes(self.body.clone()) }
     }
 }
 
@@ -218,7 +215,7 @@ public fn path_text(
     req: &mut WeftRequest,
     name: &Text,
 ) -> Result<PathParam<Text>, ExtractRejection> {
-    match req.path_params.get(name) {
+    match req.path_param(name) {
         Maybe.Some(v) => Result.Ok(PathParam.new(v.clone())),
         Maybe.None    => Result.Err(ExtractRejection.MissingParam(name.clone())),
     }
@@ -228,15 +225,11 @@ public fn path_int(
     req: &mut WeftRequest,
     name: &Text,
 ) -> Result<PathParam<Int>, ExtractRejection> {
-    match req.path_params.get(name) {
+    match req.path_param(name) {
         Maybe.None => Result.Err(ExtractRejection.MissingParam(name.clone())),
         Maybe.Some(raw) => match raw.parse_int() {
             Result.Ok(n)  => Result.Ok(PathParam.new(n)),
-            Result.Err(_) => Result.Err(ExtractRejection.InvalidParam {
-                name: name.clone(),
-                value: raw.clone(),
-                expected: "integer",
-            }),
+            Result.Err(_) => Result.Err(ExtractRejection.invalid_integer(name.clone(), raw.clone())),
         }
     }
 }
@@ -262,7 +255,10 @@ public fn query_text_optional(
     req: &mut WeftRequest,
     name: &Text,
 ) -> Maybe<QueryParam<Text>> {
-    req.query_param(name).map(QueryParam.new)
+    match req.query_param(name) {
+        Maybe.Some(value) => Maybe.Some(QueryParam.new(value)),
+        Maybe.None => Maybe.None,
+    }
 }
 
 public fn query_int(
@@ -273,11 +269,7 @@ public fn query_int(
         Maybe.None      => Result.Err(ExtractRejection.MissingParam(name.clone())),
         Maybe.Some(raw) => match raw.parse_int() {
             Result.Ok(n)  => Result.Ok(QueryParam.new(n)),
-            Result.Err(_) => Result.Err(ExtractRejection.InvalidParam {
-                name: name.clone(),
-                value: raw,
-                expected: "integer",
-            }),
+            Result.Err(_) => Result.Err(ExtractRejection.invalid_integer(name.clone(), raw)),
         }
     }
 }

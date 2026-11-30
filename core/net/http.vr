@@ -563,6 +563,11 @@ implement Request {
         Request.new(Method.Delete, url)
     }
 
+    /// Replace the complete header set, preserving repeated values.
+    public fn with_headers(self, headers: Headers) -> Request {
+        Request { headers: headers, ..self }
+    }
+
     /// Set a header on this request.
     public fn header(self, name: &Text, value: &Text) -> Request {
         let mut req = self;
