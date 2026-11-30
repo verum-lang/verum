@@ -11,9 +11,8 @@
 )
 module core.database.sqlite.native.release_memory_global.engine;
 
-mount base.{Bool};
 mount core.database.sqlite.native.release_memory_global.request.{
-    SizeRequest, is_noop,
+    SizeRequest, releasable_bytes,
 };
 
 public type ReleaseEngine is {
@@ -35,21 +34,17 @@ public fn new_engine() -> ReleaseEngine {
 
 implement ReleaseEngine {
     public fn set_reclaimable(&mut self, bytes: Int64) {
-        self.reclaimable_bytes = bytes;
+        self.reclaimable_bytes = if bytes > 0_i64 { bytes } else { 0_i64 };
     }
 
-    /// Classical sqlite3_release_memory contract: returns the number
-    /// of bytes actually released (≤ request.target_bytes and
-    /// ≤ reclaimable_bytes).
+    public fn released_bytes(&self) -> Int64 { self.total_released }
+
+    public fn call_count(&self) -> Int64 { self.calls }
+
+    /// Return the bytes released from the current reclaimable budget.
     public fn sqlite3_release_memory(&mut self, req: &SizeRequest) -> Int {
         self.calls = self.calls + 1_i64;
-        if is_noop(req) { return 0; }
-        let target = req.target_bytes;
-        let actual = if target <= self.reclaimable_bytes {
-            target
-        } else {
-            self.reclaimable_bytes
-        };
+        let actual = releasable_bytes(req, self.reclaimable_bytes);
         self.reclaimable_bytes = self.reclaimable_bytes - actual;
         self.total_released = self.total_released + actual;
         actual as Int

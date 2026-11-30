@@ -1,73 +1,35 @@
-// @test: typecheck-pass
+// @test: run-interpreter
 // @tier: 0
 // @level: L2
 // @tags: sqlite, release_memory_global, capi
 // @timeout: 5000
 // @expected-exit: 0
 
-mount core.database.sqlite.native.release_memory_global.request.{
-    SizeRequest,
-    from_int, is_noop,
-};
-mount core.database.sqlite.native.release_memory_global.engine.{
-    ReleaseEngine,
-    new_engine,
-};
-mount base.{Bool};
+module release_memory_client;
 
-fn test_from_int_zero_and_negative_are_noop() {
-    let r0 = from_int(0);
-    assert(is_noop(&r0));
-    let rn = from_int(-5);
-    assert(is_noop(&rn));
+mount core.database.sqlite.native.release_memory_global.request.{from_int, is_noop};
+mount core.database.sqlite.native.release_memory_global.engine.new_engine;
+
+fn probe_release_budget() -> Int {
+    let zero = from_int(0);
+    let negative = from_int(-5);
+    let request = from_int(200);
+    if !is_noop(&zero) || !is_noop(&negative) || is_noop(&request) { return 0; }
+
+    let mut engine = new_engine();
+    engine.set_reclaimable(500_i64);
+    if engine.sqlite3_release_memory(&negative) != 0 { return 0; }
+    if engine.sqlite3_release_memory(&request) != 200 { return 0; }
+    if engine.sqlite3_release_memory(&from_int(1000)) != 300 { return 0; }
+    if engine.sqlite3_release_memory(&request) != 0 { return 0; }
+    if engine.released_bytes() != 500_i64 || engine.call_count() != 4_i64 { return 0; }
+
+    engine.set_reclaimable(-1_i64);
+    if engine.sqlite3_release_memory(&request) != 0 { return 0; }
+    engine.set_reclaimable(10_i64);
+    if engine.sqlite3_release_memory(&zero) != 0 { return 0; }
+    if engine.sqlite3_release_memory(&request) != 10 { return 0; }
+    if engine.released_bytes() == 510_i64 && engine.call_count() == 7_i64 { 1 } else { 0 }
 }
 
-fn test_from_int_positive_records_target() {
-    let r = from_int(1024);
-    assert(!is_noop(&r));
-    assert_eq(r.target_bytes, 1024 as Int64);
-}
-
-fn test_engine_release_under_budget() {
-    let mut e = new_engine();
-    e.set_reclaimable(500_i64);
-    let r = from_int(200);
-    let got = e.sqlite3_release_memory(&r);
-    assert_eq(got, 200);
-    assert_eq(e.total_released, 200 as Int64);
-    assert_eq(e.reclaimable_bytes, 300 as Int64);
-}
-
-fn test_engine_release_exceeds_budget_caps() {
-    let mut e = new_engine();
-    e.set_reclaimable(100_i64);
-    let r = from_int(1000);
-    let got = e.sqlite3_release_memory(&r);
-    assert_eq(got, 100);
-    assert_eq(e.reclaimable_bytes, 0 as Int64);
-}
-
-fn test_engine_noop_request_no_effect() {
-    let mut e = new_engine();
-    e.set_reclaimable(500_i64);
-    let r = from_int(0);
-    let got = e.sqlite3_release_memory(&r);
-    assert_eq(got, 0);
-    assert_eq(e.reclaimable_bytes, 500 as Int64);
-}
-
-fn test_engine_tracks_call_count() {
-    let mut e = new_engine();
-    let _ = e.sqlite3_release_memory(&from_int(10));
-    let _ = e.sqlite3_release_memory(&from_int(0));
-    assert_eq(e.calls, 2 as Int64);
-}
-
-fn main() {
-    test_from_int_zero_and_negative_are_noop();
-    test_from_int_positive_records_target();
-    test_engine_release_under_budget();
-    test_engine_release_exceeds_budget_caps();
-    test_engine_noop_request_no_effect();
-    test_engine_tracks_call_count();
-}
+fn main() { assert(probe_release_budget() == 1); }
