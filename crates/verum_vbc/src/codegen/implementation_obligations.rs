@@ -713,9 +713,8 @@ impl VbcCodegen {
         assumptions
     }
 
-    /// A concrete borrow can cross a protocol object boundary only if it
-    /// satisfies every applied protocol and its associated equalities.
-    pub(super) fn prove_dynamic_borrow(
+    /// Erasure requires every applied protocol and its associated equalities.
+    pub(super) fn prove_dynamic_bounds(
         &mut self, subject: &TypeRef, object: &crate::types::DynamicProtocolType, span: Span,
     ) -> CodegenResult<()> {
         use super::protocol_results::BoundProtocol;
@@ -741,9 +740,39 @@ impl VbcCodegen {
             )?
         };
         if !proved {
-            return Err(invalid("borrowed value does not establish the required protocol applications", span));
+            return Err(invalid("source value does not establish the required protocol applications", span));
         }
         Ok(())
+    }
+
+    /// A cast preserves the owning cell and the concrete type of its payload.
+    /// A protocol object may hide that type only after proving its obligations.
+    pub(super) fn check_owned_object_cast(
+        &mut self, source: Option<&TypeRef>, target: TypeRef, span: Span,
+    ) -> CodegenResult<()> {
+        use verum_common::well_known_types::WellKnownType;
+        if source == Some(&TypeRef::Concrete(TypeId::NEVER)) { return Ok(()); }
+        let Some(target) = self.expand_declared_alias(target) else { return Ok(()); };
+        if let TypeRef::Dynamic(object) = &target {
+            let element = source.cloned().and_then(|ty| self.expand_declared_alias(ty))
+                .ok_or_else(|| invalid("protocol object cast requires its source declaration", span))?;
+            return self.prove_dynamic_bounds(&element, object, span);
+        }
+        let TypeRef::Instantiated { base, args } = target else { return Ok(()); };
+        if self.declared_runtime_carrier(base) != Some(WellKnownType::Heap) { return Ok(()); }
+        let [target] = args.as_slice() else { return Err(invalid("Heap cast requires one target element", span)); };
+        let source = source.cloned().and_then(|ty| self.expand_declared_alias(ty));
+        let missing = || invalid("Heap cast requires a declared source Heap element", span);
+        let Some(TypeRef::Instantiated { base, args }) = source else { return Err(missing()); };
+        if self.declared_runtime_carrier(base) != Some(WellKnownType::Heap) { return Err(missing()); }
+        let [element] = args.as_slice() else { return Err(missing()); };
+        if let TypeRef::Dynamic(object) = target {
+            return self.prove_dynamic_bounds(element, object, span);
+        }
+        if element == target || self.expand_declared_alias(element.clone())
+            .zip(self.expand_declared_alias(target.clone())).is_some_and(|(left, right)| left == right)
+        { return Ok(()); }
+        Err(invalid("Heap cast cannot change its concrete payload declaration", span))
     }
 
     /// Prove this assignment's own source row. Return its symbolic nominal

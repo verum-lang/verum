@@ -7,6 +7,71 @@ use verum_vbc::module::VbcModule;
 
 #[path = "fixtures/canonical_deref.rs"]
 mod canonical_deref;
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
+
+#[test]
+fn owning_heap_erasure_proves_its_carrier_and_all_protocol_requirements() {
+    let heap = selected_stdlib::nominal_declaration("base/memory.vr", "Heap", 0);
+    for (origin, target, rejection) in [
+        ("Heap<Sample>", "dyn Reader<Item = Int>", None),
+        ("Heap<dyn Reader<Item = Int> + Flag>", "dyn Reader<Item = Int>", None),
+        ("Heap<Sample>", "Sample", None),
+        ("Never", "dyn Reader<Item = Int>", None),
+        ("Heap<Sample>", "dyn Reader<Item = Bool>", Some("required protocol applications")),
+        ("Heap<Sample>", "dyn Reader<Item = Int> + Flag", Some("required protocol applications")),
+        ("Heap<Other>", "dyn Reader<Item = Int>", Some("required protocol applications")),
+        ("Bag<Sample>", "dyn Reader<Item = Int>", Some("declared source Heap element")),
+        ("Heap<Other>", "Sample", Some("concrete payload declaration")),
+        ("Heap<dyn Reader<Item = Int>>", "Sample", Some("concrete payload declaration")),
+    ] {
+        let client = Parser::new(&format!(r#"
+            module heap_object;
+            mount core.base.memory.Heap;
+            type Reader is protocol {{ type Item; fn read(&self) -> Self.Item; }};
+            type Flag is protocol {{ fn flag(&self) -> Bool; }};
+            type Sample is {{ n: Int }};
+            type Other is {{ n: Int }};
+            type Bag<T> is {{ value: T }};
+            implement Reader for Sample {{
+                type Item = Int;
+                fn read(&self) -> Int {{ self.n }}
+            }}
+            fn erase(owner: {origin}) -> Heap<{target}> {{ owner as Heap<{target}> }}
+        "#)).parse_module().unwrap();
+        let mut compiler = VbcCodegen::with_config(CodegenConfig::new("heap_object"));
+        compiler.collect_unit_declarations(&[&heap, &client]).unwrap();
+        compiler.resolve_pending_imports();
+        let result = compiler.compile_unit_items(&[&client], ItemFailurePolicy::Strict);
+        if let Some(reason) = rejection {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(reason), "{origin} -> {target}: {error}");
+        } else {
+            result.unwrap();
+            let module = compiler.finalize_module_from_state().unwrap();
+            let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+            verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        }
+    }
+}
+
+#[test]
+fn erasing_before_allocation_requires_the_same_protocol_evidence() {
+    for (name, valid) in [("Sample", true), ("Other", false)] {
+        let source = Parser::new(&format!(r#"
+            type Report is protocol {{ fn value(&self) -> Int; }};
+            type Sample is {{ n: Int }};
+            type Other is {{ n: Int }};
+            implement Report for Sample {{ fn value(&self) -> Int {{ self.n }} }}
+            fn erase(x: {name}) -> dyn Report {{ x as dyn Report }}
+        "#)).parse_module().unwrap();
+        let result = VbcCodegen::new().compile_module(&source);
+        if valid { result.unwrap(); } else {
+            let err = result.expect_err("erasing before boxing still requires an implementation");
+            assert!(err.to_string().contains("required protocol applications"), "{err}");
+        }
+    }
+}
 
 fn compile(bounds: &str, arm: &str) -> Result<VbcModule, CodegenError> {
     let api = Parser::new(

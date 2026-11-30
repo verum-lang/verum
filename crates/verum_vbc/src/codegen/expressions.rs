@@ -8563,7 +8563,7 @@ impl VbcCodegen {
                 return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
                     "source borrow lacks the requested protocol object access".into()), argument.span));
             }
-            self.prove_dynamic_borrow(&subject, object, argument.span)?;
+            self.prove_dynamic_bounds(&subject, object, argument.span)?;
             self.ctx.declared_result_types.insert(argument.span, Some(expected.clone()));
             return Ok(result);
         }
@@ -27458,6 +27458,11 @@ impl VbcCodegen {
         let target_kind = normalized_target.as_ref().unwrap_or(target_kind);
 
         let mut source_type = self.declared_expression_result(inner, Some(src_reg), source_start, source_end);
+        if matches!(target_kind, TypeKind::Generic { .. } | TypeKind::Path(_) | TypeKind::DynProtocol { .. })
+            && let Some(target) = self.source_type_in_current_scope(ty)
+        {
+            self.check_owned_object_cast(source_type.as_ref(), target, inner.span)?;
+        }
         if matches!(
             target_kind,
             TypeKind::Int | TypeKind::Float | TypeKind::Char | TypeKind::Bool
