@@ -37,7 +37,7 @@ module core.database.sqlite.native.l3_btree.record_compare;
 // compare; text: collation dispatch; blob: byte compare).
 // =============================================================================
 
-mount collections.{List, Map};
+mount collections.List;
 mount base.{Result, Ok, Err, Text, Maybe};
 mount core.database.sqlite.native.l2_record.record.{
     SerialType, StNull, StInt8, StInt16, StInt24, StInt32, StInt48, StInt64,
@@ -45,9 +45,8 @@ mount core.database.sqlite.native.l2_record.record.{
     serial_type_payload_size, decode_record_header, RecordError,
 };
 mount core.database.sqlite.native.l2_record.collation.{
-    CollationKind, Binary, Nocase, Rtrim, UserDefined, Collation,
-    CollationRegistry, UserCollationFn,
-    binary_cmp, nocase_cmp, rtrim_cmp,
+    CollationKind, Binary, Nocase, Rtrim, UserDefined,
+    CollationRegistry, compare_collated_text,
 };
 mount core.database.sqlite.native.l3_btree.comparator.{
     cmp_int64, cmp_bytes,
@@ -63,8 +62,8 @@ mount core.database.sqlite.native.l3_btree.comparator.{
 /// the per-column ordering for `ORDER BY col DESC` and for descending
 /// indices.
 public type RecordColumnSchema is {
-    collation: CollationKind,
-    desc: Bool,
+    public(in core.database.sqlite.native) collation: CollationKind,
+    public(in core.database.sqlite.native) desc: Bool,
 };
 
 /// A record's column schema — list of `RecordColumnSchema` in column order.
@@ -73,6 +72,16 @@ public type RecordColumnSchema is {
 public type RecordSchema is {
     columns: List<RecordColumnSchema>,
 };
+
+implement RecordSchema {
+    /// Missing column metadata uses SQLite's BINARY ascending default.
+    public(in core.database.sqlite.native) fn column_for(&self, index: Int) -> &RecordColumnSchema {
+        if index >= 0 && index < self.columns.len() {
+            return &self.columns[index];
+        }
+        &DEFAULT_COL_SCHEMA
+    }
+}
 
 /// Default-BINARY schema with `n` columns.  Used by callers that
 /// haven't propagated explicit collation (table-scan paths, sorter
@@ -250,26 +259,7 @@ fn cmp_text(
 ) -> Ordering {
     let a_text = bytes_to_text(a_buf, a_start, a_len);
     let b_text = bytes_to_text(b_buf, b_start, b_len);
-    let ord: Ordering = match coll {
-        Binary => binary_cmp(&a_text, &b_text),
-        Nocase => nocase_cmp(&a_text, &b_text),
-        Rtrim  => rtrim_cmp(&a_text, &b_text),
-        UserDefined(ref name) => {
-            // Look up the user-defined comparator fn in the registry
-            // and dispatch through it.  When the registry is absent
-            // OR the name is unknown OR no fn was registered, fall
-            // back to BINARY — matches SQLite's safety net for the
-            // "user dropped collation between prepare and step" race.
-            match registry {
-                Maybe.Some(r) => match r.user_fn_for(name) {
-                    Maybe.Some(cmp) => cmp(&a_text, &b_text),
-                    Maybe.None => binary_cmp(&a_text, &b_text),
-                },
-                Maybe.None => binary_cmp(&a_text, &b_text),
-            }
-        }
-    };
-    ord
+    compare_collated_text(coll, registry, &a_text, &b_text)
 }
 
 fn bytes_to_text(buf: &[Byte], start: Int, len: Int) -> Text {
@@ -392,19 +382,9 @@ public fn cmp_records_with_schema(
             return Result.Err(RcShortPayload("record b payload truncated".clone()));
         }
         // Schema column for this position — falls back to BINARY-asc.
-        let col = if i < schema.columns.len() {
-            &schema.columns[i]
-        } else {
-            &DEFAULT_COL_SCHEMA
-        };
+        let col = schema.column_for(i);
         let mut ord = cmp_one_column(&a_st, a_buf, a_off, &b_st, b_buf, b_off, col, registry);
-        if col.desc {
-            ord = match ord {
-                Less => Greater,
-                Equal => Equal,
-                Greater => Less,
-            };
-        }
+        if col.desc { ord = ord.reverse(); }
         match ord {
             Equal => {},
             _ => { return Result.Ok(ord); }
