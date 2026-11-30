@@ -7,7 +7,7 @@ use verum_ast::FileId;
 use verum_fast_parser::FastParser;
 use verum_vbc::codegen::{ItemFailurePolicy, VbcCodegen};
 
-fn execute(source: &str) -> verum_vbc::interpreter::InterpreterResult<verum_vbc::Value> {
+fn compile(source: &str) -> Result<verum_vbc::VbcModule, verum_vbc::codegen::CodegenError> {
     let memory = selected_stdlib::source_unit("base/memory.vr", "swap", 0);
     let intrinsics = selected_stdlib::source_unit(
         "intrinsics/memory.vr", "slice_len slice_split_at_mut", 1,
@@ -15,21 +15,95 @@ fn execute(source: &str) -> verum_vbc::interpreter::InterpreterResult<verum_vbc:
     let slice = selected_stdlib::source_unit(
         "collections/slice.vr", "[T].len [T].swap [T].reverse [T].split_at_mut", 2,
     );
+    let drop = selected_stdlib::source_unit("base/protocols.vr", "Drop", 3);
     let caller = FastParser::new().parse_module_str(
-        &format!("module array_dispatch_test;\n{source}"), FileId::new(4),
+        &format!("module array_dispatch_test;\n{source}"), FileId::new(5),
     ).expect("inline array grammar");
     let mut codegen = VbcCodegen::new();
     codegen.initialize();
-    let units = [&memory, &intrinsics, &slice, &caller];
-    codegen.collect_unit_declarations(&units).unwrap();
+    let units = [&memory, &intrinsics, &slice, &drop, &caller];
+    codegen.collect_unit_declarations(&units)?;
     codegen.resolve_pending_imports();
-    codegen.compile_unit_items(&units, ItemFailurePolicy::Strict).expect("inline array VBC");
-    let module = codegen.finalize_module().unwrap();
+    codegen.compile_unit_items(&units, ItemFailurePolicy::Strict)?;
+    codegen.finalize_module()
+}
+
+fn execute(source: &str) -> verum_vbc::interpreter::InterpreterResult<verum_vbc::Value> {
+    let module = compile(source).expect("inline array VBC");
     let wire = verum_vbc::serialize::serialize_module(&module).expect("inline array wire");
-    let module = verum_vbc::deserialize::deserialize_module_validated(&wire).expect("inline array roundtrip");
-    let entry = module.find_function_by_name("array_dispatch_test.probe").unwrap();
-    verum_vbc::interpreter::Interpreter::try_new_validated(verum_common::Shared::new(module).into_arc())?
-        .execute_function(entry)
+    let loaded = verum_vbc::deserialize::deserialize_module_validated(&wire).expect("inline array roundtrip");
+    let run = |module: verum_vbc::VbcModule| {
+        let entry = module.find_function_by_name("array_dispatch_test.probe").unwrap();
+        verum_vbc::interpreter::Interpreter::try_new_validated(verum_common::Shared::new(module).into_arc())?
+            .execute_function(entry)
+    };
+    let direct = run(module);
+    let restored = run(loaded);
+    assert_eq!(
+        direct.as_ref().map(|v| v.as_i64()).map_err(ToString::to_string),
+        restored.as_ref().map(|v| v.as_i64()).map_err(ToString::to_string),
+    );
+    restored
+}
+
+#[test]
+fn a_returned_array_is_evaluated_once_and_borrowed_with_the_chosen_method_access() {
+    let source = r#"
+        static mut CALLS: Int = 0;
+        type Factory is { first: Byte };
+        implement Factory {
+            fn finish(&self) -> [Byte; 2] {
+                unsafe { CALLS = CALLS + 1; };
+                [self.first, 17_u8]
+            }
+        }
+        implement [Byte] {
+            fn combine(&self) -> Int { self.len() * 10000 + (self[0] as Int) * 100 + (self[1] as Int) }
+            fn increment(&mut self) -> Int { self[1] = self[1] + 1_u8; self[1] as Int }
+        }
+        fn probe() -> Int {
+            let factory = Factory { first: 73_u8 };
+            let before = factory.finish().combine();
+            let next = factory.finish().increment();
+            before * 1000 + next * 10 + unsafe { CALLS }
+        }
+    "#;
+    assert_eq!(execute(source).unwrap().as_i64(), 27_317_182);
+}
+
+#[test]
+fn a_returned_array_projection_cannot_make_a_shared_field_writable() {
+    let source = r#"
+        type Field is { bytes: [Byte; 2] };
+        implement [Byte] { fn alter(&mut self) { self[0] = 1_u8; } }
+        fn read(holder: &Field) { holder.bytes.alter(); }
+    "#;
+    let error = compile(source).unwrap_err();
+    assert!(error.to_string().contains("mutable array method requires a writable receiver"), "{error}");
+}
+
+#[test]
+fn a_borrowed_array_temporary_destroys_each_owned_element_once_after_its_use() {
+    let source = r#"
+        mount core.base.protocols.Drop;
+        static mut DROPPED: Int = 0;
+        type affine Ticket is { stamp: Int };
+        implement Drop for Ticket {
+            fn drop(&mut self) { unsafe { DROPPED = DROPPED * 10 + self.stamp; } }
+        }
+        fn tickets() -> [Ticket; 2] { [Ticket { stamp: 4 }, Ticket { stamp: 7 }] }
+        implement [Ticket] { fn ticket(&self, fail: Bool) -> &Ticket { assert(!fail); &self[0] } }
+        fn use_ticket(value: &Ticket) -> Int { value.stamp * 1000 + unsafe { DROPPED } }
+        fn inspect(fail: Bool) -> Int { use_ticket(tickets().ticket(fail)) }
+        fn probe() -> Int {
+            let observed = inspect(false);
+            if observed != 4000 || unsafe { DROPPED } != 74 { return -1; }
+            unsafe { DROPPED = 0; };
+            let refused = try { inspect(true); false } recover |_| { true };
+            if refused { observed + unsafe { DROPPED } } else { -2 }
+        }
+    "#;
+    assert_eq!(execute(source).unwrap().as_i64(), 4074);
 }
 
 #[test]

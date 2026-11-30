@@ -880,6 +880,7 @@ impl super::VbcCodegen {
         let declared = declared.map(|ty| self.local_drop_declaration(ty));
         if let Some(ty) = declared.as_ref()
             && (matches!(ty, TypeRef::Reference { .. } | TypeRef::Tuple(_) | TypeRef::Generic(_))
+                || ty.fixed_array_parts().is_some()
                 || matches!(ty, TypeRef::Concrete(base)
                     if crate::drop_plan::builtin_drop_plan(*base).is_some())
                 || matches!(ty, TypeRef::Concrete(base) | TypeRef::Instantiated { base, .. }
@@ -907,14 +908,10 @@ impl super::VbcCodegen {
         }
     }
 
-    /// A read-only operation borrows places. A separately evaluated temporary
-    /// retains cleanup from its captured source declaration after the read.
-    /// Register recycling alone neither transfers nor retires that ownership.
-    pub(super) fn retire_observed_operand(
-        &mut self, expr: &verum_ast::Expr, reg: Reg, declared: Option<&TypeRef>,
-    ) {
+    /// An observation borrows an existing place. A fresh value owns its storage.
+    pub(super) fn observation_owns_temporary(&self, expr: &verum_ast::Expr, reg: Reg) -> bool {
         use verum_ast::{ExprKind, UnOp};
-        if self.ctx.registers.is_local_register(reg) { return; }
+        if self.ctx.registers.is_local_register(reg) { return false; }
         let mut expr = Self::normalized_place(expr);
         // An observation of a persistent cell through a transparent scope
         // still borrows that cell. Its MOV out of the scope creates no owner.
@@ -929,7 +926,16 @@ impl super::VbcCodegen {
             && matches!(&Self::normalized_place(expr).kind,
             ExprKind::Field { .. } | ExprKind::TupleIndex { .. } | ExprKind::Index { .. }
                 | ExprKind::Unary { op: UnOp::Deref, .. });
-        if !named && !projection && let Some(declared) = declared {
+        !named && !projection
+    }
+
+    /// A separately evaluated temporary retains cleanup from its source
+    /// declaration after the read. Recycling its register cannot retire it.
+    pub(super) fn retire_observed_operand(
+        &mut self, expr: &verum_ast::Expr, reg: Reg, declared: Option<&TypeRef>,
+    ) {
+        if self.ctx.registers.is_local_register(reg) { return; }
+        if self.observation_owns_temporary(expr, reg) && let Some(declared) = declared {
             self.emit_local_drop(reg, Some(declared));
         }
         self.ctx.free_temp(reg);

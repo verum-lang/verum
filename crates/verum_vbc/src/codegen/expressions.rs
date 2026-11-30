@@ -13374,55 +13374,92 @@ impl VbcCodegen {
         // receiver's type supplies the element and extent. Its producer alone
         // can establish a packed stride for the view.
         let array_receiver = Self::normalized_place(receiver);
-        if let ExprKind::Path(path) = &array_receiver.kind
-            && let [PathSegment::Name(name)] = path.segments.as_slice()
-            && let Some(binding) = self.ctx.lookup_var(&name.name)
-            && let Some(declaration) = self.ctx.registers.value_uses.captured_declaration(binding)
-            && let crate::types::TypeRef::Array { element, length: count } = &declaration
+        let binding_name = Self::named_place_binding(array_receiver);
+        let declaration = if let Some(binding_name) = binding_name {
+            self.ctx.lookup_var(binding_name)
+                .and_then(|binding| self.ctx.registers.value_uses.captured_declaration(binding))
+        } else if matches!(array_receiver.kind,
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Field { .. }
+            | ExprKind::Index { .. } | ExprKind::TupleIndex { .. } | ExprKind::Array(_)
+            | ExprKind::Block(_) | ExprKind::If { .. } | ExprKind::Match { .. })
         {
-            let stride = self.ctx.get_typed_array_elem_size(&name.name);
+            self.source_expression_declaration(array_receiver, None, 0)
+                .and_then(|ty| self.expand_declared_alias(ty))
+        } else { None };
+        if let Some(declaration) = declaration
+            && let Some((element, count)) = declaration.fixed_array_parts()
+        {
+            let stride = binding_name.and_then(|name| self.ctx.get_typed_array_elem_size(name));
             let array_method = self.structural_receiver_method_key(&declaration, method.name.as_str(), args.len() + 1)?;
-            let slice_type = crate::types::TypeRef::Slice(element.clone());
-            let slice_method = array_method.is_none()
-                && self.structural_receiver_method_key(&slice_type, method.name.as_str(), args.len() + 1)?.is_some();
+            let slice_type = crate::types::TypeRef::Slice(Box::new(element.clone()));
+            let slice_method = if array_method.is_none() {
+                self.structural_receiver_method_key(&slice_type, method.name.as_str(), args.len() + 1)?
+            } else { None };
             // An already-adjusted array receiver has no packed producer in its
             // temporary binding. Dispatch its exact array implementation once.
-            if stride.is_some() || slice_method {
+            if stride.is_some() || slice_method.is_some() {
+                let scope = Some(&self.ctx.current_generic_param_ids);
                 let (target, semantic) = if array_method.is_some() {
-                    let name = self.scoped_callable_type_name(&declaration, Some(&self.ctx.current_generic_param_ids))
+                    let name = self.scoped_callable_type_name(&declaration, scope)
                         .ok_or_else(|| CodegenError::internal("selected array receiver lost its declaration"))?;
                     (name.to_string(), declaration.clone())
                 } else {
-                    let target = self.ctx.array_element_type_name(name.name.as_str())
-                        .map_or_else(|| "Slice".to_string(), |element| format!("Slice<{element}>"));
+                    let target = self.scoped_callable_type_name(element, scope)
+                        .map_or_else(|| "Slice".to_string(), |name| format!("Slice<{name}>"));
                     (target, slice_type)
                 };
-                let value = self.compile_expr(array_receiver)?
-                    .or_internal("fixed-array receiver has no value")?;
+                let writable = || match binding_name {
+                    Some(name) => self.ctx.lookup_var(name).is_some_and(|binding| binding.is_mutable),
+                    None => self.mutable_projection_place(array_receiver, 0),
+                };
+                let mutable = match array_method.or(slice_method) {
+                    Some(key) => {
+                        let method = self.receiver_specialization(&key, Some(&semantic), args.len() + 1, None)?
+                            .or_else(|| self.ctx.lookup_qualified_function(&key))
+                            .ok_or_else(|| CodegenError::internal("selected receiver lost its method"))?;
+                        method.takes_self_mut_ref
+                    }
+                    // Built-in operations without a source method retain the original place's access.
+                    None => writable(),
+                };
+                if mutable && !writable() {
+                    return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                        "mutable array method requires a writable receiver".into()), receiver.span));
+                }
+                let mut value = self.compile_expr(array_receiver)?.or_internal("fixed-array receiver has no value")?;
+                let unwind = if self.observation_owns_temporary(array_receiver, value) {
+                    // A slice method can return a borrow. Keep the original array
+                    // alive in the caller's scope and destroy its elements there.
+                    let name = self.ctx.new_label("$array_receiver_owner");
+                    let owner = self.ctx.define_var(&name, false);
+                    let discipline = self.value_resource_discipline(&declaration);
+                    self.ctx.registers.value_uses.set_type(owner, declaration.clone(), discipline);
+                    self.ctx.emit_transferring_value(owner, value);
+                    self.ctx.free_temp(value);
+                    value = owner;
+                    self.declaration_requires_drop(element)
+                        .then(|| self.begin_initialized_unwind([owner].into_iter().collect()))
+                } else { None };
                 let start = self.ctx.alloc_temp();
                 self.ctx.emit(Instruction::LoadSmallI { dst: start, value: 0 });
                 let length = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::LoadI { dst: length, value: i64::try_from(*count)
-                    .map_err(|_| CodegenError::internal("array extent exceeds the slice length range"))? });
-                let slice = self.ctx.alloc_temp();
-                let mut operands = verum_common::List::<u8>::new().into();
-                for reg in [slice, value, start, length] {
-                    Self::write_reg(&mut operands, reg.0);
-                }
-                if let Some(stride) = stride {
-                    Self::write_reg(&mut operands, stride as u16);
-                }
-                self.ctx.emit(Instruction::CbgrExtended {
-                    sub_op: crate::instruction::CbgrSubOpcode::RefSlice as u8,
-                    operands,
+                self.ctx.emit(match count {
+                    crate::types::ArrayExtent::Known(n) => Instruction::LoadI { dst: length, value: i64::try_from(n)
+                        .map_err(|_| CodegenError::internal("array extent exceeds the slice length range"))? },
+                    crate::types::ArrayExtent::Parameter(n) => Instruction::LoadT { dst: length, type_ref: crate::types::TypeRef::Generic(n) },
                 });
-                self.ctx.free_temp(value);
+                let slice = self.emit_slice_projection(value, start, length, stride.unwrap_or(0) as u16, mutable);
                 self.ctx.free_temp(start);
                 self.ctx.free_temp(length);
-                return self.compile_method_on_adjusted_value(
+                let result = self.compile_method_on_adjusted_value(
                     slice, &target, Some(semantic), receiver.span,
                     method, args, resolved_target, type_args, false,
                 );
+                if let Some(unwind) = unwind {
+                    self.end_local_unwind(unwind, [(value, declaration)].into_iter().collect());
+                }
+                self.ctx.free_temp(value);
+                return result;
             }
         }
 
