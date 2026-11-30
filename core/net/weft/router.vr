@@ -17,7 +17,7 @@ mount core.collections.map.{Map};
 mount core.collections.list.{List};
 mount core.net.http.{Method, Response};
 mount core.net.weft.handler.{WeftRequest, Handler};
-mount core.net.weft.error.{WeftError};
+mount core.net.weft.error.{WeftError, IntoResponse};
 
 type Segment is
     | Static(Text)
@@ -25,7 +25,7 @@ type Segment is
     | Wildcard(Text);
 
 fn parse_pattern(pattern: &Text) -> Result<List<Segment>, Text> {
-    let mut out = List.new();
+    let mut out: List<Segment> = List.new();
     if !pattern.starts_with("/") {
         return Result.Err(f"route pattern must start with '/': {pattern}");
     }
@@ -62,8 +62,29 @@ fn parse_pattern(pattern: &Text) -> Result<List<Segment>, Text> {
     Result.Ok(out)
 }
 
+/// A registered handler. Direct matching returns a shared reference to it.
+public type RouteHandler is { call: async fn(WeftRequest) -> Result<Response, WeftError> };
+
+implement Handler for RouteHandler {
+    type Error = WeftError;
+
+    async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
+        (self.call)(req).await
+    }
+}
+
+fn route_handler<H: Handler + 'static>(handler: H) -> RouteHandler {
+    let call: async fn(WeftRequest) -> Result<Response, WeftError> = async |req: WeftRequest| {
+        match handler.handle(req).await {
+            Result.Ok(response) => Result.Ok(response),
+            Result.Err(error) => error.into_route_result(),
+        }
+    };
+    RouteHandler { call: call }
+}
+
 type Node is {
-    handlers: Map<Text, Heap<dyn Handler>>,
+    handlers: Map<Text, Int>,
     static_children: Map<Text, Heap<Node>>,
     param_child: Maybe<ParamEdge>,
     wildcard_child: Maybe<WildcardEdge>,
@@ -76,7 +97,7 @@ type ParamEdge is {
 
 type WildcardEdge is {
     name: Text,
-    handlers: Map<Text, Heap<dyn Handler>>,
+    handlers: Map<Text, Int>,
 };
 
 implement Node {
@@ -102,7 +123,8 @@ type NestedEntry is {
 /// implements Handler.
 public type Router is {
     root: Heap<Node>,
-    fallback: Maybe<Heap<dyn Handler>>,
+    handlers: List<RouteHandler>,
+    fallback: Maybe<RouteHandler>,
     nested: List<NestedEntry>,
 };
 
@@ -110,6 +132,7 @@ implement Router {
     public fn new() -> Router {
         Router {
             root: Heap.new(Node.new()),
+            handlers: List.new(),
             fallback: Maybe.None,
             nested: List.new(),
         }
@@ -124,7 +147,14 @@ implement Router {
         match parse_pattern(&pattern) {
             Result.Err(msg) => panic(f"Router.route: {msg}"),
             Result.Ok(segments) => {
-                insert_route(&mut self.root, &segments, 0, method, Heap.new(handler));
+                let next = self.handlers.len();
+                let slot = insert_route(&mut *self.root, &segments, 0, method, next);
+                let stored = route_handler(handler);
+                if slot == next {
+                    self.handlers.push(stored);
+                } else {
+                    self.handlers[slot] = stored;
+                }
             }
         }
         self
@@ -147,7 +177,7 @@ implement Router {
     }
 
     public fn fallback<H: Handler + 'static>(mut self, handler: H) -> Router {
-        self.fallback = Maybe.Some(Heap.new(handler));
+        self.fallback = Maybe.Some(route_handler(handler));
         self
     }
 
@@ -178,19 +208,20 @@ implement Router {
         self
     }
 
+    /// Find a handler and populate the request's captured path parameters.
     public fn match_request(&self, req: &mut WeftRequest)
-        -> Maybe<&Heap<dyn Handler>>
+        -> Maybe<&RouteHandler>
     {
         let segments = split_path(&req.path);
         let method_key = req.method.as_str();
         let mut captured: Map<Text, Text> = Map.new();
         let found = match_node(&*self.root, &segments, 0, &method_key, &mut captured);
         match found {
-            Maybe.Some(h) => {
+            Maybe.Some(slot) => {
                 for (k, v) in captured.iter() {
                     req.path_params.insert(k.clone(), v.clone());
                 }
-                Maybe.Some(h)
+                Maybe.Some(&self.handlers[slot])
             }
             Maybe.None => Maybe.None,
         }
@@ -242,7 +273,7 @@ fn strip_prefix(path: &Text, prefix: &Text) -> Maybe<Text> {
 }
 
 fn split_path(path: &Text) -> List<Text> {
-    let mut segs = List.new();
+    let mut segs: List<Text> = List.new();
     if path.is_empty() || path == "/" {
         return segs;
     }
@@ -257,28 +288,32 @@ fn split_path(path: &Text) -> List<Text> {
     segs
 }
 
+fn route_slot(routes: &mut Map<Text, Int>, method: Text, next: Int) -> Int {
+    match routes.get_key_value(&method) {
+        Maybe.Some((_, current)) => *current,
+        Maybe.None => { routes.insert(method, next); next },
+    }
+}
+
 fn insert_route(
     node: &mut Node,
     segments: &List<Segment>,
     idx: Int,
     method: Method,
-    handler: Heap<dyn Handler>,
-) {
+    handler_slot: Int,
+) -> Int {
     if idx >= segments.len() {
-        node.handlers.insert(method.as_str(), handler);
-        return;
+        return route_slot(&mut node.handlers, method.as_str(), handler_slot);
     }
     match &segments[idx] {
         Segment.Static(lit) => {
-            let child = match node.static_children.get_mut(lit) {
-                Maybe.Some(n) => n,
-                Maybe.None => {
-                    node.static_children.insert(lit.clone(), Heap.new(Node.new()));
-                    node.static_children.get_mut(lit)
-                        .expect("Router insert_route: just inserted lit above — get_mut is_some")
-                }
-            };
-            insert_route(&mut **child, segments, idx + 1, method, handler);
+            if node.static_children.get_key_value(lit).is_none() {
+                node.static_children.insert(lit.clone(), Heap.new(Node.new()));
+            }
+            match node.static_children.get_mut_by_owned_key(lit.clone()) {
+                Maybe.Some(child) => insert_route(child.as_mut(), segments, idx + 1, method, handler_slot),
+                Maybe.None => unreachable("static route child must exist after insertion"),
+            }
         }
         Segment.Param(name) => {
             let edge = match &mut node.param_child {
@@ -300,40 +335,41 @@ fn insert_route(
                     }
                 }
             };
-            insert_route(&mut *edge.node, segments, idx + 1, method, handler);
+            insert_route(&mut *edge.node, segments, idx + 1, method, handler_slot)
         }
         Segment.Wildcard(name) => {
-            let mut existing = match &node.wildcard_child {
-                Maybe.Some(wc) => {
-                    if wc.name != *name {
-                        panic(f"Router.route: conflicting wildcard names {wc.name} vs {name}");
+            if node.wildcard_child.is_none() {
+                node.wildcard_child = Maybe.Some(WildcardEdge {
+                    name: name.clone(),
+                    handlers: Map.new(),
+                });
+            }
+            match &mut node.wildcard_child {
+                Maybe.Some(edge) => {
+                    if edge.name != *name {
+                        panic(f"Router.route: conflicting wildcard names {edge.name} vs {name}");
                     }
-                    wc.handlers.clone()
+                    route_slot(&mut edge.handlers, method.as_str(), handler_slot)
                 }
-                Maybe.None => Map.new(),
-            };
-            existing.insert(method.as_str(), handler);
-            node.wildcard_child = Maybe.Some(WildcardEdge {
-                name: name.clone(),
-                handlers: existing,
-            });
+                Maybe.None => unreachable("wildcard route edge must exist after insertion"),
+            }
         }
     }
 }
 
-fn match_node<'a>(
-    node: &'a Node,
+fn match_node(
+    node: &Node,
     segments: &List<Text>,
     idx: Int,
     method: &Text,
     captured: &mut Map<Text, Text>,
-) -> Maybe<&'a Heap<dyn Handler>> {
+) -> Maybe<Int> {
     if idx >= segments.len() {
-        return node.handlers.get(method);
+        return node.handlers.get(method.clone());
     }
     let seg = &segments[idx];
 
-    if let Maybe.Some(child) = node.static_children.get(seg) {
+    if let Maybe.Some((_, child)) = node.static_children.get_key_value(seg) {
         if let Maybe.Some(h) = match_node(&**child, segments, idx + 1, method, captured) {
             return Maybe.Some(h);
         }
@@ -341,14 +377,13 @@ fn match_node<'a>(
 
     if let Maybe.Some(edge) = &node.param_child {
         let name = edge.name.clone();
-        let prev = captured.get(&name).cloned();
-        captured.insert(name.clone(), seg.clone());
+        let prev = captured.insert(name.clone(), seg.clone());
         if let Maybe.Some(h) = match_node(&*edge.node, segments, idx + 1, method, captured) {
             return Maybe.Some(h);
         }
         match prev {
             Maybe.Some(v) => { captured.insert(name, v); }
-            Maybe.None    => { captured.remove(&name); }
+            Maybe.None    => { captured.remove(name); }
         }
     }
 
@@ -360,7 +395,7 @@ fn match_node<'a>(
             joined.push(s);
         }
         captured.insert(wc.name.clone(), joined.into_text());
-        return wc.handlers.get(method);
+        return wc.handlers.get(method.clone());
     }
 
     Maybe.None

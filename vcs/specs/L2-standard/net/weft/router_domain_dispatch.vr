@@ -1,0 +1,104 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @description: Preserve domain responses, framework errors and fallback through real route lookups.
+
+module verify_weft_router;
+mount core.collections.List;
+mount core.net.http.{Headers, Method, Response, StatusCode};
+mount core.net.weft.error.{IntoResponse, WeftError};
+mount core.net.weft.handler.{Handler, WeftRequest};
+mount core.net.weft.router.Router;
+
+type DomainA is { code: Int };
+type DomainB is { code: Int };
+
+implement IntoResponse for DomainA {
+    fn into_response(self) -> Response {
+        Response.new(StatusCode.new(self.code)).body([17_u8])
+    }
+}
+implement IntoResponse for DomainB {
+    fn into_response(self) -> Response {
+        Response.new(StatusCode.new(self.code)).body([99_u8])
+    }
+}
+type First is { code: Int };
+type Second is { code: Int };
+type Slow is {};
+implement Handler for First {
+    type Error = DomainA;
+    async fn handle(&self, req: WeftRequest) -> Result<Response, DomainA> {
+        Result.Err(DomainA { code: self.code })
+    }
+}
+implement Handler for Second {
+    type Error = DomainB;
+    async fn handle(&self, req: WeftRequest) -> Result<Response, DomainB> {
+        Result.Err(DomainB { code: self.code })
+    }
+}
+implement Handler for Slow {
+    type Error = WeftError;
+    async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
+        Result.Err(WeftError.Timeout)
+    }
+}
+fn request(path: Text) -> WeftRequest {
+    WeftRequest.new(Method.Get, path, Maybe.None, Headers.new(), [])
+}
+fn matches(response: Response, status: Int, byte: Byte) -> Bool {
+    let b = response.body_bytes();
+    response.status_code().code() == status && b.len() == 1 && b[0] == byte
+}
+
+async fn probe_domains() -> Int {
+    let routes = Router.new().get("/".clone(), First { code: 409 })
+        .get("/other".clone(), Second { code: 422 })
+        .get("/slow".clone(), Slow {});
+    match routes.dispatch(request("/".clone())).await {
+        Result.Ok(response) => { if !matches(response, 409, 17_u8) { return 0; } },
+        Result.Err(_) => return 0,
+    }
+    match routes.dispatch(request("/other".clone())).await {
+        Result.Ok(response) => { if !matches(response, 422, 99_u8) { return 0; } },
+        Result.Err(_) => return 0,
+    }
+    match routes.dispatch(request("/slow".clone())).await {
+        Result.Err(WeftError.Timeout) => {}, _ => return 0,
+    }
+    match routes.dispatch(request("/absent".clone())).await {
+        Result.Err(WeftError.RouteNotFound) => 1, _ => 0,
+    }
+}
+
+async fn probe_replacement_and_fallback() -> Int {
+    let routes = Router.new().get("/".clone(), First { code: 409 })
+        .get("/".clone(), Second { code: 418 })
+        .fallback(First { code: 429 });
+    match routes.dispatch(request("/".clone())).await {
+        Result.Ok(response) => { if !matches(response, 418, 99_u8) { return 0; } },
+        Result.Err(_) => return 0,
+    }
+    match routes.dispatch(request("/other".clone())).await {
+        Result.Ok(response) => { if matches(response, 429, 17_u8) { 1 } else { 0 } },
+        Result.Err(_) => 0,
+    }
+}
+async fn probe_direct_match() -> Int {
+    let routes = Router.new().get("/".clone(), First { code: 418 });
+    let mut req = request("/".clone());
+    let matched: Maybe<&core.net.weft.router.RouteHandler> = routes.match_request(&mut req);
+    match matched {
+        Maybe.Some(handler) => match handler.handle(req).await {
+            Result.Ok(response) => { if matches(response, 418, 17_u8) { 1 } else { 0 } },
+            Result.Err(_) => 0,
+        },
+        Maybe.None => 0,
+    }
+}
+
+async fn main() -> Int {
+    if probe_domains().await == 1 && probe_replacement_and_fallback().await == 1 && probe_direct_match().await == 1 { 0 } else { 41 }
+}
