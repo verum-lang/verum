@@ -24,6 +24,7 @@
 module core.term.raw.termios;
 
 mount core.sys.{FileDesc, OSError};
+mount core.collections.list.List;
 mount core.io.{Read, Write, IoResult, StreamError, IoErrorKind};
 mount super.{TerminalMode, TermiosState, TerminalSize, RawTerminal, CursorShape};
 mount super.escape.{EscapeWriter, ClearMode};
@@ -371,7 +372,11 @@ implement RawTerminal for PosixTerminal {
 // =============================================================================
 
 implement EscapeWriter for PosixTerminal {
-    fn write_csi(&mut self, params: &[Int], final_byte: Byte) -> IoResult<()> {
+    fn write_sequence(&mut self, sequence: Text) -> IoResult<()> {
+        self.write_str(&sequence)
+    }
+
+    fn write_csi(&mut self, params: List<Int>, final_byte: Byte) -> IoResult<()> {
         self.write_str("\x1b[")?;
         for i in 0..params.len() {
             if i > 0 {
@@ -387,18 +392,18 @@ implement EscapeWriter for PosixTerminal {
         Result.Ok(())
     }
 
-    fn write_osc(&mut self, code: Int, data: &Text) -> IoResult<()> {
+    fn write_osc(&mut self, code: Int, data: Text) -> IoResult<()> {
         // ESC ] code ; data ST
         self.write_str(f"\x1b]{code};")?;
-        self.write_str(data)?;
+        self.write_str(&data)?;
         self.write_str("\x1b\\")?;
         Result.Ok(())
     }
 
-    fn write_dcs(&mut self, data: &Text) -> IoResult<()> {
+    fn write_dcs(&mut self, data: Text) -> IoResult<()> {
         // ESC P data ST
         self.write_str("\x1bP")?;
-        self.write_str(data)?;
+        self.write_str(&data)?;
         self.write_str("\x1b\\")?;
         Result.Ok(())
     }

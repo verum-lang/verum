@@ -31,7 +31,7 @@ mount super.escape.EscapeWriter;
 /// Encodes the text as base64 and sends: OSC 52 ; c ; <base64> ST
 public fn clipboard_set(writer: &mut (dyn EscapeWriter), text: &Text) -> IoResult<()> {
     let encoded = base64_encode(text.as_bytes());
-    writer.write_osc(52, &f"c;{encoded}")
+    writer.write_osc(52, f"c;{encoded}")
 }
 
 /// Request clipboard contents via OSC 52.

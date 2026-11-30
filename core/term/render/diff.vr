@@ -21,7 +21,7 @@ mount super.super.raw.EscapeWriter;
 mount super.super.style.{Style, Color, Modifier};
 mount super.super.style.profile.{ColorProfile, adapt_color};
 
-const RESET_SGR: [Int; 1] = [0];
+const RESET_SGR: Int = 0;
 
 /// Compute and write the minimal set of escape sequences
 /// to transition from `prev` state to `next`.
@@ -67,10 +67,10 @@ public fn flush_diff(
             if cursor_x != x || cursor_y != y {
                 if cursor_y == y && x > cursor_x {
                     // Any forward horizontal movement — one CUF sequence
-                    writer.write_csi(&[x - cursor_x], 'C' as Byte)?;
+                    writer.write_csi([x - cursor_x], 'C' as Byte)?;
                 } else if cursor_y == y && (cursor_x - x) > 0 {
                     // Any backward horizontal movement — one CUB sequence
-                    writer.write_csi(&[cursor_x - x], 'D' as Byte)?;
+                    writer.write_csi([cursor_x - x], 'D' as Byte)?;
                 } else {
                     // Absolute positioning (different row or uninitialised)
                     writer.move_to(x, y)?;
@@ -91,7 +91,7 @@ public fn flush_diff(
     }
 
     // Reset style
-    writer.write_csi(&RESET_SGR, 'm' as Byte)?;
+    writer.write_csi([RESET_SGR], 'm' as Byte)?;
 
     // End synchronized output
     writer.end_sync()?;
@@ -121,7 +121,7 @@ fn emit_style_diff(
     let need_reset = !old_mods.difference(new_mods).is_empty();
 
     if need_reset {
-        writer.write_csi(&RESET_SGR, 'm' as Byte)?;
+        writer.write_csi([RESET_SGR], 'm' as Byte)?;
     }
 
     // Foreground
@@ -130,7 +130,7 @@ fn emit_style_diff(
             Maybe.Some(fg) => emit_color(writer, adapt_color(fg, profile), true)?,
             Maybe.None => {
                 if !need_reset {
-                    writer.write_csi(&[39], 'm' as Byte)?;  // Default fg
+                    writer.write_csi([39], 'm' as Byte)?;  // Default fg
                 }
             }
         }
@@ -142,7 +142,7 @@ fn emit_style_diff(
             Maybe.Some(bg) => emit_color(writer, adapt_color(bg, profile), false)?,
             Maybe.None => {
                 if !need_reset {
-                    writer.write_csi(&[49], 'm' as Byte)?;  // Default bg
+                    writer.write_csi([49], 'm' as Byte)?;  // Default bg
                 }
             }
         }
@@ -152,12 +152,12 @@ fn emit_style_diff(
     if old_underline != new_underline || need_reset {
         match new_underline {
             Maybe.Some(Color.TrueColor(rgb)) => {
-                writer.write_csi(&[58, 2, rgb.r as Int, rgb.g as Int, rgb.b as Int], 'm' as Byte)?;
+                writer.write_csi([58, 2, rgb.r as Int, rgb.g as Int, rgb.b as Int], 'm' as Byte)?;
             }
             Maybe.Some(_) => {}  // Non-RGB underline colors not widely supported
             Maybe.None => {
                 if !need_reset {
-                    writer.write_csi(&[59], 'm' as Byte)?;  // Default underline color
+                    writer.write_csi([59], 'm' as Byte)?;  // Default underline color
                 }
             }
         }
@@ -179,26 +179,26 @@ public fn write_color(writer: &mut (dyn EscapeWriter), color: &Color, is_fg: Boo
 fn emit_color(writer: &mut (dyn EscapeWriter), color: Color, is_fg: Bool) -> IoResult<()> {
     let base = if is_fg { 30 } else { 40 };
     match color {
-        Reset => writer.write_csi(&[if is_fg { 39 } else { 49 }], 'm' as Byte),
-        Black => writer.write_csi(&[base + 0], 'm' as Byte),
-        DarkRed => writer.write_csi(&[base + 1], 'm' as Byte),
-        DarkGreen => writer.write_csi(&[base + 2], 'm' as Byte),
-        DarkYellow => writer.write_csi(&[base + 3], 'm' as Byte),
-        DarkBlue => writer.write_csi(&[base + 4], 'm' as Byte),
-        DarkMagenta => writer.write_csi(&[base + 5], 'm' as Byte),
-        DarkCyan => writer.write_csi(&[base + 6], 'm' as Byte),
-        Grey => writer.write_csi(&[base + 7], 'm' as Byte),
-        DarkGrey => writer.write_csi(&[base + 60], 'm' as Byte),
-        Red => writer.write_csi(&[base + 61], 'm' as Byte),
-        Green => writer.write_csi(&[base + 62], 'm' as Byte),
-        Yellow => writer.write_csi(&[base + 63], 'm' as Byte),
-        Blue => writer.write_csi(&[base + 64], 'm' as Byte),
-        Magenta => writer.write_csi(&[base + 65], 'm' as Byte),
-        Cyan => writer.write_csi(&[base + 66], 'm' as Byte),
-        White => writer.write_csi(&[base + 67], 'm' as Byte),
-        Ansi256(n) => writer.write_csi(&[if is_fg { 38 } else { 48 }, 5, n], 'm' as Byte),
+        Reset => writer.write_csi([if is_fg { 39 } else { 49 }], 'm' as Byte),
+        Black => writer.write_csi([base + 0], 'm' as Byte),
+        DarkRed => writer.write_csi([base + 1], 'm' as Byte),
+        DarkGreen => writer.write_csi([base + 2], 'm' as Byte),
+        DarkYellow => writer.write_csi([base + 3], 'm' as Byte),
+        DarkBlue => writer.write_csi([base + 4], 'm' as Byte),
+        DarkMagenta => writer.write_csi([base + 5], 'm' as Byte),
+        DarkCyan => writer.write_csi([base + 6], 'm' as Byte),
+        Grey => writer.write_csi([base + 7], 'm' as Byte),
+        DarkGrey => writer.write_csi([base + 60], 'm' as Byte),
+        Red => writer.write_csi([base + 61], 'm' as Byte),
+        Green => writer.write_csi([base + 62], 'm' as Byte),
+        Yellow => writer.write_csi([base + 63], 'm' as Byte),
+        Blue => writer.write_csi([base + 64], 'm' as Byte),
+        Magenta => writer.write_csi([base + 65], 'm' as Byte),
+        Cyan => writer.write_csi([base + 66], 'm' as Byte),
+        White => writer.write_csi([base + 67], 'm' as Byte),
+        Ansi256(n) => writer.write_csi([if is_fg { 38 } else { 48 }, 5, n], 'm' as Byte),
         TrueColor(rgb) => writer.write_csi(
-            &[if is_fg { 38 } else { 48 }, 2, rgb.r as Int, rgb.g as Int, rgb.b as Int],
+            [if is_fg { 38 } else { 48 }, 2, rgb.r as Int, rgb.g as Int, rgb.b as Int],
             'm' as Byte,
         ),
         FromHsl(hsl) => {
@@ -210,17 +210,17 @@ fn emit_color(writer: &mut (dyn EscapeWriter), color: Color, is_fg: Bool) -> IoR
 
 /// Write modifier SGR codes.
 public fn write_modifiers(writer: &mut (dyn EscapeWriter), mods: Modifier) -> IoResult<()> {
-    if mods.contains(Modifier.BOLD) { writer.write_csi(&[1], 'm' as Byte)?; }
-    if mods.contains(Modifier.DIM) { writer.write_csi(&[2], 'm' as Byte)?; }
-    if mods.contains(Modifier.ITALIC) { writer.write_csi(&[3], 'm' as Byte)?; }
-    if mods.contains(Modifier.UNDERLINED) { writer.write_csi(&[4], 'm' as Byte)?; }
-    if mods.contains(Modifier.SLOW_BLINK) { writer.write_csi(&[5], 'm' as Byte)?; }
-    if mods.contains(Modifier.RAPID_BLINK) { writer.write_csi(&[6], 'm' as Byte)?; }
-    if mods.contains(Modifier.REVERSED) { writer.write_csi(&[7], 'm' as Byte)?; }
-    if mods.contains(Modifier.HIDDEN) { writer.write_csi(&[8], 'm' as Byte)?; }
-    if mods.contains(Modifier.CROSSED_OUT) { writer.write_csi(&[9], 'm' as Byte)?; }
-    if mods.contains(Modifier.OVERLINED) { writer.write_csi(&[53], 'm' as Byte)?; }
-    if mods.contains(Modifier.DOUBLE_UNDERLINED) { writer.write_csi(&[21], 'm' as Byte)?; }
-    if mods.contains(Modifier.CURLY_UNDERLINED) { writer.write_csi(&[4, 3], 'm' as Byte)?; }
+    if mods.contains(Modifier.BOLD) { writer.write_csi([1], 'm' as Byte)?; }
+    if mods.contains(Modifier.DIM) { writer.write_csi([2], 'm' as Byte)?; }
+    if mods.contains(Modifier.ITALIC) { writer.write_csi([3], 'm' as Byte)?; }
+    if mods.contains(Modifier.UNDERLINED) { writer.write_csi([4], 'm' as Byte)?; }
+    if mods.contains(Modifier.SLOW_BLINK) { writer.write_csi([5], 'm' as Byte)?; }
+    if mods.contains(Modifier.RAPID_BLINK) { writer.write_csi([6], 'm' as Byte)?; }
+    if mods.contains(Modifier.REVERSED) { writer.write_csi([7], 'm' as Byte)?; }
+    if mods.contains(Modifier.HIDDEN) { writer.write_csi([8], 'm' as Byte)?; }
+    if mods.contains(Modifier.CROSSED_OUT) { writer.write_csi([9], 'm' as Byte)?; }
+    if mods.contains(Modifier.OVERLINED) { writer.write_csi([53], 'm' as Byte)?; }
+    if mods.contains(Modifier.DOUBLE_UNDERLINED) { writer.write_csi([21], 'm' as Byte)?; }
+    if mods.contains(Modifier.CURLY_UNDERLINED) { writer.write_csi([4, 3], 'm' as Byte)?; }
     Result.Ok(())
 }
