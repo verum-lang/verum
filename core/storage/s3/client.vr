@@ -44,21 +44,17 @@ module core.storage.s3.client;
 
 mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
 mount collections.{List, Map};
-mount core.encoding.hex.{encode as hex_encode};
 mount core.net.http.{Headers, HttpClient, Method, Request, Response};
-mount core.net.url.percent_encode;
-mount core.hash.crypto.sha256.{Sha256, digest};
-mount time.system_time.epoch_seconds;
+mount core.net.url.{Url, percent_decode};
 mount time.rfc3339.{Rfc3339Time};
 
 mount core.storage.types.{
     ObjectStore, StorageError, ObjectMetadata, UserMetadata,
     PutOptions, GetOptions, ListOptions, ListPage,
     PresignOptions, PresignMethod,
-    put_options_default, get_options_default,
 };
 mount core.storage.s3.signing.{
-    AwsCredentials, sign_request, presign as sigv4_presign,
+    AwsCredentials, sign_request, presign as sigv4_presign, canonical_path, canonical_query_string,
 };
 
 // =============================================================================
@@ -76,7 +72,6 @@ public type S3Config is {
     /// Use path-style addressing (`<endpoint>/<bucket>/...`). Set
     /// to true for MinIO / older AWS regions; false for modern AWS.
     path_style:  Bool,
-    @clone(copy) timeout_ms: Int { >= 1 },
 };
 
 pub fn s3_config(
@@ -88,9 +83,64 @@ pub fn s3_config(
         bucket,
         credentials: creds,
         path_style:  false,
-        timeout_ms:  30_000,
     }
 }
+
+implement S3Config {
+    /// Place the bucket in the path for endpoints such as a local S3 gateway.
+    public fn with_path_style(mut self, enabled: Bool) -> S3Config {
+        self.path_style = enabled;
+        self
+    }
+
+    fn target(&self, key: Maybe<&Text>) -> Result<S3Target, StorageError> {
+        let endpoint = &self.endpoint;
+        let parsed = Url.parse(endpoint).map_err(|_| StorageError.InvalidOptions("invalid S3 endpoint"))?;
+        if parsed.host() is None || endpoint.contains("?") || endpoint.contains("#") {
+            return Err(StorageError.InvalidOptions("S3 endpoint requires an authority and a path"));
+        }
+        let start = if endpoint.starts_with("https://") { 8 }
+            else if endpoint.starts_with("http://") { 7 }
+            else { return Err(StorageError.InvalidOptions("S3 endpoint requires HTTP or HTTPS")); };
+        let authority_end = endpoint.find_str_after("/", start).unwrap_or(endpoint.len());
+        let authority = endpoint.slice(start, authority_end);
+        if authority.is_empty() || authority.contains("@") {
+            return Err(StorageError.InvalidOptions("invalid S3 endpoint authority"));
+        }
+        if self.bucket.is_empty() || self.bucket.contains("/") {
+            return Err(StorageError.InvalidOptions("invalid S3 bucket"));
+        }
+        let host = if self.path_style { authority } else {
+            let name = self.bucket.as_bytes();
+            let mut i = 0;
+            while i < name.len() {
+                let b = name[i];
+                if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') ||
+                     (b >= b'0' && b <= b'9') || b == b'.' || b == b'-') {
+                    return Err(StorageError.InvalidOptions("invalid virtual-hosted S3 bucket"));
+                }
+                i += 1;
+            }
+            f"{self.bucket}.{authority}"
+        };
+        let prefix = percent_decode(&endpoint.slice(authority_end, endpoint.len()))
+            .map_err(|_| StorageError.InvalidOptions("invalid endpoint path encoding"))?;
+        let mut path = if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix };
+        if self.path_style {
+            path.push_byte(b'/');
+            path.push_str(&self.bucket);
+        }
+        if let Maybe.Some(object) = key {
+            path.push_byte(b'/');
+            path.push_str(object);
+        }
+        if path.is_empty() { path.push_byte(b'/'); }
+        let url = f"{endpoint.slice(0, start)}{host}{canonical_path(&path)}";
+        Ok(S3Target { host, path, url })
+    }
+}
+
+type S3Target is { host: Text, path: Text, url: Text };
 
 // =============================================================================
 // Client
@@ -106,6 +156,28 @@ pub fn s3_client<C: HttpClient>(config: S3Config, http: C) -> S3Client<C> {
     S3Client { config, http }
 }
 
+implement<C: HttpClient> S3Client<C> {
+    async fn request(
+        &self, method: Method, key: Maybe<&Text>, query: &List<(Text, Text)>,
+        mut headers: Map<Text, Text>, body: List<Byte>,
+    ) -> Result<Response, StorageError> {
+        let target = self.config.target(key)?;
+        headers.insert("host", target.host);
+        let signed = match sign_request(&method.as_str(), &target.path, query, &headers, &body,
+            &self.config.credentials, &self.config.region, &"s3", &current_iso8601_basic()) {
+            Ok(value) => value,
+            Err(reason) => return Err(StorageError.Backend(reason)),
+        };
+        signed.apply_to(&mut headers);
+        let url = if query.is_empty() { target.url } else { f"{target.url}?{canonical_query_string(query)}" };
+        let request = request_with_signed_headers(method, url, &headers).body_bytes(body);
+        match self.http.send(request).await {
+            Ok(response) => Ok(response),
+            Err(reason) => Err(StorageError.Network(f"{reason}")),
+        }
+    }
+}
+
 // =============================================================================
 // ObjectStore implementation
 // =============================================================================
@@ -117,13 +189,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
         data:    &List<Byte>,
         options: &PutOptions,
     ) -> Result<ObjectMetadata, StorageError> {
-        let url = compose_object_url(&self.config, key);
-        let path = compose_object_path(&self.config, key);
-        let host = extract_host(&self.config.endpoint);
-        let now = current_iso8601_basic();
-
         let mut headers: Map<Text, Text> = Map.new();
-        headers.insert("host".to_text(), host.clone());
         headers.insert("content-type".to_text(), options.content_type.clone());
         headers.insert("content-length".to_text(), f"{data.len()}");
         if options.if_none_match {
@@ -136,22 +202,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             headers.insert(f"x-amz-meta-{k}", v);
         }
 
-        let signed = sign_request(
-            &"PUT".to_text(),
-            &path,
-            &List.new(),
-            &headers,
-            data,
-            &self.config.credentials,
-            &self.config.region,
-            &"s3".to_text(),
-            &now,
-        ).map_err(|e| StorageError.Backend(e))?;
-        signed.apply_to(&mut headers);
-
-        let req = request_with_signed_headers(Method.Put, url, &headers).body_bytes(data.clone());
-        let resp = self.http.send(req).await
-            .map_err(|e| StorageError.Network(f"{e}"))?;
+        let resp = self.request(Method.Put, Some(key), &List.new(), headers, data.clone()).await?;
         if resp.status_code().code() == 409 || resp.status_code().code() == 412 {
             return Result.Err(StorageError.Conflict(extract_error_message(&resp)));
         }
@@ -171,13 +222,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
         key:     &Text,
         options: &GetOptions,
     ) -> Result<(ObjectMetadata, List<Byte>), StorageError> {
-        let url = compose_object_url(&self.config, key);
-        let path = compose_object_path(&self.config, key);
-        let host = extract_host(&self.config.endpoint);
-        let now = current_iso8601_basic();
-
         let mut headers: Map<Text, Text> = Map.new();
-        headers.insert("host".to_text(), host.clone());
         if let Maybe.Some((start, end)) = options.byte_range() {
             headers.insert("range".to_text(), f"bytes={start}-{end}");
         }
@@ -185,23 +230,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             headers.insert("if-none-match".to_text(), etag.clone());
         }
 
-        let empty_body: List<Byte> = List.new();
-        let signed = sign_request(
-            &"GET".to_text(),
-            &path,
-            &List.new(),
-            &headers,
-            &empty_body,
-            &self.config.credentials,
-            &self.config.region,
-            &"s3".to_text(),
-            &now,
-        ).map_err(|e| StorageError.Backend(e))?;
-        signed.apply_to(&mut headers);
-
-        let req = request_with_signed_headers(Method.Get, url, &headers).body_bytes(empty_body);
-        let resp = self.http.send(req).await
-            .map_err(|e| StorageError.Network(f"{e}"))?;
+        let resp = self.request(Method.Get, Some(key), &List.new(), headers, List.new()).await?;
         if resp.status_code().code() == 404 {
             return Result.Err(StorageError.NotFound(key.clone()));
         }
@@ -213,30 +242,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
     }
 
     async fn head(&self, key: &Text) -> Result<ObjectMetadata, StorageError> {
-        let url = compose_object_url(&self.config, key);
-        let path = compose_object_path(&self.config, key);
-        let host = extract_host(&self.config.endpoint);
-        let now = current_iso8601_basic();
-
-        let mut headers: Map<Text, Text> = Map.new();
-        headers.insert("host".to_text(), host.clone());
-        let empty_body: List<Byte> = List.new();
-        let signed = sign_request(
-            &"HEAD".to_text(),
-            &path,
-            &List.new(),
-            &headers,
-            &empty_body,
-            &self.config.credentials,
-            &self.config.region,
-            &"s3".to_text(),
-            &now,
-        ).map_err(|e| StorageError.Backend(e))?;
-        signed.apply_to(&mut headers);
-
-        let req = request_with_signed_headers(Method.Head, url, &headers).body_bytes(empty_body);
-        let resp = self.http.send(req).await
-            .map_err(|e| StorageError.Network(f"{e}"))?;
+        let resp = self.request(Method.Head, Some(key), &List.new(), Map.new(), List.new()).await?;
         if resp.status_code().code() == 404 { return Result.Err(StorageError.NotFound(key.clone())); }
         if !resp.is_success() {
             return Result.Err(StorageError.Backend(f"HEAD HTTP {resp.status_code()}"));
@@ -246,30 +252,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
     }
 
     async fn delete(&self, key: &Text) -> Result<(), StorageError> {
-        let url = compose_object_url(&self.config, key);
-        let path = compose_object_path(&self.config, key);
-        let host = extract_host(&self.config.endpoint);
-        let now = current_iso8601_basic();
-
-        let mut headers: Map<Text, Text> = Map.new();
-        headers.insert("host".to_text(), host.clone());
-        let empty_body: List<Byte> = List.new();
-        let signed = sign_request(
-            &"DELETE".to_text(),
-            &path,
-            &List.new(),
-            &headers,
-            &empty_body,
-            &self.config.credentials,
-            &self.config.region,
-            &"s3".to_text(),
-            &now,
-        ).map_err(|e| StorageError.Backend(e))?;
-        signed.apply_to(&mut headers);
-
-        let req = request_with_signed_headers(Method.Delete, url, &headers).body_bytes(empty_body);
-        let resp = self.http.send(req).await
-            .map_err(|e| StorageError.Network(f"{e}"))?;
+        let resp = self.request(Method.Delete, Some(key), &List.new(), Map.new(), List.new()).await?;
         // S3 delete is idempotent — 204 even on missing keys.
         if !resp.is_success() {
             return Result.Err(StorageError.Backend(f"DELETE HTTP {resp.status_code()}"));
@@ -291,30 +274,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
         }
         q.push(("max-keys".to_text(), f"{options.max_keys()}"));
 
-        let path = compose_bucket_path(&self.config);
-        let url  = f"{compose_bucket_url(&self.config)}?{encode_query(&q)}";
-        let host = extract_host(&self.config.endpoint);
-        let now  = current_iso8601_basic();
-
-        let mut headers: Map<Text, Text> = Map.new();
-        headers.insert("host".to_text(), host.clone());
-        let empty_body: List<Byte> = List.new();
-        let signed = sign_request(
-            &"GET".to_text(),
-            &path,
-            &q,
-            &headers,
-            &empty_body,
-            &self.config.credentials,
-            &self.config.region,
-            &"s3".to_text(),
-            &now,
-        ).map_err(|e| StorageError.Backend(e))?;
-        signed.apply_to(&mut headers);
-
-        let req = request_with_signed_headers(Method.Get, url, &headers).body_bytes(empty_body);
-        let resp = self.http.send(req).await
-            .map_err(|e| StorageError.Network(f"{e}"))?;
+        let resp = self.request(Method.Get, None, &q, Map.new(), List.new()).await?;
         if !resp.is_success() {
             return Result.Err(StorageError.Backend(f"LIST HTTP {resp.status_code()} {extract_error_message(&resp)}"));
         }
@@ -326,8 +286,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
         key:     &Text,
         options: &PresignOptions,
     ) -> Result<Text, StorageError> {
-        let path = compose_object_path(&self.config, key);
-        let host = extract_host(&self.config.endpoint);
+        let target = self.config.target(Some(key))?;
         let now = current_iso8601_basic();
         let method = match options.method {
             PresignMethod.Get    => "GET".to_text(),
@@ -338,44 +297,18 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
         let mut q: List<(Text, Text)> = List.new();
         for (k, v) in options.extra_query.iter() { q.push((k.clone(), v.clone())); }
 
-        let signed_q = sigv4_presign(
-            &method, &path, &q, &host,
-            &self.config.credentials,
-            &self.config.region,
-            &"s3".to_text(),
-            &now,
-            options.expires_seconds(),
-        ).map_err(|e| StorageError.Backend(e))?;
+        let signed_q = match sigv4_presign(&method, &target.path, &q, &target.host,
+            &self.config.credentials, &self.config.region, &"s3", &now, options.expires_seconds()) {
+            Ok(pairs) => pairs,
+            Err(reason) => return Err(StorageError.Backend(reason)),
+        };
 
-        let url = f"{compose_object_url(&self.config, key)}?{encode_query(&signed_q)}";
+        let url = f"{target.url}?{canonical_query_string(&signed_q)}";
         Result.Ok(url)
     }
 
     async fn head_bucket(&self) -> Result<(), StorageError> {
-        let url = compose_bucket_url(&self.config);
-        let path = compose_bucket_path(&self.config);
-        let host = extract_host(&self.config.endpoint);
-        let now = current_iso8601_basic();
-
-        let mut headers: Map<Text, Text> = Map.new();
-        headers.insert("host".to_text(), host.clone());
-        let empty_body: List<Byte> = List.new();
-        let signed = sign_request(
-            &"HEAD".to_text(),
-            &path,
-            &List.new(),
-            &headers,
-            &empty_body,
-            &self.config.credentials,
-            &self.config.region,
-            &"s3".to_text(),
-            &now,
-        ).map_err(|e| StorageError.Backend(e))?;
-        signed.apply_to(&mut headers);
-
-        let req = request_with_signed_headers(Method.Head, url, &headers).body_bytes(empty_body);
-        let resp = self.http.send(req).await
-            .map_err(|e| StorageError.Network(f"{e}"))?;
+        let resp = self.request(Method.Head, None, &List.new(), Map.new(), List.new()).await?;
         if resp.status_code().code() == 404 { return Result.Err(StorageError.NotFound(self.config.bucket.clone())); }
         if resp.status_code().code() == 403 { return Result.Err(StorageError.AccessDenied("HEAD bucket".to_text())); }
         if !resp.is_success() {
@@ -383,88 +316,6 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
         }
         Result.Ok(())
     }
-}
-
-// =============================================================================
-// Helpers — URL composition
-// =============================================================================
-
-fn compose_object_url(cfg: &S3Config, key: &Text) -> Text {
-    if cfg.path_style {
-        f"{trim_trailing_slash(&cfg.endpoint)}/{cfg.bucket}/{key}"
-    } else {
-        let mut endpoint = cfg.endpoint.clone();
-        // Insert bucket as a hostname prefix.
-        let after_scheme = match endpoint.find("://") {
-            Maybe.Some(i) => i + 3,
-            Maybe.None    => 0,
-        };
-        let scheme = endpoint.substring(0, after_scheme);
-        let rest   = endpoint.substring(after_scheme, endpoint.len());
-        f"{scheme}{cfg.bucket}.{trim_trailing_slash(&rest)}/{key}"
-    }
-}
-
-fn compose_bucket_url(cfg: &S3Config) -> Text {
-    if cfg.path_style {
-        f"{trim_trailing_slash(&cfg.endpoint)}/{cfg.bucket}"
-    } else {
-        let endpoint = &cfg.endpoint;
-        let after_scheme = match endpoint.find("://") {
-            Maybe.Some(i) => i + 3,
-            Maybe.None    => 0,
-        };
-        let scheme = endpoint.substring(0, after_scheme);
-        let rest   = endpoint.substring(after_scheme, endpoint.len());
-        f"{scheme}{cfg.bucket}.{trim_trailing_slash(&rest)}"
-    }
-}
-
-fn compose_object_path(cfg: &S3Config, key: &Text) -> Text {
-    if cfg.path_style {
-        f"/{cfg.bucket}/{key}"
-    } else {
-        f"/{key}"
-    }
-}
-
-fn compose_bucket_path(cfg: &S3Config) -> Text {
-    if cfg.path_style { f"/{cfg.bucket}" }
-    else { "/".to_text() }
-}
-
-fn extract_host(endpoint: &Text) -> Text {
-    let after_scheme = match endpoint.find("://") {
-        Maybe.Some(i) => i + 3,
-        Maybe.None    => 0,
-    };
-    let rest = endpoint.substring(after_scheme, endpoint.len());
-    let bytes = rest.as_bytes();
-    let mut host_end = 0;
-    while host_end < bytes.len() {
-        let b = bytes[host_end];
-        if b == b'/' || b == b'?' || b == b'#' { break; }
-        host_end += 1;
-    }
-    rest.substring(0, host_end)
-}
-
-fn trim_trailing_slash(s: &Text) -> Text {
-    if s.ends_with("/") { s.substring(0, s.len() - 1) }
-    else { s.clone() }
-}
-
-fn encode_query(pairs: &List<(Text, Text)>) -> Text {
-    let mut out: Text = "".to_text();
-    let mut i: Int = 0;
-    while i < pairs.len() {
-        if i > 0 { out = out.concat(&"&"); }
-        out.push_str(&percent_encode(&pairs[i].0));
-        out = out.concat(&"=");
-        out.push_str(&percent_encode(&pairs[i].1));
-        i = i + 1;
-    }
-    out
 }
 
 // =============================================================================
@@ -481,7 +332,7 @@ fn request_with_signed_headers(method: Method, url: Text, headers: &Map<Text, Te
 
 fn header_etag(headers: &Headers) -> Text {
     match headers.get(&"etag") {
-        Maybe.Some(value) => strip_quotes(value),
+        Maybe.Some(value) => value.clone(),
         Maybe.None => "".to_text(),
     }
 }
@@ -510,14 +361,6 @@ fn parse_metadata_from_headers(
         }
     }
     ObjectMetadata.new(key.clone(), content_length, content_type, etag, last_modified, user_metadata)
-}
-
-fn strip_quotes(s: &Text) -> Text {
-    let mut t = s.clone();
-    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 {
-        t = t.substring(1, t.len() - 1);
-    }
-    t
 }
 
 fn http_date_to_rfc3339(_http_date: &Text) -> Maybe<Rfc3339Time> {
@@ -577,7 +420,7 @@ fn parse_list_v2_response(body: &[Byte]) -> Result<ListPage, StorageError> {
             Maybe.Some(value) => value.parse_int().map_err(|_| StorageError.Backend("invalid list entry size"))?,
             Maybe.None => return Err(StorageError.Backend("list entry has no size")),
         };
-        let etag = strip_quotes(&extract_xml_text(&block, "ETag").unwrap_or_else(|| "".to_text()));
+        let etag = extract_xml_text(&block, "ETag").unwrap_or_else(|| "".to_text());
         let last = match extract_xml_text(&block, "LastModified") {
             Maybe.Some(value) => core.time.rfc3339.parse(&value)
                 .map_err(|_| StorageError.Backend("invalid list entry modification time"))?,
@@ -615,5 +458,7 @@ fn extract_xml_text(xml: &Text, tag: &Text) -> Maybe<Text> {
     let close = f"</{tag}>";
     let s = xml.find(&open)?;
     let e = xml.find_str_after(&close, s + open.len())?;
-    Maybe.Some(xml.substring(s + open.len(), e))
+    let text = xml.slice(s + open.len(), e);
+    Maybe.Some(text.replace(&"&quot;", &"\"").replace(&"&apos;", &"'")
+        .replace(&"&lt;", &"<").replace(&"&gt;", &">").replace(&"&amp;", &"&"))
 }

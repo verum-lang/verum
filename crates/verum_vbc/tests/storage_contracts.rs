@@ -36,3 +36,18 @@ fn http_transport_receives_request_fields_and_the_optional_owned_body() {
     );
     joined_task::check_both_images(module, "core.probe_request", 1);
 }
+
+#[test]
+fn s3_transport_receives_signed_targets_and_object_store_propagates_service_results() {
+    let module = joined_task::module_with_rosters(
+        "mod.vr",
+        include_str!("../../../core-tests/storage/s3/client/unit_test.vr"),
+        &[
+            "text_mutation.symbols", "map_mutable_cursor.symbols", "storage_contracts.symbols",
+            "s3_signatures.symbols", "http_request_parts.symbols", "s3_client.symbols",
+        ],
+    );
+    for name in ["put", "read_and_list", "presigned_target"] {
+        joined_task::check_both_images(module.clone(), &format!("core.probe_s3_{name}"), 1);
+    }
+}

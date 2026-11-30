@@ -1,0 +1,13 @@
+base/maybe.vr Maybe<T>.unwrap_or_else
+base/protocols.vr ParseError ParseError.from_message From From#from From@T.from
+time/duration.vr Duration.as_secs Duration.subsec_nanos NANOS_PER_SEC Duration.new
+intrinsics/runtime/time.vr realtime_nanos
+text/text.vr Text.into_bytes Text.contains Text.find_str_after Text.find Text.ends_with Text.from_utf8 Utf8Error utf8_valid_prefix_len utf8_sequence Text.parse_int Text.parse_int_radix Text.integer_magnitude Utf8Error.new Text.from_utf8_lossy
+storage/mod.vr mount:ObjectStore mount:PutOptions
+storage/types.vr Clone@UserMetadata.clone ObjectStore ObjectStore#put ObjectStore#get ObjectStore#list ObjectStore#presign
+time/rfc3339.vr Rfc3339Error now_utc parse format_iso8601_basic mount:SystemTime take_digits days_in_month compose_unix decompose_unix push_padded is_leap
+net/url.vr Url UrlError UrlErrorKind Url.parse Url.host MAX_URL_LENGTH_BYTES is_scheme_char split_userinfo parse_host_port percent_decode mount:List parse_port decode_hex
+storage/s3/mod.vr mount:S3Config mount:AwsCredentials mount:s3_config mount:s3_client
+storage/s3/client.vr S3Client<C>.request S3Config S3Config.with_path_style S3Config.target S3Target S3Client s3_config s3_client ObjectStore@S3Client<C>.put ObjectStore@S3Client<C>.get ObjectStore@S3Client<C>.list ObjectStore@S3Client<C>.presign request_with_signed_headers header_etag parse_metadata_from_headers http_date_to_rfc3339 now_rfc3339 current_iso8601_basic extract_error_message parse_list_v2_response extract_xml_text mount:Url mount:percent_decode mount:AwsCredentials mount:canonical_path mount:canonical_query_string mount:sign_request mount:sigv4_presign mount:ObjectStore mount:StorageError mount:ObjectMetadata mount:UserMetadata mount:PutOptions mount:GetOptions mount:ListOptions mount:ListPage mount:PresignOptions mount:PresignMethod mount:HttpClient mount:Method mount:Request mount:Response mount:Headers mount:Rfc3339Time mount:List mount:Map
+net/http.vr Headers.contains Headers.iter Method.as_str Response Response.new Response.header Response.body Response.body_bytes Response.headers Response.body_text Response.into_body Response.status_code Response.is_success StatusCode StatusCode.new StatusCode.code StatusCode.is_success HttpError HttpClient HttpClient#send Display@HttpError.fmt Display@StatusCode.fmt
+time/system_time.vr SystemTime SystemTime.now SystemTime.duration_since_epoch

@@ -46,7 +46,7 @@ mount time.rfc3339.Rfc3339Time;
 // =============================================================================
 
 /// Object-store metadata names use ASCII case-insensitive lookup.
-@derive(Eq, Clone, Debug)
+@derive(Eq, Debug)
 public type UserMetadata is { entries: Map<Text, Text> };
 
 implement UserMetadata {
@@ -61,6 +61,10 @@ implement UserMetadata {
     }
 
     public fn as_map(&self) -> &Map<Text, Text> { &self.entries }
+}
+
+implement Clone for UserMetadata {
+    fn clone(&self) -> UserMetadata { UserMetadata { entries: self.entries.clone() } }
 }
 
 @derive(Eq, Clone, Debug)

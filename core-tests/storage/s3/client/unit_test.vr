@@ -1,103 +1,93 @@
-// =============================================================================
-// core-tests/storage/s3/client/unit_test.vr
-// =============================================================================
-//
-// `core/storage/s3/client.vr` — S3Config record.
-// =============================================================================
+// A transport consumes the same Request used by an external HTTP client.
+// Service errors are returned only after checking the signed outgoing request.
+mount core.net.http.{Headers, HttpClient, HttpError, Method, Request, Response, StatusCode, Version};
+mount core.storage.{ObjectStore, StorageError, ListOptions, get_options_default, put_options_default, presign_options_get};
+mount core.storage.s3.{AwsCredentials, S3Config, s3_config, s3_client};
 
-mount core.storage.s3.client.S3Config;
-mount core.storage.s3.signing.AwsCredentials;
-mount core.base.maybe.{Maybe, Some, None};
-mount core.base.result.{Result, Ok, Err};
+type InspectStorageTransport is { status: Int };
 
-// =============================================================================
-// Section 1: S3Config record construction
-// =============================================================================
-
-fn mk_creds() -> AwsCredentials {
-    AwsCredentials {
-        access_key_id: "AKIA".to_text(),
-        secret_access_key: "secret".to_text(),
-        session_token: Maybe.None,
+implement HttpClient for InspectStorageTransport {
+    async fn send(&self, req: Request) -> Result<Response, HttpError> {
+        let (method, url, version, headers, body) = req.into_parts();
+        if !(version is Version.Http11) || !headers.contains(&"authorization") || !headers.contains(&"x-amz-date") {
+            return Err(HttpError.InvalidUrl("unsigned request"));
+        }
+        let host = match headers.get(&"host") { Some(value) => value, None => return Err(HttpError.InvalidUrl("missing host")) };
+        if method is Method.Put {
+            if *host != "bucket.store.example:9000" || url != "https://bucket.store.example:9000/base/%252F//caf%C3%A9%20x" {
+                return Err(HttpError.InvalidUrl("PUT target"));
+            }
+            if !headers.contains(&"if-none-match") || !headers.contains(&"x-amz-meta-owner") {
+                return Err(HttpError.InvalidUrl("PUT metadata"));
+            }
+            let bytes = match body { Some(value) => value, None => return Err(HttpError.InvalidUrl("missing PUT body")) };
+            if bytes.len() != 3 || bytes[0] != 0 || bytes[2] != 255 { return Err(HttpError.InvalidUrl("PUT body")); }
+            return Ok(Response.new(StatusCode.new(self.status)).header("etag", "\"revision\""));
+        }
+        if method is Method.Get && url == "http://store.example:9000/base/bucket/a%20b" {
+            let range = match headers.get(&"range") { Some(value) => value, None => return Err(HttpError.InvalidUrl("missing range")) };
+            if *host != "store.example:9000" || *range != "bytes=2-5" { return Err(HttpError.InvalidUrl("GET range or host")); }
+            return Ok(Response.new(StatusCode.new(self.status)));
+        }
+        if method is Method.Get && url == "http://store.example:9000/base/bucket?continuation-token=a%2Bb&list-type=2&max-keys=3" {
+            if *host != "store.example:9000" { return Err(HttpError.InvalidUrl("LIST host")); }
+            let xml = if self.status == 200 {
+                "<ListBucketResult><Contents><Key>dir/a&amp;b</Key><Size>7</Size><ETag>&quot;one&quot;</ETag><LastModified>2020-01-01T00:00:00Z</LastModified></Contents><CommonPrefixes><Prefix>child/</Prefix></CommonPrefixes><NextContinuationToken>b+c</NextContinuationToken></ListBucketResult>"
+            } else { "<ListBucketResult><Contents><Key>x</Key><Size>-1</Size><LastModified>2020-01-01T00:00:00Z</LastModified></Contents></ListBucketResult>" };
+            return Ok(Response.new(StatusCode.new(200)).body(xml.into_bytes()));
+        }
+        Err(HttpError.InvalidUrl("unexpected request target"))
     }
 }
 
-@test
-fn test_s3_config_aws_us_west_2() {
-    let c: S3Config = S3Config {
-        endpoint: "https://s3.us-west-2.amazonaws.com".to_text(),
-        region: "us-west-2".to_text(),
-        bucket: "mybucket".to_text(),
-        credentials: mk_creds(),
-        path_style: false,
-        timeout_ms: 30_000,
-    };
-    assert_eq(c.endpoint, "https://s3.us-west-2.amazonaws.com");
-    assert_eq(c.region, "us-west-2");
-    assert_eq(c.bucket, "mybucket");
+fn test_config(path_style: Bool) -> S3Config {
+    let endpoint = if path_style { "http://store.example:9000/base" } else { "https://store.example:9000/base/" };
+    s3_config(endpoint, "us-east-1", "bucket", AwsCredentials.new("test", "local-key")).with_path_style(path_style)
+}
+
+async fn probe_s3_put() -> Int {
+    let success = s3_client(test_config(false), InspectStorageTransport { status: 200 });
+    let conflict = s3_client(test_config(false), InspectStorageTransport { status: 412 });
+    let mut opts = put_options_default();
+    opts.if_none_match = true;
+    opts.user_metadata.insert("Owner", "example");
+    let body: List<Byte> = [0_u8, 7_u8, 255_u8];
+    let key = "%2F//café x";
+    let result = success.put(&key, &body, &opts).await;
+    let meta = match result { Ok(value) => value, Err(_) => return 2 };
+    if *meta.key() != key || *meta.etag() != "\"revision\"" || meta.content_length() != 3 || meta.user_metadata().get(&"owner") != Some("example") { return 3; }
+    if !(conflict.put(&key, &body, &opts).await is Err(StorageError.Conflict(_))) { return 4; }
+    1
+}
+
+async fn probe_s3_read_and_list() -> Int {
+    let missing = s3_client(test_config(true), InspectStorageTransport { status: 404 });
+    let read = match get_options_default().with_range(2, 5) { Ok(v) => v, Err(_) => return 2 };
+    if !(missing.get(&"a b", &read).await is Err(StorageError.NotFound(_))) { return 3; }
+    let ok = s3_client(test_config(true), InspectStorageTransport { status: 200 });
+    let mut opts = match ListOptions.new(3) { Ok(v) => v, Err(_) => return 4 };
+    opts.continuation_token = Some("a+b");
+    let page = match ok.list(&opts).await { Ok(v) => v, Err(_) => return 5 };
+    if page.objects.len() != 1 || *page.objects[0].etag() != "\"one\"" || *page.objects[0].key() != "dir/a&b" || page.objects[0].content_length() != 7 { return 6; }
+    if page.common_prefixes[0] != "child/" || page.next_token != Some("b+c") { return 7; }
+    if !(missing.list(&opts).await is Err(StorageError.Backend(_))) { return 8; }
+    1
+}
+
+fn probe_s3_presigned_target() -> Int {
+    let options = match presign_options_get(60) { Ok(value) => value, Err(_) => return 2 };
+    let config = s3_config("https://store.example:9000", "us-east-1", "bucket", AwsCredentials.new("id", "local"));
+    let client = s3_client(config, InspectStorageTransport { status: 200 });
+    let url = match client.presign(&"a%2Fb/#", &options) { Ok(v) => v, Err(_) => return 3 };
+    if !url.starts_with("https://bucket.store.example:9000/a%252Fb/%23?") || !url.contains("X-Amz-Signature=") { return 4; }
+    let invalid = s3_client(s3_config("https://host/?q=1", "r", "b", AwsCredentials.new("id", "local")), InspectStorageTransport { status: 200 });
+    if !(invalid.presign(&"x", &options) is Err(StorageError.InvalidOptions(_))) { return 5; }
+    1
 }
 
 @test
-fn test_s3_config_minio_path_style() {
-    let c: S3Config = S3Config {
-        endpoint: "https://minio.local:9000".to_text(),
-        region: "us-east-1".to_text(),
-        bucket: "uploads".to_text(),
-        credentials: mk_creds(),
-        path_style: true,
-        timeout_ms: 60_000,
-    };
-    assert_eq(c.path_style, true);
+async fn test_s3_object_store_requests() {
+    assert_eq(probe_s3_put().await, 1);
+    assert_eq(probe_s3_read_and_list().await, 1);
+    assert_eq(probe_s3_presigned_target(), 1);
 }
-
-@test
-fn test_s3_config_aws_modern_virtual_host_style() {
-    let c: S3Config = S3Config {
-        endpoint: "https://s3.amazonaws.com".to_text(),
-        region: "us-east-1".to_text(),
-        bucket: "modern-bucket".to_text(),
-        credentials: mk_creds(),
-        path_style: false,
-        timeout_ms: 30_000,
-    };
-    assert_eq(c.path_style, false);
-}
-
-@test
-fn test_s3_config_default_timeout_30s() {
-    let c: S3Config = S3Config {
-        endpoint: "https://s3.amazonaws.com".to_text(),
-        region: "us-east-1".to_text(),
-        bucket: "x".to_text(),
-        credentials: mk_creds(),
-        path_style: false,
-        timeout_ms: 30_000,
-    };
-    assert_eq(c.timeout_ms, 30_000);
-}
-
-@test
-fn test_s3_config_field_independence() {
-    let a: S3Config = S3Config {
-        endpoint: "https://a".to_text(),
-        region: "us-east-1".to_text(),
-        bucket: "a".to_text(),
-        credentials: mk_creds(),
-        path_style: false,
-        timeout_ms: 30_000,
-    };
-    let b: S3Config = S3Config {
-        endpoint: "https://b".to_text(),
-        region: "eu-west-1".to_text(),
-        bucket: "b".to_text(),
-        credentials: mk_creds(),
-        path_style: true,
-        timeout_ms: 60_000,
-    };
-    assert_eq(a.region, "us-east-1");
-    assert_eq(b.region, "eu-west-1");
-    assert_eq(a.path_style, false);
-    assert_eq(b.path_style, true);
-}
-
-fn main() {}
