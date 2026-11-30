@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: sqlite, capability, phantom-types
+// @expected-error: E405
+
+mount core.database.sqlite.native.l7_api.{TypedConnection, ReadCap, WriteCap};
+
+fn promote(read: TypedConnection<ReadCap>) -> TypedConnection<WriteCap> {
+    read.demote_to_write()
+}
+
+fn main() {}

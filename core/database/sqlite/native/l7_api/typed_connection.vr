@@ -59,73 +59,52 @@ mount core.database.common.capability.{Capability, CanRead, CanWrite, CanDdl};
 // TypedConnection<C>
 // -----------------------------------------------------------------------------
 
-/// Capability-typed wrapper around the legacy `SqliteNativeConnection`.  `C` is
-/// the phantom marker type carried for compile-time enforcement;
-/// the inner `mode: ConnectionMode` is left in place for back-compat
-/// but the typed methods don't consult it.
-///
-/// `affine` because the underlying `SqliteNativeConnection` is — handing the
-/// same `TypedConnection` to two threads simultaneously is unsound
-/// (the pager's actor model requires single-owner serialisation).
+/// A single-owner session whose marker controls the available operations.
+/// Demotion narrows both the marker and the mode observed through `as_untyped()`.
 public type affine TypedConnection<C> is {
     inner: SqliteNativeConnection,
-    _phantom: C,
 };
 
 // -----------------------------------------------------------------------------
 // Constructors — capability-bound
 // -----------------------------------------------------------------------------
 
+fn typed_session<C: Capability>(inner: SqliteNativeConnection) -> TypedConnection<C> {
+    TypedConnection { inner: inner }
+}
+
 /// Open a read-only connection to `path`.  Returns
 /// `TypedConnection<ReadCap>` — the type-checker rejects mutating
 /// method calls.
 public fn open_readonly(path: &Text) -> Result<TypedConnection<ReadCap>, ConnectionError> {
-    match open_file(path, CmRead) {
-        Result.Ok(c)  => Result.Ok(TypedConnection { inner: c, _phantom: ReadCap }),
-        Result.Err(e) => Result.Err(e),
-    }
+    Result.Ok(typed_session<ReadCap>(open_file(path, CmRead)?))
 }
 
 /// Open a read-write connection to `path`.  Returns
 /// `TypedConnection<WriteCap>` — DDL methods (CREATE / DROP / VACUUM)
 /// remain unavailable.
 public fn open_readwrite(path: &Text) -> Result<TypedConnection<WriteCap>, ConnectionError> {
-    match open_file(path, CmWrite) {
-        Result.Ok(c)  => Result.Ok(TypedConnection { inner: c, _phantom: WriteCap }),
-        Result.Err(e) => Result.Err(e),
-    }
+    Result.Ok(typed_session<WriteCap>(open_file(path, CmWrite)?))
 }
 
 /// Open an admin (read + write + DDL) connection to `path`.
 public fn open_admin(path: &Text) -> Result<TypedConnection<AdminCap>, ConnectionError> {
-    match open_file(path, CmAdmin) {
-        Result.Ok(c)  => Result.Ok(TypedConnection { inner: c, _phantom: AdminCap }),
-        Result.Err(e) => Result.Err(e),
-    }
+    Result.Ok(typed_session<AdminCap>(open_file(path, CmAdmin)?))
 }
 
 /// Read-only `:memory:` connection.
 public fn open_memory_readonly() -> Result<TypedConnection<ReadCap>, ConnectionError> {
-    match open_memory(CmRead) {
-        Result.Ok(c)  => Result.Ok(TypedConnection { inner: c, _phantom: ReadCap }),
-        Result.Err(e) => Result.Err(e),
-    }
+    Result.Ok(typed_session<ReadCap>(open_memory(CmRead)?))
 }
 
 /// Read-write `:memory:` connection.
 public fn open_memory_readwrite() -> Result<TypedConnection<WriteCap>, ConnectionError> {
-    match open_memory(CmWrite) {
-        Result.Ok(c)  => Result.Ok(TypedConnection { inner: c, _phantom: WriteCap }),
-        Result.Err(e) => Result.Err(e),
-    }
+    Result.Ok(typed_session<WriteCap>(open_memory(CmWrite)?))
 }
 
 /// Admin `:memory:` connection.
 public fn open_memory_admin() -> Result<TypedConnection<AdminCap>, ConnectionError> {
-    match open_memory(CmAdmin) {
-        Result.Ok(c)  => Result.Ok(TypedConnection { inner: c, _phantom: AdminCap }),
-        Result.Err(e) => Result.Err(e),
-    }
+    Result.Ok(typed_session<AdminCap>(open_memory(CmAdmin)?))
 }
 
 // -----------------------------------------------------------------------------
@@ -133,14 +112,8 @@ public fn open_memory_admin() -> Result<TypedConnection<AdminCap>, ConnectionErr
 // -----------------------------------------------------------------------------
 
 implement<C: Capability> TypedConnection<C> {
-    /// Access the underlying untyped `SqliteNativeConnection` for legacy code
-    /// paths.  ESCAPE HATCH — typed callers should not need this.
+    /// Borrow the session with its current capability mode.
     public fn as_untyped(&self) -> &SqliteNativeConnection { &self.inner }
-
-    /// Mutable escape hatch — needed by legacy methods that mutate
-    /// the inner connection (PRAGMA dispatch, hook registration).
-    /// Prefer the typed equivalents where they exist.
-    public fn as_untyped_mut(&mut self) -> &mut SqliteNativeConnection { &mut self.inner }
 
     /// Database file path / `:memory:`.
     public fn path_text(&self) -> &Text { self.inner.path_text() }
@@ -182,6 +155,12 @@ implement<C: CanRead> TypedConnection<C> {
 // -----------------------------------------------------------------------------
 
 implement<C: CanWrite> TypedConnection<C> {
+    /// Drop write and DDL capabilities from the typed handle and session.
+    public fn demote_to_read(self) -> TypedConnection<ReadCap> {
+        let TypedConnection { inner } = self;
+        typed_session<ReadCap>(inner.restrict_mode(CmRead))
+    }
+
     /// INSERT / UPDATE / DELETE compile + step.  Compile-time
     /// rejected for `TypedConnection<ReadCap>` — no runtime
     /// `ensure_writable` is consulted.
@@ -199,6 +178,16 @@ implement<C: CanWrite> TypedConnection<C> {
 // -----------------------------------------------------------------------------
 
 implement<C: CanDdl> TypedConnection<C> {
+    /// Drop the DDL capability.  Useful for handing a long-lived
+    /// admin connection into a context that should only mutate
+    /// data.  The underlying `mode: ConnectionMode` field is
+    /// updated to `CmWrite` so legacy callers via `as_untyped()`
+    /// see the narrowed authority.
+    public fn demote_to_write(self) -> TypedConnection<WriteCap> {
+        let TypedConnection { inner } = self;
+        typed_session<WriteCap>(inner.restrict_mode(CmWrite))
+    }
+
     /// CREATE / DROP / ALTER / VACUUM / writable_schema.
     /// Compile-time rejected for `TypedConnection<ReadCap>` AND
     /// `TypedConnection<WriteCap>`.
@@ -206,38 +195,5 @@ implement<C: CanDdl> TypedConnection<C> {
     /// Stub for the foundation pass; tracked as a #134 follow-up.
     public fn execute_ddl_stub(&mut self, _sql: &Text) -> Result<(), ConnectionError> {
         Result.Err(ConnectionError.IoFailure("typed DDL-execute not yet wired".clone()))
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Capability narrowing — admin → write → read (one-way)
-// -----------------------------------------------------------------------------
-
-implement TypedConnection<AdminCap> {
-    /// Drop the DDL capability.  Useful for handing a long-lived
-    /// admin connection into a context that should only mutate
-    /// data.  The underlying `mode: ConnectionMode` field is
-    /// updated to `CmWrite` so legacy callers via `as_untyped()`
-    /// see the narrowed authority.
-    public fn demote_to_write(self) -> TypedConnection<WriteCap> {
-        let mut inner = self.inner;
-        inner.mode = CmWrite;
-        TypedConnection { inner: inner, _phantom: WriteCap }
-    }
-
-    /// Drop both DDL and write capabilities.
-    public fn demote_to_read(self) -> TypedConnection<ReadCap> {
-        let mut inner = self.inner;
-        inner.mode = CmRead;
-        TypedConnection { inner: inner, _phantom: ReadCap }
-    }
-}
-
-implement TypedConnection<WriteCap> {
-    /// Drop the write capability.
-    public fn demote_to_read(self) -> TypedConnection<ReadCap> {
-        let mut inner = self.inner;
-        inner.mode = CmRead;
-        TypedConnection { inner: inner, _phantom: ReadCap }
     }
 }
