@@ -213,3 +213,13 @@ fn test_alpha_eq_replicate_recurses() {
     let q = proc_replicate(proc_send(Text.from("x"), Text.from("m"), proc_zero()));
     assert(alpha_eq(&p, &q));
 }
+
+@test
+fn test_structural_equality_reuses_recursive_children() {
+    let first = proc_par(proc_zero(), proc_replicate(proc_zero()));
+    let other = proc_par(proc_zero(), proc_replicate(proc_zero()));
+    let plain = proc_zero();
+    assert(first.eq(&other));
+    assert(!first.eq(&plain));
+    assert(first.eq(&other));
+}

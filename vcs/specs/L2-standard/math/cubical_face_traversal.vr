@@ -1,0 +1,16 @@
+// @test: typecheck-pass
+// @level: L2
+// @tier: 0
+// @description: A borrowed face tree can be evaluated repeatedly through its recursive children.
+
+mount core.base.memory.Heap;
+mount core.math.cubical.{Face, eval_face};
+
+fn main() {
+    let negative = Face.And(Heap.new(Face.Top), Heap.new(Face.Bot));
+    let positive = Face.Or(Heap.new(Face.Bot), Heap.new(Face.Top));
+    let nested = Face.And(Heap.new(positive), Heap.new(Face.Top));
+    assert(!eval_face(&negative));
+    assert(eval_face(&nested));
+    assert(eval_face(&nested));
+}
