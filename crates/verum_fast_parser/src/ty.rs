@@ -1864,7 +1864,18 @@ impl<'a> RecursiveParser<'a> {
     /// Also handles associated type instantiation: Protocol::Assoc<T> or Self.Item<T>
     fn parse_path_type(&mut self, boundary: TypeBoundary) -> ParseResult<Type> {
         let start_pos = self.stream.position();
-        let base_type = self.parse_path_type_head(start_pos, boundary)?;
+        let value_self = self.stream.check(&TokenKind::SelfValue);
+        let mut base_type = self.parse_path_type_head(start_pos, boundary)?;
+        if value_self && self.stream.check(&TokenKind::LParen)
+            && let TypeKind::Qualified { self_ty, assoc_name, trait_ref } = &base_type.kind
+            && trait_ref.segments.is_empty()
+            && matches!(&self_ty.kind, TypeKind::Path(p) if p.segments.as_slice() == [PathSegment::SelfValue])
+        {
+            // A method on the value `self` and a member of the type `Self`
+            // have different receivers. Keep the former as a value path.
+            let segments = List::from_iter([PathSegment::SelfValue, PathSegment::Name(assoc_name.clone())]);
+            base_type.kind = TypeKind::Path(Path::new(segments, base_type.span));
+        }
         // E055: Detect double opening angle bracket like List<<Int>
         // The lexer tokenizes << as LtLt (left shift), so we need to check for it
         if self.stream.check(&TokenKind::LtLt) {
@@ -1885,8 +1896,16 @@ impl<'a> RecursiveParser<'a> {
         start_pos: usize,
         boundary: TypeBoundary,
     ) -> ParseResult<Type> {
+        // A method application can start its argument list with any value
+        // expression, including a static call such as C.target(f).
+        let method = match &base_type.kind {
+            TypeKind::Qualified { assoc_name, .. } => Some(assoc_name.as_str()),
+            TypeKind::Path(path) if path.segments.len() > 1 => Some(path.last_segment_name()),
+            _ => None,
+        };
         if self.stream.check(&TokenKind::LParen)
-            && (matches!(
+            && (method.is_some_and(|name| name.chars().next().is_some_and(char::is_lowercase))
+                || matches!(
                     self.stream.peek_nth_kind(1),
                     Some(TokenKind::Integer(_)) | Some(TokenKind::Float(_))
                     | Some(TokenKind::Text(_)) | Some(TokenKind::True)
