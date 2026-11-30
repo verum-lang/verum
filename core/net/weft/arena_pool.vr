@@ -169,6 +169,7 @@ implement ArenaPool {
     /// Acquire an arena for the lifetime of a request. On drop the
     /// lease calls `reset()` and returns the arena to the free list.
     public fn acquire(&self) -> ArenaLease {
+        let pool = self.state.clone();
         let arena = {
             let mut free = self.state.free.lock().unwrap_or_else(|p| p.into_inner());
             match free.pop() {
@@ -185,7 +186,7 @@ implement ArenaPool {
         self.state.leases_total.fetch_add(1, MemoryOrdering.AcqRel);
         ArenaLease {
             arena: Maybe.Some(arena),
-            pool: self.state.clone(),
+            pool: pool,
         }
     }
 
