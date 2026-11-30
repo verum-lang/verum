@@ -1,0 +1,24 @@
+module receiver_defaults;
+
+type Render is protocol { fn status(self) -> Int; };
+type Source is protocol { type Failure: Render; fn issue(&self) -> Self.Failure; };
+type Conflict is { value: Int };
+type Invalid is { value: Int };
+type Sample is { value: Int };
+type Other is { value: Int };
+implement Render for Conflict { fn status(self) -> Int { self.value + 400 } }
+implement Render for Invalid { fn status(self) -> Int { self.value + 420 } }
+implement Source for Sample {
+    type Failure = Conflict;
+    fn issue(&self) -> Conflict { Conflict { value: self.value } }
+}
+implement Source for Other {
+    type Failure = Invalid;
+    fn issue(&self) -> Invalid { Invalid { value: self.value } }
+}
+
+fn status_of<S: Source>(sample: S) -> Int { sample.issue().status() }
+fn probe_distinct() -> Int {
+    if status_of(Sample { value: 9 }) == 409 && status_of(Other { value: 2 }) == 422 { 1 } else { 0 }
+}
+fn main() -> Int { if probe_distinct() == 1 { 0 } else { 41 } }

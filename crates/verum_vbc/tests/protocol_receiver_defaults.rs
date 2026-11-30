@@ -246,3 +246,19 @@ fn actual_add_default_is_used_when_proving_a_blanket_requirement() {
         run(module, if exact { 73 } else { 7 });
     }
 }
+
+#[test]
+fn associated_member_calls_use_their_declaring_protocol() {
+    let source = include_str!("fixtures/associated_member_receiver.vr");
+    run(compile(source).unwrap(), 0);
+
+    let unbounded = source.replace("type Failure: Render;", "type Failure;");
+    let error = compile(&unbounded).expect_err("a method name does not establish a bound");
+    assert!(error.to_string().contains("no declared protocol method"), "{error}");
+
+    let other = "type OtherRender is protocol { fn status(self) -> Int; }; type Source is protocol";
+    let ambiguous = source.replace("type Source is protocol", other)
+        .replace("type Failure: Render;", "type Failure: Render + OtherRender;");
+    let error = compile(&ambiguous).expect_err("two declarations provide the same method");
+    assert!(error.to_string().contains("ambiguous protocol method"), "{error}");
+}
