@@ -142,6 +142,9 @@ public type Backtrace is {
     frames: List<StackFrame>,
 };
 
+@intrinsic("backtrace_frames")
+fn captured_stack_frames() -> List<StackFrame>;
+
 implement Backtrace {
     /// Create an empty backtrace.
     @inline(always)
@@ -162,8 +165,7 @@ implement Backtrace {
     /// empty if capture is not supported or is disabled at runtime.
     @inline(always)
     public fn capture() -> Backtrace {
-        // The interpreter supplies its live VBC frames. This body returns an empty trace.
-        Backtrace { frames: List.new() }
+        Backtrace { frames: captured_stack_frames() }
     }
 
     /// Get the frames in this backtrace.

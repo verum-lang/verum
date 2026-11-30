@@ -32839,6 +32839,19 @@ fn lower_sys_extended<'ctx>(
             Ok(())
         }
 
+        Some(SysSubOpcode::BacktraceFrames) => {
+            let mut cursor = 0;
+            let dst = read_reg_varlen(operands, &mut cursor)?;
+            if cursor != operands.len() {
+                return Err(LlvmLoweringError::internal("invalid stack frame capture operands"));
+            }
+            let runtime = RuntimeLowering::new(ctx.llvm_context());
+            let frames = runtime.lower_new_list(ctx.builder(), ctx.get_module())?;
+            ctx.set_register(dst, frames.into());
+            ctx.mark_list_register(dst);
+            Ok(())
+        }
+
         Some(SysSubOpcode::IsInterpreted) => {
             if operands.is_empty() {
                 return Err(LlvmLoweringError::internal(

@@ -5294,7 +5294,9 @@ pub enum SysSubOpcode {
     ExecutionTier = 0x20,
     /// `true` on the interpreter, `false` in AOT output.
     IsInterpreted = 0x21,
-    // 0x22-0x2F  RESERVED for runtime introspection.
+    /// Capture the caller's available stack frames in innermost-first order.
+    BacktraceFrames = 0x22,
+    // 0x23-0x2F  RESERVED for runtime introspection.
     /// Read an environment variable (dst, name) → Text | Unit.
     EnvGet = 0x30,
     /// Set an environment variable (name, value).
@@ -5340,6 +5342,7 @@ impl SysSubOpcode {
             0x08 => Some(Self::LinuxSignalWatch),
             0x20 => Some(Self::ExecutionTier),
             0x21 => Some(Self::IsInterpreted),
+            0x22 => Some(Self::BacktraceFrames),
             0x30 => Some(Self::EnvGet),
             0x31 => Some(Self::EnvSet),
             0x32 => Some(Self::EnvUnset),
@@ -17496,10 +17499,11 @@ mod tests {
         );
         assert_eq!(
             sweep(SysSubOpcode::from_byte, SysSubOpcode::to_byte),
-            24,
+            25,
             "SysSubOpcode variant count drift"
         );
         for (byte, operation) in [
+            (0x22, SysSubOpcode::BacktraceFrames),
             (0x33, SysSubOpcode::ArgumentCount),
             (0x34, SysSubOpcode::ArgumentBytes),
             (0x35, SysSubOpcode::EnvironmentBytes),

@@ -1396,6 +1396,13 @@ impl IntrinsicLowering {
                 operands: vec![],
                 region: None,
             }),
+            InlineSequenceId::BacktraceFrames => self.emit(MlirOp {
+                name: "verum.backtrace.frames".into(),
+                attrs: vec![],
+                result_types: vec![MlirType::Ptr],
+                operands: vec![],
+                region: None,
+            }),
             InlineSequenceId::IsInterpretedSeq => self.emit(MlirOp {
                 name: "arith.constant".to_string(),
                 attrs: vec![MlirAttr {
