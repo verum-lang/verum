@@ -89,6 +89,14 @@ public type H3Response is {
 };
 
 implement H3Request {
+    /// Transfer the method, scheme, authority, request target, ordinary fields and body.
+    public fn into_parts(self) -> (H3Method, Text, Text, Text, List<QpackHeaderField>, List<Byte>) {
+        (self.method, self.scheme, self.authority, self.path, self.headers, self.body)
+    }
+
+    /// Borrow the payload while constructing a DATA frame.
+    public fn body_bytes(&self) -> &[Byte] { self.body.as_slice() }
+
     public fn get(authority: Text, path: Text) -> H3Request {
         H3Request {
             method: H3Method.Get,

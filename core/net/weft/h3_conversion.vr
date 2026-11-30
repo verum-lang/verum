@@ -10,7 +10,8 @@ mount core.net.weft.error.{WeftError, IntoResponse};
 /// Convert decoded HTTP/3 data to Weft's transport-independent request.
 /// Unsupported methods are refused; no other method is substituted.
 public fn h3_to_weft_request(req: H3Request) -> Result<WeftRequest, WeftError> {
-    let method = match req.method {
+    let (verb, _scheme, authority, target, fields, body) = req.into_parts();
+    let method = match verb {
         H3Method.Get     => Method.Get,
         H3Method.Post    => Method.Post,
         H3Method.Put     => Method.Put,
@@ -25,28 +26,28 @@ public fn h3_to_weft_request(req: H3Request) -> Result<WeftRequest, WeftError> {
             else { return Result.Err(WeftError.MethodNotAllowed); }
         },
     };
-    let (path, query) = match req.path.split_once(&"?") {
+    let (path, query) = match target.split_once(&"?") {
         Maybe.Some((path, query)) => (path, Maybe.Some(query)),
-        Maybe.None => (req.path.clone(), Maybe.None),
+        Maybe.None => (target, Maybe.None),
     };
-    let mut headers = Headers.with_capacity(req.headers.len() + 1);
-    for header in &req.headers {
+    let mut headers = Headers.with_capacity(fields.len() + 1);
+    for header in &fields {
         headers.append(&header.name, &header.value);
     }
     // HTTP/3 carries authority in a pseudo-header, outside regular headers.
-    headers.set(&"host", &req.authority);
+    headers.set(&"host", &authority);
     // H3Request has no transport peer address. The constructor preserves
     // that absence until the transport supplies one with with_peer().
-    Result.Ok(WeftRequest.new(method, path, query, headers, req.body))
+    Result.Ok(WeftRequest.new(method, path, query, headers, body))
 }
 
 /// Preserve response status, repeated headers and body in their source order.
 public fn weft_to_h3_response(resp: Response) -> H3Response {
-    let mut response = H3Response.status(resp.status.code() as UInt16);
-    for (name, value) in resp.headers.iter() {
+    let mut response = H3Response.status(resp.status_code().code() as UInt16);
+    for (name, value) in resp.headers().iter() {
         response = response.with_header(name.clone(), value.clone());
     }
-    response.body = resp.body;
+    response.body = resp.into_body();
     response
 }
 
