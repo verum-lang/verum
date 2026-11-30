@@ -1394,7 +1394,8 @@ impl VbcCodegen {
             });
         // Branch and block results acquire their declaration during lowering.
         // Read it before a destructured name can shadow one of their operands.
-        let tuple_declaration = if matches!(pattern.kind, verum_ast::PatternKind::Tuple(_)) {
+        let pattern_declaration = if matches!(pattern.kind, verum_ast::PatternKind::Tuple(_)
+            | verum_ast::PatternKind::Record { .. } | verum_ast::PatternKind::Variant { .. }) {
             ty.and_then(|ty| self.source_type_in_current_scope(ty))
                 .or_else(|| inferred_copy_type.clone())
                 .or_else(|| value.and_then(|expr| self.source_expression_declaration(expr, None, 0)))
@@ -1563,7 +1564,7 @@ impl VbcCodegen {
                 }
                 _ => reg,
             }};
-            if let Some(declaration) = &tuple_declaration {
+            if let Some(declaration) = &pattern_declaration {
                 self.bind_typed_pattern(pattern, bound, declaration, None)?;
             } else {
                 self.compile_pattern_bind(pattern, bound)?;

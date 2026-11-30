@@ -324,6 +324,32 @@ fn a_loan_of_a_local_sum_prevents_its_payload_from_being_detached() {
 }
 
 #[test]
+fn destructuring_an_applied_record_keeps_its_borrowed_owner_alive() {
+    for (pattern, binding) in [("target", "target"), ("target: borrowed", "borrowed")] {
+        let source = format!(r#"
+            type Owner<T> is {{ value: T }};
+            type affine Ticket<T> is {{ target: &Owner<T>, serial: Int }};
+            implement<T> Ticket<T> {{
+                fn consume(self) -> Int {{
+                    let Ticket {{ {pattern}, serial }} = self;
+                    {binding}.value;
+                    serial
+                }}
+            }}
+            fn probe() -> Int {{
+                let original = Owner {{ value: 70 }};
+                let ticket = Ticket {{ target: &original, serial: 3 }};
+                let serial = ticket.consume();
+                original.value + serial
+            }}
+        "#);
+        for bootstrap in [false, true] {
+            assert_eq!(run(&source, bootstrap), 73);
+        }
+    }
+}
+
+#[test]
 fn an_owned_await_output_transfers_the_selected_field_and_drops_its_sibling() {
     let source = r#"
         type Packet is Full((Handle, Handle)) | Empty;
