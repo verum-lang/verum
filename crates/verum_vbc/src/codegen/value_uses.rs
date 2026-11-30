@@ -85,6 +85,8 @@ pub(super) struct ValueUseRecorder {
     // Only an uninterrupted sequence of emitted Mov operations forwards this
     // source identity. Any other opcode clears it; this is not CFG inference.
     forwarded: Map<Reg, BindingFact>,
+    /// Success fields explicitly moved out of their owning carrier by `?`.
+    detached_payloads: verum_common::Set<Reg>,
     pub uses: List<ValueUseReceipt>,
     exhausted: bool,
     // Scoped guards observe actual source identities while their bindings are
@@ -116,6 +118,7 @@ impl ValueUseRecorder {
     }
     pub(super) fn forget(&mut self, reg: Reg) -> Option<BindingFact> {
         self.forwarded.remove(&reg);
+        self.detached_payloads.remove(&reg);
         self.active.remove(&reg)
     }
     pub fn set_type(&mut self, reg: Reg, ty: TypeRef, discipline: ResourceDiscipline) {
@@ -708,6 +711,30 @@ impl super::VbcCodegen {
     pub(super) fn can_extract_sum_field(&self, ty: &TypeRef) -> bool {
         ty.base_type_id().and_then(|id| self.type_by_id(id)).is_some_and(|sum|
             sum.kind == crate::types::TypeKind::Sum && sum.drop_fn.is_none() && !sum.is_transparent_wrapper)
+    }
+
+    pub(super) fn owns_pattern_temporary(&self, expr: &verum_ast::Expr, reg: Reg) -> bool {
+        use verum_ast::ExprKind;
+        let value = Self::normalized_place(expr);
+        match &value.kind {
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } => true,
+            ExprKind::Await(_) => self.ctx.declared_result_types.get(&value.span)
+                .and_then(Option::as_ref)
+                .is_some_and(|output| self.can_extract_sum_field(output)),
+            ExprKind::Try(_) => self.ctx.registers.value_uses.detached_payloads.contains(&reg),
+            _ => false,
+        }
+    }
+
+    pub(super) fn retire_variant_field(&mut self, owner: Reg, field: u32) {
+        let empty = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::LoadUnit { dst: empty });
+        self.ctx.emit(PatternProjection::Variant(field).clear(owner, empty));
+        self.ctx.free_temp(empty);
+    }
+
+    pub(super) fn record_detached_payload(&mut self, reg: Reg) {
+        self.ctx.registers.value_uses.detached_payloads.insert(reg);
     }
 
     /// The same input registers own the parameters on a caught unwind. A

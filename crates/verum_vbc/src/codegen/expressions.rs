@@ -19421,16 +19421,7 @@ impl VbcCodegen {
         let scrutinee_type = self.declared_expression_result(
             scrutinee, Some(scrutinee_reg), scrutinee_start, self.ctx.instructions.len(),
         );
-        // A call or checked await output owns its temporary sum shell.
-        // A user destructor must always see the original active variant.
-        let value = Self::normalized_place(scrutinee);
-        let temporary = match &value.kind {
-            ExprKind::Call { .. } | ExprKind::MethodCall { .. } => true,
-            ExprKind::Await(_) => self.ctx.declared_result_types.get(&value.span)
-                .and_then(Option::as_ref)
-                .is_some_and(|output| self.can_extract_sum_field(output)),
-            _ => false,
-        };
+        let temporary = self.owns_pattern_temporary(scrutinee, scrutinee_reg);
         let retires_owner = returning_owner == Some(scrutinee_reg) || temporary;
         let mut can_transfer = retires_owner
             && scrutinee_type.as_ref().is_some_and(|ty| self.can_extract_sum_field(ty));
@@ -19534,12 +19525,7 @@ impl VbcCodegen {
                 if let Some(field) = field {
                     // Typed cleanup already treats Unit as a retired slot. The
                     // subject still owns its shell and every sibling field.
-                    let retired = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::LoadUnit { dst: retired });
-                    self.ctx.emit(Instruction::SetVariantData {
-                        variant: scrutinee_reg, field, value: retired,
-                    });
-                    self.ctx.free_temp(retired);
+                    self.retire_variant_field(scrutinee_reg, field);
                 }
             } else {
                 self.ctx.emit(Instruction::LoadUnit { dst: result });
@@ -26984,10 +26970,7 @@ impl VbcCodegen {
                 let argument = receive_residual(self)?;
                 let error = self.ctx.alloc_temp();
                 self.ctx.emit(Instruction::GetVariantData { dst: error, variant: argument, field: 0 });
-                let retired = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::LoadUnit { dst: retired });
-                self.ctx.emit(Instruction::SetVariantData { variant: argument, field: 0, value: retired });
-                self.ctx.free_temp(retired);
+                self.retire_variant_field(argument, 0);
                 self.emit_local_drop(argument, failure_type.as_ref());
                 let converted = self.emit_residual_conversion(conversion, error);
                 let returned = self.ctx.alloc_temp();
@@ -27042,6 +27025,15 @@ impl VbcCodegen {
             value: inner_reg,
             tag: payload_field,
         });
+        if (is_result_type || is_maybe_type)
+            && projected.is_some()
+            && self.owns_pattern_temporary(inner, inner_reg)
+            && let Some(owner) = declared.as_ref().filter(|ty| self.can_extract_sum_field(ty))
+        {
+            self.retire_variant_field(inner_reg, payload_field);
+            self.emit_local_drop(inner_reg, Some(owner));
+            self.record_detached_payload(result);
+        }
         if span.start < span.end {
             self.ctx.declared_result_types.insert(span, projected);
         }

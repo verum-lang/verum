@@ -72,10 +72,7 @@ impl VbcCodegen {
             .ok_or_else(|| CodegenError::internal("conditional pattern has no scrutinee"))?;
         let ty =
             self.declared_expression_result(expr, Some(value), start, self.ctx.instructions.len());
-        let owned = matches!(
-            Self::normalized_place(expr).kind,
-            ExprKind::Call { .. } | ExprKind::MethodCall { .. }
-        ) && ty
+        let owned = self.owns_pattern_temporary(expr, value) && ty
             .as_ref()
             .and_then(TypeRef::base_type_id)
             .and_then(|id| self.type_by_id(id))
@@ -174,14 +171,7 @@ impl VbcCodegen {
             }
             binding.pattern_alias = None;
             binding.conditional_owner = true;
-            let empty = self.ctx.alloc_temp();
-            self.ctx.emit(Instruction::LoadUnit { dst: empty });
-            self.ctx.emit(Instruction::SetVariantData {
-                variant: subject.register,
-                field: field.field,
-                value: empty,
-            });
-            self.ctx.free_temp(empty);
+            self.retire_variant_field(subject.register, field.field);
         }
     }
 
