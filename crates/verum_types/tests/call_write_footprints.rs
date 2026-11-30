@@ -2065,3 +2065,52 @@ fn a_registered_transform_must_pass_its_own_return_lifetime_check() {
     let found = registered_errors([("storage", escaping.into()), ("consumer", client.into())]);
     assert!(found.iter().any(|error| error.contains("cannot establish the lifetime")), "{found:?}");
 }
+
+
+#[test]
+fn writing_owned_arguments_through_a_reborrow_keeps_the_stored_destination() {
+    let owner = "type Sink is protocol { fn write_scalar(&mut self, value: Int); };
+        type Output is { dest: &mut (dyn Sink) };
+        implement Output {
+            fn submit(&mut self, data: &[Int]) {
+                let target = &mut *self.dest;
+                let mut i: Int = 0;
+                while i < 2 { target.write_scalar(data[i] as Int); i = i + 1; }
+            }
+        }";
+    let caller = "fn kept(mut out: Output) -> Output {
+        { let first: [Int; 2] = [1, 2]; out.submit(&first); }
+        { let second: [Int; 2] = [3, 4]; out.submit(&second); }
+        out
+    }";
+    let found = module_errors("sink_owner", &format!("{owner} {caller}"));
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn an_open_sink_cannot_retain_a_shorter_loan_or_replace_its_stored_destination() {
+    let owner = "type Sink is protocol {
+            fn remember(&mut self, input: &Int);
+            fn write_scalar(&mut self, value: Int);
+        };
+        type Output is { dest: &mut (dyn Sink) };
+        type Counter is { n: Int };
+        implement Sink for Counter {
+            fn remember(&mut self, input: &Int) { self.n = *input; }
+            fn write_scalar(&mut self, value: Int) { self.n = value; }
+        }";
+    for (arguments, body, caller) in [
+        ("input: &Int", "let target = &mut *self.dest; target.remember(input);",
+         "{ let short = 7; out.submit(&short); } out"),
+        ("input: &Int", "let target = &mut *self.dest; let alias = target; alias.remember(input);",
+         "{ let short = 7; out.submit(&short); } out"),
+        ("input: &mut (dyn Sink)", "self.dest = input;",
+         "let mut short = Counter { n: 1 }; out.submit(&mut short); out"),
+    ] {
+        let source = format!("{owner}
+            implement Output {{ fn submit(&mut self, {arguments}) {{ {body} }} }}
+            fn escaping(mut out: Output) -> Output {{ {caller} }}");
+        let found = module_errors("sink_owner", &source);
+        assert!(found.iter().any(|e| e.contains("short") && e.contains("does not live long enough")), "{body}: {found:?}");
+    }
+}

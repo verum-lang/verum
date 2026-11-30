@@ -1,6 +1,9 @@
 //! Identify the stored reference slots a selected method can overwrite.
 //! A reborrow of a referent leaves its slot intact. A call receiving the
 //! whole exclusive receiver must supply its own checked write footprint.
+#[path = "receiver_write_footprint/reborrow.rs"]
+mod reborrow;
+
 use super::*;
 use verum_ast::expr::{ArrayExpr, ConditionKind, UnOp};
 use verum_ast::pattern::VariantPatternData;
@@ -26,6 +29,104 @@ enum BodyNode<'a> {
     Expression(&'a Expr),
     Block(&'a Block),
     Pattern(&'a Pattern),
+}
+
+// These expressions only group other operations. Both write proofs must
+// visit every branch and its bindings within the same source budget.
+fn queue_body_structure<'a>(value: &'a Expr, pending: &mut List<BodyNode<'a>>, remaining: usize) -> Option<bool> {
+    use BodyNode::{Block as Body, Expression as Value, Pattern as Binding};
+    match &value.kind {
+        ExprKind::Array(ArrayExpr::Repeat { value, count }) => {
+            pending.extend([Value(value), Value(count)])
+        }
+        ExprKind::Tuple(parts) | ExprKind::Array(ArrayExpr::List(parts))
+            if parts.len() <= remaining =>
+        {
+            pending.extend(parts.iter().map(Value))
+        }
+        ExprKind::Range { start, end, .. } => {
+            pending.extend(start.as_deref().map(Value));
+            pending.extend(end.as_deref().map(Value));
+        }
+        ExprKind::Block(block) => pending.push(Body(block)),
+        ExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } if condition.conditions.len() <= remaining => {
+            for condition in &condition.conditions {
+                let ConditionKind::Expr(test) = condition else {
+                    return None;
+                };
+                pending.push(Value(test));
+            }
+            pending.push(Body(then_branch));
+            pending.extend(else_branch.as_deref().map(Value));
+        }
+        ExprKind::Match { expr, arms } if arms.len() <= remaining => {
+            pending.push(Value(expr));
+            for arm in arms {
+                if !arm.attributes.is_empty() || arm.with_clause.is_some() {
+                    return None;
+                }
+                pending.extend([Binding(&arm.pattern), Value(&arm.body)]);
+                pending.extend(arm.guard.as_deref().map(Value));
+            }
+        }
+        ExprKind::Loop {
+            body, invariants, ..
+        } if invariants.is_empty() => pending.push(Body(body)),
+        ExprKind::While {
+            condition,
+            body,
+            invariants,
+            decreases,
+            ..
+        } if invariants.is_empty() && decreases.is_empty() => {
+            pending.extend([Value(condition), Body(body)])
+        }
+        ExprKind::For {
+            iter,
+            body,
+            pattern,
+            invariants,
+            decreases,
+            ..
+        } if invariants.is_empty()
+            && decreases.is_empty()
+            && !rooted_in_receiver(iter) =>
+        {
+            pending.extend([Value(iter), Body(body), Binding(pattern)])
+        }
+        _ => return Some(false),
+    }
+    Some(true)
+}
+
+fn queue_body_pattern<'a>(pattern: &'a Pattern, forbidden: Option<&Text>, pending: &mut List<BodyNode<'a>>, remaining: usize) -> Option<()> {
+    use BodyNode::Pattern as Binding;
+    match &pattern.kind {
+        PatternKind::Ident { name, .. }
+            if forbidden.is_some_and(|input| input == &name.name) =>
+        {
+            return None;
+        }
+        PatternKind::Wildcard
+        | PatternKind::Literal(_)
+        | PatternKind::Ident {
+            by_ref: false,
+            subpattern: None,
+            ..
+        } => (),
+        PatternKind::Tuple(parts)
+        | PatternKind::Variant {
+            data: Some(VariantPatternData::Tuple(parts)),
+            ..
+        } if parts.len() <= remaining => pending.extend(parts.iter().map(Binding)),
+        PatternKind::Variant { data: None, .. } => (),
+        _ => return None,
+    }
+    Some(())
 }
 
 #[derive(Default)]
@@ -87,7 +188,8 @@ impl TypeChecker {
         if carrier.is_none() {
             let fields = self.extract_record_fields(&inner).ok()?;
             if !fields.values().any(|field| match field {
-                Type::Reference { mutable: true, inner } => !self.may_supply_call_borrow(inner),
+                Type::Reference { mutable: true, inner } => matches!(inner.as_ref(), Type::DynProtocol { .. })
+                    || !self.may_supply_call_borrow(inner),
                 ty => self.carries_stored_loan(ty) && !self.may_store_writable_reference(ty),
             }) {
                 return None;
@@ -204,6 +306,11 @@ impl PreparedReceiver {
             } else {
                 None
             };
+            if let Some(referent) = checker.dynamic_field_reborrow(receiver, selected.declaration()) {
+                checker.isolated_reborrow_body(selected.declaration(), &referent, &mut remaining)?;
+                pending.push(Visit::Leave(selected));
+                continue;
+            }
             let mut transform_sites = List::new();
             let calls = checker.receiver_body_footprint(
                 receiver,
@@ -282,6 +389,20 @@ impl TypeChecker {
         else {
             return None;
         };
+        let (owner, declaration) = self.type_registry.callable_declaration(span)?;
+        if has_implicit_call_computation(declaration)
+            || declaration.throws_clause.is_some()
+            || !declaration.generics.is_empty()
+            || declaration.is_unsafe
+            || declaration.is_variadic
+        {
+            return None;
+        }
+        let owner = owner.clone();
+        let selected = self.selected_callable_source(span, &owner, declaration)?;
+        if self.dynamic_field_reborrow(receiver, selected.declaration()).is_some() {
+            return Some((owner, selected, false));
+        }
         if self.may_return_input_loan(&return_type) || !self.footprint_cleanup(&return_type, span)
         {
             return None;
@@ -302,20 +423,7 @@ impl TypeChecker {
                 needs_transfer = true;
             }
         }
-        let (owner, declaration) = self.type_registry.callable_declaration(span)?;
-        if has_implicit_call_computation(declaration)
-            || declaration.throws_clause.is_some()
-            || !declaration.generics.is_empty()
-            || declaration.is_unsafe
-            || declaration.is_variadic
-        {
-            return None;
-        }
-        Some((
-            owner.clone(),
-            self.selected_callable_source(span, owner, declaration)?,
-            needs_transfer,
-        ))
+        Some((owner, selected, needs_transfer))
     }
 
     /// Keep managed values whose cleanup is known, including unused owned
@@ -616,27 +724,8 @@ impl TypeChecker {
                     }
                     pending.extend(block.expr.as_deref().map(Value));
                 }
-                Binding(pattern) => match &pattern.kind {
-                    PatternKind::Ident { name, .. }
-                        if element_store.is_some_and(|(_, input)| input == &name.name) =>
-                    {
-                        return None;
-                    }
-                    PatternKind::Wildcard
-                    | PatternKind::Literal(_)
-                    | PatternKind::Ident {
-                        by_ref: false,
-                        subpattern: None,
-                        ..
-                    } => (),
-                    PatternKind::Tuple(parts)
-                    | PatternKind::Variant {
-                        data: Some(VariantPatternData::Tuple(parts)),
-                        ..
-                    } if parts.len() <= *remaining => pending.extend(parts.iter().map(Binding)),
-                    PatternKind::Variant { data: None, .. } => (),
-                    _ => return None,
-                },
+                Binding(pattern) => queue_body_pattern(pattern, element_store.map(|(_, input)| input), &mut pending, *remaining)?,
+                Value(value) if queue_body_structure(value, &mut pending, *remaining)? => (),
                 Value(value) => match &value.kind {
                     ExprKind::Return(_) | ExprKind::Try(_) if element_store.is_some() => {
                         return None;
@@ -758,68 +847,7 @@ impl TypeChecker {
                         }
                         pending.extend([Value(expr), Value(index)]);
                     }
-                    ExprKind::Array(ArrayExpr::Repeat { value, count }) => {
-                        pending.extend([Value(value), Value(count)])
-                    }
-                    ExprKind::Tuple(parts) | ExprKind::Array(ArrayExpr::List(parts))
-                        if parts.len() <= *remaining =>
-                    {
-                        pending.extend(parts.iter().map(Value))
-                    }
-                    ExprKind::Range { start, end, .. } => {
-                        pending.extend(start.as_deref().map(Value));
-                        pending.extend(end.as_deref().map(Value));
-                    }
-                    ExprKind::Block(block) | ExprKind::Unsafe(block) => pending.push(Body(block)),
-                    ExprKind::If {
-                        condition,
-                        then_branch,
-                        else_branch,
-                    } if condition.conditions.len() <= *remaining => {
-                        for condition in &condition.conditions {
-                            let ConditionKind::Expr(test) = condition else {
-                                return None;
-                            };
-                            pending.push(Value(test));
-                        }
-                        pending.push(Body(then_branch));
-                        pending.extend(else_branch.as_deref().map(Value));
-                    }
-                    ExprKind::Match { expr, arms } if arms.len() <= *remaining => {
-                        pending.push(Value(expr));
-                        for arm in arms {
-                            if !arm.attributes.is_empty() || arm.with_clause.is_some() {
-                                return None;
-                            }
-                            pending.extend([Binding(&arm.pattern), Value(&arm.body)]);
-                            pending.extend(arm.guard.as_deref().map(Value));
-                        }
-                    }
-                    ExprKind::Loop {
-                        body, invariants, ..
-                    } if invariants.is_empty() => pending.push(Body(body)),
-                    ExprKind::While {
-                        condition,
-                        body,
-                        invariants,
-                        decreases,
-                        ..
-                    } if invariants.is_empty() && decreases.is_empty() => {
-                        pending.extend([Value(condition), Body(body)])
-                    }
-                    ExprKind::For {
-                        iter,
-                        body,
-                        pattern,
-                        invariants,
-                        decreases,
-                        ..
-                    } if invariants.is_empty()
-                        && decreases.is_empty()
-                        && !rooted_in_receiver(iter) =>
-                    {
-                        pending.extend([Value(iter), Body(body), Binding(pattern)])
-                    }
+                    ExprKind::Unsafe(block) => pending.push(Body(block)),
                     ExprKind::Break { value, .. } | ExprKind::Return(value) => {
                         pending.extend(value.as_deref().map(Value))
                     }
