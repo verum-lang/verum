@@ -14,7 +14,8 @@ fn classify_utf8_open_targets_and_return_owned_sidecar_names() {
     let module = joined_task::module_from_units(
         sources, "mod.vr", include_str!("fixtures/sqlite_filenames.vr"), &[],
     );
-    joined_task::check_both_images(module, "core.probe_filenames", 1);
+    joined_task::check_both_images(module.clone(), "core.probe_filenames", 1);
+    joined_task::check_both_images(module, "core.probe_open_outcomes", 1);
 }
 
 #[test]

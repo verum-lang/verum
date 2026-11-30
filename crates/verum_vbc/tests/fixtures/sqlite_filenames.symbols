@@ -1,5 +1,7 @@
 database/sqlite/native/open_v2/target.vr OpenTarget parse_target target_name target_path
 database/sqlite/native/open_v2/flags.vr OpenV2Flags SQLITE_OPEN_URI new_flags is_uri_enabled has
+database/sqlite/native/open_v2/result.vr OpenResult result_is_ok result_extended_code result_reason mount:OpenTarget mount:ExtendedCode mount:extended_numeric mount:Text mount:Bool
+database/sqlite/native/errors/code.vr PrimaryCode ExtendedCode extended_of extended_numeric primary_numeric
 database/sqlite/native/filename_api/filename.vr FilenameHandle new_handle sqlite3_filename_database sqlite3_filename_journal sqlite3_filename_wal sqlite3_filename_super_journal
 database/sqlite/native/filename_api/engine.vr mount:sqlite3_filename_database mount:sqlite3_filename_journal mount:sqlite3_filename_wal mount:sqlite3_filename_super_journal
 text/text.vr Text.starts_with Text.concat Text.from Clone@Text.clone Drop@Text.drop

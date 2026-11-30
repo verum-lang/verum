@@ -1,5 +1,7 @@
 mount core.database.sqlite.native.open_v2.target.{parse_target, target_name, target_path};
 mount core.database.sqlite.native.open_v2.flags.{new_flags, is_uri_enabled, SQLITE_OPEN_URI};
+mount core.database.sqlite.native.open_v2.result.{OpenResult, result_is_ok, result_extended_code, result_reason};
+mount core.database.sqlite.native.errors.code.{PrimaryCode, extended_of};
 mount core.database.sqlite.native.filename_api.filename.new_handle;
 mount core.database.sqlite.native.filename_api.engine.{
     sqlite3_filename_database, sqlite3_filename_journal, sqlite3_filename_wal,
@@ -29,5 +31,19 @@ fn probe_filenames() -> Int {
         sqlite3_filename_wal(&handle)
     };
     if wal != "архив/été.db-wal" || sqlite3_filename_wal(&new_handle("")) != "-wal" { return 10; }
+    1
+}
+
+fn probe_open_outcomes() -> Int {
+    let opened = OpenResult.OrOpened { handle: 73_i64, target: parse_target("file:sample", true) };
+    if !result_is_ok(&opened) || result_extended_code(&opened) != 0 { return 2; }
+    match opened {
+        OpenResult.OrOpened { handle, target } => {
+            if handle != 73_i64 || target_path(&target) != "file:sample" { return 3; }
+        }
+        _ => return 4,
+    }
+    let failed = OpenResult.OrFailed { code: extended_of(PrimaryCode.PcCantOpen, 2), reason: "open failed" };
+    if result_is_ok(&failed) || result_extended_code(&failed) != 526 || result_reason(&failed) != "open failed" { return 5; }
     1
 }

@@ -25,8 +25,8 @@ mount core.database.sqlite.native.open_v2.target.{
 };
 
 public type OpenResult is
-      OrOpened { handle: Int64, target: OpenTarget }
-    | OrFailed { code: ExtendedCode, reason: Text };
+      OrOpened { public handle: Int64, public target: OpenTarget }
+    | OrFailed { public code: ExtendedCode, public reason: Text };
 
 public fn result_is_ok(r: &OpenResult) -> Bool {
     match r {
