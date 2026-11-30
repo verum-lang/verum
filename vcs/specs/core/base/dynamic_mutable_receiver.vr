@@ -1,0 +1,43 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @expected-exit: 0
+// @description: Erased and generic method calls preserve the original mutable local or projected field.
+
+module mutable_object;
+
+type Counter is protocol {
+    fn set(&mut self, n: Int);
+    fn get(&self) -> Int;
+};
+type FieldCounter is { value: Int };
+type Replaced is { value: Int };
+type Holder is { pad: Int, counter: Replaced };
+
+implement Counter for FieldCounter {
+    fn set(&mut self, n: Int) { self.value = n; }
+    fn get(&self) -> Int { self.value }
+}
+implement Counter for Replaced {
+    fn set(&mut self, n: Int) { *self = Replaced { value: n }; }
+    fn get(&self) -> Int { self.value }
+}
+fn edit(counter: &mut dyn Counter, n: Int) -> Int { counter.set(n); counter.get() }
+fn through_generic<T: Counter>(counter: &mut T, n: Int) -> Int { counter.set(n); counter.get() }
+fn erase(counter: &mut dyn Counter, n: Int) -> Int { through_generic(counter, n) }
+
+fn main() -> Int {
+    let mut field = FieldCounter { value: 1 };
+    assert_eq(edit(&mut field, 17), 17);
+    assert_eq(field.value, 17);
+    let mut replaced = Replaced { value: 3 };
+    assert_eq(edit(&mut replaced, 29), 29);
+    assert_eq(replaced.value, 29);
+    assert_eq(erase(&mut replaced, 53), 53);
+    assert_eq(replaced.value, 53);
+    let mut row = Holder { pad: 11, counter: Replaced { value: 4 } };
+    assert_eq(edit(&mut row.counter, 71), 71);
+    assert_eq(row.counter.value, 71);
+    assert_eq(row.pad, 11);
+    0
+}

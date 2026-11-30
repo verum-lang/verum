@@ -33,6 +33,18 @@ fn a_conditional_replacement_observes_the_live_contents_of_the_same_cell() {
 }
 
 #[test]
+fn erased_methods_can_mutate_fields_or_replace_the_original_place() {
+    let source = include_str!("../../../vcs/specs/core/base/dynamic_mutable_receiver.vr");
+    let child = source_image::execute_module(source_image::module(source), |_| {});
+    assert_eq!(
+        child.status.code(),
+        Some(0),
+        "{}",
+        Text::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[test]
 fn environment_iterators_advance_the_original_snapshot() {
     const CHILD: &str = "VERUM_VARS_ITERATOR_FIXTURE";
     const TEST: &str = "environment_iterators_advance_the_original_snapshot";

@@ -57,6 +57,17 @@ impl R {
     fn permits_object_view(&self) -> bool {
         matches!(self, Self::Slot | Self::IndexedSlot | Self::ObjectFieldSlot | Self::MutableLocalSlot)
     }
+
+    fn incoming_place(&self) -> Option<mixed_inputs::Incoming> {
+        if self.permits_object_view() {
+            Some(mixed_inputs::Incoming::Cell { indexed: matches!(self, Self::IndexedSlot) })
+        } else if let Self::Parameter(source, _) = self {
+            Some(mixed_inputs::Incoming::Parameter(usize::from(*source)))
+        } else {
+            None
+        }
+    }
+
     fn copy_bounded(&self, budget: &mut Nodes, depth: usize) -> Option<Self> {
         budget.take(depth)?;
         Some(match self {
@@ -228,16 +239,20 @@ impl R {
     }
 }
 
+/// Instruction, selected native callee, and formal parameter.
+type SelectedArguments<T> = Map<usize, Map<u32, Map<usize, T>>>;
+
 #[derive(Clone, Debug)]
 pub(super) struct BodyFacts {
     pub result: Representation,
     pub value_inputs: Map<usize, Map<u16, bool>>,
     pub preloaded_scalars: Map<usize, u16>,
     pub parameter_uses: List<u8>,
-    pub call_inputs: Map<usize, Map<usize, bool>>,
+    /// One VBC dispatch site may emit native callees with different receiver demands.
+    pub call_inputs: SelectedArguments<bool>,
     /// Physical word passed to a selected formal that needs both the owning
     /// place and its current object. An absent fact is an unknown carrier.
-    receiving_cells: Map<usize, Map<usize, mixed_inputs::Incoming>>,
+    receiving_cells: SelectedArguments<mixed_inputs::Incoming>,
     pub may_write: bool,
 }
 impl BodyFacts {
@@ -609,8 +624,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
         for reg in &cleanup_owners {
             if let Some(usage) = parameter_uses.get_mut(usize::from(reg.0)) { *usage |= 4; }
         }
-        let mut call_inputs: Map<usize, Map<usize, bool>> = Map::new();
-        let mut receiving_cells: Map<usize, Map<usize, mixed_inputs::Incoming>> = Map::new();
+        let mut call_inputs: SelectedArguments<bool> = Map::new();
+        let mut receiving_cells: SelectedArguments<mixed_inputs::Incoming> = Map::new();
         let mut may_write = false;
         let sites: Map<usize, List<ReferenceSiteKind>> = self
             .sites
@@ -1092,41 +1107,48 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::CallM { dst, receiver, args, .. } if sites.get(&pc).is_some_and(|markers|
                     markers.iter().any(|site| matches!(site, ReferenceSiteKind::ObjectMethodArms { .. }))) => {
                     let arms = object_calls.get(&pc).map_or(&[][..], |calls| calls.as_slice());
-                    let complete = !arms.is_empty() && sites[&pc].contains(
-                        &ReferenceSiteKind::ObjectMethodArms { receiver: receiver.0, count: arms.len() }
-                    );
                     let registers: List<_> = std::iter::once(*receiver)
                         .chain((0..args.count).map(|i| Reg(args.start.0 + u16::from(i)))).collect();
-                    let mut demands = List::from_elem(if complete { 0 } else { 8 }, registers.len());
-                    demands[0] |= 1; // The switch consumes the concrete object header.
+                    let complete = !arms.is_empty()
+                        && sites[&pc].contains(&ReferenceSiteKind::ObjectMethodArms {
+                            receiver: receiver.0, count: arms.len(),
+                        })
+                        && arms.iter().all(|(_, receipt)| receipt.arguments.len() == registers.len());
                     let mut writes = !complete;
-                    for (target, receipt) in arms {
-                        if receipt.arguments.len() != registers.len() {
-                            demands.fill(8);
-                            writes = true;
-                            break;
+                    use_input(*receiver, 1, &state);
+                    if complete {
+                        // Only the header lookup consumes the current object. Each
+                        // selected method can independently require its storage cell.
+                        for (target, receipt) in arms {
+                            let body = self.emitted_body(*target);
+                            writes |= body.may_write;
+                            for (index, &reg) in registers.iter().enumerate() {
+                                if !matches!(receipt.arguments[index].view, ArgumentView::Register(source) if source == reg.0) {
+                                    use_input(reg, 8, &state);
+                                    continue;
+                                }
+                                let demand = body.parameter_uses.get(index).copied().unwrap_or(8);
+                                use_input(reg, demand, &state);
+                                let value = state.value(reg);
+                                if demand == 1 && (value.permits_object_view()
+                                    || (!body.may_write && matches!(value, R::SharedLocalSlot | R::ReadOnlyFieldSlot))) {
+                                    call_inputs.entry(pc).or_default().entry(*target).or_default().insert(index, matches!(value, R::IndexedSlot));
+                                } else if demand == mixed_inputs::OBJECT_AND_PLACE
+                                    && let Some(place) = value.incoming_place()
+                                {
+                                    receiving_cells.entry(pc).or_default().entry(*target).or_default().insert(index, place);
+                                }
+                            }
                         }
-                        let body = self.emitted_body(*target);
-                        writes |= body.may_write;
-                        for (index, reg) in registers.iter().enumerate() {
-                            let identity = matches!(receipt.arguments[index].view,
-                                ArgumentView::Register(source) if source == reg.0);
-                            demands[index] |= if identity {
-                                body.parameter_uses.get(index).copied().unwrap_or(8)
-                            } else { 8 };
+                    } else {
+                        for reg in &registers { use_input(*reg, 8, &state); }
+                    }
+                    if complete {
+                        let header = state.value(*receiver);
+                        if header.permits_object_view() || matches!(header, R::SharedLocalSlot | R::ReadOnlyFieldSlot) {
+                            value_inputs.entry(pc).or_default().insert(receiver.0, matches!(header, R::IndexedSlot));
                         }
                     }
-                    let mut header_slot = None;
-                    for (index, (&reg, &demand)) in registers.iter().zip(&demands).enumerate() {
-                        use_input(reg, demand, &state);
-                        let value = state.value(reg);
-                        if demand == 1 && (value.permits_object_view()
-                            || (!writes && matches!(value, R::SharedLocalSlot | R::ReadOnlyFieldSlot))) {
-                            call_inputs.entry(pc).or_default().insert(index, matches!(value, R::IndexedSlot));
-                            if index == 0 { header_slot = Some(matches!(value, R::IndexedSlot)); }
-                        }
-                    }
-                    if let Some(indexed) = header_slot { value_inputs.entry(pc).or_default().insert(receiver.0, indexed); }
                     if writes {
                         may_write = true;
                         state.invalidate_storage();
@@ -1161,13 +1183,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                 if demand == mixed_inputs::OBJECT_AND_PLACE
                                     && matches!(argument.view, ArgumentView::Register(_))
                                 {
-                                    let incoming = if value.permits_object_view() {
-                                        Some(mixed_inputs::Incoming::Cell { indexed: matches!(value, R::IndexedSlot) })
-                                    } else if let R::Parameter(source, _) = &value {
-                                        Some(mixed_inputs::Incoming::Parameter(usize::from(*source)))
-                                    } else { None };
-                                    if let Some(incoming) = incoming {
-                                        receiving_cells.entry(pc).or_default().insert(index, incoming);
+                                    if let Some(incoming) = value.incoming_place() {
+                                        receiving_cells.entry(pc).or_default().entry(*id).or_default().insert(index, incoming);
                                     }
                                 }
                                 // An adapted cell is not the caller register's carrier.
@@ -1187,7 +1204,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                             mutability: verum_vbc::types::Mutability::Immutable, ..
                                         }));
                                 if demand == 1 && (value.permits_object_view() || reads_shared) {
-                                    call_inputs.entry(pc).or_default().insert(index, matches!(value, R::IndexedSlot));
+                                    call_inputs.entry(pc).or_default().entry(*id).or_default().insert(index, matches!(value, R::IndexedSlot));
                                     value = R::Unknown; // contents are not another proved cell
                                 }
                                 value
@@ -1667,8 +1684,8 @@ pub(super) fn apply<'ctx>(
             };
             plans.push((anchor, None, value, indexed));
         }
-        for (_, call) in calls.get(&id).into_iter().flatten() {
-            let Some(arguments) = facts.call_inputs.get(&call.instruction) else {
+        for (target, call) in calls.get(&id).into_iter().flatten() {
+            let Some(arguments) = facts.call_inputs.get(&call.instruction).and_then(|bodies| bodies.get(target)) else {
                 continue;
             };
             // This is the actual emitted argument list, after static receiver

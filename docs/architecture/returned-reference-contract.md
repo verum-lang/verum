@@ -883,6 +883,14 @@ a conditional replacement and forwarding through another proven parameter.
 An exported or address-taken function, an omitted call, or an unresolved
 argument prevents this inference.
 
+An erased method call carries the declared protocol receiver into VBC.
+The native switch reads the current object's type from its header. Each
+selected implementation has its own argument receipt at that instruction.
+A method that replaces the referent receives the original cell. An
+implementation that reads or updates its fields receives the current
+object. A later dispatch reads the header again after replacement.
+The same rule applies to a cell projected from an enclosing record.
+
 A native `RefLocal` can issue the address of a mutable local holding a record.
 When `ToRawPtr` forwards that exact word, a field access loads the current
 record handle from the local. Whole-value replacement writes to the original
