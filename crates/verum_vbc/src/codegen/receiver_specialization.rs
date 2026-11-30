@@ -139,18 +139,33 @@ impl VbcCodegen {
             // A contextual result can distinguish identical operand types.
             // Its checked declaration still has to accept these operands.
             if checked.is_some_and(|selected| selected != function.id) { continue; }
-            let Some(bindings) = self.source_call_bindings(function, Some(owner), call.explicit, call.operands, None, call.depth)
+            let params = match &function.callable_signature {
+                Some(TypeRef::Function { params, .. }) => std::borrow::Cow::Borrowed(params.as_slice()),
+                _ => {
+                    let Some(params) = self.ctx.semantic_fn_params.get(&function.id)
+                        .and_then(|params| params.iter().cloned().collect::<Option<Vec<_>>>()) else { continue; };
+                    std::borrow::Cow::Owned(params)
+                }
+            };
+            let Some(mut bindings) = self.bind_source_call_operands(function, &params, Some(owner), call.explicit, call.operands, None, call.depth)
             else { continue; };
+            if self.bind_overloaded_method_equations(function, row, &mut bindings).is_none() { continue; }
             let application = row.application.as_ref().expect("source-owned application");
             let Some(arguments) = application.arguments.iter().map(|arg|
                 super::constructor_types::fully_bound(arg, &bindings).then(|| bindings.apply(arg).ok()).flatten()
             ).collect::<Option<List<_>>>() else { continue; };
+            let output = match &function.callable_signature {
+                Some(TypeRef::Function { return_type, .. }) => bindings.apply(return_type).ok(),
+                // A default can call an explicit implementation before its body
+                // has established an omitted result. The selected protocol slot
+                // already declares that result in the caller's argument space.
+                _ => self.forward_protocol_method_output(function, row, &arguments, owner, call),
+            };
+            let Some(output) = output else { continue; };
             if selected.is_some() { return Err(invalid("more than one")); }
-            selected = Some((function, row, arguments, bindings));
+            selected = Some((function, row, arguments, output));
         }
-        let (function, row, arguments, bindings) = selected.ok_or_else(|| invalid("no"))?;
-        let Some(TypeRef::Function { return_type, .. }) = &function.callable_signature else { return Err(invalid("no")); };
-        let output = bindings.apply(return_type).map_err(|error| CodegenError::internal(error.to_string()))?;
+        let (function, row, arguments, output) = selected.ok_or_else(|| invalid("no"))?;
         let protocol = TypeId(row.protocol.0);
         let application = TypeRef::instantiated(protocol, arguments.iter().cloned());
         let mut remaining = crate::types::MAX_TYPE_REF_NODES;
