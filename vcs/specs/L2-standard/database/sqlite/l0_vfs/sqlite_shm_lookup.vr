@@ -1,0 +1,42 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, shm, vfs
+// @description: Both shared-memory stores distinguish a new region, an existing region and a missing index.
+module sqlite_shm_lookup;
+mount core.base.result.Result;
+mount core.database.sqlite.native.l0_vfs.shm.{ShmSegment, SHM_REGION_SIZE, in_memory_shm, mapped_file_shm};
+mount core.database.sqlite.native.l0_vfs.vfs_protocol.VfsErrorKind;
+
+fn region_checks<S: ShmSegment>(shm: &mut S) -> Int {
+    match shm.map(5, SHM_REGION_SIZE, false) {
+        Result.Err(e) => if !(e.kind is VfsErrorKind.NotFound) { return 0; },
+        Result.Ok(_) => return 0,
+    }
+    match shm.map(5, SHM_REGION_SIZE, true) {
+        Result.Ok(bytes) => {
+            if bytes.len() != SHM_REGION_SIZE || bytes[SHM_REGION_SIZE - 1] + 0 != 0 { return 0; }
+        }
+        Result.Err(_) => return 0,
+    }
+    match shm.map(5, SHM_REGION_SIZE, false) {
+        Result.Ok(bytes) => if bytes.len() != SHM_REGION_SIZE { return 0; },
+        Result.Err(_) => return 0,
+    }
+    match shm.map(7, SHM_REGION_SIZE, false) {
+        Result.Err(e) => if e.kind is VfsErrorKind.NotFound { 1 } else { 0 },
+        Result.Ok(_) => 0,
+    }
+}
+
+fn probe_in_memory_region() -> Int {
+    let mut segment = in_memory_shm();
+    region_checks(&mut segment)
+}
+
+fn probe_mapped_region() -> Int {
+    let mut segment = mapped_file_shm(&"db-shm");
+    region_checks(&mut segment)
+}
+
+fn main() { assert(probe_in_memory_region() == 1); assert(probe_mapped_region() == 1); }
