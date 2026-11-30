@@ -111,6 +111,16 @@ implement ListenerConfig {
         }
     }
 
+    public fn max_connections(&self) -> Int { self.max_concurrent_connections }
+
+    public(in core.net.weft) fn with_max_connections(self, max: Int) -> ListenerConfig {
+        ListenerConfig { max_concurrent_connections: max, ..self }
+    }
+
+    public(in core.net.weft) fn with_connection_config(self, cfg: ConnectionConfig) -> ListenerConfig {
+        ListenerConfig { connection: cfg, ..self }
+    }
+
     public fn with_drain_grace_ms(self, ms: Int) -> ListenerConfig {
         ListenerConfig { drain_grace_ms: ms, ..self }
     }

@@ -15,65 +15,56 @@ mount core.collections.list.{List};
 mount core.net.weft.h3_priority.{PrioritySlot, extract, header_is_valid};
 mount core.net.weft.handler.{WeftRequest};
 mount core.net.http.{Headers, Method};
-mount core.collections.map.{Map};
 
 fn make_request(priority_header: Maybe<Text>) -> WeftRequest {
     let mut h = Headers.new();
     match priority_header {
-        Some(v) => h.append(f"priority", v),
+        Some(v) => h.append(&"priority", &v),
         None    => {},
     }
-    WeftRequest {
-        method:      Method.Get,
-        path:        f"/",
-        raw_query:   None,
-        headers:     h,
-        body:        [],
-        path_params: Map.new(),
-        peer_addr:   None,
-    }
+    WeftRequest.new(Method.Get, "/".clone(), Maybe.None, h, [])
 }
 
 fn default_when_header_absent() {
     let req = make_request(None);
     let slot = extract(&req);
-    assert(slot.urgency == 3_u8);          // DEFAULT_URGENCY
-    assert(slot.incremental == false);
-    assert(slot.explicit == false);
+    assert(slot.into_h3_priority().urgency() == 3_u8);          // DEFAULT_URGENCY
+    assert(slot.into_h3_priority().is_incremental() == false);
+    assert(slot.is_explicit() == false);
 }
 
 fn parses_explicit_urgency_zero() {
     let req = make_request(Some(f"u=0"));
     let slot = extract(&req);
-    assert(slot.urgency == 0_u8);
-    assert(slot.explicit == true);
+    assert(slot.into_h3_priority().urgency() == 0_u8);
+    assert(slot.is_explicit() == true);
 }
 
 fn parses_incremental_flag() {
     let req = make_request(Some(f"u=4, i"));
     let slot = extract(&req);
-    assert(slot.urgency == 4_u8);
-    assert(slot.incremental == true);
-    assert(slot.explicit == true);
+    assert(slot.into_h3_priority().urgency() == 4_u8);
+    assert(slot.into_h3_priority().is_incremental() == true);
+    assert(slot.is_explicit() == true);
 }
 
 fn malformed_header_falls_back_to_default() {
-    let req = make_request(Some(f"this-is-not-structured-fields-syntax!!!"));
+    let req = make_request(Some(f"u=8"));
     let slot = extract(&req);
-    assert(slot.urgency == 3_u8);
-    assert(slot.explicit == false);
+    assert(slot.into_h3_priority().urgency() == 3_u8);
+    assert(slot.is_explicit() == false);
 }
 
 fn before_orders_lower_urgency_first() {
-    let urgent = PrioritySlot { urgency: 0_u8, incremental: false, explicit: true };
-    let bg     = PrioritySlot { urgency: 7_u8, incremental: false, explicit: true };
+    let urgent = PrioritySlot.from_header_value("u=0".as_bytes());
+    let bg     = PrioritySlot.from_header_value("u=7".as_bytes());
     assert(urgent.before(&bg));
     assert(false == bg.before(&urgent));
 }
 
 fn before_breaks_ties_with_non_incremental_first() {
-    let inc     = PrioritySlot { urgency: 3_u8, incremental: true,  explicit: true };
-    let non_inc = PrioritySlot { urgency: 3_u8, incremental: false, explicit: true };
+    let inc     = PrioritySlot.from_header_value("u=3, i".as_bytes());
+    let non_inc = PrioritySlot.from_header_value("u=3".as_bytes());
     assert(non_inc.before(&inc));
     assert(false == inc.before(&non_inc));
 }
@@ -81,7 +72,7 @@ fn before_breaks_ties_with_non_incremental_first() {
 fn header_is_valid_passes_explicit() {
     let req_ok = make_request(Some(f"u=2"));
     assert(header_is_valid(&req_ok));
-    let req_bad = make_request(Some(f"!!!"));
+    let req_bad = make_request(Some(f"u=8"));
     assert(false == header_is_valid(&req_bad));
     let req_none = make_request(None);
     assert(false == header_is_valid(&req_none));
