@@ -28,3 +28,14 @@ fn registered_file_outlives_its_entry_and_keeps_its_address() {
     );
     joined_task::check_both_images(module, "core.probe_registered_files", 1);
 }
+
+#[test]
+fn both_uri_apis_decode_sqlite_numbers_keywords_and_defaults() {
+    let module = joined_task::module_with_rosters(
+        "mod.vr",
+        include_str!("fixtures/sqlite_uri_parameters.vr"),
+        &["text_mutation.symbols", "sqlite_uri_parameters.symbols"],
+    );
+    joined_task::check_both_images(module.clone(), "core.probe_uri_values", 1);
+    joined_task::check_both_images(module, "core.probe_named_uri_values", 1);
+}

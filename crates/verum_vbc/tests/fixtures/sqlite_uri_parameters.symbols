@@ -1,0 +1,8 @@
+database/sqlite/native/uri_param_decode_api/decoder.vr parse_boolean parse_int64 decode_boolean uri_keyword hex_prefix integer_prefix decimal_space
+database/sqlite/native/filename_api/uri.vr UriParam UriParameters param new_params UriParameters.add UriParameters.parameter mount:interpret_boolean mount:interpret_int64
+database/sqlite/native/filename_api/engine.vr sqlite3_uri_boolean sqlite3_uri_int64 mount:UriParameters mount:interpret_boolean mount:interpret_int64
+database/sqlite/native/uri/params.vr UriParams UriQueryParam UriOpenMode CacheMode uri_params_default parse_mode parse_cache query_param UriParams.merge UriParams.known_key_count mount:decode_boolean
+collections/mod.vr mount:List
+base/primitives.vr Char.to_digit Byte.is_ascii_digit Byte.to_ascii_lowercase
+text/text.vr Text.from Clone@Text.clone Drop@Text.drop
+intrinsics/runtime/text.vr text_copy text_release_storage

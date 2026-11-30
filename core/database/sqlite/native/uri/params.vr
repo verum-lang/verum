@@ -13,6 +13,7 @@ module core.database.sqlite.native.uri.params;
 
 mount base.{Text, Bool, Maybe};
 mount collections.List;
+mount core.database.sqlite.native.uri_param_decode_api.decoder.decode_boolean;
 
 // -----------------------------------------------------------------------------
 // UriOpenMode
@@ -100,9 +101,9 @@ implement UriParams {
         if *key == "vfs".clone()     { self.vfs = Maybe.Some(value.clone()); return; }
         if *key == "mode".clone()    { self.mode = parse_mode(value); return; }
         if *key == "cache".clone()   { self.cache = parse_cache(value); return; }
-        if *key == "psow".clone()    { self.psow = Maybe.Some(parse_bool(value)); return; }
-        if *key == "nolock".clone()  { self.nolock = Maybe.Some(parse_bool(value)); return; }
-        if *key == "immutable".clone() { self.immutable = Maybe.Some(parse_bool(value)); return; }
+        if *key == "psow".clone()    { self.psow = decode_boolean(value); return; }
+        if *key == "nolock".clone()  { self.nolock = decode_boolean(value); return; }
+        if *key == "immutable".clone() { self.immutable = decode_boolean(value); return; }
         self.extra.push(query_param(key.clone(), value.clone()));
     }
 
@@ -116,8 +117,4 @@ implement UriParams {
         match &self.immutable { Maybe.Some(_) => { n = n + 1; } Maybe.None => {} }
         n
     }
-}
-
-fn parse_bool(text: &Text) -> Bool {
-    *text == "1".clone() || *text == "true".clone() || *text == "yes".clone()
 }

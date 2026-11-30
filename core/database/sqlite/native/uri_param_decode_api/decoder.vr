@@ -9,79 +9,108 @@ module core.database.sqlite.native.uri_param_decode_api.decoder;
 
 mount base.{Bool, Text, Maybe};
 
-// ASCII upper-case fold.
-fn to_upper(b: u8) -> u8 {
-    if b >= 0x61 as u8 && b <= 0x7A as u8 {
-        return (b - 0x20 as u8) as u8;
+// A C filename parameter ends at the first NUL.
+fn uri_keyword(bytes: &[Byte], word: &Text) -> Bool {
+    let expected = word.as_bytes();
+    if bytes.len() < expected.len() { return false; }
+    let mut i = 0;
+    while i < expected.len() {
+        if bytes[i].to_ascii_lowercase() != expected[i] { return false; }
+        i += 1;
     }
-    b
+    i == bytes.len() || bytes[i] == 0
 }
 
-fn eq_ci(a: &Text, b: &Text) -> Bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() { return false; }
-    let mut i: Int = 0;
-    while i < ab.len() {
-        if to_upper(ab[i]) != to_upper(bb[i]) { return false; }
-        i = i + 1;
-    }
-    true
+fn hex_prefix(bytes: &[Byte]) -> Bool {
+    bytes.len() >= 2 && bytes[0] == 48 && (bytes[1] == 120 || bytes[1] == 88)
 }
 
-// sqlite3_uri_boolean — case-insensitive yes/no/on/off/true/false/1/0.
+// Read an ASCII digit run up to the first non-digit and report its end.
+// Check the next digit before multiplying, including at the unsigned word limit.
+fn integer_prefix(bytes: &[Byte], start: Int, radix: Int, limit: UInt64) -> Maybe<(UInt64, Int)> {
+    let base = radix as UInt64;
+    let cutoff = limit / base;
+    let remainder = limit % base;
+    let mut value = 0_u64;
+    let mut i = start;
+    while i < bytes.len() {
+        let digit = match (bytes[i] as Char).to_digit(radix) {
+            Maybe.Some(d) => d as UInt64,
+            Maybe.None => break,
+        };
+        if value > cutoff || (value == cutoff && digit > remainder) { return Maybe.None; }
+        value = value * base + digit;
+        i += 1;
+    }
+    if i == start { Maybe.None } else { Maybe.Some((value, i)) }
+}
+
+public(in core.database.sqlite.native) fn decode_boolean(raw: &Text) -> Maybe<Bool> {
+    let bytes = raw.as_bytes();
+    if bytes.len() > 0 && bytes[0].is_ascii_digit() {
+        // SQLite reads a nonnegative Int32 prefix and tests its low byte.
+        let hex = hex_prefix(bytes);
+        let start = if hex { 2 } else { 0 };
+        let radix = if hex { 16 } else { 10 };
+        return match integer_prefix(bytes, start, radix, 0x7fff_ffff_u64) {
+            Maybe.Some((value, _)) => Maybe.Some((value & 255_u64) != 0_u64),
+            Maybe.None => Maybe.Some(false),
+        };
+    }
+    if uri_keyword(bytes, &"on") || uri_keyword(bytes, &"yes") || uri_keyword(bytes, &"true") {
+        return Maybe.Some(true);
+    }
+    if uri_keyword(bytes, &"no") || uri_keyword(bytes, &"off") || uri_keyword(bytes, &"false") {
+        return Maybe.Some(false);
+    }
+    Maybe.None
+}
+
 public fn parse_boolean(raw: &Text, default_when_missing: Bool) -> Bool {
-    if raw.len() == 0 { return default_when_missing; }
-    if eq_ci(raw, &"1".clone())     { return true; }
-    if eq_ci(raw, &"yes".clone())   { return true; }
-    if eq_ci(raw, &"on".clone())    { return true; }
-    if eq_ci(raw, &"true".clone())  { return true; }
-    if eq_ci(raw, &"0".clone())     { return false; }
-    if eq_ci(raw, &"no".clone())    { return false; }
-    if eq_ci(raw, &"off".clone())   { return false; }
-    if eq_ci(raw, &"false".clone()) { return false; }
-    default_when_missing
+    match decode_boolean(raw) {
+        Maybe.Some(value) => value,
+        Maybe.None => default_when_missing,
+    }
 }
 
-// Recognised boolean keyword set.
+// Counts the six word forms and the two single-digit boolean spellings.
 public fn known_boolean_keyword_count() -> Int { 8 }
 
-fn is_digit(b: u8) -> Bool {
-    b >= 0x30 as u8 && b <= 0x39 as u8
+fn decimal_space(b: Byte) -> Bool {
+    b == 32 || b == 9 || b == 10
 }
 
-// sqlite3_uri_int64 — strict integer parse (digits only after optional sign).
-//
-
-// Three-layer overflow defense (#70-#74 recipe). URI parameters arrive
-// from connection-string text — a hostile string with a digit-run > 19
-// chars must be rejected at the bridge rather than silently wrap.
 public fn parse_int64(raw: &Text, default_when_invalid: Int64) -> Int64 {
-    let bs = raw.as_bytes();
-    if bs.len() == 0 { return default_when_invalid; }
-    let mut i: Int = 0;
-    let mut negative = false;
-    if bs[0] == (0x2D as u8) { negative = true; i = 1; }
-    else if bs[0] == (0x2B as u8) { i = 1; }
-    if i >= bs.len() { return default_when_invalid; }
-    // Layer 1: digit-count cap. Int64.MAX is 19 digits; a longer
-    // digit-run necessarily overflows the accumulator.
-    if (bs.len() - i) > 19 { return default_when_invalid; }
-    let mut acc: Int64 = 0 as Int64;
-    let mut had_digit = false;
-    while i < bs.len() {
-        if !is_digit(bs[i]) { return default_when_invalid; }
-        let d = (bs[i] - (0x30 as u8)) as Int64;
-        // Layer 2: per-step `acc > MAX/10` guard.
-        if acc > 922_337_203_685_477_580_i64 { return default_when_invalid; }
-        acc = acc * 10_i64 + d;
-        // Layer 3: post-add wrap-around guard (catches Int.MIN cases).
-        if acc < 0_i64 { return default_when_invalid; }
-        had_digit = true;
-        i = i + 1;
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    if hex_prefix(bytes) {
+        // SQLite reads up to a full unsigned hexadecimal word as a signed bit pattern.
+        if len == 2 || bytes[2] == 0 { return 0_i64; }
+        return match integer_prefix(bytes, 2, 16, 0xffff_ffff_ffff_ffff_u64) {
+            Maybe.Some((value, end)) if end == len || bytes[end] == 0 => value as Int64,
+            _ => default_when_invalid,
+        };
     }
-    if !had_digit { return default_when_invalid; }
-    if negative { -acc } else { acc }
+
+    let mut start = 0;
+    while start < len && decimal_space(bytes[start]) { start += 1; }
+    if start == len { return default_when_invalid; }
+    let negative = bytes[start] == 45;
+    if negative || bytes[start] == 43 { start += 1; }
+    let limit = if negative { 0x8000_0000_0000_0000_u64 } else { 0x7fff_ffff_ffff_ffff_u64 };
+    match integer_prefix(bytes, start, 10, limit) {
+        Maybe.Some((value, end)) => {
+            let mut i = end;
+            while i < len && decimal_space(bytes[i]) { i += 1; }
+            // SQLite's decimal scan also ends at a carriage return, form feed, or vertical tab.
+            if i < len && bytes[i] != 0 && !(bytes[i] >= 11 && bytes[i] <= 13) {
+                return default_when_invalid;
+            }
+            if negative && value != 0x8000_0000_0000_0000_u64 { -(value as Int64) }
+            else { value as Int64 }
+        }
+        Maybe.None => default_when_invalid,
+    }
 }
 
 // sqlite3_uri_parameter — pass-through; helper just trims surrounding spaces.

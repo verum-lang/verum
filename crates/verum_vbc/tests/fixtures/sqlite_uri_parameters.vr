@@ -1,0 +1,41 @@
+mount core.database.sqlite.native.uri_param_decode_api.decoder.{parse_boolean, parse_int64};
+mount core.database.sqlite.native.filename_api.uri.{interpret_boolean, interpret_int64, new_params};
+mount core.database.sqlite.native.filename_api.engine.{sqlite3_uri_boolean, sqlite3_uri_int64};
+mount core.database.sqlite.native.uri.params.uri_params_default;
+
+fn agrees(raw: &Text, when_false: Bool, when_true: Bool, number: Int64) -> Bool {
+    parse_boolean(raw, false) == when_false && interpret_boolean(raw, false) == when_false
+        && parse_boolean(raw, true) == when_true && interpret_boolean(raw, true) == when_true
+        && parse_int64(raw, -77_i64) == number && interpret_int64(raw, -77_i64) == number
+}
+
+fn probe_uri_values() -> Int {
+    if !agrees(&"tRuE", true, true, -77_i64) || !agrees(&"oFF", false, false, -77_i64) { return 2; }
+    if !agrees(&"🍇", false, true, -77_i64) || !agrees(&"", false, true, -77_i64) { return 3; }
+    if !agrees(&"22tail", true, true, -77_i64) || !agrees(&"0x100", false, false, 256_i64) { return 4; }
+    if !agrees(&"257", true, true, 257_i64) || !agrees(&"2147483648", false, false, 2147483648_i64) { return 5; }
+    if !agrees(&"\t-42 \n", false, true, -42_i64) || !agrees(&" 0xff", false, true, -77_i64) { return 6; }
+    if !agrees(&"00000000000000000000000019", true, true, 19_i64) { return 7; }
+    if !agrees(&"-9223372036854775808", false, true, -9223372036854775808_i64) { return 8; }
+    if !agrees(&"9223372036854775807", false, false, 9223372036854775807_i64) { return 9; }
+    if !agrees(&"9223372036854775808", false, false, -77_i64) || !agrees(&"-9223372036854775809", false, true, -77_i64) { return 10; }
+    if !agrees(&"0XFFFFFFFFFFFFFFFF", false, false, -1_i64) || !agrees(&"0x10000000000000000", false, false, -77_i64) { return 11; }
+    if !agrees(&"0X", false, false, 0_i64) || !agrees(&"0xff ", true, true, -77_i64) { return 12; }
+    if !agrees(&"no\0yes", false, false, -77_i64) || !agrees(&"12\rignored", true, true, 12_i64) { return 13; }
+    1
+}
+
+fn probe_named_uri_values() -> Int {
+    let mut args = new_params();
+    args.add("size", "0xffffffffffffffff");
+    args.add("size", "42");
+    args.add("readonly", "2suffix");
+    if sqlite3_uri_int64(&args, &"size", 9_i64) != -1_i64 || !sqlite3_uri_boolean(&args, &"readonly", false) { return 2; }
+    if sqlite3_uri_int64(&args, &"absent", 73_i64) != 73_i64 || !sqlite3_uri_boolean(&args, &"absent", true) { return 3; }
+    let mut options = uri_params_default();
+    options.merge(&"psow", &"invalid");
+    options.merge(&"nolock", &"ON");
+    options.merge(&"immutable", &"256");
+    if options.known_key_count() != 2 { return 4; }
+    1
+}
