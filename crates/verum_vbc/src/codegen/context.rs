@@ -22,6 +22,15 @@ use verum_common::{List, Map, Text};
 mod function_registry;
 pub use function_registry::{FunctionRegistry, FunctionRegistryEntry};
 
+/// Return information specific to one closure expression.
+#[derive(Clone, Debug, Default)]
+pub struct ClosureReturnHint {
+    /// Spelling used to disambiguate constructors in the body.
+    pub name: Option<Text>,
+    /// Instantiated result issued by the selected callable declaration.
+    pub declaration: Option<TypeRef>,
+}
+
 /// ARCH-P2 canonical id→name choice — ONE total order over a
 /// FunctionId's registration-key set, shared by every site that picks
 /// a serialized/recorded name (stub descriptors ×3 incl. stage-3,
@@ -511,7 +520,7 @@ pub struct CodegenContext {
 
     /// Complete declared callback returns, claimed by the exact closure node.
     /// These authorize residual conversion; variant-disambiguation hints do not.
-    pub closure_return_type_hints: Map<verum_ast::Span, verum_common::Text>,
+    pub closure_return_type_hints: Map<verum_ast::Span, ClosureReturnHint>,
 
     /// Current match scrutinee type name for resolving variant patterns.
     ///
@@ -997,7 +1006,7 @@ pub struct ClosureCompilationContext {
     pub compiled_closures: Map<verum_ast::Span, FunctionId>,
     /// Pending sibling callbacks retain the enclosing callable's declarations.
     pub closure_param_type_hints: Map<verum_ast::Span, verum_common::List<Option<TypeRef>>>,
-    pub closure_return_type_hints: Map<verum_ast::Span, verum_common::Text>,
+    pub closure_return_type_hints: Map<verum_ast::Span, ClosureReturnHint>,
     /// Current source call boundary; only its selected producer may publish a
     /// semantic result here. Nested expressions save and restore this scope.
     pub(super) selected_call_result_span: Option<verum_ast::Span>,

@@ -75,6 +75,12 @@ enum IterationCursor {
 
 type FieldWriteback = (Reg, u32, bool, verum_common::Text);
 
+struct SelectedClosureTypes {
+    inputs: verum_common::List<Option<crate::types::TypeRef>>,
+    output: Option<crate::types::TypeRef>,
+    is_async: bool,
+}
+
 /// A conversion either borrows its input or creates a separate Text value.
 /// Only the producing operation grants permission to retire that value.
 #[derive(Clone, Copy)]
@@ -13239,7 +13245,7 @@ impl VbcCodegen {
                     receiver, method.name.as_str(), index, type_args, args,
                 ) {
                     if arg.span.start != 0 || arg.span.end != 0 {
-                        self.ctx.closure_param_type_hints.insert(arg.span, hints);
+                        self.stage_closure_types(arg, hints);
                     }
                 } else {
                     self.set_adapter_closure_param_hints(receiver, method.name.as_str(), arg);
@@ -16353,7 +16359,7 @@ impl VbcCodegen {
                     if matches!(arg.kind, ExprKind::Closure { .. }) && (arg.span.start != 0 || arg.span.end != 0)
                         && let Some(hints) = self.selected_closure_param_hints(info, index, receiver_slots, bindings.clone(), type_args, args)
                     {
-                        self.ctx.closure_param_type_hints.insert(arg.span, hints);
+                        self.stage_closure_types(arg, hints);
                     }
                 }
             }
@@ -31705,7 +31711,7 @@ impl VbcCodegen {
         argument: usize,
         explicit: &verum_common::List<verum_ast::ty::GenericArg>,
         operands: &[Expr],
-    ) -> Option<verum_common::List<Option<crate::types::TypeRef>>> {
+    ) -> Option<SelectedClosureTypes> {
         let receiver_name = self.declared_callable_receiver_name(receiver)?;
         let mut owner = Self::method_receiver_type_name(&receiver_name).to_string();
         for _ in 0..self.method_receiver_deref_count(&owner, method) {
@@ -31722,9 +31728,10 @@ impl VbcCodegen {
         &self, info: &super::context::FunctionInfo, argument: usize, receiver_slots: usize,
         mut substitution: crate::mono::TypeSubstitution,
         explicit: &verum_common::List<verum_ast::ty::GenericArg>, operands: &[Expr],
-    ) -> Option<verum_common::List<Option<crate::types::TypeRef>>> {
+    ) -> Option<SelectedClosureTypes> {
         use crate::types::TypeRef;
-        let TypeRef::Function { params, .. } = self.callable_parameter_bound(info, argument + receiver_slots)? else { return None };
+        let TypeRef::Function { params, return_type, is_async, .. } =
+            self.callable_parameter_bound(info, argument + receiver_slots)? else { return None };
         for (arg, id) in explicit.iter().zip(&info.explicit_type_param_ids) {
             if let (Some(ty), Some(id)) = (arg.type_for_declared_slot(), id)
                 && let Some(ty) = self.explicit_type_witness(&ty, None)
@@ -31748,15 +31755,31 @@ impl VbcCodegen {
             }
         }
         self.complete_declared_callable_arguments(info, &mut substitution)?;
-        let hints: verum_common::List<_> = params.iter().map(|ty| {
+        let caller_type = |ty: &TypeRef| {
             if !super::constructor_types::fully_bound(ty, &substitution) { return None; }
             // These are caller witnesses after substitution. An associated
             // member can remain symbolic in that scope; its declared type is
             // sufficient even when no concrete implementation is selected yet.
             let ty = self.body_declaration_type(&substitution.apply(ty).ok()?)?;
             self.declared_type_in_scope(&ty).then_some(ty)
-        }).collect();
-        hints.iter().any(Option::is_some).then_some(hints)
+        };
+        let inputs: verum_common::List<_> = params.iter().map(caller_type).collect();
+        let output = caller_type(return_type);
+        (output.is_some() || inputs.iter().any(Option::is_some)).then_some(
+            SelectedClosureTypes { inputs, output, is_async: *is_async })
+    }
+
+    fn stage_closure_types(&mut self, operand: &Expr, selected: SelectedClosureTypes) {
+        let closure = Self::normalized_place(operand);
+        if let ExprKind::Closure { params, async_, .. } = &closure.kind
+            && params.len() == selected.inputs.len() && *async_ == selected.is_async
+            && let Some(output) = selected.output
+        {
+            self.ctx.closure_return_type_hints.entry(closure.span).or_default().declaration = Some(output);
+        }
+        if selected.inputs.iter().any(Option::is_some) {
+            self.ctx.closure_param_type_hints.insert(closure.span, selected.inputs);
+        }
     }
 
     /// Direct and statically selected calls include every parameter in their
@@ -31773,7 +31796,7 @@ impl VbcCodegen {
                 && let Some(hints) = self.selected_closure_param_hints(info, index, 0,
                     crate::mono::TypeSubstitution::empty(), explicit, operands)
             {
-                self.ctx.closure_param_type_hints.insert(closure.span, hints);
+                self.stage_closure_types(closure, hints);
             }
         }
     }
@@ -31817,7 +31840,7 @@ impl VbcCodegen {
         match &expr.kind {
             ExprKind::Paren(inner) => self.set_closure_return_type_hint(inner, return_type),
             ExprKind::Closure { .. } if expr.span.start != 0 || expr.span.end != 0 => {
-                self.ctx.closure_return_type_hints.insert(expr.span, return_type.into());
+                self.ctx.closure_return_type_hints.entry(expr.span).or_default().name = Some(return_type.into());
             }
             _ => {}
         }
@@ -31928,14 +31951,15 @@ impl VbcCodegen {
         // Claim only this closure's contextual signature; sibling callbacks
         // and closures compiled inside the receiver keep their own entries.
         let elem_hints = hint_key.and_then(|key| self.ctx.closure_param_type_hints.remove(&key));
-        let return_hint = hint_key.and_then(|key| self.ctx.closure_return_type_hints.remove(&key));
+        let return_hint = hint_key.and_then(|key| self.ctx.closure_return_type_hints.remove(&key))
+            .unwrap_or_default();
         let expected_result = hint_key.filter(|span| Some(*span) == self.ctx.expected_value_span)
             .and_then(|_| self.ctx.expected_value_type.as_ref())
             .and_then(|expected| match expected {
                 crate::types::TypeRef::Function { params: inputs, is_async: mode, return_type, .. }
                     if *mode == is_async && inputs.len() == params.len() => Some((**return_type).clone()),
                 _ => None,
-            });
+            }).or(return_hint.declaration);
         // Step 1: Extract parameter info for the closure
         // For simple ident patterns, use the name directly
         // For complex patterns (tuple, etc.), generate synthetic names
@@ -32025,7 +32049,7 @@ impl VbcCodegen {
             &complex_patterns,
             body,
             return_type,
-            return_hint,
+            return_hint.name,
             expected_result,
             signature_is_plain,
             is_async,

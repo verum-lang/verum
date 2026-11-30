@@ -48,6 +48,84 @@ fn value(body: &str, expected: i64) {
     source_value(source.as_str(), expected);
 }
 
+const BOUNDED_WRITERS: &str = r#"
+module consumer;
+type Failure is { code: Int };
+type Other is { code: Int };
+type Writer<E> is { error: E };
+implement<E> Writer<E> {
+    fn apply<F>(&self, value: Int, f: F) -> Result<Int, E>
+    where F: fn(Int) -> Result<Int, E>, { f(value) }
+}
+fn direct<E, F>(seed: E, value: Int, f: F) -> Result<Int, E>
+where F: fn(Int) -> Result<Int, E>, { f(value) }
+fn item(value: Int) -> Result<Int, Failure> {
+    if value < 0 { Result.Err(Failure { code: 37 }) } else { Result.Ok(value + 1) }
+}
+fn another(value: Int) -> Result<Int, Other> {
+    if value < 0 { Result.Err(Other { code: 19 }) } else { Result.Ok(value + 1) }
+}
+"#;
+
+#[test]
+fn selected_callback_results_govern_nested_and_generic_receiver_residuals() {
+    let source = format!(r#"{BOUNDED_WRITERS}
+fn wrap(value: Int) -> Result<Int, Failure> {{
+    direct(Failure {{ code: 0 }}, value, |outer| {{
+        let inner = Writer {{ error: Other {{ code: 0 }} }}.apply(-1, |input| {{
+            let v = another(input)?;
+            Result.Ok(v)
+        }});
+        let x = item(outer)?;
+        match inner {{ Result.Err(e) => Result.Ok(e.code + x), Result.Ok(_) => Result.Ok(0) }}
+    }})
+}}
+fn probe() -> Int {{
+    match (wrap(-1), wrap(3)) {{
+        (Result.Err(e), Result.Ok(v)) => e.code + v,
+        _ => 0,
+    }}
+}}
+"#);
+    let module = compile_with_try_carriers(&source).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(
+        &verum_vbc::serialize::serialize_module(&module).unwrap(),
+    ).unwrap();
+    for image in [module, wire] {
+        let entry = image.find_function_by_name("consumer.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(60));
+    }
+}
+
+#[test]
+fn incompatible_and_undeclared_callback_residuals_remain_errors() {
+    let cases = [
+        "fn invalid() -> Result<Int, Other> {
+            direct(Other { code: 0 }, 3, |input| { let n = item(input)?; Result.Ok(n) })
+        }",
+        "fn invalid() -> Result<Int, Failure> {
+            direct(Failure { code: 0 }, 3, |outer| {
+                let ignored = Writer { error: Other { code: 0 } }.apply(outer, |inner| {
+                    let n = item(inner)?;
+                    Result.Ok(n)
+                });
+                Result.Ok(outer)
+            })
+        }",
+        "fn ignore<F>(f: F) {}
+         fn invalid() -> Result<Int, Failure> {
+            ignore(|input: Int| { let n = item(input)?; Result.Ok(n) });
+            Result.Ok(0)
+         }",
+    ];
+    for body in cases {
+        let error = compile_with_try_carriers(&format!("{BOUNDED_WRITERS}\n{body}"))
+            .err().expect("no compatible callback result").to_string();
+        assert!(error.contains("conversion") || error.contains("declared From"), "{error}");
+    }
+}
+
 fn source_value(source: &str, expected: i64) {
     let module = compile_with_try_carriers(source).expect("source VBC");
     assert_probe_value(module, expected);

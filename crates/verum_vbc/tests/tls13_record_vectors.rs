@@ -6,6 +6,37 @@
 mod joined_task;
 
 #[test]
+fn nested_tls_length_writers_propagate_the_checked_inner_length() {
+    let probe = r#"
+fn probe_length_writer() -> Int {
+    let mut bytes: List<Byte> = [];
+    let ok = vec_u16(&mut bytes, |outer| {
+        vec_u8(outer, |inner| { put_u8(inner, 0x17_u8); Result.Ok(()) })?;
+        Result.Ok(())
+    });
+    if !(ok is Result.Ok(_)) || bytes.len() != 4 || bytes[0] != 0 || bytes[1] != 2
+        || bytes[2] != 1 || bytes[3] != 0x17_u8 { return 0; }
+    let refused = vec_u16(&mut bytes, |outer| {
+        vec_u8(outer, |inner| {
+            let mut i = 0;
+            while i < 256 { put_u8(inner, 0_u8); i = i + 1; }
+            Result.Ok(())
+        })?;
+        Result.Ok(())
+    });
+    if refused is Result.Err(CodecError.Overflow) { 1 } else { 0 }
+}
+"#;
+    let module = joined_task::module_from_units(
+        include_str!("fixtures/tls13_record_vectors.symbols"),
+        "net/tls13/handshake/codec.vr",
+        probe,
+        &[("net/tls13/handshake/codec.vr", "CodecError vec_u8 vec_u16 put_u8")],
+    );
+    joined_task::check_both_images(module, "core.net.tls13.handshake.codec.probe_length_writer", 1);
+}
+
+#[test]
 fn snapshots_leave_both_running_tls_transcript_hashes_usable() {
     let module = joined_task::module_from_units(
         include_str!("fixtures/tls13_record_vectors.symbols"),
