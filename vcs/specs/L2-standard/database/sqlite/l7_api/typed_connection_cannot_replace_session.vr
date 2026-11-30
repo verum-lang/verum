@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: sqlite, capability, phantom-types
+// @expected-error: E400
+
+mount core.database.sqlite.native.l7_api.{TypedConnection, ReadCap};
+mount core.database.sqlite.native.l6_session.connection.SqliteNativeConnection;
+
+fn replaceable(read: &mut TypedConnection<ReadCap>) -> &mut SqliteNativeConnection {
+    read.as_untyped_mut()
+}
+
+fn main() {}

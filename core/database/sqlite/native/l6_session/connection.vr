@@ -273,6 +273,17 @@ implement SqliteNativeConnection {
     public(in core.database.sqlite.native) fn connection_scope(&self) -> Shared<Int> { self.identity.clone() }
 
     public fn mode(&self) -> ConnectionMode { self.mode }
+
+    /// Keep the narrower of the current mode and the requested ceiling.
+    public(in core.database.sqlite.native) fn restrict_mode(mut self, ceiling: ConnectionMode) -> Self {
+        self.mode = match (self.mode, ceiling) {
+            (CmRead, _) | (_, CmRead) => CmRead,
+            (CmWrite, _) | (_, CmWrite) => CmWrite,
+            (CmAdmin, CmAdmin) => CmAdmin,
+        };
+        self
+    }
+
     public fn path_text(&self) -> &Text { &self.path }
     public fn schema_generation(&self) -> Int { self.schema.gen() }
 

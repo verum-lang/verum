@@ -1,0 +1,10 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: sqlite, capability, visibility
+// @expected-error: E202
+
+mount core.database.sqlite.native.l6_session.connection.{SqliteNativeConnection, CmAdmin};
+
+fn set_mode(session: &mut SqliteNativeConnection) { session.mode = CmAdmin; }
+fn main() {}
