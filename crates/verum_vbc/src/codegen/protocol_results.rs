@@ -444,6 +444,43 @@ impl VbcCodegen {
         qualify(self, &ty, 0, &mut remaining).unwrap_or(ty)
     }
 
+    /// Select a member through a language protocol in the subject's own bounds.
+    /// Without a concrete equality, retain the projection with its declaring application.
+    pub(super) fn bounded_protocol_member(
+        &self, subject: &TypeRef,
+        role: verum_common::well_known_types::WellKnownProtocol, member: &str,
+    ) -> Maybe<(TypeId, TypeRef)> {
+        use crate::types::{ProtocolApplication, ProtocolId};
+        let subject = self.body_declaration_type(subject)?;
+        let bounds = self.current_protocol_bounds.get(&subject)?;
+        let hierarchy = self.protocol_hierarchy(bounds.clone(), Some(&subject))?;
+        let mut application = None;
+        let mut target = None;
+        for bound in &hierarchy {
+            let id = bound.application.base_type_id()?;
+            if self.declared_protocol_role(id) != Some(role) { continue; }
+            if application.is_some_and(|prior| prior != &bound.application) { return None; }
+            application = Some(&bound.application);
+            if let Some(value) = bound.associated.get(member) {
+                let value = self.body_declaration_type(value)?;
+                if target.as_ref().is_some_and(|prior| prior != &value) { return None; }
+                target = Some(value);
+            }
+        }
+        let application = application?;
+        let id = application.base_type_id()?;
+        let declared = self.type_by_id(id)?;
+        if !crate::associated_types::declared_members(declared)?.any(|entry| entry == (member, 0)) { return None; }
+        let item = target.unwrap_or_else(|| TypeRef::AssociatedProjection {
+            base: Box::new(subject), qualifier: Some(ProtocolApplication {
+                protocol: ProtocolId(id.0), args: match application {
+                    TypeRef::Instantiated { args, .. } => args.clone(), _ => Default::default(),
+                },
+            }), assoc: member.to_owned(), args: Default::default(),
+        });
+        Some((id, item))
+    }
+
     /// A same-named member of another protocol is not an equality witness.
     /// Keep both the entire application and the caller's actual subject.
     pub(super) fn declared_bound_associated_target(

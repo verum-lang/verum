@@ -19059,6 +19059,7 @@ impl VbcCodegen {
         pattern: &verum_ast::Pattern,
         iter: &Expr,
         converted: Option<crate::types::TypeRef>,
+        bounded_step: Option<(crate::types::TypeId, crate::types::TypeRef)>,
     ) -> CodegenResult<ActiveIteration> {
         // Compile the iterator expression and store in a proper mutable variable.
         // This is critical: temp registers in alloca mode use stack slots, and
@@ -19074,9 +19075,13 @@ impl VbcCodegen {
             (self.compile_expr(iter)?, self.source_expression_declaration(iter, None, 0))
         };
         let iter_val = iter_val.or_internal("for iterator has no value")?;
-        let item = iterator.as_ref().and_then(|ty| {
-            self.proven_implementation_member(ty, verum_common::well_known_types::WellKnownProtocol::Iterator, "Item")
-        });
+        let (step_owner, item) = if let Some((protocol, item)) = bounded_step {
+            (Some(protocol), Some(item))
+        } else {
+            let role = verum_common::well_known_types::WellKnownProtocol::Iterator;
+            (iterator.as_ref().and_then(|cursor| self.nominal_protocol_role(cursor, role)),
+             iterator.as_ref().and_then(|cursor| self.proven_implementation_member(cursor, role, "Item")))
+        };
         self.ctx.enter_scope();
         let iter_reg = self.ctx.define_var("$for_iter", true);
         self.ctx.emit(Instruction::Mov {
@@ -19120,11 +19125,7 @@ impl VbcCodegen {
         let elem_reg = self.ctx.alloc_temp();
         // Iterator::next owns the loop step even when another protocol on
         // this cursor declares a method with the same name.
-        let iterator_protocol = iterator.as_ref()
-            .and_then(|cursor| self.nominal_protocol_role(
-                cursor, verum_common::well_known_types::WellKnownProtocol::Iterator,
-            ))
-            .and_then(|protocol| self.type_by_id(protocol))
+        let iterator_protocol = step_owner.and_then(|protocol| self.type_by_id(protocol))
             .and_then(|descriptor| self.type_declaration_identity(descriptor));
         let selector = iterator_protocol.map(|owner| format!("dyn:{owner}.next"));
         let next_method = self.intern_string(selector.as_deref().unwrap_or("next"));
@@ -19243,8 +19244,19 @@ impl VbcCodegen {
                 inner: Box::new(item.clone()), mutability, tier: CbgrTier::Tier0,
             })
         });
-        if converted.is_some() || (borrowed_list_item.is_none() && self.is_custom_iterator_type(iter)) {
-            return self.begin_protocol_iteration(label, pattern, iter, converted);
+        let bounded_step = if converted.is_none() {
+            iterable.as_ref().and_then(|ty| self.bounded_protocol_member(
+                ty, verum_common::well_known_types::WellKnownProtocol::Iterator, "Item"))
+        } else { None };
+        if let Some(ty @ TypeRef::Generic(_)) = &iterable
+            && converted.is_none() && bounded_step.is_none()
+            && self.bounded_protocol_member(ty, verum_common::well_known_types::WellKnownProtocol::IntoIterator, "IntoIter").is_none()
+        {
+            return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                "generic for-loop operand requires its declared Iterator or IntoIterator protocol".into()), iter.span));
+        }
+        if converted.is_some() || bounded_step.is_some() || (borrowed_list_item.is_none() && self.is_custom_iterator_type(iter)) {
+            return self.begin_protocol_iteration(label, pattern, iter, converted, bounded_step);
         }
 
         // Compile iterator (built-in collections: List, Map, Set, Deque, Range)
