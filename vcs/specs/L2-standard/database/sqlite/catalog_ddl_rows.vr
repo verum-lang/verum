@@ -1,0 +1,46 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, catalog, parser
+// @description: Load a table and a view from stored DDL and reject inconsistent catalog rows.
+module catalog_rows_probe;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.l6_session.schema_cache.schema_cache_new;
+mount core.database.sqlite.native.l6_session.sqlite_schema_parser.{decode_schema_row, schema_row_to_table_meta, load_schema_from_rows};
+
+fn catalog_row(kind: Text, name: Text, page: Int64, sql: Text) -> List<Register> {
+    let mut row: List<Register> = List.new();
+    row.push(Register.RText(kind));
+    row.push(Register.RText(name.clone()));
+    row.push(Register.RText(name));
+    row.push(Register.RInt(page));
+    row.push(Register.RText(sql));
+    row
+}
+
+fn probe_catalog_objects() -> Int {
+    let mut cache = schema_cache_new();
+    let mut rows: List<List<Register>> = List.new();
+    rows.push(catalog_row("table", "people", 2_i64, "CREATE TABLE people (id INTEGER PRIMARY KEY, label TEXT)"));
+    rows.push(catalog_row("view", "names", 0_i64, "CREATE VIEW names AS SELECT label FROM people"));
+    rows.push(catalog_row("table", "bad", 4_i64, "CREATE TABLE bad ("));
+    rows.push(catalog_row("view", "other", 0_i64, "CREATE TABLE other (id INTEGER)"));
+    rows.push(catalog_row("table", "wrong", 5_i64, "CREATE TABLE different (id INTEGER)"));
+    let _ = load_schema_from_rows(&mut cache, &"attached", &rows);
+    if cache.table_count() == 2 && cache.has_table(&"attached", &"people") &&
+        cache.has_table(&"attached", &"names") && !cache.has_table(&"main", &"people") &&
+        !cache.has_table(&"attached", &"wrong") { 1 } else { 0 }
+}
+
+fn probe_catalog_rejections() -> Int {
+    let row = catalog_row("table", "people", 2_i64, "SELECT 1");
+    let parsed = match decode_schema_row(&row) { Result.Ok(value) => value, Result.Err(_) => return 0 };
+    match schema_row_to_table_meta(&parsed, &"aux") { Result.Err(_) => 1, Result.Ok(_) => 0 }
+}
+
+fn main() {
+    assert(probe_catalog_objects() == 1);
+    assert(probe_catalog_rejections() == 1);
+}

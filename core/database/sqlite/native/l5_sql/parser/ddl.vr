@@ -203,10 +203,7 @@ fn parse_column_def(ts: &mut SqlTokenStream) -> Result<ColumnDef, SqlParseError>
 
     let mut constraints: List<ColumnConstraint> = List.new();
     loop {
-        let cc_opt = match try_parse_column_constraint(ts) {
-            Result.Ok(o)  => o, Result.Err(e) => { return Result.Err(e); }
-        };
-        match cc_opt {
+        match try_parse_column_constraint(ts)? {
             Maybe.Some(cc) => constraints.push(cc),
             Maybe.None     => break,
         }

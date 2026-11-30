@@ -21,35 +21,21 @@ module core.database.sqlite.native.l6_session.sqlite_schema_parser;
 //   rootpage  INTEGER  — root B-tree page (0 for views/virtual tables)
 //   sql       TEXT     — the original CREATE statement
 //
-// Pre-fix: SchemaCache had no way to populate from on-disk schema —
-// callers had to invent TableMeta values manually.  Schema-aware
-// compile (`plan_statement_with_schema`) thus required the L7
-// facade to pre-load the schema by hand.
-//
-// Post-fix: this module decodes a row's typed columns into
-// TableMeta / IndexMeta, parses the embedded CREATE statement (via
-// the existing L5 lexer + parser), and registers the result into
-// `SchemaCache`.  L6 connection-open code calls `load_schema_from_rows`
-// to populate the cache from sqlite_schema during open / reload.
+// The loader accepts the register rows of a sqlite_schema scan. It uses
+// the L5 SQL parser to reconstruct the schema and records each malformed
+// row in the load report.
 // =============================================================================
 
-mount collections.{List, Map};
-mount base.{Result, Ok, Err, Text, Maybe};
-mount core.database.sqlite.native.l4_vdbe.register.{
-    Register, RNull, RInt, RReal, RText, RBlob, RRowId,
-};
+mount collections.List;
+mount base.{Result, Text};
+mount core.text.case_fold.equal_ascii_nocase;
+mount core.database.sqlite.native.l4_vdbe.register.{Register, RNull, RInt, RText, RRowId};
 mount core.database.sqlite.native.l6_session.schema_cache.{
-    SchemaCache, TableMeta, IndexMeta, ColumnMeta,
-    TableKind, TkTable, TkView, TkVirtual,
-    SessionSchemaError, NotFound, AlreadyExists, InvalidMetadata,
+    SchemaCache, TableMeta, IndexMeta, SessionSchemaError, InvalidMetadata,
+    table_meta_in_schema, view_meta_from_catalog,
 };
-mount core.database.sqlite.native.l2_record.affinity.Affinity;
-mount core.database.sqlite.native.l5_sql.compile.{compile, CompileError};
 mount core.database.sqlite.native.l5_sql.parser.parse_one;
-mount core.database.sqlite.native.l5_sql.ast.{
-    SqlStatement, SCreateTable, CreateTableStmt,
-};
-mount core.database.sqlite.native.l6_session.schema_cache.table_meta_from_create;
+mount core.database.sqlite.native.l5_sql.ast.{SqlStatement, SCreateTable, SCreateView};
 
 // -----------------------------------------------------------------------------
 // SchemaRowKind — discriminator from the type column
@@ -142,83 +128,34 @@ public fn decode_schema_row(row: &List<Register>) -> Result<SchemaRow, SchemaRow
 // Row → TableMeta / IndexMeta
 // -----------------------------------------------------------------------------
 
-/// Convert a decoded SchemaRow into a TableMeta when its kind is
-/// `SrkTable` or `SrkView`.  Parses the embedded CREATE statement
-/// via the L5 parser to recover columns + primary-key info, then
-/// delegates to `schema_cache.table_meta_from_create` (the
-/// canonical converter).  Falls back to an empty-column TableMeta
-/// if the SQL fails to parse OR is not a CREATE TABLE statement
-/// (views legitimately fall here — `parse_one` handles only DML
-/// + CREATE TABLE / CREATE INDEX in v1).
+/// Reconstruct a catalog table or view from its stored CREATE statement.
+/// A malformed statement or a disagreement with the catalog row is an error.
 public fn schema_row_to_table_meta(
     row: &SchemaRow,
     schema_name: &Text,
 ) -> Result<TableMeta, SessionSchemaError> {
-    let kind = match &row.kind {
-        SrkTable => TkTable,
-        SrkView  => TkView,
-        _ => return Result.Err(InvalidMetadata("row is not a table/view".clone())),
+    if !equal_ascii_nocase(&row.name, &row.tbl_name) {
+        return Result.Err(InvalidMetadata("catalog object and table names disagree".clone()));
+    }
+    let stmt = match parse_one(&row.sql) {
+        Result.Ok(stmt) => stmt,
+        Result.Err(_) => return Result.Err(InvalidMetadata("invalid catalog CREATE statement".clone())),
     };
-
-    // For tables: parse the CREATE statement and delegate column
-    // extraction to the canonical converter.  For views: keep the
-    // empty-column shape (the L5 view-rewrite layer holds the
-    // result-column shape, not us).
-    let mut meta = match kind {
-        TkTable => parse_table_meta_from_sql(&row.sql, schema_name, &row.name, row.rootpage),
-        _       => view_meta_default(schema_name, &row.name, row.rootpage),
-    };
-    meta.created_sql = row.sql.clone();
-    meta.kind = kind;
-    Result.Ok(meta)
-}
-
-/// Parse the embedded CREATE TABLE statement and return a
-/// TableMeta with full column metadata.  Failures degrade to an
-/// empty-column TableMeta — callers should re-issue the CREATE
-/// via `compile_with_schema` if they need columns and the parse
-/// failed (rare; sqlite_schema typically holds well-formed SQL).
-fn parse_table_meta_from_sql(
-    sql: &Text,
-    schema_name: &Text,
-    table_name: &Text,
-    rootpage: Int,
-) -> TableMeta {
-    let stmt = match parse_one(sql) {
-        Result.Ok(s)  => s,
-        Result.Err(_) => return empty_table_meta(schema_name, table_name, rootpage),
-    };
-    match stmt {
-        SCreateTable(ct) => {
-            let mut meta = table_meta_from_create(&ct, rootpage, sql.clone());
-            // table_meta_from_create defaults schema to "" — we
-            // override with the caller-supplied name (typically
-            // "main" for the primary database).
-            meta.schema = schema_name.clone();
-            meta
+    match (&row.kind, stmt) {
+        (SrkTable, SCreateTable(ct)) => {
+            if row.rootpage < 1 || !equal_ascii_nocase(&row.name, &ct.table.name) {
+                return Result.Err(InvalidMetadata("catalog table name or root page disagrees with CREATE TABLE".clone()));
+            }
+            Result.Ok(table_meta_in_schema(&ct, row.rootpage, row.sql.clone(), schema_name.clone()))
         }
-        _ => empty_table_meta(schema_name, table_name, rootpage),
+        (SrkView, SCreateView(cv)) => {
+            if row.rootpage != 0 || !equal_ascii_nocase(&row.name, cv.catalog_name()) {
+                return Result.Err(InvalidMetadata("catalog view name or root page disagrees with CREATE VIEW".clone()));
+            }
+            Result.Ok(view_meta_from_catalog(schema_name.clone(), row.name.clone(), row.sql.clone()))
+        }
+        _ => Result.Err(InvalidMetadata("catalog row and CREATE statement have different kinds".clone())),
     }
-}
-
-fn empty_table_meta(schema_name: &Text, name: &Text, rootpage: Int) -> TableMeta {
-    TableMeta {
-        schema: schema_name.clone(),
-        name: name.clone(),
-        kind: TkTable,
-        root_page: rootpage,
-        columns: List.new(),
-        primary_key_cols: List.new(),
-        strict: false,
-        without_rowid: false,
-        created_sql: "".clone(),
-    }
-}
-
-fn view_meta_default(schema_name: &Text, name: &Text, rootpage: Int) -> TableMeta {
-    let mut m = empty_table_meta(schema_name, name, rootpage);
-    m.kind = TkView;
-    m
 }
 
 /// Convert a decoded SchemaRow into an IndexMeta when its kind is
@@ -314,7 +251,3 @@ public fn load_schema_from_rows(
     }
     report
 }
-
-// CREATE-table column extraction now lives in
-// `parse_table_meta_from_sql` above — it parses via L5 then
-// delegates to schema_cache.table_meta_from_create.

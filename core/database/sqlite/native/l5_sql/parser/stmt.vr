@@ -149,7 +149,7 @@ public fn parse_batch(src: &Text) -> Result<List<SqlStatement>, SqlParseError> {
 /// the string; ignore a trailing `;` if present. Fails if the input
 /// contains more than one statement.
 public fn parse_one(src: &Text) -> Result<SqlStatement, SqlParseError> {
-    let batch = match parse_batch(src) {
+    let mut batch = match parse_batch(src) {
         Result.Ok(v)  => v,
         Result.Err(e) => { return Result.Err(e); }
     };
@@ -159,5 +159,5 @@ public fn parse_one(src: &Text) -> Result<SqlStatement, SqlParseError> {
     if batch.len() > 1 {
         return Result.Err(parse_error("expected exactly one statement", 0));
     }
-    Result.Ok(batch[0])
+    Result.Ok(batch.remove(0))
 }
