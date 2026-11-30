@@ -51,16 +51,16 @@ private const F64_SIGN_BIT: UInt64 = 0x8000000000000000;
 
 // IEEE 754 binary32 (single precision) bit layout
 public type F32Bits is {
-    sign: Bool,           // bit 31
-    exponent: UInt8,      // bits 30-23 (biased by 127)
-    mantissa: UInt32,     // bits 22-0 (23 bits, implicit leading 1)
+    public sign: Bool,           // bit 31
+    public exponent: UInt8,      // bits 30-23 (biased by 127)
+    public mantissa: UInt32,     // bits 22-0 (23 bits, implicit leading 1)
 };
 
 // IEEE 754 binary64 (double precision) bit layout
 public type F64Bits is {
-    sign: Bool,           // bit 63
-    exponent: UInt16,     // bits 62-52 (biased by 1023, only 11 bits used)
-    mantissa: UInt64,     // bits 51-0 (52 bits, implicit leading 1)
+    public sign: Bool,           // bit 63
+    public exponent: UInt16,     // bits 62-52 (biased by 1023, only 11 bits used)
+    public mantissa: UInt64,     // bits 51-0 (52 bits, implicit leading 1)
 };
 
 // =============================================================================
