@@ -522,8 +522,58 @@ impl VbcCodegen {
         &self, receiver: &TypeRef, method: &str, arity: usize, call: MethodCall,
     ) -> Maybe<CodegenResult<ProtocolMethod>> {
         let subject = self.protocol_bound_subject(receiver)?;
-        let protocols = self.current_protocol_bounds.get(&subject)?.clone();
+        let protocols = self.receiver_protocol_bounds(&subject)?;
         self.protocol_method(protocols, method, arity, Receiver::Instance(&subject, call))
+    }
+
+    /// Walk outward from the generic subject. Each projected member can use
+    /// only the requirements of its own declaration in the proven hierarchy.
+    fn receiver_protocol_bounds(&self, receiver: &TypeRef) -> Maybe<List<BoundProtocol>> {
+        let mut projections = List::new();
+        let mut root = receiver;
+        while let TypeRef::AssociatedProjection { base, .. } = root {
+            if projections.len() >= crate::types::MAX_TYPE_REF_DEPTH { return None; }
+            projections.push(root);
+            root = base;
+        }
+        let mut known = self.current_protocol_bounds.get(root).cloned().unwrap_or_default();
+        while let Some(projected) = projections.pop() {
+            let explicit = self.current_protocol_bounds.get(projected).cloned().unwrap_or_default();
+            let inherited = self.associated_member_requirements(projected, known);
+            known = explicit;
+            if let Some(inherited) = inherited {
+                for bound in inherited {
+                    if !known.contains(&bound) { known.push(bound); }
+                }
+            }
+        }
+        (!known.is_empty()).then_some(known)
+    }
+
+    fn associated_member_requirements(
+        &self, projected: &TypeRef, parents: List<BoundProtocol>,
+    ) -> Maybe<List<BoundProtocol>> {
+        let TypeRef::AssociatedProjection { base, qualifier, assoc, args } = projected else { return None; };
+        if !args.is_empty() { return None; }
+        let hierarchy = self.protocol_hierarchy(parents, Some(base))?;
+        let mut selected = None;
+        for parent in &hierarchy {
+            let (id, arguments) = match &parent.application {
+                TypeRef::Concrete(id) => (*id, &[][..]),
+                TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
+                _ => return None,
+            };
+            if qualifier.as_ref().is_some_and(|required|
+                required.protocol.0 != id.0 || required.args.as_slice() != arguments)
+            { continue; }
+            let descriptor = self.type_by_id(id)?;
+            if !crate::associated_types::declared_members(descriptor)?
+                .any(|(name, arity)| name == assoc && arity == 0) { continue; }
+            if selected.is_some() { return None; }
+            selected = Some((descriptor, parent, arguments));
+        }
+        let (descriptor, parent, arguments) = selected?;
+        self.protocol_requirements(descriptor, arguments, parent, Some(base), Some(assoc))
     }
 
     /// An async protocol method declares the value produced by await. Resolve
@@ -625,14 +675,81 @@ impl VbcCodegen {
         self.bounded_binary_method(left, protocol, method, right)?.ok().map(|selected| selected.output)
     }
 
+    /// Interpret written parent and associated-type requirements in their
+    /// declaring protocol's generic and Self telescope before substitution.
+    fn protocol_requirements(
+        &self, descriptor: &crate::types::TypeDescriptor, args: &[TypeRef],
+        protocol: &BoundProtocol, subject: Maybe<&TypeRef>, member: Maybe<&str>,
+    ) -> Maybe<List<BoundProtocol>> {
+        use super::formal_parameters::DeclarationTypeScope;
+        use crate::{mono::TypeSubstitution, types::{ProtocolApplication, ProtocolId, TypeParamId}};
+        use verum_ast::{TypeDeclBody, decl::ProtocolItemKind, ty::{TypeBoundKind, TypeKind}};
+
+        let source = descriptor.source_declaration.as_ref()?;
+        let body = match &source.body {
+            TypeDeclBody::Protocol(body) | TypeDeclBody::Coinductive(body) => body,
+            _ => return None,
+        };
+        let owner = match descriptor.origin_module {
+            Some(id) => self.ctx.strings.get(id.0 as usize)?.as_str(),
+            None => self.config.module_name.as_str(),
+        };
+        let mut scope = std::collections::HashMap::new();
+        let mut ids = List::new();
+        for parameter in &descriptor.type_params {
+            let name = self.ctx.strings.get(parameter.name.0 as usize)?.clone();
+            if scope.insert(name, parameter.id.0).is_some() { return None; }
+            ids.push(parameter.id);
+        }
+        let self_id = TypeParamId::protocol_self(source.generics.len())?;
+        ids.push(self_id);
+        let receiver = super::ImplReceiverWitness { ty: TypeRef::Generic(self_id), semantic: true };
+        let empty = super::source_substitution::SourceTypeSubstitution::default();
+        let lexical = DeclarationTypeScope { owner, substitution: &empty, receiver: Some(&receiver) };
+        let mut substitution = TypeSubstitution::new(&descriptor.type_params, args);
+        if let Some(subject) = subject { substitution.bind(self_id, subject.clone()); }
+        let specialize = |ty: &TypeRef| match member {
+            Some(_) => substitution.apply_with_members(ty, Some((self_id, &protocol.associated))).ok(),
+            None => substitution.apply(ty).ok(),
+        };
+        let elaborate = |ty: &verum_ast::Type, formal_subject: &TypeRef| {
+            let mut bound = self.declaration_protocol_bound(ty, formal_subject, &scope, &ids, &lexical)?;
+            bound.application = specialize(&bound.application)?;
+            for target in bound.associated.values_mut() { *target = specialize(target)?; }
+            Some(bound)
+        };
+        let Some(member) = member else {
+            return body.extends.iter().map(|parent| elaborate(parent, &receiver.ty)).collect();
+        };
+        let bounds = body.items.iter().find_map(|item| match &item.kind {
+            ProtocolItemKind::Type { name, bounds, type_params, where_clause, .. }
+                if name.as_str() == member && type_params.is_empty() && where_clause.is_none() => Some(bounds),
+            _ => None,
+        })?;
+        let projected = TypeRef::AssociatedProjection {
+            base: Box::new(receiver.ty.clone()), assoc: member.to_owned(), args: Default::default(),
+            qualifier: Some(ProtocolApplication { protocol: ProtocolId(descriptor.id.0),
+                args: descriptor.type_params.iter().map(|param| TypeRef::Generic(param.id)).collect() }),
+        };
+        let mut requirements = List::new();
+        for bound in bounds {
+            let path;
+            let ty = match &bound.kind {
+                TypeBoundKind::Protocol(p) => { path = verum_ast::Type::new(TypeKind::Path(p.clone()), bound.span); &path },
+                TypeBoundKind::GenericProtocol(ty) => ty,
+                _ => continue,
+            };
+            requirements.push(elaborate(ty, &projected)?);
+        }
+        Some(requirements)
+    }
+
     /// Traverse the declared applications shared by method and associated-member
     /// selection. Inherited arguments stay in their owner's telescope until the
     /// complete application is substituted; bare parent IDs cannot supply them.
     pub(super) fn protocol_hierarchy(
         &self, protocols: List<BoundProtocol>, subject: Maybe<&TypeRef>,
     ) -> Maybe<List<BoundProtocol>> {
-        use super::formal_parameters::DeclarationTypeScope;
-        use crate::{mono::TypeSubstitution, types::TypeParamId};
         let mut pending = protocols;
         let mut selected = List::new();
         while let Some(protocol) = pending.pop() {
@@ -646,30 +763,8 @@ impl VbcCodegen {
             let descriptor = self.type_by_id(owner)?;
             if descriptor.kind != crate::types::TypeKind::Protocol
                 || args.len() != descriptor.type_params.len() { return None; }
-            if let Some(source) = &descriptor.source_declaration {
-                let verum_ast::TypeDeclBody::Protocol(body) = &source.body else { return None; };
-                let owner = match descriptor.origin_module {
-                    Some(id) => self.ctx.strings.get(id.0 as usize)?.as_str(),
-                    None => self.config.module_name.as_str(),
-                };
-                let mut scope = std::collections::HashMap::new();
-                let mut ids = List::new();
-                for parameter in &descriptor.type_params {
-                    let name = self.ctx.strings.get(parameter.name.0 as usize)?.clone();
-                    if scope.insert(name, parameter.id.0).is_some() { return None; }
-                    ids.push(parameter.id);
-                }
-                let self_id = TypeParamId::protocol_self(source.generics.len())?;
-                ids.push(self_id);
-                let receiver = super::ImplReceiverWitness { ty: TypeRef::Generic(self_id), semantic: true };
-                let empty = super::source_substitution::SourceTypeSubstitution::default();
-                let lexical = DeclarationTypeScope { owner, substitution: &empty, receiver: Some(&receiver) };
-                let mut substitution = TypeSubstitution::new(&descriptor.type_params, args);
-                if let Some(subject) = subject { substitution.bind(self_id, subject.clone()); }
-                for parent in &body.extends {
-                    let mut parent = self.declaration_protocol_bound(parent, &receiver.ty, &scope, &ids, &lexical)?;
-                    parent.application = substitution.apply(&parent.application).ok()?;
-                    for target in parent.associated.values_mut() { *target = substitution.apply(target).ok()?; }
+            if descriptor.source_declaration.is_some() {
+                for mut parent in self.protocol_requirements(descriptor, args, &protocol, subject, None)? {
                     for (member, target) in &protocol.associated {
                         if parent.associated.get(member).is_some_and(|prior| prior != target) { return None; }
                         parent.associated.insert(member.clone(), target.clone());
