@@ -48,7 +48,8 @@ mount core.math.nn.{Module, Linear};
 mount core.io.path.{Path};
 // Prelude is curated (core/mod.vr): serde is mounted explicitly.
 mount core.base.serde.{Serialize, Deserialize};
-mount core.base.protocols.{Describable, ErrorSource};
+mount core.base.protocols.{Describable, ErrorSource, TryFrom};
+mount core.encoding.json.{JsonValue, parse_strict, stringify};
 mount core.base.error.ErrorProtocol;
 mount core.math.internal.{Value};
 
@@ -1368,206 +1369,126 @@ implement ChainOfThoughtPrompt {
     }
 }
 
-// Structured output prompt for JSON mode
-// Ensures LLM outputs match a specified schema
+/// Build chat prompts and decode their structured JSON responses.
 public type StructuredOutputPrompt<Schema> is {
     system: Text,
-    schema_description: Text,
-    examples: List<(Text, Value)>,  // (input, expected JSON output)
-    _phantom: Schema,
+    examples: List<(Text, JsonValue)>,
 };
 
-implement<Schema: JsonSchema + Default> StructuredOutputPrompt<Schema> {
-    // Create new structured output prompt
+implement<Schema: JsonSchemaType + TryFrom<JsonValue, Error = AgentParseError>> StructuredOutputPrompt<Schema> {
     public fn new(system: Text) -> Self {
-        let schema_json = Schema.json_schema_string();
-        let schema_description = f"You must respond with valid JSON matching this schema:\n```json\n{schema_json}\n```";
-
-        StructuredOutputPrompt {
-            system: f"{system}\n\n{schema_description}",
-            schema_description,
-            examples: List.new(),
-            _phantom: Schema.default(),
-        }
+        let schema = Schema.json_schema();
+        let mut instructions = system;
+        instructions.push_str(&"\n\nYou must respond with valid JSON matching this schema:\n```json\n");
+        instructions.push_str(&schema.to_json());
+        instructions.push_str(&"\n```");
+        StructuredOutputPrompt { system: instructions, examples: List.new() }
     }
 
-    // Add an example with structured output
-    public fn add_example(&mut self, input: Text, output: Value) -> &mut Self {
+    public fn add_example(&mut self, input: Text, output: JsonValue) -> &mut Self {
         self.examples.push((input, output));
         self
     }
 
-    // Build chat messages for query
     public fn build(&self, query: Text) -> List<ChatMessage> {
-        let mut messages = List.new();
-
+        let mut messages: List<ChatMessage> = [];
         messages.push(ChatMessage.system(self.system.clone()));
-
         for (input, output) in &self.examples {
             messages.push(ChatMessage.user(input.clone()));
-            messages.push(ChatMessage.assistant(output.to_json()));
+            messages.push(ChatMessage.assistant(stringify(output)));
         }
-
         messages.push(ChatMessage.user(query));
-
         messages
     }
 
-    // Parse structured response from LLM output
     public fn parse_response(&self, response: Text) -> Result<Schema, AgentParseError> {
-        // Extract JSON from response (handles markdown code blocks)
-        let json = extract_json(&response)?;
-        Schema.from_json(&json)
+        let document = parse_response_document(&response)?;
+        Schema.try_from(document)
     }
 }
 
-// Extract JSON from text that may include markdown code blocks
-fn extract_json(text: &Text) -> Result<Text, AgentParseError> {
-    // Try to find JSON in code block first
-    if let Maybe.Some(start) = text.find("```json") {
-        let after_marker = text.slice(start + 7, text.len());
-        if let Maybe.Some(end) = after_marker.find("```") {
-            return Ok(after_marker.slice_to(end).trim().to_text());
-        }
-    }
+fn parse_response_document(text: &Text) -> Result<JsonValue, AgentParseError> {
+    let original = match parse_strict(text, text.len()) {
+        Result.Ok(value) => return Result.Ok(value),
+        Result.Err(error) => AgentParseError.at(error.message, error.byte_offset as USize),
+    };
+    let start = match text.find(&"```") { Maybe.Some(at) => at, Maybe.None => return Result.Err(original) };
+    // A fenced answer starts on its own line. A marker inside a malformed
+    // raw JSON object or string cannot turn that input into a valid answer.
+    let prefix = text.slice(0, start);
+    if !prefix.trim().is_empty() && !prefix.ends_with(&"\n") { return Result.Err(original); }
+    let trimmed = prefix.trim();
+    if trimmed.starts_with(&"{") || trimmed.starts_with(&"[") || trimmed.starts_with(&"\"") { return Result.Err(original); }
 
-    // Try generic code block
-    if let Maybe.Some(start) = text.find("```") {
-        let after_marker = text.slice(start + 3, text.len());
-        // Skip optional language identifier
-        let content_start = if let Maybe.Some(nl) = after_marker.find("\n") {
-            after_marker.slice(nl + 1, after_marker.len())
-        } else {
-            after_marker
-        };
-        if let Maybe.Some(end) = content_start.find("```") {
-            return Ok(content_start.slice_to(end).trim().to_text());
-        }
+    let block = text.slice(start + 3, text.len());
+    let first_line = match block.find(&"\n") {
+        Maybe.Some(at) => at, Maybe.None => return Result.Err(AgentParseError.new("Incomplete JSON fence")),
+    };
+    let language = block.slice(0, first_line).trim();
+    if !language.is_empty() && language != "json" { return Result.Err(AgentParseError.new("Expected a JSON fence")); }
+    let begin = start + 3 + first_line + 1;
+    let body = text.slice(begin, text.len());
+    let end = match body.find(&"\n```") {
+        Maybe.Some(at) => at, Maybe.None => return Result.Err(AgentParseError.new("Unterminated JSON fence")),
+    };
+    let json = body.slice(0, end);
+    match parse_strict(&json, json.len()) {
+        Result.Ok(value) => Result.Ok(value),
+        Result.Err(error) => Result.Err(AgentParseError.at(error.message, (begin + error.byte_offset) as USize)),
     }
-
-    // Try to find raw JSON object/array
-    let trimmed = text.trim();
-    if (trimmed.starts_with("{") && trimmed.ends_with("}")) ||
-       (trimmed.starts_with("[") && trimmed.ends_with("]")) {
-        return Ok(trimmed.to_text());
-    }
-
-    Err(AgentParseError.new("Could not extract JSON from response"))
 }
 
 // =============================================================================
 // Function Calling Protocol (Section 50)
 // =============================================================================
 
-// JSON Schema representation for function parameters
-public type JsonSchema is {
-    schema_type: Text,
-    description: Maybe<Text>,
-    properties: Maybe<Map<Text, JsonSchema>>,
-    required: Maybe<List<Text>>,
-    items: Maybe<Heap<JsonSchema>>,
-    enum_values: Maybe<List<Text>>,
-};
+/// Schema keywords and values are stored in the same JSON model used by the wire codec.
+public type JsonSchema is { document: JsonValue };
 
 implement JsonSchema {
-    // Create string schema
-    public fn string() -> Self {
-        JsonSchema {
-            schema_type: "string".to_text(),
-            description: Maybe.None,
-            properties: Maybe.None,
-            required: Maybe.None,
-            items: Maybe.None,
-            enum_values: Maybe.None,
-        }
+    fn for_type(kind: Text) -> Self {
+        let mut properties: Map<Text, JsonValue> = Map.new();
+        properties.insert("type", JsonValue.JsonString(kind));
+        JsonSchema { document: JsonValue.JsonObject(properties) }
     }
 
-    // Create number schema
-    public fn number() -> Self {
-        JsonSchema {
-            schema_type: "number".to_text(),
-            description: Maybe.None,
-            properties: Maybe.None,
-            required: Maybe.None,
-            items: Maybe.None,
-            enum_values: Maybe.None,
-        }
+    fn with_keyword(mut self, name: Text, value: JsonValue) -> Self {
+        let properties = self.document.as_object_mut().unwrap();
+        properties.insert(name, value);
+        self
     }
 
-    // Create integer schema
-    public fn integer() -> Self {
-        JsonSchema {
-            schema_type: "integer".to_text(),
-            description: Maybe.None,
-            properties: Maybe.None,
-            required: Maybe.None,
-            items: Maybe.None,
-            enum_values: Maybe.None,
-        }
-    }
+    public fn string() -> Self { Self.for_type("string") }
+    public fn number() -> Self { Self.for_type("number") }
+    public fn integer() -> Self { Self.for_type("integer") }
+    public fn boolean() -> Self { Self.for_type("boolean") }
 
-    // Create boolean schema
-    public fn boolean() -> Self {
-        JsonSchema {
-            schema_type: "boolean".to_text(),
-            description: Maybe.None,
-            properties: Maybe.None,
-            required: Maybe.None,
-            items: Maybe.None,
-            enum_values: Maybe.None,
-        }
-    }
-
-    // Create array schema
     public fn array(items: JsonSchema) -> Self {
-        JsonSchema {
-            schema_type: "array".to_text(),
-            description: Maybe.None,
-            properties: Maybe.None,
-            required: Maybe.None,
-            items: Maybe.Some(Heap.new(items)),
-            enum_values: Maybe.None,
-        }
+        Self.for_type("array").with_keyword("items", items.document)
     }
 
-    // Create object schema from field definitions
     public fn object(fields: List<(Text, JsonSchema, Bool)>) -> Self {
-        let mut properties = Map.new();
-        let mut required = List.new();
-
-        for (name, schema, is_required) in fields {
-            properties.insert(name.clone(), schema);
-            if is_required {
-                required.push(name);
-            }
+        let mut properties: Map<Text, JsonValue> = Map.new();
+        let mut required: List<JsonValue> = [];
+        for (name, schema, mandatory) in fields {
+            if mandatory { required.push(JsonValue.JsonString(name.clone())); }
+            properties.insert(name, schema.document);
         }
-
-        JsonSchema {
-            schema_type: "object".to_text(),
-            description: Maybe.None,
-            properties: Maybe.Some(properties),
-            required: if required.is_empty() { Maybe.None } else { Maybe.Some(required) },
-            items: Maybe.None,
-            enum_values: Maybe.None,
-        }
+        let object = Self.for_type("object").with_keyword("properties", JsonValue.JsonObject(properties));
+        if required.is_empty() { object } else { object.with_keyword("required", JsonValue.JsonArray(required)) }
     }
 
-    // Add description
-    public fn with_description(mut self, desc: Text) -> Self {
-        self.description = Maybe.Some(desc);
-        self
+    public fn with_description(self, description: Text) -> Self {
+        self.with_keyword("description", JsonValue.JsonString(description))
     }
 
-    // Set enum values (for strings)
-    public fn with_enum(mut self, values: List<Text>) -> Self {
-        self.enum_values = Maybe.Some(values);
-        self
+    public fn with_enum(self, values: List<Text>) -> Self {
+        let mut items: List<JsonValue> = [];
+        for value in values { items.push(JsonValue.JsonString(value)); }
+        self.with_keyword("enum", JsonValue.JsonArray(items))
     }
 
-    // Convert to JSON string
-    public fn to_json(&self) -> Text {
-        @vbc(JSON_SCHEMA_TO_JSON, self)
-    }
+    public fn to_json(&self) -> Text { stringify(&self.document) }
 }
 
 // Protocol for types that can generate JSON schema

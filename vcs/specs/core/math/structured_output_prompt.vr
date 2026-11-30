@@ -1,0 +1,81 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: json, agent, typed_response
+module structured_response_probe;
+mount core.base.protocols.TryFrom;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.encoding.json.{JsonValue, parse};
+mount core.math.agent.{StructuredOutputPrompt, JsonSchema, JsonSchemaType, AgentParseError};
+
+type Count is { number: Int };
+implement JsonSchemaType for Count {
+    fn json_schema() -> JsonSchema { JsonSchema.integer().with_description("item count") }
+}
+implement TryFrom<JsonValue> for Count {
+    type Error = AgentParseError;
+    fn try_from(value: JsonValue) -> Result<Self, AgentParseError> {
+        match value {
+            JsonValue.JsonInt(n) if n >= 0 => Result.Ok(Count { number: n }),
+            _ => Result.Err(AgentParseError.new("expected a nonnegative integer")),
+        }
+    }
+}
+
+type Label is { text: Text };
+implement JsonSchemaType for Label { fn json_schema() -> JsonSchema { JsonSchema.string() } }
+implement TryFrom<JsonValue> for Label {
+    type Error = AgentParseError;
+    fn try_from(value: JsonValue) -> Result<Self, AgentParseError> {
+        match value {
+            JsonValue.JsonString(text) => Result.Ok(Label { text: text }),
+            _ => Result.Err(AgentParseError.new("expected text")),
+        }
+    }
+}
+
+fn probe_typed_response() -> Int {
+    let mut prompt = StructuredOutputPrompt<Count>.new("Report inventory");
+    let _ = prompt.add_example("empty", JsonValue.JsonInt(0));
+    if prompt.build("today").len() != 4 { return 0; }
+    let raw = match prompt.parse_response(" 17 ") { Result.Ok(value) => value, Result.Err(_) => return 0 };
+    let fenced = match prompt.parse_response("Answer:\n```json\n23\n```") { Result.Ok(value) => value, Result.Err(_) => return 0 };
+    let text_prompt = StructuredOutputPrompt<Label>.new("Return text");
+    let marked = match text_prompt.parse_response("\"a```b\"") {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    if raw.number == 17 && fenced.number == 23 && marked.text == "a```b" { 1 } else { 0 }
+}
+
+fn probe_response_errors() -> Int {
+    let prompt = StructuredOutputPrompt<Count>.new("Count");
+    if prompt.parse_response("17 trailing") is Result.Ok(_) || prompt.parse_response("-2") is Result.Ok(_) ||
+        prompt.parse_response("\"17\"") is Result.Ok(_) || prompt.parse_response("```json\n5") is Result.Ok(_) ||
+        prompt.parse_response("{\"x\":1,\"x\":2}") is Result.Ok(_) { return 0; }
+    1
+}
+
+fn probe_schema_document() -> Int {
+    let mut names: List<Text> = [];
+    names.push("red");
+    names.push("b\"lue");
+    let choice = JsonSchema.string().with_enum(names).with_description("paint");
+    let mut fields: List<(Text, JsonSchema, Bool)> = [];
+    fields.push(("tones", JsonSchema.array(choice), true));
+    fields.push(("quantity", Count.json_schema(), false));
+    let schema = JsonSchema.object(fields).to_json();
+    let parsed = match parse(&schema) { Result.Ok(value) => value, Result.Err(_) => return 0 };
+    let root = match parsed.as_object() { Maybe.Some(object) => object, Maybe.None => return 0 };
+    let props = match root.get("properties") { Maybe.Some(obj) => obj, Maybe.None => return 0 };
+    let keys = match props.as_object() { Maybe.Some(object) => object, Maybe.None => return 0 };
+    if keys.len() != 2 || !keys.contains_key("tones") || !keys.contains_key("quantity") { return 0; }
+    if root.contains_key("required") && schema.contains(&"paint") && schema.contains(&"item count") &&
+        schema.contains(&"enum") && schema.contains(&"b\\\"lue") { 1 } else { 0 }
+}
+
+fn main() {
+    assert(probe_typed_response() == 1);
+    assert(probe_response_errors() == 1);
+    assert(probe_schema_document() == 1);
+}
