@@ -315,7 +315,10 @@ implement<R: UnaryRpcHandler> Handler for RpcAdapter<R> {
         }
         let meta = RpcMeta {
             path: req.path.clone(),
-            content_type: req.content_type().map(|t| t.clone()),
+            content_type: match req.content_type() {
+                Maybe.Some(value) => Maybe.Some(value.clone()),
+                Maybe.None => Maybe.None,
+            },
             deadline_ms: parse_connect_timeout(&req.headers),
         };
         let body_bytes: List<Byte> = req.body.clone();

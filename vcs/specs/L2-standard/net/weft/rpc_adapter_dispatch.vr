@@ -1,0 +1,43 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: net, weft, rpc, handler
+// @expected-exit: 0
+
+module verify_weft_rpc;
+mount core.collections.List;
+mount core.net.http.{Headers, Method};
+mount core.net.weft.handler.{Handler, WeftRequest};
+mount core.net.weft.error.WeftError;
+mount core.net.weft.rpc.{RpcAdapter, RpcError, RpcMeta, UnaryRpcHandler};
+
+type Echo is {};
+implement UnaryRpcHandler for Echo {
+    async fn invoke(&self, body: List<Byte>, meta: RpcMeta) -> Result<List<Byte>, RpcError> {
+        Result.Ok(body)
+    }
+}
+async fn probe_rpc() -> Int {
+    let adapter = RpcAdapter.new(Echo {}, "application/proto".clone());
+    let mut headers = Headers.new();
+    headers.append(&"content-type", &"application/json");
+    let req = WeftRequest.new(Method.Post, "/contact".clone(), Maybe.None, headers, [33_u8]);
+    match adapter.handle(req).await {
+        Result.Ok(response) => {
+            if response.status_code().code() != 200 { return 0; }
+            let body = response.body_bytes();
+            if body.len() != 1 || body[0] != 33_u8 { return 0; }
+            match response.headers().get(&"content-type") {
+                Maybe.Some(value) => { if *value != "application/proto" { return 0; } },
+                Maybe.None => return 0,
+            }
+        },
+        Result.Err(_) => return 0,
+    }
+    let wrong = WeftRequest.new(Method.Get, "/contact".clone(), Maybe.None, Headers.new(), []);
+    match adapter.handle(wrong).await {
+        Result.Err(WeftError.BadRequest(message)) => { if message == "RPC requires POST" { 1 } else { 0 } },
+        _ => 0,
+    }
+}
+async fn main() -> Int { if probe_rpc().await == 1 { 0 } else { 41 } }
