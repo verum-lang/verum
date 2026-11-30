@@ -1,0 +1,34 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @description: Acquire through shared pools and return reset arenas for reuse.
+
+module tested_weft_leases;
+mount core.net.weft.arena_pool.{ArenaPool, ArenaPoolConfig};
+
+fn probe_arena() -> Int {
+    let config = ArenaPoolConfig.default().with_warm_count(1).with_per_arena_bytes(128);
+    let pool = ArenaPool.new(config);
+    let alias = pool.clone();
+    if pool.warm_count() != 1 || alias.total() != 1 { return 0; }
+    let initial: Int;
+    {
+        let mut lease = alias.acquire();
+        initial = lease.generation();
+        if pool.warm_count() != 0 || lease.capacity() != 128 { return 0; }
+        let allocated = lease.arena_mut().alloc(8);
+        if allocated == 0 || lease.used() < 8 { return 0; }
+    }
+    if pool.warm_count() != 1 || pool.leases_total() != 1 { return 0; }
+    {
+        let first = pool.acquire();
+        if first.generation() <= initial || first.used() != 0 { return 0; }
+        let second = alias.acquire();
+        if second.capacity() != 128 || pool.total() != 2 || alias.warm_count() != 0 { return 0; }
+    }
+    if pool.total() == 1 && alias.warm_count() == 1 && pool.leases_total() == 3
+        && pool.bursts_total() == 1 { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_arena() == 1 { 0 } else { 41 } }
