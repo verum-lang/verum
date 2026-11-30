@@ -1391,6 +1391,9 @@ struct RecordPlace {
     flow_id: Option<u64>,
     loan_region: Option<usize>,
     mutable: bool,
+    /// Private immutable callable slot that bounds a captured exclusive loan.
+    /// Invoking its contents may write into the environment, not this slot.
+    copied_callable: bool,
     projection: Option<Span>,
     reference: Option<ReferenceOrigin>,
     /// Origins inserted after construction into a proved owned storage slot.
@@ -1779,6 +1782,17 @@ impl TypeEnv {
 
     pub(crate) fn binding_place_is_mutable(&mut self, name: &str) -> bool {
         self.local_record_place(name).is_some_and(|place| place.mutable)
+    }
+
+    pub(crate) fn mark_copied_callable(&mut self, name: &str) {
+        if let Some(place) = self.local_record_place(name) {
+            place.copied_callable = true;
+        }
+    }
+
+    pub(crate) fn is_copied_callable_slot(&self, id: u64) -> bool {
+        std::iter::successors(Some(self), |env| env.parent.as_deref()).any(|env|
+            env.record_places.values().any(|place| place.copied_callable && place.id == Some(id)))
     }
 
     pub(crate) fn set_reference_origin(&mut self, name: &str, source: ReferenceOrigin) {

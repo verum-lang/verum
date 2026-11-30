@@ -1588,6 +1588,18 @@ fn a_repeatable_mapper_cannot_duplicate_its_captured_exclusive_reference() {
 }
 
 #[test]
+fn invoking_a_captured_callable_preserves_its_slot_and_checks_its_environment() {
+    let positive = errors("", "fn use_twice<K,F:fn(&Int)->K>(f:F, a:&Int, b:&Int)->Bool {
+        let compare=|x:&Int,y:&Int| { let first=f(x); let second=f(y); true }; compare(a,b)
+    }");
+    assert!(positive.is_empty(), "{positive:?}");
+    let changed = errors("", "fn still_opaque<F:fn(&Int)->Int>(f:F, state:&mut Cell, input:&Int)->&Int {
+        let apply=|x:&Int| { let a=f(x); let b=f(x); a+b }; apply(input); state.pointer
+    }");
+    assert!(changed.iter().any(|e| e.contains("cannot establish the lifetime")), "{changed:?}");
+}
+
+#[test]
 fn a_consuming_generic_method_transfers_loans_in_its_receiver() {
     let list = list_with_push();
     let declarations = "mount core.collections.list.List;

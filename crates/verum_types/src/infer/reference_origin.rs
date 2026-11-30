@@ -803,12 +803,14 @@ impl TypeChecker {
             // storage. Its payload keeps the old loans; taking its address
             // borrows this new slot, not the captured reference's referent.
             let can_lend_exclusively = self.may_store_writable_reference(&capture.scheme.ty);
+            let callable = self.is_callable_value(&capture.scheme.ty);
             self.ctx.env.insert(capture.name.clone(), capture.scheme);
             self.ctx.env.set_binding_loan_region(&capture.name, self.borrow_tracker.scope_depth());
             // The same closure can be called again while a previous result
             // is live. A writable capability held by the closure may only
             // be reborrowed for this invocation.
             if can_lend_exclusively && let Some(slot) = self.ctx.env.record_source(&capture.name, false) {
+                if callable { self.ctx.env.mark_copied_callable(&capture.name); }
                 capture.origins.push(slot);
             }
             let origin = if capture.origins.len() == 1 {
@@ -2423,6 +2425,14 @@ impl TypeChecker {
         Ok(true)
     }
 
+    fn is_callable_value(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Function { .. } => true,
+            Type::Var(var) => self.unifier.rigid_fn_bound_ref(*var).is_some(),
+            _ => false,
+        }
+    }
+
     /// An unknown callee can store an incoming loan in each writable carrier.
     /// Retain that loan in the carrier's region before allowing later reads to
     /// reuse its payload facts. Scalar-only destinations cannot retain loans.
@@ -2528,6 +2538,17 @@ impl TypeChecker {
             let writes_payload = mode == Some(true) && self.carries_stored_loan(storage);
             let writes_through_value = mode.is_none() && writable_source
                 && !self.callable_has_closed_environment(argument);
+            if is_callee && writes_through_value {
+                // A copied callable's slot limits the lifetime of its lending
+                // result. Its hidden environment can still mutate caller storage.
+                let count = origins.len();
+                origins.retain(|origin| !origin.fields.is_empty()
+                    || !self.ctx.env.is_copied_callable_slot(origin.binding));
+                if origins.len() != count {
+                    unknown_write = Some(argument.span);
+                    self.refinement_evidence.invalidate_write(&[]);
+                }
+            }
             // Even a scalar referent can change value, although it cannot
             // retain a loan. An opaque closure may mutate captured storage.
             if (mode == Some(true) || writes_through_value) && !self.refinement_evidence.is_empty() {
@@ -2551,12 +2572,7 @@ impl TypeChecker {
                     // value-copy. A callable's environment is separate from
                     // the slot holding the callable value, though: invoking or
                     // passing it does not rewrite that producer binding.
-                    let callable_value = |ty: &Type| match ty {
-                        Type::Function { .. } => true,
-                        Type::Var(var) => self.unifier.rigid_fn_bound_ref(*var).is_some(),
-                        _ => false,
-                    };
-                    if !is_callee && !callable_value(payload) && !callable_value(actual)
+                    if !is_callee && !self.is_callable_value(payload) && !self.is_callable_value(actual)
                         && let Some((source, _)) = self.call_input_place(argument)
                     {
                         self.ctx.env.invalidate_payload_origins(&source, &[], argument.span);
