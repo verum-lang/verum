@@ -10111,56 +10111,14 @@ impl VbcCodegen {
                         //
                         {
                             let proto_type_id = self.implementation_protocol_id(protocol, &pn)?;
-                            // Get protocol method names in vtable order (from protocol's variants)
-                            let method_names: Vec<String> = self.type_by_id(proto_type_id)
-                                .map(|td| {
-                                    td.variants
-                                        .iter()
-                                        .map(|v| {
-                                            let idx = v.name.0 as usize;
-                                            if idx < self.ctx.strings.len() {
-                                                self.ctx.strings[idx].clone()
-                                            } else {
-                                                String::new()
-                                            }
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-
-                            // Look up concrete FunctionIds for each method.
-                            //
-                            // IMPL-METHODS-UNION-1 (#48 poll trio): the
-                            // vtable order comes from the PROTOCOL
-                            // descriptor — but a FOREIGN protocol (e.g.
-                            // `Debug` declared in base/protocols.vr while
-                            // the impl lives in poll.vr) is only a
-                            // synthesized name STUB here, with an EMPTY
-                            // method list. The attach then recorded
-                            // `methods: []`, the runtime's
-                            // find_method_by_receiver_type had nothing to
-                            // scan, and dyn-protocol dispatch fell into
-                            // the caller's suffix dice (`{Poll:?}` routed
-                            // fmt_debug to List.fmt_debug on a Poll
-                            // receiver → "List.get not found on Poll").
-                            // UNION the impl block's OWN method names so
-                            // the carried fact survives regardless of
-                            // where the protocol type is declared.
-                            let method_names: Vec<String> = {
-                                let mut names = method_names;
-                                // Append extra impl members in declaration order for imported
-                                // protocols whose interface does not contain the full roster.
-                                for name in declared_methods.keys() {
-                                    if !names.contains(name) {
-                                        names.push(name.clone());
-                                    }
-                                }
-                                names
-                            };
+                            let method_names = self.implementation_member_names(
+                                self.type_by_id(proto_type_id),
+                                declared_methods.keys().map(String::as_str),
+                            )?;
                             let mut deferred_slots = Vec::new();
                             let method_fn_ids: Vec<u32> = method_names.iter().enumerate()
                                 .map(|(slot, method_name)| {
-                                    if let Some(id) = declared_methods.get(method_name) { return *id; }
+                                    if let Some(id) = declared_methods.get(method_name.as_str()) { return *id; }
                                     let family = self.source_impl_method_key(ty_name, method_name);
                                     if let Some(id) = self.impl_method_for_receiver(&family, &receiver.ty) { return id.0; }
                                     deferred_slots.push((slot, family, receiver.ty.clone()));
