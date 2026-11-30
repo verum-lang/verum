@@ -15,23 +15,18 @@
 
 // Internals:
 //  * `Mutex<PoolInner<C>>` guards the idle queue and bookkeeping.
-//  * `idle: List<C>` is a LIFO stack — recent connections are
-//  served first so warm sockets stay warm and TCP RST'd ones get
-//  evicted on the next health-check.
-//  * `outstanding` counts checked-out connections; the pool refuses
+//  * Each idle entry holds the connection and its arena. The most recently
+//    returned connection is served first.
+//  * `outstanding` includes checkouts and in-progress connection opens; the pool refuses
 //  to allocate beyond `max_connections`.
 //  * `acquire_timeout_ms` bounds the wait for an available slot.
 //  The full-pool path waits on a Condvar with the remaining timeout;
 //  release notifies after updating bookkeeping under the mutex.
 //
 
-// `acquire` returns PooledConnection<C>, not common.pool.PoolHandle. Callers
-// must explicitly use release_healthy or release_discard; PooledConnection
-// has no declared resource modifier or Drop implementation. With the pool
-// lock acquired, Healthy resets/requeues the arena and connection; Discard
-// destroys the arena and relinquishes the connection value. Both update the
-// outstanding count. Discard does not invoke a vendor close API, and implicit
-// connection cleanup requires separate lifecycle evidence.
+// An affine PooledConnection owns one checkout. Both release methods consume
+// it. A healthy release parks its slot for reuse. A discard destroys the
+// arena and relinquishes the connection value. Callers must release explicitly.
 // =============================================================================
 
 @arch_module(
@@ -66,14 +61,6 @@ public type PoolConfig is {
     max_connections: Int,
     /// Acquire timeout — DbError.PoolFailure { kind: PekExhausted } after.
     acquire_timeout_ms: Int,
-    /// DEPRECATED. Was used by the old poll-and-sleep `acquire`
-    /// loop; the current implementation parks acquirers on a
-    /// `Condvar` and is woken in O(1) by `release_healthy` /
-    /// `release_discard`. Kept to preserve constructor-shape
-    /// compatibility for existing call sites; ignored on the hot
-    /// path. Will be removed once all adapter wrappers stop
-    /// passing it explicitly.
-    poll_interval_ms: Int,
     /// Adapter id stamped onto every error this pool produces. Filled
     /// in by the per-vendor wrapper.
     adapter_id: AdapterId,
@@ -85,7 +72,6 @@ implement PoolConfig {
             min_connections: 1,
             max_connections: 16,
             acquire_timeout_ms: 30_000,
-            poll_interval_ms: 5,
             adapter_id: adapter_id,
         }
     }
@@ -113,15 +99,13 @@ public type ReleaseKind is
 // Internal state
 // -----------------------------------------------------------------------------
 
+/// The arena stays with its connection throughout parking and checkout.
+type affine PoolSlot<C> is { conn: C, arena: SpindleArena };
+
+type Reservation<C> is Parked(PoolSlot<C>, Int) | Open(Int);
+
 type PoolInner<C> is {
-    idle: List<C>,
-    /// Per-slot connection arenas pinned to currently-idle connections.
-    /// Reused across checkouts — `acquire` grabs the arena alongside
-    /// the connection so the new owner inherits a primed bump pointer
-    /// without paying the mmap on first use. `release_healthy` bumps
-    /// the generation (O(1)) before pushing the slot back here, so
-    /// every reference carved by the previous owner is invalidated.
-    idle_arenas: List<SpindleArena>,
+    idle: List<PoolSlot<C>>,
     outstanding: Int,
     /// Monotonic counter for assigning checkouts a unique ID — useful
     /// for tracing and for the `PoolHandle.checked_out_at_ms` slot
@@ -168,9 +152,9 @@ implement<C> ConnectionPool<C> {
     /// Construct + warm — pre-opens `min_connections` upfront. If any
     /// of the eager connects fails we return that error and drop the
     /// already-open ones (caller can retry with a smaller min).
-    public fn launch(
+    public fn launch<F: fn() -> Result<C, DbError>>(
         config: PoolConfig,
-        factory: fn() -> Result<C, DbError>,
+        factory: F,
     ) -> Result<ConnectionPool<C>, DbError> {
         if config.max_connections < 1 {
             return Result.Err(DbError.PoolFailure {
@@ -182,17 +166,12 @@ implement<C> ConnectionPool<C> {
                 kind: PoolErrorKind.PekConfigInvalid("min_connections out of range".clone()),
             });
         }
-        let mut idle: List<C> = List.new();
-        let mut idle_arenas: List<SpindleArena> = List.new();
+        let mut idle: List<PoolSlot<C>> = List.new();
         let mut i: Int = 0;
         while i < config.min_connections {
             match factory() {
                 Result.Ok(c)  => {
-                    idle.push(c);
-                    // Pre-warm a connection arena per eagerly-opened
-                    // slot so the first acquirer never pays the
-                    // initial mmap.
-                    idle_arenas.push(SpindleArena.new_connection(i + 1));
+                    idle.push(PoolSlot { conn: c, arena: SpindleArena.new_connection(i + 1) });
                 }
                 Result.Err(e) => { return Result.Err(e); }
             }
@@ -200,7 +179,6 @@ implement<C> ConnectionPool<C> {
         }
         let inner = PoolInner {
             idle: idle,
-            idle_arenas: idle_arenas,
             outstanding: 0,
             // `next_id` starts past the warmed slots' owner_ids so
             // their diagnostics stay distinguishable.
@@ -231,115 +209,74 @@ implement<C> ConnectionPool<C> {
     ///   * `drain` also notifies waiters; it has no shutdown-state flag.
     ///     The caller must prevent new acquisitions during drain.
     ///
-    /// Latency: a release that frees a slot reaches the next
-    /// acquirer in ~one syscall instead of the previous
-    /// `poll_interval_ms` (default 5 ms) tick. Under load, that's
-    /// the difference between p99 acquire latency tracking the
-    /// query latency and being floored at `poll_interval_ms`.
     public fn acquire(&self) -> Result<PooledConnection<C>, DbError> {
-        let total_deadline_ns = (self.config.acquire_timeout_ms as Int) * 1_000_000;
+        let (slot, id) = match self.reserve()? {
+            Reservation.Parked(slot, id) => (slot, id),
+            Reservation.Open(id) => (self.complete_reservation(id, (self.factory)())?, id),
+        };
+        Result.Ok(PooledConnection { slot, pool: self, id })
+    }
+
+    /// Reserve capacity and assign the checkout identity under one lock.
+    /// The guard is gone by the time the caller invokes the connection factory.
+    fn reserve(&self) -> Result<Reservation<C>, DbError> {
+        let timeout = self.config.acquire_timeout_ms * 1_000_000;
         let start = Instant.now();
         loop {
-            // -----------------------------------------------------------------
-            // Fast path 1 — pop an idle slot under the inner-state lock.
-            // -----------------------------------------------------------------
-            let mut guard = match self.inner.lock() {
-                Result.Ok(g)  => g,
-                Result.Err(_) => { return Result.Err(self.poisoned_err()); }
+            let mut state = match self.inner.lock() {
+                Result.Ok(state) => state,
+                Result.Err(_) => return Result.Err(self.poisoned_err()),
             };
-            if guard.idle.len() > 0 {
-                let conn = match guard.idle.pop() {
-                    Maybe.Some(c) => c,
-                    Maybe.None    => { return Result.Err(self.poisoned_err()); }
-                };
-                let arena = match guard.idle_arenas.pop() {
-                    Maybe.Some(a) => a,
-                    Maybe.None    => SpindleArena.new_connection(guard.next_id),
-                };
-                guard.outstanding = guard.outstanding + 1;
-                guard.total_acquired = guard.total_acquired + 1;
-                let id = guard.next_id;
-                guard.next_id = guard.next_id + 1;
-                return Result.Ok(PooledConnection {
-                    conn: Maybe.Some(conn),
-                    arena: Maybe.Some(arena),
-                    pool: self,
-                    id: id,
-                });
+            if let Maybe.Some(slot) = state.idle.pop() {
+                let id = state.next_id;
+                state.next_id = id + 1;
+                state.outstanding = state.outstanding + 1;
+                state.total_acquired = state.total_acquired + 1;
+                return Result.Ok(Reservation.Parked(slot, id));
             }
-
-            // -----------------------------------------------------------------
-            // Fast path 2 — room to open a new connection. Reserve the
-            // slot while holding the lock so a parallel acquirer sees
-            // us as `outstanding`; drop the lock for the (possibly
-            // slow) factory call so concurrent releases can land.
-            // -----------------------------------------------------------------
-            let total = (guard.idle.len() as Int) + guard.outstanding;
-            if total < self.config.max_connections {
-                guard.outstanding = guard.outstanding + 1;
-                let id_for_factory = guard.next_id;
-                let _ = guard;     // drop before factory call
-                match (self.factory)() {
-                    Result.Ok(conn) => {
-                        let mut g = match self.inner.lock() {
-                            Result.Ok(g)  => g,
-                            Result.Err(_) => { return Result.Err(self.poisoned_err()); }
-                        };
-                        g.total_acquired = g.total_acquired + 1;
-                        let id = g.next_id;
-                        g.next_id = g.next_id + 1;
-                        return Result.Ok(PooledConnection {
-                            conn: Maybe.Some(conn),
-                            arena: Maybe.Some(SpindleArena.new_connection(id)),
-                            pool: self,
-                            id: id,
-                        });
-                    }
-                    Result.Err(e) => {
-                        let mut g = match self.inner.lock() {
-                            Result.Ok(g)  => g,
-                            Result.Err(_) => { return Result.Err(self.poisoned_err()); }
-                        };
-                        if g.outstanding > 0 {
-                            g.outstanding = g.outstanding - 1;
-                        }
-                        g.total_errors = g.total_errors + 1;
-                        let _ = g;
-                        // Wake one parked acquirer — we just freed
-                        // the reserved slot they may have been
-                        // waiting on.
-                        self.cond.notify_one();
-                        let _ = id_for_factory;
-                        return Result.Err(e);
-                    }
-                }
+            if state.outstanding < self.config.max_connections {
+                let id = state.next_id;
+                state.next_id = id + 1;
+                state.outstanding = state.outstanding + 1;
+                return Result.Ok(Reservation.Open(id));
             }
-
-            // -----------------------------------------------------------------
-            // Slow path — pool full. Park on the condvar with the
-            // remaining timeout. wait_timeout consumes the guard and
-            // returns it (re-locked) on wake.
-            // -----------------------------------------------------------------
-            let elapsed_ns = start.elapsed().as_nanos();
-            if elapsed_ns >= total_deadline_ns {
-                guard.total_timeouts = guard.total_timeouts + 1;
-                return Result.Err(DbError.PoolFailure {
-                    kind: PoolErrorKind.PekExhausted,
-                });
+            let elapsed = start.elapsed().as_nanos();
+            if elapsed >= timeout {
+                state.total_timeouts = state.total_timeouts + 1;
+                return Result.Err(DbError.PoolFailure { kind: PoolErrorKind.PekExhausted });
             }
-            let remaining_ns = total_deadline_ns - elapsed_ns;
-            match self.cond.wait_timeout(guard, remaining_ns) {
-                Result.Ok((g, timed_out)) => {
+            match self.cond.wait_timeout(state, timeout - elapsed) {
+                Result.Ok((mut locked, timed_out)) => {
                     if timed_out {
-                        let mut g2 = g;
-                        g2.total_timeouts = g2.total_timeouts + 1;
-                        return Result.Err(DbError.PoolFailure {
-                            kind: PoolErrorKind.PekExhausted,
-                        });
+                        locked.total_timeouts = locked.total_timeouts + 1;
+                        return Result.Err(DbError.PoolFailure { kind: PoolErrorKind.PekExhausted });
                     }
-                    let _ = g;     // drop and retry the fast paths
                 }
                 Result.Err(_) => return Result.Err(self.poisoned_err()),
+            }
+        }
+    }
+
+    /// Commit or roll back exactly one reservation after the factory completes.
+    fn complete_reservation(&self, id: Int, opened: Result<C, DbError>) -> Result<PoolSlot<C>, DbError> {
+        {
+            let mut state = match self.inner.lock() {
+                Result.Ok(state) => state,
+                Result.Err(_) => return Result.Err(self.poisoned_err()),
+            };
+            match &opened {
+                Result.Ok(_) => { state.total_acquired = state.total_acquired + 1; }
+                Result.Err(_) => {
+                    state.outstanding = state.outstanding - 1;
+                    state.total_errors = state.total_errors + 1;
+                }
+            }
+        }
+        match opened {
+            Result.Ok(conn) => Result.Ok(PoolSlot { conn, arena: SpindleArena.new_connection(id) }),
+            Result.Err(error) => {
+                self.cond.notify_one();
+                Result.Err(error)
             }
         }
     }
@@ -352,7 +289,7 @@ implement<C> ConnectionPool<C> {
     /// type does not report that failure or prove underlying resource cleanup.
     ///
     /// Healthy-path arena handling: the freshly-released arena is
-    /// *reset* (generation++) before being parked in `idle_arenas`.
+    /// *reset* (generation++) before being parked in the idle slot.
     /// This is the load-bearing CBGR step — every `ThinRef` /
     /// `ArenaSlice` carved out during the previous checkout becomes
     /// generation-stale on the next dereference, so leaked
@@ -373,7 +310,7 @@ implement<C> ConnectionPool<C> {
     /// fighting us for it. `Condvar.notify_one` is unconditional
     /// (see `core/sync/condvar.vr`), so the wake reaches a parked
     /// waiter even if `waiters > 0` was not yet visible to us.
-    public fn release(&self, conn: C, mut arena: SpindleArena, kind: ReleaseKind) {
+    fn return_slot(&self, mut slot: PoolSlot<C>, kind: ReleaseKind) {
         {
             let mut guard = match self.inner.lock() {
                 Result.Ok(g)  => g,
@@ -381,14 +318,12 @@ implement<C> ConnectionPool<C> {
             };
             match kind {
                 Healthy => {
-                    arena.reset();
+                    slot.arena.reset();
                     guard.total_arena_resets = guard.total_arena_resets + 1;
-                    guard.idle.push(conn);
-                    guard.idle_arenas.push(arena);
+                    guard.idle.push(slot);
                 }
                 Discard(_reason) => {
-                    arena.destroy();
-                    let _ = conn;     // dropped, factory rebuilds on next acquire
+                    slot.arena.destroy();
                 }
             }
             if guard.outstanding > 0 {
@@ -413,7 +348,7 @@ implement<C> ConnectionPool<C> {
 
     /// Caller must stop new acquisitions before draining; this type has no
     /// shutdown-state flag. Wait for outstanding checkouts until the deadline,
-    /// explicitly destroy idle arenas, then replace the idle lists. There is
+    /// explicitly destroy the arenas of every remaining idle slot. There is
     /// no vendor close call here; cleanup of discarded C values remains a
     /// separate runtime obligation.
     ///
@@ -432,17 +367,9 @@ implement<C> ConnectionPool<C> {
                 Result.Err(_) => { return Result.Err(self.poisoned_err()); }
             };
             if guard.outstanding == 0 {
-                // Tear down every parked arena before dropping the
-                // List — `SpindleArena.destroy` releases the
-                // underlying mmap'd buffer back to the OS.
-                let mut i: Int = 0;
-                let n = guard.idle_arenas.len() as Int;
-                while i < n {
-                    guard.idle_arenas[i].destroy();
-                    i = i + 1;
+                while let Maybe.Some(mut slot) = guard.idle.pop() {
+                    slot.arena.destroy();
                 }
-                guard.idle = List.new();
-                guard.idle_arenas = List.new();
                 return Result.Ok(());
             }
             let elapsed_ns = start.elapsed().as_nanos();
@@ -492,7 +419,7 @@ implement<C> ConnectionPool<C> {
 
     fn poisoned_err(&self) -> DbError {
         DbError.Adapter(AdapterSpecific.new(
-            self.config.adapter_id.clone(),
+            self.config.adapter_id,
             "POOL_POISONED".clone(),
             "pool mutex poisoned".clone(),
             false,
@@ -504,23 +431,11 @@ implement<C> ConnectionPool<C> {
 // PooledConnection — checkout handle.
 // -----------------------------------------------------------------------------
 
-/// Concrete checkout handle. Callers must use release_healthy or
-/// release_discard as an API obligation. The declaration has no affine,
-/// linear or @must_consume modifier and no Drop implementation supplies a
-/// fallback release. Effective aggregate usage depends on its components;
-/// neither that usage discipline nor scope exit establishes pool return.
-/// Early returns, panic and cancellation must not rely on an implicit release.
-///
-/// Carries a `SpindleArena` alongside the connection so adapter
-/// code (`Connection.execute`, `Connection.query`, ...) can carve
-/// per-query scopes without re-discovering "which arena does this
-/// connection live in". Arena lifetime: born at first acquire (or
-/// reused from the parked idle slot), reset on every healthy
-/// release (generation-bump invalidates stale references), destroyed
-/// on discard.
-public type PooledConnection<C> is {
-    conn: Maybe<C>,
-    arena: Maybe<SpindleArena>,
+/// Exclusive checkout of one live connection and its arena.
+/// Both release operations consume the handle. Callers must choose the disposition
+/// explicitly, including on error paths.
+public type affine PooledConnection<C> is {
+    slot: PoolSlot<C>,
     pool: &ConnectionPool<C>,
     id: Int,
 }
@@ -528,85 +443,21 @@ public type PooledConnection<C> is {
 implement<C> PooledConnection<C> {
     public fn id(&self) -> Int { self.id }
 
-    /// Borrow the connection mutably for a query. The caller remains
-    /// responsible for an explicit release_* call after handling the result.
-    public fn conn_mut(&mut self) -> &mut C {
-        match &mut self.conn {
-            Maybe.Some(c) => c,
-            Maybe.None    => panic("PooledConnection: connection already released"),
-        }
+    public fn conn_mut(&mut self) -> &mut C { &mut self.slot.conn }
+    public fn conn_ref(&self) -> &C { &self.slot.conn }
+
+    public fn arena_mut(&mut self) -> &mut SpindleArena { &mut self.slot.arena }
+    public fn arena_ref(&self) -> &SpindleArena { &self.slot.arena }
+    public fn arena_stats(&self) -> ArenaStats { ArenaStats.from_arena(&self.slot.arena) }
+
+    public fn release_healthy(self) {
+        let PooledConnection { slot, pool, .. } = self;
+        pool.return_slot(slot, Healthy);
     }
 
-    public fn conn_ref(&self) -> &C {
-        match &self.conn {
-            Maybe.Some(c) => c,
-            Maybe.None    => panic("PooledConnection: connection already released"),
-        }
-    }
-
-    /// Borrow the connection-scoped arena mutably. Adapter code
-    /// passes this into `with_query_scope` / `with_tx_scope` so the
-    /// per-query bump pointer rewinds at the right boundary.
-    ///
-    /// Lifetime: the arena lives as long as the `PooledConnection`
-    /// itself; on `release_healthy` it is reset (generation++) and
-    /// parked back in the pool's idle queue.
-    public fn arena_mut(&mut self) -> &mut SpindleArena {
-        match &mut self.arena {
-            Maybe.Some(a) => a,
-            Maybe.None    => panic("PooledConnection: arena already released"),
-        }
-    }
-
-    public fn arena_ref(&self) -> &SpindleArena {
-        match &self.arena {
-            Maybe.Some(a) => a,
-            Maybe.None    => panic("PooledConnection: arena already released"),
-        }
-    }
-
-    /// Snapshot for metrics emission. Stable to call on a live or
-    /// in-flight handle.
-    public fn arena_stats(&self) -> Maybe<ArenaStats> {
-        match &self.arena {
-            Maybe.Some(a) => Maybe.Some(ArenaStats.from_arena(a)),
-            Maybe.None    => Maybe.None,
-        }
-    }
-
-    /// Route the connection and arena through the Healthy release path.
-    /// When the pool lock is acquired, that path resets the arena before
-    /// requeueing it. This unit-returning method reports no poisoned-lock
-    /// failure and does not check whether the connection is healthy.
-    public fn release_healthy(mut self) {
-        let c = match self.conn {
-            Maybe.Some(c) => c,
-            Maybe.None    => { return; }
-        };
-        let a = match self.arena {
-            Maybe.Some(a) => a,
-            Maybe.None    => SpindleArena.new_connection(self.id),
-        };
-        self.conn = Maybe.None;
-        self.arena = Maybe.None;
-        self.pool.release(c, a, Healthy);
-    }
-
-    /// Pass the connection and arena to the pool's Discard release path.
-    /// That path destroys the arena if the lock is acquired, but does not
-    /// explicitly close C. This unit-returning method reports no release error.
-    public fn release_discard(mut self, reason: Text) {
-        let c = match self.conn {
-            Maybe.Some(c) => c,
-            Maybe.None    => { return; }
-        };
-        let a = match self.arena {
-            Maybe.Some(a) => a,
-            Maybe.None    => SpindleArena.new_connection(self.id),
-        };
-        self.conn = Maybe.None;
-        self.arena = Maybe.None;
-        self.pool.release(c, a, Discard(reason));
+    public fn release_discard(self, reason: Text) {
+        let PooledConnection { slot, pool, .. } = self;
+        pool.return_slot(slot, Discard(reason));
     }
 }
 

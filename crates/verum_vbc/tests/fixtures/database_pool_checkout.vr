@@ -1,0 +1,30 @@
+mount core.database.common.pool_impl.{ConnectionPool, PoolConfig};
+mount core.database.common.error.{AdapterId, DbError};
+
+fn create_connection() -> Result<Int, DbError> { Result.Ok(41) }
+
+fn observe_checkout() -> Int {
+    let cfg = PoolConfig.default(AdapterId.AdMysql).with_min(0).with_max(1);
+    let pool: ConnectionPool<Int> = match ConnectionPool.launch(cfg, create_connection) {
+        Result.Ok(p) => p,
+        Result.Err(_) => return -1,
+    };
+    let mut first = match pool.acquire() {
+        Result.Ok(h) => h,
+        Result.Err(_) => return -2,
+    };
+    let initial_id = first.id();
+    *first.conn_mut() = 73;
+    first.release_healthy();
+    let second = match pool.acquire() {
+        Result.Ok(h) => h,
+        Result.Err(_) => return -3,
+    };
+    assert(second.id() != initial_id);
+    let value: Int = *second.conn_ref();
+    second.release_discard("test finished".clone());
+    match pool.drain(1000) {
+        Result.Ok(_) => value,
+        Result.Err(_) => -4,
+    }
+}
