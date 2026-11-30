@@ -136,10 +136,7 @@ implement SnapshotView {
     /// byte offset of the latest WAL frame ≤ watermark carrying this
     /// page, or `-1` if none.
     public fn lookup(&self, page_no: Int) -> Int {
-        if !self.page_map.contains_key(page_no) {
-            return -1;
-        }
-        self.page_map.get(page_no)
+        self.page_map.get_or(page_no, -1)
     }
 
     /// Is this snapshot's watermark still the live one? `current_wm`
