@@ -66,7 +66,8 @@ module core.id.ulid;
 
 mount core.collections.list.{List};
 // Inlined: use core.sys.common.random_bytes(...) directly (task #11).
-mount core.time.system_time.{SystemTime};
+mount core.time.system_time.SystemTime;
+mount core.sys.common.random_bytes;
 
 // CSPRNG-backed entropy fill. The historical `core.base.random.fill`
 // import resolved to nothing, so every ULID emitted by this stdlib
@@ -75,7 +76,7 @@ mount core.time.system_time.{SystemTime};
 // the canonical platform source; panic on failure rather than issue
 // a deterministic identifier.
 fn fill_random(buf: &mut [Byte]) {
-    match core.sys.common.random_bytes(buf) {
+    match random_bytes(buf) {
         Result.Ok(_)  => {},
         Result.Err(_) => panic("ULID: kernel CSPRNG unavailable — refusing to issue zero-entropy ULID"),
     }
@@ -96,11 +97,13 @@ public const ULID_ALPHABET: [Byte; 32] = [
 
 public type UlidError is
       InvalidLength(Int)
-    | InvalidCharacter(Byte);
+    | InvalidCharacter(Byte)
+    | Overflow;
 
 implement Display for UlidError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
+            Overflow => f.write_str("ULID exceeds 128 bits"),
             InvalidLength(n)    => f.write_str(f"ULID: invalid length {n} (expected 26)".as_str()),
             InvalidCharacter(b) => f.write_str(f"ULID: invalid character 0x{b:x}".as_str()),
         }
@@ -110,6 +113,7 @@ implement Display for UlidError {
 implement Debug for UlidError {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
+            Overflow => f.write_str("Overflow"),
             InvalidLength(n)    => f.write_str(f"InvalidLength({n})".as_str()),
             InvalidCharacter(b) => f.write_str(f"InvalidCharacter(0x{b:x})".as_str()),
         }
@@ -119,6 +123,7 @@ implement Debug for UlidError {
 implement PartialEq for UlidError {
     fn eq(&self, other: &UlidError) -> Bool {
         match (self, other) {
+            (Overflow, Overflow) => true,
             (InvalidLength(a),    InvalidLength(b))    => a == b,
             (InvalidCharacter(a), InvalidCharacter(b)) => a == b,
             _ => false,
@@ -134,7 +139,7 @@ implement Eq for UlidError {}
 
 public type Ulid is {
     /// 128-bit payload as two 64-bit halves (big-endian view).
-    high: UInt64,   // top 64 bits (timestamp[47:0] || rand[79:32])
+    high: UInt64,   // top 64 bits (timestamp[47:0] || rand[79:64])
     low:  UInt64,   // bottom 64 bits
 };
 
@@ -168,7 +173,7 @@ implement Ulid {
     /// free function `parse` into scope under a non-conflicting
     /// alias.
     public fn parse(s: &Text) -> Result<Ulid, UlidError> {
-        super.parse(s)
+        decode_ulid(s)
     }
 
     /// Construct from an explicit timestamp + 10-byte random payload.
@@ -222,7 +227,7 @@ implement Ulid {
         let rand_lo: UInt64 = self.low;
         let mut j: Int = 0;
         while j < 16 {
-            let bit_off = 75 - j * 5;   // bit offset from MSB of 80-bit value
+            let bit_off = 75 - j * 5;
             let idx = extract_5(rand_hi, rand_lo, bit_off);
             out.push(ULID_ALPHABET[idx as Int]);
             j = j + 1;
@@ -242,70 +247,33 @@ public fn from_parts(timestamp_ms: Int, rand_seed: Int) -> Ulid {
     Ulid.from_parts_seeded(ts, seed)
 }
 
-/// Generate a fresh ULID using the current wall-clock millisecond
-/// timestamp + a 80-bit random seed (sourced from
-/// `core.sys.common.random_bytes`).  Mirror of `Uuid.v7()` /
-/// `Snowflake.generate()` discipline — convenience builder for
-/// callers that don't need to thread an explicit seed.
+/// Generate an identifier with the current Unix time and ten bytes of system entropy.
 public fn generate() -> Ulid {
-    let now = SystemTime.now();
-    let ts_ms = now.duration_since_epoch().as_millis();
-    // Eight bytes of entropy for the seed; `from_parts_seeded`
-    // truncates to the 80 random bits the spec gives a ULID.
-    //
-    // This read `random_bytes(&mut seed_bytes, 16)` against a
-    // one-parameter `random_bytes(buf: &mut [Byte])`, and a
-    // module-path call had its argument count checked nowhere, so the
-    // call was accepted and did nothing. The buffer was a
-    // `with_capacity(16)` List — capacity, not LENGTH — so even a
-    // correct call would have filled zero bytes, and the loop below
-    // reads `seed_bytes.len()`: every ULID from this builder carried a
-    // zero seed. That is the same zero-entropy defect `fill_random`
-    // was written to close one call site earlier, wearing a different
-    // shape (T0806).
-    let mut seed_buf: [Byte; 8] = [0_u8; 8];
-    fill_random(&mut seed_buf);
-    let mut seed: UInt64 = 0_u64;
-    let mut i: Int = 0;
-    while i < 8 {
-        seed = (seed << 8_u64) | (seed_buf[i] as UInt64);
-        i = i + 1;
-    }
-    from_parts(ts_ms, seed as Int)
+    Ulid.new()
 }
 
 /// Parse a 26-char Crockford-Base32 ULID.
 public fn parse(s: &Text) -> Result<Ulid, UlidError> {
-    let b = s.as_bytes();
-    if b.len() != 26 {
-        return Result.Err(UlidError.InvalidLength(b.len()));
-    }
-    // Timestamp = first 10 chars → 48-bit (top two bits of 50 must be 0).
-    let mut ts: UInt64 = 0_u64;
-    let mut i: Int = 0;
-    while i < 10 {
-        let v = decode_char(b[i])? as UInt64;
-        ts = (ts << 5_u64) | v;
-        i = i + 1;
-    }
-    // ts now holds 50 bits; the top 2 MUST be zero (RFC: timestamp
-    // is 48-bit). We accept but mask.
-    ts = ts & 0xFFFFFFFFFFFF_u64;
+    decode_ulid(s)
+}
 
-    // Randomness = next 16 chars → 80 bits.
-    let mut rand_hi: UInt64 = 0_u64;
-    let mut rand_lo: UInt64 = 0_u64;
-    let mut j: Int = 0;
-    while j < 16 {
-        let v = decode_char(b[10 + j])? as UInt64;
-        // Insert 5 bits at bit position (75 - j*5) of the 80-bit field.
-        let bit_off = 75 - j * 5;
-        insert_5(&mut rand_hi, &mut rand_lo, bit_off, v as UInt8);
-        j = j + 1;
+fn decode_ulid(s: &Text) -> Result<Ulid, UlidError> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 26 {
+        return Result.Err(UlidError.InvalidLength(bytes.len()));
     }
+    let first = decode_char(bytes[0])?;
+    if first > 7 { return Result.Err(UlidError.Overflow); }
 
-    let high: UInt64 = (ts << 16_u64) | (rand_hi & 0xFFFF_u64);
-    let low:  UInt64 = rand_lo;
+    let mut high: UInt64 = 0;
+    let mut low: UInt64 = first as UInt64;
+    let mut i = 1;
+    while i < 26 {
+        let digit = decode_char(bytes[i])?;
+        high = (high << 5_u64) | (low >> 59_u64);
+        low = (low << 5_u64) | (digit as UInt64);
+        i += 1;
+    }
     Result.Ok(Ulid { high: high, low: low })
 }
 
@@ -314,7 +282,9 @@ public fn parse(s: &Text) -> Result<Ulid, UlidError> {
 // =============================================================================
 
 fn pack(ts: UInt64, rand: &[Byte; 10]) -> Ulid {
-    let ts48 = ts & 0xFFFFFFFFFFFF_u64;
+    if ts > 0xFFFFFFFFFFFF_u64 {
+        panic("ULID timestamp exceeds 48 bits");
+    }
     // rand[0..2] go into the low 16 bits of `high`.
     let rand_hi_16: UInt64 =
           ((rand[0] as UInt64) << 8_u64)
@@ -326,14 +296,10 @@ fn pack(ts: UInt64, rand: &[Byte; 10]) -> Ulid {
         rand_lo = (rand_lo << 8_u64) | (rand[2 + i] as UInt64);
         i = i + 1;
     }
-    Ulid { high: (ts48 << 16_u64) | rand_hi_16, low: rand_lo }
+    Ulid { high: (ts << 16_u64) | rand_hi_16, low: rand_lo }
 }
 
-fn extract_5(hi: UInt64, lo: UInt64, bit_off: Int) -> UInt8 {
-    // Treat (hi, lo) as one 80-bit value with hi being the top 16 bits.
-    // bit_off counts from the top (MSB = 79 = position 0).
-    // Equivalent shift from the low end: (79 - bit_off - 4) → (75 - bit_off).
-    let from_low: Int = 75 - bit_off;
+fn extract_5(hi: UInt64, lo: UInt64, from_low: Int) -> UInt8 {
     let v: UInt64 = if from_low >= 64 {
         let shift = (from_low - 64) as UInt64;
         (hi >> shift) & 0x1F_u64
@@ -349,24 +315,6 @@ fn extract_5(hi: UInt64, lo: UInt64, bit_off: Int) -> UInt8 {
         (high_part | low_part) & 0x1F_u64
     };
     v as UInt8
-}
-
-fn insert_5(hi: &mut UInt64, lo: &mut UInt64, bit_off: Int, value: UInt8) {
-    let v = (value as UInt64) & 0x1F_u64;
-    let from_low: Int = 75 - bit_off;
-    if from_low >= 64 {
-        let shift = (from_low - 64) as UInt64;
-        *hi = *hi | (v << shift);
-    } else if from_low + 5 <= 64 {
-        let shift = from_low as UInt64;
-        *lo = *lo | (v << shift);
-    } else {
-        let lo_bits = 64 - from_low;
-        let hi_bits = 5 - lo_bits;
-        let low_mask = (1_u64 << (lo_bits as UInt64)) - 1_u64;
-        *lo = *lo | ((v & low_mask) << (from_low as UInt64));
-        *hi = *hi | (v >> (lo_bits as UInt64));
-    }
 }
 
 fn decode_char(c: Byte) -> Result<UInt8, UlidError> {
