@@ -537,7 +537,15 @@ public type CoherenceViolation is
     /// Composed translations deviate from the direct translation.
     | FunctorialMisalignment { f12: Text, f23: Text, f13: Text, deviation: Float }
     /// A dependency target does not exist in the target theory.
-    | DanglingReference { from_claim: Text, to_claim: Text };
+    | DanglingReference { from_claim: Text, to_claim: Text }
+    | MissingTranslation { source: Text, target: Text }
+    | MappingMismatch { source_claim: Text, composed_claim: Text, direct_claim: Text };
+
+implement CoherenceViolation {
+    public fn missing_translation(source: Text, target: Text) -> CoherenceViolation {
+        CoherenceViolation.MissingTranslation { source, target }
+    }
+}
 
 /// Translation between theories — data for coherence checking.
 public type Translation is {
@@ -547,10 +555,24 @@ public type Translation is {
     claim_map: List<(Text, Text)>,
 };
 
+implement Translation {
+    public fn new(source: Text, target: Text, deviation: Float, mapping: List<(Text, Text)>) -> Translation {
+        Translation { source_theory: source, target_theory: target, functor_deviation: deviation, claim_map: mapping }
+    }
+
+    fn mapped_target(&self, source: &Text) -> Maybe<Text> {
+        for pair in &self.claim_map {
+            if pair.0.eq(source) { return Maybe.Some(pair.1.clone()); }
+        }
+        Maybe.None
+    }
+
+}
+
 /// Verify coherence of a set of translations between theories.
 /// Returns all detected violations.
 public fn check_coherence(translations: &List<Translation>) -> List<CoherenceViolation> {
-    let mut violations = List.new();
+    let mut violations: List<CoherenceViolation> = [];
     let n = translations.len();
 
     // Check functorial coherence: for composable translations f₁₂, f₂₃,
@@ -570,6 +592,20 @@ public fn check_coherence(translations: &List<Translation>) -> List<CoherenceVio
                     if t_ik.source_theory == t_ij.source_theory
                         && t_ik.target_theory == t_jk.target_theory
                     {
+                        for pair in &t_ij.claim_map {
+                            let composed = t_jk.mapped_target(&pair.1);
+                            let direct = t_ik.mapped_target(&pair.0);
+                            match (composed, direct) {
+                                (Maybe.Some(via), Maybe.Some(expected)) => {
+                                    if !via.eq(&expected) {
+                                        violations.push(CoherenceViolation.MappingMismatch {
+                                            source_claim: pair.0.clone(), composed_claim: via, direct_claim: expected,
+                                        });
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
                         // Compare composed vs direct: deviation should be small
                         let composed_dev = t_ij.functor_deviation + t_jk.functor_deviation;
                         let direct_dev = t_ik.functor_deviation;
@@ -587,14 +623,10 @@ public fn check_coherence(translations: &List<Translation>) -> List<CoherenceVio
                 }
 
                 // Check for dangling references in the composed translation
-                for (src_claim, tgt_claim) in t_ij.claim_map.iter() {
-                    let found = t_jk.claim_map.iter().any(
-                        fn((s, _t)) -> s == tgt_claim
-                    );
-                    if !found && t_jk.claim_map.len() > 0 {
+                for pair in &t_ij.claim_map {
+                    if t_jk.mapped_target(&pair.1).is_none() {
                         violations.push(CoherenceViolation.DanglingReference {
-                            from_claim: tgt_claim.clone(),
-                            to_claim: f"(missing in {t_jk.target_theory})",
+                            from_claim: pair.1.clone(), to_claim: t_jk.target_theory.clone(),
                         });
                     }
                 }

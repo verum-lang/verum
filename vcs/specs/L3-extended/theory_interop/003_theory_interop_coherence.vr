@@ -1,4 +1,4 @@
-// @test: unit
+// @test: run
 // @tier: 0
 // @level: L3
 // @tags: theory_interop, coherence, descent
@@ -12,34 +12,16 @@ fn main() {
     let mut reg = new_registry();
 
     // Load three theories forming a triangle
-    let t1 = Theory {
-        name: "T1",
-        claims: List.new(),
-        statements: List.from([
-            Claim { id: "c1", claim_type: ClaimType.Axiom, content: "X", status: EpistemicStatus.Theorem },
-        ]),
-        dependencies: List.new(),
-    };
-    let t2 = Theory {
-        name: "T2",
-        claims: List.new(),
-        statements: List.from([
-            Claim { id: "c2", claim_type: ClaimType.Axiom, content: "X'", status: EpistemicStatus.Theorem },
-        ]),
-        dependencies: List.new(),
-    };
-    let t3 = Theory {
-        name: "T3",
-        claims: List.new(),
-        statements: List.from([
-            Claim { id: "c3", claim_type: ClaimType.Axiom, content: "X''", status: EpistemicStatus.Theorem },
-        ]),
-        dependencies: List.new(),
-    };
+    let mut t1 = Theory.new("T1");
+    assert(t1.add_claim(Claim.new("c1", ClaimType.Axiom, "X", EpistemicStatus.Theorem)));
+    let mut t2 = Theory.new("T2");
+    assert(t2.add_claim(Claim.new("c2", ClaimType.Axiom, "X'", EpistemicStatus.Theorem)));
+    let mut t3 = Theory.new("T3");
+    assert(t3.add_claim(Claim.new("c3", ClaimType.Axiom, "X''", EpistemicStatus.Theorem)));
 
-    load_theory(&mut reg, t1);
-    load_theory(&mut reg, t2);
-    load_theory(&mut reg, t3);
+    assert(load_theory(&mut reg, t1).is_some());
+    assert(load_theory(&mut reg, t2).is_some());
+    assert(load_theory(&mut reg, t3).is_some());
 
     // Check coherence of translation triangle
     let pairs = List.from([
@@ -48,15 +30,26 @@ fn main() {
         ("T1", "T3"),
     ]);
 
-    let result = check_coherence(&reg, &pairs);
-    match result {
-        CoherenceResult.Coherent { global_quality } => {
-            assert(global_quality >= 0.0);
-            assert(global_quality <= 1.0);
-        },
-        CoherenceResult.Obstruction { violations, severity } => {
-            // Violations are expected without explicit translations
-            assert(severity >= 0.0);
-        },
-    }
+    let missing = check_coherence(&reg, &pairs);
+    assert(!is_coherent(&missing));
+    assert_eq(missing.violation_count(), 3);
+    let mapping: List<(Int, Int)> = [(0, 0)];
+    for pair in &pairs { assert(reg.translate_claims(&pair.0, &pair.1, &mapping).is_some()); }
+    let complete = check_coherence(&reg, &pairs);
+    assert(is_coherent(&complete));
+    assert(coherence_quality(&complete) == 1.0);
+
+    let mut fourth = Theory.new("T4");
+    assert(fourth.add_claim(Claim.new("left", ClaimType.Concept, "L", EpistemicStatus.Theorem)));
+    assert(fourth.add_claim(Claim.new("right", ClaimType.Concept, "R", EpistemicStatus.Theorem)));
+    assert(load_theory(&mut reg, fourth).is_some());
+    let triangle: List<(Text, Text)> = [("T1", "T2"), ("T2", "T4"), ("T1", "T4")];
+    assert(reg.translate_claims(&"T2", &"T4", &mapping).is_some());
+    assert(reg.translate_claims(&"T1", &"T4", &mapping).is_some());
+    assert(is_coherent(&check_coherence(&reg, &triangle)));
+    let different: List<(Int, Int)> = [(0, 1)];
+    assert(reg.translate_claims(&"T1", &"T4", &different).is_some());
+    let mismatch = check_coherence(&reg, &triangle);
+    assert(!is_coherent(&mismatch));
+    assert_eq(mismatch.violation_count(), 1);
 }

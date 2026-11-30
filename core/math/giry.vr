@@ -553,6 +553,17 @@ public type ContextEmbedding is {
     dimension: Int{> 0},
 };
 
+implement ContextEmbedding {
+    /// One normalized component per UTF-8 byte. An empty identifier has one zero component.
+    public fn from_text(text: &Text) -> ContextEmbedding {
+        let bytes = text.as_bytes();
+        let mut values: List<Float> = [];
+        for byte in bytes { values.push((*byte as Float) / 255.0); }
+        if values.is_empty() { values.push(0.0); }
+        ContextEmbedding { dimension: values.len(), values }
+    }
+}
+
 /// An LLM oracle that, given a context embedding, proposes a probability
 /// distribution over ∞-functors C → D.
 ///

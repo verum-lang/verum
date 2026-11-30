@@ -29,13 +29,13 @@
 
 // // Load two theories
 // let mut reg = new_registry();
-// let a = load_theory(&mut reg, first_theory);
-// let b = load_theory(&mut reg, second_theory);
+// let a = load_theory(&mut reg, first_theory).unwrap();
+// let b = load_theory(&mut reg, second_theory).unwrap();
 //
 
 // // Translate with partial mapping
-// let result = translate(&a, &b, &partial_map);
-// print(f"Translation quality: {result.quality}");
+// let result = translate(&a, &b, &partial_map).unwrap();
+// print(f"Translation quality: {result.quality()}");
 //
 
 // // Check coherence across translations

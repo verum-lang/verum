@@ -42,19 +42,20 @@
 )
 module core.theory_interop.protocol;
 
+mount core.encoding.json.{
+    JsonValue, JsonMap, parse_strict, stringify, json_array, json_object,
+    json_string, json_int, json_float, json_bool,
+};
 mount core.theory_interop.core.{
     TheoryRegistry,
-    LoadedTheory,
     TranslationResult,
     CoherenceResult,
     AuditResult,
-    TranslationRecord,
     new_registry,
     load_theory,
     find_theory,
     list_theories,
-    translate,
-    check_coherence,
+    check_coherence, coherence_quality,
     audit_theory,
     audit_meta,
 };
@@ -134,9 +135,8 @@ public type TranslateParams is {
     source:  Text,
     /// Name of the target theory.
     target:  Text,
-    /// Optional explicit partial mapping as JSON array of [src_idx, tgt_idx] pairs.
-    /// Empty text means "use identity / oracle".
-    map_json: Text,
+    mapping: List<(Int, Int)>,
+
 };
 
 /// Parsed parameters for "theory/audit".
@@ -147,176 +147,232 @@ public type AuditParams is {
 
 /// Parsed parameters for "theory/load".
 public type LoadParams is {
-    /// Name to assign the new theory.
-    name: Text,
-    /// JSON blob describing the theory's claims and dependencies.
-    body: Text,
+    theory: Theory,
 };
 
 /// Parsed parameters for "theory/coherence".
 public type CoherenceParams is {
-    /// JSON array of [source_name, target_name] pairs to check.
-    pairs_json: Text,
+    pairs: List<(Text, Text)>,
 };
 
 // =============================================================================
 // §3. Parse Helpers
 // =============================================================================
 
-/// Extract a JSON string field value from a minimal flat JSON object.
-///
-
-/// Searches for `"key":"value"` or `"key": "value"` patterns.
-/// Returns Maybe.None when the field is absent.
-fn extract_string_field(json: &Text, key: &Text) -> Maybe<Text> {
-    let needle = f"\"{key}\":\"";
-    match json.find(&needle) {
-        Maybe.None => {
-            // Try with space after colon
-            let needle2 = f"\"{key}\": \"";
-            match json.find(&needle2) {
-                Maybe.None        => Maybe.None,
-                Maybe.Some(start) => {
-                    let after = json.slice(start + needle2.len(), json.len());
-                    match after.find("\"") {
-                        Maybe.None     => Maybe.None,
-                        Maybe.Some(end) => Maybe.Some(after.slice_to(end)),
-                    }
-                },
-            }
-        },
-        Maybe.Some(start) => {
-            let after = json.slice(start + needle.len(), json.len());
-            match after.find("\"") {
-                Maybe.None      => Maybe.None,
-                Maybe.Some(end) => Maybe.Some(after.slice_to(end)),
-            }
-        },
+/// Decode one complete JSON document, including the duplicate-key checks.
+fn decode_json(source: &Text) -> Maybe<JsonValue> {
+    match parse_strict(source, source.len()) {
+        Result.Ok(value) => Maybe.Some(value),
+        Result.Err(_) => Maybe.None,
     }
 }
 
-/// Extract a JSON integer field value from a minimal flat JSON object.
-fn extract_int_field(json: &Text, key: &Text) -> Maybe<Int> {
-    let needle = f"\"{key}\":";
-    match json.find(&needle) {
-        Maybe.None => {
-            let needle2 = f"\"{key}\": ";
-            match json.find(&needle2) {
-                Maybe.None        => Maybe.None,
-                Maybe.Some(start) => {
-                    let after = json.slice(start + needle2.len(), json.len());
-                    after.parse_int_prefix()
-                },
-            }
-        },
-        Maybe.Some(start) => {
-            let after = json.slice(start + needle.len(), json.len());
-            after.parse_int_prefix()
-        },
+/// A body or array may also arrive as a JSON-encoded string.
+fn payload(value: JsonValue) -> Maybe<JsonValue> {
+    match value {
+        JsonValue.JsonString(source) => decode_json(&source),
+        other => Maybe.Some(other),
     }
 }
 
-/// Parse "claim/translate" parameters from a JSON object text.
-///
-
-/// Expected shape: {"source":"T1","target":"T2","map":"[]"}
-public fn parse_translate_params(params: &Text) -> Maybe<TranslateParams> {
-    let source = extract_string_field(params, "source");
-    let target = extract_string_field(params, "target");
-    match (source, target) {
-        (Maybe.Some(s), Maybe.Some(t)) => {
-            let map_json = match extract_string_field(params, "map") {
-                Maybe.Some(m) => m,
-                Maybe.None    => "[]",
-            };
-            Maybe.Some(TranslateParams {
-                source:   s,
-                target:   t,
-                map_json: map_json,
-            })
-        },
+fn object(value: JsonValue) -> Maybe<JsonMap> {
+    match value {
+        JsonValue.JsonObject(fields) => Maybe.Some(fields),
         _ => Maybe.None,
     }
 }
 
-/// Parse "theory/audit" parameters from a JSON object text.
-///
-
-/// Expected shape: {"theory":"MyTheory"}
-public fn parse_audit_params(params: &Text) -> Maybe<AuditParams> {
-    match extract_string_field(params, "theory") {
-        Maybe.Some(name) => Maybe.Some(AuditParams { theory_name: name }),
-        Maybe.None       => Maybe.None,
+fn array(value: JsonValue) -> Maybe<List<JsonValue>> {
+    match value {
+        JsonValue.JsonArray(items) => Maybe.Some(items),
+        _ => Maybe.None,
     }
 }
 
-/// Parse "theory/load" parameters from a JSON object text.
-///
+fn object_from_params(params: &Text) -> Maybe<JsonMap> {
+    object(decode_json(params)?)
+}
 
-/// Expected shape: {"name":"MyTheory","body":"{ ... theory JSON ... }"}
+fn name_field(fields: &JsonMap, key: Text) -> Maybe<Text> {
+    let value = fields.get_ref_by_owned_key(key)?;
+    let name = value.as_string()?;
+    if name.is_empty() { return Maybe.None; }
+    Maybe.Some(name)
+}
+
+fn claim_type(name: &Text) -> Maybe<ClaimType> {
+    match name.as_str() {
+        "Axiom" => Maybe.Some(ClaimType.Axiom),
+        "Theorem" => Maybe.Some(ClaimType.Theorem),
+        "Lemma" => Maybe.Some(ClaimType.Lemma),
+        "Corollary" => Maybe.Some(ClaimType.Corollary),
+        "Conjecture" => Maybe.Some(ClaimType.Conjecture),
+        "Prediction" => Maybe.Some(ClaimType.Prediction),
+        "Concept" => Maybe.Some(ClaimType.Concept),
+        "Retraction" => Maybe.Some(ClaimType.Retraction),
+        _ => Maybe.None,
+    }
+}
+
+fn epistemic_status(name: &Text) -> Maybe<EpistemicStatus> {
+    match name.as_str() {
+        "Retracted" => Maybe.Some(EpistemicStatus.Retracted),
+        "Interpretation" => Maybe.Some(EpistemicStatus.Interpretation),
+        "Postulate" => Maybe.Some(EpistemicStatus.Postulate),
+        "Hypothesis" => Maybe.Some(EpistemicStatus.Hypothesis),
+        "Definition" => Maybe.Some(EpistemicStatus.Definition),
+        "Conditional" => Maybe.Some(EpistemicStatus.Conditional),
+        "Theorem" => Maybe.Some(EpistemicStatus.Theorem),
+        _ => Maybe.None,
+    }
+}
+
+fn decode_claim(value: &JsonValue) -> Maybe<Claim> {
+    let fields = value.as_object()?;
+    if fields.len() != 4 { return Maybe.None; }
+    let id = name_field(fields, "id")?;
+    let kind = claim_type(&name_field(fields, "claim_type")?)?;
+    let value = fields.get_ref_by_owned_key("content")?;
+    let content = value.as_string()?;
+    let status = epistemic_status(&name_field(fields, "status")?)?;
+    Maybe.Some(Claim.new(id, kind, content, status))
+}
+
+fn name_pairs(value: &JsonValue) -> Maybe<List<(Text, Text)>> {
+    let entries = value.as_array()?;
+    let mut pairs: List<(Text, Text)> = [];
+    for entry in entries {
+        let pair = entry.as_array()?;
+        if pair.len() != 2 { return Maybe.None; }
+        let source = pair[0].as_string()?;
+        let target = pair[1].as_string()?;
+        if source.is_empty() || target.is_empty() { return Maybe.None; }
+        pairs.push((source, target));
+    }
+    Maybe.Some(pairs)
+}
+
+fn decode_theory(name: Text, body: &JsonValue) -> Maybe<Theory> {
+    let fields = body.as_object()?;
+    let mut theory = Theory.new(name);
+    let mut known = 0;
+    match fields.get_ref_by_owned_key("claims") {
+        Maybe.Some(value) => {
+            known += 1;
+            let claims = value.as_array()?;
+            for item in claims {
+                if !theory.add_claim(decode_claim(item)?) { return Maybe.None; }
+            }
+        },
+        Maybe.None => {},
+    }
+    match fields.get_ref_by_owned_key("dependencies") {
+        Maybe.Some(value) => {
+            known += 1;
+            let edges = name_pairs(value)?;
+            for edge in &edges {
+                if !theory.add_dependency(edge.0.clone(), edge.1.clone()) { return Maybe.None; }
+            }
+        },
+        Maybe.None => {},
+    }
+    if known != fields.len() { return Maybe.None; }
+    Maybe.Some(theory)
+}
+
 public fn parse_load_params(params: &Text) -> Maybe<LoadParams> {
-    let name = extract_string_field(params, "name");
-    let body = extract_string_field(params, "body");
-    match (name, body) {
-        (Maybe.Some(n), Maybe.Some(b)) => Maybe.Some(LoadParams { name: n, body: b }),
-        _                  => Maybe.None,
-    }
+    let document = decode_json(params)?;
+    let fields = document.as_object()?;
+    let name = name_field(fields, "name")?;
+    let body = fields.get_ref_by_owned_key("body")?;
+    let theory = match body {
+        JsonValue.JsonString(encoded) => {
+            let decoded = decode_json(encoded)?;
+            decode_theory(name, &decoded)?
+        }
+        _ => decode_theory(name, body)?,
+    };
+    Maybe.Some(LoadParams { theory })
 }
 
-/// Parse "theory/coherence" parameters from a JSON object text.
-///
+public fn parse_translate_params(params: &Text) -> Maybe<TranslateParams> {
+    let fields = object_from_params(params)?;
+    let source = name_field(&fields, "source")?;
+    let target = name_field(&fields, "target")?;
+    let mut mapping: List<(Int, Int)> = [];
+    match fields.get("map") {
+        Maybe.Some(value) => {
+            let entries = array(payload(value)?)?;
+            for entry in &entries {
+                let pair = entry.as_array()?;
+                if pair.len() != 2 { return Maybe.None; }
+                let from = pair[0].as_int()?;
+                let to = pair[1].as_int()?;
+                mapping.push((from, to));
+            }
+        },
+        Maybe.None => {},
+    }
+    Maybe.Some(TranslateParams { source, target, mapping })
+}
 
-/// Expected shape: {"pairs":"[[\"T1\",\"T2\"],[\"T2\",\"T3\"]]"}
+public fn parse_audit_params(params: &Text) -> Maybe<AuditParams> {
+    let fields = object_from_params(params)?;
+    let theory_name = name_field(&fields, "theory")?;
+    Maybe.Some(AuditParams { theory_name })
+}
+
 public fn parse_coherence_params(params: &Text) -> Maybe<CoherenceParams> {
-    match extract_string_field(params, "pairs") {
-        Maybe.Some(pairs) => Maybe.Some(CoherenceParams { pairs_json: pairs }),
-        Maybe.None        => Maybe.None,
-    }
+    let fields = object_from_params(params)?;
+    let value = payload(fields.get("pairs")?)?;
+    let pairs = name_pairs(&value)?;
+    Maybe.Some(CoherenceParams { pairs })
 }
 
-// =============================================================================
-// §4. Serialisation Helpers
-// =============================================================================
 
-/// Render a list of Text values as a JSON array of strings.
 fn serialize_text_list(items: &List<Text>) -> Text {
-    let mut out = "[";
-    let mut first = true;
-    for item in items.iter() {
-        if !first { out = f"{out},"; }
-        out = f"{out}\"{item}\"";
-        first = false;
-    }
-    f"{out}]"
+    let mut values: List<JsonValue> = [];
+    for item in items { values.push(json_string(item.clone())); }
+    stringify(&json_array(values))
 }
 
-/// Render an AuditResult as a JSON object.
 fn serialize_audit_result(r: &AuditResult) -> Text {
-    let status_changes = r.status_changes.len();
-    let circulars      = r.circular_dependencies.len();
-    let dangling       = r.dangling_references.len();
-    f"{{\"theory\":\"{r.theory_name}\",\"claims\":{r.claim_count},\"dependencies\":{r.dependency_count},\"status_changes\":{status_changes},\"circular_dependencies\":{circulars},\"dangling_references\":{dangling},\"health\":{r.health}}}"
+    let mut fields: JsonMap = Map.new();
+    fields.insert("theory", json_string(r.name()));
+    fields.insert("claims", json_int(r.claim_count()));
+    fields.insert("dependencies", json_int(r.dependency_count()));
+    fields.insert("status_changes", json_int(r.status_change_count()));
+    fields.insert("circular_dependencies", json_int(r.cycle_count()));
+    fields.insert("dangling_references", json_int(r.dangling_count()));
+    fields.insert("health", json_float(r.health()));
+    stringify(&json_object(fields))
 }
 
-/// Render a TranslationResult as a JSON object.
 fn serialize_translation_result(r: &TranslationResult) -> Text {
-    let opt_count  = r.optimistic.len();
-    let cons_count = r.conservative.len();
-    let obs_avg    = r.obstruction.average_severity;
-    let obs_max    = r.obstruction.max_severity;
-    f"{{\"optimistic_count\":{opt_count},\"conservative_count\":{cons_count},\"obstruction_avg\":{obs_avg},\"obstruction_max\":{obs_max},\"quality\":{r.quality}}}"
+    let mut fields: JsonMap = Map.new();
+    fields.insert("optimistic_count", json_int(r.target_count()));
+    fields.insert("conservative_count", json_int(r.target_count()));
+    fields.insert("obstruction_avg", json_float(r.average_obstruction()));
+    fields.insert("obstruction_max", json_float(r.maximum_obstruction()));
+    fields.insert("quality", json_float(r.quality()));
+    stringify(&json_object(fields))
 }
 
-/// Render a CoherenceResult as a JSON object.
 fn serialize_coherence_result(r: &CoherenceResult) -> Text {
-    match r {
-        CoherenceResult.Coherent { global_quality } =>
-            f"{{\"coherent\":true,\"global_quality\":{global_quality},\"violations\":[]}}",
-        CoherenceResult.Obstruction { violations, severity } => {
-            let count = violations.len();
-            f"{{\"coherent\":false,\"severity\":{severity},\"violation_count\":{count}}}"
+    let mut fields: JsonMap = Map.new();
+    match r.obstruction_severity() {
+        Maybe.None => {
+            fields.insert("coherent", json_bool(true));
+            fields.insert("global_quality", json_float(coherence_quality(r)));
+            fields.insert("violations", json_array([]));
+        },
+        Maybe.Some(severity) => {
+            fields.insert("coherent", json_bool(false));
+            fields.insert("severity", json_float(severity));
+            fields.insert("violation_count", json_int(r.violation_count()));
         },
     }
+    stringify(&json_object(fields))
 }
 
 /// Build a successful JsonRpcResponse wrapping a result JSON text.
@@ -374,27 +430,19 @@ fn handle_list_theories(server: &TheoryInteropServer, id: Int) -> JsonRpcRespons
 
 /// Translates claims between two theories using Kan extensions.
 /// Parameters: {"source": "<name>", "target": "<name>", "map": "[]"}
-fn handle_translate(
-    server: &TheoryInteropServer,
-    id:     Int,
-    params: &Text,
-) -> JsonRpcResponse {
+fn handle_translate(server: &mut TheoryInteropServer, id: Int, params: &Text) -> JsonRpcResponse {
     match parse_translate_params(params) {
-        Maybe.None => err_response(id, -32602, "Invalid params: expected {source, target, map}"),
+        Maybe.None => err_response(id, -32602, "Invalid theory names or claim mapping"),
         Maybe.Some(p) => {
-            let src = find_theory(&server.registry, &p.source);
-            let tgt = find_theory(&server.registry, &p.target);
-            match (src, tgt) {
-                (Maybe.Some(s), Maybe.Some(t)) => {
-                    let partial_map: List<(Int, Int)> = List.new();
-                    let result = translate(s, t, &partial_map);
-                    let json   = serialize_translation_result(&result);
-                    ok_response(id, json)
-                },
-                (Maybe.None, _) =>
-                    err_response(id, 1001, f"Theory not found: {p.source}"),
-                (_, Maybe.None) =>
-                    err_response(id, 1001, f"Theory not found: {p.target}"),
+            if find_theory(&server.registry, &p.source).is_none() {
+                return err_response(id, 1001, f"Theory not found: {p.source}");
+            }
+            if find_theory(&server.registry, &p.target).is_none() {
+                return err_response(id, 1001, f"Theory not found: {p.target}");
+            }
+            match server.registry.translate_claims(&p.source, &p.target, &p.mapping) {
+                Maybe.Some(result) => ok_response(id, serialize_translation_result(&result)),
+                Maybe.None => err_response(id, -32602, "Claim mapping is outside the registered theories"),
             }
         },
     }
@@ -419,7 +467,7 @@ fn handle_audit_theory(
                 Maybe.None =>
                     err_response(id, 1001, f"Theory not found: {p.theory_name}"),
                 Maybe.Some(loaded) => {
-                    let mut theory_copy = loaded.theory.clone();
+                    let mut theory_copy = loaded.snapshot();
                     let result = audit_theory(&mut theory_copy);
                     let json   = serialize_audit_result(&result);
                     ok_response(id, json)
@@ -453,19 +501,16 @@ fn handle_load_theory(
     match parse_load_params(params) {
         Maybe.None => err_response(id, -32602, "Invalid params: expected {name, body}"),
         Maybe.Some(p) => {
-            // Construct a minimal Theory from the provided name.
-            // Full claim parsing from body JSON is delegated to the compiler
-            // pipeline; here we register a skeleton theory so the registry
-            // knows the name.
-            let theory = Theory {
-                name:         p.name.clone(),
-                claims:       List.new(),
-                statements:   List.new(),
-                dependencies: List.new(),
+            let name = p.theory.name();
+            let loaded = match load_theory(&mut server.registry, p.theory) {
+                Maybe.Some(entry) => entry,
+                Maybe.None => { return err_response(id, -32602, "Theory name already registered"); }
             };
-            let loaded = load_theory(&mut server.registry, theory);
-            let json   = f"{{\"loaded\":true,\"name\":\"{p.name}\",\"handle\":{loaded.sheaf_handle}}}";
-            ok_response(id, json)
+            let mut fields: JsonMap = Map.new();
+            fields.insert("loaded", json_bool(true));
+            fields.insert("name", json_string(name));
+            fields.insert("handle", json_int(loaded.handle()));
+            ok_response(id, stringify(&json_object(fields)))
         },
     }
 }
@@ -483,54 +528,16 @@ fn handle_coherence(
     match parse_coherence_params(params) {
         Maybe.None => err_response(id, -32602, "Invalid params: expected {pairs}"),
         Maybe.Some(p) => {
-            // Parse the pairs array from the JSON text.
-            // We do a minimal scan for quoted name pairs.
-            let pairs = parse_name_pairs(&p.pairs_json);
-            let result = check_coherence(&server.registry, &pairs);
+            for pair in &p.pairs {
+                if !server.registry.has_translation(&pair.0, &pair.1) {
+                    return err_response(id, 1002, "No registered translation for theory pair");
+                }
+            }
+            let result = check_coherence(&server.registry, &p.pairs);
             let json   = serialize_coherence_result(&result);
             ok_response(id, json)
         },
     }
-}
-
-/// Minimal parser for a JSON array of string pairs: [["A","B"],["C","D"]]
-/// Returns a List of (Text, Text) pairs by scanning for quoted strings.
-fn parse_name_pairs(json: &Text) -> List<(Text, Text)> {
-    let mut pairs: List<(Text, Text)> = List.new();
-    let mut rest = json.clone();
-
-    loop {
-        // Find the opening quote of the first element in a pair
-        match rest.find("\"") {
-            Maybe.None => break,
-            Maybe.Some(i) => {
-                let after_open = rest.slice(i + 1, rest.len());
-                match after_open.find("\"") {
-                    Maybe.None => break,
-                    Maybe.Some(j) => {
-                        let first = after_open.slice_to(j);
-                        let remaining = after_open.slice(j + 1, after_open.len());
-                        // Find second quoted string
-                        match remaining.find("\"") {
-                            Maybe.None => break,
-                            Maybe.Some(k) => {
-                                let after_second_open = remaining.slice(k + 1, remaining.len());
-                                match after_second_open.find("\"") {
-                                    Maybe.None => break,
-                                    Maybe.Some(l) => {
-                                        let second = after_second_open.slice_to(l);
-                                        pairs.push((first, second));
-                                        rest = after_second_open.slice(l + 1, after_second_open.len());
-                                    },
-                                }
-                            },
-                        }
-                    },
-                }
-            },
-        }
-    }
-    pairs
 }
 
 // =============================================================================
@@ -546,6 +553,10 @@ public fn handle_request(
     server: &mut TheoryInteropServer,
     req:    JsonRpcRequest,
 ) -> JsonRpcResponse {
+    if (req.method == "theory/list" || req.method == "meta/audit")
+        && object_from_params(&req.params).is_none() {
+        return err_response(req.id, -32602, "Expected an object");
+    }
     match req.method {
         "theory/list" =>
             handle_list_theories(server, req.id),
@@ -589,6 +600,17 @@ public fn serve_request(
 /// Build a well-formed request with an auto-assigned id = 1.
 public fn make_request(method: Text, params: Text) -> JsonRpcRequest {
     JsonRpcRequest { id: 1, method: method, params: params }
+}
+
+implement JsonRpcRequest {
+    public fn new(id: Int, method: Text, params: Text) -> JsonRpcRequest {
+        JsonRpcRequest { id, method, params }
+    }
+}
+
+implement JsonRpcResponse {
+    public fn id(&self) -> Int { self.id }
+    public fn result(&self) -> Maybe<Text> { self.result.clone() }
 }
 
 /// Return true iff the response carries a successful result.
