@@ -707,3 +707,40 @@ fn scalar_bounds_load_the_actual_implementation_from_its_source_module() {
     let (_, errors) = check(shadow, &[types, integers]);
     assert!(!errors.is_empty(), "a local Int64 borrowed a scalar implementation");
 }
+
+#[test]
+fn reexported_protocol_loads_conditional_implementations_from_its_declaring_owner() {
+    let foreign = "public type Slot<T> is { row: T };";
+    let other = "public type Slot<T> is { row: T };";
+    let facade = "public mount demo.codec.Decode as PublicDecode;";
+    let requester = "fn require<T:PublicDecode>(value:T) -> Int { 1 }";
+    for target in ["Wire<T>", "demo.storage.Slot<T>"] {
+        let codec = format!(
+            "mount demo.storage.Slot as Wire;
+             public type Decode is protocol {{}};
+             implement Decode for Int {{}}
+             implement<T:Decode> Decode for {target} {{}}"
+        );
+        let providers = [
+            ("demo.storage", foreign), ("demo.elsewhere", other),
+            ("demo.codec", codec.as_str()), ("demo.facade", facade),
+        ];
+        for (ty, accepted) in [
+            ("demo.storage.Slot<Int>", true),
+            ("demo.storage.Slot<Bool>", false),
+            ("demo.elsewhere.Slot<Int>", false),
+        ] {
+            let client = format!(
+                "mount demo.facade.PublicDecode;
+                 {requester} fn call(value:{ty}) -> Int {{ require(value) }}"
+            );
+            let (_, errors) = check(&client, &providers);
+            if accepted {
+                assert!(errors.is_empty(), "{target}: {errors:?}");
+            } else {
+                assert!(errors.iter().any(|e| e.contains("requirement") && e.contains("Decode")),
+                    "{target}, {ty}: {errors:?}");
+            }
+        }
+    }
+}

@@ -5138,6 +5138,57 @@ impl TypeChecker {
         })
     }
 
+    /// Find a protocol's implementations for a nominal declared in another
+    /// module. Both heads resolve in the provider's own import scope.
+    pub(super) fn import_protocol_owner_nominal_impls(
+        &mut self,
+        provider: &verum_modules::ModuleInfo,
+        protocol: &Text,
+        receiver_owner: &str,
+        receiver_name: &str,
+    ) -> Result<()> {
+        use verum_ast::{ItemKind, TypeKind, decl::ImplKind};
+        let owner = provider.path.to_string();
+        let Some((_, protocol_name)) = protocol.rsplit_once('.') else { return Ok(()) };
+        self.with_source_signature_scope(&owner, |checker| {
+            let mut selected_protocols = Map::new();
+            for item in &provider.ast.items {
+                let ItemKind::Impl(declaration) = &item.kind else { continue };
+                let ImplKind::Protocol { protocol: head, for_type, .. } = &declaration.kind else { continue };
+                if !checker.cfg_evaluator.should_include_item(item)
+                    || checker.is_blanket_impl_for_type(for_type, &declaration.generics)
+                {
+                    continue;
+                }
+                let base = match &for_type.kind {
+                    TypeKind::Generic { base, .. } => base.as_ref(),
+                    _ => for_type,
+                };
+                let TypeKind::Path(path) = &base.kind else { continue };
+                let spelling = checker.path_to_string(head);
+                let matches_protocol = *selected_protocols.entry(spelling).or_insert_with(|| {
+                    checker.source_path_declares(head, &owner, protocol_name)
+                });
+                if matches_protocol && checker.source_path_declares(path, receiver_owner, receiver_name) {
+                    checker.register_imported_impls(receiver_name, List::from_single(declaration), Some(protocol))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Compare the declaring identity without elaborating an unrelated body
+    /// or importing any of its methods into the consumer.
+    fn source_path_declares(&self, path: &verum_ast::Path, owner: &str, name: &str) -> bool {
+        let declaration = if let Some(ident) = path.as_ident() {
+            self.declaring_source_type_declaration(ident.as_str())
+        } else {
+            self.qualified_source_declaration(&self.path_to_string(path), path.span)
+                .ok().flatten().and_then(|(_, declaration)| declaration)
+        };
+        declaration.is_some_and(|(decl, declaring_owner)| declaring_owner == owner && decl.name.as_str() == name)
+    }
+
     fn register_imported_impls(
         &mut self,
         type_name: &str,
