@@ -42,8 +42,8 @@ public fn verify_epsilon(declared: Primitive, observed: Enactment) -> AuditVerdi
     let mut any_constructive: Bool = false;
     let mut any_proof: Bool = false;
     let mut i: Int = 0;
-    while i < canonical.steps.len() as Int {
-        let step: Primitive = canonical.steps.get(i as Int).unwrap();
+    while i < canonical.step_count() {
+        let step: Primitive = canonical.step(i).unwrap();
         if !is_observational(step) { all_observational = false; }
         if is_constructive(step)    { any_constructive = true; }
         if is_proof_producing(step) { any_proof = true; }
@@ -52,7 +52,6 @@ public fn verify_epsilon(declared: Primitive, observed: Enactment) -> AuditVerdi
 
     match declared {
         EpsilonObserve => {
-            if canonical.steps.is_empty() { return Consistent; }
             if !all_observational { return TooWeak; }
             Consistent
         }
@@ -61,7 +60,7 @@ public fn verify_epsilon(declared: Primitive, observed: Enactment) -> AuditVerdi
             Consistent
         }
         EpsilonConstruct => {
-            if !any_constructive && !canonical.steps.is_empty() { return TooStrong; }
+            if !any_constructive && canonical.step_count() > 0 { return TooStrong; }
             Consistent
         }
         EpsilonMath      => Consistent,

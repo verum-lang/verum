@@ -1,6 +1,8 @@
-// @test: unit
-// @tier: 0
+// @test: run
+// @tier: all
 // @level: L1
+// @expected-exit: 0
+// @expected-stdout: core.action smoke ok
 // @tags: action, actic, epsilon, dual-stdlib
 // @timeout: 5000
 //
@@ -9,52 +11,72 @@
 // composes sequentially, and canonicalises with deterministic gauge
 // normalisation.
 
-mount core.action.primitives;
-mount core.action.enactments;
-mount core.action.gauge;
-mount core.action.verify;
+module action_vcs;
 
-fn main() {
+mount core.action.primitives.{Primitive, primitive_as_text, is_observational, is_proof_producing, is_constructive};
+mount core.action.enactments.{Enactment, primitive_enact, compose, activation, activation_iterate, is_autopoietic};
+mount core.action.gauge.{canonicalise, is_canonical, canonicalise_idempotent};
+mount core.action.verify.{AuditVerdict, verify_epsilon};
+
+fn main() -> Int {
     // --- primitive round-trips -----------------------------------
-    assert(primitive_as_text(EpsilonProve) == "ε_prove");
-    assert(primitive_as_text(EpsilonMath) == "ε_math");
+    assert(primitive_as_text(Primitive.EpsilonProve) == "ε_prove");
+    assert(primitive_as_text(Primitive.EpsilonMath) == "ε_math");
 
     // --- classifier predicates -----------------------------------
-    assert(is_observational(EpsilonObserve));
-    assert(!is_observational(EpsilonCompute));
-    assert(is_proof_producing(EpsilonProve));
-    assert(is_constructive(EpsilonMath));
+    assert(is_observational(Primitive.EpsilonObserve));
+    assert(!is_observational(Primitive.EpsilonCompute));
+    assert(is_proof_producing(Primitive.EpsilonProve));
+    assert(is_constructive(Primitive.EpsilonMath));
 
     // --- single-primitive Enactment ------------------------------
-    let e_prove: Enactment = primitive_enact(EpsilonProve);
-    assert(e_prove.activation_rank == 0);
+    let e_prove: Enactment = primitive_enact(Primitive.EpsilonProve);
+    assert(e_prove.activation_rank() + 0 == 0);
 
     // --- composition ---------------------------------------------
-    let e_math: Enactment = primitive_enact(EpsilonMath);
+    let e_math: Enactment = primitive_enact(Primitive.EpsilonMath);
     let composed: Enactment = compose(e_prove, e_math);
-    assert(composed.steps.len() == 2);
+    assert(composed.step_count() + 0 == 2);
 
     // --- activation modality -------------------------------------
     let lifted: Enactment = activation(composed);
-    assert(lifted.activation_rank == 1);
+    assert(lifted.activation_rank() + 0 == 1);
 
     let deeply_lifted: Enactment = activation_iterate(lifted, 10);
-    assert(deeply_lifted.activation_rank == 11);
+    assert(deeply_lifted.activation_rank() + 0 == 11);
     assert(!is_autopoietic(deeply_lifted));
 
     // --- canonicalisation: non-empty rank preserved --------------
-    let c1: Enactment = canonicalise(primitive_enact(EpsilonDecide));
-    assert(c1.activation_rank == 0);
+    let c1: Enactment = canonicalise(primitive_enact(Primitive.EpsilonDecide));
+    assert(c1.activation_rank() + 0 == 0);
 
-    // --- verify_epsilon Consistent on matching primitive ---------
+    // --- verify_epsilon AuditVerdict.Consistent on matching primitive ---------
     let ok_v: AuditVerdict = verify_epsilon(
-        EpsilonProve,
-        primitive_enact(EpsilonProve),
+        Primitive.EpsilonProve,
+        primitive_enact(Primitive.EpsilonProve),
     );
     match ok_v {
-        Consistent => {}
+        AuditVerdict.Consistent => {}
         _          => panic("expected Consistent"),
     }
 
+    let observe = primitive_enact(Primitive.EpsilonObserve);
+    let run = compose(observe.clone(), observe.clone());
+    let sequence = compose(run.clone(), compose(primitive_enact(Primitive.EpsilonProve), run));
+    let normalized = canonicalise(activation_iterate(sequence.clone(), 5));
+    assert_eq(normalized.activation_rank() + 0, 5);
+    assert_eq(normalized.step_count() + 0, 3);
+    assert(normalized.step(0) is Maybe.Some(Primitive.EpsilonObserve));
+    assert(normalized.step(1) is Maybe.Some(Primitive.EpsilonProve));
+    assert(normalized.step(2) is Maybe.Some(Primitive.EpsilonObserve));
+    assert(normalized.step(3) is Maybe.None);
+    assert(normalized.step(-1) is Maybe.None);
+    assert(!is_canonical(sequence.clone()));
+    assert(is_canonical(normalized));
+    assert(canonicalise_idempotent(sequence.clone()));
+    assert(verify_epsilon(Primitive.EpsilonObserve, sequence) is AuditVerdict.TooWeak);
+    assert(verify_epsilon(Primitive.EpsilonProve, observe) is AuditVerdict.TooStrong);
+
     print("core.action smoke ok");
+    0
 }

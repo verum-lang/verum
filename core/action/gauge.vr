@@ -2,56 +2,11 @@
 // core.action.gauge — gauge freedom on enactments
 // =============================================================================
 
-mount core.action.primitives.{Primitive, EpsilonObserve, primitive_eq};
-mount core.action.enactments.{Enactment};
-
-fn sort_observational_runs(steps: List<Primitive>) -> List<Primitive> {
-    let mut result: List<Primitive> = List.new();
-    let mut i: Int = 0;
-    while i < steps.len() as Int {
-        let step: &Primitive = steps.get(i as Int).unwrap();
-        let last_is_observe: Bool = if result.is_empty() {
-            false
-        } else {
-            matches_observe(result.last().unwrap())
-        };
-        let this_is_observe: Bool = matches_observe(step);
-        if last_is_observe && this_is_observe {
-            // absorb duplicate observation
-        } else {
-            result.push(*step);
-        }
-        i = i + 1;
-    }
-    result
-}
-
-fn matches_observe(p: &Primitive) -> Bool {
-    match p {
-        EpsilonObserve => true,
-        _              => false,
-    }
-}
+mount core.action.primitives.primitive_eq;
+mount core.action.enactments.Enactment;
 
 public fn canonicalise(e: Enactment) -> Enactment {
-    if e.steps.is_empty() {
-        // Identity collapses into the canonical Actic identity but
-        // preserves the originating articulation so α ⊣ ε is stable
-        // across canonicalisation.
-        return Enactment {
-            name:            "id_ε",
-            steps:           List.new(),
-            activation_rank: 0,
-            articulation:    e.articulation,
-        };
-    }
-    let sorted: List<Primitive> = sort_observational_runs(e.steps.clone());
-    Enactment {
-        name:            "ε_canonical",
-        steps:           sorted,
-        activation_rank: e.activation_rank,
-        articulation:    e.articulation,
-    }
+    e.gauge_normal_form()
 }
 
 public fn gauge_equivalent(a: Enactment, b: Enactment) -> Bool {
@@ -61,12 +16,12 @@ public fn gauge_equivalent(a: Enactment, b: Enactment) -> Bool {
 }
 
 fn enactment_eq(a: Enactment, b: Enactment) -> Bool {
-    if a.activation_rank != b.activation_rank { return false; }
-    if a.steps.len() != b.steps.len() { return false; }
+    if a.activation_rank() != b.activation_rank() { return false; }
+    if a.step_count() != b.step_count() { return false; }
     let mut i: Int = 0;
-    while i < a.steps.len() as Int {
-        if !primitive_eq(a.steps.get(i as Int).unwrap(),
-                         b.steps.get(i as Int).unwrap()) {
+    while i < a.step_count() {
+        if !primitive_eq(a.step(i).unwrap(),
+                         b.step(i).unwrap()) {
             return false;
         }
         i = i + 1;
@@ -88,12 +43,12 @@ fn enactment_eq(a: Enactment, b: Enactment) -> Bool {
 /// coherence monitor + audit reporters to track how much
 /// observational redundancy a freshly-recorded enactment carries.
 public fn canonical_size(e: Enactment) -> Int {
-    canonicalise(e).steps.len() as Int
+    canonicalise(e).step_count()
 }
 
 /// True iff `e` is already in canonical form (i.e. canonicalising it
 /// is the identity). Equivalent to `gauge_equivalent(e, e) ∧
-/// canonical_size(e) == e.steps.len()` but cheaper at one canonicalise
+/// canonical_size(e) == e.step_count()` but cheaper at one canonicalise
 /// step instead of two.
 public fn is_canonical(e: Enactment) -> Bool {
     let canonicalised: Enactment = canonicalise(e.clone());
