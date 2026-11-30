@@ -9,7 +9,7 @@
 ///
 /// Differences from PG TypedRow:
 ///   * Method name `from_mysql_row` (not `from_typed_row`).
-///   * Row type `&List<RowValue>` (not `&List<TypedValue>`).
+///   * Row type `&[RowValue]`.
 ///   * No `desc` parameter.
 ///
 /// Otherwise identical: bound inference enabled (generic
@@ -52,20 +52,28 @@ type Email is (Text);
 
 @derive(MysqlTypedRow)
 type Container<T> is {
-    id: Int,
-    val: T,
+    row: Int,
+    desc: T,
 };
 
 // ============================================================
 // USAGE
 // ============================================================
 
+fn decode_user(row: &[RowValue]) -> Result<User, core.database.common.error.DbError> {
+    User.from_mysql_row(row)
+}
+
+fn decode_id(row: &[RowValue]) -> Result<UserId, core.database.common.error.DbError> {
+    UserId.from_mysql_row(row)
+}
+
 fn smoke() {
     let u = User { id: 1, name: "alice".clone(), age: 30 };
     let p = Profile { user_id: 1, bio: None, score: Some(0.5) };
     let uid = UserId(42);
     let em  = Email("a@b.c".clone());
-    let c: Container<Int> = Container { id: 1, val: 42 };
+    let c: Container<Int> = Container { row: 1, desc: 42 };
 }
 
 fn main() {

@@ -1,72 +1,12 @@
-//! `@derive(MysqlTypedRow)` — auto-generate the
-//! `core.database.mysql.typed_row.MysqlTypedRow` protocol impl
-//! for record / newtype types.
-//!
-//! Mirror of `derives::typed_row::DeriveTypedRow` (which targets
-//! the PG protocol). Closes the parity gap: every Verum struct
-//! that wants to be lifted from a MySQL prepared/binlog row can
-//! now `@derive(MysqlTypedRow)` instead of hand-writing the
-//! per-cell `match` cascade against `RowValue` variants.
-//!
-//! # Generated code shape
-//!
-//! For a record:
-//!
-//! ```verum
-//! @derive(MysqlTypedRow)
-//! type User is { id: Int, name: Text, age: Maybe<Int> };
-//! ```
-//!
-//! the macro emits:
-//!
-//! ```verum
-//! implement MysqlTypedRow for User {
-//!     fn from_mysql_row(row: &List<RowValue>) -> Result<User, DbError> {
-//!         core.database.mysql.typed_row.expect_arity(row, 3)?;
-//!         let id: Int =
-//!             core.database.mysql.typed_row.decode_field(row, 0)?;
-//!         let name: Text =
-//!             core.database.mysql.typed_row.decode_field(row, 1)?;
-//!         let age: Maybe<Int> =
-//!             core.database.mysql.typed_row.decode_field(row, 2)?;
-//!         Ok(User { id: id, name: name, age: age })
-//!     }
-//! }
-//! ```
-//!
-//! For a newtype `type UserId is (Int);`:
-//!
-//! ```verum
-//! implement MysqlTypedRow for UserId {
-//!     fn from_mysql_row(row: &List<RowValue>) -> Result<UserId, DbError> {
-//!         core.database.mysql.typed_row.expect_arity(row, 1)?;
-//!         let inner: Int =
-//!             core.database.mysql.typed_row.decode_field(row, 0)?;
-//!         Ok(UserId(inner))
-//!     }
-//! }
-//! ```
-//!
-//! # Differences from PG `@derive(TypedRow)`
-//!
-//! - Method name `from_mysql_row` (NOT `from_typed_row`).
-//! - Row type `&List<RowValue>` (NOT `&List<TypedValue>`).
-//! - No `desc` parameter — MySQL's typed-row protocol decodes
-//!   purely from the column-aligned `RowValue` list.
-//! - Helper paths in `core.database.mysql.typed_row` (NOT
-//!   `core.database.postgres.typed_row`).
-//!
-//! Otherwise architecturally identical: bound inference enabled
-//! (generic records get `where T: MysqlTypedRow`), sum types
-//! rejected with the same friendly hint.
+//! Derive the Mysql row protocol from a record's declared field order and types.
 
-use super::common::{DeriveContext, DeriveError, FieldInfo, TypeInfo};
-use super::{DeriveMacro, DeriveResult, ident_expr, int_lit};
+use super::common::{DeriveContext, DeriveError};
+use super::row_decoder::RowDecoder;
+use super::{DeriveMacro, DeriveResult};
 use verum_ast::Span;
 use verum_ast::decl::{FunctionDecl, FunctionParam, FunctionParamKind, Item, Visibility};
-use verum_ast::expr::{Block, Expr, ExprKind, FieldInit};
+use verum_ast::expr::Block;
 use verum_ast::pattern::{Pattern, PatternKind};
-use verum_ast::stmt::{Stmt, StmtKind};
 use verum_ast::ty::{GenericArg, Ident, Path, PathSegment, Type, TypeKind};
 use verum_common::{Heap, List, Maybe, Text};
 
@@ -98,15 +38,10 @@ impl DeriveMacro for DeriveMysqlTypedRow {
             });
         }
 
-        let body = if type_info.is_newtype {
-            self.generate_newtype_body(type_info, span)?
-        } else {
-            self.generate_struct_body(type_info, span)?
-        };
-
+        let body = RowDecoder::Mysql.body(ctx);
         let method = self.create_from_mysql_row_method(ctx, body, span);
         Ok(ctx.generate_impl_with_field_bounds(
-            "MysqlTypedRow",
+            "core.database.mysql.typed_row.MysqlTypedRow",
             List::from(vec![method]),
             span,
         ))
@@ -119,158 +54,18 @@ impl DeriveMacro for DeriveMysqlTypedRow {
 }
 
 impl DeriveMysqlTypedRow {
-    /// Body for a record:
-    ///
-    /// ```text
-    /// expect_arity(row, N)?;
-    /// let f1: T1 = decode_field(row, 0)?;
-    /// ...
-    /// Ok(TypeName { f1: f1, ... })
-    /// ```
-    fn generate_struct_body(&self, type_info: &TypeInfo, span: Span) -> DeriveResult<Block> {
-        let arity = type_info.fields.len() as u32;
-        let mut stmts: Vec<Stmt> = Vec::new();
-
-        // expect_arity(row, N)?;
-        stmts.push(Stmt::expr(
-            self.try_expr(
-                self.qualified_call(
-                    "expect_arity",
-                    List::from(vec![
-                        ident_expr("row", span),
-                        int_lit(arity as i128, span),
-                    ]),
-                    span,
-                ),
-                span,
-            ),
-            true,
-        ));
-
-        for field in type_info.fields.iter() {
-            stmts.push(self.field_decode_stmt(field, span));
-        }
-
-        // Ok(TypeName { f1: f1, ... })
-        let record_lit = Expr::new(
-            ExprKind::Record {
-                path: type_info.as_path(span),
-                fields: type_info
-                    .fields
-                    .iter()
-                    .map(|f| FieldInit {
-                        attributes: List::new(),
-                        name: f.ident(span),
-                        value: Maybe::Some(ident_expr(f.name.as_str(), span)),
-                        span,
-                    })
-                    .collect(),
-                base: Maybe::None,
-            },
-            span,
-        );
-        let ok_call = Expr::new(
-            ExprKind::Call {
-                func: Heap::new(ident_expr("Ok", span)),
-                type_args: List::new(),
-                args: List::from(vec![record_lit]),
-            },
-            span,
-        );
-
-        Ok(Block {
-            stmts: List::from(stmts),
-            expr: Maybe::Some(Heap::new(ok_call)),
-            span,
-        })
-    }
-
-    fn generate_newtype_body(&self, type_info: &TypeInfo, span: Span) -> DeriveResult<Block> {
-        let mut stmts: Vec<Stmt> = Vec::new();
-        stmts.push(Stmt::expr(
-            self.try_expr(
-                self.qualified_call(
-                    "expect_arity",
-                    List::from(vec![ident_expr("row", span), int_lit(1, span)]),
-                    span,
-                ),
-                span,
-            ),
-            true,
-        ));
-
-        let field = type_info
-            .fields
-            .iter()
-            .next()
-            .ok_or_else(|| DeriveError::Internal {
-                message: Text::from("newtype TypeInfo missing inner field"),
-                span,
-            })?;
-
-        stmts.push(self.let_stmt_with_type(
-            "inner",
-            field.ty.clone(),
-            self.try_expr(
-                self.qualified_call(
-                    "decode_field",
-                    List::from(vec![ident_expr("row", span), int_lit(0, span)]),
-                    span,
-                ),
-                span,
-            ),
-            span,
-        ));
-
-        let ctor = Expr::new(
-            ExprKind::Call {
-                func: Heap::new(ident_expr(type_info.name.as_str(), span)),
-                type_args: List::new(),
-                args: List::from(vec![ident_expr("inner", span)]),
-            },
-            span,
-        );
-        let ok_call = Expr::new(
-            ExprKind::Call {
-                func: Heap::new(ident_expr("Ok", span)),
-                type_args: List::new(),
-                args: List::from(vec![ctor]),
-            },
-            span,
-        );
-
-        Ok(Block {
-            stmts: List::from(stmts),
-            expr: Maybe::Some(Heap::new(ok_call)),
-            span,
-        })
-    }
-
-    // ------------------------------------------------------------------
-    // Method declaration
-    // ------------------------------------------------------------------
-
-    /// `fn from_mysql_row(row: &List<RowValue>) -> Result<Self, DbError>`
+    /// `fn from_mysql_row(row: &[RowValue]) -> Result<Self, DbError>`
     fn create_from_mysql_row_method(
         &self,
         ctx: &DeriveContext,
         body: Block,
         span: Span,
     ) -> FunctionDecl {
-        let row_ty = self.ref_type(self.generic_type(
-            "List",
-            vec![self.qualified_type(
-                &[
-                    "core",
-                    "database",
-                    "mysql",
-                    "binlog_rows",
-                    "RowValue",
-                ],
-                span,
-            )],
+        let cell = self.qualified_type(
+            &["core", "database", "mysql", "binlog_rows", "RowValue"],
             span,
-        ));
+        );
+        let row_ty = self.ref_type(Type::new(TypeKind::Slice(Heap::new(cell)), span));
         let return_ty = self.generic_type(
             "Result",
             vec![
@@ -314,69 +109,6 @@ impl DeriveMysqlTypedRow {
                 ),
                 ty,
                 default_value: Maybe::None,
-            },
-            span,
-        )
-    }
-
-    // ------------------------------------------------------------------
-    // Body-level helpers
-    // ------------------------------------------------------------------
-
-    fn field_decode_stmt(&self, field: &FieldInfo, span: Span) -> Stmt {
-        let call = self.qualified_call(
-            "decode_field",
-            List::from(vec![
-                ident_expr("row", span),
-                int_lit(field.index as i128, span),
-            ]),
-            span,
-        );
-        let value = self.try_expr(call, span);
-        self.let_stmt_with_type(field.name.as_str(), field.ty.clone(), value, span)
-    }
-
-    fn let_stmt_with_type(&self, name: &str, ty: Type, value: Expr, span: Span) -> Stmt {
-        Stmt::new(
-            StmtKind::Let {
-                pattern: Pattern::new(
-                    PatternKind::Ident {
-                        by_ref: false,
-                        name: Ident::new(name, span),
-                        mutable: false,
-                        subpattern: Maybe::None,
-                    },
-                    span,
-                ),
-                ty: Maybe::Some(ty),
-                value: Maybe::Some(value),
-            },
-            span,
-        )
-    }
-
-    fn try_expr(&self, inner: Expr, span: Span) -> Expr {
-        Expr::new(ExprKind::Try(Heap::new(inner)), span)
-    }
-
-    /// `core.database.mysql.typed_row.<fname>(args)`
-    fn qualified_call(&self, fname: &str, args: List<Expr>, span: Span) -> Expr {
-        let path = Path::new(
-            List::from(vec![
-                PathSegment::Name(Ident::new("core", span)),
-                PathSegment::Name(Ident::new("database", span)),
-                PathSegment::Name(Ident::new("mysql", span)),
-                PathSegment::Name(Ident::new("typed_row", span)),
-                PathSegment::Name(Ident::new(fname, span)),
-            ]),
-            span,
-        );
-        let func = Expr::new(ExprKind::Path(path), span);
-        Expr::new(
-            ExprKind::Call {
-                func: Heap::new(func),
-                type_args: List::new(),
-                args,
             },
             span,
         )

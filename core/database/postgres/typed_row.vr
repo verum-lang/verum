@@ -23,13 +23,9 @@
 //     `(T1, T2, T3, T4)`. Each element implements TypedRow itself
 //     (recursive composition).
 //
-// V1 surface (this commit): `@derive(TypedRow)` macro lives in
-// `crates/verum_compiler/src/derives/typed_row.rs` and emits
-// `implement TypedRow for <Type>` blocks for record + newtype
-// definitions. The generated code calls the public helpers
-// `expect_arity` + `decode_field` / `slice_one` defined below
-// (positional decode; `desc` threaded but not consumed for
-// column-name resolution in V0).
+// Records and newtypes can use `@derive(TypedRow)`. Generated implementations
+// validate arity and decode each position through the field's own protocol.
+// The optional description remains available to custom implementations.
 // =============================================================================
 
 @arch_module(
@@ -41,8 +37,9 @@
 )
 module core.database.postgres.typed_row;
 
-mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
-mount collections.List;
+mount base.{Result, Ok, Err, Text};
+mount core.base.maybe.{Maybe, None, Some};
+mount core.collections.list.List;
 mount core.database.common.error.{
     DbError, AdapterId, AdPostgres, AdapterSpecific,
 };
@@ -69,7 +66,7 @@ mount core.database.postgres.wire.backend.RowDescription;
 /// so the caller learns which column failed and how.
 public type TypedRow is protocol {
     fn from_typed_row(
-        row: &List<TypedValue>,
+        row: &[TypedValue],
         desc: &Maybe<RowDescription>,
     ) -> Result<Self, DbError>;
 };
@@ -80,7 +77,7 @@ public type TypedRow is protocol {
 
 implement TypedRow for Int {
     fn from_typed_row(
-        row: &List<TypedValue>,
+        row: &[TypedValue],
         _desc: &Maybe<RowDescription>,
     ) -> Result<Int, DbError> {
         expect_arity(row, 1)?;
@@ -94,7 +91,7 @@ implement TypedRow for Int {
 
 implement TypedRow for Float {
     fn from_typed_row(
-        row: &List<TypedValue>,
+        row: &[TypedValue],
         _desc: &Maybe<RowDescription>,
     ) -> Result<Float, DbError> {
         expect_arity(row, 1)?;
@@ -107,7 +104,7 @@ implement TypedRow for Float {
 
 implement TypedRow for Text {
     fn from_typed_row(
-        row: &List<TypedValue>,
+        row: &[TypedValue],
         _desc: &Maybe<RowDescription>,
     ) -> Result<Text, DbError> {
         expect_arity(row, 1)?;
@@ -120,7 +117,7 @@ implement TypedRow for Text {
 
 implement TypedRow for Bool {
     fn from_typed_row(
-        row: &List<TypedValue>,
+        row: &[TypedValue],
         _desc: &Maybe<RowDescription>,
     ) -> Result<Bool, DbError> {
         expect_arity(row, 1)?;
@@ -133,7 +130,7 @@ implement TypedRow for Bool {
 
 implement TypedRow for List<Byte> {
     fn from_typed_row(
-        row: &List<TypedValue>,
+        row: &[TypedValue],
         _desc: &Maybe<RowDescription>,
     ) -> Result<List<Byte>, DbError> {
         expect_arity(row, 1)?;
@@ -146,7 +143,7 @@ implement TypedRow for List<Byte> {
 
 implement TypedRow for TypedComposite {
     fn from_typed_row(
-        row: &List<TypedValue>,
+        row: &[TypedValue],
         _desc: &Maybe<RowDescription>,
     ) -> Result<TypedComposite, DbError> {
         expect_arity(row, 1)?;
@@ -163,7 +160,7 @@ implement TypedRow for TypedComposite {
 
 implement<T: TypedRow> TypedRow for Maybe<T> {
     fn from_typed_row(
-        row: &List<TypedValue>,
+        row: &[TypedValue],
         desc: &Maybe<RowDescription>,
     ) -> Result<Maybe<T>, DbError> {
         expect_arity(row, 1)?;
@@ -181,52 +178,40 @@ implement<T: TypedRow> TypedRow for Maybe<T> {
 // Tuple implementations — (T1,) / (T1, T2) / (T1, T2, T3) / (T1..T4)
 // =============================================================================
 //
-// Each element decoder gets a 1-element sub-slice of the row so it
-// can reuse the scalar TypedRow impl. `slice_one(row, idx)` builds
-// a List with the single value at position `idx`.
-
-/// Build a one-element row from `row[idx]`. Re-exported `public`
-/// so `@derive(TypedRow)` generated code (lives in user modules)
-/// can call it without the helper having to be inlined per call
-/// site.
-public fn slice_one(row: &List<TypedValue>, idx: Int) -> List<TypedValue> {
-    let mut out: List<TypedValue> = List.with_capacity(1);
-    out.push(row[idx].clone());
-    out
-}
+// Each element decoder borrows its column directly from the original row.
 
 implement<A: TypedRow> TypedRow for (A,) {
     fn from_typed_row(
-        row: &List<TypedValue>,
+        row: &[TypedValue],
         desc: &Maybe<RowDescription>,
     ) -> Result<(A,), DbError> {
         expect_arity(row, 1)?;
-        let a = A.from_typed_row(&slice_one(row, 0), desc)?;
+        let a = decode_field<A>(row, 0, desc)?;
         Result.Ok((a,))
     }
 }
 
 implement<A: TypedRow, B: TypedRow> TypedRow for (A, B) {
     fn from_typed_row(
-        row: &List<TypedValue>,
+        row: &[TypedValue],
         desc: &Maybe<RowDescription>,
     ) -> Result<(A, B), DbError> {
         expect_arity(row, 2)?;
-        let a = A.from_typed_row(&slice_one(row, 0), desc)?;
-        let b = B.from_typed_row(&slice_one(row, 1), desc)?;
+        let a = decode_field<A>(row, 0, desc)?;
+        let b = decode_field<B>(row, 1, desc)?;
         Result.Ok((a, b))
     }
 }
 
 implement<A: TypedRow, B: TypedRow, C: TypedRow> TypedRow for (A, B, C) {
     fn from_typed_row(
-        row: &List<TypedValue>,
+        row: &[TypedValue],
         desc: &Maybe<RowDescription>,
     ) -> Result<(A, B, C), DbError> {
         expect_arity(row, 3)?;
-        let a = A.from_typed_row(&slice_one(row, 0), desc)?;
-        let b = B.from_typed_row(&slice_one(row, 1), desc)?;
-        let c = C.from_typed_row(&slice_one(row, 2), desc)?;
+        let a = decode_field<A>(row, 0, desc)?;
+        let b = decode_field<B>(row, 1, desc)?;
+        let c = decode_field<C>(row, 2, desc)?;
         Result.Ok((a, b, c))
     }
 }
@@ -235,14 +220,14 @@ implement<A: TypedRow, B: TypedRow, C: TypedRow, D: TypedRow>
     TypedRow for (A, B, C, D)
 {
     fn from_typed_row(
-        row: &List<TypedValue>,
+        row: &[TypedValue],
         desc: &Maybe<RowDescription>,
     ) -> Result<(A, B, C, D), DbError> {
         expect_arity(row, 4)?;
-        let a = A.from_typed_row(&slice_one(row, 0), desc)?;
-        let b = B.from_typed_row(&slice_one(row, 1), desc)?;
-        let c = C.from_typed_row(&slice_one(row, 2), desc)?;
-        let d = D.from_typed_row(&slice_one(row, 3), desc)?;
+        let a = decode_field<A>(row, 0, desc)?;
+        let b = decode_field<B>(row, 1, desc)?;
+        let c = decode_field<C>(row, 2, desc)?;
+        let d = decode_field<D>(row, 3, desc)?;
         Result.Ok((a, b, c, d))
     }
 }
@@ -251,28 +236,29 @@ implement<A: TypedRow, B: TypedRow, C: TypedRow, D: TypedRow>
 // Helpers
 // =============================================================================
 
-/// One-call helper used by `@derive(TypedRow)` generated code
-/// — extracts a single cell at `idx` and decodes it through the
-/// field type's existing `TypedRow` impl. Avoids forcing every
-/// derive-using module to import both `expect_arity` and
-/// `slice_one`.
-///
-/// Type-parameter `T` is inferred from the call site's expected
-/// type — the derive emits `let f: FieldType = decode_field(...)?`
-/// so the compiler binds `T = FieldType` from the let
-/// annotation.
+/// Decode the column at `idx` from the caller's row using the field's
+/// own protocol implementation. An out-of-range index is a decode error.
 public fn decode_field<T: TypedRow>(
-    row: &List<TypedValue>,
+    row: &[TypedValue],
     idx: Int,
     desc: &Maybe<RowDescription>,
 ) -> Result<T, DbError> {
-    T.from_typed_row(&slice_one(row, idx), desc)
+    let len = row.len() as Int;
+    if idx < 0 || idx >= len {
+        return Result.Err(DbError.Adapter(AdapterSpecific.new(
+            AdPostgres,
+            "TYPED_ROW_DECODE".clone(),
+            f"TypedRow: column {idx} is outside a row of {len} columns",
+            false,
+        )));
+    }
+    T.from_typed_row(&row[idx..idx + 1], desc)
 }
 
 /// Validate `row.len() == want`; produce a TypedRow arity error
 /// otherwise. Re-exported `public` so `@derive(TypedRow)`
 /// generated code can call it.
-public fn expect_arity(row: &List<TypedValue>, want: Int) -> Result<(), DbError> {
+public fn expect_arity(row: &[TypedValue], want: Int) -> Result<(), DbError> {
     let got = row.len() as Int;
     if got != want {
         return Result.Err(DbError.Adapter(AdapterSpecific.new(
@@ -308,7 +294,7 @@ public fn rows_typed<R: TypedRow>(
     let mut out: List<R> = List.with_capacity(result.rows.len());
     let mut i: Int = 0;
     while i < (result.rows.len() as Int) {
-        let r = R.from_typed_row(&result.rows[i], &result.row_description);
+        let r = R.from_typed_row(result.rows[i].as_slice(), &result.row_description);
         match r {
             Result.Ok(v)  => { out.push(v); }
             Result.Err(e) => {

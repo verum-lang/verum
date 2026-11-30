@@ -20,6 +20,7 @@ pub mod shell_render;
 pub mod typed_row;
 
 mod common;
+mod row_decoder;
 
 use verum_ast::decl::{Item, ItemKind, TypeDecl};
 use verum_ast::expr::{Block, Expr, ExprKind};
@@ -108,11 +109,13 @@ impl DeriveRegistry {
         let mut registry = Self {
             derives: verum_common::Map::new(),
         };
-        let generators: [Box<dyn DeriveMacro>; 4] = [
+        let generators: [Box<dyn DeriveMacro>; 6] = [
             Box::new(DeriveClone),
             Box::new(DeriveHash),
             Box::new(DerivePartialEq),
             Box::new(DeriveEq),
+            Box::new(DeriveTypedRow),
+            Box::new(DeriveMysqlTypedRow),
         ];
         for generator in generators {
             registry.register(generator.name(), generator);
@@ -138,13 +141,6 @@ impl DeriveRegistry {
             "ShellRender",
             Box::new(self::shell_render::DeriveShellRender),
         );
-        // TypedRow — auto-generate `core.database.postgres.typed_row.TypedRow`
-        // impl for record / newtype types.
-        registry.register("TypedRow", Box::new(DeriveTypedRow));
-        // MysqlTypedRow — symmetric to TypedRow but targets the
-        // MySQL-side `core.database.mysql.typed_row.MysqlTypedRow`
-        // protocol (different method name, different cell type).
-        registry.register("MysqlTypedRow", Box::new(DeriveMysqlTypedRow));
         // Command — vcli @command derive: lower a `@command`-decorated
         // record type to a CommandSpec factory function. Triggered by
         // the `@command(...)` attribute itself (see `extract_derive_names`)
