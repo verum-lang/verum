@@ -39,6 +39,8 @@ impl TypeSystemIntegration {
                 return_type,
                 ..
             } => params.iter().any(Self::has_refinement) || Self::has_refinement(return_type),
+            Type::Neutral(term) => Self::has_refinement(&term.sort)
+                || term.operands.iter().any(Self::has_refinement),
             Type::Tuple(types) => types.iter().any(Self::has_refinement),
             Type::Array { element, .. } => Self::has_refinement(element),
             Type::Slice { element } => Self::has_refinement(element),

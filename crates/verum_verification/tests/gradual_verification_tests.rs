@@ -382,6 +382,15 @@ fn test_integration_type_system() {
         predicate: verum_types::RefinementPredicate::inline(predicate, Span::dummy()),
     };
 
+    let indexed = |sort, operand| Type::Neutral(Box::new(verum_types::ty::NeutralTerm {
+        head: verum_types::ty::NeutralHead::Method { protocol: "Space".into(), method: "at".into() },
+        operands: List::from_single(operand),
+        sort,
+    }));
+    assert!(TypeSystemIntegration::requires_verification(&indexed(refined_type.clone(), Type::Int)));
+    assert!(TypeSystemIntegration::requires_verification(&indexed(Type::Int, refined_type.clone())));
+    assert!(!TypeSystemIntegration::requires_verification(&indexed(Type::Int, Type::Int)));
+
     // Refined types should require static verification
     assert!(TypeSystemIntegration::requires_verification(&refined_type));
     assert_eq!(
