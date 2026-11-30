@@ -1,0 +1,79 @@
+mount core.io.{Write, IoResult, StreamError};
+mount core.term.raw.escape.{EscapeWriter, ClearMode};
+mount core.term.render.buffer.Buffer;
+mount core.term.render.diff.flush_diff;
+mount core.term.style.color.{Color, Rgb};
+mount core.term.style.profile.ColorProfile;
+mount core.term.style.style.Style;
+
+type Trace is {
+    absolute: Int, forward: Int, underlines: Int, writes: Int, syncs: Int, flushes: Int,
+};
+
+implement Trace {
+    fn new() -> Trace {
+        Trace { absolute: 0, forward: 0, underlines: 0, writes: 0, syncs: 0, flushes: 0 }
+    }
+}
+
+implement Write for Trace {
+    fn write(&mut self, bytes: &[Byte]) -> IoResult<Int> {
+        if bytes.len() == 0 { return Result.Ok(0); }
+        self.writes = self.writes + 1;
+        Result.Ok(1)
+    }
+    fn flush(&mut self) -> IoResult<()> {
+        self.flushes = self.flushes + 1;
+        Result.Ok(())
+    }
+}
+
+implement EscapeWriter for Trace {
+    fn write_csi(&mut self, params: &[Int], final_byte: Byte) -> IoResult<()> {
+        if final_byte == 'C' as Byte { self.forward = self.forward + params[0]; }
+        if final_byte == 'm' as Byte && params.len() > 0 && params[0] == 58 {
+            assert(params.len() == 5);
+            assert(params[1] == 2 && params[2] == 5 && params[3] == 6 && params[4] == 7);
+            self.underlines = self.underlines + 1;
+        }
+        Result.Ok(())
+    }
+    fn write_osc(&mut self, code: Int, data: &Text) -> IoResult<()> { Result.Ok(()) }
+    fn write_dcs(&mut self, data: &Text) -> IoResult<()> { Result.Ok(()) }
+    fn move_to(&mut self, col: Int, row: Int) -> IoResult<()> {
+        assert(col == 0 && row == 0);
+        self.absolute = self.absolute + 1;
+        Result.Ok(())
+    }
+    fn clear(&mut self, mode: ClearMode) -> IoResult<()> { Result.Ok(()) }
+    fn begin_sync(&mut self) -> IoResult<()> { self.syncs = self.syncs + 1; Result.Ok(()) }
+    fn end_sync(&mut self) -> IoResult<()> { self.syncs = self.syncs + 1; Result.Ok(()) }
+}
+
+@test
+fn test_diff_observes_gaps_wide_cells_and_underline_changes() {
+    let previous = Buffer.new(6, 1);
+    let mut next = Buffer.new(6, 1);
+    let plain = Style.new();
+    let underline = Style.new().underline_color(Color.TrueColor(Rgb.new(5, 6, 7)));
+    next.get_mut(0, 0).set_char("A", plain);
+    next.get_mut(2, 0).set_char("界", underline);
+    next.get_mut(3, 0).set_continuation(underline);
+    next.get_mut(4, 0).set_char("B", underline);
+    let mut trace = Trace.new();
+    let flushed: Result<(), StreamError> = flush_diff(&mut trace, &previous, &next, ColorProfile.TrueColor);
+    assert(flushed is Result.Ok);
+    assert(trace.absolute == 1 && trace.forward == 1);
+    assert(trace.underlines == 1 && trace.writes == 5);
+    assert(trace.syncs == 2 && trace.flushes == 1);
+}
+
+@test
+fn test_diff_skips_an_unchanged_row() {
+    let buf = Buffer.new(4, 1);
+    let mut trace = Trace.new();
+    let flushed: Result<(), StreamError> = flush_diff(&mut trace, &buf, &buf, ColorProfile.Base16);
+    assert(flushed is Result.Ok);
+    assert(trace.absolute == 0 && trace.forward == 0 && trace.writes == 0);
+    assert(trace.syncs == 2 && trace.flushes == 1);
+}
