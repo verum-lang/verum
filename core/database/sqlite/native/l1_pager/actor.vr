@@ -214,11 +214,8 @@ public fn pager_apply_batch(
     reqs: List<PagerRequest>,
 ) -> List<PagerReply> {
     let mut out: List<PagerReply> = List.new();
-    let mut i: Int = 0;
-    while i < reqs.len() {
-        let req = reqs[i].clone();
+    for req in reqs {
         out.push(pager_apply(actor, req));
-        i = i + 1;
     }
     out
 }

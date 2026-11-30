@@ -120,7 +120,7 @@ public fn wal_pager_apply(
             let salt1: u32 = 0xCAFEBABE as u32;
             let salt2: u32 = 0xDEADBEEF as u32;
             match wal_pager_checkpoint(&mut actor.wal_pager, wal_mode, salt1, salt2) {
-                Result.Ok(result) => CheckpointOk(result.frames_drained, tok),
+                Result.Ok(result) => CheckpointOk(result.drained_frames(), tok),
                 Result.Err(e)     => Failed(e, tok),
             }
         }
@@ -145,11 +145,8 @@ public fn wal_pager_apply_batch(
     reqs: List<PagerRequest>,
 ) -> List<PagerReply> {
     let mut out: List<PagerReply> = List.new();
-    let mut i: Int = 0;
-    while i < reqs.len() {
-        let req = reqs[i].clone();
+    for req in reqs {
         out.push(wal_pager_apply(actor, req));
-        i = i + 1;
     }
     out
 }

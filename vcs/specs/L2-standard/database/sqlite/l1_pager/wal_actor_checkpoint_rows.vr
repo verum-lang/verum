@@ -1,0 +1,78 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, pager, checkpoint
+// @description: Preserve checkpoint request tokens and read the committed payload after WAL backfill.
+module wal_actor_probe;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l0_vfs.memdb_vfs.open_memory_rwc;
+mount core.database.sqlite.native.l1_pager.pager.{pager_open_memory_with_size, PageFrame};
+mount core.database.sqlite.native.l1_pager.wal_writer.{wal_writer_create, WalBackend};
+mount core.database.sqlite.native.l1_pager.wal_pager.wal_pager_new;
+mount core.database.sqlite.native.l1_pager.wal_actor_bridge.{wal_actor_new, wal_pager_apply, wal_pager_apply_batch};
+mount core.database.sqlite.native.l1_pager.actor.{PagerRequest, PagerReply, PagerCheckpointMode, actor_new, pager_apply_batch};
+
+fn probe_checkpoint() -> Int {
+    let db = match pager_open_memory_with_size(512) { Result.Ok(v) => v, Result.Err(_) => return 0 };
+    let wal = match open_memory_rwc(&":memory:") { Result.Ok(f) => f, Result.Err(_) => return 0 };
+    let w = match wal_writer_create(WalBackend.WbMem(wal), 512, 11_u32, 99_u32) {
+        Result.Ok(v) => v, Result.Err(_) => return 0,
+    };
+    let mut actor = wal_actor_new(wal_pager_new(db, w));
+    let mut page: List<Byte> = List.new();
+    let mut i = 0;
+    while i < 512 { page.push(0x5a_u8); i = i + 1; }
+    let frame = PageFrame.new(2, page);
+    match wal_pager_apply(&mut actor, PagerRequest.Write(frame, 7)) {
+        PagerReply.WriteOk(7) => {}, _ => return 0,
+    }
+    match wal_pager_apply(&mut actor, PagerRequest.Checkpoint(PagerCheckpointMode.Passive, 11)) {
+        PagerReply.CheckpointOk(0, 11) => {}, _ => return 0,
+    }
+    match wal_pager_apply(&mut actor, PagerRequest.Commit(12)) {
+        PagerReply.CommitOk(12) => {}, _ => return 0,
+    }
+    match wal_pager_apply(&mut actor, PagerRequest.Checkpoint(PagerCheckpointMode.Full, 13)) {
+        PagerReply.CheckpointOk(1, 13) => {}, _ => return 0,
+    }
+    match wal_pager_apply(&mut actor, PagerRequest.Read(2, 14)) {
+        PagerReply.ReadOk(stored, 14) => if stored.bytes()[10] == 0x5a_u8 { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+fn rejection_batch() -> List<PagerRequest> {
+    let short: List<Byte> = [0x22_u8];
+    let mut batch: List<PagerRequest> = List.new();
+    batch.push(PagerRequest.Write(PageFrame.new(2, short), 17));
+    batch.push(PagerRequest.Checkpoint(PagerCheckpointMode.Passive, 23));
+    batch.push(PagerRequest.Commit(25));
+    batch
+}
+
+fn rejected_in_order(replies: &List<PagerReply>) -> Bool {
+    if replies.len() != 3 { return false; }
+    replies[0] is PagerReply.Failed(_, 17) &&
+        replies[1] is PagerReply.CheckpointOk(0, 23) && replies[2] is PagerReply.CommitOk(25)
+}
+
+fn probe_batch_order() -> Int {
+    let db = match pager_open_memory_with_size(512) { Result.Ok(v) => v, Result.Err(_) => return 0 };
+    let wal = match open_memory_rwc(&":memory:") { Result.Ok(f) => f, Result.Err(_) => return 0 };
+    let w = match wal_writer_create(WalBackend.WbMem(wal), 512, 11_u32, 99_u32) {
+        Result.Ok(v) => v, Result.Err(_) => return 0,
+    };
+    let mut actor = wal_actor_new(wal_pager_new(db, w));
+    let wal_replies = wal_pager_apply_batch(&mut actor, rejection_batch());
+    if !rejected_in_order(&wal_replies) || actor.pending() != 0 { return 0; }
+    let base = match pager_open_memory_with_size(512) { Result.Ok(v) => v, Result.Err(_) => return 0 };
+    let mut direct = actor_new(base, 4);
+    let replies = pager_apply_batch(&mut direct, rejection_batch());
+    if rejected_in_order(&replies) && direct.pending() == 0 { 1 } else { 0 }
+}
+
+fn main() {
+    assert(probe_checkpoint() == 1);
+    assert(probe_batch_order() == 1);
+}
