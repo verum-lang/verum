@@ -190,3 +190,76 @@ fn a_source_collection_carries_its_tuple_items_into_value_arguments() {
         assert_eq!(vm.execute_function(main).unwrap().try_as_i64(), Some(3));
     }
 }
+
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
+
+fn bounded_cursor_module(source: &str) -> verum_vbc::codegen::CodegenResult<verum_vbc::VbcModule> {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    let providers = [
+        ("base/iterator.vr", "Iterator Iterator#next once OnceIter Iterator@OnceIter<T>.next"),
+        ("base/maybe.vr", "Maybe Maybe<T>.take"),
+        ("base/memory.vr", "replace"),
+    ];
+    let mut units: verum_common::List<_> = providers.iter().enumerate()
+        .map(|(index, (file, symbols))| selected_stdlib::source_unit(file, symbols, index)).collect();
+    units.push(verum_fast_parser::FastParser::new()
+        .parse_module_str(source, verum_ast::FileId::new(100)).unwrap());
+    let inputs: verum_common::List<_> = units.iter().collect();
+    let mut codegen = VbcCodegen::new();
+    codegen.initialize();
+    codegen.collect_unit_declarations(&inputs)?;
+    codegen.resolve_pending_imports();
+    codegen.compile_unit_items(&inputs, ItemFailurePolicy::Strict)?;
+    let mut module = codegen.finalize_module()?;
+    module.resolve_protocol_dispatch();
+    Ok(module)
+}
+
+#[test]
+fn a_generic_loop_uses_the_declared_cursor_and_its_item() {
+    let source = r#"module cursor_client;
+mount core.base.iterator.{Iterator, once};
+
+fn integer(value: Int) -> Int { value + 1 }
+fn length(value: Text) -> Int { value.len() }
+fn numbers<I: Iterator<Item=Int>>(items: I) -> Int {
+    let mut total = 0;
+    for value in items { total += integer(value); }
+    total
+}
+fn texts<I>(items: I) -> Int where I: Iterator<Item=Text> {
+    let mut total = 0;
+    for value in items { total += length(value); }
+    total
+}
+fn probe_cursor() -> Int {
+    if numbers(once(6)) == 7 && texts(once("ab")) == 2 { 1 } else { 0 }
+}
+"#;
+    let module = bounded_cursor_module(source).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [module, decoded] {
+        let entry = image.find_function_by_name("cursor_client.probe_cursor").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(1));
+    }
+}
+
+#[test]
+fn a_foreign_iterator_or_an_unbound_parameter_cannot_authorize_a_generic_loop() {
+    let source = r#"module fake_cursor;
+mount core.base.maybe.Maybe;
+type Iterator is protocol { type Item; fn next(&mut self) -> Maybe<Self.Item>; };
+fn count<I: Iterator<Item=Int>>(items: I) -> Int {
+    let mut n = 0;
+    for _ in items { n += 1; }
+    n
+}
+"#;
+    for source in [source.to_owned(), source.replace("I: Iterator<Item=Int>", "I")] {
+        let error = bounded_cursor_module(&source).unwrap_err();
+        assert!(error.to_string().contains("generic for-loop operand"), "{error}");
+    }
+}
