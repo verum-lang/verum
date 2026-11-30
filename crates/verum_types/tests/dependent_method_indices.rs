@@ -238,3 +238,29 @@ fn the_same_generic_protocol_applied_to_different_domains_uses_its_selected_doma
         .expect("Bool and I are distinct domains");
     assert!(error.contains("expects"), "{error}");
 }
+
+#[test]
+fn a_static_type_method_preserves_its_indices_and_rejects_an_instance_receiver() {
+    let source = "type Fibers is protocol {
+        pure fn at(n:Int)->Type;
+        fn pair(x:Int,y:Int,v:Self.at(x))->Self.at(y); };";
+    let checker = register(source).unwrap();
+    let registry = checker.protocol_checker.read();
+    let protocol = registry
+        .get_protocol_definition("indexed_methods.Fibers")
+        .unwrap();
+    let Type::Function {
+        params,
+        return_type,
+        ..
+    } = &protocol.methods.get(&"pair".into()).unwrap().ty
+    else {
+        panic!("pair signature")
+    };
+    assert!(!checker.types_equivalent(&params[2], return_type));
+    let wrong = source.replace("fn at(n:Int)", "fn at(&self,n:Int)");
+    let error = register(&wrong)
+        .err()
+        .expect("static call cannot supply self");
+    assert!(error.contains("declared receiver"), "{error}");
+}

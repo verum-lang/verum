@@ -54,7 +54,7 @@ mount core.math.simplicial.{Horn};
 mount core.math.infinity_topos.{
     Sieve, GrothendieckTopology, Site, InfPresheaf, InfSheaf,
     GeometricMorphism, id_geometric,
-    InfinityTopos, SheafInfinityTopos,
+    InfinityTopos,
 };
 mount core.math.fibration.{
     CartesianMorphism, CoCartesianMorphism, StraighteningEquivalence, BaseChange,

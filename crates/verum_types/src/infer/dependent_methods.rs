@@ -31,6 +31,16 @@ fn neutral(head: NeutralHead, operands: List<Type>, sort: Type) -> Type {
     }))
 }
 
+fn type_valued_method(result: Type, member: &Ident, span: Span) -> Result<Type> {
+    if !matches!(result.type_of(), Type::Universe { .. }) {
+        return Err(invalid(
+            span,
+            format!("method `{member}` does not return a type"),
+        ));
+    }
+    Ok(result)
+}
+
 fn instantiate_term_slots(
     ty: &Type,
     owner: &Text,
@@ -213,6 +223,22 @@ impl TypeChecker {
         args: &[Expr],
         span: Span,
     ) -> Result<Option<Type>> {
+        if let TypeKind::Qualified {
+            self_ty,
+            trait_ref,
+            assoc_name,
+        } = &carrier.kind
+        {
+            if !trait_ref.segments.is_empty() {
+                return Err(invalid(
+                    span,
+                    "qualified value application needs a selected method and its term indices",
+                ));
+            }
+            let subject = self.declared_type(self_ty)?;
+            let term = self.project_index_method(&subject, None, assoc_name, args, span)?;
+            return type_valued_method(term, assoc_name, span).map(Some);
+        }
         let (root, member) = match &carrier.kind {
             TypeKind::Path(path) => match path.segments.as_slice() {
                 [root, PathSegment::Name(member)] => (root, member),
@@ -248,13 +274,7 @@ impl TypeChecker {
         } else {
             return Ok(None);
         };
-        if !matches!(result.type_of(), Type::Universe { .. }) {
-            return Err(invalid(
-                span,
-                format!("method `{member}` does not return a type"),
-            ));
-        }
-        Ok(Some(result))
+        type_valued_method(result, member, span).map(Some)
     }
 
     fn index_method(
