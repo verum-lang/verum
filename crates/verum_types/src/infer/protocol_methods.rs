@@ -143,6 +143,7 @@ impl TypeChecker {
         let mut frame = indexmap::IndexMap::new();
         let mut scope = ProtocolMethodScope {
             requires_unsafe: method.is_unsafe,
+            is_generator: method.is_generator,
             extern_abi: method.extern_abi.clone(),
             is_variadic: method.is_variadic,
             ..ProtocolMethodScope::default()

@@ -586,6 +586,7 @@ pub struct ProtocolMethodScope {
     pub term_owner: Option<Text>,
     /// An unsafe source member may impose obligations on its caller.
     pub requires_unsafe: bool,
+    pub is_generator: bool,
     pub extern_abi: Option<Text>,
     pub is_variadic: bool,
     pub binders: DeclarationBinders,
