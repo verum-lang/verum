@@ -286,3 +286,137 @@ public type SqlStatement is
     | SAnalyze(Maybe<TableRef>)
     | SCreateIndex(CreateIndexStmt)
     | SCreateView(CreateViewStmt);
+
+/// Copy the complete SQL expression, including the SELECT inside a subquery.
+public(in core.database.sqlite.native.l5_sql) fn copy_expr(e: &Expr) -> Expr {
+    match e {
+        ELit(ref l) => ELit(clone_literal(l)),
+        EColumn(ref t, ref n) => EColumn(clone_table_ref(t), n.clone()),
+        EColumnRef(c, k) => EColumnRef(c, k),
+        EVar(ref n) => EVar(n.clone()),
+        EPositional(i) => EPositional(i),
+        EUnary(op, ref inner) => EUnary(*op, Heap.new(copy_expr(inner.as_ref()))),
+        EBinary(op, ref a, ref b) =>
+            EBinary(*op, Heap.new(copy_expr(a.as_ref())), Heap.new(copy_expr(b.as_ref()))),
+        EFunc(ref n, ref args, distinct) => EFunc(n.clone(), clone_expr_list(args), distinct),
+        ECase(ref scrut, ref arms, ref else_) => ECase(
+            clone_maybe_heap_expr(scrut),
+            clone_arm_list(arms),
+            clone_maybe_heap_expr(else_),
+        ),
+        EIn(ref subj, ref opts, neg) => EIn(Heap.new(copy_expr(subj.as_ref())), clone_expr_list(opts), neg),
+        EBetween(ref subj, ref lo, ref hi, neg) => EBetween(
+            Heap.new(copy_expr(subj.as_ref())),
+            Heap.new(copy_expr(lo.as_ref())),
+            Heap.new(copy_expr(hi.as_ref())),
+            neg,
+        ),
+        ELike(ref subj, ref pat, ref esc, neg) => ELike(
+            Heap.new(copy_expr(subj.as_ref())),
+            Heap.new(copy_expr(pat.as_ref())),
+            clone_maybe_heap_expr(esc),
+            neg,
+        ),
+        ECast(ref inner, ref t) => ECast(Heap.new(copy_expr(inner.as_ref())), t.clone()),
+        ECollate(ref inner, ref c) => ECollate(Heap.new(copy_expr(inner.as_ref())), c.clone()),
+        EExists(ref s, neg) => EExists(Heap.new(copy_select(s.as_ref())), neg),
+        ESubquery(ref s) => ESubquery(Heap.new(copy_select(s.as_ref()))),
+        EInSubquery(ref subj, ref s, neg) => EInSubquery(Heap.new(copy_expr(subj.as_ref())), Heap.new(copy_select(s.as_ref())), neg),
+        ENullIf(ref a, ref b) => ENullIf(Heap.new(copy_expr(a.as_ref())), Heap.new(copy_expr(b.as_ref()))),
+        ECoalesce(ref args) => ECoalesce(clone_expr_list(args)),
+    }
+}
+
+fn clone_literal(l: &SqlLiteral) -> SqlLiteral {
+    match l {
+        LNull => LNull,
+        LInt(v) => LInt(v),
+        LReal(v) => LReal(v),
+        LText(ref t) => LText(t.clone()),
+        LBlob(ref b) => LBlob(b.clone()),
+        LTrue => LTrue,
+        LFalse => LFalse,
+        LCurrentDate => LCurrentDate,
+        LCurrentTime => LCurrentTime,
+        LCurrentTimestamp => LCurrentTimestamp,
+        LStar => LStar,
+    }
+}
+
+fn clone_expr_list(src: &List<Expr>) -> List<Expr> {
+    let mut out: List<Expr> = List.new();
+    let mut i: Int = 0;
+    while i < src.len() { out.push(copy_expr(&src[i])); i = i + 1; }
+    out
+}
+
+fn clone_arm_list(src: &List<(Expr, Expr)>) -> List<(Expr, Expr)> {
+    let mut out: List<(Expr, Expr)> = List.new();
+    let mut i: Int = 0;
+    while i < src.len() {
+        let arm = &src[i];
+        out.push((copy_expr(&arm.0), copy_expr(&arm.1)));
+        i = i + 1;
+    }
+    out
+}
+
+fn clone_maybe_heap_expr(src: &Maybe<Heap<Expr>>) -> Maybe<Heap<Expr>> {
+    match src {
+        Maybe.None => Maybe.None,
+        Maybe.Some(h) => Maybe.Some(Heap.new(copy_expr(h.as_ref()))),
+    }
+}
+
+fn clone_table_ref(t: &TableRef) -> TableRef {
+    TableRef { schema: t.schema.clone(), name: t.name.clone(), alias: t.alias.clone() }
+}
+
+fn copy_optional_expr(expr: &Maybe<Expr>) -> Maybe<Expr> {
+    match expr { Maybe.Some(e) => Maybe.Some(copy_expr(e)), Maybe.None => Maybe.None }
+}
+
+fn copy_from(item: &FromItem) -> FromItem {
+    match item {
+        FiTable(table) => FiTable(clone_table_ref(table)),
+        FiSubquery(query, alias) => FiSubquery(Heap.new(copy_select(query.as_ref())), alias.clone()),
+        FiJoin(left, join) => FiJoin(Heap.new(copy_from(left.as_ref())), JoinClause {
+            kind: join.kind, right: Heap.new(copy_from(join.right.as_ref())),
+            on: copy_optional_expr(&join.on), using_cols: join.using_cols.clone(),
+        }),
+    }
+}
+
+fn copy_select_kind(kind: &SelectKind) -> SelectKind {
+    match kind {
+        SkCompound(op, left, right) => SkCompound(*op, Heap.new(copy_select(left.as_ref())), Heap.new(copy_select(right.as_ref()))),
+        SkSimple(simple) => {
+            let mut columns: List<ResultColumnItem> = List.new();
+            for col in simple.result_columns.iter() {
+                columns.push(match col {
+                    RcStar => RcStar,
+                    RcTableStar(table) => RcTableStar(clone_table_ref(table)),
+                    RcExpr(e, alias) => RcExpr(copy_expr(e), alias.clone()),
+                });
+            }
+            SkSimple(SimpleSelect {
+                distinct: simple.distinct, result_columns: columns,
+                from: match &simple.from { Maybe.Some(item) => Maybe.Some(copy_from(item)), Maybe.None => Maybe.None },
+                where_clause: copy_optional_expr(&simple.where_clause), group_by: clone_expr_list(&simple.group_by),
+                having: copy_optional_expr(&simple.having),
+            })
+        },
+    }
+}
+
+fn copy_select(query: &SelectStmt) -> SelectStmt {
+    let mut order: List<OrderTerm> = List.new();
+    for term in query.order_by.iter() {
+        order.push(OrderTerm { expr: copy_expr(&term.expr), direction: term.direction, nulls_first: term.nulls_first });
+    }
+    let limit = match &query.limit {
+        Maybe.Some(clause) => Maybe.Some(LimitClause { limit: copy_expr(&clause.limit), offset: copy_optional_expr(&clause.offset) }),
+        Maybe.None => Maybe.None,
+    };
+    SelectStmt { kind: copy_select_kind(&query.kind), order_by: order, limit: limit }
+}

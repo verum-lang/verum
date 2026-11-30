@@ -51,27 +51,21 @@ module core.database.sqlite.native.l5_sql.access_planning;
 //   5. residual conjuncts are recombined into a single
 //      `Maybe.Some(EBinary(BAnd, ...))` chain (or `Maybe.None` when empty).
 //
-// All passes are O(N) in conjunct + index counts; per-conjunct work
-// is O(1) modulo Heap-clone of small expressions.  No allocations
-// beyond the output AccessPlan and the residual predicate Heap nodes.
+// The planner classifies conjuncts in source order. Each candidate tracks
+// the conjuncts its keys consume so the residual retains the original SQL.
 // =============================================================================
 
-mount collections.{List, Map};
+mount collections.List;
 mount base.{Text, Maybe};
 mount core.database.sqlite.native.l5_sql.ast.{
-    Expr, ELit, EColumn, EColumnRef, EVar, EPositional, EUnary, EBinary,
-    EFunc, ECase, EIn, EBetween, ELike, ECast, ECollate, EExists, ESubquery,
-    ENullIf, ECoalesce, BinOp, BAnd, BOr, BEq, BLt, BLe, BGt, BGe, BIs,
-    UnOp, UNeg, UPlus, UBitNot,
-    SqlLiteral, LInt, LReal, LText, LNull, LBlob, LTrue, LFalse,
-    TableRef,
+    Expr, EColumn, EBinary, BinOp, BAnd, BEq, BLt, BLe, BGt, BGe, BIs, copy_expr,
 };
 mount core.database.sqlite.native.planner_cost.cost.{
     AccessMethod, AmFullScan, AmRowidLookup, AmIndexSeek,
     AmIndexRangeScan, AmCoveringIndexScan,
 };
 mount core.database.sqlite.native.l6_session.schema_cache.{
-    TableMeta, IndexMeta, ColumnMeta,
+    TableMeta, IndexMeta,
 };
 
 // -----------------------------------------------------------------------------
@@ -155,7 +149,7 @@ public fn full_scan_plan(residual: Maybe<Expr>) -> AccessPlan {
 type AtomKind is
       AkEq(Text, Heap<Expr>)              // col = value
     | AkRange(Text, RangeOp, Heap<Expr>)  // col OP value (Lt/Le/Gt/Ge)
-    | AkOpaque(Expr);                     // unrecognised — residual
+    | AkOpaque;                           // unrecognised — residual
 
 /// Decompose a predicate into a flat list of AND-conjuncts.  The
 /// canonical form `(a AND b) AND c` flattens to `[a, b, c]`; any
@@ -174,12 +168,12 @@ fn collect_conjuncts(e: &Expr, out: &mut List<Expr>) {
     match e {
         EBinary(op, ref a, ref b) => match op {
             BAnd => {
-                collect_conjuncts(&**a, out);
-                collect_conjuncts(&**b, out);
+                collect_conjuncts(a.as_ref(), out);
+                collect_conjuncts(b.as_ref(), out);
             }
-            _ => out.push(clone_expr(e)),
+            _ => out.push(copy_expr(e)),
         },
-        _ => out.push(clone_expr(e)),
+        _ => out.push(copy_expr(e)),
     }
 }
 
@@ -197,34 +191,34 @@ fn classify_atom(e: &Expr) -> AtomKind {
     match e {
         EBinary(op, ref a, ref b) => {
             // Try `column OP value` first.
-            match column_name_of(&**a) {
+            match column_name_of(a.as_ref()) {
                 Maybe.Some(name) => match op {
-                    BEq => return AkEq(name, b.clone()),
-                    BIs => return AkEq(name, b.clone()),     // `IS` on non-NULL ≡ `=`
-                    BLt => return AkRange(name, RoLt, b.clone()),
-                    BLe => return AkRange(name, RoLe, b.clone()),
-                    BGt => return AkRange(name, RoGt, b.clone()),
-                    BGe => return AkRange(name, RoGe, b.clone()),
+                    BEq => return AkEq(name, Heap.new(copy_expr(b.as_ref()))),
+                    BIs => return AkEq(name, Heap.new(copy_expr(b.as_ref()))),     // `IS` on non-NULL ≡ `=`
+                    BLt => return AkRange(name, RoLt, Heap.new(copy_expr(b.as_ref()))),
+                    BLe => return AkRange(name, RoLe, Heap.new(copy_expr(b.as_ref()))),
+                    BGt => return AkRange(name, RoGt, Heap.new(copy_expr(b.as_ref()))),
+                    BGe => return AkRange(name, RoGe, Heap.new(copy_expr(b.as_ref()))),
                     _ => {},
                 },
                 Maybe.None => {},
             }
             // Try the commuted `value OP column` shape — flip the op.
-            match column_name_of(&**b) {
+            match column_name_of(b.as_ref()) {
                 Maybe.Some(name) => match op {
-                    BEq => return AkEq(name, a.clone()),
-                    BIs => return AkEq(name, a.clone()),
-                    BLt => return AkRange(name, RoGt, a.clone()),
-                    BLe => return AkRange(name, RoGe, a.clone()),
-                    BGt => return AkRange(name, RoLt, a.clone()),
-                    BGe => return AkRange(name, RoLe, a.clone()),
+                    BEq => return AkEq(name, Heap.new(copy_expr(a.as_ref()))),
+                    BIs => return AkEq(name, Heap.new(copy_expr(a.as_ref()))),
+                    BLt => return AkRange(name, RoGt, Heap.new(copy_expr(a.as_ref()))),
+                    BLe => return AkRange(name, RoGe, Heap.new(copy_expr(a.as_ref()))),
+                    BGt => return AkRange(name, RoLt, Heap.new(copy_expr(a.as_ref()))),
+                    BGe => return AkRange(name, RoLe, Heap.new(copy_expr(a.as_ref()))),
                     _ => {},
                 },
                 Maybe.None => {},
             }
-            AkOpaque(clone_expr(e))
+            AkOpaque
         }
-        _ => AkOpaque(clone_expr(e)),
+        _ => AkOpaque,
     }
 }
 
@@ -276,7 +270,7 @@ public fn plan_access(
     }
 
     // Attempt 1: rowid lookup.
-    match try_rowid_lookup(&atoms, table) {
+    match try_rowid_lookup(&atoms, &conjuncts, table) {
         Maybe.Some(plan) => return plan,
         Maybe.None => {},
     }
@@ -284,13 +278,13 @@ public fn plan_access(
     // Attempt 2: index match (best-prefix across all candidate
     // indices, with covering preferred when the projection is
     // contained in the index columns).
-    match try_index_match(&atoms, indices, projected_cols) {
+    match try_index_match(&atoms, &conjuncts, indices, projected_cols) {
         Maybe.Some(plan) => return plan,
         Maybe.None => {},
     }
 
     // Fallback: full scan with every conjunct as residual.
-    let residual = recombine_residual(&atoms, /*consumed_set:*/ &empty_consumed_set(atoms.len()));
+    let residual = recombine_residual(&conjuncts, &empty_consumed_set(atoms.len()));
     full_scan_plan(residual)
 }
 
@@ -302,20 +296,18 @@ public fn plan_access(
 /// pkey is INTEGER PRIMARY KEY → rowid alias) shape among the atoms.
 /// Returns Maybe.Some(plan) when found; the plan's residual carries every
 /// non-consumed conjunct.
-fn try_rowid_lookup(atoms: &List<AtomKind>, table: &TableMeta) -> Maybe<AccessPlan> {
-    // INTEGER PRIMARY KEY column name (when present) is the rowid alias.
-    let pkey_alias_name = integer_primary_key_alias(table);
+fn try_rowid_lookup(atoms: &List<AtomKind>, conjuncts: &List<Expr>, table: &TableMeta) -> Maybe<AccessPlan> {
 
     let mut i: Int = 0;
     while i < atoms.len() {
         match &atoms[i] {
             AkEq(name, ref value) => {
-                if is_rowid_alias_name(name, &pkey_alias_name) {
+                if table.is_rowid_column(name) {
                     // Found rowid equality.  Build the plan.
                     let mut consumed: List<Bool> = empty_consumed_set(atoms.len());
                     consumed[i] = true;
                     let mut keys: List<Expr> = List.new();
-                    keys.push((**value).clone());
+                    keys.push(copy_expr(value.as_ref()));
                     return Maybe.Some(AccessPlan {
                         method: AmRowidLookup,
                         seek_keys: keys,
@@ -323,7 +315,7 @@ fn try_rowid_lookup(atoms: &List<AtomKind>, table: &TableMeta) -> Maybe<AccessPl
                         index_name: Maybe.None,
                         index_root_page: 0,
                         covers_projection: true,  // rowid lookup hits the base table directly
-                        residual_predicate: recombine_residual(atoms, &consumed),
+                        residual_predicate: recombine_residual(conjuncts, &consumed),
                     });
                 }
             }
@@ -332,47 +324,6 @@ fn try_rowid_lookup(atoms: &List<AtomKind>, table: &TableMeta) -> Maybe<AccessPl
         i = i + 1;
     }
     Maybe.None
-}
-
-/// `True` iff the identifier `name` is one of SQLite's three rowid
-/// aliases OR matches the table's INTEGER PRIMARY KEY column.
-fn is_rowid_alias_name(name: &Text, pkey_alias: &Maybe<Text>) -> Bool {
-    if name == "rowid" || name == "_rowid_" || name == "oid" { return true; }
-    match pkey_alias {
-        Maybe.Some(p) => name == p,
-        Maybe.None => false,
-    }
-}
-
-/// Return `Maybe.Some(col_name)` when the table has a single INTEGER
-/// PRIMARY KEY column (rowid alias), else `Maybe.None`.  WITHOUT ROWID
-/// tables intentionally return `Maybe.None` — rowid lookup doesn't apply.
-fn integer_primary_key_alias(table: &TableMeta) -> Maybe<Text> {
-    if table.without_rowid { return Maybe.None; }
-    if table.primary_key_cols.len() != 1 { return Maybe.None; }
-    let pk_name = &table.primary_key_cols[0];
-    let mut i: Int = 0;
-    while i < table.columns.len() {
-        let c = &table.columns[i];
-        if &c.name == pk_name && c.primary_key {
-            // Check declared type contains "INT" (case-insensitive).
-            // SQLite's rowid-alias rule: declared type "INTEGER" exact
-            // (case-insensitive).  We accept any "INT*" prefix to match
-            // common rowid-alias dialect (SQLite's own rule).
-            if declared_type_is_integer(&c.declared_type) {
-                return Maybe.Some(c.name.clone());
-            }
-        }
-        i = i + 1;
-    }
-    Maybe.None
-}
-
-fn declared_type_is_integer(declared: &Text) -> Bool {
-    if declared.len() == 0 { return false; }
-    // Exact-match "INTEGER" per SQLite rowid-alias rule.
-    let upper = declared.to_uppercase();
-    upper == "INTEGER".clone()
 }
 
 // -----------------------------------------------------------------------------
@@ -385,38 +336,25 @@ fn declared_type_is_integer(declared: &Text) -> Bool {
 /// a single leading equality conjunct.
 fn try_index_match(
     atoms: &List<AtomKind>,
+    conjuncts: &List<Expr>,
     indices: &List<IndexMeta>,
     projected_cols: &List<Text>,
 ) -> Maybe<AccessPlan> {
-    let mut best: Maybe<(Int, Int, AccessPlan)> = Maybe.None;  // (n_eq_prefix, covering_score, plan)
-
-    let mut idx_i: Int = 0;
-    while idx_i < indices.len() {
-        let idx = &indices[idx_i];
-        let candidate = match_one_index(atoms, idx, projected_cols);
-        match candidate {
-            Maybe.Some((n_keys, covering, plan)) => {
-                let prefer = match &best {
-                    Maybe.None => true,
-                    Maybe.Some((cur_n, cur_cov, _)) => {
-                        if n_keys > cur_n { true }
-                        else if n_keys == cur_n && covering > cur_cov { true }
-                        else { false }
-                    }
-                };
-                if prefer {
-                    best = Maybe.Some((n_keys, covering, plan));
-                }
+    let mut best: Maybe<AccessPlan> = Maybe.None;
+    let mut best_keys: Int = 0;
+    let mut best_covering: Int = -1;
+    for index in indices.iter() {
+        let candidate = match_one_index(atoms, conjuncts, index, projected_cols);
+        if candidate.is_some() {
+            let (n_keys, covering, plan) = candidate.unwrap();
+            if n_keys > best_keys || (n_keys == best_keys && covering > best_covering) {
+                best_keys = n_keys;
+                best_covering = covering;
+                best = Maybe.Some(plan);
             }
-            Maybe.None => {},
         }
-        idx_i = idx_i + 1;
     }
-
-    match best {
-        Maybe.Some((_, _, plan)) => Maybe.Some(plan),
-        Maybe.None => Maybe.None,
-    }
+    best
 }
 
 /// Try to seek the longest equality prefix on `idx`.  Optionally
@@ -426,6 +364,7 @@ fn try_index_match(
 /// scan), 0 otherwise.
 fn match_one_index(
     atoms: &List<AtomKind>,
+    conjuncts: &List<Expr>,
     idx: &IndexMeta,
     projected_cols: &List<Text>,
 ) -> Maybe<(Int, Int, AccessPlan)> {
@@ -444,7 +383,7 @@ fn match_one_index(
                     AkEq(name, ref value) => {
                         if name == icol {
                             consumed[atom_i] = true;
-                            keys.push((**value).clone());
+                            keys.push(copy_expr(value.as_ref()));
                             n_eq = n_eq + 1;
                             hit = true;
                             atom_i = atoms.len();  // break inner loop
@@ -460,6 +399,7 @@ fn match_one_index(
     }
 
     if n_eq == 0 {
+        if idx.columns.is_empty() { return Maybe.None; }
         // Try a leading-range-only seek: WHERE indexed_col >/>= K
         // becomes a one-sided range scan starting at K.
         let mut atom_i: Int = 0;
@@ -469,16 +409,17 @@ fn match_one_index(
                     AkRange(name, op, ref value) => {
                         if &idx.columns[0] == name {
                             consumed[atom_i] = true;
+                            let covering = index_covers_projection(idx, projected_cols);
                             let plan = AccessPlan {
                                 method: AmIndexRangeScan(0),
                                 seek_keys: List.new(),
-                                range_upper: Maybe.Some(RangeBound { op: *op, value: value.clone() }),
+                                range_upper: Maybe.Some(RangeBound { op: *op, value: Heap.new(copy_expr(value.as_ref())) }),
                                 index_name: Maybe.Some(idx.name.clone()),
                                 index_root_page: idx.root_page,
-                                covers_projection: index_covers_projection(idx, projected_cols),
-                                residual_predicate: recombine_residual(atoms, &consumed),
+                                covers_projection: covering,
+                                residual_predicate: recombine_residual(conjuncts, &consumed),
                             };
-                            let cov = if plan.covers_projection { 1 } else { 0 };
+                            let cov = if covering { 1 } else { 0 };
                             return Maybe.Some((1, cov, plan));
                         }
                     }
@@ -504,7 +445,7 @@ fn match_one_index(
                     AkRange(name, op, ref value) => {
                         if name == next_col {
                             consumed[atom_i] = true;
-                            range_upper = Maybe.Some(RangeBound { op: *op, value: value.clone() });
+                            range_upper = Maybe.Some(RangeBound { op: *op, value: Heap.new(copy_expr(value.as_ref())) });
                             atom_i = atoms.len();
                         }
                     }
@@ -528,7 +469,7 @@ fn match_one_index(
         index_name: Maybe.Some(idx.name.clone()),
         index_root_page: idx.root_page,
         covers_projection: covering,
-        residual_predicate: recombine_residual(atoms, &consumed),
+        residual_predicate: recombine_residual(conjuncts, &consumed),
     };
     Maybe.Some((n_eq, cov_score, plan))
 }
@@ -568,138 +509,19 @@ fn empty_consumed_set(n: Int) -> List<Bool> {
 /// Recombine non-consumed atoms back into a single residual
 /// predicate.  Returns `Maybe.None` when all atoms were consumed; otherwise
 /// returns `Maybe.Some(EBinary(BAnd, ...))` chain (left-leaning).
-fn recombine_residual(atoms: &List<AtomKind>, consumed: &List<Bool>) -> Maybe<Expr> {
+fn recombine_residual(conjuncts: &List<Expr>, consumed: &List<Bool>) -> Maybe<Expr> {
     let mut acc: Maybe<Expr> = Maybe.None;
     let mut i: Int = 0;
-    while i < atoms.len() {
+    while i < conjuncts.len() {
         if !consumed[i] {
-            let e = atom_to_expr(&atoms[i]);
-            acc = match acc {
-                Maybe.None => Maybe.Some(e),
-                Maybe.Some(prev) => Maybe.Some(EBinary(BAnd, Heap.new(prev), Heap.new(e))),
+            let e = copy_expr(&conjuncts[i]);
+            acc = if acc.is_some() {
+                Maybe.Some(EBinary(BAnd, Heap.new(acc.take().unwrap()), Heap.new(e)))
+            } else {
+                Maybe.Some(e)
             };
         }
         i = i + 1;
     }
     acc
-}
-
-/// Reverse of `classify_atom`: rebuild the original predicate
-/// expression from a classified atom.  AkOpaque carries its original
-/// expression directly; AkEq / AkRange reconstruct via `EBinary`.
-fn atom_to_expr(a: &AtomKind) -> Expr {
-    match a {
-        AkEq(name, ref value) => EBinary(
-            BEq,
-            Heap.new(EColumn(empty_table_ref(), name.clone())),
-            Heap.new((**value).clone()),
-        ),
-        AkRange(name, op, ref value) => EBinary(
-            range_op_to_binop(op),
-            Heap.new(EColumn(empty_table_ref(), name.clone())),
-            Heap.new((**value).clone()),
-        ),
-        AkOpaque(ref e) => clone_expr(e),
-    }
-}
-
-fn range_op_to_binop(op: &RangeOp) -> BinOp {
-    match op {
-        RoLt => BLt,
-        RoLe => BLe,
-        RoGt => BGt,
-        RoGe => BGe,
-    }
-}
-
-fn empty_table_ref() -> TableRef {
-    TableRef { schema: "".clone(), name: "".clone(), alias: "".clone() }
-}
-
-// -----------------------------------------------------------------------------
-// Expr clone (heap-friendly deep clone for reassembly into residual)
-// -----------------------------------------------------------------------------
-
-fn clone_expr(e: &Expr) -> Expr {
-    match e {
-        ELit(ref l) => ELit(clone_literal(l)),
-        EColumn(ref t, ref n) => EColumn(clone_table_ref(t), n.clone()),
-        EColumnRef(c, k) => EColumnRef(c, k),
-        EVar(ref n) => EVar(n.clone()),
-        EPositional(i) => EPositional(i),
-        EUnary(op, ref inner) => EUnary(*op, Heap.new(clone_expr(&**inner))),
-        EBinary(op, ref a, ref b) =>
-            EBinary(*op, Heap.new(clone_expr(&**a)), Heap.new(clone_expr(&**b))),
-        EFunc(ref n, ref args, distinct) => EFunc(n.clone(), clone_expr_list(args), distinct),
-        ECase(ref scrut, ref arms, ref else_) => ECase(
-            clone_maybe_heap_expr(scrut),
-            clone_arm_list(arms),
-            clone_maybe_heap_expr(else_),
-        ),
-        EIn(ref subj, ref opts, neg) => EIn(Heap.new(clone_expr(&**subj)), clone_expr_list(opts), neg),
-        EBetween(ref subj, ref lo, ref hi, neg) => EBetween(
-            Heap.new(clone_expr(&**subj)),
-            Heap.new(clone_expr(&**lo)),
-            Heap.new(clone_expr(&**hi)),
-            neg,
-        ),
-        ELike(ref subj, ref pat, ref esc, neg) => ELike(
-            Heap.new(clone_expr(&**subj)),
-            Heap.new(clone_expr(&**pat)),
-            clone_maybe_heap_expr(esc),
-            neg,
-        ),
-        ECast(ref inner, ref t) => ECast(Heap.new(clone_expr(&**inner)), t.clone()),
-        ECollate(ref inner, ref c) => ECollate(Heap.new(clone_expr(&**inner)), c.clone()),
-        // Subquery-bearing variants are opaque to the analyzer; deep
-        // clone just enough for the residual rebuild.  We don't run
-        // any optimization through them.
-        EExists(ref s, neg) => EExists(s.clone(), neg),
-        ESubquery(ref s) => ESubquery(s.clone()),
-        EInSubquery(ref subj, ref s, neg) => EInSubquery(Heap.new(clone_expr(&**subj)), s.clone(), neg),
-        ENullIf(ref a, ref b) => ENullIf(Heap.new(clone_expr(&**a)), Heap.new(clone_expr(&**b))),
-        ECoalesce(ref args) => ECoalesce(clone_expr_list(args)),
-    }
-}
-
-fn clone_literal(l: &SqlLiteral) -> SqlLiteral {
-    match l {
-        LNull => LNull,
-        LInt(v) => LInt(v),
-        LReal(v) => LReal(v),
-        LText(ref t) => LText(t.clone()),
-        LBlob(ref b) => LBlob(b.clone()),
-        LTrue => LTrue,
-        LFalse => LFalse,
-        _ => l.clone(),
-    }
-}
-
-fn clone_expr_list(src: &List<Expr>) -> List<Expr> {
-    let mut out: List<Expr> = List.new();
-    let mut i: Int = 0;
-    while i < src.len() { out.push(clone_expr(&src[i])); i = i + 1; }
-    out
-}
-
-fn clone_arm_list(src: &List<(Expr, Expr)>) -> List<(Expr, Expr)> {
-    let mut out: List<(Expr, Expr)> = List.new();
-    let mut i: Int = 0;
-    while i < src.len() {
-        let arm = &src[i];
-        out.push((clone_expr(&arm.0), clone_expr(&arm.1)));
-        i = i + 1;
-    }
-    out
-}
-
-fn clone_maybe_heap_expr(src: &Maybe<Heap<Expr>>) -> Maybe<Heap<Expr>> {
-    match src {
-        Maybe.None => Maybe.None,
-        Maybe.Some(h) => Maybe.Some(Heap.new(clone_expr(&**h))),
-    }
-}
-
-fn clone_table_ref(t: &TableRef) -> TableRef {
-    TableRef { schema: t.schema.clone(), name: t.name.clone(), alias: t.alias.clone() }
 }
