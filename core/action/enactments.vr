@@ -10,8 +10,7 @@
 // `is_adjoint(α, epsilon(α))`.
 // =============================================================================
 
-mount core.action.primitives.{Primitive, primitive_as_text};
-mount core.action.gauge.{canonicalise};
+mount core.action.primitives.{Primitive, primitive_as_text, is_observational};
 mount core.action.articulation.{
     Articulation,
     primitive_articulation,
@@ -28,6 +27,39 @@ public type Enactment is {
     activation_rank: Int,
     articulation:    Articulation,
 };
+
+implement Enactment {
+    public fn step_count(&self) -> Int { self.steps.len() }
+
+    /// Read a primitive in enactment order.
+    public fn step(&self, index: Int) -> Maybe<Primitive> {
+        self.steps.get(index)
+    }
+
+    public fn activation_rank(&self) -> Int { self.activation_rank }
+
+    /// Consecutive observations have one representative in the gauge normal form.
+    public(in core.action) fn gauge_normal_form(mut self) -> Self {
+        if self.steps.is_empty() {
+            self.name = "id_ε";
+            self.activation_rank = 0;
+            return self;
+        }
+        let mut steps: List<Primitive> = List.new();
+        let mut previous_observation = false;
+        let mut i = 0;
+        while i < self.steps.len() {
+            let step: Primitive = self.steps[i];
+            let observation = is_observational(step);
+            if !observation || !previous_observation { steps.push(step); }
+            previous_observation = observation;
+            i = i + 1;
+        }
+        self.name = "ε_canonical";
+        self.steps = steps;
+        self
+    }
+}
 
 public fn primitive_enact(e: Primitive) -> Enactment {
     let mut steps: List<Primitive> = List.new();
@@ -236,7 +268,7 @@ public fn activate_n(e: Enactment, n: Int) -> Enactment {
 /// *the operational* counterpart.
 public fn autopoiesis(e: Enactment) -> Enactment {
     if is_autopoietic(e.clone()) {
-        return canonicalise(e);
+        return e.gauge_normal_form();
     }
     e
 }
