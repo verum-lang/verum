@@ -117,6 +117,7 @@ implement TransportParams {
         flow.on_peer_max_streams_uni(self.initial_max_streams_uni);
     }
 
+    pub(in core.net.quic) fn local_idle_timeout_ms(&self) -> UInt64 { self.max_idle_timeout_ms }
     pub(in core.net.quic) fn local_bidi_receive_limit(&self) -> UInt64 { self.initial_max_stream_data_bidi_local }
     pub(in core.net.quic) fn remote_bidi_receive_limit(&self) -> UInt64 { self.initial_max_stream_data_bidi_remote }
     pub(in core.net.quic) fn uni_receive_limit(&self) -> UInt64 { self.initial_max_stream_data_uni }

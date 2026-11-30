@@ -6,6 +6,26 @@
 mod joined_task;
 
 #[test]
+fn listener_routes_are_bound_to_the_peer_and_retire_the_clients_original_id() {
+    let manifest = concat!(
+        include_str!("fixtures/tls13_record_vectors.symbols"),
+        include_str!("fixtures/quic_retry.symbols"),
+    );
+    let module = joined_task::module_from_units(
+        manifest,
+        "net/quic/transport/listener.vr",
+        include_str!("fixtures/quic_listener_route.vr"),
+        &[
+            ("net/quic/transport/listener.vr", "ConnectionRoute ConnectionRoute.matches mount:SocketAddr mount:PumpPhase mount:ConnectionId"),
+            ("net/quic/transport/pump.vr", "PumpPhase mount:List"),
+            ("net/addr.vr", "SocketAddr SocketAddr.new_v4 SocketAddrV4 SocketAddrV4.new SocketAddrV6 Ipv4Addr Ipv4Addr.new Ipv4Addr.localhost Ipv6Addr PartialEq@SocketAddr.eq PartialEq@SocketAddrV4.eq PartialEq@SocketAddrV6.eq PartialEq@Ipv4Addr.eq PartialEq@Ipv6Addr.eq"),
+            ("base/result.vr", "Result<T,E>.unwrap"),
+        ],
+    );
+    joined_task::check_both_images(module, "core.net.quic.transport.listener.probe_route_identity", 1);
+}
+
+#[test]
 fn standard_retry_and_server_initial_use_the_authenticated_connection_ids() {
     let manifest = concat!(
         include_str!("fixtures/tls13_record_vectors.symbols"),

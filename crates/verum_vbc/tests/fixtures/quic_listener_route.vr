@@ -1,0 +1,23 @@
+mount core.net.addr.Ipv4Addr;
+
+fn probe_route_identity() -> Int {
+    let a: [Byte; 8] = [17_u8; 8];
+    let b: [Byte; 8] = [43_u8; 8];
+    let client_id = ConnectionId.from_bytes(&a[..]).unwrap();
+    let server_id = ConnectionId.from_bytes(&b[..]).unwrap();
+    let peer = SocketAddr.new_v4(Ipv4Addr.localhost(), 8443);
+    let other_port = SocketAddr.new_v4(Ipv4Addr.localhost(), 8444);
+    let other_ip = SocketAddr.new_v4(Ipv4Addr.new(127, 0, 0, 2), 8443);
+    let route = ConnectionRoute { original_dcid: client_id, local_cid: server_id, peer: peer };
+    if !route.matches(&peer, &client_id, true, PumpPhase.PumpInitial)
+        || !route.matches(&peer, &client_id, true, PumpPhase.PumpHandshake)
+        || !route.matches(&peer, &server_id, true, PumpPhase.PumpHandshake)
+        || !route.matches(&peer, &server_id, false, PumpPhase.PumpOneRtt) { return 0; }
+    if route.matches(&other_port, &server_id, true, PumpPhase.PumpInitial)
+        || route.matches(&other_ip, &client_id, true, PumpPhase.PumpInitial)
+        || route.matches(&peer, &client_id, false, PumpPhase.PumpHandshake)
+        || route.matches(&peer, &client_id, true, PumpPhase.PumpOneRtt)
+        || route.matches(&peer, &client_id, true, PumpPhase.PumpClosing)
+        || route.matches(&peer, &client_id, true, PumpPhase.PumpDraining) { return 0; }
+    1
+}

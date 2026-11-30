@@ -8,27 +8,10 @@
 // =============================================================================
 //
 
-// Servers accept many peers over one UDP socket, so every inbound
-// datagram must be routed to the correct `ConnectionPump` based on
-// its Destination QuicConnection ID. RFC 9000 §5.1 mandates:
-//
-
-//  * Client Initial packets carry a fresh DCID the server echoes
-//  in ServerHello; the same DCID indexes until the server issues
-//  NEW_CONNECTION_ID.
-//  * Peer migration preserves connection identity via CIDs even
-//  when the 4-tuple changes.
-//  * Stateless reset tokens let the server reject packets on a
-//  CID it no longer recognises (§10.3).
-//
-
-// `ServerListener` owns:
-//  * UDP transport bound to the listening address.
-//  * ConnId → ConnectionPump table.
-//  * Accept queue — freshly-handshaken connections awaiting user
-//  code's `accept().await`.
-//  * A per-listener nursery for spawning new connection pumps.
-//
+// One UDP endpoint receives each datagram and sends every connection's
+// replies. Long and short headers select a live pump by its destination ID.
+// Initial retransmissions may still address their original destination ID.
+// A connection enters the accept queue only after TLS verifies Finished.
 
 // =============================================================================
 
@@ -42,31 +25,25 @@ module core.net.quic.transport.listener;
 mount core.collections.list.{List};
 mount core.time.instant.{Instant};
 mount core.random.secure.{fill_secure_array};
-mount core.time.duration.{Duration};
-mount core.async.nursery.{Nursery};
 mount core.async.cancellation.{CancellationToken};
-mount core.async.channel.{Channel, Sender, Receiver, unbounded_channel};
-mount core.base.memory.{Shared};
-mount core.sync.atomic.{AtomicU64, MemoryOrdering};
 mount core.net.addr.{SocketAddr};
 
 mount core.net.quic.connection_id.{ConnectionId, MAX_CID_LEN};
 mount core.net.quic.transport_params.{TransportParams};
 mount core.net.quic.error.{QuicError};
-mount core.net.quic.packet.{LongPacketType, parse_long_prefix};
+mount core.net.quic.packet.parse_long_prefix;
 mount core.net.quic.version.VERSION_1;
 mount core.net.quic.crypto.initial.derive_initial_secrets;
 mount core.net.quic.connection_sm.{ConnState, QuicRole, QuicSpaceKeys};
 mount core.net.quic.connection_sm.handshake_driver.{HandshakeDriver};
-mount core.net.quic.connection_sm.rx.{InboundPacket, parse_long_packet};
 mount core.net.quic.transport.abstraction.{
-    UdpTransport, InboundDatagram, EcnCodepoint, TransportError,
+    RealUdpTransport, UdpTransport, InboundDatagram, TransportError,
 };
 mount core.net.quic.transport.pump.{ConnectionPump, PumpPhase, PumpError};
 
+mount core.base.memory.Shared;
 mount core.net.tls13.handshake.server_sm.{ServerConfig, ServerSm};
-mount core.net.tls13.cipher_suite.{CipherSuite};
-mount core.net.tls13.named_group.{NamedGroup};
+mount core.net.quic.connection_sm.rx.{InboundPacket, parse_long_packet};
 
 // =============================================================================
 // Error
@@ -128,288 +105,253 @@ implement Eq for ListenerError {}
 // =============================================================================
 
 public type AcceptedConnection is {
-    /// Peer's 4-tuple address.
-    peer_addr:         SocketAddr,
-    /// DCID we picked as the connection's server-side CID (unique to
-    /// this listener's table).
-    local_cid:         ConnectionId,
-    /// Completion signal from the pump — resolved Ok once the
-    /// handshake finishes and 1-RTT traffic is open.
-    ready:             Receiver<Result<(), PumpError>>,
-    /// Shared reference to the live pump so application code can
-    /// open streams + send datagrams + initiate close.
-    pump:              Shared<ConnectionPump>,
+    peer_addr: SocketAddr,
+    local_cid: ConnectionId,
 };
 
-// =============================================================================
-// Per-connection state tracked by the listener
-// =============================================================================
+implement AcceptedConnection {
+    public fn peer_addr(&self) -> SocketAddr { self.peer_addr }
+    public fn local_cid(&self) -> &ConnectionId { &self.local_cid }
+}
+
+type ConnectionRoute is {
+    original_dcid: ConnectionId,
+    local_cid: ConnectionId,
+    peer: SocketAddr,
+};
+
+implement ConnectionRoute {
+    fn matches(&self, peer: &SocketAddr, destination: &ConnectionId,
+               initial: Bool, phase: PumpPhase) -> Bool {
+        if !self.peer.eq(peer) { return false; }
+        if self.local_cid.eq(destination) { return true; }
+        match phase {
+            PumpPhase.PumpInitial | PumpPhase.PumpHandshake => initial && self.original_dcid.eq(destination),
+            _ => false,
+        }
+    }
+}
 
 type TrackedConnection is {
-    local_cid:   ConnectionId,
-    peer_addr:   SocketAddr,
-    pump:        Shared<ConnectionPump>,
-    /// Channel fed from the dispatch loop when the pump completes /
-    /// fails. Receiver surfaces via AcceptedConnection.
-    completion:  Sender<Result<(), PumpError>>,
+    route: ConnectionRoute,
+    pump: ConnectionPump,
 };
 
-// =============================================================================
-// ServerListener
-// =============================================================================
+type DatagramDelivery is Active | BecameReady | Retire;
+
+type RoutedDatagram is {
+    slot: Int,
+    datagram: InboundDatagram,
+    first: Maybe<InboundPacket>,
+};
+
+implement TrackedConnection {
+    async fn receive(&mut self, transport: &RealUdpTransport, dg: InboundDatagram,
+                     first: Maybe<InboundPacket>) -> Result<DatagramDelivery, ListenerError> {
+        let established = self.pump.phase() is PumpPhase.PumpOneRtt;
+        match self.pump.receive(transport, dg, first).await {
+            Result.Ok(PumpPhase.PumpDraining) | Result.Ok(PumpPhase.PumpClosing) => Result.Ok(DatagramDelivery.Retire),
+            Result.Ok(PumpPhase.PumpOneRtt) if !established => Result.Ok(DatagramDelivery.BecameReady),
+            Result.Ok(_) => Result.Ok(DatagramDelivery.Active),
+            Result.Err(PumpError.Transport(e)) => Result.Err(ListenerError.Transport(e)),
+            Result.Err(_) => Result.Ok(DatagramDelivery.Retire),
+        }
+    }
+}
 
 public type ServerListener is {
-    transport:       Heap<dyn UdpTransport>,
-    local_addr:      SocketAddr,
-    tls_config:      Shared<ServerConfig>,
+    transport: RealUdpTransport,
+    credentials: Shared<ServerConfig>,
     transport_params: TransportParams,
-    /// DCID → live connection.
-    connections:     Shared<List<TrackedConnection>>,
-    /// Accept queue — newly-created connections wait here until user
-    /// code pops them via `accept().await`.
-    accept_queue:    Sender<AcceptedConnection>,
-    accept_pop:      Receiver<AcceptedConnection>,
-    /// Max simultaneously-live connections (0 = unbounded).
+    connections: List<TrackedConnection>,
+    pending_accepts: List<AcceptedConnection>,
     max_connections: UInt64,
-    /// Next ephemeral CID seed — per-listener counter combined with
-    /// random bytes for connection IDs we issue to clients.
-    cid_seed:        Shared<AtomicU64>,
 };
 
 implement ServerListener {
+    /// The listener shares its signer and key source. Each connection draws
+    /// its own ServerHello random and obtains a fresh ephemeral key pair.
     pub async fn bind(
         addr: &SocketAddr,
         tls_config: ServerConfig,
         transport_params: TransportParams,
         max_connections: UInt64,
     ) -> Result<ServerListener, ListenerError> {
-        let transport = core.net.quic.transport.abstraction.RealUdpTransport.bind(addr)
-            .await.map_err(|e| ListenerError.Bind(e))?;
-        let local = transport.local_addr();
-        let (tx, rx) = unbounded_channel();
+        let transport = RealUdpTransport.bind(addr).await.map_err(|e| ListenerError.Bind(e))?;
         Result.Ok(ServerListener {
-            transport:       Heap.new(transport) as Heap<dyn UdpTransport>,
-            local_addr:      local,
-            tls_config:      Shared.new(tls_config),
-            transport_params: transport_params,
-            connections:     Shared.new([]),
-            accept_queue:    tx,
-            accept_pop:      rx,
-            max_connections: max_connections,
-            cid_seed:        Shared.new(AtomicU64.new(0_u64)),
+            transport: transport, credentials: Shared.new(tls_config), transport_params: transport_params,
+            connections: [], pending_accepts: [], max_connections: max_connections,
         })
     }
 
-    /// Get the next accepted connection. Runs the demux loop in the
-    /// background via `run_demux`; call that once before `accept()`
-    /// (typically spawned inside an outer nursery).
+    /// Drive the shared socket until a previously unaccepted TLS session is ready.
     pub async fn accept(&mut self) -> Result<AcceptedConnection, ListenerError> {
-        match self.accept_pop.recv().await {
-            Maybe.Some(c) => Result.Ok(c),
-            Maybe.None    => Result.Err(ListenerError.Closed),
-        }
-    }
-
-    /// Run the inbound-demux loop. One datagram at a time:
-    ///  * Parse first-byte header form + version + DCID.
-    ///  * If DCID matches a live connection → forward to its pump.
-    ///  * Else if Initial packet on an unknown DCID → spin up a new
-    ///  pump (subject to max_connections budget).
-    ///  * Else → drop (stateless reset / retry logic goes here).
-    pub async fn run_demux(&self, cancel: &CancellationToken) -> Result<(), ListenerError> {
         loop {
-            if cancel.is_cancelled() { return Result.Err(ListenerError.Closed); }
-            match self.transport.recv().await {
-                Result.Ok(dg) => {
-                    let _ = self.route_datagram(dg).await;
+            while let Maybe.Some(accepted) = self.pending_accepts.pop_front() {
+                if let Maybe.Some(i) = find_connection(&self.connections, &accepted.peer_addr, &accepted.local_cid, false) {
+                    if !self.connections[i].pump.expired(Instant.now()) { return Result.Ok(accepted); }
+                }
+            }
+            self.receive_one().await?;
+        }
+    }
+
+    /// Receive a single UDP datagram and drive its connection on the shared socket.
+    pub async fn receive_one(&mut self) -> Result<(), ListenerError> {
+        match self.transport.recv().await {
+            Result.Ok(dg) => self.route_datagram(dg).await,
+            Result.Err(TransportError.TooLarge(_)) => Result.Ok(()),
+            Result.Err(TransportError.Closed) => Result.Err(ListenerError.Closed),
+            Result.Err(e) => Result.Err(ListenerError.Transport(e)),
+        }
+    }
+
+    /// Continue serving the registered connections. Cancellation interrupts
+    /// an idle receive. Completed sessions remain available to accept().
+    pub async fn run_demux(&mut self, cancel: &CancellationToken) -> Result<(), ListenerError> {
+        loop {
+            select {
+                _ = cancel.cancelled().await => { return Result.Ok(()); },
+                packet = self.transport.recv().await => {
+                    match packet {
+                        Result.Ok(dg) => self.route_datagram(dg).await?,
+                        Result.Err(TransportError.TooLarge(_)) => {},
+                        Result.Err(TransportError.Closed) => return Result.Ok(()),
+                        Result.Err(e) => return Result.Err(ListenerError.Transport(e)),
+                    }
                 },
-                Result.Err(TransportError.Closed) => return Result.Ok(()),
-                Result.Err(e) => return Result.Err(ListenerError.Transport(e)),
             }
         }
     }
 
-    async fn route_datagram(&self, dg: InboundDatagram) -> Result<(), ListenerError> {
-        if dg.bytes().len() < 1 { return Result.Ok(()); }
-        let first_byte = dg.bytes()[0];
-        let is_long = (first_byte & 0x80_u8) != 0_u8;
-
-        // Extract DCID for lookup.
-        let dcid = extract_dcid(dg.bytes(), is_long)?;
-
-        // Dispatch to existing connection.
-        match self.find_connection(&dcid) {
-            Maybe.Some(tracked) => {
-                // Hand the datagram to the pump.
-                // Real impl pushes onto a per-pump inbound channel —
-                // here we document the shape; the pump will pull
-                // via its `try_recv` when it next ticks.
-                let _ = tracked.pump;
-                let _ = dg;
-                return Result.Ok(());
-            },
-            Maybe.None => {},
-        }
-
-        // No matching connection. If this is an Initial long-header
-        // packet, try to open a new connection.
-        if !is_long { return Result.Ok(()); }
-        let type_bits = (first_byte >> 4) & 0x03_u8;
-        let ptype = LongPacketType.from_bits(type_bits);
-        match ptype {
-            LongPacketType.Initial => self.spawn_new_connection(dg).await,
-            _ => Result.Ok(()),     // drop Handshake/0-RTT on unknown DCID
-        }
+    async fn route_datagram(&mut self, dg: InboundDatagram) -> Result<(), ListenerError> {
+        route_on_socket(&self.transport, &self.credentials, &self.transport_params, self.max_connections,
+                        &mut self.connections, &mut self.pending_accepts, dg).await
     }
 
-    fn find_connection(&self, dcid: &ConnectionId) -> Maybe<TrackedConnection> {
-        let conns = self.connections.lock().unwrap_or_else(|p| p.into_inner());
-        let mut i: Int = 0;
-        while i < conns.len() {
-            if conns[i].local_cid.eq(dcid) {
-                return Maybe.Some(conns[i].clone());
-            }
-            i = i + 1;
-        }
-        Maybe.None
-    }
+    public fn local_addr(&self) -> SocketAddr { self.transport.local_addr() }
 
-    async fn spawn_new_connection(
-        &self,
-        dg: InboundDatagram,
-    ) -> Result<(), ListenerError> {
-        // Cap check.
-        let current = self.connections.lock().unwrap_or_else(|p| p.into_inner()).len() as UInt64;
-        if self.max_connections > 0_u64 && current >= self.max_connections {
-            return Result.Err(ListenerError.TooManyConnections(current));
-        }
-
-        let (peer_id, server_tx, server_rx, _) = open_client_initial(dg.bytes())?;
-
-        // Allocate a fresh local (SCID → server-issued CID).
-        let local_cid = self.mint_cid()?;
-
-        // Build server TLS SM + handshake driver.
-        let tls_cfg = self.tls_config.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let server_sm = ServerSm.new(tls_cfg);
-        let handshake = HandshakeDriver.server(server_sm);
-
-        let conn_state = ConnState.initial(QuicRole.ServerEnd, peer_id, local_cid,
-            self.transport_params, server_tx, server_rx, Instant.now());
-
-        // Per-listener pump — writes through our transport; reads go
-        // through a per-connection inbound channel the listener fills
-        // on demux hits. Shim: new_server construction carries
-        // the starting state; real accept path wires the UDP send
-        // through the single shared socket rather than giving each
-        // pump its own transport.
-        let pump_transport = self.transport.clone();
-        let pump = ConnectionPump.new_server(
-            pump_transport,
-            dg.peer_address(),
-            conn_state,
-            handshake,
-        );
-        let pump_shared = Shared.new(pump);
-
-        // Completion channel — pump signals here when handshake completes
-        // or when the connection closes.
-        let (done_tx, done_rx) = unbounded_channel();
-
-        // Register in the DCID table.
-        {
-            let mut conns = self.connections.lock().unwrap_or_else(|p| p.into_inner());
-            conns.push(TrackedConnection {
-                local_cid:  local_cid.clone(),
-                peer_addr:  dg.peer_address(),
-                pump:       pump_shared.clone(),
-                completion: done_tx.clone(),
-            });
-        }
-
-        // Queue for accept() pickup.
-        let accepted = AcceptedConnection {
-            peer_addr:  dg.peer_address(),
-            local_cid:  local_cid,
-            ready:      done_rx,
-            pump:       pump_shared,
+    /// Look up the live state of a connection returned by this listener.
+    public fn connection(&mut self, accepted: &AcceptedConnection) -> Maybe<&mut ConnectionPump> {
+        let i = match find_connection(&self.connections, &accepted.peer_addr, &accepted.local_cid, false) {
+            Maybe.Some(i) => i, Maybe.None => return Maybe.None,
         };
-        let _ = self.accept_queue.send(accepted).await;
-
-        // Forward the first datagram to the new pump (it will seed
-        // the handshake). In the real implementation this goes onto
-        // the pump's inbound channel; here we document intent via a
-        // direct process call on the pump's shared handle.
-        let _ = dg;
-
-        Result.Ok(())
+        if self.connections[i].pump.expired(Instant.now()) { return Maybe.None; }
+        Maybe.Some(&mut self.connections[i].pump)
     }
 
-    fn mint_cid(&self) -> Result<ConnectionId, ListenerError> {
-        let id = self.cid_seed.get().fetch_add(1_u64, MemoryOrdering.Relaxed);
-
-        // 8-byte CID: 2 bytes seed + 6 bytes random.
-        let mut bytes: [Byte; 8] = [0_u8; 8];
-        bytes[0] = ((id >> 8) & 0xFF_u64) as Byte;
-        bytes[1] = (id & 0xFF_u64) as Byte;
-        let mut rnd: [Byte; 6] = [0_u8; 6];
-        fill_secure_array<6>(&mut rnd);
-        let mut i: Int = 0;
-        while i < 6 { bytes[2 + i] = rnd[i]; i = i + 1; }
-
-        match ConnectionId.from_bytes(&bytes) {
-            Result.Ok(cid) => Result.Ok(cid),
-            Result.Err(_) => Result.Err(ListenerError.MalformedInitial(Text.from("invalid local connection ID"))),
-        }
-    }
-
-    public fn local_addr(&self) -> SocketAddr { self.local_addr.clone() }
-
-    pub async fn close(&self) -> Result<(), ListenerError> {
-        // Close all tracked connections + drop the UDP socket.
-        let conns = self.connections.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let mut i: Int = 0;
-        while i < conns.len() { i = i + 1; }    // per-pump close hook lives inside ConnectionPump
-        self.transport.close().await.map_err(|e| ListenerError.Transport(e))?;
+    /// Consume the listener and release its sole UDP endpoint and all its pumps.
+    pub async fn close(self) -> Result<(), ListenerError> {
+        drop(self);
         Result.Ok(())
     }
 }
 
-// =============================================================================
-// Helpers
-// =============================================================================
-
-fn extract_dcid(data: &[Byte], is_long: Bool) -> Result<ConnectionId, ListenerError> {
-    if is_long {
-        // Long header: version(4) | DCID-len(1) | DCID(0..=20)
-        if data.len() < 6 {
-            return Result.Err(ListenerError.MalformedInitial(Text.from("short datagram")));
-        }
-        let dcid_len = data[5] as Int;
-        if dcid_len > MAX_CID_LEN || 6 + dcid_len > data.len() {
-            return Result.Err(ListenerError.MalformedInitial(Text.from("invalid DCID length")));
-        }
-        let mut cid: List<Byte> = [];
-        let mut i: Int = 0;
-        while i < dcid_len { cid.push(data[6 + i]); i = i + 1; }
-        ConnectionId.from_bytes(cid.as_slice())
-            .map_err(|_| ListenerError.MalformedInitial(Text.from("CID construct")))
-    } else {
-        // Short header — DCID length known to the server from its
-        // issued CIDs. Without knowing the expected length we peek
-        // at the min CID length currently issued (8 bytes default).
-        // Real impl consults the CID table to pick the right length;
-        // here we use 8 as the convention.
-        let dcid_len: Int = 8;
-        if data.len() < 1 + dcid_len {
-            return Result.Err(ListenerError.MalformedInitial(Text.from("short dgram")));
-        }
-        let mut cid: List<Byte> = [];
-        let mut i: Int = 0;
-        while i < dcid_len { cid.push(data[1 + i]); i = i + 1; }
-        ConnectionId.from_bytes(cid.as_slice())
-            .map_err(|_| ListenerError.MalformedInitial(Text.from("CID construct")))
+async fn route_on_socket(transport: &RealUdpTransport, credentials: &Shared<ServerConfig>,
+                         params: &TransportParams, capacity: UInt64, entries: &mut List<TrackedConnection>,
+                         pending: &mut List<AcceptedConnection>, dg: InboundDatagram) -> Result<(), ListenerError> {
+    match select_route(transport.local_addr(), credentials, params, capacity, entries, dg)? {
+        Maybe.Some(route) => deliver(transport, entries, pending, route).await,
+        Maybe.None => Result.Ok(()),
     }
+}
+
+/// Authenticate a new Initial before registering its state. The pump receives
+/// the already-opened first packet together with the rest of the datagram.
+fn select_route(local: SocketAddr, credentials: &Shared<ServerConfig>, params: &TransportParams,
+                capacity: UInt64, entries: &mut List<TrackedConnection>,
+                dg: InboundDatagram) -> Result<Maybe<RoutedDatagram>, ListenerError> {
+    let wire = dg.bytes();
+    let peer = dg.peer_address();
+    if wire.len() == 0 { return Result.Ok(Maybe.None); }
+    let first = wire[0];
+    let long = (first & 0x80_u8) != 0_u8;
+    let dcid = match extract_dcid(wire, long) {
+        Result.Ok(cid) => cid, Result.Err(_) => return Result.Ok(Maybe.None),
+    };
+    let initial = (first & 0xf0_u8) == 0xc0_u8;
+    if initial && wire.len() < 1200 { return Result.Ok(Maybe.None); }
+    let now = Instant.now();
+    let live = retire_expired(entries, now);
+    if let Maybe.Some(slot) = find_connection(entries, &peer, &dcid, initial) {
+        return Result.Ok(Maybe.Some(RoutedDatagram { slot: slot, datagram: dg, first: Maybe.None }));
+    }
+    if !initial || dcid.len() < 8 { return Result.Ok(Maybe.None); }
+    if capacity > 0_u64 && live as UInt64 >= capacity { return Result.Ok(Maybe.None); }
+    let (peer_id, tx, rx, first_packet) = match open_client_initial(wire) {
+        Result.Ok(info) => info, Result.Err(_) => return Result.Ok(Maybe.None),
+    };
+    let local_cid = mint_cid(entries, &dcid)?;
+    let state = ConnState.initial(QuicRole.ServerEnd, peer_id, local_cid, *params, tx, rx, now);
+    let handshake = HandshakeDriver.server(ServerSm.new_session(credentials.clone()));
+    let pump = ConnectionPump.new_server(local, peer, state, handshake, params.local_idle_timeout_ms(), now);
+    let route = ConnectionRoute { original_dcid: dcid, local_cid: local_cid, peer: peer };
+    entries.push(TrackedConnection { route: route, pump: pump });
+    Result.Ok(Maybe.Some(RoutedDatagram { slot: live, datagram: dg, first: Maybe.Some(first_packet) }))
+}
+
+fn mint_cid(entries: &List<TrackedConnection>, original: &ConnectionId) -> Result<ConnectionId, ListenerError> {
+    loop {
+        let mut bytes: [Byte; 8] = [0_u8; 8];
+        fill_secure_array<8>(&mut bytes);
+        let cid = match ConnectionId.from_bytes(&bytes[..]) {
+            Result.Ok(c) => c, Result.Err(_) => return Result.Err(ListenerError.MalformedInitial("invalid local connection ID")),
+        };
+        if cid.eq(original) { continue; }
+        let mut i = 0;
+        while i < entries.len() {
+            if entries[i].route.local_cid.eq(&cid) || entries[i].route.original_dcid.eq(&cid) { break; }
+            i = i + 1;
+        }
+        if i == entries.len() { return Result.Ok(cid); }
+    }
+}
+
+fn find_connection(entries: &List<TrackedConnection>, peer: &SocketAddr, cid: &ConnectionId, initial: Bool) -> Maybe<Int> {
+    let mut i = 0;
+    while i < entries.len() {
+        let entry = &entries[i];
+        if entry.route.matches(peer, cid, initial, entry.pump.phase()) {
+            return Maybe.Some(i);
+        }
+        i = i + 1;
+    }
+    Maybe.None
+}
+
+fn retire_expired(entries: &mut List<TrackedConnection>, now: Instant) -> Int {
+    let mut i = entries.len();
+    while i > 0 {
+        i = i - 1;
+        if entries[i].pump.expired(now) { let _ = entries.swap_remove(i); }
+    }
+    entries.len()
+}
+
+async fn deliver(transport: &RealUdpTransport, entries: &mut List<TrackedConnection>,
+                 pending: &mut List<AcceptedConnection>, route: RoutedDatagram) -> Result<(), ListenerError> {
+    let RoutedDatagram { slot, datagram, first } = route;
+    let ready = AcceptedConnection { local_cid: entries[slot].route.local_cid, peer_addr: entries[slot].route.peer };
+    match entries[slot].receive(transport, datagram, first).await {
+        Result.Ok(DatagramDelivery.Active) => Result.Ok(()),
+        Result.Ok(DatagramDelivery.BecameReady) => { pending.push(ready); Result.Ok(()) },
+        Result.Ok(DatagramDelivery.Retire) => { let _ = entries.swap_remove(slot); Result.Ok(()) },
+        Result.Err(e) => { let _ = entries.swap_remove(slot); Result.Err(e) },
+    }
+}
+
+fn extract_dcid(data: &[Byte], long: Bool) -> Result<ConnectionId, ListenerError> {
+    let (start, len) = if long {
+        if data.len() < 6 { return Result.Err(ListenerError.MalformedInitial("short long header")); }
+        (6, data[5] as Int)
+    } else {
+        (1, 8)
+    };
+    if len > MAX_CID_LEN || start + len > data.len() {
+        return Result.Err(ListenerError.MalformedInitial("invalid destination connection ID length"));
+    }
+    ConnectionId.from_bytes(data[start..start + len])
+        .map_err(|_| ListenerError.MalformedInitial("invalid destination connection ID"))
 }
 
 /// Check the first packet before minting a server CID or allocating a TLS session.

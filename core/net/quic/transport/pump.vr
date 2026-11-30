@@ -62,7 +62,7 @@ mount core.net.quic.packet.{LongPacketType};
 mount core.net.quic.recovery.{PnSpaceKind};
 mount core.net.quic.error.{QuicError};
 mount core.net.quic.path.{QuicPath, PathManager};
-mount core.net.quic.connection_sm.{ConnState};
+mount core.net.quic.connection_sm.{ConnState, QuicSpaceKeys};
 mount core.net.quic.connection_sm.rx.{InboundPacket};
 mount core.net.quic.connection_sm.dispatch.{DispatchOutcome};
 mount core.net.quic.connection_sm.handshake_driver.{HandshakeDriver, HandshakeOutput};
@@ -135,12 +135,9 @@ implement Eq for PumpError {}
 // ConnectionPump
 // =============================================================================
 
-/// The pump owns the transport + connection state + handshake driver +
-/// path manager. It runs as a nursery-scoped async task; cancellation
-/// is honoured via `CancellationToken` per the structured-concurrency
-/// discipline.
+/// The pump owns one connection. Its driver supplies the socket that sends
+/// its packets; a listener can drive many pumps through a single endpoint.
 public type ConnectionPump is {
-    transport:        Heap<dyn UdpTransport>,
     peer_addr:        SocketAddr,
     connection:       ConnState,
     handshake:        HandshakeDriver,
@@ -174,16 +171,14 @@ public type PumpPhase is PumpInitial | PumpHandshake | PumpOneRtt | PumpClosing 
 
 implement ConnectionPump {
     public fn new_client(
-        transport: Heap<dyn UdpTransport>,
+        local: SocketAddr,
         peer_addr: SocketAddr,
         connection: ConnState,
         handshake: HandshakeDriver,
     ) -> ConnectionPump {
-        let local = transport.local_addr();
         // The three-times amplification budget applies to an unvalidated server address.
-        let path = QuicPath.new(local, peer_addr.clone(), true);
+        let path = QuicPath.new(local, peer_addr, true);
         ConnectionPump {
-            transport:       transport,
             peer_addr:       peer_addr,
             connection:      connection,
             handshake:       handshake,
@@ -200,17 +195,17 @@ implement ConnectionPump {
     }
 
     public fn new_server(
-        transport: Heap<dyn UdpTransport>,
+        local: SocketAddr,
         peer_addr: SocketAddr,
         connection: ConnState,
         handshake: HandshakeDriver,
+        local_idle_ms: UInt64,
+        now: Instant,
     ) -> ConnectionPump {
-        let local = transport.local_addr();
         // Server starts unvalidated — enforces RFC 9000 §21.1.1.3
         // anti-amplification until peer echoes a PATH_RESPONSE.
-        let path  = QuicPath.new(local, peer_addr.clone(), false);
+        let path  = QuicPath.new(local, peer_addr, false);
         ConnectionPump {
-            transport:       transport,
             peer_addr:       peer_addr,
             connection:      connection,
             handshake:       handshake,
@@ -222,7 +217,7 @@ implement ConnectionPump {
             pacing_next_ok:  Maybe.None,
             pending:         [List<QuicFrame>.new(), List<QuicFrame>.new(), List<QuicFrame>.new()],
             ack_due:         [false; 3],
-            idle:            Maybe.None,
+            idle:            Maybe.Some(IdleTimeoutTracker.new(local_idle_ms, 0_u64, now)),
         }
     }
 
@@ -237,122 +232,115 @@ implement ConnectionPump {
         self.idle = Maybe.Some(IdleTimeoutTracker.new(local_max_ms, peer_max_ms, now));
     }
 
-    /// Run the pump until the connection closes or the cancellation
-    /// token fires. Server + client use the same loop; role-specific
-    /// behaviour is already baked into the inner HandshakeDriver.
-    pub async fn run(&mut self, cancel: &CancellationToken) -> Result<(), PumpError> {
+    /// Drive a dedicated endpoint until cancellation or draining. The
+    /// server listener instead supplies each pump's already-routed datagrams.
+    pub async fn run<T: UdpTransport>(&mut self, transport: &T, cancel: &CancellationToken) -> Result<(), PumpError> {
         loop {
-            if cancel.is_cancelled() { return Result.Err(PumpError.Cancelled); }
-
-            // 1. Drain inbound.
-            self.drain_inbound_once().await?;
-
-            // 2. Timer check.
-            let now = Instant.now();
-            self.check_timers(now.clone())?;
-
-            // 2b. RFC 9000 §10.1 idle-timeout tick. When the tracker
-            // expires, the spec (§10.2) allows silent close — we
-            // move to Draining with a zero-duration drain expiry so
-            // the outer loop terminates on the next iteration.
-            match &self.idle {
-                Maybe.Some(tracker) => match tracker.tick(now.clone()) {
-                    IdleTickResult.Expired => {
-                        self.phase_tag = PumpPhase.PumpDraining;
-                        self.connection.start_draining(now);
-                    },
-                    IdleTickResult.Active(_) => {},
+            self.tick(transport, Instant.now()).await?;
+            if self.is_drained(Instant.now()) { return Result.Ok(()); }
+            select {
+                _ = cancel.cancelled().await => { return Result.Err(PumpError.Cancelled); },
+                packet = transport.recv().await => {
+                    match packet {
+                        Result.Ok(dg) => { let _ = self.process_datagram(dg, Maybe.None)?; },
+                        Result.Err(TransportError.TooLarge(_)) => {},
+                        Result.Err(e) => return Result.Err(PumpError.Transport(e)),
+                    }
                 },
-                Maybe.None => {},
             }
-
-            // 3. Drain outbound (accumulate + send).
-            self.drain_outbound(now).await?;
-
-            // 4. Phase promotion bookkeeping.
-            self.check_handshake_progress()?;
-
-            // Terminate when the connection reaches Closing/Draining
-            // and the idle timer expired.
-            match self.phase_tag {
-                PumpPhase.PumpDraining => {
-                    if self.connection.drain_complete(Instant.now()) { return Result.Ok(()); }
-                },
-                _ => {},
-            }
-
-            // Yield so other tasks get a chance (real impl suspends on
-            // readable / writable notification from the reactor).
-            core.async.yield_now().await;
         }
     }
 
-    // ==================== step 1: inbound ====================
+    pub(in core.net.quic) async fn tick<T: UdpTransport>(&mut self, transport: &T, now: Instant) -> Result<(), PumpError> {
+        self.check_timers(now.clone())?;
 
-    async fn drain_inbound_once(&mut self) -> Result<(), PumpError> {
-        // Non-blocking attempt — if nothing queued, return without
-        // parking. Real reactors expose a `poll_recv` path; here we
-        // fall back to a short-timeout recv that the SimUdpTransport
-        // responds to immediately.
-        match self.try_recv().await {
-            Maybe.Some(Result.Ok(dg)) => {
-                path_control.on_inbound_bytes(&mut self.paths, dg.bytes().len() as UInt64);
-                self.process_datagram(&dg)?;
+        // 2b. RFC 9000 §10.1 idle-timeout tick. When the tracker
+        // expires, the spec (§10.2) allows silent close — we
+        // move to Draining with a zero-duration drain expiry so
+        // the outer loop terminates on the next iteration.
+        match &self.idle {
+            Maybe.Some(tracker) => match tracker.tick(now.clone()) {
+                IdleTickResult.Expired => {
+                    self.phase_tag = PumpPhase.PumpDraining;
+                    self.connection.start_draining(now);
+                },
+                IdleTickResult.Active(_) => {},
             },
-            Maybe.Some(Result.Err(e)) => return Result.Err(PumpError.Transport(e)),
-            Maybe.None => {},   // nothing to do
+            Maybe.None => {},
         }
+
+        // 3. Drain outbound (accumulate + send).
+        self.drain_outbound(transport, now).await?;
+
+        // 4. Phase promotion bookkeeping.
+        self.check_handshake_progress()?;
+
         Result.Ok(())
     }
 
-    async fn try_recv(&self) -> Maybe<Result<InboundDatagram, TransportError>> {
-        // Minimal try-recv shim — calls recv with a zero-duration
-        // timeout. In a full reactor this goes through
-        // `transport.poll_recv`.
-        match self.transport.recv().await {
-            Result.Ok(dg) => Maybe.Some(Result.Ok(dg)),
-            Result.Err(TransportError.WouldBlock) => Maybe.None,
-            Result.Err(e) => Maybe.Some(Result.Err(e)),
+    /// Open and service this connection's datagram before exposing its new
+    /// phase. An unusable packet cannot advance an expired connection.
+    pub(in core.net.quic) async fn receive<T: UdpTransport>(&mut self, transport: &T,
+        dg: InboundDatagram, first: Maybe<InboundPacket>) -> Result<PumpPhase, PumpError> {
+        let now = Instant.now();
+        if self.expired(now) { return Result.Ok(PumpPhase.PumpDraining); }
+        if self.process_datagram(dg, first)? { self.tick(transport, now).await?; }
+        Result.Ok(self.phase_tag)
+    }
+
+    pub(in core.net.quic) fn expired(&self, now: Instant) -> Bool {
+        match &self.idle {
+            Maybe.Some(timer) => timer.tick(now) is IdleTickResult.Expired,
+            Maybe.None => false,
         }
     }
 
-    pub(in core.net.quic) fn process_datagram(&mut self, dg: &InboundDatagram) -> Result<(), PumpError> {
-        let mut offset: Int = 0;
-        while offset < dg.bytes().len() {
-            let packet = match self.connection.open_packet(dg.bytes()[offset..]) {
-                Result.Ok(Maybe.Some(p)) => p,
-                _ => break,
+    pub(in core.net.quic) fn is_drained(&self, now: Instant) -> Bool {
+        match self.phase_tag {
+            PumpPhase.PumpDraining => self.connection.drain_complete(now),
+            _ => false,
+        }
+    }
+
+    /// A datagram contributes amplification credit only once, after at
+    /// least one protected packet for this connection has been opened.
+    pub(in core.net.quic) fn process_datagram(&mut self, dg: InboundDatagram, mut first: Maybe<InboundPacket>) -> Result<Bool, PumpError> {
+        let data = dg.bytes();
+        let mut offset = 0;
+        while offset < data.len() {
+            let packet = match first.take() {
+                Maybe.Some(p) => p,
+                Maybe.None => match self.connection.open_packet(data[offset..]) {
+                    Result.Ok(Maybe.Some(p)) => p, _ => break,
+                },
             };
-            offset = offset + self.handle_inbound_packet(packet)?;
+            let consumed = packet.consumed();
+            if consumed <= 0 || consumed > data.len() - offset { break; }
+            let (space, pn, frames) = match packet {
+                InboundPacket.Long(p) => {
+                    let space = match p.packet_type() {
+                        LongPacketType.Initial => PnSpaceKind.Initial,
+                        LongPacketType.Handshake => PnSpaceKind.Handshake,
+                        _ => break,
+                    };
+                    (space, p.packet_number(), decode_all_frames(p.payload()))
+                },
+                InboundPacket.Short(p) =>
+                    (PnSpaceKind.Application, p.packet_number(), decode_all_frames(p.payload())),
+                InboundPacket.VersionNegotiation { .. } => break,
+            };
+            let frames = match frames {
+                Result.Ok(f) => f,
+                Result.Err(_) => return Result.Err(PumpError.QuicFrame("decode frames")),
+            };
+            self.accept_frames(space, pn, frames)?;
+            offset = offset + consumed;
         }
-        Result.Ok(())
+        if offset > 0 { path_control.on_inbound_bytes(&mut self.paths, data.len() as UInt64); }
+        Result.Ok(offset > 0)
     }
 
-    fn pn_space_for_long(&self, ptype: &LongPacketType) -> PnSpaceKind {
-        match ptype {
-            LongPacketType.Initial   => PnSpaceKind.Initial,
-            LongPacketType.Handshake => PnSpaceKind.Handshake,
-            _ => PnSpaceKind.Application,
-        }
-    }
-
-    fn handle_inbound_packet(&mut self, packet: InboundPacket) -> Result<Int, PumpError> {
-        let consumed = packet.consumed();
-        match packet {
-            InboundPacket.Long(p) => {
-                let space = self.pn_space_for_long(p.packet_type());
-                self.accept_frames(space, p.packet_number(), p.payload(), p.consumed())
-            },
-            InboundPacket.Short(p) => self.accept_frames(PnSpaceKind.Application, p.packet_number(),
-                                                        p.payload(), p.consumed()),
-            InboundPacket.VersionNegotiation { .. } => Result.Ok(consumed),
-        }
-    }
-
-    fn accept_frames(&mut self, space: PnSpaceKind, pn: UInt64, payload: &[Byte], consumed: Int) -> Result<Int, PumpError> {
-        let frames = match decode_all_frames(payload) {
-            Result.Ok(f) => f, Result.Err(_) => return Result.Err(PumpError.QuicFrame(Text.from("decode frames"))),
-        };
+    fn accept_frames(&mut self, space: PnSpaceKind, pn: UInt64, frames: List<QuicFrame>) -> Result<(), PumpError> {
         let ack_eliciting = any_ack_eliciting(&frames);
         let now = Instant.now();
         let outcome = match self.connection.process_received(&frames, space, pn, now) {
@@ -361,7 +349,7 @@ implement ConnectionPump {
         if ack_eliciting { self.ack_due[space.as_index()] = true; }
         self.absorb_dispatch(space, outcome)?;
         match &mut self.idle { Maybe.Some(t) => t.on_packet_received(now, ack_eliciting), Maybe.None => {} }
-        Result.Ok(consumed)
+        Result.Ok(())
     }
 
     fn absorb_dispatch(&mut self, space: PnSpaceKind, mut outcome: DispatchOutcome) -> Result<(), PumpError> {
@@ -386,7 +374,7 @@ implement ConnectionPump {
 
     // ==================== step 3: outbound ====================
 
-    async fn drain_outbound(&mut self, now: Instant) -> Result<(), PumpError> {
+    async fn drain_outbound<T: UdpTransport>(&mut self, transport: &T, now: Instant) -> Result<(), PumpError> {
         // RFC 9002 §7.7 — pacer's target rate tracks the CC's current
         // pacing estimate. Refresh once per drain; the bucket refill
         // inside `Pacer.check/on_packet_sent` handles sub-tick accuracy.
@@ -415,7 +403,7 @@ implement ConnectionPump {
                 }
             }
             if !frames.is_empty() {
-                match self.send_packet_in_space(space, frames, now).await? {
+                match self.send_packet_in_space(transport, space, frames, now).await? {
                     Maybe.Some(mut deferred) => {
                         if included_ack { let _ = deferred.pop(); }
                         self.pending[i] = deferred;
@@ -432,8 +420,9 @@ implement ConnectionPump {
         path_control.gate_outbound(self.paths.active(), size) >= size
     }
 
-    async fn send_packet_in_space(
+    async fn send_packet_in_space<T: UdpTransport>(
         &mut self,
+        transport: &T,
         space: PnSpaceKind,
         frames: List<QuicFrame>,
         now: Instant,
@@ -466,7 +455,7 @@ implement ConnectionPump {
         self.pacing_next_ok = Maybe.None;
 
         // Charge recovery, pacing and amplification only after transport acceptance.
-        match self.transport.send(wire.as_slice(), &self.peer_addr, EcnCodepoint.NotEct).await {
+        match transport.send(wire.as_slice(), &self.peer_addr, EcnCodepoint.NotEct).await {
             Result.Ok(()) => {}, Result.Err(e) => return Result.Err(PumpError.Transport(e)),
         }
         let tx_ack_eliciting = any_ack_eliciting(&frames);
@@ -492,22 +481,12 @@ implement ConnectionPump {
             PumpPhase.PumpOneRtt | PumpPhase.PumpClosing | PumpPhase.PumpDraining => return Result.Ok(()),
             _ => {},
         }
-        let (suite, tx, rx) = match self.handshake.completion() {
-            Maybe.Some(HandshakeOutput.ClientHandshakeOutput(c)) => {
-                let (client, server) = c.application_traffic();
-                (c.negotiated_suite(), client, server)
-            },
-            Maybe.Some(HandshakeOutput.ServerHandshakeOutput(c)) => {
-                let (client, server) = c.application_traffic();
-                (c.negotiated_suite(), server, client)
-            },
+        let (hash, aead, tx, rx) = match self.handshake.completion() {
+            Maybe.Some(output) => application_packet_keys(output)?,
             Maybe.None => return Result.Ok(()),
         };
-        let aead = suite.aead_kind();
-        let tx_keys = match derive_space_keys(tx, &aead) { Result.Ok(k) => k, Result.Err(_) => return Result.Err(PumpError.Crypto(Text.from("derive application sending keys"))) };
-        let rx_keys = match derive_space_keys(rx, &aead) { Result.Ok(k) => k, Result.Err(_) => return Result.Err(PumpError.Crypto(Text.from("derive application receiving keys"))) };
-        self.connection.install_application_keys(tx_keys, rx_keys);
-        self.negotiated_hash = Maybe.Some(suite.hash_kind());
+        self.connection.install_application_keys(tx, rx);
+        self.negotiated_hash = Maybe.Some(hash);
         self.negotiated_aead = Maybe.Some(aead);
         self.phase_tag = PumpPhase.PumpOneRtt;
         Result.Ok(())
@@ -515,8 +494,25 @@ implement ConnectionPump {
 
     // ==================== accessors ====================
 
-    public fn phase(&self) -> PumpPhase { self.phase_tag.clone() }
-    public fn peer_addr(&self) -> SocketAddr { self.peer_addr.clone() }
+    public fn phase(&self) -> PumpPhase { self.phase_tag }
+    public fn peer_addr(&self) -> SocketAddr { self.peer_addr }
+}
+
+fn application_packet_keys(output: &HandshakeOutput) -> Result<(HashKind, AeadKind, QuicSpaceKeys, QuicSpaceKeys), PumpError> {
+    let (suite, tx, rx) = match output {
+        HandshakeOutput.ClientHandshakeOutput(c) => {
+            let (client, server) = c.application_traffic();
+            (c.negotiated_suite(), client, server)
+        },
+        HandshakeOutput.ServerHandshakeOutput(c) => {
+            let (client, server) = c.application_traffic();
+            (c.negotiated_suite(), server, client)
+        },
+    };
+    let aead = suite.aead_kind();
+    let tx_keys = derive_space_keys(tx, &aead).map_err(|_| PumpError.Crypto("derive application sending keys"))?;
+    let rx_keys = derive_space_keys(rx, &aead).map_err(|_| PumpError.Crypto("derive application receiving keys"))?;
+    Result.Ok((suite.hash_kind(), aead, tx_keys, rx_keys))
 }
 
 fn any_ack_eliciting(frames: &List<QuicFrame>) -> Bool {
