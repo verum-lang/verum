@@ -264,13 +264,11 @@ impl VbcCodegen {
         &self, function: &super::FunctionInfo, descriptor: &crate::module::FunctionDescriptor,
         bindings: &mut crate::mono::TypeSubstitution,
     ) -> Maybe<()> {
-        use super::{constructor_types::fully_bound, formal_parameters::DeclarationTypeScope};
-        use verum_ast::ty::{GenericParamKind, TypeBoundKind};
+        use super::formal_parameters::DeclarationTypeScope;
         let Some(roster) = self.callable_generic_roster(function) else { return Some(()); };
         let scope = self.callable_owner_generic_scope(function, descriptor)?;
         let retained: List<_> = roster.iter().filter(|parameter|
             parameter.witness_slot.is_some_and(|id| scope.get(&parameter.name) == Some(&id.0))).collect();
-        let ids: List<_> = scope.values().copied().map(crate::types::TypeParamId).collect();
         let owner = match descriptor.origin_module {
             Some(id) => self.ctx.strings.get(id.0 as usize)?.as_str(),
             None => self.config.module_name.as_str(),
@@ -279,18 +277,43 @@ impl VbcCodegen {
             super::ImplReceiverWitness { ty: ty.clone(), semantic: true });
         let empty = super::source_substitution::SourceTypeSubstitution::default();
         let declaration = DeclarationTypeScope { owner, substitution: &empty, receiver: receiver.as_ref() };
-        for parameter in retained {
+        self.bind_associated_equations(retained, None, &scope, &declaration, bindings)
+    }
+
+    fn bind_associated_equations<'a>(
+        &self, parameters: impl IntoIterator<Item = &'a super::impl_generic_rosters::DeclaredGenericParameter>,
+        where_clause: Option<&'a verum_ast::ty::WhereClause>,
+        scope: &std::collections::HashMap<String, u16>, declaration: &super::formal_parameters::DeclarationTypeScope<'_>,
+        bindings: &mut crate::mono::TypeSubstitution,
+    ) -> Maybe<()> {
+        use super::constructor_types::fully_bound;
+        use verum_ast::ty::{GenericParamKind, TypeBoundKind, WherePredicateKind};
+        let equation = |bound: &'a verum_ast::ty::TypeBound| match &bound.kind {
+            TypeBoundKind::GenericProtocol(ty) if matches!(&ty.kind, verum_ast::TypeKind::Generic { args, .. }
+                if args.iter().any(|arg| matches!(arg, verum_ast::GenericArg::Binding(_)))) => Some(ty),
+            _ => None,
+        };
+        let ids: List<_> = scope.values().copied().map(crate::types::TypeParamId).collect();
+        let mut premises = List::new();
+        for parameter in parameters {
             let Some(source) = parameter.source.as_deref() else { continue; };
             let GenericParamKind::Type { bounds, .. } = &source.kind else { continue; };
             let Some(id) = parameter.witness_slot else { continue; };
-            let Some(subject) = bindings.get(id).cloned() else { continue; };
-            for bound in bounds {
-                let TypeBoundKind::GenericProtocol(ty) = &bound.kind else { continue; };
-                if !matches!(&ty.kind, verum_ast::TypeKind::Generic { args, .. }
-                    if args.iter().any(|arg| matches!(arg, verum_ast::GenericArg::Binding(_))))
-                { continue; }
+            premises.extend(bounds.iter().filter_map(equation).map(|bound| (TypeRef::Generic(id), bound)));
+        }
+        for predicate in where_clause.into_iter().flat_map(|clause| &clause.predicates) {
+            if let WherePredicateKind::Type { ty, bounds } = &predicate.kind {
+                for bound in bounds.iter().filter_map(equation) {
+                    let subject = self.semantic_formal_type_in_declaration(ty, scope, &ids, &Default::default(), declaration)?;
+                    premises.push((subject, bound));
+                }
+            }
+        }
+        for (formal_subject, ty) in premises {
+            if fully_bound(&formal_subject, bindings) {
+                let subject = bindings.apply(&formal_subject).ok()?;
                 let required = self.declaration_protocol_bound(
-                    ty, &TypeRef::Generic(id), &scope, &ids, &declaration)?;
+                    ty, &formal_subject, scope, &ids, declaration)?;
                 if !fully_bound(&required.application, bindings) { continue; }
                 let application = bindings.apply(&required.application).ok()?;
                 for (member, formal) in required.associated {
@@ -300,6 +323,53 @@ impl VbcCodegen {
             }
         }
         Some(())
+    }
+
+    /// Bounds written on a method use its own telescope. They can distinguish
+    /// otherwise identical operands, such as Iterator<Item = Char> and Iterator<Item = Text>.
+    pub(super) fn bind_overloaded_method_equations(
+        &self, function: &super::FunctionInfo, row: &crate::types::ProtocolImpl,
+        bindings: &mut crate::mono::TypeSubstitution,
+    ) -> Maybe<()> {
+        let descriptor = self.declared_callable_descriptors.get(&function.id)?;
+        let source = descriptor.source_signature.as_ref()?;
+        if source.generics.is_empty() && source.generic_where_clause.is_none() { return Some(()); }
+        let locals = Self::descriptor_generic_roster(descriptor, |id| self.ctx.strings.get(id.0 as usize).map(String::as_str))?;
+        let mut scope = self.callable_owner_generic_scope(function, descriptor)?;
+        for parameter in &locals {
+            if let Some(slot) = parameter.witness_slot { scope.insert(parameter.name.clone(), slot.0); }
+        }
+        let mut substitution = super::source_substitution::SourceTypeSubstitution::default();
+        let owner = if let Some(protocol) = self.default_method_protocols.get(&function.id) {
+            let declaration = self.type_by_id(*protocol)?;
+            let arguments = &row.application.as_ref()?.arguments;
+            if *protocol != TypeId(row.protocol.0) || declaration.type_params.len() != arguments.len() { return None; }
+            for (parameter, ty) in declaration.type_params.iter().zip(arguments) {
+                substitution.insert(self.ctx.strings.get(parameter.name.0 as usize)?.clone(),
+                    super::ImplReceiverWitness { ty: ty.clone(), semantic: true });
+            }
+            substitution = substitution.for_function(source);
+            self.ctx.strings.get(declaration.origin_module?.0 as usize)?.as_str()
+        } else {
+            row.source_implementation.as_ref()?.origin_module()
+        };
+        let receiver = descriptor.source_receiver.as_ref().map(|ty| super::ImplReceiverWitness { ty: ty.clone(), semantic: true });
+        let declaration = super::formal_parameters::DeclarationTypeScope { owner, substitution: &substitution, receiver: receiver.as_ref() };
+        self.bind_associated_equations(&locals, source.generic_where_clause.as_ref(), &scope, &declaration, bindings)
+    }
+
+    pub(super) fn forward_protocol_method_output(
+        &self, function: &super::FunctionInfo, row: &crate::types::ProtocolImpl,
+        arguments: &[TypeRef], receiver: &TypeRef, call: MethodCall<'_>,
+    ) -> Maybe<TypeRef> {
+        let declaration = self.declared_callable_descriptors.get(&function.id)?.source_signature.as_ref()?;
+        if declaration.return_type.is_some() || !function.has_source_body || declaration.is_generator
+            || !declaration.contexts.is_empty() || declaration.throws_clause.is_some() { return None; }
+        let protocol = TypeId(row.protocol.0);
+        let application = TypeRef::instantiated(protocol, arguments.to_vec());
+        let member = self.protocol_method(List::from_single(application.into()), declaration.name.as_str(),
+            call.operands.len(), Receiver::Instance(receiver, call))?.ok()?;
+        (member.owner == protocol && row.methods.get(member.slot as usize) == Some(&function.id.0)).then_some(member.output)
     }
 
     pub(super) fn bound_member_owner(

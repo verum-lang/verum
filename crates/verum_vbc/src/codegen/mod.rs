@@ -1284,7 +1284,7 @@ pub struct VbcCodegen {
     /// Each body carries its concrete receiver and the lexical owner of its source.
     pending_default_methods: Vec<(FunctionId, DeferredDefaultMethod)>,
     /// Entries left open until all explicit overrides and defaults have registered.
-    pending_protocol_method_slots: HashMap<verum_ast::source_implementation::AssociatedImplementationSource, Vec<(usize, String, TypeRef)>>,
+    pending_protocol_method_slots: HashMap<verum_ast::source_implementation::AssociatedImplementationSource, (Option<[u8; 32]>, Vec<(usize, String, TypeRef)>)>,
     /// Predicate lowering uses its retained lexical owner, never caller names.
     refinement_scope_active: bool,
     /// T0701 (default-steals-slot class): default-method
@@ -3664,7 +3664,7 @@ impl VbcCodegen {
                     _ => None,
                 }) {
                     let full_method_name = self.source_impl_method_key(type_name, body_func.name.name.as_str());
-                    if blanket_row.is_none() && self.impl_method_for_receiver(&full_method_name, &receiver.ty).is_some() {
+                    if blanket_row.is_none() && self.impl_method_for_receiver(&full_method_name, &receiver.ty, None).is_some() {
                         continue;
                     }
                     // T0701: deferred like the plain default-method
@@ -3728,11 +3728,6 @@ impl VbcCodegen {
                 let application = std::sync::Arc::new(application);
                 for (method_name, default_func) in sorted_methods {
                     if overrides.contains(method_name) {
-                        continue;
-                    }
-
-                    let full_method_name = self.source_impl_method_key(type_name, method_name);
-                    if blanket_row.is_none() && self.impl_method_for_receiver(&full_method_name, &receiver.ty).is_some() {
                         continue;
                     }
 
@@ -3919,7 +3914,8 @@ impl VbcCodegen {
         deferred.sort_by_key(|method| method.blanket_row.is_some());
         let mut direct = HashMap::<_, Vec<usize>>::new();
         let key = |method: &DeferredDefaultMethod| (
-            method.implementation.receiver.ty.base_type_id(), method.protocol_owner(),
+            method.implementation.receiver.ty.base_type_id(),
+            method.implementation.protocol.as_deref().and_then(|application| self.declared_protocol_application(application)),
             method.lexical_owner.clone(), method.function.name.name.clone(),
         );
         for (index, method) in deferred.iter().enumerate() {
@@ -3953,7 +3949,10 @@ impl VbcCodegen {
                 if slot.is_some_and(|slot| materialized.implementation.methods[slot] != u32::MAX) { continue; }
                 slot.map(|slot| (row.index, slot))
             } else { None };
-            if blanket_slot.is_none() && self.impl_method_for_receiver(&full_method_name, &method.implementation.receiver.ty).is_some() {
+            let scope = method.implementation.protocol.as_deref()
+                .and_then(|application| self.retained_implementation_application(application, self.materialized_method_definition(&method)))
+                .filter(|application| !application.arguments.is_empty()).map(|application| application.scope);
+            if blanket_slot.is_none() && self.impl_method_for_receiver(&full_method_name, &method.implementation.receiver.ty, scope).is_some() {
                 continue;
             }
             if let Some(constraints) = &method.constraints {
@@ -10115,12 +10114,14 @@ impl VbcCodegen {
                                 self.type_by_id(proto_type_id),
                                 declared_methods.keys().map(String::as_str),
                             )?;
+                            let scope = application.as_ref().filter(|application| !application.arguments.is_empty())
+                                .map(|application| application.scope);
                             let mut deferred_slots = Vec::new();
                             let method_fn_ids: Vec<u32> = method_names.iter().enumerate()
                                 .map(|(slot, method_name)| {
                                     if let Some(id) = declared_methods.get(method_name.as_str()) { return *id; }
                                     let family = self.source_impl_method_key(ty_name, method_name);
-                                    if let Some(id) = self.impl_method_for_receiver(&family, &receiver.ty) { return id.0; }
+                                    if let Some(id) = self.impl_method_for_receiver(&family, &receiver.ty, scope) { return id.0; }
                                     deferred_slots.push((slot, family, receiver.ty.clone()));
                                     u32::MAX
                                 }).collect();
@@ -10230,7 +10231,7 @@ impl VbcCodegen {
                                 self.lexical_type_scope().into(), impl_decl, &selected_items,
                             ).map_err(|message| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.into_string())))?;
                             if !deferred_slots.is_empty() {
-                                self.pending_protocol_method_slots.insert(source.clone(), deferred_slots);
+                                self.pending_protocol_method_slots.insert(source.clone(), (scope, deferred_slots));
                             }
                             // Cleanup follows the selected protocol row, including
                             // renamed imports and owners declared later in the unit.

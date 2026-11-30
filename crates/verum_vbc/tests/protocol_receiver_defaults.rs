@@ -13,16 +13,71 @@ fn compile(source: &str) -> CodegenResult<VbcModule> {
     VbcCodegen::with_config(CodegenConfig::new("receiver_defaults")).compile_module(&ast)
 }
 
+#[test]
+fn defaults_materialize_and_call_their_own_protocol_application() {
+    let declarations = r#"
+        module receiver_defaults;
+        type Parcel<T> is { item: T };
+        type Supply is protocol { type Item; };
+        implement<T> Supply for Parcel<T> { type Item = T; }
+        fn singleton<T>(item: T) -> Parcel<T> { Parcel { item } }
+        type Sink is { score: Int };
+        type Append<T> is protocol {
+            fn append<I: Supply<Item=T>>(&mut self, items: I);
+            fn measure<I: Supply<Item=T>>(&self, items: I) -> Int;
+            fn append_one(&mut self, item: T) { self.append(singleton(item)); }
+            fn measure_one(&self, item: T) -> Int { self.measure(singleton(item)) }
+        };
+    "#;
+    let numbers = r#"implement Append<Int> for Sink {
+        fn append<I: Supply<Item=Int>>(&mut self, items: I) { self.score += 1; }
+        fn measure<I: Supply<Item=Int>>(&self, items: I) { 2 }
+    }"#;
+    let texts = r#"implement Append<Text> for Sink {
+        fn append<I: Supply<Item=Text>>(&mut self, items: I) { self.score += 10; }
+        fn measure<I: Supply<Item=Text>>(&self, items: I) { 3 }
+    }"#;
+    for (first, second) in [(numbers, texts), (texts, numbers)] {
+        let source = format!("{declarations} {first} {second} fn main() -> Int {{
+            let mut sink = Sink {{ score: 0 }};
+            sink.append_one(1);
+            sink.append_one(\"data\");
+            sink.score * 1000 + sink.measure_one(1) * 100 + sink.measure_one(\"data\")
+        }}");
+        let module = compile(&source).unwrap();
+        let named = |name| module.types.iter().find(|ty| module.get_string(ty.name) == Some(name)).unwrap();
+        let protocol = named("Append");
+        let slot = protocol.variants.iter()
+            .find(|member| module.get_string(member.name) == Some("append_one")).unwrap().tag as usize;
+        let ids: verum_common::List<_> = named("Sink").protocols.iter()
+            .filter(|row| row.protocol.0 == protocol.id.0).map(|row| row.methods[slot]).collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        run(module, 11203);
+        let mut where_bounds = source.clone();
+        for item in ["Int", "Text"] {
+            where_bounds = where_bounds.replace(
+                &format!("fn append<I: Supply<Item={item}>>(&mut self, items: I)"),
+                &format!("fn append<I>(&mut self, items: I) where I: Supply<Item={item}>"),
+            );
+        }
+        run(compile(&where_bounds).unwrap(), 11203);
+        let wrong_item = source.replace("self.append(singleton(item))", "self.append(singleton(true))");
+        let error = compile(&wrong_item).expect_err("the operand does not implement the required Item");
+        assert!(error.to_string().contains("no protocol implementation"), "{error}");
+    }
+}
+
 fn run(module: VbcModule, expected: i64) {
     let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
     for module in [
         module,
-        verum_vbc::deserialize::deserialize_module(&wire).unwrap(),
+        verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap(),
     ] {
         let entry = module
             .find_function_by_name("receiver_defaults.main")
             .expect("exact entry");
-        let result = verum_vbc::interpreter::Interpreter::new(module.into())
+        let result = verum_vbc::interpreter::Interpreter::try_new_validated(module.into()).unwrap()
             .execute_function(entry)
             .expect("selected implementation");
         assert_eq!(result.try_as_i64(), Some(expected));

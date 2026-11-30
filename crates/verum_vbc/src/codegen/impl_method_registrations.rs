@@ -210,13 +210,12 @@ impl VbcCodegen {
                         source.span,
                     )
                 })?;
+            let scope = self.current_impl_definition.and_then(|definition| definition.implementation_scope);
             let mut exact = methods.iter().filter(|method| {
-                method.receiver.as_ref() == receiver
-                    && self
-                        .declared_callable_descriptors
-                        .get(&method.id)
-                        .and_then(|f| f.source_signature.as_ref())
-                        == Some(&signature)
+                method.declaration == source.span && method.receiver.as_ref() == receiver
+                    && self.declared_callable_descriptors.get(&method.id).is_some_and(|descriptor|
+                        descriptor.source_signature.as_ref() == Some(&signature) &&
+                        scope.is_none_or(|scope| descriptor.source_definition.and_then(|d| d.implementation_scope) == Some(scope)))
             });
             let method = exact.next().ok_or_else(invalid)?;
             if exact.next().is_some() {
@@ -242,18 +241,23 @@ impl VbcCodegen {
         &self,
         family: &str,
         receiver: &TypeRef,
+        scope: Option<[u8; 32]>,
     ) -> Option<FunctionId> {
+        let in_application = |id| scope.is_none_or(|scope|
+            self.declared_callable_descriptors.get(&id).and_then(|method| method.source_definition)
+                .and_then(|definition| definition.implementation_scope) == Some(scope));
         if let Some(methods) = self.impl_method_registrations.get(family) {
             return methods
                 .iter()
                 .find(|method| {
-                    method.receiver.as_ref().is_some_and(|pattern| {
+                    in_application(method.id) && method.receiver.as_ref().is_some_and(|pattern| {
                         match_declared_types(pattern, receiver, &mut TypeSubstitution::empty())
                     })
                 })
                 .map(|method| method.id);
         }
         let imported = self.ctx.lookup_function(family)?;
+        if !in_application(imported.id) { return None; }
         if !matches!(receiver, TypeRef::Instantiated { .. }) {
             return Some(imported.id);
         }
@@ -280,11 +284,11 @@ impl VbcCodegen {
         }
         let resolved: std::collections::HashMap<_, Vec<_>> = pending
             .into_iter()
-            .map(|(source, slots)| {
+            .map(|(source, (scope, slots))| {
                 let ids = slots
                     .into_iter()
                     .filter_map(|(slot, family, receiver)| {
-                        self.impl_method_for_receiver(&family, &receiver)
+                        self.impl_method_for_receiver(&family, &receiver, scope)
                             .map(|id| (slot, id.0))
                     })
                     .collect();

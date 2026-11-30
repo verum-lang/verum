@@ -1318,8 +1318,17 @@ impl VbcCodegen {
         &self, function: &FunctionInfo, receiver: Option<&TypeRef>,
         type_args: &[verum_ast::ty::GenericArg], args: &[Expr], expected: Option<&TypeRef>, depth: usize,
     ) -> Option<TypeSubstitution> {
-        if depth >= crate::types::MAX_TYPE_REF_DEPTH { return None; }
         let TypeRef::Function { params, return_type, .. } = function.callable_signature.as_ref()? else { return None; };
+        self.bind_source_call_operands(function, params, receiver, type_args, args,
+            expected.map(|expected| (return_type.as_ref(), expected)), depth)
+    }
+
+    pub(super) fn bind_source_call_operands(
+        &self, function: &FunctionInfo, params: &[TypeRef], receiver: Option<&TypeRef>,
+        type_args: &[verum_ast::ty::GenericArg], args: &[Expr],
+        result: Option<(&TypeRef, &TypeRef)>, depth: usize,
+    ) -> Option<TypeSubstitution> {
+        if depth >= crate::types::MAX_TYPE_REF_DEPTH { return None; }
         let receiver_slots = usize::from(receiver.is_some() && self.has_declared_method_receiver(function).ok()?);
         if params.len() != args.len() + receiver_slots {
             return None;
@@ -1335,7 +1344,7 @@ impl VbcCodegen {
             }
             self.complete_declared_callable_arguments(function, &mut bindings)?;
         }
-        if let Some(expected) = expected {
+        if let Some((return_type, expected)) = result {
             if !self.bind_source_declaration(return_type, expected, &mut bindings) {
                 return None;
             }
