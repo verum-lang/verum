@@ -1,0 +1,11 @@
+net/tls13/handshake/extension.vr ExtensionContext decode_extensions_block decode_extension take_sig_scheme_list PskKeMode.from_u8 mount:List mount:Tls13HandshakeReader mount:CodecError mount:NamedGroup mount:SignatureScheme mount:ProtocolVersion
+net/tls13/handshake/codec.vr Tls13HandshakeReader Tls13HandshakeReader.new CodecError Tls13HandshakeReader.sub_u16 Tls13HandshakeReader.is_at_end Tls13HandshakeReader.take_u16 Tls13HandshakeReader.take_u8 Tls13HandshakeReader.take_vec_u16 Tls13HandshakeReader.take_vec_u8 Tls13HandshakeReader.sub_u8 Tls13HandshakeReader.take_u32 Tls13HandshakeReader.take_bytes Tls13HandshakeReader.remaining mount:List
+net/tls13/version.vr ProtocolVersion.to_u16 ProtocolVersion.from_u16
+text/text.vr Text.from_utf8_lossy utf8_valid_prefix_len utf8_sequence Text.from_utf8_unchecked Text.new
+net/tls13/named_group.vr NamedGroup.from_u16
+net/tls13/sig_scheme.vr SignatureScheme.from_u16
+intrinsics/runtime/mem_raw.vr memset_addr __store_byte
+base/memory.vr alloc try_alloc is_null
+mem/allocator.vr cbgr_alloc AllocError AllocError.message
+intrinsics/memory.vr ptr_offset ptr_is_null null_ptr
+intrinsics/runtime/text.vr text_adopt_owned

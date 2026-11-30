@@ -1,0 +1,31 @@
+fn probe_decode_each_extension_in_its_hello_context() -> Int {
+    let server: [Byte; 14] = [0, 12, 0, 43, 0, 2, 3, 4, 0, 28, 0, 2, 2, 1];
+    let mut reader = Tls13HandshakeReader.new(&server[..]);
+    let extensions = match decode_extensions_block(&mut reader, ExtensionContext.ServerHelloCtx) {
+        Result.Ok(items) => items, Result.Err(_) => return 0,
+    };
+    if !reader.is_at_end() || extensions.len() != 2 { return 0; }
+    match &extensions[0] {
+        Extension.SupportedVersionsServer { selected } if selected.to_u16() == 0x0304_u16 => {},
+        _ => return 0,
+    }
+    match &extensions[1] {
+        Extension.RecordSizeLimitExt { limit } if *limit == 513_u16 => {},
+        _ => return 0,
+    }
+    let client: [Byte; 13] = [0, 11, 0, 43, 0, 3, 2, 3, 4, 0, 42, 0, 0];
+    let mut client_reader = Tls13HandshakeReader.new(&client[..]);
+    let client_extensions = match decode_extensions_block(&mut client_reader, ExtensionContext.ClientHelloCtx) {
+        Result.Ok(items) => items, Result.Err(_) => return 0,
+    };
+    if !client_reader.is_at_end() || client_extensions.len() != 2 { return 0; }
+    match &client_extensions[0] {
+        Extension.SupportedVersionsClient { versions } if versions.len() == 1 && versions[0].to_u16() == 0x0304_u16 => {},
+        _ => return 0,
+    }
+    if !(client_extensions[1] is Extension.EarlyDataExt(EarlyDataIndication.EarlyDataClient)) { return 0; }
+    let mut wrong = Tls13HandshakeReader.new(&server[..]);
+    if !(decode_extensions_block(&mut wrong, ExtensionContext.ClientHelloCtx) is Result.Err(CodecError.Truncated)) { return 0; }
+    let mut short = Tls13HandshakeReader.new(&server[..13]);
+    if decode_extensions_block(&mut short, ExtensionContext.ServerHelloCtx) is Result.Err(CodecError.Truncated) { 1 } else { 0 }
+}

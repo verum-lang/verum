@@ -31,6 +31,25 @@ fn client_flight() -> Int {
 "#;
 
 #[test]
+fn extension_blocks_apply_the_hello_context_to_each_length_delimited_item() {
+    let module = joined_task::module_from_units(
+        concat!(
+            include_str!("fixtures/tls13_session_flights.symbols"),
+            include_str!("fixtures/tls13_record_vectors.symbols"),
+            include_str!("fixtures/tls13_extension_reader.symbols"),
+        ),
+        "net/tls13/handshake/extension.vr",
+        include_str!("fixtures/tls13_extension_reader.vr"),
+        &[],
+    );
+    joined_task::check_both_images(
+        module,
+        "core.net.tls13.handshake.extension.probe_decode_each_extension_in_its_hello_context",
+        1,
+    );
+}
+
+#[test]
 fn negotiated_version_is_owned_after_the_extensions_are_dropped() {
     let source = r#"
 fn probe_version() -> Int {

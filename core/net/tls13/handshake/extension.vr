@@ -433,7 +433,7 @@ public fn decode_extensions_block(
     let mut sub = r.sub_u16()?;
     let mut out: List<Extension> = [];
     while !sub.is_at_end() {
-        let ext = decode_extension(&mut sub, ctx.clone())?;
+        let ext = decode_extension(&mut sub, ctx)?;
         out.push(ext);
     }
     Result.Ok(out)
