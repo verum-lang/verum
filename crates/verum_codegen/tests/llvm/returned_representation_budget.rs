@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn adopting_text_storage_preserves_the_independent_owner_and_tracks_the_buffer() {
+    let source = "fn replace(owner: Int, buffer: Int, len: Int, cap: Int) -> Int { owner }";
+    let ast = verum_fast_parser::Parser::new(source).parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("replace").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    for (operands, valid) in [
+        (vec![4, 1, 2, 3], true),
+        (vec![4, 1, 2], false),
+        (vec![4, 1, 2, 3, 0], false),
+    ] {
+        module.functions.iter_mut().find(|function| function.id == id).unwrap().instructions = Some(vec![
+            I::TextExtended { sub_op: TextSubOpcode::AdoptOwned as u8, operands },
+            I::Ret { value: Reg(0) },
+        ]);
+        let facts = Analysis::new(&module, &calls, &Map::new()).body(id);
+        if valid {
+            assert_eq!(facts.parameter_uses.as_slice(), [4, 4, 8, 8]);
+            assert!(facts.may_write);
+        } else {
+            assert!(facts.parameter_uses.is_empty());
+        }
+    }
+}
+
+#[test]
 fn allocating_a_list_preserves_unrelated_parameters_and_checks_the_packed_extent() {
     let ast = verum_fast_parser::Parser::new("fn collect(owner: Int, capacity: Int) -> Int { owner }")
         .parse_module().unwrap();
