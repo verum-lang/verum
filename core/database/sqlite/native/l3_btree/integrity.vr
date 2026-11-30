@@ -34,7 +34,7 @@ module core.database.sqlite.native.l3_btree.integrity;
 // =============================================================================
 
 mount collections.{List, Map};
-mount base.{Result, Ok, Err, Text};
+mount base.{Maybe, Result};
 mount core.database.sqlite.native.l3_btree.page_layout.{
     PageKind, PageHeader, parse_page_header, parse_cell_pointer_array,
     page_kind_is_interior,
@@ -155,18 +155,19 @@ fn walk(
     seen: &mut Map<Int, Bool>,
     depth: Int,
 ) {
-    if seen.contains_key(page_no) {
+    if seen.insert(page_no, true) is Maybe.Some(_) {
         report.violations.push(PageReachedTwice(page_no));
         return;
     }
-    let _ = seen.insert(page_no, true);
 
-    if !pages.contains_key(page_no) {
-        report.violations.push(ShortPage(page_no));
-        return;
-    }
-    let buf = pages.get(page_no);
-    let per_page = check_page(page_no, &buf, 0);
+    let buf = match pages.get_ref_by_owned_key(page_no) {
+        Maybe.Some(buf) => buf,
+        Maybe.None => {
+            report.violations.push(ShortPage(page_no));
+            return;
+        }
+    };
+    let per_page = check_page(page_no, buf.as_slice(), 0);
     let mut i: Int = 0;
     while i < per_page.len() {
         report.violations.push(per_page[i]);
@@ -218,26 +219,27 @@ public fn check_freelist(
     let mut current = first_freelist_page;
     let mut counted: Int = 0;
     while current != 0 {
-        if visited.contains_key(current) {
+        if visited.insert(current, true) is Maybe.Some(_) {
             report.violations.push(OverflowCycle(current));
             return;
         }
-        let _ = visited.insert(current, true);
-        if !pages.contains_key(current) {
-            report.violations.push(OverflowOrphan(current));
-            return;
-        }
+        let buf = match pages.get_ref_by_owned_key(current) {
+            Maybe.Some(buf) => buf,
+            Maybe.None => {
+                report.violations.push(OverflowOrphan(current));
+                return;
+            }
+        };
         // The free-list trunk page lays out:
         //  bytes 0..4 — next trunk page (0 = end)
         //  bytes 4..8 — number of leaf page numbers that follow
         //  bytes 8.. — leaf page numbers (u32 each)
-        let buf = pages.get(current);
         if buf.len() < 8 {
             report.violations.push(ShortPage(current));
             return;
         }
-        let next = read_u32_be_list(&buf, 0) as Int;
-        let leaves = read_u32_be_list(&buf, 4) as Int;
+        let next = read_u32_be_list(buf, 0) as Int;
+        let leaves = read_u32_be_list(buf, 4) as Int;
         counted = counted + 1 + leaves;
         current = next;
     }

@@ -1,0 +1,41 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, btree, integrity, freelist
+// @description: Integrity checks distinguish existing, absent and cyclic database pages.
+module database_page_integrity;
+mount core.collections.list.List;
+mount core.collections.map.Map;
+mount core.database.sqlite.native.l3_btree.integrity.{
+    check_tree, check_freelist, integrity_report_new, integrity_is_ok,
+};
+
+fn eight_bytes(first: Byte, next: Byte) -> List<Byte> {
+    [first, 0 as Byte, 0 as Byte, next, 0 as Byte, 0 as Byte, 0 as Byte, 0 as Byte]
+}
+
+fn probe_tree_pages() -> Int {
+    let mut pages: Map<Int, List<Byte>> = Map.new();
+    let _ = pages.insert(3, eight_bytes(13 as Byte, 0 as Byte));
+    let valid = check_tree(3, &pages);
+    let missing = check_tree(9, &pages);
+    if integrity_is_ok(&valid) && !integrity_is_ok(&missing) { 1 } else { 0 }
+}
+
+fn freelist_valid(root: Int, count: Int, pages: &Map<Int, List<Byte>>) -> Bool {
+    let mut report = integrity_report_new();
+    check_freelist(root, count, pages, &mut report);
+    integrity_is_ok(&report)
+}
+
+fn probe_freelist_pages() -> Int {
+    let mut pages: Map<Int, List<Byte>> = Map.new();
+    let _ = pages.insert(2, eight_bytes(0 as Byte, 4 as Byte));
+    let _ = pages.insert(4, eight_bytes(0 as Byte, 0 as Byte));
+    if !freelist_valid(2, 2, &pages) { return 0; }
+    if freelist_valid(2, 3, &pages) || freelist_valid(9, 1, &pages) { return 0; }
+    let _ = pages.insert(4, eight_bytes(0 as Byte, 2 as Byte));
+    if freelist_valid(2, 2, &pages) { 0 } else { 1 }
+}
+
+fn main() { assert(probe_tree_pages() == 1); assert(probe_freelist_pages() == 1); }
