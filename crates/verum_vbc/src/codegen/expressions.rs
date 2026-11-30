@@ -26172,9 +26172,17 @@ impl VbcCodegen {
                 // that bare variant names (e.g. `Closed` referring to
                 // `VfsErrorKind.Closed`) can be disambiguated against
                 // other types exporting the same variant.
-                let saved_field_type = self.push_field_type_context(&type_name, &field.name.name);
-                self.ctx.expected_value_type = self.projected_field_declaration(applied_owner.clone(), &field.name.name)
+                let field_idx = applied_owner.base_type_id().and_then(|id| self.type_by_id(id))
+                    .and_then(|declaration| declaration.fields.iter().position(|declared|
+                        self.ctx.strings.get(declared.name.0 as usize).map(|name| name.as_str())
+                            == Some(field.name.name.as_str())))
+                    .and_then(|index| u32::try_from(index).ok())
+                    .ok_or_else(|| CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                        "record construction selected an undeclared field".into()), field.name.span))?;
+                let field_type = self.declared_field_at(&applied_owner, field_idx as usize)
                     .filter(|ty| self.declared_type_in_scope(ty));
+                let saved_field_type = self.push_field_type_context(&type_name, &field.name.name);
+                self.ctx.expected_value_type = field_type.clone();
                 self.ctx.expected_value_span = field.value.as_ref().map(|expr| Self::normalized_place(expr).span);
 
                 let copy_start = self.ctx.instructions.len();
@@ -26226,13 +26234,7 @@ impl VbcCodegen {
                 };
                 self.pop_field_type_context(saved_field_type);
 
-                let field_idx = applied_owner.base_type_id().and_then(|id| self.type_by_id(id))
-                    .and_then(|declaration| declaration.fields.iter().position(|declared|
-                        self.ctx.strings.get(declared.name.0 as usize).map(|name| name.as_str())
-                            == Some(field.name.name.as_str())))
-                    .and_then(|index| u32::try_from(index).ok())
-                    .ok_or_else(|| CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
-                        "record construction selected an undeclared field".into()), field.name.span))?;
+                self.check_field_callable(&field.name, field_type.as_ref(), copy_type.as_ref())?;
                 self.emit_field_refinement_assert(value_reg, &applied_owner, field_idx)?;
 
                 // A source place copies or transfers according to its declaration.
@@ -26267,8 +26269,6 @@ impl VbcCodegen {
                 };
 
                 if base.is_some() {
-                    let field_type = self.projected_field_declaration(
-                        applied_owner.clone(), &field.name.name);
                     let replacement = if transfer {
                         let owned = self.ctx.alloc_temp();
                         self.ctx.emit_transferring_value(owned, value_reg);

@@ -181,3 +181,31 @@ fn contextual_aliases_preserve_the_declared_refinement() {
         }
     }
 }
+
+#[test]
+fn function_fields_use_the_callers_proved_signature_in_both_inference_directions() {
+    run(r#"
+        type Factory<T> is { obtain: fn(Int) -> T };
+        fn inferred<T, F: fn(Int) -> T>(f: F) -> Factory<T> {
+            let value = Factory { obtain: f };
+            value
+        }
+        fn contextual<T, F: fn(Int) -> T>(f: F) -> Factory<T> { Factory { obtain: f } }
+        fn increment(i: Int) -> Int { i + 1 }
+        fn probe() -> Int {
+            let a = inferred(increment);
+            let b = contextual(increment);
+            (b.obtain)((a.obtain)(71))
+        }
+    "#);
+    for bound in ["fn(Bool) -> Int", "fn(Int) -> Bool", "async fn(Int) -> Int"] {
+        let source = format!(r#"
+            type Factory<T> is {{ obtain: fn(Int) -> T }};
+            fn invalid<F: {bound}>(f: F) -> Factory<Int> {{ Factory {{ obtain: f }} }}
+        "#);
+        for unit in [false, true] {
+            let error = compile(&source, unit).expect_err("the stored callable must satisfy the field");
+            assert!(error.to_string().contains("callable stored in field `obtain`"), "{bound}: {error}");
+        }
+    }
+}

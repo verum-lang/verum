@@ -477,12 +477,37 @@ impl VbcCodegen {
                 TypeRef::Reference { inner, .. } if known && inner.as_ref() == &contextual => inner.as_ref(),
                 _ => &actual,
             };
-            if !self.bind_source_declaration(field, actual, &mut bindings) {
+            if !self.bind_source_declaration(field, self.storage_operand(field, actual), &mut bindings) {
                 return None;
             }
         }
         let args = declaration.type_params.iter().map(|p| bindings.get(p.id).cloned()).collect();
         Some(super::formal_parameters::ReturnEvidence::application(owner, args))
+    }
+
+    /// A function slot can store a value through its declared callable bound.
+    /// A slot that stores the generic itself retains that parameter's identity.
+    fn storage_operand<'a>(&'a self, field: &TypeRef, actual: &'a TypeRef) -> &'a TypeRef {
+        match (field, actual) {
+            (TypeRef::Function { .. }, TypeRef::Generic(id)) =>
+                self.ctx.registers.callable_bound_signatures.get(id).unwrap_or(actual),
+            _ => actual,
+        }
+    }
+
+    /// A known destination supplies its owner arguments, but cannot certify
+    /// the signature of a different value written into the field.
+    pub(super) fn check_field_callable(&self, field: &verum_ast::Ident, expected: Option<&TypeRef>,
+        actual: Option<&TypeRef>) -> CodegenResult<()> {
+        let Some(actual @ (TypeRef::Generic(_) | TypeRef::Function { .. })) = actual else { return Ok(()) };
+        let Some(expected @ TypeRef::Function { .. }) = expected else { return Ok(()) };
+        let supplied = self.storage_operand(expected, actual);
+        if self.body_declaration_type(supplied).is_some_and(|actual|
+            self.body_declaration_type(expected).as_ref() == Some(&actual)) {
+            return Ok(());
+        }
+        Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+            format!("callable stored in field `{}` does not satisfy its declared signature", field.as_str())), field.span))
     }
 
     /// Numeric literals obtain their carrier from an already resolved source
@@ -605,9 +630,8 @@ impl VbcCodegen {
             }
         }
         if let Some(expected) = expected {
-            if expected != &ty {
-                return None;
-            }
+            let supplied = self.storage_operand(expected, &ty);
+            return (supplied == expected).then(|| supplied.clone());
         }
         Some(ty)
     }
@@ -1093,17 +1117,20 @@ impl VbcCodegen {
     }
 
     fn lexical_call_output(&self, expr: &Expr, awaited: bool) -> Option<Option<TypeRef>> {
-        let ExprKind::Call { func, .. } = &expr.kind else { return None };
-        let ExprKind::Path(path) = &Self::normalized_place(func).kind else { return None };
-        let name = path.as_ident()?;
-        self.ctx.lookup_var(name.as_str())?;
-        let result = self.declared_expression_result(func, None, 0, 0).and_then(|ty| {
+        let ExprKind::Call { func, args, .. } = &expr.kind else { return None };
+        let callee = Self::normalized_place(func);
+        let mut root = callee;
+        while let ExprKind::Field { expr: base, .. } = &root.kind {
+            root = Self::normalized_place(base);
+        }
+        self.ctx.lookup_var(Self::named_place_binding(root)?)?;
+        let result = self.declared_expression_result(callee, None, 0, 0).and_then(|ty| {
             let signature = match &ty {
                 TypeRef::Generic(id) => self.ctx.registers.callable_bound_signatures.get(id)?,
                 _ => &ty,
             };
-            let TypeRef::Function { is_async, return_type, .. } = signature else { return None };
-            (!awaited || *is_async).then(|| (**return_type).clone())
+            let TypeRef::Function { is_async, params, return_type, .. } = signature else { return None };
+            (params.len() == args.len() && (!awaited || *is_async)).then(|| (**return_type).clone())
         });
         Some(result)
     }
