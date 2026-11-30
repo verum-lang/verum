@@ -89,6 +89,41 @@ impl VbcCodegen {
         (role.canonical_archive_modules().first().copied() == Some(owner)).then_some(role)
     }
 
+    /// The source header already fixes every slot before the protocol's
+    /// executable descriptor has been built. Implementation-only members
+    /// follow that prefix in their own declaration order.
+    pub(super) fn implementation_member_names<'a>(
+        &self,
+        protocol: Maybe<&TypeDescriptor>,
+        implemented: impl IntoIterator<Item = &'a str>,
+    ) -> CodegenResult<verum_common::List<verum_common::Text>> {
+        use verum_ast::decl::{ProtocolItemKind, TypeDeclBody};
+        use verum_common::{List, Text};
+
+        let mut names: List<Text> = match protocol {
+            Some(declaration) => match declaration.source_declaration.as_ref().map(|ty| &ty.body) {
+                Some(TypeDeclBody::Protocol(body) | TypeDeclBody::Coinductive(body)) => {
+                    body.items.iter().filter_map(|item| match &item.kind {
+                        ProtocolItemKind::Function { decl, .. } => Some(decl.name.name.clone()),
+                        _ => None,
+                    }).collect()
+                }
+                _ => declaration.variants.iter().map(|member| {
+                    self.ctx.strings.get(member.name.0 as usize)
+                        .map(|name| Text::from(name.as_str()))
+                        .ok_or_else(|| CodegenError::internal("protocol member has no name"))
+                }).collect::<CodegenResult<_>>()?,
+            },
+            None => List::new(),
+        };
+        for member in implemented {
+            if !names.iter().any(|name| name == member) {
+                names.push(member.into());
+            }
+        }
+        Ok(names)
+    }
+
     /// Lifecycle members belong to their canonical source protocol, even
     /// through renamed mounts. Recording one does not grant permission to
     /// execute a forward descriptor or invoke user Clone at a value-copy site.

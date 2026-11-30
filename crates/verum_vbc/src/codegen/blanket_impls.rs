@@ -108,7 +108,7 @@ pub(super) struct MaterializedBlanket {
     receiver: crate::types::TypeRef,
     name: String,
     arguments: Vec<crate::types::TypeRef>,
-    pub(super) members: Vec<String>,
+    pub(super) members: verum_common::List<verum_common::Text>,
     pub(super) implementation: crate::types::ProtocolImpl,
     pub(super) overridden: bool,
 }
@@ -123,7 +123,6 @@ impl VbcCodegen {
         receiver: &super::ImplReceiverWitness,
         items: &[&verum_ast::decl::ImplItem],
     ) -> CodegenResult<Option<BlanketSelection>> {
-        use super::CodegenError;
         use crate::types::{ProtocolId, ProtocolImpl, StringId, TypeRef};
         let Some(protocol) = application.protocol else {
             return Ok(None);
@@ -144,25 +143,13 @@ impl VbcCodegen {
         let Some(declaration) = self.type_by_id(protocol) else {
             return Ok(None);
         };
-        let mut members: Vec<_> = declaration
-            .variants
-            .iter()
-            .map(|member| {
-                self.ctx
-                    .strings
-                    .get(member.name.0 as usize)
-                    .cloned()
-                    .ok_or_else(|| CodegenError::internal("protocol member has no name"))
-            })
-            .collect::<CodegenResult<_>>()?;
-        for item in items {
-            if let ImplItemKind::Function(function) = &item.kind {
-                let member = function.name.as_str();
-                if !members.iter().any(|name| name == member) {
-                    members.push(member.to_owned());
-                }
-            }
-        }
+        let members = self.implementation_member_names(
+            Some(declaration),
+            items.iter().filter_map(|item| match &item.kind {
+                ImplItemKind::Function(function) => Some(function.name.as_str()),
+                _ => None,
+            }),
+        )?;
         let arguments = self
             .protocol_registry
             .get(&application.key)

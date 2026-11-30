@@ -2108,6 +2108,13 @@ impl VbcModule {
             let target = self.get_function(id).filter(|f| f.id == id && f.has_definition())
                 .ok_or_else(|| format!("protocol member `{method}` has no local definition in slot {raw}"))?;
             let Some(value) = candidate(implementation, target) else { continue };
+            // A carried row from an older producer can put a different
+            // method in this slot. Its declaration still identifies that body.
+            if let Some(identity) = &target.declaration_identity
+                && self.get_string(identity.source_name) != Some(method)
+            {
+                return Err(format!("protocol member `{method}` selects a different declared method in slot {}", member.tag));
+            }
             if selected.as_ref().is_some_and(|other| other != &value) {
                 return Err(format!("multiple implementations of `{method}` apply"));
             }
