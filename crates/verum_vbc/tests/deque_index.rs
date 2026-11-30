@@ -153,3 +153,69 @@ fn probe_cloned_slots() -> Int {
     );
     joined_task::check_both_images(module, "core.collections.deque.probe_cloned_slots", 73);
 }
+
+#[test]
+fn deduplication_preserves_the_ring_when_a_key_throws_and_drops_each_duplicate_once() {
+    let probe = r#"
+static mut CALLS: Int = 0;
+static mut RETIRED: Int = 0;
+static mut FAIL: Bool = true;
+type affine Tag is { id: Int, group: Int };
+implement PartialEq for Tag {
+    fn eq(&self, other: &Tag) -> Bool { self.group == other.group }
+}
+implement Eq for Tag {}
+type Group is { noise: Int, number: Int };
+implement PartialEq for Group {
+    fn eq(&self, other: &Group) -> Bool { self.number == other.number }
+}
+implement Eq for Group {}
+fn group_key(tag: &Tag) -> Group { Group { noise:tag.id, number:tag.group } }
+fn same_group(left: &Tag, right: &Tag) -> Bool { left.group == right.group }
+implement Drop for Tag {
+    fn drop(&mut self) { unsafe { RETIRED += 1 << (2 * self.id); } }
+}
+fn group(tag: &Tag) -> Int {
+    unsafe { CALLS = CALLS * 10 + tag.id; }
+    if tag.id == 3 && unsafe { FAIL } { throw 37; }
+    tag.group
+}
+fn probe_dedup() -> Int {
+    {
+        let mut queue: Deque<Tag> = Deque.with_capacity(4);
+        if queue.dedup_by_key(group) != 0 { return 1; }
+        queue.push_back(Tag { id:0, group:0 });
+        queue.pop_front();
+        unsafe { RETIRED = 0; }
+        queue.push_back(Tag { id:1, group:5 });
+        queue.push_back(Tag { id:2, group:5 });
+        queue.push_back(Tag { id:3, group:9 });
+        queue.push_back(Tag { id:4, group:5 });
+        let code = try { queue.dedup_by_key(group); 0 } recover |code| { code };
+        if code != 37 || unsafe { CALLS != 1213 || RETIRED != 0 } { return 2; }
+        if queue.len() != 4 || queue.index(0).id != 1 || queue.index(1).id != 2
+            || queue.index(2).id != 3 || queue.index(3).id != 4 { return 3; }
+        unsafe { CALLS = 0; FAIL = false; }
+        if queue.dedup_by_key(group) != 1 || unsafe { CALLS != 121334 || RETIRED != 16 } { return 4; }
+        if queue.len() != 3 || queue.index(0).id != 1 || queue.index(1).id != 3
+            || queue.index(2).id != 4 { return 5; }
+    }
+    if unsafe { RETIRED != 340 } { return 6; }
+    let mut values: Deque<Int> = Deque.new();
+    values.push_back(1); values.push_back(1); values.push_back(2);
+    if values.dedup() != 1 || *values.index(0) != 1 || *values.index(1) != 2 { return 7; }
+    let mut tags: Deque<Tag> = Deque.new();
+    tags.push_back(Tag { id:1,group:7 }); tags.push_back(Tag { id:2,group:7 });
+    if tags.dedup() != 1 || tags.index(0).id != 1 { return 8; }
+    tags.push_back(Tag { id:3,group:7 });
+    if tags.dedup_by_key(group_key) != 1 || tags.index(0).id != 1 { return 9; }
+    tags.push_back(Tag { id:4,group:7 });
+    if tags.dedup_by(same_group) != 1 || tags.index(0).id != 1 { return 10; }
+    73
+}
+"#;
+    let module = joined_task::module_with_rosters(
+        "collections/deque.vr", probe, &["deque_operations.symbols"],
+    );
+    joined_task::check_both_images(module, "core.collections.deque.probe_dedup", 73);
+}

@@ -1460,6 +1460,12 @@ implement<T> Deque<T> {
         extracted
     }
 
+    fn remove_selected(&mut self, selected: List<Int>) -> Int {
+        let count = selected.len();
+        self.extract_selected(selected);
+        count
+    }
+
     /// Remove consecutive duplicate elements, keeping the first of each run.
     /// Returns the number of elements removed.
     ///
@@ -1473,33 +1479,13 @@ implement<T> Deque<T> {
     public fn dedup(&mut self) -> Int
     where T: Eq
     {
-        if self.len <= 1 {
-            return 0;
+        let mut duplicates: List<Int> = [];
+        let mut previous = 0;
+        for i in range(1, self.len) {
+            if self.index(i).eq(self.index(previous)) { duplicates.push(i); }
+            else { previous = i; }
         }
-        let original_len = self.len;
-        let mut write = 1;
-        let mut read = 1;
-        while read < self.len {
-            let read_phys = self.physical_index(read);
-            let write_prev_phys = self.physical_index(write - 1);
-            let read_item: &T = unsafe { deque_storage_ref(self, read_phys) };
-            let prev_item: &T = unsafe { deque_storage_ref(self, write_prev_phys) };
-            if *read_item != *prev_item {
-                if write != read {
-                    let src_phys = self.physical_index(read);
-                    let dst_phys = self.physical_index(write);
-                    unsafe {
-                        deque_move_slot(self, src_phys, dst_phys);
-                    }
-                }
-                write = write + 1;
-            } else {
-                unsafe { deque_drop_slot(self, read_phys); }
-            }
-            read = read + 1;
-        }
-        self.len = write;
-        original_len - write
+        self.remove_selected(duplicates)
     }
 
     /// Remove consecutive duplicate elements using a custom equality function.
@@ -1517,33 +1503,16 @@ implement<T> Deque<T> {
     /// d.dedup_by(same_abs); // d = [1, 2, 3]
     /// ```
     public fn dedup_by<F: fn(&T, &T) -> Bool>(&mut self, same: F) -> Int {
-        if self.len <= 1 {
-            return 0;
-        }
-        let original_len = self.len;
-        let mut write = 1;
-        let mut read = 1;
-        while read < self.len {
-            let read_phys = self.physical_index(read);
-            let write_prev_phys = self.physical_index(write - 1);
-            let read_item: &T = unsafe { deque_storage_ref(self, read_phys) };
-            let prev_item: &T = unsafe { deque_storage_ref(self, write_prev_phys) };
-            if !same(prev_item, read_item) {
-                if write != read {
-                    let src_phys = self.physical_index(read);
-                    let dst_phys = self.physical_index(write);
-                    unsafe {
-                        deque_move_slot(self, src_phys, dst_phys);
-                    }
-                }
-                write = write + 1;
+        let mut duplicates: List<Int> = [];
+        let mut previous = 0;
+        for i in range(1, self.len) {
+            if same(self.index(previous), self.index(i)) {
+                duplicates.push(i);
             } else {
-                unsafe { deque_drop_slot(self, read_phys); }
+                previous = i;
             }
-            read = read + 1;
         }
-        self.len = write;
-        original_len - write
+        self.remove_selected(duplicates)
     }
 
     /// Remove consecutive duplicate elements by key, keeping the first of each run.
@@ -1557,7 +1526,15 @@ implement<T> Deque<T> {
     /// d.dedup_by_key(tens); // d = [10, 20, 30]
     /// ```
     public fn dedup_by_key<K: Eq, F: fn(&T) -> K>(&mut self, key: F) -> Int {
-        self.dedup_by(|a, b| key(a) == key(b))
+        let mut duplicates: List<Int> = [];
+        let mut previous = 0;
+        for i in range(1, self.len) {
+            let old_key = key(self.index(previous));
+            let new_key = key(self.index(i));
+            if old_key.eq(&new_key) { duplicates.push(i); }
+            else { previous = i; }
+        }
+        self.remove_selected(duplicates)
     }
 
     // Internal: grow buffer.

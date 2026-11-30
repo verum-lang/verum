@@ -6,3 +6,5 @@ collections/deque.vr Deque<T>.index Deque<T>.is_sorted Deque<T>.is_sorted_by Deq
 base/primitives.vr Int.min Ord@Int.cmp
 base/protocols.vr Ord Ord#cmp
 base/ordering.vr Ordering
+collections/deque.vr Deque<T>.dedup Deque<T>.dedup_by Deque<T>.dedup_by_key Deque<T>.remove_selected
+base/primitives.vr Eq@Int PartialEq@Int.eq
