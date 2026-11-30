@@ -208,6 +208,10 @@ public type ExtractRejection is
     | MissingContext(Text);
 
 implement ExtractRejection {
+    public(in core.net.weft) fn invalid_integer(name: Text, value: Text) -> ExtractRejection {
+        ExtractRejection.InvalidParam { name: name, value: value, expected: "integer" }
+    }
+
     public fn status(&self) -> StatusCode {
         match self {
             PayloadTooLarge(_) => StatusCode.new(413),

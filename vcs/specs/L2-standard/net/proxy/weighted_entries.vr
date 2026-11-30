@@ -1,0 +1,27 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: proxy, loadbalancer, weighted, in-flight
+// @expected-exit: 0
+
+mount core.collections.List;
+mount core.net.proxy.upstream_pool.Upstream;
+mount core.net.proxy.loadbalancer.{LbPool, LoadBalancer};
+
+
+fn probe_balance() -> Int {
+    let mut upstreams: List<Upstream> = List.new();
+    upstreams.push(Upstream.new("http".clone(), "a".clone(), 80).with_weight(0));
+    upstreams.push(Upstream.new("http".clone(), "b".clone(), 80).with_weight(4));
+    let balancer = LbPool.new(LoadBalancer.WeightedLeastConn, upstreams);
+    match balancer.entry(-1) { Maybe.None => {}, _ => return 0, }
+    match balancer.entry(2) { Maybe.None => {}, _ => return 0, }
+    match balancer.pick(0) { Maybe.Some(0) => {}, _ => return 0, }
+    match balancer.entry(0) { Maybe.Some(a) => a.mark_acquire(), _ => return 0, }
+    match balancer.entry(1) { Maybe.Some(b) => b.mark_acquire(), _ => return 0, }
+    match balancer.pick(0) { Maybe.Some(1) => {}, _ => return 0, }
+    match balancer.entry(0) { Maybe.Some(a) => a.mark_release(), _ => return 0, }
+    match balancer.pick(0) { Maybe.Some(0) => 1, _ => 0, }
+}
+@main
+public fn main() -> Int { if probe_balance() == 1 { 0 } else { 41 } }

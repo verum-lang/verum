@@ -101,6 +101,12 @@ implement LbPool {
         }
     }
 
+    /// Borrow a selected entry to account for acquisitions and releases.
+    public fn entry(&self, index: Int) -> Maybe<&UpstreamEntry> {
+        if index < 0 || index >= self.entries.len() { return Maybe.None; }
+        Maybe.Some(&self.entries[index])
+    }
+
     /// Pick one healthy upstream per the configured strategy. Returns
     /// an index into `self.entries`; caller bumps `in_flight` via
     /// `mark_acquire` on the returned entry.
@@ -149,7 +155,7 @@ implement LbPool {
                 i = i + 1; continue;
             }
             let in_flight = e.in_flight.load(MemoryOrdering.Acquire);
-            let weight = if e.upstream.weight < 1 { 1 } else { e.upstream.weight };
+            let weight = e.upstream.scheduling_weight();
             // Lower score = better. Normalising by weight mimics WLCDN.
             let score = (in_flight * 1000) / weight;
             if score < best_score {

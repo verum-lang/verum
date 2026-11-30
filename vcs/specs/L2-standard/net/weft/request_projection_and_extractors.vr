@@ -1,0 +1,50 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: weft, headers, body, query, path
+// @expected-exit: 0
+
+mount core.collections.List;
+mount core.net.weft.handler.{WeftRequest, path_int, query_int, query_text_optional};
+mount core.net.weft.error.ExtractRejection;
+mount core.net.http.{Method, Headers};
+
+
+fn probe_handler() -> Int {
+    let mut headers = Headers.new();
+    headers.append(&"x", &"first");
+    headers.append(&"x", &"second");
+    let mut body: List<Byte> = List.new();
+    body.push(0 as Byte);
+    body.push(255 as Byte);
+    let mut req = WeftRequest.new(Method.Post, "/".clone(), Maybe.None, headers, body);
+    let copied = req.to_http_request("/there".clone());
+    let (_, _, _, copied_headers, copied_body) = copied.into_parts();
+    let pairs = copied_headers.iter();
+    if pairs.len() != 2 { return 0; }
+    let (_, first) = pairs[0];
+    let (_, second) = pairs[1];
+    if first != "first" || second != "second" { return 0; }
+    match copied_body {
+        Maybe.Some(b) => { if b.len() != 2 || b[0] != 0_u8 || b[1] != 255_u8 { return 0; } },
+        _ => return 0,
+    }
+    let empty: List<Byte> = List.new();
+    let empty_req = WeftRequest.new(Method.Get, "/".clone(), Maybe.None, Headers.new(), empty);
+    let (_, _, _, _, empty_body) = empty_req.to_http_request("/there".clone()).into_parts();
+    match empty_body { Maybe.None => {}, _ => return 0, }
+    match path_int(&mut req, &"absent") { Result.Err(ExtractRejection.MissingParam(_)) => 1, _ => 0, }
+}
+fn probe_params() -> Int {
+    let mut req = WeftRequest.new(Method.Get, "/".clone(), Maybe.Some("page=9&bad=abc".clone()), Headers.new(), []);
+    req.path_params.insert("age".clone(), "37".clone());
+    req.path_params.insert("bad".clone(), "abc".clone());
+    match req.path_param(&"age") { Maybe.Some(v) => { if *v != "37" { return 0; } }, _ => return 0, }
+    match path_int(&mut req, &"age") { Result.Ok(v) => { if v.into_inner() != 37 { return 0; } }, _ => return 0, }
+    match path_int(&mut req, &"bad") { Result.Err(ExtractRejection.InvalidParam { .. }) => {}, _ => return 0, }
+    match query_int(&mut req, &"bad") { Result.Err(ExtractRejection.InvalidParam { .. }) => {}, _ => return 0, }
+    match query_text_optional(&mut req, &"absent") { Maybe.None => {}, _ => return 0, }
+    match query_text_optional(&mut req, &"page") { Maybe.Some(v) => { if v.into_inner() == "9" { 1 } else { 0 } }, _ => 0, }
+}
+@main
+public fn main() -> Int { if probe_handler() == 1 && probe_params() == 1 { 0 } else { 41 } }

@@ -84,6 +84,10 @@ implement Upstream {
         Upstream { weight: weight, ..self }
     }
 
+    public(in core.net.proxy) fn scheduling_weight(&self) -> Int {
+        if self.weight < 1 { 1 } else { self.weight }
+    }
+
     public fn with_name(self, name: Text) -> Upstream {
         Upstream { name: name, ..self }
     }
