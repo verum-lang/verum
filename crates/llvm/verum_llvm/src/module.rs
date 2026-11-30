@@ -1429,29 +1429,36 @@ impl<'ctx> Module<'ctx> {
         }
 
         use crate::support::error_handling::get_error_str_diagnostic_handler;
-        use libc::c_void;
+        use verum_llvm_sys::core::{
+            LLVMContextGetDiagnosticContext, LLVMContextGetDiagnosticHandler,
+            LLVMContextSetDiagnosticHandler,
+        };
         use verum_llvm_sys::linker::LLVMLinkModules2;
 
         let context = self.get_context();
-
+        if context != other.get_context() {
+            return Err(LLVMString::create_from_str("Cannot link modules from different LLVM contexts.\0"));
+        }
+        let raw_context = context.as_ctx_ref();
         let mut char_ptr: *mut ::libc::c_char = ptr::null_mut();
-        let char_ptr_ptr =
-            &mut char_ptr as *mut *mut ::libc::c_char as *mut *mut c_void as *mut c_void;
-
-        // Newer LLVM versions don't use an out ptr anymore which was really straightforward...
-        // Here we assign an error handler to extract the error message, if any, for us.
-        context.set_diagnostic_handler(get_error_str_diagnostic_handler, char_ptr_ptr);
-
-        let code = unsafe { LLVMLinkModules2(self.module.get(), other.module.get()) };
-
+        // SAFETY: this thread owns the context. LLVM links synchronously and
+        // consumes the source module on either outcome. Restore both parts of
+        // the callback before the stack slot that receives its message expires.
+        let code = unsafe {
+            let handler = LLVMContextGetDiagnosticHandler(raw_context);
+            let data = LLVMContextGetDiagnosticContext(raw_context);
+            context.set_diagnostic_handler(get_error_str_diagnostic_handler, ptr::addr_of_mut!(char_ptr).cast());
+            let result = LLVMLinkModules2(self.module.get(), other.module.get());
+            LLVMContextSetDiagnosticHandler(raw_context, handler, data);
+            result
+        };
         forget(other);
 
-        if code == 1 {
-            debug_assert!(!char_ptr.is_null());
-
-            unsafe { Err(LLVMString::new(char_ptr)) }
-        } else {
-            Ok(())
+        // SAFETY: the handler transfers one LLVM-allocated description here.
+        let message = (!char_ptr.is_null()).then(|| unsafe { LLVMString::new(char_ptr) });
+        match code {
+            0 => Ok(()),
+            _ => Err(message.unwrap_or_else(|| LLVMString::create_from_str("LLVM module linking failed.\0"))),
         }
     }
 

@@ -51,12 +51,6 @@ impl DiagnosticInfo {
     }
 }
 
-// Assmuptions this handler makes:
-// * A valid *mut *mut i8 is provided as the void_ptr (via context.set_diagnostic_handler)
-//
-
-// https://github.com/llvm-mirror/llvm/blob/master/tools/llvm-c-test/diagnostic.c was super useful
-// for figuring out how to get this to work
 pub(crate) extern "C" fn get_error_str_diagnostic_handler(
     diagnostic_info: LLVMDiagnosticInfoRef,
     void_ptr: *mut c_void,
@@ -64,10 +58,13 @@ pub(crate) extern "C" fn get_error_str_diagnostic_handler(
     let diagnostic_info = unsafe { DiagnosticInfo::new(diagnostic_info) };
 
     if diagnostic_info.severity_is_error() {
-        let c_ptr_ptr = void_ptr as *mut *mut c_void as *mut *mut ::libc::c_char;
-
+        let slot = void_ptr.cast::<*mut ::libc::c_char>();
+        // SAFETY: link_in_module installs this handler only while its initialized
+        // message slot is live. Retain the first error across multiple reports.
         unsafe {
-            *c_ptr_ptr = diagnostic_info.get_description();
+            if (*slot).is_null() {
+                *slot = diagnostic_info.get_description();
+            }
         }
     }
 }
