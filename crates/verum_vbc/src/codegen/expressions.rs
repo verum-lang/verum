@@ -61,6 +61,8 @@ pub(super) mod index_projection;
 mod integer_cast;
 #[path = "eager_comprehensions.rs"]
 mod eager_comprehensions;
+#[path = "sum_constructor_values.rs"]
+mod sum_constructor_values;
 
 struct ActiveIteration {
     control: super::context::LoopContext,
@@ -1471,6 +1473,11 @@ impl VbcCodegen {
         let start = self.ctx.instructions.len();
 
         let result = match &expr.kind {
+            ExprKind::Path(_) | ExprKind::Field { .. }
+                if let Some((owner, tag)) = self.qualified_payload_constructor_value(expr) =>
+            {
+                self.compile_payload_constructor_value(owner, tag, expr.span)
+            }
             // === Literals ===
             ExprKind::Literal(lit) => self.compile_literal(lit),
 
@@ -2553,53 +2560,12 @@ impl VbcCodegen {
                             self.emit_make_variant(dest, tag, 0, parent.as_deref());
                             return Ok(Some(dest));
                         } else {
-                            // CTOR-AS-FN-3: a payload constructor used as a
-                            // first-class function VALUE (`list.and_then(Some)`).
-                            // compile_call handles the CALLED form `Some(x)`
-                            // (MakeVariant); as a bare value the constructor has
-                            // no callable function (its func-id is a sentinel),
-                            // so LoadI'ing it left CallClosure with a
-                            // non-callable ("expected closure" / "Function not
-                            // found"). Synthesize `|__ctor_arg0..| Ctor(__ctor_arg0..)`
-                            // and compile it: the body's Call arm lowers to the
-                            // same MakeVariant, so CallClosure receives a real
-                            // closure. Completes constructor-as-function together
-                            // with the typecheck coercion CTOR-AS-FN-1.
-                            let _ = tag;
-                            let sp = ident.span;
-                            let mut params: verum_common::List<verum_ast::ClosureParam> =
-                                verum_common::List::new();
-                            let mut call_args: verum_common::List<verum_ast::Expr> =
-                                verum_common::List::new();
-                            for i in 0..func_info.param_count {
-                                let arg_ident =
-                                    verum_ast::Ident::new(format!("__ctor_arg{}", i), sp);
-                                params.push(verum_ast::ClosureParam {
-                                    pattern: verum_ast::Pattern {
-                                        kind: verum_ast::PatternKind::Ident {
-                                            by_ref: false,
-                                            mutable: false,
-                                            name: arg_ident.clone(),
-                                            subpattern: verum_common::Maybe::None,
-                                        },
-                                        span: sp,
-                                    },
-                                    ty: verum_common::Maybe::None,
-                                    span: sp,
-                                });
-                                call_args.push(verum_ast::Expr::ident(arg_ident));
-                            }
-                            let body = verum_ast::Expr::new(
-                                verum_ast::ExprKind::Call {
-                                    func: verum_common::Heap::new(verum_ast::Expr::ident(
-                                        ident.clone(),
-                                    )),
-                                    type_args: verum_common::List::new(),
-                                    args: call_args,
-                                },
-                                sp,
-                            );
-                            return self.compile_closure(&params, &body, None, None, false, func_info.is_async);
+                            let owner = self.resolve_variant_parent(&func_info, name)
+                                .and_then(|parent| self.declared_sum_descriptor(&parent).map(|sum| sum.id))
+                                .ok_or_else(|| CodegenError::with_span(CodegenErrorKind::TypeInference(
+                                    format!("payload constructor `{name}` requires its selected sum declaration"),
+                                ), ident.span))?;
+                            return self.compile_payload_constructor_value(owner, tag, ident.span);
                         }
                     }
 
@@ -11947,21 +11913,26 @@ impl VbcCodegen {
     /// Dotted syntax can construct a fresh value rather than project a place.
     /// A local binding shadows an unrooted namespace; spelling alone is not
     /// evidence that its field denotes a variant constructor.
-    pub(super) fn is_declared_unit_constructor_value(&self, expression: &Expr) -> bool {
+    fn qualified_constructor_value_path(&self, expression: &Expr) -> Option<Vec<String>> {
         let parts = self.try_flatten_module_path_resolved(expression).or_else(|| {
             // Namespace flattening can skip a type receiver. Its declaration
-            // still determines whether the selected member is a unit constructor.
+            // still determines which member is selected.
             let ExprKind::Field { expr: base, field } = &expression.kind else { return None; };
             let owner = Self::named_place_binding(base)?;
             (!self.is_value_receiver_binding(owner))
                 .then(|| vec![owner.to_owned(), field.name.to_string()])
         });
-        let Some(parts) = parts else { return false; };
+        let parts = parts?;
         if !self.path_was_rooted_module_path(expression)
             && parts.first().is_some_and(|head| self.ctx.registers.contains(head)) {
-            return false;
+            return None;
         }
-        self.declared_unit_constructor_owner(&parts).is_some()
+        Some(parts)
+    }
+
+    pub(super) fn is_declared_unit_constructor_value(&self, expression: &Expr) -> bool {
+        self.qualified_constructor_value_path(expression)
+            .is_some_and(|parts| self.declared_unit_constructor_owner(&parts).is_some())
     }
 
     /// Alias targets carry the same selected declaration and generic binders
@@ -13240,7 +13211,7 @@ impl VbcCodegen {
         // method dispatch. Each closure claims only its own span-keyed hints.
         // Keep the existing adapter inference when a declaration is unavailable.
         for (index, arg) in args.iter().enumerate() {
-            if matches!(arg.kind, ExprKind::Closure { .. }) {
+            if self.takes_callable_input_hints(arg) {
                 if let Some(hints) = self.declared_method_closure_param_hints(
                     receiver, method.name.as_str(), index, type_args, args,
                 ) {
@@ -16356,7 +16327,7 @@ impl VbcCodegen {
             };
             if bound {
                 for (index, arg) in args.iter().enumerate() {
-                    if matches!(arg.kind, ExprKind::Closure { .. }) && (arg.span.start != 0 || arg.span.end != 0)
+                    if self.takes_callable_input_hints(arg) && (arg.span.start != 0 || arg.span.end != 0)
                         && let Some(hints) = self.selected_closure_param_hints(info, index, receiver_slots, bindings.clone(), type_args, args)
                     {
                         self.stage_closure_types(arg, hints);
@@ -31791,7 +31762,7 @@ impl VbcCodegen {
     ) {
         for (index, operand) in operands.iter().enumerate() {
             let closure = Self::normalized_place(operand);
-            if matches!(closure.kind, ExprKind::Closure { .. })
+            if self.takes_callable_input_hints(closure)
                 && (closure.span.start != 0 || closure.span.end != 0)
                 && let Some(hints) = self.selected_closure_param_hints(info, index, 0,
                     crate::mono::TypeSubstitution::empty(), explicit, operands)
