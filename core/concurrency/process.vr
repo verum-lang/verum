@@ -120,30 +120,30 @@ public fn free_names(p: &Process, out: &mut Set<Text>) {
     match p {
         Process.Zero => {},
         Process.Par { left, right } => {
-            free_names(left, out);
-            free_names(right, out);
+            free_names(left.as_ref(), out);
+            free_names(right.as_ref(), out);
         },
         Process.Restrict { name, body } => {
             // Body's free names minus `name` (bound here).
             let mut body_fv: Set<Text> = Set.new();
-            free_names(body, &mut body_fv);
+            free_names(body.as_ref(), &mut body_fv);
             body_fv.remove(name.clone());
             for n in body_fv.iter() { out.insert(n.clone()); }
         },
         Process.Send { channel, message, cont } => {
             out.insert(channel.clone());
             out.insert(message.clone());
-            free_names(cont, out);
+            free_names(cont.as_ref(), out);
         },
         Process.Recv { channel, binder, cont } => {
             out.insert(channel.clone());
             // Continuation's free names minus `binder`.
             let mut cont_fv: Set<Text> = Set.new();
-            free_names(cont, &mut cont_fv);
+            free_names(cont.as_ref(), &mut cont_fv);
             cont_fv.remove(binder.clone());
             for n in cont_fv.iter() { out.insert(n.clone()); }
         },
-        Process.Replicate { inner } => free_names(inner, out),
+        Process.Replicate { inner } => free_names(inner.as_ref(), out),
     }
 }
 
@@ -189,42 +189,42 @@ public fn substitute(p: Process, from: Text, to: Text) -> Process {
     match p {
         Process.Zero => Process.Zero,
         Process.Par { left, right } => proc_par(
-            substitute(*left, from.clone(), to.clone()),
-            substitute(*right, from, to),
+            substitute(left.into_inner(), from.clone(), to.clone()),
+            substitute(right.into_inner(), from, to),
         ),
         Process.Restrict { name, body } => {
             if name == from {
                 // Binder shadows `from` — body has no free `from`.
-                p
+                Process.Restrict { name: name, body: body }
             } else if name == to {
                 // Binder would capture: α-rename first.
-                let fresh = alpha_rename_avoiding(&name, &from, &to, &*body);
-                let renamed = substitute(*body, name, fresh.clone());
+                let fresh = alpha_rename_avoiding(&name, &from, &to, body.as_ref());
+                let renamed = substitute(body.into_inner(), name, fresh.clone());
                 proc_restrict(fresh, substitute(renamed, from, to))
             } else {
-                proc_restrict(name, substitute(*body, from, to))
+                proc_restrict(name, substitute(body.into_inner(), from, to))
             }
         },
         Process.Send { channel, message, cont } => {
             let new_ch = if channel == from { to.clone() } else { channel };
             let new_msg = if message == from { to.clone() } else { message };
-            proc_send(new_ch, new_msg, substitute(*cont, from, to))
+            proc_send(new_ch, new_msg, substitute(cont.into_inner(), from, to))
         },
         Process.Recv { channel, binder, cont } => {
             let new_ch = if channel == from { to.clone() } else { channel };
             if binder == from {
                 // Binder shadows `from` inside cont.
-                proc_recv(new_ch, binder, *cont)
+                Process.Recv { channel: new_ch, binder: binder, cont: cont }
             } else if binder == to {
                 // Binder would capture: α-rename first.
-                let fresh = alpha_rename_avoiding(&binder, &from, &to, &*cont);
-                let renamed = substitute(*cont, binder, fresh.clone());
+                let fresh = alpha_rename_avoiding(&binder, &from, &to, cont.as_ref());
+                let renamed = substitute(cont.into_inner(), binder, fresh.clone());
                 proc_recv(new_ch, fresh, substitute(renamed, from, to))
             } else {
-                proc_recv(new_ch, binder, substitute(*cont, from, to))
+                proc_recv(new_ch, binder, substitute(cont.into_inner(), from, to))
             }
         },
-        Process.Replicate { inner } => proc_replicate(substitute(*inner, from, to)),
+        Process.Replicate { inner } => proc_replicate(substitute(inner.into_inner(), from, to)),
     }
 }
 
@@ -326,8 +326,8 @@ fn alpha_eq_inner(
         (Process.Zero, Process.Zero) => true,
         (Process.Par { left: la, right: ra },
          Process.Par { left: lb, right: rb }) => {
-            alpha_eq_inner(la, lb, env_p, env_q, depth)
-                && alpha_eq_inner(ra, rb, env_p, env_q, depth)
+            alpha_eq_inner(la.as_ref(), lb.as_ref(), env_p, env_q, depth)
+                && alpha_eq_inner(ra.as_ref(), rb.as_ref(), env_p, env_q, depth)
         },
         (Process.Restrict { name: na, body: ba },
          Process.Restrict { name: nb, body: bb }) => {
@@ -337,13 +337,13 @@ fn alpha_eq_inner(
             let mut new_env_q: Map<Text, Int> = clone_env(env_q);
             let _ = new_env_p.insert(na.clone(), depth);
             let _ = new_env_q.insert(nb.clone(), depth);
-            alpha_eq_inner(ba, bb, &new_env_p, &new_env_q, depth + 1)
+            alpha_eq_inner(ba.as_ref(), bb.as_ref(), &new_env_p, &new_env_q, depth + 1)
         },
         (Process.Send { channel: ca, message: ma, cont: ka },
          Process.Send { channel: cb, message: mb, cont: kb }) => {
             name_eq_under_env(ca, cb, env_p, env_q)
                 && name_eq_under_env(ma, mb, env_p, env_q)
-                && alpha_eq_inner(ka, kb, env_p, env_q, depth)
+                && alpha_eq_inner(ka.as_ref(), kb.as_ref(), env_p, env_q, depth)
         },
         (Process.Recv { channel: ca, binder: bna, cont: ka },
          Process.Recv { channel: cb, binder: bnb, cont: kb }) => {
@@ -356,11 +356,11 @@ fn alpha_eq_inner(
             let mut new_env_q: Map<Text, Int> = clone_env(env_q);
             let _ = new_env_p.insert(bna.clone(), depth);
             let _ = new_env_q.insert(bnb.clone(), depth);
-            alpha_eq_inner(ka, kb, &new_env_p, &new_env_q, depth + 1)
+            alpha_eq_inner(ka.as_ref(), kb.as_ref(), &new_env_p, &new_env_q, depth + 1)
         },
         (Process.Replicate { inner: ia },
          Process.Replicate { inner: ib }) => {
-            alpha_eq_inner(ia, ib, env_p, env_q, depth)
+            alpha_eq_inner(ia.as_ref(), ib.as_ref(), env_p, env_q, depth)
         },
         // Variant mismatch — different process shapes can't be
         // α-equivalent regardless of binders.
@@ -423,19 +423,19 @@ implement PartialEq for Process {
             (Process.Zero, Process.Zero) => true,
             (Process.Par { left: la, right: ra },
              Process.Par { left: lb, right: rb }) =>
-                **la == **lb && **ra == **rb,
+                la.as_ref().eq(lb.as_ref()) && ra.as_ref().eq(rb.as_ref()),
             (Process.Restrict { name: na, body: ba },
              Process.Restrict { name: nb, body: bb }) =>
-                na == nb && **ba == **bb,
+                na == nb && ba.as_ref().eq(bb.as_ref()),
             (Process.Send { channel: ca, message: ma, cont: ka },
              Process.Send { channel: cb, message: mb, cont: kb }) =>
-                ca == cb && ma == mb && **ka == **kb,
+                ca == cb && ma == mb && ka.as_ref().eq(kb.as_ref()),
             (Process.Recv { channel: ca, binder: ba, cont: ka },
              Process.Recv { channel: cb, binder: bb, cont: kb }) =>
-                ca == cb && ba == bb && **ka == **kb,
+                ca == cb && ba == bb && ka.as_ref().eq(kb.as_ref()),
             (Process.Replicate { inner: ia },
              Process.Replicate { inner: ib }) =>
-                **ia == **ib,
+                ia.as_ref().eq(ib.as_ref()),
             _ => false,
         }
     }

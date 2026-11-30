@@ -116,8 +116,8 @@ public fn eval_face(f: &Face) -> Bool {
         Face.Bot => false,
         Face.IsZero(j) => interval_eq(*j, i0),
         Face.IsOne(j) => interval_eq(*j, i1),
-        Face.And(a, b) => eval_face(a) && eval_face(b),
-        Face.Or(a, b) => eval_face(a) || eval_face(b),
+        Face.And(a, b) => eval_face(a.as_ref()) && eval_face(b.as_ref()),
+        Face.Or(a, b) => eval_face(a.as_ref()) || eval_face(b.as_ref()),
     }
 }
 
