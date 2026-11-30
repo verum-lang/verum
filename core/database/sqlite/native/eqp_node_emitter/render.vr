@@ -8,11 +8,11 @@
 module core.database.sqlite.native.eqp_node_emitter.render;
 
 mount core.database.sqlite.native.eqp_node_emitter.node.{
-    EqpNode, EqpTree, depth_of,
+    EqpNode, EqpTree, count, depth_of,
 };
 mount base.{Bool, Text};
 
-// Prefix "|-- " times `level`. level 0 → empty.
+// Prefix each level with "|--". A root has no prefix.
 fn prefix_for(level: Int) -> Text {
     let mut out = "".clone();
     let mut i: Int = 0;
@@ -25,19 +25,19 @@ fn prefix_for(level: Int) -> Text {
 
 // Render a single node's line.
 public fn render_line(t: &EqpTree, n: &EqpNode) -> Text {
-    let d = depth_of(t, n.id);
+    let d = depth_of(t, n.id());
     let eff = if d < 0 { 0 } else { d - 1 };
     let safe = if eff < 0 { 0 } else { eff };
-    prefix_for(safe) + n.detail.clone()
+    prefix_for(safe) + n.detail().clone()
 }
 
 public fn render_all(t: &EqpTree) -> Text {
     let mut out = "".clone();
     let mut i: Int = 0;
-    while i < t.nodes.len() {
-        let line = render_line(t, &t.nodes[i]);
+    while i < count(t) {
+        let line = render_line(t, t.node_at(i));
         out = out + line;
-        if i + 1 < t.nodes.len() { out = out + "\n".clone(); }
+        if i + 1 < count(t) { out = out + "\n".clone(); }
         i = i + 1;
     }
     out
@@ -47,8 +47,8 @@ public fn render_all(t: &EqpTree) -> Text {
 public fn max_depth(t: &EqpTree) -> Int {
     let mut best: Int = 0;
     let mut i: Int = 0;
-    while i < t.nodes.len() {
-        let d = depth_of(t, t.nodes[i].id);
+    while i < count(t) {
+        let d = depth_of(t, t.node_at(i).id());
         if d > best { best = d; }
         i = i + 1;
     }

@@ -1,5 +1,5 @@
-// @test: typecheck-pass
-// @tier: 0
+// @test: run
+// @tier: all
 // @level: L2
 // @tags: sqlite, next_stmt, iteration, capi
 // @timeout: 5000
@@ -13,7 +13,14 @@ mount core.database.sqlite.native.next_stmt.engine.{
 };
 mount base.{Bool};
 
-fn noop(_id: Int64) {}
+static mut WALKED: Int64 = 0_i64;
+
+fn visit_in_order(id: Int64) {
+    unsafe {
+        WALKED = WALKED + 1_i64;
+        assert_eq(id, WALKED);
+    }
+}
 
 fn test_empty_list_returns_zero() {
     let l = new_list();
@@ -22,6 +29,8 @@ fn test_empty_list_returns_zero() {
 
 fn test_register_unique() {
     let mut l = new_list();
+    assert(!l.register(0_i64));
+    assert_eq(l.len(), 0);
     assert(l.register(1_i64));
     assert(!l.register(1_i64));
     assert_eq(l.len(), 1);
@@ -65,7 +74,9 @@ fn test_walk_all_visits_every_entry() {
     let _ = l.register(1_i64);
     let _ = l.register(2_i64);
     let _ = l.register(3_i64);
-    walk_all(&l, noop);
+    unsafe { WALKED = 0_i64; }
+    walk_all(&l, visit_in_order);
+    unsafe { assert_eq(WALKED, 3_i64); }
 }
 
 fn main() {

@@ -7,8 +7,8 @@
 // Two helpers wrapped around `StmtCursor` for common cases:
 //
 
-//  * `count_rows` — drive the cursor to completion + return row count
-//  * `take_first` — pull the first row id (or Maybe.None if no rows)
+//  * `collect_all` — step through rows and collect counters
+//  * `step_once` — step once and report whether it produced a row
 // =============================================================================
 
 @arch_module(
@@ -33,6 +33,12 @@ public type CollectStats is {
     busy_count: Int,
 }
 
+implement CollectStats {
+    public fn steps_taken(&self) -> Int64 { self.steps_taken }
+    public fn rows_yielded(&self) -> Int64 { self.rows_yielded }
+    public fn busy_count(&self) -> Int { self.busy_count }
+}
+
 public fn collect_stats_zero() -> CollectStats {
     CollectStats {
         rows_yielded: 0 as Int64,
@@ -53,7 +59,7 @@ public fn collect_all(
         let o = cursor.step(step_fn);
         stats.steps_taken = stats.steps_taken + 1_i64;
         if has_row(&o) {
-            (on_row)(cursor.stmt_id);
+            (on_row)(cursor.statement_id());
             stats.rows_yielded = stats.rows_yielded + 1_i64;
         } else if is_retriable(&o) {
             stats.busy_count = stats.busy_count + 1;

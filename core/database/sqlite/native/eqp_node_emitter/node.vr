@@ -16,6 +16,11 @@ public type EqpNode is {
     detail: Text,
 };
 
+implement EqpNode {
+    public(in core.database.sqlite.native.eqp_node_emitter) fn id(&self) -> Int { self.id }
+    public(in core.database.sqlite.native.eqp_node_emitter) fn detail(&self) -> &Text { &self.detail }
+}
+
 public fn new(id: Int, parent: Int, detail: Text) -> EqpNode {
     EqpNode { id: id, parent: parent, detail: detail }
 }
@@ -27,6 +32,10 @@ public fn is_root(n: &EqpNode) -> Bool {
 public type EqpTree is {
     nodes: List<EqpNode>,
 };
+
+implement EqpTree {
+    public(in core.database.sqlite.native.eqp_node_emitter) fn node_at(&self, index: Int) -> &EqpNode { &self.nodes[index] }
+}
 
 public fn empty_tree() -> EqpTree {
     EqpTree { nodes: List.new() }
@@ -48,7 +57,7 @@ public fn has_node_with_id(t: &EqpTree, id: Int) -> Bool {
     false
 }
 
-// Depth of a node in the tree (root = 0). -1 if not found.
+// Nodes whose parent is zero have depth one. Missing parents and cycles return -1.
 public fn depth_of(t: &EqpTree, id: Int) -> Int {
     let mut current = id;
     let mut d: Int = 0;
