@@ -1,0 +1,21 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, snapshot, wal, map
+// @description: A snapshot distinguishes an absent frame from byte offset zero.
+module snapshot_page_lookup;
+mount core.collections.map.Map;
+mount core.database.sqlite.native.l1_pager.snapshot.snapshot_with_overlay;
+
+fn probe_snapshot_lookup() -> Int {
+    let mut offsets: Map<Int, Int> = Map.new();
+    let _ = offsets.insert(3, 0);
+    let _ = offsets.insert(7, 4128);
+    let snap = snapshot_with_overlay(9, 1, 0, offsets);
+    if snap.lookup(3) != 0 { return 0; }
+    if snap.lookup(7) != 4128 { return 0; }
+    if snap.lookup(4) != -1 { return 0; }
+    1
+}
+
+fn main() { assert(probe_snapshot_lookup() == 1); }
