@@ -200,6 +200,10 @@ impl TypeChecker {
         for place in std::iter::once(place).chain(args.iter()) {
             let mut step = unparen(place);
             while let Some((operand, _)) = place_operand(step) {
+                if let ExprKind::Index { index, .. } = &step.kind {
+                    requested.entry(std::ptr::from_ref(unparen(index)).addr())
+                        .or_insert(PlaceOperand::TypeOnly(None));
+                }
                 let selecting_field = matches!(&step.kind, ExprKind::Field { .. });
                 step = unparen(operand);
                 if !matches!(&step.kind, ExprKind::Path(p) if p.segments.len() == 1 && self.ctx.env.lookup(p.last_segment_name()).is_some())
@@ -373,6 +377,10 @@ impl TypeChecker {
             }
             let crossed_reference = self.check_write_through_reference(&ty, auto_deref, operand.span)?;
             replaces_referent |= crossed_reference || !auto_deref;
+            if let ExprKind::Index { index, .. } = &step.kind {
+                let key = self.place_operand_type(index)?;
+                self.require_mutable_index(&ty, &key, step.span)?;
+            }
             if auto_deref && self.projection_carrier(&ty, operand.span)?.refined {
                 return Err(TypeError::OtherWithCodeSpanned {
                     code: "E405".into(),
@@ -553,6 +561,38 @@ impl TypeChecker {
             message: "reference permission exceeds the alias resolution limit".into(),
             span,
         })
+    }
+
+    /// An exclusive projection needs the same key on its own storage. The
+    /// input types were observed while evaluating the path and its keys.
+    fn require_mutable_index(&mut self, owner: &Type, key: &Type, span: Span) -> Result<()> {
+        use crate::protocol::ProtocolBound;
+        use verum_common::well_known_types::WellKnownProtocol;
+
+        let mut current = self.place_reference_head(owner, span)?;
+        for _ in 0..=16 {
+            let referent = self.unwrap_reference_type(&current);
+            current = self.place_reference_head(referent, span)?;
+            if current.sequence_domain().is_some() || self.declared_list_element(&current).is_some() {
+                return Ok(());
+            }
+            self.load_source_index_methods(&current, key)?;
+            if self.protocol_checker.read().resolve_index_direct(&current, Some(key)).is_some() {
+                break;
+            }
+            let Some(target) = self.find_deref_target_type(&current, span)? else { break };
+            self.require_mutable_deref(&current, span)?;
+            current = target;
+        }
+        let protocol_owner = WellKnownProtocol::Index.canonical_archive_modules()[0];
+        let name = self.source_operator_in(protocol_owner, self.operator_protocols.index_mut_protocol());
+        let bound = ProtocolBound::positive(Self::text_to_path(&name), List::from_single(key.clone()));
+        let (premises, callables) = self.method_dispatch_premises(span)?;
+        self.prove_associated_bounds(&current, &[bound], &premises, &callables, span)
+            .map_err(|cause| TypeError::InvalidIndex {
+                message: format!("writing through an index of {current} requires {name}<{key}>: {cause}").into(),
+                span,
+            })
     }
 
     fn check_explicit_mutable_deref(&mut self, receiver: &Type, span: Span) -> Result<()> {

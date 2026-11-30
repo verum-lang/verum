@@ -1,0 +1,10 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E310 "requires core.base.protocols.IndexMut<Int>"
+
+mount core.base.data.Data;
+
+fn borrow_element(value: &mut Data) -> &mut Data {
+    &mut value[0]
+}
