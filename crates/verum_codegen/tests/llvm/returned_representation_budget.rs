@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn allocating_a_list_preserves_unrelated_parameters_and_checks_the_packed_extent() {
+    let ast = verum_fast_parser::Parser::new("fn collect(owner: Int, capacity: Int) -> Int { owner }")
+        .parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("collect").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    for (operands, valid) in [(vec![3, 1], true), (vec![3], false), (vec![3, 1, 0], false)] {
+        module.functions.iter_mut().find(|function| function.id == id).unwrap().instructions = Some(vec![
+            I::NewList { dst: Reg(2), capacity_hint: 5 },
+            I::MemExtended { sub_op: Mem::NewByteList.to_byte(), operands },
+            I::Ret { value: Reg(0) },
+        ]);
+        let facts = Analysis::new(&module, &calls, &Map::new()).body(id);
+        if valid {
+            assert_eq!(facts.parameter_uses.as_slice(), [4, 8]);
+            assert!(matches!(facts.result, R::Parameter(0, _)));
+            assert!(!facts.may_write);
+        } else {
+            assert!(facts.parameter_uses.is_empty());
+            assert_eq!(facts.result, R::Unknown);
+        }
+    }
+}
+
+#[test]
 fn retaining_a_wrapper_reads_only_its_selected_object_and_updates_its_counter_place() {
     let ast = verum_fast_parser::Parser::new("fn retain(handle: Int, count: Int, other: Int) {}")
         .parse_module().unwrap();

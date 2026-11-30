@@ -703,8 +703,18 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 | I::LoadTrue { dst }
                 | I::LoadFalse { dst }
                 | I::LoadSmallI { dst, .. }
+                | I::NewList { dst, .. }
                 | I::New { dst, .. }
                 | I::NewG { dst, .. } => write = Some((*dst, R::Value)),
+                I::MemExtended { sub_op, operands } if *sub_op == Mem::NewByteList.to_byte() => {
+                    let Ok([dst, capacity]) = super::instruction::exact_operand_registers(operands) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    // The allocator takes a scalar extent and returns a fresh
+                    // owner. It cannot read or replace any caller-owned place.
+                    use_input(capacity, 8, &state);
+                    write = Some((dst, R::Value));
+                }
                 I::TypeResource { dst, .. } | I::TypeIdentity { dst, .. } | I::TypeLayout { dst, .. } => {
                     write = Some((*dst, R::Value));
                 }
