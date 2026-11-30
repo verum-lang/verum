@@ -61,7 +61,7 @@ PRELUDE_SOURCE = CORE / "mod.vr"
 # intrinsic itself, whose codegen strategy was an `llvm.bitcast` between two record
 # layouts that do not correspond. One collision removed by deleting the thing, which is
 # the only way this number goes down that also removes a hazard.
-BASELINE_ALL = 614
+BASELINE_ALL = 612
 BASELINE_SQLITE = 84
 # The PRELUDE scope — the subset a user meets without importing anything.
 # This is not a stylistic count: for these names the ambiguity DECIDES which
@@ -81,7 +81,7 @@ BASELINE_SQLITE = 84
 BASELINE_PRELUDE = 17
 # Same populations under the (name, arity, first-param type) key — the
 # REUSE question. Duplicated WORK, not merely a shared verb.
-BASELINE_ALL_TYPED = 295
+BASELINE_ALL_TYPED = 293
 # `--kind types`: two TOP-LEVEL type declarations — public OR private —
 # sharing a SIMPLE NAME in different modules. Frozen at the measured count.
 #

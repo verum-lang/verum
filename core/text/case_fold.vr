@@ -34,6 +34,7 @@ module core.text.case_fold;
 // =============================================================================
 
 mount core.text.text.Text;
+mount core.text.char.*;
 mount core.base.ordering.Ordering;
 
 // -----------------------------------------------------------------------------

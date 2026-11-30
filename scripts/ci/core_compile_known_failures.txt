@@ -177,7 +177,6 @@ core/database/sqlite/native/exec/engine.vr
 core/database/sqlite/native/fts5/query/ast.vr
 core/database/sqlite/native/fts5_offsets_fn_api/auxdata.vr
 core/database/sqlite/native/get_table_api/engine.vr
-core/database/sqlite/native/hash_api/table.vr
 core/database/sqlite/native/hooks_api/mod.vr
 core/database/sqlite/native/integrity_walker_api/walker.vr
 core/database/sqlite/native/l0_vfs/posix_vfs.vr

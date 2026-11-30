@@ -5,18 +5,16 @@
 // @timeout: 5000
 // @expected-exit: 0
 
-mount core.database.sqlite.native.hash_api.entry.{
-    HashEntry, new_entry, keys_equal,
-};
+mount core.text.case_fold.equal_ascii_nocase;
 mount core.database.sqlite.native.hash_api.table.{
     HashTable, new_table,
 };
 mount base.{Bool, Maybe};
 
 fn test_keys_equal_case_insensitive() {
-    assert(keys_equal(&"FooBar".clone(), &"foobar".clone()));
-    assert(keys_equal(&"FooBar".clone(), &"FOOBAR".clone()));
-    assert(!keys_equal(&"FooBar".clone(), &"FooBaz".clone()));
+    assert(equal_ascii_nocase(&"FooBar".clone(), &"foobar".clone()));
+    assert(equal_ascii_nocase(&"FooBar".clone(), &"FOOBAR".clone()));
+    assert(!equal_ascii_nocase(&"FooBar".clone(), &"FooBaz".clone()));
 }
 
 fn test_insert_and_find() {
@@ -71,11 +69,24 @@ fn test_audit_counters() {
     let _ = t.insert("a".clone(), 1 as Int64);
     let _ = t.insert("b".clone(), 2 as Int64);
     let _ = t.remove(&"a".clone());
-    assert_eq(t.inserts, 2 as Int64);
-    assert_eq(t.removes, 1 as Int64);
+    assert_eq(t.insertions(), 2 as Int64);
+    assert_eq(t.removals(), 1 as Int64);
+}
+
+fn test_case_preserves_non_ascii_and_zero_handles() {
+    let mut t = new_table();
+    let _ = t.insert("ÄX".clone(), 0_i64);
+    assert(t.find_value(&"Äx".clone()) is Maybe.Some(0_i64));
+    assert(t.find_value(&"äx".clone()) is Maybe.None);
+    let _ = t.insert("Äx".clone(), 73_i64);
+    assert_eq(t.insertions(), 1_i64);
+    assert(t.remove(&"ÄX".clone()) is Maybe.Some(73_i64));
+    assert(t.remove(&"ÄX".clone()) is Maybe.None);
+    assert_eq(t.removals(), 1_i64);
 }
 
 fn main() {
+    test_case_preserves_non_ascii_and_zero_handles();
     test_keys_equal_case_insensitive();
     test_insert_and_find();
     test_insert_overwrite_returns_prev();

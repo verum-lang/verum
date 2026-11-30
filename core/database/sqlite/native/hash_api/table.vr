@@ -1,5 +1,5 @@
 // =============================================================================
-// hash_api/table.vr — ordered table + CI-lookup
+// SQLite identifier table
 // =============================================================================
 // Spec: SQLite C API
 // =============================================================================
@@ -11,14 +11,12 @@
 )
 module core.database.sqlite.native.hash_api.table;
 
-mount base.{Bool, Maybe, Text};
-mount collections.List;
-mount core.database.sqlite.native.hash_api.entry.{
-    HashEntry, new_entry, keys_equal,
-};
+mount base.{Maybe, Text};
+mount core.collections.map.Map;
+mount core.text.case_fold.fold_text_ascii;
 
 public type HashTable is {
-    entries: List<HashEntry>,
+    entries: Map<Text, Int64>,
     /// Monotone insertion counter (for audit).
     inserts: Int64,
     /// Monotone removal counter.
@@ -27,49 +25,35 @@ public type HashTable is {
 
 public fn new_table() -> HashTable {
     HashTable {
-        entries: List.new(),
+        entries: Map.new(),
         inserts: 0 as Int64,
         removes: 0 as Int64,
     }
 }
 
 implement HashTable {
-    fn find(&self, key: &Text) -> Int {
-        let mut i: Int = 0;
-        while i < self.entries.len() {
-            if keys_equal(&self.entries.get(i).key, key) { return i; }
-            i = i + 1;
-        }
-        -1
-    }
-
     /// Inserts (or overwrites). Returns the previous value or 0.
     public fn insert(&mut self, key: Text, value: Int64) -> Int64 {
-        let idx = self.find(&key);
-        if idx >= 0 {
-            let prev = self.entries.get(idx).value;
-            self.entries.get_mut(idx).value = value;
-            return prev;
+        match self.entries.insert(fold_text_ascii(&key), value) {
+            Maybe.Some(previous) => previous,
+            Maybe.None => {
+                self.inserts = self.inserts + 1_i64;
+                0_i64
+            }
         }
-        self.entries.push(new_entry(key, value));
-        self.inserts = self.inserts + 1_i64;
-        0 as Int64
     }
 
     public fn find_value(&self, key: &Text) -> Maybe<Int64> {
-        let idx = self.find(key);
-        if idx < 0 { return Maybe.None; }
-        Maybe.Some(self.entries.get(idx).value)
+        self.entries.get(fold_text_ascii(key))
     }
 
     public fn remove(&mut self, key: &Text) -> Maybe<Int64> {
-        let idx = self.find(key);
-        if idx < 0 { return Maybe.None; }
-        let prev = self.entries.get(idx).value;
-        let _ = self.entries.remove(idx);
-        self.removes = self.removes + 1_i64;
-        Maybe.Some(prev)
+        let removed = self.entries.remove(fold_text_ascii(key));
+        if removed is Maybe.Some(_) { self.removes = self.removes + 1_i64; }
+        removed
     }
 
     public fn count(&self) -> Int { self.entries.len() }
+    public fn insertions(&self) -> Int64 { self.inserts }
+    public fn removals(&self) -> Int64 { self.removes }
 }
