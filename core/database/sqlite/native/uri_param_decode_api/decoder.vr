@@ -48,7 +48,7 @@ fn integer_prefix(bytes: &[Byte], start: Int, radix: Int, limit: UInt64) -> Mayb
 public(in core.database.sqlite.native) fn decode_boolean(raw: &Text) -> Maybe<Bool> {
     let bytes = raw.as_bytes();
     if bytes.len() > 0 && bytes[0].is_ascii_digit() {
-        // SQLite reads a nonnegative Int32 prefix and tests its low byte.
+        // SQLite 3.45.0, the declared compatibility target, tests the low byte of an Int32 prefix.
         let hex = hex_prefix(bytes);
         let start = if hex { 2 } else { 0 };
         let radix = if hex { 16 } else { 10 };
