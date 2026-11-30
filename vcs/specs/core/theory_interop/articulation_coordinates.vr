@@ -1,0 +1,23 @@
+// @test: run
+// @tier: all
+// @level: L1
+// @expected-exit: 0
+// @tags: theory_interop, articulation, coord
+// @timeout: 5000
+
+module coordinate_projection_client;
+mount core.action.articulation.articulation_new;
+mount core.theory_interop.coord.{coord_of, coord_eq, msfs_coord, ord_finite, ord_zero, ord_omega, ord_omega_plus};
+
+fn main() -> Int {
+    assert(coord_eq(coord_of(articulation_new("actic.raw", "arnold_catastrophe", "schreiber_dcct")), msfs_coord("actic.raw", ord_zero(), false)));
+    assert(coord_eq(coord_of(articulation_new("petz_classification", "owl2_fs", "schreiber_dcct")), msfs_coord("petz_classification", ord_finite(2), false)));
+    assert(coord_eq(coord_of(articulation_new("arnold_catastrophe", "lurie_htt", "schreiber_dcct")), msfs_coord("arnold_catastrophe", ord_finite(2), true)));
+    assert(coord_eq(coord_of(articulation_new("owl2_fs", "connes_reconstruction", "schreiber_dcct")), msfs_coord("owl2_fs", ord_finite(1), true)));
+    assert(coord_eq(coord_of(articulation_new("lurie_htt", "baez_dolan", "schreiber_dcct")), msfs_coord("lurie_htt", ord_omega(), true)));
+    assert(coord_eq(coord_of(articulation_new("connes_reconstruction", "schreiber_dcct", "schreiber_dcct")), msfs_coord("connes_reconstruction", ord_omega(), false)));
+    assert(coord_eq(coord_of(articulation_new("baez_dolan", "user_lab.local", "schreiber_dcct")), msfs_coord("baez_dolan", ord_omega_plus(1), true)));
+    assert(coord_eq(coord_of(articulation_new("schreiber_dcct", "actic.raw", "schreiber_dcct")), msfs_coord("schreiber_dcct", ord_omega_plus(2), true)));
+    assert(coord_eq(coord_of(articulation_new("user_lab.local", "petz_classification", "schreiber_dcct")), msfs_coord("user_lab.local", ord_zero(), true)));
+    0
+}
