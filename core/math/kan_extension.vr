@@ -56,7 +56,7 @@ mount core.math.category.{LeftKanExtension, RightKanExtension};
 ///
 
 /// Pointwise: Lan_K F(e) = colim_{(K ↓ e)} F
-public type InfLeftKanExtension<C, D, E: InfinityCategory> is protocol
+public type InfLeftKanExtension<C: InfinityCategory, D: InfinityCategory, E: InfinityCategory> is protocol
     extends InfinityFunctor<E, D>
 {
     /// The source functor F : C → D.
@@ -66,7 +66,7 @@ public type InfLeftKanExtension<C, D, E: InfinityCategory> is protocol
     fn extension_functor(&self) -> InfinityFunctor<C, E>;
 
     /// The unit: η : F → Lan_K F ∘ K.
-    fn unit(&self, c: C.cells(0)) -> D.cells(1);
+    fn unit(&self, c: C.Object) -> D.Arrow;
 
     /// Universal property: Map(Lan_K F, G) ≃ Map(F, G ∘ K).
     @verify(formal)
@@ -74,7 +74,7 @@ public type InfLeftKanExtension<C, D, E: InfinityCategory> is protocol
 
     /// Pointwise formula: Lan_K F(e) = colim_{(K ↓ e)} F.
     @verify(formal)
-    fn pointwise_colimit(&self, e: E.cells(0)) -> Bool;
+    fn pointwise_colimit(&self, e: E.Object) -> Bool;
 };
 
 // =============================================================================
@@ -83,20 +83,20 @@ public type InfLeftKanExtension<C, D, E: InfinityCategory> is protocol
 
 /// **Right Kan extension**: Ran_K F(e) = lim_{(e ↓ K)} F.
 /// Dual to left Kan extension, using limits instead of colimits.
-public type InfRightKanExtension<C, D, E: InfinityCategory> is protocol
+public type InfRightKanExtension<C: InfinityCategory, D: InfinityCategory, E: InfinityCategory> is protocol
     extends InfinityFunctor<E, D>
 {
     fn source_functor(&self) -> InfinityFunctor<C, D>;
     fn extension_functor(&self) -> InfinityFunctor<C, E>;
 
     /// The counit: ε : Ran_K F ∘ K → F.
-    fn counit(&self, c: C.cells(0)) -> D.cells(1);
+    fn counit(&self, c: C.Object) -> D.Arrow;
 
     @verify(formal)
     fn universal_property(&self, g: &InfinityFunctor<E, D>) -> Bool;
 
     @verify(formal)
-    fn pointwise_limit(&self, e: E.cells(0)) -> Bool;
+    fn pointwise_limit(&self, e: E.Object) -> Bool;
 };
 
 // =============================================================================
@@ -105,7 +105,7 @@ public type InfRightKanExtension<C, D, E: InfinityCategory> is protocol
 
 /// For a functor K : C → E, the precomposition functor K* has both
 /// a left adjoint (Lan_K) and a right adjoint (Ran_K).
-public type KanExtensionTriple<C, D, E: InfinityCategory> is protocol {
+public type KanExtensionTriple<C: InfinityCategory, D: InfinityCategory, E: InfinityCategory> is protocol {
     /// Precomposition K* : Fun(E, D) → Fun(C, D).
     fn precomposition(&self, g: InfinityFunctor<E, D>) -> InfinityFunctor<C, D>;
 
@@ -131,18 +131,18 @@ public type KanExtensionTriple<C, D, E: InfinityCategory> is protocol {
 /// A Kan extension is **pointwise** when its value at each object is
 /// computed by the pointwise (co)limit formula. In presentable
 /// ∞-categories, all Kan extensions are pointwise.
-public type PointwiseKanExtension<C, D, E: InfinityCategory> is protocol {
+public type PointwiseKanExtension<C: InfinityCategory, D: InfinityCategory, E: InfinityCategory> is protocol {
     fn is_pointwise(&self) -> Bool;
 
     /// Pointwise formula: value at e equals the (co)limit over the
     /// comma category.
     @verify(formal)
-    fn pointwise_formula(&self, e: E.cells(0)) -> Bool;
+    fn pointwise_formula(&self, e: E.Object) -> Bool;
 };
 
 /// Preservation of Kan extensions: H : D → D' preserves left Kan
 /// extensions along K when H(Lan_K F) ≃ Lan_K(H ∘ F).
-public type KanPreservingFunctor<C, D, E, DPrime: InfinityCategory> is protocol
+public type KanPreservingFunctor<C: InfinityCategory, D: InfinityCategory, E: InfinityCategory, DPrime: InfinityCategory> is protocol
     extends InfinityFunctor<D, DPrime>
 {
     @verify(formal)

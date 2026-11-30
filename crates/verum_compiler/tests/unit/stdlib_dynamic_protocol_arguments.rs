@@ -44,3 +44,32 @@ fn release_generic_dynamic_protocol_declarations() {
     assert_eq!(bound.protocol, verum_types::protocol::ProtocolBound::object("core.math.infinity_topos.GrothendieckTopology").protocol);
     assert_eq!(bound.args.as_slice(), std::slice::from_ref(&fields[&Text::from("underlying_category")]));
 }
+
+#[test]
+fn presheaf_restriction_uses_the_given_arrow_and_presheaf() {
+    let session = crate::Session::new(crate::CompilerOptions::default());
+    let (registry, phase) = release_stdlib_graph(&session);
+    for (body, accepted) in [
+        ("p.restrict(f, s)", true),
+        ("q.restrict(f, s)", false),
+        ("p.restrict(g, s)", false),
+        ("s", false),
+    ] {
+        let source = format!("module presheaf_client;
+            mount core.math.infinity_category.InfinityCategory;
+            mount core.math.infinity_topos.{{InfPresheaf, SheafInfinityTopos, Site, construct_sheaf_topos}};
+            fn from_site<C:InfinityCategory,X:SheafInfinityTopos<C>>(site:Site<C>)->X {{
+                construct_sheaf_topos<C,X>(site)
+            }}
+            fn pull<C:InfinityCategory,F:InfPresheaf<C>>(p:&F, q:&F, f:C.Arrow, g:C.Arrow,
+                s:p.sections(C.target(f))) -> p.sections(C.source(f)) {{ {body} }}");
+        let module = Parser::new(&source).parse_module().unwrap();
+        let result = check_source_module(&mut phase.configured_checker(), "presheaf_client", &module, &registry);
+        if accepted {
+            result.unwrap_or_else(|errors| panic!("{body}: {errors:?}"));
+        } else {
+            let errors = result.expect_err(body);
+            assert!(errors.iter().any(|error| error.message().to_ascii_lowercase().contains("mismatch")), "{body}: {errors:?}");
+        }
+    }
+}

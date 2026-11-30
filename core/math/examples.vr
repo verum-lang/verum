@@ -2182,7 +2182,12 @@ implement QuasiCategory for PointSimplicialSet {
     }
 }
 
-implement InfinityCategory for PointSimplicialSet {}
+implement InfinityCategory for PointSimplicialSet {
+    type Object = ();
+    type Arrow = ();
+    pure fn source(f: ()) -> () { f }
+    pure fn target(f: ()) -> () { f }
+}
 
 // PointSimplicialSet is trivially a fibre of the identity fibration
 // over itself: the base object is 0, the inclusion is the identity,
@@ -2225,26 +2230,6 @@ implement InfinityTopos for PointSimplicialSet {
     }
 
     fn groupoid_objects_effective(&self) -> Bool {
-        true
-    }
-}
-
-// And, since the sheaves on the trivial site are equivalent to the
-// terminal ∞-topos itself, PointSimplicialSet is also a
-// `SheafInfinityTopos<IntegerPathCategory>`. The underlying site is
-// encoded as integer 0 (the discrete topology on a single object),
-// sheafification is the identity, and its left-exactness holds
-// trivially.
-implement SheafInfinityTopos<IntegerPathCategory> for PointSimplicialSet {
-    fn underlying_site(&self) -> Int {
-        0
-    }
-
-    fn sheafification(&self, p: &Int) -> Int {
-        *p
-    }
-
-    fn sheafification_is_left_exact(p: &Int, q: &Int) -> Bool {
         true
     }
 }
@@ -2429,7 +2414,12 @@ implement QuasiCategory for PointDiscreteInfCategory {
     }
 }
 
-implement InfinityCategory for PointDiscreteInfCategory {}
+implement InfinityCategory for PointDiscreteInfCategory {
+    type Object = ();
+    type Arrow = ();
+    pure fn source(f: ()) -> () { f }
+    pure fn target(f: ()) -> () { f }
+}
 
 implement DiscreteInfCategory for PointDiscreteInfCategory {
     fn objects(&self) -> List<Int> {
@@ -2616,7 +2606,12 @@ implement QuasiCategory for TrivialOppositeInfCat {
     }
 }
 
-implement InfinityCategory for TrivialOppositeInfCat {}
+implement InfinityCategory for TrivialOppositeInfCat {
+    type Object = ();
+    type Arrow = ();
+    pure fn source(f: ()) -> () { f }
+    pure fn target(f: ()) -> () { f }
+}
 
 implement OppositeInfCategory<PointSimplicialSet> for TrivialOppositeInfCat {
     fn original(&self) -> Int {
@@ -2672,7 +2667,12 @@ implement QuasiCategory for TrivialFunctorInfCat {
     }
 }
 
-implement InfinityCategory for TrivialFunctorInfCat {}
+implement InfinityCategory for TrivialFunctorInfCat {
+    type Object = ();
+    type Arrow = ();
+    pure fn source(f: ()) -> () { f }
+    pure fn target(f: ()) -> () { f }
+}
 
 implement FunctorInfCategory<PointSimplicialSet, PointSimplicialSet>
     for TrivialFunctorInfCat {

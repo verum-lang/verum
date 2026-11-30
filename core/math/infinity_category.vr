@@ -58,11 +58,15 @@ public type QuasiCategory is protocol extends SimplicialSet {
     fn fill_inner_horn(h: &Horn) -> Simplex;
 };
 
-/// An **∞-category** is presented as a quasi-category. This alias
-/// fixes terminology: downstream code (∞-functors, mapping spaces,
-/// presheaves, ∞-topoi) speaks about "∞-categories" and resolves
-/// the implementation to `QuasiCategory` under the hood.
-public type InfinityCategory is protocol extends QuasiCategory {};
+/// An **∞-category** is presented as a quasi-category. Objects are
+/// 0-simplices and arrows are 1-simplices. Each category supplies their
+/// carriers and the two endpoints used to index presheaf sections.
+public type InfinityCategory is protocol extends QuasiCategory {
+    type Object;
+    type Arrow;
+    pure fn source(f: Self.Arrow) -> Self.Object;
+    pure fn target(f: Self.Arrow) -> Self.Object;
+};
 
 // =============================================================================
 // 2. ∞-Functors

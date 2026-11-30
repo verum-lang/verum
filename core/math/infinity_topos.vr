@@ -60,40 +60,40 @@ mount core.math.hott.{Equiv, IsContr, refl, transport};
 /// of the representable presheaf y(c).
 public type Sieve<C: InfinityCategory> is protocol {
     /// The target object this sieve sits over.
-    fn target(&self) -> C.cells(0);
+    fn target(&self) -> C.Object;
 
     /// Check whether a morphism `f : d → c` belongs to this sieve.
-    fn contains(&self, f: C.cells(1)) -> Bool;
+    fn contains(&self, f: C.Arrow) -> Bool;
 
     /// Closure under precomposition: if `f ∈ S` and `g : e → d`, then
     /// `f ∘ g ∈ S`.
     @verify(formal)
-    fn closed_under_precomposition(&self, f: C.cells(1), g: C.cells(1)) -> Bool;
+    fn closed_under_precomposition(&self, f: C.Arrow, g: C.Arrow) -> Bool;
 };
 
 /// The maximal sieve on an object: contains all morphisms.
 public type MaximalSieve<C: InfinityCategory> is {
-    obj: C.cells(0),
+    obj: C.Object,
 };
 
-implement Sieve<C> for MaximalSieve<C> {
-    fn target(&self) -> C.cells(0) { self.obj }
-    fn contains(&self, f: C.cells(1)) -> Bool { true }
+implement<C: InfinityCategory> Sieve<C> for MaximalSieve<C> {
+    fn target(&self) -> C.Object { self.obj }
+    fn contains(&self, f: C.Arrow) -> Bool { true }
     @verify(formal)
-    fn closed_under_precomposition(&self, f: C.cells(1), g: C.cells(1)) -> Bool { true }
+    fn closed_under_precomposition(&self, f: C.Arrow, g: C.Arrow) -> Bool { true }
 }
 
 /// Pullback of a sieve along a morphism: f*(S) = {g | f ∘ g ∈ S}.
 public fn pullback_sieve<C: InfinityCategory, S: Sieve<C>>(
     sieve: &S,
-    f: C.cells(1),
+    f: C.Arrow,
 ) -> PullbackSieve<C, S> {
     PullbackSieve { original: sieve, morphism: f }
 }
 
 public type PullbackSieve<C: InfinityCategory, S: Sieve<C>> is {
     original: &S,
-    morphism: C.cells(1),
+    morphism: C.Arrow,
 };
 
 /// A **Grothendieck topology** on an ∞-category C assigns to every
@@ -105,20 +105,20 @@ public type PullbackSieve<C: InfinityCategory, S: Sieve<C>> is {
 ///  3. **Transitivity**: a sieve covered by coverings is covering.
 public type GrothendieckTopology<C: InfinityCategory> is protocol {
     /// Is the sieve `s` a covering sieve of object `c`?
-    fn is_covering(&self, c: C.cells(0), s: &dyn Sieve<C>) -> Bool;
+    fn is_covering(&self, c: C.Object, s: &dyn Sieve<C>) -> Bool;
 
     /// Maximality: the maximal sieve on any object is covering.
     @verify(formal)
-    fn maximality(&self, c: C.cells(0)) -> Bool;
+    fn maximality(&self, c: C.Object) -> Bool;
 
     /// Stability: pullback of covering sieves along any morphism is covering.
     @verify(formal)
-    fn stability(&self, c: C.cells(0), f: C.cells(1), s: &dyn Sieve<C>) -> Bool;
+    fn stability(&self, c: C.Object, f: C.Arrow, s: &dyn Sieve<C>) -> Bool;
 
     /// Transitivity: if S is a sieve on c such that for every f: d → c
     /// in some covering R, f*(S) is covering, then S is covering.
     @verify(formal)
-    fn transitivity(&self, c: C.cells(0), s: &dyn Sieve<C>, r: &dyn Sieve<C>) -> Bool;
+    fn transitivity(&self, c: C.Object, s: &dyn Sieve<C>, r: &dyn Sieve<C>) -> Bool;
 };
 
 // =============================================================================
@@ -138,18 +138,18 @@ public type Site<C: InfinityCategory> is {
 /// A **presheaf** on C with values in ∞-groupoids: C^op → ∞-Grpd.
 public type InfPresheaf<C: InfinityCategory> is protocol {
     /// Apply the presheaf to an object, producing an ∞-groupoid.
-    fn sections(&self, c: C.cells(0)) -> Type;
+    pure fn sections(&self, c: C.Object) -> Type;
 
     /// Restriction map along a morphism f : d → c.
-    fn restrict(&self, f: C.cells(1), s: self.sections(C.target(f))) -> self.sections(C.source(f));
+    fn restrict(&self, f: C.Arrow, s: self.sections(C.target(f))) -> self.sections(C.source(f));
 
     /// Functoriality: restriction along identity is the identity.
     @verify(formal)
-    fn restrict_identity(&self, c: C.cells(0), s: self.sections(c)) -> Bool;
+    fn restrict_identity(&self, c: C.Object, s: self.sections(c)) -> Bool;
 
     /// Functoriality: restriction along composition is composed restrictions.
     @verify(formal)
-    fn restrict_compose(&self, f: C.cells(1), g: C.cells(1), s: self.sections(C.target(f))) -> Bool;
+    fn restrict_compose(&self, f: C.Arrow, g: C.Arrow, s: self.sections(C.target(f))) -> Bool;
 };
 
 /// An **∞-sheaf** on a site (C, J): a presheaf satisfying descent.
@@ -161,7 +161,7 @@ public type InfSheaf<C: InfinityCategory> is protocol extends InfPresheaf<C> {
     /// Descent: the canonical map to the homotopy limit over any
     /// covering sieve is an equivalence.
     @verify(formal)
-    fn descent(&self, c: C.cells(0), s: &dyn Sieve<C>) -> Bool;
+    fn descent(&self, c: C.Object, s: &dyn Sieve<C>) -> Bool;
 };
 
 // =============================================================================
@@ -219,14 +219,20 @@ public type InfinityTopos is protocol extends InfinityCategory {
 ///  - Yoneda embedding: y : C → Sh(C)
 ///  - Left-exactness of sheafification
 public type SheafInfinityTopos<C: InfinityCategory> is protocol extends InfinityTopos {
-    /// The site this ∞-topos is built from.
+    /// The sheaf assigned to a presheaf by the reflector.
+    type Sheafification<P: InfPresheaf<C>>: InfSheaf<C>;
+    /// The carrier of the representable sheaves.
+    type Representable: InfSheaf<C>;
+
+    /// Construct the model for the supplied category and topology.
+    fn from_site(site: Site<C>) -> Self;
     fn underlying_site(&self) -> Site<C>;
 
     /// Sheafification: the left-exact left adjoint PSh(C) → Sh(C).
-    fn sheafification(&self, presheaf: &dyn InfPresheaf<C>) -> dyn InfSheaf<C>;
+    fn sheafification<P: InfPresheaf<C>>(&self, presheaf: &P) -> Self.Sheafification<P>;
 
     /// Yoneda embedding: C → Sh(C).
-    fn yoneda(&self, c: C.cells(0)) -> dyn InfSheaf<C>;
+    fn yoneda(&self, c: C.Object) -> Self.Representable;
 
     /// Sheafification preserves finite limits (left-exactness).
     @verify(formal)
@@ -237,9 +243,9 @@ public type SheafInfinityTopos<C: InfinityCategory> is protocol extends Infinity
     fn yoneda_fully_faithful(&self) -> Bool;
 };
 
-/// Construct the sheaf ∞-topos from a site.
-public fn construct_sheaf_topos<C: InfinityCategory>(site: Site<C>) -> dyn SheafInfinityTopos<C> {
-    @builtin_construct_sheaf_topos(site)
+/// Construct the requested sheaf ∞-topos model from the supplied site.
+public fn construct_sheaf_topos<C: InfinityCategory, X: SheafInfinityTopos<C>>(site: Site<C>) -> X {
+    X.from_site(site)
 }
 
 // =============================================================================
@@ -251,14 +257,14 @@ public fn construct_sheaf_topos<C: InfinityCategory>(site: Site<C>) -> dyn Sheaf
 /// higher coherent structure encoding homotopy-coherent truth values.
 public type InfSubobjectClassifier<X: InfinityTopos> is protocol {
     /// The classifier object Ω in X.
-    fn omega(&self) -> X.cells(0);
+    fn omega(&self) -> X.Object;
 
     /// Classify a monomorphism m : U ↪ X by its characteristic map χ_m : X → Ω.
-    fn classify(&self, m: X.cells(1)) -> X.cells(1);
+    fn classify(&self, m: X.Arrow) -> X.Arrow;
 
     /// The pullback of `true : 1 → Ω` along `χ_m` recovers `m`.
     @verify(formal)
-    fn pullback_of_true_is_mono(&self, m: X.cells(1)) -> Bool;
+    fn pullback_of_true_is_mono(&self, m: X.Arrow) -> Bool;
 };
 
 // =============================================================================
