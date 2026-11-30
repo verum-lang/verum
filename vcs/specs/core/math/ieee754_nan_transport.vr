@@ -1,0 +1,28 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @expected-exit: 0
+// @tags: math, ieee754, nan
+// @description: Binary64 transport preserves signalling bits and signed quiet NaNs.
+
+module ieee754_nan_transport;
+
+mount core.intrinsics.conversion.{f64_from_bits, f64_to_bits};
+mount core.math.ieee754.{copysign, is_nan, nan, signbit};
+
+fn check_nan(bits: UInt64) {
+    let value = f64_from_bits(bits);
+    assert_eq(f64_to_bits(value), bits);
+    assert(is_nan(value));
+    assert(value != value);
+}
+
+fn main() {
+    check_nan(0x7ff0000000000001);
+    check_nan(0xfff4000000000001);
+    check_nan(0x7ff8000000000042);
+    check_nan(0xfff8000000000042);
+    assert(signbit(copysign(nan(), -1.0)));
+    assert_eq(f64_to_bits(copysign(f64_from_bits(0xfff8000000000042), 1.0)), 0x7ff8000000000042_u64);
+    assert_eq(f64_to_bits(1.25 + 0.75), 0x4000000000000000_u64);
+}
