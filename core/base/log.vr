@@ -18,14 +18,14 @@
 
 // ```verum
 // fn process_request(req: &Request) using [Logger] {
-//  info("processing request");
+//  info(&"processing request");
 //  // ... work ...
-//  debug("request complete");
+//  debug(&"request complete");
 // }
 //
 
 // // Provide a logger via context
-// provide ConsoleLogger.new() as Logger {
+// provide Logger = ConsoleLogger.new() in {
 //  process_request(&req);
 // }
 // ```
@@ -183,7 +183,7 @@ implement Default for LogLevel {
 ///  }
 /// }
 /// ```
-public type Logger is protocol {
+public context type Logger is protocol {
     /// Log a message at the given level.
     fn log(&self, level: LogLevel, message: &Text);
 
