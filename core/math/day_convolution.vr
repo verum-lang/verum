@@ -335,7 +335,7 @@ public fn convolve<V: SmcFull<Int>>(
                     for gb in gbs {
                         let triple: FactorizationTriple =
                             factorization(a, b, mor, fa, gb);
-                        result = result.push(triple);
+                        result.push(triple);
                     }
                 }
             }
