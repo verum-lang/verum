@@ -1900,3 +1900,24 @@ fn resizing_a_ring_preserves_element_loans_and_requires_its_own_exclusive_storag
         }
     }
 }
+
+#[test]
+fn repeated_checked_transfers_keep_their_own_generic_call_sites() {
+    let store = declaration(include_str!("../../../core/collections/deque.vr"), "deque_storage_write");
+    let provider = format!("public type Deque<T> is {{n:Int}};
+        {store}
+        implement<T> Deque<T> {{
+            fn advance(&mut self) {{ self.n = self.n + 1; }}
+            public fn add(&mut self, value:T) {{
+                self.advance();
+                unsafe {{ deque_storage_write(self, self.n, value); }}
+            }}
+        }}");
+    let test = |client: &str| registered_errors([("core.collections.deque", provider.clone().into()),
+        ("consumer", format!("mount core.collections.deque.Deque; {client}").into())]);
+    let good = test("fn append<T>(mut q:Deque<T>, a:T, b:T)->Deque<T> {q.add(a); q.add(b); q}");
+    assert!(good.is_empty(), "{good:?}");
+    let errors = test("fn wrong(mut q:Deque<&Int>, a:&Int)->Deque<&Int> {
+        q.add(a); let short=37; q.add(&short); q }");
+    assert!(errors.iter().any(|e| e.contains("short") && e.contains("does not live long enough")), "{errors:?}");
+}

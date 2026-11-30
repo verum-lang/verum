@@ -168,6 +168,12 @@ impl PreparedReceiver {
             // in this registry. Generated declarations can share source spans.
             if self.last_checked.as_ref().map(SourceFunction::identity) != Some(selected.identity()) {
                 let item = selected.inherent_method_item()?;
+                // A new check binds fresh type variables even for a previously
+                // visited method. This private checker needs only this body's
+                // expression facts. Keep conflicting sites within that body
+                // ambiguous, without combining them with earlier invocations.
+                checker.type_registry.clear();
+                checker.deref_adjustments.clear();
                 if checker.check_item(&item).is_err()
                     || !checker.take_deferred_errors().is_empty()
                     || !checker.diagnostic_sources().is_empty()
