@@ -17,16 +17,13 @@ mount core.collections.List;
 mount core.net.quic.connection_sm.coalesce.{
     CoalescedPacket, CoalescePlan, CoalesceError, assemble,
 };
-mount core.net.quic.connection_sm.mod.{QuicSpaceKeys};
+mount core.net.quic.connection_sm.aead.QuicSpaceKeys;
 mount core.net.quic.connection_id.{ConnectionId};
-mount core.net.quic.crypto.header_protection.{HpKey};
+mount core.net.quic.crypto.initial.derive_initial_secrets;
 
 fn stub_keys() -> QuicSpaceKeys {
-    QuicSpaceKeys {
-        aead_key: [],
-        aead_iv:  [0_u8; 12],
-        hp_key:   HpKey.AesEcb128([0_u8; 16]),
-    }
+    let dcid: [Byte; 4] = [1_u8, 2_u8, 3_u8, 4_u8];
+    derive_initial_secrets(&dcid).unwrap().client_packet_keys().unwrap()
 }
 
 fn assemble_marker(plan: &CoalescePlan) -> Text {
@@ -39,37 +36,18 @@ fn assemble_marker(plan: &CoalescePlan) -> Text {
 }
 
 fn plan_with_two_short_headers_rejected() {
-    let short_a = CoalescedPacket.OneRttPkt {
-        frames: [], pn: 0_u64, pn_len: 1_u8, largest_acked: None,
-        keys: stub_keys(), spin_bit: false, key_phase: false,
-    };
-    let short_b = CoalescedPacket.OneRttPkt {
-        frames: [], pn: 1_u64, pn_len: 1_u8, largest_acked: None,
-        keys: stub_keys(), spin_bit: false, key_phase: false,
-    };
-    let plan = CoalescePlan {
-        version: 0x00000001_u32,
-        dcid:    ConnectionId.empty(),
-        scid:    ConnectionId.empty(),
-        packets: [short_a, short_b],
-        pad_to:  0,
-    };
+    let short_a = CoalescedPacket.one_rtt([], 0_u64, None, stub_keys(), false, false);
+    let short_b = CoalescedPacket.one_rtt([], 1_u64, None, stub_keys(), false, false);
+    let plan = CoalescePlan.new(0x00000001_u32, ConnectionId.empty(), ConnectionId.empty(),
+        [short_a, short_b], 0);
     let r = assemble_marker(&plan);
     assert(r == f"MultipleShortHeaders");
 }
 
 fn single_short_header_path_does_not_trip_constraints() {
-    let short = CoalescedPacket.OneRttPkt {
-        frames: [], pn: 0_u64, pn_len: 1_u8, largest_acked: None,
-        keys: stub_keys(), spin_bit: false, key_phase: false,
-    };
-    let plan = CoalescePlan {
-        version: 0x00000001_u32,
-        dcid:    ConnectionId.empty(),
-        scid:    ConnectionId.empty(),
-        packets: [short],
-        pad_to:  0,
-    };
+    let short = CoalescedPacket.one_rtt([], 0_u64, None, stub_keys(), false, false);
+    let plan = CoalescePlan.new(0x00000001_u32, ConnectionId.empty(), ConnectionId.empty(),
+        [short], 0);
     let r = assemble_marker(&plan);
     assert(r != f"MultipleShortHeaders");
     assert(r != f"ShortHeaderNotLast");

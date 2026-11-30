@@ -39,7 +39,7 @@
 module core.net.quic.connection_sm.tx;
 
 mount core.collections.list.{List};
-mount core.encoding.varint.{quic_encode_into};
+mount core.encoding.varint.{quic_encode_into, quic_encoded_len};
 mount core.net.quic.connection_id.{ConnectionId};
 mount core.net.quic.frame.{QuicFrame, encode_frame};
 mount core.net.quic.packet.{LongPacketType, encode_packet_number_len};
@@ -129,16 +129,16 @@ implement<'a> LongPacketInput<'a> {
 }
 
 public fn build_long_packet(input: LongPacketInput) -> Result<List<Byte>, TxError> {
+    build_long_packet_padded(input, 0)
+}
+
+pub(in core.net.quic.connection_sm) fn build_long_packet_padded(
+    input: LongPacketInput, minimum_size: Int,
+) -> Result<List<Byte>, TxError> {
     if input.ptype is LongPacketType.Retry { return Result.Err(TxError.InvalidLongPacketType); }
     if input.packet_number >= (1_u64 << 62) { return Result.Err(TxError.InvalidPacketNumber); }
     let (truncated_pn, pn_len) = encode_packet_number_len(input.packet_number, input.largest_acked);
-    let payload = encode_frames(input.frames, pn_len);
-
-    // AEAD tag length — 16 for GCM / ChaCha20-Poly1305 (warp's supported suites).
-    let tag_len: Int = 16;
-
-    // Length field = pn_len + payload.len() + tag_len (RFC 9000 §17.2).
-    let length_field: UInt64 = (pn_len as UInt64) + (payload.len() as UInt64) + (tag_len as UInt64);
+    let mut payload = encode_frames(input.frames, pn_len);
 
     // Assemble header bytes up through the length field (no PN yet).
     let mut header: List<Byte> = [];
@@ -166,8 +166,14 @@ public fn build_long_packet(input: LongPacketInput) -> Result<List<Byte>, TxErro
         },
         _ => {},
     }
-    // Length field (varint)
-    let _ = quic_encode_into(&mut header, length_field);
+    // Length covers PN, protected frames and the 16-byte AEAD tag.
+    // Its own varint width can grow when the payload is padded.
+    let mut length_field = (pn_len as Int) + payload.len() + 16;
+    while header.len() + quic_encoded_len(length_field as UInt64) + length_field < minimum_size {
+        payload.push(0_u8);
+        length_field = length_field + 1;
+    }
+    let _ = quic_encode_into(&mut header, length_field as UInt64);
     // Truncated PN bytes
     let pn_field_offset = header.len();
     append_truncated_pn(&mut header, truncated_pn, pn_len);
@@ -210,9 +216,15 @@ implement<'a> ShortPacketInput<'a> {
 }
 
 public fn build_short_packet(input: ShortPacketInput) -> Result<List<Byte>, TxError> {
+    build_short_packet_padded(input, 0)
+}
+
+pub(in core.net.quic.connection_sm) fn build_short_packet_padded(
+    input: ShortPacketInput, minimum_size: Int,
+) -> Result<List<Byte>, TxError> {
     if input.packet_number >= (1_u64 << 62) { return Result.Err(TxError.InvalidPacketNumber); }
     let (truncated_pn, pn_len) = encode_packet_number_len(input.packet_number, input.largest_acked);
-    let payload = encode_frames(input.frames, pn_len);
+    let mut payload = encode_frames(input.frames, pn_len);
 
     // First byte: 0 (header form) | 1 (fixed) | S (spin) | 0 0 (reserved) | K (key phase) | PP (pn_len-1)
     let mut first: Byte = 0x40_u8
@@ -225,6 +237,9 @@ public fn build_short_packet(input: ShortPacketInput) -> Result<List<Byte>, TxEr
     header.extend_from_slice(input.dcid.as_slice());
     let pn_field_offset = header.len();
     append_truncated_pn(&mut header, truncated_pn, pn_len);
+    while header.len() + payload.len() + 16 < minimum_size {
+        payload.push(0_u8);
+    }
 
     let ciphertext = seal(input.keys, input.packet_number, header.as_slice(), payload.as_slice())
         .map_err(|_| TxError.AeadFailed)?;

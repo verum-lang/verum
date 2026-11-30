@@ -47,9 +47,10 @@ mount core.net.addr.{SocketAddr};
 mount core.net.quic.frame.{QuicFrame};
 mount core.net.quic.packet.{LongPacketType};
 mount core.net.quic.connection_id.{ConnectionId};
-mount core.net.quic.connection_sm.{QuicSpaceKeys};
+mount core.net.quic.connection_sm.aead.QuicSpaceKeys;
+mount core.net.quic.path_mtu.MAX_PLPMTU;
 mount core.net.quic.connection_sm.tx.{
-    build_long_packet, build_short_packet,
+    build_long_packet_padded, build_short_packet_padded,
     LongPacketInput, ShortPacketInput, TxError,
 };
 
@@ -67,27 +68,57 @@ public const MIN_INITIAL_DATAGRAM_SIZE: Int = 1200;
 // =============================================================================
 
 public type CoalescedPacket is
-      InitialPkt   { frames: List<QuicFrame>, pn: UInt64, pn_len: UInt8,
+      InitialPkt   { frames: List<QuicFrame>, pn: UInt64,
                      largest_acked: Maybe<UInt64>, token: List<Byte>,
                      keys: QuicSpaceKeys }
-    | HandshakePkt { frames: List<QuicFrame>, pn: UInt64, pn_len: UInt8,
+    | HandshakePkt { frames: List<QuicFrame>, pn: UInt64,
                      largest_acked: Maybe<UInt64>, keys: QuicSpaceKeys }
-    | ZeroRttPkt   { frames: List<QuicFrame>, pn: UInt64, pn_len: UInt8,
+    | ZeroRttPkt   { frames: List<QuicFrame>, pn: UInt64,
                      largest_acked: Maybe<UInt64>, keys: QuicSpaceKeys }
-    | OneRttPkt    { frames: List<QuicFrame>, pn: UInt64, pn_len: UInt8,
+    | OneRttPkt    { frames: List<QuicFrame>, pn: UInt64,
                      largest_acked: Maybe<UInt64>, keys: QuicSpaceKeys,
                      spin_bit: Bool, key_phase: Bool };
+
+implement CoalescedPacket {
+    public fn initial(frames: List<QuicFrame>, pn: UInt64, largest_acked: Maybe<UInt64>,
+                      token: List<Byte>, keys: QuicSpaceKeys) -> CoalescedPacket {
+        CoalescedPacket.InitialPkt { frames: frames, pn: pn, largest_acked: largest_acked, token: token, keys: keys }
+    }
+
+    public fn handshake(frames: List<QuicFrame>, pn: UInt64, largest_acked: Maybe<UInt64>,
+                        keys: QuicSpaceKeys) -> CoalescedPacket {
+        CoalescedPacket.HandshakePkt { frames: frames, pn: pn, largest_acked: largest_acked, keys: keys }
+    }
+
+    public fn zero_rtt(frames: List<QuicFrame>, pn: UInt64, largest_acked: Maybe<UInt64>,
+                       keys: QuicSpaceKeys) -> CoalescedPacket {
+        CoalescedPacket.ZeroRttPkt { frames: frames, pn: pn, largest_acked: largest_acked, keys: keys }
+    }
+
+    public fn one_rtt(frames: List<QuicFrame>, pn: UInt64, largest_acked: Maybe<UInt64>,
+                      keys: QuicSpaceKeys, spin_bit: Bool, key_phase: Bool) -> CoalescedPacket {
+        CoalescedPacket.OneRttPkt { frames: frames, pn: pn, largest_acked: largest_acked,
+                                    keys: keys, spin_bit: spin_bit, key_phase: key_phase }
+    }
+}
 
 public type CoalescePlan is {
     version:  UInt32,
     dcid:     ConnectionId,
     scid:     ConnectionId,
     packets:  List<CoalescedPacket>,
-    /// Pad the entire datagram to this byte count after assembly.
+    /// Minimum datagram size. The final packet carries any required PADDING.
     /// Typically MIN_INITIAL_DATAGRAM_SIZE on the client's first
     /// flight; 0 otherwise.
     pad_to:   Int,
 };
+
+implement CoalescePlan {
+    public fn new(version: UInt32, dcid: ConnectionId, scid: ConnectionId,
+                  packets: List<CoalescedPacket>, pad_to: Int) -> CoalescePlan {
+        CoalescePlan { version: version, dcid: dcid, scid: scid, packets: packets, pad_to: pad_to }
+    }
+}
 
 // =============================================================================
 // Error
@@ -96,13 +127,15 @@ public type CoalescePlan is {
 public type CoalesceError is
       PacketBuildFailed(Text)
     | ShortHeaderNotLast
-    | MultipleShortHeaders;
+    | MultipleShortHeaders
+    | InvalidDatagramSize;
 
 implement Display for CoalesceError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
             PacketBuildFailed(reason) => f.write_str(f"QUIC coalesce: packet build failed ({reason})".as_str()),
             ShortHeaderNotLast        => f.write_str("QUIC coalesce: short-header packet not last in datagram"),
+            InvalidDatagramSize       => f.write_str("QUIC coalesce: invalid datagram size"),
             MultipleShortHeaders      => f.write_str("QUIC coalesce: multiple short-header packets in datagram"),
         }
     }
@@ -114,6 +147,7 @@ implement Debug for CoalesceError {
             PacketBuildFailed(reason) => f.write_str(f"PacketBuildFailed({reason})".as_str()),
             ShortHeaderNotLast        => f.write_str("ShortHeaderNotLast"),
             MultipleShortHeaders      => f.write_str("MultipleShortHeaders"),
+            InvalidDatagramSize       => f.write_str("InvalidDatagramSize"),
         }
     }
 }
@@ -123,6 +157,7 @@ implement PartialEq for CoalesceError {
         match (self, other) {
             (PacketBuildFailed(a),  PacketBuildFailed(b))  => a == b,
             (ShortHeaderNotLast,    ShortHeaderNotLast)    => true,
+            (InvalidDatagramSize,   InvalidDatagramSize)   => true,
             (MultipleShortHeaders,  MultipleShortHeaders)  => true,
             _ => false,
         }
@@ -142,6 +177,9 @@ implement Eq for CoalesceError {}
 ///  for parsing).
 ///  * Whole-datagram PADDING to `plan.pad_to` when set.
 public fn assemble(plan: &CoalescePlan) -> Result<List<Byte>, CoalesceError> {
+    if plan.pad_to < 0 || plan.pad_to > MAX_PLPMTU || (plan.packets.len() == 0 && plan.pad_to > 0) {
+        return Result.Err(CoalesceError.InvalidDatagramSize);
+    }
     // Validate short-header constraint.
     let mut short_idx: Maybe<Int> = Maybe.None;
     let mut i: Int = 0;
@@ -166,105 +204,45 @@ public fn assemble(plan: &CoalescePlan) -> Result<List<Byte>, CoalesceError> {
         Maybe.None => {},
     }
 
-    // Build each packet in order.
     let mut out: List<Byte> = [];
     let mut k: Int = 0;
     while k < plan.packets.len() {
-        let bytes = build_one(&plan, &plan.packets[k])?;
-        let mut m: Int = 0;
-        while m < bytes.len() { out.push(bytes[m]); m = m + 1; }
+        let minimum = if k == plan.packets.len() - 1 { plan.pad_to - out.len() } else { 0 };
+        let bytes = match build_one(plan, &plan.packets[k], minimum) {
+            Result.Ok(bytes) => bytes,
+            Result.Err(error) => return Result.Err(CoalesceError.PacketBuildFailed(f"{error}")),
+        };
+        if bytes.len() > MAX_PLPMTU - out.len() { return Result.Err(CoalesceError.InvalidDatagramSize); }
+        out.extend_from_slice(bytes.as_slice());
         k = k + 1;
     }
-
-    // Whole-datagram PADDING — append 0x00 bytes until pad_to is
-    // reached. Because the final packet is either a Long header with
-    // its own Length covering only its internal frames, or a Short
-    // header (tail of datagram), padding past that point belongs to
-    // the datagram itself and the peer interprets the trailing zeros
-    // as… well, nothing useful, because they're outside any packet
-    // boundary. RFC 9000 §14.1 handles this by noting that "a client
-    // MUST expand the payload of all UDP datagrams carrying Initial
-    // packets to at least the smallest allowed maximum datagram
-    // size". Padding is therefore injected as PADDING frames inside
-    // the Initial packet when it's present; here we ensure the
-    // datagram reaches `pad_to` by appending a PADDING-frame-laden
-    // coalesced Initial packet when necessary. Simpler approach: we
-    // emit trailing zeros — receiver treats them as the tail of a
-    // dropped / reserved packet type, because QUIC requires the
-    // first byte of any packet to have the Fixed Bit set (0x40).
-    // A zero byte triggers the "drop, peer's Fixed-bit violation"
-    // path — safe but wasteful. For correctness with peers that
-    // require the padding inside Initial, callers should inject the
-    // PADDING frames into the Initial packet's frame list before
-    // calling `assemble`.
-    while out.len() < plan.pad_to { out.push(0_u8); }
-
     Result.Ok(out)
 }
 
-fn build_one(plan: &CoalescePlan, pkt: &CoalescedPacket) -> Result<List<Byte>, CoalesceError> {
-    match pkt {
-        CoalescedPacket.InitialPkt { frames, pn, pn_len: _, largest_acked, token, keys } => {
-            let input = LongPacketInput {
-                ptype:         LongPacketType.Initial,
-                version:       plan.version,
-                dcid:          &plan.dcid,
-                scid:          &plan.scid,
-                token:         token.as_slice(),
-                packet_number: pn,
-                largest_acked: largest_acked.clone(),
-                frames:        frames,
-                keys:          keys,
-            };
-            build_long_packet(input).map_err(|e| map_tx_err("initial", e))
+fn build_one(plan: &CoalescePlan, packet: &CoalescedPacket, minimum: Int) -> Result<List<Byte>, TxError> {
+    let no_token: [Byte; 0] = [];
+    match packet {
+        CoalescedPacket.InitialPkt { frames, pn, largest_acked, token, keys } => {
+            let input = LongPacketInput.new(LongPacketType.Initial, plan.version, &plan.dcid,
+                &plan.scid, token.as_slice(), *pn, *largest_acked, frames, keys);
+            build_long_packet_padded(input, minimum)
         },
-        CoalescedPacket.HandshakePkt { frames, pn, pn_len: _, largest_acked, keys } => {
-            let empty: [Byte; 0] = [];
-            let input = LongPacketInput {
-                ptype:         LongPacketType.Handshake,
-                version:       plan.version,
-                dcid:          &plan.dcid,
-                scid:          &plan.scid,
-                token:         &empty,
-                packet_number: pn,
-                largest_acked: largest_acked.clone(),
-                frames:        frames,
-                keys:          keys,
-            };
-            build_long_packet(input).map_err(|e| map_tx_err("handshake", e))
+        CoalescedPacket.HandshakePkt { frames, pn, largest_acked, keys } => {
+            let input = LongPacketInput.new(LongPacketType.Handshake, plan.version, &plan.dcid,
+                &plan.scid, &no_token, *pn, *largest_acked, frames, keys);
+            build_long_packet_padded(input, minimum)
         },
-        CoalescedPacket.ZeroRttPkt { frames, pn, pn_len: _, largest_acked, keys } => {
-            let empty: [Byte; 0] = [];
-            let input = LongPacketInput {
-                ptype:         LongPacketType.ZeroRtt,
-                version:       plan.version,
-                dcid:          &plan.dcid,
-                scid:          &plan.scid,
-                token:         &empty,
-                packet_number: pn,
-                largest_acked: largest_acked.clone(),
-                frames:        frames,
-                keys:          keys,
-            };
-            build_long_packet(input).map_err(|e| map_tx_err("0rtt", e))
+        CoalescedPacket.ZeroRttPkt { frames, pn, largest_acked, keys } => {
+            let input = LongPacketInput.new(LongPacketType.ZeroRtt, plan.version, &plan.dcid,
+                &plan.scid, &no_token, *pn, *largest_acked, frames, keys);
+            build_long_packet_padded(input, minimum)
         },
-        CoalescedPacket.OneRttPkt { frames, pn, pn_len: _, largest_acked, keys, spin_bit, key_phase } => {
-            let input = ShortPacketInput {
-                dcid:          &plan.dcid,
-                spin_bit:      *spin_bit,
-                key_phase:     *key_phase,
-                packet_number: pn,
-                largest_acked: largest_acked.clone(),
-                frames:        frames,
-                keys:          keys,
-            };
-            build_short_packet(input).map_err(|e| map_tx_err("1rtt", e))
+        CoalescedPacket.OneRttPkt { frames, pn, largest_acked, keys, spin_bit, key_phase } => {
+            let input = ShortPacketInput.new(&plan.dcid, *spin_bit, *key_phase, *pn,
+                *largest_acked, frames, keys);
+            build_short_packet_padded(input, minimum)
         },
     }
-}
-
-fn map_tx_err(which: &Text, e: TxError) -> CoalesceError {
-    CoalesceError.PacketBuildFailed(Text.from(f"build {which}"))
 }
 
 // =============================================================================
