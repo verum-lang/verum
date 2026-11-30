@@ -341,8 +341,7 @@ implement PageHandleMap {
     public fn put(&mut self, page_no: Int, bytes: &[Byte]) -> Bool {
         // If page_no is already in the map, overwrite its slot
         // in place — no alloc/free churn, no generation bump.
-        if self.index.contains_key(&page_no) {
-            let h = self.index.get(&page_no);
+        if let Maybe.Some(h) = self.index.get(page_no) {
             return self.slab.write(&h, bytes);
         }
         // Fresh page — alloc a slot, write bytes, register in map.
@@ -360,19 +359,22 @@ implement PageHandleMap {
     /// from the slab) so the caller's reference outlives any
     /// subsequent eviction.
     public fn get(&self, page_no: Int) -> Maybe<List<Byte>> {
-        if !self.index.contains_key(&page_no) { return Maybe.None; }
-        let h = self.index.get(&page_no);
-        self.slab.read_copy(&h)
+        match self.index.get(page_no) {
+            Maybe.Some(h) => self.slab.read_copy(&h),
+            Maybe.None => Maybe.None,
+        }
     }
 
     /// Evict a page — frees its slab slot + drops the map entry.
     /// Returns `true` when an eviction actually happened.
     public fn evict(&mut self, page_no: Int) -> Bool {
-        if !self.index.contains_key(&page_no) { return false; }
-        let h = self.index.get(&page_no);
-        self.slab.free(h);
-        let _ = self.index.remove(&page_no);
-        true
+        match self.index.remove(page_no) {
+            Maybe.Some(h) => {
+                self.slab.free(h);
+                true
+            }
+            Maybe.None => false,
+        }
     }
 
     /// Number of pages currently mapped.

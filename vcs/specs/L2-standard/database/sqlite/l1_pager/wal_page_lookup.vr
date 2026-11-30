@@ -1,0 +1,33 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, wal, page, map
+// @description: Overwriting a full arena keeps the slot and eviction releases it once.
+module wal_page_lookup;
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l1_pager.wal_page_arena.page_handle_map_new;
+
+fn probe_wal_page_lookup() -> Int {
+    let mut pages = page_handle_map_new(2, 1);
+    let first: List<Byte> = [19 as Byte];
+    let second: List<Byte> = [27 as Byte];
+    if pages.get(7) is Maybe.Some(_) { return 0; }
+    if !pages.put(7, first.as_slice()) { return 0; }
+    if pages.put(9, second.as_slice()) { return 0; }
+    if !pages.put(7, second.as_slice()) { return 0; }
+    let saved = match pages.get(7) {
+        Maybe.Some(bytes) => bytes,
+        Maybe.None => return 0,
+    };
+    if !pages.evict(7) || pages.evict(7) { return 0; }
+    if pages.get(7) is Maybe.Some(_) { return 0; }
+    if !pages.put(9, first.as_slice()) { return 0; }
+    if saved.len() != 2 || saved[0] + 0 != 27 || saved[1] + 0 != 0 { return 0; }
+    match pages.get(9) {
+        Maybe.Some(bytes) => if bytes[0] + 0 == 19 { 1 } else { 0 },
+        Maybe.None => 0,
+    }
+}
+
+fn main() { assert(probe_wal_page_lookup() == 1); }
