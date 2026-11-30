@@ -1034,11 +1034,7 @@ impl TypeChecker {
             if matches!(unparen(operation).kind, ExprKind::Closure { .. }) {
                 return self.callable_has_closed_environment(operation);
             }
-            let Some(Type::Var(variable)) = self.observed_operand_type(operation) else { return false; };
-            let Some(Type::Function { contexts, .. }) = self.unifier.rigid_fn_bound_ref(variable)
-                else { return false; };
-            contexts.as_ref().is_none_or(|contexts| contexts.is_empty())
-                && self.observed_known_owned_payload(operation)
+            self.bounded_callback_environment(operation)
         });
         let complete = if self.type_registry.constructed_value(span).is_some() {
             args.iter().all(|argument| self.operand_has_complete_payload(argument))
@@ -1058,6 +1054,43 @@ impl TypeChecker {
         } else { false };
         self.record_owned_value_origins(span, Some(found), complete);
         Ok(())
+    }
+
+    fn bounded_callback_environment(&self, operation: &Expr) -> bool {
+        let Some(Type::Var(variable)) = self.observed_operand_type(operation) else { return false; };
+        matches!(self.unifier.rigid_fn_bound_ref(variable), Some(Type::Function { contexts, .. })
+            if contexts.as_ref().is_none_or(|contexts| contexts.is_empty()))
+            && self.observed_known_owned_payload(operation)
+    }
+
+    /// A callback with no runtime context and only these inputs cannot install
+    /// a loan from this activation into a hidden shared referent. Its incoming
+    /// loans still bound subsequent reads, including reads through aliases.
+    fn callback_shared_write_bounds(
+        &mut self, operation: &Expr, args: &[Expr], params: &[Type],
+    ) -> Option<List<RecordReceiver>> {
+        if params.len() != args.len() || !self.bounded_callback_environment(operation) { return None; }
+        let mut origins = self.observed_operand_origins(operation)?;
+        for (parameter, argument) in params.iter().zip(args) {
+            match self.unifier.apply(parameter) {
+                Type::Reference { mutable: false, inner } => {
+                    for bound in self.shared_input_bounds(argument, &inner, operation.span)? {
+                        if !origins.contains(&bound) { origins.push(bound); }
+                    }
+                }
+                scalar if self.forwarding_scalar(&scalar) => {}
+                Type::Var(variable) if self.unifier.is_rigid(variable)
+                    && matches!(self.observed_operand_type(argument), Some(Type::Var(actual)) if actual == variable)
+                    && self.operand_has_complete_payload(argument) =>
+                {
+                    for bound in self.observed_operand_origins(argument)? {
+                        if !origins.contains(&bound) { origins.push(bound); }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        origins.iter().all(|origin| self.ctx.env.is_incoming_referent(origin.binding)).then_some(origins)
     }
 
     /// A selected safe method with no other borrow-carrying input can lend
@@ -2462,6 +2495,8 @@ impl TypeChecker {
         let mut destinations = List::new();
         let mut unknown_write = None;
         let mut unknown_raw_write = None;
+        let callback_bounds = callable.zip(params).and_then(|(operation, parameters)|
+            self.callback_shared_write_bounds(operation, args, parameters));
         for (argument, receiver_mode, declared, is_callee, fields) in receiver.into_iter()
             .map(|(value, mode, ty, fields)| (value, Some(mode), ty, false, fields))
             .chain(callable.into_iter().map(|value| (value, None, None, true, None)))
@@ -2590,7 +2625,16 @@ impl TypeChecker {
                     if !is_callee && !self.is_callable_value(payload) && !self.is_callable_value(actual)
                         && let Some((source, _)) = self.call_input_place(argument)
                     {
-                        self.ctx.env.invalidate_payload_origins(&source, &[], argument.span);
+                        if let Some(bounds) = &callback_bounds && mode.is_none()
+                            && matches!(head, Type::Var(var) if self.unifier.is_rigid(var))
+                            && self.ctx.env.storage_has_payload_origins(source.binding)
+                        {
+                            // Mutating the shared backing of this owned input
+                            // can add only the callback's observed incoming loans.
+                            self.ctx.env.insert_owned_slot_origins(&source, bounds);
+                        } else {
+                            self.ctx.env.invalidate_payload_origins(&source, &[], argument.span);
+                        }
                     }
                 }
                 // Only a typed, inline place proves that sibling fields do not
@@ -2618,7 +2662,7 @@ impl TypeChecker {
             }
         }
         if let Some(span) = unknown_write {
-            self.ctx.env.invalidate_unknown_referent_write(span);
+            self.ctx.env.invalidate_unknown_referent_write(span, callback_bounds.as_deref());
         }
         if let Some(span) = unknown_raw_write {
             for (origin, _) in &sources {

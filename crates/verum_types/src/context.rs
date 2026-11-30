@@ -2143,12 +2143,25 @@ impl TypeEnv {
     /// name a fresh local slot merely because that slot is in lexical scope.
     /// Explicit arguments and known captures are invalidated by their actual
     /// origins separately, including payloads of copied owned arguments.
-    pub(crate) fn invalidate_unknown_referent_write(&mut self, span: Span) {
+    pub(crate) fn invalidate_unknown_referent_write(
+        &mut self, span: Span, shared_bounds: Option<&[crate::ty::RecordReceiver]>,
+    ) {
         let mut scope = self;
         while scope.parent.is_some() {
-            for place in scope.record_places.values_mut() {
+            for (name, place) in &mut scope.record_places {
                 if matches!(place.reference, Some(ReferenceOrigin::Parameter)) {
-                    place.unverified_writes.insert(&[], span);
+                    if let Some(origins) = shared_bounds
+                        && scope.bindings.get(name).is_some_and(|scheme|
+                            matches!(scheme.ty, Type::Reference { mutable: false, .. }))
+                    {
+                        for origin in origins {
+                            if place.id != Some(origin.binding) && !place.inserted_origins.contains(origin) {
+                                place.inserted_origins.push(origin.clone());
+                            }
+                        }
+                    } else {
+                        place.unverified_writes.insert(&[], span);
+                    }
                 }
             }
             scope = scope.parent.as_deref_mut().expect("lexical parent");

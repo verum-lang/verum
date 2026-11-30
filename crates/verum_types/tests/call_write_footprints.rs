@@ -1946,3 +1946,42 @@ fn a_bounded_callback_can_lend_its_shared_input_or_an_observed_capture() {
         }
     }
 }
+
+#[test]
+fn callback_writes_keep_only_accounted_for_incoming_shared_loans() {
+    let declarations = "mount core.collections.list.List;
+        type Duplicate is protocol { fn duplicate(&self)->Self; };
+        type Cell is { public pointer:&Int };
+        fn read_after<F:fn(&Int)->Bool>(cell:&Cell, source:&Int, pred:F)->&Int {
+            pred(source); cell.pointer
+        }";
+    for (body, refusal) in [
+        ("fn select<T:Duplicate,F:fn(&T)->Bool>(value:&T, pred:F)->List<T> {
+            let mut out:List<T> = []; if pred(value) { out.push(value.duplicate()); } out }", None),
+        ("fn select<T:Duplicate,F:fn()->Bool>(value:&T, pred:F)->List<T> {
+            let mut out:List<T> = []; if pred() { out.push(value.duplicate()); } out }", None),
+        ("fn select<T:Duplicate>(value:&T, pred:fn(&T)->Bool)->List<T> {
+            let mut out:List<T> = []; if pred(value) { out.push(value.duplicate()); } out }", Some("cannot establish")),
+        ("fn select<T:Duplicate,F:fn(&T)->Bool>(value:&T, local:T, pred:F)->List<T> {
+            let mut out:List<T> = []; if pred(&local) { out.push(value.duplicate()); } out }", Some("cannot establish")),
+        ("fn select<T:Duplicate,F:fn()->Bool>(value:&mut T, pred:F)->List<T> {
+            let mut out:List<T> = []; if pred() { out.push(value.duplicate()); } out }", Some("cannot establish")),
+        ("fn select<T:Duplicate,F:fn(&mut T)->Bool>(value:&T, other:&mut T, pred:F)->List<T> {
+            let mut out:List<T> = []; if pred(other) { out.push(value.duplicate()); } out }", Some("cannot establish")),
+        ("fn repeat<T,U,F:fn(U,&T)->U>(input:U, source:&T, apply:F)->U {
+            let mut acc=input; let mut i=0; while i<3 { acc=apply(acc,source); i+=1; } acc }", None),
+        ("fn repeat<T,U,F:fn(U,&T)->U>(input:U, source:T, apply:F)->U {
+            let mut acc=input; let mut i=0; while i<3 { acc=apply(acc,&source); i+=1; } acc }", Some("source")),
+        ("fn read<F:fn(&Int)->Bool>(cell:&Cell, source:&Int, pred:F)->&Int {
+            read_after(cell,source,pred) }", None),
+        ("fn short_input<F:fn(&Int)->Bool>(cell:&Cell, pred:F)->&Int {
+            let local=73; read_after(cell,&local,pred) }", Some("local")),
+    ] {
+        let source = format!("{declarations} {body}");
+        let found = registered_errors([("core.collections.list", list_with_push()), ("consumer", source.into())]);
+        match refusal {
+            None => assert!(found.is_empty(), "{body}: {found:?}"),
+            Some(text) => assert!(found.iter().any(|e| e.contains(text)), "{body}: {found:?}"),
+        }
+    }
+}
