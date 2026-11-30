@@ -5,6 +5,7 @@ use crate::types::{TypeDescriptor, TypeId, TypeRef};
 pub(in crate::codegen) enum DeclaredReceiverMethod<'a> {
     Function(&'a FunctionInfo, crate::types::TypeRef),
     Protocol(crate::codegen::protocol_results::ProtocolMethod),
+    Application(crate::codegen::receiver_specialization::AppliedReceiverMethod),
 }
 
 pub(super) struct ProjectionMethod {
@@ -135,6 +136,9 @@ impl VbcCodegen {
             };
             let Some(name) = self.type_declaration_identity(descriptor) else { return Ok(None); };
             if let Some(key) = self.registered_receiver_method(&name, method) {
+                if let Some(application) = self.applied_receiver_method(&key, &owner, call, false)? {
+                    return Ok(Some(DeclaredReceiverMethod::Application(application)));
+                }
                 let selected = self.receiver_specialization(&key, Some(&owner), arity, None)?;
                 let Some(function) = selected.or_else(|| self.ctx.lookup_qualified_function(&key)) else { return Ok(None); };
                 return Ok((function.param_count == arity
@@ -322,7 +326,7 @@ impl VbcCodegen {
     ) -> Option<ProjectionMethod> {
         // IndexMut inherits its Output from Index applied to the same key.
         let index_protocol = self.nominal_type_id_in_scope("core.base.protocols.Index", "core.base.protocols")?;
-        let output = self.projected_index_output(owner, index_protocol, key)?;
+        let output = self.projected_protocol_member(owner, index_protocol, std::slice::from_ref(key), "Output")?;
         let mut selected: Option<ProjectionMethod> = None;
         for row in indexed.protocols.iter().filter(|row| row.protocol.0 == protocol.0) {
             let application = row.application.as_ref()?;

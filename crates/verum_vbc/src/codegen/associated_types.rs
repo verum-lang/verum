@@ -177,13 +177,12 @@ impl VbcCodegen {
         }
     }
 
-    /// An indexing expression can expose its declared element type during
-    /// inference. Emission proves the selected implementation's prerequisites
-    /// before the element's reference is ever produced.
-    pub(super) fn projected_index_output(
-        &self, receiver: &TypeRef, protocol: TypeId, key: &TypeRef,
+    /// Inference may expose the carried equation before emission proves the
+    /// selected implementation's prerequisites for the actual receiver.
+    pub(super) fn projected_protocol_member(
+        &self, receiver: &TypeRef, protocol: TypeId, arguments: &[TypeRef], name: &str,
     ) -> Option<TypeRef> {
-        match self.implementation_member_candidate(receiver, protocol, std::slice::from_ref(key), "Output")? {
+        match self.implementation_member_candidate(receiver, protocol, arguments, name)? {
             MemberEquation::Known(output) => Some(output),
             MemberEquation::Conditional { carried, .. } => carried.filter(|ty| self.declared_type_in_scope(ty)),
         }

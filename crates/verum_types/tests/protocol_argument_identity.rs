@@ -656,3 +656,70 @@ fn exclusive_index_uses_the_key_of_each_projected_place() {
         assert_eq!(found.is_empty(), accepted, "{source}: {found:#?}");
     }
 }
+
+#[test]
+fn explicit_keyed_method_and_brackets_share_the_selected_application() {
+    let protocols = r#"
+        module core.base.protocols;
+        public type Index<K> is protocol { type Output; fn index(&self, key: K) -> &Self.Output; };
+    "#;
+    let header = r#"
+        module demo.main;
+        mount core.base.protocols.Index;
+        type Dual is { n: Int, flag: Bool };
+    "#;
+    let integer = "implement Index<Int> for Dual { type Output = Int; fn index(&self, k: Int) -> &Int { &self.n } }";
+    let text = "implement Index<Text> for Dual { type Output = Bool; fn index(&self, k: Text) -> &Bool { &self.flag } }";
+    for (first, second) in [(integer, text), (text, integer)] {
+        let base = format!("{header}\n{first}\n{second}");
+        let registry = [("core.base.protocols", protocols)];
+        let good = format!(r#"{base}
+            fn read(d: &Dual) -> Int {{
+                let flag: &Bool = d.index("flag");
+                let number: &Int = d.index(1);
+                if *flag && d["flag"] {{ *number + d[0] }} else {{ 0 }}
+            }}
+        "#);
+        let rejected = errors(&good, &registry);
+        assert!(rejected.is_empty(), "{rejected:?}");
+        for bad in ["*d.index(true)", "d[true]"] {
+            let consumer = format!("{base}\nfn read(d: &Dual) -> Int {{ {bad} }}");
+            assert!(!errors(&consumer, &registry).is_empty(), "{consumer}");
+        }
+    }
+}
+
+#[test]
+fn method_overload_uses_the_distinguishing_operand_in_a_user_protocol() {
+    let prefix = r#"
+        module demo.main;
+        type Pick<K> is protocol { fn pick(&self, enabled: Bool, value: K) -> Int; };
+        type Marker is { n: Int };
+    "#;
+    let int = "implement Pick<Int> for Marker { fn pick(&self, enabled: Bool, value: Int) -> Int { value } }";
+    let text = "implement Pick<Text> for Marker { fn pick(&self, enabled: Bool, value: Text) -> Int { self.n } }";
+    for (first, second) in [(int, text), (text, int)] {
+        let good = format!(r#"{prefix}
+            {first}
+            {second}
+            fn read(m: &Marker) -> Int {{ m.pick(true, "a") + m.pick(false, 12) }}"#);
+        acceptance(&good, true);
+        acceptance(&good.replace("false, 12", "false, true"), false);
+    }
+}
+
+#[test]
+fn equal_method_operands_keep_contextual_result_selection() {
+    acceptance(r#"
+        module demo.main;
+        type Convert<T> is protocol { fn convert(&self) -> T; };
+        type Dual is { n: Int, flag: Bool };
+        implement Convert<Int> for Dual { fn convert(&self) -> Int { self.n } }
+        implement Convert<Bool> for Dual { fn convert(&self) -> Bool { self.flag } }
+        fn read(d: &Dual) -> Int {
+            let n: Int = d.convert();
+            let flag: Bool = d.convert();
+            if flag { n } else { 0 }
+        }
+    "#, true);
+}

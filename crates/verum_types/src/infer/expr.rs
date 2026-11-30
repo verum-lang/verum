@@ -2204,7 +2204,7 @@ impl TypeChecker {
     /// literal carries its own suffix (the suffix decides, and a mismatch
     /// there is a different diagnostic), or when the expression is not a
     /// literal at all.
-    fn check_integer_literal_fits(&mut self, expr: &Expr, expected: &Type) -> Result<()> {
+    pub(super) fn check_integer_literal_fits(&mut self, expr: &Expr, expected: &Type) -> Result<()> {
         let value: i128 = match &expr.kind {
             ExprKind::Literal(lit) => match &lit.kind {
                 verum_ast::literal::LiteralKind::Int(i) if i.suffix.is_none() => i.value,

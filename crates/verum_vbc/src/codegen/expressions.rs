@@ -11454,8 +11454,23 @@ impl VbcCodegen {
                 // `module_qualified_lookup` in compile_call.
                 let receiver_declaration = receiver.filter(|_| !type_prefix_receiver)
                     .and_then(|expr| self.declared_expression_result(expr, None, 0, 0));
-                let specialized = self.receiver_specialization(qualified_name.as_str(),
+                let checked = self.receiver_specialization(qualified_name.as_str(),
                     receiver_declaration.as_ref(), args.len() + 1, source_method.as_ref())?.cloned();
+                let application = receiver_declaration.as_ref().map(|owner| self.applied_receiver_method(
+                    qualified_name.as_str(), crate::receiver_methods::pointee(owner),
+                    crate::codegen::protocol_results::MethodCall { operands: args, explicit: type_args, depth: 0 }, *resolver_pinned,
+                )).transpose()?.flatten();
+                let specialized = match application {
+                    Some(selected) => {
+                        if source_method.is_some() && checked.as_ref().is_some_and(|method| method.id != selected.function) {
+                            return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                                format!("checked declaration for {qualified_name} conflicts with its call operands"),
+                            ), method.span));
+                        }
+                        Some(self.prove_applied_receiver_method(&selected, method.span)?)
+                    }
+                    None => checked,
+                };
                 let info_opt = specialized.or_else(|| self
                     .resolve_receiver_qualified_method(qualified_name.as_str(), receiver.is_some())
                     .or_else(|| self.ctx.lookup_function(qualified_name.as_str()).cloned()));
@@ -15478,10 +15493,14 @@ impl VbcCodegen {
         // For named struct types (MapFlags, MemProt, etc.), use Type:: prefix.
         let selected = receiver_result_declaration.as_ref().map(|receiver|
             self.declared_receiver_call(receiver, method.name.as_str(), args, type_args, 0)).transpose()?.flatten();
-        let (member, function_owner) = match selected {
-            Some(index_projection::DeclaredReceiverMethod::Protocol(member)) => (Some(member), None),
-            Some(index_projection::DeclaredReceiverMethod::Function(_, owner)) => (None, Some(owner)),
-            None => (None, None),
+        let (member, function_owner, applied_method) = match selected {
+            Some(index_projection::DeclaredReceiverMethod::Protocol(member)) => (Some(member), None, None),
+            Some(index_projection::DeclaredReceiverMethod::Function(_, owner)) => (None, Some(owner), None),
+            Some(index_projection::DeclaredReceiverMethod::Application(selected)) => {
+                let function = self.prove_applied_receiver_method(&selected, method.span)?;
+                (None, Some(selected.owner), Some(function))
+            }
+            None => (None, None, None),
         };
         let dynamic = match member {
             Some(member) => Some(member),
@@ -16257,8 +16276,11 @@ impl VbcCodegen {
         // callee id on BOTH emission paths — the devirt Call upgrades to
         // CallG when witnesses derive, the CallM path stages them via
         // SetCallWitness.
-        let specialized = self.receiver_specialization(&effective_method_name,
-            receiver_result_declaration.as_ref(), args.len() + 1, None)?.cloned();
+        let specialized = match applied_method {
+            Some(function) => Some(function),
+            None => self.receiver_specialization(&effective_method_name,
+                receiver_result_declaration.as_ref(), args.len() + 1, None)?.cloned(),
+        };
         let exact_receiver_target = specialized.as_ref().filter(|info| info.has_source_body)
             .map(|info| info.id.0);
         let instance_method = specialized.or_else(|| self

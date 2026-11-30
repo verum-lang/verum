@@ -691,6 +691,66 @@ impl TypeChecker {
         Ok(applied)
     }
 
+    /// Compare applied source signatures using each distinguishing operand's
+    /// own type. The final checker consumes those same synthesized values.
+    pub(super) fn select_protocol_call_operands<'a>(
+        &mut self, method_name: &Text, receiver: &Type, args: &[verum_ast::Expr], span: Span,
+        signatures: impl Iterator<Item = &'a Type>,
+    ) -> Result<Option<(usize, List<Option<super::InferResult>>)>> {
+        let shapes: Option<List<_>> = signatures.map(|ty| {
+            let Type::Function { params, return_type, .. } = ty else { return None; };
+            Some((Self::effective_params(params, args.len(), Some(receiver))?, return_type))
+        }).collect();
+        if let Some(shapes) = shapes {
+            let differs = |index: usize| shapes.iter().skip(1).any(|(params, _)| params[index] != shapes[0].0[index]);
+            if (0..args.len()).any(differs) {
+                // Common operands, including context-dependent closures,
+                // are checked against the winner. Evaluate each differing
+                // operand once and retain its result for the ordinary check.
+                let mut overload_operands = List::with_capacity(args.len());
+                for (index, expression) in args.iter().enumerate() {
+                    overload_operands.push(if differs(index) { Some(self.infer_expr(expression, super::InferMode::Synth)?) } else { None });
+                }
+                let mut matches = List::new();
+                for (position, (parameters, _)) in shapes.iter().enumerate() {
+                    let mut matcher = crate::unify::Unifier::new();
+                    matcher.enter_rigid_scope(overload_operands.iter().flatten().flat_map(|arg|
+                        self.unifier.apply(&arg.ty).free_vars()
+                    ).filter(|var| self.unifier.is_rigid(*var)).map(|var| (var, Text::from("caller"), false, None)));
+                    let matches_inputs = parameters.iter().zip(&overload_operands).zip(args).all(|((formal, value), expr)| {
+                        let Some(value) = value else { return true; };
+                        let expected = self.unifier.normalize_aliases(&self.unifier.apply(formal));
+                        let actual = self.unifier.normalize_aliases(&self.unifier.apply(&value.ty));
+                        if self.check_integer_literal_fits(expr, &expected).is_err() { return false; }
+                        // Ordinary calls may borrow values for a shared reference parameter.
+                        let formal = match &expected {
+                            Type::Reference { inner, mutable: false, .. } | Type::CheckedReference { inner, mutable: false, .. }
+                                if !matches!(actual, Type::Reference { .. } | Type::CheckedReference { .. } | Type::UnsafeReference { .. }) => inner.as_ref(),
+                            _ => &expected,
+                        };
+                        matcher.unify(&actual, formal, expr.span).is_ok()
+                    });
+                    if matches_inputs { matches.push(position); }
+                }
+                let [selected] = matches.as_slice() else {
+                    let message = if matches.is_empty() { "no protocol implementation matches" }
+                        else { "more than one protocol implementation matches" };
+                    return Err(TypeError::OtherWithCodeSpanned {
+                        code: "E405".into(), msg: format!("{message} the arguments of `{method_name}`").into(), span,
+                    });
+                };
+                return Ok(Some((*selected, overload_operands)));
+            }
+            if shapes.iter().skip(1).all(|(_, out)| *out == shapes[0].1) {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: "E405".into(), msg: format!("more than one protocol implementation matches the arguments of `{method_name}`").into(), span,
+                });
+            }
+        }
+        // Equal inputs and distinct outputs retain the contextual result selection.
+        Ok(None)
+    }
+
     /// Prepare a protocol candidate without granting its requirements. The
     /// selected candidate alone contributes obligations to the calling scope.
     pub(super) fn prepare_protocol_method_candidate(

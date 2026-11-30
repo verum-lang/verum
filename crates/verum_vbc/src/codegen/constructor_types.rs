@@ -1282,6 +1282,8 @@ impl VbcCodegen {
                     return match selected {
                         super::expressions::index_projection::DeclaredReceiverMethod::Function(function, owner) =>
                             output(function, Some(&owner), type_args, args),
+                        super::expressions::index_projection::DeclaredReceiverMethod::Application(selected) =>
+                            (!awaited || selected.is_async).then_some(selected.output),
                         super::expressions::index_projection::DeclaredReceiverMethod::Protocol(member) =>
                             (member.is_async == awaited).then_some(member.output),
                     };
@@ -1307,14 +1309,17 @@ impl VbcCodegen {
         expected: Option<&TypeRef>,
         depth: usize,
     ) -> Option<TypeRef> {
-        let TypeRef::Function {
-            params,
-            return_type,
-            ..
-        } = function.callable_signature.as_ref()?
-        else {
-            return None;
-        };
+        let TypeRef::Function { return_type, .. } = function.callable_signature.as_ref()? else { return None; };
+        let bindings = self.source_call_bindings(function, receiver, type_args, args, expected, depth)?;
+        fully_bound(return_type, &bindings).then(|| bindings.apply(return_type).ok()).flatten()
+    }
+
+    pub(super) fn source_call_bindings(
+        &self, function: &FunctionInfo, receiver: Option<&TypeRef>,
+        type_args: &[verum_ast::ty::GenericArg], args: &[Expr], expected: Option<&TypeRef>, depth: usize,
+    ) -> Option<TypeSubstitution> {
+        if depth >= crate::types::MAX_TYPE_REF_DEPTH { return None; }
+        let TypeRef::Function { params, return_type, .. } = function.callable_signature.as_ref()? else { return None; };
         let receiver_slots = usize::from(receiver.is_some() && self.has_declared_method_receiver(function).ok()?);
         if params.len() != args.len() + receiver_slots {
             return None;
@@ -1351,7 +1356,7 @@ impl VbcCodegen {
             self.bind_declared_operand(function, index + receiver_slots, formal, &actual, &mut bindings)?;
         }
         self.complete_declared_callable_arguments(function, &mut bindings)?;
-        fully_bound(return_type, &bindings).then(|| bindings.apply(return_type).ok()).flatten()
+        Some(bindings)
     }
 
     pub(super) fn associated_future_output(&self, ty: &TypeRef, depth: usize) -> Option<TypeRef> {

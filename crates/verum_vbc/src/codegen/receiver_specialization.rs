@@ -1,6 +1,18 @@
 use super::{CodegenError, CodegenErrorKind, CodegenResult, FunctionInfo, VbcCodegen};
 use crate::receiver_methods::{pointee, select};
-use crate::types::TypeRef;
+use crate::types::{ProtocolImpl, TypeId, TypeRef};
+use super::protocol_results::MethodCall;
+use verum_common::List;
+
+pub(super) struct AppliedReceiverMethod {
+    pub(super) function: crate::module::FunctionId,
+    pub(super) owner: TypeRef,
+    pub(super) output: TypeRef,
+    pub(super) is_async: bool,
+    protocol: TypeId,
+    arguments: List<TypeRef>,
+    source: verum_ast::source_implementation::AssociatedImplementationSource,
+}
 
 impl VbcCodegen {
     pub(super) fn declared_receiver_kind(&self, function: &FunctionInfo) -> Option<verum_ast::method_dispatch::ReceiverKind> {
@@ -88,6 +100,103 @@ impl VbcCodegen {
             )));
         }
         Ok(selected.map(|(_, key)| key))
+    }
+
+    /// The receiver is shared by every application of this protocol. Select
+    /// its source implementation using the types of the ordinary operands.
+    pub(super) fn applied_receiver_method(
+        &self, family: &str, owner: &TypeRef, call: MethodCall<'_>, pinned: bool,
+    ) -> CodegenResult<Option<AppliedReceiverMethod>> {
+        let Some(descriptor) = owner.base_type_id().and_then(|id| self.type_by_id(id)) else { return Ok(None); };
+        if descriptor.protocols.len() < 2 { return Ok(None); }
+        let mut siblings = self.receiver_implementations(family).filter(|function|
+            function.param_count == call.operands.len() + 1
+                && function.param_names.first().is_some_and(|name| name == "self"));
+        let (Some(first), Some(second)) = (siblings.next(), siblings.next()) else { return Ok(None); };
+        let checked = pinned.then_some(first.id);
+        let mut applications: List<(&FunctionInfo, &ProtocolImpl)> = List::new();
+        let mut distinct = false;
+        for function in [first, second].into_iter().chain(siblings) {
+            let Some(scope) = self.declared_callable_descriptors.get(&function.id)
+                .and_then(|method| method.source_definition)
+                .and_then(|definition| definition.implementation_scope)
+            else { return Ok(None); };
+            let Some(row) = descriptor.protocols.iter().find(|row| row.methods.contains(&function.id.0)
+                && row.application.as_ref().is_some_and(|applied| applied.scope == scope && !applied.arguments.is_empty()))
+            else { return Ok(None); };
+            if let Some((_, previous)) = applications.first() {
+                if row.protocol != previous.protocol { return Ok(None); }
+                distinct |= row.application.as_ref().map(|app| &app.arguments)
+                    != previous.application.as_ref().map(|app| &app.arguments);
+            }
+            applications.push((function, row));
+        }
+        if !distinct { return Ok(None); }
+        let invalid = |reason: &str| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+            format!("{reason} protocol implementation matches the arguments of {family}")));
+        let mut selected = None;
+        for (function, row) in applications {
+            // A contextual result can distinguish identical operand types.
+            // Its checked declaration still has to accept these operands.
+            if checked.is_some_and(|selected| selected != function.id) { continue; }
+            let Some(bindings) = self.source_call_bindings(function, Some(owner), call.explicit, call.operands, None, call.depth)
+            else { continue; };
+            let application = row.application.as_ref().expect("source-owned application");
+            let Some(arguments) = application.arguments.iter().map(|arg|
+                super::constructor_types::fully_bound(arg, &bindings).then(|| bindings.apply(arg).ok()).flatten()
+            ).collect::<Option<List<_>>>() else { continue; };
+            if selected.is_some() { return Err(invalid("more than one")); }
+            selected = Some((function, row, arguments, bindings));
+        }
+        let (function, row, arguments, bindings) = selected.ok_or_else(|| invalid("no"))?;
+        let Some(TypeRef::Function { return_type, .. }) = &function.callable_signature else { return Err(invalid("no")); };
+        let output = bindings.apply(return_type).map_err(|error| CodegenError::internal(error.to_string()))?;
+        let protocol = TypeId(row.protocol.0);
+        let application = TypeRef::instantiated(protocol, arguments.iter().cloned());
+        let mut remaining = crate::types::MAX_TYPE_REF_NODES;
+        let output = self.applied_receiver_output(&output, owner, &application, 0, &mut remaining)?;
+        let source = row.source_implementation.clone().ok_or_else(|| CodegenError::new(
+            CodegenErrorKind::InvalidSourceSignature(format!("missing source of selected protocol implementation for {family}")),
+        ))?;
+        Ok(Some(AppliedReceiverMethod {
+            function: function.id, owner: owner.clone(), output, is_async: function.is_async, protocol, arguments, source,
+        }))
+    }
+
+    fn applied_receiver_output(
+        &self, value: &TypeRef, owner: &TypeRef, application: &TypeRef, depth: usize, remaining: &mut usize,
+    ) -> CodegenResult<TypeRef> {
+        if depth >= crate::types::MAX_TYPE_REF_DEPTH || *remaining == 0 {
+            return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature("protocol method result exceeds the type budget".into())));
+        }
+        *remaining -= 1;
+        if let TypeRef::AssociatedProjection { base, qualifier: None, assoc, args } = value
+            && base.as_ref() == owner && args.is_empty()
+        {
+            let target = self.bound_member_owner(List::from_single(application.clone().into()), owner, assoc)
+                .and_then(|bound| match bound {
+                    TypeRef::Instantiated { base, args } => self.projected_protocol_member(owner, base, &args, assoc),
+                    TypeRef::Concrete(protocol) => self.projected_protocol_member(owner, protocol, &[], assoc),
+                    _ => None,
+                });
+            return target.ok_or_else(|| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                format!("missing declared equation for protocol method result Self.{assoc}"))));
+        }
+        super::type_equalities::map_children(value, 0, &mut |child, binders| {
+            if binders == 0 { self.applied_receiver_output(child, owner, application, depth + 1, remaining) }
+            else { Ok(child.clone()) }
+        })
+    }
+
+    pub(super) fn prove_applied_receiver_method(
+        &mut self, selected: &AppliedReceiverMethod, span: verum_ast::Span,
+    ) -> CodegenResult<FunctionInfo> {
+        if self.proven_member_bounds(&selected.source, &selected.owner, selected.protocol, &selected.arguments)?.is_none() {
+            return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                "call operands do not prove the selected protocol implementation".into()), span));
+        }
+        self.ctx.lookup_function_by_id(selected.function).cloned()
+            .ok_or_else(|| CodegenError::internal("selected protocol method has no function declaration"))
     }
 
     /// Sibling linkage slots identify bodies, but their ordinal says nothing

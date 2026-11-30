@@ -19447,7 +19447,7 @@ impl TypeChecker {
         // snapshots (ordinal, substituted fn type) for the
         // defer-by-return step at the ambiguity gate below.
         let mut own_method_ordinal: usize = 0;
-        let mut source_method = None;
+        let mut source_methods = Map::new();
         let mut overload_candidates: Vec<(Path, usize, Type, Option<crate::context::InstantiatedScheme>)> = Vec::new();
 
         let (premises, callables) = self.method_dispatch_premises(span)?;
@@ -19854,8 +19854,8 @@ impl TypeChecker {
                         let signature = instance.as_ref().map_or(substituted_method_ty, |i| i.ty.clone());
                         if own_method_ordinal_here > 0 {
                             overload_candidates.push((source_protocol.clone(), own_method_ordinal_here, signature.clone(), instance.clone()));
-                            if own_method_ordinal_here == 1 {
-                                source_method = declared_method;
+                            if let Some(source) = declared_method {
+                                source_methods.insert(own_method_ordinal_here, source);
                             }
                         }
                         candidates.push((source_protocol, signature, instance));
@@ -19898,7 +19898,10 @@ impl TypeChecker {
         // A protocol signature also serves dynamic, default and overloaded
         // calls. Only one applicable, explicitly implemented source member
         // can establish the concrete body's return and write footprint.
-        let source_method = source_method.filter(|_| own_method_ordinal == 1 && candidates.len() == 1);
+        let mut source_method = (own_method_ordinal == 1 && candidates.len() == 1)
+            .then(|| source_methods.remove(&1)).flatten();
+        let mut overload_operands: List<Option<InferResult>> = List::new();
+        let mut selected_by_operands = false;
 
         if crate::ctor_trace_enabled() {
             eprintln!(
@@ -19927,6 +19930,22 @@ impl TypeChecker {
             let visible = |protocol: &Path| !protocol.as_ident().is_some_and(|name| shadowed.contains(&name.name));
             candidates.retain(|(protocol, _, _)| visible(protocol));
             overload_candidates.retain(|(protocol, _, _, _)| visible(protocol));
+        }
+
+        // Applications of the same nominal protocol can share a receiver and
+        // differ at any method parameter. Check the distinguishing operands
+        // before inheritance or declaration order can collapse these bodies.
+        if candidates.len() > 1 && candidates.len() == overload_candidates.len()
+            && candidates.iter().all(|(protocol, _, _)| self.path_to_string(protocol) == self.path_to_string(&candidates[0].0))
+        {
+            if let Some((selected, operands)) = self.select_protocol_call_operands(
+                &method_name, &resolved_ty, args, span, candidates.iter().map(|(_, signature, _)| signature),
+            )? {
+                overload_operands = operands;
+                source_method = source_methods.remove(&overload_candidates[selected].1);
+                selected_by_operands = true;
+                candidates = List::from_single(candidates[selected].clone());
+            }
         }
 
         // Step 4: Handle no candidates or ambiguity
@@ -20200,6 +20219,14 @@ impl TypeChecker {
             && let Some(kind) = instance.as_ref().and_then(|candidate| candidate.receiver_kind)
             && kind == crate::core_metadata::ReceiverKind::from_declaration(source)
         {
+            if selected_by_operands && let Some(receiver_name) = self.get_exact_type_name(&resolved_ty)
+                .or_else(|| self.get_type_name(&resolved_ty))
+            {
+                self.resolved_call_targets.insert(span, verum_ast::expr::ResolvedCallTarget::StaticCall {
+                    qualified_name: format!("{receiver_name}.{method_name}").into(),
+                    source_method: Some((owner.clone(), source.span)), type_prefix_receiver: false, resolver_pinned: false,
+                });
+            }
             let mut scheme = crate::TypeScheme::mono(method_ty.clone());
             scheme.receiver_kind = Some(kind);
             // The selected implementation is callable evidence even when its
@@ -20304,9 +20331,13 @@ impl TypeChecker {
                 }
 
                 // Type check each argument with substitution
-                for (arg, param_ty) in args.iter().zip(method_params.iter()) {
+                for (index, (arg, param_ty)) in args.iter().zip(method_params.iter()).enumerate() {
                     let resolved_param = self.unifier.apply(param_ty);
-                    self.check_expr(arg, &resolved_param)?;
+                    if let Some(value) = overload_operands.get_mut(index).and_then(Option::take) {
+                        self.check_synthesized_value(arg, &resolved_param, value)?;
+                    } else {
+                        self.check_expr(arg, &resolved_param)?;
+                    }
                 }
 
                 // Step 7: Return method's return type with substitution

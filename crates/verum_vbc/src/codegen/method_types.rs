@@ -175,10 +175,12 @@ impl VbcCodegen {
                 let authoritative = matches!(crate::receiver_methods::pointee(owner),
                     TypeRef::Generic(_) | TypeRef::AssociatedProjection { .. } | TypeRef::Dynamic(_))
                     || selected.is_err()
-                    || matches!(&selected, Ok(Some(index_projection::DeclaredReceiverMethod::Protocol(_))));
+                    || matches!(&selected, Ok(Some(index_projection::DeclaredReceiverMethod::Protocol(_)
+                        | index_projection::DeclaredReceiverMethod::Application(_))));
                 let result = match selected {
                     Ok(Some(index_projection::DeclaredReceiverMethod::Function(function, owner))) =>
                         self.source_call_result(function, Some(&owner), type_args, args, None, 0),
+                    Ok(Some(index_projection::DeclaredReceiverMethod::Application(selected))) => Some(selected.output),
                     Ok(Some(index_projection::DeclaredReceiverMethod::Protocol(member))) =>
                         (!member.is_async).then_some(member.output),
                     _ => None,
