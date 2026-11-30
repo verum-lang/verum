@@ -25,7 +25,7 @@
 // The resolver returns one of:
 //  * `CrSkip` — drop this change, continue
 //  * `CrReplace` — replace existing row (DELETE + INSERT)
-//  * `CrAbort` — stop the entire apply, roll back
+//  * `CrAbort` — stop the apply and report the reason
 //  * `CrOmit` — silently skip without bumping any counter
 // =============================================================================
 
@@ -39,14 +39,14 @@ module core.database.sqlite.native.session.apply;
 mount base.{Text, Bool, Maybe};
 mount collections.List;
 mount core.database.sqlite.native.session.change.{
-    Change, SessionChangeOp, ChangeSet, OpInsert, OpUpdate, OpDelete,
-    change_op_name,
+    Change, ChangeSet,
 };
 
 // -----------------------------------------------------------------------------
 // Conflict + resolution
 // -----------------------------------------------------------------------------
 
+@derive(Clone)
 public type Conflict is
       CfDataMismatch
     | CfNotFound
@@ -90,6 +90,14 @@ public type ConflictResolver is protocol {
     fn resolve(&mut self, change: &Change, conflict: Conflict) -> SessionConflictResolution;
 };
 
+/// A policy may be selected at runtime and shared with successive apply calls.
+implement ConflictResolver for Heap<dyn ConflictResolver> {
+    fn name(&self) -> Text { self.as_ref().name() }
+    fn resolve(&mut self, change: &Change, conflict: Conflict) -> SessionConflictResolution {
+        self.as_mut().resolve(change, conflict)
+    }
+}
+
 // Built-in: never-resolve (always abort).
 public type AbortAlways is { unit: Bool };
 public fn abort_always() -> AbortAlways { AbortAlways { unit: true } }
@@ -127,12 +135,12 @@ implement ConflictResolver for ReplaceOnPkConflict {
 // -----------------------------------------------------------------------------
 
 public type ApplyReport is {
-    applied: Int,
-    skipped: Int,
-    replaced: Int,
-    aborted: Bool,
+    public applied: Int,
+    public skipped: Int,
+    public replaced: Int,
+    public aborted: Bool,
     /// Last conflict reason if `aborted == true`.
-    abort_reason: Maybe<Conflict>,
+    public abort_reason: Maybe<Conflict>,
 }
 
 public fn report_zero() -> ApplyReport {
@@ -163,174 +171,60 @@ public type ApplyDecision is
 public type ApplyEngine is { unit: Bool };
 public fn apply_engine() -> ApplyEngine { ApplyEngine { unit: true } }
 
-/// One-shot apply of a changeset against a synthetic target.
-///
-
-/// Two callbacks compose the storage adapter:
-///
-
-///  * `target_check(change) -> Maybe<Conflict>` — returns
-///  `Maybe.Some(conflict)` when the change diverges from the
-///  target's current state; `Maybe.None` to indicate "apply cleanly".
-///  * `target_apply(change) -> Bool` — actually persists the
-///  change. Returns `true` on success, `false` on a
-///  storage-level rejection (the engine then surfaces this as
-///  `CfReplaceFailed`). Called for both fresh applies and
-///  `CrReplace` resolutions.
-///
-
-/// Pre-fix `apply` only had `target_check` — it identified
-/// conflicts but never persisted any change, leaving the
-/// "applied" counter incremented while storage saw nothing. Now
-/// the storage adapter receives both probes; production callers
-/// pass `SqliteNativeConnection.set_rows_at`-shaped closures, tests pass
-/// in-memory mock probes.
-///
-
-/// This indirection keeps the engine independent of any concrete
-/// storage impl — tests and production code share the same
-/// dispatch. The companion `apply_to_connection` (in
-/// `l7_api/session_apply.vr`, follow-up) wires both callbacks to
-/// a real `SqliteNativeConnection`.
-public fn apply(
+/// Apply in source order. The target checks for conflicts and performs writes.
+/// The resolver borrows each conflicting change for the duration of its call.
+/// An abort stops traversal. A caller requiring atomicity must run the storage
+/// callbacks in a transaction and roll it back when the report is aborted.
+public fn apply<R: ConflictResolver>(
     cs: &ChangeSet,
-    resolver: &mut Heap<dyn ConflictResolver>,
+    resolver: &mut R,
     mut target_check: fn(&Change) -> Maybe<Conflict>,
     mut target_apply: fn(&Change) -> Bool,
 ) -> (ApplyReport, List<ApplyDecision>) {
     let mut report = report_zero();
     let mut decisions: List<ApplyDecision> = List.new();
-    let changes = cs.iter();
-    let mut i: Int = 0;
+    let changes = cs.entries();
+    let mut i = 0;
     while i < changes.len() {
-        let cur = clone_change_local(&changes[i]);
-        let conflict = (target_check)(&cur);
-        match conflict {
+        let cur = &changes[i];
+        let reason = match target_check(cur) {
+            Maybe.Some(conflict) => conflict,
             Maybe.None => {
-                if (target_apply)(&cur) {
-                    report.applied = report.applied + 1;
-                    decisions.push(AdApplied(cur));
+                if target_apply(cur) {
+                    report.applied += 1;
+                    decisions.push(AdApplied(cur.clone()));
+                    i += 1;
+                    continue;
+                }
+                CfReplaceFailed
+            }
+        };
+        let resolution = resolver.resolve(cur, reason.clone());
+        match resolution {
+            CrSkip => {
+                report.skipped += 1;
+                decisions.push(AdSkipped(cur.clone(), reason));
+            }
+            CrOmit => decisions.push(AdOmitted(cur.clone(), reason)),
+            CrReplace => {
+                if target_apply(cur) {
+                    report.replaced += 1;
+                    decisions.push(AdReplaced(cur.clone()));
                 } else {
-                    // Storage rejected a clean apply — surface as a
-                    // post-resolution conflict so the resolver can
-                    // arbitrate.
-                    let k = CfReplaceFailed;
-                    let resolution = (&mut **resolver).resolve(&cur, clone_conflict(&k));
-                    match resolution {
-                        CrSkip    => { report.skipped = report.skipped + 1; decisions.push(AdSkipped(cur, k)); }
-                        CrReplace => {
-                            // Caller asked us to retry as REPLACE; if storage
-                            // rejects again we abort.
-                            if (target_apply)(&cur) {
-                                report.replaced = report.replaced + 1;
-                                decisions.push(AdReplaced(cur));
-                            } else {
-                                report.aborted = true;
-                                report.abort_reason = Maybe.Some(clone_conflict(&k));
-                                decisions.push(AdAborted(cur, k));
-                                break;
-                            }
-                        }
-                        CrOmit  => { decisions.push(AdOmitted(cur, k)); }
-                        CrAbort => {
-                            report.aborted = true;
-                            report.abort_reason = Maybe.Some(clone_conflict(&k));
-                            decisions.push(AdAborted(cur, k));
-                            break;
-                        }
-                    }
+                    report.aborted = true;
+                    report.abort_reason = Maybe.Some(CfReplaceFailed);
+                    decisions.push(AdAborted(cur.clone(), CfReplaceFailed));
+                    break;
                 }
             }
-            Maybe.Some(k) => {
-                let resolution = (&mut **resolver).resolve(&cur, clone_conflict(&k));
-                match resolution {
-                    CrSkip => {
-                        report.skipped = report.skipped + 1;
-                        decisions.push(AdSkipped(cur, k));
-                    }
-                    CrReplace => {
-                        // Replace = persist on top of existing row.
-                        if (target_apply)(&cur) {
-                            report.replaced = report.replaced + 1;
-                            decisions.push(AdReplaced(cur));
-                        } else {
-                            // Replace itself failed — abort to keep
-                            // the changeset semantics consistent.
-                            let kf = CfReplaceFailed;
-                            report.aborted = true;
-                            report.abort_reason = Maybe.Some(clone_conflict(&kf));
-                            decisions.push(AdAborted(cur, kf));
-                            break;
-                        }
-                    }
-                    CrOmit => {
-                        decisions.push(AdOmitted(cur, k));
-                    }
-                    CrAbort => {
-                        report.aborted = true;
-                        report.abort_reason = Maybe.Some(clone_conflict(&k));
-                        decisions.push(AdAborted(cur, k));
-                        break;
-                    }
-                }
+            CrAbort => {
+                report.aborted = true;
+                report.abort_reason = Maybe.Some(reason.clone());
+                decisions.push(AdAborted(cur.clone(), reason));
+                break;
             }
         }
-        i = i + 1;
+        i += 1;
     }
     (report, decisions)
-}
-
-fn clone_change_local(c: &Change) -> Change {
-    Change {
-        op: clone_op(&c.op),
-        table: c.table.clone(),
-        pk_columns: clone_bools(&c.pk_columns),
-        old_row: clone_row(&c.old_row),
-        new_row: clone_row(&c.new_row),
-    }
-}
-
-fn clone_op(o: &SessionChangeOp) -> SessionChangeOp {
-    match o { OpInsert => OpInsert, OpUpdate => OpUpdate, OpDelete => OpDelete }
-}
-
-fn clone_bools(b: &List<Bool>) -> List<Bool> {
-    let mut out: List<Bool> = List.new();
-    let mut i: Int = 0;
-    while i < b.len() { out.push(b[i]); i = i + 1; }
-    out
-}
-
-fn clone_row(r: &List<core.database.sqlite.native.l4_vdbe.register.Register>) -> List<core.database.sqlite.native.l4_vdbe.register.Register> {
-    let mut out: List<core.database.sqlite.native.l4_vdbe.register.Register> = List.new();
-    let mut i: Int = 0;
-    while i < r.len() { out.push(clone_register_local(&r[i])); i = i + 1; }
-    out
-}
-
-fn clone_register_local(r: &core.database.sqlite.native.l4_vdbe.register.Register) -> core.database.sqlite.native.l4_vdbe.register.Register {
-    match r {
-        core.database.sqlite.native.l4_vdbe.register.RNull     => core.database.sqlite.native.l4_vdbe.register.RNull,
-        core.database.sqlite.native.l4_vdbe.register.RInt(x)   => core.database.sqlite.native.l4_vdbe.register.RInt(x),
-        core.database.sqlite.native.l4_vdbe.register.RReal(x)  => core.database.sqlite.native.l4_vdbe.register.RReal(x),
-        core.database.sqlite.native.l4_vdbe.register.RText(s)  => core.database.sqlite.native.l4_vdbe.register.RText(s.clone()),
-        core.database.sqlite.native.l4_vdbe.register.RBlob(b)  => {
-            let mut out: List<Byte> = List.new();
-            let mut i: Int = 0;
-            while i < b.len() { out.push(b[i]); i = i + 1; }
-            core.database.sqlite.native.l4_vdbe.register.RBlob(out)
-        }
-        core.database.sqlite.native.l4_vdbe.register.RRowId(x) => core.database.sqlite.native.l4_vdbe.register.RRowId(x),
-    }
-}
-
-fn clone_conflict(c: &Conflict) -> Conflict {
-    match c {
-        CfDataMismatch  => CfDataMismatch,
-        CfNotFound      => CfNotFound,
-        CfConflict      => CfConflict,
-        CfConstraint    => CfConstraint,
-        CfForeignKey    => CfForeignKey,
-        CfReplaceFailed => CfReplaceFailed,
-    }
 }
