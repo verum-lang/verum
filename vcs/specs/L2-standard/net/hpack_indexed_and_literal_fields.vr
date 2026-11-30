@@ -1,0 +1,85 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+
+module hpack_indexed_and_literal_fields;
+mount core.net.http2.hpack.{HeaderField, Http2DynamicTable, HpackEncoder, HpackDecoder, HpackError};
+mount core.net.http2.static_table;
+
+fn field_is(field: &HeaderField, name: &Text, value: &Text) -> Bool {
+    *field.name() == *name && *field.value() == *value
+}
+
+fn probe_static_bounds() -> Int {
+    if static_table.entry(0).is_some() || static_table.entry(62).is_some() { return 0; }
+    let first = static_table.entry(1).unwrap();
+    let last = static_table.entry(61).unwrap();
+    if *first.name() == ":authority" && *first.value() == ""
+        && *last.name() == "www-authenticate" && *last.value() == "" { 1 } else { 0 }
+}
+
+fn probe_dynamic_table() -> Int {
+    let mut table = Http2DynamicTable.new(128);
+    if table.lookup(62).is_some() { return 0; }
+    table.insert(HeaderField.new("x-key", "second"));
+    let field = table.lookup(62).unwrap();
+    if field_is(&field, &"x-key", &"second") && table.lookup(63).is_none() { 1 } else { 0 }
+}
+
+fn probe_decoder() -> Int {
+    let mut decoder = HpackDecoder.new();
+    let data: List<Byte> = [0x82_u8, 0xBD_u8];
+    let fields: List<HeaderField> = match decoder.decode(data.as_slice()) {
+        Result.Ok(fields) => fields,
+        Result.Err(_) => return 0,
+    };
+    if fields.len() != 2 || !field_is(&fields[0], &":method", &"GET")
+        || !field_is(&fields[1], &"www-authenticate", &"") { return 0; }
+    let invalid: List<Byte> = [0x80_u8];
+    match decoder.decode(invalid.as_slice()) {
+        Result.Err(HpackError.InvalidIndex(0)) => 1,
+        _ => 0,
+    }
+}
+
+fn probe_literal_roundtrip() -> Int {
+    let mut enc = HpackEncoder.new();
+    let mut headers: List<HeaderField> = List.new();
+    headers.push(HeaderField.new("x-key", "second"));
+    let mut block: List<Byte> = List.new();
+    enc.encode(&headers, &mut block);
+    enc.encode_never_indexed(&HeaderField.new("x-another", "third"), &mut block);
+    let mut dec = HpackDecoder.new();
+    let fields: List<HeaderField> = match dec.decode(block.as_slice()) {
+        Result.Ok(fields) => fields,
+        Result.Err(_) => return 0,
+    };
+    if fields.len() != 2 || !field_is(&fields[0], &"x-key", &"second")
+        || !field_is(&fields[1], &"x-another", &"third") { return 0; }
+    let indexed: List<Byte> = [0xBE_u8];
+    let reused: List<HeaderField> = match dec.decode(indexed.as_slice()) {
+        Result.Ok(fields) => fields,
+        Result.Err(_) => return 0,
+    };
+    if reused.len() == 1 && field_is(&reused[0], &"x-key", &"second") { 1 } else { 0 }
+}
+
+fn probe_literal_utf8() -> Int {
+    let mut decoder = HpackDecoder.new();
+    let invalid_name: List<Byte> = [0x00_u8, 0x01_u8, 0xFF_u8, 0x00_u8];
+    match decoder.decode(invalid_name.as_slice()) {
+        Result.Err(HpackError.InvalidRepresentation(0)) => {},
+        _ => return 0,
+    }
+    let invalid_value: List<Byte> = [0x02_u8, 0x01_u8, 0xFF_u8];
+    match decoder.decode(invalid_value.as_slice()) {
+        Result.Err(HpackError.InvalidRepresentation(0)) => 1,
+        _ => 0,
+    }
+}
+
+fn main() -> Int {
+    if probe_static_bounds() == 1 && probe_dynamic_table() == 1 && probe_decoder() == 1
+        && probe_literal_roundtrip() == 1 && probe_literal_utf8() == 1 { 0 } else { 41 }
+}

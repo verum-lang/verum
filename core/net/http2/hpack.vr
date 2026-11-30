@@ -47,6 +47,9 @@ implement HeaderField {
         HeaderField { name: name, value: value }
     }
 
+    public fn name(&self) -> &Text { &self.name }
+    public fn value(&self) -> &Text { &self.value }
+
     public fn size(&self) -> Int {
         // Per §4.1: size = name_len + value_len + 32 bytes overhead.
         self.name.len() + self.value.len() + 32
@@ -114,7 +117,7 @@ implement Http2DynamicTable {
     public fn lookup(&self, index: Int) -> Maybe<HeaderField> {
         if index >= 1 && index <= static_table.STATIC_TABLE_SIZE {
             match static_table.entry(index) {
-                Maybe.Some(e) => Maybe.Some(HeaderField.new(e.name.clone(), e.value.clone())),
+                Maybe.Some(e) => Maybe.Some(HeaderField.new(e.name().clone(), e.value().clone())),
                 Maybe.None => Maybe.None,
             }
         } else {
@@ -483,7 +486,7 @@ implement HpackDecoder {
         let start: Int;
         if name_index == 0 {
             let (name_bytes, after_name) = decode_string(block, after_index, self.max_header_list_size)?;
-            name = text_from_bytes(&name_bytes)?;
+            name = text_from_bytes(name_bytes.as_slice())?;
             start = after_name;
         } else {
             let field = self.table.lookup(name_index as Int)
@@ -492,7 +495,7 @@ implement HpackDecoder {
             start = after_index;
         }
         let (value_bytes, after_value) = decode_string(block, start, self.max_header_list_size)?;
-        let value = text_from_bytes(&value_bytes)?;
+        let value = text_from_bytes(value_bytes.as_slice())?;
         let field = HeaderField.new(name, value);
         if indexed {
             self.table.insert(HeaderField.new(field.name.clone(), field.value.clone()));
