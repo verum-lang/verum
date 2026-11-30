@@ -46,10 +46,10 @@ mount core.database.sqlite.native.l2_record.record.{
 };
 mount core.database.sqlite.native.l2_record.collation.{
     CollationKind, Binary, Nocase, Rtrim, UserDefined,
-    CollationRegistry, compare_collated_text,
+    CollationRegistry, compare_encoded_text,
 };
 mount core.database.sqlite.native.l3_btree.comparator.{
-    cmp_int64, cmp_bytes,
+    cmp_int64, cmp_integer_real, cmp_bytes,
 };
 
 // -----------------------------------------------------------------------------
@@ -133,7 +133,7 @@ fn clone_collation_kind(k: &CollationKind) -> CollationKind {
 /// classes differ, this dictates the ordering.
 public type TypeClass is TcNull | TcNumeric | TcText | TcBlob;
 
-fn type_class_of(st: &SerialType) -> TypeClass {
+fn type_class_of(st: &SerialType, buf: &[Byte], start: Int) -> TypeClass {
     match st {
         StNull => TcNull,
         StInt8 => TcNumeric,
@@ -142,7 +142,11 @@ fn type_class_of(st: &SerialType) -> TypeClass {
         StInt32 => TcNumeric,
         StInt48 => TcNumeric,
         StInt64 => TcNumeric,
-        StReal => TcNumeric,
+        StReal => {
+            // SQLite reads a stored IEEE NaN as SQL NULL.
+            let real = decode_real_payload(buf, start);
+            if real != real { TcNull } else { TcNumeric }
+        }
         StZero => TcNumeric,
         StOne => TcNumeric,
         StBlob(_) => TcBlob,
@@ -189,20 +193,15 @@ fn decode_int_payload(st: &SerialType, buf: &[Byte], start: Int) -> Int64 {
 }
 
 fn decode_be_signed(buf: &[Byte], start: Int, n: Int) -> Int64 {
-    let mut v: Int64 = 0_i64;
+    // Start with the sign of the first byte; shifting in each octet
+    // sign-extends every SQLite integer width, including eight bytes.
+    let mut v: Int64 = if (buf[start] as Int) >= 128 { -1_i64 } else { 0_i64 };
     let mut i: Int = 0;
     while i < n {
-        v = (v << 8_i64) | ((buf[start + i] as Int64) & 0xFF_i64);
+        v = (v << 8_i64) | (buf[start + i] as Int64);
         i = i + 1;
     }
-    // Sign-extend from `n*8` bits.
-    let bits = (n as Int64) * 8_i64;
-    let sign_bit = 1_i64 << (bits - 1_i64);
-    if (v & sign_bit) != 0_i64 {
-        v | (((-1_i64) << bits))
-    } else {
-        v
-    }
+    v
 }
 
 /// Decode an `StReal` payload (8 big-endian bytes, IEEE-754 double).
@@ -211,65 +210,25 @@ fn decode_real_payload(buf: &[Byte], start: Int) -> Float64 {
     Float64.from_bits(bits as UInt64)
 }
 
-/// Compare two numeric payloads at the same scale — Verum stays in
-/// the integer domain when both sides are integer to avoid float
-/// precision loss for big rowids; promotes to f64 only when one side
-/// is real.  Matches `sqlite3MemCompare` numeric branch.
+/// Mixed comparisons keep every bit of a signed SQLite integer.
 fn cmp_numeric(
     a_st: &SerialType, a_buf: &[Byte], a_start: Int,
     b_st: &SerialType, b_buf: &[Byte], b_start: Int,
 ) -> Ordering {
-    let a_is_real = match a_st { StReal => true, _ => false };
-    let b_is_real = match b_st { StReal => true, _ => false };
-    if !a_is_real && !b_is_real {
-        let ai = decode_int_payload(a_st, a_buf, a_start);
-        let bi = decode_int_payload(b_st, b_buf, b_start);
-        cmp_int64(ai, bi)
-    } else {
-        let af: Float64 = if a_is_real {
-            decode_real_payload(a_buf, a_start)
-        } else {
-            decode_int_payload(a_st, a_buf, a_start) as Float64
-        };
-        let bf: Float64 = if b_is_real {
-            decode_real_payload(b_buf, b_start)
-        } else {
-            decode_int_payload(b_st, b_buf, b_start) as Float64
-        };
-        cmp_float64(af, bf)
+    match (a_st, b_st) {
+        (StReal, StReal) => cmp_float64(
+            decode_real_payload(a_buf, a_start), decode_real_payload(b_buf, b_start)),
+        (StReal, _) => cmp_integer_real(
+            decode_int_payload(b_st, b_buf, b_start), decode_real_payload(a_buf, a_start)).reverse(),
+        (_, StReal) => cmp_integer_real(
+            decode_int_payload(a_st, a_buf, a_start), decode_real_payload(b_buf, b_start)),
+        _ => cmp_int64(
+            decode_int_payload(a_st, a_buf, a_start), decode_int_payload(b_st, b_buf, b_start)),
     }
 }
 
 fn cmp_float64(a: Float64, b: Float64) -> Ordering {
     if a < b { Less } else if a > b { Greater } else { Equal }
-}
-
-/// Compare two text payloads under the chosen collation.  Falls back
-/// to BINARY when the collation name is unknown to the registry —
-/// matches SQLite's `xCompare` lookup-failure semantics where the
-/// statement preparation refuses to bind an unknown collation
-/// (the actual fallback is here only for the "unknown-collation
-/// at compare-time" race when the user dropped the collation
-/// between prepare and step).
-fn cmp_text(
-    coll: &CollationKind,
-    registry: Maybe<&CollationRegistry>,
-    a_buf: &[Byte], a_start: Int, a_len: Int,
-    b_buf: &[Byte], b_start: Int, b_len: Int,
-) -> Ordering {
-    let a_text = bytes_to_text(a_buf, a_start, a_len);
-    let b_text = bytes_to_text(b_buf, b_start, b_len);
-    compare_collated_text(coll, registry, &a_text, &b_text)
-}
-
-fn bytes_to_text(buf: &[Byte], start: Int, len: Int) -> Text {
-    let mut acc: List<Byte> = List.new();
-    let mut i: Int = 0;
-    while i < len {
-        acc.push(buf[start + i]);
-        i = i + 1;
-    }
-    Text.from_utf8(acc.as_slice()).unwrap_or("".clone())
 }
 
 fn cmp_blob(
@@ -300,25 +259,29 @@ fn cmp_one_column(
     b_st: &SerialType, b_buf: &[Byte], b_start: Int,
     col: &RecordColumnSchema,
     registry: Maybe<&CollationRegistry>,
-) -> Ordering {
-    let a_class = type_class_of(a_st);
-    let b_class = type_class_of(b_st);
+) -> Result<Ordering, RecordCompareError> {
+    let a_class = type_class_of(a_st, a_buf, a_start);
+    let b_class = type_class_of(b_st, b_buf, b_start);
     let class_ord = cmp_type_classes(&a_class, &b_class);
     match class_ord {
-        Less    => return Less,
-        Greater => return Greater,
+        Less    => return Result.Ok(Less),
+        Greater => return Result.Ok(Greater),
         Equal   => {},
     }
     // Same class — dispatch the per-class comparator.
-    match a_class {
+    let order = match a_class {
         TcNull => Equal,
         TcNumeric => cmp_numeric(a_st, a_buf, a_start, b_st, b_buf, b_start),
         TcText => {
             let a_len = serial_type_payload_size(*a_st);
             let b_len = serial_type_payload_size(*b_st);
-            cmp_text(&col.collation, registry,
-                     a_buf, a_start, a_len,
-                     b_buf, b_start, b_len)
+            return match compare_encoded_text(
+                &col.collation, registry,
+                &a_buf[a_start..a_start + a_len], &b_buf[b_start..b_start + b_len],
+            ) {
+                Result.Ok(value) => Result.Ok(value),
+                Result.Err(_) => Result.Err(RcRecord(RecordError.Corrupt)),
+            };
         }
         TcBlob => {
             let a_len = serial_type_payload_size(*a_st);
@@ -326,7 +289,8 @@ fn cmp_one_column(
             cmp_blob(a_buf, a_start, a_len,
                      b_buf, b_start, b_len)
         }
-    }
+    };
+    Result.Ok(order)
 }
 
 // -----------------------------------------------------------------------------
@@ -348,7 +312,8 @@ public type RecordCompareError is
 ///
 /// `registry` is `Some` when the connection has registered named
 /// collations the schema may reference via `UserDefined(name)`.
-/// `Maybe.None` is acceptable for paths that only use built-ins.
+/// Built-ins compare the stored bytes. If a registered comparator requires
+/// Text and its input fails UTF-8 validation, the result is `RcRecord(Corrupt)`.
 public fn cmp_records_with_schema(
     a: &List<Byte>,
     b: &List<Byte>,
@@ -383,7 +348,7 @@ public fn cmp_records_with_schema(
         }
         // Schema column for this position — falls back to BINARY-asc.
         let col = schema.column_for(i);
-        let mut ord = cmp_one_column(&a_st, a_buf, a_off, &b_st, b_buf, b_off, col, registry);
+        let mut ord = cmp_one_column(&a_st, a_buf, a_off, &b_st, b_buf, b_off, col, registry)?;
         if col.desc { ord = ord.reverse(); }
         match ord {
             Equal => {},
