@@ -162,6 +162,11 @@ impl TypeChecker {
         args: &[Expr],
         infer: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        let requested = self.requested_place_operands(place, args);
+        self.with_operand_observations(requested, infer)
+    }
+
+    fn requested_place_operands(&mut self, place: &Expr, args: &[Expr]) -> Map<usize, PlaceOperand> {
         let mut requested = Map::new();
         for arg in args {
             let arg = unparen(arg);
@@ -212,6 +217,30 @@ impl TypeChecker {
                 }
             }
         }
+        requested
+    }
+
+    /// The iterative method-chain walker synthesizes the base once and then
+    /// publishes each intermediate result. Keep its actual operands observable
+    /// across those steps, including the base of a multi-call chain.
+    pub(super) fn with_method_chain_receivers<'a, T>(
+        &mut self,
+        base: &Expr,
+        receivers: impl Iterator<Item = &'a Expr>,
+        infer: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let mut requested = self.requested_place_operands(base, &[]);
+        requested.extend(receivers.map(|expr| {
+            (std::ptr::from_ref(unparen(expr)).addr(), PlaceOperand::Value(None))
+        }));
+        self.with_operand_observations(requested, infer)
+    }
+
+    fn with_operand_observations<T>(
+        &mut self,
+        requested: Map<usize, PlaceOperand>,
+        infer: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         if requested.is_empty() {
             return infer(self);
         }

@@ -17,11 +17,16 @@ fn cloning_a_borrowed_deque_element_retains_its_owner() {
         let item:&T=queue.index(i); let mut out:List<T> = [];
         out.push(item.clone()); out
     }").expect("the borrowed element and its payload live in the caller");
+    check("fn copy<T:Clone>(queue:&Deque<T>, i:Int)->List<T> {
+        let mut out:List<T> = []; out.push(queue.index(i).clone()); out
+    }").expect("an inline receiver carries the same loans as the named element");
     for body in [
         "fn copy<T:Clone>(item:T)->List<T> {
             let ptr=&item; let mut out:List<T> = []; out.push(ptr.clone()); out }",
         "fn copy<T:Clone>(queue:Deque<T>, i:Int)->List<T> {
             let item:&T=queue.index(i); let mut out:List<T> = []; out.push(item.clone()); out }",
+        "fn copy<T:Clone>(queue:Deque<T>, i:Int)->List<T> {
+            let mut out:List<T> = []; out.push(queue.index(i).clone()); out }",
     ] {
         let errors = check(body).expect_err("a bound implementation can return a loan of its own slot");
         assert!(errors.iter().any(|error| error.code() == Some("E312")), "{body}: {errors:#?}");

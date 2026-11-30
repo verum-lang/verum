@@ -16712,7 +16712,7 @@ impl TypeChecker {
                 None => false,
             }
         };
-        self.with_place_types(current_receiver, |tc| {
+        self.with_method_chain_receivers(current_receiver, chain.iter().map(|step| step.0), |tc| {
             let mut namespace_first = if base_is_rooted_path || base_is_module_path || base_is_declared_namespace {
                 let (_, first_method, first_type_args, first_args, first_span) =
                     chain.last().expect("method chain is nonempty");
@@ -16752,7 +16752,7 @@ impl TypeChecker {
             // For subsequent calls: use infer_method_call_with_recv_type_skip_static (skip_static=true)
             // because receiver.kind is the original base, not the actual receiver.
             let mut is_first_call = true;
-            for (step_receiver, method, type_args, args, span) in chain.into_iter().rev() {
+            for (step_receiver, method, type_args, args, span) in chain.iter().rev().copied() {
                 let result = if let Some(resolved) = namespace_first.take() {
                     resolved
                 } else if is_first_call {
