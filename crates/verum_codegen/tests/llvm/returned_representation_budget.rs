@@ -288,6 +288,36 @@ fn type_layout_and_an_unrelated_opaque_argument_preserve_the_object_receiver() {
 }
 
 #[test]
+fn only_a_private_shared_spill_can_cross_other_argument_writes() {
+    let shared = I::Ref { dst: Reg(2), src: Reg(1) };
+    let mut body = [shared.clone(), I::Mov { dst: Reg(3), src: Reg(0) },
+        I::Mov { dst: Reg(4), src: Reg(2) }, I::Nop];
+    let receipt = Map::from_iter([(0, List::from_iter([ReferenceSiteKind::FreshSharedSpill(2)]))]);
+    let targets = Set::new();
+    let arguments = [Some(Reg(3)), Some(Reg(4))];
+    let find = |body: &[I], targets, sites, args: [Option<Reg>; 2]| {
+        private_spill_argument(body, 3, targets, sites, args.into_iter())
+    };
+    assert_eq!(find(&body, &targets, &receipt, arguments), Some(1));
+    let mut wide = List::from_iter([shared.clone()]);
+    wide.extend((8..90).map(|reg| I::Mov { dst: Reg(reg), src: Reg(2) }));
+    let many = (100..190).map(|reg| Some(Reg(reg))).chain([Some(Reg(89))]);
+    assert_eq!(private_spill_argument(&wide, wide.len(), &targets, &receipt, many), Some(90));
+    assert_eq!(find(&body, &targets, &receipt, [None, Some(Reg(4))]), None);
+    let incoming = Set::from_iter([2]);
+    assert_eq!(find(&body, &incoming, &receipt, arguments), None);
+    let old_cell = Map::from_iter([(0, List::from_iter([ReferenceSiteKind::SlotOutput(2)]))]);
+    assert_eq!(find(&body, &targets, &old_cell, arguments), None);
+    body[1] = I::Mov { dst: Reg(3), src: Reg(2) };
+    assert_eq!(find(&body, &targets, &receipt, arguments), None);
+    body[1] = I::DerefMut { ref_reg: Reg(0), value: Reg(2) };
+    assert_eq!(find(&body, &targets, &receipt, arguments), None);
+    body[1] = I::Nop;
+    body[0] = I::RefLocal { dst: Reg(2), src: Reg(1) };
+    assert_eq!(find(&body, &targets, &receipt, arguments), None);
+}
+
+#[test]
 fn only_a_single_call_can_supply_a_precise_recovery_edge() {
     let call = I::Call {
         dst: Reg(1), func_id: 2,

@@ -44233,7 +44233,7 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
                         .or_llvm_err()?;
                     ctx.set_register(dst.0, address.into());
                     if bits.get_type().get_bit_width() == 64 {
-                        ctx.record_reference_site(super::native_call::ReferenceSiteKind::SlotOutput(dst.0));
+                        ctx.record_reference_site(super::native_call::ReferenceSiteKind::FreshSharedSpill(dst.0));
                     }
                     ctx.mark_ref_param_register(dst.0);
                 } else {

@@ -892,6 +892,14 @@ that spills a complete word provides a field-read view after the same conversion
 The selected local storage is valid in its issuing frame. Field writes and callee
 argument adaptations require independent evidence.
 
+At a selected native call, an immutable parameter used exclusively as an
+object can load its handle from a freshly allocated shared-borrow spill.
+The native receipt identifies the allocation and full-word store. Register
+copies in one basic block must lead to a single actual argument. A later
+store, call, alternative entry, opaque argument adaptation or second alias
+ends that proof. When these conditions hold, the callee can mutate another
+argument while continuing to observe the borrowed record correctly.
+
 Within a native frame, a shared borrow or an explicit read-only attenuation
 retains its write restriction through raw address conversion, field projection
 and register moves. Field assignment, whole-place assignment and a retained
