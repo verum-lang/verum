@@ -18,25 +18,14 @@ module core.database.sqlite.native.l0_vfs.shm;
 // bytes — hence shared memory, not a plain file.
 //
 
-// This module defines the protocol `ShmSegment` that every shm backend
-// implements, plus two backends:
-//
-
-//  * `InMemoryShm` — process-local emulation; used on `:memory:`
-//  databases and in single-process DST tests.
-//  * `MappedFileShm` — mmap-backed, POSIX `mmap(MAP_SHARED, fd)` or
-//  Windows `CreateFileMapping/MapViewOfFile`.
-//  Platform wiring is deferred to L1 once the
-//  pager consumes it; v1 exposes the API shape.
-//
-
-// Regions are addressed by `(region_index, size)`; the spec fixes each
-// region at 32 KiB (`SQLITE_SHM_REGION_SIZE`). Backends grow the file
-// lazily as new regions are requested.
+// Each ShmSegment owns its process-local WAL-index regions. InMemoryShm
+// holds the regions in memory. MappedFileShm also records the associated
+// path for the VFS. Each region has SHM_REGION_SIZE bytes and is
+// allocated on its first extending map.
 // =============================================================================
 
-mount collections.{List, Map};
-mount base.{Result, Ok, Err, Text, Maybe};
+mount collections.{List, Map, MapEntry};
+mount base.{Result, Text};
 mount core.database.sqlite.native.l0_vfs.vfs_protocol.{
     VfsError, VfsErrorKind, ShmLockFlags,
 };
@@ -57,11 +46,11 @@ public const SHM_NLOCK: Int = 8;
 /// owning file; closing the file closes the segment.
 public type ShmSegment is protocol {
     /// Map region `region_index`. If `extend` is true, the backend
-    /// grows the backing storage to cover the new region; otherwise
-    /// it returns Unsupported-equivalent if the region isn't already
-    /// present. Returns a mutable view of the bytes for this region.
+    /// grows the backing storage to cover the new region. A missing region
+    /// with `extend=false` returns `NotFound`. Writes through the returned
+    /// slice remain visible on the next mapping of the same region.
     fn map(&mut self, region_index: Int, size: Int, extend: Bool)
-        -> Result<List<Byte>, VfsError>;
+        -> Result<&mut [Byte], VfsError>;
 
     /// Advisory lock on one or more of the WAL-index's fixed slot set
     /// (`start` in `0..SHM_NLOCK`, `count` such that start+count ≤ SHM_NLOCK).
@@ -88,7 +77,6 @@ public type ShmSegment is protocol {
 ///  same address space.
 ///
 
-/// Production cross-process use requires `MappedFileShm` below.
 public type InMemoryShm is {
     regions: Map<Int, List<Byte>>,
     slot_locks: List<Int>,            // SHM_NLOCK counters; +1 per shared, -1 per shared release;
@@ -111,30 +99,32 @@ public fn in_memory_shm() -> InMemoryShm {
 }
 
 fn map_region(regions: &mut Map<Int, List<Byte>>, region_index: Int, extend: Bool)
-    -> Result<List<Byte>, VfsError>
+    -> Result<&mut [Byte], VfsError>
 {
-    if let Maybe.Some(region) = regions.get(region_index) {
-        return Result.Ok(region);
-    }
-    if !extend {
-        return Result.Err(VfsError {
-            kind: NotFound,
-            message: "shm region not present (extend=false)",
-        });
-    }
-    let mut zeros: List<Byte> = List.with_capacity(SHM_REGION_SIZE);
-    let mut i: Int = 0;
-    while i < SHM_REGION_SIZE {
-        zeros.push(0 as Byte);
-        i = i + 1;
-    }
-    let _ = regions.insert(region_index, zeros.clone());
-    Result.Ok(zeros)
+    let region = match regions.entry(region_index) {
+        MapEntry.Occupied(entry) => entry.into_mut(),
+        MapEntry.Vacant(entry) => {
+            if !extend {
+                return Result.Err(VfsError {
+                    kind: NotFound,
+                    message: "shm region not present (extend=false)",
+                });
+            }
+            let mut zeros: List<Byte> = List.with_capacity(SHM_REGION_SIZE);
+            let mut i: Int = 0;
+            while i < SHM_REGION_SIZE {
+                zeros.push(0 as Byte);
+                i = i + 1;
+            }
+            entry.insert(zeros)
+        }
+    };
+    Result.Ok(region.as_mut_slice())
 }
 
 implement ShmSegment for InMemoryShm {
     fn map(&mut self, region_index: Int, size: Int, extend: Bool)
-        -> Result<List<Byte>, VfsError>
+        -> Result<&mut [Byte], VfsError>
     {
         if size != SHM_REGION_SIZE {
             return Result.Err(VfsError {
@@ -224,7 +214,7 @@ implement ShmSegment for InMemoryShm {
 
     fn unmap(&mut self, delete_flag: Bool) {
         if delete_flag {
-            // Drop all regions so a future `map(extend=true)` starts clean.
+            // Release every region and permanently close this segment.
             self.regions = Map.new();
             self.deleted = true;
         }
@@ -236,26 +226,10 @@ implement ShmSegment for InMemoryShm {
 // -----------------------------------------------------------------------------
 //
 
-// Backend that records the shm path and stores region blobs in a
-// process-local Map. Functionally equivalent to `InMemoryShm` for
-// single-process deployments; the path tag lets process-local actors
-// rendezvous on the same backing structure when a higher level routes
-// them through the same Vfs instance.
-//
-
-// Cross-process mmap(MAP_SHARED, fd) coherency is not yet wired — the
-// runtime needs a file-backed mmap intrinsic that returns a `&[Byte]`
-// view into kernel-managed memory. Until then this backend behaves
-// like `InMemoryShm` for the WAL-index consumer; the protocol shape +
-// path-tracking surface stays stable so callers don't need to change
-// when real mmap lands.
-//
-
-// Contract differences from InMemoryShm: same lock semantics
-// (process-local fcntl emulation via slot counters), same map
-// semantics (zero-on-extend, error if !extend && !present), but
-// MappedFileShm carries the on-disk path which lets the surrounding
-// VFS clean up the file on `unmap(delete_flag=true)`.
+// This backend retains the VFS path and stores region bytes and
+// advisory lock state on the segment. Callers sharing the same segment
+// see the same bytes. Independently constructed segments have separate
+// stores, including when their paths are equal.
 
 public type MappedFileShm is {
     path: Text,
@@ -281,7 +255,7 @@ public fn mapped_file_shm(path: &Text) -> MappedFileShm {
 
 implement ShmSegment for MappedFileShm {
     fn map(&mut self, region_index: Int, size: Int, extend: Bool)
-        -> Result<List<Byte>, VfsError>
+        -> Result<&mut [Byte], VfsError>
     {
         if size != SHM_REGION_SIZE {
             return Result.Err(VfsError {

@@ -2,7 +2,7 @@
 // @level: L2
 // @tier: 0
 // @tags: sqlite, shm, vfs
-// @description: Both shared-memory stores distinguish a new region, an existing region and a missing index.
+// @description: Writes stay visible on remap in both shared-memory stores.
 module sqlite_shm_lookup;
 mount core.base.result.Result;
 mount core.database.sqlite.native.l0_vfs.shm.{ShmSegment, SHM_REGION_SIZE, in_memory_shm, mapped_file_shm};
@@ -16,15 +16,27 @@ fn region_checks<S: ShmSegment>(shm: &mut S) -> Int {
     match shm.map(5, SHM_REGION_SIZE, true) {
         Result.Ok(bytes) => {
             if bytes.len() != SHM_REGION_SIZE || bytes[SHM_REGION_SIZE - 1] + 0 != 0 { return 0; }
+            bytes[SHM_REGION_SIZE - 1] = 77 as Byte;
         }
         Result.Err(_) => return 0,
     }
     match shm.map(5, SHM_REGION_SIZE, false) {
-        Result.Ok(bytes) => if bytes.len() != SHM_REGION_SIZE { return 0; },
+        Result.Ok(bytes) => {
+            if bytes.len() != SHM_REGION_SIZE || bytes[SHM_REGION_SIZE - 1] + 0 != 77 { return 0; }
+        }
         Result.Err(_) => return 0,
     }
     match shm.map(7, SHM_REGION_SIZE, false) {
-        Result.Err(e) => if e.kind is VfsErrorKind.NotFound { 1 } else { 0 },
+        Result.Err(e) => if !(e.kind is VfsErrorKind.NotFound) { return 0; },
+        Result.Ok(_) => return 0,
+    }
+    match shm.map(5, 1, true) {
+        Result.Err(e) => if !(e.kind is VfsErrorKind.InvalidArgument) { return 0; },
+        Result.Ok(_) => return 0,
+    }
+    shm.unmap(true);
+    match shm.map(5, SHM_REGION_SIZE, true) {
+        Result.Err(e) => if e.kind is VfsErrorKind.Closed { 1 } else { 0 },
         Result.Ok(_) => 0,
     }
 }
