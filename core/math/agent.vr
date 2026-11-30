@@ -537,8 +537,10 @@ public type Tool is protocol {
 
 // Agent protocol
 public type Agent is protocol {
-    fn think(&mut self, observation: &Text) -> Text;
-    fn act(&mut self, action: &Text) -> Result<Value, Error>;
+    /// An implementation may retain the observation in its state.
+    fn think(&mut self, observation: Text) -> Text;
+    /// Transfer the action to the implementation for execution.
+    fn act(&mut self, action: Text) -> Result<Value, Error>;
     fn reset(&mut self);
 };
 
@@ -627,16 +629,16 @@ where
     M: Module<DynTensor<USize>, DynTensor<Float>>,
     Tok: LlmTokenizer,
 {
-    fn think(&mut self, observation: &Text) -> Text {
+    fn think(&mut self, observation: Text) -> Text {
         self.memory.push(AgentMessage { role: AgentRole.User, content: observation.clone() });
-        let response = self.generate(observation);
+        let response = self.generate(&observation);
         self.memory.push(AgentMessage { role: AgentRole.Assistant, content: response.clone() });
         response
     }
 
-    fn act(&mut self, action: &Text) -> Result<Value, Error> {
+    fn act(&mut self, action: Text) -> Result<Value, Error> {
         // Parse action to find tool and arguments
-        let (tool_name, args) = parse_tool_call(action)?;
+        let (tool_name, args) = parse_tool_call(&action)?;
 
         if let Maybe.Some(tool) = self.tools.get(&tool_name) {
             let result = tool.execute(&args)?;
@@ -698,7 +700,7 @@ where
 
         for _ in 0..self.max_iterations {
             // Think
-            let response = self.llm_agent.think(&observation);
+            let response = self.llm_agent.think(observation);
 
             // Check for final answer
             if response.contains("Final Answer:") {
@@ -711,7 +713,7 @@ where
 
             // Extract and execute action
             if let Maybe.Some(action) = extract_action(&response) {
-                match self.llm_agent.act(&action) {
+                match self.llm_agent.act(action) {
                     Ok(result) => {
                         observation = f"Observation: {format_value(&result)}";
                     }

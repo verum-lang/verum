@@ -1,0 +1,21 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: math, agent, borrow
+// @expected-error: E312
+// @description: An implementation cannot retain a reference to its consumed local observation.
+module dangling_agent_request;
+mount core.base.result.Result;
+mount core.math.agent.Agent;
+mount core.math.internal.Value;
+
+type InvalidAgent is { borrowed: &Text };
+
+implement Agent for InvalidAgent {
+    fn think(&mut self, observation: Text) -> Text {
+        self.borrowed = &observation;
+        ""
+    }
+    fn act(&mut self, action: Text) -> Result<Value, Error> { Result.Ok(0_u64) }
+    fn reset(&mut self) {}
+}
