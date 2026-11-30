@@ -1,0 +1,43 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: quic, congestion-control
+// @description: A public BBR controller traverses its gain cycle, retains a short RTT probe and exits after its dwell time.
+module quic_bbr_progress;
+mount core.time.duration.Duration;
+mount core.time.instant.Instant;
+mount core.net.quic.recovery.cc.CongestionCtrl;
+mount core.net.quic.recovery.cc.bbr.{Bbr, BbrPhase, ProbeBwPhase};
+
+fn tick(controller: &mut Bbr, start: &Instant, millis: Int) {
+    let now = start.checked_add(Duration.from_millis(millis)).expect("monotonic test offset");
+    controller.on_packet_sent(1200_u32);
+    controller.on_ack_received(1200_u32, Duration.from_millis(100), now);
+}
+
+fn probe_bbr_cycle() -> Int {
+    let mut controller = Bbr.new();
+    let start = Instant.now();
+    if !(controller.phase() is BbrPhase.Startup) { return 0; }
+    let mut time: Int = 0;
+    let mut drained = false;
+    while time < 1000 && !(controller.phase() is BbrPhase.ProbeBw(_)) {
+        time = time + 100;
+        tick(&mut controller, &start, time);
+        if controller.phase() is BbrPhase.Drain { drained = true; }
+    }
+    if !drained || !(controller.phase() is BbrPhase.ProbeBw(ProbeBwPhase.Cruise(0_u32))) { return 0; }
+    let mut n: Int = 0;
+    while n < 6 { time = time + 100; tick(&mut controller, &start, time); n = n + 1; }
+    if !(controller.phase() is BbrPhase.ProbeBw(ProbeBwPhase.Up)) { return 0; }
+    tick(&mut controller, &start, time + 100);
+    if !(controller.phase() is BbrPhase.ProbeBw(ProbeBwPhase.Down)) { return 0; }
+    tick(&mut controller, &start, 11_000);
+    if !(controller.phase() is BbrPhase.ProbeRtt { .. }) { return 0; }
+    tick(&mut controller, &start, 11_199);
+    if !(controller.phase() is BbrPhase.ProbeRtt { .. }) { return 0; }
+    tick(&mut controller, &start, 11_200);
+    if controller.phase() is BbrPhase.ProbeBw(ProbeBwPhase.Cruise(0_u32)) { 1 } else { 0 }
+}
+
+fn main() { assert(probe_bbr_cycle() == 1); }
