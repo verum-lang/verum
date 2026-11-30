@@ -19409,8 +19409,8 @@ impl VbcCodegen {
         span: verum_ast::Span,
     ) -> CodegenResult<Option<Reg>> {
         let subject = Self::named_place_binding(scrutinee);
-        let returning_parameter = if demand.is_callable_return() && !self.ctx.has_pending_defers() {
-            subject.and_then(|name| self.ctx.registers.unobserved_owned_parameter(name))
+        let returning_owner = if demand.is_callable_return() && !self.ctx.has_pending_defers() {
+            subject.and_then(|name| self.ctx.registers.unobserved_return_owner(name))
         } else {
             None
         };
@@ -19431,7 +19431,7 @@ impl VbcCodegen {
                 .is_some_and(|output| self.can_extract_sum_field(output)),
             _ => false,
         };
-        let retires_owner = returning_parameter == Some(scrutinee_reg) || temporary;
+        let retires_owner = returning_owner == Some(scrutinee_reg) || temporary;
         let mut can_transfer = retires_owner
             && scrutinee_type.as_ref().is_some_and(|ty| self.can_extract_sum_field(ty));
         let owned_shell = scrutinee_type.as_ref().filter(|ty| temporary
@@ -19605,7 +19605,7 @@ impl VbcCodegen {
         // the original sum all keep the ownership obligation in its shell.
         let mut pending = vec![body];
         let mut names = verum_common::Map::<&str, u8>::new();
-        while let Some(expr) = pending.pop() {
+        'uses: while let Some(expr) = pending.pop() {
             match &Self::normalized_place(expr).kind {
                 ExprKind::Path(path) => {
                     let name = match path.segments.first() {
@@ -19627,6 +19627,18 @@ impl VbcCodegen {
                 }
                 ExprKind::Field { expr, .. } | ExprKind::NamedArg { value: expr, .. } => pending.push(expr),
                 ExprKind::Tuple(elements) => pending.extend(elements.iter()),
+                ExprKind::Record { fields, base: None, .. } => {
+                    for field in fields {
+                        if let Some(value) = &field.value {
+                            pending.push(value);
+                        } else {
+                            let name = field.name.as_str();
+                            if subject == Some(name) { names.clear(); break 'uses; }
+                            let count = names.entry(name).or_default();
+                            *count = count.saturating_add(1);
+                        }
+                    }
+                }
                 ExprKind::Literal(_) => {}
                 _ => { names.clear(); break; }
             }

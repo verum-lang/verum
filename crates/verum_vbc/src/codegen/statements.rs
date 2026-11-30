@@ -507,7 +507,25 @@ impl VbcCodegen {
         value: Option<&verum_ast::Expr>,
         binding_result: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
+        let first = self.ctx.registers.current_scope_names().len();
         let result = self.compile_let_value(pattern, ty, value, binding_result)?;
+        // A call returns its result to this scope. A fresh binding can pass its
+        // sum payload on at function exit until user code observes the binding.
+        if value.is_some_and(|value| matches!(Self::normalized_place(value).kind,
+            verum_ast::ExprKind::Call { .. } | verum_ast::ExprKind::MethodCall { .. }))
+        {
+            for index in first..self.ctx.registers.current_scope_names().len() {
+                let name = &self.ctx.registers.current_scope_names()[index];
+                if let Some(binding) = self.ctx.lookup_var(name)
+                    && binding.pattern_alias.is_none() && !binding.is_mutable && !binding.conditional_owner
+                    && self.ctx.registers.value_uses.captured_declaration(binding)
+                        .is_some_and(|ty| self.can_extract_sum_field(&ty))
+                {
+                    let name = name.clone();
+                    self.ctx.registers.track_return_owner(&name);
+                }
+            }
+        }
         // Check a refinement once the initialized pattern has bound its names.
         // Deferred initialization checks the predicate at the assignment.
         if let (Some(annotation), Some(_)) = (ty, value) {

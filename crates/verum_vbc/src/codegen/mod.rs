@@ -19629,7 +19629,7 @@ impl VbcCodegen {
                     && let Some((_, ty)) = self.ctx.registers.parameter_owners.get(&binding.reg)
                     && self.can_extract_sum_field(ty)
                 {
-                    self.ctx.registers.observe_binding_lookups(&name);
+                    self.ctx.registers.track_return_owner(&name);
                 }
             }
             match body {

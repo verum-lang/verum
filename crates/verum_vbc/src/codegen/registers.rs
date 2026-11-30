@@ -95,6 +95,8 @@ pub struct RegisterAllocator {
 pub struct RegisterInfo {
     /// Tracks observations of this exact binding across nested scopes and captures.
     lookup_observer: Option<Shared<AtomicUsize>>,
+    /// Counter at the point this binding received an independently owned sum.
+    return_owner_start: Option<usize>,
     /// Exact source declaration identity, local to this function body.
     pub binding_id: verum_common::value_use::BindingId,
     /// Owns a condition temporary or a field extracted after its last guard.
@@ -238,6 +240,7 @@ impl RegisterAllocator {
                 name.clone(),
                 RegisterInfo {
                     lookup_observer: None,
+                    return_owner_start: None,
                     binding_id,
                     reg,
                     is_mutable: *is_mutable,
@@ -296,6 +299,7 @@ impl RegisterAllocator {
             name.to_string(),
             RegisterInfo {
                 lookup_observer: None,
+                return_owner_start: None,
                 binding_id,
                 reg,
                 is_mutable,
@@ -399,13 +403,24 @@ impl RegisterAllocator {
         inputs
     }
 
+    pub(super) fn current_scope_names(&self) -> &[String] {
+        self.scope_stack.last().map_or(&[], |scope| scope.scope_vars.as_slice())
+    }
+
+    pub(super) fn track_return_owner(&mut self, name: &str) {
+        if let Some(binding) = self.variables.get_mut(name)
+            && binding.pattern_alias.is_none() && !binding.is_cell
+        {
+            binding.return_owner_start = Some(binding.observe_from_now().start);
+        }
+    }
+
     /// Inspect before compiling the scrutinee, which itself observes the binding.
-    pub(super) fn unobserved_owned_parameter(&self, name: &str) -> Option<Reg> {
+    pub(super) fn unobserved_return_owner(&self, name: &str) -> Option<Reg> {
         let binding = self.variables.get(name)?;
-        let (owner, _) = self.parameter_owners.get(&binding.reg)?;
-        let observed = binding.lookup_observer.as_ref()?;
-        (binding.kind == RegisterKind::Parameter && binding.binding_id == *owner
-            && !binding.is_cell && observed.load(Ordering::Relaxed) == 0).then_some(binding.reg)
+        let start = binding.return_owner_start?;
+        let observed = binding.lookup_observer.as_ref()?.load(Ordering::Relaxed);
+        (start != usize::MAX && start == observed && !binding.is_cell).then_some(binding.reg)
     }
 
     /// Checks if a variable exists.

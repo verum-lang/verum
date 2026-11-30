@@ -275,6 +275,55 @@ fn nested_temporary_fields_transfer_separately_and_drop_the_remaining_sibling() 
 }
 
 #[test]
+fn returning_a_fresh_local_sum_hands_off_one_field_and_retires_its_sibling() {
+    let source = r#"
+        type Packet is Full(Handle, Handle) | Empty;
+        fn produce(first: Handle, second: Handle) -> (Packet, Bool) {
+            (Packet.Full(first, second), true)
+        }
+        fn select(first: Handle, second: Handle) -> Holder {
+            let (packet, _) = produce(first, second);
+            match packet {
+                Packet.Full(chosen, _) => Holder { handle: chosen },
+                Packet.Empty => panic("empty packet"),
+            }
+        }
+        fn probe() -> Int {
+            let mut first = Count { value: 0 };
+            let mut second = Count { value: 0 };
+            {
+                let kept = select(Handle {counter: &mut first, digit: 7}, Handle {counter: &mut second, digit: 3});
+                if first.value != 0 || second.value != 3 || kept.handle.digit != 7 { return -1; }
+            }
+            first.value * 10 + second.value
+        }
+    "#;
+    for bootstrap in [false, true] {
+        assert_eq!(run(source, bootstrap), 73);
+    }
+}
+
+#[test]
+fn a_loan_of_a_local_sum_prevents_its_payload_from_being_detached() {
+    let source = r#"
+        type Packet is Full(Handle) | Empty;
+        fn produce(value: Handle) -> Packet { Packet.Full(value) }
+        fn select(value: Handle) -> Holder {
+            let packet = produce(value);
+            let alias = &packet;
+            match packet {
+                Packet.Full(chosen) => Holder { handle: chosen },
+                Packet.Empty => panic("empty packet"),
+            }
+        }
+    "#;
+    for bootstrap in [false, true] {
+        let error = try_compile(source, bootstrap).expect_err("an observed owner cannot be detached");
+        assert!(error.to_string().contains("exclusive value still owned by the scrutinee"), "{error}");
+    }
+}
+
+#[test]
 fn an_owned_await_output_transfers_the_selected_field_and_drops_its_sibling() {
     let source = r#"
         type Packet is Full((Handle, Handle)) | Empty;
