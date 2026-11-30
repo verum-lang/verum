@@ -448,6 +448,80 @@ fn assert_callback_check(graph: ModuleRegistry, accepts: bool, case: &str) {
 }
 
 #[test]
+fn specialized_bounds_check_the_selected_protocol_member_body() {
+    let provider = r#"
+        public type Measure<K> is protocol { fn sample(&self, base:Int)->Int; };
+        public type Other is protocol { fn sample(&self, base:Int)->Int; };
+        public type Reading is { public n:Int };
+        public type OnlyOther is { public n:Int };
+        static mut OPEN: async fn(Int)->Int = suspend;
+        async fn suspend(n:Int)->Int { n }
+        implement Measure<Int> for Reading { fn sample(&self, base:Int)->Int { self.n + base } }
+        implement Measure<Bool> for Reading { fn sample(&self, base:Int)->Int { unsafe { OPEN(base) } } }
+        implement Other for Reading { fn sample(&self, base:Int)->Int { unsafe { OPEN(base) } } }
+        implement Other for OnlyOther { fn sample(&self, base:Int)->Int { self.n + base } }
+        public fn from_slice<T:Measure<Int>>(xs:&[T])->Int { xs[0].sample(5) }
+        public fn from_bool<T:Measure<Bool>>(xs:&[T])->Int { xs[0].sample(5) }
+        public fn from_other<T:Other>(xs:&[T])->Int { xs[0].sample(5) }
+    "#;
+    for (function, accepts) in [("from_slice", true), ("from_bool", false), ("from_other", false)] {
+        let client = format!("mount provider.{{Reading,{function}}};
+            fn check(xs:&[Reading])->Int {{
+                let callback:fn()->Int = || {function}(xs);
+                callback()
+            }}");
+        assert_callback_check(registry(&[("provider", provider), ("client", &client)]),
+            accepts, function);
+    }
+    let erased = "mount provider.Measure;
+        fn check(value:&dyn Measure<Int>)->Int {
+            let callback:fn()->Int = || value.sample(5);
+            callback()
+        }";
+    assert_callback_check(registry(&[("provider", provider), ("client", erased)]),
+        false, "erased receiver");
+    let open = "mount provider.Measure;
+        fn check<T:Measure<Int>>(xs:&[T])->Int {
+            let callback:fn()->Int = || xs[0].sample(5);
+            callback()
+        }";
+    assert_callback_check(registry(&[("provider", provider), ("client", open)]),
+        false, "unspecialized receiver");
+    let wrong = "mount provider.{from_slice,OnlyOther};
+        fn check(xs:&[OnlyOther])->Int { from_slice(xs) }";
+    let (checker, errors) = check_callback_client(registry(&[("provider", provider), ("client", wrong)]));
+    assert!(errors.iter().chain(checker.diagnostic_sources()).any(|error|
+        error.to_string().contains("Measure")), "{errors:?}");
+    let ambiguous = "mount provider.{Measure,Other};
+        fn check<T:Measure<Int> + Other>(xs:&[T])->Int {xs[0].sample(5)}";
+    let (checker, errors) = check_callback_client(registry(&[("provider", provider), ("client", ambiguous)]));
+    assert!(errors.iter().chain(checker.diagnostic_sources()).any(|error|
+        matches!(error, verum_types::TypeError::OtherWithCodeSpanned {code, msg, ..}
+            if code.as_str() == "E405" && msg.contains("multiple protocol applications"))), "{errors:?}");
+}
+
+#[test]
+fn a_selected_aggregate_method_must_remain_unique_on_the_closed_receiver() {
+    let provider = r#"
+        public type Aggregate<T> is { public value:T };
+        public type Measure is protocol { fn sample(&self)->Int; };
+        public type Alternative is protocol { fn sample(&self)->Int; };
+        implement<T> Measure for Aggregate<T> { fn sample(&self)->Int { 73 } }
+        implement Alternative for Aggregate<Bool> { fn sample(&self)->Int { 19 } }
+        public fn from_aggregate<T>(value:&Aggregate<T>)->Int { value.sample() }
+    "#;
+    for (element, accepts) in [("Int", true), ("Bool", false)] {
+        let client = format!("mount provider.{{Aggregate,from_aggregate}};
+            fn check(value:&Aggregate<{element}>)->Int {{
+                let callback:fn()->Int = || from_aggregate(value);
+                callback()
+            }}");
+        assert_callback_check(registry(&[("provider", provider), ("client", &client)]),
+            accepts, element);
+    }
+}
+
+#[test]
 fn named_constructor_callbacks_preserve_their_checked_dependencies() {
     let provider = "mount core.base.protocols.Drop;
         public type Counter is { n:Int };

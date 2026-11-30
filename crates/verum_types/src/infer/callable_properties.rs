@@ -284,6 +284,7 @@ struct Calls<'a> {
     bound: PropertyRequirement,
     source: Option<&'a mut SourceCalls>,
     obligations: Option<&'a mut List<CallObligation>>,
+    specialization: Option<(&'a crate::unify::Unifier, &'a mut List<(Span, List<Span>)>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -379,8 +380,20 @@ impl Visitor for Calls<'_> {
                     // A preliminary bound can predate cleanup checking. Retain the
                     // same selected source on every edge of this concrete proof.
                     if required.len() < MAX_SOURCE_CALL_STEPS
-                        && let Some(call) = self.checker.call_obligation(expression.span, method_receiver_site(expression), &argument_sites(expression), false) {
+                        && let Some(call) = self.checker.call_obligation(
+                            expression.span, method_receiver_site(expression), &argument_sites(expression),
+                            false, self.specialization.as_ref().map(|(matcher, _)| *matcher),
+                        ) {
                         required.push(call);
+                        PropertyRequirement::source_callable(false)
+                    } else {
+                        PropertyRequirement::Unrestricted
+                    }
+                } else if let Some((_, sites)) = self.specialization.as_mut()
+                    && self.checker.type_registry.bound_member(expression.span).is_some()
+                {
+                    if sites.len() < MAX_SOURCE_CALL_STEPS {
+                        sites.push((expression.span, argument_sites(expression)));
                         PropertyRequirement::source_callable(false)
                     } else {
                         PropertyRequirement::Unrestricted
@@ -393,6 +406,7 @@ impl Visitor for Calls<'_> {
                         span = ?expression.span, callable = ?target,
                         selected = ?self.checker.type_registry.callable_declaration(expression.span)
                             .map(|(path, declaration)| (path.as_str(), declaration.name.name.as_str())),
+                        specialized = self.specialization.is_some(),
                         "call has no synchronous contract");
                 }
                 self.bound = self.bound.join(&requirement);
@@ -497,6 +511,7 @@ impl TypeChecker {
             bound: PropertyRequirement::AtMost(local),
             source: None,
             obligations: None,
+            specialization: None,
         };
         calls.visit_expr(body);
         calls.bound
@@ -561,6 +576,7 @@ impl TypeChecker {
             bound: PropertyRequirement::AtMost(local),
             source: None,
             obligations: None,
+            specialization: None,
         };
         match body {
             verum_ast::FunctionBody::Block(block) => calls.visit_block(block),
@@ -922,6 +938,7 @@ impl TypeChecker {
             bound: PropertyRequirement::AtMost(local),
             source: Some(&mut source),
             obligations: None,
+            specialization: None,
         };
         for param in &function.params {
             if let verum_ast::FunctionParamKind::Regular {

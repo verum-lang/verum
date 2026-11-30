@@ -73,10 +73,11 @@ impl TypeChecker {
         receiver_site: Option<Span>,
         arguments: &[Span],
         retire_result: bool,
+        matcher: Option<&crate::unify::Unifier>,
     ) -> Option<CallObligation> {
         use verum_ast::FunctionParamKind;
         let target = self.type_registry.callable_declaration(span)?;
-        let source = self.selected_callable_source(span, &target.0, &target.1)?;
+        let source = self.selected_callable_source_in(span, &target.0, &target.1, matcher)?;
         let Type::Function {
             params,
             return_type,
@@ -205,6 +206,7 @@ impl TypeChecker {
             bound: PropertyRequirement::AtMost(local),
             source: None,
             obligations: Some(&mut pending),
+            specialization: None,
         };
         calls.visit_expr(expression);
         if calls.bound.may_be_async() || pending.is_empty() {
@@ -608,7 +610,7 @@ impl TypeChecker {
         if !matches!(declaration.params.first()?.kind, SelfValue | SelfValueMut | SelfOwn | SelfOwnMut) {
             return None;
         }
-        self.call_obligation(tail.span, Some(receiver.span), &argument_sites(tail), false)
+        self.call_obligation(tail.span, Some(receiver.span), &argument_sites(tail), false, None)
     }
 
     fn collect_callable_evidence(
@@ -735,11 +737,13 @@ impl TypeChecker {
         let first = pending.len();
         pending.extend(nested.iter().cloned());
         let local = self.property_inferrer.infer_function_body(body);
+        let mut members = List::new();
         let mut calls = Calls {
             checker: self,
             bound: PropertyRequirement::AtMost(local),
             source: None,
             obligations: Some(pending),
+            specialization: Some((&matcher, &mut members)),
         };
         match body {
             verum_ast::FunctionBody::Block(block) => calls.visit_block(block),
@@ -751,7 +755,45 @@ impl TypeChecker {
         for call in pending.iter_mut().skip(first) {
             call.instance.specialize(&matcher);
         }
+        if members.len() > MAX_SOURCE_CALL_STEPS.saturating_sub(pending.len()) { return false; }
+        for (span, inputs) in members {
+            let Some(selected) = self.concrete_bound_member(span, &inputs, &matcher) else {
+                tracing::debug!(target: "verum_types::callable_contract", owner = %self.current_module_path,
+                    ?span, "bounded method lacks an applicable concrete source implementation");
+                return false;
+            };
+            pending.push(selected);
+        }
         true
+    }
+
+    fn concrete_bound_member(
+        &mut self,
+        span: Span,
+        arguments: &[Span],
+        matcher: &crate::unify::Unifier,
+    ) -> Option<CallObligation> {
+        let selected = self.type_registry.bound_member(span)?;
+        let specialize = |ty: &Type| matcher.apply(&self.unifier.apply(ty));
+        let receiver = specialize(&selected.receiver);
+        let application = crate::protocol::ProtocolBound::positive(
+            Self::text_to_path(&selected.protocol),
+            selected.arguments.iter().map(specialize).collect(),
+        );
+        let name = selected.name.clone();
+        let kind = selected.kind;
+        let Type::Function { params, return_type, .. } = specialize(self.type_registry.lookup_call_target(span)?)
+            else { return None; };
+        let instance = CallInstance {
+            parameters: params,
+            result: Some(*return_type),
+            receiver: None,
+            environments: arguments.iter().enumerate().filter_map(|(index, site)| {
+                let captures = self.source_type_registration.callable_inputs.get(site)?.as_ref()?;
+                Some((index, captures.iter().map(specialize).collect()))
+            }).collect(),
+        };
+        self.protocol_source_call(&application, &name, &receiver, Some(kind), span, instance)
     }
 
     /// Check a selected inherent method in its declaring module. Its body can
@@ -854,6 +896,16 @@ impl TypeChecker {
         owner: &Text,
         selected: &FunctionDecl,
     ) -> Option<SourceFunction> {
+        self.selected_callable_source_in(span, owner, selected, None)
+    }
+
+    fn selected_callable_source_in(
+        &self,
+        span: Span,
+        owner: &Text,
+        selected: &FunctionDecl,
+        matcher: Option<&crate::unify::Unifier>,
+    ) -> Option<SourceFunction> {
         use verum_ast::decl::{ImplItemKind, ImplKind};
         let source = self.callable_source_module(owner)?;
         let mut found = None;
@@ -882,7 +934,7 @@ impl TypeChecker {
                             && self.cfg_evaluator.should_include(&entry.attributes)
                         {
                             if !matches!(implementation.kind, ImplKind::Inherent(_))
-                                && !self.selected_protocol_implementation(span, owner, implementation, &function.name.name)
+                                && !self.selected_protocol_implementation(span, owner, implementation, &function.name.name, matcher)
                             {
                                 return None;
                             }
@@ -903,26 +955,38 @@ impl TypeChecker {
         found
     }
 
+    pub(super) fn protocol_dispatch_type_is_known(&self, ty: &Type) -> bool {
+        !ty.contains_type(|part| matches!(part,
+            Type::Unknown | Type::Var(_) | Type::RecordField { .. } | Type::Array { size: None, .. }
+            | Type::Meta { value: crate::ty::ValueTerm::Parameter(_) | crate::ty::ValueTerm::Inference(_), .. }
+        )) && !self.contains_unresolved_projection(ty)
+    }
+
     fn selected_protocol_implementation(
         &self,
         span: Span,
         owner: &Text,
         source: &verum_ast::decl::ImplDecl,
         method: &Text,
+        matcher: Option<&crate::unify::Unifier>,
     ) -> bool {
         let Some(Type::Reference { inner, .. }) = self.type_registry.declared_receiver(span) else {
             return false;
         };
-        let receiver = self.unifier.normalize_aliases(&self.unifier.apply(inner));
+        let receiver = self.unifier.apply(inner);
+        let receiver = match matcher {
+            Some(matcher) => matcher.apply(&receiver),
+            None => receiver,
+        };
+        let receiver = self.unifier.normalize_aliases(&receiver);
         let protocols = self.protocol_checker.read();
         let Ok(Some(selected)) = protocols.source_impl(owner, source) else { return false };
         // An open receiver can acquire further applicable implementations after
         // substitution. For a closed receiver, use ordinary dispatch below: it
         // instantiates the implementation and proves its where clauses.
-        if receiver.contains_type(|part| matches!(part,
-            Type::Var(_) | Type::RecordField { .. } | Type::Array { size: None, .. }
-            | Type::Meta { value: crate::ty::ValueTerm::Parameter(_) | crate::ty::ValueTerm::Inference(_), .. }
-        )) || self.contains_unresolved_projection(&receiver) {
+        if matches!(receiver, Type::DynProtocol { .. } | Type::Exists { .. })
+            || !self.protocol_dispatch_type_is_known(&receiver)
+        {
             return false;
         }
         let Ok((premises, callables)) = self.method_dispatch_premises(span) else { return false };

@@ -51,6 +51,22 @@ fn invalid(span: Span, message: impl Into<Text>) -> TypeError {
 }
 
 impl TypeChecker {
+    pub(super) fn lexical_receiver_bounds(&self, ty: &Type) -> List<crate::protocol::ProtocolBound> {
+        let mut bounds = match ty {
+            Type::Var(variable) => self.get_type_var_bounds(variable),
+            _ => List::new(),
+        };
+        let receiver = self.unifier.apply(ty);
+        for premise in &self.source_type_registration.projection_assumptions {
+            if self.unifier.apply(&premise.ty) == receiver {
+                for bound in &premise.bounds {
+                    if !bounds.contains(bound) { bounds.push(bound.clone()); }
+                }
+            }
+        }
+        bounds
+    }
+
     /// Select a static protocol member from the premises of the lexical type
     /// parameter or associated projection that appears before the dot.
     pub(super) fn bounded_static_call(
@@ -80,17 +96,7 @@ impl TypeChecker {
                 (self.ast_to_type(&ast)?, true)
             }
         };
-        let mut bounds = match &ty {
-            Type::Var(variable) => self.get_type_var_bounds(variable),
-            _ => List::new(),
-        };
-        for premise in &self.source_type_registration.projection_assumptions {
-            if self.unifier.apply(&premise.ty) == self.unifier.apply(&ty) {
-                for bound in &premise.bounds {
-                    if !bounds.contains(bound) { bounds.push(bound.clone()); }
-                }
-            }
-        }
+        let bounds = self.lexical_receiver_bounds(&ty);
         let mut candidates = List::new();
         for bound in bounds.iter().filter(|bound| !bound.is_negative) {
             let owner = self.path_to_string(&bound.protocol);
@@ -123,7 +129,7 @@ impl TypeChecker {
         }
         let result = self.unifier.apply(return_type);
         let signature = self.unifier.apply(&signature);
-        self.type_registry.register_bound_member_target(span, signature, &selected.method, None);
+        self.type_registry.register_bound_member_target(span, signature, &selected.method, None, None);
         Ok(Some(super::InferResult::method(result, Some(crate::core_metadata::ReceiverKind::None))))
     }
 
@@ -740,7 +746,6 @@ impl TypeChecker {
         } else {
             signature
         };
-        self.type_registry.register_bound_member_target(span, signature.clone(), method, Some(receiver));
         Ok(signature)
     }
 

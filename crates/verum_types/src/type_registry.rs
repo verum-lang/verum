@@ -45,6 +45,17 @@ use crate::ty::Type;
 
 pub(crate) type CallableDeclaration = (Text, Shared<verum_ast::FunctionDecl>);
 
+/// A declaration chosen from this receiver's bounds. Its implementation
+/// can be selected only after the caller specializes the receiver and arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoundMember {
+    pub protocol: Text,
+    pub arguments: verum_common::List<Type>,
+    pub receiver: Type,
+    pub name: Text,
+    pub kind: crate::core_metadata::ReceiverKind,
+}
+
 #[derive(Debug, Clone)]
 struct CallTarget {
     ty: Type,
@@ -55,6 +66,7 @@ struct CallTarget {
     structural_receiver: Option<Type>,
     /// The resolver selected data construction, independently of callable properties.
     constructed_value: Option<Type>,
+    bound_member: Option<BoundMember>,
 }
 
 /// Registry mapping AST nodes to inferred types
@@ -119,7 +131,7 @@ impl TypeRegistry {
     }
 
     pub fn register_call_target(&mut self, span: Span, ty: Type) {
-        self.record_call_target(span, ty, None, false, None, None, None, None);
+        self.record_call_target(span, ty, None, false, None, None, None, None, None);
     }
 
     pub(crate) fn register_declared_static_target(
@@ -145,7 +157,7 @@ impl TypeRegistry {
                 Type::Function { return_type, .. } => Some(return_type.as_ref().clone()),
                 _ => None,
             });
-        self.record_call_target(span, ty, scheme.callable_source.clone(), explicit_inputs, None, scheme.returned_value.clone(), None, constructed_value);
+        self.record_call_target(span, ty, scheme.callable_source.clone(), explicit_inputs, None, scheme.returned_value.clone(), None, constructed_value, None);
     }
 
     /// A source protocol is an open family. Its checked calling convention
@@ -156,6 +168,7 @@ impl TypeRegistry {
         ty: Type,
         method: &crate::protocol::ProtocolMethod,
         owner: Option<&Type>,
+        bound_member: Option<BoundMember>,
     ) {
         use crate::core_metadata::ReceiverKind;
         let safe_inputs = method.context_requirements.is_empty()
@@ -166,7 +179,8 @@ impl TypeRegistry {
         let explicit_inputs = safe_inputs && kind == Some(ReceiverKind::None);
         let receiver = owner.filter(|_| safe_inputs && !method.is_async && kind == Some(ReceiverKind::SelfRef))
             .map(|owner| Type::Reference { mutable: false, inner: Box::new(owner.clone()) });
-        self.record_call_target(span, ty, None, explicit_inputs, receiver, None, None, None);
+        self.record_call_target(span, ty, None, explicit_inputs, receiver, None, None, None,
+            bound_member.filter(|_| safe_inputs && !method.is_async));
     }
 
     /// A selected source receiver is separate from the explicit argument list.
@@ -197,13 +211,13 @@ impl TypeRegistry {
             };
             Some(Type::Reference { inner: Box::new(receiver), mutable })
         });
-        self.record_call_target(span, ty, scheme.callable_source.clone(), false, declared_receiver, scheme.returned_value.clone(), None, None);
+        self.record_call_target(span, ty, scheme.callable_source.clone(), false, declared_receiver, scheme.returned_value.clone(), None, None, None);
     }
 
     /// The structural operation resolver, rather than a callable property,
     /// certifies that this selected operation reads a declared receiver.
     pub(crate) fn register_structural_call_target(&mut self, span: Span, ty: Type, receiver: Type) {
-        self.record_call_target(span, ty, None, false, None, None, Some(receiver), None);
+        self.record_call_target(span, ty, None, false, None, None, Some(receiver), None, None);
     }
 
     pub(crate) fn structural_call_target(&self, span: Span) -> Option<(&Type, &Type)> {
@@ -214,7 +228,7 @@ impl TypeRegistry {
     /// Contextual constructor checking has already selected and checked the
     /// data operation. Its arguments still undergo ordinary loan checking.
     pub(crate) fn register_data_constructor_target(&mut self, span: Span, ty: Type, result: Type) {
-        self.record_call_target(span, ty, None, false, None, None, None, Some(result));
+        self.record_call_target(span, ty, None, false, None, None, None, Some(result), None);
     }
 
     pub(crate) fn constructed_value(&self, span: Span) -> Option<&Type> {
@@ -231,6 +245,7 @@ impl TypeRegistry {
         returned_value: Option<Shared<crate::context::ReturnedValue>>,
         structural_receiver: Option<Type>,
         constructed_value: Option<Type>,
+        bound_member: Option<BoundMember>,
     ) {
         let previous = self.call_targets.get(&span);
         let agreed = !span.is_empty() && explicit_inputs
@@ -244,6 +259,8 @@ impl TypeRegistry {
                 && previous.constructed_value == constructed_value);
         let declaration = declaration.filter(|selected| !span.is_empty()
             && previous.is_none_or(|target| target.ty == ty && target.declaration.as_ref() == Some(selected)));
+        let bound_member = bound_member.filter(|selected| !span.is_empty()
+            && previous.is_none_or(|target| target.ty == ty && target.bound_member.as_ref() == Some(selected)));
         self.call_targets.insert(span, CallTarget {
             ty,
             declaration,
@@ -252,11 +269,16 @@ impl TypeRegistry {
             returned_value: same_rule.then_some(returned_value).flatten(),
             structural_receiver: same_rule.then_some(structural_receiver).flatten(),
             constructed_value: same_rule.then_some(constructed_value).flatten(),
+            bound_member,
         });
     }
 
     pub(crate) fn callable_declaration(&self, span: Span) -> Option<&CallableDeclaration> {
         self.call_targets.get(&span)?.declaration.as_ref()
+    }
+
+    pub(crate) fn bound_member(&self, span: Span) -> Option<&BoundMember> {
+        self.call_targets.get(&span)?.bound_member.as_ref()
     }
 
     /// Publish the checked bound back on the selected call. Computations that
@@ -453,6 +475,10 @@ impl TypeRegistry {
         for target in self.call_targets.values_mut() {
             target.ty = unifier.apply(&target.ty);
             if let Some(value) = &mut target.constructed_value { *value = unifier.apply(value); }
+            if let Some(member) = &mut target.bound_member {
+                member.receiver = unifier.apply(&member.receiver);
+                for argument in &mut member.arguments { *argument = unifier.apply(argument); }
+            }
         }
         // Apply substitution to all expression types
         for ty in self.expr_types.values_mut() {

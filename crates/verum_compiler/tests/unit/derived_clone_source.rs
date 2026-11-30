@@ -2,6 +2,26 @@ use super::*;
 use crate::phases::semantic_analysis::SemanticAnalysisPhase;
 
 #[test]
+fn a_synchronous_callback_selects_length_and_element_clone_on_a_byte_slice() {
+    let session = crate::Session::new(crate::CompilerOptions::default());
+    let (registry, phase) = release_stdlib_graph(&session);
+    let owner = "slice_callback";
+    let source = "module slice_callback; mount core.base.protocols.Clone;
+        fn last<T:Clone>(values:&[T])->T { values[values.len() - 1].clone() }
+        fn take_last(values:&[Byte])->Byte {
+            let select:fn(&[Byte])->Byte = |xs| last(xs);
+            select(values)
+        }";
+    let file = session.load_source_string(source, "slice_callback.vr".into()).unwrap();
+    let ast = verum_fast_parser::FastParser::new().parse_module_str(source, file).unwrap();
+    let selected = prepare_source_roster(&[(owner, owner, &ast)], &TargetConfig::host(), true).unwrap();
+    let module = &selected[0].2;
+    register_sources(&registry, [(owner, owner, module)]).unwrap();
+    check_source_module(&mut phase.configured_checker(), owner, module, &registry)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+}
+
+#[test]
 fn derived_clone_supplies_the_superprotocol_of_release_copy_types() {
     check_release_owners(&[
         "core.action.primitives",

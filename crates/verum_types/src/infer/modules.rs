@@ -17226,12 +17226,12 @@ impl TypeChecker {
         }
         let (selected, bound) = match candidates.as_slice() {
             [] => return Ok(None),
-            [(candidate, bound)] => (&candidate.method, *bound),
+            [(candidate, bound)] => (candidate, *bound),
             _ => return Err(TypeError::OtherWithCodeSpanned {
                 code: "E405".into(), msg: format!("multiple protocol applications declare method `{method}`").into(), span,
             }),
         };
-        let signature = self.instantiate_bounded_protocol_method(selected, receiver, bound, bounds, type_args, object, args, span)?;
+        let signature = self.instantiate_bounded_protocol_method(&selected.method, receiver, bound, bounds, type_args, object, args, span)?;
         let Type::Function { params, return_type, .. } = &signature else {
             return Err(TypeError::NotAFunction { ty: signature.to_string().into(), span });
         };
@@ -17242,8 +17242,17 @@ impl TypeChecker {
             self.check_expr(arg, &self.unifier.apply(param))?;
         }
         let result = self.unifier.apply(return_type);
-        self.type_registry.register_call_target(span, self.unifier.apply(&signature));
-        Ok(Some(InferResult::method(result, selected.receiver_kind())))
+        let kind = selected.method.receiver_kind();
+        let member = kind.map(|kind| crate::type_registry::BoundMember {
+            protocol: selected.owner.clone(),
+            arguments: selected.arguments.iter().map(|arg| self.unifier.apply(arg)).collect(),
+            receiver: self.unifier.apply(receiver),
+            name: selected.method.name.clone(),
+            kind,
+        });
+        self.type_registry.register_bound_member_target(span, self.unifier.apply(&signature),
+            &selected.method, Some(receiver), member);
+        Ok(Some(InferResult::method(result, kind)))
     }
 
     fn resolve_method_call(
@@ -17575,6 +17584,13 @@ impl TypeChecker {
             && let Some(result) = self.resolve_method_from_bounds(&recv_ty, receiver, bounds, method, type_args, args, span)?
         {
             return Ok(result);
+        }
+
+        if matches!(recv_ty, Type::Var(_)) {
+            let bounds = self.lexical_receiver_bounds(&recv_ty);
+            if let Some(result) = self.resolve_method_from_bounds(&recv_ty, receiver, &bounds, method, type_args, args, span)? {
+                return Ok(result);
+            }
         }
 
         if recv_ty.ordinary_projection().is_some() {
@@ -19337,6 +19353,8 @@ impl TypeChecker {
                                 let instantiated_method_ty = self.instantiate_bounded_protocol_method(
                                     &declaration, &recv_ty, bound, &bounds, type_args, receiver, args, span,
                                 )?;
+                                self.type_registry.register_bound_member_target(span, instantiated_method_ty.clone(),
+                                    &declaration, Some(&recv_ty), None);
 
                                 // Check arguments against parameter types
                                 if let Type::Function {
@@ -21010,6 +21028,8 @@ impl TypeChecker {
                                     let method_ty = self.instantiate_bounded_protocol_method(
                                         &applied, &subject, bound, &receiver_bounds, type_args, object, args, span,
                                     )?;
+                                    self.type_registry.register_bound_member_target(span, method_ty.clone(), &applied,
+                                        Some(&subject), None);
 
                                     // Type check arguments against method signature
                                     if let Type::Function {

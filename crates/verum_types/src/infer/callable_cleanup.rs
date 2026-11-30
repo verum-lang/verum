@@ -187,7 +187,7 @@ impl TypeChecker {
             });
             if !matches!(retirement, Retirement::Iterator(_)) && ty.as_ref().is_none_or(|ty| !ty.free_vars().is_empty())
                 && let Some(pending) = pending.as_deref_mut()
-                && let Some(mut call) = self.call_obligation(site, receiver, arguments, true)
+                && let Some(mut call) = self.call_obligation(site, receiver, arguments, true, instance)
             {
                 if let Some(matcher) = instance { call.instance.specialize(matcher); }
                 pending.push(call);
@@ -294,19 +294,40 @@ impl TypeChecker {
         receiver: &Type,
         site: Span,
     ) -> Option<CallObligation> {
+        let protocol = crate::protocol::ProtocolBound::simple(
+            Self::text_to_path(&self.source_operator_name(role)?),
+        );
+        let instance = CallInstance {
+            parameters: List::new(),
+            environments: List::new(),
+            result: None,
+            receiver: None,
+        };
+        self.protocol_source_call(&protocol, &name.into(), receiver, None, site, instance)
+    }
+
+    pub(super) fn protocol_source_call(
+        &mut self,
+        bound: &crate::protocol::ProtocolBound,
+        name: &Text,
+        receiver: &Type,
+        kind: Option<crate::core_metadata::ReceiverKind>,
+        site: Span,
+        mut instance: CallInstance,
+    ) -> Option<CallObligation> {
         use verum_ast::decl::{FunctionParamKind as Param, ImplItemKind};
-        if !receiver.free_vars().is_empty() || self.contains_unresolved_projection(receiver) {
+        if matches!(receiver, Type::DynProtocol { .. } | Type::Exists { .. })
+            || !std::iter::once(receiver).chain(bound.types()).all(|ty| self.protocol_dispatch_type_is_known(ty))
+        {
             return None;
         }
-        self.load_source_operator_implementation(receiver, role, site)
-            .ok()?;
-        let protocol = Self::text_to_path(&self.source_operator_name(role)?);
+        self.load_source_bound_implementations(receiver, bound, &[], &Default::default(), site).ok()?;
         let (owner, implementation, member) = {
             let protocols = self.protocol_checker.read();
             let selected = protocols
-                .find_impl_for_instantiation(receiver, &protocol, &[])?
+                .find_impl_for_instantiation(receiver, &bound.protocol, &bound.args)?
                 .0;
-            protocols.method_source_for_implementation(selected, &name.into())?
+            protocols.method_source_for_implementation(selected, name)?
         };
         let source = self.callable_source_module(&owner)?;
         let mut matches = source.module().items.iter().enumerate().filter(|(_, item)| {
@@ -320,10 +341,11 @@ impl TypeChecker {
         let ImplItemKind::Function(declaration) = &implementation.items.get(member)?.kind else {
             return None;
         };
-        let [parameter] = declaration.params.as_slice() else {
+        if declaration.params.len() != instance.parameters.len() + 1 || kind.is_some_and(|kind|
+            kind != crate::core_metadata::ReceiverKind::from_declaration(declaration)) {
             return None;
-        };
-        let receiver = match parameter.kind {
+        }
+        let receiver = match declaration.params.first()?.kind {
             Param::SelfValue | Param::SelfValueMut | Param::SelfOwn | Param::SelfOwnMut => {
                 receiver.clone()
             }
@@ -331,12 +353,7 @@ impl TypeChecker {
             Param::SelfRefMut => Type::reference(true, receiver.clone()),
             _ => return None,
         };
-        let instance = CallInstance {
-            parameters: List::new(),
-            environments: List::new(),
-            result: None,
-            receiver: Some(receiver),
-        };
+        instance.receiver = Some(receiver);
         Some(CallObligation {
             span: site,
             target: (owner, Shared::new(declaration.clone())),
