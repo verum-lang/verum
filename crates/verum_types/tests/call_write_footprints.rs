@@ -1921,3 +1921,28 @@ fn repeated_checked_transfers_keep_their_own_generic_call_sites() {
         q.add(a); let short=37; q.add(&short); q }");
     assert!(errors.iter().any(|e| e.contains("short") && e.contains("does not live long enough")), "{errors:?}");
 }
+
+#[test]
+fn a_bounded_callback_can_lend_its_shared_input_or_an_observed_capture() {
+    let declaration = "fn collect<T,U,F:fn(&T)->U>(v:&T, f:F)->List<U> {
+        let mut out:List<U> = []; out.push(f(v)); out }";
+    for (body, refusal) in [
+        ("fn keep(v:&Int)->List<&Int> { collect(v, |p| p) }", None),
+        ("fn captured(v:&Int, source:&Int)->List<&Int> { collect(v, |p| source) }", None),
+        ("fn borrowed(v:&Int)->List<&Int> { let short=73; let held=&short;
+            collect(v, |p| held) }", Some("short")),
+        ("fn from_owned<T,U,F:fn(&T)->U>(v:T, f:F)->List<U> {
+            let mut out:List<U> = []; out.push(f(&v)); out }", Some("v")),
+        ("fn erased<T,U>(v:&T, f:fn(&T)->U)->List<U> {
+            let mut out:List<U> = []; out.push(f(v)); out }", Some("cannot establish")),
+        ("fn uncertain<T,U,F:fn(&T)->U>(v:&T, mutate:fn(&mut T), other:&mut T, f:F)->List<U> {
+            mutate(other); let mut out:List<U> = []; out.push(f(v)); out }", Some("cannot establish")),
+    ] {
+        let client = format!("mount core.collections.list.List; {declaration} {body}");
+        let errors = registered_errors([("core.collections.list", list_with_push()), ("consumer", client.into())]);
+        match refusal {
+            None => assert!(errors.is_empty(), "{body}: {errors:?}"),
+            Some(reason) => assert!(errors.iter().any(|e| e.contains(reason)), "{body}: {errors:?}"),
+        }
+    }
+}

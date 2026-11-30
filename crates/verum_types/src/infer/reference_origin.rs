@@ -1030,22 +1030,32 @@ impl TypeChecker {
         // A quantified callback may carry its observed environment. A structural
         // closure with no captures can only forward its observed inputs. An
         // erased function value needs separate evidence about its producer.
-        let closed_inputs = callable.is_some_and(|operation| {
-            if matches!(unparen(operation).kind, ExprKind::Closure { .. })
-                && self.callable_has_closed_environment(operation)
-            {
-                return params.is_some_and(|parameters| parameters.iter().all(|parameter|
-                    parameter.reference_parts().is_none()));
+        let closed_operation = callable.is_some_and(|operation| {
+            if matches!(unparen(operation).kind, ExprKind::Closure { .. }) {
+                return self.callable_has_closed_environment(operation);
             }
             let Some(Type::Var(variable)) = self.observed_operand_type(operation) else { return false; };
-            let Some(Type::Function { contexts, params, .. }) = self.unifier.rigid_fn_bound_ref(variable)
+            let Some(Type::Function { contexts, .. }) = self.unifier.rigid_fn_bound_ref(variable)
                 else { return false; };
             contexts.as_ref().is_none_or(|contexts| contexts.is_empty())
-                && params.iter().all(|param| param.reference_parts().is_none())
                 && self.observed_known_owned_payload(operation)
         });
-        let complete = (self.type_registry.constructed_value(span).is_some() || closed_inputs)
-            && args.iter().all(|argument| self.operand_has_complete_payload(argument));
+        let complete = if self.type_registry.constructed_value(span).is_some() {
+            args.iter().all(|argument| self.operand_has_complete_payload(argument))
+        } else if closed_operation && let Some(parameters) = params.filter(|ps| ps.len() == args.len()) {
+            parameters.iter().zip(args).all(|(parameter, argument)| match self.unifier.apply(parameter) {
+                Type::Reference { mutable: false, inner } => {
+                    // A callback may lend the input slot or a reference
+                    // already stored in it. Both bound the returned value.
+                    let Some(bounds) = self.shared_input_bounds(argument, &inner, span) else { return false; };
+                    for bound in bounds {
+                        if !found.contains(&bound) { found.push(bound); }
+                    }
+                    true
+                }
+                other => other.reference_parts().is_none() && self.operand_has_complete_payload(argument),
+            })
+        } else { false };
         self.record_owned_value_origins(span, Some(found), complete);
         Ok(())
     }
@@ -1055,10 +1065,8 @@ impl TypeChecker {
     fn shared_receiver_result_bounds(
         &mut self, span: verum_ast::Span, receiver: &Expr, result: &Type, args: &[Expr],
     ) -> Option<List<RecordReceiver>> {
-        if self.deref_adjustments.contains_key(&receiver.span)
-            || self.type_registry.callable_declaration(span).is_some_and(|(_, source)|
-                source.is_async || source.is_generator)
-        { return None; }
+        if self.type_registry.callable_declaration(span).is_some_and(|(_, source)|
+            source.is_async || source.is_generator) { return None; }
         let Type::Reference { mutable: false, inner } = self.type_registry.declared_receiver(span)?
             else { return None; };
         let owner = self.unifier.apply(inner);
@@ -1070,19 +1078,26 @@ impl TypeChecker {
         if params.len() != args.len() || contexts.as_ref().is_some_and(|inputs| !inputs.is_empty())
             || !params.iter().all(|param| self.forwarding_scalar(&self.unifier.apply(param)))
         { return None; }
-        let actual = self.observed_operand_type(receiver)?;
+        self.shared_input_bounds(receiver, &owner, span)
+    }
+
+    fn shared_input_bounds(
+        &mut self, input: &Expr, owner: &Type, span: verum_ast::Span,
+    ) -> Option<List<RecordReceiver>> {
+        if self.deref_adjustments.contains_key(&input.span) { return None; }
+        let actual = self.observed_operand_type(input)?;
         let places = match actual {
-            Type::Reference { mutable: false, inner } if self.types_equivalent(&inner, &owner) => {
-                if let Some(place) = self.reference_result_origin(receiver) {
+            Type::Reference { mutable: false, inner } if self.types_equivalent(&inner, owner) => {
+                if let Some(place) = self.reference_result_origin(input) {
                     List::from_single(place)
-                } else if self.observed_known_owned_payload(receiver) {
-                    self.observed_operand_origins(receiver)?
+                } else if self.observed_known_owned_payload(input) {
+                    self.observed_operand_origins(input)?
                 } else {
                     return None;
                 }
             }
-            actual if self.types_equivalent(&actual, &owner) => self.borrowed_call_input_origins(
-                receiver, AutoBorrowRoot::IncludeExclusive,
+            actual if self.types_equivalent(&actual, owner) => self.borrowed_call_input_origins(
+                input, AutoBorrowRoot::IncludeExclusive,
             )?,
             _ => return None,
         };
