@@ -1212,6 +1212,8 @@ pub enum InlineSequenceId {
     ExecutionTier,
     /// is_interpreted: interpreter-tier predicate (same per-tier rule).
     IsInterpretedSeq,
+    /// Owned source locations for the calling stack.
+    BacktraceFrames,
     /// sys_mmap: memory map (safe wrapper)
     SysMmap,
     /// sys_munmap: memory unmap (safe wrapper)
@@ -6363,6 +6365,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::DirectOpcode(Opcode::Nop), // No-op in interpreter
         mlir_op: None,
         doc: "Request JIT compilation",
+    },
+    Intrinsic {
+        name: "backtrace_frames",
+        category: IntrinsicCategory::Tier,
+        hints: &[],
+        param_count: 0,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::BacktraceFrames),
+        mlir_op: None,
+        doc: "Capture the available calling frames in innermost-first order",
     },
     Intrinsic {
         // TIER-DETECT-AOT-1: was CompileTimeConstant ("false in AOT,

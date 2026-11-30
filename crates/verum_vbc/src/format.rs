@@ -181,7 +181,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.80 retains open implementations on their declaring protocol.
 /// VBC 2.81 permits a typed cleanup sequence at a rethrowing handler entry.
 /// VBC 2.82 transfers the initialized spans when resizing a Deque ring.
-pub const VERSION_MINOR: u16 = 82;
+/// VBC 2.83 selects stack frame capture by operation identity.
+pub const VERSION_MINOR: u16 = 83;
+pub const BACKTRACE_FRAMES_VERSION: u16 = 83;
 pub const DEQUE_STORAGE_RESIZE_VERSION: u16 = 82;
 pub const TYPED_UNWIND_CLEANUP_VERSION: u16 = 81;
 /// Open protocol implementations retained on the declaring protocol.

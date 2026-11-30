@@ -138,9 +138,7 @@ pub(super) mod runtime_bridge;
 // the value directly. AOT keeps the full Future-poll dispatch.
 pub(super) mod async_runtime;
 
-// Backtrace.capture() intercept (#48): walk the VBC call stack and
-// build a Verum Backtrace { frames: List<StackFrame> } value.
-// Uses SourceMap entries for file/line/column when present.
+// Runtime support for the stack-frame capture operation and older standard-library images.
 pub(super) mod backtrace_runtime;
 
 // catch_unwind(f) intercept (#50): run `f` via execute_table, catch

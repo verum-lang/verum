@@ -77,18 +77,24 @@ pub(super) fn alloc_record_n_fields(
     type_name: &str,
     fields: &[Value],
 ) -> InterpreterResult<Value> {
-    use heap::OBJECT_HEADER_SIZE;
     let type_id = lookup_type_id_by_name(state, type_name)
         .unwrap_or(TypeId(verum_common::layout::SYNTHETIC_RECORD_TYPE_ID));
+    alloc_declared_record(state, type_id, fields)
+}
+
+pub(super) fn alloc_declared_record(
+    state: &mut InterpreterState,
+    type_id: TypeId,
+    fields: &[Value],
+) -> InterpreterResult<Value> {
+    use heap::OBJECT_HEADER_SIZE;
     let payload_size = fields.len() * std::mem::size_of::<Value>();
     let obj = state.heap.alloc(type_id, payload_size)?;
     state.record_allocation();
+    // SAFETY: the fresh allocation owns precisely fields.len() aligned Value slots.
     let data_ptr = unsafe { (obj.as_ptr() as *mut u8).add(OBJECT_HEADER_SIZE) as *mut Value };
-    for (i, v) in fields.iter().enumerate() {
-        unsafe {
-            *data_ptr.add(i) = *v;
-        }
-    }
+    // SAFETY: the input and fresh result are disjoint, and the allocation fits every field.
+    unsafe { std::ptr::copy_nonoverlapping(fields.as_ptr(), data_ptr, fields.len()) };
     Ok(Value::from_ptr(obj.as_ptr() as *mut u8))
 }
 
