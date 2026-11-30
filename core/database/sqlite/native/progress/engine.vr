@@ -22,7 +22,6 @@ module core.database.sqlite.native.progress.engine;
 mount base.{Bool, Maybe};
 mount core.database.sqlite.native.progress.handler.{
     ProgressConfig, ProgressDecision, PdContinue, PdInterrupt,
-    handler_is_enabled,
 };
 mount core.database.sqlite.native.progress.tick.{
     TickAccumulator,
@@ -54,8 +53,7 @@ implement ProgressEngine {
     public fn consult(&mut self, cb: fn() -> ProgressDecision) -> ProgressDecision {
         match &self.handler {
             Maybe.Some(h) => {
-                if !handler_is_enabled(h) { return PdContinue; }
-                if !self.acc.should_consult(h.interval_ops) { return PdContinue; }
+                if !self.acc.should_consult(h.interval()) { return PdContinue; }
                 self.acc.note_consultation();
                 (cb)()
             }
@@ -63,5 +61,5 @@ implement ProgressEngine {
         }
     }
 
-    public fn consultations(&self) -> Int64 { self.acc.consultations }
+    public fn consultations(&self) -> Int64 { self.acc.consultation_count() }
 }

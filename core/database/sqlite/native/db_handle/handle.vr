@@ -70,6 +70,35 @@ implement DbHandle {
         Maybe.None
     }
 
+    public(in core.database.sqlite.native.db_handle) fn filename_for(&self, name: &Text) -> Text {
+        match self.find_by_name(name) {
+            Maybe.Some(i) => self.schemas.get(i).filename.clone(),
+            Maybe.None => "".clone(),
+        }
+    }
+
+    public(in core.database.sqlite.native.db_handle) fn name_at(&self, slot: Int) -> Text {
+        if slot < 0 || slot >= self.schemas.len() { return "".clone(); }
+        self.schemas.get(slot).name.clone()
+    }
+
+    public(in core.database.sqlite.native.db_handle) fn readonly_for(&self, name: &Text) -> Int {
+        match self.find_by_name(name) {
+            Maybe.Some(i) => {
+                if self.schemas.get(i).readonly { 1 } else { 0 }
+            }
+            Maybe.None => -1,
+        }
+    }
+
+    public(in core.database.sqlite.native.db_handle) fn mutex_id(&self) -> Int64 {
+        self.mutex_id
+    }
+
+    public(in core.database.sqlite.native.db_handle) fn handle_id(&self) -> Int64 {
+        self.id
+    }
+
     public fn record_cacheflush(&mut self) {
         self.cacheflush_count = self.cacheflush_count + 1_i64;
     }

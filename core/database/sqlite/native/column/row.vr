@@ -60,10 +60,7 @@ implement ResultRow {
     }
 
     public fn name_at(&self, idx: Int) -> Text {
-        match self.lookup_spec(idx) {
-            Maybe.Some(s) => s.name,
-            Maybe.None    => Text.new(),
-        }
+        self.specs.name_at(idx)
     }
 
     /// Coerced int64 access (sqlite3_column_int64).

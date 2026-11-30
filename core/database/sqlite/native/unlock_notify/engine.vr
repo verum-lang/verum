@@ -46,7 +46,7 @@ implement UnlockNotifyEngine {
     fn find_blocker(&self, blocked: Int64) -> Maybe<Int64> {
         let mut i: Int = 0;
         while i < self.pending.len() {
-            let r = self.pending.get(i);
+            let r = self.pending[i];
             if r.blocked == blocked {
                 return Maybe.Some(r.blocker);
             }
@@ -76,16 +76,18 @@ implement UnlockNotifyEngine {
 
     /// Returns 0 on success, 6 (SQLITE_LOCKED) on deadlock.
     public fn sqlite3_unlock_notify(&mut self, req: &RegistrationRequest) -> Int {
-        self.clear_for(req.blocked);
+        let blocked = req.blocked_connection();
+        self.clear_for(blocked);
         if is_cancellation(req) { return 0; }
-        if self.would_deadlock(req.blocked, req.blocker) {
+        let blocker = req.blocking_connection();
+        if self.would_deadlock(blocked, blocker) {
             self.deadlock_rejects = self.deadlock_rejects + 1_i64;
             return 6;
         }
         self.pending.push(UnlockRegistration {
-            blocked: req.blocked,
-            blocker: req.blocker,
-            arg: req.arg,
+            blocked: blocked,
+            blocker: blocker,
+            arg: req.notification_argument(),
         });
         0
     }
@@ -93,7 +95,7 @@ implement UnlockNotifyEngine {
     fn clear_for(&mut self, blocked: Int64) {
         let mut i: Int = 0;
         while i < self.pending.len() {
-            if self.pending.get(i).blocked == blocked {
+            if self.pending[i].blocked == blocked {
                 let _ = self.pending.remove(i);
                 continue;
             }
@@ -104,17 +106,16 @@ implement UnlockNotifyEngine {
     /// Fire + drain every registration that was waiting for `blocker`.
     /// Returns the number of notifications delivered.
     public fn blocker_released(&mut self, blocker: Int64) -> Int {
-        let mut out: List<Int64> = List.new();
+        let mut fired: Int = 0;
         let mut i: Int = 0;
         while i < self.pending.len() {
-            if self.pending.get(i).blocker == blocker {
-                out.push(self.pending.get(i).arg);
+            if self.pending[i].blocker == blocker {
+                fired = fired + 1;
                 let _ = self.pending.remove(i);
                 continue;
             }
             i = i + 1;
         }
-        let fired = out.len();
         self.notifications_fired = self.notifications_fired + (fired as Int64);
         fired
     }

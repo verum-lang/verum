@@ -112,3 +112,8 @@ public fn missing_required(m: &VtabModuleMethodSet) -> Text {
 public fn is_viable(m: &VtabModuleMethodSet) -> Bool {
     missing_required(m).len() == 0
 }
+
+implement VtabModuleMethodSet {
+    public(in core.database.sqlite.native.vtab_module) fn declares_shadow_name(&self) -> Bool { self.has_shadow_name }
+    public(in core.database.sqlite.native.vtab_module) fn declares_integrity(&self) -> Bool { self.has_integrity }
+}

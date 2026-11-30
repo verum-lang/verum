@@ -66,3 +66,10 @@ public fn new_null() -> SqliteApiValue {
 public fn mark_from_bind(v: &mut SqliteApiValue) { v.from_bind = true; }
 public fn mark_nochange(v: &mut SqliteApiValue) { v.nochange = true; }
 public fn set_subtype(v: &mut SqliteApiValue, st: Int) { v.subtype = st; }
+
+implement SqliteApiValue {
+    public(in core.database.sqlite.native.value_api) fn payload_ref(&self) -> &ValuePayload { &self.payload }
+    public(in core.database.sqlite.native.value_api) fn subtype_code(&self) -> Int { self.subtype }
+    public(in core.database.sqlite.native.value_api) fn was_bound(&self) -> Bool { self.from_bind }
+    public(in core.database.sqlite.native.value_api) fn is_unchanged(&self) -> Bool { self.nochange }
+}

@@ -1,0 +1,26 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E202
+// @expected-error-count: 8
+// @description: External callers cannot read private SQLite record fields.
+
+module sqlite_private_engine_fields;
+
+mount core.database.sqlite.native.value_api.value.SqliteApiValue;
+mount core.database.sqlite.native.version_api.identity.LibVersion;
+mount core.database.sqlite.native.column.spec.ColumnSpec;
+mount core.database.sqlite.native.vtab_module.method_set.VtabModuleMethodSet;
+mount core.database.sqlite.native.progress.handler.ProgressConfig;
+mount core.database.sqlite.native.unlock_notify.request.RegistrationRequest;
+mount core.database.sqlite.native.wal_index.header.WalIndexHeader;
+mount core.database.sqlite.native.db_handle.handle.DbHandle;
+
+fn inspect_value_api(item: &SqliteApiValue) { let _ = item.subtype; }
+fn inspect_version_api(item: &LibVersion) { let _ = item.source_id; }
+fn inspect_column(item: &ColumnSpec) { let _ = item.name; }
+fn inspect_vtab_module(item: &VtabModuleMethodSet) { let _ = item.has_integrity; }
+fn inspect_progress(item: &ProgressConfig) { let _ = item.interval_ops; }
+fn inspect_unlock_notify(item: &RegistrationRequest) { let _ = item.blocked; }
+fn inspect_wal_index(item: &WalIndexHeader) { let _ = item.change_counter; }
+fn inspect_db_handle(item: &DbHandle) { let _ = item.mutex_id; }

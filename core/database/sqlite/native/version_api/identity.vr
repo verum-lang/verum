@@ -41,3 +41,5 @@ public fn version_text(v: &LibVersion) -> Text {
     out.push_int(v.patch);
     out
 }
+
+public(in core.database.sqlite.native.version_api) fn source_identifier(v: &LibVersion) -> Text { v.source_id.clone() }

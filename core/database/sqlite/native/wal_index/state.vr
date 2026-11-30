@@ -91,21 +91,7 @@ implement WalIndexState {
     /// Sync the backup header to match the primary (called after an
     /// atomic update completes).
     public fn sync_backup(&mut self) {
-        self.backup_header = WalIndexHeader {
-            version: self.primary_header.version,
-            change_counter: self.primary_header.change_counter,
-            is_init: self.primary_header.is_init,
-            big_end_checksum: self.primary_header.big_end_checksum,
-            page_size: self.primary_header.page_size,
-            mx_frame: self.primary_header.mx_frame,
-            n_page: self.primary_header.n_page,
-            last_frame_cksum_s0: self.primary_header.last_frame_cksum_s0,
-            last_frame_cksum_s1: self.primary_header.last_frame_cksum_s1,
-            salt1: self.primary_header.salt1,
-            salt2: self.primary_header.salt2,
-            header_cksum_s0: self.primary_header.header_cksum_s0,
-            header_cksum_s1: self.primary_header.header_cksum_s1,
-        };
+        self.backup_header = self.primary_header;
     }
 
     public fn dual_copies_consistent(&self) -> Bool {

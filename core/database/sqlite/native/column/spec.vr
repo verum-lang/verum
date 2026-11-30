@@ -74,6 +74,11 @@ implement ColumnSpecList {
 
     public fn add(&mut self, s: ColumnSpec) { self.specs.push(s); }
 
+    public(in core.database.sqlite.native.column) fn name_at(&self, idx: Int) -> Text {
+        if idx < 0 || idx >= self.specs.len() { return Text.new(); }
+        self.specs[idx].name.clone()
+    }
+
     public fn lookup(&self, idx: Int) -> Maybe<ColumnSpec> {
         if idx < 0 || idx >= self.specs.len() { return Maybe.None; }
         let s = &self.specs[idx];

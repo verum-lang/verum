@@ -37,3 +37,9 @@ public fn cancel_request(blocked: Int64) -> RegistrationRequest {
 public fn is_cancellation(r: &RegistrationRequest) -> Bool {
     r.blocker == 0_i64
 }
+
+implement RegistrationRequest {
+    public(in core.database.sqlite.native.unlock_notify) fn blocked_connection(&self) -> Int64 { self.blocked }
+    public(in core.database.sqlite.native.unlock_notify) fn blocking_connection(&self) -> Int64 { self.blocker }
+    public(in core.database.sqlite.native.unlock_notify) fn notification_argument(&self) -> Int64 { self.arg }
+}

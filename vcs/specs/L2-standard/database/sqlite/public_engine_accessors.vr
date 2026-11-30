@@ -1,0 +1,114 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @description: SQLite facades read their declaring records through each public API.
+
+module sqlite_public_engine_accessors;
+
+mount core.database.sqlite.native.value_api.value.{new_int, new_null, mark_from_bind, mark_nochange, set_subtype};
+mount core.database.sqlite.native.value_api.engine.{sqlite3_value_type, sqlite3_value_numeric_type, sqlite3_value_int64, sqlite3_value_bytes, sqlite3_value_subtype, sqlite3_value_frombind, sqlite3_value_nochange};
+mount core.database.sqlite.native.version_api.identity.new_version;
+mount core.database.sqlite.native.version_api.engine.{sqlite3_sourceid, sqlite3_libversion_number};
+mount core.database.sqlite.native.column.spec.{column_spec, spec_list_empty};
+mount core.database.sqlite.native.column.row.result_row_with;
+mount core.database.sqlite.native.column.value.ColumnValue;
+mount core.collections.List;
+mount core.database.sqlite.native.vtab_module.method_set.minimal_read_only_set;
+mount core.database.sqlite.native.vtab_module.version.{version_one, version_four, supports_integrity, set_consistent_with_version};
+mount core.database.sqlite.native.progress.engine.new_engine as new_progress_engine;
+mount core.database.sqlite.native.progress.handler.{ProgressDecision, PdInterrupt, new_handler, decision_should_abort};
+mount core.database.sqlite.native.unlock_notify.engine.new_engine as new_unlock_notify_engine;
+mount core.database.sqlite.native.unlock_notify.request.{new_request, cancel_request};
+mount core.database.sqlite.native.wal_index.state.state_new;
+mount core.database.sqlite.native.db_handle.handle.{main_schema, new_handle};
+mount core.database.sqlite.native.db_handle.engine.{sqlite3_db_filename, sqlite3_db_name, sqlite3_db_readonly, sqlite3_db_mutex, sqlite3_db_handle_id};
+
+fn probe_value_api() -> Int {
+    let mut v = new_int(19_i64);
+    if sqlite3_value_type(&v) != 1 || sqlite3_value_numeric_type(&v) != 1 { return 0; }
+    if sqlite3_value_frombind(&v) != 0 || sqlite3_value_nochange(&v) != 0 { return 0; }
+    mark_from_bind(&mut v);
+    mark_nochange(&mut v);
+    set_subtype(&mut v, 9);
+    let nothing = new_null();
+    if sqlite3_value_type(&nothing) != 5 || sqlite3_value_bytes(&nothing) != 0 { return 0; }
+    if sqlite3_value_int64(&v) == 19_i64 && sqlite3_value_subtype(&v) == 9 && sqlite3_value_frombind(&v) == 1 && sqlite3_value_nochange(&v) == 1 { 1 } else { 0 }
+}
+
+fn probe_version_api() -> Int {
+    let v = new_version(3, 42, 1, "source-xx".clone());
+    if sqlite3_sourceid(&v).len() == 9 && sqlite3_libversion_number(&v) == 3042001 { 1 } else { 0 }
+}
+
+fn probe_column() -> Int {
+    let mut specs = spec_list_empty();
+    specs.add(column_spec("alias".clone(), Text.new(), Text.new(), Text.new(), Text.new(), false));
+    let values: List<ColumnValue> = List.new();
+    let row = result_row_with(specs, values);
+    if row.name_at(-1).len() != 0 || row.name_at(1).len() != 0 { return 0; }
+    if row.name_at(0).len() == 5 { 1 } else { 0 }
+}
+
+fn probe_vtab_module() -> Int {
+    let set = minimal_read_only_set();
+    let first = version_one();
+    let fourth = version_four();
+    if supports_integrity(&first) || !supports_integrity(&fourth) { return 0; }
+    if set_consistent_with_version(&set, &first) && set_consistent_with_version(&set, &fourth) { 1 } else { 0 }
+}
+
+fn abort() -> ProgressDecision { PdInterrupt }
+
+fn probe_progress() -> Int {
+    let mut e = new_progress_engine();
+    e.install(Maybe.Some(new_handler(Text.new(), 2)));
+    e.tick();
+    if decision_should_abort(&e.consult(abort)) { return 0; }
+    e.tick();
+    if !decision_should_abort(&e.consult(abort)) || e.consultations() != 1_i64 { return 0; }
+    e.install(Maybe.Some(new_handler(Text.new(), 0)));
+    if decision_should_abort(&e.consult(abort)) || e.consultations() != 1_i64 { 0 } else { 1 }
+}
+
+fn probe_unlock_notify() -> Int {
+    let mut e = new_unlock_notify_engine();
+    if e.sqlite3_unlock_notify(&new_request(1_i64, 2_i64, 9_i64)) != 0 { return 0; }
+    if e.sqlite3_unlock_notify(&new_request(2_i64, 1_i64, 7_i64)) != 6 { return 0; }
+    if e.pending_count() != 1 { return 0; }
+    if e.sqlite3_unlock_notify(&cancel_request(1_i64)) != 0 { return 0; }
+    if e.pending_count() != 0 || e.blocker_released(2_i64) != 0 { return 0; }
+    if e.sqlite3_unlock_notify(&new_request(1_i64, 4_i64, 7_i64)) != 0 { return 0; }
+    if e.sqlite3_unlock_notify(&new_request(2_i64, 4_i64, 8_i64)) != 0 { return 0; }
+    if e.sqlite3_unlock_notify(&new_request(3_i64, 5_i64, 9_i64)) != 0 { return 0; }
+    if e.blocker_released(4_i64) != 2 || e.pending_count() != 1 { return 0; }
+    if e.blocker_released(5_i64) == 1 && e.pending_count() == 0 { 1 } else { 0 }
+}
+
+fn probe_wal_index() -> Int {
+    let mut state = state_new(4096);
+    if !state.dual_copies_consistent() { return 0; }
+    state.sync_backup();
+    if state.dual_copies_consistent() && state.group_count() == 0 { 1 } else { 0 }
+}
+
+fn probe_db_handle() -> Int {
+    let mut h = new_handle(7_i64, main_schema("abc".clone(), true));
+    h.set_mutex_id(11_i64);
+    if sqlite3_db_name(&h, -1).len() != 0 || sqlite3_db_name(&h, 2).len() != 0 { return 0; }
+    if sqlite3_db_name(&h, 1).len() != 4 || sqlite3_db_filename(&h, "main".clone()).len() != 3 { return 0; }
+    if sqlite3_db_readonly(&h, "missing".clone()) != -1 || sqlite3_db_readonly(&h, "main".clone()) != 1 { return 0; }
+    if sqlite3_db_mutex(&h) == 11_i64 && sqlite3_db_handle_id(&h) == 7_i64 { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_value_api() != 1 { return 1; }
+    if probe_version_api() != 1 { return 2; }
+    if probe_column() != 1 { return 3; }
+    if probe_vtab_module() != 1 { return 4; }
+    if probe_progress() != 1 { return 5; }
+    if probe_unlock_notify() != 1 { return 6; }
+    if probe_wal_index() != 1 { return 7; }
+    if probe_db_handle() != 1 { return 8; }
+    0
+}

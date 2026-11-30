@@ -32,6 +32,8 @@ public fn new_accumulator() -> TickAccumulator {
 }
 
 implement TickAccumulator {
+    public(in core.database.sqlite.native.progress) fn consultation_count(&self) -> Int64 { self.consultations }
+
     public fn observe_op(&mut self) {
         self.op_count = self.op_count + 1_i64;
     }

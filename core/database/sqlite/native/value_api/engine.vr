@@ -22,7 +22,7 @@ mount core.database.sqlite.native.value_api.value.{
 };
 
 public fn sqlite3_value_type(v: &SqliteApiValue) -> Int {
-    datatype_numeric(&match &v.payload {
+    datatype_numeric(&match v.payload_ref() {
         VpInt(_)    => DtInteger,
         VpDouble(_) => DtFloat,
         VpText(_)   => DtText,
@@ -32,17 +32,11 @@ public fn sqlite3_value_type(v: &SqliteApiValue) -> Int {
 }
 
 public fn sqlite3_value_numeric_type(v: &SqliteApiValue) -> Int {
-    match &v.payload {
-        VpInt(_)    => datatype_numeric(&DtInteger),
-        VpDouble(_) => datatype_numeric(&DtFloat),
-        VpText(_)   => datatype_numeric(&DtText),
-        VpBlob(_)   => datatype_numeric(&DtBlob),
-        VpNull      => datatype_numeric(&DtNull),
-    }
+    sqlite3_value_type(v)
 }
 
 public fn sqlite3_value_int(v: &SqliteApiValue) -> Int {
-    match &v.payload {
+    match v.payload_ref() {
         VpInt(i)    => *i as Int,
         VpDouble(f) => *f as Int,
         _ => 0,
@@ -50,7 +44,7 @@ public fn sqlite3_value_int(v: &SqliteApiValue) -> Int {
 }
 
 public fn sqlite3_value_int64(v: &SqliteApiValue) -> Int64 {
-    match &v.payload {
+    match v.payload_ref() {
         VpInt(i)    => *i,
         VpDouble(f) => *f as Int64,
         _ => 0 as Int64,
@@ -58,7 +52,7 @@ public fn sqlite3_value_int64(v: &SqliteApiValue) -> Int64 {
 }
 
 public fn sqlite3_value_double(v: &SqliteApiValue) -> Float {
-    match &v.payload {
+    match v.payload_ref() {
         VpDouble(f) => *f,
         VpInt(i)    => *i as Float,
         _ => 0.0 as Float,
@@ -66,22 +60,22 @@ public fn sqlite3_value_double(v: &SqliteApiValue) -> Float {
 }
 
 public fn sqlite3_value_text(v: &SqliteApiValue) -> Text {
-    match &v.payload {
+    match v.payload_ref() {
         VpText(t) => t.clone(),
         _ => "".clone(),
     }
 }
 
 public fn sqlite3_value_bytes(v: &SqliteApiValue) -> Int {
-    payload_byte_len(&v.payload)
+    payload_byte_len(v.payload_ref())
 }
 
-public fn sqlite3_value_subtype(v: &SqliteApiValue) -> Int { v.subtype }
+public fn sqlite3_value_subtype(v: &SqliteApiValue) -> Int { v.subtype_code() }
 
 public fn sqlite3_value_frombind(v: &SqliteApiValue) -> Int {
-    if v.from_bind { 1 } else { 0 }
+    if v.was_bound() { 1 } else { 0 }
 }
 
 public fn sqlite3_value_nochange(v: &SqliteApiValue) -> Int {
-    if v.nochange { 1 } else { 0 }
+    if v.is_unchanged() { 1 } else { 0 }
 }

@@ -51,3 +51,7 @@ public fn new_handler(name: Text, interval_ops: Int) -> ProgressConfig {
 public fn handler_is_enabled(h: &ProgressConfig) -> Bool {
     h.interval_ops > 0
 }
+
+implement ProgressConfig {
+    public(in core.database.sqlite.native.progress) fn interval(&self) -> Int { self.interval_ops }
+}

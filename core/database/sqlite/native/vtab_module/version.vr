@@ -50,10 +50,10 @@ public fn set_consistent_with_version(set: &VtabModuleMethodSet, v: &ModuleVersi
     if supports_savepoints(set) && !supports_savepoint_iversion(v) {
         return false;
     }
-    if set.has_shadow_name && !supports_shadow_name(v) {
+    if set.declares_shadow_name() && !supports_shadow_name(v) {
         return false;
     }
-    if set.has_integrity && !supports_integrity(v) {
+    if set.declares_integrity() && !supports_integrity(v) {
         return false;
     }
     true
