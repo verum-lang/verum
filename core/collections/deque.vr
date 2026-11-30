@@ -515,12 +515,18 @@ implement<T> Deque<T> {
 
     /// Binary search by key.
     public fn binary_search_by_key<K: Ord>(&self, key: &K, f: fn(&T) -> K) -> Result<Int, Int> {
-        self.binary_search_by(|item| {
-            let k: K = f(item);
-            if k < *key { Ordering.Less }
-            else if k > *key { Ordering.Greater }
-            else { Ordering.Equal }
-        })
+        let mut low = 0;
+        let mut high = self.len;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let item_key = f(self.index(mid));
+            match item_key.cmp(key) {
+                Ordering.Less => { low = mid + 1; },
+                Ordering.Greater => { high = mid; },
+                Ordering.Equal => { return Result.Ok(mid); },
+            }
+        }
+        Result.Err(low)
     }
 
     // =========================================================================
@@ -1847,8 +1853,8 @@ implement<T: Ord> Ord for Deque<T> {
     fn cmp(&self, other: &Deque<T>) -> Ordering {
         let min_len = if self.len < other.len { self.len } else { other.len };
         for i in range(0, min_len) {
-            let a = self.get(i).expect("Deque: i in range(0, self.len) — get is_some");
-            let b = other.get(i).expect("Deque cmp/eq: i < min_len ≤ other.len (or self.len == other.len)");
+            let a: &T = self.index(i);
+            let b: &T = other.index(i);
             let c = a.cmp(b);
             match c {
                 Ordering.Equal => {}

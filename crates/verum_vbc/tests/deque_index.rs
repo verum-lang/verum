@@ -35,6 +35,20 @@ fn by_major(left: &OwnedKey, right: &OwnedKey) -> Ordering {
     left.major.cmp(&right.major)
 }
 fn minor_key(item: &OwnedKey) -> Int { item.minor }
+type affine Rank is { order: Int, noise: Int };
+implement Drop for Rank { fn drop(&mut self) {} }
+implement PartialEq for Rank {
+    fn eq(&self, other: &Rank) -> Bool { self.order == other.order }
+}
+implement Eq for Rank {}
+implement Ord for Rank {
+    fn cmp(&self, other: &Rank) -> Ordering { self.order.cmp(&other.order) }
+}
+static mut VISITS: Int = 0;
+fn rank(item: &OwnedKey) -> Rank {
+    unsafe { VISITS += 1; }
+    Rank { order:item.major, noise:item.minor }
+}
 
 fn probe_sorted() -> Int {
     let mut ints: Deque<Int> = Deque.with_capacity(2);
@@ -55,6 +69,26 @@ fn probe_sorted() -> Int {
     keys.push_back(OwnedKey { major: 1, minor: 0 });
     if !keys.is_sorted_by(by_major) || keys.is_sorted_by_key(minor_key) { return 7; }
     if keys.index(0).minor != 4 || keys.index(1).minor != 0 { return 8; }
+    let mut search: Deque<OwnedKey> = Deque.with_capacity(4);
+    if !(search.binary_search_by_key(&Rank {order:3,noise:0}, rank) is Result.Err(0))
+        || unsafe { VISITS != 0 } { return 9; }
+    search.push_back(OwnedKey {major:0,minor:99});
+    search.pop_front();
+    for i in range(1,5) { search.push_back(OwnedKey {major:2*i,minor:i}); }
+    if !(search.binary_search_by_key(&Rank {order:6,noise:90}, rank) is Result.Ok(2))
+        || unsafe { VISITS != 1 } { return 10; }
+    if !(search.binary_search_by_key(&Rank {order:0,noise:2}, rank) is Result.Err(0))
+        || !(search.binary_search_by_key(&Rank {order:5,noise:3}, rank) is Result.Err(2))
+        || !(search.binary_search_by_key(&Rank {order:9,noise:4}, rank) is Result.Err(4)) { return 11; }
+    let mut left: Deque<Rank> = Deque.new();
+    let mut right: Deque<Rank> = Deque.new();
+    left.push_back(Rank { order:1, noise:9 });
+    right.push_back(Rank { order:1, noise:3 });
+    if !(left.cmp(&right) is Ordering.Equal) { return 12; }
+    left.push_back(Rank { order:3, noise:8 });
+    if !(right.cmp(&left) is Ordering.Less) { return 13; }
+    right.push_back(Rank { order:2, noise:17 });
+    if !(left.cmp(&right) is Ordering.Greater) { return 14; }
     73
 }
 "#;
