@@ -1322,7 +1322,7 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     }
     let ty = state.resolve_generic_witness(&ty)?;
     let plan = crate::drop_plan::build(&state.module, &ty).map_err(|message| {
-        InterpreterError::Panic {
+        InterpreterError::InvalidOperand {
             message: format!(
                 "{message} for {} in {}",
                 state.module.display_type_ref(&ty),

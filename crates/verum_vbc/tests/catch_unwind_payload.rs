@@ -29,8 +29,8 @@ fn compile(source: &str) -> Result<VbcModule, String> {
         .map_err(|e| format!("{e:?}"))
 }
 
-fn run(module: VbcModule) -> (Interpreter, Value) {
-    let id = module
+fn probe_entry(module: &VbcModule) -> verum_vbc::module::FunctionId {
+    module
         .functions
         .iter()
         .find(|fd| {
@@ -39,7 +39,11 @@ fn run(module: VbcModule) -> (Interpreter, Value) {
                 .is_some_and(|name| name == "probe" || name.ends_with(".probe"))
         })
         .expect("probe")
-        .id;
+        .id
+}
+
+fn run(module: VbcModule) -> (Interpreter, Value) {
+    let id = probe_entry(&module);
     let mut interpreter = Interpreter::new(Arc::new(module));
     let result = interpreter
         .execute_function(id)
@@ -184,6 +188,28 @@ fn inline_handler_does_not_catch_nonpanic_runtime_faults() {
 
 #[test]
 fn inner_catch_does_not_replace_the_later_outer_panic_message() {
+    let module = public_panic::program(r#"
+        module app.nested;
+        mount core.base.panic.{PanicInfo, catch_unwind};
+        fn probe() -> Result<Int, PanicInfo> {
+            catch_unwind(|| {
+                let inner = catch_unwind(|| { panic("inner message"); 0 });
+                panic("outer message"); 0
+            })
+        }
+    "#);
+    let (_interpreter, result) = run(module);
+    let error = caught_error(result);
+    // SAFETY: the caught error is a two-field record and field zero is Text.
+    unsafe {
+        let message = *(error.as_ptr::<u8>().add(heap::OBJECT_HEADER_SIZE) as *const Value);
+        let (bytes, len) = heap::text_record_payload(message.as_ptr()).expect("Text");
+        assert_eq!(std::slice::from_raw_parts(bytes, len), b"outer message");
+    }
+}
+
+#[test]
+fn an_unlinked_destructor_declaration_cannot_be_caught_as_a_user_panic() {
     let text = source(
         "core.base.panic",
         "PanicInfo",
@@ -192,14 +218,12 @@ fn inner_catch_does_not_replace_the_later_outer_panic_message() {
         panic("outer message"); 0
     })"#,
     );
-    let (_interpreter, result) = run(compile(&text).expect("compile nested catches"));
-    let error = caught_error(result);
-    // SAFETY: the caught error is a two-field record and field zero is Text.
-    unsafe {
-        let message = *(error.as_ptr::<u8>().add(heap::OBJECT_HEADER_SIZE) as *const Value);
-        let (bytes, len) = heap::text_record_payload(message.as_ptr()).expect("Text");
-        assert_eq!(std::slice::from_raw_parts(bytes, len), b"outer message");
-    }
+    let module = compile(&text).expect("standalone module omits the Result definition");
+    let entry = probe_entry(&module);
+    assert!(module.get_type(verum_vbc::TypeId::RESULT).is_none());
+    let error = Interpreter::new(module.into()).execute_function(entry).unwrap_err();
+    assert!(matches!(error, heap::InterpreterError::InvalidOperand { ref message }
+        if message.contains("typed destruction has no descriptor") && message.contains("Result")), "{error:?}");
 }
 
 #[test]
