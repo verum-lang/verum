@@ -28,7 +28,7 @@ fn probe_index() -> Int {
 #[test]
 fn ordered_comparisons_borrow_the_original_adjacent_elements() {
     let probe = r#"
-type OwnedKey is { major: Int, minor: Int };
+type affine OwnedKey is { major: Int, minor: Int };
 implement Drop for OwnedKey { fn drop(&mut self) {} }
 
 fn by_major(left: &OwnedKey, right: &OwnedKey) -> Ordering {
@@ -62,4 +62,55 @@ fn probe_sorted() -> Int {
         "collections/deque.vr", probe, &["deque_operations.symbols"],
     );
     joined_task::check_both_images(module, "core.collections.deque.probe_sorted", 73);
+}
+
+#[test]
+fn extraction_preserves_affine_elements_across_wraparound_and_predicate_failure() {
+    let probe = r#"
+static mut RELEASED: Int = 0;
+static mut VISITED: Int = 0;
+type affine Element is { id: Int };
+implement Drop for Element {
+    fn drop(&mut self) { unsafe { RELEASED += 1 << (2 * self.id); } }
+}
+fn fail_on_three(item: &Element) -> Bool {
+    unsafe { VISITED = VISITED * 10 + item.id; }
+    if item.id == 3 { throw 37; }
+    item.id == 2
+}
+fn evens(item: &Element) -> Bool {
+    unsafe { VISITED = VISITED * 10 + item.id; }
+    item.id % 2 == 0
+}
+
+fn probe_extraction() -> Int {
+    {
+        let mut ring: Deque<Element> = Deque.with_capacity(4);
+        if ring.extract_if(evens).len() != 0 { return 1; }
+        ring.push_back(Element { id: 0 });
+        ring.pop_front();
+        unsafe { RELEASED = 0; }
+        for i in range(1, 5) { ring.push_back(Element { id: i }); }
+        let code = try { ring.extract_if(fail_on_three); 0 } recover |code| { code };
+        if code != 37 || unsafe { VISITED != 123 || RELEASED != 0 } { return 2; }
+        if ring.len() != 4 || ring.index(0).id != 1 || ring.index(1).id != 2
+            || ring.index(2).id != 3 || ring.index(3).id != 4 { return 3; }
+        unsafe { VISITED = 0; }
+        let removed = ring.extract_if(evens);
+        if unsafe { VISITED != 1234 || RELEASED != 0 } { return 4; }
+        if removed.len() != 2 || removed.index(0).id != 2 || removed.index(1).id != 4
+            || ring.len() != 2 || ring.index(0).id != 1 || ring.index(1).id != 3 { return 5; }
+        if ring.extract_if(evens).len() != 0 { return 6; }
+        let rest = ring.extract_if(|item| true);
+        if !ring.is_empty() || rest.len() != 2 || rest.index(0).id != 1
+            || rest.index(1).id != 3 { return 7; }
+    }
+    if unsafe { RELEASED != 340 } { return 8; }
+    73
+}
+"#;
+    let module = joined_task::module_with_rosters(
+        "collections/deque.vr", probe, &["deque_operations.symbols"],
+    );
+    joined_task::check_both_images(module, "core.collections.deque.probe_extraction", 73);
 }
