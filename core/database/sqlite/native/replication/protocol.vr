@@ -84,6 +84,18 @@ public type RequestFrames is {
     max_frames: Int,
 }
 
+implement Hello {
+    public fn new(replica_id: Text, last_known_position: Int64, role_request: ReplicationRole, proto_version: Int) -> Hello {
+        Hello { replica_id, last_known_position, role_request, proto_version }
+    }
+}
+
+implement RequestFrames {
+    public fn new(since_position: Int64, max_frames: Int) -> RequestFrames {
+        RequestFrames { since_position, max_frames }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Ack
 // -----------------------------------------------------------------------------

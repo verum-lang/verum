@@ -20,6 +20,7 @@ module core.database.sqlite.native.replication.frame;
 mount base.{Text, Bool};
 mount collections.List;
 
+@derive(Clone)
 public type ReplicationFrameHeader is {
     /// Page number this frame writes.
     page_no: Int,
@@ -33,6 +34,12 @@ public type ReplicationFrameHeader is {
     /// FNV-1a / SQLite running checksum.
     checksum1: Int,
     checksum2: Int,
+}
+
+implement ReplicationFrameHeader {
+    public fn new(page_no: Int, db_size_after: Int, salt1: Int, salt2: Int, checksum1: Int, checksum2: Int) -> ReplicationFrameHeader {
+        ReplicationFrameHeader { page_no, db_size_after, salt1, salt2, checksum1, checksum2 }
+    }
 }
 
 public type WalFrameRecord is {
@@ -56,6 +63,9 @@ public fn frame_record(epoch: Int64, seq: Int64, header: ReplicationFrameHeader,
 }
 
 implement WalFrameRecord {
+    public fn epoch(&self) -> Int64 { self.epoch }
+    public fn page_no(&self) -> Int { self.header.page_no }
+    public fn payload(&self) -> &[Byte] { self.payload.as_slice() }
     public fn is_commit(&self) -> Bool { self.header.db_size_after > 0 }
     public fn payload_len(&self) -> Int { self.payload.len() }
 }
@@ -89,22 +99,34 @@ public fn frame_position(f: &WalFrameRecord) -> Int64 {
 
 public type FrameBatch is {
     frames: List<WalFrameRecord>,
-    /// True ⇒ the last frame in the batch is a commit boundary.
-    /// Replica uses this to atomically swap state.
-    ends_at_commit: Bool,
 }
 
 public fn batch_empty() -> FrameBatch {
-    FrameBatch { frames: List.new(), ends_at_commit: false }
+    FrameBatch { frames: List.new() }
 }
 
 implement FrameBatch {
     public fn frame_count(&self) -> Int { self.frames.len() }
 
+    public fn ends_at_commit(&self) -> Bool {
+        let n = self.frames.len();
+        n > 0 && self.frames[n - 1].is_commit()
+    }
+
+    public(in core.database.sqlite.native.replication) fn frame_at(&self, index: Int) -> &WalFrameRecord {
+        &self.frames[index]
+    }
+
+    public(in core.database.sqlite.native.replication) fn discard_through(&mut self, position: Int64) {
+        let mut count = 0;
+        while count < self.frames.len() && frame_position(&self.frames[count]) <= position { count += 1; }
+        if count > 0 {
+            let _ = self.frames.drain(0, count);
+        }
+    }
+
     public fn append(&mut self, f: WalFrameRecord) {
-        let was_commit = f.is_commit();
         self.frames.push(f);
-        self.ends_at_commit = was_commit;
     }
 
     public fn last_position(&self) -> Maybe<Int64> {
