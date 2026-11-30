@@ -110,6 +110,28 @@ public fn in_memory_shm() -> InMemoryShm {
     }
 }
 
+fn map_region(regions: &mut Map<Int, List<Byte>>, region_index: Int, extend: Bool)
+    -> Result<List<Byte>, VfsError>
+{
+    if let Maybe.Some(region) = regions.get(region_index) {
+        return Result.Ok(region);
+    }
+    if !extend {
+        return Result.Err(VfsError {
+            kind: NotFound,
+            message: "shm region not present (extend=false)",
+        });
+    }
+    let mut zeros: List<Byte> = List.with_capacity(SHM_REGION_SIZE);
+    let mut i: Int = 0;
+    while i < SHM_REGION_SIZE {
+        zeros.push(0 as Byte);
+        i = i + 1;
+    }
+    let _ = regions.insert(region_index, zeros.clone());
+    Result.Ok(zeros)
+}
+
 implement ShmSegment for InMemoryShm {
     fn map(&mut self, region_index: Int, size: Int, extend: Bool)
         -> Result<List<Byte>, VfsError>
@@ -123,23 +145,7 @@ implement ShmSegment for InMemoryShm {
         if self.deleted {
             return Result.Err(VfsError { kind: Closed, message: "shm deleted" });
         }
-        if let Some(region) = self.regions.get(region_index) {
-            return Result.Ok(region);
-        }
-        if !extend {
-            return Result.Err(VfsError {
-                kind: NotFound,
-                message: "shm region not present (extend=false)",
-            });
-        }
-        let mut zeros: List<Byte> = List.new();
-        let mut i: Int = 0;
-        while i < size {
-            zeros.push(0 as Byte);
-            i = i + 1;
-        }
-        let _ = self.regions.insert(region_index, zeros);
-        Result.Ok(self.regions.get(region_index))
+        map_region(&mut self.regions, region_index, extend)
     }
 
     fn lock(&mut self, start: Int, count: Int, flags: ShmLockFlags)
@@ -286,23 +292,7 @@ implement ShmSegment for MappedFileShm {
         if self.deleted {
             return Result.Err(VfsError { kind: Closed, message: "shm deleted" });
         }
-        if let Some(region) = self.regions.get(region_index) {
-            return Result.Ok(region);
-        }
-        if !extend {
-            return Result.Err(VfsError {
-                kind: NotFound,
-                message: "shm region not present (extend=false)",
-            });
-        }
-        let mut zeros: List<Byte> = List.with_capacity(size);
-        let mut i: Int = 0;
-        while i < size {
-            zeros.push(0 as Byte);
-            i = i + 1;
-        }
-        let _ = self.regions.insert(region_index, zeros);
-        Result.Ok(self.regions.get(region_index))
+        map_region(&mut self.regions, region_index, extend)
     }
 
     fn lock(&mut self, start: Int, count: Int, flags: ShmLockFlags)
