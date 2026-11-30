@@ -1,0 +1,47 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: encoding, json, jsonb, duplicate_keys
+// @expected-exit: 0
+
+module strict_value_keys;
+mount core.base.result.Result;
+mount core.encoding.json.JsonValue;
+mount core.encoding.jsonb.{JsonbError, encode_value};
+mount core.encoding.value.{Value, ConvertError, to_json, to_json_lossy};
+
+fn duplicate() -> Value {
+    Value.map([("clé", Value.int_(1)), ("between", Value.int_(9)), ("clé", Value.int_(2))])
+}
+
+fn reports_key(input: &Value) -> Bool {
+    match to_json(input) {
+        Result.Err(ConvertError.CeDuplicateMapKey(key)) => key == "clé",
+        _ => false,
+    }
+}
+
+fn probe_nested_duplicate() -> Int {
+    let nested = Value.array([Value.map([("inside", duplicate())])]);
+    if !reports_key(&nested) || !reports_key(&duplicate()) { return 0; }
+    let invalid = Value.map([("clé", Value.int_(1)), ("clé", Value.bytes([0_u8]))]);
+    if !reports_key(&invalid) { return 0; }
+    match encode_value(&nested) {
+        Result.Err(JsonbError.JbeBadValue(ConvertError.CeDuplicateMapKey(key))) if key == "clé" => 1,
+        _ => 0,
+    }
+}
+
+fn probe_lossy_and_unique() -> Int {
+    let lossy = match to_json_lossy(&duplicate()) { JsonValue.JsonObject(entries) => entries, _ => return 0 };
+    if lossy.len() != 2 || !(lossy.get("clé") is Maybe.Some(JsonValue.JsonInt(2))) { return 0; }
+    let input = Value.map([("x", Value.int_(1)), ("y", Value.int_(2))]);
+    let unique = match to_json(&input) { Result.Ok(JsonValue.JsonObject(entries)) => entries, _ => return 0 };
+    if unique.len() == 2 && unique.get("x") is Maybe.Some(JsonValue.JsonInt(1)) &&
+        unique.get("y") is Maybe.Some(JsonValue.JsonInt(2)) { 1 } else { 0 }
+}
+
+fn main() {
+    assert_eq(probe_nested_duplicate(), 1);
+    assert_eq(probe_lossy_and_unique(), 1);
+}

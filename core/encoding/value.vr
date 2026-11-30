@@ -72,7 +72,7 @@
 module core.encoding.value;
 
 mount core.collections.list.{List};
-mount core.collections.map.Map;
+mount core.collections.map.{Map, MapEntry};
 mount core.encoding.hex.encode as encode_hex;
 
 mount core.encoding.json.{JsonValue,
@@ -105,6 +105,7 @@ public type ConvertError is
     | CeIntegerOutOfRange { value: Int, target: Text }
     | CeBytesNotUuid(Int)                    // wrong length for VUuid (need 16)
     | CeBytesNotDecimal(Int)                 // wrong length for VDecimal (need 16)
+    | CeDuplicateMapKey(Text)
     | CeMapKeyNotText                        // CBOR/BSON map key wasn't a Text
     | CeExtensionUnsupported(Int);
 
@@ -115,6 +116,7 @@ implement Display for ConvertError {
             CeIntegerOutOfRange { value, target } => f.write_str(f"Value: integer {value} out of range for `{target}`".as_str()),
             CeBytesNotUuid(n)                 => f.write_str(f"Value: VUuid expects 16 bytes, got {n}".as_str()),
             CeBytesNotDecimal(n)              => f.write_str(f"Value: VDecimal expects 16 bytes, got {n}".as_str()),
+            CeDuplicateMapKey(key)            => f.write_str(f"Value: duplicate JSON object key {key}".as_str()),
             CeMapKeyNotText                   => f.write_str("Value: map key was not a Text"),
             CeExtensionUnsupported(t)         => f.write_str(f"Value: extension tag {t} not supported by target".as_str()),
         }
@@ -128,6 +130,7 @@ implement Debug for ConvertError {
             CeIntegerOutOfRange { value, target } => f.write_str(f"CeIntegerOutOfRange {{ value: {value}, target: \"{target}\" }}".as_str()),
             CeBytesNotUuid(n)                 => f.write_str(f"CeBytesNotUuid({n})".as_str()),
             CeBytesNotDecimal(n)              => f.write_str(f"CeBytesNotDecimal({n})".as_str()),
+            CeDuplicateMapKey(key)            => f.write_str(f"CeDuplicateMapKey({key})".as_str()),
             CeMapKeyNotText                   => f.write_str("CeMapKeyNotText"),
             CeExtensionUnsupported(t)         => f.write_str(f"CeExtensionUnsupported({t})".as_str()),
         }
@@ -142,6 +145,7 @@ implement PartialEq for ConvertError {
              CeIntegerOutOfRange { value: vb, target: tb })                    => va == vb && ta == tb,
             (CeBytesNotUuid(a),               CeBytesNotUuid(b))               => a == b,
             (CeBytesNotDecimal(a),            CeBytesNotDecimal(b))            => a == b,
+            (CeDuplicateMapKey(a), CeDuplicateMapKey(b)) => a == b,
             (CeMapKeyNotText,                 CeMapKeyNotText)                 => true,
             (CeExtensionUnsupported(a),       CeExtensionUnsupported(b))       => a == b,
             _                                                                  => false,
@@ -305,7 +309,8 @@ public fn from_json(v: &JsonValue) -> Value {
     }
 }
 
-/// Convert a `Value` to `JsonValue`. Variants outside the JSON
+/// Convert a `Value` to `JsonValue`. Repeated map keys return
+/// `CeDuplicateMapKey` with the conflicting name. Variants outside the JSON
 /// subset (VBytes / VTimestamp / VUuid / VDecimal / VExtension)
 /// produce `CeUnsupportedVariant`. `VBytes` could be base64-encoded
 /// to a JsonString — but doing so silently is the wrong default
@@ -332,7 +337,10 @@ public fn to_json(v: &Value) -> Result<JsonValue, ConvertError> {
             let mut i: Int = 0;
             while i < m.len() as Int {
                 let pair = &m[i];
-                obj.insert(pair.0.clone(), to_json(&pair.1)?);
+                match obj.entry(pair.0.clone()) {
+                    MapEntry.Occupied(_) => return Result.Err(CeDuplicateMapKey(pair.0.clone())),
+                    MapEntry.Vacant(slot) => { let _ = slot.insert(to_json(&pair.1)?); },
+                }
                 i = i + 1;
             }
             Result.Ok(JsonObject(obj))
