@@ -25059,7 +25059,8 @@ impl VbcCodegen {
         //      the module-qualified key only (fresh id), leaving the
         //      simple binding untouched.
         let reserved = qualified_key.as_ref()
-            .and_then(|key| self.type_name_to_id.get(key)).copied();
+            .and_then(|key| self.type_name_to_id.get(key)).copied()
+            .filter(|id| ty.permits_reserved_collection_id(*id, &name_str, source_owner));
         let (new_id, owns_simple_key) = if let Some(id) = canonical_id {
             // Primitive impl carriers and the exact runtime record declaration
             // retain their ABI identity; same-name foreign types stay independent.
@@ -25083,6 +25084,14 @@ impl VbcCodegen {
                             // registration would be unreachable anyway.
                             None => return,
                         }
+                    } else if !ty.permits_reserved_collection_id(existing_id, &name_str, source_owner) {
+                        let local = self.alloc_user_type_id();
+                        let owns = source_owner.is_some_and(|owner|
+                            verum_common::well_known_types::WellKnownType::from_declaration(&name_str, owner).is_some());
+                        if owns {
+                            self.type_name_to_id.insert(name_str.clone(), local);
+                        }
+                        (local, owns)
                     } else if existing_id.is_smart_pointer() || existing_id == TypeId::DEQUE
                         || TypeId::from_well_known_scalar_name(&name_str) == Some(existing_id)
                     {

@@ -440,11 +440,14 @@ impl VbcCodegen {
         if let Some(selected) = self.source_glob_type_id(&name, owner) {
             return selected.is_some();
         }
-        self.nominal_type_id_in_scope(&name, owner).is_some_and(|id| id.is_builtin()
-            || (id.well_known_name() == Some(name.as_str())
-                && (self.is_builtin_ctor_collection(&name)
-                    || verum_common::well_known_types::BUILTIN_VARIANT_CARRIERS
-                        .iter().any(|(parent, _)| *parent == name))))
+        self.nominal_type_id_in_scope(&name, owner).is_some_and(|id| {
+            id.is_builtin()
+                || self.declared_runtime_carrier(id).is_some_and(|carrier|
+                    carrier.matches(&name) && carrier.has_builtin_constructor_intercept())
+                || (id.well_known_name() == Some(name.as_str())
+                    && verum_common::well_known_types::BUILTIN_VARIANT_CARRIERS
+                        .iter().any(|(parent, _)| *parent == name))
+        })
     }
 
     fn source_value_binders(function: &FunctionDecl) -> std::collections::HashSet<String> {
