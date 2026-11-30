@@ -1,0 +1,25 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+mount core.base.data.Data;
+mount core.collections.list.List;
+mount core.collections.map.Map;
+
+fn main() {
+    let quoted = Data.Text("a\"b\nc");
+    assert_eq(quoted.to_string(), "a\"b\nc");
+    assert_eq(quoted.to_json(), "\"a\\\"b\\nc\"");
+    assert_eq(Data.Bool(true).to_string(), "true");
+    assert_eq(Data.Bool(false).to_json(), "false");
+    let values: List<Data> = [Data.Null, Data.Bool(true), quoted];
+    let array = Data.Array(values);
+    assert_eq(array.to_json(), "[null, true, \"a\\\"b\\nc\"]");
+    assert_eq(array.to_string(), array.to_json());
+    let empty: List<Data> = [];
+    assert_eq(Data.Array(empty).to_json(), "[]");
+    let mut fields: Map<Text, Data> = Map.new();
+    fields.insert("a\"", array);
+    assert_eq(Data.Object(fields).to_json(), "{\"a\\\"\": [null, true, \"a\\\"b\\nc\"]}");
+}
