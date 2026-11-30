@@ -1282,7 +1282,7 @@ implement<T> Deque<T> {
     }
 
     /// Apply a function to each element, accumulating a result from left to right.
-    public fn fold<U>(&self, init: U, f: fn(U, &T) -> U) -> U {
+    public fn fold<U, F: fn(U, &T) -> U>(&self, init: U, f: F) -> U {
         let mut acc = init;
         for i in range(0, self.len) {
             let item: &T = self.index(i);

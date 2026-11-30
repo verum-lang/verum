@@ -243,6 +243,76 @@ fn probe_exemplars()->Int {
 }
 
 #[test]
+fn callbacks_preserve_the_original_slots_and_a_borrowed_accumulator() {
+    let probe = r#"
+type Sample is { number:Int, selected:&Int };
+static mut copies:Int = 0;
+static mut visits:Int = 0;
+static mut releases:Int = 0;
+type affine Count is { total:Int };
+implement Drop for Count {
+    fn drop(&mut self) { unsafe { releases+=1; } }
+}
+fn accumulate(mut acc:Count, s:&Sample)->Count { acc.total+=s.number; acc }
+implement Clone for Sample {
+    fn clone(&self)->Self {
+        unsafe { copies += 1; }
+        Sample { number:self.number, selected:&self.number }
+    }
+}
+fn keep(s:&Sample)->Bool {
+    unsafe { visits = visits*10+s.number; }
+    s.number!=2
+}
+fn marker(s:&Sample)->&Int { &s.number }
+fn odd(s:&Sample)->Maybe<&Int> {
+    if s.number%2==1 { Maybe.Some(&s.number) } else { Maybe.None }
+}
+fn pair(s:&Sample)->List<&Int> { [&s.number,s.selected] }
+fn latest(previous:&Int, s:&Sample)->&Int {
+    if *previous<s.number { &s.number } else { previous }
+}
+fn probe_callbacks()->Int {
+    let live = 7;
+    let start = 0;
+    let mut q:Deque<Sample> = Deque.new();
+    if *q.fold(&start, latest)!=0 { return 1; }
+    q.push_back(Sample {number:1, selected:&live});
+    q.push_back(Sample {number:2, selected:&live});
+    q.push_back(Sample {number:3, selected:&live});
+    let chosen = q.filter(keep);
+    if chosen.len()!=2 || *chosen.index(1).selected!=3
+        || unsafe { copies!=2 || visits!=123 } { return 2; }
+    unsafe { visits=0; }
+    let (yes, no) = q.partition(keep);
+    if yes.len()!=2 || no.len()!=1 || *yes.index(0).selected!=1
+        || *no.index(0).selected!=2 || unsafe { copies!=5 || visits!=123 } { return 3; }
+    let mapped:Deque<&Int> = q.map(marker);
+    let filtered:Deque<&Int> = q.filter_map(odd);
+    if mapped.len()!=3 || **mapped.index(1)!=2
+        || filtered.len()!=2 || **filtered.index(1)!=3 { return 4; }
+    let flat:Deque<&Int> = q.flat_map(pair);
+    if flat.len()!=6 || **flat.index(4)!=3 || **flat.index(5)!=live { return 5; }
+    if *q.fold(&start,latest)!=3 || *q.fold(&live,latest)!=live { return 6; }
+    let ptr=&live;
+    let joined = q.intersperse_with(|| Sample { number:9, selected:ptr });
+    if joined.len()!=5 || *joined.index(0).selected!=1 || *joined.index(1).selected!=live
+        || joined.index(3).number!=9 || unsafe { copies!=8 } { return 7; }
+    {
+        let count = q.fold(Count {total:0},accumulate);
+        if count.total!=6 || unsafe { releases!=0 } { return 8; }
+    }
+    if unsafe { releases!=1 } { return 9; }
+    73
+}
+"#;
+    let module = joined_task::module_with_rosters(
+        "collections/deque.vr", probe, &["deque_operations.symbols"],
+    );
+    joined_task::check_both_images(module, "core.collections.deque.probe_callbacks", 73);
+}
+
+#[test]
 fn deduplication_preserves_the_ring_when_a_key_throws_and_drops_each_duplicate_once() {
     let probe = r#"
 static mut CALLS: Int = 0;

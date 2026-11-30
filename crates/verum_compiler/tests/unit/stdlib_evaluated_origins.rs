@@ -64,6 +64,35 @@ fn cloning_a_borrowed_deque_element_retains_its_owner() {
 }
 
 #[test]
+fn deque_callbacks_retain_loans_from_the_receiver_seed_and_capture() {
+    let session = crate::Session::new(crate::CompilerOptions::default());
+    let (registry, phase) = release_stdlib_graph(&session);
+    let check = |body: &str| {
+        let source = format!("module bounded_deque;
+            mount core.collections.deque.Deque;
+            type Item is {{ number:Int }};
+            fn marker(item:&Item)->&Int {{ &item.number }}
+            fn latest(prev:&Int,item:&Item)->&Int {{ if *prev>item.number {{prev}} else {{&item.number}} }}
+            {body}");
+        let module = Parser::new(&source).parse_module().unwrap();
+        check_source_module(&mut phase.configured_checker(), "bounded_deque", &module, &registry)
+    };
+    check("fn keep(q:&Deque<Item>, seed:&Int)->&Int { q.fold(seed,latest) }")
+        .expect("the selected reference can come from either input");
+    check("fn keep(q:&Deque<Item>, capture:&Int)->Deque<&Int> { q.map(|item| capture) }")
+        .expect("the returned deque can retain the incoming captured loan");
+    for (body, short) in [
+        ("fn bad(q:&Deque<Item>)->&Int { let local=73; q.fold(&local,latest) }", "local"),
+        ("fn bad(q:Deque<Item>)->Deque<&Int> { q.map(marker) }", "q"),
+        ("fn bad(q:&Deque<Item>)->Deque<&Int> { let local=73; let p=&local; q.map(|item| p) }", "local"),
+    ] {
+        let errors = check(body).expect_err("the callback can retain this source");
+        assert!(errors.iter().any(|error| error.code() == Some("E312") && error.message().contains(short)),
+            "{body}: {errors:#?}");
+    }
+}
+
+#[test]
 fn owned_iteration_transfers_element_loans_to_the_destination() {
     let session = crate::Session::new(crate::CompilerOptions::default());
     let (registry, phase) = release_stdlib_graph(&session);
