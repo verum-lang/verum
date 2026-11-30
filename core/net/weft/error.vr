@@ -22,6 +22,12 @@ mount core.net.weft.response_ext.{
 /// errors the handler didn't anticipate.
 public type IntoResponse is protocol {
     fn into_response(self) -> Response;
+
+    /// Render a domain response at the router boundary. Framework errors retain
+    /// their classification for callers that inspect the result of dispatch.
+    fn into_route_result(self) -> Result<Response, WeftError> {
+        Result.Ok(self.into_response())
+    }
 };
 
 implement IntoResponse for Response {
@@ -190,6 +196,8 @@ implement WeftError {
 }
 
 implement IntoResponse for WeftError {
+    fn into_route_result(self) -> Result<Response, WeftError> { Result.Err(self) }
+
     fn into_response(self) -> Response {
         let status = self.status();
         let msg = self.public_message();

@@ -10,7 +10,7 @@
 mount core.net.http.{Method, Response, Headers};
 mount core.collections.list.{List};
 mount core.net.weft.handler.{WeftRequest, Handler};
-mount core.net.weft.router.{Router};
+mount core.net.weft.router.{Router, RouteHandler};
 mount core.net.weft.error.{WeftError};
 mount core.net.weft.response_ext.{resp_ok};
 
@@ -35,7 +35,7 @@ fn typecheck_router_build() -> Router {
         .fallback(Noop.new())
 }
 
-fn typecheck_router_match(r: &Router, req: &mut WeftRequest) -> Maybe<&Heap<dyn Handler>> {
+fn typecheck_router_match(r: &Router, req: &mut WeftRequest) -> Maybe<&RouteHandler> {
     r.match_request(req)
 }
 
