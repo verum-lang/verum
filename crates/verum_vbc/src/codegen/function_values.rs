@@ -148,4 +148,59 @@ impl VbcCodegen {
             || function.type_param_ids.iter().any(|id| bindings.get(*id).is_none()) { return None; }
         bindings.apply(signature).ok()
     }
+
+    /// Match the callback's bound and the selected function item in their
+    /// own declaration scopes. Each may determine arguments of the other,
+    /// but only a type already in the caller's scope can cross between them.
+    pub(super) fn named_callback_signature(
+        &self, function: &FunctionInfo, slot: usize, operand: &Expr,
+        bindings: &mut crate::mono::TypeSubstitution,
+    ) -> Option<TypeRef> {
+        use super::constructor_types::fully_bound;
+        use crate::mono::TypeSubstitution;
+
+        let operand = Self::normalized_place(operand);
+        if !matches!(operand.kind, ExprKind::Path(_) | ExprKind::Field { .. }) { return None; }
+        let bound = self.callable_parameter_bound(function, slot)?;
+        let item = self.selected_function_value(operand).ok()??;
+        if item.type_param_ids.is_empty() { return None; }
+        let signature = item.callable_signature.as_ref()?;
+        let mut required = bindings.clone();
+        let mut supplied = TypeSubstitution::empty();
+        let mut budget = crate::types::MAX_TYPE_REF_NODES;
+        loop {
+            let before = (required.len(), supplied.len());
+            let mut pending = List::from_iter([(bound, signature)]);
+            while let Some((wanted, declared)) = pending.pop() {
+                budget = budget.checked_sub(1)?;
+                if fully_bound(wanted, &required) {
+                    let known = required.apply(wanted).ok()?;
+                    self.bind_source_declaration(declared, &known, &mut supplied).then_some(())?;
+                } else if fully_bound(declared, &supplied) {
+                    let known = supplied.apply(declared).ok()?;
+                    self.bind_source_declaration(wanted, &known, &mut required).then_some(())?;
+                } else if std::mem::discriminant(wanted) == std::mem::discriminant(declared)
+                    && !matches!(wanted, TypeRef::Dynamic(_) | TypeRef::Rank2Function { .. })
+                {
+                    // Local binders inside dyn and rank-2 declarations are rigid.
+                    // A completed outer declaration is checked as a whole below.
+                    let mut left = List::new();
+                    let mut right = List::new();
+                    wanted.for_each_child(|part| left.push(part));
+                    declared.for_each_child(|part| right.push(part));
+                    if left.len() != right.len() { return None; }
+                    pending.extend(left.into_iter().zip(right));
+                }
+            }
+            if item.type_param_ids.iter().all(|id| supplied.get(*id).is_some())
+                && fully_bound(signature, &supplied)
+            {
+                let actual = supplied.apply(signature).ok()?;
+                self.bind_source_declaration(bound, &actual, &mut required).then_some(())?;
+                *bindings = required;
+                return Some(actual);
+            }
+            if before == (required.len(), supplied.len()) { return None; }
+        }
+    }
 }

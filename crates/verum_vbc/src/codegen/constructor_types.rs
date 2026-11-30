@@ -648,6 +648,7 @@ impl VbcCodegen {
     /// parameters supply both constructor context and argument adaptations.
     pub(super) fn contextual_call_parameters(
         &self, info: &FunctionInfo, explicit: &[verum_ast::ty::GenericArg], operands: &[Expr],
+        receiver: Option<&TypeRef>,
     ) -> CodegenResult<Option<Vec<Option<TypeRef>>>> {
         // Inputs remain authoritative while a body with an inferred result
         // is waiting to compile. A forward call can already borrow its slice.
@@ -675,6 +676,36 @@ impl VbcCodegen {
         }
         let offset = usize::from(info.param_names.first().is_some_and(|name| name == "self")
             && count == operands.len() + 1);
+        let named_callbacks: verum_common::List<_> = operands.iter().enumerate()
+            .filter(|(i, operand)| matches!(Self::normalized_place(operand).kind, ExprKind::Path(_) | ExprKind::Field { .. })
+                && self.callable_parameter_bound(info, i + offset).is_some()
+                && self.selected_function_value(Self::normalized_place(operand)).ok().flatten()
+                    .is_some_and(|item| !item.type_param_ids.is_empty()))
+            .map(|(i, operand)| (i + offset, operand)).collect();
+        if !named_callbacks.is_empty() {
+            if let Some(owner) = receiver {
+                if offset == 0 {
+                    self.bind_static_receiver_declaration(info, owner, &mut bindings);
+                } else if let Some(formal) = parameter(0) {
+                    self.bind_source_declaration(crate::receiver_methods::pointee(formal),
+                        crate::receiver_methods::pointee(owner), &mut bindings);
+                }
+            }
+            // A sibling supplies a caller-side witness regardless of whether
+            // it occurs before or after the named callback in source.
+            for (i, arg) in operands.iter().enumerate() {
+                let slot = i + offset;
+                if let Some(formal) = parameter(slot).filter(|ty| ty.is_generic())
+                    && self.callable_parameter_bound(info, slot).is_none()
+                    && let Some(actual) = self.declared_expression_result(arg, None, 0, 0)
+                {
+                    let mut from_operand = bindings.clone();
+                    if self.bind_declared_operand(info, slot, formal, &actual, &mut from_operand).is_some() {
+                        bindings = from_operand;
+                    }
+                }
+            }
+        }
         for (index, argument) in operands.iter().enumerate() {
             let Some(formal) = parameter(index + offset) else { continue; };
             if !formal.is_generic() { continue; }
@@ -694,6 +725,15 @@ impl VbcCodegen {
                 .ok_or_else(|| invalid("generic slice argument requires its source element declaration"))?;
             self.bind_declared_operand(info, index + offset, formal, &actual, &mut bindings)
                 .ok_or_else(|| invalid("generic slice argument cannot satisfy its selected parameter declaration"))?;
+        }
+        for (slot, operand) in named_callbacks {
+            let mut from_callback = bindings.clone();
+            if let Some(formal) = parameter(slot)
+                && let Some(actual) = self.named_callback_signature(info, slot, operand, &mut from_callback)
+                && self.bind_declared_operand(info, slot, formal, &actual, &mut from_callback).is_some()
+            {
+                bindings = from_callback;
+            }
         }
         Ok((0..count).map(|index| {
             let Some(formal) = parameter(index) else { return Some(None); };
@@ -1292,7 +1332,9 @@ impl VbcCodegen {
         for (index, (formal, argument)) in params.iter().skip(receiver_slots).zip(args).enumerate() {
             let contextual = bindings.apply(formal).ok()?;
             let expected = fully_bound(formal, &bindings).then_some(&contextual);
-            let actual = self.compiled_callable_signature(argument).cloned().or_else(|| {
+            let actual = self.compiled_callable_signature(argument).cloned()
+                .or_else(|| self.named_callback_signature(function, index + receiver_slots, argument, &mut bindings))
+                .or_else(|| {
                 // Reference adaptation belongs to the selected call. Recover
                 // the operand's own declaration before contextual matching.
                 let supplied = matches!(formal, TypeRef::Reference { .. })

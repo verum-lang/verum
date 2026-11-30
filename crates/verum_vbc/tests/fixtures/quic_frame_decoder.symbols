@@ -1,0 +1,12 @@
+mod.vr
+base/mod.vr Maybe Result Text From Byte
+collections/mod.vr List mount:List
+base/protocols.vr Drop Drop#drop
+base/maybe.vr Maybe
+base/result.vr Result Result<T,E>.or_else
+intrinsics/memory.vr slice_len
+collections/list.vr List
+text/text.vr Text Drop@Text.drop
+intrinsics/runtime/text.vr text_release_storage
+encoding/varint.vr VarintError VarintErrorKind quic_decode
+net/quic/frame.vr FrameError AckRange EcnCounts StreamFlags QuicFrame vfail decode_max_data mount:List mount:quic_decode mount:VarintError mount:VarintErrorKind

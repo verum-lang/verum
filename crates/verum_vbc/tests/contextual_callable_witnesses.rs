@@ -44,6 +44,71 @@ fn the_result_of_a_method_does_not_constrain_its_receiver_factory() {
     "#, 73);
 }
 
+const RECOVERY: &str = r#"
+    module callback_scope;
+    type Problem is { code: Int };
+    type Outcome<T, E> is Good(T) | Bad(E);
+    implement<T, E> Outcome<T, E> {
+        fn recover_with<F, O: fn(E) -> Outcome<T, F>>(self, recoverer: O) -> Outcome<T, F> {
+            match self {
+                Outcome.Good(v) => Outcome.Good(v),
+                Outcome.Bad(e) => recoverer(e),
+            }
+        }
+    }
+"#;
+
+#[test]
+fn bound_and_named_function_share_only_their_proven_caller_witnesses() {
+    let source = format!("{RECOVERY}{}", r#"
+        fn widen<X>(old: Problem) -> Outcome<X, Int> { Outcome.Bad(old.code + X.size) }
+        fn measure<T>(value: Outcome<T, Problem>) -> Int {
+            match value.recover_with(widen) {
+                Outcome.Good(_) => 30,
+                Outcome.Bad(count) => count,
+            }
+        }
+        fn recover_with_seed<T, E, F: fn(Problem) -> Outcome<T, E>>(
+            recoverer: F, seed: T,
+        ) -> Outcome<T, E> {
+            recoverer(Problem { code: 12 })
+        }
+        fn probe() -> Int {
+            let good: Outcome<UInt32, Problem> = Outcome.Good(12_u32);
+            let bad: Outcome<Byte, Problem> = Outcome.Bad(Problem { code: 42 });
+            let extra = recover_with_seed(widen, 1_u32);
+            match extra {
+                Outcome.Bad(count) => measure(good) + measure(bad) + count,
+                _ => 0,
+            }
+        }
+    "#);
+    run(&source, 89);
+}
+
+#[test]
+fn named_callbacks_cannot_change_access_or_claim_an_unconstrained_type() {
+    for (generics, argument, output) in [
+        ("X", "&mut Problem", "X"),
+        ("X, Y", "Problem", "X"),
+        ("X", "X", "X"),
+    ] {
+        let source = format!("{RECOVERY}
+            fn inconsistent<{generics}>(value: {argument}) -> Outcome<{output}, Int> {{ Outcome.Bad(2) }}
+            fn probe() -> Int {{
+                let item: Outcome<Byte, Problem> = Outcome.Bad(Problem {{ code: 1 }});
+                let result = item.recover_with(inconsistent);
+                0
+            }}");
+        let ast = verum_fast_parser::Parser::new(&source).parse_module().unwrap();
+        let mut compiler = VbcCodegen::with_config(CodegenConfig::new("callback_scope"));
+        compiler.collect_unit_declarations(&[&ast]).unwrap();
+        let error = compiler.compile_unit_items(&[&ast], ItemFailurePolicy::Strict).unwrap_err();
+        let span = error.span.expect("callback operand");
+        assert_eq!(&source[span.start as usize..span.end as usize], "inconsistent", "{error}");
+    }
+}
+
 #[test]
 fn a_result_only_witness_reaches_both_value_producing_branches() {
     run(r#"

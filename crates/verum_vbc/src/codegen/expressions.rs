@@ -2267,16 +2267,10 @@ impl VbcCodegen {
                 .or(self.ctx.current_return_type_name.as_ref())
                 .and_then(|name| self.type_name_to_type_ref_mono(name)));
         let Some(expected) = expected else { return Vec::new() };
-        let mut bindings = std::collections::BTreeMap::new();
-        bind_generic_free(declared, &expected, &mut bindings);
-        let Some(args) = info.type_param_ids.iter().map(|id|
-            bindings.get(&u32::from(id.0)).cloned()).collect::<Option<Vec<_>>>()
-        else { return Vec::new() };
         let mut substitution = crate::mono::TypeSubstitution::empty();
-        for (&id, ty) in info.type_param_ids.iter().zip(&args) { substitution.bind(id, ty.clone()); }
-        // The shared binder collects candidates; exact equality rules out
-        // inconsistent repeated parameters and erased reference qualifiers.
-        if substitution.apply(declared).is_ok_and(|actual| actual == expected) { args } else { Vec::new() }
+        if !self.bind_source_declaration(declared, &expected, &mut substitution) { return Vec::new(); }
+        info.type_param_ids.iter().map(|id| substitution.get(*id).cloned())
+            .collect::<Option<Vec<_>>>().unwrap_or_default()
     }
 
     /// Compiles a simple (single-segment) path.
@@ -7983,7 +7977,7 @@ impl VbcCodegen {
             // For array element references, compile specially using ArrayToC marshalling
             // For function callbacks, compile using CreateCallback
             let mut arg_results: Vec<Reg> = Vec::with_capacity(args.len());
-            let contexts = self.contextual_call_parameters(func_info, type_args, args)?;
+            let contexts = self.contextual_call_parameters(func_info, type_args, args, None)?;
             self.stage_selected_closure_parameters(func_info, args, type_args);
             for (i, arg) in args.iter().enumerate() {
                 // Check if this argument is an array element reference
@@ -14053,7 +14047,7 @@ impl VbcCodegen {
             let selected = self.registered_receiver_method(owner, "new")
                 .and_then(|name| self.ctx.lookup_qualified_function(&name)).cloned();
             let contextual = selected.as_ref()
-                .map(|info| self.contextual_call_parameters(info, type_args, args)).transpose()?.flatten();
+                .map(|info| self.contextual_call_parameters(info, type_args, args, None)).transpose()?.flatten();
             let expected = contextual.as_ref().and_then(|params| params.first()?.as_ref());
             let inferred = selected.as_ref()
                 .and_then(|info| self.infer_call_instantiation(info.id.0, None, args, type_args));
@@ -16457,7 +16451,7 @@ impl VbcCodegen {
         let args_start = if !args.is_empty() {
             let mut arg_vals: Vec<Reg> = Vec::with_capacity(args.len());
             let contexts = if dynamic.is_none() {
-                resolved_method.as_ref().map(|method| self.contextual_call_parameters(method, type_args, args))
+                resolved_method.as_ref().map(|method| self.contextual_call_parameters(method, type_args, args, receiver_result_declaration.as_ref()))
                     .transpose()?.flatten()
             } else { None };
             for (i, arg) in args.iter().enumerate() {
@@ -18135,7 +18129,7 @@ impl VbcCodegen {
         // Compile arguments
         let args_start = if !args.is_empty() {
             let mut arg_results: Vec<Reg> = Vec::with_capacity(args.len());
-            let contexts = self.contextual_call_parameters(func_info, type_args, args)?;
+            let contexts = self.contextual_call_parameters(func_info, type_args, args, None)?;
             self.stage_selected_closure_parameters(func_info, args, type_args);
             for (i, arg) in args.iter().enumerate() {
                 // **Closure expected-return-type plumbing (#26 residual).**
@@ -33657,7 +33651,7 @@ impl VbcCodegen {
                         expected: func.param_count.min(u8::MAX as usize), found: args.len(), function: func_name,
                     }, expr.span));
                 }
-                let contexts = self.contextual_call_parameters(&func, type_args, args)?;
+                let contexts = self.contextual_call_parameters(&func, type_args, args, None)?;
                 self.stage_selected_closure_parameters(&func, args, type_args);
                 // Arguments are evaluated and handed off in the spawning frame.
                 let mut arg_results: Vec<Reg> = Vec::with_capacity(args.len());
