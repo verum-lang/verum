@@ -1,4 +1,4 @@
-// @test: typecheck-pass
+// @test: run
 // @tier: 0
 // @level: L2
 // @tags: sqlite, iter, step_outcome, cursor, collect
@@ -63,6 +63,21 @@ fn fake_step_row(_id: Int64) -> RawStepOutcome { RawRow }
 fn fake_step_busy(_id: Int64) -> RawStepOutcome { RawBusy }
 fn noop_on_row(_id: Int64) {}
 
+static mut STEP_CALLS: Int = 0;
+static mut ROW_HANDLE: Int64 = 0_i64;
+
+fn one_row_then_done(id: Int64) -> RawStepOutcome {
+    assert_eq(id, 17_i64);
+    unsafe {
+        STEP_CALLS = STEP_CALLS + 1;
+        if STEP_CALLS == 1 { RawRow } else { RawDone }
+    }
+}
+
+fn note_handle(id: Int64) { unsafe { ROW_HANDLE = id; } }
+
+fn unexpected_step(_id: Int64) -> RawStepOutcome { panic("a terminal cursor called step again") }
+
 fn test_cursor_initial_state_ready() {
     let c = cursor_open(7_i64);
     let s = c.current_state();
@@ -74,12 +89,13 @@ fn test_cursor_step_done_terminates() {
     let mut c = cursor_open(1_i64);
     let _ = c.step(fake_step_done);
     assert(c.is_done());
+    assert_eq(outcome_code(&c.step(unexpected_step)), SQLITE_MISUSE);
 }
 
 fn test_cursor_step_row_records() {
     let mut c = cursor_open(1_i64);
     let _ = c.step(fake_step_row);
-    assert_eq(c.rows_returned, 1 as Int64);
+    assert_eq(c.rows_returned(), 1 as Int64);
 }
 
 fn test_cursor_drain_yields_rows() {
@@ -97,7 +113,7 @@ fn test_cursor_drain_yields_rows() {
 fn test_collect_all_records_steps_taken() {
     let mut c = cursor_open(1_i64);
     let stats = collect_all(&mut c, fake_step_done, noop_on_row);
-    assert(stats.steps_taken >= 1_i64);
+    assert(stats.steps_taken() >= 1_i64);
 }
 
 fn test_step_once_with_done_returns_false() {
@@ -107,11 +123,22 @@ fn test_step_once_with_done_returns_false() {
 
 fn test_collect_stats_zero_initial() {
     let s = collect_stats_zero();
-    assert_eq(s.rows_yielded, 0 as Int64);
-    assert_eq(s.busy_count, 0);
+    assert_eq(s.rows_yielded(), 0 as Int64);
+    assert_eq(s.busy_count(), 0);
+}
+
+fn test_collect_delivers_the_statement_handle() {
+    unsafe { STEP_CALLS = 0; ROW_HANDLE = 0_i64; }
+    let mut c = cursor_open(17_i64);
+    let stats = collect_all(&mut c, one_row_then_done, note_handle);
+    assert_eq(stats.rows_yielded(), 1_i64);
+    assert_eq(stats.steps_taken(), 2_i64);
+    assert_eq(stats.busy_count(), 0);
+    unsafe { assert_eq(ROW_HANDLE, 17_i64); }
 }
 
 fn main() {
+    test_collect_delivers_the_statement_handle();
     test_outcome_codes_match_sqlite();
     test_has_row_only_for_row();
     test_is_terminal_for_done_error();

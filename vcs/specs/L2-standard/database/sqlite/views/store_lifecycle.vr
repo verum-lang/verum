@@ -1,5 +1,5 @@
-// @test: typecheck-pass
-// @tier: 0
+// @test: run
+// @tier: all
 // @level: L2
 // @tags: sqlite, views, store
 // @timeout: 5000
@@ -55,12 +55,34 @@ fn test_arity_alias_list() {
 
 fn test_temp_flag() {
     let mut v = view_def_new("tmp".clone(), "SELECT 1".clone());
-    assert(!v.is_temp);
+    assert(!v.is_temp());
     v.set_temp(true);
-    assert(v.is_temp);
+    assert(v.is_temp());
+}
+
+fn test_lookup_owns_its_aliases_and_removal_preserves_order() {
+    let mut store = view_store_new();
+    let mut first = view_def_new("first", "SELECT a");
+    first.add_alias("a");
+    assert(store.add(first, false).is_ok());
+    assert(store.add(view_def_new("middle", "SELECT b"), false).is_ok());
+    assert(store.add(view_def_new("last", "SELECT c"), false).is_ok());
+    assert(store.add(view_def_new("first", "SELECT 2"), true).is_ok());
+    let mut copy = store.lookup("first").expect("first");
+    copy.add_alias("second");
+    assert_eq(copy.arity_or_none().expect("copy aliases"), 2);
+    assert_eq(store.lookup("first").expect("entry").arity_or_none().expect("stored aliases"), 1);
+    assert(store.lookup("absent").is_none());
+    assert(!store.drop_named("absent"));
+    assert(store.drop_named("middle"));
+    let names = store.names();
+    assert_eq(names.len(), 2);
+    assert_eq(names[0], "first");
+    assert_eq(names[1], "last");
 }
 
 fn main() {
+    test_lookup_owns_its_aliases_and_removal_preserves_order();
     test_add_lookup_drop();
     test_duplicate_rejected_unless_if_not_exists();
     test_arity_alias_list();

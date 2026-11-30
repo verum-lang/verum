@@ -23,7 +23,7 @@ module core.database.sqlite.native.iter.cursor;
 mount base.{Bool, Maybe};
 mount collections.List;
 mount core.database.sqlite.native.iter.outcome.{
-    RawStepOutcome, RawRow, RawDone, RawBusy, RawError,
+    RawStepOutcome, RawRow, RawDone, RawBusy, RawError, RawMisuse,
     has_row, is_terminal, is_retriable,
 };
 
@@ -63,6 +63,10 @@ public fn cursor_open(stmt_id: Int64) -> StmtCursor {
 }
 
 implement StmtCursor {
+    public(in core.database.sqlite.native.iter) fn statement_id(&self) -> Int64 { self.stmt_id }
+
+    public fn rows_returned(&self) -> Int64 { self.rows_returned }
+
     public fn current_state(&self) -> CursorState { clone_state(&self.state) }
 
     public fn is_done(&self) -> Bool {
@@ -73,10 +77,11 @@ implement StmtCursor {
     }
 
     /// Drive one step. The supplied closure performs the real work
-    /// (calling into the L4 interpreter) + returns the raw outcome.
+    /// (calling into the L4 interpreter) and returns the raw outcome. A
+    /// terminal cursor rejects another step without calling the host.
     public fn step(&mut self, step_fn: fn(Int64) -> RawStepOutcome) -> RawStepOutcome {
         if self.is_done() {
-            return RawOther(self.stmt_id as Int);
+            return RawMisuse;
         }
         let outcome = (step_fn)(self.stmt_id);
         self.steps_taken = self.steps_taken + 1_i64;
@@ -127,5 +132,3 @@ fn clone_state(s: &CursorState) -> CursorState {
         CsFailed(m)      => CsFailed(m.clone()),
     }
 }
-
-fn RawOther(c: Int) -> RawStepOutcome { core.database.sqlite.native.iter.outcome.RawOther(c) }

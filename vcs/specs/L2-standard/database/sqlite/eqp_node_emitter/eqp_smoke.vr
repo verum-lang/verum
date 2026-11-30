@@ -1,5 +1,5 @@
-// @test: typecheck-pass
-// @tier: 0
+// @test: run
+// @tier: all
 // @level: L2
 // @tags: sqlite, eqp_node_emitter, explain
 // @timeout: 5000
@@ -71,7 +71,8 @@ fn test_max_depth() {
 fn test_render_line_for_root() {
     let mut t = empty_tree();
     t = add(t, new(1, 0, "SCAN t".clone()));
-    let line = render_line(&t, &t.nodes[0]);
+    let root = new(1, 0, "SCAN t");
+    let line = render_line(&t, &root);
     // depth 1 → safe level = 0 → empty prefix
     assert(line == "SCAN t".clone());
 }
@@ -80,7 +81,8 @@ fn test_render_line_for_child_has_prefix() {
     let mut t = empty_tree();
     t = add(t, new(1, 0, "root".clone()));
     t = add(t, new(2, 1, "child".clone()));
-    let line = render_line(&t, &t.nodes[1]);
+    let child = new(2, 1, "child");
+    let line = render_line(&t, &child);
     // depth 2 → safe level = 1 → "|--" prefix + detail
     assert(line == "|--child".clone());
 }

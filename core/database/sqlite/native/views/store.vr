@@ -58,24 +58,19 @@ implement ViewStore {
     public fn count(&self) -> Int { self.views.len() }
 
     public fn add(&mut self, def: ViewDef, if_not_exists: Bool) -> Result<(), ViewStoreError> {
-        if self.lookup_idx(&def.name).is_some() {
+        let name = def.name();
+        if self.lookup_idx(&name).is_some() {
             if if_not_exists { return Result.Ok(()); }
             return Result.Err(VseDuplicateName);
         }
-        self.views.push(clone_def(&def));
+        self.views.push(def);
         Result.Ok(())
     }
 
     public fn drop_named(&mut self, name: &Text) -> Bool {
         match self.lookup_idx(name) {
             Maybe.Some(i) => {
-                let mut new_views: List<ViewDef> = List.new();
-                let mut k: Int = 0;
-                while k < self.views.len() {
-                    if k != i { new_views.push(clone_def(&self.views[k])); }
-                    k = k + 1;
-                }
-                self.views = new_views;
+                let _ = self.views.remove(i);
                 true
             }
             Maybe.None => false,
@@ -84,7 +79,7 @@ implement ViewStore {
 
     public fn lookup(&self, name: &Text) -> Maybe<ViewDef> {
         match self.lookup_idx(name) {
-            Maybe.Some(i) => Maybe.Some(clone_def(&self.views[i])),
+            Maybe.Some(i) => Maybe.Some(self.views[i].clone()),
             Maybe.None    => Maybe.None,
         }
     }
@@ -92,7 +87,7 @@ implement ViewStore {
     fn lookup_idx(&self, name: &Text) -> Maybe<Int> {
         let mut i: Int = 0;
         while i < self.views.len() {
-            if self.views[i].name == name { return Maybe.Some(i); }
+            if self.views[i].has_name(name) { return Maybe.Some(i); }
             i = i + 1;
         }
         Maybe.None
@@ -102,25 +97,9 @@ implement ViewStore {
         let mut out: List<Text> = List.new();
         let mut i: Int = 0;
         while i < self.views.len() {
-            out.push(self.views[i].name.clone());
+            out.push(self.views[i].name());
             i = i + 1;
         }
         out
-    }
-}
-
-fn clone_def(d: &ViewDef) -> ViewDef {
-    let mut aliases: List<Text> = List.new();
-    let mut i: Int = 0;
-    while i < d.column_aliases.len() {
-        aliases.push(d.column_aliases[i].clone());
-        i = i + 1;
-    }
-    ViewDef {
-        name: d.name.clone(),
-        schema_name: d.schema_name.clone(),
-        column_aliases: aliases,
-        select_sql: d.select_sql.clone(),
-        is_temp: d.is_temp,
     }
 }

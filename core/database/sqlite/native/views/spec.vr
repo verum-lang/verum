@@ -22,6 +22,7 @@ module core.database.sqlite.native.views.spec;
 mount base.{Text, Maybe, Bool};
 mount collections.List;
 
+@derive(Clone)
 public type ViewDef is {
     name: Text,
     schema_name: Text,
@@ -44,9 +45,17 @@ public fn view_def_new(name: Text, select_sql: Text) -> ViewDef {
 }
 
 implement ViewDef {
+    public(in core.database.sqlite.native.views) fn name(&self) -> Text { self.name.clone() }
+
+    public(in core.database.sqlite.native.views) fn has_name(&self, name: &Text) -> Bool {
+        self.name == name
+    }
+
     public fn add_alias(&mut self, alias: Text) {
         self.column_aliases.push(alias);
     }
+
+    public fn is_temp(&self) -> Bool { self.is_temp }
 
     public fn set_temp(&mut self, t: Bool) { self.is_temp = t; }
     public fn set_schema(&mut self, s: Text) { self.schema_name = s; }

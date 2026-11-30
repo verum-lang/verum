@@ -28,12 +28,23 @@ mount collections.List;
 // FeatureFlag record
 // -----------------------------------------------------------------------------
 
+@derive(Clone)
 public type FeatureFlag is {
     name: Text,
     enabled: Bool,
     /// Free-text description for `pragma compile_options` output.
     description: Text,
 };
+
+implement FeatureFlag {
+    public(in core.database.sqlite.native.distribution) fn has_name(&self, name: &Text) -> Bool {
+        self.name == name
+    }
+
+    public fn name(&self) -> Text { self.name.clone() }
+    public fn description(&self) -> Text { self.description.clone() }
+    public fn enabled(&self) -> Bool { self.enabled }
+}
 
 public fn flag(name: Text, enabled: Bool, description: Text) -> FeatureFlag {
     FeatureFlag { name: name, enabled: enabled, description: description }
@@ -171,11 +182,7 @@ public fn feature_lookup(name: &Text) -> Maybe<FeatureFlag> {
     let mut i: Int = 0;
     while i < cat.len() {
         if ascii_lower(&cat[i].name) == target {
-            return Maybe.Some(FeatureFlag {
-                name: cat[i].name.clone(),
-                enabled: cat[i].enabled,
-                description: cat[i].description.clone(),
-            });
+            return Maybe.Some(cat[i].clone());
         }
         i = i + 1;
     }
@@ -190,11 +197,7 @@ public fn enabled_features() -> List<FeatureFlag> {
     let mut i: Int = 0;
     while i < cat.len() {
         if cat[i].enabled {
-            out.push(FeatureFlag {
-                name: cat[i].name.clone(),
-                enabled: true,
-                description: cat[i].description.clone(),
-            });
+            out.push(cat[i].clone());
         }
         i = i + 1;
     }

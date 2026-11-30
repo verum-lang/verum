@@ -28,7 +28,7 @@ public fn new_list() -> StmtList {
 
 implement StmtList {
     public fn register(&mut self, id: Int64) -> Bool {
-        if self.contains(id) { return false; }
+        if id == 0_i64 || self.contains(id) { return false; }
         self.ids.push(id);
         true
     }
@@ -36,7 +36,7 @@ implement StmtList {
     public fn finalize(&mut self, id: Int64) -> Bool {
         let mut i: Int = 0;
         while i < self.ids.len() {
-            if *self.ids.get(i) == id {
+            if self.ids[i] == id {
                 let _ = self.ids.remove(i);
                 return true;
             }
@@ -48,11 +48,15 @@ implement StmtList {
     public fn contains(&self, id: Int64) -> Bool {
         let mut i: Int = 0;
         while i < self.ids.len() {
-            if *self.ids.get(i) == id { return true; }
+            if self.ids[i] == id { return true; }
             i = i + 1;
         }
         false
     }
 
     public fn len(&self) -> Int { self.ids.len() }
+
+    public(in core.database.sqlite.native.next_stmt) fn id_at(&self, index: Int) -> Int64 {
+        self.ids[index]
+    }
 }
