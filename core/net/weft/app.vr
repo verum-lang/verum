@@ -74,6 +74,8 @@ implement<H: Handler + Send + Sync + 'static> WeftApp<H> {
         }
     }
 
+    public fn listener_config(&self) -> &ListenerConfig { &self.config }
+
     /// Override listener-level settings (concurrency cap, per-conn cfg).
     public fn with_listener_config(self, cfg: ListenerConfig) -> WeftApp<H> {
         WeftApp { config: cfg, ..self }
@@ -82,7 +84,7 @@ implement<H: Handler + Send + Sync + 'static> WeftApp<H> {
     /// Override per-connection settings without touching the listener cap.
     public fn with_connection_config(self, cfg: ConnectionConfig) -> WeftApp<H> {
         WeftApp {
-            config: ListenerConfig { connection: cfg, ..self.config },
+            config: self.config.with_connection_config(cfg),
             ..self
         }
     }
@@ -90,10 +92,7 @@ implement<H: Handler + Send + Sync + 'static> WeftApp<H> {
     /// Set the concurrent-connection budget.
     public fn with_max_connections(self, max: Int) -> WeftApp<H> {
         WeftApp {
-            config: ListenerConfig {
-                max_concurrent_connections: max,
-                ..self.config
-            },
+            config: self.config.with_max_connections(max),
             ..self
         }
     }

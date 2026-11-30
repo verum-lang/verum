@@ -83,6 +83,9 @@ implement H3Priority {
         H3Priority { urgency: u, incremental: incremental }
     }
 
+    public fn urgency(&self) -> UInt8 { self.urgency }
+    public fn is_incremental(&self) -> Bool { self.incremental }
+
     /// Total order: lower urgency wins; same urgency with `i=false`
     /// wins over `i=true` (we prefer contiguous-delivery streams
     /// when equally urgent).

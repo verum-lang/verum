@@ -1,0 +1,30 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @tags: weft, listener, config, handler
+// @expected-exit: 0
+
+mount core.net.weft.app.WeftApp;
+mount core.net.weft.connection.ConnectionConfig;
+mount core.net.weft.handler.{Handler, WeftRequest};
+mount core.net.weft.error.WeftError;
+mount core.net.http.{Response, StatusCode};
+
+type EchoHandler is {};
+implement Send for EchoHandler {}
+implement Sync for EchoHandler {}
+implement Handler for EchoHandler {
+    type Error = WeftError;
+    async fn handle(&self, _req: WeftRequest) -> Result<Response, WeftError> {
+        Result.Ok(Response.new(StatusCode.ok()))
+    }
+}
+
+fn probe_app() -> Int {
+    let app = WeftApp.new(EchoHandler {});
+    if app.listener_config().max_connections() != 10000 { return 0; }
+    let limited = app.with_max_connections(3).with_connection_config(ConnectionConfig.default());
+    if limited.listener_config().max_connections() == 3 { 1 } else { 0 }
+}
+@main
+public fn main() -> Int { if probe_app() == 1 { 0 } else { 41 } }
