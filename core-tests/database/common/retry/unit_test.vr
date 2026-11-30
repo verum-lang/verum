@@ -4,19 +4,21 @@
 //
 // `core/database/common/retry.vr` — database retry policy.
 //
-// Note: RetryPolicy 5-field record allocation is broken — codegen
-// allocates only 32 bytes (4 slots) for the 5-field type, so even
-// single-field reads of fields 0..3 fail under multi-test conditions.
-// Pinned at audit.md §A pending the field-layout codegen fix.
 // =============================================================================
 
-mount core.database.common.retry.RetryAttemptInfo;
-mount core.base.maybe.{Maybe, Some, None};
-mount core.base.result.{Result, Ok, Err};
+mount core.database.common.retry.{RetryAttemptInfo, RetryPolicy};
 
-// =============================================================================
-// Section 1: RetryAttemptInfo record — 3-field surface, layout safe
-// =============================================================================
+@test
+fn test_retry_policy_presets_bound_the_exponential_ceiling() {
+    let normal = RetryPolicy.default();
+    let aggressive = RetryPolicy.aggressive();
+    assert_eq(normal.delay_ceiling_ms(-1), 0);
+    assert_eq(normal.delay_ceiling_ms(1), 10);
+    assert_eq(aggressive.delay_ceiling_ms(1), 5);
+    assert_eq(normal.delay_ceiling_ms(Int.MAX), 1000);
+    assert_eq(aggressive.delay_ceiling_ms(Int.MAX), 2000);
+    assert_eq(RetryPolicy.disabled().delay_ceiling_ms(Int.MAX), 0);
+}
 
 @test
 fn test_retry_attempt_info_construction() {
