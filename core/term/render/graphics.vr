@@ -21,6 +21,7 @@
 )
 module core.term.render.graphics;
 
+mount core.encoding.base64.encode as encode_base64;
 mount core.io.IoResult;
 mount super.super.raw.escape.EscapeWriter;
 mount super.super.raw.capabilities.TermCapabilities;
@@ -75,7 +76,7 @@ implement GraphicsRenderer for KittyGraphics {
             ImageFormat.Rgb24 => "f=24",
             ImageFormat.Rgba32 => "f=32",
         };
-        let encoded = base64_encode_graphics(data);
+        let encoded = encode_base64(data);
         // Transmit: a=T (transmit and display), columns/rows from area
         let header = f"\x1b_Ga=T,{fmt_char},c={area.width()},r={area.height()};";
         output.write_sequence(header)?;
@@ -178,7 +179,7 @@ implement GraphicsRenderer for SixelGraphics {
             }
             _ => {
                 // Non-Rgb24 formats: transmit via base64 as raw data reference
-                let encoded = base64_encode_graphics(data);
+                let encoded = encode_base64(data);
                 let header = f"\x1bP0;1;0q";
                 output.write_sequence(header)?;
                 output.write_sequence("\x1b\\")
@@ -243,7 +244,7 @@ implement GraphicsRenderer for ItermGraphics {
     fn render_image(&mut self, data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
         let output = &mut *self.writer;
         // OSC 1337 ; File=inline=1;width=Xpx;height=Ypx:<base64> ST
-        let encoded = base64_encode_graphics(data);
+        let encoded = encode_base64(data);
         let header = f"\x1b]1337;File=inline=1;width={area.width()};height={area.height()}:";
         output.write_sequence(header)?;
         output.write_sequence(encoded)?;
@@ -388,49 +389,4 @@ public fn create_graphics_renderer(
     } else {
         Heap.new(BrailleGraphics.new(w))
     }
-}
-
-// =============================================================================
-// Internal helpers
-// =============================================================================
-
-/// Base64 encode bytes for graphics protocol transmission.
-fn base64_encode_graphics(data: &[Byte]) -> Text {
-    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let alpha_bytes = alphabet.as_bytes();
-    let mut result: List<Byte> = List.new();
-    let len = data.len();
-    let mut i = 0;
-
-    while i + 2 < len {
-        let a = data[i] as Int;
-        let b = data[i + 1] as Int;
-        let c = data[i + 2] as Int;
-        let triple = (a << 16) | (b << 8) | c;
-        result.push(alpha_bytes[(triple >> 18) & 63]);
-        result.push(alpha_bytes[(triple >> 12) & 63]);
-        result.push(alpha_bytes[(triple >> 6) & 63]);
-        result.push(alpha_bytes[triple & 63]);
-        i = i + 3;
-    }
-
-    let remaining = len - i;
-    if remaining == 1 {
-        let a = data[i] as Int;
-        let triple = a << 16;
-        result.push(alpha_bytes[(triple >> 18) & 63]);
-        result.push(alpha_bytes[(triple >> 12) & 63]);
-        result.push('=' as Byte);
-        result.push('=' as Byte);
-    } else if remaining == 2 {
-        let a = data[i] as Int;
-        let b = data[i + 1] as Int;
-        let triple = (a << 16) | (b << 8);
-        result.push(alpha_bytes[(triple >> 18) & 63]);
-        result.push(alpha_bytes[(triple >> 12) & 63]);
-        result.push(alpha_bytes[(triple >> 6) & 63]);
-        result.push('=' as Byte);
-    }
-
-    Text.from_utf8_unchecked(&result)
 }

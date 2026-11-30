@@ -6,8 +6,9 @@
 //   * ImageFormat 4-variant (Png / Jpeg / Rgb24 / Rgba32)
 // =============================================================================
 
-mount core.term.render.graphics.{BrailleGraphics, GraphicsRenderer, ImageFormat};
+mount core.term.render.graphics.{BrailleGraphics, GraphicsRenderer, ImageFormat, ItermGraphics, KittyGraphics};
 mount core.term.layout.rect.Rect;
+mount core.term.raw.clipboard.clipboard_set;
 mount core.term.raw.escape.{ClearMode, EscapeWriter};
 mount core.io.{IoResult, StreamError, Write};
 mount core.base.maybe.{Maybe, Some, None};
@@ -71,20 +72,24 @@ fn test_image_format_rgba32_disjoint() {
 
 fn main() {}
 
-type BrailleScreen is { cell: Text, moves: Int };
+type Screen is { sequences: List<Text>, moves: Int };
 
-implement Write for BrailleScreen {
+implement Write for Screen {
     fn write(&mut self, bytes: &[Byte]) -> IoResult<Int> { panic("unexpected byte write") }
     fn flush(&mut self) -> IoResult<()> { Result.Ok(()) }
 }
 
-implement EscapeWriter for BrailleScreen {
+implement EscapeWriter for Screen {
     fn write_sequence(&mut self, sequence: Text) -> IoResult<()> {
-        self.cell = sequence;
+        self.sequences.push(sequence);
         Result.Ok(())
     }
     fn write_csi(&mut self, params: List<Int>, final_byte: Byte) -> IoResult<()> { panic("unexpected CSI") }
-    fn write_osc(&mut self, code: Int, data: Text) -> IoResult<()> { panic("unexpected OSC") }
+    fn write_osc(&mut self, code: Int, data: Text) -> IoResult<()> {
+        assert_eq(code, 52);
+        self.sequences.push(data);
+        Result.Ok(())
+    }
     fn write_dcs(&mut self, data: Text) -> IoResult<()> { panic("unexpected DCS") }
     fn move_to(&mut self, col: Int, row: Int) -> IoResult<()> {
         assert(col == 3 && row == 4);
@@ -108,14 +113,15 @@ fn check_cell(mask: Int, expected: Text) {
         pixels.push(value);
         i = i + 1;
     }
-    let mut screen = BrailleScreen { cell: "", moves: 0 };
+    let mut screen = Screen { sequences: [], moves: 0 };
     {
         let mut graphics = BrailleGraphics.new(&mut screen);
         let result: Result<(), StreamError> = graphics.render_image(pixels.as_slice(), ImageFormat.Rgb24, Rect.new(3, 4, 1, 1));
         assert(result is Result.Ok);
     }
     assert_eq(screen.moves + 0, 1);
-    assert_eq(screen.cell, expected);
+    assert_eq(screen.sequences.len(), 1);
+    assert_eq(screen.sequences[0], expected);
 }
 
 @test
@@ -125,4 +131,31 @@ fn test_braille_output() {
     check_cell(2, "⠈");
     check_cell(64, "⡀");
     check_cell(255, "⣿");
+}
+
+@test
+fn test_padded_base64_payloads() {
+    let first: List<Byte> = [102_u8];
+    let second: List<Byte> = [102_u8, 111_u8];
+    let mut screen = Screen { sequences: [], moves: 0 };
+    {
+        let mut kitty = KittyGraphics.new(&mut screen);
+        let sent: Result<(), StreamError> =
+            kitty.render_image(first.as_slice(), ImageFormat.Png, Rect.new(0, 0, 1, 1));
+        assert(sent is Result.Ok);
+    }
+    assert_eq(screen.sequences.len(), 3);
+    assert_eq(screen.sequences[1], "Zg==");
+    {
+        let mut iterm = ItermGraphics.new(&mut screen);
+        let sent: Result<(), StreamError> =
+            iterm.render_image(second.as_slice(), ImageFormat.Png, Rect.new(0, 0, 1, 1));
+        assert(sent is Result.Ok);
+    }
+    assert_eq(screen.sequences.len(), 6);
+    assert_eq(screen.sequences[4], "Zm8=");
+    let copied: Result<(), StreamError> = clipboard_set(&mut screen, &"foo");
+    assert(copied is Result.Ok);
+    assert_eq(screen.sequences.len(), 7);
+    assert_eq(screen.sequences[6], "c;Zm9v");
 }
