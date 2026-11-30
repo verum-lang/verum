@@ -162,31 +162,32 @@ fn test_padded_base64_payloads() {
 
 @test
 fn test_sixel_format_and_empty_area() {
-    let data: List<Byte> = [0_u8, 0_u8, 0_u8];
     let mut screen = Screen { sequences: [], moves: 0 };
     {
         let mut sixel = SixelGraphics.new(&mut screen);
-        let unsupported: Result<(), StreamError> =
-            sixel.render_image(data.as_slice(), ImageFormat.Png, Rect.new(0, 0, 1, 1));
-        match unsupported {
-            Result.Err(err) => assert(err.kind() is IoErrorKind.Unsupported),
-            Result.Ok(_) => panic("expected an unsupported format"),
-        };
+        {
+            let png: List<Byte> = [0_u8];
+            let unsupported: Result<(), StreamError> =
+                sixel.render_image(png.as_slice(), ImageFormat.Png, Rect.new(0, 0, 1, 1));
+            match unsupported {
+                Result.Err(err) => assert(err.kind() is IoErrorKind.Unsupported),
+                Result.Ok(_) => panic("expected an unsupported format"),
+            };
+        }
+        {
+            let empty_pixels: List<Byte> = [];
+            let empty: Result<(), StreamError> =
+                sixel.render_image(empty_pixels.as_slice(), ImageFormat.Rgb24, Rect.new(0, 0, 0, 1));
+            assert(empty is Result.Ok);
+        }
+        {
+            let pixel: List<Byte> = [0_u8, 0_u8, 0_u8];
+            let sent: Result<(), StreamError> =
+                sixel.render_image(pixel.as_slice(), ImageFormat.Rgb24, Rect.new(0, 0, 1, 1));
+            assert(sent is Result.Ok);
+        }
     }
-    assert_eq(screen.sequences.len(), 0);
-    {
-        let mut sixel = SixelGraphics.new(&mut screen);
-        let empty: Result<(), StreamError> =
-            sixel.render_image(data.as_slice(), ImageFormat.Rgb24, Rect.new(0, 0, 0, 1));
-        assert(empty is Result.Ok);
-    }
-    assert_eq(screen.sequences.len(), 0);
-    {
-        let mut sixel = SixelGraphics.new(&mut screen);
-        let sent: Result<(), StreamError> =
-            sixel.render_image(data.as_slice(), ImageFormat.Rgb24, Rect.new(0, 0, 1, 1));
-        assert(sent is Result.Ok);
-    }
+    assert_eq(screen.sequences.len(), 67);
     assert_eq(screen.sequences[0], "\x1bP0;1;0q");
     assert_eq(screen.sequences[17], "#0");
     assert_eq(screen.sequences[18], "@");
