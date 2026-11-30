@@ -65,6 +65,24 @@ fn run_checked(source: &str, result_type: Option<&str>, check: impl Fn(&Interpre
 }
 
 #[test]
+fn aliased_sum_uses_the_targets_tags_and_substituted_payloads() {
+    let source = r#"
+type Failure is { padding: Int, value: Int };
+type Flip<A, B> is Result<B, A>;
+type Outcome<T> is Flip<Failure, T>;
+fn read(ok: Bool) -> Outcome<Int> {
+    if ok { Result.Ok(7) } else { Result.Err(Failure { padding: 100, value: 5 }) }
+}
+fn probe() -> Int {
+    let success = read(true) is Result.Ok;
+    let result = match read(false) { Result.Err(e) => e.value, _ => -1 };
+    if success { 10 * result + 7 } else { -1 }
+}
+"#;
+    assert_eq!(run(source, None), 57);
+}
+
+#[test]
 fn nested_record_binding_uses_its_own_field_layout() {
     assert_eq!(
         run(

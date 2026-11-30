@@ -42,6 +42,15 @@ impl VbcCodegen {
             }
             return Some(name.into());
         };
+        self.instantiated_alias_target(name, alias.id)
+            .and_then(|ty| self.callable_result_name(&ty))
+    }
+
+    /// Resolve the arguments in the caller's scope and the target in the
+    /// selected alias declaration's scope.
+    pub(super) fn instantiated_alias_target(
+        &self, name: &str, alias: crate::types::TypeId,
+    ) -> Maybe<TypeRef> {
         let ast = verum_fast_parser::Parser::new(name).parse_type().ok()?;
         // The scoped nominal lookup above selects the alias. Do not re-enter
         // the ambient bare-alias cache while recovering its instantiation.
@@ -52,13 +61,13 @@ impl VbcCodegen {
                     return None;
                 };
                 TypeRef::Instantiated {
-                    base: alias.id,
+                    base: alias,
                     args,
                 }
             }
-            _ => TypeRef::Concrete(alias.id),
+            _ => TypeRef::Concrete(alias),
         };
-        self.expand_declared_alias(witness).and_then(|ty| self.callable_result_name(&ty))
+        self.expand_declared_alias(witness)
     }
 
     /// Expand only the selected nominal alias declaration, preserving caller
