@@ -1,4 +1,4 @@
-// @test: typecheck-pass
+// @test: run-interpreter
 // @tier: 0
 // @level: L2
 // @tags: sqlite, session, changeset, cdc
@@ -9,7 +9,7 @@
 //   * Change construction (insert / update / delete) + pk equality
 //   * ChangeSet group_by_table + table_summary
 //   * Recorder honours attach / detach / pause
-//   * SessionPatch lossy conversion: UPDATE with unchanged cells → None
+//   * SessionPatch lossy conversion: UPDATE with unchanged cells → Maybe.None
 //   * invert / concat / strip_table / filter combinators
 //   * apply with three built-in resolvers
 
@@ -45,7 +45,7 @@ mount core.database.sqlite.native.session.apply.{
     AdApplied, AdSkipped, AdReplaced, AdOmitted, AdAborted,
     conflict_name, resolution_name,
 };
-mount base.{Some, None, Maybe, Bool};
+mount core.base.maybe.Maybe;
 
 // -----------------------------------------------------------------------------
 // change basics
@@ -79,7 +79,7 @@ fn test_change_insert_and_pk() {
     row.push(7_i64); row.push(99_i64);
     let c = change_insert("users".clone(), pk_first_only(2), make_row(row));
     assert(c.column_count() == 2);
-    match c.op { OpInsert => {}, _ => panic("op insert") };
+    match c.operation() { OpInsert => {}, _ => panic("op insert") };
 }
 
 fn test_change_pk_matches() {
@@ -184,12 +184,12 @@ fn test_from_changeset_compacts_unchanged_cells() {
     cs.record(change_update("t".clone(), pk_first_only(3), make_row(old_row), make_row(new_row)));
     let ps = from_changeset(&cs);
     assert_eq(ps.len(), 1);
-    let p = &ps.patches[0];
-    assert_eq(p.new_cells.len(), 3);
-    // Cell 0 + 1 unchanged → None; cell 2 changed → Some.
-    match &p.new_cells[0].value { None => {}, _ => panic("cell 0 unchanged") };
-    match &p.new_cells[1].value { None => {}, _ => panic("cell 1 unchanged") };
-    match &p.new_cells[2].value { Some(_) => {}, _ => panic("cell 2 changed") };
+    let p = &ps.entries()[0];
+    assert_eq(p.cells().len(), 3);
+    // Cell 0 + 1 unchanged → Maybe.None; cell 2 changed → Maybe.Some.
+    match p.cells()[0].value() { Maybe.None => {}, _ => panic("cell 0 unchanged") };
+    match p.cells()[1].value() { Maybe.None => {}, _ => panic("cell 1 unchanged") };
+    match p.cells()[2].value() { Maybe.Some(_) => {}, _ => panic("cell 2 changed") };
 }
 
 // -----------------------------------------------------------------------------
@@ -203,7 +203,7 @@ fn test_invert_swaps_op_and_rows() {
     let inv = invert(&cs);
     assert_eq(inv.len(), 1);
     let inv_changes = inv.iter();
-    match inv_changes[0].op { OpDelete => {}, _ => panic("INSERT inverted to DELETE") };
+    match inv_changes[0].operation() { OpDelete => {}, _ => panic("INSERT inverted to DELETE") };
 }
 
 fn test_concat() {
@@ -223,13 +223,13 @@ fn test_strip_table() {
 // Apply
 // -----------------------------------------------------------------------------
 
-fn no_conflict(_c: &Change) -> Maybe<Conflict> { None }
-fn always_conflict(_c: &Change) -> Maybe<Conflict> { Some(CfConflict) }
+fn no_conflict(_c: &Change) -> Maybe<Conflict> { Maybe.None }
+fn always_conflict(_c: &Change) -> Maybe<Conflict> { Maybe.Some(CfConflict) }
 fn always_apply_ok(_c: &Change) -> Bool { true }
 
 fn test_apply_clean() {
     let cs = build_three_change_set();
-    let mut resolver: Heap<dyn ConflictResolver> = Heap.new(abort_always());
+    let mut resolver = abort_always();
     let (report, _decisions) = apply(&cs, &mut resolver, no_conflict, always_apply_ok);
     assert_eq(report.applied, 3);
     assert(!report.aborted);
@@ -237,7 +237,7 @@ fn test_apply_clean() {
 
 fn test_apply_skip_resolver() {
     let cs = build_three_change_set();
-    let mut resolver: Heap<dyn ConflictResolver> = Heap.new(skip_on_conflict());
+    let mut resolver = skip_on_conflict();
     let (report, _decisions) = apply(&cs, &mut resolver, always_conflict, always_apply_ok);
     assert_eq(report.skipped, 3);
     assert(!report.aborted);
@@ -245,15 +245,15 @@ fn test_apply_skip_resolver() {
 
 fn test_apply_abort_resolver() {
     let cs = build_three_change_set();
-    let mut resolver: Heap<dyn ConflictResolver> = Heap.new(abort_always());
+    let mut resolver = abort_always();
     let (report, _decisions) = apply(&cs, &mut resolver, always_conflict, always_apply_ok);
     assert(report.aborted);
-    match report.abort_reason { Some(_) => {}, None => panic("abort reason set") };
+    match report.abort_reason { Maybe.Some(_) => {}, Maybe.None => panic("abort reason set") };
 }
 
 fn test_apply_replace_on_pk_conflict() {
     let cs = build_three_change_set();
-    let mut resolver: Heap<dyn ConflictResolver> = Heap.new(replace_on_pk_conflict());
+    let mut resolver = replace_on_pk_conflict();
     let (report, _) = apply(&cs, &mut resolver, always_conflict, always_apply_ok);
     assert_eq(report.replaced, 3);
     assert(!report.aborted);
@@ -264,6 +264,31 @@ fn test_resolution_names() {
     assert(resolution_name(&CrReplace) == "REPLACE".clone());
     assert(resolution_name(&CrAbort) == "ABORT".clone());
     assert(resolution_name(&CrOmit) == "OMIT".clone());
+}
+
+type RecordingResolver is { tables: List<Text> };
+
+implement ConflictResolver for RecordingResolver {
+    fn name(&self) -> Text { "recording" }
+    fn resolve(&mut self, change: &Change, conflict: Conflict) -> SessionConflictResolution {
+        self.tables.push(change.table_name().clone());
+        match conflict { CfConflict => CrSkip, _ => CrAbort }
+    }
+}
+
+fn resolve_local_changes(resolver: &mut RecordingResolver) {
+    let cs = build_three_change_set();
+    let (report, decisions) = apply(&cs, resolver, always_conflict, always_apply_ok);
+    assert(!report.aborted && report.skipped == 3 && decisions.len() == 3);
+}
+
+fn test_stateful_resolver_outlives_changes() {
+    let mut resolver = RecordingResolver { tables: [] };
+    resolve_local_changes(&mut resolver);
+    assert(resolver.tables.len() == 3);
+    assert(resolver.tables[0].eq("users"));
+    assert(resolver.tables[1].eq("orders"));
+    assert(resolver.tables[2].eq("users"));
 }
 
 fn main() {
@@ -285,4 +310,5 @@ fn main() {
     test_apply_abort_resolver();
     test_apply_replace_on_pk_conflict();
     test_resolution_names();
+    test_stateful_resolver_outlives_changes();
 }

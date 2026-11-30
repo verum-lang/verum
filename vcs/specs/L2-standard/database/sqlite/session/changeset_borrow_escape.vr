@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, session, borrow
+// @expected-error: E312
+module invalid_session_resolver;
+
+mount core.database.sqlite.native.session.change.Change;
+mount core.database.sqlite.native.session.apply.{Conflict, ConflictResolver, SessionConflictResolution, CrSkip};
+
+type InvalidResolver is { saved: &Change };
+
+implement ConflictResolver for InvalidResolver {
+    fn name(&self) -> Text { "invalid" }
+    fn resolve(&mut self, change: &Change, _reason: Conflict) -> SessionConflictResolution {
+        let snapshot = change.clone();
+        self.saved = &snapshot;
+        CrSkip
+    }
+}
