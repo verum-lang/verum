@@ -32,7 +32,7 @@ pub(crate) fn rewrite_named_operands(
     instruction: &mut Instruction,
     mut lookup: impl FnMut(u32) -> Option<u32>,
 ) -> Result<(), NamedOperandError> {
-    use crate::encoding::{decode_reg, decode_varint, encode_varint};
+    use crate::encoding::{decode_record_field_selector, decode_reg, encode_varint};
 
     let mut map = |id: u32| lookup(id).ok_or(NamedOperandError::Missing(id));
     match instruction {
@@ -59,9 +59,8 @@ pub(crate) fn rewrite_named_operands(
                 decode_reg(operands, &mut offset).map_err(|_| NamedOperandError::Malformed)?;
             }
             let start = offset;
-            let name = decode_varint(operands, &mut offset).map_err(|_| NamedOperandError::Malformed)?;
-            let name = u32::try_from(name).map_err(|_| NamedOperandError::Malformed)?;
-            if offset != operands.len() { return Err(NamedOperandError::Malformed); }
+            let name = decode_record_field_selector(operands, &mut offset)
+                .map_err(|_| NamedOperandError::Malformed)?;
             let mapped = map(name)?;
             operands.truncate(start);
             encode_varint(u64::from(mapped), operands);

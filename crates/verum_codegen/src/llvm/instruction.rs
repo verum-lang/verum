@@ -24696,39 +24696,9 @@ fn lower_cbgr_extended<'ctx>(
             // from stdlib codegen MUST have a matching AOT lowering
             // arm; the `emit_unimplemented_sub_op` fallback is a
             // diagnostic of choice, not a silent stub.
-            if operands.len() < 3 {
-                return Ok(());
-            }
-            let dst = op_reg(operands, 0);
-            let base_reg = op_reg(operands, 1);
-            // Decode field_idx as varint (matches VBC's `read_varint`).
-            let (field_idx, _consumed) = {
-                let mut idx: u64 = 0;
-                let mut shift: u32 = 0;
-                let mut i = 2;
-                let mut consumed = 0usize;
-                loop {
-                    if i >= operands.len() {
-                        return Ok(());
-                    }
-                    let byte = operands[i];
-                    idx |= ((byte & 0x7F) as u64) << shift;
-                    consumed += 1;
-                    i += 1;
-                    if byte & 0x80 == 0 {
-                        break;
-                    }
-                    shift += 7;
-                    if shift >= 64 {
-                        // Overflow guard — silently truncate to a sane
-                        // value rather than producing UB.  Matches the
-                        // interpreter's `field offset overflow` panic
-                        // contract by emitting a no-op field index.
-                        break;
-                    }
-                }
-                (idx as usize, consumed)
-            };
+            let ([Reg(dst), Reg(base_reg)], field_idx) =
+                verum_vbc::encoding::decode_record_field_projection(operands, &mut 0)
+                    .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
 
             let i64_type = ctx.types().i64_type();
             let i8_type = ctx.types().i8_type();
@@ -24743,10 +24713,10 @@ fn lower_cbgr_extended<'ctx>(
 
             // field_ptr = base_ptr + OBJECT_HEADER_SIZE + field_idx * sizeof(Value)
             // sizeof(Value) is 8 bytes (canonical Verum Value width).
-            let offset = (super::runtime::RuntimeLowering::OBJECT_HEADER_SIZE as usize)
-                .checked_add(field_idx.wrapping_mul(8))
-                .unwrap_or(super::runtime::RuntimeLowering::OBJECT_HEADER_SIZE as usize);
-            let offset_const = i64_type.const_int(offset as u64, false);
+            let offset = RuntimeLowering::OBJECT_HEADER_SIZE
+                + u64::from(field_idx) * verum_common::layout::VALUE_SLOT_SIZE;
+            let offset_const = i64_type.const_int(offset, false);
+            // SAFETY: the projection uses the boxed receiver's declared word layout.
             let field_ptr = unsafe {
                 ctx.builder()
                     .build_in_bounds_gep(i8_type, base_ptr, &[offset_const], "refield_ptr")
@@ -25922,38 +25892,10 @@ fn lower_cbgr_extended<'ctx>(
             // carries the slot ADDRESS; DEREF-INTERIOR-1 pass-through
             // applies exactly as for the positional interior refs.
             // Format: `dst:reg, base:reg, name:varint(StringId)`.
-            if operands.len() < 3 {
-                return Ok(());
-            }
-            let dst = op_reg(operands, 0);
-            let base = op_reg(operands, 1);
-            let mut cursor = 0usize;
-            for _ in 0..2 {
-                cursor += if operands[cursor] & 0x80 != 0 { 2 } else { 1 };
-            }
-            let name_sid: u64 = {
-                let mut v: u64 = 0;
-                let mut shift: u32 = 0;
-                let mut i = cursor;
-                loop {
-                    if i >= operands.len() {
-                        return Ok(());
-                    }
-                    let byte = operands[i];
-                    v |= ((byte & 0x7F) as u64) << shift;
-                    i += 1;
-                    if byte & 0x80 == 0 {
-                        break;
-                    }
-                    shift += 7;
-                    if shift >= 64 {
-                        break;
-                    }
-                }
-                v
-            };
-            lower_field_named_dynamic(ctx, Reg(base), name_sid as u32, Some(Reg(dst)), None, true)?;
-            ctx.mark_interior_list_ref(dst);
+            let ([dst, base], name) = verum_vbc::encoding::decode_record_field_projection(operands, &mut 0)
+                .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
+            lower_field_named_dynamic(ctx, base, name, Some(dst), None, true)?;
+            ctx.mark_interior_list_ref(dst.0);
             Ok(())
         }
         0x10 => {

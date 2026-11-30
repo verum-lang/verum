@@ -498,3 +498,57 @@ fn packed_array_element_borrows_retain_the_owner_format_and_permissions() {
     stale(call(&mut vm, "read4", &[left]));
     stale(call(&mut vm, "element", &[extent, Value::from_i64(0)]));
 }
+
+fn validate_field_program(module: &VbcModule) -> verum_vbc::error::VbcResult<VbcModule> {
+    verum_vbc::deserialize::deserialize_module_validated(&serialize_module(module).unwrap())
+}
+
+#[test]
+fn field_selectors_follow_wide_registers_and_fill_the_operand_envelope() {
+    use verum_vbc::encoding::{decode_record_field_projection, encode_reg, encode_varint};
+    for (dst, base, selector) in [(127, 128, 1), (512, 256, 129), (130, 1, u32::MAX)] {
+        let mut operands = Vec::new();
+        encode_reg(Reg(dst), &mut operands);
+        encode_reg(Reg(base), &mut operands);
+        encode_varint(u64::from(selector), &mut operands);
+        assert_eq!(decode_record_field_projection(&operands, &mut 0).unwrap(),
+            ([Reg(dst), Reg(base)], selector));
+    }
+    let mut overflow = vec![0, 1];
+    encode_varint(u64::from(u32::MAX) + 1, &mut overflow);
+    for operands in [&[0x80][..], &[0, 1, 0x80], &[0, 1, 2, 0], &overflow] {
+        for op in [C::RefField, C::RefFieldNamed] {
+            let mut module = VbcModule::new("record_projection".into());
+            function(&mut module, "malformed", &[cbgr(op, operands), I::RetV]);
+            assert!(validate_field_program(&module).is_err(), "{op:?} {operands:?}");
+            assert!(matches!(
+                Interpreter::new(module.into()).execute_function(FunctionId(0)),
+                Err(InterpreterError::InvalidBytecode { .. })
+            ), "{op:?} {operands:?}");
+        }
+    }
+}
+
+#[test]
+fn record_projections_validate_both_registers_and_the_name_namespace() {
+    let mut valid = VbcModule::new("field_projection".into());
+    let name = valid.intern_string("selected-field").0;
+    assert!(name < 127);
+    assert!(valid.get_string(verum_vbc::types::StringId(name + 1)).is_none());
+    function(&mut valid, "valid", &[
+        cbgr(C::RefFieldNamed, &[0, 1, name as u8]),
+        cbgr(C::RefField, &[0, 1, 2]),
+        I::RetV,
+    ]);
+    validate_field_program(&valid).unwrap();
+    for (op, operands) in [
+        (C::RefField, [8, 1, 0]),
+        (C::RefFieldNamed, [0, 8, name as u8]),
+        (C::RefFieldNamed, [0, 1, name as u8 + 1]),
+        (C::RefFieldNamed, [0, 1, 127]),
+    ] {
+        let mut module = valid.clone();
+        function(&mut module, "invalid", &[cbgr(op, &operands), I::RetV]);
+        assert!(validate_field_program(&module).is_err(), "{op:?} {operands:?}");
+    }
+}

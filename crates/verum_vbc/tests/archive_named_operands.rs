@@ -30,8 +30,10 @@ fn named_operands_follow_their_string_when_archive_offsets_change() {
     let padding = program("prefix", "padding".repeat(55).as_str(), |_| {
         vec![Instruction::Ret { value: Reg(0) }]
     });
-    let source = program("subject", "declared-field-or-method", |id| {
-        let mut ref_field = vec![0, 1];
+    // The older two-byte spelling of r1 stays intact when only the name is remapped.
+    let registers = [0x81, 0x00, 0x80, 0x01];
+    let mut source = program("subject", "declared-field-or-method", |id| {
+        let mut ref_field = registers.to_vec();
         encode_varint(id.into(), &mut ref_field);
         vec![
             Instruction::Panic { message_id: id },
@@ -53,6 +55,7 @@ fn named_operands_follow_their_string_when_archive_offsets_change() {
             Instruction::Ret { value: Reg(0) },
         ]
     });
+    source.functions[0].register_count = 257;
     for module in [padding, source] {
         archive.add_module(&module.name, &module, &[]).unwrap();
     }
@@ -82,8 +85,9 @@ fn named_operands_follow_their_string_when_archive_offsets_change() {
     let Instruction::CbgrExtended { operands, .. } = next() else {
         panic!()
     };
+    assert!(operands.starts_with(&registers));
     let mut offset = 0;
-    assert_eq!(decode_reg(&operands, &mut offset).unwrap(), Reg(0));
+    assert_eq!(decode_reg(&operands, &mut offset).unwrap(), Reg(256));
     assert_eq!(decode_reg(&operands, &mut offset).unwrap(), Reg(1));
     assert_eq!(
         decode_varint(&operands, &mut offset).unwrap(),

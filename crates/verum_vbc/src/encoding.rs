@@ -287,6 +287,33 @@ pub fn decode_reg(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
     }
 }
 
+/// Decode the complete operand envelope shared by positional and named record
+/// projections. Their selector follows two independently sized registers.
+pub fn decode_record_field_projection(
+    data: &[u8],
+    cursor: &mut usize,
+) -> VbcResult<([Reg; 2], u32)> {
+    let registers = [decode_reg(data, cursor)?, decode_reg(data, cursor)?];
+    Ok((registers, decode_record_field_selector(data, cursor)?))
+}
+
+/// Name remapping keeps the original bytes of both registers and replaces the selector.
+pub(crate) fn decode_record_field_selector(data: &[u8], cursor: &mut usize) -> VbcResult<u32> {
+    let start = *cursor;
+    let selector = u32::try_from(decode_varint(data, cursor)?)
+        .map_err(|_| VbcError::InvalidInstructionEncoding {
+            offset: start,
+            reason: "record field selector exceeds u32".into(),
+        })?;
+    if *cursor != data.len() {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: *cursor,
+            reason: "trailing record field projection operands".into(),
+        });
+    }
+    Ok(selector)
+}
+
 /// Operand order for packed-array memory instructions. Float tags occupy a
 /// literal byte, never the first byte of a two-byte register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

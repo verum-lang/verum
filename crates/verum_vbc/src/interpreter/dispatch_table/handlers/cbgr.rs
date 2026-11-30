@@ -2567,9 +2567,9 @@ fn cbgr_extended_body(
             // a freed/recycled address from reviving the reference.
             //
             // Format: dst:reg, base:reg, field_idx:varint
-            let dst = read_reg(state)?;
-            let base_reg = read_reg(state)?;
-            let field_idx = read_varint(state)? as usize;
+            let ([dst, base_reg], field_idx) =
+                super::bytecode_io::read_operand(state, crate::encoding::decode_record_field_projection)?;
+            let field_idx = field_idx as usize;
 
             let receiver = super::cbgr_helpers::resolve_receiver_place(
                 state, state.get_reg(base_reg),
@@ -2725,9 +2725,8 @@ fn cbgr_extended_body(
             // by-name doors can never drift; the same revocable object-field
             // product as RefField retains its exact allocation lifetime.
             // Format: dst:reg, base:reg, name:varint(StringId).
-            let dst = read_reg(state)?;
-            let base_reg = read_reg(state)?;
-            let name_sid = read_varint(state)? as u32;
+            let ([dst, base_reg], name_sid) =
+                super::bytecode_io::read_operand(state, crate::encoding::decode_record_field_projection)?;
 
             let receiver = super::cbgr_helpers::resolve_receiver_place(
                 state, state.get_reg(base_reg),

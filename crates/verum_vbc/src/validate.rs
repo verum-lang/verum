@@ -15,7 +15,7 @@
 use crate::bytecode::decode_instruction;
 use crate::error::{VbcError, VbcResult};
 use crate::format::{HEADER_SIZE, MAGIC, VERSION_MAJOR, VERSION_MINOR, VbcHeader};
-use crate::instruction::{Instruction, Reg, RegRange};
+use crate::instruction::{CbgrSubOpcode, Instruction, Reg, RegRange};
 use crate::module::{Constant, FunctionDescriptor, VbcModule};
 use crate::types::{TypeDescriptor, TypeId, TypeRef};
 use std::collections::HashMap;
@@ -877,6 +877,25 @@ impl<'a> Validator<'a> {
                     self.errors.push(VbcError::InvalidInstructionEncoding {
                         offset: instr_start, reason: "invalid context store operands".into(),
                     });
+                }
+            }
+            Instruction::CbgrExtended { sub_op, operands }
+                if matches!(
+                    CbgrSubOpcode::from_byte(*sub_op),
+                    Some(CbgrSubOpcode::RefField | CbgrSubOpcode::RefFieldNamed)
+                ) =>
+            {
+                match crate::encoding::decode_record_field_projection(operands, &mut 0) {
+                    Ok(([dst, base], field)) => {
+                        self.check_reg(dst, max_reg, &func_name);
+                        self.check_reg(base, max_reg, &func_name);
+                        if *sub_op == CbgrSubOpcode::RefFieldNamed.to_byte()
+                            && self.module.get_string(crate::types::StringId(field)).is_none()
+                        {
+                            self.errors.push(VbcError::InvalidStringId(field));
+                        }
+                    }
+                    Err(error) => self.errors.push(error),
                 }
             }
             Instruction::CbgrExtended { sub_op, operands }
