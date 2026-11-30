@@ -47,7 +47,7 @@ mount core.action.enactments.{Enactment, alpha_of, epsilon, is_adjoint};
 /// Triangle-identity content is preserved in trusted-boundary form;
 /// downstream proof obligations reduce to one-direction adjointness.
 @framework(diakrisis, "Theorem 124.T (full 2-categorical biadjunction M ⊣ A)")
-public axiom biadjunction_full_2_categorical<A: Articulation>(alpha: A) -> Bool
+public axiom biadjunction_full_2_categorical(alpha: Articulation) -> Bool
     ensures is_adjoint(alpha.clone(), epsilon(alpha));
 
 // =============================================================================
@@ -65,5 +65,5 @@ public axiom biadjunction_full_2_categorical<A: Articulation>(alpha: A) -> Bool
 /// closure recovers the tradition-level meta-classifier and whose own
 /// enactment-side coordinate is ω·2 + 1 (the institutional rank).
 @framework(diakrisis, "Theorem 125.T (metastemological practice; ε = ω·2 + 1 instance)")
-public axiom metastemological_practice_instance<E: Enactment>(e: E) -> Bool
+public axiom metastemological_practice_instance(e: Enactment) -> Bool
     ensures is_adjoint(alpha_of(e.clone()), e);

@@ -52,14 +52,14 @@ mount core.action.enactments.{Enactment, alpha_of, epsilon, is_adjoint};
 /// current form: routes through `core.action.enactments.epsilon` which
 /// already realises the syntactic-self enactment. Future work will tighten the
 /// definition to use the full M ⊣ A biadjunction unit.
-public fn translate<A: Articulation>(alpha: A) -> Enactment {
+public fn translate(alpha: Articulation) -> Enactment {
     epsilon(alpha)
 }
 
 /// `inverse(ε)` = the articulation underlying an enactment, recovered
 /// through the alpha-adjoint. current form: routes through
 /// `core.action.enactments.alpha_of`. Future work will use the full counit.
-public fn inverse<E: Enactment>(e: E) -> Articulation {
+public fn inverse(e: Enactment) -> Articulation {
     alpha_of(e)
 }
 
@@ -72,7 +72,7 @@ public fn inverse<E: Enactment>(e: E) -> Articulation {
 /// existing `is_adjoint` witness. Future work will swap in the full
 /// Nieuwenhuis-Oliveras + idempotent-complete Morita + lex-minimal
 /// pipeline.
-public fn canonicalize<A: Articulation>(alpha: A) -> A {
+public fn canonicalize(alpha: Articulation) -> Articulation {
     alpha
 }
 
@@ -91,7 +91,7 @@ public fn canonicalize<A: Articulation>(alpha: A) -> A {
 /// operational ensures clause once `canonicalize` and the kernel
 /// rule `K-Round-Trip` are wired.
 @framework(diakrisis, "Theorem 16.10 (round-trip property; decidable for finitely-axiomatised α)")
-public axiom round_trip_property<A: Articulation>(alpha: A) -> Bool
+public axiom round_trip_property(alpha: Articulation) -> Bool
     ensures is_adjoint(alpha.clone(), translate(alpha));
 
 /// **Gauge-decidability verdict** — the three operational verdicts
@@ -113,7 +113,7 @@ public type GaugeVerdict is
 /// articulation pair into one of the three GaugeVerdict variants
 /// based on its presentation finiteness. current surface gate; Future work will
 /// route through the actual congruence-closure complexity counter.
-public fn gauge_verdict_for<A: Articulation>(_alpha_1: &A, _alpha_2: &A) -> GaugeVerdict {
+public fn gauge_verdict_for(_alpha_1: &Articulation, _alpha_2: &Articulation) -> GaugeVerdict {
     // V0: conservative default — recursively-axiomatised
     // articulations land in SemiDecidable bucket; specialisation by
     // the V1 procedure will reclassify Decidable / Undecidable.
@@ -130,9 +130,9 @@ public fn gauge_verdict_for<A: Articulation>(_alpha_1: &A, _alpha_2: &A) -> Gaug
 /// bridge applies precisely to the Decidable bucket; calling on a
 /// SemiDecidable / Undecidable input fails the requires-clause.
 @framework(diakrisis, "Theorem 16.5 (gauge decidability for finitely-axiomatised α)")
-public axiom gauge_decidability_finite<A: Articulation>(
-    alpha_1: A,
-    alpha_2: A,
+public axiom gauge_decidability_finite(
+    alpha_1: Articulation,
+    alpha_2: Articulation,
 ) -> Bool
     requires gauge_verdict_for(&alpha_1, &alpha_2) is GaugeVerdict.Decidable
     ensures  // procedure terminates with a Bool answer (LEM on the answer)
@@ -148,9 +148,9 @@ public axiom gauge_decidability_finite<A: Articulation>(
 /// pair classified Undecidable, the verdict gate produces the
 /// `Undecidable` variant. The bridge documents the negative result.
 @framework(diakrisis, "Theorem 16.7 (gauge undecidable in general; word-problem reduction)")
-public axiom gauge_undecidable_general<A: Articulation>(
-    alpha_1: A,
-    alpha_2: A,
+public axiom gauge_undecidable_general(
+    alpha_1: Articulation,
+    alpha_2: Articulation,
 ) -> Bool
     requires gauge_verdict_for(&alpha_1, &alpha_2) is GaugeVerdict.Undecidable
     ensures  // negative result: the verdict-gate confirms undecidability
@@ -165,9 +165,9 @@ public axiom gauge_undecidable_general<A: Articulation>(
 /// `true` whenever α_1 and α_2 are gauge-equivalent, but may diverge
 /// when they are not.
 @framework(diakrisis, "Theorem 16.6 (Σ_1 semi-decidability for recursively-axiomatised α)")
-public axiom gauge_semi_decidability_recursive<A: Articulation>(
-    alpha_1: A,
-    alpha_2: A,
+public axiom gauge_semi_decidability_recursive(
+    alpha_1: Articulation,
+    alpha_2: Articulation,
 ) -> Bool
     requires gauge_verdict_for(&alpha_1, &alpha_2) is GaugeVerdict.SemiDecidable
     ensures  // semi-decidability: the verdict-gate confirms the bucket

@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E400
+
+mount core.action.articulation.articulation_new;
+mount core.theory_interop.bridges.oc_dc_bridge.inverse;
+
+fn main() {
+    let articulation = articulation_new("framework", "citation", "lineage");
+    inverse(articulation);
+}
