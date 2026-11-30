@@ -876,6 +876,19 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     };
                     write = Some((dst, value));
                 }
+                I::TextExtended { sub_op, operands } if *sub_op == TextSubOpcode::AdoptOwned as u8 => {
+                    let Ok([dst, buffer, len, capacity]) = super::instruction::exact_operand_registers(operands) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    // The new descriptor retains the supplied buffer. Its extents are
+                    // scalar inputs. An unrelated mutable place keeps its origin.
+                    use_input(buffer, 4, &state);
+                    use_input(len, 8, &state);
+                    use_input(capacity, 8, &state);
+                    may_write = true;
+                    state.invalidate_storage();
+                    write = Some((dst, R::Value));
+                }
                 I::TextExtended { sub_op, operands }
                     if reads_text_object || TextSubOpcode::from_byte(*sub_op)
                         .is_some_and(|op| op.meta().category == TextCategory::ConvertToText) =>

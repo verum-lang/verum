@@ -1,0 +1,27 @@
+// @test: differential
+// @tier: 0,1
+// @level: L2
+// @expected-exit: 0
+
+module text_receiver_storage;
+
+fn probe_growing_text() -> Int {
+    let mut value = Text.with_capacity(1);
+    value.push_byte(97 as Byte);
+    value.push_byte(98 as Byte);
+    assert_eq(value, "ab");
+    assert_eq(value.len(), 2);
+    1
+}
+
+fn probe_concatenation() -> Int {
+    assert_eq("left".concat("right"), "leftright");
+    assert_eq("left".concat(""), "left");
+    1
+}
+
+fn main() -> Int {
+    assert_eq(probe_growing_text(), 1);
+    assert_eq(probe_concatenation(), 1);
+    0
+}
