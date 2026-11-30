@@ -276,11 +276,12 @@ public const VEGAS_BETA:  Int = 6;
 
 implement VegasSizerState {
     public fn new(config: AdaptiveSizerConfig) -> VegasSizerState {
+        let current_limit = config.initial_limit();
         VegasSizerState {
             config: config,
             min_rtt_ms: 0x7FFF_FFFF_FFFF_FFFF,    // sentinel "no sample yet"
             smoothed_rtt_ms: 0,
-            current_limit: config.initial_connections,
+            current_limit,
             sample_count: 0,
             resize_count: 0,
         }
@@ -308,32 +309,16 @@ implement VegasSizerState {
 
     /// Drive one probe tick. Returns the new `max_connections`
     /// recommendation; caller applies it via the pool's reconfig
-    /// path. Idempotent — calling without recent samples returns
-    /// the current limit unchanged.
+    /// path. Ticks keep the current limit until a positive latency is observed.
     public fn tick(&mut self) -> Int {
         if self.sample_count == 0 || self.smoothed_rtt_ms == 0 {
             return self.current_limit;
         }
         let queueing = self.smoothed_rtt_ms - self.min_rtt_ms;
-        let new_limit = if queueing < VEGAS_ALPHA {
-            // Light queue — grow, capped at config.max.
-            let next = self.current_limit + 1;
-            if next > self.config.max_connections {
-                self.config.max_connections
-            } else {
-                next
-            }
-        } else if queueing > VEGAS_BETA {
-            // Building queue — back off, floored at config.min.
-            let next = self.current_limit - 1;
-            if next < self.config.min_connections {
-                self.config.min_connections
-            } else {
-                next
-            }
-        } else {
-            self.current_limit
-        };
+        let change = if queueing < VEGAS_ALPHA { 1 }
+            else if queueing > VEGAS_BETA { -1 }
+            else { 0 };
+        let new_limit = self.config.adjust_limit(self.current_limit, change);
         if new_limit != self.current_limit {
             self.resize_count = self.resize_count + 1;
         }

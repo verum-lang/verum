@@ -1,0 +1,121 @@
+mount core.base.result.Result;
+mount core.database.common.error.{DbError, TimeoutPhase};
+mount core.database.common.retry.{RetryAttemptInfo, RetryPolicy};
+mount core.database.common.retry_run.{run_with_retry, run_with_retry_inspect, run_with_retry_sync, run_with_retry_inspect_sync};
+mount core.database.common.pool.AdaptiveSizerConfig;
+mount core.database.common.pool_supervisor.VegasSizerState;
+mount core.intrinsics.runtime.time.monotonic_nanos;
+
+static mut ATTEMPTS: Int = 0;
+static mut SUCCEED_ON: Int = 0;
+static mut OBSERVATIONS: Int = 0;
+static mut DELAYS: Int = 0;
+static mut VALID: Bool = true;
+
+fn reset_run(succeed_on: Int) {
+    ATTEMPTS = 0;
+    SUCCEED_ON = succeed_on;
+    OBSERVATIONS = 0;
+    DELAYS = 0;
+    VALID = true;
+}
+
+fn acquire() -> Result<Int, DbError> {
+    ATTEMPTS = ATTEMPTS + 1;
+    if ATTEMPTS == SUCCEED_ON { return Result.Ok(37); }
+    Result.Err(DbError.TimedOut { phase: TimeoutPhase.TpAcquire })
+}
+
+fn cancelled() -> Result<Int, DbError> {
+    ATTEMPTS = ATTEMPTS + 1;
+    Result.Err(DbError.Cancelled)
+}
+
+fn observe(info: RetryAttemptInfo) {
+    OBSERVATIONS = OBSERVATIONS + 1;
+    if info.attempt != OBSERVATIONS || info.last_error != "timeout in phase acquire" {
+        VALID = false;
+    }
+    DELAYS = DELAYS * 100 + info.next_delay_ms;
+}
+
+fn timed_out(result: Result<Int, DbError>) -> Bool {
+    match result {
+        Result.Err(DbError.TimedOut { phase: TimeoutPhase.TpAcquire }) => true,
+        _ => false,
+    }
+}
+
+fn probe_retry_sync() -> Int {
+    let policy = RetryPolicy.default();
+    if policy.delay_ceiling_ms(0) != 0 || policy.delay_ceiling_ms(1) != 10 ||
+       policy.delay_ceiling_ms(7) != 640 || policy.delay_ceiling_ms(Int.MAX) != 1000 { return 2; }
+    let mut state = 4;
+    if RetryPolicy.disabled().jittered_delay_ms(Int.MAX, &mut state) != 0 || state != 4 { return 3; }
+
+    reset_run(0);
+    if !timed_out(run_with_retry_sync(RetryPolicy.disabled(), acquire)) || ATTEMPTS != 1 { return 4; }
+    reset_run(0);
+    match run_with_retry_inspect_sync(RetryPolicy.aggressive(), cancelled, observe) {
+        Result.Err(DbError.Cancelled) => {},
+        _ => { return 5; }
+    }
+    if ATTEMPTS != 1 || OBSERVATIONS != 0 { return 6; }
+
+    reset_run(0);
+    let start = monotonic_nanos();
+    if !timed_out(run_with_retry_inspect_sync(policy.with_seed(1), acquire, observe)) { return 7; }
+    if monotonic_nanos() - start < 48_000_000 || !VALID ||
+       ATTEMPTS != 5 || OBSERVATIONS != 4 || DELAYS != 7_18_15_08 { return 8; }
+    reset_run(2);
+    let next = monotonic_nanos();
+    match run_with_retry_sync(RetryPolicy.default().with_seed(1), acquire) {
+        Result.Ok(37) => {},
+        _ => { return 9; }
+    }
+    if ATTEMPTS != 2 || monotonic_nanos() - next < 7_000_000 { return 10; }
+    1
+}
+
+async fn probe_retry_async() -> Int {
+    reset_run(5);
+    let start = monotonic_nanos();
+    match run_with_retry_inspect(RetryPolicy.default().with_seed(2), acquire, observe).await {
+        Result.Ok(37) => {},
+        _ => { return 2; }
+    }
+    if monotonic_nanos() - start < 82_000_000 || !VALID ||
+       ATTEMPTS != 5 || OBSERVATIONS != 4 || DELAYS != 1_04_34_43 { return 3; }
+    reset_run(0);
+    if !timed_out(run_with_retry(RetryPolicy.disabled(), acquire).await) || ATTEMPTS != 1 { return 4; }
+    reset_run(2);
+    match run_with_retry_inspect(RetryPolicy.default(), acquire, observe).await {
+        Result.Ok(37) => {},
+        _ => { return 5; }
+    }
+    if !VALID || OBSERVATIONS != 1 || DELAYS != 8 { return 6; }
+    1
+}
+
+fn probe_sizer_boundaries() -> Int {
+    let mut sizer = VegasSizerState.new(AdaptiveSizerConfig.default(2));
+    sizer.record_acquire_latency(-1);
+    if sizer.sample_count() != 0 || sizer.tick() != 2 { return 2; }
+    sizer.record_acquire_latency(10);
+    if sizer.tick() != 3 || sizer.tick() != 4 || sizer.tick() != 4 { return 3; }
+    sizer.record_acquire_latency(34);
+    if sizer.smoothed_rtt_ms() != 13 || sizer.tick() != 4 { return 4; }
+    sizer.record_acquire_latency(37);
+    if sizer.smoothed_rtt_ms() != 16 || sizer.tick() != 4 { return 5; }
+    sizer.record_acquire_latency(80);
+    if sizer.tick() != 3 || sizer.tick() != 2 || sizer.tick() != 1 || sizer.tick() != 1 { return 6; }
+    if sizer.resize_count() != 5 || sizer.sample_count() != 4 { return 7; }
+    let mut empty = VegasSizerState.new(AdaptiveSizerConfig.default(-2));
+    if empty.current_limit() != 1 { return 8; }
+    empty.record_acquire_latency(10);
+    if empty.tick() != 2 || empty.tick() != 2 { return 9; }
+    let mut full = VegasSizerState.new(AdaptiveSizerConfig.default(Int.MAX));
+    full.record_acquire_latency(10);
+    if full.tick() != Int.MAX || full.resize_count() != 0 { return 10; }
+    1
+}

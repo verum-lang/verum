@@ -25,6 +25,7 @@ module core.database.common.pool;
 
 mount base.{Result, Text, Maybe, None, Some};
 mount core.time.duration.{Duration};
+mount core.intrinsics.arithmetic.{saturating_add, saturating_mul};
 mount core.database.common.error.{DbError, AdapterId};
 mount core.database.common.protocol.Connection;
 
@@ -141,12 +142,21 @@ public type AdaptiveSizerConfig is {
 
 implement AdaptiveSizerConfig {
     public fn default(cpu_count: Int) -> AdaptiveSizerConfig {
+        let initial = cpu_count.max(1);
         AdaptiveSizerConfig {
             min_connections: 1,
-            max_connections: cpu_count * 2,
-            initial_connections: cpu_count,
+            max_connections: saturating_mul(initial, 2),
+            initial_connections: initial,
             target_p95_ms: 50,
             probe_interval_ms: 1000,
         }
+    }
+
+    public(in core.database.common) fn initial_limit(&self) -> Int {
+        self.initial_connections
+    }
+
+    public(in core.database.common) fn adjust_limit(&self, current: Int, change: Int) -> Int {
+        saturating_add(current, change).clamp(self.min_connections, self.max_connections)
     }
 }

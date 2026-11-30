@@ -26,7 +26,8 @@
 )
 module core.database.common.retry;
 
-mount base.{Result, Ok, Err, Text};
+mount base.{Result, Ok, Err, Text, Maybe};
+mount core.intrinsics.arithmetic.{wrapping_add, wrapping_mul};
 mount core.database.common.error.DbError;
 
 // -----------------------------------------------------------------------------
@@ -47,8 +48,7 @@ public type RetryPolicy is {
     /// Multiplier per attempt. Default 2.0 — pure binary exponential.
     multiplier_milli: Int,
 
-    /// PRNG seed. `0` means draw from the global PRNG; non-zero is for
-    /// deterministic-simulation testing.
+    /// Zero selects the default reproducible jitter sequence.
     seed: Int,
 }
 
@@ -84,26 +84,40 @@ implement RetryPolicy {
         }
     }
 
-    /// Compute the *exponential ceiling* for attempt `n` (zero-based)
-    /// in milliseconds. Caller draws U(0, ceiling) for full-jitter.
+    /// Select the jitter sequence for each run of this policy.
+    public fn with_seed(self, seed: Int) -> RetryPolicy {
+        RetryPolicy { seed, .. self }
+    }
+
+    public(in core.database.common) fn initial_jitter_state(&self) -> Int {
+        if self.seed == 0 { 0x1A2B3C4D5E6F7080 } else { self.seed }
+    }
+
+    public(in core.database.common) fn delay_after_failure(
+        &self, attempt: Int, error: &DbError, prng_state: &mut Int,
+    ) -> Maybe<Int> {
+        if attempt >= self.max_attempts || !error.is_retryable() { return Maybe.None; }
+        Maybe.Some(self.jittered_delay_ms(attempt, prng_state))
+    }
+
+    /// Upper bound in milliseconds after a failure. The first failure is attempt 1.
     public fn delay_ceiling_ms(&self, attempt: Int) -> Int {
         if attempt <= 0 {
             return 0;
         }
         // base * (mult/1000)^(attempt - 1), clamped to max_delay_ms.
         let mut acc_milli: Int = self.base_delay_ms * 1000;
+        let cap_milli = self.max_delay_ms * 1000;
         let mut k = 1;
-        while k < attempt {
+        while k < attempt && acc_milli < cap_milli {
             acc_milli = (acc_milli * self.multiplier_milli) / 1000;
             // Saturating clamp — avoid overflow on long retries.
-            let cap_milli = self.max_delay_ms * 1000;
             if acc_milli > cap_milli {
                 acc_milli = cap_milli;
             }
             k = k + 1;
         }
-        let result = acc_milli / 1000;
-        if result > self.max_delay_ms { self.max_delay_ms } else { result }
+        acc_milli / 1000
     }
 
     /// Full-jitter draw: U(0, delay_ceiling_ms(attempt)).
@@ -114,7 +128,7 @@ implement RetryPolicy {
             return 0;
         }
         // Numerical Recipes LCG — adequate for jitter; not for crypto.
-        *prng_state = (*prng_state * 1664525) + 1013904223;
+        *prng_state = wrapping_add(wrapping_mul(*prng_state, 1664525), 1013904223);
         let r = (*prng_state) & 0x7FFF_FFFF;
         r % (ceiling + 1)
     }
@@ -125,9 +139,9 @@ implement RetryPolicy {
 // -----------------------------------------------------------------------------
 
 public type RetryAttemptInfo is {
-    attempt: Int,
-    last_error: Text,
-    next_delay_ms: Int,
+    public attempt: Int,
+    public last_error: Text,
+    public next_delay_ms: Int,
 }
 
 // -----------------------------------------------------------------------------
