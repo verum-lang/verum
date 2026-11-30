@@ -76,7 +76,8 @@ module core.net.weft.bufpool;
 mount core.collections.list.{List};
 mount core.sync.Mutex;
 mount core.sync.atomic.{AtomicInt, AtomicBool, MemoryOrdering};
-mount core.base.memory.{ptr_offset};
+mount core.base.memory.{alloc_zeroed, dealloc};
+mount core.intrinsics.memory.{ptr_offset_mut, slice_from_raw_parts, slice_from_raw_parts_mut};
 mount core.sys.common.{IOVec};
 
 @cfg(target_os = "linux")
@@ -134,12 +135,48 @@ implement Clone for BufferPoolConfig {
 // Pool state
 // =============================================================================
 
+/// Owns a fixed byte allocation for the pool and its outstanding leases.
+type BufferSlab is {
+    base: &unsafe Byte,
+    size: Int,
+    write_gate: Mutex<()>,
+};
+
+implement BufferSlab {
+    fn new(size: Int) -> BufferSlab {
+        BufferSlab { base: alloc_zeroed(size, 1), size: size, write_gate: Mutex.new(()) }
+    }
+
+    fn bytes(&self) -> &[Byte] {
+        // SAFETY: the owner keeps this allocation fixed, and descriptor construction holds write_gate.
+        unsafe { slice_from_raw_parts(self.base as *const Byte, self.size as USize) }
+    }
+
+    fn write_slot(&self, start: Int, bytes: &[Byte], count: Int) {
+        let _guard = self.write_gate.lock_recover();
+        // SAFETY: the exclusive lease supplies a checked slot and caps count at its length.
+        let data = unsafe {
+            let slot = ptr_offset_mut(self.base as *mut Byte, start as ISize);
+            slice_from_raw_parts_mut(slot, count as USize)
+        };
+        let mut i = 0;
+        while i < count {
+            data[i] = bytes[i];
+            i = i + 1;
+        }
+    }
+}
+
+implement Drop for BufferSlab {
+    fn drop(&mut self) { dealloc(self.base, self.size, 1); }
+}
+
 /// Pre-allocated slab: one contiguous byte block holding `count`
 /// buffers of `buf_size` bytes each. `free_indices` holds the stack
 /// of indices whose slice is currently available.
 type BufferPoolState is {
-    config: BufferPoolConfig,
-    slab: List<Byte>,                  // contiguous backing memory
+    slots: List<(Int, Int)>,           // byte offset and length in the fixed allocation
+    slab: BufferSlab,
     free_indices: Mutex<List<Int>>,
     /// Cumulative acquire count — metric signal.
     acquires_total: AtomicInt,
@@ -166,14 +203,20 @@ implement BufferPool {
         if config.count <= 0 || config.buf_size < 4096 {
             panic("BufferPool: count > 0 and buf_size >= 4096 required");
         }
-        let total_bytes = config.count * config.buf_size;
-        let mut slab: List<Byte> = List.with_capacity(total_bytes);
-        let mut i: Int = 0;
-        while i < total_bytes { slab.push(0); i = i + 1; }
+        let total_bytes = match config.count.checked_mul(config.buf_size) {
+            Maybe.Some(total) => total,
+            Maybe.None => panic("BufferPool: slab byte count overflows Int"),
+        };
+        let slab = BufferSlab.new(total_bytes);
 
         let mut free: List<Int> = List.with_capacity(config.count);
-        let mut j: Int = 0;
-        while j < config.count { free.push(j); j = j + 1; }
+        let mut slots: List<(Int, Int)> = List.with_capacity(config.count);
+        let mut index: Int = 0;
+        while index < config.count {
+            slots.push((index * config.buf_size, config.buf_size));
+            free.push(index);
+            index = index + 1;
+        }
 
         // Kernel-side registration is performed post-construction
         // via `register_with_iouring(driver)` once the runtime layer
@@ -182,7 +225,7 @@ implement BufferPool {
         // no longer attempts a no-driver registration.
         BufferPool {
             state: Shared.new(BufferPoolState {
-                config: config.clone(),
+                slots: slots,
                 slab: slab,
                 free_indices: Mutex.new(free),
                 acquires_total: AtomicInt.new(0),
@@ -199,8 +242,9 @@ implement BufferPool {
     /// Try to lease a buffer. Returns `Maybe.None` if the pool is exhausted
     /// — caller is expected to fall back to on-heap List<Byte>.
     public fn acquire(&self) -> Maybe<BufferHandle> {
+        let pool = self.state.clone();
         self.state.acquires_total.fetch_add(1, MemoryOrdering.AcqRel);
-        let mut free = self.state.free_indices.lock().unwrap_or_else(|p| p.into_inner());
+        let mut free = self.state.free_indices.lock_recover();
         match free.pop() {
             Maybe.None => {
                 self.state.misses_total.fetch_add(1, MemoryOrdering.AcqRel);
@@ -208,7 +252,7 @@ implement BufferPool {
             }
             Maybe.Some(idx) => Maybe.Some(BufferHandle {
                 index: idx,
-                pool: self.state.clone(),
+                pool: pool,
             }),
         }
     }
@@ -220,23 +264,18 @@ implement BufferPool {
     /// Build the IOVec[] view over the slab — one entry per buffer
     /// slot. Kept public so non-Linux callers writing portable
     /// readv/writev paths can leverage the registered layout without
-    /// depending on `IoUringDriver`.
+    /// depending on `IoUringDriver`. Keep the pool alive until all operations
+    /// using the descriptors have completed.
     public fn build_iovecs(&self) -> List<IOVec> {
-        let count = self.state.config.count;
-        let buf_size = self.state.config.buf_size;
-        let base: &unsafe Byte = self.state.slab.as_ptr();
-        let mut iovecs: List<IOVec> = List.with_capacity(count);
-        let mut i: Int = 0;
-        while i < count {
-            let entry_ptr = unsafe { ptr_offset(base, i * buf_size) };
-            iovecs.push(IOVec.from_raw_parts(entry_ptr, buf_size));
-            i = i + 1;
-        }
-        iovecs
+        let _guard = self.state.slab.write_gate.lock_recover();
+        let slab = self.state.slab.bytes();
+        self.state.slots.map(|slot| {
+            IOVec.from_slice(&slab[slot.0..slot.0 + slot.1])
+        })
     }
 
     public fn free_count(&self) -> Int {
-        let free = self.state.free_indices.lock().unwrap_or_else(|p| p.into_inner());
+        let free = self.state.free_indices.lock_recover();
         free.len()
     }
 
@@ -266,10 +305,9 @@ public type BufferHandle is {
 
 implement BufferHandle {
     /// Returns (start, len) into the pool's slab for this buffer.
-    /// Use with `slab_mut(pool)` for direct write access.
+    /// The range stays fixed until this handle returns its slot to the pool.
     public fn slot(&self) -> (Int, Int) {
-        let size = self.pool.config.buf_size;
-        (self.index * size, size)
+        self.pool.slots[self.index]
     }
 
     /// Zero-based buffer index — this IS the `IOSQE_BUFFER_SELECT`
@@ -284,20 +322,7 @@ implement BufferHandle {
     public fn write_at(&mut self, data: &[Byte]) -> Int {
         let (start, size) = self.slot();
         let n = if data.len() < size { data.len() } else { size };
-        // Mutex-lock slab only long enough to copy — low contention
-        // because different leases address different ranges.
-        let slab_state = &self.pool;
-        // core.mem slab mutation needs raw access; Phase-5 skeleton
-        // uses the already-allocated List<Byte>. A pointer-based
-        // zero-copy variant is the io_uring-era follow-up.
-        // NOTE: the pool's slab is Shared<Mutex<...>> in a fuller impl;
-        // here the simple read-mostly pattern suffices because the
-        // slab length never changes post-construction.
-        let mut i: Int = 0;
-        while i < n {
-            slab_state.slab.set(start + i, data[i]);
-            i = i + 1;
-        }
+        self.pool.slab.write_slot(start, data, n);
         n
     }
 }
@@ -305,7 +330,7 @@ implement BufferHandle {
 implement Drop for BufferHandle {
     fn drop(&mut self) {
         // Return index to free list.
-        let mut free = self.pool.free_indices.lock().unwrap_or_else(|p| p.into_inner());
+        let mut free = self.pool.free_indices.lock_recover();
         free.push(self.index);
     }
 }

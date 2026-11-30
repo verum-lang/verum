@@ -58,17 +58,19 @@ implement<T> Mutex<T> {
     // Acquire lock && return guard.
     // Blocks until lock is available.
     public fn lock(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> {
-        self.futex.lock();
-
-        let guard = MutexGuard {
-            mutex: self,
-        };
+        let guard = self.lock_recover();
 
         if self.poisoned.load(MemoryOrdering.Acquire) {
             Result.Err(PoisonError.new(guard))
         } else {
             Result.Ok(guard)
         }
+    }
+
+    /// Acquire the guard even if the mutex is poisoned. The poison flag is preserved.
+    public(in core) fn lock_recover(&self) -> MutexGuard<T> {
+        self.futex.lock();
+        MutexGuard { mutex: self }
     }
 
     // Try to acquire lock without blocking.

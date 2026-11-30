@@ -347,7 +347,7 @@ public type IOVec is {
 
 implement IOVec {
     /// Create an I/O vector from a byte slice.
-    fn from_slice(slice: &[Byte]) -> IOVec {
+    public(in core) fn from_slice(slice: &[Byte]) -> IOVec {
         IOVec {
             base: slice.as_ptr() as &unsafe Byte,
             len: slice.len(),
