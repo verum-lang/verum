@@ -1332,6 +1332,9 @@ pub(crate) enum ReferenceOrigin {
     /// Its value does not itself carry a managed loan.
     RawAddress(Box<[crate::ty::RecordReceiver]>),
     Candidates(Box<[crate::ty::RecordReceiver]>),
+    /// Every lifetime bound of a shared handle is known, but the selected
+    /// address need not be any particular bound's own slot.
+    BorrowBounds(Box<[crate::ty::RecordReceiver]>),
     /// All activation-local loans held by an owned value are accounted for.
     OwnedPayload(Box<[crate::ty::RecordReceiver]>),
     /// A record literal supplied an exhaustive observation for every field.
@@ -1404,6 +1407,8 @@ impl RecordPlace {
     fn may_replace_reference(&mut self) {
         if let Some(ReferenceOrigin::Exact(origin) | ReferenceOrigin::Interior(origin)) = &self.reference {
             self.reference = Some(ReferenceOrigin::Candidates(Box::new([origin.clone()])));
+        } else if let Some(ReferenceOrigin::BorrowBounds(origins)) = &self.reference {
+            self.reference = Some(ReferenceOrigin::Candidates(origins.clone()));
         }
     }
 
@@ -1936,7 +1941,7 @@ impl TypeEnv {
         if reference {
             match place.reference.as_ref()? {
                 ReferenceOrigin::Exact(source) => return Some(source.clone()),
-                ReferenceOrigin::Interior(_) | ReferenceOrigin::RawAddress(_) | ReferenceOrigin::Candidates(_) | ReferenceOrigin::OwnedPayload(_)
+                ReferenceOrigin::Interior(_) | ReferenceOrigin::RawAddress(_) | ReferenceOrigin::Candidates(_) | ReferenceOrigin::BorrowBounds(_) | ReferenceOrigin::OwnedPayload(_)
                 | ReferenceOrigin::OwnedRecord { .. } => return None,
                 ReferenceOrigin::Parameter => {}
             }
@@ -1958,7 +1963,7 @@ impl TypeEnv {
             let mut origins = match &place.reference {
                 Some(ReferenceOrigin::Interior(storage)) => List::from_single(storage.clone()),
                 Some(
-                    ReferenceOrigin::Candidates(inputs) | ReferenceOrigin::OwnedPayload(inputs),
+                    ReferenceOrigin::Candidates(inputs) | ReferenceOrigin::BorrowBounds(inputs) | ReferenceOrigin::OwnedPayload(inputs),
                 ) => List::from(inputs.as_ref()),
                 Some(ReferenceOrigin::OwnedRecord { origins, .. }) => origins.clone(),
                 _ => List::new(),
@@ -2038,7 +2043,7 @@ impl TypeEnv {
     pub(crate) fn binding_has_payload_origins(&mut self, name: &str) -> bool {
         self.local_record_place(name).is_some_and(|place| {
             place.unverified_writes.0.is_empty()
-                && matches!(place.reference, Some(ReferenceOrigin::OwnedPayload(_) | ReferenceOrigin::OwnedRecord { .. }))
+                && matches!(place.reference, Some(ReferenceOrigin::BorrowBounds(_) | ReferenceOrigin::OwnedPayload(_) | ReferenceOrigin::OwnedRecord { .. }))
         })
     }
 
@@ -2142,7 +2147,7 @@ impl TypeEnv {
         while scope.parent.is_some() {
             for place in scope.record_places.values_mut() {
                 if matches!(place.reference, Some(ReferenceOrigin::Parameter | ReferenceOrigin::Exact(_) | ReferenceOrigin::Interior(_)
-                    | ReferenceOrigin::Candidates(_) | ReferenceOrigin::OwnedPayload(_) | ReferenceOrigin::OwnedRecord { .. })) {
+                    | ReferenceOrigin::Candidates(_) | ReferenceOrigin::BorrowBounds(_) | ReferenceOrigin::OwnedPayload(_) | ReferenceOrigin::OwnedRecord { .. })) {
                     place.may_replace_reference();
                     place.unverified_writes.insert(&[], span);
                 }
@@ -2201,7 +2206,7 @@ impl TypeEnv {
             {
                 let mut origins = match &place.reference {
                     Some(ReferenceOrigin::Exact(origin) | ReferenceOrigin::Interior(origin)) => List::from_iter([origin.clone()]),
-                    Some(ReferenceOrigin::Candidates(origins) | ReferenceOrigin::OwnedPayload(origins)) => List::from(origins.as_ref()),
+                    Some(ReferenceOrigin::Candidates(origins) | ReferenceOrigin::BorrowBounds(origins) | ReferenceOrigin::OwnedPayload(origins)) => List::from(origins.as_ref()),
                     Some(ReferenceOrigin::OwnedRecord { origins, fields }) => source.fields.first()
                         .and_then(|field| fields.get(field)).cloned()
                         .unwrap_or_else(|| origins.clone()),

@@ -150,18 +150,23 @@ impl TypeRegistry {
 
     /// A source protocol is an open family. Its checked calling convention
     /// constrains every implementation, without identifying a particular body.
-    pub(crate) fn register_bound_static_target(
+    pub(crate) fn register_bound_member_target(
         &mut self,
         span: Span,
         ty: Type,
         method: &crate::protocol::ProtocolMethod,
+        owner: Option<&Type>,
     ) {
-        let explicit_inputs = method.receiver_kind() == Some(crate::core_metadata::ReceiverKind::None)
-            && method.context_requirements.is_empty()
+        use crate::core_metadata::ReceiverKind;
+        let safe_inputs = method.context_requirements.is_empty()
             && method.scope.as_ref().is_some_and(|scope| {
                 !scope.requires_unsafe && scope.extern_abi.is_none() && !scope.is_variadic
             });
-        self.record_call_target(span, ty, None, explicit_inputs, None, None, None, None);
+        let kind = method.receiver_kind();
+        let explicit_inputs = safe_inputs && kind == Some(ReceiverKind::None);
+        let receiver = owner.filter(|_| safe_inputs && !method.is_async && kind == Some(ReceiverKind::SelfRef))
+            .map(|owner| Type::Reference { mutable: false, inner: Box::new(owner.clone()) });
+        self.record_call_target(span, ty, None, explicit_inputs, receiver, None, None, None);
     }
 
     /// A selected source receiver is separate from the explicit argument list.

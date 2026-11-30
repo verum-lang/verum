@@ -114,3 +114,33 @@ fn probe_extraction() -> Int {
     );
     joined_task::check_both_images(module, "core.collections.deque.probe_extraction", 73);
 }
+
+#[test]
+fn cloned_values_can_keep_element_storage_and_its_stored_references() {
+    let probe = r#"
+type Entry is { source: &Int, selected: &Int, marker: Int };
+implement Clone for Entry {
+    fn clone(&self) -> Self {
+        Entry { source: self.source, selected: &self.marker, marker: 0 }
+    }
+}
+fn probe_cloned_slots() -> Int {
+    let first = 19;
+    let second = 31;
+    let mut queue: Deque<Entry> = Deque.with_capacity(2);
+    queue.push_back(Entry { source: &first, selected: &second, marker: 41 });
+    queue.push_back(Entry { source: &second, selected: &first, marker: 73 });
+    let copied = queue.to_list();
+    if copied.len() != 2 { return 1; }
+    let a = copied.index(0);
+    let b = copied.index(1);
+    if *a.source != first || *b.source != second { return 2; }
+    if *a.selected != 41 || *b.selected != 73 || a.marker != 0 || b.marker != 0 { return 3; }
+    73
+}
+"#;
+    let module = joined_task::module_with_rosters(
+        "collections/deque.vr", probe, &["deque_operations.symbols"],
+    );
+    joined_task::check_both_images(module, "core.collections.deque.probe_cloned_slots", 73);
+}

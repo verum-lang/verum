@@ -1795,3 +1795,39 @@ fn factory_results_keep_the_origin_of_each_stored_value() {
         }
     }
 }
+
+#[test]
+fn a_result_from_a_shared_bound_receiver_retains_its_storage_and_payload() {
+    let declaration = "public type Duplicate is protocol { fn duplicate(&self)->Self; };";
+    let provider = format!("module items; {declaration}");
+    for (body, refused) in [
+        ("fn copy_item<T:Duplicate>(value:&T)->List<T> {
+            let mut out:List<T> = []; out.push(value.duplicate()); out
+        }", None),
+        ("fn copy_item<T:Duplicate>(value:T)->List<T> {
+            let mut out:List<T> = []; out.push(value.duplicate()); out
+        }", Some("value")),
+        ("fn copy_item<T:Duplicate>(value:T)->List<T> {
+            let slot=&value; let mut out:List<T> = []; out.push(slot.duplicate()); out
+        }", Some("value")),
+        ("fn copy_item<T:Duplicate>(value:&T, alter:fn(&mut T), other:&mut T)->List<T> {
+            alter(other); let mut out:List<T> = []; out.push(other.duplicate()); out
+        }", Some("cannot establish")),
+        ("fn copy_item<T:Duplicate>(value:&T, select:fn(&T)->&T)->List<T> {
+            let item=select(value); let mut out:List<T> = []; out.push(item.duplicate()); out
+        }", Some("cannot establish")),
+        ("context Hidden { fn origin()->Int; }
+          type Contextual is protocol { fn source(&self)->&Int using [Hidden]; };
+          fn hidden<T:Contextual>(value:&T)->List<&Int> using [Hidden] {
+            let item=value.source(); let mut out:List<&Int> = []; out.push(item); out
+        }", Some("cannot establish")),
+    ] {
+        let consumer = format!("mount core.collections.list.List; mount items.Duplicate; {body}");
+        let found = registered_errors([("core.collections.list", list_with_push()),
+            ("items", provider.clone().into()), ("consumer", consumer.into())]);
+        match refused {
+            None => assert!(found.is_empty(), "{body}: {found:?}"),
+            Some(message) => assert!(found.iter().any(|e| e.contains(message)), "{body}: {found:?}"),
+        }
+    }
+}

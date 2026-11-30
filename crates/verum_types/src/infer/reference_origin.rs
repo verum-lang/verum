@@ -669,6 +669,9 @@ impl TypeChecker {
             for source in &candidates {
                 self.retain_origin(source, Some(holder), value.span)?;
             }
+            if self.complete_slot_value_origins(value) {
+                return Ok(Some(ReferenceOrigin::BorrowBounds(candidates.into_boxed_slice())));
+            }
         }
         Ok((!candidates.is_empty())
             .then(|| ReferenceOrigin::Candidates(candidates.into_boxed_slice())))
@@ -965,6 +968,12 @@ impl TypeChecker {
             self.record_evaluated_origins(span, None);
             return Ok(());
         }
+        if callable.is_none() && let Some((receiver, true)) = receiver
+            && let Some(origins) = self.shared_receiver_result_bounds(span, receiver, result, args)
+        {
+            self.record_owned_value_origins(span, Some(origins), true);
+            return Ok(());
+        }
         let mut found = List::new();
         let mut returned_parameters = None;
         for (index, argument) in args.iter().enumerate() {
@@ -1037,6 +1046,54 @@ impl TypeChecker {
             && args.iter().all(|argument| self.operand_has_complete_payload(argument));
         self.record_owned_value_origins(span, Some(found), complete);
         Ok(())
+    }
+
+    /// A selected safe method with no other borrow-carrying input can lend
+    /// its receiver or forward its contents. Preserve both possibilities.
+    fn shared_receiver_result_bounds(
+        &mut self, span: verum_ast::Span, receiver: &Expr, result: &Type, args: &[Expr],
+    ) -> Option<List<RecordReceiver>> {
+        if self.deref_adjustments.contains_key(&receiver.span)
+            || self.type_registry.callable_declaration(span).is_some_and(|(_, source)|
+                source.is_async || source.is_generator)
+        { return None; }
+        let Type::Reference { mutable: false, inner } = self.type_registry.declared_receiver(span)?
+            else { return None; };
+        let owner = self.unifier.apply(inner);
+        let result = self.unifier.apply(result);
+        let shared_result = matches!(result, Type::Reference { mutable: false, .. });
+        let same_parameter = matches!(owner, Type::Var(var) if self.unifier.is_rigid(var)) && result == owner;
+        if !shared_result && !same_parameter { return None; }
+        let Type::Function { params, contexts, .. } = self.type_registry.lookup_call_target(span)? else { return None; };
+        if params.len() != args.len() || contexts.as_ref().is_some_and(|inputs| !inputs.is_empty())
+            || !params.iter().all(|param| self.forwarding_scalar(&self.unifier.apply(param)))
+        { return None; }
+        let actual = self.observed_operand_type(receiver)?;
+        let places = match actual {
+            Type::Reference { mutable: false, inner } if self.types_equivalent(&inner, &owner) => {
+                if let Some(place) = self.reference_result_origin(receiver) {
+                    List::from_single(place)
+                } else if self.observed_known_owned_payload(receiver) {
+                    self.observed_operand_origins(receiver)?
+                } else {
+                    return None;
+                }
+            }
+            actual if self.types_equivalent(&actual, &owner) => self.borrowed_call_input_origins(
+                receiver, AutoBorrowRoot::IncludeExclusive,
+            )?,
+            _ => return None,
+        };
+        if places.is_empty() { return None; }
+        let mut bounds = places.clone();
+        for place in places {
+            if !self.ctx.env.storage_has_payload_origins(place.binding)
+                || !self.check_payload_origin_observation(&place, span) { return None; }
+            for stored in self.ctx.env.referent_value_origins(&place)? {
+                if !bounds.contains(&stored) { bounds.push(stored); }
+            }
+        }
+        Some(bounds)
     }
 
     pub(super) fn collect_evaluated_operand_origins(

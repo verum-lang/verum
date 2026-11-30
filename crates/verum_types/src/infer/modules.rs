@@ -19317,7 +19317,6 @@ impl TypeChecker {
                                 let instantiated_method_ty = self.instantiate_bounded_protocol_method(
                                     &declaration, &recv_ty, bound, &bounds, type_args, receiver, args, span,
                                 )?;
-                                self.type_registry.register_call_target(span, instantiated_method_ty.clone());
 
                                 // Check arguments against parameter types
                                 if let Type::Function {

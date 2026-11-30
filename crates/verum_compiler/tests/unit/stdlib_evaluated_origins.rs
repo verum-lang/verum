@@ -4,6 +4,31 @@
 use super::*;
 
 #[test]
+fn cloning_a_borrowed_deque_element_retains_its_owner() {
+    let session = crate::Session::new(crate::CompilerOptions::default());
+    let (registry, phase) = release_stdlib_graph(&session);
+    let check = |body: &str| {
+        let source = format!("module loan_probe; mount core.collections.deque.Deque;
+            mount core.collections.list.List; mount core.base.protocols.Clone; {body}");
+        let module = Parser::new(&source).parse_module().unwrap();
+        check_source_module(&mut phase.configured_checker(), "loan_probe", &module, &registry)
+    };
+    check("fn copy<T:Clone>(queue:&Deque<T>, i:Int)->List<T> {
+        let item:&T=queue.index(i); let mut out:List<T> = [];
+        out.push(item.clone()); out
+    }").expect("the borrowed element and its payload live in the caller");
+    for body in [
+        "fn copy<T:Clone>(item:T)->List<T> {
+            let ptr=&item; let mut out:List<T> = []; out.push(ptr.clone()); out }",
+        "fn copy<T:Clone>(queue:Deque<T>, i:Int)->List<T> {
+            let item:&T=queue.index(i); let mut out:List<T> = []; out.push(item.clone()); out }",
+    ] {
+        let errors = check(body).expect_err("a bound implementation can return a loan of its own slot");
+        assert!(errors.iter().any(|error| error.code() == Some("E312")), "{body}: {errors:#?}");
+    }
+}
+
+#[test]
 fn owned_iteration_transfers_element_loans_to_the_destination() {
     let session = crate::Session::new(crate::CompilerOptions::default());
     let (registry, phase) = release_stdlib_graph(&session);

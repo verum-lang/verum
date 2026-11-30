@@ -123,7 +123,7 @@ impl TypeChecker {
         }
         let result = self.unifier.apply(return_type);
         let signature = self.unifier.apply(&signature);
-        self.type_registry.register_bound_static_target(span, signature, &selected.method);
+        self.type_registry.register_bound_member_target(span, signature, &selected.method, None);
         Ok(Some(super::InferResult::method(result, Some(crate::core_metadata::ReceiverKind::None))))
     }
 
@@ -735,11 +735,13 @@ impl TypeChecker {
         drop(checker);
         let premise = crate::protocol::WhereClause { ty: receiver.clone(), bounds: selected };
         let signature = self.resolve_bounded_method_signature(&signature, &premise, span)?;
-        if let Some(owner) = method.scope.as_ref().and_then(|scope| scope.term_owner.as_ref()) {
-            self.apply_term_inputs(&signature, owner, Some(object), operands, span)
+        let signature = if let Some(owner) = method.scope.as_ref().and_then(|scope| scope.term_owner.as_ref()) {
+            self.apply_term_inputs(&signature, owner, Some(object), operands, span)?
         } else {
-            Ok(signature)
-        }
+            signature
+        };
+        self.type_registry.register_bound_member_target(span, signature.clone(), method, Some(receiver));
+        Ok(signature)
     }
 
     /// Freshen method-local quantifiers only. The owner's arguments may be
