@@ -723,3 +723,59 @@ fn equal_method_operands_keep_contextual_result_selection() {
         }
     "#, true);
 }
+
+#[test]
+fn universal_index_keeps_its_declared_key_and_output() {
+    let protocols = ("core.base.protocols", r#"
+        public type Index<K> is protocol { type Output; fn index(&self, k: K) -> &Self.Output; };
+        public type IndexMut<K> is protocol extends Index<K> { fn index_mut(&mut self, k: K) -> &mut Self.Output; };
+    "#);
+    for body in [
+        "fn loan<T: IndexMut<Int>>(s: &mut T) -> &mut T.Output { &mut s[2] }",
+        "fn loan<T: Index<Text>>(s: &T) -> &T.Output { &s[\"flag\"] }",
+        "fn loan<K, T: Index<K>>(s: &T, k: K) -> &T.Output { &s[k] }",
+        "fn store<T: IndexMut<Int, Output=Int>>(s: &mut T) { s[0] = 42; }",
+        "fn store<T: IndexMut<Int>>(s: &mut T) where T.Output = Int { s[0] = 42; }",
+        "fn get<T: Index<Text, Output=Bool> + Index<Int, Output=Int>>(s: &T) -> (Bool, Int) { (s[\"x\"], s[0]) }",
+        "fn store<T: IndexMut<Int, Output=Int> + IndexMut<Text, Output=Bool>>(s: &mut T) { s[0] = 7; s[\"x\"] = true; }",
+        "fn same<A>(a: &A, b: &A) {} fn pair<T: Index<Int> + Index<Text>>(s: &T) { same(&s[0], &s[1]); }",
+    ] {
+        let source = format!("mount core.base.protocols.{{Index, IndexMut}}; {body}");
+        let found = errors(&source, &[protocols]);
+        assert!(found.is_empty(), "{body}: {found:#?}");
+    }
+    for body in [
+        "fn store<T: IndexMut<Int>>(s: &mut T) { s[0] = 42; }",
+        "fn get<T: Index<Int>>(s: &T) -> Int { s[0] }",
+        "fn get<T>(s: &T) -> Int { s[0] }",
+        "fn get<T: Index<Text, Output=Bool>>(s: &T) -> Bool { s[0] }",
+        "fn store<T: IndexMut<Text, Output=Bool> + IndexMut<Int, Output=Int>>(s: &mut T) { s[\"x\"] = 7; }",
+        "fn same<A>(a: &A, b: &A) {} fn pair<T: Index<Int> + Index<Text>>(s: &T) { same(&s[0], &s[\"x\"]); }",
+        "type Other<K> is protocol { type Output; }; fn get<T: Other<Int, Output=Int>>(s: &T) -> Int { s[0] }",
+    ] {
+        let source = format!("mount core.base.protocols.{{Index, IndexMut}}; {body}");
+        assert!(!errors(&source, &[protocols]).is_empty(), "{body}");
+    }
+}
+
+#[test]
+fn writing_an_integer_requires_that_equality_at_each_instantiation() {
+    let protocols = ("core.base.protocols", r#"
+        public type Index<K> is protocol { type Output; fn index(&self, k: K) -> &Self.Output; };
+        public type IndexMut<K> is protocol extends Index<K> { fn index_mut(&mut self, k: K) -> &mut Self.Output; };
+    "#);
+    for element in ["Int", "Bool"] {
+        let source = format!(r#"
+            mount core.base.protocols.{{Index, IndexMut}};
+            type Flags is {{ entry: {element}, text_flag: Bool }};
+            implement Index<Text> for Flags {{ type Output=Bool; fn index(&self, k:Text) -> &Bool {{ &self.text_flag }} }}
+            implement IndexMut<Text> for Flags {{ fn index_mut(&mut self, k:Text) -> &mut Bool {{ &mut self.text_flag }} }}
+            implement Index<Int> for Flags {{ type Output={element}; fn index(&self, n:Int) -> &{element} {{ &self.entry }} }}
+            implement IndexMut<Int> for Flags {{ fn index_mut(&mut self, n:Int) -> &mut {element} {{ &mut self.entry }} }}
+            fn write<T: IndexMut<Int, Output=Int>>(s:&mut T) {{ s[0] = 42; }}
+            fn use_slot(s:&mut Flags) {{ write(s); }}
+        "#);
+        let found = errors(&source, &[protocols]);
+        assert_eq!(found.is_empty(), element == "Int", "{element}: {found:#?}");
+    }
+}

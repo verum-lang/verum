@@ -50,6 +50,8 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) term_parameters: Option<Map<Text, Type>>,
     pub(super) body_terms: Map<u64, Type>,
     pub projection_assumptions: Vec<crate::protocol::WhereClause>,
+    /// A body can use two distinct unresolved index outputs on the same parameter.
+    pub(super) abstract_index_outputs: Map<crate::ty::TypeVar, List<(crate::protocol::ProtocolBound, Type)>>,
     pub callable_assumptions: List<(Type, Type)>,
     pub type_equalities: List<crate::context::TypeEquality>,
     /// Qualified constructor values staged with the declaration transaction.
