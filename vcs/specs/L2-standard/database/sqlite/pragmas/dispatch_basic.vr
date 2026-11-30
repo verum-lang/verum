@@ -1,4 +1,4 @@
-// @test: typecheck-pass
+// @test: run-interpreter
 // @tier: 0
 // @level: L2
 // @tags: sqlite, pragma, dispatch
@@ -69,7 +69,7 @@ fn test_default_config_reads() {
     let mut cfg = pragma_config_default();
     match execute(&mut cfg, &"foreign_keys".clone(), None, None) {
         PrRow(row) => match &row[0] {
-            RInt(x) => assert_eq(x, 0 as Int64),
+            RInt(x) => assert_eq(*x, 0_i64),
             _       => panic("foreign_keys default → 0"),
         },
         _ => panic("foreign_keys read → PrRow"),
@@ -93,7 +93,7 @@ fn test_write_then_read_parity_int() {
     );
     match execute(&mut cfg, &"foreign_keys".clone(), None, None) {
         PrRow(row) => match &row[0] {
-            RInt(x) => assert_eq(x, 1 as Int64),
+            RInt(x) => assert_eq(*x, 1_i64),
             _       => panic("expected RInt"),
         },
         _ => panic("expected PrRow"),
@@ -141,13 +141,54 @@ fn test_read_only_pragma_rejects_write() {
 
 fn test_pragma_scope_taxonomy() {
     let s_cache = pragma_spec(&PCacheSize);
-    match s_cache.scope { SConnection => {}, _ => panic("cache_size = connection") };
+    match s_cache.scope() { SConnection => {}, _ => panic("cache_size = connection") };
     let s_jmode = pragma_spec(&PJournalMode);
-    match s_jmode.scope { SDatabase => {}, _ => panic("journal_mode = database") };
+    match s_jmode.scope() { SDatabase => {}, _ => panic("journal_mode = database") };
     let s_int = pragma_spec(&PIntegrityCheck);
-    match s_int.scope { SReadOnly => {}, _ => panic("integrity_check = read_only") };
+    match s_int.scope() { SReadOnly => {}, _ => panic("integrity_check = read_only") };
     let s_ws = pragma_spec(&PWritableSchema);
-    match s_ws.scope { SDangerous => {}, _ => panic("writable_schema = dangerous") };
+    match s_ws.scope() { SDangerous => {}, _ => panic("writable_schema = dangerous") };
+}
+
+fn test_settings_and_unavailable_operations() {
+    let mut cfg = pragma_config_default();
+    match execute(&mut cfg, &"temp_store", None, Some("memory")) {
+        PrEmpty => {}, _ => panic("set temp_store from a parenthesized argument"),
+    }
+    match execute(&mut cfg, &"temp_store", None, None) {
+        PrRow(r) => match &r[0] { RInt(n) => assert(*n == 2_i64), _ => panic("temp_store type") },
+        _ => panic("temp_store value"),
+    }
+    match execute(&mut cfg, &"page_size", Some(RInt(777_i64)), None) {
+        PrError(_) => {}, _ => panic("invalid page_size"),
+    }
+    match execute(&mut cfg, &"page_size", None, None) {
+        PrRow(r) => match &r[0] { RInt(n) => assert(*n == 4096_i64), _ => panic("page_size type") },
+        _ => panic("failed mutation changed page_size"),
+    }
+    for key in ["quick_check", "integrity_check", "page_count", "wal_checkpoint", "table_info"] {
+        match execute(&mut cfg, &key, None, None) {
+            PrError(_) => {}, _ => panic("connection-dependent PRAGMA answered without a database"),
+        }
+    }
+    match execute(&mut cfg, &"pragma_list", None, None) {
+        PrRows(rows) => {
+            let mut saw_temp_store = false;
+            let mut saw_recursive_triggers = false;
+            for row in &rows {
+                match &row[0] {
+                    RText(name) => {
+                        assert(pragma_from_name(name).is_some());
+                        if name.eq("temp_store") { saw_temp_store = true; }
+                        if name.eq("recursive_triggers") { saw_recursive_triggers = true; }
+                    }
+                    _ => panic("catalogue row type"),
+                }
+            }
+            assert(saw_temp_store && saw_recursive_triggers);
+        }
+        _ => panic("pragma_list rows"),
+    }
 }
 
 fn main() {
@@ -160,4 +201,5 @@ fn main() {
     test_compile_options_returns_rows();
     test_read_only_pragma_rejects_write();
     test_pragma_scope_taxonomy();
+    test_settings_and_unavailable_operations();
 }

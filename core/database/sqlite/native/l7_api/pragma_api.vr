@@ -60,6 +60,7 @@ mount collections.List;
 mount core.database.sqlite.native.l4_vdbe.register.{
     Register, RNull, RInt, RText,
 };
+public mount core.database.sqlite.native.pragmas.registry.pragma_kind_to_name;
 mount core.database.sqlite.native.pragmas.registry.{
     PragmaKind, pragma_spec, pragma_from_name,
 };
@@ -190,7 +191,7 @@ public fn pragma_set(
     value: PragmaValue,
 ) -> Result<(), SqliteApiDbError> {
     let spec_v = pragma_spec(&kind);
-    if !spec_v.is_settable {
+    if !spec_v.is_settable() {
         return Result.Err(DbReadonly);
     }
     let name = pragma_kind_to_name(&kind);
@@ -264,66 +265,4 @@ public fn pragma_set_bool(
     value: Bool,
 ) -> Result<(), SqliteApiDbError> {
     pragma_set(db, kind, PvBool(value))
-}
-
-// -----------------------------------------------------------------------------
-// Public: name lookup helper — exposed for CLI / REPL drivers
-// -----------------------------------------------------------------------------
-
-/// Map `PragmaKind` back to its canonical SQL name (lowercase). The
-/// inverse of `pragma_from_name`. Used by the dispatcher path above
-/// and by tracing / error-message construction.
-public fn pragma_kind_to_name(k: &PragmaKind) -> Text {
-    match k {
-        PCacheSize         => "cache_size".clone(),
-        PPageSize          => "page_size".clone(),
-        PJournalMode       => "journal_mode".clone(),
-        PSynchronous       => "synchronous".clone(),
-        PForeignKeys       => "foreign_keys".clone(),
-        PRecursiveTriggers => "recursive_triggers".clone(),
-        PUserVersion       => "user_version".clone(),
-        PSchemaVersion     => "schema_version".clone(),
-        PApplicationId     => "application_id".clone(),
-        PJournalSizeLimit  => "journal_size_limit".clone(),
-        PAutoVacuum        => "auto_vacuum".clone(),
-        PIncrementalVacuum => "incremental_vacuum".clone(),
-        PBusyTimeout       => "busy_timeout".clone(),
-        PCaseSensitiveLike => "case_sensitive_like".clone(),
-        PEncoding          => "encoding".clone(),
-        PTempStore         => "temp_store".clone(),
-        PSecureDelete      => "secure_delete".clone(),
-        PWritableSchema    => "writable_schema".clone(),
-        PQueryOnly         => "query_only".clone(),
-        PLockingMode       => "locking_mode".clone(),
-        PMaxPageCount      => "max_page_count".clone(),
-        PMmapSize          => "mmap_size".clone(),
-        PThreads           => "threads".clone(),
-        PWalAutocheckpoint => "wal_autocheckpoint".clone(),
-        PWalCheckpoint     => "wal_checkpoint".clone(),
-        PDeferForeignKeys  => "defer_foreign_keys".clone(),
-        PIgnoreCheckConstraints => "ignore_check_constraints".clone(),
-        PCellSizeCheck     => "cell_size_check".clone(),
-        PTableInfo         => "table_info".clone(),
-        PTableXInfo        => "table_xinfo".clone(),
-        PIndexInfo         => "index_info".clone(),
-        PIndexXInfo        => "index_xinfo".clone(),
-        PIndexList         => "index_list".clone(),
-        PForeignKeyList    => "foreign_key_list".clone(),
-        PForeignKeyCheck   => "foreign_key_check".clone(),
-        PIntegrityCheck    => "integrity_check".clone(),
-        PQuickCheck        => "quick_check".clone(),
-        PStats             => "stats".clone(),
-        PDatabaseList      => "database_list".clone(),
-        PTableList         => "table_list".clone(),
-        PTriggerList       => "trigger_list".clone(),
-        PModuleList        => "module_list".clone(),
-        PFunctionList      => "function_list".clone(),
-        PPragmaList        => "pragma_list".clone(),
-        PCompileOptions    => "compile_options".clone(),
-        PCollationList     => "collation_list".clone(),
-        POptimize          => "optimize".clone(),
-        PShrinkMemory      => "shrink_memory".clone(),
-        PFreelistCount     => "freelist_count".clone(),
-        PPageCount         => "page_count".clone(),
-    }
 }
