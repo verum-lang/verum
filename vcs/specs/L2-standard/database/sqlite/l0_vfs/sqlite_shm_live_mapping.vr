@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: sqlite, shm, borrow
+// @expected-error: E310
+// @description: A live region slice prevents deleting its backing store.
+module borrowed_shm_overlap;
+mount core.base.result.Result;
+mount core.database.sqlite.native.l0_vfs.shm.{ShmSegment, SHM_REGION_SIZE, in_memory_shm};
+
+fn invalid_region_unmap() {
+    let mut store = in_memory_shm();
+    match store.map(1, SHM_REGION_SIZE, true) {
+        Result.Ok(bytes) => {
+            store.unmap(true);
+            bytes[0] = 77 as Byte;
+        }
+        Result.Err(_) => {}
+    }
+}
