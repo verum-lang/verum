@@ -12,28 +12,13 @@
 module core.database.sqlite.native.filename_api.engine;
 
 mount base.{Bool, Maybe, Text};
-mount core.database.sqlite.native.filename_api.filename.{
-    FilenameHandle,
+public mount core.database.sqlite.native.filename_api.filename.{
+    sqlite3_filename_database, sqlite3_filename_journal,
+    sqlite3_filename_wal, sqlite3_filename_super_journal,
 };
 mount core.database.sqlite.native.filename_api.uri.{
     UriParameters, interpret_boolean, interpret_int64,
 };
-
-public fn sqlite3_filename_database(h: &FilenameHandle) -> Text {
-    h.database.clone()
-}
-
-public fn sqlite3_filename_journal(h: &FilenameHandle) -> Text {
-    h.journal.clone()
-}
-
-public fn sqlite3_filename_wal(h: &FilenameHandle) -> Text {
-    h.wal.clone()
-}
-
-public fn sqlite3_filename_super_journal(h: &FilenameHandle) -> Text {
-    h.super_journal.clone()
-}
 
 public fn sqlite3_uri_parameter(p: &UriParameters, name: &Text) -> Maybe<Text> {
     p.parameter(name)

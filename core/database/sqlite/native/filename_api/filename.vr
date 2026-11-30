@@ -21,9 +21,9 @@ public type FilenameHandle is {
 }
 
 public fn new_handle(database: Text) -> FilenameHandle {
-    let journal = concat(&database, &"-journal".clone());
-    let wal = concat(&database, &"-wal".clone());
-    let super_journal = concat(&database, &"-mj".clone());
+    let journal = database.concat("-journal");
+    let wal = database.concat("-wal");
+    let super_journal = database.concat("-mj");
     FilenameHandle {
         database: database,
         journal: journal,
@@ -32,10 +32,18 @@ public fn new_handle(database: Text) -> FilenameHandle {
     }
 }
 
-fn concat(a: &Text, b: &Text) -> Text {
-    let mut out = "".clone();
-    out.reserve(a.as_bytes().len() + b.as_bytes().len());
-    out.push_str(a);
-    out.push_str(b);
-    out
+public fn sqlite3_filename_database(h: &FilenameHandle) -> Text {
+    h.database.clone()
+}
+
+public fn sqlite3_filename_journal(h: &FilenameHandle) -> Text {
+    h.journal.clone()
+}
+
+public fn sqlite3_filename_wal(h: &FilenameHandle) -> Text {
+    h.wal.clone()
+}
+
+public fn sqlite3_filename_super_journal(h: &FilenameHandle) -> Text {
+    h.super_journal.clone()
 }

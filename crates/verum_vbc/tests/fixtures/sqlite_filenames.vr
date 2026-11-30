@@ -1,0 +1,33 @@
+mount core.database.sqlite.native.open_v2.target.{parse_target, target_name, target_path};
+mount core.database.sqlite.native.open_v2.flags.{new_flags, is_uri_enabled, SQLITE_OPEN_URI};
+mount core.database.sqlite.native.filename_api.filename.new_handle;
+mount core.database.sqlite.native.filename_api.engine.{
+    sqlite3_filename_database, sqlite3_filename_journal, sqlite3_filename_wal,
+    sqlite3_filename_super_journal,
+};
+
+fn classifies(input: Text, flags: Int, kind: Text) -> Bool {
+    let target = parse_target(input.clone(), is_uri_enabled(&new_flags(flags)));
+    target_name(&target) == kind && target_path(&target) == input
+}
+
+fn probe_filenames() -> Int {
+    if !classifies("", 0, "temporary") || !classifies(":memory:", SQLITE_OPEN_URI, "memory") { return 2; }
+    if !classifies("./:memory:", 0, "file") || !classifies("file", SQLITE_OPEN_URI, "file") { return 3; }
+    if !classifies("File:db", SQLITE_OPEN_URI, "file") || !classifies("filé:db", SQLITE_OPEN_URI, "file") { return 4; }
+    if !classifies("file:", SQLITE_OPEN_URI, "uri") { return 5; }
+    let uri = "file:дерево/🍇%20.db?mode=ro&cache=shared#page";
+    if !classifies(uri.clone(), SQLITE_OPEN_URI, "uri") || !classifies(uri, 0, "file") { return 6; }
+
+    let wal = {
+        let handle = new_handle("архив/été.db");
+        let mut name = sqlite3_filename_database(&handle);
+        name.clear();
+        if sqlite3_filename_database(&handle) != "архив/été.db" { return 7; }
+        if sqlite3_filename_journal(&handle) != "архив/été.db-journal" { return 8; }
+        if sqlite3_filename_super_journal(&handle) != "архив/été.db-mj" { return 9; }
+        sqlite3_filename_wal(&handle)
+    };
+    if wal != "архив/été.db-wal" || sqlite3_filename_wal(&new_handle("")) != "-wal" { return 10; }
+    1
+}

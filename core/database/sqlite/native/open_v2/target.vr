@@ -39,23 +39,10 @@ public fn target_path(t: &OpenTarget) -> Text {
     }
 }
 
-fn starts_with(s: &Text, prefix: &Text) -> Bool {
-    let sb = s.bytes();
-    let pb = prefix.bytes();
-    let n = pb.len();
-    if sb.len() < n { return false; }
-    let mut i: Int = 0;
-    while i < n {
-        if *sb.get(i) != *pb.get(i) { return false; }
-        i = i + 1;
-    }
-    true
-}
-
 public fn parse_target(filename: Text, uri_enabled: Bool) -> OpenTarget {
-    if filename.len() == 0 { return OtTemporary; }
-    if filename == ":memory:".clone() { return OtMemory; }
-    if uri_enabled && starts_with(&filename, &"file:".clone()) {
+    if filename.is_empty() { return OtTemporary; }
+    if filename == ":memory:" { return OtMemory; }
+    if uri_enabled && filename.starts_with("file:") {
         return OtUri(filename);
     }
     OtFile(filename)
