@@ -23,7 +23,7 @@ mount core.base.protocols.{
     Eq, Ord, Clone, Copy, Default, Debug, Display, Hash, Hasher, From, Into,
     Formatter, FormatError, Deref,
 };
-mount core.base.iterator.Iterator;
+mount core.base.iterator.{ConsumingIterator, Iterator};
 
 /// Optional value: either None (absent) or Some(value).
 /// The fundamental way to represent the possible absence of a value.
@@ -646,100 +646,68 @@ implement<T, E> FromResidual<Result<Never, E>> for Maybe<T> {
 // Collection Utilities for Maybe
 // =============================================================================
 
-/// Collects an iterator of Maybes into a Maybe of a List.
-/// Returns None if any element is None, or Some(List) if all are Some.
+/// Consumes a cursor, collecting present values in order until the first None.
+/// An empty cursor yields Some with an empty list.
 ///
-
-/// # Example
-///
-
 /// ```verum
-/// let items = [Some(1), Some(2), Some(3)];
-/// assert_eq(collect_maybe(items.iter()), Some([1, 2, 3]));
-///
-
-/// let items = [Some(1), None, Some(3)];
-/// assert_eq(collect_maybe(items.iter()), None);
+/// let items: List<Maybe<Int>> = [Some(1), Some(2), Some(3)];
+/// assert_eq(collect_maybe(items.into_iter()), Some([1, 2, 3]));
 /// ```
-public fn collect_maybe<T, I: Iterator<Item = Maybe<T>>>(mut iter: I) -> Maybe<List<T>> {
-    // Pre-allocate using the iterator's size hint. For exact-size
-    // iterators (`(n, Some(n))`) we get a single allocation on the
-    // happy path where every element is `Some`; loose hints still
-    // beat starting at zero capacity.
-    let (lo, _hi) = iter.size_hint();
-    let mut collected: List<T> = List.with_capacity(lo);
+public fn collect_maybe<T, I: ConsumingIterator<Item = Maybe<T>>>(mut iter: I) -> Maybe<List<T>> {
+    let mut collected: List<T> = List.with_capacity(iter.remaining_lower_bound());
     loop {
-        match iter.next() {
-            None => break,
-            Some(item) => {
-                match item {
-                    Some(v) => {
-                        collected.push(v);
-                    }
-                    None => {
-                        return None;
-                    }
-                }
+        match iter.into_next() {
+            Some((Some(value), next)) => {
+                collected.push(value);
+                iter = next;
             }
+            Some((None, remaining)) => {
+                drop(remaining);
+                return None;
+            }
+            None => break,
         }
     }
     Some(collected)
 }
 
-/// Flattens a list of Maybes, keeping only the Some values.
+/// Clones each present element from a borrowed list in source order.
 ///
-
-/// # Example
-///
-
 /// ```verum
-/// let items = [Some(1), None, Some(2), None, Some(3)];
-/// assert_eq(flatten_maybe(items), [1, 2, 3]);
+/// let items: List<Maybe<Int>> = [Some(1), None, Some(2)];
+/// assert_eq(flatten_maybe(&items), [1, 2]);
 /// ```
 public fn flatten_maybe<T>(items: &List<Maybe<T>>) -> List<T>
 where T: Clone
 {
     let mut result: List<T> = List.new();
     for i in range(0, items.len()) {
-        match items[i] {
-            Some(ref v) => {
-                result.push(v.clone());
-            }
-            None => {}
+        let slot: &Maybe<T> = &items[i];
+        if slot.is_some() {
+            let value: &T = slot.deref();
+            result.push(value.clone());
         }
     }
     result
 }
 
-/// Flattens an iterator of Maybes, keeping only the Some values.
+/// Consumes a cursor to exhaustion, transferring each present value to the result.
 ///
-
-/// # Example
-///
-
 /// ```verum
-/// let items = [Some(1), None, Some(2)].iter();
-/// assert_eq(flatten_maybe_iter(items), [1, 2]);
+/// let items: List<Maybe<Int>> = [Some(1), None, Some(2)];
+/// assert_eq(flatten_maybe_iter(items.into_iter()), [1, 2]);
 /// ```
-public fn flatten_maybe_iter<T, I: Iterator<Item = Maybe<T>>>(mut iter: I) -> List<T> {
-    // Pre-allocate by the iterator's lower-bound size hint. The
-    // worst case here (every element `None`) wastes the hint
-    // capacity, but that's bounded by the iterator length and is
-    // strictly better than the alternative (per-Some realloc
-    // chain on the common case where Nones are rare).
-    let (lo, _hi) = iter.size_hint();
-    let mut result: List<T> = List.with_capacity(lo);
+public fn flatten_maybe_iter<T, I: ConsumingIterator<Item = Maybe<T>>>(mut iter: I) -> List<T> {
+    let mut result: List<T> = List.with_capacity(iter.remaining_lower_bound());
     loop {
-        match iter.next() {
-            None => break,
-            Some(item) => {
-                match item {
-                    Some(v) => {
-                        result.push(v);
-                    }
-                    None => {}
+        match iter.into_next() {
+            Some((item, next)) => {
+                if let Some(value) = item {
+                    result.push(value);
                 }
+                iter = next;
             }
+            None => break,
         }
     }
     result
