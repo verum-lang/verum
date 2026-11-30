@@ -1,0 +1,151 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: quic, streams, flow_control
+// @expected-exit: 0
+module quic_assembly_probe;
+
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.net.quic.frame.{QuicFrame, encode_frame};
+mount core.net.quic.connection_sm.stream_assembler.{AssemblyBudget, assemble_stream_frames, maybe_emit_flow_control_updates};
+mount core.net.quic.recovery.cc.{CongestionCtrl, NewReno};
+mount core.net.quic.stream_sm.{SendStream, RecvStream, ConnFlowControl};
+
+fn flow_with(credit: UInt64) -> ConnFlowControl {
+    ConnFlowControl.new(credit, 1_u64, 4_u64, 4_u64, 4_u64, 4_u64)
+}
+
+fn wire(frames: &List<QuicFrame>) -> List<Byte> {
+    let mut out: List<Byte> = [];
+    let mut i: Int = 0;
+    while i < frames.len() {
+        let _ = encode_frame(&frames[i], &mut out);
+        i = i + 1;
+    }
+    out
+}
+
+fn same(a: &List<Byte>, b: &List<Byte>) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut i: Int = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn probe_flow_and_fin() -> Int {
+    let cc = NewReno.new();
+    let mut flow = flow_with(2_u64);
+    let mut stream = SendStream.new(4_u64, 30_u64);
+    let bytes: List<Byte> = [0xAA_u8, 0xBB_u8, 0xCC_u8];
+    if stream.write(bytes.as_slice(), 20_u64) is Result.Err(_) || stream.close() is Result.Err(_) { return 0; }
+    if stream.write(bytes.as_slice(), 20_u64) is Result.Ok(_) { return 0; }
+    let mut streams: List<(UInt64, SendStream)> = [];
+    streams.push((4_u64, stream));
+    let budget = AssemblyBudget.from_caps(100, &cc, &flow);
+    let (a, cursor) = assemble_stream_frames(&mut streams, &mut flow, budget, 0_u64);
+    let wanted: List<Byte> = [0x0A_u8, 4_u8, 2_u8, 0xAA_u8, 0xBB_u8];
+    if !same(&wire(&a), &wanted) || flow.send_budget() != 0_u64 { return 0; }
+    let blocked = AssemblyBudget.from_caps(100, &cc, &flow);
+    let (none, _) = assemble_stream_frames(&mut streams, &mut flow, blocked, cursor);
+    if !none.is_empty() { return 0; }
+    streams[0].1.on_bytes_acked(1_u64);
+    flow.on_peer_max_data(3_u64);
+    let budget2 = AssemblyBudget.from_caps(5, &cc, &flow);
+    let (b, _) = assemble_stream_frames(&mut streams, &mut flow, budget2, cursor);
+    let last: List<Byte> = [0x0F_u8, 4_u8, 2_u8, 1_u8, 0xCC_u8];
+    if !same(&wire(&b), &last) || flow.send_budget() != 0_u64 { return 0; }
+    streams[0].1.on_bytes_acked(3_u64);
+    if streams[0].1.is_finished() { 1 } else { 0 }
+}
+
+fn probe_empty_fin_once() -> Int {
+    let cc = NewReno.new();
+    let mut flow = flow_with(0_u64);
+    let mut s = SendStream.new(65_u64, 0_u64);
+    let _ = s.close();
+    let mut streams: List<(UInt64, SendStream)> = [];
+    streams.push((65_u64, s));
+    let small = AssemblyBudget.from_caps(3, &cc, &flow);
+    let (first, _) = assemble_stream_frames(&mut streams, &mut flow, small, 0_u64);
+    if !first.is_empty() { return 0; }
+    let exact = AssemblyBudget.from_caps(4, &cc, &flow);
+    let (sent, _) = assemble_stream_frames(&mut streams, &mut flow, exact, 0_u64);
+    let expected: List<Byte> = [0x0B_u8, 0x40_u8, 0x41_u8, 0_u8];
+    if !same(&wire(&sent), &expected) || flow.send_budget() != 0_u64 { return 0; }
+    let repeat = AssemblyBudget.from_caps(100, &cc, &flow);
+    let (replay, _) = assemble_stream_frames(&mut streams, &mut flow, repeat, 0_u64);
+    if replay.is_empty() { 1 } else { 0 }
+}
+
+fn probe_cursor_and_reset() -> Int {
+    let cc = NewReno.new();
+    let mut flow = flow_with(8_u64);
+    let mut streams: List<(UInt64, SendStream)> = [];
+    let bytes: List<Byte> = [11_u8, 22_u8];
+    let mut first = SendStream.new(0_u64, 8_u64);
+    let mut reset_stream = SendStream.new(4_u64, 8_u64);
+    let mut last = SendStream.new(8_u64, 8_u64);
+    let _ = first.write(bytes.as_slice(), 8_u64);
+    let _ = reset_stream.write(bytes.as_slice(), 8_u64);
+    let _ = reset_stream.reset(5_u64);
+    let _ = last.write(bytes.as_slice(), 8_u64);
+    streams.push((0_u64, first));
+    streams.push((4_u64, reset_stream));
+    streams.push((8_u64, last));
+    let a = AssemblyBudget.from_caps(4, &cc, &flow);
+    let (fa, next) = assemble_stream_frames(&mut streams, &mut flow, a, 0xFFFF_FFFF_FFFF_FFFF_u64);
+    let a_bytes: List<Byte> = [0x0A_u8, 0_u8, 1_u8, 11_u8];
+    if !same(&wire(&fa), &a_bytes) || next != 1_u64 { return 0; }
+    let b = AssemblyBudget.from_caps(4, &cc, &flow);
+    let (fb, next2) = assemble_stream_frames(&mut streams, &mut flow, b, next);
+    let b_bytes: List<Byte> = [0x0A_u8, 8_u8, 1_u8, 11_u8];
+    if same(&wire(&fb), &b_bytes) && next2 == 0_u64 && flow.send_budget() == 6_u64 { 1 } else { 0 }
+}
+
+fn probe_window_updates() -> Int {
+    let mut recv: List<(UInt64, RecvStream)> = [];
+    recv.push((4_u64, RecvStream.new(4_u64, 2_u64)));
+    let mut flow = flow_with(100_u64);
+    let initial = maybe_emit_flow_control_updates(&mut recv, &mut flow, 80_u64);
+    let expected: List<Byte> = [0x10_u8, 0x40_u8, 0x50_u8, 0x11_u8, 4_u8, 10_u8];
+    if !same(&wire(&initial), &expected) { return 0; }
+    let duplicate = maybe_emit_flow_control_updates(&mut recv, &mut flow, 80_u64);
+    let smaller = maybe_emit_flow_control_updates(&mut recv, &mut flow, 1_u64);
+    if !duplicate.is_empty() || !smaller.is_empty() { return 0; }
+    let mut no_streams: List<(UInt64, RecvStream)> = [];
+    let huge = maybe_emit_flow_control_updates(&mut no_streams, &mut flow, 0xFFFF_FFFF_FFFF_FFFF_u64);
+    let max: List<Byte> = [0x10_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8];
+    if same(&wire(&huge), &max) { 1 } else { 0 }
+}
+
+fn probe_length_field_and_congestion() -> Int {
+    let mut cc = NewReno.new();
+    let mut flow = flow_with(90_u64);
+    let mut stream = SendStream.new(0_u64, 70_u64);
+    let mut data: List<Byte> = [];
+    let mut i: Int = 0;
+    while i < 70 { data.push(i as Byte); i = i + 1; }
+    let _ = stream.write(data.as_slice(), 90_u64);
+    let mut streams: List<(UInt64, SendStream)> = [];
+    streams.push((0_u64, stream));
+    let budget = AssemblyBudget.from_caps(67, &cc, &flow);
+    let (a, _) = assemble_stream_frames(&mut streams, &mut flow, budget, 0_u64);
+    let bytes = wire(&a);
+    if bytes.len() != 66 || bytes[0] != 10_u8 || bytes[2] != 63_u8 || bytes[65] != 62_u8 { return 0; }
+    cc.on_packet_sent(cc.window());
+    let full = AssemblyBudget.from_caps(100, &cc, &flow);
+    let (blocked, _) = assemble_stream_frames(&mut streams, &mut flow, full, 0_u64);
+    if blocked.is_empty() && flow.send_budget() == 27_u64 { 1 } else { 0 }
+}
+
+fn main() {
+    assert(probe_flow_and_fin() == 1);
+    assert(probe_empty_fin_once() == 1);
+    assert(probe_cursor_and_reset() == 1);
+    assert(probe_window_updates() == 1);
+    assert(probe_length_field_and_congestion() == 1);
+}

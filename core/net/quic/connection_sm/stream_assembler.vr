@@ -6,7 +6,7 @@
 // =============================================================================
 //
 
-// Pulls buffered app-level bytes from `SendStream.send_buf` + turns
+// Pulls new application data from each send stream and turns
 // them into STREAM frames for the outbound tx pipeline, respecting:
 //
 
@@ -22,7 +22,7 @@
 //
 
 //  type = 0x08 | (OFF=0x04 | LEN=0x02 | FIN=0x01) flags
-//  OFF: offset field present (1 when stream.next_write_off > 0)
+//  OFF: offset field present when the first byte of this frame has a nonzero offset
 //  LEN: length field present (always emit for multi-frame packets)
 //  FIN: final byte flag (set when emitting the whole tail + stream
 //  has close() scheduled)
@@ -43,7 +43,7 @@
 // `assemble_stream_frames(...)` returns a list of QuicFrame.StreamFrame
 // values the caller appends to the outbound packet's frame list.
 // It mutates:
-//  * SendStream.send_buf — drained by the emitted byte count.
+//  * SendStream — retains outstanding bytes until acknowledgement.
 //  * SendStream.max_written — updated.
 //  * ConnFlowControl.bytes_sent — incremented.
 //
@@ -59,7 +59,7 @@ module core.net.quic.connection_sm.stream_assembler;
 
 mount core.collections.list.{List};
 mount core.net.quic.frame.{QuicFrame};
-mount core.net.quic.stream_sm.{SendStream, RecvStream, SendState, ConnFlowControl};
+mount core.net.quic.stream_sm.{SendStream, RecvStream, ConnFlowControl};
 mount core.net.quic.recovery.{CongestionCtrl};
 
 // =============================================================================
@@ -67,9 +67,10 @@ mount core.net.quic.recovery.{CongestionCtrl};
 // =============================================================================
 
 public type AssemblyBudget is {
-    /// Bytes we're allowed to emit this packet (min of MSS headroom,
-    /// path amplification, CC window, conn FC).
+    /// Wire room includes frame headers and application data.
     packet_bytes: Int,
+    /// Only newly emitted application bytes consume connection flow credit.
+    data_bytes: UInt64,
 };
 
 implement AssemblyBudget {
@@ -80,13 +81,10 @@ implement AssemblyBudget {
     ) -> AssemblyBudget {
         let cc_window    = cc.window();
         let in_flight    = cc.bytes_in_flight();
-        let cc_room: Int = if cc_window > in_flight { (cc_window - in_flight) as Int } else { 0 };
-        let conn_budget  = flow.send_budget() as Int;
-        let mut room = packet_room;
-        if cc_room < room   { room = cc_room; }
-        if conn_budget < room { room = conn_budget; }
-        if room < 0 { room = 0; }
-        AssemblyBudget { packet_bytes: room }
+        let cc_room = if cc_window > in_flight { cc_window - in_flight } else { 0_u32 };
+        let mut room = if packet_room > 0 { packet_room } else { 0 };
+        if (cc_room as UInt64) < (room as UInt64) { room = cc_room as Int; }
+        AssemblyBudget { packet_bytes: room, data_bytes: flow.send_budget() }
     }
 }
 
@@ -105,104 +103,31 @@ public fn assemble_stream_frames(
 ) -> (List<QuicFrame>, UInt64) {
     let mut frames: List<QuicFrame> = [];
     let mut remaining = budget.packet_bytes;
+    let mut credit = flow.send_budget();
+    if budget.data_bytes < credit { credit = budget.data_bytes; }
     let n = send_streams.len();
     if n == 0 || remaining <= 0 { return (frames, cursor_start); }
 
-    // Visit each stream once, starting from cursor_start.
+    let mut cursor = (cursor_start % (n as UInt64)) as Int;
+    let mut next = cursor;
     let mut visited: Int = 0;
-    let mut cursor: Int = (cursor_start as Int) % n;
-    while visited < n && remaining > 0 {
-        let (sid, stream) = &mut send_streams[cursor];
-        if is_ready_to_emit(stream) {
-            let room = remaining - STREAM_FRAME_OVERHEAD_MAX;
-            if room > 0 {
-                match emit_one_stream_frame(*sid, stream, flow, room) {
-                    Maybe.Some((frame, consumed)) => {
-                        frames.push(frame);
-                        remaining = remaining - consumed;
-                    },
-                    Maybe.None => {},
-                }
-            }
+    while visited < n && remaining >= 3 {
+        let slot = &mut send_streams[cursor];
+        let sid = slot.0;
+        match slot.1.take_stream_frame(sid, remaining, credit) {
+            Maybe.Some((frame, wire, payload)) => {
+                frames.push(frame);
+                remaining = remaining - wire;
+                credit = credit - payload;
+                flow.on_bytes_sent(payload);
+                next = (cursor + 1) % n;
+            },
+            Maybe.None => {},
         }
         cursor = (cursor + 1) % n;
         visited = visited + 1;
     }
-    (frames, cursor as UInt64)
-}
-
-// Maximum varint overhead for one STREAM frame header:
-//  type (1 byte) + stream_id (≤ 8) + offset (≤ 8) + length (≤ 8) = 25.
-// We budget a fixed upper bound so the caller never over-packs.
-const STREAM_FRAME_OVERHEAD_MAX: Int = 25;
-
-fn is_ready_to_emit(stream: &SendStream) -> Bool {
-    match stream.state() {
-        SendState.Send     => stream.send_buf.len() > 0,
-        SendState.Ready    => stream.send_buf.len() > 0,
-        SendState.DataSent => stream.send_buf.len() > 0,
-        _ => false,
-    }
-}
-
-/// Emit one STREAM frame carrying as many bytes as fit in `room`.
-/// Returns `Maybe.Some((frame, total_wire_bytes))` on success, `Maybe.None` when
-/// the stream is flow-control-blocked at zero headroom.
-fn emit_one_stream_frame(
-    stream_id: UInt64,
-    stream:    &mut SendStream,
-    flow:      &mut ConnFlowControl,
-    room:      Int,
-) -> Maybe<(QuicFrame, Int)> {
-    let buf_len = stream.send_buf.len();
-    if buf_len == 0 { return Maybe.None; }
-
-    // Cap by conn-level FC + packet room.
-    let take = if buf_len < room { buf_len } else { room };
-    if take <= 0 { return Maybe.None; }
-
-    // Drain bytes from the stream buffer.
-    let mut data: List<Byte> = [];
-    let mut i: Int = 0;
-    while i < take {
-        data.push(stream.send_buf[i]);
-        i = i + 1;
-    }
-    // Truncate the buffer — the tail of send_buf[take..] stays.
-    let mut rem: List<Byte> = [];
-    let mut j: Int = take;
-    while j < buf_len { rem.push(stream.send_buf[j]); j = j + 1; }
-    stream.send_buf = rem;
-
-    // Offset = current max_written; FIN = we just emitted the last
-    // buffered byte AND final_size has been set.
-    let offset = stream.max_written;
-    let new_max = offset + (take as UInt64);
-    stream.max_written = new_max;
-
-    let is_fin = match stream.final_size {
-        Maybe.Some(fs) => new_max >= fs,
-        Maybe.None     => false,
-    };
-
-    // Transition Send → DataSent once FIN lands on the wire.
-    if is_fin {
-        stream.state = SendState.DataSent;
-    }
-
-    // Conn-level FC accounting.
-    flow.on_bytes_sent(take as UInt64);
-
-    let frame = QuicFrame.StreamFrame {
-        stream_id: stream_id,
-        offset:    offset,
-        data:      data,
-        fin:       is_fin,
-    };
-
-    // Wire-bytes cost = header overhead + data length (worst case).
-    let wire = STREAM_FRAME_OVERHEAD_MAX + take;
-    Maybe.Some((frame, wire))
+    (frames, next as UInt64)
 }
 
 // =============================================================================
@@ -220,24 +145,17 @@ public fn maybe_emit_flow_control_updates(
     let mut out: List<QuicFrame> = [];
 
     // QuicConnection-level MAX_DATA.
-    let suggested = flow.suggested_max_data(window);
-    if suggested > flow.max_data_local {
-        flow.update_max_data_local(suggested);
-        out.push(QuicFrame.MaxData(suggested));
+    if let Maybe.Some(limit) = flow.advance_receive_window(window) {
+        out.push(QuicFrame.MaxData(limit));
     }
 
     // Per-stream MAX_STREAM_DATA.
     let mut i: Int = 0;
     while i < recv_streams.len() {
-        let (sid, rs) = &mut recv_streams[i];
-        let per_stream_window: UInt64 = window / 8_u64;    // 1/8 of conn window per stream
-        let new_limit = rs.suggested_max_stream_data(per_stream_window);
-        if new_limit > rs.max_data_recv {
-            rs.update_flow_control(new_limit);
-            out.push(QuicFrame.MaxStreamData {
-                stream_id: *sid,
-                limit:     new_limit,
-            });
+        let slot = &mut recv_streams[i];
+        let sid = slot.0;
+        if let Maybe.Some(limit) = slot.1.advance_receive_window(window / 8_u64) {
+            out.push(QuicFrame.MaxStreamData { stream_id: sid, limit: limit });
         }
         i = i + 1;
     }

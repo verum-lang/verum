@@ -38,6 +38,13 @@
 )
 module core.net.quic.stream_sm.flow_control;
 
+mount core.encoding.varint.QUIC_VARINT_MAX;
+
+/// QUIC flow limits use the largest value representable by a wire varint.
+pub(in core.net.quic.stream_sm) fn receive_window_limit(consumed: UInt64, window: UInt64) -> UInt64 {
+    if consumed >= QUIC_VARINT_MAX || window >= QUIC_VARINT_MAX - consumed { return QUIC_VARINT_MAX; }
+    consumed + window
+}
 
 public type ConnFlowControl is {
     // Remote-side budget (we're sending)
@@ -121,7 +128,15 @@ implement ConnFlowControl {
 
     /// Suggested new MAX_DATA we publish to peer — ≈ bytes_recv + window.
     public fn suggested_max_data(&self, window: UInt64) -> UInt64 {
-        self.bytes_recv + window
+        receive_window_limit(self.bytes_recv, window)
+    }
+
+    /// Publish this window only when it increases the advertised receive limit.
+    pub(in core.net.quic) fn advance_receive_window(&mut self, window: UInt64) -> Maybe<UInt64> {
+        let proposed = self.suggested_max_data(window);
+        if proposed <= self.max_data_local { return Maybe.None; }
+        self.max_data_local = proposed;
+        Maybe.Some(proposed)
     }
 
     /// Raise our own publish-to-peer limit.
