@@ -273,6 +273,10 @@ public type CheckpointResult is {
     bytes_truncated: Int,
 };
 
+implement CheckpointResult {
+    public(in core.database.sqlite.native.l1_pager) fn drained_frames(&self) -> Int { self.frames_drained }
+}
+
 /// Drain WAL frames `[n_backfill+1 .. mx_frame]` back to the main
 /// DB file.  Mode determines the post-drain action (Restart/Truncate
 /// rotate/zero the WAL).
