@@ -45,7 +45,7 @@ fn parse_int(s: &Text) -> Result<Int, ParseError> {
 @test
 fn integration_custom_error_in_result_happy_path() {
     let r = parse_int(&"42");
-    assert_eq(r, Result.Ok(42));
+    assert(r is Result.Ok(42));
 }
 
 @test
@@ -69,7 +69,7 @@ fn parse_pair(a: &Text, b: &Text) -> Result<Int, ParseError> {
 
 @test
 fn integration_q_operator_with_custom_error() {
-    assert_eq(parse_pair(&"42", &"100"), Result.Ok(142));
+    assert(parse_pair(&"42", &"100") is Result.Ok(142));
 }
 
 @test
@@ -167,17 +167,17 @@ fn integration_error_protocol_returns_attached_backtrace() {
     assert_eq(recovered.unwrap().len(), 2);
 }
 
+type Plain is { msg: Text };
+implement Describable for Plain {
+    fn description(&self) -> Text { self.msg.clone() }
+}
+implement ErrorSource for Plain {
+    fn source(&self) -> Maybe<&dyn ErrorSource> { Maybe.None }
+}
+implement ErrorProtocol for Plain {}
+
 @test
 fn integration_error_protocol_default_backtrace_is_none() {
-    type Plain is { msg: Text };
-    implement Describable for Plain {
-        fn description(&self) -> Text { self.msg.clone() }
-    }
-    implement ErrorSource for Plain {
-        fn source(&self) -> Maybe<&dyn ErrorSource> { Maybe.None }
-    }
-    implement ErrorProtocol for Plain {}
-
     let e = Plain { msg: "no bt" };
     assert(e.backtrace().is_none());
 }
