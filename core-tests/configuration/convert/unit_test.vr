@@ -124,4 +124,18 @@ fn test_bytes_convert_to_padded_base64_with_a_loss_warning() {
     }
 }
 
+@test
+fn nested_bytes_report_the_full_source_path() {
+    let value = ConfigValue.ConfigArray([ConfigValue.ConfigArray([ConfigValue.ConfigBytes([102_u8])])]);
+    let format = json_format();
+    match convert_value_to_text(&value, &format, LossPolicy.AcceptWithWarnings) {
+        Result.Ok(document) => {
+            assert_eq(document.warnings.len(), 1);
+            assert_eq(document.warnings[0].path, "[0][0]");
+        },
+        Result.Err(_) => panic("expected nested bytes to convert"),
+    }
+    assert(convert_value_to_text(&value, &format, LossPolicy.Reject) is Result.Err(_));
+}
+
 fn main() {}

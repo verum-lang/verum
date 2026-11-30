@@ -100,7 +100,8 @@ public fn convert_value_to_text(
 ) -> Result<ConvertedDocument, ConfigError> {
     let caps = dst.capabilities();
     let mut warnings: List<ConversionWarning> = List.new();
-    let coerced = coerce_for_capabilities(value, &caps, policy.clone(), &"".to_text(), &mut warnings, dst.format_id())?;
+    let dst_id = dst.format_id();
+    let coerced = coerce_for_capabilities(value, &caps, &policy, &"", &mut warnings, &dst_id)?;
     let text = dst.stringify(&coerced)?;
     Result.Ok(ConvertedDocument { text: text, warnings: warnings })
 }
@@ -172,10 +173,10 @@ fn walk_for_loss(v: &ConfigValue, caps: &FormatCapabilities, path: &Text, report
         ConfigValue.ConfigArray(items) => {
             // Heterogeneous-arrays check
             if !caps.has_heterogeneous_arrays && items.len() >= 2 {
-                let first_type = configuration.value.type_name(items.get(0).unwrap());
+                let first_type = configuration.value.type_name(&items[0]);
                 let mut i = 1;
                 while i < items.len() {
-                    if configuration.value.type_name(items.get(i).unwrap()) != first_type {
+                    if configuration.value.type_name(&items[i]) != first_type {
                         report.push(path_with_kind(path, "heterogeneous-array"));
                         break;
                     }
@@ -186,7 +187,7 @@ fn walk_for_loss(v: &ConfigValue, caps: &FormatCapabilities, path: &Text, report
             let mut i = 0;
             while i < items.len() {
                 let sub = path_index(path, i);
-                walk_for_loss(items.get(i).unwrap(), caps, &sub, report);
+                walk_for_loss(&items[i], caps, &sub, report);
                 i = i + 1;
             }
         }
@@ -237,49 +238,49 @@ fn path_field(path: &Text, key: &Text) -> Text {
 fn coerce_for_capabilities(
     v: &ConfigValue,
     caps: &FormatCapabilities,
-    policy: LossPolicy,
+    policy: &LossPolicy,
     path: &Text,
     warnings: &mut List<ConversionWarning>,
-    dst_id: FormatId,
+    dst_id: &FormatId,
 ) -> Result<ConfigValue, ConfigError> {
     match v {
         ConfigValue.ConfigNull => {
             if caps.has_null { Result.Ok(v.clone()) }
             else {
-                require_lossy_ok(&policy, &"null".to_text(), &"empty-string".to_text(), path, warnings, &dst_id)?;
+                require_lossy_ok(policy, &"null".to_text(), &"empty-string".to_text(), path, warnings, dst_id)?;
                 Result.Ok(ConfigValue.ConfigString("".to_text()))
             }
         }
         ConfigValue.ConfigBytes(b) => {
             if caps.has_bytes { Result.Ok(v.clone()) }
             else {
-                require_lossy_ok(&policy, &"bytes".to_text(), &"base64-string".to_text(), path, warnings, &dst_id)?;
+                require_lossy_ok(policy, &"bytes".to_text(), &"base64-string".to_text(), path, warnings, dst_id)?;
                 Result.Ok(ConfigValue.ConfigString(core.encoding.base64.encode(b.as_slice())))
             }
         }
         ConfigValue.ConfigOffsetDateTime(t) => {
             if caps.has_offset_datetime { Result.Ok(v.clone()) }
             else {
-                require_lossy_ok(&policy, &"offset-datetime".to_text(), &"string".to_text(), path, warnings, &dst_id)?;
+                require_lossy_ok(policy, &"offset-datetime".to_text(), &"string".to_text(), path, warnings, dst_id)?;
                 Result.Ok(ConfigValue.ConfigString(rfc3339_to_text(t)))
             }
         }
         ConfigValue.ConfigLocalDateTime(t) | ConfigValue.ConfigLocalDate(t) | ConfigValue.ConfigLocalTime(t) => {
             if caps.has_local_datetime { Result.Ok(v.clone()) }
             else {
-                require_lossy_ok(&policy, &"local-datetime".to_text(), &"string".to_text(), path, warnings, &dst_id)?;
+                require_lossy_ok(policy, &"local-datetime".to_text(), &"string".to_text(), path, warnings, dst_id)?;
                 Result.Ok(ConfigValue.ConfigString(rfc3339_to_text(t)))
             }
         }
         ConfigValue.ConfigDuration(d) => {
             if caps.has_duration { Result.Ok(v.clone()) }
             else {
-                require_lossy_ok(&policy, &"duration".to_text(), &"string".to_text(), path, warnings, &dst_id)?;
+                require_lossy_ok(policy, &"duration".to_text(), &"string".to_text(), path, warnings, dst_id)?;
                 Result.Ok(ConfigValue.ConfigString(duration_to_text(d)))
             }
         }
         ConfigValue.ConfigTagged(tag, payload) => {
-            require_lossy_ok(&policy, &("tagged:".to_text().concat(tag)), &"untagged-payload".to_text(), path, warnings, &dst_id)?;
+            require_lossy_ok(policy, &("tagged:".to_text().concat(tag)), &"untagged-payload".to_text(), path, warnings, dst_id)?;
             // Strip tag, recurse on payload
             coerce_for_capabilities(&**payload, caps, policy, path, warnings, dst_id)
         }
@@ -287,21 +288,21 @@ fn coerce_for_capabilities(
             // Heterogeneous coercion: if dst lacks heterogeneous arrays
             // and elements differ in type, coerce all to string.
             let needs_homogenise = if !caps.has_heterogeneous_arrays && items.len() >= 2 {
-                let first_t = configuration.value.type_name(items.get(0).unwrap());
+                let first_t = configuration.value.type_name(&items[0]);
                 let mut hetero = false;
                 let mut i = 1;
                 while i < items.len() {
-                    if configuration.value.type_name(items.get(i).unwrap()) != first_t { hetero = true; break; }
+                    if configuration.value.type_name(&items[i]) != first_t { hetero = true; break; }
                     i = i + 1;
                 }
                 hetero
             } else { false };
             if needs_homogenise {
-                require_lossy_ok(&policy, &"heterogeneous-array".to_text(), &"string-array".to_text(), path, warnings, &dst_id)?;
+                require_lossy_ok(policy, &"heterogeneous-array".to_text(), &"string-array".to_text(), path, warnings, dst_id)?;
                 let mut out: List<ConfigValue> = List.new();
                 let mut i = 0;
                 while i < items.len() {
-                    out.push(ConfigValue.ConfigString(configuration.value.type_name(items.get(i).unwrap())));
+                    out.push(ConfigValue.ConfigString(configuration.value.type_name(&items[i])));
                     i = i + 1;
                 }
                 Result.Ok(ConfigValue.ConfigArray(out))
@@ -310,7 +311,7 @@ fn coerce_for_capabilities(
                 let mut i = 0;
                 while i < items.len() {
                     let sub = path_index(path, i);
-                    out.push(coerce_for_capabilities(items.get(i).unwrap(), caps, policy.clone(), &sub, warnings, dst_id.clone())?);
+                    out.push(coerce_for_capabilities(&items[i], caps, policy, &sub, warnings, dst_id)?);
                     i = i + 1;
                 }
                 Result.Ok(ConfigValue.ConfigArray(out))
@@ -323,7 +324,7 @@ fn coerce_for_capabilities(
             while i < keys.len() {
                 let k = keys.get(i).unwrap();
                 let sub = path_field(path, k);
-                out.insert(k.clone(), coerce_for_capabilities(t.get(k).unwrap(), caps, policy.clone(), &sub, warnings, dst_id.clone())?);
+                out.insert(k.clone(), coerce_for_capabilities(t.get(k).unwrap(), caps, policy, &sub, warnings, dst_id)?);
                 i = i + 1;
             }
             Result.Ok(ConfigValue.ConfigTable(out))
