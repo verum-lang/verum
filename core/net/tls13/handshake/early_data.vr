@@ -56,14 +56,10 @@
 )
 module core.net.tls13.handshake.early_data;
 
-mount core.collections.list.{List};
 mount core.security.kdf.hkdf.{HkdfError};
-mount core.net.tls13.cipher_suite.{CipherSuite, HashKind};
+mount core.net.tls13.cipher_suite.{CipherSuite};
 mount core.net.tls13.keyschedule.schedule.{
     EarlySecret, TrafficSecret, SecretBytes, TrafficKeys,
-};
-mount core.net.tls13.keyschedule.derive_secret.{
-    derive_secret, LABEL_EARLY_EXPORTER_MASTER,
 };
 
 // =============================================================================
@@ -99,22 +95,12 @@ public fn derive(
     // client_early_traffic_secret = Derive-Secret(early, "c e traffic", CH)
     let client_early = early.client_early_traffic(ch_transcript_hash)?;
     // early_exporter_master_secret = Derive-Secret(early, "e exp master", CH)
-    let early_exporter = derive_early_exporter(early, ch_transcript_hash)?;
+    let early_exporter = early.early_exporter_master(ch_transcript_hash)?;
     Result.Ok(EarlyKeys {
         suite:          suite,
         client_early:   client_early,
         early_exporter: early_exporter,
     })
-}
-
-fn derive_early_exporter(
-    early: &EarlySecret,
-    ch_transcript_hash: &[Byte],
-) -> Result<SecretBytes, HkdfError> {
-    let hash = early.hash.clone();
-    let out = derive_secret(hash, early.secret.as_slice(),
-                            &LABEL_EARLY_EXPORTER_MASTER, ch_transcript_hash)?;
-    Result.Ok(SecretBytes.from(out))
 }
 
 // =============================================================================

@@ -1,0 +1,87 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: tls13, hkdf, keyschedule
+// @expected-exit: 0
+
+module tls_early_exporter;
+mount core.base.result.Result;
+mount core.net.tls13.cipher_suite.{CipherSuite};
+mount core.net.tls13.handshake.early_data.{derive, early_secret_from_psk};
+
+fn equal_bytes(left: &[Byte], right: &[Byte]) -> Bool {
+    if left.len() != right.len() { return false; }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] != right[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// HKDF-Extract uses an all-zero salt; the transcript is Hash("client hello").
+fn probe_sha256() -> Int {
+    let psk: [Byte; 8] = [
+        0x74_u8, 0x65_u8, 0x73_u8, 0x74_u8, 0x20_u8, 0x70_u8, 0x73_u8, 0x6b_u8,
+    ];
+    let transcript: [Byte; 32] = [
+        0x7d_u8, 0x7a_u8, 0xc6_u8, 0x8c_u8, 0xda_u8, 0x27_u8, 0x90_u8, 0x0b_u8,
+        0xfe_u8, 0x8a_u8, 0x65_u8, 0xb4_u8, 0x84_u8, 0x32_u8, 0x4f_u8, 0x78_u8,
+        0x5b_u8, 0x75_u8, 0x16_u8, 0x89_u8, 0x22_u8, 0x0e_u8, 0x41_u8, 0x0e_u8,
+        0x1c_u8, 0xab_u8, 0xac_u8, 0x23_u8, 0xe0_u8, 0x9c_u8, 0x93_u8, 0xec_u8,
+    ];
+    let expected: [Byte; 32] = [
+        0xdd_u8, 0xbb_u8, 0x4d_u8, 0x6b_u8, 0x68_u8, 0x81_u8, 0x5a_u8, 0x1c_u8,
+        0xba_u8, 0x0f_u8, 0x39_u8, 0xf5_u8, 0x18_u8, 0x65_u8, 0x1a_u8, 0x62_u8,
+        0xc1_u8, 0x6a_u8, 0xdc_u8, 0x0b_u8, 0x9a_u8, 0xf5_u8, 0x3f_u8, 0x4c_u8,
+        0x93_u8, 0x3e_u8, 0xfe_u8, 0xba_u8, 0x53_u8, 0xfe_u8, 0x23_u8, 0xef_u8,
+    ];
+    let suite = CipherSuite.TlsAes128GcmSha256;
+    let early = match early_secret_from_psk(suite, &psk) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    let secret = match early.early_exporter_master(&transcript) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    if !equal_bytes(secret.as_slice(), &expected) { return 0; }
+    if derive(&early, suite, &transcript) is Result.Err(_) { return 0; }
+    1
+}
+
+// HKDF-Extract uses an all-zero salt; the transcript is Hash("client hello").
+fn probe_sha384() -> Int {
+    let psk: [Byte; 8] = [
+        0x74_u8, 0x65_u8, 0x73_u8, 0x74_u8, 0x20_u8, 0x70_u8, 0x73_u8, 0x6b_u8,
+    ];
+    let transcript: [Byte; 48] = [
+        0x0d_u8, 0x57_u8, 0x83_u8, 0x73_u8, 0x23_u8, 0xe1_u8, 0x97_u8, 0x7a_u8,
+        0xa3_u8, 0x8a_u8, 0x77_u8, 0x90_u8, 0xd6_u8, 0x71_u8, 0x20_u8, 0x83_u8,
+        0x4b_u8, 0x0f_u8, 0xe7_u8, 0x07_u8, 0xa6_u8, 0x38_u8, 0xb4_u8, 0x97_u8,
+        0xc3_u8, 0x48_u8, 0xe3_u8, 0x78_u8, 0xa6_u8, 0x06_u8, 0xd8_u8, 0x58_u8,
+        0x33_u8, 0x49_u8, 0x85_u8, 0x85_u8, 0xec_u8, 0x73_u8, 0x0f_u8, 0x72_u8,
+        0xdc_u8, 0x49_u8, 0xd1_u8, 0xb8_u8, 0x1d_u8, 0xdc_u8, 0x25_u8, 0xac_u8,
+    ];
+    let expected: [Byte; 48] = [
+        0x0d_u8, 0x64_u8, 0x8f_u8, 0xbb_u8, 0xc3_u8, 0x09_u8, 0x14_u8, 0x32_u8,
+        0xd3_u8, 0xda_u8, 0x0b_u8, 0x98_u8, 0x73_u8, 0xd2_u8, 0xf7_u8, 0x3f_u8,
+        0x8c_u8, 0x44_u8, 0x35_u8, 0x5b_u8, 0x73_u8, 0xd6_u8, 0x9f_u8, 0x01_u8,
+        0x40_u8, 0xcb_u8, 0x21_u8, 0xa5_u8, 0x05_u8, 0x3d_u8, 0x79_u8, 0x67_u8,
+        0xb3_u8, 0x31_u8, 0x02_u8, 0xf0_u8, 0x45_u8, 0xeb_u8, 0x5c_u8, 0x32_u8,
+        0xd6_u8, 0x97_u8, 0x52_u8, 0xbf_u8, 0xa3_u8, 0x98_u8, 0xb3_u8, 0x9e_u8,
+    ];
+    let suite = CipherSuite.TlsAes256GcmSha384;
+    let early = match early_secret_from_psk(suite, &psk) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    let secret = match early.early_exporter_master(&transcript) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    if !equal_bytes(secret.as_slice(), &expected) { return 0; }
+    if derive(&early, suite, &transcript) is Result.Err(_) { return 0; }
+    1
+}
+
+fn main() {
+    assert_eq(probe_sha256(), 1);
+    assert_eq(probe_sha384(), 1);
+}
