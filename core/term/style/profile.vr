@@ -16,8 +16,7 @@
 )
 module core.term.style.profile;
 
-mount super.color.{Color, Rgb, Hsl};
-mount super.convert.{rgb_to_hsl, hsl_to_rgb};
+mount super.color.{Color, Rgb, Hsl, ansi256_to_approx_rgb};
 
 // =============================================================================
 // ColorProfile — terminal color capability level
@@ -114,49 +113,4 @@ public fn gradient(start: Rgb, end: Rgb, steps: Int) -> List<Rgb> {
         result.push(lerp_color(start, end, t));
     }
     result
-}
-
-// =============================================================================
-// Helper: Ansi256 index to approximate Rgb
-// =============================================================================
-
-/// Convert an Ansi256 palette index to an approximate Rgb color.
-/// Handles the standard 16 colors, 6x6x6 cube, and grayscale ramp.
-fn ansi256_to_approx_rgb(n: Int) -> Rgb {
-    if n < 0 || n > 255 {
-        return Rgb.new(0, 0, 0);
-    }
-
-    // Standard 16 colors (approximate)
-    if n < 16 {
-        let table = [
-            Rgb.new(0, 0, 0),       Rgb.new(170, 0, 0),
-            Rgb.new(0, 170, 0),     Rgb.new(170, 85, 0),
-            Rgb.new(0, 0, 170),     Rgb.new(170, 0, 170),
-            Rgb.new(0, 170, 170),   Rgb.new(170, 170, 170),
-            Rgb.new(85, 85, 85),    Rgb.new(255, 85, 85),
-            Rgb.new(85, 255, 85),   Rgb.new(255, 255, 85),
-            Rgb.new(85, 85, 255),   Rgb.new(255, 85, 255),
-            Rgb.new(85, 255, 255),  Rgb.new(255, 255, 255),
-        ];
-        return table[n];
-    }
-
-    // 6x6x6 color cube (indices 16-231)
-    if n < 232 {
-        let idx = n - 16;
-        let cube_levels = [0, 0x5F, 0x87, 0xAF, 0xD7, 0xFF];
-        let ri = idx / 36;
-        let gi = (idx % 36) / 6;
-        let bi = idx % 6;
-        return Rgb {
-            r: cube_levels[ri] as UInt8,
-            g: cube_levels[gi] as UInt8,
-            b: cube_levels[bi] as UInt8,
-        };
-    }
-
-    // Grayscale ramp (indices 232-255)
-    let gray = (8 + 10 * (n - 232)) as UInt8;
-    Rgb { r: gray, g: gray, b: gray }
 }

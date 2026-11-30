@@ -14,7 +14,8 @@
 // =============================================================================
 
 mount core.term.style.color.{Rgb, Hsl, Color, Lab};
-mount core.term.style.profile.{ColorProfile, adapt_color};
+mount core.term.style.profile.{ColorProfile, adapt_color, darken, lighten, lerp_color};
+mount core.term.style.theme.Theme;
 mount core.base.maybe.{Maybe, Some, None};
 
 // =============================================================================
@@ -215,16 +216,16 @@ fn test_color_from_hsl_construction() {
 @test
 fn test_hsl_zero_construction() {
     let h = Hsl { h: 0.0, s: 0.0, l: 0.0 };
-    assert_eq(h.h, 0.0);
-    assert_eq(h.s, 0.0);
-    assert_eq(h.l, 0.0);
+    assert(h.h == 0.0);
+    assert(h.s == 0.0);
+    assert(h.l == 0.0);
 }
 
 @test
 fn test_hsl_max_construction() {
     let h = Hsl { h: 359.9, s: 1.0, l: 1.0 };
-    assert_eq(h.s, 1.0);
-    assert_eq(h.l, 1.0);
+    assert(h.s == 1.0);
+    assert(h.l == 1.0);
 }
 
 // =============================================================================
@@ -234,15 +235,15 @@ fn test_hsl_max_construction() {
 @test
 fn test_lab_zero_construction() {
     let l = Lab { l: 0.0, a: 0.0, b: 0.0 };
-    assert_eq(l.l, 0.0);
-    assert_eq(l.a, 0.0);
-    assert_eq(l.b, 0.0);
+    assert(l.l == 0.0);
+    assert(l.a == 0.0);
+    assert(l.b == 0.0);
 }
 
 @test
 fn test_lab_white_l_at_100() {
     let l = Lab { l: 100.0, a: 0.0, b: 0.0 };
-    assert_eq(l.l, 100.0);
+    assert(l.l == 100.0);
 }
 
 // =============================================================================
@@ -298,8 +299,41 @@ fn test_profile_adaptation_uses_color_payloads_and_terminal_capability() {
     let hsl = Hsl.new(0.0, 1.0, 0.5);
     assert(adapt_color(Color.FromHsl(hsl), ColorProfile.NoColor) is Color.Reset);
     assert(adapt_color(Color.FromHsl(hsl), ColorProfile.TrueColor) is Color.FromHsl);
-    assert_eq(adapt_color(Color.TrueColor(rgb), ColorProfile.Ansi256), Color.Ansi256(196));
-    assert_eq(adapt_color(Color.FromHsl(hsl), ColorProfile.Base16), Color.DarkRed);
-    assert_eq(adapt_color(Color.Ansi256(0), ColorProfile.Base16), Color.Black);
-    assert_eq(adapt_color(Color.Blue, ColorProfile.Ansi256), Color.Blue);
+    assert(adapt_color(Color.TrueColor(rgb), ColorProfile.Ansi256) == Color.Ansi256(196));
+    assert(adapt_color(Color.FromHsl(hsl), ColorProfile.Base16) == Color.DarkRed);
+    assert(adapt_color(Color.Ansi256(0), ColorProfile.Base16) == Color.Black);
+    assert(adapt_color(Color.Blue, ColorProfile.Ansi256) == Color.Blue);
+}
+
+@test
+fn test_profile_lightness_and_interpolation_round_rgb_channels() {
+    let accent = Rgb.new(255, 128, 0);
+    let darker = darken(accent, 0.5);
+    let lighter = lighten(accent, 0.5);
+    let half = lerp_color(Rgb.new(0, 20, 4), Rgb.new(255, 32, 9), 0.5);
+    assert(darker.r == 128 && darker.g == 64 && darker.b == 0);
+    assert(lighter.r == 255 && lighter.g == 192 && lighter.b == 128);
+    assert(half.r == 128 && half.g == 26 && half.b == 7);
+}
+
+@test
+fn test_indexed_palette_boundaries_downscale_to_named_colors() {
+    assert(adapt_color(Color.Ansi256(1), ColorProfile.Base16) == Color.DarkRed);
+    assert(adapt_color(Color.Ansi256(16), ColorProfile.Base16) == Color.Black);
+    assert(adapt_color(Color.Ansi256(231), ColorProfile.Base16) == Color.White);
+    assert(adapt_color(Color.Ansi256(232), ColorProfile.Base16) == Color.Black);
+    assert(adapt_color(Color.Ansi256(255), ColorProfile.Base16) == Color.White);
+}
+
+@test
+fn test_automatic_theme_uses_the_background_midpoint() {
+    let dark = Theme.dark().role("surface");
+    let light = Theme.light().role("surface");
+    let below = Theme.auto_detect(Maybe.Some(Rgb.new(127, 127, 127))).role("surface");
+    let above = Theme.auto_detect(Maybe.Some(Rgb.new(128, 128, 128))).role("surface");
+    let missing = Theme.auto_detect(Maybe.None).role("surface");
+    assert(!(dark == light));
+    assert(below == dark);
+    assert(above == light);
+    assert(missing == dark);
 }
