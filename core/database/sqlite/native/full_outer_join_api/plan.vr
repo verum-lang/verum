@@ -7,10 +7,8 @@
 )
 module core.database.sqlite.native.full_outer_join_api.plan;
 
-mount core.database.sqlite.native.full_outer_join_api.pair.{JoinAliasPair};
-mount core.database.sqlite.native.full_outer_join_api.join_kind.{
-    JoinKind, JkInner, JkLeft, JkRight, JkFull, JkCross,
-    preserves_left, preserves_right,
+mount core.database.sqlite.native.full_outer_join_api.pair.{
+    JoinAliasPair, keeps_left_unmatched, keeps_right_unmatched,
 };
 mount base.{Bool, Text};
 
@@ -32,13 +30,12 @@ public fn strategy_name(s: &JoinStrategy) -> Text {
 
 // Pick the default strategy the planner would emit without other hints.
 public fn default_strategy(p: &JoinAliasPair) -> JoinStrategy {
-    match p.kind {
-        JkInner => JsNestedLoop,
-        JkCross => JsNestedLoop,
-        JkLeft  => JsLeftOuterScan,
-        JkRight => JsLeftOuterScan,   // planner swaps sides internally
-        JkFull  => JsLeftThenRightFillup,
-    }
+    let left = keeps_left_unmatched(p);
+    let right = keeps_right_unmatched(p);
+    if left && right { return JsLeftThenRightFillup; }
+    // A right join uses the same outer scan after the planner swaps its inputs.
+    if left || right { return JsLeftOuterScan; }
+    JsNestedLoop
 }
 
 public fn needs_right_fillup(s: &JoinStrategy) -> Bool {

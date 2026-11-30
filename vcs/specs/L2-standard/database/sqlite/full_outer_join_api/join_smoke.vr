@@ -1,4 +1,4 @@
-// @test: typecheck-pass
+// @test: run
 // @tier: 0
 // @level: L2
 // @tags: sqlite, full_outer_join_api, sql
@@ -10,7 +10,7 @@ mount core.database.sqlite.native.full_outer_join_api.join_kind.{
     kind_name, preserves_left, preserves_right, is_outer, is_cross, reorder_allowed,
 };
 mount core.database.sqlite.native.full_outer_join_api.pair.{
-    JoinPair,
+    JoinAliasPair,
     new, with_on, as_natural, keeps_left_unmatched, keeps_right_unmatched, has_on,
 };
 mount core.database.sqlite.native.full_outer_join_api.plan.{
@@ -57,9 +57,9 @@ fn test_pair_constructors() {
     assert(!keeps_right_unmatched(&p0));
     let p1 = with_on(p0, 42);
     assert(has_on(&p1));
-    assert_eq(p1.on_predicate_id, 42);
     let p2 = as_natural(p1);
-    assert(p2.natural);
+    assert(has_on(&p2));
+    assert(keeps_left_unmatched(&p2));
 }
 
 fn test_default_strategy_per_kind() {
@@ -67,6 +67,10 @@ fn test_default_strategy_per_kind() {
     match default_strategy(&p_inner) { JsNestedLoop => {}, _ => assert(false) }
     let p_left = new("a".clone(), "b".clone(), JkLeft);
     match default_strategy(&p_left) { JsLeftOuterScan => {}, _ => assert(false) }
+    let p_right = new("a".clone(), "b".clone(), JkRight);
+    assert(default_strategy(&p_right) is JsLeftOuterScan);
+    let p_cross = new("a".clone(), "b".clone(), JkCross);
+    assert(default_strategy(&p_cross) is JsNestedLoop);
     let p_full = new("a".clone(), "b".clone(), JkFull);
     match default_strategy(&p_full) { JsLeftThenRightFillup => {}, _ => assert(false) }
 }

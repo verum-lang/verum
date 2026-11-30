@@ -1,4 +1,4 @@
-// @test: typecheck-pass
+// @test: run
 // @tier: 0
 // @level: L2
 // @tags: sqlite, query_invariant_hoist, optimizer
@@ -45,11 +45,12 @@ fn test_join_merges_bits_and_random_flag() {
     let a = cursor_dep(0x1_i64);
     let b = cursor_dep(0x4_i64);
     let j = join(&a, &b);
-    assert_eq(j.cursor_bits, 0x5 as Int64);
-    assert(!j.references_random);
+    assert(!is_invariant_at_loop(&j, 0x1_i64));
+    assert(!is_invariant_at_loop(&j, 0x4_i64));
+    assert(is_invariant_at_loop(&j, 0x2_i64));
     let r = random_dep();
     let j2 = join(&j, &r);
-    assert(j2.references_random);
+    assert(!is_invariant_at_loop(&j2, 0x2_i64));
 }
 
 fn test_is_invariant_at_loop() {
@@ -93,6 +94,19 @@ fn test_classify_outer_dep_hoists_to_loop_entry() {
     match p { HpHoistToLoopEntry => {}, _ => assert(false) }
 }
 
+fn test_classify_requires_every_cursor_to_be_available() {
+    let outer = cursor_dep(0x2_i64);
+    let inner = cursor_dep(0x1_i64);
+    let other = cursor_dep(0x4_i64);
+    let both = join(&outer, &inner);
+    let mixed = join(&outer, &other);
+    assert(classify(&both, 0x2_i64, 0x1_i64) is HpKeepInline);
+    assert(classify(&other, 0x2_i64, 0x1_i64) is HpKeepInline);
+    assert(classify(&mixed, 0x2_i64, 0x1_i64) is HpKeepInline);
+    assert(classify(&mixed, 0x6_i64, 0x1_i64) is HpHoistToLoopEntry);
+    assert(classify(&join(&outer, &random_dep()), 0x2_i64, 0x1_i64) is HpKeepInline);
+}
+
 fn main() {
     test_plan_names();
     test_is_hoistable();
@@ -105,4 +119,5 @@ fn main() {
     test_classify_random_stays_inline();
     test_classify_references_inner_is_inline();
     test_classify_outer_dep_hoists_to_loop_entry();
+    test_classify_requires_every_cursor_to_be_available();
 }
