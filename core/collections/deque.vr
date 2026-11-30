@@ -664,17 +664,14 @@ implement<T> Deque<T> {
     public fn from_list(list: &List<T>) -> Deque<T>
     where T: Clone
     {
-        let mut d = Deque.with_capacity(list.len());
-        // Iterate by reference (`&T`) rather than by index. A generic
-        // `list[i].clone()` receiver is an Index expression whose element type
-        // isn't inferred as the type parameter `T`, so under AOT `.clone()`
-        // mis-resolves to a wrong concrete `Deque.clone(value)` and SIGSEGVs; a
-        // loop variable `x: &T` is a type-parameter receiver that routes through
-        // the `dyn:Clone.clone` protocol dispatch correctly.
-        for x in list.iter() {
-            d.push_back(x.clone());
+        let mut result: Deque<T> = Deque.with_capacity(list.len());
+        let mut index = 0;
+        while index < list.len() {
+            let element: &T = &list[index];
+            result.push_back(element.clone());
+            index += 1;
         }
-        d
+        result
     }
 
     // Get as pair of slices (may wrap around buffer).

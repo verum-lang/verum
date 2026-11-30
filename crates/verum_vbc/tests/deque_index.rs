@@ -186,6 +186,15 @@ fn probe_cloned_slots() -> Int {
     if prefix.len() != 1 || *prefix.index(0).selected != 41
         || *prefix.index(0).source != first { return 5; }
     if queue.range(Int.MAX, Int.MIN).len() != 0 || queue.range(1,1).len() != 0 { return 6; }
+    let original: List<Entry> = [
+        Entry { source: &second, selected: &first, marker: 47 },
+        Entry { source: &first, selected: &second, marker: 61 },
+    ];
+    let rebuilt: Deque<Entry> = Deque.from_list(&original);
+    if rebuilt.len() != 2 || *rebuilt.index(0).selected != 47
+        || *rebuilt.index(1).selected != 61 { return 7; }
+    if *rebuilt.index(0).source != second || *rebuilt.index(1).source != first
+        || rebuilt.index(1).marker != 0 || original.index(1).marker != 61 { return 8; }
     73
 }
 "#;

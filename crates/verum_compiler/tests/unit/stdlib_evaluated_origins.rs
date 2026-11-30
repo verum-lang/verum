@@ -40,7 +40,11 @@ fn cloning_a_borrowed_deque_element_retains_its_owner() {
     check("fn copy<T:Clone>(queue:&Deque<T>, i:Int)->List<T> {
         let mut out:List<T> = []; out.push(queue.index(i).clone()); out
     }").expect("an inline receiver carries the same loans as the named element");
+    check("fn copy<T:Clone>(source:&List<T>)->Deque<T> { Deque.from_list(source) }")
+        .expect("clones can keep references into the incoming list");
     for body in [
+        "fn copy<T:Clone>(value:T)->Deque<T> {
+            let local:List<T> = [value]; Deque.from_list(&local) }",
         "fn copy<T:Clone>(item:T)->List<T> {
             let ptr=&item; let mut out:List<T> = []; out.push(ptr.clone()); out }",
         "fn copy<T:Clone>(queue:Deque<T>, i:Int)->List<T> {
