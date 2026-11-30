@@ -14,16 +14,41 @@ module core.database.sqlite.native.schema_version_api.counters;
 mount base.{Bool};
 
 public type HeaderCounters is {
-    schema_version: Int,
-    user_version: Int,
-    application_id: Int,
+    schema_version: Int32,
+    user_version: Int32,
+    application_id: Int32,
 }
 
 public fn fresh_counters() -> HeaderCounters {
     HeaderCounters {
-        schema_version: 0,
-        user_version: 0,
-        application_id: 0,
+        schema_version: 0_i32,
+        user_version: 0_i32,
+        application_id: 0_i32,
+    }
+}
+
+// A decimal PRAGMA assignment outside the signed header word range stores zero.
+fn pragma_word(value: Int) -> Int32 {
+    if value < -2_147_483_648 || value > 2_147_483_647 { return 0_i32; }
+    value as Int32
+}
+
+implement HeaderCounters {
+    public fn schema_version(&self) -> Int { self.schema_version as Int }
+    public fn user_version(&self) -> Int { self.user_version as Int }
+    public fn application_id(&self) -> Int { self.application_id as Int }
+
+    public(in core.database.sqlite.native.schema_version_api) fn advance_schema(&mut self) -> Int {
+        self.schema_version = self.schema_version.wrapping_add(1_i32);
+        self.schema_version()
+    }
+
+    public(in core.database.sqlite.native.schema_version_api) fn store_user_version(&mut self, value: Int) {
+        self.user_version = pragma_word(value);
+    }
+
+    public(in core.database.sqlite.native.schema_version_api) fn store_application_id(&mut self, value: Int) {
+        self.application_id = pragma_word(value);
     }
 }
 

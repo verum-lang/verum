@@ -11,16 +11,16 @@ mount core.database.sqlite.native.schema_version_api.counters.{
     fresh_counters, is_known_appid,
 };
 mount core.database.sqlite.native.schema_version_api.engine.{
-    VersionEngine, SetOutcome, SoOk, SoReadOnly,
+    VersionEngine, SoOk, SoReadOnly,
     new_engine,
 };
 mount base.{Bool};
 
 fn test_fresh_counters_zero() {
     let c = fresh_counters();
-    assert_eq(c.schema_version, 0);
-    assert_eq(c.user_version, 0);
-    assert_eq(c.application_id, 0);
+    assert_eq(c.schema_version(), 0);
+    assert_eq(c.user_version(), 0);
+    assert_eq(c.application_id(), 0);
 }
 
 fn test_known_appids() {
@@ -39,14 +39,14 @@ fn test_engine_writable_bumps_schema_version() {
     let v2 = e.bump_schema_version();
     assert_eq(v1, 1);
     assert_eq(v2, 2);
-    assert_eq(e.ddl_commits, 2 as Int64);
+    assert_eq(e.ddl_commits(), 2 as Int64);
 }
 
 fn test_engine_readonly_noop_on_bump() {
     let mut e = new_engine(true);
     let v = e.bump_schema_version();
     assert_eq(v, 0);
-    assert_eq(e.ddl_commits, 0 as Int64);
+    assert_eq(e.ddl_commits(), 0 as Int64);
 }
 
 fn test_engine_set_user_version_writable() {
@@ -89,6 +89,30 @@ fn test_engine_upgrade_writable_unblocks() {
     }
 }
 
+fn test_signed_pragma_words_and_readonly_transition() {
+    let mut e = new_engine(false);
+    e.set_user_version(-2147483648);
+    e.set_application_id(2147483647);
+    assert_eq(e.user_version(), -2147483648);
+    assert_eq(e.application_id(), 2147483647);
+
+    e.downgrade_readonly();
+    assert(e.set_user_version(2) is SoReadOnly);
+    assert(e.set_application_id(3) is SoReadOnly);
+    assert_eq(e.bump_schema_version(), 0);
+    assert_eq(e.ddl_commits(), 0_i64);
+    assert_eq(e.user_version(), -2147483648);
+    assert_eq(e.application_id(), 2147483647);
+
+    e.upgrade_writable();
+    assert(e.set_user_version(2147483648) is SoOk);
+    assert(e.set_application_id(-2147483649) is SoOk);
+    assert_eq(e.user_version(), 0);
+    assert_eq(e.application_id(), 0);
+    assert_eq(e.bump_schema_version(), 1);
+    assert_eq(e.ddl_commits(), 1_i64);
+}
+
 fn main() {
     test_fresh_counters_zero();
     test_known_appids();
@@ -98,4 +122,5 @@ fn main() {
     test_engine_set_user_version_readonly();
     test_engine_set_application_id();
     test_engine_upgrade_writable_unblocks();
+    test_signed_pragma_words_and_readonly_transition();
 }
