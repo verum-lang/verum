@@ -1,0 +1,34 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @description: Selected SMT properties visit each command in a nested command tree.
+
+module verify_command_properties;
+mount core.cli.spec.{ArgGroup, CommandSpec, FlagSpec};
+mount core.cli.smt_verify.{Property, verify_smt};
+
+fn probe_empty() -> Int {
+    let child = CommandSpec.new("stage", "").add_subcommand(CommandSpec.new("leaf", ""));
+    let root = CommandSpec.new("tool", "").add_subcommand(child);
+    if verify_smt(&root, &[Property.RequiredReachable, Property.MutexCoverage]).is_clean() { 1 } else { 0 }
+}
+
+fn probe_required() -> Int {
+    let child = CommandSpec.new("stage", "").add_flag(FlagSpec.value("level", ""));
+    let root = CommandSpec.new("tool", "").add_subcommand(child);
+    if verify_smt(&root, &[Property.RequiredReachable]).is_clean() { 1 } else { 0 }
+}
+
+fn probe_unreachable() -> Int {
+    let child = CommandSpec.new("stage", "").add_flag(FlagSpec.value("level", ""))
+        .add_group(ArgGroup.exclusive("one", ["level".clone(), "level".clone()]));
+    let root = CommandSpec.new("tool", "").add_subcommand(child);
+    let report = verify_smt(&root, &[Property.RequiredReachable]);
+    if !report.is_clean() && report.to_text().contains("error [tool > stage]: required_reachable")
+        && report.to_text().contains("'--level'") { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_empty() == 1 && probe_required() == 1 && probe_unreachable() == 1 { 0 } else { 41 }
+}
