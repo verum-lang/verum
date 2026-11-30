@@ -320,10 +320,10 @@ implement ErrorChain {
     }
 }
 
-fn error_step(current: Maybe<&dyn ErrorSource>) -> (Maybe<Text>, Maybe<&dyn ErrorSource>) {
-    match current {
-        Maybe.None => (Maybe.None, Maybe.None),
-        Maybe.Some(error) => (Maybe.Some(error.description()), error.source()),
+fn following_cause(current: &Maybe<&dyn ErrorSource>) -> Maybe<&dyn ErrorSource> {
+    match *current {
+        Maybe.None => Maybe.None,
+        Maybe.Some(error) => error.source(),
     }
 }
 
@@ -331,9 +331,12 @@ implement Iterator for ErrorChain {
     type Item = Text;
 
     fn next(&mut self) -> Maybe<Text> {
-        let (description, following) = error_step(self.current);
-        self.current = following;
-        description
+        let description = match self.current {
+            Maybe.None => return Maybe.None,
+            Maybe.Some(error) => error.description(),
+        };
+        self.current = following_cause(&self.current);
+        Maybe.Some(description)
     }
 }
 
