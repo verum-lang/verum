@@ -1,0 +1,58 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @expected-exit: 0
+module stream_ownership;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamNext, OnceFuture, StreamRepeatN, once_future, stream_repeat_n};
+mount core.async.waker.{Context, noop_waker};
+
+type Deferred is { polled: Bool };
+implement Future for Deferred {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        if self.polled { return Poll.Ready(17); }
+        self.polled = true;
+        Poll.Pending
+    }
+}
+
+fn attempt(stream: &mut OnceFuture<Deferred>) -> Int {
+    let mut next = StreamNext.new(stream);
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    match next.poll(&mut cx) {
+        Poll.Pending => -2,
+        Poll.Ready(Maybe.None) => -1,
+        Poll.Ready(Maybe.Some(value)) => value,
+    }
+}
+
+fn next_list(stream: &mut StreamRepeatN<List<Int>>) -> Maybe<List<Int>> {
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    match stream.poll_next(&mut cx) {
+        Poll.Ready(item) => item,
+        Poll.Pending => panic("finite repeat yielded Pending"),
+    }
+}
+
+fn probe_stream_ownership() -> Int {
+    let mut deferred = once_future(Deferred { polled: false });
+    if attempt(&mut deferred) != -2 || attempt(&mut deferred) != 17 || attempt(&mut deferred) != -1 { return 1; }
+    let mut initial: List<Int> = List.new();
+    initial.push(7);
+    let mut copies = stream_repeat_n(initial, 2);
+    let mut first = next_list(&mut copies).unwrap();
+    first.push(9);
+    let last = next_list(&mut copies).unwrap();
+    if first.len() != 2 || last.len() != 1 || last[0] != 7 { return 2; }
+    if !(next_list(&mut copies) is Maybe.None) { return 3; }
+    let mut empty = stream_repeat_n(5, -2);
+    let (low, high) = empty.size_hint();
+    if low != 0 || !(high is Maybe.Some(0)) { return 4; }
+    73
+}
+fn main() { assert(probe_stream_ownership() == 73); }

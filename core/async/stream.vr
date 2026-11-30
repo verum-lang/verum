@@ -749,29 +749,27 @@ implement<T> Stream for StreamOnce<T> {
 /// ```
 @inline(always)
 public fn once_future<Fut: Future>(future: Fut) -> OnceFuture<Fut> {
-    OnceFuture { future: Maybe.Some(future) }
+    OnceFuture { future: future, finished: false }
 }
 
 /// Stream that yields a future's result once.
 public type OnceFuture<Fut: Future> is {
-    future: Maybe<Fut>,
+    future: Fut,
+    finished: Bool,
 };
 
 implement<Fut: Future> Stream for OnceFuture<Fut> {
     type Item = Fut.Output;
 
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Fut.Output>> {
-        match self.future.as_mut() {
-            Maybe.Some(fut) => {
-                match fut.poll(cx) {
-                    Poll.Ready(value) => {
-                        self.future = Maybe.None;
-                        Poll.Ready(Maybe.Some(value))
-                    }
-                    Poll.Pending => Poll.Pending,
-                }
-            }
-            Maybe.None => Poll.Ready(Maybe.None),
+        if self.finished { return Poll.Ready(Maybe.None); }
+        self.finished = true;
+        match self.future.poll(cx) {
+            Poll.Ready(value) => Poll.Ready(Maybe.Some(value)),
+            Poll.Pending => {
+                self.finished = false;
+                Poll.Pending
+            },
         }
     }
 }
@@ -844,7 +842,7 @@ implement<T: Clone> Stream for StreamRepeat<T> {
 /// ```
 @inline(always)
 public fn stream_repeat_n<T: Clone>(value: T, n: Int) -> StreamRepeatN<T> {
-    StreamRepeatN { value: Maybe.Some(value), remaining: n }
+    StreamRepeatN { value: Maybe.Some(value), remaining: n.max(0) }
 }
 
 /// Stream that repeats a value n times.
@@ -862,9 +860,13 @@ implement<T: Clone> Stream for StreamRepeatN<T> {
             if self.remaining == 0 {
                 Poll.Ready(self.value.take())
             } else {
-                Poll.Ready(Maybe.Some(self.value.as_ref()
-                    .expect("Stream.repeat poll_next: self.value is_some until remaining hits 0 (which takes the take-branch above)")
-                    .clone()))
+                match &self.value {
+                    Maybe.Some(value) => {
+                        let item: T = value.clone();
+                        Poll.Ready(Maybe.Some(item))
+                    },
+                    Maybe.None => panic("finite repeat lost its value before the last item"),
+                }
             }
         } else {
             Poll.Ready(Maybe.None)

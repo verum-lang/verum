@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @expected-error: E312
+module stream_loan;
+mount core.async.stream.{StreamNext, StreamRepeatN, stream_repeat_n};
+fn escape() -> StreamNext<StreamRepeatN<Int>> {
+    let mut local = stream_repeat_n(5, 2);
+    StreamNext.new(&mut local)
+}
+fn main() {}
