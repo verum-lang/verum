@@ -11,7 +11,7 @@ mount core.database.sqlite.native.open_v2_flags_api.flags.{
     f_nofollow, f_exrescode,
     well_known_bit_count, well_known_mask,
     is_set, set, clear, is_known_only,
-    OpenAccessMode, AmReadOnly, AmReadWrite, AmReadWriteCreate,
+    OpenAccessMode, AmReadOnly, AmReadWrite, AmReadWriteCreate, AmInvalid,
     access_for, access_name,
     MutexMode, MxDefault, MxNone, MxFull, MxConflict,
     mutex_for, mutex_name,
@@ -51,7 +51,7 @@ fn test_is_known_only() {
 }
 
 fn test_access_for_branches() {
-    match access_for(0_i64)                    { AmReadOnly        => {}, _ => assert(false) }
+    match access_for(0_i64)                         { AmInvalid         => {}, _ => assert(false) }
     match access_for(f_readonly())                  { AmReadOnly        => {}, _ => assert(false) }
     match access_for(f_readwrite())                  { AmReadWrite       => {}, _ => assert(false) }
     match access_for(f_readwrite() | f_create())     { AmReadWriteCreate => {}, _ => assert(false) }
@@ -61,6 +61,7 @@ fn test_access_names() {
     assert(access_name(&AmReadOnly)        == "readonly".clone());
     assert(access_name(&AmReadWrite)       == "readwrite".clone());
     assert(access_name(&AmReadWriteCreate) == "readwrite_create".clone());
+    assert(access_name(&AmInvalid)         == "invalid".clone());
 }
 
 fn test_mutex_resolution() {

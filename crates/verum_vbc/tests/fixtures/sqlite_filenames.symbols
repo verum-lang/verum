@@ -1,5 +1,6 @@
 database/sqlite/native/open_v2/target.vr OpenTarget parse_target target_name target_path
-database/sqlite/native/open_v2/flags.vr OpenV2Flags SQLITE_OPEN_URI new_flags is_uri_enabled has
+database/sqlite/native/open_v2/flags.vr OpenV2Flags SQLITE_OPEN_URI SQLITE_OPEN_NOMUTEX SQLITE_OPEN_FULLMUTEX SQLITE_OPEN_SHAREDCACHE SQLITE_OPEN_PRIVATECACHE new_flags is_uri_enabled has is_readonly is_valid mount:access_for mount:mutex_for mount:cache_for mount:OpenAccessMode mount:MutexMode mount:OpenCacheMode
+database/sqlite/native/open_v2_flags_api/flags.vr OpenAccessMode MutexMode OpenCacheMode access_for access_name mutex_for cache_for is_set f_readonly f_readwrite f_create f_nomutex f_fullmutex f_sharedcache f_privatecache
 database/sqlite/native/open_v2/result.vr OpenResult result_is_ok result_extended_code result_reason mount:OpenTarget mount:ExtendedCode mount:extended_numeric mount:Text mount:Bool
 database/sqlite/native/errors/code.vr PrimaryCode ExtendedCode extended_of extended_numeric primary_numeric
 database/sqlite/native/filename_api/filename.vr FilenameHandle new_handle sqlite3_filename_database sqlite3_filename_journal sqlite3_filename_wal sqlite3_filename_super_journal

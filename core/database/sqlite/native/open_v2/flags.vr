@@ -12,8 +12,11 @@
 module core.database.sqlite.native.open_v2.flags;
 
 mount base.{Bool};
+mount core.database.sqlite.native.open_v2_flags_api.flags.{
+    OpenAccessMode, MutexMode, OpenCacheMode, access_for, mutex_for, cache_for,
+};
 
-// Access-mode bits (mutually exclusive)
+// Access bits accepted by sqlite3_open_v2.
 public const SQLITE_OPEN_READONLY: Int          = 0x00000001;
 public const SQLITE_OPEN_READWRITE: Int         = 0x00000002;
 public const SQLITE_OPEN_CREATE: Int            = 0x00000004;
@@ -74,7 +77,7 @@ public fn has(f: &OpenV2Flags, bit: Int) -> Bool {
 }
 
 public fn is_readonly(f: &OpenV2Flags) -> Bool {
-    has(f, SQLITE_OPEN_READONLY)
+    access_for(f.bits as Int64) is OpenAccessMode.AmReadOnly
 }
 
 public fn is_memory(f: &OpenV2Flags) -> Bool {
@@ -85,16 +88,10 @@ public fn is_uri_enabled(f: &OpenV2Flags) -> Bool {
     has(f, SQLITE_OPEN_URI)
 }
 
-/// Reject conflicting access-mode bits (all three set at once etc.).
+/// Check the access mode and reject conflicting mutex or cache options.
 public fn is_valid(f: &OpenV2Flags) -> Bool {
-    let rw = has(f, SQLITE_OPEN_READWRITE);
-    let ro = has(f, SQLITE_OPEN_READONLY);
-    if rw && ro { return false; }
-    let shared = has(f, SQLITE_OPEN_SHAREDCACHE);
-    let private_cache = has(f, SQLITE_OPEN_PRIVATECACHE);
-    if shared && private_cache { return false; }
-    let nomu = has(f, SQLITE_OPEN_NOMUTEX);
-    let fullmu = has(f, SQLITE_OPEN_FULLMUTEX);
-    if nomu && fullmu { return false; }
-    true
+    let bits = f.bits as Int64;
+    !(access_for(bits) is OpenAccessMode.AmInvalid)
+        && !(mutex_for(bits) is MutexMode.MxConflict)
+        && !(cache_for(bits) is OpenCacheMode.CmConflict)
 }

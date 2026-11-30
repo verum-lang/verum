@@ -1,5 +1,9 @@
 mount core.database.sqlite.native.open_v2.target.{parse_target, target_name, target_path};
-mount core.database.sqlite.native.open_v2.flags.{new_flags, is_uri_enabled, SQLITE_OPEN_URI};
+mount core.database.sqlite.native.open_v2.flags.{
+    new_flags, is_uri_enabled, is_readonly, is_valid, SQLITE_OPEN_URI, SQLITE_OPEN_NOMUTEX,
+    SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_SHAREDCACHE, SQLITE_OPEN_PRIVATECACHE,
+};
+mount core.database.sqlite.native.open_v2_flags_api.flags.{access_for, access_name};
 mount core.database.sqlite.native.open_v2.result.{OpenResult, result_is_ok, result_extended_code, result_reason};
 mount core.database.sqlite.native.errors.code.{PrimaryCode, extended_of};
 mount core.database.sqlite.native.filename_api.filename.new_handle;
@@ -45,5 +49,29 @@ fn probe_open_outcomes() -> Int {
     }
     let failed = OpenResult.OrFailed { code: extended_of(PrimaryCode.PcCantOpen, 2), reason: "open failed" };
     if result_is_ok(&failed) || result_extended_code(&failed) != 526 || result_reason(&failed) != "open failed" { return 5; }
+    1
+}
+
+fn probe_open_access_modes() -> Int {
+    let mut word = 0;
+    while word < 16 {
+        let access = word & 7;
+        let bits = if word < 8 { access } else { access | SQLITE_OPEN_URI };
+        let expected = match access {
+            1 => "readonly",
+            2 => "readwrite",
+            6 => "readwrite_create",
+            _ => "invalid",
+        };
+        let flags = new_flags(bits);
+        if access_name(&access_for(bits as Int64)) != expected { return 16 + word; }
+        if is_valid(&flags) != (expected != "invalid") { return 32 + word; }
+        if is_readonly(&flags) != (access == 1) { return 48 + word; }
+        word += 1;
+    }
+    let readonly = 1;
+    if !is_valid(&new_flags(readonly | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_PRIVATECACHE)) { return 64; }
+    if is_valid(&new_flags(readonly | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_FULLMUTEX)) { return 65; }
+    if is_valid(&new_flags(readonly | SQLITE_OPEN_PRIVATECACHE | SQLITE_OPEN_SHAREDCACHE)) { return 66; }
     1
 }

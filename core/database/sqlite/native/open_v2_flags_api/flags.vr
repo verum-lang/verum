@@ -48,19 +48,21 @@ public fn is_known_only(fl: Int64) -> Bool {
     (fl & !well_known_mask()) == 0_i64
 }
 
-// Read/Write/Create resolution. Engine treats CREATE as no-op without RW.
+// SQLite accepts read-only, read-write, and read-write with create.
 public type OpenAccessMode is
     | AmReadOnly
     | AmReadWrite
     | AmReadWriteCreate
+    | AmInvalid
     ;
 
 public fn access_for(fl: Int64) -> OpenAccessMode {
-    if is_set(fl, f_readwrite()) {
-        if is_set(fl, f_create()) { return AmReadWriteCreate; }
-        return AmReadWrite;
-    }
-    AmReadOnly
+    let readwrite_create = f_readwrite() | f_create();
+    let access = fl & (f_readonly() | readwrite_create);
+    if access == f_readonly() { return AmReadOnly; }
+    if access == f_readwrite() { return AmReadWrite; }
+    if access == readwrite_create { return AmReadWriteCreate; }
+    AmInvalid
 }
 
 public fn access_name(a: &OpenAccessMode) -> Text {
@@ -68,6 +70,7 @@ public fn access_name(a: &OpenAccessMode) -> Text {
         AmReadOnly         => "readonly".clone(),
         AmReadWrite        => "readwrite".clone(),
         AmReadWriteCreate  => "readwrite_create".clone(),
+        AmInvalid          => "invalid".clone(),
     }
 }
 
