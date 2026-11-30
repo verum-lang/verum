@@ -1,0 +1,52 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: quic, multipath, scheduler
+// @description: A weighted scheduler accounts for each selection and skips retired and disabled paths.
+module weighted_quic_paths;
+mount core.base.maybe.Maybe;
+mount core.base.memory.Shared;
+mount core.net.quic.connection_id.ConnectionId;
+mount core.net.quic.multipath.{PathId, PerPathState, PathSet, MultipathScheduler, WeightedScheduler};
+
+fn route(id: UInt64, weight: Int) -> PerPathState {
+    PerPathState.new(PathId.new(id), ConnectionId.empty(), ConnectionId.empty()).with_weight(weight)
+}
+
+fn probe_weighted_paths() -> Int {
+    let paths = PathSet.new();
+    let sched = Shared.new(WeightedScheduler.new());
+    let peer = sched.clone();
+    if sched.next_path(&paths) is Maybe.Some(_) { return 0; }
+    paths.add(route(11_u64, 0));
+    if sched.next_path(&paths) is Maybe.Some(_) { return 0; }
+    paths.add(route(2_u64, 3));
+    paths.add(route(7_u64, 1));
+    let mut heavy: Int = 0;
+    let mut light: Int = 0;
+    let mut n: Int = 0;
+    while n < 8 {
+        let selection = if n % 2 == 0 { sched.next_path(&paths) } else { peer.next_path(&paths) };
+        match selection {
+            Maybe.Some(id) => {
+                if n == 0 && id.raw() != 2_u64 { return 0; }
+                if n == 1 && id.raw() != 7_u64 { return 0; }
+                if id.raw() == 2_u64 { heavy = heavy + 1; }
+                else if id.raw() == 7_u64 { light = light + 1; }
+                else { return 0; }
+            }
+            Maybe.None => return 0,
+        }
+        n = n + 1;
+    }
+    if heavy != 6 || light != 2 { return 0; }
+    paths.retire(PathId.new(2_u64));
+    match sched.next_path(&paths) {
+        Maybe.Some(id) => if id.raw() != 7_u64 { return 0; },
+        Maybe.None => return 0,
+    }
+    paths.retire(PathId.new(7_u64));
+    if sched.next_path(&paths) is Maybe.None { 1 } else { 0 }
+}
+
+fn main() { assert(probe_weighted_paths() == 1); }
