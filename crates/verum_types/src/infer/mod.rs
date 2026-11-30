@@ -34,6 +34,7 @@ mod atomic_access;
 mod call_obligations;
 mod type_equalities;
 mod context_methods;
+mod context_provider;
 mod callable_properties;
 mod constructor_calls;
 mod projection_carrier;

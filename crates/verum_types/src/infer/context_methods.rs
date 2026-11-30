@@ -318,20 +318,6 @@ impl TypeChecker {
         }
         self.context_checker
             .check_context_call(&context_name, &method.name, span)?;
-        let Some(mut function) = declaration
-            .methods
-            .iter()
-            .find(|m| m.name.name == method.name)
-            .cloned()
-        else {
-            return Err(TypeError::OtherWithCodeSpanned {
-                code: "E102".into(),
-                msg: format!("context '{context_name}' has no method '{}'", method.name).into(),
-                span,
-            });
-        };
-        function.params.retain(|parameter| !parameter.is_self());
-
         // Resolve the owner's arguments in the caller's scope, before entering
         // the declaration's binders. Method arguments occupy separate slots.
         let owner_arguments: List<GenericArg> = requirement
@@ -356,45 +342,11 @@ impl TypeChecker {
             });
         }
 
-        let cached = self
-            .context_method_signatures
-            .get(&context_name)
-            .and_then(|signatures| signatures.methods.get(&method.name))
-            .cloned();
-        let scheme = if let Some(scheme) = cached {
-            scheme
-        } else {
-            let source = self
-                .context_method_signatures
-                .get(&context_name)
-                .map(|s| s.source.clone())
-                .unwrap_or_else(|| self.current_module_path.clone());
-            let mut generics = declaration.generics.clone();
-            generics.extend(function.generics.iter().cloned());
-            function.generics = generics;
-            // The provider's receiver is implicit; an unannotated requirement
-            // returns Unit, unlike a function body whose result can be inferred.
-            if function.return_type.is_none() {
-                function.return_type = Some(verum_ast::Type::unit(function.span));
-            }
-            let owner = std::mem::replace(&mut self.current_module_path, source);
-            let resolving = std::mem::replace(&mut self.resolving_source_signature, true);
-            let self_type = self.current_self_type.take();
-            self.push_decl_param_frame(indexmap::IndexMap::new());
-            let qualified_method = format!("{}.{}", declaration.name.name, method.name).into();
-            let result = self.source_function_scheme_named(&function, &qualified_method);
-            self.pop_decl_param_frame();
-            self.current_self_type = self_type;
-            self.resolving_source_signature = resolving;
-            self.current_module_path = owner;
-            let scheme = result?;
-            if let Some(signatures) = self.context_method_signatures.get_mut(&context_name) {
-                signatures
-                    .methods
-                    .insert(method.name.clone(), scheme.clone());
-            }
-            scheme
-        };
+        let function = declaration.methods.iter().find(|f| f.name.name == method.name)
+            .ok_or_else(|| TypeError::UndefinedContextMethod {
+                context: context_name.clone(), method: method.name.clone(), span,
+            })?;
+        let scheme = self.context_method_scheme(&context_name, &declaration, function)?;
         let instance = self.instantiate_value_instance(&scheme, span)?;
         if let Some(slots) = &instance.explicit_method_vars {
             let owner_slots = slots.iter().take(owner_count).cloned().collect();
@@ -408,5 +360,53 @@ impl TypeChecker {
             self.bind_explicit_method_arguments(Some(&method_slots), type_args, method, span)?;
         }
         Ok(Some(self.unifier.apply(&instance.ty)))
+    }
+
+    pub(super) fn context_method_scheme(
+        &mut self,
+        context_name: &Text,
+        declaration: &verum_ast::ContextDecl,
+        function: &verum_ast::FunctionDecl,
+    ) -> Result<TypeScheme> {
+        let cached = self
+            .context_method_signatures
+            .get(context_name)
+            .and_then(|signatures| signatures.methods.get(&function.name.name))
+            .cloned();
+        if let Some(scheme) = cached {
+            return Ok(scheme);
+        }
+        let mut function = function.clone();
+        function.params.retain(|parameter| !parameter.is_self());
+        let source = self
+            .context_method_signatures
+            .get(context_name)
+            .map(|s| s.source.clone())
+            .unwrap_or_else(|| self.current_module_path.clone());
+        let mut generics = declaration.generics.clone();
+        generics.extend(function.generics.iter().cloned());
+        function.generics = generics;
+        // The provider's receiver is implicit; an unannotated requirement
+        // returns Unit, unlike a function body whose result can be inferred.
+        if function.return_type.is_none() {
+            function.return_type = Some(verum_ast::Type::unit(function.span));
+        }
+        let owner = std::mem::replace(&mut self.current_module_path, source);
+        let resolving = std::mem::replace(&mut self.resolving_source_signature, true);
+        let self_type = self.current_self_type.take();
+        self.push_decl_param_frame(indexmap::IndexMap::new());
+        let qualified_method = format!("{}.{}", declaration.name.name, function.name.name).into();
+        let result = self.source_function_scheme_named(&function, &qualified_method);
+        self.pop_decl_param_frame();
+        self.current_self_type = self_type;
+        self.resolving_source_signature = resolving;
+        self.current_module_path = owner;
+        let scheme = result?;
+        if let Some(signatures) = self.context_method_signatures.get_mut(context_name) {
+            signatures
+                .methods
+                .insert(function.name.name.clone(), scheme.clone());
+        }
+        Ok(scheme)
     }
 }

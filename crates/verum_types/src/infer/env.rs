@@ -10142,6 +10142,7 @@ impl TypeChecker {
                 _ => break,
             }
         }
+        self.check_context_provider(context, provider, span)?;
         self.context_checker.provide_context(context.clone(), span)?;
         if let Maybe::Some(ty) = self.context_resolver.get_context_type(context) {
             self.ctx
