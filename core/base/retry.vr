@@ -28,7 +28,6 @@
 module core.base.retry;
 
 mount core.base.result.{Result, Ok, Err};
-mount core.base.maybe.{Maybe, Some, None};
 mount core.intrinsics.{sleep_ms, random_float};
 
 // =============================================================================
@@ -58,24 +57,24 @@ implement RetryBackoff {
     /// Calculate delay for the given attempt number (0-indexed).
     public fn delay_for_attempt(&self, attempt: Int) -> Int {
         match self {
-            None => 0,
+            RetryBackoff.None => 0,
             Linear { delay_ms } => *delay_ms,
             Exponential { initial_ms, max_ms, multiplier } => {
-                let delay = (*initial_ms as Float) * multiplier.pow(attempt as Float);
+                let delay: Float = (*initial_ms as Float) * multiplier.pow(attempt as Float);
                 delay.min(*max_ms as Float).round() as Int
             }
             ExponentialJitter { initial_ms, max_ms, multiplier, jitter_factor } => {
-                let base_delay = (*initial_ms as Float) * multiplier.pow(attempt as Float);
-                let jitter = base_delay * jitter_factor * random_float();
-                let delay = base_delay + jitter;
+                let base_delay: Float = (*initial_ms as Float) * multiplier.pow(attempt as Float);
+                let jitter: Float = base_delay * jitter_factor * random_float();
+                let delay: Float = base_delay + jitter;
                 delay.min(*max_ms as Float).round() as Int
             }
             Immediate => 0,
             Jittered { base_ms, max_ms } => {
                 // 2.0x exponential with 0.5 jitter factor, capped at max_ms.
-                let base_delay = (*base_ms as Float) * (2.0_f64).pow(attempt as Float);
-                let jitter = base_delay * 0.5 * random_float();
-                let delay = base_delay + jitter;
+                let base_delay: Float = (*base_ms as Float) * (2.0_f64).pow(attempt as Float);
+                let jitter: Float = base_delay * 0.5 * random_float();
+                let delay: Float = base_delay + jitter;
                 delay.min(*max_ms as Float).round() as Int
             }
         }
@@ -102,7 +101,7 @@ implement<E> RetryOptions<E> {
         RetryOptions {
             max_attempts: max_attempts,
             strategy: RetryBackoff.None,
-            should_retry: |_| true,
+            should_retry: |_error: &E| true,
         }
     }
 
@@ -124,7 +123,7 @@ implement<E> RetryOptions<E> {
                 max_ms: max_delay_ms,
                 multiplier: 2.0,
             },
-            should_retry: |_| true,
+            should_retry: |_error: &E| true,
         }
     }
 
@@ -133,7 +132,7 @@ implement<E> RetryOptions<E> {
         RetryOptions {
             max_attempts: max_attempts,
             strategy: RetryBackoff.Linear { delay_ms: delay_ms },
-            should_retry: |_| true,
+            should_retry: |_error: &E| true,
         }
     }
 
@@ -152,7 +151,7 @@ implement<E> RetryOptions<E> {
 // =============================================================================
 
 /// Retry an operation with a custom retry configuration.
-public fn retry_with_strategy<T, E: Clone, F: fn() -> Result<T, E>>(
+public fn retry_with_strategy<T, E, F: fn() -> Result<T, E>>(
     operation: F,
     config: RetryOptions<E>,
 ) -> Result<T, E> {
@@ -162,30 +161,17 @@ public fn retry_with_strategy<T, E: Clone, F: fn() -> Result<T, E>>(
     );
 
     let mut attempt = 0;
-    let mut last_error: Maybe<E> = None;
-
-    while attempt < config.max_attempts {
+    loop {
         match operation() {
-            Ok(v) => return Ok(v),
-            Err(e) => {
-                if attempt + 1 >= config.max_attempts {
-                    return Err(e);
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if attempt + 1 >= config.max_attempts || !(config.should_retry)(&error) {
+                    return Err(error);
                 }
-                if !(config.should_retry)(&e) {
-                    return Err(e);
-                }
-                last_error = Some(e.clone());
-                let delay = config.strategy.delay_for_attempt(attempt);
-                sleep_ms(delay);
-                attempt = attempt + 1;
+                sleep_ms(config.strategy.delay_for_attempt(attempt));
+                attempt += 1;
             }
         }
-    }
-
-    // Provably dead given `max_attempts >= 1` (asserted above).
-    match last_error {
-        Some(e) => Err(e),
-        None => panic("retry: invariant violation — loop exited without returning"),
     }
 }
 
@@ -194,76 +180,52 @@ public fn retry_with_strategy<T, E: Clone, F: fn() -> Result<T, E>>(
 /// Defaults: `initial_delay_ms = 100`, `max_delay_ms = 5000` —
 /// sensible for most network / IO retry shapes; override when
 /// the operation has known tighter / looser bounds.
-public fn retry<T, E: Clone, F: fn() -> Result<T, E>>(
+public fn retry<T, E, F: fn() -> Result<T, E>>(
     max_attempts: Int,
     operation: F,
     initial_delay_ms: Int = 100,
     max_delay_ms: Int = 5000,
 ) -> Result<T, E> {
-    retry_with_strategy(
-        operation,
-        RetryOptions {
-            max_attempts: max_attempts,
-            strategy: RetryBackoff.Exponential {
-                initial_ms: initial_delay_ms,
-                max_ms: max_delay_ms,
-                multiplier: 2.0,
-            },
-            should_retry: |_| true,
-        }
-    )
+    let options: RetryOptions<E> = RetryOptions.exponential(max_attempts, initial_delay_ms, max_delay_ms);
+    retry_with_strategy(operation, options)
 }
 
 /// Retry with linear backoff.
-public fn retry_linear<T, E: Clone, F: fn() -> Result<T, E>>(
+public fn retry_linear<T, E, F: fn() -> Result<T, E>>(
     max_attempts: Int,
     delay_ms: Int,
     operation: F,
 ) -> Result<T, E> {
-    retry_with_strategy(
-        operation,
-        RetryOptions {
-            max_attempts: max_attempts,
-            strategy: RetryBackoff.Linear { delay_ms: delay_ms },
-            should_retry: |_| true,
-        }
-    )
+    let options: RetryOptions<E> = RetryOptions.linear(max_attempts, delay_ms);
+    retry_with_strategy(operation, options)
 }
 
 /// Retry with no delay between attempts.
-public fn retry_immediate<T, E: Clone, F: fn() -> Result<T, E>>(
+public fn retry_immediate<T, E, F: fn() -> Result<T, E>>(
     max_attempts: Int,
     operation: F,
 ) -> Result<T, E> {
-    retry_with_strategy(
-        operation,
-        RetryOptions {
-            max_attempts: max_attempts,
-            strategy: RetryBackoff.None,
-            should_retry: |_| true,
-        }
-    )
+    let options: RetryOptions<E> = RetryOptions.simple(max_attempts);
+    retry_with_strategy(operation, options)
 }
 
 /// Retry with jittered exponential backoff.
 /// Adds random jitter to prevent thundering herd.
-public fn retry_jittered<T, E: Clone, F: fn() -> Result<T, E>>(
+public fn retry_jittered<T, E, F: fn() -> Result<T, E>>(
     max_attempts: Int,
     initial_delay_ms: Int,
     max_delay_ms: Int,
     operation: F,
 ) -> Result<T, E> {
-    retry_with_strategy(
-        operation,
-        RetryOptions {
-            max_attempts: max_attempts,
-            strategy: RetryBackoff.ExponentialJitter {
-                initial_ms: initial_delay_ms,
-                max_ms: max_delay_ms,
-                multiplier: 2.0,
-                jitter_factor: 0.1,
-            },
-            should_retry: |_| true,
-        }
-    )
+    let options: RetryOptions<E> = RetryOptions {
+        max_attempts: max_attempts,
+        strategy: RetryBackoff.ExponentialJitter {
+            initial_ms: initial_delay_ms,
+            max_ms: max_delay_ms,
+            multiplier: 2.0,
+            jitter_factor: 0.1,
+        },
+        should_retry: |_error: &E| true,
+    };
+    retry_with_strategy(operation, options)
 }
