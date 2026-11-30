@@ -73,6 +73,7 @@ module core.encoding.value;
 
 mount core.collections.list.{List};
 mount core.collections.map.Map;
+mount core.encoding.hex.encode as encode_hex;
 
 mount core.encoding.json.{JsonValue,
     JsonNull, JsonBool, JsonInt, JsonFloat, JsonString, JsonArray, JsonObject};
@@ -294,16 +295,10 @@ public fn from_json(v: &JsonValue) -> Value {
             VArray(out)
         }
         JsonObject(m)  => {
-            let mut out: List<(Text, Value)> = List.new();
-            let keys = m.keys();
-            let mut i: Int = 0;
-            while i < keys.len() as Int {
-                let k = keys[i].clone();
-                match m.get(&k) {
-                    Maybe.Some(jv) => out.push((k, from_json(jv))),
-                    Maybe.None     => {}        // shouldn't happen — Map.keys is consistent
-                }
-                i = i + 1;
+            let mut out: List<(Text, Value)> = List.with_capacity(m.len());
+            let mut entries = m.iter();
+            while let Maybe.Some((key, item)) = entries.next() {
+                out.push((key, from_json(&item)));
             }
             VMap(out)
         }
@@ -370,7 +365,7 @@ public fn to_json_lossy(v: &Value) -> JsonValue {
         VInt(n)       => JsonInt(*n),
         VFloat(f)     => JsonFloat(*f),
         VText(s)      => JsonString(s.clone()),
-        VBytes(b)     => JsonString(hex_render(b, &"bytes".clone())),
+        VBytes(b)     => JsonString(hex_render(b, "bytes")),
         VArray(a)     => {
             let mut out: List<JsonValue> = List.with_capacity(a.len() as Int);
             let mut i: Int = 0;
@@ -391,26 +386,15 @@ public fn to_json_lossy(v: &Value) -> JsonValue {
             JsonObject(obj)
         }
         VTimestamp(n) => JsonInt(*n),
-        VUuid(b)      => JsonString(hex_render(b, &"uuid".clone())),
-        VDecimal(b)   => JsonString(hex_render(b, &"decimal".clone())),
-        VExtension { tag, payload } => JsonString(hex_render(payload, &f"ext({tag})")),
+        VUuid(b)      => JsonString(hex_render(b, "uuid")),
+        VDecimal(b)   => JsonString(hex_render(b, "decimal")),
+        VExtension { tag, payload } => JsonString(hex_render(payload, f"ext({tag})")),
     }
 }
 
-fn hex_render(b: &List<Byte>, prefix: &Text) -> Text {
-    let mut out: Text = prefix.clone();
-    out.push_str(&":".clone());
-    let n = b.len() as Int;
-    let mut i: Int = 0;
-    while i < n {
-        let v = (b[i] as Int) & 0xFF;
-        out.push_char(hex_nibble((v >> 4) & 0xF));
-        out.push_char(hex_nibble(v & 0xF));
-        i = i + 1;
-    }
-    out
-}
-
-fn hex_nibble(n: Int) -> Char {
-    if n < 10 { (0x30 + n) as Char } else { (0x57 + n) as Char }    // '0' or 'a'+(n-10)
+fn hex_render(bytes: &List<Byte>, mut prefix: Text) -> Text {
+    prefix.push(':');
+    let encoded = encode_hex(bytes.as_slice());
+    prefix.push_str(&encoded);
+    prefix
 }
