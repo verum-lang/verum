@@ -1,0 +1,21 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, release_memory_global, visibility
+// @expected-error: E202
+// @expected-error-count: 2
+
+mount core.database.sqlite.native.release_memory_global.request.from_int;
+mount core.database.sqlite.native.release_memory_global.engine.new_engine;
+
+fn overwrite_request() {
+    let mut request = from_int(10);
+    request.target_bytes = -1_i64;
+}
+
+fn overwrite_accounting() {
+    let mut engine = new_engine();
+    engine.calls = -1_i64;
+}
+
+fn main() {}
