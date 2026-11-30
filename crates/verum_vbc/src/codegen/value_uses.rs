@@ -635,9 +635,30 @@ impl super::VbcCodegen {
         self.transfer_value_call_argument(argument, source, actual)
     }
 
+    /// A transparent constructor returns its operand's carrier. Receiving it
+    /// still transfers an exclusive place or copies a live structural place.
+    pub(super) fn compile_transparent_operand(
+        &mut self, operand: &verum_ast::Expr,
+    ) -> super::CodegenResult<Maybe<Reg>> {
+        let start = self.ctx.instructions.len();
+        let Some(source) = self.compile_expr(operand)? else { return Ok(None); };
+        let actual = self.copy_source_type(operand, source, start, self.ctx.instructions.len());
+        let (received, _) = self.receive_owned_operand(operand, source, actual.as_ref())?;
+        if source != received { self.ctx.free_temp(source); }
+        Ok(Some(received))
+    }
+
     fn transfer_value_call_argument(
         &mut self, argument: &verum_ast::Expr, source: Reg, actual: Option<&TypeRef>,
     ) -> super::CodegenResult<Reg> {
+        let (received, transferred) = self.receive_owned_operand(argument, source, actual)?;
+        if transferred { self.ctx.registers.value_uses.capture_owned_call_argument(); }
+        Ok(received)
+    }
+
+    fn receive_owned_operand(
+        &mut self, argument: &verum_ast::Expr, source: Reg, actual: Option<&TypeRef>,
+    ) -> super::CodegenResult<(Reg, bool)> {
         // A refined named place can supply its storage for this copy while
         // its full semantic domain remains absent from the callable metadata.
         let storage = actual.is_none().then(|| {
@@ -647,17 +668,15 @@ impl super::VbcCodegen {
         let actual = actual.or(storage.as_ref());
         if actual.is_some_and(|ty| self.parameter_ownership(Some(ty), None)
             .is_ok_and(|ownership| ownership != ParameterOwnership::Value)) || self.ctx.is_raw_pointer(source) {
-            return Ok(source);
+            return Ok((source, false));
         }
         if let Some(ty) = self.generic_named_place(argument, source) {
-            self.ctx.registers.value_uses.capture_owned_call_argument();
-            return Ok(self.emit_generic_value_handoff(source, ty, true));
+            return Ok((self.emit_generic_value_handoff(source, ty, true), true));
         }
         if self.consumes_named_place(argument, source) {
-            self.ctx.registers.value_uses.capture_owned_call_argument();
             let received = self.ctx.registers.alloc_fresh();
             self.ctx.emit_transferring_value(received, source);
-            return Ok(received);
+            return Ok((received, true));
         }
         let copy = self.binds_a_copy_of_a_place(argument, source, actual)?;
         if copy {
@@ -670,9 +689,9 @@ impl super::VbcCodegen {
             let received = self.ctx.registers.alloc_fresh();
             self.ctx.emit(Instruction::CloneTyped { dst: received, src: source,
                 type_ref });
-            return Ok(received);
+            return Ok((received, false));
         }
-        Ok(source)
+        Ok((source, false))
     }
 
     /// Callee inventory is derived from exactly the semantic parameter which

@@ -80,6 +80,54 @@ fn transparent_structural_cleanup_reaches_its_owned_payload_once() {
     "#,
     );
 }
+
+#[test]
+fn returning_a_wrapped_affine_operand_transfers_its_destructor_to_the_sum() {
+    execute(
+        r#"
+        mount core.base.protocols.Drop;
+        type affine Ticket is { count: &mut Int };
+        implement Drop for Ticket {
+            fn drop(&mut self) { *self.count = *self.count + 1; }
+        }
+        type Wrapped<T> is (T);
+        type Outcome<T> is Accepted | Rejected(T);
+        fn reject(ticket: Ticket) -> Outcome<Wrapped<Ticket>> {
+            Outcome.Rejected(Wrapped(ticket))
+        }
+        fn reject_generic<T>(item: T) -> Outcome<Wrapped<T>> {
+            return Outcome.Rejected(Wrapped(item));
+        }
+        fn main() -> Int {
+            let mut count = 0;
+            {
+                let result = reject(Ticket { count: &mut count });
+                if count != 0 { return 1; }
+            }
+            if count != 1 { return 2; }
+            {
+                let result = reject_generic(Ticket { count: &mut count });
+                if count != 1 { return 3; }
+            }
+            if count == 2 { 73 } else { 4 }
+        }"#,
+    );
+}
+
+#[test]
+fn wrapping_a_live_structural_place_copies_its_value() {
+    execute(
+        r#"
+        type Leaf is { value: Int };
+        type Wrapped<T> is (T);
+        fn main() -> Int {
+            let mut leaf = Leaf { value: 73 };
+            let wrapper = Wrapped(leaf);
+            leaf.value = 0;
+            wrapper.0.value
+        }"#,
+    );
+}
 #[test]
 fn an_ordinary_single_field_record_keeps_its_record_carrier() {
     execute(

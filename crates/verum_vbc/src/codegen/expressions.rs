@@ -7810,7 +7810,7 @@ impl VbcCodegen {
             if is_transparent && args.len() == 1 {
                 // Transparent wrapper: zero-cost pass-through.  The
                 // value IS the inner value at runtime; no boxing.
-                return self.compile_expr(&args[0]);
+                return self.compile_transparent_operand(&args[0]);
             }
             // Named-field record constructor (single OR multi-field).
             // Allocate a heap record with the type's actual id and
@@ -9116,7 +9116,7 @@ impl VbcCodegen {
         };
         let owner = owner.or_internal("nominal constructor result requires complete declaration witnesses")?;
         let output = if function.is_transparent_wrapper && args.len() == 1 {
-            self.compile_expr(&args[0])?
+            self.compile_transparent_operand(&args[0])?
         } else {
             self.compile_record_call_form(name, function, args, Some(&owner))?
         };
@@ -18060,7 +18060,7 @@ impl VbcCodegen {
             // Transparent wrapper (newtype / single-element tuple /
             // quotient `of`): zero-cost passthrough.  The value IS
             // the inner value at runtime — no boxing, no Call.
-            return self.compile_expr(&args[0]);
+            return self.compile_transparent_operand(&args[0]);
         }
         if func_info.id.0 == u32::MAX / 2 && args.is_empty() {
             // Preserve the declared nominal identity for body-less
