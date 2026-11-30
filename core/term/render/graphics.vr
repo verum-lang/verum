@@ -348,8 +348,7 @@ implement GraphicsRenderer for BrailleGraphics {
                 }
 
                 // Encode as braille character (U+2800 + dots)
-                let cp = 0x2800 + dots;
-                let braille_char = encode_codepoint(cp);
+                let braille_char = Text.from_char((0x2800 + dots) as Char);
                 output.write_sequence(braille_char)?;
             }
         }
@@ -367,31 +366,6 @@ implement GraphicsRenderer for BrailleGraphics {
             }
         }
         Result.Ok(())
-    }
-}
-
-/// Encode a Unicode codepoint as UTF-8 text.
-fn encode_codepoint(cp: Int) -> Text {
-    if cp < 0x80 {
-        Text.from_bytes(&[cp as Byte])
-    } else if cp < 0x800 {
-        Text.from_bytes(&[
-            (0xC0 | (cp >> 6)) as Byte,
-            (0x80 | (cp & 0x3F)) as Byte,
-        ])
-    } else if cp < 0x10000 {
-        Text.from_bytes(&[
-            (0xE0 | (cp >> 12)) as Byte,
-            (0x80 | ((cp >> 6) & 0x3F)) as Byte,
-            (0x80 | (cp & 0x3F)) as Byte,
-        ])
-    } else {
-        Text.from_bytes(&[
-            (0xF0 | (cp >> 18)) as Byte,
-            (0x80 | ((cp >> 12) & 0x3F)) as Byte,
-            (0x80 | ((cp >> 6) & 0x3F)) as Byte,
-            (0x80 | (cp & 0x3F)) as Byte,
-        ])
     }
 }
 
