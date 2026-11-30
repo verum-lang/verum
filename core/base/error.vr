@@ -29,6 +29,7 @@ mount core.base.protocols.{
     Describable, ErrorSource, Debug, Display, Clone, Eq, Hash, Hasher,
     Formatter, FormatError, Default, PartialEq,
 };
+mount core.base.iterator.Iterator;
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 mount core.base.ordering.{Ordering, Less, Equal, Greater};
@@ -319,18 +320,20 @@ implement ErrorChain {
     }
 }
 
+fn error_step(current: Maybe<&dyn ErrorSource>) -> (Maybe<Text>, Maybe<&dyn ErrorSource>) {
+    match current {
+        Maybe.None => (Maybe.None, Maybe.None),
+        Maybe.Some(error) => (Maybe.Some(error.description()), error.source()),
+    }
+}
+
 implement Iterator for ErrorChain {
     type Item = Text;
 
     fn next(&mut self) -> Maybe<Text> {
-        match self.current {
-            Maybe.None => Maybe.None,
-            Maybe.Some(s) => {
-                let desc = s.description();
-                self.current = s.source();
-                Maybe.Some(desc)
-            }
-        }
+        let (description, following) = error_step(self.current);
+        self.current = following;
+        description
     }
 }
 
@@ -353,10 +356,9 @@ implement Iterator for ErrorChain {
 /// a link returns `Maybe.None`.
 public fn format_error_chain(error: &dyn ErrorSource) -> Text {
     let mut result = error.description();
-    let mut current: Maybe<&dyn ErrorSource> = error.source();
-    while current is Some(s) {
-        result = result + "\ncaused by: " + s.description();
-        current = s.source();
+    let mut causes = ErrorChain { current: error.source() };
+    while let Maybe.Some(description) = causes.next() {
+        result = result + "\ncaused by: " + description;
     }
     result
 }

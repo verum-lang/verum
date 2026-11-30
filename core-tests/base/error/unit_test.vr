@@ -201,7 +201,7 @@ implement Describable for MyError {
 }
 
 implement ErrorSource for MyError {
-    fn source(&self) -> Maybe<&dyn Describable> {
+    fn source(&self) -> Maybe<&dyn ErrorSource> {
         Maybe.None
     }
 }
@@ -248,8 +248,8 @@ implement Describable for ChainedError {
 }
 
 implement ErrorSource for ChainedError {
-    fn source(&self) -> Maybe<&dyn Describable> {
-        Maybe.Some(&self.inner as &dyn Describable)
+    fn source(&self) -> Maybe<&dyn ErrorSource> {
+        Maybe.Some(&self.inner as &dyn ErrorSource)
     }
 }
 
@@ -261,6 +261,22 @@ fn test_format_error_chain_with_source_includes_caused_by() {
     assert(formatted.contains("high-level"));
     assert(formatted.contains("caused by"));
     assert(formatted.contains("low-level"));
+}
+
+@test
+fn test_error_chain_yields_stored_causes_then_stays_exhausted() {
+    let root = ChainedError { msg: "outer", inner: MyError { msg: "leaf" } };
+    let mut chain = ErrorChain.new(&root);
+    for index in 0..4 {
+        let item = chain.next();
+        match item {
+            Maybe.Some(description) => {
+                assert(index < 2);
+                assert_eq(description, if index == 0 { "outer" } else { "leaf" });
+            }
+            Maybe.None => assert(index >= 2),
+        };
+    }
 }
 
 // =============================================================================

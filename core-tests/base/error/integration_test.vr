@@ -26,7 +26,7 @@ implement Describable for ParseError {
 }
 
 implement ErrorSource for ParseError {
-    fn source(&self) -> Maybe<&dyn Describable> { Maybe.None }
+    fn source(&self) -> Maybe<&dyn ErrorSource> { Maybe.None }
 }
 
 implement ErrorProtocol for ParseError {}
@@ -97,7 +97,7 @@ implement Describable for IoError {
 }
 
 implement ErrorSource for IoError {
-    fn source(&self) -> Maybe<&dyn Describable> { Maybe.None }
+    fn source(&self) -> Maybe<&dyn ErrorSource> { Maybe.None }
 }
 
 type ConfigError is {
@@ -110,8 +110,8 @@ implement Describable for ConfigError {
 }
 
 implement ErrorSource for ConfigError {
-    fn source(&self) -> Maybe<&dyn Describable> {
-        Maybe.Some(&self.cause as &dyn Describable)
+    fn source(&self) -> Maybe<&dyn ErrorSource> {
+        Maybe.Some(&self.cause as &dyn ErrorSource)
     }
 }
 
@@ -142,7 +142,7 @@ implement Describable for WrappedError {
 }
 
 implement ErrorSource for WrappedError {
-    fn source(&self) -> Maybe<&dyn Describable> { Maybe.None }
+    fn source(&self) -> Maybe<&dyn ErrorSource> { Maybe.None }
 }
 
 implement ErrorProtocol for WrappedError {
@@ -174,7 +174,7 @@ fn integration_error_protocol_default_backtrace_is_none() {
         fn description(&self) -> Text { self.msg.clone() }
     }
     implement ErrorSource for Plain {
-        fn source(&self) -> Maybe<&dyn Describable> { Maybe.None }
+        fn source(&self) -> Maybe<&dyn ErrorSource> { Maybe.None }
     }
     implement ErrorProtocol for Plain {}
 
