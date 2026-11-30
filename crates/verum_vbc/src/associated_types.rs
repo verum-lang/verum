@@ -139,6 +139,36 @@ fn bound_evidence(
     Ok(Some(evidence))
 }
 
+/// Recover a concrete allocation's destruction type only when its retained
+/// implementation declarations establish the entire existential contract.
+pub(crate) fn allocation_satisfies(
+    module: &VbcModule, issued: &TypeRef, object: &crate::types::DynamicProtocolType,
+) -> VbcResult<bool> {
+    if object.bounds.is_empty() { return Ok(false); }
+    let mut remaining = crate::types::MAX_TYPE_REF_NODES;
+    for application in &object.bounds {
+        // The retained uniform heads describe parameterless applications.
+        // A parameterized implementation needs its instantiated argument row.
+        if !application.args.is_empty() { return Ok(false); }
+        let Some(protocol) = module.get_type(TypeId(application.protocol.0)) else { return Ok(false); };
+        let Some(name) = module.get_string(protocol.name) else { return Ok(false); };
+        let Some(origin) = protocol.origin_module.and_then(|id| module.get_string(id)) else { return Ok(false); };
+        let qualified = crate::module::qualify_module_name(origin, name);
+        if required_protocol(module, issued, origin, &qualified, 0, &mut remaining)? != Some(application.protocol) {
+            return Ok(false);
+        }
+    }
+    let mut opening = TypeSubstitution::empty();
+    opening.bind(crate::types::TypeParamId(0), issued.clone());
+    for binding in &object.bindings {
+        if !object.bounds.contains(&binding.owner) { return Ok(false); }
+        let Some(actual) = projection_in(module, issued, Some(&binding.owner), &binding.member,
+            &[], 0, &mut remaining)? else { return Ok(false); };
+        if instantiate_witness(module, &opening, &binding.value)? != actual { return Ok(false); }
+    }
+    Ok(true)
+}
+
 /// Select the owner of T.Member before substituting the concrete T. Two
 /// unrelated inputs can have the same value type and implement homonymous members.
 fn qualify_equation(

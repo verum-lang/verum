@@ -180,13 +180,16 @@ pub(super) fn cell_drop_payload(
             message: "Heap destruction requires one payload type".into(),
         });
     };
-    if state.heap_cell_elements.get(&(cell.as_ptr::<Value>() as usize))
-        .is_some_and(|issued| issued != element)
-    {
-        return Err(InterpreterError::InvalidOperand {
+    let element = match state.heap_cell_elements.get(&(cell.as_ptr::<Value>() as usize)) {
+        Some(issued) if issued == element => issued,
+        Some(issued) if let crate::types::TypeRef::Dynamic(object) = element
+            && crate::associated_types::allocation_satisfies(&state.module, issued, object)
+                .map_err(|error| InterpreterError::InvalidOperand { message: error.to_string() })? => issued,
+        Some(_) => return Err(InterpreterError::InvalidOperand {
             message: "Heap payload type differs from the allocating constructor".into(),
-        });
-    }
+        }),
+        None => element,
+    };
     let element = crate::drop_plan::build(&state.module, element).map_err(|message| {
         InterpreterError::InvalidOperand {
             message: message.into_string(),

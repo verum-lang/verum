@@ -1,4 +1,11 @@
 //! Statically and dynamically dispatched raw transfers preserve the same live Heap cell.
+#[cfg(feature = "codegen")]
+#[path = "fixtures/canonical_drop.rs"]
+mod canonical_drop;
+#[cfg(feature = "codegen")]
+#[allow(dead_code)]
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
 use verum_vbc::{
     FunctionId, Instruction as I, Reg, RegRange, VbcModule,
     bytecode::encode_instruction,
@@ -39,6 +46,67 @@ fn method(module: &mut VbcModule, name: &str, arity: u8) -> FunctionId {
             I::Ret { value: Reg(2) },
         ],
     )
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn erased_cell_keeps_its_allocating_type_and_rejects_an_unrelated_contract() {
+    use verum_fast_parser::Parser;
+    use verum_vbc::{Value, codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen}};
+    let heap = selected_stdlib::nominal_declaration("base/memory.vr", "Heap", 0);
+    let source = Parser::new(r#"
+        module erased_cell;
+        mount core.base.memory.Heap;
+        mount core.base.protocols.Drop;
+        type Report is protocol { type Item; fn amount(&self) -> Int; };
+        type Other is protocol { fn other(&self) -> Int; };
+        type affine Counted is { digit: Int };
+        type Bundle<T> is { payload: T };
+        static mut COUNT: Int = 0;
+        implement Drop for Counted {
+            fn drop(&mut self) { unsafe { COUNT = COUNT * 10 + self.digit; } }
+        }
+        implement<T> Report for Bundle<T> {
+            type Item = T;
+            fn amount(&self) -> Int { 7 }
+        }
+        fn make() -> Bundle<Counted> { Bundle { payload: Counted { digit: 7 } } }
+        fn good(owner: Heap<dyn Report<Item = Counted>>) {}
+        fn bad_member(owner: Heap<dyn Report<Item = Bool>>) {}
+        fn bad_bound(owner: Heap<dyn Report<Item = Counted> + Other>) {}
+        fn count() -> Int { unsafe { COUNT } }
+    "#).parse_module().unwrap();
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new(""));
+    canonical_drop::initialize(&mut compiler);
+    compiler.collect_unit_declarations(&[&heap, &source]).unwrap();
+    compiler.resolve_pending_imports();
+    compiler.compile_unit_items(&[&source], ItemFailurePolicy::Strict).unwrap();
+    let mut module = compiler.finalize_module_from_state().unwrap();
+    let id = |name| module.find_function_by_name(&format!("erased_cell.{name}")).unwrap();
+    let (make, good, bad_member, bad_bound, count) =
+        (id("make"), id("good"), id("bad_member"), id("bad_bound"), id("count"));
+    let element = module.get_function(make).unwrap().semantic_return.clone().unwrap();
+    let selector = module.intern_string("Heap.new");
+    let allocate = function(&mut module, "allocate_witnessed_heap", 2, &[
+        I::SetCallWitness { type_args: vec![element] },
+        I::CallM { dst: Reg(2), receiver: Reg(0), method_id: selector.0, args: RegRange::new(Reg(1), 1) },
+        I::Ret { value: Reg(2) },
+    ]);
+    module.header.function_table_count = module.functions.len() as u32;
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for image in [module, verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()] {
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        let payload = vm.execute_function(make).unwrap();
+        let cell = vm.call(allocate, &[Value::from_small_string("Heap").unwrap(), payload]).unwrap();
+        for wrong in [bad_member, bad_bound] {
+            let error = vm.call(wrong, &[cell]).unwrap_err();
+            assert!(error.to_string().contains("Heap payload type differs"), "{error}");
+            assert_eq!(vm.execute_function(count).unwrap().try_as_i64(), Some(0));
+        }
+        vm.call(good, &[cell]).unwrap();
+        assert_eq!(vm.execute_function(count).unwrap().try_as_i64(), Some(7));
+    }
 }
 
 #[test]
