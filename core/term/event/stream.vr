@@ -29,8 +29,17 @@ mount core.time.Duration;
 mount super.types.Event;
 mount super.parser.InputParser;
 mount super.source.{poll_read, blocking_read};
+@cfg(any(target_os = "linux", target_os = "macos"))
+mount super.source.try_read_input;
 mount super.super.raw.{RawTerminal, TerminalSize};
+@cfg(target_os = "windows")
 mount core.async.select.yield_now;
+@cfg(any(target_os = "linux", target_os = "macos"))
+mount core.async.stream.{Stream, StreamNext};
+@cfg(any(target_os = "linux", target_os = "macos"))
+mount core.async.poll.Poll;
+@cfg(any(target_os = "linux", target_os = "macos"))
+mount core.async.waker.Context;
 mount core.async.async_iterator.AsyncIterator;
 mount core.sys.FileDesc;
 
@@ -167,6 +176,12 @@ implement AsyncEventStream {
         }
     }
 
+    /// Wait for the next event in a selectable future. Dropping it leaves queued events intact.
+    @cfg(any(target_os = "linux", target_os = "macos"))
+    public fn next_event(&mut self) -> StreamNext<AsyncEventStream> {
+        StreamNext.new(self)
+    }
+
     /// Create an async event stream for stdin.
     public fn stdin() -> AsyncEventStream {
         AsyncEventStream.new(FileDesc(0))
@@ -177,6 +192,9 @@ implement AsyncIterator for AsyncEventStream {
     type Item = Event;
 
     async fn next(&mut self) -> Maybe<Event> {
+        @cfg(any(target_os = "linux", target_os = "macos"))
+        { return self.next_event().await; }
+        @cfg(target_os = "windows")
         loop {
             // Check pending events
             if let Maybe.Some(event) = self.inner.parser.next_event() {
@@ -196,10 +214,32 @@ implement AsyncIterator for AsyncEventStream {
     }
 }
 
-/// Async read from a file descriptor.
-/// Integrates with the Verum async runtime for non-blocking I/O.
-/// On platforms with io_uring/kqueue/IOCP, this yields the task
-/// until data is available. Falls back to blocking_read on spawn.
+/// Poll at most one descriptor read. Partial escape and UTF-8 sequences stay with the stream.
+@cfg(any(target_os = "linux", target_os = "macos"))
+implement Stream for AsyncEventStream {
+    type Item = Event;
+
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Event>> {
+        if let Maybe.Some(event) = self.inner.parser.next_event() {
+            return Poll.Ready(Maybe.Some(event));
+        }
+        match try_read_input(self.inner.fd, &mut self.inner.read_buf) {
+            Result.Ok(Maybe.Some(0)) => return Poll.Ready(Maybe.None),
+            Result.Err(_) => return Poll.Ready(Maybe.None),
+            Result.Ok(Maybe.Some(n)) => {
+                self.inner.parser.feed(&self.inner.read_buf[..n]);
+                if let Maybe.Some(event) = self.inner.parser.next_event() {
+                    return Poll.Ready(Maybe.Some(event));
+                }
+            },
+            Result.Ok(Maybe.None) => {},
+        }
+        cx.waker().wake_by_ref();
+        Poll.Pending
+    }
+}
+
+@cfg(target_os = "windows")
 async fn async_read(fd: FileDesc, buf: &mut [Byte]) -> IoResult<Int> {
     // Attempt non-blocking read first
     let result = poll_read(fd, buf, Duration.from_millis(0));

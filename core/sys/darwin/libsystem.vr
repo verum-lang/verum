@@ -98,8 +98,8 @@ extern {
     /// C: `int pipe(int pipefd[2])`. T0.4.2: fd-array element type is Int32.
     public(in core.sys) fn pipe(fds: *mut Int32) -> Int32;
 
-    /// Darwin nfds_t is u32; the pollfd is borrowed for the duration of poll.
-    public fn poll(fds: &mut core.sys.common.PollDescriptor, count: UInt32, timeout: Int32) -> Int32;
+    /// Darwin nfds_t is u32. The caller supplies packed native pollfd storage.
+    public fn poll(fds: *mut Byte, count: UInt32, timeout: Int32) -> Int32;
 
     /// The command selects the variadic argument. Darwin arm64 passes this
     /// argument on the stack, including integer flags for F_SETFL.

@@ -1,0 +1,36 @@
+module terminal_pipe_client;
+mount core.async.async_iterator.AsyncIterator;
+mount core.async.future.ready;
+mount core.term.event.{AsyncEventStream, Event};
+mount core.term.event.keys.KeyCode;
+mount core.sys.common.FileDesc;
+mount core.io.stdio.println;
+
+async fn read_code(stream: &mut AsyncEventStream) -> Int {
+    match stream.next().await {
+        Maybe.None => -1,
+        Maybe.Some(Event.Key(key)) => match key.code() {
+            KeyCode.Char(c) => c as Int,
+            _ => panic("expected a character key"),
+        },
+        _ => panic("expected a key event"),
+    }
+}
+
+async fn probe_pipe() -> Int {
+    let mut stream = AsyncEventStream.stdin();
+    let pending = select biased {
+        _ = stream.next_event().await => false,
+        marker = ready(true).await => marker,
+    };
+    assert(pending);
+    println("terminal pipe pending");
+    assert(read_code(&mut stream).await == 65);
+    assert(read_code(&mut stream).await == 98);
+    assert(read_code(&mut stream).await == -1);
+    let mut invalid = AsyncEventStream.new(FileDesc.from_raw(-1));
+    assert(read_code(&mut invalid).await == -1);
+    0
+}
+
+async fn main() { assert(probe_pipe().await == 0); }
