@@ -45,6 +45,8 @@ pub(crate) struct SourceTypeRegistration {
     /// actual receiver pattern so a method on [Int] cannot apply to [Bool].
     pub(super) structural_methods: Map<Text, Vec<super::implementation_sources::ImportedStructuralMethod>>,
     pub headers: Vec<super::source_protocol_header::SourceProtocolHeader>,
+    pub(super) term_parameters: Option<Map<Text, Type>>,
+    pub(super) body_terms: Map<u64, Type>,
     pub projection_assumptions: Vec<crate::protocol::WhereClause>,
     pub callable_assumptions: List<(Type, Type)>,
     pub type_equalities: List<crate::context::TypeEquality>,

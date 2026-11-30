@@ -91,6 +91,7 @@ impl TypeChecker {
             }))
             .collect::<Result<_>>()?;
         let header = super::source_protocol_header::SourceProtocolHeader {
+            methods: protocol.methods.clone(),
             dyn_required: List::new(),
             pending_members: None,
             identity: protocol.name.clone(), parameters: protocol.source_parameters.clone().unwrap_or_default(),

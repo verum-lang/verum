@@ -4501,6 +4501,7 @@ fn substitute_refinement_binder(
 
         match ty {
             RecordField { .. } => ty.clone(),
+            Neutral(_) => ty.map_children(|child| self.normalize_type_impl(child, depth + 1)),
             // Resolve Named types to their underlying type definitions (type aliases)
             Named { path, args } => self.normalize_named_type(path, args, depth),
 
@@ -5411,6 +5412,7 @@ fn substitute_refinement_binder(
 
         match ty {
             RecordField { .. } => ty.clone(),
+            Neutral(_) => ty.map_children(|child| self.substitute_term_in_type_impl(child, var_name, term, next_depth)),
             // For Named and Generic types, we need to check if they contain term-level indices
             // This is for types like `Vec n T` where `n` is a value parameter
             Named { path, args } => {

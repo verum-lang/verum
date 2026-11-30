@@ -1223,6 +1223,10 @@ impl UniverseContext {
             // Type₀ : Type₁
             Type::Universe { level } => Ok(level.succ()),
             Type::RecordField { level, .. } => Ok(level.clone()),
+            Type::Neutral(term) => match &term.sort {
+                Type::Universe { level } => Ok(level.clone()),
+                _ => Err("a term index with a value sort is not a type".into()),
+            },
 
             // Prop : Type₁, as in Type::type_of and the source grammar.
             Type::Prop => Ok(UniverseLevel::TYPE1),

@@ -145,7 +145,8 @@ impl Scope<'_> {
                     *self = Self::ScopedNames(Rc::new(scoped), NameAuthority::DeclaredSlot);
                 }
             }
-            Type::Meta { .. }
+            Type::Neutral(_)
+            | Type::Meta { .. }
             | Type::Refined { .. }
             | Type::Named { .. }
             | Type::Generic { .. }

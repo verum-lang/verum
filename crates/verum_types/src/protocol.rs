@@ -583,6 +583,7 @@ pub struct ProtocolMethod {
 /// Source method variables are owned by their declaration, not inferred from use.
 #[derive(Debug, Clone, Default)]
 pub struct ProtocolMethodScope {
+    pub term_owner: Option<Text>,
     /// An unsafe source member may impose obligations on its caller.
     pub requires_unsafe: bool,
     pub extern_abi: Option<Text>,
@@ -6698,6 +6699,10 @@ impl ProtocolChecker {
             |left, right| self.types_structurally_equal(left, right))
         { return equal; }
         match (ty1, ty2) {
+            (Type::Neutral(left), Type::Neutral(right)) => left.head == right.head
+                && self.types_structurally_equal(&left.sort, &right.sort)
+                && left.operands.len() == right.operands.len()
+                && left.operands.iter().zip(&right.operands).all(|(a, b)| self.types_structurally_equal(a, b)),
             (Type::DynProtocol { bounds: left }, Type::DynProtocol { bounds: right }) =>
                 left.len() == right.len() && left.iter().zip(right).all(|(a, b)| {
                     self.bound_entails(a, b) && self.bound_entails(b, a)
@@ -10861,6 +10866,7 @@ impl ProtocolChecker {
         use crate::ty::Type::*;
         match ty {
             Unit => "Unit".into(),
+            Neutral(_) => format!("ValueProjection({ty:?})").into(),
             // Empty tuple is canonically Unit
             Tuple(elems) if elems.is_empty() => "Unit".into(),
             Never => "Never".into(),
@@ -11991,6 +11997,7 @@ impl ProtocolChecker {
 
         match ty {
             // Primitive types remain unchanged
+            Type::Neutral(_) => ty.map_children(|child| self.substitute_type_params(child, subst_map)),
             Type::Unit
             | Type::Never
             | Type::Bool

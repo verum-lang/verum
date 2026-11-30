@@ -905,6 +905,8 @@ impl KindInferer {
             // The universe hierarchy (Type_n : Type_{n+1}) is enforced separately
             // during type checking, not kind checking.
             Type::Universe { .. } | Type::RecordField { .. } => Ok(Kind::Type),
+            Type::Neutral(term) if matches!(term.sort, Type::Universe { .. }) => Ok(Kind::Type),
+            Type::Neutral(_) => Err(crate::TypeError::Other("a value index has no standalone type kind".into())),
 
             // Prop universe has kind *
             Type::Prop => Ok(Kind::Type),

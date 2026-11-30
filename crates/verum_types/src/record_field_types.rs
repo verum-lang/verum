@@ -53,6 +53,10 @@ macro_rules! push_type_children {
             }
             Type::Tuple(types) | Type::Named { args: types, .. }
             | Type::Generic { args: types, .. } => $stack.extend(types),
+            Type::Neutral(term) => {
+                $stack.push(& $($m)? term.sort);
+                $stack.extend(& $($m)? term.operands);
+            }
             Type::TypeApp { constructor, args } => {
                 $stack.push(constructor);
                 $stack.extend(args);
@@ -174,6 +178,15 @@ impl Type {
     /// type, including opaque containers whose translation skips arguments.
     pub fn contains_record_field(&self) -> bool {
         self.contains_type(|ty| matches!(ty, Type::RecordField { .. }))
+    }
+
+    pub fn contains_value_projection(&self) -> bool {
+        self.contains_type(|ty| matches!(ty, Type::RecordField { .. } | Type::Neutral(_)))
+    }
+
+    pub(crate) fn contains_term_parameter(&self) -> bool {
+        self.contains_type(|ty| matches!(ty, Type::Neutral(term)
+            if matches!(term.head, super::NeutralHead::Parameter { .. })))
     }
 
     pub(crate) fn contains_capability_restriction(&self) -> bool {

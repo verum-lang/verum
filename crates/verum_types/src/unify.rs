@@ -1791,7 +1791,7 @@ impl Unifier {
         // If both types have type Prop, they unify regardless of their structure.
         // All proofs of a proposition are equal.
         if self.is_type_in_prop(t1) && self.is_type_in_prop(t2)
-            && !t1.contains_record_field() && !t2.contains_record_field()
+            && !t1.contains_value_projection() && !t2.contains_value_projection()
         {
             return Ok(Substitution::new());
         }
@@ -1800,6 +1800,17 @@ impl Unifier {
             // A type read from a value has rigid identity. In particular the
             // permissive bare-name and Unknown arms below cannot identify it
             // with some other receiver's field.
+            (Neutral(left), Neutral(right)) if left.head == right.head
+                && left.operands.len() == right.operands.len() => {
+                let invalid = |message| TypeError::UniverseBinding { message, span };
+                let mut subst = self.unify_inner(&left.sort, &right.sort, span)?;
+                for (left, right) in left.operands.iter().zip(&right.operands) {
+                    let next = self.unify_inner(&left.try_apply_subst(&subst).map_err(invalid)?,
+                        &right.try_apply_subst(&subst).map_err(invalid)?, span)?;
+                    subst = subst.compose(&next).map_err(invalid)?;
+                }
+                Ok(subst)
+            }
             (RecordField { slot: s1, receiver: r1, level: l1 },
              RecordField { slot: s2, receiver: r2, level: l2 }) if s1 == s2 && r1 == r2 => {
                 let mut result = Substitution::new();
@@ -1809,7 +1820,9 @@ impl Unifier {
             (Var(v), field @ RecordField { .. }) | (field @ RecordField { .. }, Var(v)) => {
                 self.bind_var(*v, field, span)
             }
-            (RecordField { .. }, _) | (_, RecordField { .. }) => Err(TypeError::Mismatch {
+            (Var(v), ty @ Neutral(term)) | (ty @ Neutral(term), Var(v))
+                if matches!(term.sort, Universe { .. }) => self.bind_var(*v, ty, span),
+            (RecordField { .. } | Neutral(_), _) | (_, RecordField { .. } | Neutral(_)) => Err(TypeError::Mismatch {
                 expected: t2.diagnostic_text(), actual: t1.diagnostic_text(), span,
             }),
 
@@ -3673,6 +3686,7 @@ impl Unifier {
             },
 
             // TypeApp type
+            Type::Neutral(_) => ty.map_children(|child| Self::rename_bound_var(child, from, to)),
             Type::TypeApp { constructor, args } => Type::TypeApp {
                 constructor: Box::new(Self::rename_bound_var(constructor, from, to)),
                 args: args

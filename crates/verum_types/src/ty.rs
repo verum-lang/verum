@@ -105,6 +105,31 @@ impl ValueTerm {
 mod record_field_types;
 pub use record_field_types::{RecordFieldSlot, RecordReceiver};
 
+#[derive(Clone, Debug)]
+pub struct IndexConstant(pub verum_common::ConstValue);
+
+impl PartialEq for IndexConstant {
+    fn eq(&self, other: &Self) -> bool { same_constant_identity(&self.0, &other.0) }
+}
+
+/// A neutral term has an exact head and checked operands. A parameter is
+/// relative to its enclosing callable telescope; a local names a concrete
+/// immutable place. Only a term whose sort is a universe can denote a type.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NeutralHead {
+    Parameter { owner: Text, slot: usize },
+    Place(RecordReceiver),
+    Constant(IndexConstant),
+    Method { protocol: Text, method: Text },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NeutralTerm {
+    pub head: NeutralHead,
+    pub operands: List<Type>,
+    pub sort: Type,
+}
+
 #[path = "type_children.rs"]
 mod type_children;
 #[path = "type_substitution.rs"]
@@ -490,6 +515,9 @@ pub enum Type {
 
     /// Type variable (for inference)
     Var(TypeVar),
+
+    /// A value-indexed type or an operand in such a type's application.
+    Neutral(Box<NeutralTerm>),
 
     /// A type-valued entry in a nominal record telescope. Before introduction
     /// it is bound by the declaration; after elimination by its actual receiver.
@@ -2377,6 +2405,7 @@ impl Type {
             },
 
             Type::RecordField { level, .. } => Type::Universe { level: level.clone() },
+            Type::Neutral(term) => term.sort.clone(),
 
             // Pi types: (x: A) -> B
             // The universe is the maximum of A's universe and B's universe
@@ -2756,6 +2785,11 @@ impl Type {
             Type::Slice { element } => {
                 element.collect_type_variables(vars, include_bound, remaining_depth)?;
             }
+            Type::Neutral(term) => {
+                for child in std::iter::once(&term.sort).chain(&term.operands) {
+                    child.collect_type_variables(vars, include_bound, remaining_depth)?;
+                }
+            }
             Type::ExtensibleRecord { fields, row_var } => {
                 for ty in fields.values() {
                     ty.collect_type_variables(vars, include_bound, remaining_depth)?;
@@ -3028,6 +3062,21 @@ impl fmt::Display for TypeDisplay<'_> {
                     write!(f, "{receiver}.")?;
                 }
                 write!(f, "{}[{}]", slot.owner, slot.ordinal)
+            }
+            Type::Neutral(term) => {
+                match &term.head {
+                    NeutralHead::Parameter { owner, slot } => write!(f, "{owner}[{slot}]"),
+                    NeutralHead::Place(place) => write!(f, "{place}"),
+                    NeutralHead::Constant(value) => write!(f, "{}", value.0),
+                    NeutralHead::Method { protocol, method } => {
+                        write!(f, "{protocol}.{method}(")?;
+                        for (index, operand) in term.operands.iter().enumerate() {
+                            if index > 0 { write!(f, ", ")?; }
+                            write!(f, "{}", self.child(operand))?;
+                        }
+                        write!(f, ")")
+                    }
+                }
             }
             Type::Named { path, args } => {
                 if self.diagnostic && path.as_ident().is_some_and(|id| skolem::is_rendered(&id.name)) {

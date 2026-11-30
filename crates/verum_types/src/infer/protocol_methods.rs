@@ -259,20 +259,8 @@ impl TypeChecker {
                     scope.where_clauses.push(clause);
                 }
             }
-            let params = method
-                .params
-                .iter()
-                .filter_map(|param| match &param.kind {
-                    FunctionParamKind::Regular { ty, .. } => Some(self.declared_type(ty)),
-                    _ => None,
-                })
-                .collect::<Result<List<_>>>()?;
-            let output = method
-                .return_type
-                .as_ref()
-                .map(|ty| self.declared_type(ty))
-                .transpose()?
-                .unwrap_or(Type::Unit);
+            let (params, output) = self.callable_term_telescope(method, false)?;
+            let output = output.unwrap_or(Type::Unit);
             let output = self.wrap_return_type_for_sig_full(
                 output,
                 &method.throws_clause,
@@ -308,6 +296,9 @@ impl TypeChecker {
                 names,
                 type_bounds,
             );
+            if signature.ty.contains_term_parameter() {
+                scope.term_owner = Some(self.term_owner(method));
+            }
             signature
                 .set_dispatch(verum_ast::method_dispatch::MethodDispatch::from_declaration(method));
             signature.scope = Some(scope);
@@ -732,6 +723,8 @@ impl TypeChecker {
         bound: &crate::protocol::ProtocolBound,
         bounds: &[crate::protocol::ProtocolBound],
         arguments: &List<verum_ast::GenericArg>,
+        object: &verum_ast::Expr,
+        operands: &[verum_ast::Expr],
         span: Span,
     ) -> Result<Type> {
         let signature = self.instantiate_applied_protocol_method(method, receiver, arguments, span)?;
@@ -741,7 +734,12 @@ impl TypeChecker {
             .cloned().collect();
         drop(checker);
         let premise = crate::protocol::WhereClause { ty: receiver.clone(), bounds: selected };
-        self.resolve_bounded_method_signature(&signature, &premise, span)
+        let signature = self.resolve_bounded_method_signature(&signature, &premise, span)?;
+        if let Some(owner) = method.scope.as_ref().and_then(|scope| scope.term_owner.as_ref()) {
+            self.apply_term_inputs(&signature, owner, Some(object), operands, span)
+        } else {
+            Ok(signature)
+        }
     }
 
     /// Freshen method-local quantifiers only. The owner's arguments may be

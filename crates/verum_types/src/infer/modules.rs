@@ -9440,7 +9440,9 @@ impl TypeChecker {
                         let previous = checker.source_type_registration.unsafe_function_body;
                         checker.source_type_registration.unsafe_function_body =
                             func.is_unsafe.then(|| checker.borrow_tracker.current_closure_id());
+                        let terms = std::mem::take(&mut checker.source_type_registration.body_terms);
                         let result = checker.check_function_inner(func);
+                        checker.source_type_registration.body_terms = terms;
                         checker.source_type_registration.unsafe_function_body = previous;
                         checker.source_type_registration.referent_overwrites = previous_overwrites;
                         result
@@ -9690,39 +9692,11 @@ impl TypeChecker {
         self.source_type_registration.projection_assumptions.extend(structural_conditions.iter().cloned());
         self.source_type_registration.type_equalities.extend(type_equalities.iter().cloned());
 
-        // Build function type from signature
-        // Generic parameters will be processed in the function scope
-        let param_types: Result<List<_>> = func
-            .params
-            .iter()
-            .map(|p| {
-                match &p.kind {
-                    FunctionParamKind::Regular { pattern: _, ty, .. } => self.declared_type(ty),
-                    FunctionParamKind::SelfValue => {
-                        // Self parameter has no explicit type in the signature
-                        Ok(Type::unit())
-                    }
-                    FunctionParamKind::SelfValueMut => Ok(Type::unit()),
-                    FunctionParamKind::SelfRef => Ok(Type::unit()),
-                    FunctionParamKind::SelfRefMut => Ok(Type::unit()),
-                    FunctionParamKind::SelfRefChecked => Ok(Type::unit()),
-                    FunctionParamKind::SelfRefCheckedMut => Ok(Type::unit()),
-                    FunctionParamKind::SelfRefUnsafe => Ok(Type::unit()),
-                    FunctionParamKind::SelfRefUnsafeMut => Ok(Type::unit()),
-                    FunctionParamKind::SelfOwn => Ok(Type::unit()),
-                    FunctionParamKind::SelfOwnMut => Ok(Type::unit()),
-                }
-            })
-            .collect();
-
-        let param_types = param_types?;
-
-        // Determine if we have an explicit return type annotation
-        let explicit_return_type = if let Some(ref ret_ty) = func.return_type {
-            Some(self.declared_type(ret_ty)?)
-        } else {
-            super::callable_properties::owned_slot_body_result(func)
-        };
+        let (param_types, declared_output) = self.callable_term_telescope(func, true)?;
+        let explicit_return_type = declared_output.or_else(|| super::callable_properties::owned_slot_body_result(func));
+        let term_owner = (param_types.iter().any(Type::contains_term_parameter)
+            || explicit_return_type.as_ref().is_some_and(Type::contains_term_parameter))
+            .then(|| self.term_owner(func));
 
         // For recursive functions, we need to add the function to the environment
         // before type-checking the body. If there's no explicit return type,
@@ -10349,7 +10323,7 @@ impl TypeChecker {
         for (i, param) in func.params.iter().enumerate() {
             match &param.kind {
                 FunctionParamKind::Regular { pattern, ty, .. } => {
-                    let param_ty = self.declared_type(ty)?;
+                    let param_ty = if term_owner.is_some() { param_types[i].clone() } else { self.declared_type(ty)? };
 
                     // A parameter pattern is matched against whatever the
                     // caller passes, so it must ALWAYS match. Measured
@@ -10419,6 +10393,10 @@ impl TypeChecker {
                     }
 
                     self.bind_parameter_pattern(pattern, &param_ty)?;
+                    if let Some(owner) = &term_owner
+                        && let verum_ast::PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None } = &pattern.kind {
+                        self.bind_body_term(&name.name, owner, i, param_ty);
+                    }
                 }
                 FunctionParamKind::SelfValue
                 | FunctionParamKind::SelfValueMut
@@ -10473,6 +10451,10 @@ impl TypeChecker {
                         self.ctx
                             .env
                             .insert("self", TypeScheme::mono(param_ty.clone()));
+                        if let Some(owner) = &term_owner
+                            && matches!(param.kind, FunctionParamKind::SelfValue | FunctionParamKind::SelfRef | FunctionParamKind::SelfRefChecked) {
+                            self.bind_body_term(&"self".into(), owner, i, self_ty.clone());
+                        }
                         self.ctx.env.set_binding_loan_region("self", self.borrow_tracker.scope_depth());
                         if self.type_contains_affine(&param_ty) {
                             self.affine_tracker.bind_container("self", param_ty.clone(), param.span);
@@ -17194,6 +17176,7 @@ impl TypeChecker {
     fn resolve_method_from_bounds(
         &mut self,
         receiver: &Type,
+        object: &Expr,
         bounds: &[crate::protocol::ProtocolBound],
         method: &Ident,
         type_args: &List<verum_ast::GenericArg>,
@@ -17228,7 +17211,7 @@ impl TypeChecker {
                 code: "E405".into(), msg: format!("multiple protocol applications declare method `{method}`").into(), span,
             }),
         };
-        let signature = self.instantiate_bounded_protocol_method(selected, receiver, bound, bounds, type_args, span)?;
+        let signature = self.instantiate_bounded_protocol_method(selected, receiver, bound, bounds, type_args, object, args, span)?;
         let Type::Function { params, return_type, .. } = &signature else {
             return Err(TypeError::NotAFunction { ty: signature.to_string().into(), span });
         };
@@ -17569,7 +17552,7 @@ impl TypeChecker {
         // from the protocol's declared methods. Look up via protocol_checker.
         // ============================================================
         if let Type::DynProtocol { ref bounds } = recv_ty
-            && let Some(result) = self.resolve_method_from_bounds(&recv_ty, bounds, method, type_args, args, span)?
+            && let Some(result) = self.resolve_method_from_bounds(&recv_ty, receiver, bounds, method, type_args, args, span)?
         {
             return Ok(result);
         }
@@ -17579,7 +17562,7 @@ impl TypeChecker {
             let environment = self.source_type_registration.proof_environment(&protocols, &callables);
             let bounds = self.protocol_checker.read().projected_value_bounds(&recv_ty, environment)
                 .map_err(|msg| TypeError::OtherWithCodeSpanned { code: "E405".into(), msg, span })?;
-            if let Some(result) = self.resolve_method_from_bounds(&recv_ty, &bounds, method, type_args, args, span)? {
+            if let Some(result) = self.resolve_method_from_bounds(&recv_ty, receiver, &bounds, method, type_args, args, span)? {
                 return Ok(result);
             }
         }
@@ -17780,7 +17763,7 @@ impl TypeChecker {
                 other => other,
             };
             if let Type::DynProtocol { bounds } = peeled
-                && let Some(result) = self.resolve_method_from_bounds(peeled, bounds, method, type_args, args, span)?
+                && let Some(result) = self.resolve_method_from_bounds(peeled, receiver, bounds, method, type_args, args, span)?
             {
                 return Ok(result);
             }
@@ -19332,7 +19315,7 @@ impl TypeChecker {
                                 });
 
                                 let instantiated_method_ty = self.instantiate_bounded_protocol_method(
-                                    &declaration, &recv_ty, bound, &bounds, type_args, span,
+                                    &declaration, &recv_ty, bound, &bounds, type_args, receiver, args, span,
                                 )?;
                                 self.type_registry.register_call_target(span, instantiated_method_ty.clone());
 
@@ -20362,7 +20345,7 @@ impl TypeChecker {
         {
             return Err(self.arity_error(name, expected, actual, aspan));
         }
-        if let Some(r) = self.try_type_var_bound_dispatch(&recv_ty, recv_ty_raw, method, type_args, args, span)? {
+        if let Some(r) = self.try_type_var_bound_dispatch(&recv_ty, recv_ty_raw, receiver, method, type_args, args, span)? {
             return Ok(r);
         }
 
@@ -20951,6 +20934,7 @@ impl TypeChecker {
         &mut self,
         recv_ty: &Type,
         declaration_receiver: &Type,
+        object: &Expr,
         method: &Ident,
         type_args: &List<verum_ast::ty::GenericArg>,
         args: &[Expr],
@@ -21005,7 +20989,7 @@ impl TypeChecker {
                                     let subject = Type::Var(*receiver_var);
                                     let applied = self.applied_protocol_method(method, &bound.args, &subject)?;
                                     let method_ty = self.instantiate_bounded_protocol_method(
-                                        &applied, &subject, bound, &receiver_bounds, type_args, span,
+                                        &applied, &subject, bound, &receiver_bounds, type_args, object, args, span,
                                     )?;
 
                                     // Type check arguments against method signature

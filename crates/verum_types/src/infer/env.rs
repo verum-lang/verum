@@ -4260,6 +4260,8 @@ impl TypeChecker {
     /// Check if a type contains unresolved type variables
     pub(super) fn has_unresolved_vars(&self, ty: &Type) -> bool {
         match ty {
+            Type::Neutral(term) => std::iter::once(&term.sort).chain(&term.operands)
+                .any(|child| self.has_unresolved_vars(child)),
             Type::Var(_) => true,
             Type::Function {
                 params,

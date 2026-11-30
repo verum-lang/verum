@@ -1,0 +1,549 @@
+//! A type-valued call is a neutral term in a value telescope. Its receiver
+//! and each index belong to that telescope even when their types coincide.
+use super::{
+    TypeChecker,
+    protocol_methods::{AppliedProtocolMethod, ProtocolMethodReceiver},
+};
+use crate::{
+    Result, Type, TypeError,
+    computational_properties::PropertyRequirement,
+    ty::{NeutralHead, NeutralTerm},
+};
+use verum_ast::{
+    Expr, ExprKind, FunctionDecl, Ident, Span, TypeKind, decl::FunctionParamKind,
+    method_dispatch::ReceiverKind, pattern::PatternKind, ty::PathSegment,
+};
+use verum_common::{List, Map, Text};
+
+fn invalid(span: Span, message: impl Into<Text>) -> TypeError {
+    TypeError::OtherWithCodeSpanned {
+        code: "E405".into(),
+        msg: message.into(),
+        span,
+    }
+}
+
+fn neutral(head: NeutralHead, operands: List<Type>, sort: Type) -> Type {
+    Type::Neutral(Box::new(NeutralTerm {
+        head,
+        operands,
+        sort,
+    }))
+}
+
+fn instantiate_term_slots(
+    ty: &Type,
+    owner: &Text,
+    mut at: impl FnMut(usize) -> Result<Type>,
+) -> Result<Type> {
+    let mut result = ty.clone();
+    result.try_replace_types(|node| -> Result<Option<Type>> {
+        if let Type::Neutral(term) = node
+            && let NeutralHead::Parameter {
+                owner: declared,
+                slot,
+            } = &term.head
+            && declared == owner
+        {
+            return at(*slot).map(Some);
+        }
+        Ok(None)
+    })?;
+    Ok(result)
+}
+
+impl TypeChecker {
+    pub(super) fn term_owner(&self, declaration: &FunctionDecl) -> Text {
+        Self::term_owner_in(&self.current_module_path, declaration)
+    }
+
+    pub(super) fn term_owner_in(module: &Text, declaration: &FunctionDecl) -> Text {
+        format!("{module}.{}@{}", declaration.name, declaration.span.start).into()
+    }
+    /// Every domain sees exactly the value parameters preceding it.
+    pub(super) fn callable_term_telescope(
+        &mut self,
+        declaration: &FunctionDecl,
+        include_receiver: bool,
+    ) -> Result<(List<Type>, Option<Type>)> {
+        let prior = self
+            .source_type_registration
+            .term_parameters
+            .replace(Map::new());
+        let result = (|| {
+            let owner = self.term_owner(declaration);
+            let mut params = List::new();
+            for (slot, param) in declaration.params.iter().enumerate() {
+                let (name, ty) = match &param.kind {
+                    FunctionParamKind::Regular { pattern, ty, .. } => {
+                        let ty = self.declared_type(ty)?;
+                        params.push(ty.clone());
+                        match &pattern.kind {
+                            PatternKind::Ident {
+                                name,
+                                by_ref: false,
+                                mutable: false,
+                                subpattern: None,
+                            } => (name.name.clone(), ty),
+                            _ => continue,
+                        }
+                    }
+                    receiver => {
+                        if include_receiver {
+                            params.push(Type::Unit);
+                        }
+                        if !matches!(
+                            receiver,
+                            FunctionParamKind::SelfRef
+                                | FunctionParamKind::SelfRefChecked
+                                | FunctionParamKind::SelfValue
+                        ) {
+                            continue;
+                        }
+                        let Some(ty) = self.current_self_type.clone() else {
+                            continue;
+                        };
+                        ("self".into(), ty)
+                    }
+                };
+                self.source_type_registration
+                    .term_parameters
+                    .as_mut()
+                    .unwrap()
+                    .insert(
+                        name,
+                        neutral(
+                            NeutralHead::Parameter {
+                                owner: owner.clone(),
+                                slot,
+                            },
+                            List::new(),
+                            ty,
+                        ),
+                    );
+            }
+            let output = declaration
+                .return_type
+                .as_ref()
+                .map(|ty| self.declared_type(ty))
+                .transpose()?;
+            Ok((params, output))
+        })();
+        self.source_type_registration.term_parameters = prior;
+        result
+    }
+
+    fn stable_index(&self, term: Type, span: Span) -> Result<Type> {
+        let mut sort = term.type_of();
+        for _ in 0..64 {
+            match self.place_reference_head(&sort, span)? {
+                Type::Reference { mutable: true, .. } => {
+                    return Err(invalid(span, "a mutable reference cannot index a type"));
+                }
+                Type::Reference { inner, .. } => sort = *inner,
+                _ => return Ok(term),
+            }
+        }
+        Err(invalid(
+            span,
+            "dependent index exceeds the reference nesting limit",
+        ))
+    }
+
+    fn index_binding(&self, name: &str) -> Option<Type> {
+        self.source_type_registration
+            .term_parameters
+            .as_ref()?
+            .get(&Text::from(name))
+            .cloned()
+    }
+
+    pub(super) fn bind_body_term(&mut self, name: &Text, owner: &Text, slot: usize, sort: Type) {
+        if let Some(id) = self.ctx.env.flow_binding(name) {
+            self.source_type_registration.body_terms.insert(
+                id,
+                neutral(
+                    NeutralHead::Parameter {
+                        owner: owner.clone(),
+                        slot,
+                    },
+                    List::new(),
+                    sort,
+                ),
+            );
+        }
+    }
+
+    /// Substitute only this declaration's formal positions. Inputs inserted
+    /// by a generic instantiation belong to the caller and keep their scope.
+    pub(super) fn apply_term_inputs(
+        &mut self,
+        ty: &Type,
+        owner: &Text,
+        receiver: Option<&Expr>,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Type> {
+        let mut actuals = Map::new();
+        instantiate_term_slots(ty, owner, |slot| {
+            if let Some(actual) = actuals.get(&slot) {
+                return Ok(Type::clone(actual));
+            }
+            let expression = match receiver {
+                Some(object) if slot == 0 => Some(object),
+                Some(_) => args.get(slot - 1),
+                None => args.get(slot),
+            }
+            .ok_or_else(|| invalid(span, "dependent method refers to an unavailable argument"))?;
+            let actual = self.index_expression(expression)?;
+            actuals.insert(slot, actual.clone());
+            Ok(actual)
+        })
+    }
+
+    pub(super) fn dependent_method_application(
+        &mut self,
+        carrier: &verum_ast::Type,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Type>> {
+        let (root, member) = match &carrier.kind {
+            TypeKind::Path(path) => match path.segments.as_slice() {
+                [root, PathSegment::Name(member)] => (root, member),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let name = match root {
+            PathSegment::SelfValue => "self",
+            PathSegment::Name(name) => name.as_str(),
+            _ => return Ok(None),
+        };
+        let result = if let Some(ty) = self.lookup_decl_param(name).cloned()
+            && self.index_binding(name).is_none()
+        {
+            self.project_index_method(&ty, None, member, args, span)?
+        } else if matches!(root, PathSegment::SelfValue)
+            || self.index_binding(name).is_some()
+            || self.source_type_registration.term_parameters.is_none()
+                && self.ctx.env.lookup(name).is_some()
+        {
+            let root = Expr::path(verum_ast::Path::new(
+                List::from_single(root.clone()),
+                carrier.span,
+            ));
+            let receiver = self.index_expression(&root)?;
+            self.project_index_method(&receiver.type_of(), Some(receiver), member, args, span)?
+        } else if member.as_str().starts_with(char::is_lowercase) {
+            return Err(invalid(
+                span,
+                format!("no declared stable receiver for indexed method `{name}.{member}`"),
+            ));
+        } else {
+            return Ok(None);
+        };
+        if !matches!(result.type_of(), Type::Universe { .. }) {
+            return Err(invalid(
+                span,
+                format!("method `{member}` does not return a type"),
+            ));
+        }
+        Ok(Some(result))
+    }
+
+    fn index_method(
+        &self,
+        subject: &Type,
+        member: &Ident,
+        span: Span,
+    ) -> Result<AppliedProtocolMethod> {
+        let mut candidates = List::new();
+        for clause in self.caller_protocol_premises() {
+            if !self.types_equivalent(&clause.ty, subject) {
+                continue;
+            }
+            for bound in clause.bounds.iter().filter(|bound| !bound.is_negative) {
+                let owner = self.path_to_string(&bound.protocol);
+                if let Some(header) = self.source_type_registration.headers.last()
+                    && owner == header.identity
+                {
+                    if let Some(method) = header.methods.get(&member.name) {
+                        candidates.push(AppliedProtocolMethod {
+                            owner,
+                            arguments: bound.args.clone(),
+                            method: method.clone(),
+                        });
+                    }
+                    continue;
+                }
+                candidates.extend(self.applied_protocol_methods_in_hierarchy(
+                    &owner,
+                    &bound.args,
+                    ProtocolMethodReceiver::Call(subject),
+                    &member.name,
+                    span,
+                )?);
+            }
+        }
+        let Some(selected) = candidates.pop() else {
+            return Err(invalid(
+                span,
+                format!("no declared method `{member}` on indexed receiver `{subject}`"),
+            ));
+        };
+        if candidates.iter().any(|other| {
+            other.owner != selected.owner
+                || other.arguments.len() != selected.arguments.len()
+                || other
+                    .arguments
+                    .iter()
+                    .zip(&selected.arguments)
+                    .any(|(a, b)| !self.types_equivalent(a, b))
+        }) {
+            return Err(invalid(
+                span,
+                format!("ambiguous method `{member}` on indexed receiver `{subject}`"),
+            ));
+        }
+        Ok(selected)
+    }
+
+    fn project_index_method(
+        &mut self,
+        subject: &Type,
+        value: Option<Type>,
+        member: &Ident,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Type> {
+        let actuals = args
+            .iter()
+            .map(|arg| self.index_expression(arg))
+            .collect::<Result<List<_>>>()?;
+        self.index_call(subject, value, member, args, &actuals, span)
+    }
+
+    fn index_call(
+        &mut self,
+        subject: &Type,
+        value: Option<Type>,
+        member: &Ident,
+        args: &[Expr],
+        actuals: &[Type],
+        span: Span,
+    ) -> Result<Type> {
+        let subject = self.unwrap_references(subject);
+        let selected = self.index_method(&subject, member, span)?;
+        let expected = if value.is_some() {
+            ReceiverKind::SelfRef
+        } else {
+            ReceiverKind::None
+        };
+        if selected.method.receiver_kind() != Some(expected) {
+            return Err(invalid(
+                span,
+                format!("indexed method `{member}` requires its declared receiver"),
+            ));
+        }
+        let signature;
+        let declared = if let Some(owner) = selected
+            .method
+            .scope
+            .as_ref()
+            .and_then(|s| s.term_owner.as_ref())
+        {
+            signature = instantiate_term_slots(&selected.method.ty, owner, |slot| {
+                match value.as_ref() {
+                    Some(object) if slot == 0 => Some(object),
+                    Some(_) => actuals.get(slot - 1),
+                    None => actuals.get(slot),
+                }
+                .cloned()
+                .ok_or_else(|| {
+                    invalid(
+                        span,
+                        "dependent method has no value at this argument position",
+                    )
+                })
+            })?;
+            &signature
+        } else {
+            &selected.method.ty
+        };
+        let Type::Function {
+            params,
+            return_type,
+            contexts,
+            property_requirement,
+            properties,
+            ..
+        } = declared
+        else {
+            return Err(invalid(span, "indexed method has no callable signature"));
+        };
+        let pure = PropertyRequirement::declared_function(true, false);
+        if contexts.is_some() || !pure.satisfied_by(property_requirement, properties.as_ref()) {
+            return Err(invalid(
+                span,
+                format!("type index requires a pure method `{member}`"),
+            ));
+        }
+        if !selected.method.type_param_names.is_empty()
+            || selected.method.scope.as_ref().is_some_and(|scope| {
+                scope.requires_unsafe
+                    || scope.is_variadic
+                    || !scope.where_clauses.is_empty()
+                    || !scope.type_equalities.is_empty()
+            })
+        {
+            return Err(invalid(
+                span,
+                "indexed method requires uninstantiated declaration obligations",
+            ));
+        }
+        if args.len() != params.len() {
+            return Err(self.arity_error(member.name.clone(), params.len(), args.len(), span));
+        }
+        let mut operands = List::from_single(subject);
+        operands.extend(selected.arguments);
+        operands.extend(value);
+        for ((arg, actual), expected) in args.iter().zip(actuals).zip(params) {
+            if !self.types_equivalent(&actual.type_of(), expected) {
+                return Err(invalid(
+                    arg.span,
+                    format!(
+                        "index of `{member}` expects `{expected}`, found `{}`",
+                        actual.type_of()
+                    ),
+                ));
+            }
+            operands.push(actual.clone());
+        }
+        Ok(neutral(
+            NeutralHead::Method {
+                protocol: selected.owner,
+                method: member.name.clone(),
+            },
+            operands,
+            return_type.as_ref().clone(),
+        ))
+    }
+
+    fn index_expression(&mut self, expr: &Expr) -> Result<Type> {
+        enum Step<'a> {
+            Read(&'a Expr, usize),
+            Apply(Option<Type>, &'a Ident, &'a [Expr], Span),
+        }
+        let mut work = vec![Step::Read(expr, 0)];
+        let mut values = Vec::new();
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Apply(subject, method, args, span) => {
+                    let actuals = values.split_off(values.len() - args.len());
+                    let value = if subject.is_none() {
+                        values.pop()
+                    } else {
+                        None
+                    };
+                    let subject = subject
+                        .or_else(|| value.as_ref().map(Type::type_of))
+                        .ok_or_else(|| invalid(span, "missing indexed receiver"))?;
+                    values.push(self.index_call(&subject, value, method, args, &actuals, span)?);
+                }
+                Step::Read(expr, depth) => {
+                    if depth >= 32 {
+                        return Err(invalid(
+                            expr.span,
+                            "dependent method index nesting limit exceeded",
+                        ));
+                    }
+                    match &expr.kind {
+                        ExprKind::Paren(inner) => work.push(Step::Read(inner, depth + 1)),
+                        ExprKind::MethodCall {
+                            receiver,
+                            method,
+                            type_args,
+                            args,
+                        } if type_args.is_empty() => {
+                            let subject = if let ExprKind::Path(path) = &receiver.kind
+                                && let Some(name) = path.as_ident()
+                                && self.index_binding(name.as_str()).is_none()
+                            {
+                                self.lookup_decl_param(name.as_str()).cloned()
+                            } else {
+                                None
+                            };
+                            let instance = subject.is_none();
+                            work.push(Step::Apply(subject, method, args, expr.span));
+                            work.extend(args.iter().rev().map(|arg| Step::Read(arg, depth + 1)));
+                            if instance {
+                                work.push(Step::Read(receiver, depth + 1))
+                            }
+                        }
+                        _ => values.push(self.index_leaf(expr)?),
+                    }
+                }
+            }
+        }
+        values
+            .pop()
+            .ok_or_else(|| invalid(expr.span, "missing value index"))
+    }
+
+    fn index_leaf(&mut self, expr: &Expr) -> Result<Type> {
+        match &expr.kind {
+            ExprKind::Path(path) if path.segments.len() == 1 => {
+                let name = path.as_ident().map(|id| id.as_str()).unwrap_or("self");
+                if let Some(term) = self.index_binding(name) {
+                    return self.stable_index(term, expr.span);
+                }
+                if self.source_type_registration.term_parameters.is_none() {
+                    if let Some(id) = self.ctx.env.flow_binding(&Text::from(name))
+                        && let Some(term) = self.source_type_registration.body_terms.get(&id)
+                    {
+                        return self.stable_index(term.clone(), expr.span);
+                    }
+                    if let Some(scheme) = self.ctx.env.lookup(name).cloned() {
+                        let is_ref = matches!(
+                            self.place_reference_head(&scheme.ty, expr.span)?,
+                            Type::Reference { .. }
+                        );
+                        let place = self
+                            .ctx
+                            .env
+                            .project_record_source(name, is_ref, expr.span)
+                            .ok_or_else(|| {
+                                invalid(
+                                    expr.span,
+                                    "dependent index requires an immutable source binding",
+                                )
+                            })?;
+                        return self.stable_index(
+                            neutral(NeutralHead::Place(place), List::new(), scheme.ty),
+                            expr.span,
+                        );
+                    }
+                }
+                Err(invalid(
+                    expr.span,
+                    format!("unbound or unstable method index `{name}`"),
+                ))
+            }
+            ExprKind::Literal(_) => {
+                let constant = self
+                    .source_argument_value(expr)
+                    .map_err(|_| invalid(expr.span, "value index has no checked constant"))?;
+                let sort = self.synth_expr(expr)?.ty;
+                Ok(neutral(
+                    NeutralHead::Constant(crate::ty::IndexConstant(constant)),
+                    List::new(),
+                    sort,
+                ))
+            }
+            _ => Err(invalid(
+                expr.span,
+                "value index needs a stable, declared term",
+            )),
+        }
+    }
+}

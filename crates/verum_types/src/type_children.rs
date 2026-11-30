@@ -8,6 +8,10 @@ impl Type {
     /// type applications while retaining declaration-owned metadata.
     pub(crate) fn for_each_child_mut<'a>(&'a mut self, mut visit: impl FnMut(&'a mut Type)) {
         match self {
+            Type::Neutral(term) => {
+                for operand in &mut term.operands { visit(operand); }
+                visit(&mut term.sort);
+            }
             Type::Function {
                 params,
                 return_type,
@@ -118,8 +122,13 @@ impl Type {
         }
     }
 
-    pub(super) fn map_children<'a>(&'a self, mut map: impl FnMut(&'a Type) -> Type) -> Type {
+    pub(crate) fn map_children<'a>(&'a self, mut map: impl FnMut(&'a Type) -> Type) -> Type {
         match self {
+            Type::Neutral(term) => Type::Neutral(Box::new(super::NeutralTerm {
+                head: term.head.clone(),
+                operands: term.operands.iter().map(&mut map).collect(),
+                sort: map(&term.sort),
+            })),
             Type::Var(v) => Type::Var(*v),
             Type::Function {
                 property_requirement,

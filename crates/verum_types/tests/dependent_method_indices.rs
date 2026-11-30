@@ -1,0 +1,218 @@
+use verum_fast_parser::Parser;
+use verum_types::{Type, TypeChecker};
+
+fn register(source: &str) -> Result<TypeChecker, String> {
+    let module = Parser::new(source).parse_module().unwrap();
+    let mut checker = TypeChecker::new();
+    checker.register_primitives();
+    checker.set_current_module_path("indexed_methods");
+    let mut errors: Vec<_> = checker
+        .prepare_module_declarations(&module)
+        .iter()
+        .map(|error| format!("{error:?}"))
+        .collect();
+    for item in &module.items {
+        if let Err(error) = checker.check_item(item) {
+            errors.push(format!("{error:?}"));
+        }
+    }
+    errors.extend(
+        checker
+            .take_deferred_errors()
+            .iter()
+            .map(|error| format!("{error:?}")),
+    );
+    errors.extend(
+        checker
+            .diagnostics()
+            .iter()
+            .filter(|error| error.is_error())
+            .map(|error| format!("{error:?}")),
+    );
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(checker)
+}
+
+#[test]
+fn checked_telescope_keeps_the_method_object_and_each_index() {
+    let checker = register(
+        "
+        type Fibers is protocol {
+            fn law(&self, other: &Self, x: Int, y: Int, a: self.at(x),
+                   b: other.at(x), c: self.at(y), d: self.at(1)) -> self.at(x);
+            pure fn at(&self, n: Int) -> Type;
+        };
+    ",
+    )
+    .unwrap();
+    let protocols = checker.protocol_checker.read();
+    let protocol = protocols
+        .get_protocol_definition("indexed_methods.Fibers")
+        .unwrap();
+    let Type::Function {
+        params,
+        return_type,
+        ..
+    } = &protocol.methods.get(&"law".into()).unwrap().ty
+    else {
+        panic!("signature")
+    };
+    assert!(checker.types_equivalent(&params[3], return_type));
+    for other in &params.as_slice()[4..] {
+        assert!(!checker.types_equivalent(other, return_type));
+    }
+}
+
+#[test]
+fn wrong_result_domain_arity_and_unbound_index_are_rejected() {
+    for (declaration, use_site, diagnostic) in [
+        (
+            "pure fn at(&self, n: Int) -> Bool;",
+            "self.at(x)",
+            "does not return a type",
+        ),
+        (
+            "pure fn at(&self, n: Bool) -> Type;",
+            "self.at(x)",
+            "expects",
+        ),
+        (
+            "pure fn at(&self, n: Int) -> Type;",
+            "self.at()",
+            "WrongArgCount",
+        ),
+        (
+            "pure fn at(&self, n: Int) -> Type;",
+            "self.at(missing)",
+            "unbound",
+        ),
+        (
+            "pure fn at(n: Int) -> Type;",
+            "self.at(x)",
+            "declared receiver",
+        ),
+        ("fn at(&self, n: Int) -> Type;", "self.at(x)", "pure"),
+        (
+            "pure fn other(&self, n: Int) -> Type;",
+            "self.at(x)",
+            "no declared method",
+        ),
+    ] {
+        let source = format!(
+            "type Fibers is protocol {{ {declaration} fn use_at(&self,x:Int,s:{use_site}); }};"
+        );
+        let error = register(&source).err().expect("refusal");
+        assert!(error.contains(diagnostic), "{source}\n{error}");
+    }
+}
+
+#[test]
+fn source_results_distinguish_objects_and_arguments_at_a_call() {
+    let protocol = "type Fibers is protocol { pure fn at(&self, n:Int) -> Type;
+        fn keep(&self, n:Int, value:self.at(n)) -> self.at(n); };";
+    for body in [
+        "value",
+        "a.keep(n,value)",
+        "identity(a,n,value)",
+        "let x:a.at(n)=value; x",
+    ] {
+        register(&format!(
+            "{protocol}
+          fn identity<F:Fibers>(p:&F,i:Int,v:p.at(i))->p.at(i){{v}}
+          fn good<F:Fibers>(a:&F,b:&F,n:Int,m:Int,value:a.at(n))->a.at(n){{ {body} }}"
+        ))
+        .unwrap();
+    }
+    for body in [
+        "b.keep(n,value)",
+        "a.keep(m,value)",
+        "identity(b,n,value)",
+        "identity(a,m,value)",
+        "let x:b.at(n)=value; x",
+    ] {
+        let source = format!(
+            "{protocol}
+          fn identity<F:Fibers>(p:&F,i:Int,v:p.at(i))->p.at(i){{v}}
+          fn wrong<F:Fibers>(a:&F,b:&F,n:Int,m:Int,value:a.at(n))->a.at(n){{ {body} }}"
+        );
+        let error = register(&source)
+            .err()
+            .unwrap_or_else(|| panic!("accepted: {source}"));
+        assert!(
+            error.to_ascii_lowercase().contains("mismatch"),
+            "{source}\n{error}"
+        );
+    }
+}
+
+#[test]
+fn restriction_has_an_index_at_each_declared_endpoint() {
+    let edges = "type Edges is protocol { type Object; type Arrow;
+        pure fn source(f:Self.Arrow)->Self.Object;
+        pure fn target(f:Self.Arrow)->Self.Object; };";
+    let fibers = "type Fibers<C:Edges> is protocol {
+        pure fn sections(&self,c:C.Object)->Type;
+        fn restrict(&self,f:C.Arrow,s:self.sections(C.target(f)))->self.sections(C.source(f)); };";
+    let checker = register(&format!("{edges}{fibers}")).unwrap();
+    let protocols = checker.protocol_checker.read();
+    let protocol = protocols
+        .get_protocol_definition("indexed_methods.Fibers")
+        .unwrap();
+    let Type::Function {
+        params,
+        return_type,
+        ..
+    } = &protocol.methods.get(&"restrict".into()).unwrap().ty
+    else {
+        panic!("signature")
+    };
+    assert!(!checker.types_equivalent(&params[1], return_type));
+    for (bad, diagnostic) in [
+        (
+            fibers.replace("C.target(f)", "C.missing(f)"),
+            "no declared method",
+        ),
+        (fibers.replace("f:C.Arrow", "f:C.Object"), "expects"),
+        (fibers.replace("C.target(f)", "C.target(0)"), "expects"),
+    ] {
+        let error = register(&format!("{edges}{bad}"))
+            .err()
+            .expect("invalid endpoint");
+        assert!(error.contains(diagnostic), "{error}");
+    }
+}
+
+#[test]
+fn mutable_receivers_and_indices_cannot_be_stable_type_evidence() {
+    let protocol = "type Fibers is protocol { pure fn at(&self,n:Int)->Type; };";
+    let error = register(&format!(
+        "{protocol} fn bad<F:Fibers>(a:&mut F,n:Int,v:a.at(n)){{}}"
+    ))
+    .err()
+    .unwrap();
+    assert!(error.contains("mutable reference"), "{error}");
+    let error = register(&format!(
+        "{protocol} fn bad<F:Fibers>(a:&F,n:Int,v:c.at(n)){{}}"
+    ))
+    .err()
+    .unwrap();
+    assert!(error.contains("receiver"), "{error}");
+}
+
+#[test]
+fn nested_index_terms_have_a_bounded_source_check() {
+    let prefix = "type Step is protocol { pure fn advance(a:Int)->Int; };
+        type Fibers<C:Step> is protocol { pure fn at(&self,n:Int)->Type;";
+    let source = |depth: usize| {
+        format!(
+            "{prefix} fn use_at(&self,n:Int,v:self.at({}n{})); }};",
+            "C.advance(".repeat(depth),
+            ")".repeat(depth)
+        )
+    };
+    register(&source(5)).unwrap();
+    let error = register(&source(35)).err().expect("nesting rejection");
+    assert!(error.contains("nesting limit"), "{error}");
+}

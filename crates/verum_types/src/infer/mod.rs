@@ -39,6 +39,7 @@ mod constructor_calls;
 mod projection_carrier;
 mod preparation;
 mod dependent_records;
+mod dependent_methods;
 mod reference_origin;
 mod returned_values;
 mod stored_loans;

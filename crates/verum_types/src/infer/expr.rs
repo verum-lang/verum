@@ -7532,14 +7532,26 @@ impl TypeChecker {
             _ => func_ty_raw,
         };
 
+        let mut func_ty = func_ty;
         if let Some(scheme) = callee_name.as_ref()
             .and_then(|name| self.callee_scheme_with_mount_authority(name))
         {
+            if func_ty.contains_term_parameter() {
+                let (module, declaration) = scheme.callable_source.as_ref().ok_or_else(|| TypeError::OtherWithCodeSpanned {
+                    code: "E405".into(), msg: "dependent call lacks its declaration-owned value telescope".into(), span: expr.span,
+                })?;
+                let owner = Self::term_owner_in(module, declaration);
+                func_ty = self.apply_term_inputs(&func_ty, &owner, None, args, expr.span)?;
+            }
             if let Some(name) = callee_name.as_ref() {
                 self.record_mounted_callable_target(name, func.span, &scheme);
             }
             self.type_registry.register_declared_static_target(expr.span, func_ty.clone(), &scheme);
         } else {
+            if func_ty.contains_term_parameter() {
+                return Err(TypeError::OtherWithCodeSpanned { code: "E405".into(),
+                    msg: "dependent callable value lacks a checked argument telescope".into(), span: expr.span });
+            }
             self.type_registry.register_call_target(expr.span, func_ty.clone());
         }
 

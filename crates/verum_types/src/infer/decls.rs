@@ -6331,29 +6331,9 @@ impl TypeChecker {
         self.source_type_registration.projection_assumptions.extend(structural_conditions.iter().cloned());
         self.source_type_registration.type_equalities.extend(type_equalities.iter().cloned());
 
-        // Build parameter types
-        let param_types: Result<List<_>> = func
-            .params
-            .iter()
-            .map(|p| match &p.kind {
-                FunctionParamKind::Regular { ty, .. } => self.declared_type(ty),
-                FunctionParamKind::SelfValue
-                | FunctionParamKind::SelfValueMut
-                | FunctionParamKind::SelfRef
-                | FunctionParamKind::SelfRefMut
-                | FunctionParamKind::SelfRefChecked
-                | FunctionParamKind::SelfRefCheckedMut
-                | FunctionParamKind::SelfRefUnsafe
-                | FunctionParamKind::SelfRefUnsafeMut
-                | FunctionParamKind::SelfOwn
-                | FunctionParamKind::SelfOwnMut => Ok(Type::unit()),
-            })
-            .collect();
-        let param_types = param_types?;
-
-        // Build return type
-        let return_type = if let Some(ref ret_ty) = func.return_type {
-            self.declared_type(ret_ty)?
+        let (param_types, declared_output) = self.callable_term_telescope(func, true)?;
+        let return_type = if let Some(ty) = declared_output {
+            ty
         } else if let Some(result) = super::callable_properties::owned_slot_body_result(func) {
             result
         } else {

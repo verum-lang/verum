@@ -81,6 +81,9 @@ impl TypeChecker {
         // miss must not fabricate errors (stdlib-safe skip).
         // Per-index TYPE checking is the dependent-binder
         // scoping follow-up (T0266 journal).
+        if let Some(ty) = self.dependent_method_application(carrier, value_args, ast_ty.span)? {
+            return Ok(ty);
+        }
         let head_name: Option<&str> = {
             let base_kind = match &carrier.kind {
                 verum_ast::ty::TypeKind::Generic { base, .. } => &base.kind,

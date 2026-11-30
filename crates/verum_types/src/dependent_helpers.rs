@@ -201,6 +201,7 @@ pub fn collect_type_vars(ty: &InternalType) -> Set<crate::ty::TypeVar> {
         InternalType::Var(v) => {
             vars.insert(*v);
         }
+        InternalType::Neutral(_) => vars.extend(ty.free_vars()),
 
         InternalType::Function {
             properties,

@@ -28,6 +28,7 @@ pub(crate) struct SourceProtocolHeader {
     pub owner: Option<List<Type>>,
     pub constraints: ProtocolConstraints,
     pub associated: Map<Text, AssociatedType>,
+    pub(super) methods: Map<Text, ProtocolMethod>,
     pub supers: List<ProtocolBound>,
     pub(super) dyn_required: DynObligations,
     pub(super) pending_members: Option<Vec<MemberProjection>>,
@@ -119,6 +120,7 @@ impl TypeChecker {
             owner,
             constraints: constraints.clone(),
             associated: Map::new(),
+            methods: Map::new(),
             supers: supers.iter().cloned().collect(),
             dyn_required: List::new(),
             pending_members: Some(Vec::new()),
@@ -169,8 +171,16 @@ impl TypeChecker {
                     ty: receiver, bounds,
                 });
             }
-            let mut methods = Map::new();
-            for item in items {
+            // A value-producing type family may be declared after a consumer.
+            // Register its checked signature before the remaining members.
+            let methods = items.iter().filter_map(|item| match &item.kind {
+                ProtocolItemKind::Function { decl, .. } => Some((item, decl)),
+                _ => None,
+            });
+            let universe_result = |decl: &verum_ast::FunctionDecl| decl.return_type.as_ref()
+                .is_some_and(|ty| matches!(ty.kind, verum_ast::TypeKind::Universe { .. }));
+            for (item, _) in methods.clone().filter(|(_, decl)| universe_result(decl))
+                .chain(methods.filter(|(_, decl)| !universe_result(decl))) {
                 if let ProtocolItemKind::Function { decl, default_impl } = &item.kind {
                     let method = self.elaborate_protocol_method(
                         parameters,
@@ -178,16 +188,17 @@ impl TypeChecker {
                         decl,
                         decl.body.is_some() || default_impl.is_some() || declared_default_methods.contains(&decl.name.name),
                     )?;
-                    if methods.insert(decl.name.name.clone(), method).is_some() {
+                    if self.source_type_registration.headers.last_mut().unwrap().methods
+                        .insert(decl.name.name.clone(), method).is_some() {
                         return Err(invalid(item.span, "duplicate protocol method"));
                     }
                 }
             }
-            Ok(methods)
+            Ok(())
         })();
         let header = self.source_type_registration.headers.pop()
             .expect("source protocol member scope remains active during elaboration");
-        result.map(|methods| (methods, header.associated, header.dyn_required))
+        result.map(|()| (header.methods, header.associated, header.dyn_required))
     }
 
     /// A projection is a type only after its receiver proves an exact declared

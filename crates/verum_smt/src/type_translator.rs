@@ -119,9 +119,9 @@ impl TypeTranslator {
     pub fn translate_type_to_sort(&mut self, ty: &Type) -> Result<Sort, TypeTranslationError> {
         // Several encodings erase named arguments or record fields. A sort
         // for a dependent carrier requires its receiver and field identity.
-        if ty.contains_record_field() {
+        if ty.contains_value_projection() {
             return Err(TypeTranslationError::UnsupportedType(
-                "SMT sort translation does not support dependent record fields".into(),
+                "SMT sort translation does not support value-dependent projections".into(),
             ));
         }
         self.translate_independent_sort(ty)
@@ -135,7 +135,7 @@ impl TypeTranslator {
         }
 
         let sort = match ty {
-            Type::RecordField { .. } => unreachable!("checked record-field support above"),
+            Type::RecordField { .. } | Type::Neutral(_) => unreachable!("checked value projection support above"),
             Type::Unit => Ok(Sort::bool()),  // Model unit as singleton bool
             Type::Never => Ok(Sort::bool()), // Bottom type as bool (all proofs lead here)
             Type::Bool => Ok(Sort::bool()),
