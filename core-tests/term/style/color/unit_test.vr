@@ -14,6 +14,7 @@
 // =============================================================================
 
 mount core.term.style.color.{Rgb, Hsl, Color, Lab};
+mount core.term.style.convert.parse_hex_pair;
 mount core.term.style.profile.{ColorProfile, adapt_color, darken, lighten, lerp_color};
 mount core.term.style.theme.Theme;
 mount core.base.maybe.{Maybe, Some, None};
@@ -134,6 +135,46 @@ fn test_rgb_from_hex_invalid_char() {
         Maybe.Some(_) => panic("'GGGGGG' is not hex"),
         Maybe.None => assert(true),
     }
+}
+
+@test
+fn test_rgb_from_hex_accepts_mixed_case_and_digit_bounds() {
+    match Rgb.from_hex("#09aAfF") {
+        Maybe.Some(c) => assert(c.r == 9 && c.g == 170 && c.b == 255),
+        Maybe.None => panic("mixed-case hex should parse"),
+    }
+    match Rgb.from_hex("aB09Ff") {
+        Maybe.Some(c) => assert(c.r == 171 && c.g == 9 && c.b == 255),
+        Maybe.None => panic("bare mixed-case hex should parse"),
+    }
+}
+
+@test
+fn test_rgb_from_hex_requires_six_digits_after_the_optional_hash() {
+    assert(Rgb.from_hex("") is Maybe.None);
+    assert(Rgb.from_hex("#") is Maybe.None);
+    assert(Rgb.from_hex("#12345") is Maybe.None);
+    assert(Rgb.from_hex("1234567") is Maybe.None);
+    assert(Rgb.from_hex("#1234567") is Maybe.None);
+}
+
+@test
+fn test_rgb_from_hex_rejects_non_ascii_across_byte_pairs() {
+    assert(Rgb.from_hex("a€bc") is Maybe.None);
+    assert(Rgb.from_hex("abc€") is Maybe.None);
+    assert(Rgb.from_hex("#0a€b") is Maybe.None);
+    assert(Rgb.from_hex("0🟠f") is Maybe.None);
+    assert(Rgb.from_hex("é00ff") is Maybe.None);
+}
+
+@test
+fn test_hex_pair_accepts_exactly_two_ascii_digits() {
+    assert(parse_hex_pair("aF") == Maybe.Some(175_u8));
+    assert(parse_hex_pair("09") == Maybe.Some(9_u8));
+    assert(parse_hex_pair("é") is Maybe.None);
+    assert(parse_hex_pair("G0") is Maybe.None);
+    assert(parse_hex_pair("0") is Maybe.None);
+    assert(parse_hex_pair("000") is Maybe.None);
 }
 
 // =============================================================================
