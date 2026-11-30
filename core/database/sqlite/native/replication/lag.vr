@@ -48,6 +48,11 @@ public type LagThresholds is {
     crit_ns: Int64,
 }
 
+implement LagThresholds {
+    public fn warning_frames(&self) -> Int64 { self.warn_frames }
+    public fn critical_frames(&self) -> Int64 { self.crit_frames }
+}
+
 public fn thresholds_default() -> LagThresholds {
     LagThresholds {
         warn_frames: 1000 as Int64,

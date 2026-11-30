@@ -24,9 +24,10 @@ module core.database.sqlite.native.replication.stream;
 
 mount base.{Text, Bool, Maybe, Result, Ok, Err};
 mount collections.List;
+mount core.base.memory.replace;
 mount core.database.sqlite.native.replication.frame.{
     WalFrameRecord, ReplicationFrameHeader, FrameBatch,
-    frame_record, batch_empty, frame_position, frame_precedes,
+    frame_record, batch_empty, frame_position,
 };
 
 // -----------------------------------------------------------------------------
@@ -87,6 +88,7 @@ public type ReplicaTrack is {
     replica_id: Text,
     /// Last position the replica has acked.
     acked_position: Int64,
+    last_queued_position: Int64,
     /// Outbox — frames not yet picked up by this replica.
     outbox: FrameBatch,
 }
@@ -94,7 +96,8 @@ public type ReplicaTrack is {
 public fn replica_track(id: Text) -> ReplicaTrack {
     ReplicaTrack {
         replica_id: id,
-        acked_position: 0 as Int64,
+        acked_position: -1_i64,
+        last_queued_position: -1_i64,
         outbox: batch_empty(),
     }
 }
@@ -135,19 +138,15 @@ implement StreamProducer {
 
     /// Drop a replica (after disconnection / removal).
     public fn drop_replica(&mut self, id: &Text) -> Bool {
-        let mut new_tracks: List<ReplicaTrack> = List.new();
-        let mut found = false;
-        let mut i: Int = 0;
+        let mut i = 0;
         while i < self.tracks.len() {
-            if self.tracks[i].replica_id == id {
-                found = true;
-            } else {
-                new_tracks.push(clone_track(&self.tracks[i]));
+            if self.tracks[i].replica_id.eq(id) {
+                let _ = self.tracks.remove(i);
+                return true;
             }
-            i = i + 1;
+            i += 1;
         }
-        self.tracks = new_tracks;
-        found
+        false
     }
 
     /// Append a frame to every replica's outbox.
@@ -156,10 +155,8 @@ implement StreamProducer {
         self.next_seq = seq + 1_i64;
         let mut i: Int = 0;
         while i < self.tracks.len() {
-            let mut payload_clone: List<Byte> = List.new();
-            let mut k: Int = 0;
-            while k < payload.len() { payload_clone.push(payload[k]); k = k + 1; }
-            let frame = frame_record(self.epoch, seq, clone_header(&header), payload_clone);
+            let frame = frame_record(self.epoch, seq, header.clone(), payload.clone());
+            self.tracks[i].last_queued_position = frame_position(&frame);
             self.tracks[i].outbox.append(frame);
             i = i + 1;
         }
@@ -171,9 +168,8 @@ implement StreamProducer {
     public fn drain(&mut self, replica_id: &Text) -> Maybe<FrameBatch> {
         let mut i: Int = 0;
         while i < self.tracks.len() {
-            if self.tracks[i].replica_id == replica_id {
-                let snapshot = clone_batch(&self.tracks[i].outbox);
-                self.tracks[i].outbox = batch_empty();
+            if self.tracks[i].replica_id.eq(replica_id) {
+                let snapshot = replace(&mut self.tracks[i].outbox, batch_empty());
                 return Maybe.Some(snapshot);
             }
             i = i + 1;
@@ -186,8 +182,10 @@ implement StreamProducer {
     public fn ack(&mut self, replica_id: &Text, position: Int64) -> Bool {
         let mut i: Int = 0;
         while i < self.tracks.len() {
-            if self.tracks[i].replica_id == replica_id {
+            if self.tracks[i].replica_id.eq(replica_id) {
+                if position < 0_i64 || position > self.tracks[i].last_queued_position { return false; }
                 if position > self.tracks[i].acked_position {
+                    self.tracks[i].outbox.discard_through(position);
                     self.tracks[i].acked_position = position;
                 }
                 return true;
@@ -202,47 +200,6 @@ implement StreamProducer {
     public fn advance_epoch(&mut self) {
         self.epoch = self.epoch + 1_i64;
         self.next_seq = 0 as Int64;
-    }
-}
-
-fn clone_track(t: &ReplicaTrack) -> ReplicaTrack {
-    ReplicaTrack {
-        replica_id: t.replica_id.clone(),
-        acked_position: t.acked_position,
-        outbox: clone_batch(&t.outbox),
-    }
-}
-
-fn clone_batch(b: &FrameBatch) -> FrameBatch {
-    let mut frames: List<WalFrameRecord> = List.new();
-    let mut i: Int = 0;
-    while i < b.frames.len() {
-        frames.push(clone_frame(&b.frames[i]));
-        i = i + 1;
-    }
-    FrameBatch { frames: frames, ends_at_commit: b.ends_at_commit }
-}
-
-fn clone_frame(f: &WalFrameRecord) -> WalFrameRecord {
-    let mut payload: List<Byte> = List.new();
-    let mut i: Int = 0;
-    while i < f.payload.len() { payload.push(f.payload[i]); i = i + 1; }
-    WalFrameRecord {
-        epoch: f.epoch,
-        seq: f.seq,
-        header: clone_header(&f.header),
-        payload: payload,
-    }
-}
-
-fn clone_header(h: &ReplicationFrameHeader) -> ReplicationFrameHeader {
-    ReplicationFrameHeader {
-        page_no: h.page_no,
-        db_size_after: h.db_size_after,
-        salt1: h.salt1,
-        salt2: h.salt2,
-        checksum1: h.checksum1,
-        checksum2: h.checksum2,
     }
 }
 
@@ -277,19 +234,18 @@ implement StreamConsumer {
         frame: &WalFrameRecord,
         applier: fn(&WalFrameRecord) -> Maybe<Text>,
     ) -> Result<Int64, ReplicationStreamError> {
-        if self.epoch_initialised && frame.epoch < self.expected_epoch {
-            return Result.Err(SeEpochMismatch(self.expected_epoch, frame.epoch));
-        }
-        if !self.epoch_initialised {
-            self.expected_epoch = frame.epoch;
-            self.epoch_initialised = true;
+        let epoch = frame.epoch();
+        if self.epoch_initialised && epoch < self.expected_epoch {
+            return Result.Err(SeEpochMismatch(self.expected_epoch, epoch));
         }
         let pos = frame_position(frame);
-        if pos <= self.applied_position {
+        if self.epoch_initialised && pos <= self.applied_position {
             return Result.Err(SeOutOfOrder(self.applied_position + 1_i64, pos));
         }
         match applier(frame) {
             Maybe.None      => {
+                self.expected_epoch = epoch;
+                self.epoch_initialised = true;
                 self.applied_position = pos;
                 Result.Ok(pos)
             }
@@ -305,8 +261,8 @@ implement StreamConsumer {
     ) -> Result<Int, ReplicationStreamError> {
         let mut applied: Int = 0;
         let mut i: Int = 0;
-        while i < batch.frames.len() {
-            match self.apply_frame(&batch.frames[i], applier) {
+        while i < batch.frame_count() {
+            match self.apply_frame(batch.frame_at(i), applier) {
                 Result.Ok(_)  => { applied = applied + 1; }
                 Result.Err(e) => { return Result.Err(e); }
             }
