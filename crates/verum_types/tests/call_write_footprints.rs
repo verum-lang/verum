@@ -2114,3 +2114,32 @@ fn an_open_sink_cannot_retain_a_shorter_loan_or_replace_its_stored_destination()
         assert!(found.iter().any(|e| e.contains("short") && e.contains("does not live long enough")), "{body}: {found:?}");
     }
 }
+
+#[test]
+fn a_static_protocol_result_retains_loans_from_all_shared_inputs() {
+    let declarations = r#"
+        mount core.collections.list.List;
+        type Decode is protocol {
+            fn decode(row:&[Int], key:&Int) -> Self;
+        };
+    "#;
+    for (caller, expected) in [
+        ("fn keep<R:Decode>(row:&[Int],key:&Int)->List<R> {
+            let mut out:List<R> = []; out.push(R.decode(row,key)); out }", None),
+        ("fn short_key<R:Decode>(row:&[Int])->List<R> {
+            let short=3; let mut out:List<R> = []; out.push(R.decode(row,&short)); out }", Some("short")),
+        ("fn short_row<R:Decode>(key:&Int)->List<R> {
+            let short:[Int;2]=[4,5]; let mut out:List<R> = [];
+            out.push(R.decode(&short[0..2],key)); out }", Some("short")),
+    ] {
+        let client = format!("{declarations} {caller}");
+        let errors = registered_errors([
+            ("core.collections.list", list_with_push()),
+            ("consumer", client.into()),
+        ]);
+        match expected {
+            None => assert!(errors.is_empty(), "{caller}: {errors:?}"),
+            Some(name) => assert!(errors.iter().any(|e| e.contains(name) && e.contains("does not live long enough")), "{caller}: {errors:?}"),
+        }
+    }
+}

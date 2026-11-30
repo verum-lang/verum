@@ -976,6 +976,10 @@ impl TypeChecker {
             self.record_owned_value_origins(span, Some(origins), true);
             return Ok(());
         }
+        if let Some(origins) = self.static_protocol_input_bounds(span, args) {
+            self.record_owned_value_origins(span, Some(origins), true);
+            return Ok(());
+        }
         let mut found = List::new();
         let mut returned_parameters = None;
         for (index, argument) in args.iter().enumerate() {
@@ -1118,6 +1122,31 @@ impl TypeChecker {
             || !params.iter().all(|param| self.forwarding_scalar(&self.unifier.apply(param)))
         { return None; }
         self.shared_input_bounds(receiver, &owner, span)
+    }
+
+    /// An open protocol's safe synchronous static member can lend a shared
+    /// argument or its contents. A concrete declaration can establish a
+    /// narrower return path in the ordinary call analysis.
+    fn static_protocol_input_bounds(
+        &mut self, span: verum_ast::Span, args: &[Expr],
+    ) -> Option<List<RecordReceiver>> {
+        let Type::Function { params, .. } = self.type_registry.synchronous_static_protocol_target(span)?
+            else { return None; };
+        if params.len() != args.len() { return None; }
+        let mut bounds = List::new();
+        let parameters: List<_> = params.iter().map(|parameter| self.unifier.apply(parameter)).collect();
+        for (parameter, argument) in parameters.into_iter().zip(args) {
+            match parameter {
+                Type::Reference { mutable: false, inner } => {
+                    for origin in self.shared_input_bounds(argument, &inner, span)? {
+                        if !bounds.contains(&origin) { bounds.push(origin); }
+                    }
+                }
+                ty if !self.may_return_input_loan(&ty) => {}
+                _ => return None,
+            }
+        }
+        (!bounds.is_empty()).then_some(bounds)
     }
 
     fn shared_input_bounds(

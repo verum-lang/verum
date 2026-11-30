@@ -56,11 +56,20 @@ pub(crate) struct BoundMember {
     pub kind: crate::core_metadata::ReceiverKind,
 }
 
+/// Facts shared by all resolutions at one source span. A weaker observation
+/// takes precedence when an expansion gives several calls the same span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StaticInputs {
+    Unknown,
+    Explicit,
+    SynchronousProtocol,
+}
+
 #[derive(Debug, Clone)]
 struct CallTarget {
     ty: Type,
     declaration: Option<CallableDeclaration>,
-    explicit_inputs: bool,
+    explicit_inputs: StaticInputs,
     declared_receiver: Option<Type>,
     returned_value: Option<Shared<crate::context::ReturnedValue>>,
     structural_receiver: Option<Type>,
@@ -131,7 +140,7 @@ impl TypeRegistry {
     }
 
     pub fn register_call_target(&mut self, span: Span, ty: Type) {
-        self.record_call_target(span, ty, None, false, None, None, None, None, None);
+        self.record_call_target(span, ty, None, StaticInputs::Unknown, None, None, None, None, None);
     }
 
     pub(crate) fn register_declared_static_target(
@@ -157,7 +166,8 @@ impl TypeRegistry {
                 Type::Function { return_type, .. } => Some(return_type.as_ref().clone()),
                 _ => None,
             });
-        self.record_call_target(span, ty, scheme.callable_source.clone(), explicit_inputs, None, scheme.returned_value.clone(), None, constructed_value, None);
+        let inputs = if explicit_inputs { StaticInputs::Explicit } else { StaticInputs::Unknown };
+        self.record_call_target(span, ty, scheme.callable_source.clone(), inputs, None, scheme.returned_value.clone(), None, constructed_value, None);
     }
 
     /// A source protocol is an open family. Its checked calling convention
@@ -176,7 +186,13 @@ impl TypeRegistry {
                 !scope.requires_unsafe && scope.extern_abi.is_none() && !scope.is_variadic
             });
         let kind = method.receiver_kind();
-        let explicit_inputs = safe_inputs && kind == Some(ReceiverKind::None);
+        let explicit_inputs = if !safe_inputs || kind != Some(ReceiverKind::None) {
+            StaticInputs::Unknown
+        } else if method.is_async || method.scope.as_ref().is_some_and(|scope| scope.is_generator) {
+            StaticInputs::Explicit
+        } else {
+            StaticInputs::SynchronousProtocol
+        };
         let receiver = owner.filter(|_| safe_inputs && !method.is_async && kind == Some(ReceiverKind::SelfRef))
             .map(|owner| Type::Reference { mutable: false, inner: Box::new(owner.clone()) });
         self.record_call_target(span, ty, None, explicit_inputs, receiver, None, None, None,
@@ -211,13 +227,13 @@ impl TypeRegistry {
             };
             Some(Type::Reference { inner: Box::new(receiver), mutable })
         });
-        self.record_call_target(span, ty, scheme.callable_source.clone(), false, declared_receiver, scheme.returned_value.clone(), None, None, None);
+        self.record_call_target(span, ty, scheme.callable_source.clone(), StaticInputs::Unknown, declared_receiver, scheme.returned_value.clone(), None, None, None);
     }
 
     /// The structural operation resolver, rather than a callable property,
     /// certifies that this selected operation reads a declared receiver.
     pub(crate) fn register_structural_call_target(&mut self, span: Span, ty: Type, receiver: Type) {
-        self.record_call_target(span, ty, None, false, None, None, Some(receiver), None, None);
+        self.record_call_target(span, ty, None, StaticInputs::Unknown, None, None, Some(receiver), None, None);
     }
 
     pub(crate) fn structural_call_target(&self, span: Span) -> Option<(&Type, &Type)> {
@@ -228,7 +244,7 @@ impl TypeRegistry {
     /// Contextual constructor checking has already selected and checked the
     /// data operation. Its arguments still undergo ordinary loan checking.
     pub(crate) fn register_data_constructor_target(&mut self, span: Span, ty: Type, result: Type) {
-        self.record_call_target(span, ty, None, false, None, None, None, Some(result), None);
+        self.record_call_target(span, ty, None, StaticInputs::Unknown, None, None, None, Some(result), None);
     }
 
     pub(crate) fn constructed_value(&self, span: Span) -> Option<&Type> {
@@ -240,7 +256,7 @@ impl TypeRegistry {
         span: Span,
         ty: Type,
         declaration: Option<CallableDeclaration>,
-        explicit_inputs: bool,
+        explicit_inputs: StaticInputs,
         declared_receiver: Option<Type>,
         returned_value: Option<Shared<crate::context::ReturnedValue>>,
         structural_receiver: Option<Type>,
@@ -248,9 +264,12 @@ impl TypeRegistry {
         bound_member: Option<BoundMember>,
     ) {
         let previous = self.call_targets.get(&span);
-        let agreed = !span.is_empty() && explicit_inputs
-            && previous.is_none_or(|previous| previous.explicit_inputs && previous.ty == ty);
-        let same_rule = !span.is_empty() && (explicit_inputs || declared_receiver.is_some() || structural_receiver.is_some() || constructed_value.is_some())
+        let agreed = if span.is_empty() || previous.is_some_and(|target| target.ty != ty) {
+            StaticInputs::Unknown
+        } else {
+            previous.map_or(explicit_inputs, |target| target.explicit_inputs.min(explicit_inputs))
+        };
+        let same_rule = !span.is_empty() && (explicit_inputs != StaticInputs::Unknown || declared_receiver.is_some() || structural_receiver.is_some() || constructed_value.is_some())
             && previous.is_none_or(|previous| previous.ty == ty
                 && previous.explicit_inputs == explicit_inputs
                 && previous.declared_receiver == declared_receiver
@@ -299,7 +318,12 @@ impl TypeRegistry {
 
     pub(crate) fn explicit_input_target(&self, span: Span) -> Maybe<&Type> {
         let target = self.call_targets.get(&span)?;
-        target.explicit_inputs.then_some(&target.ty)
+        (target.explicit_inputs != StaticInputs::Unknown).then_some(&target.ty)
+    }
+
+    pub(crate) fn synchronous_static_protocol_target(&self, span: Span) -> Option<&Type> {
+        let target = self.call_targets.get(&span)?;
+        (target.explicit_inputs == StaticInputs::SynchronousProtocol).then_some(&target.ty)
     }
 
     pub(crate) fn declared_receiver(&self, span: Span) -> Option<&Type> {
