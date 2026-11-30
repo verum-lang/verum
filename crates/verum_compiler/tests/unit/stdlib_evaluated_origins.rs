@@ -99,6 +99,36 @@ fn deque_callbacks_retain_loans_from_the_receiver_seed_and_capture() {
 }
 
 #[test]
+fn collecting_owned_values_requires_only_the_declared_iterator() {
+    let session = crate::Session::new(crate::CompilerOptions::default());
+    let (registry, phase) = release_stdlib_graph(&session);
+    let check = |body: &str| {
+        let source = format!("module deque_cursor;
+            mount core.collections.deque.Deque; mount core.collections.list.List;
+            mount core.base.maybe.Maybe;
+            mount core.base.iterator.{{Iterator, FromIterator, IntoIterator, range}};
+            type Counter is {{ current:Int }};
+            implement Iterator for Counter {{
+                type Item=Int;
+                fn next(&mut self)->Maybe<Int> {{
+                    if self.current>=3 {{ return Maybe.None; }}
+                    let item=self.current; self.current+=1; Maybe.Some(item)
+                }}
+            }} {body}");
+        let module = Parser::new(&source).parse_module().unwrap();
+        check_source_module(&mut phase.configured_checker(), "deque_cursor", &module, &registry)
+    };
+    check("fn from_range()->Deque<Int> { Deque<Int>.from_iter(range(0,3).into_iter()) }
+        fn from_cursor()->Deque<Int> { Deque<Int>.from_iter(Counter {current:0}) }")
+        .expect("a cursor that provides next alone can produce owned integers");
+    let refused = check("fn short()->Deque<&Int> {
+        let local=73; let values:List<&Int> = [&local]; Deque<&Int>.from_iter(values.into_iter()) }")
+        .expect_err("a collected short local still expires");
+    assert!(refused.iter().any(|error| error.code() == Some("E312") && error.message().contains("local")),
+        "{refused:#?}");
+}
+
+#[test]
 fn owned_iteration_transfers_element_loans_to_the_destination() {
     let session = crate::Session::new(crate::CompilerOptions::default());
     let (registry, phase) = release_stdlib_graph(&session);

@@ -1946,10 +1946,10 @@ implement<T: Display> Display for Deque<T> {
 }
 
 implement<T> FromIterator<T> for Deque<T> {
-    fn from_iter<I: Iterator<Item = T>>(iter: I) -> Deque<T> {
-        let mut deque = Deque.new();
-        for v in iter {
-            deque.push_back(v);
+    fn from_iter<I: Iterator<Item = T>>(mut iter: I) -> Deque<T> {
+        let mut deque: Deque<T> = Deque.new();
+        while let Maybe.Some(element) = iter.next() {
+            deque.push_back(element);
         }
         deque
     }

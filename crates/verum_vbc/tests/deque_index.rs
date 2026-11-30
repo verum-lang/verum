@@ -313,6 +313,39 @@ fn probe_callbacks()->Int {
 }
 
 #[test]
+fn collecting_an_owned_integer_range_preserves_fifo_order() {
+    let source = r#"
+        type Counter is { current:Int };
+        static mut polls:Int = 0;
+        implement Iterator for Counter {
+            type Item=Int;
+            fn next(&mut self)->Maybe<Int> {
+                unsafe { polls+=1; }
+                if self.current>=3 { return Maybe.None; }
+                let value=self.current;
+                self.current+=1;
+                Maybe.Some(value)
+            }
+        }
+        fn collect_range()->Int {
+            let values = Deque<Int>.from_iter(range(3,7).into_iter());
+            if values.len()!=4 { return 1; }
+            if *values.index(0)!=3 || *values.index(1)!=4 || *values.index(2)!=5
+                || *values.index(3)!=6 { return 2; }
+            let small = Deque<Int>.from_iter(Counter {current:0});
+            if small.len()!=3 || *small.index(2)!=2 || unsafe { polls!=4 } { return 3; }
+            let empty = Deque<Int>.from_iter(Counter {current:3});
+            if empty.len()!=0 || unsafe { polls!=5 } { return 4; }
+            73
+        }
+    "#;
+    let module = joined_task::module_with_rosters(
+        "collections/deque.vr", source, &["deque_operations.symbols"],
+    );
+    joined_task::check_both_images(module, "core.collections.deque.collect_range", 73);
+}
+
+#[test]
 fn deduplication_preserves_the_ring_when_a_key_throws_and_drops_each_duplicate_once() {
     let probe = r#"
 static mut CALLS: Int = 0;
