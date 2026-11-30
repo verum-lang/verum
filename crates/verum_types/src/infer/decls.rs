@@ -8514,50 +8514,17 @@ impl TypeChecker {
         })
     }
 
-    // ============================================================
-    // Iterator Invalidation Detection
-    // Memory layout and reference representation: ThinRef (16 bytes) for sized types, FatRef (24 bytes) for unsized types — .4 - Iterator invalidation
-    // ============================================================
-
-    /// Check if a method is a mutating collection method that could invalidate iterators.
-    /// These methods modify the collection's internal state and can invalidate any
-    /// active iterators over the collection.
-    pub(super) fn is_mutating_collection_method(&self, method_name: &str) -> bool {
-        // List of methods that mutate collection contents and can invalidate iterators
-        const MUTATING_METHODS: &[&str] = &[
-            // List/Vec methods
-            "push",
-            "pop",
-            "insert",
-            "remove",
-            "clear",
-            "truncate",
-            "resize",
-            "extend",
-            "append",
-            "drain",
-            "retain",
-            "dedup",
-            "swap_remove",
-            "reserve",
-            "shrink_to_fit",
-            // Set methods
-            "add",
-            // Map/Dict methods
-            "put",
-            // Deque methods
-            "push_front",
-            "push_back",
-            "pop_front",
-            "pop_back",
-            // Generic mutation
-            "sort",
-            "sort_by",
-            "reverse",
-            "shuffle",
-        ];
-
-        MUTATING_METHODS.contains(&method_name)
+    /// The selected exclusive receiver can invalidate loans regardless of its spelling.
+    pub(super) fn check_exclusive_method_loans(&self, receiver: &Expr, span: Span) -> Result<()> {
+        let Some(owner) = self.extract_receiver_name(receiver) else { return Ok(()); };
+        self.borrow_tracker.check_iterator_invalidation(&owner, span)?;
+        if self.borrow_tracker.is_captured(&owner) {
+            return Err(TypeError::Other(format!("cannot borrow `{owner}` as mutable because it is captured by a closure").into()));
+        }
+        if let Some(error) = self.borrow_tracker.check_borrow_allowed(&owner, true, span) {
+            return Err(error);
+        }
+        Ok(())
     }
 
     // ============================================================

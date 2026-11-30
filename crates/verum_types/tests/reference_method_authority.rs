@@ -221,3 +221,17 @@ fn formatter_radix_helper_is_visible_only_inside_core() {
     let restricted = errors(&format!("{client} let _ = out.write_int_base(31, 16, false); }}"), &providers);
     assert!(restricted.iter().any(|error| error.contains("MethodNotFound") && error.contains("write_int_base")), "{restricted:?}");
 }
+
+#[test]
+fn the_selected_receiver_controls_borrow_exclusivity_for_every_method_name() {
+    let declarations = "type Rack is {count:Int}; implement Rack {
+        fn drain(&self)->Int {self.count}
+        fn calibrate(&mut self) {self.count=self.count+1;}
+    }";
+    let shared = errors(&format!("{declarations} fn observed(mut rack:Rack)->Int {{
+        let live=&rack; let n=rack.drain(); n+live.count }}"), &[]);
+    assert!(shared.is_empty(), "{shared:?}");
+    let conflicting = errors(&format!("{declarations} fn changed(mut rack:Rack)->Int {{
+        let live=&rack; rack.calibrate(); live.count }}"), &[]);
+    assert!(conflicting.iter().any(|error| error.contains("BorrowConflict")), "{conflicting:?}");
+}

@@ -16864,42 +16864,6 @@ impl TypeChecker {
         span: Span,
     ) -> Result<InferResult> {
         // ============================================================
-        // Iterator Invalidation Check
-        // Memory layout and reference representation: ThinRef (16 bytes) for sized types, FatRef (24 bytes) for unsized types — .4 - Iterator invalidation
-        // ============================================================
-        // Check if this is a mutating method call on a collection that has
-        // an active iterator. Mutating methods like push, pop, clear, etc.
-        // would invalidate any iterators over the collection.
-        if self.is_mutating_collection_method(&method.name) {
-            if let Some(collection_name) = self.extract_receiver_name(receiver) {
-                // Check for iterator invalidation - this is a hard error
-                self.borrow_tracker
-                    .check_iterator_invalidation(&collection_name, span)?;
-
-                // ============================================================
-                // Closure Capture Conflict Check
-                // Memory model: three-tier references (&T managed, &checked T verified, &unsafe T raw) with CBGR runtime checking — #closure-captures
-                // ============================================================
-                // Check if this collection is captured by a closure.
-                // Mutating a captured variable conflicts with the closure's borrow.
-                if self.borrow_tracker.is_captured(&collection_name) {
-                    return Err(TypeError::Other(verum_common::Text::from(format!(
-                        "cannot borrow `{}` as mutable because it is captured by a closure",
-                        collection_name
-                    ))));
-                }
-
-                // Also check for regular borrows
-                if let Some(err) =
-                    self.borrow_tracker
-                        .check_borrow_allowed(&collection_name, true, span)
-                {
-                    return Err(err);
-                }
-            }
-        }
-
-        // ============================================================
         // Two-Phase Borrows for Method Calls
         // Memory layout and reference representation: ThinRef (16 bytes) for sized types, FatRef (24 bytes) for unsized types — .6 - Two-phase borrows
         // ============================================================
@@ -17165,6 +17129,7 @@ impl TypeChecker {
                     }
                 }
                 Some(crate::core_metadata::ReceiverKind::SelfMut) => {
+                    tc.check_exclusive_method_loans(receiver, span)?;
                     if let Some((_, hops)) = borrowed_deref_target {
                         // A mutable borrow requires DerefMut at every selected
                         // step, including carriers elided on shared reads.
@@ -17298,38 +17263,6 @@ impl TypeChecker {
                 precomputed_recv_ty.as_ref().map(|t| format!("{:?}", t)),
             );
         }
-        // ============================================================
-        // Iterator Invalidation & Borrow Conflict Checks
-        // Memory layout and reference representation: ThinRef (16 bytes) for sized types, FatRef (24 bytes) for unsized types — .4 - Iterator invalidation
-        // ============================================================
-        // These checks must be in infer_method_call_inner_impl to ensure
-        // they run for all method calls including iterative chain handling.
-        if self.is_mutating_collection_method(&method.name) {
-            if let Some(collection_name) = self.extract_receiver_name(receiver) {
-                // Check for iterator invalidation - this is a hard error
-                self.borrow_tracker
-                    .check_iterator_invalidation(&collection_name, span)?;
-
-                // Check if this collection is captured by a closure.
-                // Mutating a captured variable conflicts with the closure's borrow.
-                // Memory model: three-tier references (&T managed, &checked T verified, &unsafe T raw) with CBGR runtime checking — #closure-captures
-                if self.borrow_tracker.is_captured(&collection_name) {
-                    return Err(TypeError::Other(verum_common::Text::from(format!(
-                        "cannot borrow `{}` as mutable because it is captured by a closure",
-                        collection_name
-                    ))));
-                }
-
-                // Check for regular borrows (immutable borrows prevent mutation)
-                if let Some(err) =
-                    self.borrow_tracker
-                        .check_borrow_allowed(&collection_name, true, span)
-                {
-                    return Err(err);
-                }
-            }
-        }
-
         // DEBUG: Track receiver expression kind for min/max method calls
         #[cfg(debug_assertions)]
         if method.name.as_str() == "min" || method.name.as_str() == "max" {
