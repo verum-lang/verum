@@ -1,0 +1,76 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+mount core.base.result.Result;
+mount core.base.retry.{
+    RetryOptions, retry, retry_immediate, retry_jittered, retry_linear, retry_with_strategy,
+};
+
+type Failure is { attempt: Int };
+static mut ATTEMPTS: Int = 0;
+static mut POLICY_CALLS: Int = 0;
+static mut SUCCEED_ON: Int = 0;
+static mut RETRY_BEFORE: Int = 0;
+
+fn operation() -> Result<Int, Failure> {
+    let n = unsafe { ATTEMPTS += 1; ATTEMPTS };
+    if n == unsafe { SUCCEED_ON } { return Result.Ok(n); }
+    Result.Err(Failure { attempt: n })
+}
+
+fn should_retry(error: &Failure) -> Bool {
+    unsafe { POLICY_CALLS += 1; }
+    error.attempt < unsafe { RETRY_BEFORE }
+}
+
+fn run_case(maximum: Int, success: Int, stop: Int) -> Result<Int, Failure> {
+    unsafe {
+        ATTEMPTS = 0;
+        POLICY_CALLS = 0;
+        SUCCEED_ON = success;
+        RETRY_BEFORE = stop;
+    }
+    let options: RetryOptions<Failure> = RetryOptions.simple(maximum);
+    retry_with_strategy(operation, options.with_should_retry(should_retry))
+}
+
+fn succeed() -> Result<Int, Failure> { Result.Ok(17) }
+
+fn expect_success(result: Result<Int, Failure>) {
+    match result {
+        Result.Ok(n) => assert_eq(n, 17),
+        Result.Err(_) => panic("unexpected error"),
+    };
+}
+
+fn main() -> Int {
+    match run_case(4, 1, 9) {
+        Result.Ok(n) => assert_eq(n, 1),
+        Result.Err(_) => panic("first attempt should succeed"),
+    };
+    assert_eq(unsafe { POLICY_CALLS }, 0);
+    match run_case(4, 3, 9) {
+        Result.Ok(n) => assert_eq(n, 3),
+        Result.Err(_) => panic("third attempt should succeed"),
+    };
+    assert_eq(unsafe { POLICY_CALLS }, 2);
+    match run_case(4, 0, 2) {
+        Result.Err(error) => assert_eq(error.attempt, 2),
+        Result.Ok(_) => panic("policy should stop at the second error"),
+    };
+    assert_eq(unsafe { ATTEMPTS }, 2);
+    assert_eq(unsafe { POLICY_CALLS }, 2);
+    match run_case(3, 0, 9) {
+        Result.Err(error) => assert_eq(error.attempt, 3),
+        Result.Ok(_) => panic("expected the final error"),
+    };
+    assert_eq(unsafe { ATTEMPTS }, 3);
+    assert_eq(unsafe { POLICY_CALLS }, 2);
+    expect_success(retry(2, succeed, 0, 0));
+    expect_success(retry_immediate(2, succeed));
+    expect_success(retry_linear(2, 0, succeed));
+    expect_success(retry_jittered(2, 0, 0, succeed));
+    0
+}
