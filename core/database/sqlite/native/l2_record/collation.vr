@@ -80,6 +80,28 @@ public fn rtrim_cmp(a: &Text, b: &Text) -> Ordering {
     binary_cmp(&stripped_a, &stripped_b)
 }
 
+// Record keys and sorter registers use the same collation selection.
+public(in core.database.sqlite.native) fn compare_collated_text(
+    kind: &CollationKind,
+    registry: Maybe<&CollationRegistry>,
+    a: &Text,
+    b: &Text,
+) -> Ordering {
+    match kind {
+        Binary => binary_cmp(a, b),
+        Nocase => nocase_cmp(a, b),
+        Rtrim => rtrim_cmp(a, b),
+        UserDefined(ref name) => {
+            if let Maybe.Some(registered) = registry {
+                if let Maybe.Some(compare) = registered.user_fn_for(name) {
+                    return compare(a, b);
+                }
+            }
+            binary_cmp(a, b)
+        }
+    }
+}
+
 fn rtrim_spaces(t: &Text) -> Text {
     let raw = t.as_bytes();
     let mut end = raw.len();

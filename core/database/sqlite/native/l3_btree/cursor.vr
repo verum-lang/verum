@@ -119,6 +119,26 @@ public fn cursor_current_cell(c: &BtreeCursor) -> Int {
 // -----------------------------------------------------------------------------
 
 implement BtreeCursor {
+    /// Copy the current position for an independent VDBE cursor snapshot.
+    public(in core.database.sqlite.native) fn snapshot_position(&self) -> BtreeCursor {
+        let mut path: List<PathStep> = List.with_capacity(self.path.len());
+        let mut i: Int = 0;
+        while i < self.path.len() {
+            path.push(PathStep {
+                page_no: self.path[i].page_no,
+                cell_index: self.path[i].cell_index,
+            });
+            i = i + 1;
+        }
+        BtreeCursor {
+            root_page: self.root_page,
+            page_size: self.page_size,
+            path: path,
+            valid: self.valid,
+            at_end: self.at_end,
+        }
+    }
+
     /// Push one step onto the path — a descent into a child page.
     public fn descend(&mut self, child_page: Int) {
         self.path.push(PathStep { page_no: child_page, cell_index: 0 });

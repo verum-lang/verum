@@ -1,35 +1,37 @@
-// @test: typecheck-pass
+// @test: run
 // @level: L2
 // @tier: 0
 // @tags: sqlite, native, l3_btree, l2_record, collation, comparator, pipeline
 // @timeout: 15000
-// @description: Schema-aware record comparator + collation registry +
-//               sort-with-schema — exercises BINARY / NOCASE / RTRIM /
-//               UserDefined dispatch end-to-end (#157).
+// @description: Compare encoded B-tree records and VDBE rows using built-in
+//               and registered collations. Check sort stability, index bounds,
+//               duplicate elimination and independent cursor positions.
 //
 // Spec: sqlite-native spec §10.4 (key ordering) + §9.5 (collation)
-//
-// Note: this test uses the `cmp_byte_records` back-compat shim that
-// returns `Ordering` directly (no Result wrapper) — callers that need
-// structured errors use `cmp_records_with_schema` directly.  The shim
-// covers the same dispatch path.
 
-mount core.*;
-mount collections.{List, Map};
-mount base.{Text, Maybe};
-mount core.base.ordering.{Ordering, Less, Equal, Greater};
-mount core.database.sqlite.native.l3_btree.{
-    RecordColumnSchema, RecordSchema,
-    record_schema_binary, record_schema_from_choices,
-    cmp_byte_records,
+mount core.base.result.{Result, Ok, Err};
+mount core.database.sqlite.native.l4_vdbe.register.{Register, RInt, RText};
+mount core.database.sqlite.native.l4_vdbe.cursor_table.{CursorTable, cursor_table_new};
+mount core.database.sqlite.native.l3_btree.btree.TableBtree;
+mount core.database.sqlite.native.l3_btree.cursor.{
+    cursor_depth, cursor_current_page, cursor_current_cell,
 };
-mount core.database.sqlite.native.l2_record.{
-    Collation, CollationKind, Binary, Nocase, Rtrim, UserDefined,
+
+mount core.collections.list.List;
+mount core.text.text.Text;
+mount core.base.maybe.{Maybe, Some, None};
+mount core.base.ordering.{Ordering, Less, Equal, Greater};
+mount core.database.sqlite.native.l3_btree.record_compare.{
+    RecordSchema,
+    record_schema_binary, record_schema_from_choices,
+    cmp_byte_records, cmp_records_with_schema,
+};
+mount core.database.sqlite.native.l2_record.collation.{
+    CollationKind, Nocase, Rtrim, UserDefined,
     CollationRegistry, collation_registry_new,
-    binary_cmp, nocase_cmp, rtrim_cmp,
 };
 mount core.database.sqlite.native.l2_record.record.{
-    SerialType, StText, StInt8, StNull,
+    SerialType, StText,
     encode_record_header,
 };
 
@@ -82,18 +84,12 @@ fn user_schema_one(name: Text) -> RecordSchema {
 // 1. record_schema_binary builds N BINARY-asc columns
 // -----------------------------------------------------------------------------
 
-fn binary_schema_size() {
-    let s = record_schema_binary(3);
-    assert_eq(s.columns.len(), 3);
-    let mut i: Int = 0;
-    while i < 3 {
-        match s.columns[i].collation {
-            Binary => {},
-            _ => panic("expected Binary"),
-        }
-        assert(!s.columns[i].desc);
-        i = i + 1;
-    }
+fn binary_schema_order() {
+    let schema = record_schema_binary(3);
+    let upper = text_record("A");
+    let lower = text_record("a");
+    assert(cmp_byte_records(&upper, &lower, &schema, None) is Less);
+    assert(cmp_byte_records(&lower, &upper, &schema, None) is Greater);
 }
 
 // -----------------------------------------------------------------------------
@@ -138,9 +134,9 @@ fn rtrim_text_compare() {
 
 fn registry_seeded_with_builtins() {
     let r = collation_registry_new();
-    assert(r.find(&"BINARY".clone()));
-    assert(r.find(&"NOCASE".clone()));
-    assert(r.find(&"RTRIM".clone()));
+    assert(r.find(&"BINARY"));
+    assert(r.find(&"NOCASE"));
+    assert(r.find(&"RTRIM"));
     assert_eq(r.len(), 3);
 }
 
@@ -148,24 +144,15 @@ fn registry_seeded_with_builtins() {
 // 6. register_user adds a fn-pointer entry; user_fn_for retrieves it
 // -----------------------------------------------------------------------------
 
-fn reverse_bytes_cmp(a: &Text, b: &Text) -> Ordering {
-    // Reverse-of-BINARY — Greater becomes Less etc.
-    let o = binary_cmp(a, b);
-    match o {
-        Less => Greater,
-        Equal => Equal,
-        Greater => Less,
-    }
+pure fn reverse_bytes_cmp(a: &Text, b: &Text) -> Ordering {
+    if *a == *b { Equal } else if *a < *b { Greater } else { Less }
 }
 
-fn registry_user_collation_round_trip() {
-    let mut r = collation_registry_new();
+fn registry_user_collation_round_trip(r: &mut CollationRegistry) {
     r.register_user("REVERSE".clone(), reverse_bytes_cmp);
-    assert(r.find(&"REVERSE".clone()));
-    let user_fn = r.user_fn_for(&"REVERSE".clone());
-    assert(user_fn.is_some());
-    let builtin_fn = r.user_fn_for(&"BINARY".clone());
-    assert(builtin_fn.is_none());
+    assert(r.find(&"REVERSE"));
+    assert(r.user_fn_for(&"REVERSE") is Some(_));
+    assert(r.user_fn_for(&"BINARY") is None);
 }
 
 // -----------------------------------------------------------------------------
@@ -207,13 +194,118 @@ fn extra_schema_columns_ignored() {
     match ord { Equal => {}, _ => panic("expected x == x with extra schema cols") }
 }
 
+fn row_id(table: &CursorTable, at: Int) -> Int64 {
+    match table.peek_cell_at(0, at, 1) {
+        RInt(id) => id,
+        _ => panic("missing row identifier"),
+    }
+}
+
+fn descending_records_and_truncated_payloads() {
+    let collations: List<CollationKind> = [Nocase];
+    let directions: List<Bool> = [true];
+    let schema = record_schema_from_choices(&collations, &directions, 1);
+    let a = text_record("a");
+    let b = text_record("B");
+    assert(cmp_records_with_schema(&a, &b, &schema, None) is Ok(Greater));
+    let short: List<Byte> = [2, 17, 65];
+    assert(cmp_records_with_schema(&short, &b, &schema, None) is Err(_));
+}
+
+fn sorter_uses_record_collations() {
+    let mut registry = collation_registry_new();
+    registry.register_user("REVERSE", reverse_bytes_cmp);
+    let mut table = cursor_table_new(1, 4096, 0);
+    assert(table.open_sorter(0) is Ok(_));
+    let rows: List<List<Register>> = [
+        [RText("a"), RInt(10_i64)],
+        [RText("B"), RInt(20_i64)],
+        [RText("A"), RInt(30_i64)],
+    ];
+    assert(table.install_rows(0, rows) is Ok(_));
+    let nocase = nocase_schema_one();
+    assert(table.sort_by_prefix_with_schema(0, 1, 0, &nocase, None));
+    assert_eq(row_id(&table, 0), 10_i64);
+    assert_eq(row_id(&table, 1), 30_i64);
+    assert_eq(row_id(&table, 2), 20_i64);
+    let custom = user_schema_one("REVERSE");
+    assert(table.sort_by_prefix_with_schema(0, 1, 0, &custom, Some(&registry)));
+    assert_eq(row_id(&table, 0), 10_i64);
+    assert_eq(row_id(&table, 1), 20_i64);
+    assert_eq(row_id(&table, 2), 30_i64);
+    let default_schema = record_schema_binary(0);
+    assert(table.sort_by_prefix_with_schema(0, 1, 0, &default_schema, None));
+    assert_eq(row_id(&table, 0), 30_i64);
+    assert_eq(row_id(&table, 1), 20_i64);
+    assert_eq(row_id(&table, 2), 10_i64);
+    assert(table.sort_by_prefix(0, 1, 1));
+    assert_eq(row_id(&table, 0), 10_i64);
+    assert_eq(row_id(&table, 1), 20_i64);
+    assert_eq(row_id(&table, 2), 30_i64);
+    assert(table.sort_by_prefix(0, 1, 1));
+    assert_eq(row_id(&table, 0), 10_i64);
+    assert_eq(row_id(&table, 1), 20_i64);
+    assert_eq(row_id(&table, 2), 30_i64);
+}
+
+fn cursor_position_copies_are_independent() {
+    let mut table = cursor_table_new(1, 4096, 0);
+    assert(table.open_read(0, 3, 1, TableBtree) is Ok(_));
+    assert(table.rewind(0) is Ok(_));
+    let mut position = match table.btree_cursor_mut_for(0) {
+        Some(c) => c,
+        None => panic("missing root position"),
+    };
+    assert_eq(cursor_current_page(&position), 3);
+    position.descend(7);
+    position.bump_cell(2);
+    table.store_btree_cursor(0, position);
+    let mut copy = match table.btree_cursor_mut_for(0) {
+        Some(c) => c,
+        None => panic("missing cursor position"),
+    };
+    assert_eq(cursor_depth(&copy), 2);
+    assert_eq(cursor_current_cell(&copy), 2);
+    copy.descend(9);
+    let stored = match table.btree_cursor_for(0) {
+        Some(c) => c,
+        None => panic("missing stored position"),
+    };
+    assert_eq(cursor_depth(&stored), 2);
+    assert_eq(cursor_current_page(&stored), 7);
+    assert_eq(cursor_current_page(&copy), 9);
+}
+
+fn binary_keys_and_distinct_rows() {
+    let mut table = cursor_table_new(1, 4096, 0);
+    let rows: List<List<Register>> = [
+        [RText("A"), RInt(10_i64)],
+        [RText("A".clone()), RInt(20_i64)],
+        [RText("a"), RInt(30_i64)],
+    ];
+    assert(table.open_sorter(0) is Ok(_));
+    assert(table.install_rows(0, rows) is Ok(_));
+    let key: List<Register> = [RText("a")];
+    assert(table.cmp_current_key_to(0, &key, 1) is Some(-1));
+    assert(table.dedup_adjacent(0, 1));
+    assert_eq(table.row_count(0), 2);
+    assert_eq(row_id(&table, 0), 10_i64);
+    assert_eq(row_id(&table, 1), 30_i64);
+}
+
+
 fn main() {
-    binary_schema_size();
+    descending_records_and_truncated_payloads();
+    sorter_uses_record_collations();
+    cursor_position_copies_are_independent();
+    binary_keys_and_distinct_rows();
+    binary_schema_order();
     binary_text_compare();
     nocase_text_compare();
     rtrim_text_compare();
     registry_seeded_with_builtins();
-    registry_user_collation_round_trip();
+    let mut registry = collation_registry_new();
+    registry_user_collation_round_trip(&mut registry);
     user_collation_dispatches();
     back_compat_shim_byte_compare();
     extra_schema_columns_ignored();
