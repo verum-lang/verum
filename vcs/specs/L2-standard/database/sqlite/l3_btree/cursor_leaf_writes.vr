@@ -1,0 +1,166 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, btree, leaf, pager
+// @description: Apply VDBE cursor edits to page one and reject a malformed cell without changing its page.
+module sqlite_leaf_probe;
+mount core.base.result.Result;
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l3_btree.btree.{btree_new, BtreeKind, BtreeError};
+mount core.database.sqlite.native.l3_btree.cursor.{cursor_new, cursor_root};
+mount core.database.sqlite.native.l3_btree.cursor_seek.page_store_new;
+mount core.database.sqlite.native.l4_vdbe.cursor_btree_bridge.{op_insert, op_delete, CursorBridgeError};
+
+fn empty_leaf(page_one: Bool) -> List<Byte> {
+    let mut page: List<Byte> = List.new();
+    let mut i = 0;
+    while i < 512 { page.push(0_u8); i = i + 1; }
+    let offset = if page_one { 100 } else { 0 };
+    if page_one { page[16] = 2_u8; page[20] = 4_u8; page[85] = 0x7b_u8; }
+    page[offset] = 13_u8;
+    if page_one {
+        page[offset + 5] = 1_u8;
+        page[offset + 6] = 252_u8;
+        page[511] = 0x77_u8;
+    } else { page[offset + 5] = 2_u8; }
+    page
+}
+
+fn probe_leaf_write() -> Int {
+    let tree = match btree_new(BtreeKind.TableBtree, 1, 512, 4) {
+        Result.Ok(tree) => tree, Result.Err(_) => return 0,
+    };
+    let mut cursor = cursor_new(&tree);
+    let _ = cursor_root(&mut cursor);
+    let mut pages = page_store_new();
+    pages.install(1, empty_leaf(true));
+    let cell: List<Byte> = [2_u8, 41_u8, 0x91_u8, 0xe7_u8];
+    match op_insert(&mut cursor, &mut pages, 512, 4, &cell) {
+        Result.Err(_) => return 0, Result.Ok(_) => {},
+    }
+    let written = match pages.fetch(1) { Maybe.Some(b) => b, Maybe.None => return 0 };
+    if written[104] != 1_u8 || written[108] != 1_u8 || written[109] != 248_u8 ||
+        written[504] != 2_u8 || written[505] != 41_u8 || written[507] != 0xe7_u8 ||
+        written[85] != 0x7b_u8 || written[511] != 0x77_u8 { return 0; }
+    match op_delete(&mut cursor, &mut pages, 512, 4) { Result.Err(_) => return 0, Result.Ok(_) => {} }
+    let deleted = match pages.fetch(1) { Maybe.Some(b) => b, Maybe.None => return 0 };
+    if deleted[104] != 0_u8 || deleted[105] != 1_u8 || deleted[106] != 252_u8 ||
+        deleted[85] != 0x7b_u8 || deleted[511] != 0x77_u8 { return 0; }
+    match op_delete(&mut cursor, &mut pages, 512, 4) { Result.Err(_) => 1, Result.Ok(_) => 0 }
+}
+
+fn probe_atomic_refusal() -> Int {
+    let tree = match btree_new(BtreeKind.TableBtree, 3, 512, 0) {
+        Result.Ok(tree) => tree, Result.Err(_) => return 0,
+    };
+    let mut cursor = cursor_new(&tree);
+    let _ = cursor_root(&mut cursor);
+    let mut pages = page_store_new();
+    pages.install(3, empty_leaf(false));
+    let truncated: List<Byte> = [0xff_u8, 0xff_u8];
+    match op_insert(&mut cursor, &mut pages, 512, 0, &truncated) { Result.Err(_) => {}, Result.Ok(_) => return 0 }
+    let after = match pages.fetch(3) { Maybe.Some(page) => page, Maybe.None => return 0 };
+    if after[0] == 13_u8 && after[4] == 0_u8 && after[5] == 2_u8 { 1 } else { 0 }
+}
+
+fn probe_sqlite_leaf_bytes() -> Int {
+    let tree = match btree_new(BtreeKind.TableBtree, 2, 512, 0) {
+        Result.Ok(tree) => tree, Result.Err(_) => return 0,
+    };
+    let mut cursor = cursor_new(&tree);
+    let _ = cursor_root(&mut cursor);
+    let mut pages = page_store_new();
+    let original = empty_leaf(false);
+    pages.install(2, original.clone());
+    // SQLite records (rowid 41, integer 1) using serial type 9 and no payload bytes.
+    let cell: List<Byte> = [2_u8, 41_u8, 2_u8, 9_u8];
+    match op_insert(&mut cursor, &mut pages, 512, 0, &cell) { Result.Err(_) => return 0, Result.Ok(_) => {} }
+    let written = match pages.fetch(2) { Maybe.Some(b) => b, Maybe.None => return 0 };
+    let mut expected = original.clone();
+    expected[4] = 1_u8;
+    expected[5] = 1_u8;
+    expected[6] = 252_u8;
+    expected[8] = 1_u8;
+    expected[9] = 252_u8;
+    let mut i = 0;
+    while i < 4 { expected[508+i] = cell[i]; i = i+1; }
+    i = 0;
+    while i < 512 { if written[i] != expected[i] { return 0; } i=i+1; }
+    match op_delete(&mut cursor, &mut pages, 512, 0) { Result.Err(_) => return 0, Result.Ok(_) => {} }
+    let removed = match pages.fetch(2) { Maybe.Some(b) => b, Maybe.None => return 0 };
+    i = 0;
+    while i < 512 { if removed[i] != original[i] { return 0; } i=i+1; }
+    1
+}
+
+fn probe_overflow_is_atomic() -> Int {
+    let tree = match btree_new(BtreeKind.TableBtree, 2, 512, 0) {
+        Result.Ok(tree) => tree, Result.Err(_) => return 0,
+    };
+    let mut cursor = cursor_new(&tree);
+    let _ = cursor_root(&mut cursor);
+    let mut pages = page_store_new();
+    let original = empty_leaf(false);
+    pages.install(2, original.clone());
+    // Payload length 600, rowid 1, 92 inline bytes, then overflow page 3.
+    let mut cell: List<Byte> = [0x84_u8, 0x58_u8, 1_u8];
+    let mut i = 0;
+    while i < 95 { cell.push(0_u8); i = i+1; }
+    cell.push(3_u8);
+    match op_insert(&mut cursor, &mut pages, 512, 0, &cell) {
+        Result.Err(CursorBridgeError.BeBtree(BtreeError.BalancePlanFailed(_))) => {}, _ => return 0,
+    }
+    let untouched = match pages.fetch(2) { Maybe.Some(b) => b, Maybe.None => return 0 };
+    i = 0;
+    while i < 512 { if untouched[i] != original[i] { return 0; } i=i+1; }
+    let mut linked = original.clone();
+    let start = 512 - cell.len();
+    linked[4] = 1_u8;
+    linked[5] = (start >> 8) as Byte;
+    linked[6] = (start & 255) as Byte;
+    linked[8] = linked[5];
+    linked[9] = linked[6];
+    i = 0;
+    while i < cell.len() { linked[start+i] = cell[i]; i=i+1; }
+    pages.install(2, linked.clone());
+    match op_delete(&mut cursor, &mut pages, 512, 0) {
+        Result.Err(CursorBridgeError.BeBtree(BtreeError.BalancePlanFailed(_))) => {}, _ => return 0,
+    }
+    let after = match pages.fetch(2) { Maybe.Some(b) => b, Maybe.None => return 0 };
+    i = 0;
+    while i < 512 { if after[i] != linked[i] { return 0; } i=i+1; }
+    1
+}
+
+fn probe_split_is_atomic() -> Int {
+    let tree = match btree_new(BtreeKind.TableBtree, 2, 512, 0) {
+        Result.Ok(tree) => tree, Result.Err(_) => return 0,
+    };
+    let mut cursor = cursor_new(&tree);
+    let _ = cursor_root(&mut cursor);
+    let mut pages = page_store_new();
+    pages.install(2, empty_leaf(false));
+    let mut cell: List<Byte> = [0x81_u8, 0x78_u8, 1_u8];
+    let mut i = 0;
+    while i < 248 { cell.push(0x61_u8); i=i+1; }
+    match op_insert(&mut cursor, &mut pages, 512, 0, &cell) { Result.Ok(_) => {}, _ => return 0 }
+    let first = match pages.fetch(2) { Maybe.Some(b) => b, Maybe.None => return 0 };
+    cursor.mark_at_end();
+    cell[2] = 2_u8;
+    match op_insert(&mut cursor, &mut pages, 512, 0, &cell) {
+        Result.Err(CursorBridgeError.BeBtree(BtreeError.BalancePlanFailed(_))) => {}, _ => return 0,
+    }
+    let retained = match pages.fetch(2) { Maybe.Some(b) => b, Maybe.None => return 0 };
+    i = 0;
+    while i < 512 { if retained[i] != first[i] { return 0; } i=i+1; }
+    1
+}
+
+fn main() {
+    assert(probe_leaf_write() == 1);
+    assert(probe_atomic_refusal() == 1);
+    assert(probe_sqlite_leaf_bytes() == 1);
+    assert(probe_overflow_is_atomic() == 1);
+    assert(probe_split_is_atomic() == 1);
+}
