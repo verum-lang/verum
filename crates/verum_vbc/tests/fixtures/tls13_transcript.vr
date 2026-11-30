@@ -9,7 +9,8 @@ fn matches_digest(digest: &List<Byte>, expected: &[Byte]) -> Bool {
 }
 
 fn check_snapshots(hash: HashKind, first: &[Byte], extended: &[Byte]) -> Int {
-    let mut transcript = Transcript.new(hash);
+    let mut transcript = Transcript.new(hash.clone());
+    if hash.output_len() != first.len() { return 0; }
     let prefix: [Byte; 160] = [0x42_u8; 160];
     let suffix: [Byte; 3] = [0x00_u8, 0xff_u8, 0x01_u8];
     transcript.append(&prefix[..]);

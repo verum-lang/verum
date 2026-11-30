@@ -104,6 +104,10 @@ implement CipherSuite {
 
 public type HashKind is Sha256 | Sha384;
 
+implement Clone for HashKind {
+    fn clone(&self) -> HashKind { *self }
+}
+
 implement HashKind {
     /// Output length of the hash in bytes.
     public fn output_len(&self) -> Int {

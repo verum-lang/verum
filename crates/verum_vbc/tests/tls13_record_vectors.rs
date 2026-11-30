@@ -44,6 +44,7 @@ fn snapshots_leave_both_running_tls_transcript_hashes_usable() {
         include_str!("fixtures/tls13_transcript.vr"),
         &[
             ("net/tls13/handshake/transcript.vr", "Transcript Transcript.new Transcript.append Transcript.snapshot"),
+            ("net/tls13/cipher_suite.vr", "Clone@HashKind.clone HashKind.output_len"),
             ("hash/crypto/sha256.vr", "Sha256.fork"),
         ],
     );
