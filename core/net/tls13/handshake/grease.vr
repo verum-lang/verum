@@ -50,24 +50,13 @@ mount core.net.tls13.version.{ProtocolVersion};
 /// The 16 reserved grease code-points (RFC 8701 Table 1). All have
 /// the pattern 0x?A?A where the two hex digits are identical.
 public fn grease_values() -> List<UInt16> {
-    let mut v: List<UInt16> = [];
-    v.push(0x0A0A_u16);
-    v.push(0x1A1A_u16);
-    v.push(0x2A2A_u16);
-    v.push(0x3A3A_u16);
-    v.push(0x4A4A_u16);
-    v.push(0x5A5A_u16);
-    v.push(0x6A6A_u16);
-    v.push(0x7A7A_u16);
-    v.push(0x8A8A_u16);
-    v.push(0x9A9A_u16);
-    v.push(0xAAAA_u16);
-    v.push(0xBABA_u16);
-    v.push(0xCACA_u16);
-    v.push(0xDADA_u16);
-    v.push(0xEAEA_u16);
-    v.push(0xFAFA_u16);
-    v
+    let mut values: List<UInt16> = [];
+    let mut i: UInt64 = 0_u64;
+    while i < 16_u64 {
+        values.push(pick_grease(i));
+        i = i + 1_u64;
+    }
+    values
 }
 
 /// True iff `code` is one of the 16 RFC 8701 grease values. Equivalent
@@ -84,9 +73,9 @@ public fn is_grease(code: UInt16) -> Bool {
 /// bytes as a u64, feed here — the output is uniformly distributed
 /// over the 16 reserved codepoints.
 public fn pick_grease(entropy: UInt64) -> UInt16 {
-    let vs = grease_values();
-    let idx = (entropy as Int) % vs.len();
-    vs[if idx < 0 { idx + vs.len() } else { idx }]
+    let index = (entropy & 0x0F_u64) as UInt16;
+    let octet = (index << 4) | 0x0A_u16;
+    (octet << 8) | octet
 }
 
 // =============================================================================
@@ -96,10 +85,7 @@ public fn pick_grease(entropy: UInt64) -> UInt16 {
 /// Build an `Extension.Unknown` with a grease ext_type and an empty
 /// body. Clients SHOULD attach one to `ClientHello.extensions`.
 public fn grease_extension(entropy: UInt64) -> Extension {
-    Extension.Unknown {
-        ext_type: pick_grease(entropy),
-        data:     [],
-    }
+    Extension.opaque(pick_grease(entropy), [])
 }
 
 /// Build a grease `NamedGroup` value. Safe to append to
@@ -126,9 +112,5 @@ public fn grease_cipher_suite(entropy: UInt64) -> CipherSuite {
 /// codepoint as `major` and the low byte as `minor`; by construction
 /// both bytes are identical and grease by the is_grease predicate.
 public fn grease_version(entropy: UInt64) -> ProtocolVersion {
-    let v = pick_grease(entropy);
-    ProtocolVersion {
-        major: ((v >> 8) & 0xFF_u16) as UInt8,
-        minor: (v & 0xFF_u16) as UInt8,
-    }
+    ProtocolVersion.from_u16(pick_grease(entropy))
 }
