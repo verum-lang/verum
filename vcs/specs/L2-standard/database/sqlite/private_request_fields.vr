@@ -1,0 +1,24 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E202
+// @expected-error-count: 7
+// @description: SQLite request and verification records preserve private fields.
+
+module sqlite_private_request_fields;
+
+mount core.database.sqlite.native.autovacuum_pages_api.request.AutoVacuumRequest;
+mount core.database.sqlite.native.fts5_ranking_api.params.Bm25Params;
+mount core.database.sqlite.native.sleep_api.request.SleepRequest;
+mount core.database.sqlite.native.cksm_file.engine.CksmEngine;
+mount core.database.sqlite.native.db_release_memory_api.lookaside.Lookaside;
+mount core.database.sqlite.native.deserialize.image.DbImage;
+mount core.database.sqlite.native.log.sink.LogSink;
+
+fn inspect_autovacuum_pages_api(item: &AutoVacuumRequest) { let _ = item.free_pages; }
+fn inspect_fts5_ranking_api(item: &Bm25Params) { let _ = item.k1; }
+fn inspect_sleep_api(item: &SleepRequest) { let _ = item.milliseconds; }
+fn inspect_cksm_file(item: &CksmEngine) { let _ = item.status; }
+fn inspect_db_release_memory_api(item: &Lookaside) { let _ = item.slot_size_bytes; }
+fn inspect_deserialize(item: &DbImage) { let _ = item.page_size; }
+fn inspect_log(item: &LogSink) { let _ = item.ring_capacity; }

@@ -51,3 +51,7 @@ public fn stdout_sink() -> LogSink {
 public fn error_only_sink() -> LogSink {
     new_sink("error-only".clone(), LlError, 64)
 }
+
+implement LogSink {
+    public(in core.database.sqlite.native.log) fn capacity(&self) -> Int { self.ring_capacity }
+}

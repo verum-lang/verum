@@ -46,3 +46,7 @@ public fn new_record(
         seq: seq,
     }
 }
+
+implement SqliteLogRecord {
+    public(in core.database.sqlite.native.log) fn severity(&self) -> &SqliteLogLevel { &self.level }
+}

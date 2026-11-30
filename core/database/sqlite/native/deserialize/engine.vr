@@ -90,7 +90,9 @@ public fn deserialize_engine() -> DeserializeEngine { DeserializeEngine { unit: 
 implement DeserializeEngine {
     public fn deserialize(&self, image: &DbImage, flags: &FlagSet) -> DeserialiseAction {
         if image.is_empty() { return DaReject("empty image".clone()); }
-        if image.page_size == 0 { return DaReject("page size = 0".clone()); }
+        let page_size = image.page_size_bytes();
+        if page_size == 0 { return DaReject("page size = 0".clone()); }
+        if page_size < 0 { return DaReject("negative page size".clone()); }
         if flags.has(&DfReadOnly) { return DaMountReadOnly; }
         if flags.has(&DfResizeable) { return DaMountResizeable; }
         DaMountReadWrite

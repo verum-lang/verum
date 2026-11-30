@@ -40,3 +40,11 @@ public fn corrupt_count(s: &CksmStatus) -> Int {
         _ => 0,
     }
 }
+
+public(in core.database.sqlite.native.cksm_file) fn corruption_status(total_pages: Int64, corrupt_pages: List<Int64>) -> CksmStatus {
+    let verified = total_pages - (corrupt_pages.len() as Int64);
+    CsCorrupted {
+        corrupt_pages: corrupt_pages,
+        verified: if verified < 0_i64 { 0_i64 } else { verified },
+    }
+}

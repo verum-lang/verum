@@ -27,6 +27,8 @@ public fn db_image(bytes: List<Byte>, page_size: Int) -> DbImage {
 }
 
 implement DbImage {
+    public(in core.database.sqlite.native.deserialize) fn page_size_bytes(&self) -> Int { self.page_size }
+
     public fn byte_count(&self) -> Int { self.bytes.len() }
 
     public fn is_empty(&self) -> Bool { self.bytes.len() == 0 }

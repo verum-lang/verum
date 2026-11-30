@@ -13,7 +13,7 @@ module core.database.sqlite.native.db_release_memory_api.engine;
 
 mount base.{Bool};
 mount core.database.sqlite.native.db_release_memory_api.lookaside.{
-    Lookaside, drain_to_zero,
+    Lookaside, drain_bytes,
 };
 
 public type DbReleaseEngine is {
@@ -35,6 +35,8 @@ public fn new_engine(lookaside: Lookaside) -> DbReleaseEngine {
 }
 
 implement DbReleaseEngine {
+    public fn released_bytes(&self) -> Int64 { self.total_released_bytes }
+
     public fn note_page_cache(&mut self, bytes: Int64) {
         self.page_cache_releasable_bytes = bytes;
     }
@@ -43,9 +45,7 @@ implement DbReleaseEngine {
     /// couldn't release anything; SQLite always returns OK here.
     public fn sqlite3_db_release_memory(&mut self) -> Int {
         self.calls = self.calls + 1_i64;
-        let released_slots = drain_to_zero(&mut self.lookaside);
-        let released_lookaside_bytes =
-            (released_slots as Int64) * (self.lookaside.slot_size_bytes as Int64);
+        let released_lookaside_bytes = drain_bytes(&mut self.lookaside);
         let total = released_lookaside_bytes + self.page_cache_releasable_bytes;
         self.total_released_bytes = self.total_released_bytes + total;
         self.page_cache_releasable_bytes = 0 as Int64;
