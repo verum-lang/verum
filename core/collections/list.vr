@@ -429,28 +429,12 @@ implement<T> List<T> {
         }
     }
 
-    // Pop element from front (index 0), shifting elements left.
+    /// Move out the first element and shift the remaining elements left.
     public fn pop_front(&mut self) -> Maybe<T> {
-        // Safe-operation pop_front: `self.get(0)` resolves through the
-        // runtime intercept (canonical [len@0, cap@1, backing_ptr@2]
-        // layout); `self.remove(0)` is likewise intercepted at
-        // `method_dispatch.rs.remove`. The original raw `self.ptr`
-        // + `memmove` body assumed `self.ptr` pointed past the heap
-        // object's ObjectHeader, but codegen actually resolves
-        // `self.ptr` to the start of the backing heap object — so
-        // `ptr_read(self.ptr)` returned the header bytes and `memmove`
-        // shifted header memory into element slots. Same defect class
-        // as `index_of` / `position` (cross-module direct-ptr drift);
-        // see audit.md §E.
         if self.len == 0 {
-            return Maybe.None;
-        }
-        match self.get(0) {
-            Maybe.Some(value) => {
-                self.remove(0);
-                Maybe.Some(value)
-            },
-            Maybe.None => Maybe.None,
+            Maybe.None
+        } else {
+            Maybe.Some(self.remove(0))
         }
     }
 

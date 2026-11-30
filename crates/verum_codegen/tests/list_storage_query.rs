@@ -1087,6 +1087,15 @@ fn source_clear_truncate_release_and_regrow_keep_owner_valid() {
 }
 
 #[test]
+fn native_front_removal_transfers_the_affine_element() {
+    with_methods(list_storage::FRONT_TRANSFER, false, |_, engine| {
+        // SAFETY: the compiled Verum probe takes no arguments and returns Int.
+        let result = unsafe { engine.get_function::<unsafe extern "C" fn() -> i64>("probe").unwrap().call() };
+        assert_eq!(result, 73);
+    });
+}
+
+#[test]
 fn native_retain_preserves_element_ownership() {
     with_methods(list_storage::RETAIN_OWNERSHIP, false, |_, engine| {
         for name in list_storage::RETAIN_PROBES {

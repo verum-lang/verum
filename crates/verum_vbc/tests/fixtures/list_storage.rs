@@ -54,6 +54,30 @@ pub const LIST_RAW_POINTERS: &str = r#"
 "#;
 pub const RETAIN_OWNERSHIP: &str =
     include_str!("../../../../core-tests/collections/list/retain_ownership_test.vr");
+pub const FRONT_TRANSFER: &str = r#"
+    mount core.base.protocols.Drop;
+    static mut RETIRED: Int = 0;
+    type affine Ticket is { digit: Int };
+    implement Drop for Ticket {
+        fn drop(&mut self) { unsafe { RETIRED = RETIRED * 10 + self.digit; } }
+    }
+    fn probe() -> Int {
+        let mut tickets: List<Ticket> = List.new();
+        assert(tickets.pop_front() is Maybe.None);
+        tickets.push(Ticket { digit: 7 }); tickets.push(Ticket { digit: 3 });
+        {
+            let first = tickets.pop_front();
+            assert(tickets.len() == 1 && tickets[0].digit == 3);
+            assert(unsafe { RETIRED == 0 });
+        }
+        assert(unsafe { RETIRED == 7 });
+        {
+            let last = tickets.pop_front();
+            assert(tickets.is_empty());
+        }
+        unsafe { RETIRED }
+    }
+"#;
 pub const RETAIN_PROBES: &[&str] = &[
     "retain_preserves_order_and_drops_each_rejected_owner_once",
     "retaining_borrowed_elements_leaves_their_owner_live",
@@ -190,6 +214,7 @@ pub fn source_module_with_dependencies(
                         "new",
                         "len",
                         "get_mut",
+                        "pop_front",
                         "first_mut",
                         "last_mut",
                         "capacity",

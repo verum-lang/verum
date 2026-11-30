@@ -53,6 +53,19 @@ fn owned_reads_survive_mutation_and_destruction_in_either_order() {
 }
 
 #[test]
+fn front_removal_moves_the_owner_out_of_its_slot() {
+    let module = list_storage::compile(list_storage::FRONT_TRANSFER, false);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [module, decoded] {
+        let entry = image.find_function_by_name("probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
 fn reading_a_slot_cannot_duplicate_an_affine_resource() {
     let source = r#"
         type affine Ticket is { serial: Int };
