@@ -237,21 +237,21 @@ public fn codegen(plan: &PlanNode, sql: Text) -> Result<VdbeProgram, CodegenErro
 fn emit_plan(st: &mut CgState, plan: &PlanNode) -> Result<(), CodegenError> {
     match plan {
         PnValues(ref rows, col_count) => emit_values(st, rows, col_count),
-        PnProject(ref child, ref cols) => emit_project(st, child, cols),
-        PnFilter(ref child, ref pred)  => emit_filter(st, child, pred),
-        PnLimit(ref child, ref lim, ref off) => emit_limit(st, child, lim, off),
-        PnSort(ref child, ref terms) => emit_sort(st, child, terms),
-        PnDistinct(ref child, n_proj) => emit_distinct(st, child, n_proj),
+        PnProject(ref child, ref cols) => emit_project(st, child.as_ref(), cols),
+        PnFilter(ref child, ref pred)  => emit_filter(st, child.as_ref(), pred),
+        PnLimit(ref child, ref lim, ref off) => emit_limit(st, child.as_ref(), lim, off),
+        PnSort(ref child, ref terms) => emit_sort(st, child.as_ref(), terms),
+        PnDistinct(ref child, n_proj) => emit_distinct(st, child.as_ref(), n_proj),
         PnGroupBy(ref source, ref group_exprs, ref projection, ref having) =>
-            emit_group_by(st, source, group_exprs, projection, having),
+            emit_group_by(st, source.as_ref(), group_exprs, projection, having),
         PnNestedLoopJoin(_, _, _, _, _, _, _, _) =>
             Result.Err(unsupported("bare nested-loop join needs a Project wrapper in v1".clone())),
-        PnUnionAll(ref lhs, ref rhs) => emit_union_all(st, lhs, rhs),
-        PnUnion(ref lhs, ref rhs, n_proj) => emit_union(st, lhs, rhs, n_proj),
-        PnIntersect(ref lhs, ref rhs, n_proj) => emit_intersect(st, lhs, rhs, n_proj),
-        PnExcept(ref lhs, ref rhs, n_proj) => emit_except(st, lhs, rhs, n_proj),
+        PnUnionAll(ref lhs, ref rhs) => emit_union_all(st, lhs.as_ref(), rhs.as_ref()),
+        PnUnion(ref lhs, ref rhs, n_proj) => emit_union(st, lhs.as_ref(), rhs.as_ref(), n_proj),
+        PnIntersect(ref lhs, ref rhs, n_proj) => emit_intersect(st, lhs.as_ref(), rhs.as_ref(), n_proj),
+        PnExcept(ref lhs, ref rhs, n_proj) => emit_except(st, lhs.as_ref(), rhs.as_ref(), n_proj),
         PnTableScan(ref t, cid, n_cols) => emit_table_scan(st, t, cid, n_cols),
-        PnInsert(ref t, ref cols, ref src, ref oc) => emit_insert(st, t, cols, src, oc),
+        PnInsert(ref t, ref cols, ref src, ref oc) => emit_insert(st, t, cols, src.as_ref(), oc),
         PnDelete(ref t, cid, ref pred) => emit_delete(st, t, cid, pred),
         PnUpdate(ref t, cid, n_cols, ref asgns, ref pred) =>
             emit_update(st, t, cid, n_cols, asgns, pred),
@@ -317,7 +317,7 @@ fn emit_project(
             PnTableScan(ref _t, cid, n_cols) => {
                 return emit_aggregate_scan(st, cid, n_cols, cols, false, &ELit(LNull));
             }
-            PnFilter(ref gg, ref pred) => match gg {
+            PnFilter(ref gg, ref pred) => match gg.as_ref() {
                 PnTableScan(ref _t, cid, n_cols) => {
                     return emit_aggregate_scan(st, cid, n_cols, cols, true, pred);
                 }
@@ -331,7 +331,7 @@ fn emit_project(
         PnNestedLoopJoin(ref lt, lc, ln, ref rt, rc, rn, ref on, left_outer) => {
             return emit_join_with_project(st, lt, lc, ln, rt, rc, rn, on, cols, false, &ELit(LNull), left_outer);
         }
-        PnFilter(ref grand, ref pred) => match grand {
+        PnFilter(ref grand, ref pred) => match grand.as_ref() {
             PnNestedLoopJoin(ref lt, lc, ln, ref rt, rc, rn, ref on, left_outer) => {
                 return emit_join_with_project(st, lt, lc, ln, rt, rc, rn, on, cols, true, pred, left_outer);
             }
@@ -349,7 +349,7 @@ fn emit_project(
     // Filter-over-TableScan: emit scan + filter-skip + project inside.
     match child {
         PnFilter(ref grandchild, ref pred) => {
-            match grandchild {
+            match grandchild.as_ref() {
                 PnTableScan(ref t, cid, n_cols) => {
                     return emit_scan_with_filter_project(st, t, cid, n_cols, pred, cols);
                 }
@@ -421,7 +421,7 @@ fn emit_scan_with_project(
     let proj_start = st.regs.alloc_n(project_cols.len());
     let mut i: Int = 0;
     while i < project_cols.len() {
-        match emit_expr(st, &project_cols[i].expr, proj_start + i) {
+        match emit_expr(st, project_cols[i].expression(), proj_start + i) {
             Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
         }
         i = i + 1;
@@ -466,7 +466,7 @@ fn emit_scan_with_filter_project(
     let proj_start = st.regs.alloc_n(project_cols.len());
     let mut i: Int = 0;
     while i < project_cols.len() {
-        match emit_expr(st, &project_cols[i].expr, proj_start + i) {
+        match emit_expr(st, project_cols[i].expression(), proj_start + i) {
             Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
         }
         i = i + 1;
@@ -883,7 +883,7 @@ fn emit_join_with_project(
     let proj_start = st.regs.alloc_n(n_proj);
     let mut i: Int = 0;
     while i < n_proj {
-        match emit_expr(st, &project_cols[i].expr, proj_start + i) {
+        match emit_expr(st, project_cols[i].expression(), proj_start + i) {
             Result.Ok(_)  => {}, Result.Err(err) => { return Result.Err(err); }
         }
         i = i + 1;
@@ -918,7 +918,7 @@ fn emit_join_with_project(
         let nproj_start2 = st.regs.alloc_n(n_proj);
         let mut k: Int = 0;
         while k < n_proj {
-            match emit_expr(st, &project_cols[k].expr, nproj_start2 + k) {
+            match emit_expr(st, project_cols[k].expression(), nproj_start2 + k) {
                 Result.Ok(_)  => {}, Result.Err(err) => { return Result.Err(err); }
             }
             k = k + 1;
@@ -994,7 +994,7 @@ fn all_aggregates(cols: &List<PlanColumn>) -> Bool {
     if cols.len() == 0 { return false; }
     let mut i: Int = 0;
     while i < cols.len() {
-        if !is_aggregate_call(&cols[i].expr) { return false; }
+        if !is_aggregate_call(cols[i].expression()) { return false; }
         i = i + 1;
     }
     true
@@ -1017,7 +1017,7 @@ fn emit_aggregate_scan(
     let mut avg_count_regs: List<Int> = List.new();
     let mut i: Int = 0;
     while i < n_proj {
-        let kind = match cols[i].expr {
+        let kind = match cols[i].expression() {
             EFunc(ref name, _, _) => agg_kind_for_name(name),
             _ => -1,
         };
@@ -1076,7 +1076,7 @@ fn emit_aggregate_scan(
     // Per-row AggStep.
     let mut k: Int = 0;
     while k < n_proj {
-        let (kind, n_args, arg_reg) = match cols[k].expr {
+        let (kind, n_args, arg_reg) = match cols[k].expression() {
             EFunc(ref name, ref args, _) => {
                 let kind_v = agg_kind_for_name(name);
                 if args.len() == 0 {
@@ -1115,7 +1115,7 @@ fn emit_aggregate_scan(
     // Finalize.
     let mut f: Int = 0;
     while f < n_proj {
-        let kind = match cols[f].expr {
+        let kind = match cols[f].expression() {
             EFunc(ref name, _, _) => agg_kind_for_name(name),
             _ => -1,
         };
@@ -1202,7 +1202,7 @@ fn emit_having_expr(
         ELit(ref lit) => emit_literal(st, lit, dst),
         EUnary(op, ref inner) => {
             let src = st.regs.alloc();
-            match emit_having_expr(st, inner, src, group_exprs, prev_key_start, projection, agg_kind_for_slot, acc_start) {
+            match emit_having_expr(st, inner.as_ref(), src, group_exprs, prev_key_start, projection, agg_kind_for_slot, acc_start) {
                 Result.Ok(_)  => {}, Result.Err(er) => { return Result.Err(er); }
             }
             match op {
@@ -1236,10 +1236,10 @@ fn emit_having_expr(
         EBinary(op, ref a, ref b) => {
             let ra = st.regs.alloc();
             let rb = st.regs.alloc();
-            match emit_having_expr(st, a, ra, group_exprs, prev_key_start, projection, agg_kind_for_slot, acc_start) {
+            match emit_having_expr(st, a.as_ref(), ra, group_exprs, prev_key_start, projection, agg_kind_for_slot, acc_start) {
                 Result.Ok(_)  => {}, Result.Err(er) => { return Result.Err(er); }
             }
-            match emit_having_expr(st, b, rb, group_exprs, prev_key_start, projection, agg_kind_for_slot, acc_start) {
+            match emit_having_expr(st, b.as_ref(), rb, group_exprs, prev_key_start, projection, agg_kind_for_slot, acc_start) {
                 Result.Ok(_)  => {}, Result.Err(er) => { return Result.Err(er); }
             }
             match op {
@@ -1351,7 +1351,7 @@ fn emit_having_expr(
             let mut found: Int = -1;
             let mut i: Int = 0;
             while i < projection.len() {
-                if agg_kind_for_slot[i] >= 0 && expr_equals(e, &projection[i].expr) {
+                if agg_kind_for_slot[i] >= 0 && expr_equals(e, projection[i].expression()) {
                     found = i;
                     break;
                 }
@@ -1388,23 +1388,14 @@ fn emit_group_by(
 ) -> Result<(), CodegenError> {
     // HAVING is emitted in the flush path — see emit_having_expr below.
 
-    // Resolve source into (src_cid, src_n_cols, has_filter, filter_pred).
-    let mut src_cid: Int = 0;
-    let mut src_n_cols: Int = 0;
-    let mut has_filter: Bool = false;
-    let mut filter_pred_clone: Expr = ELit(LNull);
-    match source {
-        PnTableScan(ref _t, cid, n) => { src_cid = cid; src_n_cols = n; }
-        PnFilter(ref grand, ref pred) => match grand {
-            PnTableScan(ref _t, cid, n) => {
-                src_cid = cid; src_n_cols = n;
-                has_filter = true;
-                filter_pred_clone = clone_expr_local(pred);
-            }
+    let (src_cid, src_n_cols, filter_pred) = match source {
+        PnTableScan(_, cid, n) => (cid, n, Maybe.None),
+        PnFilter(ref grand, ref pred) => match grand.as_ref() {
+            PnTableScan(_, cid, n) => (cid, n, Maybe.Some(pred)),
             _ => { return Result.Err(unsupported("GROUP BY source must be a TableScan".clone())); }
         },
         _ => { return Result.Err(unsupported("GROUP BY source must be a TableScan".clone())); }
-    }
+    };
 
     let n_keys = group_exprs.len();
     if n_keys == 0 {
@@ -1418,10 +1409,9 @@ fn emit_group_by(
     let mut agg_kind_for_slot: List<Int> = List.new();      // only filled for aggregate slots
     let mut agg_arg_buffer_idx: List<Int> = List.new();     // buffer column of the arg, or -1
     let mut buffer_arg_count: Int = 0;
-    let mut arg_exprs: List<Expr> = List.new();
     let mut i: Int = 0;
     while i < n_proj {
-        match projection[i].expr {
+        match projection[i].expression() {
             EFunc(ref name, ref args, _) => {
                 let kv = agg_kind_for_name(name);
                 if kv < 0 {
@@ -1431,14 +1421,13 @@ fn emit_group_by(
                 agg_kind_for_slot.push(kv);
                 if args.len() > 0 {
                     agg_arg_buffer_idx.push(n_keys + buffer_arg_count);
-                    arg_exprs.push(clone_expr_local(&args[0]));
                     buffer_arg_count = buffer_arg_count + 1;
                 } else {
                     agg_arg_buffer_idx.push(-1);
                 }
             }
             _ => {
-                let gk = find_group_key_index(&projection[i].expr, group_exprs);
+                let gk = find_group_key_index(projection[i].expression(), group_exprs);
                 if gk < 0 {
                     return Result.Err(unsupported("GROUP BY: non-aggregate projection must be in GROUP BY".clone()));
                 }
@@ -1463,9 +1452,9 @@ fn emit_group_by(
     let scan_loop_top = st.program.instruction_count();
     let mut scan_skip_patch: Int = -1;
     let mut scan_skip_reg: Int = -1;
-    if has_filter {
+    if let Maybe.Some(pred) = filter_pred {
         let pr = st.regs.alloc();
-        match emit_expr(st, &filter_pred_clone, pr) {
+        match emit_expr(st, pred, pr) {
             Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
         }
         scan_skip_patch = st.program.emit(IfNot(pr, 0));
@@ -1479,12 +1468,14 @@ fn emit_group_by(
         }
         gk = gk + 1;
     }
-    let mut ap: Int = 0;
-    while ap < arg_exprs.len() {
-        match emit_expr(st, &arg_exprs[ap], scratch + n_keys + ap) {
-            Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
+    let mut arg_reg = scratch + n_keys;
+    for column in projection.iter() {
+        if let EFunc(_, ref args, _) = column.expression() && args.len() > 0 {
+            match emit_expr(st, &args[0], arg_reg) {
+                Result.Ok(_) => {}, Result.Err(err) => { return Result.Err(err); }
+            }
+            arg_reg = arg_reg + 1;
         }
-        ap = ap + 1;
     }
     let key_reg = st.regs.alloc();
     let _ = st.program.emit(NewRowid(sid, key_reg));
@@ -1746,41 +1737,6 @@ fn emit_group_project(
     }
 }
 
-// Local copy to avoid a cross-module import dance.
-fn clone_expr_local(e: &Expr) -> Expr {
-    match e {
-        ELit(ref l) => ELit(clone_literal_local(l)),
-        EColumnRef(a, b) => EColumnRef(a, b),
-        EColumn(ref t, ref n) => EColumn(TableRef { schema: t.schema.clone(), name: t.name.clone(), alias: t.alias.clone() }, n.clone()),
-        EVar(ref s) => EVar(s.clone()),
-        EPositional(i) => EPositional(i),
-        EFunc(ref name, ref args, d) => {
-            let mut out_args: List<Expr> = List.new();
-            let mut i: Int = 0;
-            while i < args.len() {
-                out_args.push(clone_expr_local(&args[i]));
-                i = i + 1;
-            }
-            EFunc(name.clone(), out_args, d)
-        }
-        EBinary(op, ref a, ref b) => EBinary(op, Heap.new(clone_expr_local(a)), Heap.new(clone_expr_local(b))),
-        EUnary(op, ref inner) => EUnary(op, Heap.new(clone_expr_local(inner))),
-        _ => ELit(LNull),
-    }
-}
-
-fn clone_literal_local(l: &SqlLiteral) -> SqlLiteral {
-    match l {
-        LInt(x)  => LInt(x),
-        LReal(x) => LReal(x),
-        LText(ref s) => LText(s.clone()),
-        LTrue    => LTrue,
-        LFalse   => LFalse,
-        LNull    => LNull,
-        _ => LNull,
-    }
-}
-
 // -----------------------------------------------------------------------------
 // DISTINCT (materialise + sort-by-all + dedup)
 // -----------------------------------------------------------------------------
@@ -1792,10 +1748,10 @@ fn emit_distinct(
 ) -> Result<(), CodegenError> {
     match child {
         PnProject(ref grand, ref proj_cols) => {
-            match grand {
+            match grand.as_ref() {
                 PnTableScan(ref _t, cid, n) =>
                     emit_distinct_pipeline(st, cid, n, proj_cols, false, &ELit(LNull)),
-                PnFilter(ref gg, ref pred) => match gg {
+                PnFilter(ref gg, ref pred) => match gg.as_ref() {
                     PnTableScan(ref _t, cid, n) =>
                         emit_distinct_pipeline(st, cid, n, proj_cols, true, pred),
                     _ => Result.Err(unsupported("DISTINCT over non-TableScan child pending".clone())),
@@ -1845,7 +1801,7 @@ fn emit_distinct_pipeline(
     let scratch = st.regs.alloc_n(n_proj);
     let mut p: Int = 0;
     while p < n_proj {
-        match emit_expr(st, &proj_cols[p].expr, scratch + p) {
+        match emit_expr(st, proj_cols[p].expression(), scratch + p) {
             Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
         }
         p = p + 1;
@@ -1927,10 +1883,10 @@ fn emit_sort(
     //  PnProject(PnFilter(PnTableScan), cols) — SELECT … FROM t WHERE … ORDER BY …
     match child {
         PnProject(ref grand, ref proj_cols) => {
-            match grand {
+            match grand.as_ref() {
                 PnTableScan(ref _t, cid, n) =>
                     emit_sort_pipeline(st, cid, n, proj_cols, terms, false, &ELit(LNull)),
-                PnFilter(ref gg, ref pred) => match gg {
+                PnFilter(ref gg, ref pred) => match gg.as_ref() {
                     PnTableScan(ref _t, cid, n) =>
                         emit_sort_pipeline(st, cid, n, proj_cols, terms, true, pred),
                     _ => Result.Err(unsupported("ORDER BY over non-TableScan child pending".clone())),
@@ -1990,7 +1946,7 @@ fn emit_sort_pipeline(
     }
     let mut p: Int = 0;
     while p < n_proj {
-        match emit_expr(st, &proj_cols[p].expr, scratch_start + n_keys + p) {
+        match emit_expr(st, proj_cols[p].expression(), scratch_start + n_keys + p) {
             Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
         }
         p = p + 1;
@@ -2114,7 +2070,7 @@ fn eval_int_const(e: &Expr) -> Maybe<Int> {
             LInt(i) => Maybe.Some(i as Int),
             _ => Maybe.None,
         },
-        EUnary(op, ref inner) => match eval_int_const(inner) {
+        EUnary(op, ref inner) => match eval_int_const(inner.as_ref()) {
             Maybe.Some(v) => match op {
                 UNeg    => Maybe.Some(0 - v),
                 UPlus   => Maybe.Some(v),
@@ -2123,7 +2079,7 @@ fn eval_int_const(e: &Expr) -> Maybe<Int> {
             },
             Maybe.None => Maybe.None,
         },
-        EBinary(op, ref a, ref b) => match (eval_int_const(a), eval_int_const(b)) {
+        EBinary(op, ref a, ref b) => match (eval_int_const(a.as_ref()), eval_int_const(b.as_ref())) {
             (Maybe.Some(x), Maybe.Some(y)) => match op {
                 BAdd => Maybe.Some(x + y),
                 BSub => Maybe.Some(x - y),
@@ -2477,7 +2433,7 @@ fn emit_transaction(st: &mut CgState, action: &TxAction) -> Result<(), CodegenEr
         TxBegin => { let _ = st.program.emit(Transaction(0)); Result.Ok(()) }
         TxCommit => { let _ = st.program.emit(Commit); Result.Ok(()) }
         TxRollback(ref sp) => {
-            match sp {
+            match sp.as_ref() {
                 Maybe.Some(ref _name) => {
                     // Rollback to savepoint — opcode takes a constant
                     // pool index; v1 emits plain RollbackOp(0) until
@@ -2508,8 +2464,8 @@ fn emit_pragma(st: &mut CgState, _name: &Text, _value: &Maybe<Expr>) -> Result<(
 public fn emit_expr(st: &mut CgState, e: &Expr, dst: Int) -> Result<(), CodegenError> {
     match e {
         ELit(ref lit) => emit_literal(st, lit, dst),
-        EUnary(op, ref inner) => emit_unary(st, op, inner, dst),
-        EBinary(op, ref a, ref b) => emit_binary(st, op, a, b, dst),
+        EUnary(op, ref inner) => emit_unary(st, op, inner.as_ref(), dst),
+        EBinary(op, ref a, ref b) => emit_binary(st, op, a.as_ref(), b.as_ref(), dst),
         EVar(ref name) => {
             // Named parameter `:name` / `@name` / `$name` — parser
             // strips the sigil before reaching codegen. Intern the
@@ -2532,17 +2488,17 @@ public fn emit_expr(st: &mut CgState, e: &Expr, dst: Int) -> Result<(), CodegenE
         EFunc(ref name, ref args, _) => emit_scalar_call(st, name, args, dst),
         ECase(ref scrut_opt, ref arms, ref else_opt) =>
             emit_case(st, scrut_opt, arms, else_opt, dst),
-        EIn(ref x, ref xs, neg) => emit_in_list(st, x, xs, neg, dst),
-        EBetween(ref x, ref lo, ref hi, neg) => emit_between(st, x, lo, hi, neg, dst),
-        ELike(ref x, ref pat, ref escape, neg) => emit_like(st, x, pat, escape, neg, dst),
+        EIn(ref x, ref xs, neg) => emit_in_list(st, x.as_ref(), xs, neg, dst),
+        EBetween(ref x, ref lo, ref hi, neg) => emit_between(st, x.as_ref(), lo.as_ref(), hi.as_ref(), neg, dst),
+        ELike(ref x, ref pat, ref escape, neg) => emit_like(st, x.as_ref(), pat.as_ref(), escape, neg, dst),
         ENullIf(ref a, ref b) => {
             let ar = st.regs.alloc();
             let br = st.regs.alloc();
-            match emit_expr(st, a, ar) {
-                Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
+            match emit_expr(st, a.as_ref(), ar) {
+                Result.Ok(_)  => {}, Result.Err(err) => { return Result.Err(err); }
             }
-            match emit_expr(st, b, br) {
-                Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
+            match emit_expr(st, b.as_ref(), br) {
+                Result.Ok(_)  => {}, Result.Err(err) => { return Result.Err(err); }
             }
             let _ = st.program.emit(ScalarFn(6, 2, ar, dst));
             Result.Ok(())
@@ -2556,7 +2512,7 @@ public fn emit_expr(st: &mut CgState, e: &Expr, dst: Int) -> Result<(), CodegenE
             let mut i: Int = 0;
             while i < xs.len() {
                 match emit_expr(st, &xs[i], start + i) {
-                    Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
+                    Result.Ok(_)  => {}, Result.Err(err) => { return Result.Err(err); }
                 }
                 i = i + 1;
             }
@@ -2565,8 +2521,8 @@ public fn emit_expr(st: &mut CgState, e: &Expr, dst: Int) -> Result<(), CodegenE
         }
         ECast(ref inner, ref target_ty) => {
             let src = st.regs.alloc();
-            match emit_expr(st, inner, src) {
-                Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
+            match emit_expr(st, inner.as_ref(), src) {
+                Result.Ok(_)  => {}, Result.Err(err) => { return Result.Err(err); }
             }
             let kind = cast_target_kind(target_ty);
             if kind < 0 {
@@ -2594,7 +2550,7 @@ fn emit_case(
     match scrut {
         Maybe.Some(ref s) => {
             let r = st.regs.alloc();
-            match emit_expr(st, s, r) {
+            match emit_expr(st, s.as_ref(), r) {
                 Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
             }
             scrut_reg = r;
@@ -2647,7 +2603,7 @@ fn emit_case(
     // ELSE path (only reached if no arm fired).
     match else_ {
         Maybe.Some(ref e) => {
-            match emit_expr(st, e, dst) {
+            match emit_expr(st, e.as_ref(), dst) {
                 Result.Ok(_)  => {}, Result.Err(er) => { return Result.Err(er); }
             }
         }
@@ -2810,11 +2766,13 @@ fn emit_scalar_call(
     };
     // Parser-time arity check falls straight out of the catalogue.
     let ar = registry.arity_of(&sk);
-    if n_args < ar.min {
-        return Result.Err(unsupported("too few arguments to scalar function".clone()));
-    }
-    if ar.max >= 0 && n_args > ar.max {
-        return Result.Err(unsupported("too many arguments to scalar function".clone()));
+    if !registry.arity_accepts(&ar, n_args) {
+        let message = if n_args < ar.minimum() {
+            "too few arguments to scalar function".clone()
+        } else {
+            "too many arguments to scalar function".clone()
+        };
+        return Result.Err(unsupported(message));
     }
     let kind = registry.kind_code(&sk);
     // Evaluate every arg into a contiguous register window.
@@ -3135,20 +3093,18 @@ public fn codegen_annotated(
 ///      and any future additions to emit_plan automatically apply.
 fn emit_annotated(st: &mut CgState, ann: &CostAnnotatedPlan) -> Result<(), CodegenError> {
     // Project(Filter(TableScan, pred), cols) with seek_plan on the
-    // wrapped Filter.  Use the same `&**heap` deref pattern that
-    // cost_annotated.vr uses for borrowing through Heap fields —
-    // Verum's affine analyser approves it.
-    let outer_node: &PlanNode = &**(&ann.node);
+    // wrapped Filter.
+    let outer_node: &PlanNode = ann.plan_node();
     match outer_node {
         PnProject(_, ref cols) => {
-            if ann.children.len() == 1 {
-                let inner = &ann.children[0];
-                let inner_node: &PlanNode = &**(&inner.node);
+            if ann.children().len() == 1 {
+                let inner = &ann.children()[0];
+                let inner_node: &PlanNode = inner.plan_node();
                 match inner_node {
                     PnFilter(_, _) => {
-                        match &inner.seek_plan {
+                        match inner.seek_plan() {
                             Maybe.Some(ref pref) => {
-                                if access_method_is_actionable(&pref.method) {
+                                if access_method_is_actionable(pref.access_method()) {
                                     return emit_annotated_project_seek(st, inner_node, cols, pref);
                                 }
                             }
@@ -3162,9 +3118,9 @@ fn emit_annotated(st: &mut CgState, ann: &CostAnnotatedPlan) -> Result<(), Codeg
         // Bare Filter(TableScan, pred) with seek_plan — `SELECT *` /
         // bare-filter shape (rare in practice but supported).
         PnFilter(_, _) => {
-            match &ann.seek_plan {
+            match ann.seek_plan() {
                 Maybe.Some(ref pref) => {
-                    if access_method_is_actionable(&pref.method) {
+                    if access_method_is_actionable(pref.access_method()) {
                         return emit_annotated_filter_seek(st, outer_node, pref);
                     }
                 }
@@ -3213,7 +3169,7 @@ fn emit_annotated_project_seek(
             let scan_node = &**child;
             match scan_node {
                 PnTableScan(ref _t, cid, n_cols) => {
-                    match &p.method {
+                    match p.access_method() {
                         AmRowidLookup => {
                             return emit_rowid_lookup_projected(st, cid, n_cols, p, cols);
                         }
@@ -3249,7 +3205,7 @@ fn emit_annotated_filter_seek(
             let scan_node = &**child;
             match scan_node {
                 PnTableScan(ref _t, cid, n_cols) => {
-                    match &p.method {
+                    match p.access_method() {
                         AmRowidLookup => {
                             return emit_rowid_lookup_bare(st, cid, n_cols, p);
                         }
@@ -3284,9 +3240,9 @@ fn emit_rowid_seek_prologue(
     n_cols: Int,
     p: &AccessPlan,
 ) -> Result<(Int, Int, Int, Int, Int), CodegenError> {
-    if p.seek_keys.len() != 1 {
-        let n = p.seek_keys.len();
-        return Result.Err(InvalidPlan(f"rowid lookup expected 1 seek key, got {n}".as_str().to_owned()));
+    if p.seek_keys().len() != 1 {
+        let n = p.seek_keys().len();
+        return Result.Err(InvalidPlan(f"rowid lookup expected 1 seek key, got {n}"));
     }
     if cursor_id >= st.program.cursor_count() {
         let _ = st.program.declare_cursor(CkTable, 0, n_cols);
@@ -3294,7 +3250,7 @@ fn emit_rowid_seek_prologue(
     let _ = st.program.emit(OpenRead(cursor_id, 0, n_cols));
 
     let key_reg = st.regs.alloc();
-    match emit_expr(st, &p.seek_keys[0], key_reg) {
+    match emit_expr(st, &p.seek_keys()[0], key_reg) {
         Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
     }
 
@@ -3305,7 +3261,7 @@ fn emit_rowid_seek_prologue(
 
     // Optional residual predicate.
     let mut residual_skip_idx: Int = -1;
-    match &p.residual_predicate {
+    match p.residual_predicate() {
         Maybe.Some(ref residual) => {
             let pr = st.regs.alloc();
             match emit_expr(st, residual, pr) {
@@ -3379,7 +3335,7 @@ fn emit_rowid_lookup_projected(
     let proj_start = st.regs.alloc_n(cols.len());
     let mut i: Int = 0;
     while i < cols.len() {
-        match emit_expr(st, &cols[i].expr, proj_start + i) {
+        match emit_expr(st, cols[i].expression(), proj_start + i) {
             Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
         }
         i = i + 1;
@@ -3471,7 +3427,7 @@ fn emit_index_seek_projected(
     let proj_start = st.regs.alloc_n(cols.len());
     let mut i: Int = 0;
     while i < cols.len() {
-        match emit_expr(st, &cols[i].expr, proj_start + i) {
+        match emit_expr(st, cols[i].expression(), proj_start + i) {
             Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
         }
         i = i + 1;
@@ -3538,7 +3494,7 @@ fn emit_index_seek_prologue(
     n_cols: Int,
     p: &AccessPlan,
 ) -> Result<IndexSeekPrologue, CodegenError> {
-    let n_keys = p.seek_keys.len();
+    let n_keys = p.seek_keys().len();
     if n_keys < 1 {
         return Result.Err(InvalidPlan("AmIndexSeek expected ≥1 seek key".clone()));
     }
@@ -3549,11 +3505,11 @@ fn emit_index_seek_prologue(
         let _ = st.program.declare_cursor(CkTable, 0, n_cols);
     }
     if idx_cur >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkIndex, p.index_root_page, n_keys + 1);
+        let _ = st.program.declare_cursor(CkIndex, p.index_root_page(), n_keys + 1);
     }
 
     let _ = st.program.emit(OpenRead(t_cur, 0, n_cols));
-    let _ = st.program.emit(OpenIndex(idx_cur, p.index_root_page, n_keys + 1));
+    let _ = st.program.emit(OpenIndex(idx_cur, p.index_root_page(), n_keys + 1));
 
     // Materialise seek key(s).  Allocates n_keys consecutive
     // registers; emits one expr per key in index-column order.
@@ -3562,7 +3518,7 @@ fn emit_index_seek_prologue(
     let key_reg = st.regs.alloc_n(n_keys);
     let mut k: Int = 0;
     while k < n_keys {
-        match emit_expr(st, &p.seek_keys[k], key_reg + k) {
+        match emit_expr(st, &p.seek_keys()[k], key_reg + k) {
             Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
         }
         k = k + 1;
@@ -3688,7 +3644,7 @@ fn emit_index_range_scan_projected(
     let proj_start = st.regs.alloc_n(cols.len());
     let mut i: Int = 0;
     while i < cols.len() {
-        match emit_expr(st, &cols[i].expr, proj_start + i) {
+        match emit_expr(st, cols[i].expression(), proj_start + i) {
             Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
         }
         i = i + 1;
@@ -3738,19 +3694,19 @@ fn emit_range_scan_prologue(
         let _ = st.program.declare_cursor(CkTable, 0, n_cols);
     }
     if idx_cur >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkIndex, p.index_root_page, 2);
+        let _ = st.program.declare_cursor(CkIndex, p.index_root_page(), 2);
     }
     let _ = st.program.emit(OpenRead(t_cur, 0, n_cols));
-    let _ = st.program.emit(OpenIndex(idx_cur, p.index_root_page, 2));
+    let _ = st.program.emit(OpenIndex(idx_cur, p.index_root_page(), 2));
 
     // Emit start key from seek_keys (when present) OR from
     // range_upper's "open below" form.  Foundation pass: assume
     // single-key prefix; multi-key range needs extra
     // serialisation that lands in #162.
     let start_reg = st.regs.alloc();
-    let n_eq = p.seek_keys.len();
+    let n_eq = p.seek_keys().len();
     if n_eq >= 1 {
-        match emit_expr(st, &p.seek_keys[0], start_reg) {
+        match emit_expr(st, &p.seek_keys()[0], start_reg) {
             Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
         }
     } else {
@@ -3766,10 +3722,10 @@ fn emit_range_scan_prologue(
     let mut end_reg: Int = -1;
     let mut end_check_idx: Int = -1;
     let mut end_op: RangeOp = RoLt;  // sentinel when no bound; epilogue gates on end_check_idx
-    match &p.range_upper {
+    match p.range_upper() {
         Maybe.Some(bound) => {
             let er = st.regs.alloc();
-            match emit_expr(st, &**(&bound.value), er) {
+            match emit_expr(st, bound.expression(), er) {
                 Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
             }
             end_reg = er;
@@ -3781,14 +3737,14 @@ fn emit_range_scan_prologue(
             // jump-target patch can re-emit the SAME opcode kind
             // (#166 — pre-fix the patch always emitted IdxGT,
             // silently degrading RoLt/RoGt/RoGe queries).
-            let op_idx: Int = match &bound.op {
+            let op_idx: Int = match bound.operator() {
                 RoLt => st.program.emit(IdxGE(idx_cur, 0, end_reg, 1)),
                 RoLe => st.program.emit(IdxGT(idx_cur, 0, end_reg, 1)),
                 RoGt => st.program.emit(IdxLE(idx_cur, 0, end_reg, 1)),
                 RoGe => st.program.emit(IdxLT(idx_cur, 0, end_reg, 1)),
             };
             end_check_idx = op_idx;
-            end_op = *(&bound.op);
+            end_op = *bound.operator();
         }
         Maybe.None => {},
     }
@@ -3939,7 +3895,7 @@ fn emit_covering_prologue(
     cursor_id: Int,
     p: &AccessPlan,
 ) -> Result<CoveringScanPrologue, CodegenError> {
-    let n_keys = p.seek_keys.len();
+    let n_keys = p.seek_keys().len();
     if n_keys < 1 {
         return Result.Err(InvalidPlan("AmCoveringIndexScan expected ≥1 seek key".clone()));
     }
@@ -3950,14 +3906,14 @@ fn emit_covering_prologue(
     // same shape.
     let idx_cur = cursor_id;
     if idx_cur >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkIndex, p.index_root_page, n_keys + 1);
+        let _ = st.program.declare_cursor(CkIndex, p.index_root_page(), n_keys + 1);
     }
-    let _ = st.program.emit(OpenIndex(idx_cur, p.index_root_page, n_keys + 1));
+    let _ = st.program.emit(OpenIndex(idx_cur, p.index_root_page(), n_keys + 1));
 
     let key_reg = st.regs.alloc_n(n_keys);
     let mut k: Int = 0;
     while k < n_keys {
-        match emit_expr(st, &p.seek_keys[k], key_reg + k) {
+        match emit_expr(st, &p.seek_keys()[k], key_reg + k) {
             Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
         }
         k = k + 1;

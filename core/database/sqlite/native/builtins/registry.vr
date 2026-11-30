@@ -424,6 +424,10 @@ public type Arity is {
     max: Int,
 };
 
+implement Arity {
+    public(in core.database.sqlite.native) fn minimum(&self) -> Int { self.min }
+}
+
 public fn arity_unbounded(min_args: Int) -> Arity {
     Arity { min: min_args, max: -1 }
 }

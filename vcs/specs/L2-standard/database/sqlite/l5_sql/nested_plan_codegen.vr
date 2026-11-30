@@ -1,0 +1,36 @@
+// @test: typecheck-pass
+// @level: L2
+// @tier: 0
+// @description: A borrowed projection carries its VALUES row through public SQL code generation.
+
+module traversal_sql_client;
+mount core.base.memory.Heap;
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l5_sql.ast.{Expr, SqlLiteral};
+mount core.database.sqlite.native.l5_sql.planner.{PlanNode, PlanColumn};
+mount core.database.sqlite.native.l5_sql.codegen.codegen;
+mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
+
+fn probe_nested_plan() -> Int {
+    let rows: List<List<Expr>> = [[Expr.ELit(SqlLiteral.LInt(7 as Int64))]];
+    let cols: List<PlanColumn> = List.new();
+    let plan = PlanNode.PnProject(Heap.new(PlanNode.PnValues(rows, 1)), cols);
+    match codegen(&plan, "VALUES (7)") {
+        Result.Err(_) => 0,
+        Result.Ok(program) => {
+            let integer = match program.get_opcode(0) {
+                Maybe.Some(Opcode.Integer(value, _)) => value == 7,
+                _ => false,
+            };
+            let row = match program.get_opcode(1) {
+                Maybe.Some(Opcode.ResultRow(_, count)) => count == 1,
+                _ => false,
+            };
+            if integer && row && program.instruction_count() == 3 { 1 } else { 0 }
+        },
+    }
+}
+
+fn main() { assert(probe_nested_plan() == 1); }
