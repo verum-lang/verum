@@ -9838,7 +9838,14 @@ impl ProtocolChecker {
     /// guard itself turns a type error into a silently wrong value, so
     /// the two layers agree through this number.
     pub fn resolve_index_with_hops(&self, ty: &Type) -> Option<(IndexResolution, usize)> {
-        if let Some(direct) = self.resolve_index_direct(ty) {
+        self.resolve_index_application(ty, None)
+    }
+
+    /// The subscript selects the concrete Index<Key> application and its Output.
+    pub(crate) fn resolve_index_application(
+        &self, ty: &Type, key: Option<&Type>,
+    ) -> Option<(IndexResolution, usize)> {
+        if let Some(direct) = self.resolve_index_direct(ty, key) {
             return Some((direct, 0));
         }
         let mut cur = ty.clone();
@@ -9852,7 +9859,7 @@ impl ProtocolChecker {
                 hops += 1;
             }
             let target = self.deref_target(&cur)?;
-            if let Some(found) = self.resolve_index_direct(&target) {
+            if let Some(found) = self.resolve_index_direct(&target, key) {
                 return Some((found, hops));
             }
             cur = target;
@@ -9860,7 +9867,7 @@ impl ProtocolChecker {
         None
     }
 
-    pub(crate) fn resolve_index_direct(&self, ty: &Type) -> Option<IndexResolution> {
+    pub(crate) fn resolve_index_direct(&self, ty: &Type, key: Option<&Type>) -> Option<IndexResolution> {
         // Handle type variables
         if let Type::Var(_) = ty {
             return Some(IndexResolution {
@@ -9874,7 +9881,7 @@ impl ProtocolChecker {
             Type::Reference { inner, .. }
             | Type::CheckedReference { inner, .. }
             | Type::UnsafeReference { inner, .. } => {
-                return self.resolve_index_protocol(inner);
+                return self.resolve_index_application(inner, key).map(|(selected, _)| selected);
             }
             _ => {}
         }
@@ -9949,7 +9956,11 @@ impl ProtocolChecker {
         // =========================================================================
         // Try to resolve Index via registered protocol implementation.
         let index_path = self.operator_protocol_path(WellKnownProtocol::Index);
-        if let Some((implementation, substitution)) = self.find_impl_with_substitution(ty, &index_path) {
+        let selected = match key {
+            Some(key) => self.find_impl_for_instantiation(ty, &index_path, std::slice::from_ref(key)),
+            None => self.find_impl_with_substitution(ty, &index_path),
+        };
+        if let Some((implementation, substitution)) = selected {
             // The source protocol declares its key as an argument and Output
             // as an associated type. Both belong to the selected impl scope.
             let key = implementation.protocol_args.first()

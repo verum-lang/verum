@@ -2701,11 +2701,13 @@ impl TypeChecker {
                 let arr_result = self.synth_expr_for_field_access(arr)?;
                 // Resolve type variables before index protocol resolution
                 let resolved_arr_ty = self.unifier.apply(&arr_result.ty);
+                let key_result = self.synth_expr(index)?;
+                let key = self.unifier.apply(&key_result.ty);
                 let mut current = self.unwrap_reference_type(&resolved_arr_ty).clone();
                 let mut resolution_opt = None;
                 for _ in 0..=16 {
-                    self.load_source_index_methods(&current)?;
-                    if let Some(direct) = self.protocol_checker.read().resolve_index_direct(&current) {
+                    self.load_source_index_methods(&current, &key)?;
+                    if let Some(direct) = self.protocol_checker.read().resolve_index_direct(&current, Some(&key)) {
                         resolution_opt = Some(direct);
                         break;
                     }
@@ -2718,7 +2720,7 @@ impl TypeChecker {
                 match resolution_opt {
                     Some(resolution) => {
                         // Check the index has the appropriate type
-                        self.check_expr(index, &resolution.key)?;
+                        self.unifier.unify(&key, &resolution.key, index.span)?;
                         Ok(InferResult::new(resolution.output))
                     }
                     // Carries the span: this was a bare `TypeError::Other`,

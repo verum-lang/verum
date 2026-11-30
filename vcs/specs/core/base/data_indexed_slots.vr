@@ -1,0 +1,66 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+mount core.base.data.Data;
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+mount core.collections.map.Map;
+
+fn document() -> Data {
+    let values: List<Data> = [Data.Int(7), Data.Null, Data.Int(29)];
+    let mut fields: Map<Text, Data> = Map.new();
+    fields.insert("items", Data.Array(values));
+    fields.insert("flag", Data.Bool(true));
+    Data.Object(fields)
+}
+
+fn observe_slots() {
+    let d = document();
+    let array = match d.get("items") {
+        Maybe.Some(v) => v, Maybe.None => panic("items"),
+    };
+    match array.at(0) { Maybe.Some(v) => assert(*v is Data.Int(7)), Maybe.None => panic("first") };
+    match array.at(1) { Maybe.Some(v) => assert(*v is Data.Null), Maybe.None => panic("null") };
+    match array.at(2) { Maybe.Some(v) => assert(*v is Data.Int(29)), Maybe.None => panic("last") };
+    assert(array.at(-1) is Maybe.None);
+    assert(array.at(3) is Maybe.None);
+    assert(d.get("missing") is Maybe.None);
+    assert(d.at(0) is Maybe.None);
+    assert(array.get("0") is Maybe.None);
+}
+
+fn update_slot() {
+    let mut d = document();
+    match d.get_mut("items") {
+        Maybe.Some(arr) => match arr.at_mut(1) {
+            Maybe.Some(slot) => { *slot = Data.Int(89); }
+            Maybe.None => panic("missing item"),
+        },
+        Maybe.None => panic("missing array"),
+    };
+    match d.get("items") {
+        Maybe.Some(arr) => match arr.at(1) {
+            Maybe.Some(slot) => assert(*slot is Data.Int(89)),
+            Maybe.None => panic("lost item"),
+        },
+        Maybe.None => panic("lost array"),
+    };
+    assert(d.get_mut("missing") is Maybe.None);
+}
+
+fn required_slots() {
+    let root = document();
+    let first: &Data = &root["items"][0];
+    assert(*first is Data.Int(7));
+    assert(root["items"][1] is Data.Null);
+    assert(root["items"][2] is Data.Int(29));
+    assert(root["flag"] is Data.Bool(true));
+}
+
+fn main() {
+    observe_slots();
+    update_slot();
+    required_slots();
+}

@@ -584,3 +584,31 @@ fn explicit_rhs_and_nominal_bounds_keep_their_declared_subjects() {
         acceptance(&source, accepted);
     }
 }
+
+#[test]
+fn subscript_selects_its_protocol_application_by_key() {
+    let protocols = ("core.base.protocols", r#"
+        public type Index<K> is protocol {
+            type Output;
+            fn index(&self, key: K) -> &Self.Output;
+        };
+    "#);
+    let integer = "implement Index<Int> for Dual { type Output = Int; fn index(&self, key: Int) -> &Int { &self.number } }";
+    let text = "implement Index<Text> for Dual { type Output = Bool; fn index(&self, key: Text) -> &Bool { &self.flag } }";
+    for implementations in [format!("{integer} {text}"), format!("{text} {integer}")] {
+        let provider = format!(
+            "mount core.base.protocols.Index; public type Dual is {{ number: Int, flag: Bool }}; {implementations}"
+        );
+        let modules = [protocols, ("demo.dual", provider.as_str())];
+        for (body, accepted) in [
+            ("fn number(d: &Dual) -> &Int { &d[0] }", true),
+            ("fn flag(d: &Dual) -> Bool { d[\"enabled\"] }", true),
+            ("fn wrong_output(d: &Dual) -> Bool { d[0] }", false),
+            ("fn wrong_key(d: &Dual) -> Int { d[false] }", false),
+        ] {
+            let source = format!("mount demo.dual.Dual; {body}");
+            let found = errors(&source, &modules);
+            assert_eq!(found.is_empty(), accepted, "{source}: {found:#?}");
+        }
+    }
+}
