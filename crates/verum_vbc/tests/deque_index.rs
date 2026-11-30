@@ -128,6 +128,8 @@ fn probe_cloned_slots() -> Int {
     let first = 19;
     let second = 31;
     let mut queue: Deque<Entry> = Deque.with_capacity(2);
+    queue.push_back(Entry { source: &first, selected: &second, marker: -1 });
+    queue.pop_front();
     queue.push_back(Entry { source: &first, selected: &second, marker: 41 });
     queue.push_back(Entry { source: &second, selected: &first, marker: 73 });
     let copied = queue.to_list();
@@ -136,6 +138,13 @@ fn probe_cloned_slots() -> Int {
     let b = copied.index(1);
     if *a.source != first || *b.source != second { return 2; }
     if *a.selected != 41 || *b.selected != 73 || a.marker != 0 || b.marker != 0 { return 3; }
+    let suffix = queue.range(1, Int.MAX);
+    if suffix.len() != 1 || *suffix.index(0).selected != 73
+        || *suffix.index(0).source != second { return 4; }
+    let prefix = queue.range(Int.MIN, 1);
+    if prefix.len() != 1 || *prefix.index(0).selected != 41
+        || *prefix.index(0).source != first { return 5; }
+    if queue.range(Int.MAX, Int.MIN).len() != 0 || queue.range(1,1).len() != 0 { return 6; }
     73
 }
 "#;

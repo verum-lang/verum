@@ -746,13 +746,13 @@ implement<T> Deque<T> {
 
     /// Returns elements in the index range [from, to) as a new List.
     public fn range(&self, from: Int, to: Int) -> List<T> where T: Clone {
-        let mut result: List<T> = [];
         let actual_from = if from < 0 { 0 } else { from };
         let actual_to = if to > self.len { self.len } else { to };
+        if actual_from >= actual_to { return List.new(); }
+        let mut result: List<T> = List.with_capacity(actual_to - actual_from);
         let mut i = actual_from;
         while i < actual_to {
-            let phys = self.physical_index(i);
-            let item: &T = unsafe { deque_storage_ref(self, phys) };
+            let item: &T = self.index(i);
             result.push(item.clone());
             i = i + 1;
         }

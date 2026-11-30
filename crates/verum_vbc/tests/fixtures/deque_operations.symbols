@@ -2,7 +2,7 @@ collections/deque.vr Deque Deque<T>.new Deque<T>.with_capacity Deque<T>.try_with
 intrinsics/memory.vr null_ptr_mut ptr_offset ptr_offset_mut
 base/memory.vr AllocError null_ptr_mut dealloc
 intrinsics/runtime/mem_raw.vr memmove_addr load_byte store_byte load_i32
-collections/deque.vr Deque<T>.index Deque<T>.is_sorted Deque<T>.is_sorted_by Deque<T>.is_sorted_by_key Deque<T>.extract_if Deque<T>.extract_selected Deque<T>.to_list
+collections/deque.vr Deque<T>.index Deque<T>.is_sorted Deque<T>.is_sorted_by Deque<T>.is_sorted_by_key Deque<T>.extract_if Deque<T>.extract_selected Deque<T>.to_list Deque<T>.range
 base/primitives.vr Int.min Ord@Int.cmp
 base/protocols.vr Ord Ord#cmp
 base/ordering.vr Ordering
