@@ -1,6 +1,6 @@
 //! Resolve record and index projections against the declarations that own their storage.
 use super::*;
-use crate::types::TypeRef;
+use crate::types::{TypeDescriptor, TypeId, TypeRef};
 
 pub(in crate::codegen) enum DeclaredReceiverMethod<'a> {
     Function(&'a FunctionInfo, crate::types::TypeRef),
@@ -12,6 +12,15 @@ pub(super) struct ProjectionMethod {
     id: crate::module::FunctionId,
     witnesses: Vec<crate::types::TypeRef>,
     pub(super) result: crate::types::TypeRef,
+    index_implementation: Option<IndexImplementation>,
+}
+
+struct IndexImplementation {
+    source: verum_ast::source_implementation::AssociatedImplementationSource,
+    owner: TypeRef,
+    key: TypeRef,
+    protocol: TypeId,
+    index_protocol: TypeId,
 }
 
 enum ReceiverAdjustment {
@@ -276,15 +285,80 @@ impl VbcCodegen {
         method: &str,
         index: Option<&Expr>,
     ) -> Option<ProjectionMethod> {
-        use crate::types::TypeRef;
         // The nominal declaration selects the method even when an argument
         // is an associated type that the caller will supply at runtime.
         let owner_name = owner.base_type_id().and_then(|id| self.type_by_id(id))
             .and_then(|declaration| self.type_declaration_identity(declaration))
             .map(|name| name.into_string())
             .or_else(|| self.declaration_type_name(owner, 0))?;
+        let key = match index {
+            Some(index) => Some(self.projection_operand_declaration(index).or_else(|| {
+                Self::literal_default_type_name(index)
+                    .and_then(|name| self.semantic_type_in_current_scope(&name))
+            })?),
+            None => None,
+        };
+        if let Some(key) = &key
+            && let Some(indexed) = owner.base_type_id().and_then(|id| self.type_by_id(id))
+        {
+            let protocol_name = if method == "index_mut" {
+                "core.base.protocols.IndexMut"
+            } else {
+                "core.base.protocols.Index"
+            };
+            if let Some(protocol) = self.nominal_type_id_in_scope(protocol_name, "core.base.protocols")
+                && indexed.protocols.iter().any(|row| row.protocol.0 == protocol.0)
+            {
+                return self.protocol_index_method(indexed, owner, method, key, protocol);
+            }
+        }
         let name = self.registered_receiver_method(&owner_name, method)?;
         let info = self.ctx.lookup_qualified_function(&name)?;
+        self.bind_projection_method(info, name, owner, key.as_ref(), None)
+    }
+
+    fn protocol_index_method(
+        &self, indexed: &TypeDescriptor, owner: &TypeRef, method: &str, key: &TypeRef, protocol: TypeId,
+    ) -> Option<ProjectionMethod> {
+        // IndexMut inherits its Output from Index applied to the same key.
+        let index_protocol = self.nominal_type_id_in_scope("core.base.protocols.Index", "core.base.protocols")?;
+        let output = self.projected_index_output(owner, index_protocol, key)?;
+        let mut selected: Option<ProjectionMethod> = None;
+        for row in indexed.protocols.iter().filter(|row| row.protocol.0 == protocol.0) {
+            let application = row.application.as_ref()?;
+            let [formal_key] = application.arguments.as_slice() else { return None; };
+            for raw in &row.methods {
+                let id = crate::module::FunctionId(*raw);
+                let Some(declaration) = self.declared_callable_descriptors.get(&id) else { continue; };
+                let scope = declaration.source_definition.and_then(|source| source.implementation_scope);
+                if scope != Some(application.scope)
+                    || declaration.source_signature.as_ref().is_none_or(|source| source.name.as_str() != method)
+                {
+                    continue;
+                }
+                let info = self.ctx.lookup_function_by_id(id)?;
+                let name = self.declared_callable_name(id)?.into_string();
+                let Some(mut candidate) = self.bind_projection_method(
+                    info, name, owner, Some(key), Some((formal_key, &output)),
+                ) else { continue; };
+                if selected.as_ref().is_some_and(|previous| previous.id != id) { return None; }
+                candidate.index_implementation = Some(IndexImplementation {
+                    source: row.source_implementation.clone()?,
+                    owner: owner.clone(),
+                    key: key.clone(),
+                    protocol,
+                    index_protocol,
+                });
+                selected = Some(candidate);
+            }
+        }
+        selected
+    }
+
+    fn bind_projection_method(
+        &self, info: &FunctionInfo, name: String, owner: &TypeRef, key: Option<&TypeRef>,
+        application: Option<(&TypeRef, &TypeRef)>,
+    ) -> Option<ProjectionMethod> {
         let TypeRef::Function {
             params,
             return_type,
@@ -293,7 +367,7 @@ impl VbcCodegen {
         else {
             return None;
         };
-        if params.len() != 1 + usize::from(index.is_some()) {
+        if params.len() != 1 + usize::from(key.is_some()) {
             return None;
         }
         let TypeRef::Reference {
@@ -307,20 +381,26 @@ impl VbcCodegen {
         if !self.bind_source_declaration(formal_owner, owner, &mut bindings) {
             return None;
         }
-        if let Some(index) = index {
-            let actual = self.projection_operand_declaration(index).or_else(|| {
-                Self::literal_default_type_name(index)
-                    .and_then(|name| self.semantic_type_in_current_scope(&name))
-            })?;
-            if !self.bind_source_declaration(&params[1], &actual, &mut bindings) {
-                return None;
-            }
+        if let Some(key) = key
+            && (!self.bind_source_declaration(&params[1], key, &mut bindings)
+                || application.is_some_and(|(formal, _)| !self.bind_source_declaration(formal, key, &mut bindings)))
+        {
+            return None;
         }
         if !crate::codegen::constructor_types::fully_bound(return_type, &bindings) {
             return None;
         }
         let result = bindings.apply(return_type).ok()?;
-        let result = if index.is_some() {
+        let result = if let Some((_, output)) = application {
+            let TypeRef::Reference { inner, mutability, tier } = result else { return None; };
+            let is_output = matches!(inner.as_ref(),
+                TypeRef::AssociatedProjection { base, qualifier: None, assoc, args }
+                    if base.as_ref() == owner && assoc == "Output" && args.is_empty());
+            if !is_output && self.resolve_declared_associated_types(&inner)?.ne(output) {
+                return None;
+            }
+            TypeRef::Reference { inner: Box::new(output.clone()), mutability, tier }
+        } else if key.is_some() {
             self.resolve_declared_associated_types(&result)?
         } else {
             self.body_declaration_type(&result)?
@@ -328,6 +408,7 @@ impl VbcCodegen {
         Some(ProjectionMethod {
             name,
             id: info.id,
+            index_implementation: None,
             witnesses: info
                 .type_param_ids
                 .iter()
@@ -728,6 +809,23 @@ impl VbcCodegen {
                 if mutable { "mutable" } else { "read" },
             )), base.span)
         })?;
+        if let Some(method) = &projection.method
+            && let Some(implementation) = &method.index_implementation
+        {
+            let arguments = std::slice::from_ref(&implementation.key);
+            let mut remaining = crate::types::MAX_TYPE_REF_NODES;
+            let output = self.proven_protocol_member(
+                &implementation.owner, implementation.index_protocol, arguments, "Output", 0, &mut remaining,
+            );
+            let writable = implementation.protocol != implementation.index_protocol;
+            if output.is_none() || output != projection.element || (writable && self.proven_member_bounds(
+                &implementation.source, &implementation.owner, implementation.protocol, arguments,
+            )?.is_none()) {
+                return Err(CodegenError::with_span(CodegenErrorKind::TypeInference(
+                    "cannot index this receiver: the selected protocol application is not proven".into(),
+                ), base.span));
+            }
+        }
         let value = self.compile_projection_base(base, mutable)?;
         Ok((self.emit_receiver_adjustments(value, projection.adjustments, false), projection.method))
     }
