@@ -1,15 +1,14 @@
 // @test: typecheck-pass
 // @tier: 0
 // @level: L2
-// @tags: errors, backtrace, Backtrace, StackFrame, capture, DWARF, libunwind
+// @tags: errors, backtrace, Backtrace, StackFrame, capture
 // @timeout: 10000
 // @description: Pins the Backtrace.capture() API surface and StackFrame contract (#48).
 //
 // `Backtrace` holds a list of `StackFrame` values (innermost-first) and
 // exposes:
 //
-//   Backtrace.capture()              — capture the current call stack (returns empty
-//                                      backtrace when DWARF/libunwind not wired).
+//   Backtrace.capture()              — capture live VBC frames or an empty native trace.
 //   Backtrace.empty()                — construct an empty backtrace.
 //   Backtrace.from_frames(frames)    — construct from an explicit list.
 //   backtrace.frames()               — &List<StackFrame> view.
@@ -87,8 +86,6 @@ fn stackframe_struct_literal_typechecks() {
 // ── 4. Backtrace.capture() ────────────────────────────────────────────────────
 
 fn capture_returns_backtrace() {
-    // capture() always returns a Backtrace; may be empty when DWARF/libunwind
-    // is not wired (Tier 0 / typecheck-pass context).
     let bt: Backtrace = Backtrace.capture();
     // No assertion on content — only typecheck is required.
     let _ = bt.len();
@@ -101,8 +98,8 @@ fn frames_return_supports_len() {
         StackFrame.new(Text.from("f"), Text.from("f.vr"), 1, 1),
     ];
     let bt = Backtrace.from_frames(frames);
-    let view: &List<StackFrame> = bt.frames();
-    assert_eq(view.len(), 1);
+    let locations: &List<StackFrame> = bt.frames();
+    assert_eq(locations.len(), 1);
 }
 
 fn frames_can_be_iterated() {
