@@ -75,6 +75,7 @@ pub(super) fn resolve(
                         .get(caller)?
                         .receiving_cells
                         .get(&receipt.instruction)?
+                        .get(&target)?
                         .get(&index)?;
                     Some((*caller, source))
                 })

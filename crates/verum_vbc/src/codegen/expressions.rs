@@ -16953,7 +16953,13 @@ impl VbcCodegen {
             if let Some(type_args) = sidecar_args {
                 self.ctx.emit(Instruction::SetCallWitness { type_args });
             }
-            if bind_receiver && let Some(type_ref) = self.bound_receiver_declaration(receiver)
+            // An erased object retains its declared protocol even in an ordinary
+            // non-generic function. Both execution tiers use the same member
+            // table and the native switch gets the selected receiver ABI.
+            let object = receiver_result_declaration.as_ref().map(crate::receiver_methods::pointee)
+                .filter(|ty| dynamic.is_some() && matches!(ty, crate::types::TypeRef::Dynamic(_)));
+            if bind_receiver
+                && let Some(type_ref) = object.cloned().or_else(|| self.bound_receiver_declaration(receiver))
             {
                 if let Some(member) = &dynamic
                     && matches!(member.application, crate::types::TypeRef::Instantiated { .. })
