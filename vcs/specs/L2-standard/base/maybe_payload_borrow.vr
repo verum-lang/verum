@@ -1,0 +1,61 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @expected-exit: 0
+// @description: A borrow of an owned scalar extracted from Maybe addresses the value, alongside borrowed and record payloads.
+
+module maybe_payload_borrow;
+
+mount core.base.Maybe;
+
+type Row is { number: Int };
+
+fn read_int(x: &Int) -> Int { *x }
+fn read_bool(x: &Bool) -> Int { if *x { 9 } else { 2 } }
+fn read_float(x: &Float) -> Float { *x }
+fn read_row(x: &Row) -> Int { x.number }
+
+fn optional_int(x: Int) -> Maybe<Int> { if x < 0 { None } else { Some(x) } }
+fn optional_bool(x: Bool) -> Maybe<Bool> { Some(x) }
+fn optional_float(x: Float) -> Maybe<Float> { Some(x) }
+fn optional_ref(x: &Int) -> Maybe<&Int> { Some(x) }
+fn optional_row(x: Int) -> Maybe<Row> { Some(Row { number: x }) }
+
+fn borrow_int(x: Int) -> Int {
+    match optional_int(x) { Some(v) => read_int(&v), None => 23 }
+}
+fn add_to_payload(x: Int) -> Int {
+    match optional_int(x) {
+        Some(v) => {
+            let copied = v;
+            match copied.checked_add(1) { Some(n) => read_int(&n), None => 23 }
+        },
+        None => 23,
+    }
+}
+fn borrow_bool(x: Bool) -> Int {
+    match optional_bool(x) { Some(v) => read_bool(&v), None => 23 }
+}
+fn borrow_float(x: Float) -> Float {
+    match optional_float(x) { Some(v) => read_float(&v), None => 23.0 }
+}
+fn borrow_ref(x: &Int) -> Int {
+    match optional_ref(x) { Some(v) => read_int(v), None => 23 }
+}
+fn borrow_row(x: Int) -> Int {
+    match optional_row(x) { Some(v) => read_row(&v), None => 23 }
+}
+
+fn main() -> Int {
+    let x = 8;
+    assert_eq(borrow_int(0), 0);
+    assert_eq(borrow_int(x), 8);
+    assert_eq(borrow_int(-1), 23);
+    assert_eq(add_to_payload(x), 9);
+    assert_eq(borrow_bool(false), 2);
+    assert_eq(borrow_bool(true), 9);
+    assert(borrow_float(1.5) == 1.5);
+    assert_eq(borrow_ref(&x), 8);
+    assert_eq(borrow_row(x), 8);
+    0
+}

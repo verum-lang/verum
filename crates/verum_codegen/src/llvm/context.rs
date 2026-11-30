@@ -17,7 +17,16 @@ use verum_vbc::{
     array_storage::ArrayResultFact,
     instruction::{Instruction, Reg},
     module::{FunctionDescriptor, ParamDescriptor, VbcModule},
+    types::{BuiltinValueStorage, TypeId, TypeRef},
 };
+
+/// A Maybe payload's nominal name supports dispatch. Only a concrete
+/// immediate payload type proves that its bits are a scalar value.
+#[derive(Clone, Debug)]
+pub(super) struct MaybePayloadType {
+    pub(super) name: Text,
+    pub(super) scalar: Maybe<TypeId>,
+}
 
 /// Codegen sentinel for a Call with no selected declaration.
 pub(super) const UNRESOLVED_CALL_ID: u32 = 0x7fff_ffff;
@@ -504,7 +513,7 @@ pub struct FunctionContext<'a, 'ctx> {
     /// When GetF loads a field of type Maybe<Heap<Foo>>, we record the innermost struct
     /// type name ("Foo") so that AsVar/unwrap can propagate it to obj_register_type,
     /// enabling downstream GetF to look up field metadata correctly.
-    maybe_inner_types: HashMap<u16, String>,
+    maybe_inner_types: Map<u16, MaybePayloadType>,
 
     /// Registers holding Maybe/variant values (heap-allocated variant objects or null).
     /// Used by Ref/RefMut to pass through variant pointers instead of taking alloca addresses.
@@ -965,7 +974,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             struct_string_fields: HashMap::new(),
             obj_register_types: HashMap::new(),
             scalar_register_types: HashMap::new(),
-            maybe_inner_types: HashMap::new(),
+            maybe_inner_types: Map::new(),
             variant_registers: std::collections::HashSet::new(),
             result_arm_types: HashMap::new(),
             variant_match_tags: HashMap::new(),
@@ -1098,7 +1107,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             struct_string_fields: HashMap::new(),
             obj_register_types: HashMap::new(),
             scalar_register_types: HashMap::new(),
-            maybe_inner_types: HashMap::new(),
+            maybe_inner_types: Map::new(),
             variant_registers: std::collections::HashSet::new(),
             result_arm_types: HashMap::new(),
             variant_match_tags: HashMap::new(),
@@ -1696,15 +1705,36 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         self.reg_types.is_maybe_text(reg)
     }
 
-    /// Set the inner struct type name for a register holding Maybe<Heap<T>>.
-    /// After AsVar/unwrap, this propagates to obj_register_type.
-    pub fn set_maybe_inner_type(&mut self, reg: u16, type_name: String) {
-        self.maybe_inner_types.insert(reg, type_name);
+    pub(super) fn set_maybe_inner_type(
+        &mut self,
+        reg: u16,
+        name: Text,
+        declared: Option<&TypeRef>,
+    ) {
+        let scalar = match declared {
+            Some(TypeRef::Concrete(id))
+                if id.builtin_value_storage() == Some(BuiltinValueStorage::Immediate) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        };
+        self.maybe_inner_types
+            .insert(reg, MaybePayloadType { name, scalar });
     }
 
-    /// Get the inner struct type name for a Maybe<Heap<T>> register.
+    pub(super) fn maybe_payload(&self, reg: u16) -> Option<&MaybePayloadType> {
+        self.maybe_inner_types.get(&reg)
+    }
+
     pub fn get_maybe_inner_type(&self, reg: u16) -> Option<&str> {
-        self.maybe_inner_types.get(&reg).map(|s| s.as_str())
+        self.maybe_payload(reg).map(|payload| payload.name.as_str())
+    }
+
+    pub(super) fn copy_maybe_payload(&mut self, src: u16, dst: u16) {
+        if let Some(payload) = self.maybe_payload(src).cloned() {
+            self.maybe_inner_types.insert(dst, payload);
+        }
     }
 
     /// T0241 — record the per-arm payload types of a `Result<T,E>` register so a

@@ -17,7 +17,7 @@ use verum_vbc::instruction::{
 use verum_vbc::module::{CType, ConstId, Constant, FfiSymbolId, FunctionId};
 use verum_vbc::types::{StringId, TypeId, TypeRef};
 
-use super::context::{CaptureKind, FunctionContext, ReferenceInfo};
+use super::context::{CaptureKind, FunctionContext, MaybePayloadType, ReferenceInfo};
 use super::error::{BuildExt, CallSiteExt, LlvmLoweringError, OptionExt, Result};
 use super::ffi::{FfiLowering, ffi_subop_to_calling_convention};
 use super::runtime::RuntimeLowering;
@@ -5191,11 +5191,11 @@ fn lower_instruction_impl<'ctx>(
             if *field == 0 {
                 if let Some(inner_type) = ctx.get_obj_register_type(value.0).map(|s| s.to_string())
                 {
-                    ctx.set_maybe_inner_type(variant.0, inner_type);
+                    ctx.set_maybe_inner_type(variant.0, inner_type.into(), None);
                 }
                 // Also propagate list/string/map register marks for Maybe<List>/Maybe<Text>/etc.
                 if ctx.is_list_register(value.0) {
-                    ctx.set_maybe_inner_type(variant.0, WKT::List.as_str().to_string());
+                    ctx.set_maybe_inner_type(variant.0, WKT::List.as_str().into(), None);
                 }
                 if ctx.is_string_register(value.0) {
                     ctx.mark_maybe_string_register(variant.0);
@@ -5209,6 +5209,12 @@ fn lower_instruction_impl<'ctx>(
             variant,
             field,
         } => {
+            // A destination can reuse the variant register.
+            let payload = if *field == 0 {
+                ctx.maybe_payload(variant.0).cloned()
+            } else {
+                None
+            };
             // **T1206 — READ THE TAG BEFORE THE STORE.** `set_register(dst)`
             // below clears every per-register fact for `dst`, and in a nested
             // extraction `dst` is often the SAME register that holds the tag
@@ -5307,13 +5313,9 @@ fn lower_instruction_impl<'ctx>(
                 );
             }
             if *field == 0 {
-                let peeled_inner_name = ctx.get_maybe_inner_type(variant.0).map(|s| s.to_string());
-                if let Some(inner_type) = peeled_inner_name.clone() {
-                    // Mark collection registers for correct dispatch (GetE, push, len, etc.)
-                    if let Some(wkt) = WKT::from_name(&inner_type) {
-                        wkt.mark_register(ctx, dst.0);
-                    }
-                    ctx.set_obj_register_type(dst.0, inner_type);
+                let peeled_inner_name = payload.as_ref().map(|p| p.name.as_str());
+                if let Some(payload) = &payload {
+                    mark_maybe_payload(ctx, dst.0, payload);
                 }
                 // Propagate generic_type_args from Maybe to the extracted value.
                 // E.g., Maybe<List<List<Int>>> → extracted List gets [Instantiated{LIST,[INT]}]
@@ -5362,7 +5364,7 @@ fn lower_instruction_impl<'ctx>(
                     //
                     // So the arms are already in hand and only need recording
                     // under the key the next `GetVariantData` reads.
-                    if peeled_inner_name.as_deref() == Some("Result") && !type_args.is_empty() {
+                    if peeled_inner_name == Some("Result") && !type_args.is_empty() {
                         ctx.set_result_arm_types(dst.0, type_args.clone());
                     }
                     if payload_is_ref {
@@ -5625,6 +5627,7 @@ fn lower_instruction_impl<'ctx>(
         }
 
         Instruction::AsVar { dst, value, tag: _ } => {
+            let payload = ctx.maybe_payload(value.0).cloned();
             // AsVar extracts the first field (field 0) of the variant
             let val = ctx.get_register(value.0)?;
             let val = ctx.reference_value_view(value.0, val)?;
@@ -5658,13 +5661,8 @@ fn lower_instruction_impl<'ctx>(
             // Propagate inner type from Maybe<Heap<T>> to obj_register_type.
             // This enables downstream GetF to look up field metadata (e.g.,
             // BTreeNode.keys → List<K>) for registers extracted from Maybe variants.
-            if let Some(inner_type) = ctx.get_maybe_inner_type(value.0).map(|s| s.to_string()) {
-                // Also mark collection registers so operations like GetE, push, len
-                // dispatch correctly (not just obj_register_type for GetF).
-                if let Some(wkt) = WKT::from_name(&inner_type) {
-                    wkt.mark_register(ctx, dst.0);
-                }
-                ctx.set_obj_register_type(dst.0, inner_type);
+            if let Some(payload) = &payload {
+                mark_maybe_payload(ctx, dst.0, payload);
             }
             // A `Result` PAYLOAD REACHED THROUGH `?` IS STILL UNNAMED, and
             // the obvious fix is wrong (T1441). The branch above is the
@@ -19542,19 +19540,14 @@ fn lower_call_method<'ctx>(
             }
             "unwrap" => {
                 // AsVar field 0 — extract payload from Some variant
+                let payload = ctx.maybe_payload(receiver.0).cloned();
                 let receiver_val = ctx.get_register(receiver.0)?;
                 let variant_ptr = as_ptr(ctx, receiver_val, "maybe_ptr")?;
                 let runtime = RuntimeLowering::new(ctx.llvm_context());
                 let result = runtime.lower_as_var(ctx.builder(), variant_ptr, 0)?;
                 ctx.set_register(dst.0, result.into());
-                // Propagate inner type from Maybe<Heap<T>> for downstream GetF
-                if let Some(inner_type) =
-                    ctx.get_maybe_inner_type(receiver.0).map(|s| s.to_string())
-                {
-                    if let Some(wkt) = WKT::from_name(&inner_type) {
-                        wkt.mark_register(ctx, dst.0);
-                    }
-                    ctx.set_obj_register_type(dst.0, inner_type);
+                if let Some(payload) = &payload {
+                    mark_maybe_payload(ctx, dst.0, payload);
                 }
                 // Propagate generic_type_args for nested types (e.g., Maybe<List<List<Int>>>)
                 if let Some(type_args) = ctx.get_generic_type_args(receiver.0).cloned() {
@@ -19568,9 +19561,7 @@ fn lower_call_method<'ctx>(
                 let receiver_val = ctx.get_register(receiver.0)?;
                 ctx.set_register(dst.0, receiver_val);
                 // Propagate maybe_inner_type for downstream unwrap
-                if let Some(inner) = ctx.get_maybe_inner_type(receiver.0).map(|s| s.to_string()) {
-                    ctx.set_maybe_inner_type(dst.0, inner);
-                }
+                ctx.copy_maybe_payload(receiver.0, dst.0);
                 if ctx.is_maybe_string_register(receiver.0) {
                     ctx.mark_maybe_string_register(dst.0);
                 }
@@ -39105,6 +39096,18 @@ fn load_ref_payload_slot<'ctx>(
     Ok(phi.as_basic_value().into_int_value())
 }
 
+fn mark_maybe_payload(ctx: &mut FunctionContext<'_, '_>, reg: u16, payload: &MaybePayloadType) {
+    if let Some(id) = payload.scalar {
+        mark_register_from_return_type(ctx, reg, &TypeRef::Concrete(id));
+        ctx.set_scalar_register_type(reg, payload.name.to_string());
+    } else {
+        if let Some(kind) = WKT::from_name(payload.name.as_str()) {
+            kind.mark_register(ctx, reg);
+        }
+        ctx.set_obj_register_type(reg, payload.name.to_string());
+    }
+}
+
 fn mark_register_from_return_type<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     reg: u16,
@@ -39240,7 +39243,7 @@ fn mark_register_from_return_type<'ctx>(
                     if WKT::Text.matches(&name) {
                         ctx.mark_maybe_string_register(reg);
                     }
-                    ctx.set_maybe_inner_type(reg, name);
+                    ctx.set_maybe_inner_type(reg, name.into(), Some(inner_ref));
                 }
                 // Store the inner type's generic args on the Maybe register so
                 // GetVariantData can propagate them to the extracted value.
@@ -41700,6 +41703,9 @@ fn propagate_value_type_facts<'ctx>(
     if let Some(type_name) = ctx.get_obj_register_type(src.0).map(|s| s.to_string()) {
         ctx.set_obj_register_type(dst.0, type_name);
     }
+    if let Some(type_name) = ctx.get_scalar_register_type(src.0).map(str::to_owned) {
+        ctx.set_scalar_register_type(dst.0, type_name);
+    }
     // How big the object is is a value-describing fact like the rest,
     // and it was the one missing from this authority. `Clone` real-
     // copies only where the size is statically known, so a record that
@@ -41711,9 +41717,7 @@ fn propagate_value_type_facts<'ctx>(
     if let Some(size) = ctx.get_obj_alloc_size(src.0) {
         ctx.set_obj_alloc_size(dst.0, size);
     }
-    if let Some(inner) = ctx.get_maybe_inner_type(src.0).map(|s| s.to_string()) {
-        ctx.set_maybe_inner_type(dst.0, inner);
-    }
+    ctx.copy_maybe_payload(src.0, dst.0);
     if ctx.is_variant_register(src.0) {
         ctx.mark_variant_register(dst.0);
     }
@@ -42957,7 +42961,7 @@ fn lower_get_field<'ctx>(
                                         };
                                         if let Some(tid) = inner_tid {
                                             if let Some(tn) = vbc_mod.get_type_name(tid) {
-                                                ctx.set_maybe_inner_type(dst.0, tn);
+                                                ctx.set_maybe_inner_type(dst.0, tn.into(), Some(inner_ref));
                                             }
                                         }
                                     }
@@ -44316,9 +44320,7 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
         ctx.mark_inline_struct_register(dst.0);
     }
     // Propagate maybe/variant tracking through references.
-    if let Some(inner) = ctx.get_maybe_inner_type(src.0).map(|s| s.to_string()) {
-        ctx.set_maybe_inner_type(dst.0, inner);
-    }
+    ctx.copy_maybe_payload(src.0, dst.0);
     if ctx.is_variant_register(src.0) {
         ctx.mark_variant_register(dst.0);
     }

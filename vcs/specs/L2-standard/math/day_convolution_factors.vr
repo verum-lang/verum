@@ -1,6 +1,6 @@
-// @test: run-interpreter
+// @test: run
 // @level: L2
-// @tier: 0
+// @tier: all
 // @expected-exit: 0
 // @description: A finite monoidal structure on a separate base category enumerates each ordered factor and each pair of sections.
 
