@@ -911,7 +911,7 @@ implement<T> Deque<T> {
     ///
 
     /// If `new_len` is greater than the current length, the deque is extended
-    /// with clones of `value`. If less, the deque is truncated.
+    /// with clones of the borrowed `value`. If less, the deque is truncated.
     ///
 
     /// # Example
@@ -922,7 +922,7 @@ implement<T> Deque<T> {
     /// deque.resize(5, 0);
     /// assert_eq(deque.len(), 5);
     /// ```
-    public fn resize(&mut self, new_len: Int, value: T)
+    public fn resize(&mut self, new_len: Int, value: &T)
     where T: Clone
     {
         if new_len <= self.len {
@@ -1386,8 +1386,8 @@ implement<T> Deque<T> {
         Maybe.None
     }
 
-    /// Return a new Deque with a separator inserted between each element.
-    public fn intersperse(&self, separator: T) -> Deque<T>
+    /// Clone the elements and the borrowed separator into a new deque.
+    public fn intersperse(&self, separator: &T) -> Deque<T>
     where T: Clone
     {
         if self.len <= 1 {

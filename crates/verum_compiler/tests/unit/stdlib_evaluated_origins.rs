@@ -42,7 +42,13 @@ fn cloning_a_borrowed_deque_element_retains_its_owner() {
     }").expect("an inline receiver carries the same loans as the named element");
     check("fn copy<T:Clone>(source:&List<T>)->Deque<T> { Deque.from_list(source) }")
         .expect("clones can keep references into the incoming list");
+    check("fn fill<T:Clone>(out:&mut Deque<T>, source:&T) { out.resize(3,source); }")
+        .expect("the caller supplies the exemplar");
+    check("fn join<T:Clone>(items:&Deque<T>, source:&T)->Deque<T> { items.intersperse(source) }")
+        .expect("both inputs are borrowed from the caller");
     for body in [
+        "fn fill<T:Clone>(out:&mut Deque<T>, local:T) { out.resize(3,&local); }",
+        "fn join<T:Clone>(items:&Deque<T>, local:T)->Deque<T> { items.intersperse(&local) }",
         "fn copy<T:Clone>(value:T)->Deque<T> {
             let local:List<T> = [value]; Deque.from_list(&local) }",
         "fn copy<T:Clone>(item:T)->List<T> {

@@ -205,6 +205,44 @@ fn probe_cloned_slots() -> Int {
 }
 
 #[test]
+fn resizing_and_inserting_separators_clone_the_borrowed_exemplars() {
+    let probe = r#"
+type Entry is { marker:Int, selected:&Int };
+static mut clones:Int = 0;
+implement Clone for Entry {
+    fn clone(&self)->Self {
+        unsafe { clones += 1; }
+        Entry { marker:0, selected:&self.marker }
+    }
+}
+fn probe_exemplars()->Int {
+    let other = 7;
+    let sample = Entry { marker:31, selected:&other };
+    let separator = Entry { marker:42, selected:&other };
+    let mut queue:Deque<Entry> = Deque.new();
+    if queue.intersperse(&separator).len()!=0 { return 1; }
+    queue.resize(3, &sample);
+    if queue.len()!=3 || *queue.index(0).selected!=31 || *queue.index(2).selected!=31 { return 2; }
+    let joined = queue.intersperse(&separator);
+    if joined.len()!=5 || *joined.index(1).selected!=42 || *joined.index(3).selected!=42
+        || *joined.index(4).selected!=0 || unsafe { clones!=8 } { return 3; }
+    queue.resize(1,&sample);
+    let single = queue.intersperse(&separator);
+    if single.len()!=1 || *single.index(0).selected!=0 || unsafe { clones!=9 } { return 4; }
+    let mut numbers:Deque<Int> = Deque.new();
+    numbers.resize(2,7);
+    let spaced = numbers.intersperse(9);
+    if *spaced.index(0)!=7 || *spaced.index(1)!=9 || *spaced.index(2)!=7 { return 5; }
+    73
+}
+"#;
+    let module = joined_task::module_with_rosters(
+        "collections/deque.vr", probe, &["deque_operations.symbols"],
+    );
+    joined_task::check_both_images(module, "core.collections.deque.probe_exemplars", 73);
+}
+
+#[test]
 fn deduplication_preserves_the_ring_when_a_key_throws_and_drops_each_duplicate_once() {
     let probe = r#"
 static mut CALLS: Int = 0;

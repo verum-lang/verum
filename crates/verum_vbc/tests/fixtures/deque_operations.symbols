@@ -10,3 +10,5 @@ base/ordering.vr Ordering
 collections/deque.vr Deque<T>.dedup Deque<T>.dedup_by Deque<T>.dedup_by_key Deque<T>.remove_selected
 base/primitives.vr Eq@Int PartialEq@Int.eq
 collections/deque.vr Deque<T>.binary_search_by_key Ord@Deque<T>.cmp
+collections/deque.vr Deque<T>.resize Deque<T>.reserve Deque<T>.truncate Deque<T>.pop_back Deque<T>.intersperse Clone@Deque<T>.clone
+base/primitives.vr Clone@Int.clone
