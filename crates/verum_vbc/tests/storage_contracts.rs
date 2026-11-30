@@ -14,3 +14,15 @@ fn external_object_store_options_and_metadata_preserve_their_constraints() {
     joined_task::check_both_images(module.clone(), "core.probe_storage_options", 1);
     joined_task::check_both_images(module, "core.probe_storage_results", 1);
 }
+
+#[test]
+fn s3_header_query_and_session_signatures_match_independent_vectors() {
+    let module = joined_task::module_with_rosters(
+        "mod.vr",
+        include_str!("../../../core-tests/storage/s3/signing/unit_test.vr"),
+        &["text_mutation.symbols", "map_mutable_cursor.symbols", "s3_signatures.symbols"],
+    );
+    for name in ["authorization", "presign", "session", "invalid"] {
+        joined_task::check_both_images(module.clone(), &format!("core.probe_sigv4_{name}"), 1);
+    }
+}

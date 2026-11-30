@@ -61,13 +61,12 @@
     }
 )
 module core.storage.s3.signing;
-mount core.collections.slice.*;
 
 mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
 mount collections.{List, Map};
 mount core.encoding.hex.{encode as hex_encode};
-mount core.hash.crypto.sha256.{Sha256, digest};
-mount core.mac.hmac.{hmac_sha256};
+mount core.hash.crypto.sha256.digest;
+mount core.net.url.percent_encode;
 
 // =============================================================================
 // Credentials
@@ -127,8 +126,9 @@ pub fn sign_request(
     service:          &Text,
     now_iso8601_basic: &Text,
 ) -> Result<SignedHeaders, Text> {
-    // Step 0 — payload hash.
-    let body_hash = hex_encode(&hash.crypto.sha256.digest(body.as_slice()));
+    let date_8 = signing_date(now_iso8601_basic)?;
+    if !req_headers.contains_key("host".to_text()) { return Err("sign_request requires the host header"); }
+    let body_hash = hex_encode(&digest(body.as_slice()));
 
     // Step 1 — canonical request.
     let canonical_uri = canonical_path(url_path);
@@ -137,33 +137,28 @@ pub fn sign_request(
     let mut signing_headers: Map<Text, Text> = req_headers.clone();
     signing_headers.insert("x-amz-date".to_text(), now_iso8601_basic.clone());
     signing_headers.insert("x-amz-content-sha256".to_text(), body_hash.clone());
-    if let Maybe.Some(tok) = &creds.session_token {
+    if let Maybe.Some(tok) = creds.session_token() {
         signing_headers.insert("x-amz-security-token".to_text(), tok.clone());
     }
     let (canonical_headers, signed_headers) = canonical_headers_and_signed(&signing_headers);
 
-    let canonical_request = f"{method.to_upper()}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{body_hash}";
+    let canonical_request = f"{method.to_ascii_uppercase()}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{body_hash}";
 
     // Step 2 — string-to-sign.
-    let date_8 = now_iso8601_basic.substring(0, 8); // YYYYMMDD
     let credential_scope = f"{date_8}/{region}/{service}/aws4_request";
-    let canonical_request_hash = hex_encode(&hash.crypto.sha256.digest(canonical_request.as_bytes()));
+    let canonical_request_hash = hex_encode(&digest(canonical_request.as_bytes()));
     let string_to_sign = f"AWS4-HMAC-SHA256\n{now_iso8601_basic}\n{credential_scope}\n{canonical_request_hash}";
 
-    // Step 3 — signing key.
-    let signing_key = derive_signing_key(&creds.secret_access_key, &date_8, region, service);
-
-    // Step 4 — signature.
-    let signature = hex_encode(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+    let signature = hex_encode(&creds.sign_v4(&date_8, region, service, &string_to_sign));
 
     // Authorization header.
-    let authz = f"AWS4-HMAC-SHA256 Credential={creds.access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}";
+    let authz = f"AWS4-HMAC-SHA256 Credential={creds.access_key_id()}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}";
 
     let mut out: Map<Text, Text> = Map.new();
     out.insert("authorization".to_text(),         authz);
     out.insert("x-amz-date".to_text(),            now_iso8601_basic.clone());
     out.insert("x-amz-content-sha256".to_text(),  body_hash);
-    if let Maybe.Some(tok) = &creds.session_token {
+    if let Maybe.Some(tok) = creds.session_token() {
         out.insert("x-amz-security-token".to_text(), tok.clone());
     }
     Result.Ok(SignedHeaders { headers: out })
@@ -190,22 +185,21 @@ pub fn presign(
     if expires_seconds < 1 || expires_seconds > 604800 {
         return Result.Err(f"presign: expires_seconds {expires_seconds} out of range [1, 604800]");
     }
-    let date_8 = now_iso8601_basic.substring(0, 8);
+    let date_8 = signing_date(now_iso8601_basic)?;
+    if host.is_empty() { return Err("presign requires a host"); }
     let credential_scope = f"{date_8}/{region}/{service}/aws4_request";
 
     // Build the canonical query, including the SigV4 query params.
     // These params are part of the signed input so must be added
     // BEFORE computing the canonical request.
-    let mut q: List<(Text, Text)> = List.with_capacity(base_query_pairs.len() + 6);
-    let mut i: Int = 0;
-    while i < base_query_pairs.len() { q.push(base_query_pairs[i].clone()); i = i + 1; }
+    let mut q: List<(Text, Text)> = base_query_pairs.clone();
     q.push(("X-Amz-Algorithm".to_text(), "AWS4-HMAC-SHA256".to_text()));
     q.push(("X-Amz-Credential".to_text(),
-        f"{creds.access_key_id}/{credential_scope}"));
+        f"{creds.access_key_id()}/{credential_scope}"));
     q.push(("X-Amz-Date".to_text(), now_iso8601_basic.clone()));
     q.push(("X-Amz-Expires".to_text(), f"{expires_seconds}"));
     q.push(("X-Amz-SignedHeaders".to_text(), "host".to_text()));
-    if let Maybe.Some(tok) = &creds.session_token {
+    if let Maybe.Some(tok) = creds.session_token() {
         q.push(("X-Amz-Security-Token".to_text(), tok.clone()));
     }
 
@@ -218,14 +212,12 @@ pub fn presign(
     let canonical_headers = f"host:{host}\n";
     let signed_headers = "host".to_text();
 
-    let canonical_request = f"{method.to_upper()}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{body_hash}";
-    let canonical_request_hash = hex_encode(&hash.crypto.sha256.digest(canonical_request.as_bytes()));
+    let canonical_request = f"{method.to_ascii_uppercase()}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{body_hash}";
+    let canonical_request_hash = hex_encode(&digest(canonical_request.as_bytes()));
 
     let string_to_sign = f"AWS4-HMAC-SHA256\n{now_iso8601_basic}\n{credential_scope}\n{canonical_request_hash}";
 
-    let signing_key = derive_signing_key(&creds.secret_access_key, &date_8, region, service);
-    let signature = hex_encode(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
-
+    let signature = hex_encode(&creds.sign_v4(&date_8, region, service, &string_to_sign));
     q.push(("X-Amz-Signature".to_text(), signature));
     Result.Ok(q)
 }
@@ -234,81 +226,53 @@ pub fn presign(
 // SigV4 helpers — canonicalisation
 // =============================================================================
 
-/// Canonical URI per SigV4 §3.2: percent-encode each path segment
-/// with the AWS-specific reserved set (we keep `/` between segments
-/// + don't double-encode already-percent-encoded sequences).
-fn canonical_path(path: &Text) -> Text {
-    if path.is_empty() { return "/".to_text(); }
-    if !path.starts_with("/") { return f"/{percent_encode_path(path)}"; }
-    percent_encode_path(path)
+fn signing_date(timestamp: &Text) -> Result<Text, Text> {
+    let bytes = timestamp.as_bytes();
+    if bytes.len() != 16 || bytes[8] != b'T' || bytes[15] != b'Z' {
+        return Err("timestamp must use YYYYMMDDTHHMMSSZ");
+    }
+    let mut i = 0;
+    while i < 15 {
+        if i != 8 && (bytes[i] < b'0' || bytes[i] > b'9') {
+            return Err("timestamp must use YYYYMMDDTHHMMSSZ");
+        }
+        i += 1;
+    }
+    Ok(timestamp.substring(0, 8))
 }
 
-fn percent_encode_path(path: &Text) -> Text {
-    let mut out: Text = "".to_text();
-    let bs = path.as_bytes();
-    let mut i: Int = 0;
-    while i < bs.len() {
-        let b = bs[i];
-        if b == b'/' {
-            out = out.concat(&"/");
-        } else if is_unreserved(b) {
-            out = out.concat(&&Text.from_bytes(&[b]).unwrap_or("".clone()));
-        } else {
-            out = out.concat(&&f"%{b:02X}");
-        }
-        i = i + 1;
-    }
-    out
+/// Encode a raw object path once. S3 preserves slash separators, including
+/// adjacent slashes, and treats literal percent signs as object-key bytes.
+public(in core.storage.s3) fn canonical_path(path: &Text) -> Text {
+    let encoded = percent_encode(path).replace(&"%2F", &"/");
+    if encoded.starts_with("/") { encoded } else { f"/{encoded}" }
 }
 
 /// SigV4 §3.3 — `&`-separated, lexicographic by (key, value);
 /// each component percent-encoded with AWS rules (unreserved chars
 /// preserved; everything else encoded).
-fn canonical_query_string(pairs: &List<(Text, Text)>) -> Text {
+public(in core.storage.s3) fn canonical_query_string(pairs: &List<(Text, Text)>) -> Text {
     if pairs.is_empty() { return "".to_text(); }
     let mut sorted: List<(Text, Text)> = List.with_capacity(pairs.len());
     let mut i: Int = 0;
     while i < pairs.len() {
         sorted.push((
-            percent_encode_strict(&pairs[i].0),
-            percent_encode_strict(&pairs[i].1),
+            percent_encode(&pairs[i].0),
+            percent_encode(&pairs[i].1),
         ));
         i = i + 1;
     }
     sort_pairs(&mut sorted);
-    let mut out: Text = "".to_text();
+    let mut out = Text.new();
     let mut k: Int = 0;
     while k < sorted.len() {
-        if k > 0 { out = out.concat(&"&"); }
-        out = out.concat(&&sorted[k].0);
-        out = out.concat(&"=");
-        out = out.concat(&&sorted[k].1);
+        if k > 0 { out.push_byte(b'&'); }
+        out.push_str(&sorted[k].0);
+        out.push_byte(b'=');
+        out.push_str(&sorted[k].1);
         k = k + 1;
     }
     out
-}
-
-fn percent_encode_strict(s: &Text) -> Text {
-    let mut out: Text = "".to_text();
-    let bs = s.as_bytes();
-    let mut i: Int = 0;
-    while i < bs.len() {
-        let b = bs[i];
-        if is_unreserved(b) {
-            out = out.concat(&&Text.from_bytes(&[b]).unwrap_or("".clone()));
-        } else {
-            out = out.concat(&&f"%{b:02X}");
-        }
-        i = i + 1;
-    }
-    out
-}
-
-fn is_unreserved(b: Byte) -> Bool {
-    (b >= b'A' && b <= b'Z') ||
-    (b >= b'a' && b <= b'z') ||
-    (b >= b'0' && b <= b'9') ||
-    b == b'-' || b == b'_' || b == b'.' || b == b'~'
 }
 
 fn sort_pairs(pairs: &mut List<(Text, Text)>) {
@@ -332,78 +296,42 @@ fn pair_less(a: &(Text, Text), b: &(Text, Text)) -> Bool {
 /// sorted lexicographically. Canonical-headers = each `key:value`
 /// line, value trimmed + sequential whitespace collapsed.
 fn canonical_headers_and_signed(headers: &Map<Text, Text>) -> (Text, Text) {
-    let mut keys: List<Text> = headers.keys().cloned().collect();
-    sort_keys(&mut keys);
-    let mut canon: Text = "".to_text();
-    let mut signed: Text = "".to_text();
-    let mut i: Int = 0;
-    while i < keys.len() {
-        let k = &keys[i];
-        let v = headers.get(k).cloned().unwrap_or_else(|| "".to_text());
-        let trimmed = collapse_whitespace(&v.trim().to_text());
-        canon = canon.concat(&k);
-        canon = canon.concat(&":");
-        canon = canon.concat(&&trimmed);
-        canon = canon.concat(&"\n");
-        if i > 0 { signed = signed.concat(&";"); }
-        signed = signed.concat(&k);
-        i = i + 1;
+    let mut entries: List<(Text, Text)> = List.with_capacity(headers.len());
+    for (name, value) in headers.iter() {
+        if name != "authorization" { entries.push((name, value)); }
     }
-    (canon, signed)
+    sort_pairs(&mut entries);
+    let mut canonical = Text.new();
+    let mut signed = Text.new();
+    let mut i = 0;
+    while i < entries.len() {
+        let name = &entries[i].0;
+        canonical.push_str(name);
+        canonical.push_byte(b':');
+        canonical.push_str(&collapse_whitespace(&entries[i].1));
+        canonical.push_byte(b'\n');
+        if i > 0 { signed.push_byte(b';'); }
+        signed.push_str(name);
+        i += 1;
+    }
+    (canonical, signed)
 }
 
-fn sort_keys(keys: &mut List<Text>) {
-    let n = keys.len();
-    let mut i: Int = 1;
-    while i < n {
-        let mut j: Int = i;
-        while j > 0 && keys[j] < keys[j - 1] {
-            keys.swap(j, j - 1);
-            j = j - 1;
-        }
-        i = i + 1;
-    }
-}
-
-fn collapse_whitespace(s: &Text) -> Text {
-    let mut out: Text = "".to_text();
-    let bs = s.as_bytes();
-    let mut prev_ws: Bool = false;
-    let mut i: Int = 0;
-    while i < bs.len() {
-        let b = bs[i];
+fn collapse_whitespace(value: &Text) -> Text {
+    let bytes = value.as_bytes();
+    let mut out = Text.with_capacity(bytes.len());
+    let mut space = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
         if b == b' ' || b == b'\t' {
-            if !prev_ws {
-                out = out.concat(&" ");
-                prev_ws = true;
-            }
+            space = !out.is_empty();
         } else {
-            out = out.concat(&&Text.from_bytes(&[b]).unwrap_or("".clone()));
-            prev_ws = false;
+            if space { out.push_byte(b' '); }
+            out.push_byte(b);
+            space = false;
         }
-        i = i + 1;
+        i += 1;
     }
     out
 }
-
-// =============================================================================
-// Signing-key derivation
-// =============================================================================
-
-fn derive_signing_key(
-    secret_access_key: &Text,
-    date_8:            &Text,
-    region:            &Text,
-    service:           &Text,
-) -> List<Byte> {
-    let initial = f"AWS4{secret_access_key}".as_bytes().to_list();
-    let k_date    = hmac_sha256(&initial, date_8.as_bytes()).to_list();
-    let k_region  = hmac_sha256(&k_date,  region.as_bytes()).to_list();
-    let k_service = hmac_sha256(&k_region, service.as_bytes()).to_list();
-    hmac_sha256(&k_service, "aws4_request".as_bytes()).to_list()
-}
-
-// =============================================================================
-// Tests
-// =============================================================================
-

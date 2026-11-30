@@ -1,115 +1,73 @@
-// =============================================================================
-// core-tests/storage/s3/signing/unit_test.vr
-// =============================================================================
-//
-// `core/storage/s3/signing.vr` — AWS SigV4 request signing.
-//
-// Tested:
-//   * AwsCredentials record construction + field preservation
-//   * SignedHeaders record construction
-//   * AwsCredentials.session_token Maybe<Text> field independence
-//
-// Live SigV4 string-to-sign / signature computation deferred behind
-// the SHA-256 / HMAC entry points (byte-array compile-time class).
-// =============================================================================
+// The GET and query signatures come from the Amazon S3 Signature Version 4
+// examples. The session vector also covers sorted duplicate query keys, literal
+// percent signs, UTF-8 header values and an STS token.
+mount core.storage.s3.signing.{AwsCredentials, sign_request, presign};
 
-mount core.storage.s3.signing.{AwsCredentials, SignedHeaders};
-mount core.base.maybe.{Maybe, Some, None};
-mount core.base.result.{Result, Ok, Err};
-
-// =============================================================================
-// Section 1: AwsCredentials construction (permanent IAM-user keys)
-// =============================================================================
-
-@test
-fn test_aws_credentials_permanent_user_no_session_token() {
-    let c: AwsCredentials = AwsCredentials {
-        access_key_id:     "AKIAIOSFODNN7EXAMPLE".to_text(),
-        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_text(),
-        session_token:     Maybe.None,
-    };
-    assert_eq(c.access_key_id, "AKIAIOSFODNN7EXAMPLE");
-    assert_eq(c.secret_access_key, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+fn probe_sigv4_authorization() -> Int {
+    let creds = AwsCredentials.new("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+    let mut headers: Map<Text, Text> = Map.new();
+    headers.insert("host", "examplebucket.s3.amazonaws.com");
+    headers.insert("range", "bytes=0-9");
+    let query: List<(Text, Text)> = List.new();
+    let body: List<Byte> = List.new();
+    let result = sign_request(&"GET", &"/test.txt", &query, &headers, &body, &creds, &"us-east-1", &"s3", &"20130524T000000Z");
+    let signed = match result { Ok(value) => value, Err(_) => return 2 };
+    let signature = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41";
+    if signed.as_map().get("authorization") != Some(signature) { return 3; }
+    signed.apply_to(&mut headers);
+    if headers.len() != 5 || headers.get("range") != Some("bytes=0-9") { return 4; }
+    if headers.get("x-amz-content-sha256") != Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") { return 5; }
+    1
 }
 
-// =============================================================================
-// Section 2: AwsCredentials construction (STS session)
-// =============================================================================
-
-@test
-fn test_aws_credentials_sts_session_has_token() {
-    let c: AwsCredentials = AwsCredentials {
-        access_key_id:     "ASIAYYYYYYYYYYYYY".to_text(),
-        secret_access_key: "secret-xyz".to_text(),
-        session_token:     Maybe.Some("session-token-payload".to_text()),
-    };
-    assert_eq(c.access_key_id, "ASIAYYYYYYYYYYYYY");
-    assert_eq(c.secret_access_key, "secret-xyz");
+fn probe_sigv4_presign() -> Int {
+    let creds = AwsCredentials.new("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+    let q: List<(Text, Text)> = List.new();
+    let host = "examplebucket.s3.amazonaws.com";
+    let result = presign(&"GET", &"/test.txt", &q, &host, &creds, &"us-east-1", &"s3", &"20130524T000000Z", 86400);
+    let pairs = match result { Ok(value) => value, Err(_) => return 2 };
+    let mut i = 0;
+    while i < pairs.len() {
+        if pairs[i].0 == "X-Amz-Signature" {
+            if pairs[i].1 == "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404" { return 1; }
+            return 3;
+        }
+        i += 1;
+    }
+    4
 }
 
-@test
-fn test_aws_credentials_session_token_none_field_preserved() {
-    let c: AwsCredentials = AwsCredentials {
-        access_key_id:     "x".to_text(),
-        secret_access_key: "y".to_text(),
-        session_token:     Maybe.None,
-    };
-    // session_token is Maybe<Text>; we only check the wrapper-variant tag.
-    let st: Maybe<Text> = c.session_token;
-    assert(st is Maybe.None);
+fn probe_sigv4_session() -> Int {
+    let creds = AwsCredentials.new("id", "/private").with_session_token("session+/=");
+    let mut headers: Map<Text, Text> = Map.new();
+    headers.insert("host", "store:9000");
+    headers.insert("x-amz-meta-title", "  café\t\tval  ");
+    let query: List<(Text, Text)> = [("dup", "z"), ("dup", "a/b"), ("rés", "a+b")];
+    let body: List<Byte> = [0_u8, 1_u8, 255_u8];
+    let result = sign_request(&"PUT", &"/%2F//café x", &query, &headers, &body, &creds, &"us-east-1", &"s3", &"20130524T000000Z");
+    let signed = match result { Ok(value) => value, Err(_) => return 2 };
+    let signature = "AWS4-HMAC-SHA256 Credential=id/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta-title;x-amz-security-token, Signature=16d5ef0829ab6f7bd190fe28167b45345555b5a30e35c45ea51213e516cef9fa";
+    if signed.as_map().get("authorization") != Some(signature) { return 3; }
+    if signed.as_map().get("x-amz-security-token") != Some("session+/=") { return 4; }
+    1
 }
 
-@test
-fn test_aws_credentials_session_token_some_field_preserved() {
-    let c: AwsCredentials = AwsCredentials {
-        access_key_id:     "x".to_text(),
-        secret_access_key: "y".to_text(),
-        session_token:     Maybe.Some("tok".to_text()),
-    };
-    let st: Maybe<Text> = c.session_token;
-    assert(st is Maybe.Some);
-}
-
-// =============================================================================
-// Section 3: AwsCredentials field independence across instances
-// =============================================================================
-
-@test
-fn test_aws_credentials_field_independence() {
-    let a: AwsCredentials = AwsCredentials {
-        access_key_id:     "AKIA1".to_text(),
-        secret_access_key: "s1".to_text(),
-        session_token:     Maybe.None,
-    };
-    let b: AwsCredentials = AwsCredentials {
-        access_key_id:     "AKIA2".to_text(),
-        secret_access_key: "s2".to_text(),
-        session_token:     Maybe.None,
-    };
-    assert_eq(a.access_key_id, "AKIA1");
-    assert_eq(b.access_key_id, "AKIA2");
-    assert_eq(a.secret_access_key, "s1");
-    assert_eq(b.secret_access_key, "s2");
-}
-
-// =============================================================================
-// Section 4: SignedHeaders record construction
-// =============================================================================
-
-@test
-fn test_signed_headers_empty_map_construction() {
-    let h: SignedHeaders = SignedHeaders { headers: Map.new() };
-    assert_eq(h.headers.len(), 0);
+fn probe_sigv4_invalid() -> Int {
+    let creds = AwsCredentials.new("id", "secret");
+    let headers: Map<Text, Text> = Map.new();
+    let q: List<(Text, Text)> = List.new();
+    let body: List<Byte> = List.new();
+    if sign_request(&"GET", &"/", &q, &headers, &body, &creds, &"r", &"s", &"20130524T000000Z") is Ok(_) { return 2; }
+    if presign(&"GET", &"/", &q, &"host", &creds, &"r", &"s", &"bad", 1) is Ok(_) { return 3; }
+    if presign(&"GET", &"/", &q, &"host", &creds, &"r", &"s", &"2013xx24T000000Z", 1) is Ok(_) { return 4; }
+    if presign(&"GET", &"/", &q, &"host", &creds, &"r", &"s", &"20130524T000000Z", 604801) is Ok(_) { return 5; }
+    1
 }
 
 @test
-fn test_signed_headers_with_entries() {
-    let mut m: Map<Text, Text> = Map.new();
-    m.insert("authorization".to_text(), "AWS4-HMAC-SHA256 ...".to_text());
-    m.insert("x-amz-date".to_text(), "20260528T120000Z".to_text());
-    m.insert("x-amz-content-sha256".to_text(), "abc123".to_text());
-    let h: SignedHeaders = SignedHeaders { headers: m };
-    assert_eq(h.headers.len(), 3);
+fn test_s3_signatures() {
+    assert_eq(probe_sigv4_authorization(), 1);
+    assert_eq(probe_sigv4_presign(), 1);
+    assert_eq(probe_sigv4_session(), 1);
+    assert_eq(probe_sigv4_invalid(), 1);
 }
-
-fn main() {}

@@ -1,0 +1,19 @@
+base/result.vr Result<T,E>.map_err
+base/mod.vr From Byte
+base/protocols.vr Clone#clone Drop#drop Display Display#fmt Formatter Formatter.new Formatter.finish Formatter.write_str Ordering Ord Ord#cmp FormatError FormatSpec TextAlignment Sign Formatter.write_padded
+intrinsics/memory.vr list_storage_stride list_storage_as_mut_slice list_storage_as_slice slice_len
+collections/list.vr List<T>.as_mut_slice List<T>.next_cap List<T>.grow List<T>.resize_buffer List<T>.resize List<T>.get List<T>.get_mut List<T>.from_slice list_max_len Clone@List<T>.clone List<T>.extend_from_slice List<T>.reserve
+collections/map.vr MapIter Map<K,V>.iter Iterator@MapIter<K,V>.next IntoIterator@MapIter<K,V>.into_iter Map<K,V>.occupied_pair_at Clone@Map<K,V>.clone Map<K,V>.with_capacity Map<K,V>.try_with_capacity
+intrinsics/arithmetic.vr wrapping_add wrapping_sub checked_mul
+base/primitives.vr UInt64.to_be_bytes UInt32.wrapping_add UInt64.wrapping_sub UInt64.wrapping_add Clone@Byte.clone Bool.not Int.checked_mul mount:checked_mul mount:to_be_bytes_8 mount:wrapping_sub mount:wrapping_add UInt32.to_be_bytes mount:to_be_bytes_4
+intrinsics/runtime/text.vr text_copy text_release_storage
+text/text.vr Text.to_text Text.clone Text.from Text.to_ascii_uppercase Text.chars Chars Iterator@Chars.next IntoIterator@Chars.into_iter utf8_decode_char_len utf8_char_len Text.substring Text.replace kmp_failure_table kmp_find Text.starts_with Text.concat Clone@Text.clone Drop@Text.drop PartialEq@Text.eq Eq@Text Hash@Text.hash Display@Text.fmt Text.char_count
+intrinsics/conversion.vr to_be_bytes_8 to_be_bytes_4
+hash/crypto/sha256.vr Sha256.new Sha256 Sha256.update Sha256.finalize H_INIT BLOCK_SIZE compress_block K OUTPUT_SIZE Sha256.digest digest
+security/aws_credentials.vr AwsCredentials AwsCredentials.new AwsCredentials.with_session_token AwsCredentials.access_key_id AwsCredentials.session_token AwsCredentials.sign_v4 mount:hmac_sha256
+storage/s3/signing.vr mount:AwsCredentials mount:hex_encode mount:digest mount:percent_encode SignedHeaders SignedHeaders.as_map SignedHeaders.apply_to sign_request presign canonical_path canonical_query_string canonical_headers_and_signed sort_pairs pair_less collapse_whitespace signing_date mount:Map mount:List
+mac/hmac.vr IPAD OPAD HmacSha256 HmacSha256.new HmacSha256.update HmacSha256.finalize hmac_sha256 mount:sha256 mount:Sha256
+encoding/hex.vr encode encode_with nibble
+net/url.vr percent_encode hex_char is_unreserved
+text/char.vr Char.to_ascii_uppercase Char.is_ascii_lowercase
+collections/mod.vr mount:Map mount:List
