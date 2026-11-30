@@ -1,0 +1,21 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E405
+// @tags: maybe, iterator, ownership
+
+mount core.base.iterator.Iterator;
+mount core.base.maybe.{Maybe, collect_maybe};
+mount core.collections.list.List;
+
+type Lending is { value: Int };
+implement Iterator for Lending {
+    type Item = Maybe<&Int>;
+    fn next(&mut self) -> Maybe<Maybe<&Int>> {
+        Maybe.Some(Maybe.Some(&self.value))
+    }
+}
+
+fn escape() -> Maybe<List<&Int>> {
+    collect_maybe(Lending { value: 9 })
+}

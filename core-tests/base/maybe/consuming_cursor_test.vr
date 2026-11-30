@@ -1,0 +1,102 @@
+module core.base.tests.maybe_consuming_cursor;
+
+mount core.base.iterator.{ConsumingIterator, IntoIterator};
+mount core.base.maybe.{Maybe, collect_maybe, flatten_maybe, flatten_maybe_iter};
+mount core.base.protocols.Clone;
+mount core.collections.list.List;
+
+static mut ADVANCES: Int = 0;
+type Cursor is { position: Int };
+
+implement ConsumingIterator for Cursor {
+    type Item = Maybe<Int>;
+    fn into_next(mut self) -> Maybe<(Maybe<Int>, Cursor)> {
+        unsafe { ADVANCES += 1; }
+        self.position += 1;
+        if self.position > 3 { return Maybe.None; }
+        if self.position == 2 { return Maybe.Some((Maybe.None, self)); }
+        let value = self.position;
+        Maybe.Some((Maybe.Some(value), self))
+    }
+}
+
+type Entry is { value: Int };
+implement Clone for Entry {
+    fn clone(&self) -> Self { Entry { value: self.value + 1 } }
+}
+
+fn collect_reference(value: &Int) -> Maybe<List<&Int>> {
+    let items: List<Maybe<&Int>> = [Maybe.Some(value)];
+    collect_maybe(items.into_iter())
+}
+
+@test
+fn collect_stops_at_the_first_absent_value() {
+    unsafe { ADVANCES = 0; }
+    let result: Maybe<List<Int>> = collect_maybe(Cursor { position: 0 });
+    assert(result is Maybe.None);
+    assert_eq(unsafe { ADVANCES }, 2);
+}
+
+@test
+fn flatten_consumes_the_cursor_to_exhaustion_in_order() {
+    unsafe { ADVANCES = 0; }
+    let values: List<Int> = flatten_maybe_iter(Cursor { position: 0 });
+    assert_eq(values.len(), 2);
+    assert_eq(values[0], 1);
+    assert_eq(values[1], 3);
+    assert_eq(unsafe { ADVANCES }, 4);
+}
+
+@test
+fn borrowed_flatten_uses_each_present_elements_clone() {
+    let input: List<Maybe<Entry>> = [Maybe.Some(Entry { value: 5 }), Maybe.None, Maybe.Some(Entry { value: 9 })];
+    let values = flatten_maybe(&input);
+    assert_eq(values.len(), 2);
+    assert_eq(values[0].value, 6);
+    assert_eq(values[1].value, 10);
+    match input[0] {
+        Maybe.Some(entry) => assert_eq(entry.value, 5),
+        Maybe.None => panic("missing original value"),
+    };
+}
+
+@test
+fn empty_and_all_present_cursors_preserve_their_shape() {
+    let empty: List<Maybe<Int>> = [];
+    match collect_maybe(empty.into_iter()) {
+        Maybe.Some(values) => assert_eq(values.len(), 0),
+        Maybe.None => panic("empty cursor must yield Some"),
+    };
+    let present: List<Maybe<Int>> = [Maybe.Some(4), Maybe.Some(11)];
+    match collect_maybe(present.into_iter()) {
+        Maybe.Some(values) => {
+            assert_eq(values.len(), 2);
+            assert_eq(values[0], 4);
+            assert_eq(values[1], 11);
+        }
+        Maybe.None => panic("all items were present"),
+    };
+}
+
+@test
+fn collecting_owned_steps_preserves_external_references() {
+    let original = 37;
+    match collect_reference(&original) {
+        Maybe.Some(mut values) => {
+            match values.pop() {
+                Maybe.Some(reference) => assert_eq(*reference, 37),
+                Maybe.None => panic("expected a stored reference"),
+            }
+        }
+        Maybe.None => panic("unexpected absent value"),
+    };
+}
+
+fn main() {
+    collect_stops_at_the_first_absent_value();
+    flatten_consumes_the_cursor_to_exhaustion_in_order();
+    borrowed_flatten_uses_each_present_elements_clone();
+    empty_and_all_present_cursors_preserve_their_shape();
+    collecting_owned_steps_preserves_external_references();
+}
