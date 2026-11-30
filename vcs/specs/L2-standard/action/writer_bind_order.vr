@@ -1,0 +1,18 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: action, writer, callbacks
+module tests.writer_bind_order;
+
+mount core.action.monads.writer.{Writer, writer_bind, writer_run, writer_unit};
+
+fn next(value: Int) -> Writer<Text, Int> { writer_unit(value + 7, "right") }
+
+fn combine(earlier: Text, later: Text) -> Text { earlier + ">" + later }
+
+fn main() {
+    let start = writer_unit(19, "left");
+    let (value, output) = writer_run(writer_bind(start, next, combine));
+    assert(value == 26);
+    assert(output.eq("left>right"));
+}

@@ -57,11 +57,9 @@ public fn writer_bind<W, A, B>(
     f: fn(A) -> Writer<W, B>,
     combine: fn(W, W) -> W,
 ) -> Writer<W, B> {
-    let inner: Writer<W, B> = f(m.value);
-    Writer {
-        value: inner.value,
-        output: combine(m.output, inner.output),
-    }
+    let Writer { value, output } = m;
+    let Writer { value: result, output: following } = f(value);
+    Writer { value: result, output: combine(output, following) }
 }
 
 /// `strength : A -> Writer<W, B> -> Writer<W, (A, B)>` — tensor a
