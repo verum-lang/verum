@@ -647,12 +647,24 @@ impl TypeChecker {
     ) -> crate::Result<Option<ReferenceOrigin>> {
         if let Some(origin) = self.reference_result_origin(value) {
             self.check_temporary_binding(std::slice::from_ref(&origin), value.span)?;
-            if shared
-                && matches!(
-                    &unparen(value).kind,
-                    ExprKind::Call { .. } | ExprKind::Path(_)
-                )
-            {
+            if let ExprKind::MethodCall { receiver, args, .. } = &unparen(value).kind {
+                let storage = self.ctx.env.record_storage_name(origin.binding)
+                    .ok_or(crate::TypeError::UnknownRecordOrigin { span: value.span })?;
+                let through = std::iter::once(receiver.as_ref()).chain(args.iter()).find_map(|input| {
+                    let name = lexical_place_root(field_root(input).0)?;
+                    if name == storage.as_str() { return None; }
+                    let (argument, _) = self.call_input_place(input)?;
+                    let root = self.ctx.env.record_source(name, true)?;
+                    (argument.binding == origin.binding && origin.fields.starts_with(&argument.fields)
+                        && root.binding == origin.binding && origin.fields.starts_with(&root.fields))
+                        .then(|| (Text::from(name), root.fields.len()))
+                });
+                self.borrow_tracker.retain_method_result(
+                    holder, (storage, &origin.fields),
+                    through.as_ref().map(|(name, start)| (name, &origin.fields.as_slice()[*start..])),
+                    !shared, value.span,
+                )?;
+            } else if shared && matches!(&unparen(value).kind, ExprKind::Call { .. } | ExprKind::Path(_)) {
                 self.retain_origin(&origin, Some(holder), value.span)?;
             }
             return Ok(Some(ReferenceOrigin::Exact(origin)));
@@ -1565,7 +1577,17 @@ impl TypeChecker {
                     if !self.check_payload_origin_observation(&place, projection.span) {
                         return ProjectionOrigins::Invalidated;
                     }
-                    return self.ctx.env.inline_field_value_origins(&place)
+                    // An exclusive input with just one potentially lending field has
+                    // no sibling field through which the same external loan can be read.
+                    // Keep the address of that slot distinct from unrelated inline data.
+                    let exclusive_field = place.fields.len() == 1
+                        && self.ctx.env.is_incoming_referent(place.binding)
+                        && matches!(self.place_reference_head(&owner, expr.span),
+                            Ok(Type::Reference { mutable: true, .. } | Type::CheckedReference { mutable: true, .. }))
+                        && self.extract_record_fields(&self.record_conversion_head(&owner)).is_ok_and(|fields|
+                            fields.contains_key(&field.name) && fields.iter().all(|(name, ty)|
+                                name == &field.name || !self.may_supply_call_borrow(ty)));
+                    return self.ctx.env.inline_field_value_origins(&place, exclusive_field)
                         .map_or(ProjectionOrigins::Unknown, ProjectionOrigins::Known);
                 }
                 expr.as_ref()

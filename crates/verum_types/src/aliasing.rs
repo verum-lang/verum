@@ -54,6 +54,14 @@ impl Default for RefId {
     }
 }
 
+/// Field and constant-index labels contain no dots. A whole place overlaps
+/// every projection, and a projected write overlaps its ancestors and descendants.
+fn projections_overlap(left: Option<&str>, right: Option<&str>) -> bool {
+    left.zip(right).is_none_or(|(left, right)| {
+        left.split('.').zip(right.split('.')).all(|(left, right)| left == right)
+    })
+}
+
 /// Represents an active borrow
 #[derive(Debug, Clone)]
 pub struct Borrow {
@@ -1082,17 +1090,60 @@ impl BorrowTracker {
                     {
                         return false;
                     }
-                    let (Some(write), Some(borrow)) = (projection, loan.field_path.as_ref()) else {
-                        return true;
-                    };
-                    // Field/index labels never contain dots. Zipping until either
-                    // path ends treats an ancestor/descendant pair as overlapping.
-                    write
-                        .split('.')
-                        .zip(borrow.as_str().split('.'))
-                        .all(|(a, b)| a == b)
+                    projections_overlap(projection, loan.field_path.as_deref())
                 })
             })
+    }
+
+    /// A selected method may reborrow a field through an existing handle.
+    /// Pin the original place across the parent's last use and the same
+    /// projection on the handle while that handle remains accessible.
+    pub(crate) fn retain_method_result(
+        &mut self, holder: &str, original: (Text, &[Text]),
+        through: Option<(&Text, &[Text])>, mutable: bool, span: Span,
+    ) -> Result<(), TypeError> {
+        let path = |fields: &[Text]| (!fields.is_empty()).then(|| {
+            Text::from(fields.iter().map(|name| name.as_str()).collect::<List<_>>().join("."))
+        });
+        let mut places = List::from_single((original.0, path(original.1)));
+        if let Some((name, fields)) = through {
+            places.push((name.clone(), path(fields)));
+        }
+        let parent_loans = through.and_then(|(name, _)| self.ref_holders.get(name));
+        for (root, field) in &places {
+            for borrow in self.ref_to_borrow.values() {
+                if borrow.target != *root || (!mutable && !borrow.is_mutable) { continue; }
+                if !projections_overlap(field.as_deref(), borrow.field_path.as_deref()) { continue; }
+                // A reborrow may use the parent's own permission only on the
+                // original place and only within the projection the parent holds.
+                if *root == places[0].0 && (!mutable || borrow.is_mutable)
+                    && parent_loans.is_some_and(|loans| loans.contains(&borrow.id))
+                    && borrow.field_path.as_deref().is_none_or(|prefix| field.as_deref().is_some_and(|child|
+                        child == prefix || child.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('.'))))
+                {
+                    continue;
+                }
+                return Err(TypeError::BorrowConflict {
+                    var: root.clone(), existing_borrow_span: borrow.span,
+                    existing_is_mut: borrow.is_mutable, new_borrow_span: span, new_is_mut: mutable,
+                });
+            }
+        }
+        for (root, field) in places {
+            let id = RefId::new();
+            let borrow = Borrow {
+                id, target: root.clone(), field_path: field.clone(), is_mutable: mutable,
+                span, scope_depth: self.scope_depth,
+            };
+            if let Some(field) = field {
+                self.register_field_borrow(format!("{root}.{field}").into(), borrow);
+            } else {
+                self.register_borrow(borrow);
+            }
+            self.register_holder(holder, id);
+        }
+        self.clear_last_borrow();
+        Ok(())
     }
 
     /// Clone the tracker for branch analysis

@@ -2214,11 +2214,13 @@ impl TypeEnv {
     }
 
     /// Distinct inline slots can hold references to the same external object.
-    /// Only observed field contents supply a narrower referent identity.
+    /// An exclusive input whose other fields cannot expose a loan can retain
+    /// the selected slot. Previously inserted loans still travel with the value.
     pub(crate) fn inline_field_value_origins(
-        &self, source: &crate::ty::RecordReceiver,
+        &self, source: &crate::ty::RecordReceiver, exclusive_field: bool,
     ) -> Option<List<crate::ty::RecordReceiver>> {
-        self.stored_value_origins(source, StoredRead::InlineField)
+        let read = if exclusive_field { StoredRead::Referent } else { StoredRead::InlineField };
+        self.stored_value_origins(source, read)
     }
 
     fn stored_value_origins(
