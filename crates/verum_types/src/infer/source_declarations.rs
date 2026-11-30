@@ -843,11 +843,19 @@ impl TypeChecker {
 
         let protocol = self.path_to_string(&bound.protocol);
         let mut owners = Vec::new();
+        let mut external_nominal = None;
         let (key_name, names) = if let Some((module, declaration)) =
             self.source_receiver_declaration(receiver)
         {
             let name = declaration.name.name.clone();
-            let key = Self::source_type_declaration_key(module.path.to_string().as_str(), &name);
+            let owner = module.path.to_string();
+            let key = Self::source_type_declaration_key(&owner, &name);
+            if let Some((protocol_owner, _)) = protocol.rsplit_once('.')
+                && protocol_owner != owner
+                && let Some(provider) = self.module_registry.read().get_by_path(protocol_owner)
+            {
+                external_nominal = Some((provider, owner, name.clone()));
+            }
             owners.push(module);
             (key, vec![name])
         } else if let Some(name) = self.protocol_checker.read().builtin_source_receiver_name(receiver)
@@ -910,6 +918,12 @@ impl TypeChecker {
                     &module.ast, name.as_str(), owner.as_str(), Some(&protocol),
                 )
             })
+        });
+        let result = result.and_then(|()| {
+            if let Some((provider, owner, name)) = external_nominal {
+                self.import_protocol_owner_nominal_impls(&provider, &protocol, &owner, &name)?;
+            }
+            Ok(())
         });
         self.decl_param_frames = frames;
         self.source_type_registration.projection_assumptions = assumptions;
