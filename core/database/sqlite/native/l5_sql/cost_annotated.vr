@@ -104,6 +104,12 @@ public type CostAnnotatedPlan is {
     children: List<CostAnnotatedPlan>,
 };
 
+implement CostAnnotatedPlan {
+    public(in core.database.sqlite.native.l5_sql) fn plan_node(&self) -> &PlanNode { self.node.as_ref() }
+    public(in core.database.sqlite.native.l5_sql) fn children(&self) -> &List<CostAnnotatedPlan> { &self.children }
+    public(in core.database.sqlite.native.l5_sql) fn seek_plan(&self) -> &Maybe<AccessPlan> { &self.seek_plan }
+}
+
 // -----------------------------------------------------------------------------
 // Statistics catalogue
 // -----------------------------------------------------------------------------

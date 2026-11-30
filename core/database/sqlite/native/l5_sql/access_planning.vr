@@ -89,6 +89,11 @@ public type RangeBound is {
     value: Heap<Expr>,
 };
 
+implement RangeBound {
+    public(in core.database.sqlite.native.l5_sql) fn expression(&self) -> &Expr { self.value.as_ref() }
+    public(in core.database.sqlite.native.l5_sql) fn operator(&self) -> &RangeOp { &self.op }
+}
+
 /// Full access plan for a table-scan-shaped subtree.
 ///
 /// Field semantics:
@@ -120,6 +125,14 @@ public type AccessPlan is {
     covers_projection: Bool,
     residual_predicate: Maybe<Expr>,
 };
+
+implement AccessPlan {
+    public(in core.database.sqlite.native.l5_sql) fn access_method(&self) -> &AccessMethod { &self.method }
+    public(in core.database.sqlite.native.l5_sql) fn seek_keys(&self) -> &List<Expr> { &self.seek_keys }
+    public(in core.database.sqlite.native.l5_sql) fn index_root_page(&self) -> Int { self.index_root_page }
+    public(in core.database.sqlite.native.l5_sql) fn range_upper(&self) -> &Maybe<RangeBound> { &self.range_upper }
+    public(in core.database.sqlite.native.l5_sql) fn residual_predicate(&self) -> &Maybe<Expr> { &self.residual_predicate }
+}
 
 /// Default plan: full scan with the entire predicate residual.
 public fn full_scan_plan(residual: Maybe<Expr>) -> AccessPlan {
