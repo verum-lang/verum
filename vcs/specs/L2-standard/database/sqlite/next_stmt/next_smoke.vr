@@ -17,8 +17,7 @@ static mut WALKED: Int64 = 0_i64;
 
 fn visit_in_order(id: Int64) {
     unsafe {
-        WALKED = WALKED + 1_i64;
-        assert_eq(id, WALKED);
+        WALKED = WALKED * 10_i64 + id;
     }
 }
 
@@ -76,7 +75,7 @@ fn test_walk_all_visits_every_entry() {
     let _ = l.register(3_i64);
     unsafe { WALKED = 0_i64; }
     walk_all(&l, visit_in_order);
-    unsafe { assert_eq(WALKED, 3_i64); }
+    unsafe { assert_eq(WALKED, 123_i64); }
 }
 
 fn main() {

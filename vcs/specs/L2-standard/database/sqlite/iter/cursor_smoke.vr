@@ -67,8 +67,8 @@ static mut STEP_CALLS: Int = 0;
 static mut ROW_HANDLE: Int64 = 0_i64;
 
 fn one_row_then_done(id: Int64) -> RawStepOutcome {
-    assert_eq(id, 17_i64);
     unsafe {
+        if id != 17_i64 { return RawMisuse; }
         STEP_CALLS = STEP_CALLS + 1;
         if STEP_CALLS == 1 { RawRow } else { RawDone }
     }
@@ -76,7 +76,10 @@ fn one_row_then_done(id: Int64) -> RawStepOutcome {
 
 fn note_handle(id: Int64) { unsafe { ROW_HANDLE = id; } }
 
-fn unexpected_step(_id: Int64) -> RawStepOutcome { panic("a terminal cursor called step again") }
+fn unexpected_step(_id: Int64) -> RawStepOutcome {
+    unsafe { STEP_CALLS = STEP_CALLS + 1; }
+    RawRow
+}
 
 fn test_cursor_initial_state_ready() {
     let c = cursor_open(7_i64);
@@ -89,7 +92,9 @@ fn test_cursor_step_done_terminates() {
     let mut c = cursor_open(1_i64);
     let _ = c.step(fake_step_done);
     assert(c.is_done());
+    unsafe { STEP_CALLS = 0; }
     assert_eq(outcome_code(&c.step(unexpected_step)), SQLITE_MISUSE);
+    unsafe { assert_eq(STEP_CALLS, 0); }
 }
 
 fn test_cursor_step_row_records() {
