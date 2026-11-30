@@ -137,10 +137,16 @@ impl TypeChecker {
         let mut sort = term.type_of();
         for _ in 0..64 {
             match self.place_reference_head(&sort, span)? {
-                Type::Reference { mutable: true, .. } => {
+                Type::Reference { mutable: true, .. }
+                | Type::CheckedReference { mutable: true, .. } => {
                     return Err(invalid(span, "a mutable reference cannot index a type"));
                 }
-                Type::Reference { inner, .. } => sort = *inner,
+                Type::UnsafeReference { .. } => {
+                    return Err(invalid(span, "an unchecked reference cannot index a type"));
+                }
+                Type::Reference { inner, .. } | Type::CheckedReference { inner, .. } => {
+                    sort = *inner
+                }
                 _ => return Ok(term),
             }
         }
@@ -268,10 +274,13 @@ impl TypeChecker {
                     && owner == header.identity
                 {
                     if let Some(method) = header.methods.get(&member.name) {
+                        let method = method
+                            .apply_owner(&bound.args, subject)
+                            .map_err(|message| invalid(span, message))?;
                         candidates.push(AppliedProtocolMethod {
                             owner,
                             arguments: bound.args.clone(),
-                            method: method.clone(),
+                            method,
                         });
                     }
                     continue;

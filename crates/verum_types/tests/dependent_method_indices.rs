@@ -187,6 +187,15 @@ fn restriction_has_an_index_at_each_declared_endpoint() {
 #[test]
 fn mutable_receivers_and_indices_cannot_be_stable_type_evidence() {
     let protocol = "type Fibers is protocol { pure fn at(&self,n:Int)->Type; };";
+    for (reference, reason) in [
+        ("&checked mut", "mutable reference"),
+        ("&unsafe", "unchecked reference"),
+        ("&unsafe mut", "unchecked reference"),
+    ] {
+        let source = format!("{protocol} fn bad<F:Fibers>(a:{reference} F,n:Int,v:a.at(n)){{}}");
+        let error = register(&source).err().expect("unstable receiver");
+        assert!(error.contains(reason), "{source}: {error}");
+    }
     let error = register(&format!(
         "{protocol} fn bad<F:Fibers>(a:&mut F,n:Int,v:a.at(n)){{}}"
     ))
@@ -215,4 +224,17 @@ fn nested_index_terms_have_a_bounded_source_check() {
     register(&source(5)).unwrap();
     let error = register(&source(35)).err().expect("nesting rejection");
     assert!(error.contains("nesting limit"), "{error}");
+}
+
+#[test]
+fn the_same_generic_protocol_applied_to_different_domains_uses_its_selected_domain() {
+    let prefix = "type Fibers<I> is protocol {
+        pure fn at(&self,i:I)->Type;
+        fn transfer<F:Fibers<Bool>>(&self, p:&F, i:I, flag:Bool, a:p.at(flag), b:self.at(i)); };";
+    register(prefix).unwrap();
+    let bad = prefix.replace("a:p.at(flag)", "a:p.at(i)");
+    let error = register(&bad)
+        .err()
+        .expect("Bool and I are distinct domains");
+    assert!(error.contains("expects"), "{error}");
 }
