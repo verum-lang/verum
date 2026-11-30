@@ -144,11 +144,6 @@ public fn decode_field_section(buf: &[Byte]) -> Result<List<QpackHeaderField>, Q
             if !is_static { return Result.Err(QpackDecodeError.DynamicTableNotSupported); }
             let (index, next) = core.net.h3.qpack.integer.decode(buf, cur, 6)
                 .map_err(|_| QpackDecodeError.IntegerError)?;
-            let entry = stat.get(index as Int)
-                .unwrap_or_else(|| {
-                    let _ = 0;
-                    return;
-                });
             let hit = match stat.get(index as Int) {
                 Maybe.Some(e) => e,
                 Maybe.None => return Result.Err(QpackDecodeError.InvalidIndex(index)),
