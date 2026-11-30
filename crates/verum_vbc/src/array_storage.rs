@@ -289,20 +289,42 @@ fn scalar_register_pair(operands: &[u8]) -> Option<(Reg, &[u8])> {
 /// returned storage only; the caller must independently prove that this exact
 /// body is selected. Declarations, stubs and signatures supply no storage fact.
 ///
-/// Branches, multiple returns, parameter forwarding and unknown returned values
-/// remain unproved. No last-emitted-wins rule crosses a control-flow join. The
-/// transfer whitelist rejects calls, suspension and every unknown instruction;
-/// no later allocation can turn unknown reachability into a body-wide proof.
+/// Only a linear successful path supplies a summary. A structured handler that
+/// drops locals and rethrows has no return edge. Other branches, recovery,
+/// calls, suspension and unknown instructions provide no body-wide proof.
 pub fn straight_line_array_return(instructions: &[Instruction]) -> Maybe<ArrayResultFact> {
     let mut facts = ArrayResultFacts::default();
     let mut result = None;
     let mut returned = false;
-    for instruction in instructions {
+    let mut handlers = verum_common::List::new();
+    let mut pc = 0;
+    while let Some(instruction) = instructions.get(pc) {
         match instruction {
+            Instruction::Nop if returned => {}
+            _ if returned => return None,
+            Instruction::TryBegin { handler_offset } => {
+                let handler = pc.checked_add_signed(*handler_offset as isize)?;
+                if handler <= pc || handler >= instructions.len()
+                    || handlers.last().is_some_and(|outer| handler >= *outer) { return None; }
+                handlers.push(handler);
+            }
+            Instruction::TryEnd => {
+                // The normal edge jumps over this scope's complete handler.
+                // A handler that can resume, return, or enter another region
+                // may produce a different value and needs a control-flow join.
+                let handler = handlers.pop()?;
+                let jump = pc.checked_add(1)?;
+                if handler != jump.checked_add(1)? { return None; }
+                let Instruction::Jmp { offset } = instructions.get(jump)? else { return None; };
+                let resume = jump.checked_add_signed(*offset as isize)?;
+                let (last, drops) = instructions.get(handler..resume)?.split_last()?;
+                if !matches!(last, Instruction::RethrowException) || drops.is_empty()
+                    || !drops.iter().all(|op| matches!(op, Instruction::DropTyped { .. })) { return None; }
+                pc = resume;
+                continue;
+            }
             Instruction::Ret { value } => {
-                if returned {
-                    return None;
-                }
+                if !handlers.is_empty() { return None; }
                 returned = true;
                 result = match facts.get(*value) {
                     Some(fact @ (ArrayResultFact::List | ArrayResultFact::Packed { .. })) => {
@@ -312,11 +334,10 @@ pub fn straight_line_array_return(instructions: &[Instruction]) -> Maybe<ArrayRe
                 };
             }
             Instruction::RetV => return None,
-            Instruction::Nop if returned => {}
-            _ if returned => return None,
             _ if !facts.observe(instruction) => return None,
             _ => {}
         }
+        pc += 1;
     }
     result
 }

@@ -42,8 +42,13 @@ fn only_stable_slice_operands(body: &[Instruction], parameters: &[verum_vbc::mod
         if inputs.len() > 64 { return false; }
     }
     if inputs.is_empty() { return false; }
-    body.iter().all(|op| operands::Operands::decode(op)
-        .is_some_and(|operands| operands.preserves_slice_parameters(&inputs)))
+    body.iter().all(|op| match op {
+        // These instructions only change the active handler or transfer control.
+        // Every instruction in the handler still undergoes the same operand check.
+        Instruction::TryBegin { .. } | Instruction::TryEnd | Instruction::RethrowException => true,
+        _ => operands::Operands::decode(op)
+            .is_some_and(|operands| operands.preserves_slice_parameters(&inputs)),
+    })
 }
 
 /// The backend's existing function-ID map supplies the actual LLVM target. If

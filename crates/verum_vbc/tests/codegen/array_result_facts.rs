@@ -262,6 +262,43 @@ fn parameter_unknown_call_and_mixed_returns_have_no_storage_summary() {
 }
 
 #[test]
+fn only_the_rethrow_edge_can_be_excluded_from_a_return_storage_summary() {
+    use super::{ArrayResultFact, straight_line_array_return};
+    use crate::types::{TypeId, TypeRef};
+    let scope = [
+        Instruction::NewList { dst: Reg(0), capacity_hint: 2 },
+        Instruction::TryBegin { handler_offset: 4 },
+        Instruction::Mov { dst: Reg(1), src: Reg(0) },
+        Instruction::TryEnd,
+        Instruction::Jmp { offset: 3 },
+        Instruction::DropTyped { src: Reg(0), type_ref: TypeRef::instantiated(TypeId::LIST, [TypeRef::Concrete(TypeId::U8)]) },
+        Instruction::RethrowException,
+        Instruction::Ret { value: Reg(1) },
+    ];
+    assert_eq!(straight_line_array_return(&scope), Some(ArrayResultFact::List));
+    let mut nested = vec![scope[0].clone(), Instruction::TryBegin { handler_offset: 9 }];
+    nested.extend_from_slice(&scope[1..7]);
+    nested.extend_from_slice(&scope[3..]);
+    assert_eq!(straight_line_array_return(&nested), Some(ArrayResultFact::List));
+    nested[2] = Instruction::TryBegin { handler_offset: 8 };
+    assert_eq!(straight_line_array_return(&nested), None);
+    for (pc, replacement) in [
+        (1, Instruction::TryBegin { handler_offset: 5 }),
+        (1, Instruction::TryBegin { handler_offset: -1 }),
+        (3, Instruction::Nop),
+        (4, Instruction::Jmp { offset: 2 }),
+        (4, Instruction::Jmp { offset: -2 }),
+        (5, Instruction::Mov { dst: Reg(1), src: Reg(0) }),
+        (6, Instruction::Ret { value: Reg(0) }),
+        (6, Instruction::Jmp { offset: 1 }),
+    ] {
+        let mut body = scope.clone();
+        body[pc] = replacement;
+        assert_eq!(straight_line_array_return(&body), None, "{body:?}");
+    }
+}
+
+#[test]
 fn unknown_flow_before_a_later_allocation_cannot_establish_a_body_summary() {
     use super::straight_line_array_return;
     for prefix in [

@@ -181,6 +181,29 @@ fn only_an_independent_slice_parameter_can_cross_an_unrelated_array_allocation()
 }
 
 #[test]
+fn independent_slice_admission_checks_even_the_exceptional_cleanup_operands() {
+    use verum_vbc::{module::ParamDescriptor, types::TypeId};
+    let slice = TypeRef::Slice(Box::new(TypeRef::Concrete(TypeId::U8)));
+    let parameters = [ParamDescriptor { type_ref: slice.clone(), ..Default::default() }];
+    let allocation = Instruction::MemExtended {
+        sub_op: MemSubOpcode::NewByteArray.to_byte(), operands: vec![8, 1, 2],
+    };
+    for (released, admitted) in [(Reg(8), true), (Reg(0), false)] {
+        let body = [
+            Instruction::TryBegin { handler_offset: 4 },
+            allocation.clone(),
+            Instruction::TryEnd,
+            Instruction::Jmp { offset: 3 },
+            Instruction::DropTyped { src: released, type_ref: slice.clone() },
+            Instruction::RethrowException,
+            Instruction::GetE { dst: Reg(5), arr: Reg(0), idx: Reg(3) },
+        ];
+        let mut storage = ArrayStorage::for_body(&body, &parameters);
+        assert_eq!(storage.finish_instruction(&allocation).is_ok(), admitted);
+    }
+}
+
+#[test]
 fn native_array_admission_uses_the_receiver_of_each_source_index() {
     use crate::llvm::{LoweringConfig, VbcToLlvmLowering};
     let independent = include_str!("../fixtures/independent_array_slice.vr");
