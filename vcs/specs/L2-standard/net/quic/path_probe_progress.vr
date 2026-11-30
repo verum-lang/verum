@@ -1,0 +1,33 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: quic, path-mtu
+// @description: A live MTU search retries a lost probe and an inactive search ignores further loss.
+module quic_probe_progress;
+mount core.base.maybe.Maybe;
+mount core.time.instant.Instant;
+mount core.net.quic.path_mtu.{PmtuTracker, BASE_PLPMTU, ETHERNET_PLPMTU};
+
+fn probe_mtu_progress() -> Int {
+    let now = Instant.from_nanos(10_000);
+    let mut tracker = PmtuTracker.new(now);
+    tracker.on_probe_lost();
+    if tracker.probe_in_flight() is Maybe.Some(_) { return 0; }
+    tracker.begin_search(ETHERNET_PLPMTU);
+    tracker.on_probe_lost();
+    tracker.on_probe_lost();
+    match tracker.probe_in_flight() {
+        Maybe.Some(size) => if size != ETHERNET_PLPMTU { return 0; },
+        Maybe.None => return 0,
+    }
+    tracker.on_probe_lost();
+    tracker.on_probe_lost();
+    if tracker.probe_in_flight() is Maybe.Some(_) || tracker.plpmtu() != BASE_PLPMTU { return 0; }
+    tracker.begin_search(ETHERNET_PLPMTU);
+    tracker.on_probe_lost();
+    tracker.on_probe_acked(ETHERNET_PLPMTU, now);
+    tracker.on_probe_lost();
+    if tracker.plpmtu() == ETHERNET_PLPMTU && tracker.probe_in_flight() is Maybe.None { 1 } else { 0 }
+}
+
+fn main() { assert(probe_mtu_progress() == 1); }

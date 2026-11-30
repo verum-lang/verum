@@ -148,19 +148,17 @@ implement PmtuTracker {
     /// Probe lost (timeout or negative ACK). Back off toward BASE if
     /// MAX_PROBES exceeded; otherwise retry.
     public fn on_probe_lost(&mut self) {
-        match &self.state {
+        let next = match &self.state {
             PmtuState.Search { probed_size, probes_sent } => {
-                if *probes_sent + 1 > MAX_PROBES {
-                    self.state = PmtuState.ErrorDown { next_probe: BASE_PLPMTU };
+                if *probes_sent >= MAX_PROBES {
+                    PmtuState.ErrorDown { next_probe: BASE_PLPMTU }
                 } else {
-                    self.state = PmtuState.Search {
-                        probed_size:  *probed_size,
-                        probes_sent:  *probes_sent + 1,
-                    };
+                    PmtuState.Search { probed_size: *probed_size, probes_sent: *probes_sent + 1 }
                 }
             },
-            _ => {},
-        }
+            _ => return,
+        };
+        self.state = next;
     }
 
     /// Expose current PLPMTU so the send path can clamp to it.

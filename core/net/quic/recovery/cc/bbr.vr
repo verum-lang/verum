@@ -116,12 +116,14 @@ public const LOSS_THRESH_DEN: UInt32 = 100_u32;
 // State machine
 // =============================================================================
 
+@derive(Clone)
 public type BbrPhase is
       Startup
     | Drain
     | ProbeBw(ProbeBwPhase)
     | ProbeRtt { entered_at: Instant };
 
+@derive(Clone)
 public type ProbeBwPhase is Up | Down | Cruise(UInt32);
 
 // =============================================================================
@@ -370,23 +372,16 @@ implement Bbr {
 
     fn advance_probe_bw(&mut self) {
         // 8-RTT cycle: 1 × Up, 1 × Down, 6 × Cruise.
-        match &self.phase {
-            BbrPhase.ProbeBw(ProbeBwPhase.Up)   => {
-                self.phase = BbrPhase.ProbeBw(ProbeBwPhase.Down);
-            },
-            BbrPhase.ProbeBw(ProbeBwPhase.Down) => {
-                self.phase = BbrPhase.ProbeBw(ProbeBwPhase.Cruise(0_u32));
-            },
+        let next = match &self.phase {
+            BbrPhase.ProbeBw(ProbeBwPhase.Up) => ProbeBwPhase.Down,
+            BbrPhase.ProbeBw(ProbeBwPhase.Down) => ProbeBwPhase.Cruise(0_u32),
             BbrPhase.ProbeBw(ProbeBwPhase.Cruise(n)) => {
-                let next = *n + 1_u32;
-                if next >= 6_u32 {
-                    self.phase = BbrPhase.ProbeBw(ProbeBwPhase.Up);
-                } else {
-                    self.phase = BbrPhase.ProbeBw(ProbeBwPhase.Cruise(next));
-                }
+                let count = *n + 1_u32;
+                if count >= 6_u32 { ProbeBwPhase.Up } else { ProbeBwPhase.Cruise(count) }
             },
-            _ => {},
-        }
+            _ => return,
+        };
+        self.phase = BbrPhase.ProbeBw(next);
     }
 
     fn maybe_enter_probe_rtt(&mut self, now: Instant) {
@@ -399,15 +394,13 @@ implement Bbr {
     }
 
     fn maybe_exit_probe_rtt(&mut self, now: Instant) {
-        match &self.phase {
-            BbrPhase.ProbeRtt { entered_at } => {
-                let dwell = now.duration_since(entered_at.clone())
-                    .unwrap_or_else(|| Duration.from_secs(0));
-                if dwell >= PROBE_RTT_DURATION {
-                    self.phase = BbrPhase.ProbeBw(ProbeBwPhase.Cruise(0_u32));
-                }
-            },
-            _ => {},
+        let dwell = match &self.phase {
+            BbrPhase.ProbeRtt { entered_at } => now.duration_since(entered_at.clone())
+                .unwrap_or_else(|| Duration.from_secs(0)),
+            _ => return,
+        };
+        if dwell >= PROBE_RTT_DURATION {
+            self.phase = BbrPhase.ProbeBw(ProbeBwPhase.Cruise(0_u32));
         }
     }
 }
