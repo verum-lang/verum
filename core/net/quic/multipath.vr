@@ -78,6 +78,7 @@ mount core.net.quic.connection_id.{ConnectionId};
 // PathId — typed varint wrapper
 // =============================================================================
 
+@derive(Clone)
 public type PathId is { value: UInt64 };
 
 implement PathId {
@@ -309,51 +310,49 @@ implement MultipathScheduler for RoundRobinScheduler {
 // minimum (pass_count / weight). Retired paths are skipped.
 
 public type WeightedScheduler is {
-    pass_counts: Shared<Map<UInt64, AtomicInt>>,
+    pass_counts: Shared<Mutex<Map<UInt64, Int>>>,
 };
 
 implement WeightedScheduler {
     public fn new() -> WeightedScheduler {
-        WeightedScheduler { pass_counts: Shared.new(Map.new()) }
+        WeightedScheduler { pass_counts: Shared.new(Mutex.new(Map.new())) }
     }
 }
 
 implement MultipathScheduler for WeightedScheduler {
     fn next_path(&self, paths: &PathSet) -> Maybe<PathId> {
-        let p = paths.paths.lock().unwrap_or_else(|p| p.into_inner());
+        let paths_guard = match paths.paths.lock() {
+            Result.Ok(guard) => guard,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
+        let p = paths_guard.deref();
         let n = p.len();
         if n == 0 { return Maybe.None; }
-        let mut counts = self.pass_counts.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = match self.pass_counts.lock() {
+            Result.Ok(guard) => guard,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
+        let counts = guard.deref_mut();
         let mut best: Int = -1;
+        let mut best_count: Int = 0;
         let mut best_score: Float = 1.0e30;
         let mut i: Int = 0;
         while i < n {
             if !p[i].is_retired() && p[i].scheduler_weight > 0 {
                 let id = p[i].id.raw();
-                let cnt = match counts.get(&id) {
-                    Maybe.Some(c) => c.load(MemoryOrdering.Acquire),
-                    Maybe.None    => 0,
-                };
+                let cnt = counts.get_or(id, 0);
                 let score = (cnt as Float) / (p[i].scheduler_weight as Float);
                 if score < best_score {
                     best_score = score;
                     best = i;
+                    best_count = cnt;
                 }
             }
             i = i + 1;
         }
         if best < 0 { return Maybe.None; }
         let id = p[best].id.raw();
-        let cnt = match counts.get(&id) {
-            Maybe.Some(c) => c,
-            Maybe.None    => {
-                let c = AtomicInt.new(0);
-                counts.insert(id, c);
-                counts.get(&id)
-                    .expect("multipath counts: just inserted id above — get is_some")
-            }
-        };
-        cnt.fetch_add(1, MemoryOrdering.AcqRel);
+        let _ = counts.insert(id, best_count + 1);
         Maybe.Some(p[best].id.clone())
     }
 }
