@@ -10,7 +10,7 @@
 
 mount core.*;
 mount core.collections.List;
-mount core.net.h3.frame.{H3Frame};
+mount core.net.h3.frame.{encode_frame};
 mount core.net.h3.push.{
     PushEmitter, PushError, PushReservation,
     PUSH_STREAM_TYPE,
@@ -34,21 +34,34 @@ fn grant_then_reserve_succeeds() {
     let headers_a: List<Byte> = [0xD1_u8, 0x50_u8, 0x02_u8, 0x2F_u8, 0x01_u8];
     match emitter.reserve(headers_a) {
         Ok(r) => {
-            assert(r.push_id == 0_u64);
-            match r.promise {
-                H3Frame.PushPromiseFrame { push_id, encoded_headers: _ } => {
-                    assert(push_id == 0_u64);
-                },
-                _ => panic("expected PushPromiseFrame"),
-            }
+            assert(r.id() == 0_u64);
+            let frame = r.into_frame();
+            let mut wire: List<Byte> = List.new();
+            encode_frame(&frame, &mut wire);
+            assert(wire.len() == 8);
+            assert(wire[0] == 5_u8 && wire[1] == 6_u8 && wire[2] == 0_u8);
+            assert(wire[3] == 0xD1_u8 && wire[7] == 0x01_u8);
         },
         Err(_) => panic("first reserve under budget must succeed"),
     }
 
     let headers_b: List<Byte> = [0xD1_u8];
     match emitter.reserve(headers_b) {
-        Ok(r) => assert(r.push_id == 1_u64),
+        Ok(r) => assert(r.id() == 1_u64),
         Err(_) => panic("second reserve under budget must succeed"),
+    }
+}
+
+fn zero_grant_allows_one_push() {
+    let mut emitter = PushEmitter.new();
+    emitter.grant(0_u64);
+    match emitter.reserve([]) {
+        Ok(r) => assert(r.id() == 0_u64),
+        Err(_) => panic("zero grant permits the first push"),
+    }
+    match emitter.reserve([]) {
+        Err(PushError.BudgetExhausted {..}) => {},
+        _ => panic("zero grant permits one push"),
     }
 }
 
@@ -86,6 +99,7 @@ fn stream_type_constant_matches_rfc() {
 public fn main() -> Int {
     reserve_without_grant_fails();
     grant_then_reserve_succeeds();
+    zero_grant_allows_one_push();
     cancelled_push_flagged();
     goaway_blocks_at_threshold();
     stream_type_constant_matches_rfc();

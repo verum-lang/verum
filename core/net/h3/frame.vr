@@ -143,6 +143,10 @@ public type H3Frame is
     | ReservedFrame { frame_type: UInt64, payload: List<Byte> };
 
 implement H3Frame {
+    public(in core.net.h3) fn push_promise(push_id: UInt64, encoded_headers: List<Byte>) -> H3Frame {
+        H3Frame.PushPromiseFrame { push_id: push_id, encoded_headers: encoded_headers }
+    }
+
     /// Frames legal on the control stream (RFC 9114 §6.2.1 +
     /// §7.2.4).
     public fn is_control_stream_legal(&self) -> Bool {
