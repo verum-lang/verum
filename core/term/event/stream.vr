@@ -31,6 +31,7 @@ mount super.parser.InputParser;
 mount super.source.{poll_read, blocking_read};
 mount super.super.raw.{RawTerminal, TerminalSize};
 mount core.async.select.yield_now;
+mount core.async.async_iterator.AsyncIterator;
 mount core.sys.FileDesc;
 
 // =============================================================================

@@ -1,0 +1,15 @@
+// @test: typecheck-pass
+// @tier: 0
+// @level: L2
+// @tags: async, terminal, iterator
+
+module event_client;
+mount core.async.async_iterator.AsyncIterator;
+mount core.term.event.{AsyncEventStream, Event};
+mount core.sys.FileDesc;
+
+async fn receive(stream: &mut AsyncEventStream) -> Maybe<Event> {
+    stream.next().await
+}
+
+fn main() {}

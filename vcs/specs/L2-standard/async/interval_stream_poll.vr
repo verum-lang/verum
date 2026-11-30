@@ -1,0 +1,33 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, stream, interval
+// @expected-exit: 0
+
+module interval_client;
+mount core.async.interval.{AsyncInterval, interval, interval_ms};
+mount core.async.poll.Poll;
+mount core.async.stream.Stream;
+mount core.async.waker.{Context, noop_waker};
+mount core.time.Duration;
+
+fn read_tick(stream: &mut AsyncInterval) -> Int {
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    match stream.poll_next(&mut cx) {
+        Poll.Ready(Maybe.Some(())) => 1,
+        Poll.Pending => 2,
+        _ => 0,
+    }
+}
+
+fn probe_interval() -> Int {
+    let mut immediate = interval(Duration.from_millis(-1));
+    let mut delayed = interval_ms(60000);
+    delayed.reset();
+    let first = read_tick(&mut immediate);
+    let second = read_tick(&mut immediate);
+    let later = read_tick(&mut delayed);
+    if first == 1 && second == 1 && later == 2 { 73 } else { 0 }
+}
+fn main() { assert(probe_interval() == 73); }

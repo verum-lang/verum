@@ -43,6 +43,7 @@ mount core.time.{Duration};
 mount core.time.instant.{Instant};
 mount core.time.{Time};
 mount core.async.poll.{Poll};
+mount core.async.stream.Stream;
 mount core.async.waker.{Context};
 
 // =============================================================================
