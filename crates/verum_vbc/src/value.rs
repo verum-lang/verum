@@ -17,11 +17,8 @@
 //! (3 bits, 8 possible tags) to avoid collision with the quiet bit.
 //!
 //! ```text
-//! Float (non-NaN): [sign][exponent=0x7FF][0][mantissa] - regular value
-//! Tagged value: 0x7FF8_TTPP_PPPP_PPPP
-//!  ^ quiet bit (always 1)
-//!  ^^^ tag (3 bits, 0-7)
-//!  ^^^^^^^^^^^^ payload (48 bits)
+//! Unboxed float: [sign][exponent:11][fraction:52]
+//! Tagged value:  [sign][0x7FF][quiet:1][tag:3][payload:48]
 //! ```
 //!
 //! # Tags
@@ -35,7 +32,7 @@
 //! | 0x4 | Small string | Up to 6 UTF-8 bytes |
 //! | 0x5 | TypeRef | Type ID |
 //! | 0x6 | FunctionRef | Function ID |
-//! | 0x7 | NaN | Original NaN bits |
+//! | 0x7 | Quiet NaN | IEEE sign and low 48 fraction bits |
 
 use std::fmt;
 
@@ -106,7 +103,7 @@ pub mod nanbox {
     pub const TAG_TYPE_REF: u64 = 0x5;
     /// Function reference — payload is a 48-bit function id.
     pub const TAG_FUNC_REF: u64 = 0x6;
-    /// Sentinel quiet NaN (a genuine float NaN, not a boxed value).
+    /// Boxed quiet NaN. The IEEE sign bit is preserved.
     pub const TAG_NAN: u64 = 0x7;
 
     /// Compose a tagged-header u64 from `NAN_BITS` and a 3-bit tag.
@@ -126,7 +123,7 @@ pub mod nanbox {
     pub const NAN_POINTER_HEADER: u64 = make_header(TAG_POINTER);
     // The marker in payload bit 47 belongs to VM handles. Linux AArch64
     // may use that same bit in an actual address. Store the address bit in
-    // the IEEE sign position, which from_f64 never uses for a boxed NaN.
+    // the IEEE sign position of the pointer tag.
     const ADDRESS_BIT: u64 = 1 << 47;
     const LOW_ADDRESS: u64 = ADDRESS_BIT - 1;
     const SIGN: u64 = 1 << 63;
@@ -167,6 +164,17 @@ pub mod nanbox {
     pub const NAN_FUNC_REF_HEADER: u64 = make_header(TAG_FUNC_REF);
     /// `Value` header for the NaN sentinel itself: `0x7FFF_0000_0000_0000`.
     pub const NAN_NAN_HEADER: u64 = make_header(TAG_NAN);
+
+    #[inline]
+    pub(super) const fn boxed_nan(bits: u64) -> bool {
+        bits & !(SIGN | PAYLOAD_MASK) == NAN_NAN_HEADER
+    }
+
+    #[inline]
+    pub(super) const fn unboxed_float(bits: u64) -> bool {
+        // Ordinary floats and signalling NaNs are disjoint from every tag.
+        bits & NAN_BITS != NAN_BITS || (bits & SIGN != 0 && !high_pointer(bits) && !boxed_nan(bits))
+    }
 }
 
 /// Maximum value for 48-bit signed integer (fits in payload).
@@ -721,22 +729,24 @@ impl Value {
 
     /// Creates a float value.
     ///
-    /// If the float is NaN, it's boxed specially to avoid confusion
-    /// with tagged values.
+    /// Signalling NaNs and quiet NaNs outside the tag space retain their
+    /// IEEE bits. Boxed quiet NaNs retain their sign and low 48 fraction bits.
     #[inline]
     pub fn from_f64(f: f64) -> Self {
-        let bits = f.to_bits();
-
-        // Check if it's a NaN (exponent all 1s, mantissa non-zero)
-        let is_nan = (bits & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000
-            && (bits & 0x000F_FFFF_FFFF_FFFF) != 0;
-
-        if is_nan {
-            // Box NaN with special tag to preserve original bits
-            Value(NAN_BITS | (TAG_NAN << TAG_SHIFT) | (bits & PAYLOAD_MASK))
+        let raw = Self(f.to_bits());
+        if raw.is_float() {
+            raw
         } else {
-            Value(bits)
+            Self(raw.0 | TAG_MASK)
         }
+    }
+
+    /// Constructs an exact binary64 value for a bitcast or a constant load.
+    /// The three tag bits of a boxed quiet NaN cannot also carry its fraction.
+    #[inline]
+    pub(crate) fn try_from_f64_bits(bits: u64) -> Option<Self> {
+        let value = Self::from_f64(f64::from_bits(bits));
+        (bits & TAG_MASK == 0 || !value.is_nan_float()).then_some(value)
     }
 
     /// Creates an integer value.
@@ -847,7 +857,7 @@ impl Value {
 
     /// Storage-only empty key. Safe Verum values never encode this payload:
     /// Unit has payload zero and register references require marker bit 47.
-    /// Floating NaNs use the separate TAG_NAN encoding in `from_f64`.
+    /// An IEEE value matching this sentinel is boxed under TAG_NAN.
     pub(crate) const VACANT_HASH_KEY: Self = Self(nanbox::NAN_UNIT_HEADER | 1);
 
     #[inline]
@@ -1032,19 +1042,15 @@ impl Value {
     /// Returns true if this value is a float (not a tagged value).
     #[inline]
     pub fn is_float(&self) -> bool {
-        // It's a float if it's not our tagged NaN pattern
-        // IEEE NaNs passed through from_f64 are canonicalized before tagging.
-        (self.0 & 0xFFF8_0000_0000_0000) != NAN_BITS && !nanbox::high_pointer(self.0)
+        nanbox::unboxed_float(self.0)
     }
 
-    /// True for a NaN-boxed float — the `TAG_NAN` value `from_f64(NaN)` produces.
-    /// `is_float()` deliberately returns false for it (it collides with the tag
-    /// prefix), yet `as_f64()` decodes it back to NaN; this predicate bridges the
-    /// two for callers that must classify a NaN as a float (e.g. value
-    /// marshaling, which otherwise mis-files a script's NaN result as opaque).
+    /// True for a boxed quiet NaN of either sign. Signalling NaNs and
+    /// unboxed quiet NaNs satisfy `is_float()`. Use `try_as_f64()` to
+    /// read every floating representation.
     #[inline]
     pub fn is_nan_float(&self) -> bool {
-        self.tag() == Some(TAG_NAN as u8)
+        nanbox::boxed_nan(self.0)
     }
 
     /// Returns true if this value is a tagged value (not a pure float).
@@ -1272,9 +1278,8 @@ impl Value {
     /// Panics if this is not a float value.
     #[inline]
     pub fn as_f64(&self) -> f64 {
-        if self.tag() == Some(TAG_NAN as u8) {
-            // Reconstruct original NaN
-            f64::from_bits(self.0 & PAYLOAD_MASK | 0x7FF8_0000_0000_0000)
+        if self.is_nan_float() {
+            f64::from_bits(self.0 & !TAG_MASK)
         } else {
             // T1048. An INTEGER reaching here is a caller's mistake — but
             // the behaviour it used to get was strictly worse than the
@@ -1570,7 +1575,7 @@ impl Value {
     /// Tries to extract as f64.
     #[inline]
     pub fn try_as_f64(&self) -> Option<f64> {
-        if self.is_float() || self.tag() == Some(TAG_NAN as u8) {
+        if self.is_float() || self.is_nan_float() {
             Some(self.as_f64())
         } else {
             None
@@ -1746,7 +1751,7 @@ impl fmt::Debug for Value {
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.is_float() {
+        if self.is_float() || self.is_nan_float() {
             write!(f, "{}", self.as_f64())
         } else if self.is_generator() {
             write!(f, "<generator#{}>", self.as_generator_id())

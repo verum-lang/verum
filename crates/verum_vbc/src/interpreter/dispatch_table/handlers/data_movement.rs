@@ -69,7 +69,7 @@ pub(in super::super) fn handle_loadf(
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let value = read_f64(state)?;
-    state.set_reg(dst, Value::from_f64(value));
+    state.set_reg(dst, super::super::exact_f64(value.to_bits(), "LoadF")?);
     Ok(DispatchResult::Continue)
 }
 

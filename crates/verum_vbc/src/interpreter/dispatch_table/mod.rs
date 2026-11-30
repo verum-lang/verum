@@ -692,6 +692,14 @@ pub(crate) fn do_return(
     Ok(DispatchResult::Continue)
 }
 
+/// Raw IEEE input has to round-trip through a register without changing its fraction.
+fn exact_f64(bits: u64, operation: &'static str) -> InterpreterResult<Value> {
+    Value::try_from_f64_bits(bits).ok_or_else(|| InterpreterError::UnsupportedRuntimeOperation {
+        operation: operation.into(),
+        reason: format!("binary64 quiet NaN 0x{bits:016x} exceeds the VM register's payload").into(),
+    })
+}
+
 /// Load a constant from the constant pool and produce a Value.
 pub(crate) fn load_constant(
     state: &mut InterpreterState,
@@ -710,7 +718,7 @@ pub(crate) fn load_constant(
     let literal = match constant {
         Constant::Int(i) => return Ok(Value::from_i64(*i)),
         Constant::Int128 { raw, signed } => return Ok(Value::from_i128_raw_signed(*raw, *signed)),
-        Constant::Float(f) => return Ok(Value::from_f64(*f)),
+        Constant::Float(f) => return exact_f64(f.to_bits(), "LoadConst"),
         Constant::String(id) => {
             let text = state.module.get_string(*id).ok_or_else(|| {
                 InterpreterError::InvalidBytecode {

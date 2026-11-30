@@ -1071,9 +1071,7 @@ fn arith_extended_body(
             let src = read_reg(state)?;
 
             let bits = lenient_i64(state.get_reg(src)) as u64;
-            let result = f64::from_bits(bits);
-
-            state.set_reg(dst, Value::from_f64(result));
+            state.set_reg(dst, super::super::exact_f64(bits, "F64FromBits")?);
             Ok(DispatchResult::Continue)
         }
 
