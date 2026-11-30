@@ -199,34 +199,74 @@ public type PollDescriptor is {
 /// The caller owns the descriptor and remains its sole reader.
 @cfg(any(target_os = "linux", target_os = "macos"))
 public fn poll_readable_now(fd: Int) -> Result<Bool, OSError> {
+    poll_readable(fd, 0)
+}
+
+/// Wait for data, EOF or a read error. A negative timeout waits indefinitely.
+/// Interrupted waits consume the original timeout budget.
+@cfg(any(target_os = "linux", target_os = "macos"))
+public(in core) fn poll_readable(fd: Int, timeout_ms: Int32) -> Result<Bool, OSError> {
     if fd < 0 || fd > 2147483647 { return Result.Err(OSError.from_code(9)); }
-    let mut descriptor = PollDescriptor { fd: fd as Int32, events: 1, revents: 0 };
+    let started = if timeout_ms > 0 { core.intrinsics.runtime.time.monotonic_nanos() } else { 0_u64 };
+    let mut remaining_ms = timeout_ms;
     loop {
-        match probe_descriptor(&mut descriptor) {
-            Result.Err(e) => if !e.interrupted() { return Result.Err(e); },
-            Result.Ok(0) => return Result.Ok(false),
-            Result.Ok(_) => {
-                if (descriptor.revents & 32) != 0 { return Result.Err(OSError.from_code(9)); }
+        match poll_flags(fd, remaining_ms) {
+            Result.Err(e) => {
+                if !e.interrupted() { return Result.Err(e); }
+                if timeout_ms > 0 {
+                    let elapsed_ms = (core.intrinsics.runtime.time.monotonic_nanos() - started) / 1000000_u64;
+                    if elapsed_ms >= timeout_ms as UInt64 { return Result.Ok(false); }
+                    remaining_ms = timeout_ms - elapsed_ms as Int32;
+                }
+            },
+            Result.Ok(flags) => {
+                if (flags & 32) != 0 { return Result.Err(OSError.from_code(9)); }
                 // POLLIN | POLLERR | POLLHUP. Read reports the terminal cause.
-                return Result.Ok((descriptor.revents & 25) != 0);
+                return Result.Ok((flags & 25) != 0);
             },
         }
     }
 }
 
+/// Store the pollfd in its eight-byte OS layout and retain its pointer across polling.
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn poll_flags(fd: Int, timeout_ms: Int32) -> Result<Int, OSError> {
+    // POSIX pollfd is an i32 fd and two i16 flag fields. Hand the kernel packed bytes.
+    let mut descriptor: [Byte; 8] = [0_u8; 8];
+    let pointer = (&mut descriptor[..]).as_mut_ptr();
+    let address = pointer as Int;
+    let _ = @intrinsic("store_i32", address, fd);
+    let low_byte = low_flag_byte();
+    let _ = @intrinsic("store_byte", address + 4 + low_byte, 1_u8);
+    let status = probe_descriptor(pointer, timeout_ms);
+    let flags = @intrinsic("load_byte", address + 6 + low_byte) as Int;
+    match status { Result.Ok(_) => Result.Ok(flags), Result.Err(error) => Result.Err(error) }
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn low_flag_byte() -> Int {
+    if core.intrinsics.platform.target_is_little_endian() { 0 } else { 1 }
+}
+
 @cfg(target_os = "linux")
-fn probe_descriptor(descriptor: &mut PollDescriptor) -> Result<Int, OSError> {
-    let timeout: [Int64; 2] = [0, 0];
-    // ppoll is available on both supported Linux architectures. nfds = 1,
-    // zero timespec, no signal mask; no libc enters the AOT call chain.
+fn probe_descriptor(descriptor: *mut Byte, timeout_ms: Int32) -> Result<Int, OSError> {
+    let ms = timeout_ms as Int64;
+    let mut timeout: [Byte; 16] = [0_u8; 16];
+    // ppoll reads two native signed words. A null pointer requests an indefinite wait.
+    let timeout_ptr = if timeout_ms < 0 { 0 } else {
+        let address = (&mut timeout[..]).as_mut_ptr() as Int;
+        let _ = @intrinsic("store_i64", address, ms / 1000);
+        let _ = @intrinsic("store_i64", address + 8, (ms % 1000) * 1000000);
+        address
+    };
     let result = unsafe { core.sys.linux.syscall.syscall_raw(core.sys.linux.arch.SYS_PPOLL,
-        descriptor as Int, 1, timeout.as_ptr() as Int, 0, 0, 0) };
+        descriptor as Int, 1, timeout_ptr, 0, 0, 0) };
     if result < 0 { Result.Err(OSError.from_code(-result)) } else { Result.Ok(result) }
 }
 
 @cfg(target_os = "macos")
-fn probe_descriptor(descriptor: &mut PollDescriptor) -> Result<Int, OSError> {
-    let result = unsafe { core.sys.darwin.libsystem.poll(descriptor, 1, 0) };
+fn probe_descriptor(descriptor: *mut Byte, timeout_ms: Int32) -> Result<Int, OSError> {
+    let result = unsafe { core.sys.darwin.libsystem.poll(descriptor, 1, timeout_ms) };
     if result < 0 { Result.Err(OSError.from_code(core.sys.darwin.libsystem.errno())) }
     else { Result.Ok(result as Int) }
 }

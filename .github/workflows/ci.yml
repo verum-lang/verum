@@ -789,6 +789,10 @@ jobs:
         timeout-minutes: 5
         run: cargo test --locked --release -p verum_cli --test run_manifest_tier
 
+      - name: Cancel and resume terminal input on a real pipe
+        timeout-minutes: 5
+        run: cargo test --locked --release -p verum_cli --test terminal_pipe_events
+
       - name: Source library import identity and visibility
         timeout-minutes: 5
         run: |
