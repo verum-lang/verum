@@ -27,26 +27,26 @@ mount collections.List;
 mount core.database.sqlite.native.constraints.conflict.{OnConflict, OcAbort};
 
 public type CheckConstraint is {
-    name: Maybe<Text>,
-    expr_sql: Text,
-    on_conflict: OnConflict,
+    public name: Maybe<Text>,
+    public expr_sql: Text,
+    public on_conflict: OnConflict,
 };
 
 public type NotNullConstraint is {
-    column: Text,
-    on_conflict: OnConflict,
+    public column: Text,
+    public on_conflict: OnConflict,
 };
 
 public type UniqueConstraint is {
-    name: Maybe<Text>,
-    columns: List<Text>,
-    on_conflict: OnConflict,
+    public name: Maybe<Text>,
+    public columns: List<Text>,
+    public on_conflict: OnConflict,
 };
 
 public type PrimaryKeyConstraint is {
-    columns: List<Text>,
-    autoincrement: Bool,
-    on_conflict: OnConflict,
+    public columns: List<Text>,
+    public autoincrement: Bool,
+    public on_conflict: OnConflict,
 };
 
 public type FkAction is FkNoAction | FkRestrict | FkSetNull | FkSetDefault | FkCascade;
@@ -62,22 +62,22 @@ public fn fk_action_name(a: &FkAction) -> Text {
 }
 
 public type ForeignKeyConstraint is {
-    name: Maybe<Text>,
-    from_columns: List<Text>,
-    target_table: Text,
-    target_columns: List<Text>,
-    on_update: FkAction,
-    on_delete: FkAction,
-    deferrable: Bool,
-    initially_deferred: Bool,
+    public name: Maybe<Text>,
+    public from_columns: List<Text>,
+    public target_table: Text,
+    public target_columns: List<Text>,
+    public on_update: FkAction,
+    public on_delete: FkAction,
+    public deferrable: Bool,
+    public initially_deferred: Bool,
 };
 
 public type GeneratedKind is GcStored | GcVirtual;
 
 public type GeneratedColumn is {
-    column: Text,
-    expr_sql: Text,
-    kind: GeneratedKind,
+    public column: Text,
+    public expr_sql: Text,
+    public kind: GeneratedKind,
 };
 
 // -----------------------------------------------------------------------------
@@ -130,12 +130,12 @@ public fn generated_new(column: Text, expr_sql: Text, kind: GeneratedKind) -> Ge
 // -----------------------------------------------------------------------------
 
 public type ConstraintSet is {
-    checks: List<CheckConstraint>,
-    not_nulls: List<NotNullConstraint>,
-    uniques: List<UniqueConstraint>,
-    primary_key: Maybe<PrimaryKeyConstraint>,
-    foreign_keys: List<ForeignKeyConstraint>,
-    generated_columns: List<GeneratedColumn>,
+    public checks: List<CheckConstraint>,
+    public not_nulls: List<NotNullConstraint>,
+    public uniques: List<UniqueConstraint>,
+    public primary_key: Maybe<PrimaryKeyConstraint>,
+    public foreign_keys: List<ForeignKeyConstraint>,
+    public generated_columns: List<GeneratedColumn>,
 };
 
 public fn constraint_set_new() -> ConstraintSet {

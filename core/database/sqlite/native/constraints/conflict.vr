@@ -35,7 +35,7 @@ public fn on_conflict_name(o: &OnConflict) -> Text {
 }
 
 public fn on_conflict_from_name(s: &Text) -> Maybe<OnConflict> {
-    let lo = ascii_lower(s);
+    let lo = s.to_ascii_lowercase();
     if lo == "abort".clone()    { return Maybe.Some(OcAbort); }
     if lo == "fail".clone()     { return Maybe.Some(OcFail); }
     if lo == "ignore".clone()   { return Maybe.Some(OcIgnore); }
@@ -62,18 +62,4 @@ public fn decision_for(policy: &OnConflict, msg: Text) -> ViolationDecision {
         OcReplace  => VdReplaceExisting,
         OcRollback => VdAbortAndRollbackTxn(msg),
     }
-}
-
-fn ascii_lower(s: &Text) -> Text {
-    let bs = s.as_bytes();
-    let mut out = Text.new();
-    let mut i: base.Int = 0;
-    while i < bs.len() {
-        let b: base.Byte = bs[i];
-        let lo: base.Byte =
-            if b >= (65 as base.Byte) && b <= (90 as base.Byte) { b + (32 as base.Byte) } else { b };
-        out.push_byte(lo);
-        i = i + 1;
-    }
-    out
 }

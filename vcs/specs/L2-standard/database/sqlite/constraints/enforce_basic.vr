@@ -16,7 +16,7 @@ mount core.database.sqlite.native.constraints.spec.{
     constraint_set_new,
 };
 mount core.database.sqlite.native.constraints.conflict.{
-    OnConflict, OcAbort, OcIgnore, OcReplace, OcRollback,
+    OnConflict, OcAbort, OcFail, OcIgnore, OcReplace, OcRollback,
     ViolationDecision, VdRaiseError, VdSilentlySkipRow,
     VdReplaceExisting, VdAbortAndRollbackTxn,
     decision_for, on_conflict_from_name,
@@ -67,6 +67,17 @@ fn test_unique_with_ignore_skips_row() {
     }
 }
 
+fn test_unnamed_unique_reports_columns_in_order() {
+    let mut columns: List<Text> = List.new();
+    columns.push("tenant");
+    columns.push("email");
+    let spec = unique_new(columns);
+    match enforce_unique(&"users", &spec, true) {
+        Some(VdRaiseError(message)) => assert_eq(message, "UNIQUE constraint failed on users: tenant, email"),
+        _ => panic("an unnamed unique violation should identify its columns"),
+    }
+}
+
 fn test_primary_key_with_replace() {
     let mut cols: List<Text> = List.new();
     cols.push("id".clone());
@@ -102,18 +113,14 @@ fn test_decision_for_abort() {
 }
 
 fn test_on_conflict_from_name() {
-    match on_conflict_from_name(&"abort".clone()) {
-        Some(_) => {},
-        None    => panic("'abort' should resolve"),
-    }
-    match on_conflict_from_name(&"FAIL".clone()) {
-        Some(_) => {},
-        None    => panic("case-insensitive 'FAIL' should resolve"),
-    }
-    match on_conflict_from_name(&"bogus".clone()) {
-        None    => {},
-        Some(_) => panic("'bogus' should not resolve"),
-    }
+    assert(on_conflict_from_name(&"abort") is Some(OcAbort));
+    assert(on_conflict_from_name(&"FAIL") is Some(OcFail));
+    assert(on_conflict_from_name(&"IgNoRe") is Some(OcIgnore));
+    assert(on_conflict_from_name(&"RePlAcE") is Some(OcReplace));
+    assert(on_conflict_from_name(&"ROLLBACK") is Some(OcRollback));
+    assert(on_conflict_from_name(&"") is None);
+    assert(on_conflict_from_name(&" rollback") is None);
+    assert(on_conflict_from_name(&"İGNORE") is None);
 }
 
 fn test_constraint_set_starts_empty() {
@@ -136,6 +143,7 @@ fn main() {
     test_not_null_violation();
     test_unique_with_ignore_skips_row();
     test_primary_key_with_replace();
+    test_unnamed_unique_reports_columns_in_order();
     test_foreign_key_violation_when_target_missing();
     test_decision_for_abort();
     test_on_conflict_from_name();

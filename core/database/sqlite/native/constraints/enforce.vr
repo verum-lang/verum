@@ -25,13 +25,13 @@
 module core.database.sqlite.native.constraints.enforce;
 
 mount base.{Text, Maybe, Bool};
-mount collections.List;
+mount core.collections.list.join_text;
 mount core.database.sqlite.native.l4_vdbe.register.{
-    Register, RNull, RInt,
+    Register, RNull,
 };
 mount core.database.sqlite.native.constraints.spec.{
     CheckConstraint, NotNullConstraint, UniqueConstraint,
-    PrimaryKeyConstraint, ForeignKeyConstraint, GeneratedColumn,
+    PrimaryKeyConstraint, ForeignKeyConstraint,
 };
 mount core.database.sqlite.native.constraints.conflict.{
     OnConflict, ViolationDecision, decision_for,
@@ -95,7 +95,7 @@ public fn enforce_unique(
     if !duplicate_found { return Maybe.None; }
     let detail = match &spec.name {
         Maybe.Some(n) => n.clone(),
-        Maybe.None    => join_columns(&spec.columns),
+        Maybe.None    => join_text(&spec.columns, &", "),
     };
     let msg = build_msg("UNIQUE constraint failed".clone(), table, &detail);
     Maybe.Some(decision_for(&spec.on_conflict, msg))
@@ -111,7 +111,7 @@ public fn enforce_primary_key(
     duplicate_found: Bool,
 ) -> Maybe<ViolationDecision> {
     if !duplicate_found { return Maybe.None; }
-    let detail = join_columns(&spec.columns);
+    let detail = join_text(&spec.columns, &", ");
     let msg = build_msg("PRIMARY KEY constraint failed".clone(), table, &detail);
     Maybe.Some(decision_for(&spec.on_conflict, msg))
 }
@@ -137,24 +137,4 @@ public fn enforce_foreign_key(
     };
     let msg = build_msg("FOREIGN KEY constraint failed".clone(), table, &detail);
     Maybe.Some(decision_for(&OnConflict.OcAbort, msg))
-}
-
-// -----------------------------------------------------------------------------
-// Helpers
-// -----------------------------------------------------------------------------
-
-fn join_columns(cols: &List<Text>) -> Text {
-    let mut out = Text.new();
-    let mut i: Int = 0;
-    while i < cols.len() {
-        if i > 0 {
-            out.push_byte(44 as Byte);
-            out.push_byte(32 as Byte);
-        }
-        let cb = cols[i].as_bytes();
-        let mut k: Int = 0;
-        while k < cb.len() { out.push_byte(cb[k]); k = k + 1; }
-        i = i + 1;
-    }
-    out
 }
