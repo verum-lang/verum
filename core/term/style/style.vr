@@ -219,6 +219,11 @@ implement Style {
     // Query methods
     // =========================================================================
 
+    /// Colors and enabled modifiers used when drawing a resolved cell style.
+    public(in core.term) fn render_attributes(&self) -> (Maybe<Color>, Maybe<Color>, Maybe<Color>, Modifier) {
+        (self.fg, self.bg, self.underline_color, self.add_modifier)
+    }
+
     /// Check whether a specific modifier is enabled in this style.
     public fn has_modifier(&self, modifier: Modifier) -> Bool {
         self.add_modifier.contains(modifier)

@@ -8,13 +8,14 @@
 )
 module core.term.render.frame;
 
-mount core.io.{IoResult, StreamError, IoErrorKind};
-mount super.cell.RenderCell;
+mount core.io.IoResult;
+mount core.sys.FileDesc;
+mount core.base.memory.swap;
 mount super.buffer.Buffer;
 mount super.diff.flush_diff;
-mount super.super.raw.{RawTerminal, PosixTerminal, TerminalSize, TermCapabilities, CursorShape, EscapeWriter};
+mount super.super.raw.{RawTerminal, PosixTerminal, TerminalSize, TermCapabilities, detect_capabilities, EscapeWriter};
 mount super.super.style.profile.ColorProfile;
-mount super.super.style.Style;
+mount super.super.raw.capabilities.ColorSupportLevel;
 mount super.super.layout.Rect;
 mount super.super.widget.protocol.Widget;
 
@@ -58,7 +59,7 @@ public type Viewport is
 /// Terminal — main rendering object with double buffering.
 /// Combines Layer 0 (raw) and Layer 3 (render).
 public type Terminal is {
-    backend: Heap<PosixTerminal>,
+    backend: PosixTerminal,
     front_buffer: Buffer,
     back_buffer: Buffer,
     viewport: Viewport,
@@ -74,13 +75,21 @@ implement Terminal {
         let w = size.columns;
         let h = size.rows;
 
+        let capabilities = detect_capabilities(FileDesc(0));
+        let color_profile = match capabilities.color_support() {
+            ColorSupportLevel.NoColor => ColorProfile.NoColor,
+            ColorSupportLevel.Base16 => ColorProfile.Base16,
+            ColorSupportLevel.Ansi256 => ColorProfile.Ansi256,
+            ColorSupportLevel.TrueColor => ColorProfile.TrueColor,
+        };
+
         Result.Ok(Terminal {
-            backend: Heap.new(backend),
+            backend: backend,
             front_buffer: Buffer.new(w, h),
             back_buffer: Buffer.new(w, h),
             viewport: Viewport.Fullscreen,
-            color_profile: ColorProfile.TrueColor,
-            capabilities: TermCapabilities.default(),
+            color_profile: color_profile,
+            capabilities: capabilities,
         })
     }
 
@@ -96,21 +105,14 @@ implement Terminal {
     public fn draw(&mut self, draw_fn: fn(&mut Frame)) -> IoResult<()> {
         // Check for resize
         let size: TerminalSize = self.backend.size()?;
-        if size.columns != self.back_buffer.width || size.rows != self.back_buffer.height {
+        if size.columns != self.back_buffer.width() || size.rows != self.back_buffer.height() {
             self.resize(size.columns, size.rows);
         }
 
         // Clear back buffer
         self.back_buffer.reset();
 
-        // Create Frame and invoke draw_fn
-        let area = Rect.new(0, 0, self.back_buffer.width, self.back_buffer.height);
-        let mut frame = Frame {
-            buffer: &mut self.back_buffer,
-            area: area,
-            cursor_position: Maybe.None,
-        };
-        draw_fn(&mut frame);
+        let cursor_position = draw_buffer(&mut self.back_buffer, draw_fn);
 
         // Flush diff: back_buffer → terminal
         flush_diff(
@@ -121,7 +123,7 @@ implement Terminal {
         )?;
 
         // Handle cursor
-        match frame.cursor_position {
+        match cursor_position {
             Maybe.Some((x, y)) => {
                 self.backend.move_to(x, y)?;
                 self.backend.set_cursor_visible(true)?;
@@ -132,9 +134,7 @@ implement Terminal {
         }
 
         // Swap buffers
-        let temp = self.front_buffer;
-        self.front_buffer = self.back_buffer;
-        self.back_buffer = temp;
+        swap(&mut self.front_buffer, &mut self.back_buffer);
 
         Result.Ok(())
     }
@@ -170,6 +170,13 @@ implement Terminal {
         self.front_buffer = Buffer.new(width, height);
         self.back_buffer = Buffer.new(width, height);
     }
+}
+
+fn draw_buffer(buffer: &mut Buffer, draw_fn: fn(&mut Frame)) -> Maybe<(Int, Int)> {
+    let area = Rect.new(0, 0, buffer.width(), buffer.height());
+    let mut frame = Frame { buffer: buffer, area: area, cursor_position: Maybe.None };
+    draw_fn(&mut frame);
+    frame.cursor_position
 }
 
 implement Drop for Terminal {

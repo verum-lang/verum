@@ -26,7 +26,7 @@ implement Buffer {
         let w = width.max(0);
         let h = height.max(0);
         let size = w * h;
-        let mut cells = List.with_capacity(size);
+        let mut cells: List<RenderCell> = List.with_capacity(size);
         for _ in 0..size {
             cells.push(RenderCell.EMPTY);
         }

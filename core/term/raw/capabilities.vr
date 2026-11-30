@@ -71,6 +71,10 @@ public type TermCapabilities is {
     is_screen: Bool,                  // Running inside GNU screen
 };
 
+implement TermCapabilities {
+    public(in core.term) fn color_support(&self) -> ColorSupportLevel { self.color_profile }
+}
+
 /// RGB color returned by OSC 11 background-color queries.
 /// Local to the raw layer to avoid layer inversion — the style layer
 /// provides its own richer `Rgb` in `core.term.style.color`.

@@ -16,11 +16,12 @@
 module core.term.render.diff;
 
 mount core.io.{Write, IoResult};
-mount super.cell.RenderCell;
 mount super.buffer.Buffer;
-mount super.super.raw.{EscapeWriter, ClearMode};
+mount super.super.raw.EscapeWriter;
 mount super.super.style.{Style, Color, Modifier};
 mount super.super.style.profile.{ColorProfile, adapt_color};
+
+const RESET_SGR: [Int; 1] = [0];
 
 /// Compute and write the minimal set of escape sequences
 /// to transition from `prev` state to `next`.
@@ -30,26 +31,28 @@ public fn flush_diff(
     next: &Buffer,
     profile: ColorProfile,
 ) -> IoResult<()> {
-    let mut current_style = Style.DEFAULT;
+    let mut current_style: Style = Style.DEFAULT;
     let mut cursor_x: Int = -1;
     let mut cursor_y: Int = -1;
 
     // Begin synchronized output (Mode 2026)
     writer.begin_sync()?;
 
-    let same_shape = prev.width == next.width && prev.height == next.height;
+    let width = next.width();
+    let height = next.height();
+    let same_shape = prev.width() == width && prev.height() == height;
 
-    for y in 0..next.height {
+    for y in 0..height {
         // ---- row-level fast path: skip fully-unchanged rows --------------
         if same_shape {
             let mut row_equal = true;
-            for x in 0..next.width {
+            for x in 0..width {
                 if !next.get(x, y).eq(prev.get(x, y)) { row_equal = false; break; }
             }
             if row_equal { continue; }
         }
 
-        for x in 0..next.width {
+        for x in 0..width {
             let cell = next.get(x, y);
 
             // Skip unchanged cells (compare with prev if same size)
@@ -58,13 +61,11 @@ public fn flush_diff(
                 if cell.eq(prev_cell) { continue; }
             }
 
-            if cell.skip { continue; }
+            if cell.is_continuation() { continue; }
 
             // Move cursor if needed
             if cursor_x != x || cursor_y != y {
-                if cursor_y == y && x == cursor_x + 1 {
-                    // Natural advancement — no movement needed
-                } else if cursor_y == y && (x - cursor_x) > 0 {
+                if cursor_y == y && x > cursor_x {
                     // Any forward horizontal movement — one CUF sequence
                     writer.write_csi(&[x - cursor_x], 'C' as Byte)?;
                 } else if cursor_y == y && (cursor_x - x) > 0 {
@@ -77,42 +78,25 @@ public fn flush_diff(
             }
 
             // Update style if changed
-            if cell.style.fg != current_style.fg
-                || cell.style.bg != current_style.bg
-                || cell.style.add_modifier.bits != current_style.add_modifier.bits
-                || cell.style.sub_modifier.bits != current_style.sub_modifier.bits
-            {
-                let prev_style = current_style;
-                current_style = cell.style;
-                write_style_diff(writer, &prev_style, &current_style, profile)?;
+            let style: Style = cell.style();
+            if style != current_style {
+                emit_style_diff(writer, current_style, style, profile)?;
+                current_style = style;
             }
 
-            // Write the grapheme
-            let grapheme_bytes = cell.grapheme.as_bytes();
-            match writer.write(grapheme_bytes) {
-                Result.Ok(_) => {}
-                Result.Err(e) => return Result.Err(e),
-            };
+            writer.write_all(cell.grapheme().as_bytes())?;
             cursor_x = x + cell.width();
             cursor_y = y;
         }
     }
 
     // Reset style
-    writer.write_csi(&[0], 'm' as Byte)?;
+    writer.write_csi(&RESET_SGR, 'm' as Byte)?;
 
     // End synchronized output
     writer.end_sync()?;
 
     writer.flush()
-}
-
-/// Check if two styles are equal.
-fn style_eq(a: &Style, b: &Style) -> Bool {
-    a.fg == b.fg && a.bg == b.bg
-        && a.underline_color == b.underline_color
-        && a.add_modifier.bits == b.add_modifier.bits
-        && a.sub_modifier.bits == b.sub_modifier.bits
 }
 
 /// Write minimal SGR to transition between styles.
@@ -122,18 +106,28 @@ public fn write_style_diff(
     to: &Style,
     profile: ColorProfile,
 ) -> IoResult<()> {
+    emit_style_diff(writer, *from, *to, profile)
+}
+
+fn emit_style_diff(
+    writer: &mut (dyn EscapeWriter),
+    from: Style,
+    to: Style,
+    profile: ColorProfile,
+) -> IoResult<()> {
     // Check if we need a full reset (when removing modifiers)
-    let removed_mods = from.add_modifier.bits & (~to.add_modifier.bits);
-    let need_reset = removed_mods != 0;
+    let (old_fg, old_bg, old_underline, old_mods) = from.render_attributes();
+    let (new_fg, new_bg, new_underline, new_mods) = to.render_attributes();
+    let need_reset = !old_mods.difference(new_mods).is_empty();
 
     if need_reset {
-        writer.write_csi(&[0], 'm' as Byte)?;
+        writer.write_csi(&RESET_SGR, 'm' as Byte)?;
     }
 
     // Foreground
-    if from.fg != to.fg || need_reset {
-        match to.fg {
-            Maybe.Some(fg) => write_color(writer, &adapt_color(fg, profile), true)?,
+    if old_fg != new_fg || need_reset {
+        match new_fg {
+            Maybe.Some(fg) => emit_color(writer, adapt_color(fg, profile), true)?,
             Maybe.None => {
                 if !need_reset {
                     writer.write_csi(&[39], 'm' as Byte)?;  // Default fg
@@ -143,9 +137,9 @@ public fn write_style_diff(
     }
 
     // Background
-    if from.bg != to.bg || need_reset {
-        match to.bg {
-            Maybe.Some(bg) => write_color(writer, &adapt_color(bg, profile), false)?,
+    if old_bg != new_bg || need_reset {
+        match new_bg {
+            Maybe.Some(bg) => emit_color(writer, adapt_color(bg, profile), false)?,
             Maybe.None => {
                 if !need_reset {
                     writer.write_csi(&[49], 'm' as Byte)?;  // Default bg
@@ -155,10 +149,10 @@ public fn write_style_diff(
     }
 
     // Underline color
-    if from.underline_color != to.underline_color || need_reset {
-        match to.underline_color {
+    if old_underline != new_underline || need_reset {
+        match new_underline {
             Maybe.Some(Color.TrueColor(rgb)) => {
-                writer.write_csi(&[58, 2, 0, rgb.r as Int, rgb.g as Int, rgb.b as Int], 'm' as Byte)?;
+                writer.write_csi(&[58, 2, rgb.r as Int, rgb.g as Int, rgb.b as Int], 'm' as Byte)?;
             }
             Maybe.Some(_) => {}  // Non-RGB underline colors not widely supported
             Maybe.None => {
@@ -170,9 +164,8 @@ public fn write_style_diff(
     }
 
     // Modifiers
-    let new_mods = to.add_modifier.bits;
-    if new_mods != from.add_modifier.bits || need_reset {
-        write_modifiers(writer, to.add_modifier)?;
+    if new_mods != old_mods || need_reset {
+        write_modifiers(writer, new_mods)?;
     }
 
     Result.Ok(())
@@ -180,6 +173,10 @@ public fn write_style_diff(
 
 /// Write ANSI color code (fg or bg).
 public fn write_color(writer: &mut (dyn EscapeWriter), color: &Color, is_fg: Bool) -> IoResult<()> {
+    emit_color(writer, *color, is_fg)
+}
+
+fn emit_color(writer: &mut (dyn EscapeWriter), color: Color, is_fg: Bool) -> IoResult<()> {
     let base = if is_fg { 30 } else { 40 };
     match color {
         Reset => writer.write_csi(&[if is_fg { 39 } else { 49 }], 'm' as Byte),
@@ -206,7 +203,7 @@ public fn write_color(writer: &mut (dyn EscapeWriter), color: &Color, is_fg: Boo
         ),
         FromHsl(hsl) => {
             let rgb = hsl.to_rgb();
-            write_color(writer, &Color.TrueColor(rgb), is_fg)
+            emit_color(writer, Color.TrueColor(rgb), is_fg)
         }
     }
 }
