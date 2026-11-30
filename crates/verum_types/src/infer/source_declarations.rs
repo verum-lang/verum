@@ -941,7 +941,9 @@ impl TypeChecker {
     }
 
     pub(super) fn load_source_index_methods(&mut self, receiver: &Type, key: &Type) -> Result<()> {
-        if self.protocol_checker.read().resolve_index_application(receiver, Some(key)).is_none() {
+        if !matches!(self.unwrap_reference_type(receiver), Type::Var(_))
+            && self.protocol_checker.read().resolve_index_application(receiver, Some(key)).is_none()
+        {
             self.load_source_receiver_methods(receiver)?;
         }
         Ok(())

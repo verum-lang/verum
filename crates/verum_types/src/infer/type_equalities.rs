@@ -41,7 +41,7 @@ impl TypeChecker {
 
     /// The caller's own projected equations refine only the family selected
     /// by its declared protocol premises. A same-named member adds no evidence.
-    fn equality_projection_premises(
+    pub(super) fn equality_projection_premises(
         &self,
         premises: &mut List<WhereClause>,
         span: Span,

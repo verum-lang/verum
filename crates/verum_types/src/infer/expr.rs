@@ -9532,7 +9532,6 @@ impl TypeChecker {
         // Synthesize index type to determine if this is indexing or slicing
         let index_result = self.synth_expr(index)?;
         let index_ty = self.unifier.apply(&index_result.ty);
-        self.load_source_index_methods(&resolved_main, &index_ty)?;
         if key_can_write && backing.is_some() && self.slot_backing_place(arr) != backing {
             return Err(TypeError::UnknownRecordOrigin { span: index.span });
         }
@@ -9629,11 +9628,7 @@ impl TypeChecker {
         // typechecker is the only layer that knows a `Deref` was
         // consulted; recording it here is what keeps `guard[i]` from
         // type-checking against `T` while codegen indexes the guard.
-        let selected = {
-            let protocols = self.protocol_checker.read();
-            protocols.resolve_index_application(&resolved_main, Some(&index_ty))
-                .or_else(|| protocols.resolve_index_with_hops(&resolved_main))
-        };
+        let selected = self.place_index_application(&resolved_main, &index_ty, false, expr.span)?;
         let index_contract = selected.map(|(contract, hops)| {
             self.record_deref_adjustment(arr.span, hops);
             contract

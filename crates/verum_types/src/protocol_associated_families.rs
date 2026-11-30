@@ -65,6 +65,12 @@ pub struct FamilyApplication {
     alternatives: List<FamilyApplication>,
 }
 
+enum ProjectionOwner {
+    Missing,
+    Unique(ProtocolBound),
+    Competing,
+}
+
 impl ProtocolChecker {
     fn applied_assignment(
         &self,
@@ -121,6 +127,25 @@ impl ProtocolChecker {
         &self, receiver: &Type, name: &Text, assumptions: &[WhereClause],
         header: Option<AssociatedDeclarationHeader<'_>>,
     ) -> Result<Option<ProtocolBound>, Text> {
+        match self.find_projection_owner(receiver, name, assumptions, header)? {
+            ProjectionOwner::Missing => Ok(None),
+            ProjectionOwner::Unique(owner) => Ok(Some(owner)),
+            ProjectionOwner::Competing => Err("associated projection has competing declaration owners".into()),
+        }
+    }
+
+    /// A selected application may use the ordinary receiver/member type only
+    /// when no other visible application also declares that member.
+    pub(crate) fn has_unique_projection_owner(
+        &self, receiver: &Type, name: &Text, assumptions: &[WhereClause],
+    ) -> Result<bool, Text> {
+        Ok(matches!(self.find_projection_owner(receiver, name, assumptions, None)?, ProjectionOwner::Unique(_)))
+    }
+
+    fn find_projection_owner(
+        &self, receiver: &Type, name: &Text, assumptions: &[WhereClause],
+        header: Option<AssociatedDeclarationHeader<'_>>,
+    ) -> Result<ProjectionOwner, Text> {
         let mut owner: Option<ProtocolBound> = None;
         for clause in assumptions {
             if !self.types_structurally_equal(receiver, &clause.ty) { continue; }
@@ -138,12 +163,12 @@ impl ProtocolChecker {
                 let candidate = ProtocolBound::positive(protocol, selected.arguments);
                 if let Some(previous) = &owner {
                     if !self.same_associated_owner(previous, &candidate) {
-                        return Err("associated projection has competing declaration owners".into());
+                        return Ok(ProjectionOwner::Competing);
                     }
                 } else { owner = Some(candidate); }
             }
         }
-        Ok(owner)
+        Ok(owner.map_or(ProjectionOwner::Missing, ProjectionOwner::Unique))
     }
 
     /// A bound on an associated type is guaranteed by its declaring protocol,
@@ -222,12 +247,18 @@ impl ProtocolChecker {
         let Some(declaration) = self.associated_declaration_application(
             &key, &owner.args, receiver, name, &mut Vec::new(),
         )? else { return Err("selected protocol does not declare this associated member".into()); };
+        if declaration.owner != key {
+            let required = ProtocolBound::positive(owner.protocol.clone(), owner.args.clone());
+            self.check_universal_bounds_in(receiver, std::slice::from_ref(&required), environment)?;
+        }
         if let Some(application) = self.assumed_family(
             receiver, name, arguments, environment.protocols, None, Some(&declaration),
         )? { return Ok(Some(application)); }
+        // An inherited member is assigned by the implementation of its
+        // declaring parent, with the arguments on that inheritance edge.
         self.select_family_implementation(
-            self.impls_by_protocol.get_key_value(&key),
-            receiver, name, arguments, environment, Some((&owner.args, &declaration)), None,
+            self.impls_by_protocol.get_key_value(&declaration.owner),
+            receiver, name, arguments, environment, Some((&declaration.arguments, &declaration)), None,
         )
     }
 
@@ -367,6 +398,12 @@ impl ProtocolChecker {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn validate_equality_member(
+        &self, receiver: &Type, bound: &ProtocolBound, name: &Text,
+    ) -> Result<(), Text> {
+        self.checked_equality_declaration(receiver, bound, name).map(|_| ())
     }
 
     fn checked_equality_declaration(

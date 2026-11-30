@@ -577,7 +577,9 @@ impl TypeChecker {
                 return Ok(());
             }
             self.load_source_index_methods(&current, key)?;
-            if self.protocol_checker.read().resolve_index_direct(&current, Some(key)).is_some() {
+            if matches!(current, Type::Var(_))
+                || self.protocol_checker.read().resolve_index_direct(&current, Some(key)).is_some()
+            {
                 break;
             }
             let Some(target) = self.find_deref_target_type(&current, span)? else { break };

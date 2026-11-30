@@ -430,15 +430,17 @@ pub mod skolem {
         format!("{PREFIX}{var_id}")
     }
 
+    /// Introduce a type whose only known equality in this scope is with itself.
+    pub(crate) fn fresh(span: Span) -> Type {
+        let ident = Ident::new(name(TypeVar::fresh().id()), span);
+        Type::Named { path: Path::single(ident), args: verum_common::List::new() }
+    }
+
     /// Open each universal binder with a private rigid type for one check.
     pub(crate) fn substitution(vars: &[TypeVar], span: Span) -> Substitution {
         let mut subst = Substitution::new();
         for var in vars {
-            let ident = Ident::new(name(TypeVar::fresh().id()), span);
-            subst.insert(
-                *var,
-                Type::Named { path: Path::single(ident), args: verum_common::List::new() },
-            );
+            subst.insert(*var, fresh(span));
         }
         subst
     }

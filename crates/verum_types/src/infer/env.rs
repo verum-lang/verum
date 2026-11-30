@@ -2703,22 +2703,9 @@ impl TypeChecker {
                 let resolved_arr_ty = self.unifier.apply(&arr_result.ty);
                 let key_result = self.synth_expr(index)?;
                 let key = self.unifier.apply(&key_result.ty);
-                let mut current = self.unwrap_reference_type(&resolved_arr_ty).clone();
-                let mut resolution_opt = None;
-                for _ in 0..=16 {
-                    self.load_source_index_methods(&current, &key)?;
-                    if let Some(direct) = self.protocol_checker.read().resolve_index_direct(&current, Some(&key)) {
-                        resolution_opt = Some(direct);
-                        break;
-                    }
-                    let Some(target) = self.find_deref_target_type(&current, expr.span)? else {
-                        break;
-                    };
-                    self.require_mutable_deref(&current, expr.span)?;
-                    current = self.unwrap_reference_type(&target).clone();
-                }
-                match resolution_opt {
-                    Some(resolution) => {
+                match self.place_index_application(&resolved_arr_ty, &key, true, expr.span)? {
+                    Some((resolution, hops)) => {
+                        self.record_deref_adjustment(arr.span, hops);
                         // Check the index has the appropriate type
                         self.unifier.unify(&key, &resolution.key, index.span)?;
                         Ok(InferResult::new(resolution.output))
@@ -3435,10 +3422,10 @@ impl TypeChecker {
                         &args,
                         name,
                     )
-                    .map_err(|_| TypeError::OtherWithCodeSpanned {
+                    .map_err(|cause| TypeError::OtherWithCodeSpanned {
                         code: "E405".into(),
                         msg: format!(
-                            "cannot establish associated equality `{}.{name}` for `{actual}`",
+                            "cannot establish associated equality `{}.{name}` for `{actual}`: {cause}",
                             bound.protocol
                         )
                         .into(),

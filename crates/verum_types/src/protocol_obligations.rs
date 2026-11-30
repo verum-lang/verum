@@ -445,7 +445,9 @@ impl<'a> Obligations<'a> {
             }
         }
         for inherited in &protocol.super_protocols {
-            self.check(ty, &inherited.try_apply_subst(&substitution)?)?;
+            let mut inherited = inherited.try_apply_subst(&substitution)?;
+            self.checker.inherit_associated_equalities(ty, bound, &mut inherited)?;
+            self.check(ty, &inherited)?;
         }
         Ok(())
     }
@@ -471,10 +473,14 @@ impl<'a> Obligations<'a> {
                 else {
                     return Err("associated default lacks its declaration-owned telescope".into());
                 };
-                let associated = protocol
-                    .associated_types
-                    .get(name)
-                    .ok_or_else(|| Text::from("associated equality names an undeclared type"))?;
+                let Some(associated) = protocol.associated_types.get(name) else {
+                    // The inherited obligation below checks the assignment on
+                    // its actual parent implementation and instantiated key.
+                    self.checker.validate_equality_member(
+                        &implementation.for_type.try_apply_subst(substitution)?, bound, name,
+                    )?;
+                    continue;
+                };
                 if !associated.type_params.is_empty()
                     || parameters.len() != implementation.protocol_args.len()
                 {

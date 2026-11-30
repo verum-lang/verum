@@ -7881,18 +7881,11 @@ impl ProtocolChecker {
             });
         }
 
-        // Associated type not explicitly specified - check for default
-        // Extract protocol name from path - supports both simple (Iterator) and qualified (std.iter.Iterator) paths
-        let protocol_name = self.extract_protocol_name(protocol);
-
-        let protocol_def = match self.protocols.get(&protocol_name) {
-            Some(p) => p,
-            None => {
-                return Err(ProtocolError::ProtocolNotFound {
-                    name: protocol_name,
-                });
-            }
-        };
+        // Defaults and inherited declarations belong to the exact protocol
+        // selected above, including when source syntax stores one path segment
+        // per namespace and metadata carries a single qualified identifier.
+        let protocol_def = self.lookup_protocol(protocol)
+            .ok_or_else(|| ProtocolError::ProtocolNotFound { name: self.make_protocol_key(protocol) })?;
 
         // Check if the protocol has a default for this associated type
         if let Some(assoc_type_def) = protocol_def.associated_types.get(assoc_name)
@@ -7908,6 +7901,20 @@ impl ProtocolChecker {
                 }
             }
             return Ok(default_ty.clone());
+        }
+
+        if let Some(args) = args
+            && !protocol_def.associated_types.contains_key(assoc_name)
+            && !protocol_def.super_protocols.is_empty()
+            && matches!(protocol_def.constraints, ProtocolConstraints::Declared { .. })
+        {
+            let owner = ProtocolBound::positive(protocol.clone(), args.iter().cloned().collect());
+            return self.resolve_owned_associated_family(ty, &owner, assoc_name, &[], &[])
+                .map_err(|_| ProtocolError::BoundNotSatisfied { ty: ty.clone(), protocol: protocol.clone() })?
+                .map(|application| application.result)
+                .ok_or_else(|| ProtocolError::AssociatedTypeNotSpecified {
+                    protocol: protocol.clone(), assoc_name: assoc_name.clone(), for_type: ty.clone(),
+                });
         }
 
         // Check superprotocols recursively for associated types
@@ -9813,7 +9820,7 @@ impl ProtocolChecker {
     }
 
     /// How many deref steps to follow before declaring a cycle.
-    const MAX_DEREF_CHAIN: usize = 16;
+    pub(crate) const MAX_DEREF_CHAIN: usize = 16;
 
     /// Resolve `x[i]`, following `Deref` when the receiver does not index
     /// directly.
@@ -9868,13 +9875,9 @@ impl ProtocolChecker {
     }
 
     pub(crate) fn resolve_index_direct(&self, ty: &Type, key: Option<&Type>) -> Option<IndexResolution> {
-        // Handle type variables
-        if let Type::Var(_) = ty {
-            return Some(IndexResolution {
-                key: Type::Int,
-                output: Type::Var(TypeVar::fresh()),
-            });
-        }
+        // Only the lexical checker knows whether a variable can be inferred
+        // or stands for every implementation admitted by its declaration.
+        if matches!(ty, Type::Var(_)) { return None; }
 
         // Handle references - unwrap and recurse
         match ty {
