@@ -6613,6 +6613,23 @@ impl TypeChecker {
     /// Protocol system: method resolution, associated types, default implementations, protocol objects (&dyn Protocol) — .6 - Protocol implementations
     ///
     pub(super) fn check_impl_block(&mut self, impl_decl: &verum_ast::decl::ImplDecl) -> Result<()> {
+        self.check_impl_members(impl_decl, None)
+    }
+
+    pub(super) fn check_selected_impl_member(
+        &mut self, implementation: &verum_ast::decl::ImplDecl, method: &FunctionDecl,
+    ) -> Result<()> {
+        let _depth_guard = self.inc_inference_depth("selected impl member")?;
+        let result = self.with_value_obligation_scope(false, |checker| {
+            checker.check_impl_members(implementation, Some(method))
+        });
+        self.check_analysis_control()?;
+        result
+    }
+
+    fn check_impl_members(
+        &mut self, impl_decl: &verum_ast::decl::ImplDecl, selected: Option<&FunctionDecl>,
+    ) -> Result<()> {
         if matches!(impl_decl.kind, verum_ast::decl::ImplKind::Protocol { .. }) {
             self.register_impl_block(impl_decl)?;
         }
@@ -6622,7 +6639,7 @@ impl TypeChecker {
         self.ctx.env.push_scope();
         let result = self.with_impl_parameter_scope(declaration, |checker, owner| {
             let previous_rigid = checker.unifier.rigid_snapshot();
-            let bodies = checker.check_impl_method_bodies(declaration, owner);
+            let bodies = checker.check_impl_method_bodies(declaration, owner, selected);
             checker.unifier.exit_rigid_scope(previous_rigid);
             bodies?;
             checker.check_protocol_impl_is_complete(declaration);
@@ -6665,6 +6682,7 @@ impl TypeChecker {
         &mut self,
         impl_decl: &verum_ast::decl::ImplDecl,
         owner: &indexmap::IndexMap<Text, Type>,
+        selected: Option<&FunctionDecl>,
     ) -> Result<()> {
         use verum_ast::decl::ImplKind;
 
@@ -6716,7 +6734,7 @@ impl TypeChecker {
         let previous_mode = (self.in_impl_block, self.in_inherent_impl);
         self.set_current_self_type(Some(receiver));
         (self.in_impl_block, self.in_inherent_impl) = (true, inherent);
-        let result = self.check_method_sequence(impl_decl, owner);
+        let result = self.check_method_sequence(impl_decl, owner, selected);
         self.set_current_self_type(previous_self);
         (self.in_impl_block, self.in_inherent_impl) = previous_mode;
         result
@@ -6726,13 +6744,15 @@ impl TypeChecker {
         &mut self,
         implementation: &verum_ast::decl::ImplDecl,
         owner: &indexmap::IndexMap<Text, Type>,
+        selected: Option<&FunctionDecl>,
     ) -> Result<()> {
         use verum_ast::decl::ImplItemKind;
 
         let mut first_failure = None;
         for item in &implementation.items {
             let ImplItemKind::Function(method) = &item.kind else { continue; };
-            if !self.cfg_evaluator.should_include(&item.attributes) { continue; }
+            if selected.is_some_and(|selected| selected != method)
+                || !self.cfg_evaluator.should_include(&item.attributes) { continue; }
 
             // check_function isolates the lexical environment, body and rigid
             // type parameters on every exit. After a failure the remaining

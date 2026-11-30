@@ -24,6 +24,8 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) returned_loan_inputs: Option<super::reference_origin::ReturnedLoanInputs>,
     /// Each checked occurrence at this operator site received two scalar values.
     pub(super) scalar_binary_operands: Map<verum_ast::Span, bool>,
+    /// The checked assignment can only retain the previous payload of its own field.
+    pub(super) payload_preserving_assignments: Map<verum_ast::Span, Option<List<verum_ast::Span>>>,
     /// Lexical source declarations available while preparing one module.
     pub local_declarations: List<(Text, verum_common::Shared<verum_ast::Module>)>,
     /// Source of the last complete preparation, available to subsequent

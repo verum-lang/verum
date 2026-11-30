@@ -279,6 +279,34 @@ fn test_error_chain_yields_stored_causes_then_stays_exhausted() {
     }
 }
 
+type OuterError is { inner: ChainedError };
+
+implement Describable for OuterError {
+    fn description(&self) -> Text { "outer" }
+}
+
+implement ErrorSource for OuterError {
+    fn source(&self) -> Maybe<&dyn ErrorSource> { Maybe.Some(&self.inner) }
+}
+
+fn expect_chain_description(item: Maybe<Text>, expected: Text) {
+    match item {
+        Maybe.Some(description) => assert_eq(description, expected),
+        Maybe.None => panic("missing cause"),
+    };
+}
+
+@test
+fn test_explicit_error_chain_steps_preserve_the_external_source() {
+    let outer = OuterError { inner: ChainedError { msg: "middle", inner: MyError { msg: "leaf" } } };
+    let mut chain = ErrorChain.new(&outer);
+    expect_chain_description(chain.next(), "outer");
+    expect_chain_description(chain.next(), "middle");
+    expect_chain_description(chain.next(), "leaf");
+    assert(chain.next() is Maybe.None);
+    assert(chain.next() is Maybe.None);
+}
+
 // =============================================================================
 // Entry point
 // =============================================================================

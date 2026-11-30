@@ -11998,6 +11998,7 @@ with .to_float() or .to_int() (at {:?})",
                 let carries = self.carries_stored_loan(&stored_type);
                 let complete = carries && self.complete_slot_value_origins(right);
                 self.retain_assignment_origins(left, &origins, carries, complete)?;
+                self.record_receiver_field_assignment(_span, left, right, &stored_type);
                 if let Some(name) = destination {
                     self.affine_tracker.reinitialize_value(&name, initialized, _span)?;
                 }
