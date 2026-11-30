@@ -3401,7 +3401,8 @@ impl TypeChecker {
                     // Traverse only this receiver's premises; impl lookup cannot bind a rigid caller.
                     let premise = crate::protocol::WhereClause { ty: actual.clone(), bounds: candidates };
                     satisfied = self.protocol_checker.read().bound_follows_from_assumptions(
-                        &actual, bound, std::slice::from_ref(&premise),
+                        &actual, bound, self.source_type_registration.proof_environment(
+                            std::slice::from_ref(&premise), &Default::default()),
                     ).map_err(|message| TypeError::OtherWithCodeSpanned { code: "E405".into(), msg: message, span })?;
                 }
                 if !satisfied {

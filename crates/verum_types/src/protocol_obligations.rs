@@ -191,9 +191,9 @@ impl ProtocolChecker {
         &self,
         subject: &Type,
         bound: &ProtocolBound,
-        assumptions: &[WhereClause],
+        environment: ConstraintEnvironment<'_>,
     ) -> Result<bool, Text> {
-        Obligations::new(self, ConstraintEnvironment::new(assumptions, &Default::default())).assumption(subject, bound)
+        Obligations::new(self, environment).assumption(subject, bound)
     }
 
     pub(crate) fn projected_value_bounds(

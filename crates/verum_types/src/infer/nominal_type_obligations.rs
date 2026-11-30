@@ -426,7 +426,8 @@ impl TypeChecker {
                 if !self
                     .protocol_checker
                     .read()
-                    .bound_follows_from_assumptions(&requirement.ty, &bound, &assumptions)
+                    .bound_follows_from_assumptions(&requirement.ty, &bound,
+                        self.source_type_registration.proof_environment(&assumptions, &callables))
                     .map_err(|error| refusal(span, error))?
                 {
                     // Normalization can erase the declaration which owns an

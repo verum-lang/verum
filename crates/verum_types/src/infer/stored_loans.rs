@@ -223,7 +223,8 @@ impl TypeChecker {
         let premise = WhereClause { ty: ty.clone(), bounds: bounds.clone() };
         let integer = ProtocolBound::object(MACHINE_INTEGER_PROTOCOL);
         self.protocol_checker.read()
-            .bound_follows_from_assumptions(&ty, &integer, std::slice::from_ref(&premise))
+            .bound_follows_from_assumptions(&ty, &integer,
+                self.source_type_registration.proof_environment(std::slice::from_ref(&premise), &Default::default()))
             .unwrap_or(false)
     }
 

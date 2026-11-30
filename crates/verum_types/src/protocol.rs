@@ -9669,7 +9669,7 @@ impl ProtocolChecker {
         }
         let member = Text::from(name);
         if matches!(ty, Type::DynProtocol { .. })
-            && self.bound_follows_from_assumptions(ty, &owner, environment.protocols)?
+            && self.bound_follows_from_assumptions(ty, &owner, environment)?
         {
             return self.resolve_dynamic_associated_family(ty, protocol, Some(&[]), &member).map(Some);
         }

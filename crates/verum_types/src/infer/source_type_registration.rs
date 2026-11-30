@@ -91,7 +91,10 @@ impl SourceTypeRegistration {
         callables: &'a Map<crate::ty::TypeVar, Type>,
     ) -> crate::protocol::ConstraintEnvironment<'a> {
         crate::protocol::ConstraintEnvironment::new(protocols, callables)
-            .with_local_heads((!self.staged_heads.is_empty()).then_some(&self.staged_heads))
+            .with_source_declarations(
+                (!self.staged_heads.is_empty()).then_some(&self.staged_heads),
+                self.headers.last().map(|header| header.declaration()),
+            )
     }
 
     pub(super) fn declaration(&self, key: &Text) -> Option<&TypeDecl> {

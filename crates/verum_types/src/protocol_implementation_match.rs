@@ -29,12 +29,13 @@ pub(crate) struct ConstraintEnvironment<'a> {
     pub protocols: &'a [WhereClause],
     pub callables: &'a verum_common::Map<crate::ty::TypeVar, Type>,
     pub local_heads: Option<&'a super::DeclarationHeads>,
+    pub pending_protocol: Option<super::AssociatedDeclarationHeader<'a>>,
     nested_equalities: u8,
 }
 
 impl<'a> ConstraintEnvironment<'a> {
     pub fn new(protocols: &'a [WhereClause], callables: &'a verum_common::Map<crate::ty::TypeVar, Type>) -> Self {
-        Self { protocols, callables, local_heads: None, nested_equalities: 0 }
+        Self { protocols, callables, local_heads: None, pending_protocol: None, nested_equalities: 0 }
     }
 
     /// Component traversal runs on its own work queue. Only a proof of a
@@ -47,8 +48,12 @@ impl<'a> ConstraintEnvironment<'a> {
         Ok(self)
     }
 
-    pub(crate) fn with_local_heads(mut self, heads: Option<&'a super::DeclarationHeads>) -> Self {
+    pub(crate) fn with_source_declarations(
+        mut self, heads: Option<&'a super::DeclarationHeads>,
+        pending_protocol: Option<super::AssociatedDeclarationHeader<'a>>,
+    ) -> Self {
         self.local_heads = heads;
+        self.pending_protocol = pending_protocol;
         self
     }
 

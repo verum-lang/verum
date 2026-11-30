@@ -182,6 +182,32 @@ fn projection_from_recursive_receiver_bound_uses_pending_header() {
 }
 
 #[test]
+fn bounded_nominal_in_protocol_signature_uses_the_projected_members_bound() {
+    let declarations = "type Reads<T> is protocol { fn read(&self) -> T; };
+        type Handle<C: Reads<Int>> is { connection: C };";
+    accepts(&format!("{declarations} type Pool is protocol {{
+        fn acquire(&self) -> Handle<Self.Conn>; type Conn: Reads<Int>; }};"));
+    accepts(&format!("{declarations} type Parent<T> is protocol {{ type Conn: Reads<T>; }};
+        type Pool is protocol extends Parent<Int> {{ fn acquire(&self) -> Handle<Self.Conn>; }};"));
+    for bound in ["", ": Reads<Bool>"] {
+        refuses(&format!("{declarations} type Other is protocol {{ type Conn: Reads<Int>; }};
+            type Pool is protocol {{ type Conn{bound}; fn acquire(&self) -> Handle<Self.Conn>; }};"));
+    }
+}
+
+#[test]
+fn pending_associated_bounds_preserve_sibling_arguments_and_receiver_identity() {
+    let declarations = "type Reads<T> is protocol { fn read(&self) -> T; };
+        type Handle<V,C: Reads<V>> is { connection: C };";
+    accepts(&format!("{declarations} type Pool is protocol {{
+        type Value; type Conn: Reads<Self.Value>;
+        fn acquire<P: Pool>(source: P) -> Handle<P.Value,P.Conn>; }};"));
+    refuses(&format!("{declarations} type Pool is protocol {{
+        type Value; type Conn: Reads<Self.Value>;
+        fn acquire<P: Pool>(source: P) -> Handle<Self.Value,P.Conn>; }};"));
+}
+
+#[test]
 fn pending_and_published_bounds_cannot_choose_different_same_leaf_members() {
     refuses("type Foreign is protocol { type Item; }; type Sequence is protocol { type Item; fn combine<U: Sequence + Foreign>(&self) where U.Item: Add; };");
 }

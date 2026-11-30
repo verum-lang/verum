@@ -35,6 +35,15 @@ pub(crate) struct SourceProtocolHeader {
 }
 
 impl SourceProtocolHeader {
+    pub(super) fn declaration(&self) -> crate::protocol::AssociatedDeclarationHeader<'_> {
+        crate::protocol::AssociatedDeclarationHeader {
+            identity: &self.identity,
+            constraints: &self.constraints,
+            associated: &self.associated,
+            supers: &self.supers,
+        }
+    }
+
     fn owns_self(&self, receiver: &Type) -> bool {
         receiver.is_declared_self() || matches!(
             (&self.constraints, receiver),
@@ -283,12 +292,7 @@ impl TypeChecker {
                 name,
                 arguments,
                 &assumptions,
-                header.map(|header| crate::protocol::AssociatedDeclarationHeader {
-                    identity: &header.identity,
-                    constraints: &header.constraints,
-                    associated: &header.associated,
-                    supers: &header.supers,
-                }),
+                header.map(SourceProtocolHeader::declaration),
             )
             .map_err(|message| invalid(span, message))?;
         if application.is_none() {

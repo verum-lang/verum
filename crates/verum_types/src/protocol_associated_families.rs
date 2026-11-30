@@ -114,14 +114,21 @@ impl ProtocolChecker {
         name: &Text,
         assumptions: &[WhereClause],
     ) -> Result<Option<ProtocolBound>, Text> {
+        self.associated_projection_owner_in_scope(receiver, name, assumptions, None)
+    }
+
+    fn associated_projection_owner_in_scope(
+        &self, receiver: &Type, name: &Text, assumptions: &[WhereClause],
+        header: Option<AssociatedDeclarationHeader<'_>>,
+    ) -> Result<Option<ProtocolBound>, Text> {
         let mut owner: Option<ProtocolBound> = None;
         for clause in assumptions {
             if !self.types_structurally_equal(receiver, &clause.ty) { continue; }
             for bound in &clause.bounds {
                 if bound.is_negative { continue; }
                 let key = self.make_protocol_key(&bound.protocol);
-                let Some(selected) = self.associated_declaration_application(
-                    &key, &bound.args, receiver, name, &mut Vec::new(),
+                let Some(selected) = self.associated_declaration_application_in_scope(
+                    &key, &bound.args, receiver, name, &mut Vec::new(), header,
                 )? else { continue; };
                 let protocol = verum_ast::Path::new(
                     selected.owner.as_str().split('.').map(|part|
@@ -145,13 +152,13 @@ impl ProtocolChecker {
         &self, receiver: &Type, name: &str, environment: ConstraintEnvironment<'_>,
     ) -> Result<List<ProtocolBound>, Text> {
         let name = Text::from(name);
-        let Some(owner) = self.associated_projection_owner(receiver, &name, environment.protocols)? else {
+        let header = environment.pending_protocol;
+        let Some(owner) = self.associated_projection_owner_in_scope(receiver, &name, environment.protocols, header)? else {
             return Ok(List::new());
         };
         let key = self.make_protocol_key(&owner.protocol);
-        let protocol = self.get_protocol(&key)
-            .ok_or_else(|| Text::from("associated projection owner is unavailable"))?;
-        let declaration = protocol.associated_types.get(&name)
+        let protocol = self.associated_header(&key, header)?;
+        let declaration = protocol.associated.get(&name)
             .ok_or_else(|| Text::from("associated member is absent from its declaring protocol"))?;
         if !matches!(declaration.kind, AssociatedTypeKind::Regular) || declaration.bounds.is_empty() {
             return Ok(List::new());
@@ -163,10 +170,10 @@ impl ProtocolChecker {
         declaration.bounds.iter().map(|bound| {
             bound.instantiate_family_result(declaration.binders.self_type, &scope, |member| {
                 let member = Text::from(member);
-                let declared = self.associated_declaration_application(
-                    &key, &owner.args, receiver, &member, &mut Vec::new(),
+                let declared = self.associated_declaration_application_in_scope(
+                    &key, &owner.args, receiver, &member, &mut Vec::new(), header,
                 )?.ok_or_else(|| Text::from("associated result bound names an undeclared sibling"))?;
-                let selected = self.associated_projection_owner(receiver, &member, environment.protocols)?
+                let selected = self.associated_projection_owner_in_scope(receiver, &member, environment.protocols, header)?
                     .ok_or_else(|| Text::from("associated result bound has no selected sibling"))?;
                 if self.make_protocol_key(&selected.protocol) != declared.owner
                     || selected.args.len() != declared.arguments.len()
@@ -176,7 +183,7 @@ impl ProtocolChecker {
                 {
                     return Err("associated result bound requires its declaring sibling projection".into());
                 }
-                self.resolve_associated_family(receiver, &member, &[], environment.protocols)?
+                self.resolve_associated_family_with_header(receiver, &member, &[], environment.protocols, header)?
                     .map(|family| family.result)
                     .ok_or_else(|| Text::from("associated result bound lacks its sibling projection"))
             })
@@ -708,7 +715,7 @@ impl ProtocolChecker {
         {
             return Ok(false);
         }
-        Ok(!self.bound_follows_from_assumptions(subject, bound, environment.protocols)?)
+        Ok(!self.bound_follows_from_assumptions(subject, bound, environment)?)
     }
 
     fn instantiate_declared_family(
@@ -948,6 +955,22 @@ impl ProtocolChecker {
         self.associated_declaration_application_in_scope(key, arguments, receiver, name, active, None)
     }
 
+    fn associated_header<'a>(
+        &'a self, key: &Text, pending: Option<AssociatedDeclarationHeader<'a>>,
+    ) -> Result<AssociatedDeclarationHeader<'a>, Text> {
+        if let Some(header) = pending.filter(|header| header.identity == key) {
+            return Ok(header);
+        }
+        let (identity, protocol) = self.protocols.get_key_value(key)
+            .ok_or_else(|| Text::from("associated declaration owner is unavailable"))?;
+        Ok(AssociatedDeclarationHeader {
+            identity,
+            constraints: &protocol.constraints,
+            associated: &protocol.associated_types,
+            supers: &protocol.super_protocols,
+        })
+    }
+
     fn associated_declaration_application_in_scope(
         &self, key: &Text, arguments: &[Type], receiver: &Type, name: &Text,
         active: &mut Vec<Text>, header: Option<AssociatedDeclarationHeader<'_>>,
@@ -955,14 +978,8 @@ impl ProtocolChecker {
         if active.len() >= 64 || active.contains(key) {
             return Err("recursive associated declaration inheritance has no finite owner".into());
         }
-        let (constraints, associated, supers) = if let Some(header) = header.filter(|header| header.identity == key) {
-            (header.constraints, header.associated, header.supers)
-        } else {
-            let protocol = self.protocols.get(key)
-                .ok_or_else(|| Text::from("associated declaration owner is unavailable"))?;
-            (&protocol.constraints, &protocol.associated_types, protocol.super_protocols.as_slice())
-        };
-        if let Some(declaration) = associated.get(name) {
+        let declaration = self.associated_header(key, header)?;
+        if let Some(declaration) = declaration.associated.get(name) {
             return Ok(Some(DeclarationApplication {
                 owner: key.clone(),
                 declaration: declaration.clone(),
@@ -972,13 +989,13 @@ impl ProtocolChecker {
         active.push(key.clone());
         let resolved = (|| {
             let mut selected: Option<DeclarationApplication> = None;
-            if supers.is_empty() {
+            if declaration.supers.is_empty() {
                 return Ok(None);
             }
             let super::ProtocolConstraints::Declared {
                 parameters,
                 ..
-            } = constraints
+            } = declaration.constraints
             else {
                 return Err("inherited associated declaration lacks its owner telescope".into());
             };
@@ -987,8 +1004,8 @@ impl ProtocolChecker {
                     "inherited associated declaration owner arguments are incomplete".into(),
                 );
             }
-            let scope = constraints.application(receiver, arguments)?;
-            for bound in supers {
+            let scope = declaration.constraints.application(receiver, arguments)?;
+            for bound in declaration.supers {
                 if bound.is_negative {
                     continue;
                 }
