@@ -55,6 +55,8 @@
 module core.net.quic.stream_sm.send;
 
 mount core.collections.list.{List};
+mount core.encoding.varint.{QUIC_VARINT_MAX, quic_encoded_len};
+mount core.net.quic.frame.QuicFrame;
 
 public type SendState is Ready | Send | DataSent | DataRecvd | ResetSent | ResetRecvd;
 
@@ -106,8 +108,7 @@ public type SendStream is {
     state:          SendState,
     stream_id:      UInt64,
 
-    // Outgoing buffer — application writes append here; the QUIC
-    // sender drains according to connection/stream flow control.
+    // Application bytes at stream offsets [max_acked, next_write_off).
     send_buf:       List<Byte>,
 
     // Monotonic byte offset of the next byte to be written by app
@@ -154,13 +155,16 @@ implement SendStream {
             SendState.DataSent | SendState.DataRecvd    => return Result.Err(QuicSendError.AlreadyFinished),
             _ => {},
         }
+        if self.final_size is Maybe.Some(_) { return Result.Err(QuicSendError.AlreadyFinished); }
         // Accept bytes up to the min of stream and connection FC budget.
         let stream_budget = if self.max_stream_data >= self.next_write_off {
             self.max_stream_data - self.next_write_off
         } else {
             0_u64
         };
-        let budget = if stream_budget < conn_fc_budget { stream_budget } else { conn_fc_budget };
+        let mut budget = if stream_budget < conn_fc_budget { stream_budget } else { conn_fc_budget };
+        let valid_offsets = QUIC_VARINT_MAX - self.next_write_off;
+        if valid_offsets < budget { budget = valid_offsets; }
         let limit = if (data.len() as UInt64) < budget { data.len() } else { budget as Int };
 
         let mut i: Int = 0;
@@ -207,14 +211,52 @@ implement SendStream {
         Result.Ok(self.next_write_off)
     }
 
+    /// Select new data for one wire frame. Unacknowledged bytes stay in the
+    /// stream buffer; max_written advances only after the frame is built.
+    pub(in core.net.quic) fn take_stream_frame(
+        &mut self, stream_id: UInt64, room: Int, credit: UInt64,
+    ) -> Maybe<(QuicFrame, Int, UInt64)> {
+        if stream_id != self.stream_id || stream_id > QUIC_VARINT_MAX { return Maybe.None; }
+        match self.state {
+            SendState.Ready | SendState.Send => {},
+            _ => return Maybe.None,
+        }
+        let offset = self.max_written;
+        let fixed = 1 + quic_encoded_len(stream_id) +
+            (if offset > 0_u64 { quic_encoded_len(offset) } else { 0 });
+        if room <= fixed { return Maybe.None; }
+        let mut count = self.next_write_off - offset;
+        if credit < count { count = credit; }
+        let available = (room - fixed - 1) as UInt64;
+        if available < count { count = available; }
+        // A length field occupies one to eight bytes. At most seven byte
+        // adjustments are needed after reserving the first.
+        while quic_encoded_len(count) > room - fixed - (count as Int) { count = count - 1_u64; }
+        let end = offset + count;
+        let fin = match self.final_size { Maybe.Some(size) => end == size, Maybe.None => false };
+        if count == 0_u64 && !fin { return Maybe.None; }
+
+        let mut data: List<Byte> = List.with_capacity(count as Int);
+        let start = (offset - self.max_acked) as Int;
+        let mut i: Int = 0;
+        while i < (count as Int) {
+            data.push(self.send_buf[start + i]);
+            i = i + 1;
+        }
+        let frame = QuicFrame.StreamFrame { stream_id: stream_id, offset: offset, data: data, fin: fin };
+        self.on_bytes_sent(end);
+        Maybe.Some((frame, fixed + quic_encoded_len(count) + (count as Int), count))
+    }
+
     /// Called when the wire layer has shipped bytes [from..to) of the
     /// stream in a STREAM frame. Updates `max_written`.
     public fn on_bytes_sent(&mut self, to: UInt64) {
+        if to > self.next_write_off { return; }
         if to > self.max_written { self.max_written = to; }
         // Transition Send → DataSent if we've now written everything
         // including the FIN bit.
         match self.state {
-            SendState.Send => {
+            SendState.Ready | SendState.Send => {
                 match self.final_size {
                     Maybe.Some(fs) if self.max_written >= fs => {
                         self.state = SendState.DataSent;
@@ -226,12 +268,17 @@ implement SendStream {
         }
     }
 
-    /// Called when an ACK covers byte-range [from..to) of this stream.
-    /// Drops acked bytes from `send_buf`, updates `max_acked`, and
-    /// potentially transitions DataSent → DataRecvd / ResetSent →
-    /// ResetRecvd.
+    /// Acknowledge a contiguous stream prefix [0, to). Repeated reports
+    /// leave already retired bytes alone. An ACK of the RESET frame
+    /// completes the reset state.
     public fn on_bytes_acked(&mut self, to: UInt64) {
-        if to > self.max_acked { self.max_acked = to; }
+        if to > self.max_written && !(self.state is SendState.ResetSent) { return; }
+        if to > self.max_acked && to <= self.max_written {
+            let count = (to - self.max_acked) as Int;
+            let tail = self.send_buf.split_off(count);
+            self.send_buf = tail;
+            self.max_acked = to;
+        }
         match self.state {
             SendState.DataSent => {
                 match self.final_size {

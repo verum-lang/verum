@@ -56,6 +56,7 @@
 module core.net.quic.stream_sm.recv;
 
 mount core.collections.list.{List};
+mount core.net.quic.stream_sm.flow_control.receive_window_limit;
 
 public type RecvState is Recv | SizeKnown | DataRecvd | DataRead | ResetRecvd | ResetRead;
 
@@ -258,7 +259,15 @@ implement RecvStream {
     /// delivered, clamped to (bytes_read + window). Caller decides
     /// when to actually emit the frame.
     public fn suggested_max_stream_data(&self, window: UInt64) -> UInt64 {
-        self.bytes_read + window
+        receive_window_limit(self.bytes_read, window)
+    }
+
+    /// Publish this window only when it increases the advertised receive limit.
+    pub(in core.net.quic) fn advance_receive_window(&mut self, window: UInt64) -> Maybe<UInt64> {
+        let proposed = self.suggested_max_stream_data(window);
+        if proposed <= self.max_data_recv { return Maybe.None; }
+        self.max_data_recv = proposed;
+        Maybe.Some(proposed)
     }
 
     public fn state(&self) -> RecvState { self.state.clone() }

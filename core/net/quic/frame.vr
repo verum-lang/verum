@@ -622,7 +622,7 @@ public fn encode_frame(frame: &QuicFrame, out: &mut List<Byte>) -> Int {
         },
         QuicFrame.StreamFrame { stream_id, offset, data, fin } => {
             // Always emit with OFF + LEN + FIN flags set as needed.
-            let has_off = offset > 0_u64;
+            let has_off = *offset > 0_u64;
             let mut type_code: UInt64 = 8_u64;
             if has_off { type_code = type_code | 0x04_u64; }
             type_code = type_code | 0x02_u64;           // always set LEN
