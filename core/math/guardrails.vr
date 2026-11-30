@@ -455,7 +455,7 @@ public type GuardrailMode is
 // Chains multiple guardrails together with configurable execution mode.
 public type GuardrailChain is {
     // List of guardrails to apply
-    guardrails: List<Heap<Guardrail>>,
+    guardrails: List<Heap<dyn Guardrail>>,
     // Execution mode
     mode: GuardrailMode,
 };
@@ -486,17 +486,17 @@ implement GuardrailChain {
 
     // Add a guardrail to the chain
     public fn add<G: Guardrail>(&mut self, guardrail: G) -> &mut Self {
-        self.guardrails.push(Heap.new(guardrail));
+        self.guardrails.push(Heap.new(guardrail) as Heap<dyn Guardrail>);
         self
     }
 
     // Check input through all guardrails
     public fn check_input(&self, input: &Text) -> GuardrailResult {
         let mut current = input.clone();
-        let mut all_changes = List.new();
+        let mut all_changes: List<Text> = List.new();
 
         for guardrail in &self.guardrails {
-            match guardrail.check_input(&current) {
+            match guardrail.as_ref().check_input(&current) {
                 GuardrailResult.Pass => continue,
                 GuardrailResult.Block { reason } => {
                     match self.mode {
@@ -509,7 +509,9 @@ implement GuardrailChain {
                 }
                 GuardrailResult.Modify { modified, changes, .. } => {
                     current = modified;
-                    all_changes.extend(changes.into_iter());
+                    for change in &changes {
+                        all_changes.push(change.clone());
+                    }
                 }
             }
         }
@@ -528,10 +530,10 @@ implement GuardrailChain {
     // Check output through all guardrails
     public fn check_output(&self, output: &Text) -> GuardrailResult {
         let mut current = output.clone();
-        let mut all_changes = List.new();
+        let mut all_changes: List<Text> = List.new();
 
         for guardrail in &self.guardrails {
-            match guardrail.check_output(&current) {
+            match guardrail.as_ref().check_output(&current) {
                 GuardrailResult.Pass => continue,
                 GuardrailResult.Block { reason } => {
                     match self.mode {
@@ -543,7 +545,9 @@ implement GuardrailChain {
                 }
                 GuardrailResult.Modify { modified, changes, .. } => {
                     current = modified;
-                    all_changes.extend(changes.into_iter());
+                    for change in &changes {
+                        all_changes.push(change.clone());
+                    }
                 }
             }
         }
@@ -578,25 +582,25 @@ implement Guardrail for GuardrailChain {
 //
 
 // Wraps any Agent with input and output guardrails for safe operation.
-public type GuardedAgent<A: Agent> is {
+public type GuardedAgent<A: Agent, I: Guardrail = GuardrailChain, O: Guardrail = GuardrailChain> is {
     // The underlying agent
     agent: A,
     // Guardrails applied to inputs
-    input_guardrails: GuardrailChain,
+    input_guardrails: I,
     // Guardrails applied to outputs
-    output_guardrails: GuardrailChain,
+    output_guardrails: O,
     // Message for blocked inputs
     blocked_input_message: Text,
     // Message for blocked outputs
     blocked_output_message: Text,
 };
 
-implement<A: Agent> GuardedAgent<A> {
+implement<A: Agent, I: Guardrail, O: Guardrail> GuardedAgent<A, I, O> {
     // Create guarded agent with default messages
     public fn new(
         agent: A,
-        input_guardrails: GuardrailChain,
-        output_guardrails: GuardrailChain,
+        input_guardrails: I,
+        output_guardrails: O,
     ) -> Self {
         GuardedAgent {
             agent,
@@ -630,11 +634,11 @@ implement<A: Agent> GuardedAgent<A> {
     }
 }
 
-implement<A: Agent> Agent for GuardedAgent<A> {
-    fn think(&mut self, observation: &Text) -> Text {
+implement<A: Agent, I: Guardrail, O: Guardrail> Agent for GuardedAgent<A, I, O> {
+    fn think(&mut self, observation: Text) -> Text {
         // Check input through guardrails
-        let safe_input = match self.input_guardrails.check_input(observation) {
-            GuardrailResult.Pass => observation.clone(),
+        let safe_input = match self.input_guardrails.check_input(&observation) {
+            GuardrailResult.Pass => observation,
             GuardrailResult.Block { reason } => {
                 log_warning(f"Input blocked: {reason}");
                 return f"{self.blocked_input_message}: {reason}";
@@ -646,7 +650,7 @@ implement<A: Agent> Agent for GuardedAgent<A> {
         };
 
         // Get agent response
-        let response = self.agent.think(&safe_input);
+        let response = self.agent.think(safe_input);
 
         // Check output through guardrails
         match self.output_guardrails.check_output(&response) {
@@ -662,17 +666,16 @@ implement<A: Agent> Agent for GuardedAgent<A> {
         }
     }
 
-    fn act(&mut self, action: &Text) -> Result<Value, Error> {
+    fn act(&mut self, action: Text) -> Result<Value, Error> {
         // Actions bypass output guardrails but check input
-        match self.input_guardrails.check_input(action) {
-            GuardrailResult.Pass => self.agent.act(action),
+        let safe_action = match self.input_guardrails.check_input(&action) {
+            GuardrailResult.Pass => action,
             GuardrailResult.Block { reason } => {
-                Result.Err(Error.new(f"Action blocked: {reason}"))
+                return Result.Err(Error.new(f"Action blocked: {reason}"));
             }
-            GuardrailResult.Modify { modified, .. } => {
-                self.agent.act(&modified)
-            }
-        }
+            GuardrailResult.Modify { modified, .. } => modified,
+        };
+        self.agent.act(safe_action)
     }
 
     fn reset(&mut self) {
@@ -821,7 +824,7 @@ implement LengthGuardrail {
 
 implement Guardrail for LengthGuardrail {
     fn check_input(&self, input: &Text) -> GuardrailResult {
-        let len = input.len();
+        let len = input.char_count() as USize;
 
         if self.min_length > 0 && len < self.min_length {
             return GuardrailResult.Block {
@@ -831,7 +834,9 @@ implement Guardrail for LengthGuardrail {
 
         if self.max_length > 0 && len > self.max_length {
             if self.truncate_if_long {
-                let truncated = input.chars().take(self.max_length).collect<Text>();
+                let end = input.byte_index_of_char(self.max_length as Int)
+                    .expect("truncation limit is below the character count");
+                let truncated = input.slice(0, end);
                 return GuardrailResult.Modify {
                     original: input.clone(),
                     modified: truncated,
@@ -914,11 +919,12 @@ implement RateLimitGuardrail {
         };
 
         // Remove old entries.
-        guard.retain(|&t| t > window_start);
+        let times = guard.deref_mut();
+        times.retain(|t| *t > window_start);
 
         // Check if under limit.
-        if guard.len() < self.max_requests {
-            guard.push(now);
+        if times.len() < self.max_requests {
+            times.push(now);
             true
         } else {
             false
@@ -1018,7 +1024,7 @@ implement GuardrailBuilder {
 
     // Add content classifier
     public fn with_classifier(mut self, classifier: ContentClassifier) -> Self {
-        self.chain.guardrails.push(Heap.new(ClassifierGuardrail { classifier }));
+        self.chain.add(ClassifierGuardrail { classifier });
         self
     }
 

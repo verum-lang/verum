@@ -1,0 +1,69 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: math, agent, guardrail, ownership
+// @description: A stateful agent retains a guardrail's rewritten requests after the wrapper returns.
+module guarded_owned_requests;
+mount core.base.result.Result;
+mount core.math.agent.Agent;
+mount core.math.internal.Value;
+mount core.math.guardrails.{GuardedAgent, Guardrail, GuardrailResult, GuardrailChain, LengthGuardrail};
+
+type Journal is { observation: Text, action: Text };
+
+implement Agent for Journal {
+    fn think(&mut self, observation: Text) -> Text {
+        self.observation = observation;
+        "seen"
+    }
+    fn act(&mut self, action: Text) -> Result<Value, Error> {
+        self.action = action;
+        Result.Ok(1_u64)
+    }
+    fn reset(&mut self) { self.observation = ""; self.action = ""; }
+}
+
+type OutputCheck is {};
+
+implement Guardrail for OutputCheck {
+    fn check_input(&self, _input: &Text) -> GuardrailResult { GuardrailResult.Pass }
+    fn check_output(&self, _output: &Text) -> GuardrailResult { GuardrailResult.Pass }
+}
+
+fn probe_agent_retains_requests() -> Int {
+    let input_checks = LengthGuardrail.max_only(3).with_truncation();
+    let mut wrapped = GuardedAgent.new(Journal { observation: "", action: "" }, input_checks, OutputCheck {});
+    if wrapped.think("éclair") != "seen" { return 0; }
+    match wrapped.act("second") {
+        Result.Err(_) => return 0,
+        Result.Ok(value) => if value != 1_u64 { return 0; },
+    }
+    let saved = wrapped.inner();
+    if saved.observation != "écl" || saved.action != "sec" { return 0; }
+    1
+}
+
+fn read_default<A: Agent>(wrapped: &GuardedAgent<A>) -> &A { wrapped.inner() }
+
+fn probe_default_annotation() -> Int {
+    let wrapped: GuardedAgent<Journal> = GuardedAgent.new(
+        Journal { observation: "start", action: "" }, GuardrailChain.strict(), GuardrailChain.strict()
+    );
+    if read_default(&wrapped).observation == "start" { 1 } else { 0 }
+}
+
+fn probe_blocked_agent() -> Int {
+    let mut wrapped = GuardedAgent.new(
+        Journal { observation: "original", action: "idle" }, LengthGuardrail.max_only(3), OutputCheck {}
+    );
+    if wrapped.think("lengthy") == "seen" { return 0; }
+    if wrapped.act("long action") is Result.Ok(_) { return 0; }
+    let saved = wrapped.inner();
+    if saved.observation == "original" && saved.action == "idle" { 1 } else { 0 }
+}
+
+fn main() {
+    assert(probe_agent_retains_requests() == 1);
+    assert(probe_default_annotation() == 1);
+    assert(probe_blocked_agent() == 1);
+}
