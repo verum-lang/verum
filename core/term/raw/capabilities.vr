@@ -73,6 +73,10 @@ public type TermCapabilities is {
 
 implement TermCapabilities {
     public(in core.term) fn color_support(&self) -> ColorSupportLevel { self.color_profile }
+
+    public(in core.term) fn supports_kitty_graphics(&self) -> Bool { self.has_kitty_graphics }
+    public(in core.term) fn supports_sixel(&self) -> Bool { self.has_sixel }
+    public(in core.term) fn supports_iterm_images(&self) -> Bool { self.has_iterm_images }
 }
 
 /// RGB color returned by OSC 11 background-color queries.
