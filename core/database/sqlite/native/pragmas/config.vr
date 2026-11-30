@@ -22,6 +22,24 @@
 )
 module core.database.sqlite.native.pragmas.config;
 
+mount core.database.sqlite.native.pragmas.registry.{
+    PragmaKind,
+    PCacheSize, PPageSize, PJournalMode, PSynchronous, PForeignKeys,
+    PRecursiveTriggers, PUserVersion, PSchemaVersion, PApplicationId,
+    PJournalSizeLimit, PAutoVacuum, PBusyTimeout, PCaseSensitiveLike,
+    PEncoding, PTempStore, PSecureDelete, PWritableSchema, PQueryOnly,
+    PLockingMode, PMaxPageCount, PMmapSize, PThreads,
+    PWalAutocheckpoint, PWalCheckpoint, PDeferForeignKeys,
+    PIgnoreCheckConstraints, PCellSizeCheck,
+    PIntegrityCheck, PQuickCheck, PFreelistCount, PPageCount,
+    PCompileOptions, PPragmaList, PCollationList,
+    PIncrementalVacuum, PTableInfo, PTableXInfo, PIndexInfo, PIndexXInfo,
+    PIndexList, PForeignKeyList, PForeignKeyCheck, PStats,
+    PDatabaseList, PTableList, PTriggerList, PModuleList,
+    PFunctionList, POptimize, PShrinkMemory,
+};
+mount core.database.sqlite.native.l4_vdbe.register.{Register, RInt, RText};
+
 mount base.{Text, Maybe};
 
 // -----------------------------------------------------------------------------
@@ -48,7 +66,7 @@ public fn journal_mode_name(m: &PragmaJournalMode) -> Text {
 }
 
 public fn journal_mode_from_text(s: &Text) -> Maybe<PragmaJournalMode> {
-    let lo = ascii_lower(s);
+    let lo = s.to_ascii_lowercase();
     if lo == "delete".clone()   { return Maybe.Some(PragmaJournalMode.JmDelete); }
     if lo == "truncate".clone() { return Maybe.Some(PragmaJournalMode.JmTruncate); }
     if lo == "persist".clone()  { return Maybe.Some(PragmaJournalMode.JmPersist); }
@@ -178,20 +196,171 @@ public fn pragma_config_default() -> PragmaConfig {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Helpers
-// -----------------------------------------------------------------------------
+public type PragmaResult is
+      PrRow(List<Register>)         // single row, possibly with multiple cols
+    | PrRows(List<List<Register>>)  // multi-row result (e.g. table_info)
+    | PrEmpty                       // no result-set, side-effect only
+    | PrError(Text);
 
-fn ascii_lower(s: &Text) -> Text {
-    let bs = s.as_bytes();
-    let mut out = Text.new();
-    let mut i: Int = 0;
-    while i < bs.len() {
-        let b: Byte = bs[i];
-        let lo: Byte =
-            if b >= (65 as Byte) && b <= (90 as Byte) { b + (32 as Byte) } else { b };
-        out.push_byte(lo);
-        i = i + 1;
+implement PragmaConfig {
+    public(in core.database.sqlite.native.pragmas) fn read(&self, k: &PragmaKind) -> PragmaResult {
+        match k {
+            PCacheSize         => single_int(self.cache_size_pages as Int64),
+            PPageSize          => single_int(self.page_size as Int64),
+            PJournalMode       => single_text(journal_mode_name(&self.journal_mode)),
+            PSynchronous       => single_int(synchronous_code(&self.synchronous) as Int64),
+            PForeignKeys       => single_int(if self.foreign_keys { 1 as Int64 } else { 0 as Int64 }),
+            PRecursiveTriggers => single_int(if self.recursive_triggers { 1 as Int64 } else { 0 as Int64 }),
+            PUserVersion       => single_int(self.user_version as Int64),
+            PSchemaVersion     => single_int(self.schema_version as Int64),
+            PApplicationId     => single_int(self.application_id as Int64),
+            PJournalSizeLimit  => single_int(self.journal_size_limit),
+            PAutoVacuum        => single_int(auto_vacuum_code(&self.auto_vacuum) as Int64),
+            PBusyTimeout       => single_int(self.busy_timeout_ms as Int64),
+            PCaseSensitiveLike => single_int(if self.case_sensitive_like { 1 as Int64 } else { 0 as Int64 }),
+            PEncoding          => single_text(encoding_name(&self.encoding)),
+            PTempStore         => single_int(match &self.temp_store { TsDefault => 0_i64, TsFile => 1_i64, TsMemory => 2_i64 }),
+            PSecureDelete      => single_int(if self.secure_delete { 1 as Int64 } else { 0 as Int64 }),
+            PWritableSchema    => single_int(if self.writable_schema { 1 as Int64 } else { 0 as Int64 }),
+            PQueryOnly         => single_int(if self.query_only { 1 as Int64 } else { 0 as Int64 }),
+            PLockingMode       => single_text(locking_mode_name(&self.locking_mode)),
+            PMaxPageCount      => single_int(self.max_page_count as Int64),
+            PMmapSize          => single_int(self.mmap_size),
+            PThreads           => single_int(self.threads as Int64),
+            PWalAutocheckpoint => single_int(self.wal_autocheckpoint as Int64),
+            PDeferForeignKeys  => single_int(if self.defer_foreign_keys { 1 as Int64 } else { 0 as Int64 }),
+            PIgnoreCheckConstraints => single_int(if self.ignore_check_constraints { 1 as Int64 } else { 0 as Int64 }),
+            PCellSizeCheck     => single_int(if self.cell_size_check { 1 as Int64 } else { 0 as Int64 }),
+            _ => PrError("PRAGMA requires a database connection"),
+        }
     }
-    out
+
+    public(in core.database.sqlite.native.pragmas) fn write(&mut self, kind: &PragmaKind, value: &Register) -> PragmaResult {
+        match kind {
+            PJournalMode => {
+                let mode = match value {
+                    RText(s) => journal_mode_from_text(s),
+                    _ => Maybe.None,
+                };
+                match mode {
+                    Maybe.Some(m) => { self.journal_mode = m; single_text(journal_mode_name(&self.journal_mode)) }
+                    Maybe.None => PrError("invalid journal_mode"),
+                }
+            }
+            PEncoding | PLockingMode => {
+                let text = match value { RText(s) => s.to_ascii_lowercase(), _ => { return PrError("expected text"); } };
+                match kind {
+                    PEncoding => {
+                        self.encoding = match text.as_str() {
+                            "utf-8" => EncUtf8, "utf-16le" => EncUtf16Le, "utf-16be" => EncUtf16Be,
+                            _ => { return PrError("invalid encoding"); }
+                        };
+                        PrEmpty
+                    }
+                    _ => {
+                        self.locking_mode = match text.as_str() {
+                            "normal" => LmNormal, "exclusive" => LmExclusive,
+                            _ => { return PrError("invalid locking_mode"); }
+                        };
+                        single_text(locking_mode_name(&self.locking_mode))
+                    }
+                }
+            }
+            PForeignKeys | PRecursiveTriggers | PCaseSensitiveLike | PSecureDelete | PWritableSchema |
+            PQueryOnly | PDeferForeignKeys | PIgnoreCheckConstraints | PCellSizeCheck => {
+                let enabled = match boolean_value(value) {
+                    Maybe.Some(b) => b, Maybe.None => { return PrError("invalid boolean PRAGMA value"); }
+                };
+                match kind {
+                    PForeignKeys => self.foreign_keys = enabled,
+                    PRecursiveTriggers => self.recursive_triggers = enabled,
+                    PCaseSensitiveLike => self.case_sensitive_like = enabled,
+                    PSecureDelete => self.secure_delete = enabled,
+                    PWritableSchema => self.writable_schema = enabled,
+                    PQueryOnly => self.query_only = enabled,
+                    PDeferForeignKeys => self.defer_foreign_keys = enabled,
+                    PIgnoreCheckConstraints => self.ignore_check_constraints = enabled,
+                    _ => self.cell_size_check = enabled,
+                }
+                PrEmpty
+            }
+            PCacheSize | PPageSize | PSynchronous | PUserVersion | PSchemaVersion | PApplicationId |
+            PJournalSizeLimit | PBusyTimeout | PMaxPageCount | PMmapSize | PThreads | PWalAutocheckpoint |
+            PTempStore | PAutoVacuum => {
+                let n = match integer_value(kind, value) {
+                    Maybe.Some(n) => n, Maybe.None => { return PrError("invalid integer PRAGMA value"); }
+                };
+                match kind {
+                    PCacheSize => self.cache_size_pages = n,
+                    PPageSize => {
+                        if n < 512 || n > 65536 || (n & (n - 1)) != 0 { return PrError("invalid page_size"); }
+                        self.page_size = n;
+                    }
+                    PSynchronous => self.synchronous = match synchronous_from_int(n) {
+                        Maybe.Some(level) => level, Maybe.None => { return PrError("invalid synchronous level"); }
+                    },
+                    PAutoVacuum => self.auto_vacuum = match n {
+                        0 => AvNone, 1 => AvFull, 2 => AvIncremental, _ => { return PrError("invalid auto_vacuum"); }
+                    },
+                    PTempStore => self.temp_store = match n {
+                        0 => TsDefault, 1 => TsFile, 2 => TsMemory, _ => { return PrError("invalid temp_store"); }
+                    },
+                    PUserVersion => self.user_version = n,
+                    PSchemaVersion => self.schema_version = n,
+                    PApplicationId => self.application_id = n,
+                    PJournalSizeLimit => self.journal_size_limit = n as Int64,
+                    PBusyTimeout => self.busy_timeout_ms = n,
+                    PMaxPageCount => {
+                        if n <= 0 || n > 4294967294 { return PrError("invalid max_page_count"); }
+                        self.max_page_count = n;
+                    }
+                    PMmapSize => self.mmap_size = n as Int64,
+                    PThreads => self.threads = n,
+                    _ => self.wal_autocheckpoint = n,
+                }
+                PrEmpty
+            }
+            _ => PrError("PRAGMA requires a database connection"),
+        }
+    }
 }
+
+fn boolean_value(value: &Register) -> Maybe<Bool> {
+    match value {
+        RInt(n) => Maybe.Some(*n != 0_i64),
+        RText(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Maybe.Some(true),
+            "0" | "false" | "no" | "off" => Maybe.Some(false),
+            _ => Maybe.None,
+        },
+        _ => Maybe.None,
+    }
+}
+
+fn integer_value(kind: &PragmaKind, value: &Register) -> Maybe<Int> {
+    match value {
+        RInt(n) => Maybe.Some(*n as Int),
+        RText(s) => {
+            let word = s.to_ascii_lowercase();
+            match kind {
+                PSynchronous => match word.as_str() {
+                    "off" => Maybe.Some(0), "normal" => Maybe.Some(1), "full" => Maybe.Some(2),
+                    "extra" => Maybe.Some(3), _ => s.parse_int().ok(),
+                },
+                PTempStore => match word.as_str() {
+                    "default" => Maybe.Some(0), "file" => Maybe.Some(1),
+                    "memory" => Maybe.Some(2), _ => s.parse_int().ok(),
+                },
+                PAutoVacuum => match word.as_str() {
+                    "none" => Maybe.Some(0), "full" => Maybe.Some(1),
+                    "incremental" => Maybe.Some(2), _ => s.parse_int().ok(),
+                },
+                _ => s.parse_int().ok(),
+            }
+        }
+        _ => Maybe.None,
+    }
+}
+
+fn single_int(x: Int64) -> PragmaResult { PrRow([RInt(x)]) }
+fn single_text(s: Text) -> PragmaResult { PrRow([RText(s)]) }

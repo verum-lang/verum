@@ -94,73 +94,92 @@ public type PragmaSpec is {
 // Name → kind
 // -----------------------------------------------------------------------------
 
-fn ascii_lower(s: &Text) -> Text {
-    let bs = s.as_bytes();
-    let mut out = Text.new();
-    let mut i: Int = 0;
-    while i < bs.len() {
-        let b: Byte = bs[i];
-        let lo: Byte =
-            if b >= (65 as Byte) && b <= (90 as Byte) { b + (32 as Byte) } else { b };
-        out.push_byte(lo);
-        i = i + 1;
+// The ordered catalogue drives both lookup and PRAGMA pragma_list.
+public(in core.database.sqlite.native.pragmas) const PRAGMA_KINDS: [PragmaKind; 50] = [
+    PApplicationId, PAutoVacuum, PBusyTimeout, PCacheSize, PCaseSensitiveLike,
+    PCellSizeCheck, PCollationList, PCompileOptions, PDatabaseList, PDeferForeignKeys,
+    PEncoding, PForeignKeyCheck, PForeignKeyList, PForeignKeys, PFreelistCount,
+    PFunctionList, PIgnoreCheckConstraints, PIncrementalVacuum, PIndexInfo, PIndexList,
+    PIndexXInfo, PIntegrityCheck, PJournalMode, PJournalSizeLimit, PLockingMode,
+    PMaxPageCount, PMmapSize, PModuleList, POptimize, PPageCount,
+    PPageSize, PPragmaList, PQueryOnly, PQuickCheck, PRecursiveTriggers,
+    PSchemaVersion, PSecureDelete, PShrinkMemory, PStats, PSynchronous,
+    PTableInfo, PTableList, PTableXInfo, PTempStore, PThreads,
+    PTriggerList, PUserVersion, PWalAutocheckpoint, PWalCheckpoint, PWritableSchema,
+];
+
+public fn pragma_kind_to_name(k: &PragmaKind) -> Text {
+    match k {
+        PCacheSize         => "cache_size".clone(),
+        PPageSize          => "page_size".clone(),
+        PJournalMode       => "journal_mode".clone(),
+        PSynchronous       => "synchronous".clone(),
+        PForeignKeys       => "foreign_keys".clone(),
+        PRecursiveTriggers => "recursive_triggers".clone(),
+        PUserVersion       => "user_version".clone(),
+        PSchemaVersion     => "schema_version".clone(),
+        PApplicationId     => "application_id".clone(),
+        PJournalSizeLimit  => "journal_size_limit".clone(),
+        PAutoVacuum        => "auto_vacuum".clone(),
+        PIncrementalVacuum => "incremental_vacuum".clone(),
+        PBusyTimeout       => "busy_timeout".clone(),
+        PCaseSensitiveLike => "case_sensitive_like".clone(),
+        PEncoding          => "encoding".clone(),
+        PTempStore         => "temp_store".clone(),
+        PSecureDelete      => "secure_delete".clone(),
+        PWritableSchema    => "writable_schema".clone(),
+        PQueryOnly         => "query_only".clone(),
+        PLockingMode       => "locking_mode".clone(),
+        PMaxPageCount      => "max_page_count".clone(),
+        PMmapSize          => "mmap_size".clone(),
+        PThreads           => "threads".clone(),
+        PWalAutocheckpoint => "wal_autocheckpoint".clone(),
+        PWalCheckpoint     => "wal_checkpoint".clone(),
+        PDeferForeignKeys  => "defer_foreign_keys".clone(),
+        PIgnoreCheckConstraints => "ignore_check_constraints".clone(),
+        PCellSizeCheck     => "cell_size_check".clone(),
+        PTableInfo         => "table_info".clone(),
+        PTableXInfo        => "table_xinfo".clone(),
+        PIndexInfo         => "index_info".clone(),
+        PIndexXInfo        => "index_xinfo".clone(),
+        PIndexList         => "index_list".clone(),
+        PForeignKeyList    => "foreign_key_list".clone(),
+        PForeignKeyCheck   => "foreign_key_check".clone(),
+        PIntegrityCheck    => "integrity_check".clone(),
+        PQuickCheck        => "quick_check".clone(),
+        PStats             => "stats".clone(),
+        PDatabaseList      => "database_list".clone(),
+        PTableList         => "table_list".clone(),
+        PTriggerList       => "trigger_list".clone(),
+        PModuleList        => "module_list".clone(),
+        PFunctionList      => "function_list".clone(),
+        PPragmaList        => "pragma_list".clone(),
+        PCompileOptions    => "compile_options".clone(),
+        PCollationList     => "collation_list".clone(),
+        POptimize          => "optimize".clone(),
+        PShrinkMemory      => "shrink_memory".clone(),
+        PFreelistCount     => "freelist_count".clone(),
+        PPageCount         => "page_count".clone(),
     }
-    out
 }
 
 public fn pragma_from_name(name: &Text) -> Maybe<PragmaKind> {
-    let n = ascii_lower(name);
-    if n == "cache_size".clone()        { return Maybe.Some(PCacheSize); }
-    if n == "page_size".clone()         { return Maybe.Some(PPageSize); }
-    if n == "journal_mode".clone()      { return Maybe.Some(PJournalMode); }
-    if n == "synchronous".clone()       { return Maybe.Some(PSynchronous); }
-    if n == "foreign_keys".clone()      { return Maybe.Some(PForeignKeys); }
-    if n == "recursive_triggers".clone(){ return Maybe.Some(PRecursiveTriggers); }
-    if n == "user_version".clone()      { return Maybe.Some(PUserVersion); }
-    if n == "schema_version".clone()    { return Maybe.Some(PSchemaVersion); }
-    if n == "application_id".clone()    { return Maybe.Some(PApplicationId); }
-    if n == "journal_size_limit".clone(){ return Maybe.Some(PJournalSizeLimit); }
-    if n == "auto_vacuum".clone()       { return Maybe.Some(PAutoVacuum); }
-    if n == "incremental_vacuum".clone(){ return Maybe.Some(PIncrementalVacuum); }
-    if n == "busy_timeout".clone()      { return Maybe.Some(PBusyTimeout); }
-    if n == "case_sensitive_like".clone(){ return Maybe.Some(PCaseSensitiveLike); }
-    if n == "encoding".clone()          { return Maybe.Some(PEncoding); }
-    if n == "temp_store".clone()        { return Maybe.Some(PTempStore); }
-    if n == "secure_delete".clone()     { return Maybe.Some(PSecureDelete); }
-    if n == "writable_schema".clone()   { return Maybe.Some(PWritableSchema); }
-    if n == "query_only".clone()        { return Maybe.Some(PQueryOnly); }
-    if n == "locking_mode".clone()      { return Maybe.Some(PLockingMode); }
-    if n == "max_page_count".clone()    { return Maybe.Some(PMaxPageCount); }
-    if n == "mmap_size".clone()         { return Maybe.Some(PMmapSize); }
-    if n == "threads".clone()           { return Maybe.Some(PThreads); }
-    if n == "wal_autocheckpoint".clone(){ return Maybe.Some(PWalAutocheckpoint); }
-    if n == "wal_checkpoint".clone()    { return Maybe.Some(PWalCheckpoint); }
-    if n == "defer_foreign_keys".clone(){ return Maybe.Some(PDeferForeignKeys); }
-    if n == "ignore_check_constraints".clone() { return Maybe.Some(PIgnoreCheckConstraints); }
-    if n == "cell_size_check".clone()   { return Maybe.Some(PCellSizeCheck); }
-    if n == "table_info".clone()        { return Maybe.Some(PTableInfo); }
-    if n == "table_xinfo".clone()       { return Maybe.Some(PTableXInfo); }
-    if n == "index_info".clone()        { return Maybe.Some(PIndexInfo); }
-    if n == "index_xinfo".clone()       { return Maybe.Some(PIndexXInfo); }
-    if n == "index_list".clone()        { return Maybe.Some(PIndexList); }
-    if n == "foreign_key_list".clone()  { return Maybe.Some(PForeignKeyList); }
-    if n == "foreign_key_check".clone() { return Maybe.Some(PForeignKeyCheck); }
-    if n == "integrity_check".clone()   { return Maybe.Some(PIntegrityCheck); }
-    if n == "quick_check".clone()       { return Maybe.Some(PQuickCheck); }
-    if n == "stats".clone()             { return Maybe.Some(PStats); }
-    if n == "database_list".clone()     { return Maybe.Some(PDatabaseList); }
-    if n == "table_list".clone()        { return Maybe.Some(PTableList); }
-    if n == "trigger_list".clone()      { return Maybe.Some(PTriggerList); }
-    if n == "module_list".clone()       { return Maybe.Some(PModuleList); }
-    if n == "function_list".clone()     { return Maybe.Some(PFunctionList); }
-    if n == "pragma_list".clone()       { return Maybe.Some(PPragmaList); }
-    if n == "compile_options".clone()   { return Maybe.Some(PCompileOptions); }
-    if n == "collation_list".clone()    { return Maybe.Some(PCollationList); }
-    if n == "optimize".clone()          { return Maybe.Some(POptimize); }
-    if n == "shrink_memory".clone()     { return Maybe.Some(PShrinkMemory); }
-    if n == "freelist_count".clone()    { return Maybe.Some(PFreelistCount); }
-    if n == "page_count".clone()        { return Maybe.Some(PPageCount); }
+    let kinds = PRAGMA_KINDS;
+    let wanted = name.to_ascii_lowercase();
+    let mut lo = 0;
+    let mut hi = kinds.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = pragma_kind_to_name(&kinds[mid]);
+        if candidate == wanted { return Maybe.Some(kinds[mid].clone()); }
+        if candidate < wanted { lo = mid + 1; } else { hi = mid; }
+    }
     Maybe.None
+}
+
+implement PragmaSpec {
+    public fn is_settable(&self) -> Bool { self.is_settable }
+    public fn scope(&self) -> &PragmaScope { &self.scope }
 }
 
 // -----------------------------------------------------------------------------
