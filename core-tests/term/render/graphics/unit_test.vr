@@ -6,11 +6,11 @@
 //   * ImageFormat 4-variant (Png / Jpeg / Rgb24 / Rgba32)
 // =============================================================================
 
-mount core.term.render.graphics.{BrailleGraphics, GraphicsRenderer, ImageFormat, ItermGraphics, KittyGraphics};
+mount core.term.render.graphics.{BrailleGraphics, GraphicsRenderer, ImageFormat, ItermGraphics, KittyGraphics, SixelGraphics};
 mount core.term.layout.rect.Rect;
 mount core.term.raw.clipboard.clipboard_set;
 mount core.term.raw.escape.{ClearMode, EscapeWriter};
-mount core.io.{IoResult, StreamError, Write};
+mount core.io.{IoErrorKind, IoResult, StreamError, Write};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
@@ -158,4 +158,37 @@ fn test_padded_base64_payloads() {
     assert(copied is Result.Ok);
     assert_eq(screen.sequences.len(), 7);
     assert_eq(screen.sequences[6], "c;Zm9v");
+}
+
+@test
+fn test_sixel_format_and_empty_area() {
+    let data: List<Byte> = [0_u8, 0_u8, 0_u8];
+    let mut screen = Screen { sequences: [], moves: 0 };
+    {
+        let mut sixel = SixelGraphics.new(&mut screen);
+        let unsupported: Result<(), StreamError> =
+            sixel.render_image(data.as_slice(), ImageFormat.Png, Rect.new(0, 0, 1, 1));
+        match unsupported {
+            Result.Err(err) => assert(err.kind() is IoErrorKind.Unsupported),
+            Result.Ok(_) => panic("expected an unsupported format"),
+        };
+    }
+    assert_eq(screen.sequences.len(), 0);
+    {
+        let mut sixel = SixelGraphics.new(&mut screen);
+        let empty: Result<(), StreamError> =
+            sixel.render_image(data.as_slice(), ImageFormat.Rgb24, Rect.new(0, 0, 0, 1));
+        assert(empty is Result.Ok);
+    }
+    assert_eq(screen.sequences.len(), 0);
+    {
+        let mut sixel = SixelGraphics.new(&mut screen);
+        let sent: Result<(), StreamError> =
+            sixel.render_image(data.as_slice(), ImageFormat.Rgb24, Rect.new(0, 0, 1, 1));
+        assert(sent is Result.Ok);
+    }
+    assert_eq(screen.sequences[0], "\x1bP0;1;0q");
+    assert_eq(screen.sequences[17], "#0");
+    assert_eq(screen.sequences[18], "@");
+    assert_eq(screen.sequences[screen.sequences.len() - 1], "\x1b\\");
 }

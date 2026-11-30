@@ -22,7 +22,7 @@
 module core.term.render.graphics;
 
 mount core.encoding.base64.encode as encode_base64;
-mount core.io.IoResult;
+mount core.io.{IoErrorKind, IoResult, StreamError};
 mount super.super.raw.escape.EscapeWriter;
 mount super.super.raw.capabilities.TermCapabilities;
 mount super.super.layout.rect.Rect;
@@ -113,11 +113,11 @@ implement GraphicsRenderer for SixelGraphics {
         // Sixel encoding: DCS P0;P1;P2 q <data> ST
         // P0=0 (aspect 2:1), P1=1 (no bg), P2=0 (default grid)
         // Each sixel row is 6 pixels tall; character = 63 + bit pattern
-        // Only supports Rgb24 input; other formats passed through as Kitty fallback
         match format {
             Rgb24 => {
                 let pixel_width = area.width();
                 let pixel_height = area.height() * 6;  // 6 pixels per sixel row
+                if pixel_width == 0 || pixel_height == 0 { return Result.Ok(()); }
                 let stride = pixel_width * 3;
 
                 // Begin DCS sixel sequence
@@ -177,13 +177,7 @@ implement GraphicsRenderer for SixelGraphics {
                 // End DCS
                 output.write_sequence("\x1b\\")
             }
-            _ => {
-                // Non-Rgb24 formats: transmit via base64 as raw data reference
-                let encoded = encode_base64(data);
-                let header = f"\x1bP0;1;0q";
-                output.write_sequence(header)?;
-                output.write_sequence("\x1b\\")
-            }
+            _ => Result.Err(StreamError.new(IoErrorKind.Unsupported)),
         }
     }
 
