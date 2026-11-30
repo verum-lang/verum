@@ -21,6 +21,45 @@ fn reallocation_preserves_the_wrapped_affine_sequence() {
     source_image::run_module(wire, |_| {});
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn from_list_clones_each_original_element_on_the_selected_protocol() {
+    let source = r#"
+        type Entry is { marker:Int, selected:&Int };
+        static mut clones:Int = 0;
+        implement Clone for Entry {
+            fn clone(&self)->Self {
+                unsafe { clones += 1; }
+                Entry {marker:self.marker, selected:&self.marker}
+            }
+        }
+        public fn main()->Int {
+            let other=9;
+            let original:List<Entry> = [
+                Entry {marker:31,selected:&other}, Entry {marker:42,selected:&other}
+            ];
+            let copied:Deque<Entry> = Deque.from_list(&original);
+            if copied.len()!=2 || unsafe { clones != 2 } { return 1; }
+            if copied.index(0).marker!=31 || copied.index(1).marker!=42 { return 2; }
+            *copied.index(0).selected + *copied.index(1).selected
+        }
+    "#;
+    let roster = include_str!("../../verum_vbc/tests/fixtures/deque_resize.symbols");
+    let module = joined_task::module_from_units(roster, "collections/deque.vr", source, &[
+        ("mod.vr", ""),
+        ("base/mod.vr", "Maybe Result"),
+        ("collections/mod.vr", "mount:List"),
+        ("collections/deque.vr", "Deque<T>.from_list Deque<T>.with_capacity Deque<T>.try_with_capacity Deque<T>.len"),
+        ("collections/list.vr", "List List<T>.len Drop@List<T>.drop List<T>.clear List<T>.truncate List<T>.pop List<T>.free_buffer Index@List<T>.index"),
+        ("intrinsics/memory.vr", "list_storage_read list_storage_resize"),
+        ("base/memory.vr", "try_alloc"),
+        ("mem/allocator.vr", "cbgr_alloc"),
+        ("base/protocols.vr", "Clone Clone#clone Index Index#index"),
+    ]);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    source_image::run_module(verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap(), |_| {});
+}
+
 use std::process::Command;
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_common::{Text, layout};

@@ -1,4 +1,4 @@
-//! Declaration-owned representation used by native indexed field reads.
+//! Declaration-owned representation used by native record field operations.
 use super::super::error::{LlvmLoweringError, Result};
 use verum_common::{List, Set};
 use verum_vbc::source_declaration_integrity::{transparent_value_type, validate_type_descriptor};
@@ -74,6 +74,22 @@ fn substitute(declaration: &TypeDescriptor, args: &[TypeRef], value: &TypeRef) -
         ));
     }
     Ok(value)
+}
+
+/// A closed field keeps its declaration even when New only supplied the
+/// layout owner. A dependent field requires that owner's actual arguments.
+pub(super) fn field_type(owner: &TypeDescriptor, args: &[TypeRef], index: u32) -> Result<Option<TypeRef>> {
+    let Some(field) = owner.fields.get(index as usize) else { return Ok(None); };
+    let declared = field.declaration_type.as_ref().unwrap_or(&field.type_ref);
+    if !declared.is_generic() { return Ok(Some(declared.clone())); }
+    if args.is_empty() { return Ok(None); }
+    if owner.type_params.len() != args.len() {
+        return Err(LlvmLoweringError::InvalidType(format!(
+            "record field {index} requires {} owner arguments, received {}", owner.type_params.len(), args.len(),
+        ).into()));
+    }
+    TypeSubstitution::new(&owner.type_params, args).apply(declared)
+        .map(Some).map_err(|error| LlvmLoweringError::InvalidType(error.to_string().into()))
 }
 
 /// Separate the layout owner from reference qualifiers. No new reference or

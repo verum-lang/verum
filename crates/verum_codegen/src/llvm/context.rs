@@ -2001,6 +2001,10 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         Ok(())
     }
 
+    pub(super) fn tracks_field_reference(&self, reg: u16) -> bool {
+        self.field_reference_slots.contains_key(&reg)
+    }
+
     pub fn field_reference_address(&self, reg: u16) -> Result<Option<IntValue<'ctx>>> {
         self.field_reference_slots
             .get(&reg)

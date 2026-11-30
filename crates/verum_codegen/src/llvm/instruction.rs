@@ -10970,8 +10970,12 @@ fn is_shared_wrapper(type_name: &str) -> bool {
 /// The current native ABI passes scalar references as cell addresses and
 /// record references as object handles. Use the declaration, never callee names.
 fn parameter_uses_cell_address(param: &verum_vbc::module::ParamDescriptor) -> bool {
+    type_uses_cell_address(&param.type_ref)
+}
+
+fn type_uses_cell_address(ty: &TypeRef) -> bool {
     use verum_vbc::types::{TypeId, TypeRef};
-    match &param.type_ref {
+    match ty {
         TypeRef::Reference { inner, tier, .. } => {
             *tier == verum_vbc::types::CbgrTier::Tier2
                 || matches!(inner.as_ref(),
@@ -30095,7 +30099,8 @@ fn lower_field_named_dynamic<'ctx>(
                 .position(|fd| vbc.strings.get(fd.name) == Some(fname))
             {
                 cands.push((td.id.0, pos as u32));
-                field_types.push(td.fields[pos].type_ref.clone());
+                let field = &td.fields[pos];
+                field_types.push(field.declaration_type.as_ref().unwrap_or(&field.type_ref).clone());
             }
         }
         (fname.to_string(), cands)
@@ -30195,7 +30200,7 @@ fn lower_field_named_dynamic<'ctx>(
         .or_llvm_err()?;
 
     let mut incoming: Vec<(BasicValueEnum<'ctx>, _)> = Vec::new();
-    for (bb, idx) in &case_blocks {
+    for ((bb, idx), field_type) in case_blocks.iter().zip(&field_types) {
         ctx.builder().position_at_end(*bb);
         let slot_addr = ctx
             .builder()
@@ -30214,7 +30219,10 @@ fn lower_field_named_dynamic<'ctx>(
             .or_llvm_err()?;
         match value_i64 {
             Some(v) => {
-                ctx.builder().build_store(slot_ptr, v).or_llvm_err()?;
+                let stored = if let Some(source) = value.filter(|_| type_uses_cell_address(field_type)) {
+                    field_address_or_value(ctx, source.0, v.into(), "stored_field_reference")?
+                } else { v.into() };
+                ctx.builder().build_store(slot_ptr, stored).or_llvm_err()?;
             }
             None if addr_of => {
                 incoming.push((slot_addr.into(), *bb));
@@ -42757,29 +42765,13 @@ fn lower_get_field<'ctx>(
                 // the nominal transparent wrapper retained by an identity Mov.
                 if let Some(type_desc) = ctx.find_type_by_name(&type_name) {
                         // Check if the field at field_idx has List or Text type
-                        if let Some(field_desc) = type_desc.fields.get(field_idx as usize) {
-                            let declared = field_desc.declaration_type.as_ref().unwrap_or(&field_desc.type_ref);
-                            let field_type = if type_desc.type_params.len() == field_owner_args.len() {
-                                verum_vbc::mono::TypeSubstitution::new(&type_desc.type_params, &field_owner_args)
-                                    .apply(declared).map_err(|error| LlvmLoweringError::InvalidType(error.to_string().into()))?
-                            } else if declared.is_generic() {
-                                if !field_owner_args.is_empty() {
-                                    return Err(LlvmLoweringError::InvalidType(format!(
-                                        "GetF r{} field {}: owner {} requires {} arguments, found {}",
-                                        obj.0, field_idx, type_name, type_desc.type_params.len(), field_owner_args.len(),
-                                    ).into()));
-                                }
-                                // New provides the record's Value-slot layout, but no
-                                // generic application. The loaded word is valid; its
-                                // semantic type remains unknown. Clear even sticky hints
-                                // instead of publishing an uninstantiated declaration.
+                        if type_desc.fields.get(field_idx as usize).is_some() {
+                            let Some(field_type) = field_carrier::field_type(type_desc, &field_owner_args, field_idx)? else {
+                                // New supplies a layout, but no application for this dependent field.
                                 let value = ctx.get_register(dst.0)?;
                                 ctx.set_register(dst.0, value);
                                 ctx.clear_sticky_type_hint(dst.0);
                                 return Ok(());
-                            } else {
-                                // A closed field does not depend on the missing owner arguments.
-                                declared.clone()
                             };
                             if let TypeRef::Instantiated { args, .. } = &field_type {
                                 ctx.set_generic_type_args(dst.0, args.clone());
@@ -43122,7 +43114,22 @@ fn lower_set_field<'ctx>(
     let field_idx = field_idx;
     let obj_val = ctx.get_register(obj.0)?;
     let obj_val = ctx.reference_value_view(obj.0, obj_val)?;
-    let new_val = ctx.get_register(value.0)?;
+    let mut new_val = ctx.get_register(value.0)?;
+    if ctx.tracks_field_reference(value.0)
+        && let Some(module) = ctx.vbc_module()
+        && let Some(owner) = ctx.get_obj_register_type(obj.0).and_then(|name| ctx.find_type_by_name(name))
+    {
+        let args = ctx.get_generic_type_args(obj.0).map(Vec::as_slice).unwrap_or_default();
+        let carrier = field_carrier::transparent_carrier(module, owner, args)?;
+        let selected = if let Some((ty, args)) = carrier.as_ref().and_then(field_carrier::nominal_parts) {
+            module.get_type(ty).map(|owner| field_carrier::field_type(owner, &args, field_idx)).transpose()?.flatten()
+        } else {
+            field_carrier::field_type(owner, args, field_idx)?
+        };
+        if selected.as_ref().is_some_and(type_uses_cell_address) {
+            new_val = field_address_or_value(ctx, value.0, new_val, "stored_field_reference")?;
+        }
+    }
     // Coherent reference model: a tagged-reference base is loaded to the object
     // before storing the field (a stack struct bypasses).
     let obj_val = if matches!(obj_val, BasicValueEnum::StructValue(_)) {
