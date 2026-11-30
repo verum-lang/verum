@@ -379,11 +379,11 @@ public fn create_graphics_renderer(
     caps: &TermCapabilities,
     w: &mut (dyn EscapeWriter),
 ) -> Heap<dyn GraphicsRenderer> {
-    if caps.has_kitty_graphics {
+    if caps.supports_kitty_graphics() {
         Heap.new(KittyGraphics.new(w))
-    } else if caps.has_sixel {
+    } else if caps.supports_sixel() {
         Heap.new(SixelGraphics.new(w))
-    } else if caps.has_iterm_images {
+    } else if caps.supports_iterm_images() {
         Heap.new(ItermGraphics.new(w))
     } else {
         Heap.new(BrailleGraphics.new(w))
