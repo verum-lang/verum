@@ -5,7 +5,9 @@
 // `core/configuration/convert.vr` — cross-format conversion surface.
 // =============================================================================
 
-mount core.configuration.convert.{LossPolicy, ConversionWarning};
+mount core.configuration.convert.{LossPolicy, ConversionWarning, convert_value_to_text};
+mount core.configuration.json.json_format;
+mount core.configuration.value.ConfigValue;
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
@@ -97,6 +99,29 @@ fn test_conversion_warning_field_independence() {
     };
     assert_eq(a.feature, "f1");
     assert_eq(b.feature, "f2");
+}
+
+@test
+fn test_bytes_convert_to_padded_base64_with_a_loss_warning() {
+    let value = ConfigValue.ConfigBytes([0xFB_u8, 0xFF_u8]);
+    let format = json_format();
+    match convert_value_to_text(&value, &format, LossPolicy.AcceptWithWarnings) {
+        Result.Ok(document) => {
+            assert_eq(document.text, "\"+/8=\"");
+            assert_eq(document.warnings.len(), 1);
+            assert_eq(document.warnings[0].feature, "bytes");
+            assert_eq(document.warnings[0].coerced_to, "base64-string");
+            assert_eq(document.warnings[0].path, "");
+        },
+        Result.Err(_) => panic("expected bytes to serialize as Base64"),
+    }
+    assert(convert_value_to_text(&value, &format, LossPolicy.Reject) is Result.Err(_));
+    match &value {
+        ConfigValue.ConfigBytes(bytes) => {
+            assert(bytes.len() == 2 && bytes[0] == 0xFB_u8 && bytes[1] == 0xFF_u8);
+        },
+        _ => panic("conversion changed the source value"),
+    }
 }
 
 fn main() {}

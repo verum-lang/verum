@@ -77,9 +77,12 @@ public type LossPolicy is
 // =============================================================================
 
 public type ConversionWarning is {
-    feature: Text,         // e.g., "offset-datetime"
-    coerced_to: Text,      // e.g., "string"
-    path: Text,            // path into the document
+    /// Source feature that the destination cannot represent directly.
+    public feature: Text,
+    /// Representation chosen in the destination format.
+    public coerced_to: Text,
+    /// Location in the source document, empty for the root value.
+    public path: Text,
 };
 
 // =============================================================================
@@ -115,8 +118,8 @@ public fn convert_text(
 }
 
 public type ConvertedDocument is {
-    text: Text,
-    warnings: List<ConversionWarning>,
+    public text: Text,
+    public warnings: List<ConversionWarning>,
 };
 
 // =============================================================================
@@ -251,7 +254,7 @@ fn coerce_for_capabilities(
             if caps.has_bytes { Result.Ok(v.clone()) }
             else {
                 require_lossy_ok(&policy, &"bytes".to_text(), &"base64-string".to_text(), path, warnings, &dst_id)?;
-                Result.Ok(ConfigValue.ConfigString(encode_base64(b)))
+                Result.Ok(ConfigValue.ConfigString(core.encoding.base64.encode(b.as_slice())))
             }
         }
         ConfigValue.ConfigOffsetDateTime(t) => {
@@ -363,11 +366,6 @@ fn require_lossy_ok(
 // =============================================================================
 // Helper coercions (delegated to format-specific stdlib facilities)
 // =============================================================================
-
-fn encode_base64(bytes: &List<Byte>) -> Text {
-    // Defer to stdlib base64; ConfigValue carries List<Byte>.
-    encoding.base64.encode(bytes)
-}
 
 fn rfc3339_to_text(t: &Rfc3339Time) -> Text {
     time.rfc3339.format_with_offset(t.unix_seconds, t.nanos, t.offset_minutes)
