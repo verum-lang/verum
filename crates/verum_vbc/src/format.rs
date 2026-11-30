@@ -180,7 +180,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.79 queries the physical element format for fixed-array construction.
 /// VBC 2.80 retains open implementations on their declaring protocol.
 /// VBC 2.81 permits a typed cleanup sequence at a rethrowing handler entry.
-pub const VERSION_MINOR: u16 = 81;
+/// VBC 2.82 transfers the initialized spans when resizing a Deque ring.
+pub const VERSION_MINOR: u16 = 82;
+pub const DEQUE_STORAGE_RESIZE_VERSION: u16 = 82;
 pub const TYPED_UNWIND_CLEANUP_VERSION: u16 = 81;
 /// Open protocol implementations retained on the declaring protocol.
 pub const OPEN_PROTOCOL_IMPLEMENTATIONS_VERSION: u16 = 80;

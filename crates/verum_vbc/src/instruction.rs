@@ -5028,6 +5028,8 @@ pub enum MemSubOpcode {
     DequeStorageSliceMut = 0x51,
     /// Make an empty List from a validated owner's encoding and initialized length (dst, owner).
     ListStorageEmptyLike = 0x52,
+    /// Resize the ring and place its first live element at zero (dst, owner, capacity).
+    DequeStorageResize = 0x53,
     // -- Pointer arithmetic + deref leaves (0x10-0x1F), carried over
     //    from SystemSubOpcode 0x60-0x6C (T0852).
     /// Unsigned raw-pointer load (dst, addr, size-imm).
@@ -5157,6 +5159,7 @@ impl MemSubOpcode {
             0x50 => Some(Self::DequeStorageSlice),
             0x51 => Some(Self::DequeStorageSliceMut),
             0x52 => Some(Self::ListStorageEmptyLike),
+            0x53 => Some(Self::DequeStorageResize),
             0x10 => Some(Self::DerefRaw),
             0x11 => Some(Self::DerefMutRaw),
             0x12 => Some(Self::DerefRawPtr),
@@ -17535,13 +17538,14 @@ mod tests {
             Some(MemSubOpcode::ListStorageResize)
         );
         assert_eq!(MemSubOpcode::from_byte(0x52), Some(MemSubOpcode::ListStorageEmptyLike));
+        assert_eq!(MemSubOpcode::from_byte(0x53), Some(MemSubOpcode::DequeStorageResize));
         assert_eq!(
             MemSubOpcode::from_byte(0x1F),
             Some(MemSubOpcode::DerefScalarRef)
         );
         assert_eq!(
             sweep(MemSubOpcode::from_byte, MemSubOpcode::to_byte),
-            57, // Includes checked Heap slots and ownership transfers into raw records.
+            58, // Includes checked Heap slots and owned ring resize.
             "MemSubOpcode variant count drift"
         );
     }

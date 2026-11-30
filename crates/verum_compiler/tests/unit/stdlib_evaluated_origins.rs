@@ -4,6 +4,26 @@
 use super::*;
 
 #[test]
+fn pushing_into_a_growing_deque_transfers_only_the_element_loans() {
+    let session = crate::Session::new(crate::CompilerOptions::default());
+    let (registry, phase) = release_stdlib_graph(&session);
+    let check = |body: &str| {
+        let source = format!("module ring_append; mount core.collections.deque.Deque; {body}");
+        let module = Parser::new(&source).parse_module().unwrap();
+        check_source_module(&mut phase.configured_checker(), "ring_append", &module, &registry)
+    };
+    for push in ["push_back", "push_front"] {
+        let transfer = format!("fn collect<T>(value:T) -> Deque<T> {{
+            let mut queue:Deque<T> = Deque.new(); queue.{push}(value); queue }}");
+        check(&transfer).unwrap_or_else(|errors| panic!("{push}: {errors:#?}"));
+        let escaped = format!("fn invalid(mut queue:Deque<&Int>)->Deque<&Int> {{
+            let short=73; queue.{push}(&short); queue }}");
+        let errors = check(&escaped).expect_err("the installed reference still borrows its source");
+        assert!(errors.iter().any(|e| e.code() == Some("E312") && e.message().contains("short")), "{errors:#?}");
+    }
+}
+
+#[test]
 fn cloning_a_borrowed_deque_element_retains_its_owner() {
     let session = crate::Session::new(crate::CompilerOptions::default());
     let (registry, phase) = release_stdlib_graph(&session);

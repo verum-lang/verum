@@ -1,4 +1,5 @@
 collections/deque.vr Deque Deque<T>.new Deque<T>.with_capacity Deque<T>.try_with_capacity Deque<T>.push_back Deque<T>.pop_front Deque<T>.remove Deque<T>.get Deque<T>.front Index@Deque<T>.index IndexMut@Deque<T>.index_mut Deque<T>.len Deque<T>.is_empty Int.next_power_of_two Deque<T>.wrap_index Deque<T>.physical_index Deque<T>.grow Deque<T>.try_grow Deque<T>.reallocate Deque<T>.try_reallocate Deque<T>.clear Deque<T>.drop_buffer Drop@Deque<T>.drop deque_storage_take deque_storage_write deque_move_slot deque_drop_slot deque_storage_ref deque_storage_ref_mut
+collections/deque.vr deque_storage_resize allocation_size_limit
 intrinsics/memory.vr null_ptr_mut ptr_offset ptr_offset_mut
 base/memory.vr AllocError null_ptr_mut dealloc
 intrinsics/runtime/mem_raw.vr memmove_addr load_byte store_byte load_i32

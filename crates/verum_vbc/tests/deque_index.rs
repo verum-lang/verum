@@ -5,6 +5,13 @@
 mod joined_task;
 
 #[test]
+fn moving_both_backing_spans_preserves_each_live_owner() {
+    let source = include_str!("fixtures/deque_resize.vr");
+    let module = joined_task::module_from_units(include_str!("fixtures/deque_resize.symbols"), "collections/deque.vr", source, &[]);
+    joined_task::check_both_images(module, "core.collections.deque.main", 73);
+}
+
+#[test]
 fn reads_and_writes_follow_the_logical_head_of_a_wrapped_ring() {
     let probe = r#"
 fn probe_index() -> Int {

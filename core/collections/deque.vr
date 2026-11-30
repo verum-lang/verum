@@ -49,8 +49,7 @@ mount core.base.ordering.{Ordering};
 // rationale on the explicit mount.
 mount core.base.memory.{dealloc, try_alloc};
 mount core.collections.slice.*;
-mount core.intrinsics.memory.{null_ptr_mut, ptr_offset, ptr_offset_mut};
-mount core.intrinsics.runtime.mem_raw.{memmove_addr};
+mount core.intrinsics.memory.null_ptr_mut;
 
 // =============================================================================
 // Deque<T>
@@ -74,6 +73,13 @@ unsafe fn deque_storage_take<T>(deque: &mut Deque<T>, index: Int) -> T {
 unsafe fn deque_storage_write<T>(deque: &mut Deque<T>, index: Int, value: T) {
     @intrinsic("deque_storage_write", deque, index, value)
 }
+
+/// Preserve ownership and logical order while moving the live spans to index zero.
+unsafe fn deque_storage_resize<T>(deque: &mut Deque<T>, capacity: Int) -> Bool {
+    @intrinsic("deque_storage_resize", deque, capacity)
+}
+
+fn allocation_size_limit() -> Int { @intrinsic("allocation_size_limit") }
 
 /// Move an initialized physical slot into a distinct vacant slot of the same ring.
 unsafe fn deque_move_slot<T>(deque: &mut Deque<T>, source: Int, destination: Int) {
@@ -1567,27 +1573,15 @@ implement<T> Deque<T> {
         if new_cap <= 0 || new_cap < self.len || new_cap > Int.MAX / UInt64.size {
             return Result.Err(AllocError.CapacityOverflow { requested: new_cap });
         }
-        let raw = try_alloc(new_cap * UInt64.size, UInt64.alignment)?;
-        let new_data = raw as *mut UInt64;
-        // The live sequence has at most two physical spans. Move both before
-        // releasing the old storage; failure above leaves every old slot live.
-        let first = self.len.min(self.cap - self.head);
-        let second = self.len - first;
-        unsafe {
-            if first > 0 {
-                memmove_addr(raw as Int, ptr_offset(self.data, self.head as ISize) as Int, first * UInt64.size);
-            }
-            if second > 0 {
-                memmove_addr(ptr_offset_mut(new_data, first as ISize) as Int, self.data as Int, second * UInt64.size);
-            }
+        let bytes = new_cap * UInt64.size;
+        if bytes > allocation_size_limit() {
+            return Result.Err(AllocError.InvalidSize { size: bytes });
         }
-        if self.cap > 0 {
-            dealloc(self.data as &unsafe Byte, self.cap * UInt64.size, UInt64.alignment);
+        if unsafe { deque_storage_resize(self, new_cap) } {
+            Result.Ok(())
+        } else {
+            Result.Err(AllocError.OutOfMemory { requested: bytes })
         }
-        self.data = new_data;
-        self.head = 0;
-        self.cap = new_cap;
-        Result.Ok(())
     }
 
     fn drop_buffer(&mut self) {

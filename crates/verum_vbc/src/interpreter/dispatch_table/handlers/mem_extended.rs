@@ -225,6 +225,7 @@ fn mem_extended_body(
         0x0C..=0x0F | 0x50..=0x51 => super::deque_storage::access(state, sub_op),
         0x0B => super::list_storage::resize(state),
         0x52 => super::list_storage::empty_like(state),
+        0x53 => super::deque_storage::resize(state),
         0x28 => super::cbgr::handle_deref(state),
         0x26 | 0x27 | 0x29 | 0x2A => {
             let dst = read_reg(state)?;

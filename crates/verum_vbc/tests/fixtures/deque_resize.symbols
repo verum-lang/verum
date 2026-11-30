@@ -1,0 +1,9 @@
+collections/deque.vr Deque Deque<T>.new Deque<T>.capacity Deque<T>.index Deque<T>.wrap_index Deque<T>.physical_index Deque<T>.push_back Deque<T>.pop_front Deque<T>.make_contiguous Deque<T>.shrink_to_fit Deque<T>.grow Deque<T>.reallocate Deque<T>.try_reallocate Deque<T>.clear Deque<T>.drop_buffer Drop@Deque<T>.drop Int.next_power_of_two deque_storage_write deque_storage_take deque_storage_ref deque_storage_slice_mut deque_storage_resize allocation_size_limit
+intrinsics/memory.vr null_ptr_mut
+base/memory.vr dealloc
+mem/allocator.vr AllocError AllocError.message cbgr_dealloc
+intrinsics/runtime/cbgr.vr cbgr_deallocate
+base/result.vr Result
+base/maybe.vr Maybe
+base/protocols.vr Drop
+base/primitives.vr Int.MAX

@@ -938,15 +938,23 @@ impl<'a> Validator<'a> {
                 }
             }
             Instruction::MemExtended { sub_op, operands } => {
-                if *sub_op == crate::instruction::MemSubOpcode::ListStorageEmptyLike.to_byte() {
-                    if self.module.header.version_minor < crate::format::LIST_STORAGE_EMPTY_LIKE_VERSION {
+                use crate::instruction::MemSubOpcode;
+                let layout = match MemSubOpcode::from_byte(*sub_op) {
+                    Some(MemSubOpcode::ListStorageEmptyLike) =>
+                        Some(("ListStorageEmptyLike", crate::format::LIST_STORAGE_EMPTY_LIKE_VERSION, 2)),
+                    Some(MemSubOpcode::DequeStorageResize) =>
+                        Some(("DequeStorageResize", crate::format::DEQUE_STORAGE_RESIZE_VERSION, 3)),
+                    _ => None,
+                };
+                if let Some((name, version, operand_count)) = layout {
+                    if self.module.header.version_minor < version {
                         self.errors.push(VbcError::InvalidInstructionEncoding {
                             offset: instr_start,
-                            reason: "ListStorageEmptyLike requires VBC minor 67 or newer".into(),
+                            reason: format!("{name} requires VBC minor {version} or newer"),
                         });
                     }
                     let mut offset = 0;
-                    for _ in 0..2 {
+                    for _ in 0..operand_count {
                         match crate::encoding::decode_reg(operands, &mut offset) {
                             Ok(reg) => self.check_reg(reg, max_reg, &func_name),
                             Err(error) => {
@@ -958,7 +966,7 @@ impl<'a> Validator<'a> {
                     if offset != operands.len() {
                         self.errors.push(VbcError::InvalidInstructionEncoding {
                             offset: instr_start,
-                            reason: "trailing ListStorageEmptyLike operands".into(),
+                            reason: format!("trailing {name} operands"),
                         });
                     }
                 } else if let Some(layout) = crate::encoding::PackedArrayLayout::for_subopcode(*sub_op) {

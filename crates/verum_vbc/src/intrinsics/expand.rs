@@ -127,6 +127,10 @@ pub fn expand_intrinsic_wrapper(intr: &Intrinsic) -> Option<WrapperBody> {
     };
 
     let emitted = match &intr.strategy {
+        CodegenStrategy::IntegerConstant(value) => {
+            e.emit(Instruction::LoadI { dst: dest, value: *value });
+            true
+        }
         CodegenStrategy::SystemRegisters(op) => {
             e.emit(system_register_instruction(*op, dest, &args));
             true
@@ -450,6 +454,7 @@ fn expand_sequence(
         InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotBorrow { .. } => return false,
         InlineSequenceId::DequeStorageTake
         | InlineSequenceId::DequeStorageWrite
+        | InlineSequenceId::DequeStorageResize
         | InlineSequenceId::DequeStorageRef
         | InlineSequenceId::DequeStorageRefMut
         | InlineSequenceId::DequeStorageSlice
@@ -461,6 +466,7 @@ fn expand_sequence(
             let sub_op = match seq {
                 InlineSequenceId::DequeStorageTake => crate::instruction::MemSubOpcode::DequeStorageTake,
                 InlineSequenceId::DequeStorageWrite => crate::instruction::MemSubOpcode::DequeStorageWrite,
+                InlineSequenceId::DequeStorageResize => crate::instruction::MemSubOpcode::DequeStorageResize,
                 InlineSequenceId::DequeStorageRef => crate::instruction::MemSubOpcode::DequeStorageRef,
                 InlineSequenceId::DequeStorageRefMut => crate::instruction::MemSubOpcode::DequeStorageRefMut,
                 InlineSequenceId::DequeStorageSlice => crate::instruction::MemSubOpcode::DequeStorageSlice,

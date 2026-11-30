@@ -1,4 +1,26 @@
 //! Native ring operations use the declared owner, initialized run and allocation extent.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../../verum_vbc/tests/fixtures/joined_task.rs"]
+mod joined_task;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "support/source_image.rs"]
+mod source_image;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn reallocation_preserves_the_wrapped_affine_sequence() {
+    let source = include_str!("../../verum_vbc/tests/fixtures/deque_resize.vr");
+    let manifest = include_str!("../../verum_vbc/tests/fixtures/deque_resize.symbols");
+    let module = joined_task::module_from_units(manifest, "collections/deque.vr", source, &[]);
+    let wire = verum_vbc::deserialize::deserialize_module_validated(
+        &verum_vbc::serialize::serialize_module(&module).unwrap(),
+    )
+    .unwrap();
+    source_image::run_module(wire, |_| {});
+}
+
 use std::process::Command;
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_common::{Text, layout};
@@ -8,7 +30,7 @@ use verum_llvm::{
     context::Context,
     memory_buffer::MemoryBuffer,
     targets::{InitializationConfig, Target},
-    values::AnyValue,
+    values::{AnyValue, CallSiteValue},
 };
 use verum_vbc::{
     codegen::{CodegenConfig, VbcCodegen},
@@ -57,11 +79,21 @@ fn declared_slots_transfer_borrow_and_reject_invalid_extents() {
         LoweringConfig::debug("ring").with_debug_info(false),
     );
     lower.lower_module(&vbc).unwrap();
-    let mut ir = Text::from("declare void @verum_internal_exit_i64(i64)\n");
     let address = lower
         .module()
         .get_function("verum_deque_storage_slot")
         .unwrap();
+    let mut runtime_calls = address
+        .get_basic_blocks()
+        .into_iter()
+        .flat_map(|block| block.get_instructions())
+        .filter_map(|instruction| CallSiteValue::try_from(instruction).ok())
+        .filter_map(|call| call.get_called_fn_value());
+    let exit = runtime_calls.next().expect("the invalid slot exits");
+    assert!(runtime_calls.next().is_none());
+    let exit_name = exit.get_name().to_str().unwrap();
+    assert_eq!(exit_name.split('.').next(), Some("verum_internal_exit_i64"));
+    let mut ir = Text::from(format!("declare void @{exit_name}(i64)\n"));
     ir.push_str(address.print_to_string().to_str().unwrap());
     let actual_name = |suffix: &str| {
         let f = vbc
@@ -91,7 +123,7 @@ fn declared_slots_transfer_borrow_and_reject_invalid_extents() {
         .create_jit_execution_engine(OptimizationLevel::None)
         .unwrap();
     engine.add_global_mapping(
-        &exe.get_function("verum_internal_exit_i64").unwrap(),
+        &exe.get_function(exit_name).unwrap(),
         rejected as *const () as usize,
     );
     // The backing includes the documented CBGR header. The runtime owner is

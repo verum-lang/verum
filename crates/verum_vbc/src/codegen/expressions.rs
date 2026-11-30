@@ -36352,6 +36352,9 @@ impl VbcCodegen {
             CodegenStrategy::InlineSequenceWithWidth(seq_id, width) => {
                 self.emit_intrinsic_inline_sequence(*seq_id, args, dest, *width, declared_return)?;
             }
+            CodegenStrategy::IntegerConstant(value) => {
+                self.ctx.emit(Instruction::LoadI { dst: dest, value: *value });
+            }
             CodegenStrategy::CompileTimeConstant => {
                 self.emit_intrinsic_compile_time_constant(intrinsic.name, dest)?;
             }
@@ -39914,6 +39917,7 @@ impl VbcCodegen {
                 return Err(CodegenError::internal("Heap slot requires its declared pointee")),
             InlineSequenceId::DequeStorageTake
             | InlineSequenceId::DequeStorageWrite
+            | InlineSequenceId::DequeStorageResize
             | InlineSequenceId::DequeStorageRef
             | InlineSequenceId::DequeStorageRefMut
             | InlineSequenceId::DequeStorageSlice
@@ -39925,6 +39929,7 @@ impl VbcCodegen {
                 let sub_op = match seq_id {
                     InlineSequenceId::DequeStorageTake => crate::instruction::MemSubOpcode::DequeStorageTake,
                     InlineSequenceId::DequeStorageWrite => crate::instruction::MemSubOpcode::DequeStorageWrite,
+                    InlineSequenceId::DequeStorageResize => crate::instruction::MemSubOpcode::DequeStorageResize,
                     InlineSequenceId::DequeStorageRef => crate::instruction::MemSubOpcode::DequeStorageRef,
                     InlineSequenceId::DequeStorageRefMut => crate::instruction::MemSubOpcode::DequeStorageRefMut,
                     InlineSequenceId::DequeStorageSlice => crate::instruction::MemSubOpcode::DequeStorageSlice,

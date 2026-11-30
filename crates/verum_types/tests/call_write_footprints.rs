@@ -1879,3 +1879,24 @@ fn a_selected_element_store_retains_the_input_and_all_other_writes_stay_checked(
     let errors = run(store, destructor);
     assert!(errors.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{errors:?}");
 }
+
+#[test]
+fn resizing_a_ring_preserves_element_loans_and_requires_its_own_exclusive_storage() {
+    let source = include_str!("../../../core/collections/deque.vr");
+    let slot = declaration(source, "deque_storage_write");
+    let resize = declaration(source, "deque_storage_resize");
+    let owner = format!("public type Deque<T> is {{n:Int}}; {slot} {resize}");
+    for (body, error) in [
+        ("fn keep<T>(mut q:Deque<T>, value:T)->Deque<T> {unsafe {deque_storage_write(&mut q,0,value);deque_storage_resize(&mut q,8);} q}", None),
+        ("fn leak(mut q:Deque<&Int>)->Deque<&Int> {let short=37;unsafe {deque_storage_write(&mut q,0,&short);deque_storage_resize(&mut q,8);} q}", Some("short")),
+        (r#"fn wrong(q:&Deque<Int>)->Bool {unsafe {@intrinsic("deque_storage_resize",q,8)}}"#, Some("exclusive")),
+        (r#"type Other<T> is {n:Int}; fn wrong(q:&mut Other<Int>)->Bool {unsafe {@intrinsic("deque_storage_resize",q,8)}}"#, Some("declared Deque")),
+        (r#"fn wrong(q:&mut Deque<Int>)->Bool {@intrinsic("deque_storage_resize",q,8)}"#, Some("unsafe")),
+    ] {
+        let errors = module_errors("core.collections.deque", &format!("{owner} {body}"));
+        match error {
+            None => assert!(errors.is_empty(), "{body}: {errors:?}"),
+            Some(reason) => assert!(errors.iter().any(|e| e.contains(reason)), "{body}: {errors:?}"),
+        }
+    }
+}

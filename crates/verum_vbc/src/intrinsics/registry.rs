@@ -310,6 +310,8 @@ pub enum CodegenStrategy {
 
     /// Compile-time constant.
     CompileTimeConstant,
+    /// A target-independent, signed language Int.
+    IntegerConstant(i64),
     /// Declaration-owned layout query, retaining its exact type operand.
     TypeLayout(crate::instruction::LayoutProperty),
     /// Complete declaration-owned identity, with collision refusal.
@@ -1261,6 +1263,8 @@ pub enum InlineSequenceId {
     DequeStorageTake,
     /// Move an owned value into a vacant ring slot.
     DequeStorageWrite,
+    /// Resize and linearize an owned ring without changing its logical elements.
+    DequeStorageResize,
     /// Borrow a live physical slot for reading.
     DequeStorageRef,
     /// Borrow a live physical slot for writing.
@@ -1452,6 +1456,7 @@ impl Intrinsic {
         use OpcodeType::{ByteList, ByteSlice, RawBytePointer, Scalar};
         const INT: OpcodeType = Scalar(TypeId::INT);
         match self.strategy {
+            CodegenStrategy::IntegerConstant(_) => Some((&[], INT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotGet | SysSubOpcode::ContextSlotClear) =>
                 Some((&[INT], INT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotSet) => Some((&[INT, INT], INT)),
@@ -1553,12 +1558,12 @@ impl Intrinsic {
 
     pub fn storage_layout_operation(&self) -> Option<(verum_common::well_known_types::WellKnownType, StorageLayoutOp)> {
         use verum_common::well_known_types::WellKnownType;
-        let op = match self.strategy {
-            CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageStride) => StorageLayoutOp::Stride,
-            CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageResize) => StorageLayoutOp::Resize,
-            _ => return None,
-        };
-        Some((WellKnownType::List, op))
+        match self.strategy {
+            CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageStride) => Some((WellKnownType::List, StorageLayoutOp::Stride)),
+            CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageResize) => Some((WellKnownType::List, StorageLayoutOp::Resize)),
+            CodegenStrategy::InlineSequence(InlineSequenceId::DequeStorageResize) => Some((WellKnownType::Deque, StorageLayoutOp::Resize)),
+            _ => None,
+        }
     }
 
     /// The result carries the value's stored loans. A take also vacates the
@@ -1581,7 +1586,7 @@ impl Intrinsic {
     /// The operation, not its surface spelling or `Pure` hint, owns this bound.
     pub fn call_bound(&self) -> IntrinsicCallBound {
         match self.strategy {
-            CodegenStrategy::CompileTimeConstant
+            CodegenStrategy::CompileTimeConstant | CodegenStrategy::IntegerConstant(_)
             | CodegenStrategy::TargetHasAtomic | CodegenStrategy::TargetHasFeature
             | CodegenStrategy::TypeLayout(_) | CodegenStrategy::TypeIdentity
             | CodegenStrategy::TypeInspect(_)
@@ -1647,7 +1652,8 @@ impl Intrinsic {
             // copies the initialized bytes, and a slot write leaves cleanup to the caller.
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::ListStorageStride | InlineSequenceId::ListStorageRead
-                | InlineSequenceId::ListStorageWrite | InlineSequenceId::ListStorageResize,
+                | InlineSequenceId::ListStorageWrite | InlineSequenceId::ListStorageResize
+                | InlineSequenceId::DequeStorageResize,
             )
             // Raw scalar accesses return directly after one integer load or
             // store. Memory contents and access faults remain observable.
@@ -2898,6 +2904,26 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::DequeStorageWrite),
         mlir_op: None,
         doc: "Move an owned value into a vacant Deque slot",
+    },
+    Intrinsic {
+        name: "deque_storage_resize",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Unsafe, IntrinsicHint::MemoryEffect, IntrinsicHint::Generic, IntrinsicHint::Alloc],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::DequeStorageResize),
+        mlir_op: None,
+        doc: "Transfer both live spans in logical order into the resized ring; failure preserves the original storage",
+    },
+    Intrinsic {
+        name: "allocation_size_limit",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Pure, IntrinsicHint::ConstEval],
+        param_count: 0,
+        return_count: 1,
+        strategy: CodegenStrategy::IntegerConstant(verum_common::layout::MAX_ALLOCATION_SIZE as i64),
+        mlir_op: Some("arith.constant"),
+        doc: "Maximum byte count accepted by a single CBGR allocation",
     },
     Intrinsic {
         name: "list_storage_read",

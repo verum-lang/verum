@@ -27216,7 +27216,8 @@ fn lower_mem_extended<'ctx>(
             ctx.mark_list_register(dst);
             Ok(())
         }
-        0x0B => {
+        op if matches!(MemSubOpcode::from_byte(op),
+            Some(MemSubOpcode::ListStorageResize | MemSubOpcode::DequeStorageResize)) => {
             let dst = read_reg_varlen(operands, &mut pos)?;
             let list = read_reg_varlen(operands, &mut pos)?;
             let capacity = read_reg_varlen(operands, &mut pos)?;
@@ -27224,15 +27225,15 @@ fn lower_mem_extended<'ctx>(
             let word = ctx.reference_value_view(list, register)?;
             let owner = as_ptr(ctx, word, "resize_owner")?;
             let capacity = as_i64(ctx, ctx.get_register(capacity)?, "resize_capacity")?;
-            let resize = ctx
-                .get_module()
-                .get_function("verum_list_try_resize_storage")
-                .or_missing_fn("verum_list_try_resize_storage")?;
+            let name = if sub_op == MemSubOpcode::DequeStorageResize.to_byte() {
+                "verum_deque_try_resize_storage"
+            } else { "verum_list_try_resize_storage" };
+            let resize = ctx.get_module().get_function(name).or_missing_fn(name)?;
             let result = ctx
                 .builder()
                 .build_call(resize, &[owner.into(), capacity.into()], "resized")
                 .or_llvm_err()?
-                .basic_value_or("List resize returned void")?;
+                .basic_value_or("storage resize returned void")?;
             ctx.set_register(dst, result);
             ctx.mark_bool_register(dst);
             Ok(())
@@ -27241,7 +27242,9 @@ fn lower_mem_extended<'ctx>(
             let dst = read_reg_varlen(operands, &mut pos)?;
             let owner = read_reg_varlen(operands, &mut pos)?;
             let index = read_reg_varlen(operands, &mut pos)?;
-            let owner = as_ptr(ctx, ctx.get_register(owner)?, "deque_owner")?;
+            let register = ctx.get_register(owner)?;
+            let selected = ctx.reference_value_view(owner, register)?;
+            let owner = as_ptr(ctx, selected, "deque_owner")?;
             let index = as_i64(ctx, ctx.get_register(index)?, "deque_slot_index")?;
             let locate = ctx.get_module().get_function("verum_deque_storage_slot")
                 .or_missing_fn("verum_deque_storage_slot")?;
@@ -27262,6 +27265,7 @@ fn lower_mem_extended<'ctx>(
                 ctx.mark_slice_register(dst);
             } else if projecting {
                 ctx.set_register(dst, slot.into());
+                ctx.record_reference_site(super::native_call::ReferenceSiteKind::SlotOutput(dst));
             } else if sub_op == MemSubOpcode::DequeStorageTake as u8 {
                 let value = ctx.builder().build_load(word, slot, "owned_value").or_llvm_err()?;
                 ctx.builder().build_store(slot, word.const_zero()).or_llvm_err()?;

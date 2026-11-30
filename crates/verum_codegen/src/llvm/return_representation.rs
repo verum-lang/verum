@@ -1371,7 +1371,14 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         | Mem::ListStorageRead
                         | Mem::ListStorageWrite
                         | Mem::ListStorageMove
-                        | Mem::ListStorageResize)
+                        | Mem::ListStorageResize
+                        | Mem::DequeStorageResize
+                        | Mem::DequeStorageTake
+                        | Mem::DequeStorageWrite
+                        | Mem::DequeStorageRef
+                        | Mem::DequeStorageRefMut
+                        | Mem::DequeStorageSlice
+                        | Mem::DequeStorageSliceMut)
                 ) => {
                     let operation = Mem::from_byte(*sub_op);
                     let mut position = 0;
@@ -1384,21 +1391,33 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         let Ok(index) = operand() else { return BodyFacts::unknown(instructions.len()); };
                         use_input(index, 8, &state);
                     }
-                    if matches!(operation, Some(Mem::ListStorageWrite | Mem::ListStorageMove)) {
+                    if matches!(operation, Some(Mem::ListStorageWrite | Mem::DequeStorageWrite)) {
                         let Ok(value) = operand() else { return BodyFacts::unknown(instructions.len()); };
-                        use_input(value, if operation == Some(Mem::ListStorageWrite) { 4 } else { 8 }, &state);
+                        use_input(value, 4, &state);
+                    }
+                    if matches!(operation, Some(Mem::ListStorageMove | Mem::DequeStorageSlice | Mem::DequeStorageSliceMut)) {
+                        let Ok(offset_or_count) = operand() else { return BodyFacts::unknown(instructions.len()); };
+                        use_input(offset_or_count, 8, &state);
                     }
                     if operation == Some(Mem::ListStorageMove) {
                         let Ok(count) = operand() else { return BodyFacts::unknown(instructions.len()); };
                         use_input(count, 8, &state);
                     }
                     if position != operands.len() { return BodyFacts::unknown(instructions.len()); }
-                    let observes = matches!(operation, Some(Mem::ListStorageStride | Mem::ListStorageEmptyLike | Mem::ListStorageRead));
-                    if !observes {
+                    let mutates = matches!(operation, Some(Mem::ListStorageWrite | Mem::ListStorageMove
+                        | Mem::ListStorageResize | Mem::DequeStorageTake | Mem::DequeStorageWrite | Mem::DequeStorageResize));
+                    if mutates {
                         may_write = true;
                         state.invalidate_storage();
                     }
-                    write = Some((dst, R::Unknown));
+                    let projects_slot = sites.get(&pc).is_some_and(|markers|
+                        markers.contains(&ReferenceSiteKind::SlotOutput(dst.0)));
+                    let result = match operation {
+                        Some(Mem::DequeStorageRef) if projects_slot => R::ReadOnlyFieldSlot,
+                        Some(Mem::DequeStorageRefMut) if projects_slot => R::Slot,
+                        _ => R::Unknown,
+                    };
+                    write = Some((dst, result));
                 }
                 I::MemExtended { sub_op, operands }
                     if *sub_op == Mem::Replace as u8 => {

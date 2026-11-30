@@ -248,3 +248,77 @@ pub(super) fn access(
     state.set_reg(dst, value);
     Ok(DispatchResult::Continue)
 }
+
+/// Transfer owned value words in logical order. All fallible checks and the
+/// allocation finish before the first old borrow is revoked.
+pub(super) fn resize(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    let dst = read_reg(state)?;
+    let owner = read_reg(state)?;
+    let size = read_reg(state)?;
+    let place = resolve_receiver_place(state, state.get_reg(owner))?.into_record(state)?;
+    place.require_write()?;
+    let ring = Ring::resolve(state, place.value)?;
+    let requested = state
+        .get_reg(size)
+        .try_as_i64()
+        .ok_or_else(|| invalid("Deque resize requires an integer capacity"))?;
+    let capacity = usize::try_from(requested).ok().filter(|&n| {
+        n >= ring.len
+            && (n == 0 || n.is_power_of_two())
+            && n <= verum_common::layout::MAX_ALLOCATION_SIZE / size_of::<Value>()
+    });
+    let Some(capacity) = capacity else {
+        state.set_reg(dst, Value::from_bool(false));
+        return Ok(DispatchResult::Continue);
+    };
+    if capacity == ring.capacity && ring.head == 0 {
+        state.set_reg(dst, Value::from_bool(true));
+        return Ok(DispatchResult::Continue);
+    }
+    let address = if capacity == 0 {
+        0
+    } else {
+        let bytes = capacity * size_of::<Value>();
+        let address = super::ffi_extended::cbgr_user_allocate(state, bytes as i64, 8);
+        if address == 0 {
+            state.set_reg(dst, Value::from_bool(false));
+            return Ok(DispatchResult::Continue);
+        }
+        if ring.len != 0 {
+            let first = ring.len.min(ring.capacity - ring.head);
+            let target = address as *mut Value;
+            // SAFETY: both initialized spans lie within the checked ring and
+            // together fit their distinct, freshly allocated destination.
+            unsafe {
+                std::ptr::copy_nonoverlapping(ring.data.add(ring.head), target, first);
+                std::ptr::copy_nonoverlapping(ring.data, target.add(first), ring.len - first);
+            }
+        }
+        address
+    };
+    // A bridge-backed allocation owns its own ref tickets. Older managed
+    // backing remains collectible after the ring releases its root.
+    if state
+        .cbgr_bridge_extents
+        .contains_key(&(ring.data as usize))
+    {
+        super::ffi_extended::cbgr_user_deallocate(state, ring.data as i64);
+    }
+    state
+        .heap
+        .revoke_projections(place.value.as_ptr::<u8>() as usize);
+    // SAFETY: resolve checked all four owner fields and the exclusive grant.
+    // Length and the transferred values stay live through publication.
+    unsafe {
+        let fields = place
+            .value
+            .as_ptr::<u8>()
+            .add(heap::OBJECT_HEADER_SIZE)
+            .cast::<Value>();
+        fields.write(Value::from_i64(address));
+        fields.add(1).write(Value::from_i64(0));
+        fields.add(3).write(Value::from_i64(capacity as i64));
+    }
+    state.set_reg(dst, Value::from_bool(true));
+    Ok(DispatchResult::Continue)
+}

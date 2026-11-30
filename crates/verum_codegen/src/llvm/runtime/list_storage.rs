@@ -596,9 +596,18 @@ pub(super) fn define<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Res
     Ok(())
 }
 
-/// One allocation transaction for fallible source growth and native helpers.
-/// Only the initialized prefix moves; shrinking below len is refused.
 pub(super) fn define_resize<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Result<()> {
+    define_owned_resize(context, module, false)?;
+    define_owned_resize(context, module, true)
+}
+
+/// The allocator and commit point are shared. Lists transfer their encoded
+/// prefix, while rings transfer one or two logical runs of complete words.
+fn define_owned_resize<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+    ring: bool,
+) -> Result<()> {
     let runtime = RuntimeLowering::new(context);
     runtime.emit_cbgr_allocate_aligned_mode(module, true)?;
     runtime.emit_cbgr_deallocate(module)?;
@@ -607,7 +616,11 @@ pub(super) fn define_resize<'ctx>(context: &'ctx Context, module: &Module<'ctx>)
     let signature = &[ptr_ty.into(), i64_ty.into()];
     let function = super::super::error::get_or_declare_function(
         module,
-        "verum_list_try_resize_storage",
+        if ring {
+            "verum_deque_try_resize_storage"
+        } else {
+            "verum_list_try_resize_storage"
+        },
         i64_ty.fn_type(signature, false),
     );
     if function.count_basic_blocks() != 0 {
@@ -633,46 +646,89 @@ pub(super) fn define_resize<'ctx>(context: &'ctx Context, module: &Module<'ctx>)
         .get_nth_param(1)
         .or_internal("resize capacity")?
         .into_int_value();
-    let address = super::super::error::get_or_declare_function(
-        module,
-        "verum_list_storage_address",
-        ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into(), i64_ty.into()], false),
-    );
-    builder
-        .build_call(
-            address,
-            &[
-                list.into(),
-                i64_ty.const_zero().into(),
-                i64_ty.const_zero().into(),
-            ],
-            "validated_owner",
+    let address = if ring {
+        super::super::error::get_or_declare_function(
+            module,
+            "verum_deque_storage_slot",
+            ptr_ty.fn_type(
+                &[
+                    ptr_ty.into(),
+                    i64_ty.into(),
+                    i64_ty.into(),
+                    context.bool_type().into(),
+                ],
+                false,
+            ),
         )
-        .or_llvm_err()?;
-    let length_slot =
-        runtime.list_field_address(&builder, list, super::LIST_LEN_OFFSET, "length_slot")?;
+    } else {
+        super::super::error::get_or_declare_function(
+            module,
+            "verum_list_storage_address",
+            ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into(), i64_ty.into()], false),
+        )
+    };
+    let zero = i64_ty.const_zero();
+    let mut check_args = verum_common::List::new();
+    check_args.extend([list.into(), zero.into(), zero.into()]);
+    if ring {
+        check_args.push(context.bool_type().const_all_ones().into());
+    }
+    let base = builder
+        .build_call(address, check_args.as_slice(), "validated_owner")
+        .or_llvm_err()?
+        .basic_value_or("storage address returned void")?
+        .into_pointer_value();
+    let (data_offset, length_offset, capacity_offset) = if ring {
+        use verum_common::layout::object_field_offset;
+        (object_field_offset(0), object_field_offset(2), object_field_offset(3))
+    } else {
+        (
+            super::LIST_PTR_OFFSET,
+            super::LIST_LEN_OFFSET,
+            super::LIST_CAP_OFFSET,
+        )
+    };
+    let length_slot = runtime.list_field_address(&builder, list, length_offset, "length_slot")?;
     let length = builder
         .build_load(i64_ty, length_slot, "length")
         .or_llvm_err()?
         .into_int_value();
-    let source = builder
-        .build_call(
-            address,
-            &[list.into(), i64_ty.const_zero().into(), length.into()],
-            "initialized_prefix",
-        )
-        .or_llvm_err()?
-        .basic_value_or("storage address returned void")?
-        .into_pointer_value();
-    let width = runtime.lower_list_element_width(&builder, module, list)?;
-    let cap_slot =
-        runtime.list_field_address(&builder, list, super::LIST_CAP_OFFSET, "capacity_slot")?;
+    let source = if ring {
+        base
+    } else {
+        builder
+            .build_call(
+                address,
+                &[list.into(), i64_ty.const_zero().into(), length.into()],
+                "initialized_prefix",
+            )
+            .or_llvm_err()?
+            .basic_value_or("storage address returned void")?
+            .into_pointer_value()
+    };
+    let width = if ring {
+        i64_ty.const_int(verum_common::layout::VALUE_SLOT_SIZE, false)
+    } else {
+        runtime.lower_list_element_width(&builder, module, list)?
+    };
+    let head_slot = if ring {
+        Some(runtime.list_field_address(&builder, list, verum_common::layout::object_field_offset(1), "head_slot")?)
+    } else {
+        None
+    };
+    let head = match head_slot {
+        Some(slot) => builder
+            .build_load(i64_ty, slot, "logical_head")
+            .or_llvm_err()?
+            .into_int_value(),
+        None => zero,
+    };
+    let cap_slot = runtime.list_field_address(&builder, list, capacity_offset, "capacity_slot")?;
     let old_capacity = builder
         .build_load(i64_ty, cap_slot, "old_capacity")
         .or_llvm_err()?
         .into_int_value();
-    let data_slot =
-        runtime.list_field_address(&builder, list, super::LIST_PTR_OFFSET, "data_slot")?;
+    let data_slot = runtime.list_field_address(&builder, list, data_offset, "data_slot")?;
     let old_data = builder
         .build_load(i64_ty, data_slot, "old_data")
         .or_llvm_err()?
@@ -683,7 +739,11 @@ pub(super) fn define_resize<'ctx>(context: &'ctx Context, module: &Module<'ctx>)
     let limit = builder
         .build_int_unsigned_div(
             i64_ty.const_int(
-                u32::MAX as u64 - 3 * verum_common::layout::ALLOCATION_HEADER_SIZE,
+                if ring {
+                    verum_common::layout::MAX_ALLOCATION_SIZE as u64
+                } else {
+                    u32::MAX as u64 - 3 * verum_common::layout::ALLOCATION_HEADER_SIZE
+                },
                 false,
             ),
             width,
@@ -697,6 +757,22 @@ pub(super) fn define_resize<'ctx>(context: &'ctx Context, module: &Module<'ctx>)
         .build_int_compare(IntPredicate::UGE, capacity, length, "retains_initialized")
         .or_llvm_err()?;
     let allowed = builder.build_and(fits, retains, "allowed").or_llvm_err()?;
+    let allowed = if ring {
+        let mask = builder
+            .build_int_sub(capacity, i64_ty.const_int(1, false), "capacity_mask")
+            .or_llvm_err()?;
+        let bits = builder
+            .build_and(capacity, mask, "capacity_bits")
+            .or_llvm_err()?;
+        let power = builder
+            .build_int_compare(IntPredicate::EQ, bits, zero, "power_of_two_or_zero")
+            .or_llvm_err()?;
+        builder
+            .build_and(allowed, power, "valid_ring_capacity")
+            .or_llvm_err()?
+    } else {
+        allowed
+    };
     builder
         .build_conditional_branch(allowed, valid, failure)
         .or_llvm_err()?;
@@ -704,6 +780,16 @@ pub(super) fn define_resize<'ctx>(context: &'ctx Context, module: &Module<'ctx>)
     let unchanged = builder
         .build_int_compare(IntPredicate::EQ, capacity, old_capacity, "unchanged")
         .or_llvm_err()?;
+    let unchanged = if ring {
+        let linear = builder
+            .build_int_compare(IntPredicate::EQ, head, zero, "already_linear")
+            .or_llvm_err()?;
+        builder
+            .build_and(unchanged, linear, "no_change")
+            .or_llvm_err()?
+    } else {
+        unchanged
+    };
     builder
         .build_conditional_branch(unchanged, success, change)
         .or_llvm_err()?;
@@ -723,6 +809,9 @@ pub(super) fn define_resize<'ctx>(context: &'ctx Context, module: &Module<'ctx>)
         .get_function("verum_cbgr_deallocate")
         .or_missing_fn("verum_cbgr_deallocate")?;
     builder.position_at_end(release);
+    if let Some(slot) = head_slot {
+        builder.build_store(slot, zero).or_llvm_err()?;
+    }
     builder
         .build_call(deallocate, &[old_pointer.into()], "")
         .or_llvm_err()?;
@@ -765,16 +854,47 @@ pub(super) fn define_resize<'ctx>(context: &'ctx Context, module: &Module<'ctx>)
         .build_conditional_branch(initialized, copy, publish)
         .or_llvm_err()?;
     builder.position_at_end(copy);
-    let initialized_bytes = builder
-        .build_int_mul(length, width, "initialized_bytes")
+    let memcpy = runtime.get_or_declare_memcpy(module);
+    let copy_slots = |dst: verum_llvm::values::PointerValue<'ctx>,
+                      src: verum_llvm::values::PointerValue<'ctx>,
+                      count|
+     -> Result<()> {
+        let bytes = builder
+            .build_int_mul(count, width, "initialized_bytes")
+            .or_llvm_err()?;
+        builder
+            .build_call(memcpy, &[dst.into(), src.into(), bytes.into()], "")
+            .or_llvm_err()?;
+        Ok(())
+    };
+    if ring {
+        let physical = builder
+            .build_int_sub(old_capacity, head, "first_available")
+            .or_llvm_err()?;
+        let contiguous = builder
+            .build_int_compare(IntPredicate::ULE, length, physical, "contiguous")
+            .or_llvm_err()?;
+        let first = builder
+            .build_select(contiguous, length, physical, "first_length")
+            .or_llvm_err()?
+            .into_int_value();
+        let second = builder
+            .build_int_sub(length, first, "wrapped_length")
+            .or_llvm_err()?;
+        // SAFETY: the validated old ring contains head and all live words,
+        // and the fresh destination has at least length slots.
+        let start =
+            unsafe { builder.build_in_bounds_gep(i64_ty, source, &[head], "logical_start") }
+                .or_llvm_err()?;
+        let remaining = unsafe {
+            builder.build_in_bounds_gep(i64_ty, new_pointer, &[first], "second_destination")
+        }
         .or_llvm_err()?;
-    builder
-        .build_call(
-            runtime.get_or_declare_memcpy(module),
-            &[new_pointer.into(), source.into(), initialized_bytes.into()],
-            "",
-        )
-        .or_llvm_err()?;
+        copy_slots(new_pointer, start, first)?;
+        copy_slots(remaining, source, second)?;
+    } else {
+        copy_slots(new_pointer, source, length)?;
+    }
     builder.build_unconditional_branch(publish).or_llvm_err()?;
     builder.position_at_end(publish);
     builder
@@ -785,6 +905,9 @@ pub(super) fn define_resize<'ctx>(context: &'ctx Context, module: &Module<'ctx>)
         .or_llvm_err()?;
     builder.build_store(data_slot, word).or_llvm_err()?;
     builder.build_store(cap_slot, capacity).or_llvm_err()?;
+    if let Some(slot) = head_slot {
+        builder.build_store(slot, zero).or_llvm_err()?;
+    }
     builder.build_unconditional_branch(success).or_llvm_err()?;
     builder.position_at_end(success);
     builder
@@ -795,7 +918,10 @@ pub(super) fn define_resize<'ctx>(context: &'ctx Context, module: &Module<'ctx>)
         .build_return(Some(&i64_ty.const_zero()))
         .or_llvm_err()?;
 
-    // Existing constructors/grow/clone require a panicking allocation edge.
+    if ring {
+        return Ok(());
+    }
+    // Existing List constructors/grow/clone require a panicking allocation edge.
     let checked = super::super::error::get_or_declare_function(
         module,
         "verum_list_resize_storage",

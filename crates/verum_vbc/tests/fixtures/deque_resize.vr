@@ -1,0 +1,42 @@
+static mut retired: Int = 0;
+type affine Ticket is { id: Int };
+implement Drop for Ticket {
+    fn drop(&mut self) { unsafe { retired += 1 << (2 * self.id); } }
+}
+
+public fn main() -> Int {
+    {
+        let mut ring: Deque<Ticket> = Deque.new();
+        ring.push_back(Ticket {id:0});
+        ring.pop_front();
+        unsafe { retired = 0; }
+        let mut id = 1;
+        while id <= 4 { ring.push_back(Ticket {id:id}); id += 1; }
+        if ring.head == 0 || ring.capacity() != 4 { return 21; }
+        // An invalid allocation request leaves the wrapped owner intact.
+        let bytes = allocation_size_limit() * 2;
+        match ring.try_reallocate(bytes / UInt64.size) {
+            Result.Err(AllocError.InvalidSize { size }) => if size != bytes { return 2; },
+            _ => return 3,
+        }
+        if ring.head == 0 || unsafe { retired != 0 } { return 4; }
+        if unsafe { deque_storage_resize(&mut ring, 2) || deque_storage_resize(&mut ring, 5) } {
+            return 5;
+        }
+        {
+            let run = ring.make_contiguous();
+            if run.len() != 4 || run[0].id != 1 || run[3].id != 4 { return 6; }
+        }
+        ring.push_back(Ticket {id:5});
+        if ring.capacity() != 8 || ring.head != 0 || unsafe { retired != 0 } { return 7; }
+        let mut i = 0;
+        while i < 5 { if ring.index(i).id != i + 1 { return 8; } i += 1; }
+        ring.pop_front();
+        if unsafe { retired != 4 } { return 9; }
+        ring.shrink_to_fit();
+        if ring.capacity() != 4 || ring.index(0).id != 2 || ring.index(3).id != 5 { return 10; }
+        if unsafe { retired != 4 } { return 11; }
+    }
+    if unsafe { retired != 1364 } { return 12; }
+    73
+}

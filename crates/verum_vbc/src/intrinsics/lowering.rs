@@ -285,6 +285,13 @@ impl IntrinsicLowering {
             CodegenStrategy::InlineSequenceWithWidth(seq_id, _width) => {
                 self.lower_inline_sequence(*seq_id, operands)
             }
+            CodegenStrategy::IntegerConstant(value) => self.emit(MlirOp {
+                name: "arith.constant".into(),
+                attrs: vec![MlirAttr { name: "value".into(), value: MlirAttrValue::Integer(*value) }],
+                result_types: vec![MlirType::I64],
+                operands: vec![],
+                region: None,
+            }),
             CodegenStrategy::CompileTimeConstant => self.lower_compile_time_constant(intrinsic),
             // Runtime calls require the selected source declaration and its
             // executable ABI. This inline MLIR interface has neither, so it
@@ -777,7 +784,7 @@ impl IntrinsicLowering {
             InlineSequenceId::ListStorageStride | InlineSequenceId::ListStorageEmptyLike | InlineSequenceId::ListStorageRead
             | InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotBorrow { .. }
             | InlineSequenceId::ListStorageWrite | InlineSequenceId::ListStorageMove
-            | InlineSequenceId::ListStorageResize | InlineSequenceId::DequeStorageTake
+            | InlineSequenceId::ListStorageResize | InlineSequenceId::DequeStorageResize | InlineSequenceId::DequeStorageTake
             | InlineSequenceId::DequeStorageWrite | InlineSequenceId::DequeStorageRef
             | InlineSequenceId::DequeStorageRefMut | InlineSequenceId::DequeStorageSlice
             | InlineSequenceId::DequeStorageSliceMut => None,

@@ -11997,6 +11997,12 @@ impl TypeChecker {
             if let Some((carrier, layout)) = operation.intrinsic.storage_layout_operation() {
                 return self.check_storage_layout(operation.intrinsic, carrier, layout, args, expr);
             }
+            if matches!(operation.intrinsic.strategy, CodegenStrategy::IntegerConstant(_)) {
+                if args.len() != 1 {
+                    return Err(TypeError::wrong_arg_count(operation.intrinsic.name.into(), 0, args.len() - 1, expr.span));
+                }
+                return Ok(Type::Int);
+            }
             if let Some((carrier, take)) = operation.intrinsic.owned_slot_read_carrier() {
                 return self.check_slot_read(operation.intrinsic, carrier, take, args, expr);
             }
