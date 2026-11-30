@@ -1,0 +1,43 @@
+mount conn_config.{TEST_HOST, TEST_PORT, TEST_DB, APP_USER, APP_PW, pass};
+mount core.database.common.error.DbError;
+mount core.database.mysql.{
+    MysqlConfig, MysqlConnection, connect, my_tx_opts_default,
+    MyTkSerializable, MyAmReadOnly, begin_tx, begin_tx_with, commit_tx, rollback_tx,
+};
+
+fn check_characteristics(conn: &mut MysqlConnection) -> Result<(), DbError> {
+    let write = "UPDATE accounts SET age = age WHERE 0";
+    conn.execute(&"SET SESSION TRANSACTION READ ONLY")?;
+
+    let tx = begin_tx(conn)?;
+    conn.execute(&write)?;
+    match begin_tx(conn) {
+        Result.Err(DbError.QueryFailed { sql_state, .. }) => assert(sql_state.code() == "25001"),
+        _ => panic("SET TRANSACTION must report the active transaction"),
+    }
+    rollback_tx(conn, tx)?;
+
+    let opts = my_tx_opts_default().with_isolation(MyTkSerializable).with_mode(MyAmReadOnly);
+    let ro = begin_tx_with(conn, opts)?;
+    match conn.execute(&write) {
+        Result.Err(DbError.QueryFailed { sql_state, .. }) => assert(sql_state.code() == "25006"),
+        _ => panic("an explicitly read-only transaction must reject writes"),
+    }
+    commit_tx(conn, ro)?;
+
+    conn.execute(&"START TRANSACTION")?;
+    match conn.execute(&write) {
+        Result.Err(DbError.QueryFailed { sql_state, .. }) => assert(sql_state.code() == "25006"),
+        _ => panic("the next transaction must retain the session access mode"),
+    }
+    conn.execute(&"ROLLBACK")?;
+    Result.Ok(())
+}
+
+fn main() {
+    let cfg = MysqlConfig.new(TEST_HOST, TEST_PORT, APP_USER, APP_PW, TEST_DB);
+    let mut conn = connect(&cfg).unwrap();
+    check_characteristics(&mut conn).unwrap();
+    conn.close().unwrap();
+    pass(&"t21_transaction_characteristics");
+}
