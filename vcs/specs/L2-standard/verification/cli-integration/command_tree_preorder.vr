@@ -1,0 +1,45 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @description: Structural verification reports root, child and sibling findings in declaration order.
+
+module verify_command_walk;
+mount core.cli.spec.{ArgGroup, CommandSpec};
+mount core.cli.verify.verify;
+
+fn invalid(name: Text) -> CommandSpec {
+    CommandSpec.new(name, "").add_group(ArgGroup.exclusive("one", ["missing".clone()]))
+}
+
+fn probe_preorder() -> Int {
+    let left = invalid("left").add_subcommand(invalid("nested"));
+    let root = invalid("tool").add_subcommand(left).add_subcommand(invalid("right"));
+    let report = verify(&root);
+    if report.is_clean() { return 0; }
+    let message = "group 'one' references unknown flag '--missing'";
+    let expected = f"error [tool]: {message}\nerror [tool > left]: {message}\nerror [tool > left > nested]: {message}\nerror [tool > right]: {message}\n";
+    if report.to_text() == expected { 1 } else { 0 }
+}
+
+fn probe_deep() -> Int {
+    let mut tree = invalid("last");
+    let mut index: Int = 0;
+    while index < 64 {
+        tree = CommandSpec.new("step", "").add_subcommand(tree);
+        index = index + 1;
+    }
+    let report = verify(&tree);
+    let mut expected = "error [".clone();
+    let mut i: Int = 0;
+    while i < 64 { expected.push_str("step > "); i = i + 1; }
+    expected.push_str("last]: group 'one' references unknown flag '--missing'\n");
+    if !report.is_clean() && report.to_text() == expected { 1 } else { 0 }
+}
+
+fn probe_clean() -> Int {
+    let tree = CommandSpec.new("tool", "").add_subcommand(CommandSpec.new("one", ""));
+    if verify(&tree).is_clean() { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_preorder() == 1 && probe_clean() == 1 && probe_deep() == 1 { 0 } else { 41 } }

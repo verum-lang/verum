@@ -74,7 +74,7 @@ public fn or_(fs: List<BoolFormula>) -> BoolFormula { BoolFormula.Or(fs) }
 /// `a ⟹ b`  ≡  `¬a ∨ b`. Named `imply_` (rather than `implies`)
 /// because `implies` is a reserved keyword in Verum.
 public fn imply_(a: BoolFormula, b: BoolFormula) -> BoolFormula {
-    let mut alts = List.new();
+    let mut alts: List<BoolFormula> = List.new();
     alts.push(not_(a));
     alts.push(b);
     or_(alts)
@@ -91,13 +91,13 @@ public fn iff(a: BoolFormula, b: BoolFormula) -> BoolFormula {
 /// At-most-one constraint: at most one of `vars` may be true.
 /// Pairwise encoding: O(n²) clauses; fine for n ≤ ~30.
 public fn at_most_one(vars: &List<Text>) -> BoolFormula {
-    let mut clauses = List.new();
+    let mut clauses: List<BoolFormula> = List.new();
     let mut i: Int = 0;
     while i < vars.len() {
         let mut j = i + 1;
         while j < vars.len() {
             // ¬vᵢ ∨ ¬vⱼ
-            let mut clause = List.new();
+            let mut clause: List<BoolFormula> = List.new();
             clause.push(not_(var(vars[i].clone())));
             clause.push(not_(var(vars[j].clone())));
             clauses.push(or_(clause));
@@ -110,7 +110,7 @@ public fn at_most_one(vars: &List<Text>) -> BoolFormula {
 
 /// At-least-one constraint: at least one of `vars` must be true.
 public fn at_least_one(vars: &List<Text>) -> BoolFormula {
-    let mut clause = List.new();
+    let mut clause: List<BoolFormula> = List.new();
     let mut i: Int = 0;
     while i < vars.len() {
         clause.push(var(vars[i].clone()));
@@ -244,6 +244,30 @@ public fn solve(f: &BoolFormula) -> SatResult {
     } else {
         SatResult.Unsat
     }
+}
+
+/// Check the borrowed formula with every member of `required` set to true.
+public(in core.cli) fn is_sat_with_flags(f: &BoolFormula, required: List<Text>) -> Bool {
+    let mut assignment: Map<Text, Bool> = Map.new();
+    let mut index: Int = 0;
+    while index < required.len() {
+        assignment.insert(required[index].clone(), true);
+        index = index + 1;
+    }
+    match evaluate(f, &assignment) {
+        EvalResult.Definite(result) => return result,
+        EvalResult.Unknown => {},
+    }
+    let vars = collect_vars(f);
+    let mut remaining: List<Text> = List.new();
+    let mut i: Int = 0;
+    while i < vars.len() {
+        if !assignment.contains_key(vars[i].clone()) {
+            remaining.push(vars[i].clone());
+        }
+        i = i + 1;
+    }
+    dpll(f, &remaining, 0, &mut assignment)
 }
 
 /// True iff `f` has at least one satisfying assignment.

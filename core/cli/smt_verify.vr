@@ -52,10 +52,10 @@ mount core.cli.spec.{CommandSpec, FlagSpec, ArgGroup, GroupKind};
 mount core.cli.sat.{
     BoolFormula, SatResult, EvalResult,
     var, not_, and_, or_, lit_true, lit_false, imply_, at_most_one,
-    at_least_one, solve, is_sat, is_unsat, find_model, render_assignment,
+    at_least_one, solve, is_sat_with_flags, is_unsat, find_model, render_assignment,
     collect_vars,
 };
-mount core.cli.verify.{Severity, Finding, VerificationReport};
+mount core.cli.verify.{VerificationReport, command_at, push_subcommands};
 
 // =============================================================================
 // Property — what to verify
@@ -93,7 +93,7 @@ public fn all_properties() -> List<Property> {
 // in the tree (root + subcommands).
 // =============================================================================
 
-/// Verify `cmd` (recursively) against `properties`. Findings are
+/// Verify every command in declaration order against `properties`. Findings are
 /// appended; the structural-checker layer is not invoked from here —
 /// callers compose the two as needed.
 public fn verify_smt(
@@ -101,7 +101,14 @@ public fn verify_smt(
     properties: &List<Property>,
 ) -> VerificationReport {
     let mut report = VerificationReport.empty();
-    verify_smt_recursive(cmd, &cmd.name, properties, &mut report);
+    let mut pending: List<(List<Int>, Text)> = List.new();
+    let root_path: List<Int> = List.new();
+    pending.push((root_path, cmd.name.clone()));
+    while let Maybe.Some((steps, path)) = pending.pop() {
+        let current = command_at(cmd, &steps);
+        verify_smt_command(current, &path, properties, &mut report);
+        push_subcommands(current, &steps, &path, &mut pending);
+    }
     report
 }
 
@@ -112,7 +119,7 @@ public fn verify_smt_all(cmd: &CommandSpec) -> VerificationReport {
     verify_smt(cmd, &all)
 }
 
-fn verify_smt_recursive(
+fn verify_smt_command(
     cmd: &CommandSpec,
     path: &Text,
     properties: &List<Property>,
@@ -129,16 +136,6 @@ fn verify_smt_recursive(
             Property.RequiredNoConflict => check_required_no_conflict(cmd, path, &constraints, report),
         }
         i = i + 1;
-    }
-
-    let mut j: Int = 0;
-    while j < cmd.subcommands.len() {
-        let sc = &cmd.subcommands[j];
-        let mut child_path = path.clone();
-        child_path.push_str(" > ");
-        child_path.push_str(&sc.name);
-        verify_smt_recursive(sc, &child_path, properties, report);
-        j = j + 1;
     }
 }
 
@@ -255,7 +252,7 @@ fn build_constraints(cmd: &CommandSpec) -> BoolFormula {
                     match cmd.find_flag_long(other) {
                         Maybe.Some(_) => {
                             let conj = and_({
-                                let mut both = List.new();
+                                let mut both: List<BoolFormula> = List.new();
                                 both.push(var(this_long.clone()));
                                 both.push(var(other.clone()));
                                 both
@@ -302,14 +299,11 @@ fn check_coherent_grammar(
     report: &mut VerificationReport,
 ) {
     if is_unsat(constraints) {
-        report.findings.push(Finding {
-            severity: Severity.Error,
-            where_: path.clone(),
-            message: Text.from(
-                f"command '{cmd.name}': flag constraints are unsatisfiable — \
-                  no valid invocation exists (coherent_grammar failed)"
-            ),
-        });
+        report.record_error(
+            path,
+            f"command '{cmd.name}': flag constraints are unsatisfiable — \
+                  no valid invocation exists (coherent_grammar failed)",
+        );
     }
 }
 
@@ -333,19 +327,12 @@ fn check_mutex_coverage(
                     let mut b = a + 1;
                     while b < valid.len() {
                         // ∃ assignment satisfying constraints with vᵃ ∧ vᵇ?
-                        let mut conj = List.new();
-                        conj.push(constraints.clone());
-                        conj.push(var(valid[a].clone()));
-                        conj.push(var(valid[b].clone()));
-                        if is_sat(&and_(conj)) {
-                            report.findings.push(Finding {
-                                severity: Severity.Error,
-                                where_: path.clone(),
-                                message: Text.from(
-                                    f"mutex_coverage: group '{group.name}' admits invocation \
-                                      with both '--{valid[a]}' and '--{valid[b]}' set"
-                                ),
-                            });
+                        if is_sat_with_flags(constraints, [valid[a].clone(), valid[b].clone()]) {
+                            report.record_error(
+                                path,
+                                f"mutex_coverage: group '{group.name}' admits invocation \
+                                      with both '--{valid[a]}' and '--{valid[b]}' set",
+                            );
                         }
                         b = b + 1;
                     }
@@ -374,18 +361,12 @@ fn check_required_reachable(
         if !f.arity.is_required() { i = i + 1; continue; }
         match &f.long {
             Maybe.Some(l) => {
-                let mut conj = List.new();
-                conj.push(constraints.clone());
-                conj.push(var(l.clone()));
-                if is_unsat(&and_(conj)) {
-                    report.findings.push(Finding {
-                        severity: Severity.Error,
-                        where_: path.clone(),
-                        message: Text.from(
-                            f"required_reachable: required flag '--{l}' \
-                              has no satisfying invocation (constraints contradict it)"
-                        ),
-                    });
+                if !is_sat_with_flags(constraints, [l.clone()]) {
+                    report.record_error(
+                        path,
+                        f"required_reachable: required flag '--{l}' \
+                              has no satisfying invocation (constraints contradict it)",
+                    );
                 }
             },
             Maybe.None => {},
@@ -411,14 +392,11 @@ fn check_required_no_conflict(
         // Already reported by `coherent_grammar`; surface the same
         // failure under the stricter label so callers that requested
         // only this property still get a finding.
-        report.findings.push(Finding {
-            severity: Severity.Error,
-            where_: path.clone(),
-            message: Text.from(
-                f"required_no_conflict: command '{cmd.name}' has a chain of required \
-                  flags + conflicts that is jointly unsatisfiable"
-            ),
-        });
+        report.record_error(
+            path,
+            f"required_no_conflict: command '{cmd.name}' has a chain of required \
+                  flags + conflicts that is jointly unsatisfiable",
+        );
     }
 }
 
@@ -435,11 +413,6 @@ public fn verify_full(
     properties: &List<Property>,
 ) -> VerificationReport {
     let mut report = core.cli.verify.verify(cmd);
-    let mut smt = verify_smt(cmd, properties);
-    let mut i: Int = 0;
-    while i < smt.findings.len() {
-        report.findings.push(smt.findings[i].clone());
-        i = i + 1;
-    }
+    report.append(verify_smt(cmd, properties));
     report
 }

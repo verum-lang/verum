@@ -57,6 +57,14 @@ implement VerificationReport {
         VerificationReport { findings: List.new() }
     }
 
+    public(in core.cli) fn record_error(&mut self, path: &Text, message: Text) {
+        self.findings.push(Finding { severity: Severity.Error, where_: path.clone(), message: message });
+    }
+
+    public(in core.cli) fn append(&mut self, mut other: VerificationReport) {
+        self.findings.append(&mut other.findings);
+    }
+
     /// True iff there are no findings of severity `Error`.
     public fn is_clean(&self) -> Bool {
         let mut i: Int = 0;
@@ -101,24 +109,49 @@ implement VerificationReport {
 /// `CommandSpec` for coherence proofs.
 public fn verify(cmd: &CommandSpec) -> VerificationReport {
     let mut report = VerificationReport.empty();
-    verify_cmd_recursive(cmd, &cmd.name, &mut report);
+    let mut pending: List<(List<Int>, Text)> = List.new();
+    let root_path: List<Int> = List.new();
+    pending.push((root_path, cmd.name.clone()));
+    while let Maybe.Some((steps, path)) = pending.pop() {
+        let current = command_at(cmd, &steps);
+        if current.flags.len() > 1 {
+            check_unique_long_names(current, &path, &mut report);
+            check_unique_short_letters(current, &path, &mut report);
+        }
+        check_groups_reference_real_flags(current, &path, &mut report);
+        check_required_not_conflicting(current, &path, &mut report);
+        push_subcommands(current, &steps, &path, &mut pending);
+    }
     report
 }
 
-fn verify_cmd_recursive(cmd: &CommandSpec, path: &Text, report: &mut VerificationReport) {
-    check_unique_long_names(cmd, path, report);
-    check_unique_short_letters(cmd, path, report);
-    check_groups_reference_real_flags(cmd, path, report);
-    check_required_not_conflicting(cmd, path, report);
+public(in core.cli) fn command_at(cmd: &CommandSpec, steps: &List<Int>) -> &CommandSpec {
+    let mut current = cmd;
+    let mut level: Int = 0;
+    while level < steps.len() {
+        current = &current.subcommands[steps[level]];
+        level = level + 1;
+    }
+    current
+}
 
-    let mut i: Int = 0;
-    while i < cmd.subcommands.len() {
-        let sc = &cmd.subcommands[i];
+public(in core.cli) fn push_subcommands(
+    cmd: &CommandSpec,
+    steps: &List<Int>,
+    path: &Text,
+    pending: &mut List<(List<Int>, Text)>,
+) {
+    // Popping visits siblings in their declaration order.
+    let mut index = cmd.subcommands.len();
+    while index > 0 {
+        index = index - 1;
+        let child = &cmd.subcommands[index];
         let mut child_path = path.clone();
         child_path.push_str(" > ");
-        child_path.push_str(&sc.name);
-        verify_cmd_recursive(sc, &child_path, report);
-        i = i + 1;
+        child_path.push_str(&child.name);
+        let mut child_steps = steps.clone();
+        child_steps.push(index);
+        pending.push((child_steps, child_path));
     }
 }
 
@@ -133,11 +166,7 @@ fn check_unique_long_names(cmd: &CommandSpec, path: &Text, r: &mut VerificationR
         match &cmd.flags[i].long {
             Maybe.Some(l) => {
                 if seen.contains(l.clone()) {
-                    r.findings.push(Finding {
-                        severity: Severity.Error,
-                        where_: path.clone(),
-                        message: Text.from(f"duplicate long flag '--{l}'"),
-                    });
+                    r.record_error(path, f"duplicate long flag '--{l}'");
                 } else {
                     seen.insert(l.clone());
                 }
@@ -155,11 +184,7 @@ fn check_unique_short_letters(cmd: &CommandSpec, path: &Text, r: &mut Verificati
         match cmd.flags[i].short {
             Maybe.Some(c) => {
                 if seen.contains(c) {
-                    r.findings.push(Finding {
-                        severity: Severity.Error,
-                        where_: path.clone(),
-                        message: Text.from(f"duplicate short flag '-{c}'"),
-                    });
+                    r.record_error(path, f"duplicate short flag '-{c}'");
                 } else {
                     seen.insert(c);
                 }
@@ -184,13 +209,7 @@ fn check_groups_reference_real_flags(
             match cmd.find_flag_long(member) {
                 Maybe.Some(_) => {},
                 Maybe.None => {
-                    r.findings.push(Finding {
-                        severity: Severity.Error,
-                        where_: path.clone(),
-                        message: Text.from(
-                            f"group '{group.name}' references unknown flag '--{member}'"
-                        ),
-                    });
+                    r.record_error(path, f"group '{group.name}' references unknown flag '--{member}'");
                 },
             }
             m = m + 1;
@@ -219,13 +238,7 @@ fn check_required_not_conflicting(
                         Maybe.Some(l) => l.clone(),
                         Maybe.None => "(this flag)".to_text(),
                     };
-                    r.findings.push(Finding {
-                        severity: Severity.Error,
-                        where_: path.clone(),
-                        message: Text.from(
-                            f"required flag '--{key}' conflicts with required flag '--{other}'"
-                        ),
-                    });
+                    r.record_error(path, f"required flag '--{key}' conflicts with required flag '--{other}'");
                 },
                 Maybe.None => {},
             }
