@@ -171,7 +171,7 @@ implement ArenaPool {
     public fn acquire(&self) -> ArenaLease {
         let pool = self.state.clone();
         let arena = {
-            let mut free = self.state.free.lock().unwrap_or_else(|p| p.into_inner());
+            let mut free = self.state.free.lock_recover();
             match free.pop() {
                 Maybe.Some(a) => a,
                 Maybe.None    => {
@@ -197,7 +197,7 @@ implement ArenaPool {
 
     /// Number of arenas currently warm in the pool.
     public fn warm_count(&self) -> Int {
-        let free = self.state.free.lock().unwrap_or_else(|p| p.into_inner());
+        let free = self.state.free.lock_recover();
         free.len()
     }
 
@@ -274,7 +274,7 @@ implement Drop for ArenaLease {
         arena.reset();
         // Return to pool if warm pool has room, otherwise destroy.
         let cfg: ArenaPoolConfig = self.pool.config.clone();
-        let mut free = self.pool.free.lock().unwrap_or_else(|p| p.into_inner());
+        let mut free = self.pool.free.lock_recover();
         if free.len() < cfg.warm_count {
             free.push(arena);
         } else {

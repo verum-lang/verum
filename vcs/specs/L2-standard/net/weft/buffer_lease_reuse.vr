@@ -1,0 +1,29 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+module tested_buffer_leases;
+mount core.net.weft.bufpool.{BufferPool, BufferPoolConfig};
+mount core.sys.common.IOVec;
+
+fn probe_buffer_leases() -> Int {
+    let pool = BufferPool.new(BufferPoolConfig.default().with_count(2).with_buf_size(4096));
+    let alias = pool.clone();
+    let descriptors: List<IOVec> = pool.build_iovecs();
+    if descriptors.len() != 2 || alias.free_count() != 2 { return 0; }
+    {
+        let mut first = pool.acquire().unwrap();
+        let mut second = alias.acquire().unwrap();
+        let (offset, size) = first.slot();
+        if offset != 4096 || size != 4096 || second.fd_offset() != 0 { return 0; }
+        let values: List<Byte> = [17_u8, 41_u8];
+        if first.write_at(values.as_slice()) != 2 || second.write_at(values.as_slice()) != 2 { return 0; }
+        if alias.acquire().is_some() || alias.misses_total() != 1 || pool.free_count() != 0 { return 0; }
+    }
+    if pool.free_count() != 2 || alias.acquires_total() != 3 { return 0; }
+    let again = pool.acquire().unwrap();
+    if again.slot().1 == 4096 && alias.free_count() == 1 { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_buffer_leases() == 1 { 0 } else { 41 } }

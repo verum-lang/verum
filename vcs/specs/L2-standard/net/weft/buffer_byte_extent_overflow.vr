@@ -1,0 +1,12 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: BufferPool: slab byte count overflows Int
+
+module overflowing_buffer_size;
+mount core.net.weft.bufpool.{BufferPool, BufferPoolConfig};
+fn probe_overflow() -> Int {
+    let pool = BufferPool.new(BufferPoolConfig.default().with_count(Int.MAX).with_buf_size(4096));
+    pool.free_count()
+}
+fn main() -> Int { probe_overflow() }
