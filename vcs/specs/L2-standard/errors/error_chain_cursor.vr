@@ -1,0 +1,56 @@
+// @test: differential
+// @level: L2
+// @expected-exit: 0
+
+mount core.base.error.{ErrorChain, format_error_chain};
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.protocols.{Describable, ErrorSource};
+
+type Leaf is { number: Int };
+type Middle is { leaf: Leaf };
+type Outer is { middle: Middle };
+
+implement Describable for Leaf {
+    fn description(&self) -> Text {
+        if self.number == 42 { "leaf" } else { "wrong leaf" }
+    }
+}
+implement ErrorSource for Leaf {
+    fn source(&self) -> Maybe<&dyn ErrorSource> { Maybe.None }
+}
+implement Describable for Middle {
+    fn description(&self) -> Text { "middle" }
+}
+implement ErrorSource for Middle {
+    fn source(&self) -> Maybe<&dyn ErrorSource> { Maybe.Some(&self.leaf) }
+}
+implement Describable for Outer {
+    fn description(&self) -> Text { "outer" }
+}
+implement ErrorSource for Outer {
+    fn source(&self) -> Maybe<&dyn ErrorSource> { Maybe.Some(&self.middle) }
+}
+
+fn expect_description(item: Maybe<Text>, expected: Text) {
+    match item {
+        Maybe.Some(description) => assert_eq(description, expected),
+        Maybe.None => panic("missing link"),
+    };
+}
+
+fn main() {
+    let outer = Outer { middle: Middle { leaf: Leaf { number: 42 } } };
+    let mut chain = ErrorChain.new(&outer);
+    for index in 0..5 {
+        let item = chain.next();
+        match index {
+            0 => expect_description(item, "outer"),
+            1 => expect_description(item, "middle"),
+            2 => expect_description(item, "leaf"),
+            _ => assert(item is Maybe.None),
+        };
+    }
+    assert_eq(format_error_chain(&outer), "outer\ncaused by: middle\ncaused by: leaf");
+    assert_eq(format_error_chain(&outer.middle.leaf), "leaf");
+}
