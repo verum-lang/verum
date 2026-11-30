@@ -76,7 +76,7 @@
 // + oc_dc_bridge are wired; full N×N catalog skeleton tracked here).
 // =============================================================================
 
-mount core.theory_interop.coord.{Ordinal, MsfsCoord, ord_zero, ord_omega, ord_omega_plus, ord_finite, msfs_coord};
+mount core.theory_interop.coord.{MsfsCoord, ord_zero, ord_finite, msfs_coord, coord_for_framework};
 
 // =============================================================================
 // Framework classification — standard / verified / experimental
@@ -183,10 +183,14 @@ public fn registry_meta_classifier_unique(r: FrameworkRegistry) -> Bool {
 // Sample population — the canonical Standard six-pack + meta-classifier
 // =============================================================================
 
+fn register_standard_coordinate(r: &mut FrameworkRegistry, name: Text, description: Text) {
+    let coord = coord_for_framework(name.clone());
+    registry_register(r, framework_record_new(name, description, coord, Standard, false));
+}
+
 /// Populate a registry with the canonical Standard frameworks shipped
 /// in the Verum baseline. Reads ν / τ values from the prescriptive
-/// canonical-coordinate table (matching `core.theory_interop.coord
-/// .known_ordinal` / `known_tau` lookup).
+/// canonical-coordinate table shared with `core.theory_interop.coord`.
 ///
 
 /// Order: meta-classifier first, then coordinate-point frameworks
@@ -205,62 +209,14 @@ public fn populate_canonical_standard(r: &mut FrameworkRegistry) {
     ));
 
     // Coordinate-point frameworks — Standard.
-    registry_register(r, framework_record_new(
-        Text.from("actic.raw"),
-        Text.from("Neutral Actic articulation — base of the canonical primitive"),
-        msfs_coord(Text.from("actic.raw"), ord_zero(), false),
-        Standard,
-        false,
-    ));
-    registry_register(r, framework_record_new(
-        Text.from("petz_classification"),
-        Text.from("Petz monotone metrics on matrix spaces (1996)"),
-        msfs_coord(Text.from("petz_classification"), ord_finite(2), false),
-        Standard,
-        false,
-    ));
-    registry_register(r, framework_record_new(
-        Text.from("arnold_catastrophe"),
-        Text.from("Arnold-Mather catastrophe normal forms (codim ≤ 4)"),
-        msfs_coord(Text.from("arnold_catastrophe"), ord_finite(2), true),
-        Standard,
-        false,
-    ));
-    registry_register(r, framework_record_new(
-        Text.from("owl2_fs"),
-        Text.from("OWL 2 Direct Semantics (W3C 2012); SROIQ DL-decidable fragment"),
-        msfs_coord(Text.from("owl2_fs"), ord_finite(1), true),
-        Standard,
-        false,
-    ));
-    registry_register(r, framework_record_new(
-        Text.from("lurie_htt"),
-        Text.from("Lurie Higher Topos Theory (2009); (∞,1)-categorical machinery"),
-        msfs_coord(Text.from("lurie_htt"), ord_omega(), true),
-        Standard,
-        false,
-    ));
-    registry_register(r, framework_record_new(
-        Text.from("connes_reconstruction"),
-        Text.from("Connes-Chamseddine spectral reconstruction (2008)"),
-        msfs_coord(Text.from("connes_reconstruction"), ord_omega(), false),
-        Standard,
-        false,
-    ));
-    registry_register(r, framework_record_new(
-        Text.from("baez_dolan"),
-        Text.from("Baez-Dolan stabilisation hypothesis + n-categorical inf"),
-        msfs_coord(Text.from("baez_dolan"), ord_omega_plus(1), true),
-        Standard,
-        false,
-    ));
-    registry_register(r, framework_record_new(
-        Text.from("schreiber_dcct"),
-        Text.from("Schreiber Differential Cohomology in a Cohesive ∞-Topos"),
-        msfs_coord(Text.from("schreiber_dcct"), ord_omega_plus(2), true),
-        Standard,
-        false,
-    ));
+    register_standard_coordinate(r, "actic.raw", "Neutral Actic articulation — base of the canonical primitive");
+    register_standard_coordinate(r, "petz_classification", "Petz monotone metrics on matrix spaces (1996)");
+    register_standard_coordinate(r, "arnold_catastrophe", "Arnold-Mather catastrophe normal forms (codim ≤ 4)");
+    register_standard_coordinate(r, "owl2_fs", "OWL 2 Direct Semantics (W3C 2012); SROIQ DL-decidable fragment");
+    register_standard_coordinate(r, "lurie_htt", "Lurie Higher Topos Theory (2009); (∞,1)-categorical machinery");
+    register_standard_coordinate(r, "connes_reconstruction", "Connes-Chamseddine spectral reconstruction (2008)");
+    register_standard_coordinate(r, "baez_dolan", "Baez-Dolan stabilisation hypothesis + n-categorical inf");
+    register_standard_coordinate(r, "schreiber_dcct", "Schreiber Differential Cohomology in a Cohesive ∞-Topos");
 
     // ----- Foundational implementations — point at full-content
     //       cogs in `core/math/`. Each name matches the

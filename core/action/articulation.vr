@@ -34,6 +34,10 @@ public type Articulation is {
     lineage:   Text,
 };
 
+implement Articulation {
+    public(in core) fn into_framework(self) -> Text { self.framework }
+}
+
 public fn articulation_new(framework: Text, citation: Text, lineage: Text) -> Articulation {
     Articulation {
         framework: framework,

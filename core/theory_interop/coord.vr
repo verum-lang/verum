@@ -209,70 +209,26 @@ public fn msfs_coord(framework: Text, ordinal: Ordinal, tau: Bool) -> MsfsCoord 
     }
 }
 
-/// Lookup table for the VVA standard six-pack (§6.2) + the neutral Actic
-/// articulation; user-defined frameworks fall through to (0, intensional)
-/// until a project-level `register_framework_coord` mechanism lands.
-///
-
-/// Justification of the assigned ν-values (Diakrisis ν-invariant):
-///  actic.raw ν = 0 no foundation, neutral element
-///  lurie_htt ν = ω ∞-cat completions, ω-stratum
-///  schreiber_dcct ν = ω+2 cohesive-∞-topos two extensions
-///  above lurie_htt (∫ ⊣ ♭ ⊣ ♯)
-///  connes_reconstruction ν = ω operator-algebraic ∞-presentation
-///  petz_classification ν = 2 finite-dim matrix metrics
-///  arnold_catastrophe ν = 2 codim ≤ 4 normal-form classifier
-///  baez_dolan ν = ω+1 n-categories + stabilisation hypothesis
-///  owl2_fs ν = 1 SROIQ DL-decidable fragment
-fn known_ordinal(framework_name: Text) -> Ordinal {
-    if framework_name.eq("actic.raw") {
-        return ord_zero();
-    }
-    if framework_name.eq("lurie_htt") {
-        return ord_omega();
-    }
-    if framework_name.eq("schreiber_dcct") {
-        return ord_omega_plus(2);
-    }
-    if framework_name.eq("connes_reconstruction") {
-        return ord_omega();
-    }
-    if framework_name.eq("petz_classification") {
-        return ord_finite(2);
-    }
-    if framework_name.eq("arnold_catastrophe") {
-        return ord_finite(2);
-    }
-    if framework_name.eq("baez_dolan") {
-        return ord_omega_plus(1);
-    }
-    if framework_name.eq("owl2_fs") {
-        return ord_finite(1);
-    }
-    ord_zero()
+/// Assign the standard coordinates for a framework. User-defined frameworks
+/// start at finite depth zero with an intensional interpretation.
+public(in core) fn coord_for_framework(framework: Text) -> MsfsCoord {
+    let (ordinal, tau) = match &framework {
+        "actic.raw" => (ord_zero(), false),
+        "petz_classification" => (ord_finite(2), false),
+        "arnold_catastrophe" => (ord_finite(2), true),
+        "owl2_fs" => (ord_finite(1), true),
+        "lurie_htt" => (ord_omega(), true),
+        "connes_reconstruction" => (ord_omega(), false),
+        "baez_dolan" => (ord_omega_plus(1), true),
+        "schreiber_dcct" => (ord_omega_plus(2), true),
+        _ => (ord_zero(), true),
+    };
+    msfs_coord(framework, ordinal, tau)
 }
 
-fn known_tau(framework_name: Text) -> Bool {
-    if framework_name.eq("actic.raw") {
-        return false;
-    }
-    if framework_name.eq("petz_classification") {
-        return false;
-    }
-    if framework_name.eq("connes_reconstruction") {
-        return false;
-    }
-    true
-}
-
-/// MSFS coordinate of an articulation (VVA §10.4):
-///  coord(α) = (α.framework, ν(α), τ(intensional(α)))
+/// MSFS coordinate of an articulation (VVA §10.4).
 public fn coord_of(alpha: Articulation) -> MsfsCoord {
-    MsfsCoord {
-        framework: alpha.framework.clone(),
-        ordinal:   known_ordinal(alpha.framework.clone()),
-        tau:       known_tau(alpha.framework.clone()),
-    }
+    coord_for_framework(alpha.into_framework())
 }
 
 public fn coord_as_text(c: MsfsCoord) -> Text {
@@ -371,8 +327,7 @@ public fn theorem_coord(coords: List<MsfsCoord>) -> MsfsTheoremCoord {
     let mut all_intensional: Bool = true;
     let mut i: Int = 0;
     while i < coords.len() as Int {
-        let c: &MsfsCoord = coords.get(i as Int)
-            .expect("MsfsCoord aggregate: i < coords.len() by while-condition");
+        let c = &coords[i];
         // Append framework name (caller may dedup downstream; we keep
         // insertion order so reports are reproducible).
         names.push(c.framework.clone());
@@ -405,9 +360,7 @@ public fn theorem_coord_as_text(t: MsfsTheoremCoord) -> Text {
         if i > 0 {
             fw_block.push_str(", ");
         }
-        fw_block.push_str(
-            t.frameworks.get(i as Int)
-                .expect("frameworks block: i < t.frameworks.len() by while-condition"));
+        fw_block.push_str(&t.frameworks[i]);
         i = i + 1;
     }
     fw_block.push_str("}");

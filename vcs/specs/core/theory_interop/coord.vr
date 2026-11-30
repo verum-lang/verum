@@ -1,6 +1,8 @@
-// @test: unit
+// @test: run
 // @tier: 0
 // @level: L1
+// @expected-exit: 0
+// @expected-stdout: theory_interop.coord ok
 // @tags: theory_interop, coord, msfs, obstruction, verdict, vuva, ordinal
 // @timeout: 5000
 //
@@ -12,41 +14,49 @@
 // articulation, the structured Ordinal type used for the ν-coordinate,
 // and the multi-framework `theorem_coord` upper-bound projection.
 
-mount core.action.articulation;
-mount core.theory_interop.coord;
+module theory_coordinate_client;
 
-fn main() {
+mount core.action.articulation.{Articulation, articulation_new, raw_actic_articulation};
+mount core.theory_interop.coord.{
+    TranslationVerdict, verdict_of, verdict_as_text, verdict_admits,
+    ord_zero, ord_finite, ord_omega, ord_omega_plus, ord_omega_times, ord_omega_times_plus,
+    ord_eq, ord_lt, ord_max, ord_is_finite, ord_is_transfinite, ord_as_text,
+    MsfsCoord, msfs_coord, coord_of, coord_eq, MsfsTheoremCoord, theorem_coord, theorem_coord_as_text,
+};
+mount core.collections.list.List;
+
+fn main() -> Int {
     // --- §10.2 verdict thresholds ---------------------------------
     match verdict_of(0.0) {
-        Morita => {}
+        TranslationVerdict.Morita => {}
         _      => panic("0.0 must be Morita"),
     }
     match verdict_of(0.05) {
-        Strong => {}
+        TranslationVerdict.Strong => {}
         _      => panic("0.05 must be Strong"),
     }
     match verdict_of(0.06) {
-        Moderate => {}
+        TranslationVerdict.Moderate => {}
         _        => panic("0.06 must be Moderate"),
     }
     match verdict_of(0.20) {
-        Moderate => {}
+        TranslationVerdict.Moderate => {}
         _        => panic("0.20 must be Moderate"),
     }
     match verdict_of(0.21) {
-        Weak => {}
+        TranslationVerdict.Weak => {}
         _    => panic("0.21 must be Weak"),
     }
     match verdict_of(0.50) {
-        Weak => {}
+        TranslationVerdict.Weak => {}
         _    => panic("0.50 must be Weak"),
     }
     match verdict_of(0.51) {
-        Untranslatable => {}
+        TranslationVerdict.Untranslatable => {}
         _              => panic("0.51 must be Untranslatable"),
     }
     match verdict_of(1.0) {
-        Untranslatable => {}
+        TranslationVerdict.Untranslatable => {}
         _              => panic("1.0 must be Untranslatable"),
     }
 
@@ -54,8 +64,8 @@ fn main() {
     assert(verdict_admits(verdict_of(0.10)));
     assert(verdict_admits(verdict_of(0.50)));
     assert(!verdict_admits(verdict_of(0.75)));
-    assert(verdict_as_text(Morita) == "morita");
-    assert(verdict_as_text(Untranslatable) == "untranslatable");
+    assert(verdict_as_text(TranslationVerdict.Morita) == "morita");
+    assert(verdict_as_text(TranslationVerdict.Untranslatable) == "untranslatable");
 
     // --- Ordinal type: comparisons + sup --------------------------
     assert(ord_eq(ord_zero(), ord_finite(0)));
@@ -77,9 +87,7 @@ fn main() {
         "infinity_topos",
     );
     let lurie_c: MsfsCoord = coord_of(lurie);
-    assert(lurie_c.framework == "lurie_htt");
-    assert(ord_eq(lurie_c.ordinal.clone(), ord_omega()));   // ν = ω
-    assert(lurie_c.tau);                                     // intensional
+    assert(coord_eq(lurie_c, msfs_coord("lurie_htt", ord_omega(), true)));
 
     let dcct: Articulation = articulation_new(
         "schreiber_dcct",
@@ -87,8 +95,7 @@ fn main() {
         "cohesive_modalities",
     );
     let dcct_c: MsfsCoord = coord_of(dcct);
-    assert(ord_eq(dcct_c.ordinal.clone(), ord_omega_plus(2)));  // ν = ω+2
-    assert(dcct_c.tau);
+    assert(coord_eq(dcct_c, msfs_coord("schreiber_dcct", ord_omega_plus(2), true)));
 
     let connes: Articulation = articulation_new(
         "connes_reconstruction",
@@ -96,22 +103,18 @@ fn main() {
         "spectral_triple",
     );
     let connes_c: MsfsCoord = coord_of(connes);
-    assert(ord_eq(connes_c.ordinal.clone(), ord_omega()));   // ν = ω
-    assert(!connes_c.tau);                                    // extensional
+    assert(coord_eq(connes_c, msfs_coord("connes_reconstruction", ord_omega(), false)));
 
     let raw_c: MsfsCoord = coord_of(raw_actic_articulation());
-    assert(raw_c.framework == "actic.raw");
-    assert(ord_eq(raw_c.ordinal.clone(), ord_zero()));
-    assert(!raw_c.tau);
+    assert(coord_eq(raw_c, msfs_coord("actic.raw", ord_zero(), false)));
 
     let custom: Articulation = articulation_new(
         "user_lab.local",
-        "internal report",
-        "exp_lemma_47",
+        "lurie_htt",
+        "schreiber_dcct",
     );
     let custom_c: MsfsCoord = coord_of(custom);
-    assert(ord_eq(custom_c.ordinal.clone(), ord_zero()));    // unknown ⇒ 0
-    assert(custom_c.tau);
+    assert(coord_eq(custom_c, msfs_coord("user_lab.local", ord_zero(), true)));
 
     let lurie2: Articulation = articulation_new(
         "lurie_htt",
@@ -132,19 +135,14 @@ fn main() {
         "petz_classification", "Petz 1996", "monotone_metric",
     )));
     let agg: MsfsTheoremCoord = theorem_coord(coords);
-    // sup over { ω, ω+2, 2 } = ω+2
-    assert(ord_eq(agg.ordinal.clone(), ord_omega_plus(2)));
-    // tau is conjunctive: petz_classification is extensional ⇒ false
-    assert(!agg.tau);
-    // three frameworks recorded in insertion order
-    assert(agg.frameworks.len() == 3);
+    assert_eq(theorem_coord_as_text(agg),
+              "{lurie_htt, schreiber_dcct, petz_classification}, ν=ω+2, τ=extensional");
 
     // empty-dependency theorem ⇒ (∅, 0, intensional)
     let empty_coords: List<MsfsCoord> = List.new();
     let empty_agg: MsfsTheoremCoord = theorem_coord(empty_coords);
-    assert(ord_eq(empty_agg.ordinal.clone(), ord_zero()));
-    assert(empty_agg.tau);
-    assert(empty_agg.frameworks.len() == 0);
+    assert_eq(theorem_coord_as_text(empty_agg), "{}, ν=0, τ=intensional");
 
     print("theory_interop.coord ok");
+    0
 }
