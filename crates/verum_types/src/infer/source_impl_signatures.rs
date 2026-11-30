@@ -145,7 +145,7 @@ impl TypeChecker {
                 }
                 // This shared elaborator refuses unrepresented equalities and
                 // dependent predicates instead of silently weakening the impl.
-                _ => protocols.extend(self.elaborate_family_bounds(std::slice::from_ref(bound))?),
+                _ => protocols.extend(self.elaborate_family_bounds(std::slice::from_ref(bound), Some(subject))?),
             }
         }
         if !protocols.is_empty() {

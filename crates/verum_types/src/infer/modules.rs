@@ -10277,9 +10277,9 @@ impl TypeChecker {
                                 self.unifier.mark_rigid_bounded(*tvar);
                             }
 
-                            // Convert AST bounds to protocol bounds
+                            let subject = self.ast_to_type(ty)?;
                             let protocol_bounds =
-                                self.convert_type_bounds_to_protocol_bounds(bounds)?;
+                                self.convert_type_bounds_for_receiver(bounds, Some(&subject))?;
 
                             // CRITICAL FIX: Register bounds in type_var_bounds map for auto-deref
                             // This enables *r to work when r: Ref<T>

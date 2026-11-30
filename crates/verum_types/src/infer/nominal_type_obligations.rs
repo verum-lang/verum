@@ -161,7 +161,7 @@ impl TypeChecker {
                     }
                     clauses.callables.push((subject.clone(), requirement));
                 }
-                _ => protocols.extend(self.elaborate_family_bounds(std::slice::from_ref(bound))?),
+                _ => protocols.extend(self.elaborate_family_bounds(std::slice::from_ref(bound), Some(&subject))?),
             }
         }
         if !protocols.is_empty() {

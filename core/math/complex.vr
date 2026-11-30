@@ -36,6 +36,7 @@ mount core.math.elementary.{
     sinh, cosh,                    // V8 (#250) — hyperbolic family
 };
 mount core.math.constants.{NAN};
+mount core.math.algebra.{Semiring, Ring, CommutativeRing, IntegralDomain, Field, StarRing, Normed};
 
 // =============================================================================
 // Complex<T> - Generic complex number

@@ -536,3 +536,51 @@ fn default_method_body_uses_the_same_protocol_value_owner() {
         fn probe(item:Db)->Int { use_index(item) }
     "#, true);
 }
+
+#[test]
+fn default_protocol_arguments_follow_the_bound_subject() {
+    let declarations = r#"
+        type Paired<Rhs=Self> is protocol {};
+        type Eligible is protocol {};
+        type Same is { id: Int };
+        type Different is { id: Int };
+        implement Paired for Same {}
+        implement Paired<Int> for Different {}
+        type Wrapper<T> is { value: T };
+        implement<T: Paired> Eligible for Wrapper<T> {}
+        implement<T> Wrapper<T> {
+            fn bounded(&self, value: T) -> T where T: Paired { value }
+        }
+        fn need<T: Eligible>(item: T) -> Int { 1 }
+    "#;
+    for (element, accepted) in [("Same", true), ("Different", false)] {
+        for call in ["need(wrapper)", "wrapper.bounded(value).id"] {
+            let source = format!(
+                "{declarations} fn probe(wrapper: Wrapper<{element}>, value: {element}) -> Int {{ {call} }}"
+            );
+            acceptance(&source, accepted);
+        }
+    }
+}
+
+#[test]
+fn explicit_rhs_and_nominal_bounds_keep_their_declared_subjects() {
+    let declarations = r#"
+        type Paired<Rhs=Self> is protocol {};
+        type Same is { id: Int };
+        type Different is { id: Int };
+        implement Paired for Same {}
+        implement Paired<Int> for Different {}
+        type Matched<T: Paired> is { value: T };
+        type AgainstInt<T: Paired<Int>> is { value: T };
+    "#;
+    for (name, element, accepted) in [
+        ("Matched", "Same", true), ("Matched", "Different", false),
+        ("AgainstInt", "Different", true), ("AgainstInt", "Same", false),
+    ] {
+        let source = format!(
+            "{declarations} fn probe(value: {element}) -> {name}<{element}> {{ {name} {{ value: value }} }}"
+        );
+        acceptance(&source, accepted);
+    }
+}

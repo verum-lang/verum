@@ -104,11 +104,12 @@ impl TypeChecker {
         if !owns_field || !self.owns_recursive_elements(&abstracted, variable) {
             return Ok(false);
         }
-        let required = self.elaborate_family_bounds(bounds)?;
+        let element = Type::Var(variable);
         let assumption = WhereClause {
-            ty: Type::Var(variable),
-            bounds: required.clone(),
+            bounds: self.elaborate_family_bounds(bounds, Some(&element))?,
+            ty: element,
         };
+        let required = self.elaborate_family_bounds(bounds, Some(&abstracted))?;
         Ok(self
             .prove_associated_bounds(
                 &abstracted,

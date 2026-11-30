@@ -95,11 +95,10 @@ impl TypeChecker {
             for (parameter, variable) in parameters.iter().zip(&variables) {
                 if let GenericParamKind::Type { bounds, default, .. } = &parameter.kind {
                     defaults.push(default.as_ref().map(|ty| self.ast_to_type(ty)).transpose()?);
-                    parameter_bounds.push(WhereClause {
-                        ty: variable.declaration_type()
-                            .map_err(|message| unsupported(parameter.span, &message))?,
-                        bounds: self.elaborate_family_bounds(bounds)?,
-                    });
+                    let ty = variable.declaration_type()
+                        .map_err(|message| unsupported(parameter.span, &message))?;
+                    let bounds = self.elaborate_family_bounds(bounds, Some(&ty))?;
+                    parameter_bounds.push(WhereClause { ty, bounds });
                 } else {
                     defaults.push(None);
                 }
@@ -112,16 +111,15 @@ impl TypeChecker {
                             "protocol constraint scope requires type obligations",
                         ));
                     };
-                    parameter_bounds.push(WhereClause {
-                        ty: self.ast_to_type(ty)?,
-                        bounds: self.elaborate_family_bounds(bounds)?,
-                    });
+                    let ty = self.ast_to_type(ty)?;
+                    let bounds = self.elaborate_family_bounds(bounds, Some(&ty))?;
+                    parameter_bounds.push(WhereClause { ty, bounds });
                 }
             }
             // A failed ancestor is a source error. Discarding it here would
             // replace this valid parameter telescope with unconstrained variables.
             let supers = Self::source_super_protocol_bounds(supers)
-                .and_then(|bounds| self.elaborate_family_bounds(&bounds));
+                .and_then(|bounds| self.elaborate_family_bounds(&bounds, Some(&Type::Var(self_type))));
             Ok((
                 ProtocolConstraints::Declared {
                     self_type,
@@ -193,7 +191,7 @@ impl TypeChecker {
             let result = (|| {
                 let mut parameters = List::new();
                 let mut higher_kinded = false;
-                for parameter in type_params {
+                for (parameter, binder) in type_params.iter().zip(&binders.local) {
                     let (name, bounds, default) = match &parameter.kind {
                         GenericParamKind::Type {
                             name,
@@ -217,9 +215,11 @@ impl TypeChecker {
                         }
                         _ => unreachable!("family parameter kinds checked before entering scope"),
                     };
+                    let subject = binder.declaration_type()
+                        .map_err(|message| unsupported(parameter.span, &message))?;
                     parameters.push(GATTypeParam {
                         name: name.name.clone(),
-                        bounds: self.elaborate_family_bounds(bounds)?,
+                        bounds: self.elaborate_family_bounds(bounds, Some(&subject))?,
                         default: default.map(|ty| self.ast_to_type(ty)).transpose()?.into(),
                         variance: Variance::Invariant,
                     });
@@ -254,9 +254,10 @@ impl TypeChecker {
                                 "associated family where clause must constrain a family parameter",
                             ));
                         }
+                        let subject = self.ast_to_type(ty)?;
                         clauses.push(GATWhereClause {
                             param: ident.name.clone(),
-                            constraints: self.elaborate_family_bounds(bounds)?,
+                            constraints: self.elaborate_family_bounds(bounds, Some(&subject))?,
                             span: predicate.span,
                         });
                     }
@@ -264,7 +265,7 @@ impl TypeChecker {
                 let mut associated = AssociatedType::generic(
                     name.name.clone(),
                     parameters,
-                    self.elaborate_family_bounds(bounds)?,
+                    self.elaborate_family_bounds(bounds, None)?,
                     clauses,
                 );
                 associated.binders = binders;
@@ -350,6 +351,7 @@ impl TypeChecker {
     pub(super) fn elaborate_family_bounds(
         &mut self,
         bounds: &[TypeBound],
+        subject: Option<&Type>,
     ) -> Result<List<crate::protocol::ProtocolBound>> {
         for bound in bounds {
             match &bound.kind {
@@ -381,7 +383,7 @@ impl TypeChecker {
                 }
             }
         }
-        self.convert_type_bounds_to_protocol_bounds(bounds)
+        self.convert_type_bounds_for_receiver(bounds, subject)
     }
 }
 

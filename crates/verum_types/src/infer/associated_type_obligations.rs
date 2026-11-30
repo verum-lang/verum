@@ -330,7 +330,7 @@ impl TypeChecker {
                         for (parameter, argument) in parameters.iter().zip(&family_arguments) {
                             match &parameter.kind {
                                 GenericParamKind::Type { bounds, .. } => {
-                                    let required = self.elaborate_family_bounds(bounds)?;
+                                    let required = self.elaborate_family_bounds(bounds, Some(argument))?;
                                     self.prove_associated_bounds(
                                         argument,
                                         &required,
