@@ -20,6 +20,7 @@
 )
 module core.term.raw.escape;
 
+mount core.collections.list.List;
 mount core.io.{Write, IoResult};
 
 // =============================================================================
@@ -42,15 +43,19 @@ public type ClearMode is
 /// Protocol for writing ANSI escape sequences.
 /// Reuses core.io.Write for buffered output.
 public type EscapeWriter is protocol extends Write {
+    /// Write the full UTF-8 sequence in order. The backend owns the text
+    /// and may retain it for buffered output. Report the first I/O failure.
+    fn write_sequence(&mut self, sequence: Text) -> IoResult<()>;
+
     /// Write a CSI sequence: ESC [ <params> <final_byte>
     /// Params are semicolon-separated integers.
-    fn write_csi(&mut self, params: &[Int], final_byte: Byte) -> IoResult<()>;
+    fn write_csi(&mut self, params: List<Int>, final_byte: Byte) -> IoResult<()>;
 
     /// Write an OSC sequence: ESC ] <code> ; <data> ST
-    fn write_osc(&mut self, code: Int, data: &Text) -> IoResult<()>;
+    fn write_osc(&mut self, code: Int, data: Text) -> IoResult<()>;
 
     /// Write a DCS sequence: ESC P <data> ST
-    fn write_dcs(&mut self, data: &Text) -> IoResult<()>;
+    fn write_dcs(&mut self, data: Text) -> IoResult<()>;
 
     /// Move cursor to absolute position (0-indexed).
     fn move_to(&mut self, col: Int, row: Int) -> IoResult<()>;

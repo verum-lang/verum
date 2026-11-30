@@ -67,6 +67,7 @@ implement KittyGraphics {
 
 implement GraphicsRenderer for KittyGraphics {
     fn render_image(&mut self, data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
+        let output = &mut *self.writer;
         // Kitty uses APC: ESC _ G <key>=<value>,... ; <base64 data> ESC \
         let fmt_char = match format {
             ImageFormat.Png => "f=100",
@@ -77,14 +78,15 @@ implement GraphicsRenderer for KittyGraphics {
         let encoded = base64_encode_graphics(data);
         // Transmit: a=T (transmit and display), columns/rows from area
         let header = f"\x1b_Ga=T,{fmt_char},c={area.width()},r={area.height()};";
-        self.writer.write_all(header.as_bytes())?;
-        self.writer.write_all(encoded.as_bytes())?;
-        self.writer.write_all("\x1b\\".as_bytes())
+        output.write_sequence(header)?;
+        output.write_sequence(encoded)?;
+        output.write_sequence("\x1b\\")
     }
 
     fn clear_images(&mut self, area: Rect) -> IoResult<()> {
+        let output = &mut *self.writer;
         // Delete all images: a=d, d=A (all)
-        self.writer.write_all("\x1b_Ga=d,d=A;\x1b\\".as_bytes())
+        output.write_sequence("\x1b_Ga=d,d=A;\x1b\\")
     }
 }
 
@@ -106,6 +108,7 @@ implement SixelGraphics {
 
 implement GraphicsRenderer for SixelGraphics {
     fn render_image(&mut self, data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
+        let output = &mut *self.writer;
         // Sixel encoding: DCS P0;P1;P2 q <data> ST
         // P0=0 (aspect 2:1), P1=1 (no bg), P2=0 (default grid)
         // Each sixel row is 6 pixels tall; character = 63 + bit pattern
@@ -117,7 +120,7 @@ implement GraphicsRenderer for SixelGraphics {
                 let stride = pixel_width * 3;
 
                 // Begin DCS sixel sequence
-                self.writer.write_all("\x1bP0;1;0q".as_bytes())?;
+                output.write_sequence("\x1bP0;1;0q")?;
 
                 // Define color palette (#<id>;2;<r%>;<g%>;<b%>)
                 // Use a fixed 16-color palette for simplicity
@@ -130,7 +133,7 @@ implement GraphicsRenderer for SixelGraphics {
                 for i in 0..16 {
                     let (r, g, b) = palette_colors[i];
                     let def = f"#{i};2;{r};{g};{b}";
-                    self.writer.write_all(def.as_bytes())?;
+                    output.write_sequence(def)?;
                 }
 
                 // Encode sixel rows (6 pixels each)
@@ -141,7 +144,7 @@ implement GraphicsRenderer for SixelGraphics {
                     // For each color, output the sixel line
                     for color_id in 0..16 {
                         let select = f"#{color_id}";
-                        self.writer.write_all(select.as_bytes())?;
+                        output.write_sequence(select)?;
                         for x in 0..pixel_width {
                             let mut bits: Int = 0;
                             for dy in 0..6 {
@@ -160,25 +163,25 @@ implement GraphicsRenderer for SixelGraphics {
                                 }
                             }
                             let ch = (63 + bits) as Byte;
-                            self.writer.write_all(&[ch])?;
+                            output.write_sequence((ch as Char).to_text())?;
                         }
                         // Carriage return (go back to start of sixel line)
-                        self.writer.write_all("$".as_bytes())?;
+                        output.write_sequence("$")?;
                     }
                     // Newline (advance to next sixel row)
-                    self.writer.write_all("-".as_bytes())?;
+                    output.write_sequence("-")?;
                     sixel_row = sixel_row + 1;
                 }
 
                 // End DCS
-                self.writer.write_all("\x1b\\".as_bytes())
+                output.write_sequence("\x1b\\")
             }
             _ => {
                 // Non-Rgb24 formats: transmit via base64 as raw data reference
                 let encoded = base64_encode_graphics(data);
                 let header = f"\x1bP0;1;0q";
-                self.writer.write_all(header.as_bytes())?;
-                self.writer.write_all("\x1b\\".as_bytes())
+                output.write_sequence(header)?;
+                output.write_sequence("\x1b\\")
             }
         }
     }
@@ -238,12 +241,13 @@ implement ItermGraphics {
 
 implement GraphicsRenderer for ItermGraphics {
     fn render_image(&mut self, data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
+        let output = &mut *self.writer;
         // OSC 1337 ; File=inline=1;width=Xpx;height=Ypx:<base64> ST
         let encoded = base64_encode_graphics(data);
         let header = f"\x1b]1337;File=inline=1;width={area.width()};height={area.height()}:";
-        self.writer.write_all(header.as_bytes())?;
-        self.writer.write_all(encoded.as_bytes())?;
-        self.writer.write_all("\x07".as_bytes())  // BEL as ST
+        output.write_sequence(header)?;
+        output.write_sequence(encoded)?;
+        output.write_sequence("\x07")  // BEL as ST
     }
 
     fn clear_images(&mut self, area: Rect) -> IoResult<()> {
@@ -271,6 +275,7 @@ implement BrailleGraphics {
 
 implement GraphicsRenderer for BrailleGraphics {
     fn render_image(&mut self, data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
+        let output = &mut *self.writer;
         // Each braille character is 2 columns x 4 rows of dots (U+2800..U+28FF)
         // Braille dot positions:
         //  bit 0 bit 3 (col 0, col 1)
@@ -282,11 +287,11 @@ implement GraphicsRenderer for BrailleGraphics {
         let pixel_height = area.height() * 4;
 
         // Move cursor to area start
-        self.writer.move_to(area.x, area.y)?;
+        output.move_to(area.x, area.y)?;
 
         for cy in 0..area.height() {
             if cy > 0 {
-                self.writer.move_to(area.x, area.y + cy)?;
+                output.move_to(area.x, area.y + cy)?;
             }
             for cx in 0..area.width() {
                 let mut dots: Int = 0;
@@ -345,7 +350,7 @@ implement GraphicsRenderer for BrailleGraphics {
                 // Encode as braille character (U+2800 + dots)
                 let cp = 0x2800 + dots;
                 let braille_char = encode_codepoint(cp);
-                self.writer.write_all(braille_char.as_bytes())?;
+                output.write_sequence(braille_char)?;
             }
         }
 
@@ -353,11 +358,12 @@ implement GraphicsRenderer for BrailleGraphics {
     }
 
     fn clear_images(&mut self, area: Rect) -> IoResult<()> {
+        let output = &mut *self.writer;
         // Overwrite with spaces
         for y in area.y..area.bottom() {
-            self.writer.move_to(area.x, y)?;
+            output.move_to(area.x, y)?;
             for _ in 0..area.width() {
-                self.writer.write_all(" ".as_bytes())?;
+                output.write_sequence(" ")?;
             }
         }
         Result.Ok(())

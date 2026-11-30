@@ -1,3 +1,4 @@
+mount core.collections.list.List;
 mount core.io.{Write, IoResult, StreamError};
 mount core.term.raw.escape.{EscapeWriter, ClearMode};
 mount core.term.render.buffer.Buffer;
@@ -29,7 +30,11 @@ implement Write for Trace {
 }
 
 implement EscapeWriter for Trace {
-    fn write_csi(&mut self, params: &[Int], final_byte: Byte) -> IoResult<()> {
+    fn write_sequence(&mut self, sequence: Text) -> IoResult<()> {
+        self.write_all(sequence.as_bytes())
+    }
+
+    fn write_csi(&mut self, params: List<Int>, final_byte: Byte) -> IoResult<()> {
         if final_byte == 'C' as Byte { self.forward = self.forward + params[0]; }
         if final_byte == 'm' as Byte && params.len() > 0 && params[0] == 58 {
             assert(params.len() == 5);
@@ -38,8 +43,8 @@ implement EscapeWriter for Trace {
         }
         Result.Ok(())
     }
-    fn write_osc(&mut self, code: Int, data: &Text) -> IoResult<()> { Result.Ok(()) }
-    fn write_dcs(&mut self, data: &Text) -> IoResult<()> { Result.Ok(()) }
+    fn write_osc(&mut self, code: Int, data: Text) -> IoResult<()> { Result.Ok(()) }
+    fn write_dcs(&mut self, data: Text) -> IoResult<()> { Result.Ok(()) }
     fn move_to(&mut self, col: Int, row: Int) -> IoResult<()> {
         assert(col == 0 && row == 0);
         self.absolute = self.absolute + 1;

@@ -32,9 +32,9 @@ public fn write_semantic_zone(
         Prompt => writer.write_osc(133, "A"),
         CommandInput => writer.write_osc(133, "B"),
         CommandOutput => writer.write_osc(133, "C"),
-        CommandEnd { exit_code } => writer.write_osc(133, &f"D;{exit_code}"),
+        CommandEnd { exit_code } => writer.write_osc(133, f"D;{exit_code}"),
         Region { role, label } => {
-            writer.write_osc(133, &f"R;role={role};label={label}")
+            writer.write_osc(133, f"R;role={role};label={label}")
         }
         Live { politeness } => {
             let p = match politeness {
@@ -42,7 +42,7 @@ public fn write_semantic_zone(
                 Polite => "polite",
                 Assertive => "assertive",
             };
-            writer.write_osc(133, &f"L;{p}")
+            writer.write_osc(133, f"L;{p}")
         }
     }
 }

@@ -119,7 +119,7 @@ public fn write_hyperlink(
             "hyperlink URI contains control character; refusing to emit OSC 8 escape (would let URI close the sequence early and inject terminal commands)",
         ));
     }
-    writer.write_osc(8, &f";{uri}")?;
+    writer.write_osc(8, f";{uri}")?;
     writer.write_all(text.as_bytes())?;
     writer.write_osc(8, ";")
 }
