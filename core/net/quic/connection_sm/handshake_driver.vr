@@ -76,6 +76,12 @@ public type CryptoStream is {
 
 type CryptoRun is { start: UInt64, bytes: List<Byte> };
 
+fn crypto_end(offset: UInt64, length: Int) -> Result<UInt64, TlsError> {
+    let limit = (1_u64 << 62_u64) - 1_u64;
+    if offset > limit || (length as UInt64) > limit - offset { return Result.Err(TlsError.IllegalParameter); }
+    Result.Ok(offset + (length as UInt64))
+}
+
 implement CryptoStream {
     public fn new() -> CryptoStream {
         CryptoStream { next_readable: 0_u64, runs: [], tx_offset: 0_u64 }
@@ -84,9 +90,7 @@ implement CryptoStream {
     /// Insert a CRYPTO frame chunk. Idempotent on retransmit — already-
     /// delivered bytes are silently dropped.
     public fn insert(&mut self, offset: UInt64, data: &[Byte]) -> Result<(), TlsError> {
-        let limit = (1_u64 << 62_u64) - 1_u64;
-        if offset > limit || (data.len() as UInt64) > limit - offset { return Result.Err(TlsError.IllegalParameter); }
-        let end = offset + (data.len() as UInt64);
+        let end = crypto_end(offset, data.len())?;
         if data.len() == 0 || end <= self.next_readable { return Result.Ok(()); }
         let start = if offset < self.next_readable { self.next_readable } else { offset };
         let mut at = 0;
@@ -128,6 +132,17 @@ implement CryptoStream {
         while last > at { last = last - 1; let _ = self.runs.remove(last); }
         self.runs.insert(at, CryptoRun { start: merged_start, bytes: bytes });
         Result.Ok(())
+    }
+
+    /// Keep a transferred fragment's allocation when it forms the first run.
+    fn insert_owned(&mut self, offset: UInt64, mut data: List<Byte>) -> Result<(), TlsError> {
+        if self.runs.is_empty() && offset >= self.next_readable && !data.is_empty() {
+            crypto_end(offset, data.len())?;
+            self.runs.push(CryptoRun { start: offset, bytes: replace(&mut data, []) });
+            Result.Ok(())
+        } else {
+            self.insert(offset, data.as_slice())
+        }
     }
 
     /// Drain the complete contiguous prefix.
@@ -244,7 +259,16 @@ implement HandshakeDriver {
     public fn on_crypto_chunk(&mut self, chunk: &CryptoChunk) -> Result<(), TlsError> {
         let (space, offset) = chunk.location();
         self.stream_for(space).insert(offset, chunk.bytes())?;
+        self.advance_crypto(space)
+    }
 
+    pub(in core.net.quic) fn receive_crypto_chunk(&mut self, chunk: CryptoChunk) -> Result<(), TlsError> {
+        let (space, offset, bytes) = chunk.into_parts();
+        self.stream_for(space).insert_owned(offset, bytes)?;
+        self.advance_crypto(space)
+    }
+
+    fn advance_crypto(&mut self, space: PnSpaceKind) -> Result<(), TlsError> {
         // Drain any ready bytes and feed to the TLS SM one message at
         // a time. The SM's decode layer picks message boundaries off
         // the uint24 length field in the Handshake record header.

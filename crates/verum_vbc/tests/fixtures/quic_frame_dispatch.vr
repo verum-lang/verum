@@ -1,0 +1,45 @@
+mount core.net.quic.recovery.cc.new_reno.NewReno;
+fn probe_frames_are_delivered_in_order_and_own_their_bytes() -> Int {
+    let mut loss = LossDetection.new();
+    let mut cc = NewReno.new();
+    let mut flow = ConnFlowControl.new(0_u64, 4_u64, 1_u64, 1_u64, 1_u64, 1_u64);
+    let mut outgoing: List<(UInt64, SendStream)> = [];
+    let mut incoming: List<(UInt64, RecvStream)> = [];
+    let mut outcome = {
+        let frames = [QuicFrame.crypto_at(11_u64, [0x31_u8, 0x32_u8]),
+                      QuicFrame.PingFrame,
+                      QuicFrame.crypto_at(22_u64, [0x73_u8])];
+        match dispatch_frames(&frames, PnSpaceKind.Handshake, Instant.now(), &mut loss,
+                              &mut cc, &mut flow, &mut outgoing, &mut incoming) {
+            Result.Ok(value) => value, Result.Err(_) => return 0,
+        }
+    };
+    let mut chunks = outcome.take_crypto_chunks();
+    if chunks.len() != 2 || !outcome.take_crypto_chunks().is_empty() { return 0; }
+    let first = chunks.pop_front().unwrap();
+    let second = chunks.pop_front().unwrap();
+    let (sa, oa) = first.location();
+    let (sb, ob) = second.location();
+    let a = first.bytes();
+    let b = second.bytes();
+    if !(sa is PnSpaceKind.Handshake && sb is PnSpaceKind.Handshake)
+        || oa != 11 || ob != 22 || a.len() != 2 || a[0] != 0x31 || a[1] != 0x32 || b.len() != 1 || b[0] != 0x73 { return 0; }
+    let token: [Byte; 8] = [1,2,3,4,5,6,7,8];
+    let path = [QuicFrame.PathChallenge(token)];
+    let mut echoed = match dispatch_frames(&path, PnSpaceKind.Application, Instant.now(), &mut loss,
+                                            &mut cc, &mut flow, &mut outgoing, &mut incoming) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    let replies = echoed.take_outbound();
+    if replies.len() != 1 || !echoed.take_outbound().is_empty() { return 0; }
+    match &replies[0] { QuicFrame.PathResponse(data) if data[0] == 1 && data[7] == 8 => {}, _ => return 0 }
+    let too_long = [0_u8; 21];
+    let malformed = [QuicFrame.NewConnectionId {
+        sequence_number: 1_u64, retire_prior_to: 0_u64, connection_id: List.from_slice(&too_long[..]),
+        stateless_reset_token: [0_u8; 16],
+    }];
+    match dispatch_frames(&malformed, PnSpaceKind.Application, Instant.now(), &mut loss, &mut cc,
+                          &mut flow, &mut outgoing, &mut incoming) {
+        Result.Err(QuicError.TransportError { .. }) => 1, _ => 0,
+    }
+}

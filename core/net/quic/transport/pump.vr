@@ -365,14 +365,12 @@ implement ConnectionPump {
     }
 
     fn absorb_dispatch(&mut self, space: PnSpaceKind, mut outcome: DispatchOutcome) -> Result<(), PumpError> {
-        // Forward CRYPTO chunks to the handshake driver.
-        let mut i: Int = 0;
-        while i < outcome.crypto_for_handshake().len() {
-            let chunk = &outcome.crypto_for_handshake()[i];
-            match self.handshake.on_crypto_chunk(chunk) {
-                Result.Ok(()) => {}, Result.Err(_) => return Result.Err(PumpError.Handshake(Text.from("feed CRYPTO"))),
+        let chunks = outcome.take_crypto_chunks();
+        for chunk in chunks {
+            match self.handshake.receive_crypto_chunk(chunk) {
+                Result.Ok(()) => {},
+                Result.Err(_) => return Result.Err(PumpError.Handshake("feed CRYPTO")),
             }
-            i = i + 1;
         }
         let mut outbound = outcome.take_outbound();
         self.pending[space.as_index()].append(&mut outbound);

@@ -102,6 +102,9 @@ public type CryptoChunk is {
 implement CryptoChunk {
     pub(in core.net.quic) fn location(&self) -> (PnSpaceKind, UInt64) { (self.space, self.offset) }
     pub(in core.net.quic) fn bytes(&self) -> &[Byte] { self.data.as_slice() }
+    pub(in core.net.quic) fn into_parts(self) -> (PnSpaceKind, UInt64, List<Byte>) {
+        (self.space, self.offset, self.data)
+    }
 }
 
 public type NewCid is {
@@ -118,7 +121,9 @@ implement DispatchOutcome {
         frames
     }
 
-    pub(in core.net.quic) fn crypto_for_handshake(&self) -> &[CryptoChunk] { self.crypto_chunks.as_slice() }
+    pub(in core.net.quic) fn take_crypto_chunks(&mut self) -> List<CryptoChunk> {
+        replace(&mut self.crypto_chunks, [])
+    }
 
     public fn empty() -> DispatchOutcome {
         DispatchOutcome {
@@ -156,8 +161,7 @@ public fn dispatch_frames(
     let mut i: Int = 0;
     while i < frames.len() {
         let f = &frames[i];
-        dispatch_one(f, space.clone(), now.clone(),
-                     loss, cc, flow, send_streams, recv_streams, &mut out)?;
+        out = dispatch_one(f, space, now, loss, cc, flow, send_streams, recv_streams, out)?;
         i = i + 1;
     }
 
@@ -173,32 +177,25 @@ fn dispatch_one(
     flow:          &mut ConnFlowControl,
     send_streams:  &mut List<(UInt64, SendStream)>,
     recv_streams:  &mut List<(UInt64, RecvStream)>,
-    out:           &mut DispatchOutcome,
-) -> Result<(), QuicError> {
+    mut out:       DispatchOutcome,
+) -> Result<DispatchOutcome, QuicError> {
     match frame {
-        QuicFrame.PaddingRun(_) => Result.Ok(()),
-        QuicFrame.PingFrame     => Result.Ok(()),
+        QuicFrame.PaddingRun(_) | QuicFrame.PingFrame => {},
 
         QuicFrame.AckFrame { largest_acked, ack_delay, ranges, ecn } => {
-            let retransmit = loss.on_ack_received(
+            let mut retransmit = loss.on_ack_received(
                 space, *largest_acked, ranges, *ack_delay, now, cc,
             );
             let _ = ecn;   // ECN count validation done in recovery
-            let mut j: Int = 0;
-            while j < retransmit.len() {
-                out.to_retransmit.push(retransmit[j].clone());
-                j = j + 1;
-            }
-            Result.Ok(())
+            out.to_retransmit.append(&mut retransmit);
         },
 
         QuicFrame.CryptoFrame { offset, data } => {
             out.crypto_chunks.push(CryptoChunk {
-                space: space.clone(),
+                space: space,
                 offset: *offset,
                 data: data.clone(),
             });
-            Result.Ok(())
         },
 
         QuicFrame.StreamFrame { stream_id, offset, data, fin } => {
@@ -209,126 +206,89 @@ fn dispatch_one(
                     // Accept into connection-level FC too.
                     let delta = data.len() as UInt64;
                     flow.on_bytes_recv(delta)
-                        .map_err(|_| QuicError.TransportError {
-                            code: TransportErrorCode.new(TransportErrorCode.FLOW_CONTROL_ERROR),
-                            frame_type: 8_u64,
-                            reason: Text.from("STREAM frame exceeds conn FC"),
-                        })?;
-                    Result.Ok(())
+                        .map_err(|_| QuicError.in_frame(TransportErrorCode.new(TransportErrorCode.FLOW_CONTROL_ERROR), 8_u64, "STREAM frame exceeds conn FC"))?;
                 },
-                Result.Err(RecvError.FlowControlViolation) => Result.Err(QuicError.TransportError {
-                    code: TransportErrorCode.new(TransportErrorCode.FLOW_CONTROL_ERROR),
-                    frame_type: 8_u64,
-                    reason: Text.from("STREAM exceeds stream FC"),
-                }),
+                Result.Err(RecvError.FlowControlViolation) => return Result.Err(QuicError.in_frame(TransportErrorCode.new(TransportErrorCode.FLOW_CONTROL_ERROR), 8_u64, "STREAM exceeds stream FC")),
                 Result.Err(RecvError.FinalSizeChanged) | Result.Err(RecvError.ResetAfterFin) =>
-                    Result.Err(QuicError.TransportError {
-                        code: TransportErrorCode.new(TransportErrorCode.FINAL_SIZE_ERROR),
-                        frame_type: 8_u64,
-                        reason: Text.from("final size changed"),
-                    }),
-                Result.Err(RecvError.ReceiveAfterReset) => Result.Err(QuicError.TransportError {
-                    code: TransportErrorCode.new(TransportErrorCode.STREAM_STATE_ERROR),
-                    frame_type: 8_u64,
-                    reason: Text.from("STREAM after RESET"),
-                }),
+                    return Result.Err(QuicError.in_frame(TransportErrorCode.new(TransportErrorCode.FINAL_SIZE_ERROR), 8_u64, "final size changed")),
+                Result.Err(RecvError.ReceiveAfterReset) => return Result.Err(QuicError.in_frame(TransportErrorCode.new(TransportErrorCode.STREAM_STATE_ERROR), 8_u64, "STREAM after RESET")),
             }
         },
 
         QuicFrame.ResetStream { stream_id, error_code, final_size } => {
             let stream = find_or_create_recv(recv_streams, *stream_id, flow);
             stream.on_reset(*error_code, *final_size)
-                .map_err(|_| QuicError.TransportError {
-                    code: TransportErrorCode.new(TransportErrorCode.FINAL_SIZE_ERROR),
-                    frame_type: 4_u64,
-                    reason: Text.from("RESET_STREAM final_size mismatch"),
-                })
+                .map_err(|_| QuicError.in_frame(TransportErrorCode.new(TransportErrorCode.FINAL_SIZE_ERROR), 4_u64, "RESET_STREAM final_size mismatch"))?;
         },
 
         QuicFrame.StopSending { stream_id, error_code } => {
             // Peer asked us to stop sending on this stream → emit
             // RESET_STREAM in response with their error_code.
             if let Maybe.Some(ss) = find_send(send_streams, *stream_id) {
-                match ss.reset(*error_code) {
-                    Result.Ok(final_size) => {
-                        out.outbound_frames.push(QuicFrame.ResetStream {
-                            stream_id: *stream_id,
-                            error_code: *error_code,
-                            final_size: final_size,
-                        });
-                        Result.Ok(())
-                    },
-                    Result.Err(_) => Result.Ok(()),   // already reset/finished
+                if let Result.Ok(final_size) = ss.reset(*error_code) {
+                    out.outbound_frames.push(QuicFrame.ResetStream {
+                        stream_id: *stream_id,
+                        error_code: *error_code,
+                        final_size: final_size,
+                    });
                 }
-            } else { Result.Ok(()) }
+            }
         },
 
         QuicFrame.MaxData(limit) => {
             flow.on_peer_max_data(*limit);
-            Result.Ok(())
         },
         QuicFrame.MaxStreamData { stream_id, limit } => {
             if let Maybe.Some(ss) = find_send(send_streams, *stream_id) {
                 ss.on_max_stream_data(*limit);
             }
-            Result.Ok(())
         },
-        QuicFrame.MaxStreamsBidi(n) => { flow.on_peer_max_streams_bidi(*n); Result.Ok(()) },
-        QuicFrame.MaxStreamsUni(n)  => { flow.on_peer_max_streams_uni(*n); Result.Ok(()) },
+        QuicFrame.MaxStreamsBidi(n) => { flow.on_peer_max_streams_bidi(*n); },
+        QuicFrame.MaxStreamsUni(n)  => { flow.on_peer_max_streams_uni(*n); },
 
-        QuicFrame.DataBlocked(_)         => Result.Ok(()),   // diagnostic; could trigger MAX_DATA
-        QuicFrame.StreamDataBlocked {..} => Result.Ok(()),
-        QuicFrame.StreamsBlockedBidi(_)  => Result.Ok(()),
-        QuicFrame.StreamsBlockedUni(_)   => Result.Ok(()),
+        QuicFrame.DataBlocked(_)         => {},   // diagnostic; could trigger MAX_DATA
+        QuicFrame.StreamDataBlocked {..} => {},
+        QuicFrame.StreamsBlockedBidi(_)  => {},
+        QuicFrame.StreamsBlockedUni(_)   => {},
 
         QuicFrame.NewConnectionId { sequence_number, retire_prior_to, connection_id, stateless_reset_token } => {
             let cid = ConnectionId.from_bytes(connection_id.as_slice())
-                .map_err(|_| QuicError.TransportError {
-                    code: TransportErrorCode.new(TransportErrorCode.PROTOCOL_VIOLATION),
-                    frame_type: 24_u64,
-                    reason: Text.from("NEW_CONNECTION_ID bad length"),
-                })?;
+                .map_err(|_| QuicError.in_frame(TransportErrorCode.new(TransportErrorCode.PROTOCOL_VIOLATION), 24_u64, "NEW_CONNECTION_ID bad length"))?;
             out.new_cids.push(NewCid {
                 sequence_number: *sequence_number,
                 retire_prior_to: *retire_prior_to,
                 connection_id:   cid,
-                stateless_reset_token: stateless_reset_token.clone(),
+                stateless_reset_token: *stateless_reset_token,
             });
-            Result.Ok(())
         },
         QuicFrame.RetireConnectionId(seq) => {
             out.retired_cid_seqs.push(*seq);
-            Result.Ok(())
         },
 
         QuicFrame.PathChallenge(data) => {
             // Echo back as PATH_RESPONSE for path validation.
-            out.outbound_frames.push(QuicFrame.PathResponse(data.clone()));
-            Result.Ok(())
+            out.outbound_frames.push(QuicFrame.PathResponse(*data));
         },
-        QuicFrame.PathResponse(_) => Result.Ok(()),   // recorded by path validator externally
+        QuicFrame.PathResponse(_) => {},   // recorded by path validator externally
 
         QuicFrame.ConnectionCloseTransport { error_code, frame_type: _, reason } => {
             out.close_signal = Maybe.Some((*error_code, reason.clone(), false));
-            Result.Ok(())
         },
         QuicFrame.ConnectionCloseApplication { error_code, reason } => {
             out.close_signal = Maybe.Some((*error_code, reason.clone(), true));
-            Result.Ok(())
         },
 
         QuicFrame.HandshakeDone => {
             out.handshake_done = true;
-            Result.Ok(())
         },
 
-        QuicFrame.NewToken(_) => Result.Ok(()),   // caller stores externally (client-only frame)
+        QuicFrame.NewToken(_) => {},   // caller stores externally (client-only frame)
 
         QuicFrame.Datagram { data, with_length: _ } => {
             out.datagrams.push(data.clone());
-            Result.Ok(())
         },
-    }
+    };
+    Result.Ok(out)
 }
 
 // =============================================================================

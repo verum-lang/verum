@@ -75,6 +75,12 @@ public type QuicError is
     | InvalidTransportParameter(Text)
     | Closed;
 
+implement QuicError {
+    pub(in core.net.quic) fn in_frame(code: TransportErrorCode, frame_type: UInt64, reason: Text) -> QuicError {
+        QuicError.TransportError { code: code, frame_type: frame_type, reason: reason }
+    }
+}
+
 implement Display for TransportErrorCode {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         f.write_str(f"0x{self.code:x}".as_str())
