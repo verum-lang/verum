@@ -1044,9 +1044,9 @@ implement<T> Deque<T> {
             return true;
         }
         for i in range(0, self.len - 1) {
-            let a = self.get(i).expect("Deque: i in range(0, self.len) — get is_some");
-            let b = self.get(i + 1).expect("Deque: i+1 < self.len — get is_some by loop bound `range(0, self.len - 1)`");
-            if a > b {
+            let a = self.index(i);
+            let b = self.index(i + 1);
+            if a.cmp(b) is Ordering.Greater {
                 return false;
             }
         }
@@ -1059,8 +1059,8 @@ implement<T> Deque<T> {
             return true;
         }
         for i in range(0, self.len - 1) {
-            let a = self.get(i).expect("Deque: i in range(0, self.len) — get is_some");
-            let b = self.get(i + 1).expect("Deque: i+1 < self.len — get is_some by loop bound `range(0, self.len - 1)`");
+            let a = self.index(i);
+            let b = self.index(i + 1);
             if compare(a, b) is Ordering.Greater {
                 return false;
             }
@@ -1074,11 +1074,11 @@ implement<T> Deque<T> {
             return true;
         }
         for i in range(0, self.len - 1) {
-            let a = self.get(i).expect("Deque: i in range(0, self.len) — get is_some");
-            let b = self.get(i + 1).expect("Deque: i+1 < self.len — get is_some by loop bound `range(0, self.len - 1)`");
+            let a = self.index(i);
+            let b = self.index(i + 1);
             let ka: K = key(a);
             let kb: K = key(b);
-            if ka > kb {
+            if ka.cmp(&kb) is Ordering.Greater {
                 return false;
             }
         }
