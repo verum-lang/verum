@@ -1251,8 +1251,7 @@ implement<T> List<T> {
         // (ENCODE-1: `encode_string(field.name.as_bytes(), …)` →
         // `out.extend_from_slice(input)`).  Direct `slice[i].clone()`
         // reads the bounds-checked element value by index, which is
-        // provenance-agnostic — same defensive rationale as the `.get(i)`
-        // routing in `starts_with` / `ends_with` / `append` (slice.vr §B.2).
+        // independent of which owner supplied the slice.
         let n = slice.len();
         self.reserve(n);
         let mut i: Int = 0;
@@ -1274,78 +1273,54 @@ implement<T> List<T> {
     /// let merged = xs.concat(ys).concat(zs);   // chains
     /// ```
     ///
-    /// Cost: O(len(other)) pushes into `self`'s (reserved) backing —
-    /// `self` is moved through, so no copy of the receiver is made.
     public fn concat(mut self, mut other: List<T>) -> List<T> {
-        self.reserve(other.len());
         self.append(&mut other);
         self
     }
 
-    /// Append all elements from another list, leaving the other list empty.
+    /// Append the elements of `other` in order. Its allocated capacity is retained.
     public fn append(&mut self, other: &mut List<T>) {
-        // Safe-operation append — same rationale as get_mut /
-        // pop_front / split_off / try_push: raw `ptr_read(other.ptr
-        // .offset(i))` returned bytes from the backing heap object's
-        // ObjectHeader because codegen resolves `other.ptr` to the
-        // heap-object start (not past `OBJECT_HEADER_SIZE`). Read via
-        // the runtime-intercepted `other.get(i)` and push.
-        let n = other.len();
-        let mut i: Int = 0;
-        while i < n {
-            match other.get(i) {
-                Maybe.Some(item) => self.push(item),
-                Maybe.None => break,
+        let count = other.len;
+        if count == 0 { return; }
+        let offset = self.len;
+        self.reserve(count);
+        // Both lists are exclusive. All slots fit before any owner is moved.
+        // The old prefix of self and the allocation of other stay in place.
+        unsafe {
+            let mut i = 0;
+            while i < count {
+                list_storage_write(self, offset + i, list_storage_read(other, i));
+                i += 1;
             }
-            i = i + 1;
+            other.len = 0;
+            self.len = offset + count;
         }
-        other.clear();
     }
 
-    // =========================================================================
-    // Drain
-    // =========================================================================
+    fn take_range(&mut self, start: Int, end: Int) -> List<T> {
+        let length = self.len;
+        assert(start >= 0 && start <= end && end <= length, "list range out of bounds");
+        let count = end - start;
+        if count == 0 { return List.new(); }
+        let mut taken: List<T> = List.with_capacity(count);
+        unsafe {
+            let mut i = start;
+            while i < end {
+                taken.push(list_storage_read(self, i));
+                i += 1;
+            }
+            if end < length {
+                list_storage_move(self, end, start, length - end);
+            }
+            self.len = length - count;
+        }
+        taken
+    }
 
-    // Remove && return range as iterator.
+    /// Remove a half-open range and return its elements in source order.
     public fn drain(&mut self, start: Int, end: Int) -> Drain<T> {
-        assert(start >= 0 && start <= end && end <= self.len,
-               "drain range out of bounds");
-
-        // Copy the range out, then close the gap. Both halves go through
-        // the intercept-routed accessors (`get` / `set` / `truncate`);
-        // see the note on `Drain<T>` for why the range is extracted here
-        // rather than lazily from the iterator's `Drop`.
-        let width = end - start;
-        let mut taken: List<T> = List.with_capacity(width);
-        let mut i = start;
-        while i < end {
-            match self.get(i) {
-                Maybe.Some(v) => { taken.push(v); }
-                Maybe.None => {}
-            }
-            i = i + 1;
-        }
-
-        if width > 0 {
-            let old_len = self.len;
-            let mut write = start;
-            let mut read = end;
-            while read < old_len {
-                match self.get(read) {
-                    Maybe.Some(v) => { self.set(write, v); }
-                    Maybe.None => {}
-                }
-                write = write + 1;
-                read = read + 1;
-            }
-            self.truncate(old_len - width);
-        }
-
-        Drain {
-            items: taken,
-            front: 0,
-            back: width,
-        }
+        let items = self.take_range(start, end);
+        Drain { remaining: items.into_iter() }
     }
 
     // =========================================================================
@@ -1833,26 +1808,8 @@ implement<T> List<T> {
     /// Split the list at the given index, returning the tail.
     /// The original list is truncated to `at`.
     public fn split_off(&mut self, at: Int) -> List<T> {
-        // Safe-operation split_off; same rationale as `pop_front` —
-        // the raw `self.ptr.offset(i)` read assumed ptr points past
-        // the heap-object header, but codegen resolves ptr to header
-        // start. `self.get(i)` is intercept-routed through the
-        // canonical layout and returns the element value correctly.
-        // See audit.md §E.
-        let n = self.len();
-        assert(at <= n, "split_off index out of bounds");
-        let tail_len = n - at;
-        let mut tail: List<T> = List.with_capacity(tail_len);
-        let mut i: Int = at;
-        while i < n {
-            match self.get(i) {
-                Maybe.Some(item) => tail.push(item),
-                Maybe.None => return tail,
-            }
-            i = i + 1;
-        }
-        self.truncate(at);
-        tail
+        let end = self.len;
+        self.take_range(at, end)
     }
 
     /// Partition elements by predicate into (matching, non-matching).
@@ -2968,8 +2925,7 @@ implement<T: PartialEq> PartialEq for List<T> {
         // (not past `OBJECT_HEADER_SIZE`), so the raw form compared
         // ObjectHeader bytes and returned `false` for EVERY non-empty list
         // (LISTEQ-1: `assert_eq([1,2,3], [1,2,3])` failed; empty lists, which
-        // skip the loop, were the only ones that compared equal).  Same
-        // defensive `.get(i)` rationale as `append` / slice.vr §B.2.
+        // skip the loop, were the only ones that compared equal).
         let n = self.len;
         let mut i: Int = 0;
         while i < n {
@@ -3341,64 +3297,22 @@ implement<T> Drop for IntoList<T> {
     }
 }
 
-// Drain iterator.
-//
-// The iterator OWNS the elements it yields; `drain` extracts them and
-// closes the gap before returning (see `List.drain`). It deliberately
-// does not park a `&mut List<T>` in the record and close the gap from
-// `Drop`, for two independent reasons:
-//
-//   * A `&mut List<T>` held in a record field does not survive at
-//     Tier-0. Reading it back yields null whenever the receiver came
-//     from a field path — `self.retired.drain(0, self.retired.len())`
-//     in `core/mem/hazard.vr` faulted on the first `self.list.ptr`.
-//   * Elements were read with `ptr_read(self.list.ptr.offset(i))`, and
-//     `self.ptr` resolves to the start of the backing heap object
-//     rather than past `OBJECT_HEADER_SIZE`, so that yielded header
-//     bytes instead of elements — silently, with no fault. Same defect
-//     class as `get_mut` / `binary_search` / `pop_front` / `split_off`,
-//     all of which now route through the intercepted accessors.
-//
-// Observable semantics are unchanged: the range leaves the list and the
-// iterator yields exactly those elements, from either end.
-public type Drain<T> is {
-    items: List<T>,
-    front: Int,
-    back: Int,
-};
+/// An owning iterator over the elements removed by `List.drain`.
+public type Drain<T> is { remaining: IntoList<T> };
 
 implement<T> Iterator for Drain<T> {
     type Item = T;
 
-    fn next(&mut self) -> Maybe<T> {
-        if self.front >= self.back {
-            return Maybe.None;
-        }
-        let item = self.items.get(self.front);
-        self.front = self.front + 1;
-        item
-    }
-
-    fn size_hint(&self) -> (Int, Maybe<Int>) {
-        let remaining = self.back - self.front;
-        (remaining, Maybe.Some(remaining))
-    }
+    fn next(&mut self) -> Maybe<T> { self.remaining.next() }
+    fn size_hint(&self) -> (Int, Maybe<Int>) { self.remaining.size_hint() }
 }
 
 implement<T> DoubleEndedIterator for Drain<T> {
-    fn next_back(&mut self) -> Maybe<T> {
-        if self.front >= self.back {
-            return Maybe.None;
-        }
-        self.back = self.back - 1;
-        self.items.get(self.back)
-    }
+    fn next_back(&mut self) -> Maybe<T> { self.remaining.next_back() }
 }
 
 implement<T> ExactSizeIterator for Drain<T> {
-    fn len(&self) -> Int {
-        self.back - self.front
-    }
+    fn len(&self) -> Int { self.remaining.len() }
 }
 
 implement<T> IntoIterator for Drain<T> {

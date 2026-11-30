@@ -42,7 +42,7 @@ fn reassembled_messages_require_their_own_encryption_level() {
             ("base/result.vr", "Result<T,E>.unwrap"),
             ("base/memory.vr", "replace"),
             ("intrinsics/platform.vr", "target_is_little_endian"),
-            ("collections/list.vr", "List<T>.insert List<T>.remove List<T>.split_off List<T>.extend_from_slice List<T>.as_ptr List<T>.raw_data_offset"),
+            ("collections/list.vr", "List<T>.insert List<T>.remove List<T>.split_off List<T>.take_range List<T>.extend_from_slice List<T>.as_ptr List<T>.raw_data_offset"),
         ],
     );
     joined_task::check_both_images(

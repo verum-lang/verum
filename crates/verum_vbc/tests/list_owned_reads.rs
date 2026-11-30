@@ -54,11 +54,39 @@ fn owned_reads_survive_mutation_and_destruction_in_either_order() {
 
 #[test]
 fn front_removal_moves_the_owner_out_of_its_slot() {
-    let module = list_storage::compile(list_storage::FRONT_TRANSFER, false);
+    assert_source_and_wire(list_storage::FRONT_TRANSFER, "probe");
+}
+
+#[test]
+fn ranges_preserve_owners_destructors_and_packed_storage() {
+    assert_source_and_wire(list_storage::RANGE_TRANSFER, "core.collections.tests.list_range_transfer.main");
+}
+
+#[test]
+fn invalid_ranges_fail_at_the_list_boundary() {
+    let module = list_storage::compile(r#"
+        fn negative_split() { let mut xs: List<Int> = [7]; xs.split_off(-1); }
+        fn reversed_range() { let mut xs: List<Int> = [7]; xs.drain(1, 0); }
+        fn past_end() { let mut xs: List<Int> = [7]; xs.drain(0, 2); }
+    "#, false);
     let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
     let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
     for image in [module, decoded] {
-        let entry = image.find_function_by_name("probe").unwrap();
+        let image = Arc::new(image);
+        for name in ["negative_split", "reversed_range", "past_end"] {
+            let entry = image.find_function_by_name(name).unwrap();
+            let error = Interpreter::new(image.clone()).execute_function(entry).unwrap_err();
+            assert!(error.to_string().contains("list range out of bounds"), "{name}: {error}");
+        }
+    }
+}
+
+fn assert_source_and_wire(source: &str, entry_name: &str) {
+    let module = list_storage::compile(source, false);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [module, decoded] {
+        let entry = image.find_function_by_name(entry_name).unwrap();
         let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
         vm.run_global_ctors().unwrap();
         assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));

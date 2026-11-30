@@ -13,7 +13,7 @@ net/quic/stream_sm/recv.vr RecvState QuicRecvError Run RecvStream RecvStream.on_
 net/quic/stream_sm/send.vr SendState QuicSendError SendStream SendStream.reset SendStream.on_max_stream_data mount:List
 base/mod.vr Drop Clone PartialEq
 net/quic/frame.vr QuicFrame.crypto_at QuicFrame.acknowledgment QuicFrame.is_ack_eliciting AckRange.first AckRange.last AckRange.contains AckRange.single AckRange.join_if_touching QuicFrame AckRange EcnCounts mount:AckRanges mount:List
-collections/list.vr List<T>.append List<T>.split_off List<T>.remove List<T>.pop_front List<T>.get_mut List<T>.swap_remove List<T>.from_slice List<T>.extend_from_slice List<T>.insert IntoList IntoIterator@List<T>.into_iter Iterator@IntoList<T>.next List<T>.into_iter ListIntoIter Iterator@ListIntoIter<T>.next Drop@ListIntoIter<T>.drop
+collections/list.vr List<T>.append List<T>.split_off List<T>.take_range List<T>.reserve List<T>.remove List<T>.pop_front List<T>.get_mut List<T>.swap_remove List<T>.from_slice List<T>.extend_from_slice List<T>.insert IntoList IntoIterator@List<T>.into_iter Iterator@IntoList<T>.next List<T>.into_iter ListIntoIter Iterator@ListIntoIter<T>.next Drop@ListIntoIter<T>.drop
 net/quic/connection_id.vr ConnectionId ConnectionId.from_bytes MAX_CID_LEN ConnectionIdError
 base/maybe.vr Maybe<T>.unwrap Maybe<T>.is_none Maybe<T>.is_some Maybe<T>.unwrap_or_else
 base/result.vr Result<T,E>.unwrap

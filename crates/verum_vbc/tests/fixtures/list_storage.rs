@@ -54,6 +54,8 @@ pub const LIST_RAW_POINTERS: &str = r#"
 "#;
 pub const RETAIN_OWNERSHIP: &str =
     include_str!("../../../../core-tests/collections/list/retain_ownership_test.vr");
+pub const RANGE_TRANSFER: &str =
+    include_str!("../../../../core-tests/collections/list/range_transfer_test.vr");
 pub const FRONT_TRANSFER: &str = r#"
     mount core.base.protocols.Drop;
     static mut RETIRED: Int = 0;
@@ -116,6 +118,7 @@ fn named_type(ty: &verum_ast::Type, name: &str) -> bool {
 struct ClientMethods {
     clone: bool,
     retain: bool,
+    transfer_range: bool,
     slice_parts: bool,
 }
 
@@ -125,6 +128,7 @@ impl Visitor for ClientMethods {
             match method.name.as_str() {
                 "clone" => self.clone = true,
                 "retain" | "retain_mut" => self.retain = true,
+                "append" | "split_off" | "drain" => self.transfer_range = true,
                 "split_first" | "split_last" | "as_mut_slice" | "checked_as_slice"
                 | "checked_as_mut_slice" | "checked_split_first" | "checked_split_last" => {
                     self.slice_parts = true;
@@ -302,6 +306,18 @@ pub fn source_module_with_dependencies(
     let mut collections = parse(include_str!("../../../../core/collections/mod.vr"));
     collections.items.retain(is_header);
     let platform = selected_stdlib::source_unit("intrinsics/platform.vr", "target_is_little_endian", files.next().unwrap() as usize);
+    let range_units = client.transfer_range.then(|| [
+        selected_stdlib::source_unit("base/iterator.vr", concat!(
+            "Iterator Iterator#next Iterator#size_hint IntoIterator IntoIterator#into_iter ",
+            "DoubleEndedIterator DoubleEndedIterator#next_back ExactSizeIterator ExactSizeIterator#len"
+        ), files.next().unwrap() as usize),
+        selected_stdlib::source_unit("collections/list.vr", concat!(
+            "List<T>.append List<T>.split_off List<T>.drain List<T>.take_range Drain IntoList ",
+            "IntoIterator@List<T>.into_iter Iterator@IntoList<T>.next Iterator@IntoList<T>.size_hint ",
+            "DoubleEndedIterator@IntoList<T>.next_back ExactSizeIterator@IntoList<T>.len Drop@IntoList<T>.drop ",
+            "Iterator@Drain<T>.next Iterator@Drain<T>.size_hint DoubleEndedIterator@Drain<T>.next_back ExactSizeIterator@Drain<T>.len"
+        ), files.next().unwrap() as usize),
+    ]);
     let dependencies: verum_common::List<_> = dependencies.iter().map(|(path, symbols)| {
         selected_stdlib::source_unit(path, symbols, files.next().unwrap() as usize)
     }).collect();
@@ -319,6 +335,7 @@ pub fn source_module_with_dependencies(
         &core,
     ]
     .into_iter()
+    .chain(range_units.iter().flatten())
     .chain(dependencies.iter())
     .chain(std::iter::once(&ast))
     .collect();

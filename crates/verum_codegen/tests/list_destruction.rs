@@ -43,6 +43,14 @@ fn lists_release_their_elements_once_in_reverse_order_after_wire_reload() {
 }
 
 #[test]
+fn moving_list_ranges_preserves_affine_cleanup_in_the_native_program() {
+    let module = list_storage::source_module(list_storage::RANGE_TRANSFER, false);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    source_image::run_module(wire, |_| {});
+}
+
+#[test]
 fn a_record_with_a_bootstrap_list_retires_its_declared_elements() {
     let source = r#"
         mount core.base.protocols.Drop;

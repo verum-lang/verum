@@ -1,0 +1,73 @@
+module core.collections.tests.list_range_transfer;
+
+mount core.collections.list.List;
+mount core.base.protocols.Drop;
+
+static mut RETIRED: Int = 0;
+
+type affine Ticket is { digit: Int };
+
+implement Drop for Ticket {
+    fn drop(&mut self) {
+        unsafe { RETIRED = RETIRED * 10 + self.digit; }
+    }
+}
+
+@test
+fn affine_ranges_keep_one_owner() {
+    unsafe { RETIRED = 0; }
+    let mut items: List<Ticket> = List.new();
+    items.push(Ticket { digit: 1 });
+    {
+        let mut more: List<Ticket> = List.with_capacity(5);
+        let mut digit = 2;
+        while digit <= 6 {
+            more.push(Ticket { digit: digit });
+            digit += 1;
+        }
+        let capacity = more.capacity();
+        items.append(&mut more);
+        assert(more.is_empty() && more.capacity() == capacity);
+        assert(items.len() == 6 && items[0].digit == 1 && items[5].digit == 6);
+    }
+    assert(unsafe { RETIRED == 0 });
+    {
+        let suffix = items.split_off(5);
+        assert(suffix.len() == 1 && suffix[0].digit == 6);
+    }
+    assert(unsafe { RETIRED == 6 });
+    {
+        let mut removed = items.drain(1, 4);
+        assert(items.len() == 2 && items[0].digit == 1 && items[1].digit == 5);
+        assert(removed.len() == 3);
+        { let first = removed.next(); }
+        assert(unsafe { RETIRED == 62 });
+        { let last = removed.next_back(); }
+        assert(unsafe { RETIRED == 624 });
+        assert(removed.len() == 1);
+    }
+    assert(unsafe { RETIRED == 6243 });
+    { let first = items.pop_front(); }
+    { let last = items.pop_front(); }
+    assert(unsafe { RETIRED == 624315 });
+}
+
+@test
+fn packed_range_boundaries_preserve_bytes() {
+    let mut items: List<Byte> = [0_u8, 200_u8, 255_u8];
+    let mut all = items.split_off(0);
+    assert(items.is_empty() && all.len() == 3);
+    items.append(&mut all);
+    assert(all.is_empty() && items[0] == 0_u8 && items[1] == 200_u8 && items[2] == 255_u8);
+    let empty = items.split_off(3);
+    assert(empty.is_empty());
+    let mut unchanged = items.drain(1, 1);
+    assert(unchanged.len() == 0 && unchanged.next() is Maybe.None && unchanged.next_back() is Maybe.None);
+    assert(items.len() == 3 && items[1] == 200_u8);
+}
+
+fn main() -> Int {
+    affine_ranges_keep_one_owner();
+    packed_range_boundaries_preserve_bytes();
+    73
+}
