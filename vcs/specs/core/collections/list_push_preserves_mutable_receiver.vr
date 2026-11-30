@@ -1,0 +1,41 @@
+// @test: run
+// @tier: all
+// @level: L2
+// @expected-exit: 0
+// @description: Building a list preserves an independent mutable protocol receiver and stores borrowed elements intact.
+
+module list_receiver_client;
+
+mount core.collections.list.List;
+
+type Gauge is protocol {
+    fn set(&mut self, n: Int);
+    fn get(&self) -> Int;
+};
+type Dial is { reading: Int };
+implement Gauge for Dial {
+    fn set(&mut self, n: Int) { self.reading = n; }
+    fn get(&self) -> Int { self.reading }
+}
+
+fn update(target: &mut dyn Gauge, n: Int) -> Int {
+    let offsets: List<Int> = [n, n + 4];
+    target.set(n);
+    assert_eq(offsets[0] + 0, n);
+    assert_eq(offsets[1] + 0, n + 4);
+    target.get()
+}
+
+fn appended_reference(source: &Int) -> Int {
+    let items: List<&Int> = [source];
+    *items[0]
+}
+
+fn main() -> Int {
+    let mut counter = Dial { reading: 4 };
+    assert_eq(update(&mut counter, 19), 19);
+    assert_eq(counter.reading + 0, 19);
+    let value = 51;
+    assert_eq(appended_reference(&value), 51);
+    0
+}
