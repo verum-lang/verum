@@ -1,0 +1,126 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: quic, coalescing, aead, padding
+// @expected-exit: 0
+
+module protected_coalesced_datagram;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.net.quic.connection_id.ConnectionId;
+mount core.net.quic.frame.QuicFrame;
+mount core.net.quic.connection_sm.aead.QuicSpaceKeys;
+mount core.net.quic.connection_sm.coalesce.{CoalescedPacket, CoalescePlan, CoalesceError, assemble};
+mount core.net.quic.connection_sm.rx.{InboundPacket, parse_long_packet, parse_short_packet};
+mount core.net.quic.connection_sm.keys.derive_space_keys;
+mount core.net.quic.crypto.initial.derive_initial_secrets;
+mount core.net.tls13.cipher_suite.{HashKind, AeadKind};
+mount core.net.tls13.keyschedule.schedule.{HandshakeSecret, MasterSecret};
+
+fn cid() -> ConnectionId {
+    let bytes: [Byte; 4] = [1_u8, 2_u8, 3_u8, 4_u8];
+    match ConnectionId.from_bytes(&bytes) { Result.Ok(id) => id, Result.Err(_) => panic("CID") }
+}
+
+fn initial_keys() -> QuicSpaceKeys {
+    let id = cid();
+    let secrets = match derive_initial_secrets(id.as_slice()) { Result.Ok(s) => s, Result.Err(_) => panic("initial") };
+    match secrets.client_packet_keys() { Result.Ok(keys) => keys, Result.Err(_) => panic("initial keys") }
+}
+
+fn application_keys() -> QuicSpaceKeys {
+    let salt: [Byte; 32] = [0x61_u8; 32];
+    let exchange: [Byte; 32] = [0x23_u8; 32];
+    let transcript: [Byte; 32] = [0x52_u8; 32];
+    let hs = match HandshakeSecret.derive(HashKind.Sha256, &salt, &exchange) {
+        Result.Ok(value) => value, Result.Err(_) => panic("handshake"),
+    };
+    let input = match hs.to_master_input() { Result.Ok(value) => value, Result.Err(_) => panic("master input") };
+    let master = match MasterSecret.derive(HashKind.Sha256, input.as_slice()) {
+        Result.Ok(value) => value, Result.Err(_) => panic("master"),
+    };
+    let traffic = match master.client_traffic(&transcript) {
+        Result.Ok(value) => value, Result.Err(_) => panic("client application traffic"),
+    };
+    match derive_space_keys(&traffic, &AeadKind.Aes128Gcm) {
+        Result.Ok(keys) => keys, Result.Err(_) => panic("application keys"),
+    }
+}
+
+fn ping_and_padding(bytes: &[Byte], min_size: Int) -> Bool {
+    if bytes.len() < min_size || bytes[0] != 1_u8 { return false; }
+    let mut i = 1;
+    while i < bytes.len() { if bytes[i] != 0_u8 { return false; } i = i + 1; }
+    true
+}
+
+fn initial() -> CoalescedPacket {
+    CoalescedPacket.initial([QuicFrame.PingFrame], 5_u64, Maybe.None, [], initial_keys())
+}
+
+fn one_rtt() -> CoalescedPacket {
+    CoalescedPacket.one_rtt([QuicFrame.PingFrame], 5_u64, Maybe.None, application_keys(), false, true)
+}
+
+fn probe_protected_short_tail() -> Int {
+    let plan = CoalescePlan.new(1_u32, cid(), ConnectionId.empty(), [initial(), one_rtt()], 1200);
+    let wire = match assemble(&plan) { Result.Ok(bytes) => bytes, Result.Err(_) => return 0 };
+    if wire.len() != 1200 { return 0; }
+    let initial_key = initial_keys();
+    let first = match parse_long_packet(wire.as_slice(), &initial_key, Maybe.None) {
+        Result.Ok(InboundPacket.Long(packet)) => packet, _ => return 0,
+    };
+    let offset = first.consumed();
+    if first.packet_number() != 5_u64 || !ping_and_padding(first.payload(), 1) { return 0; }
+    let tail = &wire.as_slice()[offset..];
+    let app_key = application_keys();
+    let last = match parse_short_packet(tail, 4, &app_key, Maybe.None) {
+        Result.Ok(InboundPacket.Short(packet)) => packet, _ => return 0,
+    };
+    if last.packet_number() != 5_u64 || offset + last.consumed() != wire.len() { return 0; }
+    if !ping_and_padding(last.payload(), 1100) { return 0; }
+    if parse_short_packet(tail, 4, &initial_key, Maybe.None) is Result.Ok(_) { return 0; }
+    1
+}
+
+fn probe_protected_long_tail() -> Int {
+    let plan = CoalescePlan.new(1_u32, cid(), ConnectionId.empty(), [initial()], 1200);
+    let wire = match assemble(&plan) { Result.Ok(bytes) => bytes, Result.Err(_) => return 0 };
+    let key = initial_keys();
+    let parsed = match parse_long_packet(wire.as_slice(), &key, Maybe.None) {
+        Result.Ok(InboundPacket.Long(packet)) => packet, _ => return 0,
+    };
+    if parsed.consumed() == 1200 && wire.len() == 1200 && ping_and_padding(parsed.payload(), 1100) { 1 } else { 0 }
+}
+
+fn authenticated_length(minimum: Int, expected: Int) -> Bool {
+    let packet = CoalescedPacket.initial([QuicFrame.PingFrame], minimum as UInt64, Maybe.None, [], initial_keys());
+    let plan = CoalescePlan.new(1_u32, cid(), ConnectionId.empty(), [packet], minimum);
+    let wire = match assemble(&plan) { Result.Ok(bytes) => bytes, Result.Err(_) => return false };
+    let key = initial_keys();
+    let received = match parse_long_packet(wire.as_slice(), &key, Maybe.None) {
+        Result.Ok(InboundPacket.Long(item)) => item, _ => return false,
+    };
+    wire.len() == expected && received.consumed() == expected && ping_and_padding(received.payload(), 1)
+}
+
+fn probe_length_varint_boundary() -> Int {
+    // At Length = 64 the wire header gains a second byte.
+    if authenticated_length(76, 76) && authenticated_length(77, 78) && authenticated_length(78, 78) { 1 } else { 0 }
+}
+
+fn probe_invalid_plans() -> Int {
+    let empty = CoalescePlan.new(1_u32, cid(), ConnectionId.empty(), [], 1200);
+    if !(assemble(&empty) is Result.Err(CoalesceError.InvalidDatagramSize)) { return 0; }
+    let too_large = CoalescePlan.new(1_u32, cid(), ConnectionId.empty(), [], 65528);
+    if !(assemble(&too_large) is Result.Err(CoalesceError.InvalidDatagramSize)) { return 0; }
+    let order = CoalescePlan.new(1_u32, cid(), ConnectionId.empty(), [one_rtt(), initial()], 0);
+    if assemble(&order) is Result.Err(CoalesceError.ShortHeaderNotLast) { 1 } else { 0 }
+}
+
+fn main() {
+    assert_eq(probe_protected_long_tail(), 1);
+    assert_eq(probe_protected_short_tail(), 1);
+    assert_eq(probe_length_varint_boundary(), 1);
+    assert_eq(probe_invalid_plans(), 1);
+}

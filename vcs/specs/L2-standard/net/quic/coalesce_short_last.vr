@@ -28,37 +28,25 @@ mount core.collections.List;
 mount core.net.quic.connection_sm.coalesce.{
     CoalescedPacket, CoalescePlan, CoalesceError, assemble,
 };
-mount core.net.quic.connection_sm.mod.{QuicSpaceKeys};
+mount core.net.quic.connection_sm.aead.QuicSpaceKeys;
 mount core.net.quic.connection_id.{ConnectionId};
-mount core.net.quic.crypto.header_protection.{HpKey};
+mount core.net.quic.crypto.initial.derive_initial_secrets;
 
 fn stub_keys() -> QuicSpaceKeys {
-    QuicSpaceKeys {
-        aead_key: [],
-        aead_iv:  [0_u8; 12],
-        hp_key:   HpKey.AesEcb128([0_u8; 16]),
-    }
+    let dcid: [Byte; 4] = [1_u8, 2_u8, 3_u8, 4_u8];
+    derive_initial_secrets(&dcid).unwrap().client_packet_keys().unwrap()
 }
 
 fn mk_initial() -> CoalescedPacket {
-    CoalescedPacket.InitialPkt {
-        frames: [], pn: 0_u64, pn_len: 1_u8, largest_acked: None,
-        token: [], keys: stub_keys(),
-    }
+    CoalescedPacket.initial([], 0_u64, None, [], stub_keys())
 }
 
 fn mk_handshake() -> CoalescedPacket {
-    CoalescedPacket.HandshakePkt {
-        frames: [], pn: 0_u64, pn_len: 1_u8, largest_acked: None,
-        keys: stub_keys(),
-    }
+    CoalescedPacket.handshake([], 0_u64, None, stub_keys())
 }
 
 fn mk_onertt(pn: UInt64) -> CoalescedPacket {
-    CoalescedPacket.OneRttPkt {
-        frames: [], pn: pn, pn_len: 1_u8, largest_acked: None,
-        keys: stub_keys(), spin_bit: false, key_phase: false,
-    }
+    CoalescedPacket.one_rtt([], pn, None, stub_keys(), false, false)
 }
 
 fn assemble_verdict(plan: &CoalescePlan) -> Text {
@@ -72,38 +60,23 @@ fn assemble_verdict(plan: &CoalescePlan) -> Text {
 
 fn short_before_long_is_rejected() {
     // [OneRtt, Handshake] — OneRtt is first, not last → ShortHeaderNotLast.
-    let plan = CoalescePlan {
-        version: 0x00000001_u32,
-        dcid:    ConnectionId.empty(),
-        scid:    ConnectionId.empty(),
-        packets: [mk_onertt(0_u64), mk_handshake()],
-        pad_to:  0,
-    };
+    let plan = CoalescePlan.new(0x00000001_u32, ConnectionId.empty(), ConnectionId.empty(),
+        [mk_onertt(0_u64), mk_handshake()], 0);
     assert(assemble_verdict(&plan) == f"ShortHeaderNotLast");
 }
 
 fn short_in_middle_of_three_is_rejected() {
     // [Initial, OneRtt, Handshake] — OneRtt in middle → ShortHeaderNotLast.
-    let plan = CoalescePlan {
-        version: 0x00000001_u32,
-        dcid:    ConnectionId.empty(),
-        scid:    ConnectionId.empty(),
-        packets: [mk_initial(), mk_onertt(0_u64), mk_handshake()],
-        pad_to:  0,
-    };
+    let plan = CoalescePlan.new(0x00000001_u32, ConnectionId.empty(), ConnectionId.empty(),
+        [mk_initial(), mk_onertt(0_u64), mk_handshake()], 0);
     assert(assemble_verdict(&plan) == f"ShortHeaderNotLast");
 }
 
 fn short_at_end_after_longs_does_not_trip_short_last() {
     // [Initial, Handshake, OneRtt] — canonical first flight on retry
     // path; OneRtt at the tail satisfies §12.2.
-    let plan = CoalescePlan {
-        version: 0x00000001_u32,
-        dcid:    ConnectionId.empty(),
-        scid:    ConnectionId.empty(),
-        packets: [mk_initial(), mk_handshake(), mk_onertt(0_u64)],
-        pad_to:  0,
-    };
+    let plan = CoalescePlan.new(0x00000001_u32, ConnectionId.empty(), ConnectionId.empty(),
+        [mk_initial(), mk_handshake(), mk_onertt(0_u64)], 0);
     let v = assemble_verdict(&plan);
     // assemble may still fail on the stub_keys empty-key path, but NOT
     // with ShortHeaderNotLast.
@@ -113,13 +86,8 @@ fn short_at_end_after_longs_does_not_trip_short_last() {
 
 fn only_longs_pass_short_header_check() {
     // [Initial, Handshake] — no short header at all.
-    let plan = CoalescePlan {
-        version: 0x00000001_u32,
-        dcid:    ConnectionId.empty(),
-        scid:    ConnectionId.empty(),
-        packets: [mk_initial(), mk_handshake()],
-        pad_to:  0,
-    };
+    let plan = CoalescePlan.new(0x00000001_u32, ConnectionId.empty(), ConnectionId.empty(),
+        [mk_initial(), mk_handshake()], 0);
     let v = assemble_verdict(&plan);
     assert(v != f"ShortHeaderNotLast");
     assert(v != f"MultipleShortHeaders");
@@ -128,13 +96,8 @@ fn only_longs_pass_short_header_check() {
 fn two_shorts_remains_multiple_short_headers() {
     // Sanity regression for the existing MultipleShortHeaders case —
     // ensure the ShortHeaderNotLast path doesn't silently swallow it.
-    let plan = CoalescePlan {
-        version: 0x00000001_u32,
-        dcid:    ConnectionId.empty(),
-        scid:    ConnectionId.empty(),
-        packets: [mk_onertt(0_u64), mk_onertt(1_u64)],
-        pad_to:  0,
-    };
+    let plan = CoalescePlan.new(0x00000001_u32, ConnectionId.empty(), ConnectionId.empty(),
+        [mk_onertt(0_u64), mk_onertt(1_u64)], 0);
     assert(assemble_verdict(&plan) == f"MultipleShortHeaders");
 }
 
