@@ -1,0 +1,57 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: encoding, json, hexadecimal
+// @expected-exit: 0
+
+module encoding_value_conversion;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.encoding.json.{JsonValue, parse_strict};
+mount core.encoding.value.{Value, ConvertError, from_json, to_json, to_json_lossy};
+
+fn probe_nested_object() -> Int {
+    let text = "{\"items\":[3,{\"café\":\"茶\"}],\"zero\":0}";
+    let json = match parse_strict(&text, 256) { Result.Ok(value) => value, Result.Err(_) => return 0 };
+    let value = from_json(&json);
+    let round = match to_json(&value) { Result.Ok(val) => val, Result.Err(_) => return 0 };
+    let object = match round { JsonValue.JsonObject(entries) => entries, _ => return 0 };
+    if object.len() != 2 || !(object.get("zero") is Maybe.Some(JsonValue.JsonInt(0))) { return 0; }
+    let items = match object.get("items") { Maybe.Some(JsonValue.JsonArray(items)) => items, _ => return 0 };
+    if items.len() != 2 || !(items[0] is JsonValue.JsonInt(3)) { return 0; }
+    let nested = match &items[1] { JsonValue.JsonObject(entries) => entries, _ => return 0 };
+    match nested.get("café") { Maybe.Some(JsonValue.JsonString(label)) if label == "茶" => 1, _ => 0 }
+}
+
+fn renders(value: &Value, expected: Text) -> Bool {
+    match to_json_lossy(value) {
+        JsonValue.JsonString(text) => text == expected,
+        _ => false,
+    }
+}
+
+fn probe_binary_conversions() -> Int {
+    let bytes = Value.bytes([0_u8, 15_u8, 160_u8, 255_u8]);
+    if !(to_json(&bytes) is Result.Err(ConvertError.CeUnsupportedVariant(_))) { return 0; }
+    if !renders(&bytes, "bytes:000fa0ff") || !renders(&Value.bytes([]), "bytes:") { return 0; }
+    let ext = Value.extension(-7, [1_u8, 254_u8]);
+    if !(to_json(&ext) is Result.Err(ConvertError.CeExtensionUnsupported(-7))) { return 0; }
+    if renders(&ext, "ext(-7):01fe") { 1 } else { 0 }
+}
+
+fn probe_fixed_width_values() -> Int {
+    let words: List<Byte> = [0_u8, 1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8,
+                             8_u8, 9_u8, 10_u8, 11_u8, 12_u8, 13_u8, 14_u8, 255_u8];
+    let uuid = match Value.uuid(words) { Maybe.Some(id) => id, Maybe.None => return 0 };
+    let decimal = match Value.decimal128(words) { Maybe.Some(number) => number, Maybe.None => return 0 };
+    if !(Value.uuid([0_u8]) is Maybe.None) || !(Value.decimal128([]) is Maybe.None) { return 0; }
+    if !(to_json(&decimal) is Result.Err(ConvertError.CeUnsupportedVariant(_))) { return 0; }
+    if !renders(&uuid, "uuid:000102030405060708090a0b0c0d0eff") { return 0; }
+    if renders(&decimal, "decimal:000102030405060708090a0b0c0d0eff") { 1 } else { 0 }
+}
+
+fn main() {
+    assert_eq(probe_nested_object(), 1);
+    assert_eq(probe_binary_conversions(), 1);
+    assert_eq(probe_fixed_width_values(), 1);
+}
