@@ -309,17 +309,17 @@ implement Data {
     // =========================================================================
 
     /// Get field by key, returns Maybe.None if not an object or key doesn't exist
-    fn get(&self, key: Text) -> Maybe<&Data> {
+    public fn get(&self, key: Text) -> Maybe<&Data> {
         match self {
-            Data.Object(ref obj) => obj.get(&key),
+            Data.Object(obj) => obj.get_ref_by_owned_key(key),
             _ => Maybe.None,
         }
     }
 
     /// Get mutable field by key
-    fn get_mut(&mut self, key: Text) -> Maybe<&mut Data> {
+    public fn get_mut(&mut self, key: Text) -> Maybe<&mut Data> {
         match self {
-            Data.Object(ref mut obj) => obj.get_mut(&key),
+            Data.Object(obj) => obj.get_mut_by_owned_key(key),
             _ => Maybe.None,
         }
     }
@@ -359,11 +359,11 @@ implement Data {
     // =========================================================================
 
     /// Get element at index, returns Maybe.None if not array or index out of bounds
-    fn at(&self, index: Int) -> Maybe<&Data> {
+    public fn at(&self, index: Int) -> Maybe<&Data> {
         match self {
-            Data.Array(ref arr) => {
-                if index >= 0 && (index as USize) < arr.len() {
-                    Maybe.Some(&arr[index as USize])
+            Data.Array(arr) => {
+                if index >= 0 && index < arr.len() {
+                    Maybe.Some(&arr[index])
                 } else {
                     Maybe.None
                 }
@@ -373,15 +373,9 @@ implement Data {
     }
 
     /// Get mutable element at index
-    fn at_mut(&mut self, index: Int) -> Maybe<&mut Data> {
+    public fn at_mut(&mut self, index: Int) -> Maybe<&mut Data> {
         match self {
-            Data.Array(ref mut arr) => {
-                if index >= 0 && (index as USize) < arr.len() {
-                    Maybe.Some(&mut arr[index as USize])
-                } else {
-                    Maybe.None
-                }
-            }
+            Data.Array(arr) => arr.get_mut(index),
             _ => Maybe.None,
         }
     }
@@ -703,19 +697,25 @@ implement Data {
 
 /// Index by Text key for object access: data["key"]
 implement Index<Text> for Data {
-    type Output = Maybe<Data>;
+    type Output = Data;
 
-    fn index(&self, key: Text) -> Self.Output {
-        self.get(key).map(|d| d.clone())
+    fn index(&self, key: Text) -> &Data {
+        match self.get(key) {
+            Maybe.Some(value) => value,
+            Maybe.None => panic("Data object key not found"),
+        }
     }
 }
 
 /// Index by Int for array access: data[0]
 implement Index<Int> for Data {
-    type Output = Maybe<Data>;
+    type Output = Data;
 
-    fn index(&self, index: Int) -> Self.Output {
-        self.at(index).map(|d| d.clone())
+    fn index(&self, index: Int) -> &Data {
+        match self.at(index) {
+            Maybe.Some(value) => value,
+            Maybe.None => panic("Data array index out of bounds"),
+        }
     }
 }
 

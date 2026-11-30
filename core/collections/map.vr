@@ -496,12 +496,35 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// assert_eq(m.get(99).unwrap_or(0), 0);   // explicit fallback
     /// ```
     public fn get(&self, key: K) -> Maybe<V> {
-        let hash = self.make_hash_val(&key);
-        match self.find_index(&key, hash) {
+        match self.lookup_key_index(&key) {
             Maybe.Some(index) => {
                 let slot = unsafe { &*self.slot_address(index) };
                 Maybe.Some(slot.value)
             }
+            Maybe.None => Maybe.None,
+        }
+    }
+
+    // Resolving the query to a bucket separates the lifetime of the stored
+    // value from the lifetime of an owned search key.
+    fn lookup_key_index(&self, key: &K) -> Maybe<Int> {
+        let hash = self.make_hash_val(key);
+        self.find_index(key, hash)
+    }
+
+    public(in core) fn get_ref_by_owned_key(&self, key: K) -> Maybe<&V> {
+        match self.lookup_key_index(&key) {
+            Maybe.Some(index) => match self.occupied_pair_at(index) {
+                Maybe.Some(pair) => Maybe.Some(pair.1),
+                Maybe.None => Maybe.None,
+            },
+            Maybe.None => Maybe.None,
+        }
+    }
+
+    public(in core) fn get_mut_by_owned_key(&mut self, key: K) -> Maybe<&mut V> {
+        match self.lookup_key_index(&key) {
+            Maybe.Some(index) => Maybe.Some(self.value_mut_at(index)),
             Maybe.None => Maybe.None,
         }
     }
@@ -518,8 +541,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     public fn get_mut(&mut self, key: &K) -> Maybe<&mut V>
     where K: Clone
     {
-        let hash = self.make_hash_val(key);
-        match self.find_index(key, hash) {
+        match self.lookup_key_index(key) {
             Maybe.Some(index) => Maybe.Some(self.value_mut_at(index)),
             Maybe.None => Maybe.None,
         }
@@ -565,8 +587,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// }
     /// ```
     public fn get_key_value(&self, key: &K) -> Maybe<(&K, &V)> {
-        let hash = self.make_hash_val(key);
-        match self.find_index(key, hash) {
+        match self.lookup_key_index(key) {
             Maybe.Some(index) => self.occupied_pair_at(index),
             Maybe.None => Maybe.None,
         }
@@ -574,8 +595,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
 
     // Check if key exists.
     public fn contains_key(&self, key: K) -> Bool {
-        let hash = self.make_hash_val(&key);
-        self.find_index(&key, hash) is Maybe.Some(_)
+        self.lookup_key_index(&key) is Maybe.Some(_)
     }
 
     // =========================================================================
@@ -1855,8 +1875,8 @@ implement<K: Hash + Eq, V> Index<K> for Map<K, V> {
 
     @inline(always)
     fn index(&self, key: K) -> &V {
-        match self.get_key_value(&key) {
-            Maybe.Some(pair) => pair.1,
+        match self.get_ref_by_owned_key(key) {
+            Maybe.Some(value) => value,
             Maybe.None => panic("Key not found in Map"),
         }
     }

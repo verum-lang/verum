@@ -9510,7 +9510,6 @@ impl TypeChecker {
 
         let arr_result = self.synth_expr_for_field_access(arr)?;
         let resolved_main = self.unifier.apply(&arr_result.ty);
-        self.load_source_index_methods(&resolved_main)?;
         // VBC chooses GetE for the declared List before consulting user Index
         // or Deref methods. Capture that receiver before evaluating the key.
         let key_can_write = !matches!(index.kind, Literal(_) | Path(_));
@@ -9533,6 +9532,7 @@ impl TypeChecker {
         // Synthesize index type to determine if this is indexing or slicing
         let index_result = self.synth_expr(index)?;
         let index_ty = self.unifier.apply(&index_result.ty);
+        self.load_source_index_methods(&resolved_main, &index_ty)?;
         if key_can_write && backing.is_some() && self.slot_backing_place(arr) != backing {
             return Err(TypeError::UnknownRecordOrigin { span: index.span });
         }
@@ -9629,16 +9629,15 @@ impl TypeChecker {
         // typechecker is the only layer that knows a `Deref` was
         // consulted; recording it here is what keeps `guard[i]` from
         // type-checking against `T` while codegen indexes the guard.
-        let index_hops = {
-            let resolved = self.unifier.apply(&arr_result.ty);
-            let pc = self.protocol_checker.read();
-            pc.resolve_index_with_hops(&resolved).map(|(_, h)| h)
+        let selected = {
+            let protocols = self.protocol_checker.read();
+            protocols.resolve_index_application(&resolved_main, Some(&index_ty))
+                .or_else(|| protocols.resolve_index_with_hops(&resolved_main))
         };
-        if let Some(hops) = index_hops {
+        let index_contract = selected.map(|(contract, hops)| {
             self.record_deref_adjustment(arr.span, hops);
-        }
-
-        let index_contract = self.protocol_checker.read().resolve_index_protocol(&resolved_main);
+            contract
+        });
         if matches!(index.kind, ExprKind::Range { .. }) {
             if let Some(element) = self.contiguous_range_element(&resolved_main, arr.span)? {
                 // Both inclusive and exclusive bounds are integer offsets into
@@ -9670,7 +9669,7 @@ impl TypeChecker {
             }
             return Ok(InferResult::new(element));
         }
-        let expected_index_type = index_contract.map(|contract| contract.key).unwrap_or_else(Type::int);
+        let expected_index_type = index_contract.as_ref().map(|contract| contract.key.clone()).unwrap_or_else(Type::int);
         self.unifier.unify(&index_ty, &expected_index_type, index.span)?;
 
         // Try compile-time evaluation of the index for tuple access
@@ -9706,14 +9705,11 @@ impl TypeChecker {
             return Ok(InferResult::new(elem_ty));
         }
 
-        // Try protocol-based index resolution
-        let resolved_for_index = self.unifier.apply(&arr_result.ty);
-        if let Some(resolution) = self
-            .protocol_checker
-            .read()
-            .resolve_index_protocol(&resolved_for_index)
-        {
-            return Ok(InferResult::new(resolution.output));
+        if let Some(contract) = index_contract {
+            // Tuple positions can have different types, including through a reference.
+            if !matches!(self.unwrap_reference_type(&resolved_main), Type::Tuple(_)) {
+                return Ok(InferResult::new(contract.output));
+            }
         }
 
         // If we have a reference to a type, check the inner type
@@ -9775,12 +9771,6 @@ impl TypeChecker {
                     return Err(TypeError::Other("Cannot index empty tuple".into()));
                 };
                 return Ok(InferResult::new(elem_ty));
-            }
-            // Try protocol resolution on inner type
-            if let Some(resolution) =
-                self.protocol_checker.read().resolve_index_protocol(inner)
-            {
-                return Ok(InferResult::new(resolution.output));
             }
         }
 
