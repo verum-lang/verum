@@ -349,6 +349,12 @@ fn sys_extended_body(
             Ok(DispatchResult::Continue)
         }
 
+        Some(SysSubOpcode::BacktraceFrames) => {
+            let dst = read_reg(state)?;
+            let frames = super::backtrace_runtime::capture_frames(state)?;
+            state.set_reg(dst, frames);
+            Ok(DispatchResult::Continue)
+        }
         Some(SysSubOpcode::ExecutionTier) => {
             let dst = read_reg(state)?;
             state.set_reg(dst, Value::from_i64(0));

@@ -852,6 +852,23 @@ impl<'a> Validator<'a> {
                     reason: format!("invalid immediate fence ordering {ordering}"),
                 });
             }
+            Instruction::SysExtended { sub_op, operands }
+                if *sub_op == crate::instruction::SysSubOpcode::BacktraceFrames.to_byte() =>
+            {
+                if self.module.header.version_minor < crate::format::BACKTRACE_FRAMES_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "stack capture requires VBC minor 83 or newer".into(),
+                    });
+                }
+                let mut cursor = 0;
+                match crate::encoding::decode_reg(operands, &mut cursor) {
+                    Ok(register) if cursor == operands.len() => self.check_reg(register, max_reg, &func_name),
+                    Ok(_) => self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "unexpected operands after the stack capture destination".into(),
+                    }),
+                    Err(error) => self.errors.push(error),
+                }
+            }
             Instruction::SysExtended { sub_op, operands } => {
                 use crate::instruction::SysSubOpcode;
                 let Some(operation) = SysSubOpcode::from_byte(*sub_op) else { return };

@@ -39693,6 +39693,14 @@ impl VbcCodegen {
                     operands,
                 });
             }
+            InlineSequenceId::BacktraceFrames => {
+                let mut operands = vec![];
+                Self::write_reg(&mut operands, dest.0);
+                self.ctx.emit(Instruction::SysExtended {
+                    sub_op: crate::instruction::SysSubOpcode::BacktraceFrames.to_byte(),
+                    operands,
+                });
+            }
             InlineSequenceId::IsInterpretedSeq => {
                 let mut operands = Vec::<u8>::new();
                 Self::write_reg(&mut operands, dest.0);

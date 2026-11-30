@@ -1,98 +1,86 @@
-//! VBC interpreter intercept for `Backtrace.capture()`.
-//!
-//! `core/base/error.vr`'s `Backtrace.capture()` is a pure-Verum stub that
-//! returns an empty backtrace. At Tier 0 (interpreter) we can supply real
-//! frames by walking the VBC call stack; no native DWARF/libunwind is needed
-//! because the interpreter owns the full call record.
-//!
-//! ## Frame layout
-//!
-//! Each Verum `StackFrame` record has 4 fields in declaration order:
-//!   [0] function : Text    — qualified function name
-//!   [1] file     : Text    — source file (from SourceMap, or "<unknown>")
-//!   [2] line     : Int     — source line (1-based, 0 when unavailable)
-//!   [3] column   : Int     — source column (1-based, 0 when unavailable)
-//!
-//! The `Backtrace` record has 1 field:
-//!   [0] frames : List<StackFrame>
-//!
-//! ## Source location resolution
-//!
-//! Source locations use the same exact function-relative PC as CBGR and the debugger.
-//! A frame without an instruction mapping retains its function and reports unknown position.
+//! Materialize the source locations published by the active VBC call stack.
 
-use super::super::super::error::InterpreterResult;
-use super::super::super::state::InterpreterState;
 use super::super::alloc_list_from_values;
-use super::heap_helpers::alloc_record_n_fields;
-use super::string_helpers::alloc_string_value;
-use crate::value::Value;
+use super::{heap_helpers::alloc_declared_record, string_helpers::alloc_string_value};
+use crate::interpreter::{
+    error::{InterpreterError, InterpreterResult},
+    state::InterpreterState,
+};
+use crate::{
+    types::{TypeId, TypeKind},
+    value::Value,
+};
+use verum_common::{List, Text};
 
-/// Try to intercept a `Backtrace.capture()` call. Returns `Some(Backtrace)`
-/// when the call is recognised, `None` otherwise.
-pub(in super::super) fn try_intercept_backtrace(
-    state: &mut InterpreterState,
-    func_name: &str,
-    _args_start_reg: u16,
-    arg_count: u8,
-    _caller_base: u32,
-) -> InterpreterResult<Option<Value>> {
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
-    if bare != "capture" {
-        return Ok(None);
-    }
-    // Reject if there are arguments (capture() takes none).
-    if arg_count != 0 {
-        return Ok(None);
-    }
-    // Confirm the qualifier ends in "Backtrace.capture".
-    if !func_name.ends_with("Backtrace.capture") && func_name != "capture" {
-        return Ok(None);
-    }
+const ERROR_MODULE: &str = "core.base.error";
 
-    // Snapshot the call stack before any mutable allocation dirtied it.
-    // Each entry is (FunctionId, pc).
-    let stack_trace = state.call_stack.stack_trace();
+pub(super) const CAPTURE: &str = "core.base.error.Backtrace.capture";
 
-    // Resolve (function_name, file, line, column) for each frame.
-    struct FrameInfo {
-        func: String,
-        file: String,
-        line: i64,
-        col: i64,
+fn core_record(state: &InterpreterState, name: &str, fields: &[&str]) -> InterpreterResult<TypeId> {
+    let module = &state.module;
+    let mut matches = module.types.iter().filter(|ty| {
+        let owner = ty
+            .origin_module
+            .map_or(Some(module.name.as_str()), |id| module.get_string(id));
+        let Some(declaration) = module.get_string(ty.name) else {
+            return false;
+        };
+        ty.kind == TypeKind::Record
+            && owner == Some(ERROR_MODULE)
+            && (declaration == name || declaration.rsplit_once('.') == Some((ERROR_MODULE, name)))
+    });
+    match (matches.next(), matches.next()) {
+        (Some(record), None)
+            if record
+                .fields
+                .iter()
+                .map(|field| module.get_string(field.name))
+                .eq(fields.iter().copied().map(Some)) =>
+        {
+            Ok(record.id)
+        }
+        _ => Err(InterpreterError::InvalidOperand {
+            message: format!("stack capture requires the declaration of core.base.error.{name}"),
+        }),
     }
+}
 
-    let mut infos: Vec<FrameInfo> = Vec::with_capacity(stack_trace.len());
-    for (func_id, pc) in &stack_trace {
-        let func_name_str = state
+pub(super) fn capture_frames(state: &mut InterpreterState) -> InterpreterResult<Value> {
+    let frame_type = core_record(state, "StackFrame", &["function", "file", "line", "column"])?;
+    let stack = state.call_stack.stack_trace();
+    let mut frames = List::with_capacity(stack.len());
+    for (index, (function, pc)) in stack.into_iter().enumerate() {
+        let name = state
             .module
-            .get_function(*func_id)
-            .and_then(|d| state.module.get_string(d.name))
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("<fn:{}>", func_id.0));
-
-        let (file, line, col) = state.module.source_before_resume(*func_id, *pc)
-            .unwrap_or(("<unknown>", 0, 0));
-        infos.push(FrameInfo {
-            func: func_name_str,
-            file: file.to_owned(),
-            line: i64::from(line),
-            col: i64::from(col),
-        });
+            .get_function(function)
+            .and_then(|f| state.module.get_string(f.name))
+            .ok_or_else(|| InterpreterError::InvalidOperand {
+                message: format!("missing function #{} in captured stack", function.0),
+            })?;
+        if index == 0 && name == CAPTURE {
+            continue;
+        }
+        let name = Text::from(name);
+        let (file, line, column) =
+            state
+                .module
+                .source_before_resume(function, pc)
+                .unwrap_or(("<unknown>", 0, 0));
+        let file = Text::from(file);
+        let fields = [
+            alloc_string_value(state, name.as_str())?,
+            alloc_string_value(state, file.as_str())?,
+            Value::from_i64(i64::from(line)),
+            Value::from_i64(i64::from(column)),
+        ];
+        frames.push(alloc_declared_record(state, frame_type, &fields)?);
     }
+    alloc_list_from_values(state, frames.as_slice())
+}
 
-    // Now build the Verum heap objects.
-    let mut frame_values: Vec<Value> = Vec::with_capacity(infos.len());
-    for info in infos {
-        let func_v = alloc_string_value(state, &info.func)?;
-        let file_v = alloc_string_value(state, &info.file)?;
-        let line_v = Value::from_i64(info.line);
-        let col_v = Value::from_i64(info.col);
-        let frame = alloc_record_n_fields(state, "StackFrame", &[func_v, file_v, line_v, col_v])?;
-        frame_values.push(frame);
-    }
-
-    let frames_list = alloc_list_from_values(state, frame_values)?;
-    let backtrace = alloc_record_n_fields(state, "Backtrace", &[frames_list])?;
-    Ok(Some(backtrace))
+/// Older archives carry the empty source body of the standard capture method.
+pub(super) fn legacy_backtrace(state: &mut InterpreterState) -> InterpreterResult<Value> {
+    let backtrace = core_record(state, "Backtrace", &["frames"])?;
+    let frames = capture_frames(state)?;
+    alloc_declared_record(state, backtrace, &[frames])
 }

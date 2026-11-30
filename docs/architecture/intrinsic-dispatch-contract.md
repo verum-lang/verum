@@ -16,6 +16,16 @@ callback only increments an atomic counter; neither the VM nor the AOT path
 calls a C shim. The public API and its concurrency contract live in
 [`SignalWatch`](../../core/sys/linux/signal_watch.vr).
 
+Stack capture uses the registry operation `backtrace_frames`. The source body of
+`core.base.error.Backtrace.capture` constructs a `Backtrace` from its result.
+From VBC 2.83, `SysExtended.BacktraceFrames` records the live interpreter
+stack in caller order and the native lowering creates an owned empty list.
+The interpreter resolves the frame record in `core.base.error`. Source calls
+and calls through function values execute the same body. For earlier VBC
+images, the interpreter recognizes the exact qualified standard method.
+The public contract is exercised by
+`vcs/specs/L2-standard/errors/backtrace_capture_identity.vr`.
+
 ## 1. Body `@intrinsic` macro authority
 
 ### Declaration queries

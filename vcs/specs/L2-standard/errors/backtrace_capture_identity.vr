@@ -1,0 +1,40 @@
+// @test: differential
+// @level: L2
+// @expected-exit: 0
+
+mount core.base.error.Backtrace;
+mount core.intrinsics.runtime.tier.is_interpreted;
+
+type MyBacktrace is { marker: Int };
+type StackFrame is { marker: Int };
+implement MyBacktrace {
+    fn capture() -> MyBacktrace { MyBacktrace { marker: 73 } }
+}
+
+fn capture() -> Int { 41 }
+
+fn calling_frame() -> Backtrace {
+    Backtrace.capture()
+}
+
+fn main() -> Int {
+    assert_eq(MyBacktrace.capture().marker, 73);
+    assert_eq(capture(), 41);
+    assert_eq(StackFrame { marker: 57 }.marker, 57);
+    let foreign: fn() -> MyBacktrace = MyBacktrace.capture;
+    assert_eq(foreign().marker, 73);
+    let ordinary = calling_frame();
+    let collect = Backtrace.capture;
+    let indirect: Backtrace = collect();
+    if is_interpreted() {
+        assert(ordinary.len() >= 2);
+        assert(!indirect.is_empty());
+        let locations = ordinary.frames();
+        assert(locations[0].function.ends_with("calling_frame"));
+        assert(locations[1].function.ends_with("main"));
+    } else {
+        assert(ordinary.is_empty());
+        assert(indirect.is_empty());
+    }
+    0
+}

@@ -492,16 +492,12 @@ pub(in super::super) fn handle_call(
                 state.set_reg(dst, result);
                 return Ok(DispatchResult::Continue);
             }
-            // Backtrace.capture() intercept (#48): walk the VBC call stack
-            // and return a Verum Backtrace { frames: List<StackFrame> } value.
-            if let Some(result) = super::backtrace_runtime::try_intercept_backtrace(
-                state,
-                &func_name,
-                args.start.0,
-                args.count,
-                caller_base,
-            )? {
-                state.set_reg(dst, result);
+            if state.module.header.version_minor < crate::format::BACKTRACE_FRAMES_VERSION
+                && args.count == 0
+                && func_name == super::backtrace_runtime::CAPTURE
+            {
+                let trace = super::backtrace_runtime::legacy_backtrace(state)?;
+                state.set_reg(dst, trace);
                 return Ok(DispatchResult::Continue);
             }
             // panic_impl(msg, file, line, col) intercept
