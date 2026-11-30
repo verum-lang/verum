@@ -1,0 +1,39 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+module articulation_enactment;
+
+mount core.action.articulation.{Articulation, articulation_new, articulation_eq};
+mount core.action.enactments.Enactment;
+mount core.theory_interop.bridges.oc_dc_bridge.{
+    translate, inverse, canonicalize, gauge_verdict_for, GaugeVerdict,
+};
+
+fn sample(lineage: Text) -> Articulation {
+    articulation_new("framework", "citation", lineage)
+}
+
+fn probe_roundtrip() -> Int {
+    let enacted: Enactment = translate(sample("left"));
+    let recovered: Articulation = inverse(enacted);
+    assert(articulation_eq(recovered, sample("left")));
+    assert(articulation_eq(canonicalize(sample("left")), sample("left")));
+    assert(!articulation_eq(canonicalize(sample("left")), sample("right")));
+    1
+}
+
+fn probe_gauge() -> Int {
+    let left = sample("left");
+    let right = sample("right");
+    assert(gauge_verdict_for(&left, &left) is GaugeVerdict.SemiDecidable);
+    assert(gauge_verdict_for(&left, &right) is GaugeVerdict.SemiDecidable);
+    1
+}
+
+fn main() -> Int {
+    assert_eq(probe_roundtrip(), 1);
+    assert_eq(probe_gauge(), 1);
+    0
+}

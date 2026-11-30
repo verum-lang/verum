@@ -81,7 +81,7 @@ public axiom relative_consistency_under_2_inaccessibles(alpha: Articulation) -> 
 /// `(α, ε(α))` is biadjoint — `is_adjoint(α, ε(α))` holds — and this
 /// constitutes a Morita-duality witness.
 @framework(diakrisis, "Theorem 108.T (M ⊣ A biadjunction; AC/OC Morita duality)")
-public axiom articulation_enactment_morita_duality<A: Articulation>(alpha: A) -> Bool
+public axiom articulation_enactment_morita_duality(alpha: Articulation) -> Bool
     ensures is_adjoint(alpha.clone(), epsilon(alpha));
 
 // =============================================================================
@@ -119,7 +119,7 @@ public axiom no_universal_practice_dual(e: Enactment, claimed_universal: Bool) -
 /// Operational form: for any enactment `e`, every enactment `e'`
 /// gauge-equivalent to `e` shares its articulation under `alpha_of`.
 @framework(diakrisis, "Theorem 138.T (kernel of dual gauge surjection)")
-public axiom dual_gauge_surjection_kernel<E: Enactment>(e: E, e_prime: E) -> Bool
+public axiom dual_gauge_surjection_kernel(e: Enactment, e_prime: Enactment) -> Bool
     requires articulation_eq(alpha_of(e.clone()), alpha_of(e_prime.clone()))
     ensures  articulation_eq(alpha_of(e), alpha_of(e_prime));
 
