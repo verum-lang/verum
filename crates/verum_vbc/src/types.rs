@@ -1566,6 +1566,25 @@ impl TypeDescriptor {
         shape == Self { id: self.id, kind: TypeKind::Primitive, ..Self::default() }
     }
 
+    /// Flat collection storage has its own runtime operations. A source
+    /// record carrying a module-local ID keeps its source allocation and
+    /// cleanup, even when its declaration provides the standard collection.
+    pub(crate) fn permits_reserved_collection_id(
+        &self,
+        id: TypeId,
+        name: &str,
+        owner: Option<&str>,
+    ) -> bool {
+        if !matches!(id, TypeId::LIST | TypeId::MAP | TypeId::SET) {
+            return true;
+        }
+        self.id == id
+            && self.kind == TypeKind::Record
+            && id.well_known_name() == Some(name)
+            && owner.is_some_and(|owner|
+                verum_common::well_known_types::WellKnownType::from_declaration(name, owner).is_some())
+    }
+
     /// A runtime record carrier is identified by its explicit declaration,
     /// independently of the producer's local type number. An archive bundle
     /// or a same-spelled foreign record cannot establish that ownership.

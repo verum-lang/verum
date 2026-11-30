@@ -587,7 +587,9 @@ impl VbcCodegen {
                         .get(leaf)
                         .copied()
                         .filter(|id| {
-                            id.well_known_name() == Some(leaf)
+                            source.permits_reserved_collection_id(*id, leaf,
+                                source.origin_module.and_then(|owner| available[mi].strings.get(owner)))
+                                && id.well_known_name() == Some(leaf)
                                 // This legacy ABI allocation guard is separate
                                 // from export resolution above. Even canonical
                                 // source descriptors have module-local IDs; only
