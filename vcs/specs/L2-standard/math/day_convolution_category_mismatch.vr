@@ -1,0 +1,18 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E405
+// @description: The finite tensor witness used to evaluate a convolution must belong to its base category.
+
+mount core.math.category.Category;
+mount core.math.day_convolution.{DayConvolution, FactorizationTriple, SmcFull, convolve};
+mount core.collections.list.List;
+
+fn different_category<C: Category<Int, Int>, Other: Category<Int, Int>, V: SmcFull<C>>(
+    convolution: &DayConvolution<Other>,
+    witness: &V,
+    sections: fn(Int) -> List<Int>,
+) -> List<FactorizationTriple> {
+    convolve<Other, V>(convolution, witness, 0, sections, sections)
+}
+
+fn main() {}

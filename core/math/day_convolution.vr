@@ -98,7 +98,7 @@ mount core.math.infinity_category.{
 ///
 
 /// Extends `SymmetricMonoidalCategory<C>` from `core.math.category` and
-/// adds verified versions of all five Mac Lane coherence diagrams.
+/// adds finite object and hom-set enumeration and explicit coherence queries.
 public type SmcFull<C: Category<Int, Int>> is protocol
     extends SymmetricMonoidalCategory<C>
 {
@@ -106,24 +106,6 @@ public type SmcFull<C: Category<Int, Int>> is protocol
 
     /// The monoidal unit object e : C.
     fn unit_object(&self) -> Int;
-
-    /// Tensor of objects: a ⊗ b.
-    fn tensor_obj(a: &Int, b: &Int) -> Int;
-
-    /// Tensor of morphisms: f ⊗ g.
-    fn tensor_mor(f: &Int, g: &Int) -> Int;
-
-    /// Associator α_{a,b,c} : (a ⊗ b) ⊗ c → a ⊗ (b ⊗ c).
-    fn associator(a: &Int, b: &Int, c: &Int) -> Int;
-
-    /// Left unitor λ_a : e ⊗ a → a.
-    fn left_unitor(a: &Int) -> Int;
-
-    /// Right unitor ρ_a : a ⊗ e → a.
-    fn right_unitor(a: &Int) -> Int;
-
-    /// Braiding β_{a,b} : a ⊗ b → b ⊗ a.
-    fn braiding(a: &Int, b: &Int) -> Int;
 
     // --- hom-set accessor --------------------------------------------------
 
@@ -158,9 +140,6 @@ public type SmcFull<C: Category<Int, Int>> is protocol
     @verify(formal)
     fn hexagon_coherence_2(a: &Int, b: &Int, c: &Int) -> Bool;
 
-    /// Braiding involution: β_{b,a} ∘ β_{a,b} = id_{a⊗b}.
-    @verify(formal)
-    fn braiding_involution(a: &Int, b: &Int) -> Bool;
 };
 
 // =============================================================================
@@ -179,27 +158,27 @@ public type SmcFull<C: Category<Int, Int>> is protocol
 
 // Here we represent sections as handles (Int), and restriction as a
 // function from a morphism handle and a section handle to a new section
-// handle. Concrete presheaves are given by implementing `PresheafImpl`.
+// handle. The presheaf is indexed by the category of its objects and morphisms.
 
 /// A presheaf on V: a contravariant functor V^op → Set.
 ///
 
 /// `sections(c)` is the set (represented as handle) of sections over c.
 /// `restrict(f, s)` pulls back a section s over target(f) to one over source(f).
-public type Presheaf<V: SmcFull<Int>> is {
+public type Presheaf<C: Category<Int, Int>> is {
     /// The section-set at object c, as a handle encoding the type/set.
-    sections: fn(c: Int) -> Int,
+    public sections: fn(c: Int) -> Int,
 
     /// Restriction map: given f : a → b and s ∈ F(b), produce F(f)(s) ∈ F(a).
-    restrict: fn(f: Int, s: Int) -> Int,
+    public restrict: fn(f: Int, s: Int) -> Int,
 
     /// Functoriality: F(id_c)(s) = s (identity preservation).
     @verify(formal)
-    functoriality_id: fn(c: Int, s: Int) -> Bool,
+    public functoriality_id: fn(c: Int, s: Int) -> Bool,
 
     /// Functoriality: F(g ∘ f)(s) = F(f)(F(g)(s)) (composition preservation).
     @verify(formal)
-    functoriality_comp: fn(f: Int, g: Int, s: Int) -> Bool,
+    public functoriality_comp: fn(f: Int, g: Int, s: Int) -> Bool,
 };
 
 // =============================================================================
@@ -225,15 +204,15 @@ public type Presheaf<V: SmcFull<Int>> is {
 /// A single factorization triple witnessing that a ⊗ b maps into c.
 public type FactorizationTriple is {
     /// The first factor object a.
-    obj_a: Int,
+    public obj_a: Int,
     /// The second factor object b.
-    obj_b: Int,
+    public obj_b: Int,
     /// Morphism handle for mor : a ⊗ b → c.
-    mor: Int,
+    public mor: Int,
     /// Section fa ∈ F(a), encoded as a handle.
-    fa: Int,
+    public fa: Int,
     /// Section gb ∈ G(b), encoded as a handle.
-    gb: Int,
+    public gb: Int,
 };
 
 /// Build a factorization triple from its five components.
@@ -269,21 +248,21 @@ public fn factorization(
 // list directly as a free colimit presentation.
 
 /// The Day convolution data for a pair of presheaves F, G on V.
-public type DayConvolution<V: SmcFull<Int>> is {
+public type DayConvolution<C: Category<Int, Int>> is {
     /// Handle identifying the base symmetric monoidal category V.
     base_cat: Int,
     /// The first presheaf F.
-    presheaf_f: Presheaf<V>,
+    presheaf_f: Presheaf<C>,
     /// The second presheaf G.
-    presheaf_g: Presheaf<V>,
+    presheaf_g: Presheaf<C>,
 };
 
 /// Build a Day convolution record.
-public fn day_conv<V: SmcFull<Int>>(
+public fn day_conv<C: Category<Int, Int>>(
     base: Int,
-    f: Presheaf<V>,
-    g: Presheaf<V>,
-) -> DayConvolution<V> {
+    f: Presheaf<C>,
+    g: Presheaf<C>,
+) -> DayConvolution<C> {
     DayConvolution {
         base_cat:    base,
         presheaf_f:  f,
@@ -311,8 +290,8 @@ public fn day_conv<V: SmcFull<Int>>(
 ///  c — the target object at which to evaluate
 ///  sections_f — a function mapping each object a to a list of F(a) handles
 ///  sections_g — a function mapping each object b to a list of G(b) handles
-public fn convolve<V: SmcFull<Int>>(
-    conv: &DayConvolution<V>,
+public fn convolve<C: Category<Int, Int>, V: SmcFull<C>>(
+    conv: &DayConvolution<C>,
     cat: &V,
     c: Int,
     sections_f: fn(Int) -> List<Int>,
@@ -324,9 +303,9 @@ public fn convolve<V: SmcFull<Int>>(
     // Enumerate all pairs (a, b) of objects
     for a in objs {
         for b in objs {
-            let tensor_ab: Int = cat.tensor_obj(&a, &b);
+            let tensor_ab: Int = V.tensor_obj(&a, &b);
             // All morphisms tensor_ab → c
-            let mors: List<Int> = cat.hom(&tensor_ab, &c);
+            let mors: List<Int> = V.hom(&tensor_ab, &c);
             for mor in mors {
                 // Pair with all sections fa ∈ F(a) and gb ∈ G(b)
                 let fas: List<Int> = sections_f(a);
@@ -368,7 +347,7 @@ public fn convolve<V: SmcFull<Int>>(
 ///
 
 /// y(e)(c) = V(c, e) — representable presheaf at the unit object e.
-public type YonedaPresheaf<V: SmcFull<Int>> is {
+public type YonedaPresheaf<C: Category<Int, Int>> is {
     /// The representing object (= monoidal unit e of V).
     unit: Int,
     /// Handle for the base category V.
@@ -376,24 +355,22 @@ public type YonedaPresheaf<V: SmcFull<Int>> is {
 };
 
 /// Build the Yoneda presheaf at the monoidal unit of V.
-public fn yoneda_unit<V: SmcFull<Int>>(cat: &V) -> YonedaPresheaf<V> {
+public fn yoneda_unit<C: Category<Int, Int>, V: SmcFull<C>>(cat: &V) -> YonedaPresheaf<C> {
     YonedaPresheaf {
         unit: cat.unit_object(),
         base: 0,   // handle; concrete impl supplies real reference
     }
 }
 
-/// Evaluate y(e) at object c: returns V(c, e) as a handle.
+/// Evaluate y(e) at object c by enumerating morphisms from c to the unit.
 ///
 
-/// In a concrete implementation this would return the actual hom-set;
-/// here we return an encoding (unit - c) as a distinguished handle.
-public fn yoneda_eval<V: SmcFull<Int>>(
-    y: &YonedaPresheaf<V>,
+public fn yoneda_eval<C: Category<Int, Int>, V: SmcFull<C>>(
+    y: &YonedaPresheaf<C>,
     cat: &V,
     c: Int,
 ) -> List<Int> {
-    cat.hom(&c, &y.unit)
+    V.hom(&c, &y.unit)
 }
 
 // =============================================================================
@@ -406,9 +383,9 @@ public fn yoneda_eval<V: SmcFull<Int>>(
 /// F ⊗_Day G ≅ G ⊗_Day F, because V carries a braiding β_{a,b} : a⊗b → b⊗a.
 /// The isomorphism sends a factorization triple (a, b, mor, fa, gb) to
 /// (b, a, β_{a,b} ; mor, gb, fa).
-public fn day_conv_swap<V: SmcFull<Int>>(
-    conv: DayConvolution<V>,
-) -> DayConvolution<V> {
+public fn day_conv_swap<C: Category<Int, Int>>(
+    conv: DayConvolution<C>,
+) -> DayConvolution<C> {
     DayConvolution {
         base_cat:    conv.base_cat,
         presheaf_f:  conv.presheaf_g,
@@ -421,11 +398,11 @@ public fn day_conv_swap<V: SmcFull<Int>>(
 
 /// Sends (a, b, mor, fa, gb) to (b, a, beta ; mor, gb, fa)
 /// where beta = V.braiding(a, b).
-public fn triple_swap<V: SmcFull<Int>>(
+public fn triple_swap<C: Category<Int, Int>, V: SmcFull<C>>(
     cat: &V,
     t: FactorizationTriple,
 ) -> FactorizationTriple {
-    let beta: Int = cat.braiding(&t.obj_a, &t.obj_b);
+    let beta: Int = V.braiding(&t.obj_a, &t.obj_b);
     FactorizationTriple {
         obj_a: t.obj_b,
         obj_b: t.obj_a,
@@ -459,20 +436,20 @@ public fn triple_swap<V: SmcFull<Int>>(
 /// The cognitive-extension record: a Day convolution
 /// H_bio ⊗_Day H_M keyed by a cognitive base category
 /// C_cog.
-public type CognitiveExtension<V: SmcFull<Int>> is {
+public type CognitiveExtension<C: Category<Int, Int>> is {
     /// The underlying Day convolution H_bio ⊗_Day H_M.
-    convolution: DayConvolution<V>,
+    convolution: DayConvolution<C>,
     /// Handle for the cognitive base category C_cog.
     cog_base: Int,
 };
 
 /// Construct the cognitive extension from the biological channel `h_bio`,
 /// the mechanical channel `h_m`, and the cognitive base category `cog_base`.
-public fn cognitive_extension<V: SmcFull<Int>>(
-    h_bio: Presheaf<V>,
-    h_m:   Presheaf<V>,
+public fn cognitive_extension<C: Category<Int, Int>>(
+    h_bio: Presheaf<C>,
+    h_m:   Presheaf<C>,
     cog_base_handle: Int,
-) -> CognitiveExtension<V> {
+) -> CognitiveExtension<C> {
     CognitiveExtension {
         convolution: DayConvolution {
             base_cat:    cog_base_handle,
@@ -496,8 +473,8 @@ public fn cognitive_extension<V: SmcFull<Int>>(
 ///  c — the target cognitive object
 ///  bio_sects — sections of H_bio at each object (fn object → List<Int>)
 ///  mec_sects — sections of H_M at each object (fn object → List<Int>)
-public fn eval_cognitive<V: SmcFull<Int>>(
-    ext: &CognitiveExtension<V>,
+public fn eval_cognitive<C: Category<Int, Int>, V: SmcFull<C>>(
+    ext: &CognitiveExtension<C>,
     cat: &V,
     c: Int,
     bio_sects: fn(Int) -> List<Int>,
@@ -530,8 +507,8 @@ public fn eval_cognitive<V: SmcFull<Int>>(
 
 /// Proof sketch: β_{a,b} is an isomorphism (by braiding_involution),
 /// so the induced map on triples is a bijection at each c.
-theorem day_conv_symmetric<V: SmcFull<Int>>(
-    base: Int, f: Presheaf<V>, g: Presheaf<V>, c: Int,
+theorem day_conv_symmetric<C: Category<Int, Int>>(
+    base: Int, f: Presheaf<C>, g: Presheaf<C>, c: Int,
 )
     @verify(formal)
     ensures day_conv(base, f, g).base_cat
@@ -554,9 +531,9 @@ theorem day_conv_symmetric<V: SmcFull<Int>>(
 /// sends a factorization triple ((ab, c, mor, fab_h, hc)) to
 /// (a, (bc, α ; mor, fa, gbc)). Formal proof reduces to the pentagon
 /// coherence axiom of V.
-theorem day_conv_associative<V: SmcFull<Int>>(
+theorem day_conv_associative<C: Category<Int, Int>>(
     base: Int,
-    f: Presheaf<V>, g: Presheaf<V>, h: Presheaf<V>,
+    f: Presheaf<C>, g: Presheaf<C>, h: Presheaf<C>,
     c: Int,
 )
     @verify(formal)
@@ -582,7 +559,7 @@ theorem day_conv_associative<V: SmcFull<Int>>(
 ///
 
 /// which holds by the enriched Yoneda lemma for SMCs.
-theorem yoneda_monoidal<V: SmcFull<Int>>(
+theorem yoneda_monoidal<C: Category<Int, Int>, V: SmcFull<C>>(
     cat: V, a: Int, b: Int, c: Int,
 )
     @verify(formal)
@@ -600,15 +577,15 @@ theorem yoneda_monoidal<V: SmcFull<Int>>(
 /// Proof: Every pentagon diagram for (F ⊗_Day G) ⊗_Day (H ⊗_Day K) ⊗_Day L
 /// reduces, via the coend manipulation ("Fubini for coends"), to the
 /// pentagon of V applied to the indexing objects a, b, c, d.
-theorem day_conv_pentagon<V: SmcFull<Int>>(
+theorem day_conv_pentagon<C: Category<Int, Int>, V: SmcFull<C>>(
     base: Int,
-    f: Presheaf<V>, g: Presheaf<V>,
-    h: Presheaf<V>, k: Presheaf<V>,
+    f: Presheaf<C>, g: Presheaf<C>,
+    h: Presheaf<C>, k: Presheaf<C>,
     a: Int, b: Int, c: Int, d: Int,
     cat: V,
 )
     @verify(formal)
-    ensures cat.pentagon_coherence(&a, &b, &c, &d) == true
+    ensures V.pentagon_coherence(&a, &b, &c, &d) == true
     proof by auto;
 
 // ---------------------------------------------------------------------------
@@ -622,15 +599,15 @@ theorem day_conv_pentagon<V: SmcFull<Int>>(
 /// Proof: The braiding of Day convolution (triple_swap) is natural and
 /// satisfies the hexagons because the underlying morphism-level operations
 /// use β of V, which satisfies hexagon_coherence_1/2.
-theorem day_conv_hexagon<V: SmcFull<Int>>(
+theorem day_conv_hexagon<C: Category<Int, Int>, V: SmcFull<C>>(
     base: Int,
-    f: Presheaf<V>, g: Presheaf<V>, h: Presheaf<V>,
+    f: Presheaf<C>, g: Presheaf<C>, h: Presheaf<C>,
     a: Int, b: Int, c: Int,
     cat: V,
 )
     @verify(formal)
-    ensures cat.hexagon_coherence_1(&a, &b, &c) == true
-          && cat.hexagon_coherence_2(&a, &b, &c) == true
+    ensures V.hexagon_coherence_1(&a, &b, &c) == true
+          && V.hexagon_coherence_2(&a, &b, &c) == true
     proof by auto;
 
 // ---------------------------------------------------------------------------
@@ -642,9 +619,9 @@ theorem day_conv_hexagon<V: SmcFull<Int>>(
 ///
 
 /// Proof: Immediate from day_conv_symmetric via the braiding of C_cog.
-theorem cognitive_extension_symmetric<V: SmcFull<Int>>(
-    h_bio: Presheaf<V>,
-    h_m:   Presheaf<V>,
+theorem cognitive_extension_symmetric<C: Category<Int, Int>>(
+    h_bio: Presheaf<C>,
+    h_m:   Presheaf<C>,
     cog:   Int,
     c:     Int,
 )
@@ -659,8 +636,8 @@ theorem cognitive_extension_symmetric<V: SmcFull<Int>>(
 
 /// Every Day convolution record is well-formed: the base category handle
 /// is non-negative.
-theorem day_conv_well_formed<V: SmcFull<Int>>(
-    f: Presheaf<V>, g: Presheaf<V>, base: Int,
+theorem day_conv_well_formed<C: Category<Int, Int>>(
+    f: Presheaf<C>, g: Presheaf<C>, base: Int,
 )
     ensures base >= 0 -> day_conv(base, f, g).base_cat >= 0
     proof by auto;

@@ -1,0 +1,109 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @description: A finite monoidal structure on a separate base category enumerates each ordered factor and each pair of sections.
+
+module day_category_test;
+
+mount core.math.category.{Category, MonoidalCategory, SymmetricMonoidalCategory};
+mount core.math.day_convolution.{SmcFull, Presheaf, FactorizationTriple, day_conv, convolve};
+mount core.collections.list.List;
+
+type Discrete is ();
+implement Category<Int, Int> for Discrete {
+    fn id(a: &Int) -> Int { *a }
+    fn compose(f: &Int, g: &Int) -> Int { assert(*f == *g); *g }
+    fn source(f: &Int) -> Int { *f }
+    fn target(f: &Int) -> Int { *f }
+    fn left_identity(f: &Int) -> Bool { Discrete.compose(f, f) == *f }
+    fn right_identity(f: &Int) -> Bool { Discrete.compose(f, f) == *f }
+    fn associativity(f: &Int, g: &Int, h: &Int) -> Bool {
+        if *f != *g || *g != *h { return true; }
+        Discrete.compose(&Discrete.compose(f, g), h) == Discrete.compose(f, &Discrete.compose(g, h))
+    }
+}
+
+type Parity is { object_count: Int };
+
+fn tensor_pair(a: Int, b: Int) -> Int { (a + b) % 2 }
+fn left_sections(a: Int) -> List<Int> { [10 * a + 1, 10 * a + 2] }
+fn right_sections(b: Int) -> List<Int> { [10 * b + 5, 10 * b + 6] }
+fn empty_sections(b: Int) -> List<Int> { [] }
+fn set_handle(c: Int) -> Int { c }
+fn restrict_identity(f: Int, s: Int) -> Int { s }
+fn respects_identity(c: Int, s: Int) -> Bool { restrict_identity(c, s) == s }
+fn respects_composition(f: Int, g: Int, s: Int) -> Bool {
+    restrict_identity(f, restrict_identity(g, s)) == restrict_identity(f, s)
+}
+
+implement MonoidalCategory<Discrete> for Parity {
+    fn tensor_obj(a: &Int, b: &Int) -> Int { tensor_pair(*a, *b) }
+    fn tensor_mor(f: &Int, g: &Int) -> Int { tensor_pair(*f, *g) }
+    fn unit_obj() -> Int { 0 }
+    fn associator(a: &Int, b: &Int, c: &Int) -> Int { tensor_pair(tensor_pair(*a, *b), *c) }
+    fn left_unitor(a: &Int) -> Int { *a }
+    fn right_unitor(a: &Int) -> Int { *a }
+    fn pentagon(a: &Int, b: &Int, c: &Int, d: &Int) -> Bool {
+        tensor_pair(tensor_pair(*a, *b), tensor_pair(*c, *d))
+            == tensor_pair(*a, tensor_pair(*b, tensor_pair(*c, *d)))
+    }
+    fn triangle(a: &Int, b: &Int) -> Bool {
+        tensor_pair(tensor_pair(*a, 0), *b)
+            == tensor_pair(*a, tensor_pair(0, *b))
+    }
+}
+
+implement SymmetricMonoidalCategory<Discrete> for Parity {
+    fn braiding(a: &Int, b: &Int) -> Int { tensor_pair(*a, *b) }
+    fn braiding_involution(a: &Int, b: &Int) -> Bool { tensor_pair(*a, *b) == tensor_pair(*b, *a) }
+    fn hexagon(a: &Int, b: &Int, c: &Int) -> Bool {
+        tensor_pair(*a, tensor_pair(*b, *c))
+            == tensor_pair(tensor_pair(*b, *c), *a)
+    }
+}
+
+implement SmcFull<Discrete> for Parity {
+    fn unit_object(&self) -> Int { 0 }
+    fn hom(a: &Int, b: &Int) -> List<Int> { if *a == *b { [*a] } else { [] } }
+    fn objects(&self) -> List<Int> { if self.object_count == 2 { [0, 1] } else { [] } }
+    fn pentagon_coherence(a: &Int, b: &Int, c: &Int, d: &Int) -> Bool { Parity.pentagon(a, b, c, d) }
+    fn triangle_coherence(a: &Int, b: &Int) -> Bool { Parity.triangle(a, b) }
+    fn hexagon_coherence_1(a: &Int, b: &Int, c: &Int) -> Bool { Parity.hexagon(a, b, c) }
+    fn hexagon_coherence_2(a: &Int, b: &Int, c: &Int) -> Bool { Parity.hexagon(c, b, a) }
+}
+
+fn make_presheaf() -> Presheaf<Discrete> {
+    Presheaf {
+        sections: set_handle,
+        restrict: restrict_identity,
+        functoriality_id: respects_identity,
+        functoriality_comp: respects_composition,
+    }
+}
+
+fn verify_row(row: &FactorizationTriple, a: Int, b: Int, f: Int, g: Int) {
+    assert_eq(row.obj_a + 0, a);
+    assert_eq(row.obj_b + 0, b);
+    assert_eq(row.mor + 0, 1);
+    assert_eq(row.fa + 0, f);
+    assert_eq(row.gb + 0, g);
+}
+
+fn main() -> Int {
+    let cat = Parity { object_count: 2 };
+    let empty = Parity { object_count: 0 };
+    let conv = day_conv(0, make_presheaf(), make_presheaf());
+    let rows = convolve(&conv, &cat, 1, left_sections, right_sections);
+    assert_eq(rows.len(), 8);
+    let mut i = 0;
+    while i < 8 {
+        let a = i / 4;
+        let b = 1 - a;
+        verify_row(&rows[i], a, b, 10 * a + 1 + ((i / 2) % 2), 10 * b + 5 + (i % 2));
+        i = i + 1;
+    }
+    assert(convolve(&conv, &cat, 1, left_sections, empty_sections).is_empty());
+    assert(convolve(&conv, &empty, 1, left_sections, right_sections).is_empty());
+    0
+}
