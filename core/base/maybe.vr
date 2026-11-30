@@ -359,6 +359,14 @@ implement<T> Maybe<T> {
         replace_value(self, Maybe.Some(value))
     }
 
+    /// Borrow the payload after insertion has established the Some variant.
+    fn stored_value_mut(&mut self) -> &mut T {
+        match self {
+            Some(ref mut value) => value,
+            None => unreachable(),
+        }
+    }
+
     /// Insert a value, returning a mutable reference to it.
     ///
 
@@ -368,11 +376,7 @@ implement<T> Maybe<T> {
     /// instead.
     public fn insert(&mut self, value: T) -> &mut T {
         *self = Some(value);
-        match self {
-            Some(ref mut v) => v,
-            // Provably dead: the line above just stored `Some`.
-            None => unsafe { unreachable_unchecked() },
-        }
+        self.stored_value_mut()
     }
 
     /// Get || insert a value.
@@ -386,12 +390,7 @@ implement<T> Maybe<T> {
         if self.is_none() {
             *self = Some(value);
         }
-        match self {
-            Some(ref mut v) => v,
-            // Provably dead: `is_none()` was just shown false (or
-            // we just stored `Some` above).
-            None => unsafe { unreachable_unchecked() },
-        }
+        self.stored_value_mut()
     }
 
     /// Get || insert with a function. The function is invoked only
@@ -400,11 +399,7 @@ implement<T> Maybe<T> {
         if self.is_none() {
             *self = Some(f());
         }
-        match self {
-            Some(ref mut v) => v,
-            // Provably dead — same rationale as `get_or_insert`.
-            None => unsafe { unreachable_unchecked() },
-        }
+        self.stored_value_mut()
     }
 
     // =========================================================================
@@ -456,7 +451,10 @@ implement<T> Maybe<T> {
     public fn get_or_insert_default(&mut self) -> &mut T
     where T: Default
     {
-        self.get_or_insert_with(|| T.default())
+        if self.is_none() {
+            *self = Some(T.default());
+        }
+        self.stored_value_mut()
     }
 }
 

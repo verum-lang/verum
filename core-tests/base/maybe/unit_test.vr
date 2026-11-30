@@ -28,7 +28,7 @@
 mount core.base.maybe.{Maybe, MaybeIter};
 mount core.base.result.{Result, Ok, Err};
 mount core.base.ordering.{Ordering, Less, Equal, Greater};
-mount core.base.protocols.{DefaultHasher};
+mount core.base.protocols.{Default, DefaultHasher};
 
 // =============================================================================
 // SECTION 1: Type Construction Tests
@@ -782,6 +782,28 @@ fn test_get_or_insert_mutable() {
     *val = 100;
 
     assert_eq(opt.unwrap(), 100);
+}
+
+type DefaultPayload is { value: Int };
+static mut DEFAULT_CALLS: Int = 0;
+
+implement Default for DefaultPayload {
+    fn default() -> Self {
+        unsafe { DEFAULT_CALLS += 1; }
+        DefaultPayload { value: 73 }
+    }
+}
+
+@test
+fn get_or_insert_default_borrows_the_installed_payload() {
+    unsafe { DEFAULT_CALLS = 0; }
+    let mut cell: Maybe<DefaultPayload> = Maybe.None;
+    let installed = cell.get_or_insert_default();
+    assert_eq(installed.value, 73);
+    installed.value = 11;
+    let retained = cell.get_or_insert_default();
+    assert_eq(retained.value, 11);
+    assert_eq(unsafe { DEFAULT_CALLS }, 1);
 }
 
 /// Test get_or_insert_with on Some
