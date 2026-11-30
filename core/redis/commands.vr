@@ -62,17 +62,15 @@ mount core.redis.protocol.RespValue;
 
 pub async fn get(client: &RedisClient, key: &Text) -> Result<Maybe<List<Byte>>, RedisError> {
     let mut a: List<Text> = List.new(); a.push("GET".to_text()); a.push(key.clone());
-    match exec(client, a.as_slice()).await? {
-        RespValue.NullBulk | RespValue.Nil_ => Result.Ok(Maybe.None),
-        RespValue.BulkString(b) => Result.Ok(Maybe.Some(b)),
-        RespValue.SimpleString(s) => Result.Ok(Maybe.Some(s.as_bytes().to_list())),
-        RespValue.Error_(m) => Result.Err(RedisError.Backend(m)),
-        other => Result.Err(RedisError.InvalidReply(f"GET unexpected: {other}")),
-    }
+    expect_optional_bulk(exec(client, a.as_slice()).await?, "GET")
 }
 
 pub async fn get_text(client: &RedisClient, key: &Text) -> Result<Maybe<Text>, RedisError> {
-    match get(client, key).await? {
+    optional_bulk_text(get(client, key).await?)
+}
+
+fn optional_bulk_text(value: Maybe<List<Byte>>) -> Result<Maybe<Text>, RedisError> {
+    match value {
         Maybe.Some(b) => Text.from_utf8(b.as_slice())
             .map(Some).map_err(|e| RedisError.InvalidReply(f"utf8: {e}")),
         Maybe.None => Result.Ok(Maybe.None),
@@ -502,7 +500,11 @@ pub async fn zscore(
     a.push("ZSCORE".to_text().as_bytes().to_list());
     a.push(key.as_bytes().to_list());
     a.push(member.to_list());
-    match exec_bytes(client, &a).await? {
+    decode_score(exec_bytes(client, &a).await?)
+}
+
+fn decode_score(reply: RespValue) -> Result<Maybe<Float>, RedisError> {
+    match reply {
         RespValue.NullBulk | RespValue.Nil_ => Result.Ok(Maybe.None),
         RespValue.BulkString(b) => {
             let s = Text.from_utf8(b.as_slice())
