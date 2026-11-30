@@ -256,6 +256,10 @@ public type CreateViewStmt is {
     public(in core.database.sqlite.native.l5_sql) query: Heap<SelectStmt>,
 };
 
+implement CreateViewStmt {
+    public(in core.database.sqlite.native) fn catalog_name(&self) -> &Text { &self.view.name }
+}
+
 public type DropTargetKind is DtkTable | DtkIndex | DtkView | DtkTrigger;
 
 // -----------------------------------------------------------------------------

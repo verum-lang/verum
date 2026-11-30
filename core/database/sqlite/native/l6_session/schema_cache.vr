@@ -407,6 +407,23 @@ public fn table_meta_from_create(
     root_page: Int,
     created_sql: Text,
 ) -> TableMeta {
+    table_meta_in_schema(ct, root_page, created_sql, ct.table.schema.clone())
+}
+
+public(in core.database.sqlite.native.l6_session) fn view_meta_from_catalog(
+    schema: Text, name: Text, sql: Text,
+) -> TableMeta {
+    TableMeta {
+        schema: schema, name: name, kind: TkView, root_page: 0,
+        columns: List.new(), primary_key_cols: List.new(),
+        strict: false, without_rowid: false, created_sql: sql,
+    }
+}
+
+public(in core.database.sqlite.native.l6_session) fn table_meta_in_schema(
+    ct: &core.database.sqlite.native.l5_sql.ast.CreateTableStmt,
+    root_page: Int, created_sql: Text, schema: Text,
+) -> TableMeta {
     let mut cols: List<ColumnMeta> = List.new();
     let mut pk_cols: List<Text> = List.new();
     let mut i: Int = 0;
@@ -454,7 +471,7 @@ public fn table_meta_from_create(
         k = k + 1;
     }
     TableMeta {
-        schema: ct.table.schema.clone(),
+        schema: schema,
         name: ct.table.name.clone(),
         kind: TkTable,
         root_page: root_page,
