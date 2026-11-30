@@ -1,0 +1,15 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @tags: math, classifier, confidence
+// @expected-panic: confidence must be in [0, 1]
+module classifier_score_bounds;
+mount core.math.guardrails.ClassificationResult;
+
+fn probe_invalid_confidence() -> Int {
+    let mut result = ClassificationResult.new();
+    result.set_score("label", 1.5);
+    0
+}
+
+fn main() { let _ = probe_invalid_confidence(); }

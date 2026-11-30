@@ -1,0 +1,32 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: math, classifier, map
+// @description: Real label scores distinguish absence and zero at an inclusive threshold.
+module classifier_score_values;
+mount core.base.maybe.Maybe;
+mount core.math.guardrails.ClassificationResult;
+
+fn probe_classification_scores() -> Int {
+    let mut result = ClassificationResult.new();
+    result.set_score("zero", 0.0);
+    result.set_score("mid", 0.75);
+    let old = result.get(&"mid");
+    result.set_score("mid", 0.5);
+    match old {
+        Maybe.Some(score) => if score != 0.75 { return 0; },
+        Maybe.None => return 0,
+    }
+    if result.get(&"absent") is Maybe.Some(_) { return 0; }
+    if result.exceeds_threshold(&"absent", 0.0) { return 0; }
+    if !result.exceeds_threshold(&"zero", 0.0) { return 0; }
+    if result.exceeds_threshold(&"zero", 0.01) { return 0; }
+    if !result.exceeds_threshold(&"mid", 0.5) { return 0; }
+    if result.exceeds_threshold(&"mid", 0.51) { return 0; }
+    match result.get(&"mid") {
+        Maybe.Some(score) => if score == 0.5 { 1 } else { 0 },
+        Maybe.None => 0,
+    }
+}
+
+fn main() { assert(probe_classification_scores() == 1); }
