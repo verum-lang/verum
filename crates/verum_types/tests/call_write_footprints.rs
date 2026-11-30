@@ -1985,3 +1985,83 @@ fn callback_writes_keep_only_accounted_for_incoming_shared_loans() {
         }
     }
 }
+
+#[test]
+fn a_checked_method_can_replace_a_field_with_its_own_borrowed_payload() {
+    let types = "
+        type Slot<T> is Empty | Full(T);
+        type Link is { value:Int };
+        type Cursor is { saved:Slot<&Link>, own:Link };
+        type Step is protocol { type Item; fn step(&mut self)->Self.Item; fn label(&self)->Int; };
+        fn refresh(old:Slot<&Link>)->Slot<&Link> {
+            match old { Slot.Empty=>Slot.Empty, Slot.Full(link)=>Slot.Full(link), }
+        }
+    ";
+    let caller = "fn run(input:&Link)->Slot<&Link> {
+        let mut cursor=Cursor{saved:Slot.Full(input),own:Link{value:4}};
+        cursor.step(); cursor.step(); cursor.saved
+    }";
+    for value in ["self.saved", "refresh(self.saved)", "refresh(refresh(self.saved))", "Slot.Empty"] {
+        let body = format!("implement Step for Cursor {{
+            type Item=Int;
+            fn step(&mut self)->Int {{ self.saved={value}; 1 }}
+            fn label(&self)->Int {{ self.own.value }}
+        }}");
+        let found = module_errors("walk", &format!("{types} {body} {caller}"));
+        assert!(found.is_empty(), "{value}: {found:?}");
+    }
+}
+
+#[test]
+fn a_receiver_slot_or_an_opaque_callback_cannot_supply_an_external_field_payload() {
+    let types = "
+        type Slot<T> is Empty | Full(T);
+        type Link is { value:Int };
+        type Cursor is { saved:Slot<&Link>, own:Link };
+        type Step is protocol { fn step(&mut self)->Int; };
+        fn borrow(input:&Link)->Slot<&Link> { Slot.Full(input) }
+    ";
+    let caller = "fn run(input:&Link)->Slot<&Link> {
+        let mut cursor=Cursor{saved:Slot.Full(input),own:Link{value:4}};
+        cursor.step(); cursor.saved
+    }";
+    for value in ["Slot.Full(&self.own)", "borrow(&self.own)"] {
+        let method = format!("implement Step for Cursor {{
+            fn step(&mut self)->Int {{ self.saved={value}; 1 }}
+        }}");
+        let found = module_errors("walk", &format!("{types} {method} {caller}"));
+        assert!(found.iter().any(|error| error.contains("cannot establish the lifetime")), "{value}: {found:?}");
+    }
+    let opaque = "fn run(input:&Link, action:fn(&mut Cursor))->Slot<&Link> {
+        let mut cursor=Cursor{saved:Slot.Full(input),own:Link{value:4}};
+        action(&mut cursor); cursor.saved
+    }";
+    let found = module_errors("walk", &format!("{types} {opaque}"));
+    assert!(found.iter().any(|error| error.contains("cannot establish the lifetime")), "{found:?}");
+}
+
+#[test]
+fn a_registered_transform_must_pass_its_own_return_lifetime_check() {
+    let declarations = "
+        public type Slot<T> is Empty | Full(T);
+        public type Link is { public value:Int };
+        public type Cursor is { public saved:Slot<&Link> };
+        public type Step is protocol { fn step(&mut self)->Int; };
+        implement Step for Cursor { fn step(&mut self)->Int { self.saved=refresh(self.saved); 1 } }
+    ";
+    let client = "mount storage.{Slot, Link, Cursor, Step};
+        fn run(input:&Link)->Slot<&Link> {
+            let mut cursor=Cursor{saved:Slot.Full(input)};
+            cursor.step(); cursor.step(); cursor.saved
+        }
+    ";
+    let accepted = format!("{declarations} fn refresh(old:Slot<&Link>)->Slot<&Link> {{ old }}");
+    let found = registered_errors([("storage", accepted.into()), ("consumer", client.into())]);
+    assert!(found.is_empty(), "{found:?}");
+
+    let escaping = format!("{declarations} fn refresh(old:Slot<&Link>)->Slot<&Link> {{
+        let local=Link{{value:4}}; Slot.Full(&local)
+    }}");
+    let found = registered_errors([("storage", escaping.into()), ("consumer", client.into())]);
+    assert!(found.iter().any(|error| error.contains("cannot establish the lifetime")), "{found:?}");
+}

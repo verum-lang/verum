@@ -45,6 +45,7 @@ struct PreparedReceiver {
     source: CallableSource,
     checker: Heap<TypeChecker>,
     last_checked: Option<SourceFunction>,
+    checked_transforms: Map<usize, SourceFunction>,
     reusable: bool,
 }
 
@@ -87,8 +88,7 @@ impl TypeChecker {
             let fields = self.extract_record_fields(&inner).ok()?;
             if !fields.values().any(|field| match field {
                 Type::Reference { mutable: true, inner } => !self.may_supply_call_borrow(inner),
-                Type::Reference { mutable: false, .. } => true,
-                _ => false,
+                ty => self.carries_stored_loan(ty) && !self.may_store_writable_reference(ty),
             }) {
                 return None;
             }
@@ -111,6 +111,7 @@ impl TypeChecker {
                     source: source.source.clone(),
                     checker: Heap::new(checker),
                     last_checked: None,
+                    checked_transforms: Map::new(),
                     reusable: true,
                 }
             }
@@ -148,6 +149,7 @@ impl PreparedReceiver {
         let mut proved = Map::new();
         let mut writes = List::new();
         let mut stores_element = false;
+        let mut transforms = Map::new();
         while let Some(visit) = pending.pop() {
             remaining = remaining.checked_sub(1)?;
             let selected = match visit {
@@ -167,14 +169,20 @@ impl PreparedReceiver {
             // Only the last checked body still owns every expression receipt
             // in this registry. Generated declarations can share source spans.
             if self.last_checked.as_ref().map(SourceFunction::identity) != Some(selected.identity()) {
-                let item = selected.inherent_method_item()?;
+                let item = &selected.source.module().items[selected.item];
+                let ItemKind::Impl(implementation) = &item.kind else { return None; };
+                remaining = remaining.checked_sub(implementation.items.len())?;
                 // A new check binds fresh type variables even for a previously
                 // visited method. This private checker needs only this body's
                 // expression facts. Keep conflicting sites within that body
                 // ambiguous, without combining them with earlier invocations.
                 checker.type_registry.clear();
                 checker.deref_adjustments.clear();
-                if checker.check_item(&item).is_err()
+                checker.source_type_registration.payload_preserving_assignments.clear();
+                // Keep the selected implementation's associated types and
+                // witnesses in scope, isolating this method's expression facts.
+                let checked = checker.check_selected_impl_member(implementation, selected.declaration());
+                if checked.is_err()
                     || !checker.take_deferred_errors().is_empty()
                     || !checker.diagnostic_sources().is_empty()
                     || checker.diagnostics().iter().any(|d| d.is_error())
@@ -196,13 +204,26 @@ impl PreparedReceiver {
             } else {
                 None
             };
+            let mut transform_sites = List::new();
             let calls = checker.receiver_body_footprint(
                 receiver,
                 selected.declaration(),
                 &mut remaining,
                 &mut writes,
                 store.as_ref(),
+                &mut transform_sites,
             )?;
+            for site in transform_sites {
+                remaining = remaining.checked_sub(1)?;
+                let (owner, function) = checker.type_registry.callable_declaration(site)?;
+                let module = checker.callable_source_module(owner)?;
+                remaining = remaining.checked_sub(module.module().items.len())?;
+                let source = checker.selected_callable_source(site, owner, function)?;
+                if source.member.is_some() { return None; }
+                if !self.checked_transforms.contains_key(&source.identity()) {
+                    transforms.insert(source.identity(), (owner.clone(), source));
+                }
+            }
             pending.push(Visit::Leave(selected));
             for (call, receiver) in calls {
                 let (nested_owner, nested, _) =
@@ -212,6 +233,19 @@ impl PreparedReceiver {
                 }
                 pending.push(Visit::Enter(nested));
             }
+        }
+        // A registered signature fixes the by-value calling convention. Check
+        // the selected function body too: a declaration-only import must not
+        // certify a function that returns a reference to its own local storage.
+        for (identity, (owner, source)) in transforms {
+            let module = source.source.module();
+            remaining = remaining.checked_sub(module.items.len())?;
+            let item = module.items.get(source.item)?;
+            let mut callee = checker.prepare_callable_evidence(&owner, module, &checker.module_registry)?;
+            if callee.check_item(item).is_err() || !callee.take_deferred_errors().is_empty()
+                || !callee.diagnostic_sources().is_empty() || callee.diagnostics().iter().any(|d| d.is_error())
+            { return None; }
+            self.checked_transforms.insert(identity, source);
         }
         if stores_element {
             writes
@@ -544,6 +578,7 @@ impl TypeChecker {
         remaining: &mut usize,
         writes: &mut List<Text>,
         element_store: Option<&(Span, Text)>,
+        transforms: &mut List<Span>,
     ) -> Option<List<(Span, Type)>> {
         use BodyNode::{Block as Body, Expression as Value, Pattern as Binding};
         let mut calls = List::new();
@@ -650,7 +685,7 @@ impl TypeChecker {
                     }
                     ExprKind::Field { expr, field } if is_receiver(expr) => {
                         let ty = self.lookup_field_type(receiver_ty, &field.name)?;
-                        if (!matches!(ty, Type::Reference { mutable: false, .. }) && self.may_supply_call_borrow(&ty))
+                        if (self.may_supply_call_borrow(&ty) && self.may_store_writable_reference(&ty))
                             || !self.footprint_cleanup(&ty, value.span)
                         {
                             return None;
@@ -682,6 +717,16 @@ impl TypeChecker {
                             if !is_receiver(expr) { return None; }
                             let assigned = self.lookup_field_type(receiver_ty, &field.name)?;
                             if self.carries_stored_loan(&assigned) {
+                                if let Some(Some(sites)) = self.source_type_registration
+                                    .payload_preserving_assignments.get(&value.span)
+                                {
+                                    // The assignment evaluated only a typed copy of this slot,
+                                    // or a closed transformation of that copy. Its old payload
+                                    // bounds every loan that can be stored by the replacement.
+                                    *remaining = remaining.checked_sub(sites.len())?;
+                                    transforms.extend(sites.iter().copied());
+                                    continue;
+                                }
                                 if !matches!(op, verum_ast::BinOp::Assign)
                                     || !matches!(assigned, Type::Reference { mutable: false, .. })
                                 { return None; }
@@ -901,6 +946,57 @@ impl TypeChecker {
         Some(calls)
     }
 
+    /// Record the proof while lexical value bindings and the selected argument
+    /// types are available. Borrowing the field would pass its slot address;
+    /// copying it passes only the loans already held in that slot.
+    pub(in crate::infer) fn record_receiver_field_assignment(
+        &mut self, span: Span, left: &Expr, right: &Expr, ty: &Type,
+    ) {
+        if !self.source_type_registration.checking_callable_evidence || span.is_empty() {
+            return;
+        }
+        let transforms = match &left.kind {
+            ExprKind::Field { expr, field } if is_receiver(expr)
+                && !self.may_store_writable_reference(ty) && self.footprint_cleanup(ty, span) =>
+                self.replacement_uses_field_payload(&field.name, right, ty),
+            _ => None,
+        };
+        self.source_type_registration.payload_preserving_assignments.entry(span)
+            .and_modify(|previous| { if *previous != transforms { *previous = None; } })
+            .or_insert(transforms);
+    }
+
+    fn replacement_uses_field_payload(
+        &self, field: &Text, mut value: &Expr, ty: &Type,
+    ) -> Option<List<Span>> {
+        let mut transforms = List::new();
+        for _ in 0..MAX_SOURCE_CALL_STEPS {
+            if self.deref_adjustments.contains_key(&value.span) { return None; }
+            match &value.kind {
+                ExprKind::Paren(inner) => value = inner,
+                ExprKind::Field { expr, field: source } if is_receiver(expr) => {
+                    return (&source.name == field).then_some(transforms);
+                }
+                ExprKind::Call { func, args, .. } => {
+                    let [input] = args.as_slice() else { return None; };
+                    let Type::Function { params, return_type, .. } =
+                        self.type_registry.explicit_input_target(value.span)? else { return None; };
+                    let (_, selected) = self.type_registry.callable_declaration(value.span)?;
+                    if !matches!(func.kind, ExprKind::Path(_))
+                        || !has_explicit_source_semantics(selected)
+                        || !matches!(params.as_slice(), [parameter] if self.types_equivalent(parameter, ty))
+                        || !self.types_equivalent(return_type, ty)
+                    { return None; }
+                    transforms.push(value.span);
+                    value = input;
+                }
+                _ => return crate::infer::returned_values::is_empty_source_variant(self, value, ty)
+                    .then_some(transforms),
+            }
+        }
+        None
+    }
+
     fn footprint_call_returns_closed_value(&self, span: Span) -> bool {
         self.type_registry.lookup_call_target(span).is_some_and(|ty|
             matches!(ty, Type::Function { return_type, .. } if !self.may_supply_call_borrow(&self.unifier.apply(return_type))))
@@ -946,7 +1042,11 @@ impl TypeChecker {
         }
         if self.type_registry.declared_receiver(span).is_some_and(|ty|
             ty.contains_type(|part| matches!(part, Type::DynProtocol { .. }))) {
-            return false;
+            // Shared dispatch may inspect the external object. With no other
+            // input or loan-bearing result it cannot replace our receiver slot.
+            return params.is_empty() && !self.may_supply_call_borrow(&return_type)
+                && matches!(self.type_registry.declared_receiver(span),
+                    Some(Type::Reference { mutable: false, inner }) if matches!(inner.as_ref(), Type::DynProtocol { .. }));
         }
         if self.type_registry.constructed_value(span).is_some()
             || self.type_registry.structural_call_target(span).is_some()

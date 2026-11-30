@@ -319,8 +319,8 @@ implement ErrorChain {
     }
 }
 
-fn following_cause(current: &Maybe<&dyn ErrorSource>) -> Maybe<&dyn ErrorSource> {
-    match *current {
+fn following_cause(current: Maybe<&dyn ErrorSource>) -> Maybe<&dyn ErrorSource> {
+    match current {
         Maybe.None => Maybe.None,
         Maybe.Some(error) => error.source(),
     }
@@ -334,7 +334,7 @@ implement Iterator for ErrorChain {
             Maybe.None => return Maybe.None,
             Maybe.Some(error) => error.description(),
         };
-        self.current = following_cause(&self.current);
+        self.current = following_cause(self.current);
         Maybe.Some(description)
     }
 }
