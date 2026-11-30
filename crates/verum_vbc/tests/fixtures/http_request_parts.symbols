@@ -1,0 +1,5 @@
+net/http.vr Request Request.into_parts Request.new Request.get Request.version Request.header Request.body_bytes Method Version Headers Headers.new Headers.set Headers.get Headers.remove_canonical mount:List
+text/text.vr Text.from Clone@Text.clone Text.clone Text.eq_ignore_case Text.to_lowercase Text.chars Chars Iterator@Chars.next IntoIterator@Chars.into_iter utf8_decode_char_len utf8_char_len Text.from_utf8_unchecked PartialEq@Text.eq
+collections/list.vr List<T>.retain List<T>.retain_mut
+collections/mod.vr mount:List
+intrinsics/runtime/text.vr text_copy text_release_storage char_to_lowercase

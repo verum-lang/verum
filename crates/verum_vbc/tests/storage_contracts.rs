@@ -26,3 +26,13 @@ fn s3_header_query_and_session_signatures_match_independent_vectors() {
         joined_task::check_both_images(module.clone(), &format!("core.probe_sigv4_{name}"), 1);
     }
 }
+
+#[test]
+fn http_transport_receives_request_fields_and_the_optional_owned_body() {
+    let module = joined_task::module_with_rosters(
+        "mod.vr",
+        include_str!("../../../core-tests/net/http/request_parts_test.vr"),
+        &["text_mutation.symbols", "http_request_parts.symbols"],
+    );
+    joined_task::check_both_images(module, "core.probe_request", 1);
+}

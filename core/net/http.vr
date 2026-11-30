@@ -597,6 +597,11 @@ implement Request {
     public fn version(self, version: Version) -> Request {
         Request { version: version, ..self }
     }
+
+    /// Transfer the complete request to an HTTP transport.
+    public fn into_parts(self) -> (Method, Text, Version, Headers, Maybe<List<Byte>>) {
+        (self.method, self.url, self.version, self.headers, self.body)
+    }
 }
 
 implement Debug for Request {

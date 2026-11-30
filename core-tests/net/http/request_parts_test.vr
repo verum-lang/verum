@@ -1,0 +1,17 @@
+mount core.net.http.{Request, Method, Version};
+fn probe_request() -> Int {
+    let request = Request.new(Method.Post, "https://local.test/upload").version(Version.Http2)
+        .header(&"Content-Type", &"application/octet-stream").body_bytes([0_u8, 13_u8, 255_u8]);
+    let (method, url, version, headers, body) = request.into_parts();
+    if !(method is Method.Post) || url != "https://local.test/upload" || !(version is Version.Http2) { return 2; }
+    let bytes = match body { Some(value) => value, None => return 3 };
+    if bytes.len() != 3 || bytes[0] != 0 || bytes[2] != 255 { return 4; }
+    if !(headers.get(&"content-type") is Some(_)) { return 5; }
+    let (_, _, _, _, absent) = Request.get("http://host").into_parts();
+    if !(absent is None) { return 6; }
+    let (_, _, _, _, empty) = Request.get("http://host").body_bytes(List.new()).into_parts();
+    match empty { Some(bytes) if bytes.is_empty() => 1, _ => 7 }
+}
+
+@test
+fn test_transport_consumes_the_request() { assert_eq(probe_request(), 1); }
