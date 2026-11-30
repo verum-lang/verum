@@ -49,7 +49,7 @@
 )
 module core.async.stream;
 
-mount collections.*;
+mount core.collections.*;
 mount core.base.iterator.FromIterator;
 mount super.poll.*;
 mount super.waker.*;
@@ -134,7 +134,7 @@ public type StreamExt is protocol extends Stream {
 
     /// This is useful for using streams in async contexts.
     fn next(&mut self) -> StreamNext<Self> {
-        StreamNext { stream: self }
+        StreamNext.new(self)
     }
 
     /// Map each item to another value.
@@ -661,6 +661,11 @@ implement<S: Stream> StreamExt for S {}
 public type StreamNext<S: Stream> is {
     stream: &mut S,
 };
+
+implement<S: Stream> StreamNext<S> {
+    /// Borrow a stream until its next item is available or the future is dropped.
+    public fn new(stream: &mut S) -> StreamNext<S> { StreamNext { stream: stream } }
+}
 
 implement<S: Stream> Future for StreamNext<S> {
     type Output = Maybe<S.Item>;
