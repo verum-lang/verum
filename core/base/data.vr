@@ -513,7 +513,7 @@ implement Data {
     }
 
     /// Convert to JSON string representation
-    fn to_json(&self) -> Text {
+    public fn to_json(&self) -> Text {
         match self {
             Data.Null => "null".to_text(),
             Data.Bool(b) => if *b { "true" } else { "false" }.to_text(),
@@ -530,10 +530,11 @@ implement Data {
             Data.Float(f) => if f.is_finite() { f.to_text() } else { "null".to_text() },
             Data.Text(ref s) => Data.escape_json_string(s),
             Data.Array(ref arr) => {
-                let items: Text = arr.iter()
-                    .map(|item| item.to_json())
-                    .collect<List<Text>>()
-                    .join(", ");
+                let mut parts: List<Text> = List.with_capacity(arr.len());
+                for item in arr.iter() {
+                    parts.push(item.to_json());
+                }
+                let items = Text.join(parts.as_slice(), &", ");
                 f"[{items}]"
             }
             Data.Object(ref obj) => {
@@ -543,7 +544,7 @@ implement Data {
                     let val_json = v.to_json();
                     parts.push(f"{escaped_key}: {val_json}");
                 }
-                let pairs = parts.join(", ");
+                let pairs = Text.join(parts.as_slice(), &", ");
                 f"{{{pairs}}}"
             }
         }
@@ -560,23 +561,10 @@ implement Data {
     }
 
     /// Convert any value to text representation
-    fn to_string(&self) -> Text {
+    public fn to_string(&self) -> Text {
         match self {
-            Data.Null => "null".to_text(),
-            Data.Bool(b) => b.to_text(),
-            Data.Int(i) => i.to_text(),
-            // RFC 8259 §6: a JSON number is finite — NaN and the
-            // infinities have no JSON representation. Emitting
-            // `f.to_text()` unguarded produced the literals `NaN` and
-            // `inf`, which no conforming parser accepts, so a single
-            // non-finite float made the whole document unreadable.
-            // `null` is the conventional stand-in (it is what
-            // JavaScript's JSON.stringify emits) and keeps this
-            // conversion total, which is what its `-> Text` signature
-            // promises.
-            Data.Float(f) => if f.is_finite() { f.to_text() } else { "null".to_text() },
-            Data.Text(ref s) => s.clone(),
-            Data.Array(_) | Data.Object(_) => self.to_json(),
+            Data.Text(s) => s.clone(),
+            _ => self.to_json(),
         }
     }
 
@@ -737,7 +725,7 @@ implement Index<Int> for Data {
 
 implement Debug for Data {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
-        f.write(self.to_json())
+        f.write_str(&self.to_json())
     }
 }
 
