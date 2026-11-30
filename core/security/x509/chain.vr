@@ -426,7 +426,7 @@ fn verify_rsa_pkcs1(
     match issuer_key {
         SubjectPublicKey.Rsa(rsa) => {
             let vk = RsaVerifyKey.new(List.from_slice(rsa.modulus_bytes()), List.from_slice(rsa.exponent_bytes()));
-            let digest = hash_message(hash.clone(), message);
+            let digest = hash_message(&hash, message);
             // Declared order is (public_key, digest, signature, hash). The
             // call used to pass (key, HASH, digest, signature), so the digest
             // arrived where the signature belongs and the hash where the digest
@@ -455,7 +455,7 @@ fn verify_rsa_pss(
                 RsaPssHash.Sha384Hash => RsaHash.Sha384_,
                 RsaPssHash.Sha512Hash => RsaHash.Sha512_,
             };
-            let digest = hash_message(rsa_hash.clone(), message);
+            let digest = hash_message(&rsa_hash, message);
             // Declared order is (public_key, digest, signature, hash, salt_length).
             // The call used to pass four arguments in the order
             // (key, hash, digest, signature) and discard `salt_len` with a
@@ -517,7 +517,7 @@ fn verify_ed25519_cert(
     }
 }
 
-fn hash_message(hash: RsaHash, msg: &[Byte]) -> List<Byte> {
+fn hash_message(hash: &RsaHash, msg: &[Byte]) -> List<Byte> {
     match hash {
         RsaHash.Sha256_ => List.from_slice(&Sha256.digest(msg)[..]),
         RsaHash.Sha384_ => List.from_slice(&Sha384.digest(msg)[..]),
