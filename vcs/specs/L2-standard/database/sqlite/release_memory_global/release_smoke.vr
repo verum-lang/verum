@@ -1,5 +1,5 @@
-// @test: run-interpreter
-// @tier: 0
+// @test: differential
+// @tier: 0,1
 // @level: L2
 // @tags: sqlite, release_memory_global, capi
 // @timeout: 5000
@@ -29,7 +29,13 @@ fn probe_release_budget() -> Int {
     engine.set_reclaimable(10_i64);
     if engine.sqlite3_release_memory(&zero) != 0 { return 0; }
     if engine.sqlite3_release_memory(&request) != 10 { return 0; }
-    if engine.released_bytes() == 510_i64 && engine.call_count() == 7_i64 { 1 } else { 0 }
+    if engine.released_bytes() != 510_i64 || engine.call_count() != 7_i64 { return 0; }
+
+    engine.set_reclaimable(20_i64);
+    let exact = from_int(20);
+    if engine.sqlite3_release_memory(&exact) != 20 { return 0; }
+    if engine.sqlite3_release_memory(&request) != 0 { return 0; }
+    if engine.released_bytes() == 530_i64 && engine.call_count() == 9_i64 { 1 } else { 0 }
 }
 
 fn main() { assert(probe_release_budget() == 1); }

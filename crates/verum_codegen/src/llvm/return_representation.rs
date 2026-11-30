@@ -509,6 +509,56 @@ fn single_protected_call(
     None
 }
 
+/// Identify the only native argument holding a freshly emitted shared spill.
+/// Copies inside one basic block cannot publish its address. Another incoming
+/// edge, an opaque adaptation or an intervening operation ends that proof.
+fn private_spill_argument(
+    body: &[I],
+    call: usize,
+    targets: &Set<usize>,
+    sites: &Map<usize, List<ReferenceSiteKind>>,
+    arguments: impl Iterator<Item = Option<Reg>>,
+) -> Option<usize> {
+    if targets.contains(&call) {
+        return None;
+    }
+    let mut origin = call;
+    let spilled = loop {
+        origin = origin.checked_sub(1)?;
+        match body.get(origin)? {
+            I::Ref { dst, .. } => {
+                if !sites.get(&origin)?.contains(&ReferenceSiteKind::FreshSharedSpill(dst.0)) {
+                    return None;
+                }
+                break *dst;
+            }
+            I::Mov { .. } | I::Nop | I::SetCallWitness { .. } | I::BindMethodReceiver { .. }
+            | I::BindProtocolReceiver { .. } if !targets.contains(&origin) => {}
+            _ => return None,
+        }
+    };
+    // The setup ends at the preceding borrow or non-copy operation. Track
+    // its copies once, regardless of the number of actual native arguments.
+    let mut aliases = Set::from_iter([spilled]);
+    for op in &body[origin + 1..call] {
+        if let I::Mov { dst, src } = op {
+            if aliases.contains(src) {
+                aliases.insert(*dst);
+            } else {
+                aliases.remove(dst);
+            }
+        }
+    }
+    let mut selected = None;
+    for (index, reg) in arguments.enumerate() {
+        if aliases.contains(&reg?) {
+            if selected.is_some() { return None; }
+            selected = Some(index);
+        }
+    }
+    selected
+}
+
 impl<'a, 'ctx> Analysis<'a, 'ctx> {
     #[cfg(test)]
     pub(super) fn new(
@@ -1158,6 +1208,10 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::Call { dst, args, .. } | I::CallG { dst, args, .. } | I::CallM { dst, args, .. } => {
                     let result = if let Some((id, receipt)) = calls.get(&pc) {
                         let callee = self.emitted_body(*id);
+                        let private_spill = if callee.may_write && callee.parameter_uses.contains(&1) {
+                            private_spill_argument(instructions, pc, &branch_targets, &sites,
+                                receipt.arguments.iter().map(|arg| arg.carrier_register()))
+                        } else { None };
                         let inputs: List<_> = receipt
                             .arguments
                             .iter()
@@ -1194,10 +1248,11 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                         ArgumentView::FieldCellOrRegister(_)
                                     ) && state.cells.get(&reg) == Some(&false));
                                 use_input(Reg(reg), if identity { demand } else { 8 }, &state);
-                                // A shared spill may be opened for a read-only
-                                // argument when the selected body only reads it.
-                                let reads_shared = !callee.may_write
-                                    && matches!(value, R::SharedLocalSlot | R::ReadOnlyFieldSlot)
+                                // Aliased shared storage must remain live across effects. A
+                                // private spill reaches only this object-consuming argument,
+                                // so writes through other inputs cannot replace its word.
+                                let reads_shared = matches!(value, R::SharedLocalSlot | R::ReadOnlyFieldSlot)
+                                    && (!callee.may_write || private_spill == Some(index))
                                     && self.declaration(*id)
                                         .and_then(|f| f.semantic_params.as_ref()?.get(index)?.as_ref())
                                         .is_some_and(|param| matches!(param, TypeRef::Reference {
@@ -1268,7 +1323,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     use_input(*src, 8, &state);
                     let shared_slot = matches!(instruction, I::Ref { .. })
                         && sites.get(&pc).is_some_and(|sites| {
-                            sites.contains(&ReferenceSiteKind::SlotOutput(dst.0))
+                            sites.contains(&ReferenceSiteKind::FreshSharedSpill(dst.0))
+                                || sites.contains(&ReferenceSiteKind::SlotOutput(dst.0))
                         });
                     write = Some((*dst, if shared_slot { R::SharedLocalSlot } else { R::Unknown }));
                 }
