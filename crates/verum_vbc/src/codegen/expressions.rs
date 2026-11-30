@@ -19538,9 +19538,9 @@ impl VbcCodegen {
             let arm_type = self.declared_expression_result(
                 &arm.body, arm_result, arm_start, self.ctx.instructions.len(),
             );
-            let arm_evidence = arm_type.map(ReturnEvidence::Exact).or_else(|| {
-                self.constructor_application(&arm.body, None, None, 0)
-            });
+            let arm_evidence = arm_type.map(ReturnEvidence::Exact)
+                .or_else(|| self.branch_result_evidence(&arm.body))
+                .or_else(|| self.constructor_application(&arm.body, None, None, 0));
             result_type = result_type.and_then(|previous| previous.join(arm_evidence?));
             if std::env::var("VERUM_TRACE_MATCH_ARM").is_ok() {
                 eprintln!(
@@ -22924,7 +22924,7 @@ impl VbcCodegen {
         };
         // Each component's actual producer supplies its declaration, including
         // calls and interpolations resolved only while compiling that component.
-        let mut component_types = Some(verum_common::List::with_capacity(elements.len()));
+        let mut component_types = verum_common::List::with_capacity(elements.len());
         // Now compile all elements and move them to their pre-allocated registers
         for (i, elem) in elements.iter().enumerate() {
             let start = self.ctx.instructions.len();
@@ -22932,21 +22932,30 @@ impl VbcCodegen {
                 .compile_call_operand(elem, expected_parts.as_ref().map(|parts| &parts[i]))?
                 .or_internal("tuple element has no value")?;
             let declared = self.copy_source_type(elem, elem_val, start, self.ctx.instructions.len());
-            if let (Some(types), Some(ty)) = (&mut component_types, &declared) {
-                types.push(ty.clone());
-            } else {
-                component_types = None;
-            }
             let target_reg = Reg(first_reg.0 + i as u16);
             if elem_val != target_reg {
                 self.emit_declared_value_store(elem, elem_val, declared.as_ref(), |src|
                     Instruction::Mov { dst: target_reg, src })?;
                 self.ctx.free_temp(elem_val);
             }
+            component_types.push(declared);
         }
 
-        self.ctx.declared_result_types.insert(span,
-            component_types.map(|types| crate::types::TypeRef::Tuple(types.into())));
+        let declaration = if component_types.iter().all(Option::is_some) {
+            Some(crate::types::TypeRef::Tuple(component_types.into_iter().flatten().collect()))
+        } else {
+            // A sibling branch can supply a nullary variant's type arguments.
+            // Its other fields must still match these actual producers after
+            // the branch's pattern bindings go out of scope.
+            for (element, ty) in elements.iter().zip(component_types) {
+                let span = Self::normalized_place(element).span;
+                if let Some(ty) = ty && span.start < span.end {
+                    self.ctx.declared_result_types.insert(span, Some(ty));
+                }
+            }
+            None
+        };
+        self.ctx.declared_result_types.insert(span, declaration);
 
         let result = self.ctx.alloc_temp();
 

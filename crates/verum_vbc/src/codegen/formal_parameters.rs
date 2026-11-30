@@ -13,6 +13,7 @@ use verum_common::List;
 pub(super) enum ReturnEvidence {
     Exact(TypeRef),
     Constructor { owner: TypeId, args: List<Option<TypeRef>> },
+    Tuple(List<ReturnEvidence>),
 }
 
 impl ReturnEvidence {
@@ -25,20 +26,45 @@ impl ReturnEvidence {
         }
     }
 
+    pub(super) fn tuple(fields: List<Self>) -> Self {
+        if fields.is_empty() { return Self::Exact(TypeRef::Concrete(TypeId::UNIT)); }
+        if fields.iter().all(|field| matches!(field, Self::Exact(_))) {
+            Self::Exact(TypeRef::Tuple(fields.into_iter().filter_map(Self::complete).collect()))
+        } else {
+            Self::Tuple(fields)
+        }
+    }
+
     pub(super) fn complete(self) -> Option<TypeRef> {
-        match self { Self::Exact(ty) => Some(ty), Self::Constructor { .. } => None }
+        match self { Self::Exact(ty) => Some(ty), _ => None }
     }
 
     pub(super) fn join(self, other: Self) -> Option<Self> {
-        use ReturnEvidence::{Constructor, Exact};
+        self.join_at(other, crate::types::MAX_TYPE_REF_DEPTH)
+    }
+
+    fn join_at(self, other: Self, depth: usize) -> Option<Self> {
+        use ReturnEvidence::{Constructor, Exact, Tuple};
+        let next = depth.checked_sub(1)?;
         let (owner, mut args, other) = match (self, other) {
+            (Exact(TypeRef::Concrete(TypeId::NEVER)), other) |
+            (other, Exact(TypeRef::Concrete(TypeId::NEVER))) => return Some(other),
             (Exact(left), Exact(right)) => return super::place_copies::join_result_types(
                 Some(left), Some(right)).map(Exact),
+            (Tuple(left), Tuple(right)) if left.len() == right.len() => {
+                return Some(Self::tuple(left.into_iter().zip(right)
+                    .map(|(a, b)| a.join_at(b, next)).collect::<Option<_>>()?));
+            }
+            (Tuple(fields), Exact(TypeRef::Tuple(known))) |
+            (Exact(TypeRef::Tuple(known)), Tuple(fields)) if fields.len() == known.len() => {
+                return Some(Self::tuple(fields.into_iter().zip(known)
+                    .map(|(field, ty)| field.join_at(Exact(ty), next)).collect::<Option<_>>()?));
+            }
             (Constructor { owner, args }, other) | (other, Constructor { owner, args }) =>
                 (owner, args, other),
+            _ => return None,
         };
         match other {
-            Exact(TypeRef::Concrete(TypeId::NEVER)) => return Some(Constructor { owner, args }),
             Exact(TypeRef::Instantiated { base, args: known }) if base == owner && known.len() == args.len() => {
                 for (slot, ty) in args.iter_mut().zip(known) {
                     if slot.as_ref().is_some_and(|existing| existing != &ty) { return None; }

@@ -411,6 +411,12 @@ impl VbcCodegen {
     pub(super) fn selected_variant_declaration(
         &self, owner: TypeId, tag: u32, operands: &[Expr], expected: Option<&TypeRef>,
     ) -> Option<TypeRef> {
+        self.selected_variant_application(owner, tag, operands, expected)?.complete()
+    }
+
+    pub(super) fn selected_variant_application(
+        &self, owner: TypeId, tag: u32, operands: &[Expr], expected: Option<&TypeRef>,
+    ) -> Option<super::formal_parameters::ReturnEvidence> {
         let declaration = self.type_by_id(owner)?;
         if declaration.kind != TypeKind::Sum { return None; }
         let variant = declaration.variants.iter().find(|variant| variant.tag == tag)?;
@@ -418,7 +424,7 @@ impl VbcCodegen {
         let arguments = variant.fields.iter().zip(operands)
             .map(|(field, operand)| Some((field.declaration_type.as_ref()?, Cow::Borrowed(operand))))
             .collect::<Option<verum_common::List<_>>>()?;
-        self.instantiate_constructor_fields(owner, arguments, expected, None, 0)?.complete()
+        self.instantiate_constructor_fields(owner, arguments, expected, None, 0)
     }
 
     fn instantiate_constructor_fields(

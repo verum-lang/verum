@@ -230,11 +230,12 @@ impl VbcCodegen {
                     Some(TypeRef::Concrete(crate::types::TypeId::UNIT)),
                     |branch| nested(branch, None),
                 );
-                match (left, right) {
-                    (Some(known), None) => self.bind_nullary_branch(else_branch.as_deref()?, known),
-                    (None, Some(known)) => self.bind_nullary_branch(then_branch.expr.as_deref()?, known),
-                    (left, right) => join_result_types(left, right),
-                }
+                use super::formal_parameters::ReturnEvidence;
+                let left = left.map(ReturnEvidence::Exact)
+                    .or_else(|| self.branch_result_evidence(then_branch.expr.as_deref()?))?;
+                let right = right.map(ReturnEvidence::Exact)
+                    .or_else(|| self.branch_result_evidence(else_branch.as_deref()?))?;
+                left.join(right)?.complete()
             }
             ExprKind::Closure { .. } => self.compiled_callable_signature(expr).cloned(),
             ExprKind::Path(_) => {
@@ -471,37 +472,58 @@ impl VbcCodegen {
         None
     }
 
-    /// Fill otherwise unconstrained parameters of a selected empty sum arm
-    /// from the other result. Every returning edge must agree, including
-    /// nested conditionals. An arbitrary unknown value supplies no evidence.
-    fn bind_nullary_branch(&self, branch: &Expr, expected: TypeRef) -> Maybe<TypeRef> {
-        let never = TypeRef::Concrete(crate::types::TypeId::NEVER);
-        if expected == never { return None; }
-        let mut pending = verum_common::List::from_iter([branch]);
-        let mut remaining = 4096_usize;
-        while let Some(value) = pending.pop() {
+    /// An emitted empty variant can leave type arguments open. Collect it and
+    /// the declarations of its tuple siblings from their original scopes.
+    pub(super) fn branch_result_evidence(&self, branch: &Expr) -> Maybe<super::formal_parameters::ReturnEvidence> {
+        use super::formal_parameters::ReturnEvidence;
+        use verum_common::List;
+        enum Work<'a> { Visit(&'a Expr, usize), Tuple(usize), Join }
+        let mut pending = List::from_iter([Work::Visit(branch, crate::types::MAX_TYPE_REF_DEPTH)]);
+        let mut values = List::<ReturnEvidence>::new();
+        let mut remaining = crate::types::MAX_TYPE_REF_NODES;
+        while let Some(work) = pending.pop() {
             remaining = remaining.checked_sub(1)?;
+            let (value, depth) = match work {
+                Work::Visit(value, depth) => (value, depth.checked_sub(1)?),
+                Work::Tuple(count) => {
+                    let start = values.len().checked_sub(count)?;
+                    let fields = values.split_off(start);
+                    values.push(ReturnEvidence::tuple(fields));
+                    continue;
+                }
+                Work::Join => {
+                    let right = values.pop()?;
+                    let left = values.pop()?;
+                    values.push(left.join(right)?);
+                    continue;
+                }
+            };
             let value = Self::normalized_place(value);
             if let Some(Some(ty)) = self.ctx.declared_result_types.get(&value.span) {
-                if ty != &expected && ty != &never { return None; }
+                values.push(ReturnEvidence::Exact(ty.clone()));
                 continue;
             }
             if let Some(&(owner, tag)) = self.ctx.nullary_result_variants.get(&value.span) {
-                if self.selected_variant_declaration(owner, tag, &[], Some(&expected))? != expected {
-                    return None;
-                }
+                values.push(self.selected_variant_application(owner, tag, &[], None)?);
                 continue;
             }
             match &value.kind {
-                ExprKind::Block(block) | ExprKind::Unsafe(block) => pending.push(block.expr.as_deref()?),
+                ExprKind::Block(block) | ExprKind::Unsafe(block) =>
+                    pending.push(Work::Visit(block.expr.as_deref()?, depth)),
+                ExprKind::Tuple(elements) if elements.len() <= remaining => {
+                    pending.push(Work::Tuple(elements.len()));
+                    pending.extend(elements.iter().rev().map(|element| Work::Visit(element, depth)));
+                }
                 ExprKind::If { then_branch, else_branch, .. } => {
-                    pending.push(then_branch.expr.as_deref()?);
-                    pending.push(else_branch.as_deref()?);
+                    pending.push(Work::Join);
+                    pending.push(Work::Visit(else_branch.as_deref()?, depth));
+                    pending.push(Work::Visit(then_branch.expr.as_deref()?, depth));
                 }
                 _ => return None,
             }
+            if pending.len() > remaining { return None; }
         }
-        Some(expected)
+        values.pop()
     }
 
     fn copy_active_declaration(&self, reg: Reg) -> Maybe<TypeRef> {

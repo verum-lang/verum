@@ -218,3 +218,50 @@ fn receiver_arguments_supply_the_type_of_a_fieldless_sum_case() {
     let ast = Parser::new(&wrong).parse_module().unwrap();
     assert!(VbcCodegen::new().compile_module(&ast).is_err());
 }
+
+#[test]
+fn conditional_tuples_keep_each_branches_own_constructor_and_sibling_types() {
+    let source = r#"
+        type Choice<T> is Empty | Value(T);
+        type Other<T> is Empty | Value(T);
+        type Pair is { fields: (Choice<Int>, Choice<Byte>, Int) };
+        fn choose(flag: Bool) -> Pair {
+            let fields = BRANCH;
+            Pair { fields: fields }
+        }
+        fn code(pair: Pair) -> Int {
+            let (left, right, count) = pair.fields;
+            match (left, right) {
+                (Choice.Value(n), Choice.Empty) => n + count,
+                (Choice.Empty, Choice.Value(b)) => (b as Int) + count,
+                _ => 0,
+            }
+        }
+        fn main() -> Int { code(choose(true)) + code(choose(false)) }
+    "#;
+    let present = "{ let count = 11; (Choice.Value(31), Choice.Empty, count) }";
+    let empty = |fields: &str| format!("{{ let count = 17; {fields} }}");
+    let valid = "(Choice.Empty, Choice.Value(14_u8), count)";
+    for form in ["if flag TRUE else FALSE", "match flag { true => TRUE, false => FALSE }"] {
+        let program = |fields| source.replace("BRANCH", &form.replace("TRUE", present).replace("FALSE", &empty(fields)));
+        let text = program(valid);
+        let ast = Parser::new(&text).parse_module().unwrap();
+        let original = VbcCodegen::new().compile_module(&ast).unwrap();
+        let wire = verum_vbc::serialize::serialize_module(&original).unwrap();
+        let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+        for module in [original, decoded] {
+            let entry = module.find_function_by_name("main").unwrap();
+            let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73), "{form}");
+        }
+        for wrong in [
+            "(Other.Empty, Choice.Value(14_u8), count)",
+            "(Choice.Empty, Choice.Value(14_u8), true)",
+            "(Choice.Empty, Choice.Value(14_u8))",
+        ] {
+            let invalid = program(wrong);
+            let ast = Parser::new(&invalid).parse_module().unwrap();
+            assert!(VbcCodegen::new().compile_module(&ast).is_err(), "{form}: {wrong}");
+        }
+    }
+}
