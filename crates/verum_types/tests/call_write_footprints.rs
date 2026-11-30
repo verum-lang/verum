@@ -1843,3 +1843,39 @@ fn a_result_from_a_shared_bound_receiver_retains_its_storage_and_payload() {
         }
     }
 }
+
+#[test]
+fn a_selected_element_store_retains_the_input_and_all_other_writes_stay_checked() {
+    let slot = declaration(include_str!("../../../core/collections/deque.vr"), "deque_storage_write");
+    let run = |method: &str, client: &str| {
+        let owner = format!("public type Deque<T> is {{public count:Int}}; {slot}
+            fn call<T>(queue:&mut Deque<T>, cb:fn(&mut Deque<T>)) {{cb(queue);}}
+            implement<T> Deque<T> {{public fn install(&mut self, value:T) {{ {method} }} }}");
+        registered_errors([("core.collections.deque", owner.into()),
+            ("consumer", format!("mount core.collections.deque.Deque; {client}").into())])
+    };
+    let store = "unsafe { deque_storage_write(self, self.count, value); } self.count = self.count + 1;";
+    let transfer = "fn append<T>(mut queue:Deque<T>, value:T)->Deque<T> { queue.install(value); queue }";
+    let good = run(store, transfer);
+    assert!(good.is_empty(), "{good:?}");
+    let escaped = run(store, "fn escape(mut queue:Deque<&Int>)->Deque<&Int> {
+        let short=73; queue.install(&short); queue }");
+    assert!(escaped.iter().any(|e| e.contains("short") && e.contains("does not live long enough")), "{escaped:?}");
+    for branch in [
+        format!("if self.count == 0 {{ return; }} {store}"),
+        format!("if self.count == 0 {{ {store} }}"),
+        format!("let value=value; {store}"),
+        format!("call(self, |q| {{ q.count=0; }}); {store}"),
+    ] {
+        let errors = run(&branch, transfer);
+        assert!(errors.iter().any(|e| e.contains("cannot establish")), "{branch}: {errors:?}");
+    }
+    let destructor = "type Cell is { public saved:&Int };
+        type Drop is protocol {fn drop(&mut self);};
+        type affine Ticket is {target:&mut Cell, saved:&Int};
+        implement Drop for Ticket {fn drop(&mut self){self.target.saved=self.saved;}}
+        fn escaping(mut ring:Deque<Ticket>, cell:&mut Cell) {
+            let local=37; ring.install(Ticket {target:cell,saved:&local}); }";
+    let errors = run(store, destructor);
+    assert!(errors.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{errors:?}");
+}

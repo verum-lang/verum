@@ -1877,7 +1877,7 @@ impl TypeChecker {
         Some((operation, positions))
     }
 
-    fn direct_owned_slot_write(
+    pub(super) fn direct_owned_slot_write(
         &self,
         span: verum_ast::Span,
         params: &[Type],
@@ -2391,7 +2391,7 @@ impl TypeChecker {
         self.retain_slot_payload(receiver, value, &element, span)
     }
 
-    fn retain_slot_payload(
+    pub(super) fn retain_slot_payload(
         &mut self,
         owner: &Expr,
         value: &Expr,

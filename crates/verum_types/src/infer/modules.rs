@@ -17158,15 +17158,35 @@ impl TypeChecker {
                     && kind.is_some_and(|kind| kind.meta().is_borrowed && kind.meta().allows_mutation)
                     && tc.retain_runtime_append(span, receiver, method, args)?;
                 if !appended {
-                    let fields = if borrowed_deref_target.is_none()
+                    let writes = if borrowed_deref_target.is_none()
                         && borrow.is_some_and(|(_, mutable, _)| mutable)
                     {
                         tc.selected_receiver_loan_writes(span)
                     } else { None };
-                    let receiver_writes = borrow.map(|(expr, mutable, ty)| (expr, mutable, ty, fields.as_deref()));
-                    // Its stack slot moves, but a consumed receiver can still
-                    // write through capabilities stored inside the value.
-                    tc.retain_possible_call_writes(args, parameters, consumed_parameter.then_some(receiver), receiver_writes)?;
+                    use super::callable_properties::ReceiverLoanWrites;
+                    let stored = if matches!(writes, Some(ReceiverLoanWrites::StoreElement))
+                        && let ([input], Some([element])) = (args, parameters)
+                        && !tc.deref_adjustments.contains_key(&input.span)
+                    {
+                        // A failure before the store can retire the argument.
+                        // Its destructor can use its own capabilities, but it
+                        // does not receive the caller's ring metadata.
+                        if !tc.footprint_cleanup(element, input.span) {
+                            tc.retain_possible_call_writes(args, parameters, None, None)?;
+                        }
+                        tc.retain_slot_payload(receiver, input, element, span)?
+                    } else { false };
+                    if !stored {
+                        // A proven transfer still needs a known destination at
+                        // this call. Otherwise the whole receiver may be changed.
+                        let fields = match &writes {
+                            Some(ReceiverLoanWrites::Fields(fields)) => Some(fields.as_slice()),
+                            _ => None,
+                        };
+                        let receiver_writes = borrow.map(|(expr, mutable, ty)| (expr, mutable, ty, fields));
+                        // A consumed receiver can still write through its capabilities.
+                        tc.retain_possible_call_writes(args, parameters, consumed_parameter.then_some(receiver), receiver_writes)?;
+                    }
                 }
             }
             Ok(result)

@@ -48,8 +48,16 @@ struct PreparedReceiver {
     reusable: bool,
 }
 
+pub(in crate::infer) enum ReceiverLoanWrites {
+    Fields(List<Text>),
+    StoreElement,
+}
+
 impl TypeChecker {
-    pub(in crate::infer) fn selected_receiver_loan_writes(&mut self, span: Span) -> Option<List<Text>> {
+    pub(in crate::infer) fn selected_receiver_loan_writes(
+        &mut self,
+        span: Span,
+    ) -> Option<ReceiverLoanWrites> {
         if self.source_type_registration.checking_callable_evidence {
             return None;
         }
@@ -60,7 +68,7 @@ impl TypeChecker {
         else {
             return None;
         };
-        let (record, _) = self.conversion_nominal_head(&inner)?;
+        let (record, arguments) = self.conversion_nominal_head(&inner)?;
         if !matches!(
             self.source_type_registration
                 .completed_declaration(&record)?
@@ -69,7 +77,13 @@ impl TypeChecker {
         ) {
             return None;
         }
-        if self.declared_runtime_storage_carrier(&record).is_none() {
+        let carrier = self.declared_runtime_storage_carrier(&record);
+        let element_parameter = carrier.is_some()
+            && matches!((arguments, self.type_registry.lookup_call_target(span)),
+                ([element], Some(Type::Function { params, return_type, .. }))
+                    if matches!(params.as_slice(), [input] if self.types_equivalent(element, input))
+                        && self.unifier.apply(return_type) == Type::Unit);
+        if carrier.is_none() {
             let fields = self.extract_record_fields(&inner).ok()?;
             if !fields.values().any(|field| match field {
                 Type::Reference { mutable: true, inner } => !self.may_supply_call_borrow(inner),
@@ -79,8 +93,12 @@ impl TypeChecker {
                 return None;
             }
         }
-        let (owner, source) = self.receiver_forwarding_target(span, &inner)?;
-        let previous = self.source_type_registration.receiver_proofs.as_mut()
+        let (owner, source, needs_transfer) =
+            self.receiver_forwarding_target(span, &inner, element_parameter)?;
+        let previous = self
+            .source_type_registration
+            .receiver_proofs
+            .as_mut()
             .and_then(|scope| scope.prepared.take());
         let snapshot = self.module_registry.read().clone();
         let mut prepared = match previous {
@@ -97,7 +115,7 @@ impl TypeChecker {
                 }
             }
         };
-        let result = prepared.prove(&owner, &inner, source);
+        let result = prepared.prove(&owner, &inner, source, element_parameter, needs_transfer);
         if !snapshot.shares_read_context(&self.module_registry.read()) {
             return None;
         }
@@ -109,17 +127,27 @@ impl TypeChecker {
 }
 
 impl PreparedReceiver {
-    fn prove(&mut self, owner: &Text, receiver: &Type, source: SourceFunction) -> Option<List<Text>> {
-        let mut remaining = MAX_SOURCE_CALL_STEPS.checked_sub(source.source.module().items.len())?;
+    fn prove(
+        &mut self,
+        owner: &Text,
+        receiver: &Type,
+        source: SourceFunction,
+        element_parameter: bool,
+        needs_transfer: bool,
+    ) -> Option<ReceiverLoanWrites> {
+        let mut remaining =
+            MAX_SOURCE_CALL_STEPS.checked_sub(source.source.module().items.len())?;
         let checker = &mut self.checker;
         enum Visit {
             Enter(SourceFunction),
             Leave(SourceFunction),
         }
+        let root = source.identity();
         let mut pending = List::from_single(Visit::Enter(source));
         let mut active = Set::new();
         let mut proved = Map::new();
         let mut writes = List::new();
+        let mut stores_element = false;
         while let Some(visit) = pending.pop() {
             remaining = remaining.checked_sub(1)?;
             let selected = match visit {
@@ -151,18 +179,41 @@ impl PreparedReceiver {
                 }
                 self.last_checked = Some(selected.clone());
             }
-            let calls =
-                checker.receiver_body_footprint(receiver, selected.declaration(), &mut remaining, &mut writes)?;
+            let store = if selected.identity() == root && element_parameter {
+                let store =
+                    checker.unconditional_element_store(selected.declaration(), &mut remaining);
+                if needs_transfer && store.is_none() {
+                    return None;
+                }
+                stores_element = store.is_some();
+                store
+            } else {
+                None
+            };
+            let calls = checker.receiver_body_footprint(
+                receiver,
+                selected.declaration(),
+                &mut remaining,
+                &mut writes,
+                store.as_ref(),
+            )?;
             pending.push(Visit::Leave(selected));
             for (call, receiver) in calls {
-                let (nested_owner, nested) = checker.receiver_forwarding_target(call, &receiver)?;
+                let (nested_owner, nested, _) =
+                    checker.receiver_forwarding_target(call, &receiver, false)?;
                 if &nested_owner != owner {
                     return None;
                 }
                 pending.push(Visit::Enter(nested));
             }
         }
-        Some(writes)
+        if stores_element {
+            writes
+                .is_empty()
+                .then_some(ReceiverLoanWrites::StoreElement)
+        } else {
+            Some(ReceiverLoanWrites::Fields(writes))
+        }
     }
 }
 
@@ -171,7 +222,8 @@ impl TypeChecker {
         &mut self,
         span: Span,
         receiver: &Type,
-    ) -> Option<(Text, SourceFunction)> {
+        element_parameter: bool,
+    ) -> Option<(Text, SourceFunction, bool)> {
         let Type::Reference { inner, .. } = self.type_registry.declared_receiver(span)? else {
             return None;
         };
@@ -194,6 +246,7 @@ impl TypeChecker {
         {
             return None;
         }
+        let mut needs_transfer = false;
         for parameter in &params {
             let value = match parameter {
                 Type::Reference {
@@ -203,7 +256,10 @@ impl TypeChecker {
                 value => value,
             };
             if self.may_supply_call_borrow(value) || !self.footprint_cleanup(value, span) {
-                return None;
+                if !element_parameter {
+                    return None;
+                }
+                needs_transfer = true;
             }
         }
         let (owner, declaration) = self.type_registry.callable_declaration(span)?;
@@ -218,6 +274,7 @@ impl TypeChecker {
         Some((
             owner.clone(),
             self.selected_callable_source(span, owner, declaration)?,
+            needs_transfer,
         ))
     }
 
@@ -385,12 +442,102 @@ impl TypeChecker {
         true
     }
 
+    /// A value can bypass cleanup only when the checked body transfers that
+    /// exact parameter, unconditionally, into the declared receiver storage.
+    fn unconditional_element_store(
+        &self,
+        declaration: &FunctionDecl,
+        remaining: &mut usize,
+    ) -> Option<(Span, Text)> {
+        let FunctionBody::Block(body) = declaration.body.as_ref()? else {
+            return None;
+        };
+        let [receiver, argument] = declaration.params.as_slice() else {
+            return None;
+        };
+        let verum_ast::FunctionParamKind::Regular {
+            pattern,
+            default_value: None,
+            ..
+        } = &argument.kind
+        else {
+            return None;
+        };
+        let PatternKind::Ident {
+            name,
+            mutable: false,
+            by_ref: false,
+            subpattern: None,
+            ..
+        } = &pattern.kind
+        else {
+            return None;
+        };
+        if !matches!(receiver.kind, verum_ast::FunctionParamKind::SelfRefMut)
+            || !argument.attributes.is_empty()
+            || !receiver.attributes.is_empty()
+        {
+            return None;
+        }
+        if body.stmts.len() > *remaining {
+            return None;
+        }
+        let mut found = None;
+        let statements = body.stmts.iter().filter_map(|s| match &s.kind {
+            StmtKind::Expr { expr, .. } => Some(expr),
+            _ => None,
+        });
+        for mut expression in statements.chain(body.expr.as_deref()) {
+            loop {
+                *remaining = remaining.checked_sub(1)?;
+                expression = match &expression.kind {
+                    ExprKind::Paren(value) => value,
+                    ExprKind::Block(block) | ExprKind::Unsafe(block) => {
+                        match (block.stmts.as_slice(), block.expr.as_deref()) {
+                            ([], Some(tail)) => tail,
+                            ([stmt], None) if stmt.attributes.is_empty() => match &stmt.kind {
+                                StmtKind::Expr { expr, .. } => expr,
+                                _ => break,
+                            },
+                            _ => break,
+                        }
+                    }
+                    _ => break,
+                };
+            }
+            let ExprKind::Call { args, .. } = &expression.kind else {
+                continue;
+            };
+            let Some(Type::Function { params, .. }) =
+                self.type_registry.lookup_call_target(expression.span)
+            else {
+                continue;
+            };
+            let Some([owner, payload]) = self.direct_owned_slot_write(expression.span, params)
+            else {
+                continue;
+            };
+            if !is_receiver(args.get(owner)?)
+                || super::callable_properties::forwarded_parameter_index(
+                    declaration,
+                    args.get(payload)?,
+                ) != Some(1)
+                || found.is_some()
+            {
+                return None;
+            }
+            found = Some((expression.span, name.name.clone()));
+        }
+        found
+    }
+
     fn receiver_body_footprint(
         &mut self,
         receiver_ty: &Type,
         declaration: &FunctionDecl,
         remaining: &mut usize,
         writes: &mut List<Text>,
+        element_store: Option<&(Span, Text)>,
     ) -> Option<List<(Span, Type)>> {
         use BodyNode::{Block as Body, Expression as Value, Pattern as Binding};
         let mut calls = List::new();
@@ -429,6 +576,11 @@ impl TypeChecker {
                     pending.extend(block.expr.as_deref().map(Value));
                 }
                 Binding(pattern) => match &pattern.kind {
+                    PatternKind::Ident { name, .. }
+                        if element_store.is_some_and(|(_, input)| input == &name.name) =>
+                    {
+                        return None;
+                    }
                     PatternKind::Wildcard
                     | PatternKind::Literal(_)
                     | PatternKind::Ident {
@@ -445,6 +597,16 @@ impl TypeChecker {
                     _ => return None,
                 },
                 Value(value) => match &value.kind {
+                    ExprKind::Return(_) | ExprKind::Try(_) if element_store.is_some() => {
+                        return None;
+                    }
+                    ExprKind::Path(path)
+                        if element_store.is_some_and(|(_, input)| {
+                            path.as_ident().is_some_and(|name| input == &name.name)
+                        }) =>
+                    {
+                        return None;
+                    }
                     ExprKind::Path(path)
                         if !path
                             .segments
@@ -647,6 +809,15 @@ impl TypeChecker {
                             return None;
                         }
                         let Type::Function { params, return_type, .. } = self.type_registry.lookup_call_target(value.span)?.clone() else { return None; };
+                        if element_store.is_some_and(|(store, _)| store == &value.span) {
+                            let [owner, payload] =
+                                self.direct_owned_slot_write(value.span, &params)?;
+                            pending.push(Value(func));
+                            pending.extend(args.iter().enumerate().filter_map(|(i, arg)| {
+                                (i != owner && i != payload).then_some(Value(arg))
+                            }));
+                            continue;
+                        }
                         if matches!(value.kind, ExprKind::Call { .. })
                             && let Some((owner, _)) = self.declared_storage_layout_operand(value.span, args, &params, &return_type)
                             && is_receiver(&args[owner])
