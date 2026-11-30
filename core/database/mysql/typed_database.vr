@@ -208,7 +208,7 @@ implement<C: CanTx> Database<MysqlPool, C> {
     /// Open a transaction with explicit isolation level + access
     /// mode. Used by handlers that need SERIALIZABLE for cross-
     /// row invariants or READ ONLY for replica-bound analytics.
-    public fn begin_with_opts(&self, opts: &MyTxOpts) -> Result<MysqlTxScope<MysqlPool>, DbError> {
+    public fn begin_with_opts(&self, opts: MyTxOpts) -> Result<MysqlTxScope<MysqlPool>, DbError> {
         let mut handle = match self.adapter_pool().acquire() {
             Result.Ok(h)  => h,
             Result.Err(e) => return Result.Err(e),
@@ -228,7 +228,7 @@ implement<C: CanTx> Database<MysqlPool, C> {
     public fn begin_serializable(&self) -> Result<MysqlTxScope<MysqlPool>, DbError> {
         let opts = my_tx_opts_default()
             .with_isolation(MyTkSerializable);
-        self.begin_with_opts(&opts)
+        self.begin_with_opts(opts)
     }
 
     /// Convenience — open a READ ONLY transaction at REPEATABLE
@@ -238,7 +238,7 @@ implement<C: CanTx> Database<MysqlPool, C> {
     public fn begin_read_only(&self) -> Result<MysqlTxScope<MysqlPool>, DbError> {
         let opts = my_tx_opts_default()
             .with_mode(MyAmReadOnly);
-        self.begin_with_opts(&opts)
+        self.begin_with_opts(opts)
     }
 }
 
@@ -272,7 +272,7 @@ implement MysqlTxScope<MysqlPool> {
     /// state is ambiguous; discard so the next acquire opens a
     /// fresh one.
     public fn commit(mut self) -> Result<(), DbError> {
-        let result = commit_tx(self.tx);
+        let result = commit_tx(self.handle.conn_mut(), self.tx);
         match &result {
             Result.Ok(_)  => self.handle.release_healthy(),
             Result.Err(e) => self.handle.release_discard(e.message()),
@@ -282,7 +282,7 @@ implement MysqlTxScope<MysqlPool> {
 
     /// ROLLBACK and release. Symmetric to `commit`.
     public fn rollback(mut self) -> Result<(), DbError> {
-        let result = rollback_tx(self.tx);
+        let result = rollback_tx(self.handle.conn_mut(), self.tx);
         match &result {
             Result.Ok(_)  => self.handle.release_healthy(),
             Result.Err(e) => self.handle.release_discard(e.message()),
