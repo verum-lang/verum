@@ -382,7 +382,7 @@ public fn yoneda_eval<C: Category<Int, Int>, V: SmcFull<C>>(
 
 /// F ⊗_Day G ≅ G ⊗_Day F, because V carries a braiding β_{a,b} : a⊗b → b⊗a.
 /// The isomorphism sends a factorization triple (a, b, mor, fa, gb) to
-/// (b, a, β_{a,b} ; mor, gb, fa).
+/// (b, a, β_{b,a} ; mor, gb, fa).
 public fn day_conv_swap<C: Category<Int, Int>>(
     conv: DayConvolution<C>,
 ) -> DayConvolution<C> {
@@ -397,17 +397,16 @@ public fn day_conv_swap<C: Category<Int, Int>>(
 ///
 
 /// Sends (a, b, mor, fa, gb) to (b, a, beta ; mor, gb, fa)
-/// where beta = V.braiding(a, b).
-public fn triple_swap<C: Category<Int, Int>, V: SmcFull<C>>(
+/// where beta maps b ⊗ a to a ⊗ b via V.braiding(b, a).
+public fn triple_swap<C: Category<Int, Int>, V: SymmetricMonoidalCategory<C>>(
     cat: &V,
     t: FactorizationTriple,
 ) -> FactorizationTriple {
-    let beta: Int = V.braiding(&t.obj_a, &t.obj_b);
+    let beta: Int = V.braiding(&t.obj_b, &t.obj_a);
     FactorizationTriple {
         obj_a: t.obj_b,
         obj_b: t.obj_a,
-        // new morphism = β_{a,b} ; original_mor (composition in V)
-        mor:   beta + t.mor,   // handle-level encoding of composition
+        mor:   C.compose(&beta, &t.mor),
         fa:    t.gb,
         gb:    t.fa,
     }

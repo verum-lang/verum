@@ -1,0 +1,98 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @expected-exit: 0
+// @description: Swapping a factorization composes the reverse braiding with its arrow, preserves its target and swaps back.
+
+module day_braiding_test;
+
+mount core.math.category.{Category, MonoidalCategory, SymmetricMonoidalCategory};
+mount core.math.day_convolution.{factorization, triple_swap};
+
+// The groupoid has one arrow for each ordered pair of objects 0 and 1.
+type PairGroupoid is ();
+
+fn arrow(a: Int, b: Int) -> Int { 7 + 2 * a + b }
+fn src(f: Int) -> Int { (f - 7) / 2 }
+fn tgt(f: Int) -> Int { (f - 7) % 2 }
+
+implement Category<Int, Int> for PairGroupoid {
+    fn id(a: &Int) -> Int { arrow(*a, *a) }
+    fn compose(f: &Int, g: &Int) -> Int {
+        assert_eq(tgt(*f), src(*g));
+        arrow(src(*f), tgt(*g))
+    }
+    fn source(f: &Int) -> Int { src(*f) }
+    fn target(f: &Int) -> Int { tgt(*f) }
+    fn left_identity(f: &Int) -> Bool {
+        PairGroupoid.compose(&arrow(src(*f), src(*f)), f) == *f
+    }
+    fn right_identity(f: &Int) -> Bool {
+        PairGroupoid.compose(f, &arrow(tgt(*f), tgt(*f))) == *f
+    }
+    fn associativity(f: &Int, g: &Int, h: &Int) -> Bool {
+        if tgt(*f) != src(*g) || tgt(*g) != src(*h) { return true; }
+        PairGroupoid.compose(&PairGroupoid.compose(f, g), h)
+            == PairGroupoid.compose(f, &PairGroupoid.compose(g, h))
+    }
+}
+
+// Left projection is a bifunctor. The unique arrow between any two
+// objects supplies the unitors and braiding, including between distinct objects.
+type Projection is {};
+implement MonoidalCategory<PairGroupoid> for Projection {
+    fn tensor_obj(a: &Int, b: &Int) -> Int { *a }
+    fn tensor_mor(f: &Int, g: &Int) -> Int { *f }
+    fn unit_obj() -> Int { 0 }
+    fn associator(a: &Int, b: &Int, c: &Int) -> Int { arrow(*a, *a) }
+    fn left_unitor(a: &Int) -> Int { arrow(0, *a) }
+    fn right_unitor(a: &Int) -> Int { arrow(*a, *a) }
+    fn pentagon(a: &Int, b: &Int, c: &Int, d: &Int) -> Bool {
+        let ab = Projection.tensor_obj(a, b);
+        let bc = Projection.tensor_obj(b, c);
+        let cd = Projection.tensor_obj(c, d);
+        let left = PairGroupoid.compose(&Projection.associator(&ab, c, d), &Projection.associator(a, b, &cd));
+        let first = Projection.tensor_mor(&Projection.associator(a, b, c), &PairGroupoid.id(d));
+        let last = Projection.tensor_mor(&PairGroupoid.id(a), &Projection.associator(b, c, d));
+        left == PairGroupoid.compose(&PairGroupoid.compose(&first, &Projection.associator(a, &bc, d)), &last)
+    }
+    fn triangle(a: &Int, b: &Int) -> Bool {
+        let u = Projection.unit_obj();
+        let left = Projection.tensor_mor(&PairGroupoid.id(a), &Projection.left_unitor(b));
+        PairGroupoid.compose(&Projection.associator(a, &u, b), &left)
+            == Projection.tensor_mor(&Projection.right_unitor(a), &PairGroupoid.id(b))
+    }
+}
+
+implement SymmetricMonoidalCategory<PairGroupoid> for Projection {
+    fn braiding(a: &Int, b: &Int) -> Int { arrow(*a, *b) }
+    fn braiding_involution(a: &Int, b: &Int) -> Bool {
+        PairGroupoid.compose(&Projection.braiding(a, b), &Projection.braiding(b, a))
+            == PairGroupoid.id(a)
+    }
+    fn hexagon(a: &Int, b: &Int, c: &Int) -> Bool {
+        let bc = Projection.tensor_obj(b, c);
+        let first = Projection.tensor_mor(&Projection.braiding(a, b), &PairGroupoid.id(c));
+        let last = Projection.tensor_mor(&PairGroupoid.id(b), &Projection.braiding(a, c));
+        Projection.braiding(a, &bc) == PairGroupoid.compose(&first, &last)
+    }
+}
+
+fn main() -> Int {
+    let witness = Projection {};
+    let original = factorization(0, 1, arrow(0, 1), 13, 17);
+    let swapped = triple_swap<PairGroupoid, Projection>(&witness, original);
+    assert_eq(swapped.obj_a + 0, 1);
+    assert_eq(swapped.obj_b + 0, 0);
+    assert_eq(swapped.fa + 0, 17);
+    assert_eq(swapped.gb + 0, 13);
+    assert_eq(src(swapped.mor), 1);
+    assert_eq(tgt(swapped.mor), 1);
+    let restored = triple_swap<PairGroupoid, Projection>(&witness, swapped);
+    assert_eq(restored.obj_a + 0, 0);
+    assert_eq(restored.obj_b + 0, 1);
+    assert_eq(restored.mor + 0, arrow(0, 1));
+    assert_eq(restored.fa + 0, 13);
+    assert_eq(restored.gb + 0, 17);
+    0
+}
