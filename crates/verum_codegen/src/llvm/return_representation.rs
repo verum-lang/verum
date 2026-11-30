@@ -721,6 +721,15 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 | I::NewList { dst, .. }
                 | I::New { dst, .. }
                 | I::NewG { dst, .. } => write = Some((*dst, R::Value)),
+                I::ListPush { list, val } => {
+                    // The selected list operation may grow its backing store and
+                    // retain the appended word. Its receiver may already have
+                    // been dereferenced by native lowering.
+                    use_input(*list, 8, &state);
+                    use_input(*val, 4, &state);
+                    may_write = true;
+                    state.invalidate_storage();
+                }
                 I::MemExtended { sub_op, operands } if *sub_op == Mem::NewByteList.to_byte() => {
                     let Ok([dst, capacity]) = super::instruction::exact_operand_registers(operands) else {
                         return BodyFacts::unknown(instructions.len());
