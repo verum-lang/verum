@@ -139,6 +139,17 @@ implement EarlySecret {
         Result.Ok(SecretBytes.from(out))
     }
 
+    /// Early exporter master secret for the transcript through ClientHello.
+    public fn early_exporter_master(&self, transcript_after_ch: &[Byte]) -> Result<SecretBytes, HkdfError> {
+        let out = derive_secret(
+            self.hash,
+            self.secret.as_slice(),
+            &LABEL_EARLY_EXPORTER_MASTER,
+            transcript_after_ch,
+        )?;
+        Result.Ok(SecretBytes.from(out))
+    }
+
     /// client_early_traffic_secret (0-RTT application data cipher key).
     public fn client_early_traffic(&self, transcript_after_ch: &[Byte]) -> Result<TrafficSecret, HkdfError> {
         let out = derive_secret(
