@@ -98,29 +98,23 @@ pub(in super::super) fn handle_rethrow_exception(
         unwind_to_handler(state, handler)?;
         return Ok(DispatchResult::Continue);
     }
-    let site = match &*pending {
-        PendingException::RuntimePanic(owner) => owner.site.clone(),
-        PendingException::Thrown(_) => None,
-    };
-    let message = match pending {
-        PendingException::Thrown(value) => {
-            let value = *value;
-            format!(
-                "unhandled exception: {}",
-                format_value_for_print(state, value)
-            )
-        }
-        PendingException::RuntimePanic(owner) => {
-            let (message, _) = state.heap.borrow_owned_packet(owner.ticket)?;
-            format_value_for_print(state, message)
-        }
-    };
-    discard_unread_panic(state)?;
-    state.current_exception = None;
-    match site {
-        Some(site) => Err(InterpreterError::LocatedPanic { message, site }),
-        None => Err(InterpreterError::Panic { message }),
+    Ok(DispatchResult::Rethrow)
+}
+
+pub(in super::super) fn take_unhandled_error(state: &mut InterpreterState) -> InterpreterResult<InterpreterError> {
+    if let Some(PendingException::RuntimePanic(owner)) = state.current_exception.as_ref() {
+        let ticket = owner.ticket;
+        discard_payload(state, ticket)?;
     }
+    let pending = state.current_exception.take().ok_or_else(|| InterpreterError::InvalidOperand {
+        message: "no pending exception to propagate".into(),
+    })?;
+    Ok(match pending {
+        PendingException::RuntimePanic(owner) => owner.cause,
+        PendingException::Thrown(value) => InterpreterError::Panic {
+            message: format!("unhandled exception: {}", format_value_for_print(state, value)),
+        },
+    })
 }
 
 // ============================================================================

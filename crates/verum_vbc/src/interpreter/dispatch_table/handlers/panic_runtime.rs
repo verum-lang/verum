@@ -79,12 +79,12 @@ use crate::value::Value;
 /// The panic-class subset of interpreter errors — the errors
 /// `catch_unwind` converts to `Result.Err(PanicInfo)`. ONE authority
 /// for "what is a panic" on the Tier-0 catch path.
-pub(in super::super) fn panic_class_message(err: &InterpreterError) -> Option<String> {
+pub(in super::super) fn panic_class_message(err: &InterpreterError) -> Option<&str> {
     match err {
         InterpreterError::Panic { message } | InterpreterError::LocatedPanic { message, .. }
-        | InterpreterError::CbgrPanic { message, .. } => Some(message.clone()),
-        InterpreterError::AssertionFailed { message, .. } => Some(message.clone()),
-        InterpreterError::Unreachable { .. } => Some("entered unreachable code".to_string()),
+        | InterpreterError::CbgrPanic { message, .. }
+        | InterpreterError::AssertionFailed { message, .. } => Some(message),
+        InterpreterError::Unreachable { .. } => Some("entered unreachable code"),
         _ => None,
     }
 }
@@ -162,7 +162,10 @@ pub(super) fn take_panic(state: &mut InterpreterState, message: Reg, file: Reg, 
         return Err(InterpreterError::InvalidOperand { message: "panic site results overlap".into() });
     }
     let (ticket, location) = match state.current_exception.as_ref() {
-        Some(PendingException::RuntimePanic(owner)) => (owner.ticket, owner.site.clone()),
+        Some(PendingException::RuntimePanic(owner)) => (owner.ticket, match &owner.cause {
+            InterpreterError::LocatedPanic { site, .. } => Some(site.clone()),
+            _ => None,
+        }),
         Some(PendingException::Thrown(_)) => return super::exceptions::handle_rethrow_exception(state),
         None => return Err(InterpreterError::InvalidOperand { message: "no panic to recover".into() }),
     };
@@ -244,7 +247,7 @@ pub(in super::super) fn try_intercept_catch_unwind(
             match panic_class_message(&err) {
                 Some(message) => {
                     // Build PanicInfo { message, location: None }.
-                    let msg_val = alloc_string_value(state, &message)?;
+                    let msg_val = alloc_string_value(state, message)?;
                     let none_loc = wrap_in_variant(state, "Maybe", 0, &[])?;
                     let panic_info =
                         alloc_record_n_fields(state, "PanicInfo", &[msg_val, none_loc])?;

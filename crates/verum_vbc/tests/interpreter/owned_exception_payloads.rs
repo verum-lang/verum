@@ -158,6 +158,24 @@ fn catch_without_reading(body: &mut List<crate::Instruction>) {
 }
 
 #[test]
+fn an_unhandled_rethrow_preserves_the_issuing_instruction_and_retires_its_packet() {
+    use crate::{Instruction, module::FunctionId};
+
+    let mut body = List::new();
+    catch_without_reading(&mut body);
+    body.push(Instruction::RethrowException);
+    let expected_pc = body.iter().take(2).map(crate::bytecode::instruction_size).sum::<usize>();
+    for module in executable_modules(&body) {
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        let error = vm.execute_function(FunctionId(1)).unwrap_err();
+        assert!(matches!(error, InterpreterError::Unreachable { pc } if pc == expected_pc), "{error:?}");
+        let stats = vm.state.heap.stats();
+        assert_eq!((stats.total_allocs, stats.total_frees), (2, 2));
+        assert!(vm.state.current_exception.is_none());
+    }
+}
+
+#[test]
 fn vm_retires_both_unread_panics_on_replacement_and_normal_return() {
     use crate::{Instruction, instruction::Reg, module::FunctionId};
 

@@ -73,7 +73,7 @@ impl InterpreterState {
         let result = dispatch(self);
         let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let outcome = match &result {
-            Err(_) => MethodDispatchOutcome::Failed,
+            Err(_) | Ok(DispatchResult::Rethrow) => MethodDispatchOutcome::Failed,
             Ok(DispatchResult::Yield(_)) => MethodDispatchOutcome::Yielded,
             Ok(DispatchResult::Return(_) | DispatchResult::FinalReturn(_)) => {
                 MethodDispatchOutcome::Returned

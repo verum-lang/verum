@@ -163,8 +163,7 @@ fn missing_entry_is_unavailable_not_an_empty_capture() {
     assert!(interpreter.state.cbgr_report().is_none());
 }
 
-#[test]
-fn a_caught_cbgr_panic_still_has_runtime_evidence() {
+fn stale_reference_with_handler(handler: &[Instruction]) -> Interpreter {
     let (module, _) = stale_reference(false);
     let mut module = Arc::try_unwrap(module).unwrap();
     let mut wrapped = Default::default();
@@ -177,19 +176,23 @@ fn a_caught_cbgr_panic_still_has_runtime_evidence() {
         &mut wrapped,
     );
     wrapped.extend_from_slice(&module.bytecode);
-    bytecode::encode_instruction(
-        &Instruction::LoadSmallI {
-            dst: Reg(3),
-            value: 9,
-        },
-        &mut wrapped,
-    );
-    bytecode::encode_instruction(&Instruction::Ret { value: Reg(3) }, &mut wrapped);
+    for instruction in handler {
+        bytecode::encode_instruction(instruction, &mut wrapped);
+    }
     module.bytecode = wrapped;
     module.functions[0].bytecode_length = module.bytecode.len() as u32;
     module.source_map = None;
     let mut interpreter = Interpreter::new(Arc::new(module));
     interpreter.state.enable_cbgr_diagnostics(4).unwrap();
+    interpreter
+}
+
+#[test]
+fn a_caught_cbgr_panic_still_has_runtime_evidence() {
+    let mut interpreter = stale_reference_with_handler(&[
+        Instruction::LoadSmallI { dst: Reg(3), value: 9 },
+        Instruction::Ret { value: Reg(3) },
+    ]);
     assert_eq!(
         interpreter
             .execute_function(FunctionId(0))
@@ -201,6 +204,18 @@ fn a_caught_cbgr_panic_still_has_runtime_evidence() {
     let report = interpreter.state.cbgr_report().unwrap();
     assert_eq!(report.events.len(), 1);
     assert_eq!(report.events[0].kind, CbgrViolationKind::GenerationMismatch);
+}
+
+#[test]
+fn a_rethrown_cbgr_panic_preserves_its_failure_and_records_only_the_original_deref() {
+    let mut interpreter = stale_reference_with_handler(&[Instruction::RethrowException]);
+    let error = interpreter.execute_function(FunctionId(0)).unwrap_err();
+    let InterpreterError::CbgrPanic { failure, .. } = error else { panic!("{error:?}") };
+    assert_eq!(failure.kind, CbgrViolationKind::GenerationMismatch);
+    let report = interpreter.state.cbgr_report().unwrap();
+    assert_eq!(report.events.len(), 1);
+    assert_eq!(report.events[0].opcode, Opcode::Deref as u8);
+    assert_eq!(report.events[0].kind, failure.kind);
 }
 
 #[test]

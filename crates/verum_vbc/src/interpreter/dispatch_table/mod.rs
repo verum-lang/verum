@@ -183,6 +183,8 @@ pub enum DispatchResult {
     FinalReturn(Value),
     /// Yield from generator (suspend execution).
     Yield(Value),
+    /// Propagate an existing exception without reporting a new instruction fault.
+    Rethrow,
 }
 
 /// Handler function type for opcode dispatch.
@@ -1352,6 +1354,7 @@ fn dispatch_until_return(
                     continue;
                 }
                 DispatchResult::Yield(value) => return Ok(value),
+                DispatchResult::Rethrow => return Err(handlers::exceptions::take_unhandled_error(state)?),
             }
         }
 
@@ -1454,25 +1457,22 @@ fn dispatch_until_return(
         // T1536: panic-class errors follow the bytecode handler stack too.
         // A synchronous nested dispatch must propagate to its Rust caller
         // before entering a handler owned by that caller's bytecode frame.
-        if let Err(error) = &dispatched
-            && state.exception_handlers.peek().is_some_and(|h| h.stack_depth > entry_depth)
-            && let Some(message) = handlers::panic_runtime::panic_class_message(error)
-        {
-            handlers::exceptions::discard_unread_panic(state)?;
-            let packet = handlers::panic_runtime::panic_packet(state, &message)?;
-            let handler = state.exception_handlers.pop().expect("handler checked above");
-            state.current_exception = Some(super::state::PendingException::RuntimePanic(
-                super::state::PendingPanic {
-                    ticket: packet, handler_depth: handler.stack_depth,
-                    site: match error {
-                        InterpreterError::LocatedPanic { site, .. } => Some(site.clone()),
-                        _ => None,
-                    },
-                },
-            ));
-            handlers::exceptions::unwind_to_handler(state, handler)?;
-            continue;
-        }
+        let dispatched = match dispatched {
+            Err(error) if state.exception_handlers.peek().is_some_and(|h| h.stack_depth > entry_depth) => {
+                if let Some(message) = handlers::panic_runtime::panic_class_message(&error) {
+                    handlers::exceptions::discard_unread_panic(state)?;
+                    let ticket = handlers::panic_runtime::panic_packet(state, message)?;
+                    let handler = state.exception_handlers.pop().expect("handler checked above");
+                    state.current_exception = Some(super::state::PendingException::RuntimePanic(
+                        super::state::PendingPanic { ticket, handler_depth: handler.stack_depth, cause: error },
+                    ));
+                    handlers::exceptions::unwind_to_handler(state, handler)?;
+                    continue;
+                }
+                Err(error)
+            }
+            outcome => outcome,
+        };
         let result = dispatched.map_err(|e| {
             match e {
                 InterpreterError::NotImplemented {
@@ -1518,6 +1518,7 @@ fn dispatch_until_return(
             DispatchResult::FinalReturn(value) => {
                 return Ok(value);
             }
+            DispatchResult::Rethrow => return Err(handlers::exceptions::take_unhandled_error(state)?),
             DispatchResult::Yield(value) => {
                 return Ok(value);
             }
