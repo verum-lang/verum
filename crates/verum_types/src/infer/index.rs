@@ -9,7 +9,35 @@ use verum_ast::Span;
 use verum_common::{List, Text, well_known_types::WellKnownProtocol};
 
 impl TypeChecker {
-    fn direct_place_index(
+    /// A value in a refined domain belongs to its immediate base domain.
+    /// Transparent names can expose that edge. Unrelated domains have no edge.
+    fn index_key_base(&self, key: &Type) -> Option<Type> {
+        let mut current = std::borrow::Cow::Borrowed(key);
+        for _ in 0..64 {
+            if let Type::Refined { base, .. } = current.as_ref() {
+                return Some((**base).clone());
+            }
+            current = std::borrow::Cow::Owned(self.expand_type_alias(&current)?);
+        }
+        None
+    }
+
+    pub(super) fn direct_place_index(
+        &mut self, receiver: &Type, key: &Type, span: Span,
+    ) -> Result<Option<IndexResolution>> {
+        let mut candidate = std::borrow::Cow::Borrowed(key);
+        for _ in 0..64 {
+            let selected = self.exact_place_index(receiver, &candidate, span);
+            if matches!(selected, Ok(Some(_))) { return selected; }
+            let Some(base) = self.index_key_base(&candidate) else { return selected; };
+            candidate = std::borrow::Cow::Owned(base);
+        }
+        Err(TypeError::InvalidIndex {
+            message: "index key exceeds the refinement resolution limit".into(), span,
+        })
+    }
+
+    fn exact_place_index(
         &mut self, receiver: &Type, key: &Type, span: Span,
     ) -> Result<Option<IndexResolution>> {
         let mut receiver = self.place_reference_head(self.unwrap_reference_type(receiver), span)?;
@@ -19,6 +47,9 @@ impl TypeChecker {
         }
         if receiver.reference_parts().is_some() {
             return Err(TypeError::InvalidIndex { message: "index receiver exceeds the alias resolution limit".into(), span });
+        }
+        if let Some(output) = self.declared_list_element(&receiver) {
+            return Ok(Some(IndexResolution { key: Type::Int, output }));
         }
         let Type::Var(variable) = receiver else {
             return Ok(self.protocol_checker.read().resolve_index_direct(&receiver, Some(key)));
@@ -78,6 +109,16 @@ impl TypeChecker {
             current = self.unwrap_reference_type(&target).clone();
         }
         // A concrete read with another key retains its expected-key diagnostic.
-        Ok((!mutable).then(|| self.protocol_checker.read().resolve_index_with_hops(receiver)).flatten())
+        // Unification can erase a refinement, so it cannot witness membership
+        // in a refined key domain that no selected application established.
+        let expected = (!mutable).then(|| self.protocol_checker.read().resolve_index_with_hops(receiver)).flatten();
+        if let Some((contract, _)) = &expected
+            && self.index_key_base(&contract.key).is_some()
+        {
+            return Err(TypeError::InvalidIndex {
+                message: format!("index key {key} does not establish the required domain {}", contract.key).into(), span,
+            });
+        }
+        Ok(expected)
     }
 }

@@ -779,3 +779,62 @@ fn writing_an_integer_requires_that_equality_at_each_instantiation() {
         assert_eq!(found.is_empty(), element == "Int", "{element}: {found:#?}");
     }
 }
+
+#[test]
+fn refined_subscript_selects_an_exact_or_wider_key_and_its_write_permission() {
+    let protocols = ("core.base.protocols", r#"
+        public type Index<K> is protocol { type Output; fn index(&self, k: K) -> &Self.Output; };
+        public type IndexMut<K> is protocol extends Index<K> { fn index_mut(&mut self, k: K) -> &mut Self.Output; };
+    "#);
+    let header = r#"
+        mount core.base.protocols.{Index, IndexMut};
+        type Positive is Int{> 0};
+        type Negative is Int{< 0};
+        type Cells is { number: Int, flag: Bool };
+    "#;
+    let wide = r#"
+        implement Index<Int> for Cells { type Output = Int; fn index(&self, k: Int) -> &Int { &self.number } }
+        implement IndexMut<Int> for Cells { fn index_mut(&mut self, k: Int) -> &mut Int { &mut self.number } }
+    "#;
+    let narrow = "implement Index<Positive> for Cells { type Output = Bool; fn index(&self, k: Positive) -> &Bool { &self.flag } }";
+    let writable = "implement IndexMut<Positive> for Cells { fn index_mut(&mut self, k: Positive) -> &mut Bool { &mut self.flag } }";
+    let check = |implementations: &str, body: &str, accepted| {
+        let source = format!("{header} {implementations} {body}");
+        let found = errors(&source, &[protocols]);
+        assert_eq!(found.is_empty(), accepted, "{body}: {found:#?}");
+    };
+    for implementations in [format!("{wide} {narrow}"), format!("{narrow} {wide}")] {
+        check(&implementations, "fn read(c: &Cells, k: Positive) -> Bool { c[k] }", true);
+        check(&implementations, "fn read(c: &Cells, k: Positive) -> Int { c[k] }", false);
+        check(&implementations, "fn write(c: &mut Cells, k: Positive) { c[k] = true; }", false);
+        check(&implementations, "fn write(c: &mut Cells, k: Int) { if k < 4 { c[k] = 1; } }", true);
+        check(&format!("{implementations} {writable}"), "fn write(c: &mut Cells, k: Positive) { c[k] = true; }", true);
+    }
+    check(wide, "fn write(c: &mut Cells, k: Positive) { c[k] = 1; }", true);
+    check(narrow, "fn read(c: &Cells, k: Negative) -> Bool { c[k] }", false);
+    check(&format!("{narrow} {writable}"), "fn write(c: &mut Cells, k: Negative) { c[k] = true; }", false);
+    for (body, accepted) in [
+        ("fn write<T: IndexMut<Int, Output=Int>>(s: &mut T, k: Positive) { s[k] = 42; }", true),
+        ("fn read<T: Index<Positive, Output=Bool> + Index<Int, Output=Int>>(s: &T, k: Positive) -> Bool { s[k] }", true),
+        ("fn read<T: Index<Int, Output=Int> + Index<Positive, Output=Bool>>(s: &T, k: Positive) -> Bool { s[k] }", true),
+        ("fn read<T: Index<Int, Output=Int> + Index<Positive, Output=Bool>>(s: &T, k: Positive) -> Int { s[k] }", false),
+        ("fn write<T: IndexMut<Int, Output=Int> + Index<Positive, Output=Bool>>(s: &mut T, k: Positive) { s[k] = true; }", false),
+        ("fn read<T: Index<Positive, Output=Bool>>(s: &T, k: Negative) -> Bool { s[k] }", false),
+    ] {
+        check("", body, accepted);
+    }
+}
+
+#[test]
+fn declared_list_writes_check_the_integral_key_and_concrete_element() {
+    let list = ("core.collections.list", "public type List<T> is { buffer: &unsafe T };");
+    for (body, accepted) in [
+        ("fn store(s: &mut List<Bool>, i: USize) { s[i] = true; }", true),
+        ("fn store(s: &mut List<Bool>, i: Bool) { s[i] = true; }", false),
+        ("fn store(s: &mut List<Bool>, i: USize) { s[i] = 42; }", false),
+    ] {
+        let source = format!("mount core.collections.list.List; {body}");
+        let found = errors(&source, &[list]);
+        assert_eq!(found.is_empty(), accepted, "{body}: {found:#?}");
+    }
+}

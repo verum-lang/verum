@@ -378,7 +378,7 @@ impl TypeChecker {
             let crossed_reference = self.check_write_through_reference(&ty, auto_deref, operand.span)?;
             replaces_referent |= crossed_reference || !auto_deref;
             if let ExprKind::Index { index, .. } = &step.kind {
-                let key = self.place_operand_type(index)?;
+                let key = self.observed_operand_type(index).map_or_else(|| self.place_operand_type(index), Ok)?;
                 self.require_mutable_index(&ty, &key, step.span)?;
             }
             if auto_deref && self.projection_carrier(&ty, operand.span)?.refined {
@@ -570,6 +570,7 @@ impl TypeChecker {
         use verum_common::well_known_types::WellKnownProtocol;
 
         let mut current = self.place_reference_head(owner, span)?;
+        let mut required_key = key.clone();
         for _ in 0..=16 {
             let referent = self.unwrap_reference_type(&current);
             current = self.place_reference_head(referent, span)?;
@@ -577,9 +578,8 @@ impl TypeChecker {
                 return Ok(());
             }
             self.load_source_index_methods(&current, key)?;
-            if matches!(current, Type::Var(_))
-                || self.protocol_checker.read().resolve_index_direct(&current, Some(key)).is_some()
-            {
+            if let Some(selected) = self.direct_place_index(&current, key, span)? {
+                required_key = selected.key;
                 break;
             }
             let Some(target) = self.find_deref_target_type(&current, span)? else { break };
@@ -588,11 +588,11 @@ impl TypeChecker {
         }
         let protocol_owner = WellKnownProtocol::Index.canonical_archive_modules()[0];
         let name = self.source_operator_in(protocol_owner, self.operator_protocols.index_mut_protocol());
-        let bound = ProtocolBound::positive(Self::text_to_path(&name), List::from_single(key.clone()));
+        let bound = ProtocolBound::positive(Self::text_to_path(&name), List::from_single(required_key.clone()));
         let (premises, callables) = self.method_dispatch_premises(span)?;
         self.prove_associated_bounds(&current, &[bound], &premises, &callables, span)
             .map_err(|cause| TypeError::InvalidIndex {
-                message: format!("writing through an index of {current} requires {name}<{key}>: {cause}").into(),
+                message: format!("writing through an index of {current} requires {name}<{required_key}>: {cause}").into(),
                 span,
             })
     }
