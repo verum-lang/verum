@@ -1,0 +1,90 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @description: Graph traversals preserve vertex and edge order across cycles, components, and DAG dependencies.
+
+module case.graph_traversal;
+
+mount core.collections.graph.Edge;
+mount core.math.graph.{DAG, Graph, UndirectedGraph, bfs, connected_components, dfs, topological_sort};
+
+type Directed is {};
+type Undirected is {};
+type Acyclic is {};
+
+type OrderedGraph<K> is {
+    kind: K,
+    nodes: List<Int>,
+    arcs: List<Edge<Int, Int>>,
+};
+
+implement<K> Graph<Int, Int> for OrderedGraph<K> {
+    fn vertices(&self) -> List<Int> { self.nodes }
+    fn edges(&self) -> List<Edge<Int, Int>> { self.arcs }
+
+    fn out_edges(&self, vertex: &Int) -> List<Edge<Int, Int>> {
+        let mut result: List<Edge<Int, Int>> = List.new();
+        for i in 0..self.arcs.len() {
+            let edge = self.arcs[i];
+            if edge.src == *vertex { result.push(edge); }
+        }
+        result
+    }
+
+    fn in_edges(&self, vertex: &Int) -> List<Edge<Int, Int>> {
+        let mut result: List<Edge<Int, Int>> = List.new();
+        for i in 0..self.arcs.len() {
+            let edge = self.arcs[i];
+            if edge.tgt == *vertex { result.push(edge); }
+        }
+        result
+    }
+
+    fn degree(&self, vertex: &Int) -> Int{>= 0} { self.out_edges(vertex).len() }
+    proof truncation by trivial;
+}
+
+implement UndirectedGraph<Int, Int> for OrderedGraph<Undirected> {
+    proof symmetric by trivial;
+}
+
+implement DAG<Int, Int> for OrderedGraph<Acyclic> {
+    proof acyclic_directed by trivial;
+}
+
+fn arc(src: Int, tgt: Int) -> Edge<Int, Int> { Edge { src, tgt, label: 0 } }
+
+fn check_order(actual: List<Int>, expected: List<Int>) {
+    assert_eq(actual.len(), expected.len());
+    for i in 0..expected.len() { assert_eq(actual[i], expected[i]); }
+}
+
+fn main() {
+    let directed = OrderedGraph {
+        kind: Directed {},
+        nodes: [4, 3, 1, 2, 0],
+        arcs: [arc(0, 2), arc(0, 1), arc(0, 2), arc(2, 3), arc(1, 3), arc(3, 0)],
+    };
+    check_order(bfs<Int, Int, OrderedGraph<Directed>>(&directed, 0), [0, 2, 1, 3]);
+    check_order(dfs<Int, Int, OrderedGraph<Directed>>(&directed, 0), [0, 2, 3, 1]);
+    check_order(bfs<Int, Int, OrderedGraph<Directed>>(&directed, 4), [4]);
+    check_order(bfs<Int, Int, OrderedGraph<Directed>>(&directed, 5), [5]);
+
+    let undirected = OrderedGraph {
+        kind: Undirected {},
+        nodes: [4, 0, 2, 1, 3],
+        arcs: [arc(0, 2), arc(2, 0), arc(2, 1), arc(1, 2)],
+    };
+    let parts = connected_components<Int, Int, OrderedGraph<Undirected>>(&undirected);
+    assert_eq(parts.len(), 3);
+    check_order(parts[0], [4]);
+    check_order(parts[1], [0, 2, 1]);
+    check_order(parts[2], [3]);
+
+    let dag = OrderedGraph {
+        kind: Acyclic {},
+        nodes: [3, 1, 2, 0, 4],
+        arcs: [arc(0, 2), arc(0, 1), arc(2, 3), arc(1, 3)],
+    };
+    check_order(topological_sort<Int, Int, OrderedGraph<Acyclic>>(&dag), [0, 1, 2, 3, 4]);
+}

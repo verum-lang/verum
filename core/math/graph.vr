@@ -268,37 +268,46 @@ public type DAG<V, L> is protocol extends Graph<V, L> {
 // §7. Standard algorithms — folds over the simplicial structure
 // =============================================================================
 
+// Work with indices into the graph's vertex list so that a reference supplied to
+// out_edges never becomes part of the traversal result.
+fn breadth_first_indices<V, L, G>(g: &G, vertices: &List<V>, start: Int, seen: &mut List<Bool>) -> List<Int>
+    where type G: Graph<V, L>, type V: Eq
+{
+    let mut order: List<Int> = [start];
+    seen[start] = true;
+    let mut head = 0;
+    while head < order.len() {
+        let edges = g.out_edges(&vertices[order[head]]);
+        for i in 0..edges.len() {
+            let target = vertices.position(&edges[i].tgt).expect("graph edge target must be a vertex");
+            if !seen[target] {
+                seen[target] = true;
+                order.push(target);
+            }
+        }
+        head = head + 1;
+    }
+    order
+}
+
 /// **Breadth-first search** — fold over level-sets of the face map.
 ///
 
-/// At each level, collect the current frontier's out-neighbourhoods,
-/// dedup against the visited set, and emit them as the next level.
-/// Runs until the frontier is empty; returns the visitation order.
-///
-
-/// Complexity: O(|V| + |E|) — each vertex and each edge is touched at
-/// most once, provided the graph's `out_edges` and vertex-equality
-/// operations are O(1).
+/// Visit outgoing edges in the order supplied by the graph. Each newly
+/// discovered vertex joins the end of the queue. An isolated start
+/// returns a singleton. Looking up an edge target takes up to |V|
+/// equality comparisons.
 public fn bfs<V, L, G>(g: &G, start: V) -> List<V>
     where type G: Graph<V, L>, type V: Eq + Clone
 {
-    let mut visited: List<V> = List.new();
-    let mut frontier: List<V> = List.new();
-    visited.push(start.clone());
-    frontier.push(start);
-    while !frontier.is_empty() {
-        let mut next_frontier: List<V> = List.new();
-        for v in frontier.iter() {
-            for edge in g.out_edges(v).iter() {
-                let tgt = edge.tgt.clone();
-                if !visited.contains(&tgt) {
-                    visited.push(tgt.clone());
-                    next_frontier.push(tgt);
-                }
-            }
-        }
-        frontier = next_frontier;
-    }
+    let vertices = g.vertices();
+    let seed = match vertices.position(&start) {
+        Maybe.Some(i) => i,
+        Maybe.None => return [start],
+    };
+    let mut seen: List<Bool> = [false for _ in 0..vertices.len()];
+    let order = breadth_first_indices<V, L, G>(g, &vertices, seed, &mut seen);
+    let visited: List<V> = [if i == seed { start } else { vertices[i] } for i in order];
     visited
 }
 
@@ -310,29 +319,33 @@ public fn bfs<V, L, G>(g: &G, start: V) -> List<V>
 /// visitation order in the order vertices were popped from the stack.
 ///
 
-/// Complexity: O(|V| + |E|) with O(1) vertex equality.
+/// Looking up an edge target takes up to |V| equality comparisons.
 public fn dfs<V, L, G>(g: &G, start: V) -> List<V>
     where type G: Graph<V, L>, type V: Eq + Clone
 {
-    let mut visited: List<V> = List.new();
-    let mut stack: List<V> = List.new();
-    stack.push(start);
+    let vertices = g.vertices();
+    let seed = match vertices.position(&start) {
+        Maybe.Some(i) => i,
+        Maybe.None => return [start],
+    };
+    let mut stack: List<Int> = [seed];
+    let mut seen: List<Bool> = [false for _ in 0..vertices.len()];
+    let mut order: List<Int> = List.new();
     while !stack.is_empty() {
-        let v = stack.pop().expect("dfs: stack non-empty by while-condition guard");
-        if visited.contains(&v) { continue; }
-        visited.push(v.clone());
-        // Push neighbours in reverse order so the leftmost child
-        // is processed first on the next iteration.
-        let out = g.out_edges(&v);
-        let mut i = out.len();
+        let vertex = stack.pop().expect("nonempty traversal stack");
+        if seen[vertex] { continue; }
+        seen[vertex] = true;
+        order.push(vertex);
+        let edges = g.out_edges(&vertices[vertex]);
+        // Push in reverse so the first outgoing edge is explored first.
+        let mut i = edges.len();
         while i > 0 {
             i = i - 1;
-            let tgt = out[i].tgt.clone();
-            if !visited.contains(&tgt) {
-                stack.push(tgt);
-            }
+            let target = vertices.position(&edges[i].tgt).expect("graph edge target must be a vertex");
+            if !seen[target] { stack.push(target); }
         }
     }
+    let visited: List<V> = [if i == seed { start } else { vertices[i] } for i in order];
     visited
 }
 
@@ -364,22 +377,22 @@ public fn euler_characteristic<V, L, G>(g: &G) -> Int
 /// every vertex has been placed in some component.
 ///
 
-/// Complexity: O(|V| + |E|) total across all components.
+/// Components share the vertex list and visited flags. Each edge target
+/// lookup takes up to |V| equality comparisons.
 public fn connected_components<V, L, G>(g: &G) -> List<List<V>>
     where type G: UndirectedGraph<V, L>, type V: Eq + Clone
 {
-    let verts = g.vertices();
-    let mut seen: List<V> = List.new();
-    let mut components: List<List<V>> = List.new();
-    for v in verts.iter() {
-        if seen.contains(v) { continue; }
-        let component = bfs(g, v.clone());
-        for u in component.iter() {
-            seen.push(u.clone());
+    let vertices = g.vertices();
+    let mut seen: List<Bool> = [false for _ in 0..vertices.len()];
+    let mut components: List<List<Int>> = List.new();
+    for i in 0..vertices.len() {
+        if !seen[i] {
+            components.push(breadth_first_indices<V, L, G>(g, &vertices, i, &mut seen));
         }
-        components.push(component);
     }
-    components
+    let result: List<List<V>> = [[vertices[components[j][k]] for k in 0..components[j].len()]
+        for j in 0..components.len()];
+    result
 }
 
 /// **Topological sort** — a linear extension of the DAG's
@@ -393,42 +406,30 @@ public fn connected_components<V, L, G>(g: &G) -> List<List<V>>
 /// DAG axiom (no cycles) guarantees termination.
 ///
 
-/// Complexity: O(|V| + |E|) with O(1) vertex equality.
+/// Ties follow vertex enumeration order. Selecting a ready vertex and
+/// looking up an edge target each take up to |V| comparisons.
 public fn topological_sort<V, L, G>(g: &G) -> List<V>
     where type G: DAG<V, L>, type V: Eq + Clone
 {
-    // in_degree[v] = number of unprocessed predecessors of v.
-    let verts = g.vertices();
-    let mut result: List<V> = List.new();
-    let mut removed: List<V> = List.new();
-
-    // Kahn's loop: at each step find a vertex with zero remaining
-    // incoming edges among non-removed vertices.
-    while result.len() < verts.len() {
-        let mut emitted_this_round = false;
-        for v in verts.iter() {
-            if removed.contains(v) { continue; }
-            // Check if all in-edges come from already-removed sources.
-            let incoming = g.in_edges(v);
-            let mut has_pending_pred = false;
-            for edge in incoming.iter() {
-                if !removed.contains(&edge.src) {
-                    has_pending_pred = true;
-                    break;
+    let vertices = g.vertices();
+    let mut incoming: List<Int> = [g.in_edges(&vertices[i]).len() for i in 0..vertices.len()];
+    let mut order: List<Int> = List.new();
+    while order.len() < vertices.len() {
+        let next = incoming.position(&0);
+        match next {
+            Maybe.None => break,
+            Maybe.Some(i) => {
+                incoming[i] = -1;
+                order.push(i);
+                let edges = g.out_edges(&vertices[i]);
+                for j in 0..edges.len() {
+                    let target = vertices.position(&edges[j].tgt).expect("graph edge target must be a vertex");
+                    incoming[target] = incoming[target] - 1;
                 }
             }
-            if !has_pending_pred {
-                result.push(v.clone());
-                removed.push(v.clone());
-                emitted_this_round = true;
-                break;
-            }
-        }
-        if !emitted_this_round {
-            // Cycle — the DAG axiom was violated. Return what we have.
-            break;
         }
     }
+    let result: List<V> = [vertices[i] for i in order];
     result
 }
 
