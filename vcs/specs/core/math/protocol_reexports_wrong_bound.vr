@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: math, reexports, protocols
+// @expected-error: E405
+// @expected-error-count: 1
+
+module math_wrong_protocol;
+mount core.math.MeasurableSpace;
+mount core.math.algebra.OrthomodularLattice;
+fn check_lattice<L: OrthomodularLattice>(value: &L) -> Bool { value.involution() }
+fn unsupported<M: MeasurableSpace>(value: &M) -> Bool { check_lattice(value) }

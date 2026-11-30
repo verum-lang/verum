@@ -1,0 +1,21 @@
+// @test: typecheck-pass
+// @tier: 0
+// @level: L2
+// @tags: math, reexports, protocols
+module math_protocol_exports;
+mount core.math.{OrthomodularLattice, MeasurableSpace, SymmetricMonoidalCategory};
+mount core.math.algebra.OrthomodularLattice as AlgebraLattice;
+mount core.math.analysis.MeasurableSpace as AnalysisSpace;
+mount core.math.category.SymmetricMonoidalCategory as CategorySymmetry;
+
+fn lattice_owner<L: AlgebraLattice>(value: &L) -> Bool { value.involution() }
+fn measure_owner<M: AnalysisSpace>(space: &M) -> Bool { space.empty_measurable() }
+fn symmetry_owner<C, V: CategorySymmetry<C>>(left: &Int, right: &Int) -> Bool {
+    V.braiding_involution(left, right)
+}
+fn lattice<L: OrthomodularLattice>(value: &L) -> Bool { lattice_owner(value) }
+fn measure<M: MeasurableSpace>(space: &M) -> Bool { measure_owner(space) }
+fn symmetry<C, V: SymmetricMonoidalCategory<C>>(left: &Int, right: &Int) -> Bool {
+    symmetry_owner<C, V>(left, right)
+}
+fn main() {}

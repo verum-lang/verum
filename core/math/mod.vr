@@ -584,6 +584,7 @@ public mount .algebra.{
     StarRing,
     Normed,
     RealField,
+    OrthomodularLattice,
 };
 
 // Linear algebra
@@ -1187,16 +1188,17 @@ public mount .kan_extension.{
 
 public mount .quantum_logic.{
 
-    OrthomodularLattice, EpistemicHilbertSpace, EpistemicState,
+    EpistemicHilbertSpace, EpistemicState,
     EpistemicProjector, measure, commutator, are_compatible,
     epistemic_fidelity, construct_epistemic_space,
     initial_epistemic_state, superposition,
 
 };
 
+public mount .analysis.MeasurableSpace;
 public mount .giry.{
 
-    MeasurableSpace, ProbabilityMeasure, Giry,
+    ProbabilityMeasure, Giry,
     giry_unit, giry_bind, LlmOracle,
     sample_above, functor_density,
 
@@ -1221,9 +1223,10 @@ public mount .cohesive.{
 
 };
 
+public mount .category.SymmetricMonoidalCategory;
 public mount .day_convolution.{
 
-    SymmetricMonoidalCategory, DayConvolution,
+    DayConvolution,
     CognitiveExtension, cognitive_extension,
 
 };
