@@ -612,3 +612,47 @@ fn subscript_selects_its_protocol_application_by_key() {
         }
     }
 }
+
+#[test]
+fn exclusive_index_uses_the_key_of_each_projected_place() {
+    let protocols = ("core.base.protocols", r#"
+        public type Index<K> is protocol { type Output; fn index(&self, k: K) -> &Self.Output; };
+        public type IndexMut<K> is protocol extends Index<K> { fn index_mut(&mut self, k: K) -> &mut Self.Output; };
+    "#);
+    let provider = ("demo.storage", r#"
+        mount core.base.protocols.{Index, IndexMut};
+        public type Cell is { public value: Int };
+        implement Cell { public fn change(&mut self) { self.value = 7; } }
+        public type Slots is { integer: Int, cell: Cell };
+        implement Index<Int> for Slots { type Output = Int; fn index(&self, k: Int) -> &Int { &self.integer } }
+        implement IndexMut<Int> for Slots { fn index_mut(&mut self, k: Int) -> &mut Int { &mut self.integer } }
+        implement Index<Text> for Slots { type Output = Cell; fn index(&self, k: Text) -> &Cell { &self.cell } }
+    "#);
+    for body in [
+        "fn read(s: &Slots) -> &Cell { &s[\"entry\"] }",
+        "fn assign(s: &mut Slots) { s[2] = 7; }",
+        "fn change(s: &mut Slots) { s[2] += 9; }",
+        "fn borrow(s: &mut Slots) -> &mut Int { &mut s[2] }",
+        "fn store(xs: &mut [Int]) { xs[0] = 8; }",
+        "fn range(xs: &mut [Int]) -> &mut [Int] { &mut xs[1..] }",
+    ] {
+        let found = errors(&format!("mount demo.storage.{{Cell, Slots}}; {body}"), &[protocols, provider]);
+        assert!(found.is_empty(), "{body}: {found:#?}");
+    }
+    for body in [
+        "fn assign(s: &mut Slots, next: Cell) { s[\"entry\"] = next; }",
+        "fn borrow(s: &mut Slots) -> &mut Cell { &mut s[\"entry\"] }",
+        "fn field(s: &mut Slots) { s[\"entry\"].value += 1; }",
+        "fn method(s: &mut Slots) { s[\"entry\"].change(); }",
+        "fn nested(xs: &mut [Slots]) -> &mut Int { &mut xs[0][\"entry\"].value }",
+    ] {
+        let found = errors(&format!("mount demo.storage.{{Cell, Slots}}; {body}"), &[protocols, provider]);
+        assert!(found.iter().any(|error| error.contains("IndexMut") && error.contains("Text")),
+            "{body}: {found:#?}");
+    }
+    for (bound, accepted) in [("IndexMut<Int>", true), ("Index<Int>", false), ("IndexMut<Text>", false)] {
+        let source = format!("mount core.base.protocols.{{Index, IndexMut}}; fn loan<T: {bound}>(s: &mut T) -> &mut T.Output {{ &mut s[2] }}");
+        let found = errors(&source, &[protocols]);
+        assert_eq!(found.is_empty(), accepted, "{source}: {found:#?}");
+    }
+}

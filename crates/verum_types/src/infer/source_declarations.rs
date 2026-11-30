@@ -954,20 +954,24 @@ impl TypeChecker {
         &self,
         role: verum_common::well_known_types::WellKnownProtocol,
     ) -> Option<Text> {
-        let canonical = crate::protocol::ProtocolChecker::operator_protocol_source_name(role)?;
-        let (owner, name) = canonical.rsplit_once('.')?;
+        let owner = role.canonical_archive_modules().first()?;
+        Some(self.source_operator_in(owner, role.as_str()))
+    }
+
+    pub(super) fn source_operator_in(&self, owner: &str, name: &str) -> Text {
+        let canonical = verum_common::qualified_name::qualify_module_name(owner, name);
         if self.protocol_checker.read().has_protocol(&canonical)
             || self.module_registry.read().get_by_path(owner)
                 .is_some_and(|module| self.local_source_type_declaration(&module.ast, name).is_some())
         {
-            return Some(canonical);
+            return canonical;
         }
-        if let Some((declaration, owner)) = self.declaring_source_type_declaration(role.as_str())
+        if let Some((declaration, owner)) = self.declaring_source_type_declaration(name)
             && matches!(declaration.body, verum_ast::TypeDeclBody::Protocol(_))
         {
-            return Some(Self::source_type_declaration_key(owner.as_str(), declaration.name.name.as_str()));
+            return Self::source_type_declaration_key(owner.as_str(), declaration.name.name.as_str());
         }
-        Some(canonical)
+        canonical
     }
 
     pub(super) fn load_source_operator_implementation(
