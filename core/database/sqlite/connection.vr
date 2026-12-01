@@ -94,7 +94,7 @@ mount core.database.sqlite.native.ext.hooks.{
     CommitHook, RollbackHook, UpdateHook, PreUpdateHook,
     AuthorizerHook, BusyHandler, ProgressHandler, TraceHook,
 };
-mount core.database.sqlite.native.l6_session.ConnectionMode;
+mount core.database.sqlite.native.l6_session.{ConnectionMode, PreparedStatement};
 mount core.database.sqlite.native.l4_vdbe.Register;
 
 // -----------------------------------------------------------------------------
@@ -281,14 +281,24 @@ implement SqliteConnection {
     /// result sets; large scans should use the streaming variant once
     /// landed.
     public fn query_all(&mut self, sql: &Text) -> Result<List<List<SqliteValue>>, DbError> {
-        match self.inner.query_all(sql) {
+        let stmt = self.prepare_rows(sql)?;
+        self.collect_prepared_rows(stmt)
+    }
+
+    public(in core.database.sqlite) fn prepare_rows(&self, sql: &Text) -> Result<PreparedStatement, DbError> {
+        match self.inner.prepare(sql) {
+            Result.Ok(stmt) => Result.Ok(stmt),
+            Result.Err(e)   => Result.Err(dberr_from_loom(e)),
+        }
+    }
+
+    public(in core.database.sqlite) fn collect_prepared_rows(
+        &mut self, stmt: PreparedStatement,
+    ) -> Result<List<List<SqliteValue>>, DbError> {
+        match self.inner.collect_rows(stmt) {
             Result.Ok(rows) => {
                 let mut out: List<List<SqliteValue>> = [];
-                let mut i = 0;
-                while i < rows.len() as Int {
-                    out.push(registers_to_values(rows[i].clone()));
-                    i = i + 1;
-                }
+                for row in rows { out.push(registers_to_values(row)); }
                 Result.Ok(out)
             }
             Result.Err(e)   => Result.Err(dberr_from_loom(e)),
