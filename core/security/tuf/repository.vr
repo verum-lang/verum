@@ -102,7 +102,7 @@ public type RepoError is
 implement Display for RepoError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            NotFound { role, version } => f.write_str(
+            RepoError.NotFound { role, version } => f.write_str(
                 f"tuf/repo: {role} (v{version}) not found".as_str()),
             TargetNotFound(p)          => f.write_str(f"tuf/repo: target not found: {p}".as_str()),
             TooLarge { role, size, limit } => f.write_str(
@@ -219,7 +219,7 @@ async fn http_get<C: HttpClient>(
     let resp = client.send(req).await
         .map_err(|e| NetworkError(e))?;
     if resp.status_code().code() == 404 {
-        return Result.Err(NotFound {
+        return Result.Err(RepoError.NotFound {
             role: RoleName.Delegated(f"@url={url}"),
             version: Maybe.None,
         });
@@ -275,17 +275,10 @@ public fn compose_target_url(
         return f"{base}{separator}{path}";
     }
     match hash_prefix {
-        Maybe.Some(h) => {
-            // Insert <h>. before the last path component's basename.
-            let last_slash = path.rfind_byte(b'/').unwrap_or_else(|| -1);
-            if last_slash < 0 {
-                f"{base}{separator}{h}.{path}"
-            } else {
-                let dir = path.substring(0, last_slash + 1);
-                let basename = path.substring(last_slash + 1, path.len());
-                f"{base}{separator}{dir}{h}.{basename}"
-            }
-        }
+        Maybe.Some(h) => match path.rsplit_once("/") {
+            Maybe.Some((dir, basename)) => f"{base}{separator}{dir}/{h}.{basename}",
+            Maybe.None => f"{base}{separator}{h}.{path}",
+        },
         Maybe.None => f"{base}{separator}{path}",
     }
 }
@@ -333,7 +326,7 @@ implement TufRepository for LocalRepository {
                 }
             }
             Result.Err(error) if error.kind() == IoErrorKind.NotFound => {
-                Result.Err(NotFound { role: role.clone(), version })
+                Result.Err(RepoError.NotFound { role: role.clone(), version })
             },
             Result.Err(error) => Result.Err(IoFailure(f"{error}")),
         }
@@ -384,23 +377,36 @@ public fn repo_cache_new(ttl_seconds: Int) -> RepoCache {
     RepoCache { inner: RwLock.new(Map.new()), ttl_seconds }
 }
 
+/// A poisoned cache or a clock reading before insertion yields a miss.
 public async fn repo_cache_lookup(cache: &RepoCache, key: &Text) -> Maybe<List<Byte>> {
     let now = epoch_seconds();
-    let read = cache.inner.read().await;
-    match read.get(key) {
+    let read = match cache.inner.read() {
+        Result.Ok(guard) => guard,
+        Result.Err(_) => return Maybe.None,
+    };
+    match read.get(key.clone()) {
         Maybe.Some(entry) => {
-            if now - entry.fetched_at <= cache.ttl_seconds {
-                Maybe.Some(entry.bytes.clone())
+            if now >= entry.fetched_at && now - entry.fetched_at <= cache.ttl_seconds {
+                Maybe.Some(entry.bytes)
             } else { Maybe.None }
         }
         Maybe.None => Maybe.None,
     }
 }
 
+/// The first writer after poisoning discards all previous entries under the write lock.
 public async fn repo_cache_insert(cache: &RepoCache, key: Text, bytes: List<Byte>) {
     let entry = CacheEntry { bytes, fetched_at: epoch_seconds() };
-    let mut write = cache.inner.write().await;
-    write.insert(key, entry);
+    match cache.inner.write() {
+        Result.Ok(mut guard) => { guard.insert(key, entry); },
+        Result.Err(poison) => {
+            let mut fresh: Map<Text, CacheEntry> = Map.new();
+            fresh.insert(key, entry);
+            let mut guard = poison.into_inner();
+            *guard = fresh;
+            cache.inner.clear_poison();
+        },
+    }
 }
 
 // =============================================================================
