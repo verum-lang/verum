@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: meta, reflection, visibility
+// @expected-error: E202
+// @expected-error-count: 1
+
+module reflection_private_store;
+mount core.meta.reflection.FieldInfo;
+mount core.meta.attribute.Attribute;
+
+fn access(field: &FieldInfo) -> &List<Attribute> { &field.attributes }

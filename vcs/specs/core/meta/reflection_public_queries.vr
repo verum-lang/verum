@@ -1,0 +1,21 @@
+// @test: typecheck-pass
+// @level: L2
+// @tier: 0
+// @tags: meta, reflection, metadata, references
+
+module reflected_public_queries;
+mount core.meta.reflection.{FieldInfo, VariantInfo, ProtocolInfo, FunctionInfo, ParamInfo, LifetimeParam};
+mount core.meta.attribute.Attribute;
+
+fn find_field_attribute(field: &FieldInfo, name: Text) -> Maybe<&Attribute> {
+    field.get_attribute(name)
+}
+
+fn find_variant_attribute(variant: &VariantInfo, name: Text) -> Maybe<&Attribute> {
+    variant.get_attribute(name)
+}
+
+fn method_parameters(method: &FunctionInfo) -> List<&ParamInfo> { method.non_self_params() }
+fn protocol_methods(info: &ProtocolInfo) -> List<&FunctionInfo> { info.all_methods() }
+fn function_signature(method: &FunctionInfo) -> Text { method.signature() }
+fn lifetime_declaration(param: &LifetimeParam) -> Text { param.declaration() }
