@@ -36,7 +36,7 @@
 )
 module core.security.zk.halo2.circuit;
 
-mount core.base.memory.Heap;
+mount core.base.memory.{Heap, replace};
 
 // =============================================================================
 // Column types
@@ -116,7 +116,7 @@ public type Cell is {
 ///   x : column reference at offset r relative to the gate row
 ///   c : Fp constant
 ///   x + y, x − y, x · y, scalar · x : field operations (degree
-///     accumulates additively for ·, additively for + / −)
+///     adds for products and takes the maximum for sums or differences)
 ///   x^k : exponentiation by small constant
 ///
 /// Halo2 imposes a maximum gate degree (3 by default in Halo2's
@@ -213,7 +213,7 @@ public type Permutation is {
 
 /// The compile-time circuit description. A user's circuit is a value
 /// of this type, plus a `synthesize` closure that fills in the witness.
-public type Circuit is {
+public type affine Circuit is {
     /// Layout: ordered list of allocated columns.
     columns:     List<Column>,
     selectors:   List<Selector>,
@@ -226,9 +226,20 @@ public type Circuit is {
     k:           Int,
 };
 
+implement Circuit {
+    /// Number of rows is 2 raised to this exponent.
+    public pure fn dimension_exponent(&self) -> Int { self.k }
+    public pure fn column_count(&self) -> Int { self.columns.len() }
+    public pure fn selector_count(&self) -> Int { self.selectors.len() }
+    public pure fn gate_count(&self) -> Int { self.gates.len() }
+    public pure fn lookup_count(&self) -> Int { self.lookups.len() }
+}
+
 /// Builder context exposed to `Circuit.configure`. Allocates columns
 /// and gates; the user records the layout once.
-public type ConfigureContext is {
+public type affine ConfigureContext is {
+    columns: List<Column>,
+    selectors: List<Selector>,
     next_advice:   Int,
     next_instance: Int,
     next_fixed:    Int,
@@ -240,6 +251,8 @@ public type ConfigureContext is {
 implement ConfigureContext {
     public fn new() -> ConfigureContext {
         ConfigureContext {
+            columns: [],
+            selectors: [],
             next_advice: 0,
             next_instance: 0,
             next_fixed: 0,
@@ -252,25 +265,71 @@ implement ConfigureContext {
     public fn alloc_advice(&mut self, name: Text) -> Column {
         let c = Column.new(self.next_advice, CircuitColumnType.Advice, name);
         self.next_advice = self.next_advice + 1;
+        self.columns.push(c);
         c
     }
 
     public fn alloc_instance(&mut self, name: Text) -> Column {
         let c = Column.new(self.next_instance, CircuitColumnType.Instance, name);
         self.next_instance = self.next_instance + 1;
+        self.columns.push(c);
         c
     }
 
     public fn alloc_fixed(&mut self, name: Text) -> Column {
         let c = Column.new(self.next_fixed, CircuitColumnType.Fixed, name);
         self.next_fixed = self.next_fixed + 1;
+        self.columns.push(c);
         c
     }
 
     public fn alloc_selector(&mut self, name: Text) -> Selector {
         let c = Column.new(self.next_selector, CircuitColumnType.SelectorColumn, name);
         self.next_selector = self.next_selector + 1;
-        Selector { column: c }
+        self.columns.push(c);
+        let selector = Selector { column: c };
+        self.selectors.push(selector);
+        selector
+    }
+
+    /// Freeze the allocated columns and constraints in their declaration order.
+    public fn build(mut self, k: Int) -> Result<Circuit, CircuitError> {
+        if k < 0 || k >= 63 {
+            return Result.Err(CircuitError.InvalidGateShape("row count must fit in Int"));
+        }
+        let mut i = 0;
+        while i < self.accumulated_gates.len() {
+            let gate = &self.accumulated_gates[i];
+            if gate.constraints.is_empty() || gate.selector.column.index < 0
+                || gate.selector.column.index >= self.next_selector {
+                return Result.Err(CircuitError.InvalidGateShape(gate.name));
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.accumulated_lookups.len() {
+            let lookup = &self.accumulated_lookups[i];
+            if lookup.inputs.is_empty() || lookup.inputs.len() != lookup.table.len()
+                || lookup.selector.column.index < 0 || lookup.selector.column.index >= self.next_selector {
+                return Result.Err(CircuitError.InvalidGateShape(lookup.name));
+            }
+            let mut j = 0;
+            while j < lookup.table.len() {
+                let column = &lookup.table[j];
+                if !(column.kind is CircuitColumnType.Fixed) || column.index < 0 || column.index >= self.next_fixed {
+                    return Result.Err(CircuitError.UnknownColumn(column.name));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Result.Ok(Circuit {
+            columns: replace(&mut self.columns, []),
+            selectors: replace(&mut self.selectors, []),
+            gates: replace(&mut self.accumulated_gates, []),
+            lookups: replace(&mut self.accumulated_lookups, []),
+            permutation: Permutation { classes: [] }, k,
+        })
     }
 
     public fn add_gate(&mut self, gate: Gate) {
@@ -298,7 +357,7 @@ implement SynthesizeContext {
             self.handle, cell, value
         ) {
             true  => Ok(()),
-            false => Err(CircuitError.AssignmentFailed("synthesize.assign".into())),
+            false => Err(CircuitError.AssignmentFailed("synthesize.assign")),
         }
     }
 
@@ -310,7 +369,7 @@ implement SynthesizeContext {
             self.handle, a, b
         ) {
             true  => Ok(()),
-            false => Err(CircuitError.AssignmentFailed("synthesize.copy".into())),
+            false => Err(CircuitError.AssignmentFailed("synthesize.copy")),
         }
     }
 
@@ -321,7 +380,7 @@ implement SynthesizeContext {
             self.handle, selector, row
         ) {
             true  => Ok(()),
-            false => Err(CircuitError.AssignmentFailed("synthesize.enable".into())),
+            false => Err(CircuitError.AssignmentFailed("synthesize.enable")),
         }
     }
 }
@@ -370,9 +429,9 @@ public fn set_membership_constraint(
     advice:     Column,
     table:      Column,    // CircuitColumnType.Fixed pre-loaded with the set
 ) -> Result<(), CircuitError> {
-    if table.kind != CircuitColumnType.Fixed {
+    if !(table.kind is CircuitColumnType.Fixed) {
         return Result.Err(CircuitError.InvalidGateShape(
-            "set_membership: table must be CircuitColumnType.Fixed".into()));
+            "set_membership: table must be CircuitColumnType.Fixed"));
     }
     cfg.add_lookup(Lookup.new(
         name,

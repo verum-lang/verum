@@ -1,0 +1,42 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @tags: stdlib, halo2, circuit
+// @expected-exit: 0
+module halo2_layout;
+mount core.security.zk.halo2.{CircuitError, ConfigureContext, GateConstraint, Gate, Lookup, set_membership_constraint};
+
+fn probe_layout() -> Int {
+    let mut cfg = ConfigureContext.new();
+    let x = cfg.alloc_advice("x");
+    let expected = cfg.alloc_instance("public x");
+    let table = cfg.alloc_fixed("digits");
+    let selector = cfg.alloc_selector("on");
+    let equation = GateConstraint.column(x).sub(GateConstraint.column(expected));
+    cfg.add_gate(Gate.new("public equality", selector, [equation]));
+    if set_membership_constraint(&mut cfg, "digit", selector, x, table).is_err() { return 2; }
+    let circuit = match cfg.build(5) { Result.Ok(value) => value, Result.Err(_) => return 3 };
+    if circuit.dimension_exponent() != 5 || circuit.column_count() != 4 { return 4; }
+    if circuit.selector_count() != 1 || circuit.gate_count() != 1 || circuit.lookup_count() != 1 { return 5; }
+    1
+}
+
+fn probe_invalid_layouts() -> Int {
+    if ConfigureContext.new().build(-1).is_ok() || ConfigureContext.new().build(63).is_ok() { return 2; }
+    let mut cfg = ConfigureContext.new();
+    let selector = cfg.alloc_selector("on");
+    cfg.add_gate(Gate.new("empty", selector, []));
+    if !(cfg.build(3) is Result.Err(CircuitError.InvalidGateShape(_))) { return 3; }
+    let mut other = ConfigureContext.new();
+    let s = other.alloc_selector("on");
+    let x = other.alloc_advice("x");
+    if set_membership_constraint(&mut other, "bad", s, x, x).is_ok() { return 4; }
+    other.add_lookup(Lookup.new("width", s, [GateConstraint.column(x)], []));
+    if !(other.build(3) is Result.Err(CircuitError.InvalidGateShape(_))) { return 5; }
+    1
+}
+
+fn main() {
+    assert(probe_layout() == 1);
+    assert(probe_invalid_layouts() == 1);
+}
