@@ -1,0 +1,125 @@
+mount core.shell.result.{ShellError, ShellResult};
+mount core.shell.stream.{stream_lines_bounded, LineStream, StreamConfig};
+mount core.async.executor.{AsyncRuntime, current_runtime};
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, noop_waker};
+mount core.sync.Send;
+mount core.time.instant.Instant;
+
+type StreamCase is Sampled | Lossy | Invalid;
+implement Send for StreamCase {}
+
+implement Future for StreamCase {
+    type Output = Int;
+
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        match self {
+            Sampled => sampled_output(),
+            Lossy => lossy_output(),
+            Invalid => invalid_stdout(),
+        }
+        Poll.Ready(1)
+    }
+}
+
+fn run_case(case: StreamCase) {
+    let runtime = AsyncRuntime.new();
+    let mut result = runtime.spawn(case);
+    runtime.run_until_idle();
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    assert(result.poll(&mut cx) is Poll.Ready(Result.Ok(1)));
+}
+
+fn drive_child(stream: &LineStream) {
+    let runtime = current_runtime().unwrap();
+    let started = Instant.now();
+    while !stream.job.is_finished() {
+        runtime.run_until_idle();
+        if started.elapsed().as_millis() >= 5000 { panic("stream producer did not finish"); }
+    }
+}
+
+@test
+async fn test_stream_rejects_nonpositive_capacity_and_sample_interval() {
+    let command = "echo unused";
+    match stream_lines_bounded(&command, StreamConfig.lossy(0)).await {
+        Result.Err(ShellError.SpawnFailed { command: actual, reason }) => {
+            assert(actual == command);
+            assert(reason == "invalid stream buffer, read size, or byte limit");
+        },
+        _ => panic("accepted a zero-capacity stream"),
+    }
+    match stream_lines_bounded(&command, StreamConfig.sampled(4, 0)).await {
+        Result.Err(ShellError.SpawnFailed { command: actual, reason }) => {
+            assert(actual == command);
+            assert(reason == "sample interval must be positive");
+        },
+        _ => panic("accepted a zero sampling interval"),
+    }
+}
+
+fn sampled_output() {
+    async {
+        let command = "printf 'uno\\r\\ndos\\ntres'";
+        let opened: Result<LineStream, ShellError> = stream_lines_bounded(&command, StreamConfig.sampled(1, 2)).await;
+        let mut stream: LineStream = opened.unwrap();
+        let collected: Result<List<Text>, ShellError> = stream.collect().await;
+        let lines: List<Text> = collected.unwrap();
+        assert(lines.len() == 2);
+        assert(lines[0] == "uno");
+        assert(lines[1] == "tres");
+        let completed: Result<ShellResult, ShellError> = stream.job.wait().await;
+        assert(completed.unwrap().code() == 0);
+    }
+}
+
+fn invalid_stdout() {
+    async {
+        let command = "printf '\\377\\n'";
+        let opened: Result<LineStream, ShellError> = stream_lines_bounded(&command, StreamConfig.default()).await;
+        let mut stream: LineStream = opened.unwrap();
+        let collected: Result<List<Text>, ShellError> = stream.collect().await;
+        match collected {
+            Result.Err(ShellError.SpawnFailed { command: actual, reason }) => {
+                assert(actual == command && reason == "invalid UTF-8 in child stdout");
+            },
+            _ => panic("reader did not report the invalid byte"),
+        }
+        let completed: Result<ShellResult, ShellError> = stream.job.wait().await;
+        match completed {
+            Result.Err(ShellError.SpawnFailed { command: actual, reason }) => {
+                assert(actual == command && reason == "invalid UTF-8 in child stdout");
+            },
+            _ => panic("job did not report the invalid byte"),
+        }
+    }
+}
+
+fn lossy_output() {
+    async {
+        let command = "printf 'old\\nnew\\nlast\\n'";
+        let opened: Result<LineStream, ShellError> = stream_lines_bounded(&command, StreamConfig.lossy(1)).await;
+        let mut stream: LineStream = opened.unwrap();
+        drive_child(&stream);
+        let collected: Result<List<Text>, ShellError> = stream.collect().await;
+        let lines: List<Text> = collected.unwrap();
+        assert(lines.len() == 1);
+        assert(lines[0] == "last");
+        let completed: Result<ShellResult, ShellError> = stream.job.wait().await;
+        assert(completed.unwrap().code() == 0);
+    }
+}
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn test_sampled_stdout_keeps_first_and_third_lines_and_child_exit() { run_case(StreamCase.Sampled); }
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn test_invalid_child_stdout_reaches_reader_and_job() { run_case(StreamCase.Invalid); }
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn test_lossy_stdout_retains_latest_line_and_child_exit() { run_case(StreamCase.Lossy); }
