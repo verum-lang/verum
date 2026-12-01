@@ -382,6 +382,33 @@ fn test_cc_normalise_gas_bounds_steps() {
     assert(steps <= 10);
 }
 
+@test
+fn test_cc_normalise_preserves_congruence_order_and_budget() {
+    let untouched = cc_reset(cc_const("v"));
+    let (zero, count) = cc_normalise(untouched, 0);
+    assert(count == 0 && cc_alpha_eq(zero, cc_reset(cc_const("v"))));
+
+    let app = cc_app(cc_reset(cc_const("f")), cc_reset(cc_const("a")));
+    let (first, one) = cc_normalise(app, 1);
+    assert(one == 1 && cc_alpha_eq(first, cc_app(cc_const("f"), cc_reset(cc_const("a")))));
+
+    let nested = cc_app(cc_const("f"), cc_reset(cc_const("a")));
+    let (last, remaining) = cc_normalise(nested, 4);
+    assert(remaining == 1 && cc_alpha_eq(last, cc_app(cc_const("f"), cc_const("a"))));
+}
+
+@test
+fn test_cc_normalise_preserves_free_names_in_beta_and_shift() {
+    let app = cc_app(cc_lam("x", cc_lam("y", cc_var("x"))), cc_var("y"));
+    let (beta, one) = cc_normalise(app, 1);
+    assert(one == 1 && cc_alpha_eq(beta, cc_lam("bound", cc_var("y"))));
+
+    let shifted = cc_reset(cc_shift("k", cc_app(cc_var("k"), cc_var("x"))));
+    let (captured, step) = cc_normalise(shifted, 1);
+    let expected = cc_reset(cc_app(cc_lam("a", cc_reset(cc_var("a"))), cc_var("x")));
+    assert(step == 1 && cc_alpha_eq(captured, expected));
+}
+
 // =============================================================================
 // Section 8: cc_alpha_eq — α-equivalence
 // =============================================================================

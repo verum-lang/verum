@@ -387,6 +387,35 @@ fn test_cbpv_normalise_respects_gas() {
     assert(steps <= 5);
 }
 
+@test
+fn test_cbpv_normalise_preserves_congruence_order_and_budget() {
+    let untouched = cbpv_force(cbpv_thunk(cbpv_var("v")));
+    let (zero, count) = cbpv_normalise(untouched, 0);
+    assert(count == 0 && cbpv_alpha_eq(zero, cbpv_force(cbpv_thunk(cbpv_var("v")))));
+
+    let left = cbpv_force(cbpv_thunk(cbpv_var("f")));
+    let right = cbpv_force(cbpv_thunk(cbpv_var("a")));
+    let (first, one) = cbpv_normalise(cbpv_app(left, right), 1);
+    let expected = cbpv_app(cbpv_var("f"), cbpv_force(cbpv_thunk(cbpv_var("a"))));
+    assert(one == 1 && cbpv_alpha_eq(first, expected));
+
+    let nested = cbpv_return(cbpv_force(cbpv_thunk(cbpv_var("nested"))));
+    let (last, remaining) = cbpv_normalise(nested, 4);
+    assert(remaining == 1 && cbpv_alpha_eq(last, cbpv_return(cbpv_var("nested"))));
+}
+
+@test
+fn test_cbpv_normalise_preserves_free_names_in_beta_and_sequencing() {
+    let app = cbpv_app(cbpv_lam("x", cbpv_lam("y", cbpv_var("x"))), cbpv_var("y"));
+    let (beta, one) = cbpv_normalise(app, 1);
+    assert(one == 1 && cbpv_alpha_eq(beta, cbpv_lam("bound", cbpv_var("y"))));
+
+    let producer = cbpv_force(cbpv_thunk(cbpv_return(cbpv_var("y"))));
+    let seq = cbpv_seq_to(producer, "x", cbpv_lam("y", cbpv_var("x")));
+    let (result, steps) = cbpv_normalise(seq, 4);
+    assert(steps == 2 && cbpv_alpha_eq(result, cbpv_lam("bound", cbpv_var("y"))));
+}
+
 // =============================================================================
 // Section 10: cbpv_alpha_eq
 // =============================================================================

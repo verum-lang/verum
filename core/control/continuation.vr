@@ -46,6 +46,8 @@
 )
 module core.control.continuation;
 
+mount core.base.memory.replace;
+
 // =============================================================================
 // 1. Continuation-calculus terms
 // =============================================================================
@@ -245,58 +247,43 @@ public type CcStep is
 /// The captured continuation `λx. reset x` is the standard
 /// reification: a one-argument λ that re-installs the prompt at
 /// the call site so the captured context is replayable.
-public fn cc_step(t: CcTerm) -> CcStep {
+public fn cc_step(mut t: CcTerm) -> CcStep {
+    if cc_reduce(&mut t) {
+        CcStep.Stepped { next: t }
+    } else {
+        CcStep.Normal { term: t }
+    }
+}
+
+// Change only the selected redex. Congruences keep the surrounding heap slots.
+fn cc_reduce(t: &mut CcTerm) -> Bool {
     match t {
-        // β: (λx. body) N ↦ body[x := N]
         CcTerm.App { func, arg } => {
-            match func.into_inner() {
-                CcTerm.Lam { param, body } =>
-                    CcStep.Stepped {
-                        next: cc_substitute(body.into_inner(), param, arg.into_inner()),
-                    },
-                f => match cc_step(f) {
-                    CcStep.Stepped { next } =>
-                        CcStep.Stepped { next: cc_app(next, arg.into_inner()) },
-                    CcStep.Normal { term: f_norm } =>
-                        match cc_step(arg.into_inner()) {
-                            CcStep.Stepped { next: a_next } =>
-                                CcStep.Stepped { next: cc_app(f_norm, a_next) },
-                            CcStep.Normal { term: a_norm } =>
-                                CcStep.Normal { term: cc_app(f_norm, a_norm) },
-                        },
-                },
+            if let CcTerm.Lam { param, body } = func.as_ref() {
+                let next = cc_replace(body.as_ref(), param, arg.as_ref());
+                *t = next;
+                true
+            } else {
+                cc_reduce(func.as_mut()) || cc_reduce(arg.as_mut())
             }
         },
-        // reset v ↦ v (reset-value)
-        // reset (shift k. M) ↦ reset (M[k := …]) (shift)
-        CcTerm.Reset { inner } => {
-            match inner.into_inner() {
-                CcTerm.Shift { binder, body } => {
-                    // Reify the captured continuation as
-                    //  λx. reset x
-                    // — pick a fresh `x` so we don't accidentally
-                    // shadow a free variable inside `body`.
-                    let x = cc_fresh_name(
-                        &Text.from("x"),
-                        &binder,
-                        body.as_ref(),
-                        &cc_var(binder.clone()),
-                    );
-                    let cont = cc_lam(x.clone(), cc_reset(cc_var(x)));
-                    CcStep.Stepped {
-                        next: cc_reset(cc_substitute(body.into_inner(), binder, cont)),
-                    }
-                },
-                CcTerm.Const { payload } => CcStep.Stepped { next: cc_const(payload) },
-                CcTerm.Lam { param, body } => CcStep.Stepped { next: CcTerm.Lam { param, body } },
-                v => match cc_step(v) {
-                    CcStep.Stepped { next } => CcStep.Stepped { next: cc_reset(next) },
-                    CcStep.Normal { term } => CcStep.Normal { term: cc_reset(term) },
-                },
-            }
+        CcTerm.Reset { inner } => match inner.as_ref() {
+            CcTerm.Shift { binder, body } => {
+                let x = cc_fresh_name(&Text.from("x"), binder, body.as_ref(), &cc_var(binder.clone()));
+                let captured = cc_lam(x.clone(), cc_reset(cc_var(x)));
+                let next = cc_replace(body.as_ref(), binder, &captured);
+                *t = cc_reset(next);
+                true
+            },
+            CcTerm.Const { payload: _ } | CcTerm.Lam { param: _, body: _ } => {
+                // Move the value out before its enclosing reset is dropped.
+                let next = replace(inner.as_mut(), cc_const(""));
+                *t = next;
+                true
+            },
+            _ => cc_reduce(inner.as_mut()),
         },
-        // Constants, Vars, Lams, and Shifts (outside reset) are normal.
-        normal => CcStep.Normal { term: normal },
+        _ => false,
     }
 }
 
@@ -307,21 +294,12 @@ public fn cc_step(t: CcTerm) -> CcStep {
 
 /// Returns `(final, steps)`; `steps < gas` means a normal form was
 /// reached.
-public fn cc_normalise(t: CcTerm, gas: Int) -> (CcTerm, Int) {
-    let mut current: Maybe<CcTerm> = Maybe.Some(t);
-    let mut steps: Int = 0;
-    while steps < gas {
-        match cc_step(current.take().unwrap()) {
-            CcStep.Stepped { next } => {
-                current = Maybe.Some(next);
-                steps = steps + 1;
-            },
-            CcStep.Normal { term } => {
-                return (term, steps);
-            },
-        }
+public fn cc_normalise(mut t: CcTerm, gas: Int) -> (CcTerm, Int) {
+    let mut steps = 0;
+    while steps < gas && cc_reduce(&mut t) {
+        steps = steps + 1;
     }
-    (current.take().unwrap(), steps)
+    (t, steps)
 }
 
 // =============================================================================

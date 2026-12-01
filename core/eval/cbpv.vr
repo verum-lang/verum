@@ -59,6 +59,8 @@
 )
 module core.eval.cbpv;
 
+mount core.base.memory.replace;
+
 // =============================================================================
 // 1. The unified term language
 // =============================================================================
@@ -284,72 +286,47 @@ public type CbpvStep is
 /// producer side of `SeqTo`, under `App` operands) so the
 /// reduction is a confluent rewrite system on closed terms — not
 /// just a top-level rewrite.
-public fn cbpv_step(t: CbpvTerm) -> CbpvStep {
+public fn cbpv_step(mut t: CbpvTerm) -> CbpvStep {
+    if cbpv_reduce(&mut t) {
+        CbpvStep.Stepped { next: t }
+    } else {
+        CbpvStep.Normal { term: t }
+    }
+}
+
+// Change only the selected redex. Congruences keep the surrounding heap slots.
+fn cbpv_reduce(t: &mut CbpvTerm) -> Bool {
     match t {
-        // force (thunk C) ↦ C
         CbpvTerm.Force { value } => {
-            match value.into_inner() {
-                CbpvTerm.Thunk { inner } => CbpvStep.Stepped { next: inner.into_inner() },
-                v => match cbpv_step(v) {
-                    CbpvStep.Stepped { next } =>
-                        CbpvStep.Stepped { next: cbpv_force(next) },
-                    CbpvStep.Normal { term } =>
-                        CbpvStep.Normal { term: cbpv_force(term) },
-                },
+            if let CbpvTerm.Thunk { inner } = value.as_mut() {
+                // Transfer the computation before dropping its force and thunk.
+                let next = replace(inner.as_mut(), cbpv_var(""));
+                *t = next;
+                true
+            } else {
+                cbpv_reduce(value.as_mut())
             }
         },
-        // return V to x. C ↦ C[x := V]
         CbpvTerm.SeqTo { producer, binder, body } => {
-            match producer.into_inner() {
-                CbpvTerm.Return { value } =>
-                    CbpvStep.Stepped {
-                        next: cbpv_substitute(body.into_inner(), binder, value.into_inner()),
-                    },
-                p => match cbpv_step(p) {
-                    CbpvStep.Stepped { next } =>
-                        CbpvStep.Stepped {
-                            next: cbpv_seq_to(next, binder, body.into_inner()),
-                        },
-                    CbpvStep.Normal { term } =>
-                        CbpvStep.Normal {
-                            term: cbpv_seq_to(term, binder, body.into_inner()),
-                        },
-                },
+            if let CbpvTerm.Return { value } = producer.as_ref() {
+                let next = cbpv_replace(body.as_ref(), binder, value.as_ref());
+                *t = next;
+                true
+            } else {
+                cbpv_reduce(producer.as_mut())
             }
         },
-        // (λx. body) V ↦ body[x := V]
         CbpvTerm.App { func, arg } => {
-            match func.into_inner() {
-                CbpvTerm.Lam { param, body } =>
-                    CbpvStep.Stepped {
-                        next: cbpv_substitute(body.into_inner(), param, arg.into_inner()),
-                    },
-                f => match cbpv_step(f) {
-                    CbpvStep.Stepped { next } =>
-                        CbpvStep.Stepped { next: cbpv_app(next, arg.into_inner()) },
-                    CbpvStep.Normal { term: f_norm } =>
-                        match cbpv_step(arg.into_inner()) {
-                            CbpvStep.Stepped { next: a_next } =>
-                                CbpvStep.Stepped {
-                                    next: cbpv_app(f_norm, a_next),
-                                },
-                            CbpvStep.Normal { term: a_norm } =>
-                                CbpvStep.Normal {
-                                    term: cbpv_app(f_norm, a_norm),
-                                },
-                        },
-                },
+            if let CbpvTerm.Lam { param, body } = func.as_ref() {
+                let next = cbpv_replace(body.as_ref(), param, arg.as_ref());
+                *t = next;
+                true
+            } else {
+                cbpv_reduce(func.as_mut()) || cbpv_reduce(arg.as_mut())
             }
         },
-        CbpvTerm.Return { value } => match cbpv_step(value.into_inner()) {
-            CbpvStep.Stepped { next } =>
-                CbpvStep.Stepped { next: cbpv_return(next) },
-            CbpvStep.Normal { term } =>
-                CbpvStep.Normal { term: cbpv_return(term) },
-        },
-        // Values + variables are normal forms in their syntactic
-        // position.
-        normal => CbpvStep.Normal { term: normal },
+        CbpvTerm.Return { value } => cbpv_reduce(value.as_mut()),
+        _ => false,
     }
 }
 
@@ -363,21 +340,12 @@ public fn cbpv_step(t: CbpvTerm) -> CbpvStep {
 /// reduction steps actually fired. `steps < gas` means a normal
 /// form was reached; `steps == gas` means the budget was
 /// exhausted and `final` is partially reduced.
-public fn cbpv_normalise(t: CbpvTerm, gas: Int) -> (CbpvTerm, Int) {
-    let mut current: Maybe<CbpvTerm> = Maybe.Some(t);
-    let mut steps: Int = 0;
-    while steps < gas {
-        match cbpv_step(current.take().unwrap()) {
-            CbpvStep.Stepped { next } => {
-                current = Maybe.Some(next);
-                steps = steps + 1;
-            },
-            CbpvStep.Normal { term } => {
-                return (term, steps);
-            },
-        }
+public fn cbpv_normalise(mut t: CbpvTerm, gas: Int) -> (CbpvTerm, Int) {
+    let mut steps = 0;
+    while steps < gas && cbpv_reduce(&mut t) {
+        steps = steps + 1;
     }
-    (current.take().unwrap(), steps)
+    (t, steps)
 }
 
 // =============================================================================
