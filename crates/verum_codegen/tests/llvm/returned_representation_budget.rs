@@ -51,6 +51,54 @@ fn unpack_reads_only_the_tuple_and_overwrites_only_its_destination_registers() {
 }
 
 #[test]
+fn a_layout_annotation_invalidates_only_its_operand_as_a_record_handle() {
+    let ast = verum_fast_parser::Parser::new(
+        "type FlatCell is { first: Int, second: Int }; fn lookup(owner: Int, address: Int) -> Int { owner }"
+    )
+        .parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("lookup").unwrap();
+    let layout = module.types.iter().find(|ty| module.get_type_name(ty.id).as_deref() == Some("FlatCell")).unwrap().id.0;
+    let calls = Map::from_iter([(id.0, List::new())]);
+    let sites = Map::from_iter([(id.0, List::from_iter([ReferenceSite {
+        instruction: 0, kind: ReferenceSiteKind::SlotOutput(2), anchor: None,
+    }]))]);
+    for (annotated, has_object_view) in [(1, true), (2, false)] {
+        module.functions.iter_mut().find(|f| f.id == id).unwrap().instructions = Some(vec![
+            I::RefLocal { dst: Reg(2), src: Reg(0) },
+            I::Spec { reg: Reg(annotated), expected_type: layout },
+            I::GetF { dst: Reg(3), obj: Reg(2), field_idx: 0 },
+            I::Ret { value: Reg(3) },
+        ]);
+        let facts = Analysis::new(&module, &calls, &sites).body(id);
+        assert_eq!(facts.value_inputs.get(&2).is_some_and(|regs| regs.contains_key(&2)), has_object_view);
+        assert_eq!(facts.parameter_uses[1], if annotated == 1 { 8 } else { 0 });
+        assert!(!facts.may_write);
+    }
+}
+
+#[test]
+fn writing_a_flat_record_consumes_its_owner_and_preserves_a_separate_input() {
+    let ast = verum_fast_parser::Parser::new(
+        "type FlatCell is { first: Int, second: Int }; fn store(owner: Int, place: Int, boxed: FlatCell) -> Int { owner }"
+    ).parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("store").unwrap();
+    let decl = module.types.iter().find(|ty| module.get_type_name(ty.id).as_deref() == Some("FlatCell")).unwrap().id;
+    let calls = Map::from_iter([(id.0, List::new())]);
+    for (returned, uses) in [(0, [4, 2, 4]), (2, [0, 2, 4])] {
+        module.functions.iter_mut().find(|f| f.id == id).unwrap().instructions = Some(vec![
+            I::PtrWriteRecord { address: Reg(1), value: Reg(2), type_ref: TypeRef::Concrete(decl) },
+            I::Ret { value: Reg(returned) },
+        ]);
+        let facts = Analysis::new(&module, &calls, &Map::new()).body(id);
+        assert_eq!(facts.parameter_uses.as_slice(), uses);
+        if returned == 2 { assert_eq!(facts.result, R::Value); }
+        assert!(facts.may_write);
+    }
+}
+
+#[test]
 fn allocating_a_list_preserves_unrelated_parameters_and_checks_the_packed_extent() {
     let ast = verum_fast_parser::Parser::new("fn collect(owner: Int, capacity: Int) -> Int { owner }")
         .parse_module().unwrap();

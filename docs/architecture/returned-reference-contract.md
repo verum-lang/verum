@@ -865,7 +865,12 @@ consume the object value.
 `Unpack` reads one tuple and overwrites its consecutive destination registers.
 Each extracted word starts with an unknown representation. Registers outside
 that range keep their argument origins, including a mutable receiver whose
-method unpacks the result of a different call.
+method unpacks the result of a different call. A `Spec` annotation can select the
+headerless layout of its pointer operand. Later field access on that register
+requires fresh evidence for a boxed handle. Unrelated register words keep
+their representations. A `PtrWriteRecord` writes the record payload to its
+destination, consumes the source owner and clears the source register. That
+write invalidates facts about aliased storage.
 
 Actual argument positions and adaptations govern parameter composition. A
 callee that only consumes an object value may receive a temporary loaded view
