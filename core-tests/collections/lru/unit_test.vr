@@ -3,8 +3,7 @@
 // =============================================================================
 //
 // Tests for `core.collections.lru` — `LruCache<K, V>`, capacity-bounded
-// LRU cache. Backed by `Map<K, V>` for O(1) lookup + `List<K>` for
-// LRU order tracking.
+// LRU cache with capacity, recency and ownership checks.
 //
 // One axis of behaviour per `@test`; section banners group tests by
 // public method.
@@ -181,7 +180,7 @@ fn test_lru_stats_size_tracks_len() {
     c.insert(1, 100);
     c.insert(2, 200);
     let s = c.stats();
-    assert_eq(s.size, 2);
+    assert_eq(s.size(), 2);
 }
 
 @test
@@ -191,7 +190,7 @@ fn test_lru_stats_hits_incremented_on_get_hit() {
     let _ = c.get(&1);
     let _ = c.get(&1);
     let s = c.stats();
-    assert_eq(s.hits, 2_u64);
+    assert_eq(s.hits(), 2_u64);
 }
 
 @test
@@ -201,7 +200,7 @@ fn test_lru_stats_misses_incremented_on_get_miss() {
     let _ = c.get(&2);
     let _ = c.get(&3);
     let s = c.stats();
-    assert_eq(s.misses, 3_u64);
+    assert_eq(s.misses(), 3_u64);
 }
 
 @test
@@ -211,7 +210,7 @@ fn test_lru_stats_evicted_incremented_on_capacity_drop() {
     c.insert(2, 200);
     c.insert(3, 300);    // evicts 1
     let s = c.stats();
-    assert_eq(s.evicted, 1_u64);
+    assert_eq(s.evicted(), 1_u64);
 }
 
 // =============================================================================

@@ -66,17 +66,17 @@ fn law_lru_stats_monotone() {
     let s0 = c.stats();
     let _ = c.get(&1);   // miss
     let s1 = c.stats();
-    assert(s1.misses >= s0.misses);
+    assert(s1.misses() >= s0.misses());
 
     c.insert(1, 100);
     let _ = c.get(&1);   // hit
     let s2 = c.stats();
-    assert(s2.hits >= s1.hits);
+    assert(s2.hits() >= s1.hits());
 
     c.insert(2, 200);
     c.insert(3, 300);   // evict 1
     let s3 = c.stats();
-    assert(s3.evicted >= s2.evicted);
+    assert(s3.evicted() >= s2.evicted());
 }
 
 // =============================================================================
@@ -91,8 +91,8 @@ fn law_lru_peek_no_stats_change() {
     let _ = c.peek(&1);
     let _ = c.peek(&999);
     let s1 = c.stats();
-    assert_eq(s0.hits, s1.hits);
-    assert_eq(s0.misses, s1.misses);
+    assert_eq(s0.hits(), s1.hits());
+    assert_eq(s0.misses(), s1.misses());
 }
 
 // =============================================================================

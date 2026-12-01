@@ -2,9 +2,7 @@
 // core-tests/collections/ttl_cache/integration_test.vr
 // =============================================================================
 //
-// Cross-type scenarios — TtlCache composed with Duration without
-// traversing the insert path (which awaits the precompiled-stdlib
-// rebuild — see regression_test.vr §A).
+// Integration with Duration and independent cache instances.
 // =============================================================================
 
 mount core.prelude.*;
@@ -17,20 +15,14 @@ mount core.time.duration.{Duration};
 
 @test
 fn int_ttl_config_duration_from_secs() {
-    let cfg = TtlCacheConfig {
-        capacity: 100,
-        default_ttl: Duration.from_secs(60),
-    };
-    assert_eq(cfg.capacity, 100);
+    let cfg = TtlCacheConfig.new(100, Duration.from_secs(60));
+    assert_eq(cfg.capacity(), 100);
 }
 
 @test
 fn int_ttl_config_duration_from_millis() {
-    let cfg = TtlCacheConfig {
-        capacity: 50,
-        default_ttl: Duration.from_millis(500),
-    };
-    assert_eq(cfg.capacity, 50);
+    let cfg = TtlCacheConfig.new(50, Duration.from_millis(500));
+    assert_eq(cfg.capacity(), 50);
 }
 
 // =============================================================================
@@ -42,8 +34,11 @@ fn int_ttl_defaults_read_only_round_trip() {
     let mut c: TtlCache<Int, Int> = TtlCache.with_defaults();
 
     // Read-only ops on an empty cache must be no-ops.
-    let v: Maybe<&Int> = c.get(&1);
-    assert(v is None);
+    {
+        let query = 1;
+        let v: Maybe<&Int> = c.get(&query);
+        assert(v is None);
+    }
 
     let r = c.remove(&1);
     assert(!r);
@@ -61,8 +56,8 @@ fn int_ttl_defaults_read_only_round_trip() {
 
 @test
 fn int_ttl_independent_instances() {
-    let cfg_a = TtlCacheConfig { capacity: 4, default_ttl: Duration.from_secs(60) };
-    let cfg_b = TtlCacheConfig { capacity: 8, default_ttl: Duration.from_secs(120) };
+    let cfg_a = TtlCacheConfig.new(4, Duration.from_secs(60));
+    let cfg_b = TtlCacheConfig.new(8, Duration.from_secs(120));
     let mut a: TtlCache<Int, Int> = TtlCache.new(cfg_a);
     let mut b: TtlCache<Int, Int> = TtlCache.new(cfg_b);
 
@@ -71,6 +66,6 @@ fn int_ttl_independent_instances() {
     let _ = a.get(&2);
     let sa = a.stats();
     let sb = b.stats();
-    assert_eq(sa.misses, 2_u64);
-    assert_eq(sb.misses, 0_u64);
+    assert_eq(sa.misses(), 2_u64);
+    assert_eq(sb.misses(), 0_u64);
 }
