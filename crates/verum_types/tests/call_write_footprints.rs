@@ -1250,6 +1250,33 @@ fn whole_referent_writes_preserve_linear_and_stored_reference_obligations() {
 }
 
 #[test]
+fn a_generic_forwarder_checks_the_ultimate_overwritten_slot_at_its_caller() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    let member = "implement<T,U> Slots<T,U> { fn set(&mut self, value:T) {self.items[0]=value;} }";
+    let forward = "public fn write<T,U>(slots:&mut Slots<T,U>,value:T){slots.set(value);}";
+    let twice = "public fn twice<T,U>(value:T,slots:&mut Slots<T,U>){write(slots,value);}";
+    let declaration = "mount core.collections.list.List; public type Slots<T,U> is {items:List<T>,other:U};";
+    for definitions in [format!("{member} {forward} {twice}"), format!("{twice} {forward} {member}")] {
+        let owner = format!("{declaration} {definitions}");
+        for (call, linear) in [
+            ("fn store(s:&mut Slots<Int,Ticket>,v:Int){twice(v,s);}", false),
+            ("fn store(s:&mut Slots<Ticket,Int>,v:Ticket){twice(v,s);}", true),
+            ("fn store(s:&mut Slots<Ticket,Int>,v:Ticket){write(s,v);}", true),
+        ] {
+            let found = registered_errors([
+                ("core.collections.list", list.into()), ("owner", owner.clone().into()),
+                ("consumer", format!("mount owner.{{Slots,twice,write}}; type linear Ticket is {{n:Int}}; {call}").into()),
+            ]);
+            if linear {
+                assert!(found.iter().any(|e| e.contains("must be consumed exactly once")), "{call}: {found:?}");
+            } else {
+                assert!(found.is_empty(), "{call}: {found:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn inherent_receiver_overwrites_check_the_instantiated_sum() {
     let owner = r#"
         public type Slot<T> is Empty | Full(T);
