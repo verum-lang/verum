@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E400
+// @tags: cli, commands, async
+
+module async_named_handler;
+mount core.cli.runtime.{App, HandlerContext};
+mount core.cli.builder.AppBuilder;
+mount core.cli.spec.HandlerRef;
+mount core.cli.error.ExitCode;
+
+async fn asynchronous(_ctx: &HandlerContext) -> ExitCode {
+    core.async.future.ready(1).await;
+    ExitCode.ok()
+}
+
+fn invalid() -> App {
+    let spec = AppBuilder.new("demo", "").handler(HandlerRef.NamedHandler("bad")).build();
+    App.from_spec(spec).register("bad", asynchronous)
+}

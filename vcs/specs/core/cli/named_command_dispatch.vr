@@ -1,0 +1,54 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: cli, commands, ownership
+
+module named_command_dispatch;
+mount core.cli.runtime.{App, HandlerContext};
+mount core.cli.builder.AppBuilder;
+mount core.cli.spec.{HandlerRef, FlagSpec, ArgSpec};
+mount core.cli.error.ExitCode;
+
+fn entered(ctx: &HandlerContext) -> ExitCode {
+    let name = "target";
+    match ctx.arg_value(&name) {
+        Maybe.Some(v) => if v == "release" { ExitCode.Custom(73) } else { ExitCode.Custom(5) },
+        Maybe.None => ExitCode.Custom(17),
+    }
+}
+
+fn root_only(_ctx: &HandlerContext) -> ExitCode { ExitCode.Custom(29) }
+
+fn probe_scoped_dispatch() -> Int {
+    let recipe = AppBuilder.new("build", "Build");
+    let child = recipe.flag(FlagSpec.switch("verbose", "Verbose"))
+        .arg(ArgSpec.required("target", "Target"))
+        .handler(HandlerRef.NamedHandler("child"))
+        .build();
+    let spec = AppBuilder.new("app", "Root")
+        .handler(HandlerRef.NamedHandler("root"))
+        .subcommand(child)
+        .build();
+    let app = App.from_spec(spec).register("root", root_only).register("child", entered);
+    let parsed = app.try_run(["renamed", "build", "--verbose", "release", "--", "extra"]);
+    let root = app.try_run(["renamed"]);
+    let missing = app.try_run(["renamed", "build"]);
+    if parsed is Result.Ok(ExitCode.Custom(73))
+        && root is Result.Ok(ExitCode.Custom(29))
+        && missing is Result.Err(_) { 73 } else { 0 }
+}
+
+fn probe_missing_handler() -> Int {
+    let root: AppBuilder = AppBuilder.new("demo", "Exercise missing registration");
+    let spec = root.handler(HandlerRef.NamedHandler("absent")).build();
+    let app: App = App.from_spec(spec);
+    match app.try_run(["demo"]) {
+        Result.Err(error) => if error.message().contains("absent") { 73 } else { 0 },
+        Result.Ok(_) => 0,
+    }
+}
+
+fn main() -> Int {
+    if probe_scoped_dispatch() == 73 && probe_missing_handler() == 73 { 0 } else { 1 }
+}

@@ -70,12 +70,12 @@ public type HandlerContext is {
 implement HandlerContext {
     /// Lookup a flag by long-name. Returns `Maybe.None` if absent.
     public fn flag(&self, long: &Text) -> Maybe<&CapturedFlag> {
-        self.flags.get(long)
+        self.flags.get_ref_by_owned_key(long.clone())
     }
 
     /// Convenience: was this switch flag set?
     public fn switch_set(&self, long: &Text) -> Bool {
-        match self.flags.get(long) {
+        match self.flag(long) {
             Maybe.Some(f) => f.occurrences > 0,
             Maybe.None => false,
         }
@@ -83,7 +83,7 @@ implement HandlerContext {
 
     /// Lookup a flag's first value. Maybe.None if flag absent or has no values.
     public fn flag_value(&self, long: &Text) -> Maybe<Text> {
-        match self.flags.get(long) {
+        match self.flag(long) {
             Maybe.Some(f) => if f.values.len() > 0 { Maybe.Some(f.values[0].clone()) } else { Maybe.None },
             Maybe.None => Maybe.None,
         }
@@ -122,6 +122,10 @@ public type CliHandler is fn(&HandlerContext) -> ExitCode;
 public type HandlerRegistry is {
     handlers: Map<Text, CliHandler>,
 };
+
+fn invoke_registered_handler(handler: CliHandler, context: HandlerContext) -> ExitCode {
+    handler(&context)
+}
 
 implement HandlerRegistry {
     public fn new() -> HandlerRegistry {
@@ -178,11 +182,11 @@ implement App {
     /// itself call `env.exit`; callers can decide whether to exit or
     /// continue (useful in REPL hosts).
     public fn try_run(&self, argv: List<Text>) -> Result<ExitCode, ParseError> {
-        let outcome = parse_argv(&self.spec, argv)?;
+        let mut outcome = parse_argv(&self.spec, argv)?;
 
         // --help short-circuit on root.
         if outcome.help_requested {
-            let target = self.find_at_path(&outcome.command_path);
+            let target = self.find_at_path(outcome.command_path);
             let txt = render_help(target, &self.style);
             stdio.println(&txt);
             return Result.Ok(ExitCode.ok());
@@ -190,7 +194,7 @@ implement App {
 
         // --version short-circuit.
         if outcome.version_requested {
-            let target = self.find_at_path(&outcome.command_path);
+            let target = self.find_at_path(outcome.command_path);
             let v = match &target.version {
                 Maybe.Some(v) => v.clone(),
                 Maybe.None => "unknown".to_text(),
@@ -201,10 +205,10 @@ implement App {
 
         // Apply env-fallback for any flag declared with `env` and not
         // captured during parse.
-        let outcome = apply_env_fallbacks(&self.spec, &outcome);
+        apply_env_fallbacks(&self.spec, &outcome.command_path, &mut outcome.flags);
 
         // Resolve handler.
-        let target = self.find_at_path(&outcome.command_path);
+        let target = self.find_at_path(outcome.command_path.clone());
         match &target.handler {
             HandlerRef.NoHandler => {
                 if target.subcommands.len() > 0 {
@@ -217,14 +221,16 @@ implement App {
             HandlerRef.NamedHandler(name) => {
                 match self.registry.lookup(name) {
                     Maybe.Some(h) => {
+                        let ParseOutcome { command_path, flags, args, trailing, .. } = outcome;
                         let ctx = HandlerContext {
                             command: target.clone(),
-                            command_path: outcome.command_path.clone(),
-                            flags: outcome.flags.clone(),
-                            args: outcome.args.clone(),
-                            trailing: outcome.trailing.clone(),
+                            command_path,
+                            flags,
+                            args,
+                            trailing,
                         };
-                        Result.Ok(h(&ctx))
+                        let exit = invoke_registered_handler(h, ctx);
+                        Result.Ok(exit)
                     },
                     Maybe.None => Result.Err(ParseError.bare(
                         ParseErrorKind.InternalError,
@@ -250,12 +256,12 @@ implement App {
     }
 
     /// Locate the spec node at the given command-path (root-first).
-    fn find_at_path(&self, path: &List<Text>) -> &CommandSpec {
+    fn find_at_path(&self, path: List<Text>) -> &CommandSpec {
         let mut cur: &CommandSpec = &self.spec;
         let mut i: Int = 1;     // skip root name
         while i < path.len() {
-            match cur.find_subcommand(&path[i]) {
-                Maybe.Some(sc) => { cur = sc; },
+            match cur.subcommand_index(&path[i]) {
+                Maybe.Some(index) => { cur = &cur.subcommands[index]; },
                 Maybe.None => break,
             }
             i = i + 1;
@@ -271,27 +277,25 @@ implement App {
 /// For each flag with `env_fallback = Maybe.Some(...)` that wasn't captured,
 /// pull the value from the process environment and synthesise a
 /// `CapturedFlag` entry.
-fn apply_env_fallbacks(spec: &CommandSpec, outcome: &ParseOutcome) -> ParseOutcome {
-    let mut updated = outcome.clone();
-    apply_env_for_command(spec, &mut updated);
+fn apply_env_fallbacks(spec: &CommandSpec, path: &List<Text>, flags: &mut Map<Text, CapturedFlag>) {
+    apply_env_for_command(spec, flags);
 
     // Walk the command path and apply env-fallbacks for each level.
     let mut cur: &CommandSpec = spec;
     let mut i: Int = 1;
-    while i < outcome.command_path.len() {
-        match cur.find_subcommand(&outcome.command_path[i]) {
+    while i < path.len() {
+        match cur.find_subcommand(&path[i]) {
             Maybe.Some(sc) => {
-                apply_env_for_command(sc, &mut updated);
+                apply_env_for_command(sc, flags);
                 cur = sc;
             },
             Maybe.None => break,
         }
         i = i + 1;
     }
-    updated
 }
 
-fn apply_env_for_command(cmd: &CommandSpec, outcome: &mut ParseOutcome) {
+fn apply_env_for_command(cmd: &CommandSpec, flags: &mut Map<Text, CapturedFlag>) {
     let mut i: Int = 0;
     while i < cmd.flags.len() {
         let f = &cmd.flags[i];
@@ -299,12 +303,12 @@ fn apply_env_for_command(cmd: &CommandSpec, outcome: &mut ParseOutcome) {
         match (&f.env_fallback, &f.long) {
             (Maybe.Some(env_name), Maybe.Some(long)) => {
                 let key = long.clone();
-                if !outcome.flags.contains_key(&key) {
+                if !flags.contains_key(&key) {
                     match env.var_opt(env_name) {
                         Maybe.Some(v) => {
                             let mut values = List.new();
                             values.push(v);
-                            outcome.flags.insert(key, CapturedFlag {
+                            flags.insert(key, CapturedFlag {
                                 values: values,
                                 occurrences: 1,
                             });
