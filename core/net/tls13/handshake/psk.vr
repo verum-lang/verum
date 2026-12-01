@@ -155,8 +155,8 @@ public type BinderFlavor is ResumptionBinder | ExternalBinder;
 implement BinderFlavor {
     public fn label(&self) -> &[Byte] {
         match self {
-            BinderFlavor.ResumptionBinder => &LABEL_RES_BINDER,
-            BinderFlavor.ExternalBinder   => &LABEL_EXT_BINDER,
+            BinderFlavor.ResumptionBinder => &LABEL_RES_BINDER[..],
+            BinderFlavor.ExternalBinder   => &LABEL_EXT_BINDER[..],
         }
     }
 }
@@ -168,10 +168,7 @@ public fn derive_binder_key(
     early: &EarlySecret,
     flavor: BinderFlavor,
 ) -> Result<SecretBytes, HkdfError> {
-    early.binder_key(match flavor {
-        BinderFlavor.ResumptionBinder => true,    // EarlySecret.binder_key(is_ext=false)?
-        BinderFlavor.ExternalBinder   => false,
-    })
+    early.derive_with_empty_transcript(flavor.label())
 }
 
 /// Derive the per-PSK `finished_key` used to MAC the binder input.
