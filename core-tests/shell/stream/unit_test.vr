@@ -7,7 +7,7 @@ mount core.async.waker.{Context, noop_waker};
 mount core.sync.Send;
 mount core.time.instant.Instant;
 
-type StreamCase is Sampled | Lossy | Invalid;
+type StreamCase is Sampled | DelayedSampled | Lossy | Invalid;
 implement Send for StreamCase {}
 
 implement Future for StreamCase {
@@ -15,7 +15,8 @@ implement Future for StreamCase {
 
     fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
         match self {
-            Sampled => sampled_output(),
+            Sampled => sampled_output("printf 'uno\\r\\ndos\\ntres'"),
+            DelayedSampled => sampled_output("/bin/sleep 0.045; printf 'uno\\r\\ndos\\ntres'"),
             Lossy => lossy_output(),
             Invalid => invalid_stdout(),
         }
@@ -60,9 +61,8 @@ async fn test_stream_rejects_nonpositive_capacity_and_sample_interval() {
     }
 }
 
-fn sampled_output() {
+fn sampled_output(command: Text) {
     async {
-        let command = "printf 'uno\\r\\ndos\\ntres'";
         let opened: Result<LineStream, ShellError> = stream_lines_bounded(&command, StreamConfig.sampled(1, 2)).await;
         let mut stream: LineStream = opened.unwrap();
         let collected: Result<List<Text>, ShellError> = stream.collect().await;
@@ -123,3 +123,7 @@ fn test_invalid_child_stdout_reaches_reader_and_job() { run_case(StreamCase.Inva
 @test
 @cfg(any(target_os = "linux", target_os = "macos"))
 fn test_lossy_stdout_retains_latest_line_and_child_exit() { run_case(StreamCase.Lossy); }
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn test_delayed_stdout_wakes_the_reader_and_finishes_the_child() { run_case(StreamCase.DelayedSampled); }
