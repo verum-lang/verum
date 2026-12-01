@@ -441,8 +441,7 @@ implement<T> ChannelInner<T> {
         drop(removed);
     }
 
-    fn poll_receive(&self, cx: &mut Context) -> Poll<Maybe<T>> {
-        let next = cx.waker().clone();
+    fn poll_receive(&self, next: Waker) -> Poll<Maybe<T>> {
         let mut previous: Maybe<Waker> = Maybe.None;
         let event: Maybe<T> = {
             let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
@@ -650,6 +649,12 @@ public type affine Receiver<T> is {
 };
 
 implement<T> Receiver<T> {
+    /// One exclusive consumer poll. The channel retains the owned notification
+    /// only if there is no queued value and the channel is still open.
+    public(in core) fn poll_with_waker(&mut self, next: Waker) -> Poll<Maybe<T>> {
+        self.inner.get().poll_receive(next)
+    }
+
     // Receive value, blocking via futex if empty.
     public fn recv(&mut self) -> Maybe<T> {
         loop {
@@ -683,11 +688,19 @@ implement<T> Receiver<T> {
 
     // Close the channel, preventing further sends.
     public fn close(&mut self) { self.inner.get().close_receiver(); }
+
+    /// Close the receiver and release all buffered items, including reply senders.
+    public(in core) fn close_and_discard(&mut self) {
+        let inner = self.inner.get();
+        inner.close_receiver();
+        while inner.try_take().is_ok() {}
+    }
+
 }
 
 implement<T> Future for Receiver<T> {
     type Output = Maybe<T>;
-    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<T>> { self.inner.get().poll_receive(cx) }
+    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<T>> { self.poll_with_waker(cx.waker().clone()) }
 }
 
 implement<T> Drop for Receiver<T> {
@@ -748,7 +761,7 @@ implement<T> Stream for Receiver<T> {
     type Item = T;
 
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<T>> {
-        self.inner.get().poll_receive(cx)
+        self.inner.get().poll_receive(cx.waker().clone())
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -834,7 +847,7 @@ implement<T> Future for RecvFut<T> {
     type Output = Maybe<T>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<T>> {
-        self.inner.get().poll_receive(cx)
+        self.inner.get().poll_receive(cx.waker().clone())
     }
 }
 

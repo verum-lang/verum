@@ -29,19 +29,20 @@ mount core.time.duration.{Duration};
 mount core.time.system_time.{SystemTime};
 mount core.tracing.id.{SpanId};
 mount core.base.memory.replace;
+mount core.base.protocols.{Send, Sync};
 mount core.tracing.context.{SpanContext};
-mount core.tracing.attribute.{AttributeSet};
+mount core.tracing.attribute.{AttributeSet, AttributeValue};
 mount core.tracing.resource.{Resource};
-mount core.sync.mutex.{Mutex};
-mount core.tracing.attribute.{AttributeValue};
-mount core.async.channel.{Sender, Receiver, bounded};
+mount core.sync.mutex.{Mutex, MutexGuard, TryLockError};
+mount core.async.channel.{Sender, Receiver, TrySendError, TryRecvError, bounded};
+mount core.async.executor.current_runtime;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.task.spawn_detached;
+mount core.async.waker.{Context, noop_context};
 mount core.io.file.{read_to_string as file_read_to_string, write as file_write};
-mount core.async.task.{spawn_detached};
-mount core.async.timer.{sleep};
-mount core.sync.atomic.{AtomicU64, MemoryOrdering};
-mount core.time.{Time};
-mount core.sync.atomic.{AtomicBool, MemoryOrdering};
-mount core.tracing.attribute.{AttributeValue, AttributeSet};
+mount core.sync.atomic.{AtomicBool, AtomicU64, MemoryOrdering};
+mount core.time.Time;
 
 // =============================================================================
 // SpanKind — role of the span in the trace
@@ -387,7 +388,7 @@ public fn clone_link_list(src: &List<SpanLink>) -> List<SpanLink> {
 // Protocol — the contract EhCustom exporters implement
 // =============================================================================
 
-public type SpanExporter is protocol {
+public type SpanExporter is protocol extends Send + Sync {
     /// Export a batch of spans. Called from a processor (the batch one,
     /// on its worker task). May block on I/O — the processor keeps it
     /// off the request path, not the exporter.
@@ -410,6 +411,9 @@ public type NoopExporter is ();
 implement NoopExporter {
     public fn new() -> NoopExporter { NoopExporter() }
 }
+
+implement Send for NoopExporter {}
+implement Sync for NoopExporter {}
 
 implement SpanExporter for NoopExporter {
     fn export(&self, _spans: &List<SpanData>) -> TraceExportResult { TraceExportResult.Success }
@@ -492,6 +496,9 @@ implement StdoutExporter {
         TraceExportResult.Success
     }
 }
+
+implement Send for StdoutExporter {}
+implement Sync for StdoutExporter {}
 
 implement SpanExporter for StdoutExporter {
     fn export(&self, spans: &List<SpanData>) -> TraceExportResult {
@@ -641,6 +648,9 @@ implement InMemoryExporter {
     }
 }
 
+implement Send for InMemoryExporter {}
+implement Sync for InMemoryExporter {}
+
 implement SpanExporter for InMemoryExporter {
     fn export(&self, spans: &List<SpanData>) -> TraceExportResult {
         self.mem_export(spans)
@@ -703,6 +713,9 @@ implement FileExporter {
         }
     }
 }
+
+implement Send for FileExporter {}
+implement Sync for FileExporter {}
 
 implement SpanExporter for FileExporter {
     fn export(&self, spans: &List<SpanData>) -> TraceExportResult {
@@ -981,7 +994,7 @@ implement BatchConfig {
 
 public type BatchProcessor is {
     sender: Sender<BatchMessage>,
-    config: BatchConfig,
+    driver: Shared<BatchDriver>,
     /// Spans dropped because the queue was full. Relaxed counter —
     /// observability, not synchronisation.
     dropped: AtomicU64,
@@ -989,8 +1002,8 @@ public type BatchProcessor is {
 
 type BatchMessage is
     | BatchSpan(SpanData)
-    | BatchFlush(Sender<TraceExportResult>, Duration)
-    | BatchShutdown(Sender<TraceExportResult>, Duration);
+    | BatchFlush(Sender<TraceExportResult>, Instant)
+    | BatchShutdown(Sender<TraceExportResult>, Instant);
 
 implement BatchProcessor {
     public fn new(exporter: ExporterHandle) -> BatchProcessor {
@@ -1000,13 +1013,18 @@ implement BatchProcessor {
     /// Spawns the worker task — requires the async runtime.
     public fn with_config(exporter: ExporterHandle, config: BatchConfig) -> BatchProcessor {
         let (sender, receiver) = bounded<BatchMessage>(config.max_queue_size);
-        let worker_config = config.clone();
-        spawn_detached(async move {
-            run_worker(receiver, exporter, worker_config).await;
-        });
+        let worker = BatchWorker {
+            receiver,
+            state: BatchState {
+                exporter, batch: List.with_capacity(config.max_export_batch_size),
+                deadline: Instant.now() + config.scheduled_delay,
+                timer_registered: false, config,
+            },
+        };
+        let driver = Shared.new(BatchDriver { worker: Mutex.new(worker), stopped: AtomicBool.new(false) });
+        spawn_detached(BatchTask { driver: driver.clone() });
         BatchProcessor {
-            sender: sender,
-            config: config,
+            sender, driver,
             dropped: AtomicU64.new(0),
         }
     }
@@ -1031,111 +1049,186 @@ implement BatchProcessor {
     }
 
     public fn batch_force_flush(&self, timeout: Duration) -> TraceExportResult {
-        let (reply_tx, mut reply_rx) = bounded<TraceExportResult>(1);
-        match self.sender.send_timeout(BatchMessage.BatchFlush(reply_tx, timeout), timeout) {
-            Result.Ok(_) => {}
-            Result.Err(_) => {
-                return TraceExportResult.Failure(ExportError.queue_full());
-            }
-        }
-        wait_reply(&mut reply_rx, timeout)
+        let (reply, receiver) = bounded<TraceExportResult>(1);
+        let deadline = Instant.now() + timeout;
+        confirm_batch(&self.sender, self.driver.get(), BatchMessage.BatchFlush(reply, deadline), receiver, deadline)
     }
 
     public fn batch_shutdown(&self, timeout: Duration) -> TraceExportResult {
-        let (reply_tx, mut reply_rx) = bounded<TraceExportResult>(1);
-        match self.sender.send_timeout(BatchMessage.BatchShutdown(reply_tx, timeout), timeout) {
-            Result.Ok(_) => {}
-            Result.Err(_) => {
-                // Queue unreachable — worker already gone or hopelessly
-                // backed up.
-                return TraceExportResult.Failure(ExportError.shut_down());
-            }
-        }
-        wait_reply(&mut reply_rx, timeout)
+        let (reply, receiver) = bounded<TraceExportResult>(1);
+        let deadline = Instant.now() + timeout;
+        confirm_batch(&self.sender, self.driver.get(), BatchMessage.BatchShutdown(reply, deadline), receiver, deadline)
     }
+
 }
 
-/// Bounded wait for the worker's confirmation. Polls the reply channel
-/// with a 1 ms sleep so the (sync) call never blocks past the caller's
-/// deadline even if the worker hangs inside an exporter.
-fn wait_reply(rx: &mut Receiver<TraceExportResult>, timeout: Duration) -> TraceExportResult {
-    let deadline = Instant.now() + timeout;
+fn confirm_batch(sender: &Sender<BatchMessage>, driver: &BatchDriver, mut message: BatchMessage, mut reply: Receiver<TraceExportResult>, deadline: Instant) -> TraceExportResult {
     loop {
-        match rx.try_recv() {
-            Result.Ok(r) => return r,
-            Result.Err(_) => {}
+        match sender.try_send(message) {
+            Result.Ok(_) => break,
+            Result.Err(TrySendError.Disconnected(_)) => return TraceExportResult.Failure(ExportError.shut_down()),
+            Result.Err(TrySendError.Full(pending)) => { message = pending; }
+        }
+        if Instant.now() >= deadline { return TraceExportResult.Failure(ExportError.queue_full()); }
+        driver.progress_until(deadline);
+    }
+    loop {
+        match reply.try_recv() {
+            Result.Ok(result) => return result,
+            Result.Err(TryRecvError.Disconnected) => return TraceExportResult.Failure(ExportError.shut_down()),
+            Result.Err(TryRecvError.Empty) => {}
         }
         if Instant.now() >= deadline {
-            return TraceExportResult.Failure(ExportError.timeout(
-                "batch worker did not confirm within the deadline",
-            ));
+            return TraceExportResult.Failure(ExportError.timeout("batch worker did not confirm within the deadline"));
         }
-        Time.sleep_ms(1);
+        driver.progress_until(deadline);
     }
 }
 
-// -------------------------------------------------------------------------
-// Worker task — drains the channel, batches, enforces scheduled_delay
-// -------------------------------------------------------------------------
+// A synchronous caller can own the runtime thread. It may advance this consumer
+// directly. A nonblocking lock gives exactly one caller access to the consumer.
+// Reentrant and concurrent waiters can still observe their respective deadlines.
+type BatchDriver is { worker: Mutex<BatchWorker>, stopped: AtomicBool };
+type BatchTask is { driver: Shared<BatchDriver> };
+type BatchStep is Advanced | Waiting | Finished;
 
-type WorkerEvent is
-    | EvMsg(Maybe<BatchMessage>)
-    | EvTick;
+implement Send for BatchTask {}
+implement Future for BatchTask {
+    type Output = ();
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> {
+        match self.driver.get().step(cx, true) {
+            BatchStep.Finished => Poll.Ready(()),
+            BatchStep.Waiting => Poll.Pending,
+            BatchStep.Advanced => { cx.waker().wake_by_ref(); Poll.Pending }
+        }
+    }
+}
 
-async fn run_worker(
-    mut receiver: Receiver<BatchMessage>,
-    exporter: ExporterHandle,
-    config: BatchConfig,
-) {
-    let mut batch: List<SpanData> = List.with_capacity(config.max_export_batch_size);
-    // Deadline-based cadence: flush at fixed scheduled_delay intervals
-    // regardless of message traffic (a per-iteration timer would reset
-    // on every span and starve under steady load).
-    let mut deadline = Instant.now() + config.scheduled_delay;
-    loop {
-        let wait = deadline.saturating_duration_since(Instant.now());
-        let ev = select {
-            m = receiver.recv_fut().await => WorkerEvent.EvMsg(m),
-            _tick = sleep(wait).await => WorkerEvent.EvTick,
-        };
-        match ev {
-            WorkerEvent.EvTick => {
-                let _ = flush_batch(&exporter, &mut batch, config.max_export_batch_size);
-                deadline = Instant.now() + config.scheduled_delay;
+implement BatchDriver {
+    fn progress_until(&self, deadline: Instant) {
+        let cx = noop_context();
+        if self.step(&cx, false) is BatchStep.Waiting {
+            let remaining = deadline.saturating_duration_since(Instant.now()).as_nanos();
+            Time.sleep(Duration.from_nanos(remaining.min(1_000_000)));
+        }
+    }
+
+    fn step(&self, cx: &Context, scheduled: Bool) -> BatchStep {
+        step_batch_driver(&self.worker, &self.stopped, cx, scheduled)
+    }
+}
+
+fn step_batch_driver(worker: &Mutex<BatchWorker>, stopped: &AtomicBool, cx: &Context, scheduled: Bool) -> BatchStep {
+    if stopped.load(MemoryOrdering.Acquire) { return BatchStep.Finished; }
+    let result = {
+        let mut guard: MutexGuard<BatchWorker> = match worker.try_lock() {
+            Result.Ok(guard) => guard,
+            Result.Err(TryLockError.Poisoned(error)) => error.into_inner(),
+            Result.Err(TryLockError.WouldBlock) => {
+                if scheduled { cx.waker().wake_by_ref(); }
+                return BatchStep.Waiting;
             }
-            WorkerEvent.EvMsg(m) => {
-                match m {
-                    Maybe.None => {
-                        // Channel closed — all senders gone. Final drain.
-                        let _ = flush_batch(&exporter, &mut batch, config.max_export_batch_size);
-                        return;
-                    }
-                    Maybe.Some(msg) => {
-                        match msg {
-                            BatchMessage.BatchSpan(s) => {
-                                batch.push(s);
-                                if batch.len() >= config.max_export_batch_size {
-                                    let _ = flush_batch(&exporter, &mut batch, config.max_export_batch_size);
-                                    deadline = Instant.now() + config.scheduled_delay;
-                                }
-                            }
-                            BatchMessage.BatchFlush(reply, t) => {
-                                let r = flush_batch(&exporter, &mut batch, config.max_export_batch_size)
-                                    .combine(exporter.force_flush(t));
-                                let _ = reply.try_send(r);
-                                deadline = Instant.now() + config.scheduled_delay;
-                            }
-                            BatchMessage.BatchShutdown(reply, t) => {
-                                let r = flush_batch(&exporter, &mut batch, config.max_export_batch_size)
-                                    .combine(exporter.shutdown(t));
-                                let _ = reply.try_send(r);
-                                return;
-                            }
-                        }
-                    }
+        };
+        if stopped.load(MemoryOrdering.Acquire) { return BatchStep.Finished; }
+        let result = guard.poll_once(cx, scheduled);
+        if result is BatchStep.Finished { stopped.store(true, MemoryOrdering.Release); }
+        result
+    };
+    if result is BatchStep.Finished {
+        // Once stopped, no other step can enter the exporter.
+        let mut finished = worker.lock_recover();
+        finished.discard_after_shutdown();
+    }
+    result
+}
+
+type BatchWorker is {
+    receiver: Receiver<BatchMessage>,
+    state: BatchState,
+};
+
+// The sole receiver is transferred with the worker. Span data is owned and
+// each exporter that can run on a worker implements both Send and Sync.
+implement Send for BatchWorker {}
+
+type BatchState is {
+    exporter: ExporterHandle,
+    batch: List<SpanData>,
+    config: BatchConfig,
+    deadline: Instant,
+    timer_registered: Bool,
+};
+
+implement BatchWorker {
+    fn poll_once(&mut self, cx: &Context, scheduled: Bool) -> BatchStep {
+        poll_batch_worker(&mut self.receiver, &mut self.state, cx, scheduled)
+    }
+
+    fn discard_after_shutdown(&mut self) { self.receiver.close_and_discard(); }
+}
+
+fn poll_batch_worker(receiver: &mut Receiver<BatchMessage>, state: &mut BatchState, cx: &Context, scheduled: Bool) -> BatchStep {
+    if Instant.now() >= state.deadline {
+        let _ = flush_batch(&state.exporter, &mut state.batch, state.config.max_export_batch_size);
+        state.deadline = Instant.now() + state.config.scheduled_delay;
+        state.timer_registered = false;
+    }
+    let message: Poll<Maybe<BatchMessage>> = match receiver.try_recv() {
+        Result.Ok(item) => Poll.Ready(Maybe.Some(item)),
+        Result.Err(TryRecvError.Disconnected) => Poll.Ready(Maybe.None),
+        Result.Err(TryRecvError.Empty) if scheduled => {
+            let channel_waker = cx.waker().clone();
+            if !state.timer_registered {
+                if let Maybe.Some(runtime) = current_runtime() {
+                    runtime.register_timer(state.deadline.as_nanos() as UInt64, cx.waker().clone());
+                    state.timer_registered = true;
                 }
             }
+            receiver.poll_with_waker(channel_waker)
         }
+        Result.Err(TryRecvError.Empty) => Poll.Pending,
+    };
+    match message {
+        Poll.Pending => BatchStep.Waiting,
+        Poll.Ready(Maybe.None) => {
+            let _ = flush_batch(&state.exporter, &mut state.batch, state.config.max_export_batch_size);
+            BatchStep.Finished
+        }
+        Poll.Ready(Maybe.Some(message)) => process_batch_message(state, message),
+    }
+}
+
+fn process_batch_message(state: &mut BatchState, message: BatchMessage) -> BatchStep {
+    match message {
+        BatchMessage.BatchSpan(span) => {
+            state.batch.push(span);
+            if state.batch.len() >= state.config.max_export_batch_size {
+                let _ = flush_batch(&state.exporter, &mut state.batch, state.config.max_export_batch_size);
+            }
+        }
+        BatchMessage.BatchFlush(reply, deadline) => {
+            confirm_exporter_control(&state.exporter, &mut state.batch, state.config.max_export_batch_size, reply, deadline, false);
+        }
+        BatchMessage.BatchShutdown(reply, deadline) => {
+            confirm_exporter_control(&state.exporter, &mut state.batch, state.config.max_export_batch_size, reply, deadline, true);
+            return BatchStep.Finished;
+        }
+    }
+    BatchStep.Advanced
+}
+
+fn confirm_exporter_control(
+    exporter: &ExporterHandle, batch: &mut List<SpanData>, capacity: Int,
+    reply: Sender<TraceExportResult>, deadline: Instant, shutting_down: Bool,
+) {
+    let exported = flush_batch(exporter, batch, capacity);
+    let remaining = deadline.saturating_duration_since(Instant.now());
+    let control = if shutting_down { exporter.shutdown(remaining) } else { exporter.force_flush(remaining) };
+    let result = exported.combine(control);
+    if result.is_success() && Instant.now() > deadline {
+        let _ = reply.try_send(TraceExportResult.Failure(ExportError.timeout("exporter completed after the batch deadline")));
+    } else {
+        let _ = reply.try_send(result);
     }
 }
 

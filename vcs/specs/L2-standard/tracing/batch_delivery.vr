@@ -1,0 +1,122 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @timeout: 15000
+
+module tracing_batch_check;
+mount core.tracing.data.{build_recording_span, BatchProcessor, BatchConfig, ExporterHandle, InMemoryExporter, ProcessorHandle, SpanKind, TraceExportResult, ExportErrorKind};
+mount core.tracing.id.{TraceId, SpanId};
+mount core.tracing.context.{SpanContext, TraceFlags, TraceState};
+mount core.tracing.attribute.AttributeSet;
+mount core.tracing.resource.Resource;
+mount core.base.memory.Shared;
+mount core.async.executor.AsyncRuntime;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, noop_waker};
+mount core.sync.Send;
+mount core.async.task.{JoinHandle, JoinError};
+mount core.time.duration.Duration;
+
+type CheckBatch is ();
+implement Send for CheckBatch {}
+implement Future for CheckBatch {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> { Poll.Ready(exercise_batch()) }
+}
+
+fn record(processor: ProcessorHandle, name: Text) {
+    let context = SpanContext.new(TraceId.from_bytes([1_u8; 16]), SpanId.from_bytes([2_u8; 8]), TraceFlags.sampled(), TraceState.empty(), false);
+    let span = build_recording_span(context, name, Maybe.None, SpanKind.KindInternal, AttributeSet.new(), List.new(), Shared.new(Resource.empty()), "suite", "1", processor);
+    span.end();
+}
+
+fn exercise_batch() -> Int {
+    let output = InMemoryExporter.new();
+    let batch = Shared.new(BatchProcessor.with_config(ExporterHandle.in_memory(output.clone()), BatchConfig.default().with_queue_size(1)));
+    record(ProcessorHandle.PhBatch(batch.clone()), "batched");
+    record(ProcessorHandle.PhBatch(batch.clone()), "overflow");
+    if batch.get().dropped_spans() != 1 { return 18; }
+    match batch.get().batch_force_flush(Duration.zero()) {
+        TraceExportResult.Failure(e) if e.kind() is ExportErrorKind.QueueFull => {},
+        _ => return 19,
+    }
+    if !batch.get().batch_force_flush(Duration.from_secs(1)).is_success() { return 11; }
+    if !batch.get().batch_shutdown(Duration.from_secs(1)).is_success() { return 12; }
+    match batch.get().batch_force_flush(Duration.from_secs(1)) {
+        TraceExportResult.Failure(e) if e.kind() is ExportErrorKind.ShutDown => {},
+        _ => return 20,
+    }
+    let count = output.lines_len();
+    let lines = output.take_text();
+    if count != 1 || (!lines.contains(&"batched") || lines.contains(&"overflow")) { return 13; }
+    1
+}
+
+fn probe_batch_delivery() -> Int {
+    let runtime = AsyncRuntime.new();
+    let mut handle: JoinHandle<Int> = runtime.spawn(CheckBatch());
+    let _ = runtime.run_until_idle();
+    let wake = noop_waker();
+    let mut cx = Context.from_waker(&wake);
+    match handle.poll(&mut cx) { Poll.Ready(Result.Ok(value)) => value, Poll.Ready(Result.Err(JoinError.Panicked)) => 15, Poll.Ready(Result.Err(JoinError.Cancelled)) => 16, Poll.Pending => 17 }
+}
+type SubmitOne is { output: InMemoryExporter };
+implement Send for SubmitOne {}
+implement Future for SubmitOne {
+    type Output = ();
+    fn poll(&mut self, _cx: &mut Context) -> Poll<()> {
+        let config = BatchConfig.default().with_max_export_batch_size(1);
+        let batch = Shared.new(BatchProcessor.with_config(ExporterHandle.in_memory(self.output.clone()), config));
+        record(ProcessorHandle.PhBatch(batch), "detached");
+        Poll.Ready(())
+    }
+}
+
+fn probe_background_export() -> Int {
+    let output = InMemoryExporter.new();
+    let runtime = AsyncRuntime.new();
+    let mut submitted: JoinHandle<()> = runtime.spawn(SubmitOne { output: output.clone() });
+    let _ = runtime.run_until_idle();
+    let wake = noop_waker();
+    let mut cx = Context.from_waker(&wake);
+    match submitted.poll(&mut cx) { Poll.Ready(Result.Ok(_)) => {}, _ => return 21 }
+    if output.lines_len() == 1 && output.take_text().contains(&"detached") { 1 } else { 22 }
+}
+
+// Keep a sender alive while the worker is parked. Export can only happen on the timer.
+type TimedProducer is { output: InMemoryExporter, keep: Maybe<Shared<BatchProcessor>> };
+implement Send for TimedProducer {}
+implement Future for TimedProducer {
+    type Output = ();
+    fn poll(&mut self, _cx: &mut Context) -> Poll<()> {
+        if self.keep.is_none() {
+            let config = BatchConfig.default().with_max_export_batch_size(4).with_scheduled_delay(Duration.from_millis(650));
+            let batch = Shared.new(BatchProcessor.with_config(ExporterHandle.in_memory(self.output.clone()), config));
+            record(ProcessorHandle.PhBatch(batch.clone()), "on-timer");
+            self.keep = Maybe.Some(batch);
+        }
+        Poll.Pending
+    }
+}
+
+fn probe_timer_export() -> Int {
+    let output = InMemoryExporter.new();
+    let runtime = AsyncRuntime.new();
+    let producer: JoinHandle<()> = runtime.spawn(TimedProducer { output: output.clone(), keep: Maybe.None });
+    let _ = runtime.run_until_idle();
+    if output.lines_len() != 0 { return 31; }
+    core.time.Time.sleep(Duration.from_millis(750));
+    let _ = runtime.run_until_idle();
+    let delivered = output.lines_len() == 1 && output.take_text().contains(&"on-timer");
+    producer.cancel();
+    let _ = runtime.run_until_idle();
+    if delivered { 1 } else { 32 }
+}
+
+fn main() {
+    assert(probe_batch_delivery() == 1);
+    assert(probe_background_export() == 1);
+    assert(probe_timer_export() == 1);
+}
