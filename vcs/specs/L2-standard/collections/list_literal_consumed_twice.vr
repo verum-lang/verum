@@ -1,0 +1,9 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E310
+// @tags: stdlib, ownership, lists
+module list_literal_consumed_twice;
+mount core.collections.list.List;
+
+type affine Ticket is { number: Int };
+fn duplicate(ticket: Ticket) -> List<Ticket> { [ticket, ticket] }

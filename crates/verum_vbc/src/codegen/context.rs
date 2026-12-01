@@ -2246,11 +2246,7 @@ impl CodegenContext {
     /// An owning aggregate store and source invalidation are one producer action.
     /// Callers select it only from the exact source declaration, never receipts.
     pub(super) fn emit_transferring_store(&mut self, instr: Instruction, source: Reg) {
-        assert!(matches!(
-            &instr,
-            Instruction::SetF { value, .. } | Instruction::SetVariantData { value, .. }
-                if *value == source
-        ));
+        assert_eq!(super::value_uses::owning_store_source(&instr), Some(source));
         self.emit_with_transfer(instr, Some(source));
         self.clear_transferred_source(source);
     }
