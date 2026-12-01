@@ -140,6 +140,18 @@ fn text_storage_retirement_and_adoption_complete_on_the_calling_stack() {
 }
 
 #[test]
+fn recording_and_replaying_a_tape_exclude_suspension() {
+    for name in ["GRAD_BEGIN", "GRAD_END", "GRAD_BACKWARD"] {
+        let operation = lookup_intrinsic(name).unwrap().intrinsic;
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Synchronous, "{name}");
+    }
+    for name in ["GRAD_CUSTOM", "GRAD_CHECKPOINT"] {
+        let operation = lookup_intrinsic(name).unwrap().intrinsic;
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Unknown, "{name}");
+    }
+}
+
+#[test]
 fn pointer_address_operations_exclude_suspension_without_certifying_the_pointee() {
     for name in [
         "ptr_offset", "ptr_offset_mut", "ptr_add", "ptr_sub", "ptr_is_null", "intrinsic_ptr_is_null",

@@ -1706,6 +1706,10 @@ impl Intrinsic {
             )
             | CodegenStrategy::InlineSequence(InlineSequenceId::FenceSeq | InlineSequenceId::CompilerFenceSeq)
             | CodegenStrategy::InlineSequence(InlineSequenceId::PanicAt)
+            // Tape recording and reverse replay run to completion on the
+            // caller's stack. They may allocate, change tape state or fail.
+            | CodegenStrategy::DirectOpcode(Opcode::GradBegin | Opcode::GradEnd)
+            | CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::ModuleBackward)
             | CodegenStrategy::DirectOpcode(Opcode::Panic | Opcode::AtomicFence) => IntrinsicCallBound::Synchronous,
             _ => IntrinsicCallBound::Unknown,
         }
