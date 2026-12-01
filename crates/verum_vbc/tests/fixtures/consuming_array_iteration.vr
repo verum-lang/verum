@@ -1,0 +1,79 @@
+module owned_array_loop;
+mount core.base.protocols.Drop;
+
+static mut RETIRED: Int = 0;
+type affine Ticket is { weight: Int };
+
+implement Drop for Ticket {
+    fn drop(&mut self) { unsafe { RETIRED += self.weight; } }
+}
+
+fn retire<T>(item: T) {}
+
+fn exhaust<T>(items: [T; _]) -> Int {
+    let mut count = 0;
+    for item in items {
+        retire(item);
+        count += 1;
+    }
+    count
+}
+
+fn first<T>(items: [T; _], return_now: Bool) -> Int {
+    for item in items {
+        retire(item);
+        if return_now { return 1; }
+        break;
+    }
+    1
+}
+
+fn fail<T>(items: [T; _]) -> Int {
+    for item in items { retire(item); throw 23; }
+    0
+}
+
+fn observe<T>(items: [T; _]) -> Int {
+    let mut ordinal = 0;
+    for item in items {
+        let prior = unsafe { RETIRED };
+        if ordinal == 1 && prior != 1 { return -1; }
+        if ordinal == 2 && prior != 3 { return -2; }
+        ordinal += 1;
+        if ordinal < 3 { continue; }
+    }
+    ordinal
+}
+
+fn choose<T>(pairs: [(T, Int); _]) -> Int {
+    let mut count = 0;
+    for (item, weight) in pairs {
+        if weight > 0 { retire(item); count += weight; }
+    }
+    count
+}
+
+fn probe() -> Int {
+    if exhaust<Int>([2, 4, 8]) != 3 { return -1; }
+    unsafe { RETIRED = 0; }
+    if exhaust<Ticket>([Ticket { weight: 1 }, Ticket { weight: 2 },
+                         Ticket { weight: 4 }]) != 3 || unsafe { RETIRED } != 7 { return -2; }
+    unsafe { RETIRED = 0; }
+    if first<Ticket>([Ticket { weight: 1 }, Ticket { weight: 2 }],
+                     false) != 1 || unsafe { RETIRED } != 3 { return -3; }
+    unsafe { RETIRED = 0; }
+    if first<Ticket>([Ticket { weight: 2 }, Ticket { weight: 4 }],
+                     true) != 1 || unsafe { RETIRED } != 6 { return -4; }
+    unsafe { RETIRED = 0; }
+    let caught = try { fail<Ticket>([Ticket { weight: 1 }, Ticket { weight: 4 }]) }
+        recover |_| { 23 };
+    if caught != 23 || unsafe { RETIRED } != 5 { return -5; }
+    unsafe { RETIRED = 0; }
+    if observe<Ticket>([Ticket { weight: 1 }, Ticket { weight: 2 },
+                        Ticket { weight: 4 }]) != 3 || unsafe { RETIRED } != 7 { return -6; }
+    unsafe { RETIRED = 0; }
+    let count = choose<Ticket>([(Ticket { weight: 1 }, 3), (Ticket { weight: 2 }, 0),
+                                (Ticket { weight: 4 }, 5)]);
+    if count != 8 || unsafe { RETIRED } != 7 { return -7; }
+    73
+}
