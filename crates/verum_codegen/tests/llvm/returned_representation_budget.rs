@@ -623,3 +623,72 @@ fn sparse_sidecars_are_bounded_even_after_register_facts_are_lost() {
     assert!(!cells.bounded());
     assert!(!origins.bounded());
 }
+
+#[test]
+fn a_flat_projection_requires_the_selected_annotation_and_an_in_bounds_word() {
+    let ast = verum_fast_parser::Parser::new(
+        "type Reading is { first: Int, last: Int }; fn observe(address: Int) -> Int { address }",
+    ).parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("observe").unwrap();
+    let owner = module.types.iter().find(|ty| module.get_type_name(ty.id).as_deref() == Some("Reading")).unwrap().id.0;
+    let calls = Map::from_iter([(id.0, List::new())]);
+    for (register, declaration, fields, access, field, expected) in [
+        (0, owner, 2, 1, 0, true), (0, owner, 2, 1, 1, true),
+        (1, owner, 2, 1, 1, false), (0, owner + 1, 2, 1, 1, false),
+        (0, owner, 1, 1, 0, false), (0, owner, 2, 1, 2, false),
+        (0, owner, 2, 0, 0, false),
+    ] {
+        module.get_function_mut(id).unwrap().instructions = Some(vec![
+            I::Spec { reg: Reg(0), expected_type: owner },
+            I::CbgrExtended {
+                sub_op: verum_vbc::instruction::CbgrSubOpcode::CapAttenuate.to_byte(),
+                operands: vec![1, 0, access, 0],
+            },
+            I::GetF { dst: Reg(2), obj: Reg(1), field_idx: field },
+            I::Ret { value: Reg(2) },
+        ]);
+        let sites = Map::from_iter([(id.0, List::from_iter([
+            ReferenceSite { instruction: 0, kind: ReferenceSiteKind::InlineRecordOutput { register, declaration, fields }, anchor: None },
+            ReferenceSite { instruction: 1, kind: ReferenceSiteKind::PassthroughOutput { register: 1, source: 0 }, anchor: None },
+            ReferenceSite { instruction: 2, kind: ReferenceSiteKind::BoxedWordField { base: 1, field }, anchor: None },
+        ]))]);
+        let facts = Analysis::new(&module, &calls, &sites).body(id);
+        assert_eq!(facts.headerless_fields.get(&2).copied(), expected.then_some((1, field)));
+        assert!(facts.value_inputs.is_empty(), "a layout does not authorize loading a pointer cell");
+    }
+}
+
+#[test]
+fn a_returned_layout_must_agree_on_every_incoming_path() {
+    let ast = verum_fast_parser::Parser::new(
+        "type Reading is { first: Int, last: Int }; fn choose(address: Int, other: Int) -> Int { address }",
+    ).parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("choose").unwrap();
+    let owner = module.types.iter().find(|ty| module.get_type_name(ty.id).as_deref() == Some("Reading")).unwrap().id.0;
+    let calls = Map::from_iter([(id.0, List::new())]);
+    let sites = Map::from_iter([(id.0, List::from_iter([
+        ReferenceSite {
+            instruction: 0, kind: ReferenceSiteKind::InlineRecordOutput { register: 0, declaration: owner, fields: 2 }, anchor: None,
+        },
+        ReferenceSite { instruction: 4, kind: ReferenceSiteKind::BoxedWordField { base: 2, field: 1 }, anchor: None },
+    ]))]);
+    for (alternative, eligible) in [
+        (I::Nop, true),
+        (I::Mov { dst: Reg(2), src: Reg(1) }, false),
+        (I::DerefMut { ref_reg: Reg(0), value: Reg(1) }, false),
+    ] {
+        module.get_function_mut(id).unwrap().instructions = Some(vec![
+            I::Spec { reg: Reg(0), expected_type: owner },
+            I::Mov { dst: Reg(2), src: Reg(0) },
+            I::JmpIf { cond: Reg(1), offset: 2 },
+            alternative,
+            I::GetF { dst: Reg(3), obj: Reg(2), field_idx: 1 },
+            I::Ret { value: Reg(2) },
+        ]);
+        let facts = Analysis::new(&module, &calls, &sites).body(id);
+        assert_eq!(facts.headerless_fields.contains_key(&4), eligible);
+        assert_eq!(matches!(facts.result, R::InlineRecord { .. }), eligible);
+    }
+}

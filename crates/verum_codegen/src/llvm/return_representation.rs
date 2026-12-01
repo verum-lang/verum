@@ -31,6 +31,8 @@ pub(super) enum Representation {
     MutableLocalSlot,
     /// A complete word spilled by a shared borrow, usable for field reads.
     SharedLocalSlot,
+    /// An actual SPEC-selected raw address. Layout alone conveys no access permission.
+    InlineRecord { declaration: u32, fields: u32 },
     Parameter(u16, Option<TypeId>),
     Projection(Heap<Representation>, TypeId, u32, u32),
     Sum(TypeId, List<(u32, List<Representation>)>),
@@ -247,6 +249,7 @@ pub(super) struct BodyFacts {
     pub result: Representation,
     pub value_inputs: Map<usize, Map<u16, bool>>,
     pub preloaded_scalars: Map<usize, u16>,
+    headerless_fields: Map<usize, (u16, u32)>,
     pub parameter_uses: List<u8>,
     /// One VBC dispatch site may emit native callees with different receiver demands.
     pub call_inputs: SelectedArguments<bool>,
@@ -261,6 +264,7 @@ impl BodyFacts {
             result: R::Unknown,
             value_inputs: Map::new(),
             preloaded_scalars: Map::new(),
+            headerless_fields: Map::new(),
             parameter_uses: List::new(),
             call_inputs: Map::new(),
             receiving_cells: Map::new(),
@@ -375,7 +379,7 @@ impl State {
     // extracted from that storage. This distinction matters for call effects.
     fn invalidate_storage(&mut self) {
         // A mutable alias could change which word a local register holds.
-        self.registers.retain(|_, fact| *fact != R::LoadedElement);
+        self.registers.retain(|_, fact| !matches!(fact, R::LoadedElement | R::InlineRecord { .. }));
         self.invalidate_heap();
     }
     fn invalidate_heap(&mut self) {
@@ -674,6 +678,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
         let mut returns: Option<R> = None;
         let mut value_inputs: Map<usize, Map<u16, bool>> = Map::new();
         let mut preloaded_scalars = Map::new();
+        let mut headerless_fields = Map::new();
         let mut parameter_uses = List::from_elem(0_u8, fd.params.len());
         let cleanups = super::vbc_lowering::unwind_cleanup_ranges(instructions);
         let cleanup_owners: Set<_> = cleanups.iter().flat_map(|(&start, &end)| {
@@ -730,6 +735,15 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             let instruction = &instructions[pc];
             value_inputs.remove(&pc);
             preloaded_scalars.remove(&pc);
+            headerless_fields.remove(&pc);
+            for site in sites.get(&pc).into_iter().flatten() {
+                if let ReferenceSiteKind::BoxedWordField { base, field } = *site
+                    && let R::InlineRecord { fields, .. } = state.raw(Reg(base))
+                    && field < fields
+                {
+                    headerless_fields.insert(pc, (base, field));
+                }
+            }
             call_inputs.remove(&pc);
             receiving_cells.remove(&pc);
             let mut edges: List<(usize, State)> = List::new();
@@ -834,13 +848,19 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     // The native transfer consumes the boxed owner and clears its word.
                     write = Some((*value, R::Value));
                 }
-                I::Spec { reg, .. } => {
+                I::Spec { reg, expected_type } => {
                     // This annotation can select headerless record layout for its
                     // operand. It never mutates another register or heap storage.
                     use_input(*reg, 8, &state);
                     written_cell = state.cells.get(&reg.0).copied();
                     written_origin = state.parameter_origins.get(&reg.0).cloned();
-                    write = Some((*reg, R::Unknown));
+                    let layout = sites.get(&pc).into_iter().flatten().find_map(|site| match *site {
+                        ReferenceSiteKind::InlineRecordOutput { register, declaration, fields }
+                            if register == reg.0 && declaration == *expected_type && fields > 1 =>
+                                Some(R::InlineRecord { declaration, fields }),
+                        _ => None,
+                    });
+                    write = Some((*reg, layout.unwrap_or(R::Unknown)));
                 }
                 I::Unpack { dst_start, tuple, count } => {
                     if dst_start.0.checked_add(u16::from(count.saturating_sub(1))).is_none() {
@@ -954,6 +974,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         match (state.raw(src), mask & verum_vbc::value::Capabilities::WRITE != 0) {
                             (R::ObjectFieldSlot | R::ReadOnlyFieldSlot, false) => R::ReadOnlyFieldSlot,
                             (R::MutableLocalSlot | R::SharedLocalSlot, false) => R::SharedLocalSlot,
+                            (layout @ R::InlineRecord { .. }, false) => layout,
                             (value, true) => value,
                             _ => R::Unknown,
                         }
@@ -1711,6 +1732,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             result,
             value_inputs,
             preloaded_scalars,
+            headerless_fields,
             parameter_uses,
             call_inputs,
             receiving_cells,
@@ -1743,6 +1765,7 @@ pub(super) fn apply<'ctx>(
     let mut analysis = Analysis::for_bodies(vbc, &calls, &sites, authority.declarations());
     let mut plans: List<(InstructionValue<'ctx>, Option<u32>, BasicValueEnum<'ctx>, bool)> = List::new();
     let mut scalar_reads = List::new();
+    let mut field_offsets = List::new();
     let mut ids: List<_> = sites.keys().copied().collect();
     ids.sort_unstable();
     for &id in &ids {
@@ -1764,6 +1787,20 @@ pub(super) fn apply<'ctx>(
         let mut scalar_words = Map::new();
         for site in body_sites {
             match site.kind {
+                ReferenceSiteKind::BoxedWordField { base, field } => {
+                    if facts.headerless_fields.get(&site.instruction) == Some(&(base, field))
+                        && let Some(gep) = site.anchor
+                        && gep.get_opcode() == InstructionOpcode::GetElementPtr
+                        && gep.get_num_operands() == 2
+                        && gep.get_gep_source_element_type().ok() == Some(context.i8_type().into())
+                        && let Some(BasicValueEnum::IntValue(offset)) = gep.get_operand(1).and_then(|op| op.value())
+                        && offset.get_type() == context.i64_type()
+                        && offset.get_zero_extended_constant() == Some(verum_common::layout::object_field_offset(u64::from(field)))
+                    {
+                        field_offsets.push((gep, u64::from(field) * verum_common::layout::VALUE_SLOT_SIZE));
+                    }
+                    continue;
+                }
                 ReferenceSiteKind::ScalarReferenceWord(reg) if facts.preloaded_scalars.get(&site.instruction) == Some(&reg) => {
                     if let Some(word) = site.anchor.and_then(|anchor| IntValue::try_from(anchor).ok()) {
                         scalar_words.insert((site.instruction, reg), word);
@@ -1815,6 +1852,11 @@ pub(super) fn apply<'ctx>(
                     }
                 }
             }
+        }
+    }
+    for (gep, offset) in field_offsets {
+        if !gep.set_operand(1, context.i64_type().const_int(offset, false)) {
+            return Err(LlvmLoweringError::internal("validated record offset disappeared"));
         }
     }
     let builder = context.create_builder();

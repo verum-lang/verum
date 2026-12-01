@@ -111,6 +111,10 @@ pub(crate) struct NativeCallReceipt<'ctx> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReferenceSiteKind {
     ValueInput(u16),
+    /// SPEC selected a headerless, word-strided record for this exact operand.
+    InlineRecordOutput { register: u16, declaration: u32, fields: u32 },
+    /// The anchored byte GEP was emitted using the ordinary object header.
+    BoxedWordField { base: u16, field: u32 },
     /// Every implementation arm in a source-witnessed object switch emits a native call.
     ObjectMethodArms { receiver: u16, count: usize },
     SlotOutput(u16),

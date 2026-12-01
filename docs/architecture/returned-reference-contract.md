@@ -866,9 +866,13 @@ consume the object value.
 Each extracted word starts with an unknown representation. Registers outside
 that range keep their argument origins, including a mutable receiver whose
 method unpacks the result of a different call. A `Spec` annotation can select the
-headerless layout of its pointer operand. Later field access on that register
-requires fresh evidence for a boxed handle. Unrelated register words keep
-their representations. A `PtrWriteRecord` writes the record payload to its
+headerless layout of its pointer operand. The selected native annotation
+records the multi-field declaration and its width. A return carrying that
+exact word through the selected calls preserves its layout. If both branches
+agree and the field is within the recorded width, a word-field read, write
+or borrow uses the byte offset from the beginning of that record. A conflicting
+branch, a possibly overwritten word or an opaque call result leaves the layout
+unknown. Unrelated register words keep their representations. A `PtrWriteRecord` writes the record payload to its
 destination, consumes the source owner and clears the source register. That
 write invalidates facts about aliased storage.
 
