@@ -19988,6 +19988,26 @@ impl TypeChecker {
             overload_candidates.retain(|(protocol, _, _, _)| visible(protocol));
         }
 
+        // A marker or refining protocol can expose the very same declaration.
+        // Its inherited signature does not add a competing implementation.
+        // Use the member's declaring protocol as the dispatch and body owner.
+        let mut inherited_kind = None;
+        if own_method_ordinal == 1 && candidates.len() > 1
+            && let [(direct, ordinal, signature, instance)] = overload_candidates.as_slice()
+            && source_methods.contains_key(ordinal)
+        {
+            let protocols = self.protocol_checker.read();
+            if candidates.iter().all(|(path, _, _)| protocols.member_inherits_only_from(path, direct, &method_name))
+                && let Some(method) = protocols.lookup_protocol(direct).and_then(|protocol| protocol.methods.get(&method_name))
+                && method.scope.is_some()
+                && let Some(kind) = method.receiver_kind()
+            {
+                inherited_kind = Some(kind);
+                source_method = source_methods.remove(ordinal);
+                candidates = List::from_single((direct.clone(), signature.clone(), instance.clone()));
+            }
+        }
+
         // Applications of the same nominal protocol can share a receiver and
         // differ at any method parameter. Check the distinguishing operands
         // before inheritance or declaration order can collapse these bodies.
@@ -20272,10 +20292,10 @@ impl TypeChecker {
         let (protocol_path, method_ty, instance) = &candidates[0];
         if let Some((owner, implementation, index)) = source_method
             && let verum_ast::decl::ImplItemKind::Function(source) = &implementation.items[index].kind
-            && let Some(kind) = instance.as_ref().and_then(|candidate| candidate.receiver_kind)
+            && let Some(kind) = instance.as_ref().and_then(|candidate| candidate.receiver_kind).or(inherited_kind)
             && kind == crate::core_metadata::ReceiverKind::from_declaration(source)
         {
-            if selected_by_operands && let Some(receiver_name) = self.get_exact_type_name(&resolved_ty)
+            if (selected_by_operands || inherited_kind.is_some()) && let Some(receiver_name) = self.get_exact_type_name(&resolved_ty)
                 .or_else(|| self.get_type_name(&resolved_ty))
             {
                 self.resolved_call_targets.insert(span, verum_ast::expr::ResolvedCallTarget::StaticCall {
