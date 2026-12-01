@@ -57,3 +57,15 @@ public fn new_registration(kind: EngineHookKind, tag: Text, handle: Int64) -> Ho
 public fn is_installed(r: &HookRegistration) -> Bool {
     r.handle != 0_i64
 }
+
+implement HookRegistration {
+    public(in core.database.sqlite.native.hooks_api) fn kind(&self) -> EngineHookKind {
+        self.kind
+    }
+
+    public(in core.database.sqlite.native.hooks_api) fn replace(&mut self, next: HookRegistration) -> Int64 {
+        let previous = self.handle;
+        *self = next;
+        previous
+    }
+}

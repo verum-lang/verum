@@ -1,4 +1,4 @@
-// @test: typecheck-pass
+// @test: run-interpreter
 // @tier: 0
 // @level: L2
 // @tags: sqlite, hooks_api, commit, rollback, update, capi
@@ -85,10 +85,10 @@ fn test_install_different_kinds_independently() {
     let _ = e.install(new_registration(EhCommit, "c".clone(), 1 as Int64));
     let _ = e.install(new_registration(EhUpdate, "u".clone(), 2 as Int64));
     let _ = e.install(new_registration(EhWal,    "w".clone(), 3 as Int64));
-    assert(is_installed(&e.commit));
-    assert(is_installed(&e.update));
-    assert(is_installed(&e.wal));
-    assert(!is_installed(&e.rollback));
+    assert(e.has_registration(EhCommit));
+    assert(e.has_registration(EhUpdate));
+    assert(e.has_registration(EhWal));
+    assert(!e.has_registration(EhRollback));
 }
 
 fn test_uninstall_via_zero_handle() {
@@ -96,7 +96,7 @@ fn test_uninstall_via_zero_handle() {
     let _ = e.install(new_registration(EhCommit, "c".clone(), 7 as Int64));
     let prev = e.install(new_registration(EhCommit, "".clone(), 0 as Int64));
     assert_eq(prev, 7 as Int64);
-    assert(!is_installed(&e.commit));
+    assert(!e.has_registration(EhCommit));
 }
 
 fn main() {
