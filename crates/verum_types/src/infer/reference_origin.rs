@@ -721,27 +721,23 @@ impl TypeChecker {
     ) -> crate::Result<Option<ReferenceOrigin>> {
         if let Some(origin) = self.reference_result_origin(value) {
             self.check_temporary_binding(std::slice::from_ref(&origin), value.span)?;
-            if let ExprKind::MethodCall { receiver, args, .. } = &unparen(value).kind {
-                let storage = self.ctx.env.record_storage_name(origin.binding)
-                    .ok_or(crate::TypeError::UnknownRecordOrigin { span: value.span })?;
-                let through = std::iter::once(receiver.as_ref()).chain(args.iter()).find_map(|input| {
-                    let name = lexical_place_root(field_root(input).0)?;
-                    if name == storage.as_str() { return None; }
-                    let (argument, _) = self.call_input_place(input)?;
-                    let root = self.ctx.env.record_source(name, true)?;
-                    (argument.binding == origin.binding && origin.fields.starts_with(&argument.fields)
-                        && root.binding == origin.binding && origin.fields.starts_with(&root.fields))
-                        .then(|| (Text::from(name), root.fields.len()))
-                });
-                self.borrow_tracker.retain_method_result(
-                    holder, (storage, &origin.fields),
-                    through.as_ref().map(|(name, start)| (name, &origin.fields.as_slice()[*start..])),
-                    !shared, value.span,
-                )?;
-            } else if shared && matches!(&unparen(value).kind, ExprKind::Call { .. } | ExprKind::Path(_)) {
-                self.retain_origin(&origin, Some(holder), value.span)?;
+            match &unparen(value).kind {
+                ExprKind::MethodCall { receiver, args, .. } => self.retain_call_result_place(
+                    &origin, holder, !shared, value.span,
+                    std::iter::once(receiver.as_ref()).chain(args),
+                )?,
+                ExprKind::Call { args, .. } if !shared => self.retain_call_result_place(
+                    &origin, holder, true, value.span, args.iter(),
+                )?,
+                ExprKind::Call { .. } | ExprKind::Path(_) if shared => {
+                    self.retain_origin(&origin, Some(holder), value.span)?;
+                }
+                _ => {}
             }
             return Ok(Some(ReferenceOrigin::Exact(origin)));
+        }
+        if !shared {
+            self.retain_exclusive_callback_inputs(value, holder)?;
         }
         if shared && let Some(storage) = self.interior_storage_of_reference(value) {
             self.check_temporary_binding(std::slice::from_ref(&storage), value.span)?;
@@ -761,6 +757,77 @@ impl TypeChecker {
         }
         Ok((!candidates.is_empty())
             .then(|| ReferenceOrigin::Candidates(candidates.into_boxed_slice())))
+    }
+
+    /// An opaque function value can return an exclusive subreference of any
+    /// of its exclusive inputs. Keep each known input place loaned to the
+    /// returned handle, independently of which one the callback selected.
+    fn retain_exclusive_callback_inputs(&mut self, value: &Expr, holder: &str) -> crate::Result<()> {
+        let value = unparen(value);
+        let ExprKind::Call { func, args, .. } = &value.kind else { return Ok(()) };
+        if self.type_registry.callable_declaration(value.span).is_some() {
+            return Ok(());
+        }
+        let signature = self.type_registry.lookup_call_target(value.span).cloned().or_else(|| {
+            self.observed_operand_type(func).and_then(|ty| match ty {
+                Type::Var(binder) => self.unifier.rigid_fn_bound(binder),
+                ty => Some(ty),
+            })
+        });
+        let Some(Type::Function { params, .. }) = signature else { return Ok(()) };
+        for (argument, parameter) in args.iter().zip(&params) {
+            if self.reference_mode(parameter, argument.span)? != Some(true) {
+                continue;
+            }
+            let place = self.reborrow_input_place(argument);
+            if let Some((origin, _)) = self.call_input_place(place) {
+                self.retain_call_result_place(
+                    &origin, holder, true, value.span, std::iter::once(place),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reborrow_input_place<'a>(&self, input: &'a Expr) -> &'a Expr {
+        let input = unparen(input);
+        let ExprKind::Unary {
+            op: UnOp::RefMut | UnOp::RefCheckedMut | UnOp::RefUnsafeMut, expr,
+        } = &input.kind else { return input };
+        let place = unparen(expr);
+        // A built-in reborrow uses the parent handle's permission.
+        // A user-defined Deref may select different storage.
+        if let ExprKind::Unary { op: UnOp::Deref, expr } = &place.kind
+            && let Some(ty) = self.type_registry.lookup_expr(expr.span)
+            && self.reference_mode(ty, expr.span).is_ok_and(|mode| mode == Some(true))
+        {
+            return unparen(expr);
+        }
+        place
+    }
+
+    fn retain_call_result_place<'a>(
+        &mut self,
+        origin: &RecordReceiver,
+        holder: &str,
+        mutable: bool,
+        span: verum_ast::Span,
+        mut inputs: impl Iterator<Item = &'a Expr>,
+    ) -> crate::Result<()> {
+        let storage = self.ctx.env.record_storage_name(origin.binding)
+            .ok_or(crate::TypeError::UnknownRecordOrigin { span })?;
+        let through = inputs.find_map(|input| {
+            let input = self.reborrow_input_place(input);
+            let name = lexical_place_root(field_root(input).0)?;
+            if name == storage.as_str() { return None; }
+            let (argument, _) = self.call_input_place(input)?;
+            let root = self.ctx.env.record_source(name, true)?;
+            (argument.binding == origin.binding && origin.fields.starts_with(&argument.fields)
+                && root.binding == origin.binding && origin.fields.starts_with(&root.fields))
+                .then(|| (Text::from(name), root.fields.len()))
+        });
+        let through = through.as_ref().map(|(name, start)| (name, &origin.fields.as_slice()[*start..]));
+        self.borrow_tracker.retain_returned_place(holder, (storage, &origin.fields), through, mutable, span)
     }
 
     pub(super) fn observe_match_arm_origins(&mut self, body: &Expr, needed: bool) {

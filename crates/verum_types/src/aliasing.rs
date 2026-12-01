@@ -1095,10 +1095,10 @@ impl BorrowTracker {
             })
     }
 
-    /// A selected method may reborrow a field through an existing handle.
+    /// A call may reborrow a field through an existing handle.
     /// Pin the original place across the parent's last use and the same
     /// projection on the handle while that handle remains accessible.
-    pub(crate) fn retain_method_result(
+    pub(crate) fn retain_returned_place(
         &mut self, holder: &str, original: (Text, &[Text]),
         through: Option<(&Text, &[Text])>, mutable: bool, span: Span,
     ) -> Result<(), TypeError> {

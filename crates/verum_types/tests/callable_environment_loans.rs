@@ -2,9 +2,9 @@
 use verum_ast::FileId;
 use verum_common::{List, Text};
 use verum_fast_parser::FastParser;
-use verum_types::TypeChecker;
+use verum_types::{TypeChecker, TypeError};
 
-fn diagnostics(body: &str) -> List<Text> {
+fn collect_diagnostics<T>(body: &str, inspect: impl Fn(&TypeError) -> T) -> List<T> {
     let source = format!("type Payload is {{public ptr:&Int,public marker:Int}};
         pure fn closed(value:Int)->Int {{value}}
         fn execute(operation:fn(Int)->Int)->Int {{operation(73)}}
@@ -18,8 +18,18 @@ fn diagnostics(body: &str) -> List<Text> {
         if let Err(error) = checker.check_item(item) { errors.push(error); }
     }
     errors.extend(checker.take_deferred_errors());
-    errors.iter().chain(checker.diagnostic_sources())
-        .map(|error| error.to_string().into()).collect()
+    errors.iter().chain(checker.diagnostic_sources()).map(inspect).collect()
+}
+
+fn diagnostics(body: &str) -> List<Text> {
+    collect_diagnostics(body, |error| error.to_string().into())
+}
+
+fn exclusive_conflicts(body: &str) -> List<Text> {
+    collect_diagnostics(body, |error| match error {
+        TypeError::BorrowConflict { var, existing_is_mut: true, new_is_mut: false, .. } => Some(var.clone()),
+        _ => None,
+    }).into_iter().flatten().collect()
 }
 
 #[test]
@@ -102,6 +112,89 @@ fn an_unknown_callback_cannot_reach_a_fresh_unpassed_slot() {
         let closed=operation; let kept=Payload{ptr:input,marker:2}; execute(closed);
         Payload{ptr:kept.ptr,marker:kept.marker}}");
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn an_exclusive_callback_result_keeps_each_possible_input_borrowed() {
+    let prelude = "type Cell is { value: Int };";
+    for argument in ["first", "second"] {
+        let body = format!("{prelude}
+            fn hold(first: &mut Cell, second: &mut Cell,
+                choose: fn(&mut Cell, &mut Cell) -> &mut Int) -> (&Cell, &mut Int) {{
+                let result = choose(first, second);
+                (&*{argument}, result)
+            }}");
+        let conflicts = exclusive_conflicts(&body);
+        assert!(conflicts.iter().any(|var| var.as_str() == argument), "{conflicts:?}");
+    }
+    let conflicts = exclusive_conflicts(&format!("{prelude}
+        fn hold<F: fn(&mut Cell) -> &mut Int>(source: &mut Cell, choose: F) -> (&Cell, &mut Int) {{
+            let result = choose(source); (&*source, result)
+        }}"));
+    assert!(conflicts.iter().any(|var| var.as_str() == "source"), "{conflicts:?}");
+    let conflicts = exclusive_conflicts(&format!("{prelude}
+        fn hold(source: &mut Cell, choose: fn(&mut Cell) -> &mut Int) -> (&Cell, &mut Int) {{
+            let parent = &mut *source;
+            let result = choose(&mut *parent); (&*parent, result)
+        }}"));
+    assert!(conflicts.iter().any(|var| var.as_str() == "parent"), "{conflicts:?}");
+    let conflicts = exclusive_conflicts(&format!("{prelude}
+        type Pair is {{ left: Cell, right: Int }};
+        fn hold(source: &mut Pair, choose: fn(&mut Cell) -> &mut Int) -> (&Cell, &mut Int) {{
+            let result = choose(&mut source.left); (&source.left, result)
+        }}"));
+    assert!(!conflicts.is_empty(), "{conflicts:?}");
+}
+
+#[test]
+fn a_selected_function_lends_only_its_returned_place() {
+    let prelude = "type Cell is { value: Int, spare: Int };
+        fn part(source: &mut Cell, other: &mut Cell) -> &mut Int { &mut source.value }";
+    let conflicts = exclusive_conflicts(&format!("{prelude}
+        fn overlapping(left: &mut Cell, right: &mut Cell) -> (&Cell, &mut Int) {{
+            let result = part(left, right); (&*left, result)
+        }}"));
+    assert!(conflicts.iter().any(|var| var.as_str() == "left"), "{conflicts:?}");
+    let errors = diagnostics(&format!("{prelude}
+        fn independent(left: &mut Cell, right: &mut Cell) -> (&Int, &Cell, &mut Int) {{
+            let result = part(left, right); (&left.spare, &*right, result)
+        }}"));
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = diagnostics(&format!("{prelude}
+        fn update(left: &mut Cell, right: &mut Cell) -> Int {{
+            let parent = &mut *left;
+            let result = part(&mut *parent, right); *result = 17; *result
+        }}"));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn a_callback_can_lend_into_its_input_or_return_independent_storage() {
+    for body in [
+        "fn lend(source: &mut Cell, other: &Cell, f: fn(&mut Cell) -> &mut Int) -> (&Cell, &mut Int) {
+            let result = f(source); (other, result)
+        }",
+        "fn shared(source: &mut Cell, f: fn(&mut Cell) -> &Int) -> (&Cell, &Int) {
+            let result = f(source); (&*source, result)
+        }",
+        "fn owned(source: &mut Cell, f: fn(&mut Cell) -> (Text, Int)) -> (Text, Int) {
+            let result = f(source); source.value = 9; result
+        }",
+        "fn update(source: &mut Cell, f: fn(&mut Cell) -> &mut Int) -> Int {
+            let result = f(source); *result = 23; *result
+        }",
+        "fn reuse(source: &mut Cell, f: fn(&mut Cell) -> &mut Int) -> Int {
+            { let result = f(source); *result = 23; }
+            let again = &*source; again.value
+        }",
+        "type Pair is { left: Cell, right: Int };
+         fn field(source: &mut Pair, f: fn(&mut Cell) -> &mut Int) -> (&Int, &mut Int) {
+            let result = f(&mut source.left); (&source.right, result)
+         }",
+    ] {
+        let errors = diagnostics(&format!("type Cell is {{ value: Int }}; {body}"));
+        assert!(errors.is_empty(), "{body}: {errors:?}");
+    }
 }
 
 #[test]
