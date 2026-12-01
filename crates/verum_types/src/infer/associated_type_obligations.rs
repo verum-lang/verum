@@ -48,6 +48,33 @@ impl TypeChecker {
         Ok(output)
     }
 
+    /// A named source record or sum has no built-in arithmetic operation.
+    /// Both operands and the implementation's premises select its result.
+    pub(super) fn declared_arithmetic_output(
+        &mut self, op: verum_ast::BinOp, left: &Type, right: &Type, span: Span,
+    ) -> Result<Option<Type>> {
+        use verum_ast::{BinOp, TypeDeclBody};
+        if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow) {
+            return Ok(None);
+        }
+        let receiver = self.unifier.apply(Self::deref_for_binop(left));
+        if !matches!(receiver, Type::Named { .. } | Type::Generic { .. }) { return Ok(None); }
+        let Some(key) = self.get_type_name(&receiver) else { return Ok(None); };
+        let composite = |declaration: &verum_ast::TypeDecl| matches!(declaration.body,
+            TypeDeclBody::Record(_) | TypeDeclBody::Variant(_) | TypeDeclBody::Newtype(_));
+        let declared = key.rsplit_once('.').and_then(|(owner, leaf)| {
+            self.with_declaring_source_items(owner, |items| self.source_type_item_index(items, leaf, true)
+                .is_some_and(|index| matches!(&items[index].kind, verum_ast::ItemKind::Type(declaration) if composite(declaration))))
+        }).or_else(|| self.source_type_registration.declaration(&key).map(composite));
+        if declared != Some(true) { return Ok(None); }
+        let mapping = self.operator_protocols.get_binary_protocol(op)
+            .ok_or_else(|| refusal(span, "arithmetic operator has no registered protocol"))?;
+        let name = self.source_operator_in("core.base.protocols", &mapping.protocol);
+        let rhs = self.unifier.apply(Self::deref_for_binop(right));
+        let application = ProtocolBound::positive(Self::text_to_path(&name), List::from_single(rhs));
+        self.abstract_operator_output(&receiver, application, span, |cause| refusal(span, cause)).map(Some)
+    }
+
     pub(super) fn declared_negation_output(&mut self, operand: &Type, span: Span) -> Result<Option<Type>> {
         let abstract_receiver = match operand {
             Type::Var(variable) => self.unifier.is_rigid(*variable),

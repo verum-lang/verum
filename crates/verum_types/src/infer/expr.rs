@@ -3058,6 +3058,9 @@ impl TypeChecker {
     ) -> Result<Type> {
         use BinOp::*;
 
+        if let Some(output) = self.declared_arithmetic_output(op, left_ty, right_ty, span)? {
+            return Ok(output);
+        }
         match op {
             // Arithmetic operators: handled through protocol lookup
             // Primitive types (Int, Float, Text) have built-in handling for efficiency.
@@ -4595,6 +4598,8 @@ impl TypeChecker {
                 Path(_) => self.infer_expr_path(current_expr),
 
                 // Binary operations
+                Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow, .. } =>
+                    self.synth_expr_iterative(current_expr),
                 Binary { op, left, right } => self.infer_binop(*op, left, right, span),
 
                 // Unary operations
