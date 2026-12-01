@@ -48,7 +48,7 @@
 
 // Each meta-fn in this module accepts an `Attribute` (the generic
 // AST representation) and returns either a domain-typed record on
-// success or a structured `Diagnostic` on failure.
+// success or `Maybe.None` on failure.
 //
 
 // =============================================================================
@@ -60,8 +60,8 @@
 )
 module core.meta.diakrisis_attrs;
 
-mount core.{Text, List, Maybe, Result};
-mount meta.attribute.{Attribute, AttributeArg, MetaAttributeValue};
+mount core.{Text, Maybe};
+mount meta.attribute.{Attribute};
 mount meta.span.{MetaSpan};
 
 // -----------------------------------------------------------------------------
@@ -122,29 +122,28 @@ public type EffectAttr is {
     span: MetaSpan,
 };
 
+implement EffectAttr {
+    public fn span(&self) -> MetaSpan { self.span }
+    public fn kind(&self) -> &DiakrisisEffectKind { &self.kind }
+}
+
 /// Meta-fn: extract a validated `EffectAttr` from a generic
 /// attribute, or `Maybe.None` when the shape doesn't match.
 ///
 
 /// Accepts: `@effect(<kind-ident>)` exactly one positional arg, identifier.
 public fn parse_effect_attr(attr: &Attribute) -> Maybe<EffectAttr> {
-    if attr.name != "effect" { return Maybe.None; }
-    if attr.args.len() != 1 { return Maybe.None; }
-    let arg_kind = match attr.args.get(0) {
-        Maybe.Some(arg) => {
-            // Positional only — reject named form here.
-            if arg.name is Some { Maybe.None }
-            else {
-                match arg.value {
-                    MetaAttributeValue.Ident(name) => DiakrisisEffectKind.from_ident(name),
-                    _                              => Maybe.None,
-                }
-            }
+    if attr.name() != "effect" { return Maybe.None; }
+    if attr.arg_count() != 1 { return Maybe.None; }
+    let arg_kind = match attr.first_arg() {
+        Maybe.Some(arg) if !arg.is_named() => match arg.as_ident() {
+            Maybe.Some(name) => DiakrisisEffectKind.from_ident(name),
+            Maybe.None => Maybe.None,
         },
-        Maybe.None => Maybe.None,
+        _ => Maybe.None,
     };
     match arg_kind {
-        Maybe.Some(k) => Maybe.Some(EffectAttr { kind: k, span: attr.span }),
+        Maybe.Some(k) => Maybe.Some(EffectAttr { kind: k, span: attr.span() }),
         Maybe.None    => Maybe.None,
     }
 }
@@ -176,35 +175,34 @@ public type InfinityCategoryAttr is {
     span: MetaSpan,
 };
 
+implement InfinityCategoryAttr {
+    public fn span(&self) -> MetaSpan { self.span }
+    public fn level(&self) -> &InfinityLevel { &self.level }
+}
+
 /// Meta-fn: extract `InfinityCategoryAttr` from generic attribute.
 /// Accepts: `@infinity_category(<int|omega|omega_omega>)` — exactly one
 /// positional arg.
 public fn parse_infinity_category(attr: &Attribute) -> Maybe<InfinityCategoryAttr> {
-    if attr.name != "infinity_category" { return Maybe.None; }
-    if attr.args.len() != 1 { return Maybe.None; }
-    let level = match attr.args.get(0) {
-        Maybe.Some(arg) => {
-            if arg.name is Some { Maybe.None }
-            else {
-                match arg.value {
-                    MetaAttributeValue.Int(n) => {
-                        if n < 0 { Maybe.None }
-                        else     { Maybe.Some(InfinityLevel.Finite(n)) }
-                    },
-                    MetaAttributeValue.Ident(name) => {
-                        let lower = name.to_ascii_lowercase();
-                        if lower == "omega"             { Maybe.Some(InfinityLevel.Omega) }
-                        else if lower == "omega_omega"  { Maybe.Some(InfinityLevel.OmegaOmega) }
-                        else                            { Maybe.None }
-                    },
-                    _ => Maybe.None,
-                }
-            }
+    if attr.name() != "infinity_category" { return Maybe.None; }
+    if attr.arg_count() != 1 { return Maybe.None; }
+    let level = match attr.first_arg() {
+        Maybe.Some(arg) if !arg.is_named() => match arg.as_int() {
+            Maybe.Some(n) if n >= 0 => Maybe.Some(InfinityLevel.Finite(n)),
+            _ => match arg.as_ident() {
+                Maybe.Some(name) => {
+                    let lower = name.to_ascii_lowercase();
+                    if lower == "omega" { Maybe.Some(InfinityLevel.Omega) }
+                    else if lower == "omega_omega" { Maybe.Some(InfinityLevel.OmegaOmega) }
+                    else { Maybe.None }
+                },
+                Maybe.None => Maybe.None,
+            },
         },
-        Maybe.None => Maybe.None,
+        _ => Maybe.None,
     };
     match level {
-        Maybe.Some(l) => Maybe.Some(InfinityCategoryAttr { level: l, span: attr.span }),
+        Maybe.Some(l) => Maybe.Some(InfinityCategoryAttr { level: l, span: attr.span() }),
         Maybe.None    => Maybe.None,
     }
 }
@@ -220,36 +218,35 @@ public type AutopoieticAttr is {
     span: MetaSpan,
 };
 
+implement AutopoieticAttr {
+    public fn span(&self) -> MetaSpan { self.span }
+    public fn epsilon(&self) -> &Text { &self.epsilon }
+    public fn depth(&self) -> Int { self.depth }
+}
+
 /// Meta-fn: extract `AutopoieticAttr` from generic attribute.
 /// Accepts: `@autopoietic(epsilon = <string>, depth = <int>)`
 /// (named-args, order-independent).
 public fn parse_autopoietic(attr: &Attribute) -> Maybe<AutopoieticAttr> {
-    if attr.name != "autopoietic" { return Maybe.None; }
+    if attr.name() != "autopoietic" { return Maybe.None; }
     let mut epsilon: Maybe<Text> = Maybe.None;
     let mut depth:   Maybe<Int>  = Maybe.None;
-    for arg in &attr.args {
-        match arg.name {
-            Maybe.Some(n) => {
-                if n == "epsilon" {
-                    match arg.value {
-                        MetaAttributeValue.String(s) => { epsilon = Maybe.Some(s); },
-                        _                            => {},
-                    }
-                } else if n == "depth" {
-                    match arg.value {
-                        MetaAttributeValue.Int(d) => {
-                            if d >= 0 { depth = Maybe.Some(d); }
-                        },
-                        _ => {},
-                    }
+    let mut i = 0;
+    while i < attr.arg_count() {
+        if let Maybe.Some(arg) = attr.get_arg(i) {
+            if arg.has_name("epsilon") {
+                if let Maybe.Some(s) = arg.as_string() { epsilon = Maybe.Some(s); }
+            } else if arg.has_name("depth") {
+                if let Maybe.Some(d) = arg.as_int() {
+                    if d >= 0 { depth = Maybe.Some(d); }
                 }
-            },
-            Maybe.None => {},
+            }
         }
+        i += 1;
     }
     match (epsilon, depth) {
         (Maybe.Some(e), Maybe.Some(d)) =>
-            Maybe.Some(AutopoieticAttr { epsilon: e, depth: d, span: attr.span }),
+            Maybe.Some(AutopoieticAttr { epsilon: e, depth: d, span: attr.span() }),
         _ => Maybe.None,
     }
 }
@@ -263,12 +260,16 @@ public type LudicDesignAttr is {
     span: MetaSpan,
 };
 
+implement LudicDesignAttr {
+    public fn span(&self) -> MetaSpan { self.span }
+}
+
 /// Meta-fn: extract `LudicDesignAttr` from generic attribute.
 /// Accepts: `@ludic_design` exactly zero args.
 public fn parse_ludic_design(attr: &Attribute) -> Maybe<LudicDesignAttr> {
-    if attr.name != "ludic_design" { return Maybe.None; }
-    if attr.args.len() != 0 { return Maybe.None; }
-    Maybe.Some(LudicDesignAttr { span: attr.span })
+    if attr.name() != "ludic_design" { return Maybe.None; }
+    if attr.arg_count() != 0 { return Maybe.None; }
+    Maybe.Some(LudicDesignAttr { span: attr.span() })
 }
 
 // -----------------------------------------------------------------------------
@@ -285,48 +286,31 @@ public type CutEliminationAttr is {
     span: MetaSpan,
 };
 
+implement CutEliminationAttr {
+    public fn span(&self) -> MetaSpan { self.span }
+    public fn bound(&self) -> Int { self.bound }
+}
+
 /// Meta-fn: extract `CutEliminationAttr` from generic attribute.
 /// Accepts:
 ///  `@cut_elimination` → bound = default (1000)
 ///  `@cut_elimination(bound = <int>)` → named-arg form
 ///  `@cut_elimination(<int>)` → bare-int form
 public fn parse_cut_elimination(attr: &Attribute) -> Maybe<CutEliminationAttr> {
-    if attr.name != "cut_elimination" { return Maybe.None; }
-    if attr.args.len() == 0 {
+    if attr.name() != "cut_elimination" { return Maybe.None; }
+    if attr.arg_count() == 0 {
         return Maybe.Some(CutEliminationAttr {
             bound: CUT_ELIMINATION_DEFAULT_BOUND,
-            span:  attr.span,
+            span:  attr.span(),
         });
     }
-    if attr.args.len() != 1 { return Maybe.None; }
-    let bound = match attr.args.get(0) {
-        Maybe.Some(arg) => {
-            match arg.name {
-                // bare-int form: positional Int value
-                Maybe.None => {
-                    match arg.value {
-                        MetaAttributeValue.Int(n) =>
-                            if n >= 0 { Maybe.Some(n) } else { Maybe.None },
-                        _ => Maybe.None,
-                    }
-                },
-                // named-arg form: bound = <int>
-                Maybe.Some(name) => {
-                    if name == "bound" {
-                        match arg.value {
-                            MetaAttributeValue.Int(n) =>
-                                if n >= 0 { Maybe.Some(n) } else { Maybe.None },
-                            _ => Maybe.None,
-                        }
-                    } else { Maybe.None }
-                },
-            }
-        },
-        Maybe.None => Maybe.None,
+    if attr.arg_count() != 1 { return Maybe.None; }
+    let bound = match attr.first_arg() {
+        Maybe.Some(arg) if !arg.is_named() || arg.has_name("bound") => arg.as_int(),
+        _ => Maybe.None,
     };
     match bound {
-        Maybe.Some(b) =>
-            Maybe.Some(CutEliminationAttr { bound: b, span: attr.span }),
-        Maybe.None => Maybe.None,
+        Maybe.Some(b) if b >= 0 => Maybe.Some(CutEliminationAttr { bound: b, span: attr.span() }),
+        _ => Maybe.None,
     }
 }

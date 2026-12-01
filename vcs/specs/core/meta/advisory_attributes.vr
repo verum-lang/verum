@@ -1,0 +1,98 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: meta, attributes
+
+module advisory_attributes_public;
+
+mount core.meta.span.{MetaSpan};
+mount core.meta.attribute.{Attribute, AttributeArg, MetaAttributeValue};
+mount core.meta.diakrisis_attrs.{
+    DiakrisisEffectKind, InfinityLevel, CUT_ELIMINATION_DEFAULT_BOUND,
+    parse_effect_attr, parse_infinity_category, parse_autopoietic,
+    parse_ludic_design, parse_cut_elimination,
+};
+
+fn probe_effect() -> Int {
+    let effect = Attribute.with_value("effect", MetaAttributeValue.Ident("ExN")).with_span(MetaSpan.def_site());
+    match parse_effect_attr(&effect) {
+        Maybe.Some(parsed) if parsed.kind() is DiakrisisEffectKind.Exception => {
+            if parsed.span() == MetaSpan.def_site() && parsed.span() != MetaSpan.call_site() { 1 } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+fn probe_levels() -> Int {
+    let level = Attribute.with_value("infinity_category", MetaAttributeValue.Int(3));
+    let omega = Attribute.with_value("infinity_category", MetaAttributeValue.Ident("OMEGA"));
+    let invalid = Attribute.with_value("infinity_category", MetaAttributeValue.Int(-1));
+    let finite = match parse_infinity_category(&level) {
+        Maybe.Some(parsed) => match parsed.level() {
+            InfinityLevel.Finite(n) => *n == 3,
+            _ => false,
+        },
+        _ => false,
+    };
+    let infinite = match parse_infinity_category(&omega) {
+        Maybe.Some(parsed) => parsed.level() is InfinityLevel.Omega,
+        _ => false,
+    };
+    if finite && infinite && parse_infinity_category(&invalid) is Maybe.None { 1 } else { 0 }
+}
+
+fn parse_coordinates(reverse: Bool) -> Bool {
+    let mut args: List<AttributeArg> = List.new();
+    let epsilon = AttributeArg.named("epsilon", MetaAttributeValue.String("stage"));
+    let depth = AttributeArg.named("depth", MetaAttributeValue.Int(7));
+    if reverse { args.push(depth); args.push(epsilon); }
+    else { args.push(epsilon); args.push(depth); }
+    let marker = Attribute.with_args("autopoietic", args);
+    if marker.name() != "autopoietic" || marker.arg_count() != 2 { return false; }
+    match marker.first_arg() {
+        Maybe.Some(arg) if arg.has_name(if reverse { "depth" } else { "epsilon" }) => {},
+        _ => return false,
+    }
+    if marker.get_arg(-1) is Maybe.Some || marker.get_arg(2) is Maybe.Some { return false; }
+    match parse_autopoietic(&marker) {
+        Maybe.Some(parsed) => parsed.epsilon() == "stage" && parsed.depth() == 7,
+        _ => false,
+    }
+}
+
+fn probe_coordinates() -> Int {
+    if parse_coordinates(false) && parse_coordinates(true) { 1 } else { 0 }
+}
+
+fn probe_missing_and_wrong() -> Int {
+    let empty = Attribute.simple("effect");
+    let other = Attribute.with_value("other", MetaAttributeValue.Ident("io"));
+    let text = Attribute.with_value("effect", MetaAttributeValue.String("io"));
+    let named = Attribute.with_args("effect", List.of(AttributeArg.named("kind", MetaAttributeValue.Ident("io"))));
+    let missing = Attribute.with_args("autopoietic", List.of(AttributeArg.named("epsilon", MetaAttributeValue.String("stage"))));
+    let marker = Attribute.simple("ludic_design");
+    let extra = Attribute.with_value("ludic_design", MetaAttributeValue.Bool(true));
+    if empty.first_arg() is Maybe.None && parse_effect_attr(&empty) is Maybe.None
+        && parse_effect_attr(&other) is Maybe.None && parse_effect_attr(&text) is Maybe.None
+        && parse_effect_attr(&named) is Maybe.None && parse_autopoietic(&missing) is Maybe.None
+        && parse_ludic_design(&marker) is Maybe.Some && parse_ludic_design(&extra) is Maybe.None { 1 } else { 0 }
+}
+
+fn probe_bounds() -> Int {
+    let default_attr = Attribute.simple("cut_elimination");
+    let bare = Attribute.with_value("cut_elimination", MetaAttributeValue.Int(0));
+    let named = Attribute.with_args("cut_elimination", List.of(AttributeArg.named("bound", MetaAttributeValue.Int(19))));
+    let wrong = Attribute.with_args("cut_elimination", List.of(AttributeArg.named("other", MetaAttributeValue.Int(19))));
+    let signed = Attribute.with_value("cut_elimination", MetaAttributeValue.Int(-2));
+    let default_bound = match parse_cut_elimination(&default_attr) { Maybe.Some(a) => a.bound(), _ => -1 };
+    let bare_bound = match parse_cut_elimination(&bare) { Maybe.Some(a) => a.bound(), _ => -1 };
+    let named_bound = match parse_cut_elimination(&named) { Maybe.Some(a) => a.bound(), _ => -1 };
+    if default_bound == CUT_ELIMINATION_DEFAULT_BOUND && bare_bound == 0 && named_bound == 19
+        && parse_cut_elimination(&wrong) is Maybe.None && parse_cut_elimination(&signed) is Maybe.None { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_effect() == 1 && probe_levels() == 1 && probe_coordinates() == 1
+        && probe_missing_and_wrong() == 1 && probe_bounds() == 1 { 0 } else { 1 }
+}
