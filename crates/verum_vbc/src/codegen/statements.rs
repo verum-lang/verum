@@ -1381,6 +1381,8 @@ impl VbcCodegen {
             Some(reg)
         };
         // Capture before destination shadowing or subsequent emissions.
+        let task_output = value.zip(init_reg)
+            .and_then(|(expr, task)| self.spawned_task_output(expr, task, copy_start));
         let inferred_copy_type = value.zip(init_reg).and_then(|(expr, reg)|
             self.copy_source_type(expr, reg, copy_start, self.ctx.instructions.len()))
             .or_else(|| {
@@ -1575,6 +1577,12 @@ impl VbcCodegen {
         }
 
         if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
+            if let Some(output) = task_output
+                && let Some(binding) = self.ctx.lookup_var_mut(name.as_str())
+                && !binding.is_mutable
+            {
+                binding.task_output = Some(output);
+            }
             if let Some(owner) = open_list {
                 // The allocation proves its owner. A generic name rendered from
                 // the constructor cannot supply a caller-owned element type.

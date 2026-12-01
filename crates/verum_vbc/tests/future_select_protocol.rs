@@ -151,6 +151,25 @@ fn keyword_tasks_remain_selectable() {
         41,
     );
 }
+
+#[test]
+fn selected_spawn_returns_its_declared_record_after_binding_the_handle() {
+    run(
+        r#"
+        type Packet is { value: Int };
+        async fn deliver<T>(value: T) -> T { value }
+        async fn receive() -> Packet {
+            let pending = spawn deliver<Packet>(Packet { value: 43 });
+            select { packet = pending.await => packet }
+        }
+        async fn probe() -> Int {
+            let packet = receive().await;
+            packet.value
+        }"#,
+        43,
+    );
+}
+
 #[test]
 fn a_pumped_task_preserves_its_panic_for_await_and_select() {
     for observe in ["handle.await", "select { value = handle.await => value }"] {

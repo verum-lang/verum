@@ -21,6 +21,7 @@ struct Operand {
     owned: bool,
     result: Reg,
     poll: Maybe<PollCall>,
+    output_type: Maybe<crate::types::TypeRef>,
 }
 
 impl VbcCodegen {
@@ -241,13 +242,16 @@ impl VbcCodegen {
                     type_name.as_deref().unwrap_or("an unresolved operand")
                 )));
             };
-            let evaluated = if let Some(call) = &poll {
-                if owned { self.compile_call_operand(inner, Some(&call.future_type))? }
-                else { self.compile_unary(UnOp::RefMut, inner)? }
+            let (evaluated, output_type) = if let Some(call) = &poll {
+                let value = if owned {
+                    self.compile_call_operand(inner, Some(&call.future_type))?
+                } else {
+                    self.compile_unary(UnOp::RefMut, inner)?
+                };
+                (value.or_internal("select future has no value")?, Some(call.output_type.clone()))
             } else {
-                self.compile_expr(inner)?
-            }
-            .or_internal("select future has no value")?;
+                self.compile_task_operand(inner)?
+            };
             self.ctx.emit(Instruction::Mov {
                 dst: future,
                 src: evaluated,
@@ -262,6 +266,7 @@ impl VbcCodegen {
                 owned,
                 result: self.ctx.alloc_temp(),
                 poll,
+                output_type,
             }));
         }
 
@@ -559,8 +564,8 @@ impl VbcCodegen {
             self.ctx.enter_scope();
             if let Some(pattern) = &arm.pattern {
                 let operand = operands[index].as_ref().unwrap();
-                if let Some(call) = &operand.poll {
-                    self.bind_produced_pattern(pattern, operand.result, &call.output_type)?;
+                if let Some(output) = &operand.output_type {
+                    self.bind_produced_pattern(pattern, operand.result, output)?;
                 } else {
                     self.compile_pattern_bind_from_expr(pattern, operand.result, arm.future.as_ref().unwrap())?;
                 }

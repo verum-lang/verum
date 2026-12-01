@@ -79,6 +79,8 @@ pub struct RegisterAllocator {
     type_hints: Vec<(u16, String)>,
     pub(super) value_uses: super::value_uses::ValueUseRecorder,
     pub(super) source_returns: super::formal_parameters::SourceReturnTypes,
+    /// Source output of the most recently emitted Spawn in this function.
+    pub(super) last_spawn_output: Option<(usize, Reg, crate::types::TypeRef)>,
     /// Parameters whose declared by-value call boundary established an owner.
     pub(super) parameter_owners: verum_common::Map<Reg, (verum_common::value_use::BindingId, crate::types::TypeRef)>,
     pub(super) callable_bound_signatures: HashMap<crate::types::TypeParamId, crate::types::TypeRef>,
@@ -129,6 +131,8 @@ pub struct RegisterInfo {
 
     /// An unannotated empty List has a nominal owner but no element yet.
     pub(super) pending_list_element: Option<crate::types::TypeId>,
+    /// Output witnessed by the spawn that initialized this immutable task binding.
+    pub(super) task_output: Option<crate::types::TypeRef>,
 
     /// Scope level where this was defined.
     pub scope_level: usize,
@@ -211,6 +215,7 @@ impl RegisterAllocator {
             type_hints: Vec::new(),
             value_uses: Default::default(),
             source_returns: Default::default(),
+            last_spawn_output: None,
             parameter_owners: Default::default(),
             callable_bound_signatures: HashMap::new(),
             or_pattern_choices: Default::default(),
@@ -247,6 +252,7 @@ impl RegisterAllocator {
                     is_initialized: true,
                     declared_uninit: false,
                     pending_list_element: None,
+                    task_output: None,
                     scope_level: 0,
                     kind: RegisterKind::Parameter,
                     conditional_owner: false,
@@ -306,6 +312,7 @@ impl RegisterAllocator {
                 is_initialized: true,
                 declared_uninit: false,
                 pending_list_element: None,
+                task_output: None,
                 scope_level,
                 kind: RegisterKind::Local,
                 conditional_owner: false,
@@ -366,6 +373,11 @@ impl RegisterAllocator {
         self.next_reg += 1;
         self.peak_usage = self.peak_usage.max(self.next_reg);
         reg
+    }
+
+    /// Reads the task declaration without recording an additional value use.
+    pub(super) fn bound_task_output(&self, name: &str) -> Option<&crate::types::TypeRef> {
+        self.variables.get(name)?.task_output.as_ref()
     }
 
     /// Looks up a variable's register.
@@ -692,6 +704,7 @@ impl RegisterAllocator {
             type_hints: self.type_hints.clone(),
             value_uses: self.value_uses.clone(),
             source_returns: self.source_returns.clone(),
+            last_spawn_output: self.last_spawn_output.clone(),
             parameter_owners: self.parameter_owners.clone(),
             callable_bound_signatures: self.callable_bound_signatures.clone(),
             or_pattern_choices: self.or_pattern_choices.clone(),
@@ -713,6 +726,7 @@ impl RegisterAllocator {
         self.type_hints = snapshot.type_hints.clone();
         self.value_uses = snapshot.value_uses.clone();
         self.source_returns = snapshot.source_returns.clone();
+        self.last_spawn_output = snapshot.last_spawn_output.clone();
         self.parameter_owners.clone_from(&snapshot.parameter_owners);
         self.callable_bound_signatures.clone_from(&snapshot.callable_bound_signatures);
         self.or_pattern_choices.clone_from(&snapshot.or_pattern_choices);
@@ -734,6 +748,7 @@ impl RegisterAllocator {
         self.type_hints.clear();
         self.value_uses = Default::default();
         self.source_returns = Default::default();
+        self.last_spawn_output = None;
         self.parameter_owners.clear();
         self.callable_bound_signatures.clear();
         self.or_pattern_choices.clear();
@@ -775,6 +790,7 @@ pub struct RegisterSnapshot {
     type_hints: Vec<(u16, String)>,
     pub(super) value_uses: super::value_uses::ValueUseRecorder,
     pub(super) source_returns: super::formal_parameters::SourceReturnTypes,
+    pub(super) last_spawn_output: Option<(usize, Reg, crate::types::TypeRef)>,
     /// Parameters whose declared by-value call boundary established an owner.
     pub(super) parameter_owners: verum_common::Map<Reg, (verum_common::value_use::BindingId, crate::types::TypeRef)>,
     pub(super) callable_bound_signatures: HashMap<crate::types::TypeParamId, crate::types::TypeRef>,

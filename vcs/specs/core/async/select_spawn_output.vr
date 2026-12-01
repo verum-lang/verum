@@ -1,0 +1,106 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: async, select, spawn, ownership
+module select_spawn_output;
+
+type Parcel is { units: Int, label: Text };
+
+async fn make_parcel(units: Int, label: Text) -> Parcel {
+    Parcel { units: units, label: label }
+}
+
+async fn deliver<T>(value: T) -> T { value }
+
+async fn try_parcel(ok: Bool) -> Result<Parcel, Text> {
+    if ok { Result.Ok(Parcel { units: 29, label: "ready" }) }
+    else { Result.Err("unavailable") }
+}
+
+async fn direct() -> Parcel {
+    select biased {
+        item = (spawn make_parcel(17, "direct")).await => item,
+    }
+}
+
+async fn lifted() -> Parcel {
+    select biased {
+        item = (spawn { make_parcel(21, "lifted").await }).await => item,
+    }
+}
+
+async fn generic() -> Parcel {
+    select biased {
+        item = (spawn deliver<Parcel>(Parcel { units: 23, label: "generic" })).await => item,
+    }
+}
+
+async fn selected_result(ok: Bool) -> Result<Parcel, Text> {
+    select biased {
+        result = (spawn try_parcel(ok)).await => result,
+    }
+}
+
+async fn named() -> Parcel {
+    let task_value = spawn make_parcel(31, "outer");
+    {
+        let task_value = spawn try_parcel(false);
+        let inner = select biased { item = task_value.await => item, };
+        match inner {
+            Result.Err(label) => {
+                if label != "unavailable" { return Parcel { units: 0, label: "inner" }; }
+            }
+            Result.Ok(_) => { return Parcel { units: 0, label: "inner" }; }
+        }
+    }
+    select biased { item = task_value.await => item, }
+}
+
+async fn probe_producers() -> Int {
+    let a = direct().await;
+    let b = lifted().await;
+    let c = generic().await;
+    let d = named().await;
+    if a.units == 17 && a.label == "direct" && b.units == 21 && b.label == "lifted"
+        && c.units == 23 && c.label == "generic" && d.units == 31 && d.label == "outer" { 1 } else { 0 }
+}
+
+async fn probe_variants() -> Int {
+    let success = match selected_result(true).await {
+        Result.Ok(item) => item.units == 29 && item.label == "ready",
+        Result.Err(_) => false,
+    };
+    let failure = match selected_result(false).await {
+        Result.Err(label) => label == "unavailable",
+        Result.Ok(_) => false,
+    };
+    if success && failure { 1 } else { 0 }
+}
+
+static mut retired: Int = 0;
+type Mark is { id: Int };
+
+implement Drop for Mark {
+    fn drop(&mut self) { unsafe { retired += self.id; } }
+}
+
+async fn acquire(id: Int) -> Mark { Mark { id: id } }
+
+async fn select_mark() -> Mark {
+    select biased { item = (spawn acquire(3)).await => item, }
+}
+
+async fn probe_single_drop() -> Int {
+    unsafe { retired = 0; }
+    {
+        let item = select_mark().await;
+        if item.id != 3 || unsafe { retired } != 0 { return 0; }
+    }
+    if unsafe { retired } == 3 { 1 } else { 0 }
+}
+
+async fn main() -> Int {
+    if probe_producers().await == 1 && probe_variants().await == 1
+        && probe_single_drop().await == 1 { 0 } else { 1 }
+}

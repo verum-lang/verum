@@ -1725,7 +1725,12 @@ impl VbcCodegen {
             } => self.compile_try_recover_finally(expr.span, try_block, recover, finally_block, demand),
 
             // === Async ===
-            ExprKind::Spawn { expr, contexts: _ } => self.compile_spawn(expr),
+            ExprKind::Spawn { expr, contexts: _ } => {
+                let (task, output) = self.compile_spawn(expr)?;
+                let producer = self.ctx.instructions.len() - 1;
+                self.ctx.registers.last_spawn_output = output.map(|ty| (producer, task, ty));
+                Ok(Some(task))
+            }
 
             ExprKind::Inject { type_path } => self.compile_inject(type_path),
 
@@ -26954,9 +26959,10 @@ impl VbcCodegen {
                 .or_internal("Future await has no value")?;
             return self.compile_protocol_future_await(future, poll, owned);
         }
-        let task_reg = self
-            .compile_expr(inner)?
-            .or_internal("await expr has no value")?;
+        let (task_reg, output) = self.compile_task_operand(inner)?;
+        if let Some(output) = output {
+            self.ctx.declared_result_types.insert(span, Some(output));
+        }
 
         // Cooperative yield-point. No-operand opcode; pure
         // side-effect on the scheduler (pumps one ready sibling
@@ -34021,9 +34027,34 @@ impl VbcCodegen {
         Ok(Some(result))
     }
 
-    /// Creates an async task that executes the expression concurrently.
-    /// Returns a task handle (future) that can be awaited.
-    fn compile_spawn(&mut self, expr: &Expr) -> CodegenResult<Option<Reg>> {
+    /// Evaluates a task handle and retains its produced value's declaration.
+    fn compile_task_operand(
+        &mut self,
+        operand: &Expr,
+    ) -> CodegenResult<(Reg, Option<crate::types::TypeRef>)> {
+        let start = self.ctx.instructions.len();
+        let task = self.compile_expr(operand)?.or_internal("task operand has no value")?;
+        let output = self.spawned_task_output(operand, task, start);
+        Ok((task, output))
+    }
+
+    pub(super) fn spawned_task_output(
+        &self,
+        operand: &Expr,
+        task: Reg,
+        start: usize,
+    ) -> Option<crate::types::TypeRef> {
+        if matches!(Self::normalized_place(operand).kind, ExprKind::Spawn { .. }) {
+            let (producer, dst, output) = self.ctx.registers.last_spawn_output.as_ref()?;
+            return (*producer >= start && *dst == task
+                && matches!(self.ctx.instructions.get(*producer), Some(Instruction::Spawn { dst, .. }) if *dst == task))
+                .then(|| output.clone());
+        }
+        self.ctx.registers.bound_task_output(Self::named_place_binding(operand)?).cloned()
+    }
+
+    /// Creates a task and records the output of the selected or lifted function.
+    fn compile_spawn(&mut self, expr: &Expr) -> CodegenResult<(Reg, Option<crate::types::TypeRef>)> {
         // Evaluate direct-call arguments at spawn time. A block executes in a lifted
         // body with its own parameter owners and the creator's lexical witnesses.
         if let ExprKind::Call {
@@ -34078,6 +34109,7 @@ impl VbcCodegen {
                     }, expr.span));
                 }
                 let contexts = self.contextual_call_parameters(&func, type_args, args, None)?;
+                let result_type = self.source_call_result(&func, None, type_args, args, None, 0);
                 self.stage_selected_closure_parameters(&func, args, type_args);
                 // Arguments are evaluated and handed off in the spawning frame.
                 let mut arg_results: Vec<Reg> = Vec::with_capacity(args.len());
@@ -34125,7 +34157,7 @@ impl VbcCodegen {
                     },
                 });
 
-                return Ok(Some(dst));
+                return Ok((dst, result_type));
             } // end !func_name.is_empty()
         }
 
@@ -34282,8 +34314,8 @@ impl VbcCodegen {
                 type_name: crate::types::StringId::EMPTY,
             });
         }
-        if let Some(result_type) = result_type {
-            descriptor.return_type = result_type;
+        if let Some(output) = &result_type {
+            descriptor.return_type = output.clone();
         }
         let vbc_func = crate::module::VbcFunction::new(descriptor, spawn_instructions);
         self.functions.push(vbc_func);
@@ -34320,7 +34352,7 @@ impl VbcCodegen {
                 count: capture_regs.len() as u8,
             },
         });
-        Ok(Some(dst))
+        Ok((dst, result_type))
     }
 
     /// Compiles nursery expression for structured concurrency
