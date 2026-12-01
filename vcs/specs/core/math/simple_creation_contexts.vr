@@ -1,0 +1,22 @@
+// @test: typecheck-pass
+// @tier: 0
+// @level: L2
+// @tags: math, tensor, contexts
+
+module simple_creation_contract;
+mount core.context.random.Random;
+mount core.math.gpu.ComputeDevice;
+mount core.math.nn.Linear;
+mount core.math.simple.{SimpleTensor, arange, eye, full, linear, linear_no_bias, linspace, ones, rand, randn, tensor as from_floats, zeros};
+
+fn zero(shape: &[USize]) -> SimpleTensor using [ComputeDevice] { zeros(shape) }
+fn one(shape: &[USize]) -> SimpleTensor using [ComputeDevice] { ones(shape) }
+fn constant(shape: &[USize]) -> SimpleTensor using [ComputeDevice] { full(shape, 4.5) }
+fn progression() -> SimpleTensor using [ComputeDevice] { arange(1.0, 7.0, 2.0) }
+fn spacing() -> SimpleTensor using [ComputeDevice] { linspace(1.0, 7.0, 4) }
+fn identity() -> SimpleTensor using [ComputeDevice] { eye(3) }
+fn from_values(values: &[Float]) -> SimpleTensor using [ComputeDevice] { from_floats(values) }
+fn normal(shape: &[USize]) -> SimpleTensor using [Random, ComputeDevice] { randn(shape) }
+fn uniform(shape: &[USize]) -> SimpleTensor using [Random, ComputeDevice] { rand(shape) }
+fn with_bias() -> Linear using [Random, ComputeDevice] { linear(3, 5) }
+fn without_bias() -> Linear using [Random, ComputeDevice] { linear_no_bias(3, 5) }

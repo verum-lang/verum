@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E613
+// @expected-error-count: 1
+// @tags: math, tensor, contexts
+
+module simple_missing_random;
+mount core.math.gpu.ComputeDevice;
+mount core.math.simple.{SimpleTensor, randn};
+fn make(shape: &[USize]) -> SimpleTensor using [ComputeDevice] { randn(shape) }

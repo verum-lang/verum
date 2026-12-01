@@ -15,7 +15,7 @@
 //
 
 // - Minimal generics: Most functions work with Float by default
-// - Sensible defaults: Contexts are auto-provided when possible
+// - Explicit device selection for new tensors and random sources for sampling
 // - Convenience over control: Trade some performance for ease of use
 // - Familiar syntax: Similar to NumPy/PyTorch simple APIs
 //
@@ -25,9 +25,11 @@
 
 // ```verum
 // mount core.math.simple.*;
+// mount core.math.gpu.ComputeDevice;
+// mount core.context.random.Random;
 //
 
-// fn main() {
+// fn example() using [Random, ComputeDevice] {
 //  let x = randn(&[1024, 512]); // Random tensor
 //  let y = zeros(&[512, 256]); // Zero tensor
 //  let z = matmul(&x, &y); // Matrix multiply
@@ -63,10 +65,9 @@ mount super.tensor.{
     squeeze as tensor_squeeze,
     unsqueeze as tensor_unsqueeze,
     sum as tensor_sum,
-    mean as tensor_mean,
+    mean as tensor_mean, std_dev,
     max as tensor_max,
     min as tensor_min,
-    add, sub, mul, div, neg,
     tensor_exp, tensor_log, tensor_sqrt, tensor_sin, tensor_cos, tensor_tanh,
     softmax as tensor_softmax,
     cat as tensor_cat,
@@ -92,10 +93,6 @@ mount core.random.deterministic.{RandomKey};
 // which principle 2 — no magic, every dependency explicit — forbids
 // twice over.
 mount core.context.random.{Random};
-// Mounted rather than inherited: the prelude used to publish math's
-// 28 names into every file, which §4ter forbids — the language does
-// not name `sqrt` or Euler's number.
-mount core.math.elementary.{sqrt};
 
 // =============================================================================
 // Convenience Type Alias
@@ -123,30 +120,30 @@ public type Tensor32 is DynTensor<Float32>;
 // ```verum
 // let x = zeros(&[3, 4]); // 3x4 Float tensor
 // ```
-public fn zeros(shape: &[USize]) -> SimpleTensor {
+public fn zeros(shape: &[USize]) -> SimpleTensor using [ComputeDevice] {
     tensor_zeros(shape)
 }
 
 // Create a tensor filled with ones
-public fn ones(shape: &[USize]) -> SimpleTensor {
+public fn ones(shape: &[USize]) -> SimpleTensor using [ComputeDevice] {
     tensor_ones(shape)
 }
 
 // Create a tensor filled with a constant value
-public fn full(shape: &[USize], value: Float) -> SimpleTensor {
+public fn full(shape: &[USize], value: Float) -> SimpleTensor using [ComputeDevice] {
     tensor_full(shape, value)
 }
 
 // Create a tensor with random normal values (mean=0, std=1)
 //
 
-// Uses default Random context (seeded from thread-local RNG)
-public fn randn(shape: &[USize]) -> SimpleTensor using [Random] {
+// Samples through the caller's Random and ComputeDevice contexts.
+public fn randn(shape: &[USize]) -> SimpleTensor using [Random, ComputeDevice] {
     tensor_randn(shape)
 }
 
 // Create a tensor with uniform random values in [0, 1)
-public fn rand(shape: &[USize]) -> SimpleTensor using [Random] {
+public fn rand(shape: &[USize]) -> SimpleTensor using [Random, ComputeDevice] {
     tensor_rand(shape)
 }
 
@@ -157,7 +154,7 @@ public fn rand(shape: &[USize]) -> SimpleTensor using [Random] {
 // ```verum
 // let x = arange(0, 10, 1); // [0, 1, 2, ..., 9]
 // ```
-public fn arange(start: Float, end: Float, step: Float) -> SimpleTensor {
+public fn arange(start: Float, end: Float, step: Float) -> SimpleTensor using [ComputeDevice] {
     tensor_arange(start, end, step)
 }
 
@@ -168,12 +165,12 @@ public fn arange(start: Float, end: Float, step: Float) -> SimpleTensor {
 // ```verum
 // let x = linspace(0.0, 1.0, 11); // [0.0, 0.1, ..., 1.0]
 // ```
-public fn linspace(start: Float, end: Float, n: USize) -> SimpleTensor {
+public fn linspace(start: Float, end: Float, n: USize) -> SimpleTensor using [ComputeDevice] {
     tensor_linspace(start, end, n)
 }
 
 // Create an identity matrix
-public fn eye(n: USize) -> SimpleTensor {
+public fn eye(n: USize) -> SimpleTensor using [ComputeDevice] {
     tensor_eye(n)
 }
 
@@ -182,9 +179,10 @@ public fn eye(n: USize) -> SimpleTensor {
 
 // # Example
 // ```verum
-// let x = tensor(&[1.0, 2.0, 3.0]);
+// mount core.math.simple.{tensor as from_floats};
+// let x = from_floats(&[1.0, 2.0, 3.0]);
 // ```
-public fn tensor(values: &[Float]) -> SimpleTensor {
+public fn tensor(values: &[Float]) -> SimpleTensor using [ComputeDevice] {
     let shape = [values.len()];
     tensor_from_list(values, &shape)
 }
@@ -408,14 +406,14 @@ public fn evaluate<M: Module<SimpleTensor, SimpleTensor>>(
 // let output = layer.forward(&input);
 // ```
 public fn linear(in_features: USize, out_features: USize) -> Linear
-    using [Random]
+    using [Random, ComputeDevice]
 {
     Linear.new(in_features, out_features, true)
 }
 
 // Create a linear layer without bias
 public fn linear_no_bias(in_features: USize, out_features: USize) -> Linear
-    using [Random]
+    using [Random, ComputeDevice]
 {
     Linear.new(in_features, out_features, false)
 }
@@ -566,7 +564,7 @@ public fn info(a: &SimpleTensor) {
         .join(", ");
 
     let mean_val = mean(a);
-    let std_val = sqrt(mean(&sub(&mul(a, a), &full(a.shape(), mean_val * mean_val))));
+    let std_val = std_dev(a);
 
     print(f"SimpleTensor[{shape_str}] dtype={a.dtype()} device={a.device()} mean={mean_val:.4} std={std_val:.4}");
 }
