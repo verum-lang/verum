@@ -1,0 +1,26 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: index out of bounds
+// @description: A negative matrix column cannot read the previous row.
+
+module case.dynamic_negative_column;
+
+mount core.collections.list.List;
+mount core.math.linalg.Matrix;
+
+fn values() -> List<Int> {
+    let mut data: List<Int> = List.with_capacity(4);
+    data.push(10);
+    data.push(11);
+    data.push(20);
+    data.push(21);
+    data
+}
+
+fn probe_column() -> Int {
+    let matrix = Matrix.from_data(values(), 2, 2);
+    matrix.get(1, -1)
+}
+
+fn main() { probe_column(); }

@@ -349,10 +349,18 @@ implement<T: Semiring + Normed<R>, R: RealField> Vector<T> {
 // Matrix Implementation
 // =============================================================================
 
+fn matrix_element_count(rows: Int, cols: Int) -> Int {
+    assert(rows >= 0 && cols >= 0, "matrix dimensions must be nonnegative");
+    match rows.checked_mul(cols) {
+        Maybe.Some(size) => size,
+        Maybe.None => panic("matrix element count exceeds Int"),
+    }
+}
+
 implement<T> Matrix<T> {
     // Create from a list with dimensions
     public fn from_data(data: List<T>, rows: Int, cols: Int) -> Self {
-        assert(data.len() == rows * cols, "data size mismatch");
+        assert(data.len() == matrix_element_count(rows, cols), "data size mismatch");
         Matrix { data, rows, cols }
     }
 
@@ -368,18 +376,23 @@ implement<T> Matrix<T> {
         self.cols
     }
 
+    @inline(always)
+    fn offset(&self, i: Int, j: Int) -> Int {
+        assert(i >= 0 && i < self.rows && j >= 0 && j < self.cols, "index out of bounds");
+        i * self.cols + j
+    }
+
     // Get element at (i, j)
     @inline(always)
     public fn get(&self, i: Int, j: Int) -> T {
-        assert(i < self.rows && j < self.cols, "index out of bounds");
-        self.data[i * self.cols + j]
+        self.data[self.offset(i, j)]
     }
 
     // Set element at (i, j)
     @inline(always)
     public fn set(&mut self, i: Int, j: Int, value: T) {
-        assert(i < self.rows && j < self.cols, "index out of bounds");
-        self.data[i * self.cols + j] = value;
+        let offset = self.offset(i, j);
+        self.data[offset] = value;
     }
 
     // Clone the matrix
@@ -389,7 +402,7 @@ implement<T> Matrix<T> {
 
     // Set row from vector
     public fn set_row(&mut self, i: Int, v: &Vector<T>) {
-        assert(i < self.rows && v.len() == self.cols, "dimension mismatch");
+        assert(i >= 0 && i < self.rows && v.len() == self.cols, "dimension mismatch");
         for j in 0..self.cols {
             self.set(i, j, v.get(j));
         }
@@ -397,7 +410,7 @@ implement<T> Matrix<T> {
 
     // Set column from vector
     public fn set_col(&mut self, j: Int, v: &Vector<T>) {
-        assert(j < self.cols && v.len() == self.rows, "dimension mismatch");
+        assert(j >= 0 && j < self.cols && v.len() == self.rows, "dimension mismatch");
         for i in 0..self.rows {
             self.set(i, j, v.get(i));
         }
@@ -405,6 +418,7 @@ implement<T> Matrix<T> {
 
     // Swap rows i and j
     public fn swap_rows(&mut self, i: Int, j: Int) {
+        assert(i >= 0 && i < self.rows && j >= 0 && j < self.rows, "row index out of bounds");
         if i == j { return; }
         for k in 0..self.cols {
             let tmp = self.get(i, k);
@@ -418,7 +432,7 @@ implement<T> Matrix<T> {
 implement<T: Semiring> Matrix<T> {
     // Create a zero matrix
     public fn zeros(rows: Int, cols: Int) -> Self {
-        let size = rows * cols;
+        let size = matrix_element_count(rows, cols);
         let data = List.with_capacity(size);
         for _ in 0..size {
             data.push(T.zero());
@@ -458,7 +472,7 @@ implement<T: Semiring> Matrix<T> {
 
     // Get row as vector
     public fn row(&self, i: Int) -> Vector<T> {
-        assert(i < self.rows, "row index out of bounds");
+        assert(i >= 0 && i < self.rows, "row index out of bounds");
         let mut v = Vector.zeros(self.cols);
         for j in 0..self.cols {
             v.set(j, self.get(i, j));
@@ -468,7 +482,7 @@ implement<T: Semiring> Matrix<T> {
 
     // Get column as vector
     public fn col(&self, j: Int) -> Vector<T> {
-        assert(j < self.cols, "column index out of bounds");
+        assert(j >= 0 && j < self.cols, "column index out of bounds");
         let mut v = Vector.zeros(self.rows);
         for i in 0..self.rows {
             v.set(i, self.get(i, j));

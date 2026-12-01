@@ -1,0 +1,32 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @description: Checks stay on their own axes and allow zero-sized rectangles.
+
+module case.dynamic_coordinates;
+
+mount core.collections.list.List;
+mount core.math.linalg.Matrix;
+
+fn values() -> List<Int> {
+    let mut data: List<Int> = List.with_capacity(4);
+    data.push(10);
+    data.push(11);
+    data.push(20);
+    data.push(21);
+    data
+}
+
+fn probe_coordinates() -> Int {
+    let mut matrix = Matrix.from_data(values(), 2, 2);
+    matrix.set(1, 0, 73);
+    let empty = Matrix.from_data(List<Int>.new(), 0, 3);
+    if matrix.get(1, 0) == 73 && matrix.get(0, 1) == 11 && empty.rows() == 0 && empty.cols() == 3 {
+        73
+    } else {
+        -1
+    }
+}
+
+fn main() { assert(probe_coordinates() == 73); }

@@ -1,0 +1,17 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: matrix element count exceeds Int
+// @description: A matrix whose element count overflows Int is rejected.
+
+module case.dynamic_size_overflow;
+
+mount core.collections.list.List;
+mount core.math.linalg.Matrix;
+
+fn probe_shape() -> Int {
+    let matrix = Matrix.from_data(List<Int>.new(), 4294967296, 4294967296);
+    matrix.rows()
+}
+
+fn main() { probe_shape(); }
