@@ -1,0 +1,25 @@
+// @test: run
+// @tier: all
+// @level: L2
+// @expected-exit: 0
+module glob_components;
+mount core.base.glob.{compile_with, matches};
+
+fn probe_globstar() -> Int {
+    if !matches("東京/**", "東京/a/b") || !matches("**", "x") || !matches("**", "") { return 2; }
+    if matches("**/file", "profile") || matches("a/**/b", "a/ab") { return 3; }
+    if !matches("**/file", "file") || !matches("**/file", "dir/sub/file") { return 4; }
+    if !matches("a/**/b", "a/b") || !matches("a/**/b", "a/x/y/b") { return 5; }
+    if !matches("a**b", "a/x/b") || matches("a*b", "a/x/b") { return 6; }
+    1
+}
+
+fn probe_class_and_case() -> Int {
+    let p = match compile_with("src/**/[a-z]?*.TXT", false) { Result.Ok(value) => value, Result.Err(_) => return 2 };
+    if !p.matches_path("SRC/sub/Ab.TXT") || p.matches_path("src/9b.txt") { return 3; }
+    if matches("[!a]", "/") || !matches("[!a]", "b") || matches("?", "東") { return 4; }
+    if !matches("a\\*b", "a*b") || matches("a\\*b", "axxb") { return 5; }
+    1
+}
+
+fn main() { assert(probe_globstar() == 1); assert(probe_class_and_case() == 1); }
