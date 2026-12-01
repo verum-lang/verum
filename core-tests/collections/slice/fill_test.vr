@@ -1,0 +1,38 @@
+mount core.base.protocols.{Clone, Drop};
+mount core.collections.slice.*;
+
+static mut DROPPED: Int = 0;
+type affine Seed is { value: Int };
+implement Clone for Seed { fn clone(&self) -> Seed { Seed { value: self.value } } }
+implement Drop for Seed { fn drop(&mut self) { unsafe { DROPPED += self.value; } } }
+
+@test
+fn fill_clones_the_donor_and_disposes_the_replaced_elements() {
+    unsafe { DROPPED = 0; }
+    {
+        let mut rows: List<Seed> = [];
+        rows.push(Seed { value: 1 });
+        rows.push(Seed { value: 2 });
+        let seed = Seed { value: 8 };
+        rows.as_mut_slice().fill(&seed);
+        assert_eq(rows[0].value, 8);
+        assert_eq(rows[1].value, 8);
+        assert_eq(unsafe { DROPPED }, 3);
+    }
+    assert_eq(unsafe { DROPPED }, 27);
+}
+
+@test
+fn copy_from_and_copy_from_slice_copy_each_element() {
+    let mut values: List<Int> = [0, 0, 0];
+    values.as_mut_slice().fill(42);
+    assert_eq(values[0], 42);
+    assert_eq(values[2], 42);
+    let source: List<Int> = [2, 5, 6];
+    values.as_mut_slice().copy_from(source.as_slice());
+    assert_eq(values[1], 5);
+    values.as_mut_slice().fill(&0);
+    values.as_mut_slice().copy_from_slice(source.as_slice());
+    assert_eq(values[0], 2);
+    assert_eq(values[2], 6);
+}
