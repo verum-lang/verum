@@ -1,27 +1,8 @@
 // =============================================================================
 // shell/pipeline.vr — Typed pipeline builder
 // =============================================================================
-// Layer: 5 (Shell)
-// Dependencies: shell.{exec, result, context, transducer}, io.process
-// =============================================================================
-//
-
-// `Pipeline<A, B>` is a typed sequence of stages that transform a stream
-// of `A` into a stream of `B`. Stages can be:
-//  * `Command(text)` — feed previous stdout into a shell command
-//  * `Map(fn(Text) -> Text)` — pure line-level transformation
-//  * `Filter(fn(&Text) -> Bool)` — pure predicate
-//  * `Parse(fn(Text) -> JsonValue)` — structured projection
-//
-
-// Internally, command stages connect via kernel pipes (zero-copy when both
-// endpoints are real processes). Map / Filter / Parse stages run on the
-// caller's thread fold via the transducer engine. The hybrid model keeps
-// large data movement in the kernel while exposing fast, allocation-free
-// per-line transforms in Verum.
-//
-
-// =============================================================================
+// Command stages form a shell pipeline. Line stages transform its captured
+// stdout in their declared order.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -31,17 +12,15 @@
 module core.shell.pipeline;
 
 mount core.{Maybe, Result, List, Text};
-mount core.base.protocols.{Display, Debug, Clone};
-mount core.io.process.{Command, Child, ExitStatus, Stdio};
-mount core.time.instant.{Instant};
-mount core.time.duration.{Duration};
-mount core.shell.context.{ShellContext};
-mount core.shell.exec.{};
-mount core.shell.escape.{Escaper, ShellEscape};
+mount core.base.protocols.Clone;
+mount core.io.process.ExitStatus;
+mount core.time.instant.Instant;
+mount core.time.duration.Duration;
+mount core.shell.exec.sh_check;
 mount core.shell.result.{ShellResult, ShellError};
-mount core.base.iterator.{Transducer, Reducer};
+mount core.base.iterator.Transducer;
 mount core.shell.transducer.{
-    mapping, filtering, taking, dropping, compose, identity, transduce_list, list_appender,
+    mapping, filtering, taking, dropping, compose as compose_lines, transduce_list,
 };
 
 // =============================================================================
@@ -71,7 +50,20 @@ implement Clone for PipelineStage {
             Filter(f)     => Filter(*f),
             Take(n)       => Take(*n),
             Drop(n)       => Drop(*n),
-            Transduce(_t) => Transduce(identity()),  // shared rank-2 closure not deeply cloneable
+            Transduce(t)  => Transduce(*t),
+        }
+    }
+}
+
+implement PipelineStage {
+    fn into_line_transform(self) -> Maybe<Transducer<Text, Text>> {
+        match self {
+            Command(_)   => Maybe.None,
+            Map(f)       => Maybe.Some(mapping(f)),
+            Filter(f)    => Maybe.Some(filtering(f)),
+            Take(n)      => Maybe.Some(taking(n)),
+            Drop(n)      => Maybe.Some(dropping(n)),
+            Transduce(t) => Maybe.Some(t),
         }
     }
 }
@@ -82,11 +74,6 @@ implement Clone for PipelineStage {
 
 public type Pipeline<A, B> is {
     stages: List<PipelineStage>,
-    /// Initial input parser (from raw bytes / first stage stdout into `A`).
-    /// Default: Text from stdout (lossy UTF-8). Phantom in this generic
-    /// pre-substitution form; concrete callers swap as needed.
-    /// Output parser (from final stage stdout into `B`).
-    /// Default: trimmed Text.
 }
 
 implement<A, B> Pipeline<A, B> {
@@ -128,90 +115,62 @@ implement<A, B> Pipeline<A, B> {
     /// Number of stages. Useful for diagnostics.
     public fn len(&self) -> Int { self.stages.len() as Int }
 
-    /// Run the pipeline. Returns the final `ShellResult` after all stages
-    /// have been applied. In the current Verum runtime, command stages
-    /// are connected via kernel pipes; transducer stages are applied to
-    /// the captured stdout of the most recent command.
-    public async fn run(&self) -> Result<ShellResult, ShellError>
-
-    {
-        let ctx = ShellContext.default();
+    /// Connect the commands with shell pipes, then apply the line stages to
+    /// their stdout. Command-only pipelines preserve the original bytes.
+    public async fn run(&self) -> Result<ShellResult, ShellError> {
         if self.stages.is_empty() {
             return Result.Err(ShellError.SpawnFailed {
-                command: "<empty pipeline>".into(),
-                reason:  "pipeline has no stages".into(),
+                command: "<empty pipeline>",
+                reason: "pipeline has no stages",
             });
         }
         let start = Instant.now();
 
-        // Composite shell command: chain consecutive Command stages with a
-        // single shell invocation using a bash-style `|`. This delegates the
-        // pipe creation to the shell, which is optimal for raw byte
-        // throughput. Non-Command stages are applied as transducers on the
-        // result.
-
         let mut composite = Text.new();
         let mut had_cmd = false;
-        let mut transducer: Transducer<Text, Text> = identity();
+        let mut transducer: Maybe<Transducer<Text, Text>> = Maybe.None;
 
         for stage in self.stages.iter() {
-            match stage {
-                Command(c) => {
-                    if had_cmd { composite.push_str(" | "); }
-                    composite.push_str(c);
-                    had_cmd = true;
-                }
-                Map(f)        => transducer = compose(transducer, mapping(*f)),
-                Filter(f)     => transducer = compose(transducer, filtering(*f)),
-                Take(n)       => transducer = compose(transducer, taking(*n)),
-                // Drop(n) skips the first n lines of the post-shell
-                // stream; pre-fix this composed `taking(0)` (a
-                // placeholder), which made `Drop` silently DROP
-                // EVERYTHING rather than skip n. The `dropping`
-                // transducer was already in core.shell.transducer
-                // but the import + dispatch site never picked it up.
-                Drop(n)       => transducer = compose(transducer, dropping(*n)),
-                Transduce(t)  => transducer = compose(transducer, t.clone()),
+            if let PipelineStage.Command(c) = stage {
+                if had_cmd { composite.push_str(" | "); }
+                composite.push_str(c);
+                had_cmd = true;
+            } else if let Maybe.Some(next) = stage.clone().into_line_transform() {
+                transducer = Maybe.Some(match transducer {
+                    Maybe.Some(previous) => compose_lines(previous, next),
+                    Maybe.None => next,
+                });
             }
         }
 
-        // Run the shell stage (if any)
-        let raw = if had_cmd {
-            core.shell.exec.sh_check(&composite).await?
+        let raw: ShellResult = if had_cmd {
+            sh_check(&composite).await?
         } else {
-            // No shell stages: synthesise an empty result for transducer-only
-            // pipelines (rare — usually used as `Pipeline.new().with_command(...).run()`).
             ShellResult.new(
                 ExitStatus.from_exit_code(0),
                 [], [],
-                "<no command stage>".into(),
+                "<no command stage>",
                 Duration.from_millis(0),
             )
         };
 
-        // Apply transducer over lines
-        let lines: List<Text> = raw.lines();
-        let transformed: List<Text> = transduce_list(lines, transducer);
+        let transformed: List<Text> = match transducer {
+            Maybe.Some(transform) => transduce_list(raw.lines(), transform),
+            Maybe.None => return Result.Ok(raw),
+        };
 
-        // Re-encode as bytes
         let mut bytes: List<Byte> = [];
         for (i, line) in transformed.iter().enumerate() {
             if i > 0 { bytes.push('\n' as Byte); }
             for b in line.clone().into_bytes().iter() { bytes.push(*b); }
         }
 
-        Result.Ok(ShellResult.new(
-            raw.status,
-            bytes,
-            raw.stderr_bytes.clone(),
-            composite,
-            start.elapsed(),
-        ))
+        Result.Ok(raw.with_pipeline_output(bytes, composite, start.elapsed()))
     }
 }
 
 // =============================================================================
-// Convenience constructor: `pipeline().command(...).filter(...).run()`
+// Convenience constructor for `pipeline().with_command(...).with_filter(...).run()`.
 // =============================================================================
 
 public fn pipeline() -> Pipeline<Text, Text> {

@@ -1,0 +1,48 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @expected-exit: 0
+module pipeline_callbacks;
+
+mount core.base.protocols.Clone;
+mount core.shell.pipeline.{PipelineStage, pipeline};
+
+fn decorate(_line: Text) -> Text { "marked" }
+fn is_long(line: &Text) -> Bool { line.len() > 5 }
+
+fn map_line(stage: &PipelineStage, line: Text) -> Text {
+    match stage {
+        PipelineStage.Map(callback) => (*callback)(line),
+        _ => "wrong stage",
+    }
+}
+
+fn keep_line(stage: &PipelineStage, line: &Text) -> Bool {
+    match stage {
+        PipelineStage.Filter(callback) => (*callback)(line),
+        _ => false,
+    }
+}
+
+fn probe_copied_stages() -> Int {
+    let mapper = PipelineStage.Map(decorate);
+    let copy = mapper.clone();
+    if map_line(&mapper, "first") != "marked" || map_line(&copy, "second") != "marked" {
+        return 2;
+    }
+    let filter = PipelineStage.Filter(is_long);
+    let other = filter.clone();
+    if keep_line(&filter, &"no") || !keep_line(&other, &"enough") { return 3; }
+    1
+}
+
+fn probe_builder() -> Int {
+    let stages = pipeline().with_command("printf a").with_map(decorate)
+        .with_filter(is_long).with_take(4).with_drop(1);
+    if stages.len() == 5 { 1 } else { 2 }
+}
+
+fn main() {
+    assert(probe_copied_stages() == 1);
+    assert(probe_builder() == 1);
+}

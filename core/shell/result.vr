@@ -123,6 +123,15 @@ implement ShellResult {
     /// Underlying command string as dispatched. Intended for diagnostics.
     public fn command_text(&self) -> &Text { &self.command }
 
+    pub(in core.shell) fn with_pipeline_output(
+        mut self, stdout: List<Byte>, command: Text, duration: Duration,
+    ) -> Self {
+        self.stdout_bytes = stdout;
+        self.command = command;
+        self.duration = duration;
+        self
+    }
+
     // ── Convert to error if non-zero exit ────────────────────────────────────
 
     /// Returns `Result.Ok(self)` if the process exited successfully, otherwise
