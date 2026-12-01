@@ -190,3 +190,67 @@ fn shared_storage_without_counter_write_permission_stays_read_only() {
             || error.contains("cannot write through a shared reference")), "{operation}: {refused:?}");
     }
 }
+
+#[test]
+fn retaining_a_nested_field_preserves_the_returned_handle_contents() {
+    let declarations = r#"
+        type Counter is { count: UInt32 };
+        type Handle<T> is { backing: &unsafe mut Counter, payload: T };
+        type Packet<T> is { handle: Handle<T> };
+        type Source is { packet: Packet<&Int> };
+        implement<T> Handle<T> {
+            fn retain(&self) -> Handle<T> {
+                let backing = self.backing;
+                unsafe { @intrinsic("retain_copy", self, &mut (*backing).count) }
+            }
+        }
+        implement Source {
+            fn issue(&self) -> Packet<&Int> { Packet { handle: self.packet.handle.retain() } }
+        }
+    "#;
+    let valid = format!("{declarations} {}", r#"
+        fn receive(input: &Int, backing: &unsafe mut Counter) -> Packet<&Int> {
+            let source = Source { packet: Packet { handle: Handle { backing: backing, payload: input } } };
+            source.issue()
+        }
+    "#);
+    let received = errors(&valid);
+    assert!(received.is_empty(), "{received:?}");
+
+    let dangling = valid.replace("let source = Source", "let short = 7; let source = Source")
+        .replace("payload: input", "payload: &short");
+    let rejected = errors(&dangling);
+    assert!(rejected.iter().any(|e| e.contains("DanglingReference") && e.contains("short")), "{rejected:?}");
+}
+
+#[test]
+fn a_selected_record_getter_preserves_the_source_when_its_handle_is_consumed() {
+    let declarations = r#"
+        type Counter is { count: UInt32 };
+        type Permit is { counter: &unsafe mut Counter };
+        type Ticket is { permit: Permit };
+        type Factory is { ticket: Ticket };
+        implement Permit {
+            fn retain(&self) -> Permit {
+                let counter = self.counter;
+                unsafe { @intrinsic("retain_copy", self, &mut (*counter).count) }
+            }
+        }
+        implement Factory {
+            fn issue(&self) -> Ticket { Ticket { permit: self.ticket.permit.retain() } }
+        }
+        fn factory() -> Factory;
+        fn receive(transfer: Ticket);
+        fn check() {
+            let source = factory();
+            receive(source.issue());
+            receive(source.issue());
+        }
+    "#;
+    let accepted = errors(declarations);
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let opaque = declarations.replace("self.ticket.permit.retain()", "opaque(&self.ticket.permit)")
+        .replace("fn factory()", "fn opaque(input: &Permit) -> Permit; fn factory()");
+    let rejected = errors(&opaque);
+    assert!(rejected.iter().any(|e| e.contains("cannot establish the lifetime") && e.contains("source")), "{rejected:?}");
+}

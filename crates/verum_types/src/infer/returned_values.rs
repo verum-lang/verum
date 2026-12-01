@@ -10,6 +10,12 @@ use verum_common::{List, Map, Set, Shared, Text};
 
 const MAX_RETURNED_VALUE_STEPS: usize = 4096;
 
+#[derive(Clone, Copy, PartialEq)]
+enum ReceiverProjection {
+    Address,
+    RetainedValue,
+}
+
 struct ScalarCallProof {
     parameters: List<Type>,
     receiver: Option<Type>,
@@ -971,7 +977,13 @@ impl TypeChecker {
     /// Compose pure accessor bodies on borrowed receivers. Every hop checks
     /// the selected call signature against the actual inline field type.
     /// No detached structural type or method spelling identifies a place.
-    fn forwarded_receiver_field(&self, mut span: verum_ast::Span) -> Option<List<Text>> {
+    fn forwarded_receiver_field(
+        &mut self,
+        mut span: verum_ast::Span,
+        projection: ReceiverProjection,
+    ) -> Option<List<Text>> {
+        let checking_evidence = self.source_type_registration.checking_callable_evidence;
+        let registry = self.module_registry.clone();
         let mut seen = Set::new();
         let mut fields = List::new();
         let mut budget = MAX_RETURNED_VALUE_STEPS;
@@ -981,10 +993,10 @@ impl TypeChecker {
             if !seen.insert(span) {
                 return None;
             }
-            let checker = provider.as_ref().unwrap_or(self);
-            let body = checker.type_registry.returned_value(span)?;
+            let checker = provider.as_mut().unwrap_or(&mut *self);
+            let body = checker.type_registry.returned_value(span)?.clone();
             budget = budget.checked_sub(body.nodes.len().max(1))?;
-            if !body.locals.is_empty() || !body.writes.is_empty() {
+            if !body.writes.is_empty() {
                 return None;
             }
             let Type::Function {
@@ -992,43 +1004,114 @@ impl TypeChecker {
                 contexts,
                 return_type,
                 ..
-            } = checker.type_registry.lookup_call_target(span)?
+            } = checker.type_registry.lookup_call_target(span)?.clone()
             else {
                 return None;
             };
             if !params.is_empty() || contexts.as_ref().is_some_and(|scope| !scope.is_empty()) {
                 return None;
             }
-            let receiver = checker.type_registry.declared_receiver(span)?;
-            let Type::Reference {
-                mutable,
-                inner: result,
-            } = checker.place_reference_head(return_type, span).ok()?
-            else {
-                return None;
-            };
-            if body.nodes.iter().enumerate().any(|(i, node)| {
-                i != body.result
-                    && !matches!(
-                        node,
-                        ReturnedValueNode::Receiver | ReturnedValueNode::Field { .. }
-                    )
-            }) {
+            let receiver = checker.type_registry.declared_receiver(span)?.clone();
+            let mut returned = checker.unifier.apply(&return_type);
+            if projection == ReceiverProjection::Address
+                && !matches!(
+                    checker.place_reference_head(&returned, span).ok()?,
+                    Type::Reference { .. }
+                )
+            {
                 return None;
             }
-            match body.nodes.get(body.result)? {
+            let mut tail_index = body.result;
+            let mut wraps = false;
+            if projection == ReceiverProjection::RetainedValue {
+                if !matches!(
+                    checker.place_reference_head(&receiver, span).ok()?,
+                    Type::Reference { mutable: false, .. }
+                ) || checker.reference_mode(&returned, span).ok()?.is_some()
+                {
+                    return None;
+                }
+                if let ReturnedValueNode::RetainedCopy { handle, .. } =
+                    body.nodes.get(tail_index)?
+                {
+                    if !matches!(body.nodes.get(*handle)?, ReturnedValueNode::Receiver)
+                        || body.nodes.iter().enumerate().any(|(index, node)| {
+                            index != tail_index
+                                && !matches!(
+                                    node,
+                                    ReturnedValueNode::Receiver | ReturnedValueNode::Field { .. }
+                                )
+                        })
+                    {
+                        return None;
+                    }
+                    // This is the selected retain intrinsic. Validate the handle, the
+                    // counter path, and the cleanup of every local in its real body.
+                    let facts = checker.returned_body_types(
+                        &body,
+                        &params,
+                        Some(&receiver),
+                        Some(&returned),
+                        span,
+                    )?;
+                    if !body.locals.iter().all(|index| {
+                        facts
+                            .nodes
+                            .get(*index)
+                            .is_some_and(|ty| checker.return_value_has_trivial_cleanup(ty))
+                    }) {
+                        return None;
+                    }
+                    return Some(fields);
+                }
+                if let ReturnedValueNode::Record { owner, fields } = body.nodes.get(tail_index)? {
+                    let [(field, value)] = fields.as_slice() else {
+                        return None;
+                    };
+                    let declared = checker.resolve_to_record_type(&returned)?;
+                    if checker.conversion_nominal_head(&returned)?.0 != *owner
+                        || declared.len() != 1
+                        || *value >= tail_index
+                    {
+                        return None;
+                    }
+                    returned = declared.get(field)?.clone();
+                    tail_index = *value;
+                    wraps = true;
+                }
+            }
+            if !body.locals.is_empty()
+                || body.nodes.iter().enumerate().any(|(i, node)| {
+                    i != tail_index
+                        && !(wraps && i == body.result)
+                        && !matches!(
+                            node,
+                            ReturnedValueNode::Receiver | ReturnedValueNode::Field { .. }
+                        )
+                })
+            {
+                return None;
+            }
+            match body.nodes.get(tail_index)? {
                 ReturnedValueNode::BorrowedField {
                     input,
                     fields: tail,
                     mutable: borrowed,
-                } => {
+                } if projection == ReceiverProjection::Address => {
+                    let Type::Reference {
+                        mutable,
+                        inner: result,
+                    } = checker.place_reference_head(&returned, span).ok()?
+                    else {
+                        return None;
+                    };
                     if borrowed != &mutable
                         || !matches!(body.nodes.get(*input)?, ReturnedValueNode::Receiver)
                     {
                         return None;
                     }
                     let target =
-                        checker.borrowed_input_field_type(receiver, mutable, tail, span)?;
+                        checker.borrowed_input_field_type(&receiver, mutable, tail, span)?;
                     if checker.reference_mode(&target, span).ok()?.is_some() || target != *result {
                         return None;
                     }
@@ -1054,19 +1137,23 @@ impl TypeChecker {
                         return None;
                     }
                     path.reverse();
+                    if projection == ReceiverProjection::RetainedValue
+                        && path.len() + 2 + usize::from(wraps) != body.nodes.len()
+                    {
+                        return None;
+                    }
                     let projected =
-                        checker.borrowed_input_field_type(receiver, false, &path, span)?;
+                        checker.borrowed_input_field_type(&receiver, false, &path, span)?;
                     let Type::Reference {
                         mutable: writable, ..
-                    } = checker.place_reference_head(receiver, span).ok()?
+                    } = checker.place_reference_head(&receiver, span).ok()?
                     else {
                         return None;
                     };
-                    let returned = checker.unifier.apply(return_type);
                     if checker.type_registry.declared_receiver(next).is_none() {
                         // Inference variables are local to their checker. A
                         // call-site type crossing this boundary must be closed.
-                        if self.source_type_registration.checking_callable_evidence
+                        if checking_evidence
                             || [&projected, &returned].into_iter().any(|ty| {
                                 ty.contains_type(|part| {
                                     matches!(
@@ -1084,14 +1171,12 @@ impl TypeChecker {
                             return None;
                         }
                         let graph = graph.get_or_insert_with(|| {
-                            Shared::new(parking_lot::RwLock::new(
-                                self.module_registry.read().clone(),
-                            ))
+                            Shared::new(parking_lot::RwLock::new(registry.read().clone()))
                         });
                         provider =
                             Some(checker.checked_projection_owner(span, graph, &mut budget)?);
                     }
-                    let checker = provider.as_ref().unwrap_or(self);
+                    let checker = provider.as_mut().unwrap_or(&mut *self);
                     let nested = checker.type_registry.declared_receiver(next)?;
                     let Type::Reference {
                         mutable: needed,
@@ -1126,7 +1211,7 @@ impl TypeChecker {
         span: verum_ast::Span,
         receiver: &Expr,
     ) -> Option<RecordReceiver> {
-        let fields = self.forwarded_receiver_field(span)?;
+        let fields = self.forwarded_receiver_field(span, ReceiverProjection::Address)?;
         let declared = self.type_registry.declared_receiver(span)?.clone();
         let origins = self.closed_call_input_origins(receiver, &declared, CallInputUse::Observed)?;
         let [origin] = origins.as_slice() else {
@@ -1168,6 +1253,28 @@ impl TypeChecker {
             return Some(List::from_single(place));
         }
         let declared_receiver = self.type_registry.declared_receiver(span).cloned();
+        if args.is_empty()
+            && !self.source_type_registration.checking_callable_evidence
+            && matches!(
+                derivation.nodes.get(derivation.result)?,
+                ReturnedValueNode::SelectedCall { .. } | ReturnedValueNode::Record { .. }
+            )
+            && let (Some(receiver), Some(declared)) = (receiver, declared_receiver.as_ref())
+            && let Some(fields) =
+                self.forwarded_receiver_field(span, ReceiverProjection::RetainedValue)
+        {
+            // The new handle owns its share of the selected field. Only loans
+            // inside that field travel with the result, including external loans.
+            let handle = self.borrowed_input_field_type(declared, false, &fields, span)?;
+            let mut places =
+                self.closed_call_input_origins(receiver, declared, CallInputUse::Observed)?;
+            for place in &mut places {
+                place.fields.extend(fields.iter().cloned());
+            }
+            return self
+                .read_value_origins(Type::reference(false, handle), places, span, true)
+                .map(|(_, contents)| contents);
+        }
         let Some(facts) = self.returned_body_types(
             &derivation,
             &params,
