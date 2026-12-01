@@ -17,10 +17,9 @@ fn law_trie_empty_invariants() {
 @test
 fn law_trie_empty_get_always_none() {
     let t: Trie<Int> = Trie.new();
-    let keys: List<[Byte; 1]> = [[1], [2], [3], [4]];
-    let mut i = 0;
-    while i < keys.len() {
-        let k = keys[i];
+    let mut i = 1;
+    while i <= 4 {
+        let k: [Byte; 1] = [i as Byte];
         let v: Maybe<Int> = t.get(&k);
         assert(v is None);
         i = i + 1;

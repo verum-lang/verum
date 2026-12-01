@@ -5,10 +5,6 @@
 // Tests for `core.collections.trie` — `Trie<V>`, prefix tree
 // (Map<&Text, V>-shaped) with O(|key|) access.  Keys are byte slices.
 //
-// Architectural caveat: `Trie.remove` dispatches `Map.get_mut` which
-// fails with the wrapper-iter / Map-method dispatch defect class
-// (see regression_test.vr §A).  This file covers only the empty-
-// state surface that doesn't traverse Map's mutator path.
 // =============================================================================
 
 mount core.prelude.*;
