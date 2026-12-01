@@ -823,6 +823,10 @@ public(in core) type affine SerializedReceiver<T> is { receiver: Receiver<T> };
 implement<T> SerializedReceiver<T> {
     public(in core) fn new(receiver: Receiver<T>) -> SerializedReceiver<T> { SerializedReceiver { receiver } }
 
+    public(in core) fn try_recv(&self) -> Result<T, TryRecvError> {
+        self.receiver.inner.get().try_take()
+    }
+
     public(in core) fn recv(&self) -> SerializedRecvFut<T> {
         SerializedRecvFut { inner: self.receiver.inner.clone(), ticket: Shared.new(AtomicBool.new(false)) }
     }
