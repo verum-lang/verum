@@ -11,44 +11,15 @@ module core.database.sqlite.native.hooks_api.callback_registry;
 // Layer: 7
 // Spec: SQLite C API §19.5
 //
-// Industrial-grade improvement over the opaque-handle approach
-// (`hooks_api/registration.vr`): this registry holds typed Verum
-// callbacks (`Heap<dyn CommitHook>` etc.) so in-process clients
-// (tests, drivers, audit layers) can register native Verum
-// closures and have them invoked by the dispatcher WITHOUT waiting
-// on FFI handle resolution.
-//
-// Architecture:
-//
-//   * `HookCallbacks` — single struct with one `Maybe<Heap<dyn
-//     ProtocolName>>` slot per hook kind.  Maybe.None = no in-process
-//     callback registered (dispatcher then consults the FFI
-//     opaque-handle registry as fallback).
-//   * `set_*_callback(reg, h)` — install / replace.
-//   * `clear_*_callback(reg)` — uninstall.
-//   * `has_*_callback(reg) -> Bool` — fast presence check (used
-//     by fire_*_hook hot path to skip dispatch when no callback).
-//
-// The dispatcher (`hooks_api.dispatcher.fire_*_hook`) accepts a
-// `&mut HookCallbacks` parameter; when a typed callback is
-// installed it invokes it directly (zero FFI cost) and uses the
-// returned typed decision.  Falls back to the FFI opaque-handle
-// path when no Verum callback is registered.
-//
-// Concurrency: HookCallbacks is owned by SqliteNativeConnection (single-writer
-// per connection — same model as the legacy HookRegistration
-// surface).  Safe for direct mutation through `&mut` references.
-// =============================================================================
+// Each connection owns one registry. Installing a callback replaces its
+// predecessor. Clearing a slot restores the default for that operation.
 
-mount collections.{List, Map};
-mount base.{Result, Ok, Err, Text, Maybe};
+mount collections.List;
+mount base.{Text, Maybe};
 mount core.database.sqlite.native.ext.hooks.{
     CommitHook, RollbackHook, UpdateHook, PreUpdateHook,
     AuthorizerHook, BusyHandler, ProgressHandler, TraceHook,
-    CommitDecision, CdAllow, CdAbort,
-    AuthDecision, AdAllow, AdDeny, AdIgnore,
-    AuthAction, UpdateOp, UoInsert, UoUpdate, UoDelete,
-    TraceEvent, TeStmt, TeProfile, TeRow, TeClose,
+    CommitDecision, CdAllow, AuthDecision, AdAllow, AuthAction, UpdateOp, TraceEvent,
 };
 mount core.database.sqlite.native.l4_vdbe.register.Register;
 
@@ -154,25 +125,25 @@ public fn clear_trace_callback(r: &mut HookCallbacks)      { r.trace = Maybe.Non
 /// Invoke the commit callback if installed.  Returns the typed
 /// decision (Allow when no callback registered).  Used by the
 /// actor's commit path to decide whether to roll back.
-public fn invoke_commit(r: &mut HookCallbacks) -> CommitDecision {
+public fn fire_commit_hook(r: &mut HookCallbacks) -> CommitDecision {
     match &mut r.commit {
         Maybe.Some(h) => (&mut **h).on_commit(),
         Maybe.None    => CdAllow,
     }
 }
 
-public fn invoke_rollback(r: &mut HookCallbacks) {
+public fn fire_rollback_hook(r: &mut HookCallbacks) {
     match &mut r.rollback {
         Maybe.Some(h) => (&mut **h).on_rollback(),
         Maybe.None    => {}
     }
 }
 
-public fn invoke_update(
+public fn fire_update_hook(
     r: &mut HookCallbacks,
     op: UpdateOp,
-    db: &Text,
-    table: &Text,
+    db: Text,
+    table: Text,
     rowid: Int64,
 ) {
     match &mut r.update {
@@ -181,7 +152,7 @@ public fn invoke_update(
     }
 }
 
-public fn invoke_pre_update(
+public fn fire_pre_update_hook(
     r: &mut HookCallbacks,
     op: UpdateOp,
     db: &Text,
@@ -195,7 +166,7 @@ public fn invoke_pre_update(
     }
 }
 
-public fn invoke_authorizer(
+public fn fire_authorizer(
     r: &mut HookCallbacks,
     action: &AuthAction,
 ) -> AuthDecision {
@@ -208,7 +179,7 @@ public fn invoke_authorizer(
 /// Invoke the busy handler.  Returns `true` when the caller
 /// should retry the operation; `false` to surface SQLITE_BUSY.
 /// When no callback is installed, returns `false` (give up).
-public fn invoke_busy(r: &mut HookCallbacks, retry_count: Int) -> Bool {
+public fn fire_busy_handler(r: &mut HookCallbacks, retry_count: Int) -> Bool {
     match &mut r.busy {
         Maybe.Some(h) => (&mut **h).on_busy(retry_count),
         Maybe.None    => false,
@@ -218,14 +189,14 @@ public fn invoke_busy(r: &mut HookCallbacks, retry_count: Int) -> Bool {
 /// Invoke the progress handler.  Returns `true` to interrupt the
 /// statement; `false` to continue.  When no callback is installed,
 /// returns `false` (continue).
-public fn invoke_progress(r: &mut HookCallbacks) -> Bool {
+public fn fire_progress_handler(r: &mut HookCallbacks) -> Bool {
     match &mut r.progress {
         Maybe.Some(h) => (&mut **h).on_progress(),
         Maybe.None    => false,
     }
 }
 
-public fn invoke_trace(r: &mut HookCallbacks, event: &TraceEvent) {
+public fn fire_trace_hook(r: &mut HookCallbacks, event: &TraceEvent) {
     match &mut r.trace {
         Maybe.Some(h) => (&mut **h).on_trace(event),
         Maybe.None    => {}

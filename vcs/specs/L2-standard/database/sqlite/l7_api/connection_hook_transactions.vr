@@ -1,0 +1,57 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: sqlite, transactions, hooks
+// @expected-exit: 0
+
+module sqlite_connection_events;
+mount core.base.result.Result;
+mount core.database.sqlite.native.ext.hooks.{CommitDecision, CommitHook, RollbackHook};
+mount core.database.sqlite.native.l6_session.connection.{SqliteNativeConnection, ConnectionError, TxMode, open_admin_memory};
+
+static mut TX_ATTEMPTS: Int = 0;
+static mut ROLLBACKS: Int = 0;
+
+type RejectCommit is { reason: Text };
+implement CommitHook for RejectCommit {
+    fn on_commit(&mut self) -> CommitDecision {
+        unsafe { TX_ATTEMPTS = TX_ATTEMPTS + 1; }
+        CommitDecision.CdAbort(self.reason.clone())
+    }
+}
+
+type RecordRollback is {};
+implement RollbackHook for RecordRollback {
+    fn on_rollback(&mut self) { unsafe { ROLLBACKS = ROLLBACKS + 1; } }
+}
+
+fn transaction_pair(one: &mut SqliteNativeConnection, other: &mut SqliteNativeConnection) -> Int {
+    unsafe { TX_ATTEMPTS = 0; ROLLBACKS = 0; }
+    one.registry_mut().set_commit_hook(Heap.new(RejectCommit { reason: "current" }) as Heap<dyn CommitHook>);
+    one.registry_mut().set_rollback_hook(Heap.new(RecordRollback {}) as Heap<dyn RollbackHook>);
+    if one.begin_tx(TxMode.TmDeferred).is_err() || other.begin_tx(TxMode.TmDeferred).is_err() || other.commit_tx().is_err() { return 0; }
+    match one.commit_tx() {
+        Result.Err(ConnectionError.IoFailure(reason)) if reason == "current" => {},
+        _ => return 0,
+    }
+    if one.rollback_tx().is_ok() { return 0; }
+    unsafe { if TX_ATTEMPTS == 1 && ROLLBACKS == 1 { 1 } else { 0 } }
+}
+
+fn probe_transaction_pair() -> Int {
+    transaction_pair(&mut open_admin_memory().unwrap(), &mut open_admin_memory().unwrap())
+}
+
+fn default_transactions(one: &mut SqliteNativeConnection, other: &mut SqliteNativeConnection) -> Int {
+    if one.begin_tx(TxMode.TmDeferred).is_err() || other.begin_tx(TxMode.TmDeferred).is_err() { return 0; }
+    if one.commit_tx().is_err() || other.rollback_tx().is_err() { return 0; }
+    if one.commit_tx().is_err() && other.rollback_tx().is_err() { 1 } else { 0 }
+}
+
+fn probe_unregistered_defaults() -> Int {
+    default_transactions(&mut open_admin_memory().unwrap(), &mut open_admin_memory().unwrap())
+}
+fn main() {
+    assert_eq(probe_transaction_pair(), 1);
+    assert_eq(probe_unregistered_defaults(), 1);
+}

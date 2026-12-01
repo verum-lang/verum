@@ -41,6 +41,7 @@ module core.database.sqlite.native.l6_session.connection;
 // it behind a trait hierarchy once that lands.
 // =============================================================================
 
+mount core.database.sqlite.native.hooks_api.dispatcher.{fire_commit_hook, fire_rollback_hook};
 mount core.database.sqlite.native.l6_session.row_store.{CellAddress, ConnectionRows, connection_rows};
 mount core.database.sqlite.native.l4_vdbe.cursor_table.CursorWriteback;
 mount collections.{List, Map};
@@ -325,7 +326,7 @@ implement SqliteNativeConnection {
         // (CdAbort) — in that case we treat it as a constraint
         // violation and force a rollback instead. Matches the SQLite
         // C API semantics for sqlite3_commit_hook.
-        let veto = self.registry.commit_decision();
+        let veto = fire_commit_hook(self.registry.callbacks_mut());
         match veto {
             CommitDecision.CdAllow => {
                 self.table_store.finish(false);
@@ -343,7 +344,7 @@ implement SqliteNativeConnection {
         if !self.tx.active { return Result.Err(TxNotActive); }
         self.table_store.finish(true);
         self.tx = tx_state_autocommit();
-        self.registry.notify_rollback();
+        fire_rollback_hook(self.registry.callbacks_mut());
         Result.Ok(())
     }
 

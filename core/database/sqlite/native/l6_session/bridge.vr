@@ -18,6 +18,7 @@ module core.database.sqlite.native.l6_session.bridge;
 // connection see each other's rows.
 // =============================================================================
 
+mount core.database.sqlite.native.hooks_api.dispatcher.fire_update_hook;
 mount collections.List;
 mount base.{Result, Ok, Err, Text};
 mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
@@ -103,7 +104,7 @@ fn fire_update_hooks(mutations: List<RowMutation>, conn: &mut SqliteNativeConnec
     let mut k: Int = 0;
     while k < staged.len() {
         let entry = &staged[k];
-        conn.registry_mut().invoke_update_hook(entry.0, entry.1.clone(), entry.2.clone(), entry.3);
+        fire_update_hook(conn.registry_mut().callbacks_mut(), entry.0, entry.1.clone(), entry.2.clone(), entry.3);
         k = k + 1;
     }
 }

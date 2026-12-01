@@ -54,7 +54,7 @@ public mount core.database.sqlite.native.hooks_api.op.{
 };
 
 public type UpdateHook is protocol {
-    fn on_update(&mut self, op: UpdateOp, db: &Text, table: &Text, rowid: Int64);
+    fn on_update(&mut self, op: UpdateOp, db: Text, table: Text, rowid: Int64);
 };
 
 public type PreUpdateHook is protocol {
