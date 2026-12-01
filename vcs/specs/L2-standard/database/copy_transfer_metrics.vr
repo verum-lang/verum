@@ -1,0 +1,29 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @description: Observers share COPY counters and retain independent Unix-microsecond snapshots.
+
+mount core.database.common.copy_metrics.CopyMetrics;
+mount core.time.system_time.SystemTime;
+
+fn main() {
+    let transfer = CopyMetrics.new();
+    let observer = transfer.clone();
+    let empty = observer.snapshot();
+    assert(empty.chunks_sent() == 0 && empty.bytes_sent() == 0);
+    assert(empty.last_write_us() == 0 && empty.microseconds_since_last_write() == -1);
+
+    let before = SystemTime.now().duration_since_epoch().as_micros();
+    transfer.record_chunk(4096);
+    observer.record_cancellation();
+    observer.record_chunk(13);
+    let sample = transfer.snapshot();
+    let after = SystemTime.now().duration_since_epoch().as_micros();
+    assert(sample.chunks_sent() == 2 && sample.bytes_sent() == 4109);
+    assert(sample.cancellations() == 1 && sample.last_write_us() > 0);
+    if before <= after {
+        assert(sample.last_write_us() >= before && sample.last_write_us() <= after);
+    }
+    assert(sample.microseconds_since_last_write() >= 0);
+    assert(empty.chunks_sent() == 0 && empty.cancellations() == 0);
+}

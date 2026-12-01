@@ -36,7 +36,7 @@
 module core.database.common.copy_metrics;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
-mount core.time.SystemClock;
+mount core.time.system_time.SystemTime;
 mount core.sync.atomic.{AtomicInt, MemoryOrdering};
 
 // =============================================================================
@@ -85,7 +85,7 @@ implement CopyMetrics {
     public fn record_chunk(&self, bytes: Int) {
         let _ = self.chunks_sent.fetch_add(1, MemoryOrdering.Release);
         let _ = self.bytes_sent.fetch_add(bytes, MemoryOrdering.Release);
-        let now_us = SystemClock.now().as_microseconds();
+        let now_us = SystemTime.now().duration_since_epoch().as_micros();
         self.last_write_us.store(now_us, MemoryOrdering.Release);
     }
 
@@ -122,11 +122,17 @@ public type CopyMetricsSnapshot is {
 };
 
 implement CopyMetricsSnapshot {
+    public fn chunks_sent(&self) -> Int { self.chunks_sent }
+    public fn bytes_sent(&self) -> Int { self.bytes_sent }
+    public fn last_write_us(&self) -> Int { self.last_write_us }
+    public fn cancellations(&self) -> Int { self.cancellations }
+
+
     /// Microseconds since the last successful write, or `-1` if
     /// no write yet. Use to drive stall-detection alerts.
     public fn microseconds_since_last_write(&self) -> Int {
         if self.last_write_us == 0 { return -1; }
-        let now = SystemClock.now().as_microseconds();
+        let now = SystemTime.now().duration_since_epoch().as_micros();
         if now < self.last_write_us { return 0; }
         now - self.last_write_us
     }
