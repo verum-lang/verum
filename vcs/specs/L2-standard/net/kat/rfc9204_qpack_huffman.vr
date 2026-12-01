@@ -1,4 +1,4 @@
-// @test: typecheck-pass
+// @test: run-interpreter
 // @tier: 0
 // @level: L2
 // @tags: h3, qpack, rfc9204, huffman, kat, byte-exact
@@ -15,10 +15,9 @@
 //   "custom-key"             → 25a8 49e9 5ba9 7d7f
 //   "custom-value"           → 25a8 49e9 5bb8 e8b4 bf
 //   ""                       → (zero bytes)
-//   "a" (single byte)        → 1c (0x18 shifted + EOS pad)
+//   "a" (single byte)        → 1f (five code bits and three padding bits)
 //
-// This file type-compiles the encoder + decoder against the vectors;
-// byte-exact enforcement fires once vtest runs under LLVM.
+// Execute every byte-exact vector through the public encoder and decoder.
 
 mount core.net.h3.qpack.huffman.{
     encode as huff_encode, decode as huff_decode,
@@ -36,7 +35,7 @@ fn hex_byte(c: Byte) -> Byte {
     0_u8
 }
 
-fn hex_to_bytes(hex: &str) -> List<Byte> {
+fn hex_to_bytes(hex: &Text) -> List<Byte> {
     let b = hex.as_bytes();
     let mut out: List<Byte> = [];
     let mut i: Int = 0;
@@ -64,7 +63,7 @@ fn bytes_eq(a: &[Byte], b: &[Byte]) -> Bool {
 // Test-case runner
 // =============================================================================
 
-fn check_roundtrip(plain: &[Byte], expected_hex: &str) -> Bool {
+fn check_roundtrip(plain: &[Byte], expected_hex: &Text) -> Bool {
     // Encode.
     let mut encoded: List<Byte> = [];
     huff_encode(plain, &mut encoded);
@@ -128,8 +127,8 @@ fn kat_length_helpers() -> Bool {
     let s = b"www.example.com";
     let nbits = encoded_bit_length(s);
     let nbytes = encoded_byte_length(s);
-    // Expected: 12 bytes → ≥ 89 bits (one per code-word), ≤ 96.
-    let bits_ok = nbits >= 89 && nbits <= 96;
+    // The 89 content bits require seven padding bits.
+    let bits_ok = nbits == 89;
     let bytes_ok = nbytes == 12;
     bits_ok && bytes_ok
 }
@@ -145,8 +144,6 @@ fn kat_eos_rejected() -> Bool {
     let bad: [Byte; 4] = [0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFC_u8];
     match huff_decode(&bad) {
         Err(HuffError.EosInString)     => true,
-        Err(HuffError.InvalidPadding) => true,     // could alternatively
-                                                    // surface as invalid padding
         _ => false,
     }
 }
@@ -167,12 +164,26 @@ fn kat_excess_padding_rejected() -> Bool {
 // =============================================================================
 
 fn main() {
-    let _ = kat_www_example_com();
-    let _ = kat_no_cache();
-    let _ = kat_custom_key();
-    let _ = kat_custom_value();
-    let _ = kat_empty_string();
-    let _ = kat_length_helpers();
-    let _ = kat_eos_rejected();
-    let _ = kat_excess_padding_rejected();
+    let mut all_bytes: List<Byte> = [];
+    let mut i = 0;
+    while i < 256 { all_bytes.push(i as Byte); i = i + 1; }
+    let mut encoded: List<Byte> = [];
+    huff_encode(all_bytes.as_slice(), &mut encoded);
+    assert_eq(encoded.len(), encoded_byte_length(all_bytes.as_slice()));
+    match huff_decode(encoded.as_slice()) {
+        Result.Ok(decoded) => assert(bytes_eq(decoded.as_slice(), all_bytes.as_slice())),
+        Result.Err(_) => panic("the complete octet alphabet must decode"),
+    }
+    let too_many_ones: List<Byte> = [0xff_u8];
+    assert(huff_decode(too_many_ones.as_slice()) is Result.Err(HuffError.InvalidPadding));
+    let incomplete: List<Byte> = [0xfe_u8];
+    assert(huff_decode(incomplete.as_slice()) is Result.Err(HuffError.Truncated));
+    assert(kat_www_example_com());
+    assert(kat_no_cache());
+    assert(kat_custom_key());
+    assert(kat_custom_value());
+    assert(kat_empty_string());
+    assert(kat_length_helpers());
+    assert(kat_eos_rejected());
+    assert(kat_excess_padding_rejected());
 }
