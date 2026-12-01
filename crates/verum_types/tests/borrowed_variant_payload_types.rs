@@ -280,3 +280,24 @@ fn a_variant_payload_can_only_be_written_through_an_exclusive_scrutinee() {
     let shared = check(&write("&"));
     assert!(shared.iter().any(|e| e.contains("SharedReferenceWrite")), "{shared:?}");
 }
+
+#[test]
+fn nested_sum_in_a_named_tuple_slot_uses_the_declared_constructor_and_loan() {
+    let envelope = "type Envelope is Item(payload: Choice<Cell>);";
+    let read = r#"
+        fn read(value: &Envelope) -> Int {
+            match value {
+                Envelope.Item(choice) => if let Choice.Value(cell) = choice {
+                    cell.padding
+                } else { 0 }
+            }
+        }
+    "#;
+    accepted(&format!("{envelope} {read}"));
+
+    let wrong = read.replace("Choice.Value(cell)", "Choice.Missing(cell)");
+    assert!(!check(&format!("{envelope} {wrong}")).is_empty());
+    let mutate = read.replace("cell.padding", "cell.padding = 8; cell.padding");
+    let errors = check(&format!("{envelope} {mutate}"));
+    assert!(!errors.is_empty(), "a shared field accepted a write");
+}

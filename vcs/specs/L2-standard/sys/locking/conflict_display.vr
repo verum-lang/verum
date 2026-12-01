@@ -1,0 +1,24 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @expected-exit: 0
+module lock_conflict;
+mount core.sys.locking.LockError;
+mount core.base.protocols.{Formatter, Display};
+
+fn probe_named_pid() -> Int {
+    let mut buffer = Text.with_capacity(64);
+    let error = LockError.Conflict(Maybe.Some(419));
+    let mut formatter = Formatter.new(&mut buffer);
+    if error.fmt(&mut formatter).is_err() { return 2; }
+    if buffer == "file lock conflict (owner pid 419)" { 1 } else { 3 }
+}
+
+fn probe_unavailable_pid() -> Int {
+    let mut buffer = Text.with_capacity(64);
+    let error = LockError.Conflict(Maybe.None);
+    let mut formatter = Formatter.new(&mut buffer);
+    if error.fmt(&mut formatter).is_err() { return 2; }
+    if buffer == "file lock conflict (owner unknown)" { 1 } else { 3 }
+}
+fn main() { assert(probe_named_pid() == 1); assert(probe_unavailable_pid() == 1); }
