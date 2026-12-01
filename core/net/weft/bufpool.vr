@@ -318,8 +318,8 @@ implement BufferHandle {
     }
 
     /// Write bytes into the buffer starting at offset 0. Returns the
-    /// number actually written (capped at buf_size).
-    public fn write_at(&mut self, data: &[Byte]) -> Int {
+    /// number actually written (capped at buf_size). The slab serializes each copy.
+    public fn write_at(&self, data: &[Byte]) -> Int {
         let (start, size) = self.slot();
         let n = if data.len() < size { data.len() } else { size };
         self.pool.slab.write_slot(start, data, n);

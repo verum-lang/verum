@@ -34,6 +34,13 @@ fn typecheck_lease(pool: &BufferPool) -> Maybe<(Int, Int)> {
     }
 }
 
+fn typecheck_slot_copy(pool: &BufferPool, mut source: List<Byte>) -> Int {
+    let lease = pool.acquire();
+    if let Maybe.Some(ref slot) = lease { slot.write_at(source.as_slice()); }
+    source.push(7_u8);
+    source.len()
+}
+
 fn typecheck_metrics(pool: &BufferPool) -> (Bool, Int, Int, Int) {
     (pool.iouring_registered(),
      pool.free_count(),

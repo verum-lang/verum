@@ -261,15 +261,15 @@ public async fn accept_loop<R: ConnectionRunner + Clone + Send + Sync + 'static>
     draining: Shared<AtomicBool>,
     runner: R,
 ) -> Result<(), Text> {
-    accept_connections(listener, config, &token, &*draining, runner).await
+    accept_connections(listener, &config, &token, &*draining, &runner).await
 }
 
 public(in core.net.weft) async fn accept_connections<R: ConnectionRunner + Clone + Send + Sync + 'static>(
     listener: TcpListener,
-    config: ListenerConfig,
+    config: &ListenerConfig,
     token: &CancellationToken,
     draining: &AtomicBool,
-    runner: R,
+    runner: &R,
 ) -> Result<(), Text> {
     // ConnectionLimiter + PerIpLimiter: shared atomic + RAII ticket
     // pattern. The accept loop *acquires* a ticket before spawning
@@ -325,7 +325,7 @@ public(in core.net.weft) async fn accept_connections<R: ConnectionRunner + Clone
                     }
                 };
 
-                let runner_c = runner.clone();
+                let runner_c: R = (*runner).clone();
                 let _ = spawn {
                     // `_ticket` outlives `runner_c.run` and is dropped
                     // here — even if `run` panics, even if the task is
@@ -589,7 +589,7 @@ implement<H: Handler + Send + Sync + 'static> Server<H> {
             draining,
             config.connection.clone(),
         );
-        accept_connections(listener, config, &runner.token, &*runner.draining, runner.clone()).await
+        accept_connections(listener, &config, &runner.token, &*runner.draining, &runner).await
     }
 
     /// Accept TLS connections until the server is drained or cancelled.
@@ -599,6 +599,6 @@ implement<H: Handler + Send + Sync + 'static> Server<H> {
         let runner = TlsHttp1Runner.new(
             app, token, draining, config.connection.clone(), tls,
         );
-        runner.serve(listener, config).await
+        runner.serve(listener, &config).await
     }
 }

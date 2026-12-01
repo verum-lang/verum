@@ -124,8 +124,8 @@ implement<H: Handler + Send + Sync + 'static> TlsHttp1Runner<H> {
         }
     }
 
-    pub(in core.net.weft) async fn serve(self, listener: TcpListener, config: ListenerConfig) -> Result<(), Text> {
-        accept_connections(listener, config, &self.token, &*self.draining, self.clone()).await
+    pub(in core.net.weft) async fn serve(self, listener: TcpListener, config: &ListenerConfig) -> Result<(), Text> {
+        accept_connections(listener, config, &self.token, &*self.draining, &self).await
     }
 }
 
