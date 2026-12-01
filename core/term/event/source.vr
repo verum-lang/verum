@@ -22,55 +22,11 @@
 module core.term.event.source;
 
 mount core.sys.common.FileDesc;
-@cfg(target_os = "macos")
-mount core.sys.darwin.libsystem.safe_read as read_descriptor;
-@cfg(target_os = "linux")
-mount core.sys.linux.syscall.read as read_descriptor;
 mount core.io.protocols.{IoResult, StreamError, IoErrorKind};
 mount core.time.duration.Duration;
 mount super.super.raw.RawTerminal;
 
-/// Poll an exclusively read descriptor for input, returning zero on timeout or error.
-@cfg(any(target_os = "linux", target_os = "macos"))
-public fn poll_read(fd: FileDesc, buf: &mut [Byte], timeout: Duration) -> Int {
-    let ms = timeout.as_millis();
-    let wait = if ms < 0 { -1 } else { ms.min(2147483647) };
-    match core.sys.common.poll_readable(fd.as_raw(), wait as Int32) {
-        Result.Ok(true) => match blocking_read(fd, buf) {
-            Result.Ok(n) => n,
-            Result.Err(_) => 0,
-        },
-        _ => 0,
-    }
-}
-
-/// Read from terminal with timeout on Windows.
-/// Uses WaitForSingleObject with timeout.
-@cfg(target_os = "windows")
-public fn poll_read(fd: FileDesc, buf: &mut [Byte], timeout: Duration) -> Int {
-    mount core.sys.windows.kernel32.{
-        GetStdHandle, STD_INPUT_HANDLE, WaitForSingleObject,
-        ReadFile, WAIT_OBJECT_0,
-    };
-
-    let handle = GetStdHandle(STD_INPUT_HANDLE);
-    let timeout_ms = timeout.as_millis() as UInt32;
-    let wait_result = WaitForSingleObject(handle, timeout_ms);
-
-    if wait_result != WAIT_OBJECT_0 {
-        return 0;
-    }
-
-    let mut bytes_read: UInt32 = 0;
-    let ok = ReadFile(
-        handle,
-        buf as &unsafe mut Byte,
-        buf.len() as UInt32,
-        &mut bytes_read,
-        0 as &unsafe mut core.sys.windows.kernel32.Overlapped,
-    );
-    if ok != 0 { bytes_read as Int } else { 0 }
-}
+public mount core.term.raw.{poll_read, blocking_read};
 
 /// Poll a RawTerminal for readable data with a timeout.
 /// Returns the number of bytes read into buf, or 0 on timeout.
@@ -82,23 +38,6 @@ public fn poll_terminal(terminal: &mut dyn RawTerminal, buf: &mut [Byte], timeou
 // =============================================================================
 // Blocking read helpers
 // =============================================================================
-
-/// Read initialized bytes through a packed OS buffer and preserve short reads.
-@cfg(any(target_os = "linux", target_os = "macos"))
-public fn blocking_read(fd: FileDesc, buf: &mut [Byte]) -> IoResult<Int> {
-    if buf.len() == 0 { return Result.Ok(0); }
-    let mut packed: [Byte; 1024] = [0_u8; 1024];
-    let count = buf.len().min(packed.len());
-    match read_descriptor(fd, &mut packed[..count]) {
-        Result.Ok(n) => {
-            if n < 0 || n > count { return Result.Err(StreamError.Other("invalid terminal read count")); }
-            let mut i = 0;
-            while i < n { buf[i] = packed[i]; i = i + 1; }
-            Result.Ok(n)
-        },
-        Result.Err(e) => Result.Err(StreamError.from_os(e)),
-    }
-}
 
 /// Probe data or EOF without parking the caller. A terminal stream owns
 /// reading the descriptor while this readiness observation is used.
@@ -129,29 +68,6 @@ public fn has_data(fd: FileDesc) -> Bool {
 // =============================================================================
 // Windows: blocking_read and has_data
 // =============================================================================
-
-/// Read at least one byte from stdin, blocking indefinitely.
-@cfg(target_os = "windows")
-public fn blocking_read(fd: FileDesc, buf: &mut [Byte]) -> IoResult<Int> {
-    mount core.sys.windows.kernel32.{
-        GetStdHandle, STD_INPUT_HANDLE, ReadFile,
-    };
-
-    let handle = GetStdHandle(STD_INPUT_HANDLE);
-    let mut bytes_read: UInt32 = 0;
-    let ok = ReadFile(
-        handle,
-        buf as &unsafe mut Byte,
-        buf.len() as UInt32,
-        &mut bytes_read,
-        0 as &unsafe mut core.sys.windows.kernel32.Overlapped,
-    );
-    if ok != 0 {
-        Result.Ok(bytes_read as Int)
-    } else {
-        Result.Err(StreamError.from_raw_os_error(core.sys.windows.kernel32.GetLastError() as Int))
-    }
-}
 
 /// Check if console input data is available (non-blocking).
 /// Uses WaitForSingleObject with a zero timeout.

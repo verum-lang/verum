@@ -23,7 +23,7 @@ module core.term.raw.screen;
 
 mount core.sys.{FileDesc, OSError};
 mount core.io.{IoResult, StreamError, IoErrorKind};
-mount super.TerminalSize;
+mount core.term.raw.{TerminalSize, read_terminal_reply, write_to_fd};
 
 // =============================================================================
 // Alternate Screen
@@ -47,38 +47,52 @@ public fn leave_alternate_screen() -> IoResult<()> {
 
 /// Get terminal size for the given file descriptor.
 /// Uses ioctl(TIOCGWINSZ) on POSIX, GetConsoleScreenBufferInfo on Windows.
-@cfg(not(target_os = "windows"))
+@cfg(any(target_os = "linux", target_os = "macos"))
 public fn get_terminal_size(fd: FileDesc) -> IoResult<TerminalSize> {
-    // Reuse termios FFI for ioctl
-    mount super.termios.{ioctl, Winsize, TIOCGWINSZ};
-
-    let mut ws = Winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let result = ioctl(fd.0, TIOCGWINSZ, &mut ws as &unsafe Byte);
-    if result != 0 {
-        return Result.Err(StreamError.from_errno());
-    }
+    // POSIX winsize consists of four consecutive native-endian UInt16 fields.
+    let mut packed: [Byte; 8] = [0_u8; 8];
+    read_window_size(fd, &mut packed[..])?;
+    let low = if core.intrinsics.platform.target_is_little_endian() { 0 } else { 1 };
+    let rows = window_dimension(&packed[..], 0, low);
+    let columns = window_dimension(&packed[..], 2, low);
+    let width = window_dimension(&packed[..], 4, low);
+    let height = window_dimension(&packed[..], 6, low);
     Result.Ok(TerminalSize {
-        columns: ws.ws_col as Int,
-        rows: ws.ws_row as Int,
-        pixel_width: if ws.ws_xpixel > 0 { Maybe.Some(ws.ws_xpixel as Int) } else { Maybe.None },
-        pixel_height: if ws.ws_ypixel > 0 { Maybe.Some(ws.ws_ypixel as Int) } else { Maybe.None },
+        columns, rows,
+        pixel_width: if width > 0 { Maybe.Some(width) } else { Maybe.None },
+        pixel_height: if height > 0 { Maybe.Some(height) } else { Maybe.None },
     })
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn window_dimension(bytes: &[Byte], offset: Int, low: Int) -> Int {
+    (bytes[offset + low] as Int) | ((bytes[offset + 1 - low] as Int) << 8)
+}
+
+@cfg(target_os = "macos")
+fn read_window_size(fd: FileDesc, bytes: &mut [Byte]) -> IoResult<()> {
+    match core.sys.darwin.libsystem.read_terminal_window(fd, bytes) {
+        Result.Ok(_) => Result.Ok(()),
+        Result.Err(error) => Result.Err(StreamError.from_os(error)),
+    }
+}
+
+@cfg(target_os = "linux")
+fn read_window_size(fd: FileDesc, bytes: &mut [Byte]) -> IoResult<()> {
+    match core.sys.linux.syscall.ioctl(fd, core.sys.linux.syscall.TIOCGWINSZ as UInt64, bytes.as_mut_ptr() as Int) {
+        Result.Ok(_) => Result.Ok(()),
+        Result.Err(error) => Result.Err(StreamError.from_os(error)),
+    }
 }
 
 /// Get terminal size on Windows via Console API.
 @cfg(target_os = "windows")
 public fn get_terminal_size(fd: FileDesc) -> IoResult<TerminalSize> {
     mount core.sys.windows.kernel32.{
-        GetStdHandle, GetConsoleScreenBufferInfo,
-        STD_OUTPUT_HANDLE, ConsoleScreenBufferInfo, Coord, SmallRect,
+        GetConsoleScreenBufferInfo, ConsoleScreenBufferInfo, Coord, SmallRect,
     };
 
-    let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+    let handle = core.term.raw.terminal_handle(fd);
     let mut info = ConsoleScreenBufferInfo {
         size: Coord { x: 0, y: 0 },
         cursor_position: Coord { x: 0, y: 0 },
@@ -106,99 +120,34 @@ public fn get_stdout_size() -> IoResult<TerminalSize> {
 // Cursor position query (via DSR)
 // =============================================================================
 
-// **`poll_read_raw` re-exported from `capabilities.vr`** (#83
-// architectural cleanup: single canonical home per intrinsic).
-//
-// Pre-fix this file declared its own `@intrinsic("verum.io.poll_read")`
-// extern stub — duplicating `capabilities.vr:224`'s identical
-// declaration.  Both routed to the same VBC opcode at codegen
-// time, so the duplication was harmless at runtime, but violated
-// the "single canonical home per intrinsic" architectural invariant
-// established under #83.  Comment on the original line even
-// flagged the desired single-source-of-truth structure.
-mount super.capabilities.poll_read_raw;
-
-/// Per-byte deadline for the DSR response. Local TTYs typically reply
-/// within a few milliseconds; 100ms is conservative for SSH'd sessions.
-const DSR_TIMEOUT_MS: Int = 100;
-
-/// Query cursor position via Device Status Report (CSI 6 n).
-/// Terminal responds with CSI row ; col R.
-/// Returns (row, col), 0-indexed.
-///
-
-/// Each byte-read is gated by `DSR_TIMEOUT_MS` so a terminal that
-/// silently swallows the DSR (CI runners, dumb pipes, hardware
-/// without ECMA-48 support) surfaces `IoErrorKind.TimedOut` instead
-/// of hanging the calling thread.
-///
-
-/// NOTE: Requires raw mode.
+/// Request the cursor position from a descriptor in raw mode. A complete
+/// CSI row ; column R report returns zero-based coordinates within 100 ms.
 public fn query_cursor_position(fd: FileDesc) -> IoResult<(Int, Int)> {
-    // Send DSR: ESC [ 6 n
     write_to_fd(fd, "\x1b[6n")?;
+    let mut bytes: [Byte; 48] = [0_u8; 48];
+    let count = read_terminal_reply(fd, &mut bytes[..], 'R' as Byte)?;
+    parse_cursor_report(&bytes[..count])
+}
 
-    // Read response: ESC [ rows ; cols R
-    let mut buf: [Byte; 32] = [0; 32];
-    let mut pos = 0;
-    let mut found = false;
-
-    while pos < 32 && !found {
-        let mut byte_buf: [Byte; 1] = [0; 1];
-        let n = poll_read_raw(fd.0, &mut byte_buf, DSR_TIMEOUT_MS);
-        if n <= 0 {
-            // 0 = EOF, < 0 = timeout / error. Either way the terminal
-            // didn't finish the report — fall through to `!found` check.
-            break;
-        }
-        buf[pos] = byte_buf[0];
-        if buf[pos] == 'R' as Byte {
-            found = true;
-        }
-        pos = pos + 1;
+fn parse_cursor_report(bytes: &[Byte]) -> IoResult<(Int, Int)> {
+    if bytes.len() < 6 || bytes[0] != 27_u8 || bytes[1] != '[' as Byte || bytes[bytes.len() - 1] != 'R' as Byte {
+        return Result.Err(StreamError.new(IoErrorKind.InvalidData));
     }
-
-    if !found {
-        return Result.Err(StreamError.new(IoErrorKind.TimedOut));
-    }
-
-    // Parse: ESC [ rows ; cols R
-    // Find '[' and 'R', extract numbers
-    let mut start = 0;
-    while start < pos && buf[start] != '[' as Byte {
-        start = start + 1;
-    }
-    start = start + 1;  // skip '['
-
     let mut row = 0;
-    let mut col = 0;
-    let mut parsing_col = false;
-
-    // Cursor-position report values are small (terminal dimensions
-    // ≤ ~10000). Saturate at Int.MAX/100 so a hostile / corrupted
-    // terminal response can't wrap row/col past Int.MAX into a small
-    // positive value that downstream cursor logic accepts.
-    let mut i = start;
-    while i < pos - 1 {  // -1 to skip 'R'
-        if buf[i] == ';' as Byte {
-            parsing_col = true;
-        } else if buf[i] >= '0' as Byte && buf[i] <= '9' as Byte {
-            let digit = (buf[i] - '0' as Byte) as Int;
-            if parsing_col {
-                if col <= 92_233_720_368_547_758 {
-                    col = col * 10 + digit;
-                }
-            } else {
-                if row <= 92_233_720_368_547_758 {
-                    row = row * 10 + digit;
-                }
-            }
-        }
-        i = i + 1;
+    let mut value = 0;
+    let mut index = 2;
+    while index < bytes.len() - 1 {
+        let byte = bytes[index];
+        if byte == ';' as Byte && row == 0 && value > 0 { row = value; value = 0; }
+        else if byte >= '0' as Byte && byte <= '9' as Byte {
+            let digit = (byte - '0' as Byte) as Int;
+            if value > (Int.MAX - digit) / 10 { return Result.Err(StreamError.new(IoErrorKind.InvalidData)); }
+            value = value * 10 + digit;
+        } else { return Result.Err(StreamError.new(IoErrorKind.InvalidData)); }
+        index += 1;
     }
-
-    // Convert from 1-indexed to 0-indexed
-    Result.Ok((row - 1, col - 1))
+    if row == 0 || value == 0 { return Result.Err(StreamError.new(IoErrorKind.InvalidData)); }
+    Result.Ok((row - 1, value - 1))
 }
 
 // =============================================================================
@@ -208,97 +157,4 @@ public fn query_cursor_position(fd: FileDesc) -> IoResult<(Int, Int)> {
 /// Write a string to stdout (fd 1).
 fn write_to_stdout(s: &Text) -> IoResult<()> {
     write_to_fd(FileDesc(1), s)
-}
-
-/// Write a string to a file descriptor.
-@cfg(not(target_os = "windows"))
-fn write_to_fd(fd: FileDesc, s: &Text) -> IoResult<()> {
-    // In-body mount rename `as raw_write` doesn't surface to AOT
-    // codegen — task #11.  Use fully-qualified call instead.
-    let bytes = s.as_bytes();
-    let mut written = 0;
-    while written < bytes.len() {
-        let n = super.termios.write(fd.0, &bytes[written], bytes.len() - written);
-        if n < 0 {
-            return Result.Err(StreamError.from_errno());
-        }
-        written = written + n;
-    }
-    Result.Ok(())
-}
-
-/// Read bytes from a file descriptor.
-@cfg(not(target_os = "windows"))
-fn read_from_fd(fd: FileDesc, buf: &mut [Byte]) -> IoResult<Int> {
-    // Fully-qualified path — `mount X as Y` rename-aliases don't
-    // surface to AOT codegen function-table lookup (task #11);
-    // an in-body mount with rename is the worst-case shape.
-    let n = super.termios.read(fd.0, buf as &unsafe mut Byte, buf.len());
-    if n < 0 {
-        Result.Err(StreamError.from_errno())
-    } else {
-        Result.Ok(n)
-    }
-}
-
-// =============================================================================
-// Windows I/O helpers
-// =============================================================================
-
-/// Write a string to a file descriptor on Windows using Console API.
-@cfg(target_os = "windows")
-fn write_to_fd(fd: FileDesc, s: &Text) -> IoResult<()> {
-    mount core.sys.windows.kernel32.{
-        GetStdHandle, WriteFile, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE,
-    };
-
-    let handle = if fd.0 == 1 {
-        GetStdHandle(STD_OUTPUT_HANDLE)
-    } else if fd.0 == 2 {
-        GetStdHandle(STD_ERROR_HANDLE)
-    } else {
-        return Result.Err(StreamError.new(IoErrorKind.InvalidInput, "unsupported fd"));
-    };
-
-    let bytes = s.as_bytes();
-    let mut written: UInt32 = 0;
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let chunk = (bytes.len() - offset) as UInt32;
-        let ok = WriteFile(
-            handle,
-            &bytes[offset] as &unsafe Byte,
-            chunk,
-            &mut written,
-            0 as &mut core.sys.windows.kernel32.Overlapped,
-        );
-        if !ok {
-            return Result.Err(StreamError.new(IoErrorKind.Other, "WriteFile failed"));
-        }
-        offset = offset + written as Int;
-    }
-    Result.Ok(())
-}
-
-/// Read bytes from stdin on Windows using Console API.
-@cfg(target_os = "windows")
-fn read_from_fd(fd: FileDesc, buf: &mut [Byte]) -> IoResult<Int> {
-    mount core.sys.windows.kernel32.{
-        GetStdHandle, ReadFile, STD_INPUT_HANDLE,
-    };
-
-    let handle = GetStdHandle(STD_INPUT_HANDLE);
-    let mut bytes_read: UInt32 = 0;
-    let ok = ReadFile(
-        handle,
-        buf as &unsafe mut Byte,
-        buf.len() as UInt32,
-        &mut bytes_read,
-        0 as &mut core.sys.windows.kernel32.Overlapped,
-    );
-    if ok {
-        Result.Ok(bytes_read as Int)
-    } else {
-        Result.Err(StreamError.new(IoErrorKind.Other, "ReadFile failed"))
-    }
 }

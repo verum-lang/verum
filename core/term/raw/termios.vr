@@ -58,9 +58,6 @@ extern {
     /// Check if fd is a terminal
     fn isatty(fd: Int32) -> Int32;
 
-    /// IO control
-    fn ioctl(fd: Int32, request: UInt64, arg: &unsafe Byte) -> Int32;
-
     /// Write to file descriptor (low-level)
     fn write(fd: Int32, buf: &Byte, count: Int) -> Int;
 
@@ -79,12 +76,6 @@ const TCSANOW: Int32 = 0;
 const TCSADRAIN: Int32 = 1;
 /// Apply after output transmitted, flush pending input
 const TCSAFLUSH: Int32 = 2;
-
-// Ioctl request code for terminal window size
-@cfg(target_os = "linux")
-const TIOCGWINSZ: UInt64 = 0x5413;
-@cfg(target_os = "macos")
-const TIOCGWINSZ: UInt64 = 0x40087468;
 
 // =============================================================================
 // Termios byte offsets for field manipulation
@@ -143,18 +134,6 @@ const ECHONL: UInt32 = 0o000100;
 const ICANON: UInt32 = 0o000002;
 const ISIG: UInt32   = 0o000001;
 const IEXTEN: UInt32 = 0o100000;
-
-// =============================================================================
-// Winsize struct for ioctl TIOCGWINSZ
-// =============================================================================
-
-/// Terminal window size returned by ioctl(TIOCGWINSZ).
-type Winsize is {
-    ws_row: UInt16,
-    ws_col: UInt16,
-    ws_xpixel: UInt16,
-    ws_ypixel: UInt16,
-};
 
 // =============================================================================
 // PosixTerminal — POSIX implementation of RawTerminal
@@ -288,22 +267,7 @@ implement RawTerminal for PosixTerminal {
     }
 
     fn size(&self) -> IoResult<TerminalSize> {
-        let mut ws = Winsize {
-            ws_row: 0,
-            ws_col: 0,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        let result = ioctl(self.mode.fd.0, TIOCGWINSZ, &mut ws as &unsafe Byte);
-        if result != 0 {
-            return Result.Err(StreamError.from_errno());
-        }
-        Result.Ok(TerminalSize {
-            columns: ws.ws_col as Int,
-            rows: ws.ws_row as Int,
-            pixel_width: if ws.ws_xpixel > 0 { Maybe.Some(ws.ws_xpixel as Int) } else { Maybe.None },
-            pixel_height: if ws.ws_ypixel > 0 { Maybe.Some(ws.ws_ypixel as Int) } else { Maybe.None },
-        })
+        core.term.raw.screen.get_terminal_size(self.mode.fd)
     }
 
     fn is_tty(&self) -> Bool {

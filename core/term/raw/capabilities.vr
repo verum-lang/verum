@@ -23,6 +23,7 @@ module core.term.raw.capabilities;
 
 mount core.sys.{FileDesc, OSError};
 mount core.base.env.{var_opt};
+mount core.term.raw.{read_terminal_reply, write_to_fd};
 
 // =============================================================================
 // Types
@@ -83,9 +84,9 @@ implement TermCapabilities {
 /// Local to the raw layer to avoid layer inversion — the style layer
 /// provides its own richer `Rgb` in `core.term.style.color`.
 public type QueryRgb is {
-    r: UInt8,
-    g: UInt8,
-    b: UInt8,
+    public r: UInt8,
+    public g: UInt8,
+    public b: UInt8,
 };
 
 // =============================================================================
@@ -181,49 +182,46 @@ public fn detect_capabilities(fd: FileDesc) -> TermCapabilities {
 /// Sends OSC 11 query: ESC ] 11 ; ? BEL
 /// Expects: ESC ] 11 ; rgb:RRRR/GGGG/BBBB ESC \ (or BEL terminated)
 public fn query_background_color(fd: FileDesc) -> Maybe<QueryRgb> {
-    // Write the query to stdout (fd 1)
-    let query = "\x1b]11;?\x07";
-    let write_fd = FileDesc(1);
-    let written: Int = @intrinsic("verum.io.write_fd", write_fd.0, query.as_bytes().as_ptr(), query.len());
-    if written < 0 { return None; }
-
-    // Read response with a short timeout (100ms)
-    // Use poll/select to avoid blocking forever if terminal doesn't respond
-    let mut buf: [Byte; 64] = [0; 64];
-    let n = poll_read_raw(fd.0, &mut buf, 100);
-    if n <= 0 { return None; }
-
-    // Parse response: look for "rgb:" followed by RRRR/GGGG/BBBB
-    let response = Text.from_utf8_lossy(&buf[0..n]);
-    let rgb_idx = response.find("rgb:");
-    match rgb_idx {
-        Some(idx) => {
-            let color_str = response.slice(idx + 4, response.len());
-            // Format: RRRR/GGGG/BBBB (16-bit hex per channel)
-            let parts = color_str.split("/");
-            if parts.len() >= 3 {
-                let r_hex = parts[0].slice(0, 2.min(parts[0].len()));
-                let g_hex = parts[1].slice(0, 2.min(parts[1].len()));
-                let b_hex = parts[2].slice(0, 2.min(parts[2].len()));
-                match (parse_hex_byte(&r_hex), parse_hex_byte(&g_hex), parse_hex_byte(&b_hex)) {
-                    (Some(r), Some(g), Some(b)) => Some(QueryRgb { r: r, g: g, b: b }),
-                    _ => None,
-                }
-            } else { None }
-        }
-        None => None,
+    if write_to_fd(FileDesc(1), "\x1b]11;?\x07").is_err() { return None; }
+    let mut bytes: [Byte; 64] = [0_u8; 64];
+    match read_terminal_reply(fd, &mut bytes[..], 7_u8) {
+        Result.Ok(count) => parse_background_reply(&bytes[..count]),
+        Result.Err(_) => None,
     }
 }
 
-/// Parse a 2-character hex string to a byte value.
-fn parse_hex_byte(s: &Text) -> Maybe<UInt8> {
-    if s.len() < 2 { return None; }
-    let hi = hex_nibble(s.as_bytes()[0]);
-    let lo = hex_nibble(s.as_bytes()[1]);
-    match (hi, lo) {
-        (Some(h), Some(l)) => Some((h * 16 + l) as UInt8),
-        _ => None,
+fn parse_background_reply(bytes: &[Byte]) -> Maybe<QueryRgb> {
+    let marker = "\x1b]11;rgb:";
+    let prefix = marker.as_bytes();
+    if bytes.len() <= prefix.len() { return None; }
+    let mut index = 0;
+    while index < prefix.len() { if bytes[index] != prefix[index] { return None; } index += 1; }
+    let last = bytes.len() - 1;
+    let end = if bytes[last] == 7_u8 { last }
+        else if bytes[last] == 92_u8 && bytes[last - 1] == 27_u8 { last - 1 }
+        else { return None; };
+    let mut channels: [Byte; 3] = [0_u8; 3];
+    let mut channel = 0;
+    while channel < 3 {
+        let mut value = 0;
+        let mut maximum = 0;
+        let mut digits = 0;
+        while index < end && bytes[index] != '/' as Byte {
+            if digits == 4 { return None; }
+            match hex_nibble(bytes[index]) { Some(n) => value = value * 16 + n, None => return None }
+            maximum = maximum * 16 + 15;
+            digits += 1; index += 1;
+        }
+        if digits == 0 { return None; }
+        channels[channel] = ((value * 255 + maximum / 2) / maximum) as Byte;
+        channel += 1;
+        if channel < 3 {
+            if index >= end { return None; }
+            index += 1;
+        }
     }
+    if index != end { return None; }
+    Some(QueryRgb { r: channels[0], g: channels[1], b: channels[2] })
 }
 
 /// Convert a hex ASCII byte to its numeric value.
@@ -233,10 +231,6 @@ fn hex_nibble(b: Byte) -> Maybe<Int> {
     else if b >= 'A' as Byte && b <= 'F' as Byte { Some((b - 'A' as Byte + 10) as Int) }
     else { None }
 }
-
-/// Low-level poll+read with millisecond timeout. Returns bytes read or -1.
-@intrinsic("verum.io.poll_read")
-fn poll_read_raw(fd: Int, buf: &mut [Byte], timeout_ms: Int) -> Int;
 
 // =============================================================================
 // Internal helpers
