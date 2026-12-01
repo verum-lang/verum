@@ -208,3 +208,25 @@ fn forwarding_checks_each_branch_for_unverified_or_escaping_receiver_uses() {
             || error.contains("does not live long enough")), "{body}: {found:?}");
     }
 }
+
+#[test]
+fn a_mutable_field_getter_limits_writes_to_the_selected_nested_place() {
+    let declarations = r#"
+        type Slot<C> is { public cell:C };
+        type affine Handle<C> is { public slot:Slot<C>, public lender:&Int };
+        implement<C> Handle<C> { fn current(&mut self)->&mut C { &mut self.slot.cell } }
+    "#;
+    for getter in ["&mut handle.slot.cell", "handle.current()"] {
+        let client = format!("fn run(mut handle:Handle<Cell>, write:fn(&mut Cell))->Int {{ write({getter}); *handle.lender }}");
+        let found = errors(declarations, &client);
+        assert!(found.is_empty(), "{getter}: {found:?}");
+    }
+    for (client, required) in [
+        ("fn run(mut handle:Handle<Cell>, write:fn(&mut Cell))->&Int { write(handle.current()); handle.slot.cell.pointer }", "cannot establish the lifetime"),
+        ("fn store(cell:&mut Cell, input:&Int) { cell.pointer=input; } fn run(mut handle:Handle<Cell>)->Handle<Cell> {let short=61; store(handle.current(),&short);handle}", "does not live long enough"),
+        ("fn run(mut handle:Handle<Cell>, select:fn(&mut Handle<Cell>)->&mut Cell, write:fn(&mut Cell))->Int { write(select(&mut handle)); *handle.lender }", "cannot establish the lifetime"),
+    ] {
+        let found = errors(declarations, client);
+        assert!(found.iter().any(|e| e.contains(required)), "{client}: {found:?}");
+    }
+}

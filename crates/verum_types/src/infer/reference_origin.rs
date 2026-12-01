@@ -2908,7 +2908,13 @@ impl TypeChecker {
                         ExprKind::Unary { op: UnOp::RefMut | UnOp::RefCheckedMut, expr } => expr,
                         _ => argument,
                     };
-                    self.call_input_place(value).map(|(place, _)| place)
+                    let value = unparen(value);
+                    self.call_input_place(value).map(|(place, _)| place).or_else(|| {
+                        let ExprKind::MethodCall { receiver, .. } = &value.kind else {
+                            return None;
+                        };
+                        self.forwarded_receiver_place(value.span, receiver)
+                    })
                 } else { None };
                 for origin in origins {
                     let exact = inline.as_ref() == Some(&origin);
