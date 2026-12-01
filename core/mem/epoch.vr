@@ -53,16 +53,15 @@
 
 // Import intrinsics as functions
 
-mount core.intrinsics.atomic.{ORDERING_RELAXED, ORDERING_ACQUIRE, ORDERING_RELEASE, ORDERING_ACQ_REL, ORDERING_SEQ_CST};
-
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
     stratum: MsfsStratum.LCls,
     lifecycle: Lifecycle.Definition
 )
 module core.mem.epoch;
-mount core.intrinsics.{
-    spin_hint,
+mount core.intrinsics.runtime.sync.spin_hint;
+mount core.intrinsics.atomic.{
+    ORDERING_RELAXED, ORDERING_ACQUIRE, ORDERING_RELEASE, ORDERING_ACQ_REL,
     atomic_load_u64, atomic_store_u64, atomic_fetch_add_u64,
     atomic_load_int, atomic_fetch_add_int, atomic_store_int, atomic_cmpxchg_int,
 };
@@ -179,29 +178,24 @@ public static mut GLOBAL_EPOCH: EpochManager = EpochManager {
     revocation_lock: 0,
 };
 
-// =============================================================================
-// Scalar-shadow statics for the two hot read-paths
-//
-// `current_epoch()` and `wraparound_count()` are called from CBGR validation
-// hot paths and from observability surfaces.  Reading them through
-// `GLOBAL_EPOCH.<field>` requires the record-shaped-static-mut codegen path
-// which isn't implemented yet (NullPointerAt + StackOverflow via free-fn
-// recursion fallback).  Until record-cell codegen lands, mirror the two
-// scalar fields into their own `static mut` cells (each fits the [E2] scalar
-// path: 8 bytes, init=0).
-//
-// Every advance / wraparound write site MUST update both the record field
-// (for in-method access via &self.epoch) AND the scalar shadow (for free-fn
-// observers).  See `advance_epoch` body below.  Architectural rule:
-// scalar-shadow MUST be kept in sync with the record field while
-// record-shaped static-mut codegen is unimplemented.
-// =============================================================================
+@inline
+fn lock_callback_list(gate: &mut Int) {
+    while atomic_cmpxchg_int(gate as *mut Int, 0, 1, ORDERING_ACQUIRE, ORDERING_RELAXED).0 != 0 {
+        spin_hint();
+    }
+}
 
-static mut GLOBAL_EPOCH_COUNTER: UInt64 = 0;
-// Stored as UInt64 to match the [E2] scalar cell path that's
-// validated for UInt64; cast to Int at the read site
-// (`wraparound_count`) below.
-static mut GLOBAL_WRAPAROUND_COUNT: UInt64 = 0;
+@inline
+fn unlock_callback_list(gate: &mut Int) {
+    atomic_store_int(gate as *mut Int, 0, ORDERING_RELEASE);
+}
+
+fn snapshot_callbacks<T: Clone>(gate: &mut Int, entries: &List<T>) -> List<T> {
+    lock_callback_list(gate);
+    let members = entries.clone();
+    unlock_callback_list(gate);
+    members
+}
 
 implement EpochManager {
     // =========================================================================
@@ -228,8 +222,11 @@ implement EpochManager {
 
     /// The new epoch value.
     public fn increment_epoch(&mut self) -> UInt64 {
-        let new_epoch = atomic_fetch_add_u64(&self.epoch as *const UInt64 as *mut UInt64, 1, ORDERING_ACQ_REL) + 1;
-        atomic_fetch_add_int(&self.wraparounds as *const Int as *mut Int, 1, ORDERING_RELAXED);
+        let new_epoch: UInt64 = {
+            let previous = atomic_fetch_add_u64(&mut self.epoch as *mut UInt64, 1, ORDERING_ACQ_REL);
+            atomic_fetch_add_int(&mut self.wraparounds as *mut Int, 1, ORDERING_RELAXED);
+            previous + 1
+        };
 
         // Notify all callbacks
         self.notify_callbacks(new_epoch);
@@ -270,10 +267,10 @@ implement EpochManager {
 
     /// Callback ID that can be used to unregister.
     public fn register_callback(&mut self, callback: EpochCallback) -> Int {
-        let id = atomic_fetch_add_int(&self.next_callback_id as *const Int as *mut Int, 1, ORDERING_RELAXED);
+        let id = atomic_fetch_add_int(&mut self.next_callback_id as *mut Int, 1, ORDERING_RELAXED);
 
         // Acquire spinlock
-        self.lock_callbacks();
+        lock_callback_list(&mut self.callbacks_lock);
 
         self.callbacks.push(CallbackEntry {
             id: id,
@@ -281,7 +278,7 @@ implement EpochManager {
         });
 
         // Release spinlock
-        self.unlock_callbacks();
+        unlock_callback_list(&mut self.callbacks_lock);
 
         id
     }
@@ -294,7 +291,7 @@ implement EpochManager {
 
     /// True if the callback was found and removed.
     public fn unregister_callback(&mut self, id: Int) -> Bool {
-        self.lock_callbacks();
+        lock_callback_list(&mut self.callbacks_lock);
 
         let mut found = false;
         let mut i = 0;
@@ -307,7 +304,7 @@ implement EpochManager {
             i += 1;
         }
 
-        self.unlock_callbacks();
+        unlock_callback_list(&mut self.callbacks_lock);
         found
     }
 
@@ -332,9 +329,7 @@ implement EpochManager {
     fn notify_callbacks(&mut self, new_epoch: UInt64) {
         // Snapshot under lock — clone the entries into a local
         // List that survives lock release.
-        self.lock_callbacks_shared();
-        let snapshot: List<CallbackEntry> = self.callbacks.clone();
-        self.unlock_callbacks_shared();
+        let snapshot = snapshot_callbacks(&mut self.callbacks_lock, &self.callbacks);
 
         // Fire callbacks with the lock RELEASED. A callback that
         // re-enters register_callback / unregister_callback now
@@ -358,23 +353,23 @@ implement EpochManager {
     /// Called when ThinRef.revoke() or FatRef.revoke() is invoked.
     /// Useful for tracking reference invalidation in debug builds.
     public fn register_revocation_callback(&mut self, callback: RevocationCallback) -> Int {
-        let id = atomic_fetch_add_int(&self.next_revocation_id as *const Int as *mut Int, 1, ORDERING_RELAXED);
+        let id = atomic_fetch_add_int(&mut self.next_revocation_id as *mut Int, 1, ORDERING_RELAXED);
 
-        self.lock_revocation();
+        lock_callback_list(&mut self.revocation_lock);
 
         self.revocation_callbacks.push(RevocationCallbackEntry {
             id: id,
             callback: callback,
         });
 
-        self.unlock_revocation();
+        unlock_callback_list(&mut self.revocation_lock);
 
         id
     }
 
     /// Unregister a revocation callback.
     public fn unregister_revocation_callback(&mut self, id: Int) -> Bool {
-        self.lock_revocation();
+        lock_callback_list(&mut self.revocation_lock);
 
         let mut found = false;
         let mut i = 0;
@@ -387,7 +382,7 @@ implement EpochManager {
             i += 1;
         }
 
-        self.unlock_revocation();
+        unlock_callback_list(&mut self.revocation_lock);
         found
     }
 
@@ -416,68 +411,13 @@ implement EpochManager {
         // because tracking-style callbacks typically log the
         // event and then disarm themselves once their
         // observation window closes.
-        self.lock_revocation_shared();
-        let snapshot: List<RevocationCallbackEntry> = self.revocation_callbacks.clone();
-        self.unlock_revocation_shared();
+        let snapshot = snapshot_callbacks(&mut self.revocation_lock, &self.revocation_callbacks);
 
         for entry in &snapshot {
             (entry.callback)(ptr, old_gen, new_gen, epoch);
         }
     }
 
-    // =========================================================================
-    // Spinlock Operations
-    // =========================================================================
-
-    /// Acquire callback spinlock (exclusive).
-    @inline
-    fn lock_callbacks(&mut self) {
-        while atomic_cmpxchg_int(&self.callbacks_lock as *const Int as *mut Int, 0, 1, ORDERING_ACQUIRE, ORDERING_RELAXED).0 != 0 {
-            spin_hint();
-        }
-    }
-
-    /// Release callback spinlock.
-    @inline
-    fn unlock_callbacks(&mut self) {
-        atomic_store_int(&self.callbacks_lock as *const Int as *mut Int, 0, ORDERING_RELEASE);
-    }
-
-    /// Acquire callback spinlock (shared, for iteration).
-    /// In this simple implementation, shared == exclusive.
-    @inline
-    fn lock_callbacks_shared(&mut self) {
-        self.lock_callbacks();
-    }
-
-    @inline
-    fn unlock_callbacks_shared(&mut self) {
-        self.unlock_callbacks();
-    }
-
-    /// Acquire revocation spinlock.
-    @inline
-    fn lock_revocation(&mut self) {
-        while atomic_cmpxchg_int(&self.revocation_lock as *const Int as *mut Int, 0, 1, ORDERING_ACQUIRE, ORDERING_RELAXED).0 != 0 {
-            spin_hint();
-        }
-    }
-
-    /// Release revocation spinlock.
-    @inline
-    fn unlock_revocation(&mut self) {
-        atomic_store_int(&self.revocation_lock as *const Int as *mut Int, 0, ORDERING_RELEASE);
-    }
-
-    @inline
-    fn lock_revocation_shared(&mut self) {
-        self.lock_revocation();
-    }
-
-    @inline
-    fn unlock_revocation_shared(&mut self) {
-        self.unlock_revocation();
-    }
 }
 
 // =============================================================================
@@ -586,8 +526,7 @@ implement EpochCache {
 
 /// Thread-local epoch cache for fast access.
 ///
-/// **Scalar-shadow representation** (mirrors the `GLOBAL_EPOCH_COUNTER`
-/// scalar shadow used by `current_epoch` / `reset_for_tests`).  The
+/// The
 /// thread-local cache state is held in two `@thread_local static mut`
 /// SCALARS rather than a single record-shaped `static mut EpochCache`,
 /// because the Tier-0 VBC interpreter does not cell-back a
@@ -678,23 +617,21 @@ public fn unregister_revocation_callback(id: Int) -> Bool {
     unsafe { GLOBAL_EPOCH.unregister_revocation_callback(id) }
 }
 
+/// Publish a completed allocation generation wrap to global observers.
+public(in core.mem) fn notify_generation_wraparound() {
+    unsafe { GLOBAL_EPOCH.on_wraparound(); }
+}
+
 /// Get current global epoch.
 @inline
 public fn current_epoch() -> UInt64 {
-    // Read scalar shadow directly — bypasses record-shaped static-mut
-    // codegen until that path is implemented.  See GLOBAL_EPOCH_COUNTER
-    // docs above for the scalar-shadow invariant.
-    let p = unsafe { &GLOBAL_EPOCH_COUNTER as *const UInt64 };
-    atomic_load_u64(p, ORDERING_ACQUIRE)
+    unsafe { GLOBAL_EPOCH.current_epoch() }
 }
 
 /// Get total wraparound count.
 @inline
 public fn wraparound_count() -> Int {
-    // Read scalar shadow (UInt64 cell) and cast to Int.  See
-    // current_epoch above for the scalar-shadow rationale.
-    let p = unsafe { &GLOBAL_WRAPAROUND_COUNT as *const UInt64 };
-    atomic_load_u64(p, ORDERING_RELAXED) as Int
+    unsafe { GLOBAL_EPOCH.wraparound_count() }
 }
 
 /// Test-only — force the global epoch counter back to a known state.
@@ -713,13 +650,11 @@ public fn wraparound_count() -> Int {
 ///
 /// Symmetric counterpart to `cap_audit_ring.reset_for_tests`.
 public fn reset_for_tests() {
-    // Reset the scalar shadows (record-cell write through
-    // `&mut GLOBAL_EPOCH.<field>` is unimplemented; see scalar-shadow
-    // doc above GLOBAL_EPOCH_COUNTER).
-    let ep = unsafe { &mut GLOBAL_EPOCH_COUNTER as *mut UInt64 };
-    let wp = unsafe { &mut GLOBAL_WRAPAROUND_COUNT as *mut UInt64 };
-    atomic_store_u64(ep, 0, ORDERING_RELEASE);
-    atomic_store_u64(wp, 0, ORDERING_RELEASE);
+    unsafe {
+        atomic_store_u64(&mut GLOBAL_EPOCH.epoch as *mut UInt64, 0, ORDERING_RELEASE);
+        atomic_store_int(&mut GLOBAL_EPOCH.wraparounds as *mut Int, 0, ORDERING_RELEASE);
+    }
+    invalidate_epoch_cache();
 }
 
 /// Test-only — force the global epoch counter forward by one increment.
@@ -731,23 +666,7 @@ public fn reset_for_tests() {
 /// `increment_generation` path; this entry-point exists exclusively to
 /// make the write-surface observable from test scope.
 public fn increment_epoch_for_tests() -> UInt64 {
-    // Advance the REAL epoch counter — the scalar shadow that
-    // `current_epoch()` observes and `reset_for_tests()` zeroes.  The
-    // scalar shadow IS the implemented epoch mechanism (see the
-    // `GLOBAL_EPOCH_COUNTER` doc): the record-method path
-    // `GLOBAL_EPOCH.increment_epoch()` routes through
-    // `&mut GLOBAL_EPOCH.epoch` (field-of-static-mut-struct), which the
-    // Tier-0 codegen does not cell-back, so it null-derefs at
-    // `CbgrExtended`.  Routing the write-surface through the same scalar
-    // cell + atomic ops as the read-surface makes the
-    // `reset → increment → current` sequence deterministic and
-    // self-consistent without depending on the unimplemented
-    // record-shaped static-mut path.
-    let rp = unsafe { &GLOBAL_EPOCH_COUNTER as *const UInt64 };
-    let next = atomic_load_u64(rp, ORDERING_ACQUIRE) + 1;
-    let wp = unsafe { &mut GLOBAL_EPOCH_COUNTER as *mut UInt64 };
-    atomic_store_u64(wp, next, ORDERING_RELEASE);
-    next
+    unsafe { GLOBAL_EPOCH.increment_epoch() }
 }
 
 // =============================================================================
