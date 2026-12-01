@@ -247,6 +247,37 @@ impl ProtocolChecker {
         Some(substitution)
     }
 
+    /// Each matching cleanup/copy head contributes a conjunction of premises.
+    /// Both declarations' binders are instantiated by the same head match.
+    pub(crate) fn resource_overlap_premises(
+        &self, receiver: &Type, required: &super::ProtocolBound, environment: ConstraintEnvironment<'_>,
+    ) -> Result<verum_common::List<verum_common::List<WhereClause>>, verum_common::Text> {
+        let mut alternatives = verum_common::List::new();
+        let key = self.make_protocol_key(&required.protocol);
+        let Some(index) = self.impls_by_protocol.get(&key) else { return Ok(alternatives); };
+        let mut remaining = 4096usize;
+        for candidate in index.candidates(receiver, self.requires_unfiltered_type_candidates(receiver)) {
+            let declaration = &self.impls[candidate];
+            match self.match_implementation_candidate_in_environment(
+                declaration, receiver, Some(&required.args), false, &environment,
+            ) {
+                CandidateMatch::Disjoint => continue,
+                CandidateMatch::Unknown => return Ok(verum_common::List::from_single(verum_common::List::new())),
+                CandidateMatch::Matched(substitution) => {
+                    let mut clauses = verum_common::List::new();
+                    for premise in environment.protocols.iter().chain(&declaration.where_clauses) {
+                        remaining = remaining.checked_sub(1 + premise.bounds.len())
+                            .ok_or_else(|| verum_common::Text::from("resource applicability proof budget exhausted"))?;
+                        clauses.push(premise.try_apply_subst(&substitution)?);
+                    }
+                    if clauses.is_empty() { return Ok(verum_common::List::from_single(clauses)); }
+                    alternatives.push(clauses);
+                }
+            }
+        }
+        Ok(alternatives)
+    }
+
     pub(super) fn match_implementation_candidate(
         &self,
         implementation: &ProtocolImpl,
