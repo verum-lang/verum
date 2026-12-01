@@ -7,6 +7,36 @@ use verum_fast_parser::Parser;
 use verum_types::{Type, TypeChecker};
 
 #[test]
+fn recording_checks_the_operand_and_exposes_only_its_declared_result() {
+    let accepted = errors(r#"
+        fn record<T>(value: T) -> Int {
+            @vbc(GRAD_BEGIN, value);
+            @vbc(GRAD_END, value)
+        }
+        fn scalar() -> fn(Float) -> Float {
+            |value:Float| {
+                @vbc(GRAD_BEGIN, value);
+                let primal = value * value;
+                let tape = @vbc(GRAD_END, primal);
+                @vbc(GRAD_BACKWARD, tape, 1.0)
+            }
+        }
+    "#);
+    assert!(accepted.is_empty(), "{accepted:?}");
+    for (source, reason) in [
+        ("fn bad(x:Float)->Int { @vbc(GRAD_BEGIN, x) }", "Mismatch"),
+        ("fn bad(x:Float)->Bool { @vbc(GRAD_END, x) }", "Mismatch"),
+        ("fn bad(x:Float) { @vbc(GRAD_BEGIN, x, x); }", "expects 1 argument"),
+        ("fn bad()->Int { @vbc(GRAD_END, missing) }", "missing"),
+        ("async fn later()->Float {1.0} fn bad()->fn(Float)->Float {
+            |x:Float| { @vbc(GRAD_BEGIN,x); later() } }", "excludes {Async}"),
+    ] {
+        let rejected = errors(source);
+        assert!(rejected.iter().any(|error| error.contains(reason)), "{source}: {rejected:?}");
+    }
+}
+
+#[test]
 fn heap_storage_uses_the_declared_raw_pointee_for_reads_and_writes() {
     let source = r#"
         fn roundtrip<T>(p: &unsafe mut T, value: T) -> T {

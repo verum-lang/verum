@@ -11961,7 +11961,7 @@ impl TypeChecker {
             .and_then(|operation| verum_vbc::intrinsics::lookup_intrinsic(&operation))
         {
             use verum_vbc::{
-                instruction::TypeInspection,
+                instruction::{Opcode, TypeInspection},
                 intrinsics::registry::{CodegenStrategy, InlineSequenceId},
             };
             if let Some(carrier) = operation.intrinsic.owned_slot_write_carrier() {
@@ -11983,6 +11983,15 @@ impl TypeChecker {
                 return self.check_raw_store_intrinsic(operation.intrinsic, args, expr);
             }
             match operation.intrinsic.strategy {
+                CodegenStrategy::DirectOpcode(opcode @ (Opcode::GradBegin | Opcode::GradEnd)) => {
+                    let [_, value] = args.as_slice() else {
+                        return Err(TypeError::wrong_arg_count(
+                            operation.intrinsic.name.into(), 1, args.len() - 1, expr.span,
+                        ));
+                    };
+                    self.synth_expr(value)?;
+                    return Ok(if opcode == Opcode::GradBegin { Type::Unit } else { Type::Int });
+                }
                 CodegenStrategy::InlineSequence(
                     slot @ (InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake
                         | InlineSequenceId::HeapSlotBorrow { .. }),
