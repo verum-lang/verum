@@ -1,0 +1,56 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: collections, set, ownership
+
+module public_set_values;
+mount core.collections.set.Set;
+
+type Marker is { value: Int };
+
+fn probe_empty() -> Int {
+    let values: Set<Text> = Set.new();
+    if values.is_empty() && values.len() == 0 { 1 } else { 0 }
+}
+
+fn probe_copied_keys() -> Int {
+    let mut values: Set<Text> = Set.new();
+    if !values.insert("alpha-key-stored-on-heap")
+        || values.insert("alpha-key-stored-on-heap")
+        || !values.insert("beta-key-stored-on-heap") { return 0; }
+    let mut copied = values.clone();
+    if !copied.remove("alpha-key-stored-on-heap") { return 0; }
+    if copied.len() == 1 && copied.contains("beta-key-stored-on-heap")
+        && values.len() == 2 && values.contains("alpha-key-stored-on-heap") { 1 } else { 0 }
+}
+
+fn next_capacity(calls: &mut Int) -> Int {
+    *calls = *calls + 1;
+    23
+}
+
+fn probe_capacity() -> Int {
+    let mut calls = 0;
+    let mut values: Set<Int> = Set.with_capacity(next_capacity(&mut calls));
+    if calls != 1 || values.capacity() < 23 || !values.insert(3) { return 0; }
+    if values.contains(3) && !values.is_empty() && values.len() == 1 { 1 } else { 0 }
+}
+
+fn inserted_then_returned(early: Bool) -> Int {
+    let mut values: Set<Text> = Set.new();
+    values.insert("resident");
+    if early { return 11; }
+    values.insert("second");
+    if values.len() == 2 { 17 } else { 0 }
+}
+
+fn probe_early_exit() -> Int {
+    let marker = Marker { value: 28 };
+    if inserted_then_returned(true) + inserted_then_returned(false) == marker.value { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_empty() == 1 && probe_copied_keys() == 1 && probe_capacity() == 1
+        && probe_early_exit() == 1 { 0 } else { 1 }
+}
