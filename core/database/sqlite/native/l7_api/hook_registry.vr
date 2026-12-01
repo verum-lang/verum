@@ -5,51 +5,16 @@
 )
 module core.database.sqlite.native.l7_api.hook_registry;
 
-// =============================================================================
-// l7_api/hook_registry.vr — handle-based hook dispatch (#151)
-// =============================================================================
-// Layer: 7 (public API + FFI bridge)
-// Spec: sqlite-native.md §13.6 (hooks) +
-//       SQLite C API: sqlite3_update_hook / sqlite3_commit_hook /
-//                     sqlite3_rollback_hook / sqlite3_wal_hook
-//
-// Pre-fix: `l7_api/hooks.vr` accepted `Heap<dyn HookProtocol>` for
-// every hook surface — violates the AGENTS.md "no dyn requirement"
-// architectural principle (Verum's idiomatic dispatch is sum-type
-// `match`).  Worse: there was no path for FFI callers (C / Rust /
-// any language using libSqlite via the C ABI) to register a
-// callback because `Heap<dyn ...>` carries a Verum-specific vtable
-// not exposed across the FFI boundary.
-//
-// Post-fix: this module ships a handle-based hook registry that:
-//
-//   1. Stores callbacks as Verum `fn` types (function pointers) —
-//      compatible with FFI's `extern "C" fn(...)` shape, no vtable
-//      indirection.
-//   2. Issues stable monotonic `HookHandle` IDs on registration
-//      that survive future re-registrations + work across the FFI
-//      boundary as plain integers.
-//   3. Supports unregister-by-handle (essential for FFI lifecycle
-//      management — caller doesn't keep a Verum-side reference,
-//      just the integer handle).
-//   4. Sum-typed dispatch via `HookSlot` enum — every dispatch is
-//      a monomorphic `match`, no runtime vtable lookup.
-//   5. Multiple subscribers per hook type (matches modern SQLite
-//      behaviour — pre-3.43 was last-subscriber-wins; recent
-//      versions support fan-out).
-//
-// Architecture: pure data — no I/O, no dependency on SqliteNativeConnection.
-// The registry is owned by SqliteNativeConnection (via a `HookHandleRegistry`
-// field); fire-events are method calls on the registry.  Sum-type
-// `HookSlot` discriminator + integer-keyed `List<Maybe<HookSlot>>`
-// store gives O(1) dispatch on the active handles for a given
-// hook type AND O(1) handle invalidation (set the slot to Maybe.None).
-// =============================================================================
+// A standalone registry supports multiple function subscribers per event.
+// A handle identifies its issuing registry, slot and kind. Deregistration
+// leaves the slot empty. Dispatch scans the slots in registration order.
+// Connection-level, last-subscriber-wins hooks use ext.registry instead.
 
-mount collections.{List, Map};
-mount base.{Result, Ok, Err, Text, Maybe};
+mount core.base.memory.Shared;
+mount collections.List;
+mount base.{Text, Maybe};
 mount core.database.sqlite.native.ext.hooks.{
-    UpdateOp, UoInsert, UoUpdate, UoDelete, op_name,
+    UpdateOp, UoInsert, UoUpdate, UoDelete,
     AuthAction, AuthDecision, AdAllow, AdDeny, AdIgnore,
 };
 
@@ -103,19 +68,20 @@ fn hook_kind_eq(a: &HookKind, b: &HookKind) -> Bool {
 // HookHandle — opaque integer ID returned to callers
 // -----------------------------------------------------------------------------
 
-/// Stable identifier for a registered hook.  Returned by
-/// `register_*` and consumed by `unregister(...)`.  Across the FFI
-/// boundary this is just an `Int64` — no Verum vtable, no
-/// language-specific machinery.  The `kind` field lets the
-/// dispatcher reject cross-kind unregister attempts (catches
-/// "unregister a commit hook with an update handle" misuse).
+/// A handle identifies one registration in its issuing registry. Keeping a
+/// handle alive preserves the registry identity even after that registry is dropped.
 public type HookHandle is {
+    scope: Maybe<Shared<Int>>,
     id: Int,
     kind: HookKind,
 };
 
+implement HookHandle {
+    public fn kind(&self) -> HookKind { self.kind }
+}
+
 public fn hook_handle_invalid() -> HookHandle {
-    HookHandle { id: -1, kind: HkUpdate }
+    HookHandle { scope: Maybe.None, id: -1, kind: HkUpdate }
 }
 
 public fn hook_handle_is_valid(h: &HookHandle) -> Bool {
@@ -192,7 +158,7 @@ fn hook_slot_kind(s: &HookSlot) -> HookKind {
 }
 
 // -----------------------------------------------------------------------------
-// HookHandleRegistry — owned by SqliteNativeConnection, fired from event sites
+// HookHandleRegistry — registry-local, stable subscriber handles
 // -----------------------------------------------------------------------------
 
 /// Slot-vector indexed by handle ID.  `slots[id] = Maybe.None` marks an
@@ -203,15 +169,15 @@ fn hook_slot_kind(s: &HookSlot) -> HookKind {
 /// where reuse is undesirable (FFI callers may keep handles after
 /// unregister and expect the no-op-on-stale semantics).
 public type affine HookHandleRegistry is {
+    scope: Shared<Int>,
     slots: List<Maybe<HookSlot>>,
-    next_id: Int,
     n_active: Int,
 };
 
 public fn hook_handle_registry_new() -> HookHandleRegistry {
     HookHandleRegistry {
+        scope: Shared<Int>.new(0),
         slots: List.new(),
-        next_id: 0,
         n_active: 0,
     }
 }
@@ -226,11 +192,10 @@ implement HookHandleRegistry {
     /// bookkeeping is in one place.
     fn register_internal(&mut self, slot: HookSlot) -> HookHandle {
         let kind = hook_slot_kind(&slot);
-        let id = self.next_id;
+        let id = self.slots.len();
         self.slots.push(Maybe.Some(slot));
-        self.next_id = self.next_id + 1;
         self.n_active = self.n_active + 1;
-        HookHandle { id: id, kind: kind }
+        HookHandle { scope: Maybe.Some(self.scope.clone()), id, kind }
     }
 
     /// Unregister by handle.  Returns `true` if the handle pointed
@@ -238,35 +203,21 @@ implement HookHandleRegistry {
     /// out of range.  Does NOT shift other slots (handle IDs stay
     /// stable across unregister-of-other-slots).
     public fn unregister(&mut self, h: &HookHandle) -> Bool {
-        if h.id < 0 || h.id >= self.slots.len() { return false; }
-        let cur = &self.slots[h.id];
-        match cur {
-            Maybe.Some(s) => {
-                let s_kind = hook_slot_kind(s);
-                if !hook_kind_eq(&s_kind, &h.kind) {
-                    // Cross-kind unregister attempt — reject.  The
-                    // FFI caller passed a handle for one hook surface
-                    // but the slot at that ID is now a different
-                    // surface (means the registry was reused after
-                    // a prior unregister + re-register; with our
-                    // never-reuse policy this branch is dead, but
-                    // we keep the check for forward-compat).
-                    false
-                } else {
-                    self.slots[h.id] = Maybe.None;
-                    self.n_active = self.n_active - 1;
-                    true
-                }
-            }
-            Maybe.None => false,
-        }
+        if !self.is_live(h) { return false; }
+        self.slots[h.id] = Maybe.None;
+        self.n_active = self.n_active - 1;
+        true
     }
 
     /// `true` iff the handle still references a live slot.  FFI
     /// callers can probe this before an `unregister` to avoid the
     /// false return on already-freed handles.
     public fn is_live(&self, h: &HookHandle) -> Bool {
-        if h.id < 0 || h.id >= self.slots.len() { return false; }
+        let belongs = match &h.scope {
+            Maybe.Some(scope) => self.scope.ptr_eq(scope),
+            Maybe.None => false,
+        };
+        if !belongs || h.id < 0 || h.id >= self.slots.len() { return false; }
         let cur = &self.slots[h.id];
         match cur {
             Maybe.Some(s) => hook_kind_eq(&hook_slot_kind(s), &h.kind),
@@ -327,7 +278,7 @@ implement HookHandleRegistry {
         while i < self.slots.len() {
             match &self.slots[i] {
                 Maybe.Some(s) => match s {
-                    HsUpdate(f) => f(clone_update_op(&op), db, table, rowid),
+                    HsUpdate(f) => (*f)(clone_update_op(&op), db, table, rowid),
                     _ => {},
                 },
                 Maybe.None => {},
@@ -341,7 +292,7 @@ implement HookHandleRegistry {
         while i < self.slots.len() {
             match &self.slots[i] {
                 Maybe.Some(s) => match s {
-                    HsPreUpdate(f) => f(clone_update_op(&op), db, table, rowid),
+                    HsPreUpdate(f) => (*f)(clone_update_op(&op), db, table, rowid),
                     _ => {},
                 },
                 Maybe.None => {},
@@ -360,7 +311,7 @@ implement HookHandleRegistry {
             match &self.slots[i] {
                 Maybe.Some(s) => match s {
                     HsCommit(f) => {
-                        if f() { vetoed = true; }
+                        if (*f)() { vetoed = true; }
                     }
                     _ => {},
                 },
@@ -376,7 +327,7 @@ implement HookHandleRegistry {
         while i < self.slots.len() {
             match &self.slots[i] {
                 Maybe.Some(s) => match s {
-                    HsRollback(f) => f(),
+                    HsRollback(f) => (*f)(),
                     _ => {},
                 },
                 Maybe.None => {},
@@ -394,7 +345,7 @@ implement HookHandleRegistry {
             match &self.slots[i] {
                 Maybe.Some(s) => match s {
                     HsWal(f) => {
-                        let rc = f(db_name, n_frames);
+                        let rc = (*f)(db_name, n_frames);
                         if rc != 0 { return rc; }
                     }
                     _ => {},
@@ -418,7 +369,7 @@ implement HookHandleRegistry {
                 Maybe.Some(s) => match s {
                     HsBusy(f) => {
                         have_any = true;
-                        if !f(retry_count) { all_retry = false; }
+                        if !(*f)(retry_count) { all_retry = false; }
                     }
                     _ => {},
                 },
@@ -439,7 +390,7 @@ implement HookHandleRegistry {
             match &self.slots[i] {
                 Maybe.Some(s) => match s {
                     HsProgress(f) => {
-                        if f() { interrupt = true; }
+                        if (*f)() { interrupt = true; }
                     }
                     _ => {},
                 },
@@ -461,7 +412,7 @@ implement HookHandleRegistry {
             match &self.slots[i] {
                 Maybe.Some(s) => match s {
                     HsAuthorizer(f) => {
-                        let d = f(action);
+                        let d = (*f)(action);
                         decision = combine_auth_decision(&decision, &d);
                     }
                     _ => {},
@@ -478,7 +429,7 @@ implement HookHandleRegistry {
         while i < self.slots.len() {
             match &self.slots[i] {
                 Maybe.Some(s) => match s {
-                    HsTrace(f) => f(sql),
+                    HsTrace(f) => (*f)(sql),
                     _ => {},
                 },
                 Maybe.None => {},

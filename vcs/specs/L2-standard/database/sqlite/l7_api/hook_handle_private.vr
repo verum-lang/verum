@@ -1,0 +1,10 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, hooks, visibility
+// @expected-error: E202
+
+module sqlite_private_hook_handle;
+mount core.database.sqlite.native.l7_api.hook_registry.HookHandle;
+fn forge(handle: &mut HookHandle) { handle.id = 0; }
+fn main() {}
