@@ -77,7 +77,7 @@ mount core.intrinsics.runtime.time.{monotonic_nanos, sleep_ns};
 // Platform-specific I/O engine
 // Mounted rather than inherited: §4ter — the prelude carries only what
 // the LANGUAGE requires, and this is library API.
-mount core.sync.{Mutex, Condvar, AtomicInt, AtomicBool, MemoryOrdering, Send};
+mount core.sync.{Mutex, MutexGuard, Condvar, AtomicInt, AtomicBool, MemoryOrdering, Send};
 
 mount core.sys.io_engine.{
     IOEngine, CompletionOp, CompletionResult, EngineDuration,
@@ -1151,6 +1151,21 @@ type TaskQueues is {
     signals: Mutex<Map<Int, Bool>>,
 };
 
+fn ready_queue_size(queue: &Mutex<List<Heap<TaskEntry>>>) -> Int {
+    let guard: MutexGuard<List<Heap<TaskEntry>>> = queue.lock().unwrap_or_else(|p| p.into_inner());
+    (*guard).len()
+}
+
+fn take_ready_task(queue: &Mutex<List<Heap<TaskEntry>>>, remaining: Int) -> Maybe<Heap<TaskEntry>> {
+    let mut guard: MutexGuard<List<Heap<TaskEntry>>> = queue.lock().unwrap_or_else(|p| p.into_inner());
+    let count = (*guard).len();
+    // Keep entries woken during this turn out of the original ready prefix.
+    // An inner await or another worker may already have taken a sibling.
+    if count > remaining { (*guard).swap(remaining - 1, count - 1); }
+    let task: Maybe<Heap<TaskEntry>> = (*guard).pop();
+    task
+}
+
 implement TaskQueues {
     fn new() -> TaskQueues {
         TaskQueues {
@@ -2023,16 +2038,18 @@ implement AsyncRuntime {
     /// Returns the number of tasks that completed during this tick.
     fn process_ready_tasks(&self) -> Int {
         let budget = self.config.poll_budget;
-        let mut tasks_to_poll: List<Heap<TaskEntry>> = List.new();
-        {
-            let mut ready = self.queues.ready.lock().unwrap_or_else(|p| p.into_inner());
-            while !ready.is_empty() && tasks_to_poll.len() < budget {
-                if let Maybe.Some(task) = ready.pop() { tasks_to_poll.push(task); }
-            }
-        }
+        let at_start = ready_queue_size(&self.queues.ready);
+        let available = at_start.min(budget);
         let mut completed = 0;
-        for entry in tasks_to_poll.into_iter() {
-            if self.poll_one_task(entry) { completed = completed + 1; }
+        let mut taken = 0;
+        // A task can await a sibling from this same turn. Take each task
+        // immediately before its poll so that sibling stays schedulable.
+        while taken < available {
+            match take_ready_task(&self.queues.ready, at_start - taken) {
+                Maybe.Some(task) => if self.poll_one_task(task) { completed += 1; },
+                Maybe.None => break,
+            }
+            taken += 1;
         }
         completed
     }
@@ -2340,6 +2357,30 @@ implement Drop for LocalTask {
 // A timer or another thread can set the notification bit. Only the owning
 // executor has the future, its captures, and the authority to poll or drop it.
 type LocalWakeData is { notified: Shared<AtomicBool>, handles: AtomicInt };
+
+// An inline protocol await may run inside an already-polled runtime task.
+// Its notification belongs to this await, independently of the outer task.
+public(in core) fn register_protocol_await() -> Maybe<Shared<AtomicBool>> {
+    if current_runtime().is_none() { return Maybe.None; }
+    Maybe.Some(Shared.new(AtomicBool.new(false)))
+}
+
+public(in core) fn protocol_await_waker(signal: &Maybe<Shared<AtomicBool>>) -> Waker {
+    match signal {
+        Maybe.Some(notified) => local_waker(notified.clone()),
+        Maybe.None => noop_waker(),
+    }
+}
+
+public(in core) fn service_protocol_await(signal: &Maybe<Shared<AtomicBool>>) -> Bool {
+    let notified = match signal { Maybe.Some(flag) => flag, Maybe.None => return true };
+    let runtime = match current_runtime() { Maybe.Some(active) => active, Maybe.None => return true };
+    runtime.drain_expired_timers(monotonic_nanos());
+    runtime.process_ready_tasks();
+    if notified.get().swap(false, MemoryOrdering.AcqRel) { return true; }
+    if !runtime.queues_nonempty() { sleep_ns(50_000); }
+    false
+}
 
 fn local_waker(notified: Shared<AtomicBool>) -> Waker {
     let owner = Heap.new(LocalWakeData { notified, handles: AtomicInt.new(1) });

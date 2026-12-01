@@ -456,3 +456,21 @@ async fn probe() -> Int {{
         assert_eq!(result.as_i64(), 42);
     }
 }
+
+#[path = "fixtures/joined_task.rs"]
+mod joined_task;
+
+#[test]
+fn registered_runtime_runs_tasks_awaited_by_a_sibling() {
+    let program = concat!(
+        include_str!("../../../core-tests/async/executor/protocol_await_test.vr"),
+        "\nfn probe_registered_await() -> Int {",
+        "test_waiting_join_handle_runs_and_observes_woken_child();",
+        "test_join_handle_with_ready_child_retains_result();",
+        "test_waiting_task_can_reach_an_already_queued_sibling();",
+        "test_waiting_join_handle_observes_timer_wake();",
+        "test_standalone_future_still_repolls_after_yield(); 1 }",
+    );
+    let module = joined_task::module_with_rosters("async/executor.vr", program, &["protocol_await.symbols"]);
+    joined_task::check_both_images(module, "core.async.executor.probe_registered_await", 1);
+}
