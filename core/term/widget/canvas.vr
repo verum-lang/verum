@@ -14,7 +14,6 @@ mount super.super.render.buffer.Buffer;
 mount super.super.layout.rect.Rect;
 mount super.super.style.style.Style;
 mount super.super.style.color.Color;
-mount core.math.{abs, sqrt, floor, round};
 
 // =============================================================================
 // CanvasMode — resolution mode for pixel rendering
@@ -218,6 +217,65 @@ implement PixelCanvas {
         }
     }
 
+    /// Draw the pixels between two endpoints, including both endpoints.
+    fn line(&mut self, x1: Int, y1: Int, x2: Int, y2: Int, color: Color) {
+        let mut cx = x1;
+        let mut cy = y1;
+
+        let dx = (x2 - x1).abs();
+        let dy = (y2 - y1).abs();
+        let sx = if x1 < x2 { 1 } else { -1 };
+        let sy = if y1 < y2 { 1 } else { -1 };
+        let mut err = dx - dy;
+
+        loop {
+            self.set(cx, cy, color);
+
+            if cx == x2 && cy == y2 { break; }
+
+            let e2 = 2 * err;
+            if e2 > -dy {
+                err = err - dy;
+                cx = cx + sx;
+            }
+            if e2 < dx {
+                err = err + dx;
+                cy = cy + sy;
+            }
+        }
+    }
+
+    /// Draw a circle in pixel coordinates using the midpoint algorithm.
+    fn circle(&mut self, pcx: Int, pcy: Int, pr: Int, color: Color) {
+        if pr <= 0 { return; }
+
+        // Midpoint circle algorithm
+        let mut px = pr;
+        let mut py = 0;
+        let mut d = 1 - pr;
+
+        while px >= py {
+            // Plot all 8 octants
+            self.set(pcx + px, pcy + py, color);
+            self.set(pcx - px, pcy + py, color);
+            self.set(pcx + px, pcy - py, color);
+            self.set(pcx - px, pcy - py, color);
+            self.set(pcx + py, pcy + px, color);
+            self.set(pcx - py, pcy + px, color);
+            self.set(pcx + py, pcy - px, color);
+            self.set(pcx - py, pcy - px, color);
+
+            py = py + 1;
+
+            if d <= 0 {
+                d = d + 2 * py + 1;
+            } else {
+                px = px - 1;
+                d = d + 2 * py - 2 * px + 1;
+            }
+        }
+    }
+
     /// Clear all pixels.
     public fn clear(&mut self) {
         for i in 0..self.pixels.len() {
@@ -235,7 +293,7 @@ implement PixelCanvas {
 /// World coordinates (Float) are mapped to pixel coordinates (Int) based on
 /// the canvas bounds.
 public type Painter is {
-    canvas: &mut PixelCanvas,
+    canvas: PixelCanvas,
     color: Color,
     x_bounds: (Float, Float),
     y_bounds: (Float, Float),
@@ -248,8 +306,8 @@ implement Painter {
         let max = self.x_bounds.1;
         if max <= min { return 0; }
         let ratio = (x - min) / (max - min);
-        let px = ratio * (self.canvas.width as Float);
-        floor(px) as Int
+        let px = ratio * ((self.canvas.width - 1) as Float);
+        px.floor() as Int
     }
 
     /// Map a world-space y coordinate to a pixel y coordinate.
@@ -259,8 +317,8 @@ implement Painter {
         let max = self.y_bounds.1;
         if max <= min { return 0; }
         let ratio = (y - min) / (max - min);
-        let py = (1.0 - ratio) * (self.canvas.height as Float);
-        floor(py) as Int
+        let py = (1.0 - ratio) * ((self.canvas.height - 1) as Float);
+        py.floor() as Int
     }
 
     /// Set a single pixel in world coordinates.
@@ -282,30 +340,7 @@ implement Painter {
         let px2 = self.map_x(x2);
         let py2 = self.map_y(y2);
 
-        let mut cx = px1;
-        let mut cy = py1;
-
-        let dx = abs((px2 - px1) as Float) as Int;
-        let dy = abs((py2 - py1) as Float) as Int;
-        let sx = if px1 < px2 { 1 } else { -1 };
-        let sy = if py1 < py2 { 1 } else { -1 };
-        let mut err = dx - dy;
-
-        loop {
-            self.canvas.set(cx, cy, self.color);
-
-            if cx == px2 && cy == py2 { break; }
-
-            let e2 = 2 * err;
-            if e2 > -dy {
-                err = err - dy;
-                cx = cx + sx;
-            }
-            if e2 < dx {
-                err = err + dx;
-                cy = cy + sy;
-            }
-        }
+        self.canvas.line(px1, py1, px2, py2, self.color);
     }
 
     /// Draw a rectangle outline in world coordinates.
@@ -330,38 +365,12 @@ implement Painter {
         let x_min = self.x_bounds.0;
         let x_max = self.x_bounds.1;
         let pr = if x_max > x_min {
-            floor(r / (x_max - x_min) * (self.canvas.width as Float)) as Int
+            (r / (x_max - x_min) * ((self.canvas.width - 1) as Float)).floor() as Int
         } else {
             0
         };
 
-        if pr <= 0 { return; }
-
-        // Midpoint circle algorithm
-        let mut px = pr;
-        let mut py = 0;
-        let mut d = 1 - pr;
-
-        while px >= py {
-            // Plot all 8 octants
-            self.canvas.set(pcx + px, pcy + py, self.color);
-            self.canvas.set(pcx - px, pcy + py, self.color);
-            self.canvas.set(pcx + px, pcy - py, self.color);
-            self.canvas.set(pcx - px, pcy - py, self.color);
-            self.canvas.set(pcx + py, pcy + px, self.color);
-            self.canvas.set(pcx - py, pcy + px, self.color);
-            self.canvas.set(pcx + py, pcy - px, self.color);
-            self.canvas.set(pcx - py, pcy - px, self.color);
-
-            py = py + 1;
-
-            if d <= 0 {
-                d = d + 2 * py + 1;
-            } else {
-                px = px - 1;
-                d = d + 2 * py - 2 * px + 1;
-            }
-        }
+        self.canvas.circle(pcx, pcy, pr, self.color);
     }
 }
 
@@ -387,16 +396,6 @@ const BRAILLE_DOTS: List<List<Int>> = [
 
 /// Braille base codepoint.
 const BRAILLE_BASE: Int = 0x2800;
-
-/// Convert a braille codepoint to a UTF-8 text character.
-fn braille_char(codepoint: Int) -> Text {
-    // Braille block U+2800..U+28FF is in the 3-byte UTF-8 range
-    // Encoding: 1110xxxx 10xxxxxx 10xxxxxx
-    let b1 = 0xE0 | ((codepoint >> 12) & 0x0F);
-    let b2 = 0x80 | ((codepoint >> 6) & 0x3F);
-    let b3 = 0x80 | (codepoint & 0x3F);
-    Text.from_bytes([b1 as UInt8, b2 as UInt8, b3 as UInt8])
-}
 
 // =============================================================================
 // Canvas widget
@@ -462,9 +461,9 @@ implement Canvas {
 
     /// Add a shape to be drawn.
     public fn paint(self, shape: Heap<dyn Shape>) -> Canvas {
-        let mut shapes = self.shapes;
-        shapes.push(shape);
-        Canvas { shapes: shapes, ..self }
+        let mut canvas = self;
+        canvas.shapes.push(shape);
+        canvas
     }
 }
 
@@ -500,32 +499,26 @@ implement Widget for Canvas {
         let pixel_w = canvas_area.width() * px_per_col;
         let pixel_h = canvas_area.height() * px_per_row;
 
-        // Create pixel canvas and painter
-        let mut pixel_canvas = PixelCanvas.new(pixel_w, pixel_h);
-        {
-            let mut painter = Painter {
-                canvas: &mut pixel_canvas,
-                color: Color.White,
-                x_bounds: self.x_bounds,
-                y_bounds: self.y_bounds,
-            };
-
-            // Draw all shapes
-            for shape in &self.shapes {
-                shape.draw(&mut painter);
-            }
-        }  // painter dropped here, releasing mutable borrow of pixel_canvas
+        let mut painter = Painter {
+            canvas: PixelCanvas.new(pixel_w, pixel_h),
+            color: Color.White,
+            x_bounds: self.x_bounds,
+            y_bounds: self.y_bounds,
+        };
+        for shape in &self.shapes {
+            shape.draw(&mut painter);
+        }
 
         // Render pixel canvas to terminal buffer
         match self.mode {
             Braille => {
-                render_braille(&pixel_canvas, canvas_area, buf);
+                render_braille(&painter.canvas, canvas_area, buf);
             }
             HalfBlock => {
-                render_half_block(&pixel_canvas, canvas_area, buf);
+                render_half_block(&painter.canvas, canvas_area, buf);
             }
             Block => {
-                render_block(&pixel_canvas, canvas_area, buf);
+                render_block(&painter.canvas, canvas_area, buf);
             }
         }
     }
@@ -561,7 +554,7 @@ fn render_braille(canvas: &PixelCanvas, area: Rect, buf: &mut Buffer) {
             }
 
             if pattern != 0 {
-                let ch = braille_char(BRAILLE_BASE + pattern);
+                let ch = Text.from_char((BRAILLE_BASE + pattern) as Char);
                 let s = Style.new().fg(cell_color);
                 buf.get_mut(area.x + cx, area.y + cy).set_char(&ch, s);
             }

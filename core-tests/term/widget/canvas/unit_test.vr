@@ -7,9 +7,13 @@
 //   * Marker 4-variant (Dot / Braille / HalfBlock / Block)
 // =============================================================================
 
-mount core.term.widget.canvas.{CanvasMode, Marker};
-mount core.base.maybe.{Maybe, Some, None};
-mount core.base.result.{Result, Ok, Err};
+mount core.base.memory.Heap;
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
+mount core.term.style.color.Color;
+mount core.term.style.style.Style;
+mount core.term.widget.canvas.{Canvas, CanvasMode, LineShape, Marker, Shape};
+mount core.term.widget.protocol.Widget;
 
 // =============================================================================
 // Section 1: CanvasMode 3-variant
@@ -112,6 +116,43 @@ fn test_marker_block_disjoint() {
     assert(!(m is Marker.Dot));
     assert(!(m is Marker.Braille));
     assert(!(m is Marker.HalfBlock));
+}
+
+@test
+fn test_braille_boundary_dots_and_colors() {
+    let top = Heap.new(LineShape.new(0.0, 1.0, 0.0, 1.0, Color.Red));
+    let first = Canvas.new().paint(top as Heap<dyn Shape>);
+    let mut buffer = Buffer.new(1, 1);
+    first.render(Rect.new(0, 0, 1, 1), &mut buffer);
+    assert(*buffer.get(0, 0).grapheme() == "⠁");
+    assert(buffer.get(0, 0).style() == Style.new().fg(Color.Red));
+
+    let bottom = Heap.new(LineShape.new(1.0, 0.0, 1.0, 0.0, Color.Blue));
+    let both = first.paint(bottom as Heap<dyn Shape>);
+    both.render(Rect.new(0, 0, 1, 1), &mut buffer);
+    assert(*buffer.get(0, 0).grapheme() == "⢁");
+    assert(buffer.get(0, 0).style() == Style.new().fg(Color.Blue));
+}
+
+@test
+fn test_block_diagonal_with_offset_and_world_bounds() {
+    let line = Heap.new(LineShape.new(-2.0, 10.0, 2.0, 20.0, Color.Green));
+    let canvas = Canvas.new().mode(CanvasMode.Block)
+        .x_bounds(-2.0, 2.0).y_bounds(10.0, 20.0)
+        .paint(line as Heap<dyn Shape>);
+    let mut buffer = Buffer.new(5, 5);
+    canvas.render(Rect.new(1, 1, 3, 3), &mut buffer);
+    for y in 0..5 {
+        for x in 0..5 {
+            let cell = buffer.get(x, y);
+            if x >= 1 && x <= 3 && x + y == 4 {
+                assert(*cell.grapheme() == "█");
+                assert(cell.style() == Style.new().fg(Color.Green));
+            } else {
+                assert(*cell.grapheme() == " ");
+            }
+        }
+    }
 }
 
 fn main() {}
