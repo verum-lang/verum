@@ -1724,6 +1724,10 @@ fn the_receiver_selects_its_unparameterized_protocol_with_a_byte_argument() {
         implement Reader for Source {
             fn decode(&self, marker: Byte) -> Int { self.offset + (marker as Int) }
         }
+        type SecondReader is protocol { fn decode(&self, marker: Byte) -> Int; };
+        implement SecondReader for Source {
+            fn decode(&self, marker: Byte) -> Int { self.offset - (marker as Int) }
+        }
         implement Source { fn other(&self, marker: Byte) -> Int { 0 } }
         fn read<R: Reader>(reader: &R, marker: Byte) -> Int { reader.decode(marker) }
         fn run() -> Int { read(&Source { offset: 3 }, 23_u8) }
@@ -1732,21 +1736,33 @@ fn the_receiver_selects_its_unparameterized_protocol_with_a_byte_argument() {
 
     let source = module.types.iter()
         .position(|owner| module.get_string(owner.name) == Some("Source")).unwrap();
-    let alternate = module.find_function_by_name("consumer.Source.other").unwrap();
-    for competing in [false, true] {
+    let protocol = |name| module.types.iter()
+        .find(|ty| module.get_string(ty.name) == Some(name)).unwrap().id;
+    let first = protocol("Reader");
+    let second = protocol("SecondReader");
+    let source_rows = &module.types[source].protocols;
+    let reader = source_rows.iter().find(|row| row.protocol.0 == first.0).unwrap();
+    let other_decode = source_rows.iter().find(|row| row.protocol.0 == second.0).unwrap().methods[0];
+    let wrong_name = module.find_function_by_name("consumer.Source.other").unwrap().0;
+    assert_ne!(reader.methods[0], other_decode);
+
+    for (member, reason) in [
+        (None, "no implementation"),
+        (Some(wrong_name), "selects a different declared method"),
+        (Some(other_decode), "multiple implementations"),
+    ] {
         let mut altered = module.clone();
         let rows = &mut altered.types[source].protocols;
-        if competing {
-            let mut row = rows[0].clone();
-            row.methods[0] = alternate.0;
+        if let Some(method) = member {
+            let mut row = reader.clone();
+            row.methods[0] = method;
             rows.push(row);
         } else {
-            rows.clear();
+            rows.retain(|row| row.protocol.0 != first.0);
         }
         let entry = altered.find_function_by_name("consumer.run").unwrap();
         let error = verum_vbc::interpreter::Interpreter::new(altered.into())
             .execute_function(entry).unwrap_err();
-        let reason = if competing { "multiple implementations" } else { "no implementation" };
         assert!(error.to_string().contains(reason), "{error}");
     }
 }
