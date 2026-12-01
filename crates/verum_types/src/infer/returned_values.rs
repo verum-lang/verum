@@ -1168,17 +1168,21 @@ impl TypeChecker {
             return Some(List::from_single(place));
         }
         let declared_receiver = self.type_registry.declared_receiver(span).cloned();
-        let facts = self.returned_body_types(
+        let Some(facts) = self.returned_body_types(
             &derivation,
             &params,
             declared_receiver.as_ref(),
             Some(&return_type),
             span,
-        ).or_else(|| {
+        ) else {
             tracing::trace!(target: "verum_types::ownership", ?span,
                 receiver = ?declared_receiver, "selected body has no complete value derivation");
-            None
-        })?;
+            return if args.is_empty() {
+                self.checked_receiver_backing_origins(receiver?, declared_receiver.as_ref()?, span)
+            } else {
+                None
+            };
+        };
         // An assignment destroys the old value as well as constructing its
         // replacement. Nominal shape alone is not a lifecycle contract.
         for ty in &facts.writes {
@@ -1345,6 +1349,73 @@ impl TypeChecker {
             self.invalidate_input_referent_refinements(mutable_inputs);
         }
         Some(origins)
+    }
+
+    /// Every returned reference in this selected body addresses an element
+    /// or range in a shared backing allocation stored in the receiver. The
+    /// caller must also prove the complete body and its write footprint.
+    pub(super) fn returns_shared_receiver_backing(
+        &self, receiver: &Type, span: verum_ast::Span
+    ) -> bool {
+        let Some(body) = self.type_registry.returned_value(span) else {
+            return false;
+        };
+        let mut pending = List::from_single(body.result);
+        let mut visited = Set::new();
+        let mut found = false;
+        while let Some(index) = pending.pop() {
+            if !visited.insert(index) {
+                continue;
+            }
+            match body.nodes.get(index) {
+                Some(ReturnedValueNode::Choice { arms, .. }) => pending.extend(arms.iter().copied()),
+                Some(ReturnedValueNode::Variant { fields, .. } | ReturnedValueNode::Tuple(fields)) => {
+                    pending.extend(fields.iter().copied());
+                }
+                Some(ReturnedValueNode::Literal(_)) => (),
+                Some(ReturnedValueNode::BorrowedIndex { source, mutable: false, .. }) => {
+                    let Some(ReturnedValueNode::Field { source, name }) = body.nodes.get(*source) else {
+                        return false;
+                    };
+                    if !matches!(body.nodes.get(*source), Some(ReturnedValueNode::Receiver))
+                        || !matches!(self.lookup_field_type(receiver, name),
+                            Some(Type::Reference { mutable: false, inner } | Type::CheckedReference { mutable: false, inner })
+                            if inner.sequence_domain().is_some())
+                    {
+                        return false;
+                    }
+                    found = true;
+                }
+                _ => return false,
+            }
+        }
+        found
+    }
+
+    fn checked_receiver_backing_origins(
+        &mut self,
+        receiver: &Expr,
+        declared: &Type,
+        span: verum_ast::Span,
+    ) -> Option<List<RecordReceiver>> {
+        let Type::Reference { mutable: true, inner } = declared else {
+            return None;
+        };
+        if !self.returns_shared_receiver_backing(inner, span) {
+            return None;
+        }
+        // This checks the selected declaration in its own module, including
+        // guards, bounds, every call and cleanup, before observing the input.
+        let super::callable_properties::ReceiverLoanWrites::Fields(writes) =
+            self.selected_receiver_loan_writes(span)?
+        else {
+            return None;
+        };
+        if !writes.is_empty() {
+            return None;
+        }
+        let places = self.closed_call_input_origins(receiver, declared, CallInputUse::Observed)?;
+        Some(self.projected_origins_for_type(declared.clone(), places, span)?.1)
     }
 
     pub(super) fn invalidate_input_referent_refinements<'a>(&mut self, inputs: impl IntoIterator<Item = &'a Expr>) {
