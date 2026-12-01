@@ -202,11 +202,13 @@ public type DeleteStmt is {
 // DDL — CREATE / DROP / ALTER
 // -----------------------------------------------------------------------------
 
+mount core.database.sqlite.native.constraints.spec.FkAction;
+
 public type TableConstraint is
       TcPrimaryKey(List<Text> /* columns */, Maybe<SqlOnConflict>, Bool /* autoincrement */)
     | TcUnique(List<Text>, Maybe<SqlOnConflict>)
     | TcCheck(Expr)
-    | TcForeignKey(List<Text>, TableRef, List<Text>);
+    | TcForeignKey(List<Text>, TableRef, List<Text>, FkAction, FkAction);
 
 public type ColumnDef is {
     public(in core.database.sqlite.native) name: Text,
@@ -219,9 +221,9 @@ public type ColumnConstraint is
     | CcNotNull(Maybe<SqlOnConflict>)
     | CcUnique(Maybe<SqlOnConflict>)
     | CcCheck(Expr)
-    | CcDefault(Expr)
+    | CcDefault(Expr, Maybe<Text>)
     | CcCollate(Text)
-    | CcForeignKey(TableRef, List<Text>);
+    | CcForeignKey(TableRef, List<Text>, FkAction, FkAction);
 
 public type CreateTableStmt is {
     public(in core.database.sqlite.native) if_not_exists: Bool,

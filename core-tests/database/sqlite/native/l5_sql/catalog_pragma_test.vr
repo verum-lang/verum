@@ -1,0 +1,101 @@
+module core.database.sqlite.native.l5_sql.tests.catalog_binding;
+
+mount core.base.result.Result;
+mount core.database.sqlite.native.l4_vdbe.register.{Register, RText, RInt, RNull};
+mount core.database.sqlite.native.l5_sql.ast.{SqlStatement, SPragma, SqlLiteral, LInt, LText};
+mount core.database.sqlite.native.l5_sql.catalog_pragma.{bind_catalog_pragma, CatalogPragma};
+mount core.database.sqlite.native.l5_sql.parser.parse_one;
+mount core.database.sqlite.native.l6_session.schema_cache.{SchemaCache, schema_cache_new};
+mount core.database.sqlite.native.l6_session.sqlite_schema_parser.load_schema_from_rows;
+
+fn bind(schema: &SchemaCache, sql: &Text) -> Result<CatalogPragma, Text> {
+    match parse_one(sql) {
+        Result.Ok(SPragma(name, object)) => bind_catalog_pragma(&name, &object, schema),
+        _ => Result.Err("expected PRAGMA"),
+    }
+}
+
+fn verify_loaded_catalog() -> Result<Int, Text> {
+    // sqlite_schema may yield an automatic index before its owning table.
+    let rows: List<List<Register>> = [
+        [RText("index"), RText("sqlite_autoindex_items_1"), RText("items"), RInt(3), RNull],
+        [RText("table"), RText("items"), RText("items"), RInt(2),
+            RText("CREATE TABLE items(label TEXT UNIQUE DEFAULT 'two', id INTEGER PRIMARY KEY)")],
+        [RText("index"), RText("ordering"), RText("items"), RInt(4), RText("CREATE INDEX ordering ON items(id,label)")],
+    ];
+    let mut schema = schema_cache_new();
+    load_schema_from_rows(&mut schema, "main", &rows);
+    if schema.table_count() != 1 || schema.index_count() != 2 { return Result.Ok(2); }
+    let columns = bind(&schema, "PRAGMA table_info(items)")?;
+    if columns.columns.len() != 6 || columns.rows.len() != 2
+        || !(columns.rows[1][5] is LInt(1)) { return Result.Ok(3); }
+    match &columns.rows[0][4] { LText(text) if text == "'two'" => {}, _ => { return Result.Ok(4); } }
+    let indexes = bind(&schema, "PRAGMA main.index_list(items)")?;
+    if indexes.rows.len() != 2 { return Result.Ok(5); }
+    match (&indexes.rows[0][1], &indexes.rows[1][3]) {
+        (LText(first), LText(origin)) if first == "ordering" && origin == "u" => {},
+        _ => { return Result.Ok(6); }
+    }
+    let terms = bind(&schema, "PRAGMA index_info(ordering)")?;
+    if terms.rows.len() != 2 || !(terms.rows[0][1] is LInt(1)) || !(terms.rows[1][1] is LInt(0)) {
+        return Result.Ok(7);
+    }
+    let root = bind(&schema, "PRAGMA table_info(sqlite_schema)")?;
+    if root.rows.len() != 5 { return Result.Ok(8); }
+    match &root.rows[3][2] { LText(ty) if ty == "INT" => {}, _ => { return Result.Ok(9); } }
+    if bind(&schema, "PRAGMA main.foreign_key_check").is_ok() { return Result.Ok(10); }
+    Result.Ok(1)
+}
+
+fn probe_catalog_binding() -> Int {
+    match verify_loaded_catalog() {
+        Result.Ok(value) => value,
+        Result.Err(reason) => { print(reason); 11 }
+    }
+}
+
+fn check_table_primary_index() -> Result<Int, Text> {
+    // A WITHOUT ROWID primary index shares the table root. Only the UNIQUE
+    // constraint and the explicit index have their own sqlite_schema rows.
+    let rows: List<List<Register>> = [
+        [RText("table"), RText("original"), RText("original"), RInt(2),
+            RText("CREATE TABLE original(a INTEGER, b TEXT UNIQUE, c TEXT, PRIMARY KEY(c,a)) WITHOUT ROWID")],
+        [RText("index"), RText("sqlite_autoindex_original_1"), RText("original"), RInt(3), RNull],
+        [RText("index"), RText("explicit"), RText("original"), RInt(4),
+            RText("CREATE INDEX explicit ON original(b,a)")],
+    ];
+    let mut schema = schema_cache_new();
+    load_schema_from_rows(&mut schema, "main", &rows);
+    if schema.index_count() != 3 { return Result.Ok(2); }
+    let indexes = bind(&schema, "PRAGMA index_list(original)")?;
+    if indexes.rows.len() != 3 { return Result.Ok(3); }
+    match (&indexes.rows[0][3], &indexes.rows[1][3], &indexes.rows[2][3]) {
+        (LText(explicit), LText(primary), LText(unique)) if explicit == "c" && primary == "pk" && unique == "u" => {},
+        _ => { return Result.Ok(4); }
+    }
+    let terms = bind(&schema, "PRAGMA index_info(original)")?;
+    let automatic = bind(&schema, "PRAGMA index_info(sqlite_autoindex_original_2)")?;
+    if terms.rows.len() != 2 || automatic.rows.len() != 2
+        || !(terms.rows[0][1] is LInt(2)) || !(terms.rows[1][1] is LInt(0))
+        || !(automatic.rows[0][1] is LInt(2)) || !(automatic.rows[1][1] is LInt(0)) { return Result.Ok(5); }
+    Result.Ok(1)
+}
+
+fn probe_without_rowid_primary_index() -> Int {
+    match check_table_primary_index() {
+        Result.Ok(value) => value,
+        Result.Err(reason) => { print(reason); 6 }
+    }
+}
+
+@test
+fn test_loaded_catalog_binds_real_table_and_index_rows() {
+    assert_eq(probe_catalog_binding(), 1);
+}
+
+@test
+fn test_without_rowid_table_index_uses_its_own_primary_tree() {
+    assert_eq(probe_without_rowid_primary_index(), 1);
+}
+
+fn main() {}

@@ -8,6 +8,10 @@ mount core.database.sqlite.introspect.{
     foreign_keys_from_rows, render_pragma,
 };
 
+fn system_table_row() -> List<SqliteValue> {
+    [SvText("main"), SvText("sqlite_schema"), SvText("table"), SvInt(5), SvInt(0), SvInt(0)]
+}
+
 fn probe_version_and_table_names() -> Int {
     match version_from_row([SvText("3.46.0")]) {
         Result.Ok(version) if version == "3.46.0" => {},
@@ -15,12 +19,15 @@ fn probe_version_and_table_names() -> Int {
     }
     if !version_from_row([]).is_err() || !version_from_row([SvNull]).is_err()
         || !version_from_row([SvText("")]).is_err() { return 3; }
-    let empty: List<Text> = table_names_from_rows([]).unwrap();
+    let empty: List<Text> = table_names_from_rows([system_table_row()]).unwrap();
     if !empty.is_empty() { return 4; }
     if !table_names_from_rows([[SvNull]]).is_err() || !table_names_from_rows([[]]).is_err() { return 5; }
-    let names: List<Text> = table_names_from_rows([[SvText("")], [SvText("a\"b")]]).unwrap();
+    if !table_names_from_rows([]).is_err() { return 5; }
+    let names: List<Text> = table_names_from_rows([system_table_row(),
+        [SvText("main"), SvText("a\"b"), SvText("table"), SvInt(2), SvInt(0), SvInt(0)],
+        [SvText("main"), SvText(""), SvText("table"), SvInt(1), SvInt(0), SvInt(0)]]).unwrap();
     if names.len() != 2 || names[0] != "" || names[1] != "a\"b" { return 6; }
-    if render_pragma("table_info", &names[1]) != "PRAGMA table_info(\"a\"\"b\")" { return 7; }
+    if render_pragma("table_info", &names[1]) != "PRAGMA main.table_info(\"a\"\"b\")" { return 7; }
     1
 }
 
@@ -29,13 +36,13 @@ fn probe_column_metadata() -> Int {
         [SvInt(0), SvText("id"), SvText("INTEGER"), SvInt(0), SvNull, SvInt(1)],
         [SvInt(1), SvText("label"), SvText("TEXT"), SvInt(1), SvText("'q'"), SvInt(0)],
     ];
-    let columns: List<ColumnSnap> = columns_from_rows(rows).unwrap();
+    let columns: List<ColumnSnap> = columns_from_rows(rows, [("id", false, false), ("label", false, false)]).unwrap();
     let table = TableSnap.from_catalog("main", "items", columns, [], []);
     if table.column("id").is_none() || table.column("label").is_none()
         || table.column("missing").is_some() { return 2; }
-    if !columns_from_rows([[SvInt(0)]]).is_err() { return 3; }
-    if !columns_from_rows([[SvInt(0), SvText("x"), SvText(""), SvText("1"), SvNull, SvInt(0)]]).is_err() { return 4; }
-    if !columns_from_rows([[SvInt(0), SvText("x"), SvText(""), SvInt(2), SvNull, SvInt(0)]]).is_err() { return 5; }
+    if !columns_from_rows([[SvInt(0)]], [("x", false, false)]).is_err() { return 3; }
+    if !columns_from_rows([[SvInt(0), SvText("x"), SvText(""), SvText("1"), SvNull, SvInt(0)]], [("x", false, false)]).is_err() { return 4; }
+    if !columns_from_rows([[SvInt(0), SvText("x"), SvText(""), SvInt(2), SvNull, SvInt(0)]], [("x", false, false)]).is_err() { return 5; }
     1
 }
 

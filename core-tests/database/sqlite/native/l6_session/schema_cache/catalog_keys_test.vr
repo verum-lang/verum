@@ -19,7 +19,7 @@ fn register_table(cache: &mut SchemaCache, schema: Text, name: Text, root: Int) 
 }
 
 fn index_meta(schema: Text, name: Text, root: Int) -> IndexMeta {
-    IndexMeta { schema, name, root_page: root, table_name: "items", columns: [], unique: false }
+    IndexMeta { schema, name, root_page: root, table_name: "items", columns: [], unique: false, origin: "c", created_order: 0, created_sql: Maybe.None }
 }
 
 @test

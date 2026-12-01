@@ -67,14 +67,29 @@ implement Eq for SqlParseError {}
 public type SqlTokenStream is {
     tokens: List<SqlToken>,
     pos: Int,
+    source: Text,
+    ranges: List<(Int, Int)>,
 };
 
 public fn stream_new(tokens: List<SqlToken>) -> SqlTokenStream {
-    SqlTokenStream { tokens: tokens, pos: 0 }
+    SqlTokenStream { tokens: tokens, pos: 0, source: "", ranges: [] }
+}
+
+public(in core.database.sqlite.native.l5_sql.parser) fn source_stream(
+    tokens: List<SqlToken>, source: Text, ranges: List<(Int, Int)>,
+) -> SqlTokenStream {
+    SqlTokenStream { tokens, pos: 0, source, ranges }
 }
 
 implement SqlTokenStream {
     public fn position(&self) -> Int { self.pos }
+
+    public(in core.database.sqlite.native.l5_sql.parser) fn source_text(&self, first: Int, end: Int) -> Maybe<Text> {
+        if first < 0 || first >= end || end > self.ranges.len() { return Maybe.None; }
+        let (start_byte, _) = self.ranges[first];
+        let (_, end_byte) = self.ranges[end - 1];
+        Maybe.Some(self.source.slice(start_byte, end_byte))
+    }
     public fn len(&self) -> Int { self.tokens.len() }
 
     /// Peek at the current token without advancing. Returns `TEof` if
@@ -199,6 +214,8 @@ implement SqlTokenStream {
         SqlTokenStream {
             tokens: clone_token_list(&self.tokens),
             pos: self.pos,
+            source: self.source.clone(),
+            ranges: self.ranges,
         }
     }
 

@@ -46,6 +46,7 @@ mount core.database.sqlite.native.l5_sql.{
     CompileError, Expr,
     parse_one,
 };
+mount core.database.sqlite.native.l6_session.schema_cache.{index_meta_from_create, implicit_indexes};
 mount core.database.sqlite.native.l5_sql.compile.compile_parsed_with_schema;
 mount core.database.sqlite.native.l6_session.statement.prepared_program;
 mount core.database.sqlite.native.l6_session.{
@@ -195,6 +196,23 @@ public fn db_error_from_conn(e: ConnectionError) -> SqliteApiDbError {
 public type Database is {
     conn: SqliteNativeConnection,
 };
+
+fn collect_result_rows(mut stmt: PreparedStatement) -> Result<(PreparedStatement, List<List<Register>>), SqliteApiDbError> {
+    let mut rows: List<List<Register>> = [];
+    loop {
+        match stmt.step() {
+            Row(_, cols) => {
+                let mut row: List<Register> = [];
+                let mut i = 0;
+                while i < cols { row.push(stmt.column(i)); i += 1; }
+                rows.push(row);
+            }
+            Done => { return Result.Ok((stmt, rows)); }
+            ExecError(code, message) => { return Result.Err(DbStmtError(StmtExec(code, message))); }
+            Yield => {}
+        }
+    }
+}
 
 /// Open an in-memory database with the given capability.
 public fn open_memory_db(mode: ConnectionMode) -> Result<Database, SqliteApiDbError> {
@@ -349,17 +367,23 @@ implement Database {
                         Result.Ok(_)  => {},
                         Result.Err(e) => { return Result.Err(db_error_from_conn(e)); }
                     }
-                    let root = conn.allocate_root_page();
-                    let meta = table_meta_from_create(ct, root, sql.clone());
                     let already = conn.schema().has_table(&ct.table.schema, &ct.table.name);
                     if already {
-                        if ct.if_not_exists {
-                            // IF NOT EXISTS is non-failure
-                        } else {
-                            return Result.Err(DbConstraint("table already exists".clone()));
-                        }
+                        if !ct.if_not_exists { return Result.Err(DbConstraint("table already exists")); }
                     } else {
-                        let _ = conn.schema_mut().register_table(meta);
+                        let root = conn.allocate_root_page();
+                        let meta = table_meta_from_create(ct, root, sql.clone());
+                        let mut indexes: List<IndexMeta> = implicit_indexes(ct, &meta);
+                        let mut i = 0;
+                        while i < indexes.len() {
+                            indexes[i].root_page = if ct.without_rowid && indexes[i].origin == "pk" {
+                                root
+                            } else { conn.allocate_root_page() };
+                            i += 1;
+                        }
+                        if conn.schema_mut().register_table_and_indexes(meta, indexes).is_err() {
+                            return Result.Err(DbConstraint("table or implicit index already exists"));
+                        }
                     }
                 }
                 SDropTable(if_exists, ref tref) => {
@@ -382,23 +406,7 @@ implement Database {
                         Result.Err(e) => { return Result.Err(db_error_from_conn(e)); }
                     }
                     let root = conn.allocate_root_page();
-                    let mut col_names: List<Text> = List.new();
-                    let mut i: Int = 0;
-                    while i < ci.columns.len() {
-                        match ci.columns[i].expr {
-                            EColumn(ref _t, ref n) => { col_names.push(n.clone()); }
-                            _ => {}
-                        }
-                        i = i + 1;
-                    }
-                    let meta = IndexMeta {
-                        schema: ci.index.schema.clone(),
-                        name: ci.index.name.clone(),
-                        table_name: ci.table.name.clone(),
-                        root_page: root,
-                        columns: col_names,
-                        unique: ci.unique,
-                    };
+                    let meta = index_meta_from_create(ci, ci.index.schema.clone(), root, sql.clone());
                     match conn.schema_mut().register_index(meta) {
                         Result.Ok(_)  => {}
                         Result.Err(_) => {
@@ -479,34 +487,30 @@ implement Database {
         self.collect_rows(stmt)
     }
 
-    public(in core.database.sqlite) fn collect_rows(
-        &mut self, mut stmt: PreparedStatement,
+    public(in core.database.sqlite.native) fn collect_rows(
+        &mut self, stmt: PreparedStatement,
     ) -> Result<List<List<Register>>, SqliteApiDbError> {
-        let mut out: List<List<Register>> = List.new();
-        let mut err_result: Maybe<SqliteApiDbError> = Maybe.None;
-        loop {
-            match stmt.step() {
-                Row(_, cols) => {
-                    let mut row: List<Register> = List.new();
-                    let mut i: Int = 0;
-                    while i < cols {
-                        row.push(stmt.column(i));
-                        i = i + 1;
-                    }
-                    out.push(row);
-                }
-                Done => { break; }
-                ExecError(c, m) => {
-                    err_result = Maybe.Some(DbStmtError(StmtExec(c, m)));
-                    break;
-                }
-                Yield => {}
-            }
+        let (completed, rows) = collect_result_rows(stmt)?;
+        let _ = self.flush_statement(completed)?;
+        Result.Ok(rows)
+    }
+
+    public(in core.database.sqlite) fn catalog_column_constraints(
+        &self, name: &Text,
+    ) -> Result<List<(Text, Bool, Bool)>, SqliteApiDbError> {
+        match self.conn.schema().lookup_table("main", name) {
+            Result.Ok(table) => Result.Ok(table.column_constraint_flags()),
+            Result.Err(_) => Result.Err(DbGeneric(f"missing CREATE TABLE metadata for {name}")),
         }
-        match err_result {
-            Maybe.Some(e) => Result.Err(e),
-            Maybe.None    => { let _ = self.flush_statement(stmt)?; Result.Ok(out) }
+    }
+
+    public(in core.database.sqlite) fn catalog_rows(&self, sql: &Text) -> Result<List<List<Register>>, SqliteApiDbError> {
+        let stmt = self.prepare(sql)?;
+        let (completed, rows) = collect_result_rows(stmt)?;
+        if !completed.state_ref().cursor_table_ref().pending_writes().is_empty() {
+            return Result.Err(DbMisuse("catalog statement attempted to write"));
         }
+        Result.Ok(rows)
     }
 
     // -------------------------------------------------------------------------

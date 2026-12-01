@@ -48,10 +48,12 @@ module core.database.sqlite.native.l5_sql.parser.ddl;
 
 mount collections.List;
 mount base.{Result, Ok, Err, Text, Maybe};
+mount core.database.sqlite.native.constraints.spec.{FkAction, FkNoAction, FkCascade, FkRestrict, FkSetNull, FkSetDefault};
 mount core.database.sqlite.native.l5_sql.lexer.{
     SqlKeyword, Operator, Punct,
 };
 mount core.database.sqlite.native.l5_sql.ast.{
+    copy_expr,
     SqlStatement, Expr, TableRef, SelectStmt,
     CreateTableStmt, ColumnDef, ColumnConstraint, TableConstraint,
     CreateIndexStmt, IndexedColumn, CreateViewStmt,
@@ -220,6 +222,7 @@ fn parse_column_def(ts: &mut SqlTokenStream) -> Result<ColumnDef, SqlParseError>
 /// lax: `VARCHAR(255)`, `INTEGER`, `DOUBLE PRECISION`, etc. We absorb
 /// any identifier(s) followed by an optional `(N [, M])` size spec.
 fn parse_type_name(ts: &mut SqlTokenStream) -> Text {
+    let start = ts.position();
     match ts.peek() {
         TIdent(_) => {},
         _ => return "".clone(),
@@ -240,13 +243,12 @@ fn parse_type_name(ts: &mut SqlTokenStream) -> Text {
         }
     }
 
-    // Optional size suffix — we skip through `(...)` without
-    // recording it on the AST for v1.
+    // The catalog retains the declared type including its size and scale.
     if ts.accept_punct(PLParen) {
         let _ = consume_through_rparen(ts);
     }
 
-    out
+    ts.source_text(start, ts.position()).unwrap_or(out)
 }
 
 fn consume_through_rparen(ts: &mut SqlTokenStream) -> Bool {
@@ -309,16 +311,19 @@ fn try_parse_column_constraint(ts: &mut SqlTokenStream) -> Result<Maybe<ColumnCo
         // number, or a simple literal. parse_expr handles all three.
         if ts.check_punct(PLParen) {
             let _ = ts.advance();
+            let first = ts.position();
             let e = match parse_expr(ts) {
                 Result.Ok(x)  => x, Result.Err(err) => { return Result.Err(err); }
             };
+            let spelling = ts.source_text(first, ts.position());
             match ts.expect_punct(PRParen) { Result.Ok(_) => {}, Result.Err(err) => { return Result.Err(err); } }
-            return Result.Ok(Maybe.Some(CcDefault(e)));
+            return Result.Ok(Maybe.Some(CcDefault(e, spelling)));
         }
+        let first = ts.position();
         let e = match parse_expr(ts) {
             Result.Ok(x)  => x, Result.Err(err) => { return Result.Err(err); }
         };
-        return Result.Ok(Maybe.Some(CcDefault(e)));
+        return Result.Ok(Maybe.Some(CcDefault(e, ts.source_text(first, ts.position()))));
     }
 
     if ts.accept_keyword(KwCollate) {
@@ -329,21 +334,8 @@ fn try_parse_column_constraint(ts: &mut SqlTokenStream) -> Result<Maybe<ColumnCo
     }
 
     if ts.accept_keyword(KwReferences) {
-        let qn = match parse_qualified_name(ts) {
-            Result.Ok(t)  => t, Result.Err(e) => { return Result.Err(e); }
-        };
-        let mut cols: List<Text> = List.new();
-        if ts.accept_punct(PLParen) {
-            loop {
-                let col = match ts.expect_ident() {
-                    Result.Ok(s)  => s, Result.Err(e) => { return Result.Err(e); }
-                };
-                cols.push(col);
-                if !ts.accept_punct(PComma) { break; }
-            }
-            match ts.expect_punct(PRParen) { Result.Ok(_) => {}, Result.Err(e) => { return Result.Err(e); } }
-        }
-        return Result.Ok(Maybe.Some(CcForeignKey(qn, cols)));
+        let (target, columns, on_update, on_delete) = parse_reference(ts)?;
+        return Result.Ok(Maybe.Some(CcForeignKey(target, columns, on_update, on_delete)));
     }
 
     Result.Ok(Maybe.None)
@@ -422,24 +414,48 @@ fn parse_table_constraint(ts: &mut SqlTokenStream) -> Result<TableConstraint, Sq
         }
         match ts.expect_punct(PRParen) { Result.Ok(_) => {}, Result.Err(e) => { return Result.Err(e); } }
         match ts.expect_keyword(KwReferences) { Result.Ok(_) => {}, Result.Err(e) => { return Result.Err(e); } }
-        let target = match parse_qualified_name(ts) {
-            Result.Ok(t)  => t, Result.Err(e) => { return Result.Err(e); }
-        };
-        let mut fk_cols: List<Text> = List.new();
-        if ts.accept_punct(PLParen) {
-            loop {
-                let c = match ts.expect_ident() {
-                    Result.Ok(s)  => s, Result.Err(e) => { return Result.Err(e); }
-                };
-                fk_cols.push(c);
-                if !ts.accept_punct(PComma) { break; }
-            }
-            match ts.expect_punct(PRParen) { Result.Ok(_) => {}, Result.Err(e) => { return Result.Err(e); } }
+        let (target, columns, on_update, on_delete) = parse_reference(ts)?;
+        if !columns.is_empty() && local_cols.len() != columns.len() {
+            return Result.Err(parse_error("foreign key column counts differ", ts.position()));
         }
-        return Result.Ok(TcForeignKey(local_cols, target, fk_cols));
+        return Result.Ok(TcForeignKey(local_cols, target, columns, on_update, on_delete));
     }
 
     Result.Err(parse_error("expected table constraint".clone(), ts.position()))
+}
+
+fn parse_reference(ts: &mut SqlTokenStream) -> Result<(TableRef, List<Text>, FkAction, FkAction), SqlParseError> {
+    let target: TableRef = parse_qualified_name(ts)?;
+    if !target.schema.is_empty() { return Result.Err(parse_error("foreign key cannot reference another schema", ts.position())); }
+    let mut columns: List<Text> = [];
+    if ts.accept_punct(PLParen) {
+        loop {
+            columns.push(ts.expect_ident()?);
+            if !ts.accept_punct(PComma) { break; }
+        }
+        ts.expect_punct(PRParen)?;
+    }
+    let mut on_update = FkNoAction;
+    let mut on_delete = FkNoAction;
+    while ts.accept_keyword(KwOn) {
+        if ts.accept_keyword(KwUpdate) { on_update = parse_fk_action(ts)?; }
+        else if ts.accept_keyword(KwDelete) { on_delete = parse_fk_action(ts)?; }
+        else { return Result.Err(parse_error("expected UPDATE or DELETE in foreign key action", ts.position())); }
+    }
+    Result.Ok((target, columns, on_update, on_delete))
+}
+
+fn parse_fk_action(ts: &mut SqlTokenStream) -> Result<FkAction, SqlParseError> {
+    if ts.accept_keyword(KwCascade) { return Result.Ok(FkCascade); }
+    if ts.accept_keyword(KwRestrict) { return Result.Ok(FkRestrict); }
+    if ts.accept_keyword(KwSet) {
+        if ts.accept_keyword(KwNull) { return Result.Ok(FkSetNull); }
+        if ts.accept_keyword(KwDefault) { return Result.Ok(FkSetDefault); }
+    } else if ts.accept_keyword(KwNo) {
+        let word: Text = ts.expect_ident()?;
+        if text_eq_ci(&word, "action") { return Result.Ok(FkNoAction); }
+    }
+    Result.Err(parse_error("unrecognized foreign key action", ts.position()))
 }
 
 fn parse_optional_on_conflict(ts: &mut SqlTokenStream) -> Result<Maybe<SqlOnConflict>, SqlParseError> {
@@ -512,20 +528,16 @@ fn parse_create_index_rest(
     match ts.expect_punct(PLParen) { Result.Ok(_) => {}, Result.Err(e) => { return Result.Err(e); } }
     let mut cols: List<IndexedColumn> = List.new();
     loop {
-        let name = match ts.expect_ident() {
-            Result.Ok(s)  => s, Result.Err(e) => { return Result.Err(e); }
-        };
-        let collation: Maybe<Text> = if ts.accept_keyword(KwCollate) {
-            match ts.expect_ident() {
-                Result.Ok(s)  => Maybe.Some(s), Result.Err(e) => { return Result.Err(e); }
-            }
-        } else { Maybe.None };
+        let parsed: Expr = parse_expr(ts)?;
+        let mut collation: Maybe<Text> = Maybe.None;
+        let expr: Expr = if let ECollate(operand, name) = &parsed {
+            collation = Maybe.Some(name.clone());
+            copy_expr(operand.as_ref())
+        } else { parsed };
         let direction = if ts.accept_keyword(KwDesc) { OdDesc }
                         else { let _ = ts.accept_keyword(KwAsc); OdAsc };
         cols.push(IndexedColumn {
-            expr: EColumn(TableRef { schema: "".clone(), name: "".clone(), alias: "".clone() }, name),
-            collation: collation,
-            direction: direction,
+            expr, collation, direction,
         });
         if !ts.accept_punct(PComma) { break; }
     }

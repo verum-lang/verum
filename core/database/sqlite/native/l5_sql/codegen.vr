@@ -33,8 +33,7 @@ module core.database.sqlite.native.l5_sql.codegen;
 //  Next)
 //  * PnTransaction — Begin/Commit/Rollback/Savepoint/Release
 //  via the corresponding opcodes
-//  * PnPragma — currently emits a Halt(0) + comment;
-//  pragma registry lookup lands in L6
+//  * PnPragma — emits the catalog columns and result rows bound by the planner.
 //
 
 // Unsupported nodes produce `Result.Err(CodegenError.Unsupported)` so the
@@ -50,6 +49,7 @@ mount base.{Result, Ok, Err, Text, Maybe};
 // local name→code table of its own.
 mount core.database.sqlite.native.builtins.registry;
 mount core.database.sqlite.native.builtins.registry.{KLike, KNotLike};
+mount core.database.sqlite.native.l5_sql.catalog_pragma.CatalogPragma;
 mount core.database.sqlite.native.l5_sql.ast.{
     Expr, SqlLiteral, BinOp, UnOp,
     TableRef, OrderTerm, UpdateAssignment, SqlOnConflict,
@@ -58,8 +58,9 @@ mount core.database.sqlite.native.l5_sql.ast.{
 mount core.database.sqlite.native.l5_sql.planner.{
     PlanNode, PlanColumn, PlanError, DropPlanKind, TxAction, plan_error,
 };
+mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
 mount core.database.sqlite.native.l4_vdbe.{
-    Opcode, Register, VdbeProgram, ConstantEntry, ConstantPool,
+    Register, VdbeProgram, ConstantEntry, ConstantPool,
     ResultColumn, CursorKind, CursorDecl,
     program_new,
 };
@@ -142,7 +143,7 @@ implement RegAlloc {
 // Codegen state
 // -----------------------------------------------------------------------------
 
-public type CgState is {
+public type affine CgState is {
     program: VdbeProgram,
     regs: RegAlloc,
 
@@ -208,11 +209,9 @@ fn emit_result_row(st: &mut CgState, start: Int, n: Int) {
     let _ = st.program.emit(Insert(cid, start, key_reg, 0));
 }
 
-/// Seal the state — bake the final register count into the program
-/// before returning it to the caller.
-fn cg_finalize(st: CgState) -> VdbeProgram {
-    let CgState { program, regs, .. } = st;
-    program.with_register_count(regs.used())
+fn cg_finalize(mut st: CgState) -> CgState {
+    let _ = st.program.emit(Halt(0, 0));
+    st
 }
 
 // -----------------------------------------------------------------------------
@@ -221,13 +220,9 @@ fn cg_finalize(st: CgState) -> VdbeProgram {
 
 public fn codegen(plan: &PlanNode, sql: Text) -> Result<VdbeProgram, CodegenError> {
     let mut st = cg_state_new(sql);
-    match emit_plan(&mut st, plan) {
-        Result.Ok(_)  => {},
-        Result.Err(e) => { return Result.Err(e); }
-    }
-    // Always terminate the program with a clean Halt.
-    let _ = st.program.emit(Halt(0, 0));
-    Result.Ok(cg_finalize(st))
+    emit_plan(&mut st, plan)?;
+    let CgState { program, regs, .. } = cg_finalize(st);
+    Result.Ok(program.with_register_count(regs.used()))
 }
 
 // -----------------------------------------------------------------------------
@@ -258,7 +253,7 @@ fn emit_plan(st: &mut CgState, plan: &PlanNode) -> Result<(), CodegenError> {
         PnCreateTable(ref ct) => emit_create_table(st, ct),
         PnDrop(ref kind, if_exists, ref target) => emit_drop(st, kind, if_exists, target),
         PnTransaction(ref action) => emit_transaction(st, action),
-        PnPragma(ref name, ref val) => emit_pragma(st, name, val),
+        PnPragma(ref catalog) => emit_pragma(st, catalog),
         PnNoop => Result.Ok(()),
     }
 }
@@ -2449,11 +2444,19 @@ fn emit_transaction(st: &mut CgState, action: &TxAction) -> Result<(), CodegenEr
     }
 }
 
-fn emit_pragma(st: &mut CgState, _name: &Text, _value: &Maybe<Expr>) -> Result<(), CodegenError> {
-    // Pragma dispatch happens at the L6 API layer — the VDBE program
-    // for a PRAGMA is typically a single `Halt(0)` plus a side-effect
-    // registered on the SqliteNativeConnection. Emit the empty program.
-    let _ = st;
+fn emit_pragma(st: &mut CgState, catalog: &CatalogPragma) -> Result<(), CodegenError> {
+    let width = catalog.columns.len();
+    for column in &catalog.columns { st.program.declare_result_column(column.clone(), ""); }
+    let start = st.regs.alloc_n(width);
+    for row in &catalog.rows {
+        if row.len() != width { return Result.Err(InvalidPlan("invalid catalog PRAGMA row width")); }
+        let mut i = 0;
+        while i < width {
+            emit_literal(st, &row[i], start + i)?;
+            i += 1;
+        }
+        emit_result_row(st, start, width);
+    }
     Result.Ok(())
 }
 
@@ -3073,12 +3076,9 @@ public fn codegen_annotated(
     sql: Text,
 ) -> Result<VdbeProgram, CodegenError> {
     let mut st = cg_state_new(sql);
-    match emit_annotated(&mut st, annotated) {
-        Result.Ok(_)  => {},
-        Result.Err(e) => { return Result.Err(e); }
-    }
-    let _ = st.program.emit(Halt(0, 0));
-    Result.Ok(cg_finalize(st))
+    emit_annotated(&mut st, annotated)?;
+    let CgState { program, regs, .. } = cg_finalize(st);
+    Result.Ok(program.with_register_count(regs.used()))
 }
 
 /// Recursive emitter over the annotated tree.  At each node:

@@ -19,7 +19,7 @@ module core.database.sqlite.native.l6_session.sqlite_schema_parser;
 //   name      TEXT     — object name
 //   tbl_name  TEXT     — for indexes/triggers: parent table; for tables/views: same as name
 //   rootpage  INTEGER  — root B-tree page (0 for views/virtual tables)
-//   sql       TEXT     — the original CREATE statement
+//   sql       TEXT     — the original CREATE statement, or NULL for an automatic index
 //
 // The loader accepts the register rows of a sqlite_schema scan. It uses
 // the L5 SQL parser to reconstruct the schema and records each malformed
@@ -27,15 +27,16 @@ module core.database.sqlite.native.l6_session.sqlite_schema_parser;
 // =============================================================================
 
 mount collections.List;
-mount base.{Result, Text};
+mount base.{Maybe, Result, Text};
 mount core.text.case_fold.equal_ascii_nocase;
 mount core.database.sqlite.native.l4_vdbe.register.{Register, RNull, RInt, RText, RRowId};
+mount core.database.sqlite.native.l6_session.schema_cache.{index_meta_from_create, implicit_indexes};
 mount core.database.sqlite.native.l6_session.schema_cache.{
     SchemaCache, TableMeta, IndexMeta, SessionSchemaError, InvalidMetadata,
     table_meta_in_schema, view_meta_from_catalog,
 };
 mount core.database.sqlite.native.l5_sql.parser.parse_one;
-mount core.database.sqlite.native.l5_sql.ast.{SqlStatement, SCreateTable, SCreateView};
+mount core.database.sqlite.native.l5_sql.ast.{SqlStatement, SCreateTable, SCreateView, SCreateIndex};
 
 // -----------------------------------------------------------------------------
 // SchemaRowKind — discriminator from the type column
@@ -65,7 +66,7 @@ public type SchemaRow is {
     name: Text,
     tbl_name: Text,
     rootpage: Int,
-    sql: Text,
+    sql: Maybe<Text>,
 }
 
 public type SchemaRowError is
@@ -110,8 +111,8 @@ public fn decode_schema_row(row: &List<Register>) -> Result<SchemaRow, SchemaRow
         _          => return Result.Err(WrongColumnType("rootpage".clone(), "INTEGER".clone())),
     };
     let sql = match &row[4] {
-        RText(t) => t.clone(),
-        RNull    => "".clone(),
+        RText(t) => Maybe.Some(t.clone()),
+        RNull    => Maybe.None,
         _        => return Result.Err(WrongColumnType("sql".clone(), "TEXT".clone())),
     };
 
@@ -137,7 +138,11 @@ public fn schema_row_to_table_meta(
     if !equal_ascii_nocase(&row.name, &row.tbl_name) {
         return Result.Err(InvalidMetadata("catalog object and table names disagree".clone()));
     }
-    let stmt = match parse_one(&row.sql) {
+    let sql = match &row.sql {
+        Maybe.Some(sql) => sql,
+        Maybe.None => { return Result.Err(InvalidMetadata("catalog object has no CREATE definition")); }
+    };
+    let stmt = match parse_one(sql) {
         Result.Ok(stmt) => stmt,
         Result.Err(_) => return Result.Err(InvalidMetadata("invalid catalog CREATE statement".clone())),
     };
@@ -146,13 +151,13 @@ public fn schema_row_to_table_meta(
             if row.rootpage < 1 || !equal_ascii_nocase(&row.name, &ct.table.name) {
                 return Result.Err(InvalidMetadata("catalog table name or root page disagrees with CREATE TABLE".clone()));
             }
-            Result.Ok(table_meta_in_schema(&ct, row.rootpage, row.sql.clone(), schema_name.clone()))
+            Result.Ok(table_meta_in_schema(&ct, row.rootpage, sql.clone(), schema_name.clone()))
         }
         (SrkView, SCreateView(cv)) => {
             if row.rootpage != 0 || !equal_ascii_nocase(&row.name, cv.catalog_name()) {
                 return Result.Err(InvalidMetadata("catalog view name or root page disagrees with CREATE VIEW".clone()));
             }
-            Result.Ok(view_meta_from_catalog(schema_name.clone(), row.name.clone(), row.sql.clone()))
+            Result.Ok(view_meta_from_catalog(schema_name.clone(), row.name.clone(), sql.clone()))
         }
         _ => Result.Err(InvalidMetadata("catalog row and CREATE statement have different kinds".clone())),
     }
@@ -168,14 +173,56 @@ public fn schema_row_to_index_meta(
         SrkIndex => {}
         _ => return Result.Err(InvalidMetadata("row is not an index".clone())),
     }
-    Result.Ok(IndexMeta {
-        schema: schema_name.clone(),
-        name: row.name.clone(),
-        table_name: row.tbl_name.clone(),
-        root_page: row.rootpage,
-        columns: List.new(),    // refined when index-column parser lands
-        unique: false,
-    })
+    if row.rootpage < 1 { return Result.Err(InvalidMetadata("invalid catalog index root")); }
+    let sql = match &row.sql {
+        Maybe.Some(sql) => sql,
+        Maybe.None => { return Result.Err(InvalidMetadata("automatic index requires its owning table definition")); }
+    };
+    let stmt = match parse_one(sql) {
+        Result.Ok(stmt) => stmt,
+        Result.Err(_) => { return Result.Err(InvalidMetadata("catalog index requires its CREATE INDEX definition")); }
+    };
+    match stmt {
+        SCreateIndex(ci) => {
+            if !equal_ascii_nocase(&row.name, &ci.index.name) || !equal_ascii_nocase(&row.tbl_name, &ci.table.name) {
+                return Result.Err(InvalidMetadata("catalog index and CREATE INDEX names disagree"));
+            }
+            Result.Ok(index_meta_from_create(&ci, schema_name.clone(), row.rootpage, sql.clone()))
+        }
+        _ => Result.Err(InvalidMetadata("invalid catalog CREATE INDEX definition")),
+    }
+}
+
+fn index_from_catalog(cache: &SchemaCache, row: &SchemaRow, schema: &Text) -> Result<IndexMeta, SessionSchemaError> {
+    if row.sql.is_some() { return schema_row_to_index_meta(row, schema); }
+    if row.rootpage < 1 { return Result.Err(InvalidMetadata("invalid catalog index root")); }
+    let table = cache.lookup_table(schema, &row.tbl_name)?;
+    let ddl = match parse_one(table.ddl_sql()) {
+        Result.Ok(SCreateTable(ddl)) => ddl,
+        _ => { return Result.Err(InvalidMetadata("automatic index requires its CREATE TABLE definition")); }
+    };
+    for mut index in implicit_indexes(&ddl, &table) {
+        if equal_ascii_nocase(&index.name, &row.name) {
+            index.root_page = row.rootpage;
+            return Result.Ok(index);
+        }
+    }
+    Result.Err(InvalidMetadata("catalog automatic index has no matching table constraint"))
+}
+
+fn register_catalog_table(cache: &mut SchemaCache, table: TableMeta) -> Result<(), SessionSchemaError> {
+    if table.has_rowid() { return cache.register_table(table); }
+    let ddl = match parse_one(table.ddl_sql()) {
+        Result.Ok(SCreateTable(ddl)) => ddl,
+        _ => { return Result.Err(InvalidMetadata("WITHOUT ROWID table has no CREATE TABLE definition")); }
+    };
+    for mut index in implicit_indexes(&ddl, &table) {
+        if index.origin == "pk" {
+            index.root_page = table.root_page();
+            return cache.register_table_and_indexes(table, [index]);
+        }
+    }
+    Result.Err(InvalidMetadata("WITHOUT ROWID table has no primary key"))
 }
 
 // -----------------------------------------------------------------------------
@@ -204,6 +251,7 @@ public fn load_schema_from_rows(
         rows_skipped: 0,
         parse_errors: 0,
     };
+    let mut pending: List<SchemaRow> = [];
     let mut i: Int = 0;
     while i < rows.len() {
         let decoded = match decode_schema_row(&rows[i]) {
@@ -218,25 +266,16 @@ public fn load_schema_from_rows(
             SrkTable | SrkView => {
                 match schema_row_to_table_meta(&decoded, schema_name) {
                     Result.Ok(meta) => {
-                        match cache.register_table(meta) {
+                        match register_catalog_table(cache, meta) {
                             Result.Ok(_)  => { report.tables_loaded = report.tables_loaded + 1; }
+                            Result.Err(InvalidMetadata(_)) => { report.parse_errors += 1; }
                             Result.Err(_) => { report.rows_skipped = report.rows_skipped + 1; }
                         }
                     }
                     Result.Err(_) => { report.parse_errors = report.parse_errors + 1; }
                 }
             }
-            SrkIndex => {
-                match schema_row_to_index_meta(&decoded, schema_name) {
-                    Result.Ok(meta) => {
-                        match cache.register_index(meta) {
-                            Result.Ok(_)  => { report.indexes_loaded = report.indexes_loaded + 1; }
-                            Result.Err(_) => { report.rows_skipped = report.rows_skipped + 1; }
-                        }
-                    }
-                    Result.Err(_) => { report.parse_errors = report.parse_errors + 1; }
-                }
-            }
+            SrkIndex => { pending.push(decoded); }
             SrkTrigger => {
                 // Trigger metadata loading: tracked separately under
                 // L7 trigger-store wire (#144 follow-up); for now
@@ -248,6 +287,15 @@ public fn load_schema_from_rows(
             }
         }
         i = i + 1;
+    }
+    for row in pending {
+        match index_from_catalog(cache, &row, schema_name) {
+            Result.Ok(meta) => match cache.register_index(meta) {
+                Result.Ok(_) => { report.indexes_loaded += 1; }
+                Result.Err(_) => { report.rows_skipped += 1; }
+            },
+            Result.Err(_) => { report.parse_errors += 1; }
+        }
     }
     report
 }

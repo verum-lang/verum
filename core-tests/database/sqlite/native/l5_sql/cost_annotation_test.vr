@@ -36,7 +36,7 @@ fn copied_ddl() -> PlanNode {
     let mut defaults: List<ColumnConstraint> = List.new();
     let operand: Heap<Expr> = Heap.new(EPositional(73));
     let unary: Expr = EUnary(UNeg, operand);
-    let constraint: ColumnConstraint = CcDefault(unary);
+    let constraint: ColumnConstraint = CcDefault(unary, Maybe.None);
     defaults.push(constraint);
     let mut columns: List<ColumnDef> = List.new();
     let column = ColumnDef { name: "sample", declared_type: "INT", constraints: defaults };
@@ -62,7 +62,7 @@ fn test_copied_ddl_owns_default_and_check_expressions() {
             assert_eq(stmt.table.name, "measure");
             assert_eq(stmt.columns[0].name, "sample");
             match &stmt.columns[0].constraints[0] {
-                CcDefault(EUnary(UNeg, ref nested)) => assert(nested.as_ref() is EPositional(73)),
+                CcDefault(EUnary(UNeg, ref nested), _) => assert(nested.as_ref() is EPositional(73)),
                 _ => panic("missing default expression"),
             }
             assert(stmt.constraints[0] is TcCheck(EPositional(29)));

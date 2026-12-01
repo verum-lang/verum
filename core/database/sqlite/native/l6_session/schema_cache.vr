@@ -34,10 +34,12 @@ module core.database.sqlite.native.l6_session.schema_cache;
 // =============================================================================
 
 mount collections.{List, Map};
+mount core.collections.map.MapValues;
 mount base.{Result, Text, Maybe};
 mount core.text.case_fold.equal_ascii_nocase;
 mount core.base.protocols.{PartialEq, Eq, Hash, Hasher};
 mount core.database.sqlite.native.l2_record.affinity.Affinity;
+mount core.database.sqlite.native.l5_sql.ast.{Expr, EColumn};
 
 // -----------------------------------------------------------------------------
 // TableMeta
@@ -49,6 +51,8 @@ public type ColumnMeta is {
     affinity: Affinity,
     not_null: Bool,
     primary_key: Bool,
+    unique: Bool,
+    autoincrement: Bool,
     collation: Text,               // "" = BINARY default
 };
 
@@ -67,6 +71,26 @@ public type TableMeta is {
 };
 
 implement TableMeta {
+    public(in core.database.sqlite.native) fn ddl_sql(&self) -> &Text { &self.created_sql }
+    public(in core.database.sqlite.native) fn catalog_kind(&self) -> Text {
+        match self.kind { TkTable => "table", TkView => "view", TkVirtual => "virtual" }
+    }
+    public(in core.database.sqlite.native) fn is_strict(&self) -> Bool { self.strict }
+    public(in core.database.sqlite.native) fn primary_key_position(&self, name: &Text) -> Int {
+        let mut i = 0;
+        while i < self.primary_key_cols.len() {
+            if equal_ascii_nocase(name, &self.primary_key_cols[i]) { return i + 1; }
+            i += 1;
+        }
+        0
+    }
+
+    public(in core.database.sqlite.native) fn column_constraint_flags(&self) -> List<(Text, Bool, Bool)> {
+        let mut flags: List<(Text, Bool, Bool)> = [];
+        for column in &self.columns { flags.push((column.name.clone(), column.unique, column.autoincrement)); }
+        flags
+    }
+
     public(in core.database.sqlite.native) fn column_count(&self) -> Int { self.columns.len() }
 
     public(in core.database.sqlite.native) fn column_name(&self, index: Int) -> &Text {
@@ -107,7 +131,80 @@ public type IndexMeta is {
     public(in core.database.sqlite.native) root_page: Int,
     public(in core.database.sqlite.native) columns: List<Text>,
     public(in core.database.sqlite.native) unique: Bool,
+    public(in core.database.sqlite.native) origin: Text,
+    public(in core.database.sqlite.native) created_order: Int,
+    public(in core.database.sqlite.native) created_sql: Maybe<Text>,
 };
+
+/// Keep the indexed terms in their SQL order. A plain-name access plan
+/// cannot seek by an expression, so its usable prefix ends at the first one.
+public(in core.database.sqlite.native) fn index_meta_from_create(
+    index: &core.database.sqlite.native.l5_sql.ast.CreateIndexStmt,
+    schema: Text, root_page: Int, sql: Text,
+) -> IndexMeta {
+    let mut columns: List<Text> = [];
+    for term in &index.columns {
+        match &term.expr {
+            EColumn(_, name) => columns.push(name.clone()),
+            _ => { break; }
+        }
+    }
+    IndexMeta {
+        schema, name: index.index.name.clone(), table_name: index.table.name.clone(),
+        root_page, columns, unique: index.unique, origin: "c", created_order: 0, created_sql: Maybe.Some(sql),
+    }
+}
+
+fn key_columns_equal(left: &List<Text>, right: &List<Text>) -> Bool {
+    if left.len() != right.len() { return false; }
+    let mut i = 0;
+    while i < left.len() {
+        if !equal_ascii_nocase(&left[i], &right[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn add_implicit_index(indexes: &mut List<IndexMeta>, table: &TableMeta, columns: List<Text>, primary: Bool) {
+    if primary && columns.len() == 1 && table.is_rowid_column(&columns[0]) { return; }
+    let mut i = 0;
+    while i < indexes.len() {
+        if key_columns_equal(&indexes[i].columns, &columns) {
+            if primary { indexes[i].origin = "pk"; }
+            return;
+        }
+        i += 1;
+    }
+    let n = indexes.len() + 1;
+    indexes.push(IndexMeta {
+        schema: table.schema.clone(), name: f"sqlite_autoindex_{table.name}_{n}", table_name: table.name.clone(),
+        root_page: 0, columns, unique: true, origin: if primary { "pk" } else { "u" },
+        created_order: n, created_sql: Maybe.None,
+    });
+}
+
+public(in core.database.sqlite.native) fn implicit_indexes(
+    ddl: &core.database.sqlite.native.l5_sql.ast.CreateTableStmt, table: &TableMeta,
+) -> List<IndexMeta> {
+    let mut indexes: List<IndexMeta> = [];
+    for column in &ddl.columns {
+        for constraint in &column.constraints {
+            match constraint {
+                CcPrimaryKey(_, _) => add_implicit_index(&mut indexes, table, [column.name.clone()], true),
+                CcUnique(_) => add_implicit_index(&mut indexes, table, [column.name.clone()], false),
+                _ => {}
+            }
+        }
+    }
+    for constraint in &ddl.constraints {
+        match constraint {
+            TcPrimaryKey(cols, _, _) => add_implicit_index(&mut indexes, table, *cols, true),
+            TcUnique(cols, _) => add_implicit_index(&mut indexes, table, *cols, false),
+            _ => {}
+        }
+    }
+    indexes
+}
 
 public type SessionSchemaError is
       NotFound(name: Text)
@@ -171,6 +268,7 @@ implement Hash for CatalogKey {
 public type SchemaCache is {
     tables: Map<CatalogKey, TableMeta>,
     indexes: Map<CatalogKey, IndexMeta>,
+    next_index_order: Int,
     schema_cookie: Int,            // bumped post-DDL
     generation: Int,               // bumped on invalidate
 };
@@ -179,7 +277,7 @@ public fn schema_cache_new() -> SchemaCache {
     SchemaCache {
         tables: Map.new(),
         indexes: Map.new(),
-        schema_cookie: 0,
+        schema_cookie: 0, next_index_order: 0,
         generation: 0,
     }
 }
@@ -196,6 +294,22 @@ implement SchemaCache {
 
     /// Insert a new table metadata entry. Returns AlreadyExists if the
     /// qualified name is already in the cache.
+    public(in core.database.sqlite.native) fn catalog_tables(&self, schema: &Text) -> List<TableMeta> {
+        let wanted = normalized_schema(schema);
+        let mut tables: List<TableMeta> = [];
+        let mut entries: MapValues<CatalogKey, TableMeta> = self.tables.values();
+        loop {
+            let next: Maybe<&TableMeta> = entries.next();
+            match next {
+                Maybe.None => { break; }
+                Maybe.Some(table) => {
+                    if normalized_schema(&table.schema) == wanted { tables.push(clone_table_meta(table)); }
+                }
+            }
+        }
+        tables
+    }
+
     public fn register_table(&mut self, meta: TableMeta) -> Result<(), SessionSchemaError> {
         let key = qualify(&meta.schema, &meta.name);
         match self.tables.insert_if_absent(key, meta) {
@@ -204,16 +318,32 @@ implement SchemaCache {
         }
     }
 
+    public(in core.database.sqlite.native) fn register_table_and_indexes(
+        &mut self, table: TableMeta, indexes: List<IndexMeta>,
+    ) -> Result<(), SessionSchemaError> {
+        if self.lookup_index(&table.schema, &table.name).is_ok() { return Result.Err(AlreadyExists(table.name)); }
+        for index in &indexes {
+            if self.lookup_index(&index.schema, &index.name).is_ok() || self.has_table(&index.schema, &index.name) {
+                return Result.Err(AlreadyExists(index.name.clone()));
+            }
+        }
+        self.register_table(table)?;
+        for index in indexes { self.register_index(index)?; }
+        Result.Ok(())
+    }
+
     /// Replace an existing table's metadata (ALTER TABLE path).
     public fn replace_table(&mut self, meta: TableMeta) {
         let key = qualify(&meta.schema, &meta.name);
         let _ = self.tables.insert(key, meta);
     }
 
-    public fn register_index(&mut self, idx: IndexMeta) -> Result<(), SessionSchemaError> {
+    public fn register_index(&mut self, mut idx: IndexMeta) -> Result<(), SessionSchemaError> {
         let key = qualify(&idx.schema, &idx.name);
+        // Automatic indexes already carry their ordinal from CREATE TABLE.
+        if idx.origin == "c" { idx.created_order = self.next_index_order; }
         match self.indexes.insert_if_absent(key, idx) {
-            Result.Ok(_) => Result.Ok(()),
+            Result.Ok(_) => { self.next_index_order += 1; Result.Ok(()) }
             Result.Err(rejected) => Result.Err(AlreadyExists(display_name(&rejected.schema, &rejected.name))),
         }
     }
@@ -284,6 +414,9 @@ implement SchemaCache {
         let key = qualify(schema, name);
         match self.tables.remove(key) {
             Maybe.Some(_) => {
+                for index in self.indexes_for_table(schema, name) {
+                    let _ = self.indexes.remove(qualify(&index.schema, &index.name));
+                }
                 self.schema_cookie = self.schema_cookie + 1;
                 Result.Ok(())
             }
@@ -326,11 +459,11 @@ implement SchemaCache {
 // -----------------------------------------------------------------------------
 
 fn normalized_schema(schema: &Text) -> Text {
-    if schema.len() == 0 { "main" } else { schema.clone() }
+    if schema.len() == 0 { "main" } else { schema.to_ascii_lowercase() }
 }
 
 fn qualify(schema: &Text, name: &Text) -> CatalogKey {
-    CatalogKey { schema: normalized_schema(schema), name: name.clone() }
+    CatalogKey { schema: normalized_schema(schema), name: name.to_ascii_lowercase() }
 }
 
 fn display_name(schema: &Text, name: &Text) -> Text {
@@ -339,7 +472,7 @@ fn display_name(schema: &Text, name: &Text) -> Text {
 }
 
 fn index_belongs_to(index: &IndexMeta, schema: &Text, name: &Text) -> Bool {
-    &normalized_schema(&index.schema) == schema && &index.table_name == name
+    &normalized_schema(&index.schema) == schema && equal_ascii_nocase(&index.table_name, name)
 }
 
 fn clone_column_meta(c: &ColumnMeta) -> ColumnMeta {
@@ -348,7 +481,7 @@ fn clone_column_meta(c: &ColumnMeta) -> ColumnMeta {
         declared_type: c.declared_type.clone(),
         affinity: c.affinity,
         not_null: c.not_null,
-        primary_key: c.primary_key,
+        primary_key: c.primary_key, unique: c.unique, autoincrement: c.autoincrement,
         collation: c.collation.clone(),
     }
 }
@@ -388,7 +521,7 @@ fn clone_index_meta(i: &IndexMeta) -> IndexMeta {
         table_name: i.table_name.clone(),
         root_page: i.root_page,
         columns: clone_text_list(&i.columns),
-        unique: i.unique,
+        unique: i.unique, origin: i.origin.clone(), created_order: i.created_order, created_sql: i.created_sql.clone(),
     }
 }
 
@@ -431,6 +564,8 @@ public(in core.database.sqlite.native.l6_session) fn table_meta_in_schema(
         let cd = &ct.columns[i];
         let mut not_null = false;
         let mut primary = false;
+        let mut unique = false;
+        let mut autoincrement = false;
         let mut collation: Text = "".clone();
         // Scan column constraints for the flags we record in the
         // cache. Anything requiring expression evaluation (CHECK,
@@ -439,18 +574,24 @@ public(in core.database.sqlite.native.l6_session) fn table_meta_in_schema(
         while j < cd.constraints.len() {
             match cd.constraints[j] {
                 CcNotNull(_)        => { not_null = true; }
-                CcPrimaryKey(_, _)  => { primary = true; pk_cols.push(cd.name.clone()); }
+                CcPrimaryKey(_, auto) => { primary = true; autoincrement = auto; pk_cols.push(cd.name.clone()); }
+                CcUnique(_) => { unique = true; }
                 CcCollate(ref name) => { collation = name.clone(); }
                 _ => {}
             }
             j = j + 1;
+        }
+        for table_constraint in &ct.constraints {
+            if let TcUnique(fields, _) = table_constraint {
+                if fields.len() == 1 && equal_ascii_nocase(&fields[0], &cd.name) { unique = true; }
+            }
         }
         cols.push(ColumnMeta {
             name: cd.name.clone(),
             declared_type: cd.declared_type.clone(),
             affinity: core.database.sqlite.native.l2_record.affinity.infer_affinity(&cd.declared_type),
             not_null: not_null,
-            primary_key: primary,
+            primary_key: primary, unique, autoincrement,
             collation: collation,
         });
         i = i + 1;
