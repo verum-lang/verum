@@ -59,7 +59,14 @@ public type NameConstraints is {
     excluded:  List<GeneralSubtree>,
 };
 
+implement GeneralSubtree {
+    public(in core.security.x509) fn base_name(&self) -> &GeneralName { &self.base }
+}
+
 implement NameConstraints {
+    public(in core.security.x509) fn permitted_subtrees(&self) -> &List<GeneralSubtree> { &self.permitted }
+    public(in core.security.x509) fn excluded_subtrees(&self) -> &List<GeneralSubtree> { &self.excluded }
+
     public fn empty() -> NameConstraints {
         NameConstraints { permitted: [], excluded: [] }
     }

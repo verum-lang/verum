@@ -7,10 +7,11 @@
 
 mount core.hash.crypto.sha256.Sha256;
 mount core.encoding.hex.{encode as hex_encode};
-mount core.security.x509.certificate.{X509Version, parse_certificate};
+mount core.security.x509.certificate.{X509Certificate, X509Version, parse_certificate};
 mount core.encoding.base64;
 mount core.security.x509.trust_store.{TrustStore};
 mount core.security.x509.path_building.{build_paths, build_best_path, candidate_path_to_list};
+mount core.security.x509.path_validation.{PathError, input_default, validate_path};
 mount core.security.x509.server_identity.{verify_server_identity, ServerIdentityError};
 mount core.security.x509.ocsp_client.{CertIdHash, build_ocsp_request};
 mount core.base.maybe.{Maybe, Some, None};
@@ -137,6 +138,27 @@ fn test_candidates_identity_and_ocsp_request_use_the_parsed_certificate() {
     assert_eq(hex_encode(sha1_request.as_slice()), "30423040303e303c303a300906052b0e03021a0500041495fdc96671f5085b4651746e3dfa63597d446e7c04140aeaf45470c1125bfeec295056a260b4ce98d8e0020102");
     let sha256_request = build_ocsp_request(&leaf, &root, CertIdHash.Sha256Hash);
     assert_eq(hex_encode(sha256_request.as_slice()), "305e305c305a30583056300d060960864801650304020105000420e4d5750192ef1826aef5fd2112f481af08b3d41417a381fb1e9a459cf33c4f100420c70a8dcf77db9a729d512119347c07cf4bcce4a30cc640a2db661c71bd592fa5020102");
+}
+
+@test
+fn test_validation_accepts_a_parsed_trust_anchor() {
+    let encoded = root_der();
+    let root = parse_certificate(encoded.as_slice()).unwrap();
+    let input = input_default([root], 1793827648);
+    assert(validate_path(&input).is_ok());
+}
+
+@test
+fn test_validation_reports_the_chain_length() {
+    let empty = input_default([], 1793827648);
+    assert(validate_path(&empty) is Result.Err(PathError.EmptyChain));
+
+    let encoded = root_der();
+    let anchor = parse_certificate(encoded.as_slice()).unwrap();
+    let mut chain: List<X509Certificate> = [];
+    for _ in 0..17 { chain.push(anchor.clone()); }
+    let too_long = input_default(chain, 1793827648);
+    assert(validate_path(&too_long) is Result.Err(PathError.TooLong { .. }));
 }
 
 fn main() {}

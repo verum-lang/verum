@@ -85,20 +85,15 @@
     }
 )
 module core.security.x509.path_validation;
+mount core.net.url.Url;
+mount core.net.dns.{is_ip_address, is_valid_domain};
 
 mount core.collections.{List, Set};
 mount core.security.x509.certificate.{X509Certificate};
-mount core.security.x509.name.{DistinguishedName};
-mount core.security.x509.spki.{Spki};
-mount core.security.x509.ext.{ExtensionSet};
 mount core.security.x509.ext.subject_alt_name.{GeneralName};
 mount core.security.x509.ext.name_constraints.{NameConstraints, GeneralSubtree};
-mount core.security.x509.ext.basic_constraints.{BasicConstraints};
-mount core.security.x509.ext.key_usage.{KeyUsage};
-mount core.security.x509.ext.ext_key_usage.{ExtKeyUsage};
 mount core.security.x509.oid.{Oid};
 mount core.security.x509.chain.{ChainError, verify_signature};
-mount core.security.x509.trust_store.{TrustStore};
 
 // =============================================================================
 // Inputs / configuration
@@ -212,10 +207,8 @@ const MAX_CHAIN_LENGTH: Int = 16;
 
 /// Working state at one step of the algorithm.
 type ValidationState is {
-    /// Verification key currently to be used for the NEXT cert's signature.
-    working_public_key: Spki,
-    /// Issuer DN currently expected as next cert's `issuer` field.
-    working_issuer_name: DistinguishedName,
+    /// Holds the parsed SPKI and subject name used to verify the next certificate.
+    working_issuer: X509Certificate,
     /// Counter that decrements at each non-anchor step; if a
     /// non-self-issued cert lacks PolicyConstraints with require-
     /// explicit-policy, this counter floors to 0 before final check.
@@ -361,8 +354,7 @@ fn init_state(
     let (permitted, excluded) = anchor_name_constraints(anchor);
 
     ValidationState {
-        working_public_key: anchor.subject_spki().clone(),
-        working_issuer_name: anchor.subject_name().clone(),
+        working_issuer: anchor.clone(),
         explicit_policy: if input.initial_explicit_policy { 0 } else { n + 1 },
         inhibit_any_policy: if input.initial_any_policy_inhibit { 0 } else { n + 1 },
         policy_mapping_inhibit: if input.initial_policy_mapping_inhibit { 0 } else { n + 1 },
@@ -414,16 +406,24 @@ fn basic_processing(
     _is_last: Bool,
     now_secs: Int,
 ) -> Result<(), PathError> {
-    let i = cert_index_rfc;
     // (a)(1) signature verifies
-    let _ = chain_to_path_error_signature(verify_signature(cert, &state.working_public_key), i)?;
+    chain_to_path_error_signature(verify_signature(cert, state.working_issuer.subject_spki()), cert_index_rfc)?;
+    check_validity_and_issuer(cert, &state.working_issuer, cert_index_rfc, now_secs)
+}
+
+fn check_validity_and_issuer(
+    cert: &X509Certificate,
+    issuer: &X509Certificate,
+    index: Int,
+    now_secs: Int,
+) -> Result<(), PathError> {
     // (a)(2) validity
     let (first, last) = cert.validity_unix_bounds();
-    if now_secs < first { return Result.Err(NotYetValid { index: i }); }
-    if now_secs > last { return Result.Err(Expired { index: i }); }
+    if now_secs < first { return Result.Err(PathError.NotYetValid { index }); }
+    if now_secs > last { return Result.Err(PathError.Expired { index }); }
     // (a)(4) issuer name
-    if !cert.issuer_name().raw_eq(&state.working_issuer_name) {
-        return Result.Err(IssuerMismatch { index: i });
+    if !cert.issuer_name().raw_eq(issuer.subject_name()) {
+        return Result.Err(PathError.IssuerMismatch { index });
     }
     Result.Ok(())
 }
@@ -437,7 +437,7 @@ fn chain_to_path_error_signature(
     match r {
         Result.Ok(())                                       => Result.Ok(()),
         Result.Err(ChainError.BadSignature(_))              => Result.Err(SignatureFailed { index: cert_index_rfc }),
-        Result.Err(ChainError.UnsupportedAlgorithm(_))      => Result.Err(UnsupportedAlgorithm { index: cert_index_rfc }),
+        Result.Err(ChainError.UnsupportedAlgorithm(_))      => Result.Err(PathError.UnsupportedAlgorithm { index: cert_index_rfc }),
         Result.Err(_)                                       => Result.Err(SignatureFailed { index: cert_index_rfc }),
     }
 }
@@ -611,13 +611,19 @@ fn check_general_name(
             check_email_general_name(email, permitted, excluded, cert_index_rfc)?;
         }
         GeneralName.Uri(uri) => {
-            // Per RFC 5280 §4.2.1.10: URI constraint applies to the
-            // host portion. We extract the host substring and apply
-            // the dNSName subtree matching rules.
-            let host = extract_uri_host(uri);
+            if excluded.uri_subtrees.is_empty() && permitted.uri_subtrees.is_empty() {
+                return Result.Ok(());
+            }
+            // RFC 5280 §4.2.1.10 requires a DNS host whenever URI constraints apply.
+            let host = match constrained_uri_host(uri) {
+                Maybe.Some(host) => host,
+                Maybe.None => return Result.Err(NameConstraintNotPermitted {
+                    index: cert_index_rfc, name_kind: "uniformResourceIdentifier".to_text(), name: uri.clone(),
+                }),
+            };
             let mut i: Int = 0;
             while i < excluded.uri_subtrees.len() {
-                if dns_within_subtree(&host, &excluded.uri_subtrees[i]) {
+                if uri_host_within_subtree(&host, &excluded.uri_subtrees[i]) {
                     return Result.Err(NameConstraintExcluded {
                         index: cert_index_rfc,
                         name_kind: "uniformResourceIdentifier".to_text(),
@@ -630,7 +636,7 @@ fn check_general_name(
                 let mut ok = false;
                 let mut j: Int = 0;
                 while j < permitted.uri_subtrees.len() {
-                    if dns_within_subtree(&host, &permitted.uri_subtrees[j]) { ok = true; break; }
+                    if uri_host_within_subtree(&host, &permitted.uri_subtrees[j]) { ok = true; break; }
                     j = j + 1;
                 }
                 if !ok {
@@ -663,7 +669,7 @@ fn dns_within_subtree(dns: &Text, subtree: &Text) -> Bool {
     if dns_lc.len() <= st_lc.len() { return false; }
     let suffix_start = dns_lc.len() - st_lc.len();
     if suffix_start == 0 { return false; }
-    if dns_lc.byte_at(suffix_start - 1) != b'.' { return false; }
+    if dns_lc.byte_at(suffix_start - 1) != Maybe.Some(b'.') { return false; }
     dns_lc.substring(suffix_start, dns_lc.len()) == st_lc
 }
 
@@ -741,21 +747,27 @@ fn email_within_subtree(email: &Text, subtree: &Text) -> Bool {
     if domain == parent { return true; }
     if domain.len() <= parent.len() { return false; }
     let suffix_start = domain.len() - parent.len();
-    if domain.byte_at(suffix_start - 1) != b'.' { return false; }
+    if domain.byte_at(suffix_start - 1) != Maybe.Some(b'.') { return false; }
     domain.substring(suffix_start, domain.len()) == parent
 }
 
-fn extract_uri_host(uri: &Text) -> Text {
-    // Naive URI parse: scheme://host[:port]/...
-    let after_scheme = match uri.find("://") {
-        Maybe.Some(p) => uri.substring(p + 3, uri.len()),
-        Maybe.None    => uri.clone(),
+fn constrained_uri_host(uri: &Text) -> Maybe<Text> {
+    let parsed = match Url.parse(uri) {
+        Result.Ok(parsed) => parsed,
+        Result.Err(_) => return Maybe.None,
     };
-    let host_end = match after_scheme.find_byte_any(b"/?#:") {
-        Maybe.Some(p) => p,
-        Maybe.None    => after_scheme.len(),
-    };
-    after_scheme.substring(0, host_end)
+    match parsed.host() {
+        Maybe.Some(host) if host.is_ascii() && is_valid_domain(host) && !is_ip_address(host) =>
+            Maybe.Some(host.clone()),
+        _ => Maybe.None,
+    }
+}
+
+fn uri_host_within_subtree(host: &Text, subtree: &Text) -> Bool {
+    match subtree.strip_prefix(".") {
+        Maybe.Some(parent) => host.len() > parent.len() && dns_within_subtree(host, &parent),
+        Maybe.None => host.eq_ignore_case(subtree),
+    }
 }
 
 // =============================================================================
@@ -840,7 +852,7 @@ fn prepare_for_next(
     let (is_ca, path_len) = cert.extensions().ca_limits();
     if !is_ca { return Result.Err(NotCa { index: i }); }
     if !cert.extensions().allows_signing_certificates() {
-        return Result.Err(NoKeyCertSign { index: i });
+        return Result.Err(PathError.NoKeyCertSign { index: i });
     }
 
     // (m) max_path_length: decrement for non-self-issued; check.
@@ -862,8 +874,7 @@ fn prepare_for_next(
     // critical extension that isn't on the well-known list.
 
     // (o) update working public key + working issuer name.
-    state.working_public_key = cert.subject_spki().clone();
-    state.working_issuer_name = cert.subject_name().clone();
+    state.working_issuer = cert.clone();
 
     Result.Ok(())
 }
@@ -875,20 +886,22 @@ fn absorb_name_constraints(
 ) {
     // permitted must be initialised on first entry.
     permitted.initialized = true;
+    let permitted_subtrees = nc.permitted_subtrees();
     let mut i: Int = 0;
-    while i < nc.permitted.len() {
-        absorb_subtree(permitted, &nc.permitted[i]);
+    while i < permitted_subtrees.len() {
+        absorb_subtree(permitted, &permitted_subtrees[i]);
         i = i + 1;
     }
+    let excluded_subtrees = nc.excluded_subtrees();
     let mut j: Int = 0;
-    while j < nc.excluded.len() {
-        absorb_subtree(excluded, &nc.excluded[j]);
+    while j < excluded_subtrees.len() {
+        absorb_subtree(excluded, &excluded_subtrees[j]);
         j = j + 1;
     }
 }
 
 fn absorb_subtree(state: &mut NameConstraintsState, gs: &GeneralSubtree) {
-    match &gs.base {
+    match gs.base_name() {
         GeneralName.DnsName(d)        => state.dns_subtrees.push(d.clone()),
         GeneralName.IpAddress(addr)   => {
             // RFC 5280: IP subtree encoding is "addr || mask" in a
