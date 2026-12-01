@@ -3426,7 +3426,17 @@ impl VbcCodegen {
             is_primitive_typekind(&right_type) || is_primitive_name(&right_type_name);
         let left_unknown = left_type.is_none() && left_type_name.is_none();
         let right_unknown = right_type.is_none() && right_type_name.is_none();
-        let is_primitive = (left_is_prim && right_is_prim)
+        // A match binding and an imported constant can both have exact scalar
+        // declarations even when their expression spellings carry no type.
+        let declared_scalar_equality = matches!(op, BinOp::Eq | BinOp::Ne)
+            && [&left_declaration, &right_declaration].into_iter().all(|operand| {
+                use crate::types::{TypeId, TypeRef};
+                let Some(TypeRef::Concrete(id)) = operand.clone().and_then(|ty| self.expand_declared_alias(ty)) else {
+                    return false;
+                };
+                id.is_integer() || matches!(id, TypeId::BOOL | TypeId::CHAR)
+            });
+        let is_primitive = declared_scalar_equality || (left_is_prim && right_is_prim)
             || (left_is_prim && right_unknown)
             || (left_unknown && right_is_prim);
         // Check if either operand is unsigned — ordering comparisons need CmpU
