@@ -1,0 +1,110 @@
+// Tangent and cotangent representations shared by differentiation rules.
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.differentiable;
+
+mount super.algebra.RealField;
+mount super.linalg.{Vector, Matrix};
+mount super.tensor.{DynTensor, zeros_like, add, mul_scalar};
+
+public type Differentiable is protocol {
+    // Type of tangent vectors (same structure as self)
+    type Tangent;
+
+    // Type of cotangent vectors (pullback outputs)
+    type Cotangent;
+
+    // Create an additive identity with the shape of the primal value.
+    fn zero_tangent(&self) -> Self.Tangent;
+
+    // Add two tangent vectors (for gradient accumulation)
+    fn add_tangent(a: Self.Tangent, b: Self.Tangent) -> Self.Tangent;
+
+    // Scale tangent by scalar
+    fn scale_tangent(t: Self.Tangent, s: Float) -> Self.Tangent;
+};
+
+/// A real scalar that can represent a floating-point coefficient used by a differentiation rule.
+public type AutodiffScalar is protocol extends RealField {
+    fn from_float(value: Float) -> Self;
+};
+
+implement AutodiffScalar for Float {
+    fn from_float(value: Float) -> Float { value }
+}
+
+implement AutodiffScalar for Float32 {
+    fn from_float(value: Float) -> Float32 { value as Float32 }
+}
+
+// Implement Differentiable for Float
+implement Differentiable for Float {
+    type Tangent = Float;
+    type Cotangent = Float;
+
+    fn zero_tangent(&self) -> Float { 0.0 }
+    fn add_tangent(a: Float, b: Float) -> Float { a + b }
+    fn scale_tangent(t: Float, s: Float) -> Float { t * s }
+}
+
+// Implement Differentiable for dynamic tensors
+implement<T: AutodiffScalar> Differentiable for DynTensor<T> {
+    type Tangent = DynTensor<T>;
+    type Cotangent = DynTensor<T>;
+
+    fn zero_tangent(&self) -> DynTensor<T> {
+        zeros_like(self)
+    }
+
+    fn add_tangent(a: DynTensor<T>, b: DynTensor<T>) -> DynTensor<T> {
+        add(&a, &b)
+    }
+
+    fn scale_tangent(t: DynTensor<T>, s: Float) -> DynTensor<T> {
+        mul_scalar(&t, T.from_float(s))
+    }
+}
+
+// Note: Tensor<T> is an alias for DynTensor<T> (Tensor no longer carries a static
+// shape parameter); the DynTensor<T> impl above already covers Tensor<T> uses.
+
+// Implement Differentiable for Vector
+implement Differentiable for Vector<Float> {
+    type Tangent = Vector<Float>;
+    type Cotangent = Vector<Float>;
+
+    fn zero_tangent(&self) -> Vector<Float> {
+        Vector.zeros(self.len())
+    }
+
+    fn add_tangent(a: Vector<Float>, b: Vector<Float>) -> Vector<Float> {
+        a.add(&b)
+    }
+
+    fn scale_tangent(mut t: Vector<Float>, s: Float) -> Vector<Float> {
+        t.scale(s);
+        t
+    }
+}
+
+// Implement Differentiable for Matrix
+implement Differentiable for Matrix<Float> {
+    type Tangent = Matrix<Float>;
+    type Cotangent = Matrix<Float>;
+
+    fn zero_tangent(&self) -> Matrix<Float> {
+        Matrix.zeros(self.rows(), self.cols())
+    }
+
+    fn add_tangent(a: Matrix<Float>, b: Matrix<Float>) -> Matrix<Float> {
+        a.add(&b)
+    }
+
+    fn scale_tangent(mut t: Matrix<Float>, s: Float) -> Matrix<Float> {
+        t.scale(s);
+        t
+    }
+}

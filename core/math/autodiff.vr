@@ -4,23 +4,10 @@
 // Layer: 6 (Autodiff)
 //
 
-// Compile-time source transformation for gradients:
-// - VJP (Vector-Jacobian Product) for reverse-mode AD
-// - JVP (Jacobian-Vector Product) for forward-mode AD
-// - Primitive gradient rules for all operations
-// - Higher-order derivatives (Hessian, Jacobian)
-// - Memory optimizations (checkpointing, recomputation)
+// Reverse-mode differentiation records the primal computation on a tape.
+// A pullback applies a cotangent seed to the retained tape. The forward-mode
+// entry points propagate tangents alongside the primal computation.
 //
-
-// # Design Philosophy
-//
-
-// Verum uses compile-time source transformation, not runtime tape recording:
-// - Zero runtime overhead for gradient tracking
-// - O(1) memory for simple functions (no tape storage)
-// - Source-level debugging of gradients
-//
-
 // # Context System Integration
 //
 
@@ -44,6 +31,8 @@ mount super.tensor.{add, sub, mul, div, neg, tensor_pow, tensor_exp, tensor_log,
 mount super.tensor.{matmul, transpose, softmax, sum_axis, mean_axis, var_axis};
 mount super.linalg.{Vector, Matrix};
 mount super.algebra.RealField;
+public mount core.math.differentiable.{AutodiffScalar, Differentiable};
+
 mount core.collections.graph.Edge;
 // Mounted rather than inherited: the prelude used to publish math's
 // 28 names into every file, which §4ter forbids — the language does
@@ -76,100 +65,6 @@ implement DiffMode {
         } else {
             DiffMode.ReverseMode
         }
-    }
-}
-
-// =============================================================================
-// Differentiable Protocol
-// =============================================================================
-
-// Protocol for types that support automatic differentiation
-//
-
-// Types implementing this protocol can participate in gradient computation.
-// The compiler automatically implements this for @differentiable functions.
-public type Differentiable is protocol {
-    // Type of tangent vectors (same structure as self)
-    type Tangent;
-
-    // Type of cotangent vectors (pullback outputs)
-    type Cotangent;
-
-    // Create zero tangent (additive identity)
-    fn zero_tangent() -> Self.Tangent;
-
-    // Add two tangent vectors (for gradient accumulation)
-    fn add_tangent(a: Self.Tangent, b: Self.Tangent) -> Self.Tangent;
-
-    // Scale tangent by scalar
-    fn scale_tangent(t: Self.Tangent, s: Float) -> Self.Tangent;
-};
-
-// Implement Differentiable for Float
-implement Differentiable for Float {
-    type Tangent = Float;
-    type Cotangent = Float;
-
-    fn zero_tangent() -> Float { 0.0 }
-    fn add_tangent(a: Float, b: Float) -> Float { a + b }
-    fn scale_tangent(t: Float, s: Float) -> Float { t * s }
-}
-
-// Implement Differentiable for dynamic tensors
-implement<T: RealField> Differentiable for DynTensor<T> {
-    type Tangent = DynTensor<T>;
-    type Cotangent = DynTensor<T>;
-
-    fn zero_tangent() -> DynTensor<T> {
-        // Shape must be determined at runtime
-        @vbc(GRAD_ZERO_TANGENT)
-    }
-
-    fn add_tangent(a: DynTensor<T>, b: DynTensor<T>) -> DynTensor<T> {
-        add(&a, &b)
-    }
-
-    fn scale_tangent(t: DynTensor<T>, s: Float) -> DynTensor<T> {
-        mul(&t, &full_like(&t, T.from_float(s)))
-    }
-}
-
-// Note: Tensor<T> is an alias for DynTensor<T> (Tensor no longer carries a static
-// shape parameter); the DynTensor<T> impl above already covers Tensor<T> uses.
-
-// Implement Differentiable for Vector
-implement Differentiable for Vector<Float> {
-    type Tangent = Vector<Float>;
-    type Cotangent = Vector<Float>;
-
-    fn zero_tangent() -> Vector<Float> {
-        Vector.zeros(0)  // Size determined at runtime
-    }
-
-    fn add_tangent(a: Vector<Float>, b: Vector<Float>) -> Vector<Float> {
-        a.add(&b)
-    }
-
-    fn scale_tangent(t: Vector<Float>, s: Float) -> Vector<Float> {
-        t.scale(s)
-    }
-}
-
-// Implement Differentiable for Matrix
-implement Differentiable for Matrix<Float> {
-    type Tangent = Matrix<Float>;
-    type Cotangent = Matrix<Float>;
-
-    fn zero_tangent() -> Matrix<Float> {
-        Matrix.zeros(0, 0)  // Size determined at runtime
-    }
-
-    fn add_tangent(a: Matrix<Float>, b: Matrix<Float>) -> Matrix<Float> {
-        a.add(&b)
-    }
-
-    fn scale_tangent(t: Matrix<Float>, s: Float) -> Matrix<Float> {
-        t.scale(s)
     }
 }
 
@@ -521,7 +416,7 @@ fn log_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T
 // ∂L/∂x = ∂L/∂z / (2√x)
 @vjp_rule(sqrt)
 fn sqrt_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T> {
-    let two = full_like(x, T.from_float(2.0));
+    let two = full_like(x, T.one() + T.one());
     let two_sqrt_x = mul(&two, &sqrt(x));
     div(grad_z, &two_sqrt_x)
 }
@@ -599,14 +494,14 @@ fn sum_axis_vjp<T: RealField>(
 
 // VJP rule for mean
 @vjp_rule(mean)
-fn mean_vjp<T: RealField>(x: &DynTensor<T>, grad_out: T) -> DynTensor<T> {
+fn mean_vjp<T: AutodiffScalar>(x: &DynTensor<T>, grad_out: T) -> DynTensor<T> {
     let n = x.numel() as Float;
-    full_like(x, T.from_float(grad_out.to_float() / n))
+    full_like(x, grad_out / T.from_float(n))
 }
 
 // VJP rule for mean along axis
 @vjp_rule(mean_axis)
-fn mean_axis_vjp<T: RealField>(
+fn mean_axis_vjp<T: AutodiffScalar>(
     x: &DynTensor<T>,
     axis: USize,
     grad_out: &DynTensor<T>,
@@ -657,7 +552,7 @@ fn sigmoid_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTens
 
 // VJP rule for GELU (Gaussian Error Linear Unit)
 @vjp_rule(gelu)
-fn gelu_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T> {
+fn gelu_vjp<T: AutodiffScalar>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T> {
     // d/dx GELU(x) = 0.5 * (1 + tanh(k)) + 0.5 * x * sech²(k) * k'
     // where k = sqrt(2/π) * (x + 0.044715 * x³)
     let sqrt_2_pi = T.from_float(0.7978845608);  // sqrt(2/π)
@@ -697,7 +592,7 @@ fn cross_entropy_vjp<T: RealField>(
     grad_out: T,
 ) -> (DynTensor<T>, DynTensor<T>) {
     // ∂L/∂pred = -target / pred
-    let grad_pred = mul(&full_like(pred, T.from_float(-grad_out.to_float())), &div(target, pred));
+    let grad_pred = mul(&full_like(pred, -grad_out), &div(target, pred));
     // Target is typically constant, no gradient needed
     let grad_target = zeros_like(target);
     (grad_pred, grad_target)
@@ -705,7 +600,7 @@ fn cross_entropy_vjp<T: RealField>(
 
 // VJP rule for layer normalization
 @vjp_rule(layer_norm)
-fn layer_norm_vjp<T: RealField>(
+fn layer_norm_vjp<T: AutodiffScalar>(
     x: &DynTensor<T>,
     weight: &DynTensor<T>,
     bias: &DynTensor<T>,
@@ -953,7 +848,7 @@ public fn compute_checkpoint_schedule(n: USize, memory_budget: USize) -> List<US
 // Memory: O(batch * heads * seq_len * head_dim)
 // Compute: 2x attention cost during backward
 @differentiable
-public fn memory_efficient_attention<T: RealField>(
+public fn memory_efficient_attention<T: AutodiffScalar>(
     q: &DynTensor<T>,  // [batch, heads, seq_len, head_dim]
     k: &DynTensor<T>,  // [batch, heads, seq_len, head_dim]
     v: &DynTensor<T>,  // [batch, heads, seq_len, head_dim]

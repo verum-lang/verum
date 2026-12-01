@@ -181,6 +181,7 @@ public module tensor;       // N-dimensional arrays, static/dynamic shape
 public module gpu;          // Device abstraction, kernels, memory, streams
 
 // Layer 6: Automatic Differentiation
+public module differentiable; // Tangent and cotangent spaces
 public module autodiff;     // VJP/JVP, gradients, checkpointing
 
 // Layer 7: Neural Networks
@@ -833,10 +834,8 @@ public mount .gpu.{
 };
 
 // Automatic differentiation
+public mount .differentiable.{AutodiffScalar, Differentiable};
 public mount .autodiff.{
-
-    // Core protocols
-    Differentiable,
     // Differentiation modes
     DiffMode,
     // VJP/JVP results

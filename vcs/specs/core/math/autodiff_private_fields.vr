@@ -1,0 +1,25 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E202
+// @description: Autodiff tape and accounting state are private to their declaring module.
+
+module specs.core.math.autodiff_private_fields;
+
+mount core.math.autodiff.{DiffMode, GraphNode, GraphEdge, NodeId, TensorId, OpType, CheckpointData, MemoryTracker, ComputeGraph, GradientScope};
+
+fn mixed() -> DiffMode { DiffMode.MixedMode { threshold: 1.5 } }
+fn node_id(n: &GraphNode) -> &NodeId { &n.id }
+fn operation(n: &GraphNode) -> &OpType { &n.op }
+fn output(n: &GraphNode) -> &TensorId { &n.output }
+fn start(c: &CheckpointData) -> &NodeId { &c.recompute_from }
+fn tracker() -> MemoryTracker { MemoryTracker.new() }
+fn peak(t: &MemoryTracker) -> USize { t.peak_usage }
+fn graph() -> ComputeGraph { ComputeGraph.new() }
+fn nodes(g: &ComputeGraph) -> &List<GraphNode> { &g.nodes }
+fn edges(g: &ComputeGraph) -> &List<GraphEdge> { &g.edges }
+fn recording(s: &GradientScope) -> Bool { s.previous_recording }
+fn previous(s: &GradientScope) -> &DiffMode { &s.previous_mode }
+fn allocated(t: &MemoryTracker) -> USize { t.current_usage() }
+
+fn main() {}

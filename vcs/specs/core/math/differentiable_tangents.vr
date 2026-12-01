@@ -1,0 +1,51 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: math, differentiable, scalar, vector, matrix
+
+module autodiff_tangent_scalars;
+mount core.math.autodiff.{AutodiffScalar, Differentiable};
+mount core.math.linalg.{Vector, Matrix};
+
+fn coefficient<T: AutodiffScalar>(value: Float) -> T { T.from_float(value) }
+fn rescale<T: Differentiable>(value: T.Tangent, factor: Float) -> T.Tangent { T.scale_tangent(value, factor) }
+
+fn probe_precision() -> Int {
+    let wide: Float = coefficient<Float>(16777217.0);
+    let narrow: Float32 = coefficient<Float32>(16777217.0);
+    if wide != 16777217.0 || (narrow as Float) != 16777216.0 { return 2; }
+    if coefficient<Float32>(-1.25) != -1.25f32 { return 3; }
+    if rescale<Float>(1.5, -2.0) != -3.0 { return 4; }
+    1
+}
+
+fn probe_vector_tangent() -> Int {
+    let mut values: List<Float> = List.new();
+    values.push(6.0);
+    values.push(-4.0);
+    let original = Vector.from_list(values);
+    let baseline = original.zero_tangent();
+    if baseline.len() != 2 || baseline.get(0) != 0.0 || baseline.get(1) != 0.0 { return 3; }
+    let scaled = rescale<Vector<Float>>(original, -0.5);
+    if scaled.len() != 2 || scaled.get(0) != -3.0 || scaled.get(1) != 2.0 { return 2; }
+    1
+}
+
+fn probe_matrix_tangent() -> Int {
+    let mut values: List<Float> = List.new();
+    values.push(-2.0);
+    values.push(8.0);
+    let original = Matrix.from_data(values, 2, 1);
+    let baseline = original.zero_tangent();
+    if baseline.rows() != 2 || baseline.cols() != 1 || baseline.get(1, 0) != 0.0 { return 4; }
+    let scaled = rescale<Matrix<Float>>(original, 0.25);
+    if scaled.rows() != 2 || scaled.cols() != 1 { return 2; }
+    if scaled.get(0, 0) != -0.5 || scaled.get(1, 0) != 2.0 { return 3; }
+    1
+}
+
+fn main() {
+    assert(probe_precision() == 1);
+    assert(probe_vector_tangent() == 1);
+    assert(probe_matrix_tangent() == 1);
+}
