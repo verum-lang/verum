@@ -66,8 +66,8 @@ mount core.database.common.error.{
     DbError, AdapterId, AdMysql, AdapterSpecific,
 };
 mount core.database.mysql.async_connection.{
-    AsyncMysqlConnection, MysqlRequest, MyReqLoadDataLocalOpen,
-    LoadDataChunk, LdcBytes, LdcDone, LdcCancel,
+    AsyncMysqlConnection, MysqlRequest,
+    LoadDataChunk, LdcBytes, LdcDone,
 };
 mount core.async.channel.{
     Sender, Receiver, OneshotSender,
@@ -99,10 +99,9 @@ implement AsyncMysqlInfileWriter {
             Maybe.Some(t) => {
                 if t.is_cancelled() {
                     self.metrics.record_cancellation();
-                    let _ = self.chunk_tx.send_async(LdcCancel {
-                        reason: "cancellation token fired".clone(),
-                        reply: oneshot<Result<(), DbError>>().0,
-                    }).await;
+                    let _ = self.chunk_tx.send_async(LoadDataChunk.cancel(
+                        "cancellation token fired".clone(), oneshot<Result<(), DbError>>().0,
+                    )).await;
                     return Result.Err(cancelled_err("load_data.write"));
                 }
             }
@@ -133,10 +132,7 @@ implement AsyncMysqlInfileWriter {
     public async fn cancel(self, reason: &Text) -> Result<(), DbError> {
         self.metrics.record_cancellation();
         let (rs, rr) = oneshot<Result<(), DbError>>();
-        match self.chunk_tx.send_async(LdcCancel {
-            reason: reason.clone(),
-            reply: rs,
-        }).await {
+        match self.chunk_tx.send_async(LoadDataChunk.cancel(reason.clone(), rs)).await {
             Result.Ok(())  => {}
             Result.Err(_)  => { return Result.Err(actor_dropped("load_data.cancel send")); }
         }
@@ -182,11 +178,7 @@ public async fn load_data_local_async_with_token(
     let (chunk_tx, chunk_rx) = bounded_channel<LoadDataChunk>(cap);
     let (open_tx, open_rx) = oneshot<Result<(), DbError>>();
 
-    match conn.tx_ref().send_async(MyReqLoadDataLocalOpen {
-        sql: sql.clone(),
-        chunk_rx: chunk_rx,
-        ack: open_tx,
-    }).await {
+    match conn.tx_ref().send_async(MysqlRequest.open_local_infile(sql.clone(), chunk_rx, open_tx)).await {
         Result.Ok(())  => {}
         Result.Err(_)  => { return Result.Err(actor_dropped("load_data_local_async send")); }
     }
