@@ -126,10 +126,21 @@ public type GrothendieckTopology<C: InfinityCategory> is protocol {
 // =============================================================================
 
 /// An **∞-site** is an ∞-category equipped with a Grothendieck topology.
-public type Site<C: InfinityCategory> is {
+public type Site<C: InfinityCategory, J: GrothendieckTopology<C>> is {
     underlying_category: C,
-    topology: dyn GrothendieckTopology<C>,
+    topology: J,
 };
+
+implement<C: InfinityCategory, J: GrothendieckTopology<C>> Site<C, J> {
+    /// Pair the category with the supplied topology on that same category.
+    public fn new(category: C, topology: J) -> Site<C, J> {
+        Site { underlying_category: category, topology }
+    }
+
+    public fn category(&self) -> &C { &self.underlying_category }
+
+    public fn topology(&self) -> &J { &self.topology }
+}
 
 // =============================================================================
 // §3. ∞-Presheaves and ∞-Sheaves
@@ -219,14 +230,17 @@ public type InfinityTopos is protocol extends InfinityCategory {
 ///  - Yoneda embedding: y : C → Sh(C)
 ///  - Left-exactness of sheafification
 public type SheafInfinityTopos<C: InfinityCategory> is protocol extends InfinityTopos {
+    /// Topology carried by sites from which this model is constructed.
+    type Topology: GrothendieckTopology<C>;
+
     /// The sheaf assigned to a presheaf by the reflector.
     type Sheafification<P: InfPresheaf<C>>: InfSheaf<C>;
     /// The carrier of the representable sheaves.
     type Representable: InfSheaf<C>;
 
     /// Construct the model for the supplied category and topology.
-    fn from_site(site: Site<C>) -> Self;
-    fn underlying_site(&self) -> Site<C>;
+    fn from_site(site: Site<C, Self.Topology>) -> Self;
+    fn underlying_site(&self) -> Site<C, Self.Topology>;
 
     /// Sheafification: the left-exact left adjoint PSh(C) → Sh(C).
     fn sheafification<P: InfPresheaf<C>>(&self, presheaf: &P) -> Self.Sheafification<P>;
@@ -244,7 +258,7 @@ public type SheafInfinityTopos<C: InfinityCategory> is protocol extends Infinity
 };
 
 /// Construct the requested sheaf ∞-topos model from the supplied site.
-public fn construct_sheaf_topos<C: InfinityCategory, X: SheafInfinityTopos<C>>(site: Site<C>) -> X {
+public fn construct_sheaf_topos<C: InfinityCategory, X: SheafInfinityTopos<C>>(site: Site<C, X.Topology>) -> X {
     X.from_site(site)
 }
 

@@ -10,7 +10,7 @@
 ///
 ///   * MaximalSieve             → Sieve<IntegerPathCategory>
 ///   * DiscreteTopology         → GrothendieckTopology<IntegerPathCategory>
-///   * TrivialSite              → Site<IntegerPathCategory>
+///   * TrivialSite              → integer handle used by the example
 ///   * ConstantInfPresheaf      → InfPresheaf<IntegerPathCategory>
 ///   * TrivialCartesianMorphism → CartesianMorphism<E, B>
 ///   * TrivialCoCartesianMorphism → CoCartesianMorphism<E, B>

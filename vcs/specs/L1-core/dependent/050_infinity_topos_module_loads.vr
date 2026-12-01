@@ -5,15 +5,8 @@
 // @timeout: 10000
 // @description: The core.math.infinity_topos module loads and its types are usable.
 
-/// Regression guard: `core/math/infinity_topos.vr` must parse,
-/// type-check, and expose `Sieve`, `GrothendieckTopology`, `Site`,
-/// `InfPresheaf`, `InfSheaf`, `InfinityTopos`, `SheafInfinityTopos`,
-/// `InfSubobjectClassifier`, `GeometricMorphism`.
-///
-/// This spec references each exported protocol as a type-parameter
-/// bound to verify that the embedded stdlib parses, registers, and
-/// resolves the full `core.math.infinity_topos` surface.
-
+module infinity_topos_surface;
+mount core.math.infinity_category.InfinityCategory;
 mount core.math.infinity_topos.{
     Sieve,
     GrothendieckTopology,
@@ -26,15 +19,19 @@ mount core.math.infinity_topos.{
     GeometricMorphism,
 };
 
-fn use_sieve<C, S: Sieve<C>>() -> Int { 0 }
-fn use_topology<C, T: GrothendieckTopology<C>>() -> Int { 0 }
-fn use_site<C, S: Site<C>>() -> Int { 0 }
-fn use_presheaf<C, P: InfPresheaf<C>>() -> Int { 0 }
-fn use_sheaf<C, S: InfSheaf<C>>() -> Int { 0 }
+fn use_sieve<C: InfinityCategory, S: Sieve<C>>() -> Int { 0 }
+fn use_topology<C: InfinityCategory, T: GrothendieckTopology<C>>() -> Int { 0 }
+fn use_site<C: InfinityCategory, J: GrothendieckTopology<C>>(site: &Site<C, J>) -> &C {
+    site.category()
+}
+fn use_presheaf<C: InfinityCategory, P: InfPresheaf<C>>() -> Int { 0 }
+fn use_sheaf<C: InfinityCategory, S: InfSheaf<C>>() -> Int { 0 }
 fn use_inftopos<T: InfinityTopos>() -> Int { 0 }
-fn use_sheafinftopos<C, T: SheafInfinityTopos<C>>() -> Int { 0 }
+fn use_sheafinftopos<C: InfinityCategory, T: SheafInfinityTopos<C>>() -> Int { 0 }
 fn use_classifier<X: InfinityTopos, C: InfSubobjectClassifier<X>>() -> Int { 0 }
-fn use_geomorphism<X, Y, F: GeometricMorphism<X, Y>>() -> Int { 0 }
+fn use_geomorphism<X: InfinityTopos, Y: InfinityTopos>(
+    morphism: &GeometricMorphism<X, Y>,
+) -> &GeometricMorphism<X, Y> { morphism }
 
 fn main() {
     print("infinity_topos module loaded");
