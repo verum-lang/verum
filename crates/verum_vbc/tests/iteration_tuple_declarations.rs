@@ -194,10 +194,12 @@ fn a_source_collection_carries_its_tuple_items_into_value_arguments() {
 #[path = "support/selected_stdlib.rs"]
 mod selected_stdlib;
 
-fn bounded_cursor_module(source: &str) -> verum_vbc::codegen::CodegenResult<verum_vbc::VbcModule> {
+const BOUNDED_CURSOR: &str = "Iterator Iterator#next once OnceIter Iterator@OnceIter<T>.next";
+
+fn cursor_module(source: &str, iterator_symbols: &str) -> verum_vbc::codegen::CodegenResult<verum_vbc::VbcModule> {
     use verum_vbc::codegen::ItemFailurePolicy;
     let providers = [
-        ("base/iterator.vr", "Iterator Iterator#next once OnceIter Iterator@OnceIter<T>.next"),
+        ("base/iterator.vr", iterator_symbols),
         ("base/maybe.vr", "Maybe Maybe<T>.take"),
         ("base/memory.vr", "replace"),
     ];
@@ -237,7 +239,7 @@ fn probe_cursor() -> Int {
     if numbers(once(6)) == 7 && texts(once("ab")) == 2 { 1 } else { 0 }
 }
 "#;
-    let module = bounded_cursor_module(source).unwrap();
+    let module = cursor_module(source, BOUNDED_CURSOR).unwrap();
     let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
     let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
     for image in [module, decoded] {
@@ -259,7 +261,110 @@ fn count<I: Iterator<Item=Int>>(items: I) -> Int {
 }
 "#;
     for source in [source.to_owned(), source.replace("I: Iterator<Item=Int>", "I")] {
-        let error = bounded_cursor_module(&source).unwrap_err();
+        let error = cursor_module(&source, BOUNDED_CURSOR).unwrap_err();
         assert!(error.to_string().contains("generic for-loop operand"), "{error}");
     }
+}
+
+const RANGE_CURSORS: &str = concat!(
+    "Iterator Iterator#next IntoIterator IntoIterator#into_iter Range range ",
+    "Iterator@Range<Int>.next IntoIterator@Range<Int>.into_iter once OnceIter Iterator@OnceIter<T>.next",
+);
+
+fn check_conversion(source: &str, symbols: &str, entry: &str, owner: &str, expected_heads: &[&str]) {
+    use verum_ast::{decl::ImplKind, pretty::format_type};
+    use verum_vbc::{Instruction, module::qualify_module_name};
+
+    let source = cursor_module(source, symbols).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(
+        &verum_vbc::serialize::serialize_module(&source).unwrap(),
+    ).unwrap();
+    for module in [source, wire] {
+        let declared_type = |identity: &str| module.types.iter().find(|ty| {
+            let origin = ty.origin_module.and_then(|id| module.get_string(id)).unwrap_or(&module.name);
+            qualify_module_name(origin, module.get_string(ty.name).unwrap()) == identity
+        }).unwrap();
+        let protocol = declared_type("core.base.iterator.IntoIterator");
+        let member = protocol.variants.iter().find(|v| module.get_string(v.name) == Some("into_iter")).unwrap();
+        let rows = &declared_type(owner).protocols;
+        let expected: verum_common::List<_> = expected_heads.iter().map(|head| {
+            let row = rows.iter().find(|row| {
+                if row.protocol.0 != protocol.id.0 { return false; }
+                let decl = row.source_implementation.as_ref().unwrap().declaration().unwrap();
+                matches!(decl.kind, ImplKind::Protocol { for_type, .. } if format_type(&for_type).as_str() == *head)
+            }).unwrap();
+            row.methods[member.tag as usize]
+        }).collect();
+        let id = module.find_function_by_name(entry).unwrap();
+        let descriptor = module.get_function(id).unwrap();
+        let code = &module.bytecode[descriptor.bytecode_offset as usize..][..descriptor.bytecode_length as usize];
+        let instructions = verum_vbc::bytecode::decode_instructions(code).unwrap();
+        let calls: verum_common::List<_> = instructions.iter().filter_map(|op| match op {
+            Instruction::Call { func_id, .. } | Instruction::CallG { func_id, .. } if expected.contains(func_id) => Some(*func_id),
+            _ => None,
+        }).collect();
+        assert_eq!(calls, expected);
+        assert!(!instructions.iter().any(|op| matches!(op, Instruction::CallM { method_id, .. }
+            if module.get_string(verum_vbc::types::StringId(*method_id)).is_some_and(|name| name.ends_with("into_iter")))));
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(1));
+    }
+}
+
+#[test]
+fn a_structural_range_and_a_range_factory_use_the_declared_conversion() {
+    let source = r#"module range_client;
+mount core.base.iterator.range;
+fn probe_interval() -> Int {
+    let mut digits = 0;
+    for value in 1..4 { digits = digits * 10 + value; }
+    for value in range(4, 6) { digits = digits * 10 + value; }
+    if digits == 12345 { 1 } else { 0 }
+}
+"#;
+    check_conversion(source, RANGE_CURSORS, "range_client.probe_interval", "core.base.iterator.Range", &["Range<Int>", "Range<Int>"]);
+}
+
+#[test]
+fn a_foreign_range_uses_only_its_own_iteration_implementation() {
+    let common = r#"module range_client;
+mount core.base.iterator.{IntoIterator, OnceIter, once};
+type Range is { value: Int };
+type Rival is protocol { fn into_iter(self) -> OnceIter<Int>; };
+"#;
+    let into = r#"implement IntoIterator for Range {
+        type Item = Int;
+        type IntoIter = OnceIter<Int>;
+        fn into_iter(self) -> OnceIter<Int> { once(self.value) }
+    }"#;
+    let rival = "implement Rival for Range { fn into_iter(self) -> OnceIter<Int> { once(91) } }";
+    let body = r#"fn probe_foreign() -> Int {
+        let mut total = 0;
+        let entry = Range { value: 7 };
+        for value in entry { total += value; }
+        if total == 7 { 1 } else { 0 }
+    }"#;
+    for (first, second) in [(into, rival), (rival, into)] {
+        check_conversion(&format!("{common} {first} {second} {body}"), RANGE_CURSORS, "range_client.probe_foreign", "range_client.Range", &["Range"]);
+    }
+    let error = cursor_module(&format!("{common} {rival} {body}"), RANGE_CURSORS).unwrap_err();
+    assert!(error.to_string().contains("no declared Iterator implementation"), "{error}");
+}
+
+#[test]
+fn concrete_range_applications_call_their_own_conversion() {
+    let symbols = format!("{RANGE_CURSORS} Iterator@Range<Int8>.next IntoIterator@Range<Int8>.into_iter Iterator@Range<Int16>.next IntoIterator@Range<Int16>.into_iter");
+    let source = r#"module range_client;
+mount core.base.iterator.Range;
+
+fn probe_widths() -> Int {
+    let first: Range<Int8> = (1 as Int8)..(3 as Int8);
+    let second: Range<Int16> = (3 as Int16)..(5 as Int16);
+    let mut digits = 0;
+    for value in first { digits = digits * 10 + (value as Int); }
+    for value in second { digits = digits * 10 + (value as Int); }
+    if digits == 1234 { 1 } else { 0 }
+}
+"#;
+    check_conversion(source, &symbols, "range_client.probe_widths", "core.base.iterator.Range", &["Range<Int8>", "Range<Int16>"]);
 }
