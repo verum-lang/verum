@@ -74,7 +74,7 @@ module core.database.sqlite.native.l3_btree.page_layout;
 // =============================================================================
 
 mount collections.List;
-mount base.{Result, Ok, Err, Text};
+mount base.{Result, Ok, Err, Text, Maybe};
 mount core.database.sqlite.native.l2_record.varint;
 mount core.database.sqlite.native.overflow_page_api.layout.{min_local, max_local, inline_payload_bytes};
 
@@ -494,6 +494,25 @@ implement LocalPayloadBudget {
 
     public(in core.database.sqlite.native.l3_btree) fn usable_bytes(&self) -> Int { self.usable_size }
 
+    /// Look up the selected physical cell. A valid page may have no cell at this index.
+    public(in core.database.sqlite.native) fn cell_at(&self, buf: &[Byte], page_no: Int, index: Int)
+        -> Result<Maybe<(CellParts, Int)>, PageLayoutError>
+    {
+        self.check_repack_size(buf.len())?;
+        let start = if page_no == 1 { 100 } else { 0 };
+        let header = parse_page_header(buf, start)?;
+        let pointers_end = start + page_kind_header_size(header.kind()) + header.cell_count() * 2;
+        if header.content_start() < pointers_end || header.content_start() > self.usable_size {
+            return Result.Err(InvalidCell);
+        }
+        if index < 0 || index >= header.cell_count() { return Result.Ok(Maybe.None); }
+        let pointers = parse_cell_pointer_array(buf, start, &header)?;
+        let cell_off = pointers[index];
+        if cell_off < header.content_start() { return Result.Err(InvalidCell); }
+        let (parts, payload_start, _) = self.locate_cell(buf, cell_off, header.kind())?;
+        Result.Ok(Maybe.Some((parts, payload_start)))
+    }
+
     /// Physical bytes occupied by one cell, including a local overflow link.
     /// The payload-length varint precedes the rowid on table leaves and follows
     /// the left child pointer on index interiors.
@@ -508,11 +527,27 @@ implement LocalPayloadBudget {
     public(in core.database.sqlite.native.l3_btree) fn cell_storage(
         &self, buf: &[Byte], cell_off: Int, kind: PageKind,
     ) -> Result<(Int, Bool), PageLayoutError> {
+        let (parts, _, size) = self.locate_cell(buf, cell_off, kind)?;
+        let overflow = match parts {
+            TableLeafCell(_, _, _, page) => page,
+            IndexLeafCell(_, _, page) => page,
+            IndexInteriorCell(_, _, _, page) => page,
+            TableInteriorCell(_, _) => 0_u32,
+        };
+        Result.Ok((size, overflow != 0_u32))
+    }
+
+    /// Parse the cell's physical extent and the start of its local payload.
+    fn locate_cell(&self, buf: &[Byte], cell_off: Int, kind: PageKind)
+        -> Result<(CellParts, Int, Int), PageLayoutError>
+    {
         let end_of_input = self.usable_size.min(buf.len());
         if cell_off < 0 || cell_off >= end_of_input { return Result.Err(PageLayoutError.ShortBuffer); }
         let mut pos = cell_off;
+        let mut child: UInt32 = 0_u32;
         if page_kind_is_interior(kind) {
             if end_of_input - pos < 4 { return Result.Err(PageLayoutError.ShortBuffer); }
+            child = read_u32_be(buf, pos);
             pos = pos + 4;
         }
         let (first, width) = match varint.decode(buf, pos) {
@@ -521,30 +556,39 @@ implement LocalPayloadBudget {
         };
         pos = pos + width;
         if pos > end_of_input { return Result.Err(PageLayoutError.ShortBuffer); }
-        if kind == TableInterior { return Result.Ok((pos - cell_off, false)); }
+        if kind == TableInterior { return Result.Ok((TableInteriorCell(child, first), pos, pos - cell_off)); }
         let payload_size = first as Int;
         if first < 0_i64 || (payload_size as Int64) != first { return Result.Err(InvalidCell); }
         let maximum = if kind == TableLeaf { self.table_leaf_max } else { self.index_max };
         let local = inline_payload_bytes(payload_size, self.min_local, maximum, self.usable_size);
+        let mut rowid: Int64 = 0_i64;
         if kind == TableLeaf {
-            let (_, rowid_bytes) = match varint.decode(buf, pos) {
+            let (key, rowid_bytes) = match varint.decode(buf, pos) {
                 Result.Ok(v) => v,
                 Result.Err(_) => return Result.Err(PageLayoutError.ShortBuffer),
             };
+            rowid = key;
             pos = pos + rowid_bytes;
         }
         if local > end_of_input - pos { return Result.Err(PageLayoutError.ShortBuffer); }
         let end = pos + local;
         let mut size = end - cell_off;
+        let mut overflow = 0_u32;
         if local < payload_size {
             if end_of_input - end < 4 { return Result.Err(PageLayoutError.ShortBuffer); }
-            let link = read_u32_be(buf, end);
-            if link < 2_u32 || link == 0xffffffff_u32 { return Result.Err(InvalidCell); }
+            overflow = read_u32_be(buf, end);
+            if overflow < 2_u32 || overflow == 0xffffffff_u32 { return Result.Err(InvalidCell); }
             size = size + 4;
         }
         // SQLite reserves at least four bytes per cell, even for an empty key.
         let stored_size = if size < 4 { 4 } else { size };
         if stored_size > end_of_input - cell_off { return Result.Err(PageLayoutError.ShortBuffer); }
-        Result.Ok((stored_size, local < payload_size))
+        let parts = match kind {
+            TableLeaf => TableLeafCell(first, rowid, end, overflow),
+            IndexLeaf => IndexLeafCell(first, end, overflow),
+            IndexInterior => IndexInteriorCell(child, first, end, overflow),
+            TableInterior => return Result.Err(InvalidCell),
+        };
+        Result.Ok((parts, pos, stored_size))
     }
 }

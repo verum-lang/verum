@@ -1,0 +1,188 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, btree, cursor, record
+// @description: Read typed table and index records from SQLite database images through the cursor.
+module sqlite_cursor_records;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l3_btree.btree.{btree_new, BtreeKind, BtreeError};
+mount core.database.sqlite.native.l3_btree.cursor.{BtreeCursor, cursor_new, cursor_root};
+mount core.database.sqlite.native.l3_btree.cursor_seek.{PageStore, page_store_new};
+mount core.database.sqlite.native.l4_vdbe.cursor_btree_bridge.{op_column, op_rowid, CursorBridgeError};
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+
+fn blank_page() -> List<Byte> {
+    let mut page: List<Byte> = List.new();
+    let mut i = 0;
+    while i < 512 { page.push(0_u8); i = i + 1; }
+    page
+}
+
+fn digit(b: Byte) -> Byte { if b <= 57_u8 { b - 48_u8 } else { b - 87_u8 } }
+
+fn write_hex(page: &mut List<Byte>, at: Int, hex: &Text) {
+    let bytes = hex.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        page[at + i / 2] = (digit(bytes[i]) << 4) | digit(bytes[i + 1]);
+        i = i + 2;
+    }
+}
+
+fn positioned(kind: BtreeKind, page: Int) -> BtreeCursor {
+    let tree = match btree_new(kind, page, 512, 0) { Result.Ok(t) => t, _ => panic("invalid tree") };
+    let mut c = cursor_new(&tree);
+    match cursor_root(&mut c) { Result.Ok(_) => {}, _ => panic("invalid root") }
+    c
+}
+
+// Page bytes produced with page_size=512, each database encoding, and the same SQL:
+// CREATE TABLE v(n,r,t,b,z); CREATE INDEX ix ON v(n);
+// INSERT INTO v(rowid,n,r,t,b,z) VALUES(-7,-513,1.5,'A🌐',X'00FF',NULL);
+fn records(encoding: Int) -> PageStore {
+    let mut store = page_store_new();
+    {
+        let mut page = blank_page();
+        if encoding == 1 {
+            write_hex(&mut page, 0, &"53514c69746520666f726d61742033000200010100402020");
+            write_hex(&mut page, 31, &"03");
+            write_hex(&mut page, 43, &"0200000004");
+            write_hex(&mut page, 59, &"01");
+            write_hex(&mut page, 100, &"0d0000000201af0001d701af");
+            write_hex(&mut page, 431, &"26020617110f013b696e6465786978760343524541544520494e444558206978206f6e2076286e29270106170f0f013f7461626c65767602435245415445205441424c452076286e2c722c742c622c7a29");
+        } else if encoding == 2 {
+            write_hex(&mut page, 0, &"53514c69746520666f726d61742033000200010100402020");
+            write_hex(&mut page, 31, &"03");
+            write_hex(&mut page, 43, &"0200000004");
+            write_hex(&mut page, 59, &"02");
+            write_hex(&mut page, 100, &"0d0000000201700001b70170");
+            write_hex(&mut page, 368, &"450206211511016969006e0064006500780069007800760003430052004500410054004500200049004e0044004500580020006900780020006f006e002000760028006e00290047010621111101717400610062006c006500760076000243005200450041005400450020005400410042004c0045002000760028006e002c0072002c0074002c0062002c007a002900");
+        } else {
+            write_hex(&mut page, 0, &"53514c69746520666f726d61742033000200010100402020");
+            write_hex(&mut page, 31, &"03");
+            write_hex(&mut page, 43, &"0200000004");
+            write_hex(&mut page, 59, &"03");
+            write_hex(&mut page, 100, &"0d0000000201700001b70170");
+            write_hex(&mut page, 368, &"45020621151101690069006e0064006500780069007800760300430052004500410054004500200049004e0044004500580020006900780020006f006e002000760028006e00294701062111110171007400610062006c006500760076020043005200450041005400450020005400410042004c0045002000760028006e002c0072002c0074002c0062002c007a0029");
+        }
+        store.install(1, page);
+    }
+    {
+        let mut page = blank_page();
+        if encoding == 1 {
+            write_hex(&mut page, 0, &"0d0000000101df0001df");
+            write_hex(&mut page, 479, &"17fffffffffffffffff9060207171000fdff3ff8");
+            write_hex(&mut page, 505, &"41f09f8c9000ff");
+        } else if encoding == 2 {
+            write_hex(&mut page, 0, &"0d0000000101de0001de");
+            write_hex(&mut page, 478, &"18fffffffffffffffff9060207191000fdff3ff8");
+            write_hex(&mut page, 504, &"41003cd810df00ff");
+        } else {
+            write_hex(&mut page, 0, &"0d0000000101de0001de");
+            write_hex(&mut page, 478, &"18fffffffffffffffff9060207191000fdff3ff8");
+            write_hex(&mut page, 505, &"41d83cdf1000ff");
+        }
+        store.install(2, page);
+    }
+    {
+        let mut page = blank_page();
+        write_hex(&mut page, 0, &"0a0000000101f90001f9");
+        write_hex(&mut page, 505, &"06030201fdfff9");
+        store.install(3, page);
+    }
+    store
+}
+
+fn probe_sqlite_table_and_index() -> Int {
+    let pages = records(1);
+    let table = positioned(BtreeKind.TableBtree, 2);
+    match op_rowid(&table, &pages) { Result.Ok(-7_i64) => {}, _ => return 0 }
+    match op_column(&table, &pages, 0) { Result.Ok(Register.RInt(-513_i64)) => {}, _ => return 0 }
+    match op_column(&table, &pages, 1) { Result.Ok(Register.RReal(x)) => { if x != 1.5 { return 0; } }, _ => return 0 }
+    match op_column(&table, &pages, 3) { Result.Ok(Register.RBlob(b)) => { if b.len() != 2 || b[0] != 0_u8 || b[1] != 255_u8 { return 0; } }, _ => return 0 }
+    match op_column(&table, &pages, 4) { Result.Ok(Register.RNull) => {}, _ => return 0 }
+    match op_column(&table, &pages, 5) { Result.Ok(Register.RNull) => {}, _ => return 0 }
+    let index = positioned(BtreeKind.IndexBtree, 3);
+    match op_column(&index, &pages, 0) { Result.Ok(Register.RInt(-513_i64)) => {}, _ => return 0 }
+    match op_column(&index, &pages, 1) { Result.Ok(Register.RInt(-7_i64)) => {}, _ => return 0 }
+    match op_rowid(&index, &pages) { Result.Err(CursorBridgeError.BeUnsupportedOp(_)) => 1, _ => 0 }
+}
+
+fn probe_database_encodings() -> Int {
+    let table = positioned(BtreeKind.TableBtree, 2);
+    let schema = positioned(BtreeKind.TableBtree, 1);
+    let mut encoding = 1;
+    while encoding <= 3 {
+        let pages = records(encoding);
+        match op_column(&table, &pages, 2) { Result.Ok(Register.RText(text)) => { if text != "A🌐" { return 0; } }, _ => return 0 }
+        match op_column(&schema, &pages, 0) { Result.Ok(Register.RText(text)) => { if text != "table" { return 0; } }, _ => return 0 }
+        encoding = encoding + 1;
+    }
+    1
+}
+
+// CREATE TABLE v(b); one 848-byte BLOB with nonzero first and last bytes.
+fn overflow_pages(include_tail: Bool) -> PageStore {
+    let mut store = page_store_new();
+    {
+        let mut page = blank_page();
+        write_hex(&mut page, 0, &"0d0000000100a20000a2");
+        write_hex(&mut page, 162, &"865301038d2ca5");
+        write_hex(&mut page, 511, &"03");
+        store.install(2, page);
+    }
+    if include_tail {
+        let mut page = blank_page();
+        write_hex(&mut page, 511, &"5a");
+        store.install(3, page);
+    }
+    store
+}
+
+fn probe_overflow_and_refusals() -> Int {
+    let leaf = positioned(BtreeKind.TableBtree, 2);
+    let pages = overflow_pages(true);
+    match op_column(&leaf, &pages, 0) {
+        Result.Ok(Register.RBlob(bytes)) => { if bytes.len() != 848 || bytes[0] != 0xa5_u8 || bytes[847] != 0x5a_u8 { return 0; } },
+        _ => return 0,
+    }
+    let missing = overflow_pages(false);
+    match op_column(&leaf, &missing, 0) { Result.Err(CursorBridgeError.BePageNotFound(3)) => {}, _ => return 0 }
+    match op_column(&leaf, &pages, -1) { Result.Err(CursorBridgeError.BeCellOutOfRange(-1)) => {}, _ => return 0 }
+    let mut invalid = page_store_new();
+    match op_rowid(&leaf, &invalid) { Result.Err(CursorBridgeError.BePageNotFound(2)) => {}, _ => return 0 }
+    let mut page = blank_page();
+    write_hex(&mut page, 0, &"0d000000000200");
+    invalid.install(2, page);
+    match op_rowid(&leaf, &invalid) { Result.Err(CursorBridgeError.BeCellOutOfRange(0)) => {}, _ => return 0 }
+    let mut broken = blank_page();
+    write_hex(&mut broken, 0, &"0d0000000101fc0001fc");
+    // Record declares a two-byte integer after a two-byte header but has no data.
+    write_hex(&mut broken, 508, &"02010202");
+    invalid.install(2, broken);
+    match op_column(&leaf, &invalid, 0) { Result.Err(CursorBridgeError.BeBtree(BtreeError.CorruptPage(2))) => 1, _ => 0 }
+}
+
+fn probe_null_first_column_and_overflow_link() -> Int {
+    let leaf = positioned(BtreeKind.TableBtree, 2);
+    let mut store = page_store_new();
+    let mut page = blank_page();
+    write_hex(&mut page, 0, &"0d0000000101fc0001fc");
+    write_hex(&mut page, 508, &"02290200");
+    store.install(2, page);
+    match op_column(&leaf, &store, 0) { Result.Ok(Register.RNull) => {}, _ => return 0 }
+    match op_rowid(&leaf, &store) { Result.Ok(41_i64) => {}, _ => return 0 }
+    let mut cycle = overflow_pages(true);
+    let mut tail = blank_page();
+    write_hex(&mut tail, 0, &"00000003");
+    cycle.install(3, tail);
+    match op_column(&leaf, &cycle, 0) { Result.Err(CursorBridgeError.BeBtree(BtreeError.CorruptPage(2))) => 1, _ => 0 }
+}
+
+fn main() {
+    assert(probe_null_first_column_and_overflow_link() == 1);
+    assert(probe_sqlite_table_and_index() == 1);
+    assert(probe_database_encodings() == 1);
+    assert(probe_overflow_and_refusals() == 1);
+}
