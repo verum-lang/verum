@@ -40,6 +40,8 @@
 )
 module core.math.linalg;
 
+mount core.base.memory.swap as swap_storage;
+mount core.base.memory.{drop, replace};
 mount core.base.coercion.{IntCoercible, TensorLike, Indexable};
 mount super.ieee754.{is_nan, copysign};
 mount super.elementary.{hypot};
@@ -188,18 +190,14 @@ implement<T> Vector<T> {
     }
 
     // Clone the vector
-    public fn clone(&self) -> Self {
+    public fn clone(&self) -> Self where T: Clone {
         Vector { data: self.data.clone(), len: self.len }
     }
 
     // Swap contents with another vector
     public fn swap(&mut self, other: &mut Vector<T>) {
         assert(self.len == other.len, "dimension mismatch");
-        for i in 0..self.len {
-            let tmp = self.data[i];
-            self.data[i] = other.data[i];
-            other.data[i] = tmp;
-        }
+        swap_storage(&mut self.data, &mut other.data);
     }
 
     // Copy from another vector
@@ -234,7 +232,9 @@ implement<T: Semiring> Vector<T> {
     public fn axpy(&mut self, alpha: T, x: &Vector<T>) {
         assert(self.len == x.len, "dimension mismatch");
         for i in 0..self.len {
-            self.data[i] = alpha.mul_add(x.data[i], self.data[i]);
+            let x_i = x.data[i];
+            let y_i = self.data[i];
+            self.data[i] = alpha.mul_add(x_i, y_i);
         }
     }
 
@@ -245,7 +245,8 @@ implement<T: Semiring> Vector<T> {
         assert(self.len == y.len, "dimension mismatch");
         let mut sum = T.zero();
         for i in 0..self.len {
-            sum = self.data[i].mul_add(y.data[i], sum);
+            let left = self.data[i];
+            sum = left.mul_add(y.data[i], sum);
         }
         sum
     }
@@ -253,21 +254,21 @@ implement<T: Semiring> Vector<T> {
     // Element-wise addition
     public fn add(&self, other: &Vector<T>) -> Vector<T> {
         assert(self.len == other.len, "dimension mismatch");
-        let mut result = Vector.zeros(self.len);
+        let mut data: List<T> = List.with_capacity(self.len);
         for i in 0..self.len {
-            result.data[i] = self.data[i] + other.data[i];
+            data.push(self.data[i] + other.data[i]);
         }
-        result
+        Vector.from_list(data)
     }
 
     // Element-wise multiplication (Hadamard product)
     public fn hadamard(&self, other: &Vector<T>) -> Vector<T> {
         assert(self.len == other.len, "dimension mismatch");
-        let mut result = Vector.zeros(self.len);
+        let mut data: List<T> = List.with_capacity(self.len);
         for i in 0..self.len {
-            result.data[i] = self.data[i] * other.data[i];
+            data.push(self.data[i] * other.data[i]);
         }
-        result
+        Vector.from_list(data)
     }
 }
 
@@ -275,11 +276,11 @@ implement<T: Ring> Vector<T> {
     // Element-wise subtraction
     public fn sub(&self, other: &Vector<T>) -> Vector<T> {
         assert(self.len == other.len, "dimension mismatch");
-        let mut result = Vector.zeros(self.len);
+        let mut data: List<T> = List.with_capacity(self.len);
         for i in 0..self.len {
-            result.data[i] = self.data[i] - other.data[i];
+            data.push(self.data[i] - other.data[i]);
         }
-        result
+        Vector.from_list(data)
     }
 }
 
@@ -290,7 +291,9 @@ implement<T: StarRing> Vector<T> {
         assert(self.len == y.len, "dimension mismatch");
         let mut sum = T.zero();
         for i in 0..self.len {
-            sum = self.data[i].conj().mul_add(y.data[i], sum);
+            let value = self.data[i];
+            let conjugate = value.conj();
+            sum = conjugate.mul_add(y.data[i], sum);
         }
         sum
     }
@@ -299,9 +302,9 @@ implement<T: StarRing> Vector<T> {
 // Norms map into the ORDERED real scalar R of the carrier — the
 // mathematically honest signature: `Vector<Complex<Float>>.norm_l2()`
 // is a `Float`, and pivot/convergence comparisons happen in R.
-implement<T: Semiring + Normed<R>, R: RealField> Vector<T> {
+implement<T: Semiring> Vector<T> {
     // L2 norm: ||x||₂ = √(Σ |xᵢ|²)
-    public fn norm_l2(&self) -> R {
+    public fn norm_l2<R: RealField>(&self) -> R where T: Normed<R> {
         let mut sum = R.zero();
         for i in 0..self.len {
             sum = sum + self.data[i].norm_sq();
@@ -310,7 +313,7 @@ implement<T: Semiring + Normed<R>, R: RealField> Vector<T> {
     }
 
     // L1 norm: Σ|xᵢ|
-    public fn norm_l1(&self) -> R {
+    public fn norm_l1<R: RealField>(&self) -> R where T: Normed<R> {
         let mut sum = R.zero();
         for i in 0..self.len {
             sum = sum + self.data[i].abs();
@@ -319,7 +322,7 @@ implement<T: Semiring + Normed<R>, R: RealField> Vector<T> {
     }
 
     // Infinity norm: max|xᵢ|
-    public fn norm_inf(&self) -> R {
+    public fn norm_inf<R: RealField>(&self) -> R where T: Normed<R> {
         let mut max_val = R.zero();
         for i in 0..self.len {
             let abs_val = self.data[i].abs();
@@ -331,7 +334,7 @@ implement<T: Semiring + Normed<R>, R: RealField> Vector<T> {
     }
 
     // Index of maximum absolute value (IAMAX)
-    public fn iamax(&self) -> Int {
+    public fn iamax<R: RealField>(&self) -> Int where T: Normed<R> {
         let mut max_idx = 0;
         let mut max_val = R.zero();
         for i in 0..self.len {
@@ -349,10 +352,18 @@ implement<T: Semiring + Normed<R>, R: RealField> Vector<T> {
 // Matrix Implementation
 // =============================================================================
 
+fn matrix_element_count(rows: Int, cols: Int) -> Int {
+    assert(rows >= 0 && cols >= 0, "matrix dimensions must be nonnegative");
+    match rows.checked_mul(cols) {
+        Maybe.Some(size) => size,
+        Maybe.None => panic("matrix element count exceeds Int"),
+    }
+}
+
 implement<T> Matrix<T> {
     // Create from a list with dimensions
     public fn from_data(data: List<T>, rows: Int, cols: Int) -> Self {
-        assert(data.len() == rows * cols, "data size mismatch");
+        assert(data.len() == matrix_element_count(rows, cols), "data size mismatch");
         Matrix { data, rows, cols }
     }
 
@@ -368,48 +379,52 @@ implement<T> Matrix<T> {
         self.cols
     }
 
+    @inline(always)
+    fn offset(&self, i: Int, j: Int) -> Int {
+        assert(i >= 0 && i < self.rows && j >= 0 && j < self.cols, "index out of bounds");
+        i * self.cols + j
+    }
+
     // Get element at (i, j)
     @inline(always)
     public fn get(&self, i: Int, j: Int) -> T {
-        assert(i < self.rows && j < self.cols, "index out of bounds");
-        self.data[i * self.cols + j]
+        self.data[self.offset(i, j)]
     }
 
     // Set element at (i, j)
     @inline(always)
     public fn set(&mut self, i: Int, j: Int, value: T) {
-        assert(i < self.rows && j < self.cols, "index out of bounds");
-        self.data[i * self.cols + j] = value;
+        let offset = self.offset(i, j);
+        self.data[offset] = value;
     }
 
     // Clone the matrix
-    public fn clone(&self) -> Self {
+    public fn clone(&self) -> Self where T: Clone {
         Matrix { data: self.data.clone(), rows: self.rows, cols: self.cols }
     }
 
     // Set row from vector
     public fn set_row(&mut self, i: Int, v: &Vector<T>) {
-        assert(i < self.rows && v.len() == self.cols, "dimension mismatch");
+        assert(i >= 0 && i < self.rows && v.len() == self.cols, "dimension mismatch");
         for j in 0..self.cols {
-            self.set(i, j, v.get(j));
+            self.data[i * self.cols + j] = v.get(j);
         }
     }
 
     // Set column from vector
     public fn set_col(&mut self, j: Int, v: &Vector<T>) {
-        assert(j < self.cols && v.len() == self.rows, "dimension mismatch");
+        assert(j >= 0 && j < self.cols && v.len() == self.rows, "dimension mismatch");
         for i in 0..self.rows {
-            self.set(i, j, v.get(i));
+            self.data[i * self.cols + j] = v.get(i);
         }
     }
 
     // Swap rows i and j
     public fn swap_rows(&mut self, i: Int, j: Int) {
+        assert(i >= 0 && i < self.rows && j >= 0 && j < self.rows, "row index out of bounds");
         if i == j { return; }
         for k in 0..self.cols {
-            let tmp = self.get(i, k);
-            self.set(i, k, self.get(j, k));
-            self.set(j, k, tmp);
+            self.data.swap(i * self.cols + k, j * self.cols + k);
         }
     }
 }
@@ -418,7 +433,7 @@ implement<T> Matrix<T> {
 implement<T: Semiring> Matrix<T> {
     // Create a zero matrix
     public fn zeros(rows: Int, cols: Int) -> Self {
-        let size = rows * cols;
+        let size = matrix_element_count(rows, cols);
         let data = List.with_capacity(size);
         for _ in 0..size {
             data.push(T.zero());
@@ -428,82 +443,89 @@ implement<T: Semiring> Matrix<T> {
 
     // Create an identity matrix
     public fn eye(n: Int) -> Self {
-        let mut m = Matrix.zeros(n, n);
+        let mut data: List<T> = List.with_capacity(matrix_element_count(n, n));
         for i in 0..n {
-            m.set(i, i, T.one());
+            for j in 0..n {
+                if i == j { data.push(T.one()); } else { data.push(T.zero()); }
+            }
         }
-        m
+        Matrix.from_data(data, n, n)
     }
 
     // Create a diagonal matrix from a vector
     public fn diag(v: &Vector<T>) -> Self {
         let n = v.len();
-        let mut m = Matrix.zeros(n, n);
+        let mut data: List<T> = List.with_capacity(matrix_element_count(n, n));
         for i in 0..n {
-            m.set(i, i, v.get(i));
+            for j in 0..n {
+                if i == j { data.push(v.data[i]); } else { data.push(T.zero()); }
+            }
         }
-        m
+        Matrix.from_data(data, n, n)
     }
 
     // Transpose
     public fn transpose(&self) -> Matrix<T> {
-        let mut result = Matrix.zeros(self.cols, self.rows);
-        for i in 0..self.rows {
-            for j in 0..self.cols {
-                result.set(j, i, self.get(i, j));
+        let mut data: List<T> = List.with_capacity(self.data.len());
+        for j in 0..self.cols {
+            for i in 0..self.rows {
+                data.push(self.data[self.offset(i, j)]);
             }
         }
-        result
+        Matrix.from_data(data, self.cols, self.rows)
     }
 
     // Get row as vector
     public fn row(&self, i: Int) -> Vector<T> {
-        assert(i < self.rows, "row index out of bounds");
-        let mut v = Vector.zeros(self.cols);
+        assert(i >= 0 && i < self.rows, "row index out of bounds");
+        let mut data: List<T> = List.with_capacity(self.cols);
         for j in 0..self.cols {
-            v.set(j, self.get(i, j));
+            data.push(self.data[self.offset(i, j)]);
         }
-        v
+        Vector.from_list(data)
     }
 
     // Get column as vector
     public fn col(&self, j: Int) -> Vector<T> {
-        assert(j < self.cols, "column index out of bounds");
-        let mut v = Vector.zeros(self.rows);
+        assert(j >= 0 && j < self.cols, "column index out of bounds");
+        let mut data: List<T> = List.with_capacity(self.rows);
         for i in 0..self.rows {
-            v.set(i, self.get(i, j));
+            data.push(self.data[self.offset(i, j)]);
         }
-        v
+        Vector.from_list(data)
     }
 
     // Matrix-vector multiplication: y = A*x
     public fn matvec(&self, x: &Vector<T>) -> Vector<T> {
         assert(self.cols == x.len(), "dimension mismatch");
-        let mut y = Vector.zeros(self.rows);
+        let mut data: List<T> = List.with_capacity(self.rows);
         for i in 0..self.rows {
             let mut sum = T.zero();
             for j in 0..self.cols {
-                sum = self.get(i, j).mul_add(x.get(j), sum);
+                let coefficient = self.data[self.offset(i, j)];
+                sum = coefficient.mul_add(x.data[j], sum);
             }
-            y.set(i, sum);
+            data.push(sum);
         }
-        y
+        Vector.from_list(data)
     }
 
     // Matrix-matrix multiplication: C = A*B
     public fn matmul(&self, b: &Matrix<T>) -> Matrix<T> {
         assert(self.cols == b.rows, "dimension mismatch");
-        let mut c = Matrix.zeros(self.rows, b.cols);
+        let mut data: List<T> = List.with_capacity(matrix_element_count(self.rows, b.cols));
         for i in 0..self.rows {
             for j in 0..b.cols {
                 let mut sum = T.zero();
                 for k in 0..self.cols {
-                    sum = self.get(i, k).mul_add(b.get(k, j), sum);
+                    let left = self.data[self.offset(i, k)];
+                    let right = b.data[b.offset(k, j)];
+                    sum = left.mul_add(right, sum);
                 }
-                c.set(i, j, sum);
+                data.push(sum);
             }
         }
-        c
+        Matrix.from_data(data, self.rows, b.cols)
     }
 
     // Trace (sum of diagonal elements)
@@ -511,7 +533,7 @@ implement<T: Semiring> Matrix<T> {
         let n = self.rows.min(self.cols);
         let mut sum = T.zero();
         for i in 0..n {
-            sum = sum + self.get(i, i);
+            sum = sum + self.data[self.offset(i, i)];
         }
         sum
     }
@@ -519,13 +541,13 @@ implement<T: Semiring> Matrix<T> {
     // Element-wise addition
     public fn add(&self, other: &Matrix<T>) -> Matrix<T> {
         assert(self.rows == other.rows && self.cols == other.cols, "dimension mismatch");
-        let mut result = Matrix.zeros(self.rows, self.cols);
+        let mut data: List<T> = List.with_capacity(self.data.len());
         for i in 0..self.rows {
             for j in 0..self.cols {
-                result.set(i, j, self.get(i, j) + other.get(i, j));
+                data.push(self.data[self.offset(i, j)] + other.data[other.offset(i, j)]);
             }
         }
-        result
+        Matrix.from_data(data, self.rows, self.cols)
     }
 
     // Scale matrix by scalar
@@ -537,9 +559,11 @@ implement<T: Semiring> Matrix<T> {
 
     // Scaled copy
     public fn scaled(&self, alpha: T) -> Matrix<T> {
-        let mut result = self.clone();
-        result.scale(alpha);
-        result
+        let mut data: List<T> = List.with_capacity(self.data.len());
+        for i in 0..(self.rows * self.cols) {
+            data.push(self.data[i] * alpha);
+        }
+        Matrix.from_data(data, self.rows, self.cols)
     }
 }
 
@@ -547,13 +571,13 @@ implement<T: Ring> Matrix<T> {
     // Element-wise subtraction
     public fn sub(&self, other: &Matrix<T>) -> Matrix<T> {
         assert(self.rows == other.rows && self.cols == other.cols, "dimension mismatch");
-        let mut result = Matrix.zeros(self.rows, self.cols);
+        let mut data: List<T> = List.with_capacity(self.data.len());
         for i in 0..self.rows {
             for j in 0..self.cols {
-                result.set(i, j, self.get(i, j) - other.get(i, j));
+                data.push(self.data[self.offset(i, j)] - other.data[other.offset(i, j)]);
             }
         }
-        result
+        Matrix.from_data(data, self.rows, self.cols)
     }
 }
 
@@ -563,23 +587,24 @@ implement<T: StarRing> Matrix<T> {
     // structure, density matrices, inner-product adjointness are all
     // stated through it. Coincides with `transpose` on real carriers.
     public fn adjoint(&self) -> Matrix<T> {
-        let mut result = Matrix.zeros(self.cols, self.rows);
-        for i in 0..self.rows {
-            for j in 0..self.cols {
-                result.set(j, i, self.get(i, j).conj());
+        let mut data: List<T> = List.with_capacity(self.data.len());
+        for j in 0..self.cols {
+            for i in 0..self.rows {
+                let value = self.data[self.offset(i, j)];
+                data.push(value.conj());
             }
         }
-        result
+        Matrix.from_data(data, self.cols, self.rows)
     }
 }
 
-implement<T: Semiring + Normed<R>, R: RealField> Matrix<T> {
+implement<T: Semiring> Matrix<T> {
     // Frobenius norm: ||A||_F = √(Σ |aᵢⱼ|²) — real for every carrier.
-    public fn norm_frobenius(&self) -> R {
+    public fn norm_frobenius<R: RealField>(&self) -> R where T: Normed<R> {
         let mut sum = R.zero();
         for i in 0..self.rows {
             for j in 0..self.cols {
-                sum = sum + self.get(i, j).norm_sq();
+                sum = sum + self.data[self.offset(i, j)].norm_sq();
             }
         }
         sum.sqrt()
@@ -597,17 +622,17 @@ public fn dot<T: Semiring>(x: &Vector<T>, y: &Vector<T>) -> T {
 
 // NRM2: ||x||₂
 public fn nrm2<T: Semiring + Normed<R>, R: RealField>(x: &Vector<T>) -> R {
-    x.norm_l2()
+    x.norm_l2<R>()
 }
 
 // ASUM: Σ|xᵢ|
 public fn asum<T: Semiring + Normed<R>, R: RealField>(x: &Vector<T>) -> R {
-    x.norm_l1()
+    x.norm_l1<R>()
 }
 
 // IAMAX: argmax|xᵢ|
 public fn iamax<T: Semiring + Normed<R>, R: RealField>(x: &Vector<T>) -> Int {
-    x.iamax()
+    x.iamax<R>()
 }
 
 // SCAL: x := α*x
@@ -635,7 +660,7 @@ public fn swap<T>(x: &mut Vector<T>, y: &mut Vector<T>) {
 //  [c s] [a] [r]
 //  [-s c] [b] = [0]
 public fn rotg<T: RealField>(a: T, b: T) -> (T, T, T, T) {
-    let r = hypot(a, b);
+    let r = a.hypot(b);
     if r == T.zero() {
         return (T.zero(), T.zero(), T.one(), T.zero());
     }
@@ -654,13 +679,15 @@ public fn rotg<T: RealField>(a: T, b: T) -> (T, T, T, T) {
 // ROT: Apply Givens rotation
 // [x_i] [c s] [x_i]
 // [y_i] = [-s c] [y_i]
-public fn rot<T: RealField>(x: &mut Vector<T>, y: &mut Vector<T>, c: T, s: T) {
+public fn rot<T: RealField + Copy>(x: &mut Vector<T>, y: &mut Vector<T>, c: T, s: T) {
     assert(x.len() == y.len(), "dimension mismatch");
     for i in 0..x.len() {
-        let xi = x.get(i);
-        let yi = y.get(i);
-        x.set(i, c * xi + s * yi);
-        y.set(i, -s * xi + c * yi);
+        let xi = x.data[i];
+        let yi = y.data[i];
+        let next_x = c * xi + s * yi;
+        let next_y = -s * xi + c * yi;
+        drop(replace(&mut x.data[i], next_x));
+        drop(replace(&mut y.data[i], next_y));
     }
 }
 
@@ -677,39 +704,37 @@ public fn gemv<T: StarRing>(
     beta: T,
     y: &mut Vector<T>,
 ) {
-    let (m, n) = match trans {
-        Transpose.NoTrans => (a.rows, a.cols),
-        _ => (a.cols, a.rows),
-    };
-    assert(n == x.len() && m == y.len(), "dimension mismatch");
+    y.apply_matrix(trans, alpha, a, x, beta);
+}
 
-    // y := β*y
-    scal(beta, y);
+implement<T: StarRing> Vector<T> {
+    fn apply_matrix(&mut self, trans: Transpose, alpha: T, a: &Matrix<T>, x: &Vector<T>, beta: T) {
+        let (m, n) = match trans {
+            Transpose.NoTrans => (a.rows, a.cols),
+            _ => (a.cols, a.rows),
+        };
+        assert(n == x.len() && m == self.len, "dimension mismatch");
 
-    // y := y + α*op(A)*x
-    match trans {
-        Transpose.NoTrans => {
-            for i in 0..m {
-                let mut sum = T.zero();
-                for j in 0..n {
-                    sum = a.get(i, j).mul_add(x.get(j), sum);
-                }
-                y.set(i, y.get(i) + alpha * sum);
-            }
+        for i in 0..m {
+            let sum = a.row_dot(trans, i, n, x);
+            let prior = self.data[i];
+            self.data[i] = alpha * sum + beta * prior;
         }
-        Transpose.Trans | Transpose.ConjTrans => {
-            for j in 0..n {
-                let mut sum = T.zero();
-                for i in 0..m {
-                    let a_val = match trans {
-                        Transpose.ConjTrans => a.get(j, i).conj(),
-                        _ => a.get(j, i),
-                    };
-                    sum = a_val.mul_add(x.get(i), sum);
-                }
-                y.set(j, y.get(j) + alpha * sum);
-            }
+    }
+}
+
+implement<T: StarRing> Matrix<T> {
+    fn row_dot(&self, trans: Transpose, row: Int, width: Int, x: &Vector<T>) -> T {
+        let mut sum = T.zero();
+        for col in 0..width {
+            let element = match trans {
+                Transpose.NoTrans => self.data[self.offset(row, col)],
+                Transpose.Trans => self.data[self.offset(col, row)],
+                Transpose.ConjTrans => self.data[self.offset(col, row)].conj(),
+            };
+            sum = element.mul_add(x.data[col], sum);
         }
+        sum
     }
 }
 
@@ -736,20 +761,20 @@ public fn trsv<T: Field + StarRing>(
         TriangularType.Lower => {
             // Forward substitution
             for i in 0..n {
-                let mut sum = x.get(i);
+                let mut sum = x.data[i];
                 for j in 0..i {
                     let a_val = match trans {
-                        Transpose.NoTrans => a.get(i, j),
-                        Transpose.ConjTrans => a.get(j, i).conj(),
-                        Transpose.Trans => a.get(j, i),
+                        Transpose.NoTrans => a.data[a.offset(i, j)],
+                        Transpose.ConjTrans => a.data[a.offset(j, i)].conj(),
+                        Transpose.Trans => a.data[a.offset(j, i)],
                     };
-                    sum = sum - a_val * x.get(j);
+                    sum = sum - a_val * x.data[j];
                 }
                 match diag {
                     DiagonalType.NonUnit => {
                         let diag_val = match trans {
-                            Transpose.ConjTrans => a.get(i, i).conj(),
-                            _ => a.get(i, i),
+                            Transpose.ConjTrans => a.data[a.offset(i, i)].conj(),
+                            _ => a.data[a.offset(i, i)],
                         };
                         x.set(i, sum / diag_val);
                     }
@@ -760,20 +785,20 @@ public fn trsv<T: Field + StarRing>(
         TriangularType.Upper => {
             // Backward substitution
             for i in (0..n).rev() {
-                let mut sum = x.get(i);
+                let mut sum = x.data[i];
                 for j in (i + 1)..n {
                     let a_val = match trans {
-                        Transpose.NoTrans => a.get(i, j),
-                        Transpose.ConjTrans => a.get(j, i).conj(),
-                        Transpose.Trans => a.get(j, i),
+                        Transpose.NoTrans => a.data[a.offset(i, j)],
+                        Transpose.ConjTrans => a.data[a.offset(j, i)].conj(),
+                        Transpose.Trans => a.data[a.offset(j, i)],
                     };
-                    sum = sum - a_val * x.get(j);
+                    sum = sum - a_val * x.data[j];
                 }
                 match diag {
                     DiagonalType.NonUnit => {
                         let diag_val = match trans {
-                            Transpose.ConjTrans => a.get(i, i).conj(),
-                            _ => a.get(i, i),
+                            Transpose.ConjTrans => a.data[a.offset(i, i)].conj(),
+                            _ => a.data[a.offset(i, i)],
                         };
                         x.set(i, sum / diag_val);
                     }

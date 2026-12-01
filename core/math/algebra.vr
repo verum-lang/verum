@@ -288,6 +288,16 @@ public type RealField is protocol extends Field + PartialOrd + Normed<Self> {
     /// Square root of a non-negative element.
     fn sqrt(self) -> Self;
 
+    /// Euclidean length of two scalars, scaled before squaring.
+    fn hypot(self, other: Self) -> Self {
+        let x = self.abs();
+        let y = other.abs();
+        let (high, low) = if x > y { (x, y) } else { (y, x) };
+        if high == Self.zero() { return Self.zero(); }
+        let ratio = low / high;
+        high * (Self.one() + ratio * ratio).sqrt()
+    }
+
     /// Machine epsilon: the difference between 1 and the least value
     /// greater than 1 representable in this carrier. Convergence
     /// tolerances and rank cutoffs are expressed in multiples of it.
@@ -652,6 +662,9 @@ implement Normed<Float> for Float {
 }
 
 implement RealField for Float {
+    fn hypot(self, other: Float) -> Float {
+        super.elementary.hypot(self, other)
+    }
     fn sqrt(self) -> Float {
         super.elementary.sqrt(self)
     }
@@ -681,6 +694,9 @@ implement Normed<Float32> for Float32 {
 }
 
 implement RealField for Float32 {
+    fn hypot(self, other: Float32) -> Float32 {
+        super.elementary.hypot(self as Float, other as Float) as Float32
+    }
     fn sqrt(self) -> Float32 {
         sqrt_f32(self)
     }
