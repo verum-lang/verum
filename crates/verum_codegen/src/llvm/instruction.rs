@@ -8617,6 +8617,11 @@ fn lower_instruction_impl<'ctx>(
                     if field_count > 1 {
                         ctx.mark_inline_struct_register(reg.0);
                         ctx.set_element_stride(reg.0, field_count * 8);
+                        if let Ok(fields) = u32::try_from(field_count) {
+                            ctx.record_reference_site(super::native_call::ReferenceSiteKind::InlineRecordOutput {
+                                register: reg.0, declaration: *expected_type, fields,
+                            });
+                        }
                     }
                 }
             }
@@ -24698,7 +24703,6 @@ fn lower_cbgr_extended<'ctx>(
                     .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
 
             let i64_type = ctx.types().i64_type();
-            let i8_type = ctx.types().i8_type();
 
             // Convert base register to a heap pointer.  `as_ptr`
             // handles both PointerValue (already typed) and IntValue
@@ -24708,17 +24712,7 @@ fn lower_cbgr_extended<'ctx>(
             let base_value = ctx.reference_value_view(base_reg, base_value)?;
             let base_ptr = as_ptr(ctx, base_value, "refield_base")?;
 
-            // field_ptr = base_ptr + OBJECT_HEADER_SIZE + field_idx * sizeof(Value)
-            // sizeof(Value) is 8 bytes (canonical Verum Value width).
-            let offset = RuntimeLowering::OBJECT_HEADER_SIZE
-                + u64::from(field_idx) * verum_common::layout::VALUE_SLOT_SIZE;
-            let offset_const = i64_type.const_int(offset, false);
-            // SAFETY: the projection uses the boxed receiver's declared word layout.
-            let field_ptr = unsafe {
-                ctx.builder()
-                    .build_in_bounds_gep(i8_type, base_ptr, &[offset_const], "refield_ptr")
-                    .or_llvm_err()?
-            };
+            let field_ptr = word_field_address(ctx, Reg(base_reg), base_ptr, field_idx, true, "refield_ptr")?;
             // REFFIELD-AOT-DEREF-1 (META-AOT-PARITY leg): load the
             // stored Value and return THAT, exactly like the 0x0B
             // RefListElement arm above. The interpreter's `&self.field`
@@ -42502,6 +42496,34 @@ fn lower_cmp_generic<'ctx>(
     Ok(())
 }
 
+/// All word-record projections use the same byte layout. Only a GEP emitted
+/// with the ordinary boxed offset can need correction from a selected return.
+fn word_field_address<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    base: Reg,
+    pointer: PointerValue<'ctx>,
+    field: u32,
+    boxed: bool,
+    name: &str,
+) -> Result<PointerValue<'ctx>> {
+    let offset = if boxed {
+        verum_common::layout::object_field_offset(u64::from(field))
+    } else {
+        u64::from(field) * verum_common::layout::VALUE_SLOT_SIZE
+    };
+    // SAFETY: the source field addresses a word within the declared record.
+    let result = unsafe {
+        ctx.builder().build_in_bounds_gep(ctx.types().i8_type(), pointer,
+            &[ctx.types().i64_type().const_int(offset, false)], name).or_llvm_err()?
+    };
+    if boxed && let Some(anchor) = result.as_instruction_value() {
+        ctx.record_reference_site_at(super::native_call::ReferenceSiteKind::BoxedWordField {
+            base: base.0, field,
+        }, Some(anchor));
+    }
+    Ok(result)
+}
+
 fn lower_get_field<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     dst: Reg,
@@ -42673,7 +42695,6 @@ fn lower_get_field<'ctx>(
             // (created by verum_text_alloc in C runtime, no object header).
             // Inline structs (from offset() into arrays) have no header.
             // All other objects use header layout: [header (24 bytes)][fields...]
-            let i8_type = ctx.types().i8_type();
             let i64_type = ctx.types().i64_type();
             let is_text = ctx.is_text_register(obj.0) || ctx.is_string_register(obj.0);
             let is_inline = ctx.is_inline_struct_register(obj.0);
@@ -42683,22 +42704,8 @@ fn lower_get_field<'ctx>(
             if is_text && field_idx == 0 {
                 ctx.set_element_stride(dst.0, 1);
             }
-            let offset = if is_text || is_inline {
-                field_idx as u64 * 8
-            } else {
-                RuntimeLowering::OBJECT_HEADER_SIZE + field_idx as u64 * 8
-            };
-            // SAFETY: GEP to access a struct field at a fixed offset; the struct was allocated with sufficient size for all fields
-            let field_ptr = unsafe {
-                ctx.builder()
-                    .build_in_bounds_gep(
-                        i8_type,
-                        ptr,
-                        &[i64_type.const_int(offset, false)],
-                        &format!("field_{}_ptr", field_idx),
-                    )
-                    .or_llvm_err()?
-            };
+            let field_ptr = word_field_address(ctx, obj, ptr, field_idx, !is_text && !is_inline,
+                &format!("field_{field_idx}_ptr"))?;
             let i64_ty: BasicTypeEnum = i64_type.into();
             let result = ctx
                 .builder()
@@ -42717,7 +42724,6 @@ fn lower_get_field<'ctx>(
         BasicValueEnum::IntValue(iv) if iv.get_type().get_bit_width() == 64 => {
                 // i64 that is actually a heap pointer (from function return coercion)
                 // Convert back to pointer and do heap access
-                let i8_type = ctx.types().i8_type();
                 let i64_type = ctx.types().i64_type();
                 let ptr_type = ctx.types().ptr_type();
                 let mut ptr = ctx
@@ -42742,22 +42748,8 @@ fn lower_get_field<'ctx>(
                 }
                 let is_text = ctx.is_text_register(obj.0) || ctx.is_string_register(obj.0);
                 let is_inline = ctx.is_inline_struct_register(obj.0);
-                let offset = if is_text || is_inline {
-                    field_idx as u64 * 8
-                } else {
-                    RuntimeLowering::OBJECT_HEADER_SIZE + field_idx as u64 * 8
-                };
-                // SAFETY: GEP to access a struct field at a fixed offset; the struct was allocated with sufficient size for all fields
-                let field_ptr = unsafe {
-                    ctx.builder()
-                        .build_in_bounds_gep(
-                            i8_type,
-                            ptr,
-                            &[i64_type.const_int(offset, false)],
-                            &format!("field_{}_ptr", field_idx),
-                        )
-                        .or_llvm_err()?
-                };
+                let field_ptr = word_field_address(ctx, obj, ptr, field_idx, !is_text && !is_inline,
+                    &format!("field_{field_idx}_ptr"))?;
                 let i64_ty: BasicTypeEnum = i64_type.into();
                 let result = ctx
                     .builder()
@@ -43259,26 +43251,11 @@ fn lower_set_field<'ctx>(
             // Text objects use flat layout {ptr, len, cap} at offsets 0, 8, 16
             // Inline structs (from offset() into arrays): no header
             // All other objects: [header (24 bytes)][field0:i64][field1:i64]...
-            let i8_type = ctx.types().i8_type();
             let i64_type = ctx.types().i64_type();
             let is_text = ctx.is_text_register(obj.0) || ctx.is_string_register(obj.0);
             let is_inline = ctx.is_inline_struct_register(obj.0);
-            let offset = if is_text || is_inline {
-                field_idx as u64 * 8
-            } else {
-                RuntimeLowering::OBJECT_HEADER_SIZE + field_idx as u64 * 8
-            };
-            // SAFETY: GEP to access a struct field at a fixed offset; the struct was allocated with sufficient size for all fields
-            let field_ptr = unsafe {
-                ctx.builder()
-                    .build_in_bounds_gep(
-                        i8_type,
-                        ptr,
-                        &[i64_type.const_int(offset, false)],
-                        &format!("field_{}_ptr", field_idx),
-                    )
-                    .or_llvm_err()?
-            };
+            let field_ptr = word_field_address(ctx, obj, ptr, field_idx, !is_text && !is_inline,
+                &format!("field_{field_idx}_ptr"))?;
             // Coerce value to i64 for storage
             let store_val: BasicValueEnum = match new_val {
                 BasicValueEnum::IntValue(i) => {
@@ -43311,8 +43288,6 @@ fn lower_set_field<'ctx>(
         }
         BasicValueEnum::IntValue(iv) if iv.get_type().get_bit_width() == 64 => {
             // i64 that is actually a heap pointer (from function return coercion)
-            let i8_type = ctx.types().i8_type();
-            let i64_type = ctx.types().i64_type();
             let ptr_type = ctx.types().ptr_type();
             let ptr = ctx
                 .builder()
@@ -43320,22 +43295,8 @@ fn lower_set_field<'ctx>(
                 .or_llvm_err()?;
             let is_text = ctx.is_text_register(obj.0) || ctx.is_string_register(obj.0);
             let is_inline = ctx.is_inline_struct_register(obj.0);
-            let offset = if is_text || is_inline {
-                field_idx as u64 * 8
-            } else {
-                RuntimeLowering::OBJECT_HEADER_SIZE + field_idx as u64 * 8
-            };
-            // SAFETY: GEP to access a struct field at a fixed offset; the struct was allocated with sufficient size for all fields
-            let field_ptr = unsafe {
-                ctx.builder()
-                    .build_in_bounds_gep(
-                        i8_type,
-                        ptr,
-                        &[i64_type.const_int(offset, false)],
-                        &format!("field_{}_ptr", field_idx),
-                    )
-                    .or_llvm_err()?
-            };
+            let field_ptr = word_field_address(ctx, obj, ptr, field_idx, !is_text && !is_inline,
+                &format!("field_{field_idx}_ptr"))?;
             let store_val = as_i64(ctx, new_val, "setf_val")?;
             ctx.builder().build_store(field_ptr, store_val).or_llvm_err()?;
         }

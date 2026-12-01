@@ -2907,11 +2907,19 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     }
 
     pub(crate) fn record_reference_site(&mut self, kind: super::native_call::ReferenceSiteKind) {
+        self.record_reference_site_at(kind, None);
+    }
+
+    pub(crate) fn record_reference_site_at(
+        &mut self,
+        kind: super::native_call::ReferenceSiteKind,
+        anchor: Option<verum_llvm::values::InstructionValue<'ctx>>,
+    ) {
         if self.reference_sites.len() < super::native_call::MAX_RECEIPTS {
             self.reference_sites.push(super::native_call::ReferenceSite {
                 instruction: self.current_vbc_instr_idx,
                 kind,
-                anchor: None,
+                anchor,
             });
         }
     }

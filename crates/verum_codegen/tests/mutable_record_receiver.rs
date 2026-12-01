@@ -105,3 +105,21 @@ fn environment_iterators_advance_the_original_snapshot() {
         Text::from_utf8_lossy(&native.stderr)
     );
 }
+
+#[test]
+fn returned_raw_records_keep_their_word_layout_for_reads_and_writes() {
+    let symbols = concat!(
+        "base/protocols.vr Drop Drop#drop\n",
+        "base/result.vr Result\n",
+        "base/memory.vr alloc dealloc\n",
+        "mem/allocator.vr AllocError AllocError.message cbgr_alloc cbgr_dealloc\n",
+        "intrinsics/runtime/cbgr.vr cbgr_deallocate\n",
+    );
+    let module = joined_task::module_from_units(symbols, "base/protocols.vr",
+        include_str!("fixtures/returned_record_layout.vr"), &[]);
+    joined_task::check_both_images(module.clone(), "core.base.protocols.probe_record", 1);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let run = source_image::execute_module(wire, |_| {});
+    assert_eq!(run.status.code(), Some(0), "{}", Text::from_utf8_lossy(&run.stderr));
+}

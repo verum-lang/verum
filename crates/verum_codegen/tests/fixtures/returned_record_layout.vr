@@ -1,0 +1,54 @@
+module record_layout;
+
+mount core.base.memory.{alloc, dealloc};
+
+type Reading is { first: Int, middle: Int, last: Int };
+
+unsafe fn at_record(base: *mut Reading, index: Int) -> *mut Reading {
+    base.offset(index)
+}
+
+unsafe fn pass_record(base: *mut Reading, index: Int) -> *mut Reading {
+    at_record(base, index)
+}
+
+unsafe fn initialize(base: *mut Reading, index: Int, first: Int, middle: Int, last: Int) {
+    let address = base.offset(index);
+    unsafe {
+        (*address).first = first;
+        (*address).middle = middle;
+        (*address).last = last;
+    }
+}
+
+fn boxed_record(value: Reading) -> Reading { value }
+
+fn probe_record() -> Int {
+    let bytes = 4 * Reading.stride;
+    let raw = alloc(bytes, Reading.alignment);
+    let base = raw as *mut Reading;
+    unsafe {
+        initialize(base, 0, 5, 7, 11);
+        initialize(base, 1, 13, 17, 19);
+        initialize(base, 2, 23, 29, 31);
+        initialize(base, 3, 37, 41, 43);
+    }
+    let initial = unsafe { (*base.offset(1)).middle };
+    let adjacent = unsafe { (*base.offset(2)).middle };
+    let middle = unsafe { (*pass_record(base, 1)).middle };
+    let last = unsafe { (*at_record(base, 1)).last };
+    unsafe { (*at_record(base, 1)).first = 47; };
+    let changed = unsafe { (*base.offset(1)).first };
+    let neighbour = unsafe { (*base.offset(2)).first };
+    dealloc(raw, bytes, Reading.alignment);
+    let boxed = boxed_record(Reading { first: 53, middle: 59, last: 61 });
+    if boxed.first != 53 || boxed.middle != 59 || boxed.last != 61 { return 2; }
+    if initial != 17 || adjacent != 29 { return 7; }
+    if middle != 17 { return 3; }
+    if last != 19 { return 4; }
+    if changed != 47 { return 5; }
+    if neighbour != 23 { return 6; }
+    1
+}
+
+fn main() -> Int { let n = probe_record(); if n == 1 { 0 } else { n } }
