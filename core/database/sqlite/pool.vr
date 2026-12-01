@@ -47,6 +47,12 @@ public type SqlitePool is {
     config: SqliteConfig,
 }
 
+implement SqliteConfig {
+    fn open_for_pool(&self) -> Result<SqliteConnection, DbError> {
+        SqliteAdapter.connect(self)
+    }
+}
+
 implement SqlitePool {
     /// Build a pool from a SqliteConfig + PoolConfig. Eagerly opens
     /// `pool_cfg.min_connections` so the first acquire is warm.
@@ -54,11 +60,7 @@ implement SqlitePool {
         sqlite_cfg: SqliteConfig,
         pool_cfg: PoolConfig,
     ) -> Result<SqlitePool, DbError> {
-        let cfg_for_factory = sqlite_cfg.clone();
-        let factory = || -> Result<SqliteConnection, DbError> {
-            SqliteAdapter.connect(&cfg_for_factory)
-        };
-        match ConnectionPool.launch(pool_cfg, factory) {
+        match ConnectionPool.launch(pool_cfg, sqlite_cfg.open_for_pool) {
             Result.Ok(p)  => Result.Ok(SqlitePool { inner: p, config: sqlite_cfg }),
             Result.Err(e) => Result.Err(e),
         }

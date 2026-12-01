@@ -42,13 +42,15 @@ public type PgPool is {
     config: PgConfig,
 }
 
+implement PgConfig {
+    fn open_for_pool(&self) -> Result<PgConnection, DbError> {
+        pg_connect(self)
+    }
+}
+
 implement PgPool {
     public fn launch(pg_cfg: PgConfig, pool_cfg: PoolConfig) -> Result<PgPool, DbError> {
-        let cfg_for_factory = pg_cfg.clone();
-        let factory = || -> Result<PgConnection, DbError> {
-            pg_connect(&cfg_for_factory)
-        };
-        match ConnectionPool.launch(pool_cfg, factory) {
+        match ConnectionPool.launch(pool_cfg, pg_cfg.open_for_pool) {
             Result.Ok(p)  => Result.Ok(PgPool { inner: p, config: pg_cfg }),
             Result.Err(e) => Result.Err(e),
         }
