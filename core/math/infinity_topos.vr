@@ -131,6 +131,17 @@ public type Site<C: InfinityCategory> is {
     topology: dyn GrothendieckTopology<C>,
 };
 
+implement<C: InfinityCategory> Site<C> {
+    /// Pair the category with the supplied topology on that same category.
+    public fn new(category: C, topology: dyn GrothendieckTopology<C>) -> Site<C> {
+        Site { underlying_category: category, topology }
+    }
+
+    public fn category(&self) -> &C { &self.underlying_category }
+
+    public fn topology(&self) -> &dyn GrothendieckTopology<C> { &self.topology }
+}
+
 // =============================================================================
 // §3. ∞-Presheaves and ∞-Sheaves
 // =============================================================================
