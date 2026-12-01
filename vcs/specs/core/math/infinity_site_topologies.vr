@@ -1,0 +1,75 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, topology, site
+
+module finite_site_assembly;
+mount core.math.examples.{PointSimplicialSet, point_simplicial_set};
+mount core.math.infinity_category.InfinityCategory;
+mount core.math.infinity_topos.{Site, Sieve, GrothendieckTopology, SheafInfinityTopos, construct_sheaf_topos};
+
+fn from_models<C: InfinityCategory, X: SheafInfinityTopos<C>>(
+    category: C, topology: X.Topology,
+) -> X {
+    let site: Site<C, X.Topology> = Site.new(category, topology);
+    construct_sheaf_topos<C, X>(site)
+}
+
+// At the point, every arrow is the identity. Its two sieves differ in
+// whether they contain that arrow. The coarsest topology requires it.
+type PointSieve is { contains_identity: Bool };
+implement PointSieve {
+    fn membership(&self, arrow: ()) -> Bool { self.contains_identity }
+}
+implement<C: InfinityCategory<Object=(), Arrow=()>> Sieve<C> for PointSieve {
+    fn target(&self) -> C.Object { () }
+    fn contains(&self, arrow: C.Arrow) -> Bool { self.membership(arrow) }
+    fn closed_under_precomposition(&self, f: C.Arrow, g: C.Arrow) -> Bool {
+        !self.membership(f) || self.membership(g)
+    }
+}
+
+type PointTopology<C: InfinityCategory> is { admits_empty: Bool };
+implement<C: InfinityCategory> PointTopology<C> {
+    fn covers_membership(&self, membership: Bool) -> Bool { self.admits_empty || membership }
+}
+implement<C: InfinityCategory<Object=(), Arrow=()>> GrothendieckTopology<C> for PointTopology<C> {
+    fn is_covering(&self, object: C.Object, sieve: &dyn Sieve<C>) -> Bool {
+        self.covers_membership(sieve.contains(()))
+    }
+    fn maximality(&self, object: C.Object) -> Bool {
+        self.covers_membership(true)
+    }
+    fn stability(&self, object: C.Object, arrow: C.Arrow, sieve: &dyn Sieve<C>) -> Bool {
+        !self.is_covering(object, sieve) || self.is_covering(C.source(arrow), sieve)
+    }
+    fn transitivity(&self, object: C.Object, s: &dyn Sieve<C>, r: &dyn Sieve<C>) -> Bool {
+        let target_covered = self.covers_membership(s.contains(()));
+        let r_contains = r.contains(());
+        let locally_covered = !r_contains || target_covered;
+        !self.covers_membership(r_contains) || !locally_covered || target_covered
+    }
+}
+
+fn probe_supplied_topology() -> Int {
+    let coarse: PointTopology<PointSimplicialSet> = PointTopology { admits_empty: false };
+    let chaotic: PointTopology<PointSimplicialSet> = PointTopology { admits_empty: true };
+    let small: Site<PointSimplicialSet, PointTopology<PointSimplicialSet>> =
+        Site.new(point_simplicial_set(), coarse);
+    let large: Site<PointSimplicialSet, PointTopology<PointSimplicialSet>> =
+        Site.new(point_simplicial_set(), chaotic);
+    let empty: PointSieve = PointSieve { contains_identity: false };
+    let all: PointSieve = PointSieve { contains_identity: true };
+    if small.topology().is_covering((), &empty as &dyn Sieve<PointSimplicialSet>) { return 0; }
+    if !small.topology().is_covering((), &all as &dyn Sieve<PointSimplicialSet>) { return 0; }
+    if !large.topology().is_covering((), &empty as &dyn Sieve<PointSimplicialSet>) { return 0; }
+    if !large.topology().maximality(()) { return 0; }
+    if !small.topology().stability((), (), &all as &dyn Sieve<PointSimplicialSet>) { return 0; }
+    if !large.topology().transitivity(
+        (), &empty as &dyn Sieve<PointSimplicialSet>, &all as &dyn Sieve<PointSimplicialSet>,
+    ) { return 0; }
+    1
+}
+
+fn main() -> Int { if probe_supplied_topology() == 1 { 0 } else { 1 } }
