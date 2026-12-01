@@ -1,0 +1,60 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+module nursery_live;
+mount core.async.nursery.{Nursery, NurseryOptions, TaskHandle};
+mount core.async.executor.AsyncRuntime;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.sync.Send;
+static mut RUNS: Int = 0;
+type Child is ();
+implement Send for Child {}
+implement Future for Child {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> { unsafe { RUNS = RUNS + 1; } Poll.Ready(31) }
+}
+type Submit is { scope: Shared<Nursery>, stop: Bool };
+implement Send for Submit {}
+implement Future for Submit {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        let join: TaskHandle<Int> = self.scope.get().spawn(Child());
+        if self.stop { self.scope.get().cancel(); }
+        drop(join);
+        Poll.Ready(11)
+    }
+}
+type SubmitThenDrop is ();
+implement Send for SubmitThenDrop {}
+implement Future for SubmitThenDrop {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        let local = Nursery.new();
+        let join: TaskHandle<Int> = local.spawn(Child());
+        drop(join);
+        Poll.Ready(17)
+    }
+}
+fn probe_ignored() -> Int {
+    unsafe { RUNS = 0; }
+    let runtime = AsyncRuntime.new();
+    let scope = Shared.new(Nursery.new());
+    let parent = runtime.spawn(Submit { scope: scope.clone(), stop: false });
+    if runtime.run_until_idle() != 2 || !parent.is_finished() { return 1; }
+    if scope.get().pending_count() != 0 || scope.get().completed_count() != 1 { return 2; }
+    if unsafe { RUNS } != 1 { return 3; }
+    let cancelled = Shared.new(Nursery.new());
+    let other = runtime.spawn(Submit { scope: cancelled.clone(), stop: true });
+    if runtime.run_until_idle() != 2 || !other.is_finished() { return 4; }
+    if cancelled.get().pending_count() != 0 || cancelled.get().completed_count() != 1 { return 5; }
+    if !cancelled.get().is_cancelled() || unsafe { RUNS } != 1 { return 6; }
+    let abandoned = runtime.spawn(SubmitThenDrop());
+    if runtime.run_until_idle() != 2 || !abandoned.is_finished() { return 7; }
+    if unsafe { RUNS } != 1 { return 8; }
+    73
+}
+fn main() { assert_eq(probe_ignored(),73); }

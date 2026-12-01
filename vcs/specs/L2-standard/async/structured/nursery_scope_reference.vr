@@ -1,0 +1,10 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @expected-error-count: 1
+
+module escaped_scope;
+mount core.async.nursery.{Nursery, NurseryOptions, NurseryError, with_nursery};
+fn borrow(scope: Shared<Nursery>) -> &Nursery { scope.get() }
+async fn escape() -> Result<&Nursery, NurseryError> { with_nursery(NurseryOptions.new(), borrow).await }
