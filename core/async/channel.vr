@@ -464,7 +464,7 @@ implement<T> ChannelInner<T> {
 // =============================================================================
 
 // Sending end of a channel. Can be cloned for multiple senders.
-public type Sender<T> is {
+public type affine Sender<T> is {
     inner: Shared<ChannelInner<T>>,
 };
 
