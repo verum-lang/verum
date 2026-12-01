@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the Darwin kqueue regression with a readable pipe on standard input."""
+"""Exercise Darwin kqueue readiness and completion submission."""
 
 import argparse
 from pathlib import Path
@@ -15,15 +15,17 @@ def main():
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("this fixture requires the Darwin kqueue ABI")
-    fixture = Path(__file__).with_name("fixtures") / "kqueue_readiness.vr"
+    fixtures = Path(__file__).with_name("fixtures")
     with tempfile.TemporaryDirectory() as workdir:
-        subprocess.run(
-            [args.verum.resolve(), "run", fixture.resolve(), "--tier", args.tier],
-            input=b"kqueue readiness fixture\n",
-            cwd=workdir,
-            check=True,
-            timeout=240,
-        )
+        for name, stdin in (("kqueue_readiness.vr", b"kqueue readiness fixture\n"),
+                            ("kqueue_completion.vr", b"")):
+            subprocess.run(
+                [args.verum.resolve(), "run", (fixtures / name).resolve(), "--tier", args.tier],
+                input=stdin,
+                cwd=workdir,
+                check=True,
+                timeout=240,
+            )
 
 
 if __name__ == "__main__":

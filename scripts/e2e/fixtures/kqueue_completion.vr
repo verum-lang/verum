@@ -1,0 +1,40 @@
+module kqueue_completion;
+mount core.sys.io_engine.{IOEngine, CompletionResult, CompletionOp, EngineDuration, EngineIoError, Fd, ValidFd, op_poll, op_timeout};
+mount core.sys.darwin.io.KqueueDriver;
+
+fn probe_completions() -> Int {
+    let mut driver = match KqueueDriver.new() { Result.Ok(value) => value, _ => return 2 };
+    let cookie: UInt64 = 0xffedcba987654321_u64;
+    if driver.submit_one(CompletionOp.Nop, cookie).is_err() { return 3; }
+    if driver.submit_one(CompletionOp.Nop, cookie).is_err() { return 4; }
+    let mut single = [CompletionResult.zeroed()];
+    let mut two = [CompletionResult.zeroed(), CompletionResult.zeroed()];
+    if !(driver.wait(&mut single[..], 2, Maybe.None) is Result.Err(EngineIoError.InvalidInput { .. })) { return 5; }
+    if !(driver.wait(&mut single[..], 1, Maybe.None) is Result.Ok(1)) { return 6; }
+    if single[0].user_data() != cookie || single[0].bytes_transferred() != 0 { return 7; }
+    let delay = EngineDuration.from_millis(5).to_timespec();
+    if driver.submit_one(op_timeout(delay), 37).is_err() { return 8; }
+    if !(driver.wait(&mut two[..], 2, Maybe.Some(EngineDuration.from_millis(1000))) is Result.Ok(2)) { return 9; }
+    if two[0].user_data() != cookie || two[1].user_data() != 37 { return 10; }
+    if !(driver.wait(&mut single[..], 0, Maybe.None) is Result.Ok(0)) { return 11; }
+    if driver.close().is_err() { return 12; }
+    if !(driver.submit_one(CompletionOp.Nop, 99) is Result.Err(EngineIoError.Closed)) { return 13; }
+    1
+}
+
+fn probe_prefix() -> Int {
+    let mut driver = match KqueueDriver.new() { Result.Ok(value) => value, _ => return 2 };
+    let bad = Fd(2147483647) as ValidFd;
+    let batch = [(CompletionOp.Nop, 13_u64), (op_poll(bad, 1), 17_u64), (CompletionOp.Nop, 19_u64)];
+    if !(driver.submit(&batch[..]) is Result.Ok(1)) { return 3; }
+    let mut results = [CompletionResult.zeroed(), CompletionResult.zeroed()];
+    if !(driver.wait(&mut results[..], 0, Maybe.None) is Result.Ok(1)) || results[0].user_data() != 13 { return 4; }
+    if driver.submit_one(op_poll(bad, 1), 23).is_ok() { return 5; }
+    if !(driver.wait(&mut results[..], 0, Maybe.None) is Result.Ok(0)) { return 6; }
+    1
+}
+
+fn main() {
+    assert(probe_completions() == 1);
+    assert(probe_prefix() == 1);
+}

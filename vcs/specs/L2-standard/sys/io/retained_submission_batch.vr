@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E312
+// @tags: stdlib, io, ownership
+module retained_temporary;
+mount core.sys.io_engine.{IOEngine, CompletionOp, EngineIoError};
+fn borrow_temporary<T: IOEngine>(engine: &mut T, op: CompletionOp, tag: UInt64) -> Result<Int, EngineIoError> {
+    let ops = [(op, tag)];
+    engine.submit(&ops[..])
+}
+
+fn main() {}

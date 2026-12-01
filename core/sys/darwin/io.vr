@@ -30,6 +30,8 @@ module core.sys.darwin.io;
 // =============================================================================
 
 mount sys.common.{OSError, FileDesc};
+mount core.collections.deque.Deque;
+mount core.intrinsics.runtime.time.monotonic_nanos;
 mount sys.io_engine.{
     IOEngine, CompletionOp, CompletionResult, EngineDuration,
     ValidFd, Fd, RawSocketAddr, TimeSpec as EngineTimeSpec, MsgHdr,
@@ -232,6 +234,7 @@ public type affine KqueueDriver is {
     open: Bool,
     /// Number of completions available from the last successful poll.
     completed: Int,
+    ready: Deque<CompletionResult>,
     /// A drain failure observed after at least one successful event delivery.
     deferred_errno: Int,
     /// Event buffer for kevent calls
@@ -257,6 +260,7 @@ implement KqueueDriver {
             kq: kq_fd,
             open: true,
             completed: 0,
+            ready: Deque.new(),
             deferred_errno: 0,
             // `kevent_zeroed()`, not `@zero<KEvent>()`: the latter is not a
             // meta-function, so both arrays used to hold 256 `Unit`s (T1352).
@@ -305,6 +309,7 @@ implement KqueueDriver {
         self.open = false;
         self.kq = -1;
         self.completed = 0;
+        self.ready.clear();
         self.deferred_errno = 0;
         self.next_change = 0;
         self.num_changes = 0;
@@ -725,104 +730,109 @@ type PendingOp is {
 /// Implement IOEngine for KqueueDriver
 ///
 
-/// Note: kqueue is readiness-based, so this implementation:
-/// 1. Registers interest in fd readiness
-/// 2. When fd is ready, performs the actual I/O
-/// 3. Returns the completion result
+/// Register operations with kqueue and queue immediate completions.
+implement KqueueDriver {
+    fn submit_completion(&mut self, op: &CompletionOp, user_data: UInt64) -> Result<(), EngineIoError> {
+        if let Result.Err(error) = self.queue_completion(op, user_data) { return Result.Err(convert_error(error)); }
+        self.flush_changes().map_err(convert_error)
+    }
+
+    fn queue_completion(&mut self, op: &CompletionOp, user_data: UInt64) -> Result<(), DarwinIoDriverError> {
+        match op {
+            CompletionOp.Read { fd, .. } => {
+                // Register read interest
+                self.add_read_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
+            }
+            CompletionOp.Write { fd, .. } => {
+                // Register write interest
+                self.add_write_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
+            }
+            CompletionOp.Accept { fd, .. } => {
+                // Accept = read on listening socket
+                self.add_read_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
+            }
+            CompletionOp.Connect { fd, .. } => {
+                // Connect completion = write ready
+                self.add_write_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
+            }
+            CompletionOp.Recv { fd, .. } => {
+                self.add_read_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
+            }
+            CompletionOp.Send { fd, .. } => {
+                self.add_write_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
+            }
+            CompletionOp.RecvMsg { fd, .. } => {
+                self.add_read_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
+            }
+            CompletionOp.SendMsg { fd, .. } => {
+                self.add_write_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
+            }
+            CompletionOp.Fsync { fd, .. } => {
+                // fsync is synchronous on kqueue — just perform it directly
+                // kqueue notifies when data has been synced
+                self.add_event(fd.as_raw() as Int, EVFILT_VNODE, EV_ADD | EV_ONESHOT, 0, DarwinIoToken(user_data))
+            }
+            CompletionOp.Poll { fd, events } => {
+                // Register appropriate filter based on poll events
+                if (events & 0x0001) != 0 {  // POLLIN
+                    self.add_read_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
+                } else {
+                    self.add_write_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
+                }
+            }
+            CompletionOp.Cancel { user_data: target } => {
+                // kqueue doesn't have cancel — remove any registered events
+                let _ = self.remove_read(target as Int);
+                let _ = self.remove_write(target as Int);
+                Result.Ok(())
+            }
+            CompletionOp.Timeout { ts } => {
+                // Use kqueue timer for timeout
+                let timeout_ms = (ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000) as Int;
+                self.add_timer(user_data as Int, timeout_ms, DarwinIoToken(user_data), true)
+            }
+            CompletionOp.Close { fd } => {
+                // Close is synchronous, but we'll return it as completion
+                // Remove any registered events first
+                let _ = self.remove_read(fd.as_raw() as Int);
+                let _ = self.remove_write(fd.as_raw() as Int);
+                Result.Ok(())
+            }
+            CompletionOp.ReadV { fd, .. } => {
+                self.add_read_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
+            }
+            CompletionOp.WriteV { fd, .. } => {
+                self.add_write_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
+            }
+            CompletionOp.Nop => {
+                self.ready.push_back(CompletionResult.from_native(user_data, 0, 0));
+                Result.Ok(())
+            }
+        }
+    }
+}
+
 implement IOEngine for KqueueDriver {
     fn submit(&mut self, ops: &[(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
+        if !self.open { return Result.Err(EngineIoError.Closed); }
+        if let Result.Err(error) = self.flush_changes() { return Result.Err(convert_error(error)); }
         let mut submitted = 0;
-
-        for (op, user_data) in ops {
-            let result = match op {
-                CompletionOp.Read { fd, .. } => {
-                    // Register read interest
-                    self.add_read_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
-                }
-                CompletionOp.Write { fd, .. } => {
-                    // Register write interest
-                    self.add_write_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
-                }
-                CompletionOp.Accept { fd, .. } => {
-                    // Accept = read on listening socket
-                    self.add_read_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
-                }
-                CompletionOp.Connect { fd, .. } => {
-                    // Connect completion = write ready
-                    self.add_write_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
-                }
-                CompletionOp.Recv { fd, .. } => {
-                    self.add_read_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
-                }
-                CompletionOp.Send { fd, .. } => {
-                    self.add_write_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
-                }
-                CompletionOp.RecvMsg { fd, .. } => {
-                    self.add_read_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
-                }
-                CompletionOp.SendMsg { fd, .. } => {
-                    self.add_write_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
-                }
-                CompletionOp.Fsync { fd, .. } => {
-                    // fsync is synchronous on kqueue — just perform it directly
-                    // kqueue notifies when data has been synced
-                    self.add_event(fd.as_raw() as Int, EVFILT_VNODE, EV_ADD | EV_ONESHOT, 0, DarwinIoToken(user_data))
-                }
-                CompletionOp.Poll { fd, events } => {
-                    // Register appropriate filter based on poll events
-                    if (events & 0x0001) != 0 {  // POLLIN
-                        self.add_read_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
-                    } else {
-                        self.add_write_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
-                    }
-                }
-                CompletionOp.Cancel { user_data: target } => {
-                    // kqueue doesn't have cancel — remove any registered events
-                    let _ = self.remove_read(target as Int);
-                    let _ = self.remove_write(target as Int);
-                    Result.Ok(())
-                }
-                CompletionOp.Timeout { ts } => {
-                    // Use kqueue timer for timeout
-                    let timeout_ms = (ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000) as Int;
-                    self.add_timer(user_data as Int, timeout_ms, DarwinIoToken(user_data), true)
-                }
-                CompletionOp.Close { fd } => {
-                    // Close is synchronous, but we'll return it as completion
-                    // Remove any registered events first
-                    let _ = self.remove_read(fd.as_raw() as Int);
-                    let _ = self.remove_write(fd.as_raw() as Int);
-                    Result.Ok(())
-                }
-                CompletionOp.ReadV { fd, .. } => {
-                    self.add_read_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
-                }
-                CompletionOp.WriteV { fd, .. } => {
-                    self.add_write_oneshot(fd.as_raw() as Int, DarwinIoToken(user_data))
-                }
-                CompletionOp.Nop => {
-                    // Use user event for NOP
-                    self.trigger_user_event(user_data as Int)
-                }
-            };
-
-            match result {
+        while submitted < ops.len() {
+            match self.submit_completion(&ops[submitted].0, ops[submitted].1) {
                 Result.Ok(()) => submitted += 1,
-                Result.Err(_) => {}  // Continue with other ops
-            }
-        }
-
-        // Flush changes to kqueue
-        match self.flush_changes() {
-            Result.Ok(()) => Result.Ok(submitted),
-            Result.Err(e) => {
-                if submitted > 0 {
-                    Result.Ok(submitted)
-                } else {
-                    Result.Err(convert_error(e))
+                Result.Err(error) => {
+                    if submitted == 0 { return Result.Err(error); }
+                    break;
                 }
             }
         }
+        Result.Ok(submitted)
+    }
+
+    fn submit_one(&mut self, op: CompletionOp, user_data: UInt64) -> Result<(), EngineIoError> {
+        if !self.open { return Result.Err(EngineIoError.Closed); }
+        if let Result.Err(error) = self.flush_changes() { return Result.Err(convert_error(error)); }
+        self.submit_completion(&op, user_data)
     }
 
     fn wait(
@@ -831,30 +841,46 @@ implement IOEngine for KqueueDriver {
         min_complete: UInt32,
         timeout: Maybe<EngineDuration>,
     ) -> Result<Int{>= 0}, EngineIoError> {
-        let timeout_ms = match timeout {
-            Maybe.Some(d) => d.as_millis() as Int,
-            Maybe.None => -1,  // Infinite wait
-        };
-
-        // If min_complete is 0, use poll (no wait)
-        let actual_timeout = if min_complete == 0 { 0 } else { timeout_ms };
-
-        match self.poll_batch(actual_timeout, results.len().min(MAX_EVENTS)) {
-            Result.Ok(count) => {
-                // Convert kqueue events to CompletionResults
-                let result_count = count.min(results.len() as Int);
-                for i in 0..result_count {
-                    match self.get_event(i) {
-                        Maybe.Some(cqe) => {
-                            results[i] = CompletionResult.from_native(cqe.token.0, cqe.result as Int32, cqe.flags);
-                        }
-                        Maybe.None => break,
+        if !self.open { return Result.Err(EngineIoError.Closed); }
+        if min_complete as Int > results.len() {
+            return Result.Err(EngineIoError.InvalidInput { reason: "minimum exceeds the result buffer" });
+        }
+        if results.len() == 0 { return Result.Ok(0); }
+        let start = monotonic_nanos();
+        let mut first_poll = true;
+        while self.ready.len() < min_complete as Int || (first_poll && self.ready.is_empty()) {
+            let wait_ms = if min_complete == 0 { 0 } else {
+                match timeout {
+                    Maybe.None => -1,
+                    Maybe.Some(limit) => {
+                        let elapsed = monotonic_nanos() - start;
+                        let nanos = limit.as_nanos();
+                        if elapsed >= nanos { 0 } else { (((nanos - elapsed - 1) / 1_000_000) + 1) as Int }
                     }
                 }
-                Result.Ok(result_count)
+            };
+            if !first_poll && wait_ms == 0 { break; }
+            first_poll = false;
+            let available = (results.len() - self.ready.len()).min(MAX_EVENTS);
+            let count = match self.poll_batch(wait_ms, available) {
+                Result.Ok(count) => count,
+                Result.Err(error) => return Result.Err(convert_error(error)),
+            };
+            for i in 0..count {
+                if let Maybe.Some(event) = self.get_event(i) {
+                    self.ready.push_back(CompletionResult.from_native(event.token.0, event.result as Int32, event.flags));
+                }
             }
-            Result.Err(e) => Result.Err(convert_error(e)),
+            if count == 0 { break; }
         }
+        let mut filled = 0;
+        while filled < results.len() {
+            match self.ready.pop_front() {
+                Maybe.Some(value) => { results[filled] = value; filled += 1; }
+                Maybe.None => break,
+            }
+        }
+        Result.Ok(filled)
     }
 
     fn wake(&self) -> Result<(), EngineIoError> {
@@ -893,7 +919,7 @@ implement IOEngine for KqueueDriver {
     }
 
     pure fn pending(&self) -> UInt32 {
-        (self.num_changes - self.next_change) as UInt32
+        (self.num_changes - self.next_change + self.ready.len()) as UInt32
     }
 
     fn flush(&mut self) -> Result<(), EngineIoError> {

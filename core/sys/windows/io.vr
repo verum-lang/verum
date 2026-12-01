@@ -439,7 +439,7 @@ implement IocpDriver {
             overlapped,
         );
 
-        if !result {
+        if result == 0 {
             Result.Err(WindowsIoDriverError.from_error_code(GetLastError()))
         } else {
             self.pending += 1;
@@ -758,6 +758,16 @@ public(cog) fn convert_error(err: WindowsIoDriverError) -> EngineIoError {
     }
 }
 
+implement IocpDriver {
+    fn submit_completion(&mut self, op: &CompletionOp, user_data: UInt64) -> Result<(), EngineIoError> {
+        if !self.open { return Result.Err(EngineIoError.Closed); }
+        match op {
+            CompletionOp.Nop => self.post_user_event(WindowsIoToken(user_data)).map_err(convert_error),
+            _ => Result.Err(EngineIoError.NotSupported),
+        }
+    }
+}
+
 implement IOEngine for IocpDriver {
     /// Submit a prefix of the batch. A synthetic no-op has no OVERLAPPED
     /// allocation. File operations require an associated handle and a live
@@ -767,26 +777,20 @@ implement IOEngine for IocpDriver {
         if !self.open { return Result.Err(EngineIoError.Closed); }
 
         let mut submitted = 0;
-        for (op, user_data) in ops.iter() {
-            match op {
-                CompletionOp.Nop => {
-                    let posted = PostQueuedCompletionStatus(
-                        self.iocp, 0, user_data as Int, 0 as &Overlapped,
-                    );
-                    if !posted {
-                        if submitted > 0 { return Result.Ok(submitted); }
-                        return Result.Err(EngineIoError.from_os_code(GetLastError() as Int));
-                    }
-                    self.pending += 1;
-                    submitted += 1;
-                }
-                _ => {
-                    if submitted > 0 { return Result.Ok(submitted); }
-                    return Result.Err(EngineIoError.NotSupported);
+        while submitted < ops.len() {
+            match self.submit_completion(&ops[submitted].0, ops[submitted].1) {
+                Result.Ok(()) => submitted += 1,
+                Result.Err(error) => {
+                    if submitted == 0 { return Result.Err(error); }
+                    break;
                 }
             }
         }
         Result.Ok(submitted)
+    }
+
+    fn submit_one(&mut self, op: CompletionOp, user_data: UInt64) -> Result<(), EngineIoError> {
+        self.submit_completion(&op, user_data)
     }
 
     /// Wait for completions with timeout.
@@ -951,6 +955,10 @@ implement IOEngine for IocpDriver {
 implement IOEngine for WindowsIoDriver {
     fn submit(&mut self, ops: &[(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
         self.iocp.submit(ops)
+    }
+
+    fn submit_one(&mut self, op: CompletionOp, user_data: UInt64) -> Result<(), EngineIoError> {
+        self.iocp.submit_one(op, user_data)
     }
 
     fn wait(
