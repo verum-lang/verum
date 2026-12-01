@@ -8155,6 +8155,34 @@ impl ProtocolChecker {
         self.protocols.get(name)
     }
 
+    /// Every reachable declaration of this member has a single source. A
+    /// different override or an unresolved parent makes that source unknown.
+    pub(crate) fn member_inherits_only_from(&self, candidate: &Path, source: &Path, member: &Text) -> bool {
+        let Some(declaring) = self.lookup_protocol(source) else { return false; };
+        let Some(candidate) = self.lookup_protocol(candidate) else { return false; };
+        if !declaring.type_params.is_empty() || !declaring.methods.contains_key(member) { return false; }
+        let mut pending = List::from_single(candidate);
+        let mut visited = Set::new();
+        let mut found = false;
+        let mut remaining = 4096usize;
+        while let Some(protocol) = pending.pop() {
+            if !visited.insert(&protocol.name) { continue; }
+            if protocol.methods.contains_key(member) {
+                if !std::ptr::eq(protocol, declaring) { return false; }
+                found = true;
+                continue;
+            }
+            let Some(budget) = remaining.checked_sub(protocol.super_protocols.len()) else { return false; };
+            remaining = budget;
+            for bound in &protocol.super_protocols {
+                if bound.is_negative || !bound.args.is_empty() || !bound.associated_types.is_empty() { return false; }
+                let Some(parent) = self.lookup_protocol(&bound.protocol) else { return false; };
+                pending.push(parent);
+            }
+        }
+        found
+    }
+
     /// Walk the superprotocol hierarchy to find an inherited method.
     ///
     /// When protocol Eq extends PartialEq, methods defined in PartialEq

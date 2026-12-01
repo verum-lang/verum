@@ -235,3 +235,39 @@ fn the_selected_receiver_controls_borrow_exclusivity_for_every_method_name() {
         let live=&rack; rack.calibrate(); live.count }}"), &[]);
     assert!(conflicting.iter().any(|error| error.contains("BorrowConflict")), "{conflicting:?}");
 }
+
+#[test]
+fn concrete_inherited_calls_keep_the_unique_implementation_and_its_receiver_loan() {
+    let api = r#"
+        public type Project is protocol { fn read(&mut self) -> &Int; };
+        public type Left is protocol extends Project {};
+        public type Right is protocol extends Project {};
+        public type Table<T> is { external: &Int, marker: T, stored: Int };
+    "#;
+    let client = "mount widgets.{Table, Project, Left, Right};
+        fn result(mut table: Table<Int>) -> &Int { table.read() }";
+    for (body, can_escape) in [("self.external", true), ("&self.stored", false)] {
+        let provider = format!("{api}
+            implement<T> Project for Table<T> {{ fn read(&mut self) -> &Int {{ {body} }} }}
+            implement<T> Left for Table<T> {{}}
+            implement<T> Right for Table<T> {{}}");
+        let found = errors(client, &[("widgets", &provider)]);
+        if can_escape {
+            assert!(found.is_empty(), "{body}: {found:?}");
+        } else {
+            assert!(found.iter().any(|error| error.contains("DanglingReference")), "{body}: {found:?}");
+        }
+    }
+
+    let providers = format!("{api}
+        public type Other is protocol {{ fn read(&mut self) -> &Int; }};
+        implement<T> Project for Table<T> {{ fn read(&mut self) -> &Int {{ self.external }} }}
+        implement<T> Other for Table<T> {{ fn read(&mut self) -> &Int {{ &self.stored }} }}
+        implement<T> Left for Table<T> {{}}
+        implement<T> Right for Table<T> {{}}");
+    let invalid = "mount widgets.{Table, Other};
+        fn from_other(value: &mut dyn Other) -> &Int { value.read() }
+        fn result(mut table: Table<Int>) -> &Int { from_other(&mut table) }";
+    let found = errors(invalid, &[("widgets", &providers)]);
+    assert!(found.iter().any(|error| error.contains("DanglingReference")), "{found:?}");
+}
