@@ -1,0 +1,82 @@
+module sqlite_statement_cache_client;
+
+mount core.base.memory.{Heap, Shared};
+mount core.database.sqlite.native.l4_vdbe.program.VdbeProgram;
+mount core.database.sqlite.native.l4_vdbe.interpreter.{StepResult, vdbe_state_new, run_until_row};
+mount core.database.sqlite.native.l4_vdbe.register.{Register, RInt};
+mount core.database.sqlite.native.l5_sql.compile.compile_with_schema;
+mount core.database.sqlite.native.l6_session.schema_cache.{SchemaCache, schema_cache_new};
+mount core.database.sqlite.native.l6_session.statement_cache.{StatementCache, statement_cache_new};
+
+const FIRST: Text = "SELECT 17";
+const SECOND: Text = "SELECT 23";
+const THIRD: Text = "SELECT 31";
+
+fn cache_query(cache: &mut StatementCache, sql: &Text, schema: &SchemaCache) {
+    let program = compile_with_schema(sql, schema).unwrap();
+    cache.insert(sql.clone(), schema, Heap.new(program));
+}
+
+fn returns_integer(handle: &Shared<VdbeProgram>, expected: Int64) -> Bool {
+    let program = handle.get();
+    let mut state = vdbe_state_new(program);
+    match run_until_row(&mut state, program, 128) {
+        Row(start, 1) => match state.reg(start) {
+            RInt(value) if value == expected => run_until_row(&mut state, program, 128) is Done,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn probe_live_handles() -> Int {
+    let mut cache = statement_cache_new(2);
+    let schema = schema_cache_new();
+    cache_query(&mut cache, &FIRST, &schema);
+    cache_query(&mut cache, &SECOND, &schema);
+    let second = cache.lookup(&SECOND, &schema).unwrap();
+    let second_again = cache.lookup(&SECOND, &schema).unwrap();
+    let first = cache.lookup(&FIRST, &schema).unwrap();
+    let repeated = cache.lookup(&FIRST, &schema).unwrap();
+    if !first.ptr_eq(&repeated) || !second.ptr_eq(&second_again) || cache.hits() != 4 { return 2; }
+    cache_query(&mut cache, &THIRD, &schema);
+    if cache.len() != 2 || cache.evictions() != 1
+        || cache.lookup(&SECOND, &schema).is_some() || second.strong_count() != 2
+        || !returns_integer(&second, 23_i64) || !returns_integer(&second_again, 23_i64) { return 3; }
+    if !cache.forget(&FIRST) || cache.forget(&FIRST) { return 4; }
+    if first.strong_count() != 2 { return 6; }
+    if !returns_integer(&first, 17_i64) || !returns_integer(&repeated, 17_i64) { return 7; }
+    let third = cache.lookup(&THIRD, &schema).unwrap();
+    cache.invalidate_all();
+    if cache.len() != 0 || cache.invalidations() != 1 || third.strong_count() != 1
+        || !returns_integer(&third, 31_i64) { return 5; }
+    1
+}
+
+fn probe_replacement_and_schema_generation() -> Int {
+    let mut cache = statement_cache_new(0);
+    let mut schema = schema_cache_new();
+    if cache.capacity() != 1 || cache.lookup(&FIRST, &schema).is_some() { return 2; }
+    cache_query(&mut cache, &FIRST, &schema);
+    let original = cache.lookup(&FIRST, &schema).unwrap();
+    cache_query(&mut cache, &FIRST, &schema);
+    let replacement = cache.lookup(&FIRST, &schema).unwrap();
+    if original.ptr_eq(&replacement) || original.strong_count() != 1 || replacement.strong_count() != 2
+        || cache.evictions() != 0 || cache.len() != 1 || !cache.contains_fresh(&FIRST, &schema) { return 3; }
+    schema.invalidate();
+    if cache.contains_fresh(&FIRST, &schema) || cache.lookup(&FIRST, &schema).is_some() { return 4; }
+    if cache.misses() != 2 || !returns_integer(&original, 17_i64) || !returns_integer(&replacement, 17_i64) { return 5; }
+    1
+}
+
+@test
+fn test_retained_statements_execute_after_eviction_forget_and_invalidation() {
+    assert_eq(probe_live_handles(), 1);
+}
+
+@test
+fn test_replacement_and_schema_generation_preserve_old_readers() {
+    assert_eq(probe_replacement_and_schema_generation(), 1);
+}
+
+fn main() {}

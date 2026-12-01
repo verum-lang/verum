@@ -5,95 +5,39 @@
 )
 module core.database.sqlite.native.l6_session.statement_cache;
 
-// =============================================================================
-// l6_session/statement_cache.vr — Per-connection prepared-statement cache
-// =============================================================================
-// Layer: 6
 // Spec: sqlite-native.md §17.3
-//
-// Industrial-grade prepared-statement cache.  Pre-fix every
-// `execute(sql)` re-parsed + re-planned + re-codegen'd; post-fix
-// the second issue of the same SQL against an unchanged schema is
-// O(1) lookup + clone-through of a heap-shared `Heap<VdbeProgram>`.
-//
-// ## Architecture
-//
-//   * `entries: Map<Text, CachedSlot>` — keyed by canonical SQL text.
-//     O(1) lookup, O(1) insert, O(1) forget.
-//   * Capacity-bounded LRU eviction via `last_access_tick` —
-//     monotonically-increasing counter stamped on every access;
-//     when capacity is reached, the lowest-tick entry is evicted
-//     before insert.  Eviction scan is O(N) where N ≤ capacity
-//     (typically 64), strictly bounded by the user-configurable
-//     `capacity` knob.
-//   * Schema-generation invalidation — every cached slot remembers
-//     the schema generation at compile time; lookup miss triggers
-//     re-prepare automatically when the live generation differs.
-//   * Observability counters — hit / miss / eviction / invalidation
-//     counts surface via PRAGMA cache_*.
-//
-// ## Concurrency
-//
-// The cache is owned by `SqliteNativeConnection` (single-writer per connection).
-// Inter-connection sharing is intentionally NOT supported — each
-// connection has its own pager + schema view, and SQLite's WAL
-// reader-snapshot semantics require statement state to remain
-// connection-local for safe step-by-step execution across
-// concurrent transactions.
-//
-// ## Affine ownership
-//
-// `VdbeProgram` is `affine` (single owner) but the cache must hand
-// the same compiled program to many lookup callers.  We solve this
-// by storing `Heap<VdbeProgram>` — Verum's heap-shared smart
-// pointer; clone copies the pointer (cheap), the affine VdbeProgram
-// itself is allocated once and freed when the last reference drops.
-// =============================================================================
+// A session cache retains a bounded set of immutable compiled programs.
+// Each successful lookup acquires its own strong owner. Removing the
+// entry releases the cache's owner while existing readers can keep using it.
 
-mount collections.{List, Map};
-mount base.{Result, Ok, Err, Text, Maybe};
+mount collections.Map;
+mount core.collections.map.MapIter;
+mount base.{Text, Maybe};
+mount core.base.memory.{Heap, Shared};
 mount core.database.sqlite.native.l4_vdbe.VdbeProgram;
 mount core.database.sqlite.native.l6_session.schema_cache.SchemaCache;
 
-// -----------------------------------------------------------------------------
-// CachedSlot — one entry's payload
-// -----------------------------------------------------------------------------
-
-/// Heap-shared prepared program + per-entry bookkeeping.  The SQL
-/// text lives outside this struct (it's the Map key) so we don't
-/// pay for a duplicate copy.
 public type CachedSlot is {
-    /// Schema generation captured at compile time.  Lookup with a
-    /// different live generation is a logical miss (entry stale).
     schema_generation: Int,
-    /// The compiled program, heap-shared.
-    program: Heap<VdbeProgram>,
-    /// Monotonically-increasing access counter.  Drives LRU
-    /// eviction when capacity is reached.
+    program: Shared<VdbeProgram>,
     last_access_tick: Int,
-}
-
-// -----------------------------------------------------------------------------
-// StatementCache — Map-backed bounded LRU
-// -----------------------------------------------------------------------------
+};
 
 public type StatementCache is {
     entries: Map<Text, CachedSlot>,
     capacity: Int,
-    /// Monotonic counter stamped on every access for LRU.
     access_clock: Int,
-    /// Observability counters.
     hit_count: Int,
     miss_count: Int,
     eviction_count: Int,
     invalidation_count: Int,
-}
+};
 
+/// Create a bounded cache with at least one slot.
 public fn statement_cache_new(capacity: Int) -> StatementCache {
-    let cap = if capacity < 1 { 1 } else { capacity };
     StatementCache {
         entries: Map.new(),
-        capacity: cap,
+        capacity: capacity.max(1),
         access_clock: 0,
         hit_count: 0,
         miss_count: 0,
@@ -102,8 +46,7 @@ public fn statement_cache_new(capacity: Int) -> StatementCache {
     }
 }
 
-/// Default cache size — modest, fits any session even on embedded
-/// targets.  PRAGMA cache_size can adjust at runtime.
+/// Create a cache with 64 slots.
 public fn statement_cache_default() -> StatementCache {
     statement_cache_new(64)
 }
@@ -116,175 +59,81 @@ implement StatementCache {
     public fn evictions(&self) -> Int { self.eviction_count }
     public fn invalidations(&self) -> Int { self.invalidation_count }
 
-    /// Hit-rate as a fraction in [0, 1].  Returns 0.0 when no
-    /// accesses have been made.
+    /// Return the fraction of lookups that hit, or zero before the first lookup.
     public fn hit_ratio(&self) -> Float64 {
         let total = self.hit_count + self.miss_count;
         if total == 0 { return 0.0; }
         (self.hit_count as Float64) / (total as Float64)
     }
 
-    /// `true` iff the given SQL text has a cached compiled program
-    /// matching the live schema generation.  O(1).
+    /// Test membership in the current generation without recording a lookup.
     public fn contains_fresh(&self, sql: &Text, schema: &SchemaCache) -> Bool {
-        match self.entries.get(sql) {
-            Maybe.Some(slot) => slot.schema_generation == schema.gen(),
-            Maybe.None       => false,
+        match self.entries.get_key_value(sql) {
+            Maybe.Some((_, slot)) => slot.schema_generation == schema.gen(),
+            Maybe.None => false,
         }
     }
 
-    /// Look up `sql`.  Returns `Maybe.Some(program_handle)` on hit (where
-    /// `entry.schema_generation == schema.gen()`).  O(1) lookup +
-    /// O(1) Heap clone (pointer copy).  Updates last_access_tick
-    /// for LRU bookkeeping.
-    public fn lookup(&mut self, sql: &Text, schema: &SchemaCache) -> Maybe<Heap<VdbeProgram>> {
-        let cur_gen = schema.gen();
-        match self.entries.get(sql) {
-            Maybe.Some(slot) => {
-                if slot.schema_generation != cur_gen {
-                    self.miss_count = self.miss_count + 1;
-                    return Maybe.None;
-                }
-                self.access_clock = self.access_clock + 1;
-                let program_clone = slot.program.clone();
-                let new_tick = self.access_clock;
-                // Re-insert with updated tick — Map.insert overwrites
-                // the previous slot in place (same key).
-                self.entries.insert(sql.clone(), CachedSlot {
-                    schema_generation: cur_gen,
-                    program: program_clone.clone(),
-                    last_access_tick: new_tick,
-                });
-                self.hit_count = self.hit_count + 1;
-                Maybe.Some(program_clone)
-            }
-            Maybe.None => {
-                self.miss_count = self.miss_count + 1;
-                Maybe.None
+    /// Return a retained handle on a hit in the current schema generation.
+    /// Repeated hits share the same program and refresh the LRU position.
+    public fn lookup(&mut self, sql: &Text, schema: &SchemaCache) -> Maybe<Shared<VdbeProgram>> {
+        let tick = self.access_clock + 1;
+        let generation = schema.gen();
+        if let Maybe.Some(slot) = self.entries.get_mut(sql) {
+            if slot.schema_generation == generation {
+                slot.last_access_tick = tick;
+                let program = slot.program.clone();
+                self.access_clock = tick;
+                self.hit_count += 1;
+                return Maybe.Some(program);
             }
         }
+        self.miss_count += 1;
+        Maybe.None
     }
 
-    /// Insert a freshly-compiled program.  If an entry already
-    /// exists under `sql`, it is replaced (no eviction counted).
-    /// Otherwise: if the cache is at capacity, the LRU entry is
-    /// evicted; then the new entry is inserted.
-    ///
-    /// Complexity: O(1) replace; O(N) eviction scan (N ≤ capacity).
+    /// Move the unique compiled program into shared storage. Inserting a new
+    /// key at capacity evicts the least recently used entry in one scan.
+    /// Replacing an existing entry leaves any previously issued handles valid.
     public fn insert(&mut self, sql: Text, schema: &SchemaCache, program: Heap<VdbeProgram>) {
-        self.access_clock = self.access_clock + 1;
-        let tick = self.access_clock;
-        let cur_gen = schema.gen();
-
-        // Eviction (only when truly inserting new + at capacity).
-        let already_present = self.entries.get(&sql).is_some();
-        if !already_present && self.entries.len() >= self.capacity {
-            evict_lru_entry(self);
+        if self.entries.len() >= self.capacity && !self.entries.contains_key(sql.clone()) {
+            if let Maybe.Some(key) = find_lru_key(&self.entries) {
+                self.entries.remove(key);
+                self.eviction_count += 1;
+            }
         }
-
+        self.access_clock += 1;
         self.entries.insert(sql, CachedSlot {
-            schema_generation: cur_gen,
-            program: program,
-            last_access_tick: tick,
+            schema_generation: schema.gen(),
+            program: Shared.new(program.into_inner()),
+            last_access_tick: self.access_clock,
         });
     }
 
-    /// Mark every entry stale.  Called by the connection on any
-    /// successful DDL — the next lookup misses and forces
-    /// recompilation.  O(1) — reset the entries map.
+    /// Release all cached programs and increment the invalidation counter.
     public fn invalidate_all(&mut self) {
-        self.invalidation_count = self.invalidation_count + 1;
-        self.entries = Map.new();
+        self.entries.clear();
+        self.invalidation_count += 1;
     }
 
-    /// Drop one entry by SQL text.  Used by FINALIZE.  Returns
-    /// `true` iff the entry was present.
+    /// Release the cached program for this SQL and return whether it was present.
     public fn forget(&mut self, sql: &Text) -> Bool {
-        let was_present = self.entries.get(sql).is_some();
-        if was_present {
-            self.entries = rebuild_excluding(&self.entries, sql);
+        match self.entries.remove(sql.clone()) {
+            Maybe.Some(_slot) => true,
+            Maybe.None => false,
         }
-        was_present
     }
 }
 
-// -----------------------------------------------------------------------------
-// LRU eviction — find the lowest-tick key, then remove it
-// -----------------------------------------------------------------------------
-
-/// Evict the LRU entry from `cache.entries`.  No-op if the cache
-/// is empty.  O(N) where N = current entry count (≤ capacity).
-///
-/// Implementation note: `Map.remove` returns the popped value,
-/// which Verum's analyser treats as a partial-move out of the
-/// `entries` field when the value type is affine (CachedSlot
-/// carries `Heap<VdbeProgram>`).  We sidestep by building a fresh
-/// map excluding the LRU key — `Heap.clone` is a pointer copy so
-/// the rebuild is cheap.
-fn evict_lru_entry(cache: &mut StatementCache) {
-    let lru_key = match find_lru_key(&cache.entries) {
-        Maybe.Some(k) => k,
-        Maybe.None    => return,
-    };
-    cache.entries = rebuild_excluding(&cache.entries, &lru_key);
-    cache.eviction_count = cache.eviction_count + 1;
-}
-
-/// Pure: returns a fresh Map containing every (key, slot) pair
-/// from `src` whose key is NOT equal to `drop_key`.  Slots are
-/// cloned (Heap pointer copies — cheap).
-fn rebuild_excluding(
-    src: &Map<Text, CachedSlot>,
-    drop_key: &Text,
-) -> Map<Text, CachedSlot> {
-    let mut out: Map<Text, CachedSlot> = Map.new();
-    let keys = src.keys();
-    let mut i: Int = 0;
-    while i < keys.len() {
-        if keys[i] != drop_key {
-            match src.get(&keys[i]) {
-                Maybe.Some(slot) => {
-                    out.insert(keys[i].clone(), clone_slot(slot));
-                }
-                Maybe.None => {}
-            }
-        }
-        i = i + 1;
-    }
-    out
-}
-
-fn clone_slot(src: &CachedSlot) -> CachedSlot {
-    CachedSlot {
-        schema_generation: src.schema_generation,
-        program: src.program.clone(),
-        last_access_tick: src.last_access_tick,
-    }
-}
-
-/// Pure scan — returns the SQL key of the LRU entry, or Maybe.None if
-/// the map is empty.  Reads only `&Map`; never mutates.
 fn find_lru_key(entries: &Map<Text, CachedSlot>) -> Maybe<Text> {
-    let n = entries.len();
-    if n == 0 { return Maybe.None; }
-    let keys = entries.keys();
-    let mut lru_key: Text = keys[0].clone();
-    let mut lru_tick: Int = match entries.get(&keys[0]) {
-        Maybe.Some(slot) => slot.last_access_tick,
-        Maybe.None       => 0,
-    };
-    let mut i: Int = 1;
-    while i < keys.len() {
-        match entries.get(&keys[i]) {
-            Maybe.Some(slot) => {
-                if slot.last_access_tick < lru_tick {
-                    lru_tick = slot.last_access_tick;
-                    lru_key = keys[i].clone();
-                }
-            }
-            Maybe.None => {}
+    let mut iter: MapIter<Text, CachedSlot> = entries.iter();
+    let mut oldest: Maybe<Text> = Maybe.None;
+    let mut oldest_tick = 0;
+    while let Maybe.Some((key, slot)) = iter.next() {
+        if oldest.is_none() || slot.last_access_tick < oldest_tick {
+            oldest_tick = slot.last_access_tick;
+            oldest = Maybe.Some(key.clone());
         }
-        i = i + 1;
     }
-    Maybe.Some(lru_key)
+    oldest
 }
