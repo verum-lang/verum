@@ -3457,10 +3457,9 @@ impl VbcCodegen {
                     .extract_expr_type_name(right)
                     .map(|t| VbcCodegen::strip_generic_args(&t).to_string());
                 let declared_key = if let Some((protocol, member)) = op.standard_protocol_member()
-                    && let Some(receiver) = self.declared_expression_result(left, None, 0, 0)
+                    && let Some(receiver) = left_declaration.as_ref()
                 {
-                    self.declared_operator_linkage(&qualified, &receiver,
-                        self.declared_expression_result(right, None, 0, 0).as_ref(), protocol, member)?
+                    self.declared_operator_linkage(&qualified, receiver, right_declaration.as_ref(), protocol, member)?
                 } else { None };
                 let mut chosen_key = declared_key.clone().unwrap_or_else(|| qualified.clone());
                 if declared_key.is_none() && let Some(ref rhs) = rhs_ty
@@ -3513,6 +3512,19 @@ impl VbcCodegen {
                     let argument = self.emit_owned_call_argument(
                         &callable, 1, right, right_reg, right_declaration.as_ref(), None,
                     )?;
+                    // The selected operator's body owns the same generic arguments
+                    // as its method spelling, including the element type used by Copy/Drop.
+                    if !callable.type_param_ids.is_empty() {
+                        let operands = [left_declaration.clone(), right_declaration.clone()];
+                        let inferred = self.infer_call_instantiation_with_declarations(
+                            callable.id.0, Some(left), std::slice::from_ref(right), Some(&operands), &[],
+                        );
+                        if let Some(type_args) = self.apply_explicit_generic_args(
+                            Some(&callable), &verum_common::List::new(), inferred,
+                        )? {
+                            self.ctx.emit(Instruction::SetCallWitness { type_args });
+                        }
+                    }
                     let method_id = self.intern_string(&qualified);
                     self.ctx.emit(Instruction::CallM {
                         dst: dest,
