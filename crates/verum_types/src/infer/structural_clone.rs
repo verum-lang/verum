@@ -24,6 +24,18 @@ impl TypeChecker {
             })
     }
 
+    fn indexed_list_field_element(&self, owner: &Type, fields: &[Text], span: Span) -> Option<Type> {
+        let mut field = owner.clone();
+        for name in fields {
+            let record = self.place_reference_head(&field, span).ok()?;
+            if record.reference_parts().is_some() {
+                return None;
+            }
+            field = self.lookup_field_type(&record, name)?;
+        }
+        self.declared_list_element(&self.unifier.apply(&field))
+    }
+
     fn overwritten_value_type(&self, write: &ReferentOverwrite, span: Span) -> Option<Type> {
         let mut field = self.unifier.apply(&write.owner);
         let fields = match &write.projection {
@@ -34,6 +46,9 @@ impl TypeChecker {
                 }
                 return self.protocol_checker.read().resolve_index_protocol(&field)
                     .map(|selected| self.unifier.apply(&selected.output));
+            }
+            OverwriteProjection::IndexedListField(fields) => {
+                return self.indexed_list_field_element(&field, fields, span);
             }
             OverwriteProjection::Fields(fields) => fields,
         };
@@ -236,6 +251,8 @@ impl TypeChecker {
 /// Track writes directly rooted at the lexical receiver across statement blocks.
 /// An unrecognized place or nested callable retains its ordinary body check.
 pub(super) fn receiver_writes(
+    checker: &TypeChecker,
+    receiver: &Type,
     function: &verum_ast::FunctionDecl,
 ) -> List<(Span, OverwriteProjection)> {
     use verum_ast::{Block, Expr, ExprKind, FunctionParamKind, PathSegment, StmtKind, UnOp, decl::FunctionBody};
@@ -266,8 +283,29 @@ pub(super) fn receiver_writes(
             Scope::Expr(expr) => match &expr.kind {
                 ExprKind::Binary { op, left, .. } if op.is_assignment() => {
                     let (base, projection) = match &left.kind {
-                        ExprKind::Unary { op: UnOp::Deref, expr } => (expr, OverwriteProjection::WholeReceiver),
-                        ExprKind::Index { expr, .. } => (expr, OverwriteProjection::IndexedElement),
+                        ExprKind::Unary { op: UnOp::Deref, expr } => (expr.as_ref(), OverwriteProjection::WholeReceiver),
+                        ExprKind::Index { expr, .. } => {
+                            let mut owner = expr.as_ref();
+                            let mut fields = List::new();
+                            while let ExprKind::Field { expr: parent, field } = &owner.kind {
+                                let Some(rest) = remaining.checked_sub(1) else { return List::new() };
+                                remaining = rest;
+                                fields.push(field.name.clone());
+                                owner = parent;
+                            }
+                            let projection = if fields.is_empty() {
+                                OverwriteProjection::IndexedElement
+                            } else {
+                                fields.reverse();
+                                // Record an obligation only for canonical List storage proved
+                                // on the source receiver. Other indexed fields keep the body check.
+                                if checker.indexed_list_field_element(receiver, &fields, left.span).is_none() {
+                                    continue;
+                                }
+                                OverwriteProjection::IndexedListField(fields)
+                            };
+                            (owner, projection)
+                        }
                         _ => continue,
                     };
                     if let ExprKind::Path(path) = &base.kind
