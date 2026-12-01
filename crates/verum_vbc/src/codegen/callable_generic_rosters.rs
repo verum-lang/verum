@@ -651,7 +651,7 @@ impl VbcCodegen {
         function: &FunctionDecl,
         owner: &std::collections::HashMap<String, u16>,
     ) -> CodegenResult<TypeRef> {
-        let (mut scope, local) = Self::extend_function_generic_scope(function, owner.clone());
+        let (mut scope, local) = crate::types::TypeParamId::extend_function_scope(function, owner.clone());
         scope.extend(local);
         let mut substitution = self.current_source_substitution.for_function(function);
         self.bind_source_value_parameters(&function.generics, &scope, &mut substitution)?;

@@ -840,7 +840,7 @@ impl VbcCodegen {
         if declaration.generics.iter().any(|p| p.is_implicit || !matches!(p.kind, verum_ast::ty::GenericParamKind::Type { .. })) {
             return Err(invalid("method parameter requires a declaration-owned non-type or implicit witness"));
         }
-        let (dense, shadow) = Self::extend_function_generic_scope(declaration, owner);
+        let (dense, shadow) = crate::types::TypeParamId::extend_function_scope(declaration, owner);
         let slots = Self::explicit_generic_param_ids(declaration, &dense, &shadow)
             .into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| invalid("unsupported method binder"))?;
         if call.explicit.len() > slots.len() { return Err(invalid("too many explicit arguments")); }

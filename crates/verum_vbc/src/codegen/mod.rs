@@ -3775,7 +3775,7 @@ impl VbcCodegen {
         lexical_owner: Option<String>,
         constraints: Option<DefaultConstraintScope>,
     ) -> DeferredDefaultMethod {
-        let (dense, shadow) = Self::extend_function_generic_scope(function, implementation.dense.clone());
+        let (dense, shadow) = crate::types::TypeParamId::extend_function_scope(function, implementation.dense.clone());
         DeferredDefaultMethod {
             function: function.clone(),
             receiver_name: receiver_name.to_owned(),
@@ -13253,7 +13253,7 @@ impl VbcCodegen {
         parent_names: &[String],
         fallback_generics: &[String],
     ) -> (std::collections::HashMap<String, u16>, std::collections::HashMap<String, u16>) {
-        Self::extend_function_generic_scope(func, Self::implementation_generic_scope(parent_names, fallback_generics))
+        crate::types::TypeParamId::extend_function_scope(func, Self::implementation_generic_scope(parent_names, fallback_generics))
     }
 
     fn implementation_generic_scope(parent_names: &[String], fallback_generics: &[String]) -> HashMap<String, u16> {
@@ -13279,24 +13279,6 @@ impl VbcCodegen {
             }
         }
         dense
-    }
-
-    fn extend_function_generic_scope(func: &FunctionDecl, mut dense: HashMap<String, u16>) -> (HashMap<String, u16>, HashMap<String, u16>) {
-        use verum_ast::ty::GenericParamKind;
-        let mut next_id = dense.len() as u16;
-        let mut shadow = HashMap::new();
-        for p in &func.generics {
-            if let GenericParamKind::Type { name, .. } | GenericParamKind::Meta { name, .. } | GenericParamKind::Const { name, .. } = &p.kind {
-                let name = name.name.to_string();
-                if !dense.contains_key(&name) {
-                    dense.insert(name, next_id);
-                    next_id += 1;
-                } else if !shadow.contains_key(&name) {
-                    shadow.insert(name, 0x8000 | shadow.len() as u16);
-                }
-            }
-        }
-        (dense, shadow)
     }
 
     /// Declaration-owned explicit generic slots for bootstrap registries that
