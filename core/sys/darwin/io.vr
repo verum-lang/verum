@@ -37,8 +37,8 @@ mount sys.io_engine.{
 };
 mount super.libsystem.{
     kqueue as raw_kqueue, kevent, kevent64, close as raw_close, read, write,
-    KEvent, KEvent64, Timespec,
-    kevent_zeroed,
+    KEvent, KEvent64, DarwinTimespec,
+    kevent_zeroed, receive_kevent,
     EVFILT_READ, EVFILT_WRITE, EVFILT_TIMER, EVFILT_USER,
     EVFILT_VNODE, EVFILT_SIGNAL, EVFILT_PROC,
     EV_ADD, EV_DELETE, EV_ENABLE, EV_DISABLE, EV_ONESHOT, EV_CLEAR,
@@ -83,15 +83,15 @@ implement DarwinIoDriverError {
         match err {
             35 => WouldBlock,                                              // EAGAIN
             4 => Interrupted,                                              // EINTR
-            2 => NotFound { path: "" },                                    // ENOENT
+            2 => DarwinIoDriverError.NotFound { path: "" },                                    // ENOENT
             17 => AlreadyExists,                                           // EEXIST
-            22 => InvalidInput { reason: "Invalid argument" },             // EINVAL
+            22 => DarwinIoDriverError.InvalidInput { reason: "Invalid argument" },             // EINVAL
             13 => PermissionDenied,                                        // EACCES
             61 => ConnectionRefused,                                       // ECONNREFUSED
             54 => ConnectionReset,                                         // ECONNRESET
             32 => BrokenPipe,                                              // EPIPE
             60 => TimedOut,                                                // ETIMEDOUT
-            _ => Other { code: err, message: "Unknown error" },
+            _ => DarwinIoDriverError.Other { code: err, message: "Unknown error" },
         }
     }
 
@@ -99,9 +99,9 @@ implement DarwinIoDriverError {
         match self {
             WouldBlock => "Resource temporarily unavailable",
             Interrupted => "Interrupted system call",
-            NotFound { path } => f"Not found: {path}",
+            DarwinIoDriverError.NotFound { path } => f"Not found: {path}",
             AlreadyExists => "Already exists",
-            InvalidInput { reason } => f"Invalid input: {reason}",
+            DarwinIoDriverError.InvalidInput { reason } => f"Invalid input: {reason}",
             PermissionDenied => "Permission denied",
             ConnectionRefused => "Connection refused",
             ConnectionReset => "Connection reset by peer",
@@ -109,7 +109,7 @@ implement DarwinIoDriverError {
             TimedOut => "Operation timed out",
             QueueFull => "Event queue is full",
             DarwinIoDriverError.Closed => "I/O driver is closed",
-            Other { code, message } => f"Error {code}: {message}",
+            DarwinIoDriverError.Other { code, message } => f"Error {code}: {message}",
         }
     }
 
@@ -133,9 +133,9 @@ implement Debug for DarwinIoDriverError {
         match self {
             WouldBlock                       => f.write_str("WouldBlock"),
             Interrupted                      => f.write_str("Interrupted"),
-            NotFound { path }                => f.write_str(f"NotFound {{ path: {path} }}".as_str()),
+            DarwinIoDriverError.NotFound { path }                => f.write_str(f"DarwinIoDriverError.NotFound {{ path: {path} }}".as_str()),
             AlreadyExists                    => f.write_str("AlreadyExists"),
-            InvalidInput { reason }          => f.write_str(f"InvalidInput {{ reason: {reason} }}".as_str()),
+            DarwinIoDriverError.InvalidInput { reason }          => f.write_str(f"DarwinIoDriverError.InvalidInput {{ reason: {reason} }}".as_str()),
             PermissionDenied                 => f.write_str("PermissionDenied"),
             ConnectionRefused                => f.write_str("ConnectionRefused"),
             ConnectionReset                  => f.write_str("ConnectionReset"),
@@ -143,7 +143,7 @@ implement Debug for DarwinIoDriverError {
             TimedOut                         => f.write_str("TimedOut"),
             QueueFull                        => f.write_str("QueueFull"),
             DarwinIoDriverError.Closed                           => f.write_str("Closed"),
-            Other { code, message }          => f.write_str(f"Other {{ code: {code}, message: {message} }}".as_str()),
+            DarwinIoDriverError.Other { code, message }          => f.write_str(f"DarwinIoDriverError.Other {{ code: {code}, message: {message} }}".as_str()),
         }
     }
 }
@@ -153,9 +153,9 @@ implement PartialEq for DarwinIoDriverError {
         match (self, other) {
             (WouldBlock,                     WouldBlock)                     => true,
             (Interrupted,                    Interrupted)                    => true,
-            (NotFound { path: a },           NotFound { path: b })           => a == b,
+            (DarwinIoDriverError.NotFound { path: a },           DarwinIoDriverError.NotFound { path: b })           => a == b,
             (AlreadyExists,                  AlreadyExists)                  => true,
-            (InvalidInput { reason: a },     InvalidInput { reason: b })     => a == b,
+            (DarwinIoDriverError.InvalidInput { reason: a },     DarwinIoDriverError.InvalidInput { reason: b })     => a == b,
             (PermissionDenied,               PermissionDenied)               => true,
             (ConnectionRefused,              ConnectionRefused)              => true,
             (ConnectionReset,                ConnectionReset)                => true,
@@ -163,7 +163,7 @@ implement PartialEq for DarwinIoDriverError {
             (TimedOut,                       TimedOut)                       => true,
             (QueueFull,                      QueueFull)                      => true,
             (DarwinIoDriverError.Closed,                         DarwinIoDriverError.Closed)                         => true,
-            (Other { code: ca, message: ma }, Other { code: cb, message: mb }) => ca == cb && ma == mb,
+            (DarwinIoDriverError.Other { code: ca, message: ma }, DarwinIoDriverError.Other { code: cb, message: mb }) => ca == cb && ma == mb,
             _ => false,
         }
     }
@@ -210,11 +210,11 @@ public type DarwinIoOp is {
 /// I/O completion result
 public type DarwinIoCqe is {
     /// User token from submission
-    token: DarwinIoToken,
+    public token: DarwinIoToken,
     /// Result (bytes transferred, or error code if negative)
-    result: Int,
+    public result: Int,
     /// Flags from completion
-    flags: UInt32,
+    public flags: UInt32,
 };
 
 // =============================================================================
@@ -225,19 +225,22 @@ public type DarwinIoCqe is {
 const WAKE_IDENT: Int = 0x56524D57;  // "VRMW" — Verum Wake
 
 /// kqueue-based I/O driver for macOS
-public type KqueueDriver is {
+public type affine KqueueDriver is {
     /// kqueue file descriptor
     kq: Int,
     /// Whether driver is open
     open: Bool,
-    /// Number of pending operations
-    pending: Int,
+    /// Number of completions available from the last successful poll.
+    completed: Int,
+    /// A drain failure observed after at least one successful event delivery.
+    deferred_errno: Int,
     /// Event buffer for kevent calls
     events: [KEvent; 256],  // MAX_EVENTS
     /// Change list for batched registrations
     changes: [KEvent; 256],  // MAX_EVENTS
     /// Number of pending changes
     num_changes: Int,
+    next_change: Int,
     /// Whether wake event has been registered
     wake_registered: Bool,
 };
@@ -253,12 +256,14 @@ implement KqueueDriver {
         let mut driver = KqueueDriver {
             kq: kq_fd,
             open: true,
-            pending: 0,
+            completed: 0,
+            deferred_errno: 0,
             // `kevent_zeroed()`, not `@zero<KEvent>()`: the latter is not a
             // meta-function, so both arrays used to hold 256 `Unit`s (T1352).
             events: [kevent_zeroed(); 256],
             changes: [kevent_zeroed(); 256],
             num_changes: 0,
+            next_change: 0,
             wake_registered: false,
         };
 
@@ -270,9 +275,9 @@ implement KqueueDriver {
             flags: EV_ADD | EV_CLEAR,
             fflags: 0,
             data: 0,
-            udata: 0 as &unsafe Byte,
+            udata: 0,
         };
-        let no_timeout = Timespec { tv_sec: 0, tv_nsec: 0 };
+        let no_timeout = DarwinTimespec { tv_sec: 0, tv_nsec: 0 };
         let reg_result = unsafe {
             kevent(
                 kq_fd,
@@ -299,6 +304,10 @@ implement KqueueDriver {
         let result = unsafe { raw_close(self.kq) };
         self.open = false;
         self.kq = -1;
+        self.completed = 0;
+        self.deferred_errno = 0;
+        self.next_change = 0;
+        self.num_changes = 0;
 
         if result < 0 {
             Result.Err(DarwinIoDriverError.from_errno(errno()))
@@ -441,7 +450,7 @@ implement KqueueDriver {
             flags: flags,
             fflags: fflags,
             data: data,
-            udata: token.0 as &unsafe Byte,
+            udata: token.0 as USize,
         };
         self.num_changes += 1;
 
@@ -450,29 +459,23 @@ implement KqueueDriver {
 
     /// Flush pending changes to kqueue.
     fn flush_changes(&mut self) -> Result<(), DarwinIoDriverError> {
-        if self.num_changes == 0 {
-            return Result.Ok(());
+        let timeout = DarwinTimespec { tv_sec: 0, tv_nsec: 0 };
+        // Each Verum record is marshalled separately at the OS boundary.
+        while self.next_change < self.num_changes {
+            let result = unsafe {
+                kevent(self.kq, &self.changes[self.next_change], 1, 0 as &unsafe KEvent, 0, &timeout)
+            };
+            if result < 0 {
+                let code = errno();
+                if code == 4 { continue; }
+                self.next_change += 1;
+                return Result.Err(DarwinIoDriverError.from_errno(code));
+            }
+            self.next_change += 1;
         }
-
-        let no_timeout = Timespec { tv_sec: 0, tv_nsec: 0 };
-        let result = unsafe {
-            kevent(
-                self.kq,
-                &self.changes[0],
-                self.num_changes,
-                0 as &unsafe KEvent,
-                0,
-                &no_timeout,
-            )
-        };
-
         self.num_changes = 0;
-
-        if result < 0 {
-            Result.Err(DarwinIoDriverError.from_errno(errno()))
-        } else {
-            Result.Ok(())
-        }
+        self.next_change = 0;
+        Result.Ok(())
     }
 
     // =========================================================================
@@ -489,51 +492,48 @@ implement KqueueDriver {
     /// # Returns
     /// Number of events ready
     public fn poll(&mut self, timeout_ms: Int) -> Result<Int, DarwinIoDriverError> {
+        self.poll_batch(timeout_ms, MAX_EVENTS)
+    }
+
+    fn poll_batch(&mut self, timeout_ms: Int, limit: Int) -> Result<Int, DarwinIoDriverError> {
         if !self.open {
             return Result.Err(DarwinIoDriverError.Closed);
         }
 
-        let timeout = if timeout_ms < 0 {
-            // Infinite wait - pass null pointer
-            0 as &Timespec
-        } else {
-            let ts = Timespec {
-                tv_sec: timeout_ms / 1000,
-                tv_nsec: (timeout_ms % 1000) * 1_000_000,
-            };
-            &ts
-        };
-
-        // Include pending changes in the kevent call
-        let (changelist, nchanges) = if self.num_changes > 0 {
-            (&self.changes[0], self.num_changes)
-        } else {
-            (0 as &KEvent, 0)
-        };
-
-        let result = unsafe {
-            kevent(
-                self.kq,
-                changelist,
-                nchanges,
-                &mut self.events[0] as &unsafe KEvent,
-                MAX_EVENTS,
-                timeout,
-            )
-        };
-
-        self.num_changes = 0;
-
-        if result < 0 {
-            let err = errno();
-            if err == 4 {  // EINTR
-                Result.Ok(0)
-            } else {
-                Result.Err(DarwinIoDriverError.from_errno(err))
-            }
-        } else {
-            Result.Ok(result)
+        self.completed = 0;
+        if self.deferred_errno != 0 {
+            let code = self.deferred_errno;
+            self.deferred_errno = 0;
+            return Result.Err(DarwinIoDriverError.from_errno(code));
         }
+        self.flush_changes()?;
+        let timeout = DarwinTimespec {
+            tv_sec: timeout_ms / 1000, tv_nsec: (timeout_ms % 1000) * 1_000_000,
+        };
+        let nowait = DarwinTimespec { tv_sec: 0, tv_nsec: 0 };
+        while self.completed < limit {
+            let mut event = kevent_zeroed();
+            let result = unsafe {
+                if self.completed > 0 {
+                    receive_kevent(self.kq, 0 as &unsafe KEvent, 0, &mut event, 1, &nowait)
+                } else if timeout_ms < 0 {
+                    receive_kevent(self.kq, 0 as &unsafe KEvent, 0, &mut event, 1, 0 as &unsafe DarwinTimespec)
+                } else {
+                    receive_kevent(self.kq, 0 as &unsafe KEvent, 0, &mut event, 1, &timeout)
+                }
+            };
+            if result == 0 { break; }
+            if result < 0 {
+                let code = errno();
+                if code == 4 { break; }
+                if self.completed == 0 { return Result.Err(DarwinIoDriverError.from_errno(code)); }
+                self.deferred_errno = code;
+                break;
+            }
+            self.events[self.completed] = event;
+            self.completed += 1;
+        }
+        Result.Ok(self.completed)
     }
 
     /// Poll without waiting.
@@ -547,7 +547,7 @@ implement KqueueDriver {
     /// Only valid after poll() returns > 0, and for indices 0..n-1
     /// where n is the return value.
     public fn get_event(&self, index: Int) -> Maybe<DarwinIoCqe> {
-        if index < 0 || index >= MAX_EVENTS {
+        if index < 0 || index >= self.completed {
             return Maybe.None;
         }
 
@@ -572,7 +572,7 @@ implement KqueueDriver {
         KqueueEventIter {
             driver: self,
             index: 0,
-            count: count,
+            count: count.min(self.completed),
         }
     }
 
@@ -623,6 +623,12 @@ implement KqueueDriver {
 // =============================================================================
 // Event Iterator
 // =============================================================================
+
+implement Drop for KqueueDriver {
+    fn drop(&mut self) {
+        if self.open { let _ = self.close(); }
+    }
+}
 
 /// Iterator over kqueue events
 public type KqueueEventIter is {
@@ -694,19 +700,19 @@ public fn is_kqueue_available() -> Bool {
 /// Convert local DarwinIoDriverError to IOEngine's EngineIoError
 public(cog) fn convert_error(err: DarwinIoDriverError) -> EngineIoError {
     match err {
-        WouldBlock => EngineIoError.WouldBlock,
-        Interrupted => EngineIoError.Interrupted,
-        NotFound { path } => EngineIoError.NotFound { path: path },
-        AlreadyExists => EngineIoError.AlreadyExists,
-        InvalidInput { reason } => EngineIoError.InvalidInput { reason: reason },
-        PermissionDenied => EngineIoError.PermissionDenied,
-        ConnectionRefused => EngineIoError.ConnectionRefused,
-        ConnectionReset => EngineIoError.ConnectionReset,
-        BrokenPipe => EngineIoError.BrokenPipe,
-        TimedOut => EngineIoError.TimedOut,
-        QueueFull => EngineIoError.SubmissionQueueFull,
+        DarwinIoDriverError.WouldBlock => EngineIoError.WouldBlock,
+        DarwinIoDriverError.Interrupted => EngineIoError.Interrupted,
+        DarwinIoDriverError.NotFound { path } => EngineIoError.NotFound { path: path },
+        DarwinIoDriverError.AlreadyExists => EngineIoError.AlreadyExists,
+        DarwinIoDriverError.InvalidInput { reason } => EngineIoError.InvalidInput { reason: reason },
+        DarwinIoDriverError.PermissionDenied => EngineIoError.PermissionDenied,
+        DarwinIoDriverError.ConnectionRefused => EngineIoError.ConnectionRefused,
+        DarwinIoDriverError.ConnectionReset => EngineIoError.ConnectionReset,
+        DarwinIoDriverError.BrokenPipe => EngineIoError.BrokenPipe,
+        DarwinIoDriverError.TimedOut => EngineIoError.TimedOut,
+        DarwinIoDriverError.QueueFull => EngineIoError.SubmissionQueueFull,
         DarwinIoDriverError.Closed => EngineIoError.Closed,
-        Other { code, message } => EngineIoError.Other(f"kqueue error {code}: {message}"),
+        DarwinIoDriverError.Other { code, message } => EngineIoError.Other(f"kqueue error {code}: {message}"),
     }
 }
 
@@ -833,18 +839,14 @@ implement IOEngine for KqueueDriver {
         // If min_complete is 0, use poll (no wait)
         let actual_timeout = if min_complete == 0 { 0 } else { timeout_ms };
 
-        match self.poll(actual_timeout) {
+        match self.poll_batch(actual_timeout, results.len().min(MAX_EVENTS)) {
             Result.Ok(count) => {
                 // Convert kqueue events to CompletionResults
                 let result_count = count.min(results.len() as Int);
                 for i in 0..result_count {
                     match self.get_event(i) {
                         Maybe.Some(cqe) => {
-                            results[i] = CompletionResult {
-                                user_data: cqe.token.0,
-                                result: cqe.result as Int32,
-                                flags: cqe.flags,
-                            };
+                            results[i] = CompletionResult.from_native(cqe.token.0, cqe.result as Int32, cqe.flags);
                         }
                         Maybe.None => break,
                     }
@@ -869,9 +871,9 @@ implement IOEngine for KqueueDriver {
             flags: 0,
             fflags: NOTE_TRIGGER,
             data: 0,
-            udata: 0 as &unsafe Byte,
+            udata: 0,
         };
-        let no_timeout = Timespec { tv_sec: 0, tv_nsec: 0 };
+        let no_timeout = DarwinTimespec { tv_sec: 0, tv_nsec: 0 };
         let result = unsafe {
             kevent(
                 self.kq,
@@ -891,7 +893,7 @@ implement IOEngine for KqueueDriver {
     }
 
     pure fn pending(&self) -> UInt32 {
-        self.num_changes as UInt32
+        (self.num_changes - self.next_change) as UInt32
     }
 
     fn flush(&mut self) -> Result<(), EngineIoError> {

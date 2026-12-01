@@ -89,8 +89,8 @@ public type RawSocketAddr is
 /// Timespec for precise timing
 @repr(C)
 public type TimeSpec is {
-    tv_sec: Int64,
-    tv_nsec: Int64,
+    public(in core.sys) tv_sec: Int64,
+    public(in core.sys) tv_nsec: Int64,
 };
 
 // IntCoercible (core.base.coercion) — TimeSpec is a POSIX
@@ -271,35 +271,35 @@ implement ValidFd {
 /// close descriptors that we can't statically prove are valid.
 public type CompletionOp is
     /// Read from file descriptor into buffer
-    | Read { fd: ValidFd, buf: &mut [Byte], offset: Int64{>= 0} }
+    | Read { public(in core.sys) fd: ValidFd, public(in core.sys) buf: &mut [Byte], public(in core.sys) offset: Int64{>= 0} }
     /// Write to file descriptor from buffer
-    | Write { fd: ValidFd, buf: &[Byte], offset: Int64{>= 0} }
+    | Write { public(in core.sys) fd: ValidFd, public(in core.sys) buf: &[Byte], public(in core.sys) offset: Int64{>= 0} }
     /// Vectored read (scatter)
-    | ReadV { fd: ValidFd, iovecs: &[IOVec] }
+    | ReadV { public(in core.sys) fd: ValidFd, public(in core.sys) iovecs: &[IOVec] }
     /// Vectored write (gather)
-    | WriteV { fd: ValidFd, iovecs: &[IOVec] }
+    | WriteV { public(in core.sys) fd: ValidFd, public(in core.sys) iovecs: &[IOVec] }
     /// Accept incoming connection (fd is listening socket)
-    | Accept { fd: ValidFd, addr: &mut RawSocketAddr }
+    | Accept { public(in core.sys) fd: ValidFd, public(in core.sys) addr: &mut RawSocketAddr }
     /// Connect to remote address
-    | Connect { fd: ValidFd, addr: &RawSocketAddr }
+    | Connect { public(in core.sys) fd: ValidFd, public(in core.sys) addr: &RawSocketAddr }
     /// Receive from socket
-    | Recv { fd: ValidFd, buf: &mut [Byte], flags: Int32 }
+    | Recv { public(in core.sys) fd: ValidFd, public(in core.sys) buf: &mut [Byte], public(in core.sys) flags: Int32 }
     /// Send to socket
-    | Send { fd: ValidFd, buf: &[Byte], flags: Int32 }
+    | Send { public(in core.sys) fd: ValidFd, public(in core.sys) buf: &[Byte], public(in core.sys) flags: Int32 }
     /// Receive message (with ancillary data)
-    | RecvMsg { fd: ValidFd, msg: &mut MsgHdr, flags: Int32 }
+    | RecvMsg { public(in core.sys) fd: ValidFd, public(in core.sys) msg: &mut MsgHdr, public(in core.sys) flags: Int32 }
     /// Send message (with ancillary data)
-    | SendMsg { fd: ValidFd, msg: &MsgHdr, flags: Int32 }
+    | SendMsg { public(in core.sys) fd: ValidFd, public(in core.sys) msg: &MsgHdr, public(in core.sys) flags: Int32 }
     /// Close file descriptor (accepts Fd since may not be provably valid)
-    | Close { fd: Fd }
+    | Close { public(in core.sys) fd: Fd }
     /// Set timeout for waiting (absolute timeout)
-    | Timeout { ts: &TimeSpec }
+    | Timeout { public(in core.sys) ts: &TimeSpec }
     /// Cancel previous operation by user_data
-    | Cancel { user_data: UInt64 }
+    | Cancel { public(in core.sys) user_data: UInt64 }
     /// Synchronize file data to disk
-    | Fsync { fd: ValidFd, datasync: Bool }
+    | Fsync { public(in core.sys) fd: ValidFd, public(in core.sys) datasync: Bool }
     /// Poll for events on file descriptor
-    | Poll { fd: ValidFd, events: UInt32 }
+    | Poll { public(in core.sys) fd: ValidFd, public(in core.sys) events: UInt32 }
     /// No-op (useful for probing, wakeup, or SQ padding)
     | Nop
     ;
@@ -361,6 +361,10 @@ public type BytesTransferred is UInt32;
 public type ErrnoCode is Int32{> 0};
 
 implement CompletionResult {
+    public(in core.sys) pure fn from_native(user_data: UInt64, result: Int32, flags: UInt32) -> CompletionResult {
+        CompletionResult { user_data, result, flags }
+    }
+
     /// A zeroed result, for the fixed-size completion arrays a driver
     /// keeps. Replaces `@zero<CompletionResult>()`, which is not a
     /// meta-function and typed as `Unit` (T1352). `CompletionResult` is
@@ -455,11 +459,11 @@ public type EngineIoError is
     /// Operation was interrupted by signal
     | Interrupted
     /// File or path not found
-    | NotFound { path: Text }
+    | NotFound { public(in core.sys) path: Text }
     /// File or resource already exists
     | AlreadyExists
     /// Invalid input or parameter
-    | InvalidInput { reason: Text }
+    | InvalidInput { public(in core.sys) reason: Text }
     /// Permission denied
     | PermissionDenied
     /// Connection refused by peer

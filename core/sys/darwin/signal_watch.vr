@@ -37,7 +37,7 @@ implement SignalWatch {
         if fd < 0 { return Result.Err(OSError.from_code(errno())); }
         let change = KEvent {
             ident: number as Int, filter: EVFILT_SIGNAL, flags: EV_ADD | EV_CLEAR,
-            fflags: 0, data: 0, udata: 0 as &unsafe Byte,
+            fflags: 0, data: 0, udata: 0,
         };
         let timeout = DarwinTimespec { tv_sec: 0, tv_nsec: 0 };
         if unsafe { kevent(fd, &change, 1, 0 as &unsafe KEvent, 0, &timeout) } < 0 {
