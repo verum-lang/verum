@@ -21,7 +21,8 @@
 module core.async.spawn_config;
 
 mount super.future.Future;
-mount super.task.{JoinHandle, spawn};
+mount super.task.JoinHandle;
+mount core.sync.Send;
 
 // =============================================================================
 // Recovery Strategies
@@ -37,14 +38,24 @@ public type RetryConfig is {
 };
 
 implement RetryConfig {
-    /// Default retry: 3 attempts, 100ms initial, 2x backoff, 5s max.
-    public fn default() -> RetryConfig {
+    /// Configure total attempts, exponential delays in milliseconds, and their upper bound.
+    public fn new(max_attempts: Int, initial_delay_ms: Int, max_delay_ms: Int, backoff_factor: Int) -> RetryConfig {
+        assert(max_attempts >= 0 && initial_delay_ms >= 0 && max_delay_ms >= 0 && backoff_factor >= 1);
         RetryConfig {
-            max_retries: 3,
-            initial_delay_ms: 100,
-            max_delay_ms: 5000,
-            backoff_factor: 2,
+            max_retries: max_attempts,
+            initial_delay_ms: initial_delay_ms.min(max_delay_ms),
+            max_delay_ms,
+            backoff_factor,
         }
+    }
+
+    /// Attempt three times with a 100 ms initial delay, doubling up to 5 seconds.
+    public fn default() -> RetryConfig { RetryConfig.new(3, 100, 5000, 2) }
+
+    public(in super) fn attempts(&self) -> Int { self.max_retries }
+    public(in super) fn first_delay_ms(&self) -> Int { self.initial_delay_ms }
+    public(in super) fn next_delay_ms(&self, previous: Int) -> Int {
+        previous.saturating_mul(self.backoff_factor).min(self.max_delay_ms)
     }
 }
 
@@ -56,14 +67,20 @@ public type CircuitBreakerConfig is {
 };
 
 implement CircuitBreakerConfig {
-    /// Default circuit breaker: 5 failures, 30s reset, 1 half-open call.
-    public fn default() -> CircuitBreakerConfig {
+    /// Set the failure threshold, cooldown in milliseconds, and number of trial calls.
+    public fn new(failures: Int, cooldown_ms: Int, trial_limit: Int) -> CircuitBreakerConfig {
+        assert(failures >= 0 && cooldown_ms >= 0 && trial_limit >= 0);
         CircuitBreakerConfig {
-            failure_threshold: 5,
-            reset_timeout_ms: 30000,
-            half_open_max_calls: 1,
+            failure_threshold: failures,
+            reset_timeout_ms: cooldown_ms,
+            half_open_max_calls: trial_limit,
         }
     }
+
+    public fn default() -> CircuitBreakerConfig { CircuitBreakerConfig.new(5, 30000, 1) }
+    public fn failures_to_open(&self) -> Int { self.failure_threshold }
+    public fn cooldown_ms(&self) -> Int { self.reset_timeout_ms }
+    public fn trial_limit(&self) -> Int { self.half_open_max_calls }
 }
 
 public type RecoveryStrategy is
@@ -192,17 +209,12 @@ implement SpawnConfig {
     }
 }
 
-/// Spawn a future with a specific `SpawnConfig`.
-///
-
-/// Current Tier 0 interpretation ignores `config`'s knobs (priority,
-/// isolation, recovery, restart policy, timeout, instrumentation) and
-/// simply defers to the standard `spawn()`; the config is retained and
-/// threaded through the handle so callers can still observe it. AOT
-/// builds will honor the full config when the native executor ships.
-public fn spawn_with_config<F: Future>(
+/// Submit a future to the active runtime. Scheduling currently uses the runtime defaults.
+public fn spawn_with_config<F: Future + Send>(
     _config: SpawnConfig,
     future: F,
-) -> JoinHandle<F.Output> {
-    spawn(future)
+) -> JoinHandle<F.Output>
+where F.Output: Send
+{
+    super.task.spawn(future)
 }

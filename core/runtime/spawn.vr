@@ -628,11 +628,9 @@ implement SupervisorSpawnConfig {
             let name = self.name.as_ref()
                 .map(|n| n.clone())
                 .unwrap_or_else(|| "spawn_task".into());
-            let env_config = CircuitBreakerConfig {
-                failure_threshold: config.failure_threshold as Int,
-                reset_timeout_ms:  config.timeout_ms as Int,
-                half_open_max_calls: config.required_successes as Int,
-            };
+            let env_config = CircuitBreakerConfig.new(
+                config.failure_threshold as Int, config.timeout_ms as Int, config.required_successes as Int
+            );
             env.error_recovery_mut().register_circuit_breaker(name, env_config);
         }
 

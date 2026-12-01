@@ -20,8 +20,8 @@
 )
 module core.async.spawn_with;
 
-mount super.spawn_config.{SpawnConfig, RecoveryStrategy, RetryConfig, CircuitBreakerConfig, RestartPolicy};
-mount core.intrinsics.runtime.time.{monotonic_nanos};
+mount super.spawn_config.{RetryConfig, CircuitBreakerConfig};
+mount core.intrinsics.runtime.time.{monotonic_nanos, sleep_ms};
 
 // =============================================================================
 // Retry Execution
@@ -42,6 +42,8 @@ public fn execute_with_retry<T>(
     max_attempts: Int,
     backoff_ms: Int
 ) -> Result<T, Text> {
+    if max_attempts <= 0 { return Result.Err("retry requires at least one attempt"); }
+    if backoff_ms < 0 { return Result.Err("retry delay must be nonnegative"); }
     let mut attempts = 0;
     let mut last_error = "";
     while attempts < max_attempts {
@@ -51,7 +53,7 @@ public fn execute_with_retry<T>(
                 last_error = e;
                 attempts = attempts + 1;
                 if attempts < max_attempts {
-                    sleep_ms(backoff_ms * attempts);
+                    sleep_ms(backoff_ms.saturating_mul(attempts) as UInt64);
                 }
             }
         }
@@ -68,21 +70,20 @@ public fn execute_with_retry_config<T>(
     f: fn() -> Result<T, Text>,
     config: RetryConfig
 ) -> Result<T, Text> {
+    let limit = config.attempts();
+    if limit <= 0 { return Result.Err("retry requires at least one attempt"); }
     let mut attempts = 0;
-    let mut delay = config.initial_delay_ms;
+    let mut delay = config.first_delay_ms();
     let mut last_error = "";
-    while attempts < config.max_retries {
+    while attempts < limit {
         match f() {
             Result.Ok(val) => return Result.Ok(val),
             Result.Err(e) => {
                 last_error = e;
                 attempts = attempts + 1;
-                if attempts < config.max_retries {
-                    sleep_ms(delay);
-                    delay = delay * config.backoff_factor;
-                    if delay > config.max_delay_ms {
-                        delay = config.max_delay_ms;
-                    }
+                if attempts < limit {
+                    sleep_ms(delay as UInt64);
+                    delay = config.next_delay_ms(delay);
                 }
             }
         }
@@ -111,26 +112,31 @@ public type CircuitBreaker is {
     state: CircuitState,
     failure_count: Int,
     last_failure_time_ms: Int,
+    trial_calls: Int,
 };
 
 implement CircuitBreaker {
     /// Create a new circuit breaker with the given config.
     public fn new(config: CircuitBreakerConfig) -> CircuitBreaker {
-        CircuitBreaker {
-            config: config,
-            state: Closed,
-            failure_count: 0,
-            last_failure_time_ms: 0,
-        }
+        CircuitBreaker.restore(config, CircuitState.Closed, 0)
     }
+
+    /// Rebuild the environment's inline snapshot. Its storage contains no in-flight calls.
+    public(in core) fn restore(config: CircuitBreakerConfig, state: CircuitState, failures: Int) -> CircuitBreaker {
+        CircuitBreaker { config, state, failure_count: failures, last_failure_time_ms: 0, trial_calls: 0 }
+    }
+
+    public fn configuration(&self) -> &CircuitBreakerConfig { &self.config }
 
     /// Create a circuit breaker with default settings.
     public fn with_defaults() -> CircuitBreaker {
         CircuitBreaker.new(CircuitBreakerConfig.default())
     }
 
-    /// Record a successful call — resets failure count and closes circuit.
+    /// Close on a successful call or trial. Completions from before an open transition stay stale.
     public fn record_success(&mut self) {
+        if self.state is CircuitState.Open { return; }
+        self.trial_calls = 0;
         self.failure_count = 0;
         self.state = Closed;
     }
@@ -142,9 +148,10 @@ implement CircuitBreaker {
     /// stayed Open forever once tripped — defeated the entire purpose
     /// of the circuit-breaker pattern.
     public fn record_failure(&mut self) {
-        self.failure_count = self.failure_count + 1;
+        self.failure_count = self.failure_count.saturating_add(1);
         self.last_failure_time_ms = (monotonic_nanos() / 1_000_000_u64) as Int;
-        if self.failure_count >= self.config.failure_threshold {
+        if self.state is CircuitState.HalfOpen || self.failure_count >= self.config.failures_to_open() {
+            self.trial_calls = 0;
             self.state = Open;
         }
     }
@@ -167,12 +174,18 @@ implement CircuitBreaker {
     public fn is_call_allowed(&mut self) -> Bool {
         match self.state {
             Closed => true,
-            HalfOpen => true,
+            HalfOpen => {
+                if self.trial_calls >= self.config.trial_limit() { return false; }
+                self.trial_calls = self.trial_calls + 1;
+                true
+            },
             Open => {
+                if self.config.trial_limit() == 0 { return false; }
                 let now_ms = (monotonic_nanos() / 1_000_000_u64) as Int;
-                if now_ms - self.last_failure_time_ms >= self.config.reset_timeout_ms {
+                if now_ms - self.last_failure_time_ms >= self.config.cooldown_ms() {
                     // Cool-down elapsed — admit limited trial traffic.
                     self.state = HalfOpen;
+                    self.trial_calls = 1;
                     true
                 } else {
                     false

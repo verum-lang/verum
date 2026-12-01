@@ -57,11 +57,7 @@ fn main() {
     // Eight inline, then one that must overflow.
     let mut i = 0;
     while i < 9 {
-        let cfg = CircuitBreakerConfig {
-            failure_threshold: 10 + i,
-            reset_timeout_ms: 1000 + i,
-            half_open_max_calls: 1 + i,
-        };
+        let cfg = CircuitBreakerConfig.new(10 + i, 1000 + i, 1 + i);
         ctx.register_circuit_breaker(f"svc{i}", cfg);
         i = i + 1;
     }
@@ -69,18 +65,20 @@ fn main() {
     // svc0 is inline (slot 0); svc8 went to overflow.
     match ctx.get_circuit_breaker(&"svc0") {
         Some(cb) => {
-            println(f"inline   threshold={cb.config.failure_threshold} reset={cb.config.reset_timeout_ms}");
-            assert_eq(cb.config.failure_threshold, 10);
-            assert_eq(cb.config.reset_timeout_ms, 1000);
+            let config = cb.configuration();
+            println(f"inline   threshold={config.failures_to_open()} reset={config.cooldown_ms()}");
+            assert_eq(config.failures_to_open(), 10);
+            assert_eq(config.cooldown_ms(), 1000);
         }
         None => { println("inline   NOT FOUND"); assert(false); }
     }
 
     match ctx.get_circuit_breaker(&"svc8") {
         Some(cb) => {
-            println(f"overflow threshold={cb.config.failure_threshold} reset={cb.config.reset_timeout_ms}");
-            assert_eq(cb.config.failure_threshold, 18);
-            assert_eq(cb.config.reset_timeout_ms, 1008);
+            let config = cb.configuration();
+            println(f"overflow threshold={config.failures_to_open()} reset={config.cooldown_ms()}");
+            assert_eq(config.failures_to_open(), 18);
+            assert_eq(config.cooldown_ms(), 1008);
         }
         None => { println("overflow NOT FOUND"); assert(false); }
     }
