@@ -204,11 +204,26 @@ impl VbcCodegen {
         if owner.type_params.len() != arguments.len() || !self.declared_type_in_scope(actual) {
             return None;
         }
+        // A scalar's source implementations retain their spelling in the archive.
+        // Its language identity can therefore have equations on several carriers.
+        let scalar_aliases = id.well_known_name()
+            .filter(|_| self.ctx.strings.get(owner.name.0 as usize)
+                .is_some_and(|name| owner.canonical_scalar_type_id(name) == Some(id)))
+            .map(verum_common::well_known_types::type_names::primitive_identity_spellings)
+            .filter(|names| names.len() > 1);
+        let aliases = scalar_aliases.into_iter().flat_map(|names| self.types.iter().filter(move |other| {
+            !std::ptr::eq(*other, owner) && other.id == id
+                && self.ctx.strings.get(other.name.0 as usize).is_some_and(|name|
+                    names.contains(&name.as_str()) && other.canonical_scalar_type_id(name) == Some(id))
+        }));
         let empty = SourceTypeSubstitution::default();
         let mut seen = Set::new();
         let mut selected = None;
-        for row in owner.protocols.iter().filter(|row| TypeId(row.protocol.0) == protocol)
-        {
+        let implementations = std::iter::once(owner).chain(aliases).flat_map(|carrier| {
+            carrier.protocols.iter().filter(move |row| TypeId(row.protocol.0) == protocol)
+                .map(move |row| (carrier, row))
+        });
+        for (owner, row) in implementations {
             let source = row.source_implementation.as_ref()?;
             let repeated_source = !seen.insert(source);
             let implementation = source.declaration().ok()?;
