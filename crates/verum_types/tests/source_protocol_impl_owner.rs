@@ -712,6 +712,39 @@ fn scalar_bounds_load_the_actual_implementation_from_its_source_module() {
 }
 
 #[test]
+fn a_named_protocol_mount_exposes_its_associated_results_and_methods() {
+    let modules = [
+        ("demo.store", "public type Parcel<T> is { public item:T };"),
+        ("demo.unrelated", "public type Measure is protocol { fn unrelated(&self) -> Bool; };"),
+        ("demo.units", r#"
+            mount demo.store.Parcel as Package;
+            mount demo.unrelated.Measure as OtherMeasure;
+            public type Measure is protocol { type Output; fn sample(&self) -> Self.Output; };
+            implement Measure for Int { type Output = Int; fn sample(&self) -> Int { 13 } }
+            implement Measure for Package<Int> { type Output = Bool; fn sample(&self) -> Bool { true } }
+            implement OtherMeasure for Package<Bool> { fn unrelated(&self) -> Bool { true } }
+        "#),
+        ("demo.middle", "public mount demo.units.Measure as Selected;"),
+        ("demo.facade", "public mount demo.middle.Selected as Reading;"),
+    ];
+    let declarations = "mount demo.facade.Reading as Metric;
+        mount demo.store.Parcel;
+        fn keep<T:Metric>(value:T.Output) -> T.Output { value }";
+    for (body, accepted) in [
+        ("fn test_value() -> Int { keep<Int>(17) }", true),
+        ("fn test_value(p:Parcel<Int>) -> Bool { p.sample() }", true),
+        ("fn test_value() -> Bool { keep<Parcel<Int>>(true) }", true),
+        ("fn test_value(p:Parcel<Int>) -> Int { p.sample() }", false),
+        ("fn test_value() -> Int { keep<Parcel<Int>>(17) }", false),
+        ("fn test_value(p:Parcel<Bool>) -> Bool { p.sample() }", false),
+        ("fn test_value(p:Parcel<Bool>) -> Bool { p.unrelated() }", false),
+    ] {
+        let (_, errors) = check(&format!("{declarations} {body}"), &modules);
+        assert_eq!(errors.is_empty(), accepted, "{body}: {errors:#?}");
+    }
+}
+
+#[test]
 fn reexported_protocol_loads_conditional_implementations_from_its_declaring_owner() {
     let foreign = "public type Slot<T> is { row: T };";
     let other = "public type Slot<T> is { row: T };";
