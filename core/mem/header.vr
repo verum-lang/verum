@@ -101,8 +101,10 @@ mount super.cap_audit_ring.{
 /// Header size in bytes.
 public const HEADER_SIZE: Int = 32;
 
-/// Header alignment (cache-line half).
-public const HEADER_ALIGN: Int = 32;
+/// Byte offsets from the start of the physical header, also used by the runtime.
+/// The first eight bytes store size, requested alignment and allocation offset.
+public(in core) const GEN_OFFSET: Int = 8;
+public(in core) const EPOCH_CAPS_OFFSET: Int = 12;
 
 /// Initial generation value.
 public const GEN_INITIAL: UInt32 = 1;
@@ -376,59 +378,8 @@ implement AllocationHeader {
 
     @inline
     public fn try_revoke(&mut self, expected_gen: UInt32) -> Maybe<UInt32> {
-        let new_gen = if expected_gen >= GEN_MAX - 1 {
-            // Wraparound boundary — caller's expected_gen is already
-            // saturated; any further increment must go through the
-            // wraparound path. CAS to GEN_INITIAL directly here.
-            GEN_INITIAL
-        } else {
-            expected_gen + 1
-        };
-
-        let (_observed, swapped) = atomic_cas_u32(
-            &mut self.generation,
-            expected_gen,
-            new_gen,
-            ORDERING_ACQ_REL,
-            ORDERING_ACQUIRE,
-        );
-        if !swapped {
-            // Snapshot stale → another thread revoked first.
-            return Maybe.None;
-        }
-
-        // If we crossed the wraparound boundary, bump the epoch
-        // exactly once. Mirrors the wraparound branch of
-        // `increment_generation`.
-        if expected_gen >= GEN_MAX - 1 {
-            loop {
-                let old_packed = atomic_load_u32(&self.epoch_and_caps, ORDERING_ACQUIRE);
-                let old_epoch = (old_packed & 0xFFFF) as UInt16;
-                let caps_bits = old_packed & 0xFFFF_0000;
-                if old_epoch == 0xFFFF {
-                    panic("AllocationHeader epoch overflow during try_revoke — exceeded UInt16 wraparound budget");
-                }
-                let new_epoch = old_epoch + 1;
-                let new_packed = caps_bits | (new_epoch as UInt32);
-                let (_obs, ok) = atomic_cas_u32(
-                    &mut self.epoch_and_caps,
-                    old_packed,
-                    new_packed,
-                    ORDERING_ACQ_REL,
-                    ORDERING_ACQUIRE,
-                );
-                if ok { break; }
-            }
-            notify_generation_wraparound();
-        }
-
-        // Emit audit event after the revoke is fully committed. The
-        // runtime gate (`cap_audit_is_enabled`) keeps this O(1) when
-        // audit is off; observers never see speculative or torn state.
-        let caps = self.load_capabilities();
-        record_revoke(self.address(), expected_gen, new_gen, caps, 0);
-
-        Maybe.Some(new_gen)
+        let header_id = self.address();
+        revoke_fields(&mut self.generation, &mut self.epoch_and_caps, header_id, expected_gen)
     }
 
     /// Increment generation and return old value.
@@ -873,6 +824,92 @@ implement AllocationHeader {
         HEADER_SIZE + self.size as Int
     }
 }
+
+// =============================================================================
+// Physical allocation access
+// =============================================================================
+
+/// Conditionally revoke a live raw allocation while its backing is borrowed.
+public(in core.mem) unsafe fn revoke_allocation(ptr: &unsafe Byte, expected_gen: UInt32) -> Maybe<UInt32> {
+    let base = (ptr as Int) - HEADER_SIZE;
+    revoke_fields(
+        (base + GEN_OFFSET) as *mut UInt32,
+        (base + EPOCH_CAPS_OFFSET) as *mut UInt32,
+        base as UInt64,
+        expected_gen,
+    )
+}
+
+fn revoke_fields(
+    generation: *mut UInt32, epoch_and_caps: *mut UInt32, header_id: UInt64, expected_gen: UInt32,
+) -> Maybe<UInt32> {
+    let new_gen: UInt32 = if expected_gen >= GEN_MAX - 1 {
+        // Wraparound boundary — caller's expected_gen is already
+        // saturated; any further increment must go through the
+        // wraparound path. CAS to GEN_INITIAL directly here.
+        GEN_INITIAL
+    } else {
+        expected_gen + 1
+    };
+
+    let (_observed, swapped) = atomic_cas_u32(
+        generation,
+        expected_gen,
+        new_gen,
+        ORDERING_ACQ_REL,
+        ORDERING_ACQUIRE,
+    );
+    if !swapped {
+        // Snapshot stale → another thread revoked first.
+        return Maybe.None;
+    }
+
+    // If we crossed the wraparound boundary, bump the epoch
+    // exactly once. Mirrors the wraparound branch of
+    // `increment_generation`.
+    if expected_gen >= GEN_MAX - 1 {
+        loop {
+            let old_packed = atomic_load_u32(epoch_and_caps, ORDERING_ACQUIRE);
+            let old_epoch = (old_packed & 0xFFFF) as UInt16;
+            let caps_bits = old_packed & 0xFFFF_0000;
+            if old_epoch == 0xFFFF {
+                panic("AllocationHeader epoch overflow during try_revoke — exceeded UInt16 wraparound budget");
+            }
+            let new_epoch = old_epoch + 1;
+            let new_packed = caps_bits | (new_epoch as UInt32);
+            let (_obs, ok) = atomic_cas_u32(
+                epoch_and_caps,
+                old_packed,
+                new_packed,
+                ORDERING_ACQ_REL,
+                ORDERING_ACQUIRE,
+            );
+            if ok { break; }
+        }
+        notify_generation_wraparound();
+    }
+
+    // Emit audit event after the revoke is fully committed. The
+    // runtime gate (`cap_audit_is_enabled`) keeps this O(1) when
+    // audit is off; observers never see speculative or torn state.
+    let caps = (atomic_load_u32(epoch_and_caps, ORDERING_ACQUIRE) >> 16) as UInt16;
+    record_revoke(header_id, expected_gen, new_gen, caps, 0);
+
+    Maybe.Some(new_gen)
+}
+
+/// Read metadata from a live allocator block's physical 32-byte prefix.
+/// The caller keeps the allocation live through both atomic reads.
+public(in core.mem) unsafe fn allocation_snapshot(ptr: &unsafe Byte) -> (UInt32, UInt16, UInt16) {
+    let base = (ptr as Int) - HEADER_SIZE;
+    let gen = atomic_load_u32((base + GEN_OFFSET) as *const UInt32, ORDERING_ACQUIRE);
+    let packed = atomic_load_u32((base + EPOCH_CAPS_OFFSET) as *const UInt32, ORDERING_ACQUIRE);
+    (gen, packed as UInt16, (packed >> 16) as UInt16)
+}
+
+
+/// Header alignment (cache-line half).
+public const HEADER_ALIGN: Int = 32;
 
 // =============================================================================
 // Validation Functions

@@ -1,1088 +1,521 @@
-// =============================================================================
-// VCS Test Suite: stdlib/mem/fat_ref.vr - FatRef<T> Tests
-// =============================================================================
 // @test: typecheck-pass
 // @tier: 0
-// @level: L1
-// @tags: mem, cbgr, fat_ref, slice, unsized, validation
-// @timeout: 30000
-// =============================================================================
-//
-// Tests for FatRef<T>, the 32-byte generational reference for unsized types
-// (slices, trait objects). Extends ThinRef with metadata for length/vtable
-// and supports offset tracking for subslice views.
-//
-// =============================================================================
+// @level: L2
+// @tags: mem, cbgr, fat_ref, slice, validation
 
-mount core.mem.fat_ref.{
-    FatRef, fat_ref_from_heap, empty_slice,
-};
-mount core.mem.header.{
-    AllocationHeader, HEADER_SIZE, GEN_INITIAL, GEN_UNALLOCATED,
-};
-mount core.mem.capability.{
-    CAP_READ, CAP_WRITE, CAP_MUTABLE, CAP_REVOKE, CAP_OWNED,
-    CAP_BORROW_SHARED, CAP_READ_WRITE,
-};
-mount core.mem.{UseAfterFreeError, RevocationError};
+module fat_ref_contract;
+mount core.mem.allocator.cbgr_alloc_zeroed;
+mount core.mem.fat_ref.{FatRef, slice_len, slice_is_empty, empty_slice, fat_ref_from_heap, slice_view, split_at, read_element, with_element_mut, element_address_unchecked};
+mount core.mem.header.GEN_UNALLOCATED;
+mount core.mem.capability.{CAP_READ, CAP_WRITE, CAP_MUTABLE, CAP_REVOKE, CAP_OWNED};
+mount core.intrinsics.runtime.cbgr.cbgr_deallocate;
+mount core.intrinsics.runtime.mem_raw.{load_i32, store_i32};
+mount core.intrinsics.memory.slice_from_raw_parts_mut;
 
-mount core.intrinsics.{ptr_offset, ptr_write};
+fn allocate_ints(count: Int, caps: UInt16) -> (Int, FatRef<[Int]>) {
+    let bytes = if count == 0 { 8 } else { count * 8 };
+    let (ptr, gen, epoch) = cbgr_alloc_zeroed(bytes, 8).unwrap();
+    let fat: FatRef<[Int]> = unsafe { FatRef.new_slice(ptr, gen, epoch, caps, count, 0, 8) };
+    (ptr as Int, fat)
+}
 
-// =============================================================================
-// Layout Tests
-// =============================================================================
+fn release(address: Int) { unsafe { cbgr_deallocate(address); } }
+
+fn replace_int(cell: &mut [Int]) { cell[0] = 42; }
 
 @test
 fn test_fat_ref_size_is_32_bytes() {
-    // FatRef must be exactly 32 bytes (half cache line)
     assert_eq(FatRef<[Int]>.size, 32);
 }
 
-@test
-fn test_fat_ref_alignment_is_8() {
-    // Must be 8-byte aligned
-    assert_eq(FatRef<[Int]>.align, 8);
-}
-
-// =============================================================================
-// Construction Tests
-// =============================================================================
+// The VBC layout gate also checks the physical register carrier alignment and field offsets.
 
 @test
 fn test_fat_ref_new_slice() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_OWNED, 10, 0)
-    };
-
-    assert_eq(fat.generation(), 1);
-    assert_eq(fat.epoch(), 0);
-    assert_eq(fat.len(), 10);
+    let (address, fat) = allocate_ints(10, CAP_OWNED);
+    assert(fat.generation() != GEN_UNALLOCATED);
+    assert_eq(slice_len(&fat), 10);
     assert_eq(fat.offset_from_base(), 0);
-    assert(!fat.is_null());
+    assert(fat.is_valid());
+    release(address);
 }
 
-@test
-fn test_fat_ref_new_dyn() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
+type Described is protocol { fn description(&self) -> Text; };
 
-    let vtable_ptr = 0x12345678 as Int;  // Fake vtable
-
-    let fat = unsafe {
-        FatRef.new_dyn(ptr, 1, 0, CAP_READ, vtable_ptr)
-    };
-
-    assert_eq(fat.metadata(), vtable_ptr);
-    assert(!fat.is_null());
+/// A caller that owns a concrete protocol vtable can round-trip its metadata.
+unsafe fn check_dyn_metadata(data: &unsafe Byte, gen: UInt32, epoch: UInt16, table: Int) {
+    let fat: FatRef<dyn Described> = unsafe { FatRef.new_dyn(data, gen, epoch, CAP_READ, table) };
+    assert_eq(fat.metadata(), table);
 }
 
 @test
 fn test_fat_ref_null() {
     let fat: FatRef<[Int]> = unsafe { FatRef.null() };
-
     assert(fat.is_null());
     assert_eq(fat.generation(), GEN_UNALLOCATED);
-    assert_eq(fat.len(), 0);
+    assert_eq(slice_len(&fat), 0);
 }
 
 @test
 fn test_empty_slice_function() {
     let fat: FatRef<[Int]> = empty_slice();
-
     assert(fat.is_null());
-    assert(fat.is_empty());
-    assert_eq(fat.len(), 0);
+    assert(slice_is_empty(&fat));
+    assert_eq(slice_len(&fat), 0);
 }
 
 @test
-fn test_fat_ref_from_header() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 5, CAP_READ)
-    };
-
-    assert_eq(fat.generation(), GEN_INITIAL);
-    assert_eq(fat.len(), 5);
-    assert(!fat.is_null());
+fn test_fat_ref_from_heap() {
+    let (ptr, gen, epoch) = cbgr_alloc_zeroed(40, 8).unwrap();
+    let fat: FatRef<[Int]> = unsafe { fat_ref_from_heap(ptr, 5, CAP_READ, 8) };
+    assert_eq(fat.generation(), gen);
+    assert_eq(fat.epoch(), epoch);
+    assert_eq(slice_len(&fat), 5);
+    assert(fat.is_valid());
+    release(ptr as Int);
 }
-
-// =============================================================================
-// Accessor Tests
-// =============================================================================
 
 @test
 fn test_fat_ref_as_ptr() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 10, 0)
-    };
-
-    assert_eq(fat.as_ptr() as Int, ptr as Int);
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    assert_eq(fat.as_ptr() as Int, address);
+    release(address);
 }
 
 @test
 fn test_fat_ref_generation() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 42, 0, CAP_READ, 10, 0)
-    };
-
-    assert_eq(fat.generation(), 42);
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    assert_eq(fat.generation(), fat.clone_ref().generation());
+    assert(fat.generation() != GEN_UNALLOCATED);
+    release(address);
 }
 
 @test
 fn test_fat_ref_epoch() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 7, CAP_READ, 10, 0)
-    };
-
-    assert_eq(fat.epoch(), 7);
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    assert_eq(fat.epoch(), fat.clone_ref().epoch());
+    release(address);
 }
 
 @test
 fn test_fat_ref_capabilities() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ | CAP_WRITE, 10, 0)
-    };
-
+    let (address, fat) = allocate_ints(10, CAP_READ | CAP_WRITE);
     assert_eq(fat.capabilities(), CAP_READ | CAP_WRITE);
+    release(address);
 }
 
 @test
 fn test_fat_ref_len() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 25, 0)
-    };
-
-    assert_eq(fat.len(), 25);
+    let (address, fat) = allocate_ints(25, CAP_READ);
+    assert_eq(slice_len(&fat), 25);
+    release(address);
 }
 
 @test
 fn test_fat_ref_is_empty() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let empty = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 0, 0)
-    };
-
-    let non_empty = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 1, 0)
-    };
-
-    assert(empty.is_empty());
-    assert(!non_empty.is_empty());
+    let (address, fat) = allocate_ints(1, CAP_READ);
+    assert(!slice_is_empty(&fat));
+    assert(slice_is_empty(&slice_view(&fat, 1, 0).unwrap()));
+    release(address);
 }
 
 @test
 fn test_fat_ref_offset_from_base() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 10, 64)
-    };
-
-    assert_eq(fat.offset_from_base(), 64);
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    assert_eq(slice_view(&fat, 8, 2).unwrap().offset_from_base(), 64);
+    release(address);
 }
-
-// =============================================================================
-// Capability Check Tests
-// =============================================================================
 
 @test
 fn test_fat_ref_has_capability() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ | CAP_WRITE, 10, 0)
-    };
-
+    let (address, fat) = allocate_ints(1, CAP_READ | CAP_WRITE);
     assert(fat.has_capability(CAP_READ));
     assert(fat.has_capability(CAP_WRITE));
     assert(!fat.has_capability(CAP_REVOKE));
+    release(address);
 }
 
 @test
 fn test_fat_ref_can_read() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let readable = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 10, 0)
-    };
-
-    assert(readable.can_read());
+    let (address, fat) = allocate_ints(1, CAP_READ);
+    assert(fat.can_read());
+    release(address);
 }
 
 @test
 fn test_fat_ref_can_write() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let writable = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_WRITE | CAP_MUTABLE, 10, 0)
-    };
-
-    let readonly = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 10, 0)
-    };
-
-    assert(writable.can_write());
-    assert(!readonly.can_write());
+    let (address, fat) = allocate_ints(1, CAP_WRITE | CAP_MUTABLE);
+    assert(fat.can_write());
+    assert(!fat.as_readonly().can_write());
+    release(address);
 }
-
-// =============================================================================
-// Validation Tests
-// =============================================================================
 
 @test
 fn test_fat_ref_validate_null_fails() {
     let fat: FatRef<[Int]> = unsafe { FatRef.null() };
-
-    let result = fat.validate();
-    assert(result.is_err());
+    assert(fat.validate().is_err());
 }
 
 @test
 fn test_fat_ref_validate_success() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
-    let result = fat.validate();
-    assert(result.is_ok());
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    assert(fat.validate().is_ok());
+    assert((unsafe { fat.validate_fast() }).is_ok());
+    release(address);
 }
 
 @test
 fn test_fat_ref_validate_generation_mismatch() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    // Create FatRef with wrong generation
-    let fat = unsafe {
-        FatRef.new_slice(user_ptr, 999, 0, CAP_READ, 10, 0)
-    };
-
-    let result = fat.validate();
-    assert(result.is_err());
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    let stale: FatRef<[Int]> = unsafe { FatRef.new_slice(fat.as_ptr(), fat.generation() + 1, fat.epoch(), CAP_READ, 10, 0, 8) };
+    assert(!stale.is_null());
+    assert(stale.validate().is_err());
+    release(address);
 }
 
 @test
 fn test_fat_ref_is_valid() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
+    let (address, fat) = allocate_ints(1, CAP_READ);
     assert(fat.is_valid());
+    release(address);
 }
 
 @test
 fn test_fat_ref_is_valid_after_free() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
-    // Simulate deallocation
-    unsafe {
-        header_ptr.increment_generation();
-    }
-
+    let (address, fat) = allocate_ints(1, CAP_READ);
+    release(address);
     assert(!fat.is_valid());
 }
 
-// =============================================================================
-// Element Access Tests
-// =============================================================================
-
 @test
 fn test_fat_ref_get_success() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-
-        // Write some values
-        let data_ptr = &buffer[HEADER_SIZE] as &unsafe mut Int;
-        ptr_write(data_ptr, 10);
-        ptr_write(ptr_offset(data_ptr as &unsafe Byte, 8) as &unsafe mut Int, 20);
-        ptr_write(ptr_offset(data_ptr as &unsafe Byte, 16) as &unsafe mut Int, 30);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 3, CAP_READ)
-    };
-
-    let elem0: Result<&Int, UseAfterFreeError> = fat.get(0);
-    let elem1: Result<&Int, UseAfterFreeError> = fat.get(1);
-    let elem2: Result<&Int, UseAfterFreeError> = fat.get(2);
-
-    assert(elem0.is_ok());
-    assert(elem1.is_ok());
-    assert(elem2.is_ok());
-
-    assert_eq(*elem0.unwrap(), 10);
-    assert_eq(*elem1.unwrap(), 20);
-    assert_eq(*elem2.unwrap(), 30);
+    let (address, fat) = allocate_ints(3, CAP_READ);
+    let data = unsafe { slice_from_raw_parts_mut(address as *mut Int, 3 as USize) };
+    data[0] = 10;
+    data[1] = 20;
+    data[2] = 30;
+    assert_eq(read_element(&fat, data, 0).unwrap(), 10);
+    assert_eq(read_element(&fat, data, 1).unwrap(), 20);
+    assert_eq(read_element(&fat, data, 2).unwrap(), 30);
+    release(address);
 }
 
 @test
 fn test_fat_ref_get_bounds_check() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 5, CAP_READ)
-    };
-
-    // Index 5 is out of bounds (length is 5, valid indices are 0-4)
-    let result: Result<&Int, UseAfterFreeError> = fat.get(5);
-    assert(result.is_err());
-
-    // Negative index
-    let result_neg: Result<&Int, UseAfterFreeError> = fat.get(-1);
-    assert(result_neg.is_err());
+    let (address, fat) = allocate_ints(5, CAP_READ);
+    let data = unsafe { slice_from_raw_parts_mut(address as *mut Int, 5 as USize) };
+    assert(read_element(&fat, data, 5).is_err());
+    assert(read_element(&fat, data, -1).is_err());
+    release(address);
 }
 
 @test
 fn test_fat_ref_get_no_read_capability() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    // No READ capability
-    let fat = unsafe {
-        FatRef.new_slice(user_ptr, GEN_INITIAL, 0, CAP_WRITE, 5, 0)
-    };
-
-    let result: Result<&Int, UseAfterFreeError> = fat.get(0);
-    assert(result.is_err());
+    let (address, fat) = allocate_ints(5, CAP_WRITE);
+    let data = unsafe { slice_from_raw_parts_mut(address as *mut Int, 5 as USize) };
+    assert(read_element(&fat, data, 0).is_err());
+    release(address);
 }
 
 @test
 fn test_fat_ref_get_mut_success() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let mut fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 5, CAP_OWNED)
-    };
-
-    let elem: Result<&mut Int, UseAfterFreeError> = fat.get_mut(0);
-    assert(elem.is_ok());
-
-    *elem.unwrap() = 42;
-
-    // Verify write
-    let read_result: Result<&Int, UseAfterFreeError> = fat.get(0);
-    assert_eq(*read_result.unwrap(), 42);
+    let (address, fat) = allocate_ints(5, CAP_OWNED);
+    let data = unsafe { slice_from_raw_parts_mut(address as *mut Int, 5 as USize) };
+    with_element_mut(&fat, data, 0, replace_int).unwrap();
+    assert_eq(read_element(&fat, data, 0).unwrap(), 42);
+    release(address);
 }
 
 @test
 fn test_fat_ref_first() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-
-        let data_ptr = &buffer[HEADER_SIZE] as &unsafe mut Int;
-        ptr_write(data_ptr, 100);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 3, CAP_READ)
-    };
-
-    let first: Result<&Int, UseAfterFreeError> = fat.first();
-    assert(first.is_ok());
-    assert_eq(*first.unwrap(), 100);
+    let (address, fat) = allocate_ints(3, CAP_READ);
+    let data = unsafe { slice_from_raw_parts_mut(address as *mut Int, 3 as USize) };
+    data[0] = 100;
+    assert_eq(read_element(&fat, data, 0).unwrap(), 100);
+    release(address);
 }
 
 @test
 fn test_fat_ref_first_empty() {
-    let fat: FatRef<[Int]> = empty_slice();
-
-    let result: Result<&Int, UseAfterFreeError> = fat.first();
-    assert(result.is_err());
+    let (address, fat) = allocate_ints(0, CAP_READ);
+    let data = unsafe { slice_from_raw_parts_mut(address as *mut Int, 0 as USize) };
+    assert(read_element(&fat, data, 0).is_err());
+    release(address);
 }
 
 @test
 fn test_fat_ref_last() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-
-        let data_ptr = &buffer[HEADER_SIZE] as &unsafe mut Int;
-        ptr_write(ptr_offset(data_ptr as &unsafe Byte, 16) as &unsafe mut Int, 300);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 3, CAP_READ)
-    };
-
-    let last: Result<&Int, UseAfterFreeError> = fat.last();
-    assert(last.is_ok());
-    assert_eq(*last.unwrap(), 300);
+    let (address, fat) = allocate_ints(3, CAP_READ);
+    let data = unsafe { slice_from_raw_parts_mut(address as *mut Int, 3 as USize) };
+    data[2] = 300;
+    assert_eq(read_element(&fat, data, slice_len(&fat) - 1).unwrap(), 300);
+    release(address);
 }
-
-// =============================================================================
-// Slicing Tests
-// =============================================================================
 
 @test
 fn test_fat_ref_slice_view() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
-    // Create subslice view [2..7) = 5 elements
-    let subslice: Result<FatRef<[Int]>, UseAfterFreeError> = fat.slice_view(2, 5);
-
-    assert(subslice.is_ok());
-    let sub = subslice.unwrap();
-    assert_eq(sub.len(), 5);
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    let part = slice_view(&fat, 2, 5).unwrap();
+    assert_eq(slice_len(&part), 5);
+    release(address);
 }
 
 @test
 fn test_fat_ref_slice_view_preserves_generation() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
-    let subslice = fat.slice_view<Int>(0, 5).unwrap();
-
-    assert_eq(subslice.generation(), fat.generation());
-    assert_eq(subslice.epoch(), fat.epoch());
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    let part = slice_view(&fat, 0, 5).unwrap();
+    assert_eq(part.generation(), fat.generation());
+    assert_eq(part.epoch(), fat.epoch());
+    release(address);
 }
 
 @test
 fn test_fat_ref_slice_view_tracks_offset() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
-    // Element size is Int (8 bytes), start at index 2
-    let subslice = fat.slice_view<Int>(2, 5).unwrap();
-
-    // Offset should be 2 * 8 = 16 bytes
-    assert_eq(subslice.offset_from_base(), 16);
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    let part = slice_view(&fat, 2, 5).unwrap();
+    assert_eq(part.offset_from_base(), 16);
+    assert_eq(part.as_ptr() as Int, address + 16);
+    release(address);
 }
 
 @test
 fn test_fat_ref_slice_view_bounds_check() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
-    // Start + length exceeds total length
-    let result: Result<FatRef<[Int]>, UseAfterFreeError> = fat.slice_view(8, 5);
-    assert(result.is_err());
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    assert(slice_view(&fat, 8, 5).is_err());
+    release(address);
 }
 
 @test
 fn test_fat_ref_slice_view_negative_start() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
-    let result: Result<FatRef<[Int]>, UseAfterFreeError> = fat.slice_view(-1, 5);
-    assert(result.is_err());
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    assert(slice_view(&fat, -1, 5).is_err());
+    release(address);
 }
 
 @test
 fn test_fat_ref_split_at() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
-    let result: Result<(FatRef<[Int]>, FatRef<[Int]>), UseAfterFreeError> =
-        fat.split_at(3);
-
-    assert(result.is_ok());
-    let (left, right) = result.unwrap();
-
-    assert_eq(left.len(), 3);
-    assert_eq(right.len(), 7);
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    let (left, right) = split_at(&fat, 3).unwrap();
+    assert_eq(slice_len(&left), 3);
+    assert_eq(slice_len(&right), 7);
+    release(address);
 }
 
 @test
 fn test_fat_ref_split_at_start() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
-    let (left, right) = fat.split_at<Int>(0).unwrap();
-
-    assert_eq(left.len(), 0);
-    assert_eq(right.len(), 10);
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    let (left, right) = split_at(&fat, 0).unwrap();
+    assert_eq(slice_len(&left), 0);
+    assert_eq(slice_len(&right), 10);
+    release(address);
 }
 
 @test
 fn test_fat_ref_split_at_end() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
-    let (left, right) = fat.split_at<Int>(10).unwrap();
-
-    assert_eq(left.len(), 10);
-    assert_eq(right.len(), 0);
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    let (left, right) = split_at(&fat, 10).unwrap();
+    assert_eq(slice_len(&left), 10);
+    assert_eq(slice_len(&right), 0);
+    release(address);
 }
-
-// =============================================================================
-// Subslice Validation Tests
-// =============================================================================
 
 @test
 fn test_subslice_invalidated_when_base_freed() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
-    let subslice = fat.slice_view<Int>(2, 5).unwrap();
-
-    // Both valid initially
-    assert(fat.is_valid());
-    assert(subslice.is_valid());
-
-    // Free base allocation
-    unsafe {
-        header_ptr.increment_generation();
-    }
-
-    // Both should now be invalid
-    assert(!fat.is_valid());
-    assert(!subslice.is_valid());
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    let part = slice_view(&fat, 2, 5).unwrap();
+    assert(fat.is_valid() && part.is_valid());
+    release(address);
+    assert(!fat.is_valid() && !part.is_valid());
 }
 
 @test
 fn test_nested_subslices_share_generation() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 20, CAP_READ)
-    };
-
-    let sub1 = fat.slice_view<Int>(5, 10).unwrap();
-    let sub2 = sub1.slice_view<Int>(2, 5).unwrap();
-
-    // All share same generation
-    assert_eq(fat.generation(), sub1.generation());
-    assert_eq(sub1.generation(), sub2.generation());
-
-    // Free invalidates all
-    unsafe {
-        header_ptr.increment_generation();
-    }
-
-    assert(!fat.is_valid());
-    assert(!sub1.is_valid());
-    assert(!sub2.is_valid());
+    let (address, fat) = allocate_ints(20, CAP_READ);
+    let outer = slice_view(&fat, 5, 10).unwrap();
+    let inner = slice_view(&outer, 2, 5).unwrap();
+    assert_eq(fat.generation(), outer.generation());
+    assert_eq(outer.generation(), inner.generation());
+    release(address);
+    assert(!fat.is_valid() && !outer.is_valid() && !inner.is_valid());
 }
-
-// =============================================================================
-// Reference Operations Tests
-// =============================================================================
 
 @test
 fn test_fat_ref_clone_ref() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 42, 7, CAP_OWNED, 10, 16)
-    };
-
-    let cloned = fat.clone_ref();
-
-    assert_eq(cloned.generation(), fat.generation());
-    assert_eq(cloned.epoch(), fat.epoch());
-    assert_eq(cloned.len(), fat.len());
-    assert_eq(cloned.offset_from_base(), fat.offset_from_base());
+    let (address, fat) = allocate_ints(12, CAP_OWNED);
+    let source = slice_view(&fat, 2, 10).unwrap();
+    let cloned = source.clone_ref();
+    assert_eq(cloned.generation(), source.generation());
+    assert_eq(cloned.epoch(), source.epoch());
+    assert_eq(slice_len(&cloned), slice_len(&source));
+    assert_eq(cloned.offset_from_base(), source.offset_from_base());
+    release(address);
 }
 
 @test
 fn test_fat_ref_as_readonly() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_OWNED, 10, 0)
-    };
-
+    let (address, fat) = allocate_ints(10, CAP_OWNED);
     let readonly = fat.as_readonly();
-
     assert(readonly.has_capability(CAP_READ));
     assert(!readonly.has_capability(CAP_WRITE));
     assert(!readonly.has_capability(CAP_MUTABLE));
+    release(address);
 }
 
 @test
 fn test_fat_ref_attenuate() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_OWNED, 10, 0)
-    };
-
-    let attenuated = fat.attenuate(CAP_READ);
-
-    assert_eq(attenuated.capabilities(), CAP_READ);
+    let (address, fat) = allocate_ints(10, CAP_OWNED);
+    assert_eq(fat.attenuate(CAP_READ).capabilities(), CAP_READ);
+    release(address);
 }
-
-// =============================================================================
-// Revocation Tests
-// =============================================================================
 
 @test
 fn test_fat_ref_revoke_null_fails() {
     let fat: FatRef<[Int]> = unsafe { FatRef.null() };
-
-    let result = fat.revoke();
-    assert(result.is_err());
+    let empty: [Byte; 0] = [];
+    assert(fat.revoke(&empty[..]).is_err());
 }
 
 @test
 fn test_fat_ref_revoke_success() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_OWNED)
-    };
-
-    let result = fat.revoke();
-    assert(result.is_ok());
-
+    let (address, fat) = allocate_ints(1, CAP_OWNED);
+    let data = unsafe { slice_from_raw_parts_mut(address as *mut Int, 1 as USize) };
+    assert(fat.revoke(data).is_ok());
     assert(!fat.is_valid());
+    assert(fat.revoke(data).is_err());
+    release(address);
 }
 
 @test
 fn test_fat_ref_revoke_invalidates_subslices() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_OWNED)
-    };
-
-    let subslice = fat.slice_view<Int>(2, 5).unwrap();
-
-    // Revoke from base
-    fat.revoke();
-
-    // Subslice should also be invalid
-    assert(!subslice.is_valid());
+    let (address, fat) = allocate_ints(10, CAP_OWNED);
+    let part = slice_view(&fat, 2, 5).unwrap();
+    let data = unsafe { slice_from_raw_parts_mut(address as *mut Int, 10 as USize) };
+    assert(part.revoke(data).is_ok());
+    assert(!part.is_valid());
+    assert(!fat.is_valid());
+    release(address);
 }
-
-// =============================================================================
-// Trait Implementation Tests
-// =============================================================================
 
 @test
 fn test_fat_ref_copy() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat1 = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 10, 0)
-    };
-
-    let fat2 = fat1;  // Copy
-
-    assert_eq(fat1.generation(), fat2.generation());
-    assert_eq(fat1.len(), fat2.len());
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    let copy = fat;
+    assert_eq(copy.generation(), fat.generation());
+    assert_eq(slice_len(&copy), slice_len(&fat));
+    release(address);
 }
 
 @test
 fn test_fat_ref_clone() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat1 = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 10, 0)
-    };
-
-    let fat2 = fat1.clone();
-
-    assert_eq(fat1.generation(), fat2.generation());
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    let cloned = fat.clone();
+    assert_eq(cloned.generation(), fat.generation());
+    release(address);
 }
-
-// =============================================================================
-// Unchecked Access Tests
-// =============================================================================
 
 @test
 fn test_fat_ref_get_unchecked() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-
-        let data_ptr = &buffer[HEADER_SIZE] as &unsafe mut Int;
-        ptr_write(data_ptr, 42);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_READ)
-    };
-
-    let value: &Int = unsafe { fat.get_unchecked(0) };
-    assert_eq(*value, 42);
+    let (ptr, _, _) = cbgr_alloc_zeroed(8, 8).unwrap();
+    let fat: FatRef<[UInt32]> = unsafe { fat_ref_from_heap(ptr, 2, CAP_READ, 4) };
+    let data = unsafe { slice_from_raw_parts_mut(ptr as *mut UInt32, 2 as USize) };
+    data[1] = 42_u32;
+    let raw = unsafe { element_address_unchecked(&fat, 1) };
+    assert_eq(load_i32(raw as Int), 42);
+    release(ptr as Int);
 }
 
 @test
 fn test_fat_ref_get_unchecked_mut() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let mut fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 10, CAP_OWNED)
-    };
-
-    unsafe {
-        let elem: &mut Int = fat.get_unchecked_mut(0);
-        *elem = 999;
-    }
-
-    let read: &Int = unsafe { fat.get_unchecked(0) };
-    assert_eq(*read, 999);
+    let (ptr, _, _) = cbgr_alloc_zeroed(8, 8).unwrap();
+    let fat: FatRef<[UInt32]> = unsafe { fat_ref_from_heap(ptr, 2, CAP_OWNED, 4) };
+    let data = unsafe { slice_from_raw_parts_mut(ptr as *mut UInt32, 2 as USize) };
+    let raw = unsafe { element_address_unchecked(&fat, 1) };
+    unsafe { store_i32(raw as Int, 999); }
+    assert_eq(data[1], 999_u32);
+    release(ptr as Int);
 }
-
-// =============================================================================
-// Edge Cases
-// =============================================================================
 
 @test
 fn test_fat_ref_max_generation() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 0xFFFFFFFF as UInt32, 0, CAP_READ, 10, 0)
-    };
-
-    assert_eq(fat.generation(), 0xFFFFFFFF as UInt32);
+    let (ptr, _, _) = cbgr_alloc_zeroed(8, 8).unwrap();
+    let fat: FatRef<[Int]> = unsafe { FatRef.new_slice(ptr, 0xFFFF_FFFF_u32, 0_u16, CAP_READ, 1, 0, 8) };
+    assert_eq(fat.generation(), 0xFFFF_FFFF_u32);
+    release(ptr as Int);
 }
 
 @test
 fn test_fat_ref_max_epoch() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0xFFFF as UInt16, CAP_READ, 10, 0)
-    };
-
-    assert_eq(fat.epoch(), 0xFFFF as UInt16);
+    let (ptr, _, _) = cbgr_alloc_zeroed(8, 8).unwrap();
+    let fat: FatRef<[Int]> = unsafe { FatRef.new_slice(ptr, 1_u32, 0xFFFF_u16, CAP_READ, 1, 0, 8) };
+    assert_eq(fat.epoch(), 0xFFFF_u16);
+    release(ptr as Int);
 }
 
 @test
 fn test_fat_ref_zero_length_operations() {
-    let buffer: [Byte; 256] = [0; 256];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(200, 8, 0, CAP_READ_WRITE);
-    }
-
-    let user_ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-
-    let fat = unsafe {
-        FatRef.from_header(user_ptr, header_ptr, 0, CAP_READ)
-    };
-
-    assert(fat.is_empty());
-
-    // Operations on empty slice
-    let first: Result<&Int, UseAfterFreeError> = fat.first();
-    assert(first.is_err());
-
-    let last: Result<&Int, UseAfterFreeError> = fat.last();
-    assert(last.is_err());
-
-    // slice_view of empty slice
-    let sub: Result<FatRef<[Int]>, UseAfterFreeError> = fat.slice_view(0, 0);
-    assert(sub.is_ok());
-    assert(sub.unwrap().is_empty());
+    let (address, fat) = allocate_ints(0, CAP_READ);
+    let data = unsafe { slice_from_raw_parts_mut(address as *mut Int, 0 as USize) };
+    assert(slice_is_empty(&fat));
+    assert(read_element(&fat, data, 0).is_err());
+    assert(read_element(&fat, data, slice_len(&fat) - 1).is_err());
+    assert(slice_is_empty(&slice_view(&fat, 0, 0).unwrap()));
+    release(address);
 }
-
-// =============================================================================
-// Additional FatRef Tests
-// =============================================================================
 
 @test
 fn test_fat_ref_generation_zero() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 0 as UInt32, 0, CAP_READ, 5, 0)
-    };
-    assert_eq(fat.generation(), 0 as UInt32);
+    let (ptr, _, _) = cbgr_alloc_zeroed(8, 8).unwrap();
+    let fat: FatRef<[Int]> = unsafe { FatRef.new_slice(ptr, 0_u32, 0_u16, CAP_READ, 1, 0, 8) };
+    assert_eq(fat.generation(), 0_u32);
+    release(ptr as Int);
 }
 
 @test
 fn test_fat_ref_epoch_zero() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 5, 0)
-    };
-    assert_eq(fat.epoch(), 0 as UInt16);
+    let (ptr, _, _) = cbgr_alloc_zeroed(8, 8).unwrap();
+    let fat: FatRef<[Int]> = unsafe { FatRef.new_slice(ptr, 1_u32, 0_u16, CAP_READ, 1, 0, 8) };
+    assert_eq(fat.epoch(), 0_u16);
+    release(ptr as Int);
 }
 
 @test
 fn test_fat_ref_len_matches() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 42, 0)
-    };
-    assert_eq(fat.len(), 42);
+    let (address, fat) = allocate_ints(42, CAP_READ);
+    assert_eq(slice_len(&fat), 42);
+    release(address);
 }
 
 @test
 fn test_fat_ref_capabilities_read() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 5, 0)
-    };
+    let (address, fat) = allocate_ints(5, CAP_READ);
     assert(fat.can_read());
+    release(address);
 }
 
 @test
 fn test_fat_ref_capabilities_read_write() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ_WRITE, 5, 0)
-    };
-    assert(fat.can_read());
-    assert(fat.can_write());
+    let (address, fat) = allocate_ints(5, CAP_OWNED);
+    assert(fat.can_read() && fat.can_write());
+    release(address);
 }
 
 @test
 fn test_fat_ref_not_empty() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 10, 0)
-    };
-    assert(!fat.is_empty());
+    let (address, fat) = allocate_ints(10, CAP_READ);
+    assert(!slice_is_empty(&fat));
+    release(address);
 }
 
 @test
 fn test_fat_ref_is_empty_zero_len() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 0, 0)
-    };
-    assert(fat.is_empty());
+    let (address, fat) = allocate_ints(0, CAP_READ);
+    assert(slice_is_empty(&fat));
+    release(address);
 }
 
 @test
 fn test_fat_ref_offset_value() {
-    let buffer: [Byte; 256] = [0; 256];
-    let ptr = &buffer[HEADER_SIZE] as &unsafe Byte;
-    let fat = unsafe {
-        FatRef.new_slice(ptr, 1, 0, CAP_READ, 5, 10)
-    };
-    assert_eq(fat.offset_from_base(), 10);
+    let (address, fat) = allocate_ints(3, CAP_READ);
+    assert_eq(slice_view(&fat, 2, 1).unwrap().offset_from_base(), 16);
+    release(address);
 }

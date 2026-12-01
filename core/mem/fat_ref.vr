@@ -22,7 +22,7 @@
 // 12 4 epoch_and_caps Packed: epoch (16-bit) + capabilities (16-bit)
 // 16 8 metadata Length for slices, vtable for dyn traits
 // 24 4 offset_from_base Offset from allocation base (for subslices)
-// 28 4 reserved Reserved for future use
+// 28 4 reserved Slice storage format (zero for boxed value slots)
 // ──────────────────────────────────────────────────────────────────────
 // Total: 32 bytes (cache-line half)
 // ```
@@ -53,18 +53,17 @@
     lifecycle: Lifecycle.Definition
 )
 module core.mem.fat_ref;
-mount super.header.{AllocationHeader, HEADER_SIZE, GEN_UNALLOCATED};
+mount super.header.{AllocationHeader, HEADER_SIZE, GEN_UNALLOCATED, allocation_snapshot, revoke_allocation};
 mount super.capability.{
     CAP_READ, CAP_WRITE, CAP_MUTABLE, CAP_REVOKE,
-    has_capability, validate_read, validate_write,
+    has_capability, validate_write,
     pack_epoch_caps, unpack_epoch, unpack_caps,
 };
-mount super.hazard.{HazardGuard, acquire_hazard};
 mount super.epoch.{GLOBAL_EPOCH};
-mount super.{UseAfterFreeError, RevocationError, get_execution_tier};
+mount super.{UseAfterFreeError, RevocationError};
 
-// Import intrinsics as functions (from submodule directly for reliable resolution)
-mount core.intrinsics.memory.{ptr_offset};
+mount core.intrinsics.memory.slice_as_ptr;
+mount core.intrinsics.runtime.cbgr.cbgr_validate_ref;
 
 // =============================================================================
 // FatRef Structure
@@ -78,18 +77,9 @@ mount core.intrinsics.memory.{ptr_offset};
 /// sized types.
 ///
 
-/// # Example (Slice)
-///
-
-/// ```verum
-/// let data = List.from([1, 2, 3, 4, 5]);
-/// let slice: FatRef<[Int]> = data.as_fat_ref();
-///
-
-/// // Access with bounds checking
-/// let subslice = slice.slice_view(1, 3)?; // Elements 1..4
-/// assert_eq(subslice.len(), 3);
-/// ```
+/// Slice snapshots retain the allocation generation, epoch, element count,
+/// physical storage format, and byte offset. Element access borrows the
+/// original typed slice for the duration of the operation.
 @repr(C, size(32), align(8))
 public type FatRef<T> is {
     /// Pointer to data (non-null when valid).
@@ -107,7 +97,8 @@ public type FatRef<T> is {
     /// Offset from base allocation (for subslice views).
     offset_from_base: UInt32,
 
-    /// Reserved for future use.
+    /// Slice storage format: 0 for value slots, 1/2/4/8 for packed integers,
+    /// 0x84/0x88 for packed floats. Trait objects use zero.
     reserved: UInt32,
 };
 
@@ -126,6 +117,7 @@ implement<T> FatRef<T> {
     /// - `ptr` is non-null and properly aligned for T
     /// - `ptr` points to memory with a valid AllocationHeader at base offset
     /// - `length` is valid for the allocation
+    /// - `storage` describes its actual physical element encoding
     @inline
     public unsafe fn new_slice(
         ptr: &unsafe Byte,
@@ -134,14 +126,15 @@ implement<T> FatRef<T> {
         capabilities: UInt16,
         length: Int,
         offset_from_base: UInt32,
-    ) -> FatRef<T> {
+        storage: UInt32,
+    ) -> FatRef<[T]> {
         FatRef {
             ptr: ptr,
             generation: generation,
             epoch_and_caps: pack_epoch_caps(epoch, capabilities),
             metadata: length,
             offset_from_base: offset_from_base,
-            reserved: 0,
+            reserved: storage,
         }
     }
 
@@ -191,24 +184,6 @@ implement<T> FatRef<T> {
         }
     }
 
-    /// Create from allocation header.
-    ///
-
-    /// # Safety
-    ///
-
-    /// Caller must ensure header is valid and ptr is the corresponding user data.
-    @inline
-    public unsafe fn from_header(
-        ptr: &unsafe Byte,
-        header: &AllocationHeader,
-        length: Int,
-        capabilities: UInt16,
-    ) -> FatRef<T> {
-        let (generation, epoch) = header.load_generation_epoch_fast();
-        FatRef.new_slice(ptr, generation, epoch, capabilities, length, 0)
-    }
-
     // =========================================================================
     // Accessors
     // =========================================================================
@@ -247,18 +222,6 @@ implement<T> FatRef<T> {
     @inline(always)
     public fn metadata(&self) -> Int {
         self.metadata
-    }
-
-    /// Get length (for slices).
-    @inline(always)
-    public fn len(&self) -> Int {
-        self.metadata
-    }
-
-    /// Check if slice is empty.
-    @inline(always)
-    public fn is_empty(&self) -> Bool {
-        self.metadata == 0
     }
 
     /// Get offset from base allocation.
@@ -339,263 +302,40 @@ implement<T> FatRef<T> {
     /// allocation's header.
     @inline
     public fn validate(&self) -> Result<(), UseAfterFreeError> {
-        if self.is_null() {
+        if (*self).is_null() {
             return Result.Err(UseAfterFreeError.null_pointer("FatRef"));
         }
-
-        // Get base pointer for validation
-        let base = self.base_ptr();
-
-        unsafe {
-            let header = AllocationHeader.from_user_ptr(base);
-            let (actual_gen, actual_epoch) = header.load_generation_epoch_fast();
-
-            if self.generation == actual_gen && self.epoch() == actual_epoch {
-                return Result.Ok(());
-            }
-
-            Result.Err(UseAfterFreeError.new(
-                self.generation,
-                actual_gen,
-                self.epoch(),
-                actual_epoch,
-                "FatRef",
-            ))
-        }
-    }
-
-    /// Fast validation using combined 64-bit load.
-    @inline
-    public unsafe fn validate_fast(&self) -> Result<(), UseAfterFreeError> {
-        if self.is_null() {
-            return Result.Err(UseAfterFreeError.null_pointer("FatRef"));
-        }
-
-        let base = self.base_ptr();
-        let header = AllocationHeader.from_user_ptr(base);
-        let (actual_gen, actual_epoch) = header.load_generation_epoch_combined();
-
-        if self.generation == actual_gen && self.epoch() == actual_epoch {
+        let expected = (self.generation as Int) | ((self.epoch() as Int) << 32);
+        if unsafe { cbgr_validate_ref(self.base_ptr() as Int, expected) } == 1 {
             return Result.Ok(());
         }
-
-        Result.Err(UseAfterFreeError.new(
-            self.generation,
-            actual_gen,
-            self.epoch(),
-            actual_epoch,
-            "FatRef",
-        ))
+        Result.Err(UseAfterFreeError.invalid_snapshot(self.generation, self.epoch(), "FatRef"))
     }
 
-    /// Check if reference is valid (does not panic).
+    /// Validate the stored generation and epoch against the registered allocation.
+    @inline
+    public unsafe fn validate_fast(&self) -> Result<(), UseAfterFreeError> {
+        self.validate()
+    }
+
     @inline
     public fn is_valid(&self) -> Bool {
         self.validate().is_ok()
     }
 
-    /// Tier-aware validation based on current execution tier.
-    @inline
-    fn validate_for_tier(&self) -> Result<(), UseAfterFreeError> {
-        match get_execution_tier() {
-            Interpreter => self.validate(),
-            BaselineJit => unsafe { self.validate_fast() },
-            OptimizingJit => unsafe { self.validate_fast() },
-            Aot => {
-                if self.is_null() {
-                    Result.Err(UseAfterFreeError.null_pointer("FatRef"))
-                } else {
-                    Result.Ok(())
-                }
-            },
+    /// Width in bytes for the storage encoding used by the VBC slice ABI.
+    fn element_stride(&self) -> Int {
+        match self.reserved {
+            0 | 8 | 0x88 => 8,
+            1 => 1,
+            2 => 2,
+            4 | 0x84 => 4,
+            _ => 0,
         }
     }
 
-    // =========================================================================
-    // Access Operations
-    // =========================================================================
-
-    /// Get element at index with bounds checking.
-    ///
-
-    /// # Performance
-    ///
-
-    /// ~15-20ns (validation + bounds check + element access)
-    public fn get<U>(&self, index: Int) -> Result<&U, UseAfterFreeError> {
-        // Acquire hazard pointer
-        let _guard = acquire_hazard(self.base_ptr());
-
-        // Validate
-        self.validate_for_tier()?;
-
-        // Check read capability
-        if !self.can_read() {
-            return Result.Err(UseAfterFreeError.capability_violation("read", "FatRef"));
-        }
-
-        // Bounds check
-        if index < 0 || index >= self.metadata {
-            return Result.Err(UseAfterFreeError.capability_violation("bounds", "FatRef"));
-        }
-
-        // Calculate element offset
-        let element_size = U.size as Int;
-        let offset = index * element_size;
-
-        unsafe {
-            let element_ptr = ptr_offset(self.ptr, offset) as &U;
-            Result.Ok(element_ptr)
-        }
-    }
-
-    /// Get mutable element at index with bounds checking.
-    public fn get_mut<U>(&mut self, index: Int) -> Result<&mut U, UseAfterFreeError> {
-        // Acquire hazard pointer
-        let _guard = acquire_hazard(self.base_ptr());
-
-        // Validate
-        self.validate_for_tier()?;
-
-        // Check write capability
-        if !self.has_capability(CAP_WRITE) {
-            return Result.Err(UseAfterFreeError.capability_violation("write", "FatRef"));
-        }
-
-        // Check mutable capability
-        if !self.has_capability(CAP_MUTABLE) {
-            return Result.Err(UseAfterFreeError.capability_violation("mutable", "FatRef"));
-        }
-
-        // Bounds check
-        if index < 0 || index >= self.metadata {
-            return Result.Err(UseAfterFreeError.capability_violation("bounds", "FatRef"));
-        }
-
-        // Calculate element offset
-        let element_size = U.size as Int;
-        let offset = index * element_size;
-
-        unsafe {
-            let element_ptr = ptr_offset(self.ptr, offset) as &mut U;
-            Result.Ok(element_ptr)
-        }
-    }
-
-    /// Get first element.
-    @inline
-    public fn first<U>(&self) -> Result<&U, UseAfterFreeError> {
-        if self.is_empty() {
-            Result.Err(UseAfterFreeError.capability_violation("bounds", "FatRef (empty)"))
-        } else {
-            self.get(0)
-        }
-    }
-
-    /// Get last element.
-    @inline
-    public fn last<U>(&self) -> Result<&U, UseAfterFreeError> {
-        if self.is_empty() {
-            Result.Err(UseAfterFreeError.capability_violation("bounds", "FatRef (empty)"))
-        } else {
-            self.get(self.metadata - 1)
-        }
-    }
-
-    // =========================================================================
-    // Slicing Operations
-    // =========================================================================
-
-    /// Create a subslice view into this reference.
-    ///
-
-    /// Returns a new FatRef pointing to a portion of the data.
-    /// The subslice shares the same generation and will be invalidated
-    /// when the original allocation is freed.
-    ///
-
-    /// # Arguments
-    ///
-
-    /// * `start` - Start index (inclusive)
-    /// * `length` - Number of elements in subslice
-    ///
-
-    /// # Example
-    ///
-
-    /// ```verum
-    /// let arr: FatRef<[Int]> = ...; // length 10
-    /// let sub = arr.slice_view(2, 5)?; // elements [2, 3, 4, 5, 6]
-    /// ```
-    public fn slice_view<U>(&self, start: Int, length: Int) -> Result<FatRef<T>, UseAfterFreeError> {
-        self.validate_for_tier()?;
-
-        // Bounds check. Order matters: reject negative inputs and
-        // out-of-range start FIRST so the subsequent
-        // `length > self.metadata - start` cannot overflow (since
-        // `start <= self.metadata`, the RHS is non-negative). The
-        // earlier formulation `start + length > self.metadata`
-        // was vulnerable to addition wraparound: `start = Int.MAX,
-        // length = 1` wraps to `Int.MIN`, slipping past the
-        // comparison and yielding an out-of-bounds slice.
-        if start < 0 || length < 0 || start > self.metadata {
-            return Result.Err(UseAfterFreeError.capability_violation("bounds", "FatRef.slice_view"));
-        }
-        if length > self.metadata - start {
-            return Result.Err(UseAfterFreeError.capability_violation("bounds", "FatRef.slice_view"));
-        }
-
-        // Calculate byte offset. `start * element_size` can
-        // overflow `Int` for adversarial inputs; checked_mul
-        // surfaces the overflow as a typed error rather than a
-        // wraparound that derives an out-of-allocation pointer.
-        let element_size = U.size as Int;
-        let byte_offset = match start.checked_mul(element_size) {
-            Maybe.Some(v) => v,
-            Maybe.None    => return Result.Err(UseAfterFreeError.capability_violation("bounds", "FatRef.slice_view")),
-        };
-
-        // The new offset_from_base must fit in UInt32 (the field
-        // type). Adversarial nesting of subslice views could push
-        // this past 4 GiB; reject rather than silently truncate the
-        // upper bits, which would corrupt subsequent
-        // header-relative pointer derivation.
-        let new_offset_64 = (self.offset_from_base as Int) + byte_offset;
-        if new_offset_64 < 0 || new_offset_64 > 0xFFFF_FFFF {
-            return Result.Err(UseAfterFreeError.capability_violation("bounds", "FatRef.slice_view"));
-        }
-
-        let new_ptr = ptr_offset(self.ptr, byte_offset);
-        let new_offset = new_offset_64 as UInt32;
-
-        Result.Ok(FatRef {
-            ptr: new_ptr,
-            generation: self.generation,
-            epoch_and_caps: self.epoch_and_caps,
-            metadata: length,
-            offset_from_base: new_offset,
-            reserved: self.reserved,
-        })
-    }
-
-    /// Split into two subslices at index.
-    ///
-
-    /// Returns (left, right) where:
-    /// - left contains elements [0, mid)
-    /// - right contains elements [mid, len)
-    public fn split_at<U>(&self, mid: Int) -> Result<(FatRef<T>, FatRef<T>), UseAfterFreeError> {
-        self.validate_for_tier()?;
-
-        if mid < 0 || mid > self.metadata {
-            return Result.Err(UseAfterFreeError.capability_violation("bounds", "FatRef.split_at"));
-        }
-
-        let left = self.slice_view<U>(0, mid)?;
-        let right = self.slice_view<U>(mid, self.metadata - mid)?;
-
-        Result.Ok((left, right))
+    fn access_error(&self, reason: Text) -> UseAfterFreeError {
+        UseAfterFreeError.missing_capability(self.generation, self.epoch(), reason, "FatRef")
     }
 
     // =========================================================================
@@ -647,100 +387,170 @@ implement<T> FatRef<T> {
     // Revocation
     // =========================================================================
 
-    /// Explicitly revoke this reference.
-    ///
-
-    /// Atomically bumps the base allocation's generation iff its
-    /// current value still matches `self.generation`. On success,
-    /// this reference, every subslice view derived from it, and
-    /// every copy that shares the same generation are invalidated.
-    ///
-
-    /// # Concurrency
-    ///
-
-    /// Two threads racing on `revoke()` for the same allocation see
-    /// exactly one `Result.Ok(())` and one `Result.Err(already_revoked)`. The
-    /// previous implementation used a verify-then-fetch_add pattern
-    /// that allowed the late thread to spuriously double-bump the
-    /// generation past a freshly-issued successor reference; the
-    /// CAS-based `try_revoke` primitive on the header makes the
-    /// "verify and bump" atomic. See ThinRef.revoke for the
-    /// twin fix.
-    public fn revoke(&self) -> Result<(), RevocationError> {
-        if self.is_null() {
+    /// Revoke this snapshot and every copy or subview sharing its generation.
+    /// The original backing keeps the physical header live through the generation CAS.
+    public fn revoke<U>(&self, backing: &[U]) -> Result<(), RevocationError> {
+        if (*self).is_null() {
             return Result.Err(RevocationError.null_pointer("FatRef"));
         }
-
+        let base = self.base_ptr() as Int;
+        if base != slice_as_ptr(backing) as Int {
+            return Result.Err(RevocationError.internal_error("FatRef", "backing belongs to a different allocation"));
+        }
         if !self.can_revoke() {
             return Result.Err(RevocationError.capability_violation("FatRef"));
         }
-
+        if !self.is_valid() {
+            return Result.Err(RevocationError.already_revoked("FatRef"));
+        }
         unsafe {
-            let header = self.base_header_mut();
-
-            // Pre-check epoch (the CAS only covers generation; an
-            // epoch already advanced past us via wraparound means
-            // we've been retired).
-            let actual_epoch = header.load_epoch();
-            if self.epoch() != actual_epoch {
+            let (_, epoch, current) = allocation_snapshot(base as &unsafe Byte);
+            if epoch != self.epoch() {
                 return Result.Err(RevocationError.already_revoked("FatRef"));
             }
-
-            // Atomic verify-and-bump. Maybe.None means another thread
-            // already revoked.
-            let new_gen = match header.try_revoke(self.generation) {
-                Maybe.Some(g) => g,
-                Maybe.None    => return Result.Err(RevocationError.already_revoked("FatRef")),
+            if !has_capability(current, CAP_REVOKE) {
+                return Result.Err(RevocationError.capability_violation("FatRef"));
+            }
+            let new_gen = match revoke_allocation(base as &unsafe Byte, self.generation) {
+                Maybe.Some(value) => value,
+                Maybe.None => return Result.Err(RevocationError.already_revoked("FatRef")),
             };
-
-            // Notify epoch manager — read post-revoke epoch since
-            // `try_revoke` may have crossed the wraparound boundary.
-            let post_epoch = header.load_epoch();
-            GLOBAL_EPOCH.on_revocation(
-                self.base_ptr(),
-                self.generation,
-                new_gen,
-                post_epoch,
-            );
-
-            Result.Ok(())
+            let (_, after_epoch, _) = allocation_snapshot(base as &unsafe Byte);
+            GLOBAL_EPOCH.on_revocation(base as &unsafe Byte, self.generation, new_gen, after_epoch);
         }
+        Result.Ok(())
     }
 
-    // =========================================================================
-    // Raw Access (Unsafe)
-    // =========================================================================
+}
 
-    /// Get raw pointer to element without bounds checking.
-    ///
+// =============================================================================
+// Slice operations
+// =============================================================================
 
-    /// # Safety
-    ///
+/// Return the element count of a slice snapshot.
+@inline
+public fn slice_len<U>(source: &FatRef<[U]>) -> Int {
+    source.metadata
+}
 
-    /// Caller must ensure index is in bounds.
-    @inline
-    public unsafe fn get_unchecked<U>(&self, index: Int) -> &U {
-        let element_size = U.size as Int;
-        let offset = index * element_size;
-        let ptr = ptr_offset(self.ptr, offset);
-        ptr as &U
+/// Test whether a slice snapshot has zero elements.
+@inline
+public fn slice_is_empty<U>(source: &FatRef<[U]>) -> Bool {
+    source.metadata == 0
+}
+
+/// Select a range of a slice snapshot. Both endpoints may equal the length.
+public fn slice_view<U>(
+    source: &FatRef<[U]>, start: Int, length: Int,
+) -> Result<FatRef<[U]>, UseAfterFreeError> {
+    source.validate()?;
+    if start < 0 || length < 0 || start > source.metadata || length > source.metadata - start {
+        return Result.Err(source.access_error("bounds"));
     }
-
-    /// Get raw mutable pointer to element without bounds checking.
-    ///
-
-    /// # Safety
-    ///
-
-    /// Caller must ensure index is in bounds and exclusive access.
-    @inline
-    public unsafe fn get_unchecked_mut<U>(&mut self, index: Int) -> &mut U {
-        let element_size = U.size as Int;
-        let offset = index * element_size;
-        let ptr = ptr_offset(self.ptr, offset);
-        ptr as &mut U
+    let stride = source.element_stride();
+    let previous = source.offset_from_base as Int;
+    if stride == 0 || start > (0xFFFF_FFFF - previous) / stride {
+        return Result.Err(source.access_error("offset"));
     }
+    let delta = start * stride;
+    let address = match (source.ptr as Int).checked_add(delta) {
+        Maybe.Some(value) => value,
+        Maybe.None => return Result.Err(source.access_error("offset")),
+    };
+    let sub: FatRef<[U]> = FatRef {
+        ptr: address as &unsafe Byte,
+        generation: source.generation,
+        epoch_and_caps: source.epoch_and_caps,
+        metadata: length,
+        offset_from_base: (previous + delta) as UInt32,
+        reserved: source.reserved,
+    };
+    Result.Ok(sub)
+}
+
+/// Split a slice snapshot, preserving the original allocation and storage format.
+public fn split_at<U>(
+    source: &FatRef<[U]>, mid: Int,
+) -> Result<(FatRef<[U]>, FatRef<[U]>), UseAfterFreeError> {
+    let left = slice_view(source, 0, mid)?;
+    let right = slice_view(source, mid, source.metadata - mid)?;
+    Result.Ok((left, right))
+}
+
+/// Check the identity, physical stride and extent of the original typed backing.
+fn backing_index<U>(
+    source: &FatRef<[U]>, backing: &[U], index: Int,
+) -> Result<(Int, UInt16), UseAfterFreeError> {
+    if index < 0 || index >= source.metadata || backing.len() == 0 {
+        return Result.Err(source.access_error("bounds"));
+    }
+    let base = slice_as_ptr(backing) as Int;
+    if base != source.base_ptr() as Int {
+        return Result.Err(UseAfterFreeError.wrong_owner(source.generation, source.epoch(), "FatRef"));
+    }
+    source.validate()?;
+    let stride = (slice_as_ptr(&backing[1..]) as Int) - base;
+    let offset = source.offset_from_base as Int;
+    if stride <= 0 || stride != source.element_stride() || offset % stride != 0 {
+        return Result.Err(source.access_error("layout"));
+    }
+    let first = offset / stride;
+    if first > backing.len() || source.metadata > backing.len() - first {
+        return Result.Err(source.access_error("bounds"));
+    }
+    let (generation, epoch, current) = unsafe { allocation_snapshot(source.base_ptr()) };
+    if generation != source.generation || epoch != source.epoch() {
+        return Result.Err(UseAfterFreeError.invalid_snapshot(source.generation, source.epoch(), "FatRef"));
+    }
+    Result.Ok((first + index, source.capabilities() & current))
+}
+
+fn readable_index<U>(
+    source: &FatRef<[U]>, backing: &[U], index: Int,
+) -> Result<Int, UseAfterFreeError> {
+    let (at, allowed) = backing_index(source, backing, index)?;
+    if !has_capability(allowed, CAP_READ) {
+        return Result.Err(source.access_error("read"));
+    }
+    Result.Ok(at)
+}
+
+/// Copy the value at an index in the original backing.
+public fn read_element<U: Copy>(
+    source: &FatRef<[U]>, backing: &[U], index: Int,
+) -> Result<U, UseAfterFreeError> {
+    let at = readable_index(source, backing, index)?;
+    Result.Ok(backing[at])
+}
+
+/// Borrow one element of the original backing as a one-element slice.
+public fn with_element<U>(
+    source: &FatRef<[U]>, backing: &[U], index: Int, visit: fn(&[U]) -> (),
+) -> Result<(), UseAfterFreeError> {
+    let at = readable_index(source, backing, index)?;
+    visit(&backing[at..at + 1]);
+    Result.Ok(())
+}
+
+/// Mutate a one-element slice under the exclusive borrow of the original backing.
+public fn with_element_mut<U>(
+    source: &FatRef<[U]>, backing: &mut [U], index: Int, update: fn(&mut [U]) -> (),
+) -> Result<(), UseAfterFreeError> {
+    let (at, allowed) = backing_index(source, backing, index)?;
+    if !has_capability(allowed, CAP_WRITE) {
+        return Result.Err(source.access_error("write"));
+    }
+    if !has_capability(allowed, CAP_MUTABLE) {
+        return Result.Err(source.access_error("mutable"));
+    }
+    update(&mut backing[at..at + 1]);
+    Result.Ok(())
+}
+
+/// Return the raw byte address of an element.
+/// The caller must guarantee a live slice with the stated format and an in-bounds index.
+public unsafe fn element_address_unchecked<U>(source: &FatRef<[U]>, index: Int) -> *const Byte {
+    ((source.ptr as Int) + index * source.element_stride()) as *const Byte
 }
 
 // =============================================================================
@@ -767,26 +577,25 @@ unsafe implement<T: Sync> Sync for FatRef<T> {}
 // Convenience Functions
 // =============================================================================
 
-/// Create a FatRef from a heap allocation.
+/// Capture a slice snapshot at the start of a live CBGR allocation.
+/// The snapshot retains the requested subset of the current allocation rights.
 ///
-
-/// # Safety
-///
-
-/// Caller must ensure `ptr` is a valid heap allocation with CBGR header.
+/// The caller must keep the block live while reading its header. Its length
+/// and storage format must describe initialized elements of this allocation.
 @inline
 public unsafe fn fat_ref_from_heap<T>(
     ptr: &unsafe Byte,
     length: Int,
     capabilities: UInt16,
-) -> FatRef<T> {
-    let header = AllocationHeader.from_user_ptr(ptr);
-    FatRef.from_header(ptr, header, length, capabilities)
+    storage: UInt32,
+) -> FatRef<[T]> {
+    let (generation, epoch, allowed) = allocation_snapshot(ptr);
+    FatRef.new_slice(ptr, generation, epoch, capabilities & allowed, length, 0, storage)
 }
 
 /// Create an empty FatRef slice.
 @inline
-public fn empty_slice<T>() -> FatRef<T> {
+public fn empty_slice<T>() -> FatRef<[T]> {
     FatRef {
         ptr: 0 as &unsafe Byte,
         generation: GEN_UNALLOCATED,

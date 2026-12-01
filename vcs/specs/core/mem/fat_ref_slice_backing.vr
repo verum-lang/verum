@@ -1,0 +1,180 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+module fat_ref_slice_backing;
+mount core.mem.allocator.cbgr_alloc_zeroed;
+mount core.mem.capability.{CAP_READ, CAP_WRITE, CAP_MUTABLE, CAP_REVOKE};
+mount core.mem.fat_ref.{FatRef, slice_len, slice_is_empty, fat_ref_from_heap, slice_view, split_at, read_element, with_element, with_element_mut, element_address_unchecked};
+mount core.intrinsics.runtime.cbgr.cbgr_deallocate;
+mount core.intrinsics.runtime.mem_raw.{load_byte, load_i32};
+mount core.intrinsics.memory.{slice_from_raw_parts_mut, slice_from_raw_parts};
+mount core.intrinsics.atomic.{atomic_fetch_and_u32, ORDERING_ACQ_REL};
+
+fn set_byte(cell: &mut [Byte]) { cell[0] = 37_u8; }
+fn set_word(cell: &mut [UInt32]) { cell[0] = 0x1234_5678_u32; }
+
+static mut OBSERVED_BYTE: Byte = 0_u8;
+static mut OBSERVED_WORD: UInt32 = 0_u32;
+
+fn check_byte(cell: &[Byte]) { unsafe { OBSERVED_BYTE = cell[0]; } }
+fn check_word(cell: &[UInt32]) { unsafe { OBSERVED_WORD = cell[0]; } }
+
+fn probe_nested_byte_slice() -> Int {
+    let (ptr, gen, epoch) = cbgr_alloc_zeroed(16, 8).unwrap();
+    let address = ptr as Int;
+    let fat: FatRef<[Byte]> = unsafe {
+        FatRef.new_slice(ptr, gen, epoch, CAP_READ | CAP_WRITE | CAP_MUTABLE, 16, 0, 1)
+    };
+    let sub = slice_view(&fat, 2, 8).unwrap();
+    let inner = slice_view(&sub, 3, 2).unwrap();
+    let valid = {
+        let bytes = unsafe { slice_from_raw_parts_mut(ptr as *mut Byte, 16 as USize) };
+        with_element_mut(&inner, bytes, 1, set_byte).unwrap();
+        with_element(&inner, bytes, 1, check_byte).unwrap();
+        (unsafe { element_address_unchecked(&inner, 1) } as Int) == address + 6
+            && inner.offset_from_base() == 5 && slice_len(&inner) == 2
+            && inner.as_ptr() as Int == address + 5 && load_byte(address + 6) == 37
+            && (unsafe { OBSERVED_BYTE }) == 37_u8 && read_element(&inner, bytes, 1).unwrap() == 37_u8 && bytes[5] == 0_u8 && bytes[7] == 0_u8
+    };
+    unsafe { cbgr_deallocate(address); }
+    if valid && !inner.is_valid() && !fat.is_valid() { 1 } else { 2 }
+}
+
+fn probe_word_slice() -> Int {
+    let (ptr, gen, epoch) = cbgr_alloc_zeroed(24, 8).unwrap();
+    let address = ptr as Int;
+    let fat: FatRef<[UInt32]> = unsafe {
+        FatRef.new_slice(ptr, gen, epoch, CAP_READ | CAP_WRITE | CAP_MUTABLE, 6, 0, 4)
+    };
+    let (left, right) = split_at(&fat, 2).unwrap();
+    let inner = slice_view(&right, 1, 2).unwrap();
+    let valid = {
+        let words = unsafe { slice_from_raw_parts_mut(ptr as *mut UInt32, 6 as USize) };
+        with_element_mut(&inner, words, 1, set_word).unwrap();
+        with_element(&inner, words, 1, check_word).unwrap();
+        slice_len(&left) == 2 && slice_len(&right) == 4 && right.offset_from_base() == 8
+            && inner.offset_from_base() == 12 && load_i32(address + 16) == 0x1234_5678
+            && (unsafe { OBSERVED_WORD }) == 0x1234_5678_u32 && read_element(&inner, words, 1).unwrap() == 0x1234_5678_u32 && words[3] == 0_u32 && words[5] == 0_u32
+    };
+    unsafe { cbgr_deallocate(address); }
+    if valid { 1 } else { 2 }
+}
+
+fn probe_empty_endpoints() -> Int {
+    let (ptr, gen, epoch) = cbgr_alloc_zeroed(8, 8).unwrap();
+    let address = ptr as Int;
+    let fat: FatRef<[Byte]> = unsafe { FatRef.new_slice(ptr, gen, epoch, CAP_READ, 8, 0, 1) };
+    let (begin, all) = split_at(&fat, 0).unwrap();
+    let (full, end) = split_at(&all, 8).unwrap();
+    let zero = slice_view(&end, 0, 0).unwrap();
+    let valid = slice_is_empty(&begin) && begin.as_ptr() as Int == address
+        && slice_len(&full) == 8 && slice_is_empty(&end) && zero.offset_from_base() == 8
+        && zero.as_ptr() as Int == address + 8
+        && slice_view(&fat, -1, 0).is_err() && slice_view(&fat, 0, -1).is_err()
+        && slice_view(&fat, 7, 2).is_err() && split_at(&fat, 9).is_err()
+        && slice_view(&fat, Int.MAX, 1).is_err() && slice_view(&fat, 1, Int.MAX).is_err();
+    unsafe { cbgr_deallocate(address); }
+    if valid && !zero.is_valid() { 1 } else { 2 }
+}
+
+fn probe_retained_rights() -> Int {
+    let (ptr, gen, epoch) = cbgr_alloc_zeroed(4, 8).unwrap();
+    let address = ptr as Int;
+    let handle: FatRef<[Byte]> = unsafe {
+        FatRef.new_slice(ptr, gen, epoch, CAP_READ | CAP_WRITE | CAP_MUTABLE, 4, 0, 1)
+    };
+    let readonly = handle.as_readonly();
+    let no_mutable = handle.attenuate(CAP_READ | CAP_WRITE);
+    let no_read = handle.attenuate(CAP_WRITE | CAP_MUTABLE);
+    let valid = {
+        let bytes = unsafe { slice_from_raw_parts_mut(ptr as *mut Byte, 4 as USize) };
+        let write_error = with_element_mut(&readonly, bytes, 2, set_byte).unwrap_err();
+        let mutable_error = with_element_mut(&no_mutable, bytes, 2, set_byte).unwrap_err();
+        let read_error = with_element(&no_read, bytes, 2, check_byte).unwrap_err();
+        let before = load_byte(address + 2);
+        with_element_mut(&handle, bytes, 2, set_byte).unwrap();
+        before == 0 && load_byte(address + 2) == 37 && write_error.message().contains("write")
+            && mutable_error.message().contains("mutable") && read_error.message().contains("read")
+            && write_error.expected_snapshot().0 == gen && read_error.actual_snapshot().is_none()
+    };
+    unsafe { cbgr_deallocate(address); }
+    if valid { 1 } else { 2 }
+}
+
+fn probe_backing_identity_and_extent() -> Int {
+    let (ptr, gen, epoch) = cbgr_alloc_zeroed(8, 8).unwrap();
+    let (other, _, _) = cbgr_alloc_zeroed(8, 8).unwrap();
+    let address = ptr as Int;
+    let other_address = other as Int;
+    let handle: FatRef<[Byte]> = unsafe {
+        FatRef.new_slice(ptr, gen, epoch, CAP_READ | CAP_WRITE | CAP_MUTABLE, 8, 0, 1)
+    };
+    let valid = {
+        let bytes = unsafe { slice_from_raw_parts_mut(ptr as *mut Byte, 8 as USize) };
+        let others = unsafe { slice_from_raw_parts_mut(other as *mut Byte, 8 as USize) };
+        let wrong = with_element_mut(&handle, others, 1, set_byte).unwrap_err();
+        let short = with_element_mut(&handle, &mut bytes[0..4], 1, set_byte).unwrap_err();
+        let negative = with_element_mut(&handle, bytes, -1, set_byte).unwrap_err();
+        let past = with_element_mut(&handle, bytes, 8, set_byte).unwrap_err();
+        wrong.message().contains("different allocation") && short.message().contains("bounds")
+            && negative.message().contains("bounds") && past.message().contains("bounds")
+            && load_byte(address + 1) == 0 && load_byte(other_address + 1) == 0
+    };
+    unsafe { cbgr_deallocate(other_address); cbgr_deallocate(address); }
+    if valid { 1 } else { 2 }
+}
+
+fn probe_live_header_rights() -> Int {
+    let (ptr, gen, epoch) = cbgr_alloc_zeroed(8, 8).unwrap();
+    let address = ptr as Int;
+    let rights = CAP_READ | CAP_WRITE | CAP_MUTABLE;
+    let issued: FatRef<[Byte]> = unsafe { fat_ref_from_heap(ptr, 8, rights, 1) };
+    let valid = {
+        let bytes = unsafe { slice_from_raw_parts_mut(ptr as *mut Byte, 8 as USize) };
+        with_element_mut(&issued, bytes, 2, set_byte).unwrap();
+        // AllocationHeader.epoch_and_caps at byte 12 stores the rights in its upper half.
+        let header = unsafe { issued.base_header() } as Int;
+        let keep = !((CAP_WRITE as UInt32) << 16);
+        unsafe { atomic_fetch_and_u32((header + 12) as *mut UInt32, keep, ORDERING_ACQ_REL); }
+        let later: FatRef<[Byte]> = unsafe { fat_ref_from_heap(ptr, 8, rights, 1) };
+        let denied = with_element_mut(&issued, bytes, 3, set_byte).unwrap_err();
+        issued.generation() == gen && issued.epoch() == epoch && issued.can_write()
+            && !later.can_write() && denied.message().contains("write")
+            && read_element(&issued, bytes, 2).unwrap() == 37_u8 && bytes[3] == 0_u8
+    };
+    unsafe { cbgr_deallocate(address); }
+    if valid { 1 } else { 2 }
+}
+
+fn probe_revoke_subrange() -> Int {
+    let (ptr, _, _) = cbgr_alloc_zeroed(12, 8).unwrap();
+    let (other, _, _) = cbgr_alloc_zeroed(12, 8).unwrap();
+    let address = ptr as Int;
+    let other_address = other as Int;
+    let root: FatRef<[Byte]> = unsafe { fat_ref_from_heap(ptr, 12, CAP_READ | CAP_REVOKE, 1) };
+    let part = slice_view(&root, 4, 3).unwrap();
+    let valid = {
+        let bytes = unsafe { slice_from_raw_parts(ptr as *const Byte, 12 as USize) };
+        let other_bytes = unsafe { slice_from_raw_parts(other as *const Byte, 12 as USize) };
+        let wrong = part.revoke(other_bytes).is_err();
+        let denied = part.attenuate(CAP_READ).revoke(bytes).is_err();
+        let before = part.is_valid() && root.is_valid();
+        let revoked = part.revoke(bytes).is_ok();
+        wrong && denied && before && revoked && !root.is_valid() && !part.is_valid()
+            && root.revoke(bytes).is_err()
+    };
+    unsafe { cbgr_deallocate(other_address); cbgr_deallocate(address); }
+    if valid { 1 } else { 2 }
+}
+
+fn main() {
+    assert_eq(probe_nested_byte_slice(), 1);
+    assert_eq(probe_word_slice(), 1);
+    assert_eq(probe_empty_endpoints(), 1);
+    assert_eq(probe_retained_rights(), 1);
+    assert_eq(probe_live_header_rights(), 1);
+    assert_eq(probe_revoke_subrange(), 1);
+    assert_eq(probe_backing_identity_and_extent(), 1);
+}

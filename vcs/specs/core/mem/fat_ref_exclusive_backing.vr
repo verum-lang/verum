@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E310 "already borrowed as mutable"
+
+module fat_ref_exclusive_backing;
+mount core.mem.fat_ref.{FatRef, with_element_mut};
+
+fn replace(cell: &mut [Byte]) { cell[0] = 17_u8; }
+fn use_both(handle: FatRef<[Byte]>, mut backing: [Byte; 4]) {
+    let second = handle;
+    let active = &mut backing[..];
+    with_element_mut(&second, &mut backing[..], 0, replace).unwrap();
+    with_element_mut(&handle, active, 0, replace).unwrap();
+}

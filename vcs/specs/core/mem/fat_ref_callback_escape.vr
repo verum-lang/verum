@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312 "reference outlives referent"
+
+module fat_ref_callback_escape;
+mount core.mem.fat_ref.{FatRef, with_element_mut};
+
+fn retain<'a>(handle: &FatRef<[Byte]>, bytes: &mut [Byte], outside: &mut Maybe<&'a mut [Byte]>) {
+    with_element_mut(handle, bytes, 0, |cell: &mut [Byte]| { *outside = Maybe.Some(cell); }).unwrap();
+}

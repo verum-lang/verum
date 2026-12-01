@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E400 "found 'dyn"
+
+module fat_ref_dyn_access;
+mount core.mem.fat_ref.{FatRef, slice_view, slice_len};
+type Named is protocol { fn name(&self) -> Text; };
+fn read_vtable_as_slice(reference: &FatRef<dyn Named>) {
+    let wrong = slice_view(reference, 0, 1);
+    let count = slice_len(reference);
+}
