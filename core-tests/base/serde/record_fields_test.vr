@@ -1,0 +1,94 @@
+module record_fields_test;
+
+mount core.base.result.Result;
+mount core.base.serde.{Serialize, Serializer, RecordSerializer, ListSerializer, MapSerializer};
+
+type RecordingFormat is { fail_at: Int, events: Int };
+type FieldValue is { number: Int };
+
+implement Serialize for FieldValue {
+    fn serialize<S: Serializer>(&self, sink: &mut S) -> Result<S.Ok, S.Error> {
+        sink.serialize_int(self.number)
+    }
+}
+
+implement Serializer for RecordingFormat {
+    type Ok = Int;
+    type Error = Int;
+
+    fn serialize_record(&mut self, name: &Text, len: Int) -> Result<RecordSerializer<RecordingFormat>, Int> {
+        Result.Ok(RecordSerializer.new(self, len))
+    }
+
+    fn serialize_text(&mut self, name: &Text) -> Result<Int, Int> {
+        self.events = self.events * 10 + if *name == "mass" { 1 } else { 6 };
+        if self.fail_at == 1 { Result.Err(7) } else { Result.Ok(0) }
+    }
+
+    fn serialize_int(&mut self, number: Int) -> Result<Int, Int> {
+        self.events = self.events * 10 + if number == 73 { 2 } else { 8 };
+        if self.fail_at == 2 { Result.Err(9) } else { Result.Ok(number) }
+    }
+
+    fn serialize_none(&mut self) -> Result<Int, Int> { Result.Ok(self.events) }
+    fn serialize_float(&mut self, number: Float) -> Result<Int, Int> { Result.Err(40) }
+    fn serialize_bool(&mut self, value: Bool) -> Result<Int, Int> { Result.Err(41) }
+    fn serialize_some<T: Serialize>(&mut self, value: &T) -> Result<Int, Int> { Result.Err(42) }
+    fn serialize_list(&mut self, len: Int) -> Result<ListSerializer<RecordingFormat>, Int> { Result.Err(43) }
+    fn serialize_map(&mut self, len: Int) -> Result<MapSerializer<RecordingFormat>, Int> { Result.Err(44) }
+}
+
+fn write_field(fail_at: Int) -> (Int, Int) {
+    let name: Text = "Object";
+    let field: Text = "mass";
+    let value = FieldValue { number: 73 };
+    let mut format = RecordingFormat { fail_at: fail_at, events: 0 };
+    let code = {
+        let opened = format.serialize_record(&name, 1);
+        let mut writer: RecordSerializer<RecordingFormat> = match opened {
+            Result.Ok(state) => state,
+            Result.Err(error) => return (error, 0),
+        };
+        match writer.serialize_field(&field, &value) {
+            Result.Ok(_) => 0,
+            Result.Err(error) => error,
+        }
+    };
+    (code, format.events)
+}
+
+@test
+fn writes_the_name_then_the_value() {
+    let (code, events) = write_field(0);
+    assert_eq(code, 0);
+    assert_eq(events, 12);
+}
+
+@test
+fn name_error_stops_before_the_value() {
+    let (code, events) = write_field(1);
+    assert_eq(code, 7);
+    assert_eq(events, 1);
+}
+
+@test
+fn propagates_the_value_error() {
+    let (code, events) = write_field(2);
+    assert_eq(code, 9);
+    assert_eq(events, 12);
+}
+
+@test
+fn ending_an_empty_record_returns_the_format_output() {
+    let name: Text = "Object";
+    let mut format = RecordingFormat { fail_at: 0, events: 37 };
+    let opened = format.serialize_record(&name, 0);
+    let writer: RecordSerializer<RecordingFormat> = match opened {
+        Result.Ok(state) => state,
+        Result.Err(_) => panic("failed to open record"),
+    };
+    match writer.end() {
+        Result.Ok(output) => assert_eq(output, 37),
+        Result.Err(_) => panic("failed to end record"),
+    }
+}

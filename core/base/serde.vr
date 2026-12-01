@@ -349,10 +349,16 @@ public type RecordSerializer<S: Serializer> is {
 };
 
 implement<S: Serializer> RecordSerializer<S> {
+    /// Begin writing fields through the format's serializer.
+    public fn new(serializer: &mut S, field_count: Int) -> RecordSerializer<S> {
+        RecordSerializer { inner: serializer, remaining: field_count }
+    }
+
     /// Serialize a named field.
     public fn serialize_field<T: Serialize>(&mut self, name: &Text, value: &T) -> Result<(), S.Error> {
-        self.inner.serialize_text(name)?;
-        value.serialize(self.inner)?;
+        let serializer: &mut S = &mut *self.inner;
+        serializer.serialize_text(name)?;
+        value.serialize(serializer)?;
         self.remaining = self.remaining - 1;
         Result.Ok(())
     }
