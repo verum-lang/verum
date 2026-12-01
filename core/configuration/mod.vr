@@ -61,13 +61,15 @@ module core.configuration;
 
 mount collections.{List, Map};
 mount base.{Result, Ok, Err, Maybe, Some, None, Text};
-mount core.sync.once.OnceLock;
-mount core.configuration.toml.{register as register_toml};
-mount core.configuration.json.{register as register_json};
+mount core.base.memory.Shared;
+mount core.sync.RwLock;
+mount core.base.protocols.{Deref, DerefMut};
+mount core.configuration.toml.toml_format;
+mount core.configuration.json.json_format;
 
 // Re-export the universal types so callers `mount core.configuration.*`
 // and have everything in scope.
-public mount configuration.value.{
+public mount core.configuration.value.{
     ConfigValue,
     is_null, is_bool, is_int, is_float, is_number, is_string, is_bytes,
     is_datetime, is_duration, is_array, is_table, is_tagged,
@@ -77,7 +79,7 @@ public mount configuration.value.{
     empty_table, empty_array,
 };
 
-public mount configuration.error.{
+public mount core.configuration.error.{
     ConfigError,
     ConfigErrorKind,
     ConfigErrorCategory,
@@ -90,7 +92,7 @@ public mount configuration.error.{
     format_id_nestedtext, format_id_kdl, format_id_cue, format_id_dhall,
 };
 
-public mount configuration.format.{
+public mount core.configuration.format.{
     ConfigFormat,
     ConfigFormatOptions,
     FormatCapabilities,
@@ -106,7 +108,7 @@ public mount configuration.format.{
     registered_ids,
 };
 
-public mount configuration.convert.{
+public mount core.configuration.convert.{
     LossPolicy,
     ConversionWarning,
     ConvertedDocument,
@@ -119,22 +121,40 @@ public mount configuration.convert.{
 // Built-in registry — singleton populated on first access
 // =============================================================================
 //
-// The static owns storage; OnceLock publishes the fully populated registry
-// once. Custom registrations mutate this same registry after publication.
-static BUILTIN_REGISTRY: OnceLock<FormatRegistry> = OnceLock.new();
+// This private registry reaches callers only after its complete map is published.
+// Registrations are append-only, so a nonempty map stays initialized.
+static BUILTIN_REGISTRY: FormatRegistry = registry_new();
 
-fn initialize_builtin_registry() -> FormatRegistry {
-    let reg = registry_new();
-    register_toml(&reg).expect("built-in TOML adapter registration failed");
-    register_json(&reg).expect("built-in JSON adapter registration failed");
-    reg
+fn initialize_builtin_registry(registry: &FormatRegistry) {
+    match registry.formats.read() {
+        Result.Ok(guard) => {
+            if !guard.is_empty() { return; }
+        }
+        Result.Err(_) => panic("configuration registry read lock poisoned"),
+    }
+    let mut guard = match registry.formats.write() {
+        Result.Ok(guard) => guard,
+        Result.Err(_) => panic("configuration registry write lock poisoned"),
+    };
+    if !guard.is_empty() { return; }
+
+    let toml = toml_format();
+    let json = json_format();
+    let toml_id = toml.format_id();
+    let json_id = json.format_id();
+    assert(toml_id != json_id, "built-in configuration formats must have distinct IDs");
+    let target: &mut Map<FormatId, Shared<dyn ConfigFormat>> = guard.deref_mut();
+    *target = Map.from([
+        (toml_id, Shared.new(toml) as Shared<dyn ConfigFormat>),
+        (json_id, Shared.new(json) as Shared<dyn ConfigFormat>),
+    ]);
 }
 
-/// Access the global format registry. TOML and JSON are registered on first
-/// access; `register_format(builtin_registry(), ...)` adds custom formats to
-/// the same registry. The borrowed value is owned by static OnceLock storage.
+/// Access the shared format registry. Its first lookup publishes TOML and
+/// JSON together. Later accesses also observe user registrations.
 public fn builtin_registry() -> &'static FormatRegistry {
-    BUILTIN_REGISTRY.get_or_init(initialize_builtin_registry)
+    initialize_builtin_registry(&BUILTIN_REGISTRY);
+    &BUILTIN_REGISTRY
 }
 
 // =============================================================================

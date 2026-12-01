@@ -192,7 +192,7 @@ public type ConfigFormat is protocol extends Send + Sync {
 // before releasing the read lock, so user parser code runs outside the lock
 // while its adapter stays alive. ConfigFormat requires Send and Sync.
 public type FormatRegistry is {
-    formats: Shared<RwLock<Map<FormatId, Shared<dyn ConfigFormat>>>>,
+    pub(in core.configuration) formats: Shared<RwLock<Map<FormatId, Shared<dyn ConfigFormat>>>>,
 };
 
 public fn registry_new() -> FormatRegistry {

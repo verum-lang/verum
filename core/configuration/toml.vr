@@ -1528,8 +1528,7 @@ fn unsupported(feature: &Text) -> ConfigError {
 // ConfigFormat protocol implementation
 // =============================================================================
 //
-// The TOML adapter — singleton type implementing `ConfigFormat`. Registered
-// in the built-in format registry by `register(reg)` at module init.
+// The built-in registry publishes a shared TOML adapter on first access.
 public type TomlFormat is {};
 
 implement Send for TomlFormat {}
@@ -1632,8 +1631,7 @@ fn toml_to_cfg_err(e: TomlError) -> ConfigError {
     }
 }
 
-/// Self-register this format with a registry. Called by
-/// `core.configuration.mod` during built-in registry initialisation.
+/// Register a TOML adapter with the supplied registry.
 public fn register(reg: &FormatRegistry) -> Result<(), Text> {
     register_format(reg, Shared.new(toml_format()) as Shared<dyn ConfigFormat>)
 }

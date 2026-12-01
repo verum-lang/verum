@@ -34,27 +34,45 @@ implement ConfigFormat for RegistryProbe {
     }
 }
 
+fn require_adapter(found: Maybe<Shared<dyn ConfigFormat>>) -> Shared<dyn ConfigFormat> {
+    match found {
+        Maybe.Some(adapter) => adapter,
+        Maybe.None => panic("expected a registered configuration adapter"),
+    }
+}
+
 @test
 fn test_registry_preserves_adapter_identity_and_user_registration() {
+    let toml_id = format_id_toml();
+    let custom_id = "registry_probe".to_text();
     let first_registry = builtin_registry();
-    let first_toml = get_format(first_registry, &format_id_toml()).unwrap();
+    let first_toml = require_adapter(get_format(first_registry, &toml_id));
+    let json_id = format_id_json();
+    let first_json = require_adapter(get_format(first_registry, &json_id));
     let before = registered_ids(first_registry).len();
     let custom: Shared<dyn ConfigFormat> = Shared.new(RegistryProbe {}) as Shared<dyn ConfigFormat>;
     register_format(first_registry, custom.clone()).unwrap();
 
     let second_registry = builtin_registry();
     assert_eq(registered_ids(second_registry).len(), before + 1);
-    let second_toml = get_format(second_registry, &format_id_toml()).unwrap();
+    let second_toml = require_adapter(get_format(second_registry, &toml_id));
     assert(first_toml.ptr_eq(&second_toml));
-    let observed = get_format(second_registry, &"registry_probe".to_text()).unwrap();
+    let second_json = require_adapter(get_format(second_registry, &json_id));
+    assert(first_json.ptr_eq(&second_json));
+    let observed = require_adapter(get_format(second_registry, &custom_id));
     assert(custom.ptr_eq(&observed));
     let path: Text = "demo.SCOPE".to_text();
     let mime: Text = "APPLICATION/SCOPE".to_text();
-    let from_path = detect_by_path(second_registry, &path).unwrap();
-    let from_mime = detect_by_mime(second_registry, &mime).unwrap();
+    let from_path = require_adapter(detect_by_path(second_registry, &path));
+    let from_mime = require_adapter(detect_by_mime(second_registry, &mime));
     assert(custom.ptr_eq(&from_path));
     assert(custom.ptr_eq(&from_mime));
-    assert(register_format(second_registry, custom.clone()).is_err());
+    let duplicate_owner = Shared.new(RegistryProbe {});
+    let duplicate: Shared<dyn ConfigFormat> = duplicate_owner.clone() as Shared<dyn ConfigFormat>;
+    assert(!custom.ptr_eq(&duplicate));
+    assert(register_format(second_registry, duplicate).is_err());
+    let retained = require_adapter(get_format(second_registry, &custom_id));
+    assert(custom.ptr_eq(&retained));
     assert_eq(registered_ids(builtin_registry()).len(), before + 1);
 
     match load_text(&"retained".to_text(), &"registry_probe".to_text()).unwrap() {
@@ -89,7 +107,8 @@ fn test_registry_executes_toml_and_json_codecs() {
 
 @test
 fn test_json_adapter_refuses_lossy_values_and_unknown_options() {
-    let json = get_format(builtin_registry(), &format_id_json()).unwrap();
+    let json_id = format_id_json();
+    let json = require_adapter(get_format(builtin_registry(), &json_id));
     let mut bytes: List<Byte> = List.new();
     bytes.push(42);
     let error = json.stringify(&ConfigValue.ConfigBytes(bytes)).unwrap_err();
