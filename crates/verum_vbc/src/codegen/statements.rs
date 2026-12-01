@@ -1371,7 +1371,7 @@ impl VbcCodegen {
         let mut init_reg = if let Some(expr) = value {
             // Only the initializer is described by this annotation. A selected
             // callee projects it through its signature to its own operands.
-            let expected = ty.filter(|_| Self::admits_constructor_context(expr))
+            let expected = ty.filter(|_| Self::admits_value_context(expr))
                 .and_then(|ty| self.source_type_in_current_scope(ty));
             self.compile_call_operand(expr, expected.as_ref().or(inferred_result))?
         } else {
