@@ -63,9 +63,9 @@
 )
 module core.security.webauthn.types;
 
-mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
+mount base.{Result, Ok, Err, Maybe, Some, None, Text};
 mount collections.{List, Map};
-mount encoding.cbor.CborValue;
+mount core.encoding.cbor.{CborValue, encode_canonical};
 
 // =============================================================================
 // Constants
@@ -112,6 +112,11 @@ pub type AuthDataFlags is {
     /// Extension data included (ED).
     extension_data:         Bool,
 };
+
+implement AuthDataFlags {
+    public(in core.security.webauthn) fn includes_attested_data(&self) -> Bool { self.attested_credential_data }
+    public(in core.security.webauthn) fn includes_extensions(&self) -> Bool { self.extension_data }
+}
 
 pub fn parse_flags(b: Byte) -> AuthDataFlags {
     AuthDataFlags {
@@ -227,6 +232,51 @@ pub type AuthenticatorData is {
 };
 
 implement AuthenticatorData {
+    /// The parser has consumed the complete input, including both optional CBOR fields.
+    public(in core.security.webauthn) fn from_parsed(
+        raw: List<Byte>, flags: AuthDataFlags, attested: Maybe<AttestedCredentialData>,
+        extensions: Maybe<CborValue>,
+    ) -> AuthenticatorData {
+        let mut rp_id_hash: [Byte; 32] = [0_u8; 32];
+        let mut i: Int = 0;
+        while i < 32 { rp_id_hash[i] = raw[i]; i += 1; }
+        let sign_count = ((raw[33] as Int) << 24) | ((raw[34] as Int) << 16)
+                       | ((raw[35] as Int) << 8) | (raw[36] as Int);
+        AuthenticatorData { rp_id_hash, flags, sign_count, attested_credential_data: attested, extensions, raw }
+    }
+
+    public(in core.security.webauthn) fn encode_fields(&self) -> List<Byte> {
+        let mut out: List<Byte> = List.new();
+        let mut i: Int = 0;
+        while i < 32 { out.push(self.rp_id_hash[i]); i = i + 1; }
+        out.push(flags_to_byte(&self.flags));
+        out.push(((self.sign_count >> 24) & 0xFF) as Byte);
+        out.push(((self.sign_count >> 16) & 0xFF) as Byte);
+        out.push(((self.sign_count >>  8) & 0xFF) as Byte);
+        out.push(( self.sign_count        & 0xFF) as Byte);
+
+        if let Maybe.Some(acd) = &self.attested_credential_data {
+            let mut k: Int = 0;
+            while k < 16 { out.push(acd.aaguid[k]); k = k + 1; }
+            let cid_len = acd.credential_id.len();
+            out.push(((cid_len >> 8) & 0xFF) as Byte);
+            out.push((cid_len & 0xFF) as Byte);
+            let mut j: Int = 0;
+            while j < cid_len { out.push(acd.credential_id[j]); j = j + 1; }
+            // COSE_Key — re-encode canonical CBOR.
+            let cose_bytes = encode_canonical(&acd.credential_public_key);
+            let mut m: Int = 0;
+            while m < cose_bytes.len() { out.push(cose_bytes[m]); m = m + 1; }
+        }
+
+        if let Maybe.Some(ext) = &self.extensions {
+            let ext_bytes = encode_canonical(ext);
+            let mut m: Int = 0;
+            while m < ext_bytes.len() { out.push(ext_bytes[m]); m = m + 1; }
+        }
+        out
+    }
+
     public(in core.security.webauthn) fn signed_bytes(&self) -> &[Byte] { self.raw.as_slice() }
     public(in core.security.webauthn) fn relying_party_hash(&self) -> &[Byte; 32] { &self.rp_id_hash }
     public(in core.security.webauthn) fn attested_credential(&self) -> Maybe<&AttestedCredentialData> {
@@ -235,6 +285,12 @@ implement AuthenticatorData {
 }
 
 implement AttestedCredentialData {
+    public(in core.security.webauthn) fn from_parsed(
+        aaguid: [Byte; 16], credential_id: List<Byte>, credential_public_key: CborValue,
+    ) -> AttestedCredentialData {
+        AttestedCredentialData { aaguid, credential_id, credential_public_key }
+    }
+
     public(in core.security.webauthn) fn key_value(&self) -> &CborValue { &self.credential_public_key }
     public(in core.security.webauthn) fn id_bytes(&self) -> &[Byte] { self.credential_id.as_slice() }
 }

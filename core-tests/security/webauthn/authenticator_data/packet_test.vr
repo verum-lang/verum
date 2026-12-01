@@ -1,0 +1,62 @@
+module authenticator_data_packet_test;
+
+mount core.collections.list.List;
+mount core.security.webauthn.authenticator_data.{parse_authenticator_data, encode_authenticator_data};
+mount core.security.webauthn.types.WebAuthnError;
+
+fn prefix(flags: Byte) -> List<Byte> {
+    let mut packet: List<Byte> = [];
+    for i in 0..32 { packet.push(i as Byte); }
+    packet.push(flags);
+    packet.extend_from_slice(&[0xFE_u8, 0xDC_u8, 0xBA_u8, 0x98_u8]);
+    packet
+}
+
+fn canonical_round_trip(packet: &List<Byte>) -> Bool {
+    match parse_authenticator_data(packet.as_slice()) {
+        Result.Err(_) => false,
+        Result.Ok(auth) => {
+            let encoded = encode_authenticator_data(&auth);
+            if encoded.len() != packet.len() { return false; }
+            for i in 0..encoded.len() {
+                if encoded[i] != packet[i] { return false; }
+            }
+            true
+        },
+    }
+}
+
+@test
+fn test_fixed_header_and_extensions() {
+    assert(canonical_round_trip(&prefix(0x01_u8)));
+    let mut extended = prefix(0x81_u8);
+    extended.extend_from_slice(&[0xA1_u8, 0x63_u8, 0x65_u8, 0x78_u8, 0x74_u8, 0xF5_u8]);
+    assert(canonical_round_trip(&extended));
+}
+
+@test
+fn test_credential_key_followed_by_extensions() {
+    let mut packet = prefix(0xC5_u8);
+    for i in 0..16 { packet.push(i as Byte); }
+    packet.extend_from_slice(&[0_u8, 2_u8, 0xAB_u8, 0xCD_u8]);
+    // COSE OKP key with Ed25519 algorithm, curve and 32-byte public key.
+    packet.extend_from_slice(&[0xA4_u8, 1_u8, 1_u8, 3_u8, 0x27_u8, 0x20_u8, 6_u8, 0x21_u8, 0x58_u8, 32_u8]);
+    for i in 0..32 { packet.push(i as Byte); }
+    packet.extend_from_slice(&[0xA1_u8, 0x63_u8, 0x65_u8, 0x78_u8, 0x74_u8, 0xF5_u8]);
+    assert(canonical_round_trip(&packet));
+}
+
+@test
+fn test_flags_must_match_the_payload() {
+    let mut trailing = prefix(0x01_u8);
+    trailing.push(0xA0_u8);
+    assert(parse_authenticator_data(trailing.as_slice()) is Result.Err(_));
+    let mut extended = prefix(0x81_u8);
+    assert(parse_authenticator_data(extended.as_slice()) is Result.Err(_));
+    extended.push(0x80_u8);
+    assert(parse_authenticator_data(extended.as_slice()) is Result.Err(_));
+    let mut missing_key = prefix(0x41_u8);
+    for i in 0..16 { missing_key.push(i as Byte); }
+    missing_key.extend_from_slice(&[0_u8, 1_u8, 0xAB_u8]);
+    assert(parse_authenticator_data(missing_key.as_slice()) is Result.Err(WebAuthnError.TruncatedAttestedCredentialData));
+}

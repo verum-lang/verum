@@ -331,10 +331,16 @@ fn write_head(out: &mut List<Byte>, major: UInt8, len: UInt64) {
 // =============================================================================
 
 public fn decode(bytes: &[Byte]) -> Result<CborValue, CborError> {
-    let mut pos: Int = 0;
-    let v = decode_item(bytes, &mut pos, 0)?;
+    let (v, pos) = decode_prefix(bytes)?;
     if pos != bytes.len() { return Result.Err(CborError.TrailingBytes(bytes.len() - pos)); }
     Result.Ok(v)
+}
+
+/// Read one CBOR value and report the exact number of source bytes it consumed.
+public(in core) fn decode_prefix(bytes: &[Byte]) -> Result<(CborValue, Int), CborError> {
+    let mut pos: Int = 0;
+    let value = decode_item(bytes, &mut pos, 0)?;
+    Result.Ok((value, pos))
 }
 
 fn decode_item(bytes: &[Byte], pos: &mut Int, depth: Int) -> Result<CborValue, CborError> {

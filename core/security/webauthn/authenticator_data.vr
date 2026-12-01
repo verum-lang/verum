@@ -24,11 +24,7 @@
 //      var   var   Extensions       (present iff ED flag set):
 //                    canonical CBOR map
 //
-// **Composability.** This module exposes a stateful `BinaryReader`
-// helper to manage the offset; production code uses
-// `parse_authenticator_data(bytes)` which is the single named entry
-// point. Encoding (for tests + RP-side authenticator emulation)
-// goes through `encode_authenticator_data(auth)`.
+// The parser retains the original byte sequence used in signatures.
 // =============================================================================
 
 @arch_module(
@@ -50,13 +46,14 @@
 )
 module core.security.webauthn.authenticator_data;
 
-mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
+mount base.{Result, Ok, Err, Maybe, Some, None, Text};
 mount collections.List;
-mount core.encoding.cbor.{CborValue, decode, encode, encode_canonical};
+mount core.encoding.cbor.{CborValue, decode, decode_prefix};
+mount core.hash.crypto.sha256.Sha256;
 mount core.security.webauthn.types.{
-    AuthenticatorData, AttestedCredentialData, AuthDataFlags,
-    parse_flags, flags_to_byte,
-    WebAuthnError, MIN_AUTH_DATA_BYTES, AAGUID_BYTES, RP_ID_HASH_BYTES,
+    AuthenticatorData, AttestedCredentialData,
+    parse_flags,
+    WebAuthnError, MIN_AUTH_DATA_BYTES, AAGUID_BYTES,
     CREDENTIAL_ID_MAX_BYTES,
 };
 
@@ -72,95 +69,43 @@ pub fn parse_authenticator_data(bytes: &[Byte]) -> Result<AuthenticatorData, Web
         return Result.Err(WebAuthnError.TruncatedAuthData);
     }
 
-    // Fixed prefix.
-    let mut rp_id_hash: [Byte; 32] = [0_u8; 32];
-    let mut i: Int = 0;
-    while i < 32 { rp_id_hash[i] = bytes[i]; i = i + 1; }
-
-    let flags_byte = bytes[32];
-    let flags = parse_flags(flags_byte);
-
-    let sign_count =
-        ((bytes[33] as Int) << 24)
-      | ((bytes[34] as Int) << 16)
-      | ((bytes[35] as Int) <<  8)
-      |  (bytes[36] as Int);
-
-    let mut offset: Int = 37;
+    let flags = parse_flags(bytes[32]);
+    let mut offset: Int = MIN_AUTH_DATA_BYTES;
 
     // Optional AttestedCredentialData.
-    let attested = if flags.attested_credential_data {
+    let attested = if flags.includes_attested_data() {
         let (acd, new_offset) = parse_attested_credential_data(bytes, offset)?;
         offset = new_offset;
         Maybe.Some(acd)
     } else { Maybe.None };
 
     // Optional Extensions (CBOR map at offset).
-    let extensions = if flags.extension_data {
+    let extensions = if flags.includes_extensions() {
         if offset >= bytes.len() {
             return Result.Err(WebAuthnError.TruncatedAuthData);
         }
-        // CBOR may be longer than we expect — decode consumes its
-        // own slice. We pass the remaining bytes; the cbor decoder
-        // returns the full value.
-        let remaining: List<Byte> = {
-            let mut buf: List<Byte> = List.with_capacity(bytes.len() - offset);
-            let mut k: Int = offset;
-            while k < bytes.len() { buf.push(bytes[k]); k = k + 1; }
-            buf
+        let value = match decode(&bytes[offset..]) {
+            Result.Ok(item) => item,
+            Result.Err(e) => return Result.Err(WebAuthnError.InvalidCbor(f"extensions: {e}")),
         };
-        let value = encoding.cbor.decode(remaining.as_slice())
-            .map_err(|e| WebAuthnError.InvalidCbor(f"extensions: {e}"))?;
+        if !(value is CborValue.CborMap(_)) {
+            return Result.Err(WebAuthnError.InvalidCbor("extensions must be a CBOR map"));
+        }
         Maybe.Some(value)
-    } else { Maybe.None };
+    } else {
+        if offset != bytes.len() {
+            return Result.Err(WebAuthnError.InvalidCbor("unexpected bytes after authenticator data"));
+        }
+        Maybe.None
+    };
 
-    // Preserve the raw bytes — signature input depends on them.
-    let mut raw_buf: List<Byte> = List.with_capacity(bytes.len());
-    let mut k: Int = 0;
-    while k < bytes.len() { raw_buf.push(bytes[k]); k = k + 1; }
-
-    Result.Ok(AuthenticatorData {
-        rp_id_hash,
-        flags,
-        sign_count,
-        attested_credential_data: attested,
-        extensions,
-        raw: raw_buf,
-    })
+    Result.Ok(AuthenticatorData.from_parsed(List.from_slice(bytes), flags, attested, extensions))
 }
 
 /// Encode an AuthenticatorData back to bytes. Round-trip-safe with
 /// `parse_authenticator_data` for canonical inputs.
 pub fn encode_authenticator_data(auth: &AuthenticatorData) -> List<Byte> {
-    let mut out: List<Byte> = List.new();
-    let mut i: Int = 0;
-    while i < 32 { out.push(auth.rp_id_hash[i]); i = i + 1; }
-    out.push(flags_to_byte(&auth.flags));
-    out.push(((auth.sign_count >> 24) & 0xFF) as Byte);
-    out.push(((auth.sign_count >> 16) & 0xFF) as Byte);
-    out.push(((auth.sign_count >>  8) & 0xFF) as Byte);
-    out.push(( auth.sign_count        & 0xFF) as Byte);
-
-    if let Maybe.Some(acd) = &auth.attested_credential_data {
-        let mut k: Int = 0;
-        while k < 16 { out.push(acd.aaguid[k]); k = k + 1; }
-        let cid_len = acd.credential_id.len();
-        out.push(((cid_len >> 8) & 0xFF) as Byte);
-        out.push((cid_len & 0xFF) as Byte);
-        let mut j: Int = 0;
-        while j < cid_len { out.push(acd.credential_id[j]); j = j + 1; }
-        // COSE_Key — re-encode canonical CBOR.
-        let cose_bytes = encode_canonical(&acd.credential_public_key);
-        let mut m: Int = 0;
-        while m < cose_bytes.len() { out.push(cose_bytes[m]); m = m + 1; }
-    }
-
-    if let Maybe.Some(ext) = &auth.extensions {
-        let ext_bytes = encode_canonical(ext);
-        let mut m: Int = 0;
-        while m < ext_bytes.len() { out.push(ext_bytes[m]); m = m + 1; }
-    }
-    out
+    auth.encode_fields()
 }
 
 // =============================================================================
@@ -171,23 +116,23 @@ fn parse_attested_credential_data(
     bytes: &[Byte],
     start: Int,
 ) -> Result<(AttestedCredentialData, Int), WebAuthnError> {
-    // Need at least: AAGUID(16) + credIdLen(2) + 1 byte of CBOR.
-    if start + 16 + 2 > bytes.len() {
+    let length_offset = start + AAGUID_BYTES;
+    let cred_id_start = length_offset + 2;
+    if cred_id_start > bytes.len() {
         return Result.Err(WebAuthnError.TruncatedAttestedCredentialData);
     }
     let mut aaguid: [Byte; 16] = [0_u8; 16];
     let mut i: Int = 0;
-    while i < 16 { aaguid[i] = bytes[start + i]; i = i + 1; }
+    while i < AAGUID_BYTES { aaguid[i] = bytes[start + i]; i = i + 1; }
 
     let cred_id_len =
-        ((bytes[start + 16] as Int) << 8)
-      |  (bytes[start + 17] as Int);
+        ((bytes[length_offset] as Int) << 8)
+      |  (bytes[length_offset + 1] as Int);
     if cred_id_len < 1 || cred_id_len > CREDENTIAL_ID_MAX_BYTES {
         return Result.Err(WebAuthnError.InvalidCredentialIdLength(cred_id_len));
     }
-    let cred_id_start = start + 18;
     let cose_key_start = cred_id_start + cred_id_len;
-    if cose_key_start > bytes.len() {
+    if cose_key_start >= bytes.len() {
         return Result.Err(WebAuthnError.TruncatedAttestedCredentialData);
     }
     let mut credential_id: List<Byte> = List.with_capacity(cred_id_len);
@@ -197,40 +142,14 @@ fn parse_attested_credential_data(
         j = j + 1;
     }
 
-    // The remainder (from cose_key_start onwards) starts with the
-    // COSE_Key CBOR. We need the COSE_Key's exact length to advance
-    // the offset past it; the easiest way is to decode it (which
-    // tracks length internally), then re-encode canonical to get
-    // the consumed-byte count.
-    let remaining: List<Byte> = {
-        let mut buf: List<Byte> = List.with_capacity(bytes.len() - cose_key_start);
-        let mut k: Int = cose_key_start;
-        while k < bytes.len() { buf.push(bytes[k]); k = k + 1; }
-        buf
+    let (key, consumed) = match decode_prefix(&bytes[cose_key_start..]) {
+        Result.Ok(item) => item,
+        Result.Err(e) => return Result.Err(WebAuthnError.InvalidCbor(f"COSE_Key: {e}")),
     };
-    let (credential_public_key, cose_key_byte_len) = decode_cose_consume_length(&remaining)?;
-
-    let acd = AttestedCredentialData {
-        aaguid,
-        credential_id,
-        credential_public_key,
-    };
-    Result.Ok((acd, cose_key_start + cose_key_byte_len))
-}
-
-/// Decode CBOR from the start of a buffer, return the value + the
-/// number of bytes consumed. Required because AttestedCredentialData
-/// is followed by optional Extensions — we need to know where the
-/// COSE_Key ends.
-fn decode_cose_consume_length(bytes: &List<Byte>) -> Result<(CborValue, Int), WebAuthnError> {
-    let value = encoding.cbor.decode(bytes.as_slice())
-        .map_err(|e| WebAuthnError.InvalidCbor(f"COSE_Key: {e}"))?;
-    // Re-encode in canonical CBOR — the byte count of the canonical
-    // re-encoding equals the byte count of the original IFF the
-    // input was already canonical (which authenticators MUST produce
-    // per WebAuthn §6.5.4).
-    let canonical = encode_canonical(&value);
-    Result.Ok((value, canonical.len()))
+    if !(key is CborValue.CborMap(_)) {
+        return Result.Err(WebAuthnError.InvalidCbor("COSE_Key must be a CBOR map"));
+    }
+    Result.Ok((AttestedCredentialData.from_parsed(aaguid, credential_id, key), cose_key_start + consumed))
 }
 
 // =============================================================================
@@ -240,7 +159,7 @@ fn decode_cose_consume_length(bytes: &List<Byte>) -> Result<(CborValue, Int), We
 /// SHA-256 of the RP ID UTF-8 bytes — matches what authenticators
 /// embed into authData[0..32].
 pub fn hash_rp_id(rp_id: &Text) -> [Byte; 32] {
-    hash.crypto.sha256.Sha256.digest(rp_id.as_bytes())
+    Sha256.digest(rp_id.as_bytes())
 }
 
 // =============================================================================
