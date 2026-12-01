@@ -1,0 +1,22 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+
+module linalg_matrix_difference;
+mount core.math.linalg.Matrix;
+
+fn probe_difference() -> Int {
+    let left: Matrix<Int> = Matrix.from_data([4, -2, 6, 8, 1, 0], 2, 3);
+    let right: Matrix<Int> = Matrix.from_data([3, -7, 9, 8, -4, 2], 2, 3);
+    let result = left.sub(&right);
+    assert(result.rows() == 2 && result.cols() == 3);
+    assert(result.get(0, 0) == 1 && result.get(0, 1) == 5 && result.get(0, 2) == -3);
+    assert(result.get(1, 0) == 0 && result.get(1, 1) == 5 && result.get(1, 2) == -2);
+    assert(left.get(0, 0) == 4 && right.get(0, 1) == -7);
+    let empty: Matrix<Int> = Matrix.from_data([], 2147483647, 0);
+    let diff = empty.sub(&empty);
+    assert(diff.rows() == 2147483647 && diff.cols() == 0);
+    1
+}
+
+fn main() { assert(probe_difference() == 1); }

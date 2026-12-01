@@ -585,13 +585,11 @@ implement<T: Ring> Matrix<T> {
     // Element-wise subtraction
     public fn sub(&self, other: &Matrix<T>) -> Matrix<T> {
         assert(self.rows == other.rows && self.cols == other.cols, "dimension mismatch");
-        let mut result = Matrix.zeros(self.rows, self.cols);
-        for i in 0..self.rows {
-            for j in 0..self.cols {
-                result.set(i, j, self.get(i, j) - other.get(i, j));
-            }
+        let mut data: List<T> = List.with_capacity(self.data.len());
+        for i in 0..self.data.len() {
+            data.push(self.data[i] - other.data[i]);
         }
-        result
+        Matrix.from_data(data, self.rows, self.cols)
     }
 }
 
