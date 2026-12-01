@@ -262,8 +262,7 @@ const STATE_CANCELLED: Int = 2;
 
 // Detach a whole observer queue before invoking any user callback.
 fn drain_observers<T>(queue: &Mutex<List<T>>) -> List<T> {
-    let mut guard = queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    replace(&mut *guard, List.new())
+    queue.replace_recover(List.new())
 }
 
 implement CancellationFlag {
@@ -284,7 +283,7 @@ implement CancellationFlag {
     }
 
     public fn reason(&self) -> Maybe<CancelReason> {
-        let guard = self.reason.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self.reason.lock_recover();
         match &*guard {
             Maybe.Some(r) => Maybe.Some(r.clone()),
             Maybe.None => Maybe.None,
@@ -297,7 +296,7 @@ implement CancellationFlag {
     public fn cancel_with(&self, r: CancelReason) -> Bool {
         if self.is_cancelled() { return false; }
         {
-            let mut reason = self.reason.lock().unwrap_or_else(|p| p.into_inner());
+            let mut reason = self.reason.lock_recover();
             if self.is_cancelled() { return false; }
             *reason = Maybe.Some(r);
             // Registration rechecks under its queue lock. Publish before
@@ -340,7 +339,7 @@ implement CancellationFlag {
         }
 
         if previous_id != 0 {
-            let wg = self.waiters.lock().unwrap_or_else(|p| p.into_inner());
+            let wg = self.waiters.lock_recover();
             for i in range(0, wg.len()) {
                 if wg[i].id == previous_id && wg[i].waker.will_wake(waker) {
                     return previous_id;
@@ -349,7 +348,7 @@ implement CancellationFlag {
         }
 
         let replacement = waker.clone();
-        let mut wg = self.waiters.lock().unwrap_or_else(|p| p.into_inner());
+        let mut wg = self.waiters.lock_recover();
         // Re-check under lock: avoid lost-wake race with concurrent cancel.
         if self.is_cancelled() {
             drop(wg);
@@ -376,7 +375,7 @@ implement CancellationFlag {
 
     fn deregister_waiter(&self, id: RegistrationId) {
         if id == 0 { return; }
-        let mut wg = self.waiters.lock().unwrap_or_else(|p| p.into_inner());
+        let mut wg = self.waiters.lock_recover();
         for index in range(0, wg.len()) {
             if wg[index].id == id {
                 let removed: WaiterEntry = wg.remove(index);
@@ -393,7 +392,7 @@ implement CancellationFlag {
             return 0;
         }
         let id = self.next_id.fetch_add(1, MemoryOrdering.Relaxed);
-        let mut cg = self.callbacks.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cg = self.callbacks.lock_recover();
         if self.is_cancelled() {
             drop(cg);
             cb();
@@ -405,7 +404,7 @@ implement CancellationFlag {
 
     fn deregister_callback(&self, id: RegistrationId) {
         if id == 0 { return; }
-        let mut cg = self.callbacks.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cg = self.callbacks.lock_recover();
         cg.retain(|c| c.id != id);
     }
 
@@ -417,7 +416,7 @@ implement CancellationFlag {
             }
             return;
         }
-        let mut cg = self.children.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cg = self.children.lock_recover();
         // Re-check under lock.
         if self.is_cancelled() {
             drop(cg);
@@ -500,8 +499,9 @@ implement CancellationToken {
     /// Returns a Registration RAII-guard; drop deregisters.
     /// If already cancelled, the callback fires immediately (synchronously).
     public fn register(&self, callback: fn()) -> Registration {
-        let id = self.inner.register_callback(callback);
-        Registration { flag: self.inner.clone(), id: id }
+        let flag = self.inner.clone();
+        let id = self.inner.get().register_callback(callback);
+        Registration { flag, id }
     }
 
     /// Create an awaitable future that completes when this token is cancelled.
@@ -516,18 +516,18 @@ implement CancellationToken {
     /// Create a child source whose token is cancelled when this token is cancelled
     /// (and can independently be cancelled without affecting this parent).
     public fn child_source(&self) -> CancellationTokenSource {
-        let src = CancellationTokenSource.new();
-        self.inner.attach_child(src.token.inner.downgrade());
-        src
+        let (source, child) = CancellationTokenSource.new_link_target();
+        self.inner.get().attach_child(child);
+        source
     }
 
     /// Create a linked token that is cancelled when any of the inputs fires.
     /// The returned token shares no state with inputs beyond the propagation
     /// direction (input → returned).
     public fn combine(tokens: &[CancellationToken]) -> CancellationToken {
-        let combined = CancellationTokenSource.new();
+        let (combined, child) = CancellationTokenSource.new_link_target();
         for t in tokens {
-            t.inner.attach_child(combined.token.inner.downgrade());
+            t.inner.get().attach_child(child.clone());
         }
         // Return the observer token; combined source is dropped here,
         // but parent→child linkage keeps the flag alive through the
@@ -543,10 +543,14 @@ implement CancellationToken {
         CancellationToken.with_deadline(Instant.now() + duration)
     }
 
+    fn new_pair() -> (CancellationToken, CancellationToken) {
+        let inner = Shared.new(CancellationFlag.new());
+        (CancellationToken { inner: inner }, CancellationToken { inner: inner })
+    }
+
     /// Convenience: create a token that auto-cancels at an absolute deadline.
     public fn with_deadline(deadline: Instant) -> CancellationToken {
-        let scheduled = CancellationToken.new();
-        let token = scheduled.clone();
+        let (token, scheduled) = CancellationToken.new_pair();
         if Instant.now() >= deadline {
             scheduled.cancel_with(CancelReason.Timeout { deadline });
         } else {
@@ -666,6 +670,12 @@ implement CancellationTokenSource {
     /// Create a new Source with its root Token.
     public fn new() -> CancellationTokenSource {
         CancellationTokenSource { token: CancellationToken.new() }
+    }
+
+    fn new_link_target() -> (CancellationTokenSource, Weak<CancellationFlag>) {
+        let inner = Shared.new(CancellationFlag.new());
+        let child = inner.downgrade();
+        (CancellationTokenSource { token: CancellationToken { inner: inner } }, child)
     }
 
     /// Create a Source linked to a parent — when the parent token fires,

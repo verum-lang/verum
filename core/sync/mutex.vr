@@ -73,6 +73,15 @@ implement<T> Mutex<T> {
         MutexGuard { mutex: self }
     }
 
+    /// Exchange the protected value, including when a previous holder marked the mutex poisoned.
+    public(in core) fn replace_recover(&self, value: T) -> T {
+        let guard = self.lock_recover();
+        // SAFETY: this guard holds this mutex until the complete value is exchanged.
+        let old = unsafe { core.base.memory.replace(&mut *(&self.data as *const T as *mut T), value) };
+        drop(guard);
+        old
+    }
+
     // Try to acquire lock without blocking.
     // Returns Maybe.None if lock is held by another thread.
     public fn try_lock(&self) -> TryLockResult<MutexGuard<T>> {
