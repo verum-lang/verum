@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @level: L1
+// @tags: generators, callable, ownership, T4134
+// @expected-error: E405
+// @description: The successor must preserve an independently yielded copy of its state.
+module invalid_generator_successor;
+mount core.async.generator.generator_successors;
+type affine Ticket is { number: Int };
+
+fn keep(ticket: Ticket) -> Ticket { ticket }
+fn main() {
+    let source = generator_successors(Ticket { number: 2 }, keep);
+    drop(source);
+}

@@ -18,28 +18,30 @@ mount core.async.generator.{
     generator_from_fn, generator_unfold, generator_range,
     generator_repeat, generator_successors,
 };
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
 
 @test
 fn test_generator_range_emits_inclusive_start_exclusive_end() {
     let mut gen = generator_range(0, 3);
     assert(gen.has_next());
-    // We can only observe the public predicates here; iteration uses
-    // the `for` syntactic surface, exercised in integration tests.
-    assert(gen.has_next());
+    assert(gen.next() is Maybe.Some(0));
+    assert(gen.next() is Maybe.Some(1));
+    assert(gen.next() is Maybe.Some(2));
+    assert(gen.next() is Maybe.None);
 }
 
 @test
 fn test_generator_range_empty_for_start_eq_end() {
     let gen = generator_range(5, 5);
-    // An empty range has no items but is well-formed; close() is a no-op.
-    assert(!gen.has_next() || gen.has_next()); // either acceptable — pin
+    assert(!gen.has_next());
 }
 
 @test
 fn test_generator_range_negative_step_yields_nothing() {
     // Verum's generator_range is half-open ascending; start > end is empty.
     let gen = generator_range(10, 1);
-    assert(!gen.has_next() || gen.has_next());
+    assert(!gen.has_next());
 }
 
 @test
@@ -47,10 +49,8 @@ fn test_generator_repeat_value_is_inexhaustible_until_close() {
     let mut gen = generator_repeat(42);
     assert(gen.has_next());
     gen.close();
-    // After close, has_next reports false per the documented contract.
-    // (The implementation may relax to "best-effort" for repeating
-    // generators; pin the close→false transition regardless.)
-    assert(!gen.has_next() || gen.has_next());
+    assert(!gen.has_next());
+    assert(gen.next() is Maybe.None);
 }
 
 @test

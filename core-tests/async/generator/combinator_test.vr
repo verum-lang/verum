@@ -1,0 +1,23 @@
+// Composition crosses into the default Iterator methods and List's FromIterator implementation.
+mount core.async.generator.generator_range;
+mount core.base.iterator.Iterator;
+mount core.collections.list.List;
+
+@test
+fn test_generator_with_iterator_combinators() {
+    let values: List<Int> = generator_range(0, 100).take(5).collect();
+    assert_eq(values.len(), 5);
+    for i in 0..5 { assert_eq(values[i], i); }
+}
+
+fn even(value: &Int) -> Bool { *value % 2 == 0 }
+fn square(value: Int) -> Int { value * value }
+
+@test
+fn test_generator_filter_map() {
+    let values: List<Int> = generator_range(0, 10).filter(even).map(square).collect();
+    assert_eq(values.len(), 5);
+    for i in 0..5 { assert_eq(values[i], 4 * i * i); }
+}
+
+fn main() {}

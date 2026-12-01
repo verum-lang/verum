@@ -1,0 +1,174 @@
+// @test: run
+// @tier: 0
+// @level: L1
+// @tags: generators, iterator, stream, ownership, T4134
+// @description: Independent sequences, terminal polling, callback state and early release.
+// @expected-exit: 0
+module generator_adapters;
+
+mount core.async.generator.{
+    Generator, AsyncGenerator, generator_from_fn, generator_range,
+    generator_repeat, generator_successors, generator_unfold,
+};
+mount core.async.poll.Poll;
+mount core.async.stream.Stream;
+mount core.async.waker.{Context, noop_waker};
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.memory.Shared;
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
+
+fn probe_ranges() -> Int {
+    let mut left = generator_range(3, 5);
+    let mut right = generator_range(-2, 0);
+    if !(left.next() is Maybe.Some(3)) || !(right.next() is Maybe.Some(-2)) { return 2; }
+    let (lower, upper) = left.size_hint();
+    if lower != 1 || !(upper is Maybe.Some(1)) { return 3; }
+    if !(left.next() is Maybe.Some(4)) || !(right.next() is Maybe.Some(-1)) { return 4; }
+    if !(left.next() is Maybe.None) || !(left.next() is Maybe.None) || right.has_next() { return 5; }
+    let mut stopped = generator_range(4, 9);
+    stopped.close();
+    if stopped.has_next() || !(stopped.next() is Maybe.None) { return 6; }
+    if generator_range(5, 5).has_next() || generator_range(7, 5).has_next() { return 7; }
+    let wide = generator_range(Int.MIN, Int.MAX);
+    let (minimum, maximum) = wide.size_hint();
+    if minimum == Int.MAX && (maximum is Maybe.None) { 1 } else { 8 }
+}
+
+fn probe_repeat() -> Int {
+    let mut left = generator_repeat(5);
+    let mut right = generator_repeat(8);
+    if !(left.next() is Maybe.Some(5)) || !(right.next() is Maybe.Some(8)) { return 2; }
+    if !(left.next() is Maybe.Some(5)) { return 3; }
+    left.close();
+    left.close();
+    let (lower, upper) = left.size_hint();
+    if left.has_next() || lower != 0 || !(upper is Maybe.Some(0)) { return 4; }
+    if (left.next() is Maybe.None) && (right.next() is Maybe.Some(8)) { 1 } else { 5 }
+}
+
+fn probe_release_seed() -> Int {
+    let owner = Shared.new(9);
+    let start = owner.strong_count();
+    let mut repeated = generator_repeat(owner.clone());
+    if owner.strong_count() != start + 1 { return 2; }
+    repeated.close();
+    if owner.strong_count() != start { return 3; }
+    repeated.close();
+    drop(repeated);
+    if owner.strong_count() == start { 1 } else { 4 }
+}
+
+fn double(value: Int) -> Int { value * 2 }
+
+fn fibonacci(state: (Int, Int)) -> (Int, (Int, Int)) {
+    let (a, b) = state;
+    (a, (b, a + b))
+}
+
+type affine Ticket is { position: Int };
+
+fn next_owned(state: Ticket) -> (Int, Ticket) {
+    let position = state.position;
+    (position, Ticket { position: position + 1 })
+}
+
+fn probe_transitions() -> Int {
+    let mut digits = 0;
+    for value in generator_successors(1, double) {
+        digits = digits * 10 + value;
+        if value == 8 { break; }
+    }
+    if digits != 1248 { return 2; }
+    let mut count = 0;
+    let mut fibs = 0;
+    for value in generator_unfold((0, 1), fibonacci) {
+        fibs = 10 * fibs + value;
+        count = count + 1;
+        if count == 6 { break; }
+    }
+    if fibs != 11235 { return 3; }
+    let mut total = 0;
+    for value in generator_unfold(Ticket { position: 40 }, next_owned) {
+        total = total + value;
+        if value == 42 { break; }
+    }
+    if total == 123 { 1 } else { 4 }
+}
+
+fn probe_concrete_callback() -> Int {
+    let calls = Shared.new(AtomicInt.new(0));
+    let owned = calls.clone();
+    let stream = generator_from_fn(move || {
+        let n = owned.fetch_add(1, MemoryOrdering.AcqRel) + 1;
+        if n <= 3 { Maybe.Some(n) } else { Maybe.None }
+    });
+    let mut digits = 0;
+    for n in stream { digits = 10 * digits + n; }
+    if digits == 123 && calls.load(MemoryOrdering.Acquire) == 4 { 1 } else { 2 }
+}
+
+fn probe_close_state() -> Int {
+    let calls = Shared.new(AtomicInt.new(0));
+    let observer = calls.clone();
+    let mut source = generator_unfold(11, move |state: Int| {
+        let n = observer.fetch_add(1, MemoryOrdering.AcqRel);
+        (n, state + 1)
+    });
+    let initial_callback = calls.strong_count();
+    let mut closes = 0;
+    while closes < 2 {
+        source.close();
+        if calls.strong_count() != initial_callback - 1 { return 3; }
+        closes = closes + 1;
+    }
+    if calls.load(MemoryOrdering.Acquire) == 0 { 1 } else { 4 }
+}
+
+fn probe_generator() -> Int {
+    let calls = Shared.new(AtomicInt.new(0));
+    let owned = calls.clone();
+    let source = Generator.from_fn(move || {
+        let n = owned.fetch_add(1, MemoryOrdering.AcqRel);
+        if n < 3 { Maybe.Some(n + 4) } else { Maybe.None }
+    });
+    let mut digits = 0;
+    for n in source { digits = 10 * digits + n; }
+    if digits == 456 && calls.load(MemoryOrdering.Acquire) == 4 { 1 } else { 2 }
+}
+
+fn probe_async_generator() -> Int {
+    let calls = Shared.new(AtomicInt.new(0));
+    let owned = calls.clone();
+    let mut source = AsyncGenerator.from_fn(move |cx: &mut Context| -> Poll<Maybe<Int>> {
+        let n = owned.fetch_add(1, MemoryOrdering.AcqRel);
+        if n == 0 { return Poll.Pending; }
+        if n <= 2 { return Poll.Ready(Maybe.Some(n * 7)); }
+        Poll.Ready(Maybe.None)
+    });
+    let retained = calls.strong_count();
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    let mut progress = 0;
+    let mut sum = 0;
+    let mut finished = 0;
+    while finished < 2 {
+        match source.poll_next(&mut cx) {
+            Poll.Pending => { if progress != 0 { return 2; } progress = progress + 1; },
+            Poll.Ready(Maybe.Some(item)) => { progress = progress + 1; sum = sum + item; },
+            Poll.Ready(Maybe.None) => {
+                if calls.strong_count() != retained - 1 { return 5; }
+                finished = finished + 1;
+            },
+        }
+        if progress > 3 { return 3; }
+    }
+    if progress == 3 && sum == 21 && calls.load(MemoryOrdering.Acquire) == 4 { 1 } else { 4 }
+}
+
+fn main() -> Int {
+    if probe_ranges() != 1 || probe_repeat() != 1 || probe_release_seed() != 1 { return 1; }
+    if probe_transitions() != 1 || probe_concrete_callback() != 1 || probe_close_state() != 1 { return 1; }
+    if probe_generator() != 1 || probe_async_generator() != 1 { return 1; }
+    0
+}

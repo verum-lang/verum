@@ -7,6 +7,8 @@
 mount core.async.generator.{
     generator_range, generator_repeat, generator_successors, generator_from_fn,
 };
+mount core.base.memory.Shared;
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
 
 @test
 fn integration_range_and_repeat_compose_via_close() {
@@ -16,29 +18,36 @@ fn integration_range_and_repeat_compose_via_close() {
     assert(r.has_next());
     assert(p.has_next());
     p.close();
-    // Range remains live; repeat is closed.
+    assert(!p.has_next());
     assert(r.has_next());
 }
 
 @test
 fn integration_successors_powers_of_two() {
     // 1 → 2 → 4 → 8 ...
-    let mut g = generator_successors(1, |x| x * 2);
-    assert(g.has_next());
+    let g = generator_successors(1, |x| x * 2);
+    let mut digits = 0;
+    for n in g {
+        digits = digits * 10 + n;
+        if n == 8 { break; }
+    }
+    assert_eq(digits, 1248);
 }
 
 @test
 fn integration_from_fn_finite_producer() {
     // generator_from_fn(|| Maybe<T>) — Maybe.None terminates.
-    let mut produced = 0;
-    let _ = generator_from_fn(|| {
-        produced = produced + 1;
-        if produced > 3 { Maybe.None } else { Maybe.Some(produced) }
+    let calls = Shared.new(AtomicInt.new(0));
+    let observer = calls.clone();
+    let source = generator_from_fn(move || {
+        let n = observer.fetch_add(1, MemoryOrdering.AcqRel) + 1;
+        if n > 3 { Maybe.None } else { Maybe.Some(n) }
     });
-    // We can't easily drive iteration here without `for`; pin
-    // that construction itself doesn't panic and the function
-    // hasn't run yet (lazy).
-    assert(produced == 0);
+    assert_eq(calls.load(MemoryOrdering.Acquire), 0);
+    let mut digits = 0;
+    for n in source { digits = digits * 10 + n; }
+    assert_eq(digits, 123);
+    assert_eq(calls.load(MemoryOrdering.Acquire), 4);
 }
 
 fn main() {}

@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @level: L1
+// @tags: generators, callable, ownership, T4134
+// @expected-error: E400
+// @description: The synchronous iterator accepts a callback that returns its item directly.
+module invalid_generator_callback;
+mount core.async.generator.Generator;
+mount core.base.maybe.Maybe;
+async fn asynchronous() -> Maybe<Int> { Maybe.Some(4) }
+fn main() {
+    let source = Generator.from_fn(asynchronous);
+    drop(source);
+}

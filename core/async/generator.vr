@@ -1,66 +1,4 @@
-// =============================================================================
-// generator.vr - Generator (Coroutine-based Iterators)
-// =============================================================================
-// Layer: 4 (Async)
-// Dependencies: core, async/poll, async/waker, async/future, async/stream
-// =============================================================================
-//
-
-// Generators are functions that can yield multiple values lazily.
-// They are declared with `fn*` syntax and use `yield` to produce values.
-//
-
-// # Sync Generators
-//
-
-// A sync generator implements Iterator, producing values on demand:
-//
-
-// ```verum
-// fn* range(start: Int, end: Int) -> Int {
-//  let mut i = start;
-//  while i < end {
-//  yield i;
-//  i = i + 1;
-//  }
-// }
-//
-
-// for x in range(0, 5) {
-//  print(f"{x}"); // 0, 1, 2, 3, 4
-// }
-// ```
-//
-
-// # Async Generators
-//
-
-// An async generator implements Stream, producing values asynchronously:
-//
-
-// ```verum
-// async fn* fetch_pages(urls: List<Text>) -> Text {
-//  for url in urls {
-//  let page = fetch(url).await;
-//  yield page;
-//  }
-// }
-// ```
-//
-
-// # Generator Comprehensions
-//
-
-// Shorthand for simple generators:
-//
-
-// ```verum
-// let squares = gen { x * x for x in 0..10 };
-// ```
-//
-
-// =============================================================================
-
+// Stateful iterator and stream constructors.
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
     stratum: MsfsStratum.LCls,
@@ -68,622 +6,224 @@
 )
 module core.async.generator;
 
-mount collections.*;
-mount super.poll.*;
-mount super.waker.*;
-mount super.future.*;
-mount super.stream.*;
+mount core.async.poll.Poll;
+mount core.async.stream.Stream;
+mount core.async.waker.Context;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.protocols.{Clone, Copy};
+mount core.intrinsics.memory.replace;
 
-// =============================================================================
-// Generator<T> - Sync Generator (Iterator)
-// =============================================================================
-
-/// A generator that lazily produces a sequence of values.
-///
-
-/// Created by calling a generator function (declared with `fn*`).
-/// The generator runs on a separate thread and communicates via
-/// futex-based synchronization.
-///
-
-/// Implements Iterator so it can be used in `for` loops and with
-/// all iterator combinators.
-///
-
-/// # Lifecycle
-///
-
-/// 1. Created: Generator function called, thread spawned but paused
-/// 2. Running: `next()` resumes the generator body
-/// 3. Yielded: `yield value` pauses and returns `Maybe.Some(value)`
-/// 4. Completed: Generator body returns, `next()` returns `Maybe.None`
-///
-
-/// # Memory Management
-///
-
-/// Generators are automatically closed when dropped. The underlying
-/// thread is joined and all resources freed.
-public type Generator<T> is {
-    /// Opaque handle to the C runtime VerumGenerator.
-    handle: Int,
-    /// Whether the generator has completed.
-    done: Bool,
-};
-
-// =============================================================================
-// Runtime intrinsic stubs (#119 audit / #120 follow-up)
-// =============================================================================
-//
-// The `__gen_*_raw` symbols below are placeholders for the
-// coroutine runtime that powers `Generator<T>` / `AsyncGenerator<T>`.
-// The runtime is a forward-looking feature — the actual C-side
-// implementation isn't shipped yet (see TODO in this file's
-// header). Pre-fix the call sites referenced these symbols
-// directly without any definition, so the strict-codegen audit
-// (commit 1f537e3f) flagged six methods as bug-class
-// `undefined function` skips.
-//
-// Pragmatic stub: define the symbols as Verum-language fns that
-// return safe defaults (`has_next → false`, `close/yield → 0`).
-// The semantics is "generators always behave as already-completed";
-// callers iterating a Generator get zero items rather than a
-// runtime panic. Real coroutine support replaces these stubs when
-// the C runtime lands.
-//
-// Each stub is annotated `@stub_runtime` so a future linter pass
-// can flag any caller that depends on real generator semantics.
-
-@stub_runtime
-fn __gen_has_next_raw(_handle: Int) -> Int { 0 }
-
-@stub_runtime
-fn __gen_close_raw(_handle: Int) -> Int { 0 }
-
-@stub_runtime
-fn __gen_next_raw(_handle: Int) -> Int { 0 }
+/// A synchronous generator with an owned callback. Its first None ends the sequence.
+public type Generator<T> is { produce: Maybe<fn() -> Maybe<T>> };
 
 implement<T> Generator<T> {
-    /// Check if the generator has more values.
-    ///
-
-    /// Returns `true` if calling `next()` may produce a value.
-    /// Returns `false` if the generator has completed.
-    public fn has_next(&self) -> Bool {
-        if self.done {
-            return false;
-        }
-        __gen_has_next_raw(self.handle) != 0
+    public fn from_fn(produce: fn() -> Maybe<T>) -> Generator<T> {
+        Generator { produce: Maybe.Some(produce) }
     }
 
-    /// Close the generator early, releasing all resources.
-    ///
+    /// The callback can still be polled.
+    public fn has_next(&self) -> Bool { self.produce.is_some() }
 
-    /// After closing, `next()` will always return `Maybe.None`.
-    /// This is called automatically when the generator is dropped.
-    public fn close(&mut self) {
-        if self.handle != 0 && !self.done {
-            __gen_close_raw(self.handle);
-            self.done = true;
-        }
-    }
+    /// Release the callback and its captures. Repeated closes have no effect.
+    public fn close(&mut self) { drop(self.produce.take()); }
 }
 
-/// Iterator implementation for Generator<T>.
-///
-
-/// This allows generators to be used in `for` loops:
-///
-
-/// ```verum
-/// fn* fibonacci() -> Int {
-///  let mut a = 0;
-///  let mut b = 1;
-///  loop {
-///  yield a;
-///  let tmp = a + b;
-///  a = b;
-///  b = tmp;
-///  }
-/// }
-///
-
-/// for fib in fibonacci().take(10) {
-///  print(f"{fib}");
-/// }
-/// ```
 implement<T> Iterator for Generator<T> {
     type Item = T;
-
-    fn next(&mut self) -> Maybe<T> {
-        if self.done {
-            return Maybe.None;
-        }
-        if __gen_has_next_raw(self.handle) == 0 {
-            self.done = true;
-            return Maybe.None;
-        }
-        let value = __gen_next_raw(self.handle);
-        // Check if generator completed during this call
-        if __gen_has_next_raw(self.handle) == 0 {
-            self.done = true;
-        }
-        Maybe.Some(value as T)
-    }
-
-    fn size_hint(&self) -> (Int, Maybe<Int>) {
-        // Generators have unknown length
-        (0, Maybe.None)
-    }
+    fn next(&mut self) -> Maybe<T> { next_fn(&mut self.produce) }
 }
 
-/// Drop implementation - automatically closes the generator.
-implement<T> Drop for Generator<T> {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-// =============================================================================
-// AsyncGenerator<T> - Async Generator (Stream)
-// =============================================================================
-
-/// An async generator that produces values asynchronously.
-///
-
-/// Created by calling an async generator function (`async fn*`).
-/// Implements Stream, so it works with all stream combinators.
-///
-
-/// # Example
-///
-
-/// ```verum
-/// async fn* ticker(interval_ms: Int) -> Int {
-///  let mut count = 0;
-///  loop {
-///  async_sleep_ms(interval_ms).await;
-///  count = count + 1;
-///  yield count;
-///  }
-/// }
-///
-
-/// let stream = ticker(100).take(5);
-/// for await tick in stream {
-///  print(f"tick {tick}");
-/// }
-/// ```
+/// A stream with an owned poll callback. Pending leaves the callback active.
 public type AsyncGenerator<T> is {
-    /// Opaque handle to the C runtime VerumGenerator.
-    handle: Int,
-    /// Whether the generator has completed.
-    done: Bool,
+    produce: Maybe<fn(&mut Context) -> Poll<Maybe<T>>>,
 };
 
 implement<T> AsyncGenerator<T> {
-    /// Check if the async generator has more values.
-    public fn has_next(&self) -> Bool {
-        if self.done {
-            return false;
-        }
-        __gen_has_next_raw(self.handle) != 0
+    public fn from_fn(produce: fn(&mut Context) -> Poll<Maybe<T>>) -> AsyncGenerator<T> {
+        AsyncGenerator { produce: Maybe.Some(produce) }
     }
 
-    /// Close the async generator early.
-    public fn close(&mut self) {
-        if self.handle != 0 && !self.done {
-            __gen_close_raw(self.handle);
-            self.done = true;
-        }
-    }
+    public fn has_next(&self) -> Bool { self.produce.is_some() }
+    public fn close(&mut self) { drop(self.produce.take()); }
 }
 
-/// Stream implementation for AsyncGenerator<T>.
-///
-
-/// Allows async generators to be used with `for await` and stream combinators.
 implement<T> Stream for AsyncGenerator<T> {
     type Item = T;
 
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<T>> {
-        if self.done {
-            return Poll.Ready(Maybe.None);
-        }
-        if __gen_has_next_raw(self.handle) == 0 {
-            self.done = true;
-            return Poll.Ready(Maybe.None);
-        }
-        // For thread-based generators, next() is blocking so always Ready
-        let value = __gen_next_raw(self.handle);
-        if __gen_has_next_raw(self.handle) == 0 {
-            self.done = true;
-        }
-        Poll.Ready(Maybe.Some(value as T))
-    }
-
-    fn size_hint(&self) -> (Int, Maybe<Int>) {
-        (0, Maybe.None)
+        poll_fn(&mut self.produce, cx)
     }
 }
 
-/// Drop implementation for async generators.
-implement<T> Drop for AsyncGenerator<T> {
-    fn drop(&mut self) {
-        self.close();
+fn poll_fn<T>(slot: &mut Maybe<fn(&mut Context) -> Poll<Maybe<T>>>, cx: &mut Context) -> Poll<Maybe<T>> {
+    match slot {
+        Maybe.Some(produce) => {
+            let item: Poll<Maybe<T>> = (*produce)(cx);
+            if !(item is Poll.Ready(Maybe.None)) { return item; }
+        },
+        Maybe.None => return Poll.Ready(Maybe.None),
     }
+    drop(replace(slot, Maybe.None));
+    Poll.Ready(Maybe.None)
 }
 
-// =============================================================================
-// Generator Constructors
-// =============================================================================
-
-/// Create a generator from a function that produces Maybe<T>.
-///
-
-/// The function is called repeatedly. Each `Maybe.Some(value)` becomes
-/// a yielded value. `Maybe.None` terminates the generator.
-///
-
-/// # Example
-///
-
-/// ```verum
-/// let mut count = 0;
-/// let gen = generator_from_fn(|| {
-///  count = count + 1;
-///  if count <= 5 { Maybe.Some(count) } else { Maybe.None }
-/// });
-///
-
-/// for x in gen {
-///  print(f"{x}"); // 1, 2, 3, 4, 5
-/// }
-/// ```
+/// Retain the concrete callback type when constructing an iterator.
 public fn generator_from_fn<T, F: fn() -> Maybe<T>>(f: F) -> FnGenerator<T, F> {
-    FnGenerator { f, done: false }
+    FnGenerator { f: Maybe.Some(f) }
 }
 
-/// A generator backed by a function.
-public type FnGenerator<T, F> is {
-    f: F,
-    done: Bool,
-};
+public type FnGenerator<T, F> is { f: Maybe<F> };
+
+implement<T, F> FnGenerator<T, F> {
+    public fn has_next(&self) -> Bool { self.f.is_some() }
+    public fn close(&mut self) { drop(self.f.take()); }
+}
 
 implement<T, F: fn() -> Maybe<T>> Iterator for FnGenerator<T, F> {
     type Item = T;
-
-    fn next(&mut self) -> Maybe<T> {
-        if self.done {
-            return Maybe.None;
-        }
-        match (self.f)() {
-            Maybe.Some(value) => Maybe.Some(value),
-            Maybe.None => {
-                self.done = true;
-                Maybe.None
-            }
-        }
-    }
+    fn next(&mut self) -> Maybe<T> { next_fn(&mut self.f) }
 }
 
-/// Create an infinite generator from a state transition function.
-///
-
-/// Starting from `initial`, repeatedly applies `f` to produce
-/// the next value and state.
-///
-
-/// # Example
-///
-
-/// ```verum
-/// // Fibonacci sequence
-/// let fibs = generator_unfold((0, 1), |state| {
-///  let (a, b) = state;
-///  (a, (b, a + b)) // (yielded_value, next_state)
-/// });
-///
-
-/// for fib in fibs.take(10) {
-///  print(f"{fib}");
-/// }
-/// ```
-public fn generator_unfold<T, St, F: fn(St) -> (T, St)>(
-    initial: St,
-    f: F
-) -> UnfoldGenerator<T, St, F> {
-    UnfoldGenerator {
-        state: Maybe.Some(initial),
-        f,
+fn next_fn<T, F: fn() -> Maybe<T>>(slot: &mut Maybe<F>) -> Maybe<T> {
+    match slot {
+        Maybe.Some(f) => {
+            let item: Maybe<T> = (*f)();
+            if item.is_some() { return item; }
+        },
+        Maybe.None => return Maybe.None,
     }
+    drop(replace(slot, Maybe.None));
+    Maybe.None
 }
 
-/// A generator from state unfolding.
-public type UnfoldGenerator<T, St, F> is {
-    state: Maybe<St>,
-    f: F,
-};
+/// The transition takes ownership of its state and returns a value and the next state.
+public fn generator_unfold<T, St, F: fn(St) -> (T, St)>(initial: St, f: F) -> UnfoldGenerator<T, St, F> {
+    UnfoldGenerator { state: Maybe.Some(initial), f: Maybe.Some(f) }
+}
+
+public type UnfoldGenerator<T, St, F> is { state: Maybe<St>, f: Maybe<F> };
+
+implement<T, St, F> UnfoldGenerator<T, St, F> {
+    public fn has_next(&self) -> Bool { self.state.is_some() }
+    public fn close(&mut self) {
+        close_state(&mut self.state, &mut self.f);
+    }
+}
 
 implement<T, St, F: fn(St) -> (T, St)> Iterator for UnfoldGenerator<T, St, F> {
     type Item = T;
+    fn next(&mut self) -> Maybe<T> { next_unfold(&mut self.state, &self.f) }
+}
 
-    fn next(&mut self) -> Maybe<T> {
-        match self.state.take() {
+fn next_unfold<T, St, F: fn(St) -> (T, St)>(slot: &mut Maybe<St>, step: &Maybe<F>) -> Maybe<T> {
+    match step {
+        Maybe.Some(f) => match replace(slot, Maybe.None) {
             Maybe.Some(state) => {
-                let (value, next_state) = (self.f)(state);
-                self.state = Maybe.Some(next_state);
+                let (value, next_state): (T, St) = (*f)(state);
+                drop(replace(slot, Maybe.Some(next_state)));
                 Maybe.Some(value)
-            }
+            },
             Maybe.None => Maybe.None,
-        }
+        },
+        Maybe.None => Maybe.None,
     }
 }
 
-/// Create a generator that yields values from a range.
-///
+fn close_state<St, F>(state: &mut Maybe<St>, step: &mut Maybe<F>) {
+    drop(replace(state, Maybe.None));
+    drop(replace(step, Maybe.None));
+}
 
-/// # Example
-///
-
-/// ```verum
-/// for x in generator_range(0, 10) {
-///  print(f"{x}"); // 0, 1, 2, ..., 9
-/// }
-/// ```
+/// A half-open ascending range. Empty and descending ranges are already exhausted.
 public fn generator_range(start: Int, end: Int) -> RangeGenerator {
     RangeGenerator { current: start, end }
 }
 
-/// A generator over a range of integers.
-public type RangeGenerator is {
-    current: Int,
-    end: Int,
-};
+public type RangeGenerator is { current: Int, end: Int };
 
 implement Iterator for RangeGenerator {
     type Item = Int;
 
     fn next(&mut self) -> Maybe<Int> {
-        if self.current < self.end {
-            let val = self.current;
-            self.current = self.current + 1;
-            Maybe.Some(val)
-        } else {
-            Maybe.None
-        }
+        if self.current >= self.end { return Maybe.None; }
+        let value = self.current;
+        self.current = self.current + 1;
+        Maybe.Some(value)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
-        let remaining = if self.current < self.end {
-            self.end - self.current
-        } else {
-            0
-        };
+        if self.end <= self.current { return (0, Maybe.Some(0)); }
+        if self.current < 0 && self.end > Int.MAX + self.current {
+            return (Int.MAX, Maybe.None);
+        }
+        let remaining = self.end - self.current;
         (remaining, Maybe.Some(remaining))
     }
 }
 
 implement RangeGenerator {
-    /// Live-state predicate for the sync-generator contract
-    /// (`has_next` reports terminal vs. live state; see the
-    /// RepeatGenerator note below and the pinned tests in
-    /// core-tests/async/generator/unit_test.vr).
-    public fn has_next(&self) -> Bool {
-        self.current < self.end
-    }
-
-    /// Terminate the generator: subsequent `has_next` reports false
-    /// and `next` yields `Maybe.None`.
-    public fn close(&mut self) {
-        self.current = self.end;
-    }
+    public fn has_next(&self) -> Bool { self.current < self.end }
+    public fn close(&mut self) { self.current = self.end; }
 }
 
-/// Create an infinite generator that yields the same value.
-///
-
-/// # Example
-///
-
-/// ```verum
-/// for x in generator_repeat(42).take(3) {
-///  print(f"{x}"); // 42, 42, 42
-/// }
-/// ```
+/// Yield clones of the seed until the generator is closed.
 public fn generator_repeat<T: Clone>(value: T) -> RepeatGenerator<T> {
-    RepeatGenerator { value }
+    RepeatGenerator { value: Maybe.Some(value) }
 }
 
-/// An infinite generator yielding the same value.
-public type RepeatGenerator<T: Clone> is {
-    value: T,
-};
+public type RepeatGenerator<T: Clone> is { value: Maybe<T> };
 
 implement<T: Clone> Iterator for RepeatGenerator<T> {
     type Item = T;
 
     fn next(&mut self) -> Maybe<T> {
-        Maybe.Some(self.value.clone())
+        match &self.value {
+            Maybe.Some(value) => Maybe.Some((*value).clone()),
+            Maybe.None => Maybe.None,
+        }
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
-        (Int.MAX, Maybe.None)
+        if self.has_next() { (Int.MAX, Maybe.None) } else { (0, Maybe.Some(0)) }
     }
 }
 
 implement<T: Clone> RepeatGenerator<T> {
-    /// Generator-style introspection: a RepeatGenerator is infinite,
-    /// so `has_next()` is always true.  Provided as a dedicated
-    /// method (rather than inheriting from `Generator<T>`) because
-    /// `Generator<T>` is a concrete record-type, not a protocol —
-    /// RepeatGenerator only implements `Iterator`.  Pinned by
-    /// `regression_generator_repeat_initial_state_is_live`.
-    public fn has_next(&self) -> Bool { true }
-
-    /// Best-effort `close` for the repeating generator (documented by the
-    /// pinned contract test: the close->false transition may relax to
-    /// best-effort for value-repeating generators — the type carries no
-    /// terminal state, so `close` is a no-op).
-    public fn close(&mut self) {}
+    public fn has_next(&self) -> Bool { self.value.is_some() }
+    public fn close(&mut self) { drop(self.value.take()); }
 }
 
-/// Create a generator that yields values from successive function calls.
-///
-
-/// # Example
-///
-
-/// ```verum
-/// let mut i = 0;
-/// let gen = generator_successors(0, |prev| prev + 1);
-/// assert_eq(gen.take(5).collect(), [0, 1, 2, 3, 4]);
-/// ```
-public fn generator_successors<T: Clone, F: fn(&T) -> T>(
-    first: T,
-    succ: F
-) -> SuccessorGenerator<T, F> {
-    SuccessorGenerator {
-        current: Maybe.Some(first),
-        succ,
-    }
+/// Yield the seed and repeatedly apply the successor to a copy of the current value.
+/// For an owned, non-Copy state, generator_unfold takes the state by value.
+public fn generator_successors<T: Copy, F: fn(T) -> T>(first: T, succ: F) -> SuccessorGenerator<T, F> {
+    SuccessorGenerator { current: Maybe.Some(first), succ: Maybe.Some(succ) }
 }
 
-/// A generator from a successor function.
-public type SuccessorGenerator<T, F> is {
-    current: Maybe<T>,
-    succ: F,
-};
+public type SuccessorGenerator<T, F> is { current: Maybe<T>, succ: Maybe<F> };
 
-implement<T: Clone, F: fn(&T) -> T> Iterator for SuccessorGenerator<T, F> {
-    type Item = T;
-
-    fn next(&mut self) -> Maybe<T> {
-        match self.current.take() {
-            Maybe.Some(val) => {
-                let next_val = (self.succ)(&val);
-                self.current = Maybe.Some(next_val);
-                Maybe.Some(val)
-            }
-            Maybe.None => Maybe.None,
-        }
-    }
-}
-
-implement<T: Clone, F: fn(&T) -> T> SuccessorGenerator<T, F> {
-    /// Live-state predicate for the sync-generator contract.
-    public fn has_next(&self) -> Bool {
-        self.current.is_some()
-    }
-
-    /// Terminate the generator: drops the seed so `has_next` reports
-    /// false and `next` yields `Maybe.None`.
+implement<T, F> SuccessorGenerator<T, F> {
+    public fn has_next(&self) -> Bool { self.current.is_some() }
     public fn close(&mut self) {
-        self.current = Maybe.None;
+        close_state(&mut self.current, &mut self.succ);
     }
 }
 
-// =============================================================================
-// Raw Runtime Intrinsics
-// =============================================================================
-
-// These functions are intercepted by the LLVM codegen and routed to
-// verum_gen_* functions in verum_runtime.c. They operate on opaque
-// generator handles (i64 pointers).
-
-// Generator intrinsics — centralised in core/intrinsics/runtime/
-// (#65 Phase 1.5).  `gen_next` and `gen_has_next` live in `async_ops.vr`
-// (async-runtime concern); `gen_close` in `os.vr` (kernel coroutine
-// teardown).
-mount core.intrinsics.runtime.async_ops.{__gen_next_raw, __gen_has_next_raw};
-mount core.intrinsics.runtime.os.{__gen_close_raw};
-
-// =============================================================================
-// Tests
-// =============================================================================
-
-@test
-fn test_fn_generator() {
-    let mut count = 0;
-    let mut gen = generator_from_fn(|| {
-        count = count + 1;
-        if count <= 3 { Maybe.Some(count) } else { Maybe.None }
-    });
-
-    assert_eq(gen.next(), Maybe.Some(1));
-    assert_eq(gen.next(), Maybe.Some(2));
-    assert_eq(gen.next(), Maybe.Some(3));
-    assert_eq(gen.next(), Maybe.None);
+implement<T: Copy, F: fn(T) -> T> Iterator for SuccessorGenerator<T, F> {
+    type Item = T;
+    fn next(&mut self) -> Maybe<T> { next_successor(&mut self.current, &self.succ) }
 }
 
-@test
-fn test_range_generator() {
-    let mut gen = generator_range(0, 5);
-
-    assert_eq(gen.next(), Maybe.Some(0));
-    assert_eq(gen.next(), Maybe.Some(1));
-    assert_eq(gen.next(), Maybe.Some(2));
-    assert_eq(gen.next(), Maybe.Some(3));
-    assert_eq(gen.next(), Maybe.Some(4));
-    assert_eq(gen.next(), Maybe.None);
-}
-
-@test
-fn test_range_generator_size_hint() {
-    let gen = generator_range(0, 10);
-    let (lo, hi) = gen.size_hint();
-    assert_eq(lo, 10);
-    assert_eq(hi, Maybe.Some(10));
-}
-
-@test
-fn test_unfold_generator() {
-    // Fibonacci via unfold
-    let mut gen = generator_unfold((0, 1), |state| {
-        let (a, b) = state;
-        (a, (b, a + b))
-    });
-
-    assert_eq(gen.next(), Maybe.Some(0));
-    assert_eq(gen.next(), Maybe.Some(1));
-    assert_eq(gen.next(), Maybe.Some(1));
-    assert_eq(gen.next(), Maybe.Some(2));
-    assert_eq(gen.next(), Maybe.Some(3));
-    assert_eq(gen.next(), Maybe.Some(5));
-}
-
-@test
-fn test_repeat_generator() {
-    let mut gen = generator_repeat(7);
-    assert_eq(gen.next(), Maybe.Some(7));
-    assert_eq(gen.next(), Maybe.Some(7));
-    assert_eq(gen.next(), Maybe.Some(7));
-}
-
-@test
-fn test_successor_generator() {
-    let mut gen = generator_successors(1, |x| x * 2);
-    assert_eq(gen.next(), Maybe.Some(1));
-    assert_eq(gen.next(), Maybe.Some(2));
-    assert_eq(gen.next(), Maybe.Some(4));
-    assert_eq(gen.next(), Maybe.Some(8));
-}
-
-@test
-fn test_generator_with_iterator_combinators() {
-    // Generator + take + collect
-    let result = generator_range(0, 100)
-        .take(5)
-        .collect();
-    assert_eq(result, [0, 1, 2, 3, 4]);
-}
-
-@test
-fn test_generator_filter_map() {
-    // Generator + filter + map
-    let result = generator_range(0, 10)
-        .filter(|x| x % 2 == 0)
-        .map(|x| x * x)
-        .collect();
-    assert_eq(result, [0, 4, 16, 36, 64]);
+fn next_successor<T: Copy, F: fn(T) -> T>(slot: &mut Maybe<T>, step: &Maybe<F>) -> Maybe<T> {
+    match step {
+        Maybe.Some(f) => match replace(slot, Maybe.None) {
+            Maybe.Some(value) => {
+                let next_value: T = (*f)(value);
+                drop(replace(slot, Maybe.Some(next_value)));
+                Maybe.Some(value)
+            },
+            Maybe.None => Maybe.None,
+        },
+        Maybe.None => Maybe.None,
+    }
 }
