@@ -123,8 +123,6 @@ KNOWN: dict[str, int] = {
     # and six of those arms were written by that task. A name here is one
     # that still compiles to nothing.
     "transport_roundtrip": 2,
-    "builtin_construct_sheaf_topos": 1,
-    "builtin_theory_category": 1,
     "builtin_unglue": 1,
     "frame_address": 1,
     "llm_oracle": 1,

@@ -298,10 +298,7 @@ public module quantum_logic;
 // functor proposals, sampling with confidence threshold.
 public module giry;
 
-// Formal epistemology: EpistemicStatus, Theory type,
-// EpistemicTopology (Grothendieck with joint faithfulness),
-// theory site, theory ∞-topos, BFS status propagation, Kan
-// extension algorithms, obstruction computation.
+// Finite claim graphs, status witnesses, dependency propagation and aggregation.
 public module epistemic;
 
 // Cohesive modalities (Schreiber 2013): CohesiveStructure with
@@ -1205,13 +1202,9 @@ public mount .giry.{
 
 };
 
-// Note: `mathesis` is retained as a compatibility alias for
-// `theory_universe`; both re-exported during the naming-
-// migration window.
 public mount .epistemic.{
 
     EpistemicStatus, ClaimType, Claim, Theory,
-    EpistemicTopology, theory_category, epistemic_topology,
     propagate_status, compute_kan_extension as epistemic_kan_extension,
     compute_obstruction as epistemic_obstruction,
 
