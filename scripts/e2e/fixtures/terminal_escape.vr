@@ -1,0 +1,52 @@
+module terminal_escape;
+mount core.async.poll.Poll;
+mount core.async.stream.Stream;
+mount core.async.waker.{Context, noop_waker};
+mount core.term.event.{AsyncEventStream, EventStream, Event, KeyCode, Modifiers};
+mount core.time.duration.Duration;
+mount core.time.instant.Instant;
+
+fn probe_escape_delimiters() -> Int {
+    let mut input = EventStream.stdin();
+    print("<single>");
+    let started = Instant.now();
+    match input.read() {
+        Result.Ok(Event.Key(key)) => {
+            if !(key.code() is KeyCode.Escape) || started.elapsed().as_millis() >= 3000 { return 2; }
+        },
+        _ => return 3,
+    }
+
+    print("<arrow>");
+    match input.poll_result(Duration.from_secs(3)) {
+        Result.Ok(Maybe.Some(Event.Key(key))) => { if !(key.code() is KeyCode.Up) { return 4; } },
+        _ => return 5,
+    }
+
+    print("<alt>");
+    match input.read() {
+        Result.Ok(Event.Key(key)) => {
+            if !(key.code() is KeyCode.Char('x')) || !key.modifiers().contains(Modifiers.ALT) { return 6; }
+        },
+        _ => return 7,
+    }
+
+    print("<async>");
+    let mut asynchronous = AsyncEventStream.stdin();
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    let polling = Instant.now();
+    while polling.elapsed().as_millis() < 3000 {
+        match asynchronous.poll_next(&mut cx) {
+            Poll.Ready(Maybe.Some(Event.Key(key))) => { if key.code() is KeyCode.Escape { return 1; } else { return 8; } },
+            Poll.Ready(_) => return 9,
+            Poll.Pending => {},
+        }
+    }
+    10
+}
+
+fn main() {
+    assert(probe_escape_delimiters() == 1);
+    print("terminal escape checks passed");
+}

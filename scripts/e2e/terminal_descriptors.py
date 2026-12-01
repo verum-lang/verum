@@ -96,6 +96,16 @@ def readonly_frame_setup(slave):
     return {b"<frame-rolled-back>": [(b"!\n",)]}, check
 
 
+def escape_setup(slave):
+    tty.setraw(slave)
+    return {
+        b"<single>": [(b"\x1b",)],
+        b"<arrow>": [(b"\x1b", b"[A")],
+        b"<alt>": [(b"\x1b", b"x")],
+        b"<async>": [(b"\x1b",)],
+    }, None
+
+
 def exercise(command, *, runs=1, timeout=180, env=None, cwd=None, setup=descriptor_setup, readonly_input=False):
     master, slave = pty.openpty()
     try:
@@ -165,6 +175,7 @@ def main():
         ("terminal_modes.vr", mode_setup, b"terminal mode checks passed", False),
         ("terminal_prompts.vr", prompt_setup, b"terminal prompt checks passed", False),
         ("terminal_frame_rollback.vr", readonly_frame_setup, b"terminal frame rollback checks passed", True),
+        ("terminal_escape.vr", escape_setup, b"terminal escape checks passed", False),
     )
     with tempfile.TemporaryDirectory() as workdir:
         for name, setup, success, readonly_input in cases:
