@@ -116,36 +116,37 @@ public fn cc_is_value(t: CcTerm) -> Bool {
 /// Required by capture-avoiding substitution to decide when α-renaming
 /// is necessary.
 public fn cc_occurs_free(t: CcTerm, name: Text) -> Bool {
+    cc_has_free(&t, &name)
+}
+
+fn cc_has_free(t: &CcTerm, name: &Text) -> Bool {
     match t {
         CcTerm.Const { payload: _ } => false,
-        CcTerm.Var { name: n } => n == name,
-        CcTerm.Lam { param, body } => {
-            if param == name {
-                false  // shadowed by inner binder
-            } else {
-                cc_occurs_free(*body, name)
-            }
-        },
-        CcTerm.App { func, arg } =>
-            cc_occurs_free(*func, name) || cc_occurs_free(*arg, name),
-        CcTerm.Reset { inner } => cc_occurs_free(*inner, name),
-        CcTerm.Shift { binder, body } => {
-            if binder == name {
-                false  // shadowed by inner binder
-            } else {
-                cc_occurs_free(*body, name)
-            }
-        },
+        CcTerm.Var { name: n } => n.eq(name),
+        CcTerm.Lam { param, body } => !param.eq(name) && cc_has_free(body.as_ref(), name),
+        CcTerm.App { func, arg } => cc_has_free(func.as_ref(), name) || cc_has_free(arg.as_ref(), name),
+        CcTerm.Reset { inner } => cc_has_free(inner.as_ref(), name),
+        CcTerm.Shift { binder, body } => !binder.eq(name) && cc_has_free(body.as_ref(), name),
     }
 }
 
-/// Generate a fresh variable name based on `base` that does not
-/// occur free in `t1` or `t2`. Appends "'" repeatedly until a free
-/// name is found. Used during α-renaming inside `cc_substitute` to
-/// avoid capture.
-fn cc_fresh_name(base: Text, t1: CcTerm, t2: CcTerm) -> Text {
-    let mut name = base;
-    while cc_occurs_free(t1, name) || cc_occurs_free(t2, name) {
+// Each occurrence in the output owns the replacement's heap children.
+fn cc_copy_term(t: &CcTerm) -> CcTerm {
+    match t {
+        CcTerm.Const { payload } => cc_const(payload.clone()),
+        CcTerm.Var { name } => cc_var(name.clone()),
+        CcTerm.Lam { param, body } => cc_lam(param.clone(), cc_copy_term(body.as_ref())),
+        CcTerm.App { func, arg } => cc_app(cc_copy_term(func.as_ref()), cc_copy_term(arg.as_ref())),
+        CcTerm.Reset { inner } => cc_reset(cc_copy_term(inner.as_ref())),
+        CcTerm.Shift { binder, body } => cc_shift(binder.clone(), cc_copy_term(body.as_ref())),
+    }
+}
+
+/// Pick a binder that cannot capture a free name in either input or become
+/// the target of the substitution that follows renaming.
+fn cc_fresh_name(base: &Text, from: &Text, body: &CcTerm, replacement: &CcTerm) -> Text {
+    let mut name = base.clone();
+    while name.eq(from) || cc_has_free(body, &name) || cc_has_free(replacement, &name) {
         name = name + "'";
     }
     name
@@ -168,37 +169,41 @@ fn cc_fresh_name(base: Text, t1: CcTerm, t2: CcTerm) -> Text {
 /// of shadowing (skipping substitution under a binder of the same
 /// name as `from`) but never α-renamed.
 public fn cc_substitute(t: CcTerm, from: Text, to: CcTerm) -> CcTerm {
+    cc_replace(&t, &from, &to)
+}
+
+fn cc_replace(t: &CcTerm, from: &Text, to: &CcTerm) -> CcTerm {
     match t {
-        CcTerm.Const { payload } => CcTerm.Const { payload },
+        CcTerm.Const { payload } => cc_const(payload.clone()),
         CcTerm.Var { name } => {
-            if name == from { to } else { CcTerm.Var { name } }
+            if name.eq(from) { cc_copy_term(to) } else { cc_var(name.clone()) }
         },
         CcTerm.Lam { param, body } => {
-            if param == from {
+            if param.eq(from) {
                 // Shadowed: `from` cannot occur free under this binder.
-                CcTerm.Lam { param, body }
-            } else if cc_occurs_free(to, param) {
+                cc_copy_term(t)
+            } else if cc_has_free(to, param) {
                 // Capture would occur: α-rename `param` to a fresh
                 // name before substituting under it.
-                let fresh = cc_fresh_name(param, *body, to);
-                let renamed_body = cc_substitute(*body, param, cc_var(fresh));
-                cc_lam(fresh, cc_substitute(renamed_body, from, to))
+                let fresh = cc_fresh_name(param, from, body.as_ref(), to);
+                let renamed_body = cc_replace(body.as_ref(), param, &cc_var(fresh.clone()));
+                cc_lam(fresh, cc_replace(&renamed_body, from, to))
             } else {
-                cc_lam(param, cc_substitute(*body, from, to))
+                cc_lam(param.clone(), cc_replace(body.as_ref(), from, to))
             }
         },
         CcTerm.App { func, arg } =>
-            cc_app(cc_substitute(*func, from, to), cc_substitute(*arg, from, to)),
-        CcTerm.Reset { inner } => cc_reset(cc_substitute(*inner, from, to)),
+            cc_app(cc_replace(func.as_ref(), from, to), cc_replace(arg.as_ref(), from, to)),
+        CcTerm.Reset { inner } => cc_reset(cc_replace(inner.as_ref(), from, to)),
         CcTerm.Shift { binder, body } => {
-            if binder == from {
-                CcTerm.Shift { binder, body }
-            } else if cc_occurs_free(to, binder) {
-                let fresh = cc_fresh_name(binder, *body, to);
-                let renamed_body = cc_substitute(*body, binder, cc_var(fresh));
-                cc_shift(fresh, cc_substitute(renamed_body, from, to))
+            if binder.eq(from) {
+                cc_copy_term(t)
+            } else if cc_has_free(to, binder) {
+                let fresh = cc_fresh_name(binder, from, body.as_ref(), to);
+                let renamed_body = cc_replace(body.as_ref(), binder, &cc_var(fresh.clone()));
+                cc_shift(fresh, cc_replace(&renamed_body, from, to))
             } else {
-                cc_shift(binder, cc_substitute(*body, from, to))
+                cc_shift(binder.clone(), cc_replace(body.as_ref(), from, to))
             }
         },
     }
@@ -244,16 +249,16 @@ public fn cc_step(t: CcTerm) -> CcStep {
     match t {
         // β: (λx. body) N ↦ body[x := N]
         CcTerm.App { func, arg } => {
-            match *func {
+            match func.into_inner() {
                 CcTerm.Lam { param, body } =>
                     CcStep.Stepped {
-                        next: cc_substitute(*body, param, *arg),
+                        next: cc_substitute(body.into_inner(), param, arg.into_inner()),
                     },
                 f => match cc_step(f) {
                     CcStep.Stepped { next } =>
-                        CcStep.Stepped { next: cc_app(next, *arg) },
+                        CcStep.Stepped { next: cc_app(next, arg.into_inner()) },
                     CcStep.Normal { term: f_norm } =>
-                        match cc_step(*arg) {
+                        match cc_step(arg.into_inner()) {
                             CcStep.Stepped { next: a_next } =>
                                 CcStep.Stepped { next: cc_app(f_norm, a_next) },
                             CcStep.Normal { term: a_norm } =>
@@ -265,35 +270,29 @@ public fn cc_step(t: CcTerm) -> CcStep {
         // reset v ↦ v (reset-value)
         // reset (shift k. M) ↦ reset (M[k := …]) (shift)
         CcTerm.Reset { inner } => {
-            match *inner {
+            match inner.into_inner() {
                 CcTerm.Shift { binder, body } => {
                     // Reify the captured continuation as
                     //  λx. reset x
                     // — pick a fresh `x` so we don't accidentally
                     // shadow a free variable inside `body`.
                     let x = cc_fresh_name(
-                        Text.from("x"),
-                        *body,
-                        CcTerm.Var { name: binder.clone() },
+                        &Text.from("x"),
+                        &binder,
+                        body.as_ref(),
+                        &cc_var(binder.clone()),
                     );
                     let cont = cc_lam(x.clone(), cc_reset(cc_var(x)));
                     CcStep.Stepped {
-                        next: cc_reset(cc_substitute(*body, binder, cont)),
+                        next: cc_reset(cc_substitute(body.into_inner(), binder, cont)),
                     }
                 },
-                v => {
-                    if cc_is_value(v) {
-                        // reset over a value reduces to the value.
-                        CcStep.Stepped { next: v }
-                    } else {
-                        match cc_step(v) {
-                            CcStep.Stepped { next } =>
-                                CcStep.Stepped { next: cc_reset(next) },
-                            CcStep.Normal { term } =>
-                                CcStep.Normal { term: cc_reset(term) },
-                        }
-                    }
-                }
+                CcTerm.Const { payload } => CcStep.Stepped { next: cc_const(payload) },
+                CcTerm.Lam { param, body } => CcStep.Stepped { next: CcTerm.Lam { param, body } },
+                v => match cc_step(v) {
+                    CcStep.Stepped { next } => CcStep.Stepped { next: cc_reset(next) },
+                    CcStep.Normal { term } => CcStep.Normal { term: cc_reset(term) },
+                },
             }
         },
         // Constants, Vars, Lams, and Shifts (outside reset) are normal.
@@ -309,94 +308,76 @@ public fn cc_step(t: CcTerm) -> CcStep {
 /// Returns `(final, steps)`; `steps < gas` means a normal form was
 /// reached.
 public fn cc_normalise(t: CcTerm, gas: Int) -> (CcTerm, Int) {
-    let mut current = t;
+    let mut current: Maybe<CcTerm> = Maybe.Some(t);
     let mut steps: Int = 0;
     while steps < gas {
-        match cc_step(current) {
+        match cc_step(current.take().unwrap()) {
             CcStep.Stepped { next } => {
-                current = next;
+                current = Maybe.Some(next);
                 steps = steps + 1;
             },
             CcStep.Normal { term } => {
-                current = term;
-                break;
+                return (term, steps);
             },
         }
     }
-    (current, steps)
+    (current.take().unwrap(), steps)
 }
 
 // =============================================================================
 // 7. α-equivalence
 // =============================================================================
 
-/// One entry of an α-renaming context: at the time the binder was
-/// introduced, the depth was `index`. Variable lookup in the
-/// matching context reduces to a "de Bruijn level" comparison.
-type CcAlphaEntry is { name: Text, index: Int };
-
-fn cc_alpha_lookup(ctx: List<CcAlphaEntry>, name: Text) -> Int {
-    let mut i: Int = 0;
-    while i < ctx.len() as Int {
-        let e: CcAlphaEntry = (ctx.get(i as Int).expect("cc_alpha_lookup: i < ctx.len() guaranteed by while-condition")).clone();
-        if e.name == name {
-            return e.index;
-        }
-        i = i + 1;
+/// Compare the binding sites of two variables. The latest matching binder
+/// on either side shadows outer binders. Free variables compare by name.
+fn cc_same_variable(scope: &List<(Text, Text)>, x: &Text, y: &Text) -> Bool {
+    let mut i = scope.len() as Int;
+    while i > 0 {
+        i = i - 1;
+        let pair = scope.get(i).unwrap();
+        let same_left = pair.0.eq(x);
+        let same_right = pair.1.eq(y);
+        if same_left || same_right { return same_left && same_right; }
     }
-    -1
+    x.eq(y)
 }
 
-/// α-equivalence on continuation-calculus terms: two terms are
-/// equal up to consistent renaming of bound variables (Lam, Shift).
-/// Free variables must agree by name; bound variables are compared
-/// by binding-depth as in [`cbpv_alpha_eq`].
+/// Compare two terms up to renaming of bound variables.
 public fn cc_alpha_eq(a: CcTerm, b: CcTerm) -> Bool {
-    let ctx_a: List<CcAlphaEntry> = List.new();
-    let ctx_b: List<CcAlphaEntry> = List.new();
-    cc_alpha_eq_ctx(a, b, ctx_a, ctx_b, 0)
+    let mut scope: List<(Text, Text)> = List.new();
+    cc_alpha_eq_ctx(&a, &b, &mut scope)
 }
 
-fn cc_alpha_eq_ctx(
-    a: CcTerm,
-    b: CcTerm,
-    ctx_a: List<CcAlphaEntry>,
-    ctx_b: List<CcAlphaEntry>,
-    depth: Int,
+fn cc_alpha_under(
+    scope: &mut List<(Text, Text)>, x: &Text, y: &Text, a: &CcTerm, b: &CcTerm,
 ) -> Bool {
+    scope.push((x.clone(), y.clone()));
+    let equal = cc_alpha_eq_ctx(a, b, scope);
+    scope.pop();
+    equal
+}
+
+fn cc_alpha_eq_ctx(a: &CcTerm, b: &CcTerm, scope: &mut List<(Text, Text)>) -> Bool {
     match (a, b) {
-        (CcTerm.Const { payload: pa }, CcTerm.Const { payload: pb }) => pa == pb,
-        (CcTerm.Var { name: na }, CcTerm.Var { name: nb }) => {
-            let ia = cc_alpha_lookup(ctx_a, na.clone());
-            let ib = cc_alpha_lookup(ctx_b, nb.clone());
-            if ia == -1 && ib == -1 {
-                na == nb
-            } else {
-                ia == ib
-            }
-        },
-        (CcTerm.Lam { param: pa, body: ba },
-         CcTerm.Lam { param: pb, body: bb }) => {
-            let mut ca: List<CcAlphaEntry> = ctx_a;
-            let mut cb: List<CcAlphaEntry> = ctx_b;
-            ca.push(CcAlphaEntry { name: pa, index: depth });
-            cb.push(CcAlphaEntry { name: pb, index: depth });
-            cc_alpha_eq_ctx(*ba, *bb, ca, cb, depth + 1)
-        },
-        (CcTerm.App { func: fa, arg: aa },
-         CcTerm.App { func: fb, arg: ab }) =>
-            cc_alpha_eq_ctx(*fa, *fb, ctx_a.clone(), ctx_b.clone(), depth)
-                && cc_alpha_eq_ctx(*aa, *ab, ctx_a, ctx_b, depth),
-        (CcTerm.Reset { inner: ia }, CcTerm.Reset { inner: ib }) =>
-            cc_alpha_eq_ctx(*ia, *ib, ctx_a, ctx_b, depth),
-        (CcTerm.Shift { binder: bna, body: ba },
-         CcTerm.Shift { binder: bnb, body: bb }) => {
-            let mut ca: List<CcAlphaEntry> = ctx_a;
-            let mut cb: List<CcAlphaEntry> = ctx_b;
-            ca.push(CcAlphaEntry { name: bna, index: depth });
-            cb.push(CcAlphaEntry { name: bnb, index: depth });
-            cc_alpha_eq_ctx(*ba, *bb, ca, cb, depth + 1)
-        },
+        (CcTerm.Const { payload: x },
+         CcTerm.Const { payload: y }) =>
+            x.eq(y),
+        (CcTerm.Var { name: x },
+         CcTerm.Var { name: y }) =>
+            cc_same_variable(scope, x, y),
+        (CcTerm.Lam { param: x, body: a },
+         CcTerm.Lam { param: y, body: b }) =>
+            cc_alpha_under(scope, x, y, a.as_ref(), b.as_ref()),
+        (CcTerm.App { func: f, arg: x },
+         CcTerm.App { func: g, arg: y }) =>
+            cc_alpha_eq_ctx(f.as_ref(), g.as_ref(), scope)
+                && cc_alpha_eq_ctx(x.as_ref(), y.as_ref(), scope),
+        (CcTerm.Reset { inner: a },
+         CcTerm.Reset { inner: b }) =>
+            cc_alpha_eq_ctx(a.as_ref(), b.as_ref(), scope),
+        (CcTerm.Shift { binder: x, body: a },
+         CcTerm.Shift { binder: y, body: b }) =>
+            cc_alpha_under(scope, x, y, a.as_ref(), b.as_ref()),
         _ => false,
     }
 }
@@ -419,16 +400,16 @@ implement PartialEq for CcTerm {
              CcTerm.Var { name: b }) => a == b,
             (CcTerm.Lam { param: pa, body: ba },
              CcTerm.Lam { param: pb, body: bb }) =>
-                pa == pb && **ba == **bb,
+                pa == pb && ba.as_ref().eq(bb.as_ref()),
             (CcTerm.App { func: fa, arg: aa },
              CcTerm.App { func: fb, arg: ab }) =>
-                **fa == **fb && **aa == **ab,
+                fa.as_ref().eq(fb.as_ref()) && aa.as_ref().eq(ab.as_ref()),
             (CcTerm.Reset { inner: ia },
              CcTerm.Reset { inner: ib }) =>
-                **ia == **ib,
+                ia.as_ref().eq(ib.as_ref()),
             (CcTerm.Shift { binder: ba, body: ya },
              CcTerm.Shift { binder: bb, body: yb }) =>
-                ba == bb && **ya == **yb,
+                ba == bb && ya.as_ref().eq(yb.as_ref()),
             _ => false,
         }
     }
@@ -456,22 +437,22 @@ implement Display for CcTerm {
                 f.write_str(name.as_str()),
             CcTerm.Lam { param, body } => {
                 f.write_str(f"λ{param}. ".as_str())?;
-                (**body).fmt(f)
+                body.as_ref().fmt(f)
             },
             CcTerm.App { func, arg } => {
                 f.write_str("(")?;
-                (**func).fmt(f)?;
+                func.as_ref().fmt(f)?;
                 f.write_str(" ")?;
-                (**arg).fmt(f)?;
+                arg.as_ref().fmt(f)?;
                 f.write_str(")")
             },
             CcTerm.Reset { inner } => {
                 f.write_str("reset ")?;
-                (**inner).fmt(f)
+                inner.as_ref().fmt(f)
             },
             CcTerm.Shift { binder, body } => {
                 f.write_str(f"shift {binder}. ".as_str())?;
-                (**body).fmt(f)
+                body.as_ref().fmt(f)
             },
         }
     }

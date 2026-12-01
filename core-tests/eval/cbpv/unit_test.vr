@@ -271,19 +271,45 @@ fn test_cbpv_substitute_lam_shadowed_no_op() {
     assert(r is CbpvTerm.Lam);
 }
 
+@test
+fn test_cbpv_substitution_owns_repeated_terms_and_avoids_name_collisions() {
+    let repeated = cbpv_substitute(cbpv_app(cbpv_var("x"), cbpv_var("x")), "x", cbpv_lam("v", cbpv_var("v")));
+    let expected = cbpv_app(cbpv_lam("a", cbpv_var("a")), cbpv_lam("b", cbpv_var("b")));
+    assert(cbpv_alpha_eq(repeated, expected));
+
+    let abstraction = cbpv_lam("y", cbpv_app(cbpv_var("x"), cbpv_var("y'")));
+    let changed = cbpv_substitute(abstraction, "x", cbpv_var("y"));
+    assert(cbpv_alpha_eq(changed, cbpv_lam("bound", cbpv_app(cbpv_var("y"), cbpv_var("y'")))));
+
+    let untouched = cbpv_substitute(cbpv_lam("y", cbpv_var("y")), "y'", cbpv_var("y"));
+    assert(!cbpv_occurs_free(untouched, "y"));
+}
+
+@test
+fn test_cbpv_alpha_equivalence_resolves_the_innermost_binder() {
+    assert(cbpv_alpha_eq(
+        cbpv_lam("t", cbpv_lam("t", cbpv_var("t"))),
+        cbpv_lam("a", cbpv_lam("b", cbpv_var("b"))),
+    ));
+    assert(!cbpv_alpha_eq(
+        cbpv_lam("t", cbpv_lam("t", cbpv_var("t"))),
+        cbpv_lam("a", cbpv_lam("b", cbpv_var("a"))),
+    ));
+}
+
 // =============================================================================
 // Section 7: CbpvStep 2-variant
 // =============================================================================
 
 @test
 fn test_cbpv_step_stepped() {
-    let s: CbpvStep = CbpvStep.Stepped { next: cbpv_var(Text.from("x")) };
+    let s: CbpvStep = cbpv_step(cbpv_force(cbpv_thunk(cbpv_var("x"))));
     assert(s is CbpvStep.Stepped);
 }
 
 @test
 fn test_cbpv_step_normal() {
-    let s: CbpvStep = CbpvStep.Normal { term: cbpv_var(Text.from("x")) };
+    let s: CbpvStep = cbpv_step(cbpv_var("x"));
     assert(s is CbpvStep.Normal);
 }
 
@@ -368,7 +394,7 @@ fn test_cbpv_normalise_respects_gas() {
 @test
 fn test_cbpv_alpha_eq_var_self() {
     let t = cbpv_var(Text.from("x"));
-    assert(cbpv_alpha_eq(t.clone(), t));
+    assert(cbpv_alpha_eq(cbpv_var("x"), t));
 }
 
 @test

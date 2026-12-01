@@ -155,40 +155,42 @@ public fn cbpv_is_canonical(t: CbpvTerm) -> Bool {
 /// enclosing `Lam param` or `SeqTo binder`? Required by capture-
 /// avoiding substitution to decide when α-renaming is necessary.
 public fn cbpv_occurs_free(t: CbpvTerm, name: Text) -> Bool {
+    cbpv_has_free(&t, &name)
+}
+
+fn cbpv_has_free(t: &CbpvTerm, name: &Text) -> Bool {
     match t {
-        CbpvTerm.Var { name: n } => n == name,
-        CbpvTerm.Lam { param, body } => {
-            if param == name {
-                false
-            } else {
-                cbpv_occurs_free(*body, name)
-            }
-        },
-        CbpvTerm.Thunk { inner } => cbpv_occurs_free(*inner, name),
-        CbpvTerm.Return { value } => cbpv_occurs_free(*value, name),
-        CbpvTerm.SeqTo { producer, binder, body } => {
-            if cbpv_occurs_free(*producer, name) {
-                true
-            } else if binder == name {
-                false
-            } else {
-                cbpv_occurs_free(*body, name)
-            }
-        },
-        CbpvTerm.Force { value } => cbpv_occurs_free(*value, name),
-        CbpvTerm.App { func, arg } =>
-            cbpv_occurs_free(*func, name) || cbpv_occurs_free(*arg, name),
+        CbpvTerm.Var { name: n } => n.eq(name),
+        CbpvTerm.Lam { param, body } => !param.eq(name) && cbpv_has_free(body.as_ref(), name),
+        CbpvTerm.Thunk { inner } => cbpv_has_free(inner.as_ref(), name),
+        CbpvTerm.Return { value } => cbpv_has_free(value.as_ref(), name),
+        CbpvTerm.SeqTo { producer, binder, body } =>
+            cbpv_has_free(producer.as_ref(), name)
+                || (!binder.eq(name) && cbpv_has_free(body.as_ref(), name)),
+        CbpvTerm.Force { value } => cbpv_has_free(value.as_ref(), name),
+        CbpvTerm.App { func, arg } => cbpv_has_free(func.as_ref(), name) || cbpv_has_free(arg.as_ref(), name),
     }
 }
 
-/// Generate a fresh variable name based on `base` that does not
-/// occur free in `t1` or `t2`. Same convention as
-/// `core.control.continuation.cc_fresh_name`: appends `'`
-/// repeatedly. The function terminates because both inputs have
-/// finite free-variable sets.
-fn cbpv_fresh_name(base: Text, t1: CbpvTerm, t2: CbpvTerm) -> Text {
-    let mut name = base;
-    while cbpv_occurs_free(t1, name) || cbpv_occurs_free(t2, name) {
+// Each occurrence in the output owns the replacement's heap children.
+fn cbpv_copy_term(t: &CbpvTerm) -> CbpvTerm {
+    match t {
+        CbpvTerm.Var { name } => cbpv_var(name.clone()),
+        CbpvTerm.Lam { param, body } => cbpv_lam(param.clone(), cbpv_copy_term(body.as_ref())),
+        CbpvTerm.Thunk { inner } => cbpv_thunk(cbpv_copy_term(inner.as_ref())),
+        CbpvTerm.Return { value } => cbpv_return(cbpv_copy_term(value.as_ref())),
+        CbpvTerm.SeqTo { producer, binder, body } =>
+            cbpv_seq_to(cbpv_copy_term(producer.as_ref()), binder.clone(), cbpv_copy_term(body.as_ref())),
+        CbpvTerm.Force { value } => cbpv_force(cbpv_copy_term(value.as_ref())),
+        CbpvTerm.App { func, arg } => cbpv_app(cbpv_copy_term(func.as_ref()), cbpv_copy_term(arg.as_ref())),
+    }
+}
+
+/// Pick a binder that cannot capture a free name in either input or become
+/// the target of the substitution that follows renaming.
+fn cbpv_fresh_name(base: &Text, from: &Text, body: &CbpvTerm, replacement: &CbpvTerm) -> Text {
+    let mut name = base.clone();
+    while name.eq(from) || cbpv_has_free(body, &name) || cbpv_has_free(replacement, &name) {
         name = name + "'";
     }
     name
@@ -205,49 +207,49 @@ fn cbpv_fresh_name(base: Text, t1: CbpvTerm, t2: CbpvTerm) -> Text {
 /// matches the convention established by
 /// `core.control.continuation.cc_substitute`.
 public fn cbpv_substitute(t: CbpvTerm, from: Text, to: CbpvTerm) -> CbpvTerm {
+    cbpv_replace(&t, &from, &to)
+}
+
+fn cbpv_replace(t: &CbpvTerm, from: &Text, to: &CbpvTerm) -> CbpvTerm {
     match t {
         CbpvTerm.Var { name } => {
-            if name == from { to } else { CbpvTerm.Var { name } }
+            if name.eq(from) { cbpv_copy_term(to) } else { cbpv_var(name.clone()) }
         },
         CbpvTerm.Lam { param, body } => {
-            if param == from {
+            if param.eq(from) {
                 // `from` is shadowed under this binder.
-                CbpvTerm.Lam { param, body }
-            } else if cbpv_occurs_free(to, param) {
-                let fresh = cbpv_fresh_name(param, *body, to);
-                let renamed = cbpv_substitute(*body, param, cbpv_var(fresh));
-                cbpv_lam(fresh, cbpv_substitute(renamed, from, to))
+                cbpv_copy_term(t)
+            } else if cbpv_has_free(to, param) {
+                let fresh = cbpv_fresh_name(param, from, body.as_ref(), to);
+                let renamed = cbpv_replace(body.as_ref(), param, &cbpv_var(fresh.clone()));
+                cbpv_lam(fresh, cbpv_replace(&renamed, from, to))
             } else {
-                cbpv_lam(param, cbpv_substitute(*body, from, to))
+                cbpv_lam(param.clone(), cbpv_replace(body.as_ref(), from, to))
             }
         },
         CbpvTerm.Thunk { inner } =>
-            cbpv_thunk(cbpv_substitute(*inner, from, to)),
+            cbpv_thunk(cbpv_replace(inner.as_ref(), from, to)),
         CbpvTerm.Return { value } =>
-            cbpv_return(cbpv_substitute(*value, from, to)),
+            cbpv_return(cbpv_replace(value.as_ref(), from, to)),
         CbpvTerm.SeqTo { producer, binder, body } => {
-            let new_producer = cbpv_substitute(*producer, from, to);
-            if binder == from {
+            let new_producer = cbpv_replace(producer.as_ref(), from, to);
+            if binder.eq(from) {
                 // `from` is shadowed inside the body.
-                CbpvTerm.SeqTo {
-                    producer: Heap.new(new_producer),
-                    binder,
-                    body,
-                }
-            } else if cbpv_occurs_free(to, binder) {
-                let fresh = cbpv_fresh_name(binder, *body, to);
-                let renamed = cbpv_substitute(*body, binder, cbpv_var(fresh));
-                cbpv_seq_to(new_producer, fresh, cbpv_substitute(renamed, from, to))
+                cbpv_seq_to(new_producer, binder.clone(), cbpv_copy_term(body.as_ref()))
+            } else if cbpv_has_free(to, binder) {
+                let fresh = cbpv_fresh_name(binder, from, body.as_ref(), to);
+                let renamed = cbpv_replace(body.as_ref(), binder, &cbpv_var(fresh.clone()));
+                cbpv_seq_to(new_producer, fresh, cbpv_replace(&renamed, from, to))
             } else {
-                cbpv_seq_to(new_producer, binder, cbpv_substitute(*body, from, to))
+                cbpv_seq_to(new_producer, binder.clone(), cbpv_replace(body.as_ref(), from, to))
             }
         },
         CbpvTerm.Force { value } =>
-            cbpv_force(cbpv_substitute(*value, from, to)),
+            cbpv_force(cbpv_replace(value.as_ref(), from, to)),
         CbpvTerm.App { func, arg } =>
             cbpv_app(
-                cbpv_substitute(*func, from, to),
-                cbpv_substitute(*arg, from, to),
+                cbpv_replace(func.as_ref(), from, to),
+                cbpv_replace(arg.as_ref(), from, to),
             ),
     }
 }
@@ -286,8 +288,8 @@ public fn cbpv_step(t: CbpvTerm) -> CbpvStep {
     match t {
         // force (thunk C) ↦ C
         CbpvTerm.Force { value } => {
-            match *value {
-                CbpvTerm.Thunk { inner } => CbpvStep.Stepped { next: *inner },
+            match value.into_inner() {
+                CbpvTerm.Thunk { inner } => CbpvStep.Stepped { next: inner.into_inner() },
                 v => match cbpv_step(v) {
                     CbpvStep.Stepped { next } =>
                         CbpvStep.Stepped { next: cbpv_force(next) },
@@ -298,35 +300,35 @@ public fn cbpv_step(t: CbpvTerm) -> CbpvStep {
         },
         // return V to x. C ↦ C[x := V]
         CbpvTerm.SeqTo { producer, binder, body } => {
-            match *producer {
+            match producer.into_inner() {
                 CbpvTerm.Return { value } =>
                     CbpvStep.Stepped {
-                        next: cbpv_substitute(*body, binder, *value),
+                        next: cbpv_substitute(body.into_inner(), binder, value.into_inner()),
                     },
                 p => match cbpv_step(p) {
                     CbpvStep.Stepped { next } =>
                         CbpvStep.Stepped {
-                            next: cbpv_seq_to(next, binder, *body),
+                            next: cbpv_seq_to(next, binder, body.into_inner()),
                         },
                     CbpvStep.Normal { term } =>
                         CbpvStep.Normal {
-                            term: cbpv_seq_to(term, binder, *body),
+                            term: cbpv_seq_to(term, binder, body.into_inner()),
                         },
                 },
             }
         },
         // (λx. body) V ↦ body[x := V]
         CbpvTerm.App { func, arg } => {
-            match *func {
+            match func.into_inner() {
                 CbpvTerm.Lam { param, body } =>
                     CbpvStep.Stepped {
-                        next: cbpv_substitute(*body, param, *arg),
+                        next: cbpv_substitute(body.into_inner(), param, arg.into_inner()),
                     },
                 f => match cbpv_step(f) {
                     CbpvStep.Stepped { next } =>
-                        CbpvStep.Stepped { next: cbpv_app(next, *arg) },
+                        CbpvStep.Stepped { next: cbpv_app(next, arg.into_inner()) },
                     CbpvStep.Normal { term: f_norm } =>
-                        match cbpv_step(*arg) {
+                        match cbpv_step(arg.into_inner()) {
                             CbpvStep.Stepped { next: a_next } =>
                                 CbpvStep.Stepped {
                                     next: cbpv_app(f_norm, a_next),
@@ -339,7 +341,7 @@ public fn cbpv_step(t: CbpvTerm) -> CbpvStep {
                 },
             }
         },
-        CbpvTerm.Return { value } => match cbpv_step(*value) {
+        CbpvTerm.Return { value } => match cbpv_step(value.into_inner()) {
             CbpvStep.Stepped { next } =>
                 CbpvStep.Stepped { next: cbpv_return(next) },
             CbpvStep.Normal { term } =>
@@ -362,122 +364,80 @@ public fn cbpv_step(t: CbpvTerm) -> CbpvStep {
 /// form was reached; `steps == gas` means the budget was
 /// exhausted and `final` is partially reduced.
 public fn cbpv_normalise(t: CbpvTerm, gas: Int) -> (CbpvTerm, Int) {
-    let mut current = t;
+    let mut current: Maybe<CbpvTerm> = Maybe.Some(t);
     let mut steps: Int = 0;
     while steps < gas {
-        match cbpv_step(current) {
+        match cbpv_step(current.take().unwrap()) {
             CbpvStep.Stepped { next } => {
-                current = next;
+                current = Maybe.Some(next);
                 steps = steps + 1;
             },
             CbpvStep.Normal { term } => {
-                current = term;
-                break;
+                return (term, steps);
             },
         }
     }
-    (current, steps)
+    (current.take().unwrap(), steps)
 }
 
 // =============================================================================
 // 7. α-equivalence
 // =============================================================================
 
-/// One side of an α-renaming map: at the i-th lookup the binder
-/// `name` was renamed to `index` (a de Bruijn-like depth marker).
-type AlphaEntry is { name: Text, index: Int };
-
-/// Look up the de-Bruijn level for `name` in the current renaming
-/// context. Returns -1 if the variable is free.
-///
-
-/// SOUNDNESS: walks the context from MOST-RECENT (back of list) to
-/// OLDEST (front). Binders are pushed onto the back at descent;
-/// shadowing means an inner-scope `x` rebinds the name and the
-/// inner binding is the one a free occurrence resolves to. Earlier
-/// versions iterated front-to-back and returned the OUTERMOST
-/// binder — a soundness bug for α-equivalence under shadowing:
-/// `λx. λx. x` vs `λa. λb. b` would compare as inequal because the
-/// inner `x` resolved to level 0 (outer x) while the inner `b`
-/// resolved to level 1 (inner b), failing the per-side level
-/// match in `cbpv_alpha_eq_ctx`. Both are K-combinator-shaped
-/// after one β; they MUST be α-equivalent.
-fn alpha_lookup(ctx: List<AlphaEntry>, name: Text) -> Int {
-    let n = ctx.len() as Int;
-    let mut i: Int = n - 1;
-    while i >= 0 {
-        let e: AlphaEntry = (ctx.get(i).unwrap()).clone();
-        if e.name == name {
-            return e.index;
-        }
+/// Compare the binding sites of two variables. The latest matching binder
+/// on either side shadows outer binders. Free variables compare by name.
+fn cbpv_same_variable(scope: &List<(Text, Text)>, x: &Text, y: &Text) -> Bool {
+    let mut i = scope.len() as Int;
+    while i > 0 {
         i = i - 1;
+        let pair = scope.get(i).unwrap();
+        let same_left = pair.0.eq(x);
+        let same_right = pair.1.eq(y);
+        if same_left || same_right { return same_left && same_right; }
     }
-    -1
+    x.eq(y)
 }
 
-/// α-equivalence: two terms are equal up to consistent renaming
-/// of bound variables. Free variables must match by name; bound
-/// variables are compared by binding depth ("de Bruijn level").
-///
-
-/// Implementation: walk both terms in lock-step, threading two
-/// renaming contexts. At each binder we push (binder_name,
-/// current_depth) onto each side; comparing variables looks up
-/// each side's current depth and checks they match (both refer to
-/// the same binder structurally).
+/// Compare two terms up to renaming of bound variables.
 public fn cbpv_alpha_eq(a: CbpvTerm, b: CbpvTerm) -> Bool {
-    let ctx_a: List<AlphaEntry> = List.new();
-    let ctx_b: List<AlphaEntry> = List.new();
-    cbpv_alpha_eq_ctx(a, b, ctx_a, ctx_b, 0)
+    let mut scope: List<(Text, Text)> = List.new();
+    cbpv_alpha_eq_ctx(&a, &b, &mut scope)
 }
 
-fn cbpv_alpha_eq_ctx(
-    a: CbpvTerm,
-    b: CbpvTerm,
-    ctx_a: List<AlphaEntry>,
-    ctx_b: List<AlphaEntry>,
-    depth: Int,
+fn cbpv_alpha_under(
+    scope: &mut List<(Text, Text)>, x: &Text, y: &Text, a: &CbpvTerm, b: &CbpvTerm,
 ) -> Bool {
+    scope.push((x.clone(), y.clone()));
+    let equal = cbpv_alpha_eq_ctx(a, b, scope);
+    scope.pop();
+    equal
+}
+
+fn cbpv_alpha_eq_ctx(a: &CbpvTerm, b: &CbpvTerm, scope: &mut List<(Text, Text)>) -> Bool {
     match (a, b) {
-        (CbpvTerm.Var { name: na }, CbpvTerm.Var { name: nb }) => {
-            let ia = alpha_lookup(ctx_a, na.clone());
-            let ib = alpha_lookup(ctx_b, nb.clone());
-            if ia == -1 && ib == -1 {
-                // Both free — must match by name.
-                na == nb
-            } else {
-                ia == ib
-            }
-        },
-        (CbpvTerm.Lam { param: pa, body: ba },
-         CbpvTerm.Lam { param: pb, body: bb }) => {
-            let mut ca: List<AlphaEntry> = ctx_a;
-            let mut cb: List<AlphaEntry> = ctx_b;
-            ca.push(AlphaEntry { name: pa, index: depth });
-            cb.push(AlphaEntry { name: pb, index: depth });
-            cbpv_alpha_eq_ctx(*ba, *bb, ca, cb, depth + 1)
-        },
-        (CbpvTerm.Thunk { inner: ia }, CbpvTerm.Thunk { inner: ib }) =>
-            cbpv_alpha_eq_ctx(*ia, *ib, ctx_a, ctx_b, depth),
-        (CbpvTerm.Return { value: va }, CbpvTerm.Return { value: vb }) =>
-            cbpv_alpha_eq_ctx(*va, *vb, ctx_a, ctx_b, depth),
-        (CbpvTerm.SeqTo { producer: pa, binder: bna, body: ba },
-         CbpvTerm.SeqTo { producer: pb, binder: bnb, body: bb }) => {
-            if !cbpv_alpha_eq_ctx(*pa, *pb, ctx_a.clone(), ctx_b.clone(), depth) {
-                return false;
-            }
-            let mut ca: List<AlphaEntry> = ctx_a;
-            let mut cb: List<AlphaEntry> = ctx_b;
-            ca.push(AlphaEntry { name: bna, index: depth });
-            cb.push(AlphaEntry { name: bnb, index: depth });
-            cbpv_alpha_eq_ctx(*ba, *bb, ca, cb, depth + 1)
-        },
-        (CbpvTerm.Force { value: va }, CbpvTerm.Force { value: vb }) =>
-            cbpv_alpha_eq_ctx(*va, *vb, ctx_a, ctx_b, depth),
-        (CbpvTerm.App { func: fa, arg: aa },
-         CbpvTerm.App { func: fb, arg: ab }) =>
-            cbpv_alpha_eq_ctx(*fa, *fb, ctx_a.clone(), ctx_b.clone(), depth)
-                && cbpv_alpha_eq_ctx(*aa, *ab, ctx_a, ctx_b, depth),
+        (CbpvTerm.Var { name: x },
+         CbpvTerm.Var { name: y }) =>
+            cbpv_same_variable(scope, x, y),
+        (CbpvTerm.Lam { param: x, body: a },
+         CbpvTerm.Lam { param: y, body: b }) =>
+            cbpv_alpha_under(scope, x, y, a.as_ref(), b.as_ref()),
+        (CbpvTerm.Thunk { inner: a },
+         CbpvTerm.Thunk { inner: b }) =>
+            cbpv_alpha_eq_ctx(a.as_ref(), b.as_ref(), scope),
+        (CbpvTerm.Return { value: a },
+         CbpvTerm.Return { value: b }) =>
+            cbpv_alpha_eq_ctx(a.as_ref(), b.as_ref(), scope),
+        (CbpvTerm.SeqTo { producer: p, binder: x, body: a },
+         CbpvTerm.SeqTo { producer: q, binder: y, body: b }) =>
+            cbpv_alpha_eq_ctx(p.as_ref(), q.as_ref(), scope)
+                && cbpv_alpha_under(scope, x, y, a.as_ref(), b.as_ref()),
+        (CbpvTerm.Force { value: a },
+         CbpvTerm.Force { value: b }) =>
+            cbpv_alpha_eq_ctx(a.as_ref(), b.as_ref(), scope),
+        (CbpvTerm.App { func: f, arg: x },
+         CbpvTerm.App { func: g, arg: y }) =>
+            cbpv_alpha_eq_ctx(f.as_ref(), g.as_ref(), scope)
+                && cbpv_alpha_eq_ctx(x.as_ref(), y.as_ref(), scope),
         _ => false,
     }
 }
@@ -528,22 +488,22 @@ implement PartialEq for CbpvTerm {
              CbpvTerm.Var { name: b }) => a == b,
             (CbpvTerm.Lam { param: pa, body: ba },
              CbpvTerm.Lam { param: pb, body: bb }) =>
-                pa == pb && **ba == **bb,
+                pa == pb && ba.as_ref().eq(bb.as_ref()),
             (CbpvTerm.Thunk { inner: ia },
              CbpvTerm.Thunk { inner: ib }) =>
-                **ia == **ib,
+                ia.as_ref().eq(ib.as_ref()),
             (CbpvTerm.Return { value: va },
              CbpvTerm.Return { value: vb }) =>
-                **va == **vb,
+                va.as_ref().eq(vb.as_ref()),
             (CbpvTerm.SeqTo { producer: pa, binder: ba, body: ya },
              CbpvTerm.SeqTo { producer: pb, binder: bb, body: yb }) =>
-                **pa == **pb && ba == bb && **ya == **yb,
+                pa.as_ref().eq(pb.as_ref()) && ba == bb && ya.as_ref().eq(yb.as_ref()),
             (CbpvTerm.Force { value: va },
              CbpvTerm.Force { value: vb }) =>
-                **va == **vb,
+                va.as_ref().eq(vb.as_ref()),
             (CbpvTerm.App { func: fa, arg: aa },
              CbpvTerm.App { func: fb, arg: ab }) =>
-                **fa == **fb && **aa == **ab,
+                fa.as_ref().eq(fb.as_ref()) && aa.as_ref().eq(ab.as_ref()),
             _ => false,
         }
     }
@@ -566,30 +526,30 @@ implement Display for CbpvTerm {
                 f.write_str(name.as_str()),
             CbpvTerm.Lam { param, body } => {
                 f.write_str(f"λ{param}. ".as_str())?;
-                (**body).fmt(f)
+                body.as_ref().fmt(f)
             },
             CbpvTerm.Thunk { inner } => {
                 f.write_str("thunk ")?;
-                (**inner).fmt(f)
+                inner.as_ref().fmt(f)
             },
             CbpvTerm.Return { value } => {
                 f.write_str("return ")?;
-                (**value).fmt(f)
+                value.as_ref().fmt(f)
             },
             CbpvTerm.SeqTo { producer, binder, body } => {
-                (**producer).fmt(f)?;
+                producer.as_ref().fmt(f)?;
                 f.write_str(f" to {binder}. ".as_str())?;
-                (**body).fmt(f)
+                body.as_ref().fmt(f)
             },
             CbpvTerm.Force { value } => {
                 f.write_str("force ")?;
-                (**value).fmt(f)
+                value.as_ref().fmt(f)
             },
             CbpvTerm.App { func, arg } => {
                 f.write_str("(")?;
-                (**func).fmt(f)?;
+                func.as_ref().fmt(f)?;
                 f.write_str(" ")?;
-                (**arg).fmt(f)?;
+                arg.as_ref().fmt(f)?;
                 f.write_str(")")
             },
         }

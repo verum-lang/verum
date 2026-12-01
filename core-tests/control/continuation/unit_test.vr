@@ -69,7 +69,7 @@ fn test_cc_variants_pairwise_disjoint() {
     let c = cc_const(Text.from("v"));
     let v = cc_var(Text.from("x"));
     let l = cc_lam(Text.from("x"), cc_var(Text.from("x")));
-    let r = cc_reset(c.clone());
+    let r = cc_reset(cc_const("v"));
     let s = cc_shift(Text.from("k"), cc_var(Text.from("k")));
     assert(c is CcTerm.Const && !(c is CcTerm.Var));
     assert(v is CcTerm.Var && !(v is CcTerm.Const));
@@ -214,12 +214,7 @@ fn test_cc_substitute_lam_shadowed_no_op() {
         Text.from("x"),
         cc_const(Text.from("v")),
     );
-    assert(result is CcTerm.Lam);
-    // The body should still be a Var (not substituted)
-    match result {
-        CcTerm.Lam { param: _, body } => assert(*body is CcTerm.Var),
-        _ => assert(false),
-    }
+    assert(cc_alpha_eq(result, cc_lam("bound", cc_var("bound"))));
 }
 
 @test
@@ -228,10 +223,33 @@ fn test_cc_substitute_lam_alpha_renames_to_avoid_capture() {
     // The result must NOT capture `y`.
     let lam = cc_lam(Text.from("y"), cc_var(Text.from("x")));
     let result = cc_substitute(lam, Text.from("x"), cc_var(Text.from("y")));
-    // After substitution, the original `y` must NOT be free
-    // (it was bound, and the inner `x` got replaced by free `y` which was
-    //  α-renamed away). The result is α-equivalent to λy'. y.
-    assert(result is CcTerm.Lam);
+    assert(cc_alpha_eq(result, cc_lam("fresh", cc_var("y"))));
+}
+
+@test
+fn test_cc_substitution_owns_repeated_terms_and_avoids_name_collisions() {
+    let repeated = cc_substitute(cc_app(cc_var("x"), cc_var("x")), "x", cc_lam("v", cc_var("v")));
+    let expected = cc_app(cc_lam("a", cc_var("a")), cc_lam("b", cc_var("b")));
+    assert(cc_alpha_eq(repeated, expected));
+
+    let abstraction = cc_lam("y", cc_app(cc_var("x"), cc_var("y'")));
+    let changed = cc_substitute(abstraction, "x", cc_var("y"));
+    assert(cc_alpha_eq(changed, cc_lam("bound", cc_app(cc_var("y"), cc_var("y'")))));
+
+    let untouched = cc_substitute(cc_lam("y", cc_var("y")), "y'", cc_var("y"));
+    assert(!cc_occurs_free(untouched, "y"));
+}
+
+@test
+fn test_cc_alpha_equivalence_resolves_the_innermost_binder() {
+    assert(cc_alpha_eq(
+        cc_lam("t", cc_lam("t", cc_var("t"))),
+        cc_lam("a", cc_lam("b", cc_var("b"))),
+    ));
+    assert(!cc_alpha_eq(
+        cc_lam("t", cc_lam("t", cc_var("t"))),
+        cc_lam("a", cc_lam("b", cc_var("a"))),
+    ));
 }
 
 // =============================================================================
@@ -240,20 +258,20 @@ fn test_cc_substitute_lam_alpha_renames_to_avoid_capture() {
 
 @test
 fn test_cc_step_stepped_variant() {
-    let s: CcStep = CcStep.Stepped { next: cc_const(Text.from("v")) };
+    let s: CcStep = cc_step(cc_reset(cc_const("v")));
     assert(s is CcStep.Stepped);
 }
 
 @test
 fn test_cc_step_normal_variant() {
-    let s: CcStep = CcStep.Normal { term: cc_const(Text.from("v")) };
+    let s: CcStep = cc_step(cc_const("v"));
     assert(s is CcStep.Normal);
 }
 
 @test
 fn test_cc_step_variants_disjoint() {
-    let st: CcStep = CcStep.Stepped { next: cc_const(Text.from("v")) };
-    let nm: CcStep = CcStep.Normal { term: cc_const(Text.from("v")) };
+    let st: CcStep = cc_step(cc_reset(cc_const("v")));
+    let nm: CcStep = cc_step(cc_const("v"));
     assert(st is CcStep.Stepped && !(st is CcStep.Normal));
     assert(nm is CcStep.Normal && !(nm is CcStep.Stepped));
 }
@@ -371,13 +389,13 @@ fn test_cc_normalise_gas_bounds_steps() {
 @test
 fn test_cc_alpha_eq_const_self() {
     let t = cc_const(Text.from("v"));
-    assert(cc_alpha_eq(t.clone(), t));
+    assert(cc_alpha_eq(cc_const("v"), t));
 }
 
 @test
 fn test_cc_alpha_eq_var_self() {
     let t = cc_var(Text.from("x"));
-    assert(cc_alpha_eq(t.clone(), t));
+    assert(cc_alpha_eq(cc_var("x"), t));
 }
 
 @test
