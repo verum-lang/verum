@@ -1469,7 +1469,7 @@ public fn to_config_value(t: &TomlValue) -> ConfigValue {
         TomlValue.TomlTable(t2) => {
             let mut out: Map<Text, ConfigValue> = Map.new();
             for (key, value) in t2.iter() {
-                out.insert(key.clone(), to_config_value(&value));
+                out.insert(key.clone(), to_config_value(value));
             }
             ConfigValue.ConfigTable(out)
         }
@@ -1504,7 +1504,7 @@ public fn from_config_value(v: &ConfigValue) -> Result<TomlValue, ConfigError> {
         ConfigValue.ConfigTable(t) => {
             let mut out: Map<Text, TomlValue> = Map.new();
             for (key, value) in t.iter() {
-                out.insert(key.clone(), from_config_value(&value)?);
+                out.insert(key.clone(), from_config_value(value)?);
             }
             Result.Ok(TomlValue.TomlTable(out))
         }

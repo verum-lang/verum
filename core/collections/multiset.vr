@@ -491,7 +491,7 @@ public type MultisetIter<T: Hash + Eq> is {
 implement<T: Hash + Eq> Iterator for MultisetIter<T> {
     type Item = (&T, Int);
 
-    fn next(&mut self) -> Maybe<Self.Item> {
+    fn next(&mut self) -> Maybe<(&T, Int)> {
         match self.inner.next() {
             Maybe.None    => Maybe.None,
             Maybe.Some(p) => Maybe.Some((p.0, *p.1)),
@@ -507,7 +507,7 @@ public type MultisetDistinctIter<T: Hash + Eq> is {
 implement<T: Hash + Eq> Iterator for MultisetDistinctIter<T> {
     type Item = &T;
 
-    fn next(&mut self) -> Maybe<Self.Item> { self.inner.next() }
+    fn next(&mut self) -> Maybe<&T> { self.inner.next() }
 }
 
 // =============================================================================

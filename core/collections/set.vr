@@ -246,12 +246,7 @@ implement<T: Hash + Eq> Set<T> {
     public fn to_list(&self) -> List<T>
     where T: Clone
     {
-        let mut result: List<T> = List.with_capacity(self.len());
-        let mut iter = self.iter();
-        while let Maybe.Some(item) = iter.next() {
-            result.push(item.clone());
-        }
-        result
+        self.inner.keys_list()
     }
 
     /// Consume the set and return its elements as a List.
@@ -278,11 +273,16 @@ implement<T: Hash + Eq> Set<T> {
 
     // Check if self is disjoint from other (no common elements).
     public fn is_disjoint(&self, other: &Set<T>) -> Bool {
-        if self.len() <= other.len() {
-            self.iter().all(|v| !other.contains(v))
+        let (smaller, larger) = if self.len() <= other.len() {
+            (self, other)
         } else {
-            other.iter().all(|v| !self.contains(v))
+            (other, self)
+        };
+        let mut iter = smaller.iter();
+        while let Maybe.Some(value) = iter.next() {
+            if larger.get(value).is_some() { return false; }
         }
+        true
     }
 
     // Check if self is subset of other.
@@ -290,7 +290,11 @@ implement<T: Hash + Eq> Set<T> {
         if self.len() > other.len() {
             return false;
         }
-        self.iter().all(|v| other.contains(v))
+        let mut iter = self.iter();
+        while let Maybe.Some(value) = iter.next() {
+            if other.get(value).is_none() { return false; }
+        }
+        true
     }
 
     // Check if self is superset of other.
@@ -308,7 +312,7 @@ implement<T: Hash + Eq> Set<T> {
             match iter.next() {
                 Maybe.None => break,
                 Maybe.Some(val) => {
-                    res.insert(val);
+                    if self.get(val).is_none() { res.insert(val.clone()); }
                 }
             }
         }
@@ -319,68 +323,21 @@ implement<T: Hash + Eq> Set<T> {
     public fn intersection(&self, other: &Set<T>) -> Set<T>
     where T: Clone
     {
-        let mut res = Set.new();
-        let mut iter = self.iter();
-        loop {
-            match iter.next() {
-                Maybe.None => break,
-                Maybe.Some(val) => {
-                    if other.contains(val) {
-                        res.insert(val);
-                    }
-                }
-            }
-        }
-        res
+        Set { inner: self.inner.intersection(&other.inner) }
     }
 
     // Difference: elements in self but not in other.
     public fn difference(&self, other: &Set<T>) -> Set<T>
     where T: Clone
     {
-        let mut res = Set.new();
-        let mut iter = self.iter();
-        loop {
-            match iter.next() {
-                Maybe.None => break,
-                Maybe.Some(val) => {
-                    if !other.contains(val) {
-                        res.insert(val);
-                    }
-                }
-            }
-        }
-        res
+        Set { inner: self.inner.difference(&other.inner) }
     }
 
     // Symmetric difference: elements in self || other but not both.
     public fn symmetric_difference(&self, other: &Set<T>) -> Set<T>
     where T: Clone
     {
-        let mut res = Set.new();
-        let mut iter1 = self.iter();
-        loop {
-            match iter1.next() {
-                Maybe.None => break,
-                Maybe.Some(val) => {
-                    if !other.contains(val) {
-                        res.insert(val);
-                    }
-                }
-            }
-        }
-        let mut iter2 = other.iter();
-        loop {
-            match iter2.next() {
-                Maybe.None => break,
-                Maybe.Some(val) => {
-                    if !self.contains(val) {
-                        res.insert(val);
-                    }
-                }
-            }
-        }
-        res
+        Set { inner: self.inner.symmetric_difference(&other.inner) }
     }
 
     // Union in place: add all elements from other.
@@ -392,7 +349,7 @@ implement<T: Hash + Eq> Set<T> {
             match iter.next() {
                 Maybe.None => break,
                 Maybe.Some(val) => {
-                    self.insert(val);
+                    self.insert(val.clone());
                 }
             }
         }
@@ -400,7 +357,7 @@ implement<T: Hash + Eq> Set<T> {
 
     // Intersection in place: keep only elements also in other.
     public fn retain_from_set(&mut self, other: &Set<T>) {
-        self.retain(|v| other.contains(v));
+        self.retain(|v| other.get(v).is_some());
     }
 
     // Difference in place: remove elements also in other.
@@ -410,7 +367,7 @@ implement<T: Hash + Eq> Set<T> {
             match iter.next() {
                 Maybe.None => break,
                 Maybe.Some(val) => {
-                    self.remove(val);
+                    self.inner.remove_by_ref(val);
                 }
             }
         }
@@ -425,10 +382,10 @@ implement<T: Hash + Eq> Set<T> {
             match iter.next() {
                 Maybe.None => break,
                 Maybe.Some(val) => {
-                    if self.contains(val) {
-                        self.remove(val);
+                    if self.get(val).is_some() {
+                        self.inner.remove_by_ref(val);
                     } else {
-                        self.insert(val);
+                        self.insert(val.clone());
                     }
                 }
             }
@@ -650,9 +607,9 @@ public type SetIter<T: Hash + Eq> is {
 };
 
 implement<T: Hash + Eq> Iterator for SetIter<T> {
-    type Item = T;
+    type Item = &T;
 
-    fn next(&mut self) -> Maybe<T> {
+    fn next(&mut self) -> Maybe<&T> {
         self.inner.next()
     }
 
@@ -663,7 +620,7 @@ implement<T: Hash + Eq> Iterator for SetIter<T> {
 
 // IntoIterator for SetIter so it can be used in for loops
 implement<T: Hash + Eq> IntoIterator for SetIter<T> {
-    type Item = T;
+    type Item = &T;
     type IntoIter = SetIter<T>;
 
     fn into_iter(self) -> SetIter<T> {
@@ -827,7 +784,7 @@ implement<T: Hash + Eq> PartialEq for Set<T> {
                 Maybe.None => break,
                 Maybe.Some(v) => {
                     let item: &T = v;
-                    if !other.contains(item) {
+                    if other.get(item).is_none() {
                         return false;
                     }
                 }
@@ -847,7 +804,7 @@ implement<T: Hash + Eq> PartialEq for Set<T> {
                 Maybe.None => break,
                 Maybe.Some(v) => {
                     let item: &T = v;
-                    if !other.contains(item) {
+                    if other.get(item).is_none() {
                         return true;
                     }
                 }
