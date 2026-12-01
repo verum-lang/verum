@@ -190,6 +190,8 @@ pub fn source_module_with_dependencies(
                     "clear",
                     "truncate",
                     "get",
+                    "first",
+                    "last",
                     "set",
                     "push",
                     "pop",

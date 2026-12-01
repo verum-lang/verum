@@ -728,8 +728,8 @@ fn execute_method_call(
             state, target, receiver, receiver_reg, args, dst, Some(arguments.into_boxed_slice()),
         );
     }
-    let list_get_element = state.module.get_string(StringId(method_id))
-        .filter(|name| name.rsplit('.').next() == Some("get"))
+    let list_read_element = state.module.get_string(StringId(method_id))
+        .filter(|name| matches!(name.rsplit('.').next(), Some("get" | "first" | "last")))
         .and_then(|_| {
             if let Some([element]) = call_witness_sidecar.as_deref() {
                 return Some(element.clone());
@@ -1775,7 +1775,7 @@ fn execute_method_call(
     if dispatch_receiver.is_ptr()
         && !dispatch_receiver.is_nil()
         && let Some(result) =
-            dispatch_array_method(state, dispatch_receiver, &bare_method_name, &args, list_get_element.as_ref())?
+            dispatch_array_method(state, dispatch_receiver, &bare_method_name, &args, list_read_element.as_ref())?
     {
         state.set_reg(dst, result);
         return Ok(DispatchResult::Continue);
@@ -10536,7 +10536,7 @@ pub(super) fn dispatch_array_method(
     receiver: Value,
     method: &str,
     args: &RegRange,
-    list_get_element: Option<&crate::types::TypeRef>,
+    list_read_element: Option<&crate::types::TypeRef>,
 ) -> InterpreterResult<Option<Value>> {
     // FATREF-DISPATCH-ROUTE-1 (#51): same regular-pointer contract as
     // dispatch_variant_method — marker-carrying refs never probe headers.
@@ -10659,14 +10659,18 @@ pub(super) fn dispatch_array_method(
         "is_empty" => Ok(Some(Value::from_bool(len == 0))),
 
         // ===== Element access =====
-        "get" => {
-            let idx = state.registers.get(caller_base, Reg(args.start.0)).as_i64() as usize;
+        "get" | "first" | "last" => {
+            let idx = match method {
+                "first" => 0,
+                "last" => len.saturating_sub(1),
+                _ => state.registers.get(caller_base, Reg(args.start.0)).as_i64() as usize,
+            };
             if idx < len {
                 let elem = get_array_element(state, ptr, header, idx)?;
                 let result = if header.type_id.is_list_like() {
                     // Both the initialized slot and the result own this element.
                     // Let source dispatch handle calls without an element witness.
-                    let Some(declared) = list_get_element else {
+                    let Some(declared) = list_read_element else {
                         return Ok(None);
                     };
                     try_alloc_variant_with_payload(
@@ -10676,26 +10680,6 @@ pub(super) fn dispatch_array_method(
                 } else {
                     make_some_value(state, elem)
                 }?;
-                Ok(Some(result))
-            } else {
-                let result = make_none_value(state)?;
-                Ok(Some(result))
-            }
-        }
-        "first" => {
-            if len > 0 {
-                let elem = get_array_element(state, ptr, header, 0)?;
-                let result = make_some_value(state, elem)?;
-                Ok(Some(result))
-            } else {
-                let result = make_none_value(state)?;
-                Ok(Some(result))
-            }
-        }
-        "last" => {
-            if len > 0 {
-                let elem = get_array_element(state, ptr, header, len - 1)?;
-                let result = make_some_value(state, elem)?;
                 Ok(Some(result))
             } else {
                 let result = make_none_value(state)?;
