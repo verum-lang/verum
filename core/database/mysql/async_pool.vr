@@ -147,7 +147,9 @@ implement AsyncMysqlPool {
             }
         } else {
             let _ = self.current.fetch_sub(1, MemoryOrdering.AcqRel);
-            match self.available_rx.recv().await {
+            let availability: &SerializedReceiver<AsyncMysqlConnection> = &self.available_rx;
+            let waiting = availability.recv();
+            match waiting.await {
                 Maybe.Some(h) => Result.Ok(AsyncMysqlPoolGuard {
                     handle: Maybe.Some(h),
                     available_tx: self.available_tx.clone(),
@@ -188,7 +190,11 @@ implement AsyncMysqlPoolGuard {
 
     public async fn release(mut self) {
         match self.handle.take() {
-            Maybe.Some(h) => { let _ = self.available_tx.send_async(h).await; }
+            Maybe.Some(h) => {
+                let available: &Sender<AsyncMysqlConnection> = &self.available_tx;
+                let send = available.send_async(h);
+                let _ = send.await;
+            }
             Maybe.None    => {}
         }
     }
