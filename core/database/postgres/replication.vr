@@ -92,6 +92,7 @@ mount core.database.postgres.wire.backend.{
 /// machinery; only the startup-param value and the legal command set
 /// differ. V0 ships logical wire end-to-end; physical commands
 /// (BASE_BACKUP / IDENTIFY_SYSTEM only) are reserved for V1.
+@derive(Clone)
 public type ReplicationMode is RmLogical | RmPhysical;
 
 public type LogicalReplicationOptions is {
@@ -565,8 +566,9 @@ implement PgReplicationConnection {
 
     /// Tear down the replication session. Closes the underlying
     /// connection — replication conns are not reusable.
-    public fn close(mut self) -> Result<(), DbError> {
-        self.conn.close()
+    public fn close(self) -> Result<(), DbError> {
+        let PgReplicationConnection { conn, .. } = self;
+        conn.close()
     }
 }
 

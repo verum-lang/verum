@@ -109,6 +109,7 @@ mount core.database.common.arena.{SpindleArena, ArenaScope, ApQuery};
 // Connection state — observable from outside.
 // -----------------------------------------------------------------------------
 
+@derive(Clone)
 public type PgConnState is
       PcsConnecting
     | PcsAuthenticating
