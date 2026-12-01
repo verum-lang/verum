@@ -1058,15 +1058,17 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     write = Some((dst, R::Value));
                 }
                 I::TextExtended { sub_op, operands }
-                    if reads_text_object || TextSubOpcode::from_byte(*sub_op)
+                    if reads_text_object || *sub_op == TextSubOpcode::TryZeroOwned as u8 || TextSubOpcode::from_byte(*sub_op)
                         .is_some_and(|op| op.meta().category == TextCategory::ConvertToText) =>
                 {
                     let Ok([dst, src]) = super::instruction::exact_operand_registers(operands) else {
                         return BodyFacts::unknown(instructions.len());
                     };
-                    let reads_descriptor = reads_text_object && sites.get(&pc)
+                    let erases_text = *sub_op == TextSubOpcode::TryZeroOwned as u8;
+                    let reads_descriptor = (reads_text_object || erases_text) && sites.get(&pc)
                         .is_some_and(|site| site.contains(&ReferenceSiteKind::ValueInput(src.0)));
                     use_input(src, if reads_descriptor { 1 } else { 8 }, &state);
+                    if erases_text { may_write = true; }
                     write = Some((dst, R::Value));
                 }
                 I::Assert { cond, .. } => use_input(*cond, 8, &state),

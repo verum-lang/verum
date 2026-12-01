@@ -23530,6 +23530,17 @@ fn lower_text_extended<'ctx>(
             ctx.set_register(destination.0, ctx.types().i64_type().const_zero().into());
             Ok(())
         }
+        code if code == verum_vbc::instruction::TextSubOpcode::TryZeroOwned as u8 => {
+            let [destination, receiver] = exact_operand_registers(operands)?;
+            let value = ctx.get_register(receiver.0)?;
+            let descriptor = ctx.reference_value_view(receiver.0, value)?;
+            let receiver = as_i64(ctx, descriptor, "zero_text_receiver")?;
+            let operation = super::text_storage::define_try_zero_owned(ctx.llvm_context(), ctx.get_module())?;
+            let erased = ctx.builder().build_call(operation, &[receiver.into()], "text_erased")
+                .or_llvm_err()?.basic_value_or("Text erasure result")?;
+            ctx.set_register(destination.0, erased);
+            Ok(())
+        }
         0x10 => {
             // ParseInt — the VBC emits (dst, text_ref); the pre-fix arm
             // expected (dst, ptr, len) and bailed on the 2-operand form,

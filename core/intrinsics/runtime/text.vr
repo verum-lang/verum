@@ -41,6 +41,11 @@ public unsafe fn text_adopt_owned(data: &unsafe Byte, len: Int, capacity: Int) -
 @intrinsic("text_release_storage")
 public fn text_release_storage(text: &mut Text);
 
+/// Volatile-zero the initialized bytes of owned Text. Borrowed storage
+/// returns false so its caller can replace the exclusively borrowed value.
+@intrinsic("text_try_zero_owned")
+pub(in core) fn text_try_zero_owned(text: &mut Text) -> Bool;
+
 /// Get byte length of Text.
 ///
 

@@ -21,6 +21,30 @@ fn dereferencing_the_selected_text_field_loads_its_value_once() {
 }
 
 #[test]
+fn erasing_a_text_loads_the_descriptor_from_the_issuing_place() {
+    source_image::run(r#"
+        @intrinsic("text_try_zero_owned") fn erase(value: &mut Text) -> Bool;
+        type Entry is { label: Text };
+        fn copy(value: &Text) -> Text { @intrinsic("text_copy", value) }
+        fn inspect(value: &Text) -> &[Byte] { @intrinsic("text_as_bytes", value) }
+        fn apply(operation: fn(&mut Text) -> Bool, value: &mut Text) -> Bool { operation(value) }
+        fn main() -> Int {
+            let mut local = copy(&"separate bytes");
+            let mut entry = Entry { label: copy(&local) };
+            if !erase(&mut local) || inspect(&local)[0] != 0u8 { return 11; }
+            if inspect(&entry.label)[0] != 115u8 { return 12; }
+            if !apply(erase, &mut entry.label) || inspect(&entry.label)[1] != 0u8 { return 13; }
+            let mut literal = "separate bytes";
+            let erased = erase(&mut literal);
+            let expected = if erased { 0u8 } else { 115u8 };
+            if inspect(&literal)[0] != expected { return 14; }
+            if inspect(&"separate bytes")[0] != 115u8 { return 15; }
+            73
+        }
+    "#);
+}
+
+#[test]
 fn copying_a_returned_text_field_preserves_the_source_and_owned_result() {
     use verum_codegen::llvm::verum_llvm::values::AnyValue;
     source_image::run_with(r#"

@@ -1493,6 +1493,13 @@ fn try_dispatch_intrinsic_function(
                 let arg = state.registers.get(caller_base, args_start);
                 return super::char_extended::general_category(arg, state.pc() as usize).map(Some);
             }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
+                crate::intrinsics::registry::InlineSequenceId::TextTryZeroOwned))
+            {
+                let receiver = state.registers.get(caller_base, args_start);
+                return super::text_storage::try_zero_owned(state, receiver)
+                    .map(|erased| Some(Value::from_bool(erased)));
+            }
             if let crate::intrinsics::registry::CodegenStrategy::LinuxSignal(op) = intrinsic.strategy {
                 let arg = state.registers.get(caller_base, args_start);
                 return state.execute_signal_watch(op, arg).map(Some);

@@ -65,6 +65,26 @@ fn inline_storage_releases_its_record_without_treating_interior_bytes_as_cbgr() 
 }
 
 #[test]
+fn erasure_respects_access_to_the_original_cbgr_extent() {
+    use super::super::cbgr_helpers::{encode_cbgr_ref, encode_cbgr_ref_mut};
+    let mut vm = vm();
+    let value = owned(&mut vm, b"secret", 17);
+    let data = TextStorage::checked(&vm.state, value).unwrap().data;
+    let slot = vm.state.registers.push_frame(1);
+    vm.state.registers.set_absolute(slot, value);
+    let generation = vm.state.registers.get_generation(slot);
+    let read = encode_cbgr_ref(slot, generation);
+    assert!(matches!(try_zero_owned(&mut vm.state, read), Err(InterpreterError::CapabilityDenied { .. })));
+    let write = encode_cbgr_ref_mut(slot, generation);
+    assert!(try_zero_owned(&mut vm.state, write).unwrap());
+    let storage = TextStorage::checked(&vm.state, value).unwrap();
+    assert_eq!((storage.data, storage.len, storage.capacity), (data, 6, 17));
+    // SAFETY: this original CBGR allocation remains live, with capacity+1 bytes.
+    assert_eq!(unsafe { std::slice::from_raw_parts(data, 8) }, &[0, 0, 0, 0, 0, 0, 0, 0x7f]);
+    storage.destroy(&mut vm.state).unwrap();
+}
+
+#[test]
 fn cached_literal_ownership_survives_local_cleanup() {
     let mut vm = vm();
     let object = vm.state.heap.alloc_text(b"module literal").unwrap();

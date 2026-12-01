@@ -12,6 +12,7 @@ use verum_fast_parser::Parser;
 use verum_llvm::{
     OptimizationLevel, context::Context, module::Module,
     targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine},
+    values::AnyValue,
 };
 use verum_vbc::{
     Instruction, Reg, TypeId, TypeRef, VbcModule,
@@ -37,6 +38,7 @@ struct Native {
     adopt_wide: Adopt,
     release: Release,
     release_wide: Release,
+    erase: unsafe extern "C" fn(u64) -> u64,
     destroy: Release,
     destroy_helper: Release,
     replace: unsafe extern "C" fn(u64, u64),
@@ -59,6 +61,7 @@ impl Native {
                 adopt_wide: *library.get(b"adopt_wide").unwrap(),
                 release: *library.get(b"release").unwrap(),
                 release_wide: *library.get(b"release_wide").unwrap(),
+                erase: *library.get(b"erase").unwrap(),
                 destroy: *library.get(b"destroy").unwrap(),
                 destroy_helper: *library.get(b"destroy_helper").unwrap(),
                 replace: *library.get(b"replace").unwrap(),
@@ -130,9 +133,10 @@ fn operations<'ctx>(context: &'ctx Context, module: &Module<'ctx>, wire: &VbcMod
             (if base == 0 { "adopt" } else { "adopt_wide" }, TextSubOpcode::AdoptOwned, 3),
             (if base == 0 { "release" } else { "release_wide" }, TextSubOpcode::ReleaseStorage, 1),
             (if base == 0 { "copy" } else { "copy_wide" }, TextSubOpcode::Copy, 1),
+            (if base == 0 { "erase" } else { "erase_wide" }, TextSubOpcode::TryZeroOwned, 1),
         ] {
             let params = [context.ptr_type(Default::default()).into(), word.into(), word.into()];
-            let ty = if operation == TextSubOpcode::Copy { word.fn_type(&[word.into()], false) }
+            let ty = if matches!(operation, TextSubOpcode::Copy | TextSubOpcode::TryZeroOwned) { word.fn_type(&[word.into()], false) }
                 else if arity == 3 { word.fn_type(&params, false) }
                 else { context.void_type().fn_type(&[word.into()], false) };
             let function = module.add_function(name, ty, None);
@@ -240,6 +244,10 @@ fn observe<'ctx>(context: &'ctx Context, module: &Module<'ctx>) {
 }
 
 fn with_native(run: impl FnOnce(&Native, &Path)) {
+    with_native_profile(false, run)
+}
+
+fn with_native_profile(optimized: bool, run: impl FnOnce(&Native, &Path)) {
     let _exclusive = NATIVE.lock().unwrap();
     let (wire, constant) = fixture();
     let context = Context::create();
@@ -259,6 +267,18 @@ fn with_native(run: impl FnOnce(&Native, &Path)) {
     module.set_triple(&triple);
     module.set_data_layout(&machine.get_target_data().get_data_layout());
     module.verify().unwrap();
+    if optimized {
+        module.run_passes("default<O3>", &machine, verum_llvm::passes::PassBuilderOptions::create()).unwrap();
+        let ir = module.print_to_string().to_string();
+        let start = ir.find(" @erase(").expect("erasure export");
+        let body = ir[start..].split_once("\n}").unwrap().0;
+        // The helper may be inlined or retained by this LLVM version.
+        let operation = if body.contains("@verum_text_try_zero_owned(") {
+            module.get_function("verum_text_try_zero_owned").unwrap().print_to_string().to_string()
+        } else { body.to_string() };
+        assert!(operation.lines().any(|line| line.contains("call") && line.contains("@llvm.memset.") && line.contains("i1 true")),
+            "erasure must retain the volatile wipe at -O3: {operation}");
+    }
     let directory = tempfile::Builder::new().prefix("text-storage-")
         .tempdir_in(std::env::var_os("CARGO_TARGET_DIR").expect("private target on development volume")).unwrap();
     let object = directory.path().join("storage.o");
@@ -266,7 +286,7 @@ fn with_native(run: impl FnOnce(&Native, &Path)) {
     machine.write_to_file(module, FileType::Object, &object).unwrap();
     let mut linker = Command::new("cc");
     linker.arg(&object).args(["-dynamiclib", "-nostdlib", "-lSystem", "-Wl,-dead_strip"]);
-    for name in ["allocate", "adopt", "adopt_wide", "release", "release_wide", "destroy", "destroy_helper", "replace", "literal", "duplicate", "copy", "copy_wide", "from_cstr", "snapshot", "arm"] {
+    for name in ["allocate", "adopt", "adopt_wide", "release", "release_wide", "erase", "destroy", "destroy_helper", "replace", "literal", "duplicate", "copy", "copy_wide", "from_cstr", "snapshot", "arm"] {
         linker.arg(format!("-Wl,-exported_symbol,_{name}"));
     }
     let output = linker.arg("-o").arg(&image).output().unwrap();
@@ -275,6 +295,31 @@ fn with_native(run: impl FnOnce(&Native, &Path)) {
     // this library outlives the calls and their storage. No runtime is replaced.
     let library = unsafe { libloading::Library::new(&image) }.unwrap();
     run(&Native::load(&library), &image);
+}
+
+#[test]
+fn erasure_preserves_storage_identity_and_only_wipes_owned_initialized_bytes_at_o3() {
+    with_native_profile(true, |native, _| {
+        // SAFETY: all descriptors come from their real producers and the byte
+        // pointers are read only before their owners are destroyed.
+        unsafe {
+            let bytes = (native.allocate)(17, 1);
+            std::ptr::write_bytes(bytes, 0x7d, 17);
+            let text = (native.adopt)(bytes, 7, 16);
+            let copy = (native.duplicate)(text);
+            assert_ne!(*(copy as *const u64), bytes as u64);
+            assert_eq!((native.erase)(text), 1);
+            assert_eq!(std::slice::from_raw_parts(text as *const u64, 3), &[bytes as u64, 7, 16]);
+            assert_eq!(std::slice::from_raw_parts(bytes, 8), &[0; 8]);
+            assert_eq!(*bytes.add(8), 0x7d);
+            let copy_bytes = *(copy as *const *const u8);
+            assert_eq!(std::slice::from_raw_parts(copy_bytes, 7), &[0x7d; 7]);
+            let literal = (native.literal)();
+            assert_eq!((native.erase)(literal), 0);
+            assert_eq!(std::slice::from_raw_parts(*(literal as *const *const u8), 6), b"pooled");
+            for value in [text, copy, literal] { (native.destroy)(value); }
+        }
+    });
 }
 
 #[test]

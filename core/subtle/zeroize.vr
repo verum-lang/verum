@@ -45,9 +45,6 @@
 //  secure_zero_bytes(ptr, n) -> () unsafe // raw pointer + length
 //
 
-// All three forms compile to the same `CSecureZero` opcode.
-//
-
 // # Correctness invariants
 //
 
@@ -65,14 +62,10 @@
 // * `secure_zero` does NOT release the underlying allocation. It
 //  only wipes the bytes. If you also want to release, call the
 //  appropriate `drop` / `dealloc` *after* `secure_zero`.
-// * The buffer must be writeable. Calling on a read-only slice
-//  produces an LLVM-IR-level write to read-only memory and
-//  segfaults at runtime.
-// * Volatile semantics protect against compiler-pass elision, NOT
-//  against a hostile optimiser at higher levels (e.g. profile-
-//  guided memory rewriting). If you need a stronger guarantee,
-//  add `#[inline(never)]` discipline upstream and run a third-
-//  party IR audit.
+// * The slice API requires exclusive access. The raw entry point
+//   also requires the caller to establish the writable extent.
+// * Erasure covers the initialized bytes of the supplied value.
+//   Copies made before erasure retain their original contents.
 //
 
 
@@ -83,6 +76,7 @@
 )
 module core.subtle.zeroize;
 
+mount core.intrinsics.runtime.text.text_try_zero_owned;
 
 // =============================================================================
 // Public API
@@ -99,9 +93,8 @@ module core.subtle.zeroize;
 /// # Safety
 /// * `ptr` must be non-null and point to a writable region of at
 ///  least `n` bytes.
-/// * Caller must not retain references / pointers into the region
-///  after this call returns — the contents are now 0x00 and any
-///  stale references would observe the zeroes.
+/// * The caller must have exclusive access to those bytes throughout
+///   the write. Subsequent reads of the live region observe zeroes.
 public unsafe fn secure_zero_bytes(ptr: &mut Byte, n: USize) {
     @intrinsic("secure_zero", ptr, n)
 }
@@ -116,21 +109,18 @@ public fn secure_zero(slice: &mut [Byte]) {
     }
 }
 
-/// Zero the storage backing a `Text` value.
-///
-
-/// The Text continues to logically refer to "the same string" but
-/// every byte of its storage is now 0x00. Use just before
-/// dropping a Text that held a password / API key / session token.
-///
-
-/// Note: if the Text is a "small string" (inline storage in the
-/// Value tagged-union), `as_mut_bytes` returns a slice into the
-/// inline buffer and zeroising clears the bytes there — exactly
-/// the same observable effect as the heap-allocated case.
+/// Replace every byte in the Text with NUL, preserving its byte length.
+/// Owned bytes are wiped with volatile writes. A value backed by a literal
+/// or another producer's storage receives its own zero-filled buffer.
 public fn secure_zero_text(text: &mut Text) {
-    let bytes = text.as_mut_bytes();
-    secure_zero(bytes);
+    if !text_try_zero_owned(text) {
+        let len = text.len();
+        let mut cleared = Text.with_capacity(len);
+        while cleared.len() < len {
+            cleared.push_byte(0u8);
+        }
+        *text = cleared;
+    }
 }
 
 // =============================================================================

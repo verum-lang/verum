@@ -2,32 +2,24 @@
 // core-tests/security/util/zeroize/unit_test.vr
 // =============================================================================
 //
-// `core/security/util/zeroize.vr` —
+// `core/subtle/zeroize.vr` —
 //   * secure_zero(&mut [Byte])     — volatile memset on slice
 //   * secure_zero_text(&mut Text)  — zero backing storage of a Text
 // =============================================================================
 
 mount core.subtle.zeroize.{secure_zero, secure_zero_text};
-mount core.base.maybe.{Maybe, Some, None};
-mount core.base.result.{Result, Ok, Err};
 
 // =============================================================================
 // Section 1: secure_zero on byte slices
 // =============================================================================
 
-// @ignore — secure_zero intrinsic does not propagate writes through the
-// Tier-0 interpreter dispatch (NEW defect class: `secure_zero` intrinsic
-// stub at `verum_vbc/src/intrinsics` accepts pointer + length but does not
-// mutate the buffer slice header observed by the caller). Pin LOCK-IN
-// after `secure_zero` intrinsic is wired into the interpreter dispatch.
 @test
-@ignore
 fn test_secure_zero_clears_all_bytes() {
     let mut buf: List<Byte> = [];
     buf.push(0x41_u8);
     buf.push(0x42_u8);
     buf.push(0x43_u8);
-    secure_zero(&mut buf);
+    secure_zero(buf.as_mut_slice());
     assert_eq(buf[0], 0_u8);
     assert_eq(buf[1], 0_u8);
     assert_eq(buf[2], 0_u8);
@@ -41,7 +33,7 @@ fn test_secure_zero_preserves_length() {
     buf.push(0x33_u8);
     buf.push(0x44_u8);
     let n_before = buf.len();
-    secure_zero(&mut buf);
+    secure_zero(buf.as_mut_slice());
     assert_eq(buf.len(), n_before);
     assert_eq(buf.len(), 4);
 }
@@ -49,28 +41,24 @@ fn test_secure_zero_preserves_length() {
 @test
 fn test_secure_zero_empty_buffer_is_no_op() {
     let mut buf: List<Byte> = [];
-    secure_zero(&mut buf);
+    secure_zero(buf.as_mut_slice());
     assert_eq(buf.len(), 0);
 }
 
-// @ignore — same defect as test_secure_zero_clears_all_bytes.
 @test
-@ignore
 fn test_secure_zero_single_byte() {
     let mut buf: List<Byte> = [];
     buf.push(0xFF_u8);
-    secure_zero(&mut buf);
+    secure_zero(buf.as_mut_slice());
     assert_eq(buf[0], 0_u8);
 }
 
-// @ignore — same defect as test_secure_zero_clears_all_bytes.
 @test
-@ignore
 fn test_secure_zero_max_byte() {
     let mut buf: List<Byte> = [];
     buf.push(0xFF_u8);
     buf.push(0xFF_u8);
-    secure_zero(&mut buf);
+    secure_zero(buf.as_mut_slice());
     assert_eq(buf[0], 0_u8);
     assert_eq(buf[1], 0_u8);
 }
@@ -80,7 +68,7 @@ fn test_secure_zero_already_zero_idempotent() {
     let mut buf: List<Byte> = [];
     buf.push(0_u8);
     buf.push(0_u8);
-    secure_zero(&mut buf);
+    secure_zero(buf.as_mut_slice());
     assert_eq(buf[0], 0_u8);
     assert_eq(buf[1], 0_u8);
 }
@@ -89,13 +77,17 @@ fn test_secure_zero_already_zero_idempotent() {
 // Section 2: secure_zero_text
 // =============================================================================
 
-// @ignore — Text receiver lost to Int kind in `Text.as_mut_bytes` dispatch
-// (known Text codegen 8-byte-scalar receiver-shape regression).
 @test
-@ignore
 fn test_secure_zero_text_clears_backing_storage() {
-    let mut t: Text = "secret".to_text();
+    let mut t = Text.with_capacity(24);
+    t.push_str(&"päss同text");
+    let original = t.as_ptr() as Int;
+    let independent = Text.from(&t);
     secure_zero_text(&mut t);
+    assert_eq(t.as_ptr() as Int, original);
+    assert_eq(t.len(), 12);
+    assert_eq(t.capacity(), 24);
+    assert_eq(independent, "päss同text");
     let bytes = t.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -104,21 +96,23 @@ fn test_secure_zero_text_clears_backing_storage() {
     }
 }
 
-// @ignore — same Text.as_mut_bytes regression.
 @test
-@ignore
 fn test_secure_zero_text_preserves_length() {
-    let mut t: Text = "abcdefgh".to_text();
-    let n_before = t.as_bytes().len();
+    let mut t = "abc";
     secure_zero_text(&mut t);
-    assert_eq(t.as_bytes().len(), n_before);
+    assert_eq(t.len(), 3);
+    assert_eq(t.as_bytes()[0], 0u8);
+    assert_eq(t.as_bytes()[2], 0u8);
+    let mut literal = "shared-literal";
+    secure_zero_text(&mut literal);
+    assert_eq(literal.len(), 14);
+    assert_eq(literal.as_bytes()[13], 0u8);
+    assert_eq("shared-literal".as_bytes()[13], 108u8);
 }
 
-// @ignore — same Text.as_mut_bytes regression.
 @test
-@ignore
 fn test_secure_zero_text_empty_no_op() {
-    let mut t: Text = "".to_text();
+    let mut t = "";
     secure_zero_text(&mut t);
     assert_eq(t.as_bytes().len(), 0);
 }

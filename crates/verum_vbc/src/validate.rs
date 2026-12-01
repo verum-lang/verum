@@ -901,6 +901,26 @@ impl<'a> Validator<'a> {
                     reason: format!("invalid immediate fence ordering {ordering}"),
                 });
             }
+            Instruction::TextExtended { sub_op, operands }
+                if *sub_op == crate::instruction::TextSubOpcode::TryZeroOwned.to_byte() =>
+            {
+                if self.module.header.version_minor < crate::format::TEXT_ERASURE_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "owned Text erasure requires VBC minor 85 or newer".into(),
+                    });
+                }
+                let mut cursor = 0;
+                let mut register = || crate::encoding::decode_reg(operands, &mut cursor);
+                match (register(), register()) {
+                    (Ok(dst), Ok(receiver)) if cursor == operands.len() => {
+                        self.check_reg(dst, max_reg, &func_name);
+                        self.check_reg(receiver, max_reg, &func_name);
+                    }
+                    _ => self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "owned Text erasure requires exactly two registers".into(),
+                    }),
+                }
+            }
             Instruction::SysExtended { sub_op, operands }
                 if *sub_op == crate::instruction::SysSubOpcode::BacktraceFrames.to_byte() =>
             {

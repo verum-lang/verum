@@ -9760,6 +9760,22 @@ impl TypeChecker {
         self.source_type_registration.type_equalities.extend(type_equalities.iter().cloned());
 
         let (param_types, declared_output) = self.callable_term_telescope(func, true)?;
+        if func.body.is_none()
+            && crate::core_pipeline::extract_intrinsic_name(func)
+                .and_then(|name| verum_vbc::intrinsics::lookup_intrinsic(&name))
+                .is_some_and(|entry| matches!(entry.intrinsic.strategy,
+                    verum_vbc::intrinsics::registry::CodegenStrategy::InlineSequence(
+                        verum_vbc::intrinsics::registry::InlineSequenceId::TextTryZeroOwned)))
+            && (param_types.as_slice() != [Type::reference(true, Type::text())]
+                || declared_output.as_ref() != Some(&Type::bool())
+                || func.is_async || func.is_generator || !func.contexts.is_empty())
+        {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E400".into(),
+                msg: "Text erasure requires the synchronous intrinsic signature fn(&mut Text) -> Bool".into(),
+                span: func.span,
+            });
+        }
         let explicit_return_type = declared_output.or_else(|| super::callable_properties::owned_slot_body_result(func));
         let term_owner = (param_types.iter().any(Type::contains_term_parameter)
             || explicit_return_type.as_ref().is_some_and(Type::contains_term_parameter))

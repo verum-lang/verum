@@ -38552,11 +38552,13 @@ impl VbcCodegen {
             }
 
             // Text operations
-            InlineSequenceId::TextCopy | InlineSequenceId::TextCapacity | InlineSequenceId::TextAdoptOwned | InlineSequenceId::TextReleaseStorage => {
+            InlineSequenceId::TextCopy | InlineSequenceId::TextCapacity | InlineSequenceId::TextAdoptOwned
+            | InlineSequenceId::TextReleaseStorage | InlineSequenceId::TextTryZeroOwned => {
                 let operation = match seq_id {
                     InlineSequenceId::TextCopy => crate::instruction::TextSubOpcode::Copy,
                     InlineSequenceId::TextCapacity => crate::instruction::TextSubOpcode::Capacity,
                     InlineSequenceId::TextAdoptOwned => crate::instruction::TextSubOpcode::AdoptOwned,
+                    InlineSequenceId::TextTryZeroOwned => crate::instruction::TextSubOpcode::TryZeroOwned,
                     _ => crate::instruction::TextSubOpcode::ReleaseStorage,
                 };
                 let mut operands = verum_common::List::new().into();

@@ -451,6 +451,12 @@ fn expand_sequence(
             let [scalar] = args else { return false };
             e.emit(crate::unicode_category::instruction(dest, *scalar));
         }
+        InlineSequenceId::TextTryZeroOwned => {
+            e.emit(Instruction::TextExtended {
+                sub_op: crate::instruction::TextSubOpcode::TryZeroOwned as u8,
+                operands: extended_operands(dest, args),
+            });
+        }
         InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotBorrow { .. } => return false,
         InlineSequenceId::DequeStorageTake
         | InlineSequenceId::DequeStorageWrite

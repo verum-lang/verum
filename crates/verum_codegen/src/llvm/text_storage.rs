@@ -383,6 +383,69 @@ pub(super) fn define_release_functions<'ctx>(
     Ok(())
 }
 
+/// Read the source-visible fields after checking their extent against the byte
+/// owner's receipt. Borrowed storage has no writable spare capacity.
+fn checked_bytes<'ctx>(
+    context: &'ctx Context, builder: &Builder<'ctx>, module: &Module<'ctx>,
+    descriptor: PointerValue<'ctx>, owned: IntValue<'ctx>,
+) -> Result<([IntValue<'ctx>; 3], PointerValue<'ctx>)> {
+    let word = context.i64_type();
+    let load = |offset| -> Result<IntValue<'ctx>> {
+        Ok(builder.build_load(word, slot(context, builder, descriptor, offset)?, "text_field")
+            .or_llvm_err()?.into_int_value())
+    };
+    let data = load(super::runtime::TEXT_PTR_OFFSET)?;
+    let len = load(super::runtime::TEXT_LEN_OFFSET)?;
+    let capacity = load(super::runtime::TEXT_CAP_OFFSET)?;
+    let fixed = builder.build_int_compare(IntPredicate::EQ, capacity, word.const_zero(), "text_fixed").or_llvm_err()?;
+    let valid = builder.build_or(owned, fixed, "text_capacity_valid").or_llvm_err()?;
+    require(context, builder, module, valid, "text_capacity_accepted")?;
+    let extent = builder.build_select(owned, capacity, len, "text_extent").or_llvm_err()?.into_int_value();
+    let bytes = builder.build_int_to_ptr(data, context.ptr_type(AddressSpace::default()), "text_bytes").or_llvm_err()?;
+    validate_shape(context, builder, module, bytes, len, Some(extent))?;
+    Ok(([data, len, capacity], bytes))
+}
+
+/// Return true after a volatile wipe of the actual owned bytes. The caller
+/// can detach borrowed storage without ever writing into the original.
+pub(super) fn define_try_zero_owned<'ctx>(
+    context: &'ctx Context, module: &Module<'ctx>,
+) -> Result<FunctionValue<'ctx>> {
+    let word = context.i64_type();
+    let function = get_or_declare_function(module, "verum_text_try_zero_owned",
+        word.fn_type(&[word.into()], false));
+    if function.get_first_basic_block().is_some() { return Ok(function); }
+    function.set_linkage(Linkage::Internal);
+    let builder = context.create_builder();
+    builder.position_at_end(context.append_basic_block(function, "entry"));
+    let value = function.get_first_param().or_internal("Text erasure receiver")?.into_int_value();
+    let descriptor = builder.build_int_to_ptr(value, context.ptr_type(AddressSpace::default()), "text_descriptor").or_llvm_err()?;
+    let present = builder.build_is_not_null(descriptor, "text_present").or_llvm_err()?;
+    require(context, &builder, module, present, "text_live")?;
+    let receipt = builder.build_load(word, slot(context, &builder, descriptor, RECEIPT_OFFSET)?, "text_receipt")
+        .or_llvm_err()?.into_int_value();
+    let owned = context.append_basic_block(function, "text_owned");
+    let borrowed = context.append_basic_block(function, "text_borrowed");
+    let invalid = context.append_basic_block(function, "text_invalid_storage_receipt");
+    let tag = |kind: Receipt| word.const_int(kind as u64, false);
+    builder.build_switch(receipt, invalid, &[
+        (tag(Receipt::Static), borrowed), (tag(Receipt::ArenaBorrowed), borrowed),
+        (tag(Receipt::OsBorrowed), borrowed), (tag(Receipt::ArenaCbgr), owned), (tag(Receipt::OsCbgr), owned),
+    ]).or_llvm_err()?;
+    builder.position_at_end(invalid);
+    trap(context, &builder, module)?;
+    for (block, can_erase) in [(owned, true), (borrowed, false)] {
+        builder.position_at_end(block);
+        let flag = context.bool_type().const_int(u64::from(can_erase), false);
+        let ([_, len, _], data) = checked_bytes(context, &builder, module, descriptor, flag)?;
+        if can_erase {
+            super::ffi::FfiLowering::new(context).lower_secure_zero(&builder, module, data, len)?;
+        }
+        builder.build_return(Some(&word.const_int(u64::from(can_erase), false))).or_llvm_err()?;
+    }
+    Ok(function)
+}
+
 /// Replace the value behind an existing Text reference without changing that
 /// descriptor's identity. Data ownership moves; the consumed source descriptor
 /// retires in its own allocator domain.
@@ -416,16 +479,8 @@ fn define_replace_function<'ctx>(context: &'ctx Context, module: &Module<'ctx>) 
         let arena = builder.build_int_compare(IntPredicate::ULE, receipt, word.const_int(Receipt::ArenaCbgr as u64, false), "text_replacement_arena").or_llvm_err()?;
         let borrowed = builder.build_select(arena, word.const_int(Receipt::ArenaBorrowed as u64, false), word.const_int(Receipt::OsBorrowed as u64, false), "text_replacement_borrowed_receipt").or_llvm_err()?.into_int_value();
         let owned = builder.build_int_compare(IntPredicate::NE, receipt, borrowed, "text_replacement_owns_bytes").or_llvm_err()?;
-        let data = load(super::runtime::TEXT_PTR_OFFSET)?;
-        let length = load(super::runtime::TEXT_LEN_OFFSET)?;
-        let capacity = load(super::runtime::TEXT_CAP_OFFSET)?;
-        let borrowed_capacity = builder.build_int_compare(IntPredicate::EQ, capacity, word.const_zero(), "text_borrowed_capacity_zero").or_llvm_err()?;
-        let capacity_valid = builder.build_or(owned, borrowed_capacity, "text_replacement_capacity_valid").or_llvm_err()?;
-        require(context, &builder, module, capacity_valid, "text_replacement_capacity_accepted")?;
-        let extent = builder.build_select(owned, capacity, length, "text_replacement_extent").or_llvm_err()?.into_int_value();
-        let bytes = builder.build_int_to_ptr(data, pointer_type, "text_replacement_bytes").or_llvm_err()?;
-        validate_shape(context, &builder, module, bytes, length, Some(extent))?;
-        states.push((descriptor, borrowed, owned, [data, length, capacity]));
+        let (fields, _) = checked_bytes(context, &builder, module, descriptor, owned)?;
+        states.push((descriptor, borrowed, owned, fields));
     }
     let done = context.append_basic_block(function, "text_replacement_done");
     let replace = context.append_basic_block(function, "text_replace_distinct_value");

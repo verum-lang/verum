@@ -11991,6 +11991,15 @@ impl TypeChecker {
                 return self.check_raw_store_intrinsic(operation.intrinsic, args, expr);
             }
             match operation.intrinsic.strategy {
+                CodegenStrategy::InlineSequence(InlineSequenceId::TextTryZeroOwned) => {
+                    let [_, text] = args.as_slice() else {
+                        return Err(TypeError::wrong_arg_count(
+                            operation.intrinsic.name.into(), 1, args.len() - 1, expr.span,
+                        ));
+                    };
+                    self.check_expr(text, &Type::reference(true, Type::text()))?;
+                    return Ok(Type::bool());
+                }
                 CodegenStrategy::DirectOpcode(opcode @ (Opcode::GradBegin | Opcode::GradEnd)) => {
                     let [_, value] = args.as_slice() else {
                         return Err(TypeError::wrong_arg_count(

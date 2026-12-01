@@ -93,6 +93,46 @@ pub(super) fn extents(state: &InterpreterState, receiver: Value) -> InterpreterR
     Ok((storage.len, if storage.capacity == 0 { storage.len } else { storage.capacity }))
 }
 
+/// Wipe the initialized part of an owned Text. Borrowed bytes require a fresh
+/// zero-filled value at the caller's place, leaving their producer's data live.
+pub(super) fn try_zero_owned(state: &mut InterpreterState, receiver: Value) -> InterpreterResult<bool> {
+    use super::cbgr_helpers::{MutableValueSlot, resolve_receiver_place};
+
+    let place = resolve_receiver_place(state, receiver)?;
+    place.require_write()?;
+    if place.value.is_small_string() {
+        let len = place.value.as_small_string().len();
+        if len == 0 { return Ok(true); }
+        // Inline strings use NUL padding. A same-length all-NUL result needs a
+        // length-bearing descriptor. Replace the actual inline bytes with a
+        // volatile write to the issuing slot after successful allocation.
+        let slot = MutableValueSlot::resolve(state, place.reference)?;
+        let address: *mut Value = match slot {
+            MutableValueSlot::Register(index) => state.registers.live_slot_mut(index)
+                .ok_or_else(|| invalid("Text erasure requires a live register"))?,
+            MutableValueSlot::Memory(address) => address,
+            _ => return Err(invalid("Text erasure requires a complete Value slot")),
+        };
+        let object = state.heap.alloc_text(&[0; 6][..len])?;
+        state.record_allocation();
+        // SAFETY: the exclusive Value slot is live. Heap allocation neither
+        // resizes the register file nor moves existing heap objects.
+        unsafe { address.write_volatile(Value::from_ptr(object.as_ptr().cast::<u8>())); }
+        return Ok(true);
+    }
+
+    let storage = TextStorage::checked(state, place.value)?;
+    storage.validate_release(state)?;
+    let flags = storage.object.header().flags;
+    if flags.intersects(heap::ObjectFlags::MODULE_LITERAL | heap::ObjectFlags::TEXT_BORROWED) {
+        return Ok(false);
+    }
+    // SAFETY: the receipt and live extent establish a writable inline or
+    // CBGR-owned allocation. The exclusive receiver remains live throughout.
+    unsafe { super::cbgr::zero_volatile(storage.data.cast_mut(), storage.len); }
+    Ok(true)
+}
+
 /// A read capability obtained from live storage, valid until the next mutation.
 pub(super) struct TextStorage {
     pub object: heap::Object,

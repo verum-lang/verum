@@ -151,8 +151,8 @@ fn list_storage_operations_exclude_suspension_without_certifying_element_cleanup
 }
 
 #[test]
-fn text_storage_retirement_and_adoption_complete_on_the_calling_stack() {
-    for name in ["text_adopt_owned", "text_release_storage"] {
+fn text_storage_operations_complete_on_the_calling_stack() {
+    for name in ["text_adopt_owned", "text_release_storage", "text_try_zero_owned"] {
         let mut operation = lookup_intrinsic(name).unwrap().intrinsic.clone();
         assert_eq!(operation.call_bound(), IntrinsicCallBound::Synchronous, "{name}");
         operation.strategy = lookup_intrinsic("drop_in_place").unwrap().intrinsic.strategy.clone();

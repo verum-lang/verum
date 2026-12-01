@@ -413,6 +413,124 @@ fn text_queries_reject_an_integer_operand() {
     }
 }
 
+#[test]
+fn erasure_writes_the_issuing_place_and_accepts_only_its_owned_bytes() {
+    let erase = |result: Reg| Instruction::TextExtended {
+        sub_op: TextSubOpcode::TryZeroOwned as u8,
+        operands: vec![result.0 as u8, 1],
+    };
+    let (module, _) = create_module(encode(&[
+        Instruction::RefMut { dst: Reg(1), src: Reg(0) },
+        erase(Reg(2)),
+        Instruction::Ret { value: Reg(0) },
+    ]), &[]);
+    let mut interpreter = Interpreter::new(module);
+    let short = Value::from_small_string("é").unwrap();
+    let zero = interpreter.execute_function_with_args(FunctionId(0), &[short]).unwrap();
+    assert_canonical_record(&zero, "\0\0");
+    assert_eq!(short.as_small_string().as_str(), "é");
+
+    for (pooled, reserved) in [(true, false), (false, false), (false, true)] {
+        let object = if reserved {
+            interpreter.state.heap.alloc_text_with_capacity(b"owner", 12)
+        } else {
+            interpreter.state.heap.alloc_text(b"owner")
+        }.unwrap();
+        if pooled {
+            // SAFETY: this fixture marks its freshly allocated literal record.
+            unsafe { (*object.as_ptr()).flags.insert(verum_vbc::interpreter::ObjectFlags::MODULE_LITERAL); }
+        }
+        let value = Value::from_ptr(object.as_ptr().cast::<u8>());
+        let (bytes, len) = value_as_text_record(&value).unwrap();
+        assert_eq!(len, 5);
+        let result = interpreter.execute_function_with_args(FunctionId(0), &[value]).unwrap();
+        assert_eq!(result, value);
+        assert_eq!(value_as_text_record(&result).unwrap(), (bytes, len));
+        // SAFETY: the live owner retains the same initialized five-byte region.
+        let actual = unsafe { std::slice::from_raw_parts(bytes, 5) };
+        assert_eq!(actual, if pooled { b"owner" } else { &[0; 5] });
+    }
+
+    let (readonly, _) = create_module(encode(&[
+        Instruction::Ref { dst: Reg(1), src: Reg(0) },
+        erase(Reg(2)),
+        Instruction::Ret { value: Reg(2) },
+    ]), &[]);
+    let mut interpreter = Interpreter::new(readonly);
+    let owned = interpreter.alloc_string("immutable reference").unwrap();
+    let error = interpreter.execute_function_with_args(FunctionId(0), &[owned]).unwrap_err();
+    assert!(matches!(error, verum_vbc::interpreter::InterpreterError::CapabilityDenied { .. }));
+    assert_canonical_record(&owned, "immutable reference");
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn erasure_as_a_function_value_keeps_its_exclusive_abi_on_the_wire() {
+    use verum_vbc::types::{CbgrTier, Mutability, TypeRef};
+    use verum_vbc::{codegen::VbcCodegen, deserialize::deserialize_module_validated, serialize::serialize_module};
+
+    let ast = verum_fast_parser::Parser::new(r#"
+        module erasure;
+        @intrinsic("text_try_zero_owned") fn renamed(value: &mut Text) -> Bool;
+        fn apply(operation: fn(&mut Text) -> Bool, value: &mut Text) -> Bool { operation(value) }
+        fn indirect(value: Text) -> Bool { let mut owned = value; apply(renamed, &mut owned) }
+    "#).parse_module().unwrap();
+    let source = VbcCodegen::new().compile_module(&ast).unwrap();
+    let decoded = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    let mut previous_minor = serialize_module(&source).unwrap();
+    previous_minor[6..8].copy_from_slice(&84u16.to_le_bytes());
+    let error = deserialize_module_validated(&previous_minor).unwrap_err();
+    assert!(error.to_string().contains("requires VBC minor 85"), "{error}");
+    for module in [source, decoded] {
+        let invoke = module.find_function_by_name("erasure.indirect").unwrap();
+        let intrinsic = module.find_function_by_name("erasure.renamed").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.clone().into()).unwrap();
+        let text = Value::from_small_string("short").unwrap();
+        assert!(vm.execute_function_with_args(invoke, &[text]).unwrap().as_bool());
+        for change_parameter in [true, false] {
+            let mut malformed = module.clone();
+            let function = malformed.get_function_mut(intrinsic).unwrap();
+            if change_parameter {
+                function.params[0].type_ref = TypeRef::Reference {
+                    inner: Box::new(TypeRef::Concrete(TypeId::TEXT)),
+                    mutability: Mutability::Immutable, tier: CbgrTier::Tier0,
+                };
+            } else {
+                function.semantic_return = Some(TypeRef::Concrete(TypeId::INT));
+            }
+            let error = deserialize_module_validated(&serialize_module(&malformed).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("requires (&mut Text) -> Bool"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn erasure_wire_checks_the_version_and_both_registers_before_execution() {
+    use verum_vbc::{deserialize::deserialize_module_validated, serialize::serialize_module};
+
+    let load = |operands: &[u8], minor: u16| {
+        let body = encode(&[
+            Instruction::TextExtended {
+                sub_op: TextSubOpcode::TryZeroOwned.to_byte(),
+                operands: operands.to_vec(),
+            },
+            Instruction::Ret { value: Reg(0) },
+        ]);
+        let (mut module, _) = create_module(body, &[]);
+        Arc::make_mut(&mut module).functions[0].register_count = 300;
+        let mut bytes = serialize_module(&module).unwrap();
+        bytes[6..8].copy_from_slice(&minor.to_le_bytes());
+        deserialize_module_validated(&bytes)
+    };
+    let version = verum_vbc::format::VERSION_MINOR;
+    let wide_registers = [0x81, 0x00, 0x81, 0x01];
+    load(&wide_registers, version).expect("two declared wide registers");
+    assert!(load(&wide_registers, 84).is_err());
+    for operands in [&[0][..], &[0, 1, 2], &[0, 0x81], &[0x82, 0, 1], &[0, 0x82, 0]] {
+        assert!(load(operands, version).is_err(), "unexpected operands {operands:?}");
+    }
+}
+
 // =============================================================================
 // as_bytes composition (BYTE_SLICE over the record's inline bytes)
 // =============================================================================

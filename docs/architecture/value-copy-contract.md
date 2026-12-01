@@ -205,6 +205,10 @@ Text producers issue a storage receipt separately from length and capacity.
 Typed destruction releases the backing allocation and descriptor through their
 recorded allocation domains; borrowed or pooled bytes are not freed. Replacing
 an owned descriptor validates both receipts before releasing the old backing.
+An exclusive `secure_zero_text` wipes the initialized bytes of owned storage
+with volatile writes. For a pooled literal or borrowed byte buffer, it
+replaces the caller's value with an independent, same-length NUL buffer.
+A previously copied Text retains its original bytes.
 The source compiler emits cleanup for owned locals, parameters, aggregate
 components and observed temporaries. Native lowering does not infer cleanup at
 return or register overwrite from a table shared across control-flow branches.

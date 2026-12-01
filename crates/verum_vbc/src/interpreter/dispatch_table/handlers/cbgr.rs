@@ -18,6 +18,17 @@ use crate::types::TypeId;
 use crate::value::{Capabilities, FatRef, Value};
 use verum_common::cbgr::caps;
 
+/// Volatile-zero an initialized byte extent.
+///
+/// # Safety
+/// For a nonzero length, the caller owns this many writable bytes at `data`.
+pub(super) unsafe fn zero_volatile(data: *mut u8, len: usize) {
+    for offset in 0..len {
+        // SAFETY: offset is within the caller-provided extent.
+        unsafe { data.add(offset).write_volatile(0); }
+    }
+}
+
 // ============================================================================
 // CBGR Reference Operations
 // ============================================================================
@@ -4228,22 +4239,10 @@ fn cbgr_extended_body(
             }
             let size = size_raw as usize;
 
-            if !dst_ptr.is_null() && size > 0 {
-                // SAFETY: size is bounded to <= MAX_FFI_ALLOCATION_SIZE and
-                // dst_ptr has been null-checked. Volatile writes
-                // ensure the compiler doesn't elide the loop on the
-                // host side either (defence-in-depth — the
-                // interpreter's runtime ABI ought to be observable
-                // even though Rust optimisers shouldn't see across
-                // this fn boundary).
-                unsafe {
-                    let mut p = dst_ptr;
-                    let end = dst_ptr.add(size);
-                    while p < end {
-                        std::ptr::write_volatile(p, 0u8);
-                        p = p.add(1);
-                    }
-                }
+            if !dst_ptr.is_null() {
+                // SAFETY: the unsafe raw intrinsic's caller supplies the
+                // writable extent, bounded above before entering this loop.
+                unsafe { zero_volatile(dst_ptr, size); }
             }
             Ok(DispatchResult::Continue)
         }

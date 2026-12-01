@@ -1768,16 +1768,20 @@ impl IntrinsicLowering {
             }),
 
             // Text operations
-            InlineSequenceId::TextCopy | InlineSequenceId::TextAdoptOwned | InlineSequenceId::TextReleaseStorage => self.emit(MlirOp {
+            InlineSequenceId::TextCopy | InlineSequenceId::TextAdoptOwned
+            | InlineSequenceId::TextReleaseStorage | InlineSequenceId::TextTryZeroOwned => self.emit(MlirOp {
                 name: match seq_id {
                     InlineSequenceId::TextCopy => "verum.text.copy",
                     InlineSequenceId::TextAdoptOwned => "verum.text.adopt_owned",
+                    InlineSequenceId::TextTryZeroOwned => "verum.text.try_zero_owned",
                     _ => "verum.text.release_storage",
                 }.into(),
                 attrs: vec![],
-                result_types: if !matches!(seq_id, InlineSequenceId::TextReleaseStorage) {
-                    vec![MlirType::I64]
-                } else { vec![] },
+                result_types: match seq_id {
+                    InlineSequenceId::TextReleaseStorage => vec![],
+                    InlineSequenceId::TextTryZeroOwned => vec![MlirType::I1],
+                    _ => vec![MlirType::I64],
+                },
                 operands: operands.to_vec(),
                 region: None,
             }),

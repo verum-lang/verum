@@ -7,6 +7,34 @@ use verum_fast_parser::Parser;
 use verum_types::{Type, TypeChecker};
 
 #[test]
+fn erasing_text_requires_exclusive_access_and_returns_its_receipt_status() {
+    let accepted = errors(r#"
+        @intrinsic("text_try_zero_owned") fn renamed(text: &mut Text) -> Bool;
+        fn erase(text: &mut Text) -> Bool { @intrinsic("text_try_zero_owned", text) }
+    "#);
+    assert!(accepted.is_empty(), "{accepted:?}");
+    for (parameters, call, result) in [
+        ("text: &Text", "text", "Bool"),
+        ("number: &mut Int", "number", "Bool"),
+        ("text: Text", "text", "Bool"),
+        ("text: &mut Text", "text", "Int"),
+        ("text: &mut Text", "text, text", "Bool"),
+    ] {
+        let source = format!(r#"fn erase({parameters}) -> {result} {{ @intrinsic("text_try_zero_owned", {call}) }}"#);
+        assert!(!errors(&source).is_empty(), "{source}");
+    }
+    for (params, result) in [("&Text", "Bool"), ("&mut Int", "Bool"), ("&mut Text", "Int")] {
+        let source = format!(r#"@intrinsic("text_try_zero_owned") fn renamed(text: {params}) -> {result};"#);
+        assert!(errors(&source).iter().any(|message| message.contains("fn(&mut Text) -> Bool")), "{source}");
+    }
+    let pure = errors(r#"
+        @intrinsic("text_try_zero_owned") pure fn renamed(text: &mut Text) -> Bool;
+        pure fn erase(text: &mut Text) -> Bool { renamed(text) }
+    "#);
+    assert!(pure.iter().any(|message| message.contains("ImpurePureFunction")), "{pure:?}");
+}
+
+#[test]
 fn recording_checks_the_operand_and_exposes_only_its_declared_result() {
     let accepted = errors(r#"
         fn record<T>(value: T) -> Int {

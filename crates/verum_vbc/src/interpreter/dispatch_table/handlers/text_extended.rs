@@ -60,6 +60,11 @@ fn text_extended_body(
             }
             state.set_reg(dst, Value::unit());
         }
+        Some(TextSubOpcode::TryZeroOwned) => {
+            let receiver = read_reg(state)?;
+            let erased = super::text_storage::try_zero_owned(state, state.get_reg(receiver))?;
+            state.set_reg(dst, Value::from_bool(erased));
+        }
         Some(TextSubOpcode::Copy) => {
             let src = read_reg(state)?;
             let value = super::cbgr_helpers::resolve_receiver(state, state.get_reg(src))?;
