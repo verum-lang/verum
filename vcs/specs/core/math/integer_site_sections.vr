@@ -1,0 +1,48 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, examples
+
+module integer_site_client;
+mount core.math.examples.{IntegerPathSieve, maximal_sieve, integer_path_id, integer_path_compose, integer_path_source, integer_path_target, trivial_site, constant_integer_presheaf};
+mount core.math.infinity_topos.{DescentObstruction, DescentResult, check_descent, compute_cech_nerve};
+
+fn probe_sieves() -> Int {
+    let seven = integer_path_id(7);
+    let nine = integer_path_id(9);
+    let maximal = maximal_sieve(7);
+    let empty = IntegerPathSieve.Empty(7);
+    if !maximal.contains(&seven) || maximal.contains(&nine) || empty.contains(&seven) { return 11; }
+    if !maximal.contains_composite(&seven, &seven) || maximal.contains_composite(&nine, &seven) { return 12; }
+    let composite = integer_path_compose(integer_path_id(7), integer_path_id(7));
+    if integer_path_source(&composite) != 7 || integer_path_target(&composite) != 7 { return 13; }
+    match empty.pullback(&seven) {
+        Maybe.Some(back) => { if back.target() != 7 || back.contains(&seven) { return 14; } },
+        _ => return 15,
+    };
+    if maximal.pullback(&nine).is_some() { return 16; }
+    let site = trivial_site();
+    if !site.topology().is_covering(7, &maximal) || !site.topology().is_covering(7, &empty) { return 17; }
+    if site.topology().is_covering(9, &maximal) { return 18; }
+    1
+}
+fn probe_sections() -> Int {
+    let cover: List<Int> = [2, 5];
+    let nerve = match compute_cech_nerve(&cover, 9, 1) { Result.Ok(value) => value, _ => return 21 };
+    let sections = constant_integer_presheaf();
+    let good: List<Int> = [-6, -6];
+    match check_descent(&sections, &good, &nerve, -6) {
+        DescentResult.Satisfied { global_section } => { if global_section != -6 { return 22; } },
+        _ => return 23,
+    };
+    let wrong: List<Int> = [-6, 8];
+    match check_descent(&sections, &wrong, &nerve, -6) {
+        DescentResult.Failed { obstruction: DescentObstruction.GlobalRestriction { index, restricted, assigned } } => {
+            if index != 1 || restricted != -6 || assigned != 8 { return 24; }
+        },
+        _ => return 25,
+    };
+    1
+}
+fn main() -> Int { if probe_sieves() == 1 && probe_sections() == 1 { 0 } else { 1 } }

@@ -36,12 +36,13 @@
 )
 module core.math.examples;
 
-mount core.math.hott.{Equiv, IsContr, PathInt, refl_int, path_trans};
+mount core.math.epistemic.EpistemicStatus;
+mount core.math.hott.{Equiv, IsContr, PathInt, refl_int, path_source, path_target, path_trans};
 mount core.math.simplicial.{
     Simplex, SimplicialSet, KanComplex, InfinityGroupoid, Nerve,
     SimplicialHomotopy,
     simplex_standard, simplex_zero, simplex_one,
-    horn_2_1, horn_is_inner, horn_count_for,
+    horn_2_1, horn_is_inner, horn_is_outer, horn_count_for,
 };
 mount core.math.infinity_category.{
     walking_arrow_dim, one_object_category_dim, identity_functor_handle,
@@ -52,7 +53,7 @@ mount core.math.infinity_category.{
 };
 mount core.math.simplicial.{Horn};
 mount core.math.infinity_topos.{
-    Sieve, GrothendieckTopology, Site, InfPresheaf, InfSheaf,
+    CechRestrictions,
     GeometricMorphism, id_geometric,
     InfinityTopos,
 };
@@ -350,85 +351,47 @@ public fn z3_eq_congruence() -> Z3EqCongruence {
 // 2. IntegerPathCategory — paths of integers as a concrete structure
 // =============================================================================
 
-/// A concrete category-like structure: objects are integers, and a
-/// morphism from `a` to `b` is an integer `δ = b - a` (the "delta").
-/// This is the free category on the additive structure of Z and is
-/// isomorphic to the discrete simplicial set with Z as its set of
-/// 0-simplices.
+/// Integer objects and path witnesses, compared here by their endpoints.
 public type IntegerPathCategory is {
-    /// Placeholder — the structure is purely in the operations below.
     marker: Int,
 };
 
-/// Identity morphism on integer object `a`: the zero delta.
-public fn integer_path_id(a: Int) -> PathInt {
-    refl_int(a)
-}
+/// Identity at the supplied integer.
+public fn integer_path_id(a: Int) -> PathInt { refl_int(a) }
 
-/// Composition of two integer paths. If `p : a = b` and `q : b = c`,
-/// the composite is `a = c` (using `path_trans` from hott.vr).
+/// Compose the first path followed by the second.
 public fn integer_path_compose(p: PathInt, q: PathInt) -> PathInt {
-    // Was a hand-rolled literal with a `witness: p.witness && q.witness`
-    // field. `PathInt` has no `witness` — it is { lhs, rhs, proof_tag } —
-    // and the compiler resolved the name against SIX position-disagreeing
-    // candidates from other types, picking `Refactoring.witness` at index 4.
-    // A three-field record was therefore written at slot 4: out of bounds,
-    // silently. The doc above already named the right implementation.
     path_trans(p, q)
 }
 
-/// Source of an integer path.
-public fn integer_path_source(p: &PathInt) -> Int {
-    p.lhs
-}
+public fn integer_path_source(p: &PathInt) -> Int { path_source(p) }
+public fn integer_path_target(p: &PathInt) -> Int { path_target(p) }
 
-/// Target of an integer path.
-public fn integer_path_target(p: &PathInt) -> Int {
-    p.rhs
+fn same_path_endpoints(a: &PathInt, b: &PathInt) -> Bool {
+    path_source(a) == path_source(b) && path_target(a) == path_target(b)
 }
-
-// Full `Category` instance for `IntegerPathCategory` — the concrete
-// acid test for the category-theoretic protocol. Objects are `Int`
-// (represented by their base vertex) and morphisms are `PathInt`
-// records capturing source/target. Every `@verify(formal)`
-// obligation (left identity, right identity, associativity) is
-// discharged at the theorem level below.
 
 implement Category<Int, PathInt> for IntegerPathCategory {
-    // Both bodies used to spell a `witness` field that `PathInt` does not
-    // have — it is { lhs, rhs, proof_tag } — and the guessed index landed at
-    // slot 4 of a three-slot record. `refl_int` and `path_trans` are the
-    // operations hott.vr already exports for exactly these two laws.
-    fn id(a: &Int) -> PathInt {
-        refl_int(*a)
-    }
-
-    fn compose(f: &PathInt, g: &PathInt) -> PathInt {
-        // Restates `path_trans` rather than calling it: the protocol hands
-        // us references, `path_trans` takes `PathInt` by value, and `PathInt`
-        // carries no Clone/Copy impl to bridge that. Two lines of law, kept
-        // next to a pointer at the authority, beats inventing a conversion.
-        PathInt { lhs: f.lhs, rhs: g.rhs, proof_tag: f.proof_tag + g.proof_tag }
-    }
-
-    fn source(f: &PathInt) -> Int {
-        f.lhs
-    }
-
-    fn target(f: &PathInt) -> Int {
-        f.rhs
-    }
+    fn id(a: &Int) -> PathInt { integer_path_id(*a) }
+    fn compose(f: &PathInt, g: &PathInt) -> PathInt { integer_path_compose(*f, *g) }
+    fn source(f: &PathInt) -> Int { path_source(f) }
+    fn target(f: &PathInt) -> Int { path_target(f) }
 
     fn left_identity(f: &PathInt) -> Bool {
-        true
+        let composed = integer_path_compose(integer_path_id(path_source(f)), *f);
+        same_path_endpoints(&composed, f)
     }
 
     fn right_identity(f: &PathInt) -> Bool {
-        true
+        let composed = integer_path_compose(*f, integer_path_id(path_target(f)));
+        same_path_endpoints(&composed, f)
     }
 
     fn associativity(f: &PathInt, g: &PathInt, h: &PathInt) -> Bool {
-        true
+        if path_target(f) != path_source(g) || path_target(g) != path_source(h) { return false; }
+        let left = integer_path_compose(integer_path_compose(*f, *g), *h);
+        let right = integer_path_compose(*f, integer_path_compose(*g, *h));
+        same_path_endpoints(&left, &right)
     }
 }
 
@@ -1341,117 +1304,96 @@ public fn trivial_enriched() -> TrivialEnriched {
 }
 
 // =============================================================================
-// 2.21. ToposExampleMaximalSieve / DiscreteTopology — concrete ∞-topos data
+// 2.21. Sieves on integer paths
 // =============================================================================
 
-/// The **maximal sieve** on an ∞-category: contains every morphism.
-/// Trivially closed under precomposition. Concrete acid test for the
-/// `Sieve<C>` protocol.
-public type ToposExampleMaximalSieve is {
-    marker: Int,
-};
+/// The empty and maximal sieves, each over its own integer object.
+public type IntegerPathSieve is Empty(Int) | Maximal(Int);
 
-implement Sieve<IntegerPathCategory> for ToposExampleMaximalSieve {
-    fn contains(f: &Int) -> Bool {
-        true
+implement IntegerPathSieve {
+    public fn target(&self) -> Int {
+        match self {
+            IntegerPathSieve.Empty(object) => *object,
+            IntegerPathSieve.Maximal(object) => *object,
+        }
     }
 
-    fn closed_under_precomposition(f: &Int, g: &Int) -> Bool {
-        true
-    }
-}
-
-/// The **discrete topology** on an ∞-category: every sieve is
-/// covering. All three Grothendieck axioms hold trivially (the
-/// pullback of a covering sieve is covering because all sieves are).
-/// Concrete acid test for the `GrothendieckTopology<C>` protocol.
-public type DiscreteTopology is {
-    marker: Int,
-};
-
-implement GrothendieckTopology<IntegerPathCategory> for DiscreteTopology {
-    fn is_covering(c: &Int, s: &Int) -> Bool {
-        true
+    public fn contains(&self, arrow: &PathInt) -> Bool {
+        match self {
+            IntegerPathSieve.Empty(_) => false,
+            IntegerPathSieve.Maximal(object) => path_target(arrow) == *object,
+        }
     }
 
-    fn maximality(c: &Int) -> Bool {
-        true
+    /// Check membership of the composite first followed by next.
+    public fn contains_composite(&self, first: &PathInt, next: &PathInt) -> Bool {
+        path_target(first) == path_source(next) && self.contains(next)
     }
 
-    fn stability(c: &Int, c_prime: &Int, f: &Int, s: &Int) -> Bool {
-        true
-    }
-
-    fn transitivity(c: &Int, s: &Int, r: &Int) -> Bool {
-        true
+    /// Pull back along an arrow ending at the base object of this sieve.
+    public fn pullback(&self, along: &PathInt) -> Maybe<IntegerPathSieve> {
+        if path_target(along) != self.target() { return Maybe.None; }
+        let source = path_source(along);
+        match self {
+            IntegerPathSieve.Empty(_) => Maybe.Some(IntegerPathSieve.Empty(source)),
+            IntegerPathSieve.Maximal(_) => Maybe.Some(IntegerPathSieve.Maximal(source)),
+        }
     }
 }
 
-/// Integer handle used by the legacy topos example. To pair a category
-/// and its topology, use `core.math.infinity_topos.Site.new(category, topology)`.
+/// In the finest topology each sieve over the specified object covers it.
+public type DiscreteTopology is ();
+
+implement DiscreteTopology {
+    public fn is_covering(&self, object: Int, sieve: &IntegerPathSieve) -> Bool {
+        sieve.target() == object
+    }
+}
+
+/// The ordinary integer-path category with this topology on its sieves.
 public type TrivialSite is {
-    marker: Int,
+    category: IntegerPathCategory,
+    topology: DiscreteTopology,
 };
 
 implement TrivialSite {
-    fn underlying_category(&self) -> Int {
-        self.marker
-    }
-
-    fn topology(&self) -> Int {
-        0
-    }
+    public fn underlying_category(&self) -> &IntegerPathCategory { &self.category }
+    public fn topology(&self) -> &DiscreteTopology { &self.topology }
 }
 
-/// Public alias — short name for the topos example.
-public type MaximalSieve is ToposExampleMaximalSieve;
-
-/// Smart constructor for the maximal sieve.
-@inline(always)
-public fn maximal_sieve() -> ToposExampleMaximalSieve {
-    ToposExampleMaximalSieve { marker: 0 }
+public fn maximal_sieve(object: Int) -> IntegerPathSieve {
+    IntegerPathSieve.Maximal(object)
 }
 
-/// Smart constructor for the discrete topology.
-public fn discrete_topology() -> DiscreteTopology {
-    DiscreteTopology { marker: 0 }
-}
+public fn discrete_topology() -> DiscreteTopology { DiscreteTopology }
 
-/// Construct the integer handle for the topos example.
 public fn trivial_site() -> TrivialSite {
-    TrivialSite { marker: 0 }
+    TrivialSite { category: integer_path_category(), topology: discrete_topology() }
 }
 
 // =============================================================================
-// 2.22. ConstantInfPresheaf — concrete `InfPresheaf<C>` instance
+// 2.22. Constant integer sections on a finite cover
 // =============================================================================
 
-/// The **constant ∞-presheaf** on `IntegerPathCategory` — sends every
-/// object to the same ∞-groupoid handle. Concrete acid test for the
-/// `InfPresheaf<C>` protocol.
-public type ConstantInfPresheaf is {
-    marker: Int,
-};
+/// All restrictions in the constant integer presheaf are identity maps.
+/// Its finite compatible families can be checked with check_descent.
+public type ConstantIntegerPresheaf is ();
 
-implement InfPresheaf<IntegerPathCategory> for ConstantInfPresheaf {
-    fn apply(c: &Int) -> Int {
-        0
+implement CechRestrictions for ConstantIntegerPresheaf {
+    fn to_member(&self, target: Int, member: Int, global_section: Int) -> Int {
+        global_section
+    }
+
+    fn from_first(&self, first: Int, second: Int, first_section: Int) -> Int {
+        first_section
+    }
+
+    fn from_second(&self, first: Int, second: Int, second_section: Int) -> Int {
+        second_section
     }
 }
 
-// The constant ∞-presheaf is also an ∞-sheaf: the descent condition
-// holds trivially because every covering sieve maps to the constant
-// value, which is already a homotopy limit.
-implement InfSheaf<IntegerPathCategory> for ConstantInfPresheaf {
-    fn descent(c: &Int, s: &Int) -> Bool {
-        true
-    }
-}
-
-/// Smart constructor for the constant ∞-presheaf.
-public fn constant_inf_presheaf() -> ConstantInfPresheaf {
-    ConstantInfPresheaf { marker: 0 }
-}
+public fn constant_integer_presheaf() -> ConstantIntegerPresheaf { ConstantIntegerPresheaf }
 
 // =============================================================================
 // 2.23. TrivialCartesianMorphism / TrivialCoCartesian — concrete fibration
@@ -2058,45 +2000,76 @@ public fn identity_geometric_morphism() -> IdentityGeometricMorphism {
 // 2.30. PointSimplicialSet — concrete `SimplicialSet → KanComplex → InfinityGroupoid`
 // =============================================================================
 
-/// The **point simplicial set** ∆[0]: every n-simplex collapses to
-/// the single 0-simplex, face and degeneracy are the identity.
-/// All simplicial identities hold trivially, every horn is filled
-/// by the point itself, so it is a Kan complex and therefore an
-/// ∞-groupoid. Concrete acid test for the full chain
-/// `SimplicialSet → KanComplex → InfinityGroupoid`.
+/// The point has one n-simplex in every degree n. Its n+1 vertices
+/// all have label zero.
 public type PointSimplicialSet is {
     marker: Int,
 };
 
+fn point_face(s: &Simplex, index: Int{>= 0}) -> Simplex {
+    let n = s.dimension();
+    assert(s.is_at_vertex(0), "simplex is outside the point");
+    assert(n > 0 && index <= n, "invalid simplex face index");
+    Simplex.at_vertex(n - 1, 0)
+}
+
+fn point_degeneracy(s: &Simplex, index: Int{>= 0}) -> Simplex {
+    let n = s.dimension();
+    assert(s.is_at_vertex(0), "simplex is outside the point");
+    assert(index <= n, "invalid simplex degeneracy index");
+    assert(n < Int.MAX - 1, "simplex vertex count overflows");
+    Simplex.at_vertex(n + 1, 0)
+}
+
+fn point_face_face(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
+    if !s.is_at_vertex(0) || s.dimension() < 2 || i >= j || j > s.dimension() { return false; }
+    point_face(&point_face(s, j), i) == point_face(&point_face(s, i), j - 1)
+}
+
+fn point_degeneracy_degeneracy(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
+    if !s.is_at_vertex(0) || i > j || j > s.dimension() { return false; }
+    point_degeneracy(&point_degeneracy(s, j), i) == point_degeneracy(&point_degeneracy(s, i), j + 1)
+}
+
+fn point_face_degeneracy(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
+    let n = s.dimension();
+    if !s.is_at_vertex(0) || j > n || i > n + 1 { return false; }
+    let left = point_face(&point_degeneracy(s, j), i);
+    if i < j { return left == point_degeneracy(&point_face(s, i), j - 1); }
+    if i == j || i == j + 1 { return left == *s; }
+    left == point_degeneracy(&point_face(s, i - 1), j)
+}
+
 implement SimplicialSet for PointSimplicialSet {
     fn n_simplices(n: Int{>= 0}) -> List<Simplex> {
-        [Simplex { dim: 0, vertices: [0] }]
+        [Simplex.at_vertex(n, 0)]
     }
 
     fn face(s: &Simplex, i: Int{>= 0}) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        point_face(s, i)
     }
 
     fn degeneracy(s: &Simplex, i: Int{>= 0}) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        point_degeneracy(s, i)
     }
 
     fn face_face_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_face_face(s, i, j)
     }
 
     fn degeneracy_degeneracy_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_degeneracy_degeneracy(s, i, j)
     }
 
     fn face_degeneracy_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_face_degeneracy(s, i, j)
     }
 }
 
 implement KanComplex for PointSimplicialSet {
     fn fill_horn(h: &Horn) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        assert(horn_is_inner(h) || horn_is_outer(h), "invalid horn");
+        Simplex.at_vertex(h.dimension(), 0)
     }
 }
 
@@ -2104,7 +2077,7 @@ implement InfinityGroupoid for PointSimplicialSet {}
 
 /// The point nerve — the nerve of the trivial category with one
 /// object and one (identity) morphism. Every inner horn has exactly
-/// one filler (the point 0-simplex). Concrete acid test for the
+/// one filler in the same dimension. Concrete acid test for the
 /// `Nerve` protocol.
 public type PointNerve is {
     marker: Int,
@@ -2112,33 +2085,35 @@ public type PointNerve is {
 
 implement SimplicialSet for PointNerve {
     fn n_simplices(n: Int{>= 0}) -> List<Simplex> {
-        [Simplex { dim: 0, vertices: [0] }]
+        [Simplex.at_vertex(n, 0)]
     }
 
     fn face(s: &Simplex, i: Int{>= 0}) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        point_face(s, i)
     }
 
     fn degeneracy(s: &Simplex, i: Int{>= 0}) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        point_degeneracy(s, i)
     }
 
     fn face_face_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_face_face(s, i, j)
     }
 
     fn degeneracy_degeneracy_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_degeneracy_degeneracy(s, i, j)
     }
 
     fn face_degeneracy_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_face_degeneracy(s, i, j)
     }
 }
 
 implement Nerve for PointNerve {
     fn inner_horn_unique_filler(h: &Horn) -> Bool {
-        true
+        if !horn_is_inner(h) { return false; }
+        let fillers = PointNerve.n_simplices(h.dimension());
+        fillers.len() == 1 && fillers[0].is_at_vertex(0) && fillers[0].dimension() == h.dimension()
     }
 }
 
@@ -2159,7 +2134,8 @@ public fn point_nerve() -> PointNerve {
 
 implement QuasiCategory for PointSimplicialSet {
     fn fill_inner_horn(h: &Horn) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        assert(horn_is_inner(h), "expected an inner horn");
+        Simplex.at_vertex(h.dimension(), 0)
     }
 }
 
@@ -2260,7 +2236,7 @@ public type IdentityInfinityFunctor is {
 
 implement InfinityFunctor<PointSimplicialSet, PointSimplicialSet> for IdentityInfinityFunctor {
     fn map_simplex(s: &Simplex) -> Simplex {
-        Simplex { dim: s.dim, vertices: s.vertices.clone() }
+        s.clone()
     }
 
     fn preserves_faces(s: &Simplex, i: Int{>= 0}) -> Bool {
@@ -2365,33 +2341,34 @@ public type PointDiscreteInfCategory is {
 
 implement SimplicialSet for PointDiscreteInfCategory {
     fn n_simplices(n: Int{>= 0}) -> List<Simplex> {
-        [Simplex { dim: 0, vertices: [0] }]
+        [Simplex.at_vertex(n, 0)]
     }
 
     fn face(s: &Simplex, i: Int{>= 0}) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        point_face(s, i)
     }
 
     fn degeneracy(s: &Simplex, i: Int{>= 0}) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        point_degeneracy(s, i)
     }
 
     fn face_face_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_face_face(s, i, j)
     }
 
     fn degeneracy_degeneracy_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_degeneracy_degeneracy(s, i, j)
     }
 
     fn face_degeneracy_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_face_degeneracy(s, i, j)
     }
 }
 
 implement QuasiCategory for PointDiscreteInfCategory {
     fn fill_inner_horn(h: &Horn) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        assert(horn_is_inner(h), "expected an inner horn");
+        Simplex.at_vertex(h.dimension(), 0)
     }
 }
 
@@ -2426,33 +2403,34 @@ public type PointMappingSpace is {
 
 implement SimplicialSet for PointMappingSpace {
     fn n_simplices(n: Int{>= 0}) -> List<Simplex> {
-        [Simplex { dim: 0, vertices: [0] }]
+        [Simplex.at_vertex(n, 0)]
     }
 
     fn face(s: &Simplex, i: Int{>= 0}) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        point_face(s, i)
     }
 
     fn degeneracy(s: &Simplex, i: Int{>= 0}) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        point_degeneracy(s, i)
     }
 
     fn face_face_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_face_face(s, i, j)
     }
 
     fn degeneracy_degeneracy_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_degeneracy_degeneracy(s, i, j)
     }
 
     fn face_degeneracy_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_face_degeneracy(s, i, j)
     }
 }
 
 implement KanComplex for PointMappingSpace {
     fn fill_horn(h: &Horn) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        assert(horn_is_inner(h) || horn_is_outer(h), "invalid horn");
+        Simplex.at_vertex(h.dimension(), 0)
     }
 }
 
@@ -2557,33 +2535,34 @@ public type TrivialOppositeInfCat is {
 
 implement SimplicialSet for TrivialOppositeInfCat {
     fn n_simplices(n: Int{>= 0}) -> List<Simplex> {
-        [Simplex { dim: 0, vertices: [0] }]
+        [Simplex.at_vertex(n, 0)]
     }
 
     fn face(s: &Simplex, i: Int{>= 0}) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        point_face(s, i)
     }
 
     fn degeneracy(s: &Simplex, i: Int{>= 0}) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        point_degeneracy(s, i)
     }
 
     fn face_face_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_face_face(s, i, j)
     }
 
     fn degeneracy_degeneracy_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_degeneracy_degeneracy(s, i, j)
     }
 
     fn face_degeneracy_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_face_degeneracy(s, i, j)
     }
 }
 
 implement QuasiCategory for TrivialOppositeInfCat {
     fn fill_inner_horn(h: &Horn) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        assert(horn_is_inner(h), "expected an inner horn");
+        Simplex.at_vertex(h.dimension(), 0)
     }
 }
 
@@ -2618,33 +2597,34 @@ public type TrivialFunctorInfCat is {
 
 implement SimplicialSet for TrivialFunctorInfCat {
     fn n_simplices(n: Int{>= 0}) -> List<Simplex> {
-        [Simplex { dim: 0, vertices: [0] }]
+        [Simplex.at_vertex(n, 0)]
     }
 
     fn face(s: &Simplex, i: Int{>= 0}) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        point_face(s, i)
     }
 
     fn degeneracy(s: &Simplex, i: Int{>= 0}) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        point_degeneracy(s, i)
     }
 
     fn face_face_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_face_face(s, i, j)
     }
 
     fn degeneracy_degeneracy_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_degeneracy_degeneracy(s, i, j)
     }
 
     fn face_degeneracy_identity(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
-        true
+        point_face_degeneracy(s, i, j)
     }
 }
 
 implement QuasiCategory for TrivialFunctorInfCat {
     fn fill_inner_horn(h: &Horn) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        assert(horn_is_inner(h), "expected an inner horn");
+        Simplex.at_vertex(h.dimension(), 0)
     }
 }
 
@@ -2684,15 +2664,18 @@ public type TrivialSimplicialHomotopy is {
 
 implement SimplicialHomotopy for TrivialSimplicialHomotopy {
     fn at_zero(s: &Simplex) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        Simplex.at_vertex(s.dimension(), 0)
     }
 
     fn at_one(s: &Simplex) -> Simplex {
-        Simplex { dim: 0, vertices: [0] }
+        Simplex.at_vertex(s.dimension(), 0)
     }
 
     fn respects_faces(s: &Simplex, i: Int{>= 0}) -> Bool {
-        true
+        let n = s.dimension();
+        if n == 0 || i > n { return false; }
+        let image = Simplex.at_vertex(n - 1, 0);
+        point_face(&Self.at_zero(s), i) == image && point_face(&Self.at_one(s), i) == image
     }
 }
 
@@ -2783,10 +2766,7 @@ public fn discrete_simplicial_set(p: Int) -> DiscreteSimplicialSet {
 /// The unique n-simplex of a discrete simplicial set — always the
 /// degeneracy of the base point.
 public fn discrete_n_simplex(d: &DiscreteSimplicialSet, n: Int{>= 0}) -> Simplex {
-    Simplex {
-        dim: n,
-        vertices: [d.point],
-    }
+    Simplex.at_vertex(n, d.point)
 }
 
 // =============================================================================
@@ -3041,11 +3021,15 @@ implement ComplementedLattice for Bool2 {
 
 implement BooleanAlgebra for Bool2 {
     fn de_morgan_meet(&self, other: &Bool2) -> Bool {
-        true
+        self.meet(other).complement().eq(&self.complement().join(&other.complement()))
     }
 
     fn de_morgan_join(&self, other: &Bool2) -> Bool {
-        true
+        self.join(other).complement().eq(&self.complement().meet(&other.complement()))
+    }
+
+    fn double_complement(&self) -> Bool {
+        self.complement().complement().eq(self)
     }
 }
 
@@ -3464,11 +3448,15 @@ implement ComplementedLattice for Pow2 {
 
 implement BooleanAlgebra for Pow2 {
     fn de_morgan_meet(&self, other: &Pow2) -> Bool {
-        true
+        self.meet(other).complement().eq(&self.complement().join(&other.complement()))
     }
 
     fn de_morgan_join(&self, other: &Pow2) -> Bool {
-        true
+        self.join(other).complement().eq(&self.complement().meet(&other.complement()))
+    }
+
+    fn double_complement(&self) -> Bool {
+        self.complement().complement().eq(self)
     }
 }
 
@@ -4313,7 +4301,7 @@ theorem day_convolution_representable()
 //
 
 // Epistemic rank lattice (higher = stronger):
-//  Theorem = 6 > Definition = 5 > Conditional = 4 >
+//  Theorem = 6 > Conditional = 5 > Definition = 4 >
 //  Hypothesis = 3 > Postulate = 2 > Interpretation = 1 > Retracted = 0
 // =============================================================================
 
@@ -4335,30 +4323,41 @@ public type EpistemicTheorySite is {
     is_faithful: Bool,
 };
 
-/// Compute the *propagated* rank of claim `i` given the current list:
-/// a claim cannot be stronger than the weakest of its dependencies.
-public fn propagated_rank(claims: List<EpistemicClaim>, i: Int) -> Int {
-    let c = claims[i];
-    // Fold over dependencies, taking the minimum rank seen so far.
-    let min_dep: Int = c.deps.fold(c.rank, fn(acc: Int, j: Int) -> Int {
-        let dep_rank = claims[j].rank;
-        if dep_rank < acc { dep_rank } else { acc }
-    });
-    min_dep
+/// The lowest rank reachable from this claim through its dependencies.
+public fn propagated_rank(claims: &[EpistemicClaim], i: Int) -> Int {
+    assert(i >= 0 && i < claims.len(), "claim index outside the theory");
+    let mut pending: List<Int> = [i];
+    let mut seen: List<Bool> = List.with_capacity(claims.len());
+    for index in 0..claims.len() { seen.push(false); }
+    seen[i] = true;
+    let mut lowest = claims[i].rank;
+    while let Maybe.Some(index) = pending.pop() {
+        let claim = &claims[index];
+        if claim.rank < lowest { lowest = claim.rank; }
+        for position in 0..claim.deps.len() {
+            let dependency: Int = claim.deps[position];
+            assert(dependency >= 0 && dependency < claims.len(), "dependency index outside the theory");
+            if !seen[dependency] {
+                seen[dependency] = true;
+                pending.push(dependency);
+            }
+        }
+    }
+    lowest
 }
 
 /// Build the five-claim theory and verify joint faithfulness.
 public fn epistemic_site_example() -> Bool {
     // Claim 0 — Foundational axiom (Postulate, rank 2)
-    let c0 = EpistemicClaim { id: 0, rank: 2, deps: [] };
-    // Claim 1 — Definition built on c0 (Definition, rank 5)
-    let c1 = EpistemicClaim { id: 1, rank: 5, deps: [0] };
+    let c0 = EpistemicClaim { id: 0, rank: EpistemicStatus.Postulate.rank(), deps: [] };
+    // Claim 1 — Definition built on c0 (Definition, rank 4)
+    let c1 = EpistemicClaim { id: 1, rank: EpistemicStatus.Definition.rank(), deps: [0] };
     // Claim 2 — Theorem derived from c0 and c1 (Theorem, rank 6)
-    let c2 = EpistemicClaim { id: 2, rank: 6, deps: [0, 1] };
-    // Claim 3 — Conditional on c2 (Conditional, rank 4)
-    let c3 = EpistemicClaim { id: 3, rank: 4, deps: [2] };
+    let c2 = EpistemicClaim { id: 2, rank: EpistemicStatus.Theorem.rank(), deps: [0, 1] };
+    // Claim 3 — Conditional on c2 (Conditional, rank 5)
+    let c3 = EpistemicClaim { id: 3, rank: EpistemicStatus.Conditional.rank(), deps: [2] };
     // Claim 4 — Hypothesis only referencing c3 (Hypothesis, rank 3)
-    let c4 = EpistemicClaim { id: 4, rank: 3, deps: [3] };
+    let c4 = EpistemicClaim { id: 4, rank: EpistemicStatus.Hypothesis.rank(), deps: [3] };
 
     let claims: List<EpistemicClaim> = [c0, c1, c2, c3, c4];
 
@@ -4373,20 +4372,20 @@ public fn epistemic_site_example() -> Bool {
     // --- Status propagation: retract claim c0 (set rank to 0) ---
     // After retraction c0.rank = 0, which must cascade:
     //  c2 depends on c0 → c2 propagated rank = min(6, 0) = 0
-    //  c3 depends on c2 → c3 propagated rank = min(4, 0) = 0
+    //  c3 depends on c2 → c3 propagated rank = min(5, 0) = 0
     //  c4 depends on c3 → c4 propagated rank = min(3, 0) = 0
     // c1 depends only on c0 → c1 propagated rank = min(5, 0) = 0
     let retracted: List<EpistemicClaim> = [
-        EpistemicClaim { id: 0, rank: 0, deps: [] },
+        EpistemicClaim { id: 0, rank: EpistemicStatus.Retracted.rank(), deps: [] },
         c1,
         c2,
         c3,
         c4,
     ];
 
-    let c1_after = propagated_rank(retracted, 1); // min(5, 0) = 0
-    let c2_after = propagated_rank(retracted, 2); // min(6, 0, 0) = 0
-    let c3_after = propagated_rank(retracted, 3); // min(4, 0) = 0
+    let c1_after = propagated_rank(retracted.as_slice(), 1); // min(4, 0) = 0
+    let c2_after = propagated_rank(retracted.as_slice(), 2); // min(6, 0, 0) = 0
+    let c3_after = propagated_rank(retracted.as_slice(), 3); // min(5, 0) = 0
 
     // Theorem claims are properly downgraded: all become Retracted (0).
     site.is_faithful && c1_after == 0 && c2_after == 0 && c3_after == 0
@@ -4400,7 +4399,7 @@ theorem epistemic_retraction_cascades()
 
 theorem epistemic_joint_faithfulness_holds()
     // A covering sieve {c0, c1} where both have rank >= 2 is jointly faithful.
-    ensures 2 >= 2 && 5 >= 2
+    ensures 2 >= 2 && 4 >= 2
     proof by auto;
 
 // =============================================================================
@@ -4442,22 +4441,30 @@ public type PartialTheoryMorphism is {
     image: List<Int>,
 };
 
-/// Left Kan extension value at a target object `t`:
-/// the *smallest* source index whose image is <= t (existence side).
-public fn left_kan_at(morph: &PartialTheoryMorphism, t: Int) -> Int {
-    morph.defined_on.fold(-1, fn(acc: Int, i: Int) -> Int {
-        let img = morph.image[i];
-        if img <= t && (acc == -1 || i < acc) { i } else { acc }
-    })
+/// Find the smallest and largest source indices with image at most t.
+fn kan_source_extrema(morph: &PartialTheoryMorphism, t: Int) -> (Int, Int) {
+    assert(morph.defined_on.len() == morph.image.len(), "partial morphism rows do not match");
+    let mut least = -1;
+    let mut greatest = -1;
+    for position in 0..morph.defined_on.len() {
+        let index: Int = morph.defined_on[position];
+        assert(index >= 0 && index < morph.source_count, "source index outside the theory");
+        if morph.image[position] <= t {
+            if least == -1 || index < least { least = index; }
+            if index > greatest { greatest = index; }
+        }
+    }
+    (least, greatest)
 }
 
-/// Right Kan extension value at a target object `t`:
-/// the *largest* source index whose image is <= t (co-existence side).
+/// Smallest source index whose image is at most the target, or -1 if absent.
+public fn left_kan_at(morph: &PartialTheoryMorphism, t: Int) -> Int {
+    kan_source_extrema(morph, t).0
+}
+
+/// Largest source index whose image is at most the target, or -1 if absent.
 public fn right_kan_at(morph: &PartialTheoryMorphism, t: Int) -> Int {
-    morph.defined_on.fold(-1, fn(acc: Int, i: Int) -> Int {
-        let img = morph.image[i];
-        if img <= t && i > acc { i } else { acc }
-    })
+    kan_source_extrema(morph, t).1
 }
 
 /// Count how many source objects are *not* in the defined domain of `morph`.
@@ -4478,8 +4485,8 @@ public fn theory_translation_example() -> Bool {
     // not provable intuitionistically — they are the obstruction.
     let morph = PartialTheoryMorphism {
         source_count: classical.object_count,
-        defined_on: [0, 1, 2, 3],
-        image:      [0, 1, 2, 3],
+        defined_on: [2, 0, 3, 1],
+        image:      [2, 0, 3, 1],
     };
 
     // Left Kan extension at target 2: smallest source index with image <= 2.
@@ -4491,6 +4498,7 @@ public fn theory_translation_example() -> Bool {
     let obs = obstruction_count(&morph);     // = 2
 
     lan_at_2 == 0 && ran_at_2 == 2 && obs == 2
+        && left_kan_at(&morph, -1) == -1 && right_kan_at(&morph, -1) == -1
 }
 
 theorem theory_translation_obstruction_is_two()
@@ -4531,7 +4539,13 @@ public fn compose_morphisms(
     f: &TotalTheoryMorphism,
     g: &TotalTheoryMorphism,
 ) -> TotalTheoryMorphism {
-    let composed = f.mapping.map(fn(fi: Int) -> Int { g.mapping[fi] });
+    assert(f.mapping.len() == f.object_count && g.mapping.len() == g.object_count, "incomplete theory morphism");
+    let mut composed: List<Int> = List.with_capacity(f.object_count);
+    for i in 0..f.object_count {
+        let middle = f.mapping[i];
+        assert(middle >= 0 && middle < g.object_count, "theory morphisms do not compose");
+        composed.push(g.mapping[middle]);
+    }
     TotalTheoryMorphism { object_count: f.object_count, mapping: composed }
 }
 
@@ -4542,12 +4556,12 @@ public fn coherence_check(
     g: &TotalTheoryMorphism,
     h: &TotalTheoryMorphism,
 ) -> Int {
+    assert(h.object_count == f.object_count && h.mapping.len() == h.object_count, "different theory morphism domains");
     let fg = compose_morphisms(f, g);
-    fg.mapping.fold_indexed(-1, fn(acc: Int, i: Int, fgi: Int) -> Int {
-        if acc != -1 { acc }
-        else if fgi != h.mapping[i] { i }
-        else { -1 }
-    })
+    for i in 0..fg.object_count {
+        if fg.mapping[i] != h.mapping[i] { return i; }
+    }
+    -1
 }
 
 /// Coherent triangle: F₂₃ ∘ F₁₂ = F₁₃.
@@ -4712,6 +4726,17 @@ public type AssocOperadConcrete is {
     marker: Int,
 };
 
+fn composed_arity(outer: Int, inner: &[Int]) -> Int {
+    assert(outer == inner.len(), "operation arity does not match the substitutions");
+    let mut total: Int = 0;
+    for i in 0..inner.len() {
+        let arity = inner[i];
+        assert(arity >= 0 && arity <= Int.MAX - total, "invalid composed arity");
+        total += arity;
+    }
+    total
+}
+
 implement Operad for AssocOperadConcrete {
     fn operations(n: Int{>= 0}) -> List<Int> {
         // One operation at each arity: μₙ encoded as n itself.
@@ -4725,7 +4750,7 @@ implement Operad for AssocOperadConcrete {
 
     fn compose(f: &Int, gs: List<Int>) -> Int {
         // μ_n ∘ (μ_{k₁}, …, μ_{kₙ}) = μ_{k₁+…+kₙ}
-        gs.fold(0, fn(acc: Int, k: Int) -> Int { acc + k })
+        composed_arity(*f, gs.as_slice())
     }
 
     fn act(f: &Int, sigma: &Int) -> Int {
@@ -4752,7 +4777,7 @@ implement Operad for CommOperadConcrete {
     fn identity() -> Int { 1 }
 
     fn compose(f: &Int, gs: List<Int>) -> Int {
-        gs.fold(0, fn(acc: Int, k: Int) -> Int { acc + k })
+        composed_arity(*f, gs.as_slice())
     }
 
     fn act(f: &Int, sigma: &Int) -> Int {
@@ -4766,90 +4791,74 @@ implement Operad for CommOperadConcrete {
 }
 
 implement AssociativeOperad for CommOperadConcrete {
-    fn associativity_coherence(f: &Int, gs: List<Int>, hs: List<Int>) -> Bool {
-        true
+    fn binary_op(&self) -> Int { 2 }
+
+    fn associative_law() -> Bool {
+        let binary = 2;
+        let identity = CommOperadConcrete.identity();
+        let left = CommOperadConcrete.compose(&binary, [binary, identity]);
+        let right = CommOperadConcrete.compose(&binary, [identity, binary]);
+        left == 3 && left == right
     }
 }
 
 implement CommutativeOperad for CommOperadConcrete {
-    fn commutativity_coherence(f: &Int, sigma: &Int) -> Bool {
-        // The action of any permutation σ on the unique operation is
-        // trivial. Receiver-less like every method in this impl
-        // family — dispatch the sibling static by qualified name (the
-        // previous `self.act(...)` referenced `self` from a
-        // signature with no self parameter and lenient-stubbed).
-        CommOperadConcrete.act(f, sigma) == *f
+    fn commutative_law() -> Bool {
+        let binary = 2;
+        CommOperadConcrete.act(&binary, &0) == binary && CommOperadConcrete.act(&binary, &1) == binary
     }
 }
 
-/// An algebra over AssocOperadConcrete: a monoid on Int under addition.
-/// The structure map θₙ(a₁,…,aₙ) = a₁ + … + aₙ implements μₙ.
-public type IntAddMonoidAlgebra is {
-    marker: Int,
-};
+/// Evaluate n-ary operations of integer addition, with machine-integer wrapping.
+public type IntAddMonoidAlgebra is ();
 
-implement AlgebraOverOperad<AssocOperadConcrete, IntAddMonoidAlgebra>
-    for IntAddMonoidAlgebra {
-    fn algebra_obj() -> Int {
-        0
+/// Integer addition has the same value after permuting its arguments.
+public type IntAddCommMonoidAlgebra is IntAddMonoidAlgebra;
+
+implement IntAddMonoidAlgebra {
+    fn apply_values(arity: Int, values: &[Int]) -> Int {
+        assert(arity == values.len(), "operation arity does not match the number of inputs");
+        let mut total: Int = 0;
+        for index in 0..values.len() { total = total.wrapping_add(values[index]); }
+        total
     }
 
-    fn structure_map(op: &Int, args: List<Int>) -> Int {
-        // θₙ = sum: μₙ(a₁,…,aₙ) = a₁ + … + aₙ.
-        args.fold(0, fn(acc: Int, a: Int) -> Int { acc + a })
+    public fn structure_map(op: &Int, args: List<Int>) -> Int {
+        Self.apply_values(*op, args.as_slice())
     }
 
-    fn unit_law(x: Int) -> Bool {
-        // θ₁(x) = x (the unary operation is the identity).
-        x == x
+    public fn unit_law(value: Int) -> Bool {
+        Self.structure_map(&1, [value]) == value
     }
 
-    fn composition_law(op: &Int, args: List<Int>, sub_args: List<List<Int>>) -> Bool {
-        true
-    }
-}
-
-/// An algebra over CommOperadConcrete: a commutative monoid on Int under addition.
-/// Same structure map, but commutativity is additionally required.
-public type IntAddCommMonoidAlgebra is {
-    marker: Int,
-};
-
-implement AlgebraOverOperad<CommOperadConcrete, IntAddCommMonoidAlgebra>
-    for IntAddCommMonoidAlgebra {
-    fn algebra_obj() -> Int {
-        0
-    }
-
-    fn structure_map(op: &Int, args: List<Int>) -> Int {
-        // Comm-algebra structure map: same sum, but must be symmetric.
-        args.fold(0, fn(acc: Int, a: Int) -> Int { acc + a })
-    }
-
-    fn unit_law(x: Int) -> Bool { x == x }
-
-    fn composition_law(op: &Int, args: List<Int>, sub_args: List<List<Int>>) -> Bool {
-        true
+    /// Compare evaluating the inner operations first with adding every input.
+    public fn composition_law(op: &Int, arities: List<Int>, groups: List<List<Int>>) -> Bool {
+        if *op != groups.len() || *op != arities.len() { return false; }
+        let mut subtotals: List<Int> = List.with_capacity(groups.len());
+        let mut flat_total: Int = 0;
+        for index in 0..groups.len() {
+            let group: &List<Int> = &groups[index];
+            if group.len() != arities[index] { return false; }
+            subtotals.push(Self.apply_values(arities[index], group.as_slice()));
+            for position in 0..group.len() {
+                let value: Int = group[position];
+                flat_total = flat_total.wrapping_add(value);
+            }
+        }
+        Self.structure_map(op, subtotals) == flat_total
     }
 }
 
-/// Demonstration: Comm-algebra structure map is symmetric under input swap.
+/// The binary sum is unchanged when its two inputs are exchanged.
 public fn comm_algebra_symmetry_example() -> Bool {
-    let alg = IntAddCommMonoidAlgebra { marker: 0 };
-    // θ₂(3, 5) = 8 = θ₂(5, 3): commutativity of addition.
-    let op2: Int = 2;
-    let r1 = alg.structure_map(&op2, [3, 5]);
-    let r2 = alg.structure_map(&op2, [5, 3]);
-    r1 == r2
+    let first = IntAddCommMonoidAlgebra.structure_map(&2, [3, 5]);
+    let second = IntAddCommMonoidAlgebra.structure_map(&2, [5, 3]);
+    first == 8 && first == second
 }
 
-/// Demonstration: Assoc-algebra composition law (associativity of +).
+/// Group a ternary sum into a binary sum followed by a unary sum.
 public fn assoc_algebra_composition_example() -> Bool {
-    // μ₂(μ₂(1,2), 3) = μ₃(1,2,3) — both equal 6.
-    let inner = 1 + 2;      // = 3
-    let outer = inner + 3;  // = 6
-    let direct = 1 + 2 + 3; // = 6
-    outer == direct
+    IntAddMonoidAlgebra.composition_law(&2, [2, 1], [[1, 2], [3]])
 }
 
 theorem comm_operad_action_is_trivial()

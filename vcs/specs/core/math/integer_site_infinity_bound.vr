@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E405
+// @tags: math, refinement
+
+module ordinary_category_bound;
+mount core.math.infinity_category.InfinityCategory;
+mount core.math.examples.{IntegerPathCategory, integer_path_category};
+fn requires_infinity<C: InfinityCategory>(model: C) -> Int { 1 }
+fn wrong() -> Int { requires_infinity(integer_path_category()) }

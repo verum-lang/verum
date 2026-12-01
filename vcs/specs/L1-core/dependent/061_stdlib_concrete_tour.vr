@@ -14,6 +14,8 @@
 /// Any silent signature change in any reference instance will break
 /// this file at build time, catching regressions before they land.
 
+module stdlib_concrete_tour;
+
 mount core.math.examples.{
     TerminalOperad, terminal_operad,
     IntegerPathCategory, integer_path_id, integer_path_compose,
@@ -49,7 +51,7 @@ fn exercise_operad_and_category() {
     let d_simplex = discrete_n_simplex(&d, 3);
 
     let p1 = integer_path_id(10);
-    let p2 = integer_path_id(20);
+    let p2 = integer_path_id(10);
     let pc = integer_path_compose(p1, p2);
     let s = integer_path_source(&pc);
     let e = integer_path_target(&pc);
@@ -79,7 +81,7 @@ fn exercise_monoid_and_lattice() {
     let compc = chain3_compose(&c0, &c1, &c2);
 
     print(len);
-    print(j.value);
+    assert(bool2_leq(&top, &j));
     print(has);
 }
 
@@ -116,10 +118,10 @@ fn exercise_groups_and_rings() {
     let n4_neg = nat4_neg(&n4_1);
     let n4_dbl = nat4_double(&n4_1);
 
-    print(z_sum.value);
-    print(pj.has_zero);
-    print(f_add.value);
-    print(n4_sum.value);
+    assert(z_e);
+    assert(pow2_subset(&full, &pj));
+    assert(f_e);
+    assert(n4_sum == n4_0);
 }
 
 fn exercise_preorder_and_homomorphism() {
@@ -132,14 +134,17 @@ fn exercise_preorder_and_homomorphism() {
     let lmi = length_mod4_identity_maps_to_zero();
     let gen_a = two_free_monoid_gen_a();
     let lm_a = length_mod4(&gen_a);
-    let big = TwoFreeMonoid { count_a: 3, count_b: 2 };
+    let gen_b = two_free_monoid_gen_b();
+    let pair = two_free_monoid_mul(&gen_a, &gen_b);
+    let four = two_free_monoid_mul(&pair, &pair);
+    let big = two_free_monoid_mul(&four, &gen_a);
     let lm_big = length_mod4(&big);
 
     print(div_6_12);
     print(eq_6_6);
-    print(lmi.value);
-    print(lm_a.value);
-    print(lm_big.value);
+    assert(lmi == nat4_zero());
+    assert(lm_a == nat4_one());
+    assert(lm_big == nat4_one());
 }
 
 fn exercise_int_functor() {

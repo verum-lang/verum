@@ -11,9 +11,11 @@
 /// this test, a silent signature change in any of the enriched
 /// modules would not be caught at build time.
 
+module enriched_stdlib_concrete;
+
 mount core.math.hott.{
     PathInt, refl_int, path_trans, path_inv, path_source, path_target,
-    path_is_refl, unit_is_contr, unit_is_prop, bool_is_set,
+    path_is_refl, unit_is_contr, unit_is_prop, bool_is_set, IsContr,
 };
 mount core.math.simplicial.{
     Simplex, Horn,
@@ -63,7 +65,7 @@ fn test_truncation_constructors() {
     let c = unit_is_contr();
     let p = unit_is_prop();
     let bs = bool_is_set(true, false);
-    print(c.center);
+    let _: IsContr<()> = c;
 }
 
 // ========================================================================
@@ -142,7 +144,7 @@ fn test_examples_module() {
     let d_simplex = discrete_n_simplex(&d, 3);
 
     let id_path = integer_path_id(10);
-    let id_2 = integer_path_id(20);
+    let id_2 = integer_path_id(10);
     let composed_path = integer_path_compose(id_path, id_2);
     let src_of = integer_path_source(&composed_path);
     let tgt_of = integer_path_target(&composed_path);

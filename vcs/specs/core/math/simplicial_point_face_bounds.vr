@@ -1,0 +1,11 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: invalid simplex face index
+// @tags: math, simplicial, laws
+
+module invalid_point_face;
+mount core.math.examples.PointSimplicialSet;
+mount core.math.simplicial.{Simplex, SimplicialSet};
+fn probe_face() -> Int { PointSimplicialSet.face(&Simplex.at_vertex(1, 0), 2).dimension() }
+fn main() -> Int { probe_face() }

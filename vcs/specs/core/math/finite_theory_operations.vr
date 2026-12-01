@@ -1,0 +1,18 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, examples
+
+module finite_theory_client;
+mount core.math.examples.{epistemic_site_example, theory_translation_example, coherent_triangle_example, incoherent_triangle_example};
+fn probe_knowledge() -> Int {
+    if !epistemic_site_example() { return 11; }
+    if !theory_translation_example() { return 12; }
+    1
+}
+fn probe_triangles() -> Int {
+    if !coherent_triangle_example() || !incoherent_triangle_example() { return 13; }
+    1
+}
+fn main() -> Int { if probe_knowledge() == 1 && probe_triangles() == 1 { 0 } else { 1 } }

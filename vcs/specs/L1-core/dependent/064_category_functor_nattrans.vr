@@ -22,6 +22,9 @@
 /// is exercised so that a silent signature change in any generic
 /// protocol type parameter is caught at build time.
 
+module category_functor_nattrans;
+
+mount core.math.category.{Category, Functor, NaturalTransformation, Monad, Comonad, Adjunction, Cone, Cocone, Presheaf};
 mount core.math.examples.{
     IntegerPathCategory, integer_path_category,
     IdentityEndofunctor, identity_endofunctor,
@@ -38,11 +41,11 @@ mount core.math.examples.{
 fn exercise_category() {
     let c = integer_path_category();
     let id_5 = integer_path_id(5);
-    let id_7 = integer_path_id(7);
-    let cp = integer_path_compose(id_5, id_7);
+    let next = integer_path_id(5);
+    let cp = integer_path_compose(id_5, next);
     let s = integer_path_source(&cp);
     let t = integer_path_target(&cp);
-    print(c.marker);
+    assert(IntegerPathCategory.left_identity(&cp));
     print(s);
     print(t);
 }
@@ -51,40 +54,40 @@ fn exercise_endofunctor() {
     // IdentityEndofunctor carries: Functor + Endofunctor +
     // FaithfulFunctor + FullFunctor + FullyFaithfulFunctor.
     let f = identity_endofunctor();
-    print(f.marker);
+    assert(IdentityEndofunctor.map_obj(&7) == 7);
 }
 
 fn exercise_nat_trans() {
     // IdentityNatTrans carries: NaturalTransformation + NaturalIsomorphism.
     let n = identity_nat_trans();
-    print(n.marker);
+    assert(IdentityNatTrans.component(&7) == 7);
 }
 
 fn exercise_monad() {
     let m = identity_monad();
-    print(m.marker);
+    assert(IdentityMonad.unit(&7) == 7);
 }
 
 fn exercise_comonad() {
     let w = identity_comonad();
-    print(w.marker);
+    assert(IdentityComonad.extract(&7) == 7);
 }
 
 fn exercise_adjunction() {
     let a = identity_adjunction();
-    print(a.marker);
+    assert(IdentityAdjunction.counit(&7) == 7);
 }
 
 fn exercise_limit_colimit() {
     let l = terminal_cone();
     let cl = initial_cocone();
-    print(l.marker);
-    print(cl.marker);
+    assert(TerminalCone.apex() == 0);
+    assert(InitialCocone.nadir() == 0);
 }
 
 fn exercise_sheaf() {
     let p = constant_presheaf();
-    print(p.marker);
+    assert(ConstantPresheaf.restrict(&9, &7) == 7);
 }
 
 fn main() {

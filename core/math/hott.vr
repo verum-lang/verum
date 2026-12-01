@@ -1032,6 +1032,7 @@ public fn refl_int(x: Int) -> PathInt {
 
 /// Transitivity of integer paths.
 public fn path_trans(p: PathInt, q: PathInt) -> PathInt {
+    assert(p.rhs == q.lhs, "integer path endpoints do not meet");
     PathInt { lhs: p.lhs, rhs: q.rhs, proof_tag: p.proof_tag + q.proof_tag + 1 }
 }
 

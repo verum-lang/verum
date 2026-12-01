@@ -1,0 +1,33 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, simplicial, laws
+
+module point_simplicial_client;
+mount core.math.examples.{PointSimplicialSet, PointNerve};
+mount core.math.simplicial.{Simplex, SimplicialSet, KanComplex, Nerve, horn_2_1, horn_outer_start};
+
+fn probe_point() -> Int {
+    let objects = PointSimplicialSet.n_simplices(0);
+    let edges = PointSimplicialSet.n_simplices(1);
+    let triangles = PointSimplicialSet.n_simplices(2);
+    if objects.len() != 1 || edges.len() != 1 || triangles.len() != 1 { return 11; }
+    let object = &objects[0];
+    let edge = &edges[0];
+    let triangle = &triangles[0];
+    if object.dimension() != 0 || !object.is_at_vertex(0) || edge.dimension() != 1 || !edge.is_at_vertex(0) || triangle.dimension() != 2 || !triangle.is_at_vertex(0) { return 12; }
+    let boundary = PointSimplicialSet.face(triangle, 2);
+    let repeated = PointSimplicialSet.degeneracy(edge, 1);
+    if boundary.dimension() != 1 || !boundary.is_at_vertex(0) || repeated.dimension() != 2 || !repeated.is_at_vertex(0) { return 13; }
+    if !PointSimplicialSet.face_face_identity(triangle, 0, 2) || PointSimplicialSet.face_face_identity(triangle, 1, 1) { return 14; }
+    if !PointSimplicialSet.degeneracy_degeneracy_identity(edge, 0, 1) { return 15; }
+    if !PointSimplicialSet.face_degeneracy_identity(triangle, 0, 1) || !PointSimplicialSet.face_degeneracy_identity(triangle, 2, 1) || !PointSimplicialSet.face_degeneracy_identity(triangle, 3, 0) { return 16; }
+    let inner = horn_2_1();
+    let outer = horn_outer_start(3);
+    if !PointNerve.inner_horn_unique_filler(&inner) || PointNerve.inner_horn_unique_filler(&outer) { return 17; }
+    let filler = PointSimplicialSet.fill_horn(&outer);
+    if filler.dimension() != 3 || !filler.is_at_vertex(0) { return 18; }
+    1
+}
+fn main() -> Int { if probe_point() == 1 { 0 } else { 1 } }

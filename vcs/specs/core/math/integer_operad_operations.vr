@@ -1,0 +1,20 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, examples
+
+module concrete_operations;
+mount core.math.operad.{Operad, AssociativeOperad, CommutativeOperad};
+mount core.math.examples.{AssocOperadConcrete, CommOperadConcrete, IntAddMonoidAlgebra, assoc_algebra_composition_example, comm_algebra_symmetry_example};
+fn probe_values() -> Int {
+    if IntAddMonoidAlgebra.structure_map(&0, []) != 0 { return 11; }
+    if IntAddMonoidAlgebra.structure_map(&3, [-3, 5, 7]) != 9 || !IntAddMonoidAlgebra.unit_law(-31) { return 12; }
+    if !IntAddMonoidAlgebra.composition_law(&2, [1, 2], [[-5], [6, 2]]) { return 13; }
+    if IntAddMonoidAlgebra.composition_law(&2, [1, 1], [[-5], [6, 2]]) { return 14; }
+    if !assoc_algebra_composition_example() || !comm_algebra_symmetry_example() { return 15; }
+    if AssocOperadConcrete.compose(&3, [0, 3, 2]) != 5 || CommOperadConcrete.compose(&2, [2, 4]) != 6 { return 16; }
+    if !CommOperadConcrete.associative_law() || !CommOperadConcrete.commutative_law() { return 17; }
+    1
+}
+fn main() -> Int { if probe_values() == 1 { 0 } else { 1 } }

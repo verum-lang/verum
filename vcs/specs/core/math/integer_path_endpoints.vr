@@ -1,0 +1,18 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: integer path endpoints do not meet
+// @tags: math, examples
+
+module noncomposable_paths;
+mount core.math.hott.{refl_int, path_trans, path_target};
+mount core.math.examples.{integer_path_id, integer_path_compose, integer_path_target};
+fn probe_endpoints() -> Int {
+    let wrong = integer_path_compose(integer_path_id(5), integer_path_id(7));
+    integer_path_target(&wrong)
+}
+fn probe_direct() -> Int {
+    let bad = path_trans(refl_int(3), refl_int(8));
+    path_target(&bad)
+}
+fn main() -> Int { probe_endpoints() }

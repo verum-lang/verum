@@ -1,0 +1,34 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, boolean-algebra
+
+module finite_boolean_client;
+mount core.math.examples.{Bool2, Pow2, bool2_top, bool2_bottom, pow2_empty, pow2_just_zero, pow2_just_one, pow2_full};
+mount core.math.algebra.{Lattice, ComplementedLattice, BooleanAlgebra};
+
+fn probe_bool() -> Int {
+    let values: List<Bool2> = [bool2_bottom(), bool2_top()];
+    for i in 0..values.len() {
+        let first = &values[i];
+        if !first.double_complement() || !first.complement().eq(&values[1 - i]) { return 11; }
+        for j in 0..values.len() {
+            if !first.de_morgan_meet(&values[j]) || !first.de_morgan_join(&values[j]) { return 12; }
+        }
+    }
+    1
+}
+fn probe_sets() -> Int {
+    let sets: List<Pow2> = [pow2_empty(), pow2_just_zero(), pow2_just_one(), pow2_full()];
+    for i in 0..sets.len() {
+        let first = &sets[i];
+        if !first.double_complement() || !first.complement().eq(&sets[3 - i]) { return 21; }
+        for j in 0..sets.len() {
+            if !first.de_morgan_meet(&sets[j]) || !first.de_morgan_join(&sets[j]) { return 22; }
+        }
+    }
+    if !sets[1].join(&sets[2]).eq(&sets[3]) || !sets[1].meet(&sets[2]).eq(&sets[0]) { return 23; }
+    1
+}
+fn main() -> Int { if probe_bool() == 1 && probe_sets() == 1 { 0 } else { 1 } }

@@ -1,0 +1,9 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E500
+// @tags: math, refinement
+
+module negative_simplex_degree;
+mount core.math.simplicial.Simplex;
+fn wrong() -> Simplex { Simplex.at_vertex(-1, 5) }

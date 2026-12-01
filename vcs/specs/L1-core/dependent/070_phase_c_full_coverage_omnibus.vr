@@ -30,6 +30,8 @@
 /// If any protocol instance silently breaks, this spec fails at
 /// build time with a clear error pointing at the broken constructor.
 
+module concrete_instances_omnibus;
+
 mount core.math.examples.{
     // Algebra — groups, rings, fields, lattices
     TwoFreeMonoid, two_free_monoid_gen_a,
@@ -70,10 +72,10 @@ mount core.math.examples.{
     TrivialLeftKan, trivial_left_kan,
     TrivialRightKan, trivial_right_kan,
     // ∞-Topos + fibrations primitives
-    MaximalSieve, maximal_sieve,
+    IntegerPathSieve, maximal_sieve,
     DiscreteTopology, discrete_topology,
     TrivialSite, trivial_site,
-    ConstantInfPresheaf, constant_inf_presheaf,
+    ConstantIntegerPresheaf, constant_integer_presheaf,
     IdentityGeometricMorphism, identity_geometric_morphism,
     TrivialCartesianMorphism, trivial_cartesian_morphism,
     TrivialCoCartesianMorphism, trivial_cocartesian_morphism,
@@ -160,10 +162,10 @@ fn touch_kan_contravariant() {
 // No concrete InfSubobjectClassifier is supplied by the examples; this
 // constructor coverage does not claim its classification law.
 fn touch_infinity_topos_primitives() {
-    let _ = maximal_sieve();
+    let _ = maximal_sieve(7);
     let _ = discrete_topology();
     let _ = trivial_site();
-    let _ = constant_inf_presheaf();
+    let _ = constant_integer_presheaf();
     let _ = identity_geometric_morphism();
 }
 

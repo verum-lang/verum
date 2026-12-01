@@ -1,0 +1,10 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: operation arity does not match the number of inputs
+// @tags: math, examples
+
+module invalid_operad_arity;
+mount core.math.examples.IntAddMonoidAlgebra;
+fn probe_bad_arity() -> Int { IntAddMonoidAlgebra.structure_map(&2, [-9]) }
+fn main() -> Int { probe_bad_arity() }

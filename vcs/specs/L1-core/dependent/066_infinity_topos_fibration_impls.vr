@@ -3,28 +3,17 @@
 // @tier: 0
 // @tags: infinity-topos, fibration, sheaf, sieve, implement, acid-test
 // @timeout: 10000
-// @description: Concrete ∞-topos and fibration protocol instances — Sieve, Topology, Site, Cartesian, Straightening.
+// @description: Covering sieves on integer paths, constant integer restrictions and the public fibration operations.
 
-/// Acid test for the ∞-topos + fibration layer of
-/// `core/math/examples.vr`:
-///
-///   * MaximalSieve             → Sieve<IntegerPathCategory>
-///   * DiscreteTopology         → GrothendieckTopology<IntegerPathCategory>
-///   * TrivialSite              → integer handle used by the example
-///   * ConstantInfPresheaf      → InfPresheaf<IntegerPathCategory>
-///   * TrivialCartesianMorphism → CartesianMorphism<E, B>
-///   * TrivialCoCartesianMorphism → CoCartesianMorphism<E, B>
-///   * TrivialStraightening     → StraighteningEquivalence<B>
-///   * TrivialBaseChange        → BaseChange<E, B>
-///
-/// Every constructor is called and every struct field accessor is
-/// poked so that a silent signature change is caught at build time.
+module integer_site_fibration;
 
+mount core.math.infinity_topos.CechRestrictions;
+mount core.math.fibration.{CartesianMorphism, CoCartesianMorphism, StraighteningEquivalence, BaseChange};
 mount core.math.examples.{
-    MaximalSieve, maximal_sieve,
+    IntegerPathSieve, maximal_sieve,
     DiscreteTopology, discrete_topology,
     TrivialSite, trivial_site,
-    ConstantInfPresheaf, constant_inf_presheaf,
+    ConstantIntegerPresheaf, constant_integer_presheaf,
     TrivialCartesianMorphism, trivial_cartesian_morphism,
     TrivialCoCartesianMorphism, trivial_cocartesian_morphism,
     TrivialStraightening, trivial_straightening,
@@ -32,37 +21,37 @@ mount core.math.examples.{
 };
 
 fn exercise_sieve_topology_site() {
-    let s = maximal_sieve();
+    let s = maximal_sieve(7);
     let t = discrete_topology();
     let site = trivial_site();
-    print(s.marker);
-    print(t.marker);
-    print(site.marker);
+    assert(s.target() == 7);
+    assert(t.is_covering(7, &s));
+    assert(!site.topology().is_covering(8, &s));
 }
 
-fn exercise_inf_presheaf() {
-    let p = constant_inf_presheaf();
-    print(p.marker);
+fn exercise_constant_sections() {
+    let p = constant_integer_presheaf();
+    assert(p.to_member(7, 3, 29) == 29);
 }
 
 fn exercise_cartesian_morphisms() {
     let c = trivial_cartesian_morphism();
     let cc = trivial_cocartesian_morphism();
-    print(c.marker);
-    print(cc.marker);
+    assert(c.is_cartesian(&7));
+    assert(cc.is_cocartesian(&7));
 }
 
 fn exercise_straightening_base_change() {
     let s = trivial_straightening();
-    let b = trivial_base_change();
-    print(s.marker);
-    print(b.marker);
+    let _ = trivial_base_change();
+    assert(s.unstraighten(&s.straighten(&7)) == 7);
+    assert(TrivialBaseChange.base_change(&3, &4) == 7);
 }
 
 fn main() {
     exercise_sieve_topology_site();
-    exercise_inf_presheaf();
+    exercise_constant_sections();
     exercise_cartesian_morphisms();
     exercise_straightening_base_change();
-    print("∞-topos and fibration concrete instances exercised");
+    print("integer site and fibration operations exercised");
 }
