@@ -564,7 +564,7 @@ enum InferWork<'a> {
     BinaryOpResult {
         op: BinOp,
         right: &'a Expr,
-        left_origins: Option<List<crate::ty::RecordReceiver>>,
+        left_origins: Option<reference_origin::ArithmeticOperand>,
         span: Span,
     },
 

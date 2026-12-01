@@ -65,6 +65,14 @@ pub(super) struct EvaluatedValueOrigins {
     fields: Option<RecordFieldOrigins>,
 }
 
+/// Operand loans captured before evaluation of the next operand. An opaque
+/// constructor can contribute known loans without proving they are exhaustive.
+#[derive(Debug)]
+pub(super) struct ArithmeticOperand {
+    pub(super) origins: List<RecordReceiver>,
+    pub(super) complete: bool,
+}
+
 /// Loans carried on the early exit from the innermost lexical try expression.
 pub(super) struct ResidualLoanTarget {
     region: usize,
@@ -956,16 +964,18 @@ impl TypeChecker {
     /// the right operand may replace storage that supplied the left operand.
     pub(super) fn owned_arithmetic_input(
         &mut self, op: verum_ast::BinOp, input: &Expr, ty: &Type,
-    ) -> Option<List<RecordReceiver>> {
+    ) -> Option<ArithmeticOperand> {
         use verum_ast::BinOp;
         if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow)
-            || !matches!(ty, Type::Var(var) if self.unifier.is_rigid(*var))
             || self.deref_adjustments.contains_key(&input.span)
-            || !self.complete_slot_value_origins(input)
-        {
-            return None;
-        }
-        Some(self.aggregate_origins(input, ty))
+        { return None; }
+        let nominal = matches!(ty, Type::Named { .. } | Type::Generic { .. });
+        let abstract_parameter = matches!(ty, Type::Var(var) if self.unifier.is_rigid(*var));
+        if !(nominal || abstract_parameter) || !self.carries_stored_loan(ty) { return None; }
+        Some(ArithmeticOperand {
+            origins: self.aggregate_origins(input, ty),
+            complete: self.complete_slot_value_origins(input),
+        })
     }
 
     /// The homogeneous by-value protocol member may return any loan already
@@ -973,12 +983,12 @@ impl TypeChecker {
     /// evaluated values are required before these bounds are exhaustive.
     pub(super) fn arithmetic_result_origins(
         &mut self, op: verum_ast::BinOp, right: &Expr, left_ty: &Type, right_ty: &Type,
-        result: &Type, mut origins: List<RecordReceiver>, span: verum_ast::Span,
-    ) -> Option<List<RecordReceiver>> {
+        result: &Type, mut left: ArithmeticOperand, span: verum_ast::Span,
+    ) -> Option<ArithmeticOperand> {
         use crate::protocol::ProtocolBound;
         use verum_ast::method_dispatch::ReceiverKind;
         if left_ty != right_ty || left_ty != result { return None; }
-        let right_origins = self.owned_arithmetic_input(op, right, right_ty)?;
+        let right = self.owned_arithmetic_input(op, right, right_ty)?;
         let mapping = self.operator_protocols.get_binary_protocol(op)?;
         let name = self.source_operator_in("core.base.protocols", &mapping.protocol);
         let method = self.protocol_checker.read().get_protocol_definition(&name)?
@@ -995,10 +1005,11 @@ impl TypeChecker {
         let application = ProtocolBound::positive(Self::text_to_path(&name), List::from_single(right_ty.clone()));
         let output = self.abstract_operator_output(left_ty, application, span, crate::TypeError::Other).ok()?;
         if !self.types_equivalent(&output, result) { return None; }
-        for origin in right_origins {
-            if !origins.contains(&origin) { origins.push(origin); }
+        for origin in right.origins {
+            if !left.origins.contains(&origin) { left.origins.push(origin); }
         }
-        Some(origins)
+        left.complete &= right.complete;
+        (left.complete || !left.origins.is_empty()).then_some(left)
     }
 
     /// Aggregate fields are evaluated individually, before later fields can
