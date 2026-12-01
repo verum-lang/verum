@@ -2,11 +2,11 @@
 // shell/glob.vr — Filesystem glob expansion
 // =============================================================================
 // Layer: 5 (Shell)
-// Dependencies: core, base.glob, io.path, io.fs, shell.context
+// Dependencies: core, base.glob, io.path, io.fs, shell.result
 // =============================================================================
 //
 
-// Recursive directory walk + glob pattern matching, returning typed
+// Iterative directory walk + glob pattern matching, returning typed
 // `PathBuf` results. Reuses the pattern compiler in `core.base.glob` and
 // the directory iterator in `core.io.fs`.
 //
@@ -16,7 +16,7 @@
 //  * `*` matches any non-separator sequence within a component
 //  * `?` matches a single non-separator byte
 //  * `[abc]` / `[!abc]` character classes
-//  * Honours the active `ShellContext.cwd` for relative patterns
+//  * Uses the process working directory unless an explicit base is supplied
 //
 
 // =============================================================================
@@ -30,137 +30,114 @@ module core.shell.glob;
 
 mount core.{Maybe, Result, List, Text};
 mount core.base.protocols.{Display, Debug, Clone};
-mount core.base.glob.{GlobPattern, GlobError};
+mount core.base.glob.GlobPattern;
 // `mount X as Y` rename-alias doesn't surface to AOT codegen (task #11).
 // Use fully-qualified `core.base.glob.compile` at call sites.
-mount core.io.path.{Path, PathBuf};
-mount core.io.fs.{
-    metadata as fs_metadata, Metadata,
-    read_dir as fs_read_dir, ReadDir, DirEntry,
-};
-mount core.shell.context.{ShellContext};
+mount core.io.path.PathBuf;
 mount core.shell.result.{ShellError};
 
 // =============================================================================
 // glob — collect all matches under a base directory
 // =============================================================================
 
-/// Expand a glob pattern relative to the active `ShellContext.cwd`.
+/// Expand a glob pattern relative to the process working directory.
 /// Returns a `List<PathBuf>` in sorted order. Hidden entries (starting
 /// with `.`) are excluded by default — use `glob_with_hidden` to include.
-public fn glob(pattern: &Text)
-    -> Result<List<PathBuf>, ShellError>
-
-{
+public fn glob(pattern: &Text) -> Result<List<PathBuf>, ShellError> {
     glob_with_hidden(pattern, false)
 }
 
-public fn glob_with_hidden(pattern: &Text, include_hidden: Bool)
-    -> Result<List<PathBuf>, ShellError>
-
-{
-    let ctx = ShellContext.default();
-    let base = match ctx.effective_cwd() {
-        Maybe.Some(c) => PathBuf.from(c),
-        Maybe.None    => PathBuf.from("."),
-    };
-    glob_in(&base, pattern, include_hidden)
+public fn glob_with_hidden(pattern: &Text, include_hidden: Bool) -> Result<List<PathBuf>, ShellError> {
+    expand_in(&current_base(), pattern, include_hidden, EntrySelection.All)
 }
 
-/// Expand under an explicit base dir.
-public fn glob_in(base: &PathBuf, pattern: &Text, include_hidden: Bool)
+/// Expand under an explicit base directory.
+public fn glob_in(base: &PathBuf, pattern: &Text, include_hidden: Bool) -> Result<List<PathBuf>, ShellError> {
+    expand_in(base, pattern, include_hidden, EntrySelection.All)
+}
+
+/// Return matching regular files.
+public fn glob_files(pattern: &Text) -> Result<List<PathBuf>, ShellError> {
+    expand_in(&current_base(), pattern, false, EntrySelection.Files)
+}
+
+/// Return matching directories.
+public fn glob_dirs(pattern: &Text) -> Result<List<PathBuf>, ShellError> {
+    expand_in(&current_base(), pattern, false, EntrySelection.Directories)
+}
+
+type EntrySelection is All | Files | Directories;
+
+fn current_base() -> PathBuf {
+    match core.io.fs.current_dir() {
+        Result.Ok(cwd) => cwd,
+        Result.Err(_) => PathBuf.from_str("."),
+    }
+}
+
+fn expand_in(base: &PathBuf, pattern: &Text, include_hidden: Bool, selection: EntrySelection)
     -> Result<List<PathBuf>, ShellError>
 {
-    let compiled = core.base.glob.compile(pattern.as_str()).map_err(|e| ShellError.SpawnFailed {
-        command: f"glob({pattern})",
-        reason:  f"invalid pattern: {e}",
-    })?;
+    let compiled = match core.base.glob.compile(pattern.as_str()) {
+        Result.Ok(value) => value,
+        Result.Err(error) => return Result.Err(ShellError.SpawnFailed {
+            command: f"glob({pattern})", reason: f"invalid pattern: {error}",
+        }),
+    };
     let mut results: List<PathBuf> = [];
-    walk(base, base, &compiled, include_hidden, &mut results);
+    walk(base, &compiled, include_hidden, &selection, &mut results);
     sort_paths(&mut results);
     Result.Ok(results)
 }
 
-/// Glob filtered to files only.
-public fn glob_files(pattern: &Text)
-    -> Result<List<PathBuf>, ShellError>
-
-{
-    let all = glob(pattern)?;
-    Result.Ok(filter_paths(all, |p| {
-        match fs_metadata(p.as_path()) { Result.Ok(m) => m.is_file(), Result.Err(_) => false }
-    }))
-}
-
-/// Glob filtered to directories only.
-public fn glob_dirs(pattern: &Text)
-    -> Result<List<PathBuf>, ShellError>
-
-{
-    let all = glob(pattern)?;
-    Result.Ok(filter_paths(all, |p| {
-        match fs_metadata(p.as_path()) { Result.Ok(m) => m.is_dir(), Result.Err(_) => false }
-    }))
-}
-
-// =============================================================================
-// Internals
-// =============================================================================
-
-fn walk(
-    base:           &PathBuf,
-    dir:            &PathBuf,
-    pattern:        &GlobPattern,
-    include_hidden: Bool,
-    out:            &mut List<PathBuf>,
-) {
-    let entries = match fs_read_dir(dir.as_path()) {
-        Result.Ok(e)  => e,
-        Result.Err(_) => return,
-    };
-    for entry in entries {
-        let dent = match entry { Result.Ok(d) => d, Result.Err(_) => continue };
-        let name = dent.file_name();
-        if !include_hidden && name.starts_with(".") { continue; }
-        let full = dent.path();
-        // Compute the path relative to base for matching
-        let rel = relative_to(&full, base).unwrap_or_else(|| full.clone());
-        if pattern.matches_path(rel.to_text().as_str()) {
-            out.push(full.clone());
-        }
-        // Recurse into subdirectories
-        match fs_metadata(full.as_path()) {
-            Result.Ok(m) if m.is_dir() => walk(base, &full, pattern, include_hidden, out),
-            _ => {},
+fn walk(base: &PathBuf, pattern: &GlobPattern, include_hidden: Bool,
+        selection: &EntrySelection, out: &mut List<PathBuf>) {
+    let mut pending: List<(PathBuf, PathBuf)> = [(base.clone(), PathBuf.new())];
+    while let Maybe.Some((dir, relative_dir)) = pending.pop() {
+        let mut entries = match core.io.fs.read_dir(dir.as_path()) {
+            Result.Ok(value) => value,
+            Result.Err(_) => continue,
+        };
+        while let Maybe.Some(entry) = entries.next() {
+            let dent = match entry { Result.Ok(value) => value, Result.Err(_) => continue };
+            if !include_hidden && dent.file_name().starts_with(".") { continue; }
+            let path = dent.path();
+            let full = path.to_path_buf();
+            let mut rel = relative_dir.clone();
+            rel.push_str(dent.file_name());
+            let matches = pattern.matches_path(rel.to_str().as_str());
+            match dent.metadata() {
+                Result.Ok(metadata) => {
+                    let directory = metadata.is_dir();
+                    let selected = match selection {
+                        EntrySelection.All => true,
+                        EntrySelection.Files => metadata.is_file(),
+                        EntrySelection.Directories => directory,
+                    };
+                    if matches && selected { out.push(full.clone()); }
+                    if directory {
+                        // Some filesystems omit d_type. Classify that case with
+                        // lstat before deciding whether to descend.
+                        let descend = match dent.file_type() {
+                            core.io.fs.FileType.Dir => true,
+                            core.io.fs.FileType.Unknown => match core.io.fs.symlink_metadata(&path) {
+                                Result.Ok(entry_metadata) => entry_metadata.is_dir(),
+                                Result.Err(_) => false,
+                            },
+                            _ => false,
+                        };
+                        if descend { pending.push((full, rel)); }
+                    }
+                }
+                Result.Err(_) => {
+                    if matches && selection is EntrySelection.All { out.push(full); }
+                }
+            }
         }
     }
-}
-
-/// Best-effort relative path. Returns Maybe.None if `full` does not start with `base`.
-fn relative_to(full: &PathBuf, base: &PathBuf) -> Maybe<PathBuf> {
-    let f = full.to_text();
-    let b = base.to_text();
-    if f.starts_with(&b) {
-        let mut rest = f.slice(b.len(), f.len()).into();
-        // Strip leading separator
-        while rest.starts_with("/") || rest.starts_with("\\") {
-            rest = rest.slice(1, rest.len()).into();
-        }
-        Maybe.Some(PathBuf.from(rest))
-    } else {
-        Maybe.None
-    }
-}
-
-fn filter_paths(xs: List<PathBuf>, pred: fn(&PathBuf) -> Bool) -> List<PathBuf> {
-    let mut out: List<PathBuf> = [];
-    for p in xs.into_iter() {
-        if pred(&p) { out.push(p); }
-    }
-    out
 }
 
 fn sort_paths(xs: &mut List<PathBuf>) {
     // Lexicographic by stringified path. Stable for cross-platform consistency.
-    xs.sort_by(|a, b| a.to_text().cmp(&b.to_text()));
+    xs.sort_by(|a, b| a.to_str().cmp(b.to_str()));
 }

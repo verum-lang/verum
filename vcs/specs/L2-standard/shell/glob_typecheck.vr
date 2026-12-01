@@ -5,25 +5,23 @@
 // @timeout: 30000
 
 mount core.shell.glob.{glob, glob_with_hidden, glob_in, glob_files, glob_dirs};
-mount core.shell.context.{ShellContext};
 mount core.shell.result.{ShellError};
 mount core.io.path.{PathBuf};
 
 
-
 fn exercise_glob_basic() {
-    let _: Result<List<PathBuf>, ShellError> = glob(&"src/**/*.vr".into());
-    let _: Result<List<PathBuf>, ShellError> = glob_with_hidden(&"*.cfg".into(), true);
+    let _: Result<List<PathBuf>, ShellError> = glob(&"src/**/*.vr");
+    let _: Result<List<PathBuf>, ShellError> = glob_with_hidden(&"*.cfg", true);
 }
 
 fn exercise_glob_in() {
-    let base = PathBuf.from("/tmp");
-    let _: Result<List<PathBuf>, ShellError> = glob_in(&base, &"*.log".into(), false);
+    let base = PathBuf.from_str(&"/tmp");
+    let _: Result<List<PathBuf>, ShellError> = glob_in(&base, &"*.log", false);
 }
 
 fn exercise_glob_filtered() {
-    let _: Result<List<PathBuf>, ShellError> = glob_files(&"**/*.rs".into());
-    let _: Result<List<PathBuf>, ShellError> = glob_dirs(&"src/*".into());
+    let _: Result<List<PathBuf>, ShellError> = glob_files(&"**/*.rs");
+    let _: Result<List<PathBuf>, ShellError> = glob_dirs(&"src/*");
 }
 
 fn main() {
