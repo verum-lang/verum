@@ -433,103 +433,74 @@ public fn topological_sort<V, L, G>(g: &G) -> List<V>
     result
 }
 
-/// **Dijkstra's shortest-path algorithm** — fold over a priority-
-/// queued frontier with semiring (min, +) structure.
+/// Minimum path weights from `start` over nonnegative edges. The starting
+/// vertex has weight `W.zero()`, including when the graph does not list it.
+/// The result omits every other unreachable vertex.
 ///
-
-/// Returns a map from each reachable vertex to its minimum
-/// path-weight from `start` (using the graph's edge labels as
-/// weights). Unreachable vertices are absent from the result.
-/// `dist[start] = W.zero()` (set by this function — callers no
-/// longer need to pre-populate the source weight).
-///
-
-/// Requires the graph's edge label type `W` to form a total order
-/// with associative, commutative addition (`Add<W, Output=W>`) and
-/// an additive identity (`Zero`) — the classical min-plus semiring
-/// structure for shortest paths.
-///
-
-/// Complexity: O(|V|² + |E|) with the current repeated-min-scan
-/// frontier. Swap-in of BinaryHeap with Reverse<(W, V)> is the
-/// O((|V| + |E|) log |V|) optimisation follow-up.
-///
-
-/// **Algorithm**:
-///  1. Initialise `dist[start] = W.zero()`. All other vertices have
-///  no entry (represents +∞ — unvisited).
-///  2. Loop: pick the unvisited vertex `u` with minimum `dist[u]`.
-///  Mark `u` visited. Relax each out-edge `(u, v, w)`: if
-///  `dist[u] + w < dist[v]`, set `dist[v] = dist[u] + w`.
-///  3. Terminate when no unvisited vertex has a finite dist —
-///  remaining vertices are unreachable.
-///
-
-/// Pre-fix this function required the caller to pre-populate `dist`
-/// with the source's starting weight, and the relaxation step
-/// compared raw edge weight `w` rather than path weight `dist[u]+w`,
-/// producing semantically incorrect single-edge-weight results
-/// instead of true shortest paths.
+/// Edges may be parallel or form cycles. Addition must preserve the order of
+/// weights. After enumerating the graph, the search uses O(|V|² + |E|) time
+/// for unit-cost key and weight operations and O(|V| + |E|) auxiliary space.
 public fn dijkstra<V, W, G>(g: &G, start: V) -> Map<V, W>
     where type G: Graph<V, W>,
           type V: Eq + Hash + Clone,
           type W: Ord + Clone + Add<W, Output = W> + Zero
 {
-    let mut dist: Map<V, W> = Map.new();
-    let mut visited: List<V> = List.new();
+    shortest_distances(g.vertices(), g.edges(), start)
+}
 
-    // Step 1: initialise source distance.
-    dist.insert(start.clone(), W.zero());
+fn shortest_distances<V, W>(vertices: List<V>, edges: List<Edge<V, W>>, start: V) -> Map<V, W>
+    where type V: Eq + Hash + Clone,
+          type W: Ord + Clone + Add<W, Output = W> + Zero
+{
+    let vertex_count = vertices.len();
+    let pairs: List<(V, Int)> = [(vertices[i], i) for i in 0..vertex_count];
+    let indices: Map<V, Int> = Map.from_entries(&pairs);
+    let source = match vertices.position(&start) {
+        Maybe.Some(index) => index,
+        Maybe.None => return Map.from([(start, W.zero())]),
+    };
 
-    // Step 2: classical Dijkstra main loop. We pick the unvisited
-    // vertex with the minimum recorded `dist` (linear scan over
-    // dist's keys) and relax its out-edges. The loop terminates
-    // when no unvisited vertex has a finite dist — at that point
-    // every remaining vertex is unreachable from `start`.
+    let mut outgoing: List<List<(Int, Int)>> = [List.new() for _ in 0..vertex_count];
+    for i in 0..edges.len() {
+        let from = indices.get(edges[i].src).expect("graph edge source must be a vertex");
+        let to = indices.get(edges[i].tgt).expect("graph edge target must be a vertex");
+        outgoing[from].push((i, to));
+    }
+
+    // Only reachable vertices occupy a distance slot. Each gets one slot even
+    // when several parallel edges successively lower its distance.
+    let mut costs: List<W> = [W.zero()];
+    let mut slot_for: List<Int> = [-1 for _ in 0..vertex_count];
+    let mut settled: List<Bool> = [false for _ in 0..vertex_count];
+    let mut reached: List<Int> = [];
+    slot_for[source] = 0;
     loop {
-        // Find unvisited vertex with minimum dist. The Map's iter
-        // yields (K, V) pairs (verum_common.Map<K,V>.iter signature),
-        // so destructure rather than field-access.
-        let mut next_vertex: Maybe<V> = Maybe.None;
-        let mut next_dist: Maybe<W> = Maybe.None;
-        for (v, d) in dist.iter() {
-            if visited.contains(&v) { continue; }
-            let take = match &next_dist {
-                Maybe.None => true,
-                Maybe.Some(best) => d < *best,
-            };
-            if take {
-                next_vertex = Maybe.Some(v.clone());
-                next_dist = Maybe.Some(d.clone());
+        let mut nearest = -1;
+        for i in 0..vertex_count {
+            if !settled[i] && slot_for[i] >= 0 {
+                if nearest < 0 || costs[slot_for[i]] < costs[slot_for[nearest]] { nearest = i; }
             }
         }
-
-        match next_vertex {
-            Maybe.None => break, // No more reachable unvisited vertices.
-            Maybe.Some(u) => {
-                visited.push(u.clone());
-
-                // Relax: dist[u] is the shortest path so far to u
-                // (Dijkstra invariant: once visited, dist[u] is final
-                // for non-negative edge weights).
-                let dist_u = dist.get(u.clone()).expect("u in dist by selection");
-                for edge in g.out_edges(&u).iter() {
-                    let tgt = edge.tgt.clone();
-                    let w = edge.label.clone();
-                    let candidate = dist_u.clone().add(w);
-                    let should_update = match dist.get(tgt.clone()) {
-                        Maybe.None => true,
-                        Maybe.Some(existing) => candidate < existing,
-                    };
-                    if should_update {
-                        dist.insert(tgt, candidate);
-                    }
-                }
+        if nearest < 0 { break; }
+        settled[nearest] = true;
+        reached.push(nearest);
+        let distance: W = costs[slot_for[nearest]];
+        for (edge_index, target) in outgoing[nearest] {
+            if settled[target] { continue; }
+            let edge: Edge<V, W> = edges[edge_index];
+            let candidate: W = distance.add(edge.label);
+            let slot = slot_for[target];
+            if slot < 0 {
+                slot_for[target] = costs.len();
+                costs.push(candidate);
+            } else if candidate < costs[slot] {
+                costs[slot] = candidate;
             }
         }
     }
 
-    dist
+    let distances: List<(V, W)> = [(vertices[i], costs[slot_for[i]]) for i in reached];
+    Map.from_iter(distances.into_iter())
 }
 
 // =============================================================================
