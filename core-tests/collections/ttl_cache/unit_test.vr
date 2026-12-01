@@ -6,14 +6,6 @@
 // per-entry TTL cache.  Hot-path expiry is checked lazily on `get`; idle
 // reclamation goes through `purge_expired`.
 //
-// Architectural caveat: every insert path routes through
-// `Instant.checked_add(Duration)`.  Until 2026-05-16T16:42 the stdlib
-// source called the non-existent `Instant.add_duration(Duration)`;
-// the source fix landed in this branch but the precompiled stdlib
-// embedded in the `verum` binary still carries the old CallM operand
-// until a fresh `cargo build --release`.  See regression_test.vr §A
-// for pinned coverage; this file holds only the time-independent
-// surface that doesn't traverse the insert path.
 // =============================================================================
 
 mount core.prelude.*;
@@ -26,10 +18,7 @@ mount core.time.duration.{Duration};
 
 @test
 fn test_ttl_new_with_config_is_empty() {
-    let cfg = TtlCacheConfig {
-        capacity: 8,
-        default_ttl: Duration.from_secs(3600),
-    };
+    let cfg = TtlCacheConfig.new(8, Duration.from_secs(3600));
     let c: TtlCache<Int, Int> = TtlCache.new(cfg);
     assert(c.is_empty());
     assert_eq(c.len(), 0);
@@ -49,7 +38,8 @@ fn test_ttl_with_defaults_is_empty() {
 @test
 fn test_ttl_get_absent_returns_none() {
     let mut c: TtlCache<Int, Int> = TtlCache.with_defaults();
-    let v: Maybe<&Int> = c.get(&999);
+    let query = 999;
+    let v: Maybe<&Int> = c.get(&query);
     assert(v is None);
 }
 
@@ -70,18 +60,18 @@ fn test_ttl_stats_misses_on_get_miss() {
     let _ = c.get(&1);
     let _ = c.get(&2);
     let s = c.stats();
-    assert_eq(s.misses, 2_u64);
+    assert_eq(s.misses(), 2_u64);
 }
 
 @test
 fn test_ttl_stats_zero_initial() {
     let c: TtlCache<Int, Int> = TtlCache.with_defaults();
     let s = c.stats();
-    assert_eq(s.size, 0);
-    assert_eq(s.hits, 0_u64);
-    assert_eq(s.misses, 0_u64);
-    assert_eq(s.evicted, 0_u64);
-    assert_eq(s.expired, 0_u64);
+    assert_eq(s.size(), 0);
+    assert_eq(s.hits(), 0_u64);
+    assert_eq(s.misses(), 0_u64);
+    assert_eq(s.evicted(), 0_u64);
+    assert_eq(s.expired(), 0_u64);
 }
 
 // =============================================================================
@@ -129,8 +119,8 @@ fn test_ttl_stats_misses_accumulate() {
         i = i + 1;
     }
     let s = c.stats();
-    assert_eq(s.misses, 5_u64);
-    assert_eq(s.hits, 0_u64);
+    assert_eq(s.misses(), 5_u64);
+    assert_eq(s.hits(), 0_u64);
 }
 
 @test
@@ -139,7 +129,7 @@ fn test_ttl_stats_remains_zero_size_after_get_misses() {
     let _ = c.get(&100);
     let _ = c.get(&200);
     let s = c.stats();
-    assert_eq(s.size, 0);
+    assert_eq(s.size(), 0);
 }
 
 // =============================================================================
@@ -148,14 +138,8 @@ fn test_ttl_stats_remains_zero_size_after_get_misses() {
 
 @test
 fn test_ttl_distinct_capacities_produce_distinct_caches() {
-    let cfg_small = TtlCacheConfig {
-        capacity: 4,
-        default_ttl: Duration.from_secs(60),
-    };
-    let cfg_large = TtlCacheConfig {
-        capacity: 1024,
-        default_ttl: Duration.from_secs(60),
-    };
+    let cfg_small = TtlCacheConfig.new(4, Duration.from_secs(60));
+    let cfg_large = TtlCacheConfig.new(1024, Duration.from_secs(60));
     let c_small: TtlCache<Int, Int> = TtlCache.new(cfg_small);
     let c_large: TtlCache<Int, Int> = TtlCache.new(cfg_large);
     // Both empty, independent.
@@ -167,10 +151,7 @@ fn test_ttl_distinct_capacities_produce_distinct_caches() {
 
 @test
 fn test_ttl_zero_default_ttl_config_valid() {
-    let cfg = TtlCacheConfig {
-        capacity: 8,
-        default_ttl: Duration.from_secs(0),
-    };
+    let cfg = TtlCacheConfig.new(8, Duration.from_secs(0));
     let c: TtlCache<Int, Int> = TtlCache.new(cfg);
     assert(c.is_empty());
 }

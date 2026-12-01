@@ -34,8 +34,8 @@ fn int_lru_memoise_value_round_trip() {
 
     // Stats should reflect all 20 hits, 0 misses.
     let s = cache.stats();
-    assert_eq(s.hits, 20_u64);
-    assert_eq(s.misses, 0_u64);
+    assert_eq(s.hits(), 20_u64);
+    assert_eq(s.misses(), 0_u64);
 }
 
 // =============================================================================
@@ -54,7 +54,7 @@ fn int_lru_capacity_bounded_growth() {
     }
     assert_eq(cache.len(), cap);
     let s = cache.stats();
-    assert_eq(s.evicted, 92_u64);
+    assert_eq(s.evicted(), 92_u64);
 }
 
 // =============================================================================
@@ -74,8 +74,8 @@ fn int_lru_hit_miss_ratio_tracking() {
     let _ = cache.get(&1);   // hit
 
     let s = cache.stats();
-    assert_eq(s.hits, 3_u64);
-    assert_eq(s.misses, 2_u64);
+    assert_eq(s.hits(), 3_u64);
+    assert_eq(s.misses(), 2_u64);
 }
 
 // =============================================================================

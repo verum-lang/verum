@@ -1,0 +1,151 @@
+mount core.base.protocols.{Drop, Eq, Hash, Hasher, PartialEq};
+mount core.collections.lru.LruCache;
+mount core.collections.ttl_cache.{TtlCache, TtlCacheConfig};
+mount core.time.duration.Duration;
+
+type affine Key is { serial: Int, label: Text, disposal_weight: Int };
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Key) -> Bool { self.serial == other.serial }
+}
+implement Eq for Key {}
+implement Hash for Key {
+    fn hash(&self, hasher: &mut Hasher) { hasher.write_int(71); }
+}
+static mut KEY_WEIGHT: Int = 0;
+implement Drop for Key {
+    fn drop(&mut self) { unsafe { KEY_WEIGHT = KEY_WEIGHT + self.disposal_weight; } }
+}
+fn key(serial: Int, label: Text) -> Key { Key { serial, label, disposal_weight: 0 } }
+
+static mut DISPOSED: Int = 0;
+type affine Guard is { weight: Int };
+implement Drop for Guard {
+    fn drop(&mut self) { unsafe { DISPOSED = DISPOSED + self.weight; } }
+}
+
+@test
+fn lru_keeps_the_original_equal_key_and_disposes_each_key_once() {
+    unsafe { KEY_WEIGHT = 0; }
+    {
+        let mut cache: LruCache<Key, Int> = LruCache.new(1);
+        let original = Key { serial: 1, label: "original", disposal_weight: 1 };
+        let equal = Key { serial: 1, label: "equal", disposal_weight: 2 };
+        let next = Key { serial: 2, label: "different", disposal_weight: 4 };
+        assert(cache.insert(original, 11).is_none());
+        assert_eq(unsafe { KEY_WEIGHT }, 0);
+        assert_eq(cache.insert(equal, 22).unwrap_or(-1), 11);
+        assert_eq(unsafe { KEY_WEIGHT }, 2);
+        assert(cache.insert(next, 33).is_none());
+        assert_eq(unsafe { KEY_WEIGHT }, 3);
+    }
+    assert_eq(unsafe { KEY_WEIGHT }, 7);
+}
+
+@test
+fn lru_compares_colliding_affine_keys_and_touches_only_on_get() {
+    let mut cache: LruCache<Key, Int> = LruCache.new(2);
+    assert(cache.insert(key(1, "first"), 11).is_none());
+    assert(cache.insert(key(2, "second"), 22).is_none());
+    assert_eq(cache.get(&key(1, "equal")).unwrap_or(-1), 11);
+    assert_eq(cache.peek(&key(2, "equal")).unwrap_or(-1), 22);
+    assert(cache.insert(key(3, "third"), 33).is_none());
+    assert(cache.contains(&key(1, "touched")));
+    assert(!cache.contains(&key(2, "evicted")));
+    assert_eq(cache.insert(key(1, "replacement"), 42).unwrap_or(-1), 11);
+    assert_eq(cache.remove(&key(1, "present")).unwrap_or(-1), 42);
+    assert(cache.remove(&key(1, "absent")).is_none());
+    assert(cache.insert(key(4, "vacant slot"), 44).is_none());
+    assert_eq(cache.len(), 2);
+    assert_eq(cache.stats().evicted(), 1_u64);
+}
+
+@test
+fn lru_transfers_replaced_and_removed_affine_values() {
+    unsafe { DISPOSED = 0; }
+    let mut cache: LruCache<Key, Guard> = LruCache.new(2);
+    let _ = cache.insert(key(7, "first"), Guard { weight: 1 });
+    let _ = cache.insert(key(8, "second"), Guard { weight: 2 });
+    {
+        let old = cache.insert(key(7, "replace"), Guard { weight: 4 });
+        match &old {
+            Maybe.Some(guard) => assert_eq(guard.weight, 1),
+            Maybe.None => panic("missing previous value"),
+        }
+        assert_eq(unsafe { DISPOSED }, 0);
+    }
+    assert_eq(unsafe { DISPOSED }, 1);
+    let _ = cache.insert(key(9, "evict"), Guard { weight: 8 });
+    assert_eq(unsafe { DISPOSED }, 3);
+    {
+        let old = cache.remove(&key(7, "remove"));
+        match &old {
+            Maybe.Some(guard) => assert_eq(guard.weight, 4),
+            Maybe.None => panic("missing removed value"),
+        }
+        assert_eq(unsafe { DISPOSED }, 3);
+    }
+    cache.clear();
+    assert_eq(unsafe { DISPOSED }, 15);
+}
+
+@test
+fn ttl_borrows_a_retained_affine_value_and_tracks_recency() {
+    unsafe { DISPOSED = 0; }
+    let config = TtlCacheConfig.new(2, Duration.from_secs(3600));
+    let mut cache: TtlCache<Key, Guard> = TtlCache.new(config);
+    cache.insert(key(1, "first"), Guard { weight: 1 });
+    cache.insert(key(2, "second"), Guard { weight: 2 });
+    let first = match cache.get(&key(1, "touch")) {
+        Maybe.Some(guard) => guard.weight,
+        Maybe.None => -1,
+    };
+    assert_eq(first, 1);
+    cache.insert(key(3, "third"), Guard { weight: 4 });
+    assert_eq(unsafe { DISPOSED }, 2);
+    assert(cache.get(&key(2, "evicted")).is_none());
+    let third = match cache.get(&key(3, "touch")) {
+        Maybe.Some(guard) => guard.weight,
+        Maybe.None => -1,
+    };
+    assert_eq(third, 4);
+    assert_eq(cache.purge_expired(), 0);
+    let stats = cache.stats();
+    assert_eq(stats.hits(), 2_u64);
+    assert_eq(stats.misses(), 1_u64);
+    assert_eq(stats.evicted(), 1_u64);
+    assert_eq(stats.expired(), 0_u64);
+    assert(cache.remove(&key(1, "remove")));
+    assert(!cache.remove(&key(1, "remove twice")));
+    cache.clear();
+    assert_eq(unsafe { DISPOSED }, 7);
+}
+
+@test
+fn ttl_purge_preserves_live_slots_and_expiry_is_counted_once() {
+    let config = TtlCacheConfig.new(4, Duration.from_secs(3600));
+    let mut cache: TtlCache<Int, Int> = TtlCache.new(config);
+    cache.insert_with_ttl(1, 11, Duration.zero());
+    cache.insert(2, 22);
+    cache.insert_with_ttl(3, 33, Duration.zero());
+    cache.insert(4, 44);
+    assert_eq(cache.purge_expired(), 2);
+    assert_eq(cache.purge_expired(), 0);
+    assert_eq(cache.len(), 2);
+    let live = match cache.get(&2) {
+        Maybe.Some(value) => *value,
+        Maybe.None => -1,
+    };
+    assert_eq(live, 22);
+    cache.insert_with_ttl(5, 55, Duration.zero());
+    assert(cache.get(&5).is_none());
+    assert(!cache.remove(&5));
+    cache.insert(3, 77);
+    let replaced = match cache.get(&3) {
+        Maybe.Some(value) => *value,
+        Maybe.None => -1,
+    };
+    assert_eq(replaced, 77);
+    assert_eq(cache.stats().expired(), 3_u64);
+    assert_eq(cache.len(), 3);
+}

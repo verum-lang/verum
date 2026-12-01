@@ -1,34 +1,6 @@
-// =============================================================================
-// collections/ttl_cache.vr — TTL + LRU hybrid cache
-// =============================================================================
-// Layer: 2 (Collections)
-// Dependencies: core, core.collections.map, core.time
-// =============================================================================
-//
-
-// The user-level cache every service needs: bounded capacity, per-
-// entry expiration, LRU eviction when full. Designed as:
-//
-
-//  * O(1) amortised `insert` / `get` / `remove`
-//  * Lazy expiration — entries are checked on read and periodically
-//  by `purge_expired`, never eagerly. Hot paths don't scan.
-//  * Bounded by `capacity` — insert on full evicts the LRU entry,
-//  not the nearest-to-expiry one. (LRU fits most caches; workloads
-//  where age matters more should use a different store.)
-//
-
-// # Shape
-//
-
-// Backed by `Map<K, Entry>` for O(1) value lookup. LRU order is
-// maintained by a separate `List<K>` — O(n) worst-case on each
-// touch but constant-factor small for typical cache sizes (≤ 10k
-// entries). A doubly-linked list upgrade arrives in a follow-up
-// when a concrete workload demonstrates the need.
-//
-
-// =============================================================================
+// Capacity-bounded LRU cache with per-entry monotonic deadlines.
+// Reading a stored value checks its deadline. purge_expired visits all
+// retained slots and preserves the recency order of the surviving entries.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -37,10 +9,11 @@
 )
 module core.collections.ttl_cache;
 
-mount core.collections.list.{List};
-mount core.collections.map.{Map};
-mount core.time.instant.{Instant};
-mount core.time.duration.{Duration};
+mount core.collections.lru.{RecencyIndex, insert_recent};
+mount core.collections.map.Map;
+mount core.base.memory.drop;
+mount core.time.instant.Instant;
+mount core.time.duration.Duration;
 
 // =============================================================================
 // Config + entry shape
@@ -54,29 +27,24 @@ public type TtlCacheConfig is {
 };
 
 implement TtlCacheConfig {
-    public fn defaults() -> TtlCacheConfig {
-        TtlCacheConfig {
-            capacity:    1024,
-            default_ttl: Duration.from_secs(300),
-        }
+    public fn new(capacity: Int, default_ttl: Duration) -> TtlCacheConfig {
+        let cap = if capacity < 1 { 1 } else { capacity };
+        TtlCacheConfig { capacity: cap, default_ttl }
     }
+
+    public fn capacity(&self) -> Int { self.capacity }
+
+    public fn defaults() -> TtlCacheConfig { TtlCacheConfig.new(1024, Duration.from_secs(300)) }
 }
 
-type Entry<V> is {
-    value:     V,
-    expires_at: Instant,
-};
-
-// =============================================================================
-// TtlCache
-// =============================================================================
+type Entry<V> is { value: V, expires_at: Int };
 
 public type TtlCache<K: Hash + Eq, V> is {
-    store:   Map<K, Entry<V>>,
-    order:   List<K>,
-    config:  TtlCacheConfig,
-    hits:    UInt64,
-    misses:  UInt64,
+    index: RecencyIndex<K>,
+    values: Map<Int, Entry<V>>,
+    config: TtlCacheConfig,
+    hits: UInt64,
+    misses: UInt64,
     evicted: UInt64,
     expired: UInt64,
 };
@@ -84,144 +52,104 @@ public type TtlCache<K: Hash + Eq, V> is {
 implement<K: Hash + Eq, V> TtlCache<K, V> {
     public fn new(cfg: TtlCacheConfig) -> TtlCache<K, V> {
         TtlCache {
-            store:   Map.new(),
-            order:   [],
-            config:  cfg,
-            hits:    0_u64, misses: 0_u64,
-            evicted: 0_u64, expired: 0_u64,
+            index: RecencyIndex.new(),
+            values: Map.new(),
+            config: cfg,
+            hits: 0_u64,
+            misses: 0_u64,
+            evicted: 0_u64,
+            expired: 0_u64,
         }
     }
 
-    public fn with_defaults() -> TtlCache<K, V> {
-        TtlCache.new(TtlCacheConfig.defaults())
-    }
+    public fn with_defaults() -> TtlCache<K, V> { TtlCache.new(TtlCacheConfig.defaults()) }
 
-    /// Insert or overwrite `key → value` with the config's default TTL.
     public fn insert(&mut self, key: K, value: V) {
         let ttl = self.config.default_ttl.clone();
         self.insert_with_ttl(key, value, ttl);
     }
 
-    /// Insert with a per-entry TTL override.
     public fn insert_with_ttl(&mut self, key: K, value: V, ttl: Duration) {
         let now = Instant.now();
-        // Use `checked_add` (the inherent method on Instant) rather than
-        // the non-existent `add_duration` alias — see Instant impl block
-        // in `core/time/instant.vr:179`.  Overflow saturates at
-        // `Instant.now()` (current instant — entries inserted at that
-        // boundary expire immediately, which is the safest fail-mode).
-        let exp = match now.checked_add(ttl) {
-            Maybe.Some(t) => t,
-            Maybe.None    => Instant.now(),
+        let expires_at = match now.checked_add(ttl) {
+            Maybe.Some(deadline) => deadline.as_nanos(),
+            Maybe.None => now.as_nanos(),
         };
-
-        // Evict LRU if full (unless overwriting an existing key).
-        let already_present = self.store.contains_key(key.clone());
-        if !already_present && self.store.len() >= self.config.capacity {
-            self.evict_lru();
-        }
-
-        self.store.insert(key.clone(), Entry { value: value, expires_at: exp });
-        self.touch(&key);
+        let entry = Entry { value, expires_at };
+        let cap = self.config.capacity;
+        let (previous, evicted) = insert_recent(&mut self.index, &mut self.values, cap, key, entry);
+        drop(previous);
+        if evicted { self.evicted += 1_u64; }
     }
 
-    /// Look up by key. Returns `Maybe.None` if absent or expired. On
-    /// expiry, removes the entry as a side-effect.
+    /// Borrow the retained value and make it most recently used. Expired
+    /// entries are disposed before returning an empty result.
     public fn get(&mut self, key: &K) -> Maybe<&V> {
-        let now = Instant.now();
-        let hit_and_live = match self.store.get(key) {
-            Maybe.Some(entry) => now < entry.expires_at.clone(),
-            Maybe.None        => return { self.misses = self.misses + 1_u64; Maybe.None },
+        let slot = match self.index.find(key) {
+            Maybe.Some(found) => found,
+            Maybe.None => { self.misses += 1_u64; return Maybe.None; },
         };
-        if !hit_and_live {
-            self.remove(key);
-            self.expired = self.expired + 1_u64;
+        let now = Instant.now().as_nanos();
+        if self.deadline(slot) <= now {
+            self.index.remove_at(slot);
+            drop(self.values.remove(slot));
+            self.expired += 1_u64;
             return Maybe.None;
         }
-        self.hits = self.hits + 1_u64;
-        self.touch(key);
-        match self.store.get(key) {
+        self.index.touch(slot);
+        self.hits += 1_u64;
+        match self.values.get_ref_by_owned_key(slot) {
             Maybe.Some(entry) => Maybe.Some(&entry.value),
-            Maybe.None        => Maybe.None,
+            Maybe.None => panic("cache slot is vacant"),
+        }
+    }
+
+    fn deadline(&self, slot: Int) -> Int {
+        match self.values.get_ref_by_owned_key(slot) {
+            Maybe.Some(entry) => entry.expires_at,
+            Maybe.None => panic("cache slot is vacant"),
         }
     }
 
     public fn remove(&mut self, key: &K) -> Bool {
-        let removed = self.store.remove(key).is_some();
-        if removed { self.remove_from_order(key); }
-        removed
-    }
-
-    /// Evict every expired entry in one O(n) pass. Call periodically
-    /// when the cache is idle to reclaim memory. Hot-path `get`
-    /// already handles expiry lazily.
-    public fn purge_expired(&mut self) -> Int {
-        let now = Instant.now();
-        let mut removed: Int = 0;
-        let mut i: Int = 0;
-        while i < self.order.len() {
-            let key = self.order[i].clone();
-            let expired = match self.store.get(key.clone()) {
-                Maybe.Some(entry) => now >= entry.expires_at.clone(),
-                Maybe.None        => true,
-            };
-            if expired {
-                let _ = self.store.remove(key.clone());
-                let _ = self.order.remove(i);
-                removed = removed + 1;
-            } else {
-                i = i + 1;
-            }
+        if let Maybe.Some(slot) = self.index.find(key) {
+            self.index.remove_at(slot);
+            drop(self.values.remove(slot));
+            return true;
         }
-        self.expired = self.expired + (removed as UInt64);
+        false
+    }
+
+    /// Visit each live slot once, preserving the order of the survivors.
+    public fn purge_expired(&mut self) -> Int {
+        let now = Instant.now().as_nanos();
+        let mut removed = 0;
+        let mut slot = self.index.oldest();
+        while slot >= 0 {
+            let next = self.index.next_slot(slot);
+            if self.deadline(slot) <= now {
+                self.index.remove_at(slot);
+                drop(self.values.remove(slot));
+                removed += 1;
+            }
+            slot = next;
+        }
+        self.expired += removed as UInt64;
         removed
     }
 
-    /// Drop every entry.
-    public fn clear(&mut self) {
-        self.store = Map.new();
-        self.order = [];
-    }
-
-    public fn len(&self) -> Int { self.store.len() }
-    public fn is_empty(&self) -> Bool { self.store.len() == 0 }
+    public fn clear(&mut self) { self.index.clear(); self.values.clear(); }
+    public fn len(&self) -> Int { self.values.len() }
+    public fn is_empty(&self) -> Bool { self.values.len() == 0 }
 
     public fn stats(&self) -> TtlCacheStats {
         TtlCacheStats {
-            size:     self.store.len(),
-            hits:     self.hits,
-            misses:   self.misses,
-            evicted:  self.evicted,
-            expired:  self.expired,
+            size: self.values.len(),
+            hits: self.hits,
+            misses: self.misses,
+            evicted: self.evicted,
+            expired: self.expired,
         }
-    }
-
-    // -----------------------------------------------------------------
-    // Internal LRU ordering
-    // -----------------------------------------------------------------
-
-    fn touch(&mut self, key: &K) {
-        self.remove_from_order(key);
-        self.order.push(key.clone());
-    }
-
-    fn remove_from_order(&mut self, key: &K) {
-        let mut i: Int = 0;
-        while i < self.order.len() {
-            if self.order[i] == *key {
-                let _ = self.order.remove(i);
-                return;
-            }
-            i = i + 1;
-        }
-    }
-
-    fn evict_lru(&mut self) {
-        if self.order.len() == 0 { return; }
-        let victim = self.order[0].clone();
-        let _ = self.order.remove(0);
-        let _ = self.store.remove(victim.clone());
-        self.evicted = self.evicted + 1_u64;
     }
 }
 
@@ -237,6 +165,14 @@ public type TtlCacheStats is {
     expired: UInt64,  // TTL expiry
 };
 
+implement TtlCacheStats {
+    public fn size(&self) -> Int { self.size }
+    public fn hits(&self) -> UInt64 { self.hits }
+    public fn misses(&self) -> UInt64 { self.misses }
+    public fn evicted(&self) -> UInt64 { self.evicted }
+    public fn expired(&self) -> UInt64 { self.expired }
+}
+
 // =============================================================================
 // Length protocol — enables free-function `len(cache)` dispatch
 // =============================================================================
@@ -244,6 +180,6 @@ public type TtlCacheStats is {
 implement<K: Hash + Eq, V> Length for TtlCache<K, V> {
     @inline(always)
     fn len(&self) -> Int {
-        self.store.len()
+        self.values.len()
     }
 }

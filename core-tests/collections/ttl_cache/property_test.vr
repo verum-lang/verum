@@ -2,9 +2,7 @@
 // core-tests/collections/ttl_cache/property_test.vr
 // =============================================================================
 //
-// Algebraic laws over the working ttl_cache surface (no insert path).
-// Insert-path laws live in regression_test.vr §A as @ignore'd pins
-// awaiting the precompiled-stdlib rebuild.
+// Initial-state, counter, removal, and purge properties.
 // =============================================================================
 
 mount core.prelude.*;
@@ -19,11 +17,11 @@ mount core.time.duration.{Duration};
 fn law_ttl_with_defaults_zero_initial() {
     let c: TtlCache<Int, Int> = TtlCache.with_defaults();
     let s = c.stats();
-    assert_eq(s.size, 0);
-    assert_eq(s.hits, 0_u64);
-    assert_eq(s.misses, 0_u64);
-    assert_eq(s.evicted, 0_u64);
-    assert_eq(s.expired, 0_u64);
+    assert_eq(s.size(), 0);
+    assert_eq(s.hits(), 0_u64);
+    assert_eq(s.misses(), 0_u64);
+    assert_eq(s.evicted(), 0_u64);
+    assert_eq(s.expired(), 0_u64);
 }
 
 // =============================================================================
@@ -38,12 +36,12 @@ fn law_ttl_miss_counter_monotone() {
     while i < 5 {
         let _ = c.get(&i);
         let s = c.stats();
-        assert(s.misses >= prev);
-        prev = s.misses;
+        assert(s.misses() >= prev);
+        prev = s.misses();
         i = i + 1;
     }
     let final_s = c.stats();
-    assert_eq(final_s.misses, 5_u64);
+    assert_eq(final_s.misses(), 5_u64);
 }
 
 // =============================================================================

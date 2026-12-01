@@ -56,7 +56,7 @@ fn pass_guard_lru_stats_basic_round_trip() {
     c.insert(2, 200);
     c.insert(3, 300);      // evict
     let s = c.stats();
-    assert(s.hits >= 1_u64);
-    assert(s.misses >= 1_u64);
-    assert(s.evicted >= 1_u64);
+    assert(s.hits() >= 1_u64);
+    assert(s.misses() >= 1_u64);
+    assert(s.evicted() >= 1_u64);
 }
