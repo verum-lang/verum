@@ -55,6 +55,7 @@
 )
 module core.math.quantum_logic;
 
+mount core.base.protocols.PartialEq;
 mount core.math.algebra.{
     Lattice, BoundedLattice, OrthomodularLattice, CommutingPair,
 };
@@ -106,8 +107,11 @@ public fn axiom_involution<L: OrthomodularLattice>(a: &L) -> Bool {
 
 /// Axiom reference: verum-ext-2.md §3.1.1-A2
 @verify(formal)
-public fn axiom_antitone<L: OrthomodularLattice>(a: &L, b: &L) -> Bool {
-    true
+public fn axiom_antitone<L: OrthomodularLattice + PartialEq>(a: &L, b: &L) -> Bool {
+    if !a.meet(b).eq(a) { return true; }
+    let lower = b.ortho();
+    let upper = a.ortho();
+    lower.meet(&upper).eq(&lower)
 }
 
 // ---------------------------------------------------------------------------
@@ -124,8 +128,11 @@ public fn axiom_antitone<L: OrthomodularLattice>(a: &L, b: &L) -> Bool {
 
 /// Axiom reference: verum-ext-2.md §3.1.1-A3
 @verify(formal)
-public fn axiom_orthomodular_law<L: OrthomodularLattice>(a: &L, b: &L) -> Bool {
-    true
+public fn axiom_orthomodular_law<L: OrthomodularLattice + PartialEq>(a: &L, b: &L) -> Bool {
+    if !a.meet(b).eq(a) { return true; }
+    let complement = a.ortho();
+    let difference = complement.meet(b);
+    a.join(&difference).eq(b)
 }
 
 // ---------------------------------------------------------------------------
@@ -179,33 +186,33 @@ implement<k: meta USize{k > 0}> ClosedSubspaceLattice<k> {
     /// Bottom element: zero subspace (projector = 0).
     public fn bottom() -> Self {
         ClosedSubspaceLattice {
-            proj_re: Matrix.zeros(k, k),
-            proj_im: Matrix.zeros(k, k),
+            proj_re: Matrix<Float>.zeros(k, k),
+            proj_im: Matrix<Float>.zeros(k, k),
             dim: k,
         }
     }
 
     /// Top element: full space (projector = I).
     public fn top() -> Self {
-        let mut re = Matrix.zeros(k, k);
+        let mut re = Matrix<Float>.zeros(k, k);
         for i in 0..k {
             re.set(i, i, 1.0);
         }
         ClosedSubspaceLattice {
             proj_re: re,
-            proj_im: Matrix.zeros(k, k),
+            proj_im: Matrix<Float>.zeros(k, k),
             dim: k,
         }
     }
 
     /// Orthocomplement: P^⊥ = I − P.
     public fn ortho(&self) -> Self {
-        let top = ClosedSubspaceLattice.top();
-        let mut re = Matrix.zeros(self.dim, self.dim);
-        let mut im = Matrix.zeros(self.dim, self.dim);
+        let mut re = Matrix<Float>.zeros(self.dim, self.dim);
+        let mut im = Matrix<Float>.zeros(self.dim, self.dim);
         for i in 0..self.dim {
             for j in 0..self.dim {
-                re.set(i, j, top.proj_re.get(i, j) - self.proj_re.get(i, j));
+                let identity = if i == j { 1.0 } else { 0.0 };
+                re.set(i, j, identity - self.proj_re.get(i, j));
                 im.set(i, j, -self.proj_im.get(i, j));
             }
         }
@@ -665,7 +672,7 @@ public fn are_compatible<k: meta USize{k > 0}>(
     p: &EpistemicProjector<k>,
     q: &EpistemicProjector<k>,
 ) -> Bool {
-    let comm = commutator(&p.p_re, &p.p_im, &q.p_re, &q.p_im, p.dim);
+    let comm = commutator<k>(&p.p_re, &p.p_im, &q.p_re, &q.p_im, p.dim);
     for i in 0..p.dim {
         for j in 0..p.dim {
             if comm.0.get(i, j).abs() > 1e-10 { return false; }
@@ -714,9 +721,9 @@ implement<k: meta USize{k > 0}> SpectralDecomposition<k> {
     /// Reconstruct the matrix from its spectral decomposition:
     ///  H = V Λ V† where V = eigenvector matrix, Λ = diagonal eigenvalues.
     public fn reconstruct_re(&self) -> Matrix<Float> {
-        let mut result = Matrix.zeros(self.dim, self.dim);
+        let mut result: Matrix<Float> = Matrix.zeros(self.dim, self.dim);
         for l in 0..self.dim {
-            let lambda = self.eigenvalues.get(l);
+            let lambda = self.eigenvalues[l];
             for i in 0..self.dim {
                 for j in 0..self.dim {
                     // Contribution of l-th eigenvector: λ_l * v_l[i] * conj(v_l[j])
@@ -738,7 +745,7 @@ implement<k: meta USize{k > 0}> SpectralDecomposition<k> {
     @verify(proof)
     public fn eigenvalues_nonneg_for_psd(&self) -> Bool {
         for i in 0..self.dim {
-            if self.eigenvalues.get(i) < -1e-10 {
+            if self.eigenvalues[i] < -1e-10 {
                 return false;
             }
         }
@@ -865,7 +872,7 @@ public fn von_neumann_entropy<k: meta USize{k > 0}>(
     let spec = spectral_decompose(rho);
     let mut entropy = 0.0;
     for i in 0..rho.dim {
-        let lambda = spec.eigenvalues.get(i);
+        let lambda = spec.eigenvalues[i];
         if lambda > 1e-15 {
             entropy = entropy - lambda * lambda.ln();
         }
@@ -918,12 +925,15 @@ implement<k: meta USize{k > 0}> CptpChannel<k> {
     @verify(proof)
     public fn is_valid(&self) -> Bool {
         let dim = self.dim;
-        let mut sum_re = Matrix.zeros(dim, dim);
-        let mut sum_im = Matrix.zeros(dim, dim);
+        if self.kraus_re.len() != self.num_kraus || self.kraus_im.len() != self.num_kraus {
+            return false;
+        }
+        let mut sum_re: Matrix<Float> = Matrix.zeros(dim, dim);
+        let mut sum_im: Matrix<Float> = Matrix.zeros(dim, dim);
 
         for n in 0..self.num_kraus {
-            let k_re = self.kraus_re.get(n);
-            let k_im = self.kraus_im.get(n);
+            let k_re = &self.kraus_re[n];
+            let k_im = &self.kraus_im[n];
             // Kᵢ† Kᵢ: adjoint(K_re + i K_im) = K_re^T - i K_im^T
             let kdagger_re = mat_transpose(k_re, dim);
             let kdagger_im = mat_negate(mat_transpose(k_im, dim), dim);
@@ -968,12 +978,12 @@ public fn apply_cptp<k: meta USize{k > 0}>(
     rho: &EpistemicState<k>,
 ) -> EpistemicState<k> {
     let dim = rho.dim;
-    let mut out_re = Matrix.zeros(dim, dim);
-    let mut out_im = Matrix.zeros(dim, dim);
+    let mut out_re: Matrix<Float> = Matrix.zeros(dim, dim);
+    let mut out_im: Matrix<Float> = Matrix.zeros(dim, dim);
 
     for n in 0..channel.num_kraus {
-        let k_re = channel.kraus_re.get(n);
-        let k_im = channel.kraus_im.get(n);
+        let k_re = &channel.kraus_re[n];
+        let k_im = &channel.kraus_im[n];
         // Kᵢ ρ
         let krho = mat_mul_complex(k_re, k_im, &rho.rho_re, &rho.rho_im, dim);
         // (Kᵢ ρ) Kᵢ†
@@ -1170,7 +1180,7 @@ public fn superposition(weights: &List<Float>) -> EpistemicState<7> {
         "superposition: expected exactly 7 weights (one per EpistemicStatus)");
     let mut total = 0.0;
     for i in 0..7 {
-        let w = weights.get(i);
+        let w = weights[i];
         assert(w >= 0.0, "superposition: all weights must be non-negative");
         total = total + w;
     }
@@ -1180,7 +1190,7 @@ public fn superposition(weights: &List<Float>) -> EpistemicState<7> {
     let mut rho_re = Matrix.zeros(7, 7);
     let rho_im = Matrix.zeros(7, 7);
     for i in 0..7 {
-        rho_re.set(i, i, weights.get(i));
+        rho_re.set(i, i, weights[i]);
     }
     EpistemicState { rho_re, rho_im, dim: 7 }
 }

@@ -1,0 +1,67 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @description: Orthomodular law checks must evaluate the operations of the supplied lattice.
+
+module case.orthomodular_laws;
+mount core.base.protocols.PartialEq;
+mount core.math.algebra.{Lattice, BoundedLattice, OrthomodularLattice};
+mount core.math.quantum_logic.{axiom_antitone, axiom_orthomodular_law};
+
+type Bit is { high: Bool, broken: Bool };
+
+implement PartialEq for Bit {
+    fn eq(&self, other: &Self) -> Bool {
+        self.high == other.high && self.broken == other.broken
+    }
+}
+
+implement Lattice for Bit {
+    fn meet(&self, other: &Self) -> Self {
+        Bit { high: self.high && other.high, broken: self.broken }
+    }
+    fn join(&self, other: &Self) -> Self {
+        Bit { high: self.high || other.high, broken: self.broken }
+    }
+    fn meet_associativity(&self, b: &Self, c: &Self) -> Bool { self.meet(b).meet(c).eq(&self.meet(&b.meet(c))) }
+    fn join_associativity(&self, b: &Self, c: &Self) -> Bool { self.join(b).join(c).eq(&self.join(&b.join(c))) }
+    fn meet_commutativity(&self, b: &Self) -> Bool { self.meet(b).eq(&b.meet(self)) }
+    fn join_commutativity(&self, b: &Self) -> Bool { self.join(b).eq(&b.join(self)) }
+    fn absorption_meet_join(&self, b: &Self) -> Bool { self.meet(&self.join(b)).eq(self) }
+    fn absorption_join_meet(&self, b: &Self) -> Bool { self.join(&self.meet(b)).eq(self) }
+    fn meet_idempotent(&self) -> Bool { self.meet(self).eq(self) }
+    fn join_idempotent(&self) -> Bool { self.join(self).eq(self) }
+}
+
+implement BoundedLattice for Bit {
+    fn top() -> Self { Bit { high: true, broken: false } }
+    fn bottom() -> Self { Bit { high: false, broken: false } }
+    fn meet_top(&self) -> Bool { self.meet(&Bit { high: true, broken: self.broken }).eq(self) }
+    fn join_bottom(&self) -> Bool { self.join(&Bit { high: false, broken: self.broken }).eq(self) }
+}
+
+implement OrthomodularLattice for Bit {
+    fn ortho(&self) -> Self {
+        Bit { high: if self.broken { self.high } else { !self.high }, broken: self.broken }
+    }
+    fn involution(&self) -> Bool { self.ortho().ortho().eq(self) }
+    fn complement_laws(&self) -> Bool { !self.meet(&self.ortho()).high && self.join(&self.ortho()).high }
+    // These witnesses deliberately make a false claim for the broken complement.
+    fn antitonicity(&self, other: &Self) -> Bool { true }
+    fn orthomodular_law(&self, other: &Self) -> Bool { true }
+}
+
+fn main() {
+    let low = Bit { high: false, broken: false };
+    let high = Bit { high: true, broken: false };
+    assert(axiom_antitone(&low, &high));
+    assert(axiom_orthomodular_law(&low, &high));
+
+    let broken_low = Bit { high: false, broken: true };
+    let broken_high = Bit { high: true, broken: true };
+    assert(!axiom_antitone(&broken_low, &broken_high));
+    assert(!axiom_orthomodular_law(&broken_low, &broken_high));
+    assert(axiom_antitone(&broken_high, &broken_low));
+    assert(axiom_orthomodular_law(&broken_high, &broken_low));
+}
