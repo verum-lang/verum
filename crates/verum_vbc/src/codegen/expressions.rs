@@ -11010,6 +11010,19 @@ impl VbcCodegen {
 
         let signature = self.compiled_callable_signature(func).cloned()
             .or_else(|| self.declared_expression_result(func, Some(func_reg), 0, self.ctx.instructions.len()));
+        // Calling through a reference observes its live callable. The pointee
+        // declaration supplies the argument ownership and the wire signature.
+        let (func_reg, signature) = match signature {
+            Some(crate::types::TypeRef::Reference { inner, tier, .. })
+                if matches!(*inner, crate::types::TypeRef::Function { .. }) =>
+            {
+                let callable = self.ctx.registers.alloc_fresh();
+                self.emit_deref_instruction(callable, func_reg, tier);
+                self.ctx.free_temp(func_reg);
+                (callable, Some(*inner))
+            }
+            signature => (func_reg, signature),
+        };
         let signature = signature.and_then(|signature| match signature {
             crate::types::TypeRef::Generic(id) => self.ctx.registers.callable_bound_signatures.get(&id).cloned(),
             signature => Some(signature),
