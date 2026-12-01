@@ -900,7 +900,7 @@ public fn accumulated_backward<T: RealField>(
 // =============================================================================
 
 // Core autodiff context - controls gradient computation behavior
-context AutodiffContext {
+public context AutodiffContext {
     // Whether gradients are currently being recorded
     fn is_recording() -> Bool;
 

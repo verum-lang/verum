@@ -390,6 +390,14 @@ implement<T> DynTensor<T> {
     }
 }
 
+implement DynTensor<USize> {
+    public(in core.math) fn class_index(&self, index: USize) -> USize {
+        assert(self.rank() == 1 && index < self.dim(0), "class index position out of bounds");
+        let value: Float = @vbc(TENSOR_GET_SCALAR, self.data, index);
+        value as USize
+    }
+}
+
 implement<T: RealField> DynTensor<T> {
     // ---------------------------------------------------------------------
     // Static constructors — mirror the module-level `zeros`/`ones`/`full`

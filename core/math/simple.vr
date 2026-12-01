@@ -77,13 +77,13 @@ mount super.nn.{
     Linear, LayerNorm, RMSNorm, Dropout,
     relu, gelu, silu, sigmoid,
     cross_entropy_loss, mse_loss,
-    AdamW, SGD, Parameter, Parameterized,
+    AdamW, SGD, Parameter, Parameterized, Trainable,
 };
 // Re-export nn's Module protocol as THE module protocol of the simple API:
 // one source of truth, not a stripped parallel copy. Downstream code keeps
 // `mount core.math.simple.Module` working, but it resolves to core.math.nn.Module.
 public mount super.nn.Module;
-mount super.autodiff.{GradientTape, grad, value_and_grad, with_no_grad};
+mount super.autodiff.{AutodiffContext, with_no_grad};
 mount super.gpu.{ComputeDevice, default_device, has_gpu};
 mount core.random.deterministic.{RandomKey};
 // The DI context is mounted here rather than arriving ambiently: the
@@ -304,72 +304,49 @@ public fn softmax_dim(a: &SimpleTensor, dim: ISize) -> SimpleTensor {
 // Simple Training Loop
 // =============================================================================
 
-// Quick training for simple models
-//
-
-// # Example
-// ```verum
-// let model = Sequential([
-//  Linear.new(784, 256, true),
-//  fn(x) { relu(&x) },
-//  Linear.new(256, 10, true),
-// ]);
-// train(&mut model, &train_loader, 10);
-// ```
-public fn train<M: Module<SimpleTensor, SimpleTensor> + Parameterized>(
-    model: &mut M,
-    data: &DataLoader,
-    epochs: USize,
-) using [GradientTape, Random, ComputeDevice]
-{
-    // AdamW with the standard defaults (lr 1e-3, decoupled weight
-    // decay 1e-2) — the canonical `AdamW.new` constructor; there is no
-    // `default()` on optimizers (construction states its hyperparams).
+/// Train a classifier with AdamW. Each batch contains a row of logits per label.
+public fn train<M: Trainable<SimpleTensor, SimpleTensor>, D: DataLoader>(
+    model: &mut M, data: &D, epochs: USize,
+) {
     let mut optimizer = AdamW.new(0.001, 0.01);
-
     for epoch in 0..epochs {
         let mut total_loss = 0.0;
-        let mut batch_count = 0;
-
-        for batch in data.iter() {
-            // Forward and backward
-            let grad_fn = value_and_grad(
-                |m| cross_entropy_loss(&m.forward(&batch.input), &batch.target),
-            );
-            let result = grad_fn(model);
-            let loss = result.0;
-            let grads = result.1;
-
-            // Update parameters using gradients
-            optimizer.step(&mut model.params_mut());
-
-            total_loss += loss.item();
-            batch_count += 1;
+        let mut samples: USize = 0;
+        let mut batches = data.iter();
+        while let Maybe.Some(batch) = batches.next() {
+            let count = batch.target.numel();
+            if count == 0 { continue; }
+            model.zero_grad();
+            let logits = model.forward(batch.input);
+            let (loss, gradient) = super.nn.classification_loss_gradient(&logits, &batch.target);
+            model.backward(gradient);
+            model.step(&mut optimizer);
+            total_loss += loss * (count as Float);
+            samples += count;
         }
-
-        print(f"Epoch {epoch + 1}/{epochs}, Loss: {total_loss / batch_count as Float:.4}");
+        if samples > 0 {
+            print(f"Epoch {epoch + 1}/{epochs}, Loss: {total_loss / samples as Float:.4}");
+        }
     }
 }
 
-// Evaluate model accuracy
-public fn evaluate<M: Module<SimpleTensor, SimpleTensor>>(
-    model: &M,
-    data: &DataLoader,
-) -> Float
-{
-    let mut correct = 0;
-    let mut total = 0;
-
+/// Fraction of correctly classified samples. An empty loader has accuracy zero.
+public fn evaluate<M: Module<SimpleTensor, SimpleTensor>, D: DataLoader>(
+    model: &M, data: &D,
+) -> Float using [AutodiffContext] {
     with_no_grad(|| {
-        for batch in data.iter() {
-            let output = model.forward(&batch.input);
-            let predicted = super.tensor.argmax_axis(&output, -1);
-            correct += predicted.eq(&batch.target).sum().item() as USize;
-            total += batch.target.numel();
+        let mut correct: USize = 0;
+        let mut total: USize = 0;
+        let mut batches = data.iter();
+        while let Maybe.Some(batch) = batches.next() {
+            let count = batch.target.numel();
+            if count == 0 { continue; }
+            let logits = model.forward(batch.input);
+            correct += super.nn.classification_correct(&logits, &batch.target);
+            total += count;
         }
-    });
-
-    correct as Float / total as Float
+        if total == 0 { 0.0 } else { (correct as Float) / (total as Float) }
+    })
 }
 
 // =============================================================================
@@ -436,11 +413,12 @@ public fn to_device(a: &SimpleTensor) -> SimpleTensor {
 // =============================================================================
 
 // Batch type for data loading
-public type Batch is { input: SimpleTensor, target: SimpleTensor };
+public type Batch is { public input: SimpleTensor, public target: DynTensor<USize> };
 
 // Protocol for data loaders in simple training
 public type DataLoader is protocol {
-    fn iter(&self) -> some I: Iterator<Item = Batch>;
+    type Batches: Iterator<Item = Batch>;
+    fn iter(&self) -> Self.Batches;
     fn len(&self) -> USize;
 };
 
