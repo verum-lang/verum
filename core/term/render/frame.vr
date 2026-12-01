@@ -22,15 +22,23 @@ mount super.super.widget.protocol.Widget;
 /// Frame — draw context provided to widgets.
 /// Contains a mutable reference to the buffer and the drawing area.
 public type Frame is {
-    buffer: &mut Buffer,
+    buffer: Buffer,
     area: Rect,
     cursor_position: Maybe<(Int, Int)>,
 };
 
 implement Frame {
+    fn new(width: Int, height: Int) -> Frame {
+        Frame {
+            buffer: Buffer.new(width, height),
+            area: Rect.new(0, 0, width, height),
+            cursor_position: Maybe.None,
+        }
+    }
+
     /// Render a widget in the given area.
     public fn render_widget(&mut self, widget: &(dyn Widget), area: Rect) {
-        widget.render(area, self.buffer);
+        widget.render(area, &mut self.buffer);
     }
 
     /// Set cursor position (for text input fields).
@@ -61,10 +69,13 @@ public type Viewport is
 public type Terminal is {
     backend: PosixTerminal,
     front_buffer: Buffer,
-    back_buffer: Buffer,
+    frame: Frame,
     viewport: Viewport,
     color_profile: ColorProfile,
     capabilities: TermCapabilities,
+    restore_cursor: Bool,
+    restore_screen: Bool,
+    restore_input: Bool,
 };
 
 implement Terminal {
@@ -86,44 +97,71 @@ implement Terminal {
         Result.Ok(Terminal {
             backend: backend,
             front_buffer: Buffer.new(w, h),
-            back_buffer: Buffer.new(w, h),
+            frame: Frame.new(w, h),
             viewport: Viewport.Fullscreen,
             color_profile: color_profile,
             capabilities: capabilities,
+            restore_cursor: false,
+            restore_screen: false,
+            restore_input: false,
         })
     }
 
     /// Initialize the terminal: raw mode + alternate screen.
     public fn init(&mut self) -> IoResult<()> {
+        match self.enter() {
+            Result.Ok(_) => Result.Ok(()),
+            Result.Err(error) => {
+                let _ = self.restore();
+                Result.Err(error)
+            },
+        }
+    }
+
+    fn enter(&mut self) -> IoResult<()> {
+        self.restore_input = true;
         self.backend.enable_raw_mode()?;
+        self.restore_screen = true;
         self.backend.enter_alternate_screen()?;
-        self.backend.set_cursor_visible(false)?;
-        Result.Ok(())
+        self.restore_cursor = true;
+        self.backend.set_cursor_visible(false)
     }
 
     /// Draw one frame. Calls `draw_fn` with a Frame, then flushes the diff.
     public fn draw(&mut self, draw_fn: fn(&mut Frame)) -> IoResult<()> {
-        // Check for resize
+        self.begin_frame()?;
+        draw_fn(&mut self.frame);
+        self.present()
+    }
+
+    /// Prepare a cleared frame at the current terminal dimensions.
+    public fn begin_frame(&mut self) -> IoResult<()> {
         let size: TerminalSize = self.backend.size()?;
-        if size.columns != self.back_buffer.width() || size.rows != self.back_buffer.height() {
+        if size.columns != self.frame.width() || size.rows != self.frame.height() {
             self.resize(size.columns, size.rows);
+        } else {
+            self.frame.buffer.reset();
+            self.frame.cursor_position = Maybe.None;
         }
+        Result.Ok(())
+    }
 
-        // Clear back buffer
-        self.back_buffer.reset();
+    /// Access the drawing surface prepared by begin_frame.
+    public fn frame_mut(&mut self) -> &mut Frame { &mut self.frame }
 
-        let cursor_position = draw_buffer(&mut self.back_buffer, draw_fn);
-
+    /// Write changed cells and the requested cursor to the terminal.
+    public fn present(&mut self) -> IoResult<()> {
         // Flush diff: back_buffer → terminal
         flush_diff(
             &mut self.backend,
             &self.front_buffer,
-            &self.back_buffer,
+            &self.frame.buffer,
             self.color_profile,
         )?;
 
         // Handle cursor
-        match cursor_position {
+        self.restore_cursor = true;
+        match self.frame.cursor_position {
             Maybe.Some((x, y)) => {
                 self.backend.move_to(x, y)?;
                 self.backend.set_cursor_visible(true)?;
@@ -134,16 +172,32 @@ implement Terminal {
         }
 
         // Swap buffers
-        swap(&mut self.front_buffer, &mut self.back_buffer);
+        swap(&mut self.front_buffer, &mut self.frame.buffer);
 
         Result.Ok(())
     }
 
     /// Restore terminal to original state.
     public fn restore(&mut self) -> IoResult<()> {
-        self.backend.set_cursor_visible(true)?;
-        self.backend.leave_alternate_screen()?;
-        self.backend.disable_raw_mode()
+        let cursor: IoResult<()> = if self.restore_cursor {
+            let result = self.backend.set_cursor_visible(true);
+            if result.is_ok() { self.restore_cursor = false; }
+            result
+        } else { Result.Ok(()) };
+        let screen: IoResult<()> = if self.restore_screen {
+            let result = self.backend.leave_alternate_screen();
+            if result.is_ok() { self.restore_screen = false; }
+            result
+        } else { Result.Ok(()) };
+        let input: IoResult<()> = if self.restore_input {
+            let result = self.backend.disable_raw_mode();
+            if result.is_ok() { self.restore_input = false; }
+            result
+        } else { Result.Ok(()) };
+        cursor?;
+        screen?;
+        input?;
+        Result.Ok(())
     }
 
     /// Get the terminal size.
@@ -168,15 +222,8 @@ implement Terminal {
 
     fn resize(&mut self, width: Int, height: Int) {
         self.front_buffer = Buffer.new(width, height);
-        self.back_buffer = Buffer.new(width, height);
+        self.frame = Frame.new(width, height);
     }
-}
-
-fn draw_buffer(buffer: &mut Buffer, draw_fn: fn(&mut Frame)) -> Maybe<(Int, Int)> {
-    let area = Rect.new(0, 0, buffer.width(), buffer.height());
-    let mut frame = Frame { buffer: buffer, area: area, cursor_position: Maybe.None };
-    draw_fn(&mut frame);
-    frame.cursor_position
 }
 
 implement Drop for Terminal {

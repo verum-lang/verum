@@ -21,18 +21,19 @@ public type BorderType is
     | Rounded     // ─│╭╮╰╯
     | Double      // ═║╔╗╚╝
     | Thick       // ━┃┏┓┗┛
-    | Custom { chars: BorderChars };
+    | Custom { public chars: BorderChars };
 
 /// Characters used for drawing borders.
+@derive(Clone)
 public type BorderChars is {
-    top: Text,
-    bottom: Text,
-    left: Text,
-    right: Text,
-    top_left: Text,
-    top_right: Text,
-    bottom_left: Text,
-    bottom_right: Text,
+    public top: Text,
+    public bottom: Text,
+    public left: Text,
+    public right: Text,
+    public top_left: Text,
+    public top_right: Text,
+    public bottom_left: Text,
+    public bottom_right: Text,
 };
 
 /// Which sides have borders — bitfield.
