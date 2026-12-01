@@ -17,6 +17,15 @@ use verum_common::{List, Map, Maybe, ResourceDiscipline};
 #[path = "../../tests/codegen/parameter_aliases.rs"]
 mod parameter_aliases;
 
+/// The source operand installed in an owning aggregate by this instruction.
+pub(super) fn owning_store_source(instruction: &Instruction) -> Maybe<Reg> {
+    match instruction {
+        Instruction::SetF { value, .. } | Instruction::SetVariantData { value, .. } => Some(*value),
+        Instruction::ListPush { val, .. } => Some(*val),
+        _ => None,
+    }
+}
+
 /// Parameter obligations come from the selected declaration, never its ABI ID.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ParameterOwnership {
@@ -181,6 +190,17 @@ impl ValueUseRecorder {
         if self.return_use_capture.is_empty() {
             return;
         }
+        if let Some(value) = owning_store_source(instruction) {
+            // A selected aggregate store installs the value before clearing its source.
+            if transferred == Some(value) {
+                for captured in &mut self.return_use_capture {
+                    captured.transferred = true;
+                }
+            } else {
+                self.capture_affine_operand(value);
+            }
+            return;
+        }
         match instruction {
             Instruction::Mov { src, .. } if transferred == Some(*src) => {
                 for captured in &mut self.return_use_capture { captured.transferred = true; }
@@ -191,18 +211,7 @@ impl ValueUseRecorder {
                 self.capture_affine_operand(*src);
             }
             Instruction::Clone { src, .. } | Instruction::CloneTyped { src, .. } => self.capture_affine_operand(*src),
-            Instruction::SetF { value, .. } | Instruction::SetVariantData { value, .. } => {
-                // The owning store emitter clears this exact source immediately
-                // after installation. Its operand is no longer an outstanding
-                // named return obligation; other operands remain guarded.
-                if transferred == Some(*value) {
-                    for captured in &mut self.return_use_capture {
-                        captured.transferred = true;
-                    }
-                } else {
-                    self.capture_affine_operand(*value);
-                }
-            }
+
             Instruction::Call { args, .. }
             | Instruction::CallG { args, .. }
             | Instruction::CallClosure { args, .. } | Instruction::CallClosureTyped { args, .. } => {
