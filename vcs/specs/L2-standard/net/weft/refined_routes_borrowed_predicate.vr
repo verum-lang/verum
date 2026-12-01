@@ -1,0 +1,16 @@
+// @test: typecheck-fail
+// @level: L2
+// @tags: net, weft, refinement, lifetime
+// @expected-error: E312
+
+module weft_routes_escape;
+
+mount core.net.weft.refined_routes.{PathRefinement};
+
+fn escapes(limit: Int) -> PathRefinement<Int> {
+    let slot = &limit;
+    let check: fn(Int) -> Bool = |value: Int| { value < *slot };
+    PathRefinement.new("id", "below limit", check)
+}
+
+fn main() {}

@@ -229,7 +229,7 @@ public fn path_int(
         Maybe.None => Result.Err(ExtractRejection.MissingParam(name.clone())),
         Maybe.Some(raw) => match raw.parse_int() {
             Result.Ok(n)  => Result.Ok(PathParam.new(n)),
-            Result.Err(_) => Result.Err(ExtractRejection.invalid_integer(name.clone(), raw.clone())),
+            Result.Err(_) => Result.Err(ExtractRejection.invalid_param(name.clone(), raw.clone(), "integer")),
         }
     }
 }
@@ -269,7 +269,7 @@ public fn query_int(
         Maybe.None      => Result.Err(ExtractRejection.MissingParam(name.clone())),
         Maybe.Some(raw) => match raw.parse_int() {
             Result.Ok(n)  => Result.Ok(QueryParam.new(n)),
-            Result.Err(_) => Result.Err(ExtractRejection.invalid_integer(name.clone(), raw)),
+            Result.Err(_) => Result.Err(ExtractRejection.invalid_param(name.clone(), raw, "integer")),
         }
     }
 }

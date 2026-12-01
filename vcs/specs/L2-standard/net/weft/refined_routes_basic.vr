@@ -1,49 +1,127 @@
-// @test: typecheck-pass
+// @test: run-interpreter
 // @tier: 0
 // @level: L2
-// @tags: net, weft, refinement, routes, predicate, phase5
-// @timeout: 10000
+// @tags: net, weft, refinement, routes
+// @expected-exit: 0
 
-// §5.9 / §8.1 — PathRefinement + refined_path_int / refined_path_text.
-// Runtime-checked predicates; compile-time route-meta-fn lives in the
-// compiler and is a separate follow-up.
+module weft_routes_public_check;
 
-mount core.collections.list.{List};
-mount core.net.weft.handler.{WeftRequest};
+mount core.net.http.{Headers, Method};
 mount core.net.weft.error.{ExtractRejection};
+mount core.net.weft.handler.{WeftRequest, path_int, query_int};
 mount core.net.weft.refined_routes.{
-    PathRefinement,
-    refined_path_int, refined_path_text,
-    int_between, text_one_of, slug,
+    PathRefinement, int_between, refined_path_int, refined_path_text, slug, text_one_of,
 };
 
-fn typecheck_factories() -> (PathRefinement<Int>, PathRefinement<Text>, PathRefinement<Text>) {
+fn request() -> WeftRequest {
+    WeftRequest.new(Method.Get, "/users/2", Maybe.Some("page=bad"), Headers.new(), [])
+}
+
+fn rejected(reason: ExtractRejection, message: Text) -> Bool {
+    reason.status().code() == 400 && reason.public_message() == message
+}
+
+fn user_id(req: &WeftRequest) -> Result<Int, ExtractRejection> {
+    let rule = int_between("id", 2, 4);
+    refined_path_int(req, &rule)
+}
+
+fn probe_integer() -> Int {
+    let mut req = request();
+    let rule = int_between("id", 2, 4);
+    req.path_params.insert("id", "02");
+    match user_id(&req) { Result.Ok(2) => {}, _ => return 0, }
+    req.path_params.insert("id", "4");
+    match refined_path_int(&req, &rule) { Result.Ok(4) => {}, _ => return 0, }
+    req.path_params.insert("id", "0005");
+    match refined_path_int(&req, &rule) {
+        Result.Err(e) if rejected(e, "parameter `id` = `0005` is not a valid integer in [2, 4]") => {},
+        _ => return 0,
+    }
+    req.path_params.insert("id", "2x");
+    match refined_path_int(&req, &rule) {
+        Result.Err(e) if rejected(e, "parameter `id` = `2x` is not a valid integer in [2, 4]") => {},
+        _ => return 0,
+    }
+    match path_int(&mut req, &"id") {
+        Result.Err(e) if rejected(e, "parameter `id` = `2x` is not a valid integer") => {},
+        _ => return 0,
+    }
+    match query_int(&mut req, &"page") {
+        Result.Err(e) if rejected(e, "parameter `page` = `bad` is not a valid integer") => 1,
+        _ => 0,
+    }
+}
+
+fn probe_words() -> Int {
+    let mut req = request();
     let mut versions: List<Text> = List.new();
-    versions.push("v1"); versions.push("v2"); versions.push("v3");
-    (
-        int_between("id".into(), 1, 1_000_000_000),
-        text_one_of("version".into(), versions),
-        slug("handle".into()),
-    )
+    versions.push("v1");
+    versions.push("β");
+    let allowed = text_one_of("version", versions);
+    match refined_path_text(&req, &allowed) {
+        Result.Err(e) if rejected(e, "missing required parameter: version") => {},
+        _ => return 0,
+    }
+    req.path_params.insert("version", "β");
+    match refined_path_text(&req, &allowed) {
+        Result.Ok(value) if value == "β" => {}, _ => return 0,
+    }
+    req.path_params.insert("version", "v3");
+    match refined_path_text(&req, &allowed) {
+        Result.Err(e) if rejected(e, "parameter `version` = `v3` is not a valid one of 2 allowed values") => {},
+        _ => return 0,
+    }
+    let handle = slug("handle");
+    req.path_params.insert("handle", "Any-3");
+    match refined_path_text(&req, &handle) {
+        Result.Ok(value) if value == "Any-3" => {}, _ => return 0,
+    }
+    req.path_params.insert("handle", "é");
+    match refined_path_text(&req, &handle) {
+        Result.Err(e) if e.status().code() == 400 => 1, _ => 0,
+    }
 }
 
-fn typecheck_custom_predicate() -> PathRefinement<Int> {
-    PathRefinement.new(
-        "port".into(),
-        "port in [1024, 65535]".into(),
-        |n| { *n >= 1024 && *n <= 65535 },
-    )
+fn even(n: Int) -> Bool { n % 2 == 0 }
+
+fn even_id() -> PathRefinement<Int> {
+    PathRefinement.new("id", "even integer", even)
 }
 
-fn typecheck_extract_int(req: &mut WeftRequest, r: &PathRefinement<Int>) -> Result<Int, ExtractRejection> {
-    refined_path_int(req, r)
+fn probe_custom() -> Int {
+    let mut req = request();
+    let rule = even_id();
+    req.path_params.insert("id", "8");
+    match refined_path_int(&req, &rule) { Result.Ok(8) => {}, _ => return 0, }
+    req.path_params.insert("id", "7");
+    match refined_path_int(&req, &rule) {
+        Result.Err(e) if rejected(e, "parameter `id` = `7` is not a valid even integer") => 1,
+        _ => 0,
+    }
 }
 
-fn typecheck_extract_text(req: &mut WeftRequest, r: &PathRefinement<Text>) -> Result<Text, ExtractRejection> {
-    refined_path_text(req, r)
+static mut SAVED: Text = "";
+
+fn remember(value: Text) -> Bool {
+    unsafe { SAVED = value; }
+    true
+}
+
+fn probe_owned_text() -> Int {
+    let mut req = request();
+    let rule: PathRefinement<Text> = PathRefinement.new("handle", "any text", remember);
+    req.path_params.insert("handle", "retained");
+    match refined_path_text(&req, &rule) {
+        Result.Ok(value) if value == "retained" => {}, _ => return 0,
+    }
+    req.path_params.insert("handle", "replacement");
+    if unsafe { SAVED == "retained" } { 1 } else { 0 }
 }
 
 fn main() {
-    let _ = typecheck_factories();
-    let _ = typecheck_custom_predicate();
+    assert_eq(probe_integer(), 1);
+    assert_eq(probe_words(), 1);
+    assert_eq(probe_custom(), 1);
+    assert_eq(probe_owned_text(), 1);
 }
