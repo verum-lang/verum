@@ -237,8 +237,9 @@ impl TypeChecker {
         scheme: &crate::TypeScheme,
         span: Span,
         value: &mut crate::context::InstantiatedScheme,
+        receiver: Option<&Type>,
     ) -> crate::Result<()> {
-        if !span.is_empty() && self.source_type_registration.direct_callee != Some(span)
+        if receiver.is_none() && !span.is_empty() && self.source_type_registration.direct_callee != Some(span)
             && (scheme.value_declaration.as_ref().is_some_and(|value| value.constructor.is_some())
                 || scheme.callable_source.as_ref().is_some_and(|(_, declaration)| declaration.params.iter().all(
                     |p| matches!(p.kind, verum_ast::FunctionParamKind::Regular { .. }))))
@@ -276,7 +277,7 @@ impl TypeChecker {
             parameters: params.clone(),
             environments: List::new(),
             result: Some(return_type.as_ref().clone()),
-            receiver: None,
+            receiver: receiver.cloned(),
         };
         if let Some((
             site,

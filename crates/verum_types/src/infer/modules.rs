@@ -22060,6 +22060,72 @@ impl TypeChecker {
         owners
     }
 
+    /// Binding an instance method keeps the receiver's implementation arguments.
+    /// Its callable scheme already excludes the implicit self parameter.
+    pub(super) fn bound_inherent_method_value(
+        &mut self,
+        place: &Expr,
+        captured: &Type,
+        receiver: &Type,
+        method: &Ident,
+        span: Span,
+    ) -> Result<Option<Type>> {
+        let owners = self.inherent_method_owners(receiver);
+        let mut rejected_receiver = false;
+        let scheme = {
+            let methods = self.inherent_methods.read();
+            owners.iter().find_map(|owner| {
+                let scheme = methods.get(owner)?.get(&method.name)?;
+                if !scheme.declared_inherent
+                    || !scheme.receiver_kind.is_some_and(|kind| kind.meta().has_self)
+                {
+                    return None;
+                }
+                if self.inherent_receiver_allows(receiver, scheme) {
+                    return Some(scheme.clone());
+                }
+                rejected_receiver = true;
+                None
+            })
+        };
+        let Some(scheme) = scheme else {
+            return if rejected_receiver {
+                Err(TypeError::MethodNotFound {
+                    ty: self.unifier.diagnostic_type(receiver), method: method.name.clone(),
+                    span, did_you_mean: None, field_fn: None,
+                })
+            } else { Ok(None) };
+        };
+        if scheme.receiver_kind == Some(crate::core_metadata::ReceiverKind::SelfMut) {
+            self.check_exclusive_method_loans(place, span)?;
+            self.check_write_access(place, Some(captured), method.span)?;
+        }
+        if self.type_contains_affine(captured) {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E310".into(),
+                msg: format!("a reusable callable cannot capture an affine receiver of type `{captured}`").into(),
+                span,
+            });
+        }
+        let mutable_binding = super::write_places::lexical_place_root(place)
+            .is_some_and(|name| self.ctx.env.binding_place_is_mutable(name));
+        self.source_type_registration.observe_callable_inputs(
+            span, (!mutable_binding).then(|| List::from_single(captured.clone())),
+        );
+        let mut value = self.instantiate_value_instance(&scheme, span)?;
+        let Some(pattern) = value.impl_self_type.as_ref() else {
+            return Err(TypeError::MethodNotFound {
+                ty: self.unifier.diagnostic_type(receiver), method: method.name.clone(),
+                span, did_you_mean: None, field_fn: None,
+            });
+        };
+        let actual = crate::protocol::inherent_receiver_view(pattern, receiver, value.receiver_kind);
+        let binding = self.unifier.unify(pattern, actual.as_ref(), span)?;
+        value.ty = self.instantiate_method_for_receiver(&value.ty.apply_subst(&binding), receiver);
+        self.check_named_callable_contract(&scheme, span, &mut value, Some(receiver))?;
+        Ok(Some(value.ty))
+    }
+
     /// Look up methods in the inherent methods table (from parsed .vr implement blocks).
     /// Handles specialization filtering, type variable binding, and the overload guard
     /// for closures. Returns (Some(result), false) on success, (None, true) when a
