@@ -633,12 +633,12 @@ fn test_blas2_trsv() {
     L.set(2, 1, 2.0);
     L.set(2, 2, 4.0);
 
-    // Solve L*x = b where b = [4, 11, 25]
+    // Solve L*x = b where b = [4, 11, 24]
     // Should give x = [2, 3, 4]
     let mut x: Vector<Float> = Vector.zeros(3);
     x.set(0, 4.0);
     x.set(1, 11.0);
-    x.set(2, 25.0);
+    x.set(2, 24.0);
 
     trsv(TriangularType.Lower, Transpose.NoTrans, DiagonalType.NonUnit, &L, &mut x);
 
@@ -655,10 +655,10 @@ fn test_blas2_trsv() {
     U.set(1, 2, 2.0);
     U.set(2, 2, 4.0);
 
-    // Solve U*y = b where b = [13, 20, 16]
+    // Solve U*y = b where b = [12, 20, 16]
     // Should give y = [2, 4, 4]
     let mut y: Vector<Float> = Vector.zeros(3);
-    y.set(0, 13.0);
+    y.set(0, 12.0);
     y.set(1, 20.0);
     y.set(2, 16.0);
 

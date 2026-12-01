@@ -778,63 +778,36 @@ public fn trsv<T: Field + StarRing>(
     let n = a.rows;
     assert(a.rows == a.cols && n == x.len(), "dimension mismatch");
 
-    // Determine effective triangular structure based on transpose
-    let effective_uplo = match (uplo, trans) {
-        (TriangularType.Upper, Transpose.NoTrans) => TriangularType.Upper,
-        (TriangularType.Lower, Transpose.NoTrans) => TriangularType.Lower,
-        (TriangularType.Upper, _) => TriangularType.Lower,  // Transposed upper becomes lower
-        (TriangularType.Lower, _) => TriangularType.Upper,  // Transposed lower becomes upper
+    let forward = match uplo {
+        TriangularType.Lower => trans is Transpose.NoTrans,
+        TriangularType.Upper => !(trans is Transpose.NoTrans),
     };
 
-    match effective_uplo {
-        TriangularType.Lower => {
-            // Forward substitution
-            for i in 0..n {
-                let mut sum = x.data[i];
-                for j in 0..i {
-                    let a_val = match trans {
-                        Transpose.NoTrans => a.data[a.offset(i, j)],
-                        Transpose.ConjTrans => a.data[a.offset(j, i)].conj(),
-                        Transpose.Trans => a.data[a.offset(j, i)],
-                    };
-                    sum = sum - a_val * x.data[j];
-                }
-                match diag {
-                    DiagonalType.NonUnit => {
-                        let diag_val = match trans {
-                            Transpose.ConjTrans => a.data[a.offset(i, i)].conj(),
-                            _ => a.data[a.offset(i, i)],
-                        };
-                        drop(x.replace_at(i, sum / diag_val));
-                    }
-                    DiagonalType.Unit => drop(x.replace_at(i, sum)),
-                }
-            }
+    for step in 0..n {
+        let i = if forward { step } else { n - 1 - step };
+        let first = if forward { 0 } else { i + 1 };
+        let end = if forward { i } else { n };
+        let mut sum = x.data[i];
+        for j in first..end {
+            let coefficient = match trans {
+                Transpose.NoTrans => a.data[a.offset(i, j)],
+                Transpose.Trans => a.data[a.offset(j, i)],
+                Transpose.ConjTrans => a.data[a.offset(j, i)].conj(),
+            };
+            sum = sum - coefficient * x.data[j];
         }
-        TriangularType.Upper => {
-            // Backward substitution
-            for i in (0..n).rev() {
-                let mut sum = x.data[i];
-                for j in (i + 1)..n {
-                    let a_val = match trans {
-                        Transpose.NoTrans => a.data[a.offset(i, j)],
-                        Transpose.ConjTrans => a.data[a.offset(j, i)].conj(),
-                        Transpose.Trans => a.data[a.offset(j, i)],
-                    };
-                    sum = sum - a_val * x.data[j];
-                }
-                match diag {
-                    DiagonalType.NonUnit => {
-                        let diag_val = match trans {
-                            Transpose.ConjTrans => a.data[a.offset(i, i)].conj(),
-                            _ => a.data[a.offset(i, i)],
-                        };
-                        drop(x.replace_at(i, sum / diag_val));
-                    }
-                    DiagonalType.Unit => drop(x.replace_at(i, sum)),
-                }
+        let solution = match diag {
+            DiagonalType.Unit => sum,
+            DiagonalType.NonUnit => {
+                let diagonal = a.data[a.offset(i, i)];
+                let divisor = match trans {
+                    Transpose.ConjTrans => diagonal.conj(),
+                    _ => diagonal,
+                };
+                sum / divisor
             }
-        }
+        };
+        drop(x.replace_at(i, solution));
     }
 }
 
@@ -842,9 +815,7 @@ public fn trsv<T: Field + StarRing>(
 public fn ger<T: Semiring>(alpha: T, x: &Vector<T>, y: &Vector<T>, a: &mut Matrix<T>) {
     assert(a.rows == x.len() && a.cols == y.len(), "dimension mismatch");
     for i in 0..a.rows {
-        for j in 0..a.cols {
-            a.set(i, j, (alpha * x.get(i)).mul_add(y.get(j), a.get(i, j)));
-        }
+        a.add_outer_row(i, 0, a.cols, alpha, x.data[i], y);
     }
 }
 
@@ -853,20 +824,24 @@ public fn syr<T: Semiring>(uplo: TriangularType, alpha: T, x: &Vector<T>, a: &mu
     let n = x.len();
     assert(a.rows == n && a.cols == n, "dimension mismatch");
 
-    match uplo {
-        TriangularType.Upper => {
-            for i in 0..n {
-                for j in i..n {
-                    a.set(i, j, (alpha * x.get(i)).mul_add(x.get(j), a.get(i, j)));
-                }
-            }
-        }
-        TriangularType.Lower => {
-            for i in 0..n {
-                for j in 0..=i {
-                    a.set(i, j, (alpha * x.get(i)).mul_add(x.get(j), a.get(i, j)));
-                }
-            }
+    for i in 0..n {
+        let (first, end) = match uplo {
+            TriangularType.Upper => (i, n),
+            TriangularType.Lower => (0, i + 1),
+        };
+        a.add_outer_row(i, first, end, alpha, x.data[i], x);
+    }
+}
+
+implement<T: Semiring> Matrix<T> {
+    fn add_outer_row(&mut self, row: Int, first: Int, end: Int, alpha: T, left: T, y: &Vector<T>) {
+        let base = row * self.cols;
+        for j in first..end {
+            let offset = base + j;
+            let prior = self.data[offset];
+            let right = y.data[j];
+            let updated = (alpha * left).mul_add(right, prior);
+            drop(core.base.memory.replace(&mut self.data[offset], updated));
         }
     }
 }

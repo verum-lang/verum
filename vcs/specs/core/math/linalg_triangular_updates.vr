@@ -1,0 +1,77 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+
+module linalg_triangular_updates;
+mount core.math.linalg.{DiagonalType, Matrix, Transpose, TriangularType, Vector, ger, syr, trsv};
+mount core.math.complex.Complex;
+
+fn probe_forward_and_backward() -> Int {
+    let lower = Matrix.from_data([2.0, 90.0, 91.0, 1.0, 3.0, 92.0, 1.0, 2.0, 4.0], 3, 3);
+    let mut x = Vector.from_list([4.0, 11.0, 24.0]);
+    trsv(TriangularType.Lower, Transpose.NoTrans, DiagonalType.NonUnit, &lower, &mut x);
+    if x.get(0) != 2.0 || x.get(1) != 3.0 || x.get(2) != 4.0 { return -1; }
+
+    let upper = Matrix.from_data([2.0, 1.0, 1.0, 90.0, 3.0, 2.0, 91.0, 92.0, 4.0], 3, 3);
+    let mut y = Vector.from_list([12.0, 20.0, 16.0]);
+    trsv(TriangularType.Upper, Transpose.NoTrans, DiagonalType.NonUnit, &upper, &mut y);
+    if y.get(0) != 2.0 || y.get(1) != 4.0 || y.get(2) != 4.0 { return -2; }
+    1
+}
+
+fn probe_transposed_unit() -> Int {
+    let upper = Matrix.from_data([0.0, 2.0, -1.0, 90.0, 0.0, 3.0, 91.0, 92.0, 0.0], 3, 3);
+    let mut x = Vector.from_list([2.0, 3.0, -1.0]);
+    trsv(TriangularType.Upper, Transpose.Trans, DiagonalType.Unit, &upper, &mut x);
+    if x.get(0) != 2.0 || x.get(1) != -1.0 || x.get(2) != 4.0 { return -1; }
+    1
+}
+
+fn probe_adjoint_nonunit() -> Int {
+    let matrix = Matrix.from_data([
+        Complex.new(1.0, 1.0), Complex.new(2.0, -1.0),
+        Complex.new(99.0, 77.0), Complex.new(0.0, 2.0)
+    ], 2, 2);
+    let mut x = Vector.from_list([Complex.new(3.0, 1.0), Complex.new(-2.0, -1.0)]);
+    trsv(TriangularType.Upper, Transpose.ConjTrans, DiagonalType.NonUnit, &matrix, &mut x);
+    if x.get(0) != Complex.new(1.0, 2.0) || x.get(1) != Complex.new(3.0, -1.0) { return -1; }
+    1
+}
+
+fn probe_rank_one() -> Int {
+    let x = Vector.from_list([2, -1]);
+    let y = Vector.from_list([-3, 0, 4]);
+    let mut a = Matrix.from_data([1, 2, 3, 4, 5, 6], 2, 3);
+    ger(-2, &x, &y, &mut a);
+    if a.get(0, 0) != 13 || a.get(0, 1) != 2 || a.get(0, 2) != -13 { return -1; }
+    if a.get(1, 0) != -2 || a.get(1, 1) != 5 || a.get(1, 2) != 14 { return -2; }
+    let mut lower = Matrix.from_data([1, 10, 100, 4], 2, 2);
+    syr(TriangularType.Lower, 3, &x, &mut lower);
+    if lower.get(0, 0) != 13 || lower.get(0, 1) != 10 { return -3; }
+    if lower.get(1, 0) != 94 || lower.get(1, 1) != 7 { return -4; }
+    let mut upper = Matrix.from_data([1, 10, 100, 4], 2, 2);
+    syr(TriangularType.Upper, 3, &x, &mut upper);
+    if upper.get(0, 0) != 13 || upper.get(0, 1) != 4 { return -5; }
+    if upper.get(1, 0) != 100 || upper.get(1, 1) != 7 { return -6; }
+    if x.get(0) != 2 || y.get(0) != -3 { return -7; }
+    1
+}
+
+fn probe_empty() -> Int {
+    let empty: Matrix<Float> = Matrix.from_data([], 0, 0);
+    let mut x: Vector<Float> = Vector.from_list([]);
+    trsv(TriangularType.Upper, Transpose.NoTrans, DiagonalType.NonUnit, &empty, &mut x);
+    let mut columns: Matrix<Float> = Matrix.from_data([], 0, 2);
+    let y = Vector.from_list([1.0, 2.0]);
+    ger(2.0, &x, &y, &mut columns);
+    if x.len() != 0 || columns.rows() != 0 || columns.cols() != 2 { return -1; }
+    1
+}
+
+fn main() {
+    assert(probe_forward_and_backward() == 1);
+    assert(probe_transposed_unit() == 1);
+    assert(probe_adjoint_nonunit() == 1);
+    assert(probe_rank_one() == 1);
+    assert(probe_empty() == 1);
+}
