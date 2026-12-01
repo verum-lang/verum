@@ -31,7 +31,7 @@ pub(super) enum Representation {
     MutableLocalSlot,
     /// A complete word spilled by a shared borrow, usable for field reads.
     SharedLocalSlot,
-    /// An actual SPEC-selected raw address. Layout alone conveys no access permission.
+    /// A declaration-backed headerless record address. Layout conveys no access permission.
     InlineRecord { declaration: u32, fields: u32 },
     Parameter(u16, Option<TypeId>),
     Projection(Heap<Representation>, TypeId, u32, u32),
@@ -464,6 +464,38 @@ fn replace_payload(object: &R, field: usize, payload: &R) -> R {
         result.push((*tag, copied));
     }
     R::Sum(*owner, result)
+}
+
+/// The private allocation pointer of a canonical counted handle addresses
+/// the slots initialized by ptr_write, without an object header. An unsafe
+/// reference held by an arbitrary record can still point at a boxed value.
+fn counted_allocation_field(module: &VbcModule, owner: TypeId, index: u32) -> Option<R> {
+    use verum_common::well_known_types::RuntimeCopyStorage;
+    use verum_vbc::types::{CbgrTier, Mutability, TypeKind};
+
+    let carrier = module.declared_runtime_carrier(owner)?;
+    if carrier.runtime_copy_storage() != Some(RuntimeCopyStorage::Retained) {
+        return None;
+    }
+    let handle = module.get_type(owner)?;
+    let field = handle.fields.get(usize::try_from(index).ok()?)?;
+    if module.get_string(field.name)? != "ptr" {
+        return None;
+    }
+    let TypeRef::Reference {
+        inner, tier: CbgrTier::Tier2, mutability: Mutability::Mutable,
+    } = field.declaration_type.as_ref()? else { return None; };
+    let (TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. }) = inner.as_ref() else {
+        return None;
+    };
+    let allocation = module.get_type(*id)?;
+    if allocation.kind != TypeKind::Record || allocation.origin_module != handle.origin_module {
+        return None;
+    }
+    Some(R::InlineRecord {
+        declaration: allocation.id.0,
+        fields: u32::try_from(allocation.fields.len()).ok()?,
+    })
 }
 
 fn nominal(ty: &TypeRef) -> Option<TypeId> {
@@ -1363,9 +1395,14 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     };
                     write = Some((*dst, result));
                 }
-                I::GetF { dst, obj, .. } => {
+                I::GetF { dst, obj, field_idx } => {
                     use_input(*obj, 1, &state);
-                    write = Some((*dst, R::Unknown));
+                    let boxed_load = sites.get(&pc).is_some_and(|sites| sites.contains(
+                        &ReferenceSiteKind::BoxedWordField { base: obj.0, field: *field_idx },
+                    ));
+                    let layout = state.raw(*obj).owner().filter(|_| boxed_load)
+                        .and_then(|owner| counted_allocation_field(self.module, owner, *field_idx));
+                    write = Some((*dst, layout.unwrap_or(R::Unknown)));
                 }
                 I::Len { dst, arr, .. } => {
                     // A packed extent can be constant. Only a native length read

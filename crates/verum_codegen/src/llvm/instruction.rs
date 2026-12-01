@@ -24230,9 +24230,9 @@ fn emit_slice_elem_load<'ctx>(
 /// caller is then the one that must load through it.
 ///
 /// The walk starts after the producer. `Mov` propagates the alias set,
-/// replacement moves and call results kill their destination aliases in
-/// killing mode, and the first instruction that
-/// consumes an aliased register as a reference names the fate. It is
+/// recognized replacements and consumed owners kill their previous aliases
+/// in killing mode, and the first use of a live alias as a reference
+/// determines its fate. It is
 /// O(instructions), and a function with no seed answers without
 /// walking.
 ///
@@ -24271,8 +24271,8 @@ enum SlotAddressFate {
 /// so the walk answered `Dropped` for a value the function RETURNS. The
 /// two readers need opposite treatments of that:
 ///
-/// * `Killing` — replacement moves and call results end the previous
-///   alias at that destination. The RefField producer uses this mode.
+/// * `Killing` — a recognized register replacement or consuming drop
+///   ends its previous alias. The RefField producer uses this mode.
 /// * `Conservative` — never remove. The alias set over-approximates, so
 ///   every error ends in "this address is wanted here", which means "do
 ///   not load", which is what the compiler did before this change. The
@@ -24299,7 +24299,17 @@ fn slot_address_fate(
             verum_vbc::Instruction::Mov { dst: d, src } if alias.contains(&src.0) => {
                 alias.insert(d.0);
             }
+            // A dereference consumes the old operand before defining its new result.
+            verum_vbc::Instruction::Deref { ref_reg, .. } if alias.contains(&ref_reg.0) => {
+                return SlotAddressFate::DerefedHere;
+            }
             verum_vbc::Instruction::Mov { dst: d, .. }
+            | verum_vbc::Instruction::Deref { dst: d, .. }
+            | verum_vbc::Instruction::DropTyped { src: d, .. }
+            | verum_vbc::Instruction::LoadI { dst: d, .. }
+            | verum_vbc::Instruction::LoadSmallI { dst: d, .. }
+            | verum_vbc::Instruction::LoadUnit { dst: d }
+            | verum_vbc::Instruction::GetF { dst: d, .. }
             | verum_vbc::Instruction::Call { dst: d, .. }
             | verum_vbc::Instruction::CallM { dst: d, .. }
             | verum_vbc::Instruction::CallG { dst: d, .. }
@@ -24311,9 +24321,6 @@ fn slot_address_fate(
                 if aliasing == Aliasing::Killing =>
             {
                 alias.remove(&d.0);
-            }
-            verum_vbc::Instruction::Deref { ref_reg, .. } if alias.contains(&ref_reg.0) => {
-                return SlotAddressFate::DerefedHere;
             }
             verum_vbc::Instruction::DerefMut { ref_reg, .. } if alias.contains(&ref_reg.0) => {
                 return SlotAddressFate::StoredThrough;
