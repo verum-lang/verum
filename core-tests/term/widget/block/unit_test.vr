@@ -1,0 +1,21 @@
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
+mount core.term.widget.block.{Block, BorderChars, Borders, BorderType};
+mount core.term.widget.protocol.Widget;
+
+@test
+fn test_custom_border_writes_all_eight_glyphs() {
+    let chars = BorderChars {
+        top: "═", bottom: "━", left: "│", right: "┃",
+        top_left: "╔", top_right: "╗", bottom_left: "┗", bottom_right: "┛",
+    };
+    let block = Block.new().borders(Borders.ALL).border_type(BorderType.Custom { chars });
+    let mut buffer = Buffer.new(3, 3);
+    block.render(Rect.new(0, 0, 3, 3), &mut buffer);
+    let rows = buffer.to_lines();
+    assert(rows[0] == "╔═╗");
+    assert(rows[1] == "│ ┃");
+    assert(rows[2] == "┗━┛");
+}
+
+fn main() {}
