@@ -137,7 +137,7 @@ public fn deploy_handler(ctx: &HandlerContext) -> ExitCode {
 
 /// Construct the demo `App`. Call `.run_or_exit()` from your `main()`.
 public fn build_demo_app() -> App {
-    App.from_spec(build_demo_spec())
-        .register("build_handler".to_text(), build_handler)
-        .register("deploy_handler".to_text(), deploy_handler)
+    let app: App = App.from_spec(build_demo_spec());
+    let with_build: App = app.register("build_handler".to_text(), build_handler);
+    with_build.register("deploy_handler".to_text(), deploy_handler)
 }
