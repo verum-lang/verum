@@ -7,7 +7,7 @@ use crate::{
     mono::TypeSubstitution,
     types::{MAX_TYPE_REF_NODES, TypeId, TypeKind, TypeRef},
 };
-use verum_common::{List, Text};
+use verum_common::{List, Text, well_known_types::WellKnownType};
 
 /// Exact fixed layout copied before the atomic retain is attempted.
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +16,8 @@ pub struct RetainLayout {
     pub owner: TypeId,
     /// Number of Value-width slots in the handle itself.
     pub fields: usize,
+    /// Units contributed by one live owner to this counter.
+    pub units: u32,
 }
 
 /// Validate a shallow record. References are copied as references; an owned
@@ -98,5 +100,7 @@ pub fn layout(module: &VbcModule, ty: &TypeRef) -> Result<RetainLayout, Text> {
     Ok(RetainLayout {
         owner,
         fields: declaration.fields.len(),
+        // Weak reserves the low bit for the strong group's allocation claim.
+        units: if module.declared_runtime_carrier(owner) == Some(WellKnownType::Weak) { 2 } else { 1 },
     })
 }

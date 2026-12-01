@@ -24,6 +24,7 @@ fn invalid(message: impl Into<verum_common::Text>) -> InterpreterError {
 pub(super) struct PreparedRetain {
     wrapper: heap::Object,
     counter: cbgr_helpers::RetainCounter,
+    units: u32,
 }
 impl PreparedRetain {
     pub(super) fn prepare(
@@ -59,13 +60,14 @@ impl PreparedRetain {
         Ok(Self {
             wrapper,
             counter: count,
+            units: layout.units,
         })
     }
     pub(super) fn retain(
         self,
         state: &mut InterpreterState,
     ) -> Result<RetainedCopy, (Self, InterpreterError)> {
-        match self.counter.retain(state) {
+        match self.counter.retain(state, self.units) {
             Ok(()) => Ok(RetainedCopy { prepared: self }),
             Err(error) => Err((self, error)),
         }
@@ -89,7 +91,7 @@ pub(super) struct RetainedCopy {
 }
 impl RetainedCopy {
     pub(super) fn abort(self, state: &mut InterpreterState) -> InterpreterResult<()> {
-        let released = self.prepared.counter.release_retained(state);
+        let released = self.prepared.counter.release_retained(state, self.prepared.units);
         self.prepared.abort(state);
         released
     }

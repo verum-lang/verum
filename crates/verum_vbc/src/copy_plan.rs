@@ -229,41 +229,41 @@ impl Builder<'_> {
                         element: self.intern(element.clone())?,
                     });
                 }
-                Some(RuntimeCopyStorage::Shared) => {
+                Some(RuntimeCopyStorage::Retained) => {
                     let receiver = self.module.lifecycle_receiver(ty)?;
                     let reference = declaration.clone_fn.ok_or_else(|| {
-                        Text::from("Shared copy requires its declared Clone body")
+                        Text::from("retained handle copy requires its declared Clone body")
                     })?;
                     let function = self.module.resolved_function_id(reference);
                     let descriptor = self
                         .module
                         .get_function(function)
-                        .ok_or_else(|| Text::from("Shared copy references a missing Clone body"))?;
+                        .ok_or_else(|| Text::from("retained handle copy references a missing Clone body"))?;
                     let parameters = descriptor
                         .semantic_parameter_types()
                         .filter(|parameters| parameters.len() == 1)
-                        .ok_or_else(|| Text::from("Shared Clone lacks its receiver declaration"))?;
+                        .ok_or_else(|| Text::from("retained handle Clone lacks its receiver declaration"))?;
                     let Some(TypeRef::Reference {
                         inner,
                         mutability: crate::types::Mutability::Immutable,
                         ..
                     }) = &parameters[0]
                     else {
-                        return Err("Shared Clone requires a read-only receiver declaration".into());
+                        return Err("retained handle Clone requires a read-only receiver declaration".into());
                     };
                     let mut selected = TypeSubstitution::empty();
                     if !crate::mono::unify_declared_types(inner, &receiver, &mut selected) {
-                        return Err("Shared Clone belongs to a different receiver".into());
+                        return Err("retained handle Clone belongs to a different receiver".into());
                     }
                     let output = descriptor
                         .semantic_return
                         .as_ref()
-                        .ok_or_else(|| Text::from("Shared Clone lacks its result declaration"))?;
+                        .ok_or_else(|| Text::from("retained handle Clone lacks its result declaration"))?;
                     if instantiate_witness(self.module, &selected, output)
                         .map_err(|error| Text::from(error.to_string()))?
                         != *receiver
                     {
-                        return Err("Shared Clone returns a different declaration".into());
+                        return Err("retained handle Clone returns a different declaration".into());
                     }
                     let type_args = descriptor
                         .type_params
@@ -271,7 +271,7 @@ impl Builder<'_> {
                         .map(|parameter| selected.get(parameter.id).cloned())
                         .collect::<Option<List<_>>>()
                         .ok_or_else(|| {
-                            Text::from("Shared Clone has unresolved generic witnesses")
+                            Text::from("retained handle Clone has unresolved generic witnesses")
                         })?;
                     let contract = crate::retain_forward::RetainForward::verify(
                         self.module,

@@ -48,14 +48,14 @@ fn fixture(selected: &str, additional: &str) -> VbcModule {
         .unwrap();
     memory.items.retain(|item| match &item.kind {
         ItemKind::Module(_) => true,
-        ItemKind::Type(d) => matches!(d.name.name.as_str(),"Shared"|"SharedInner"),
-        ItemKind::Impl(d) => matches!(&d.kind,ImplKind::Protocol{protocol,for_type,..} if protocol.to_string()=="Clone" && verum_ast::pretty::format_type(for_type)=="Shared<T>"),
+        ItemKind::Type(d) => matches!(d.name.name.as_str(),"Shared"|"SharedInner"|"Weak"),
+        ItemKind::Impl(d) => matches!(&d.kind,ImplKind::Protocol{protocol,for_type,..} if protocol.to_string()=="Clone" && matches!(verum_ast::pretty::format_type(for_type).as_str(), "Shared<T>" | "Weak<T>")),
         _=>false,
     });
     assert_eq!(
         memory.items.len(),
-        4,
-        "actual declarations and complete selected Clone"
+        6,
+        "actual handle declarations and complete Clone bodies"
     );
     let mut list = Parser::new(include_str!("../../../core/collections/list.vr"))
         .parse_module()
@@ -88,9 +88,10 @@ fn fixture(selected: &str, additional: &str) -> VbcModule {
     );
     let app = Parser::new(&format!(
         r#"
-        module app; mount core.base.memory.Shared; mount core.collections.list.List;
+        module app; mount core.base.memory.{{Shared, Weak}}; mount core.collections.list.List;
         mount core.collections.map.Map; mount core.collections.deque.Deque;
         type Pair is {{ left:Shared<Int>, right:Shared<Int> }};
+        type WeakPair is {{ left:Weak<Int>, right:Weak<Int> }};
         type Leaf is {{ value:Int }}; type Branch is {{ left:Leaf, right:Leaf }};
         type Borrowed is {{ value:&Int }};
         type ArrayOwner is {{ values:List<Leaf> }};
@@ -327,34 +328,33 @@ fn native_checked_copy_preserves_distinct_owned_subtrees() {
     });
 }
 #[test]
-fn native_late_shared_overflow_rolls_back_before_publication() {
-    with_native("Pair", |wire, copy, allocate, deallocate, _| {
-        // SAFETY: real CBGR backing holds the actual SharedInner<Int> fields;
-        // the original wrapper remains live until the checked operation ends.
-        unsafe {
-            let inner = allocate(24, 8).cast::<u64>();
-            assert!(!inner.is_null());
-            inner.write(u64::from(u32::MAX - 1));
-            inner.add(1).write(0);
-            inner.add(2).write(73);
-            let shared = object(owner(wire, "Shared"), &[inner as u64, 1, 0]);
-            let pair = object(
-                owner(wire, "Pair"),
-                &[shared.as_ptr() as u64, shared.as_ptr() as u64],
-            );
-            let mut result = 919;
-            for _ in 0..8 {
-                assert_eq!(
-                    copy(pair.as_ptr() as u64, &mut result, 1000, 1000),
-                    CopyFailure::RetainRefused as u32
-                );
-                assert_eq!(result, 919);
-                assert_eq!(*inner, u64::from(u32::MAX - 1));
-                assert_eq!(*inner.add(2), 73);
+fn native_late_retained_overflow_rolls_back_before_publication() {
+    for (pair_name, handle_name, counter, units) in [("Pair", "Shared", 0, 1), ("WeakPair", "Weak", 1, 2)] {
+        with_native(pair_name, |wire, copy, allocate, deallocate, _| {
+            // SAFETY: this live backing carries the three declared SharedInner<Int>
+            // fields. Only the selected counter is placed one retain below overflow.
+            unsafe {
+                let inner = allocate(24, 8).cast::<u64>();
+                assert!(!inner.is_null());
+                inner.write(1);
+                inner.add(1).write(1);
+                inner.add(2).write(73);
+                let initial = u64::from(u32::MAX - units);
+                inner.add(counter).write(initial);
+                let handle = object(owner(wire, handle_name), &[inner as u64, 1, 0]);
+                let pair = object(owner(wire, pair_name), &[handle.as_ptr() as u64; 2]);
+                let mut result = 919;
+                for _ in 0..8 {
+                    assert_eq!(copy(pair.as_ptr() as u64, &mut result, 1000, 1000), CopyFailure::RetainRefused as u32);
+                    assert_eq!(result, 919);
+                    assert_eq!(*inner.add(counter), initial);
+                    assert_eq!(*inner.add(1 - counter), 1);
+                    assert_eq!(*inner.add(2), 73);
+                }
+                deallocate(inner.cast());
             }
-            deallocate(inner.cast());
-        }
-    });
+        });
+    }
 }
 
 #[test]

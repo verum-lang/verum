@@ -813,9 +813,12 @@ field cannot authorize a bitwise wrapper copy.
 
 Both backends validate the selected nominal owner and allocation extent, then
 allocate and initialize a fresh wrapper before changing the counter. A compare
-and exchange increments a live, nonzero counter only when it can do so without
-overflow. Zero and overflow release the unpublished wrapper and report failure;
-they leave the original handle and count unchanged. There is no allocation,
+and exchange adds one unit for ordinary retained handles. The canonical
+`Weak<T>` observer adds two units to its allocation counter, preserving the
+strong group's low bit. Acquisition requires at least one original owner's
+units and enough room for the addition. A refused acquisition releases its
+unpublished wrapper while preserving the original count. Transaction rollback
+subtracts the same units contributed by that copy. There is no allocation,
 user callback or ledger extension after a successful increment and before the
 new wrapper is returned. Borrowed fields remain references to their original
 storage.

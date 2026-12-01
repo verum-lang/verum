@@ -278,9 +278,10 @@ pub(super) fn lower<'ctx>(
         .retained_counters
         .as_ref()
         .or_internal("retain_copy requires module-owned lowering state")?;
-    let (transition, _) = cache.get()?;
+    let (transition, _) = cache.get_counted()?;
+    let units = i32_type.const_int(u64::from(layout.units), false);
     let success = b
-        .build_call(transition, &[counter_pointer.into()], "retained")
+        .build_call(transition, &[counter_pointer.into(), units.into()], "retained")
         .or_llvm_err()?
         .try_as_basic_value()
         .basic()

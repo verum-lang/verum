@@ -219,6 +219,15 @@ fn check_shared_ownership(probes: &[&str]) {
 }
 
 #[test]
+fn copied_weak_observers_remain_balanced_after_the_strong_payload_retires() {
+    let module = joined_task::module_from_units(
+        &joined_task::probe_source("counted_weak.symbols"), "base/memory.vr",
+        &joined_task::probe_source("counted_weak.vr"), &[],
+    );
+    joined_task::check_both_images(module, "core.base.memory.counted_observer_checks", 73);
+}
+
+#[test]
 fn last_weak_releases_the_allocation_after_its_value_retires() {
     check_shared_ownership(&["reentrant_weak_release", "extraction_with_observer"]);
 }

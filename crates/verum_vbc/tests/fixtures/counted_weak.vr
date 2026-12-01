@@ -1,0 +1,71 @@
+type ObserverSlot is { observer: Weak<Int> };
+
+fn store_observer(observer: Weak<Int>) -> ObserverSlot { ObserverSlot { observer } }
+
+fn probe_record_transfer() -> Int {
+    let owner = Shared.new(73);
+    {
+        let slot = store_observer(owner.downgrade());
+        if owner.weak_count() != 1 { return 2; }
+        let upgraded = slot.observer.upgrade().unwrap();
+        if *upgraded != 73 { return 3; }
+    }
+    if owner.weak_count() != 0 { return 4; }
+    1
+}
+
+fn probe_named_copy() -> Int {
+    let owner = Shared.new(73);
+    let first = owner.downgrade();
+    {
+        let another = first;
+        if owner.weak_count() != 2 || another.upgrade().is_none() { return 2; }
+    }
+    if owner.weak_count() != 1 || first.upgrade().is_none() { return 3; }
+    1
+}
+
+fn probe_explicit_clone() -> Int {
+    let owner = Shared.new(73);
+    let first = owner.downgrade();
+    {
+        let another = first.clone();
+        if owner.weak_count() != 2 || another.upgrade().is_none() { return 2; }
+    }
+    if owner.weak_count() != 1 || first.upgrade().is_none() { return 3; }
+    1
+}
+
+fn probe_retired_strong_group() -> Int {
+    let mut owners: Maybe<Shared<Int>> = Maybe.Some(Shared.new(73));
+    let slot: ObserverSlot = store_observer(owners.as_ref().unwrap().downgrade());
+    {
+        let owner: Shared<Int> = owners.take().unwrap();
+        {
+            let peer = owner.clone();
+            let a = owner.downgrade();
+            let b = peer.downgrade();
+            if owner.strong_count() != 2 || owner.weak_count() != 3 { return 2; }
+            let upgraded_a = a.upgrade().unwrap();
+            let upgraded_b = b.upgrade().unwrap();
+            if *upgraded_a != 73 || *upgraded_b != 73 { return 3; }
+        }
+        if owner.strong_count() != 1 || owner.weak_count() != 1 { return 4; }
+    }
+    if slot.observer.weak_count() != 1 || slot.observer.upgrade().is_some() { return 5; }
+    {
+        let copied = slot;
+        let explicit = slot.observer.clone();
+        if copied.observer.weak_count() != 3 || explicit.upgrade().is_some() { return 6; }
+    }
+    if slot.observer.weak_count() != 1 || slot.observer.upgrade().is_some() { return 7; }
+    1
+}
+
+fn counted_observer_checks() -> Int {
+    if probe_record_transfer() != 1 { return 2; }
+    if probe_named_copy() != 1 { return 3; }
+    if probe_explicit_clone() != 1 { return 4; }
+    if probe_retired_strong_group() != 1 { return 5; }
+    73
+}
