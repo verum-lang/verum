@@ -1,136 +1,126 @@
 // @test: typecheck-pass
 // @tier: 0
 // @level: L2
-// @tags: tls13, sni, resolver, rfc6066, rfc6125, precedence
-// @timeout: 15000
+// @tags: tls13, sni, resolver, precedence
+// @timeout: 20000
 // @expected-exit: 0
 
-// RFC 6066 §3 + RFC 6125 §6.4.3 SNI resolver — error-path + precedence
-// coverage. The test-time StubSigner is just a placeholder to satisfy
-// the ServerIdentity type; the resolver logic itself is
-// signature-scheme-agnostic.
-//
-//   * Exact match wins when both an exact entry and a wildcard entry
-//     could match the same SNI.
-//   * Wildcard `*.example.com` does NOT match bare `example.com`.
-//   * Missing-default + unmatched SNI → NoMatch(name).
-//   * Missing-default + absent SNI → NoSniProvided.
-//   * add_wildcard without the `*.` prefix is a no-op.
+module sni_identity_precedence;
 
-mount core.*;
-mount core.collections.List;
-mount core.net.tls13.sig_scheme.{SignatureScheme};
-mount core.net.tls13.error.{TlsError};
-mount core.net.tls13.handshake.sni_resolver.{
-    ServerNameResolver, ServerIdentity, SniResolveError,
-    ExactMatchResolver,
-};
-mount core.net.tls13.handshake.server_sm.{CertSigner};
+mount core.base.memory.Heap;
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.net.tls13.sig_scheme.SignatureScheme;
+mount core.net.tls13.error.TlsError;
+mount core.net.tls13.handshake.sni_resolver.{ServerNameResolver, ServerIdentity, SniResolveError, ExactMatchResolver};
+mount core.net.tls13.handshake.server_sm.CertSigner;
 
-type StubSigner is ();
+type PrefixSigner is { marker: Byte };
+type SuffixSigner is { marker: Byte };
 
-implement StubSigner {
-    public fn new() -> StubSigner { () }
-}
-
-implement CertSigner for StubSigner {
-    fn sign(&self, _scheme: SignatureScheme, _signed_input: &[Byte])
-        -> Result<List<Byte>, TlsError>
-    {
-        Ok([])
-    }
+implement CertSigner for PrefixSigner {
     fn scheme(&self) -> SignatureScheme { SignatureScheme.Ed25519Scheme }
-}
-
-fn make_identity() -> ServerIdentity {
-    ServerIdentity {
-        cert_chain: [],
-        signer:     Heap.new(StubSigner.new()),
+    fn sign(&self, scheme: SignatureScheme, input: &[Byte]) -> Result<List<Byte>, TlsError> {
+        Result.Ok([self.marker, input[0]])
     }
 }
 
-fn exact_match_wins_over_wildcard() {
-    let mut r = ExactMatchResolver.new();
-    // Exact entry for "www.example.com" + wildcard "*.example.com" —
-    // exact wins.
-    r.add(f"www.example.com", make_identity());
-    r.add_wildcard(f"*.example.com", make_identity());
-    let sni = f"www.example.com";
-    match r.resolve(Some(&sni)) {
-        Ok(_) => {},
-        Err(_) => panic("exact match must succeed"),
-    }
-    // Subdomain only in wildcard.
-    let sni2 = f"api.example.com";
-    match r.resolve(Some(&sni2)) {
-        Ok(_) => {},
-        Err(_) => panic("wildcard fallback must succeed"),
+implement CertSigner for SuffixSigner {
+    fn scheme(&self) -> SignatureScheme { SignatureScheme.Ed448Scheme }
+    fn sign(&self, scheme: SignatureScheme, input: &[Byte]) -> Result<List<Byte>, TlsError> {
+        Result.Ok([input[0], self.marker])
     }
 }
 
-fn wildcard_does_not_match_bare_apex() {
-    let mut r = ExactMatchResolver.new();
-    // ONLY the wildcard — no exact entry for bare apex.
-    r.add_wildcard(f"*.example.com", make_identity());
-    let sni = f"example.com";
-    match r.resolve(Some(&sni)) {
-        Err(SniResolveError.NoMatch(_)) => {},
-        _ => panic("bare apex must not match *.example.com"),
+fn make_identity(marker: Byte, suffix: Bool) -> ServerIdentity {
+    let chain: List<List<Byte>> = [[marker]];
+    if suffix {
+        let signer: Heap<dyn CertSigner> = Heap.new(SuffixSigner { marker }) as Heap<dyn CertSigner>;
+        ServerIdentity.new(chain, signer)
+    } else {
+        let signer: Heap<dyn CertSigner> = Heap.new(PrefixSigner { marker }) as Heap<dyn CertSigner>;
+        ServerIdentity.new(chain, signer)
     }
 }
 
-fn missing_default_and_unmatched_sni_returns_no_match() {
-    let r = ExactMatchResolver.new();
-    let sni = f"unknown.test";
-    match r.resolve(Some(&sni)) {
-        Err(SniResolveError.NoMatch(n)) => assert(n == f"unknown.test"),
-        _ => panic("empty resolver + SNI must be NoMatch"),
+fn matches_identity(identity: &ServerIdentity, marker: Byte, suffix: Bool) -> Bool {
+    let chain = identity.certificate_chain();
+    if chain.len() != 1 || chain[0].len() != 1 || chain[0][0] != marker { return false; }
+    let scheme = identity.scheme();
+    let is_suffix = scheme is SignatureScheme.Ed448Scheme;
+    if is_suffix != suffix { return false; }
+    let input: List<Byte> = [0xA7_u8];
+    match identity.sign(scheme, input.as_slice()) {
+        Result.Ok(bytes) => bytes.len() == 2 && if suffix {
+            bytes[0] == 0xA7_u8 && bytes[1] == marker
+        } else {
+            bytes[0] == marker && bytes[1] == 0xA7_u8
+        },
+        Result.Err(_) => false,
     }
 }
 
-fn missing_default_and_absent_sni_returns_no_sni_provided() {
-    let r = ExactMatchResolver.new();
-    match r.resolve(None) {
-        Err(SniResolveError.NoSniProvided) => {},
-        _ => panic("empty resolver + no SNI must be NoSniProvided"),
+fn resolved(resolver: &ExactMatchResolver, name: Maybe<&Text>, marker: Byte, suffix: Bool) -> Bool {
+    match resolver.resolve(name) {
+        Result.Ok(identity) => matches_identity(&identity, marker, suffix),
+        Result.Err(_) => false,
     }
 }
 
-fn default_identity_serves_unmatched_sni() {
-    let mut r = ExactMatchResolver.new();
-    r.set_default(make_identity());
-    let sni = f"anything.test";
-    match r.resolve(Some(&sni)) {
-        Ok(_) => {},
-        Err(_) => panic("default must cover unmatched SNI"),
-    }
-    // No-SNI case also routes to default.
-    match r.resolve(None) {
-        Ok(_) => {},
-        Err(_) => panic("default must cover absent SNI too"),
+fn no_match(resolver: &ExactMatchResolver, name: &Text) -> Bool {
+    match resolver.resolve(Maybe.Some(name)) {
+        Result.Err(SniResolveError.NoMatch(rejected)) => rejected == name.clone(),
+        _ => false,
     }
 }
 
-fn add_wildcard_without_star_dot_prefix_is_noop() {
-    let mut r = ExactMatchResolver.new();
-    // Missing "*." — must silently drop the call.
-    r.add_wildcard(f"example.com", make_identity());
-    // As a result, "www.example.com" is not matched by this entry.
-    let sni = f"www.example.com";
-    match r.resolve(Some(&sni)) {
-        Err(SniResolveError.NoMatch(_)) => {},
-        _ => panic("invalid wildcard pattern must not register"),
+fn probe_precedence() -> Int {
+    let resolver = ExactMatchResolver.new();
+    let exact = "www.example.com";
+    let wildcard = "api.example.com";
+    let other = "elsewhere.test";
+    let resolver = resolver.with_wildcard("*.example.com", make_identity(2_u8, true));
+    let resolver = resolver.with_exact(exact.clone(), make_identity(1_u8, false));
+    let resolver = resolver.with_default(make_identity(3_u8, false));
+    assert(resolved(&resolver, Maybe.Some(&exact), 1_u8, false) &&
+       resolved(&resolver, Maybe.Some(&wildcard), 2_u8, true) &&
+       resolved(&resolver, Maybe.Some(&other), 3_u8, false) &&
+       resolved(&resolver, Maybe.None, 3_u8, false));
+    1
+}
+
+fn probe_strict() -> Int {
+    let resolver = ExactMatchResolver.new();
+    let resolver = resolver.with_wildcard("*.example.com", make_identity(2_u8, true));
+    let resolver = resolver.with_wildcard("example.org", make_identity(9_u8, false));
+    if !no_match(&resolver, &"example.com") || !no_match(&resolver, &".example.com") ||
+       !no_match(&resolver, &"a.b.example.com") || !no_match(&resolver, &"api.example.org") {
+        return 0;
     }
+    match resolver.resolve(Maybe.None) {
+        Result.Err(SniResolveError.NoSniProvided) => 1,
+        _ => 0,
+    }
+}
+
+fn probe_replacement() -> Int {
+    let resolver = ExactMatchResolver.new();
+    let name = "www.example.com";
+    let resolver = resolver.with_exact(name.clone(), make_identity(5_u8, false));
+    let held = match resolver.resolve(Maybe.Some(&name)) {
+        Result.Ok(identity) => identity,
+        Result.Err(_) => return 0,
+    };
+    let resolver = resolver.with_exact(name.clone(), make_identity(7_u8, true));
+    assert(matches_identity(&held, 5_u8, false) && resolved(&resolver, Maybe.Some(&name), 7_u8, true));
+    1
 }
 
 @main
 public fn main() -> Int {
-    exact_match_wins_over_wildcard();
-    wildcard_does_not_match_bare_apex();
-    missing_default_and_unmatched_sni_returns_no_match();
-    missing_default_and_absent_sni_returns_no_sni_provided();
-    default_identity_serves_unmatched_sni();
-    add_wildcard_without_star_dot_prefix_is_noop();
-    print("RFC 6066 §3 SNI resolver precedence + error paths verified");
+    assert(probe_precedence() == 1);
+    assert(probe_strict() == 1);
+    assert(probe_replacement() == 1);
     0
 }

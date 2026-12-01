@@ -49,9 +49,12 @@
 )
 module core.net.tls13.handshake.sni_resolver;
 
+mount core.base.memory.{Heap, Shared};
 mount core.collections.list.{List};
 mount core.collections.map.{Map};
 mount core.net.tls13.handshake.server_sm.{CertSigner};
+mount core.net.tls13.sig_scheme.SignatureScheme;
+mount core.net.tls13.error.TlsError;
 
 // =============================================================================
 // Error surface
@@ -95,12 +98,38 @@ implement Eq for SniResolveError {}
 // Resolved identity
 // =============================================================================
 
-public type ServerIdentity is {
-    /// Leaf-first DER certificate chain.
+type ServerCredential is {
     cert_chain: List<List<Byte>>,
-    /// Signing backend for CertificateVerify over the chosen scheme.
-    signer:     Heap<dyn CertSigner>,
+    signer: Heap<dyn CertSigner>,
 };
+
+/// A leaf-first certificate chain and its signing backend. Resolved identities
+/// keep both alive if the resolver subsequently replaces the host's entry.
+public type ServerIdentity is { credential: Shared<ServerCredential> };
+
+implement ServerIdentity {
+    public fn new(cert_chain: List<List<Byte>>, signer: Heap<dyn CertSigner>) -> ServerIdentity {
+        ServerIdentity { credential: Shared.new(ServerCredential { cert_chain, signer }) }
+    }
+
+    public fn certificate_chain(&self) -> &[List<Byte>] {
+        self.credential.get().cert_chain.as_slice()
+    }
+
+    public fn scheme(&self) -> SignatureScheme {
+        self.credential.get().signer.as_ref().scheme()
+    }
+
+    public fn sign(&self, scheme: SignatureScheme, signed_input: &[Byte]) -> Result<List<Byte>, TlsError> {
+        self.credential.get().signer.as_ref().sign(scheme, signed_input)
+    }
+}
+
+implement Clone for ServerIdentity {
+    fn clone(&self) -> ServerIdentity {
+        ServerIdentity { credential: self.credential.clone() }
+    }
+}
 
 // =============================================================================
 // Resolver protocol
@@ -143,24 +172,27 @@ implement ExactMatchResolver {
 
     /// Add an exact-match hostname → identity binding.
     /// `example.com` matches only "example.com".
-    public fn add(&mut self, hostname: Text, ident: ServerIdentity) {
+    public fn with_exact(mut self, hostname: Text, ident: ServerIdentity) -> ExactMatchResolver {
         self.exact.insert(hostname, ident);
+        self
     }
 
     /// Add a wildcard pattern. `*.example.com` is stored under the
     /// key "example.com" and matches any single-label prefix.
     /// Input MUST start with "*." or the call is a no-op.
-    public fn add_wildcard(&mut self, pattern: Text, ident: ServerIdentity) {
+    public fn with_wildcard(mut self, pattern: Text, ident: ServerIdentity) -> ExactMatchResolver {
         let b = pattern.as_bytes();
-        if b.len() < 3 || b[0] != ('*' as Byte) || b[1] != ('.' as Byte) { return; }
+        if b.len() < 3 || b[0] != ('*' as Byte) || b[1] != ('.' as Byte) { return self; }
         let tail = Text.from_utf8_unchecked(&b[2..]);
         self.wildcard.insert(tail, ident);
+        self
     }
 
     /// Set the fallback identity served when SNI is absent or
     /// unmatched and the deployment is running in permissive mode.
-    public fn set_default(&mut self, ident: ServerIdentity) {
+    public fn with_default(mut self, ident: ServerIdentity) -> ExactMatchResolver {
         self.default = Maybe.Some(ident);
+        self
     }
 
     fn lookup_wildcard(&self, hostname: &Text) -> Maybe<ServerIdentity> {
@@ -172,19 +204,12 @@ implement ExactMatchResolver {
             if b[i] == ('.' as Byte) { dot_at = i; break; }
             i = i + 1;
         }
-        if dot_at < 0 || dot_at + 1 >= b.len() { return Maybe.None; }
+        if dot_at <= 0 || dot_at + 1 >= b.len() { return Maybe.None; }
         let tail = Text.from_utf8_unchecked(&b[(dot_at + 1)..]);
-        match self.wildcard.get(&tail) {
-            Maybe.Some(ident) => Maybe.Some(clone_identity(ident)),
+        match self.wildcard.get_ref_by_owned_key(tail) {
+            Maybe.Some(ident) => Maybe.Some(ident.clone()),
             Maybe.None        => Maybe.None,
         }
-    }
-}
-
-fn clone_identity(ident: &ServerIdentity) -> ServerIdentity {
-    ServerIdentity {
-        cert_chain: ident.cert_chain.clone(),
-        signer:     ident.signer.clone(),
     }
 }
 
@@ -192,22 +217,20 @@ implement ServerNameResolver for ExactMatchResolver {
     fn resolve(&self, sni_hostname: Maybe<&Text>) -> Result<ServerIdentity, SniResolveError> {
         match sni_hostname {
             Maybe.Some(name) => {
-                match self.exact.get(name) {
-                    Maybe.Some(i) => return Result.Ok(clone_identity(i)),
-                    Maybe.None => {},
-                }
-                match self.lookup_wildcard(name) {
-                    Maybe.Some(i) => return Result.Ok(i),
-                    Maybe.None => {},
-                }
-                match &self.default {
-                    Maybe.Some(d) => Result.Ok(clone_identity(d)),
-                    Maybe.None    => Result.Err(SniResolveError.NoMatch(name.clone())),
+                match self.exact.get_key_value(name) {
+                    Maybe.Some((_, identity)) => Result.Ok(identity.clone()),
+                    Maybe.None => match self.lookup_wildcard(name) {
+                        Maybe.Some(identity) => Result.Ok(identity),
+                        Maybe.None => match &self.default {
+                            Maybe.Some(identity) => Result.Ok(identity.clone()),
+                            Maybe.None => Result.Err(SniResolveError.NoMatch(name.clone())),
+                        },
+                    },
                 }
             },
             Maybe.None => {
                 match &self.default {
-                    Maybe.Some(d) => Result.Ok(clone_identity(d)),
+                    Maybe.Some(d) => Result.Ok(d.clone()),
                     Maybe.None    => Result.Err(SniResolveError.NoSniProvided),
                 }
             },
