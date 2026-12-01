@@ -430,7 +430,7 @@ impl VbcCodegen {
             let unsupported = || invalid("selected value parameter has no supported runtime scalar carrier");
             let carrier = Self::instantiated_value_domain(parameter, &roster, prior)?;
             let carrier = carrier.as_ref();
-            if *carrier != TypeRef::Concrete(TypeId::INT) {
+            if carrier.integer_witness_range().is_none() {
                 if crate::const_sequence::sequence_domain(carrier).is_none() && carrier.fixed_array_parts().is_none() {
                     return Err(unsupported());
                 }
@@ -525,11 +525,11 @@ impl VbcCodegen {
             };
             let carrier = Self::instantiated_value_domain(parameter, roster, |id| bindings.get(&id.0))?;
             let carrier = carrier.as_ref();
-            let scalar = *carrier == TypeRef::Concrete(TypeId::INT);
-            if !scalar && !crate::const_sequence::ConstSequence::supported_domain(carrier) { return Err(invalid()); }
+            let range = carrier.integer_witness_range();
+            if range.is_none() && !crate::const_sequence::ConstSequence::supported_domain(carrier) { return Err(invalid()); }
             let slot = parameter.witness_slot.ok_or_else(invalid)?;
             match bindings.get(&slot.0).ok_or_else(invalid)? {
-                TypeRef::ConstValue(_) if scalar => (),
+                TypeRef::ConstValue(value) if range.is_some_and(|range| range.contains(&i128::from(*value))) => (),
                 TypeRef::ConstSequence(sequence) if sequence.matches_domain(carrier) => (),
                 argument @ TypeRef::Generic(_) if caller_value(argument, carrier) => (),
                 _ => return Err(invalid()),

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::{CodegenError, CodegenErrorKind, CodegenResult, ImplReceiverWitness};
 use crate::{
     mono::TypeSubstitution,
-    types::{TypeId, TypeParamId, TypeRef},
+    types::{TypeParamId, TypeRef},
 };
 use verum_ast::{Expr, ExprKind, FunctionDecl, ty::GenericParamKind};
 
@@ -157,7 +157,11 @@ impl SourceTypeSubstitution {
             scope.insert(name.clone(), index);
             substitution.bind(TypeParamId(index), witness.ty.clone());
             if let SourceBinding::Value { witness, value_type } = binding {
-                let value = match &witness.ty { TypeRef::ConstValue(value) if witness.semantic && *value_type == TypeRef::Concrete(TypeId::INT) => Some(*value), _ => None };
+                let value = match &witness.ty {
+                    TypeRef::ConstValue(value) if witness.semantic && value_type.integer_witness_range()
+                        .is_some_and(|range| range.contains(&i128::from(*value))) => Some(*value),
+                    _ => None,
+                };
                 let integer_domain = witness.semantic && matches!(value_type, TypeRef::Concrete(id) if id.is_integer());
                 values.0.insert(index, ScopedValue { integer_domain, value });
             }

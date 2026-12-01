@@ -48,6 +48,10 @@ impl VbcCodegen {
             constants
                 .integer(expression, scope)
                 .map(TypeRef::ConstValue)
+        } else if domain.integer_witness_range().is_some() {
+            constants
+                .bounded_integer(expression, scope, domain, 0)
+                .map(TypeRef::ConstValue)
         } else {
             constants
                 .sequence(expression, domain, scope, 0)
@@ -93,6 +97,73 @@ impl Constants<'_> {
                 0,
             )
         })
+    }
+
+    // A non-Int declaration owns both its signed width and the source of a named
+    // constant. Follow names in their declaring scope, with a bounded dependency
+    // chain. The scalar evaluator supplies the existing closed arithmetic rules.
+    fn bounded_integer(
+        &mut self,
+        expr: &Expr,
+        scope: Scope<'_>,
+        domain: &TypeRef,
+        depth: usize,
+    ) -> CodegenResult<i64> {
+        if depth >= 128 {
+            return Err(invalid(
+                expr.span,
+                "integer witness dependency limit exceeded",
+            ));
+        }
+        let expr = VbcCodegen::normalized_place(expr);
+        let value = if VbcCodegen::constant_path(expr).is_some() {
+            let info = self.declaration(expr, scope, domain).ok_or_else(|| {
+                invalid(
+                    expr.span,
+                    "integer constant has a different declared domain or scope",
+                )
+            })?;
+            if let Some(Scalar::Int(value)) = self.scalars.get(&info.id) {
+                return Ok(*value);
+            }
+            let (init, owner, bindings) =
+                self.cg.constant_initializers.get(&info.id).ok_or_else(|| {
+                    invalid(
+                        expr.span,
+                        "integer constant has no checked source initializer",
+                    )
+                })?;
+            if !self.active.insert(info.id) {
+                return Err(invalid(expr.span, "cyclic integer witness dependency"));
+            }
+            let value = self.bounded_integer(
+                init,
+                Scope {
+                    owner: owner.as_deref(),
+                    bindings: Some(bindings),
+                    at_call: false,
+                },
+                domain,
+                depth + 1,
+            );
+            self.active.remove(&info.id);
+            let value = value?;
+            self.scalars.insert(info.id, Scalar::Int(value));
+            value
+        } else {
+            integer_term(expr, domain)?
+        };
+        if domain
+            .integer_witness_range()
+            .is_some_and(|range| range.contains(&i128::from(value)))
+        {
+            Ok(value)
+        } else {
+            Err(invalid(
+                expr.span,
+                "integer witness is outside its declared domain",
+            ))
+        }
     }
 
     fn charge(&mut self, count: usize, span: Span) -> CodegenResult<()> {
@@ -193,4 +264,80 @@ impl Constants<'_> {
             }
         }
     }
+}
+
+/// A suffixed literal has its own scalar sort. Untyped arithmetic first computes
+/// a checked integer, then the receiving declaration checks its result. Typed
+/// arithmetic needs width-specific intermediates and is refused here.
+fn integer_term(expr: &Expr, domain: &TypeRef) -> CodegenResult<i64> {
+    use verum_ast::{expr::UnOp, literal::LiteralKind};
+    let (operand, negative) = match &expr.kind {
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr: operand,
+        } => (VbcCodegen::normalized_place(operand), true),
+        _ => (expr, false),
+    };
+    if let ExprKind::Literal(literal) = &operand.kind
+        && let LiteralKind::Int(integer) = &literal.kind
+    {
+        if integer.suffix.is_some() {
+            let declared = VbcCodegen::literal_type_name(literal, false).and_then(|name| {
+                TypeId::from_well_known_scalar_name(name)
+                    .map(|id| TypeRef::Concrete(id.declared_scalar_identity(name)))
+            });
+            if declared.as_ref() != Some(domain) {
+                return Err(invalid(
+                    operand.span,
+                    "integer literal has a different declared domain",
+                ));
+            }
+        }
+        let value = if negative {
+            integer.value.checked_neg()
+        } else {
+            Some(integer.value)
+        };
+        return value.and_then(|n| i64::try_from(n).ok()).ok_or_else(|| {
+            invalid(
+                expr.span,
+                "integer witness exceeds its runtime representation",
+            )
+        });
+    }
+    // Closed arithmetic may contain only contextual (unsuffixed) integers.
+    // In particular, do not erase an explicit Int64 sort in a narrow domain.
+    let mut pending = verum_common::List::from_single(expr);
+    let mut remaining = 4096usize;
+    while let Some(term) = pending.pop() {
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| invalid(term.span, "integer witness is too large"))?;
+        match &term.kind {
+            ExprKind::Literal(literal) if matches!(&literal.kind, LiteralKind::Int(integer) if integer.suffix.is_none()) => {
+                ()
+            }
+            ExprKind::Paren(inner)
+            | ExprKind::Unary {
+                op: UnOp::Neg,
+                expr: inner,
+            } => pending.push(inner),
+            ExprKind::Binary { left, right, .. } => {
+                pending.push(right);
+                pending.push(left);
+            }
+            _ => {
+                return Err(invalid(
+                    term.span,
+                    "expected closed arithmetic with untyped integer literals",
+                ));
+            }
+        }
+    }
+    verum_ast::checked_const::evaluate_closed_integer(expr).map_err(|_| {
+        invalid(
+            expr.span,
+            "integer witness is not checked closed arithmetic",
+        )
+    })
 }
