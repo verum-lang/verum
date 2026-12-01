@@ -38,7 +38,7 @@ public type HistogramBuckets is {
 
 implement HistogramBuckets {
     public fn defaults() -> HistogramBuckets {
-        let mut out = List.with_capacity(11);
+        let mut out: List<Float> = List.with_capacity(11);
         let mut i = 0;
         while i < 11 {
             out.push(DEFAULT_BUCKETS[i]);
@@ -50,7 +50,7 @@ implement HistogramBuckets {
     /// Custom bounds — must be strictly increasing. Invalid input
     /// silently sorts and dedups at construction.
     public fn custom(bounds: &[Float]) -> HistogramBuckets {
-        let mut out = List.with_capacity(bounds.len());
+        let mut out: List<Float> = List.with_capacity(bounds.len());
         let mut i = 0;
         while i < bounds.len() {
             out.push(bounds[i]);
@@ -63,7 +63,7 @@ implement HistogramBuckets {
 
     /// Linear buckets: `start`, `start+width`, ..., `count` bounds.
     public fn linear(start: Float, width: Float, count: Int) -> HistogramBuckets {
-        let mut out = List.with_capacity(count);
+        let mut out: List<Float> = List.with_capacity(count);
         let mut i = 0;
         while i < count {
             out.push(start + (i as Float) * width);
@@ -74,7 +74,7 @@ implement HistogramBuckets {
 
     /// Exponential buckets: `start`, `start*factor`, ..., `count` bounds.
     public fn exponential(start: Float, factor: Float, count: Int) -> HistogramBuckets {
-        let mut out = List.with_capacity(count);
+        let mut out: List<Float> = List.with_capacity(count);
         let mut v = start;
         let mut i = 0;
         while i < count {
@@ -113,7 +113,7 @@ public type Histogram is {
 implement Histogram {
     public fn new(buckets: HistogramBuckets) -> Histogram {
         let n = buckets.len();
-        let mut counts = List.with_capacity(n);
+        let mut counts: List<AtomicU64> = List.with_capacity(n);
         let mut i = 0;
         while i < n {
             counts.push(AtomicU64.new(0));
@@ -145,7 +145,7 @@ implement Histogram {
     /// Take a read-only snapshot of the histogram state.
     public fn snapshot(&self) -> HistogramSnapshot {
         let n = self.bucket_counts.len();
-        let mut counts = List.with_capacity(n);
+        let mut counts: List<UInt64> = List.with_capacity(n);
         let mut i = 0;
         while i < n {
             counts.push(self.bucket_counts[i].load(MemoryOrdering.Relaxed));

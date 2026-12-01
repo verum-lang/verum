@@ -1,0 +1,54 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @tags: metrics, prometheus
+// @expected-exit: 0
+module prometheus_exposition;
+mount core.metrics.{Registry, CounterConfig, UpDownCounterConfig, GaugeConfig, HistogramConfig, HistogramBuckets, MetricSample, encode, encode_into};
+
+fn probe_scalar_scrape() -> Int {
+    let registry = Registry.new();
+    let family = registry.counter(CounterConfig { name: "work_total", help: "Tâches\nfin", labels: ["route"] });
+    let route: Text = "café\"\\";
+    let counter = family.with(&[&route]);
+    counter.get().add(2.0);
+    let families = registry.snapshot();
+    let old = families[0].get().snapshot_entries();
+    let same_family = registry.counter(CounterConfig { name: "work_total", help: "Tâches\nfin", labels: ["route"] });
+    same_family.with(&[&route]).get().inc();
+    if !(old[0].sample is MetricSample.Scalar(2.0)) { return 2; }
+    let gauge = registry.gauge(GaugeConfig { name: "load", help: "Load", labels: [] });
+    gauge.unlabeled().get().set(1.5);
+    let active = registry.up_down_counter(UpDownCounterConfig { name: "active", help: "Active", labels: [] });
+    active.unlabeled().get().sub(0.5);
+    let encoded = encode(&registry);
+    let expected: Text = "# HELP work_total Tâches\\nfin\n# TYPE work_total counter\nwork_total{route=\"café\\\"\\\\\"} 3\n# HELP load Load\n# TYPE load gauge\nload 1.5\n# HELP active Active\n# TYPE active gauge\nactive -0.5\n";
+    if encoded != expected { return 3; }
+    let mut appended: Text = "prefix\n";
+    encode_into(&registry, &mut appended);
+    let mut expected_append: Text = "prefix\n";
+    expected_append.push_str(&expected);
+    if appended != expected_append { return 4; }
+    1
+}
+
+fn probe_histogram_scrape() -> Int {
+    let registry = Registry.new();
+    let h = registry.histogram(HistogramConfig {
+        name: "seconds", help: "Duration", labels: [],
+        buckets: HistogramBuckets.linear(0.5, 1.0, 2),
+    });
+    let instrument = h.unlabeled();
+    instrument.get().observe(0.25);
+    instrument.get().observe(1.0);
+    instrument.get().observe(4.0);
+    let encoded = encode(&registry);
+    let expected: Text = "# HELP seconds Duration\n# TYPE seconds histogram\nseconds_bucket{le=\"0.5\"} 1\nseconds_bucket{le=\"1.5\"} 2\nseconds_bucket{le=\"+Inf\"} 3\nseconds_sum 5.25\nseconds_count 3\n";
+    if encoded != expected { return 2; }
+    1
+}
+
+fn main() {
+    assert(probe_scalar_scrape() == 1);
+    assert(probe_histogram_scrape() == 1);
+}

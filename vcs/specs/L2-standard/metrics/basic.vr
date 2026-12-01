@@ -23,18 +23,18 @@ fn typecheck_registry() -> Registry {
 // Counter registration + recording.
 fn typecheck_counter(registry: &Registry) {
     let requests_total = registry.counter(CounterConfig {
-        name: "http_requests_total".into(),
-        help: "Total HTTP requests".into(),
-        labels: ["method".into(), "status".into()].to_list(),
+        name: "http_requests_total",
+        help: "Total HTTP requests",
+        labels: ["method", "status"],
     });
-    let c = requests_total.with(&[&"GET".into(), &"200".into()]);
+    let c = requests_total.with(&[&"GET", &"200"]);
     c.inc();
     c.add(2.0);
     let _v = c.value();
 
     let unlabeled = registry.counter(CounterConfig {
-        name: "events_total".into(),
-        help: "Events".into(),
+        name: "events_total",
+        help: "Events",
         labels: List.new(),
     });
     unlabeled.unlabeled().inc();
@@ -43,8 +43,8 @@ fn typecheck_counter(registry: &Registry) {
 // UpDownCounter.
 fn typecheck_up_down(registry: &Registry) {
     let h = registry.up_down_counter(UpDownCounterConfig {
-        name: "active_connections".into(),
-        help: "Open conns".into(),
+        name: "active_connections",
+        help: "Open conns",
         labels: List.new(),
     });
     let c = h.unlabeled();
@@ -58,11 +58,11 @@ fn typecheck_up_down(registry: &Registry) {
 // Gauge.
 fn typecheck_gauge(registry: &Registry) {
     let h = registry.gauge(GaugeConfig {
-        name: "memory_usage_bytes".into(),
-        help: "RSS".into(),
-        labels: ["region".into()].to_list(),
+        name: "memory_usage_bytes",
+        help: "RSS",
+        labels: ["region"],
     });
-    let g = h.with(&[&"eu-west".into()]);
+    let g = h.with(&[&"eu-west"]);
     g.set(12345.0);
     g.inc();
     g.dec();
@@ -72,12 +72,12 @@ fn typecheck_gauge(registry: &Registry) {
 // Histogram with custom buckets.
 fn typecheck_histogram(registry: &Registry) {
     let h = registry.histogram(HistogramConfig {
-        name: "request_duration_seconds".into(),
-        help: "Request latency".into(),
-        labels: ["route".into()].to_list(),
+        name: "request_duration_seconds",
+        help: "Request latency",
+        labels: ["route"],
         buckets: HistogramBuckets.exponential(0.001, 2.0, 12),
     });
-    let hist = h.with(&[&"/v1/orders".into()]);
+    let hist = h.with(&[&"/v1/orders"]);
     hist.observe(0.023);
     hist.observe(0.150);
     let _snap = hist.snapshot();

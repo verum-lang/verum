@@ -87,6 +87,8 @@ public mount .registry.UpDownCounterConfig;
 public mount .registry.GaugeConfig;
 public mount .registry.HistogramConfig;
 public mount .registry.MetricFamily;
+public mount .registry.MetricEntry;
+public mount .registry.MetricSample;
 public mount .registry.MetricKind;
 
 public mount .exporter.MetricsExporter;

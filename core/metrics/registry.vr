@@ -17,7 +17,7 @@ module core.metrics.registry;
 mount core.sync.mutex.{Mutex};
 mount core.metrics.label.{LabelSet};
 mount core.metrics.instrument.{Counter, UpDownCounter, Gauge};
-mount core.metrics.histogram.{Histogram, HistogramBuckets};
+mount core.metrics.histogram.{Histogram, HistogramBuckets, HistogramSnapshot};
 
 // =============================================================================
 // Cardinality safety cap
@@ -63,28 +63,28 @@ public type MetricKind is
 // =============================================================================
 
 public type CounterConfig is {
-    name: Text,
-    help: Text,
-    labels: List<Text>,
+    public name: Text,
+    public help: Text,
+    public labels: List<Text>,
 };
 
 public type UpDownCounterConfig is {
-    name: Text,
-    help: Text,
-    labels: List<Text>,
+    public name: Text,
+    public help: Text,
+    public labels: List<Text>,
 };
 
 public type GaugeConfig is {
-    name: Text,
-    help: Text,
-    labels: List<Text>,
+    public name: Text,
+    public help: Text,
+    public labels: List<Text>,
 };
 
 public type HistogramConfig is {
-    name: Text,
-    help: Text,
-    labels: List<Text>,
-    buckets: HistogramBuckets,
+    public name: Text,
+    public help: Text,
+    public labels: List<Text>,
+    public buckets: HistogramBuckets,
 };
 
 // =============================================================================
@@ -97,16 +97,21 @@ public type MetricFamily is {
     kind: MetricKind,
     label_names: List<Text>,
     buckets: HistogramBuckets,
-    entries: Shared<Mutex<List<MetricEntry>>>,
+    entries: Shared<Mutex<List<MetricSeries>>>,
 };
 
-public type MetricEntry is {
-    labels: LabelSet,
-    counter: Maybe<Shared<Counter>>,
-    up_down: Maybe<Shared<UpDownCounter>>,
-    gauge: Maybe<Shared<Gauge>>,
-    histogram: Maybe<Shared<Histogram>>,
-};
+type RegisteredInstrument is
+    | CounterSeries(Shared<Counter>)
+    | UpDownSeries(Shared<UpDownCounter>)
+    | GaugeSeries(Shared<Gauge>)
+    | HistogramSeries(Shared<Histogram>);
+
+type MetricSeries is { labels: LabelSet, instrument: RegisteredInstrument };
+
+/// One observation of the instrument, including cumulative histogram buckets.
+public type MetricSample is Scalar(Float) | Distribution(HistogramSnapshot);
+
+public type MetricEntry is { public labels: LabelSet, public sample: MetricSample };
 
 implement MetricFamily {
     public fn name(&self) -> &Text { &self.name }
@@ -114,35 +119,30 @@ implement MetricFamily {
     public fn kind(&self) -> MetricKind { self.kind }
     public fn label_names(&self) -> &List<Text> { &self.label_names }
 
-    /// Snapshot the family for export — clones entries, including
-    /// atomic values (via each instrument's Shared handle).
+    /// Read each series once and retain its label values with the observation.
     public fn snapshot_entries(&self) -> List<MetricEntry> {
-        let guard = (&*self.entries).lock().unwrap_or_else(|p| p.into_inner());
-        let inner: &List<MetricEntry> = &*guard;
-        clone_entries(inner)
+        let guard = self.entries.get().lock_recover();
+        let inner: &List<MetricSeries> = &*guard;
+        snapshot_series(inner)
     }
 
     fn resolve_counter(&self, labels: &LabelSet) -> Shared<Counter> {
-        let mut guard = (&*self.entries).lock().unwrap_or_else(|p| p.into_inner());
-        let entries: &mut List<MetricEntry> = &mut *guard;
+        let mut guard = self.entries.get().lock_recover();
+        let entries: &mut List<MetricSeries> = &mut *guard;
         let mut i = 0;
         while i < entries.len() {
             if entries[i].labels.equals(labels) {
-                match &entries[i].counter {
-                    Maybe.Some(c) => return c.clone(),
-                    Maybe.None => {}
+                if let RegisteredInstrument.CounterSeries(instrument) = &entries[i].instrument {
+                    return instrument.clone();
                 }
             }
             i = i + 1;
         }
         let c = Shared.new(Counter.new());
         if entries.len() < MAX_LABEL_CARDINALITY_PER_FAMILY {
-            entries.push(MetricEntry {
+            entries.push(MetricSeries {
                 labels: labels.clone(),
-                counter: Maybe.Some(c.clone()),
-                up_down: Maybe.None,
-                gauge: Maybe.None,
-                histogram: Maybe.None,
+                instrument: RegisteredInstrument.CounterSeries(c.clone()),
             });
         }
         // Else: cardinality cap hit. Returned instrument is NOT
@@ -153,78 +153,66 @@ implement MetricFamily {
     }
 
     fn resolve_up_down(&self, labels: &LabelSet) -> Shared<UpDownCounter> {
-        let mut guard = (&*self.entries).lock().unwrap_or_else(|p| p.into_inner());
-        let entries: &mut List<MetricEntry> = &mut *guard;
+        let mut guard = self.entries.get().lock_recover();
+        let entries: &mut List<MetricSeries> = &mut *guard;
         let mut i = 0;
         while i < entries.len() {
             if entries[i].labels.equals(labels) {
-                match &entries[i].up_down {
-                    Maybe.Some(c) => return c.clone(),
-                    Maybe.None => {}
+                if let RegisteredInstrument.UpDownSeries(instrument) = &entries[i].instrument {
+                    return instrument.clone();
                 }
             }
             i = i + 1;
         }
         let c = Shared.new(UpDownCounter.new());
         if entries.len() < MAX_LABEL_CARDINALITY_PER_FAMILY {
-            entries.push(MetricEntry {
+            entries.push(MetricSeries {
                 labels: labels.clone(),
-                counter: Maybe.None,
-                up_down: Maybe.Some(c.clone()),
-                gauge: Maybe.None,
-                histogram: Maybe.None,
+                instrument: RegisteredInstrument.UpDownSeries(c.clone()),
             });
         }
         c
     }
 
     fn resolve_gauge(&self, labels: &LabelSet) -> Shared<Gauge> {
-        let mut guard = (&*self.entries).lock().unwrap_or_else(|p| p.into_inner());
-        let entries: &mut List<MetricEntry> = &mut *guard;
+        let mut guard = self.entries.get().lock_recover();
+        let entries: &mut List<MetricSeries> = &mut *guard;
         let mut i = 0;
         while i < entries.len() {
             if entries[i].labels.equals(labels) {
-                match &entries[i].gauge {
-                    Maybe.Some(c) => return c.clone(),
-                    Maybe.None => {}
+                if let RegisteredInstrument.GaugeSeries(instrument) = &entries[i].instrument {
+                    return instrument.clone();
                 }
             }
             i = i + 1;
         }
         let c = Shared.new(Gauge.new());
         if entries.len() < MAX_LABEL_CARDINALITY_PER_FAMILY {
-            entries.push(MetricEntry {
+            entries.push(MetricSeries {
                 labels: labels.clone(),
-                counter: Maybe.None,
-                up_down: Maybe.None,
-                gauge: Maybe.Some(c.clone()),
-                histogram: Maybe.None,
+                instrument: RegisteredInstrument.GaugeSeries(c.clone()),
             });
         }
         c
     }
 
     fn resolve_histogram(&self, labels: &LabelSet) -> Shared<Histogram> {
-        let mut guard = (&*self.entries).lock().unwrap_or_else(|p| p.into_inner());
-        let entries: &mut List<MetricEntry> = &mut *guard;
+        let mut guard = self.entries.get().lock_recover();
+        let entries: &mut List<MetricSeries> = &mut *guard;
         let mut i = 0;
         while i < entries.len() {
             if entries[i].labels.equals(labels) {
-                match &entries[i].histogram {
-                    Maybe.Some(c) => return c.clone(),
-                    Maybe.None => {}
+                if let RegisteredInstrument.HistogramSeries(instrument) = &entries[i].instrument {
+                    return instrument.clone();
                 }
             }
             i = i + 1;
         }
         let h = Shared.new(Histogram.new(self.buckets.clone()));
         if entries.len() < MAX_LABEL_CARDINALITY_PER_FAMILY {
-            entries.push(MetricEntry {
+            entries.push(MetricSeries {
                 labels: labels.clone(),
-                counter: Maybe.None,
-                up_down: Maybe.None,
-                gauge: Maybe.None,
-                histogram: Maybe.Some(h.clone()),
+                instrument: RegisteredInstrument.HistogramSeries(h.clone()),
             });
         }
         h
@@ -281,9 +269,9 @@ implement Registry {
 
     /// Take a snapshot of all families for export.
     public fn snapshot(&self) -> List<Shared<MetricFamily>> {
-        let guard = (&*self.families).lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self.families.get().lock_recover();
         let inner: &List<Shared<MetricFamily>> = &*guard;
-        let mut out = List.with_capacity(inner.len());
+        let mut out: List<Shared<MetricFamily>> = List.with_capacity(inner.len());
         let mut i = 0;
         while i < inner.len() {
             out.push(inner[i].clone());
@@ -300,13 +288,13 @@ implement Registry {
         label_names: List<Text>,
         buckets: HistogramBuckets,
     ) -> Shared<MetricFamily> {
-        let mut guard = (&*self.families).lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.families.get().lock_recover();
         let families: &mut List<Shared<MetricFamily>> = &mut *guard;
         let mut i = 0;
         while i < families.len() {
-            if *families[i].name() == name {
+            if *families[i].get().name() == name {
                 // Validate kind + label shape match.
-                match (families[i].kind(), kind) {
+                match (families[i].get().kind(), kind) {
                     (MetricKind.KCounter, MetricKind.KCounter) => {}
                     (MetricKind.KUpDownCounter, MetricKind.KUpDownCounter) => {}
                     (MetricKind.KGauge, MetricKind.KGauge) => {}
@@ -340,10 +328,10 @@ public type CounterHandle is {
 
 implement CounterHandle {
     public fn with(&self, values: &[&Text]) -> Shared<Counter> {
-        self.family.resolve_counter(&LabelSet.from_slice(values))
+        self.family.get().resolve_counter(&LabelSet.from_slice(values))
     }
     public fn unlabeled(&self) -> Shared<Counter> {
-        self.family.resolve_counter(&LabelSet.new())
+        self.family.get().resolve_counter(&LabelSet.new())
     }
 }
 
@@ -353,10 +341,10 @@ public type UpDownCounterHandle is {
 
 implement UpDownCounterHandle {
     public fn with(&self, values: &[&Text]) -> Shared<UpDownCounter> {
-        self.family.resolve_up_down(&LabelSet.from_slice(values))
+        self.family.get().resolve_up_down(&LabelSet.from_slice(values))
     }
     public fn unlabeled(&self) -> Shared<UpDownCounter> {
-        self.family.resolve_up_down(&LabelSet.new())
+        self.family.get().resolve_up_down(&LabelSet.new())
     }
 }
 
@@ -366,10 +354,10 @@ public type GaugeHandle is {
 
 implement GaugeHandle {
     public fn with(&self, values: &[&Text]) -> Shared<Gauge> {
-        self.family.resolve_gauge(&LabelSet.from_slice(values))
+        self.family.get().resolve_gauge(&LabelSet.from_slice(values))
     }
     public fn unlabeled(&self) -> Shared<Gauge> {
-        self.family.resolve_gauge(&LabelSet.new())
+        self.family.get().resolve_gauge(&LabelSet.new())
     }
 }
 
@@ -379,27 +367,28 @@ public type HistogramHandle is {
 
 implement HistogramHandle {
     public fn with(&self, values: &[&Text]) -> Shared<Histogram> {
-        self.family.resolve_histogram(&LabelSet.from_slice(values))
+        self.family.get().resolve_histogram(&LabelSet.from_slice(values))
     }
     public fn unlabeled(&self) -> Shared<Histogram> {
-        self.family.resolve_histogram(&LabelSet.new())
+        self.family.get().resolve_histogram(&LabelSet.new())
     }
 }
 
 // -------------------------------------------------------------------------
 
-fn clone_entries(xs: &List<MetricEntry>) -> List<MetricEntry> {
-    let mut out = List.with_capacity(xs.len());
+fn snapshot_series(series: &List<MetricSeries>) -> List<MetricEntry> {
+    let mut out: List<MetricEntry> = List.with_capacity(series.len());
     let mut i = 0;
-    while i < xs.len() {
-        out.push(MetricEntry {
-            labels: xs[i].labels.clone(),
-            counter: match &xs[i].counter { Maybe.Some(c) => Maybe.Some(c.clone()), Maybe.None => Maybe.None },
-            up_down: match &xs[i].up_down { Maybe.Some(c) => Maybe.Some(c.clone()), Maybe.None => Maybe.None },
-            gauge: match &xs[i].gauge { Maybe.Some(c) => Maybe.Some(c.clone()), Maybe.None => Maybe.None },
-            histogram: match &xs[i].histogram { Maybe.Some(c) => Maybe.Some(c.clone()), Maybe.None => Maybe.None },
-        });
-        i = i + 1;
+    while i < series.len() {
+        let entry = &series[i];
+        let sample = match &entry.instrument {
+            RegisteredInstrument.CounterSeries(c) => MetricSample.Scalar(c.get().value()),
+            RegisteredInstrument.UpDownSeries(c) => MetricSample.Scalar(c.get().value()),
+            RegisteredInstrument.GaugeSeries(g) => MetricSample.Scalar(g.get().value()),
+            RegisteredInstrument.HistogramSeries(h) => MetricSample.Distribution(h.get().snapshot()),
+        };
+        out.push(MetricEntry { labels: entry.labels.clone(), sample });
+        i += 1;
     }
     out
 }
