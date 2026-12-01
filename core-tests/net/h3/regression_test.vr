@@ -9,7 +9,7 @@
 //     directly. Drift here silently breaks HTTP/3 interoperability.
 //
 //   * `@ignore`'d pins document the functional surface (encode/decode
-//     round-trips, QPACK static-table, connection state machine,
+//     round-trips, QPACK static-table,
 //     WebTransport datagrams) — gated on a frame-codec mock harness or
 //     end-to-end QUIC fixture not yet present in `core-tests/`.
 //     See `audit.md §3.1` (H3-1) and `§3.2` (H3-2).
@@ -28,6 +28,10 @@ mount core.net.h3.frame.{
     decode_frame, encode_frame, decode_stream_type, encode_stream_type
 };
 mount core.net.h3.error.{H3ErrorCode, H3Error};
+mount core.net.h3.connection.{H3Connection, H3Phase};
+mount core.net.h3.settings.H3Settings;
+mount core.net.h3.request.{H3Method, H3Request, H3Response};
+mount core.net.h3.qpack.decoder.QpackHeaderField;
 
 // =============================================================================
 // Section 1: Active LOCK-IN pins — frame-type IANA wire IDs
@@ -173,10 +177,81 @@ fn regression_h3_qpack_static_table_entry_0_authority() {
     assert(true);
 }
 
-@ignore("H3-1: connection state-machine surface requires harness. See audit.md §3.1.")
 @test
 fn regression_h3_connection_state_machine_dispatch() {
-    // RFC 9114 §5: connection establishment, SETTINGS exchange, then
-    // request/response streams. Functional coverage at L2 specs.
-    assert(true);
+    let mut client = H3Connection.new_client(H3Settings.defaults());
+    let mut server = H3Connection.new_server(H3Settings.defaults());
+    let mut initial = client.drain_outbound();
+    assert_eq(initial.len(), 3);
+    let (control, settings, fin) = initial.remove(0).into_parts();
+    assert(!fin);
+    assert(server.on_uni_stream(control, &settings.as_slice()[0..2]).is_ok());
+    assert(server.peer_settings().is_none());
+    assert(server.on_uni_stream(control, &settings.as_slice()[2..]).is_ok());
+    assert(server.phase() is H3Phase.Established);
+    assert(server.peer_settings().is_some());
+    assert(server.on_uni_stream(control, &settings.as_slice()[1..]) is Result.Err(H3Error.SettingsRepeat));
+
+    let request = H3Request.post("example.org", "/cut", [2_u8, 3_u8, 5_u8, 7_u8]);
+    let sid = client.send_request(&request).unwrap();
+    let mut out = client.drain_outbound();
+    let (stream_id, bytes, finished) = out.remove(0).into_parts();
+    assert_eq(stream_id, sid);
+    assert(finished);
+    let mut i = 0;
+    while i < bytes.len() {
+        assert(server.take_request().is_none());
+        assert(server.on_bidi_stream(sid, &bytes.as_slice()[i..i+1], i+1 == bytes.len()).is_ok());
+        i = i+1;
+    }
+    let (received_id, received) = server.take_request().unwrap();
+    let (method, _, authority, path, _, body) = received.into_parts();
+    assert_eq(received_id, sid);
+    assert(method is H3Method.Post);
+    assert_eq(authority, "example.org");
+    assert_eq(path, "/cut");
+    assert_eq(body.len(), 4);
+    assert_eq(body[3], 7_u8);
+    assert(server.take_request().is_none());
+}
+
+@test
+fn fragmented_h3_responses_keep_the_final_headers_and_trailers() {
+    let mut server = H3Connection.new_server(H3Settings.defaults());
+    let mut client = H3Connection.new_client(H3Settings.defaults());
+    let _initial = server.drain_outbound();
+    let mut response = H3Response.ok([13_u8, 21_u8]).with_header("vary", "origin");
+    response.trailers.push(QpackHeaderField { name: "x-end", value: "done" });
+    assert(server.send_response(4_u64, &H3Response.status(103_u16)).is_ok());
+    assert(server.send_response(4_u64, &response).is_ok());
+    let mut out = server.drain_outbound();
+    let (sid, hints, _) = out.remove(0).into_parts();
+    assert(client.on_bidi_stream(sid, hints.as_slice(), false).is_ok());
+    assert(client.take_response(sid).is_none());
+    let (_, bytes, fin) = out.remove(0).into_parts();
+    assert(fin);
+    let mut i = 0;
+    while i < bytes.len() {
+        assert(client.on_bidi_stream(sid, &bytes.as_slice()[i..i+1], false).is_ok());
+        i = i+1;
+    }
+    assert(client.take_response(sid).is_none());
+    assert(client.on_bidi_stream(sid, &[], true).is_ok());
+    assert(client.take_response(8_u64).is_none());
+    let result = client.take_response(sid).unwrap();
+    assert_eq(result.status, 200_u16);
+    assert_eq(result.body[1], 21_u8);
+    assert_eq(result.headers[0].name, "vary");
+    assert_eq(result.trailers[0].value, "done");
+    assert(client.take_response(sid).is_none());
+}
+
+@test
+fn h3_request_stream_rejects_early_data_and_a_partial_final_frame() {
+    let mut server = H3Connection.new_server(H3Settings.defaults());
+    let body_before: List<Byte> = [0_u8, 1_u8, 89_u8];
+    let partial: List<Byte> = [1_u8, 4_u8, 0_u8];
+    assert(server.on_bidi_stream(0_u64, body_before.as_slice(), false) is Result.Err(H3Error.UnexpectedFrame { .. }));
+    assert(server.on_bidi_stream(4_u64, partial.as_slice(), true) is Result.Err(H3Error.ConnectionError { .. }));
+    assert(server.take_request().is_none());
 }

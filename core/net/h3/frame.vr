@@ -147,6 +147,19 @@ implement H3Frame {
         H3Frame.PushPromiseFrame { push_id: push_id, encoded_headers: encoded_headers }
     }
 
+    public(in core.net.h3) fn wire_type(&self) -> UInt64 {
+        match self {
+            H3Frame.DataFrame(_) => FT_DATA,
+            H3Frame.HeadersFrame(_) => FT_HEADERS,
+            H3Frame.CancelPushFrame(_) => FT_CANCEL_PUSH,
+            H3Frame.SettingsFrame(_) => FT_SETTINGS,
+            H3Frame.PushPromiseFrame {..} => FT_PUSH_PROMISE,
+            H3Frame.GoawayFrame(_) => FT_GOAWAY,
+            H3Frame.MaxPushIdFrame(_) => FT_MAX_PUSH_ID,
+            H3Frame.ReservedFrame { frame_type, .. } => *frame_type,
+        }
+    }
+
     /// Frames legal on the control stream (RFC 9114 §6.2.1 +
     /// §7.2.4).
     public fn is_control_stream_legal(&self) -> Bool {
