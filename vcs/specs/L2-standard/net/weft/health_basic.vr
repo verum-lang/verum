@@ -1,40 +1,69 @@
-// @test: typecheck-pass
-// @tier: 0
+// @test: run-interpreter
 // @level: L2
-// @tags: net, weft, health, liveness, readiness, k8s
-// @timeout: 10000
+// @tier: 0
+// @expected-exit: 0
+// @tags: net, weft, readiness, shutdown
 
-// §7.4 — LivenessHandler / ReadinessHandler + Readiness aggregator.
-
-mount core.net.http.{Response};
+module weft_readiness_public;
+mount core.net.http.{Method, Headers};
 mount core.net.weft.handler.{WeftRequest, Handler};
-mount core.net.weft.error.{WeftError};
-mount core.net.weft.health.{
-    Readiness, ReadinessFlag, ReadinessCheck,
-    LivenessHandler, ReadinessHandler, health_handlers,
-};
+mount core.net.weft.health.{Readiness, ReadinessFlag, ReadinessCheck, health_handlers};
 mount core.async.cancellation.{CancellationToken};
+mount core.sync.atomic.{AtomicBool, MemoryOrdering};
 
-fn typecheck_readiness_build() -> Readiness {
-    let r = Readiness.new();
-    r.add(ReadinessFlag.new("db"));
-    r.add(ReadinessFlag.new("cache"));
-    r
+type Flip is { first: Shared<AtomicBool> };
+implement ReadinessCheck for Flip {
+    async fn is_ready(&self) -> Bool { self.first.swap(false, MemoryOrdering.AcqRel) }
+    fn name(&self) -> Text { "once" }
 }
 
-fn typecheck_bind_to_shutdown(r: &Readiness, tok: &CancellationToken) {
-    r.bind_to_shutdown(tok)
+fn request() -> WeftRequest { WeftRequest.new(Method.Get, "/_health/ready", Maybe.None, Headers.new(), []) }
+
+async fn probe_report() -> Int {
+    let state = Readiness.new();
+    let shared = state.clone_handle();
+    state.add(Flip { first: Shared.new(AtomicBool.new(true)) });
+    let (live, ready) = health_handlers(shared);
+    match live.handle(request()).await {
+        Result.Ok(response) if response.status_code().code() == 200 && response.body_text() == "ok" => {},
+        _ => return 0,
+    }
+    match ready.handle(request()).await {
+        Result.Ok(response) if response.status_code().code() == 200 && response.body_text() == "ok   once\n" => {},
+        _ => return 0,
+    }
+    match ready.handle(request()).await {
+        Result.Ok(response) if response.status_code().code() == 503 && response.body_text() == "FAIL once\n" => 1,
+        _ => 0,
+    }
 }
 
-fn typecheck_health_pair(r: Readiness) -> (LivenessHandler, ReadinessHandler) {
-    health_handlers(r)
+async fn probe_flags() -> Int {
+    let state = Readiness.new();
+    let flag = ReadinessFlag.new("storage");
+    state.add(flag.clone_handle());
+    if state.is_ready().await { return 0; }
+    flag.set(true);
+    if !state.is_ready().await || state.diagnostic_body().await != "ok   storage\n" { return 0; }
+    flag.set(false);
+    if state.is_ready().await { 0 } else { 1 }
 }
 
-async fn typecheck_readiness_query(r: &Readiness) -> (Bool, Text) {
-    (r.is_ready().await, r.diagnostic_body().await)
+async fn probe_cancellation() -> Int {
+    let first = CancellationToken.new();
+    let second = CancellationToken.new();
+    let state = Readiness.new();
+    let clone = state.clone_handle();
+    state.bind_to_shutdown(&first);
+    clone.bind_to_shutdown(&second);
+    if !state.is_ready().await { return 0; }
+    second.cancel();
+    if clone.is_ready().await || state.diagnostic_body().await != "draining=true\n" { return 0; }
+    let late = Readiness.new();
+    late.bind_to_shutdown(&second);
+    if late.is_ready().await || first.is_cancelled() { 0 } else { 1 }
 }
 
-fn main() {
-    let r = typecheck_readiness_build();
-    let _ = typecheck_health_pair(r);
+async fn main() -> Int {
+    if probe_report().await == 1 && probe_flags().await == 1 && probe_cancellation().await == 1 { 0 } else { 41 }
 }

@@ -1,0 +1,7 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E405
+module weft_readiness_requires_protocol;
+mount core.net.weft.health.{Readiness};
+type Counter is { value: Int };
+fn main() { Readiness.new().add(Counter { value: 3 }); }
