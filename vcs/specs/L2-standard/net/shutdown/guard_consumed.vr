@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @expected-error: E310
+// @tier: 0
+// @level: L2
+// @tags: net, shutdown, ownership
+module bad_guard;
+mount core.net.shutdown.{GracefulShutdown};
+mount core.base.memory.{drop};
+fn spent(service: &GracefulShutdown) {
+    let active = service.track();
+    drop(active);
+    drop(active);
+}
