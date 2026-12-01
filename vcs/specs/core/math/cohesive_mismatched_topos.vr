@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E400
+// @expected-error-count: 1
+// @tags: math, cohesive, protocols
+
+module different_topoi;
+mount core.math.infinity_topos.InfinityTopos;
+mount core.math.cohesive.{ComposedModality, composed_apply};
+fn use_other<A: InfinityTopos, B: InfinityTopos>(m: &ComposedModality<A>, x: &Int) -> Int {
+    composed_apply<B>(m, x)
+}
