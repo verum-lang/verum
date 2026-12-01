@@ -1,0 +1,52 @@
+mount core.database.mysql.wire.backend.parse_binary_row;
+mount core.database.mysql.typed_prepared.typed_prepared_row;
+mount core.database.mysql.binlog_rows.RowValue;
+mount core.database.common.error.DbError;
+
+@test
+fn prepared_result_preserves_cells_and_null_positions() {
+    let columns: List<Int> = [1, 15, 252, 3, 13, 9];
+    let packet: List<Byte> = [
+        0, 0x20, 0xFF, 3, 102, 111, 111, 2, 0, 0xFF, 0xE8, 7, 0xFD, 0xFF, 0xFF, 0xFF,
+    ];
+    let cells = parse_binary_row(packet.as_slice(), &columns).unwrap();
+    let values = typed_prepared_row(&cells, &columns).unwrap();
+    assert_eq(values.len(), 6);
+    assert(&values[0] is RowValue.RvInt(-1));
+    match &values[1] {
+        RowValue.RvText(text) => assert_eq(*text, "foo"),
+        _ => panic("expected UTF-8 field"),
+    }
+    match &values[2] {
+        RowValue.RvBytes(bytes) => {
+            assert_eq(bytes.len(), 2);
+            assert_eq(bytes[0], 0_u8);
+            assert_eq(bytes[1], 255_u8);
+        }
+        _ => panic("expected binary field"),
+    }
+    assert(&values[3] is RowValue.RvNull);
+    assert(&values[4] is RowValue.RvInt(2024));
+    assert(&values[5] is RowValue.RvInt(-3));
+}
+
+@test
+fn incomplete_and_misaligned_prepared_rows_are_rejected() {
+    let column: List<Int> = [15];
+    let truncated: List<Byte> = [0, 0, 3, 102];
+    assert(parse_binary_row(truncated.as_slice(), &column).is_err());
+    let invalid_null: List<Byte> = [0, 0, 251];
+    assert(parse_binary_row(invalid_null.as_slice(), &column).is_err());
+    let empty: List<Maybe<List<Byte>>> = [];
+    match typed_prepared_row(&empty, &column) {
+        Result.Err(DbError.Adapter(e)) => assert_eq(*e.code(), "PREPARED_ROW_ARITY"),
+        _ => panic("expected a row arity error"),
+    }
+    let numeric: List<Int> = [3];
+    let partial: List<Byte> = [1, 2];
+    let bad: List<Maybe<List<Byte>>> = [Maybe.Some(partial)];
+    match typed_prepared_row(&bad, &numeric) {
+        Result.Err(DbError.Adapter(e)) => assert_eq(*e.code(), "PREPARED_CELL"),
+        _ => panic("expected an invalid integer width"),
+    }
+}
