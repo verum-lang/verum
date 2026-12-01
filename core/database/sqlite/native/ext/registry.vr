@@ -35,6 +35,7 @@ mount core.database.sqlite.native.ext.hooks.{
     AuthorizerHook, BusyHandler, ProgressHandler, TraceHook,
 };
 
+mount core.database.sqlite.native.client_data.registry.{ClientDataRegistry, new_registry};
 mount core.database.sqlite.native.hooks_api.callback_registry.{
     HookCallbacks, hook_callbacks_new, set_commit_callback, clear_commit_callback,
     set_rollback_callback, set_update_callback, set_pre_update_callback, set_authorizer_callback,
@@ -133,6 +134,7 @@ public type FnRegistry is {
     aggregates: List<AggregateFactory>,
 
     callbacks: HookCallbacks,
+    client_data: ClientDataRegistry,
 };
 
 public fn registry_new() -> FnRegistry {
@@ -140,10 +142,15 @@ public fn registry_new() -> FnRegistry {
         scalars: List.new(),
         aggregates: List.new(),
         callbacks: hook_callbacks_new(),
+        client_data: new_registry(),
     }
 }
 
 implement FnRegistry {
+    /// Named extension data belonging to this connection.
+    public fn client_data(&self) -> &ClientDataRegistry { &self.client_data }
+    public fn client_data_mut(&mut self) -> &mut ClientDataRegistry { &mut self.client_data }
+
     // ----- scalar functions ----------------------------------------------
 
     public fn register_scalar(

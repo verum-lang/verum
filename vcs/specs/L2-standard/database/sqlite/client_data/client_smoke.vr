@@ -1,85 +1,81 @@
-// @test: typecheck-pass
+// @test: run-interpreter
 // @tier: 0
 // @level: L2
-// @tags: sqlite, client_data, capi
-// @timeout: 5000
+// @tags: sqlite, connection, extension, ownership
 // @expected-exit: 0
 
-mount core.database.sqlite.native.client_data.slot.{
-    ClientDataSlot, new_slot, is_unset,
-};
-mount core.database.sqlite.native.client_data.registry.{
-    ClientDataRegistry, new_registry,
-};
-mount base.{Bool};
+module sqlite_connection_data;
+mount core.base.maybe.Maybe;
+mount core.database.sqlite.native.client_data.registry.{ClientDataRegistry, new_registry};
+mount core.database.sqlite.native.l6_session.connection.{SqliteNativeConnection, open_admin_memory};
 
-fn test_new_slot_with_nonzero_not_unset() {
-    let s = new_slot("k".clone(), 42 as Int64, false);
-    assert(!is_unset(&s));
+static mut RELEASES: Int64 = 0_i64;
+fn release(value: Int64) { unsafe { RELEASES = RELEASES * 100_i64 + value; } }
+fn observed() -> Int64 { unsafe { RELEASES } }
+fn reset_events() { unsafe { RELEASES = 0_i64; } }
+
+fn exercise(one: &mut ClientDataRegistry, other: &mut ClientDataRegistry, key: &Text) -> Int {
+    one.sqlite3_set_clientdata("k", 11_i64, Maybe.Some(release)).unwrap();
+    one.sqlite3_set_clientdata("K", 44_i64, Maybe.Some(release)).unwrap();
+    other.sqlite3_set_clientdata("k", 33_i64, Maybe.Some(release)).unwrap();
+    one.sqlite3_set_clientdata("k", 22_i64, Maybe.Some(release)).unwrap();
+    if one.sqlite3_get_clientdata(&"k") != 22_i64 || one.sqlite3_get_clientdata(&"K") != 44_i64 { return 0; }
+    if other.sqlite3_get_clientdata(&"k") != 33_i64 || observed() != 11_i64 { return 0; }
+    one.sqlite3_set_clientdata("k", 0_i64, Maybe.Some(release)).unwrap();
+    one.sqlite3_set_clientdata("k", 0_i64, Maybe.Some(release)).unwrap();
+    if one.sqlite3_get_clientdata(key) != 0_i64 || observed() != 1122_i64 || one.clear(key) { return 0; }
+    one.sqlite3_set_clientdata("plain", 77_i64, Maybe.None).unwrap();
+    other.close();
+    other.close();
+    if observed() != 112233_i64 || other.len() != 0 { return 0; }
+    one.close();
+    one.close();
+    if observed() == 11223344_i64 && one.len() == 0 { 1 } else { 0 }
 }
 
-fn test_new_slot_zero_handle_is_unset() {
-    let s = new_slot("k".clone(), 0 as Int64, false);
-    assert(is_unset(&s));
+fn connection_pair(first: &mut SqliteNativeConnection, other: &mut SqliteNativeConnection, key: &Text) -> Int {
+    exercise(first.registry_mut().client_data_mut(), other.registry_mut().client_data_mut(), key)
+}
+fn probe_connections() -> Int {
+    reset_events();
+    let key: Text = "k";
+    connection_pair(&mut open_admin_memory().unwrap(), &mut open_admin_memory().unwrap(), &key)
 }
 
-fn test_registry_set_then_get() {
-    let mut r = new_registry();
-    r.sqlite3_set_clientdata("cfg".clone(), 100 as Int64, false);
-    assert_eq(r.sqlite3_get_clientdata(&"cfg".clone()), 100 as Int64);
+fn install(registry: &mut ClientDataRegistry) {
+    registry.sqlite3_set_clientdata("close", 55_i64, Maybe.Some(release)).unwrap();
 }
-
-fn test_registry_get_missing_returns_zero() {
-    let r = new_registry();
-    assert_eq(r.sqlite3_get_clientdata(&"missing".clone()), 0 as Int64);
+fn scope() {
+    let mut registry = new_registry();
+    install(&mut registry);
 }
-
-fn test_registry_overwrite_fires_destructor() {
-    let mut r = new_registry();
-    r.sqlite3_set_clientdata("cfg".clone(), 100 as Int64, true);
-    r.sqlite3_set_clientdata("cfg".clone(), 200 as Int64, false);
-    assert_eq(r.destructors_invoked, 1 as Int64);
-    assert_eq(r.sqlite3_get_clientdata(&"cfg".clone()), 200 as Int64);
+fn probe_automatic_close() -> Int {
+    reset_events();
+    scope();
+    if observed() == 55_i64 { 1 } else { 0 }
 }
-
-fn test_registry_overwrite_without_destructor() {
-    let mut r = new_registry();
-    r.sqlite3_set_clientdata("cfg".clone(), 100 as Int64, false);
-    r.sqlite3_set_clientdata("cfg".clone(), 200 as Int64, true);
-    assert_eq(r.destructors_invoked, 0 as Int64);
+fn connection_scope() {
+    let mut connection = open_admin_memory().unwrap();
+    install(connection.registry_mut().client_data_mut());
 }
-
-fn test_registry_clear_removes_slot() {
-    let mut r = new_registry();
-    r.sqlite3_set_clientdata("cfg".clone(), 100 as Int64, true);
-    assert(r.clear(&"cfg".clone()));
-    assert_eq(r.len(), 0);
-    assert_eq(r.destructors_invoked, 1 as Int64);
+fn probe_connection_close() -> Int {
+    reset_events();
+    connection_scope();
+    if observed() == 55_i64 { 1 } else { 0 }
 }
-
-fn test_registry_clear_absent_returns_false() {
-    let mut r = new_registry();
-    assert(!r.clear(&"absent".clone()));
+fn clear_once(registry: &mut ClientDataRegistry, key: &Text) -> Int {
+    registry.sqlite3_set_clientdata("explicit", 66_i64, Maybe.Some(release)).unwrap();
+    if !registry.clear(key) || registry.clear(key) { return 0; }
+    if registry.sqlite3_get_clientdata(key) == 0_i64 && observed() == 66_i64 { 1 } else { 0 }
 }
-
-fn test_registry_close_fires_all_destructors() {
-    let mut r = new_registry();
-    r.sqlite3_set_clientdata("a".clone(), 1 as Int64, true);
-    r.sqlite3_set_clientdata("b".clone(), 2 as Int64, true);
-    r.sqlite3_set_clientdata("c".clone(), 3 as Int64, false);
-    r.close();
-    assert_eq(r.len(), 0);
-    assert_eq(r.destructors_invoked, 2 as Int64);
+fn probe_explicit_clear() -> Int {
+    reset_events();
+    let key: Text = "explicit";
+    clear_once(&mut new_registry(), &key)
 }
-
 fn main() {
-    test_new_slot_with_nonzero_not_unset();
-    test_new_slot_zero_handle_is_unset();
-    test_registry_set_then_get();
-    test_registry_get_missing_returns_zero();
-    test_registry_overwrite_fires_destructor();
-    test_registry_overwrite_without_destructor();
-    test_registry_clear_removes_slot();
-    test_registry_clear_absent_returns_false();
-    test_registry_close_fires_all_destructors();
+    assert_eq(probe_connections(), 1);
+    assert_eq(probe_automatic_close(), 1);
+    assert_eq(probe_connection_close(), 1);
+    assert_eq(probe_explicit_clear(), 1);
 }
