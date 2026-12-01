@@ -95,18 +95,12 @@ implement StreamConfig {
     /// Lossy preset: small buffer, drop-oldest. Use for metrics-style fast
     /// producers where freshness matters more than completeness.
     public fn lossy(buffer: Int) -> StreamConfig {
-        let mut c = StreamConfig.default();
-        c.buffer = buffer;
-        c.on_overflow = OverflowPolicy.DropOldest;
-        c
+        StreamConfig { buffer, on_overflow: OverflowPolicy.DropOldest, ..StreamConfig.default() }
     }
 
     /// Sampled preset: keep every Nth line.
     public fn sampled(buffer: Int, every_n: Int) -> StreamConfig {
-        let mut c = StreamConfig.default();
-        c.buffer = buffer;
-        c.on_overflow = OverflowPolicy.Sample(every_n);
-        c
+        StreamConfig { buffer, on_overflow: OverflowPolicy.Sample(every_n), ..StreamConfig.default() }
     }
 }
 
@@ -167,14 +161,22 @@ implement LineStream {
 
 /// Yield stdout lines with bounded prefetch and no total output cap.
 public async fn* stream_lines(cmd_text: &Text) -> Result<Text, ShellError> {
-    let mut config = StreamConfig.default();
-    config.max_memory = 0;
+    let config = StreamConfig { max_memory: 0, ..StreamConfig.default() };
     let mut stream = match stream_lines_bounded(cmd_text, config).await {
         Result.Ok(stream) => stream,
         Result.Err(error) => { yield Result.Err(error); return; },
     };
     while let Maybe.Some(line) = stream.receiver.recv_fut().await {
         yield line;
+    }
+}
+
+fn decode_stdout_line(bytes: &[Byte], command: &Text) -> Result<Text, ShellError> {
+    match Text.from_utf8(bytes) {
+        Result.Ok(line) => Result.Ok(strip_trailing_newline(line)),
+        Result.Err(_) => Result.Err(ShellError.SpawnFailed {
+            command: command.clone(), reason: "invalid UTF-8 in child stdout",
+        }),
     }
 }
 
@@ -328,10 +330,8 @@ async fn publish_line(
     bytes: &List<Byte>, tx: &Sender<Result<Text, ShellError>>, policy: &OverflowPolicy,
     sample_counter: &mut Int, token: &CancellationToken, command: &Text,
 ) -> Result<(), ShellError> {
-    let line = Text.from_utf8(bytes.as_slice()).map_err(|_| ShellError.SpawnFailed {
-        command: command.clone(), reason: "invalid UTF-8 in child stdout".into(),
-    })?;
-    let sent = route_via_policy(tx, Result.Ok(strip_trailing_newline(line)), policy, sample_counter, token).await;
+    let line = decode_stdout_line(bytes.as_slice(), command)?;
+    let sent = route_via_policy(tx, Result.Ok(line), policy, sample_counter, token).await;
     if sent { Result.Ok(()) } else { Result.Err(stream_stopped(command, token)) }
 }
 
