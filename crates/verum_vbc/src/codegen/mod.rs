@@ -19559,16 +19559,8 @@ impl VbcCodegen {
             Self::collect_escaping_local_refs(body, &mut self.ctx.current_fn_escaping_vars);
         }
 
-        // META-INTRINSIC-NILSTUB-1: bodiless `@compiler_intrinsic` fns
-        // get NO dispatch registration and NO body — every runtime call
-        // silently returned nil, and the whole runtime TokenStream ctor
-        // surface cascaded off `Span.call_site()` returning nil. For
-        // the intrinsics whose semantics are well-defined WITHOUT a
-        // compiler invocation context (the MetaSpan surface: runtime
-        // spans carry no source info), synthesize a real VBC body from
-        // a table — both tiers get it for free (interp executes it; the
-        // AOT lowering consumes the same merged VBC). Unknown intrinsics
-        // keep the pre-existing empty-body behaviour.
+        // A runtime span has no source file. These remaining compiler queries
+        // supply that limited runtime behavior when the declaration has no body.
         if func.body.is_none()
             && func
                 .attributes
@@ -20738,98 +20730,15 @@ impl VbcCodegen {
     /// well-defined without a compiler invocation context. Returns true
     /// iff a body (including its `Ret`) was emitted.
     ///
-    /// MetaSpan surface: runtime spans carry no source information, so
-    /// the ctors produce the canonical synthetic span (`id = 0`,
-    /// `flags.is_synthetic = true`) with DISTINCT hygiene marks
-    /// (call_site 0 / def_site 1 / mixed_site 2) so hygiene algebra
-    /// stays observable; `location()` is documented to return
-    /// `Maybe.None` when source info is unavailable — at runtime that
-    /// is always; `start()`/`end()` are 0 (=> `len() == 0`,
-    /// `is_empty()`); `join`/`subspan` return `self` (the documented
-    /// different-file fallback — runtime spans have no files).
+    /// Runtime spans carry no source location. The standard library constructs
+    /// spans with registry-owned hygiene marks. The remaining queries here
+    /// return no location, zero offsets, or the input span for cross-file joins.
     ///
     /// `TokenStream.from_str` is deliberately NOT synthesized: it
     /// requires real lexing; an honest nil today, tracked for a
     /// runtime-lexer bridge.
     fn try_emit_synthesized_intrinsic_body(&mut self, lookup_name: &str) -> bool {
         match lookup_name {
-            "MetaSpan.synthetic"
-            | "MetaSpan.call_site"
-            | "MetaSpan.def_site"
-            | "MetaSpan.mixed_site" => {
-                let Some(&span_tid) = self.type_name_to_id.get("MetaSpan") else {
-                    return false;
-                };
-                let Some(&flags_tid) = self.type_name_to_id.get("SpanFlags") else {
-                    return false;
-                };
-                let hygiene: i64 = match lookup_name {
-                    "MetaSpan.def_site" => 1,
-                    "MetaSpan.mixed_site" => 2,
-                    _ => 0,
-                };
-                // SpanFlags { is_expansion: false, is_synthetic: true, is_hidden: false }
-                let flags_reg = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::New {
-                    dst: flags_reg,
-                    type_id: flags_tid.0,
-                    field_count: 3,
-                });
-                let scratch = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::LoadFalse { dst: scratch });
-                self.ctx.emit(Instruction::SetF {
-                    obj: flags_reg,
-                    field_idx: 0,
-                    value: scratch,
-                });
-                self.ctx.emit(Instruction::LoadTrue { dst: scratch });
-                self.ctx.emit(Instruction::SetF {
-                    obj: flags_reg,
-                    field_idx: 1,
-                    value: scratch,
-                });
-                self.ctx.emit(Instruction::LoadFalse { dst: scratch });
-                self.ctx.emit(Instruction::SetF {
-                    obj: flags_reg,
-                    field_idx: 2,
-                    value: scratch,
-                });
-                // MetaSpan { id: 0, hygiene, flags }
-                let span_reg = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::New {
-                    dst: span_reg,
-                    type_id: span_tid.0,
-                    field_count: 3,
-                });
-                self.ctx.emit(Instruction::LoadI {
-                    dst: scratch,
-                    value: 0,
-                });
-                self.ctx.emit(Instruction::SetF {
-                    obj: span_reg,
-                    field_idx: 0,
-                    value: scratch,
-                });
-                self.ctx.emit(Instruction::LoadI {
-                    dst: scratch,
-                    value: hygiene,
-                });
-                self.ctx.emit(Instruction::SetF {
-                    obj: span_reg,
-                    field_idx: 1,
-                    value: scratch,
-                });
-                self.ctx.emit(Instruction::SetF {
-                    obj: span_reg,
-                    field_idx: 2,
-                    value: flags_reg,
-                });
-                self.ctx.emit(Instruction::Ret { value: span_reg });
-                self.ctx.free_temp(scratch);
-                self.ctx.free_temp(flags_reg);
-                self.ctx.free_temp(span_reg);
-                true
-            }
             "MetaSpan.location" => {
                 let none_tag = verum_common::well_known_types::maybe_none_tag();
                 let none_reg = self.ctx.alloc_temp();

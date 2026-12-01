@@ -127,6 +127,16 @@ public type SpanFlags is {
 };
 
 implement MetaSpan {
+    /// The VBC runtime has hygiene identities but no compiler source location.
+    fn runtime_site(hygiene: Int) -> Self {
+        Self {
+            id: 0,
+            hygiene: hygiene as UInt32,
+            flags: SpanFlags { is_expansion: false, is_synthetic: true, is_hidden: false },
+        }
+    }
+
+
     // =========================================================================
     // Constructors
     // =========================================================================
@@ -137,7 +147,9 @@ implement MetaSpan {
     /// This is the location where the macro is called in user code.
     /// Use this for most generated code.
     @compiler_intrinsic
-    public fn call_site() -> Self;
+    public fn call_site() -> Self {
+        Self.runtime_site(@intrinsic("meta_call_site_hygiene"))
+    }
 
     /// Get span of macro definition site
     ///
@@ -146,7 +158,9 @@ implement MetaSpan {
     /// Use this for internal helper identifiers that should
     /// not conflict with user code.
     @compiler_intrinsic
-    public fn def_site() -> Self;
+    public fn def_site() -> Self {
+        Self.runtime_site(@intrinsic("meta_definition_site_hygiene"))
+    }
 
     /// Get mixed site span
     ///
@@ -154,14 +168,18 @@ implement MetaSpan {
     /// Has call_site() location but def_site() hygiene.
     /// Use for advanced hygiene control.
     @compiler_intrinsic
-    public fn mixed_site() -> Self;
+    public fn mixed_site() -> Self {
+        Self.runtime_site(@intrinsic("meta_mixed_site_hygiene"))
+    }
 
     /// Create synthetic span with no source location
     ///
 
     /// Used for purely generated code with no meaningful source location.
     @compiler_intrinsic
-    public fn synthetic() -> Self;
+    public fn synthetic() -> Self {
+        Self.runtime_site(@intrinsic("meta_call_site_hygiene"))
+    }
 
     // =========================================================================
     // Properties
