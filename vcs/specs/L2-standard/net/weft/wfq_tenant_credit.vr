@@ -1,0 +1,24 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: weft, wfq, backpressure
+// @timeout: 20000
+module wfq_registry_peer;
+mount core.net.weft.backpressure.WfqLayer;
+
+fn probe_tenant_weights() -> Int {
+    let layer = WfqLayer.with_quantum_us(5);
+    if !layer.admit(&"guest", 900) || layer.admit(&"guest", 0) { return 0; }
+    layer.register_tenant("_default", 1);
+    layer.register_tenant("slow", 1);
+    layer.register_tenant("fast", 3);
+    if layer.admit(&"slow", 12) || !layer.admit(&"fast", 12) { return 0; }
+    layer.register_tenant("slow", 2);
+    if !layer.admit(&"slow", 13) || layer.admit(&"slow", 14) { return 0; }
+    if layer.admit(&"unregistered", 6) || !layer.admit(&"another", 6) { return 0; }
+    if !layer.admit(&"fast", 18) { return 0; }
+    1
+}
+
+@main
+public fn main() -> Int { assert(probe_tenant_weights() == 1); 0 }
