@@ -33,6 +33,24 @@ fn module_errors(owner: &str, source: &str) -> List<Text> {
 }
 
 #[test]
+fn transparent_aliases_retain_the_selected_cleanup_of_their_representation() {
+    let diagnostics = errors(
+        "type Count is UInt32; type Positive is Int32{> 0}; type Alias is Count;",
+        "pure fn count(value: Alias) -> Int32 { value as Int32 } pure fn negative(value: Positive) -> Int32 { -(value as Int32) }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let diagnostics = errors(
+        "type Drop is protocol { fn drop(&mut self); };
+         type affine Deferred is { target: &mut Cell, source: &Int };
+         implement Drop for Deferred { fn drop(&mut self) { self.target.pointer = self.source; } }
+         type DeferredAlias is Deferred;",
+        "pure fn discard(value: DeferredAlias) -> Int { 4 }",
+    );
+    assert!(diagnostics.iter().any(|message| message.contains("has side effects")), "{diagnostics:?}");
+}
+
+#[test]
 fn scalar_field_write_preserves_the_existing_reference_payload() {
     let found = errors(
         "fn update(cell:&mut Cell) { cell.value=73; }",
