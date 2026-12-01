@@ -17,6 +17,10 @@
 //!
 //! Each frame's registers are accessed relative to a base offset.
 
+mod task_pages;
+pub(super) use task_pages::TaskRegisters;
+use task_pages::RegisterPages;
+
 use crate::instruction::Reg;
 use crate::value::Value;
 
@@ -40,9 +44,9 @@ pub const GEN_NO_CHECK: u32 = 0x7FFE;
 
 /// Register file - storage for all registers across frames.
 ///
-/// The register file is a contiguous array where each frame occupies
-/// a slice starting at `base`. Registers within a frame are accessed
-/// as `base + reg.0`.
+/// Each task addresses a frame by its logical `base + reg.0`. A single
+/// active stack uses contiguous slots. When tasks exchange their stacks,
+/// their pages keep stable physical slots for outstanding CBGR references.
 ///
 /// # CBGR Generation and Epoch Tracking
 ///
@@ -78,6 +82,10 @@ pub struct RegisterFile {
     /// Current top (next free position).
     top: usize,
 
+    /// Allocated on the first task switch. Register references keep a stable
+    /// physical slot while each runnable has its own logical call stack.
+    pages: Option<RegisterPages>,
+
     /// Global epoch counter for this register file.
     /// Incremented when any slot's generation overflows.
     global_epoch: u64,
@@ -102,6 +110,7 @@ impl RegisterFile {
             slot_generations: vec![GEN_INITIAL; capacity],
             slot_epochs: vec![0u16; capacity],
             top: 0,
+            pages: None,
             global_epoch: 0,
         }
     }
@@ -122,9 +131,12 @@ impl RegisterFile {
             return Err(new_top);
         }
 
-        // Grow if needed
-        if new_top > self.registers.len() {
-            let new_size = (new_top * 2).min(MAX_SIZE);
+        let required = match &mut self.pages {
+            Some(pages) => pages.reserve(new_top)?,
+            None => new_top,
+        };
+        if required > self.registers.len() {
+            let new_size = (required * 2).min(MAX_SIZE);
             self.registers.resize(new_size, Value::unit());
             self.slot_generations.resize(new_size, GEN_INITIAL);
             self.slot_epochs.resize(new_size, 0);
@@ -133,13 +145,19 @@ impl RegisterFile {
         // Initialize registers to unit and bump generations.
         // Bumping (rather than resetting) ensures that CBGR register refs
         // captured from a previous frame occupying these slots are invalidated.
-        for r in &mut self.registers[self.top..new_top] {
-            *r = Value::unit();
+        if let Some(pages) = &self.pages {
+            for range in pages.ranges(self.top, new_top) {
+                self.registers[range.clone()].fill(Value::unit());
+                for generation in &mut self.slot_generations[range] {
+                    *generation = generation.wrapping_add(1);
+                }
+            }
+        } else {
+            self.registers[self.top..new_top].fill(Value::unit());
+            for generation in &mut self.slot_generations[self.top..new_top] {
+                *generation = generation.wrapping_add(1);
+            }
         }
-        for g in &mut self.slot_generations[self.top..new_top] {
-            *g = g.wrapping_add(1);
-        }
-
         self.top = new_top;
         Ok(base)
     }
@@ -176,10 +194,43 @@ impl RegisterFile {
             self.top
         );
         // Bump generations of popped slots to invalidate captured CBGR refs
-        for g in &mut self.slot_generations[base as usize..self.top] {
-            *g = g.wrapping_add(1);
+        if let Some(pages) = &mut self.pages {
+            for range in pages.ranges(base as usize, self.top) {
+                for generation in &mut self.slot_generations[range] {
+                    *generation = generation.wrapping_add(1);
+                }
+            }
+            pages.truncate(base as usize);
+        } else {
+            for generation in &mut self.slot_generations[base as usize..self.top] {
+                *generation = generation.wrapping_add(1);
+            }
         }
         self.top = base as usize;
+    }
+
+    pub(super) fn switch_task(&mut self, next: &mut TaskRegisters) {
+        let pages = self.pages.get_or_insert_with(|| RegisterPages::from_root(self.top));
+        std::mem::swap(&mut pages.active, &mut next.pages);
+        std::mem::swap(&mut self.top, &mut next.top);
+    }
+
+    #[inline]
+    pub(super) fn physical_slot(&self, logical: u32) -> u32 {
+        self.pages.as_ref().map_or(logical, |pages| pages.slot(logical as usize) as u32)
+    }
+
+    #[inline]
+    pub(super) fn is_live_slot(&self, physical: u32) -> bool {
+        self.pages.as_ref().map_or((physical as usize) < self.top, |p| p.is_live(physical as usize))
+    }
+
+    pub(super) fn belongs_to_current_frame(&self, physical: u32, base: u32) -> bool {
+        if let Some(pages) = &self.pages {
+            pages.ranges(base as usize, self.top).any(|range| range.contains(&(physical as usize)))
+        } else {
+            base <= physical && (physical as usize) < self.top
+        }
     }
 
     /// Gets a register value.
@@ -187,7 +238,9 @@ impl RegisterFile {
     /// The register is accessed as `base + reg.0`.
     #[inline(always)]
     pub fn get(&self, base: u32, reg: Reg) -> Value {
-        let idx = (base + reg.0 as u32) as usize;
+        let logical = base + u32::from(reg.0);
+        if self.pages.is_some() && logical as usize >= self.top { return Value::unit(); }
+        let idx = self.physical_slot(logical) as usize;
         if idx >= self.registers.len() {
             return Value::unit(); // Return unit for out-of-bounds register reads from bad bytecode
         }
@@ -199,7 +252,9 @@ impl RegisterFile {
     /// The register is accessed as `base + reg.0`.
     #[inline(always)]
     pub fn set(&mut self, base: u32, reg: Reg, value: Value) {
-        let idx = (base + reg.0 as u32) as usize;
+        let logical = base + u32::from(reg.0);
+        if self.pages.is_some() && logical as usize >= self.top { return; }
+        let idx = self.physical_slot(logical) as usize;
         if idx >= self.registers.len() {
             return; // Silently ignore out-of-bounds register writes from bad bytecode
         }
@@ -240,22 +295,9 @@ impl RegisterFile {
     /// The caller must ensure `base + reg.0 < top`.
     #[inline(always)]
     pub unsafe fn get_unchecked(&self, base: u32, reg: Reg) -> Value {
-        let idx = (base + reg.0 as u32) as usize;
-        // SAFETY: debug_assert validates bounds in debug builds (compiles away in release).
-        // This catches register index bugs early without impacting production performance.
-        debug_assert!(
-            idx < self.top,
-            "get_unchecked: register r{} (absolute idx {}) out of bounds (top={})",
-            reg.0,
-            idx,
-            self.top
-        );
-        debug_assert!(
-            idx < self.registers.len(),
-            "get_unchecked: register idx {} exceeds register file size {}",
-            idx,
-            self.registers.len()
-        );
+        let logical = base + u32::from(reg.0);
+        debug_assert!((logical as usize) < self.top);
+        let idx = self.physical_slot(logical) as usize;
         // SAFETY: Caller guarantees idx is in bounds; debug_assert verifies in debug.
         unsafe { *self.registers.get_unchecked(idx) }
     }
@@ -267,21 +309,9 @@ impl RegisterFile {
     /// The caller must ensure `base + reg.0 < top`.
     #[inline(always)]
     pub unsafe fn set_unchecked(&mut self, base: u32, reg: Reg, value: Value) {
-        let idx = (base + reg.0 as u32) as usize;
-        // SAFETY: debug_assert validates bounds in debug builds (compiles away in release).
-        debug_assert!(
-            idx < self.top,
-            "set_unchecked: register r{} (absolute idx {}) out of bounds (top={})",
-            reg.0,
-            idx,
-            self.top
-        );
-        debug_assert!(
-            idx < self.registers.len(),
-            "set_unchecked: register idx {} exceeds register file size {}",
-            idx,
-            self.registers.len()
-        );
+        let logical = base + u32::from(reg.0);
+        debug_assert!((logical as usize) < self.top);
+        let idx = self.physical_slot(logical) as usize;
         // SAFETY: Caller guarantees idx is in bounds; debug_assert verifies in debug.
         unsafe {
             *self.registers.get_unchecked_mut(idx) = value;
@@ -296,7 +326,7 @@ impl RegisterFile {
     pub fn get_absolute(&self, abs_index: u32) -> Value {
         let idx = abs_index as usize;
         debug_assert!(
-            idx < self.top,
+            self.is_live_slot(abs_index),
             "Absolute register index {} out of bounds",
             abs_index
         );
@@ -306,7 +336,7 @@ impl RegisterFile {
     /// Address a live slot for one VM instruction. A register-file resize
     /// invalidates the address, so it must never leave the dispatch operation.
     pub(crate) fn live_slot_mut(&mut self, index: u32) -> Option<&mut Value> {
-        self.registers[..self.top].get_mut(index as usize)
+        self.is_live_slot(index).then(|| &mut self.registers[index as usize])
     }
 
     /// Sets a register value by absolute index (no base offset).
@@ -317,7 +347,7 @@ impl RegisterFile {
     pub fn set_absolute(&mut self, abs_index: u32, value: Value) {
         let idx = abs_index as usize;
         debug_assert!(
-            idx < self.top,
+            self.is_live_slot(abs_index),
             "Absolute register index {} out of bounds",
             abs_index
         );
@@ -332,7 +362,7 @@ impl RegisterFile {
     pub fn get_generation(&self, abs_index: u32) -> u32 {
         let idx = abs_index as usize;
         debug_assert!(
-            idx < self.top,
+            self.is_live_slot(abs_index),
             "Generation index {} out of bounds",
             abs_index
         );
@@ -351,7 +381,7 @@ impl RegisterFile {
     pub fn bump_generation(&mut self, abs_index: u32) {
         let idx = abs_index as usize;
         debug_assert!(
-            idx < self.top,
+            self.is_live_slot(abs_index),
             "Generation index {} out of bounds",
             abs_index
         );
@@ -374,7 +404,7 @@ impl RegisterFile {
     #[inline(always)]
     pub fn get_epoch(&self, abs_index: u32) -> u16 {
         let idx = abs_index as usize;
-        debug_assert!(idx < self.top, "Epoch index {} out of bounds", abs_index);
+        debug_assert!(self.is_live_slot(abs_index), "Epoch index {} out of bounds", abs_index);
         self.slot_epochs[idx]
     }
 
@@ -386,7 +416,7 @@ impl RegisterFile {
     pub fn get_generation_epoch(&self, abs_index: u32) -> (u32, u16) {
         let idx = abs_index as usize;
         debug_assert!(
-            idx < self.top,
+            self.is_live_slot(abs_index),
             "Generation/epoch index {} out of bounds",
             abs_index
         );
@@ -404,7 +434,7 @@ impl RegisterFile {
         }
 
         let idx = abs_index as usize;
-        if idx >= self.top {
+        if !self.is_live_slot(abs_index) {
             return false;
         }
 
@@ -428,7 +458,8 @@ impl RegisterFile {
 
     /// Clears all registers (resets top to 0).
     pub fn clear(&mut self) {
-        self.top = 0;
+        self.pop_frame(0);
+        self.pages = None;
     }
 
     /// Copies registers from one range to another.
@@ -446,7 +477,9 @@ impl RegisterFile {
             let src_idx = (src_base + src_start.0 as u32 + i as u32) as usize;
             let dst_idx = (dst_base + dst_start.0 as u32 + i as u32) as usize;
             debug_assert!(src_idx < self.top && dst_idx < self.top);
-            self.registers[dst_idx] = self.registers[src_idx];
+            let src_slot = self.physical_slot(src_idx as u32) as usize;
+            let dst_slot = self.physical_slot(dst_idx as u32) as usize;
+            self.registers[dst_slot] = self.registers[src_slot];
         }
     }
 
@@ -456,14 +489,16 @@ impl RegisterFile {
         let idx1 = (base + r1.0 as u32) as usize;
         let idx2 = (base + r2.0 as u32) as usize;
         debug_assert!(idx1 < self.top && idx2 < self.top);
-        self.registers.swap(idx1, idx2);
+        let first = self.physical_slot(idx1 as u32) as usize;
+        let second = self.physical_slot(idx2 as u32) as usize;
+        self.registers.swap(first, second);
     }
 
     /// Returns an iterator over registers in a frame.
     pub fn frame_iter(&self, base: u32, count: u16) -> impl Iterator<Item = Value> + '_ {
         let start = base as usize;
         let end = (start + count as usize).min(self.top);
-        self.registers[start..end].iter().copied()
+        (start..end).map(|logical| self.registers[self.physical_slot(logical as u32) as usize])
     }
 }
 

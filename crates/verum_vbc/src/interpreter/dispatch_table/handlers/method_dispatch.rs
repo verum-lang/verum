@@ -606,7 +606,7 @@ fn borrow_method_receiver(
             message: "a borrowed method receiver must identify its originating place".into(),
         });
     }
-    let slot = state.reg_base() + u32::from(register.0);
+    let slot = state.registers.physical_slot(state.reg_base() + u32::from(register.0));
     let generation = state.registers.get_generation(slot);
     Ok(if mutable { encode_cbgr_ref_mut(slot, generation) } else { encode_cbgr_ref(slot, generation) })
 }

@@ -1,0 +1,47 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: async, spawn, future
+module spawn_parent_progress;
+
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
+
+type AfterPolls is { remaining: Int };
+
+implement Future for AfterPolls {
+    type Output = ();
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> {
+        if self.remaining == 0 { return Poll.Ready(()); }
+        self.remaining -= 1;
+        cx.waker().wake_by_ref();
+        Poll.Pending
+    }
+}
+
+async fn probe_parent() -> Int {
+    let counter: Shared<AtomicInt> = Shared.new(AtomicInt.new(0));
+    let observer = counter.clone();
+    let child = spawn {
+        observer.fetch_add(1, MemoryOrdering.AcqRel);
+        AfterPolls { remaining: 3 }.await;
+        observer.fetch_add(4, MemoryOrdering.AcqRel)
+    };
+
+    AfterPolls { remaining: 1 }.await;
+    let child_started = counter.fetch_add(2, MemoryOrdering.AcqRel);
+    let child_observed = child.await;
+    if child_started == 1 && child_observed == 3 && counter.load(MemoryOrdering.Acquire) == 7 {
+        1
+    } else {
+        0
+    }
+}
+
+async fn main() -> Int {
+    if probe_parent().await == 1 { 0 } else { 1 }
+}

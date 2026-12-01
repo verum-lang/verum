@@ -166,7 +166,7 @@ pub(super) fn live_register_slot(state: &InterpreterState, reference: Value) -> 
         return Ok(None);
     }
     let (index, generation) = decode_cbgr_ref(reference);
-    if index as usize >= state.registers.top() {
+    if !state.registers.is_live_slot(index) {
         return Err(InterpreterError::InvalidOperand { message: "reference is outside its register scope".into() });
     }
     validate_cbgr_generation(state, index, generation)?;
@@ -599,7 +599,7 @@ pub(super) fn resolve_receiver_place(
         let register_reference = is_cbgr_ref(&place);
         let next = if register_reference {
             let (absolute, generation) = decode_cbgr_ref(place);
-            if absolute as usize >= state.registers.top() {
+            if !state.registers.is_live_slot(absolute) {
                 return Err(InterpreterError::InvalidOperand {
                     message: "method receiver register reference is out of bounds".into(),
                 });

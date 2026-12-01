@@ -139,38 +139,15 @@ pub(super) fn spawn(
     Ok(DispatchResult::Continue)
 }
 
-/// AsyncYield (0xAE) — cooperative yield-point at `.await`
-/// (T-DEFER-ASYNC-FN-SM V0).
-///
-/// Pumps one ready sibling task off the FIFO end of the task
-/// queue (via the existing `pump_one_ready_task` machinery from
-/// VBC-COOP-SCHED-1) before continuing execution. Bounded by
-/// `MAX_COOP_PUMP_DEPTH` to prevent stack overflow under
-/// pathological many-task graphs (deep `.await` chains pumping
-/// other tasks that themselves `.await` etc.).
-///
-/// **Semantics**: this is NOT a true coroutine suspend. The
-/// current task does NOT yield its OS-thread slot — it pumps
-/// ONE sibling end-to-end via `execute_pending_task`, then
-/// resumes the dispatch loop. This is the cooperative-
-/// scheduling equivalent of "give someone else a turn between
-/// awaits" rather than "park yourself until ready". Full
-/// state-machine lowering (V2) will give true suspend; this V0
-/// closes the starvation gap that blocked async-fn use today.
-///
-/// No-operand opcode — pure side-effect on the scheduler.
-pub(in super::super) fn handle_async_yield(
-    state: &mut InterpreterState,
-) -> InterpreterResult<DispatchResult> {
-    use super::net_runtime::{pump_one_ready_task, MAX_COOP_PUMP_DEPTH};
-    if state.coop_pump_depth < MAX_COOP_PUMP_DEPTH {
+/// Let the oldest ready task take a turn, or return the current child to its scheduler.
+pub(in super::super) fn handle_async_yield(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    if state.executing_task.is_some() {
+        state.turn_yielded = true;
+    } else if state.coop_pump_depth < super::net_runtime::MAX_COOP_PUMP_DEPTH {
         state.coop_pump_depth += 1;
-        let _ = pump_one_ready_task(state);
+        super::net_runtime::pump_one_ready_task(state);
         state.coop_pump_depth -= 1;
     }
-    // At-cap → degenerate to no-op. Correctness preserved; the
-    // current task continues without pumping a sibling. Same
-    // degradation strategy as `io_wait_readable_coop`.
     Ok(DispatchResult::Continue)
 }
 
@@ -178,38 +155,17 @@ pub(in super::super) fn handle_async_yield(
 pub(in super::super) fn handle_await(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
+    let retry_pc = state.pc() - 1;
     let dst = read_reg(state)?;
     let task_reg = read_reg(state)?;
-
-    let task_val = state.get_reg(task_reg);
-
-    // Check if the value is a task handle (sentinel-encoded from Spawn)
-    if task_val.is_int()
-        && let Some(task_id) = decode_task_id(task_val.as_i64())
-    {
-        // If the task is already completed, return its result immediately
-        if let Some(task) = state.tasks.get(task_id)
-            && let Some(result) = task.outcome()?
-        {
-            state.set_reg(dst, result);
-            return Ok(DispatchResult::Continue);
-        }
-
-        // Task is pending -- execute it now (cooperative scheduling)
-        execute_pending_task(state, task_id)?;
-
-        // Retrieve the result
-        if let Some(task) = state.tasks.get(task_id)
-            && let Some(result) = task.outcome()?
-        {
-            state.set_reg(dst, result);
-            return Ok(DispatchResult::Continue);
-        }
+    let value = state.get_reg(task_reg);
+    let Some(id) = value.try_as_i64().and_then(decode_task_id) else {
+        state.set_reg(dst, value);
+        return Ok(DispatchResult::Continue);
+    };
+    if let Some(result) = super::super::task_turn::task_result(state, id, retry_pc)? {
+        state.set_reg(dst, result);
     }
-
-    // Not a task handle -- value is a direct result
-    state.set_reg(dst, task_val);
-
     Ok(DispatchResult::Continue)
 }
 
@@ -233,6 +189,7 @@ pub(in super::super) fn handle_select(
     // `0x7ffd…` TypeRef tag, and as a select STATEMENT whose arms
     // printed nothing at all. The two sides had different ideas of what
     // one register meant, and nothing checked.
+    let retry_pc = state.pc() - 1;
     let dst = read_reg(state)?;
     // T1131, SECOND HALF — READ THE OPERAND THE SHAPE IT WAS WRITTEN.
     //
@@ -300,36 +257,28 @@ pub(in super::super) fn handle_select(
         task_entries.push((tid, i));
     }
 
-    // Check if any task is already completed
-    for &(tid_opt, idx) in &task_entries {
-        if let Some(tid) = tid_opt
-            && let Some(task) = state.tasks.get(tid)
-            && let Some(result) = task.outcome()?
-        {
-            // Result over the winner's own future register, index in dst.
-            state.set_reg(future_regs[idx], result);
-            state.set_reg(dst, Value::from_i64(idx as i64));
-            return Ok(DispatchResult::Continue);
-        }
-    }
-
-    // Execute pending tasks until one of our targets completes
-    for &(tid_opt, idx) in &task_entries {
-        if let Some(tid) = tid_opt
-            && state
-                .tasks
-                .get(tid)
-                .map(|t| t.status == TaskStatus::Pending)
-                .unwrap_or(false)
-        {
-            execute_pending_task(state, tid)?;
-            if let Some(task) = state.tasks.get(tid)
-                && let Some(result) = task.outcome()?
-            {
-                state.set_reg(future_regs[idx], result);
-                state.set_reg(dst, Value::from_i64(idx as i64));
+    if task_entries.iter().any(|(id, _)| id.is_some()) {
+        loop {
+            for &(id, index) in &task_entries {
+                if let Some(id) = id && let Some(task) = state.tasks.get(id)
+                    && let Some(value) = task.outcome()? {
+                    state.set_reg(future_regs[index], value);
+                    state.set_reg(dst, Value::from_i64(index as i64));
+                    return Ok(DispatchResult::Continue);
+                }
+            }
+            // Every arm is polled on the next visit. The oldest runnable takes
+            // a single turn, so an indefinitely pending first arm cannot hide a ready sibling.
+            if state.task_may_suspend {
+                state.set_pc(retry_pc);
+                state.turn_yielded = true;
                 return Ok(DispatchResult::Continue);
             }
+            let Some(next) = state.tasks.steal_ready() else {
+                let missing = task_entries.iter().find_map(|&(id, _)| id).expect("has a task arm");
+                return Err(InterpreterError::TaskFailed { task_id: missing });
+            };
+            if let Err(error @ InterpreterError::InstructionLimitExceeded { .. }) = super::super::task_turn::run_one_turn(state, next) { return Err(error); }
         }
     }
 
@@ -347,6 +296,7 @@ pub(in super::super) fn handle_select(
 pub(in super::super) fn handle_join(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
+    let retry_pc = state.pc() - 1;
     let dst = read_reg(state)?;
     let tasks = read_reg_range(state)?;
 
@@ -363,32 +313,16 @@ pub(in super::super) fn handle_join(
         task_entries.push(tid);
     }
 
-    // Execute all pending tasks
-    for &tid_opt in &task_entries {
-        if let Some(tid) = tid_opt
-            && state
-                .tasks
-                .get(tid)
-                .map(|t| t.status == TaskStatus::Pending)
-                .unwrap_or(false)
-        {
-            execute_pending_task(state, tid)?;
-        }
-    }
-
-    // Collect results
     let mut results = Vec::with_capacity(tasks.count as usize);
-    for (i, &tid_opt) in task_entries.iter().enumerate() {
-        if let Some(tid) = tid_opt
-            && let Some(task) = state.tasks.get(tid)
-            && let Some(result) = task.outcome()?
-        {
+    for (index, id) in task_entries.into_iter().enumerate() {
+        if let Some(id) = id {
+            let Some(result) = super::super::task_turn::task_result(state, id, retry_pc)? else {
+                return Ok(DispatchResult::Continue);
+            };
             results.push(result);
-            continue;
+        } else {
+            results.push(state.get_reg(Reg(tasks.start.0 + index as u16)));
         }
-        // Fallback: use register value directly
-        let reg = Reg(tasks.start.0 + i as u16);
-        results.push(state.get_reg(reg));
     }
 
     let list_val = alloc_list_from_values(state, results)?;

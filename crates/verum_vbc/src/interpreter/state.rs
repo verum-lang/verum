@@ -532,6 +532,13 @@ pub struct InterpreterState {
 
     /// Async task queue for spawned tasks.
     pub tasks: TaskQueue,
+    pub(super) task_continuations: verum_common::Map<TaskId, super::dispatch_table::task_turn::TaskContinuation>,
+    pub(super) executing_task: Option<TaskId>,
+    pub(super) task_may_suspend: bool,
+    pub(super) turn_yielded: bool,
+    pub(super) waiting_for: Option<TaskId>,
+    pub(super) dispatch_deadline: Option<std::time::Instant>,
+
 
     /// Generator registry for fn* functions.
     ///
@@ -1639,6 +1646,8 @@ pub struct TaskQueue {
     pub(super) diagnostics: Option<super::task_diagnostics::TaskCapture>,
     /// All tasks by ID.
     tasks: HashMap<TaskId, Task>,
+    /// Tasks parked at Await/Join, released when the observed task finishes.
+    waiters: verum_common::Map<TaskId, verum_common::List<TaskId>>,
     /// Next task ID to assign.
     next_id: u64,
     /// Ready tasks (pending) — back = own end, front = steal end.
@@ -1651,6 +1660,7 @@ impl TaskQueue {
         Self {
             tasks: HashMap::new(),
             diagnostics: None,
+            waiters: Default::default(),
             next_id: 0,
             ready: std::collections::VecDeque::new(),
         }
@@ -1776,6 +1786,7 @@ impl TaskQueue {
             task.result = Some(result);
             task.error = None;
         }
+        self.wake_observers(id);
     }
 
     /// Marks a task as failed.
@@ -1789,6 +1800,22 @@ impl TaskQueue {
             task.result = None;
             task.error = Some(Box::new(error));
         }
+        self.wake_observers(id);
+    }
+
+    pub(super) fn requeue(&mut self, id: TaskId, waiting_for: Option<TaskId>) {
+        let task = self.tasks.get_mut(&id).expect("suspended task was running");
+        debug_assert_eq!(task.status, TaskStatus::Running);
+        task.status = TaskStatus::Suspended;
+        if let Some(target) = waiting_for {
+            self.waiters.entry(target).or_default().push(id);
+        } else {
+            self.ready.push_back(id);
+        }
+    }
+
+    fn wake_observers(&mut self, id: TaskId) {
+        if let Some(waiting) = self.waiters.remove(&id) { self.ready.extend(waiting); }
     }
 
     /// Returns the next ready task for the owning worker (LIFO).
@@ -1801,7 +1828,7 @@ impl TaskQueue {
     pub fn next_ready(&mut self) -> Option<TaskId> {
         while let Some(id) = self.ready.pop_back() {
             if let Some(task) = self.tasks.get(&id)
-                && task.status == TaskStatus::Pending
+                && matches!(task.status, TaskStatus::Pending | TaskStatus::Suspended)
             {
                 return Some(id);
             }
@@ -1824,7 +1851,7 @@ impl TaskQueue {
     pub fn steal_ready(&mut self) -> Option<TaskId> {
         while let Some(id) = self.ready.pop_front() {
             if let Some(task) = self.tasks.get(&id)
-                && task.status == TaskStatus::Pending
+                && matches!(task.status, TaskStatus::Pending | TaskStatus::Suspended)
             {
                 return Some(id);
             }
@@ -1863,7 +1890,7 @@ impl TaskQueue {
 
     /// Returns true if any tasks are still pending.
     pub fn has_pending(&self) -> bool {
-        self.tasks.values().any(|t| t.status == TaskStatus::Pending)
+        self.tasks.values().any(|t| matches!(t.status, TaskStatus::Pending | TaskStatus::Suspended))
     }
 
     /// Clears all tasks.
@@ -1871,6 +1898,7 @@ impl TaskQueue {
         self.tasks.clear();
         self.diagnostics = None;
         self.ready.clear();
+        self.waiters.clear();
         self.next_id = 0;
     }
 
@@ -2762,6 +2790,12 @@ impl InterpreterState {
             open_files: std::collections::HashMap::new(),
             next_fd: 100,
             tasks: TaskQueue::new(),
+            task_continuations: Default::default(),
+            executing_task: None,
+            task_may_suspend: false,
+            turn_yielded: false,
+            waiting_for: None,
+            dispatch_deadline: None,
             generators: GeneratorRegistry::new(),
             current_generator: None,
             log_level: 2, // Default: Info
@@ -3279,6 +3313,12 @@ impl InterpreterState {
         unsafe { self.heap.clear() };
         self.context_stack.clear();
         self.tasks.clear();
+        self.task_continuations.clear();
+        self.executing_task = None;
+        self.task_may_suspend = false;
+        self.turn_yielded = false;
+        self.waiting_for = None;
+        self.dispatch_deadline = None;
         self.generators.clear();
         self.current_generator = None;
         self.grad_tape.reset();

@@ -341,6 +341,10 @@ fn nested_tasks_record_their_own_entry_not_their_parents_helpers() {
                 args: RegRange::new(Reg(0), 0),
             },
             I::AsyncYield,
+            I::Await {
+                dst: Reg(2),
+                task: Reg(1),
+            },
             I::LoadI {
                 dst: Reg(0),
                 value: 13,
@@ -359,6 +363,10 @@ fn nested_tasks_record_their_own_entry_not_their_parents_helpers() {
                 args: RegRange::new(Reg(0), 0),
             },
             I::AsyncYield,
+            I::Await {
+                dst: Reg(2),
+                task: Reg(1),
+            },
             I::LoadI {
                 dst: Reg(0),
                 value: 19,

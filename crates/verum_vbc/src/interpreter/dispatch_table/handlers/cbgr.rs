@@ -96,7 +96,7 @@ pub(in super::super) fn handle_ref_create(
     // Always create a CBGR register reference.
     // This ensures consistent behavior with RefMut and enables proper
     // dereference semantics for all value types including structs.
-    let abs_index = (state.reg_base() + src.0 as u32) as u32;
+    let abs_index = state.registers.physical_slot(state.reg_base() + u32::from(src.0));
     let generation = state.registers.get_generation(abs_index);
     if state.config.count_instructions {
         state.stats.cbgr_stats.tier0_refs += 1;
@@ -154,7 +154,7 @@ pub(in super::super) fn handle_ref_mut(
 
     // Previous behavior passed pointers through directly, which broke
     // full struct assignment through mutable references.
-    let abs_index = (state.reg_base() + src.0 as u32) as u32;
+    let abs_index = state.registers.physical_slot(state.reg_base() + u32::from(src.0));
     let generation = state.registers.get_generation(abs_index);
     if state.config.count_instructions {
         state.stats.cbgr_stats.tier0_refs += 1;
@@ -1313,7 +1313,7 @@ fn unchecked_generation_borrow<const MUTABLE: bool>(
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let src = read_reg(state)?;
-    let index = state.reg_base() + u32::from(src.0);
+    let index = state.registers.physical_slot(state.reg_base() + u32::from(src.0));
     let reference = if MUTABLE {
         encode_cbgr_ref_mut(index, CBGR_NO_CHECK_GENERATION)
     } else {
@@ -1360,7 +1360,7 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
 
 fn retire_typed_slot(state: &mut InterpreterState, src: Reg) {
     state.set_reg(src, Value::unit());
-    state.registers.bump_generation(state.reg_base() + u32::from(src.0));
+    state.registers.bump_generation(state.registers.physical_slot(state.reg_base() + u32::from(src.0)));
 }
 
 fn typed_drop_fields<'a>(state: &InterpreterState, value: Value, plan: &'a crate::drop_plan::DropPlan)
@@ -2175,7 +2175,7 @@ pub(in super::super) fn handle_drop_ref(
     }
 
     // Bump the register slot generation to invalidate register-based references
-    let abs_index = (state.reg_base() + src.0 as u32) as u32;
+    let abs_index = state.registers.physical_slot(state.reg_base() + u32::from(src.0));
     state.registers.bump_generation(abs_index);
 
     // Clear the register
@@ -3910,7 +3910,7 @@ fn cbgr_extended_body(
             let src_reg = read_reg(state)?;
             let user = state.get_reg(src_reg).as_integer_compatible();
             if super::ffi_extended::cbgr_user_invalidate(state, user).is_none() {
-                let abs_index = state.reg_base() + src_reg.0 as u32;
+                let abs_index = state.registers.physical_slot(state.reg_base() + u32::from(src_reg.0));
                 state.registers.bump_generation(abs_index);
             }
             Ok(DispatchResult::Continue)

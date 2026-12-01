@@ -187,6 +187,9 @@ pub enum DispatchResult {
     Rethrow,
 }
 
+pub(super) mod task_turn;
+use task_turn::wait_for_task;
+
 /// Handler function type for opcode dispatch.
 ///
 /// Each handler reads its operands from bytecode (via state), executes the
@@ -606,8 +609,7 @@ pub(crate) fn do_return(
         let (abs_index, _gen) =
             handlers::cbgr_helpers::decode_cbgr_ref(value);
         let frame_base = state.reg_base();
-        let frame_top = state.registers.top() as u32;
-        if abs_index >= frame_base && abs_index < frame_top {
+        if state.registers.belongs_to_current_frame(abs_index, frame_base) {
             // Read the referenced Value while the slot is still live.
             let inner = state.registers.get_absolute(abs_index);
             // Allocate a process-lifetime cell.  Box gives a stable
@@ -962,46 +964,9 @@ fn enter_function_sync(
     })
 }
 
-/// Execute a pending task from the task queue.
-pub(crate) fn execute_pending_task(
-    state: &mut InterpreterState,
-    task_id: TaskId,
-) -> InterpreterResult<()> {
-    let exec_info = state.tasks.take_task_exec_info(task_id);
-
-    if let Some((func_id, args, closure_val, mut saved_contexts)) = exec_info {
-        let running = state.tasks.get_mut(task_id).expect("task just entered Running");
-        let call = std::mem::take(&mut running.call);
-        // A task sees its spawn-time snapshot, including an empty snapshot.
-        // Await-time providers belong to the observing task, not the child.
-        let observing_contexts = std::mem::take(&mut state.context_stack);
-        for entry in &mut saved_contexts {
-            entry.stack_depth = 0;
-        }
-        state.context_stack.restore_entries(saved_contexts);
-
-        let previous_task = state.tasks.begin_diagnostic_task(Some(task_id));
-        let result = if let Some(closure) = closure_val {
-            call_closure_sync(state, closure, &args)
-        } else {
-            let witnesses = (!call.witnesses.is_empty()).then_some(call.witnesses);
-            enter_function_sync(state, func_id, &args, witnesses, call.parameters_checked)
-        };
-        state.tasks.begin_diagnostic_task(previous_task);
-        state.context_stack = observing_contexts;
-
-        match result {
-            Ok(value) => {
-                state.tasks.complete(task_id, value);
-            }
-            Err(e) => {
-                state.tasks.fail_with(task_id, e.clone());
-                return Err(e);
-            }
-        }
-    }
-
-    Ok(())
+/// Drive the ready queue until the selected task has an outcome.
+pub(crate) fn execute_pending_task(state: &mut InterpreterState, id: TaskId) -> InterpreterResult<()> {
+    wait_for_task(state, id).map(|_| ())
 }
 
 /// Materialize resolved values in the managed, value-slot List representation.
@@ -1252,7 +1217,15 @@ pub fn dispatch_loop_table_with_entry_depth(
     state: &mut InterpreterState,
     entry_depth: usize,
 ) -> InterpreterResult<Value> {
+    let saved = state.dispatch_deadline;
+    if saved.is_none() && state.config.timeout_ms > 0 {
+        state.dispatch_deadline = std::time::Instant::now().checked_add(std::time::Duration::from_millis(state.config.timeout_ms));
+    }
+    let may_suspend = state.task_may_suspend;
+    if entry_depth > 0 { state.task_may_suspend = false; }
     let result = dispatch_until_return(state, entry_depth);
+    state.task_may_suspend = may_suspend;
+    state.dispatch_deadline = saved;
     // A fault can leave a handler's frame without executing a Return.
     // Release its unread packet before the host or synchronous caller restores
     // its own exception. A suspended frame still owns its pending message.
@@ -1277,11 +1250,7 @@ fn dispatch_until_return(
     // declared, defaulted, and never read; adversarial bytecode
     // could spin past the documented budget without the
     // dispatch loop ever sampling time.
-    let timeout_deadline: Option<std::time::Instant> = if state.config.timeout_ms > 0 {
-        Some(std::time::Instant::now() + std::time::Duration::from_millis(state.config.timeout_ms))
-    } else {
-        None
-    };
+    let timeout_deadline = state.dispatch_deadline;
 
     loop {
         state.global_instruction_count += 1;
@@ -1511,6 +1480,9 @@ fn dispatch_until_return(
         })?;
         match result {
             DispatchResult::Continue => {
+                if state.task_may_suspend && state.turn_yielded {
+                    return Ok(Value::unit());
+                }
                 if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
                     let ret_val = state.get_reg(Reg(0));
                     return Ok(ret_val);

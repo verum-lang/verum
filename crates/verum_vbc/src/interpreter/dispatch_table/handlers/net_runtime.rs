@@ -1001,7 +1001,7 @@ pub(crate) fn pump_one_ready_task(state: &mut crate::interpreter::state::Interpr
         // task's own error handling.  The task's status is set to
         // Failed by execute_pending_task on error; the original
         // waiter doesn't care.
-        let _ = crate::interpreter::dispatch_table::execute_pending_task(state, tid);
+        let _ = crate::interpreter::dispatch_table::task_turn::run_one_turn(state, tid);
         true
     } else {
         false
