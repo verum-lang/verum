@@ -5478,14 +5478,14 @@ impl TypeChecker {
                                         FunctionParamKind::Regular { ty, .. } => Some(ty),
                                         _ => None,
                                     })
-                                    .map(|ty| self.ast_to_type(ty))
+                                    .map(|ty| self.declared_type(ty))
                                     .collect();
                                 let param_types = param_types?;
 
                                 let return_type = func
                                     .return_type
                                     .as_ref()
-                                    .map(|t| self.ast_to_type(t))
+                                    .map(|t| self.declared_type(t))
                                     .unwrap_or(Ok(Type::Unit))?;
 
                                 // SHELL-5a — protocol-impl instance
@@ -5627,14 +5627,14 @@ impl TypeChecker {
                                         FunctionParamKind::Regular { ty, .. } => Some(ty),
                                         _ => None,
                                     })
-                                    .map(|ty| self.ast_to_type(ty))
+                                    .map(|ty| self.declared_type(ty))
                                     .collect();
                                 let param_types = param_types?;
 
                                 let return_type = func
                                     .return_type
                                     .as_ref()
-                                    .map(|t| self.ast_to_type(t))
+                                    .map(|t| self.declared_type(t))
                                     .unwrap_or(Ok(Type::Unit))?;
 
                                 // SHELL-5a — protocol-impl static
