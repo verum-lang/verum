@@ -18,12 +18,11 @@ mount core.collections.reservoir.Reservoir;
 @test
 fn integration_reservoir_telemetry_counters() {
     // Cap intentionally larger than offered count to keep us inside the
-    // fill phase (replacement phase is gated on the CSPRNG intrinsic;
-    // pinned in regression_test.vr).
+    // fill phase. Replacement is covered by the regression tests.
     let mut sampler: Reservoir<Int> = Reservoir.new(100);
     let traces = [101, 102, 103, 104, 105];
-    for tid in traces.iter() {
-        let _ = sampler.offer(*tid);
+    for tid in traces {
+        let _ = sampler.offer(tid);
     }
     assert_eq(sampler.seen(), 5_u64);
     assert_eq(sampler.len(), 5);

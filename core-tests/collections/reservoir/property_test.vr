@@ -4,10 +4,7 @@
 //
 // Algebraic-law verification for Reservoir<T>.
 //
-// Laws verified (within the fill-phase domain — the replacement-phase
-// laws are pinned in regression_test.vr until the CSPRNG intrinsic
-// `core.sys.common.random_bytes` is registered in the VBC dispatch
-// table):
+// Fill, reset and capacity laws. Replacement has separate regression tests.
 //
 //   §1  capacity-clamping    new(n) preserves n when n ≥ 1, clamps to 1 when n ≤ 0
 //   §2  seen-counter         after k offers, seen() == k
