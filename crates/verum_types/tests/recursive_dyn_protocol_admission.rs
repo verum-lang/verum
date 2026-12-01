@@ -821,3 +821,44 @@ fn imported_dynamic_arguments_keep_owner_and_associated_equality() {
         assert!(!imported(source, provider, Some(provider)).is_empty(), "{source}");
     }
 }
+
+#[test]
+fn record_constructs_with_the_selected_dynamic_type_arguments() {
+    let declarations = r#"
+        type Knows<T> is protocol { type Reply; fn observe(&self, stamp: T) -> Self.Reply; };
+        type Classified<T, R> is { stamp: T, reader: dyn Knows<T, Reply=R> };
+    "#;
+    for (argument, reply, accepted) in [
+        ("X", "Y", true),
+        ("Y", "X", false),
+        ("X", "X", false),
+        ("Y", "Y", false),
+    ] {
+        let source = format!("{declarations}
+            fn classified<X, Y>(stamp: X, reader: dyn Knows<{argument}, Reply={reply}>) -> Classified<X, Y> {{
+                Classified {{ stamp, reader }}
+            }}");
+        let diagnostics = errors(&source);
+        assert_eq!(diagnostics.is_empty(), accepted, "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn an_imported_record_retains_its_dynamic_protocol_owner() {
+    let provider = r#"
+        public type Knows<T> is protocol { fn accepts(&self, stamp: T) -> Bool; };
+        public type Classified<T> is { public stamp: T, public reader: dyn Knows<T> };
+    "#;
+    let other = "public type Knows<T> is protocol { fn accepts(&self, stamp: T) -> Bool; };";
+    for (selected, accepted) in [("fixture.lib", true), ("fixture.foreign", false)] {
+        let consumer = format!(r#"
+            mount fixture.lib.Classified;
+            mount {selected}.Knows;
+            fn classified<X>(stamp: X, reader: dyn Knows<X>) -> Classified<X> {{
+                Classified {{ stamp, reader }}
+            }}
+        "#);
+        let diagnostics = imported(&consumer, provider, Some(other));
+        assert_eq!(diagnostics.is_empty(), accepted, "{consumer}\n{diagnostics:?}");
+    }
+}

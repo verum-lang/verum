@@ -14562,6 +14562,16 @@ impl TypeChecker {
                     .collect();
                 Type::Variant(substituted_variants)
             }
+            // Keep each erased protocol's identity and instantiate its
+            // positional arguments and associated equalities together.
+            Type::DynProtocol { bounds } => Type::DynProtocol {
+                bounds: bounds
+                    .iter()
+                    .map(|bound| {
+                        bound.map_types(|ty| self.substitute_type_params_impl(ty, param_subst, d))
+                    })
+                    .collect(),
+            },
             // Forall type (rank-2 polymorphic): substitute in body
             // CRITICAL: This enables rank-2 function types in generic struct fields
             // E.g., Transducer<A, B> with field `transform: fn<R>(Reducer<B, R>) -> Reducer<A, R>`
