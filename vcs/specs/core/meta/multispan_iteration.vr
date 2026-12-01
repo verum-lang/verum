@@ -1,0 +1,25 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @expected-exit: 0
+module diagnostic_source_ranges;
+mount core.meta.span.{MetaSpan, MultiSpan};
+mount core.base.iterator.{Iterator, IntoIterator};
+
+fn labels(descriptor: &MultiSpan) -> List<Text> {
+    let mut labels: List<Text> = [];
+    let mut entries = descriptor.iter();
+    while let Maybe.Some(item) = entries.next() {
+        if let Maybe.Some(label) = item.1 { labels.push(label); }
+    }
+    labels
+}
+fn probe_empty() -> Int {
+    let descriptor = MultiSpan.empty();
+    let mut entries = descriptor.iter();
+    if entries.next().is_some() || entries.next().is_some() || !labels(&descriptor).is_empty() { return 2; }
+    let mut consuming = descriptor.into_iter();
+    if consuming.next().is_some() || consuming.next().is_some() { return 3; }
+    1
+}
+fn main() { assert(probe_empty() == 1); }

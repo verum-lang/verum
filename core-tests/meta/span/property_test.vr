@@ -34,6 +34,7 @@
 
 mount core.meta.span.{MetaSpan, SourceLocation, SpanRange, MultiSpan, SpanFlags};
 mount core.base.maybe.{Maybe};
+mount core.base.iterator.{Iterator, IntoIterator};
 
 // ---- builders --------------------------------------------------------------
 
@@ -324,3 +325,19 @@ fn law_multi_span_primary_plus_labeled() {
 }
 
 fn main() {}
+
+
+@test
+fn test_multi_span_owned_iteration() {
+    let mut spans = MultiSpan.from_span(plain(11)).with_span(plain(12), "before");
+    let mut old = spans.iter();
+    spans = MultiSpan.from_span(plain(25));
+    let mut replacement = spans.into_iter();
+    let (a, primary) = old.next().unwrap();
+    let (b, label) = old.next().unwrap();
+    let (c, fresh) = replacement.next().unwrap();
+    assert(a == plain(11) && primary.is_none());
+    assert(b == plain(12) && label == Maybe.Some("before"));
+    assert(c == plain(25) && fresh.is_none());
+    assert(old.next().is_none() && replacement.next().is_none());
+}
