@@ -368,7 +368,7 @@ implement<C: ProcessCancellation> Future for ProcessFuture<C> {
     }
 }
 
-fn schedule_pipe_retry(waker: Waker) {
+public(in super) fn schedule_pipe_retry(waker: Waker) {
     let runtime = match core.async.executor.current_runtime() {
         Maybe.Some(runtime) => runtime,
         Maybe.None => { waker.wake(); return; },
