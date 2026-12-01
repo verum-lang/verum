@@ -9601,6 +9601,17 @@ impl ProtocolChecker {
             base = inner;
         }
 
+        // A slice already denotes borrowed element storage. Borrowing its
+        // descriptor again restricts access to the same slots. Only a
+        // reference stored in an element adds another reference to Item.
+        if let Type::Slice { element } = base {
+            let mutable = !references.is_empty() && references.iter().all(|(_, mutable)| *mutable);
+            return Ok(Some(IntoIteratorResolution {
+                item: Type::Reference { inner: element.clone(), mutable },
+                iter: base.clone(),
+            }));
+        }
+
         let declared = |receiver: &Type| -> Result<Option<IntoIteratorResolution>, Text> {
             let Some(item) = self.operator_member_in(receiver, protocol, "Item", environment)? else {
                 return Ok(None);
@@ -9610,7 +9621,6 @@ impl ProtocolChecker {
         };
         let primitive = match base {
             Type::Array { element, .. } => Some(element.as_ref().clone()),
-            Type::Slice { element } => Some(Type::Reference { inner: element.clone(), mutable: false }),
             Type::Generator { yield_ty, .. } => Some(yield_ty.as_ref().clone()),
             Type::Text => Some(Type::Int),
             _ => None,

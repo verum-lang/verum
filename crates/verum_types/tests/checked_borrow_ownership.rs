@@ -214,3 +214,32 @@ fn consuming_array_items_preserve_the_owner_of_a_borrowed_array() {
         assert!(found.iter().any(|error| error.contains("out of borrowed storage")), "{source}: {found:?}");
     }
 }
+
+#[test]
+fn slice_loop_borrows_the_element_slot_with_the_available_access() {
+    let found = errors(
+        "type Pick<T> is End | Item(T);
+        fn first(src:&[Int])->Pick<&Int> {
+            for entry in src {return Pick.Item(entry);} Pick.End
+        }
+        fn nested(src:&[&Int])->Pick<&&Int> {
+            for entry in src {return Pick.Item(entry);} Pick.End
+        }
+        fn write(src:&mut [Int]) {for entry in src {*entry=19;}}",
+    );
+    assert!(found.is_empty(), "{found:?}");
+
+    for source in ["&[Int]", "&mut &[Int]", "&&mut [Int]"] {
+        let found = errors(&format!(
+            "fn write(src:{source}) {{for entry in src {{*entry=19;}}}}"
+        ));
+        assert!(found.iter().any(|e| e.contains("SharedReferenceWrite")), "{source}: {found:?}");
+    }
+
+    let found = errors(
+        "fn expired()->&Int {
+            let xs:[Int;2]=[2,3]; for entry in &xs[..] {return entry;} panic(\"empty\")
+        }",
+    );
+    assert!(found.iter().any(|e| e.contains("DanglingReference")), "{found:?}");
+}
