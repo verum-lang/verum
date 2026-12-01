@@ -3,16 +3,12 @@
 // @tier: 0
 // @tags: mmio, register, access-mode, systems, error
 // @timeout: 5000
-// @expected-error: E400
+// @expected-error: E405
 // @description: Verify that reading from a WriteOnly register is rejected.
 
-mount sys.mmio;
+module mmio_writeonly_read_fail;
+mount core.sys.mmio.{MmioRegister, WriteOnly};
 
-fn main() -> Int {
-    let cmd_reg: MmioRegister<UInt32, WriteOnly> = MmioRegister.at(0x4000_0000);
-
-    // ERROR: Cannot read from a WriteOnly register
-    let val = cmd_reg.read();
-
-    0
+fn reject_register(cmd_reg: &MmioRegister<UInt32, WriteOnly>) -> UInt32 {
+    cmd_reg.read()
 }

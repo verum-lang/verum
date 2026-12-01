@@ -66,8 +66,8 @@ module core.sys.mmio;
 
 /// Access modes are phantom types (unit types) used as compile-time
 /// type parameters to enforce correct usage patterns at the type level.
-/// Each mode is a distinct type, enabling the type system to select
-/// the correct implement block for each MmioRegister specialization.
+/// The private readable and writable protocols grant each mode its
+/// permitted operations.
 
 /// Can only read (e.g., status registers).
 public type ReadOnly is ();
@@ -188,35 +188,13 @@ implement<T: Copy, MODE> MmioRegister<T, MODE> {
 // READ OPERATIONS (for readable modes)
 // =============================================================================
 
-/// Read operations for ReadOnly registers.
-implement<T: Copy> MmioRegister<T, ReadOnly> {
-    /// Read the register value.
-    @inline(always)
-    public fn read(&self) -> T {
-        volatile_load(self.addr as *volatile T)
-    }
-}
+type ReadableRegisterMode is protocol {};
+implement ReadableRegisterMode for ReadOnly {}
+implement ReadableRegisterMode for ReadWrite {}
+implement ReadableRegisterMode for WriteOneToClear {}
+implement ReadableRegisterMode for WriteOneToSet {}
 
-/// Read operations for ReadWrite registers.
-implement<T: Copy> MmioRegister<T, ReadWrite> {
-    /// Read the register value.
-    @inline(always)
-    public fn read(&self) -> T {
-        volatile_load(self.addr as *volatile T)
-    }
-}
-
-/// Read operations for WriteOneToClear registers.
-implement<T: Copy> MmioRegister<T, WriteOneToClear> {
-    /// Read the register value.
-    @inline(always)
-    public fn read(&self) -> T {
-        volatile_load(self.addr as *volatile T)
-    }
-}
-
-/// Read operations for WriteOneToSet registers.
-implement<T: Copy> MmioRegister<T, WriteOneToSet> {
+implement<T: Copy, MODE: ReadableRegisterMode> MmioRegister<T, MODE> {
     /// Read the register value.
     @inline(always)
     public fn read(&self) -> T {
@@ -228,8 +206,11 @@ implement<T: Copy> MmioRegister<T, WriteOneToSet> {
 // WRITE OPERATIONS (for writable modes)
 // =============================================================================
 
-/// Write operations for WriteOnly registers.
-implement<T: Copy> MmioRegister<T, WriteOnly> {
+type WritableRegisterMode is protocol {};
+implement WritableRegisterMode for WriteOnly {}
+implement WritableRegisterMode for ReadWrite {}
+
+implement<T: Copy, MODE: WritableRegisterMode> MmioRegister<T, MODE> {
     /// Write a value to the register.
     @inline(always)
     public fn write(&self, value: T) {
@@ -237,14 +218,7 @@ implement<T: Copy> MmioRegister<T, WriteOnly> {
     }
 }
 
-/// Write operations for ReadWrite registers.
 implement<T: Copy> MmioRegister<T, ReadWrite> {
-    /// Write a value to the register.
-    @inline(always)
-    public fn write(&self, value: T) {
-        volatile_store(self.addr, value);
-    }
-
     /// Modify the register using a function.
     ///
 

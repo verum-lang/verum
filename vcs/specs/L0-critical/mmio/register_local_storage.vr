@@ -1,0 +1,31 @@
+// @test: run-interpreter
+// @level: L0
+// @tier: 0
+// @expected-exit: 0
+// @tags: mmio, register, access-mode
+module mmio_local_store;
+
+mount core.sys.mmio.{MmioRegister, ReadOnly, ReadWrite, WriteOnly, WriteOneToClear, WriteOneToSet};
+
+fn probe_local_register() -> Int {
+    let mut word: UInt32 = 23_u32;
+    let addr: USize = (&mut word as *volatile mut UInt32) as USize;
+    let reader: MmioRegister<UInt32, ReadOnly> = MmioRegister.at(addr);
+    let writer: MmioRegister<UInt32, WriteOnly> = MmioRegister.at(addr);
+    let both: MmioRegister<UInt32, ReadWrite> = MmioRegister.at(addr);
+    let clear: MmioRegister<UInt32, WriteOneToClear> = MmioRegister.at(addr);
+    let set: MmioRegister<UInt32, WriteOneToSet> = MmioRegister.at(addr);
+
+    assert_eq(reader.read(), 23_u32);
+    writer.write(37_u32);
+    assert_eq(both.read(), 37_u32);
+    both.write(41_u32);
+    assert_eq(clear.read(), 41_u32);
+    assert_eq(set.read(), 41_u32);
+    1
+}
+
+fn main() -> Int {
+    assert_eq(probe_local_register(), 1);
+    0
+}

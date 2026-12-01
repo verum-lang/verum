@@ -5,7 +5,8 @@
 // @timeout: 5000
 // @description: Verify Register type with different access modes compiles correctly.
 
-mount sys.mmio;
+module mmio_register_access_modes;
+mount core.sys.mmio.{MmioRegister, ReadOnly, WriteOnly, ReadWrite, WriteOneToClear, WriteOneToSet};
 
 /// Test ReadOnly register - can only read.
 fn test_readonly_register() {
@@ -22,7 +23,7 @@ fn test_writeonly_register() {
     let cmd_reg: MmioRegister<UInt32, WriteOnly> = MmioRegister.at(0x4000_0004);
 
     // Should compile: write operation
-    cmd_reg.write(0x0001);
+    cmd_reg.write(1_u32);
 
     // Note: read operation should NOT compile (verified in separate typecheck-fail test)
 }
@@ -33,10 +34,10 @@ fn test_readwrite_register() {
 
     // Should compile: both operations
     let current = config_reg.read();
-    config_reg.write(current | 0x0001);
+    config_reg.write(current | 1_u32);
 
     // Modify operation
-    config_reg.modify(|v| v | 0x0002);
+    config_reg.modify(|v| v | 2_u32);
 }
 
 /// Test WriteOneToClear register - read and write-1-to-clear.
@@ -47,7 +48,7 @@ fn test_write_one_to_clear() {
     let pending = int_status.read();
 
     // Write 1 to clear specific bits
-    int_status.clear(0x0001);
+    int_status.clear(1_u32);
 
     // Clear all pending interrupts
     int_status.clear_all();
@@ -61,7 +62,7 @@ fn test_write_one_to_set() {
     let enabled = int_enable.read();
 
     // Write 1 to enable specific interrupts
-    int_enable.set(0x0001);
+    int_enable.set(1_u32);
 }
 
 fn main() -> Int {
