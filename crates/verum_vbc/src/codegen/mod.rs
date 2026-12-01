@@ -17936,8 +17936,10 @@ impl VbcCodegen {
                 element, generic_param_map, preserve_refs, declaration_scope, array_count, self_type, values, nominal_defaults)?)));
         }
         if let TypeKind::Array { element, size } = &ty.kind {
+            // A reference stored in an array remains a reference under the
+            // callable ABI that erases a direct reference parameter.
             let element = self.resolve_type_ref_in_scope(
-                element, generic_param_map, preserve_refs, declaration_scope, array_count, self_type, values, nominal_defaults)?;
+                element, generic_param_map, true, declaration_scope, array_count, self_type, values, nominal_defaults)?;
             if size.as_deref().is_some_and(verum_ast::checked_const::is_inferred_array_extent) {
                 // Existing Array<T> represents the runtime-extent family. It
                 // carries an element declaration but no fixed-length claim.

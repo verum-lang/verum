@@ -96,10 +96,10 @@ pub enum CopyNode {
     },
     /// A deque owns its initialized ring elements, never the spare capacity.
     Deque { owner: TypeId, element: NodeId },
-    /// A fixed-size array owns exactly its declared number of elements.
+    /// The selected array storage supplies its initialized prefix.
     Array {
         element: NodeId,
-        length: u64,
+        fixed_length: Option<u64>,
         packed: Option<crate::array_storage::PackedElement>,
     },
     /// Shared ownership is retained by its exact source Clone implementation.
@@ -178,6 +178,15 @@ impl Builder<'_> {
                 Some(node) => return Ok(node),
                 None => (*id, &[][..]),
             },
+            TypeRef::Array { .. } | TypeRef::Instantiated { base: TypeId::ARRAY, .. } => {
+                let (element, fixed_length) = ty.array_storage_parts()
+                    .ok_or_else(|| Text::from("array copy requires one declared element witness"))?;
+                return Ok(CopyNode::Array {
+                    element: self.intern(element.clone())?,
+                    fixed_length,
+                    packed: crate::array_storage::PackedElement::for_declaration(element, |id| self.module.get_type(id)),
+                });
+            }
             TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
             TypeRef::Tuple(parts) => {
                 return Ok(CopyNode::Record {
@@ -186,13 +195,6 @@ impl Builder<'_> {
                         .iter()
                         .map(|part| self.intern(part.clone()))
                         .collect::<Result<_, _>>()?,
-                });
-            }
-            TypeRef::Array { element, length } => {
-                return Ok(CopyNode::Array {
-                    element: self.intern((**element).clone())?,
-                    length: *length,
-                    packed: crate::array_storage::PackedElement::for_declaration(element, |id| self.module.get_type(id)),
                 });
             }
             _ => return Err("typed copy requires a resolved value declaration".into()),

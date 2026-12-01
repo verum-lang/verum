@@ -1,5 +1,8 @@
 //! T1807: generic ownership decisions use declarations, never object carriers.
 #![cfg(feature = "codegen")]
+#[path = "fixtures/declared_list.rs"]
+mod declared_list;
+
 use std::sync::Arc;
 use verum_common::ResourceDiscipline as D;
 use verum_fast_parser::Parser;
@@ -77,11 +80,86 @@ fn generic_query_retains_exact_owned_and_borrowed_components() {
         ("Ticket", D::Linear),
         ("Holder<Socket>", D::Affine),
         ("Holder<Int>", D::Unrestricted),
+        ("[Socket; 2]", D::Affine),
         ("&Socket", D::Unrestricted),
         ("&checked Socket", D::Unrestricted),
         ("&unsafe Socket", D::Unrestricted),
     ] {
         assert_eq!(execute(probe(ty), "probe"), expected as u8 as i64, "{ty}");
+    }
+}
+
+#[test]
+fn runtime_extent_arrays_follow_their_declared_element() {
+    let source = r#"
+        type affine Socket is { fd: Int };
+        type linear Ticket is { id: Int };
+        fn numbers(input: [Int; _]) {}
+        fn sockets(input: [Socket; _]) {}
+        fn tickets(input: [Ticket; _]) {}
+        fn borrowed(input: [&Socket; _]) {}
+        fn paired(input: [(Int, Socket); _]) {}
+    "#;
+    let image = VbcCodegen::new().compile_module(&Parser::new(source).parse_module().unwrap()).unwrap();
+    let wire = verum_vbc::serialize::serialize_module(&image).unwrap();
+    let restored = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+    for module in [&image, &restored] {
+        for (name, expected) in [
+            ("numbers", D::Unrestricted),
+            ("sockets", D::Affine),
+            ("tickets", D::Linear),
+            ("borrowed", D::Unrestricted),
+            ("paired", D::Affine),
+        ] {
+            let function = module.get_function(module.find_function_by_name(name).unwrap()).unwrap();
+            let declaration = &function.params[0].type_ref;
+            assert_eq!(module.resource_discipline(declaration), expected, "{name}: {declaration:?}");
+        }
+    }
+}
+
+#[test]
+fn generic_array_handoff_copies_unrestricted_storage_and_moves_exclusive_elements_once() {
+    let source = r#"
+        module array_handoff;
+        mount core.base.protocols.Drop;
+        static mut TALLY: Int = 0;
+        type affine Ticket is { weight: Int };
+        implement Drop for Ticket {
+            fn drop(&mut self) { unsafe { TALLY += self.weight; } }
+        }
+        fn measure<T>(items: [T; _]) -> Int { items.len() }
+        fn forward<T>(items: [T; _]) -> Int { measure(items) }
+        fn probe() -> Int {
+            if forward<Int>([2, 5]) != 2 { return -1; }
+            if forward<Ticket>([Ticket { weight: 1 }, Ticket { weight: 2 },
+                                Ticket { weight: 4 }]) != 3 { return -2; }
+            unsafe { TALLY }
+        }
+    "#;
+    let image = declared_list::compile_consumer(source);
+    for module in declared_list::source_and_wire(image) {
+        let entry = module.find_function_by_name("array_handoff.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(7));
+    }
+}
+
+#[test]
+fn array_queries_require_an_element_declaration() {
+    let image = probe("Socket");
+    let unresolved = TypeRef::Generic(TypeParamId(7));
+    for array in [
+        TypeRef::Concrete(TypeId::ARRAY),
+        TypeRef::Instantiated { base: TypeId::ARRAY, args: vec![].into() },
+        TypeRef::Instantiated { base: TypeId::ARRAY, args: vec![unresolved].into() },
+        TypeRef::Instantiated {
+            base: TypeId::ARRAY,
+            args: vec![TypeRef::Concrete(TypeId::I64), TypeRef::Concrete(TypeId::I64)].into(),
+        },
+    ] {
+        assert_eq!(image.resource_discipline(&array), D::Unknown, "{array:?}");
     }
 }
 
