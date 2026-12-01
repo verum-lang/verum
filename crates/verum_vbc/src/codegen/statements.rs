@@ -1648,7 +1648,7 @@ impl VbcCodegen {
         Ok(None)
     }
 
-    fn checked_array_count(&self, expr: &verum_ast::Expr, element_size: usize) -> CodegenResult<Option<usize>> {
+    pub(super) fn checked_array_count(&self, expr: &verum_ast::Expr, element_size: usize) -> CodegenResult<Option<usize>> {
         let Some(value) = self.const_eval_i64(expr)? else { return Ok(None) };
         Self::checked_packed_count(value, element_size, expr.span).map(Some)
     }

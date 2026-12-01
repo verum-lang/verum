@@ -353,3 +353,90 @@ fn affine_owner_and_unknown_slot_never_grant_copy_authority() {
     assert!(verum_vbc::copy_plan::build(&module, &TypeRef::Concrete(ticket.id)).is_err());
     assert!(verum_vbc::copy_plan::build(&module, &TypeRef::Concrete(TypeId(9000))).is_err());
 }
+
+#[test]
+fn repeated_record_owns_each_nested_field_and_evaluates_the_seed_once() {
+    let source = r#"
+        type Entry is { value: Int };
+        type Slot is { event: Entry };
+        fn next(calls: &mut Int) -> Slot {
+            *calls = *calls + 1;
+            Slot { event: Entry { value: *calls } }
+        }
+        fn main() -> Int {
+            let mut calls = 0;
+            let empty: [Slot; 0] = [next(&mut calls); 0];
+            let one: [Slot; 1] = [next(&mut calls); 1];
+            let mut many: [Slot; 2] = [next(&mut calls); 2];
+            if calls != 3 || one[0].event.value != 2 || many[1].event.value != 3 { return -1; }
+            many[0].event = Entry { value: 7 };
+            if many[1].event.value != 3 { return -2; }
+            many[1].event = Entry { value: 9 };
+            many[0].event.value * 10 + many[1].event.value
+        }
+    "#;
+    assert_eq!(execute(source), 79);
+}
+
+#[test]
+fn repeated_reference_retains_the_original_referent() {
+    use verum_vbc::value::{Capabilities, ThinRef, Value};
+    let module = wire(r#"
+        fn select_item(value: &Int, index: Int) -> &Int {
+            let items: [&Int; 2] = [value; 2];
+            items[index]
+        }
+    "#);
+    let entry = module.find_function_by_name("select_item").unwrap();
+    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+    let mut target = Value::from_i64(73);
+    let address = std::ptr::from_mut(&mut target).cast();
+    let snapshot = ThinRef::new(address, 0, 0, Capabilities::READ_ONLY);
+    let original = Value::from_thin_ref(snapshot);
+    for index in 0..2 {
+        let result = vm.execute_function_with_args(entry, &[original, Value::from_i64(index)]).unwrap();
+        let reference = result.try_as_thin_ref().expect("borrowed result");
+        assert_eq!(reference.ptr, address);
+        assert_eq!(reference.capabilities(), snapshot.capabilities());
+    }
+}
+
+#[test]
+fn array_repetitions_with_exclusive_elements_require_a_single_transfer() {
+    let run = r#"
+        type affine Token is { value: Int };
+        fn main() -> Int {
+            let values: [Token; 1] = [Token { value: 73 }; 1];
+            values[0].value
+        }
+    "#;
+    let module = wire(run);
+    let entry = module.find_function_by_name("main").unwrap();
+    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().as_i64(), 73);
+    let invalid = run.replace("; 1]", "; 2]");
+    let ast = Parser::new(&invalid).parse_module().unwrap();
+    let error = VbcCodegen::new().compile_module(&ast).expect_err("affine element cannot be duplicated");
+    assert!(error.to_string().contains("cannot duplicate an exclusive element"), "{error}");
+}
+
+#[test]
+fn negative_array_counts_are_rejected_before_filling() {
+    use verum_vbc::value::Value;
+    let source = r#"
+        type Entry is { value: Int };
+        fn fill(count: Int) -> Int {
+            let entries = [Entry { value: 73 }; count];
+            count
+        }
+    "#;
+    let decoded = wire(source);
+    let entry = decoded.find_function_by_name("fill").unwrap();
+    let mut vm = Interpreter::try_new_validated(decoded.into()).unwrap();
+    let error = vm.execute_function_with_args(entry, &[Value::from_i64(-1)]).unwrap_err();
+    assert!(error.to_string().contains("nonnegative"), "{error}");
+    let literal = source.replace("; count]", "; -1]");
+    let ast = Parser::new(&literal).parse_module().unwrap();
+    let error = VbcCodegen::new().compile_module(&ast).unwrap_err();
+    assert!(error.to_string().contains("nonnegative"), "{error}");
+}
