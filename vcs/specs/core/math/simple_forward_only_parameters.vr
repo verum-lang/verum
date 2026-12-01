@@ -1,0 +1,27 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E405
+// @expected-error-count: 1
+// @tags: math, sequential, parameters
+
+module core.math.forward_only_parameters;
+mount core.math.simple.{SimpleTensor, Sequential};
+mount core.math.nn.{Module, Parameter, Parameterized};
+mount core.math.tensor.DynTensor;
+
+type Layer is { id: Int };
+static mut sequence: Int = 0;
+
+implement Module<SimpleTensor, SimpleTensor> for Layer {
+    fn forward(&self, input: SimpleTensor) -> SimpleTensor { input }
+    fn parameters(&self) -> List<&DynTensor<Float>> {
+        unsafe { sequence = sequence * 10 + self.id; }
+        List.new()
+    }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
+        unsafe { sequence = sequence * 10 + self.id; }
+        List.new()
+    }
+}
+fn unavailable(model: &Sequential<Layer>) -> List<&Parameter> { model.params() }

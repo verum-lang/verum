@@ -10,6 +10,7 @@
 //               existence from the simple math module.
 // =============================================================================
 
+mount core.math.tensor.DynTensor;
 mount core.math.simple.{
     Tensor, Tensor32, Batch, Sequential,
 };
@@ -87,24 +88,24 @@ fn test_batch_type_exists() {
 @test
 fn test_batch_has_input_field() {
     // Batch has input: Tensor
-    fn get_input(b: &Batch) -> &Tensor { &b.input }
+    fn get_input(b: &Batch) -> &Tensor { b.input() }
     let _ = get_input;
 
 }
 
 @test
 fn test_batch_has_target_field() {
-    // Batch has target: Tensor
-    fn get_target(b: &Batch) -> &Tensor { &b.target }
+    // Classification targets contain integer class indices.
+    fn get_target(b: &Batch) -> &DynTensor<USize> { b.target() }
     let _ = get_target;
 
 }
 
 @test
 fn test_batch_field_types_clone() {
-    // Verify both fields are Tensor type through function signatures
-    fn get_input(b: &Batch) -> &Tensor { &b.input }
-    fn get_target(b: &Batch) -> &Tensor { &b.target }
+    // Verify the input and target carry their declared element types.
+    fn get_input(b: &Batch) -> &Tensor { b.input() }
+    fn get_target(b: &Batch) -> &DynTensor<USize> { b.target() }
     let _ = get_input;
     let _ = get_target;
 }

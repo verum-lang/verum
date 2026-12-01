@@ -1,0 +1,58 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, sequential, ownership, parameters
+
+module core.math.public_sequential;
+mount core.math.simple.{SimpleTensor, Sequential};
+mount core.math.nn.{Module, Parameter, Parameterized};
+mount core.math.tensor.DynTensor;
+
+type affine Layer is { id: Int };
+static mut sequence: Int = 0;
+static mut released: Int = 0;
+
+implement Drop for Layer {
+    fn drop(&mut self) { unsafe { released += 1; } }
+}
+
+implement Module<SimpleTensor, SimpleTensor> for Layer {
+    fn forward(&self, input: SimpleTensor) -> SimpleTensor { input }
+    fn parameters(&self) -> List<&DynTensor<Float>> {
+        unsafe { sequence = sequence * 10 + self.id; }
+        List.new()
+    }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
+        unsafe { sequence = sequence * 10 + self.id; }
+        List.new()
+    }
+}
+implement Parameterized for Layer {
+    fn params(&self) -> List<&Parameter> {
+        unsafe { sequence = sequence * 10 + self.id; }
+        List.new()
+    }
+    fn params_mut(&mut self) -> List<&mut Parameter> {
+        unsafe { sequence = sequence * 10 + self.id; }
+        List.new()
+    }
+}
+fn enumerate_layers() -> Int {
+    let mut layers: List<Heap<Layer>> = List.new();
+    layers.push(Heap.new(Layer { id: 2 }));
+    layers.push(Heap.new(Layer { id: 5 }));
+    let mut model = Sequential<Layer>.from(layers);
+    unsafe { sequence = 0; }
+    let a = model.parameters().len();
+    let b = model.parameters_mut().len();
+    let c = model.params().len();
+    let d = model.params_mut().len();
+    if a + b + c + d == 0 && unsafe { sequence } == 25252525 { 1 } else { 0 }
+}
+fn probe_order() -> Int {
+    unsafe { released = 0; }
+    let completed = enumerate_layers();
+    if completed == 1 && unsafe { released } == 2 { 1 } else { 0 }
+}
+fn main() -> Int { if probe_order() == 1 { 0 } else { 1 } }

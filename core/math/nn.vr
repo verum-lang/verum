@@ -1582,6 +1582,39 @@ public fn cross_entropy_loss(
     -mean(&target_log_probs)
 }
 
+/// Mean cross entropy and its derivative with respect to the logits.
+public(in core.math) fn classification_loss_gradient(
+    logits: &DynTensor<Float>, labels: &DynTensor<USize>,
+) -> (Float, DynTensor<Float>) {
+    let classes = classification_classes(logits, labels);
+    let probabilities = super.tensor.softmax(logits, 1);
+    let expected: DynTensor<Float> = super.tensor.one_hot(labels, classes);
+    let residual = super.tensor.sub(&probabilities, &expected);
+    let gradient = super.tensor.div_scalar(&residual, labels.numel() as Float);
+    (cross_entropy_loss(logits, labels), gradient)
+}
+
+fn classification_classes(logits: &DynTensor<Float>, labels: &DynTensor<USize>) -> USize {
+    assert(logits.rank() == 2 && labels.rank() == 1, "classification requires logits [batch, classes] and labels [batch]");
+    assert(logits.dim(0) == labels.dim(0) && labels.dim(0) > 0, "classification batch size mismatch or empty batch");
+    let classes = logits.dim(1);
+    assert(classes > 0, "classification requires at least one class");
+    for sample in 0..labels.numel() {
+        assert(labels.class_index(sample) < classes, "class index out of bounds");
+    }
+    classes
+}
+
+public(in core.math) fn classification_correct(logits: &DynTensor<Float>, labels: &DynTensor<USize>) -> USize {
+    classification_classes(logits, labels);
+    let predicted = super.tensor.argmax_axis(logits, 1);
+    let mut correct: USize = 0;
+    for sample in 0..labels.numel() {
+        if predicted.class_index(sample) == labels.class_index(sample) { correct += 1; }
+    }
+    correct
+}
+
 // MSE loss for regression
 public fn mse_loss(
     pred: &DynTensor<Float>,

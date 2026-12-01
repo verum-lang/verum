@@ -81,6 +81,27 @@ public type DType is
     | Complex128;  // Complex with f64 components
 
 implement DType {
+    /// Scalar representation used by the tensor storage.
+    public fn name(&self) -> Text {
+        match self {
+            DType.F64 => "F64",
+            DType.F32 => "F32",
+            DType.F16 => "F16",
+            DType.BF16 => "BF16",
+            DType.I64 => "I64",
+            DType.I32 => "I32",
+            DType.I16 => "I16",
+            DType.I8 => "I8",
+            DType.U64 => "U64",
+            DType.U32 => "U32",
+            DType.U16 => "U16",
+            DType.U8 => "U8",
+            DType.Bool => "Bool",
+            DType.Complex64 => "Complex64",
+            DType.Complex128 => "Complex128",
+        }
+    }
+
     // Size in bytes
     public fn size_bytes(&self) -> USize {
         match self {
@@ -384,9 +405,19 @@ implement<T> DynTensor<T> {
         self.data.is_contiguous()
     }
 
+    /// Scalar representation reported by the allocation.
+    public fn dtype(&self) -> DType { self.data.dtype }
+
     // Get device
     public fn device(&self) -> Device {
         self.data.device
+    }
+}
+
+implement DynTensor<USize> {
+    public(in core.math) fn class_index(&self, index: USize) -> USize {
+        assert(self.rank() == 1 && index < self.dim(0), "class index position out of bounds");
+        @vbc(TENSOR_INDEX_VALUE, self.data, index)
     }
 }
 

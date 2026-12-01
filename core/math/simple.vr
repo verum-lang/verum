@@ -75,14 +75,13 @@ mount super.tensor.{
 mount super.nn.{
     Linear, LayerNorm, RMSNorm, Dropout,
     relu, gelu, silu, sigmoid,
-    cross_entropy_loss, mse_loss,
-    AdamW, SGD, Parameter, Parameterized,
+    AdamW, Optimizer, Parameter, Parameterized, Trainable,
 };
 // Re-export nn's Module protocol as THE module protocol of the simple API:
 // one source of truth, not a stripped parallel copy. Downstream code keeps
 // `mount core.math.simple.Module` working, but it resolves to core.math.nn.Module.
 public mount super.nn.Module;
-mount super.autodiff.{GradientTape, grad, value_and_grad, with_no_grad};
+mount super.autodiff.{AutodiffContext, GradientScope};
 mount super.gpu.{ComputeDevice, default_device, has_gpu};
 mount core.random.deterministic.{RandomKey};
 // The DI context is mounted here rather than arriving ambiently: the
@@ -303,72 +302,49 @@ public fn softmax_dim(a: &SimpleTensor, dim: ISize) -> SimpleTensor {
 // Simple Training Loop
 // =============================================================================
 
-// Quick training for simple models
-//
-
-// # Example
-// ```verum
-// let model = Sequential([
-//  Linear.new(784, 256, true),
-//  fn(x) { relu(&x) },
-//  Linear.new(256, 10, true),
-// ]);
-// train(&mut model, &train_loader, 10);
-// ```
-public fn train<M: Module<SimpleTensor, SimpleTensor> + Parameterized>(
-    model: &mut M,
-    data: &DataLoader,
-    epochs: USize,
-) using [GradientTape, Random, ComputeDevice]
-{
-    // AdamW with the standard defaults (lr 1e-3, decoupled weight
-    // decay 1e-2) — the canonical `AdamW.new` constructor; there is no
-    // `default()` on optimizers (construction states its hyperparams).
+/// Train a classifier with AdamW. Each batch contains a row of logits per label.
+public fn train<M: Trainable<SimpleTensor, SimpleTensor> + Parameterized, D: DataLoader>(
+    model: &mut M, data: &D, epochs: USize,
+) {
     let mut optimizer = AdamW.new(0.001, 0.01);
-
     for epoch in 0..epochs {
         let mut total_loss = 0.0;
-        let mut batch_count = 0;
-
-        for batch in data.iter() {
-            // Forward and backward
-            let grad_fn = value_and_grad(
-                |m| cross_entropy_loss(&m.forward(&batch.input), &batch.target),
-            );
-            let result = grad_fn(model);
-            let loss = result.0;
-            let grads = result.1;
-
-            // Update parameters using gradients
-            optimizer.step(&mut model.params_mut());
-
-            total_loss += loss.item();
-            batch_count += 1;
+        let mut samples: USize = 0;
+        let mut batches = data.iter();
+        while let Maybe.Some(batch) = batches.next() {
+            let count = batch.target.numel();
+            if count == 0 { continue; }
+            model.zero_grad();
+            let logits = model.forward(batch.input);
+            let (loss, gradient) = super.nn.classification_loss_gradient(&logits, &batch.target);
+            model.backward(gradient);
+            let mut parameters = model.params_mut();
+            optimizer.step(&mut parameters);
+            total_loss += loss * (count as Float);
+            samples += count;
         }
-
-        print(f"Epoch {epoch + 1}/{epochs}, Loss: {total_loss / batch_count as Float:.4}");
+        if samples > 0 {
+            print(f"Epoch {epoch + 1}/{epochs}, Loss: {total_loss / samples as Float:.4}");
+        }
     }
 }
 
-// Evaluate model accuracy
-public fn evaluate<M: Module<SimpleTensor, SimpleTensor>>(
-    model: &M,
-    data: &DataLoader,
-) -> Float
-{
-    let mut correct = 0;
-    let mut total = 0;
-
-    with_no_grad(|| {
-        for batch in data.iter() {
-            let output = model.forward(&batch.input);
-            let predicted = super.tensor.argmax_axis(&output, -1);
-            correct += predicted.eq(&batch.target).sum().item() as USize;
-            total += batch.target.numel();
-        }
-    });
-
-    correct as Float / total as Float
+/// Fraction of correctly classified samples. An empty loader has accuracy zero.
+public fn evaluate<M: Module<SimpleTensor, SimpleTensor>, D: DataLoader>(
+    model: &M, data: &D,
+) -> Float using [AutodiffContext] {
+    let _scope = GradientScope.no_grad();
+    let mut correct: USize = 0;
+    let mut total: USize = 0;
+    let mut batches = data.iter();
+    while let Maybe.Some(batch) = batches.next() {
+        let count = batch.target.numel();
+        if count == 0 { continue; }
+        let logits = model.forward(batch.input);
+        correct += super.nn.classification_correct(&logits, &batch.target);
+        total += count;
+    }
+    if total == 0 { 0.0 } else { (correct as Float) / (total as Float) }
 }
 
 // =============================================================================
@@ -435,11 +411,23 @@ public fn to_device(a: &SimpleTensor) -> SimpleTensor {
 // =============================================================================
 
 // Batch type for data loading
-public type Batch is { input: SimpleTensor, target: SimpleTensor };
+public type Batch is { input: SimpleTensor, target: DynTensor<USize> };
+
+implement Batch {
+    /// A classification batch owns its input and one integer class index per sample.
+    public fn new(input: SimpleTensor, target: DynTensor<USize>) -> Self {
+        assert(target.rank() == 1, "classification labels must have shape [batch]");
+        Batch { input, target }
+    }
+
+    public fn input(&self) -> &SimpleTensor { &self.input }
+    public fn target(&self) -> &DynTensor<USize> { &self.target }
+}
 
 // Protocol for data loaders in simple training
 public type DataLoader is protocol {
-    fn iter(&self) -> some I: Iterator<Item = Batch>;
+    type Batches: Iterator<Item = Batch>;
+    fn iter(&self) -> Self.Batches;
     fn len(&self) -> USize;
 };
 
@@ -451,33 +439,19 @@ public type DataLoader is protocol {
 // Sequential Container (For Simple Models)
 // =============================================================================
 
-// Sequential model container
-//
-
-// # Example
-// ```verum
-// let model = Sequential.from(&[
-//  linear(784, 256),
-//  fn(x) { relu(&x) },
-//  linear(256, 10),
-// ]);
-// ```
-public type Sequential is {
-    layers: List<Heap<Module<SimpleTensor, SimpleTensor>>>,
+/// Ordered layers with a forward-only dynamic Module interface by default.
+public type Sequential<L = dyn Module<SimpleTensor, SimpleTensor>> is {
+    layers: List<Heap<L>>,
 };
 
-implement Sequential {
-    // Create sequential from list of layers
-    public fn from<M: Module<SimpleTensor, SimpleTensor>>(layers: &[M]) -> Self {
-        let mut layer_list = List.new();
-        for lyr in layers {
-            layer_list.push(Heap.new(lyr));
-        }
-        Sequential { layers: layer_list }
+implement<L: Module<SimpleTensor, SimpleTensor>> Sequential<L> {
+    /// Take ownership of the supplied layers in their original order.
+    public fn from(layers: List<Heap<L>>) -> Self {
+        Sequential { layers }
     }
 }
 
-implement Module<SimpleTensor, SimpleTensor> for Sequential {
+implement<L: Module<SimpleTensor, SimpleTensor>> Module<SimpleTensor, SimpleTensor> for Sequential<L> {
     fn forward(&self, mut x: SimpleTensor) -> SimpleTensor {
         for lyr in &self.layers {
             x = lyr.forward(x);
@@ -485,14 +459,11 @@ implement Module<SimpleTensor, SimpleTensor> for Sequential {
         x
     }
 
-    // Collect parameters from every contained layer. Mirrors the composite
-    // `parameters()` idiom used by nn.vr's FeedForward / TransformerBlock, so
-    // Sequential is a first-class trainable Module (the stripped forward-only
-    // protocol it used to implement could not expose parameters at all).
+    // Collect the tensor references exposed by each layer in forward order.
     fn parameters(&self) -> List<&DynTensor<Float>> {
         let mut params: List<&DynTensor<Float>> = List.new();
         for lyr in &self.layers {
-            params.extend(lyr.parameters());
+            params = params.concat(lyr.parameters());
         }
         params
     }
@@ -500,17 +471,17 @@ implement Module<SimpleTensor, SimpleTensor> for Sequential {
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
         let mut params: List<&mut DynTensor<Float>> = List.new();
         for lyr in &mut self.layers {
-            params.extend(lyr.parameters_mut());
+            params = params.concat(lyr.parameters_mut());
         }
         params
     }
 }
 
-implement Parameterized for Sequential {
+implement<L: Parameterized> Parameterized for Sequential<L> {
     fn params(&self) -> List<&Parameter> {
         let mut params: List<&Parameter> = List.new();
         for lyr in &self.layers {
-            params.extend(lyr.params());
+            params = params.concat(lyr.params());
         }
         params
     }
@@ -518,7 +489,7 @@ implement Parameterized for Sequential {
     fn params_mut(&mut self) -> List<&mut Parameter> {
         let mut params: List<&mut Parameter> = List.new();
         for lyr in &mut self.layers {
-            params.extend(lyr.params_mut());
+            params = params.concat(lyr.params_mut());
         }
         params
     }
@@ -537,14 +508,19 @@ implement Parameterized for Sequential {
 // info(&x); // SimpleTensor[3, 4] dtype=F64 device=CPU mean=0.12 std=0.98
 // ```
 public fn info(a: &SimpleTensor) {
-    let shape_str = a.shape().iter()
-        .map(|d| d.to_string())
-        .join(", ");
-
+    let mut shape_str = Text.new();
+    for axis in 0..a.rank() {
+        if axis > 0 { shape_str.push_str(&", "); }
+        shape_str.push_str(&f"{a.dim(axis)}");
+    }
+    let placement = match a.device() {
+        Device.CPU => "CPU",
+        Device.GPU(index) => f"GPU({index})",
+    };
+    let dtype = a.dtype().name();
     let mean_val = mean(a);
     let std_val = std_dev(a);
-
-    print(f"SimpleTensor[{shape_str}] dtype={a.dtype()} device={a.device()} mean={mean_val:.4} std={std_val:.4}");
+    print(f"SimpleTensor[{shape_str}] dtype={dtype} device={placement} mean={mean_val:.4} std={std_val:.4}");
 }
 
 // =============================================================================
