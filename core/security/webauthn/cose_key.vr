@@ -51,7 +51,7 @@
 )
 module core.security.webauthn.cose_key;
 
-mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
+mount base.{Result, Ok, Err, Maybe, Some, None, Text};
 mount collections.{List, Map};
 mount core.encoding.cbor.{
     CborValue, decode, encode, from_signed,

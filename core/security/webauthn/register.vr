@@ -57,31 +57,23 @@
 )
 module core.security.webauthn.register;
 
-mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
+mount base.{Result, Ok, Err, Maybe, Some, None, Text};
 mount collections.{List, Set};
-mount core.encoding.json.{JsonValue, JsonMap, decode};
-mount core.encoding.base64.{decode_url_no_pad as b64url_decode};
-mount core.encoding.cbor.{CborValue, decode};
-mount core.hash.crypto.sha256.{Sha256, digest};
+mount core.encoding.cbor.{CborValue, decode as decode_cbor};
 mount core.security.webauthn.types.{
-    AuthenticatorAttestationResponse, AttestationObject, AttestationFormat,
-    AuthenticatorData, AttestedCredentialData, ClientDataType,
-    CollectedClientData, TokenBindingStatus, VerifiedCredential,
+    AuthenticatorAttestationResponse, AttestationObject, ClientDataType,
+    CollectedClientData, VerifiedCredential,
     UserVerificationRequirement, AttestationConveyance,
     PubKeyCredParam, RpEntity, UserEntity, CredentialDescriptor,
-    WebAuthnError, alg_supported,
-    attestation_format_from_text, client_data_type_from_text,
-    parse_flags, CHALLENGE_MIN_BYTES, CHALLENGE_MAX_BYTES,
+    WebAuthnError, attestation_format_from_text, same_bytes, CHALLENGE_MIN_BYTES, CHALLENGE_MAX_BYTES,
 };
 mount core.security.webauthn.cose_key.{
-    CredentialPublicKey, decode_cose_key_value, encode_cose_key, alg_of,
+    decode_cose_key_value, encode_cose_key, alg_of,
 };
 mount core.security.webauthn.authenticator_data.{
     parse_authenticator_data, hash_rp_id,
 };
-mount core.security.webauthn.attestation.{
-    verify_attestation, VerifiedAttestation, AttestationType,
-};
+mount core.security.webauthn.attestation.verify_attestation;
 
 // =============================================================================
 // Inputs (server-side state)
@@ -90,16 +82,16 @@ mount core.security.webauthn.attestation.{
 @derive(Clone, Debug)
 pub type RegistrationOptions is {
     /// Random server-generated challenge (16-1024 bytes).
-    challenge:                List<Byte>,
-    rp:                        RpEntity,
-    user:                      UserEntity,
+    public challenge:             List<Byte>,
+    public rp:                    RpEntity,
+    public user:                  UserEntity,
     /// Algorithms the RP is willing to accept. Order = preference.
-    pub_key_cred_params:       List<PubKeyCredParam>,
+    public pub_key_cred_params:   List<PubKeyCredParam>,
     /// Credentials already registered by this user — prevents
     /// duplicate registration.
-    exclude_credentials:       List<CredentialDescriptor>,
-    user_verification:         UserVerificationRequirement,
-    attestation_conveyance:    AttestationConveyance,
+    public exclude_credentials:   List<CredentialDescriptor>,
+    public user_verification:     UserVerificationRequirement,
+    public attestation_conveyance: AttestationConveyance,
 };
 
 @derive(Clone, Debug)
@@ -107,12 +99,12 @@ pub type ExpectedContext is {
     /// Origins the RP accepts. Per WebAuthn §13.4.9 the origin must
     /// be in the RP's allow-list AND the RP's effective domain must
     /// be a registrable suffix of the origin's host.
-    origins:        List<Text>,
+    public origins:         List<Text>,
     /// RP ID — typically the registrable domain (e.g.,
     /// "example.com"). `authData.rpIdHash` MUST equal SHA-256(rpId).
-    rp_id:          Text,
+    public rp_id:           Text,
     /// AAGUIDs the RP is willing to accept. Empty = any.
-    allowed_aaguids: Set<List<Byte>>,
+    public allowed_aaguids: Set<List<Byte>>,
 };
 
 // =============================================================================
@@ -132,20 +124,9 @@ pub fn verify_registration(
     }
 
     // 1. Decode + validate clientDataJSON.
-    let client_data = parse_client_data(&response.client_data_json)?;
-    if !(client_data.type_ is ClientDataType.Create) {
-        return Result.Err(WebAuthnError.InvalidClientDataType {
-            expected: ClientDataType.Create,
-            found:    client_data.type_.clone(),
-        });
-    }
-    if !bytes_eq(&client_data.challenge, &options.challenge) {
-        return Result.Err(WebAuthnError.ChallengeMismatch);
-    }
-    check_origin(&client_data.origin, &expected.origins)?;
-
-    // 2. Compute clientDataHash.
-    let client_data_hash = hash.crypto.sha256.digest(response.client_data_json.as_slice());
+    let client_data_hash = CollectedClientData.verified_hash(
+        response.client_data_json.as_slice(), ClientDataType.Create, &options.challenge, &expected.origins,
+    )?;
 
     // 3. Decode attestationObject CBOR.
     let att_obj = parse_attestation_object(&response.attestation_object)?;
@@ -160,7 +141,7 @@ pub fn verify_registration(
     let expected_rp_id_hash = hash_rp_id(&expected.rp_id);
     let mut i: Int = 0;
     while i < 32 {
-        if auth_data.rp_id_hash[i] != expected_rp_id_hash[i] {
+        if auth_data.relying_party_hash()[i] != expected_rp_id_hash[i] {
             return Result.Err(WebAuthnError.RpIdHashMismatch);
         }
         i = i + 1;
@@ -182,14 +163,14 @@ pub fn verify_registration(
     }
 
     // AT flag must be set during registration.
-    let acd = match &auth_data.attested_credential_data {
+    let acd = match auth_data.attested_credential() {
         Maybe.Some(a) => a.clone(),
         Maybe.None    => return Result.Err(WebAuthnError.InvalidAttestation(
             "registration response missing attested credential data".to_text())),
     };
 
     // 8. COSE_Key + alg allow-list.
-    let cred_pk = decode_cose_key_value(&acd.credential_public_key)?;
+    let cred_pk = decode_cose_key_value(acd.key_value())?;
     let chosen_alg = alg_of(&cred_pk);
     if !rp_allows_alg(&options.pub_key_cred_params, chosen_alg) {
         return Result.Err(WebAuthnError.UnsupportedAlgorithm(chosen_alg));
@@ -198,7 +179,7 @@ pub fn verify_registration(
     // AAGUID allow-list (when set).
     if !expected.allowed_aaguids.is_empty() {
         let aaguid_list = aaguid_to_list(&acd.aaguid);
-        if !expected.allowed_aaguids.contains(&aaguid_list) {
+        if !expected.allowed_aaguids.contains(aaguid_list) {
             return Result.Err(WebAuthnError.InvalidAttestation(
                 "AAGUID not in allow-list".to_text()));
         }
@@ -234,56 +215,11 @@ pub fn verify_registration(
 }
 
 // =============================================================================
-// clientData parsing
-// =============================================================================
-
-fn parse_client_data(json_bytes: &List<Byte>) -> Result<CollectedClientData, WebAuthnError> {
-    let value = encoding.json.decode(json_bytes.as_slice())
-        .map_err(|e| WebAuthnError.InvalidJson(f"{e}"))?;
-    let obj = value.as_object()
-        .ok_or_else(|| WebAuthnError.InvalidJson("clientData not an object".to_text()))?;
-    let type_text = obj.get("type").and_then(|v| v.as_string())
-        .ok_or_else(|| WebAuthnError.InvalidJson("clientData.type missing".to_text()))?;
-    let challenge_b64 = obj.get("challenge").and_then(|v| v.as_string())
-        .ok_or_else(|| WebAuthnError.InvalidJson("clientData.challenge missing".to_text()))?;
-    let origin = obj.get("origin").and_then(|v| v.as_string())
-        .ok_or_else(|| WebAuthnError.InvalidJson("clientData.origin missing".to_text()))?;
-    let cross_origin = obj.get("crossOrigin").and_then(|v| v.as_bool()).unwrap_or(false);
-    let token_binding = match obj.get("tokenBinding").and_then(|v| v.as_object()) {
-        Maybe.Some(tb) => Maybe.Some(parse_token_binding(tb)?),
-        Maybe.None     => Maybe.None,
-    };
-    let challenge = b64url_decode(&challenge_b64)
-        .map_err(|e| WebAuthnError.InvalidJson(f"challenge b64url: {e}"))?;
-    Result.Ok(CollectedClientData {
-        type_:         client_data_type_from_text(&type_text),
-        challenge,
-        origin,
-        cross_origin,
-        token_binding,
-    })
-}
-
-fn parse_token_binding(obj: &JsonMap) -> Result<TokenBindingStatus, WebAuthnError> {
-    let status = obj.get("status").and_then(|v| v.as_string())
-        .ok_or_else(|| WebAuthnError.InvalidJson("tokenBinding.status missing".to_text()))?;
-    Result.Ok(match status.as_str() {
-        "present" => {
-            let id = obj.get("id").and_then(|v| v.as_string()).unwrap_or_else(|| "".to_text());
-            TokenBindingStatus.Present(id)
-        }
-        "supported"     => TokenBindingStatus.Supported,
-        "not-supported" => TokenBindingStatus.NotSupported,
-        other           => TokenBindingStatus.Unknown(other.to_text()),
-    })
-}
-
-// =============================================================================
 // attestationObject parsing
 // =============================================================================
 
 fn parse_attestation_object(bytes: &List<Byte>) -> Result<AttestationObject, WebAuthnError> {
-    let value = encoding.cbor.decode(bytes.as_slice())
+    let value = decode_cbor(bytes.as_slice())
         .map_err(|e| WebAuthnError.InvalidCbor(f"attestationObject: {e}"))?;
     let map = value.as_map()
         .ok_or_else(|| WebAuthnError.InvalidCbor("attestationObject not a map".to_text()))?;
@@ -308,7 +244,7 @@ fn get_text_keyed_text(map: &List<(CborValue, CborValue)>, key: &Text) -> Maybe<
     while i < map.len() {
         let (k, v) = &map[i];
         if let Maybe.Some(s) = k.as_text() {
-            if s == key { return v.as_text().map(|t| t.clone()); }
+            if &s == key { return v.as_text(); }
         }
         i = i + 1;
     }
@@ -320,7 +256,7 @@ fn get_text_keyed_bytes(map: &List<(CborValue, CborValue)>, key: &Text) -> Maybe
     while i < map.len() {
         let (k, v) = &map[i];
         if let Maybe.Some(s) = k.as_text() {
-            if s == key { return v.as_bytes().map(|b| b.clone()); }
+            if &s == key { return v.as_bytes(); }
         }
         i = i + 1;
     }
@@ -332,7 +268,7 @@ fn get_text_keyed_value(map: &List<(CborValue, CborValue)>, key: &Text) -> Maybe
     while i < map.len() {
         let (k, v) = &map[i];
         if let Maybe.Some(s) = k.as_text() {
-            if s == key { return Maybe.Some(v.clone()); }
+            if &s == key { return Maybe.Some(v.clone()); }
         }
         i = i + 1;
     }
@@ -343,50 +279,12 @@ fn get_text_keyed_value(map: &List<(CborValue, CborValue)>, key: &Text) -> Maybe
 // Origin + algorithm + AAGUID checks
 // =============================================================================
 
-fn join_origins(allowed: &List<Text>) -> Text {
-    let mut out: Text = "[".to_text();
-    let mut i: Int = 0;
-    while i < allowed.len() {
-        if i > 0 { out = out + ", "; }
-        out = out + allowed[i].as_str();
-        i = i + 1;
-    }
-    out + "]"
-}
-
-fn check_origin(found: &Text, allowed: &List<Text>) -> Result<(), WebAuthnError> {
-    // Per WebAuthn §13.4.9: the origin must be in the RP's allow-list.
-    // Additionally, only `https://` (or `http://localhost*` for dev)
-    // is acceptable.
-    if !found.starts_with("https://") && !is_localhost_http(found) {
-        return Result.Err(WebAuthnError.OriginScheme(found.clone()));
-    }
-    let mut i: Int = 0;
-    while i < allowed.len() {
-        if &allowed[i] == found { return Result.Ok(()); }
-        i = i + 1;
-    }
-    Result.Err(WebAuthnError.OriginMismatch {
-        expected: join_origins(allowed),
-        found:    found.clone(),
-    })
-}
-
-fn is_localhost_http(origin: &Text) -> Bool {
-    if !origin.starts_with("http://") { return false; }
-    let after_scheme = origin.substring(7, origin.len());
-    after_scheme.starts_with("localhost") || after_scheme.starts_with("127.0.0.1")
-}
-
 fn rp_allows_alg(params: &List<PubKeyCredParam>, alg: Int) -> Bool {
     let mut i: Int = 0;
     while i < params.len() {
         if params[i].cose_alg == alg { return true; }
         i = i + 1;
     }
-    // Empty params list = accept any supported algorithm (defensive
-    // default for callers using `[].into()`).
-    if params.is_empty() { return alg_supported(alg); }
     false
 }
 
@@ -400,20 +298,10 @@ fn aaguid_to_list(aaguid: &[Byte; 16]) -> List<Byte> {
 fn cred_in_exclude_list(id: &List<Byte>, list: &List<CredentialDescriptor>) -> Bool {
     let mut i: Int = 0;
     while i < list.len() {
-        if bytes_eq(id, &list[i].credential_id) { return true; }
+        if same_bytes(id, &list[i].credential_id) { return true; }
         i = i + 1;
     }
     false
-}
-
-fn bytes_eq(a: &List<Byte>, b: &List<Byte>) -> Bool {
-    if a.len() != b.len() { return false; }
-    let mut i: Int = 0;
-    while i < a.len() {
-        if a[i] != b[i] { return false; }
-        i = i + 1;
-    }
-    true
 }
 
 // =============================================================================

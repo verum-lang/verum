@@ -61,28 +61,16 @@
 )
 module core.security.webauthn.authenticate;
 
-mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
+mount base.{Result, Ok, Err, Maybe, Some, None, Text};
 mount collections.List;
-mount core.encoding.json.{JsonValue, decode};
-mount core.encoding.base64.{decode_url_no_pad as b64url_decode};
-mount core.hash.crypto.sha256.{Sha256, digest};
-mount core.security.ecc.ed25519.{Ed25519PublicKey, Ed25519Signature, verify};
-mount core.security.ecc.p256.{P256, P256PublicKey, P256Signature};
-mount core.security.sig.rsa.{
-    RsaPublicKey as RsaVerifyKey, RsaHash,
-    verify_pkcs1_v15_prehashed, verify_pss_prehashed,
-};
 mount core.security.webauthn.types.{
     AuthenticatorAssertionResponse, ClientDataType, CollectedClientData,
-    UserVerificationRequirement, VerifiedCredential, AuthDataFlags,
+    UserVerificationRequirement, VerifiedCredential,
     WebAuthnError, CHALLENGE_MIN_BYTES, CHALLENGE_MAX_BYTES,
-    COSE_ALG_ES256, COSE_ALG_EDDSA, COSE_ALG_PS256, COSE_ALG_RS256,
-    COSE_ALG_ES384, COSE_ALG_ES512,
-    parse_flags, client_data_type_from_text,
-    CredentialDescriptor,
+    CredentialDescriptor, same_bytes,
 };
 mount core.security.webauthn.cose_key.{
-    CredentialPublicKey, decode_cose_key, alg_of,
+    decode_cose_key, verify_credential_signature,
 };
 mount core.security.webauthn.authenticator_data.{
     parse_authenticator_data, hash_rp_id,
@@ -95,18 +83,18 @@ mount core.security.webauthn.authenticator_data.{
 @derive(Clone, Debug)
 pub type AuthenticationOptions is {
     /// Random server-generated challenge (16-1024 bytes).
-    challenge:           List<Byte>,
+    public challenge:         List<Byte>,
     /// RP ID (typically the registrable domain).
-    rp_id:               Text,
+    public rp_id:             Text,
     /// Allowed credential descriptors. Empty = "discoverable" flow
     /// where any credential the user has for this RP is acceptable.
-    allow_credentials:   List<CredentialDescriptor>,
-    user_verification:   UserVerificationRequirement,
+    public allow_credentials: List<CredentialDescriptor>,
+    public user_verification: UserVerificationRequirement,
 };
 
 @derive(Clone, Debug)
 pub type ExpectedAuthContext is {
-    origins:        List<Text>,
+    public origins: List<Text>,
 };
 
 // =============================================================================
@@ -131,6 +119,11 @@ pub type AuthenticationResult is {
     /// flows where the RP looks up the user from the assertion).
     user_handle:          Maybe<List<Byte>>,
 };
+
+implement AuthenticationResult {
+    /// Signature counter to persist after a successful assertion.
+    pub fn signature_counter(&self) -> Int { self.new_sign_count }
+}
 
 // =============================================================================
 // Public API
@@ -164,20 +157,9 @@ pub fn verify_authentication(
     }
 
     // 1. Decode + validate clientDataJSON.
-    let client_data = parse_client_data(&response.client_data_json)?;
-    if !(client_data.type_ is ClientDataType.Get) {
-        return Result.Err(WebAuthnError.InvalidClientDataType {
-            expected: ClientDataType.Get,
-            found:    client_data.type_.clone(),
-        });
-    }
-    if !bytes_eq(&client_data.challenge, &options.challenge) {
-        return Result.Err(WebAuthnError.ChallengeMismatch);
-    }
-    check_origin(&client_data.origin, &expected.origins)?;
-
-    // 2. clientDataHash.
-    let client_data_hash = hash.crypto.sha256.digest(response.client_data_json.as_slice());
+    let client_data_hash = CollectedClientData.verified_hash(
+        response.client_data_json.as_slice(), ClientDataType.Get, &options.challenge, &expected.origins,
+    )?;
 
     // 3. Parse authData.
     let auth_data = parse_authenticator_data(response.authenticator_data.as_slice())?;
@@ -186,7 +168,7 @@ pub fn verify_authentication(
     let expected_rp_id_hash = hash_rp_id(&options.rp_id);
     let mut i: Int = 0;
     while i < 32 {
-        if auth_data.rp_id_hash[i] != expected_rp_id_hash[i] {
+        if auth_data.relying_party_hash()[i] != expected_rp_id_hash[i] {
             return Result.Err(WebAuthnError.RpIdHashMismatch);
         }
         i = i + 1;
@@ -224,7 +206,7 @@ pub fn verify_authentication(
 
     // 8. Signature verification with stored public key.
     let cred_pk = decode_cose_key(stored.public_key_cose.as_slice())?;
-    verify_signature(&cred_pk, &sig_data, &response.signature)?;
+    verify_credential_signature(&cred_pk, &sig_data, &response.signature)?;
 
     // 9. signCount monotonicity.
     let presented = auth_data.sign_count;
@@ -251,139 +233,16 @@ pub fn verify_authentication(
 }
 
 // =============================================================================
-// Signature verification dispatch
-// =============================================================================
-
-fn verify_signature(
-    pk:    &CredentialPublicKey,
-    msg:   &List<Byte>,
-    sig:   &List<Byte>,
-) -> Result<(), WebAuthnError> {
-    match pk {
-        CredentialPublicKey.Ed25519 { x } => {
-            if sig.len() != 64 || x.len() != 32 {
-                return Result.Err(WebAuthnError.InvalidSignature);
-            }
-            let mut pk_arr: Ed25519PublicKey = [0_u8; 32];
-            let mut k: Int = 0;
-            while k < 32 { pk_arr[k] = x[k]; k = k + 1; }
-            let mut sig_arr: Ed25519Signature = [0_u8; 64];
-            let mut m: Int = 0;
-            while m < 64 { sig_arr[m] = sig[m]; m = m + 1; }
-            security.ecc.ed25519.verify(&pk_arr, msg.as_slice(), &sig_arr)
-                .map_err(|_| WebAuthnError.InvalidSignature)
-        }
-        CredentialPublicKey.EcdsaP256 { x, y } => {
-            if x.len() != 32 || y.len() != 32 {
-                return Result.Err(WebAuthnError.InvalidSignature);
-            }
-            let mut uncompressed: List<Byte> = List.with_capacity(65);
-            uncompressed.push(0x04);
-            let mut i: Int = 0;
-            while i < 32 { uncompressed.push(x[i]); i = i + 1; }
-            let mut j: Int = 0;
-            while j < 32 { uncompressed.push(y[j]); j = j + 1; }
-            let p_pk = P256.public_key_from_bytes(uncompressed.as_slice())
-                .map_err(|_| WebAuthnError.InvalidSignature)?;
-            let p_sig = P256.signature_from_der(sig.as_slice())
-                .map_err(|_| WebAuthnError.InvalidSignature)?;
-            let digest = Sha256.digest(msg.as_slice());
-            P256.verify_prehashed(&p_pk, &digest, &p_sig)
-                .map_err(|_| WebAuthnError.InvalidSignature)
-        }
-        CredentialPublicKey.Rsa { n, e, alg } => {
-            let vk = RsaVerifyKey { n: n.clone(), e: e.clone() };
-            let digest = Sha256.digest(msg.as_slice()).to_list();
-            let res = match *alg {
-                COSE_ALG_RS256 => verify_pkcs1_v15_prehashed(&vk, RsaHash.Sha256_, &digest, sig.as_slice()),
-                COSE_ALG_PS256 => verify_pss_prehashed(&vk, RsaHash.Sha256_, &digest, sig.as_slice()),
-                _              => return Result.Err(WebAuthnError.UnsupportedAlgorithm(*alg)),
-            };
-            res.map_err(|_| WebAuthnError.InvalidSignature)
-        }
-        _ => Result.Err(WebAuthnError.UnsupportedAlgorithm(alg_of(pk))),
-    }
-}
-
-// =============================================================================
 // Helpers
 // =============================================================================
-
-fn parse_client_data(json_bytes: &List<Byte>) -> Result<CollectedClientData, WebAuthnError> {
-    // Same shape as register.vr's parser, intentionally duplicated
-    // here to keep this module self-contained and free of cyclic
-    // imports through register.vr.
-    let value = encoding.json.decode(json_bytes.as_slice())
-        .map_err(|e| WebAuthnError.InvalidJson(f"{e}"))?;
-    let obj = value.as_object()
-        .ok_or_else(|| WebAuthnError.InvalidJson("clientData not an object".to_text()))?;
-    let type_text = obj.get("type").and_then(|v| v.as_string())
-        .ok_or_else(|| WebAuthnError.InvalidJson("clientData.type missing".to_text()))?;
-    let challenge_b64 = obj.get("challenge").and_then(|v| v.as_string())
-        .ok_or_else(|| WebAuthnError.InvalidJson("clientData.challenge missing".to_text()))?;
-    let origin = obj.get("origin").and_then(|v| v.as_string())
-        .ok_or_else(|| WebAuthnError.InvalidJson("clientData.origin missing".to_text()))?;
-    let cross_origin = obj.get("crossOrigin").and_then(|v| v.as_bool()).unwrap_or(false);
-    let challenge = b64url_decode(&challenge_b64)
-        .map_err(|e| WebAuthnError.InvalidJson(f"challenge b64url: {e}"))?;
-    Result.Ok(CollectedClientData {
-        type_:         client_data_type_from_text(&type_text),
-        challenge,
-        origin,
-        cross_origin,
-        token_binding: Maybe.None,
-    })
-}
-
-fn join_origins(allowed: &List<Text>) -> Text {
-    let mut out: Text = "[".to_text();
-    let mut i: Int = 0;
-    while i < allowed.len() {
-        if i > 0 { out = out + ", "; }
-        out = out + allowed[i].as_str();
-        i = i + 1;
-    }
-    out + "]"
-}
-
-fn check_origin(found: &Text, allowed: &List<Text>) -> Result<(), WebAuthnError> {
-    if !found.starts_with("https://") && !is_localhost_http(found) {
-        return Result.Err(WebAuthnError.OriginScheme(found.clone()));
-    }
-    let mut i: Int = 0;
-    while i < allowed.len() {
-        if &allowed[i] == found { return Result.Ok(()); }
-        i = i + 1;
-    }
-    Result.Err(WebAuthnError.OriginMismatch {
-        expected: join_origins(allowed),
-        found:    found.clone(),
-    })
-}
-
-fn is_localhost_http(origin: &Text) -> Bool {
-    if !origin.starts_with("http://") { return false; }
-    let after_scheme = origin.substring(7, origin.len());
-    after_scheme.starts_with("localhost") || after_scheme.starts_with("127.0.0.1")
-}
 
 fn cred_in_allow_list(id: &List<Byte>, list: &List<CredentialDescriptor>) -> Bool {
     let mut i: Int = 0;
     while i < list.len() {
-        if bytes_eq(id, &list[i].credential_id) { return true; }
+        if same_bytes(id, &list[i].credential_id) { return true; }
         i = i + 1;
     }
     false
-}
-
-fn bytes_eq(a: &List<Byte>, b: &List<Byte>) -> Bool {
-    if a.len() != b.len() { return false; }
-    let mut i: Int = 0;
-    while i < a.len() {
-        if a[i] != b[i] { return false; }
-        i = i + 1;
-    }
-    true
 }
 
 // =============================================================================
