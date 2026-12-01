@@ -1,0 +1,10 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E613
+// @expected-error-count: 1
+// @tags: math, tensor, contexts
+
+module simple_missing_device;
+mount core.math.simple.{SimpleTensor, zeros};
+fn make(shape: &[USize]) -> SimpleTensor { zeros(shape) }
