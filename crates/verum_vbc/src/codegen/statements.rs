@@ -372,7 +372,7 @@ impl VbcCodegen {
         &self, init: &verum_ast::Expr, reg: Reg, ty: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<bool> {
         use verum_ast::{ExprKind, UnOp};
-        if self.is_declared_unit_constructor_value(Self::normalized_place(init)) {
+        if self.is_produced_member_value(init, ty) {
             return Ok(false);
         }
         match &Self::normalized_place(init).kind {

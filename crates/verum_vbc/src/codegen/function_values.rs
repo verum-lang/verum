@@ -22,7 +22,82 @@ pub(super) struct StaticMethodValue {
     pub(super) signature: TypeRef,
 }
 
+pub(super) struct BoundMethodValue {
+    pub(super) signature: TypeRef,
+    pub(super) receiver: TypeRef,
+    pub(super) mutable_receiver: bool,
+    pub(super) target: verum_ast::expr::ResolvedCallTarget,
+}
+
+impl BoundMethodValue {
+    pub(super) fn needs_local_cell(&self) -> bool {
+        self.mutable_receiver && !matches!(self.receiver, TypeRef::Reference { .. })
+    }
+}
+
 impl VbcCodegen {
+    pub(super) fn is_produced_member_value(&self, expr: &Expr, expected: Option<&TypeRef>) -> bool {
+        let expr = Self::normalized_place(expr);
+        self.is_declared_unit_constructor_value(expr)
+            || matches!(&expr.kind, ExprKind::Field { expr: base, field }
+                if self.bound_method_value(base, field.as_str(), expected).is_ok_and(|value| value.is_some()))
+    }
+
+    /// Binding an instance keeps a concrete declaration for the captured value
+    /// and removes precisely the implicit receiver from its callable signature.
+    pub(super) fn bound_method_value(
+        &self, base: &Expr, field: &str, expected: Option<&TypeRef>,
+    ) -> CodegenResult<Option<BoundMethodValue>> {
+        if self.declaration_property_operand(base).is_some() { return Ok(None); }
+        let Some(capture) = self.projection_operand_declaration(base) else { return Ok(None); };
+        let owner = crate::receiver_methods::pointee(&capture);
+        let Some(descriptor) = owner.base_type_id().and_then(|id| self.type_by_id(id)) else { return Ok(None); };
+        if descriptor.fields.iter().any(|member|
+            self.ctx.strings.get(member.name.0 as usize).is_some_and(|name| name == field)) {
+            return Ok(None);
+        }
+        let Some(name) = self.type_declaration_identity(descriptor) else { return Ok(None); };
+        let Some(family) = self.registered_receiver_method(&name, field) else { return Ok(None); };
+        let invalid = || CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+            format!("cannot bind instance method `{family}` to the declared receiver and callable type")), base.span);
+        if matches!(expected, Some(TypeRef::Rank2Function { .. })) { return Err(invalid()); }
+        let expected = expected.filter(|ty| matches!(ty, TypeRef::Function { .. } | TypeRef::Rank2Function { .. }));
+        let mut selected = None;
+        let mut found_member = false;
+        for function in self.receiver_implementations(&family) {
+            let Some(descriptor) = self.declared_callable_descriptors.get(&function.id) else { continue; };
+            let Some(declaration) = &descriptor.source_signature else { continue; };
+            if !declaration.is_method() || declaration.name.as_str() != field { continue; }
+            found_member = true;
+            let Some(TypeRef::Function { is_async, params, return_type, contexts }) = &function.callable_signature else { continue; };
+            let Some((self_formal, ordinary)) = params.split_first() else { continue; };
+            let mut bindings = crate::mono::TypeSubstitution::empty();
+            if !self.bind_source_declaration(crate::receiver_methods::pointee(self_formal), owner, &mut bindings) { continue; }
+            let signature = TypeRef::Function {
+                is_async: *is_async, params: ordinary.to_vec(), return_type: return_type.clone(), contexts: contexts.clone(),
+            };
+            if let Some(TypeRef::Function { is_async: expected_async, params: inputs, return_type: output, contexts: required }) = expected {
+                if (*is_async && !expected_async) || ordinary.len() != inputs.len() || contexts != required
+                    || !ordinary.iter().zip(inputs).all(|(param, actual)| self.bind_source_declaration(param, actual, &mut bindings))
+                    || !self.bind_source_declaration(return_type, output, &mut bindings) { continue; }
+            }
+            if function.type_param_ids.iter().any(|param| bindings.get(*param).is_none()) { continue; }
+            let signature = bindings.apply(&signature).map_err(|_| invalid())?;
+            let origin = descriptor.origin_module.and_then(|id| self.ctx.strings.get(id.0 as usize)).cloned();
+            let source = origin.map(|origin| (origin.into(), declaration.span));
+            let target = verum_ast::expr::ResolvedCallTarget::StaticCall {
+                qualified_name: family.as_str().into(), source_method: source,
+                type_prefix_receiver: false, resolver_pinned: false,
+            };
+            if selected.is_some() { return Err(invalid()); }
+            let mutable_receiver = matches!(self_formal, TypeRef::Reference { mutability: crate::types::Mutability::Mutable, .. });
+            selected = Some(BoundMethodValue { signature, receiver: capture.clone(), mutable_receiver, target });
+        }
+        if selected.is_none() && found_member { return Err(invalid()); }
+        Ok(selected)
+    }
+
+
     /// A type-qualified method value keeps the implementation's binders,
     /// including those absent from the callback's argument and result types.
     pub(super) fn static_method_value(

@@ -1608,7 +1608,12 @@ impl VbcCodegen {
                         self.ctx.current_function.as_deref().unwrap_or("?")
                     );
                 }
-                self.compile_field_access(base, &field.name)
+                let expected = self.result_declaration(expr.span, demand);
+                if let Some(selected) = self.bound_method_value(base, field.as_str(), expected.as_ref())? {
+                    self.compile_bound_method_value(base, field, selected)
+                } else {
+                    self.compile_field_access(base, &field.name)
+                }
             }
             ExprKind::TupleIndex { expr: base, index } => self.compile_tuple_index(base, *index),
             ExprKind::Index { expr: base, index } => self.compile_index(base, index),
@@ -18685,6 +18690,18 @@ impl VbcCodegen {
         cell
     }
 
+    fn capture_closure_binding(
+        &mut self, name: &str,
+    ) -> Option<(Reg, bool, Option<crate::types::TypeRef>)> {
+        let binding = self.ctx.lookup_var(name)?;
+        let (source, mutable, boxed) = (binding.reg, binding.is_mutable, binding.is_cell);
+        // The declaration describes the captured contents even after a mutable
+        // binding moves to a shared cell.
+        let declaration = self.ctx.registers.value_uses.captured_declaration(binding);
+        let capture = if mutable && !boxed { self.box_mutable_capture(name, source) } else { source };
+        Some((capture, mutable, declaration))
+    }
+
     fn scan_expr_for_mutable_captures(&mut self, expr: &Expr) {
         use verum_ast::ExprKind;
         match &expr.kind {
@@ -18707,6 +18724,16 @@ impl VbcCodegen {
                         self.box_mutable_capture(var_name, source);
                     }
                 }
+            }
+            ExprKind::Field { expr: base, field } => {
+                if let Some(name) = Self::named_place_binding(base)
+                    && self.ctx.lookup_var(name).is_some_and(|binding| binding.is_mutable && !binding.is_cell)
+                    && self.bound_method_value(base, field.as_str(), None).is_ok_and(|value|
+                        value.is_some_and(|method| method.needs_local_cell()))
+                {
+                    self.capture_closure_binding(name);
+                }
+                self.scan_expr_for_mutable_captures(base);
             }
             // Recurse into sub-expressions that might contain closures
             ExprKind::Block(block) => {
@@ -23880,6 +23907,54 @@ impl VbcCodegen {
             current_type = target.clone();
         }
         (current_reg, Some(current_type))
+    }
+
+    fn compile_bound_method_value(
+        &mut self, base: &Expr, field: &verum_ast::Ident, selected: super::function_values::BoundMethodValue,
+    ) -> CodegenResult<Option<Reg>> {
+        let needs_cell = selected.needs_local_cell();
+        if needs_cell && !crate::drop_plan::has_trivial_cleanup(&selected.receiver) {
+            return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                "binding this mutable receiver requires an owning capture cell; bind an explicit mutable reference".into()
+            ), base.span));
+        }
+        let crate::types::TypeRef::Function { is_async, params, return_type, .. } = selected.signature else {
+            return Err(CodegenError::internal("bound method has no callable declaration"));
+        };
+        let capture_name = "$bound_receiver";
+        let cell = Self::named_place_binding(base)
+            .filter(|name| needs_cell && self.ctx.lookup_var(name).is_some_and(|binding| binding.is_mutable))
+            .and_then(|name| self.capture_closure_binding(name))
+            .map(|(register, _, _)| register);
+        let receiver = match cell {
+            Some(cell) => cell,
+            None => self.compile_expr(base)?.or_internal("bound method receiver has no value")?,
+        };
+        let parameters: Vec<String> = (0..params.len()).map(|slot| format!("$bound_arg{slot}")).collect();
+        let expression = |name: &str| Expr::ident(verum_ast::Ident::new(name, field.span));
+        let mut call = Expr::new(ExprKind::MethodCall {
+            receiver: Box::new(expression(capture_name)), method: field.clone(), type_args: Default::default(),
+            args: parameters.iter().map(|name| expression(name)).collect(),
+        }, field.span);
+        call.set_resolved_call_target(selected.target);
+        let captured = selected.receiver;
+        let types = [Some(captured.clone())];
+        let names = params.iter().map(|ty| self.declaration_type_name(ty, 0)).collect::<Vec<_>>();
+        let declarations = params.into_iter().map(Some).collect::<Vec<_>>();
+        let lexical = self.current_callable_param_ids()?;
+        let id = self.compile_closure_body_with_patterns(
+            &lexical, &[(capture_name.into(), cell.is_some())], &types, &parameters, &names, &declarations,
+            &[], &call, None, None, Some(*return_type), true, is_async,
+        )?;
+        let dst = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::NewClosure {
+            dst, func_id: id, lexical_types: lexical.into_iter().map(crate::types::TypeRef::Generic).collect(),
+            captures: vec![receiver], capture_types: Some(types.into()), owns_captures: cell.is_none(),
+        });
+        if cell.is_none() {
+            self.retire_observed_operand(base, receiver, Some(&captured));
+        }
+        Ok(Some(dst))
     }
 
     fn compile_field_access(&mut self, base: &Expr, field: &str) -> CodegenResult<Option<Reg>> {
@@ -32103,21 +32178,10 @@ impl VbcCodegen {
         let mut captures_with_mut: Vec<(String, bool)> = Vec::with_capacity(free_vars.len());
         let mut capture_types = Vec::with_capacity(free_vars.len());
         for var_name in &free_vars {
-            if let Some(info) = self.ctx.lookup_var(var_name) {
-                let is_mut = info.is_mutable;
-                let var_reg = info.reg;
-                let already_cell = info.is_cell;
-                // Snapshot the declaration before mutable-cell boxing. The
-                // cell representation must not turn owned data into a borrow.
-                capture_types.push(self.ctx.registers.value_uses.captured_declaration(info));
-
-                let capture = if is_mut && !already_cell {
-                    self.box_mutable_capture(var_name, var_reg)
-                } else {
-                    var_reg
-                };
-                capture_regs.push(capture);
-                captures_with_mut.push((var_name.to_string(), is_mut));
+            if let Some((register, mutable, declaration)) = self.capture_closure_binding(var_name) {
+                capture_regs.push(register);
+                captures_with_mut.push((var_name.to_string(), mutable));
+                capture_types.push(declaration);
             }
             // If variable not found, it's a builtin/global - don't add as capture
         }
