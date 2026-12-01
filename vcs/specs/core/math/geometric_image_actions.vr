@@ -1,0 +1,41 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, composition, simplicial
+
+module geometric_image_actions;
+mount core.math.infinity_topos.{id_geometric, compose_geometric};
+mount core.math.infinity_category.{FunctorAction, compose_functors};
+mount core.math.examples.PointSimplicialSet;
+mount core.math.simplicial.{Simplex, simplex_zero, simplex_one, simplex_two, simplex_vertex_count};
+
+fn probe_images() -> Int {
+    let first = id_geometric<PointSimplicialSet>();
+    let second = id_geometric<PointSimplicialSet>();
+    let composed = compose_geometric(first, second);
+    let input = simplex_two();
+    let direct = composed.apply_direct_image(&input);
+    let inverse = composed.apply_inverse_image(&direct);
+    if direct.dimension() == 2 && inverse.dimension() == 2 && simplex_vertex_count(&inverse) == 3 { 1 } else { 0 }
+}
+
+fn change01(s: &Simplex) -> Simplex {
+    if s.dimension() == 0 { simplex_one() } else { simplex_zero() }
+}
+fn change12(s: &Simplex) -> Simplex {
+    if s.dimension() == 1 { simplex_two() } else { simplex_zero() }
+}
+
+fn probe_functor_order() -> Int {
+    let first: FunctorAction<Int, Int> = FunctorAction.from_map(change01);
+    let second: FunctorAction<Int, Int> = FunctorAction.from_map(change12);
+    let forward = compose_functors(second, first);
+    let third: FunctorAction<Int, Int> = FunctorAction.from_map(change01);
+    let fourth: FunctorAction<Int, Int> = FunctorAction.from_map(change12);
+    let reverse = compose_functors(third, fourth);
+    let input = simplex_zero();
+    if forward.apply(&input).dimension() == 2 && reverse.apply(&input).dimension() == 1 { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_images() == 1 && probe_functor_order() == 1 { 0 } else { 1 } }
