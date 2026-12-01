@@ -206,7 +206,6 @@ fn regression_path_file_name_with_trailing_separator() {
 // §D — `normalize` lexical path resolution. Gated by §A.
 // =============================================================================
 
-@ignore
 @test
 fn regression_normalize_resolves_dot_dot() {
     let p = Path.new(&Text.from("/home/user/../docs/./file.txt"));
@@ -214,7 +213,6 @@ fn regression_normalize_resolves_dot_dot() {
     assert_eq(n.to_text(), Text.from("/home/docs/file.txt"));
 }
 
-@ignore
 @test
 fn regression_normalize_preserves_root() {
     let p = Path.new(&Text.from("/"));
@@ -222,7 +220,6 @@ fn regression_normalize_preserves_root() {
     assert_eq(n.to_text(), Text.from("/"));
 }
 
-@ignore
 @test
 fn regression_normalize_empty_becomes_dot() {
     let p = Path.new(&Text.from(""));
