@@ -1322,6 +1322,20 @@ impl Default for UniverseContext {
     }
 }
 
+/// The loans an indirect write can install. A consuming operation receives
+/// these capabilities through its owned inputs, including their stored loans.
+#[derive(Clone, Copy)]
+pub(crate) enum IndirectWriteBounds<'a> {
+    Shared(&'a [crate::ty::RecordReceiver]),
+    Consumed(&'a [crate::ty::RecordReceiver]),
+}
+
+impl<'a> IndirectWriteBounds<'a> {
+    pub(crate) fn origins(self) -> &'a [crate::ty::RecordReceiver] {
+        match self { Self::Shared(origins) | Self::Consumed(origins) => origins }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum ReferenceOrigin {
     Parameter,
@@ -2145,17 +2159,17 @@ impl TypeEnv {
     /// Explicit arguments and known captures are invalidated by their actual
     /// origins separately, including payloads of copied owned arguments.
     pub(crate) fn invalidate_unknown_referent_write(
-        &mut self, span: Span, shared_bounds: Option<&[crate::ty::RecordReceiver]>,
+        &mut self, span: Span, bounds: Option<IndirectWriteBounds<'_>>,
     ) {
         let mut scope = self;
         while scope.parent.is_some() {
             for (name, place) in &mut scope.record_places {
                 if matches!(place.reference, Some(ReferenceOrigin::Parameter)) {
-                    if let Some(origins) = shared_bounds
-                        && scope.bindings.get(name).is_some_and(|scheme|
-                            matches!(scheme.ty, Type::Reference { mutable: false, .. }))
+                    if let Some(bounds) = bounds && scope.bindings.get(name).is_some_and(|scheme|
+                        matches!(scheme.ty, Type::Reference { mutable, .. }
+                            if !mutable || matches!(bounds, IndirectWriteBounds::Consumed(_))))
                     {
-                        for origin in origins {
+                        for origin in bounds.origins() {
                             if place.id != Some(origin.binding) && !place.inserted_origins.contains(origin) {
                                 place.inserted_origins.push(origin.clone());
                             }
