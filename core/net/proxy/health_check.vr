@@ -267,10 +267,9 @@ implement ActiveHealthChecker {
             // Treat an Err as a failed probe — the loop continues
             // ticking (transient network failure shouldn't kill the
             // checker).
-            let _ = self.tick(probe).await
-                .map_err(|_| {
-                    self.record_outcome(false);
-                });
+            if self.tick(probe).await is Result.Err(_) {
+                self.record_outcome(false);
+            }
             core.async.timer.sleep_ms(period_ms).await;
         }
     }
