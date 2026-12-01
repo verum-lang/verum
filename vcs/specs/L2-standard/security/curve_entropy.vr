@@ -1,0 +1,41 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+
+module curve_entropy;
+mount core.security.ecc.ed25519.Ed25519;
+mount core.security.ecc.vrf.Ecvrf;
+mount core.security.ecc.bls12_381.{Scalar, BlsError, BlsSecretKey};
+
+fn probe_scalar_bounds() -> Int {
+    let mut limit: [Byte; 32] = [1, 0, 0, 0, 255, 255, 255, 255, 254, 91, 254, 255, 2, 164, 189, 83, 5, 216, 161, 9, 8, 216, 57, 51, 72, 125, 157, 41, 83, 167, 237, 115];
+    let zero: [Byte; 32] = [0; 32];
+    if Scalar.from_bytes_le(&zero).is_err() { return 2; }
+    match Scalar.from_bytes_le(&limit) { Result.Err(BlsError.InvalidScalar) => {}, _ => return 3 }
+    limit[0] = 2;
+    if Scalar.from_bytes_le(&limit).is_ok() { return 4; }
+    limit[0] = 0;
+    let scalar = match Scalar.from_bytes_le(&limit) { Result.Ok(value) => value, _ => return 5 };
+    let restored = scalar.to_bytes_le();
+    for i in 0..32 { if restored[i] != limit[i] { return 6; } }
+    let maximum: [Byte; 32] = [255; 32];
+    if Scalar.from_bytes_le(&maximum).is_ok() { return 7; }
+    1
+}
+
+fn probe_curve_entropy() -> Int {
+    let mut changes: [Byte; 32] = [0; 32];
+    for round in 0..8 {
+        let ed = Ed25519.generate_seed();
+        let vrf = Ecvrf.generate_secret_key();
+        let random = Scalar.random().to_bytes_le();
+        if Scalar.from_bytes_le(&random).is_err() { return 2; }
+        for i in 0..32 { changes[i] = changes[i] | (ed[i] ^ vrf[i]); }
+    }
+    for i in 0..32 { if changes[i] == 0 { return 3; } }
+    let key = BlsSecretKey.generate();
+    1
+}
+
+fn main() { assert(probe_scalar_bounds() == 1); assert(probe_curve_entropy() == 1); }

@@ -119,7 +119,7 @@
     lifecycle: Lifecycle.Definition
 )
 module core.security.ecc.bls12_381;
-mount core.security.ecc.ed25519.{fill_random};
+mount core.random.secure.fill_secure_array;
 
 // =============================================================================
 // Sizes (draft-irtf-cfrg-bls-signature §3 + draft-pairing-friendly-curves §4.2.1)
@@ -147,8 +147,7 @@ public const GT_SIZE: Int = 576;
 /// canonical encoding; values ≥ r are rejected.
 public const SCALAR_SIZE: Int = 32;
 
-/// Default secret key — 32 random bytes that key-derive into 𝔽_r
-/// per draft §2.3 (HKDF-SHA-256-SHA-256-Expand).
+/// Encoded BLS secret keys occupy 32 bytes.
 public const SECRET_KEY_SIZE: Int = 32;
 
 // =============================================================================
@@ -174,8 +173,8 @@ implement BlsCipherSuite {
     /// draft-irtf-cfrg-bls-signature §4.2.3 ("ciphersuite ID").
     public fn dst(&self) -> Text {
         match self {
-            MinPk => "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_".into(),
-            MinSig => "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_".into(),
+            MinPk => "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_",
+            MinSig => "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_",
         }
     }
 
@@ -479,40 +478,50 @@ implement GTElement {
 // Scalar (𝔽_r)
 // =============================================================================
 
+// The BLS12-381 subgroup order in the canonical little-endian scalar encoding.
+const SCALAR_ORDER_LE: [Byte; 32] = [
+    0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+    0xfe, 0x5b, 0xfe, 0xff, 0x02, 0xa4, 0xbd, 0x53,
+    0x05, 0xd8, 0xa1, 0x09, 0x08, 0xd8, 0x39, 0x33,
+    0x48, 0x7d, 0x9d, 0x29, 0x53, 0xa7, 0xed, 0x73,
+];
+
+fn canonical_scalar(bytes: &[Byte; 32]) -> Bool {
+    let mut borrow: Int = 0;
+    for i in 0..32 {
+        let diff = (bytes[i] as Int) - (SCALAR_ORDER_LE[i] as Int) - borrow;
+        borrow = (diff >> 8) & 1;
+    }
+    borrow == 1
+}
+
+fn sample_scalar(nonzero: Bool) -> [Byte; 32] {
+    let mut bytes: [Byte; 32] = [0; 32];
+    loop {
+        fill_secure_array(&mut bytes);
+        bytes[31] = bytes[31] & 0x7f_u8;
+        let mut bits: Byte = 0;
+        for i in 0..32 { bits = bits | bytes[i]; }
+        if canonical_scalar(&bytes) && (!nonzero || bits != 0) { return bytes; }
+    }
+}
+
 implement Scalar {
     public fn from_bytes_le(bytes: &[Byte; 32]) -> Result<Scalar, BlsError> {
-        match @intrinsic("verum.crypto.bls12_381_scalar_decode", bytes) {
-            ScalarDecodeResult.Ok(b) => {
-                let mut out: [Byte; 32] = [0; 32];
-                let mut i: Int = 0; while i < 32 { out[i] = b[i]; i = i + 1; }
-                Ok(Scalar { bytes: out })
-            }
-            ScalarDecodeResult.OutOfRange => Err(InvalidScalar),
-        }
+        if !canonical_scalar(bytes) { return Result.Err(BlsError.InvalidScalar); }
+        Result.Ok(Scalar { bytes: *bytes })
     }
 
-    public fn to_bytes_le(&self) -> [Byte; 32] {
-        let mut out: [Byte; 32] = [0; 32];
-        let mut i: Int = 0; while i < 32 { out[i] = self.bytes[i]; i = i + 1; }
-        out
-    }
+    public fn to_bytes_le(&self) -> [Byte; 32] { self.bytes }
 
-    /// Sample a uniform scalar from the runtime CSPRNG (rejection
-    /// sampling on a 64-byte output → mod r → if biased, retry).
-    public fn random() -> Scalar {
-        let bytes: [Byte; 32] = @intrinsic("verum.crypto.bls12_381_scalar_random");
-        let mut b: [Byte; 32] = [0; 32];
-        let mut i: Int = 0; while i < 32 { b[i] = bytes[i]; i = i + 1; }
-        Scalar { bytes: b }
-    }
+    public fn random() -> Scalar { Scalar { bytes: sample_scalar(false) } }
 }
 
 // =============================================================================
 // Signature primitives — IETF draft-irtf-cfrg-bls-signature
 // =============================================================================
 
-/// Secret key — 32 random bytes that key-derive into 𝔽_r per
-/// draft §2.3 (HKDF-SHA-256(IKM, salt, info) → big-int → mod r).
+/// Secret scalar in the range 1 through r−1.
 public type BlsSecretKey is {
     bytes: [Byte; 32],
 };
@@ -544,9 +553,7 @@ public type BlsProofOfPossession is {
 implement BlsSecretKey {
     /// Sample a fresh secret key — calls into the runtime CSPRNG.
     pub fn generate() -> BlsSecretKey {
-        let mut sk: [Byte; 32] = [0; 32];
-        fill_random(&mut sk);
-        BlsSecretKey { bytes: sk }
+        BlsSecretKey { bytes: sample_scalar(true) }
     }
 
     /// Derive secret key from input keying material per IETF draft §2.3
@@ -598,7 +605,7 @@ implement BlsPublicKey {
     /// IETF draft §3.3.3 — PopVerify(PK, proof) → bool.
     public fn verify_possession(&self, proof: &BlsProofOfPossession) -> Result<(), BlsError> {
         if proof.suite != self.suite {
-            return Err(AggregateMismatch("PoP suite mismatch".into()));
+            return Err(AggregateMismatch("PoP suite mismatch"));
         }
         match @intrinsic("verum.crypto.bls12_381_pop_verify", self, proof) {
             true  => Ok(()),
@@ -615,7 +622,7 @@ implement BlsSignature {
         message: &[Byte],
     ) -> Result<(), BlsError> {
         if self.suite != public_key.suite {
-            return Err(AggregateMismatch("signature/pk suite mismatch".into()));
+            return Err(AggregateMismatch("signature/pk suite mismatch"));
         }
         match @intrinsic("verum.crypto.bls12_381_verify", public_key, message, self) {
             true  => Ok(()),
@@ -637,12 +644,12 @@ public fn aggregate_signatures(
     signatures: &List<BlsSignature>,
 ) -> Result<BlsSignature, BlsError> {
     if signatures.is_empty() {
-        return Err(AggregateMismatch("empty signature list".into()));
+        return Err(AggregateMismatch("empty signature list"));
     }
     let suite = signatures[0].suite;
     for s in signatures.iter() {
         if s.suite != suite {
-            return Err(AggregateMismatch("mixed-suite signatures".into()));
+            return Err(AggregateMismatch("mixed-suite signatures"));
         }
     }
     let bytes = @intrinsic("verum.crypto.bls12_381_aggregate_sigs", signatures);
@@ -656,12 +663,12 @@ public fn aggregate_public_keys(
     public_keys: &List<BlsPublicKey>,
 ) -> Result<BlsPublicKey, BlsError> {
     if public_keys.is_empty() {
-        return Err(AggregateMismatch("empty public-key list".into()));
+        return Err(AggregateMismatch("empty public-key list"));
     }
     let suite = public_keys[0].suite;
     for pk in public_keys.iter() {
         if pk.suite != suite {
-            return Err(AggregateMismatch("mixed-suite public keys".into()));
+            return Err(AggregateMismatch("mixed-suite public keys"));
         }
     }
     let bytes = @intrinsic("verum.crypto.bls12_381_aggregate_pks", public_keys);
@@ -677,15 +684,15 @@ public fn aggregate_verify(
     signature:   &BlsSignature,
 ) -> Result<(), BlsError> {
     if public_keys.len() != messages.len() {
-        return Err(AggregateMismatch("|pks| ≠ |msgs|".into()));
+        return Err(AggregateMismatch("|pks| ≠ |msgs|"));
     }
     if public_keys.is_empty() {
-        return Err(AggregateMismatch("empty pk list".into()));
+        return Err(AggregateMismatch("empty pk list"));
     }
     let suite = signature.suite;
     for pk in public_keys.iter() {
         if pk.suite != suite {
-            return Err(AggregateMismatch("mixed-suite public keys".into()));
+            return Err(AggregateMismatch("mixed-suite public keys"));
         }
     }
     match @intrinsic(
@@ -707,12 +714,12 @@ public fn fast_aggregate_verify(
     signature:   &BlsSignature,
 ) -> Result<(), BlsError> {
     if public_keys.is_empty() {
-        return Err(AggregateMismatch("empty pk list".into()));
+        return Err(AggregateMismatch("empty pk list"));
     }
     let suite = signature.suite;
     for pk in public_keys.iter() {
         if pk.suite != suite {
-            return Err(AggregateMismatch("mixed-suite public keys".into()));
+            return Err(AggregateMismatch("mixed-suite public keys"));
         }
     }
     match @intrinsic(
@@ -772,7 +779,7 @@ public fn threshold_combine(
     let suite = shares[0].suite;
     for s in shares.iter() {
         if s.suite != suite {
-            return Err(ThresholdRebuildFailed("mixed-suite shares".into()));
+            return Err(ThresholdRebuildFailed("mixed-suite shares"));
         }
     }
     let bytes = @intrinsic(
@@ -793,7 +800,3 @@ type G1DecodeResult is
 type G2DecodeResult is
     | Ok([Byte; 96])
     | Err(Text);
-
-type ScalarDecodeResult is
-    | Ok([Byte; 32])
-    | OutOfRange;
