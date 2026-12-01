@@ -40,7 +40,7 @@
 )
 module core.net.unix;
 
-mount io.*;
+mount core.io.{IoError, IoErrorKind, Read, Write};
 mount core.async.io_protocols.{AsyncRead, AsyncWrite};
 mount core.async.poll.{Poll};
 mount core.async.waker.{Context};
@@ -555,7 +555,8 @@ public type UnixReadFut<'a> is {
 implement<'a> Future for UnixReadFut<'a> {
     type Output = Result<Int, IoError>;
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<Int, IoError>> {
-        self.stream.poll_read(cx, self.buf)
+        let UnixReadFut { stream, buf } = self;
+        (**stream).poll_read(cx, *buf)
     }
 }
 
@@ -567,7 +568,8 @@ public type UnixWriteFut<'a> is {
 implement<'a> Future for UnixWriteFut<'a> {
     type Output = Result<Int, IoError>;
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<Int, IoError>> {
-        self.stream.poll_write(cx, self.buf)
+        let UnixWriteFut { stream, buf } = self;
+        (**stream).poll_write(cx, *buf)
     }
 }
 
@@ -703,42 +705,47 @@ type UnixAcceptFut<'a> is {
     configured: Bool,
 };
 
+// Accept owns the new descriptor only after the platform has configured it.
+fn poll_unix_accept(fd: FileDesc) -> Poll<Result<(UnixStream, Maybe<Text>), UnixError>> {
+    let mut addr_buf: [Byte; 128] = [0; 128];
+    let mut addr_len: UInt32 = 128;
+
+    @cfg(any(target_os = "linux", target_os = "windows"))
+    let r = accept4(fd, &mut addr_buf[..], &mut addr_len,
+                    SOCK_CLOEXEC | SOCK_NONBLOCK);
+    @cfg(target_os = "macos")
+    let r = sys_accept(fd, &mut addr_buf[..], &mut addr_len);
+
+    match r {
+        Result.Ok(client_fd) => {
+            @cfg(target_os = "macos")
+            if let Result.Err(error) = configure_unix_socket(client_fd, true) {
+                return Poll.Ready(Result.Err(error));
+            }
+            let peer = deserialize_unix_path(&addr_buf[..(addr_len as Int)]);
+            Poll.Ready(Result.Ok((UnixStream { fd: client_fd, peer_path: peer.clone() }, peer)))
+        }
+        Result.Err(e) if e.would_block() => Poll.Pending,
+        Result.Err(e) => Poll.Ready(Result.Err(UnixError.from_os_error(e))),
+    }
+}
+
 implement<'a> Future for UnixAcceptFut<'a> {
     type Output = Result<(UnixStream, Maybe<Text>), UnixError>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<(UnixStream, Maybe<Text>), UnixError>> {
+        let fd = self.listener.as_raw_fd();
         if !self.configured {
             @cfg(any(target_os = "linux", target_os = "windows"))
-            let setup = set_nonblocking(self.listener.fd, true).map_err(UnixError.from_os_error);
+            let setup = set_nonblocking(fd, true);
             @cfg(target_os = "macos")
-            let setup = safe_set_nonblocking(self.listener.fd, true).map_err(UnixError.from_os_error);
-            if let Result.Err(error) = setup { return Poll.Ready(Result.Err(error)); }
+            let setup = safe_set_nonblocking(fd, true);
+            if let Result.Err(error) = setup { return Poll.Ready(Result.Err(UnixError.from_os_error(error))); }
             self.configured = true;
         }
-        let mut addr_buf: [Byte; 128] = [0; 128];
-        let mut addr_len: UInt32 = 128;
-
-        @cfg(any(target_os = "linux", target_os = "windows"))
-        let r = accept4(self.listener.fd, &mut addr_buf[..], &mut addr_len,
-                        SOCK_CLOEXEC | SOCK_NONBLOCK);
-        @cfg(target_os = "macos")
-        let r = sys_accept(self.listener.fd, &mut addr_buf[..], &mut addr_len);
-
-        match r {
-            Result.Ok(client_fd) => {
-                @cfg(target_os = "macos")
-                if let Result.Err(error) = configure_unix_socket(client_fd, true) {
-                    return Poll.Ready(Result.Err(error));
-                }
-                let peer = deserialize_unix_path(&addr_buf[..(addr_len as Int)]);
-                Poll.Ready(Result.Ok((UnixStream { fd: client_fd, peer_path: peer.clone() }, peer)))
-            }
-            Result.Err(e) if e.would_block() => {
-                cx.waker().wake_by_ref();
-                Poll.Pending
-            }
-            Result.Err(e) => Poll.Ready(Result.Err(UnixError.from_os_error(e))),
-        }
+        let result = poll_unix_accept(fd);
+        if result.is_pending() { cx.waker().wake_by_ref(); }
+        result
     }
 }
 
@@ -751,7 +758,8 @@ implement<'a> Stream for UnixIncoming<'a> {
 
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Result<UnixStream, UnixError>>> {
         match self.pending.poll(cx) {
-            Poll.Ready(result) => Poll.Ready(Maybe.Some(result.map(|(stream, _)| stream))),
+            Poll.Ready(Result.Ok((stream, _))) => Poll.Ready(Maybe.Some(Result.Ok(stream))),
+            Poll.Ready(Result.Err(error)) => Poll.Ready(Maybe.Some(Result.Err(error))),
             Poll.Pending => Poll.Pending,
         }
     }
@@ -762,7 +770,7 @@ implement<'a> AsyncIterator for UnixIncoming<'a> {
 
     @inline
     async fn next(&mut self) -> Maybe<Result<UnixStream, UnixError>> {
-        StreamNext { stream: self }.await
+        StreamNext.new(self).await
     }
 }
 
@@ -983,7 +991,7 @@ implement UnixStream {
         -> Result<Int, FdPassingError>
     {
         Result.Err(FdPassingError.NotImplemented(
-            "SCM_RIGHTS sendmsg implementation pending — see net-framework.md §7.8".into()
+            "SCM_RIGHTS sendmsg implementation pending"
         ))
     }
 
@@ -992,7 +1000,7 @@ implement UnixStream {
         -> Result<Int, FdPassingError>
     {
         Result.Err(FdPassingError.NotImplemented(
-            "SCM_RIGHTS recvmsg implementation pending".into()
+            "SCM_RIGHTS recvmsg implementation pending"
         ))
     }
 }

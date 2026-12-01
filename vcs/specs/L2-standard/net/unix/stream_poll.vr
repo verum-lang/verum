@@ -1,0 +1,89 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: net, unix, async, ipc
+// @expected-exit: 0
+
+module unix_poll_client;
+mount core.net.unix.{UnixListener, UnixStream, UnixError, ShutdownKind};
+mount core.async.io_protocols.{AsyncRead, AsyncWrite};
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, noop_waker};
+mount core.io.fs.remove_file;
+mount core.io.path.Path;
+mount core.intrinsics.runtime.time.realtime_nanos;
+
+async fn exchange(listener: &UnixListener, path: &Text, asynchronous: Bool) -> Int {
+    let mut client = match UnixStream.connect(path) {
+        Result.Ok(client) => client,
+        Result.Err(_) => return 3,
+    };
+    let incoming = if asynchronous { listener.accept_async().await } else { listener.accept() };
+    let mut server = match incoming {
+        Result.Ok((peer, _)) => peer,
+        Result.Err(_) => return 4,
+    };
+    let mut received: List<Byte> = List.with_capacity(4);
+    {
+        let witness = noop_waker();
+        let mut cx = Context.from_waker(&witness);
+        match server.poll_read(&mut cx, &mut received) {
+            Poll.Pending => {}
+            Poll.Ready(_) => return 5,
+        };
+    }
+    if !received.is_empty() { return 6; }
+    let first: List<Byte> = [0_u8, 255_u8];
+    match client.write_async(&first).await {
+        Result.Ok(2) => {}
+        _ => return 7,
+    };
+    match server.read_async(&mut received).await {
+        Result.Ok(2) => {}
+        _ => return 8,
+    };
+    if received.len() != 2 || received[0] != 0_u8 || received[1] != 255_u8 { return 9; }
+    let next: List<Byte> = [91_u8];
+    match client.write_async(&next).await {
+        Result.Ok(1) => {}
+        _ => return 10,
+    };
+    match server.read_async(&mut received).await {
+        Result.Ok(1) => {}
+        _ => return 11,
+    };
+    if received.len() != 3 || received[2] != 91_u8 { return 12; }
+    if client.shutdown(ShutdownKind.Write) is Result.Err(_) { return 13; }
+    match server.read_async(&mut received).await {
+        Result.Ok(0) => 1,
+        _ => 14,
+    }
+}
+async fn loopback(asynchronous: Bool) -> Int {
+    let path = f"/tmp/verum-unix-poll-{realtime_nanos()}.sock";
+    let listener = match UnixListener.bind(&path) {
+        Result.Ok(listener) => listener,
+        Result.Err(_) => return 2,
+    };
+    let result = exchange(&listener, &path, asynchronous).await;
+    drop(listener);
+    match remove_file(&Path.new(&path)) {
+        Result.Ok(()) => result,
+        Result.Err(_) => 15,
+    }
+}
+public async fn probe_sync_accept() -> Int { loopback(false).await }
+public async fn probe_async_accept() -> Int { loopback(true).await }
+public fn probe_invalid() -> Int {
+    match UnixStream.connect("") {
+        Result.Err(UnixError.InvalidPath(_)) => 1,
+        _ => 2,
+    }
+}
+@main
+public async fn main() -> Int {
+    assert(probe_invalid() == 1);
+    assert(probe_sync_accept().await == 1);
+    assert(probe_async_accept().await == 1);
+    0
+}
