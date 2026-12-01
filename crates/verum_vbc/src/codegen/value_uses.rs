@@ -340,6 +340,16 @@ impl crate::associated_types::DeclarationLookup for super::VbcCodegen {
     fn spelling(&self, id: crate::types::StringId) -> Option<&str> {
         self.ctx.strings.get(id.0 as usize).map(|name| name.as_str())
     }
+    fn closed_nominal(&self, owner: &str, path: &str) -> Option<crate::types::TypeId> {
+        let id = self.nominal_type_id_in_scope(path, owner).or_else(|| {
+            self.source_type_binding(owner, path).is_none()
+                .then(|| crate::types::TypeId::from_well_known_scalar_name(path)).flatten()
+        })?;
+        let Some(ty) = self.type_by_id(id) else { return Some(id); };
+        let name = self.ctx.strings.get(ty.name.0 as usize)?;
+        let origin = ty.origin_module.and_then(|sid| self.ctx.strings.get(sid.0 as usize)).map(String::as_str);
+        Some(ty.canonical_record_type_id(name, origin).or_else(|| ty.canonical_scalar_type_id(name)).unwrap_or(id))
+    }
 }
 
 impl super::VbcCodegen {

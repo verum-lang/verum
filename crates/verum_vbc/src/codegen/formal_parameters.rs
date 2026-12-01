@@ -212,12 +212,26 @@ impl VbcCodegen {
         let return_type = self.source_semantic_result(function, scope, declared_ids)?;
         let params = self.source_semantic_parameters(function, scope, receiver_scope, declared_ids)
             .into_iter().collect::<Option<List<_>>>()?;
-        Some(TypeRef::Function {
+        let signature = TypeRef::Function {
             is_async: function.is_async,
             params: params.into_iter().collect(),
             return_type: Box::new(return_type),
             contexts: Default::default(),
-        })
+        };
+        if declared_ids.is_empty() { return Some(signature); }
+        // Resolve associated names while the bounds still describe this function's
+        // parameters. A concrete caller may implement several same-named families.
+        let mut bounds = verum_common::Map::new();
+        let declaration = DeclarationTypeScope {
+            owner: self.lexical_type_scope(), substitution: &self.current_source_substitution,
+            receiver: self.current_impl_receiver.as_ref(),
+        };
+        self.visit_declared_protocol_bounds(
+            &function.generics, function.generic_where_clause.as_ref(), scope, declared_ids, &declaration,
+            |subject| Some(subject.clone()),
+            |subject, bound| bounds.entry(subject.clone()).or_insert_with(List::new).push(bound),
+        );
+        if bounds.is_empty() { Some(signature) } else { self.qualify_bound_projections(&signature, &bounds) }
     }
 
     pub(super) fn source_semantic_result(
