@@ -135,16 +135,16 @@ implement Clone for AuthMode {
 
 public type SpiffeAuthLayer<P> is {
     mode: AuthMode,
-    bundles: Heap<P>,
+    bundles: Shared<P>,
 };
 
 implement<P: TrustBundleProvider + Send + Sync + 'static> SpiffeAuthLayer<P> {
     public fn jwt(bundles: P) -> SpiffeAuthLayer<P> {
-        SpiffeAuthLayer { mode: AuthMode.Jwt, bundles: Heap.new(bundles) }
+        SpiffeAuthLayer { mode: AuthMode.Jwt, bundles: Shared.new(bundles) }
     }
 
     public fn mtls(bundles: P) -> SpiffeAuthLayer<P> {
-        SpiffeAuthLayer { mode: AuthMode.Mtls, bundles: Heap.new(bundles) }
+        SpiffeAuthLayer { mode: AuthMode.Mtls, bundles: Shared.new(bundles) }
     }
 }
 
@@ -164,7 +164,7 @@ implement<P: TrustBundleProvider + Send + Sync + 'static, H: Handler> Layer<H>
 public type SpiffeAuthHandler<P, H> is {
     inner: H,
     mode: AuthMode,
-    bundles: Heap<P>,
+    bundles: Shared<P>,
 };
 
 implement<P: TrustBundleProvider + Send + Sync + 'static, H: Handler> Handler
@@ -172,8 +172,8 @@ implement<P: TrustBundleProvider + Send + Sync + 'static, H: Handler> Handler
 {
     async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
         let validation = match self.mode {
-            AuthMode.Jwt  => validate_jwt(&req, &*self.bundles),
-            AuthMode.Mtls => validate_mtls(&req, &*self.bundles),
+            AuthMode.Jwt  => validate_jwt(&req, self.bundles.get()),
+            AuthMode.Mtls => validate_mtls(&req, self.bundles.get()),
         };
         match validation {
             Result.Err(e) => Result.Ok(e.into_response()),

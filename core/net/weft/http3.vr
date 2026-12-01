@@ -131,7 +131,7 @@ implement WeftQuicConfig {
 
 public type Http3WeftServer<H> is {
     inner: Http3Server,
-    app: Heap<H>,
+    app: Shared<H>,
     config: WeftQuicConfig,
     token: CancellationToken,
     draining: Shared<AtomicBool>,
@@ -149,7 +149,7 @@ implement<H: Handler + Send + Sync + 'static> Http3WeftServer<H> {
         };
         Result.Ok(Http3WeftServer {
             inner: server,
-            app: Heap.new(app),
+            app: Shared.new(app),
             config: config,
             token: CancellationToken.new(),
             draining: Shared.new(AtomicBool.new(false)),
@@ -194,7 +194,7 @@ implement<H: Handler + Send + Sync + 'static> Http3WeftServer<H> {
                     let tok_c = token.clone();
                     let counter = in_flight.clone();
                     let _ = task.spawn(async move {
-                        let _ = dispatch_one_request(req, handle, &*app_c, &tok_c).await;
+                        let _ = dispatch_one_request(req, handle, app_c.get(), &tok_c).await;
                         counter.fetch_sub(1, MemoryOrdering.AcqRel);
                     });
                 }
