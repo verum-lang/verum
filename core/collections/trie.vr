@@ -2,7 +2,7 @@
 // collections/trie.vr — prefix tree (trie)
 // =============================================================================
 // Layer: 2 (Collections)
-// Dependencies: core, core.collections.map
+// Dependencies: core.collections.list, core.base.memory
 // =============================================================================
 //
 
@@ -48,18 +48,6 @@
 // ```
 //
 
-// # Internals
-//
-
-// Children keyed by `Map<Byte, Box>` — simple, O(1) per-level
-// lookup with ~16 B per branch, works at any character-set size.
-// A follow-up "radix" variant that collapses single-child chains
-// will cut the memory footprint further for sparse inputs
-// (DNS suffix / URL-path workloads).
-//
-
-// =============================================================================
-
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
     stratum: MsfsStratum.LFnd,
@@ -68,217 +56,216 @@
 module core.collections.trie;
 
 mount core.collections.list.{List};
-mount core.collections.map.{Map};
+mount core.base.memory.replace;
 
-// =============================================================================
-// Node
-// =============================================================================
-
-type TrieNode<V> is {
-    /// Value stored at this node (end-of-key marker when `Some`).
-    value:    Maybe<V>,
-    /// Byte → child node.
-    children: Map<Byte, Heap<TrieNode<V>>>,
+// A node's index stays valid as the list grows. The root is node zero.
+// Siblings have distinct labels, so a lookup inspects at most 256 links per byte.
+type TrieNode is {
+    parent: Int,
+    first_child: Int,
+    next_sibling: Int,
+    label: Byte,
+    value_slot: Int,
 };
 
-fn empty_node<V>() -> TrieNode<V> {
-    TrieNode { value: Maybe.None, children: Map.new() }
-}
-
-// =============================================================================
-// Trie
-// =============================================================================
+type TrieLinks is { nodes: List<TrieNode>, terminals: List<Int> };
 
 public type Trie<V> is {
-    root: TrieNode<V>,
-    /// Count of entries (sum of `value.is_some()` over all nodes).
-    size: Int,
+    links: TrieLinks,
+    values: List<V>,
 };
 
-implement<V: Clone> Trie<V> {
-    public fn new() -> Trie<V> {
-        Trie { root: empty_node<V>(), size: 0 }
+fn copy_prefix(key: &[Byte], length: Int) -> List<Byte> {
+    let mut prefix: List<Byte> = List.with_capacity(length);
+    let mut i = 0;
+    while i < length {
+        prefix.push(key[i]);
+        i += 1;
+    }
+    prefix
+}
+
+implement TrieLinks {
+    fn new() -> TrieLinks {
+        let root = TrieNode { parent: -1, first_child: -1, next_sibling: -1, label: 0, value_slot: -1 };
+        TrieLinks { nodes: [root], terminals: [] }
     }
 
-    /// Insert `value` at `key`. Returns the prior value when the
-    /// key already existed (useful for refcount bookkeeping).
-    public fn insert(&mut self, key: &[Byte], value: V) -> Maybe<V> {
-        let mut node: &mut TrieNode<V> = &mut self.root;
-        let mut i: Int = 0;
+    fn child(&self, parent: Int, label: Byte) -> Int {
+        let mut current = self.nodes[parent].first_child;
+        while current >= 0 {
+            if self.nodes[current].label == label { return current; }
+            current = self.nodes[current].next_sibling;
+        }
+        -1
+    }
+
+    fn walk_to(&self, key: &[Byte]) -> Int {
+        let mut node = 0;
+        let mut i = 0;
         while i < key.len() {
-            let b = key[i];
-            if !node.children.contains_key(b.clone()) {
-                // Use Heap.new (canonical static-method form) instead
-                // of the tuple-call `Heap(...)` form — the latter
-                // resolves to a 3-field record constructor (matching
-                // stdlib `type Heap<T> is { ptr, gen, epoch }`) and
-                // mis-allocates with single-arg, surfacing as
-                // FuseIter.next null-deref downstream.
-                node.children.insert(b, Heap.new(empty_node<V>()));
-            }
-            // Descend — we need the &mut inside the Heap.
-            match node.children.get_mut(&b) {
-                Maybe.Some(child) => { node = &mut **child; },
-                Maybe.None        => break,
-            }
-            i = i + 1;
+            node = self.child(node, key[i]);
+            if node < 0 { return -1; }
+            i += 1;
         }
-        let prior = node.value.clone();
-        node.value = Maybe.Some(value);
-        if prior.is_none() { self.size = self.size + 1; }
-        prior
+        node
     }
 
-    /// Exact match.
-    public fn get(&self, key: &[Byte]) -> Maybe<V> {
-        match self.walk_to(key) {
-            Maybe.Some(node) => node.value.clone(),
-            Maybe.None       => Maybe.None,
+    fn key_for(&self, mut node: Int) -> List<Byte> {
+        let mut path: List<Byte> = [];
+        while node != 0 {
+            path.push(self.nodes[node].label);
+            node = self.nodes[node].parent;
         }
+        path.reverse();
+        path
+    }
+
+    fn extend_child(&mut self, parent: Int, label: Byte) -> Int {
+        let found = self.child(parent, label);
+        if found >= 0 { return found; }
+        let node = self.nodes.len();
+        let sibling = self.nodes[parent].first_child;
+        self.nodes.push(TrieNode { parent, first_child: -1, next_sibling: sibling, label, value_slot: -1 });
+        match self.nodes.get_mut(parent) {
+            Maybe.Some(branch) => { branch.first_child = node; }
+            Maybe.None => panic("missing trie parent"),
+        };
+        node
+    }
+
+    // Advance a preorder traversal without retaining a cursor or recursing on
+    // a user-supplied key. Climbing stops at the requested prefix.
+    fn next_in_subtree(&self, root: Int, mut node: Int) -> Int {
+        let child = self.nodes[node].first_child;
+        if child >= 0 { return child; }
+        while node != root {
+            let sibling = self.nodes[node].next_sibling;
+            if sibling >= 0 { return sibling; }
+            node = self.nodes[node].parent;
+        }
+        -1
+    }
+
+    fn set_value_slot(&mut self, node: Int, slot: Int) {
+        match self.nodes.get_mut(node) {
+            Maybe.Some(branch) => { branch.value_slot = slot; }
+            Maybe.None => panic("missing trie node"),
+        };
+    }
+
+    fn add_terminal(&mut self, node: Int) {
+        let slot = self.terminals.len();
+        self.terminals.push(node);
+        self.set_value_slot(node, slot);
+    }
+
+    // Both dense lists use the same swap removal. Repair the moved node
+    // before retiring the exact key, including when it still has children.
+    fn remove_terminal(&mut self, node: Int, slot: Int) {
+        let last = self.terminals.len() - 1;
+        if slot != last { self.set_value_slot(self.terminals[last], slot); }
+        let _ = self.terminals.swap_remove(slot);
+        self.set_value_slot(node, -1);
+    }
+}
+
+implement<V> Trie<V> {
+    public fn new() -> Trie<V> { Trie { links: TrieLinks.new(), values: [] } }
+
+    /// Store the value and transfer the previous value back to the caller.
+    public fn insert(&mut self, key: &[Byte], value: V) -> Maybe<V> {
+        let mut node = 0;
+        let mut i = 0;
+        while i < key.len() {
+            node = self.links.extend_child(node, key[i]);
+            i += 1;
+        }
+        let slot = self.links.nodes[node].value_slot;
+        if slot >= 0 {
+            let prior = replace(&mut self.values[slot], value);
+            return Maybe.Some(prior);
+        }
+        self.links.add_terminal(node);
+        self.values.push(value);
+        Maybe.None
     }
 
     public fn contains(&self, key: &[Byte]) -> Bool {
-        match self.get(key) {
-            Maybe.Some(_) => true,
-            Maybe.None    => false,
-        }
+        let node = self.links.walk_to(key);
+        node >= 0 && self.links.nodes[node].value_slot >= 0
     }
 
-    /// Remove the exact key. Returns the prior value. Internal
-    /// node-pruning is optional — we only clear the `value`
-    /// marker; dead branches are left in place for a follow-up
-    /// compaction pass if memory matters.
+    /// Remove the exact key. Its descendants remain accessible.
     public fn remove(&mut self, key: &[Byte]) -> Maybe<V> {
-        let mut node: &mut TrieNode<V> = &mut self.root;
-        let mut i: Int = 0;
-        while i < key.len() {
-            let b = key[i];
-            match node.children.get_mut(&b) {
-                Maybe.Some(child) => { node = &mut **child; },
-                Maybe.None        => return Maybe.None,
-            }
-            i = i + 1;
-        }
-        let prior = node.value.clone();
-        node.value = Maybe.None;
-        if prior.is_some() { self.size = self.size - 1; }
-        prior
+        let node = self.links.walk_to(key);
+        if node < 0 { return Maybe.None; }
+        let slot = self.links.nodes[node].value_slot;
+        if slot < 0 { return Maybe.None; }
+        self.links.remove_terminal(node, slot);
+        let prior = self.values.swap_remove(slot);
+        Maybe.Some(prior)
     }
 
-    /// Longest prefix of `key` that exists as a stored entry.
-    /// Returns the matched prefix bytes + its stored value.
-    ///
+    public fn len(&self) -> Int { self.values.len() }
+    public fn is_empty(&self) -> Bool { self.values.is_empty() }
+}
 
-    /// Canonical use case: IP FIB / URL-router default-route
-    /// dispatch.
+implement<V: Clone> Trie<V> {
+    fn copy_value(&self, node: Int) -> Maybe<V> {
+        let slot = self.links.nodes[node].value_slot;
+        if slot < 0 { return Maybe.None; }
+        let value: &V = &self.values[slot];
+        Maybe.Some(value.clone())
+    }
+
+    public fn get(&self, key: &[Byte]) -> Maybe<V> {
+        let node = self.links.walk_to(key);
+        if node < 0 { return Maybe.None; }
+        self.copy_value(node)
+    }
+
+    /// Return the longest stored prefix and a copy of its value.
     public fn longest_prefix(&self, key: &[Byte]) -> Maybe<(List<Byte>, V)> {
-        let mut node = &self.root;
-        let mut best: Maybe<(Int, V)> = Maybe.None;
-        if node.value.is_some() {
-            match &node.value { Maybe.Some(v) => { best = Maybe.Some((0, v.clone())); }, Maybe.None => {} }
-        }
-        let mut i: Int = 0;
-        while i < key.len() {
-            let b = key[i];
-            match node.children.get(b.clone()) {
-                Maybe.Some(child) => {
-                    node = &**child;
-                    match &node.value {
-                        Maybe.Some(v) => { best = Maybe.Some((i + 1, v.clone())); },
-                        Maybe.None    => {},
-                    }
-                },
-                Maybe.None => break,
+        let mut node = 0;
+        let mut length = 0;
+        let mut best = -1;
+        let mut best_length = 0;
+        loop {
+            if self.links.nodes[node].value_slot >= 0 {
+                best = node;
+                best_length = length;
             }
-            i = i + 1;
+            if length == key.len() { break; }
+            node = self.links.child(node, key[length]);
+            if node < 0 { break; }
+            length += 1;
         }
-        match best {
-            Maybe.Some((len, v)) => {
-                // EXTSLICE-1 discipline: byte-by-byte push.
-                let mut prefix: List<Byte> = List.with_capacity(len);
-                let mut __i = 0;
-                while __i < len { prefix.push(key[__i]); __i = __i + 1; }
-                Maybe.Some((prefix, v))
-            },
+        if best < 0 { return Maybe.None; }
+        match self.copy_value(best) {
+            Maybe.Some(value) => Maybe.Some((copy_prefix(key, best_length), value)),
             Maybe.None => Maybe.None,
         }
     }
 
-    /// All entries whose key begins with `prefix`. Returns a list
-    /// of (full_key, value) pairs in arbitrary (deterministic)
-    /// order determined by the underlying Map's byte-key iteration.
+    /// Collect the full key and a copy of the value for each stored descendant.
     public fn entries_with_prefix(&self, prefix: &[Byte]) -> List<(List<Byte>, V)> {
+        let root = self.links.walk_to(prefix);
+        let mut node = root;
         let mut out: List<(List<Byte>, V)> = [];
-        match self.walk_to(prefix) {
-            Maybe.Some(sub) => {
-                // EXTSLICE-1 discipline: byte-by-byte push.
-                let mut base: List<Byte> = List.with_capacity(prefix.len());
-                let mut __i = 0;
-                while __i < prefix.len() { base.push(prefix[__i]); __i = __i + 1; }
-                collect_entries(sub, &base, &mut out);
-            },
-            Maybe.None => {},
+        while node >= 0 {
+            let slot = self.links.nodes[node].value_slot;
+            if slot >= 0 {
+                let value: &V = &self.values[slot];
+                out.push((self.links.key_for(node), value.clone()));
+            }
+            node = self.links.next_in_subtree(root, node);
         }
         out
     }
-
-    public fn len(&self) -> Int { self.size }
-    public fn is_empty(&self) -> Bool { self.size == 0 }
-
-    // -----------------------------------------------------------------
-    // Internals
-    // -----------------------------------------------------------------
-
-    fn walk_to(&self, key: &[Byte]) -> Maybe<&TrieNode<V>> {
-        let mut node = &self.root;
-        let mut i: Int = 0;
-        while i < key.len() {
-            let b = key[i];
-            match node.children.get(b.clone()) {
-                Maybe.Some(child) => { node = &**child; },
-                Maybe.None        => return Maybe.None,
-            }
-            i = i + 1;
-        }
-        Maybe.Some(node)
-    }
 }
-
-fn collect_entries<V: Clone>(
-    node:  &TrieNode<V>,
-    prefix: &List<Byte>,
-    out:    &mut List<(List<Byte>, V)>,
-) {
-    match &node.value {
-        Maybe.Some(v) => { out.push((prefix.clone(), v.clone())); },
-        Maybe.None    => {},
-    }
-    let iter = node.children.keys();
-    let mut it = iter;
-    loop {
-        match it.next() {
-            Maybe.Some(k) => {
-                match node.children.get(k) {
-                    Maybe.Some(child) => {
-                        let mut extended: List<Byte> = prefix.clone();
-                        extended.push(*k);
-                        collect_entries(&**child, &extended, out);
-                    },
-                    Maybe.None => {},
-                }
-            },
-            Maybe.None => break,
-        }
-    }
-}
-
-// =============================================================================
-// Length protocol — enables free-function `len(trie)` dispatch
-// =============================================================================
 
 implement<V> Length for Trie<V> {
     @inline(always)
-    fn len(&self) -> Int {
-        self.size
-    }
+    fn len(&self) -> Int { self.values.len() }
 }

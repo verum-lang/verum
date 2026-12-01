@@ -1,31 +1,18 @@
-# `core.collections.trie` — Audit
+# Byte trie conformance
 
-`core/collections/trie.vr` — `Trie<V>`, prefix tree with O(|key|)
-access, byte-slice keyed.
+`Trie<V>` supports exact byte keys, longest-prefix lookup and subtree enumeration.
+An empty slice denotes the root. Removing a stored prefix preserves its
+descendants. Structural links remain allocated for reuse.
 
-## Status
+The complete source owner passes the release semantic checker. All 20 unit,
+property, integration and regression functions run in the source interpreter and
+again after VBC serialization and validation. Public client coverage includes
+zero and 255 byte labels, a fallback to the empty key, replacing a stored value,
+and removing a terminal while its sibling moves to the vacated value slot.
+A non-Clone payload is destroyed exactly once at each ownership boundary.
 
-**regression-only** — Trie's populated-state surface routes through
-`Map.get_mut` for the mutator path (`insert` / `remove`), which
-fails with the wrapper-iter / Map-method dispatch class:
-
-```
-method 'Map.get_mut' not found on receiver of runtime kind `Map`
-```
-
-Working empty-state surface: new / get-absent / contains-absent /
-is_empty / len — 3 unit + 3 property + 2 integration + 3 PASS-GUARDs.
-Populated-state pinned in `regression_test.vr` §A.
-
-## Action items
-
-### Landed in this branch
-
-1. 3 unit + 3 property + 2 integration + 6 regressions (3 PASS-
-   GUARDs + 3 @ignore'd defect-pins).
-
-### Deferred
-
-* `Map.get_mut` dispatch close-out — unblocks `Trie.remove` /
-  `Trie.insert`'s mutator path.  Same architectural class as
-  multiset §B / slice §D.
+A separate 2048-byte client inserts a key, enumerates from the root, checks all
+returned bytes and removes the key. It completes in both VMs and on macOS arm64
+with list-backed keys. The native compiler can reject fixed-array keys while
+producing a byte slice (T1782). A separate list-backed client faults in
+`Trie.longest_prefix` after populating several related keys (T3882).

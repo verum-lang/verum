@@ -4,17 +4,8 @@
 
 mount core.prelude.*;
 mount core.collections.trie.{Trie};
+mount core.base.protocols.Drop;
 
-// =============================================================================
-// §A — Trie populated-state surface gated on Map.get_mut dispatch
-//
-// `Trie.remove` calls `Map.get_mut(...)` which raises
-//   "method 'Map.get_mut' not found on receiver of runtime kind `Map`"
-// — same dispatch class as the multiset §B / slice §D wrapper-iter
-// defect.  Cascades into `Trie.insert`'s mutator path.
-// =============================================================================
-
-@ignore
 @test
 fn regression_trie_insert_get_round_trip() {
     let mut t: Trie<Int> = Trie.new();
@@ -23,7 +14,6 @@ fn regression_trie_insert_get_round_trip() {
     assert_eq(t.get(&k), Maybe.Some(100));
 }
 
-@ignore
 @test
 fn regression_trie_remove_present_returns_value() {
     let mut t: Trie<Int> = Trie.new();
@@ -33,9 +23,8 @@ fn regression_trie_remove_present_returns_value() {
     assert_eq(r, Maybe.Some(100));
 }
 
-// CLOSED 2026-05-26 (Map.get_mut added in commit 997f53352)
 @test
-fn regression_trie_remove_absent_returns_none_via_map_get_mut() {
+fn regression_trie_remove_absent_returns_none() {
     let mut t: Trie<Int> = Trie.new();
     let k: [Byte; 3] = [1, 2, 3];
     let r: Maybe<Int> = t.remove(&k);
@@ -66,4 +55,78 @@ fn pass_guard_trie_empty_contains_returns_false() {
     let t: Trie<Int> = Trie.new();
     let k: [Byte; 1] = [42];
     assert(!t.contains(&k));
+}
+
+@test
+fn regression_trie_preserves_descendants_after_removing_a_prefix() {
+    let mut trie: Trie<Int> = Trie.new();
+    let empty: [Byte; 0] = [];
+    let a: [Byte; 1] = [17];
+    let ab: [Byte; 2] = [17, 0];
+    let ac: [Byte; 2] = [17, 255];
+    let longer: [Byte; 3] = [17, 0, 7];
+    let missing: [Byte; 1] = [42];
+    let _ = trie.insert(&empty, 7);
+    let _ = trie.insert(&a, 11);
+    let _ = trie.insert(&ab, 13);
+    let _ = trie.insert(&ac, 19);
+    assert_eq(trie.insert(&ab, 23).unwrap_or(-1), 13);
+    assert_eq(trie.remove(&a).unwrap_or(-1), 11);
+    assert_eq(trie.len(), 3);
+    assert(!trie.contains(&a));
+    assert_eq(trie.get(&ac).unwrap_or(-1), 19);
+    match trie.longest_prefix(&longer) {
+        Maybe.Some((key, value)) => {
+            assert_eq(key.len(), 2);
+            assert_eq(key[0], 17);
+            assert_eq(key[1], 0);
+            assert_eq(value, 23);
+        }
+        Maybe.None => panic("missing stored prefix"),
+    }
+    let hits = trie.entries_with_prefix(&a);
+    assert_eq(hits.len(), 2);
+    assert_eq(hits[0].1 + hits[1].1, 42);
+    match trie.longest_prefix(&missing) {
+        Maybe.Some((key, value)) => { assert(key.is_empty()); assert_eq(value, 7); }
+        Maybe.None => panic("missing empty key"),
+    }
+}
+
+type affine TriePayload is { weight: Int };
+static mut TRIE_DISPOSED_WEIGHT: Int = 0;
+
+implement Drop for TriePayload {
+    fn drop(&mut self) { unsafe { TRIE_DISPOSED_WEIGHT += self.weight; } }
+}
+
+@test
+fn regression_trie_transfers_each_non_clone_payload_once() {
+    unsafe { TRIE_DISPOSED_WEIGHT = 0; }
+    let first: [Byte; 1] = [0];
+    let last: [Byte; 1] = [255];
+    {
+        let mut trie: Trie<TriePayload> = Trie.new();
+        let _ = trie.insert(&first, TriePayload { weight: 1 });
+        let _ = trie.insert(&last, TriePayload { weight: 2 });
+        {
+            let replaced = trie.insert(&first, TriePayload { weight: 4 });
+            match &replaced {
+                Maybe.Some(value) => assert_eq(value.weight, 1),
+                Maybe.None => panic("missing replaced value"),
+            };
+            assert_eq(unsafe { TRIE_DISPOSED_WEIGHT }, 0);
+        }
+        assert_eq(unsafe { TRIE_DISPOSED_WEIGHT }, 1);
+        {
+            let removed = trie.remove(&first);
+            match &removed {
+                Maybe.Some(value) => assert_eq(value.weight, 4),
+                Maybe.None => panic("missing removed value"),
+            };
+        }
+        assert_eq(unsafe { TRIE_DISPOSED_WEIGHT }, 5);
+        assert(trie.contains(&last));
+    }
+    assert_eq(unsafe { TRIE_DISPOSED_WEIGHT }, 7);
 }
