@@ -1,0 +1,30 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+
+module tracing_span_client;
+mount core.tracing.data.{build_recording_span, ExporterHandle, InMemoryExporter, ProcessorHandle, SpanKind};
+mount core.tracing.id.{TraceId, SpanId};
+mount core.tracing.context.{SpanContext, TraceFlags, TraceState};
+mount core.tracing.attribute.AttributeSet;
+mount core.tracing.resource.Resource;
+mount core.base.memory.Shared;
+fn probe_span_alias() -> Int {
+    let output = InMemoryExporter.new();
+    let processor = ProcessorHandle.simple(ExporterHandle.in_memory(output.clone()));
+    let context = SpanContext.new(TraceId.from_bytes([1_u8; 16]), SpanId.from_bytes([2_u8; 8]), TraceFlags.sampled(), TraceState.empty(), false);
+    let span = build_recording_span(context, "first", Maybe.None, SpanKind.KindInternal, AttributeSet.new(), List.new(), Shared.new(Resource.empty()), "suite", "1", processor);
+    let copy = span.clone();
+    if !span.is_recording() || !copy.is_recording() { return 11; }
+    copy.update_name("renamed");
+    span.end();
+    if copy.is_recording() { return 12; }
+    copy.update_name("too-late");
+    copy.end();
+    if output.lines_len() != 1 { return 13; }
+    let lines = output.take_text();
+    if !lines.contains(&"renamed") || lines.contains(&"too-late") { return 14; }
+    1
+}
+fn main() { assert(probe_span_alias() == 1); }

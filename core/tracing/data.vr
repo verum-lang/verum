@@ -28,6 +28,7 @@ mount core.time.instant.{Instant};
 mount core.time.duration.{Duration};
 mount core.time.system_time.{SystemTime};
 mount core.tracing.id.{SpanId};
+mount core.base.memory.replace;
 mount core.tracing.context.{SpanContext};
 mount core.tracing.attribute.{AttributeSet};
 mount core.tracing.resource.{Resource};
@@ -441,7 +442,7 @@ type StdoutCell is {
 
 implement StdoutCell {
     public fn cell_write_batch(&self, spans: &List<SpanData>) {
-        let _guard = self.write_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.write_gate.lock_recover();
         let mut i = 0;
         while i < spans.len() {
             let line = format_span_line(&spans[i]);
@@ -550,7 +551,7 @@ type LineState is
 
 implement LineCell {
     public fn line_cell_push(&self, line: Text) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock_recover();
         let mut next: LineBuf = LineBuf { count: 0, text: "" };
         match &*guard {
             LineState.Lines(buf) => {
@@ -561,7 +562,7 @@ implement LineCell {
     }
 
     public fn line_cell_take(&self) -> Text {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock_recover();
         let mut out: Text = "";
         match &*guard {
             LineState.Lines(buf) => {
@@ -573,7 +574,7 @@ implement LineCell {
     }
 
     public fn line_cell_len(&self) -> Int {
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self.state.lock_recover();
         let mut n_out: Int = 0;
         match &*guard {
             LineState.Lines(buf) => {
@@ -1308,8 +1309,8 @@ implement ProcessorHandle {
 //
 
 // Ownership model:
-// - `context` is immutable and lives on the handle — propagation and
-//   Debug/Display never touch the mutex.
+// - Each handle owns its immutable context. Formatting locks the cell only
+//   to read the span name.
 // - `recording` is fixed at construction: non-recording spans (sampled
 //   out / no-op) short-circuit every mutator before any lock.
 // - `processor` is the delivery target `end()` hands the frozen
@@ -1319,7 +1320,7 @@ implement ProcessorHandle {
 // Invariants:
 // - Mutation after `end()` is silently ignored (OTel frozen-after-end).
 // - `ended_flag` is the lock-free fast path; the authoritative check is
-//   `end_time` under the lock (end() may win the race between the
+//   `SpanState` under the lock (end() may win the race between the
 //   atomic load and the lock acquisition).
 
 public const SPAN_EVENT_LIMIT: Int = 128;
@@ -1328,7 +1329,6 @@ public const SPAN_LINK_LIMIT: Int = 128;
 public type Span is {
     context: SpanContext,
     recording: Bool,
-    ended_flag: AtomicBool,
     inner: SpanBody,
     processor: ProcessorHandle,
 };
@@ -1355,22 +1355,21 @@ public type SpanInner is {
 /// while field access through Shared and bare `Shared<Mutex<T>>`
 /// locking both mis-lower in stdlib-baked code.
 public type SpanCell is {
+    ended_flag: AtomicBool,
     state: Mutex<SpanState>,
 };
 
-/// Single-variant carrier: reads bind the inner record out as a match
-/// payload (the one receiver form with proven-correct self binding);
-/// writes replace the whole guarded value (`*guard = ...`, the
-/// signal-registry idiom). Guard-METHOD calls mis-bind self in
-/// stdlib-baked code and are not used anywhere in this module.
-public type SpanState is
-    | Live(SpanInner);
+/// Live spans own their mutable data. Ended spans retain their final display name.
+public type SpanState is Live(SpanInner) | Ended(Text);
 
 implement SpanCell {
+    fn has_ended(&self) -> Bool { self.ended_flag.load(MemoryOrdering.Acquire) }
+
     public fn cell_set_attribute(&self, key: Text, value: AttributeValue) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock_recover();
         let next: Maybe<SpanInner> = match &*guard {
             SpanState.Live(inner) => inner.snapshot_set_attribute(key, value),
+            SpanState.Ended(_) => Maybe.None,
         };
         match next {
             Maybe.Some(n) => { *guard = SpanState.Live(n); }
@@ -1379,9 +1378,10 @@ implement SpanCell {
     }
 
     public fn cell_add_event(&self, name: Text, attributes: AttributeSet) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock_recover();
         let next: Maybe<SpanInner> = match &*guard {
             SpanState.Live(inner) => inner.snapshot_add_event(name, attributes),
+            SpanState.Ended(_) => Maybe.None,
         };
         match next {
             Maybe.Some(n) => { *guard = SpanState.Live(n); }
@@ -1390,9 +1390,10 @@ implement SpanCell {
     }
 
     public fn cell_add_link(&self, link: SpanLink) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock_recover();
         let next: Maybe<SpanInner> = match &*guard {
             SpanState.Live(inner) => inner.snapshot_add_link(link),
+            SpanState.Ended(_) => Maybe.None,
         };
         match next {
             Maybe.Some(n) => { *guard = SpanState.Live(n); }
@@ -1401,9 +1402,10 @@ implement SpanCell {
     }
 
     public fn cell_set_status(&self, new_status: SpanStatus) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock_recover();
         let next: Maybe<SpanInner> = match &*guard {
             SpanState.Live(inner) => inner.snapshot_set_status(new_status),
+            SpanState.Ended(_) => Maybe.None,
         };
         match next {
             Maybe.Some(n) => { *guard = SpanState.Live(n); }
@@ -1412,9 +1414,10 @@ implement SpanCell {
     }
 
     public fn cell_update_name(&self, name: Text) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock_recover();
         let next: Maybe<SpanInner> = match &*guard {
             SpanState.Live(inner) => inner.snapshot_update_name(name),
+            SpanState.Ended(_) => Maybe.None,
         };
         match next {
             Maybe.Some(n) => { *guard = SpanState.Live(n); }
@@ -1422,29 +1425,29 @@ implement SpanCell {
         }
     }
 
-    /// Freeze + deliver + seal. No value crosses the payload-match
-    /// boundary (checker types such crossings with sibling/payload
-    /// types today): the frozen SpanData is built AND delivered inside
-    /// the SpanInner method. Delivery therefore runs under the span
-    /// lock — acceptable because in-tree processors never re-enter the
-    /// span, and documented in the module notes.
+    /// Publish the final state before invoking a processor that can re-enter the span.
     public fn cell_finish_deliver(&self, context: &SpanContext, ts: Instant, processor: &ProcessorHandle) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        match &*guard {
-            SpanState.Live(inner) => {
-                inner.finish_delivering(context, ts, processor);
-            }
-        }
-        let sealed: SpanInner = match &*guard {
-            SpanState.Live(inner) => inner.snapshot_sealed(ts),
+        let previous = {
+            let mut guard = self.state.lock_recover();
+            let name = match &*guard {
+                SpanState.Live(inner) => inner.snapshot_name(),
+                SpanState.Ended(_) => { return; }
+            };
+            let live = replace(&mut *guard, SpanState.Ended(name));
+            self.ended_flag.store(true, MemoryOrdering.Release);
+            live
         };
-        *guard = SpanState.Live(sealed);
+        match previous {
+            SpanState.Live(inner) => inner.finish_delivering(context, ts, processor),
+            SpanState.Ended(_) => {}
+        }
     }
 
     public fn cell_name(&self) -> Text {
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self.state.lock_recover();
         match &*guard {
             SpanState.Live(inner) => inner.snapshot_name(),
+            SpanState.Ended(name) => name.clone(),
         }
     }
 }
@@ -1457,6 +1460,14 @@ public type SpanBody is
     | Body(Shared<SpanCell>);
 
 implement SpanBody {
+    fn clone(&self) -> SpanBody {
+        match self { SpanBody.Body(cell) => SpanBody.Body(cell.clone()) }
+    }
+
+    fn has_ended(&self) -> Bool {
+        match self { SpanBody.Body(cell) => cell.has_ended() }
+    }
+
     public fn body_set_attribute(&self, key: Text, value: AttributeValue) {
         match self {
             SpanBody.Body(cell) => cell.cell_set_attribute(key, value),
@@ -1501,6 +1512,18 @@ implement SpanBody {
 }
 
 implement Span {
+    public(in core.tracing) fn notify_start(&self, parent: &SpanContext) {
+        self.processor.on_start(&self.context, parent);
+    }
+
+    /// A second handle observes the same recording and completion state.
+    public fn clone(&self) -> Span {
+        Span {
+            context: self.context.clone(), recording: self.recording,
+            inner: self.inner.clone(), processor: self.processor.clone(),
+        }
+    }
+
     /// Construct a recording span. Used by the SDK tracer; instrumenters
     /// obtain spans through `Tracer.start_span`.
     public fn recording(
@@ -1511,8 +1534,7 @@ implement Span {
         Span {
             context: context,
             recording: true,
-            ended_flag: AtomicBool.new(false),
-            inner: SpanBody.Body(Shared.new(SpanCell { state: Mutex.new(SpanState.Live(inner)) })),
+            inner: SpanBody.Body(Shared.new(SpanCell { ended_flag: AtomicBool.new(false), state: Mutex.new(SpanState.Live(inner)) })),
             processor: processor,
         }
     }
@@ -1524,8 +1546,7 @@ implement Span {
         Span {
             context: context,
             recording: false,
-            ended_flag: AtomicBool.new(false),
-            inner: SpanBody.Body(Shared.new(SpanCell { state: Mutex.new(SpanState.Live(empty_inner())) })),
+            inner: SpanBody.Body(Shared.new(SpanCell { ended_flag: AtomicBool.new(false), state: Mutex.new(SpanState.Live(empty_inner())) })),
             processor: ProcessorHandle.noop(),
         }
     }
@@ -1547,7 +1568,7 @@ implement Span {
     /// `Bool && !atomic.load()` expression mis-lowers on the AOT tier.
     public fn is_recording(&self) -> Bool {
         if !self.recording { return false; }
-        if self.ended_flag.load(MemoryOrdering.Relaxed) { return false; }
+        if self.inner.has_ended() { return false; }
         true
     }
 
@@ -1607,9 +1628,8 @@ implement Span {
     fn finish(&self, ts: Instant) {
         if !self.recording { return; }
         // Fast-path idempotency: already ended → skip the lock.
-        if self.ended_flag.load(MemoryOrdering.Acquire) { return; }
+        if self.inner.has_ended() { return; }
         self.inner.body_finish_deliver(&self.context, ts, &self.processor);
-        self.ended_flag.store(true, MemoryOrdering.Release);
     }
 }
 
@@ -1700,37 +1720,25 @@ implement SpanInner {
         Maybe.Some(next)
     }
 
-    /// Freeze this (still live) span into SpanData and hand it to the
-    /// processor. No-op when already ended. The SpanData is built and
-    /// consumed entirely inside this method — nothing value-typed
-    /// crosses a payload/container boundary.
-    public fn finish_delivering(&self, context: &SpanContext, ts: Instant, processor: &ProcessorHandle) {
+    /// Transfer the completed span's owned attributes and events to its processor.
+    fn finish_delivering(self, context: &SpanContext, ts: Instant, processor: &ProcessorHandle) {
         if self.end_time.is_some() { return; }
-        let data: SpanData = SpanData {
-            name: self.name.clone(),
+        processor.on_end(SpanData {
+            name: self.name,
             context: context.clone(),
             parent_span_id: self.parent_span_id,
             kind: self.kind,
             start_time: self.start_time,
             start_system_time: self.start_system_time,
             end_time: ts,
-            attributes: self.attributes.clone(),
-            events: clone_event_list(&self.events),
-            links: clone_link_list(&self.links),
-            status: self.status.clone(),
-            resource: self.resource.clone(),
-            instrumentation_scope: self.instrumentation_scope.clone(),
-            instrumentation_version: self.instrumentation_version.clone(),
-        };
-        processor.on_end(data);
-    }
-
-    /// Copy with end_time stamped — the sealed replacement stored after
-    /// a successful freeze.
-    public fn snapshot_sealed(&self, ts: Instant) -> SpanInner {
-        let mut next = self.snapshot_copy();
-        next.end_time = Maybe.Some(ts);
-        next
+            attributes: self.attributes,
+            events: self.events,
+            links: self.links,
+            status: self.status,
+            resource: self.resource,
+            instrumentation_scope: self.instrumentation_scope,
+            instrumentation_version: self.instrumentation_version,
+        });
     }
 
     public fn snapshot_name(&self) -> Text {

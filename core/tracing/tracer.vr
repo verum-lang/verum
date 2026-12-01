@@ -143,6 +143,13 @@ implement SdkTracer {
         links: List<SpanLink>,
         parent: &SpanContext,
     ) -> Span {
+        self.start_owned_span(name.clone(), kind, attributes, links, parent.clone())
+    }
+
+    fn start_owned_span(
+        &self, name: Text, kind: SpanKind, attributes: AttributeSet,
+        links: List<SpanLink>, parent: SpanContext,
+    ) -> Span {
         let trace_id = if parent.is_valid() {
             parent.trace_id()
         } else {
@@ -150,7 +157,7 @@ implement SdkTracer {
         };
         let span_id = self.id_generator.new_span_id();
 
-        let result = self.sampler.should_sample(parent, &trace_id, name, kind, &attributes);
+        let result = self.sampler.should_sample(&parent, &trace_id, &name, kind, &attributes);
         let sampled = match result.decision() {
             SamplingDecision.RecordAndSample => true,
             _ => false,
@@ -179,7 +186,7 @@ implement SdkTracer {
 
         let span = build_recording_span(
             context.clone(),
-            name.clone(),
+            name,
             parent_span_id,
             kind,
             attributes,
@@ -189,7 +196,7 @@ implement SdkTracer {
             self.version.clone(),
             self.processor.clone(),
         );
-        self.processor.on_start(&context, parent);
+        span.notify_start(&parent);
         span
     }
 
@@ -236,6 +243,15 @@ implement TracerHandle {
         }
     }
 
+    public(in core.tracing) fn start_owned_span(&self, name: Text, parent: SpanContext) -> Span {
+        match self {
+            TracerHandle.ThSdk(tracer) => tracer.start_owned_span(
+                name, SpanKind.KindInternal, AttributeSet.new(), List.new(), parent,
+            ),
+            TracerHandle.ThNoop(_) => Span.non_recording(parent),
+        }
+    }
+
     public fn instrumentation_scope(&self) -> Text {
         match self {
             TracerHandle.ThSdk(t) => t.sdk_scope_text(),
@@ -264,7 +280,7 @@ implement TracerHandle {
 
 public type TracerProvider is {
     sampler: SamplerHandle,
-    processors: List<ProcessorHandle>,
+    processor: Maybe<ProcessorHandle>,
     id_generator: IdGeneratorHandle,
     resource: Shared<Resource>,
 };
@@ -284,7 +300,7 @@ implement TracerProvider {
     public fn noop() -> TracerProvider {
         TracerProvider {
             sampler: always_off(),
-            processors: List.new(),
+            processor: Maybe.None,
             id_generator: default_id_generator(),
             resource: Shared.new(Resource.empty()),
         }
@@ -294,18 +310,18 @@ implement TracerProvider {
     /// constructs a fresh handle over the provider's shared pipeline —
     /// resolve tracers once per component at startup, not per request.
     public fn tracer(&self, name: &Text, version: &Text) -> TracerHandle {
+        self.tracer_for_scope(name.clone(), version.clone())
+    }
+
+    fn tracer_for_scope(&self, name: Text, version: Text) -> TracerHandle {
         // No processors installed — spans would go nowhere; hand out a
         // no-op tracer that still propagates parent contexts.
-        if self.processors.is_empty() {
-            return TracerHandle.ThNoop(NoopTracer.new(name.clone(), version.clone()));
-        }
-        let processor: ProcessorHandle = if self.processors.len() == 1 {
-            self.processors[0].clone()
-        } else {
-            ProcessorHandle.composite(clone_proc_list(&self.processors))
+        let processor = match &self.processor {
+            Maybe.None => return TracerHandle.ThNoop(NoopTracer.new(name, version)),
+            Maybe.Some(processor) => processor.clone(),
         };
         let tracer = Shared.new(SdkTracer.new(
-            name.clone(), version.clone(),
+            name, version,
             self.sampler.clone(), processor,
             self.id_generator.clone(), self.resource.clone(),
         ));
@@ -315,37 +331,18 @@ implement TracerProvider {
     /// Flush every registered processor. First failure wins; all
     /// processors are still visited.
     public fn force_flush(&self, timeout: Duration) -> TraceExportResult {
-        let mut acc = TraceExportResult.Success;
-        let mut i = 0;
-        while i < self.processors.len() {
-            acc = acc.combine(self.processors[i].force_flush(timeout));
-            i = i + 1;
+        match &self.processor {
+            Maybe.Some(processor) => processor.force_flush(timeout),
+            Maybe.None => TraceExportResult.Success,
         }
-        acc
     }
 
-    /// Drain and shut down every registered processor. Call before
-    /// process exit — and before replacing the global provider — or
-    /// buffered spans are lost.
     public fn shutdown(&self, timeout: Duration) -> TraceExportResult {
-        let mut acc = TraceExportResult.Success;
-        let mut i = 0;
-        while i < self.processors.len() {
-            acc = acc.combine(self.processors[i].shutdown(timeout));
-            i = i + 1;
+        match &self.processor {
+            Maybe.Some(processor) => processor.shutdown(timeout),
+            Maybe.None => TraceExportResult.Success,
         }
-        acc
     }
-}
-
-fn clone_proc_list(xs: &List<ProcessorHandle>) -> List<ProcessorHandle> {
-    let mut out = List.with_capacity(xs.len());
-    let mut i = 0;
-    while i < xs.len() {
-        out.push(xs[i].clone());
-        i = i + 1;
-    }
-    out
 }
 
 // =============================================================================
@@ -382,20 +379,29 @@ implement TracerProviderBuilder {
     }
 
     public fn build(self) -> TracerProvider {
+        let TracerProviderBuilder { has_sampler, sampler, has_id_generator, id_generator, processors, resource } = self;
+        let processor = if processors.len() <= 1 {
+            match processors.into_iter().into_next() {
+                Maybe.Some((only, _)) => Maybe.Some(only),
+                Maybe.None => Maybe.None,
+            }
+        } else {
+            Maybe.Some(ProcessorHandle.composite(processors))
+        };
         TracerProvider {
-            sampler: if self.has_sampler {
-                self.sampler
+            sampler: if has_sampler {
+                sampler
             } else {
                 // OTel default: follow the parent, sample all local roots.
                 parent_based(always_on())
             },
-            id_generator: if self.has_id_generator {
-                self.id_generator
+            id_generator: if has_id_generator {
+                id_generator
             } else {
                 default_id_generator()
             },
-            processors: self.processors,
-            resource: Shared.new(self.resource),
+            processor: processor,
+            resource: Shared.new(resource),
         }
     }
 }
@@ -421,7 +427,7 @@ public fn set_global_tracer_provider(provider: TracerProvider) {
     // the guarded state is always either Maybe.None (uninstalled) or
     // Maybe.Some(provider); both observable values stay safe even if
     // an unrelated thread panicked.
-    let mut guard = GLOBAL_PROVIDER.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = GLOBAL_PROVIDER.lock_recover();
     *guard = Maybe.Some(Shared.new(provider));
 }
 
@@ -429,15 +435,19 @@ public fn set_global_tracer_provider(provider: TracerProvider) {
 /// been installed — `get_tracer(...)` always succeeds, so instrumented
 /// code never branches on "is tracing configured".
 public fn global_tracer_provider() -> Shared<TracerProvider> {
-    let guard = GLOBAL_PROVIDER.lock().unwrap_or_else(|p| p.into_inner());
+    let guard = GLOBAL_PROVIDER.lock_recover();
     match &*guard {
-        Maybe.Some(p) => p.clone(),
+        Maybe.Some(provider) => provider.clone(),
         Maybe.None => Shared.new(TracerProvider.noop()),
     }
 }
 
 /// Shorthand — `get_tracer(name, version)` = `global_tracer_provider().tracer(...)`.
 public fn get_tracer(name: &Text, version: &Text) -> TracerHandle {
+    tracer_for_scope(name.clone(), version.clone())
+}
+
+public(in core.tracing) fn tracer_for_scope(name: Text, version: Text) -> TracerHandle {
     let provider = global_tracer_provider();
-    provider.tracer(name, version)
+    provider.tracer_for_scope(name, version)
 }
