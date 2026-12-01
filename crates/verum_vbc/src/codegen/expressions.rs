@@ -8451,7 +8451,7 @@ impl VbcCodegen {
             .then(|| name.to_owned())
     }
 
-    fn literal_type_name(literal: &verum_ast::literal::Literal, use_numeric_defaults: bool) -> Option<&'static str> {
+    pub(super) fn literal_type_name(literal: &verum_ast::literal::Literal, use_numeric_defaults: bool) -> Option<&'static str> {
         use verum_ast::literal::{FloatSuffix, IntSuffix, LiteralKind};
         match &literal.kind {
             LiteralKind::Int(value) => match &value.suffix {

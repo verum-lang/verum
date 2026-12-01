@@ -885,6 +885,21 @@ pub fn unresolved_method_witness<'a>(
 }
 
 impl TypeRef {
+    /// A scalar value witness carries an i64 payload. Its declaration owns the
+    /// signedness and width. A raw pointer or separately boxed 128-bit value
+    /// cannot be reconstructed from that payload.
+    pub(crate) fn integer_witness_range(&self) -> Option<std::ops::RangeInclusive<i128>> {
+        use verum_common::well_known_types::type_names::integer_limit;
+        let Self::Concrete(id) = self else { return None };
+        if !id.is_integer() || matches!(*id, TypeId::I128 | TypeId::U128) {
+            return None;
+        }
+        let name = id.well_known_name()?;
+        let min = integer_limit(name, "MIN")?;
+        let max = integer_limit(name, "MAX")?;
+        Some(min..=max)
+    }
+
     /// These source types have method catalogues independent of their storage ID.
     pub(crate) fn structural_receiver_kind(&self) -> Option<TypeKind> {
         match self {
