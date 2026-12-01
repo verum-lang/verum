@@ -117,6 +117,18 @@ implement Attribute {
     // Properties
     // =========================================================================
 
+    /// Name of this attribute, without the leading @.
+    public fn name(&self) -> &Text { &self.name }
+
+    /// Source location of this attribute.
+    public fn span(&self) -> MetaSpan { self.span }
+
+    /// Attach the source location of the annotated item.
+    public fn with_span(mut self, span: MetaSpan) -> Self {
+        self.span = span;
+        self
+    }
+
     /// Check if attribute has no arguments
     public fn is_simple(&self) -> Bool {
         self.style == AttributeStyle.Word
@@ -143,12 +155,13 @@ implement Attribute {
 
     /// Get first argument value
     public fn first_arg(&self) -> Maybe<&AttributeArg> {
-        self.args.first()
+        self.get_arg(0)
     }
 
     /// Get argument by index
     public fn get_arg(&self, index: Int) -> Maybe<&AttributeArg> {
-        self.args.get(index)
+        if index < 0 || index >= self.args.len() { return Maybe.None; }
+        Maybe.Some(&self.args[index])
     }
 
     /// Get argument by name
@@ -316,6 +329,14 @@ implement AttributeArg {
     /// Check if this is a named argument
     public fn is_named(&self) -> Bool {
         self.name.is_some()
+    }
+
+    /// Whether this argument has the given name.
+    public fn has_name(&self, name: &Text) -> Bool {
+        match &self.name {
+            Maybe.Some(actual) => actual == name,
+            Maybe.None => false,
+        }
     }
 
     /// Get as string value
