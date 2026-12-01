@@ -1176,6 +1176,7 @@ pub(in super::super) fn handle(state: &mut InterpreterState) -> InterpreterResul
     let source = state.get_reg(src);
     let result = copy_declared(state, source, &declared)?;
     state.set_reg(dst, result);
+    super::super::super::autodiff_record::propagate_typed_copy(state, src, dst);
     Ok(DispatchResult::Continue)
 }
 

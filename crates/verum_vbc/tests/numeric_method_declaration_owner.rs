@@ -388,6 +388,29 @@ fn probe() -> Int {{
 }
 
 #[test]
+fn generic_float_input_keeps_its_tape_node_through_typed_copy() {
+    check(
+        r#"
+fn square(x: Float) -> Float { x * x }
+fn three(x: Float) -> Float { 3.0 }
+fn gradient<T, F: fn(T) -> Float>(f: F, x: T, seed: Float) -> Float {
+    @vbc(GRAD_BEGIN, x);
+    let value = f(x);
+    let tape: Int = @vbc(GRAD_END, value);
+    @vbc(GRAD_BACKWARD, tape, seed)
+}
+fn probe() -> Int {
+    if gradient(square, 3.0, 1.0) != 6.0 { return 1; }
+    if gradient(square, 3.0, -2.0) != -12.0 { return 2; }
+    if gradient(three, 3.0, 1.0) != 0.0 { return 3; }
+    73
+}
+"#,
+        73,
+    );
+}
+
+#[test]
 fn builtin_float_sine_retains_its_primitive_derivative() {
     check(
         &derivative_probe("", "let value: Float = 0.0;", "value.sin()"),

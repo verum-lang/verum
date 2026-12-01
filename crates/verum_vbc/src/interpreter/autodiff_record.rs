@@ -38,10 +38,8 @@ fn slot_of(state: &InterpreterState, reg: Reg) -> u32 {
 /// Resolves the tape node a register currently holds, creating a leaf node if
 /// the register is not tracked.
 ///
-/// A mapping is trusted only while the slot still holds the exact bits
-/// recorded with it. Any untracked instruction that overwrote the slot changes
-/// those bits, so the stale entry is ignored and the value enters the tape as
-/// a fresh leaf — the same treatment a literal constant gets.
+/// A stamp also guards against a changed value. Definitions and transfers
+/// clear stale origins explicitly because unrelated values can have equal bits.
 fn node_for(state: &mut InterpreterState, reg: Reg, value: f64) -> Option<TensorId> {
     let slot = slot_of(state, reg);
     let bits = value.to_bits();
@@ -282,15 +280,30 @@ fn propagate_arg_cold(
     source: Option<u32>,
     destination: u32,
 ) {
-    match source.and_then(|slot| state.grad_reg_nodes.get(&slot).copied()) {
+    let node = source.and_then(|slot| state.grad_reg_nodes.get(&slot).copied());
+    set_slot_node(state, destination, node);
+}
+
+fn set_slot_node(
+    state: &mut InterpreterState,
+    destination: u32,
+    node: Option<(TensorId, u64)>,
+) {
+    match node {
         Some(entry) => {
             state.grad_reg_nodes.insert(destination, entry);
         }
         None => {
-            // Equal value bits cannot establish identity with an earlier
-            // invocation that happened to occupy this callee slot.
             state.grad_reg_nodes.remove(&destination);
         }
+    }
+}
+
+/// An independent definition replaces any prior binding at its destination.
+#[inline(always)]
+pub(crate) fn clear_register(state: &mut InterpreterState, dst: Reg) {
+    if state.grad_recording {
+        propagate_arg_cold(state, None, slot_of(state, dst));
     }
 }
 
@@ -306,21 +319,24 @@ pub(crate) fn propagate_move(state: &mut InterpreterState, src: Reg, dst: Reg) {
     propagate_move_cold(state, src, dst);
 }
 
+/// A typed copy can duplicate an aggregate into new storage. Only an
+/// immediate floating result carries the source register's scalar tape node.
+#[inline(always)]
+pub(crate) fn propagate_typed_copy(state: &mut InterpreterState, src: Reg, dst: Reg) {
+    if state.grad_recording {
+        let destination = slot_of(state, dst);
+        let source = state.get_reg(dst).try_as_f64().map(|_| slot_of(state, src));
+        propagate_arg_cold(state, source, destination);
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn propagate_move_cold(state: &mut InterpreterState, src: Reg, dst: Reg) {
     let from = slot_of(state, src);
     let to = slot_of(state, dst);
-    match state.grad_reg_nodes.get(&from).copied() {
-        Some(entry) => {
-            state.grad_reg_nodes.insert(to, entry);
-        }
-        // The source is untracked, so the destination must not keep an older
-        // binding of its own.
-        None => {
-            state.grad_reg_nodes.remove(&to);
-        }
-    }
+    let entry = state.grad_reg_nodes.get(&from).copied();
+    set_slot_node(state, to, entry);
 }
 
 /// Rewrites bindings for a tail call, which shuffles arguments down to the
@@ -408,13 +424,8 @@ fn restore_return_cold(
     return_reg: Reg,
     value_bits: u64,
 ) {
-    if let Some((node, stamp)) = state.grad_pending_return.take() {
-        if stamp == value_bits {
-            state
-                .grad_reg_nodes
-                .insert(caller_base + return_reg.0 as u32, (node, stamp));
-        }
-    }
+    let node = state.grad_pending_return.take().filter(|(_, stamp)| *stamp == value_bits);
+    set_slot_node(state, caller_base + u32::from(return_reg.0), node);
 }
 
 /// Opens a recording scope, seeding one leaf node per `wrt` register.

@@ -5,6 +5,7 @@ use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::super::load_constant;
 use super::bytecode_io::*;
+use crate::instruction::Reg;
 use crate::module::ConstId;
 use crate::value::Value;
 
@@ -45,13 +46,20 @@ pub(in super::super) fn handle_mov(
     Ok(DispatchResult::Continue)
 }
 
+/// A literal is independent of the value that previously occupied its slot.
+#[inline]
+fn set_constant(state: &mut InterpreterState, dst: Reg, value: Value) {
+    state.set_reg(dst, value);
+    super::super::super::autodiff_record::clear_register(state, dst);
+}
+
 pub(in super::super) fn handle_loadk(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let const_id = read_varint(state)? as u32;
     let value = load_constant(state, ConstId(const_id))?;
-    state.set_reg(dst, value);
+    set_constant(state, dst, value);
     Ok(DispatchResult::Continue)
 }
 
@@ -60,7 +68,7 @@ pub(in super::super) fn handle_loadi(
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let value = read_signed_varint(state)?;
-    state.set_reg(dst, Value::from_i64(value));
+    set_constant(state, dst, Value::from_i64(value));
     Ok(DispatchResult::Continue)
 }
 
@@ -69,7 +77,7 @@ pub(in super::super) fn handle_loadf(
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let value = read_f64(state)?;
-    state.set_reg(dst, super::super::exact_f64(value.to_bits(), "LoadF")?);
+    set_constant(state, dst, super::super::exact_f64(value.to_bits(), "LoadF")?);
     Ok(DispatchResult::Continue)
 }
 
@@ -77,7 +85,7 @@ pub(in super::super) fn handle_load_true(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
-    state.set_reg(dst, Value::from_bool(true));
+    set_constant(state, dst, Value::from_bool(true));
     Ok(DispatchResult::Continue)
 }
 
@@ -85,7 +93,7 @@ pub(in super::super) fn handle_load_false(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
-    state.set_reg(dst, Value::from_bool(false));
+    set_constant(state, dst, Value::from_bool(false));
     Ok(DispatchResult::Continue)
 }
 
@@ -93,7 +101,7 @@ pub(in super::super) fn handle_load_unit(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
-    state.set_reg(dst, Value::unit());
+    set_constant(state, dst, Value::unit());
     Ok(DispatchResult::Continue)
 }
 
@@ -118,12 +126,12 @@ pub(in super::super) fn handle_loadt(
     // 256).  A direct `ConstValue` payload (post-specialization) loads
     // the literal. Missing generic identity is rejected below.
     if let crate::types::TypeRef::ConstValue(value) = tr {
-        state.set_reg(dst, Value::from_i64(value));
+        set_constant(state, dst, Value::from_i64(value));
         return Ok(DispatchResult::Continue);
     }
     if let crate::types::TypeRef::ConstSequence(sequence) = tr {
         let value = load_const_sequence(state, &sequence)?;
-        state.set_reg(dst, value);
+        set_constant(state, dst, value);
         return Ok(DispatchResult::Continue);
     }
     fn dispatch_head(
@@ -148,7 +156,7 @@ pub(in super::super) fn handle_loadt(
     let resolved = dispatch_head(&tr, 0).map_err(|message|
         InterpreterError::InvalidBytecode { pc: state.pc() as usize, message })?;
     match resolved {
-        Some(id) => state.set_reg(dst, Value::from_type(id)),
+        Some(id) => set_constant(state, dst, Value::from_type(id)),
         None => return Err(InterpreterError::InvalidBytecode {
             pc: state.pc() as usize, message: "type load has no resolved witness".into(),
         }),
@@ -171,7 +179,7 @@ pub(in super::super) fn handle_load_smalli(
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let value = read_i8(state)? as i64;
-    state.set_reg(dst, Value::from_i64(value));
+    set_constant(state, dst, Value::from_i64(value));
     Ok(DispatchResult::Continue)
 }
 
@@ -179,7 +187,7 @@ pub(in super::super) fn handle_load_nil(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
-    state.set_reg(dst, Value::nil());
+    set_constant(state, dst, Value::nil());
     Ok(DispatchResult::Continue)
 }
 

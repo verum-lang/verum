@@ -1,5 +1,5 @@
 //! Recycled callee slots must not retain an unrelated previous argument's tape.
-use super::{propagate_arg, propagate_arg_from_slot};
+use super::{propagate_arg, propagate_arg_from_slot, restore_return};
 use crate::instruction::Reg;
 use crate::interpreter::{autodiff::TensorId, state::InterpreterState};
 use crate::module::VbcModule;
@@ -31,4 +31,23 @@ fn unknown_register_origin_clears_a_recycled_callee_node() {
     state.grad_reg_nodes.insert(20, (TensorId(7), 3.0_f64.to_bits()));
     propagate_arg_from_slot(&mut state, None, 20);
     assert!(!state.grad_reg_nodes.contains_key(&20), "a pointer without register provenance cannot inherit an earlier node");
+}
+
+#[test]
+fn returned_origin_replaces_a_recycled_caller_node() {
+    let mut state = InterpreterState::new(Shared::new(VbcModule::new("return_boundary".into())).into_arc());
+    state.grad_recording = true;
+    let three = 3.0_f64.to_bits();
+    let slot = 21;
+    for (returned, expected) in [
+        (None, None),
+        (Some((TensorId(9), 4.0_f64.to_bits())), None),
+        (Some((TensorId(9), three)), Some((TensorId(9), three))),
+    ] {
+        state.grad_reg_nodes.insert(slot, (TensorId(7), three));
+        state.grad_pending_return = returned;
+        restore_return(&mut state, 20, Reg(1), three);
+        assert_eq!(state.grad_reg_nodes.get(&slot).copied(), expected);
+        assert!(state.grad_pending_return.is_none());
+    }
 }
