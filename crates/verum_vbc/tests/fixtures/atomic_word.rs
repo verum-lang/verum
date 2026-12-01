@@ -2,6 +2,18 @@
 mod selected_stdlib;
 
 pub fn module() -> verum_vbc::VbcModule {
+    module_for(include_str!(
+        "../../../../core-tests/sync/atomic/word_test.vr"
+    ))
+}
+
+pub fn fields() -> verum_vbc::VbcModule {
+    module_for(include_str!(
+        "../../../../core-tests/sync/atomic/field_test.vr"
+    ))
+}
+
+fn module_for(client: &str) -> verum_vbc::VbcModule {
     use verum_ast::FileId;
     use verum_common::List;
     use verum_fast_parser::FastParser;
@@ -13,7 +25,7 @@ pub fn module() -> verum_vbc::VbcModule {
         ("base/result.vr", "Result"),
         (
             "intrinsics/atomic.vr",
-            "ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_load_u64 atomic_store_u64 atomic_cas_u64 atomic_fetch_add_u64 atomic_fetch_or_u64",
+            "ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_load_u64 atomic_store_u64 atomic_cas_u64 atomic_fetch_add_u64 atomic_fetch_or_u64 atomic_load_u32 atomic_store_u32 atomic_cas_u32 atomic_fetch_add_u32",
         ),
         (
             "sync/atomic.vr",
@@ -25,7 +37,6 @@ pub fn module() -> verum_vbc::VbcModule {
         .enumerate()
         .map(|(index, (path, symbols))| selected_stdlib::source_unit(path, symbols, index))
         .collect();
-    let client = include_str!("../../../../core-tests/sync/atomic/word_test.vr");
     units.push(
         FastParser::new()
             .parse_module_str(client, FileId::new(100))

@@ -13293,7 +13293,7 @@ fn lower_call<'ctx>(
             _ => AtomicRMWBinOp::Add,
         };
 
-        let ptr_val = as_ptr(ctx, ctx.get_register(args.start.0)?, "atomic_ptr")?;
+        let ptr_val = atomic_pointer(ctx, args.start.0)?;
         let value_val = as_i64(ctx, ctx.get_register(args.start.0 + 1)?, "atomic_val")?;
         let ordering_val = if args.count > 2 {
             let ord_raw = as_i64(ctx, ctx.get_register(args.start.0 + 2)?, "atomic_ord")?;
@@ -33588,7 +33588,7 @@ fn lower_sync_extended<'ctx>(
                 }
             };
 
-            let ptr_val = as_ptr(ctx, ctx.get_register(ptr_reg)?, "atomic_rmw_ptr")?;
+            let ptr_val = atomic_pointer(ctx, ptr_reg)?;
             let val_i64 = as_i64(ctx, ctx.get_register(val_reg)?, "atomic_rmw_val")?;
             let sized_val = if size < 8 {
                 ctx.builder()
@@ -36768,6 +36768,18 @@ fn vbc_to_llvm_ordering(ordering: u8) -> AtomicOrdering {
     }
 }
 
+/// A field projection carries both its loaded value and the address of the
+/// selected cell. Atomics consume the address, including after a register move
+/// or control-flow join. An ordinary raw pointer already holds that address.
+fn atomic_pointer<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    reg: u16,
+) -> Result<PointerValue<'ctx>> {
+    let value = ctx.get_register(reg)?;
+    let address = field_address_or_value(ctx, reg, value, "atomic_cell_address")?;
+    as_ptr(ctx, address, "atomic_ptr")
+}
+
 /// Lower AtomicLoad instruction.
 ///
 /// Generates LLVM atomic load with the specified ordering.
@@ -36780,7 +36792,7 @@ fn lower_atomic_load<'ctx>(
 ) -> Result<()> {
     use verum_llvm::values::BasicValue;
 
-    let ptr_val = as_ptr(ctx, ctx.get_register(ptr.0)?, "ptr_val")?;
+    let ptr_val = atomic_pointer(ctx, ptr.0)?;
     let llvm_ordering = vbc_to_llvm_ordering(ordering);
 
     // Get the appropriate integer type for the size
@@ -36835,7 +36847,7 @@ fn lower_atomic_store<'ctx>(
     ordering: u8,
     size: u8,
 ) -> Result<()> {
-    let ptr_val = as_ptr(ctx, ctx.get_register(ptr.0)?, "ptr_val")?;
+    let ptr_val = atomic_pointer(ctx, ptr.0)?;
     let value = as_i64(ctx, ctx.get_register(val.0)?, "value")?;
     let llvm_ordering = vbc_to_llvm_ordering(ordering);
     let llvm_ctx = ctx.types().context();
@@ -36909,7 +36921,7 @@ fn lower_atomic_cas<'ctx>(
     ordering: u8,
     size: u8,
 ) -> Result<()> {
-    let ptr_val = as_ptr(ctx, ctx.get_register(ptr.0)?, "ptr_val")?;
+    let ptr_val = atomic_pointer(ctx, ptr.0)?;
     let expected_val = as_i64(ctx, ctx.get_register(expected.0)?, "expected_val")?;
     let desired_val = as_i64(ctx, ctx.get_register(desired.0)?, "desired_val")?;
     let llvm_ordering = vbc_to_llvm_ordering(ordering);

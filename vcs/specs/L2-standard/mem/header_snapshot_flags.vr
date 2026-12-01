@@ -9,6 +9,7 @@ mount core.mem.header.{AllocationHeader, FLAG_PINNED, FLAG_SHARED};
 fn main() {
     let mut allocation = AllocationHeader.new(37, 8, 41, 1);
     let initial = MemHeaderView.from_header(&allocation);
+    assert(initial.generation() == 1);
     allocation.set_flag(FLAG_PINNED | FLAG_SHARED);
     let observed = MemHeaderView.from_header(&allocation);
     allocation.clear_flag(FLAG_SHARED);
