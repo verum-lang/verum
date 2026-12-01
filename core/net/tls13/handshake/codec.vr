@@ -102,45 +102,87 @@ public fn put_bytes(out: &mut List<Byte>, bytes: &[Byte]) {
     out.extend_from_slice(bytes);
 }
 
-/// Reserve a u8 length prefix, call `f` to emit the variable-length
-/// body, then back-patch the length. Fails if body > 255 bytes.
+/// A reserved TLS length field. Finish the field in the same output list
+/// after its body has been appended, finishing any nested fields first.
+pub(in core.net.tls13.handshake) type TlsVectorPrefix is { start: Int, width: Int };
+
+implement TlsVectorPrefix {
+    pub(in core.net.tls13.handshake) fn u8(out: &mut List<Byte>) -> TlsVectorPrefix {
+        let start = out.len();
+        put_u8(out, 0_u8);
+        TlsVectorPrefix { start, width: 1 }
+    }
+
+    pub(in core.net.tls13.handshake) fn u16(out: &mut List<Byte>) -> TlsVectorPrefix {
+        let start = out.len();
+        put_u16(out, 0_u16);
+        TlsVectorPrefix { start, width: 2 }
+    }
+
+    pub(in core.net.tls13.handshake) fn u24(out: &mut List<Byte>) -> TlsVectorPrefix {
+        let start = out.len();
+        put_u24(out, 0_u32);
+        TlsVectorPrefix { start, width: 3 }
+    }
+
+    pub(in core.net.tls13.handshake) fn finish(self, out: &mut List<Byte>) -> Result<(), CodecError> {
+        let len = out.len() - self.start - self.width;
+        if len < 0 { return Result.Err(CodecError.Truncated); }
+        if len >= (1 << (8 * self.width)) { return Result.Err(CodecError.Overflow); }
+        let mut i = self.width;
+        let mut rest = len;
+        while i > 0 {
+            i = i - 1;
+            out[self.start + i] = (rest & 0xFF) as Byte;
+            rest = rest >> 8;
+        }
+        Result.Ok(())
+    }
+}
+
+pub(in core.net.tls13.handshake) fn put_opaque_u8(out: &mut List<Byte>, bytes: &[Byte]) -> Result<(), CodecError> {
+    let prefix = TlsVectorPrefix.u8(out);
+    put_bytes(out, bytes);
+    prefix.finish(out)
+}
+
+/// Write a u8-prefixed vector. A body error leaves its output and reserved prefix in place.
 public fn vec_u8<F>(out: &mut List<Byte>, f: F) -> Result<(), CodecError>
 where F: fn(&mut List<Byte>) -> Result<(), CodecError>,
 {
-    let pos = out.len();
-    out.push(0_u8);
+    let prefix = TlsVectorPrefix.u8(out);
     f(out)?;
-    let len = out.len() - pos - 1;
-    if len > 255 { return Result.Err(CodecError.Overflow); }
-    out[pos] = len as Byte;
-    Result.Ok(())
+    prefix.finish(out)
 }
 
+pub(in core.net.tls13.handshake) fn put_opaque_u16(out: &mut List<Byte>, bytes: &[Byte]) -> Result<(), CodecError> {
+    let prefix = TlsVectorPrefix.u16(out);
+    put_bytes(out, bytes);
+    prefix.finish(out)
+}
+
+/// Write a u16-prefixed vector. A body error leaves its output and reserved prefix in place.
 public fn vec_u16<F>(out: &mut List<Byte>, f: F) -> Result<(), CodecError>
 where F: fn(&mut List<Byte>) -> Result<(), CodecError>,
 {
-    let pos = out.len();
-    out.push(0_u8); out.push(0_u8);
+    let prefix = TlsVectorPrefix.u16(out);
     f(out)?;
-    let len = out.len() - pos - 2;
-    if len > 65535 { return Result.Err(CodecError.Overflow); }
-    out[pos] = ((len >> 8) & 0xFF) as Byte;
-    out[pos + 1] = (len & 0xFF) as Byte;
-    Result.Ok(())
+    prefix.finish(out)
 }
 
+pub(in core.net.tls13.handshake) fn put_opaque_u24(out: &mut List<Byte>, bytes: &[Byte]) -> Result<(), CodecError> {
+    let prefix = TlsVectorPrefix.u24(out);
+    put_bytes(out, bytes);
+    prefix.finish(out)
+}
+
+/// Write a u24-prefixed vector. A body error leaves its output and reserved prefix in place.
 public fn vec_u24<F>(out: &mut List<Byte>, f: F) -> Result<(), CodecError>
 where F: fn(&mut List<Byte>) -> Result<(), CodecError>,
 {
-    let pos = out.len();
-    out.push(0_u8); out.push(0_u8); out.push(0_u8);
+    let prefix = TlsVectorPrefix.u24(out);
     f(out)?;
-    let len = out.len() - pos - 3;
-    if len > 16_777_215 { return Result.Err(CodecError.Overflow); }
-    out[pos]     = ((len >> 16) & 0xFF) as Byte;
-    out[pos + 1] = ((len >>  8) & 0xFF) as Byte;
-    out[pos + 2] = (len & 0xFF) as Byte;
-    Result.Ok(())
+    prefix.finish(out)
 }
 
 // =============================================================================

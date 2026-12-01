@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: tls13, callable, async
+// @expected-error: E400
+// @expected-error-count: 1
+
+module tls_async_vector_writer;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.net.tls13.handshake.codec.{CodecError, vec_u16};
+
+async fn size_hint() -> Int { 4 }
+async fn delayed_body(out: &mut List<Byte>) -> Result<(), CodecError> {
+    out.push(size_hint().await as Byte);
+    Result.Ok(())
+}
+fn cannot_write_later(out: &mut List<Byte>) -> Result<(), CodecError> {
+    vec_u16(out, delayed_body)
+}

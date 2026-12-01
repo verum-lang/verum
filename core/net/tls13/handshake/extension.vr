@@ -53,7 +53,7 @@ mount core.collections.list.{List};
 mount core.net.tls13.handshake.codec.{
     Tls13HandshakeReader, CodecError,
     put_u8, put_u16, put_u24, put_u32, put_bytes,
-    vec_u8, vec_u16, vec_u24,
+    TlsVectorPrefix, put_opaque_u8, put_opaque_u16,
 };
 mount core.net.tls13.version.{ProtocolVersion, TLS_1_3};
 mount core.net.tls13.named_group.{NamedGroup};
@@ -212,210 +212,150 @@ implement Extension {
 /// CertificateRequest / Certificate.certificate_entry surrounded by
 /// a u16 length prefix.
 public fn encode_extensions_block(exts: &List<Extension>, out: &mut List<Byte>) -> Result<(), CodecError> {
-    vec_u16(out, |b| {
-        let mut i: Int = 0;
-        while i < exts.len() {
-            encode_extension(&exts[i], b)?;
-            i = i + 1;
-        }
-        Result.Ok(())
-    })
+    let block = TlsVectorPrefix.u16(out);
+    let mut i: Int = 0;
+    while i < exts.len() {
+        encode_extension(&exts[i], out)?;
+        i = i + 1;
+    }
+    block.finish(out)
+}
+
+fn begin_extension(out: &mut List<Byte>, code: UInt16) -> TlsVectorPrefix {
+    put_u16(out, code);
+    TlsVectorPrefix.u16(out)
 }
 
 public fn encode_extension(ext: &Extension, out: &mut List<Byte>) -> Result<(), CodecError> {
-    match ext {
+    let payload = match ext {
         Extension.ServerNameExt { names } => {
-            put_u16(out, EXT_SERVER_NAME);
-            vec_u16(out, |b| {
-                // ServerNameList .= ServerName server_name_list<1..2^16-1>
-                vec_u16(b, |b2| {
-                    let mut i: Int = 0;
-                    while i < names.len() {
-                        put_u8(b2, 0_u8);           // name_type = host_name
-                        let name_bytes = names[i].host_name.as_bytes();
-                        vec_u16(b2, |b3| {
-                            put_bytes(b3, name_bytes);
-                            Result.Ok(())
-                        })?;
-                        i = i + 1;
-                    }
-                    Result.Ok(())
-                })
-            })
-        },
-
-        Extension.SupportedGroupsExt { groups } => {
-            put_u16(out, EXT_SUPPORTED_GROUPS);
-            vec_u16(out, |b| {
-                vec_u16(b, |b2| {
-                    let mut i: Int = 0;
-                    while i < groups.len() {
-                        put_u16(b2, groups[i].to_u16());
-                        i = i + 1;
-                    }
-                    Result.Ok(())
-                })
-            })
-        },
-
-        Extension.SignatureAlgorithmsExt { schemes } => encode_sig_schemes_ext(
-            EXT_SIGNATURE_ALGORITHMS, schemes, out),
-
-        Extension.SignatureAlgorithmsCertExt { schemes } => encode_sig_schemes_ext(
-            EXT_SIGNATURE_ALGORITHMS_CERT, schemes, out),
-
-        Extension.AlpnExt { protocols } => {
-            put_u16(out, EXT_ALPN);
-            vec_u16(out, |b| {
-                vec_u16(b, |b2| {
-                    let mut i: Int = 0;
-                    while i < protocols.len() {
-                        vec_u8(b2, |b3| { put_bytes(b3, protocols[i].as_slice()); Result.Ok(()) })?;
-                        i = i + 1;
-                    }
-                    Result.Ok(())
-                })
-            })
-        },
-
-        Extension.SupportedVersionsClient { versions } => {
-            put_u16(out, EXT_SUPPORTED_VERSIONS);
-            vec_u16(out, |b| {
-                vec_u8(b, |b2| {
-                    let mut i: Int = 0;
-                    while i < versions.len() {
-                        put_u16(b2, versions[i].to_u16());
-                        i = i + 1;
-                    }
-                    Result.Ok(())
-                })
-            })
-        },
-
-        Extension.SupportedVersionsServer { selected } => {
-            put_u16(out, EXT_SUPPORTED_VERSIONS);
-            vec_u16(out, |b| {
-                put_u16(b, selected.to_u16());
-                Result.Ok(())
-            })
-        },
-
-        Extension.KeyShareClient { shares } => {
-            put_u16(out, EXT_KEY_SHARE);
-            vec_u16(out, |b| {
-                vec_u16(b, |b2| {
-                    let mut i: Int = 0;
-                    while i < shares.len() {
-                        put_u16(b2, shares[i].group.to_u16());
-                        vec_u16(b2, |b3| { put_bytes(b3, shares[i].key_exchange.as_slice()); Result.Ok(()) })?;
-                        i = i + 1;
-                    }
-                    Result.Ok(())
-                })
-            })
-        },
-
-        Extension.KeyShareServer { share } => {
-            put_u16(out, EXT_KEY_SHARE);
-            vec_u16(out, |b| {
-                put_u16(b, share.group.to_u16());
-                vec_u16(b, |b2| { put_bytes(b2, share.key_exchange.as_slice()); Result.Ok(()) })
-            })
-        },
-
-        Extension.KeyShareHelloRetryRequest { selected_group } => {
-            put_u16(out, EXT_KEY_SHARE);
-            vec_u16(out, |b| {
-                put_u16(b, selected_group.to_u16());
-                Result.Ok(())
-            })
-        },
-
-        Extension.PskKeyExchangeModesExt { modes } => {
-            put_u16(out, EXT_PSK_KEY_EXCHANGE_MODES);
-            vec_u16(out, |b| {
-                vec_u8(b, |b2| {
-                    let mut i: Int = 0;
-                    while i < modes.len() { put_u8(b2, modes[i].to_u8()); i = i + 1; }
-                    Result.Ok(())
-                })
-            })
-        },
-
-        Extension.EarlyDataExt(ind) => {
-            put_u16(out, EXT_EARLY_DATA);
-            match ind {
-                EarlyDataIndication.EarlyDataClient => {
-                    put_u16(out, 0_u16);   // empty
-                },
-                EarlyDataIndication.EarlyDataTicket { max_early_data_size } => {
-                    put_u16(out, 4_u16);
-                    put_u32(out, max_early_data_size);
-                },
-            }
-            Result.Ok(())
-        },
-
-        Extension.CookieExt { cookie } => {
-            put_u16(out, EXT_COOKIE);
-            vec_u16(out, |b| {
-                vec_u16(b, |b2| { put_bytes(b2, cookie.as_slice()); Result.Ok(()) })
-            })
-        },
-
-        Extension.StatusRequestExt => {
-            put_u16(out, EXT_STATUS_REQUEST);
-            // Minimal CertificateStatusRequest per RFC 6066 §8:
-            //  status_type = ocsp(1); responder_id_list<0..2^16-1>=[];
-            //  request_extensions<0..2^16-1>=[]
-            vec_u16(out, |b| {
-                put_u8(b, 1_u8);
-                put_u16(b, 0_u16);
-                put_u16(b, 0_u16);
-                Result.Ok(())
-            })
-        },
-
-        Extension.QuicTransportParametersExt { params } => {
-            put_u16(out, EXT_QUIC_TRANSPORT_PARAMETERS);
-            vec_u16(out, |b| { put_bytes(b, params.as_slice()); Result.Ok(()) })
-        },
-
-        Extension.RecordSizeLimitExt { limit } => {
-            put_u16(out, EXT_RECORD_SIZE_LIMIT);
-            vec_u16(out, |b| { put_u16(b, limit); Result.Ok(()) })
-        },
-
-        Extension.PostHandshakeAuthExt => {
-            // RFC 8446 §4.6.2 — zero-length body.
-            put_u16(out, EXT_POST_HANDSHAKE_AUTH);
-            put_u16(out, 0_u16);
-            Result.Ok(())
-        },
-
-        Extension.Unknown { ext_type, data } => {
-            put_u16(out, ext_type);
-            vec_u16(out, |b| { put_bytes(b, data.as_slice()); Result.Ok(()) })
-        },
-    }
-}
-
-fn encode_sig_schemes_ext(
-    ext_type: UInt16,
-    schemes: &List<SignatureScheme>,
-    out: &mut List<Byte>,
-) -> Result<(), CodecError> {
-    put_u16(out, ext_type);
-    vec_u16(out, |b| {
-        vec_u16(b, |b2| {
+            let payload = begin_extension(out, EXT_SERVER_NAME);
+            let list = TlsVectorPrefix.u16(out);
             let mut i: Int = 0;
-            while i < schemes.len() {
-                put_u16(b2, schemes[i].to_u16());
+            while i < names.len() {
+                put_u8(out, 0_u8); // host_name
+                put_opaque_u16(out, names[i].host_name.as_bytes())?;
                 i = i + 1;
             }
-            Result.Ok(())
-        })
-    })
+            list.finish(out)?;
+            payload
+        },
+        Extension.SupportedGroupsExt { groups } => {
+            let payload = begin_extension(out, EXT_SUPPORTED_GROUPS);
+            let list = TlsVectorPrefix.u16(out);
+            let mut i: Int = 0;
+            while i < groups.len() { put_u16(out, groups[i].to_u16()); i = i + 1; }
+            list.finish(out)?;
+            payload
+        },
+        Extension.SignatureAlgorithmsExt { schemes } => {
+            let payload = begin_extension(out, EXT_SIGNATURE_ALGORITHMS);
+            encode_sig_schemes(schemes, out)?;
+            payload
+        },
+        Extension.SignatureAlgorithmsCertExt { schemes } => {
+            let payload = begin_extension(out, EXT_SIGNATURE_ALGORITHMS_CERT);
+            encode_sig_schemes(schemes, out)?;
+            payload
+        },
+        Extension.AlpnExt { protocols } => {
+            let payload = begin_extension(out, EXT_ALPN);
+            let list = TlsVectorPrefix.u16(out);
+            let mut i: Int = 0;
+            while i < protocols.len() { put_opaque_u8(out, protocols[i].as_slice())?; i = i + 1; }
+            list.finish(out)?;
+            payload
+        },
+        Extension.SupportedVersionsClient { versions } => {
+            let payload = begin_extension(out, EXT_SUPPORTED_VERSIONS);
+            let list = TlsVectorPrefix.u8(out);
+            let mut i: Int = 0;
+            while i < versions.len() { put_u16(out, versions[i].to_u16()); i = i + 1; }
+            list.finish(out)?;
+            payload
+        },
+        Extension.SupportedVersionsServer { selected } => {
+            let payload = begin_extension(out, EXT_SUPPORTED_VERSIONS);
+            put_u16(out, selected.to_u16());
+            payload
+        },
+        Extension.KeyShareClient { shares } => {
+            let payload = begin_extension(out, EXT_KEY_SHARE);
+            let list = TlsVectorPrefix.u16(out);
+            let mut i: Int = 0;
+            while i < shares.len() {
+                put_u16(out, shares[i].group.to_u16());
+                put_opaque_u16(out, shares[i].key_exchange.as_slice())?;
+                i = i + 1;
+            }
+            list.finish(out)?;
+            payload
+        },
+        Extension.KeyShareServer { share } => {
+            let payload = begin_extension(out, EXT_KEY_SHARE);
+            put_u16(out, share.group.to_u16());
+            put_opaque_u16(out, share.key_exchange.as_slice())?;
+            payload
+        },
+        Extension.KeyShareHelloRetryRequest { selected_group } => {
+            let payload = begin_extension(out, EXT_KEY_SHARE);
+            put_u16(out, selected_group.to_u16());
+            payload
+        },
+        Extension.PskKeyExchangeModesExt { modes } => {
+            let payload = begin_extension(out, EXT_PSK_KEY_EXCHANGE_MODES);
+            let list = TlsVectorPrefix.u8(out);
+            let mut i: Int = 0;
+            while i < modes.len() { put_u8(out, modes[i].to_u8()); i = i + 1; }
+            list.finish(out)?;
+            payload
+        },
+        Extension.EarlyDataExt(ind) => {
+            let payload = begin_extension(out, EXT_EARLY_DATA);
+            match ind {
+                EarlyDataIndication.EarlyDataClient => {},
+                EarlyDataIndication.EarlyDataTicket { max_early_data_size } => put_u32(out, max_early_data_size),
+            }
+            payload
+        },
+        Extension.CookieExt { cookie } => {
+            let payload = begin_extension(out, EXT_COOKIE);
+            put_opaque_u16(out, cookie.as_slice())?;
+            payload
+        },
+        Extension.StatusRequestExt => {
+            let payload = begin_extension(out, EXT_STATUS_REQUEST);
+            // OCSP, empty responder list, empty request extensions.
+            put_u8(out, 1_u8);
+            put_u16(out, 0_u16);
+            put_u16(out, 0_u16);
+            payload
+        },
+        Extension.QuicTransportParametersExt { params } => {
+            let payload = begin_extension(out, EXT_QUIC_TRANSPORT_PARAMETERS);
+            put_bytes(out, params.as_slice());
+            payload
+        },
+        Extension.RecordSizeLimitExt { limit } => {
+            let payload = begin_extension(out, EXT_RECORD_SIZE_LIMIT);
+            put_u16(out, limit);
+            payload
+        },
+        Extension.PostHandshakeAuthExt => begin_extension(out, EXT_POST_HANDSHAKE_AUTH),
+        Extension.Unknown { ext_type, data } => {
+            let payload = begin_extension(out, ext_type);
+            put_bytes(out, data.as_slice());
+            payload
+        },
+    };
+    payload.finish(out)
+}
+
+fn encode_sig_schemes(schemes: &List<SignatureScheme>, out: &mut List<Byte>) -> Result<(), CodecError> {
+    let list = TlsVectorPrefix.u16(out);
+    let mut i: Int = 0;
+    while i < schemes.len() { put_u16(out, schemes[i].to_u16()); i = i + 1; }
+    list.finish(out)
 }
 
 // =============================================================================

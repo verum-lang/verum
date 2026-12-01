@@ -53,7 +53,7 @@ mount core.net.tls13.keyschedule.derive_secret.{
 };
 mount core.net.tls13.keyschedule.schedule.{EarlySecret, SecretBytes};
 mount core.net.tls13.handshake.codec.{
-    put_u8, put_u16, put_u24, put_u32, put_bytes, vec_u16, CodecError,
+    put_u32, put_opaque_u8, put_opaque_u16, TlsVectorPrefix, CodecError,
 };
 
 // =============================================================================
@@ -82,6 +82,24 @@ public type OfferedPsks is {
     binders:    List<List<Byte>>,
 };
 
+implement PskIdentity {
+    public fn new(identity: List<Byte>, obfuscated_age: UInt32) -> Result<PskIdentity, CodecError> {
+        if identity.len() == 0 { return Result.Err(CodecError.InvalidValue("empty PSK identity")); }
+        if identity.len() > 65535 { return Result.Err(CodecError.Overflow); }
+        Result.Ok(PskIdentity { identity, obfuscated_age })
+    }
+}
+
+implement OfferedPsks {
+    /// Identities and binders occupy corresponding positions on the wire.
+    public fn new(identities: List<PskIdentity>, binders: List<List<Byte>>) -> Result<OfferedPsks, CodecError> {
+        if identities.len() == 0 || identities.len() != binders.len() {
+            return Result.Err(CodecError.InvalidValue("PSK offer requires one binder per identity"));
+        }
+        Result.Ok(OfferedPsks { identities, binders })
+    }
+}
+
 // =============================================================================
 // Extension encoder — emits the "truncated" ClientHello bytes that
 // the binder computation needs, plus the full form once binders are
@@ -94,34 +112,30 @@ public type OfferedPsks is {
 /// binder list itself. Caller hashes `ch_prefix || identities_encoded`
 /// to produce the binder input.
 public fn encode_identities(idents: &List<PskIdentity>, out: &mut List<Byte>) -> Result<(), CodecError> {
-    vec_u16(out, |b| {
-        let mut i: Int = 0;
-        while i < idents.len() {
-            vec_u16(b, |b2| {
-                put_bytes(b2, idents[i].identity.as_slice());
-                Result.Ok(())
-            })?;
-            put_u32(b, idents[i].obfuscated_age);
-            i = i + 1;
-        }
-        Result.Ok(())
-    })
+    let identities = TlsVectorPrefix.u16(out);
+    if idents.len() == 0 { return Result.Err(CodecError.InvalidValue("empty PSK identity list")); }
+    let mut i: Int = 0;
+    while i < idents.len() {
+        put_opaque_u16(out, idents[i].identity.as_slice())?;
+        put_u32(out, idents[i].obfuscated_age);
+        i = i + 1;
+    }
+    identities.finish(out)
 }
 
 /// Serialize the binders block. `binder_size` is the HMAC-Hash output
 /// length in bytes (32 for SHA-256, 48 for SHA-384). One binder per
 /// identity, length-prefixed with u8.
 public fn encode_binders(binders: &List<List<Byte>>, out: &mut List<Byte>) -> Result<(), CodecError> {
-    vec_u16(out, |b| {
-        let mut i: Int = 0;
-        while i < binders.len() {
-            let bin = &binders[i];
-            put_u8(b, bin.len() as UInt8);
-            put_bytes(b, bin.as_slice());
-            i = i + 1;
-        }
-        Result.Ok(())
-    })
+    let block = TlsVectorPrefix.u16(out);
+    if binders.len() == 0 { return Result.Err(CodecError.InvalidValue("empty PSK binder list")); }
+    let mut i: Int = 0;
+    while i < binders.len() {
+        if binders[i].len() < 32 { return Result.Err(CodecError.InvalidValue("PSK binder shorter than 32 bytes")); }
+        put_opaque_u8(out, binders[i].as_slice())?;
+        i = i + 1;
+    }
+    block.finish(out)
 }
 
 /// Convenience: encode the full `pre_shared_key` extension body
@@ -195,12 +209,14 @@ public fn compute_binder(
         HashKind.Sha256 => {
             let mut h = HmacSha256.new(finished_key.as_slice());
             h.update(truncated_ch_hash);
-            h.finalize().to_list()
+            let digest = h.finalize();
+            List.from_slice(&digest[..])
         },
         HashKind.Sha384 => {
             let mut h = HmacSha384.new(finished_key.as_slice());
             h.update(truncated_ch_hash);
-            h.finalize().to_list()
+            let digest = h.finalize();
+            List.from_slice(&digest[..])
         },
     };
     Result.Ok(mac)
