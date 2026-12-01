@@ -198,6 +198,41 @@ fn shape_element_count(shape: &[USize]) -> USize {
     count
 }
 
+public(in core.math) fn resolve_reshape_shape(count: USize, requested: &[ISize]) -> List<USize> {
+    let mut resolved: List<USize> = List.with_capacity(requested.len() as Int);
+    let mut inferred: Maybe<Int> = Maybe.None;
+    for axis in 0..requested.len() {
+        let extent = requested[axis];
+        assert(extent >= -1, "reshape: negative axis other than -1");
+        if extent == -1 {
+            assert(inferred is Maybe.None, "reshape: more than one inferred axis");
+            inferred = Maybe.Some(axis as Int);
+            resolved.push(1);
+        } else {
+            resolved.push(extent as USize);
+        }
+    }
+
+    match inferred {
+        Maybe.Some(axis) => {
+            // Exact division by each fixed extent also handles empty tensors
+            // whose nonzero extents alone would overflow a product.
+            let mut missing = count;
+            for index in 0..resolved.len() {
+                let extent = resolved[index];
+                assert(extent != 0, "reshape: cannot infer an axis from a zero-sized product");
+                assert(missing % extent == 0, "reshape: element count must match");
+                missing /= extent;
+            }
+            resolved[axis] = missing;
+        }
+        Maybe.None => {
+            assert(shape_element_count(resolved.as_slice()) == count, "reshape: element count must match");
+        }
+    }
+    resolved
+}
+
 // Storage backend
 type TensorStorage is
     | Owned(RawPtr, USize)           // Owned memory (ptr, size)

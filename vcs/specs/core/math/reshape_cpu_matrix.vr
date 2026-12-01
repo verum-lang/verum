@@ -1,0 +1,23 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, shape
+
+module core.math.reshape_kernel_checks;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.simple.eye;
+mount core.math.tensor.resolve_reshape_shape;
+
+fn probe_kernel_product() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let shape = resolve_reshape_shape(9, &[1, -1]);
+    let entry: Float = @vbc(TENSOR_GET_SCALAR,
+        @vbc(TENSOR_MATMUL,
+            @vbc(TENSOR_RESHAPE, eye(3), shape),
+            @vbc(TENSOR_TRANSPOSE,
+                @vbc(TENSOR_RESHAPE, eye(3), shape))), 0);
+    if entry == 3.0 { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_kernel_product() == 1 { 0 } else { 1 } }
