@@ -25,7 +25,7 @@
 //
 
 //  * `ConnectionLease` — RAII guard; on drop, returns the connection
-//  to its pool (via a weak reference to the UpstreamPool).
+//  to its pool (via a shared handle to the pool state).
 //
 
 // Out of scope for phase 2 — deferred to phase 3:
@@ -47,11 +47,10 @@ module core.net.proxy.upstream_pool;
 
 mount core.collections.list.{List};
 mount core.collections.map.{Map};
-mount core.time.{Instant, SystemTime};
+mount core.time.instant.Instant;
 mount core.sync.Mutex;
 mount core.net.tcp.{TcpStream};
-mount core.net.addr.{SocketAddr};
-mount core.net.http.{HttpPoolConfig};
+mount core.net.http.{HttpPoolConfig, PoolKey};
 
 // =============================================================================
 // Upstream
@@ -78,6 +77,10 @@ implement Upstream {
             name: label,
             weight: 1,
         }
+    }
+
+    fn pool_key(&self) -> PoolKey {
+        PoolKey.new(self.scheme.clone(), self.host.clone(), self.port)
     }
 
     public fn with_weight(self, weight: Int) -> Upstream {
@@ -126,192 +129,133 @@ implement PartialEq for Upstream {
 
 implement Eq for Upstream {}
 
-/// Map-key for the pool — same shape as Upstream minus labelling.
-type UpstreamKey is {
-    scheme: Text,
-    host: Text,
-    port: Int,
-};
-
-implement UpstreamKey {
-    fn from_upstream(u: &Upstream) -> UpstreamKey {
-        UpstreamKey {
-            scheme: u.scheme.clone(),
-            host: u.host.clone(),
-            port: u.port,
-        }
-    }
-}
-
-implement PartialEq for UpstreamKey {
-    fn eq(&self, other: &UpstreamKey) -> Bool {
-        self.scheme == other.scheme
-            && self.host == other.host
-            && self.port == other.port
-    }
-}
-
-implement Eq for UpstreamKey {}
-
-implement Hash for UpstreamKey {
-    fn hash(&self, h: &mut Hasher) {
-        h.write_str(&self.scheme);
-        h.write_str(&self.host);
-        h.write_int(self.port);
-    }
-}
-
-implement Clone for UpstreamKey {
-    fn clone(&self) -> UpstreamKey {
-        UpstreamKey {
-            scheme: self.scheme.clone(),
-            host: self.host.clone(),
-            port: self.port,
-        }
-    }
-}
-
-// =============================================================================
-// IdleConn / ConnectionLease
-// =============================================================================
-
-type IdleConn is {
+type affine IdleConn is {
     stream: TcpStream,
-    last_used_ms: Int,
-    in_flight: Int,
+    opened: Instant,
+    last_used: Instant,
 };
 
-/// RAII-style guard that releases a connection back to its pool on drop.
-/// Returned from `UpstreamPool.acquire(...)`.
-public type ConnectionLease is {
-    stream: Maybe<TcpStream>,
-    upstream: UpstreamKey,
+implement IdleConn {
+    fn within_lifetime(&self, now: Instant, config: &HttpPoolConfig) -> Bool {
+        let limit = config.max_lifetime_ms();
+        limit <= 0 || now.saturating_duration_since(self.opened).as_millis() < limit
+    }
+}
+
+type IdlePool is {
+    by_origin: Map<PoolKey, List<IdleConn>>,
+    count: Int,
+};
+
+implement IdlePool {
+    fn take(&mut self, key: &PoolKey, now: Instant, config: &HttpPoolConfig) -> Maybe<IdleConn> {
+        let mut bucket = match self.by_origin.remove(key.clone()) {
+            Maybe.Some(entries) => entries,
+            Maybe.None => return Maybe.None,
+        };
+        while let Maybe.Some(conn) = bucket.pop() {
+            self.count = self.count - 1;
+            if now.saturating_duration_since(conn.last_used).as_millis() < config.idle_timeout_ms()
+                && conn.within_lifetime(now, config) {
+                if !bucket.is_empty() { self.by_origin.insert(key.clone(), bucket); }
+                return Maybe.Some(conn);
+            }
+        }
+        Maybe.None
+    }
+
+    fn put(&mut self, key: PoolKey, conn: IdleConn, config: &HttpPoolConfig) {
+        let per_origin = config.max_per_host();
+        if per_origin <= 0 || config.max_idle() <= 0 || config.idle_timeout_ms() <= 0 { return; }
+        if !conn.within_lifetime(conn.last_used, config) { return; }
+        let size = self.idle_count(&key);
+        if size < per_origin && self.count >= config.max_idle() { return; }
+        let bucket = self.by_origin.entry(key).or_insert(List.new());
+        if size >= per_origin { bucket.remove(0); } else { self.count = self.count + 1; }
+        bucket.push(conn);
+    }
+
+    fn idle_count(&self, key: &PoolKey) -> Int {
+        match self.by_origin.get_key_value(key) {
+            Maybe.Some((_, entries)) => entries.len(),
+            Maybe.None => 0,
+        }
+    }
+}
+
+type PoolState is {
+    config: HttpPoolConfig,
+    idle: Mutex<IdlePool>,
+};
+
+/// One TCP stream checked out from a pool. Dropping the lease permits reuse.
+public type affine ConnectionLease is {
+    conn: Maybe<IdleConn>,
+    upstream: PoolKey,
     pool: Shared<PoolState>,
 };
 
 implement ConnectionLease {
-    /// Borrow the underlying TcpStream mutably.
     public fn stream_mut(&mut self) -> &mut TcpStream {
-        match &mut self.stream {
-            Maybe.Some(s) => s,
-            Maybe.None    => panic("ConnectionLease: connection already released"),
+        match &mut self.conn {
+            Maybe.Some(conn) => &mut conn.stream,
+            Maybe.None => panic("ConnectionLease: connection already released"),
         }
     }
 
-    /// Explicitly close instead of returning to pool. Useful when the
-    /// caller detected a protocol error that makes reuse unsafe.
-    public fn close(mut self) {
-        self.stream = Maybe.None;
-    }
+    /// Close a connection that should not be reused.
+    public fn close(mut self) { self.conn = Maybe.None; }
 }
 
-// =============================================================================
-// PoolState + UpstreamPool
-// =============================================================================
-
-type PoolState is {
-    config: HttpPoolConfig,
-    idle: Mutex<Map<UpstreamKey, List<IdleConn>>>,
-};
-
-/// Per-process connection pool shared across all handlers.
+/// Per-origin idle connections shared by all leases from this pool.
 public type UpstreamPool is {
     state: Shared<PoolState>,
 };
 
 implement UpstreamPool {
     public fn new(config: HttpPoolConfig) -> UpstreamPool {
-        UpstreamPool {
-            state: Shared.new(PoolState {
-                config: config,
-                idle: Mutex.new(Map.new()),
-            }),
-        }
+        let idle = IdlePool { by_origin: Map.new(), count: 0 };
+        UpstreamPool { state: Shared.new(PoolState { config: config, idle: Mutex.new(idle) }) }
     }
 
-    /// Default configuration — 100 total idle, 10 per host, 90s timeout.
-    public fn default() -> UpstreamPool {
-        UpstreamPool.new(HttpPoolConfig.new())
-    }
+    /// Defaults to 100 idle streams, 10 per origin and 90 seconds of idle time.
+    public fn default() -> UpstreamPool { UpstreamPool.new(HttpPoolConfig.new()) }
 
-    /// Acquire a connection to the given upstream. Reuses an idle one if
-    /// available and still fresh; otherwise opens a new TCP socket.
-    pub async fn acquire(&self, upstream: &Upstream) -> Result<ConnectionLease, Text> {
-        let key = UpstreamKey.from_upstream(upstream);
-        let reused = self.try_take_idle(&key);
-        let stream = match reused {
-            Maybe.Some(s) => s,
-            Maybe.None => match TcpStream.connect(upstream.addr().as_str()) {
-                Result.Ok(s)  => s,
+    /// Reuse a fresh stream or connect with the mutex released.
+    public async fn acquire(&self, upstream: &Upstream) -> Result<ConnectionLease, Text> {
+        let key = upstream.pool_key();
+        let mut reused = {
+            let mut idle = self.state.idle.lock_recover();
+            idle.take(&key, Instant.now(), &self.state.config)
+        };
+        let conn = match reused.take() {
+            Maybe.Some(existing) => existing,
+            Maybe.None => match TcpStream.connect_async((&upstream.host, upstream.port)).await {
                 Result.Err(e) => return Result.Err(f"connect to {upstream.name}: {e}"),
+                Result.Ok(stream) => {
+                    let now = Instant.now();
+                    IdleConn { stream: stream, opened: now, last_used: now }
+                },
             },
         };
-        Result.Ok(ConnectionLease {
-            stream: Maybe.Some(stream),
-            upstream: key,
-            pool: self.state.clone(),
-        })
+        Result.Ok(ConnectionLease { conn: Maybe.Some(conn), upstream: key, pool: self.state.clone() })
     }
 
-    /// Internal: pull a fresh idle connection out of the pool if present.
-    /// Drops connections whose `idle_timeout_ms` has elapsed.
-    fn try_take_idle(&self, key: &UpstreamKey) -> Maybe<TcpStream> {
-        let mut idle = self.state.idle.lock().unwrap_or_else(|p| p.into_inner());
-        let bucket = match idle.get_mut(key) {
-            Maybe.Some(b) => b,
-            Maybe.None => return Maybe.None,
-        };
-        let now = SystemTime.now().duration_since_epoch().as_millis();
-        let timeout = self.state.config.idle_timeout_ms;
-        while !bucket.is_empty() {
-            let c = bucket.pop().expect("upstream_pool: bucket non-empty by while-condition guard");
-            if now - c.last_used_ms <= timeout {
-                return Maybe.Some(c.stream);
-            }
-            // else drop — too old.
-        }
-        Maybe.None
-    }
-
-    /// Introspection: idle count per upstream key.
+    /// Count idle sockets currently retained for the given origin.
     public fn idle_count(&self, upstream: &Upstream) -> Int {
-        let key = UpstreamKey.from_upstream(upstream);
-        let idle = self.state.idle.lock().unwrap_or_else(|p| p.into_inner());
-        match idle.get(&key) {
-            Maybe.Some(b) => b.len(),
-            Maybe.None    => 0,
-        }
+        let idle = self.state.idle.lock_recover();
+        idle.idle_count(&upstream.pool_key())
     }
 }
 
-// Release-on-drop. If `stream` was closed via `ConnectionLease.close()`,
-// the Maybe is None and nothing returns to the pool.
 implement Drop for ConnectionLease {
     fn drop(&mut self) {
-        let stream = match self.stream.take() {
-            Maybe.Some(s) => s,
-            Maybe.None    => return,
+        let mut conn = match self.conn.take() {
+            Maybe.Some(conn) => conn,
+            Maybe.None => return,
         };
-        let now = SystemTime.now().duration_since_epoch().as_millis();
-        let mut idle = self.pool.idle.lock().unwrap_or_else(|p| p.into_inner());
-        let bucket = match idle.get_mut(&self.upstream) {
-            Maybe.Some(b) => b,
-            Maybe.None => {
-                idle.insert(self.upstream.clone(), List.new());
-                idle.get_mut(&self.upstream)
-                    .expect("upstream_pool: just inserted self.upstream above — get_mut is_some")
-            }
-        };
-        // Bound per-host; drop the oldest if above limit.
-        let per_host = self.pool.config.max_per_host;
-        if bucket.len() >= per_host {
-            // Drop the oldest (front).
-            let _ = bucket.remove(0);
-        }
-        bucket.push(IdleConn {
-            stream: stream,
-            last_used_ms: now,
-            in_flight: 0,
-        });
+        conn.last_used = Instant.now();
+        let mut idle = self.pool.idle.lock_recover();
+        idle.put(self.upstream.clone(), conn, &self.pool.config);
     }
 }
