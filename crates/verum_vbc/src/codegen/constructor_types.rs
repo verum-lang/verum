@@ -584,6 +584,11 @@ impl VbcCodegen {
         {
             return Some(method.signature);
         }
+        if let ExprKind::Field { expr: base, field } = &expr.kind
+            && let Some(method) = self.bound_method_value(base, field.as_str(), expected).ok()?
+        {
+            return Some(method.signature);
+        }
         if let Some(expected) = expected
             && let Some(literal) = self.contextual_numeric_literal(expr, expected) {
             return literal;

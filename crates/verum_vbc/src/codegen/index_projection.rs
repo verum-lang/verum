@@ -178,7 +178,7 @@ impl VbcCodegen {
         self.source_generic_rosters.get(&id)?.record_carrier
     }
 
-    pub(super) fn projection_operand_declaration(&self, base: &Expr) -> Option<crate::types::TypeRef> {
+    pub(in crate::codegen) fn projection_operand_declaration(&self, base: &Expr) -> Option<crate::types::TypeRef> {
         let declared = self
             .declared_expression_result(base, None, 0, 0)
             .or_else(|| self.source_call_declaration(base, None, 0));

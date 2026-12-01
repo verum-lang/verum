@@ -922,7 +922,7 @@ impl super::VbcCodegen {
         }
         let named = Self::named_place_binding(expr)
             .is_some_and(|name| self.ctx.lookup_var(name).is_some() || self.static_place_slot(name).is_some());
-        let projection = !self.is_declared_unit_constructor_value(Self::normalized_place(expr))
+        let projection = !self.is_produced_member_value(expr, None)
             && matches!(&Self::normalized_place(expr).kind,
             ExprKind::Field { .. } | ExprKind::TupleIndex { .. } | ExprKind::Index { .. }
                 | ExprKind::Unary { op: UnOp::Deref, .. });
