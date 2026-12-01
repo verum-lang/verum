@@ -225,6 +225,20 @@ fn shape_element_count(shape: &[USize]) -> USize {
     count
 }
 
+// Map public coordinates to a logical element. The kernel applies the view's strides.
+public(in core.math.tensor) fn coordinate_index(shape: &[USize], indices: &[USize]) -> USize {
+    assert(indices.len() == shape.len(), "index rank mismatch");
+    let mut flat: USize = 0;
+    for axis in 0..shape.len() {
+        let length = shape[axis];
+        let index = indices[axis];
+        assert(index < length, "index out of bounds");
+        assert(flat <= (~(0 as USize) - index) / length, "tensor index exceeds USize");
+        flat = flat * length + index;
+    }
+    flat
+}
+
 public(in core.math) fn resolve_reshape_shape(count: USize, requested: &[ISize]) -> List<USize> {
     let mut resolved: List<USize> = List.with_capacity(requested.len() as Int);
     let mut inferred: Maybe<Int> = Maybe.None;
@@ -526,25 +540,19 @@ implement<T: RealField> DynTensor<T> {
     // Get single element (for scalars)
     public fn item(&self) -> T {
         assert(self.numel() == 1, "item() requires single-element tensor");
-        @vbc(TENSOR_GET_SCALAR, self.data, &[0])
+        @vbc(TENSOR_GET_SCALAR, self.data, 0)
     }
 
     // Get element at indices
     public fn get(&self, indices: &[USize]) -> T {
-        assert(indices.len() == self.rank(), "index rank mismatch");
-        for (i, &idx) in indices.iter().enumerate() {
-            assert(idx < self.shape[i], "index out of bounds");
-        }
-        @vbc(TENSOR_GET_SCALAR, self.data, indices)
+        let index = coordinate_index(self.shape(), indices);
+        @vbc(TENSOR_GET_SCALAR, self.data, index)
     }
 
     // Set element at indices
     public fn set(&mut self, indices: &[USize], value: T) {
-        assert(indices.len() == self.rank(), "index rank mismatch");
-        for (i, &idx) in indices.iter().enumerate() {
-            assert(idx < self.shape[i], "index out of bounds");
-        }
-        @vbc(TENSOR_SET_SCALAR, self.data, indices, value);
+        let index = coordinate_index(self.shape(), indices);
+        self.data = @vbc(TENSOR_SET_SCALAR, self.data, index, value);
     }
 
     // Clone tensor data

@@ -1,0 +1,15 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: tensor index exceeds USize
+// @tags: math, tensor, coordinates
+
+module core.math.tensor.tensor_coordinate_overflow;
+mount core.math.tensor.coordinate_index;
+
+fn probe_coordinates() -> Int {
+    let dimensions: [USize; 2] = [~(0 as USize), 3]; let indices: [USize; 2] = [~(0 as USize) - 1, 2];
+    coordinate_index(&dimensions[..], &indices[..]) as Int
+}
+
+fn main() -> Int { probe_coordinates() }

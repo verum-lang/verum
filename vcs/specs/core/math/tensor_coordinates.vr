@@ -1,0 +1,29 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, coordinates
+
+module core.math.tensor.tensor_coordinates;
+mount core.math.tensor.coordinate_index;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.simple.arange;
+
+fn probe_coordinates() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let dimensions: [USize; 2] = [2, 3];
+    let coordinates: [USize; 2] = [1, 1];
+    let empty: [USize; 0] = [];
+    if coordinate_index(&empty[..], &empty[..]) != 0 { return 0; }
+    let last: [USize; 2] = [1, 2];
+    if coordinate_index(&dimensions[..], &last[..]) != 5 { return 0; }
+    let index = coordinate_index(&dimensions[..], &coordinates[..]);
+    let handle = arange(0.0, 6.0, 1.0);
+    let old: Float = @vbc(TENSOR_GET_SCALAR, handle, index);
+    let updated: Float = @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_SET_SCALAR, handle, index, 23.5), index);
+    let original: Float = @vbc(TENSOR_GET_SCALAR, handle, index);
+    let adjacent: Float = @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_SET_SCALAR, handle, index, 23.5), 5);
+    if index == 4 && old == 4.0 && original == 4.0 && updated == 23.5 && adjacent == 5.0 { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_coordinates() == 1 { 0 } else { 1 } }
