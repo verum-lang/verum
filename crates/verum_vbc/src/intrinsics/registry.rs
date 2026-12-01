@@ -1546,6 +1546,16 @@ impl Intrinsic {
             | CodegenStrategy::DirectOpcode(Opcode::DerefMut))
     }
 
+    /// The kernel consumes this source sum's discriminant or a numeric ABI code.
+    pub(crate) fn enum_code_operand(&self, index: usize) -> Option<&'static str> {
+        match (&self.strategy, index) {
+            (CodegenStrategy::TensorExtendedOpcodeWithMode(TensorSubOpcode::ReduceFromArgs, _), 1) => {
+                Some("core.math.tensor.ReduceOp")
+            }
+            _ => None,
+        }
+    }
+
     /// Source operand installed as a complete owned value by a memory operation.
     /// A raw store or exchange takes the destination followed by its new value.
     pub(crate) fn stored_value_operand(&self) -> Option<usize> {
