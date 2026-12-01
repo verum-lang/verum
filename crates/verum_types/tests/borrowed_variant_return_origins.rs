@@ -165,3 +165,35 @@ fn a_guard_and_an_active_destructor_keep_the_mutable_call_conservative() {
     let body = method("{ let pending = Pending { count: 1 }; panic(\"empty\") }");
     assert_unknown_write(&format!("{cleanup} {body}"));
 }
+
+#[test]
+fn consuming_match_preserves_actual_returned_inputs() {
+    let methods = |absent: &str| format!(r#"
+        type Packet is Absent | Stored(&Text);
+        fn relay(value: &Text) -> &Text {{ value }}
+        implement Packet {{
+            fn select(self, reason: &Text) -> &Text {{
+                match self {{ Packet.Stored(value) => value, Packet.Absent => {absent}, }}
+            }}
+        }}
+    "#);
+    let caller = r#"fn select(packet: Packet) -> &Text {
+        let short: Text = "reason";
+        packet.select(&short)
+    }"#;
+    let positive = diagnostics(&methods("panic(reason)"), caller);
+    assert!(positive.is_empty(), "{positive:?}");
+    for arm in ["reason", "relay(reason)", "panic({ return reason; })"] {
+        let errors = diagnostics(&methods(arm), caller);
+        assert!(errors.iter().any(|message| message.contains("short")
+            && message.contains("does not live long enough")), "{arm}: {errors:?}");
+    }
+    let local = diagnostics(&methods("panic(reason)"), r#"
+        fn escape() -> &Text {
+            let local: Text = "expires";
+            Packet.Stored(&local).select("reason")
+        }
+    "#);
+    assert!(local.iter().any(|message| message.contains("local")
+        && message.contains("does not live long enough")), "{local:?}");
+}
