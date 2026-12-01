@@ -901,6 +901,54 @@ fn dynamic_list_push_retains_the_inserted_value_in_its_canonical_owner() {
 }
 
 #[test]
+fn infix_operations_retain_the_loans_of_both_owned_operands() {
+    let list = list_with_push();
+    let protocols = declaration(include_str!("../../../core/base/protocols.vr"), "Add");
+    let arithmetic = r#"
+        mount core.collections.list.List;
+        mount core.base.protocols.Add;
+        type Held is { value: &Int };
+        implement Add<Held> for Held {type Output=Held; fn add(self, rhs:Held)->Held { rhs }}
+        fn collect<T:Add<T,Output=T>>(a:T,b:T,c:T,mut out:List<T>)->List<T> {
+            out.push((a+b)+c); out
+        }
+    "#;
+    for (caller, short) in [
+        ("fn keep(x:&Int,y:&Int,out:List<Held>)->List<Held> {collect(Held{value:x},Held{value:y},Held{value:y},out)}", false),
+        ("fn bad(x:&Int,out:List<Held>)->List<Held> {let local=9; collect(Held{value:&local},Held{value:x},Held{value:x},out)}", true),
+        ("fn bad(x:&Int,out:List<Held>)->List<Held> {let local=9; collect(Held{value:x},Held{value:&local},Held{value:x},out)}", true),
+    ] {
+        let found = registered_errors([
+            ("core.collections.list", list.clone()), ("core.base.protocols", protocols.clone().into()),
+            ("consumer", format!("{arithmetic} {caller}").into()),
+        ]);
+        if short {
+            assert!(found.iter().any(|e| e.contains("`local` does not live long enough")), "{found:?}");
+        } else {
+            assert!(found.is_empty(), "{found:?}");
+        }
+    }
+}
+
+#[test]
+fn infix_results_require_the_selected_operator_and_complete_inputs() {
+    let list = list_with_push();
+    let protocols = declaration(include_str!("../../../core/base/protocols.vr"), "Add");
+    let fake = "public type Add<Rhs> is protocol { type Output; fn add(self,rhs:Rhs)->Self.Output; };";
+    for body in [
+        "fn collect<T>(a:T,b:T,mut out:List<T>)->List<T> {out.push(a+b);out}",
+        "mount other.Add as OtherAdd; fn collect<T:OtherAdd<T,Output=T>>(a:T,b:T,mut out:List<T>)->List<T> {out.push(a+b);out}",
+        "mount core.base.protocols.Add; fn collect<T:Add<T,Output=T>>(a:T,f:fn()->T,mut out:List<T>)->List<T> {out.push(a+f());out}",
+    ] {
+        let found = registered_errors([
+            ("core.collections.list", list.clone()), ("core.base.protocols", protocols.clone().into()),
+            ("other", fake.into()), ("consumer", format!("mount core.collections.list.List; {body}").into()),
+        ]);
+        assert!(found.iter().any(|e| e.contains("cannot establish the lifetime")), "{body}: {found:?}");
+    }
+}
+
+#[test]
 fn consuming_generic_operands_retains_loans_from_each_value() {
     let list = list_with_push();
     let choose = r#"
