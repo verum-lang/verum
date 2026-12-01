@@ -1,33 +1,5 @@
-// =============================================================================
-// shell/watch.vr — Filesystem watching
-// =============================================================================
-// Layer: 5 (Shell)
-// Dependencies: shell.{glob, jobs, result}, async.{channel, cancellation, timer}, io.fs
-// =============================================================================
-//
-
-// Reactive filesystem monitoring. Two implementation strategies:
-//
-
-//  1. Polling (default) — periodic mtime/size scan over a glob set. Works
-//  anywhere, no platform dependencies. Latency = poll interval.
-//  2. Native (Linux inotify / macOS FSEvents / Windows
-//  ReadDirectoryChangesW) — sub-millisecond latency, lower CPU cost.
-//  Currently a stub; the polling backend is functionally complete.
-//
-
-// API:
-//  watch(pattern) → Receiver<WatchEvent>
-//  WatchEvent sum: Created / Modified / Deleted / Renamed
-//
-
-// The returned `LineStream`-like handle ties the underlying scanner task to
-// a `CancellationTokenSource`, so dropping the receiver / calling `kill()`
-// cleanly stops the scanner.
-//
-
-// =============================================================================
-
+// Filesystem events for shell jobs. Polling compares snapshots under the
+// current directory. The native backend subscribes to initially matched paths.
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
     stratum: MsfsStratum.LFnd,
@@ -35,19 +7,24 @@
 )
 module core.shell.watch;
 
-mount core.{Maybe, Result, List, Text};
-mount core.base.protocols.{Display, Debug, Clone};
+mount core.{Maybe, Result, List, Text, Ordering};
+mount core.base.memory.drop;
+mount core.base.glob.GlobPattern;
+mount core.io.protocols.IoErrorKind;
+mount core.time.instant.Instant;
+mount core.base.protocols.Clone;
 mount core.async.channel.{Sender, Receiver, bounded};
 mount core.async.cancellation.{CancellationToken, CancellationTokenSource};
 mount core.async.task.{spawn};
 mount core.async.timer.{sleep};
-mount core.io.path.{Path, PathBuf};
-mount core.io.fs.{metadata as fs_metadata, Metadata};
+mount core.io.path.PathBuf;
+mount core.io.fs.metadata as fs_metadata;
 mount core.time.duration.{Duration};
 mount core.shell.context.{ShellContext};
-mount core.shell.glob.{glob_in};
+mount core.shell.glob.{glob_in, glob_watch_in};
 mount core.shell.jobs.{JobHandle};
-mount core.shell.result.{ShellError};
+mount core.shell.result.{ShellError, ShellResult};
+@cfg(any(target_os = "linux", target_os = "macos"))
 mount core.sys.fs_watch.{FsWatcher, FsEvent, FsEventKind};
 
 // =============================================================================
@@ -55,19 +32,19 @@ mount core.sys.fs_watch.{FsWatcher, FsEvent, FsEventKind};
 // =============================================================================
 
 public type WatchEvent is
-    | Created  { path: PathBuf }
-    | Modified { path: PathBuf, prev_mtime: Int, new_mtime: Int }
-    | Deleted  { path: PathBuf }
-    | Renamed  { from: PathBuf, to: PathBuf };
+    | Created  { public path: PathBuf }
+    | Modified { public path: PathBuf, public prev_mtime: Maybe<Int>, public new_mtime: Maybe<Int> }
+    | Deleted  { public path: PathBuf }
+    | Renamed  { public path: PathBuf };
 
 implement Clone for WatchEvent {
     fn clone(&self) -> WatchEvent {
         match self {
-            Created { path } => Created { path: path.clone() },
-            Modified { path, prev_mtime, new_mtime } =>
-                Modified { path: path.clone(), prev_mtime: *prev_mtime, new_mtime: *new_mtime },
-            Deleted { path } => Deleted { path: path.clone() },
-            Renamed { from, to } => Renamed { from: from.clone(), to: to.clone() },
+            WatchEvent.Created { path } => WatchEvent.Created { path: path.clone() },
+            WatchEvent.Modified { path, prev_mtime, new_mtime } =>
+                WatchEvent.Modified { path: path.clone(), prev_mtime: *prev_mtime, new_mtime: *new_mtime },
+            WatchEvent.Deleted { path } => WatchEvent.Deleted { path: path.clone() },
+            WatchEvent.Renamed { path } => WatchEvent.Renamed { path: path.clone() },
         }
     }
 }
@@ -75,10 +52,10 @@ implement Clone for WatchEvent {
 implement WatchEvent {
     public fn path(&self) -> &PathBuf {
         match self {
-            Created  { path } => path,
-            Modified { path, .. } => path,
-            Deleted  { path } => path,
-            Renamed  { to, .. } => to,
+            WatchEvent.Created  { path } => path,
+            WatchEvent.Modified { path, .. } => path,
+            WatchEvent.Deleted  { path } => path,
+            WatchEvent.Renamed  { path } => path,
         }
     }
 }
@@ -88,9 +65,9 @@ implement WatchEvent {
 // =============================================================================
 
 public type WatchFilter is {
-    /// Skip Created events (only fire on subsequent modifications).
+    /// Skip the initial Created events for files already in the directory.
     skip_initial: Bool,
-    /// Coalesce events arriving within this window into a single Modified.
+    /// Publish net changes when this window elapses after the first observed change.
     debounce: Duration,
     /// Only events for paths matching this glob (Maybe.None = all).
     sub_pattern: Maybe<Text>,
@@ -103,6 +80,21 @@ implement WatchFilter {
             debounce: Duration.from_millis(100),
             sub_pattern: Maybe.None,
         }
+    }
+
+    public fn with_initial(mut self, enabled: Bool) -> Self {
+        self.skip_initial = !enabled;
+        self
+    }
+
+    public fn with_debounce(mut self, window: Duration) -> Self {
+        self.debounce = window;
+        self
+    }
+
+    public fn with_pattern(mut self, pattern: Text) -> Self {
+        self.sub_pattern = Maybe.Some(pattern);
+        self
     }
 }
 
@@ -151,72 +143,70 @@ pub async fn watch(pattern: &Text)
     watch_with(pattern, Duration.from_millis(200), WatchFilter.default()).await
 }
 
-/// Native event-driven variant. Spawns an `FsWatcher` (kqueue on macOS,
-/// inotify on Linux). Sub-millisecond latency, no polling overhead. Falls
-/// back to the polling implementation on platforms where native isn't
-/// available (currently Windows).
+/// Subscribe to the paths that currently match the glob using kqueue on macOS
+/// or inotify on Linux. Other targets use the polling watcher.
+@cfg(any(target_os = "linux", target_os = "macos"))
 pub async fn watch_native(pattern: &Text)
     -> Result<WatchHandle, ShellError>
 
 {
-    @cfg(any(target_os = "linux", target_os = "macos"))
-    {
-        let ctx = ShellContext.default();
-        let base = match ctx.effective_cwd() {
-            Maybe.Some(c) => PathBuf.from(c),
-            Maybe.None    => PathBuf.from("."),
+    let ctx = ShellContext.default();
+    let base = match ctx.effective_cwd() {
+        Maybe.Some(c) => PathBuf.from(c),
+        Maybe.None    => PathBuf.from("."),
+    };
+    // Resolve the glob once to enumerate the initial path set.
+    let initial = match glob_in(&base, pattern, false) {
+        Result.Ok(m)  => m,
+        Result.Err(e) => return Result.Err(e),
+    };
+
+    let (tx, rx): (Sender<WatchEvent>, Receiver<WatchEvent>) = bounded(64);
+    let cancel = CancellationTokenSource.new();
+    let token = cancel.token();
+    let command = f"watch_native({pattern})";
+    let task_command = command.clone();
+    let task = spawn(async move {
+        let mut watcher: FsWatcher = match FsWatcher.new() {
+            Result.Ok(opened) => opened,
+            Result.Err(reason) => return Result.Err(ShellError.SpawnFailed { command: task_command, reason }),
         };
-        // Resolve the glob once to enumerate the initial path set.
-        let initial = match glob_in(&base, pattern, false) {
-            Result.Ok(m)  => m,
-            Result.Err(e) => return Result.Err(e),
+        let outcome = send_native_events(&mut watcher, &initial, &token, &tx, &task_command).await;
+        drop(watcher);
+        outcome
+    });
+
+    Result.Ok(WatchHandle {
+        receiver: rx,
+        job: JobHandle.from_task(task, cancel, command),
+    })
+}
+
+@cfg(not(any(target_os = "linux", target_os = "macos")))
+pub async fn watch_native(pattern: &Text) -> Result<WatchHandle, ShellError> {
+    watch(pattern).await
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+async fn send_native_events(watcher: &mut FsWatcher, initial: &List<PathBuf>,
+    token: &CancellationToken, tx: &Sender<WatchEvent>, command: &Text) -> Result<ShellResult, ShellError> {
+    for path in initial.iter() {
+        if let Result.Err(reason) = watcher.add(&path.to_text()) {
+            return Result.Err(ShellError.SpawnFailed { command: command.clone(), reason });
+        }
+    }
+    while !token.is_cancelled() && !tx.is_closed() {
+        let events = match watcher.wait(500) {
+            Result.Ok(batch) => batch,
+            Result.Err(reason) => return Result.Err(ShellError.SpawnFailed { command: command.clone(), reason }),
         };
-
-        let (tx, rx): (Sender<WatchEvent>, Receiver<WatchEvent>) = bounded(64);
-        let cancel = CancellationTokenSource.new();
-        let token = cancel.token();
-        let pattern_owned = pattern.clone();
-
-        let task = spawn(async move {
-            let mut watcher = match FsWatcher.new() {
-                Result.Ok(w)  => w,
-                Result.Err(_) => return Result.Ok(core.shell.result.ShellResult.from_error(
-                    core.shell.result.ShellError.SpawnFailed {
-                        command: f"watch_native({pattern_owned})",
-                        reason:  "FsWatcher.new failed".into(),
-                    })),
-            };
-            for p in initial.iter() {
-                let _ = watcher.add(&p.to_text());
+        for event in events.iter() {
+            if tx.send_cancellable(map_native_event(event), token).await.is_err() {
+                return Result.Err(ShellError.Cancelled { command: command.clone(), reason: "watcher stopped" });
             }
-            loop {
-                if token.is_cancelled() { break; }
-                match watcher.wait(500) {
-                    Result.Ok(events) => for ev in events.iter() {
-                        let mapped = map_native_event(ev);
-                        let _ = tx.send_async(mapped).await;
-                    },
-                    Result.Err(_) => break,
-                }
-            }
-            Result.Ok(core.shell.result.ShellResult.from_error(
-                core.shell.result.ShellError.Cancelled {
-                    command: f"watch_native({pattern_owned})",
-                    reason:  "watcher stopped".into(),
-                }
-            ))
-        });
-
-        return Result.Ok(WatchHandle {
-            receiver: rx,
-            job: JobHandle.from_task(task, cancel, f"watch_native({pattern})"),
-        });
+        }
     }
-    @cfg(target_os = "windows")
-    {
-        // Windows native backend not implemented — fall through to polling.
-        watch(pattern).await
-    }
+    Result.Err(ShellError.Cancelled { command: command.clone(), reason: "watcher stopped" })
 }
 
 @cfg(any(target_os = "linux", target_os = "macos"))
@@ -225,9 +215,9 @@ fn map_native_event(ev: &FsEvent) -> WatchEvent {
     match ev.kind {
         FsEventKind.Created       => WatchEvent.Created  { path },
         FsEventKind.Deleted       => WatchEvent.Deleted  { path },
-        FsEventKind.Renamed       => WatchEvent.Renamed  { from: path.clone(), to: path },
-        FsEventKind.Modified      => WatchEvent.Modified { path, prev_mtime: 0, new_mtime: 0 },
-        FsEventKind.AttribChanged => WatchEvent.Modified { path, prev_mtime: 0, new_mtime: 0 },
+        FsEventKind.Renamed       => WatchEvent.Renamed  { path },
+        FsEventKind.Modified      => WatchEvent.Modified { path, prev_mtime: Maybe.None, new_mtime: Maybe.None },
+        FsEventKind.AttribChanged => WatchEvent.Modified { path, prev_mtime: Maybe.None, new_mtime: Maybe.None },
     }
 }
 
@@ -245,42 +235,53 @@ pub async fn watch_with(
         Maybe.None    => PathBuf.from("."),
     };
 
+    if interval.as_nanos() <= 0 || filter.debounce.as_nanos() < 0 {
+        return Result.Err(ShellError.SpawnFailed {
+            command: f"watch({pattern})", reason: "poll interval must be positive and debounce non-negative",
+        });
+    }
+    let primary = match core.base.glob.compile(pattern) {
+        Result.Ok(value) => value,
+        Result.Err(error) => return Result.Err(ShellError.SpawnFailed {
+            command: f"watch({pattern})", reason: f"invalid pattern: {error}",
+        }),
+    };
+    let compiled = match &filter.sub_pattern {
+        Maybe.Some(extra) => match core.base.glob.compile(extra) {
+            Result.Ok(value) => Maybe.Some(value),
+            Result.Err(error) => return Result.Err(ShellError.SpawnFailed {
+                command: f"watch({pattern})", reason: f"invalid watch filter: {error}",
+            }),
+        },
+        Maybe.None => Maybe.None,
+    };
+    let initial = scan(&base, &primary, &compiled)?;
     let (tx, rx): (Sender<WatchEvent>, Receiver<WatchEvent>) = bounded(64);
     let cancel = CancellationTokenSource.new();
     let token = cancel.token();
     let pattern_owned = pattern.clone();
-    let f = filter;
-
     let task = spawn(async move {
-        // Initial scan
-        let mut state: List<(PathBuf, Int)> = scan(&base, &pattern_owned);
-
-        // Skip-initial: don't emit Created for files that already existed
-        if !f.skip_initial {
-            for (p, _) in state.iter() {
-                let _ = tx.send_async(WatchEvent.Created { path: p.clone() }).await;
+        let clock = Instant.now();
+        let mut state = PollState { published: initial, first_change: Maybe.None };
+        if !filter.skip_initial {
+            for (p, _) in state.published.iter() {
+                if tx.send_cancellable(WatchEvent.Created { path: p.clone() }, &token).await.is_err() { break; }
             }
         }
-
-        loop {
+        while !tx.is_closed() && !token.is_cancelled() {
             select {
                 _ = sleep(interval).await => {
-                    let next = scan(&base, &pattern_owned);
-                    let events = diff_states(&state, &next);
-                    for ev in events.iter() {
-                        let _ = tx.send_async(ev.clone()).await;
+                    let next = scan(&base, &primary, &compiled)?;
+                    let elapsed = Instant.now().saturating_duration_since(clock).as_nanos();
+                    let events = state.observe(next, elapsed, filter.debounce.as_nanos());
+                    for event in events.into_iter() {
+                        if tx.send_cancellable(event, &token).await.is_err() { break; }
                     }
-                    state = next;
                 },
                 _ = token.cancelled().await => break,
             }
         }
-        Result.Ok(core.shell.result.ShellResult.from_error(
-            core.shell.result.ShellError.Cancelled {
-                command: f"watch({pattern_owned})",
-                reason:  "watcher stopped".into(),
-            }
-        ))
+        Result.Err(ShellError.Cancelled { command: f"watch({pattern_owned})", reason: "watcher stopped" })
     });
 
     Result.Ok(WatchHandle {
@@ -293,58 +294,86 @@ pub async fn watch_with(
 // Internals — polling-based diff engine
 // =============================================================================
 
-fn scan(base: &PathBuf, pattern: &Text) -> List<(PathBuf, Int)> {
-    let matches = match glob_in(base, pattern, false) {
-        Result.Ok(m)  => m,
-        Result.Err(_) => return [],
-    };
+type PollState is {
+    published: List<(PathBuf, Int)>,
+    first_change: Maybe<Int>,
+};
+
+implement PollState {
+    fn observe(&mut self, next: List<(PathBuf, Int)>, now: Int, delay: Int) -> List<WatchEvent> {
+        if same_snapshot(&self.published, &next) {
+            self.first_change = Maybe.None;
+            return [];
+        }
+        let first = self.first_change.unwrap_or(now);
+        if now - first < delay {
+            self.first_change = Maybe.Some(first);
+            return [];
+        }
+        self.first_change = Maybe.None;
+        let changes = diff_states(&self.published, &next);
+        self.published = next;
+        changes
+    }
+}
+
+fn scan(base: &PathBuf, pattern: &GlobPattern, sub_pattern: &Maybe<GlobPattern>) -> Result<List<(PathBuf, Int)>, ShellError> {
+    let matches = glob_watch_in(base, pattern, sub_pattern)?;
     let mut out: List<(PathBuf, Int)> = [];
     for p in matches.into_iter() {
         match fs_metadata(p.as_path()) {
-            Result.Ok(m)  => out.push((p, m.modified_unix_secs())),
-            Result.Err(_) => {},  // file disappeared between glob and stat — skip
-        }
-    }
-    out
-}
-
-fn diff_states(
-    prev: &List<(PathBuf, Int)>,
-    next: &List<(PathBuf, Int)>,
-) -> List<WatchEvent> {
-    let mut events: List<WatchEvent> = [];
-
-    // Detect created + modified
-    for (p, mtime) in next.iter() {
-        let mut found = false;
-        for (q, prev_mtime) in prev.iter() {
-            if p.as_path().eq(q.as_path()) {
-                found = true;
-                if *mtime != *prev_mtime {
-                    events.push(WatchEvent.Modified {
-                        path: p.clone(),
-                        prev_mtime: *prev_mtime,
-                        new_mtime: *mtime,
+            Result.Ok(m) => out.push((p, m.modified_secs())),
+            Result.Err(error) => {
+                if !(error.kind() is IoErrorKind.NotFound) {
+                    return Result.Err(ShellError.SpawnFailed {
+                        command: f"watch({p})", reason: f"metadata: {error}",
                     });
                 }
-                break;
+            },
+        }
+    }
+    Result.Ok(out)
+}
+
+// The glob walk orders paths lexicographically. A scan preserves that order.
+fn same_snapshot(previous: &List<(PathBuf, Int)>, next: &List<(PathBuf, Int)>) -> Bool {
+    if previous.len() != next.len() { return false; }
+    let mut i = 0;
+    while i < next.len() {
+        let a = &previous[i];
+        let b = &next[i];
+        if a.1 != b.1 || a.0.to_str() != b.0.to_str() { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn diff_states(previous: &List<(PathBuf, Int)>, next: &List<(PathBuf, Int)>) -> List<WatchEvent> {
+    let mut events: List<WatchEvent> = [];
+    let mut removed: List<WatchEvent> = [];
+    let mut old = 0;
+    let mut i = 0;
+    while i < next.len() {
+        let current = &next[i];
+        while old < previous.len() && previous[old].0.to_str().cmp(current.0.to_str()) is Ordering.Less {
+            removed.push(WatchEvent.Deleted { path: previous[old].0.clone() });
+            old = old + 1;
+        }
+        if old < previous.len() && previous[old].0.to_str() == current.0.to_str() {
+            if previous[old].1 != current.1 {
+                events.push(WatchEvent.Modified { path: current.0.clone(),
+                    prev_mtime: Maybe.Some(previous[old].1), new_mtime: Maybe.Some(current.1) });
             }
+            old = old + 1;
+        } else {
+            events.push(WatchEvent.Created { path: current.0.clone() });
         }
-        if !found {
-            events.push(WatchEvent.Created { path: p.clone() });
-        }
+        i = i + 1;
     }
-
-    // Detect deleted
-    for (p, _) in prev.iter() {
-        let mut still_there = false;
-        for (q, _) in next.iter() {
-            if p.as_path().eq(q.as_path()) { still_there = true; break; }
-        }
-        if !still_there {
-            events.push(WatchEvent.Deleted { path: p.clone() });
-        }
+    while old < previous.len() {
+        removed.push(WatchEvent.Deleted { path: previous[old].0.clone() });
+        old = old + 1;
     }
-
+    events.append(&mut removed);
     events
 }

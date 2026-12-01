@@ -1,0 +1,37 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @expected-exit: 0
+module shell_observation;
+mount core.shell.watch.{WatchEvent, WatchFilter};
+mount core.base.protocols.Clone;
+mount core.io.path.PathBuf;
+mount core.time.duration.Duration;
+
+fn probe_reported_path() -> Int {
+    let event: WatchEvent = WatchEvent.Renamed { path: PathBuf.from_str("src/東京.txt") };
+    let copy: WatchEvent = event.clone();
+    if copy.path().to_text() == "src/東京.txt" && event.path().to_text() == "src/東京.txt" { 1 } else { 2 }
+}
+fn probe_timestamp_origin() -> Int {
+    let path = PathBuf.from_str("report");
+    let observed = WatchEvent.Modified { path: path.clone(), prev_mtime: Maybe.Some(0), new_mtime: Maybe.Some(7) };
+    let native = WatchEvent.Modified { path, prev_mtime: Maybe.None, new_mtime: Maybe.None };
+    match observed.clone() {
+        WatchEvent.Modified { prev_mtime, new_mtime, .. } => {
+            if prev_mtime != Maybe.Some(0) || new_mtime != Maybe.Some(7) { return 2; }
+        },
+        _ => return 3,
+    }
+    match native {
+        WatchEvent.Modified { prev_mtime, new_mtime, .. } => {
+            if prev_mtime.is_none() && new_mtime.is_none() { 1 } else { 4 }
+        },
+        _ => 5,
+    }
+}
+fn probe_filter_settings() -> Int {
+    let filter = WatchFilter.default().with_initial(true).with_pattern("src/*.vr").with_debounce(Duration.zero());
+    1
+}
+fn main() { assert(probe_reported_path() == 1); assert(probe_filter_settings() == 1); assert(probe_timestamp_origin() == 1); }

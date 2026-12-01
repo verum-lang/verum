@@ -34,6 +34,7 @@ mount core.base.glob.GlobPattern;
 // `mount X as Y` rename-alias doesn't surface to AOT codegen (task #11).
 // Use fully-qualified `core.base.glob.compile` at call sites.
 mount core.io.path.PathBuf;
+mount core.io.protocols.{IoErrorKind, StreamError};
 mount core.shell.result.{ShellError};
 
 // =============================================================================
@@ -66,7 +67,16 @@ public fn glob_dirs(pattern: &Text) -> Result<List<PathBuf>, ShellError> {
     expand_in(&current_base(), pattern, false, EntrySelection.Directories)
 }
 
-type EntrySelection is All | Files | Directories;
+type EntrySelection is All | Files | Directories | Watch;
+
+pub(in core.shell) fn glob_watch_in(base: &PathBuf, pattern: &GlobPattern,
+    sub_pattern: &Maybe<GlobPattern>) -> Result<List<PathBuf>, ShellError> {
+    walk(base, pattern, false, EntrySelection.Watch, sub_pattern)
+}
+
+fn watch_io_error(path: &PathBuf, error: &StreamError) -> ShellError {
+    ShellError.SpawnFailed { command: f"watch({path})", reason: error.to_string() }
+}
 
 fn current_base() -> PathBuf {
     match core.io.fs.current_dir() {
@@ -84,33 +94,49 @@ fn expand_in(base: &PathBuf, pattern: &Text, include_hidden: Bool, selection: En
             command: f"glob({pattern})", reason: f"invalid pattern: {error}",
         }),
     };
-    let mut results: List<PathBuf> = [];
-    walk(base, &compiled, include_hidden, &selection, &mut results);
-    sort_paths(&mut results);
-    Result.Ok(results)
+    walk(base, &compiled, include_hidden, selection, &Maybe.None)
 }
 
 fn walk(base: &PathBuf, pattern: &GlobPattern, include_hidden: Bool,
-        selection: &EntrySelection, out: &mut List<PathBuf>) {
-    let mut pending: List<(PathBuf, PathBuf)> = [(base.clone(), PathBuf.new())];
+        selection: EntrySelection, sub_pattern: &Maybe<GlobPattern>) -> Result<List<PathBuf>, ShellError> {
+    let mut out: List<PathBuf> = [];
+    let mut pending: List<(PathBuf, Text)> = [(base.clone(), "")];
     while let Maybe.Some((dir, relative_dir)) = pending.pop() {
         let mut entries = match core.io.fs.read_dir(dir.as_path()) {
             Result.Ok(value) => value,
-            Result.Err(_) => continue,
+            Result.Err(error) => {
+                if selection is EntrySelection.Watch && !(error.kind() is IoErrorKind.NotFound) {
+                    return Result.Err(watch_io_error(&dir, &error));
+                }
+                continue;
+            },
         };
         while let Maybe.Some(entry) = entries.next() {
-            let dent = match entry { Result.Ok(value) => value, Result.Err(_) => continue };
+            let dent = match entry {
+                Result.Ok(value) => value,
+                Result.Err(error) => {
+                    if selection is EntrySelection.Watch && !(error.kind() is IoErrorKind.NotFound) {
+                        return Result.Err(watch_io_error(&dir, &error));
+                    }
+                    continue;
+                },
+            };
             if !include_hidden && dent.file_name().starts_with(".") { continue; }
             let path = dent.path();
             let full = path.to_path_buf();
             let mut rel = relative_dir.clone();
+            // Glob patterns use slash between components on every target.
+            if !rel.is_empty() { rel.push('/'); }
             rel.push_str(dent.file_name());
-            let matches = pattern.matches_path(rel.to_str().as_str());
+            let matches = pattern.matches_path(&rel) && match sub_pattern {
+                Maybe.Some(extra) => extra.matches_path(&rel),
+                Maybe.None => true,
+            };
             match dent.metadata() {
                 Result.Ok(metadata) => {
                     let directory = metadata.is_dir();
                     let selected = match selection {
-                        EntrySelection.All => true,
+                        EntrySelection.All | EntrySelection.Watch => true,
                         EntrySelection.Files => metadata.is_file(),
                         EntrySelection.Directories => directory,
                     };
@@ -122,19 +148,29 @@ fn walk(base: &PathBuf, pattern: &GlobPattern, include_hidden: Bool,
                             core.io.fs.FileType.Dir => true,
                             core.io.fs.FileType.Unknown => match core.io.fs.symlink_metadata(&path) {
                                 Result.Ok(entry_metadata) => entry_metadata.is_dir(),
-                                Result.Err(_) => false,
+                                Result.Err(error) => {
+                                    if selection is EntrySelection.Watch && !(error.kind() is IoErrorKind.NotFound) {
+                                        return Result.Err(watch_io_error(&full, &error));
+                                    }
+                                    false
+                                },
                             },
                             _ => false,
                         };
                         if descend { pending.push((full, rel)); }
                     }
                 }
-                Result.Err(_) => {
+                Result.Err(error) => {
+                    if selection is EntrySelection.Watch && !(error.kind() is IoErrorKind.NotFound) {
+                        return Result.Err(watch_io_error(&full, &error));
+                    }
                     if matches && selection is EntrySelection.All { out.push(full); }
                 }
             }
         }
     }
+    sort_paths(&mut out);
+    Result.Ok(out)
 }
 
 fn sort_paths(xs: &mut List<PathBuf>) {
