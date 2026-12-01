@@ -1,0 +1,100 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, simplicial, cech
+
+module finite_cech_indices;
+mount core.math.infinity_topos.{CechNerve, CechNerveError, MAX_CECH_COMPONENTS, compute_cech_nerve};
+
+fn probe_indices() -> Int {
+    let handles: List<Int> = [1001, -12];
+    let nerve = match compute_cech_nerve(&handles, 70, 5) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    if nerve.component_count(0).unwrap_or(-1) != 2 || nerve.component_count(5).unwrap_or(-1) != 64 { return 0; }
+    let top = match nerve.component(5, 42) { Maybe.Some(value) => value, Maybe.None => return 0 };
+    if top.len() != 6 || top[0] != -12 || top[1] != 1001 || top[4] != -12 || top[5] != 1001 { return 0; }
+    if nerve.face(1, 2, 0).unwrap_or(-1) != 0 || nerve.face(1, 2, 1).unwrap_or(-1) != 1 { return 0; }
+    if nerve.degeneracy(1, 2, 0).unwrap_or(-1) != 6 || nerve.degeneracy(1, 2, 1).unwrap_or(-1) != 4 { return 0; }
+    let mut level = 0;
+    while level < 5 {
+        let count = nerve.component_count(level).unwrap_or(0);
+        let mut ordinal = 0;
+        while ordinal < count {
+            let mut k = 0;
+            while k <= level {
+                let repeated = nerve.degeneracy(level, ordinal, k).unwrap_or(-1);
+                if nerve.face(level + 1, repeated, k).unwrap_or(-1) != ordinal { return 0; }
+                if nerve.face(level + 1, repeated, k + 1).unwrap_or(-1) != ordinal { return 0; }
+                k += 1;
+            }
+            ordinal += 1;
+        }
+        level += 1;
+    }
+    if !nerve.component(1, -1).is_none() || !nerve.component(2, 8).is_none() { return 0; }
+    if !nerve.face(0, 0, 0).is_none() || !nerve.face(1, 2, 2).is_none() { return 0; }
+    if !nerve.degeneracy(5, 0, 0).is_none() || !nerve.component_count(6).is_none() { return 0; }
+    1
+}
+
+fn probe_empty_and_repeated() -> Int {
+    let empty: List<Int> = [];
+    let zero = match compute_cech_nerve(&empty, 1, 5) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    if zero.component_count(5).unwrap_or(-1) != 0 || !zero.component(0, 0).is_none() { return 0; }
+    let repeated: List<Int> = [1011, 1011];
+    let two = match compute_cech_nerve(&repeated, 2, 1) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    if two.component_count(1).unwrap_or(-1) != 4 { return 0; }
+    let pair = match two.component(1, 2) { Maybe.Some(value) => value, Maybe.None => return 0 };
+    if pair[0] == 1011 && pair[1] == 1011 && two.face(1, 2, 1).unwrap_or(-1) == 1 { 1 } else { 0 }
+}
+
+fn probe_limits() -> Int {
+    let mut handles: List<Int> = List.new();
+    let mut n = 0;
+    while n < 2048 { handles.push(n); n += 1; }
+    match compute_cech_nerve(&handles, 1, 5) {
+        Result.Err(CechNerveError.TooManyComponents { level, limit }) => {
+            if level != 1 || limit != MAX_CECH_COMPONENTS { return 0; }
+        },
+        _ => return 0,
+    };
+    match compute_cech_nerve(&handles, 1, 6) {
+        Result.Err(CechNerveError.InvalidLevel { requested }) => { if requested != 6 { return 0; } },
+        _ => return 0,
+    };
+    match compute_cech_nerve(&handles, 1, -1) {
+        Result.Err(CechNerveError.InvalidLevel { requested }) => { if requested != -1 { return 0; } },
+        _ => return 0,
+    };
+    1
+}
+
+fn probe_cumulative_budget() -> Int {
+    let mut handles: List<Int> = List.new();
+    let mut n = 0;
+    while n < 99 { handles.push(n); n += 1; }
+    let nerve = match compute_cech_nerve(&handles, 5, 2) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    if nerve.component_count(2).unwrap_or(-1) != 970299 { return 0; }
+    let last = match nerve.component(2, 970298) { Maybe.Some(value) => value, Maybe.None => return 0 };
+    if last.len() != 3 || last[0] != 98 || last[1] != 98 || last[2] != 98 { return 0; }
+    handles.push(99);
+    match compute_cech_nerve(&handles, 5, 2) {
+        Result.Err(CechNerveError.TooManyComponents { level, limit }) => {
+            if level == 2 && limit == MAX_CECH_COMPONENTS { 1 } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+fn main() -> Int {
+    if probe_indices() == 1 && probe_empty_and_repeated() == 1
+        && probe_limits() == 1 && probe_cumulative_budget() == 1 { 0 } else { 1 }
+}

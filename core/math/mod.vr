@@ -1166,7 +1166,8 @@ public mount .infinity_topos.{
     Sieve, GrothendieckTopology, Site, InfPresheaf, InfSheaf,
     InfinityTopos, SheafInfinityTopos, construct_sheaf_topos,
     InfSubobjectClassifier, GeometricMorphism,
-    CechNerve, compute_cech_nerve, DescentResult, DescentObstruction,
+    CechNerve, CechNerveError, MAX_CECH_COMPONENTS, compute_cech_nerve,
+    CechRestrictions, DescentResult, DescentObstruction,
     check_descent, CoherenceViolation, Translation, check_coherence,
 
 };

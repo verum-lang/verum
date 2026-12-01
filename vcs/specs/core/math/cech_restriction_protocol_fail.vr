@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E405
+// @expected-error-count: 1
+// @tags: math, simplicial, cech
+
+module unrelated_section_map;
+mount core.math.infinity_topos.{CechNerve, DescentResult, check_descent};
+fn use_integer(site: &CechNerve, sections: &List<Int>, scalar: &Int) -> DescentResult {
+    check_descent<Int>(scalar, sections, site, 7)
+}

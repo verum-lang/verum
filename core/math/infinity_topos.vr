@@ -337,207 +337,169 @@ public fn id_geometric<X: InfinityTopos>() -> GeometricMorphism<X, X> {
 // §8. Čech Descent Checker (Algorithmic Verification)
 // =============================================================================
 
-/// A component of the Čech nerve at a given cosimplicial level.
-public type CechNerveLevel is {
-    /// The cosimplicial level (0 = objects, 1 = overlaps, 2 = triple overlaps, ...)
-    level: Int,
-    /// The fiber products at this level.
-    components: List<Int>,
-    /// Face maps from level n to level n-1.
-    face_maps: List<fn(Int) -> Int>,
-    /// Degeneracy maps from level n to level n+1.
-    degeneracy_maps: List<fn(Int) -> Int>,
-};
+/// Maximum total number of indexed components over all requested levels.
+/// Each level counts ordered tuples, including repeated cover members.
+public const MAX_CECH_COMPONENTS: Int = 1_000_000;
 
-/// The full Čech nerve of a covering family.
+public type CechNerveError is
+    | InvalidLevel { public requested: Int }
+    | TooManyComponents { public level: Int, public limit: Int };
+
+/// Indices of a finite Čech nerve. A component at level k is an ordered
+/// (k + 1)-tuple of positions in the cover. The caller supplies the actual
+/// sections and restriction maps on the corresponding intersections.
 public type CechNerve is {
-    /// Covering family: morphisms U_i → X.
     covering: List<Int>,
-    /// Target object X.
     target: Int,
-    /// Nerve levels (usually computed up to level 2 or 3 for finite covers).
-    levels: List<CechNerveLevel>,
+    max_level: Int,
 };
 
-/// Compute the Čech nerve of a covering family up to a given level.
-///
-
-/// For a covering {U_i → X}, the Čech nerve is the cosimplicial object:
-///  Level 0: ∐ U_i
-///  Level 1: ∐ U_i ×_X U_j (double overlaps)
-///  Level 2: ∐ U_i ×_X U_j ×_X U_k (triple overlaps)
+/// Construct the index without allocating lists of tuples. Check the
+/// cumulative size before multiplying, including the highest requested level.
 public fn compute_cech_nerve(
-    covering: &List<Int>,
-    target: Int,
-    max_level: Int{>= 0 && <= 5},
-) -> CechNerve {
-    let mut levels = List.new();
-    let n = covering.len();
-
-    // Level 0: the covering objects themselves
-    levels.push(CechNerveLevel {
-        level: 0,
-        components: covering.clone(),
-        face_maps: List.new(),
-        degeneracy_maps: List.new(),
-    });
-
-    // Level 1: fiber products U_i ×_X U_j
-    if max_level >= 1 {
-        let mut overlaps = List.new();
-        let mut faces = List.new();
-        let mut i = 0;
-        while i < n {
-            let mut j = 0;
-            while j < n {
-                overlaps.push(covering[i] * 1000 + covering[j]);  // encoding of fiber product
-                j += 1;
-            }
-            i += 1;
+    covering: &List<Int>, target: Int, max_level: Int,
+) -> Result<CechNerve, CechNerveError> {
+    if max_level < 0 || max_level > 5 {
+        return Result.Err(CechNerveError.InvalidLevel { requested: max_level });
+    }
+    let members = covering.len();
+    let mut power = 1;
+    let mut remaining = MAX_CECH_COMPONENTS;
+    let mut level = 0;
+    while level <= max_level {
+        if members > 0 && power > remaining / members {
+            return Result.Err(CechNerveError.TooManyComponents { level, limit: MAX_CECH_COMPONENTS });
         }
-        // Face maps: d_0(U_i ×_X U_j) = U_j, d_1(U_i ×_X U_j) = U_i
-        faces.push(fn(overlap: Int) -> overlap % 1000);  // projection to second factor
-        faces.push(fn(overlap: Int) -> overlap / 1000);  // projection to first factor
-        levels.push(CechNerveLevel {
-            level: 1,
-            components: overlaps,
-            face_maps: faces,
-            degeneracy_maps: List.new(),
-        });
+        power *= members;
+        remaining -= power;
+        level += 1;
+    }
+    Result.Ok(CechNerve { covering: covering.clone(), target, max_level })
+}
+
+implement CechNerve {
+    // All exponents come from levels validated by the constructor.
+    fn radix_power(&self, exponent: Int) -> Int {
+        let members = self.covering.len();
+        let mut power = 1;
+        let mut k = 0;
+        while k < exponent {
+            power *= members;
+            k += 1;
+        }
+        power
     }
 
-    // Level 2: triple fiber products U_i ×_X U_j ×_X U_k
-    if max_level >= 2 {
-        let mut triples = List.new();
-        let mut i = 0;
-        while i < n {
-            let mut j = 0;
-            while j < n {
-                let mut k = 0;
-                while k < n {
-                    triples.push(covering[i] * 1000000 + covering[j] * 1000 + covering[k]);
-                    k += 1;
-                }
-                j += 1;
-            }
-            i += 1;
-        }
-        levels.push(CechNerveLevel {
-            level: 2,
-            components: triples,
-            face_maps: List.new(),
-            degeneracy_maps: List.new(),
-        });
+    public fn component_count(&self, level: Int) -> Maybe<Int> {
+        if level < 0 || level > self.max_level { return Maybe.None; }
+        Maybe.Some(self.radix_power(level + 1))
     }
 
-    CechNerve {
-        covering: covering.clone(),
-        target: target,
-        levels: levels,
+    fn has_component(&self, level: Int, ordinal: Int) -> Bool {
+        level >= 0 && level <= self.max_level
+            && ordinal >= 0 && ordinal < self.radix_power(level + 1)
+    }
+
+    /// Cover handles of a component in lexicographic position order.
+    public fn component(&self, level: Int, ordinal: Int) -> Maybe<List<Int>> {
+        if !self.has_component(level, ordinal) { return Maybe.None; }
+        let members = self.covering.len();
+        let mut place = self.radix_power(level);
+        let mut result: List<Int> = List.new();
+        let mut k = 0;
+        while k <= level {
+            let position = (ordinal / place) % members;
+            result.push(self.covering[position]);
+            place /= members;
+            k += 1;
+        }
+        Maybe.Some(result)
+    }
+
+    /// Ordinal at level k - 1 after removing a position.
+    public fn face(&self, level: Int, ordinal: Int, position: Int) -> Maybe<Int> {
+        if level < 1 || position < 0 || position > level || !self.has_component(level, ordinal) {
+            return Maybe.None;
+        }
+        let place = self.radix_power(level - position);
+        let above = (ordinal / place) / self.covering.len();
+        Maybe.Some(above * place + ordinal % place)
+    }
+
+    /// Ordinal at level k + 1 after repeating a position.
+    public fn degeneracy(&self, level: Int, ordinal: Int, position: Int) -> Maybe<Int> {
+        if level >= self.max_level || position < 0 || position > level || !self.has_component(level, ordinal) {
+            return Maybe.None;
+        }
+        let place = self.radix_power(level - position);
+        let members = self.covering.len();
+        let through = ordinal / place;
+        Maybe.Some((through * members + through % members) * place + ordinal % place)
     }
 }
 
-/// Result of checking the descent condition.
-public type DescentResult is
-    | Satisfied { global_section: Int }
-    | Failed { obstruction: DescentObstruction };
-
-/// Detailed information about a descent failure.
-public type DescentObstruction is {
-    /// Deviation of the canonical map from being an equivalence (0 = perfect).
-    deviation: Float,
-    /// Which level of the Čech nerve fails.
-    failing_level: Int,
-    /// Human-readable diagnostic.
-    description: Text,
+/// Actions of a finite set-valued presheaf on the specified cover.
+/// Both overlap maps land in the same section set on the ordered pair.
+public type CechRestrictions is protocol {
+    fn to_member(&self, target: Int, member: Int, global_section: Int) -> Int;
+    fn from_first(&self, first: Int, second: Int, first_section: Int) -> Int;
+    fn from_second(&self, first: Int, second: Int, second_section: Int) -> Int;
 };
 
-/// Check the descent condition for a presheaf on a finite covering.
-///
+public type DescentObstruction is
+    | SectionCount { public members: Int, public sections: Int }
+    | MissingOverlapLevel
+    | GlobalRestriction { public index: Int, public restricted: Int, public assigned: Int }
+    | OverlapRestriction { public first_index: Int, public second_index: Int, public left: Int, public right: Int };
 
-/// Given a presheaf F and a covering family {U_i → X}, descent requires:
-///  F(X) ≃ lim( ∏ F(U_i) ⇉ ∏ F(U_i ×_X U_j) ⇛ ∏ F(U_ij ×_X U_k) ... )
-///
+public type DescentResult is
+    | Satisfied { public global_section: Int }
+    | Failed { public obstruction: DescentObstruction };
 
-/// Algorithm:
-///  1. Compute the Čech nerve of the covering.
-///  2. Apply the presheaf to each level of the nerve.
-///  3. Compute the cosimplicial limit (totalization).
-///  4. Check whether the canonical map is an equivalence.
-public fn check_descent<C: InfinityCategory>(
-    presheaf_sections: &List<Int>,
-    nerve: &CechNerve,
-    global_section: Int,
+/// Check a proposed global section against the given local sections and the
+/// two restrictions on each ordered overlap. For an empty cover all comparisons
+/// are vacuous. General existence, uniqueness and higher descent require
+/// additional model data.
+public fn check_descent<R: CechRestrictions>(
+    restrictions: &R, presheaf_sections: &List<Int>, nerve: &CechNerve, global_section: Int,
 ) -> DescentResult {
-    let n = presheaf_sections.len();
-    if n == 0 {
-        return DescentResult.Satisfied { global_section: global_section };
+    let members = nerve.covering.len();
+    let sections = presheaf_sections.len();
+    if members != sections {
+        return DescentResult.Failed { obstruction: DescentObstruction.SectionCount { members, sections } };
     }
-
-    // Step 1: Check cocycle condition on double overlaps (level 1).
-    // For each pair (i, j), verify: restrict(s_i, U_ij) = restrict(s_j, U_ij)
-    let mut max_deviation: Float = 0.0;
-    let mut failing_level: Int = -1;
-
-    if nerve.levels.len() > 1 {
-        let overlaps = &nerve.levels[1];
-        let num_overlaps = overlaps.components.len();
-        let mut idx = 0;
-        while idx < num_overlaps {
-            let overlap = overlaps.components[idx];
-            let i = idx / n;
-            let j = idx % n;
-            if i < n && j < n {
-                let section_i = presheaf_sections[i];
-                let section_j = presheaf_sections[j];
-                // Compute deviation: |restrict(s_i, U_ij) - restrict(s_j, U_ij)|
-                let dev = abs_float((section_i - section_j) as Float);
-                if dev > max_deviation {
-                    max_deviation = dev;
-                    failing_level = 1;
-                }
+    if members > 0 && nerve.max_level < 1 {
+        return DescentResult.Failed { obstruction: DescentObstruction.MissingOverlapLevel };
+    }
+    let mut i = 0;
+    while i < members {
+        let assigned = presheaf_sections[i];
+        let restricted = restrictions.to_member(nerve.target, nerve.covering[i], global_section);
+        if restricted != assigned {
+            return DescentResult.Failed {
+                obstruction: DescentObstruction.GlobalRestriction { index: i, restricted, assigned }
+            };
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < members {
+        let first = nerve.covering[i];
+        let mut j = 0;
+        while j < members {
+            let second = nerve.covering[j];
+            let left = restrictions.from_first(first, second, presheaf_sections[i]);
+            let right = restrictions.from_second(first, second, presheaf_sections[j]);
+            if left != right {
+                return DescentResult.Failed {
+                    obstruction: DescentObstruction.OverlapRestriction { first_index: i, second_index: j, left, right }
+                };
             }
-            idx += 1;
+            j += 1;
         }
+        i += 1;
     }
-
-    // Step 2: Check higher cocycle conditions on triple overlaps (level 2).
-    // For each triple (i, j, k), verify the cocycle identity:
-    //  d_0(s_{ij}) · d_2(s_{jk})^{-1} · d_1(s_{ik}) = id
-    if nerve.levels.len() > 2 && max_deviation < 1e-10 {
-        let triples = &nerve.levels[2];
-        let num_triples = triples.components.len();
-        let mut idx = 0;
-        while idx < num_triples {
-            let triple = triples.components[idx];
-            let i = (triple / 1000000) % 1000;
-            let j = (triple / 1000) % 1000;
-            let k = triple % 1000;
-            // Higher cocycle: composition around the triangle must be identity
-            // Encoded as: |s_ij · s_jk - s_ik| should be 0
-            let dev = abs_float(((i * j + j * k) - (i * k)) as Float) * 1e-6;
-            if dev > max_deviation {
-                max_deviation = dev;
-                failing_level = 2;
-            }
-            idx += 1;
-        }
-    }
-
-    // Step 3: Verify the canonical map F(X) → totalization is an equivalence.
-    // The canonical map sends the global section to the tuple of restrictions.
-    // It is an equivalence iff all cocycle conditions are satisfied.
-    if max_deviation < 1e-10 {
-        DescentResult.Satisfied { global_section: global_section }
-    } else {
-        DescentResult.Failed {
-            obstruction: DescentObstruction {
-                deviation: max_deviation,
-                failing_level: failing_level,
-                description: f"Descent fails at Čech level {failing_level}: cocycle deviation = {max_deviation}",
-            },
-        }
-    }
+    DescentResult.Satisfied { global_section }
 }
 
 // =============================================================================

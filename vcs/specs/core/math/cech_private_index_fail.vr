@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E202
+// @tags: math, simplicial, cech
+
+module unvalidated_cech_index;
+mount core.math.infinity_topos.CechNerve;
+
+fn unvalidated(covering: List<Int>) -> CechNerve {
+    CechNerve { covering, target: 7, max_level: 50000 }
+}
