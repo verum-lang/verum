@@ -1,0 +1,20 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: meta, span, hygiene
+
+module runtime_meta_sites;
+mount core.meta.span.{MetaSpan};
+
+fn probe_sites() -> Int {
+    let call = MetaSpan.call_site();
+    let definition = MetaSpan.def_site();
+    let mixed = MetaSpan.mixed_site();
+    let generated = MetaSpan.synthetic();
+    if call != definition && call != mixed && definition != mixed
+        && call == generated && call.is_synthetic() && definition.is_synthetic()
+        && mixed.is_synthetic() && generated.is_synthetic() { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_sites() == 1 { 0 } else { 1 } }

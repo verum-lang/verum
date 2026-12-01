@@ -1382,6 +1382,20 @@ pub struct Intrinsic {
     pub doc: &'static str,
 }
 
+/// Runtime hygiene identities used by source-less macro spans.
+const fn runtime_hygiene(name: &'static str, mark: i64, doc: &'static str) -> Intrinsic {
+    Intrinsic {
+        name,
+        category: IntrinsicCategory::Context,
+        hints: &[IntrinsicHint::Pure, IntrinsicHint::ConstEval],
+        param_count: 0,
+        return_count: 1,
+        strategy: CodegenStrategy::IntegerConstant(mark),
+        mlir_op: Some("arith.constant"),
+        doc,
+    }
+}
+
 /// Conservative callable bound established by the selected VBC lowering.
 /// Optimizer hints do not establish a callable contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6366,6 +6380,9 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         mlir_op: None,
         doc: "Request JIT compilation",
     },
+    runtime_hygiene("meta_call_site_hygiene", 0, "Runtime hygiene of a macro invocation site"),
+    runtime_hygiene("meta_definition_site_hygiene", 1, "Runtime hygiene of a macro definition site"),
+    runtime_hygiene("meta_mixed_site_hygiene", 2, "Runtime hygiene of a mixed macro site"),
     Intrinsic {
         name: "backtrace_frames",
         category: IntrinsicCategory::Tier,
