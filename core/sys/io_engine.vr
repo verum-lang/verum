@@ -293,7 +293,7 @@ public type CompletionOp is
     /// Close file descriptor (accepts Fd since may not be provably valid)
     | Close { public(in core.sys) fd: Fd }
     /// Set timeout for waiting (absolute timeout)
-    | Timeout { public(in core.sys) ts: &TimeSpec }
+    | Timeout { public(in core.sys) ts: TimeSpec }
     /// Cancel previous operation by user_data
     | Cancel { public(in core.sys) user_data: UInt64 }
     /// Synchronize file data to disk
@@ -392,6 +392,9 @@ implement CompletionResult {
             flags: 0,
         }
     }
+
+    /// Correlation value supplied with the submitted operation.
+    public pure fn user_data(&self) -> UInt64 { self.user_data }
 
     /// Check if the operation completed successfully
     @inline
@@ -728,15 +731,9 @@ public type IOEngine is protocol {
     @must_use("Submitted count should be checked to verify all ops were accepted")
     fn submit(&mut self, ops: &[(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError>;
 
-    /// Submit a single operation (convenience wrapper).
-    fn submit_one(&mut self, op: CompletionOp, user_data: UInt64) -> Result<(), EngineIoError> {
-        let count = self.submit(&[(op, user_data)])?;
-        if count == 1 {
-            Result.Ok(())
-        } else {
-            Result.Err(SubmissionQueueFull)
-        }
-    }
+    /// Transfer one operation to the driver. Keep its buffer alive until the
+    /// corresponding completion or cancellation. A mutable buffer is exclusive for that interval.
+    fn submit_one(&mut self, op: CompletionOp, user_data: UInt64) -> Result<(), EngineIoError>;
 
     /// Wait for completions.
     ///
@@ -965,7 +962,7 @@ public pure fn op_poll(fd: ValidFd, events: UInt32) -> CompletionOp {
 
 /// Prepare a timeout operation
 @inline
-public fn op_timeout(ts: &TimeSpec) -> CompletionOp {
+public pure fn op_timeout(ts: TimeSpec) -> CompletionOp {
     CompletionOp.Timeout { ts: ts }
 }
 

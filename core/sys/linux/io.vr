@@ -236,6 +236,8 @@ public type IoUringDriver is {
     cq_mask: UInt32,
     cqes: &unsafe [IoUringCqe],
 
+    // A published SQE remains owned by the ring if entering the kernel fails.
+    submit_error: Maybe<LinuxIoDriverError>,
     // Eventfd for waking blocked wait
     wake_fd: Int,
 };
@@ -429,6 +431,7 @@ implement IoUringDriver {
             cq_tail: unsafe { cq_base.offset(params.cq_off.tail as Int) } as &unsafe UInt32,
             cq_mask: unsafe { *(cq_base.offset(params.cq_off.ring_mask as Int) as &UInt32) },
             cqes: unsafe { cq_base.offset(params.cq_off.cqes as Int) } as &unsafe [IoUringCqe],
+            submit_error: Maybe.None,
             wake_fd: wake_fd,
         })
     }
@@ -1383,102 +1386,114 @@ public(cog) fn convert_error(err: LinuxIoDriverError) -> EngineIoError {
 }
 
 /// Implement IOEngine for IoUringDriver
+implement IoUringDriver {
+    fn check_submit_error(&mut self) -> Result<(), EngineIoError> {
+        if let Maybe.Some(error) = self.submit_error.take() { return Result.Err(convert_error(error)); }
+        Result.Ok(())
+    }
+
+    fn publish_completions(&mut self) {
+        if let Result.Err(error) = self.submit() { self.submit_error = Maybe.Some(error); }
+    }
+
+    fn queue_completion(&mut self, op: &CompletionOp, user_data: UInt64) -> Result<(), LinuxIoDriverError> {
+        match op {
+            CompletionOp.Read { fd, buf, offset } => {
+                self.prep_read(fd.as_raw() as Int, buf, offset, user_data)
+            }
+            CompletionOp.Write { fd, buf, offset } => {
+                self.prep_write(fd.as_raw() as Int, buf, offset, user_data)
+            }
+            CompletionOp.Accept { fd, .. } => {
+                self.prep_accept(fd.as_raw() as Int, user_data)
+            }
+            CompletionOp.Connect { fd, addr } => {
+                // Convert RawSocketAddr to raw bytes
+                let addr_ptr = addr as &Byte;
+                let addrlen = match addr {
+                    RawSocketAddr.V4 { .. } => 16 as UInt32,  // sizeof(sockaddr_in)
+                    RawSocketAddr.V6 { .. } => 28 as UInt32,  // sizeof(sockaddr_in6)
+                };
+                self.prep_connect(fd.as_raw() as Int, addr_ptr, addrlen, user_data)
+            }
+            CompletionOp.Close { fd } => {
+                self.prep_close(fd.as_raw() as Int, user_data)
+            }
+            CompletionOp.Timeout { ts } => {
+                let timeout_ns = (ts.tv_sec as UInt64) * 1_000_000_000 + (ts.tv_nsec as UInt64);
+                self.prep_timeout(timeout_ns, user_data)
+            }
+            CompletionOp.Recv { fd, buf, flags } => {
+                self.prep_recv(fd.as_raw() as Int, buf, flags, user_data)
+            }
+            CompletionOp.Send { fd, buf, flags } => {
+                self.prep_send(fd.as_raw() as Int, buf, flags, user_data)
+            }
+            CompletionOp.RecvMsg { fd, msg, flags } => {
+                self.prep_recvmsg(fd.as_raw() as Int, msg, flags, user_data)
+            }
+            CompletionOp.SendMsg { fd, msg, flags } => {
+                self.prep_sendmsg(fd.as_raw() as Int, msg, flags, user_data)
+            }
+            CompletionOp.Fsync { fd, datasync } => {
+                self.prep_fsync(fd.as_raw() as Int, datasync, user_data)
+            }
+            CompletionOp.Poll { fd, events } => {
+                self.prep_poll_add(fd.as_raw() as Int, events, user_data)
+            }
+            CompletionOp.Cancel { user_data: target_data } => {
+                self.prep_cancel(target_data, user_data)
+            }
+            CompletionOp.Nop => {
+                // Submit a NOP
+                match self.get_sqe() {
+                    Result.Ok(sqe) => {
+                        unsafe {
+                            (*sqe).opcode = IORING_OP_NOP;
+                            (*sqe).flags = 0;
+                            (*sqe).user_data = user_data;
+                        }
+                        self.submit_sqe();
+                        Result.Ok(())
+                    }
+                    Result.Err(e) => Result.Err(e),
+                }
+            }
+            CompletionOp.ReadV { fd, iovecs } => {
+                self.prep_readv(fd.as_raw() as Int, iovecs, user_data)
+            }
+            CompletionOp.WriteV { fd, iovecs } => {
+                self.prep_writev(fd.as_raw() as Int, iovecs, user_data)
+            }
+            _ => {
+                Result.Err(LinuxIoDriverError.Unsupported)
+            }
+        }
+    }
+}
+
 implement IOEngine for IoUringDriver {
     fn submit(&mut self, ops: &[(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
+        self.check_submit_error()?;
         let mut submitted = 0;
-
-        for (op, user_data) in ops {
-            let result = match op {
-                CompletionOp.Read { fd, buf, offset } => {
-                    self.prep_read(fd.as_raw() as Int, buf, offset, user_data)
-                }
-                CompletionOp.Write { fd, buf, offset } => {
-                    self.prep_write(fd.as_raw() as Int, buf, offset, user_data)
-                }
-                CompletionOp.Accept { fd, .. } => {
-                    self.prep_accept(fd.as_raw() as Int, user_data)
-                }
-                CompletionOp.Connect { fd, addr } => {
-                    // Convert RawSocketAddr to raw bytes
-                    let addr_ptr = addr as &Byte;
-                    let addrlen = match addr {
-                        RawSocketAddr.V4 { .. } => 16 as UInt32,  // sizeof(sockaddr_in)
-                        RawSocketAddr.V6 { .. } => 28 as UInt32,  // sizeof(sockaddr_in6)
-                    };
-                    self.prep_connect(fd.as_raw() as Int, addr_ptr, addrlen, user_data)
-                }
-                CompletionOp.Close { fd } => {
-                    self.prep_close(fd.as_raw() as Int, user_data)
-                }
-                CompletionOp.Timeout { ts } => {
-                    let timeout_ns = (ts.tv_sec as UInt64) * 1_000_000_000 + (ts.tv_nsec as UInt64);
-                    self.prep_timeout(timeout_ns, user_data)
-                }
-                CompletionOp.Recv { fd, buf, flags } => {
-                    self.prep_recv(fd.as_raw() as Int, buf, flags, user_data)
-                }
-                CompletionOp.Send { fd, buf, flags } => {
-                    self.prep_send(fd.as_raw() as Int, buf, flags, user_data)
-                }
-                CompletionOp.RecvMsg { fd, msg, flags } => {
-                    self.prep_recvmsg(fd.as_raw() as Int, msg, flags, user_data)
-                }
-                CompletionOp.SendMsg { fd, msg, flags } => {
-                    self.prep_sendmsg(fd.as_raw() as Int, msg, flags, user_data)
-                }
-                CompletionOp.Fsync { fd, datasync } => {
-                    self.prep_fsync(fd.as_raw() as Int, datasync, user_data)
-                }
-                CompletionOp.Poll { fd, events } => {
-                    self.prep_poll_add(fd.as_raw() as Int, events, user_data)
-                }
-                CompletionOp.Cancel { user_data: target_data } => {
-                    self.prep_cancel(target_data, user_data)
-                }
-                CompletionOp.Nop => {
-                    // Submit a NOP
-                    match self.get_sqe() {
-                        Result.Ok(sqe) => {
-                            unsafe {
-                                (*sqe).opcode = IORING_OP_NOP;
-                                (*sqe).flags = 0;
-                                (*sqe).user_data = user_data;
-                            }
-                            self.submit_sqe();
-                            Result.Ok(())
-                        }
-                        Result.Err(e) => Result.Err(e),
-                    }
-                }
-                CompletionOp.ReadV { fd, iovecs } => {
-                    self.prep_readv(fd.as_raw() as Int, iovecs, user_data)
-                }
-                CompletionOp.WriteV { fd, iovecs } => {
-                    self.prep_writev(fd.as_raw() as Int, iovecs, user_data)
-                }
-                _ => {
-                    Result.Err(LinuxIoDriverError.Unsupported)
-                }
-            };
-
-            match result {
+        while submitted < ops.len() {
+            match self.queue_completion(&ops[submitted].0, ops[submitted].1).map_err(convert_error) {
                 Result.Ok(()) => submitted += 1,
-                Result.Err(LinuxIoDriverError.QueueFull) => break,  // Stop on queue full
-                Result.Err(_) => {}  // Skip failed ops, continue with rest
-            }
-        }
-
-        // Flush to kernel
-        match self.submit() {
-            Result.Ok(_) => Result.Ok(submitted),
-            Result.Err(e) => {
-                if submitted > 0 {
-                    Result.Ok(submitted)  // Some submitted before error
-                } else {
-                    Result.Err(convert_error(e))
+                Result.Err(error) => {
+                    if submitted == 0 { return Result.Err(error); }
+                    break;
                 }
             }
         }
+        if submitted > 0 { self.publish_completions(); }
+        Result.Ok(submitted)
+    }
+
+    fn submit_one(&mut self, op: CompletionOp, user_data: UInt64) -> Result<(), EngineIoError> {
+        self.check_submit_error()?;
+        self.queue_completion(&op, user_data).map_err(convert_error)?;
+        self.publish_completions();
+        Result.Ok(())
     }
 
     fn wait(
@@ -1487,6 +1502,8 @@ implement IOEngine for IoUringDriver {
         min_complete: UInt32,
         timeout: Maybe<EngineDuration>,
     ) -> Result<Int{>= 0}, EngineIoError> {
+        self.check_submit_error()?;
+        self.submit().map_err(convert_error)?;
         let timeout_ns = match timeout {
             Maybe.Some(d) => d.as_nanos(),
             Maybe.None => 0,  // No timeout
@@ -1527,6 +1544,7 @@ implement IOEngine for IoUringDriver {
     }
 
     fn flush(&mut self) -> Result<(), EngineIoError> {
+        self.check_submit_error()?;
         self.submit().map(|_| ()).map_err(convert_error)
     }
 
@@ -1547,97 +1565,106 @@ implement IOEngine for IoUringDriver {
 /// 1. submit() registers fd interest with epoll_ctl
 /// 2. wait() calls epoll_pwait and performs the actual I/O when fd is ready
 /// 3. Returns CompletionResult with bytes transferred
+implement EpollDriver {
+    fn queue_completion(&mut self, op: &CompletionOp, user_data: UInt64) -> Result<(), LinuxIoDriverError> {
+        match op {
+            CompletionOp.Read { fd, buf, offset } => {
+                // Register EPOLLIN interest, store pending op
+                self.add(fd.as_raw() as Int, EPOLLIN | EPOLLET | EPOLLONESHOT, user_data)?;
+                self.pending_ops.insert(user_data, PendingOp {
+                    fd: fd.as_raw() as Int,
+                    op_type: OpType.Read,
+                    buf: buf.as_ptr() as &unsafe Byte,
+                    len: buf.len(),
+                    offset: offset,
+                });
+                Result.Ok(())
+            }
+            CompletionOp.Write { fd, buf, offset } => {
+                self.add(fd.as_raw() as Int, EPOLLOUT | EPOLLET | EPOLLONESHOT, user_data)?;
+                self.pending_ops.insert(user_data, PendingOp {
+                    fd: fd.as_raw() as Int,
+                    op_type: OpType.Write,
+                    buf: buf.as_ptr() as &unsafe Byte,
+                    len: buf.len(),
+                    offset: offset,
+                });
+                Result.Ok(())
+            }
+            CompletionOp.Accept { fd, .. } => {
+                self.add(fd.as_raw() as Int, EPOLLIN | EPOLLET | EPOLLONESHOT, user_data)?;
+                self.pending_ops.insert(user_data, PendingOp {
+                    fd: fd.as_raw() as Int,
+                    op_type: OpType.Accept,
+                    buf: 0 as &unsafe Byte,
+                    len: 0,
+                    offset: 0,
+                });
+                Result.Ok(())
+            }
+            CompletionOp.Connect { fd, .. } => {
+                self.add(fd.as_raw() as Int, EPOLLOUT | EPOLLET | EPOLLONESHOT, user_data)?;
+                self.pending_ops.insert(user_data, PendingOp {
+                    fd: fd.as_raw() as Int,
+                    op_type: OpType.Connect,
+                    buf: 0 as &unsafe Byte,
+                    len: 0,
+                    offset: 0,
+                });
+                Result.Ok(())
+            }
+            CompletionOp.Recv { fd, buf, .. } => {
+                self.add(fd.as_raw() as Int, EPOLLIN | EPOLLET | EPOLLONESHOT, user_data)?;
+                self.pending_ops.insert(user_data, PendingOp {
+                    fd: fd.as_raw() as Int,
+                    op_type: OpType.Read,
+                    buf: buf.as_ptr() as &unsafe Byte,
+                    len: buf.len(),
+                    offset: -1,
+                });
+                Result.Ok(())
+            }
+            CompletionOp.Send { fd, buf, .. } => {
+                self.add(fd.as_raw() as Int, EPOLLOUT | EPOLLET | EPOLLONESHOT, user_data)?;
+                self.pending_ops.insert(user_data, PendingOp {
+                    fd: fd.as_raw() as Int,
+                    op_type: OpType.Write,
+                    buf: buf.as_ptr() as &unsafe Byte,
+                    len: buf.len(),
+                    offset: -1,
+                });
+                Result.Ok(())
+            }
+            CompletionOp.Close { fd } => {
+                let _ = self.remove(fd.as_raw() as Int);
+                let close_result = unsafe {
+                    syscall_raw(SYS_CLOSE, fd.as_raw() as Int, 0, 0, 0, 0, 0)
+                };
+                Result.Ok(())
+            }
+            CompletionOp.Nop => Result.Ok(()),
+            _ => Result.Err(LinuxIoDriverError.Unsupported),
+        }
+    }
+}
+
 implement IOEngine for EpollDriver {
     fn submit(&mut self, ops: &[(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
         let mut submitted = 0;
-
-        for (op, user_data) in ops {
-            let result = match op {
-                CompletionOp.Read { fd, buf, offset } => {
-                    // Register EPOLLIN interest, store pending op
-                    self.add(fd.as_raw() as Int, EPOLLIN | EPOLLET | EPOLLONESHOT, user_data)?;
-                    self.pending_ops.insert(user_data, PendingOp {
-                        fd: fd.as_raw() as Int,
-                        op_type: OpType.Read,
-                        buf: buf.as_ptr() as &unsafe Byte,
-                        len: buf.len(),
-                        offset: offset,
-                    });
-                    Result.Ok(())
-                }
-                CompletionOp.Write { fd, buf, offset } => {
-                    self.add(fd.as_raw() as Int, EPOLLOUT | EPOLLET | EPOLLONESHOT, user_data)?;
-                    self.pending_ops.insert(user_data, PendingOp {
-                        fd: fd.as_raw() as Int,
-                        op_type: OpType.Write,
-                        buf: buf.as_ptr() as &unsafe Byte,
-                        len: buf.len(),
-                        offset: offset,
-                    });
-                    Result.Ok(())
-                }
-                CompletionOp.Accept { fd, .. } => {
-                    self.add(fd.as_raw() as Int, EPOLLIN | EPOLLET | EPOLLONESHOT, user_data)?;
-                    self.pending_ops.insert(user_data, PendingOp {
-                        fd: fd.as_raw() as Int,
-                        op_type: OpType.Accept,
-                        buf: 0 as &unsafe Byte,
-                        len: 0,
-                        offset: 0,
-                    });
-                    Result.Ok(())
-                }
-                CompletionOp.Connect { fd, .. } => {
-                    self.add(fd.as_raw() as Int, EPOLLOUT | EPOLLET | EPOLLONESHOT, user_data)?;
-                    self.pending_ops.insert(user_data, PendingOp {
-                        fd: fd.as_raw() as Int,
-                        op_type: OpType.Connect,
-                        buf: 0 as &unsafe Byte,
-                        len: 0,
-                        offset: 0,
-                    });
-                    Result.Ok(())
-                }
-                CompletionOp.Recv { fd, buf, .. } => {
-                    self.add(fd.as_raw() as Int, EPOLLIN | EPOLLET | EPOLLONESHOT, user_data)?;
-                    self.pending_ops.insert(user_data, PendingOp {
-                        fd: fd.as_raw() as Int,
-                        op_type: OpType.Read,
-                        buf: buf.as_ptr() as &unsafe Byte,
-                        len: buf.len(),
-                        offset: -1,
-                    });
-                    Result.Ok(())
-                }
-                CompletionOp.Send { fd, buf, .. } => {
-                    self.add(fd.as_raw() as Int, EPOLLOUT | EPOLLET | EPOLLONESHOT, user_data)?;
-                    self.pending_ops.insert(user_data, PendingOp {
-                        fd: fd.as_raw() as Int,
-                        op_type: OpType.Write,
-                        buf: buf.as_ptr() as &unsafe Byte,
-                        len: buf.len(),
-                        offset: -1,
-                    });
-                    Result.Ok(())
-                }
-                CompletionOp.Close { fd } => {
-                    let _ = self.remove(fd.as_raw() as Int);
-                    let close_result = unsafe {
-                        syscall_raw(SYS_CLOSE, fd.as_raw() as Int, 0, 0, 0, 0, 0)
-                    };
-                    Result.Ok(())
-                }
-                CompletionOp.Nop => Result.Ok(()),
-                _ => Result.Err(LinuxIoDriverError.Unsupported),
-            };
-
-            match result {
+        while submitted < ops.len() {
+            match self.queue_completion(&ops[submitted].0, ops[submitted].1).map_err(convert_error) {
                 Result.Ok(()) => submitted += 1,
-                Result.Err(_) => {}
+                Result.Err(error) => {
+                    if submitted == 0 { return Result.Err(error); }
+                    break;
+                }
             }
         }
-
         Result.Ok(submitted)
+    }
+
+    fn submit_one(&mut self, op: CompletionOp, user_data: UInt64) -> Result<(), EngineIoError> {
+        self.queue_completion(&op, user_data).map_err(convert_error)
     }
 
     fn wait(
@@ -1739,6 +1766,13 @@ implement IOEngine for LinuxIoDriver {
         match self {
             Uring(d) => d.submit(ops),
             Epoll(d) => d.submit(ops),
+        }
+    }
+
+    fn submit_one(&mut self, op: CompletionOp, user_data: UInt64) -> Result<(), EngineIoError> {
+        match self {
+            Uring(driver) => driver.submit_one(op, user_data),
+            Epoll(driver) => driver.submit_one(op, user_data),
         }
     }
 
