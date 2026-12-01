@@ -65,7 +65,8 @@
 )
 module core.cog.resolve;
 
-mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
+mount base.{Result, Ok, Err, Maybe, Some, None, Text};
+mount core.base.memory.{Heap, Shared};
 mount base.semver.{SemVer};
 mount base.semver_constraint.{SemVerConstraint, matches_default};
 mount collections.{List, Map, Set};
@@ -576,19 +577,20 @@ public type Cause is
 @derive(Clone, Debug)
 public type Incompatibility is {
     terms: List<Term>,
-    cause: Cause,
+    // Copies of a clause refer to the same immutable derivation.
+    cause: Shared<Cause>,
 };
 
 public fn incompat_root(t: Term) -> Incompatibility {
     let mut ts: List<Term> = List.new();
     ts.push(t);
-    Incompatibility { terms: ts, cause: Cause.Root }
+    Incompatibility { terms: ts, cause: Shared.new(Cause.Root) }
 }
 
 public fn incompat_no_versions(pkg: PackageName, term: Term) -> Incompatibility {
     let mut ts: List<Term> = List.new();
     ts.push(term.clone());
-    Incompatibility { terms: ts, cause: Cause.NoVersions { package: pkg, term } }
+    Incompatibility { terms: ts, cause: Shared.new(Cause.NoVersions { package: pkg, term }) }
 }
 
 public fn incompat_dependency(
@@ -602,7 +604,7 @@ public fn incompat_dependency(
     ts.push(term_negate(&dep_term));
     Incompatibility {
         terms: ts,
-        cause: Cause.DependencyOf { dependent, dependent_version },
+        cause: Shared.new(Cause.DependencyOf { dependent, dependent_version }),
     }
 }
 
@@ -1039,7 +1041,7 @@ fn find_most_recent_satisfier(
                 }
                 Assignment.Derivation { term, cause, .. } => {
                     if &term.package == &t.package {
-                        Maybe.Some((term.clone(), Maybe.Some((*cause).clone())))
+                        Maybe.Some((term.clone(), Maybe.Some(cause.as_ref().clone())))
                     } else { Maybe.None }
                 }
             };
@@ -1089,10 +1091,10 @@ fn resolve_terms(
     for (_, t) in merged.iter() { out.push(t.clone()); }
     Incompatibility {
         terms: out,
-        cause: Cause.Derived {
+        cause: Shared.new(Cause.Derived {
             left: Heap.new(incompat.clone()),
             right: Heap.new(prior.clone()),
-        },
+        }),
     }
 }
 
@@ -1101,7 +1103,7 @@ fn add_terms_except(merged: &mut Map<PackageName, Term>, terms: &List<Term>, ski
     while i < terms.len() {
         let t = &terms[i];
         if &t.package == skip { i = i + 1; continue; }
-        match merged.get(&t.package).cloned() {
+        match merged.get(t.package.clone()) {
             Maybe.Some(existing) => {
                 if let Maybe.Some(combined) = term_intersect(&existing, t) {
                     merged.insert(t.package.clone(), combined);
@@ -1251,28 +1253,27 @@ fn extract_lockfile(solver: &Solver) -> Lockfile {
 
 fn format_explanation(incompat: &Incompatibility) -> List<Text> {
     let mut out: List<Text> = List.new();
-    explain_incompat(incompat, &mut out, 0);
-    out
-}
-
-fn explain_incompat(incompat: &Incompatibility, out: &mut List<Text>, depth: Int) {
-    let prefix = indent(depth);
-    match &incompat.cause {
-        Cause.Root => {
-            out.push(f"{prefix}root requirement");
-        }
-        Cause.NoVersions { package, term } => {
-            out.push(f"{prefix}no versions of {package} match {format_term(term)}");
-        }
-        Cause.DependencyOf { dependent, dependent_version } => {
-            out.push(f"{prefix}{dependent}@{dependent_version} requires …");
-        }
-        Cause.Derived { left, right } => {
-            out.push(f"{prefix}because of:");
-            explain_incompat(left.as_ref(), out, depth + 1);
-            explain_incompat(right.as_ref(), out, depth + 1);
+    let mut pending: List<(Shared<Cause>, Int)> = [(incompat.cause.clone(), 0)];
+    while let Maybe.Some((cause, depth)) = pending.pop() {
+        let prefix = indent(depth);
+        match cause.get() {
+            Cause.Root => {
+                out.push(f"{prefix}root requirement");
+            }
+            Cause.NoVersions { package, term } => {
+                out.push(f"{prefix}no versions of {package} match {format_term(term)}");
+            }
+            Cause.DependencyOf { dependent, dependent_version } => {
+                out.push(f"{prefix}{dependent}@{dependent_version} requires …");
+            }
+            Cause.Derived { left, right } => {
+                out.push(f"{prefix}because of:");
+                pending.push((right.as_ref().cause.clone(), depth + 1));
+                pending.push((left.as_ref().cause.clone(), depth + 1));
+            }
         }
     }
+    out
 }
 
 fn format_term(t: &Term) -> Text {

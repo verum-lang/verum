@@ -1,0 +1,28 @@
+module resolver_derivation_test;
+
+mount core.base.semver.SemVer;
+mount core.cog.resolve.{
+    PackageName, incompat_root, partial_solution_backtrack, partial_solution_decide,
+    partial_solution_derive, partial_solution_empty, partial_solution_has_decision,
+    range_empty, term_positive,
+};
+
+fn probe_independent_decisions() -> Int {
+    let package = PackageName("library".to_text());
+    let requirement = term_positive(package.clone(), range_empty());
+    let cause = incompat_root(requirement.clone());
+    let mut existing = partial_solution_empty();
+    partial_solution_derive(&mut existing, requirement, cause);
+
+    let mut branch = existing.clone();
+    partial_solution_decide(&mut branch, package.clone(), SemVer.zero());
+    if !partial_solution_has_decision(&branch, &package) { return 0; }
+    if partial_solution_has_decision(&existing, &package) { return 0; }
+    partial_solution_backtrack(&mut branch, 0);
+    if partial_solution_has_decision(&branch, &package) { 0 } else { 1 }
+}
+
+@test
+fn copy_of_a_derivation_tracks_its_own_decisions() {
+    assert_eq(probe_independent_decisions(), 1);
+}
