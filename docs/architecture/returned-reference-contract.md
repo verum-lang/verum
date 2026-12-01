@@ -872,7 +872,11 @@ exact word through the selected calls preserves its layout. If both branches
 agree and the field is within the recorded width, a word-field read, write
 or borrow uses the byte offset from the beginning of that record. A conflicting
 branch, a possibly overwritten word or an opaque call result leaves the layout
-unknown. Unrelated register words keep their representations. A `PtrWriteRecord` writes the record payload to its
+unknown. The private allocation pointer loaded from a declared `Shared` or
+`Weak` handle also addresses headerless slots. The selected field load, its
+declaring owner and the pointee's record declaration establish this layout.
+A user record can hold an unsafe reference to an ordinary boxed value.
+Unrelated register words keep their representations. A `PtrWriteRecord` writes the record payload to its
 destination, consumes the source owner and clears the source register. That
 write invalidates facts about aliased storage.
 

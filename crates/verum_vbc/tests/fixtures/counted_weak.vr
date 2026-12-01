@@ -3,19 +3,19 @@ type ObserverSlot is { observer: Weak<Int> };
 fn store_observer(observer: Weak<Int>) -> ObserverSlot { ObserverSlot { observer } }
 
 fn probe_record_transfer() -> Int {
-    let owner = Shared.new(73);
+    let owner = make_owner();
     {
         let slot = store_observer(owner.downgrade());
         if owner.weak_count() != 1 { return 2; }
         let upgraded = slot.observer.upgrade().unwrap();
-        if *upgraded != 73 { return 3; }
+        if *upgraded != 73 || *upgraded.get() != 73 { return 3; }
     }
     if owner.weak_count() != 0 { return 4; }
     1
 }
 
 fn probe_named_copy() -> Int {
-    let owner = Shared.new(73);
+    let owner = make_owner();
     let first = owner.downgrade();
     {
         let another = first;
@@ -26,7 +26,7 @@ fn probe_named_copy() -> Int {
 }
 
 fn probe_explicit_clone() -> Int {
-    let owner = Shared.new(73);
+    let owner = make_owner();
     let first = owner.downgrade();
     {
         let another = first.clone();
@@ -37,7 +37,7 @@ fn probe_explicit_clone() -> Int {
 }
 
 fn probe_retired_strong_group() -> Int {
-    let mut owners: Maybe<Shared<Int>> = Maybe.Some(Shared.new(73));
+    let mut owners: Maybe<Shared<Int>> = Maybe.Some(make_owner());
     let slot: ObserverSlot = store_observer(owners.as_ref().unwrap().downgrade());
     {
         let owner: Shared<Int> = owners.take().unwrap();
@@ -68,4 +68,9 @@ fn counted_observer_checks() -> Int {
     if probe_explicit_clone() != 1 { return 4; }
     if probe_retired_strong_group() != 1 { return 5; }
     73
+}
+
+fn make_owner() -> Shared<Int> {
+    let result: Result<Shared<Int>, AllocError> = Shared.try_new(73);
+    match result { Result.Ok(owner) => owner, Result.Err(_) => panic("allocation failed") }
 }

@@ -1,0 +1,13 @@
+type Allocation is { first: UInt32, second: Int };
+type Weak is { ptr: &unsafe mut Allocation };
+
+fn second(handle: &Weak) -> &Int {
+    let allocation = handle.ptr;
+    unsafe { &(*allocation).second }
+}
+
+fn main() -> Int {
+    let allocation = Allocation { first: 11, second: 73 };
+    let observer = Weak { ptr: &allocation as &unsafe mut Allocation };
+    *second(&observer)
+}
