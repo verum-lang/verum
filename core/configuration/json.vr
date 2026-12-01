@@ -37,7 +37,7 @@ public fn to_config_value(value: &JsonValue) -> ConfigValue {
         JsonValue.JsonObject(values) => {
             let mut converted: Map<Text, ConfigValue> = Map.new();
             for (key, item) in values.iter() {
-                converted.insert(key.clone(), to_config_value(&item));
+                converted.insert(key.clone(), to_config_value(item));
             }
             ConfigValue.ConfigTable(converted)
         }
@@ -71,7 +71,7 @@ public fn from_config_value(value: &ConfigValue) -> Result<JsonValue, ConfigErro
         ConfigValue.ConfigTable(values) => {
             let mut converted: Map<Text, JsonValue> = Map.new();
             for (key, item) in values.iter() {
-                converted.insert(key.clone(), from_config_value(&item)?);
+                converted.insert(key.clone(), from_config_value(item)?);
             }
             Result.Ok(JsonValue.JsonObject(converted))
         }

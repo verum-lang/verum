@@ -129,9 +129,19 @@ implement ClassificationResult {
 
     // Get the highest confidence label
     public fn top_label(&self) -> Maybe<(Text, Float)> {
-        self.labels.iter()
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(Ordering.Equal))
-            .map(|(k, v)| (k.clone(), *v))
+        let mut result: Maybe<(&Text, Float)> = Maybe.None;
+        let mut pairs = self.labels.iter();
+        while let Maybe.Some((key, score)) = pairs.next() {
+            let best = match result {
+                Maybe.Some((_, previous)) => *score > previous,
+                Maybe.None => true,
+            };
+            if best { result = Maybe.Some((key, *score)); }
+        }
+        match result {
+            Maybe.Some((key, score)) => Maybe.Some((key.clone(), score)),
+            Maybe.None => Maybe.None,
+        }
     }
 }
 
