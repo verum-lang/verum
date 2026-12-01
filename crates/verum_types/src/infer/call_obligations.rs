@@ -172,7 +172,7 @@ impl TypeChecker {
         span: Span,
     ) -> Result<Type> {
         let mut instance = self.instantiate_value_instance(scheme, span)?;
-        self.check_named_callable_contract(scheme, span, &mut instance)?;
+        self.check_named_callable_contract(scheme, span, &mut instance, None)?;
         Ok(instance.ty)
     }
 

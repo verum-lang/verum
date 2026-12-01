@@ -9250,6 +9250,12 @@ impl TypeChecker {
                     }
                 }
 
+                if let Some(method) = self.bound_inherent_method_value(
+                    obj, &resolved_ty, &normalized_ty, field, expr.span,
+                )? {
+                    return Ok(InferResult::new(method));
+                }
+
                 // Not a record field - try GAT instantiation
                 // (e.g., Iterator.Item for protocol access)
                 match self.infer_gat_instantiation(

@@ -359,3 +359,77 @@ fn aggregate_conversion_preserves_context_requirements() {
         );
     }
 }
+
+#[test]
+fn a_bound_instance_keeps_its_declared_arguments_and_async_mode() {
+    let api = "type Cell<T> is { value: T }; implement<T> Cell<T> {
+        fn receive(&self, item: T) -> T { item }
+        async fn delayed(&self, item: T) -> T { item }
+    }";
+    for (body, valid) in [
+        ("fn bind(c: Cell<Int>) -> fn(Int) -> Int { c.receive }", true),
+        ("fn bind(c: Cell<Bool>) -> fn(Bool) -> Bool { c.receive }", true),
+        ("fn bind(c: Cell<Int>) -> async fn(Int) -> Int { c.delayed }", true),
+        ("fn bind(c: Cell<Int>) -> fn(Int) -> Int { c.delayed }", false),
+        ("fn bind(c: Cell<Int>) -> fn(Bool) -> Bool { c.receive }", false),
+        ("fn bind(c: Cell<Int>) -> fn() -> Int { c.receive }", false),
+    ] {
+        let errors = check(&format!("{api} {body}"));
+        assert_eq!(errors.is_empty(), valid, "{body}: {errors:?}");
+        if !valid {
+            assert!(errors.iter().any(|e| e.contains("mismatch") || e.contains("expected")), "{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn stored_callable_field_precedes_a_method_with_the_same_name() {
+    let api = "type State is { step: fn(Int) -> Int }; implement State {
+        async fn step(&self, value: Bool) -> Bool { value }
+    }";
+    assert!(check(&format!("{api} fn bind(s: State) -> fn(Int) -> Int {{ s.step }}")).is_empty());
+    assert!(!check(&format!("{api} fn bind(s: State) -> fn(Bool) -> Bool {{ s.step }}")).is_empty());
+}
+
+#[test]
+fn a_bound_method_cannot_promise_synchrony_for_an_open_captured_callback() {
+    let api = "type Source is { operation: async fn() -> Int };
+        implement Source { fn invoke(&self) -> Int { (self.operation)() } }";
+    let bad = check(&format!("{api} fn stored(s: Source) -> fn() -> Int {{ s.invoke }}"));
+    assert!(bad.iter().any(|e| e.contains("async") || e.contains("Async")), "{bad:?}");
+    assert!(check(&format!("{api} fn stored(s: Source) -> async fn() -> Int {{ s.invoke }}")).is_empty());
+}
+
+#[test]
+fn a_specialized_method_needs_its_actual_receiver() {
+    let api = "type Cell<T> is { value: T }; implement Cell<Int> {
+        fn integer(&self) -> Int { self.value }
+    }";
+    assert!(check(&format!("{api} fn saved(c: Cell<Int>) -> fn() -> Int {{ c.integer }}")).is_empty());
+    let bad = check(&format!("{api} fn saved(c: Cell<Bool>) -> fn() -> Int {{ c.integer }}"));
+    assert!(!bad.is_empty(), "a method for Cell<Int> bound a Cell<Bool> receiver");
+}
+
+#[test]
+fn mutating_bound_methods_require_writable_receivers() {
+    let api = "type State is { id: Int };
+        implement State { fn bump(&mut self, n: Int) -> Int { self.id = self.id + n; self.id } }";
+    let bad = check(&format!("{api} fn bind(s: &State) -> fn(Int) -> Int {{ s.bump }}"));
+    assert!(bad.iter().any(|e| e.contains("mutable") || e.contains("write")), "{bad:?}");
+    let good = check(&format!("{api} fn run() -> Int {{
+        let mut s = State {{ id: 2 }}; let f: fn(Int) -> Int = s.bump; f(3)
+    }}"));
+    assert!(good.is_empty(), "{good:?}");
+}
+
+#[test]
+fn a_reusable_bound_method_cannot_own_an_affine_receiver() {
+    let api = "type affine Ticket is { number: Int };
+        implement Ticket { fn read(&self) -> Int { self.number } }";
+    let bad = check(&format!("{api} fn bind(t: Ticket) -> fn() -> Int {{ t.read }}"));
+    assert!(bad.iter().any(|e| e.contains("affine receiver")), "{bad:?}");
+    let good = check(&format!("{api} fn read(t: &Ticket) -> Int {{
+        let f: fn() -> Int = t.read; f()
+    }}"));
+    assert!(good.is_empty(), "{good:?}");
+}
