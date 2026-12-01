@@ -895,3 +895,30 @@ fn closure_invocations_retire_their_own_parameters() {
         }
     }
 }
+
+#[test]
+fn shared_owned_fields_register_every_reachable_destructor() {
+    let protocol = "public type Drop is protocol { fn drop(&mut self); };";
+    for (body, accepts) in [("", true), ("later();", false)] {
+        let mut source = format!(
+            "mount core.base.protocols.Drop;
+             public type Layer0 is {{ value: Int }};
+             async fn later() {{}}
+             implement Drop for Layer0 {{ fn drop(&mut self) {{ {body} }} }}"
+        );
+        for level in 1..=15 {
+            let child = level - 1;
+            source.push_str(&format!(
+                "public type Layer{level} is {{ left: Layer{child}, right: Layer{child} }};"
+            ));
+        }
+        source.push_str("public fn retire(value: Layer15) -> Int { let root = value; 7 }");
+        let client = "mount provider.{Layer15, retire};
+            fn select_it() { let chosen: fn(Layer15) -> Int = retire; }";
+        assert_callback_check(
+            registry(&[("core.base.protocols", protocol), ("provider", &source), ("client", client)]),
+            accepts,
+            body,
+        );
+    }
+}
