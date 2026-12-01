@@ -1,0 +1,94 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, workspace, slice
+
+module workspace_client;
+mount core.math.advanced.Workspace;
+mount core.intrinsics.memory.slice_len;
+
+fn exercise(workspace: &mut Workspace, base: USize, capacity: USize) -> Int {
+    if workspace.capacity() != capacity || workspace.used() != 0 { return 0; }
+    if workspace.alloc(1, 0) is Maybe.Some(_) { return 0; }
+    if workspace.alloc(1, 6) is Maybe.Some(_) { return 0; }
+    if workspace.alloc(~(0 as USize), 1) is Maybe.Some(_) { return 0; }
+    if workspace.used() != 0 { return 0; }
+    match workspace.alloc(3, 1) {
+        Maybe.Some(first) => {
+            if slice_len(first) != 3 { return 0; }
+            first[0] = 45;
+            first[2] = 76;
+        }
+        Maybe.None => { return 0; }
+    }
+    let alignment: USize = 8;
+    let aligned: USize = (base + 3 + alignment - 1) & ~(alignment - 1);
+    let start: USize = aligned - base;
+    match workspace.alloc(2, alignment) {
+        Maybe.Some(second) => {
+            if slice_len(second) != 2 { return 0; }
+            second[1] = 93;
+        }
+        Maybe.None => { return 0; }
+    }
+    let end: USize = start + 2;
+    if workspace.used() != end || workspace.remaining() != capacity - end { return 0; }
+    if workspace.alloc(capacity, 4) is Maybe.Some(_) { return 0; }
+    if workspace.used() != end { return 0; }
+    match workspace.alloc(capacity - end, 1) {
+        Maybe.Some(tail) => { if slice_len(tail) != capacity - end { return 0; } }
+        Maybe.None => { return 0; }
+    }
+    if workspace.remaining() != 0 { return 0; }
+    if workspace.alloc(1, 1) is Maybe.Some(_) { return 0; }
+    match workspace.alloc(0, 1) {
+        Maybe.Some(zero) => { if slice_len(zero) != 0 { return 0; } }
+        Maybe.None => { return 0; }
+    }
+    workspace.reset();
+    if workspace.remaining() != capacity { return 0; }
+    match workspace.alloc(end, 1) {
+        Maybe.Some(prefix) => {
+            if prefix[0] != 45 || prefix[2] != 76 || prefix[(start + 1) as Int] != 93 { return 0; }
+        }
+        Maybe.None => { return 0; }
+    }
+    1
+}
+
+fn probe_workspace() -> Int {
+    let mut storage: List<Byte> = List<Byte>.with_capacity(32);
+    for i in 0..32 { storage.push(11 as Byte); }
+    let base: USize = (storage.as_ptr() as USize) + 1;
+    let aligned: USize = (base + 3 + 7) & ~(7 as USize);
+    let last: USize = 1 + aligned - base + 1;
+    let result = match Workspace.from_buffer(&mut storage, 1, 25) {
+        Maybe.Some(mut workspace) => exercise(&mut workspace, base, 25),
+        Maybe.None => 0,
+    };
+    if result != 1 { return 0; }
+    if storage[0] != 11 || storage[1] != 45 || storage[3] != 76 { return 0; }
+    if storage[last as Int] != 93 || storage[26] != 11 { return 0; }
+    1
+}
+
+fn probe_bounds() -> Int {
+    let mut empty: List<Byte> = List<Byte>.new();
+    match Workspace.from_buffer(&mut empty, 0, 0) {
+        Maybe.Some(mut window) => {
+            if window.alloc(0, 2) is Maybe.Some(_) { return 0; }
+        }
+        Maybe.None => { return 0; }
+    }
+    let mut data: List<Byte> = [31 as Byte, 32 as Byte, 33 as Byte];
+    if Workspace.from_buffer(&mut data, 4, 0) is Maybe.Some(_) { return 0; }
+    if Workspace.from_buffer(&mut data, 2, ~(0 as USize)) is Maybe.Some(_) { return 0; }
+    match Workspace.from_buffer(&mut data, 3, 0) {
+        Maybe.Some(workspace) => { if workspace.capacity() != 0 { return 0; } }
+        Maybe.None => { return 0; }
+    }
+    1
+}
+
+fn main() -> Int { if probe_workspace() == 1 && probe_bounds() == 1 { 0 } else { 1 } }

@@ -7,7 +7,7 @@
 // This module provides fine-grained control for performance-critical code:
 // - Explicit tiling and memory control
 // - Custom kernel registration
-// - Manual memory management for tensors
+// - Caller-supplied byte workspaces
 // - CBGR tier optimization
 // - Mixed precision training utilities
 //
@@ -49,6 +49,7 @@
 )
 module core.math.advanced;
 
+mount core.intrinsics.memory.list_storage_stride;
 mount super.tensor.{
     DynTensor, Tensor, DType, Device, Layout, TensorHandle,
     zeros, ones, full, matmul,
@@ -225,62 +226,63 @@ public fn tensor_with_buffer<T: RealField>(
     @vbc(TENSOR_FROM_BUFFER, buffer, shape, strides)
 }
 
-// Allocate raw memory for tensor data
-//
-
-// Returns a pointer to uninitialized memory. Caller is responsible for
-// initialization and proper cleanup.
-public fn allocate_tensor_memory(size_bytes: USize, align: USize) -> &mut Byte
-    using [ComputeDevice]
-{
-    @vbc(MEM_ALLOC_ALIGNED, size_bytes, align, ComputeDevice.device_type())
-}
-
-// Deallocate tensor memory
-public fn deallocate_tensor_memory(ptr: &mut Byte, size_bytes: USize, align: USize) {
-    @vbc(MEM_DEALLOC, ptr, size_bytes, align)
-}
-
-// Pre-allocated workspace for avoiding allocations in hot paths
+/// A bump allocator over a region of a caller-owned, host-addressable byte list.
 public type Workspace is {
-    buffer: &mut Byte,
-    size: USize,
+    buffer: &mut List<Byte>,
+    first: USize,
+    capacity_bytes: USize,
+    base_address: USize,
     offset: USize,
 };
 
 implement Workspace {
-    // Create a workspace with specified size
-    public fn new(size: USize) -> Self using [ComputeDevice] {
-        Workspace {
-            buffer: allocate_tensor_memory(size, 64),  // 64-byte alignment
-            size,
-            offset: 0,
+    /// Borrow the initialized range starting at first, spanning length bytes.
+    /// A nonempty range requires contiguous bytes in the original allocation.
+    public fn from_buffer(buffer: &mut List<Byte>, first: USize, length: USize) -> Maybe<Self> {
+        let count = buffer.len() as USize;
+        if first > count || length > count - first { return Maybe.None; }
+        let mut address: USize = 0;
+        if count != 0 {
+            if list_storage_stride(buffer) == 1 {
+                address = (buffer.as_ptr() as USize) + first;
+            } else if length != 0 {
+                return Maybe.None;
+            }
         }
+        Maybe.Some(Workspace { buffer, first, capacity_bytes: length, base_address: address, offset: 0 })
     }
 
-    // Allocate from workspace (bump allocator)
-    public fn alloc(&mut self, size: USize, align: USize) -> Maybe<&mut Byte> {
-        // Align offset
-        let aligned_offset = (self.offset + align - 1) & !(align - 1);
-        if aligned_offset + size > self.size {
-            return Maybe.None;
-        }
+    public fn capacity(&self) -> USize { self.capacity_bytes }
 
-        // SAFETY: bounds checked above
-        let ptr = unsafe { self.buffer.add(aligned_offset) };
-        self.offset = aligned_offset + size;
-        Maybe.Some(ptr)
+    public fn used(&self) -> USize { self.offset }
+
+    public fn remaining(&self) -> USize { self.capacity() - self.offset }
+
+    /// Reserve exactly size bytes at a power-of-two address alignment.
+    /// An empty request is valid. Failure leaves the previous offset intact.
+    public fn alloc(&mut self, size: USize, align: USize) -> Maybe<&mut [Byte]> {
+        if align == 0 { return Maybe.None; }
+        // An empty allocation without an address can establish only byte alignment.
+        if self.base_address == 0 && align != 1 { return Maybe.None; }
+        let mask: USize = align - 1;
+        if (align & mask) != 0 { return Maybe.None; }
+
+        let base = self.base_address;
+        // Both addends are below align. Even for the largest power of two,
+        // their sum fits in a pointer-sized integer.
+        let misalignment: USize = ((base & mask) + (self.offset & mask)) & mask;
+        let padding: USize = (align - misalignment) & mask;
+        let available = self.remaining();
+        if padding > available || size > available - padding { return Maybe.None; }
+
+        let start: USize = self.offset + padding;
+        let end: USize = start + size;
+        self.offset = end;
+        Maybe.Some(&mut self.buffer[(self.first + start) as Int..(self.first + end) as Int])
     }
 
-    // Reset workspace for reuse
-    public fn reset(&mut self) {
-        self.offset = 0;
-    }
-
-    // Get remaining capacity
-    public fn remaining(&self) -> USize {
-        self.size - self.offset
-    }
+    /// Reuse the buffer from its beginning. Previously written bytes are retained.
+    public fn reset(&mut self) { self.offset = 0; }
 }
 
 // =============================================================================
