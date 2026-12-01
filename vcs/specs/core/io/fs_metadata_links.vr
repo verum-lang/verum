@@ -1,0 +1,62 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: io, metadata, symlink
+// @timeout: 30000
+module filesystem_metadata_peer;
+mount core.io.fs.{create_dir, metadata, remove_dir, remove_file, symlink_metadata, temp_dir, write_str};
+mount core.io.path.PathBuf;
+mount core.time.instant.Instant;
+
+type Metadata is { tag: Int };
+type FsMetadataRaw is { tag: Int };
+
+fn child(base: &PathBuf, name: &Text) -> PathBuf {
+    let mut path = base.clone();
+    path.push_str(name);
+    path
+}
+
+@cfg(unix)
+fn link_status(file: &PathBuf, link: &PathBuf) -> Bool {
+    if core.io.fs.symlink(&file.as_path(), &link.as_path()).is_err() { return false; }
+    match metadata(&link.as_path()) {
+        Result.Ok(value) => if !value.is_file() || value.is_symlink() || value.len() != 3 { return false; },
+        Result.Err(_) => return false,
+    };
+    match symlink_metadata(&link.as_path()) {
+        Result.Ok(value) => if !value.is_symlink() || value.is_file() { return false; },
+        Result.Err(_) => return false,
+    };
+    if remove_file(&file.as_path()).is_err() || !metadata(&link.as_path()).is_err() { return false; }
+    match symlink_metadata(&link.as_path()) {
+        Result.Ok(value) => value.is_symlink(),
+        Result.Err(_) => false,
+    }
+}
+
+fn probe_metadata_identity() -> Int {
+    let foreign = Metadata { tag: 17 };
+    let other = FsMetadataRaw { tag: 23 };
+    let stamp = Instant.now().as_nanos();
+    let dir = child(&temp_dir(), &f"verum-fs-metadata-{stamp}");
+    if create_dir(&dir.as_path()).is_err() { return 0; }
+    let file = child(&dir, &"target");
+    let link = child(&dir, &"link");
+    let wrote = write_str(&file.as_path(), &"abc").is_ok();
+    let mut valid = wrote && foreign.tag + other.tag == 40;
+    if valid {
+        valid = match metadata(&file.as_path()) {
+            Result.Ok(value) => value.is_file() && !value.is_dir() && value.len() == 3,
+            Result.Err(_) => false,
+        };
+    }
+    @cfg(unix)
+    if valid { valid = link_status(&file, &link); }
+    let _ = remove_file(&link.as_path());
+    let _ = remove_file(&file.as_path());
+    let cleaned = remove_dir(&dir.as_path()).is_ok();
+    if valid && cleaned { 1 } else { 0 }
+}
+@main
+public fn main() -> Int { assert(probe_metadata_identity() == 1); 0 }
