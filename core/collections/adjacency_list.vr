@@ -46,16 +46,14 @@ mount core.base.protocols.{Eq, Hash, Clone};
 ///
 
 /// Representation invariants:
-/// 1. Every `src` vertex of every edge in `out_edges` is a key of `out_edges`.
-/// 2. Every `tgt` vertex of every edge is a key of `out_edges` (the
-///  map contains isolated vertices too).
-/// 3. The `vertex_list` is consistent with the key set of `out_edges`.
+/// Each registered vertex has one stable slot in both lists. An isolated
+/// vertex has an empty edge list. Both endpoints of an edge are registered.
 public type AdjacencyList<V: Eq + Hash, L> is {
     /// Ordered vertex list — preserves insertion order for
     /// deterministic iteration (important for testing / reproducibility).
     vertex_list: List<V>,
-    /// Hash-map from source vertex to list of outgoing edges.
-    out_edges: Map<V, List<Edge<V, L>>>,
+    slots: Map<V, Int>,
+    outgoing: List<List<Edge<V, L>>>,
 };
 
 // =============================================================================
@@ -67,7 +65,8 @@ implement<V: Eq + Hash, L> AdjacencyList<V, L> {
     public fn empty() -> AdjacencyList<V, L> {
         AdjacencyList {
             vertex_list: List.new(),
-            out_edges: Map.new(),
+            slots: Map.new(),
+            outgoing: List.new(),
         }
     }
 
@@ -77,12 +76,7 @@ implement<V: Eq + Hash, L> AdjacencyList<V, L> {
     /// Total edge count — sums over all out-edge lists.
     public fn edge_count(&self) -> Int {
         let mut total = 0;
-        for v in self.vertex_list.iter() {
-            match self.out_edges_ref(v) {
-                Maybe.Some(edges) => { total = total + edges.len(); }
-                Maybe.None => {}
-            }
-        }
+        for edges in &self.outgoing { total = total + edges.len(); }
         total
     }
 
@@ -113,21 +107,27 @@ implement<V: Eq + Hash, L> AdjacencyList<V, L> {
     /// only if `v` was never seen by the builder; an isolated vertex
     /// (no edges) returns `Maybe.Some` of an empty list reference.
     public fn out_edges_ref(&self, v: &V) -> Maybe<&List<Edge<V, L>>> {
-        match self.out_edges.get_key_value(v) {
-            Maybe.Some((_, edges)) => Maybe.Some(edges),
+        match self.slots.get_key_value(v) {
+            Maybe.Some((_, slot)) => Maybe.Some(&self.outgoing[*slot]),
             Maybe.None => Maybe.None,
         }
     }
+}
+
+fn vertex_slot<V: Eq + Hash + Clone>(v: &V, slots: &mut Map<V, Int>, vertices: &mut List<V>) -> Int {
+    if let Maybe.Some((_, slot)) = slots.get_key_value(v) { return *slot; }
+    let idx = vertices.len();
+    vertices.push(v.clone());
+    slots.insert(v.clone(), idx);
+    idx
 }
 
 // Mutations duplicate vertices and require their declared Clone operation.
 implement<V: Eq + Hash + Clone, L> AdjacencyList<V, L> {
     /// Add a vertex, idempotent — re-adding an existing vertex is a no-op.
     public fn add_vertex(&mut self, v: &V) {
-        if self.out_edges.get_key_value(v).is_none() {
-            self.vertex_list.push(v.clone());
-            self.out_edges.insert(v.clone(), List.new());
-        }
+        let idx = vertex_slot(v, &mut self.slots, &mut self.vertex_list);
+        if idx == self.outgoing.len() { self.outgoing.push(List.new()); }
     }
 
     /// Add a directed edge. Both endpoints are added to the vertex
@@ -135,12 +135,12 @@ implement<V: Eq + Hash + Clone, L> AdjacencyList<V, L> {
     /// constructors (path, cycle, complete graph) live as free
     /// functions below.
     public fn add_edge(&mut self, src: &V, tgt: &V, label: L) {
-        self.add_vertex(src);
-        self.add_vertex(tgt);
+        let slot = vertex_slot(src, &mut self.slots, &mut self.vertex_list);
+        let target_slot = vertex_slot(tgt, &mut self.slots, &mut self.vertex_list);
+        let last = if slot > target_slot { slot } else { target_slot };
+        while self.outgoing.len() <= last { self.outgoing.push(List.new()); }
         let edge: Edge<V, L> = Edge { src: src.clone(), tgt: tgt.clone(), label };
-        self.out_edges.get_mut(src)
-            .expect("source vertex was inserted before its edge")
-            .push(edge);
+        self.outgoing[slot].push(edge);
     }
 }
 

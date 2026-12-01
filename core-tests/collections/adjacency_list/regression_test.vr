@@ -5,23 +5,6 @@
 mount core.prelude.*;
 mount core.collections.adjacency_list.{AdjacencyList};
 
-// =============================================================================
-// §A — AdjacencyList.add_edge field-write defect
-//
-// `add_edge(src, tgt, label)` panics at runtime with
-//   "field write out of bounds: field index 101 (offset 808+8 = 816)
-//    exceeds object data size 24"
-//
-// The huge field index (101) suggests a Map-internal write at the
-// wrong slot when the inner edge-Map's stdlib type-decl mismatches
-// runtime allocation.  Same architectural class as the closed
-// List / Map layout drift, but not yet closed for the edge-Map.
-//
-// Fix path: audit the inner edge-storage layout in adjacency_list.vr
-// against `crates/verum_vbc/.../method_dispatch.rs` Map intercepts.
-// =============================================================================
-
-@ignore
 @test
 fn regression_adj_add_edge_increments_edge_count() {
     let mut g: AdjacencyList<Int, ()> = AdjacencyList.empty();
@@ -31,7 +14,6 @@ fn regression_adj_add_edge_increments_edge_count() {
     assert_eq(g.edge_count(), 1);
 }
 
-@ignore
 @test
 fn regression_adj_multiple_edges_count_correctly() {
     let mut g: AdjacencyList<Int, ()> = AdjacencyList.empty();
@@ -45,7 +27,7 @@ fn regression_adj_multiple_edges_count_correctly() {
 }
 
 // =============================================================================
-// §F — PASS-GUARD pins for the working surface (vertices only)
+// Vertex and empty-graph invariants
 // =============================================================================
 
 @test
@@ -65,4 +47,38 @@ fn pass_guard_adj_add_vertex_increments() {
     let mut g: AdjacencyList<Int, ()> = AdjacencyList.empty();
     g.add_vertex(42);
     assert_eq(g.vertex_count(), 1);
+}
+
+type Payload is { name: Text };
+
+@test
+fn adjacency_preserves_parallel_payloads_and_isolated_vertices() {
+    let mut g: AdjacencyList<Int, Payload> = AdjacencyList.empty();
+    g.add_vertex(&5);
+    g.add_edge(&2, &7, Payload { name: "first" });
+    g.add_edge(&2, &7, Payload { name: "second" });
+    g.add_edge(&7, &7, Payload { name: "loop" });
+    g.add_vertex(&2);
+    assert_eq(g.vertex_count(), 3);
+    assert_eq(g.edge_count(), 3);
+    let vertices = g.vertices_ref();
+    assert(vertices[0] == 5 && vertices[1] == 2 && vertices[2] == 7);
+    assert(g.out_edges_ref(&99).is_none());
+    match g.out_edges_ref(&5) {
+        Maybe.Some(edges) => { assert(edges.is_empty()); },
+        Maybe.None => panic("missing isolated vertex"),
+    }
+    match g.out_edges_ref(&2) {
+        Maybe.Some(edges) => {
+            assert_eq(edges.len(), 2);
+            assert_eq(edges[0].label.name, "first");
+            assert_eq(edges[1].label.name, "second");
+            assert(edges[1].src == 2 && edges[1].tgt == 7);
+        },
+        Maybe.None => panic("missing parallel edges"),
+    }
+    match g.out_edges_ref(&7) {
+        Maybe.Some(edges) => { assert(edges.len() == 1 && edges[0].label.name == "loop"); },
+        Maybe.None => panic("missing self-loop"),
+    }
 }
