@@ -1,0 +1,76 @@
+module retry_handler_test;
+
+mount core.base.memory.Shared;
+mount core.net.http.{Headers, Method, Response, StatusCode};
+mount core.net.proxy.retry.{RetryBudget, RetryHandler, RetryLayer};
+mount core.net.weft.error.WeftError;
+mount core.net.weft.handler.{Handler, WeftRequest};
+mount core.net.weft.service.Layer;
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
+
+type Upstream is { calls: Shared<AtomicInt> };
+
+implement Handler for Upstream {
+    type Error = WeftError;
+
+    async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
+        let previous = self.calls.fetch_add(1, MemoryOrdering.AcqRel);
+        if req.path != "/probe" { return Result.Err(WeftError.RouteNotFound); }
+        let code = if previous == 0 { 503 } else { 201 };
+        Result.Ok(Response.new(StatusCode.new(code)).body([17_u8]))
+    }
+}
+
+fn apply_layer<H, L: Layer<H>>(layer: &L, handler: H) -> L.Wrapped {
+    layer.wrap(handler)
+}
+
+fn request(method: Method) -> WeftRequest {
+    WeftRequest.new(method, "/probe".clone(), Maybe.None, Headers.new(), [])
+}
+
+@test
+async fn post_preserves_the_first_upstream_response() {
+    let calls = Shared.new(AtomicInt.new(0));
+    let layer = RetryLayer.new(2);
+    let handler: RetryHandler<Upstream> = apply_layer(&layer, Upstream { calls: calls.clone() });
+    match handler.handle(request(Method.Post)).await {
+        Result.Ok(response) => {
+            assert_eq(response.status_code().code(), 503);
+            let body = response.body_bytes();
+            assert_eq(body.len(), 1);
+            assert_eq(body[0], 17_u8);
+        },
+        Result.Err(_) => panic("lost the original upstream response"),
+    };
+    assert_eq(calls.load(MemoryOrdering.Acquire), 1);
+}
+
+@test
+async fn get_retries_the_same_upstream_after_backoff() {
+    let calls = Shared.new(AtomicInt.new(0));
+    let layer = RetryLayer.new(2).with_backoff(0, 0);
+    let handler: RetryHandler<Upstream> = apply_layer(&layer, Upstream { calls: calls.clone() });
+    match handler.handle(request(Method.Get)).await {
+        Result.Ok(response) => {
+            assert_eq(response.status_code().code(), 201);
+            let body = response.body_bytes();
+            assert_eq(body.len(), 1);
+            assert_eq(body[0], 17_u8);
+        },
+        Result.Err(_) => panic("missing second upstream response"),
+    };
+    assert_eq(calls.load(MemoryOrdering.Acquire), 2);
+}
+
+@test
+async fn exhausted_budget_returns_the_last_upstream_error() {
+    let calls = Shared.new(AtomicInt.new(0));
+    let layer = RetryLayer.new(2).with_budget(RetryBudget.new(0));
+    let handler: RetryHandler<Upstream> = apply_layer(&layer, Upstream { calls: calls.clone() });
+    match handler.handle(request(Method.Get)).await {
+        Result.Err(WeftError.UpstreamIo(message)) => assert_eq(message, "upstream 503"),
+        _ => panic("missing original upstream error"),
+    };
+    assert_eq(calls.load(MemoryOrdering.Acquire), 1);
+}

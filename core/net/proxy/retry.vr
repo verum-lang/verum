@@ -211,8 +211,9 @@ implement<H: Handler<Error = WeftError>> Handler for RetryHandler<H> {
         // Default — only safe/idempotent methods retry. The
         // `with_idempotency_key_retry` builder opts non-idempotent
         // methods in when they carry the configured header.
+        let handler = &self.inner;
         if !self.layer.would_retry(&req) {
-            return self.inner.handle(req).await;
+            return handler.handle(req).await;
         }
 
         let mut attempt: Int = 0;
@@ -237,7 +238,7 @@ implement<H: Handler<Error = WeftError>> Handler for RetryHandler<H> {
             // NOTE: body-stealing retry would require a WeftRequest clone;
             // phase-2 limits retries to idempotent-without-body paths.
             let cloned = clone_idempotent_request(&req);
-            let result = self.inner.handle(cloned).await;
+            let result = handler.handle(cloned).await;
 
             match result {
                 Result.Ok(r) => {
