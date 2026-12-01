@@ -34,7 +34,7 @@
 // // p holds at w1; w0 → w1, so □p holds at w0.
 // let f: KripkeFrame = ...;
 // let v: Valuation = ...;
-// assert(evaluate(modal_box(modal_atom("p")), f, v, world("0")));
+// assert(evaluate(&modal_box(modal_atom("p")), &f, &v, &world("0")));
 // ```
 //
 
@@ -82,12 +82,12 @@ public fn frame(worlds: List<World>, edges: List<KripkeEdge>) -> KripkeFrame {
 }
 
 /// Worlds accessible from `w` in the frame.
-public fn accessible(f: KripkeFrame, w: World) -> List<World> {
+public fn accessible(f: &KripkeFrame, w: &World) -> List<World> {
     let mut out: List<World> = [];
     let mut i: Int = 0;
     while i < f.edges.len() {
         if f.edges[i].from.id == w.id {
-            out.push(f.edges[i].to);
+            out.push(f.edges[i].to.clone());
         }
         i = i + 1;
     }
@@ -175,6 +175,11 @@ public type WorldFact is {
     truth: Bool,
 };
 
+/// Assign an atom a truth value at a world.
+public fn world_fact(w: &World, atom: Text, truth: Bool) -> WorldFact {
+    WorldFact { world_id: w.id.clone(), atom, truth }
+}
+
 /// Truth-value assignment per (world, atom) pair.
 public type Valuation is { facts: List<WorldFact> };
 
@@ -184,11 +189,11 @@ public fn valuation(facts: List<WorldFact>) -> Valuation {
 
 /// Look up the truth value of `atom` at `w`. Defaults to `false`
 /// if no entry is present.
-public fn lookup(v: Valuation, w: World, atom: Text) -> Bool {
+public fn lookup(v: &Valuation, w: &World, atom: &Text) -> Bool {
     let mut i: Int = 0;
     while i < v.facts.len() {
-        let fact = v.facts[i];
-        if fact.world_id == w.id && fact.atom == atom {
+        let fact = &v.facts[i];
+        if fact.world_id == w.id && fact.atom.eq(atom) {
             return fact.truth;
         }
         i = i + 1;
@@ -248,23 +253,23 @@ public fn modal_diamond(inner: ModalForm) -> ModalForm {
 
 /// Recursive modal-logic evaluator. Vacuous-truth for □ when
 /// no worlds are accessible; ◇ requires at least one witness.
-public fn evaluate(formula: ModalForm, f: KripkeFrame, v: Valuation, w: World) -> Bool {
+public fn evaluate(formula: &ModalForm, f: &KripkeFrame, v: &Valuation, w: &World) -> Bool {
     match formula {
         ModalForm.True => true,
         ModalForm.False => false,
         ModalForm.Atom { name } => lookup(v, w, name),
-        ModalForm.Not { inner } => !evaluate(*inner, f, v, w),
+        ModalForm.Not { inner } => !evaluate(inner.as_ref(), f, v, w),
         ModalForm.And { left, right } =>
-            evaluate(*left, f, v, w) && evaluate(*right, f, v, w),
+            evaluate(left.as_ref(), f, v, w) && evaluate(right.as_ref(), f, v, w),
         ModalForm.Or { left, right } =>
-            evaluate(*left, f, v, w) || evaluate(*right, f, v, w),
+            evaluate(left.as_ref(), f, v, w) || evaluate(right.as_ref(), f, v, w),
         ModalForm.Implies { left, right } =>
-            !evaluate(*left, f, v, w) || evaluate(*right, f, v, w),
+            !evaluate(left.as_ref(), f, v, w) || evaluate(right.as_ref(), f, v, w),
         ModalForm.Box { inner } => {
             let succs = accessible(f, w);
             let mut i: Int = 0;
             while i < succs.len() {
-                if !evaluate(*inner, f, v, succs[i]) {
+                if !evaluate(inner.as_ref(), f, v, &succs[i]) {
                     return false;
                 }
                 i = i + 1;
@@ -275,7 +280,7 @@ public fn evaluate(formula: ModalForm, f: KripkeFrame, v: Valuation, w: World) -
             let succs = accessible(f, w);
             let mut i: Int = 0;
             while i < succs.len() {
-                if evaluate(*inner, f, v, succs[i]) {
+                if evaluate(inner.as_ref(), f, v, &succs[i]) {
                     return true;
                 }
                 i = i + 1;
@@ -294,10 +299,10 @@ public fn evaluate(formula: ModalForm, f: KripkeFrame, v: Valuation, w: World) -
 ///
 
 /// Cost: O(|worlds| · evaluate_cost(formula)).
-public fn valid_in_frame(f: KripkeFrame, v: Valuation, formula: ModalForm) -> Bool {
+public fn valid_in_frame(f: &KripkeFrame, v: &Valuation, formula: &ModalForm) -> Bool {
     let mut i: Int = 0;
     while i < f.worlds.len() {
-        if !evaluate(formula.clone(), f.clone(), v.clone(), f.worlds[i].clone()) {
+        if !evaluate(formula, f, v, &f.worlds[i]) {
             return false;
         }
         i = i + 1;
@@ -312,16 +317,15 @@ public fn valid_in_frame(f: KripkeFrame, v: Valuation, formula: ModalForm) -> Bo
 /// shapes can have the same semantics) nor necessary (the same
 /// formula always works).
 public fn semantically_equivalent(
-    f: KripkeFrame,
-    v: Valuation,
-    a: ModalForm,
-    b: ModalForm,
+    f: &KripkeFrame,
+    v: &Valuation,
+    a: &ModalForm,
+    b: &ModalForm,
 ) -> Bool {
     let mut i: Int = 0;
     while i < f.worlds.len() {
-        let w = f.worlds[i].clone();
-        if evaluate(a.clone(), f.clone(), v.clone(), w.clone())
-            != evaluate(b.clone(), f.clone(), v.clone(), w)
+        let w = &f.worlds[i];
+        if evaluate(a, f, v, w) != evaluate(b, f, v, w)
         {
             return false;
         }
@@ -355,8 +359,7 @@ public fn semantically_equivalent(
 public fn is_serial(f: KripkeFrame) -> Bool {
     let mut i: Int = 0;
     while i < f.worlds.len() {
-        let w = f.worlds[i].clone();
-        let succs = accessible(f.clone(), w);
+        let succs = accessible(&f, &f.worlds[i]);
         if succs.len() == 0 {
             return false;
         }
@@ -506,22 +509,22 @@ implement PartialEq for ModalForm {
              ModalForm.Atom { name: b }) => a == b,
             (ModalForm.Not { inner: ia },
              ModalForm.Not { inner: ib }) =>
-                **ia == **ib,
+                ia.as_ref().eq(ib.as_ref()),
             (ModalForm.And { left: la, right: ra },
              ModalForm.And { left: lb, right: rb }) =>
-                **la == **lb && **ra == **rb,
+                la.as_ref().eq(lb.as_ref()) && ra.as_ref().eq(rb.as_ref()),
             (ModalForm.Or { left: la, right: ra },
              ModalForm.Or { left: lb, right: rb }) =>
-                **la == **lb && **ra == **rb,
+                la.as_ref().eq(lb.as_ref()) && ra.as_ref().eq(rb.as_ref()),
             (ModalForm.Implies { left: la, right: ra },
              ModalForm.Implies { left: lb, right: rb }) =>
-                **la == **lb && **ra == **rb,
+                la.as_ref().eq(lb.as_ref()) && ra.as_ref().eq(rb.as_ref()),
             (ModalForm.Box { inner: ia },
              ModalForm.Box { inner: ib }) =>
-                **ia == **ib,
+                ia.as_ref().eq(ib.as_ref()),
             (ModalForm.Diamond { inner: ia },
              ModalForm.Diamond { inner: ib }) =>
-                **ia == **ib,
+                ia.as_ref().eq(ib.as_ref()),
             _ => false,
         }
     }

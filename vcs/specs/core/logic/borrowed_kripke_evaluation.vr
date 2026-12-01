@@ -1,0 +1,81 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: logic, modal, ownership
+
+module public_kripke_evaluation;
+mount core.logic.kripke.{World, KripkeEdge, KripkeFrame, WorldFact, Valuation, ModalForm,
+    world, edge, frame, world_fact, valuation, lookup, accessible, modal_atom, modal_not, modal_and,
+    modal_or, modal_implies, modal_box, modal_diamond, evaluate, valid_in_frame, semantically_equivalent};
+
+fn two_worlds() -> KripkeFrame {
+    let mut worlds: List<World> = List.new();
+    worlds.push(world("home"));
+    worlds.push(world("away"));
+    let mut edges: List<KripkeEdge> = List.new();
+    edges.push(edge(world("home"), world("away")));
+    frame(worlds, edges)
+}
+
+fn facts() -> Valuation {
+    let mut facts: List<WorldFact> = List.new();
+    facts.push(world_fact(&world("away"), "rain", true));
+    facts.push(world_fact(&world("home"), "snow", false));
+    valuation(facts)
+}
+
+fn probe_accessibility() -> Int {
+    let model = two_worlds();
+    let v = facts();
+    let home = world("home");
+    let away = world("away");
+    let necessity = modal_box(modal_atom("rain"));
+    let possible = modal_diamond(modal_atom("rain"));
+    let absent = modal_box(modal_atom("snow"));
+    if !evaluate(&necessity, &model, &v, &home)
+        || !evaluate(&possible, &model, &v, &home)
+        || evaluate(&absent, &model, &v, &home) { return 0; }
+    if !evaluate(&absent, &model, &v, &away)
+        || evaluate(&possible, &model, &v, &away) { return 0; }
+    if accessible(&model, &home).len() == 1 && accessible(&model, &away).is_empty() { 1 } else { 0 }
+}
+
+fn probe_valuation() -> Int {
+    let model = two_worlds();
+    let v = facts();
+    let home = world("home");
+    let away = world("away");
+    let p = modal_atom("rain");
+    if lookup(&v, &home, "rain") || !lookup(&v, &away, "rain")
+        || lookup(&v, &away, "unknown") { return 0; }
+    if evaluate(&p, &model, &v, &home) || !evaluate(&p, &model, &v, &away) { return 0; }
+    if !valid_in_frame(&model, &v, &modal_implies(modal_atom("rain"), modal_atom("rain")))
+        || valid_in_frame(&model, &v, &p) { return 0; }
+    if evaluate(&p, &model, &v, &away) { 1 } else { 0 }
+}
+
+fn probe_equivalence() -> Int {
+    let model = two_worlds();
+    let v = facts();
+    let p = modal_atom("rain");
+    let twice = modal_not(modal_not(modal_atom("rain")));
+    let conjunction = modal_and(modal_atom("rain"), ModalForm.True);
+    let alternative = modal_or(modal_atom("rain"), ModalForm.False);
+    if p.eq(&twice) || !twice.eq(&modal_not(modal_not(modal_atom("rain")))) { return 0; }
+    if !semantically_equivalent(&model, &v, &p, &twice)
+        || !semantically_equivalent(&model, &v, &conjunction, &alternative) { return 0; }
+    if semantically_equivalent(&model, &v, &p, &modal_atom("snow")) { 0 } else { 1 }
+}
+
+fn probe_ordered_subtrees() -> Int {
+    let one = modal_implies(modal_box(modal_atom("a")), modal_diamond(modal_atom("b")));
+    let same = modal_implies(modal_box(modal_atom("a")), modal_diamond(modal_atom("b")));
+    let reversed = modal_implies(modal_diamond(modal_atom("b")), modal_box(modal_atom("a")));
+    if one.eq(&same) && !one.eq(&reversed) && !one.eq(&ModalForm.True) { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_accessibility() == 1 && probe_valuation() == 1 && probe_equivalence() == 1
+        && probe_ordered_subtrees() == 1 { 0 } else { 1 }
+}
