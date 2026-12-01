@@ -1352,7 +1352,7 @@ impl<'a> IndirectWriteBounds<'a> {
 
 #[derive(Clone, Debug)]
 pub(crate) enum ReferenceOrigin {
-    Parameter,
+    Parameter(Span),
     Exact(crate::ty::RecordReceiver),
     /// The address lies inside this storage. A dynamic element index gives a
     /// lifetime bound, but cannot identify a field for writes or type witnesses.
@@ -1885,15 +1885,22 @@ impl TypeEnv {
         None
     }
 
-    pub(crate) fn is_incoming_referent(&self, id: u64) -> bool {
+    pub(crate) fn incoming_referent_parameter(&self, id: u64) -> Option<Span> {
         let mut scope = Some(self);
         while let Some(env) = scope {
             if let Some(place) = env.record_places.values().find(|place| place.id == Some(id)) {
-                return matches!(place.reference, Some(ReferenceOrigin::Parameter));
+                return match place.reference {
+                    Some(ReferenceOrigin::Parameter(span)) => Some(span),
+                    _ => None,
+                };
             }
             scope = env.parent.as_deref();
         }
-        false
+        None
+    }
+
+    pub(crate) fn is_incoming_referent(&self, id: u64) -> bool {
+        self.incoming_referent_parameter(id).is_some()
     }
 
     /// Assignments may run conditionally or zero times in a loop. Retain every
@@ -1986,7 +1993,7 @@ impl TypeEnv {
                 ReferenceOrigin::Exact(source) => return Some(source.clone()),
                 ReferenceOrigin::Interior(_) | ReferenceOrigin::RawAddress(_) | ReferenceOrigin::Candidates(_) | ReferenceOrigin::BorrowBounds(_) | ReferenceOrigin::OwnedPayload(_)
                 | ReferenceOrigin::OwnedRecord { .. } => return None,
-                ReferenceOrigin::Parameter => {}
+                ReferenceOrigin::Parameter(_) => {}
             }
         }
         Some(crate::ty::RecordReceiver {
@@ -2001,7 +2008,7 @@ impl TypeEnv {
         };
         if !matches!(
             place.reference,
-            Some(ReferenceOrigin::Parameter | ReferenceOrigin::Exact(_))
+            Some(ReferenceOrigin::Parameter(_) | ReferenceOrigin::Exact(_))
         ) {
             let mut origins = match &place.reference {
                 Some(ReferenceOrigin::Interior(storage)) => List::from_single(storage.clone()),
@@ -2109,7 +2116,7 @@ impl TypeEnv {
                     Some(
                         ReferenceOrigin::OwnedPayload(_)
                             | ReferenceOrigin::OwnedRecord { .. }
-                            | ReferenceOrigin::Parameter
+                            | ReferenceOrigin::Parameter(_)
                             | ReferenceOrigin::Exact(_)
                     )
                 ) && place.unverified_writes.0.is_empty();
@@ -2178,7 +2185,7 @@ impl TypeEnv {
         let mut scope = self;
         while scope.parent.is_some() {
             for (name, place) in &mut scope.record_places {
-                if matches!(place.reference, Some(ReferenceOrigin::Parameter)) {
+                if matches!(place.reference, Some(ReferenceOrigin::Parameter(_))) {
                     if let Some(bounds) = bounds && scope.bindings.get(name).is_some_and(|scheme|
                         matches!(scheme.ty, Type::Reference { mutable, .. }
                             if !mutable || matches!(bounds, IndirectWriteBounds::Consumed(_))))
@@ -2202,7 +2209,7 @@ impl TypeEnv {
         let mut scope = self;
         while scope.parent.is_some() {
             for place in scope.record_places.values_mut() {
-                if matches!(place.reference, Some(ReferenceOrigin::Parameter | ReferenceOrigin::Exact(_) | ReferenceOrigin::Interior(_)
+                if matches!(place.reference, Some(ReferenceOrigin::Parameter(_) | ReferenceOrigin::Exact(_) | ReferenceOrigin::Interior(_)
                     | ReferenceOrigin::Candidates(_) | ReferenceOrigin::BorrowBounds(_) | ReferenceOrigin::OwnedPayload(_) | ReferenceOrigin::OwnedRecord { .. })) {
                     place.may_replace_reference();
                     place.unverified_writes.insert(&[], span);
@@ -2268,7 +2275,7 @@ impl TypeEnv {
                     Some(ReferenceOrigin::OwnedRecord { origins, fields }) => source.fields.first()
                         .and_then(|field| fields.get(field)).cloned()
                         .unwrap_or_else(|| origins.clone()),
-                    Some(ReferenceOrigin::Parameter) => match read {
+                    Some(ReferenceOrigin::Parameter(_)) => match read {
                         StoredRead::CollectionElement => List::new(),
                         StoredRead::Referent => List::from_single(source.clone()),
                         StoredRead::InlineField => List::from_single(crate::ty::RecordReceiver {
@@ -2302,7 +2309,7 @@ impl TypeEnv {
                 .find(|(_, place)| place.id == Some(id))
             {
                 return (!returning
-                    || !matches!(place.reference, Some(ReferenceOrigin::Parameter)))
+                    || !matches!(place.reference, Some(ReferenceOrigin::Parameter(_))))
                 .then(|| if scope.expression_temporaries.contains(&id) { "<temporary value>".into() } else { name.clone() });
             }
             if !returning {

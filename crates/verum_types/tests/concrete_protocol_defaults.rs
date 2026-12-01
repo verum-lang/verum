@@ -12,8 +12,12 @@ fn check(provider: &str, name: &str, accepts: bool) {
             let callback:fn()->Int = || {name}(xs); callback()
         }}"
     );
+    check_client(provider, name, &client, accepts);
+}
+
+fn check_client(provider: &str, name: &str, client: &str, accepts: bool) {
     let mut registry = ModuleRegistry::new();
-    for (owner, source) in [("provider", provider), ("client", client.as_str())] {
+    for (owner, source) in [("provider", provider), ("client", client)] {
         let id = registry.allocate_id();
         let file = FileId::new(id.as_u32());
         let ast = FastParser::new().parse_module_str(source, file).unwrap();
@@ -111,4 +115,83 @@ fn a_synchronous_override_can_replace_a_suspending_default() {
     "#;
     check(provider, "inherited", false);
     check(provider, "replaced", true);
+}
+
+const BORROWED_PROVIDER: &str = r#"
+    public type Sink is protocol { fn write(&mut self, n:Int); };
+    type Sums is { count:Int };
+    type Deferred is {};
+    async fn suspend(n:Int)->Int { n }
+    static mut LATER: async fn(Int)->Int = suspend;
+    implement Sink for Sums { fn write(&mut self,n:Int) { self.count += n; } }
+    implement Sink for Deferred { fn write(&mut self,n:Int) { unsafe { LATER(n); } } }
+    public type Measure is protocol {
+        fn submit(&self, first:&mut Sink, second:&mut Sink);
+        fn immediate(&self)->Int {
+            let mut good = Sums { count:0 };
+            let mut other = Deferred {};
+            self.submit(&mut good, &mut other);
+            good.count
+        }
+        fn postponed(&self)->Int {
+            let mut good = Sums { count:0 };
+            let mut other = Deferred {};
+            self.submit(&mut other, &mut good);
+            good.count
+        }
+    };
+    public type Reading is { public n:Int };
+    implement Measure for Reading {
+        fn submit(&self, first:&mut Sink, second:&mut Sink) { first.write(self.n); }
+    }
+    public fn measured<T:Measure>(xs:&[T])->Int { xs[0].immediate() }
+    public fn delayed<T:Measure>(xs:&[T])->Int { xs[0].postponed() }
+    public fn combined(xs:&[Reading])->Int { delayed(xs) + measured(xs) }
+    public fn open(sink:&mut Sink)->Int { sink.write(5); 5 }
+"#;
+
+#[test]
+fn each_protocol_argument_keeps_its_own_concrete_dispatch() {
+    check(BORROWED_PROVIDER, "measured", true);
+    check(BORROWED_PROVIDER, "delayed", false);
+    check(BORROWED_PROVIDER, "combined", false);
+    check_client(
+        BORROWED_PROVIDER,
+        "open",
+        "mount provider.{Sink,open};
+         fn consume(sink:&mut Sink)->Int {
+             let callback:fn(&mut Sink)->Int = |input| open(input); callback(sink)
+         }",
+        false,
+    );
+}
+
+#[test]
+fn a_shadowed_protocol_parameter_cannot_use_the_callers_implementation() {
+    let replaced = BORROWED_PROVIDER.replace(
+        "{ first.write(self.n); }",
+        "{ let mut local = Deferred {}; let first:&mut Sink = &mut local; first.write(self.n); }",
+    );
+    check(&replaced, "measured", false);
+}
+
+#[test]
+fn a_concrete_word_product_excludes_the_user_operator_path() {
+    let provider = r#"
+        public type Reading is { public n:Int };
+        type Number is { n:Int };
+        async fn suspend(n:Int)->Int { n }
+        static mut LATER: async fn(Int)->Int = suspend;
+        implement Number {
+            fn mul(&self, other:&Number)->Number { Number { n: unsafe { LATER(self.n + other.n) } } }
+        }
+        fn product<T>(left:T, right:T)->T { @intrinsic("wrapping_mul", left, right) }
+        fn object_product<T>(left:&T, right:&T)->T { @intrinsic("wrapping_mul", left, right) }
+        public fn words(xs:&[Reading])->Int { product(xs[0].n, 7) }
+        public fn objects(xs:&[Reading])->Int {
+            let result = object_product(&Number { n:xs[0].n }, &Number { n:7 }); result.n
+        }
+    "#;
+    check(provider, "words", true);
+    check(provider, "objects", false);
 }

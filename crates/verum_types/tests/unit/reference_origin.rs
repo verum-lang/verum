@@ -42,7 +42,7 @@ fn cyclic_reference_aliases_cannot_prove_empty_payload_origins() {
     let alias = Type::Generic { name: "Cycle".into(), args: List::new() };
     checker.ctx.type_aliases.insert("Cycle".into(), Type::reference(false, alias.clone()));
     checker.ctx.env.insert_mono("value", alias.clone());
-    checker.ctx.env.set_reference_origin("value", ReferenceOrigin::Parameter);
+    checker.ctx.env.set_reference_origin("value", ReferenceOrigin::Parameter(Span::new(1, 2, FileId::new(1))));
     let projection = first_element(&mut checker, "value", alias);
     assert!(matches!(checker.projected_value_origins(&projection), ProjectionOrigins::Unknown));
 }

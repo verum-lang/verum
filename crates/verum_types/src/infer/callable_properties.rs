@@ -68,7 +68,11 @@ pub(super) fn owned_slot_body_result(declaration: &FunctionDecl) -> Option<Type>
 }
 
 pub(super) fn intrinsic_requirement(name: &str) -> Option<PropertyRequirement> {
-    match lookup_intrinsic(name).map(|info| info.intrinsic.call_bound()) {
+    intrinsic_requirement_for_operands(name, &[])
+}
+
+fn intrinsic_requirement_for_operands(name: &str, operands: &[verum_vbc::types::TypeId]) -> Option<PropertyRequirement> {
+    match lookup_intrinsic(name).map(|info| info.intrinsic.call_bound_for_operands(operands)) {
         Some(IntrinsicCallBound::Pure) => Some(PropertyRequirement::AtMost(PropertySet::pure())),
         Some(IntrinsicCallBound::ValueConstruction) => Some(PropertyRequirement::value_construction()),
         Some(IntrinsicCallBound::Synchronous) => Some(PropertyRequirement::source_callable(false)),
@@ -314,13 +318,15 @@ struct Calls<'a> {
     bound: PropertyRequirement,
     source: Option<&'a mut SourceCalls>,
     obligations: Option<&'a mut List<CallObligation>>,
-    specialization: Option<(&'a crate::unify::Unifier, &'a mut List<(Span, List<Span>)>)>,
+    specialization: Option<(&'a crate::unify::Unifier, &'a mut List<(Span, List<ArgumentSite>)>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct CallInstance {
     default_arguments: List<Type>,
     parameters: List<Type>,
+    /// Actual referents borrowed for protocol-typed parameters at this call.
+    protocol_arguments: List<(usize, Type)>,
     /// Actual argument environments, indexed without the method receiver.
     environments: List<(usize, List<Type>)>,
     /// An ordinary call has a contextual result. Implicit protocol calls
@@ -338,10 +344,23 @@ pub(super) struct CallObligation {
     retire_result: bool,
 }
 
-fn argument_sites(expression: &Expr) -> List<Span> {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ArgumentSite {
+    span: Span,
+    borrowed: Option<(Span, bool)>,
+}
+
+fn argument_sites(expression: &Expr) -> List<ArgumentSite> {
     match &expression.kind {
-        ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } =>
-            args.iter().map(|argument| argument.span).collect(),
+        ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } => args.iter().map(|argument| {
+            let mut operand = argument;
+            while let ExprKind::Paren(inner) = &operand.kind { operand = inner; }
+            let borrowed = match &operand.kind {
+                ExprKind::Unary { op: op @ (UnOp::Ref | UnOp::RefMut), expr } => Some((expr.span, *op == UnOp::RefMut)),
+                _ => None,
+            };
+            ArgumentSite { span: argument.span, borrowed }
+        }).collect(),
         _ => List::new(),
     }
 }
@@ -371,8 +390,17 @@ impl Visitor for Calls<'_> {
             }
             ExprKind::MetaFunction { name, args, .. }
                 if matches!(name.name.as_str(), "intrinsic" | "vbc") => {
-                let requirement = intrinsic_operation_name(name.name.as_str(), args)
-                    .and_then(|name| intrinsic_requirement(name.as_str()));
+                let requirement = intrinsic_operation_name(name.name.as_str(), args).and_then(|name| {
+                    if let Some(known) = intrinsic_requirement(&name) { return Some(known); }
+                    let matcher = self.specialization.as_ref().map(|(matcher, _)| *matcher);
+                    let scalar = |ty: &Type| {
+                        let ty = self.checker.unifier.apply(ty);
+                        let actual = match matcher { Some(matcher) => matcher.apply(&ty), None => ty };
+                        verum_vbc::types::TypeId::from_well_known_scalar_name(actual.primitive_name()?)
+                    };
+                    let [left, right] = self.checker.type_registry.integer_dispatch_inputs(expression.span)?;
+                    intrinsic_requirement_for_operands(&name, &[scalar(left)?, scalar(right)?])
+                });
                 if let Some(requirement) = requirement {
                     self.bound = self.bound.join(&requirement);
                 } else {

@@ -1632,6 +1632,10 @@ impl Intrinsic {
                 InlineSequenceId::CheckedAdd | InlineSequenceId::CheckedSub
                 | InlineSequenceId::CheckedMul | InlineSequenceId::CheckedDiv,
             )
+            // These word operations cannot enter a user method. Wide values
+            // may need a fresh scalar box in the interpreter.
+            | CodegenStrategy::DirectOpcode(Opcode::Shl | Opcode::Shr | Opcode::Ushr)
+            | CodegenStrategy::InlineSequence(InlineSequenceId::RotateLeft)
             // Reading the stored length never visits the buffer. A full-width
             // Int result may require boxing in the interpreter.
             | CodegenStrategy::InlineSequence(InlineSequenceId::TextByteLen | InlineSequenceId::TextCapacity | InlineSequenceId::TextCopy)
@@ -1713,6 +1717,17 @@ impl Intrinsic {
             | CodegenStrategy::DirectOpcode(Opcode::Panic | Opcode::AtomicFence) => IntrinsicCallBound::Synchronous,
             _ => IntrinsicCallBound::Unknown,
         }
+    }
+
+    /// MulI can dispatch a heap object's operator. A pair of checked builtin
+    /// integers selects the scalar branch in both the interpreter and LLVM.
+    pub fn call_bound_for_operands(&self, operands: &[crate::types::TypeId]) -> IntrinsicCallBound {
+        if matches!(self.strategy, CodegenStrategy::DirectOpcode(Opcode::MulI))
+            && matches!(operands, [left, right] if left.is_integer() && right.is_integer())
+        {
+            return IntrinsicCallBound::ValueConstruction;
+        }
+        self.call_bound()
     }
 
     /// Returns the primary VBC opcode if this intrinsic maps directly.

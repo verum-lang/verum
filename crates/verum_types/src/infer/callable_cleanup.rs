@@ -5,9 +5,9 @@ use super::*;
 /// can invoke Drop while a function is executing. A nested closure owns its
 /// own execution scope.
 pub(super) enum Retirement {
-    Value(Span, Option<Span>, List<Span>),
+    Value(Span, Option<Span>, List<ArgumentSite>),
     Iterator(Span),
-    Match(Span, Option<Span>, List<Span>, List<ReturnedCase>),
+    Match(Span, Option<Span>, List<ArgumentSite>, List<ReturnedCase>),
 }
 
 /// A whole affine binding returned from this match outlives the callback.
@@ -299,6 +299,7 @@ impl TypeChecker {
         );
         let instance = CallInstance {
             default_arguments: List::new(),
+            protocol_arguments: List::new(),
             parameters: List::new(),
             environments: List::new(),
             result: None,

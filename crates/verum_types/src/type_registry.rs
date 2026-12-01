@@ -54,6 +54,8 @@ pub(crate) struct BoundMember {
     pub receiver: Type,
     pub name: Text,
     pub kind: crate::core_metadata::ReceiverKind,
+    /// Binding that lent the entire receiver, when it is an incoming reference.
+    pub parameter: Option<Span>,
 }
 
 /// Facts shared by all resolutions at one source span. A weaker observation
@@ -96,6 +98,9 @@ pub struct TypeRegistry {
     expr_types: Map<Span, Type>,
     /// Callable selected for an executed call, distinct from its result type.
     call_targets: Map<Span, CallTarget>,
+    /// Word arithmetic can enter an overloaded object method. Repeated
+    /// observations of the same intrinsic must agree on both operand types.
+    integer_dispatch_inputs: Map<Span, Option<[Type; 2]>>,
     /// A source site consumes its receiver only if every resolution at that
     /// span agrees. Expanded expressions can share a source location.
     consuming_receivers: Map<Span, bool>,
@@ -141,6 +146,18 @@ impl TypeRegistry {
 
     pub fn register_call_target(&mut self, span: Span, ty: Type) {
         self.record_call_target(span, ty, None, StaticInputs::Unknown, None, None, None, None, None);
+    }
+
+    pub(crate) fn register_integer_dispatch_inputs(&mut self, span: Span, inputs: [Type; 2]) {
+        if !span.is_empty() {
+            self.integer_dispatch_inputs.entry(span)
+                .and_modify(|previous| { if previous.as_ref() != Some(&inputs) { *previous = None; } })
+                .or_insert(Some(inputs));
+        }
+    }
+
+    pub(crate) fn integer_dispatch_inputs(&self, span: Span) -> Option<&[Type; 2]> {
+        self.integer_dispatch_inputs.get(&span)?.as_ref()
     }
 
     pub(crate) fn register_declared_static_target(
@@ -480,6 +497,7 @@ impl TypeRegistry {
     /// This is useful for testing or when processing multiple modules
     /// that should not share type information.
     pub fn clear(&mut self) {
+        self.integer_dispatch_inputs.clear();
         self.expr_types.clear();
         self.call_targets.clear();
         self.consuming_receivers.clear();
@@ -496,6 +514,9 @@ impl TypeRegistry {
     ///
     /// * `unifier` - The unifier containing the accumulated substitutions
     pub fn apply_substitution(&mut self, unifier: &crate::unify::Unifier) {
+        for inputs in self.integer_dispatch_inputs.values_mut().flatten() {
+            for ty in inputs { *ty = unifier.apply(ty); }
+        }
         for target in self.call_targets.values_mut() {
             target.ty = unifier.apply(&target.ty);
             if let Some(value) = &mut target.constructed_value { *value = unifier.apply(value); }

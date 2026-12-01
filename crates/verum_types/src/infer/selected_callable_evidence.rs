@@ -54,6 +54,9 @@ impl CallInstance {
         for parameter in self.parameters.iter_mut().chain(&mut self.default_arguments) {
             *parameter = matcher.apply(parameter);
         }
+        for (_, referent) in &mut self.protocol_arguments {
+            *referent = matcher.apply(referent);
+        }
         for (_, captures) in &mut self.environments {
             for capture in captures { *capture = matcher.apply(capture); }
         }
@@ -71,7 +74,7 @@ impl TypeChecker {
         &self,
         span: Span,
         receiver_site: Option<Span>,
-        arguments: &[Span],
+        arguments: &[ArgumentSite],
         retire_result: bool,
         matcher: Option<&crate::unify::Unifier>,
     ) -> Option<CallObligation> {
@@ -108,9 +111,10 @@ impl TypeChecker {
             .map(|ty| self.unifier.apply(ty));
         let instance = CallInstance {
             default_arguments: List::new(),
+            protocol_arguments: self.borrowed_protocol_arguments(arguments, &params),
             parameters: params,
             environments: arguments.iter().enumerate().filter_map(|(index, site)|
-                self.source_type_registration.callable_inputs.get(site).and_then(Option::as_ref).cloned().map(|captures| (index, captures))).collect(),
+                self.source_type_registration.callable_inputs.get(&site.span).and_then(Option::as_ref).cloned().map(|captures| (index, captures))).collect(),
             result: Some(*return_type),
             receiver,
         };
@@ -350,6 +354,7 @@ impl TypeChecker {
         };
         let mut instance = CallInstance {
             default_arguments: List::new(),
+            protocol_arguments: List::new(),
             parameters: params.clone(),
             environments: List::new(),
             result: Some(return_type.as_ref().clone()),
@@ -728,6 +733,8 @@ impl TypeChecker {
                 .iter()
                 .chain(result)
                 .chain(receiver)
+                .chain(&instance.default_arguments)
+                .chain(instance.protocol_arguments.iter().map(|(_, referent)| referent))
                 .chain(instance.environments.iter().flat_map(|(_, captures)| captures.iter()))
                 .flat_map(Type::free_vars)
                 .map(|variable| (variable, Text::from("caller"), false, None)),
@@ -741,6 +748,7 @@ impl TypeChecker {
         let mut actuals = instance.parameters.iter().enumerate();
         let self_name = Text::from("self");
         let mut retired = List::new();
+        let mut protocol_referents = Map::new();
         for (position, parameter) in function.params.iter().enumerate() {
             use verum_ast::FunctionParamKind::*;
             let (name, actual, index) = match &parameter.kind {
@@ -751,6 +759,13 @@ impl TypeChecker {
                     let Some((index, actual)) = actuals.next() else {
                         return false;
                     };
+                    if !instance.protocol_arguments.is_empty() {
+                        let referent = instance.protocol_arguments.iter().find(|(slot, _)| *slot == index)
+                            .map(|(_, referent)| referent);
+                        if pattern.span.is_empty() || protocol_referents.insert(pattern.span, referent).is_some() {
+                            return false;
+                        }
+                    }
                     (&name.name, actual, Some(index))
                 }
                 _ if receiver.is_some() => (&self_name, receiver.expect("matched receiver"), None),
@@ -852,7 +867,7 @@ impl TypeChecker {
         }
         if members.len() > MAX_SOURCE_CALL_STEPS.saturating_sub(pending.len()) { return false; }
         for (span, inputs) in members {
-            let Some(selected) = self.concrete_bound_member(span, &inputs, &matcher) else {
+            let Some(selected) = self.concrete_bound_member(span, &inputs, &matcher, &protocol_referents) else {
                 tracing::debug!(target: "verum_types::callable_contract", owner = %self.current_module_path,
                     ?span, "bounded method lacks an applicable concrete source implementation");
                 return false;
@@ -865,12 +880,19 @@ impl TypeChecker {
     fn concrete_bound_member(
         &mut self,
         span: Span,
-        arguments: &[Span],
+        arguments: &[ArgumentSite],
         matcher: &crate::unify::Unifier,
+        protocol_referents: &Map<Span, Option<&Type>>,
     ) -> Option<CallObligation> {
         let selected = self.type_registry.bound_member(span)?;
         let specialize = |ty: &Type| matcher.apply(&self.unifier.apply(ty));
-        let receiver = specialize(&selected.receiver);
+        let declared = specialize(&selected.receiver);
+        let receiver = if self.is_protocol_receiver(&declared) {
+            specialize(protocol_referents.get(&selected.parameter?).copied().flatten()?)
+        } else {
+            declared
+        };
+        if self.is_protocol_receiver(&receiver) { return None; }
         let application = crate::protocol::ProtocolBound::positive(
             Self::text_to_path(&selected.protocol),
             selected.arguments.iter().map(specialize).collect(),
@@ -881,15 +903,35 @@ impl TypeChecker {
             else { return None; };
         let instance = CallInstance {
             default_arguments: List::new(),
+            protocol_arguments: self.borrowed_protocol_arguments(arguments, &params),
             parameters: params,
             result: Some(*return_type),
             receiver: None,
             environments: arguments.iter().enumerate().filter_map(|(index, site)| {
-                let captures = self.source_type_registration.callable_inputs.get(site)?.as_ref()?;
+                let captures = self.source_type_registration.callable_inputs.get(&site.span)?.as_ref()?;
                 Some((index, captures.iter().map(specialize).collect()))
             }).collect(),
         };
         self.protocol_source_call(&application, &name, &receiver, Some(kind), span, instance)
+    }
+
+    fn is_protocol_receiver(&self, ty: &Type) -> bool {
+        match ty {
+            Type::DynProtocol { .. } | Type::Exists { .. } => true,
+            Type::Named { path, .. } => self.protocol_checker.read().lookup_protocol(path).is_some(),
+            Type::Generic { name, .. } => self.protocol_checker.read().get_protocol_definition(name).is_some(),
+            _ => false,
+        }
+    }
+
+    fn borrowed_protocol_arguments(&self, arguments: &[ArgumentSite], parameters: &[Type]) -> List<(usize, Type)> {
+        arguments.iter().zip(parameters).enumerate().filter_map(|(index, (argument, formal))| {
+            let Type::Reference { mutable, inner } = formal else { return None; };
+            let (operand, exclusive) = argument.borrowed?;
+            if (*mutable && !exclusive) || !self.is_protocol_receiver(inner) { return None; }
+            let actual = self.unifier.apply(self.type_registry.lookup_expr(operand)?);
+            (!self.is_protocol_receiver(&actual)).then_some((index, actual))
+        }).collect()
     }
 
     /// Check a selected inherent method in its declaring module. Its body can

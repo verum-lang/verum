@@ -1,0 +1,37 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: collections, map, hash, callable-properties
+module map_synchronous_text_hash;
+
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Hash;
+mount core.collections.map.Map;
+
+fn digest<T: Hash>(key: &T) -> Int { key.hash_value() }
+
+fn text_digest(key: &Text) -> Int {
+    let callback: fn() -> Int = || digest(key);
+    callback()
+}
+
+fn contains_alpha(index: &Map<Text, Int>) -> Bool {
+    let callback: fn() -> Bool = || index.contains_key("alpha");
+    callback()
+}
+
+fn probe_checked_text_lookup() -> Int {
+    if text_digest(&"alpha") != 3097204733555416564 { return 0; }
+    if text_digest(&"beta") != -4920617303628917303 { return 0; }
+    let mut index: Map<Text, Int> = Map.new();
+    if contains_alpha(&index) { return 0; }
+    index.insert("alpha", 17);
+    if !contains_alpha(&index) || index.contains_key("beta") { return 0; }
+    match index.get("alpha") {
+        Maybe.Some(value) if value == 17 => 1,
+        _ => 0,
+    }
+}
+
+fn main() { assert(probe_checked_text_lookup() == 1); }

@@ -386,7 +386,7 @@ impl TypeChecker {
     pub(super) fn bind_parameter_origin(&mut self, name: &str, ty: &Type, span: Span) -> Result<()> {
         use crate::context::ReferenceOrigin;
         if self.reference_mode(ty, span)?.is_some() {
-            self.ctx.env.set_reference_origin(name, ReferenceOrigin::Parameter);
+            self.ctx.env.set_reference_origin(name, ReferenceOrigin::Parameter(span));
         } else if self.carries_stored_loan(ty) {
             // The incoming value may carry its caller's loans. At entry it
             // contains no loans from this activation. Borrowing the local

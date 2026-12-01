@@ -36,6 +36,27 @@ fn checked_value_construction_is_certified_by_the_selected_operation() {
 }
 
 #[test]
+fn word_operations_retire_synchronously_only_for_their_checked_dispatch() {
+    use verum_vbc::types::TypeId;
+    for name in ["shl", "ashr", "lshr", "rotate_left"] {
+        let intrinsic = lookup_intrinsic(name).unwrap().intrinsic;
+        assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::ValueConstruction, "{name}");
+    }
+
+    let mut multiply = lookup_intrinsic("wrapping_mul").unwrap().intrinsic.clone();
+    multiply.name = "different_name";
+    assert_eq!(multiply.call_bound(), IntrinsicCallBound::Unknown);
+    for ty in [TypeId::INT, TypeId::I128] {
+        assert_eq!(multiply.call_bound_for_operands(&[ty, ty]), IntrinsicCallBound::ValueConstruction);
+    }
+    for operands in [&[TypeId::TEXT, TypeId::TEXT][..], &[TypeId::INT, TypeId::PTR], &[TypeId::INT]] {
+        assert_eq!(multiply.call_bound_for_operands(operands), IntrinsicCallBound::Unknown);
+    }
+    multiply.strategy = CodegenStrategy::ArithExtendedOpcode(ArithSubOpcode::PolyAdd);
+    assert_eq!(multiply.call_bound_for_operands(&[TypeId::INT, TypeId::INT]), IntrinsicCallBound::Unknown);
+}
+
+#[test]
 fn optimizer_purity_does_not_supply_a_missing_computational_contract() {
     let mut intrinsic = lookup_intrinsic("text_parse_int")
         .unwrap()

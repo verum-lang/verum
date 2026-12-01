@@ -17276,6 +17276,14 @@ impl TypeChecker {
         })
     }
 
+    fn incoming_protocol_parameter(&mut self, mut object: &Expr) -> Option<Span> {
+        while let ExprKind::Paren(inner) = &object.kind { object = inner; }
+        let ExprKind::Path(path) = &object.kind else { return None; };
+        let source = self.ctx.env.record_source(path.as_ident()?.as_str(), true)?;
+        if !source.fields.is_empty() { return None; }
+        self.ctx.env.incoming_referent_parameter(source.binding)
+    }
+
     fn resolve_method_from_bounds(
         &mut self,
         receiver: &Type,
@@ -17332,6 +17340,7 @@ impl TypeChecker {
             receiver: self.unifier.apply(receiver),
             name: selected.method.name.clone(),
             kind,
+            parameter: self.incoming_protocol_parameter(object),
         });
         self.type_registry.register_bound_member_target(span, self.unifier.apply(&signature),
             &selected.method, Some(receiver), member);
@@ -20679,7 +20688,7 @@ impl TypeChecker {
         }
 
 
-        if let Some(r) = self.try_protocol_object_dispatch(&recv_ty, method, type_args, args, span)? {
+        if let Some(r) = self.try_protocol_object_dispatch(&recv_ty, receiver, method, type_args, args, span)? {
             return Ok(r);
         }
 
@@ -21675,6 +21684,7 @@ impl TypeChecker {
     fn try_protocol_object_dispatch(
         &mut self,
         recv_ty: &Type,
+        object: &Expr,
         method: &Ident,
         type_args: &List<verum_ast::ty::GenericArg>,
         args: &[Expr],
@@ -21796,7 +21806,18 @@ impl TypeChecker {
                             }
 
                             let resolved_return = self.unifier.apply(return_type);
-                            return Ok(Some(InferResult::method(resolved_return, proto_method.receiver_kind())));
+                            let kind = proto_method.receiver_kind();
+                            let member = kind.map(|kind| crate::type_registry::BoundMember {
+                                protocol: protocol.name.clone(),
+                                arguments: owner_arguments.iter().map(|ty| self.unifier.apply(ty)).collect(),
+                                receiver: protocol_lookup_ty.clone(),
+                                name: proto_method.name.clone(),
+                                kind,
+                                parameter: self.incoming_protocol_parameter(object),
+                            });
+                            self.type_registry.register_bound_member_target(span, self.unifier.apply(&method_ty),
+                                proto_method, Some(&protocol_lookup_ty), member);
+                            return Ok(Some(InferResult::method(resolved_return, kind)));
                         }
                     }
                 }
