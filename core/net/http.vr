@@ -1212,6 +1212,11 @@ implement HttpPoolConfig {
         }
     }
 
+    public(in core.net) fn max_idle(&self) -> Int { self.max_idle }
+    public(in core.net) fn max_per_host(&self) -> Int { self.max_per_host }
+    public(in core.net) fn idle_timeout_ms(&self) -> Int { self.idle_timeout_ms }
+    public(in core.net) fn max_lifetime_ms(&self) -> Int { self.max_lifetime_ms }
+
     /// Set the maximum number of total idle connections.
     public fn with_max_idle(self, max: Int) -> HttpPoolConfig {
         HttpPoolConfig { max_idle: max, ..self }
@@ -1251,19 +1256,19 @@ implement Debug for HttpPoolConfig {
 }
 
 /// A pooled HTTP connection key (scheme + host + port).
-type PoolKey is {
+public(in core.net) type PoolKey is {
     scheme: Text,
     host: Text,
     port: Int,
 };
 
 implement PoolKey {
+    public(in core.net) fn new(scheme: Text, host: Text, port: Int) -> PoolKey {
+        PoolKey { scheme: scheme, host: host, port: port }
+    }
+
     fn from_url(url: &HttpUrl) -> PoolKey {
-        PoolKey {
-            scheme: url.scheme.clone(),
-            host: url.host.clone(),
-            port: url.effective_port(),
-        }
+        PoolKey.new(url.scheme.clone(), url.host.clone(), url.effective_port())
     }
 }
 

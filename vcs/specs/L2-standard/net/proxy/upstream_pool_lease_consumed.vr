@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @expected-error: E310
+// @level: L2
+// @tier: 0
+// @tags: net, proxy, ownership
+module invalid_lease_use;
+mount core.net.proxy.upstream_pool.ConnectionLease;
+fn reuse_closed(mut lease: ConnectionLease) -> Int {
+    lease.close();
+    lease.stream_mut().as_raw_fd().as_raw()
+}

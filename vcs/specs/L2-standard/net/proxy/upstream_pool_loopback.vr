@@ -1,0 +1,102 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @timeout: 30000
+// @tags: net, proxy, pool, tcp
+module upstream_pool_peer;
+mount core.net.addr.{Ipv4Addr, SocketAddr};
+mount core.net.tcp.TcpListener;
+mount core.net.proxy.upstream_pool.{ConnectionLease, Upstream, UpstreamPool};
+mount core.net.http.HttpPoolConfig;
+mount core.io.protocols.{Read, Write};
+mount core.async.timer.sleep_ms;
+mount core.base.memory.drop;
+
+fn listen() -> TcpListener {
+    TcpListener.bind(SocketAddr.new_v4(Ipv4Addr.localhost(), 0)).unwrap()
+}
+fn origin(listener: &TcpListener) -> Upstream {
+    Upstream.new("http", "127.0.0.1", listener.local_addr().unwrap().port())
+}
+async fn probe_address_failure() -> Int {
+    let invalid = Upstream.new("http", "127.0.0.1", -1);
+    let pool = UpstreamPool.default();
+    if pool.acquire(&invalid).await is Result.Err(_) && pool.idle_count(&invalid) == 0 { 1 } else { 0 }
+}
+async fn probe_reuse() -> Int {
+    let listener = listen();
+    let upstream = origin(&listener);
+    let pool = UpstreamPool.default();
+    let first = pool.acquire(&upstream).await.unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Maybe.Some(2000)).unwrap();
+    drop(first);
+    if pool.idle_count(&upstream) != 1 { return 0; }
+    let alternate = origin(&listener).with_name("alternate label");
+    let mut second = pool.acquire(&alternate).await.unwrap();
+    if pool.idle_count(&upstream) != 0 { return 0; }
+    let data: [Byte; 2] = [0_u8, 255_u8];
+    second.stream_mut().write_all(&data[..]).unwrap();
+    let mut actual: [Byte; 2] = [0_u8; 2];
+    peer.read_exact(&mut actual[..]).unwrap();
+    second.close();
+    let mut eof: [Byte; 1] = [0_u8];
+    if peer.read(&mut eof[..]).unwrap() != 0 { return 0; }
+    if actual[0] == 0_u8 && actual[1] == 255_u8 && pool.idle_count(&upstream) == 0 { 1 } else { 0 }
+}
+async fn probe_limits() -> Int {
+    let first_listener = listen();
+    let second_listener = listen();
+    let a = origin(&first_listener);
+    let b = origin(&second_listener);
+    let pool = UpstreamPool.new(HttpPoolConfig.new().with_max_idle(1).with_max_per_host(1));
+    let x = pool.acquire(&a).await.unwrap();
+    let mut y = pool.acquire(&a).await.unwrap();
+    let recent_port = y.stream_mut().local_addr().unwrap().port();
+    let z = pool.acquire(&b).await.unwrap();
+    drop(x);
+    drop(y);
+    let mut latest = pool.acquire(&a).await.unwrap();
+    if latest.stream_mut().local_addr().unwrap().port() != recent_port { return 0; }
+    drop(latest);
+    drop(z);
+    if pool.idle_count(&a) != 1 || pool.idle_count(&b) != 0 { return 0; }
+    pool.acquire(&a).await.unwrap().close();
+    let disabled = UpstreamPool.new(HttpPoolConfig.new().with_max_per_host(0));
+    let zero = disabled.acquire(&a).await.unwrap();
+    drop(zero);
+    if disabled.idle_count(&a) != 0 { return 0; }
+    let none = UpstreamPool.new(HttpPoolConfig.new().with_max_idle(0));
+    let zero_total = none.acquire(&a).await.unwrap();
+    drop(zero_total);
+    if none.idle_count(&a) != 0 { return 0; }
+    let fresh_only = UpstreamPool.new(HttpPoolConfig.new().with_idle_timeout_ms(0));
+    drop(fresh_only.acquire(&a).await.unwrap());
+    if fresh_only.idle_count(&a) == 0 { 1 } else { 0 }
+}
+async fn probe_expiry() -> Int {
+    let listener = listen();
+    let upstream = origin(&listener);
+    let limited = UpstreamPool.new(HttpPoolConfig.new().with_max_lifetime_ms(2));
+    let held = limited.acquire(&upstream).await.unwrap();
+    sleep_ms(15).await;
+    drop(held);
+    if limited.idle_count(&upstream) != 0 { return 0; }
+    let expiring = UpstreamPool.new(HttpPoolConfig.new().with_idle_timeout_ms(2));
+    let mut original = expiring.acquire(&upstream).await.unwrap();
+    let port = original.stream_mut().local_addr().unwrap().port();
+    drop(original);
+    sleep_ms(15).await;
+    let mut next = expiring.acquire(&upstream).await.unwrap();
+    let new_port = next.stream_mut().local_addr().unwrap().port();
+    next.close();
+    if new_port != port && expiring.idle_count(&upstream) == 0 { 1 } else { 0 }
+}
+@main
+public async fn main() -> Int {
+    assert(probe_address_failure().await == 1);
+    assert(probe_reuse().await == 1);
+    assert(probe_limits().await == 1);
+    assert(probe_expiry().await == 1);
+    0
+}
