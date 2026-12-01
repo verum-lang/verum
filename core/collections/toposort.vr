@@ -21,8 +21,8 @@
 //
 
 // Kahn's algorithm — iterate over nodes with in-degree 0, remove
-// them, repeat. Detects cycles (any remaining node with in-degree
-// > 0 after the iteration completes is part of one).
+// them, repeat. The residual contains nodes in cycles and nodes
+// whose remaining prerequisites depend on a cycle.
 //
 
 //  Time: O(V + E)
@@ -64,12 +64,12 @@ mount core.collections.list.{List};
 mount core.collections.map.{Map};
 
 public type TopoError is
-      Cycle(List<Text>);     // textual trace of the first cycle found
+      Cycle(List<Text>);     // residual nodes in insertion order
 
 implement Display for TopoError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            Cycle(trace) => f.write_str(f"toposort: cycle detected through {trace.len()} nodes".as_str()),
+            Cycle(trace) => f.write_str(f"toposort: cycle blocks {trace.len()} nodes".as_str()),
         }
     }
 }
@@ -97,141 +97,152 @@ implement Eq for TopoError {}
 // =============================================================================
 
 public type TopoGraph<N: Hash + Eq> is {
-    nodes:    List<N>,
-    /// `dep → [dependents]` — forward edges.
-    edges:    Map<N, List<N>>,
-    /// `dependent → in_degree` — number of prereqs each node waits on.
-    in_deg:   Map<N, Int>,
+    nodes: List<N>,
+    // Hash collisions are resolved by comparing the original owned node.
+    by_hash: Map<Int, List<Int>>,
+    dependents: List<List<Int>>,
+    in_degree: List<Int>,
 };
 
 implement<N: Hash + Eq> TopoGraph<N> {
     public fn new() -> TopoGraph<N> {
-        TopoGraph {
-            nodes:  [],
-            edges:  Map.new(),
-            in_deg: Map.new(),
+        TopoGraph { nodes: [], by_hash: Map.new(), dependents: [], in_degree: [] }
+    }
+
+    fn find_node(&self, node: &N, hash: Int) -> Maybe<Int> {
+        if let Maybe.Some(bucket) = self.by_hash.get_ref_by_owned_key(hash) {
+            for idx in bucket {
+                if self.nodes[*idx].eq(node) { return Maybe.Some(*idx); }
+            }
         }
+        Maybe.None
     }
 
-    /// Register a node. Idempotent — re-adding an existing node
-    /// is a no-op.
-    public fn add_node(&mut self, node: N) {
-        if self.in_deg.contains_key(node.clone()) { return; }
-        self.nodes.push(node.clone());
-        self.in_deg.insert(node, 0);
+    fn intern(&mut self, node: N) -> Int {
+        let hash = node.hash_value();
+        if let Maybe.Some(idx) = self.find_node(&node, hash) { return idx; }
+        let idx = self.nodes.len();
+        self.nodes.push(node);
+        self.dependents.push(List.new());
+        self.in_degree.push(0);
+        match self.by_hash.get_mut_by_owned_key(hash) {
+            Maybe.Some(bucket) => bucket.push(idx),
+            Maybe.None => {
+                let bucket: List<Int> = [idx];
+                self.by_hash.insert(hash, bucket);
+            },
+        }
+        idx
     }
 
-    /// Declare that `dependent` requires `dep` — `dep` must come
-    /// before `dependent` in the sorted output. Both endpoints
-    /// are added as nodes if they don't exist yet.
+    /// Register a node once and preserve its insertion position.
+    public fn add_node(&mut self, node: N) { let _ = self.intern(node); }
+
+    /// Register both endpoints. A duplicate edge contributes one prerequisite.
     public fn add_edge(&mut self, dep: N, dependent: N) {
-        self.add_node(dep.clone());
-        self.add_node(dependent.clone());
-
-        // Append to dep's list of forward edges.
-        let mut list = match self.edges.remove(dep.clone()) {
-            Maybe.Some(l) => l,
-            Maybe.None    => [],
-        };
-        // Skip duplicate edges.
-        let mut exists: Bool = false;
-        let mut i: Int = 0;
-        while i < list.len() {
-            if list[i] == dependent { exists = true; break; }
-            i = i + 1;
-        }
-        if !exists {
-            list.push(dependent.clone());
-            self.edges.insert(dep, list);
-            // Bump in_degree.
-            let cur = match self.in_deg.get(dependent.clone()) { Maybe.Some(n) => n, Maybe.None => 0 };
-            self.in_deg.insert(dependent, cur + 1);
-        } else {
-            self.edges.insert(dep, list);
+        let from = self.intern(dep);
+        let to = self.intern(dependent);
+        if !self.dependents[from].contains(&to) {
+            self.dependents[from].push(to);
+            self.in_degree[to] = self.in_degree[to] + 1;
         }
     }
 
     public fn node_count(&self) -> Int { self.nodes.len() }
-    public fn contains(&self, node: &N) -> Bool { self.in_deg.contains_key(node.clone()) }
-}
+    public fn contains(&self, node: &N) -> Bool {
+        self.find_node(node, node.hash_value()).is_some()
+    }
 
-// =============================================================================
-// Sort (Kahn's algorithm)
-// =============================================================================
-
-implement<N: Hash + Eq> TopoGraph<N> {
-    /// Topologically sort. Returns `Cycle(trace)` when the graph
-    /// contains a cycle — the trace lists the nodes (as their
-    /// `Debug` representation) still holding positive in-degree.
-    public fn toposort(&self) -> Result<List<N>, TopoError> {
-        // Clone in-degree so we can mutate locally.
-        let mut in_deg_local: Map<N, Int> = Map.new();
-        let mut i: Int = 0;
-        while i < self.nodes.len() {
-            let n = &self.nodes[i];
-            let d = match self.in_deg.get(n.clone()) { Maybe.Some(v) => v, Maybe.None => 0 };
-            in_deg_local.insert(n.clone(), d);
+    // Kahn's queue computes the earliest wave of each reachable node.
+    // Collecting each wave in insertion order makes ties independent of the
+    // order in which the caller happened to add equivalent edges.
+    fn sorted_indices(&self) -> Result<List<Int>, TopoError> {
+        let count = self.nodes.len();
+        let mut degree = self.in_degree.clone();
+        let mut wave: List<Int> = List.with_capacity(count);
+        let mut ready: List<Int> = List.with_capacity(count);
+        let mut i = 0;
+        while i < count {
+            wave.push(0);
+            if degree[i] == 0 { ready.push(i); }
             i = i + 1;
         }
-
-        // Queue of nodes with in_deg == 0, preserving insertion order.
-        let mut queue: List<N> = [];
-        let mut j: Int = 0;
-        while j < self.nodes.len() {
-            let n = &self.nodes[j];
-            match in_deg_local.get(n.clone()) {
-                Maybe.Some(d) => if d == 0 { queue.push(n.clone()); },
-                Maybe.None    => {},
+        let mut cursor = 0;
+        while cursor < ready.len() {
+            let current = ready[cursor];
+            let next_wave = wave[current] + 1;
+            for next in &self.dependents[current] {
+                let idx = *next;
+                if next_wave > wave[idx] { wave[idx] = next_wave; }
+                degree[idx] = degree[idx] - 1;
+                if degree[idx] == 0 { ready.push(idx); }
             }
-            j = j + 1;
-        }
-
-        let mut out: List<N> = [];
-        let mut cursor: Int = 0;
-        while cursor < queue.len() {
-            let node: N = queue[cursor].clone();
             cursor = cursor + 1;
-            out.push(node.clone());
-            // Decrement every dependent's in_deg.
-            match self.edges.get(node.clone()) {
-                Maybe.Some(dependents) => {
-                    let mut k: Int = 0;
-                    while k < dependents.len() {
-                        let d = &dependents[k];
-                        let cur = match in_deg_local.get(d.clone()) { Maybe.Some(v) => v, Maybe.None => 0 };
-                        let next = cur - 1;
-                        in_deg_local.insert(d.clone(), next);
-                        if next == 0 { queue.push(d.clone()); }
-                        k = k + 1;
-                    }
-                },
-                Maybe.None => {},
-            }
         }
-
-        if out.len() != self.nodes.len() {
-            // Cycle — collect remaining nodes.
+        if ready.len() < count {
             let mut residual: List<Text> = [];
-            let mut m: Int = 0;
-            while m < self.nodes.len() {
-                let n = &self.nodes[m];
-                let d = match in_deg_local.get(n.clone()) { Maybe.Some(v) => v, Maybe.None => 0 };
-                if d > 0 {
-                    // Render each node through its Debug textual form.
-                    residual.push(node_label(n));
-                }
-                m = m + 1;
+            let mut idx = 0;
+            while idx < count {
+                if degree[idx] != 0 { residual.push(f"node {idx}"); }
+                idx = idx + 1;
             }
             return Result.Err(TopoError.Cycle(residual));
         }
+        let mut groups: List<List<Int>> = [];
+        let mut idx = 0;
+        while idx < count {
+            let depth = wave[idx];
+            while groups.len() <= depth { groups.push(List.new()); }
+            groups[depth].push(idx);
+            idx = idx + 1;
+        }
+        ready.clear();
+        for group in &groups { ready.extend_from_slice(group.as_slice()); }
+        Result.Ok(ready)
+    }
+
+    /// Return owned copies while retaining this graph for another traversal.
+    public fn toposort(&self) -> Result<List<N>, TopoError> where N: Clone {
+        let order = self.sorted_indices()?;
+        let mut out: List<N> = List.with_capacity(order.len());
+        for idx in &order { out.push(self.nodes[*idx].clone()); }
         Result.Ok(out)
     }
-}
 
-fn node_label<N>(_: &N) -> Text {
-    // Generic label — concrete callers with a `Debug` / `to_text`
-    // impl can call `toposort_with_labels` (follow-up) for richer
-    // diagnostics. The Cycle variant still identifies residual
-    // nodes by count + position when Debug isn't available.
-    Text.from("<node>")
+    /// Append the original nodes to `out` in dependency order. A cycle
+    /// leaves the destination and its existing prefix untouched.
+    public fn append_sorted(self, out: &mut List<N>) -> Result<(), TopoError> {
+        let order = self.sorted_indices()?;
+        let count = order.len();
+        let mut destination: List<Int> = List.with_capacity(count);
+        let mut i = 0;
+        while i < count { destination.push(0); i = i + 1; }
+        i = 0;
+        while i < count { destination[order[i]] = i; i = i + 1; }
+
+        let offset = out.len();
+        out.reserve(count);
+        let mut cursor = self.nodes.into_iter();
+        loop {
+            match cursor.into_next() {
+                Maybe.Some((node, rest)) => {
+                    out.push(node);
+                    cursor = rest;
+                },
+                Maybe.None => break,
+            }
+        }
+        // Moving an element and its destination together fixes one place
+        // per swap. Offsetting every index preserves the existing prefix.
+        i = 0;
+        while i < count {
+            while destination[i] != i {
+                let target = destination[i];
+                out.swap(offset + i, offset + target);
+                destination.swap(i, target);
+            }
+            i = i + 1;
+        }
+        Result.Ok(())
+    }
 }
