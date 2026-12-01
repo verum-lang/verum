@@ -39,23 +39,6 @@ public fn poll_terminal(terminal: &mut dyn RawTerminal, buf: &mut [Byte], timeou
 // Blocking read helpers
 // =============================================================================
 
-/// Probe data or EOF without parking the caller. A terminal stream owns
-/// reading the descriptor while this readiness observation is used.
-@cfg(any(target_os = "linux", target_os = "macos"))
-public(in core.term.event) fn try_read_input(fd: FileDesc, buf: &mut [Byte]) -> IoResult<Maybe<Int>> {
-    match core.sys.common.poll_readable_now(fd.as_raw()) {
-        Result.Ok(false) => Result.Ok(Maybe.None),
-        Result.Ok(true) => match blocking_read(fd, buf) {
-            Result.Ok(n) => Result.Ok(Maybe.Some(n)),
-            Result.Err(e) => match e.kind() {
-                IoErrorKind.Interrupted | IoErrorKind.WouldBlock => Result.Ok(Maybe.None),
-                _ => Result.Err(e),
-            },
-        },
-        Result.Err(e) => Result.Err(StreamError.from_os(e)),
-    }
-}
-
 /// A pending read error or EOF also makes a descriptor readable.
 @cfg(any(target_os = "linux", target_os = "macos"))
 public fn has_data(fd: FileDesc) -> Bool {
