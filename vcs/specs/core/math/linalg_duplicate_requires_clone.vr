@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @level: L1
+// @tier: 0
+// @expected-error: E405
+
+module linalg_duplicate_requires_clone;
+mount core.math.linalg.Vector;
+
+type affine Ticket is { number: Int };
+
+fn duplicate(v: &Vector<Ticket>) -> Vector<Ticket> { v.clone() }

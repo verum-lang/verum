@@ -1,0 +1,15 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: dimension mismatch
+
+module linalg_swap_length;
+mount core.math.linalg.Vector;
+fn probe_bounds() -> Int {
+    let mut a = Vector.from_list([3]);
+    let mut b = Vector.from_list([4, 5]);
+    a.swap(&mut b);
+    0
+}
+
+fn main() { let _ = probe_bounds(); }

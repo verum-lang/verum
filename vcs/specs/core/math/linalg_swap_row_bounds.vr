@@ -1,0 +1,14 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: row index out of bounds
+
+module linalg_swap_row_bounds;
+mount core.math.linalg.Matrix;
+fn probe_bounds() -> Int {
+    let mut grid = Matrix.from_data([1, 2], 2, 1);
+    grid.swap_rows(-1, 0);
+    0
+}
+
+fn main() { let _ = probe_bounds(); }
