@@ -86,12 +86,27 @@ def prompt_setup(slave):
     return replies, check
 
 
-def exercise(command, *, runs=1, timeout=180, env=None, cwd=None, setup=descriptor_setup):
+def readonly_frame_setup(slave):
+    original = termios.tcgetattr(slave)
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 40, 0, 0))
+
+    def check(_marker):
+        assert termios.tcgetattr(slave) == original, "failed initialization left input in raw mode"
+
+    return {b"<frame-rolled-back>": [(b"!\n",)]}, check
+
+
+def exercise(command, *, runs=1, timeout=180, env=None, cwd=None, setup=descriptor_setup, readonly_input=False):
     master, slave = pty.openpty()
     try:
         replies, check = setup(slave)
         with tempfile.TemporaryFile() as errors:
-            proc = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=errors, env=env, cwd=cwd)
+            input_fd = os.open(os.ttyname(slave), os.O_RDONLY) if readonly_input else slave
+            try:
+                proc = subprocess.Popen(command, stdin=input_fd, stdout=slave, stderr=errors, env=env, cwd=cwd)
+            finally:
+                if readonly_input:
+                    os.close(input_fd)
             seen = dict.fromkeys(replies, 0)
             output = bytearray()
             pending = b""
@@ -146,14 +161,15 @@ def main():
     args = parser.parse_args()
     fixtures = Path(__file__).with_name("fixtures")
     cases = (
-        ("terminal_descriptors.vr", descriptor_setup, b"terminal descriptor checks passed"),
-        ("terminal_modes.vr", mode_setup, b"terminal mode checks passed"),
-        ("terminal_prompts.vr", prompt_setup, b"terminal prompt checks passed"),
+        ("terminal_descriptors.vr", descriptor_setup, b"terminal descriptor checks passed", False),
+        ("terminal_modes.vr", mode_setup, b"terminal mode checks passed", False),
+        ("terminal_prompts.vr", prompt_setup, b"terminal prompt checks passed", False),
+        ("terminal_frame_rollback.vr", readonly_frame_setup, b"terminal frame rollback checks passed", True),
     )
     with tempfile.TemporaryDirectory() as workdir:
-        for name, setup, success in cases:
+        for name, setup, success, readonly_input in cases:
             command = [args.verum.resolve(), "run", (fixtures / name).resolve(), "--tier", args.tier]
-            output = exercise(command, cwd=workdir, setup=setup)
+            output = exercise(command, cwd=workdir, setup=setup, readonly_input=readonly_input)
             assert success in output, output[-1000:]
             print(f"{success.decode()} ({args.tier})")
 

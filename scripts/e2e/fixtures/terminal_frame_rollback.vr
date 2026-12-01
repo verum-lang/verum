@@ -1,0 +1,19 @@
+module terminal_frame_rollback;
+mount core.term.event.stream.EventStream;
+mount core.term.render.frame.Terminal;
+
+fn probe_readonly_frame() -> Int {
+    let mut terminal = match Terminal.new() { Result.Ok(value) => value, Result.Err(_) => return 2 };
+    if terminal.init().is_ok() { return 3; }
+    let mut input = EventStream.stdin();
+    print("<frame-rolled-back>");
+    if input.read().is_err() { return 4; }
+    // The failed screen write remains retryable while the same Terminal is alive.
+    if terminal.restore().is_ok() { return 5; }
+    1
+}
+
+fn main() {
+    assert(probe_readonly_frame() == 1);
+    print("terminal frame rollback checks passed");
+}
