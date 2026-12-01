@@ -1,0 +1,26 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: path, ownership
+// @timeout: 5000
+module independent_paths;
+mount core.io.path.{Path, PathBuf};
+
+fn borrow_twice(path: &PathBuf) -> Int {
+    let a = path.as_path();
+    {
+        let b = path.as_path();
+        if a.as_str() != b.as_str() { return 0; }
+    }
+    if a.as_str() == &"prefix/file" { 1 } else { 0 }
+}
+
+fn probe_independent_paths() -> Int {
+    let mut buffer = PathBuf.from_str(&"prefix/file");
+    if borrow_twice(&buffer) != 1 { return 0; }
+    let snapshot = buffer.as_path();
+    buffer.push_str(&"extra");
+    if snapshot.as_str() == &"prefix/file" && buffer.to_str() == &"prefix/file/extra" { 1 } else { 0 }
+}
+@main
+public fn main() -> Int { assert(probe_independent_paths() == 1); 0 }
