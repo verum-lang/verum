@@ -323,3 +323,62 @@ fn leaving_a_nested_reader_preserves_a_held_field_loan() {
     loans.release_borrow_at_last_use("outer");
     assert!(loans.borrow_mut_for_call("record", Span::dummy()).is_ok());
 }
+
+const JOIN: &str = "type Join is protocol { fn plus(self, rhs:Self)->Self; };";
+const FOLD: &str = "let mut acc=seed; let mut i=0;
+    while i<2 { acc=selected.plus(acc); i=i+1; } acc";
+
+#[test]
+fn owned_match_results_combine_the_payloads_of_returning_alternatives() {
+    for selection in [
+        "let selected=match a {true=>left,false=>right};",
+        "let selected:T=match a {false=>right,true=>left};",
+        "let selected=match a {true=>match b {true=>left,false=>right},false=>right};",
+        "let selected=match a {true=>left,false=>return right};",
+        "let selected=match values {Choice.First(v)=>v,Choice.Second(v)=>v};",
+    ] {
+        let errors = check_source(&format!(
+            "{JOIN} type Choice<T> is First(T) | Second(T);
+             fn fold<T:Join>(left:T,right:T,seed:T,values:Choice<T>,a:Bool,b:Bool)->T {{
+                {selection} {FOLD}
+             }}"
+        ));
+        assert!(errors.is_empty(), "{selection}: {errors:#?}");
+    }
+}
+
+#[test]
+fn a_match_preserves_the_callable_environment_returned_through_an_accumulator() {
+    let prelude = format!(
+        "{JOIN} type Wrapped is {{ p:&Int }};
+         implement Join for Wrapped {{ fn plus(self,rhs:Self)->Self {{ self }} }}
+         fn fold<T:Join,F:fn()->T>(left:T,seed:T,make:F,flag:Bool)->T {{
+             let selected=match flag {{true=>left,false=>make()}}; {FOLD}
+         }}"
+    );
+    for (setup, source, allowed) in [("", "external", true), ("let local=7;", "&local", false)] {
+        let errors = check_source(&format!(
+            "{prelude} fn select(external:&Int)->Wrapped {{
+                {setup} let make=|| Wrapped {{p:{source}}};
+                fold(Wrapped {{p:external}}, Wrapped {{p:external}}, make, false)
+             }}"
+        ));
+        if allowed {
+            assert!(errors.is_empty(), "{errors:#?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{errors:#?}");
+        }
+    }
+}
+
+#[test]
+fn an_opaque_match_alternative_cannot_establish_owned_storage() {
+    for arms in ["true=>left,false=>make()", "false=>make(),true=>left"] {
+        let errors = check_source(&format!(
+            "{JOIN} fn fold<T:Join>(left:T,seed:T,make:fn()->T,flag:Bool)->T {{
+                let selected=match flag {{{arms}}}; {FOLD}
+             }}"
+        ));
+        assert!(errors.iter().any(|e| e.contains("acc") && e.contains("cannot establish the lifetime")), "{arms}: {errors:#?}");
+    }
+}

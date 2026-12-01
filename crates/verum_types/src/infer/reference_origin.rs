@@ -1494,6 +1494,9 @@ impl TypeChecker {
             | ExprKind::Try(_) | ExprKind::TryBlock(_)
             | ExprKind::TryRecover { .. } | ExprKind::TryRecoverFinally { .. } =>
                 self.evaluated_value_origins.get(&value.span)?.origins.as_ref(),
+            ExprKind::Match { .. } => self.evaluated_value_origins.get(&value.span)
+                .filter(|observed| observed.complete)
+                .and_then(|observed| observed.origins.as_ref()),
             _ => None,
         }
     }
