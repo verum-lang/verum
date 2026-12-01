@@ -540,3 +540,63 @@ fn nested_constructor_calls_receive_the_selected_record_field_context() {
         assert_eq!(result.try_as_i64(), Some(73));
     }
 }
+
+#[test]
+fn resource_operands_preserve_the_enclosing_and_dynamic_binders() {
+    use verum_vbc::{
+        Instruction, bytecode::encode_instruction,
+        instruction::Reg,
+        module::FunctionDescriptor,
+        types::{DynamicProtocolType, ProtocolApplication, ProtocolId},
+    };
+
+    let program = compile(
+        "type Policy<T> is protocol {fn allows(&self, x:T)->Bool;};
+         type Envelope<T> is {stamp:T, reader:dyn Policy<T>};
+         fn retain<X>(stamp:X, reader:dyn Policy<X>)->Envelope<X> { Envelope {stamp, reader} }",
+    );
+    validate_module(&program).expect("all resource operands in the source generic function");
+    let restored = deserialize_module(&serialize_module(&program).unwrap()).unwrap();
+    validate_module(&restored).unwrap();
+    let parameters = restored.functions.iter()
+        .find(|f| restored.get_string(f.name) == Some("retain")).unwrap().type_params.clone();
+    let protocol = restored.types.iter()
+        .find(|ty| restored.get_string(ty.name) == Some("Policy")).unwrap().id;
+    for (index, accepted) in [(0, true), (1, true), (2, false)] {
+        let declared = TypeRef::Dynamic(DynamicProtocolType {
+            bounds: [ProtocolApplication {
+                protocol: ProtocolId(protocol.0), args: vec![parameter(index)],
+            }].into_iter().collect(),
+            bindings: List::new(),
+        });
+        for instruction in [
+            Instruction::TypeResource { dst: Reg(0), type_ref: declared.clone() },
+            Instruction::CloneTyped { dst: Reg(0), src: Reg(0), type_ref: declared.clone() },
+            Instruction::DropTyped { src: Reg(0), type_ref: declared.clone() },
+        ] {
+            let mut selected = restored.clone();
+            let mut function = FunctionDescriptor::new(selected.intern_string("resource_scope"));
+            function.id = verum_vbc::module::FunctionId(selected.functions.len() as u32);
+            function.register_count = 1;
+            function.type_params = parameters.clone();
+            function.bytecode_offset = selected.bytecode.len() as u32;
+            encode_instruction(&instruction, &mut selected.bytecode);
+            encode_instruction(&Instruction::RetV, &mut selected.bytecode);
+            function.bytecode_length = selected.bytecode.len() as u32 - function.bytecode_offset;
+            selected.add_function(function);
+            selected.header.function_table_count = selected.functions.len() as u32;
+            let decoded = deserialize_module(&serialize_module(&selected).unwrap()).unwrap();
+            for image in [&selected, &decoded] {
+                let result = validate_module(image);
+                if accepted {
+                    result.expect("declared caller or existential binder");
+                } else {
+                    assert!(
+                        matches!(result, Err(verum_vbc::error::VbcError::InvalidTypeParamId(2))),
+                        "{instruction:?}: {result:?}",
+                    );
+                }
+            }
+        }
+    }
+}
