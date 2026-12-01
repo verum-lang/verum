@@ -647,12 +647,26 @@ impl VbcCodegen {
         Some(ty)
     }
 
-    pub(super) fn admits_constructor_context(expr: &Expr) -> bool {
+    /// Only parentheses and a unary sign preserve an unsuffixed literal's precision context.
+    pub(super) fn contextual_float_literal(expr: &Expr) -> Option<f64> {
+        let mut operand = Self::normalized_place(expr);
+        let mut negative = false;
+        while let ExprKind::Unary { op: verum_ast::UnOp::Neg, expr: inner } = &operand.kind {
+            negative = !negative;
+            operand = Self::normalized_place(inner);
+        }
+        let ExprKind::Literal(literal) = &operand.kind else { return None; };
+        let verum_ast::LiteralKind::Float(value) = &literal.kind else { return None; };
+        value.suffix.is_none().then_some(if negative { -value.value } else { value.value })
+    }
+
+    pub(super) fn admits_value_context(expr: &Expr) -> bool {
         matches!(Self::normalized_place(expr).kind,
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Record { .. }
                 | ExprKind::Array(_) | ExprKind::Tuple(_)
                 | ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Block(_) | ExprKind::Closure { .. }
                 | ExprKind::Unsafe(_) | ExprKind::If { .. } | ExprKind::Match { .. })
+            || Self::contextual_float_literal(expr).is_some()
     }
 
     /// A call's expected result can bind its own parameters. Fully bound

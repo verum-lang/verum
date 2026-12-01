@@ -1496,6 +1496,17 @@ impl VbcCodegen {
         let start = self.ctx.instructions.len();
 
         let result = match &expr.kind {
+            // An unsuffixed literal acquires the precision of its own value edge.
+            _ if let Some(value) = Self::contextual_float_literal(expr)
+                && self.result_declaration(expr.span, demand).and_then(|ty| self.expand_declared_alias(ty))
+                    == Some(crate::types::TypeRef::Concrete(crate::types::TypeId::F32)) =>
+            {
+                let reg = self.ctx.alloc_temp();
+                let constant = self.ctx.add_const_float(f64::from(value as f32));
+                self.ctx.emit(Instruction::LoadK { dst: reg, const_id: constant.0 });
+                Ok(Some(reg))
+            }
+
             ExprKind::Path(_) | ExprKind::Field { .. }
                 if let Some((owner, tag)) = self.qualified_payload_constructor_value(expr) =>
             {
@@ -2022,7 +2033,12 @@ impl VbcCodegen {
             }
 
             LiteralKind::Float(float_lit) => {
-                let value = float_lit.value;
+                use verum_ast::literal::FloatSuffix;
+                let value = if float_lit.suffix == Some(FloatSuffix::F32) {
+                    f64::from(float_lit.value as f32)
+                } else {
+                    float_lit.value
+                };
                 let const_id = self.ctx.add_const_float(value);
                 self.ctx.emit(Instruction::LoadK {
                     dst: dest,
@@ -8610,7 +8626,7 @@ impl VbcCodegen {
             | ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Loop { .. }
             | ExprKind::Select { .. } | ExprKind::TryRecover { .. }
             | ExprKind::TryFinally { .. } | ExprKind::TryRecoverFinally { .. });
-        if !scoped_argument && !Self::admits_constructor_context(value) && !matches!(value.kind, ExprKind::Closure { .. }) {
+        if !scoped_argument && !Self::admits_value_context(value) && !matches!(value.kind, ExprKind::Closure { .. }) {
             return self.compile_expr(argument);
         }
         let demand = if scoped_argument { ResultDemand::CallArgument } else { ResultDemand::Used };
@@ -27776,6 +27792,18 @@ impl VbcCodegen {
                 src_reg = value;
                 source_type = Some((**inner).clone());
             }
+        }
+
+        // Floating registers carry binary64. A binary32 destination imposes
+        // its precision here, even when the operand remains in a register.
+        if matches!(source_type.as_ref(), Some(TypeRef::Concrete(TypeId::F32 | TypeId::F64)))
+            && self.source_type_in_current_scope(ty).and_then(|target| self.expand_declared_alias(target))
+                == Some(TypeRef::Concrete(TypeId::F32))
+        {
+            let dst = self.ctx.alloc_temp();
+            self.emit_arith_extended_reg2(ArithSubOpcode::FptruncF, dst, src_reg);
+            self.ctx.free_temp(src_reg);
+            return Ok(Some(dst));
         }
 
         // A wide integer has a distinct register representation on both tiers.
