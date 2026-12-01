@@ -1778,7 +1778,7 @@ public async fn lookup_host_async(hostname: &Text) -> Result<List<IpAddr>, DnsEr
         return Result.Err(DnsError.NetworkError("no nameservers configured".to_text()));
     }
 
-    let mut addrs = List.new();
+    let mut addrs: List<IpAddr> = List.new();
 
     // Create socket and query.
     let socket = UdpSocket.bind(SocketAddr.new_v4(Ipv4Addr.new(0, 0, 0, 0), 0))
@@ -1906,7 +1906,7 @@ public fn resolve(hostname: &Text, port: Int) -> Result<List<SocketAddr>, DnsErr
 /// Async version of resolve.
 public async fn resolve_async(hostname: &Text, port: Int) -> Result<List<SocketAddr>, DnsError> {
     let ips = lookup_host_async(hostname).await?;
-    let mut addrs = List.new();
+    let mut addrs: List<SocketAddr> = List.new();
 
     for ip in ips {
         let addr = match ip {

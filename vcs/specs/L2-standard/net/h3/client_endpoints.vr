@@ -1,0 +1,66 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: net, h3, dns, ipv6, resumption
+// @expected-exit: 0
+
+module h3_endpoints;
+mount core.net.h3.client.{H3Client, ClientOptions, H3ClientError};
+mount core.net.tls13.cipher_suite.CipherSuite;
+mount core.net.tls13.handshake.resumption.{ClientSession, session_from_new_ticket};
+mount core.time.instant.Instant;
+
+fn ticket(limit: UInt32) -> ClientSession {
+    session_from_new_ticket([9_u8], [1_u8], 0_u32, 60_u32, CipherSuite.TlsAes128GcmSha256,
+        [], limit, Instant.now())
+}
+
+public async fn probe_ipv4() -> Int {
+    let c = match H3Client.connect("HTTPS://user@127.0.0.1/resource", ClientOptions.default()).await {
+        Result.Ok(c) => c,
+        Result.Err(_) => return 2,
+    };
+    let addr = c.peer_addr();
+    if c.authority() != "127.0.0.1" || !addr.is_ipv4() || addr.port() != 443 || !addr.ip().is_loopback() { return 3; }
+    let alpn = c.selected_alpn();
+    if alpn.len() == 2 && alpn[0] == 0x68_u8 && alpn[1] == 0x33_u8 { 1 } else { 4 }
+}
+
+public async fn probe_ipv6() -> Int {
+    let c = match H3Client.connect_resumed("https://[::1]:8443/path", ClientOptions.default(), ticket(1_u32), &[3_u8]).await {
+        Result.Ok(c) => c,
+        Result.Err(_) => return 2,
+    };
+    let addr = c.peer_addr();
+    if c.authority() == "[::1]:8443" && addr.port() == 8443 && addr.is_ipv6() && addr.ip().is_loopback() { 1 } else { 3 }
+}
+
+public async fn probe_errors() -> Int {
+    match H3Client.connect("http://127.0.0.1", ClientOptions.default()).await {
+        Result.Err(H3ClientError.UnsupportedScheme(scheme)) => { if scheme != "http" { return 2; } }
+        _ => return 3,
+    };
+    match H3Client.connect("https:/path", ClientOptions.default()).await {
+        Result.Err(H3ClientError.Resolve(_)) => {}
+        _ => return 4,
+    };
+    match H3Client.connect("https://127.0.0.1:65536", ClientOptions.default()).await {
+        Result.Err(H3ClientError.UrlParse(_)) => {}
+        _ => return 5,
+    };
+    match H3Client.connect("https://[not-an-ip]/", ClientOptions.default()).await {
+        Result.Err(H3ClientError.Resolve(_)) => {}
+        _ => return 7,
+    };
+    match H3Client.connect_resumed("https://127.0.0.1", ClientOptions.default(), ticket(0_u32), &[1_u8]).await {
+        Result.Err(H3ClientError.EarlyDataTooLarge(1)) => 1,
+        _ => 6,
+    }
+}
+@main
+public async fn main() -> Int {
+    assert(probe_ipv4().await == 1);
+    assert(probe_ipv6().await == 1);
+    assert(probe_errors().await == 1);
+    0
+}

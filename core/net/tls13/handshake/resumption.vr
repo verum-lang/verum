@@ -102,6 +102,9 @@ public type ClientSession is {
 }
 
 implement ClientSession {
+    /// Maximum early-data bytes advertised by this ticket. Zero disables early data.
+    pub(in core.net) fn early_data_limit(&self) -> UInt32 { self.max_early_data_size }
+
     /// Is the ticket still valid given current time?
     public fn is_fresh(&self, now: Instant) -> Bool {
         if self.ticket_lifetime_sec == 0_u32 || self.ticket_lifetime_sec > MAX_TICKET_LIFETIME { return false; }
