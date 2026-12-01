@@ -67,8 +67,8 @@ mount core.action.enactments.{Enactment};
 ///  the gauge-equivalence checker is co-RE).
 public type CoherenceVerdict is
     | Decidable
-    | SemiDecidable { bound: Text }
-    | Undecidable { reason: Text };
+    | SemiDecidable { public bound: Text }
+    | Undecidable { public reason: Text };
 
 /// Pure projection: `true` iff the verdict is `Decidable` (= the
 /// finitely-axiomatised, single-exponential-time class).
@@ -120,50 +120,35 @@ public type CoherenceCert is protocol {
     /// `"diakrisis_18_T_1_alpha_epsilon_duality"`, etc.). Used by audit
     /// walkers to cross-reference per-theorem verdicts to the source
     /// declaration.
-    fn theorem_identifier(self) -> Text;
+    fn theorem_identifier(&self) -> Text;
 
     /// AC-side α-cert projection. Returns the `&Articulation` whose
     /// framework + citation are the OC-side witness lineage.
-    fn articulation_witness(self) -> &Articulation;
+    fn articulation_witness(&self) -> &Articulation;
 
     /// DC-side ε-cert projection. Returns the `&Enactment` whose
     /// inferred α + ε are the DC-side witness lineage.
-    fn enactment_witness(self) -> &Enactment;
+    fn enactment_witness(&self) -> &Enactment;
 
     /// Round-trip identity flag. `true` iff the canonical 108.T
     /// round-trip `α → ε(α) → α(ε(α)) ≃ α` holds *and* the dual
     /// `ε → α(ε) → ε(α(ε)) ≃ ε` holds. Pre-VVA-6 kernel rule this
     /// is a structural assertion supplied by the cert-constructor;
     /// post-kernel-rule it becomes a kernel-rechecked judgement.
-    fn is_round_trip_id(self) -> Bool;
+    pure fn is_round_trip_id(&self) -> Bool;
 
     /// Three-valued decidability verdict per the §A.Z.5 round-trip
     /// audit classifier.
-    fn verdict(self) -> CoherenceVerdict;
+    pure fn verdict(&self) -> CoherenceVerdict;
 };
 
 // =============================================================================
 // Pure verification function — α-cert ⟺ ε-cert correspondence
 // =============================================================================
 
-/// Pure decision function for α-cert ⟺ ε-cert correspondence.
-///
-
-/// Given a `&CoherenceCert` witness, returns its `verdict()`. When
-/// dispatched from `@verify(coherent_static)` the function runs at
-/// compile time with the cert constructor inlined; from
-/// `@verify(coherent_runtime)` it runs at runtime with a trace-bounded
-/// budget; from `@verify(coherent)` it runs symbolically with the
-/// full bidirectional check.
-///
-
-/// **Architectural note.** This function is *deterministic*: two calls
-/// with the same `&CoherenceCert` instance return the same verdict.
-/// VVA-6's kernel rule will turn this into a kernel-rechecked
-/// judgement; pre-rule it is the stdlib-shaped surface the audit
-/// walker dispatches against.
-public pure fn verify_alpha_epsilon_correspondence(
-    cert: &CoherenceCert,
+/// Read the certificate's decidability verdict. The caller keeps both witnesses.
+public pure fn verify_alpha_epsilon_correspondence<C: CoherenceCert>(
+    cert: &C,
 ) -> CoherenceVerdict {
     cert.verdict()
 }
@@ -172,7 +157,7 @@ public pure fn verify_alpha_epsilon_correspondence(
 /// AND its round-trip identity holds. This is the signal
 /// `audit-reports/coherent.json` expects for a "production-ready"
 /// row per the VVA §A.Z.4 acceptance gate.
-public pure fn cert_is_production_ready(cert: &CoherenceCert) -> Bool {
+public pure fn cert_is_production_ready<C: CoherenceCert>(cert: &C) -> Bool {
     cert.is_round_trip_id() && coherence_verdict_is_decidable(cert.verdict())
 }
 
@@ -197,14 +182,14 @@ public type IdentityCoherenceCert is {
 };
 
 implement CoherenceCert for IdentityCoherenceCert {
-    fn theorem_identifier(self) -> Text { self.field_theorem_identifier.clone() }
-    fn articulation_witness(self) -> &Articulation { &self.field_articulation }
-    fn enactment_witness(self) -> &Enactment { &self.field_enactment }
+    fn theorem_identifier(&self) -> Text { self.field_theorem_identifier.clone() }
+    fn articulation_witness(&self) -> &Articulation { &self.field_articulation }
+    fn enactment_witness(&self) -> &Enactment { &self.field_enactment }
     /// Trivially `true` — α-cert equals ε-cert by construction.
-    fn is_round_trip_id(self) -> Bool { true }
+    pure fn is_round_trip_id(&self) -> Bool { true }
     /// Always `Decidable` — auto-induced enactments are finitely-
     /// axiomatised (Diakrisis 18.T₂).
-    fn verdict(self) -> CoherenceVerdict { CoherenceVerdict.Decidable }
+    pure fn verdict(&self) -> CoherenceVerdict { CoherenceVerdict.Decidable }
 }
 
 /// Smart constructor for the trivially-coherent identity cert.

@@ -1,0 +1,73 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: verification, protocol, purity, ownership
+
+module coherence_projections;
+mount core.verify.coherence.{CoherenceVerdict, CoherenceCert, cert_is_production_ready, verify_alpha_epsilon_correspondence, identity_coherence_cert};
+mount core.action.articulation.{Articulation, articulation_new};
+mount core.action.enactments.{Enactment, identity_enact};
+
+type Witness is {
+    art: Articulation,
+    enactment: Enactment,
+    round_trip: Bool,
+    decidable: Bool,
+};
+
+implement CoherenceCert for Witness {
+    fn theorem_identifier(&self) -> Text { "custom" }
+    fn articulation_witness(&self) -> &Articulation { &self.art }
+    fn enactment_witness(&self) -> &Enactment { &self.enactment }
+    pure fn is_round_trip_id(&self) -> Bool { self.round_trip }
+    pure fn verdict(&self) -> CoherenceVerdict {
+        if self.decidable { CoherenceVerdict.Decidable }
+        else { CoherenceVerdict.SemiDecidable { bound: "finite search" } }
+    }
+}
+
+fn read_dynamic(cert: &dyn CoherenceCert) -> CoherenceVerdict {
+    verify_alpha_epsilon_correspondence(cert)
+}
+
+fn probe_identity() -> Int {
+    let identity = identity_coherence_cert("identity", articulation_new("frame A", "witness", "chain"), identity_enact());
+    if !cert_is_production_ready(&identity) { return 2; }
+    if !(verify_alpha_epsilon_correspondence(&identity) is CoherenceVerdict.Decidable) { return 3; }
+    if !(read_dynamic(&identity) is CoherenceVerdict.Decidable) { return 8; }
+    if identity.theorem_identifier() != "identity" { return 4; }
+    if identity.enactment_witness().step_count() != 0 { return 5; }
+    let expected = articulation_new("frame A", "witness", "chain");
+    if !identity.articulation_witness().eq(&expected) { return 6; }
+    if !identity.is_round_trip_id() { return 7; }
+    1
+}
+
+fn witness(round_trip: Bool, decidable: Bool) -> Witness {
+    Witness { art: articulation_new("frame B", "", ""), enactment: identity_enact(), round_trip: round_trip, decidable: decidable }
+}
+
+fn probe_classification() -> Int {
+    let unbounded_verdict = CoherenceVerdict.Undecidable { reason: "unbounded" };
+    match unbounded_verdict {
+        CoherenceVerdict.Undecidable { reason } => { if reason != "unbounded" { return 7; } },
+        _ => return 8,
+    }
+    let semi = witness(true, false);
+    match verify_alpha_epsilon_correspondence(&semi) {
+        CoherenceVerdict.SemiDecidable { bound } => { if bound != "finite search" { return 2; } },
+        _ => return 3,
+    }
+    if cert_is_production_ready(&semi) { return 4; }
+    let one_way = witness(false, true);
+    if cert_is_production_ready(&one_way) { return 5; }
+    let both = witness(true, true);
+    if !cert_is_production_ready(&both) { return 6; }
+    1
+}
+
+fn main() {
+    assert(probe_identity() == 1);
+    assert(probe_classification() == 1);
+}
