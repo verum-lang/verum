@@ -1,0 +1,25 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @description: Audit snapshots keep independent payloads after slot wrap, reset and reuse.
+
+mount core.mem.cap_audit.{CapEvent, CapEventKind};
+mount core.mem.cap_audit_ring.{reset_for_tests, enable, disable, commit, count, recent};
+fn record(n: Int) -> UInt64 { commit(CapEvent.new(CapEventKind.Attenuate, n as UInt64, 3, 3, 15, 5, 0)) }
+fn main() {
+    reset_for_tests();
+    disable();
+    assert(record(1) == 0 && count() == 0);
+    enable();
+    let mut i = 1;
+    while i <= 258 { assert(record(i) == i as UInt64); i += 1; }
+    let history = recent(1000000);
+    assert(history.len() == 256 && history[0].sequence() == 3 && history[255].sequence() == 258);
+    assert(history[1].cleared_capabilities() == 10);
+    assert(recent(-2).is_empty() && recent(0).is_empty());
+    reset_for_tests();
+    assert(record(3) == 1 && recent(1)[0].sequence() == 1);
+    assert(history[0].sequence() == 3 && history[255].sequence() == 258);
+    disable();
+    assert(record(4) == 0 && count() == 1);
+}
