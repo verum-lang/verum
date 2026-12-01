@@ -64,10 +64,9 @@ mount super.tensor.{
     reshape as tensor_reshape, resolve_reshape_shape,
     squeeze as tensor_squeeze,
     unsqueeze as tensor_unsqueeze,
-    sum as tensor_sum,
-    mean as tensor_mean, std_dev,
-    max as tensor_max,
-    min as tensor_min,
+    sum as tensor_sum, sum_axis,
+    mean as tensor_mean, mean_axis, std_dev,
+    tensor_max, tensor_min,
     tensor_exp, tensor_log, tensor_sqrt, tensor_sin, tensor_cos, tensor_tanh,
     softmax as tensor_softmax,
     cat as tensor_cat,
@@ -252,32 +251,32 @@ public fn stack(tensors: &[&SimpleTensor], dim: ISize) -> SimpleTensor {
 // let row_sums = sum_dim(&x, 1); // Sum along axis 1
 // ```
 public fn sum(a: &SimpleTensor) -> Float {
-    tensor_sum(a).item()
+    tensor_sum(a)
 }
 
 // Sum along a specific dimension
 public fn sum_dim(a: &SimpleTensor, dim: ISize) -> SimpleTensor {
-    tensor_sum(a).sum_axis(dim)
+    sum_axis(a, dim)
 }
 
 // Mean of all elements
 public fn mean(a: &SimpleTensor) -> Float {
-    tensor_mean(a).item()
+    tensor_mean(a)
 }
 
 // Mean along a specific dimension
 public fn mean_dim(a: &SimpleTensor, dim: ISize) -> SimpleTensor {
-    tensor_mean(a).mean_axis(dim)
+    mean_axis(a, dim)
 }
 
 // Maximum value
 public fn max(a: &SimpleTensor) -> Float {
-    tensor_max(a).item()
+    tensor_max(a)
 }
 
 // Minimum value
 public fn min(a: &SimpleTensor) -> Float {
-    tensor_min(a).item()
+    tensor_min(a)
 }
 
 // =============================================================================
