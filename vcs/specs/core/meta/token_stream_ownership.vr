@@ -1,0 +1,118 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: meta, token, tree, ownership
+
+module token_stream_ownership;
+mount core.meta.token.{TokenStream, TokenTree, Token, TokenGroup, Delimiter, Literal, Spacing};
+mount core.meta.span.MetaSpan;
+
+fn nested_stream() -> TokenStream {
+    let opening = TokenStream.from_token(Token.ident_spanned("left", MetaSpan.def_site()));
+    let middle = TokenStream.literal(Literal.int(42)).append(TokenStream.punct('+', Spacing.Joint));
+    opening.append(middle.wrap(Delimiter.Bracket).wrap(Delimiter.Brace)).append(TokenStream.ident("right"))
+}
+
+fn probe_order_and_empty() -> Int {
+    let stream = nested_stream();
+    let empty = TokenStream.empty();
+    if stream.len() != 3 || empty.first().is_some() || empty.last().is_some() { return 0; }
+    let left = match stream.first() {
+        Maybe.Some(TokenTree.Leaf(token)) => token.as_ident().unwrap_or("absent"), _ => "absent",
+    };
+    let right = match stream.last() {
+        Maybe.Some(TokenTree.Leaf(token)) => token.as_ident().unwrap_or("absent"), _ => "absent",
+    };
+    if left == "left" && right == "right" && stream.span() == MetaSpan.def_site()
+        && empty.flatten().is_empty() && empty.to_trees().is_empty() { 1 } else { 0 }
+}
+
+fn probe_flatten() -> Int {
+    let original = nested_stream();
+    let leaves = original.flatten();
+    if leaves.len() != 4 || original.len() != 3 { return 0; }
+    if leaves[0].as_ident().unwrap_or("") == "left" && leaves[1].is_literal()
+        && leaves[3].as_ident().unwrap_or("") == "right" {
+        match leaves[2].as_punct() { Maybe.Some(('+', Spacing.Joint)) => 1, _ => 0 }
+    } else { 0 }
+}
+
+fn probe_independent_group_copy() -> Int {
+    let original = nested_stream();
+    let mut copy = original.to_trees();
+    if copy.len() != 3 { return 0; }
+    let old_span = original.first().unwrap().span();
+    copy[0].set_span(MetaSpan.mixed_site());
+    if old_span != MetaSpan.def_site() || original.first().unwrap().span() != old_span
+        || copy[0].span() != MetaSpan.mixed_site() { return 0; }
+    match &copy[1] {
+        TokenTree.Grouped(outer) if outer.delimiter() is Delimiter.Brace => {
+            match outer.tokens().first() {
+                Maybe.Some(TokenTree.Grouped(inner)) if inner.delimiter() is Delimiter.Bracket => {
+                    if inner.tokens().len() == 2 && original.len() == 3 { 1 } else { 0 }
+                },
+                _ => 0,
+            }
+        },
+        _ => 0,
+    }
+}
+
+fn keep_groups(tree: &TokenTree) -> Bool { tree.is_group() }
+fn rename_leaf(tree: TokenTree) -> TokenTree {
+    if tree.is_group() { tree } else { TokenTree.Leaf(Token.ident("renamed")) }
+}
+fn drop_groups(tree: TokenTree) -> Maybe<TokenTree> {
+    if tree.is_group() { Maybe.None } else { Maybe.Some(tree) }
+}
+
+fn probe_transform() -> Int {
+    let renamed = nested_stream().map(rename_leaf);
+    let retained = nested_stream().filter(keep_groups);
+    let leaves = nested_stream().filter_map(drop_groups).flatten();
+    if renamed.len() != 3 || retained.len() != 1 || leaves.len() != 2 { return 0; }
+    let first = renamed.flatten();
+    if first[0].as_ident().unwrap_or("") == "renamed" && first[3].as_ident().unwrap_or("") == "renamed"
+        && retained.first().unwrap().is_group() && leaves[0].as_ident().unwrap_or("") == "left"
+        && leaves[1].as_ident().unwrap_or("") == "right" { 1 } else { 0 }
+}
+
+fn probe_partition() -> Int {
+    let (left, right) = nested_stream().split_at(1);
+    if left.len() != 1 || right.len() != 2 || !right.first().unwrap().is_group() { return 0; }
+    let reunited = right.prepend(left);
+    let (none, all) = reunited.split_at(0);
+    let (again, tail) = all.split_at(3);
+    if !none.is_empty() || !tail.is_empty() || again.len() != 3 { return 0; }
+    if again.skip(50).is_empty() && nested_stream().take(0).is_empty() { 1 } else { 0 }
+}
+
+fn probe_depth() -> Int {
+    let mut stream = TokenStream.ident("bottom");
+    let mut k = 0;
+    while k < 48 {
+        stream = stream.wrap(Delimiter.Invisible);
+        k += 1;
+    }
+    let copied = stream.to_trees();
+    let leaves = stream.flatten();
+    if copied.len() != 1 || leaves.len() != 1 || leaves[0].as_ident().unwrap_or("") != "bottom" { return 0; }
+    let mut inner = TokenStream.from_trees(copied);
+    let mut seen = 0;
+    while seen < 48 {
+        let (empty, first) = inner.remove(0);
+        if !empty.is_empty() { return 0; }
+        inner = match first {
+            Maybe.Some(TokenTree.Grouped(group)) if group.delimiter() is Delimiter.Invisible => group.into_tokens(),
+            _ => return 0,
+        };
+        seen += 1;
+    }
+    if inner.len() == 1 && inner.first().unwrap().is_token() { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_order_and_empty() == 1 && probe_flatten() == 1 && probe_independent_group_copy() == 1
+        && probe_transform() == 1 && probe_partition() == 1 && probe_depth() == 1 { 0 } else { 1 }
+}
