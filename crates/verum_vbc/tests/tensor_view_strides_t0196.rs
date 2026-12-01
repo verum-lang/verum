@@ -152,3 +152,107 @@ fn contiguous_zero_offset_unchanged_regression() {
     let base = tensor_from(&[7.0, 8.0, 9.0, 10.0], &[2, 2]);
     assert_eq!(read_all(&base), vec![7.0, 8.0, 9.0, 10.0]);
 }
+
+#[test]
+fn clones_and_reshapes_copy_signed_views_in_logical_order() {
+    use verum_vbc::interpreter::tensor::{tensor_clone, tensor_reshape, tensor_slice};
+
+    let base = tensor_from(&[0., 1., 2., 3., 4., 5.], &[2, 3]);
+    let reversed = view_over(&base, &[2, 2], &[3, -1], 2, false);
+    let mut packed = tensor_clone(&reversed).unwrap();
+    assert_eq!(read_all(&packed), [2., 1., 5., 4.]);
+    assert!(packed.set_element_f64(0, 20.));
+    assert_eq!(base.get_element_f64(2), Some(2.));
+    assert_eq!(
+        read_all(&tensor_reshape(&reversed, &[4]).unwrap()),
+        [2., 1., 5., 4.]
+    );
+    assert_eq!(
+        read_all(&tensor_slice(&reversed, &[(0, 2), (1, 2)]).unwrap()),
+        [1., 4.]
+    );
+    let empty = tensor_slice(&reversed, &[(2, 2), (2, 2)]).unwrap();
+    assert_eq!(&empty.shape[..2], &[0, 0]);
+    assert_eq!(tensor_clone(&empty).unwrap().numel, 0);
+    assert!(tensor_reshape(&base, &[usize::MAX, 2]).is_none());
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn integer_transpose_preserves_the_physical_cells_in_source_and_wire() {
+    use std::sync::Arc;
+    use verum_fast_parser::Parser;
+    use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+    use verum_vbc::deserialize::deserialize_module_validated;
+    use verum_vbc::interpreter::Interpreter;
+    use verum_vbc::serialize::serialize_module;
+
+    let source = r#"
+        fn read_cell(data: &[USize], shape: &[USize], index: USize) -> USize {
+            @vbc(TENSOR_INDEX_VALUE, @vbc(TENSOR_RESHAPE, @vbc(TENSOR_TRANSPOSE,
+                @vbc(TENSOR_RESHAPE, @vbc(TENSOR_FROM_SLICE_USIZE, data), shape)), 6), index)
+        }
+
+        fn cells() -> Int {
+            let data: [USize; 6] = [5, 6, 7, 9007199254740993, 9, 10];
+            let shape: [USize; 2] = [2, 3];
+            let wide = read_cell(&data[..], &shape[..], 1);
+            let neighbor = read_cell(&data[..], &shape[..], 2);
+            if wide == 9007199254740993 && neighbor == 6 { 1 } else { 0 }
+        }
+    "#;
+    let parsed = Parser::new(source).parse_module().unwrap();
+    let module = VbcCodegen::with_config(CodegenConfig::new("strided_values"))
+        .compile_module(&parsed)
+        .unwrap();
+    let restored = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for module in [module, restored] {
+        let entry = module
+            .find_function_by_name("strided_values.cells")
+            .unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(1));
+    }
+}
+
+#[test]
+fn a_strided_view_retains_the_allocation_and_validates_its_full_span() {
+    use verum_vbc::interpreter::tensor::StridedTensorView;
+
+    let base = tensor_from(&[0., 1., 2., 3., 4., 5.], &[2, 3]);
+    let mut reversed = StridedTensorView::new(&base, &[2, 2], &[3, -1], 2).unwrap();
+    let transposed = reversed.permute(&[1, 0]).unwrap();
+    assert!(reversed.permute(&[0, 0]).is_none());
+    assert!(reversed.permute(&[0, 2]).is_none());
+    assert!(reversed.set(2, 23.));
+    assert_eq!(base.get_element_f64(5), Some(23.));
+    assert_eq!(transposed.get(1), Some(23.));
+    let packed = reversed.to_tensor().unwrap();
+    assert!(reversed.set(2, 41.));
+    assert_eq!(packed.get_element_f64(2), Some(23.));
+    drop(reversed);
+    assert_eq!(base.get_element_f64(5), Some(41.));
+    drop(base);
+    assert_eq!(
+        (transposed.get(0), transposed.get(1)),
+        (Some(2.), Some(41.))
+    );
+    assert_eq!((transposed.get(2), transposed.get(3)), (Some(1.), Some(4.)));
+    assert_eq!(transposed.get(4), None);
+
+    let scalar = tensor_from(&[7.], &[]);
+    let repeated = StridedTensorView::new(&scalar, &[3], &[0], 0).unwrap();
+    drop(scalar);
+    assert_eq!(read_all(&repeated.to_tensor().unwrap()), [7., 7., 7.]);
+    let base = tensor_from(&[1., 2., 3.], &[3]);
+    assert!(StridedTensorView::new(&base, &[2], &[-1], 0).is_none());
+    assert!(StridedTensorView::new(&base, &[2], &[2], 1).is_none());
+    assert!(StridedTensorView::new(&base, &[3, 3], &[isize::MAX, 1], 1).is_none());
+    assert!(StridedTensorView::new(&base, &[2, 3], &[1], 0).is_none());
+    assert!(StridedTensorView::new(&base, &[1; 9], &[0; 9], 0).is_none());
+    assert!(StridedTensorView::new(&base, &[0], &[1], 4).is_none());
+    assert_eq!(
+        StridedTensorView::new(&base, &[0], &[1], 3).unwrap().get(0),
+        None
+    );
+}

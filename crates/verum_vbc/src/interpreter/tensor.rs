@@ -506,11 +506,7 @@ impl TensorHandle {
         handle.dtype = dtype;
         handle.ndim = shape.len() as u8;
         handle.shape[..shape.len()].copy_from_slice(shape);
-        let mut elements = 1usize;
-        for (stride, &dimension) in handle.strides[..shape.len()].iter_mut().zip(shape).rev() {
-            *stride = isize::try_from(elements).ok()?;
-            elements = elements.checked_mul(dimension)?;
-        }
+        let elements = row_major_layout(shape, &mut handle.strides)?;
         handle.numel = elements;
         if elements > 0 {
             handle.data = Some(TensorData::alloc(
@@ -567,18 +563,55 @@ impl TensorHandle {
         Some(handle)
     }
 
-    /// Computes strides for row-major (C-style) layout.
-    /// Produces signed strides for semantic alignment with core/tensor.vr.
-    fn compute_strides(&mut self) {
-        if self.ndim == 0 {
-            return;
+    /// Share the allocation and address elements using signed strides and an
+    /// absolute element offset into that allocation. Validate the entire view
+    /// before retaining its storage, including both ends of a reversed axis.
+    fn retained_view(&self, shape: &[usize], strides: &[isize], offset: usize) -> Option<Self> {
+        if shape.len() != strides.len() {
+            return None;
         }
-
-        let mut stride = 1isize;
-        for i in (0..self.ndim as usize).rev() {
-            self.strides[i] = stride;
-            stride *= self.shape[i] as isize;
+        let mut dense = [0; MAX_DIMS];
+        let count = row_major_layout(shape, &mut dense)?;
+        let capacity = self.data.map_or(0, |storage| {
+            // SAFETY: this handle retains its allocation for the duration of the borrow.
+            unsafe { storage.as_ref() }.capacity() / self.dtype.size()
+        });
+        if count == 0 {
+            if offset > capacity {
+                return None;
+            }
+        } else {
+            let mut first = offset;
+            let mut last = offset;
+            for (&extent, &stride) in shape.iter().zip(strides) {
+                let span = (extent - 1).checked_mul(stride.unsigned_abs())?;
+                if stride < 0 {
+                    first = first.checked_sub(span)?;
+                } else {
+                    last = last.checked_add(span)?;
+                }
+            }
+            if last >= capacity {
+                return None;
+            }
         }
+        let contiguous = count == 0
+            || shape
+                .iter()
+                .zip(strides)
+                .zip(dense)
+                .all(|((&extent, &stride), packed)| extent <= 1 || stride == packed);
+        let mut result = self.clone();
+        result.ndim = shape.len() as u8;
+        result.shape = [0; MAX_DIMS];
+        result.strides = [0; MAX_DIMS];
+        result.shape[..shape.len()].copy_from_slice(shape);
+        result.strides[..shape.len()].copy_from_slice(strides);
+        result.offset = offset;
+        result.numel = count;
+        result.flags.insert(TensorFlags::IS_VIEW);
+        result.flags.set(TensorFlags::CONTIGUOUS, contiguous);
+        Some(result)
     }
 
     /// Fills the tensor with a constant value.
@@ -808,6 +841,32 @@ impl TensorHandle {
         // authorize access past the backing storage through an offset or stride.
         let capacity = unsafe { self.data?.as_ref() }.capacity() / self.dtype.size();
         (physical < capacity).then_some(physical)
+    }
+
+    /// Copy the logical element range into fresh contiguous byte storage.
+    fn copy_elements_into(&self, first: usize, target: &mut [u8]) -> Option<()> {
+        let width = self.dtype.size();
+        if target.len() % width != 0 || first.checked_add(target.len() / width)? > self.numel {
+            return None;
+        }
+        if target.is_empty() {
+            return Some(());
+        }
+        // SAFETY: this handle retains the allocation, and callers supply a fresh destination.
+        let storage = unsafe { self.data?.as_ref() };
+        let bytes = unsafe { std::slice::from_raw_parts(storage.as_ptr(), storage.capacity()) };
+        if self.is_contiguous() {
+            let start = self.logical_to_physical(first)?.checked_mul(width)?;
+            target.copy_from_slice(bytes.get(start..start.checked_add(target.len())?)?);
+        } else {
+            for (index, element) in target.chunks_exact_mut(width).enumerate() {
+                let start = self
+                    .logical_to_physical(first + index)?
+                    .checked_mul(width)?;
+                element.copy_from_slice(bytes.get(start..start.checked_add(width)?)?);
+            }
+        }
+        Some(())
     }
 
     /// Index tensors carry integer bits, including values above the binary64 precision limit.
@@ -2358,43 +2417,101 @@ unsafe fn matmul_f64(a: *const f64, b: *const f64, c: *mut f64, m: usize, k: usi
     }
 }
 
-/// Reshapes a tensor to a new shape.
-pub fn tensor_reshape(src: &TensorHandle, new_shape: &[usize]) -> Option<TensorHandle> {
-    // Check that total elements match
-    let new_numel: usize = new_shape.iter().product();
-    if new_numel != src.numel {
-        return None;
+/// A live tensor allocation with a checked signed-stride layout. Only logical
+/// accessors receive the view; contiguous-only kernels consume a packed copy.
+pub struct StridedTensorView {
+    handle: TensorHandle,
+}
+
+impl StridedTensorView {
+    /// Retain the backing allocation after checking the signed strides and absolute element offset.
+    pub fn new(
+        base: &TensorHandle,
+        shape: &[usize],
+        strides: &[isize],
+        offset: usize,
+    ) -> Option<Self> {
+        Some(Self {
+            handle: base.retained_view(shape, strides, offset)?,
+        })
     }
 
-    if new_shape.len() > MAX_DIMS {
-        return None;
+    /// Read the element at a logical row-major position as a scalar.
+    pub fn get(&self, flat: usize) -> Option<f64> {
+        self.handle.get_element_f64(flat)
     }
 
-    // Create a view with new shape
-    src.incref();
+    /// Write through the view so that other views observe the same physical cell.
+    pub fn set(&mut self, flat: usize, value: f64) -> bool {
+        self.handle.set_element_f64(flat, value)
+    }
 
-    let mut result = TensorHandle {
-        dtype: src.dtype,
-        ndim: new_shape.len() as u8,
-        // T0202 refcount-balance: the view increfed above, so it
-        // co-owns (same incref ⟺ OWNS_DATA discipline as `Clone`) —
-        // the shared TensorData stays alive as long as EITHER the
-        // base or the view lives, and frees when the last owner drops.
-        flags: src.flags | TensorFlags::OWNS_DATA | TensorFlags::IS_VIEW,
-        _reserved: 0,
-        numel: new_numel,
-        shape: [0; MAX_DIMS],
-        strides: [0isize; MAX_DIMS],
-        data: src.data,
-        offset: src.offset,
+    /// Materialize an independent row-major tensor with the original element representation.
+    pub fn to_tensor(&self) -> Option<TensorHandle> {
+        tensor_clone(&self.handle)
+    }
+
+    /// Retain another view whose axes form a complete permutation of this layout.
+    pub fn permute(&self, axes: &[usize]) -> Option<Self> {
+        Self::permuted(&self.handle, axes)
+    }
+
+    fn permuted(src: &TensorHandle, axes: &[usize]) -> Option<Self> {
+        let rank = usize::from(src.ndim);
+        if rank > MAX_DIMS || axes.len() != rank {
+            return None;
+        }
+        let mut seen = [false; MAX_DIMS];
+        let mut shape = [0; MAX_DIMS];
+        let mut strides = [0; MAX_DIMS];
+        for (i, &axis) in axes.iter().enumerate() {
+            if axis >= rank || seen[axis] {
+                return None;
+            }
+            seen[axis] = true;
+            shape[i] = src.shape[axis];
+            strides[i] = src.strides[axis];
+        }
+        Self::new(src, &shape[..rank], &strides[..rank], src.offset)
+    }
+}
+
+/// Compute representable row-major strides and the logical element count.
+/// Empty tensors reach no element, even if a trailing stride would overflow.
+fn row_major_layout(shape: &[usize], strides: &mut [isize; MAX_DIMS]) -> Option<usize> {
+    let target = strides.get_mut(..shape.len())?;
+    let empty = shape.contains(&0);
+    let mut elements = Some(1usize);
+    for (stride, &extent) in target.iter_mut().zip(shape).rev() {
+        *stride = match elements.and_then(|n| isize::try_from(n).ok()) {
+            Some(n) => n,
+            None if empty => 0,
+            None => return None,
+        };
+        elements = if extent == 0 {
+            Some(0)
+        } else {
+            elements.and_then(|n| n.checked_mul(extent))
+        };
+    }
+    elements
+}
+
+/// Reshape in logical row-major order. A contiguous source can share its
+/// storage. A strided source must first materialize that logical order.
+pub fn tensor_reshape(src: &TensorHandle, shape: &[usize]) -> Option<TensorHandle> {
+    let mut strides = [0; MAX_DIMS];
+    if row_major_layout(shape, &mut strides)? != src.numel {
+        return None;
+    }
+    let packed;
+    let storage = if src.is_contiguous() {
+        src
+    } else {
+        packed = tensor_clone(src)?;
+        &packed
     };
-
-    for (i, &dim) in new_shape.iter().enumerate() {
-        result.shape[i] = dim;
-    }
-    result.compute_strides();
-
-    Some(result)
+    storage.retained_view(shape, &strides[..shape.len()], storage.offset)
 }
 
 /// Transposes a 2D tensor.
@@ -2402,61 +2519,30 @@ pub fn tensor_transpose(src: &TensorHandle) -> Option<TensorHandle> {
     if src.ndim != 2 {
         return None;
     }
-
-    // For transpose, we need to copy data (can't just swap strides for correctness)
-    let new_shape = [src.shape[1], src.shape[0]];
-    let result = TensorHandle::zeros(&new_shape, src.dtype)?;
-
-    let src_data = src.data.as_ref()?;
-    let out_data = result.data.as_ref()?;
-
-    unsafe {
-        let src_ptr = (*src_data.as_ptr()).as_ptr();
-        let out_ptr = (*out_data.as_ptr()).as_mut_ptr();
-
-        let rows = src.shape[0];
-        let cols = src.shape[1];
-
-        match src.dtype {
-            DType::F32 => {
-                let s = src_ptr as *const f32;
-                let d = out_ptr as *mut f32;
-                for i in 0..rows {
-                    for j in 0..cols {
-                        *d.add(j * rows + i) = *s.add(i * cols + j);
-                    }
-                }
-            }
-            DType::F64 => {
-                let s = src_ptr as *const f64;
-                let d = out_ptr as *mut f64;
-                for i in 0..rows {
-                    for j in 0..cols {
-                        *d.add(j * rows + i) = *s.add(i * cols + j);
-                    }
-                }
-            }
-            _ => return None,
-        }
-    }
-
-    Some(result)
+    tensor_permute(src, &[1, 0])
 }
 
 /// Clones a tensor (deep copy).
 pub fn tensor_clone(src: &TensorHandle) -> Option<TensorHandle> {
-    let result = TensorHandle::zeros(&src.shape[..src.ndim as usize], src.dtype)?;
-
-    let src_data = src.data.as_ref()?;
-    let dst_data = result.data.as_ref()?;
-
-    // SAFETY: Both pointers are valid and have the same size
-    unsafe {
-        let src_ptr = (*src_data.as_ptr()).as_ptr();
-        let dst_ptr = (*dst_data.as_ptr()).as_mut_ptr();
-        std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, src.numel * src.dtype.size());
+    let shape = src.shape.get(..usize::from(src.ndim))?;
+    let device = match src.data {
+        // SAFETY: the source holds a live reference to its backing allocation.
+        Some(storage) => unsafe { storage.as_ref() }.device(),
+        // Only the CPU accepts an empty allocation without a storage handle.
+        None if src.numel == 0 => DeviceId::CPU,
+        None => return None,
+    };
+    let mut result = TensorHandle::zeros_on(shape, src.dtype, device)?;
+    if result.numel != src.numel {
+        return None;
     }
-
+    if result.numel > 0 {
+        // SAFETY: result owns a fresh allocation, with no aliases among its inputs.
+        let storage = unsafe { result.data.as_mut()?.as_mut() };
+        let target =
+            unsafe { std::slice::from_raw_parts_mut(storage.as_mut_ptr(), storage.capacity()) };
+        src.copy_elements_into(0, target)?;
+    }
     Some(result)
 }
 
@@ -2601,24 +2687,7 @@ fn join_tensors(tensors: &[&TensorHandle], axis: usize, mode: JoinAxis) -> Optio
             let (target, rest) = output.split_at_mut_checked(count * width)?;
             output = rest;
             let first_element = row * count;
-            // All tensors admitted here refer to live CPU allocations. Slice indexing
-            // checks both the start and the end of every read against the backing size.
-            let storage = unsafe { tensor.data?.as_ref() };
-            let bytes = unsafe { std::slice::from_raw_parts(storage.as_ptr(), storage.capacity()) };
-            if tensor.is_contiguous() {
-                let start = tensor
-                    .offset
-                    .checked_add(first_element)?
-                    .checked_mul(width)?;
-                target.copy_from_slice(bytes.get(start..start.checked_add(target.len())?)?);
-            } else {
-                for (index, element) in target.chunks_exact_mut(width).enumerate() {
-                    let start = tensor
-                        .logical_to_physical(first_element + index)?
-                        .checked_mul(width)?;
-                    element.copy_from_slice(bytes.get(start..start.checked_add(width)?)?);
-                }
-            }
+            tensor.copy_elements_into(first_element, target)?;
         }
     }
     Some(result)
@@ -3134,77 +3203,32 @@ pub fn tensor_randint(low: i64, high: i64, shape: &[usize], dtype: DType) -> Opt
 
 /// Slices a tensor along specified ranges.
 pub fn tensor_slice(src: &TensorHandle, ranges: &[(usize, usize)]) -> Option<TensorHandle> {
-    if ranges.len() != src.ndim as usize {
+    let rank = usize::from(src.ndim);
+    if rank > MAX_DIMS || ranges.len() != rank {
         return None;
     }
-
-    // Validate ranges
-    let mut new_shape = Vec::with_capacity(ranges.len());
-    for (i, &(start, end)) in ranges.iter().enumerate() {
-        if start >= end || end > src.shape[i] {
+    let mut shape = [0; MAX_DIMS];
+    for (axis, &(start, end)) in ranges.iter().enumerate() {
+        if start > end || end > src.shape[axis] {
             return None;
         }
-        new_shape.push(end - start);
+        shape[axis] = end - start;
     }
-
-    let result = TensorHandle::zeros(&new_shape, src.dtype)?;
-    let src_data = src.data.as_ref()?;
-    let dst_data = result.data.as_ref()?;
-
-    // Copy sliced data
-    // For simplicity, handle contiguous 1D and 2D cases
-    if src.ndim == 1 {
-        let (start, _end) = ranges[0];
-        // SAFETY: pointers are valid for the specified ranges
-        unsafe {
-            let src_ptr = (*src_data.as_ptr()).as_ptr();
-            let dst_ptr = (*dst_data.as_ptr()).as_mut_ptr();
-            let bytes = result.numel * src.dtype.size();
-            std::ptr::copy_nonoverlapping(src_ptr.add(start * src.dtype.size()), dst_ptr, bytes);
+    // An empty slice has no first element. Keep its base offset valid even
+    // when several ranges end at their respective one-past-the-end positions.
+    let mut offset = src.offset;
+    if !shape[..rank].contains(&0) {
+        for (axis, &(start, _)) in ranges.iter().enumerate() {
+            let stride = src.strides[axis];
+            let delta = start.checked_mul(stride.unsigned_abs())?;
+            offset = if stride < 0 {
+                offset.checked_sub(delta)?
+            } else {
+                offset.checked_add(delta)?
+            };
         }
-    } else if src.ndim == 2 {
-        let (row_start, _row_end) = ranges[0];
-        let (col_start, _col_end) = ranges[1];
-        let new_rows = new_shape[0];
-        let new_cols = new_shape[1];
-        let src_cols = src.shape[1];
-
-        // SAFETY: pointers are valid for the specified ranges
-        unsafe {
-            let src_ptr = (*src_data.as_ptr()).as_ptr();
-            let dst_ptr = (*dst_data.as_ptr()).as_mut_ptr();
-
-            match src.dtype {
-                DType::F32 => {
-                    let s = src_ptr as *const f32;
-                    let d = dst_ptr as *mut f32;
-                    for i in 0..new_rows {
-                        for j in 0..new_cols {
-                            *d.add(i * new_cols + j) =
-                                *s.add((row_start + i) * src_cols + (col_start + j));
-                        }
-                    }
-                }
-                DType::F64 => {
-                    let s = src_ptr as *const f64;
-                    let d = dst_ptr as *mut f64;
-                    for i in 0..new_rows {
-                        for j in 0..new_cols {
-                            *d.add(i * new_cols + j) =
-                                *s.add((row_start + i) * src_cols + (col_start + j));
-                        }
-                    }
-                }
-                _ => return None,
-            }
-        }
-    } else {
-        // Generic N-dimensional slice - use recursive copy
-        // For now, return None for higher dimensions
-        return None;
     }
-
-    Some(result)
+    StridedTensorView::new(src, &shape[..rank], &src.strides[..rank], offset)?.to_tensor()
 }
 
 /// Stacks tensors along a new axis.
@@ -5199,77 +5223,7 @@ pub fn tensor_argmin(src: &TensorHandle, _axis: Option<i32>) -> Option<(usize, f
 /// Reorders the axes of the tensor according to the given permutation.
 /// For example, permute([0,1,2], [2,0,1]) swaps to [2,0,1] order.
 pub fn tensor_permute(src: &TensorHandle, axes: &[usize]) -> Option<TensorHandle> {
-    let ndim = src.ndim as usize;
-    if axes.len() != ndim {
-        return None;
-    }
-
-    // Validate axes
-    let mut seen = vec![false; ndim];
-    for &axis in axes {
-        if axis >= ndim || seen[axis] {
-            return None;
-        }
-        seen[axis] = true;
-    }
-
-    // Compute new shape
-    let mut new_shape = Vec::with_capacity(ndim);
-    for &axis in axes {
-        new_shape.push(src.shape[axis]);
-    }
-
-    // Compute new strides
-    let mut new_strides = Vec::with_capacity(ndim);
-    for &axis in axes {
-        new_strides.push(src.strides[axis]);
-    }
-
-    // Allocate result
-    let mut result = TensorHandle::zeros(&new_shape, src.dtype)?;
-    let result_data = result.data.as_mut()?;
-    let src_data = src.data.as_ref()?;
-
-    // Copy data with permuted indexing
-    // Use signed arithmetic to support negative strides
-    let numel = src.numel;
-    let elem_size = src.dtype.size();
-
-    unsafe {
-        let src_ptr = (*src_data.as_ptr()).as_ptr();
-        let dst_ptr = (*result_data.as_ptr()).as_mut_ptr();
-
-        for flat_idx in 0..numel {
-            // Convert flat index to multi-dimensional index in result
-            let mut remaining = flat_idx as isize;
-            let mut src_offset = 0isize;
-
-            for (dim, &new_stride) in new_strides.iter().enumerate() {
-                let _size = new_shape[dim];
-                // For newly allocated tensors, strides are always positive
-                let stride = result.strides[dim];
-                debug_assert!(stride > 0, "Result tensor should have positive strides");
-                let coord = remaining / stride;
-                remaining %= stride;
-                src_offset += coord * new_stride;
-            }
-
-            debug_assert!(
-                src_offset >= 0,
-                "Negative source offset indicates invalid permutation"
-            );
-            let dst_offset = flat_idx;
-
-            // Copy element
-            std::ptr::copy_nonoverlapping(
-                src_ptr.offset(src_offset * (elem_size as isize)),
-                dst_ptr.add(dst_offset * elem_size),
-                elem_size,
-            );
-        }
-    }
-
-    Some(result)
+    StridedTensorView::permuted(src, axes)?.to_tensor()
 }
 
 /// Compute matrix determinant.
