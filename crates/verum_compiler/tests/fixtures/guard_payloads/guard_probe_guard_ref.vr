@@ -1,0 +1,5 @@
+module core.guard_probe_guard_ref;
+mount core.base.memory.Shared;
+mount core.base.maybe.Maybe;
+mount core.sync.mutex.Mutex;
+fn invalid(slot: &Mutex<Int>) -> &Int { let held = slot.lock_recover(); &*held }

@@ -10,6 +10,9 @@ mod source_protocol_registration;
 #[path = "typeid_clone_contract.rs"]
 mod typeid_clone_contract;
 
+#[path = "guard_payloads.rs"]
+mod guard_payloads;
+
 #[path = "numeric_capability_contract.rs"]
 mod numeric_capability_contract;
 

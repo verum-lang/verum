@@ -1,0 +1,6 @@
+module core.guard_redirect_call;
+mount core.base.memory.Shared;
+mount core.base.maybe.Maybe;
+mount core.sync.mutex.Mutex;
+fn save(slot:&mut Maybe<&Int>, x:&Int) { *slot=Maybe.Some(x); }
+fn leak(slot: &Mutex<Maybe<&Int>>) { let local=17; let mut held=slot.lock_recover(); save(&mut *held, &local); }

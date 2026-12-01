@@ -1,0 +1,5 @@
+module core.guard_probe_stored;
+mount core.base.memory.Shared;
+mount core.base.maybe.Maybe;
+mount core.sync.mutex.Mutex;
+fn invalid() -> Shared<&Int> { let local = 17; let owner = Shared.new(&local); owner.clone() }

@@ -1,0 +1,5 @@
+module core.guard_probe_bad_borrowed;
+mount core.base.memory.Shared;
+mount core.base.maybe.Maybe;
+mount core.sync.mutex.Mutex;
+fn leak(slot: &mut Maybe<&Int>) { let local=17; *slot = Maybe.Some(&local); }

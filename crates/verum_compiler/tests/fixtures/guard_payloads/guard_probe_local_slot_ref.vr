@@ -1,0 +1,5 @@
+module core.guard_probe_local_slot_ref;
+mount core.base.memory.Shared;
+mount core.base.maybe.Maybe;
+mount core.sync.mutex.Mutex;
+fn invalid() -> &Int { let local = Mutex.new(7); let held=local.lock_recover(); &*held }
