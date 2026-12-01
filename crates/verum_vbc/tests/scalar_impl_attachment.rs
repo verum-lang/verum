@@ -93,6 +93,87 @@ fn distinct_int_then_bool() {
     aliases("Int", "Bool");
 }
 
+const EQUATION_DECLARATIONS: &str = r#"
+    public type First is protocol { type Item; };
+    public type Second is protocol { type Item; };
+"#;
+const EQUATION_FUNCTION: &str = r#"
+    fn pick<T: First<Item=T> + Second<Item=T>>(left: T, right: T) -> T { right }
+"#;
+
+fn equations(owner: &str, source: &str) -> verum_vbc::codegen::CodegenResult<VbcModule> {
+    let ast = Parser::new(source).parse_module().unwrap();
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new(owner));
+    codegen.collect_unit_declarations(&[&ast])?;
+    codegen.compile_unit_items(&[&ast], verum_vbc::codegen::ItemFailurePolicy::Strict)?;
+    codegen.finalize_module_from_state()
+}
+
+#[test]
+fn scalar_equations_see_each_declared_alias_in_both_source_orders() {
+    let first = "implement First for Float { type Item = Float; }";
+    let second = "implement Second for Float64 { type Item = Float64; }";
+    for (a, b) in [(first, second), (second, first)] {
+        let source = format!("{EQUATION_DECLARATIONS}\n{a}\n{b}\n{EQUATION_FUNCTION}\n\
+            fn probe() -> Int {{ if pick(1.0, 7.5) == 7.5 {{ 73 }} else {{ 0 }} }}");
+        let source = equations("consumer", &source).expect("both equations of the declared scalar identity");
+        let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+        let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        for image in [source, decoded] {
+            let entry = image.find_function_by_name("consumer.probe").unwrap();
+            let mut interpreter = verum_vbc::interpreter::Interpreter::try_new_validated(image.into()).unwrap();
+            assert_eq!(interpreter.execute_function(entry).unwrap().try_as_i64(), Some(73));
+        }
+    }
+}
+
+#[test]
+fn importing_separate_scalar_carriers_preserves_their_associated_equations() {
+    let source = format!("module relations;\n{EQUATION_DECLARATIONS}\n\
+        implement First for Float {{ type Item = Float; }}\n\
+        implement Second for Float64 {{ type Item = Float64; }}");
+    let provider = wire(&equations("relations", &source).unwrap());
+    let client = format!("module reader;\nmount relations.{{First, Second}};\n{EQUATION_FUNCTION}\n\
+        fn probe() -> Int {{ if pick(2.0, 7.5) == 7.5 {{ 73 }} else {{ 0 }} }}");
+    let ast = Parser::new(&client).parse_module().unwrap();
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("reader"));
+    codegen.import_archive_module_types(&provider);
+    codegen.collect_unit_declarations(&[&ast]).unwrap();
+    codegen.resolve_pending_imports();
+    codegen.compile_unit_items(&[&ast], verum_vbc::codegen::ItemFailurePolicy::Strict).unwrap();
+    let source = codegen.finalize_module_from_state().unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let entry = decoded.find_function_by_name("reader.probe").unwrap();
+    let mut interpreter = verum_vbc::interpreter::Interpreter::try_new_validated(decoded.into()).unwrap();
+    assert_eq!(interpreter.execute_function(entry).unwrap().try_as_i64(), Some(73));
+}
+
+#[test]
+fn sibling_widths_and_conflicting_alias_equations_cannot_supply_a_witness() {
+    for additional in [
+        "implement Second for Float32 { type Item = Float32; }",
+        "implement Second for Float64 { type Item = Float64; }\n\
+         implement First for Float64 { type Item = Bool; }",
+    ] {
+        let source = format!("{EQUATION_DECLARATIONS}\n\
+            implement First for Float {{ type Item = Float; }}\n{additional}\n{EQUATION_FUNCTION}\n\
+            fn invalid() -> Float {{ pick(1.0, 7.5) }}");
+        let error = equations("consumer", &source).expect_err("every associated-type equation must be unique and applicable");
+        assert!(error.to_string().contains("source argument evidence"), "{error}");
+    }
+}
+
+#[test]
+fn a_shared_pointer_width_carrier_does_not_prove_both_signednesses() {
+    let source = format!("{EQUATION_DECLARATIONS}\n\
+        implement First for USize {{ type Item = USize; }}\n\
+        implement Second for ISize {{ type Item = ISize; }}\n{EQUATION_FUNCTION}\n\
+        fn invalid(value: USize) -> USize {{ pick(value, value) }}");
+    let error = equations("consumer", &source).expect_err("shared ABI representation is insufficient");
+    assert!(error.to_string().contains("source argument evidence"), "{error}");
+}
+
 #[test]
 fn nominal_bool_keeps_precedence_over_the_builtin_spelling() {
     let module = compile(
