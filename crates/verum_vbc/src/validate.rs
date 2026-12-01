@@ -296,13 +296,17 @@ impl<'a> Validator<'a> {
         self.validate_scoped_type_ref(type_ref, depth, record_field, None);
     }
 
-    fn validate_call_witnesses(&mut self, args: &[TypeRef], function: &FunctionDescriptor) {
+    fn validate_function_operand(&mut self, ty: &TypeRef, function: &FunctionDescriptor) {
         let scope = WitnessScope {
             parameters: &function.type_params,
             local_binders: 0,
         };
+        self.validate_scoped_type_ref(ty, 0, false, Some(scope));
+    }
+
+    fn validate_call_witnesses(&mut self, args: &[TypeRef], function: &FunctionDescriptor) {
         for arg in args {
-            self.validate_scoped_type_ref(arg, 0, false, Some(scope));
+            self.validate_function_operand(arg, function);
         }
     }
 
@@ -1033,7 +1037,7 @@ impl<'a> Validator<'a> {
                 }
                 self.check_reg(*dst, max_reg, &func_name);
                 self.check_reg(*src, max_reg, &func_name);
-                self.validate_type_ref(type_ref, 0);
+                self.validate_function_operand(type_ref, func);
             }
             Instruction::RetainCopy { dst, src, counter, type_ref } => {
                 if self.module.header.version_minor < 56 {
@@ -1045,7 +1049,7 @@ impl<'a> Validator<'a> {
                 self.check_reg(*dst, max_reg, &func_name);
                 self.check_reg(*src, max_reg, &func_name);
                 self.check_reg(*counter, max_reg, &func_name);
-                self.validate_type_ref(type_ref, 0);
+                self.validate_function_operand(type_ref, func);
             }
             Instruction::DerefWideRef { dst, reference } => {
                 self.check_reg(*dst, max_reg, &func_name);
@@ -1059,7 +1063,7 @@ impl<'a> Validator<'a> {
                 }
                 self.check_reg(*address, max_reg, &func_name);
                 self.check_reg(*value, max_reg, &func_name);
-                self.validate_type_ref(type_ref, 0);
+                self.validate_function_operand(type_ref, func);
                 if type_ref.base_type_id().and_then(|id| self.module.get_type(id))
                     .is_none_or(|decl| decl.kind != crate::types::TypeKind::Record || decl.fields.len() < 2)
                 {
@@ -1074,11 +1078,11 @@ impl<'a> Validator<'a> {
                 if let crate::instruction::HeapSlotAction::Init(value) = action {
                     self.check_reg(*value, max_reg, &func_name);
                 }
-                self.validate_type_ref(type_ref, 0);
+                self.validate_function_operand(type_ref, func);
             }
             Instruction::DropTyped { src, type_ref } => {
                 self.check_reg(*src, max_reg, &func_name);
-                self.validate_type_ref(type_ref, 0);
+                self.validate_function_operand(type_ref, func);
             }
             Instruction::TypeLayout { dst, type_ref, property: crate::instruction::LayoutProperty::PackedArrayFormat }
                 if self.module.header.version_minor < crate::format::PACKED_ARRAY_FORMAT_VERSION =>
@@ -1087,7 +1091,7 @@ impl<'a> Validator<'a> {
                     offset: instr_start, reason: "packed array format requires VBC 2.79".into(),
                 });
                 self.check_reg(*dst, max_reg, &func_name);
-                self.validate_type_ref(type_ref, 0);
+                self.validate_function_operand(type_ref, func);
             }
             Instruction::LoadT { dst, type_ref }
             | Instruction::TypeResource { dst, type_ref }
@@ -1095,7 +1099,7 @@ impl<'a> Validator<'a> {
             | Instruction::TypeIdentity { dst, type_ref } | Instruction::TypeInspect { dst, type_ref, .. }
             | Instruction::TypeLayout { dst, type_ref, .. } => {
                 self.check_reg(*dst, max_reg, &func_name);
-                self.validate_type_ref(type_ref, 0);
+                self.validate_function_operand(type_ref, func);
             }
             Instruction::TargetHasFeature { dst, feature } => {
                 self.check_reg(*dst, max_reg, &func_name);
