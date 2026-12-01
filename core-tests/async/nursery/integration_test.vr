@@ -7,9 +7,8 @@ mount core.collections.list.List;
 
 @test
 fn integration_nursery_policy_priority_ordering() {
-    // Real services tier: CancelAll is safest, WaitAll gathers all
-    // errors, FailFast leaves orphans.  Verify the canonical
-    // priority/severity ordering used by supervisor selection.
+    // This application ranks immediate sibling cancellation ahead of collecting
+    // every failure or preserving the first failure for the caller.
     fn priority(p: NurseryErrorBehavior) -> Int {
         match p {
             NurseryErrorBehavior.CancelAll => 2,

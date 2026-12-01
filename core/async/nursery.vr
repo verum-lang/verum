@@ -59,10 +59,13 @@ mount core.base.result.{Result, Error};
 mount core.base.protocols.{Describable, ErrorSource};
 mount core.base.error.ErrorProtocol;
 mount collections.List;
-mount sync.atomic.{AtomicBool, AtomicInt, MemoryOrdering};
-mount sync.Mutex;
-mount super.task.{JoinError, JoinHandle};
-mount super.{Future, Poll, Context};
+mount sync.{Mutex, MutexGuard, Send};
+mount super.task.{ChildControl, JoinError, JoinHandle, SetCompletion, spawn_tracked};
+mount super.future.Future;
+mount super.poll.Poll;
+mount super.timer.poll_deadline;
+mount core.time.instant.Instant;
+mount super.waker.Context;
 
 // =============================================================================
 // Error Behavior
@@ -82,8 +85,7 @@ public type NurseryErrorBehavior is
     /// Wait for all tasks to complete even if some fail.
     /// Collects all errors into a `NurseryError.Multiple`.
     WaitAll |
-    /// Return immediately on first error without cancelling other tasks.
-    /// Use with caution - may leave orphaned work.
+    /// Report the first observed error and cancel outstanding producers before returning.
     FailFast;
 
 // =============================================================================
@@ -103,7 +105,7 @@ public type NurseryOptions is {
     timeout: Maybe<Duration>,
 
     /// Maximum number of concurrent tasks.
-    /// Spawn will block if this limit is reached until a task completes.
+    /// `try_spawn` returns `TaskLimitExceeded` while the limit is reached.
     max_tasks: Maybe<Int>,
 
     /// How to handle errors from tasks.
@@ -163,6 +165,8 @@ public type NurseryError is
         /// Number of tasks that completed successfully.
         completed_count: Int,
     } |
+    /// The scope has stopped accepting tasks.
+    Closed |
     /// The nursery was cancelled externally.
     Cancelled |
     /// A task panicked.
@@ -183,6 +187,7 @@ implement Describable for NurseryError {
             },
             NurseryError.Timeout { pending_count, completed_count } =>
                 f"nursery timeout: {pending_count} tasks pending, {completed_count} completed",
+            NurseryError.Closed => "nursery closed",
             NurseryError.Cancelled => "nursery cancelled",
             NurseryError.Panic(msg) => f"nursery task panicked: {msg}",
             NurseryError.TaskLimitExceeded { limit, attempted } =>
@@ -217,6 +222,7 @@ implement Debug for NurseryError {
                 f.write_str(f"NurseryError.Multiple(len={errors.len()})".as_str()),
             NurseryError.Timeout { pending_count, completed_count } =>
                 f.write_str(f"NurseryError.Timeout {{ pending: {pending_count}, completed: {completed_count} }}".as_str()),
+            NurseryError.Closed => f.write_str("NurseryError.Closed"),
             NurseryError.Cancelled => f.write_str("NurseryError.Cancelled"),
             NurseryError.Panic(msg) =>
                 f.write_str(f"NurseryError.Panic({msg})".as_str()),
@@ -230,65 +236,13 @@ implement Debug for NurseryError {
 // Task Handle
 // =============================================================================
 
-/// Handle to a task spawned within a nursery.
-///
-
-/// This handle allows checking the task's status and awaiting its result.
-/// Unlike a regular `JoinHandle`, dropping this handle does NOT cancel the task -
-/// the nursery guarantees all tasks complete.
-public type TaskHandle<T> is {
-    /// The underlying join handle.
-    inner: JoinHandle<T>,
-    /// Task ID for tracking.
-    task_id: Int,
-    /// Whether the task has been awaited.
-    awaited: Bool,
-    /// Shared back-reference so the handle can bump
-    /// `completed_count` and append to `errors` on terminal poll.
-    /// Without this hook the previous TaskHandle.poll observed
-    /// terminal state but never told the nursery, leaving
-    /// `pending_count() = spawned - completed = spawned - 0 = spawned`
-    /// forever — `wait_tasks()` busy-spun on `yield_now()` and
-    /// never exited.
-    nursery: Shared<NurseryState>,
-    /// Idempotency guard: completion bookkeeping fires exactly once
-    /// even if the future is polled-after-Ready (the executor isn't
-    /// guaranteed to drop it on the first Ready return).
-    completed: Bool,
-};
+/// A task's typed result belongs to this handle. A nursery separately observes its retirement.
+public type TaskHandle<T> is { inner: JoinHandle<T>, task_id: Int };
 
 implement<T> TaskHandle<T> {
-    /// Get the task ID.
-    public fn task_id(&self) -> Int {
-        self.task_id
-    }
-
-    /// Check if the task has completed.
-    public fn is_finished(&self) -> Bool {
-        self.inner.is_finished()
-    }
-
-    /// Abort the task.
-    /// This is typically only called by the nursery during cancellation.
-    public fn abort(&self) {
-        self.inner.abort()
-    }
-
-    /// Bump nursery accounting at terminal poll. Idempotent via the
-    /// `completed` flag — multiple Ready observations don't double-
-    /// count.
-    fn record_completion(&mut self, error: Maybe<Heap<Error>>) {
-        if self.completed { return; }
-        self.completed = true;
-        self.nursery.completed_count.fetch_add(1, MemoryOrdering.Release);
-        match error {
-            Maybe.Some(e) => {
-                let mut errs = self.nursery.errors.lock().unwrap_or_else(|p| p.into_inner());
-                errs.push(e);
-            },
-            Maybe.None => {},
-        }
-    }
+    public fn task_id(&self) -> Int { self.task_id }
+    public fn is_finished(&self) -> Bool { self.inner.is_finished() }
+    public fn abort(&self) { self.inner.cancel() }
 }
 
 implement<T> Future for TaskHandle<T> {
@@ -296,43 +250,105 @@ implement<T> Future for TaskHandle<T> {
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Self.Output> {
         match self.inner.poll(cx) {
-            Poll.Ready(Result.Ok(value)) => {
-                self.record_completion(Maybe.None);
-                Poll.Ready(Result.Ok(value))
-            },
-            Poll.Ready(Result.Err(error)) => {
-                let message = f"{error}";
-                self.record_completion(Maybe.Some(Heap.new(Error.new(message.clone()))));
-                let failure = match error {
-                    JoinError.Cancelled => NurseryError.Cancelled,
-                    JoinError.Panicked => NurseryError.Panic(message),
-                };
-                Poll.Ready(Result.Err(failure))
-            },
+            Poll.Ready(Result.Ok(value)) => Poll.Ready(Result.Ok(value)),
+            Poll.Ready(Result.Err(JoinError.Cancelled)) => Poll.Ready(Result.Err(NurseryError.Cancelled)),
+            Poll.Ready(Result.Err(JoinError.Panicked)) => Poll.Ready(Result.Err(NurseryError.Panic("task panicked"))),
             Poll.Pending => Poll.Pending,
         }
     }
 }
 
-// =============================================================================
-// Nursery State
-// =============================================================================
-
-/// Internal state of a nursery.
-type NurseryState is {
-    /// Configuration options.
-    options: NurseryOptions,
-    /// Whether the nursery has been cancelled.
-    cancelled: AtomicBool,
-    /// Number of tasks spawned.
-    spawned_count: AtomicInt,
-    /// Number of tasks completed.
-    completed_count: AtomicInt,
-    /// Task ID counter.
-    next_task_id: AtomicInt,
-    /// Collected errors (for WaitAll behavior).
-    errors: Mutex<List<Heap<Error>>>,
+type Child is { id: Int, control: Shared<ChildControl> };
+type NurseryChildren is {
+    closed: Bool,
+    cancelled: Bool,
+    running: List<Child>,
+    cancellable: List<Child>,
+    spawned: Int,
+    completed: Int,
+    errors: List<Heap<Error>>,
 };
+
+implement NurseryChildren {
+    fn admit(&self, limit: Maybe<Int>) -> Result<(), NurseryError> {
+        if self.cancelled { return Result.Err(NurseryError.Cancelled); }
+        if self.closed { return Result.Err(NurseryError.Closed); }
+        if let Maybe.Some(maximum) = limit {
+            let attempted = self.running.len() + 1;
+            if attempted > maximum { return Result.Err(NurseryError.TaskLimitExceeded { limit: maximum, attempted }); }
+        }
+        Result.Ok(())
+    }
+
+    fn publish(&mut self, id: Int, control: Shared<ChildControl>) -> Int {
+        let number = self.spawned;
+        self.cancellable.push(Child { id, control: control.clone() });
+        self.running.push(Child { id, control });
+        self.spawned = number + 1;
+        number
+    }
+
+    fn next_cancellation(&mut self) -> Maybe<Child> { self.cancellable.pop() }
+
+    fn retire(&mut self, id: Int, cancel_on_error: Bool) -> (Child, Bool) {
+        let mut index = 0;
+        while index < self.running.len() && self.running[index].id != id { index = index + 1; }
+        if index == self.running.len() { panic("retired task is missing from nursery"); }
+        let error = self.running[index].control.get().retired_error();
+        let mut signal = 0;
+        while signal < self.cancellable.len() && self.cancellable[signal].id != id { signal = signal + 1; }
+        if signal < self.cancellable.len() { self.cancellable.remove(signal); }
+        self.completed = self.completed + 1;
+        let failed = error is Maybe.Some(_);
+        if let Maybe.Some(outcome) = error {
+            if cancel_on_error { self.closed = true; self.cancelled = true; }
+            let message = match outcome { JoinError.Cancelled => "task cancelled", JoinError.Panicked => "task panicked" };
+            self.errors.push(Heap.new(Error.new(message)));
+        }
+        (self.running.remove(index), failed)
+    }
+
+    fn can_report(&self, fail_fast: Bool) -> Bool {
+        self.running.is_empty() || (fail_fast && !self.errors.is_empty())
+    }
+
+    fn try_result(&mut self, fail_fast: Bool, collect_all: Bool) -> Maybe<Result<(), NurseryError>> {
+        if !self.can_report(fail_fast) { return Maybe.None; }
+        if self.errors.is_empty() {
+            if self.cancelled { return Maybe.Some(Result.Err(NurseryError.Cancelled)); }
+            return Maybe.Some(Result.Ok(()));
+        }
+        if collect_all {
+            let mut errors: List<Heap<Error>> = List.new();
+            while let Maybe.Some(error) = self.errors.pop_front() { errors.push(error); }
+            return Maybe.Some(Result.Err(NurseryError.Multiple(errors)));
+        }
+        let first = self.errors.remove(0);
+        if self.running.is_empty() { self.errors.clear(); }
+        Maybe.Some(Result.Err(NurseryError.Single(first)))
+    }
+}
+
+type NurseryWait is { nursery: &Nursery, drain: Bool, deadline: Maybe<Instant> };
+
+implement Future for NurseryWait {
+    type Output = Result<(), NurseryError>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Self.Output> {
+        if let Poll.Ready(outcome) = self.nursery.poll_children(cx, self.drain) {
+            return Poll.Ready(outcome);
+        }
+        if let Maybe.Some(deadline) = self.deadline {
+            if poll_deadline(deadline, cx.waker()) is Poll.Ready(()) {
+                return Poll.Ready(Result.Err(self.nursery.timeout_error()));
+            }
+        }
+        Poll.Pending
+    }
+}
+
+fn lock_children(children: &Mutex<NurseryChildren>) -> MutexGuard<NurseryChildren> {
+    children.lock_recover()
+}
 
 // =============================================================================
 // Nursery
@@ -357,9 +373,10 @@ type NurseryState is {
 /// }
 /// // All three tasks are guaranteed to complete (or be cancelled) here
 /// ```
-public type Nursery is {
-    /// Internal state shared with task handles.
-    state: Shared<NurseryState>,
+public type affine Nursery is {
+    options: NurseryOptions,
+    children: Mutex<NurseryChildren>,
+    completion: Shared<SetCompletion>,
 };
 
 implement Nursery {
@@ -370,15 +387,12 @@ implement Nursery {
 
     /// Create a new nursery with specific options.
     public fn with_options(options: NurseryOptions) -> Self {
-        let state = NurseryState {
-            options: options,
-            cancelled: AtomicBool.new(false),
-            spawned_count: AtomicInt.new(0),
-            completed_count: AtomicInt.new(0),
-            next_task_id: AtomicInt.new(0),
-            errors: Mutex.new(List.new()),
+        let children = NurseryChildren {
+            closed: false, cancelled: false, running: List.new(), cancellable: List.new(), spawned: 0, completed: 0, errors: List.new(),
         };
-        Self { state: Shared.new(state) }
+        Nursery {
+            options, children: Mutex.new(children), completion: Shared.new(SetCompletion.new()),
+        }
     }
 
     /// Spawn a task into the nursery.
@@ -386,97 +400,164 @@ implement Nursery {
 
     /// The task will be tracked and the nursery will wait for it to complete.
     /// Returns a `TaskHandle` that can be used to await the result.
-    public fn spawn<T: Send, F: Future<Output = T> + Send>(&mut self, future: F) -> TaskHandle<T> {
-        let task_id = self.state.next_task_id.fetch_add(1, MemoryOrdering.Relaxed);
-        self.state.spawned_count.fetch_add(1, MemoryOrdering.Release);
-
-        let handle = super.task.spawn(future);
-
-        TaskHandle {
-            inner: handle,
-            task_id: task_id,
-            awaited: false,
-            nursery: self.state.clone(),
-            completed: false,
+    public fn spawn<T: Send, F: Future<Output = T> + Send>(&self, future: F) -> TaskHandle<T> {
+        match self.try_spawn<F>(future) {
+            Result.Ok(handle) => handle,
+            Result.Err(error) => panic(error.description()),
         }
     }
 
-    /// Cancel all tasks in the nursery.
+    /// Admit work only while the shared scope is open and below its task limit.
+    public fn try_spawn<F: Future + Send>(&self, future: F) -> Result<TaskHandle<F.Output>, NurseryError>
+    where F.Output: Send
+    {
+        self.reap();
+        // Admission and publication share the lock with closure and retirement. A worker
+        // may queue the completion immediately, but it cannot reap an unregistered task.
+        let mut children = lock_children(&self.children);
+        (*children).admit(self.options.max_tasks)?;
+        let (handle, control) = spawn_tracked(future, &self.completion);
+        let number = (*children).publish(handle.id().as_int(), control);
+        Result.Ok(TaskHandle { inner: handle, task_id: number })
+    }
+
+    fn close(&self) {
+        let mut children = lock_children(&self.children);
+        children.closed = true;
+    }
+
+    /// Close admission and request cancellation of all live tasks.
     public fn cancel(&self) {
-        self.state.cancelled.store(true, MemoryOrdering.Release)
-    }
-
-    /// Check if the nursery has been cancelled.
-    public fn is_cancelled(&self) -> Bool {
-        self.state.cancelled.load(MemoryOrdering.Acquire)
-    }
-
-    /// Get the number of tasks currently pending.
-    public fn pending_count(&self) -> Int {
-        let spawned = self.state.spawned_count.load(MemoryOrdering.Acquire);
-        let completed = self.state.completed_count.load(MemoryOrdering.Acquire);
-        Int.max(0, spawned - completed)
-    }
-
-    /// Get the number of tasks spawned.
-    public fn spawned_count(&self) -> Int {
-        self.state.spawned_count.load(MemoryOrdering.Acquire)
-    }
-
-    /// Get the number of tasks completed.
-    public fn completed_count(&self) -> Int {
-        self.state.completed_count.load(MemoryOrdering.Acquire)
-    }
-
-    /// Wait for all tasks to complete.
-    ///
-
-    /// Returns `Result.Ok(())` if all tasks completed successfully, or
-    /// `Result.Err(NurseryError)` if any task failed (depending on error behavior).
-    public async fn wait_all(&mut self) -> Result<(), NurseryError> {
-        let timeout = self.state.options.timeout;
-        let behavior = self.state.options.on_error;
-
-        // Wait for all tasks with optional timeout
-        match timeout {
-            Maybe.Some(duration) => {
-                match super.select.timeout(duration, self.wait_tasks()).await {
-                    Result.Ok(result) => result,
-                    Result.Err(_) => Result.Err(NurseryError.Timeout {
-                        pending_count: self.pending_count(),
-                        completed_count: self.completed_count(),
-                    }),
-                }
-            },
-            Maybe.None => self.wait_tasks().await,
+        {
+            let mut children = lock_children(&self.children);
+            children.closed = true;
+            children.cancelled = true;
         }
+        self.cancel_children();
     }
 
-    /// Internal: wait for all tasks without timeout.
-    async fn wait_tasks(&self) -> Result<(), NurseryError> {
-        // Poll until all tasks complete
-        while self.pending_count() > 0 {
-            super.select.yield_now().await
-        }
-
-        // Check for collected errors
-        let errors = self.state.errors.lock().take();
-        if errors.is_empty() {
-            Result.Ok(())
-        } else {
-            match self.state.options.on_error {
-                NurseryErrorBehavior.WaitAll =>
-                    Result.Err(NurseryError.Multiple(errors)),
-                _ => {
-                    // CancelAll or FailFast - return first error
-                    match errors.first() {
-                        Maybe.Some(e) => Result.Err(NurseryError.Single(e.clone())),
-                        Maybe.None => Result.Ok(()),
-                    }
-                }
+    fn cancel_children(&self) {
+        loop {
+            let signal: Maybe<Child> = {
+                let mut children: MutexGuard<NurseryChildren> = lock_children(&self.children);
+                (*children).next_cancellation()
+            };
+            match &signal {
+                Maybe.Some(child) => child.control.get().request_stop(),
+                Maybe.None => return,
             }
         }
     }
+
+    public fn is_cancelled(&self) -> Bool {
+        let children = lock_children(&self.children);
+        children.cancelled
+    }
+
+    public fn pending_count(&self) -> Int {
+        self.reap();
+        let children = lock_children(&self.children);
+        children.running.len()
+    }
+
+    public fn spawned_count(&self) -> Int {
+        let children = lock_children(&self.children);
+        children.spawned
+    }
+
+    public fn completed_count(&self) -> Int {
+        self.reap();
+        let children = lock_children(&self.children);
+        children.completed
+    }
+
+    fn reap(&self) {
+        while let Maybe.Some(id) = self.completion.get().take_retired() { self.retire(id); }
+    }
+
+    fn retire(&self, id: Int) {
+        let completion = self.completion.clone();
+        let cancel_on_error = self.options.on_error is NurseryErrorBehavior.CancelAll;
+        // Destruction of the owned scheduler notification happens after unlocking.
+        let (retired, failed) = {
+            let mut children: MutexGuard<NurseryChildren> = lock_children(&self.children);
+            (*children).retire(id, cancel_on_error)
+        };
+        drop(retired);
+        completion.get().wake_waiter();
+        if failed && cancel_on_error { self.cancel_children(); }
+    }
+
+    fn poll_children(&self, cx: &Context, drain: Bool) -> Poll<Result<(), NurseryError>> {
+        let completion = self.completion.clone();
+        let fail_fast = !drain && self.options.on_error is NurseryErrorBehavior.FailFast;
+        let collect_all = self.options.on_error is NurseryErrorBehavior.WaitAll;
+        loop {
+            self.reap();
+            {
+                let mut children: MutexGuard<NurseryChildren> = lock_children(&self.children);
+                if let Maybe.Some(result) = (*children).try_result(fail_fast, collect_all) {
+                    return Poll.Ready(result);
+                }
+            }
+            // Retirement queues the identifier and wakes the registered waiter under one protocol.
+            match completion.get().poll(cx) {
+                Maybe.Some(id) => self.retire(id),
+                Maybe.None => {
+                    // A concurrent count() can have taken an ID before it updated the ledger.
+                    // Register first, check again, and let every retiring observer wake this waiter.
+                    let children = lock_children(&self.children);
+                    if (*children).can_report(fail_fast) { continue; }
+                    return Poll.Pending;
+                },
+            }
+        }
+    }
+
+    /// Seal admission before waiting. A shared scoped capability cannot start another waiter.
+    public async fn wait_all(&mut self) -> Result<(), NurseryError> { self.wait_scope().await }
+
+    async fn wait_scope(&self) -> Result<(), NurseryError> {
+        self.close();
+        let deadline: Maybe<Instant> = match self.options.timeout {
+            Maybe.Some(duration) => Maybe.Some(Instant.now() + duration),
+            Maybe.None => Maybe.None,
+        };
+        let waiter = NurseryWait { nursery: self, drain: false, deadline };
+        let outcome: Result<(), NurseryError> = waiter.await;
+        if outcome is Result.Err(_) {
+            self.cancel();
+            // Errors and timeout retain their original observation, but no live producer leaves the scope.
+            let remaining = NurseryWait { nursery: self, drain: true, deadline: Maybe.None };
+            let _ = remaining.await;
+        }
+        outcome
+    }
+
+    fn timeout_error(&self) -> NurseryError {
+        self.reap();
+        let children = lock_children(&self.children);
+        NurseryError.Timeout { pending_count: children.running.len(), completed_count: children.completed }
+    }
+
+    fn close_on_exit(&self) {
+        {
+            let mut children = lock_children(&self.children);
+            children.closed = true;
+            if children.running.is_empty() { return; }
+            children.cancelled = true;
+        }
+        self.cancel_children();
+    }
+}
+
+implement Drop for Nursery {
+    fn drop(&mut self) { self.close_on_exit(); }
+}
+
+type affine NurseryExit is { scope: Shared<Nursery> };
+implement Drop for NurseryExit {
+    fn drop(&mut self) { self.scope.get().close_on_exit(); }
 }
 
 // =============================================================================
@@ -494,21 +575,24 @@ implement Nursery {
 ///
 
 /// ```verum
-/// let results = with_nursery(NurseryOptions.default()) { |n|
-///  let h1 = n.spawn(async { compute_a() });
-///  let h2 = n.spawn(async { compute_b() });
-///  (h1.await?, h2.await?)
-/// }.await?;
+/// let closed = with_nursery(NurseryOptions.new(), |scope| scope).await?;
+/// assert_eq(closed.get().pending_count(), 0);
 /// ```
-public async fn with_nursery<T, F: fn(&mut Nursery) -> T>(options: NurseryOptions, f: F) -> Result<T, NurseryError> {
-    let mut nursery = Nursery.with_options(options);
-    let result = f(&mut nursery);
-    nursery.wait_all().await?;
-    Result.Ok(result)
+public async fn with_nursery<T, F: fn(Shared<Nursery>) -> T>(options: NurseryOptions, f: F) -> Result<T, NurseryError> {
+    let nursery = Shared.new(Nursery.with_options(options));
+    let cleanup = NurseryExit { scope: nursery.clone() };
+    // The callback owns its authority. Every copy shares the admission lock with the final drain.
+    let scoped: Result<T, NurseryError> = try { Result.Ok(f(nursery.clone())) } recover |_| {
+        nursery.get().cancel();
+        Result.Err(NurseryError.Panic("nursery callback panicked"))
+    };
+    let drained: Result<(), NurseryError> = nursery.get().wait_scope().await;
+    if scoped is Result.Ok(_) { drained?; }
+    scoped
 }
 
 /// Run a closure with a nursery that has a timeout.
-public async fn with_nursery_timeout<T, F: fn(&mut Nursery) -> T>(duration: Duration, f: F) -> Result<T, NurseryError> {
+public async fn with_nursery_timeout<T, F: fn(Shared<Nursery>) -> T>(duration: Duration, f: F) -> Result<T, NurseryError> {
     with_nursery(NurseryOptions.new().with_timeout(duration), f).await
 }
 

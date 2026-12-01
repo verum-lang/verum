@@ -1765,6 +1765,13 @@ implement AsyncRuntime {
     public(in super) fn spawn_joined<F: Future + Send>(&self, future: F, completion: Maybe<&Shared<SetCompletion>>) -> JoinHandle<F.Output>
     where F.Output: Send
     {
+        let (handle, _) = self.submit(future, completion, false);
+        handle
+    }
+
+    public(in super) fn submit<F: Future + Send>(&self, future: F, completion: Maybe<&Shared<SetCompletion>>, observe: Bool) -> (JoinHandle<F.Output>, Maybe<Shared<ChildControl>>)
+    where F.Output: Send
+    {
         // Publish the entry before shutdown may close admission and drain.
         let admission = self.queues.admission.lock().unwrap_or_else(|p| p.into_inner());
         if self.shutdown.load(MemoryOrdering.Acquire) {
@@ -1782,7 +1789,11 @@ implement AsyncRuntime {
         let task_id = id.as_int();
         let scheduler = create_runtime_waker(task_id, self);
         let waker = scheduler.clone();
-        let task: Shared<Task<F.Output>> = Shared.new(Task.new(id, scheduler));
+        let (observer, control) = if observe {
+            let child = Shared.new(ChildControl.new(create_runtime_waker(task_id, self)));
+            (Maybe.Some(child.clone()), Maybe.Some(child))
+        } else { (Maybe.None, Maybe.None) };
+        let task: Shared<Task<F.Output>> = Shared.new(Task.new_observed(id, scheduler, observer));
         let state = Heap.new(JoinedTask { future: Maybe.Some(future), task: task.clone() });
         let state_ptr = state.into_raw() as &unsafe mut Byte;
         // The two callbacks consume the same instantiated state type. Only
@@ -1874,7 +1885,7 @@ implement AsyncRuntime {
             }
         }
 
-        JoinHandle.new(task)
+        (JoinHandle.new(task), control)
     }
 
     /// Block on a future until it completes.

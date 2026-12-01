@@ -40,7 +40,9 @@ mount core.sync.mutex.PoisonError;
 // Cancellation is a request until the scheduler has destroyed the future and
 // any result it produced concurrently. The mutex also owns the join waiter.
 type TaskOutcome<T> is Pending | CancelRequested | Ready(Result<T, JoinError>) | Consumed(Bool);
-type TaskCompletion<T> is { outcome: TaskOutcome<T>, waiter: Maybe<Waker> };
+type TaskCompletion<T> is {
+    outcome: TaskOutcome<T>, waiter: Maybe<Waker>, observer: Maybe<Shared<ChildControl>>,
+};
 
 implement<T> TaskOutcome<T> {
     fn into_ready_result(self) -> Result<T, JoinError> {
@@ -172,7 +174,11 @@ fn request_task_cancel<T>(cell: &Mutex<TaskCompletion<T>>) -> Bool {
 
 implement<T> Task<T> {
     public(in super) fn new(id: TaskId, scheduler: Waker) -> Task<T> {
-        let completion: TaskCompletion<T> = TaskCompletion { outcome: TaskOutcome.Pending, waiter: Maybe.None };
+        Task.new_observed(id, scheduler, Maybe.None)
+    }
+
+    public(in super) fn new_observed(id: TaskId, scheduler: Waker, observer: Maybe<Shared<ChildControl>>) -> Task<T> {
+        let completion: TaskCompletion<T> = TaskCompletion { outcome: TaskOutcome.Pending, waiter: Maybe.None, observer };
         Task { id, scheduler, completion: Mutex.new(completion) }
     }
 
@@ -198,7 +204,9 @@ implement<T> Task<T> {
 
     public(in super) fn cancellation_requested(&self) -> Bool {
         let state = lock_completion(&self.completion);
-        state.outcome is TaskOutcome.CancelRequested
+        if state.outcome is TaskOutcome.CancelRequested { return true; }
+        if let Maybe.Some(observer) = &state.observer { return observer.get().stopping(); }
+        false
     }
 
     // A refused success retains its payload for destruction outside the lock.
@@ -206,6 +214,10 @@ implement<T> Task<T> {
     public(in super) fn try_complete(&self, value: T) -> Result<(), T> {
         let waiter: Maybe<Waker> = {
             let mut state: MutexGuard<TaskCompletion<T>> = lock_completion(&self.completion);
+            if state.outcome is TaskOutcome.CancelRequested { return Result.Err(value); }
+            if let Maybe.Some(observer) = &state.observer {
+                if !observer.get().claim_success() { return Result.Err(value); }
+            }
             let published: Result<(), T> = state.outcome.publish(value);
             if published is Result.Err(_) { return published; }
             state.waiter.take()
@@ -217,6 +229,7 @@ implement<T> Task<T> {
     public(in super) fn fail(&self, error: JoinError) {
         let waiter: Maybe<Waker> = {
             let mut state: MutexGuard<TaskCompletion<T>> = lock_completion(&self.completion);
+            if let Maybe.Some(observer) = &state.observer { observer.get().record_failure(error); }
             state.outcome.fail(error);
             state.waiter.take()
         };
@@ -330,6 +343,53 @@ implement PartialEq for JoinError {
 }
 
 implement Eq for JoinError {}
+
+// A nursery stores only scheduling authority and terminal status. Typed output remains with Task<T>.
+type ChildPhase is Running | Stopping | Finished(Maybe<JoinError>);
+public(in super) type ChildControl is { scheduler: Waker, phase: Mutex<ChildPhase> };
+
+implement ChildControl {
+    public(in super) fn new(scheduler: Waker) -> ChildControl {
+        ChildControl { scheduler, phase: Mutex.new(ChildPhase.Running) }
+    }
+
+    public(in super) fn request_stop(&self) {
+        {
+            let mut phase = self.phase.lock_recover();
+            if !(*phase is ChildPhase.Running) { return; }
+            *phase = ChildPhase.Stopping;
+        }
+        self.scheduler.wake_by_ref();
+    }
+
+    fn stopping(&self) -> Bool {
+        let phase = self.phase.lock_recover();
+        *phase is ChildPhase.Stopping
+    }
+
+    fn claim_success(&self) -> Bool {
+        let mut phase = self.phase.lock_recover();
+        if *phase is ChildPhase.Stopping { return false; }
+        if !(*phase is ChildPhase.Running) { panic("task completed twice"); }
+        *phase = ChildPhase.Finished(Maybe.None);
+        true
+    }
+
+    fn record_failure(&self, error: JoinError) {
+        let mut phase = self.phase.lock_recover();
+        *phase = ChildPhase.Finished(Maybe.Some(error));
+    }
+
+    public(in super) fn retired_error(&self) -> Maybe<JoinError> {
+        let phase = self.phase.lock_recover();
+        match &*phase {
+            ChildPhase.Finished(Maybe.Some(JoinError.Cancelled)) => Maybe.Some(JoinError.Cancelled),
+            ChildPhase.Finished(Maybe.Some(JoinError.Panicked)) => Maybe.Some(JoinError.Panicked),
+            ChildPhase.Finished(Maybe.None) => Maybe.None,
+            _ => panic("task retired before publishing its outcome"),
+        }
+    }
+}
 
 // =============================================================================
 // Spawn Functions
@@ -473,7 +533,7 @@ type RetiredTasks is { ids: List<Int>, waiter: Maybe<Waker> };
 public(in super) type SetCompletion is { state: Mutex<RetiredTasks> };
 
 implement SetCompletion {
-    fn new() -> SetCompletion {
+    public(in super) fn new() -> SetCompletion {
         SetCompletion { state: Mutex.new(RetiredTasks { ids: List.new(), waiter: Maybe.None }) }
     }
 
@@ -486,7 +546,20 @@ implement SetCompletion {
         if let Maybe.Some(waker) = &waiter { waker.wake_by_ref(); }
     }
 
-    fn poll(&self, cx: &mut Context) -> Maybe<Int> {
+    public(in super) fn wake_waiter(&self) {
+        let waiter: Maybe<Waker> = {
+            let mut state = self.state.lock_recover();
+            state.waiter.take()
+        };
+        if let Maybe.Some(waker) = &waiter { waker.wake_by_ref(); }
+    }
+
+    public(in super) fn take_retired(&self) -> Maybe<Int> {
+        let mut state: MutexGuard<RetiredTasks> = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.ids.pop_front()
+    }
+
+    public(in super) fn poll(&self, cx: &Context) -> Maybe<Int> {
         let waiter = cx.waker().clone();
         let mut ready: Maybe<Int> = Maybe.None;
         let old: Maybe<Waker> = {
@@ -519,9 +592,16 @@ implement<T> SetMember<T> {
             Result.Ok(state) => state,
             Result.Err(poison) => poison.into_inner(),
         };
-        let TaskCompletion { outcome, waiter } = state;
+        let TaskCompletion { outcome, waiter, observer } = state;
         Poll.Ready(outcome.into_ready_result())
     }
+}
+
+public(in super) fn spawn_tracked<F: Future + Send>(future: F, completion: &Shared<SetCompletion>) -> (JoinHandle<F.Output>, Shared<ChildControl>)
+where F.Output: Send
+{
+    let (handle, control) = active_runtime().submit(future, Maybe.Some(completion), true);
+    (handle, control.expect("nursery submission has no observer"))
 }
 
 fn spawn_set_member<F: Future<Output = T> + Send, T: Send>(future: F, completion: &Shared<SetCompletion>) -> SetMember<T> {
