@@ -1,0 +1,28 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E427
+// @tags: verification, protocol, purity
+
+module impure_verdict;
+mount core.verify.coherence.{CoherenceVerdict, CoherenceCert};
+mount core.action.articulation.Articulation;
+mount core.action.enactments.Enactment;
+
+type Witness is {
+    art: Articulation,
+    enactment: Enactment,
+    round_trip: Bool,
+    decidable: Bool,
+};
+
+implement CoherenceCert for Witness {
+    fn theorem_identifier(&self) -> Text { "custom" }
+    fn articulation_witness(&self) -> &Articulation { &self.art }
+    fn enactment_witness(&self) -> &Enactment { &self.enactment }
+    pure fn is_round_trip_id(&self) -> Bool { self.round_trip }
+    fn verdict(&self) -> CoherenceVerdict {
+        print("observed");
+        if self.decidable { CoherenceVerdict.Decidable }
+        else { CoherenceVerdict.SemiDecidable { bound: "finite search" } }
+    }
+}
