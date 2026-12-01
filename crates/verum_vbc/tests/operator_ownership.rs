@@ -120,6 +120,53 @@ fn fresh_operator_operands_transfer_without_extra_copies() {
 }
 
 #[test]
+fn a_generic_operator_uses_both_evaluated_operands_for_its_method_witnesses() {
+    run(r#"
+        type Cell<T> is { value: T };
+        type Mark is { n: Int };
+        static mut SEQUENCE: Int = 0;
+        implement<T> Mul for Cell<T> {
+            type Output = Self;
+            fn mul(self, rhs: Self) -> Self {
+                let selected: T = rhs.value;
+                Cell { value: selected }
+            }
+        }
+        fn step<T>(n: Int, value: T) -> Cell<T> {
+            unsafe { SEQUENCE = SEQUENCE * 10 + n; }
+            Cell { value }
+        }
+        fn probe() -> Int {
+            let a = step(1, Mark { n: 14 });
+            let b = step(2, Mark { n: 73 });
+            let named = a * b;
+            let direct = a.mul(b);
+            let effectful = step(3, 5) * step(4, 73);
+            if named.value.n == 73 && direct.value.n == 73 && effectful.value == 73
+                && unsafe { SEQUENCE == 1234 } { 73 } else { 0 }
+        }
+    "#);
+}
+
+#[test]
+fn a_generic_operator_requires_both_operands_to_match_its_declaration() {
+    let source = r#"
+        type Cell<T> is { value: T };
+        type Weight is { n: Int };
+        type Volume is { n: Int };
+        implement<T> Mul for Cell<T> {
+            type Output = Self;
+            fn mul(self, rhs: Self) -> Self { rhs }
+        }
+        fn invalid(lhs: Cell<Weight>, rhs: Cell<Volume>) -> Cell<Weight> { lhs * rhs }
+    "#;
+    for unit in [false, true] {
+        let error = compile(source, unit).expect_err("distinct component declarations must refuse");
+        assert!(error.to_string().contains("source argument evidence"), "{error}");
+    }
+}
+
+#[test]
 fn nested_operator_results_transfer_to_the_next_selected_call() {
     run(r#"
         fn probe() -> Int {
