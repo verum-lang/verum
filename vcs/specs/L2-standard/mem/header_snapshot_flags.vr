@@ -1,0 +1,18 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @description: Each diagnostic snapshot owns the allocation flags observed at capture.
+
+mount core.mem.diagnostics.MemHeaderView;
+mount core.mem.header.{AllocationHeader, FLAG_PINNED, FLAG_SHARED};
+
+fn main() {
+    let mut allocation = AllocationHeader.new(37, 8, 41, 1);
+    let initial = MemHeaderView.from_header(&allocation);
+    allocation.set_flag(FLAG_PINNED | FLAG_SHARED);
+    let observed = MemHeaderView.from_header(&allocation);
+    allocation.clear_flag(FLAG_SHARED);
+    assert(initial.flags() == 0);
+    assert(observed.flags() == (FLAG_PINNED | FLAG_SHARED));
+    assert(MemHeaderView.from_header(&allocation).flags() == FLAG_PINNED);
+}

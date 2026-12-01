@@ -65,6 +65,7 @@ mount core.intrinsics.atomic.{ORDERING_RELAXED, ORDERING_ACQUIRE, ORDERING_RELEA
     lifecycle: Lifecycle.Definition
 )
 module core.mem.header;
+mount super.epoch.notify_generation_wraparound;
 mount super.capability.{CAP_READ, CAP_WRITE, CAP_OWNED};
 
 // Import intrinsics as functions (from submodules directly for reliable resolution)
@@ -418,7 +419,7 @@ implement AllocationHeader {
                 );
                 if ok { break; }
             }
-            super.epoch.GLOBAL_EPOCH.on_wraparound();
+            notify_generation_wraparound();
         }
 
         // Emit audit event after the revoke is fully committed. The
@@ -518,7 +519,7 @@ implement AllocationHeader {
             }
 
             // Notify epoch manager.
-            super.epoch.GLOBAL_EPOCH.on_wraparound();
+            notify_generation_wraparound();
         }
 
         // Audit-log the generation bump. Note: `old_gen` is the value
@@ -843,6 +844,10 @@ implement AllocationHeader {
     public fn clear_flag(&mut self, flag: UInt32) {
         self.flags = self.flags & !flag;
     }
+
+    /// Flags captured by a diagnostic snapshot while this header is borrowed.
+    @inline
+    public(in core.mem) fn load_flags(&self) -> UInt32 { self.flags }
 
     /// Get allocation size.
     @inline

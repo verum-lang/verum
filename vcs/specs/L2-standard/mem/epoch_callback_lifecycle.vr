@@ -1,0 +1,16 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @description: The global epoch and its callbacks observe the same generation changes.
+
+mount core.mem.epoch.{register_epoch_callback, unregister_epoch_callback, current_epoch, wraparound_count, increment_epoch_for_tests, reset_for_tests};
+static mut LAST_SEEN: UInt64 = 0;
+fn observe(value: UInt64) { unsafe { LAST_SEEN = value; } }
+fn main() {
+    reset_for_tests();
+    let id = register_epoch_callback(observe);
+    assert(increment_epoch_for_tests() == 1 && current_epoch() == 1 && wraparound_count() == 1);
+    assert(unsafe { LAST_SEEN } == 1);
+    assert(unregister_epoch_callback(id) && !unregister_epoch_callback(id));
+    assert(increment_epoch_for_tests() == 2 && unsafe { LAST_SEEN } == 1);
+}

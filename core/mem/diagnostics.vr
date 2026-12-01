@@ -100,6 +100,10 @@ implement MemHeaderView {
     @inline
     public fn generation(&self) -> UInt32 { self.generation }
 
+    /// Allocation flags at the time of this snapshot.
+    @inline
+    public fn flags(&self) -> UInt32 { self.flags }
+
     /// Capture a snapshot of a header.
     ///
 
@@ -132,7 +136,7 @@ implement MemHeaderView {
             size:         header.get_size(),
             alignment:    header.get_alignment(),
             type_id:      header.get_type_id(),
-            flags:        header.flags,
+            flags:        header.load_flags(),
             ref_count:    header.load_ref_count(),
         }
     }
