@@ -88,6 +88,8 @@
 )
 module core.security.ecc.ed25519;
 
+mount core.random.secure.fill_secure_array;
+
 // =============================================================================
 // Sizes
 // =============================================================================
@@ -176,7 +178,7 @@ implement Ed25519 {
     /// ```
     public fn generate_seed() -> Ed25519Seed {
         let mut s: [Byte; 32] = [0; 32];
-        fill_random(&mut s);
+        fill_secure_array(&mut s);
         s
     }
 
@@ -279,20 +281,4 @@ public fn verify(
     signature: &Ed25519Signature,
 ) -> Result<(), Ed25519Error> {
     Ed25519.verify(pubkey, message, signature)
-}
-
-// =============================================================================
-// Internal RNG binding
-// =============================================================================
-
-fn fill_random(buf: &mut [Byte; 32]) {
-    // Route through the canonical CSPRNG helper (random_u64-backed).
-    // The historical `verum.rng.fill_secure` intrinsic name was never
-    // registered — an unregistered name lowers to a silent nil.
-    let mut tmp: List<Byte> = List.with_capacity(32);
-    let mut i = 0;
-    while i < 32 { tmp.push(0); i = i + 1; }
-    core.random.secure.fill_secure(&mut tmp);
-    i = 0;
-    while i < 32 { buf[i] = tmp[i]; i = i + 1; }
 }

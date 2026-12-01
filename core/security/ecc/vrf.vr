@@ -96,7 +96,8 @@
     lifecycle: Lifecycle.Definition
 )
 module core.security.ecc.vrf;
-mount core.security.ecc.ed25519.{Ed25519Seed, Ed25519PublicKey, fill_random};
+mount core.security.ecc.ed25519.{Ed25519Seed, Ed25519PublicKey};
+mount core.random.secure.fill_secure_array;
 
 // =============================================================================
 // Sizes (RFC 9381 §5.5)
@@ -188,7 +189,7 @@ implement Ecvrf {
     /// the matching VRF/Ed25519 public key.
     public fn generate_secret_key() -> VrfSecretKey {
         let mut sk: [Byte; 32] = [0; 32];
-        fill_random(&mut sk);
+        fill_secure_array(&mut sk);
         sk
     }
 
