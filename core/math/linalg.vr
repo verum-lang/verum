@@ -691,39 +691,23 @@ public fn gemv<T: StarRing>(
     beta: T,
     y: &mut Vector<T>,
 ) {
-    let (m, n) = match trans {
+    let (output_len, input_len) = match trans {
         Transpose.NoTrans => (a.rows, a.cols),
         _ => (a.cols, a.rows),
     };
-    assert(n == x.len() && m == y.len(), "dimension mismatch");
+    assert(input_len == x.len() && output_len == y.len(), "dimension mismatch");
 
-    // y := β*y
-    scal(beta, y);
-
-    // y := y + α*op(A)*x
-    match trans {
-        Transpose.NoTrans => {
-            for i in 0..m {
-                let mut sum = T.zero();
-                for j in 0..n {
-                    sum = a.get(i, j).mul_add(x.get(j), sum);
-                }
-                y.set(i, y.get(i) + alpha * sum);
-            }
+    for i in 0..output_len {
+        let mut sum = T.zero();
+        for j in 0..input_len {
+            let entry = match trans {
+                Transpose.NoTrans => a.get(i, j),
+                Transpose.Trans => a.get(j, i),
+                Transpose.ConjTrans => a.get(j, i).conj(),
+            };
+            sum = entry.mul_add(x.get(j), sum);
         }
-        Transpose.Trans | Transpose.ConjTrans => {
-            for j in 0..n {
-                let mut sum = T.zero();
-                for i in 0..m {
-                    let a_val = match trans {
-                        Transpose.ConjTrans => a.get(j, i).conj(),
-                        _ => a.get(j, i),
-                    };
-                    sum = a_val.mul_add(x.get(i), sum);
-                }
-                y.set(j, y.get(j) + alpha * sum);
-            }
-        }
+        y.set(i, alpha * sum + beta * y.get(i));
     }
 }
 
