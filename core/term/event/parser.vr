@@ -96,6 +96,16 @@ implement InputParser {
         self.pending_events.pop_front()
     }
 
+    pub(in core.term.event) fn awaiting_escape(&self) -> Bool {
+        self.state is ParserState.EscapeStart
+    }
+
+    pub(in core.term.event) fn finish_escape(&mut self) -> Maybe<Event> {
+        if !self.awaiting_escape() { return Maybe.None; }
+        self.state = ParserState.Ground;
+        Maybe.Some(Event.Key(KeyEvent.press(KeyCode.Escape)))
+    }
+
     /// Check if there are pending events.
     public fn has_pending(&self) -> Bool {
         self.pending_events.len() > 0

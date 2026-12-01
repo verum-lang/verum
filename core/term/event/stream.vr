@@ -25,23 +25,15 @@
 module core.term.event.stream;
 
 mount core.io.{IoResult, StreamError, IoErrorKind};
-mount core.time.Duration;
+mount core.time.duration.Duration;
+mount core.time.instant.Instant;
 mount super.types.Event;
 mount super.parser.InputParser;
-mount super.source.{poll_read, blocking_read};
-@cfg(any(target_os = "linux", target_os = "macos"))
-mount super.source.try_read_input;
-mount super.super.raw.{RawTerminal, TerminalSize};
-@cfg(target_os = "windows")
-mount core.async.select.yield_now;
-@cfg(any(target_os = "linux", target_os = "macos"))
 mount core.async.stream.{Stream, StreamNext};
-@cfg(any(target_os = "linux", target_os = "macos"))
 mount core.async.poll.Poll;
-@cfg(any(target_os = "linux", target_os = "macos"))
 mount core.async.waker.Context;
 mount core.async.async_iterator.AsyncIterator;
-mount core.sys.FileDesc;
+mount core.sys.common.FileDesc;
 
 // =============================================================================
 // EventStream — synchronous event stream
@@ -54,6 +46,8 @@ mount core.sys.FileDesc;
 /// EventStream type field and the constructor's init slot cannot
 /// drift on each other.
 const EVENT_READ_BUF_SIZE: Int = 1024;
+// ESC can introduce an Alt key or a terminal control sequence.
+const ESCAPE_WAIT_MS: Int = 30;
 
 /// Synchronous terminal event stream.
 /// Wraps an InputParser and reads from a terminal file descriptor.
@@ -70,6 +64,7 @@ const EVENT_READ_BUF_SIZE: Int = 1024;
 ///  }
 public type EventStream is {
     parser: InputParser,
+    escape_started: Maybe<Instant>,
     fd: FileDesc,
     read_buf: [Byte; EVENT_READ_BUF_SIZE],
 };
@@ -80,6 +75,7 @@ implement EventStream {
     public fn new(fd: FileDesc) -> EventStream {
         EventStream {
             parser: InputParser.new(),
+            escape_started: Maybe.None,
             fd: fd,
             read_buf: [0; EVENT_READ_BUF_SIZE],
         }
@@ -94,36 +90,61 @@ implement EventStream {
     /// Returns the next event if one is available within the timeout,
     /// or Maybe.None if the timeout expires.
     public fn poll(&mut self, timeout: Duration) -> Maybe<Event> {
-        // First check already-parsed events
-        if let Maybe.Some(event) = self.parser.next_event() {
-            return Maybe.Some(event);
-        }
-
-        // Read from terminal with timeout
-        let n = poll_read(self.fd, &mut self.read_buf, timeout);
-        if n > 0 {
-            self.parser.feed(&self.read_buf[0..n]);
-            self.parser.next_event()
-        } else {
-            Maybe.None
+        match self.poll_result(timeout) {
+            Result.Ok(event) => event,
+            Result.Err(_) => Maybe.None,
         }
     }
 
-    /// Blocking read for the next event.
-    /// Blocks until at least one event is available.
+    /// Poll for one decoded event. EOF and I/O errors are returned to the caller.
+    public fn poll_result(&mut self, timeout: Duration) -> IoResult<Maybe<Event>> {
+        if let Maybe.Some(event) = self.parser.next_event() { return Result.Ok(Maybe.Some(event)); }
+        let started = Instant.now();
+        let finite = timeout.as_nanos() >= 0;
+        let mut remaining = timeout;
+        loop {
+            let mut wait = remaining;
+            if let Maybe.Some(since) = self.escape_started {
+                let interbyte = Duration.from_millis(ESCAPE_WAIT_MS).saturating_sub(since.elapsed());
+                if interbyte.as_nanos() <= 0 {
+                    self.escape_started = Maybe.None;
+                    return Result.Ok(self.parser.finish_escape());
+                }
+                if !finite || interbyte < wait { wait = interbyte; }
+            }
+            match core.term.raw.read_with_timeout(self.fd, &mut self.read_buf, wait)? {
+                Maybe.None => {
+                    if let Maybe.Some(since) = self.escape_started {
+                        if since.elapsed() >= Duration.from_millis(ESCAPE_WAIT_MS) {
+                            self.escape_started = Maybe.None;
+                            return Result.Ok(self.parser.finish_escape());
+                        }
+                    }
+                },
+                Maybe.Some(0) => {
+                    self.escape_started = Maybe.None;
+                    if let Maybe.Some(event) = self.parser.finish_escape() { return Result.Ok(Maybe.Some(event)); }
+                    return Result.Err(StreamError.new(IoErrorKind.UnexpectedEof));
+                },
+                Maybe.Some(count) => {
+                    self.parser.feed(&self.read_buf[0..count]);
+                    self.escape_started = if self.parser.awaiting_escape() { Maybe.Some(Instant.now()) } else { Maybe.None };
+                    if let Maybe.Some(event) = self.parser.next_event() { return Result.Ok(Maybe.Some(event)); }
+                },
+            }
+            if finite {
+                remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.as_nanos() <= 0 { return Result.Ok(Maybe.None); }
+            }
+        }
+    }
+
+    /// Wait for a complete event. A lone Escape is returned after its inter-byte timeout.
     public fn read(&mut self) -> IoResult<Event> {
         loop {
-            // Check already-parsed events first
-            if let Maybe.Some(event) = self.parser.next_event() {
+            if let Maybe.Some(event) = self.poll_result(Duration.from_millis(-1))? {
                 return Result.Ok(event);
             }
-
-            // Blocking read from the terminal
-            let n = blocking_read(self.fd, &mut self.read_buf)?;
-            if n == 0 {
-                return Result.Err(StreamError.new(IoErrorKind.UnexpectedEof));
-            }
-            self.parser.feed(&self.read_buf[0..n]);
         }
     }
 
@@ -145,6 +166,7 @@ implement EventStream {
     /// Reset the parser state (discard any partial sequences).
     public fn reset(&mut self) {
         self.parser.reset();
+        self.escape_started = Maybe.None;
     }
 }
 
@@ -177,7 +199,6 @@ implement AsyncEventStream {
     }
 
     /// Wait for the next event in a selectable future. Dropping it leaves queued events intact.
-    @cfg(any(target_os = "linux", target_os = "macos"))
     public fn next_event(&mut self) -> StreamNext<AsyncEventStream> {
         StreamNext.new(self)
     }
@@ -191,65 +212,20 @@ implement AsyncEventStream {
 implement AsyncIterator for AsyncEventStream {
     type Item = Event;
 
-    async fn next(&mut self) -> Maybe<Event> {
-        @cfg(any(target_os = "linux", target_os = "macos"))
-        { return self.next_event().await; }
-        @cfg(target_os = "windows")
-        loop {
-            // Check pending events
-            if let Maybe.Some(event) = self.inner.parser.next_event() {
-                return Maybe.Some(event);
-            }
-
-            // Async read from the terminal
-            let n = async_read(self.inner.fd, &mut self.inner.read_buf).await;
-            match n {
-                Result.Ok(0) => return Maybe.None,
-                Result.Ok(bytes_read) => {
-                    self.inner.parser.feed(&self.inner.read_buf[0..bytes_read]);
-                }
-                Result.Err(_) => return Maybe.None,
-            }
-        }
-    }
+    async fn next(&mut self) -> Maybe<Event> { self.next_event().await }
 }
 
-/// Poll at most one descriptor read. Partial escape and UTF-8 sequences stay with the stream.
-@cfg(any(target_os = "linux", target_os = "macos"))
 implement Stream for AsyncEventStream {
     type Item = Event;
 
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Event>> {
-        if let Maybe.Some(event) = self.inner.parser.next_event() {
-            return Poll.Ready(Maybe.Some(event));
-        }
-        match try_read_input(self.inner.fd, &mut self.inner.read_buf) {
-            Result.Ok(Maybe.Some(0)) => return Poll.Ready(Maybe.None),
-            Result.Err(_) => return Poll.Ready(Maybe.None),
-            Result.Ok(Maybe.Some(n)) => {
-                self.inner.parser.feed(&self.inner.read_buf[..n]);
-                if let Maybe.Some(event) = self.inner.parser.next_event() {
-                    return Poll.Ready(Maybe.Some(event));
-                }
+        match self.inner.poll_result(Duration.zero()) {
+            Result.Ok(Maybe.Some(event)) => Poll.Ready(Maybe.Some(event)),
+            Result.Err(_) => Poll.Ready(Maybe.None),
+            Result.Ok(Maybe.None) => {
+                cx.waker().wake_by_ref();
+                Poll.Pending
             },
-            Result.Ok(Maybe.None) => {},
         }
-        cx.waker().wake_by_ref();
-        Poll.Pending
     }
-}
-
-@cfg(target_os = "windows")
-async fn async_read(fd: FileDesc, buf: &mut [Byte]) -> IoResult<Int> {
-    // Attempt non-blocking read first
-    let result = poll_read(fd, buf, Duration.from_millis(0));
-    if result > 0 {
-        return Result.Ok(result);
-    }
-
-    // Yield to async runtime, then retry with blocking read.
-    // The runtime's I/O driver (kqueue/epoll/io_uring) will wake us
-    // when the fd has data available.
-    yield_now().await;
-    blocking_read(fd, buf)
 }

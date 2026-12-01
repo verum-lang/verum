@@ -155,32 +155,54 @@ public type RawTerminal is protocol extends Read + Write {
     fn set_cursor_visible(&mut self, visible: Bool) -> IoResult<()>;
 };
 
-/// Poll an exclusively read descriptor for input, returning zero on timeout or error.
+fn timeout_millis(timeout: Duration) -> Int {
+    let ns = timeout.as_nanos();
+    if ns < 0 { -1 } else if ns == 0 { 0 } else { 1 + (ns - 1) / 1000000 }
+}
+
+/// Poll an exclusively read descriptor. A timeout is None and EOF is Some(0).
 @cfg(any(target_os = "linux", target_os = "macos"))
-public fn poll_read(fd: FileDesc, buf: &mut [Byte], timeout: Duration) -> Int {
-    let ms = timeout.as_millis();
+public(in core.term) fn read_with_timeout(fd: FileDesc, buf: &mut [Byte], timeout: Duration) -> IoResult<Maybe<Int>> {
+    let ms = timeout_millis(timeout);
     let wait = if ms < 0 { -1 } else { ms.min(2147483647) };
     match core.sys.common.poll_readable(fd.as_raw(), wait as Int32) {
+        Result.Err(e) => Result.Err(StreamError.from_os(e)),
+        Result.Ok(false) => Result.Ok(Maybe.None),
         Result.Ok(true) => match blocking_read(fd, buf) {
-            Result.Ok(n) => n,
-            Result.Err(_) => 0,
+            Result.Ok(n) => Result.Ok(Maybe.Some(n)),
+            Result.Err(e) => match e.kind() {
+                IoErrorKind.Interrupted | IoErrorKind.WouldBlock => Result.Ok(Maybe.None),
+                _ => Result.Err(e),
+            },
         },
+    }
+}
+
+@cfg(target_os = "windows")
+public(in core.term) fn read_with_timeout(fd: FileDesc, buf: &mut [Byte], timeout: Duration) -> IoResult<Maybe<Int>> {
+    mount core.sys.windows.kernel32.{GetLastError, WaitForSingleObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    let ms = timeout_millis(timeout);
+    let wait = if ms < 0 { 0xffffffff_u32 } else { ms.min(4294967294) as UInt32 };
+    let status = WaitForSingleObject(terminal_handle(fd), wait);
+    if status == WAIT_TIMEOUT { return Result.Ok(Maybe.None); }
+    if status == WAIT_FAILED { return Result.Err(StreamError.from_raw_os_error(GetLastError() as Int)); }
+    if status != WAIT_OBJECT_0 { return Result.Err(StreamError.Other("unexpected terminal wait result")); }
+    match blocking_read(fd, buf) {
+        Result.Ok(n) => Result.Ok(Maybe.Some(n)),
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+/// Read from a terminal with timeout, returning zero when no bytes were obtained.
+@cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))
+public fn poll_read(fd: FileDesc, buf: &mut [Byte], timeout: Duration) -> Int {
+    match read_with_timeout(fd, buf, timeout) {
+        Result.Ok(Maybe.Some(count)) => count,
         _ => 0,
     }
 }
 
-/// Read from terminal with timeout on Windows.
-/// Uses WaitForSingleObject with timeout.
-@cfg(target_os = "windows")
-public fn poll_read(fd: FileDesc, buf: &mut [Byte], timeout: Duration) -> Int {
-    mount core.sys.windows.kernel32.{WaitForSingleObject, WAIT_OBJECT_0};
-    let ms = timeout.as_millis();
-    let wait = if ms < 0 { 0xffffffff_u32 } else { ms.min(4294967294) as UInt32 };
-    if WaitForSingleObject(terminal_handle(fd), wait) != WAIT_OBJECT_0 { return 0; }
-    match blocking_read(fd, buf) { Result.Ok(count) => count, Result.Err(_) => 0 }
-}
-
-/// Read initialized bytes through a packed OS buffer and preserve short reads.
+/// Blocking read from a terminal descriptor.
 @cfg(any(target_os = "linux", target_os = "macos"))
 public fn blocking_read(fd: FileDesc, buf: &mut [Byte]) -> IoResult<Int> {
     if buf.len() == 0 { return Result.Ok(0); }
