@@ -1,0 +1,22 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, simplicial, degeneracy
+module constant_simplex;
+mount core.math.simplicial.{Simplex, simplex_standard, simplex_vertex_count, simplex_is_degenerate, horn_outer_start, horn_2_1};
+
+fn probe_vertices() -> Int {
+    let point = Simplex.at_vertex(0, -7);
+    let edge = Simplex.at_vertex(1, -7);
+    let face = Simplex.at_vertex(2, 11);
+    if point.dimension() != 0 || simplex_vertex_count(&point) != 1 || simplex_is_degenerate(&point) { return 11; }
+    if edge.dimension() != 1 || simplex_vertex_count(&edge) != 2 || !simplex_is_degenerate(&edge) { return 12; }
+    if face.dimension() != 2 || simplex_vertex_count(&face) != 3 || !simplex_is_degenerate(&face) { return 13; }
+    if !point.is_at_vertex(-7) || !edge.is_at_vertex(-7) || !face.is_at_vertex(11) || face.is_at_vertex(-7) { return 14; }
+    let standard = simplex_standard(2);
+    if standard.is_at_vertex(0) || simplex_is_degenerate(&standard) { return 15; }
+    if horn_2_1().dimension() != 2 || horn_outer_start(4).dimension() != 4 { return 16; }
+    1
+}
+fn main() -> Int { if probe_vertices() == 1 { 0 } else { 1 } }

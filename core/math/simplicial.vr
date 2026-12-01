@@ -44,8 +44,9 @@ mount core.base.protocols.{Clone, Eq};
 /// it by its dimension and the sorted list of its vertices.
 ///
 
-/// Well-formedness: `vertices` is sorted and consists of n+1 distinct
-/// integers in `[0, n]`. The refinement on `dim` enforces non-negativity.
+/// A simplex of dimension n has n+1 ordered vertex labels. The standard
+/// simplex has distinct labels 0 through n. Degenerate simplices repeat
+/// labels.
 public type Simplex is {
     dim: Int{>= 0},
     vertices: List<Int>,
@@ -53,6 +54,23 @@ public type Simplex is {
 
 implement Simplex {
     public fn dimension(&self) -> Int{>= 0} { self.dim }
+
+    /// The constant n-simplex at a vertex has n+1 copies of that vertex.
+    public fn at_vertex(n: Int{>= 0}, vertex: Int) -> Simplex {
+        assert(n < Int.MAX, "simplex vertex count overflows");
+        let count = n + 1;
+        let mut vertices: List<Int> = List.with_capacity(count);
+        for i in 0..count { vertices.push(vertex); }
+        Simplex { dim: n, vertices }
+    }
+
+    public fn is_at_vertex(&self, vertex: Int) -> Bool {
+        if self.vertices.len() - 1 != self.dim { return false; }
+        for i in 0..self.vertices.len() {
+            if self.vertices[i] != vertex { return false; }
+        }
+        true
+    }
 }
 
 implement Clone for Simplex {
@@ -125,6 +143,10 @@ public type Horn is {
     dim: Int{>= 2},
     missing_face: Int{>= 0},
 };
+
+implement Horn {
+    public fn dimension(&self) -> Int{>= 2} { self.dim }
+}
 
 /// Classify a horn as inner or outer.
 /// A horn Λ^n_k is inner iff 0 < k < n.

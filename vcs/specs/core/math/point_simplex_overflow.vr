@@ -1,0 +1,9 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: simplex vertex count overflows
+// @tags: math, simplicial, overflow
+module simplex_overflow;
+mount core.math.simplicial.Simplex;
+fn probe_overflow() -> Int { Simplex.at_vertex(Int.MAX, 0).dimension() }
+fn main() -> Int { probe_overflow() }
