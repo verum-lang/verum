@@ -270,6 +270,8 @@ pub struct TypeScheme {
     pub(crate) declared_inherent: bool,
     /// Writes through the declared mutable receiver, in this callable's own body.
     pub(crate) receiver_writes: List<(Span, OverwriteProjection)>,
+    /// Conditional overwrites of named arguments forwarded by this source function.
+    pub(crate) forwarded_overwrites: List<ReferentOverwrite>,
     pub(crate) value_declaration: Option<Shared<ValueDeclaration>>,
     /// Universally quantified type variables
     pub vars: List<TypeVar>,
@@ -330,6 +332,10 @@ pub(crate) struct ReferentOverwrite {
     pub place: Span,
     pub owner: Type,
     pub projection: OverwriteProjection,
+    /// Selected source introducing this obligation, plus the immediate callee
+    /// if the obligation is forwarded by a direct wrapper.
+    pub source: Option<(Text, Shared<verum_ast::FunctionDecl>)>,
+    pub forwarded: Option<(Text, Shared<verum_ast::FunctionDecl>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -389,11 +395,15 @@ impl TypeScheme {
     /// Only a source-selected free function or inherent method can impose
     /// body-derived obligations on its caller. A protocol owns its own contract.
     pub(crate) fn referent_overwrites(&self, inherent: bool) -> List<ReferentOverwrite> {
+        if !inherent && self.impl_self_type.is_none() && !self.forwarded_overwrites.is_empty() {
+            return self.forwarded_overwrites.clone();
+        }
         if inherent && let Some(owner) = &self.impl_self_type {
             return self.receiver_writes.iter().map(|(place, projection)| ReferentOverwrite {
                 place: *place,
                 owner: owner.clone(),
                 projection: projection.clone(),
+                source: self.callable_source.clone(), forwarded: None,
             }).collect();
         }
         let (Some(body), Some((_, source)), Type::Function { params, .. }) = (
@@ -433,6 +443,7 @@ impl TypeScheme {
                     place: write.place,
                     owner: owner.clone(),
                     projection: OverwriteProjection::Fields(write.fields.clone()),
+                    source: self.callable_source.clone(), forwarded: None,
                 })
             })
             .collect()
@@ -594,6 +605,7 @@ impl TypeScheme {
             callable_source: None,
             declared_inherent: false,
             receiver_writes: List::new(),
+            forwarded_overwrites: List::new(),
             value_declaration: None,
         }
     }

@@ -9909,6 +9909,7 @@ impl TypeChecker {
         self.record_callable_declaration(&mut scheme, func);
         self.source_type_registration.referent_overwrites = scheme.referent_overwrites(self.in_inherent_impl);
         let source_returned_value = scheme.returned_value.clone();
+        let source_forwarded_overwrites = scheme.forwarded_overwrites.clone();
         let source_callable_declaration = scheme.callable_source.clone();
         let source_explicit_slots = scheme.explicit_method_vars.clone();
         let source_value_parameters = scheme.value_parameters.clone();
@@ -11795,6 +11796,7 @@ impl TypeChecker {
         final_scheme.explicit_method_vars = source_explicit_slots;
         final_scheme.value_parameters = source_value_parameters;
         final_scheme.returned_value = source_returned_value;
+        final_scheme.forwarded_overwrites = source_forwarded_overwrites;
         final_scheme.callable_source = source_callable_declaration;
         if !self.in_impl_block {
             // T0231 guarded / T1120 declaration channel — see the

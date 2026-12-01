@@ -2696,6 +2696,7 @@ fn substitute_refinement_binder(
         {
             scheme.receiver_writes = super::structural_clone::receiver_writes(self, owner, func);
         }
+        scheme.forwarded_overwrites = super::structural_clone::forwarded_overwrites(self, scheme, func);
         scheme.value_parameters = scheme.impl_self_type.as_ref()
             .map(Type::value_parameters).unwrap_or_default();
         scheme.explicit_method_vars = Some(func.generics.iter().filter_map(|parameter| {

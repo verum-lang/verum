@@ -81,7 +81,13 @@ impl TypeChecker {
                 span,
             }
         })?;
-        self.check_overwrite_layout(&field, None, span)
+        let permitted = self.source_type_registration.referent_overwrites.iter().find(|outer|
+            outer.place == span && outer.forwarded.is_some() && outer.forwarded == write.source
+                && outer.projection == write.projection
+                && self.unifier.apply(&outer.owner) == self.unifier.apply(&write.owner)
+                && self.borrow_tracker.current_closure_id().is_none())
+            .map(|outer| outer.owner.free_vars().into_iter().filter(|v| self.unifier.is_rigid(*v)).collect());
+        self.check_overwrite_layout(&field, permitted.as_ref(), span)
     }
 
     pub(super) fn check_referent_overwrite(&self, ty: &Type, span: Span) -> Result<()> {
@@ -95,7 +101,7 @@ impl TypeChecker {
             .iter()
             .filter(|_| self.borrow_tracker.current_closure_id().is_none())
             .find(|write| {
-                write.place == span && self.overwritten_value_type(write, span).as_ref() == Some(&ty)
+                write.forwarded.is_none() && write.place == span && self.overwritten_value_type(write, span).as_ref() == Some(&ty)
             })
             .map(|write| {
                 write
@@ -330,4 +336,146 @@ pub(super) fn receiver_writes(
         if pending.len() > remaining { return List::new(); }
     }
     writes
+}
+
+fn direct_overwrite_call(function: &verum_ast::FunctionDecl) -> Option<&verum_ast::Expr> {
+    use verum_ast::{ExprKind, StmtKind, decl::FunctionBody};
+    if !super::callable_properties::has_explicit_source_semantics(function) {
+        return None;
+    }
+    let expression = match function.body.as_ref()? {
+        FunctionBody::Expr(value) => value,
+        FunctionBody::Block(block) => match (block.stmts.as_slice(), block.expr.as_deref()) {
+            ([], Some(value)) => value,
+            ([statement], None) if statement.attributes.is_empty() => match &statement.kind {
+                StmtKind::Expr { expr, .. } => expr,
+                _ => return None,
+            },
+            _ => return None,
+        },
+    };
+    matches!(expression.kind, ExprKind::MethodCall { .. } | ExprKind::Call { .. }).then_some(expression)
+}
+
+fn local_nominal_name(ty: &verum_ast::Type) -> Option<&Text> {
+    use verum_ast::TypeKind;
+    let head = match &ty.kind { TypeKind::Generic { base, .. } => base.as_ref(), _ => ty };
+    let TypeKind::Path(path) = &head.kind else { return None };
+    Some(&path.as_ident()?.name)
+}
+
+/// Require a unique local owner and inherent method. A mounted namesake or
+/// a protocol implementation cannot discharge a callee's private obligation.
+fn local_overwrite_method<'a>(
+    checker: &TypeChecker,
+    items: &'a [verum_ast::Item],
+    owner: &Text,
+    method: &Text,
+    remaining: &mut usize,
+) -> Option<&'a verum_ast::FunctionDecl> {
+    use verum_ast::{ItemKind, decl::{ImplItemKind, ImplKind}};
+    let mut declared = false;
+    let mut selected = None;
+    for item in items.iter().filter(|item| checker.cfg_evaluator.should_include_item(item)) {
+        match &item.kind {
+            ItemKind::Type(declaration) if declaration.name.name == *owner => {
+                if declared { return None; }
+                declared = true;
+            }
+            ItemKind::Impl(implementation) => {
+                let ImplKind::Inherent(subject) = &implementation.kind else { continue };
+                if local_nominal_name(subject) != Some(owner) { continue; }
+                *remaining = remaining.checked_sub(implementation.items.len())?;
+                for member in &implementation.items {
+                    if let ImplItemKind::Function(function) = &member.kind
+                        && function.name.name == *method && checker.cfg_evaluator.should_include(&member.attributes)
+                        && selected.replace(function).is_some()
+                    { return None; }
+                }
+            }
+            _ => {}
+        }
+    }
+    declared.then_some(selected).flatten()
+}
+
+/// A direct source wrapper forwards the selected callee's overwrite
+/// obligation to the caller. Compose the argument permutation at each step
+/// and retain the original checked owner for substitution at the outer call.
+pub(super) fn forwarded_overwrites(
+    checker: &TypeChecker,
+    scheme: &crate::context::TypeScheme,
+    function: &verum_ast::FunctionDecl,
+) -> List<ReferentOverwrite> {
+    use super::callable_properties::forwarded_parameter_index;
+    use verum_ast::{ExprKind, FunctionParamKind, ItemKind, TypeKind};
+
+    let Type::Function { params, .. } = &scheme.ty else { return List::new() };
+    if scheme.impl_self_type.is_some() || scheme.vars.is_empty() || params.len() != function.params.len()
+        || !params.iter().any(|ty| ty.reference_parts().is_some_and(|(_, mutable, _)| mutable))
+    { return List::new(); }
+    let Some(entry) = direct_overwrite_call(function) else { return List::new() };
+    let owner = &checker.current_module_path;
+    checker.with_declaring_source_items(owner, |items| -> Option<_> {
+        let mut current = function;
+        let mut call = entry;
+        let mut arguments: List<usize> = (0..params.len()).collect();
+        let mut first_callee = None;
+        let mut visited = Set::new();
+        let mut budget = 8192usize;
+        loop {
+            let arity = match &call.kind {
+                ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } => args.len(),
+                _ => return None,
+            };
+            // The lexical binding lookup scans the current formals for each
+            // actual. Charge both that work and each search of the source file.
+            let binding_work = arity.checked_add(1)?.checked_mul(current.params.len().max(1))?;
+            budget = budget.checked_sub(items.len().checked_add(binding_work)?)?;
+            match &call.kind {
+                ExprKind::Call { func, args, type_args } if type_args.is_empty() => {
+                    let ExprKind::Path(path) = &func.kind else { return None };
+                    let name = &path.as_ident()?.name;
+                    if forwarded_parameter_index(current, func).is_some() { return None; }
+                    let mut matching = items.iter().filter(|item| checker.cfg_evaluator.should_include_item(item))
+                        .filter_map(|item| match &item.kind {
+                            ItemKind::Function(declaration) if declaration.name.name == *name => Some(declaration),
+                            _ => None,
+                        });
+                    let target = matching.next()?;
+                    if matching.next().is_some() || args.len() != target.params.len()
+                        || !visited.insert(target.name.name.clone())
+                    { return None; }
+                    arguments = args.iter().map(|arg|
+                        arguments.get(forwarded_parameter_index(current, arg)?).copied()
+                    ).collect::<Option<_>>()?;
+                    first_callee.get_or_insert(target);
+                    current = target;
+                    call = direct_overwrite_call(current)?;
+                }
+                ExprKind::MethodCall { receiver, method, args, type_args } if type_args.is_empty() => {
+                    if args.iter().any(|arg| forwarded_parameter_index(current, arg).is_none()) { return None; }
+                    let index = forwarded_parameter_index(current, receiver)?;
+                    let FunctionParamKind::Regular { ty, .. } = &current.params.get(index)?.kind else { return None };
+                    let TypeKind::Reference { mutable: true, inner } = &ty.kind else { return None };
+                    let name = local_nominal_name(inner)?;
+                    let (storage, true, _) = params.get(*arguments.get(index)?)?.reference_parts()? else { return None };
+                    let actual_name = checker.get_type_name(storage)?;
+                    if actual_name != *name && actual_name.as_str() != format!("{owner}.{name}") { return None; }
+                    let target = local_overwrite_method(checker, items, name, &method.name, &mut budget)?;
+                    if target.params.len() != args.len() + 1 { return None; }
+                    let source = scheme.callable_source.clone()?;
+                    let selected = (owner.clone(), verum_common::Shared::new(first_callee.unwrap_or(target).clone()));
+                    let place = match &entry.kind { ExprKind::Call { func, .. } => func.span, _ => entry.span };
+                    return Some(receiver_writes(checker, storage, target).into_iter().map(|(_, projection)|
+                        ReferentOverwrite {
+                            place, owner: storage.clone(), projection,
+                            source: Some(source.clone()), forwarded: Some(selected.clone()),
+                        }
+                    ).collect());
+                }
+                _ => return None,
+            }
+        }
+    }).flatten().unwrap_or_default()
 }
