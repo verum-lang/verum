@@ -1,0 +1,17 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @description: Static matrices preserve both dimensions and row-major element ownership.
+
+module case.static_matrix_rectangles;
+mount core.math.linalg.StaticMatrix;
+fn probe_rectangle() -> Int {
+    let wide: StaticMatrix<Int, 2, 3> = StaticMatrix.from_rows([[1, 2, 3], [4, 5, 6]]);
+    let tall: StaticMatrix<Int, 3, 2> = StaticMatrix.from_rows([[1, 2], [3, 4], [5, 6]]);
+    let mut rows = wide.into_rows(); let columns = tall.into_rows();
+    rows[1][0] = -4;
+    if rows[0][2] == 3 && rows[1][0] == -4 && columns[0][1] == 2 && columns[2][1] == 6 { 73 } else { -1 }
+}
+
+fn main() { assert(probe_rectangle() == 73); }
