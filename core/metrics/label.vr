@@ -28,7 +28,7 @@ implement LabelSet {
     }
 
     public fn from_slice(values: &[&Text]) -> LabelSet {
-        let mut out = List.with_capacity(values.len());
+        let mut out: List<LabelValue> = List.with_capacity(values.len());
         let mut i = 0;
         while i < values.len() {
             out.push(values[i].clone());
@@ -67,7 +67,7 @@ implement LabelSet {
     }
 
     public fn clone(&self) -> LabelSet {
-        let mut out = List.with_capacity(self.values.len());
+        let mut out: List<LabelValue> = List.with_capacity(self.values.len());
         let mut i = 0;
         while i < self.values.len() {
             out.push(self.values[i].clone());
