@@ -1,0 +1,70 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: tls13, psk, ticket, resumption
+// @timeout: 45000
+// @expected-exit: 0
+module ticket_issuer_peer;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.net.tls13.cipher_suite.{CipherSuite, HashKind};
+mount core.net.tls13.handshake.psk.{PskIdentity, OfferedPsks, BinderFlavor, derive_binder_key, compute_binder};
+mount core.net.tls13.handshake.resumption.{SessionTicketKey, ServerTicketPlaintext, TicketError, issue_ticket, decrypt_ticket, session_from_new_ticket};
+mount core.net.tls13.handshake.resume_verify.{ResumedSession, ResumeVerifyError, verify_offered_psks};
+mount core.net.tls13.keyschedule.schedule.EarlySecret;
+mount core.time.instant.Instant;
+mount core.net.tls13.keyschedule.schedule.SecretBytes;
+mount core.net.tls13.handshake.ticket_issuer.{IssueOptions, IssueError, issue_post_handshake_ticket};
+mount core.net.tls13.handshake.messages.HandshakeMessage;
+mount core.net.tls13.handshake.resumption.client_session_from_nst;
+
+fn accepted(session: Result<ResumedSession, ResumeVerifyError>, index: Int, limit: UInt32) -> Bool {
+    match session {
+        Result.Ok(value) => value.selected_identity() == index && value.early_data_limit() == limit,
+        Result.Err(_) => false,
+    }
+}
+
+fn probe_issued_ticket() -> Int {
+    let suite = CipherSuite.TlsAes128GcmSha256;
+    let master: List<Byte> = [0x42_u8; 32];
+    let secret = SecretBytes.from(master.clone());
+    let stek = SessionTicketKey.generate();
+    let invalid = IssueOptions.default().with_lifetime(604801_u32);
+    if !(issue_post_handshake_ticket(&stek, suite.clone(), &secret, &invalid, 100_u64)
+           is Result.Err(IssueError.Ticket(TicketError.MalformedTicket))) { return 0; }
+    let policy = IssueOptions.default().with_lifetime(30_u32).with_0rtt_budget(4096_u32).with_alpn([104_u8, 50_u8]);
+    let message = match issue_post_handshake_ticket(&stek, suite.clone(), &secret, &policy, 100_u64) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    let client = match message {
+        HandshakeMessage.NewSessionTicketMsg(nst) => client_session_from_nst(&nst, suite.clone(), master, Instant.from_nanos(0)),
+        _ => return 0,
+    };
+    let psk = match client.derive_psk() { Result.Ok(value) => value, Result.Err(_) => return 0 };
+    let early = match EarlySecret.derive_with_psk(HashKind.Sha256, psk.as_slice()) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    let key = match derive_binder_key(&early, BinderFlavor.ResumptionBinder) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    let transcript: List<Byte> = [0x55_u8; 32];
+    let binder = match compute_binder(HashKind.Sha256, &key, transcript.as_slice()) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    let now = Instant.from_nanos(10_000_000_000);
+    let identity = match client.offer_identity(now.clone()) { Result.Ok(v) => v, Result.Err(_) => return 0 };
+    let offer = match OfferedPsks.new([identity], [binder.clone()]) { Result.Ok(v) => v, Result.Err(_) => return 0 };
+    if !accepted(verify_offered_psks(&stek, &offer, suite.clone(), transcript.as_slice(), 110_u64), 0, 4096_u32) ||
+       !accepted(verify_offered_psks(&stek, &offer, suite.clone(), transcript.as_slice(), 121_u64), 0, 0_u32) {
+        return 0;
+    }
+    if !(verify_offered_psks(&stek, &offer, suite.clone(), transcript.as_slice(), 131_u64)
+            is Result.Err(ResumeVerifyError.NoAcceptableIdentity)) { return 0; }
+    if !(verify_offered_psks(&stek, &offer, suite.clone(), transcript.as_slice(), 99_u64)
+            is Result.Err(ResumeVerifyError.NoAcceptableIdentity)) { return 0; }
+    1
+}
+
+@main
+public fn main() -> Int { assert(probe_issued_ticket() == 1); 0 }

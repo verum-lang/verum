@@ -26,14 +26,8 @@ fn check_ticket_roundtrip() -> Result<(), TicketError> {
     let rs_arr: [Byte; 32] = [0_u8; 32];
     let alpn_bytes: &[Byte] = b"h3";
     let nonce_arr: [Byte; 16] = [0x42_u8; 16];
-    let pt = ServerTicketPlaintext {
-        cipher_suite:        CipherSuite.TlsAes128GcmSha256,
-        resumption_secret:   List.from_slice(&rs_arr[..]),
-        ticket_nonce:        List.from_slice(&nonce_arr[..]),
-        max_early_data_size: 16384_u32,
-        issued_at_unix:      1_700_000_000_u64,
-        alpn:                List.from_slice(alpn_bytes),
-    };
+    let pt = ServerTicketPlaintext.new(CipherSuite.TlsAes128GcmSha256, &rs_arr[..], &nonce_arr[..],
+        86400_u32, 12345_u32, 16384_u32, 1_700_000_000_u64, alpn_bytes)?;
     let wire = issue_ticket(&stek, &pt)?;
     let recovered = decrypt_ticket(&stek, wire.as_slice())?;
     let _ = recovered;

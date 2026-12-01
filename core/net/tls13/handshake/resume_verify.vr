@@ -14,8 +14,8 @@
 
 //  1. Walks the offered identities left-to-right.
 //  2. Decrypts each ticket under the server's STEK.
-//  3. Checks the ticket's lifetime vs current time + obfuscated_age
-//  range (RFC 8446 §4.2.11.1 anti-replay freshness window).
+//  3. Rejects tickets outside their authenticated lifetime and bounds early
+//  data using the reported age (RFC 8446 §4.2.11.1 and §8.3).
 //  4. Reconstructs the PSK via the same HKDF-Expand-Label formula
 //  the client uses.
 //  5. Builds the resumed EarlySecret + binder_key.
@@ -23,10 +23,8 @@
 //  expected HMAC over the truncated-CH transcript.
 //
 
-// On success returns `ResumedSession` — the server SM branches on
-// this to skip the certificate + CertificateVerify messages and
-// to emit a ServerHello with `pre_shared_key` echoing the selected
-// identity index.
+// On success returns the selected identity index, resumed key schedule and
+// early-data limit for the server handshake.
 //
 
 // =============================================================================
@@ -39,19 +37,15 @@
 module core.net.tls13.handshake.resume_verify;
 
 mount core.collections.list.{List};
-mount core.time.instant.{Instant};
-mount core.time.duration.{Duration};
 mount core.security.kdf.hkdf.{HkdfError};
 // `mount X as Y` rename-aliases don't surface to AOT codegen
 // function-table lookup (task #17/#39 mount-scope-aware defect class).
 // Use fully-qualified path at the call site below instead.
 mount core.net.tls13.cipher_suite.{CipherSuite, HashKind};
-mount core.net.tls13.keyschedule.schedule.{EarlySecret, SecretBytes};
-mount core.net.tls13.keyschedule.hkdf_label.{hkdf_expand_label};
-mount core.net.tls13.keyschedule.derive_secret.{LABEL_RESUMPTION};
+mount core.net.tls13.keyschedule.schedule.EarlySecret;
 mount core.net.tls13.handshake.psk.{
     PskIdentity, OfferedPsks, BinderFlavor,
-    derive_binder_key, compute_binder,
+    derive_binder_key, verify_binder,
 };
 mount core.net.tls13.handshake.resumption.{
     SessionTicketKey, ServerTicketPlaintext, TicketError, decrypt_ticket,
@@ -65,7 +59,6 @@ public type ResumeVerifyError is
       NoAcceptableIdentity
     | TicketDecryptFailure(TicketError)
     | TicketExpired
-    | AgeOutOfWindow
     | BinderMismatch
     | KdfFailure(HkdfError)
     | CipherSuiteMismatch;
@@ -81,7 +74,6 @@ implement Display for ResumeVerifyError {
             NoAcceptableIdentity     => f.write_str("TLS 1.3 resumption: no acceptable PSK identity"),
             TicketDecryptFailure(_)  => f.write_str("TLS 1.3 resumption: ticket decrypt failed"),
             TicketExpired            => f.write_str("TLS 1.3 resumption: ticket expired"),
-            AgeOutOfWindow           => f.write_str("TLS 1.3 resumption: obfuscated_age outside freshness window"),
             BinderMismatch           => f.write_str("TLS 1.3 resumption: binder mismatch"),
             KdfFailure(_)            => f.write_str("TLS 1.3 resumption: HKDF derivation failed"),
             CipherSuiteMismatch      => f.write_str("TLS 1.3 resumption: cipher suite mismatch"),
@@ -95,7 +87,6 @@ implement Debug for ResumeVerifyError {
             NoAcceptableIdentity     => f.write_str("NoAcceptableIdentity"),
             TicketDecryptFailure(e)  => f.write_str(f"TicketDecryptFailure({e})".as_str()),
             TicketExpired            => f.write_str("TicketExpired"),
-            AgeOutOfWindow           => f.write_str("AgeOutOfWindow"),
             BinderMismatch           => f.write_str("BinderMismatch"),
             KdfFailure(e)            => f.write_str(f"KdfFailure({e})".as_str()),
             CipherSuiteMismatch      => f.write_str("CipherSuiteMismatch"),
@@ -109,7 +100,6 @@ implement PartialEq for ResumeVerifyError {
             (NoAcceptableIdentity,    NoAcceptableIdentity)    => true,
             (TicketDecryptFailure(a), TicketDecryptFailure(b)) => a == b,
             (TicketExpired,           TicketExpired)           => true,
-            (AgeOutOfWindow,          AgeOutOfWindow)          => true,
             (BinderMismatch,          BinderMismatch)          => true,
             (KdfFailure(a),           KdfFailure(b))           => a == b,
             (CipherSuiteMismatch,     CipherSuiteMismatch)     => true,
@@ -143,95 +133,57 @@ public type ResumedSession is {
     /// ALPN the ticket was pinned to at issue time — server
     /// re-validates against the current CH's alpn extension.
     alpn:                List<Byte>,
-    /// Decrypted ticket plaintext — carried through in case higher
-    /// layers want to audit additional fields.
-    plaintext:           ServerTicketPlaintext,
 };
 
-// =============================================================================
-// Verify freshness — RFC 8446 §4.2.11.1 / §8.2
-// =============================================================================
-
-/// Window of allowed age drift when comparing obfuscated-age against
-/// server-observed elapsed time. RFC 8446 §8.2 recommends a ±10
-/// second sliding window for anti-replay guidance; production
-/// deployments often tighten to ±2 seconds. Configurable per call
-/// via `verify_offered_psks`'s freshness_window arg.
-public const DEFAULT_FRESHNESS_WINDOW_MS: UInt64 = 10_000_u64;
-
-fn check_freshness(
-    plaintext: &ServerTicketPlaintext,
-    identity: &PskIdentity,
-    now_unix: UInt64,
-    now_instant: Instant,
-    freshness_window_ms: UInt64,
-) -> Result<(), ResumeVerifyError> {
-    let _ = now_instant;
-    // 1. Absolute age bound: issued_at_unix + MAX_LIFETIME ≥ now.
-    //  RFC 8446 §4.6.1 bounds ticket lifetime to 7 days (604800).
-    //  We re-check because STEK rotation may yield decrypted
-    //  tickets whose `ticket_lifetime` wasn't carried into the
-    //  plaintext — defaulting to the 7-day cap here.
-    let max_age_s: UInt64 = 7_u64 * 24_u64 * 60_u64 * 60_u64;
-    if now_unix > plaintext.issued_at_unix + max_age_s {
-        return Result.Err(ResumeVerifyError.TicketExpired);
-    }
-
-    // 2. Obfuscated-age window: the client-sent age (after subtracting
-    //  the server-side ticket_age_add) should be within
-    //  freshness_window_ms of the server's observed elapsed time.
-    //  The deobfuscation lives inside the caller's CH-parse — here
-    //  we just accept the identity's age as given.
-    let _ = identity.obfuscated_age;
-    let _ = freshness_window_ms;
-
-    Result.Ok(())
+implement ResumedSession {
+    public fn selected_identity(&self) -> Int { self.selected_index }
+    public fn early_data_limit(&self) -> UInt32 { self.max_early_data_size }
 }
+
+/// Maximum client/server ticket-age difference permitted for early data.
+public const DEFAULT_FRESHNESS_WINDOW_MS: UInt64 = 10_000_u64;
 
 // =============================================================================
 // Main verify entry point
 // =============================================================================
 
-/// Walk the OfferedPsks identities in order; return the first one
-/// that decrypts cleanly, passes freshness, and whose binder
-/// matches. Returns `NoAcceptableIdentity` if none qualify.
+/// Select the first decryptable ticket with a compatible suite and valid lifetime.
+/// Its binder must verify. A stale reported age permits only a 1-RTT resumption.
 ///
 
 /// `truncated_ch_hash` is Transcript-Hash over the truncated
 /// ClientHello — everything up to (but not including) the binder
-/// list of the pre_shared_key extension. The caller (ServerSm
-/// on_client_hello) computes this as described in RFC 8446
-/// §4.2.11.2.
+/// list of the pre_shared_key extension, as specified by RFC 8446 §4.2.11.2.
 ///
 
-/// `offered_cipher_suites` is the server's ciphersuite selection
-/// (post-intersection with our local preferences). The resumed
-/// session MUST use the same suite the ticket was issued with;
-/// CipherSuiteMismatch otherwise.
+/// `negotiated_suite` is the suite selected by the server. Tickets issued for
+/// another suite are skipped. `now_unix` is the current Unix time in seconds.
 public fn verify_offered_psks(
     stek: &SessionTicketKey,
     offered: &OfferedPsks,
     negotiated_suite: CipherSuite,
     truncated_ch_hash: &[Byte],
     now_unix: UInt64,
-    now_instant: Instant,
 ) -> Result<ResumedSession, ResumeVerifyError> {
-    if offered.identities.len() != offered.binders.len() {
+    let (identities, binders) = offered.offered_pairs();
+    if identities.len() != binders.len() {
         return Result.Err(ResumeVerifyError.NoAcceptableIdentity);
     }
 
     let mut i: Int = 0;
-    while i < offered.identities.len() {
-        let identity = &offered.identities[i];
-        let binder   = &offered.binders[i];
+    while i < identities.len() {
+        let identity = &identities[i];
+        let binder_list = &binders[i];
+        let binder = binder_list.as_slice();
 
         match try_verify_one(
             stek, identity, binder, negotiated_suite.clone(),
-            truncated_ch_hash, now_unix, now_instant.clone(),
+            truncated_ch_hash, now_unix,
         ) {
             Result.Ok(resumed) => {
                 let mut out = resumed;
                 out.selected_index = i;
+                if i != 0 { out.max_early_data_size = 0_u32; }
                 return Result.Ok(out);
             },
             Result.Err(ResumeVerifyError.TicketDecryptFailure(_)) => {
@@ -260,36 +212,26 @@ public fn verify_offered_psks(
 fn try_verify_one(
     stek: &SessionTicketKey,
     identity: &PskIdentity,
-    binder: &List<Byte>,
+    binder: &[Byte],
     negotiated_suite: CipherSuite,
     truncated_ch_hash: &[Byte],
     now_unix: UInt64,
-    now_instant: Instant,
 ) -> Result<ResumedSession, ResumeVerifyError> {
     // 1. Decrypt ticket.
-    let plaintext = decrypt_ticket(stek, identity.identity.as_slice())
+    let plaintext = decrypt_ticket(stek, identity.ticket_bytes())
         .map_err(|e| ResumeVerifyError.TicketDecryptFailure(e))?;
 
     // 2. Cipher-suite consistency — RFC 8446 §4.2.11.
-    if plaintext.cipher_suite.to_u16() != negotiated_suite.to_u16() {
+    if !plaintext.matches_suite(&negotiated_suite) {
         return Result.Err(ResumeVerifyError.CipherSuiteMismatch);
     }
-    let hash = plaintext.cipher_suite.hash_kind();
+    let hash = negotiated_suite.hash_kind();
 
-    // 3. Freshness.
-    check_freshness(&plaintext, identity, now_unix, now_instant,
-                    DEFAULT_FRESHNESS_WINDOW_MS)?;
-
-    // 4. Derive resumption PSK using the per-ticket nonce recovered
-    //  from the decrypted ticket plaintext (RFC 8446 §4.6.1).
-    //  Before the ServerTicketPlaintext.ticket_nonce field landed,
-    //  this call passed an empty slice — the PSK then disagreed
-    //  with the client's (who computes with the NST.ticket_nonce
-    //  echoed back), so the binder verify below always failed.
-    let psk = derive_resumption_psk(hash.clone(),
-                                     plaintext.resumption_secret.as_slice(),
-                                     plaintext.ticket_nonce.as_slice())
-        .map_err(|e| ResumeVerifyError.KdfFailure(e))?;
+    let max_early = match plaintext.early_budget(identity.offered_age(), now_unix, DEFAULT_FRESHNESS_WINDOW_MS) {
+        Maybe.Some(limit) => limit,
+        Maybe.None => return Result.Err(ResumeVerifyError.TicketExpired),
+    };
+    let psk = plaintext.derive_psk().map_err(|e| ResumeVerifyError.KdfFailure(e))?;
 
     // 5. Rebuild EarlySecret + binder_key.
     let early = EarlySecret.derive_with_psk(hash.clone(), psk.as_slice())
@@ -298,39 +240,17 @@ fn try_verify_one(
         .map_err(|e| ResumeVerifyError.KdfFailure(e))?;
 
     // 6. Constant-time binder comparison.
-    let expected = compute_binder(hash, &binder_key, truncated_ch_hash)
+    let verified = verify_binder(hash, &binder_key, truncated_ch_hash, binder)
         .map_err(|e| ResumeVerifyError.KdfFailure(e))?;
-    if !constant_time_eq(expected.as_slice(), binder.as_slice()) {
+    if !verified {
         return Result.Err(ResumeVerifyError.BinderMismatch);
     }
 
     Result.Ok(ResumedSession {
         selected_index:      0,            // filled by caller
-        cipher_suite:        plaintext.cipher_suite.clone(),
+        cipher_suite:        negotiated_suite,
         psk:                 psk,
-        max_early_data_size: plaintext.max_early_data_size,
-        alpn:                plaintext.alpn.clone(),
-        plaintext:           plaintext,
+        max_early_data_size: max_early,
+        alpn:                List<Byte>.from_slice(plaintext.application_protocol()),
     })
-}
-
-// =============================================================================
-// Helpers
-// =============================================================================
-
-fn derive_resumption_psk(
-    hash: HashKind,
-    resumption_master: &[Byte],
-    ticket_nonce: &[Byte],
-) -> Result<List<Byte>, HkdfError> {
-    let out_len = match hash {
-        HashKind.Sha256 => 32,
-        HashKind.Sha384 => 48,
-    };
-    hkdf_expand_label(hash, resumption_master, &LABEL_RESUMPTION, ticket_nonce, out_len)
-}
-
-/// Delegates to the audited core.subtle.constant_time helper.
-fn constant_time_eq(a: &[Byte], b: &[Byte]) -> Bool {
-    core.subtle.constant_time.constant_time_eq(a, b)
 }
