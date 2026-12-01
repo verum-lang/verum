@@ -1,0 +1,63 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: random, permutation, sampling
+
+module deterministic_sampling;
+
+mount core.collections.list.List;
+mount core.random.deterministic.{
+    RandomKey, permutation, shuffle_vec, choice_with_replacement, choice_without_replacement,
+};
+
+fn same_values(actual: &List<Int>, expected: &List<Int>) -> Bool {
+    if actual.len() != expected.len() { return false; }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] { return false; }
+    }
+    true
+}
+
+fn probe_shuffle() -> Int {
+    let order = permutation(RandomKey.new(42_u64), 7);
+    let expected: List<Int> = [0, 5, 6, 3, 1, 4, 2];
+    let mut values: List<Int> = [10, 11, 12, 13, 14, 15, 16];
+    shuffle_vec(RandomKey.new(42_u64), &mut values);
+    if order.len() != expected.len() { return 0; }
+    for i in 0..expected.len() {
+        if order[i] as Int != expected[i] || values[i] != 10 + expected[i] { return 0; }
+    }
+    1
+}
+
+fn probe_draws() -> Int {
+    let values: List<Int> = [10, 11, 12, 13, 14, 15, 16];
+    let draws = choice_with_replacement(RandomKey.new(42_u64), &values, 11);
+    let expected: List<Int> = [13, 12, 12, 11, 13, 12, 10, 13, 14, 14, 10];
+    if !same_values(&draws, &expected) { return 0; }
+    let distinct = choice_without_replacement(RandomKey.new(42_u64), &values, 4);
+    let expected_distinct: List<Int> = [10, 15, 16, 13];
+    if same_values(&distinct, &expected_distinct) { 1 } else { 0 }
+}
+
+fn probe_empty() -> Int {
+    let empty: List<Int> = [];
+    let draws = choice_with_replacement(RandomKey.new(8_u64), &empty, 0);
+    let indices = permutation(RandomKey.new(8_u64), 0);
+    if draws.len() == 0 && indices.len() == 0 { 1 } else { 0 }
+}
+
+fn draws_from_local_list() -> List<Int> {
+    let input: List<Int> = [79];
+    choice_with_replacement(RandomKey.new(8_u64), &input, 2)
+}
+
+fn probe_owned_draws() -> Int {
+    let draws = draws_from_local_list();
+    if draws.len() == 2 && draws[0] == 79 && draws[1] == 79 { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_shuffle() == 1 && probe_draws() == 1 && probe_empty() == 1 && probe_owned_draws() == 1 { 0 } else { 1 }
+}

@@ -527,33 +527,24 @@ fn pow(base: Float, exp: Float) -> Float {
 // Generate random permutation of [0, n)
 public fn permutation(key: RandomKey, n: USize) -> List<USize> {
     // Fisher-Yates shuffle
-    let mut perm = List.with_capacity(n);
+    let mut perm: List<USize> = List.with_capacity(n);
     for i in 0..n {
-        perm.push(i);
+        perm.push(i as USize);
     }
 
-    let mut gen = XorShift128.new(key.low ^ key.high);
-
-    for i in (1..n).rev() {
-        let j = gen.next_bounded((i + 1) as UInt64) as USize;
-        let tmp = perm[i];
-        perm[i] = perm[j];
-        perm[j] = tmp;
-    }
-
+    shuffle_vec(key, &mut perm);
     perm
 }
 
 // Shuffle a vector in place
 public fn shuffle_vec<T: Copy>(key: RandomKey, v: &mut List<T>) {
-    let n = v.len();
+    let mut remaining = v.len();
     let mut gen = XorShift128.new(key.low ^ key.high);
 
-    for i in (1..n).rev() {
-        let j = gen.next_bounded((i + 1) as UInt64) as USize;
-        let tmp = v[i];
-        v[i] = v[j];
-        v[j] = tmp;
+    while remaining > 1 {
+        let j = gen.next_bounded(remaining as UInt64) as Int;
+        remaining -= 1;
+        v.swap(remaining, j);
     }
 }
 
@@ -565,11 +556,14 @@ public fn choice<T: Copy>(key: RandomKey, v: &List<T>) -> T {
 
 // Random choice with replacement
 public fn choice_with_replacement<T: Copy>(key: RandomKey, v: &List<T>, n: USize) -> List<T> {
-    let keys = key.split_n(n);
-    let mut result = List.with_capacity(n);
+    let mut current = key;
+    let mut result: List<T> = List.with_capacity(n);
 
-    for i in 0..n {
-        result.push(choice(keys[i], v));
+    for _ in 0..n {
+        let (draw, next) = current.split();
+        let index = uniform_int(draw, v.len() as UInt64) as USize;
+        result.push(v[index]);
+        current = next;
     }
 
     result
@@ -580,7 +574,7 @@ public fn choice_without_replacement<T: Copy>(key: RandomKey, v: &List<T>, n: US
     assert(n <= v.len(), "cannot choose more elements than available");
 
     let perm = permutation(key, v.len());
-    let mut result = List.with_capacity(n);
+    let mut result: List<T> = List.with_capacity(n);
 
     for i in 0..n {
         result.push(v[perm[i]]);
