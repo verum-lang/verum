@@ -728,15 +728,9 @@ public type IOEngine is protocol {
     @must_use("Submitted count should be checked to verify all ops were accepted")
     fn submit(&mut self, ops: &[(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError>;
 
-    /// Submit a single operation (convenience wrapper).
-    fn submit_one(&mut self, op: CompletionOp, user_data: UInt64) -> Result<(), EngineIoError> {
-        let count = self.submit(&[(op, user_data)])?;
-        if count == 1 {
-            Result.Ok(())
-        } else {
-            Result.Err(SubmissionQueueFull)
-        }
-    }
+    /// Transfer one operation to the driver. Its buffer belongs to the caller
+    /// until the associated completion or cancellation is returned.
+    fn submit_one(&mut self, op: CompletionOp, user_data: UInt64) -> Result<(), EngineIoError>;
 
     /// Wait for completions.
     ///
