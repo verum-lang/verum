@@ -1,0 +1,48 @@
+module terminal_write_retry;
+mount core.term.raw.{RawTerminal, PosixTerminal, poll_read};
+mount core.io.{IoResult, IoErrorKind};
+mount core.sys.common.FileDesc;
+mount core.time.Duration;
+
+fn await_reader(fd: FileDesc) -> Bool {
+    let mut ack: [Byte; 1] = [0_u8; 1];
+    poll_read(fd, &mut ack[..], Duration.from_secs(10)) == 1 && ack[0] == 33_u8
+}
+
+fn send_payload() -> IoResult<Bool> {
+    let fd = FileDesc.from_raw(0);
+    let mut terminal = PosixTerminal.from_fd(fd)?;
+    terminal.enable_raw_mode()?;
+    let mut chunk: [Byte; 256] = [0_u8; 256];
+    for i in 0..129 {
+        for j in 0..chunk.len() { chunk[j] = (65 + (i + j) % 26) as Byte; }
+        if terminal.write_bytes(&chunk[..])? != chunk.len() { return Result.Ok(false); }
+    }
+    match terminal.flush() {
+        Result.Err(e) if e.kind() is IoErrorKind.WouldBlock => {},
+        _ => return Result.Ok(false),
+    }
+    print("<terminal-blocked>");
+    if !await_reader(fd) { return Result.Ok(false); }
+    loop {
+        match terminal.flush() {
+            Result.Ok(_) => break,
+            Result.Err(e) if e.kind() is IoErrorKind.WouldBlock => {},
+            Result.Err(e) => return Result.Err(e),
+        }
+    }
+    terminal.flush()?;
+    print("<terminal-complete>");
+    if !await_reader(fd) { return Result.Ok(false); }
+    terminal.disable_raw_mode()?;
+    Result.Ok(true)
+}
+
+fn probe_terminal_write_retry() -> Int {
+    match send_payload() { Result.Ok(true) => 1, _ => 2 }
+}
+
+fn main() {
+    assert(probe_terminal_write_retry() == 1);
+    print("terminal write retry passed");
+}
