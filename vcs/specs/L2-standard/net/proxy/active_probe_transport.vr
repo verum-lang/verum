@@ -1,0 +1,53 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: proxy, health, async
+// @timeout: 20000
+module proxy_health_peer;
+mount core.net.proxy.health_check.{ActiveHealthChecker, HealthCheck, HealthProbe, HealthCheckError, ProxyHealthStatus};
+mount core.net.proxy.upstream_pool.Upstream;
+mount core.base.result.Result;
+
+type StoppingProbe is { checker: &ActiveHealthChecker, reply: Int };
+
+implement HealthProbe for StoppingProbe {
+    async fn probe(&self, upstream: &Upstream, path: &Text, timeout_ms: Int) -> Result<Bool, HealthCheckError> {
+        self.checker.stop();
+        if path != &"/live" || timeout_ms != 1000 { return Result.Ok(false); }
+        match self.reply {
+            1 => Result.Ok(true),
+            0 => Result.Ok(false),
+            _ => Result.Err(HealthCheckError.Timeout),
+        }
+    }
+}
+
+fn checker(status: &ProxyHealthStatus) -> ActiveHealthChecker {
+    ActiveHealthChecker.new(Upstream.new("http", "local", 80), status.clone_handle(), HealthCheck.active(0, "/live"))
+}
+
+async fn probe_accounting() -> Int {
+    let status = ProxyHealthStatus.new();
+    let direct = checker(&status);
+    let error = StoppingProbe { checker: &direct, reply: -1 };
+    if !(direct.tick(&error).await is Result.Err(HealthCheckError.Timeout)) { return 0; }
+    if !status.is_healthy() || direct.probes_attempted() != 1 || direct.probes_ok() != 0 { return 0; }
+    let first = checker(&status);
+    let fail = StoppingProbe { checker: &first, reply: -1 };
+    if !(first.run(&fail).await is Result.Ok(_)) || !status.is_healthy() || first.probes_attempted() != 1 { return 0; }
+    let second = checker(&status);
+    let no = StoppingProbe { checker: &second, reply: 0 };
+    if !(second.run(&no).await is Result.Ok(_)) || !status.is_healthy() || second.probes_attempted() != 1 { return 0; }
+    let last_failure = checker(&status);
+    let bad = StoppingProbe { checker: &last_failure, reply: -1 };
+    if !(last_failure.run(&bad).await is Result.Ok(_)) || status.is_healthy() { return 0; }
+    let first_success = checker(&status);
+    let recovering = StoppingProbe { checker: &first_success, reply: 1 };
+    if !(first_success.run(&recovering).await is Result.Ok(_)) || status.is_healthy() { return 0; }
+    let third = checker(&status);
+    let yes = StoppingProbe { checker: &third, reply: 1 };
+    if !(third.run(&yes).await is Result.Ok(_)) || !status.is_healthy() || third.probes_ok() != 1 { return 0; }
+    1
+}
+@main
+public async fn main() -> Int { assert(probe_accounting().await == 1); 0 }
