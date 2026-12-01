@@ -119,9 +119,20 @@ impl VbcCodegen {
         &mut self, actual: &TypeRef, protocol: TypeId, args: &[TypeRef], member: &str,
         depth: usize, remaining: &mut usize,
     ) -> Option<TypeRef> {
+        self.proven_member_and_method(actual, protocol, args, member, None, depth, remaining)
+            .map(|(_, value)| value)
+    }
+
+    fn proven_member_and_method(
+        &mut self, actual: &TypeRef, protocol: TypeId, args: &[TypeRef], member: &str,
+        method_slot: Option<usize>, depth: usize, remaining: &mut usize,
+    ) -> Option<(Option<crate::module::FunctionId>, TypeRef)> {
         *remaining = remaining.checked_sub(1)?;
         if depth >= crate::types::MAX_TYPE_REF_DEPTH { return None; }
-        match self.implementation_member_candidate(actual, protocol, args, member)? {
+        let (row, equation) = self.implementation_member_candidate(actual, protocol, args, member)?;
+        let method = method_slot.and_then(|slot| row.methods.get(slot)).copied()
+            .filter(|id| *id != u32::MAX).map(crate::module::FunctionId);
+        let value = match equation {
             MemberEquation::Known(value) => Some(value),
             MemberEquation::Conditional { source, target, carried } => {
                 let proof = self.proven_member_bounds(&source, actual, protocol, args).ok()??;
@@ -130,7 +141,31 @@ impl VbcCodegen {
                 }
                 self.instantiate_member_equation(&target, &proof.bindings, &proof.bounds, depth + 1, remaining)
             }
-        }
+        }?;
+        Some((method, value))
+    }
+
+    /// An implicit conversion calls the slot of the implementation that proved
+    /// the associated cursor type, including its receiver arguments and bounds.
+    pub(super) fn proven_iteration_conversion(
+        &mut self, actual: &TypeRef,
+    ) -> super::CodegenResult<Option<(crate::module::FunctionId, TypeRef)>> {
+        use super::{CodegenError, CodegenErrorKind};
+        use verum_common::well_known_types::WellKnownProtocol;
+
+        let Some(protocol) = self.nominal_protocol_role(actual, WellKnownProtocol::IntoIterator) else {
+            return Ok(None);
+        };
+        let slots = self.implementation_member_names(self.type_by_id(protocol), std::iter::empty())?;
+        let slot = slots.iter().position(|name| name.as_str() == "into_iter");
+        let mut budget = crate::types::MAX_TYPE_REF_NODES;
+        let Some((method, cursor)) =
+            self.proven_member_and_method(actual, protocol, &[], "IntoIter", slot, 0, &mut budget)
+        else { return Ok(None); };
+        let method = method.ok_or_else(|| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+            "selected IntoIterator implementation has no into_iter body".into(),
+        )))?;
+        Ok(Some((method, cursor)))
     }
 
     fn instantiate_member_equation(
@@ -171,7 +206,7 @@ impl VbcCodegen {
     pub(super) fn selected_protocol_implementation_member(
         &self, actual: &TypeRef, protocol: TypeId, protocol_arguments: &[TypeRef], member: &str,
     ) -> Option<TypeRef> {
-        match self.implementation_member_candidate(actual, protocol, protocol_arguments, member)? {
+        match self.implementation_member_candidate(actual, protocol, protocol_arguments, member)?.1 {
             MemberEquation::Known(value) => Some(value),
             MemberEquation::Conditional { .. } => None,
         }
@@ -182,7 +217,7 @@ impl VbcCodegen {
     pub(super) fn projected_protocol_member(
         &self, receiver: &TypeRef, protocol: TypeId, arguments: &[TypeRef], name: &str,
     ) -> Option<TypeRef> {
-        match self.implementation_member_candidate(receiver, protocol, arguments, name)? {
+        match self.implementation_member_candidate(receiver, protocol, arguments, name)?.1 {
             MemberEquation::Known(output) => Some(output),
             MemberEquation::Conditional { carried, .. } => carried.filter(|ty| self.declared_type_in_scope(ty)),
         }
@@ -190,7 +225,7 @@ impl VbcCodegen {
 
     fn implementation_member_candidate(
         &self, actual: &TypeRef, protocol: TypeId, protocol_arguments: &[TypeRef], member: &str,
-    ) -> Option<MemberEquation> {
+    ) -> Option<(&crate::types::ProtocolImpl, MemberEquation)> {
         use super::{formal_parameters::DeclarationTypeScope, source_substitution::SourceTypeSubstitution};
         use crate::{mono::match_declared_types, types::TypeParamId};
         use verum_ast::{decl::{ImplItemKind, ImplKind}, ty::GenericParamKind};
@@ -305,13 +340,13 @@ impl VbcCodegen {
                 Some(_) => return None,
                 None => None,
             };
-            selected = Some(if conditional {
+            selected = Some((row, if conditional {
                 MemberEquation::Conditional { source: source.clone(), target: body, carried }
             } else {
                 let value = bindings.apply(&body).ok()?;
                 if !self.declared_type_in_scope(&value) || carried.is_some_and(|other| other != value) { return None; }
                 MemberEquation::Known(value)
-            });
+            }));
         }
         selected
     }

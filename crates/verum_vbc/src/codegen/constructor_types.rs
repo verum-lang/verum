@@ -593,6 +593,18 @@ impl VbcCodegen {
             && let Some(literal) = self.contextual_numeric_literal(expr, expected) {
             return literal;
         }
+        if let ExprKind::Range { start: Some(start), end: Some(end), .. } = &expr.kind {
+            // Range syntax constructs the canonical record even in a module
+            // that has no local name for it or declares a different Range.
+            let range = crate::types::TypeId::RANGE;
+            let expected_item = match expected {
+                Some(TypeRef::Instantiated { base, args }) if *base == range && args.len() == 1 => args.first(),
+                _ => None,
+            };
+            let item = self.source_expression_declaration(start, expected_item, depth + 1)?;
+            let limit = self.source_expression_declaration(end, Some(&item), depth + 1)?;
+            return (item == limit).then(|| TypeRef::Instantiated { base: range, args: vec![item] });
+        }
         if let ExprKind::Array(array) = &expr.kind
             && let Some(owner) = expected
             && let Some(target) = self.expand_declared_alias(owner.clone())

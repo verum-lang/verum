@@ -7867,17 +7867,20 @@ impl VbcCodegen {
             return self.compile_record_call_form(&func_name, &func_info, args, None);
         }
 
-        self.compile_resolved_function_call(&func_info, &func_name, &resolved_name, args, type_args)
+        self.compile_resolved_function_call(&func_info, Some(&func_name), &resolved_name, args, type_args)
     }
 
     fn compile_resolved_function_call(
         &mut self,
         func_info: &FunctionInfo,
-        func_name: &str,
+        source_name: Option<&str>,
         resolved_name: &str,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
     ) -> CodegenResult<Option<Reg>> {
+        // A source name can still designate a family. A callable taken from
+        // a proved protocol slot already has its final declaration.
+        let func_name = source_name.unwrap_or(resolved_name);
         // The selected declaration governs the native ABI for every stage of
         // this call, including aliases, callbacks and reference write-back.
         let ffi_symbol = if let Some(key) = func_info.foreign_declaration.as_deref() {
@@ -8397,8 +8400,8 @@ impl VbcCodegen {
             // dispatch by the argument's base type, not by whichever
             // sibling owns the plain name slot.  No `#impl2` sibling →
             // single lookup miss, zero cost.
-            let final_func_id = if final_func_id != UNRESOLVED_FN_ID && !args.is_empty() {
-                let dotted = func_name.replace("::", ".");
+            let final_func_id = if let Some(family) = source_name && final_func_id != UNRESOLVED_FN_ID && !args.is_empty() {
+                let dotted = family.replace("::", ".");
                 let arg_base: Option<String> = args
                     .first()
                     .and_then(|a| self.infer_expr_type_name(a))
@@ -14453,7 +14456,7 @@ impl VbcCodegen {
                             .or_else(|| self.ctx.lookup_qualified_function(&key)).cloned()
                             .ok_or_else(|| CodegenError::undefined_function(key.clone()))?;
                         if args.len() < function.param_count {
-                            return self.compile_resolved_function_call(&function, &key, &key, args, type_args);
+                            return self.compile_resolved_function_call(&function, Some(&key), &key, args, type_args);
                         }
                         // The nominal owner already selected this method. Free-function
                         // resolution has a different namespace and cannot recover it.
@@ -18138,7 +18141,7 @@ impl VbcCodegen {
             self.ctx.pending_static_call_type_args.take();
         if let Some(key) = func_info.foreign_declaration.as_deref() {
             // Imports and qualified calls retain the provider's ABI and marshalling.
-            return self.compile_resolved_function_call(func_info, key, key, args, type_args);
+            return self.compile_resolved_function_call(func_info, Some(key), key, args, type_args);
         }
         // Variant constructors MUST be checked first — a variant's FunctionInfo
         // may share the sentinel ID with newtype constructors (u32::MAX / 2),
@@ -19146,7 +19149,7 @@ impl VbcCodegen {
         label: Option<&str>,
         pattern: &verum_ast::Pattern,
         iter: &Expr,
-        converted: Option<crate::types::TypeRef>,
+        converted: Option<(crate::module::FunctionId, crate::types::TypeRef)>,
         bounded_step: Option<(crate::types::TypeId, crate::types::TypeRef)>,
     ) -> CodegenResult<ActiveIteration> {
         // Compile the iterator expression and store in a proper mutable variable.
@@ -19155,9 +19158,20 @@ impl VbcCodegen {
         // object). By defining a named variable, the &mut self in next
         // correctly references the heap-allocated iterator object.
         let owns_cursor = converted.is_some();
-        let (iter_val, iterator) = if let Some(cursor) = converted {
-            let method = verum_ast::Ident::new("into_iter", iter.span);
-            let value = self.compile_method_call(iter, &method, &List::new(), None, &List::new())?;
+        let (iter_val, iterator) = if let Some((id, cursor)) = converted {
+            let function = self.ctx.lookup_function_by_id(id).cloned()
+                .or_internal("selected IntoIterator callable is missing")?;
+            if self.declared_receiver_kind(&function) != Some(verum_ast::method_dispatch::ReceiverKind::SelfValue)
+                || function.param_count != 1
+            {
+                return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                    "IntoIterator.into_iter must take its receiver by value".into()), iter.span));
+            }
+            let name = self.declared_callable_name(id)
+                .or_internal("selected IntoIterator callable has no declared name")?;
+            let value = self.compile_resolved_function_call(
+                &function, None, name.as_str(), std::slice::from_ref(iter), &List::new(),
+            )?;
             (value, Some(cursor))
         } else {
             (self.compile_expr(iter)?, self.source_expression_declaration(iter, None, 0))
@@ -19170,6 +19184,13 @@ impl VbcCodegen {
             (iterator.as_ref().and_then(|cursor| self.nominal_protocol_role(cursor, role)),
              iterator.as_ref().and_then(|cursor| self.proven_implementation_member(cursor, role, "Item")))
         };
+        if step_owner.is_none() && let Some(id) = iterator.as_ref().and_then(crate::types::TypeRef::base_type_id)
+            && self.type_by_id(id).is_some_and(|ty| ty.kind == crate::types::TypeKind::Record && ty.source_declaration.is_some())
+            && self.declared_runtime_carrier(id).is_none()
+        {
+            return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                "for-loop record has no declared Iterator implementation".into()), iter.span));
+        }
         self.ctx.enter_scope();
         let iter_reg = self.ctx.define_var("$for_iter", true);
         self.ctx.emit(Instruction::Mov {
@@ -19345,9 +19366,10 @@ impl VbcCodegen {
         // An owned iterable controls the transfer of each element through its
         // declared cursor. Reading its slots directly would leave two owners.
         let iterable = self.source_expression_declaration(iter, None, 0);
-        let converted = iterable.as_ref().and_then(|ty| self.proven_implementation_member(
-            ty, verum_common::well_known_types::WellKnownProtocol::IntoIterator, "IntoIter",
-        ));
+        let converted = match &iterable {
+            Some(ty) => self.proven_iteration_conversion(ty)?,
+            None => None,
+        };
         let borrowed = iterable.as_ref().and_then(|ty| self.borrowed_sequence_item(ty));
         let bounded_step = if converted.is_none() {
             iterable.as_ref().and_then(|ty| self.bounded_protocol_member(
