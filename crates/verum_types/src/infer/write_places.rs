@@ -597,6 +597,28 @@ impl TypeChecker {
             })
     }
 
+    pub(super) fn protocol_store_receiver<'a>(&mut self, place: &'a Expr) -> Result<Option<(&'a Expr, Type)>> {
+        let mut step = unparen(place);
+        while let Some((operand, _)) = place_operand(step) {
+            let ty = self.place_operand_type(operand)?;
+            let receiver = match &step.kind {
+                ExprKind::Unary { op: UnOp::Deref, .. } => Some(self.place_reference_head(&ty, operand.span)?),
+                ExprKind::Field { field, .. } => {
+                    let owner = self.record_conversion_head(&ty);
+                    self.lookup_field_type(&owner, &field.name).is_none().then_some(owner)
+                }
+                _ => None,
+            };
+            if let Some(owner @ (Type::Named { .. } | Type::Generic { .. })) = receiver
+                && self.find_deref_target_type(&owner, step.span)?.is_some()
+            {
+                return Ok(Some((unparen(operand), owner)));
+            }
+            step = unparen(operand);
+        }
+        Ok(None)
+    }
+
     fn check_explicit_mutable_deref(&mut self, receiver: &Type, span: Span) -> Result<()> {
         let receiver = self.place_reference_head(receiver, span)?;
         if matches!(receiver, Type::Named { .. } | Type::Generic { .. })
