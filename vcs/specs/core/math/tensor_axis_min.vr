@@ -1,0 +1,14 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: tensor axis out of bounds
+// @tags: math, tensor, axis, bounds
+
+module core.math.tensor_axis_limit;
+mount core.math.tensor.normalize_axis;
+
+fn probe_axis() -> Int {
+    normalize_axis(ISize.MIN, 3) as Int
+}
+
+fn main() -> Int { probe_axis() }

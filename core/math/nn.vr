@@ -60,7 +60,7 @@ fn sin<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_sin(x) }
 fn cos<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_cos(x) }
 fn tanh<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_tanh(x) }
 fn pow<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> { tensor_pow(a, b) }
-mount super.tensor.{matmul, transpose, softmax, sum_axis, mean_axis, var_axis};
+mount super.tensor.{matmul, transpose, softmax, sum_axis, mean_axis, var_axis, normalize_axis};
 mount super.tensor.{randn, rand, rand_uniform, index_select, scatter, unsqueeze, gather, mean, log_softmax};
 mount super.autodiff.{Differentiable, grad, value_and_grad, checkpoint};
 mount super.linalg.{Vector, Matrix};
@@ -1682,15 +1682,6 @@ fn expand_dims(x: &DynTensor<Float>, dims: &[USize]) -> DynTensor<Float> {
 // Unsqueeze at given axis
 fn unsqueeze(x: &DynTensor<Float>, axis: USize) -> DynTensor<Float> {
     @vbc(TENSOR_UNSQUEEZE, x, axis)
-}
-
-// Normalize negative axis to positive
-fn normalize_axis(axis: ISize, rank: USize) -> USize {
-    if axis < 0 {
-        (rank as ISize + axis) as USize
-    } else {
-        axis as USize
-    }
 }
 
 // Reshape tensor for broadcasting along specific axis
