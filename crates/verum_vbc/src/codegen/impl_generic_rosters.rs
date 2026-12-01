@@ -496,7 +496,7 @@ impl VbcCodegen {
         std::collections::HashMap<String, u16>,
         std::collections::HashMap<String, u16>,
     ) {
-        Self::extend_function_generic_scope(
+        crate::types::TypeParamId::extend_function_scope(
             function,
             self.declared_impl_generic_scope(implementation, generics),
         )

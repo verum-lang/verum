@@ -581,6 +581,29 @@ impl TypeId {
 pub struct TypeParamId(pub u16);
 
 impl TypeParamId {
+    /// Assign method-local witnesses after their owner's slots. A shadowing
+    /// local is distinct from the owner parameter with the same spelling.
+    pub(crate) fn extend_function_scope(
+        func: &verum_ast::FunctionDecl,
+        mut dense: std::collections::HashMap<String, u16>,
+    ) -> (std::collections::HashMap<String, u16>, std::collections::HashMap<String, u16>) {
+        use verum_ast::ty::GenericParamKind;
+        let mut next_id = dense.len() as u16;
+        let mut shadow = std::collections::HashMap::new();
+        for p in &func.generics {
+            if let GenericParamKind::Type { name, .. } | GenericParamKind::Meta { name, .. } | GenericParamKind::Const { name, .. } = &p.kind {
+                let name = name.name.to_string();
+                if !dense.contains_key(&name) {
+                    dense.insert(name, next_id);
+                    next_id += 1;
+                } else if !shadow.contains_key(&name) {
+                    shadow.insert(name, 0x8000 | shadow.len() as u16);
+                }
+            }
+        }
+        (dense, shadow)
+    }
+
     /// The protocol signature ABI reserves Self outside the ordinary owner
     /// parameters; the declaration and its call sites use this same slot.
     pub(crate) fn protocol_self(owner_arity: usize) -> Option<Self> {

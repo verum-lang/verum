@@ -600,3 +600,49 @@ fn resource_operands_preserve_the_enclosing_and_dynamic_binders() {
         }
     }
 }
+
+#[test]
+fn protocol_member_witnesses_preserve_owner_self_and_shadowed_parameters() {
+    let source = "
+        type Reads<T> is protocol { fn read(&self, value:T)->Bool; };
+        type Scope<T> is protocol {
+            fn owner(&self, item:&dyn Reads<T>)->Bool;
+            fn generic<U>(&self, item:&dyn Reads<U>)->Bool;
+            fn subject(&self, item:Self)->Self;
+            fn shadow<T>(&self, item:&dyn Reads<T>)->Bool;
+        };
+        type Envelope<T> is | Empty | Stored(&dyn Reads<T>);
+    ";
+    let module = compile(source);
+    for candidate in [&module, &deserialize_module(&serialize_module(&module).unwrap()).unwrap()] {
+        validate_module(candidate).expect("declaration-owned protocol and variant witnesses");
+    }
+    let scope = module.types.iter().position(|ty| module.get_string(ty.name) == Some("Scope")).unwrap();
+    for (ordinal, visible) in [(0, 1), (1, 3), (2, 0x4001), (3, 0x8001)] {
+        let mut candidate = module.clone();
+        let Some(TypeRef::Function {params, ..}) = &mut candidate.types[scope].variants[ordinal].payload else {
+            panic!("declared protocol method")
+        };
+        let operand = match &mut params[0] {
+            TypeRef::Reference {inner, ..} => {
+                let TypeRef::Dynamic(object) = inner.as_mut() else { panic!("dynamic reader") };
+                &mut object.bounds[0].args[0]
+            }
+            direct => direct,
+        };
+        assert_eq!(*operand, parameter(visible));
+        let escaped = if ordinal == 3 { 1 } else { 9 };
+        *operand = parameter(escaped);
+        for image in [&candidate, &deserialize_module(&serialize_module(&candidate).unwrap()).unwrap()] {
+            assert!(matches!(validate_module(image),
+                Err(verum_vbc::error::VbcError::InvalidTypeParamId(id)) if id == u32::from(escaped)));
+        }
+    }
+    let mut candidate = module;
+    let envelope = candidate.types.iter().position(|ty| candidate.get_string(ty.name) == Some("Envelope")).unwrap();
+    let field = &mut candidate.types[envelope].variants[1].fields[0];
+    field.type_ref = parameter(9);
+    for image in [&candidate, &deserialize_module(&serialize_module(&candidate).unwrap()).unwrap()] {
+        assert!(matches!(validate_module(image), Err(verum_vbc::error::VbcError::InvalidTypeParamId(9))));
+    }
+}

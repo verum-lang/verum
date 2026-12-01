@@ -96,17 +96,21 @@ struct Validator<'a> {
 #[derive(Clone, Copy)]
 struct WitnessScope<'a> {
     parameters: &'a [crate::types::TypeParamDescriptor],
+    member_slots: &'a [u16],
     local_binders: u32,
 }
 
-impl WitnessScope<'_> {
+impl<'a> WitnessScope<'a> {
+    fn declared(parameters: &'a [crate::types::TypeParamDescriptor]) -> Self {
+        Self { parameters, member_slots: &[], local_binders: 0 }
+    }
+
     fn admits(self, id: crate::types::TypeParamId) -> bool {
-        let index = u32::from(id.0);
-        index < self.local_binders
-            || self
-                .parameters
-                .iter()
-                .any(|param| u32::from(param.id.0) == index - self.local_binders)
+        let Some(index) = u32::from(id.0).checked_sub(self.local_binders) else {
+            return true;
+        };
+        self.parameters.iter().any(|param| u32::from(param.id.0) == index)
+            || self.member_slots.contains(&(index as u16))
     }
 }
 
@@ -237,10 +241,7 @@ impl<'a> Validator<'a> {
             self.errors.push(VbcError::InvalidStringId(desc.name.0));
         }
 
-        let scope = Some(WitnessScope {
-            parameters: &desc.type_params,
-            local_binders: 0,
-        });
+        let scope = Some(WitnessScope::declared(&desc.type_params));
         if let Some(target) = &desc.alias_target {
             self.validate_scoped_type_ref(target, 0, false, scope);
         }
@@ -254,12 +255,7 @@ impl<'a> Validator<'a> {
             }
         }
 
-        // Validate variant payloads
-        for variant in &desc.variants {
-            if let Some(ref payload) = variant.payload {
-                self.validate_type_ref(payload, 0);
-            }
-        }
+        self.validate_variants(desc);
 
         // The implementation owns these binders independently of the nominal
         // receiver. Its argument count belongs to the declared protocol.
@@ -287,6 +283,61 @@ impl<'a> Validator<'a> {
         }
     }
 
+    fn validate_variants(&mut self, desc: &TypeDescriptor) {
+        use crate::types::{TypeKind, TypeParamId};
+        use verum_ast::decl::{ProtocolItemKind, TypeDeclBody};
+
+        let protocol = desc.source_declaration.as_ref().and_then(|source| match &source.body {
+            TypeDeclBody::Protocol(body) => Some((body, source.generics.len())),
+            _ => None,
+        });
+        let mut methods = protocol.into_iter().flat_map(|(body, _)| {
+            body.items.iter().filter_map(|item| match &item.kind {
+                ProtocolItemKind::Function { decl, .. } => Some(decl),
+                _ => None,
+            })
+        });
+        let owner_slots = protocol.and_then(|(_, arity)| {
+            let mut slots: HashMap<_, _> = desc.type_params.iter().map(|parameter| {
+                Some((self.module.get_string(parameter.name)?.to_owned(), parameter.id.0))
+            }).collect::<Option<_>>()?;
+            slots.entry("Self".into()).or_insert(TypeParamId::protocol_self(arity)?.0);
+            Some(slots)
+        });
+        let owner_scope = WitnessScope::declared(&desc.type_params);
+        for variant in &desc.variants {
+            let method = methods.next();
+            if let Some(payload) = &variant.payload {
+                if let Some(method) = method {
+                    let Some(owner_slots) = &owner_slots else {
+                        self.errors.push(VbcError::Deserialization("invalid protocol member binder".into()));
+                        continue;
+                    };
+                    if owner_slots.len().saturating_add(method.generics.len()) >= usize::from(u16::MAX) {
+                        self.errors.push(VbcError::Deserialization("protocol member exceeds witness index space".into()));
+                        continue;
+                    }
+                    let (mut visible, shadow) = TypeParamId::extend_function_scope(method, owner_slots.clone());
+                    visible.extend(shadow);
+                    let slots: smallvec::SmallVec<[u16; 8]> = visible.into_values().collect();
+                    let scope = WitnessScope { member_slots: &slots, ..WitnessScope::declared(&[]) };
+                    self.validate_scoped_type_ref(payload, 0, false, Some(scope));
+                } else if desc.kind == TypeKind::Protocol && desc.source_declaration.is_none() {
+                    // Legacy method catalogues do not carry the method's lexical declaration.
+                    self.validate_type_ref(payload, 0);
+                } else {
+                    self.validate_scoped_type_ref(payload, 0, false, Some(owner_scope));
+                }
+            }
+            for field in &variant.fields {
+                self.validate_scoped_type_ref(&field.type_ref, 0, false, Some(owner_scope));
+                if let Some(declaration) = &field.declaration_type {
+                    self.validate_scoped_type_ref(declaration, 0, false, Some(owner_scope));
+                }
+            }
+        }
+    }
+
     /// Validates a type reference (with depth check for circularity).
     fn validate_type_ref(&mut self, type_ref: &TypeRef, depth: usize) {
         self.validate_type_ref_in_record(type_ref, depth, false);
@@ -297,10 +348,7 @@ impl<'a> Validator<'a> {
     }
 
     fn validate_function_operand(&mut self, ty: &TypeRef, function: &FunctionDescriptor) {
-        let scope = WitnessScope {
-            parameters: &function.type_params,
-            local_binders: 0,
-        };
+        let scope = WitnessScope::declared(&function.type_params);
         self.validate_scoped_type_ref(ty, 0, false, Some(scope));
     }
 
@@ -415,7 +463,7 @@ impl<'a> Validator<'a> {
                 if let Err(message) = crate::dynamic_protocol::validate(object, &|id| self.module.get_type(id)) {
                     self.errors.push(VbcError::Deserialization(message.into_string()));
                 }
-                let scope = scope.unwrap_or(WitnessScope {parameters: &[], local_binders: 0});
+                let scope = scope.unwrap_or(WitnessScope::declared(&[]));
                 let Some(local_binders) = scope.local_binders.checked_add(1) else {
                     self.errors.push(VbcError::Deserialization("dynamic subject scope overflow".into()));
                     return;
@@ -511,10 +559,7 @@ impl<'a> Validator<'a> {
 
         // All declaration-owned types share the same function scope, including
         // semantic signatures, yielded values, generic defaults and bounds.
-        let scope = WitnessScope {
-            parameters: &desc.type_params,
-            local_binders: 0,
-        };
+        let scope = WitnessScope::declared(&desc.type_params);
         for ty in desc.type_references() {
             self.validate_scoped_type_ref(ty, 0, false, Some(scope));
         }
