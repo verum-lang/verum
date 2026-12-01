@@ -1,0 +1,201 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: text, formatting, debug, ownership
+
+module public_debug_members;
+mount core.base.protocols.{Debug, Formatter, FormatError, FormatSpec, TextAlignment};
+mount core.base.iterator.Iterator;
+mount core.text.format.{DebugStruct, DebugTuple, DebugList, DebugMap};
+
+type Word is { text: Text };
+implement Debug for Word {
+    fn fmt_debug(&self, out: &mut Formatter) -> Result<(), FormatError> {
+        out.write_str(&self.text)
+    }
+}
+type Refusal is {};
+implement Debug for Refusal {
+    fn fmt_debug(&self, out: &mut Formatter) -> Result<(), FormatError> {
+        out.write_str("partial")?;
+        Result.Err(FormatError {})
+    }
+}
+type Uncalled is {};
+implement Debug for Uncalled {
+    fn fmt_debug(&self, out: &mut Formatter) -> Result<(), FormatError> {
+        panic("formatting continued after the first error")
+    }
+}
+
+type Words is { n: Int };
+implement Iterator for Words {
+    type Item = Word;
+    fn next(&mut self) -> Maybe<Word> {
+        self.n += 1;
+        match self.n { 1 => Maybe.Some(Word { text: "a" }), 2 => Maybe.Some(Word { text: "bc" }), _ => Maybe.None }
+    }
+}
+
+fn fill_record(fields: &mut DebugStruct, x: Text, y: Text, a: &Word, b: &Word) -> Bool {
+    fields.field(x, a).field(y, b).finish().is_ok()
+}
+
+fn record(out: &mut Formatter, title: Text, x: Text, y: Text, a: &Word, b: &Word) -> Bool {
+    let mut fields = out.debug_struct(title);
+    fill_record(&mut fields, x, y, a, b)
+}
+
+fn fill_tuple(fields: &mut DebugTuple, a: &Word) -> Bool {
+    fields.field(a).finish().is_ok()
+}
+
+fn tuple(out: &mut Formatter, a: &Word) -> Bool {
+    let mut fields = out.debug_tuple("Wide");
+    fill_tuple(&mut fields, a)
+}
+
+fn fill_sequence(items: &mut DebugList, a: &Word, words: Words) -> Bool {
+    items.entry(a);
+    items.entries(words);
+    items.finish().is_ok()
+}
+
+fn sequence(out: &mut Formatter, a: &Word, words: Words) -> Bool {
+    let mut items = out.debug_list();
+    fill_sequence(&mut items, a, words)
+}
+
+fn fill_mapping(items: &mut DebugMap, k1: &Word, v1: &Word, k2: &Word, v2: &Word) -> Bool {
+    items.entry(k1, v1).entry(k2, v2).finish().is_ok()
+}
+
+fn mapping(out: &mut Formatter, k1: &Word, v1: &Word, k2: &Word, v2: &Word) -> Bool {
+    let mut items = out.debug_map();
+    fill_mapping(&mut items, k1, v1, k2, v2)
+}
+
+fn fill_bad_record(fields: &mut DebugStruct, x: Text, y: Text, z: Text, a: &Word, b: &Refusal, c: &Uncalled) -> Bool {
+    fields.field(x, a).field(y, b).field(z, c).finish().is_err()
+}
+
+fn bad_record(out: &mut Formatter, title: Text, x: Text, y: Text, z: Text, a: &Word, b: &Refusal, c: &Uncalled) -> Bool {
+    let mut fields = out.debug_struct(title);
+    fill_bad_record(&mut fields, x, y, z, a, b, c)
+}
+
+fn fill_bad_tuple(fields: &mut DebugTuple, b: &Refusal) -> Bool {
+    fields.field(b).finish().is_err()
+}
+
+fn bad_tuple(out: &mut Formatter, b: &Refusal) -> Bool {
+    let mut fields = out.debug_tuple("Tuple");
+    fill_bad_tuple(&mut fields, b)
+}
+
+fn fill_bad_list(items: &mut DebugList, b: &Refusal, c: &Uncalled) -> Bool {
+    items.entry(b).entry(c).finish().is_err()
+}
+
+fn bad_list(out: &mut Formatter, b: &Refusal, c: &Uncalled) -> Bool {
+    let mut items = out.debug_list();
+    fill_bad_list(&mut items, b, c)
+}
+
+fn fill_bad_key(items: &mut DebugMap, b: &Refusal, c: &Uncalled) -> Bool {
+    items.entry(b, c).finish().is_err()
+}
+
+fn bad_key(out: &mut Formatter, b: &Refusal, c: &Uncalled) -> Bool {
+    let mut items = out.debug_map();
+    fill_bad_key(&mut items, b, c)
+}
+
+fn fill_bad_value(items: &mut DebugMap, a: &Word, b: &Refusal) -> Bool {
+    items.entry(a, b).finish().is_err()
+}
+
+fn bad_value(out: &mut Formatter, a: &Word, b: &Refusal) -> Bool {
+    let mut items = out.debug_map();
+    fill_bad_value(&mut items, a, b)
+}
+
+fn probe_record() -> Int {
+    let mut buffer: Text = "record=";
+    {
+        let mut out = Formatter.new(&mut buffer);
+        if !record(&mut out, "Rect", "x", "y", &Word { text:"12" }, &Word { text:"7" }) { return 0; }
+    }
+    if buffer == "record=Rect { x: 12, y: 7 }" { 1 } else { 0 }
+}
+
+fn probe_tuple_spec() -> Int {
+    let mut buffer: Text = "spec=";
+    {
+        let mut out = Formatter.with_spec(&mut buffer, FormatSpec.new().with_precision(1));
+        if !tuple(&mut out, &Word { text:"long" }) { return 0; }
+    }
+    if buffer == "spec=W(l)" { 1 } else { 0 }
+}
+
+fn probe_tuple_width() -> Int {
+    let mut buffer: Text = "|";
+    {
+        let spec = FormatSpec.new().with_width(5).with_align(TextAlignment.Right);
+        let mut out = Formatter.with_spec(&mut buffer, spec);
+        if !tuple(&mut out, &Word { text: "Z" }) { return 0; }
+    }
+    if buffer == "| Wide(    Z)" { 1 } else { 0 }
+}
+
+fn probe_list_iterator() -> Int {
+    let mut buffer = Text.new();
+    {
+        let mut out = Formatter.new(&mut buffer);
+        if !sequence(&mut out, &Word { text:"start" }, Words { n:0 }) { return 0; }
+    }
+    if buffer == "[start, a, bc]" { 1 } else { 0 }
+}
+
+fn probe_map() -> Int {
+    let mut buffer = Text.new();
+    {
+        let mut out = Formatter.new(&mut buffer);
+        if !mapping(&mut out, &Word { text:"left" }, &Word { text:"1" },
+            &Word { text:"right" }, &Word { text:"2" }) { return 0; }
+    }
+    if buffer == "{left: 1, right: 2}" { 1 } else { 0 }
+}
+
+fn probe_empty() -> Int {
+    let mut buffer = Text.new();
+    { let mut out = Formatter.new(&mut buffer); if out.debug_struct("Unit").finish().is_err() { return 0; } }
+    { let mut out = Formatter.new(&mut buffer); if out.debug_tuple("Tuple").finish().is_err() { return 0; } }
+    { let mut out = Formatter.new(&mut buffer); if out.debug_list().finish().is_err() { return 0; } }
+    { let mut out = Formatter.new(&mut buffer); if out.debug_map().finish().is_err() { return 0; } }
+    if buffer == "Unit {  }Tuple()[]{}" { 1 } else { 0 }
+}
+
+fn probe_reject_fields() -> Int {
+    let mut buffer: Text = "intact";
+    {
+        let mut out = Formatter.new(&mut buffer);
+        if !bad_record(&mut out, "Point", "first", "bad", "last", &Word {text:"ok"}, &Refusal {}, &Uncalled {}) {return 0;}
+    }
+    { let mut out = Formatter.new(&mut buffer); if !bad_tuple(&mut out, &Refusal {}) {return 0;} }
+    { let mut out = Formatter.new(&mut buffer); if !bad_list(&mut out, &Refusal {}, &Uncalled {}) {return 0;} }
+    if buffer == "intact" {1} else {0}
+}
+
+fn probe_reject_map() -> Int {
+    let mut buffer: Text = "intact";
+    { let mut out = Formatter.new(&mut buffer); if !bad_key(&mut out, &Refusal {}, &Uncalled {}) {return 0;} }
+    { let mut out = Formatter.new(&mut buffer); if !bad_value(&mut out, &Word {text:"key"}, &Refusal {}) {return 0;} }
+    if buffer == "intact" {1} else {0}
+}
+
+fn main() -> Int {
+    if probe_record() == 1 && probe_tuple_spec() == 1 && probe_tuple_width() == 1 && probe_list_iterator() == 1 && probe_map() == 1
+        && probe_empty() == 1 && probe_reject_fields() == 1 && probe_reject_map() == 1 {0} else {1}
+}

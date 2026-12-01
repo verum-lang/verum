@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E405
+// @tags: text, formatting, protocols
+module non_debug_member;
+mount core.base.protocols.Formatter;
+type Plain is { raw: Int };
+fn refused(f: &mut Formatter, value: &Plain) {
+    let mut list = f.debug_list();
+    list.entry(value);
+}

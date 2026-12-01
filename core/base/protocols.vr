@@ -614,10 +614,8 @@ implement Default for FormatSpec {
 
 /// Formatter state for writing formatted output.
 ///
-/// SINGLE canonical formatter (task #48): carries the output buffer
-/// AND the active format spec. The writing methods' canonical bodies
-/// live in `core/text/format.vr`'s `implement Formatter` block;
-/// constructors live here beside the type.
+/// A formatter borrows its output buffer and applies its active format
+/// specification when writing components of a debug representation.
 public type Formatter is {
     buffer: &mut Text,
     spec: FormatSpec,
@@ -1064,6 +1062,192 @@ implement Formatter {
     public fn write_char(&mut self, c: Char) -> Result<(), FormatError> {
         self.buffer.push(c);
         Result.Ok(())
+    }
+}
+
+// =============================================================================
+// Structured debug formatting
+// =============================================================================
+
+implement Formatter {
+
+    // =========================================================================
+    // Debug Formatting
+    // =========================================================================
+
+    // Format as debug output.
+    public fn debug<T: Debug>(&mut self, value: &T) -> Result<(), FormatError> {
+        value.fmt_debug(self)
+    }
+
+    public fn debug_struct(&mut self, name: Text) -> DebugStruct {
+        DebugStruct { formatter: self, members: DebugMembers.new(DebugShape.NamedStruct(name)) }
+    }
+
+    public fn debug_tuple(&mut self, name: Text) -> DebugTuple {
+        DebugTuple { formatter: self, members: DebugMembers.new(DebugShape.NamedTuple(name)) }
+    }
+
+    public fn debug_list(&mut self) -> DebugList {
+        DebugList { formatter: self, members: DebugMembers.new(DebugShape.Sequence) }
+    }
+
+    public fn debug_map(&mut self) -> DebugMap {
+        DebugMap { formatter: self, members: DebugMembers.new(DebugShape.Mapping) }
+    }
+}
+
+type DebugShape is NamedStruct(Text) | NamedTuple(Text) | Sequence | Mapping;
+
+type DebugMembers is {
+    shape: DebugShape,
+    entries: List<(Maybe<Text>, Text)>,
+    error: Maybe<FormatError>,
+};
+
+fn render_debug_member<T: Debug>(value: &T) -> Result<Text, FormatError> {
+    let mut buffer = Text.new();
+    {
+        let mut formatter = Formatter.new(&mut buffer);
+        value.fmt_debug(&mut formatter)?;
+    }
+    Result.Ok(buffer)
+}
+
+implement DebugMembers {
+    fn new(shape: DebugShape) -> Self {
+        Self { shape, entries: List.new(), error: Maybe.None }
+    }
+
+    fn add(&mut self, name: Maybe<Text>, result: Result<Text, FormatError>) {
+        match result {
+            Result.Ok(text) => self.entries.push((name, text)),
+            Result.Err(error) => { self.error = Maybe.Some(error); },
+        }
+    }
+
+    fn write(&self, out: &mut Formatter) -> Result<(), FormatError> {
+        if let Maybe.Some(error) = &self.error { return Result.Err(*error); }
+
+        match &self.shape {
+            DebugShape.NamedStruct(name) => { out.write_str(name)?; out.write_str(" { ")?; },
+            DebugShape.NamedTuple(name) => { out.write_str(name)?; out.write_char('(')?; },
+            DebugShape.Sequence => { out.write_char('[')?; },
+            DebugShape.Mapping => { out.write_char('{')?; },
+        }
+
+        let mut i = 0;
+        while i < self.entries.len() {
+            if i > 0 { out.write_str(", ")?; }
+            let (name, value) = &self.entries[i];
+            if let Maybe.Some(label) = name { out.write_str(label)?; out.write_str(": ")?; }
+            out.write_str(value)?;
+            i += 1;
+        }
+
+        match &self.shape {
+            DebugShape.NamedStruct(_) => out.write_str(" }"),
+            DebugShape.NamedTuple(_) => out.write_char(')'),
+            DebugShape.Sequence => out.write_char(']'),
+            DebugShape.Mapping => out.write_char('}'),
+        }
+    }
+}
+
+// Debug builders borrow the destination until their last use. Each keeps
+// owned member text and returns the first formatting error from finish.
+public type DebugStruct is { formatter: &mut Formatter, members: DebugMembers };
+
+implement DebugStruct {
+    public fn field<T: Debug>(&mut self, name: Text, value: &T) -> &mut DebugStruct {
+        if self.members.error.is_none() {
+            let member = render_debug_member(value);
+            self.members.add(Maybe.Some(name), member);
+        }
+        self
+    }
+
+    public fn finish(&mut self) -> Result<(), FormatError> {
+        let out: &mut Formatter = &mut *self.formatter;
+        self.members.write(out)
+    }
+}
+
+public type DebugTuple is { formatter: &mut Formatter, members: DebugMembers };
+
+implement DebugTuple {
+    public fn field<T: Debug>(&mut self, value: &T) -> &mut DebugTuple {
+        if self.members.error.is_none() {
+            let member = render_debug_member(value);
+            self.members.add(Maybe.None, member);
+        }
+        self
+    }
+
+    public fn finish(&mut self) -> Result<(), FormatError> {
+        let out: &mut Formatter = &mut *self.formatter;
+        self.members.write(out)
+    }
+}
+
+public type DebugList is { formatter: &mut Formatter, members: DebugMembers };
+
+implement DebugList {
+    public fn entry<T: Debug>(&mut self, value: &T) -> &mut DebugList {
+        if self.members.error.is_none() {
+            let member = render_debug_member(value);
+            self.members.add(Maybe.None, member);
+        }
+        self
+    }
+
+    public fn entries<I: Iterator>(&mut self, mut iter: I) -> &mut DebugList
+    where I.Item: Debug
+    {
+        while self.members.error.is_none() {
+            match iter.next() {
+                Maybe.Some(item) => {
+                    let mut buffer = Text.new();
+                    let result = {
+                        let mut formatter = Formatter.new(&mut buffer);
+                        item.fmt_debug(&mut formatter)
+                    };
+                    match result {
+                        Result.Ok(_) => self.members.add(Maybe.None, Result.Ok(buffer)),
+                        Result.Err(error) => { self.members.error = Maybe.Some(error); },
+                    }
+                },
+                Maybe.None => break,
+            }
+        }
+        self
+    }
+
+    public fn finish(&mut self) -> Result<(), FormatError> {
+        let out: &mut Formatter = &mut *self.formatter;
+        self.members.write(out)
+    }
+}
+
+public type DebugMap is { formatter: &mut Formatter, members: DebugMembers };
+
+implement DebugMap {
+    public fn entry<K: Debug, V: Debug>(&mut self, key: &K, value: &V) -> &mut DebugMap {
+        if self.members.error.is_none() {
+            match render_debug_member(key) {
+                Result.Ok(name) => {
+                    let member = render_debug_member(value);
+                    self.members.add(Maybe.Some(name), member);
+                },
+                Result.Err(error) => { self.members.error = Maybe.Some(error); },
+            }
+        }
+        self
+    }
+
+    public fn finish(&mut self) -> Result<(), FormatError> {
+        let out: &mut Formatter = &mut *self.formatter;
+        self.members.write(out)
     }
 }
 
