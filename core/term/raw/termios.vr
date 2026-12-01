@@ -15,7 +15,7 @@
 // Spec: 40-terminal-tui-architecture.md §4.5
 // =============================================================================
 
-@cfg(not(target_os = "windows"))
+@cfg(any(target_os = "linux", target_os = "macos"))
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
     stratum: MsfsStratum.LFnd,
@@ -23,117 +23,44 @@
 )
 module core.term.raw.termios;
 
-mount core.sys.{FileDesc, OSError};
+mount core.sys.common.FileDesc;
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.{read_terminal_attributes, write_terminal_attributes, make_terminal_raw};
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{ioctl, TCGETS, TCSETSF};
 mount core.collections.list.List;
 mount core.io.{Read, Write, IoResult, StreamError, IoErrorKind};
-mount super.{TerminalMode, TermiosState, TerminalSize, RawTerminal, CursorShape};
+mount super.{TerminalMode, TermiosState, TerminalSize, RawTerminal, CursorShape, blocking_read, write_chunk};
 mount super.escape.{EscapeWriter, ClearMode};
 
-// =============================================================================
-// FFI: POSIX termios and ioctl
-// =============================================================================
-
-// FFI signatures use C-ABI integer widths (T0.4.2 Phase 2 sweep):
-//  * `int fildes / fd` → `Int32` (POSIX `int`, 32-bit signed)
-//  * `int actions` → `Int32`
-//  * `unsigned long request` → `UInt64` (POSIX `unsigned long`, 64-bit on
-//  macOS / Linux LP64; Verum doesn't target ILP32 POSIX)
-//  * `size_t count` / `ssize_t` return → `Int` (i64 covers ssize_t signed
-//  range and size_t below 2^63 — same convention used by
-//  `core/sys/darwin/libsystem.vr` `read`/`write` declarations)
-//
-
-// Bare `Int` (i64) at the FFI boundary makes LLVM emit
-// `call i32 @tcgetattr(i64 %fd, ...)` which the verifier rejects in
-// strict mode and which silently reads garbage from the high bits of
-// the register the C ABI returned in lenient mode.
-@ffi("libc")
-extern {
-    /// Get terminal attributes
-    fn tcgetattr(fd: Int32, termios: &mut [Byte; 60]) -> Int32;
-
-    /// Set terminal attributes
-    fn tcsetattr(fd: Int32, actions: Int32, termios: &[Byte; 60]) -> Int32;
-
-    /// Check if fd is a terminal
-    fn isatty(fd: Int32) -> Int32;
-
-    /// Write to file descriptor (low-level)
-    fn write(fd: Int32, buf: &Byte, count: Int) -> Int;
-
-    /// Read from file descriptor (low-level)
-    fn read(fd: Int32, buf: &unsafe mut Byte, count: Int) -> Int;
+@cfg(target_os = "macos")
+fn read_state(fd: FileDesc) -> IoResult<TermiosState> {
+    let mut state = TermiosState { darwin: [0_u8; 72] };
+    match read_terminal_attributes(fd, &mut state.darwin[..]) {
+        Result.Ok(_) => Result.Ok(state), Result.Err(error) => Result.Err(StreamError.from_os(error)),
+    }
 }
 
-
-// =============================================================================
-// Termios constants
-// =============================================================================
-
-/// Apply changes immediately
-const TCSANOW: Int32 = 0;
-/// Apply after all output is transmitted
-const TCSADRAIN: Int32 = 1;
-/// Apply after output transmitted, flush pending input
-const TCSAFLUSH: Int32 = 2;
-
-// =============================================================================
-// Termios byte offsets for field manipulation
-// =============================================================================
-// struct termios layout (Linux x86_64 / macOS):
-//  c_iflag: offset 0, 4 bytes (input flags)
-//  c_oflag: offset 4, 4 bytes (output flags)
-//  c_cflag: offset 8, 4 bytes (control flags)
-//  c_lflag: offset 12, 4 bytes (local flags)
-// Linux:
-//  c_line: offset 16, 1 byte
-//  c_cc: offset 17, 32 bytes (control chars)
-// macOS:
-//  c_cc: offset 16, 20 bytes (control chars)
-//  c_ispeed: offset 36, 4 bytes
-//  c_ospeed: offset 40, 4 bytes
-
-const IFLAG_OFFSET: Int = 0;
-const OFLAG_OFFSET: Int = 4;
-const CFLAG_OFFSET: Int = 8;
-const LFLAG_OFFSET: Int = 12;
-
-// c_cc indices (POSIX standard)
 @cfg(target_os = "linux")
-const CC_OFFSET: Int = 17;
+fn read_state(fd: FileDesc) -> IoResult<TermiosState> {
+    let mut state = TermiosState { linux: [0_u8; 36] };
+    let result = { let ptr = (&mut state.linux[..]).as_mut_ptr(); ioctl(fd, TCGETS as UInt64, ptr as Int) };
+    match result { Result.Ok(_) => Result.Ok(state), Result.Err(error) => Result.Err(StreamError.from_os(error)) }
+}
+
 @cfg(target_os = "macos")
-const CC_OFFSET: Int = 16;
+fn apply_state(fd: FileDesc, state: &TermiosState) -> IoResult<()> {
+    match write_terminal_attributes(fd, &state.darwin[..]) {
+        Result.Ok(_) => Result.Ok(()), Result.Err(error) => Result.Err(StreamError.from_os(error)),
+    }
+}
 
-const VMIN_INDEX: Int = 6;   // Minimum bytes for noncanonical read
-const VTIME_INDEX: Int = 5;  // Timeout for noncanonical read
-
-// Input flags (c_iflag)
-const IGNBRK: UInt32  = 0o000001;
-const BRKINT: UInt32  = 0o000002;
-const PARMRK: UInt32  = 0o000010;
-const ISTRIP: UInt32  = 0o000040;
-const INLCR: UInt32   = 0o000100;
-const IGNCR: UInt32   = 0o000200;
-const ICRNL: UInt32   = 0o000400;
-const IXON: UInt32    = 0o002000;
-const IXOFF: UInt32   = 0o010000;
-const IXANY: UInt32   = 0o020000;
-const INPCK: UInt32   = 0o000020;
-
-// Output flags (c_oflag)
-const OPOST: UInt32 = 0o000001;
-
-// Control flags (c_cflag)
-const CSIZE: UInt32 = 0o000060;
-const CS8: UInt32   = 0o000060;
-const PARENB: UInt32 = 0o000400;
-
-// Local flags (c_lflag)
-const ECHO: UInt32   = 0o000010;
-const ECHONL: UInt32 = 0o000100;
-const ICANON: UInt32 = 0o000002;
-const ISIG: UInt32   = 0o000001;
-const IEXTEN: UInt32 = 0o100000;
+@cfg(target_os = "linux")
+fn apply_state(fd: FileDesc, state: &TermiosState) -> IoResult<()> {
+    match ioctl(fd, TCSETSF as UInt64, (&state.linux[..]).as_ptr() as Int) {
+        Result.Ok(_) => Result.Ok(()), Result.Err(error) => Result.Err(StreamError.from_os(error)),
+    }
+}
 
 // =============================================================================
 // PosixTerminal — POSIX implementation of RawTerminal
@@ -144,36 +71,19 @@ const IEXTEN: UInt32 = 0o100000;
 public type PosixTerminal is {
     mode: TerminalMode,
     write_buf: List<Byte>,
+    written: Int,
 };
 
 implement PosixTerminal {
     /// Create a new PosixTerminal for stdin (fd 0).
     /// Saves original termios state for later restoration.
     public fn new() -> IoResult<PosixTerminal> {
-        let fd = FileDesc(0);
-        let mut state = TermiosState { data: [0; 60] };
-        let result = tcgetattr(fd.0, &mut state.data);
-        if result != 0 {
-            return Result.Err(StreamError.from_errno());
-        }
-        Result.Ok(PosixTerminal {
-            mode: TerminalMode {
-                original: state,
-                fd: fd,
-                is_raw: false,
-                is_alternate: false,
-            },
-            write_buf: List.new(),
-        })
+        PosixTerminal.from_fd(FileDesc.from_raw(0))
     }
 
-    /// Create a PosixTerminal for an arbitrary file descriptor.
+    /// Save attributes from the supplied terminal descriptor.
     public fn from_fd(fd: FileDesc) -> IoResult<PosixTerminal> {
-        let mut state = TermiosState { data: [0; 60] };
-        let result = tcgetattr(fd.0, &mut state.data);
-        if result != 0 {
-            return Result.Err(StreamError.from_errno());
-        }
+        let state = read_state(fd)?;
         Result.Ok(PosixTerminal {
             mode: TerminalMode {
                 original: state,
@@ -182,28 +92,18 @@ implement PosixTerminal {
                 is_alternate: false,
             },
             write_buf: List.new(),
+            written: 0,
         })
     }
 
     /// Flush the write buffer to the underlying fd.
     public fn flush(&mut self) -> IoResult<()> {
-        if self.write_buf.len() == 0 {
-            return Result.Ok(());
-        }
-        let total = self.write_buf.len();
-        let mut written = 0;
-        while written < total {
-            let n = write(
-                self.mode.fd.0,
-                &self.write_buf[written],
-                total - written,
-            );
-            if n < 0 {
-                return Result.Err(StreamError.from_errno());
-            }
-            written = written + n;
+        while self.written < self.write_buf.len() {
+            let count = write_chunk(self.mode.fd, &self.write_buf.as_slice()[self.written..])?;
+            self.written += count;
         }
         self.write_buf.clear();
+        self.written = 0;
         Result.Ok(())
     }
 
@@ -231,21 +131,17 @@ implement PosixTerminal {
 
 implement RawTerminal for PosixTerminal {
     fn enable_raw_mode(&mut self) -> IoResult<()> {
-        let mut raw = self.mode.original;
-        apply_raw_flags(&mut raw);
-        let result = tcsetattr(self.mode.fd.0, TCSAFLUSH, &raw.data);
-        if result != 0 {
-            return Result.Err(StreamError.from_errno());
-        }
+        if self.mode.is_raw { return Result.Ok(()); }
+        let mut raw = read_state(self.mode.fd)?;
+        apply_raw_flags(&mut raw)?;
+        apply_state(self.mode.fd, &raw)?;
         self.mode.is_raw = true;
         Result.Ok(())
     }
 
     fn disable_raw_mode(&mut self) -> IoResult<()> {
-        let result = tcsetattr(self.mode.fd.0, TCSAFLUSH, &self.mode.original.data);
-        if result != 0 {
-            return Result.Err(StreamError.from_errno());
-        }
+        if !self.mode.is_raw { return Result.Ok(()); }
+        apply_state(self.mode.fd, &self.mode.original)?;
         self.mode.is_raw = false;
         Result.Ok(())
     }
@@ -271,7 +167,7 @@ implement RawTerminal for PosixTerminal {
     }
 
     fn is_tty(&self) -> Bool {
-        isatty(self.mode.fd.0) == 1
+        read_state(self.mode.fd).is_ok()
     }
 
     fn set_mouse_capture(&mut self, enable: Bool) -> IoResult<()> {
@@ -409,12 +305,7 @@ implement EscapeWriter for PosixTerminal {
 
 implement Read for PosixTerminal {
     fn read(&mut self, buf: &mut [Byte]) -> IoResult<Int> {
-        let n = read(self.mode.fd.0, buf as &unsafe mut Byte, buf.len());
-        if n < 0 {
-            Result.Err(StreamError.from_errno())
-        } else {
-            Result.Ok(n)
-        }
+        blocking_read(self.mode.fd, buf)
     }
 }
 
@@ -447,54 +338,36 @@ implement Drop for PosixTerminal {
 // Helpers
 // =============================================================================
 
-/// Apply raw mode flags to a termios state.
-/// Equivalent to cfmakeraw(3):
-///  - Disable ECHO, ICANON, ISIG, IEXTEN (local flags)
-///  - Disable IXON, ICRNL, BRKINT, INPCK, ISTRIP (input flags)
-///  - Disable OPOST (output flags)
-///  - Set CS8 (control flags), VMIN=1, VTIME=0
-fn apply_raw_flags(state: &mut TermiosState) {
-    // Read current flag values as UInt32 from byte arrays
-    let iflag = read_u32(&state.data, IFLAG_OFFSET);
-    let oflag = read_u32(&state.data, OFLAG_OFFSET);
-    let cflag = read_u32(&state.data, CFLAG_OFFSET);
-    let lflag = read_u32(&state.data, LFLAG_OFFSET);
-
-    // Input: disable special processing
-    let new_iflag = iflag & !(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
-
-    // Output: disable post-processing
-    let new_oflag = oflag & !OPOST;
-
-    // Control: clear size bits, set CS8
-    let new_cflag = (cflag & !(CSIZE | PARENB)) | CS8;
-
-    // Local: disable echo, canonical mode, signals, extensions
-    let new_lflag = lflag & !(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
-
-    // Write back modified flags
-    write_u32(&mut state.data, IFLAG_OFFSET, new_iflag);
-    write_u32(&mut state.data, OFLAG_OFFSET, new_oflag);
-    write_u32(&mut state.data, CFLAG_OFFSET, new_cflag);
-    write_u32(&mut state.data, LFLAG_OFFSET, new_lflag);
-
-    // Set VMIN=1 (minimum 1 byte for read), VTIME=0 (no timeout)
-    state.data[CC_OFFSET + VMIN_INDEX] = 1;
-    state.data[CC_OFFSET + VTIME_INDEX] = 0;
+@cfg(target_os = "macos")
+fn apply_raw_flags(state: &mut TermiosState) -> IoResult<()> {
+    match make_terminal_raw(&mut state.darwin[..]) {
+        Result.Ok(_) => Result.Ok(()), Result.Err(error) => Result.Err(StreamError.from_os(error)),
+    }
 }
 
-/// Read a little-endian UInt32 from a byte array at the given offset.
-fn read_u32(data: &[Byte; 60], offset: Int) -> UInt32 {
-    (data[offset] as UInt32)
-        | ((data[offset + 1] as UInt32) << 8)
-        | ((data[offset + 2] as UInt32) << 16)
-        | ((data[offset + 3] as UInt32) << 24)
+/// Linux asm-generic termios has four native UInt32 flags, c_line and 19 c_cc bytes.
+@cfg(target_os = "linux")
+fn apply_raw_flags(state: &mut TermiosState) -> IoResult<()> {
+    // Input clears IGNBRK, BRKINT, PARMRK, ISTRIP, INLCR, IGNCR, ICRNL and IXON.
+    update_linux_flags(&mut state.linux[..], 0, 0x5eb_u32, 0_u32);
+    // Output clears OPOST. Control clears CSIZE and PARENB and selects CS8.
+    update_linux_flags(&mut state.linux[..], 4, 1_u32, 0_u32);
+    update_linux_flags(&mut state.linux[..], 8, 0x130_u32, 0x30_u32);
+    // Local clears ECHO, ECHONL, ICANON, ISIG and IEXTEN.
+    update_linux_flags(&mut state.linux[..], 12, 0x804b_u32, 0_u32);
+    state.linux[17 + 6] = 1_u8;
+    state.linux[17 + 5] = 0_u8;
+    Result.Ok(())
 }
 
-/// Write a little-endian UInt32 to a byte array at the given offset.
-fn write_u32(data: &mut [Byte; 60], offset: Int, value: UInt32) {
-    data[offset] = (value & 0xFF) as Byte;
-    data[offset + 1] = ((value >> 8) & 0xFF) as Byte;
-    data[offset + 2] = ((value >> 16) & 0xFF) as Byte;
-    data[offset + 3] = ((value >> 24) & 0xFF) as Byte;
+@cfg(target_os = "linux")
+fn update_linux_flags(bytes: &mut [Byte], offset: Int, clear: UInt32, set: UInt32) {
+    let mut i = 0;
+    while i < 4 {
+        let shift = if core.intrinsics.platform.target_is_little_endian() { i * 8 } else { (3 - i) * 8 };
+        let mask = ((clear >> shift) & 255_u32) as Byte;
+        let bits = ((set >> shift) & 255_u32) as Byte;
+        bytes[offset + i] = (bytes[offset + i] & !mask) | bits;
+        i += 1;
+    }
 }

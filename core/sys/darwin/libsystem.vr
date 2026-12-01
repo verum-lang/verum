@@ -46,6 +46,11 @@ extern {
     /// The kernel consumes the pointer argument from the variadic ABI slot.
     fn ioctl(fd: Int32, request: UInt64, ...) -> Int32;
 
+    fn tcgetattr(fd: Int32, attributes: &unsafe mut Byte) -> Int32;
+    fn tcsetattr(fd: Int32, action: Int32, attributes: &unsafe Byte) -> Int32;
+    fn cfmakeraw(attributes: &unsafe mut Byte);
+
+
     /// Read from file descriptor. C: `ssize_t read(int fd, void *buf, size_t nbyte)`.
     /// fd is `int` (i32); nbyte is `size_t` (i64 on 64-bit); return is `ssize_t` (i64). T0.4 fix.
     public fn read(fd: Int32, buf: &unsafe Byte, nbyte: Int) -> Int;
@@ -1202,6 +1207,28 @@ fn copy_path_nul(path_buf: &mut [Byte; 4096], path: &[Byte]) -> Result<(), OSErr
         i = i + 1;
     }
     path_buf[len] = 0 as Byte;
+    Result.Ok(())
+}
+
+/// Darwin LP64 termios occupies 72 bytes. Slice pointers cross the OS boundary.
+public(in core) fn read_terminal_attributes(fd: FileDesc, bytes: &mut [Byte]) -> Result<(), OSError> {
+    if bytes.len() < 72 { return Result.Err(OSError.from_code(EINVAL)); }
+    let status = unsafe { tcgetattr(fd.0, bytes.as_mut_ptr()) };
+    if status < 0 { return Result.Err(OSError.from_code(errno())); }
+    Result.Ok(())
+}
+
+public(in core) fn write_terminal_attributes(fd: FileDesc, bytes: &[Byte]) -> Result<(), OSError> {
+    if bytes.len() < 72 { return Result.Err(OSError.from_code(EINVAL)); }
+    // TCSAFLUSH applies the change after pending writes and discards pending input.
+    let status = unsafe { tcsetattr(fd.0, 2, bytes.as_ptr()) };
+    if status < 0 { return Result.Err(OSError.from_code(errno())); }
+    Result.Ok(())
+}
+
+public(in core) fn make_terminal_raw(bytes: &mut [Byte]) -> Result<(), OSError> {
+    if bytes.len() < 72 { return Result.Err(OSError.from_code(EINVAL)); }
+    unsafe { cfmakeraw(bytes.as_mut_ptr()); }
     Result.Ok(())
 }
 
