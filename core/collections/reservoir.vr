@@ -2,7 +2,7 @@
 // collections/reservoir.vr — uniform reservoir sampling (Algorithm R)
 // =============================================================================
 // Layer: 2 (Collections)
-// Dependencies: core, core.base.random
+// Dependencies: core.collections.list, core.base.memory, core.intrinsics.control
 // =============================================================================
 //
 
@@ -59,7 +59,7 @@
 // # Security
 //
 
-// Uses the process-wide CSPRNG via `core.base.random.fill`. For
+// Draws words from the operating system through `random_u64`. For
 // adversarial inputs (an attacker picking item order to bias the
 // sample), CSPRNG-sourced randomness is the correct choice —
 // deterministic PRNGs would let the attacker predict which
@@ -76,7 +76,8 @@
 module core.collections.reservoir;
 
 mount core.collections.list.{List};
-// Inlined: use core.sys.common.random_bytes(...) directly (task #11).
+mount core.base.memory.{drop, replace};
+mount core.intrinsics.control.random_u64;
 
 // =============================================================================
 // Reservoir
@@ -99,24 +100,28 @@ implement<T> Reservoir<T> {
     /// Offer one item from the stream. Returns true iff the item
     /// was retained (useful for tracing which items got sampled).
     public fn offer(&mut self, item: T) -> Bool {
-        self.seen = self.seen + 1_u64;
+        self.seen = self.seen.checked_add(1_u64).expect("reservoir stream count exceeds UInt64");
         if self.samples.len() < self.capacity {
             self.samples.push(item);
             return true;
         }
         // Replace a uniformly-random slot with probability
         // `capacity / seen`.
-        let r = random_u64();
-        let pick = (r % self.seen) as Int;
-        if pick < self.capacity {
-            self.samples[pick] = item;
+        let rank = uniform_below(self.seen);
+        if rank < self.capacity as UInt64 {
+            let idx = rank as Int;
+            drop(replace(&mut self.samples[idx], item));
             return true;
         }
+        drop(item);
         false
     }
 
     /// Consume the reservoir, returning the retained samples.
-    public fn take(self) -> List<T> { self.samples }
+    public fn take(self) -> List<T> {
+        let Reservoir { samples, .. } = self;
+        samples
+    }
 
     public fn len(&self) -> Int { self.samples.len() }
     public fn seen(&self) -> UInt64 { self.seen }
@@ -125,7 +130,7 @@ implement<T> Reservoir<T> {
     /// Reset the reservoir — drops samples, zeros the counter.
     /// Capacity is preserved.
     public fn reset(&mut self) {
-        self.samples = [];
+        self.samples.clear();
         self.seen = 0_u64;
     }
 }
@@ -134,13 +139,13 @@ implement<T> Reservoir<T> {
 // Helpers
 // =============================================================================
 
-fn random_u64() -> UInt64 {
-    // Route through the `random_u64` VBC intrinsic, which lowers to
-    // FfiExtended sub_op 0x47 — a direct libc.getentropy call on a
-    // Rust-side 8-byte buffer.  Bypasses the broken Verum-side
-    // pointer-marshalling chain through `sys.common.random_bytes →
-    // safe_getentropy → unsafe { getentropy(buf, len) }` that silently
-    // misroutes Pointer-tagged buf values as sign-extended i64
-    // addresses (closed at fill_secure but reservoir had its own copy).
-    @intrinsic("random_u64")
+// The first 2^64 % bound draws are rejected. The remaining range has
+// an equal number of representatives of every residue. Callers pass a
+// positive count, including counts above the signed integer range.
+fn uniform_below(bound: UInt64) -> UInt64 {
+    let threshold = (0_u64.wrapping_sub(bound)) % bound;
+    loop {
+        let draw = random_u64();
+        if draw >= threshold { return draw % bound; }
+    }
 }

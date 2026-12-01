@@ -1,39 +1,7 @@
-// =============================================================================
-// core-tests/collections/reservoir/regression_test.vr
-// =============================================================================
-//
-// Pinned regressions surfaced while building the reservoir conformance
-// suite. Each `@ignore`d test reproduces a specific stdlib / language-
-// level defect in the minimum form possible.
-// =============================================================================
-
 mount core.prelude.*;
 mount core.collections.reservoir.Reservoir;
+mount core.base.protocols.Drop;
 
-// =============================================================================
-// §A  CSPRNG intrinsic missing from VBC dispatch table.
-//
-//   `Reservoir.offer` calls `random_u64()` once `len == capacity`, which
-//   in turn delegates to `core.sys.common.random_bytes`.  That intrinsic
-//   is not registered in the interpreter dispatch table — every call
-//   panics with `FunctionNotFound(FunctionId(919))`.
-//
-//   Cascade: every test that pushes more than `capacity` items into a
-//   reservoir crashes the test binary.  The fill-phase API is fully
-//   exercised by the non-ignored tests; the replacement-phase laws
-//   (uniform sampling, len ceiling under overflow, seen counter past
-//   capacity, take after overflow) are pinned below.
-//
-//   Tracking task: "Wire core.sys.common.random_bytes into the VBC
-//   interpreter dispatch table".  Same defect blocks Bloom (HMAC key
-//   generation), HyperLogLog (sketch key), and any future
-//   `core.base.random.*` use site.
-// =============================================================================
-
-// CSPRNG dispatch closed via task #13.  Remaining defect: Reservoir.offer
-// dispatches `Deque.pop_front` on a runtime-kind `Int` receiver — the
-// internal Deque<T> wrapper's method-table dispatch fails when offer
-// overflows past capacity.  Separate wrapper-iter dispatch class.
 @test
 fn regression_reservoir_seen_increments_past_capacity() {
     let mut r: Reservoir<Int> = Reservoir.new(3);
@@ -42,9 +10,6 @@ fn regression_reservoir_seen_increments_past_capacity() {
         let _ = r.offer(i);
         i = i + 1;
     }
-    // Currently panics on the 4th offer with FunctionNotFound on
-    // sys_random_bytes.  Expected behaviour: seen counter advances
-    // exactly once per offer, regardless of phase.
     assert_eq(r.seen(), 50_u64);
 }
 
@@ -56,7 +21,6 @@ fn regression_reservoir_len_ceiling_under_overflow() {
         let _ = r.offer(i);
         i = i + 1;
     }
-    // Currently panics.  Expected: len stabilises at capacity.
     assert_eq(r.len(), 4);
     assert(r.len() <= r.capacity());
 }
@@ -70,30 +34,44 @@ fn regression_reservoir_take_returns_capacity_after_overflow() {
         i = i + 1;
     }
     let s = r.take();
-    // Currently panics.  Expected: exactly `capacity` samples returned.
     assert_eq(s.len(), 5);
 }
 
 @test
-fn regression_reservoir_offer_returns_false_on_unsampled_overflow_item() {
-    let mut r: Reservoir<Int> = Reservoir.new(2);
-    let _ = r.offer(1);
-    let _ = r.offer(2);
-    // After this point, offer's return value depends on whether the
-    // CSPRNG-sampled slot lands inside [0, capacity).  We can't assert
-    // the specific outcome of any individual offer (that would couple
-    // to randomness), but offering 1000 items into a cap-2 reservoir
-    // must produce *at least one* false return.  Currently panics
-    // before the loop completes a single iteration past the fill phase.
-    let mut saw_false = false;
-    let mut i = 3;
-    while i < 1003 {
-        if !r.offer(i) {
-            saw_false = true;
-        }
-        i = i + 1;
+fn regression_reservoir_offer_reports_whether_the_slot_changed() {
+    let mut r: Reservoir<Int> = Reservoir.new(1);
+    assert(r.offer(17));
+    let accepted = r.offer(33);
+    let rows = r.take();
+    assert_eq(rows.len(), 1);
+    assert((accepted && rows[0] == 33) || (!accepted && rows[0] == 17));
+}
+
+static mut DISPOSED: Int = 0;
+type affine Guard is { weight: Int };
+implement Drop for Guard {
+    fn drop(&mut self) { unsafe { DISPOSED = DISPOSED + self.weight; } }
+}
+
+@test
+fn regression_reservoir_disposes_each_affine_sample_once() {
+    unsafe { DISPOSED = 0; }
+    let mut r: Reservoir<Guard> = Reservoir.new(1);
+    assert(r.offer(Guard { weight: 1 }));
+    assert(unsafe { DISPOSED } == 0);
+    let retained = r.offer(Guard { weight: 2 });
+    let removed = if retained { 1 } else { 2 };
+    assert_eq(unsafe { DISPOSED }, removed);
+    r.reset();
+    r.reset();
+    assert_eq(unsafe { DISPOSED }, 3);
+    assert(r.offer(Guard { weight: 4 }));
+    {
+        let rows = r.take();
+        assert(rows.len() == 1 && rows[0].weight == 4);
+        assert_eq(unsafe { DISPOSED }, 3);
     }
-    assert(saw_false);
+    assert_eq(unsafe { DISPOSED }, 7);
 }
 
 fn main() {}
