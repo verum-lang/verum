@@ -1,0 +1,28 @@
+module core.sync.tests.atomic_fields;
+
+mount core.intrinsics.atomic.{
+    ORDERING_ACQUIRE, ORDERING_RELEASE, ORDERING_ACQ_REL,
+    atomic_load_u32, atomic_store_u32, atomic_cas_u32, atomic_fetch_add_u32,
+};
+
+type Counters is { first: UInt32, current: UInt32 };
+
+@test
+fn projected_atomic_operations_preserve_the_other_field() {
+    let mut cells = Counters { first: 91_u32, current: 1_u32 };
+    assert_eq(atomic_load_u32(&cells.current, ORDERING_ACQUIRE), 1_u32);
+    atomic_store_u32(&mut cells.current, 37_u32, ORDERING_RELEASE);
+    let (observed, swapped) = atomic_cas_u32(
+        &mut cells.current, 37_u32, 42_u32, ORDERING_ACQ_REL, ORDERING_ACQUIRE,
+    );
+    assert(swapped);
+    assert_eq(observed, 37_u32);
+    assert_eq(atomic_fetch_add_u32(&mut cells.current, 31_u32, ORDERING_ACQ_REL), 42_u32);
+    assert_eq(cells.current, 73_u32);
+    assert_eq(cells.first, 91_u32);
+}
+
+fn main() -> Int {
+    projected_atomic_operations_preserve_the_other_field();
+    73
+}
