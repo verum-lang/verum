@@ -100,9 +100,13 @@ fn frame_with_writer<F: fn(&mut WireBuf) -> ()>(
     write_payload: &F,
 ) -> List<Byte> {
     let mut payload = WireBuf.new();
-    (*write_payload)(&mut payload);
+    write_to_frame(write_payload, &mut payload);
 
     frame_payload(tag, payload.as_bytes())
+}
+
+fn write_to_frame<F: fn(&mut WireBuf) -> ()>(writer: &F, payload: &mut WireBuf) {
+    (*writer)(payload);
 }
 
 /// Encode an already-serialized payload without an intermediate writer buffer.
