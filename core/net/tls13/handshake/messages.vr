@@ -46,7 +46,7 @@ mount core.subtle.constant_time.constant_time_eq;
 mount core.net.tls13.handshake.codec.{
     Tls13HandshakeReader, CodecError,
     put_u8, put_u16, put_u24, put_u32, put_bytes,
-    vec_u8, vec_u16, vec_u24,
+    TlsVectorPrefix, put_opaque_u8, put_opaque_u16, put_opaque_u24,
 };
 mount core.net.tls13.handshake.extension.{
     Extension, ExtensionContext, EarlyDataIndication,
@@ -222,54 +222,75 @@ public type HandshakeMessage is
 // =============================================================================
 
 public fn encode_handshake(msg: &HandshakeMessage, out: &mut List<Byte>) -> Result<(), CodecError> {
-    match msg {
-        HandshakeMessage.ClientHelloMsg(ch)  => encode_wrapped(HST_CLIENT_HELLO, out, |b| encode_client_hello(ch, b)),
-        HandshakeMessage.ServerHelloMsg(sh) | HandshakeMessage.HelloRetryRequestMsg(sh) =>
-            encode_wrapped(HST_SERVER_HELLO, out, |b| encode_server_hello(sh, b)),
-        HandshakeMessage.EncryptedExtensionsMsg(ee) =>
-            encode_wrapped(HST_ENCRYPTED_EXTENSIONS, out, |b| encode_extensions_block(&ee.extensions, b)),
-        HandshakeMessage.CertificateMsg(cm) =>
-            encode_wrapped(HST_CERTIFICATE, out, |b| encode_certificate(cm, b)),
-        HandshakeMessage.CertificateRequestMsg(cr) =>
-            encode_wrapped(HST_CERTIFICATE_REQUEST, out, |b| encode_certificate_request(cr, b)),
-        HandshakeMessage.CertificateVerifyMsg(cv) =>
-            encode_wrapped(HST_CERTIFICATE_VERIFY, out, |b| encode_certificate_verify(cv, b)),
-        HandshakeMessage.FinishedMsg(fin) =>
-            encode_wrapped(HST_FINISHED, out, |b| { put_bytes(b, fin.verify_data.as_slice()); Result.Ok(()) }),
-        HandshakeMessage.NewSessionTicketMsg(nst) =>
-            encode_wrapped(HST_NEW_SESSION_TICKET, out, |b| encode_new_session_ticket(nst, b)),
-        HandshakeMessage.KeyUpdateMsg(ku) =>
-            encode_wrapped(HST_KEY_UPDATE, out, |b| { put_u8(b, ku.request_update.to_u8()); Result.Ok(()) }),
-        HandshakeMessage.EndOfEarlyDataMsg =>
-            encode_wrapped(HST_END_OF_EARLY_DATA, out, |b| { let _ = b; Result.Ok(()) }),
-    }
+    let frame = match msg {
+        HandshakeMessage.ClientHelloMsg(ch) => {
+            let frame = begin_handshake(HST_CLIENT_HELLO, out);
+            encode_client_hello(ch, out)?;
+            frame
+        },
+        HandshakeMessage.ServerHelloMsg(sh) | HandshakeMessage.HelloRetryRequestMsg(sh) => {
+            let frame = begin_handshake(HST_SERVER_HELLO, out);
+            encode_server_hello(sh, out)?;
+            frame
+        },
+        HandshakeMessage.EncryptedExtensionsMsg(ee) => {
+            let frame = begin_handshake(HST_ENCRYPTED_EXTENSIONS, out);
+            encode_extensions_block(&ee.extensions, out)?;
+            frame
+        },
+        HandshakeMessage.CertificateMsg(cm) => {
+            let frame = begin_handshake(HST_CERTIFICATE, out);
+            encode_certificate(cm, out)?;
+            frame
+        },
+        HandshakeMessage.CertificateRequestMsg(cr) => {
+            let frame = begin_handshake(HST_CERTIFICATE_REQUEST, out);
+            encode_certificate_request(cr, out)?;
+            frame
+        },
+        HandshakeMessage.CertificateVerifyMsg(cv) => {
+            let frame = begin_handshake(HST_CERTIFICATE_VERIFY, out);
+            encode_certificate_verify(cv, out)?;
+            frame
+        },
+        HandshakeMessage.FinishedMsg(fin) => {
+            let frame = begin_handshake(HST_FINISHED, out);
+            put_bytes(out, fin.verify_data.as_slice());
+            frame
+        },
+        HandshakeMessage.NewSessionTicketMsg(nst) => {
+            let frame = begin_handshake(HST_NEW_SESSION_TICKET, out);
+            encode_new_session_ticket(nst, out)?;
+            frame
+        },
+        HandshakeMessage.KeyUpdateMsg(ku) => {
+            let frame = begin_handshake(HST_KEY_UPDATE, out);
+            put_u8(out, ku.request_update.to_u8());
+            frame
+        },
+        HandshakeMessage.EndOfEarlyDataMsg => begin_handshake(HST_END_OF_EARLY_DATA, out),
+    };
+    frame.finish(out)
 }
 
-fn encode_wrapped<F>(
-    msg_type: UInt8,
-    out: &mut List<Byte>,
-    body: F,
-) -> Result<(), CodecError>
-where F: fn(&mut List<Byte>) -> Result<(), CodecError>,
-{
-    put_u8(out, msg_type);
-    vec_u24(out, body)
+fn begin_handshake(kind: UInt8, out: &mut List<Byte>) -> TlsVectorPrefix {
+    put_u8(out, kind);
+    TlsVectorPrefix.u24(out)
 }
 
 fn encode_client_hello(ch: &ClientHello, out: &mut List<Byte>) -> Result<(), CodecError> {
     put_u16(out, ch.legacy_version.to_u16());
     let mut i: Int = 0;
     while i < 32 { out.push(ch.random[i]); i = i + 1; }
-    vec_u8(out, |b| { put_bytes(b, ch.legacy_session_id.as_slice()); Result.Ok(()) })?;
-    vec_u16(out, |b| {
-        let mut j: Int = 0;
-        while j < ch.cipher_suites.len() {
-            put_u16(b, ch.cipher_suites[j].to_u16());
-            j = j + 1;
-        }
-        Result.Ok(())
-    })?;
-    vec_u8(out, |b| { put_bytes(b, ch.legacy_compression_methods.as_slice()); Result.Ok(()) })?;
+    put_opaque_u8(out, ch.legacy_session_id.as_slice())?;
+    let suites = TlsVectorPrefix.u16(out);
+    let mut j: Int = 0;
+    while j < ch.cipher_suites.len() {
+        put_u16(out, ch.cipher_suites[j].to_u16());
+        j = j + 1;
+    }
+    suites.finish(out)?;
+    put_opaque_u8(out, ch.legacy_compression_methods.as_slice())?;
     encode_extensions_block(&ch.extensions, out)
 }
 
@@ -277,41 +298,40 @@ fn encode_server_hello(sh: &ServerHello, out: &mut List<Byte>) -> Result<(), Cod
     put_u16(out, sh.legacy_version.to_u16());
     let mut i: Int = 0;
     while i < 32 { out.push(sh.random[i]); i = i + 1; }
-    vec_u8(out, |b| { put_bytes(b, sh.legacy_session_id_echo.as_slice()); Result.Ok(()) })?;
+    put_opaque_u8(out, sh.legacy_session_id_echo.as_slice())?;
     put_u16(out, sh.cipher_suite.to_u16());
     put_u8(out, sh.legacy_compression_method);
     encode_extensions_block(&sh.extensions, out)
 }
 
 fn encode_certificate(cm: &CertificateMessage, out: &mut List<Byte>) -> Result<(), CodecError> {
-    vec_u8(out, |b| { put_bytes(b, cm.certificate_request_context.as_slice()); Result.Ok(()) })?;
-    vec_u24(out, |b| {
-        let mut i: Int = 0;
-        while i < cm.certificate_list.len() {
-            let e = &cm.certificate_list[i];
-            vec_u24(b, |b2| { put_bytes(b2, e.cert_data.as_slice()); Result.Ok(()) })?;
-            encode_extensions_block(&e.extensions, b)?;
-            i = i + 1;
-        }
-        Result.Ok(())
-    })
+    put_opaque_u8(out, cm.certificate_request_context.as_slice())?;
+    let chain = TlsVectorPrefix.u24(out);
+    let mut i: Int = 0;
+    while i < cm.certificate_list.len() {
+        let entry = &cm.certificate_list[i];
+        put_opaque_u24(out, entry.cert_data.as_slice())?;
+        encode_extensions_block(&entry.extensions, out)?;
+        i = i + 1;
+    }
+    chain.finish(out)
 }
 
 fn encode_certificate_request(cr: &CertificateRequest, out: &mut List<Byte>) -> Result<(), CodecError> {
-    vec_u8(out, |b| { put_bytes(b, cr.certificate_request_context.as_slice()); Result.Ok(()) })?;
+    put_opaque_u8(out, cr.certificate_request_context.as_slice())?;
     encode_extensions_block(&cr.extensions, out)
 }
 
 fn encode_certificate_verify(cv: &CertificateVerify, out: &mut List<Byte>) -> Result<(), CodecError> {
     put_u16(out, cv.algorithm.to_u16());
-    vec_u16(out, |b| { put_bytes(b, cv.signature.as_slice()); Result.Ok(()) })
+    put_opaque_u16(out, cv.signature.as_slice())
 }
 
 fn encode_new_session_ticket(nst: &NewSessionTicket, out: &mut List<Byte>) -> Result<(), CodecError> {
     put_u32(out, nst.ticket_lifetime);
     put_u32(out, nst.ticket_age_add);
-    vec_u8(out, |b| { put_bytes(b, nst.ticket_nonce.as_slice()); Result.Ok(()) })?;
-    vec_u16(out, |b| { put_bytes(b, nst.ticket.as_slice()); Result.Ok(()) })?;
+    put_opaque_u8(out, nst.ticket_nonce.as_slice())?;
+    put_opaque_u16(out, nst.ticket.as_slice())?;
     encode_extensions_block(&nst.extensions, out)
 }
 

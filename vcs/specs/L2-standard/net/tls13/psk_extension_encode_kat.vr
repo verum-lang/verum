@@ -1,4 +1,4 @@
-// @test: typecheck-pass
+// @test: run-interpreter
 // @tier: 0
 // @level: L2
 // @tags: tls13, pre_shared_key, psk, encode, rfc8446_4_2_11
@@ -26,23 +26,30 @@
 // larger pre_shared_key extension body — the encoders called from
 // the ClientHello builder once binders are computed.
 
-mount core.*;
-mount core.collections.List;
+module tls_psk_encoding_kat;
+
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.net.tls13.handshake.codec.CodecError;
 mount core.net.tls13.handshake.psk.{
     PskIdentity, OfferedPsks,
     encode_identities, encode_binders, encode_offered_psks,
     obfuscated_ticket_age,
 };
 
+fn expect_codec<T>(value: Result<T, CodecError>) -> T {
+    match value {
+        Result.Ok(result) => result,
+        Result.Err(_) => panic("unexpected TLS encoding error"),
+    }
+}
+
 fn single_identity_with_zero_age_byte_exact() {
     let idents: List<PskIdentity> = [
-        PskIdentity {
-            identity:       [0xAB_u8, 0xCD_u8, 0xEF_u8],
-            obfuscated_age: 0_u32,
-        },
+        expect_codec(PskIdentity.new([0xAB_u8, 0xCD_u8, 0xEF_u8], 0_u32)),
     ];
     let mut out: List<Byte> = [];
-    encode_identities(&idents, &mut out).unwrap();
+    expect_codec(encode_identities(&idents, &mut out));
     // Layout: outer u16 list len + (inner u16 identity len + identity + u32 age).
     // Per-identity size: 2 (len) + 3 (identity) + 4 (age) = 9.
     // Total with outer list-len: 2 + 9 = 11 bytes.
@@ -56,17 +63,11 @@ fn single_identity_with_zero_age_byte_exact() {
 
 fn two_identities_preserve_order_and_age() {
     let idents: List<PskIdentity> = [
-        PskIdentity {
-            identity:       [0x01_u8],
-            obfuscated_age: 0x11223344_u32,
-        },
-        PskIdentity {
-            identity:       [0x02_u8, 0x03_u8],
-            obfuscated_age: 0xDEADBEEF_u32,
-        },
+        expect_codec(PskIdentity.new([0x01_u8], 0x11223344_u32)),
+        expect_codec(PskIdentity.new([0x02_u8, 0x03_u8], 0xDEADBEEF_u32)),
     ];
     let mut out: List<Byte> = [];
-    encode_identities(&idents, &mut out).unwrap();
+    expect_codec(encode_identities(&idents, &mut out));
     // Sizes: (2+1+4) + (2+2+4) = 7 + 8 = 15. Total 2+15 = 17.
     assert(out.len() == 17);
     assert(out[0] == 0x00_u8 && out[1] == 0x0F_u8);    // outer = 15
@@ -90,7 +91,7 @@ fn binders_block_u8_length_prefix_each() {
     while j < 48 { b48.push(0xBB_u8); j = j + 1; }
     let binders: List<List<Byte>> = [b32, b48];
     let mut out: List<Byte> = [];
-    encode_binders(&binders, &mut out).unwrap();
+    expect_codec(encode_binders(&binders, &mut out));
     // Outer u16 list len = (1 + 32) + (1 + 48) = 33 + 49 = 82.
     // Total = 2 + 82 = 84.
     assert(out.len() == 84);
@@ -105,17 +106,14 @@ fn binders_block_u8_length_prefix_each() {
 
 fn full_offered_psks_identities_then_binders() {
     let idents: List<PskIdentity> = [
-        PskIdentity {
-            identity:       [0x41_u8, 0x42_u8],      // "AB"
-            obfuscated_age: 1000_u32,                  // 0x00 0x00 0x03 0xE8
-        },
+        expect_codec(PskIdentity.new([0x41_u8, 0x42_u8], 1000_u32)),
     ];
     let mut binder: List<Byte> = [];
     let mut k: Int = 0;
     while k < 32 { binder.push(0x5A_u8); k = k + 1; }
-    let o = OfferedPsks { identities: idents, binders: [binder] };
+    let o = expect_codec(OfferedPsks.new(idents, [binder]));
     let mut out: List<Byte> = [];
-    encode_offered_psks(&o, &mut out).unwrap();
+    expect_codec(encode_offered_psks(&o, &mut out));
     // Identities block: 2 (outer) + 2 (id_len) + 2 (id) + 4 (age) = 10.
     // Binders block: 2 (outer) + 1 (u8 len) + 32 (binder) = 35.
     // Total = 45.
@@ -140,13 +138,50 @@ fn obfuscated_ticket_age_formula() {
     assert(obfuscated_ticket_age(1_u64, 0xFFFFFFFF_u32) == 0_u32);
 }
 
-@main
-public fn main() -> Int {
+fn probe_pair_count() -> Int {
+    let identity = match PskIdentity.new([1_u8], 0_u32) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    let identities: List<PskIdentity> = [identity];
+    let binders: List<List<Byte>> = [];
+    if OfferedPsks.new(identities, binders) is Result.Err(CodecError.InvalidValue(_)) { 1 } else { 0 }
+}
+fn probe_invalid_minima() -> Int {
+    let empty: List<Byte> = [];
+    if !(PskIdentity.new(empty, 0_u32) is Result.Err(CodecError.InvalidValue(_))) { return 0; }
+    let short: List<List<Byte>> = [[0xAA_u8]];
+    let mut out: List<Byte> = [];
+    if encode_binders(&short, &mut out) is Result.Err(CodecError.InvalidValue(_)) { 1 } else { 0 }
+}
+fn probe_length_boundary() -> Int {
+    let mut binder: List<Byte> = [];
+    let mut i: Int = 0;
+    while i < 255 { binder.push(0x33_u8); i = i + 1; }
+    let mut out: List<Byte> = [];
+    let accepted: List<List<Byte>> = [binder];
+    if encode_binders(&accepted, &mut out) is Result.Err(_) { return 0; }
+    if out.len() != 258 || out[0] != 1_u8 || out[1] != 0_u8 || out[2] != 255_u8 { return 0; }
+    binder.push(0x44_u8);
+    let rejected: List<List<Byte>> = [binder];
+    let mut partial: List<Byte> = [0x5A_u8];
+    if encode_binders(&rejected, &mut partial) is Result.Err(CodecError.Overflow) && partial.len() == 260 && partial[0] == 0x5A_u8 && partial[1] == 0_u8 && partial[2] == 0_u8 && partial[3] == 0_u8 && partial[259] == 0x44_u8 { 1 } else { 0 }
+}
+
+fn probe_known_wire_vectors() -> Int {
     single_identity_with_zero_age_byte_exact();
     two_identities_preserve_order_and_age();
     binders_block_u8_length_prefix_each();
     full_offered_psks_identities_then_binders();
     obfuscated_ticket_age_formula();
+    1
+}
+
+@main
+public fn main() -> Int {
+    assert(probe_known_wire_vectors() == 1);
+    assert(probe_pair_count() == 1);
+    assert(probe_invalid_minima() == 1);
+    assert(probe_length_boundary() == 1);
     print("RFC 8446 §4.2.11 pre_shared_key (PSK) extension encode verified");
     0
 }
