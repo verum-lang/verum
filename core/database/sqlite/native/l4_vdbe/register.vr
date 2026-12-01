@@ -24,6 +24,8 @@ module core.database.sqlite.native.l4_vdbe.register;
 mount collections.List;
 mount base.{Text, Maybe};
 mount core.base.protocols.Clone;
+mount core.database.sqlite.native.l3_btree.comparator.{cmp_int64, cmp_integer_real};
+mount core.database.sqlite.native.l2_record.collation.binary_cmp;
 
 // -----------------------------------------------------------------------------
 // Register
@@ -52,6 +54,68 @@ implement Clone for Register {
             RBlob(value) => RBlob(value.clone()),
             RRowId(value) => RRowId(*value),
         }
+    }
+}
+
+public(in core.database.sqlite.native) fn register_is_null(value: &Register) -> Bool {
+    match value {
+        RNull => true,
+        RReal(number) => *number != *number,
+        _ => false,
+    }
+}
+
+/// Three-way compare of two registers. Returns -1 / 0 / 1.
+/// Rules follow SQLite's type-affinity rough order:
+///  NULL < numeric < text < blob
+/// Mixed numeric comparisons retain all signed integer bits.
+public(in core.database.sqlite.native) fn cmp_register(a: &Register, b: &Register) -> Int {
+    // A real NaN occupies SQL NULL's position in both record representations.
+    if register_is_null(a) { return if register_is_null(b) { 0 } else { -1 }; }
+    if register_is_null(b) { return 1; }
+    match a {
+        RNull => match b {
+            RNull => 0,
+            _     => -1,
+        },
+        RInt(x) | RRowId(x) => match b {
+            RNull => 1,
+            RInt(y) | RRowId(y) => cmp_int64(*x, *y).to_int(),
+            RReal(y) => cmp_integer_real(*x, *y).to_int(),
+            RText(_) | RBlob(_) => -1,
+        },
+        RReal(x) => match b {
+            RNull     => 1,
+            RInt(y) | RRowId(y) => -cmp_integer_real(*y, *x).to_int(),
+            RReal(y)  => if *x < *y { -1 } else if *x > *y { 1 } else { 0 },
+            RText(_)  => -1,
+            RBlob(_)  => -1,
+        },
+        RText(ref xs) => match b {
+            RNull     => 1,
+            RInt(_) | RReal(_) | RRowId(_) => 1,
+            RText(ref ys) => binary_cmp(xs, ys).to_int(),
+            RBlob(_) => -1,
+        },
+        RBlob(ref xs) => match b {
+            RNull => 1,
+            RInt(_) | RReal(_) | RRowId(_) | RText(_) => 1,
+            RBlob(ref ys) => {
+                // Byte-wise compare.
+                let na = xs.len();
+                let nb = ys.len();
+                let mut i: Int = 0;
+                let mn = if na < nb { na } else { nb };
+                while i < mn {
+                    let xi = xs[i] as Int;
+                    let yi = ys[i] as Int;
+                    if xi < yi { return -1; }
+                    if xi > yi { return 1; }
+                    i = i + 1;
+                }
+                if na < nb { -1 } else if na > nb { 1 } else { 0 }
+            }
+        },
     }
 }
 

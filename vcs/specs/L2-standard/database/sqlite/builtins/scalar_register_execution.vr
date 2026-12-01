@@ -1,0 +1,78 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: sqlite, builtins, vdbe, numeric
+// @expected-exit: 0
+
+module sqlite_scalar_numbers;
+mount core.base.result.Result;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
+mount core.database.sqlite.native.l4_vdbe.program.program_new;
+mount core.database.sqlite.native.l4_vdbe.interpreter.{StepResult, vdbe_state_new, run_until_row};
+mount core.database.sqlite.native.builtins.registry.{ScalarKind, kind_code};
+mount core.database.sqlite.native.builtins.dispatch.eval_scalar;
+
+fn require_int(value: Register, wanted: Int64) -> Bool {
+    match value { Register.RInt(n) => n == wanted, _ => false }
+}
+fn require_real(value: Register, wanted: Float64) -> Bool {
+    match value { Register.RReal(n) => n == wanted, _ => false }
+}
+fn probe_magnitude() -> Int {
+    let k = ScalarKind.KAbs;
+    if !require_int(eval_scalar(&k, &[Register.RInt(-7_i64)]).unwrap(), 7_i64) { return 0; }
+    if !require_int(eval_scalar(&k, &[Register.RInt(0_i64)]).unwrap(), 0_i64) { return 0; }
+    if !require_int(eval_scalar(&k, &[Register.RRowId(-9_i64)]).unwrap(), 9_i64) { return 0; }
+    if !require_real(eval_scalar(&k, &[Register.RReal(-1.25)]).unwrap(), 1.25) { return 0; }
+    if !(eval_scalar(&k, &[Register.RNull]).unwrap() is Register.RNull) { return 0; }
+    if !require_real(eval_scalar(&k, &[Register.RText("  -1.25e2tail")]).unwrap(), 125.0) { return 0; }
+    let bytes: List<Byte> = [11, 45, 50, 46, 53, 255];
+    if !require_real(eval_scalar(&k, &[Register.RBlob(bytes)]).unwrap(), 2.5) { return 0; }
+    if !require_real(eval_scalar(&k, &[Register.RText("no number")]).unwrap(), 0.0) { return 0; }
+    1
+}
+fn probe_extrema() -> Int {
+    let tied: List<Register> = [Register.RInt(7_i64), Register.RReal(7.0)];
+    if !require_real(eval_scalar(&ScalarKind.KMin, &tied).unwrap(), 7.0) { return 0; }
+    if !require_int(eval_scalar(&ScalarKind.KMax, &tied).unwrap(), 7_i64) { return 0; }
+    let reversed: List<Register> = [Register.RReal(7.0), Register.RInt(7_i64)];
+    if !require_int(eval_scalar(&ScalarKind.KMin, &reversed).unwrap(), 7_i64) { return 0; }
+    if !require_real(eval_scalar(&ScalarKind.KMax, &reversed).unwrap(), 7.0) { return 0; }
+    let adjacent: List<Register> = [Register.RInt(9007199254740993_i64), Register.RReal(9007199254740992.0)];
+    if !require_int(eval_scalar(&ScalarKind.KMax, &adjacent).unwrap(), 9007199254740993_i64) { return 0; }
+    if !require_int(eval_scalar(&ScalarKind.KNullif, &adjacent).unwrap(), 9007199254740993_i64) { return 0; }
+    if !(eval_scalar(&ScalarKind.KNullif, &tied).unwrap() is Register.RNull) { return 0; }
+    let nulls: List<Register> = [Register.RText("z"), Register.RNull, Register.RInt(3_i64)];
+    if !(eval_scalar(&ScalarKind.KMin, &nulls).unwrap() is Register.RNull) { return 0; }
+    if !(eval_scalar(&ScalarKind.KMax, &nulls).unwrap() is Register.RNull) { return 0; }
+    let mixed: List<Register> = [Register.RText("z"), Register.RInt(3_i64), Register.RBlob([1])];
+    if !require_int(eval_scalar(&ScalarKind.KMin, &mixed).unwrap(), 3_i64) { return 0; }
+    match eval_scalar(&ScalarKind.KMax, &mixed).unwrap() {
+        Register.RBlob(bytes) if bytes.len() == 1 && bytes[0] == 1 => 1,
+        _ => 0,
+    }
+}
+fn probe_statement() -> Int {
+    let mut positive = program_new("select abs(-7)", 3);
+    positive.emit(Opcode.Integer(-7, 1));
+    positive.emit(Opcode.ScalarFn(kind_code(&ScalarKind.KAbs), 1, 1, 2));
+    positive.emit(Opcode.ResultRow(2, 1));
+    let mut state = vdbe_state_new(&positive);
+    if !(run_until_row(&mut state, &positive, 12) is StepResult.Row(_, _)) { return 0; }
+    if !require_int(state.reg(2), 7_i64) { return 0; }
+    let mut overflow = program_new("select abs(-9223372036854775808)", 3);
+    overflow.emit(Opcode.Integer(Int.MIN, 1));
+    overflow.emit(Opcode.ScalarFn(kind_code(&ScalarKind.KAbs), 1, 1, 2));
+    overflow.emit(Opcode.ResultRow(2, 1));
+    let mut other = vdbe_state_new(&overflow);
+    match run_until_row(&mut other, &overflow, 12) {
+        StepResult.ExecError(code, message) if code == 1 && message == "integer overflow" => 1,
+        _ => 0,
+    }
+}
+fn main() {
+    assert_eq(probe_magnitude(), 1);
+    assert_eq(probe_extrema(), 1);
+    assert_eq(probe_statement(), 1);
+}

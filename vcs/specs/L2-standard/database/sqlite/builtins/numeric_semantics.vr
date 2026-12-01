@@ -41,9 +41,9 @@ fn require_null(r: Register) {
 }
 
 fn test_abs() {
-    require_int(fn_abs(&RInt(-7_i64)), 7 as Int64);
-    require_int(fn_abs(&RInt(7_i64)), 7 as Int64);
-    require_null(fn_abs(&RNull));
+    require_int(fn_abs(&RInt(-7_i64)).unwrap(), 7 as Int64);
+    require_int(fn_abs(&RInt(7_i64)).unwrap(), 7 as Int64);
+    require_null(fn_abs(&RNull).unwrap());
 }
 
 fn test_round_zero_digits() {
@@ -78,14 +78,17 @@ fn test_nullif() {
     require_null(fn_nullif(&RInt(5_i64), &RInt(5_i64)));
 }
 
-fn test_min_max_varargs_skip_null() {
+fn test_min_max_varargs() {
     let mut args: List<Register> = List.new();
     args.push(RNull);
     args.push(RInt(3_i64));
     args.push(RInt(1_i64));
     args.push(RInt(2_i64));
-    require_int(min_var(&args), 1 as Int64);
-    require_int(max_var(&args), 3 as Int64);
+    require_null(min_var(&args));
+    require_null(max_var(&args));
+    let numbers: List<Register> = [RInt(3_i64), RInt(1_i64), RInt(2_i64)];
+    require_int(min_var(&numbers), 1_i64);
+    require_int(max_var(&numbers), 3_i64);
 }
 
 fn test_iif() {
@@ -128,7 +131,7 @@ fn main() {
     test_coalesce_all_null();
     test_ifnull();
     test_nullif();
-    test_min_max_varargs_skip_null();
+    test_min_max_varargs();
     test_iif();
     test_sign();
     test_zero_blob_size();

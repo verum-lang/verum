@@ -15,7 +15,7 @@
 //  * COALESCE returns first non-null
 //  * IFNULL is COALESCE arity-2
 //  * NULLIF returns NULL if equal, else first arg
-//  * MIN/MAX skip NULL; if every arg is NULL, return NULL
+//  * scalar MIN/MAX return NULL when any argument is NULL
 //  * IIF(cond, t, f) — cond=NULL is treated falsy
 // =============================================================================
 
@@ -26,21 +26,38 @@
 )
 module core.database.sqlite.native.builtins.numeric_fns;
 
-mount base.{Text, Maybe};
+mount base.{Text, Maybe, Result};
 mount collections.List;
-mount core.database.sqlite.native.l4_vdbe.register.{Register, RNull, RInt, RReal, RText, RBlob, RRowId};
+mount core.database.sqlite.native.l4_vdbe.register.{Register, RNull, RInt, RReal, RText, RBlob, RRowId, cmp_register, register_is_null};
 
 // -----------------------------------------------------------------------------
 // ABS(X)
 // -----------------------------------------------------------------------------
 
-public fn abs(v: &Register) -> Register {
-    match v {
-        RInt(x)  => { if x < 0_i64 { RInt(-x) } else { RInt(x) } }
-        RReal(x) => { if x < 0.0 { RReal(-x) } else { RReal(x) } }
-        RNull    => RNull,
-        _        => RNull,
+public fn abs(v: &Register) -> Result<Register, Text> {
+    let number = match v {
+        RNull => return Result.Ok(RNull),
+        RInt(value) | RRowId(value) => {
+            let n = *value;
+            if n == Int64.MIN { return Result.Err("integer overflow"); }
+            return Result.Ok(RInt(if n < 0_i64 { -n } else { n }));
+        }
+        RReal(value) => *value,
+        RText(text) => number_from_bytes(text.as_bytes()),
+        RBlob(bytes) => number_from_bytes(bytes.as_slice()),
+    };
+    if number != number { return Result.Ok(RNull); }
+    Result.Ok(RReal(if number < 0.0 { -number } else { number }))
+}
+
+fn number_from_bytes(bytes: &[Byte]) -> Float64 {
+    let mut start = 0;
+    while start < bytes.len() {
+        let b = bytes[start];
+        if b != 32 && (b < 9 || b > 13) { break; }
+        start = start + 1;
     }
+    Text.from_utf8_lossy(&bytes[start..]).to_float()
 }
 
 // -----------------------------------------------------------------------------
@@ -84,7 +101,7 @@ public fn coalesce(args: &List<Register>) -> Register {
         let v = &args[i];
         let is_null = match v { RNull => true, _ => false };
         if !is_null {
-            return clone_register(v);
+            return v.clone();
         }
         i = i + 1;
     }
@@ -93,7 +110,7 @@ public fn coalesce(args: &List<Register>) -> Register {
 
 public fn ifnull(a: &Register, b: &Register) -> Register {
     let is_null = match a { RNull => true, _ => false };
-    if is_null { clone_register(b) } else { clone_register(a) }
+    if is_null { b.clone() } else { a.clone() }
 }
 
 // -----------------------------------------------------------------------------
@@ -101,49 +118,28 @@ public fn ifnull(a: &Register, b: &Register) -> Register {
 // -----------------------------------------------------------------------------
 
 public fn nullif(a: &Register, b: &Register) -> Register {
-    if registers_equal(a, b) { RNull } else { clone_register(a) }
+    if register_is_null(a) || cmp_register(a, b) == 0 { RNull } else { a.clone() }
 }
 
 // -----------------------------------------------------------------------------
 // MIN / MAX scalar variants (varargs)
 // -----------------------------------------------------------------------------
 
-public fn min_var(args: &List<Register>) -> Register {
-    let mut best: Register = RNull;
-    let mut i: Int = 0;
-    while i < args.len() {
-        let v = &args[i];
-        let is_null = match v { RNull => true, _ => false };
-        if !is_null {
-            match &best {
-                RNull => { best = clone_register(v); }
-                cur   => {
-                    if reg_less(v, cur) { best = clone_register(v); }
-                }
-            }
-        }
-        i = i + 1;
-    }
-    best
-}
+public fn min_var(args: &List<Register>) -> Register { extremum(args, true) }
 
-public fn max_var(args: &List<Register>) -> Register {
-    let mut best: Register = RNull;
-    let mut i: Int = 0;
+public fn max_var(args: &List<Register>) -> Register { extremum(args, false) }
+
+fn extremum(args: &List<Register>, minimum: Bool) -> Register {
+    if args.is_empty() || register_is_null(&args[0]) { return RNull; }
+    let mut best = 0;
+    let mut i = 1;
     while i < args.len() {
-        let v = &args[i];
-        let is_null = match v { RNull => true, _ => false };
-        if !is_null {
-            match &best {
-                RNull => { best = clone_register(v); }
-                cur   => {
-                    if reg_less(cur, v) { best = clone_register(v); }
-                }
-            }
-        }
+        if register_is_null(&args[i]) { return RNull; }
+        let order = cmp_register(&args[i], &args[best]);
+        if (minimum && order <= 0) || (!minimum && order > 0) { best = i; }
         i = i + 1;
     }
-    best
+    args[best].clone()
 }
 
 // -----------------------------------------------------------------------------
@@ -159,7 +155,7 @@ public fn iif(cond: &Register, then_v: &Register, else_v: &Register) -> Register
         RRowId(x) => x != 0_i64,
         RNull     => false,
     };
-    if truthy { clone_register(then_v) } else { clone_register(else_v) }
+    if truthy { then_v.clone() } else { else_v.clone() }
 }
 
 // -----------------------------------------------------------------------------
@@ -246,90 +242,6 @@ public fn zero_blob(n_v: &Register) -> Register {
 // LIKELY / UNLIKELY / LIKELIHOOD — planner hints (no-ops at runtime)
 // -----------------------------------------------------------------------------
 
-public fn likely(v: &Register) -> Register { clone_register(v) }
-public fn unlikely(v: &Register) -> Register { clone_register(v) }
-public fn likelihood(v: &Register, _prob: &Register) -> Register { clone_register(v) }
-
-// -----------------------------------------------------------------------------
-// Helpers (kept private to this module)
-// -----------------------------------------------------------------------------
-
-fn clone_register(r: &Register) -> Register {
-    match r {
-        RNull     => RNull,
-        RInt(x)   => RInt(x),
-        RReal(x)  => RReal(x),
-        RText(s)  => RText(s.clone()),
-        RBlob(b)  => {
-            let mut out: List<Byte> = List.with_capacity(b.len());
-            out.extend_from_slice(b.as_slice());
-            RBlob(out)
-        }
-        RRowId(x) => RRowId(x),
-    }
-}
-
-fn registers_equal(a: &Register, b: &Register) -> Bool {
-    match a {
-        RNull => match b { RNull => true, _ => false },
-        RInt(x) => match b {
-            RInt(y) => x == y,
-            RReal(y) => (x as Float64) == y,
-            RRowId(y) => x == y,
-            _ => false,
-        },
-        RReal(x) => match b {
-            RReal(y) => x == y,
-            RInt(y) => x == (y as Float64),
-            _ => false,
-        },
-        RText(xs) => match b { RText(ys) => xs == ys, _ => false },
-        RBlob(xb) => match b { RBlob(yb) => bytes_equal(xb, yb), _ => false },
-        RRowId(x) => match b {
-            RRowId(y) => x == y,
-            RInt(y) => x == y,
-            _ => false,
-        },
-    }
-}
-
-fn bytes_equal(a: &List<Byte>, b: &List<Byte>) -> Bool {
-    if a.len() != b.len() { return false; }
-    let mut i: Int = 0;
-    while i < a.len() {
-        if a[i] != b[i] { return false; }
-        i = i + 1;
-    }
-    true
-}
-
-fn reg_less(a: &Register, b: &Register) -> Bool {
-    match a {
-        RInt(x) => match b {
-            RInt(y) => x < y,
-            RReal(y) => (x as Float64) < y,
-            _ => false,
-        },
-        RReal(x) => match b {
-            RReal(y) => x < y,
-            RInt(y) => x < (y as Float64),
-            _ => false,
-        },
-        RText(xs) => match b {
-            RText(ys) => {
-                let xb = xs.as_bytes();
-                let yb = ys.as_bytes();
-                let mut i: Int = 0;
-                let n: Int = if xb.len() < yb.len() { xb.len() } else { yb.len() };
-                while i < n {
-                    if xb[i] < yb[i] { return true; }
-                    if xb[i] > yb[i] { return false; }
-                    i = i + 1;
-                }
-                xb.len() < yb.len()
-            }
-            _ => false,
-        },
-        _ => false,
-    }
-}
+public fn likely(v: &Register) -> Register { v.clone() }
+public fn unlikely(v: &Register) -> Register { v.clone() }
+public fn likelihood(v: &Register, _prob: &Register) -> Register { v.clone() }

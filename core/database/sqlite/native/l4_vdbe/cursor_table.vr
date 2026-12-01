@@ -40,14 +40,13 @@ mount core.database.sqlite.native.l3_btree.{
     Btree, BtreeCursor, BtreeKind,
     btree_new, cursor_new, cursor_root,
 };
-mount core.database.sqlite.native.l3_btree.comparator.{cmp_int64, cmp_integer_real};
 mount core.database.sqlite.native.l3_btree.record_compare.{
     RecordSchema, record_schema_binary,
 };
 mount core.database.sqlite.native.l2_record.collation.{
-    CollationKind, CollationRegistry, binary_cmp, compare_collated_text,
+    CollationKind, CollationRegistry, compare_collated_text,
 };
-mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.l4_vdbe.register.{Register, cmp_register};
 
 // -----------------------------------------------------------------------------
 // Types
@@ -81,67 +80,6 @@ public type CursorSlot is {
 // -----------------------------------------------------------------------------
 // Row comparison helpers (used by sort_by_prefix)
 // -----------------------------------------------------------------------------
-
-fn is_nan_register(value: &Register) -> Bool {
-    match value {
-        RReal(number) => *number != *number,
-        _ => false,
-    }
-}
-
-/// Three-way compare of two registers. Returns -1 / 0 / 1.
-/// Rules follow SQLite's type-affinity rough order:
-///  NULL < numeric < text < blob
-/// Mixed numeric comparisons retain all signed integer bits.
-fn cmp_register(a: &Register, b: &Register) -> Int {
-    // A real NaN occupies SQL NULL's position in both record representations.
-    if is_nan_register(a) { return if b is RNull || is_nan_register(b) { 0 } else { -1 }; }
-    if is_nan_register(b) { return if a is RNull { 0 } else { 1 }; }
-    match a {
-        RNull => match b {
-            RNull => 0,
-            _     => -1,
-        },
-        RInt(x) | RRowId(x) => match b {
-            RNull => 1,
-            RInt(y) | RRowId(y) => cmp_int64(*x, *y).to_int(),
-            RReal(y) => cmp_integer_real(*x, *y).to_int(),
-            RText(_) | RBlob(_) => -1,
-        },
-        RReal(x) => match b {
-            RNull     => 1,
-            RInt(y) | RRowId(y) => -cmp_integer_real(*y, *x).to_int(),
-            RReal(y)  => if *x < *y { -1 } else if *x > *y { 1 } else { 0 },
-            RText(_)  => -1,
-            RBlob(_)  => -1,
-        },
-        RText(ref xs) => match b {
-            RNull     => 1,
-            RInt(_) | RReal(_) | RRowId(_) => 1,
-            RText(ref ys) => binary_cmp(xs, ys).to_int(),
-            RBlob(_) => -1,
-        },
-        RBlob(ref xs) => match b {
-            RNull => 1,
-            RInt(_) | RReal(_) | RRowId(_) | RText(_) => 1,
-            RBlob(ref ys) => {
-                // Byte-wise compare.
-                let na = xs.len();
-                let nb = ys.len();
-                let mut i: Int = 0;
-                let mn = if na < nb { na } else { nb };
-                while i < mn {
-                    let xi = xs[i] as Int;
-                    let yi = ys[i] as Int;
-                    if xi < yi { return -1; }
-                    if xi > yi { return 1; }
-                    i = i + 1;
-                }
-                if na < nb { -1 } else if na > nb { 1 } else { 0 }
-            }
-        },
-    }
-}
 
 /// Compare the first `n_keys` cells using each column's collation.
 /// A set direction bit or a descending schema column reverses that key.
