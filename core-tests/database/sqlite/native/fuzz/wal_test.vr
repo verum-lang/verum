@@ -1,0 +1,42 @@
+module core.database.sqlite.native.fuzz.wal.tests.owned_frames;
+
+mount core.database.sqlite.native.fuzz.wal.{WalFrameBlob, wal_frame_blob, wal_mutator, mutate_wal};
+mount core.database.sqlite.native.fuzz.mutation.{MutationKind, MkWalCorruptChecksum, MkWalEpochSkew};
+
+fn probe_owned_frames() -> Int {
+    let input: List<WalFrameBlob> = [wal_frame_blob([1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8], true)];
+    let short: List<WalFrameBlob> = [wal_frame_blob([9_u8], false)];
+    let empty: List<WalFrameBlob> = [];
+    let mutator = wal_mutator();
+    let mut saw_checksum = false;
+    let mut saw_epoch = false;
+    let mut seed = 0_i64;
+    while seed < 64_i64 && !(saw_checksum && saw_epoch) {
+        let result = mutate_wal(&mutator, seed, &input);
+        let pos: Int = match result.kind {
+            MkWalCorruptChecksum => { saw_checksum = true; 7 }
+            MkWalEpochSkew => { saw_epoch = true; 4 }
+            _ => { seed += 1_i64; continue; }
+        };
+        if result.frames.len() != 1 || !result.frames[0].is_commit || result.frames[0].bytes.len() != 8 { return 2; }
+        let mut i = 0;
+        while i < 8 {
+            let original = (i + 1) as Byte;
+            let expected = if i == pos { original ^ 255_u8 } else { original };
+            if input[0].bytes[i] != original || result.frames[0].bytes[i] != expected { return 3; }
+            i += 1;
+        }
+        if !mutate_wal(&mutator, seed, &empty).frames.is_empty() { return 4; }
+        let tiny = mutate_wal(&mutator, seed, &short);
+        if tiny.frames.len() != 1 || tiny.frames[0].is_commit || tiny.frames[0].bytes[0] != 9_u8 { return 5; }
+        seed += 1_i64;
+    }
+    if saw_checksum && saw_epoch { 1 } else { 6 }
+}
+
+@test
+fn test_seeded_mutations_own_their_result_frames() {
+    assert_eq(probe_owned_frames(), 1);
+}
+
+fn main() {}

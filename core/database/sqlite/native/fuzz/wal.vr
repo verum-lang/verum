@@ -30,9 +30,9 @@ mount core.database.sqlite.native.fuzz.mutation.{
 // -----------------------------------------------------------------------------
 
 public type WalFrameBlob is {
-    bytes: List<Byte>,
+    public(in core.database.sqlite.native.fuzz.wal) bytes: List<Byte>,
     /// True iff this frame is a commit boundary (db_size_after > 0).
-    is_commit: Bool,
+    public(in core.database.sqlite.native.fuzz.wal) is_commit: Bool,
 }
 
 public fn wal_frame_blob(bytes: List<Byte>, is_commit: Bool) -> WalFrameBlob {
@@ -44,8 +44,8 @@ public fn wal_frame_blob(bytes: List<Byte>, is_commit: Bool) -> WalFrameBlob {
 // -----------------------------------------------------------------------------
 
 public type WalMutationResult is {
-    frames: List<WalFrameBlob>,
-    kind: MutationKind,
+    public(in core.database.sqlite.native.fuzz.wal) frames: List<WalFrameBlob>,
+    public(in core.database.sqlite.native.fuzz.wal) kind: MutationKind,
     description: Text,
 }
 
@@ -115,12 +115,13 @@ fn corrupt_checksum(input: &List<WalFrameBlob>, s: &mut DstSeed) -> WalMutationR
         return wal_result(frames, MkWalCorruptChecksum, "checksum:empty".clone());
     }
     let pick = s.next_below(frames.len());
-    let bytes = &mut frames[pick].bytes;
-    if bytes.len() >= 4 {
-        // SQLite WAL frame header has the checksum at offset 16 (8 bytes).
-        // For our opaque test we just flip the last 4 bytes.
-        let n = bytes.len();
-        bytes[n - 1] = bytes[n - 1] ^ (0xFF as Byte);
+    {
+        let bytes = &mut frames[pick].bytes;
+        if bytes.len() >= 4 {
+            // This mutation flips the last payload byte of the opaque frame.
+            let n = bytes.len();
+            bytes[n - 1] = bytes[n - 1] ^ (0xFF as Byte);
+        }
     }
     wal_result(frames, MkWalCorruptChecksum, "corrupt_checksum".clone())
 }
@@ -152,9 +153,11 @@ fn epoch_skew(input: &List<WalFrameBlob>, s: &mut DstSeed) -> WalMutationResult 
         return wal_result(frames, MkWalEpochSkew, "epoch_skew:empty".clone());
     }
     let pick = s.next_below(frames.len());
-    let bytes = &mut frames[pick].bytes;
-    if bytes.len() >= 8 {
-        bytes[4] = bytes[4] ^ (0xFF as Byte);
+    {
+        let bytes = &mut frames[pick].bytes;
+        if bytes.len() >= 8 {
+            bytes[4] = bytes[4] ^ (0xFF as Byte);
+        }
     }
     wal_result(frames, MkWalEpochSkew, "epoch_skew".clone())
 }
