@@ -1,0 +1,33 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @tags: stdlib, collections, ownership
+// @expected-exit: 0
+module pure_collection_queries;
+mount core.collections.list.List;
+mount core.collections.deque.Deque;
+mount core.base.protocols.Drop;
+
+static mut retired: Int = 0;
+type affine Ticket is { number: Int };
+implement Drop for Ticket {
+    fn drop(&mut self) { unsafe { retired += self.number; } }
+}
+
+pure fn list_empty<T>(items: &List<T>) -> Bool { items.is_empty() }
+pure fn deque_length<T>(items: &Deque<T>) -> Int { items.len() }
+
+fn probe_queries() -> Int {
+    let mut list: List<Ticket> = List.new();
+    let mut queue: Deque<Ticket> = Deque.new();
+    if !list_empty(&list) || deque_length(&queue) != 0 { return 2; }
+    list.push(Ticket { number: 2 });
+    queue.push_back(Ticket { number: 5 });
+    if list_empty(&list) || deque_length(&queue) != 1 || unsafe { retired } != 0 { return 3; }
+    list.clear();
+    queue.clear();
+    if !(list_empty(&list) && deque_length(&queue) == 0) || unsafe { retired } != 7 { return 4; }
+    1
+}
+
+fn main() { assert(probe_queries() == 1); }
