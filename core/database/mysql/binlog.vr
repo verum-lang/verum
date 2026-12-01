@@ -337,6 +337,22 @@ public type BinlogEvent is
                      body: core.database.mysql.binlog_rows.RowsEvent }
     | BeOther { header: BinlogEventHeader, payload: List<Byte> };
 
+public(in core.database.mysql) type BinlogRowPayload is
+      TableMapPayload(core.database.mysql.binlog_rows.TableMapEvent)
+    | RowsPayload(core.database.mysql.binlog_rows.RowsEvent)
+    | OtherPayload(BinlogEvent);
+
+implement BinlogEvent {
+    public(in core.database.mysql) fn into_row_payload(self) -> BinlogRowPayload {
+        match self {
+            BeTableMap { body, .. } => BinlogRowPayload.TableMapPayload(body),
+            BeWriteRows { body, .. } | BeUpdateRows { body, .. } | BeDeleteRows { body, .. } =>
+                BinlogRowPayload.RowsPayload(body),
+            other => BinlogRowPayload.OtherPayload(other),
+        }
+    }
+}
+
 public type QueryEventBody is {
     /// Slave proxy thread id — usually informational.
     thread_id: Int,
