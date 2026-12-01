@@ -32,6 +32,7 @@
 // =============================================================================
 
 mount core.prelude.*;
+mount core.base.protocols.{Hash, Hasher, PartialEq, Eq};
 mount core.collections.toposort.{TopoGraph, TopoError};
 
 // -----------------------------------------------------------------------------
@@ -247,19 +248,6 @@ fn prop_toposort_stable_tie_break_independent_roots() {
 // =============================================================================
 // §9  Self-loop → Cycle
 // =============================================================================
-//
-// DEFECT (TOPO-CYCLE-1, see audit.md §1): the cycle-reporting path of
-// `toposort()` panics instead of returning `Err(Cycle(...))`.  Any cyclic
-// graph reaches the residual-collection loop which calls the generic free
-// fn `node_label(n)` from inside the generic `implement<N> TopoGraph<N>`
-// method; VBC codegen miscomputes the call frame and panics with
-// "field write out of bounds: field index 80 ... type_id=0"
-// (backtrace: node_label <- TopoGraph.toposort <- ...).  Acyclic graphs
-// never enter this branch, so §1–§8 pass.  These four cycle laws are
-// @ignore'd until the codegen defect (or the stdlib source workaround
-// described in audit.md §1) lands.
-
-@ignore
 @test
 fn prop_toposort_self_loop_is_cycle() {
     let mut g: TopoGraph<Int> = TopoGraph.new();
@@ -271,7 +259,6 @@ fn prop_toposort_self_loop_is_cycle() {
 // §10  2-cycle and 3-cycle → Cycle
 // =============================================================================
 
-@ignore
 @test
 fn prop_toposort_two_cycle_is_cycle() {
     let mut g: TopoGraph<Int> = TopoGraph.new();
@@ -280,7 +267,6 @@ fn prop_toposort_two_cycle_is_cycle() {
     assert(is_cyclic(&g));
 }
 
-@ignore
 @test
 fn prop_toposort_three_cycle_is_cycle() {
     let mut g: TopoGraph<Int> = TopoGraph.new();
@@ -294,7 +280,6 @@ fn prop_toposort_three_cycle_is_cycle() {
 // §11  DAG + a single back-edge → Cycle (poisons the whole sort)
 // =============================================================================
 
-@ignore
 @test
 fn prop_toposort_dag_plus_back_edge_is_cycle() {
     let mut g: TopoGraph<Int> = TopoGraph.new();
@@ -342,3 +327,56 @@ fn prop_toposort_add_node_idempotent() {
 }
 
 fn main() {}
+
+type CollidingNode is { id: Int, label: Text };
+
+implement PartialEq for CollidingNode {
+    fn eq(&self, other: &CollidingNode) -> Bool { self.id == other.id }
+}
+implement Eq for CollidingNode {}
+implement Hash for CollidingNode {
+    fn hash(&self, hasher: &mut Hasher) { hasher.write_int(37); }
+}
+
+fn node(id: Int, label: Text) -> CollidingNode { CollidingNode { id, label } }
+
+@test
+fn prop_toposort_moves_original_nodes_on_hash_collision() {
+    let mut g: TopoGraph<CollidingNode> = TopoGraph.new();
+    g.add_node(node(7, "seven"));
+    g.add_node(node(2, "two"));
+    g.add_node(node(5, "isolated"));
+    g.add_edge(node(2, "equal key"), node(7, "equal key"));
+    g.add_edge(node(2, "again"), node(7, "again"));
+    assert_eq(g.node_count(), 3);
+    assert(g.contains(&node(2, "lookup")));
+    assert(!g.contains(&node(29, "absent")));
+    let mut out: List<CollidingNode> = [node(0, "prefix")];
+    assert(g.append_sorted(&mut out).is_ok());
+    assert_eq(out.len(), 4);
+    assert_eq(out[0].label, "prefix");
+    assert_eq(out[1].label, "two");
+    assert_eq(out[2].label, "isolated");
+    assert_eq(out[3].label, "seven");
+}
+
+@test
+fn prop_toposort_orders_equal_wave_by_nodes_and_preserves_output_on_cycle() {
+    let mut g: TopoGraph<Int> = TopoGraph.new();
+    for n in [10, 20, 30, 40] { g.add_node(n); }
+    g.add_edge(10, 40);
+    g.add_edge(10, 30);
+    let rows = order_of(&g);
+    assert(rows[0] == 10 && rows[1] == 20 && rows[2] == 30 && rows[3] == 40);
+    g.add_edge(30, 10);
+    let mut out: List<Int> = [19];
+    match g.append_sorted(&mut out) {
+        Result.Err(TopoError.Cycle(residual)) => {
+            assert_eq(residual.len(), 3);
+            assert_eq(residual[0], "node 0");
+            assert_eq(residual[2], "node 3");
+        },
+        _ => panic("cycle and its blocked dependent must remain"),
+    }
+    assert(out.len() == 1 && out[0] == 19);
+}
