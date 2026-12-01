@@ -25,7 +25,7 @@ public type Reader<R, A> is {
 /// `pure : A -> Reader<R, A>` — return a constant value regardless
 /// of environment.
 public fn reader_unit<R, A: Clone>(a: A) -> Reader<R, A> {
-    Reader { run: |_r: R| -> A { a.clone() } }
+    Reader { run: move |_r: R| -> A { a.clone() } }
 }
 
 /// `ask : Reader<R, R>` — read the current environment.
@@ -39,7 +39,7 @@ public fn reader_bind<R: Clone, A, B>(
     f: fn(A) -> Reader<R, B>,
 ) -> Reader<R, B> {
     Reader {
-        run: |r: R| -> B {
+        run: move |r: R| -> B {
             let a: A = (m.run)(r.clone());
             let inner: Reader<R, B> = f(a);
             (inner.run)(r)
@@ -51,7 +51,7 @@ public fn reader_bind<R: Clone, A, B>(
 /// pure value alongside the Reader-effectful one.
 public fn reader_strength<R, A: Clone, B>(a: A, mb: Reader<R, B>) -> Reader<R, (A, B)> {
     Reader {
-        run: |r: R| -> (A, B) {
+        run: move |r: R| -> (A, B) {
             let b: B = (mb.run)(r);
             (a.clone(), b)
         },
@@ -69,7 +69,7 @@ public fn reader_run<R, A>(m: Reader<R, A>, env: R) -> A {
 /// combinator (Wadler 1990).
 public fn reader_local<R, A>(modify: fn(R) -> R, m: Reader<R, A>) -> Reader<R, A> {
     Reader {
-        run: |r: R| -> A { (m.run)(modify(r)) },
+        run: move |r: R| -> A { (m.run)(modify(r)) },
     }
 }
 
