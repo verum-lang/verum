@@ -51,6 +51,7 @@ public type StarkProof is {
 
 public type ProverError is
     | TraceShapeMismatch { expected: (Int, Int), got: (Int, Int) }
+    | PartialTraceRow { bytes: Int, row_bytes: Int }
     | ConstraintFailedAtRow { name: Text, row: Int }
     | PublicInputArityMismatch { expected: Int, got: Int }
     | FriCommitmentFailed(Text)
@@ -59,6 +60,8 @@ public type ProverError is
 implement Display for ProverError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
+            ProverError.PartialTraceRow { bytes, row_bytes } =>
+                f.write_str(f"stark.prover: {bytes} trace bytes contain a partial {row_bytes}-byte row".as_str()),
             TraceShapeMismatch { expected, got } =>
                 f.write_str(f"stark.prover: trace shape expected={expected} got={got}".as_str()),
             ConstraintFailedAtRow { name, row } =>
@@ -98,28 +101,30 @@ public fn prove(
     public_inputs: &[List<Byte>],
     params:        &ProofParams,
 ) -> Result<StarkProof, ProverError> {
-    if public_inputs.len() != air.public_input_arity {
-        return Err(PublicInputArityMismatch {
-            expected: air.public_input_arity,
+    if public_inputs.len() != air.input_arity() {
+        return Result.Err(ProverError.PublicInputArityMismatch {
+            expected: air.input_arity(),
             got: public_inputs.len(),
         });
     }
-    let elem_size = air.field.element_size();
-    let expected_bytes = air.trace.length * air.trace.width * elem_size;
-    if trace.len() != expected_bytes {
-        return Err(TraceShapeMismatch {
-            expected: (air.trace.length, air.trace.width),
-            got:      (trace.len() / (air.trace.width * elem_size), air.trace.width),
+    let (rows, columns) = air.trace_shape();
+    let row_bytes = air.row_bytes();
+    if trace.len() % row_bytes != 0 {
+        return Result.Err(ProverError.PartialTraceRow { bytes: trace.len(), row_bytes });
+    }
+    if trace.len() != rows * row_bytes {
+        return Result.Err(ProverError.TraceShapeMismatch {
+            expected: (rows, columns), got: (trace.len() / row_bytes, columns),
         });
     }
     match @intrinsic(
         "verum.crypto.stark_prove",
         air, trace, public_inputs, params
     ) {
-        ProveResult.Ok(p)                            => Ok(p),
-        ProveResult.ConstraintFailed(name, row)      => Err(ConstraintFailedAtRow { name, row }),
-        ProveResult.FriFailed(why)                   => Err(FriCommitmentFailed(why)),
-        ProveResult.BackendFailed(why)               => Err(BackendError(why)),
+        ProveResult.Ok(p)                            => Result.Ok(p),
+        ProveResult.ConstraintFailed(name, row)      => Result.Err(ConstraintFailedAtRow { name, row }),
+        ProveResult.FriFailed(why)                   => Result.Err(FriCommitmentFailed(why)),
+        ProveResult.BackendFailed(why)               => Result.Err(BackendError(why)),
     }
 }
 

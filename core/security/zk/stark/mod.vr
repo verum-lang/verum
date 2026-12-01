@@ -61,7 +61,7 @@ public module verifier;
 // =============================================================================
 
 public mount .air.{
-    Air, AirBuilder, TransitionConstraint, BoundaryConstraint,
+    Air, AirBuilder, Expr, TransitionConstraint, BoundaryConstraint,
     TraceLayout, FieldChoice, ProofParams,
     AirError,
 };

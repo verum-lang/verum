@@ -28,6 +28,7 @@
     ]),
 )
 module core.security.zk.stark.air;
+mount core.base.memory.replace;
 
 mount core.base.memory.Heap;
 
@@ -101,7 +102,7 @@ implement TraceLayout {
 /// `(column, row_offset)` — `row_offset = 0` is the "current" row,
 /// `row_offset = 1` is the "next" row (used by transition constraints
 /// to relate row_n to row_{n+1}).
-public type Expr is
+public type affine Expr is
     | Constant(List<Byte>)              // canonical encoding of Fp constant
     | Cell { column: Int, offset: Int }
     | Add(Heap<Expr>, Heap<Expr>)
@@ -111,8 +112,8 @@ public type Expr is
 
 implement Expr {
     public fn constant(c: List<Byte>) -> Expr { Constant(c) }
-    public fn cell(column: Int) -> Expr { Cell { column, offset: 0 } }
-    public fn next(column: Int)  -> Expr { Cell { column, offset: 1 } }
+    public fn cell(column: Int) -> Expr { Expr.Cell { column, offset: 0 } }
+    public fn next(column: Int)  -> Expr { Expr.Cell { column, offset: 1 } }
     public fn add(self, rhs: Expr) -> Expr { Add(Heap.new(self), Heap.new(rhs)) }
     public fn sub(self, rhs: Expr) -> Expr { Sub(Heap.new(self), Heap.new(rhs)) }
     public fn mul(self, rhs: Expr) -> Expr { Mul(Heap.new(self), Heap.new(rhs)) }
@@ -122,10 +123,71 @@ implement Expr {
 /// Transition constraint — must hold across every adjacent pair of
 /// rows in the trace. `expr` evaluates to 0 on every (row_n, row_{n+1})
 /// pair iff the trace is valid.
-public type TransitionConstraint is {
+public type affine TransitionConstraint is {
     name: Text,
     expr: Expr,
 };
+
+// A frozen transition stores its expression in prefix order. Operator arity makes
+// the sequence unambiguous and evaluation does not depend on heap addresses.
+private type AirTerm is
+    | Literal(List<Byte>) | Column(Int, Int)
+    | Sum | Difference | Product | Power(Int);
+
+private type AirTransition is { name: Text, terms: List<AirTerm> };
+
+implement TransitionConstraint {
+    public fn new(name: Text, expr: Expr) -> TransitionConstraint {
+        TransitionConstraint { name, expr }
+    }
+
+    fn freeze(mut self, width: Int) -> Result<AirTransition, AirError> {
+        let expr = replace(&mut self.expr, Expr.cell(0));
+        let mut terms: List<AirTerm> = List.new();
+        let mut pending: List<Expr> = List.new();
+        pending.push(expr);
+        let mut failure: Maybe<AirError> = Maybe.None;
+        // Move each owned subtree out of its slot before retiring the old node.
+        // Keep draining on invalid input so pending descendants are retired iteratively.
+        while !pending.is_empty() {
+            let last = pending.len() - 1;
+            let mut node = pending.remove(last);
+            match &mut node {
+                Expr.Constant(value) => { terms.push(AirTerm.Literal(replace(value, List.new()))); }
+                Expr.Cell { column, offset } => {
+                    if failure.is_none() && (column < 0 || column >= width || offset < 0 || offset > 1) {
+                        failure = Maybe.Some(AirError.InvalidExprColumn);
+                    }
+                    terms.push(AirTerm.Column(column, offset));
+                }
+                Expr.Add(left, right) => {
+                    terms.push(AirTerm.Sum);
+                    pending.push(replace(right.as_mut(), Expr.cell(0)));
+                    pending.push(replace(left.as_mut(), Expr.cell(0)));
+                }
+                Expr.Sub(left, right) => {
+                    terms.push(AirTerm.Difference);
+                    pending.push(replace(right.as_mut(), Expr.cell(0)));
+                    pending.push(replace(left.as_mut(), Expr.cell(0)));
+                }
+                Expr.Mul(left, right) => {
+                    terms.push(AirTerm.Product);
+                    pending.push(replace(right.as_mut(), Expr.cell(0)));
+                    pending.push(replace(left.as_mut(), Expr.cell(0)));
+                }
+                Expr.Pow(base, exponent) => {
+                    if failure.is_none() && exponent < 0 { failure = Maybe.Some(AirError.InvalidExponent(exponent)); }
+                    terms.push(AirTerm.Power(exponent));
+                    pending.push(replace(base.as_mut(), Expr.cell(0)));
+                }
+            }
+        }
+        if let Maybe.Some(error) = failure { return Result.Err(error); }
+        let name = replace(&mut self.name, Text.new());
+        Result.Ok(AirTransition { name, terms })
+    }
+
+}
 
 /// Boundary constraint — pins the value of a specific cell to a
 /// specific public value. Used for inputs (row 0), outputs (last row),
@@ -137,6 +199,13 @@ public type BoundaryConstraint is {
     value:  List<Byte>,    // expected Fp value
 };
 
+implement BoundaryConstraint {
+    public fn new(name: Text, column: Int, row: Int, value: List<Byte>) -> BoundaryConstraint {
+        BoundaryConstraint { name, column, row, value }
+    }
+}
+
+
 // =============================================================================
 // AIR — full algebraic description
 // =============================================================================
@@ -144,14 +213,24 @@ public type BoundaryConstraint is {
 public type Air is {
     field:        FieldChoice,
     trace:        TraceLayout,
-    transitions:  List<TransitionConstraint>,
+    transitions:  List<AirTransition>,
     boundaries:   List<BoundaryConstraint>,
     /// Public-input arity — number of Fp values the verifier supplies.
     public_input_arity: Int,
 };
 
+implement Air {
+    public(in core.security.zk.stark) fn input_arity(&self) -> Int { self.public_input_arity }
+    public(in core.security.zk.stark) fn trace_shape(&self) -> (Int, Int) {
+        (self.trace.length, self.trace.width)
+    }
+    public(in core.security.zk.stark) fn row_bytes(&self) -> Int {
+        self.trace.width * self.field.element_size()
+    }
+}
+
 /// Builder for `Air` — keeps `Air` itself immutable.
-public type AirBuilder is {
+public type affine AirBuilder is {
     field:        FieldChoice,
     trace:        TraceLayout,
     transitions:  List<TransitionConstraint>,
@@ -185,32 +264,41 @@ implement AirBuilder {
     /// Validate + freeze. Checks: trace.length is a power of two,
     /// transition expressions only reference valid columns, boundary
     /// rows are in range.
-    public fn build(self) -> Result<Air, AirError> {
-        if (self.trace.length & (self.trace.length - 1)) != 0 {
-            return Result.Err(AirError.NonPowerOfTwoTrace(self.trace.length));
+    public fn build(mut self) -> Result<Air, AirError> {
+        let trace = TraceLayout.new(self.trace.length, self.trace.width);
+        let public_input_arity = self.public_input_arity;
+        if trace.length < 2 { return Result.Err(AirError.TraceTooSmall(trace.length)); }
+        if (trace.length & (trace.length - 1)) != 0 {
+            return Result.Err(AirError.NonPowerOfTwoTrace(trace.length));
         }
-        if self.trace.length < 2 {
-            return Result.Err(AirError.TraceTooSmall(self.trace.length));
-        }
+        if trace.width <= 0 { return Result.Err(AirError.InvalidTraceWidth(trace.width)); }
+        if public_input_arity < 0 { return Result.Err(AirError.InvalidInputArity(public_input_arity)); }
+        let element_bytes = self.field.element_size();
+        if element_bytes <= 0 { return Result.Err(AirError.EmptyFieldModulus); }
+        let row_bytes = match trace.width.checked_mul(element_bytes) {
+            Maybe.Some(n) => n,
+            Maybe.None => return Result.Err(AirError.TraceSizeOverflow),
+        };
+        if row_bytes.checked_mul(trace.length).is_none() { return Result.Err(AirError.TraceSizeOverflow); }
         for b in self.boundaries.iter() {
-            if b.row < 0 || b.row >= self.trace.length {
-                return Result.Err(AirError.BoundaryRowOutOfRange { row: b.row, length: self.trace.length });
+            if b.row < 0 || b.row >= trace.length {
+                return Result.Err(AirError.BoundaryRowOutOfRange { row: b.row, length: trace.length });
             }
-            if b.column < 0 || b.column >= self.trace.width {
-                return Result.Err(AirError.BoundaryColumnOutOfRange { column: b.column, width: self.trace.width });
+            if b.column < 0 || b.column >= trace.width {
+                return Result.Err(AirError.BoundaryColumnOutOfRange { column: b.column, width: trace.width });
             }
         }
-        match @intrinsic("verum.crypto.stark_air_validate_exprs",
-                         &self.transitions, self.trace.width) {
-            true  => Result.Ok(Air {
-                field: self.field,
-                trace: self.trace,
-                transitions: self.transitions,
-                boundaries:  self.boundaries,
-                public_input_arity: self.public_input_arity,
-            }),
-            false => Result.Err(AirError.InvalidExprColumn),
+        let mut transitions: List<AirTransition> = List.new();
+        let rules = replace(&mut self.transitions, List.new());
+        for transition in rules {
+            transitions.push(transition.freeze(trace.width)?);
         }
+        let field = replace(&mut self.field, FieldChoice.Goldilocks);
+        let boundaries = replace(&mut self.boundaries, List.new());
+        Result.Ok(Air {
+            field, trace, transitions,
+            boundaries, public_input_arity,
+        })
     }
 }
 
@@ -256,11 +344,21 @@ public type AirError is
     | TraceTooSmall(Int)
     | BoundaryRowOutOfRange { row: Int, length: Int }
     | BoundaryColumnOutOfRange { column: Int, width: Int }
+    | InvalidTraceWidth(Int)
+    | InvalidInputArity(Int)
+    | InvalidExponent(Int)
+    | EmptyFieldModulus
+    | TraceSizeOverflow
     | InvalidExprColumn;
 
 implement Display for AirError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
+            AirError.InvalidTraceWidth(width) => f.write_str(f"stark.air: trace width {width} must be positive".as_str()),
+            AirError.InvalidInputArity(n) => f.write_str(f"stark.air: negative public-input arity {n}".as_str()),
+            AirError.InvalidExponent(n) => f.write_str(f"stark.air: negative exponent {n}".as_str()),
+            AirError.EmptyFieldModulus => f.write_str("stark.air: empty custom field modulus"),
+            AirError.TraceSizeOverflow => f.write_str("stark.air: trace byte length overflows Int"),
             NonPowerOfTwoTrace(n)   => f.write_str(f"stark.air: trace length {n} is not a power of two".as_str()),
             TraceTooSmall(n)        => f.write_str(f"stark.air: trace length {n} < 2".as_str()),
             BoundaryRowOutOfRange { row, length } =>
