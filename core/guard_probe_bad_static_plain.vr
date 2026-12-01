@@ -1,0 +1,6 @@
+module core.guard_probe_bad_static_plain;
+mount core.base.memory.Shared;
+mount core.base.maybe.Maybe;
+mount core.sync.mutex.Mutex;
+static SLOT: Mutex<Maybe<&Int>> = Mutex.new(Maybe.None);
+fn leak(){ let local=17; let mut held=SLOT.lock_recover(); *held = Maybe.Some(&local); }

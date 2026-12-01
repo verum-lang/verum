@@ -1,0 +1,6 @@
+module core.guard_probe_stored_global;
+mount core.base.memory.Shared;
+mount core.base.maybe.Maybe;
+mount core.sync.mutex.Mutex;
+static SLOT: Mutex<Maybe<Shared<&Int>>> = Mutex.new(Maybe.None);
+fn invalid() { let local = 17; let mut held = SLOT.lock_recover(); *held = Maybe.Some(Shared.new(&local)); }

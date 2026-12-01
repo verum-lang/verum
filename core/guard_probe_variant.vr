@@ -1,0 +1,5 @@
+module core.guard_probe_variant;
+mount core.base.memory.Shared;
+mount core.base.maybe.Maybe;
+mount core.sync.mutex.Mutex;
+fn retain(slot: &Maybe<Shared<Int>>) -> Maybe<Shared<Int>> { match slot { Maybe.Some(owner) => Maybe.Some(owner.clone()), Maybe.None => Maybe.None } }

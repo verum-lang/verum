@@ -1,0 +1,5 @@
+module core.guard_redirect_borrow_in;
+mount core.base.memory.Shared;
+mount core.base.maybe.Maybe;
+mount core.sync.mutex.Mutex;
+fn leak(slot:&Mutex<Maybe<&Int>>, input:&Int) { let mut held=slot.lock_recover(); *held=Maybe.Some(input); }

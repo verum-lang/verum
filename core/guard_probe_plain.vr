@@ -1,0 +1,5 @@
+module core.guard_probe_plain;
+mount core.base.memory.Shared;
+mount core.base.maybe.Maybe;
+mount core.sync.mutex.Mutex;
+fn retain(owner: &Shared<Int>) -> Shared<Int> { owner.clone() }
