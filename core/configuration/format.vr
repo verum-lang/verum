@@ -225,21 +225,19 @@ public fn get_format(
     reg: &FormatRegistry,
     id: &FormatId,
 ) -> Maybe<Shared<dyn ConfigFormat>> {
-    let guard = match reg.formats.read() {
-        Result.Ok(guard) => guard,
+    match reg.formats.read() {
+        Result.Ok(guard) => guard.get(id.clone()),
         Result.Err(_) => panic("configuration registry read lock poisoned"),
-    };
-    guard.get(id.clone())
+    }
 }
 
 // Take an owned snapshot before invoking adapter code. An adapter may register
 // another format while reporting capabilities or parsing a document.
 fn registered_formats(reg: &FormatRegistry) -> List<Shared<dyn ConfigFormat>> {
-    let guard = match reg.formats.read() {
-        Result.Ok(guard) => guard,
+    match reg.formats.read() {
+        Result.Ok(guard) => guard.values_list(),
         Result.Err(_) => panic("configuration registry read lock poisoned"),
-    };
-    guard.values_list()
+    }
 }
 
 /// Detect format by file extension. Returns the first registered format
@@ -248,11 +246,11 @@ public fn detect_by_extension(
     reg: &FormatRegistry,
     ext: &Text,
 ) -> Maybe<Shared<dyn ConfigFormat>> {
-    let ext_lower = ext.to_lowercase();
-    let formats = registered_formats(reg);
-    let mut i = 0;
-    while i < formats.len() {
-        let f = formats.get(i).unwrap();
+    find_extension(reg, ext.to_lowercase())
+}
+
+fn find_extension(reg: &FormatRegistry, ext_lower: Text) -> Maybe<Shared<dyn ConfigFormat>> {
+    for f in registered_formats(reg) {
         let exts = f.extensions();
         let mut j = 0;
         while j < exts.len() {
@@ -261,7 +259,6 @@ public fn detect_by_extension(
             }
             j = j + 1;
         }
-        i = i + 1;
     }
     Maybe.None
 }
@@ -283,7 +280,7 @@ public fn detect_by_path(
     let mut ext = Text.new();
     let mut j = last_dot + 1;
     while j < bs.len() { ext.push_byte(bs[j]); j = j + 1; }
-    detect_by_extension(reg, &ext)
+    find_extension(reg, ext.to_lowercase())
 }
 
 /// Detect format by MIME type.
@@ -292,10 +289,7 @@ public fn detect_by_mime(
     mime: &Text,
 ) -> Maybe<Shared<dyn ConfigFormat>> {
     let mime_lower = mime.to_lowercase();
-    let formats = registered_formats(reg);
-    let mut i = 0;
-    while i < formats.len() {
-        let f = formats.get(i).unwrap();
+    for f in registered_formats(reg) {
         let mimes = f.mime_types();
         let mut j = 0;
         while j < mimes.len() {
@@ -304,7 +298,6 @@ public fn detect_by_mime(
             }
             j = j + 1;
         }
-        i = i + 1;
     }
     Maybe.None
 }

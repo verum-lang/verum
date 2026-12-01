@@ -1,5 +1,5 @@
 mount core.configuration.{builtin_registry, register_format, get_format, registered_ids, load_text, format_id_toml, format_id_json};
-mount core.configuration.format.{ConfigFormat, ConfigFormatOptions, FormatCapabilities, default_capabilities};
+mount core.configuration.format.{registry_new, detect_by_path, detect_by_mime, ConfigFormat, ConfigFormatOptions, FormatCapabilities, default_capabilities};
 mount core.configuration.error.{ConfigError, ConfigErrorKind, FormatId, config_err};
 mount core.configuration.value.ConfigValue;
 mount core.base.memory.Shared;
@@ -13,8 +13,8 @@ implement Sync for RegistryProbe {}
 implement ConfigFormat for RegistryProbe {
     fn format_id(&self) -> FormatId { "registry_probe".to_text() }
     fn display_name(&self) -> Text { "registry lifecycle probe".to_text() }
-    fn extensions(&self) -> List<Text> { List.new() }
-    fn mime_types(&self) -> List<Text> { List.new() }
+    fn extensions(&self) -> List<Text> { ["scope".to_text()] }
+    fn mime_types(&self) -> List<Text> { ["application/scope".to_text()] }
     fn capabilities(&self) -> FormatCapabilities { default_capabilities() }
     fn parse(&self, source: &Text) -> Result<ConfigValue, ConfigError> {
         Result.Ok(ConfigValue.ConfigString(source.clone()))
@@ -48,6 +48,12 @@ fn test_registry_preserves_adapter_identity_and_user_registration() {
     assert(first_toml.ptr_eq(&second_toml));
     let observed = get_format(second_registry, &"registry_probe".to_text()).unwrap();
     assert(custom.ptr_eq(&observed));
+    let path: Text = "demo.SCOPE".to_text();
+    let mime: Text = "APPLICATION/SCOPE".to_text();
+    let from_path = detect_by_path(second_registry, &path).unwrap();
+    let from_mime = detect_by_mime(second_registry, &mime).unwrap();
+    assert(custom.ptr_eq(&from_path));
+    assert(custom.ptr_eq(&from_mime));
     assert(register_format(second_registry, custom.clone()).is_err());
     assert_eq(registered_ids(builtin_registry()).len(), before + 1);
 
@@ -96,4 +102,13 @@ fn test_json_adapter_refuses_lossy_values_and_unknown_options() {
         Result.Ok(_) => panic("unsupported JSON options were accepted"),
     };
     assert(error.kind is ConfigErrorKind.UnsupportedFeature);
+}
+
+
+@test
+fn test_empty_registry_has_no_matching_adapter() {
+    let registry = registry_new();
+    assert(get_format(&registry, &"unregistered").is_none());
+    assert(detect_by_path(&registry, &"empty.none").is_none());
+    assert(detect_by_mime(&registry, &"application/none").is_none());
 }
