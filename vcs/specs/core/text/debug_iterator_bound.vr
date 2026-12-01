@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E405
+// @tags: text, formatting, protocols
+module non_iterable_members;
+mount core.base.protocols.Formatter;
+type Count is { count: Int };
+fn refused(f: &mut Formatter, value: Count) {
+    let mut list = f.debug_list();
+    list.entries(value);
+}

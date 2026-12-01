@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E312
+// @tags: text, formatting, borrow
+module escaping_debug_builder;
+mount core.base.protocols.Formatter;
+mount core.text.format.DebugList;
+fn rejected() -> DebugList {
+    let mut buffer = Text.new();
+    let mut out = Formatter.new(&mut buffer);
+    out.debug_list()
+}
