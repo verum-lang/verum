@@ -1792,7 +1792,7 @@ impl TypeChecker {
         self.protocol_checker.read().find_impl(ty, &Self::text_to_path(&protocol)).is_none()
     }
 
-    fn borrowed_input_field_type(
+    pub(super) fn borrowed_input_field_type(
         &self, input: &Type, mutable: bool, fields: &[Text], span: verum_ast::Span,
     ) -> Option<Type> {
         let Type::Reference { mutable: writable, inner } = self.place_reference_head(input, span).ok()? else {

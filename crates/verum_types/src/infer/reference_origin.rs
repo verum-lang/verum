@@ -17,6 +17,12 @@ fn unparen(mut expr: &Expr) -> &Expr {
     expr
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum FieldProjection {
+    Value,
+    Store,
+}
+
 enum InlineField<'a> {
     Named(&'a verum_ast::Ident),
     Tuple(u32, verum_ast::Span),
@@ -158,13 +164,73 @@ impl TypeChecker {
         Some(List::from_iter([self.ctx.env.record_source(&holder, false)?]))
     }
 
+    /// The selected DerefMut can name an inline field or entirely different storage.
+    /// A local guard is a lifetime bound only when its method proves the inline path.
+    fn protocol_store_destination(
+        &mut self, destination: &Expr, operand: &Expr, receiver: &Type,
+    ) -> Option<RecordReceiver> {
+        use crate::context::ReturnedValueNode;
+        use verum_common::well_known_types::WellKnownProtocol;
+
+        let protocol = self.source_operator_name(WellKnownProtocol::DerefMut)?;
+        let (owner, implementation, index) = {
+            let registry = self.protocol_checker.read();
+            let path = Self::text_to_path(&protocol);
+            let (selected, _) = registry.find_impl_with_substitution(receiver, &path)?;
+            registry.method_source_for_implementation(selected, &"deref_mut".into())?
+        };
+        let verum_ast::decl::ImplItemKind::Function(function) = &implementation.items[index].kind else {
+            return None;
+        };
+        let body = self.with_source_signature_scope(&owner, |checker| {
+            super::returned_values::returned_value(checker, function)
+        })?;
+        let ReturnedValueNode::BorrowedField { input, fields, mutable: true } = body.nodes.get(body.result)? else {
+            return None;
+        };
+        if !body.writes.is_empty() || !matches!(body.nodes.get(*input)?, ReturnedValueNode::Receiver) {
+            return None;
+        }
+        let target = self.borrowed_input_field_type(
+            &Type::reference(true, receiver.clone()), true, fields, operand.span,
+        )?;
+        let (mut origin, _) = self.call_input_place(operand)?;
+        origin.fields.extend(fields.iter().cloned());
+
+        let mut suffix = List::new();
+        let mut step = unparen(destination);
+        while !std::ptr::eq(step, operand) {
+            match &step.kind {
+                ExprKind::Field { expr, field } => {
+                    suffix.push(InlineField::Named(field));
+                    step = unparen(expr);
+                }
+                ExprKind::TupleIndex { expr, index } => {
+                    suffix.push(InlineField::Tuple(*index, step.span));
+                    step = unparen(expr);
+                }
+                ExprKind::Unary { op: UnOp::Deref, expr } if std::ptr::eq(unparen(expr), operand) => break,
+                _ => return None,
+            }
+        }
+        if !suffix.is_empty() && self.reference_mode(&target, operand.span).ok()?.is_some() {
+            return None;
+        }
+        self.project_inline_fields(target, suffix, std::slice::from_mut(&mut origin), FieldProjection::Store)?;
+        Some(origin)
+    }
+
     fn retain_projected_store(
         &mut self,
         destination: &Expr,
         incoming: &[RecordReceiver],
         complete: bool,
     ) -> crate::Result<()> {
-        let targets = self.projected_store_destinations(destination);
+        let targets = if let Some((operand, receiver)) = self.protocol_store_receiver(destination)? {
+            self.protocol_store_destination(destination, operand, &receiver).map(List::from_single)
+        } else {
+            self.projected_store_destinations(destination)
+        };
         let inline = if !complete {
             self.call_input_place(destination).map(|(place, _)| place)
         } else { None };
@@ -2830,7 +2896,7 @@ impl TypeChecker {
             _ => return None,
         };
         if self.reference_mode(&element, root.span).ok()?.is_some() { return None; }
-        self.project_inline_fields(element, fields, &mut [])?;
+        self.project_inline_fields(element, fields, &mut [], FieldProjection::Value)?;
         Some(storage)
     }
 
@@ -2879,7 +2945,7 @@ impl TypeChecker {
         let head = self.place_reference_head(&ty, owner.span).ok()?;
         let storage = head.reference_parts().map_or(&head, |(inner, _, _)| inner);
         let element = self.inline_sequence_element(storage)?;
-        self.project_inline_fields(element, fields, &mut [])?;
+        self.project_inline_fields(element, fields, &mut [], FieldProjection::Value)?;
         if let Some((place, _)) = place { return Some(List::from_single(place)); }
         if head.reference_parts().is_some() {
             let origins = self.aggregate_origins(owner, &ty);
@@ -2931,7 +2997,7 @@ impl TypeChecker {
         };
         if self.reference_mode(&ty, root.span).ok()?.is_some() { return None; }
         let mut origins = self.evaluated_result_origins(root)?.clone();
-        self.project_inline_fields(ty, fields, &mut origins)?;
+        self.project_inline_fields(ty, fields, &mut origins, FieldProjection::Value)?;
         Some(origins)
     }
 
@@ -2971,7 +3037,7 @@ impl TypeChecker {
             _ => false,
         };
         let mut owner = self.ctx.env.record_source(name, reference)?;
-        let ty = self.project_inline_fields(ty, fields, std::slice::from_mut(&mut owner))?;
+        let ty = self.project_inline_fields(ty, fields, std::slice::from_mut(&mut owner), FieldProjection::Value)?;
         Some((owner, ty))
     }
 
@@ -2980,8 +3046,10 @@ impl TypeChecker {
         mut ty: Type,
         fields: List<InlineField<'_>>,
         origins: &mut [RecordReceiver],
+        projection: FieldProjection,
     ) -> Option<Type> {
-        for field in fields.into_iter().rev() {
+        let mut fields = fields.into_iter().rev().peekable();
+        while let Some(field) = fields.next() {
             let head = self.record_conversion_head(&ty);
             let (name, span) = match field {
                 InlineField::Named(field) => {
@@ -2994,9 +3062,10 @@ impl TypeChecker {
                     (verum_common::Text::from(index.to_string()), span)
                 }
             };
-            if self.reference_mode(&ty, span).ok()?.is_some() {
-                return None;
-            }
+            // A final reference field is an inline slot when replacing it. Projecting
+            // into its referent would require separate evidence about that storage.
+            if (projection == FieldProjection::Value || fields.peek().is_some())
+                && self.reference_mode(&ty, span).ok()?.is_some() { return None; }
             for origin in &mut *origins { origin.fields.push(name.clone()); }
         }
         Some(ty)

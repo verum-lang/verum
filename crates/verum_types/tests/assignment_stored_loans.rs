@@ -78,3 +78,95 @@ fn reference_bearing_assignment_keeps_its_real_referent_alive() {
         );
     }
 }
+
+#[test]
+fn a_protocol_deref_does_not_make_its_referent_local_to_the_guard() {
+    let declarations = r#"
+        type Payload is { loan: &Int };
+        type Proxy is { target: &mut Payload };
+        type Deref is protocol { type Target; fn deref(&self) -> &Self.Target; };
+        type DerefMut is protocol { type Target; fn deref_mut(&mut self) -> &mut Self.Target; };
+        implement Deref for Proxy { type Target = Payload; fn deref(&self) -> &Payload { &*self.target } }
+        implement DerefMut for Proxy { type Target = Payload; fn deref_mut(&mut self) -> &mut Payload { &mut *self.target } }
+    "#;
+    let declaration_errors = errors(declarations);
+    assert!(declaration_errors.is_empty(), "{declaration_errors:?}");
+    for store in [
+        "*held = Payload { loan: &local }",
+        "held.loan = &local",
+        "(*held).loan = &local",
+    ] {
+        let source = format!(
+            "{declarations} fn escape(storage: &mut Payload) {{ let local = 17; let mut held = Proxy {{ target: storage }}; {store}; }}"
+        );
+        let rejected = errors(&source);
+        assert!(
+            rejected
+                .iter()
+                .any(|e| e.contains("cannot establish the original carrier")
+                    || e.contains("DanglingReference")
+                    || e.contains("does not live long enough")),
+            "{store}: {rejected:?}"
+        );
+    }
+    let accepted = errors(&format!(
+        "{declarations} fn local_store(original: &Int) {{ let local = 17; let mut record = Payload {{ loan: original }}; record.loan = &local; }}"
+    ));
+    assert!(accepted.is_empty(), "{accepted:?}");
+}
+
+#[test]
+fn a_directly_projected_guard_field_keeps_its_own_storage_lifetime() {
+    let source = r#"
+        type Payload is { loan: &Int };
+        type Inline is { slot: Payload };
+        type Deref is protocol { type Target; fn deref(&self)->&Self.Target; };
+        type DerefMut is protocol { type Target; fn deref_mut(&mut self)->&mut Self.Target; };
+        implement Deref for Inline { type Target=Payload; fn deref(&self)->&Payload { &self.slot } }
+        implement DerefMut for Inline { type Target=Payload; fn deref_mut(&mut self)->&mut Payload { &mut self.slot } }
+    "#;
+    for store in [
+        "*held=Payload { loan: &local }",
+        "held.loan=&local",
+        "(*held).loan=&local",
+    ] {
+        let local = format!(
+            "{source} fn valid(original: &Int) {{ let local=17; let mut held=Inline {{ slot:Payload {{loan:original}} }}; {store}; }}"
+        );
+        let checked = errors(&local);
+        assert!(checked.is_empty(), "{store}: {checked:?}");
+    }
+    let escaped = errors(&format!(
+        "{source} fn leak(original: &Int)->Payload {{ let local=17; let mut held=Inline {{ slot: Payload {{ loan: original }} }}; *held=Payload {{loan:&local}}; held.slot }}"
+    ));
+    assert!(
+        escaped
+            .iter()
+            .any(|e| e.contains("DanglingReference") || e.contains("does not live long enough")),
+        "{escaped:?}"
+    );
+}
+
+#[test]
+fn a_guard_can_replace_an_inline_reference_slot_without_following_it() {
+    let source = r#"
+        type BorrowedInt is &Int;
+        type Cell is { inner: BorrowedInt };
+        type Deref is protocol { type Target; fn deref(&self)->&Self.Target; };
+        type DerefMut is protocol { type Target; fn deref_mut(&mut self)->&mut Self.Target; };
+        implement Deref for Cell { type Target=BorrowedInt; fn deref(&self)->&BorrowedInt { &self.inner } }
+        implement DerefMut for Cell { type Target=BorrowedInt; fn deref_mut(&mut self)->&mut BorrowedInt { &mut self.inner } }
+        fn valid(original:&Int) { let local=17; let mut held=Cell {inner: original}; *held=&local; }
+    "#;
+    let checked = errors(source);
+    assert!(checked.is_empty(), "{checked:?}");
+    let escaped = errors(&format!(
+        "{source} fn leak(original:&Int)->&Int {{ let local=17; let mut held=Cell {{inner: original}}; *held=&local; held.inner }}"
+    ));
+    assert!(
+        escaped
+            .iter()
+            .any(|e| e.contains("DanglingReference") || e.contains("does not live long enough")),
+        "{escaped:?}"
+    );
+}

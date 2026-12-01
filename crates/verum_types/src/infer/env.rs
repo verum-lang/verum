@@ -11975,16 +11975,14 @@ with .to_float() or .to_int() (at {:?})",
                     }
                     let stored = tc.unifier.apply(&target.ty);
                     tc.check_place_replacement(left, &stored)?;
+                    // Permission and retention use the same observed projection operands.
+                    tc.type_registry.register_expr(left.span, stored.clone());
+                    let origins = tc.aggregate_origins(right, &stored);
+                    let carries = tc.carries_stored_loan(&stored);
+                    let complete = carries && tc.complete_slot_value_origins(right);
+                    tc.retain_assignment_origins(left, &origins, carries, complete)?;
                     Ok(stored)
                 })?;
-                // Replacing an initialized destination retires its previous value.
-                self.type_registry.register_expr(left.span, stored_type.clone());
-                // Loan retention follows the checked destination value. Copying
-                // a scalar through a reference stores no reference to its input.
-                let origins = self.aggregate_origins(right, &stored_type);
-                let carries = self.carries_stored_loan(&stored_type);
-                let complete = carries && self.complete_slot_value_origins(right);
-                self.retain_assignment_origins(left, &origins, carries, complete)?;
                 self.record_receiver_field_assignment(_span, left, right, &stored_type);
                 if let Some(name) = destination {
                     self.affine_tracker.reinitialize_value(&name, initialized, _span)?;
