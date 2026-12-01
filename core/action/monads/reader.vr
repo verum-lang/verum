@@ -25,7 +25,7 @@ public type Reader<R, A> is {
 /// `pure : A -> Reader<R, A>` — return a constant value regardless
 /// of environment.
 public fn reader_unit<R, A: Clone>(a: A) -> Reader<R, A> {
-    Reader { run: |_r: R| -> A { a.clone() } }
+    Reader { run: |_r: R| -> A { a } }
 }
 
 /// `ask : Reader<R, R>` — read the current environment.

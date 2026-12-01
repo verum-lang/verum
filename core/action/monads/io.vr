@@ -54,7 +54,7 @@ public type Io<A> is {
 /// The unit of the monad. Calling `io_run(io_unit(a))` performs
 /// no side effect and returns `a`.
 public fn io_unit<A: Clone>(a: A) -> Io<A> {
-    Io { thunk: || -> A { a.clone() } }
+    Io { thunk: || -> A { a } }
 }
 
 /// `bind : Io<A> -> (A -> Io<B>) -> Io<B>` — sequence two effects.

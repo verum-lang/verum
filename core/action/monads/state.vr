@@ -31,7 +31,7 @@ public type State<S, A> is {
 /// `pure : A -> State<S, A>` — return a value without modifying the
 /// state.
 public fn state_unit<S, A: Clone>(a: A) -> State<S, A> {
-    State { run: |s: S| -> (A, S) { (a.clone(), s) } }
+    State { run: |s: S| -> (A, S) { (a, s) } }
 }
 
 /// `get : State<S, S>` — read the current state, leaving it unchanged.
