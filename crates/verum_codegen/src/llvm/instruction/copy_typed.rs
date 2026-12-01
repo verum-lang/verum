@@ -6,7 +6,7 @@ use verum_llvm::{basic_block::BasicBlock, builder::Builder, context::Context, mo
 use verum_vbc::copy_plan::{CopyFailure, CopyNode, CopyPlan, NodeId};
 
 const FRAME_BYTES: u64 = 96;
-const JOURNAL_BYTES: u64 = 32;
+const JOURNAL_BYTES: u64 = 40;
 struct Emitter<'a, 'ctx> {
     context: &'ctx Context,
     module: &'a Module<'ctx>,
@@ -325,6 +325,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
         pointer: PointerValue<'ctx>,
         bytes: IntValue<'ctx>,
         counter: IntValue<'ctx>,
+        units: u32,
     ) -> Result<()> {
         let index = self.load(self.journal_len, 0)?;
         let entry = self.journal_entry(index)?;
@@ -332,6 +333,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
         self.store(entry, 8, self.word(pointer)?)?;
         self.store(entry, 16, bytes)?;
         self.store(entry, 24, counter)?;
+        self.store(entry, 32, self.integer(u64::from(units)))?;
         self.store(
             self.journal_len,
             0,
@@ -357,7 +359,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
         self.journal_room()?;
         let pointer = self.malloc(bytes)?;
         // Reserve-before-allocate makes this journal publication infallible.
-        self.record_allocation(0, pointer, bytes, self.integer(0))?;
+        self.record_allocation(0, pointer, bytes, self.integer(0), 0)?;
         let runtime = RuntimeLowering::new(self.context);
         self.builder
             .build_call(
@@ -391,7 +393,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
         self.charge(self.bytes, bytes, "copy_flat_budget")?;
         self.journal_room()?;
         let pointer = self.malloc(bytes)?;
-        self.record_allocation(0, pointer, bytes, self.integer(0))?;
+        self.record_allocation(0, pointer, bytes, self.integer(0), 0)?;
         Ok(pointer)
     }
     fn raw(&self, bytes: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
@@ -425,7 +427,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
             "copy_backing_ready",
             CopyFailure::AllocationFailure,
         )?;
-        self.record_allocation(1, pointer, bytes, self.integer(0))?;
+        self.record_allocation(1, pointer, bytes, self.integer(0), 0)?;
         Ok(pointer)
     }
     fn workspace_release(
@@ -460,6 +462,10 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
         self.jump(done)?;
         self.builder.position_at_end(done);
         Ok(())
+    }
+    fn counter_units(&self, row: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
+        self.builder.build_int_truncate(self.load(row, 32)?, self.context.i32_type(), "copy_counter_units")
+            .or_llvm_err()
     }
     fn commit(&self) -> Result<()> {
         let top = self.block("copy_commit");
@@ -501,7 +507,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
             let counter = self.pointer(self.load(row, 24)?)?;
             let success = self
                 .builder
-                .build_call(retain, &[counter.into()], "copy_retained")
+                .build_call(retain, &[counter.into(), self.counter_units(row)?.into()], "copy_retained")
                 .or_llvm_err()?
                 .basic_value_or("checked retain")?
                 .into_int_value();
@@ -564,7 +570,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
             // one successful local retain, never overwrites a previous count.
             let success = self
                 .builder
-                .build_call(release, &[counter.into()], "copy_retain_released")
+                .build_call(release, &[counter.into(), self.counter_units(row)?.into()], "copy_retain_released")
                 .or_llvm_err()?
                 .basic_value_or("rollback result")?
                 .into_int_value();
@@ -1719,7 +1725,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
             CopyFailure::AllocationFailure,
         )?;
         // Journal capacity preceded allocation, so this publication cannot fail.
-        self.record_allocation(2, output, self.integer(bytes), self.word(counter)?)?;
+        self.record_allocation(2, output, self.integer(bytes), self.word(counter)?, layout.units)?;
         self.store(frame, 32, self.word(output)?)?;
         self.jump(self.finish)
     }
@@ -1847,7 +1853,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
         let counter = self.address(pointer, self.integer(RuntimeLowering::CLOSURE_OWNER_OFFSET))?;
         self.journal_room()?;
         let no_allocation = self.context.ptr_type(Default::default()).const_null();
-        self.record_allocation(2, no_allocation, self.integer(0), self.word(counter)?)?;
+        self.record_allocation(2, no_allocation, self.integer(0), self.word(counter)?, 1)?;
         self.jump(done)?;
         self.builder.position_at_end(done);
         self.store(frame, 32, source)?;
@@ -2089,7 +2095,7 @@ fn lower_roots<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
             ctx.retained_counters
                 .as_ref()
                 .or_internal("typed copy needs module-owned counters")?
-                .get()?,
+                .get_counted()?,
         )
     } else {
         None

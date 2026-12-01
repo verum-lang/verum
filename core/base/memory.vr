@@ -1026,7 +1026,11 @@ implement<T> Weak<T> {
 
 implement<T> Clone for Weak<T> {
     fn clone(&self) -> Weak<T> {
-        retain_weak_owner(self.ptr, self.generation, self.epoch)
+        // SAFETY: this live observer keeps the allocation and its aligned
+        // weak counter alive. Each observer contributes two units. The low
+        // bit belongs to the strong group and is preserved by the retain.
+        let allocation = self.ptr;
+        unsafe { @intrinsic("retain_copy", self, &mut (*allocation).weak_count) }
     }
 }
 

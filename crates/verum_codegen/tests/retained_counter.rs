@@ -14,12 +14,21 @@ fn native_retain_and_local_rollback_are_nonwrapping_and_composable() {
     assert_eq!(cache.get().unwrap(), (retain, release));
     // A host ABI wrapper makes the actual internal IR callable by this test;
     // it is not a Verum implementation interlayer.
-    for (name, callee) in [("retain", retain), ("rollback", release)] {
-        let f = module.add_function(name, callee.get_type(), None);
+    let (retain_units, release_units) = cache.get_counted().unwrap();
+    for (name, callee, observer) in [
+        ("retain", retain, false), ("rollback", release, false),
+        ("retain_weak", retain_units, true), ("rollback_weak", release_units, true),
+    ] {
+        let f = module.add_function(name, retain.get_type(), None);
         let b = context.create_builder();
         b.position_at_end(context.append_basic_block(f, "entry"));
+        let mut arguments = verum_common::List::new();
+        arguments.push(f.get_nth_param(0).unwrap().into());
+        if observer {
+            arguments.push(context.i32_type().const_int(2, false).into());
+        }
         let result = b
-            .build_call(callee, &[f.get_nth_param(0).unwrap().into()], "result")
+            .build_call(callee, &arguments, "result")
             .unwrap()
             .try_as_basic_value()
             .basic()
@@ -61,11 +70,30 @@ fn native_retain_and_local_rollback_are_nonwrapping_and_composable() {
         assert!(rollback.call(count.as_ptr()));
     }
     assert_eq!(count.load(Ordering::Relaxed), 2);
+
+    // SAFETY: these exported wrappers have the same pointer/i1 ABI and fix the observer units to two.
+    let acquire_weak = unsafe { engine.get_function::<Transition>("retain_weak").unwrap() };
+    let rollback_weak = unsafe { engine.get_function::<Transition>("rollback_weak").unwrap() };
+    for initial in [0, 1, 2, 3, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+        let count = AtomicU32::new(initial);
+        // SAFETY: this live aligned counter has no concurrent accesses in the control.
+        unsafe {
+            if (2..=u32::MAX - 2).contains(&initial) {
+                assert!(acquire_weak.call(count.as_ptr()));
+                assert_eq!(count.load(Ordering::Relaxed), initial + 2);
+                assert!(rollback_weak.call(count.as_ptr()));
+            } else {
+                assert!(!acquire_weak.call(count.as_ptr()));
+            }
+        }
+        assert_eq!(count.load(Ordering::Relaxed), initial);
+    }
 }
 
 #[test]
 fn foreign_declarations_and_complete_internal_homonyms_are_refused() {
-    for name in ["verum_retain_u32_checked", "verum_release_local_retain_u32"] {
+    for name in ["verum_retain_u32_checked", "verum_release_local_retain_u32",
+                 "verum_retain_units_u32_checked", "verum_release_local_units_u32"] {
         for internal_body in [false, true] {
             let context = Context::create();
             let module = context.create_module("foreign-retained-counter");

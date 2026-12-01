@@ -39,6 +39,8 @@ enum CounterCache<'module, 'ctx> {
 pub(super) struct EmittedCounters<'ctx> {
     retain: FunctionValue<'ctx>,
     release: FunctionValue<'ctx>,
+    retain_units: FunctionValue<'ctx>,
+    release_units: FunctionValue<'ctx>,
     owner_release: FunctionValue<'ctx>,
 }
 impl<'module, 'ctx> RetainedCounters<'module, 'ctx> {
@@ -77,6 +79,13 @@ impl<'module, 'ctx> RetainedCounters<'module, 'ctx> {
         Ok((owned.retain, owned.release))
     }
 
+    /// Counter transitions for a typed handle receipt. One observer and one
+    /// strong handle may contribute different units to their respective counters.
+    pub fn get_counted(&self) -> Result<(FunctionValue<'ctx>, FunctionValue<'ctx>)> {
+        let owned = self.emitted()?;
+        Ok((owned.retain_units, owned.release_units))
+    }
+
     /// Release one owner, including the last. Returns the previous positive
     /// count, or zero on refusal. Only a returned one authorizes destruction.
     pub(super) fn owner_release(&self) -> Result<FunctionValue<'ctx>> {
@@ -91,8 +100,9 @@ impl<'module, 'ctx> RetainedCounters<'module, 'ctx> {
         if let Some(owned) = functions.get() {
             return Ok(*owned);
         }
-        for name in ["verum_retain_u32_checked", "verum_release_local_retain_u32", "verum_release_owner_u32"] {
-            if self.module.get_function(name).is_some() {
+        for transition in [Transition::Retain, Transition::Rollback, Transition::ReleaseOwner,
+                           Transition::RetainUnits, Transition::RollbackUnits] {
+            if self.module.get_function(transition.name()).is_some() {
                 return Err(super::error::LlvmLoweringError::internal(
                     "retained counter helper collides with a foreign declaration",
                 ));
@@ -101,6 +111,8 @@ impl<'module, 'ctx> RetainedCounters<'module, 'ctx> {
         let owned = EmittedCounters {
             retain: transition(self.module.get_context(), self.module, Transition::Retain)?,
             release: transition(self.module.get_context(), self.module, Transition::Rollback)?,
+            retain_units: transition(self.module.get_context(), self.module, Transition::RetainUnits)?,
+            release_units: transition(self.module.get_context(), self.module, Transition::RollbackUnits)?,
             owner_release: transition(self.module.get_context(), self.module, Transition::ReleaseOwner)?,
         };
         functions.set(owned).map_err(|_| {
@@ -111,25 +123,42 @@ impl<'module, 'ctx> RetainedCounters<'module, 'ctx> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Transition { Retain, Rollback, ReleaseOwner }
+enum Transition { Retain, Rollback, ReleaseOwner, RetainUnits, RollbackUnits }
+
+impl Transition {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Retain => "verum_retain_u32_checked",
+            Self::Rollback => "verum_release_local_retain_u32",
+            Self::ReleaseOwner => "verum_release_owner_u32",
+            Self::RetainUnits => "verum_retain_units_u32_checked",
+            Self::RollbackUnits => "verum_release_local_units_u32",
+        }
+    }
+}
 
 fn transition<'ctx>(
     c: ContextRef<'ctx>,
     module: &Module<'ctx>,
     mode: Transition,
 ) -> Result<FunctionValue<'ctx>> {
-    let acquire = mode == Transition::Retain;
+    let acquire = matches!(mode, Transition::Retain | Transition::RetainUnits);
+    let counted = matches!(mode, Transition::RetainUnits | Transition::RollbackUnits);
     let final_release = mode == Transition::ReleaseOwner;
-    let name = match mode {
-        Transition::Retain => "verum_retain_u32_checked",
-        Transition::Rollback => "verum_release_local_retain_u32",
-        Transition::ReleaseOwner => "verum_release_owner_u32",
-    };
     let ptr = c.ptr_type(Default::default());
     let i32_type = c.i32_type();
     let result_type = if final_release { i32_type } else { c.bool_type() };
-    let signature = result_type.fn_type(&[ptr.into()], false);
-    let function = module.add_function(name, signature, Some(Linkage::Internal));
+    let signature = if counted {
+        result_type.fn_type(&[ptr.into(), i32_type.into()], false)
+    } else {
+        result_type.fn_type(&[ptr.into()], false)
+    };
+    let function = module.add_function(mode.name(), signature, Some(Linkage::Internal));
+    let units = if counted {
+        function.get_nth_param(1).or_internal("retained counter units")?.into_int_value()
+    } else {
+        i32_type.const_int(1, false)
+    };
     let b = c.create_builder();
     let entry = c.append_basic_block(function, "entry");
     let probe = c.append_basic_block(function, "probe");
@@ -154,33 +183,24 @@ fn transition<'ctx>(
     let phi = b.build_phi(i32_type, "current").or_llvm_err()?;
     phi.add_incoming(&[(&initial.into_int_value(), entry)]);
     let value = phi.as_basic_value().into_int_value();
-    let valid = if acquire {
-        let nonzero = b
-            .build_int_compare(IntPredicate::NE, value, i32_type.const_zero(), "live")
-            .or_llvm_err()?;
-        let room = b
-            .build_int_compare(IntPredicate::NE, value, i32_type.const_all_ones(), "room")
-            .or_llvm_err()?;
-        b.build_and(nonzero, room, "valid").or_llvm_err()?
+    let (next, valid) = if acquire {
+        let next = b.build_int_add(value, units, "retained").or_llvm_err()?;
+        let original = b.build_int_compare(IntPredicate::UGE, value, units, "original_lives").or_llvm_err()?;
+        let grew = b.build_int_compare(IntPredicate::UGT, next, value, "retain_in_range").or_llvm_err()?;
+        (next, b.build_and(original, grew, "valid_retain").or_llvm_err()?)
     } else {
-        b.build_int_compare(
-            IntPredicate::UGT,
-            value,
-            i32_type.const_int(u64::from(!final_release), false),
-            "release_preserves_owners",
-        )
-        .or_llvm_err()?
+        let next = b.build_int_sub(value, units, "released_local").or_llvm_err()?;
+        let shrank = b.build_int_compare(IntPredicate::ULT, next, value, "release_in_range").or_llvm_err()?;
+        let valid = if final_release {
+            shrank
+        } else {
+            let original = b.build_int_compare(IntPredicate::UGE, next, units, "original_lives").or_llvm_err()?;
+            b.build_and(original, shrank, "valid_rollback").or_llvm_err()?
+        };
+        (next, valid)
     };
-    b.build_conditional_branch(valid, cas, refused)
-        .or_llvm_err()?;
+    b.build_conditional_branch(valid, cas, refused).or_llvm_err()?;
     b.position_at_end(cas);
-    let next = if acquire {
-        b.build_int_add(value, i32_type.const_int(1, false), "retained")
-            .or_llvm_err()?
-    } else {
-        b.build_int_sub(value, i32_type.const_int(1, false), "released_local")
-            .or_llvm_err()?
-    };
     let result = b
         .build_cmpxchg(
             counter,

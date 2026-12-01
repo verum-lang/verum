@@ -17,7 +17,7 @@ pub enum RuntimeCopyStorage {
     List,
     Map,
     Deque,
-    Shared,
+    Retained,
 }
 
 /// Well-known Verum standard library types referenced during compilation.
@@ -50,6 +50,7 @@ pub enum WellKnownType {
     Result,
     Heap,
     Shared,
+    Weak,
 
     // Concurrency
     Channel,
@@ -94,6 +95,7 @@ impl WellKnownType {
             Self::Result => "Result",
             Self::Heap => "Heap",
             Self::Shared => "Shared",
+            Self::Weak => "Weak",
             Self::Channel => "Channel",
             Self::Mutex => "Mutex",
             Self::Task => "Task",
@@ -132,6 +134,7 @@ impl WellKnownType {
             "Result" => Some(Self::Result),
             "Heap" => Some(Self::Heap),
             "Shared" => Some(Self::Shared),
+            "Weak" => Some(Self::Weak),
             "Channel" => Some(Self::Channel),
             "Mutex" => Some(Self::Mutex),
             "Task" => Some(Self::Task),
@@ -265,7 +268,7 @@ impl WellKnownType {
             Self::List => Some(RuntimeCopyStorage::List),
             Self::Map => Some(RuntimeCopyStorage::Map),
             Self::Deque => Some(RuntimeCopyStorage::Deque),
-            Self::Shared => Some(RuntimeCopyStorage::Shared),
+            Self::Shared | Self::Weak => Some(RuntimeCopyStorage::Retained),
             _ => None,
         }
     }
@@ -284,10 +287,11 @@ impl WellKnownType {
     /// Their nested loans remain live even when the allocation address itself is
     /// owned. The declaring owner and its complete parameter roster must already
     /// be established; a matching short name supplies no storage authority.
-    /// Shared and unique allocation handles both retain their payload.
+    /// Shared and unique handles keep their payload alive. A Weak observer
+    /// can expose the same payload on upgrade, including loans inside it.
     pub const fn retained_storage_parameters(self) -> &'static [usize] {
         match self {
-            Self::Shared => &[0],
+            Self::Shared | Self::Weak => &[0],
             _ => self.structural_child_parameters(),
         }
     }
@@ -613,7 +617,7 @@ impl WellKnownType {
             //     => `canonical_archive_modules()` must reach the actual
             //        declaring module so the archive walk loads it.
             Self::Heap => &["core.base.memory", "core.base"],
-            Self::Shared => &["core.base.memory", "core.base"],
+            Self::Shared | Self::Weak => &["core.base.memory", "core.base"],
             // Concurrency — `core/sync/<name>.vr` (Channel lives in
             // core/async/channel.vr; Mutex/RwLock/Barrier/etc. in
             // core/sync/).

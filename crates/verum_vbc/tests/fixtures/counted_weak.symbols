@@ -1,0 +1,10 @@
+mod.vr
+base/mod.vr Maybe Result
+base/memory.vr Shared SharedInner Weak Shared<T>.new Shared<T>.downgrade Shared<T>.strong_count Shared<T>.weak_count Shared<T>.get Deref@Shared<T>.deref Clone@Shared<T>.clone Drop@Shared<T>.drop Weak<T>.upgrade Weak<T>.weak_count Clone@Weak<T>.clone Drop@Weak<T>.drop WEAK_COUNT_LOCKED retain_weak_owner release_shared_allocation replace
+base/maybe.vr Maybe Maybe<T>.unwrap Maybe<T>.is_none Maybe<T>.is_some Maybe<T>.as_ref Maybe<T>.take Maybe<T>.replace
+base/result.vr Result
+base/protocols.vr Clone Drop Deref
+mem/allocator.vr AllocError AllocError.message cbgr_alloc cbgr_dealloc
+intrinsics/runtime/cbgr.vr cbgr_deallocate
+intrinsics/memory.vr ptr_write ptr_read drop_in_place
+intrinsics/atomic.vr ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_load_u32 atomic_cas_u32 atomic_fetch_sub_u32 atomic_fence MemoryOrder fence_order

@@ -403,10 +403,10 @@ fn retained_allocation_payloads_preserve_loans_but_not_backing_address_loans() {
         checker.register_primitives();
         checker.set_current_module_path(owner);
         let module = verum_fast_parser::Parser::new(
-            "type affine Heap<T> is {ptr:&unsafe T}; type Shared<T> is {ptr:&unsafe T};"
+            "type affine Heap<T> is {ptr:&unsafe T}; type Shared<T> is {ptr:&unsafe T}; type Weak<T> is {ptr:&unsafe T};"
         ).parse_module().unwrap();
         assert!(checker.prepare_module_declarations(&module).is_empty());
-        for name in ["Heap", "Shared"] {
+        for name in ["Heap", "Shared", "Weak"] {
             let declaration = format!("{owner}.{name}");
             for (payload, stored, writable) in [
                 (Type::Int, false, false),
@@ -435,7 +435,7 @@ fn retained_allocation_payloads_preserve_loans_but_not_backing_address_loans() {
         }
     }
     let checker = TypeChecker::with_minimal_context();
-    for name in ["core.base.memory.Heap", "core.base.memory.Shared"] {
+    for name in ["core.base.memory.Heap", "core.base.memory.Shared", "core.base.memory.Weak"] {
         assert!(checker.carries_stored_loan(&owned_container_type(name, List::from_iter([Type::Int]))));
     }
 }
@@ -446,7 +446,7 @@ fn retained_payload_does_not_transfer_its_resource_mode_to_a_handle() {
     let mut checker = TypeChecker::with_minimal_context();
     checker.register_primitives();
     for (owner, source) in [
-        ("core.base.memory", "type affine Heap<T> is {ptr:&unsafe T}; type Shared<T> is {ptr:&unsafe T}; type Alias<T> is Shared<T>;"),
+        ("core.base.memory", "type affine Heap<T> is {ptr:&unsafe T}; type Shared<T> is {ptr:&unsafe T}; type Weak<T> is {ptr:&unsafe T}; type Alias<T> is Shared<T>;"),
         ("core.collections.list", "type List<T> is {ptr:&unsafe T};"),
         ("foreign", "type Shared<T> is {value:T};"),
     ] {
@@ -459,6 +459,7 @@ fn retained_payload_does_not_transfer_its_resource_mode_to_a_handle() {
     assert!(checker.type_contains_affine(&owned));
     for (owner, affine) in [
         ("core.base.memory.Shared", false),
+        ("core.base.memory.Weak", false),
         ("core.base.memory.Alias", false),
         ("core.collections.list.List", true),
         ("foreign.Shared", true),

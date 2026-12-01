@@ -13,7 +13,11 @@ boundary.
    dereference remains available after a supported copy. A fresh temporary
    needs no additional copy.
 3. **Shared ownership stays shared.** Copying a `Shared<T>` handle retains the
-   same allocation through its declared retain operation.
+   same allocation through its declared retain operation. Copying a `Weak<T>`
+   adds one observer to the allocation. It can still be copied after the last
+   strong owner drops, and every such observer returns `Maybe.None` on upgrade.
+   The checker tracks loans inside `T` because a successful upgrade exposes
+   them. An observer of an owned value can outlive the local strong handle.
 4. **References stay references.** Copying a borrow does not duplicate or
    prolong the lifetime of its referent.
 5. **Permission precedes copying.** An affine or linear owner, an unresolved
@@ -30,12 +34,15 @@ recursive declarations without recursive host traversal.
 
 The canonical runtime container registry establishes which declaration owns
 which backing storage. A foreign type with the same short name gains no
-special treatment. The declared `Shared<T>` Clone attachment must identify a
+special treatment. The declared Clone attachment for each of `Shared<T>` and `Weak<T>` must identify a
 complete body whose checked forwarding contract reaches `RetainCopy` with the
 same source, counter and result. Function identity, signature, field layout
 and bytecode are part of that check. Merely publishing a Clone name or a
 forward declaration is insufficient. Ordinary value copying does not execute
-an arbitrary user-defined Clone method.
+an arbitrary user-defined Clone method. A weak observer contributes two units
+to its atomic allocation counter. The low bit holds the strong group's claim
+during payload destruction. Typed copies preserve this bit during both
+acquisition and rollback, including copies nested in records and collections.
 
 The resource query and the copy plan answer different questions. The first
 establishes whether a value may be duplicated; the second specifies how to

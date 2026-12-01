@@ -360,23 +360,23 @@ pub(super) enum RetainCounter {
 }
 impl RetainCounter {
     /// The only ownership acquisition: reject zero/overflow before changing it.
-    pub(super) fn retain(&self, state: &mut InterpreterState) -> InterpreterResult<()> {
-        self.adjust(state, true)
+    pub(super) fn retain(&self, state: &mut InterpreterState, units: u32) -> InterpreterResult<()> {
+        self.adjust(state, units, true)
     }
     /// Undo exactly this transaction's successful increment. Its borrowed
     /// original owner remains alive, so the last original retain is preserved.
-    pub(super) fn release_retained(&self, state: &mut InterpreterState) -> InterpreterResult<()> {
-        self.adjust(state, false)
+    pub(super) fn release_retained(&self, state: &mut InterpreterState, units: u32) -> InterpreterResult<()> {
+        self.adjust(state, units, false)
     }
-    fn adjust(&self, state: &mut InterpreterState, retain: bool) -> InterpreterResult<()> {
+    fn adjust(&self, state: &mut InterpreterState, units: u32, retain: bool) -> InterpreterResult<()> {
         use std::sync::atomic::Ordering;
         let next = |count: u32| -> InterpreterResult<u32> {
             if retain {
-                count.checked_add(1).filter(|_| count != 0).ok_or_else(|| InterpreterError::Panic {
+                count.checked_add(units).filter(|_| units != 0 && count >= units).ok_or_else(|| InterpreterError::Panic {
                     message: "retain_copy requires a nonzero, non-overflowing UInt32 counter".into(),
                 })
             } else {
-                count.checked_sub(1).filter(|remaining| *remaining != 0).ok_or_else(|| InterpreterError::InvalidOperand {
+                count.checked_sub(units).filter(|remaining| units != 0 && *remaining >= units).ok_or_else(|| InterpreterError::InvalidOperand {
                     message: "retained-copy rollback lost its live original owner".into(),
                 })
             }

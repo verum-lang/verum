@@ -32,7 +32,7 @@ fn fixture(
         vm,
         source,
         reference,
-        crate::retain_copy::RetainLayout { owner, fields: 1 },
+        crate::retain_copy::RetainLayout { owner, fields: 1, units: 1 },
         counter.data_ptr().cast(),
     )
 }
@@ -69,6 +69,26 @@ fn later_overflow_rolls_back_only_successful_local_increments() {
     }
     assert_eq!(vm.state.heap.stats().total_allocs, 4);
     assert_eq!(vm.state.heap.stats().total_frees, 2);
+}
+
+#[test]
+fn observer_retain_preserves_the_strong_bit_and_refuses_overflow() {
+    for initial in [0, 1, 2, 3, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+        let (mut vm, source, counter, mut layout, slot) = fixture(initial);
+        layout.units = 2;
+        let prepared = PreparedRetain::prepare(&mut vm.state, source, counter, layout).unwrap();
+        if (2..=u32::MAX - 2).contains(&initial) {
+            let retained = prepared.retain(&mut vm.state).unwrap_or_else(|_| panic!("live observer"));
+            // SAFETY: the original aligned allocation remains live in this VM.
+            assert_eq!(unsafe { slot.read() }.try_as_i64(), Some(i64::from(initial + 2)));
+            retained.abort(&mut vm.state).unwrap();
+        } else {
+            let (prepared, _) = prepared.retain(&mut vm.state).err().expect("invalid observer count");
+            prepared.abort(&mut vm.state);
+        }
+        // SAFETY: this test owns the still-live counter storage.
+        assert_eq!(unsafe { slot.read() }.try_as_i64(), Some(i64::from(initial)));
+    }
 }
 
 #[test]
