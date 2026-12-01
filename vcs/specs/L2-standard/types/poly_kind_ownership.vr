@@ -1,0 +1,71 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: stdlib, types, ownership
+
+module public_poly_kind_ownership;
+mount core.base.memory.replace;
+mount core.types.poly_kinds.{
+    Kind, KindError, apply_args, k_arrow, k_constraint, k_type, k_var, kind_apply,
+    kind_arity, kind_occurs, kind_unify, subst_lookup, subst_size,
+};
+
+fn probe_tree() -> Int {
+    let source = k_arrow(k_var("input"), k_arrow(k_constraint(), k_type()));
+    let copy = source.clone();
+    if !source.eq(&copy) { return 0; }
+    if kind_arity(copy) != 2 { return 0; }
+    if !kind_occurs(source, "input") { return 0; }
+    if kind_occurs(k_arrow(k_var("other"), k_type()), "input") { return 0; }
+    1
+}
+
+fn make_owned_copy(depth: Int) -> Kind {
+    let mut origin = k_var("bottom");
+    let mut i = 0;
+    while i < depth {
+        let rest = replace(&mut origin, k_type());
+        origin = k_arrow(k_constraint(), rest);
+        i += 1;
+    }
+    origin.clone()
+}
+
+fn probe_depth() -> Int {
+    let recovered = make_owned_copy(96);
+    let sibling = recovered.clone();
+    if kind_arity(recovered) != 96 { return 0; }
+    if !kind_occurs(sibling, "bottom") { return 0; }
+    1
+}
+
+fn probe_unify() -> Int {
+    let lhs = k_arrow(k_var("a"), k_type());
+    let rhs = k_arrow(k_constraint(), k_var("b"));
+    match kind_unify(lhs, rhs) {
+        Result.Ok(bindings) => {
+            if subst_size(&bindings) != 2 { return 0; }
+            match subst_lookup(&bindings, "a") {
+                Maybe.Some(Kind.KConstraint) => {},
+                _ => { return 0; },
+            }
+            if !(kind_apply(&bindings, k_var("b")) is Kind.KType) { return 0; }
+            if !(subst_lookup(&bindings, "absent") is Maybe.None) { return 0; }
+        },
+        Result.Err(_) => { return 0; },
+    }
+    if !(kind_unify(k_type(), k_constraint()) is Result.Err(KindError.Mismatch { .. })) { return 0; }
+    if !(kind_unify(k_var("v"), k_arrow(k_type(), k_var("v"))) is Result.Err(KindError.OccursCheck { .. })) { return 0; }
+    let mut matching: List<Kind> = List.new();
+    matching.push(k_constraint());
+    if !(apply_args(k_arrow(k_var("v"), k_var("v")), matching) is Result.Ok(_)) { return 0; }
+    let mut args: List<Kind> = List.new();
+    args.push(k_constraint());
+    if !(apply_args(k_type(), args) is Result.Err(KindError.OverApplication { .. })) { return 0; }
+    1
+}
+
+fn main() -> Int {
+    if probe_tree() == 1 && probe_depth() == 1 && probe_unify() == 1 { 0 } else { 1 }
+}
