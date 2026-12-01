@@ -356,7 +356,7 @@ public type RuntimeShapedTensor<T> is DynTensor<T>;
 implement<T> DynTensor<T> {
     // Get shape reference
     public fn shape(&self) -> &[USize] {
-        &self.shape
+        self.shape.as_slice()
     }
 
     // Total element count

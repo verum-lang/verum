@@ -88,6 +88,7 @@
 module core.math.gpu;
 
 mount core.text.text.Text;
+mount core.sync.once.OnceLock;
 mount core.base.maybe.{Maybe, Some, None};
 mount core.collections.list.{List};
 mount core.base.protocols.{Ord, Eq, Drop};
@@ -654,11 +655,10 @@ implement DeviceRegistry {
         let mut best_mem: USize = 0;
         let mut i: Int = 0;
         while i < self.devices.len() {
-            let entry = self.devices[i];
-            let (id, info) = entry;
-            if info.is_gpu() && info.memory_bytes() > best_mem {
-                best_mem = info.memory_bytes();
-                best_id = id;
+            let entry = &self.devices[i];
+            if entry.1.is_gpu() && (best_id.is_cpu() || entry.1.memory_bytes() > best_mem) {
+                best_mem = entry.1.memory_bytes();
+                best_id = entry.0;
             }
             i = i + 1;
         }
@@ -669,10 +669,8 @@ implement DeviceRegistry {
     public fn get_device(&self, id: DeviceId) -> Maybe<&DeviceInfo> {
         let mut i: Int = 0;
         while i < self.devices.len() {
-            let entry = self.devices[i];
-            let (dev_id, info) = entry;
-            if dev_id == id {
-                return Some(info);
+            if self.devices[i].0 == id {
+                return Some(&self.devices[i].1);
             }
             i = i + 1;
         }
@@ -683,9 +681,7 @@ implement DeviceRegistry {
     public fn has_gpu(&self) -> Bool {
         let mut i: Int = 0;
         while i < self.devices.len() {
-            let entry = self.devices[i];
-            let (_, info) = entry;
-            if info.is_gpu() { return true; }
+            if self.devices[i].1.is_gpu() { return true; }
             i = i + 1;
         }
         false
@@ -696,11 +692,8 @@ implement DeviceRegistry {
         let mut result: List<(DeviceId, &GpuInfo)> = [];
         let mut i: Int = 0;
         while i < self.devices.len() {
-            let entry = self.devices[i];
-            let (id, info) = entry;
-            match info {
-                DeviceInfo.Gpu(gpu) => result.push((id, gpu)),
-                _ => {},
+            if self.devices[i].1.is_gpu() {
+                result.push((self.devices[i].0, self.devices[i].1.as_gpu().expect("confirmed GPU entry")));
             }
             i = i + 1;
         }
@@ -711,12 +704,36 @@ implement DeviceRegistry {
     public fn cpu(&self) -> Maybe<&CpuInfo> {
         let mut i: Int = 0;
         while i < self.devices.len() {
-            let entry = self.devices[i];
-            let (_, info) = entry;
-            match info {
-                DeviceInfo.Cpu(cpu) => return Some(cpu),
-                _ => {},
-            }
+            if let Some(cpu) = self.devices[i].1.as_cpu() { return Some(cpu); }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// Select from this registry in discovery order. Best prefers the GPU with
+    /// the most memory, then the CPU when no GPU is present.
+    public fn select(&self, selector: DeviceSelector) -> Maybe<(DeviceId, &DeviceInfo)> {
+        let mut i: Int = 0;
+        if selector is DeviceSelector.Best {
+            let id = self.select_best_device();
+            if let Some(info) = self.get_device(id) { return Some((id, info)); }
+            return None;
+        }
+        while i < self.devices.len() {
+            let entry = &self.devices[i];
+            let info = &entry.1;
+            let matched = match &selector {
+                DeviceSelector.Best => false,
+                DeviceSelector.ByIndex(index) => i as USize == *index,
+                DeviceSelector.ByName(name) => info.name().contains(name),
+                DeviceSelector.ByMemory(minimum) => info.memory_bytes() >= *minimum,
+                DeviceSelector.ByBackend(backend) => match info {
+                    DeviceInfo.Gpu(gpu) => gpu.backend == *backend,
+                    DeviceInfo.Cpu(_) => false,
+                },
+                DeviceSelector.Custom(predicate) => predicate(info),
+            };
+            if matched { return Some((entry.0, info)); }
             i = i + 1;
         }
         None
@@ -732,9 +749,7 @@ implement DeviceRegistry {
         let mut count: USize = 0;
         let mut i: Int = 0;
         while i < self.devices.len() {
-            let entry = self.devices[i];
-            let (_, info) = entry;
-            if info.is_gpu() { count = count + 1; }
+            if self.devices[i].1.is_gpu() { count = count + 1; }
             i = i + 1;
         }
         count
@@ -746,11 +761,13 @@ implement DeviceRegistry {
 // =============================================================================
 
 // Global singleton (lazy-initialized on first access)
-static REGISTRY: OnceCell<DeviceRegistry> = OnceCell.new();
+static REGISTRY: OnceLock<DeviceRegistry> = OnceLock.new();
+
+fn discover_registry() -> DeviceRegistry { DeviceRegistry.init() }
 
 // Get global device registry
-public fn get_registry() -> DeviceRegistry {
-    REGISTRY.get_or_init(DeviceRegistry.init)
+public fn get_registry() -> &'static DeviceRegistry {
+    REGISTRY.get_or_init(discover_registry)
 }
 
 // Get default device for tensor operations
@@ -779,57 +796,7 @@ public fn get_devices() -> &List<(DeviceId, DeviceInfo)> {
 
 // Select device based on selector criteria
 public fn select_device(selector: DeviceSelector) -> Maybe<(DeviceId, &DeviceInfo)> {
-    let registry = get_registry();
-
-    match selector {
-        DeviceSelector.Best => {
-            // Prefer first GPU device, fallback to first device
-            let mut best: Maybe<(DeviceId, &DeviceInfo)> = None;
-            for (id, info) in registry.devices.iter() {
-                if info.is_gpu() {
-                    best = Some((id.clone(), info));
-                    break;
-                }
-            }
-            if best is None {
-                best = registry.devices.first().map(|(id, info)| (id.clone(), info));
-            }
-            best
-        }
-
-        DeviceSelector.ByIndex(idx) => {
-            registry.devices.get(idx).map(|(id, info)| (id.clone(), info))
-        }
-
-        DeviceSelector.ByName(name) => {
-            registry.devices.iter()
-                .find(|(_, info)| info.name().contains(&name))
-                .map(|(id, info)| (id.clone(), info))
-        }
-
-        DeviceSelector.ByMemory(min_mem) => {
-            registry.devices.iter()
-                .find(|(_, info)| info.memory_bytes() >= min_mem)
-                .map(|(id, info)| (id.clone(), info))
-        }
-
-        DeviceSelector.ByBackend(backend) => {
-            let mut found: Maybe<(DeviceId, &DeviceInfo)> = None;
-            for (id, info) in registry.devices.iter() {
-                if info.is_gpu() {
-                    found = Some((id.clone(), info));
-                    break;
-                }
-            }
-            found
-        }
-
-        DeviceSelector.Custom(pred) => {
-            registry.devices.iter()
-                .find(|(_, info)| pred(info))
-                .map(|(id, info)| (id.clone(), info))
-        }
-    }
+    get_registry().select(selector)
 }
 
 // =============================================================================
