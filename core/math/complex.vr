@@ -308,13 +308,22 @@ implement<T: Sub<Output = T>> Sub for Complex<T> {
     }
 }
 
-implement<T: Add<Output = T> + Sub<Output = T> + Mul<Output = T> + Clone> Mul for Complex<T> {
+implement<T: Add<Output = T> + Sub<Output = T> + Mul<Output = T> + Copy> Mul for Complex<T> {
     type Output = Complex<T>;
     fn mul(self, rhs: Complex<T>) -> Complex<T> {
-        // (a+bi)(c+di) = (ac-bd) + (ad+bc)i
+        Complex {
+            re: self.re * rhs.re - self.im * rhs.im,
+            im: self.re * rhs.im + self.im * rhs.re,
+        }
+    }
+}
+
+implement<T: Add<Output = T> + Sub<Output = T> + Mul<Output = T> + Clone> Complex<T> {
+    /// Multiply using component clones while both operands remain borrowed.
+    public fn product(&self, rhs: &Complex<T>) -> Complex<T> {
         Complex {
             re: self.re.clone() * rhs.re.clone() - self.im.clone() * rhs.im.clone(),
-            im: self.re * rhs.im + self.im * rhs.re,
+            im: self.re.clone() * rhs.im.clone() + self.im.clone() * rhs.re.clone(),
         }
     }
 }
@@ -345,11 +354,11 @@ implement Div for Complex<Float> {
 // =============================================================================
 
 implement<T: Mul<Output = T> + Clone> Complex<T> {
-    /// Multiply by a scalar value.
-    public fn scale(&self, s: T) -> Complex<T> where T: Clone {
+    /// Multiply both components by a borrowed scalar.
+    public fn scale(&self, scalar: &T) -> Complex<T> {
         Complex {
-            re: self.re.clone() * s.clone(),
-            im: self.im.clone() * s,
+            re: self.re.clone() * scalar.clone(),
+            im: self.im.clone() * scalar.clone(),
         }
     }
 }
