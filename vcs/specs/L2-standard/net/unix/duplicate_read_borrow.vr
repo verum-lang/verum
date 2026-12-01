@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: net, unix, borrow
+// @expected-error: E310
+
+module unix_duplicate_borrow;
+mount core.net.unix.UnixStream;
+async fn read_both(stream: &mut UnixStream, bytes: &mut List<Byte>) {
+    let first = &mut *bytes;
+    let second = &mut *bytes;
+    let _ = stream.read_async(first).await;
+    let _ = stream.read_async(second).await;
+}
