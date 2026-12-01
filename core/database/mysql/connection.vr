@@ -154,6 +154,12 @@ public type MysqlPreparedStatement is {
     public(in core.database.mysql) sql: Text,
 };
 
+implement MysqlPreparedStatement {
+    public(in core.database.mysql) fn result_column_types(&self) -> &List<Int> {
+        &self.column_types
+    }
+}
+
 implement Clone for MysqlPreparedStatement {
     public fn clone(&self) -> MysqlPreparedStatement {
         MysqlPreparedStatement {
@@ -177,6 +183,12 @@ public type MysqlPreparedResult is {
     last_insert_id: Int,
     rows: List<List<Maybe<List<Byte>>>>,
 };
+
+implement MysqlPreparedResult {
+    public(in core.database.mysql) fn binary_rows(&self) -> &List<List<Maybe<List<Byte>>>> {
+        &self.rows
+    }
+}
 
 // -----------------------------------------------------------------------------
 // MysqlConnection

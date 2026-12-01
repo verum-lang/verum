@@ -397,6 +397,17 @@ public fn parse_binary_row(
     Result.Ok(row)
 }
 
+/// Fixed-width numeric payloads in the binary result protocol.
+public(in core.database.mysql) fn binary_number_width(column_type: Int) -> Int {
+    match column_type {
+        0x01 => 1,                          // TINY
+        0x02 | 0x0D => 2,                   // SHORT, YEAR
+        0x03 | 0x04 | 0x09 => 4,            // LONG, FLOAT, INT24
+        0x05 | 0x08 => 8,                   // DOUBLE, LONGLONG
+        _ => 0,
+    }
+}
+
 /// Decode one column value at `off` in `payload`, returning the raw
 /// payload bytes and the count of bytes consumed. Type-specific
 /// fixed widths follow the MySQL binary protocol; lenenc-prefixed
@@ -406,49 +417,23 @@ fn decode_binary_value(
     off: Int,
     column_type: Int,
 ) -> Result<(List<Byte>, Int), MyFrameError> {
-    // Fixed-width integers + floats.
-    if column_type == 0x01 {           // TINY
-        let v = read_u8(payload, off)?;
-        let mut b: List<Byte> = List.new(); b.push(v as Byte); return Result.Ok((b, 1));
+    let width = binary_number_width(column_type);
+    if width > 0 { return Result.Ok((read_bytes(payload, off, width)?, width)); }
+    if column_type == 0x07 || (column_type >= 0x0A && column_type <= 0x0C) {
+        let length = read_u8(payload, off)?;
+        let valid = if column_type == 0x0B {
+            length == 0 || length == 8 || length == 12
+        } else {
+            length == 0 || length == 4 || length == 7 || length == 11
+        };
+        if !valid { return Result.Err(MyFrameError.FeBadLength { len: length }); }
+        return Result.Ok((read_bytes(payload, off + 1, length)?, length + 1));
     }
-    if column_type == 0x02 {           // SHORT
-        let mut b: List<Byte> = List.with_capacity(2);
-        b.push(read_u8(payload, off)? as Byte);
-        b.push(read_u8(payload, off + 1)? as Byte);
-        return Result.Ok((b, 2));
-    }
-    if column_type == 0x03 || column_type == 0x09 {   // LONG / INT24
-        let mut b: List<Byte> = List.with_capacity(4);
-        let mut j: Int = 0;
-        while j < 4 { b.push(read_u8(payload, off + j)? as Byte); j = j + 1; }
-        return Result.Ok((b, 4));
-    }
-    if column_type == 0x08 {           // LONGLONG
-        let mut b: List<Byte> = List.with_capacity(8);
-        let mut j: Int = 0;
-        while j < 8 { b.push(read_u8(payload, off + j)? as Byte); j = j + 1; }
-        return Result.Ok((b, 8));
-    }
-    if column_type == 0x04 {           // FLOAT
-        let mut b: List<Byte> = List.with_capacity(4);
-        let mut j: Int = 0;
-        while j < 4 { b.push(read_u8(payload, off + j)? as Byte); j = j + 1; }
-        return Result.Ok((b, 4));
-    }
-    if column_type == 0x05 {           // DOUBLE
-        let mut b: List<Byte> = List.with_capacity(8);
-        let mut j: Int = 0;
-        while j < 8 { b.push(read_u8(payload, off + j)? as Byte); j = j + 1; }
-        return Result.Ok((b, 8));
-    }
-    // VARCHAR / VAR_STRING / STRING / BLOB / DECIMAL / NEWDECIMAL —
-    // length-encoded.
     let (opt, consumed) = read_lenenc_string(payload, off)?;
-    let bytes: List<Byte> = match opt {
-        Maybe.Some(v) => v,
-        Maybe.None    => List.new(),
-    };
-    Result.Ok((bytes, consumed))
+    match opt {
+        Maybe.Some(bytes) => Result.Ok((bytes, consumed)),
+        Maybe.None => Result.Err(MyFrameError.FeBadLength { len: -1 }),
+    }
 }
 
 // -----------------------------------------------------------------------------

@@ -12,26 +12,9 @@
 // decoded `RowValue` per cell + the typed-row composition the
 // binlog decoder already provides.
 //
-// V0 — reuse the existing per-column decoder:
-//
-//   binlog_rows.vr's `decode_value_for_type(buf, off, &meta)` is
-//   the canonical MySQL binary-protocol per-column decoder. It's
-//   used by the binlog ROW pump AND now by this module. Both
-//   produce payloads in the same wire format (per-field-type
-//   byte + per-type encoding); the ColumnMeta-based dispatch
-//   works for either source.
-//
-// V0 surface:
-//   * typed_prepared_row(row, column_types) →
-//        Result<List<RowValue>, DbError>
-//     Walks the raw cell bytes paired with column_types,
-//     synthesises a minimal ColumnMeta per cell, decodes via
-//     decode_value_for_type. Maybe.None cells → RvNull.
-//
-//   * typed_prepared_rows(result, stmt) →
-//        Result<List<List<RowValue>>, DbError>
-//     Convenience that lifts every row in a result against the
-//     statement's column_types.
+// The binary result packet parser removes the length prefix from each
+// variable-width cell. Typed conversion receives only the cell contents.
+// The binlog table-map decoder reads a separate protocol.
 //
 // MysqlTypedRow (existing) lifts each List<RowValue> into a
 // typed Verum value (Int / Text / tuple / Maybe<T>) — same shape
@@ -66,9 +49,80 @@ mount core.database.mysql.connection.{
     MysqlPreparedStatement, MysqlPreparedResult,
 };
 mount core.database.mysql.binlog_rows.{
-    ColumnMeta, RowValue, RvNull,
-    decode_value_for_type,
+    RowValue, RvNull, RvBytes, RvRaw, decode_le_number, bytes_to_row_value,
+    COL_TYPE_NULL, COL_TYPE_DATE, COL_TYPE_TIMESTAMP, COL_TYPE_DATETIME, COL_TYPE_TIME,
+    COL_TYPE_STRING, COL_TYPE_VAR_STRING, COL_TYPE_VARCHAR, COL_TYPE_DECIMAL,
+    COL_TYPE_NEWDECIMAL, COL_TYPE_ENUM, COL_TYPE_SET, COL_TYPE_JSON,
+    COL_TYPE_TINY_BLOB, COL_TYPE_MEDIUM_BLOB, COL_TYPE_LONG_BLOB, COL_TYPE_BLOB,
 };
+
+mount core.database.mysql.wire.backend.binary_number_width;
+
+fn invalid_cell(what: &Text) -> DbError {
+    DbError.Adapter(AdapterSpecific.new(AdMysql, "PREPARED_CELL".clone(), what.clone(), false))
+}
+
+// These fields have a fixed unsigned magnitude after the length has been
+// validated. A signed TIME applies its sign to each duration component.
+fn temporal_word(bytes: &List<Byte>, off: Int, width: Int) -> Int {
+    let mut bits: Int = 0;
+    let mut i = 0;
+    while i < width {
+        bits = bits | (((bytes[off + i] as Int) & 0xFF) << (i * 8));
+        i = i + 1;
+    }
+    bits
+}
+
+fn prepared_temporal(bytes: &List<Byte>, t: Int) -> Result<RowValue, DbError> {
+    let n = bytes.len() as Int;
+    if t == COL_TYPE_TIME {
+        if n == 0 { return Result.Ok(RowValue.time(0, 0, 0, 0)); }
+        if n != 8 && n != 12 { return Result.Err(invalid_cell("invalid TIME width")); }
+        let direction = bytes[0] as Int;
+        if direction > 1 { return Result.Err(invalid_cell("invalid TIME sign")); }
+        let sign = if direction == 1 { -1 } else { 1 };
+        let hours = temporal_word(bytes, 1, 4) * 24 + (bytes[5] as Int);
+        let micros = if n == 12 { temporal_word(bytes, 8, 4) } else { 0 };
+        return Result.Ok(RowValue.time(sign * hours, sign * (bytes[6] as Int),
+            sign * (bytes[7] as Int), sign * micros));
+    }
+    if n != 0 && n != 4 && n != 7 && n != 11 {
+        return Result.Err(invalid_cell("invalid date or timestamp width"));
+    }
+    let year = if n >= 4 { temporal_word(bytes, 0, 2) } else { 0 };
+    let month = if n >= 4 { bytes[2] as Int } else { 0 };
+    let day = if n >= 4 { bytes[3] as Int } else { 0 };
+    let clock = if n >= 7 {
+        (bytes[4] as Int) * 10000 + (bytes[5] as Int) * 100 + (bytes[6] as Int)
+    } else { 0 };
+    let micros = if n == 11 { temporal_word(bytes, 7, 4) } else { 0 };
+    if t == COL_TYPE_DATE {
+        if clock != 0 || micros != 0 { return Result.Err(invalid_cell("DATE contains a time")); }
+        return Result.Ok(RowValue.date(year, month, day));
+    }
+    let packed = ((year * 100 + month) * 100 + day) * 1000000 + clock;
+    Result.Ok(RowValue.datetime(packed, micros))
+}
+
+fn prepared_cell(bytes: &List<Byte>, t: Int) -> Result<RowValue, DbError> {
+    let width = binary_number_width(t);
+    if width > 0 {
+        if (bytes.len() as Int) != width { return Result.Err(invalid_cell("invalid numeric cell width")); }
+        return decode_le_number(bytes.as_slice(), 0, width, t);
+    }
+    match t {
+        COL_TYPE_DATE | COL_TYPE_TIME | COL_TYPE_DATETIME | COL_TYPE_TIMESTAMP =>
+            prepared_temporal(bytes, t),
+        COL_TYPE_DECIMAL | COL_TYPE_NEWDECIMAL | COL_TYPE_VARCHAR | COL_TYPE_VAR_STRING
+            | COL_TYPE_STRING | COL_TYPE_ENUM | COL_TYPE_SET | COL_TYPE_JSON =>
+            Result.Ok(bytes_to_row_value(bytes.clone())),
+        COL_TYPE_TINY_BLOB | COL_TYPE_MEDIUM_BLOB | COL_TYPE_LONG_BLOB | COL_TYPE_BLOB =>
+            Result.Ok(RvBytes(bytes.clone())),
+        COL_TYPE_NULL => Result.Err(invalid_cell("NULL must be marked in the result bitmap")),
+        _ => Result.Ok(RvRaw(bytes.clone())),
+    }
+}
 
 // =============================================================================
 // typed_prepared_row — single-row decoder
@@ -80,9 +134,7 @@ mount core.database.mysql.binlog_rows.{
 /// `row`; arity mismatch surfaces as a structured error.
 ///
 /// `Maybe.None` cells → RvNull (server marked NULL via the binary
-/// protocol's NULL-bitmap). Present cells decode via the
-/// canonical MySQL binary-protocol per-column decoder shared
-/// with the binlog ROW pump.
+/// protocol's NULL-bitmap). Present cells already exclude their wire length.
 public fn typed_prepared_row(
     row: &List<Maybe<List<Byte>>>,
     column_types: &List<Int>,
@@ -103,19 +155,7 @@ public fn typed_prepared_row(
         match &row[i] {
             Maybe.None => { out.push(RvNull); }
             Maybe.Some(bytes) => {
-                // Synthesise a minimal ColumnMeta. metadata=0 is
-                // safe — the prepared-row decoder doesn't carry
-                // VARCHAR-max-length / decimal precision info on
-                // the wire (those live in MyColumnDef which the
-                // caller can inspect separately if needed).
-                let meta = ColumnMeta {
-                    column_type: column_types[i],
-                    metadata: 0,
-                    nullable: true,
-                    unsigned: false,
-                    string_values: List.new(),
-                };
-                let (v, _adv) = decode_value_for_type(bytes.as_slice(), 0, &meta)?;
+                let v = prepared_cell(bytes, column_types[i])?;
                 out.push(v);
             }
         }
@@ -131,10 +171,12 @@ public fn typed_prepared_rows(
     result: &MysqlPreparedResult,
     stmt: &MysqlPreparedStatement,
 ) -> Result<List<List<RowValue>>, DbError> {
-    let mut out: List<List<RowValue>> = List.with_capacity(result.rows.len());
+    let rows = result.binary_rows();
+    let types = stmt.result_column_types();
+    let mut out: List<List<RowValue>> = List.with_capacity(rows.len());
     let mut i: Int = 0;
-    while i < (result.rows.len() as Int) {
-        let r = typed_prepared_row(&result.rows[i], &stmt.column_types);
+    while i < (rows.len() as Int) {
+        let r = typed_prepared_row(&rows[i], types);
         match r {
             Result.Ok(v)  => { out.push(v); }
             Result.Err(e) => {

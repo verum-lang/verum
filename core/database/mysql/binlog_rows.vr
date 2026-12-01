@@ -736,6 +736,20 @@ public type RowValue is
     /// the parser.
     | RvRaw(List<Byte>);
 
+implement RowValue {
+    public(in core.database.mysql) fn date(year: Int, month: Int, day: Int) -> RowValue {
+        RowValue.RvDate { year, month, day }
+    }
+
+    public(in core.database.mysql) fn datetime(packed: Int, fractional_us: Int) -> RowValue {
+        RowValue.RvDateTime { packed, fractional_us }
+    }
+
+    public(in core.database.mysql) fn time(hours: Int, minutes: Int, seconds: Int, fractional_us: Int) -> RowValue {
+        RowValue.RvTime { hours, minutes, seconds, fractional_us }
+    }
+}
+
 public type DecodedRow is {
     /// Position-aligned with `TableMapEvent.columns` AND with the
     /// active present-bitmap (cols_present_before for
@@ -861,10 +875,29 @@ fn decode_one_tuple(
     Result.Ok((DecodedRow { columns: values }, off - start))
 }
 
-/// Per-column-type MySQL binary-protocol decoder. Used by the
-/// binlog ROW decoder AND by the typed-prepared-row decoder
-/// (`async_prepared_session.typed_prepared_row`) — both produce
-/// payloads in the same wire format.
+/// Decode an integer or IEEE number whose complete little-endian width
+/// is known by its protocol. Binlog and prepared INT24 use different widths.
+public(in core.database.mysql) fn decode_le_number(buf: &[Byte], off: Int, width: Int, t: Int)
+    -> Result<RowValue, DbError>
+{
+    if width < 1 || width > 8 || off < 0 || off > (buf.len() as Int) - width {
+        return Result.Err(bad_rows("truncated fixed-width number"));
+    }
+    let mut bits: Int = 0;
+    let mut i: Int = 0;
+    while i < width {
+        bits = bits | (((buf[off + i] as Int) & 0xFF) << (8 * i));
+        i = i + 1;
+    }
+    if t == COL_TYPE_FLOAT { return Result.Ok(RvFloat(bits_to_f32(bits))); }
+    if t == COL_TYPE_DOUBLE { return Result.Ok(RvFloat(bits_to_f64(bits))); }
+    if t != COL_TYPE_YEAR && width < 8 && (bits & (1 << (width * 8 - 1))) != 0 {
+        bits = bits | (-1 << (width * 8));
+    }
+    Result.Ok(RvInt(bits))
+}
+
+/// Decode one value from a binlog row using its table-map metadata.
 public fn decode_value_for_type(
     buf: &[Byte],
     off: Int,
@@ -872,52 +905,21 @@ public fn decode_value_for_type(
 ) -> Result<(RowValue, Int), DbError> {
     let t = meta.column_type;
 
-    // Integers — fixed width, sign-extended where appropriate.
-    if t == COL_TYPE_TINY {
-        let v = match read_u8(buf, off) { Result.Ok(v) => v, Result.Err(_) => 0 };
-        // sign-extend from 8 bits.
-        let signed = if (v & 0x80) != 0 { v | (-1 ^ 0xFF) } else { v };
-        return Result.Ok((RvInt(signed), 1));
-    }
-    if t == COL_TYPE_SHORT {
-        let v = match read_u16_le(buf, off) { Result.Ok(v) => v, Result.Err(_) => 0 };
-        let signed = if (v & 0x8000) != 0 { v | (-1 ^ 0xFFFF) } else { v };
-        return Result.Ok((RvInt(signed), 2));
-    }
-    if t == COL_TYPE_INT24 {
-        if (buf.len() as Int) < off + 3 { return Result.Err(bad_rows("INT24 truncated")); }
-        let v = ((buf[off] as Int) & 0xFF)
-              | (((buf[off + 1] as Int) & 0xFF) << 8)
-              | (((buf[off + 2] as Int) & 0xFF) << 16);
-        let signed = if (v & 0x800000) != 0 { v | (-1 ^ 0xFFFFFF) } else { v };
-        return Result.Ok((RvInt(signed), 3));
-    }
-    if t == COL_TYPE_LONG {
-        let v = match read_u32_le(buf, off) { Result.Ok(v) => v, Result.Err(_) => 0 };
-        let signed = if (v & 0x80000000) != 0 { v | (-1 ^ 0xFFFFFFFF) } else { v };
-        return Result.Ok((RvInt(signed), 4));
-    }
-    if t == COL_TYPE_LONGLONG {
-        let v = match read_u64_le(buf, off) { Result.Ok(v) => v, Result.Err(_) => 0 };
-        // Verum Int is 64-bit two's-complement — u64 LE bit-pattern
-        // re-interprets directly.
-        return Result.Ok((RvInt(v), 8));
-    }
+    let width = match t {
+        COL_TYPE_TINY => 1,
+        COL_TYPE_SHORT => 2,
+        COL_TYPE_INT24 => 3,
+        COL_TYPE_LONG | COL_TYPE_FLOAT => 4,
+        COL_TYPE_LONGLONG | COL_TYPE_DOUBLE => 8,
+        _ => 0,
+    };
+    if width > 0 { return Result.Ok((decode_le_number(buf, off, width, t)?, width)); }
     if t == COL_TYPE_YEAR {
-        let v = match read_u8(buf, off) { Result.Ok(v) => v, Result.Err(_) => 0 };
-        let year = if v == 0 { 0 } else { v + 1900 };
-        return Result.Ok((RvInt(year), 1));
-    }
-
-    // Floats — IEEE 754 LE; surface as Float (impl-detail
-    // bit-cast is via the runtime helpers used by other decoders).
-    if t == COL_TYPE_FLOAT {
-        let bits = match read_u32_le(buf, off) { Result.Ok(v) => v, Result.Err(_) => 0 };
-        return Result.Ok((RvFloat(bits_to_f32(bits) as Float), 4));
-    }
-    if t == COL_TYPE_DOUBLE {
-        let bits = match read_u64_le(buf, off) { Result.Ok(v) => v, Result.Err(_) => 0 };
-        return Result.Ok((RvFloat(bits_to_f64(bits)), 8));
+        let v = match read_u8(buf, off) {
+            Result.Ok(v) => v,
+            Result.Err(_) => { return Result.Err(bad_rows("YEAR truncated")); }
+        };
+        return Result.Ok((RvInt(if v == 0 { 0 } else { v + 1900 }), 1));
     }
 
     // Strings / blobs — length-prefixed; prefix width depends on
@@ -1235,7 +1237,7 @@ fn bytes_to_text(b: &List<Byte>) -> Text {
     }
 }
 
-fn bytes_to_row_value(bytes: List<Byte>) -> RowValue {
+public(in core.database.mysql) fn bytes_to_row_value(bytes: List<Byte>) -> RowValue {
     match Text.from_utf8(bytes.as_slice()) {
         Result.Ok(s)  => RvText(s),
         Result.Err(_) => RvBytes(bytes),
