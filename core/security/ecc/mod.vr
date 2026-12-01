@@ -44,8 +44,35 @@
 )
 module core.security.ecc;
 
+mount core.random.secure.fill_secure_array;
+
 public module ed25519;
 public module p256;
 public module x25519;
 public module vrf;
 public module bls12_381;
+
+public(in core.security.ecc) fn scalar_below_order_le(bytes: &[Byte; 32], order: &[Byte; 32]) -> Bool {
+    let mut borrow: Int = 0;
+    for i in 0..32 {
+        let diff = (bytes[i] as Int) - (order[i] as Int) - borrow;
+        borrow = (diff >> 8) & 1;
+    }
+    borrow == 1
+}
+
+public(in core.security.ecc) fn sample_scalar_le(order: &[Byte; 32], nonzero: Bool) -> [Byte; 32] {
+    let mut bytes: [Byte; 32] = [0; 32];
+    // Keep every bit up to the highest set bit of the group order.
+    let mut mask = order[31];
+    mask = mask | (mask >> 1);
+    mask = mask | (mask >> 2);
+    mask = mask | (mask >> 4);
+    loop {
+        fill_secure_array(&mut bytes);
+        bytes[31] = bytes[31] & mask;
+        let mut bits: Byte = 0;
+        for i in 0..32 { bits = bits | bytes[i]; }
+        if scalar_below_order_le(&bytes, order) && (!nonzero || bits != 0) { return bytes; }
+    }
+}

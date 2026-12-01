@@ -82,15 +82,13 @@
 // Point operations route through `@intrinsic`:
 //
 
-//  * `verum.p256.keygen`
 //  * `verum.p256.ecdh`
 //  * `verum.p256.ecdsa_sign` (RFC 6979 deterministic)
 //  * `verum.p256.ecdsa_sign_random` (random k)
 //  * `verum.p256.ecdsa_verify`
 //
 
-// Backend: fiat-crypto's formally-verified P-256 (the same one
-// BoringSSL / rustls / libsodium use).
+// Private scalar generation uses OS entropy. Point operations require separate VBC primitives.
 //
 
 // =============================================================================
@@ -101,6 +99,8 @@
     lifecycle: Lifecycle.Definition
 )
 module core.security.ecc.p256;
+
+mount core.security.ecc.sample_scalar_le;
 
 // =============================================================================
 // Sizes
@@ -196,21 +196,25 @@ implement Eq for P256Error {}
 
 public type P256 is ();
 
+// Subgroup order from RFC 5903 §3.2, in the sampler's little-endian order.
+const GROUP_ORDER_LE: [Byte; 32] = [
+    0x51, 0x25, 0x63, 0xfc, 0xc2, 0xca, 0xb9, 0xf3,
+    0x84, 0x9e, 0x17, 0xa7, 0xad, 0xfa, 0xe6, 0xbc,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+];
+
 implement P256 {
     // -----------------------------------------------------------------
     // Key generation
     // -----------------------------------------------------------------
 
-    /// Generate a fresh private key via the runtime CSPRNG. The
-    /// scalar is rejection-sampled in [1, n-1] — the intrinsic
-    /// loops until a valid scalar is drawn (at most ~2 iterations
-    /// on average).
+    /// Sample uniformly from 1 through n−1 and encode the private scalar in big-endian order.
     public fn generate_private_key() -> P256PrivateKey {
-        let bytes: [Byte; 32] = @intrinsic("verum.p256.keygen", ());
-        let mut sk: [Byte; 32] = [0; 32];
-        let mut i = 0;
-        while i < 32 { sk[i] = bytes[i]; i = i + 1; }
-        sk
+        let scalar = sample_scalar_le(&GROUP_ORDER_LE, true);
+        let mut bytes: [Byte; 32] = [0; 32];
+        for i in 0..32 { bytes[31 - i] = scalar[i]; }
+        bytes
     }
 
     /// Derive the public key (uncompressed, 65 bytes) from a private

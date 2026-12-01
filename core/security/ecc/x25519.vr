@@ -31,29 +31,9 @@
 // ```
 //
 
-// # Constant-time discipline
+// Key generation draws bytes from the operating system and applies the RFC 7748 clamp.
+// Public-key derivation and ECDH require the separate scalar multiplication operation.
 //
-
-// X25519 is extremely timing-sensitive — any data-dependent branch or
-// memory access on the secret scalar leaks bits. The scalar-multiply
-// path is therefore routed through an `@intrinsic` that binds to
-// either:
-//
-
-//  * Dedicated hardware (ARMv8.2 PACGA / RV32/64 K extensions / Intel
-//  AVX-512 IFMA) — native constant-time with minimal cycles.
-//  * Formally-verified software (the "fiat-crypto" synthesised
-//  assembly, as used by BoringSSL / rustls / libsodium — each
-//  step machine-checked by Coq).
-//  * A Verum-native ref10 port as a follow-up (tracked), validated
-//  against the intrinsic via DST property tests.
-//
-
-// Compile-time API shape is stable; the internal implementation is
-// swapped by `@cfg(feature = ...)` without any source-level
-// incompatibility.
-//
-
 // # Sizes (RFC 7748 §5)
 //
 
@@ -94,6 +74,8 @@
     lifecycle: Lifecycle.Definition
 )
 module core.security.ecc.x25519;
+
+mount core.random.secure.fill_secure_array;
 
 // =============================================================================
 // Sizes and types
@@ -163,7 +145,7 @@ implement X25519 {
     /// The return value is already a valid RFC 7748 scalar.
     public fn generate_secret_key() -> X25519SecretKey {
         let mut k: [Byte; 32] = [0; 32];
-        fill_random(&mut k);
+        fill_secure_array(&mut k);
         clamp_scalar(&mut k);
         k
     }
@@ -223,20 +205,11 @@ fn clamp_scalar(k: &mut [Byte; 32]) {
 // u-coordinate of the resulting point into `out` (little-endian).
 //
 
-// This symbol is bound at link time to one of the backends documented
-// in the file header. The Verum type signature remains stable across
-// backends so callers are oblivious to the switch.
-
 fn scalar_mult(
     scalar: &[Byte; 32],
     u: &[Byte; 32],
     out: &mut [Byte; 32],
 ) {
-    // Runtime intrinsic. The runtime selects the best backend for
-    // the current target (`fiat-crypto` default, hardware variants
-    // when available). The scalar-mult intrinsic is mandatory; it
-    // panics on unsupported targets rather than silently
-    // miscomputing — there is no in-Verum reference fallback.
     let result: [Byte; 32] = @intrinsic("verum.x25519.scalar_mult", scalar, u);
     let mut i = 0;
     while i < 32 {
@@ -250,20 +223,4 @@ fn is_all_zero(v: &[Byte; 32]) -> Bool {
     let mut i = 0;
     while i < 32 { acc = acc | v[i]; i = i + 1; }
     acc == 0
-}
-
-// =============================================================================
-// Random fill — rng intrinsic
-// =============================================================================
-
-fn fill_random(buf: &mut [Byte; 32]) {
-    // The runtime CSPRNG is wired at `verum.rng.fill_secure`; it maps
-    // to `getrandom(2)` on Linux, `arc4random_buf` on macOS/BSD,
-    // `BCryptGenRandom` on Windows.
-    let filled: [Byte; 32] = @intrinsic("verum.rng.fill_secure", 32);
-    let mut i = 0;
-    while i < 32 {
-        buf[i] = filled[i];
-        i = i + 1;
-    }
 }
