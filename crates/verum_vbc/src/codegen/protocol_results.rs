@@ -663,9 +663,30 @@ impl VbcCodegen {
         let subject = self.protocol_bound_subject(left)?;
         let protocols = self.current_protocol_bounds.get(&subject)?.clone();
         let owner = self.nominal_type_id(protocol)?;
-        let selected = self.protocol_method(protocols, method, 1, Receiver::Operator { value: left, owner })?;
+        self.applied_operator_method(left, owner, method, std::slice::from_ref(right), protocols)
+    }
+
+    pub(super) fn declared_negation_method(&self, operand: &TypeRef) -> Maybe<CodegenResult<ProtocolMethod>> {
+        let subject = self.protocol_bound_subject(operand)?;
+        if matches!(&subject, TypeRef::Concrete(id) if id.is_numeric()) { return None; }
+        let owner = self.nominal_type_id("core.base.protocols.Neg").or_else(|| self.nominal_type_id("Neg"))?;
+        if let Some(bounds) = self.receiver_protocol_bounds(&subject)
+            && let Some(method) = self.applied_operator_method(&subject, owner, "neg", &[], bounds)
+        {
+            return Some(method);
+        }
+        let output = self.selected_protocol_implementation_member(&subject, owner, &[], "Output")?;
+        let mut applied = BoundProtocol::from(TypeRef::Concrete(owner));
+        applied.associated.insert("Output".into(), output);
+        self.applied_operator_method(&subject, owner, "neg", &[], List::from_single(applied))
+    }
+
+    fn applied_operator_method(
+        &self, receiver: &TypeRef, owner: TypeId, method: &str, inputs: &[TypeRef], bounds: List<BoundProtocol>,
+    ) -> Maybe<CodegenResult<ProtocolMethod>> {
+        let selected = self.protocol_method(bounds, method, inputs.len(), Receiver::Operator { value: receiver, owner })?;
         match selected {
-            Ok(selected) if !selected.is_async && selected.inputs.as_slice() == std::slice::from_ref(right) => Some(Ok(selected)),
+            Ok(selected) if !selected.is_async && selected.inputs.as_slice() == inputs => Some(Ok(selected)),
             Ok(_) => None,
             Err(error) => Some(Err(error)),
         }

@@ -300,6 +300,11 @@ impl VbcCodegen {
             }
             ExprKind::Unary { op: UnOp::Not | UnOp::Neg | UnOp::BitNot, expr: operand } => {
                 let operand = self.expand_declared_alias(nested(operand, None)?)?;
+                if matches!(&expr.kind, ExprKind::Unary { op: UnOp::Neg, .. })
+                    && let Some(method) = self.declared_negation_method(&operand)
+                {
+                    return method.ok().map(|member| member.output);
+                }
                 let TypeRef::Concrete(id) = operand else { return None; };
                 let allowed = match &expr.kind {
                     ExprKind::Unary { op: UnOp::Not, .. } => id == crate::types::TypeId::BOOL || id.is_integer(),
