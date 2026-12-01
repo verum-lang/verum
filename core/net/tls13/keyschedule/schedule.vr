@@ -55,7 +55,6 @@ mount core.net.tls13.keyschedule.derive_secret.{
     LABEL_CLIENT_HS_TRAFFIC, LABEL_SERVER_HS_TRAFFIC,
     LABEL_CLIENT_AP_TRAFFIC, LABEL_SERVER_AP_TRAFFIC,
     LABEL_EXPORTER_MASTER, LABEL_RESUMPTION_MASTER,
-    LABEL_EXT_BINDER, LABEL_RES_BINDER,
     LABEL_TRAFFIC_UPD, LABEL_FINISHED,
     LABEL_KEY, LABEL_IV,
 };
@@ -119,18 +118,10 @@ implement EarlySecret {
     /// becomes the salt for the next HKDF-Extract into the handshake
     /// secret.
     public fn to_handshake_input(&self) -> Result<SecretBytes, HkdfError> {
-        let out = derive_secret_with_empty_transcript(
-            self.hash,
-            self.secret.as_slice(),
-            &LABEL_DERIVED,
-        )?;
-        Result.Ok(SecretBytes.from(out))
+        self.derive_with_empty_transcript(&LABEL_DERIVED)
     }
 
-    /// PSK binder key (for PSK-resumption binder verification).
-    /// `is_ext` chooses between the "ext binder" and "res binder" label.
-    public fn binder_key(&self, is_ext: Bool) -> Result<SecretBytes, HkdfError> {
-        let label: &[Byte] = if is_ext { &LABEL_EXT_BINDER } else { &LABEL_RES_BINDER };
+    pub(in core.net.tls13) fn derive_with_empty_transcript(&self, label: &[Byte]) -> Result<SecretBytes, HkdfError> {
         let out = derive_secret_with_empty_transcript(
             self.hash,
             self.secret.as_slice(),
