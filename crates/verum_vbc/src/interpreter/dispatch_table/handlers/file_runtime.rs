@@ -167,13 +167,11 @@ pub(in super::super) fn try_intercept_file_runtime(
         "is_symlink" if arg_count == 1 => {
             intercept_metadata_pred(state, args_start_reg, caller_base, MetaPred::Symlink)
         }
-        // `core.io.fs.metadata(&Path) -> IoResult<Metadata>`.
-        // Allocates a `Metadata { kind: FileType, len: Int, modified:
-        // Maybe<Int>, accessed: Maybe<Int>, mtime_ns: Int, atime_ns: Int }`
-        // record (6 Value slots).  Stdlib's `Metadata.is_file()` /
-        // `is_dir()` / `is_symlink()` reads `kind` (variant tag).
         "metadata" if arg_count == 1 => {
-            intercept_metadata(state, args_start_reg, caller_base)
+            intercept_metadata(state, args_start_reg, caller_base, std::fs::metadata)
+        }
+        "symlink_metadata" if arg_count == 1 => {
+            intercept_metadata(state, args_start_reg, caller_base, std::fs::symlink_metadata)
         }
         // `core.io.fs.file_size(&Path) -> IoResult<Int>` — convenience
         // path-shaped wrapper around metadata().len().
@@ -478,9 +476,10 @@ fn intercept_metadata(
     state: &mut InterpreterState,
     args_start_reg: u16,
     caller_base: u32,
+    metadata: impl FnOnce(std::path::PathBuf) -> std::io::Result<std::fs::Metadata>,
 ) -> InterpreterResult<Option<Value>> {
     let path = extract_path_arg(state, args_start_reg, caller_base)?;
-    match std::fs::symlink_metadata(&path) {
+    match metadata(std::path::PathBuf::from(path)) {
         Ok(m) => {
             let ft = m.file_type();
             let (msec, mnsec) = m
@@ -510,7 +509,7 @@ fn intercept_metadata(
             let mode = if m.permissions().readonly() { 0o444 } else { 0o644 };
             let raw = alloc_record_n_fields(
                 state,
-                "FsMetadataRaw",
+                "core.io.fs.FsMetadataRaw",
                 &[
                     Value::from_i64(m.len() as i64),
                     Value::from_i64(msec),
@@ -525,7 +524,7 @@ fn intercept_metadata(
                     Value::from_i64(if ft.is_symlink() { 1 } else { 0 }),
                 ],
             )?;
-            let metadata = alloc_record_n_fields(state, "Metadata", &[raw])?;
+            let metadata = alloc_record_n_fields(state, "core.io.fs.Metadata", &[raw])?;
             Ok(Some(wrap_in_variant(state, "Result", 0, &[metadata])?))
         }
         Err(e) => Ok(Some(build_io_err(state, &e)?)),
@@ -942,7 +941,7 @@ fn check_fs_permission(state: &mut InterpreterState, _kind: &str, target_path: &
     let msg_text = alloc_string_value(state, &msg).ok()?;
     let msg_some = wrap_in_variant(state, "Maybe", 1, &[msg_text]).ok()?;
     let stream_err =
-        alloc_record_n_fields(state, "StreamError", &[kind_variant, msg_some]).ok()?;
+        alloc_record_n_fields(state, "core.io.protocols.StreamError", &[kind_variant, msg_some]).ok()?;
     wrap_in_variant(state, "Result", 1, &[stream_err]).ok()
 }
 
@@ -977,7 +976,7 @@ fn build_io_err(state: &mut InterpreterState, e: &std::io::Error) -> Interpreter
     let kind_variant = build_io_error_kind(state, kind_name, kind_tag)?;
     let msg_text = alloc_string_value(state, &format!("{}", e))?;
     let msg_some = wrap_in_variant(state, "Maybe", 1, &[msg_text])?;
-    let stream_err = alloc_record_n_fields(state, "StreamError", &[kind_variant, msg_some])?;
+    let stream_err = alloc_record_n_fields(state, "core.io.protocols.StreamError", &[kind_variant, msg_some])?;
     wrap_in_variant(state, "Result", 1, &[stream_err])
 }
 
@@ -987,7 +986,7 @@ fn build_io_error_kind(
     tag: u32,
 ) -> InterpreterResult<Value> {
     // IoErrorKind is a unit-only sum type — variant has no payload.
-    wrap_in_variant(state, "IoErrorKind", tag, &[])
+    wrap_in_variant(state, "core.io.protocols.IoErrorKind", tag, &[])
 }
 
 // Heap helpers (`alloc_byte_list`, `alloc_record_n_fields`,

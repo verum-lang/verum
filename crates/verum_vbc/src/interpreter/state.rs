@@ -1521,6 +1521,12 @@ fn extend_type_name_index(
         // First-write-wins: don't clobber an entry an earlier-loaded
         // module installed for the same simple name.
         index.entry(name.to_string()).or_insert(ty.id);
+        if let Ok(origin) = crate::module::declaration_origin(
+            &module.name, ty.origin_module, |id| module.get_string(id),
+        ) {
+            let qualified = crate::module::qualify_module_name(origin, name);
+            index.entry(qualified).or_insert(ty.id);
+        }
     }
 }
 
