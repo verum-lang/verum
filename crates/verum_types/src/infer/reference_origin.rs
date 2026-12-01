@@ -2,7 +2,7 @@
 //! referent. Returning the same reference type does not prove pointer identity.
 use super::TypeChecker;
 use super::write_places::lexical_place_root;
-use crate::context::{RecordFieldOrigins, ReferenceOrigin};
+use crate::context::{IndirectWriteBounds, RecordFieldOrigins, ReferenceOrigin};
 use crate::ty::{RecordReceiver, Type};
 use verum_common::{List, Text};
 use verum_vbc::intrinsics::registry::StorageLayoutOp;
@@ -2675,7 +2675,7 @@ impl TypeChecker {
     ) -> crate::Result<()> {
         let bounds = callable.zip(params).and_then(|(operation, parameters)|
             self.callback_shared_write_bounds(operation, args, parameters));
-        self.retain_input_writes(args, params, callable, receiver, bounds.as_deref())
+        self.retain_input_writes(args, params, callable, receiver, bounds.as_deref().map(IndirectWriteBounds::Shared))
     }
 
     /// Consuming the inputs can mutate their shared backing, but a safe
@@ -2700,7 +2700,7 @@ impl TypeChecker {
             .and_then(|value| value.origins.as_ref())
             .filter(|origins| origins.iter().all(|origin| self.ctx.env.is_incoming_referent(origin.binding)))
             .cloned();
-        self.retain_input_writes(args, params, Some(receiver), None, bounds.as_deref())
+        self.retain_input_writes(args, params, Some(receiver), None, bounds.as_deref().map(IndirectWriteBounds::Consumed))
     }
 
     /// If a checked element transfer fails before installing the value, its
@@ -2709,14 +2709,15 @@ impl TypeChecker {
         let bounds = self.owned_generic_bounds(input, element).filter(|origins|
             origins.iter().all(|origin| self.ctx.env.is_incoming_referent(origin.binding)));
         self.retain_input_writes(std::slice::from_ref(input), Some(std::slice::from_ref(element)),
-            None, None, bounds.as_deref())
+            None, None, bounds.as_deref().map(IndirectWriteBounds::Shared))
     }
 
     fn retain_input_writes(
         &mut self, args: &[Expr], params: Option<&[Type]>, callable: Option<&Expr>,
         receiver: Option<(&Expr, bool, Option<&Type>, Option<&[Text]>)>,
-        shared_bounds: Option<&[RecordReceiver]>,
+        bounds: Option<IndirectWriteBounds<'_>>,
     ) -> crate::Result<()> {
+        let shared_bounds = bounds.map(IndirectWriteBounds::origins);
         let mut sources = List::new();
         let mut destinations = List::new();
         let mut unknown_write = None;
@@ -2886,7 +2887,7 @@ impl TypeChecker {
             }
         }
         if let Some(span) = unknown_write {
-            self.ctx.env.invalidate_unknown_referent_write(span, shared_bounds);
+            self.ctx.env.invalidate_unknown_referent_write(span, bounds);
         }
         if let Some(span) = unknown_raw_write {
             for (origin, _) in &sources {

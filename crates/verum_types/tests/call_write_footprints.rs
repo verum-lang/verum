@@ -1038,6 +1038,46 @@ fn a_conditional_consuming_call_requires_complete_inputs_to_bound_its_writes() {
 }
 
 #[test]
+fn consuming_owned_collection_inputs_can_update_an_incoming_container_in_place() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    let source = r#"
+        mount core.collections.list.List;
+        type Blend is protocol { fn blend(self, next: Self, last: Self) -> Self; };
+        type V<T> is { entries:List<T> };
+        implement<T:Blend> V<T> {
+            fn update(&mut self, scale:T, rhs:&V<T>, count:Int) {
+                let mut i=0;
+                while i<count {
+                    let a=rhs.entries[i]; let b=self.entries[i];
+                    self.entries[i]=scale.blend(a,b);
+                    i=i+1;
+                }
+            }
+        }
+    "#;
+    let found = registered_errors([("core.collections.list",list.into()),("consumer",source.into())]);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_mutation_through_an_owned_receiver_still_retains_its_shortest_input() {
+    let source = r#"
+        type Cell is { value:&Int };
+        type Writer is {target:&mut Cell, input:&Int};
+        type Blend is protocol {fn blend(self,b:Self,c:Self)->Self;};
+        implement Blend for Writer {fn blend(self,b:Writer,c:Writer)->Writer {(*self.target).value=b.input; c}}
+        fn mix<T:Blend>(a:T,b:T,mut c:T,write:Bool)->T {if write {c=a.blend(b,c);} c}
+        fn escape(x:&Int)->Cell {
+            let mut a=Cell{value:x}; let mut b=Cell{value:x}; let mut c=Cell{value:x};
+            {let short=9; let result=mix(Writer{target:&mut a,input:x}, Writer{target:&mut b,input:&short}, Writer{target:&mut c,input:x}, true);}
+            a
+        }
+    "#;
+    let found = module_errors("consumer",source);
+    assert!(found.iter().any(|e| e.contains("`short` does not live long enough")), "{found:?}");
+}
+
+#[test]
 fn consumed_method_inputs_must_own_their_values_and_cover_the_call_context() {
     let list = list_with_push();
     let imports = "mount core.collections.list.List;";
