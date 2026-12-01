@@ -155,6 +155,20 @@ public type LoadDataChunk is
     | LdcDone(OneshotSender<Result<Int, DbError>>)
     | LdcCancel { reason: Text, reply: OneshotSender<Result<(), DbError>> };
 
+implement LoadDataChunk {
+    public(in core.database.mysql) fn cancel(reason: Text, reply: OneshotSender<Result<(), DbError>>) -> LoadDataChunk {
+        LdcCancel { reason, reply }
+    }
+}
+
+implement MysqlRequest {
+    public(in core.database.mysql) fn open_local_infile(
+        sql: Text, chunks: Receiver<LoadDataChunk>, ack: OneshotSender<Result<(), DbError>>,
+    ) -> MysqlRequest {
+        MyReqLoadDataLocalOpen { sql, chunk_rx: chunks, ack }
+    }
+}
+
 // =============================================================================
 // Public handle
 // =============================================================================
