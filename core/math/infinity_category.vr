@@ -136,7 +136,10 @@ public fn identity_functor<C>() -> FunctorAction<C, C> {
 public fn compose_functors<C, D, E>(
     outer: FunctorAction<D, E>, inner: FunctorAction<C, D>,
 ) -> FunctorAction<C, E> {
-    FunctorAction { map: move |s| outer.apply(&inner.apply(s)) }
+    FunctorAction { map: move |simplex: &Simplex| {
+        let mapped = inner.apply(simplex);
+        outer.apply(&mapped)
+    } }
 }
 
 /// The **identity ∞-functor** on C.
