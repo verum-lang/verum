@@ -1,82 +1,86 @@
-// @test: unit
+// @test: run-interpreter
 // @tier: 0
 // @level: L2
-// @tags: tls13, resumption, ticket_nonce, rfc8446_4_6_1
-// @timeout: 5000
+// @tags: tls13, psk, ticket, resumption
+// @timeout: 45000
+// @expected-exit: 0
+module ticket_age_peer;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.net.tls13.cipher_suite.{CipherSuite, HashKind};
+mount core.net.tls13.handshake.psk.{PskIdentity, OfferedPsks, BinderFlavor, derive_binder_key, compute_binder};
+mount core.net.tls13.handshake.resumption.{SessionTicketKey, ServerTicketPlaintext, TicketError, issue_ticket, decrypt_ticket, session_from_new_ticket};
+mount core.net.tls13.handshake.resume_verify.{ResumedSession, ResumeVerifyError, verify_offered_psks};
+mount core.net.tls13.keyschedule.schedule.EarlySecret;
+mount core.time.instant.Instant;
 
-// Regression for RFC 8446 §4.6.1 ticket_nonce correctness.
-//
-// Before this fix:
-//   * ServerTicketPlaintext didn't carry ticket_nonce.
-//   * The issuer drew a fresh 16-byte nonce and sent it only in
-//     NewSessionTicket.ticket_nonce (to the client).
-//   * On the server side, resume_verify.vr derived the resumption
-//     PSK with an empty nonce slice — a placeholder commented as
-//     "/* ticket_nonce placeholder */".
-//   * The client, following RFC, derived PSK with the non-empty
-//     NST.ticket_nonce. Client and server PSKs disagreed. The
-//     binder verify step always failed against any conforming peer.
-//
-// After this fix: the nonce is stashed in the encrypted ticket
-// plaintext so the server recovers it at resumption, matching the
-// client's derivation.
-//
-// The bump to wire-format v2 in encode_plaintext/decode_plaintext
-// is backward-compatible with v1 tickets (still decodes, just with
-// empty ticket_nonce) so the rollout is phased.
-
-mount core.*;
-mount core.collections.List;
-mount core.net.tls13.cipher_suite.{CipherSuite};
-mount core.net.tls13.handshake.resumption.{
-    ServerTicketPlaintext, SessionTicketKey, TicketError,
-    issue_ticket, decrypt_ticket,
-};
-
-fn bytes_eq(a: &[Byte], b: &[Byte]) -> Bool {
-    if a.len() != b.len() { return false; }
-    let mut i: Int = 0;
-    while i < a.len() {
-        if a[i] != b[i] { return false; }
-        i = i + 1;
+fn accepted(session: Result<ResumedSession, ResumeVerifyError>, index: Int, limit: UInt32) -> Bool {
+    match session {
+        Result.Ok(value) => value.selected_identity() == index && value.early_data_limit() == limit,
+        Result.Err(_) => false,
     }
+}
+
+fn equal_bytes(left: &[Byte], right: &[Byte]) -> Bool {
+    if left.len() != right.len() { return false; }
+    let mut i = 0;
+    while i < left.len() { if left[i] != right[i] { return false; } i = i + 1; }
     true
 }
 
-fn main() {
-    let stek = SessionTicketKey.generate(1_u64);
-    let rs_arr: [Byte; 32] = [0xAB_u8; 32];
-    let nonce_arr: [Byte; 16] = [
-        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
-        0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00,
-    ];
-    let alpn_bytes: &[Byte] = b"h3";
-
-    let pt = ServerTicketPlaintext {
-        cipher_suite:        CipherSuite.TlsAes128GcmSha256,
-        resumption_secret:   List.from_slice(&rs_arr[..]),
-        ticket_nonce:        List.from_slice(&nonce_arr[..]),
-        max_early_data_size: 16384_u32,
-        issued_at_unix:      1_700_000_000_u64,
-        alpn:                List.from_slice(alpn_bytes),
+fn probe_ticket_resumption() -> Int {
+    let suite = CipherSuite.TlsAes128GcmSha256;
+    let master: List<Byte> = [0x42_u8; 32];
+    let nonce: List<Byte> = [1_u8, 2_u8];
+    let alpn: List<Byte> = [104_u8, 50_u8];
+    let mask = 0xFFFF_FFFF_u32;
+    let stek = SessionTicketKey.generate();
+    let plaintext = match ServerTicketPlaintext.new(suite.clone(), master.as_slice(), nonce.as_slice(),
+                           30_u32, mask, 4096_u32, 100_u64, alpn.as_slice()) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
     };
-
-    let wire = match issue_ticket(&stek, &pt) {
-        Ok(w)  => w,
-        Err(_) => panic("issue_ticket failed"),
+    let ticket = match issue_ticket(&stek, &plaintext) { Result.Ok(value) => value, Result.Err(_) => return 0 };
+    let mut damaged = ticket.clone();
+    let last = damaged.len() - 1;
+    damaged[last] = damaged[last] ^ 1_u8;
+    if !(decrypt_ticket(&stek, damaged.as_slice()) is Result.Err(TicketError.OpenFailure)) { return 0; }
+    let client = session_from_new_ticket(ticket, nonce, mask, 30_u32, suite.clone(), master, 4096_u32,
+                                          Instant.from_nanos(0));
+    if client.is_fresh(Instant.from_nanos(30_000_000_001)) { return 0; }
+    let psk = match client.derive_psk() { Result.Ok(value) => value, Result.Err(_) => return 0 };
+    let expected_psk: List<Byte> = [0xBE_u8, 0x9A_u8, 0x93_u8, 0xAD_u8, 0x40_u8, 0x7C_u8, 0x32_u8, 0x51_u8, 0x53_u8, 0xC5_u8, 0x82_u8, 0x05_u8, 0x6B_u8, 0x46_u8, 0xF2_u8, 0x85_u8, 0x1B_u8, 0x90_u8, 0xB7_u8, 0x0F_u8, 0xE0_u8, 0x5D_u8, 0x4C_u8, 0xE6_u8, 0xD4_u8, 0x9F_u8, 0x45_u8, 0xAD_u8, 0x49_u8, 0x64_u8, 0xEF_u8, 0xED_u8];
+    if !equal_bytes(psk.as_slice(), expected_psk.as_slice()) { return 0; }
+    let early = match EarlySecret.derive_with_psk(HashKind.Sha256, psk.as_slice()) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
     };
-    let recovered = match decrypt_ticket(&stek, wire.as_slice()) {
-        Ok(r)  => r,
-        Err(_) => panic("decrypt_ticket failed"),
+    let key = match derive_binder_key(&early, BinderFlavor.ResumptionBinder) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
     };
-
-    // Core invariant: ticket_nonce round-trips byte-exact.
-    assert_eq(bytes_eq(recovered.ticket_nonce.as_slice(), &nonce_arr[..]), true);
-
-    // Other fields also survive.
-    assert_eq(bytes_eq(recovered.resumption_secret.as_slice(), &rs_arr[..]), true);
-    assert_eq(recovered.max_early_data_size, 16384_u32);
-    assert_eq(recovered.issued_at_unix, 1_700_000_000_u64);
-
-    print("RFC 8446 §4.6.1 ticket_nonce round-trip OK");
+    let transcript: List<Byte> = [0x55_u8; 32];
+    let binder = match compute_binder(HashKind.Sha256, &key, transcript.as_slice()) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    let now = Instant.from_nanos(10_000_000_000);
+    let identity = match client.offer_identity(now.clone()) { Result.Ok(v) => v, Result.Err(_) => return 0 };
+    let offer = match OfferedPsks.new([identity], [binder.clone()]) { Result.Ok(v) => v, Result.Err(_) => return 0 };
+    if !accepted(verify_offered_psks(&stek, &offer, suite.clone(), transcript.as_slice(), 110_u64), 0, 4096_u32) ||
+       !accepted(verify_offered_psks(&stek, &offer, suite.clone(), transcript.as_slice(), 121_u64), 0, 0_u32) {
+        return 0;
+    }
+    if !(verify_offered_psks(&stek, &offer, suite.clone(), transcript.as_slice(), 131_u64)
+            is Result.Err(ResumeVerifyError.NoAcceptableIdentity)) { return 0; }
+    if !(verify_offered_psks(&stek, &offer, suite.clone(), transcript.as_slice(), 99_u64)
+            is Result.Err(ResumeVerifyError.NoAcceptableIdentity)) { return 0; }
+    let identity2 = match client.offer_identity(now.clone()) { Result.Ok(v) => v, Result.Err(_) => return 0 };
+    let invalid: List<Byte> = [0_u8; 32];
+    let bad = match OfferedPsks.new([identity2], [invalid.clone()]) { Result.Ok(v) => v, Result.Err(_) => return 0 };
+    if !(verify_offered_psks(&stek, &bad, suite.clone(), transcript.as_slice(), 110_u64)
+            is Result.Err(ResumeVerifyError.BinderMismatch)) { return 0; }
+    let other_ticket = match PskIdentity.new([9_u8], 0_u32) { Result.Ok(v) => v, Result.Err(_) => return 0 };
+    let identity3 = match client.offer_identity(now) { Result.Ok(v) => v, Result.Err(_) => return 0 };
+    let mixed = match OfferedPsks.new([other_ticket, identity3], [invalid, binder]) { Result.Ok(v) => v, Result.Err(_) => return 0 };
+    if accepted(verify_offered_psks(&stek, &mixed, suite, transcript.as_slice(), 110_u64), 1, 0_u32) { 1 } else { 0 }
 }
+
+@main
+public fn main() -> Int { assert(probe_ticket_resumption() == 1); 0 }

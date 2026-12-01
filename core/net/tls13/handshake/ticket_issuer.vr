@@ -37,7 +37,7 @@ mount core.net.tls13.cipher_suite.{CipherSuite};
 mount core.net.tls13.keyschedule.schedule.{SecretBytes};
 mount core.net.tls13.handshake.messages.{HandshakeMessage, NewSessionTicket};
 mount core.net.tls13.handshake.resumption.{
-    SessionTicketKey, TicketError, seal_session_ticket,
+    SessionTicketKey, ServerTicketPlaintext, TicketError, issue_ticket,
 };
 
 // =============================================================================
@@ -139,10 +139,10 @@ public fn issue_post_handshake_ticket(
     let mut i: Int = 0;
     while i < 16 { ticket_nonce.push(nonce_arr[i]); i = i + 1; }
 
-    let ticket = match seal_session_ticket(stek, suite, resumption_master.as_slice(), ticket_nonce.as_slice(),
-                                         options.max_early_data_size, issued_unix, options.alpn.as_slice()) {
-        Result.Ok(v) => v, Result.Err(e) => return Result.Err(IssueError.Ticket(e)),
-    };
+    let plaintext = ServerTicketPlaintext.new(suite, resumption_master.as_slice(), ticket_nonce.as_slice(),
+        options.lifetime_seconds, ticket_age_add, options.max_early_data_size, issued_unix, options.alpn.as_slice())
+        .map_err(|e| IssueError.Ticket(e))?;
+    let ticket = issue_ticket(stek, &plaintext).map_err(|e| IssueError.Ticket(e))?;
     let nst = NewSessionTicket.issued(options.lifetime_seconds, ticket_age_add, ticket_nonce,
                                       ticket, options.max_early_data_size);
     Result.Ok(HandshakeMessage.NewSessionTicketMsg(nst))

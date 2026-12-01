@@ -6,13 +6,12 @@
 // @expected-exit: 0
 
 // RFC 8446 §4.2.11 server-side PSK resumption — `ResumeVerifyError`
-// enumerates the seven distinguishable failure modes the server can
+// enumerates the six distinguishable failure modes the server can
 // report while processing a ClientHello `pre_shared_key` extension:
 //
 //   * NoAcceptableIdentity       — none of the offered identities matched
 //   * TicketDecryptFailure(TE)   — STEK decrypt produced TicketError
 //   * TicketExpired              — ticket.lifetime elapsed
-//   * AgeOutOfWindow             — obfuscated_age outside anti-replay window
 //   * BinderMismatch             — HMAC over truncated CH didn't match
 //   * KdfFailure(HkdfError)      — HKDF-Expand-Label underflow
 //   * CipherSuiteMismatch        — ticket's suite != ClientHello's proposed
@@ -20,7 +19,8 @@
 mount core.*;
 mount core.net.tls13.handshake.resume_verify.{ResumeVerifyError};
 mount core.net.tls13.handshake.resumption.{TicketError};
-mount core.security.kdf.hkdf.{HkdfError};
+mount core.security.kdf.hkdf.{HkdfError, hkdf_expand_sha256};
+mount core.collections.list.List;
 
 fn no_acceptable_identity_is_a_unit_variant() {
     let e = ResumeVerifyError.NoAcceptableIdentity;
@@ -43,47 +43,50 @@ fn ticket_decrypt_failure_wraps_ticket_error() {
     }
 }
 
+fn kdf_error() -> HkdfError {
+    let prk: List<Byte> = [];
+    let mut out: List<Byte> = [];
+    match hkdf_expand_sha256(prk.as_slice(), prk.as_slice(), 1, &mut out) {
+        Result.Err(error) => error,
+        Result.Ok(_) => panic("HKDF accepted an empty PRK"),
+    }
+}
+
 fn kdf_failure_wraps_hkdf_error() {
-    let e = ResumeVerifyError.KdfFailure(HkdfError.OutputTooLong { requested: 64, limit: 32 });
-    match e {
-        ResumeVerifyError.KdfFailure(inner) => {
-            match inner {
-                HkdfError.OutputTooLong { requested: _, limit: _ } => {},
-                _ => panic("expected OutputTooLong"),
-            }
-        },
+    let cause = kdf_error();
+    let wrapped = ResumeVerifyError.KdfFailure(cause);
+    match wrapped {
+        ResumeVerifyError.KdfFailure(inner) => assert(inner == kdf_error()),
         _ => panic("expected KdfFailure"),
     }
 }
 
 fn all_variants_constructible_and_distinct() {
-    let errs: [ResumeVerifyError; 7] = [
+    let errs: [ResumeVerifyError; 6] = [
         ResumeVerifyError.NoAcceptableIdentity,
         ResumeVerifyError.TicketDecryptFailure(TicketError.SealFailure),
         ResumeVerifyError.TicketExpired,
-        ResumeVerifyError.AgeOutOfWindow,
         ResumeVerifyError.BinderMismatch,
-        ResumeVerifyError.KdfFailure(HkdfError.OutputTooLong { requested: 64, limit: 32 }),
+        ResumeVerifyError.KdfFailure(kdf_error()),
         ResumeVerifyError.CipherSuiteMismatch,
     ];
-    let mut tags: [Int; 7] = [0; 7];
+    let mut tags: [Int; 6] = [0; 6];
     let mut i: Int = 0;
-    while i < 7 {
+    while i < 6 {
         tags[i] = match errs[i] {
             ResumeVerifyError.NoAcceptableIdentity        => 1,
             ResumeVerifyError.TicketDecryptFailure(_)     => 2,
             ResumeVerifyError.TicketExpired               => 3,
-            ResumeVerifyError.AgeOutOfWindow              => 4,
-            ResumeVerifyError.BinderMismatch              => 5,
-            ResumeVerifyError.KdfFailure(_)               => 6,
-            ResumeVerifyError.CipherSuiteMismatch         => 7,
+            ResumeVerifyError.BinderMismatch              => 4,
+            ResumeVerifyError.KdfFailure(_)               => 5,
+            ResumeVerifyError.CipherSuiteMismatch         => 6,
         };
         i = i + 1;
     }
     let mut j: Int = 0;
-    while j < 7 {
+    while j < 6 {
         let mut k: Int = j + 1;
-        while k < 7 {
+        while k < 6 {
             assert(tags[j] != tags[k]);
             k = k + 1;
         }

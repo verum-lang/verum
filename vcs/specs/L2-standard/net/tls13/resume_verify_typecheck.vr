@@ -5,15 +5,14 @@
 // @timeout: 10000
 
 mount core.net.tls13.handshake.{
-    ResumedSession, ResumeVerifyError,
+    ResumeVerifyError,
     OfferedPsks,
-    SessionTicketKey, ServerTicketPlaintext,
+    SessionTicketKey,
     IssueOptions, issue_post_handshake_ticket,
     verify_offered_psks, DEFAULT_FRESHNESS_WINDOW_MS,
 };
 mount core.net.tls13.cipher_suite.{CipherSuite};
 mount core.net.tls13.keyschedule.schedule.{SecretBytes};
-mount core.time.instant.{Instant};
 mount core.collections.list.{List};
 
 fn check_server_resume_flow(offered: &OfferedPsks) -> Result<(), ResumeVerifyError> {
@@ -31,7 +30,7 @@ fn check_server_resume_flow(offered: &OfferedPsks) -> Result<(), ResumeVerifyErr
     let truncated_ch_hash: [Byte; 32] = [0_u8; 32];
     let _ = verify_offered_psks(
         &stek, offered, CipherSuite.TlsAes128GcmSha256,
-        &truncated_ch_hash, 1_700_000_000_u64, Instant.now(),
+        &truncated_ch_hash[..], 1_700_000_000_u64,
     );
     Ok(())
 }

@@ -71,6 +71,8 @@ mount core.net.tls13.keyschedule.hkdf_label.{hkdf_expand_label};
 mount core.net.tls13.keyschedule.derive_secret.{LABEL_RESUMPTION};
 mount core.net.tls13.keyschedule.schedule.{MasterSecret, SecretBytes};
 mount core.net.tls13.handshake.messages.{NewSessionTicket};
+mount core.net.tls13.handshake.codec.{put_u32, put_u16, put_opaque_u8, put_opaque_u16, Tls13HandshakeReader, CodecError};
+mount core.net.tls13.handshake.psk.{PskIdentity, obfuscated_ticket_age};
 mount core.net.tls13.handshake.extension.{Extension, EarlyDataIndication};
 
 // =============================================================================
@@ -102,35 +104,32 @@ public type ClientSession is {
 implement ClientSession {
     /// Is the ticket still valid given current time?
     public fn is_fresh(&self, now: Instant) -> Bool {
-        let elapsed = now.duration_since(self.created_at.clone())
-            .unwrap_or_else(|| Duration.from_secs(0));
-        elapsed.as_secs() <= (self.ticket_lifetime_sec as Int)
+        if self.ticket_lifetime_sec == 0_u32 || self.ticket_lifetime_sec > MAX_TICKET_LIFETIME { return false; }
+        match now.duration_since(self.created_at.clone()) {
+            Maybe.Some(elapsed) => elapsed.as_nanos() <= (self.ticket_lifetime_sec as Int) * 1_000_000_000,
+            Maybe.None => false,
+        }
     }
 
-    /// Elapsed-since-issue in milliseconds, bounded to u32.
+    /// Elapsed milliseconds plus the ticket age mask, modulo 2^32.
     public fn obfuscated_age(&self, now: Instant) -> UInt32 {
         let elapsed = now.duration_since(self.created_at.clone())
             .unwrap_or_else(|| Duration.from_secs(0));
         let ms = elapsed.as_millis() as UInt64;
-        ((ms as UInt32)) + self.ticket_age_add
+        obfuscated_ticket_age(ms, self.ticket_age_add)
+    }
+
+    /// Prepare this session's opaque ticket and current age for the PSK offer.
+    public fn offer_identity(&self, now: Instant) -> Result<PskIdentity, TicketError> {
+        if !self.is_fresh(now.clone()) { return Result.Err(TicketError.Expired); }
+        PskIdentity.new(self.ticket.clone(), self.obfuscated_age(now)).map_err(|_| TicketError.MalformedTicket)
     }
 
     /// Derive the resumption PSK per RFC 8446 §4.6.1 formula:
     ///  PSK = HKDF-Expand-Label(resumption_master,
     ///  "resumption", ticket_nonce, Hash.length)
     public fn derive_psk(&self) -> Result<List<Byte>, HkdfError> {
-        let hash = self.cipher_suite.hash_kind();
-        let out_len = match hash {
-            HashKind.Sha256 => 32,
-            HashKind.Sha384 => 48,
-        };
-        hkdf_expand_label(
-            hash,
-            self.resumption_secret.as_slice(),
-            &LABEL_RESUMPTION,
-            self.ticket_nonce.as_slice(),
-            out_len,
-        )
+        resumption_psk(&self.cipher_suite, self.resumption_secret.as_slice(), self.ticket_nonce.as_slice())
     }
 }
 
@@ -167,6 +166,16 @@ implement SessionTicketKey {
 // ServerTicketPlaintext — what the server encrypts into the ticket blob
 // =============================================================================
 
+const MAX_TICKET_LIFETIME: UInt32 = 604_800_u32;
+
+type TicketAgePolicy is { lifetime_seconds: UInt32, age_add: UInt32 };
+
+fn resumption_psk(suite: &CipherSuite, master: &[Byte], nonce: &[Byte]) -> Result<List<Byte>, HkdfError> {
+    let hash = suite.hash_kind();
+    let length = hash.output_len();
+    hkdf_expand_label(hash, master, &LABEL_RESUMPTION[..], nonce, length)
+}
+
 /// The decrypted plaintext a ticket holds. Written/read by the
 /// server only; clients treat tickets as opaque blobs.
 public type ServerTicketPlaintext is {
@@ -184,9 +193,49 @@ public type ServerTicketPlaintext is {
     ticket_nonce:        List<Byte>,
     max_early_data_size: UInt32,
     issued_at_unix:      UInt64,
+    age_policy:          Maybe<TicketAgePolicy>,
     /// Selected ALPN at issue time — stored so resumed handshakes
     /// can enforce the same ALPN without a full round-trip.
     alpn:                List<Byte>,
+}
+
+implement ServerTicketPlaintext {
+    public fn new(suite: CipherSuite, master: &[Byte], nonce: &[Byte], lifetime_seconds: UInt32,
+                  age_add: UInt32, max_early: UInt32, issued_unix: UInt64, alpn: &[Byte])
+        -> Result<ServerTicketPlaintext, TicketError> {
+        if master.len() != suite.hash_kind().output_len() || nonce.len() > 255 ||
+           alpn.len() > 255 || lifetime_seconds > MAX_TICKET_LIFETIME {
+            return Result.Err(TicketError.MalformedTicket);
+        }
+        Result.Ok(ServerTicketPlaintext {
+            cipher_suite: suite, resumption_secret: List<Byte>.from_slice(master),
+            ticket_nonce: List<Byte>.from_slice(nonce), max_early_data_size: max_early,
+            issued_at_unix: issued_unix, age_policy: Maybe.Some(TicketAgePolicy { lifetime_seconds, age_add }),
+            alpn: List<Byte>.from_slice(alpn),
+        })
+    }
+
+    pub(in core.net.tls13.handshake) fn matches_suite(&self, suite: &CipherSuite) -> Bool {
+        self.cipher_suite.to_u16() == suite.to_u16()
+    }
+
+    pub(in core.net.tls13.handshake) fn derive_psk(&self) -> Result<List<Byte>, HkdfError> {
+        resumption_psk(&self.cipher_suite, self.resumption_secret.as_slice(), self.ticket_nonce.as_slice())
+    }
+
+    pub(in core.net.tls13.handshake) fn application_protocol(&self) -> &[Byte] { self.alpn.as_slice() }
+
+    pub(in core.net.tls13.handshake) fn early_budget(&self, reported: UInt32, now_unix: UInt64,
+                                                    tolerance_ms: UInt64) -> Maybe<UInt32> {
+        let policy = match &self.age_policy { Maybe.Some(age) => age, Maybe.None => return Maybe.None };
+        if now_unix < self.issued_at_unix || policy.lifetime_seconds == 0_u32 { return Maybe.None; }
+        let elapsed = now_unix - self.issued_at_unix;
+        if elapsed > (policy.lifetime_seconds as UInt64) { return Maybe.None; }
+        let elapsed_ms = elapsed * 1000_u64;
+        let client_ms = reported.wrapping_sub(policy.age_add) as UInt64;
+        let skew = if client_ms >= elapsed_ms { client_ms - elapsed_ms } else { elapsed_ms - client_ms };
+        Maybe.Some(if skew <= tolerance_ms { self.max_early_data_size } else { 0_u32 })
+    }
 }
 
 // =============================================================================
@@ -263,23 +312,11 @@ implement PartialEq for TicketError {
 
 implement Eq for TicketError {}
 
-pub(in core.net.tls13.handshake) fn seal_session_ticket(key: &SessionTicketKey, suite: CipherSuite,
-                                                       master: &[Byte], nonce: &[Byte], max_early: UInt32,
-                                                       issued_unix: UInt64, alpn: &[Byte])
-    -> Result<List<Byte>, TicketError> {
-    let plain = ServerTicketPlaintext {
-        cipher_suite: suite, resumption_secret: List<Byte>.from_slice(master),
-        ticket_nonce: List<Byte>.from_slice(nonce), max_early_data_size: max_early,
-        issued_at_unix: issued_unix, alpn: List<Byte>.from_slice(alpn),
-    };
-    issue_ticket(key, &plain)
-}
-
 public fn issue_ticket(
     stek: &SessionTicketKey,
     plaintext: &ServerTicketPlaintext,
 ) -> Result<List<Byte>, TicketError> {
-    let pt = encode_plaintext(plaintext);
+    let pt = encode_plaintext(plaintext).map_err(|_| TicketError.MalformedTicket)?;
 
     // Fresh 12-byte nonce per ticket.
     let mut nonce: [Byte; 12] = [0_u8; 12];
@@ -290,7 +327,7 @@ public fn issue_ticket(
     aes128_gcm_seal(
         &stek.key,
         &nonce,
-        &stek.key_id,     // AAD
+        &stek.key_id[..],     // AAD
         pt.as_slice(),
         &mut sealed,
     ).map_err(|_| TicketError.SealFailure)?;
@@ -328,7 +365,7 @@ public fn decrypt_ticket(
     ct.extend_from_slice(&wire[ct_start..]);
 
     let mut pt: List<Byte> = [];
-    aes128_gcm_open(&stek.key, &nonce, &stek.key_id, ct.as_slice(), &mut pt)
+    aes128_gcm_open(&stek.key, &nonce, &stek.key_id[..], ct.as_slice(), &mut pt)
         .map_err(|_| TicketError.OpenFailure)?;
 
     decode_plaintext(pt.as_slice())
@@ -339,117 +376,57 @@ public fn decrypt_ticket(
 // =============================================================================
 //
 
-//  version u8 (always 2)
-//  cipher_suite u16
-//  resumption_len u16
-//  resumption_secret bytes
-//  nonce_len u8
-//  ticket_nonce bytes (NEW at v2 — see §4.6.1 correctness)
-//  max_early_data_size u32
-//  issued_at_unix u64
-//  alpn_len u8
-//  alpn bytes
-//
-
-// The wire-format version was bumped 1 → 2 when the `ticket_nonce`
-// field was added. Decoder accepts v1 tickets (empty nonce) for
-// backward compatibility during rollout but will not resume a v1
-// ticket correctly — affected clients must re-issue tickets after
-// a server upgrade.
-//
-
+//  v3 authenticates the ticket lifetime and random age mask alongside the
+//  original secret, nonce, early-data limit, issue time and ALPN. The older
+//  v1/v2 envelopes still decode. They carry no authenticated lifetime and
+//  cannot authorize a resumed session.
 // =============================================================================
 
-fn encode_plaintext(pt: &ServerTicketPlaintext) -> List<Byte> {
-    let mut out: List<Byte> = [];
-    out.push(2_u8);    // version — bumped when ticket_nonce was added.
-    let cs_u16 = pt.cipher_suite.to_u16();
-    out.push(((cs_u16 >> 8) & 0xFF_u16) as Byte);
-    out.push((cs_u16 & 0xFF_u16) as Byte);
-    let rs_len = pt.resumption_secret.len() as UInt16;
-    out.push(((rs_len >> 8) & 0xFF_u16) as Byte);
-    out.push((rs_len & 0xFF_u16) as Byte);
-    out.extend_from_slice(pt.resumption_secret.as_slice());
-    // ticket_nonce (u8 length prefix — RFC 8446 allows up to 255 bytes).
-    out.push(pt.ticket_nonce.len() as Byte);
-    out.extend_from_slice(pt.ticket_nonce.as_slice());
-    let m = pt.max_early_data_size;
-    out.push(((m >> 24) & 0xFF_u32) as Byte);
-    out.push(((m >> 16) & 0xFF_u32) as Byte);
-    out.push(((m >>  8) & 0xFF_u32) as Byte);
-    out.push((m & 0xFF_u32) as Byte);
-    let t = pt.issued_at_unix;
-    out.push(((t >> 56) & 0xFF_u64) as Byte);
-    out.push(((t >> 48) & 0xFF_u64) as Byte);
-    out.push(((t >> 40) & 0xFF_u64) as Byte);
-    out.push(((t >> 32) & 0xFF_u64) as Byte);
-    out.push(((t >> 24) & 0xFF_u64) as Byte);
-    out.push(((t >> 16) & 0xFF_u64) as Byte);
-    out.push(((t >>  8) & 0xFF_u64) as Byte);
-    out.push((t & 0xFF_u64) as Byte);
-    out.push(pt.alpn.len() as Byte);
-    out.extend_from_slice(pt.alpn.as_slice());
-    out
+fn encode_plaintext(pt: &ServerTicketPlaintext) -> Result<List<Byte>, CodecError> {
+    let policy = match &pt.age_policy {
+        Maybe.Some(age) => age,
+        Maybe.None => return Result.Err(CodecError.InvalidValue("ticket has no age policy")),
+    };
+    let mut out: List<Byte> = [3_u8];
+    put_u16(&mut out, pt.cipher_suite.to_u16());
+    put_opaque_u16(&mut out, pt.resumption_secret.as_slice())?;
+    put_opaque_u8(&mut out, pt.ticket_nonce.as_slice())?;
+    put_u32(&mut out, pt.max_early_data_size);
+    put_u32(&mut out, (pt.issued_at_unix >> 32) as UInt32);
+    put_u32(&mut out, pt.issued_at_unix as UInt32);
+    put_opaque_u8(&mut out, pt.alpn.as_slice())?;
+    put_u32(&mut out, policy.lifetime_seconds);
+    put_u32(&mut out, policy.age_add);
+    Result.Ok(out)
 }
 
 fn decode_plaintext(buf: &[Byte]) -> Result<ServerTicketPlaintext, TicketError> {
-    // v1: no ticket_nonce (legacy); v2: ticket_nonce as u8-prefixed blob.
-    // Minimum v1 size = 1 ver + 2 suite + 2 rslen + 0 rs + 4 early + 8 unix + 1 alpn-len.
-    if buf.len() < 16 { return Result.Err(TicketError.MalformedTicket); }
-    let version = buf[0];
-    if version != 1_u8 && version != 2_u8 { return Result.Err(TicketError.MalformedTicket); }
-    let cs_u16: UInt16 = ((buf[1] as UInt16) << 8) | (buf[2] as UInt16);
-    let cipher = CipherSuite.from_u16(cs_u16);
-    let rs_len: Int = (((buf[3] as UInt16) << 8) | (buf[4] as UInt16)) as Int;
-    let rs_end = 5 + rs_len;
-    if rs_end > buf.len() { return Result.Err(TicketError.MalformedTicket); }
-    let mut rs: List<Byte> = List.with_capacity(rs_len);
-    rs.extend_from_slice(&buf[5..rs_end]);
+    read_plaintext(buf).map_err(|_| TicketError.MalformedTicket)
+}
 
-    // Version-gated ticket_nonce (v2 only).
-    let mut ticket_nonce: List<Byte> = [];
-    let mut post_nonce = rs_end;
-    if version >= 2_u8 {
-        if rs_end >= buf.len() { return Result.Err(TicketError.MalformedTicket); }
-        let n_len = buf[rs_end] as Int;
-        let n_end = rs_end + 1 + n_len;
-        if n_end > buf.len() { return Result.Err(TicketError.MalformedTicket); }
-        ticket_nonce = List.with_capacity(n_len);
-        ticket_nonce.extend_from_slice(&buf[rs_end + 1..n_end]);
-        post_nonce = n_end;
-    }
-
-    if post_nonce + 4 + 8 + 1 > buf.len() { return Result.Err(TicketError.MalformedTicket); }
-    let m: UInt32 =
-          ((buf[post_nonce] as UInt32) << 24)
-        | ((buf[post_nonce + 1] as UInt32) << 16)
-        | ((buf[post_nonce + 2] as UInt32) <<  8)
-        |  (buf[post_nonce + 3] as UInt32);
-    let t_base = post_nonce + 4;
-    let t: UInt64 =
-          ((buf[t_base] as UInt64) << 56)
-        | ((buf[t_base + 1] as UInt64) << 48)
-        | ((buf[t_base + 2] as UInt64) << 40)
-        | ((buf[t_base + 3] as UInt64) << 32)
-        | ((buf[t_base + 4] as UInt64) << 24)
-        | ((buf[t_base + 5] as UInt64) << 16)
-        | ((buf[t_base + 6] as UInt64) <<  8)
-        |  (buf[t_base + 7] as UInt64);
-    let alpn_base = t_base + 8;
-    let alpn_len = buf[alpn_base] as Int;
-    let alpn_end = alpn_base + 1 + alpn_len;
-    if alpn_end > buf.len() { return Result.Err(TicketError.MalformedTicket); }
-    let mut alpn: List<Byte> = List.with_capacity(alpn_len);
-    alpn.extend_from_slice(&buf[alpn_base + 1..alpn_end]);
-
-    Result.Ok(ServerTicketPlaintext {
-        cipher_suite:        cipher,
-        resumption_secret:   rs,
-        ticket_nonce:        ticket_nonce,
-        max_early_data_size: m,
-        issued_at_unix:      t,
-        alpn:                alpn,
-    })
+fn read_plaintext(buf: &[Byte]) -> Result<ServerTicketPlaintext, CodecError> {
+    let mut src = Tls13HandshakeReader.new(buf);
+    let version = src.take_u8()?;
+    if version < 1_u8 || version > 3_u8 { return Result.Err(CodecError.InvalidValue("ticket version")); }
+    let suite = CipherSuite.from_u16(src.take_u16()?);
+    let master = src.take_vec_u16()?;
+    let nonce: List<Byte> = if version >= 2_u8 { src.take_vec_u8()? } else { [] };
+    let max_early = src.take_u32()?;
+    let high = src.take_u32()?;
+    let low = src.take_u32()?;
+    let issued_at_unix = ((high as UInt64) << 32) | (low as UInt64);
+    let alpn = src.take_vec_u8()?;
+    let age_policy = if version == 3_u8 {
+        let lifetime_seconds = src.take_u32()?;
+        if lifetime_seconds > MAX_TICKET_LIFETIME || master.len() != suite.hash_kind().output_len() {
+            return Result.Err(CodecError.InvalidValue("invalid ticket parameters"));
+        }
+        let age_add = src.take_u32()?;
+        Maybe.Some(TicketAgePolicy { lifetime_seconds, age_add })
+    } else { Maybe.None };
+    if !src.is_at_end() { return Result.Err(CodecError.InvalidValue("trailing bytes in ticket")); }
+    Result.Ok(ServerTicketPlaintext { cipher_suite: suite, resumption_secret: master, ticket_nonce: nonce,
+        max_early_data_size: max_early, issued_at_unix, age_policy, alpn })
 }
 
 // =============================================================================

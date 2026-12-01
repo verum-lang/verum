@@ -83,6 +83,9 @@ public type OfferedPsks is {
 };
 
 implement PskIdentity {
+    pub(in core.net.tls13.handshake) fn ticket_bytes(&self) -> &[Byte] { self.identity.as_slice() }
+    pub(in core.net.tls13.handshake) fn offered_age(&self) -> UInt32 { self.obfuscated_age }
+
     public fn new(identity: List<Byte>, obfuscated_age: UInt32) -> Result<PskIdentity, CodecError> {
         if identity.len() == 0 { return Result.Err(CodecError.InvalidValue("empty PSK identity")); }
         if identity.len() > 65535 { return Result.Err(CodecError.Overflow); }
@@ -91,6 +94,10 @@ implement PskIdentity {
 }
 
 implement OfferedPsks {
+    pub(in core.net.tls13.handshake) fn offered_pairs(&self) -> (&[PskIdentity], &[List<Byte>]) {
+        (self.identities.as_slice(), self.binders.as_slice())
+    }
+
     /// Identities and binders occupy corresponding positions on the wire.
     public fn new(identities: List<PskIdentity>, binders: List<List<Byte>>) -> Result<OfferedPsks, CodecError> {
         if identities.len() == 0 || identities.len() != binders.len() {
@@ -254,5 +261,5 @@ fn constant_time_eq(a: &[Byte], b: &[Byte]) -> Bool {
 /// Compute the obfuscated_ticket_age per RFC 8446 §4.2.11.1:
 ///  obfuscated_age = (elapsed_millis + ticket_age_add) mod 2^32
 public fn obfuscated_ticket_age(elapsed_ms: UInt64, ticket_age_add: UInt32) -> UInt32 {
-    (elapsed_ms as UInt32) + ticket_age_add
+    (elapsed_ms as UInt32).wrapping_add(ticket_age_add)
 }
