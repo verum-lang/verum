@@ -1,0 +1,82 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+module webauthn_ceremonies;
+
+mount core.collections.{List, Set};
+mount core.security.webauthn.{AuthenticatorAttestationResponse, AuthenticatorAssertionResponse,
+    RegistrationOptions, ExpectedContext, AuthenticationOptions, ExpectedAuthContext,
+    PubKeyCredParam, CredentialDescriptor, RpEntity, UserEntity, AttestationConveyance,
+    UserVerificationRequirement, VerifiedCredential, WebAuthnError, verify_registration, verify_authentication};
+
+fn challenge() -> List<Byte> {
+    [0_u8, 1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 12_u8, 13_u8, 14_u8, 15_u8]
+}
+
+fn registration(algorithms: List<PubKeyCredParam>) -> Result<VerifiedCredential, WebAuthnError> {
+    let json: Text = "{\"type\":\"webauthn.create\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODw\",\"origin\":\"https://rp.example\"}";
+    // CTAP2 "none" attestation containing a COSE Ed25519 public key and counter 7.
+    let packet: List<Byte> = [
+        0xA3_u8, 0x63_u8, 0x66_u8, 0x6D_u8, 0x74_u8, 0x64_u8, 0x6E_u8, 0x6F_u8, 0x6E_u8, 0x65_u8, 0x68_u8, 0x61_u8,
+        0x75_u8, 0x74_u8, 0x68_u8, 0x44_u8, 0x61_u8, 0x74_u8, 0x61_u8, 0x58_u8, 0x63_u8, 0x14_u8, 0xB3_u8, 0x6C_u8,
+        0xD6_u8, 0x75_u8, 0x8A_u8, 0x6A_u8, 0xC4_u8, 0x12_u8, 0x6A_u8, 0x65_u8, 0xFB_u8, 0x82_u8, 0xFD_u8, 0x4F_u8,
+        0xB9_u8, 0x60_u8, 0x09_u8, 0x9B_u8, 0x44_u8, 0x2D_u8, 0x8E_u8, 0xF2_u8, 0x9C_u8, 0x9E_u8, 0x0B_u8, 0xBE_u8,
+        0xF1_u8, 0x31_u8, 0xD4_u8, 0xA8_u8, 0x60_u8, 0x45_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x07_u8, 0x00_u8, 0x00_u8,
+        0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+        0x00_u8, 0x00_u8, 0x00_u8, 0x02_u8, 0xAB_u8, 0xCD_u8, 0xA4_u8, 0x01_u8, 0x01_u8, 0x03_u8, 0x27_u8, 0x20_u8,
+        0x06_u8, 0x21_u8, 0x58_u8, 0x20_u8, 0x03_u8, 0xA1_u8, 0x07_u8, 0xBF_u8, 0xF3_u8, 0xCE_u8, 0x10_u8, 0xBE_u8,
+        0x1D_u8, 0x70_u8, 0xDD_u8, 0x18_u8, 0xE7_u8, 0x4B_u8, 0xC0_u8, 0x99_u8, 0x67_u8, 0xE4_u8, 0xD6_u8, 0x30_u8,
+        0x9B_u8, 0xA5_u8, 0x0D_u8, 0x5F_u8, 0x1D_u8, 0xDC_u8, 0x86_u8, 0x64_u8, 0x12_u8, 0x55_u8, 0x31_u8, 0xB8_u8,
+        0x67_u8, 0x61_u8, 0x74_u8, 0x74_u8, 0x53_u8, 0x74_u8, 0x6D_u8, 0x74_u8, 0xA0_u8,
+    ];
+    let response = AuthenticatorAttestationResponse {
+        client_data_json: List.from_slice(json.as_bytes()), attestation_object: packet, transports: [],
+    };
+    let options = RegistrationOptions {
+        challenge: challenge(), rp: RpEntity { id: "rp.example", name: "Test RP" },
+        user: UserEntity { id: [9_u8], name: "test", display_name: "Test User" },
+        pub_key_cred_params: algorithms, exclude_credentials: [],
+        user_verification: UserVerificationRequirement.Required,
+        attestation_conveyance: AttestationConveyance.NoneConveyance,
+    };
+    let context = ExpectedContext { origins: ["https://rp.example"], rp_id: "rp.example", allowed_aaguids: Set.new() };
+    verify_registration(&response, &options, &context)
+}
+
+fn probe_algorithm_offer() -> Int {
+    if registration([]) is Result.Err(WebAuthnError.UnsupportedAlgorithm(_)) { 1 } else { 0 }
+}
+
+fn probe_registration_and_assertion_rejections() -> Int {
+    let stored = match registration([PubKeyCredParam.public_key(-8)]) {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    let json: Text = "{\"type\":\"webauthn.get\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODw\",\"origin\":\"https://rp.example\"}";
+    let auth: List<Byte> = [
+        0x14_u8, 0xB3_u8, 0x6C_u8, 0xD6_u8, 0x75_u8, 0x8A_u8, 0x6A_u8, 0xC4_u8, 0x12_u8, 0x6A_u8, 0x65_u8, 0xFB_u8,
+        0x82_u8, 0xFD_u8, 0x4F_u8, 0xB9_u8, 0x60_u8, 0x09_u8, 0x9B_u8, 0x44_u8, 0x2D_u8, 0x8E_u8, 0xF2_u8, 0x9C_u8,
+        0x9E_u8, 0x0B_u8, 0xBE_u8, 0xF1_u8, 0x31_u8, 0xD4_u8, 0xA8_u8, 0x60_u8, 0x05_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+        0x08_u8,
+    ];
+    let response = AuthenticatorAssertionResponse {
+        client_data_json: List.from_slice(json.as_bytes()), authenticator_data: auth,
+        signature: [], user_handle: Maybe.Some([9_u8]),
+    };
+    let mut options = AuthenticationOptions {
+        challenge: challenge(), rp_id: "rp.example",
+        allow_credentials: [CredentialDescriptor.public_key([0xAB_u8, 0xCD_u8], [])],
+        user_verification: UserVerificationRequirement.Required,
+    };
+    let context = ExpectedAuthContext { origins: ["https://rp.example"] };
+    if !(verify_authentication(&response, &options, &context, &stored) is Result.Err(WebAuthnError.InvalidSignature)) {
+        return 0;
+    }
+    options.rp_id = "other.example";
+    if verify_authentication(&response, &options, &context, &stored) is Result.Err(WebAuthnError.RpIdHashMismatch) { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_algorithm_offer() == 1 && probe_registration_and_assertion_rejections() == 1 { 0 } else { 1 }
+}
