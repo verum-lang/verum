@@ -31,7 +31,7 @@ public type State<S, A> is {
 /// `pure : A -> State<S, A>` — return a value without modifying the
 /// state.
 public fn state_unit<S, A: Clone>(a: A) -> State<S, A> {
-    State { run: |s: S| -> (A, S) { (a.clone(), s) } }
+    State { run: move |s: S| -> (A, S) { (a.clone(), s) } }
 }
 
 /// `get : State<S, S>` — read the current state, leaving it unchanged.
@@ -42,14 +42,14 @@ public fn state_get<S: Clone>() -> State<S, S> {
 /// `put : S -> State<S, ()>` — replace the state with a new value;
 /// return unit.
 public fn state_put<S: Clone>(new_state: S) -> State<S, ()> {
-    State { run: |_old: S| -> ((), S) { ((), new_state.clone()) } }
+    State { run: move |_old: S| -> ((), S) { ((), new_state.clone()) } }
 }
 
 /// `modify : (S -> S) -> State<S, ()>` — apply a transformation to
 /// the state in place. Standard combinator (Hudak-Peyton Jones-
 /// Wadler 1992).
 public fn state_modify<S>(f: fn(S) -> S) -> State<S, ()> {
-    State { run: |s: S| -> ((), S) { ((), f(s)) } }
+    State { run: move |s: S| -> ((), S) { ((), f(s)) } }
 }
 
 /// `bind : State<S, A> -> (A -> State<S, B>) -> State<S, B>` —
@@ -59,7 +59,7 @@ public fn state_bind<S, A, B>(
     f: fn(A) -> State<S, B>,
 ) -> State<S, B> {
     State {
-        run: |s: S| -> (B, S) {
+        run: move |s: S| -> (B, S) {
             let (a, s1) = (m.run)(s);
             let inner: State<S, B> = f(a);
             (inner.run)(s1)
@@ -72,7 +72,7 @@ public fn state_bind<S, A, B>(
 /// state and output value preserved.
 public fn state_strength<S, A: Clone, B>(a: A, mb: State<S, B>) -> State<S, (A, B)> {
     State {
-        run: |s: S| -> ((A, B), S) {
+        run: move |s: S| -> ((A, B), S) {
             let (b, s1) = (mb.run)(s);
             ((a.clone(), b), s1)
         },

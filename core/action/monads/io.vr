@@ -54,7 +54,7 @@ public type Io<A> is {
 /// The unit of the monad. Calling `io_run(io_unit(a))` performs
 /// no side effect and returns `a`.
 public fn io_unit<A: Clone>(a: A) -> Io<A> {
-    Io { thunk: || -> A { a.clone() } }
+    Io { thunk: move || -> A { a.clone() } }
 }
 
 /// `bind : Io<A> -> (A -> Io<B>) -> Io<B>` — sequence two effects.
@@ -65,7 +65,7 @@ public fn io_unit<A: Clone>(a: A) -> Io<A> {
 /// commutativity.
 public fn io_bind<A, B>(m: Io<A>, f: fn(A) -> Io<B>) -> Io<B> {
     Io {
-        thunk: || -> B {
+        thunk: move || -> B {
             let a: A = (m.thunk)();
             let inner: Io<B> = f(a);
             (inner.thunk)()
@@ -78,7 +78,7 @@ public fn io_bind<A, B>(m: Io<A>, f: fn(A) -> Io<B>) -> Io<B> {
 /// and pairs the result with `a`.
 public fn io_strength<A: Clone, B>(a: A, mb: Io<B>) -> Io<(A, B)> {
     Io {
-        thunk: || -> (A, B) {
+        thunk: move || -> (A, B) {
             let b: B = (mb.thunk)();
             (a.clone(), b)
         },
@@ -91,7 +91,7 @@ public fn io_strength<A: Clone, B>(a: A, mb: Io<B>) -> Io<(A, B)> {
 /// case where the transformation introduces no new side effects.
 public fn io_map<A, B>(m: Io<A>, f: fn(A) -> B) -> Io<B> {
     Io {
-        thunk: || -> B {
+        thunk: move || -> B {
             let a: A = (m.thunk)();
             f(a)
         },
@@ -108,7 +108,7 @@ public fn io_map<A, B>(m: Io<A>, f: fn(A) -> B) -> Io<B> {
 /// ```
 public fn io_then<A, B>(m: Io<A>, n: Io<B>) -> Io<B> {
     Io {
-        thunk: || -> B {
+        thunk: move || -> B {
             let _ignored: A = (m.thunk)();
             (n.thunk)()
         },
@@ -128,7 +128,7 @@ public fn io_then<A, B>(m: Io<A>, n: Io<B>) -> Io<B> {
 /// ```
 public fn io_defer<A>(producer: fn() -> Io<A>) -> Io<A> {
     Io {
-        thunk: || -> A {
+        thunk: move || -> A {
             let inner: Io<A> = producer();
             (inner.thunk)()
         },

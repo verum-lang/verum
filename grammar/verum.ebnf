@@ -2081,7 +2081,7 @@ for_await_loop  = 'for' , 'await' , pattern , 'in' , expression
 
 loop_annotation = 'invariant' , expression | 'decreases' , expression ;
 
-closure_expr    = [ 'async' ] , closure_params , [ '->' , type_expr ] , expression ;
+closure_expr    = [ 'async' ] , [ 'move' ] , closure_params , [ '->' , type_expr ] , expression ;
 closure_params  = '|' , [ param_list_lambda ] , '|' ;
 
 async_expr      = 'async' , block_expr ;
