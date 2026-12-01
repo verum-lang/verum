@@ -85,6 +85,15 @@ implement Oid {
         encode_oid(self.arcs.as_slice())
     }
 
+    public(in core.security.x509) fn dotted(&self) -> Text {
+        let mut text = Text.new();
+        for arc in self.arcs.iter() {
+            if !text.is_empty() { text.push('.'); }
+            text.push_str(&f"{*arc}");
+        }
+        text
+    }
+
     /// Number of arcs in the identifier.
     public fn len(&self) -> Int { self.arcs.len() }
 

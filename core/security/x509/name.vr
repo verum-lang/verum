@@ -250,6 +250,8 @@ implement DistinguishedName {
         self.matches_der(other.raw_der.as_slice())
     }
 
+    public(in core.security.x509) fn is_empty(&self) -> Bool { self.rdns.is_empty() }
+
     public(in core.security.x509) fn encoded_name(&self) -> &[Byte] { self.raw_der.as_slice() }
 
     public(in core.security.x509) fn matches_der(&self, encoded: &[Byte]) -> Bool {
