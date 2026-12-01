@@ -51,25 +51,9 @@ public mount .op.{UpdateOp, UoInsert, UoUpdate, UoDelete};
 public mount core.database.sqlite.native.ext.hooks.{
     CommitDecision, CdAllow, CdAbort, AuthDecision, AdAllow, AdDeny, AdIgnore,
 };
-public mount core.database.sqlite.native.progress.handler.{
-    ProgressDecision, PdContinue, PdInterrupt,
-};
 public mount .dispatcher.{
-    ExtendedHooksEngine, ConnectionHooks,
-    new_extended_engine, new_connection_hooks,
-    UpdateHookCtx, PreUpdateHookCtx, AuthorizerCtx, TraceHookCtx,
-    TraceEventKind, TeStmtPrepared, TeStmtRow, TeStmtClose, TeProfile,
-    fire_commit_hook, fire_rollback_hook,
-    fire_update_hook, fire_pre_update_hook,
+    fire_commit_hook, fire_rollback_hook, fire_update_hook, fire_pre_update_hook,
     fire_authorizer, fire_busy_handler, fire_progress_handler, fire_trace_hook,
-};
-
-// The busy-handler flow uses busy_timeout's canonical BusyDecision
-// (BdRetry(ns)/BdGiveUp); the dispatcher's former duplicate
-// BusyHookDecision (same concept, ms unit) was removed (T0555). Re-export
-// it so eight_hooks_dispatcher can mount it from the hooks_api facade.
-public mount core.database.sqlite.native.busy_timeout.handler.{
-    BusyDecision, BdRetry, BdGiveUp,
 };
 
 public mount .callback_registry.{
@@ -82,7 +66,4 @@ public mount .callback_registry.{
     clear_update_callback, clear_pre_update_callback,
     clear_authorizer_callback, clear_busy_callback,
     clear_progress_callback, clear_trace_callback,
-    invoke_commit, invoke_rollback,
-    invoke_update, invoke_pre_update,
-    invoke_authorizer, invoke_busy, invoke_progress, invoke_trace,
 };

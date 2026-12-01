@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, hooks, type_safety
+// @expected-error: E400
+
+module sqlite_opaque_registration;
+mount core.database.sqlite.native.hooks_api.engine.HooksEngine;
+mount core.database.sqlite.native.hooks_api.dispatcher.fire_commit_hook;
+fn pretend(engine: &mut HooksEngine) { fire_commit_hook(engine); }
+fn main() {}

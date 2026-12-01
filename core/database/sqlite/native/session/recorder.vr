@@ -174,7 +174,7 @@ implement Session {
 // -----------------------------------------------------------------------------
 
 implement UpdateHook for Session {
-    fn on_update(&mut self, op: UpdateOp, _db: &Text, table: &Text, _rowid: Int64) {
+    fn on_update(&mut self, op: UpdateOp, _db: Text, table: Text, _rowid: Int64) {
         // The plain UpdateHook doesn't carry row values; we use
         // the PreUpdateHook for that. This impl exists so the
         // session can be subscribed to either surface — but the

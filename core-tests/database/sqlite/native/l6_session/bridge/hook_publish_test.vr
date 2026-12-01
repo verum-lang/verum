@@ -1,0 +1,57 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: sqlite, vdbe, update_hook
+// @expected-exit: 0
+
+module core.database.sqlite.native.tests.insert_notification;
+mount core.base.result.Result;
+mount core.database.sqlite.native.ext.hooks.{UpdateOp, UpdateHook};
+mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
+mount core.database.sqlite.native.l4_vdbe.program.{CursorKind, program_new};
+mount core.database.sqlite.native.l4_vdbe.interpreter.StepResult;
+mount core.database.sqlite.native.l5_sql.ast.{CreateTableStmt, TableRef};
+mount core.database.sqlite.native.l6_session.connection.{SqliteNativeConnection, open_admin_memory};
+mount core.database.sqlite.native.l6_session.schema_cache.table_meta_from_create;
+mount core.database.sqlite.native.l6_session.statement.prepared_program;
+mount core.database.sqlite.native.l6_session.bridge.{seed_cursors_from_connection, writeback_cursors_to_connection};
+
+static mut ROW_EVENTS: Int = 0;
+type NoteRow is {};
+implement UpdateHook for NoteRow {
+    fn on_update(&mut self, op: UpdateOp, db: Text, table: Text, rowid: Int64) {
+        assert(op is UpdateOp.UoInsert);
+        assert_eq(db, "main");
+        assert_eq(table, "items");
+        assert_eq(rowid, 1_i64);
+        unsafe { ROW_EVENTS = ROW_EVENTS + 1; }
+    }
+}
+
+fn write_row(conn: &mut SqliteNativeConnection) -> Int {
+    unsafe { ROW_EVENTS = 0; }
+    let root = conn.allocate_root_page();
+    let create = CreateTableStmt {
+        if_not_exists: false, temporary: false, table: TableRef { schema: "main", name: "items", alias: "" },
+        columns: [], constraints: [], strict: false, without_rowid: false,
+    };
+    conn.schema_mut().register_table(table_meta_from_create(&create, root, "")).unwrap();
+    conn.registry_mut().set_update_hook(Heap.new(NoteRow {}) as Heap<dyn UpdateHook>);
+    let mut program = program_new("INSERT", 4);
+    program.declare_cursor(CursorKind.CkTable, root, 1);
+    program.emit(Opcode.OpenWrite(0, root, 1));
+    program.emit(Opcode.Integer(9, 1));
+    program.emit(Opcode.NewRowid(0, 2));
+    program.emit(Opcode.Insert(0, 1, 2, 0));
+    program.emit(Opcode.Close(0));
+    program.emit(Opcode.Halt(0, 0));
+    let mut stmt = prepared_program(program);
+    seed_cursors_from_connection(&mut stmt, conn);
+    if !(stmt.step() is StepResult.Done) { return 0; }
+    if unsafe { ROW_EVENTS != 0 } { return 0; }
+    let applied = writeback_cursors_to_connection(stmt, conn).unwrap();
+    writeback_cursors_to_connection(applied, conn).unwrap();
+    if conn.row_count_at(root) == 1 && unsafe { ROW_EVENTS == 1 } { 1 } else { 0 }
+}
+fn probe_published_row() -> Int { write_row(&mut open_admin_memory().unwrap()) }
+fn main() { assert_eq(probe_published_row(), 1); }

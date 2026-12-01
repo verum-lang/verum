@@ -13,7 +13,7 @@ mount base.{Result, Ok, Err, Text, Maybe};
 mount core.database.sqlite.native.hooks_api.{
     HookCallbacks, hook_callbacks_new,
     set_commit_callback, set_busy_callback, set_progress_callback,
-    invoke_commit, invoke_busy, invoke_progress,
+    fire_commit_hook, fire_busy_handler, fire_progress_handler,
 };
 mount core.database.sqlite.native.ext.hooks.{
     CommitHook, BusyHandler, ProgressHandler,
@@ -39,12 +39,12 @@ fn callbacks_new_empty() {
 }
 
 // -----------------------------------------------------------------------------
-// 2. invoke_commit on empty registry returns Allow (default)
+// 2. fire_commit_hook on empty registry returns Allow (default)
 // -----------------------------------------------------------------------------
 
 fn invoke_commit_empty() {
     let mut r = hook_callbacks_new();
-    match invoke_commit(&mut r) {
+    match fire_commit_hook(&mut r) {
         CdAllow => {},
         CdAbort(_) => panic("expected CdAllow on empty registry"),
     }
@@ -67,7 +67,7 @@ fn invoke_commit_aborts() {
     let hook = AlwaysAbort { reason: "audit-veto".clone() };
     set_commit_callback(&mut r, Heap.new(hook));
     assert(r.has_commit());
-    match invoke_commit(&mut r) {
+    match fire_commit_hook(&mut r) {
         CdAbort(reason) => assert(reason == "audit-veto"),
         CdAllow => panic("expected CdAbort from registered hook"),
     }
@@ -82,12 +82,12 @@ fn busy_handler_bounded_retry() {
     let handler = constant_busy(3);
     set_busy_callback(&mut r, Heap.new(handler));
     // Retry counts < max should return true.
-    assert(invoke_busy(&mut r, 0));
-    assert(invoke_busy(&mut r, 1));
-    assert(invoke_busy(&mut r, 2));
+    assert(fire_busy_handler(&mut r, 0));
+    assert(fire_busy_handler(&mut r, 1));
+    assert(fire_busy_handler(&mut r, 2));
     // At max, give up.
-    assert(!invoke_busy(&mut r, 3));
-    assert(!invoke_busy(&mut r, 100));
+    assert(!fire_busy_handler(&mut r, 3));
+    assert(!fire_busy_handler(&mut r, 100));
 }
 
 // -----------------------------------------------------------------------------
@@ -108,10 +108,10 @@ fn progress_interrupts() {
     let handler = InterruptAfterN { count: 0, interrupt_at: 3 };
     set_progress_callback(&mut r, Heap.new(handler));
     // First two ticks return false (continue).
-    assert(!invoke_progress(&mut r));
-    assert(!invoke_progress(&mut r));
+    assert(!fire_progress_handler(&mut r));
+    assert(!fire_progress_handler(&mut r));
     // Third tick interrupts.
-    assert(invoke_progress(&mut r));
+    assert(fire_progress_handler(&mut r));
 }
 
 fn main() {
