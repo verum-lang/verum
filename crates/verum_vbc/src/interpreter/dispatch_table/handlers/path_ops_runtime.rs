@@ -78,43 +78,17 @@ pub(in super::super) fn try_intercept_path_method(
     };
     match bare_method_name {
         "as_path" => {
-            // PathBuf.as_path → returns the inner `Path` value.
-            // Path.as_path (rare) → identity.
-            //
-            // Receiver disambiguation against the canonical shapes:
-            //   * Path     { inner: Text }       — field 0 is Text
-            //   * PathBuf  { path: Path }        — field 0 is an
-            //     Object whose own field 0 is Text
-            //
-            // When field 0 is Text the receiver IS already a Path —
-            // return it as-is (identity).  When field 0 is an Object
-            // and that Object's field 0 is Text, the receiver is a
-            // PathBuf and we return the inner Path.  Anything else
-            // falls back to building a fresh Path from the recovered
-            // inner text — covers receivers built by malformed
-            // intercepts that collapsed the two shapes.
-            let f0 = read_field0(&receiver);
-            if let Some(v) = f0 {
-                if extract_string_if_text(state, &v).is_some() {
-                    return Ok(Some(receiver));
-                }
-                if v.is_ptr() && !v.is_nil() {
-                    if let Some(inner) = read_field0(&v) {
-                        if extract_string_if_text(state, &inner).is_some() {
-                            return Ok(Some(v));
-                        }
-                    }
-                }
-            }
+            // The public method returns an owned Path. Its caller and the
+            // source buffer may each retire as soon as their own scope ends.
             let new_text = alloc_string_value(state, &inner_text)?;
-            let path = alloc_record_n_fields(state, "Path", &[new_text])?;
+            let path = alloc_record_n_fields(state, "core.io.path.Path", &[new_text])?;
             Ok(Some(path))
         }
         "to_path_buf" | "to_path" => {
             // Path.to_path_buf → PathBuf { path: Path { inner: Text } }
             let new_text = alloc_string_value(state, &inner_text)?;
-            let new_path = alloc_record_n_fields(state, "Path", &[new_text])?;
-            let pathbuf = alloc_record_n_fields(state, "PathBuf", &[new_path])?;
+            let new_path = alloc_record_n_fields(state, "core.io.path.Path", &[new_text])?;
+            let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[new_path])?;
             Ok(Some(pathbuf))
         }
         "as_str" | "to_str" => {
@@ -138,8 +112,8 @@ pub(in super::super) fn try_intercept_path_method(
             };
             let joined = join_paths(&inner_text, &other_text);
             let new_text = alloc_string_value(state, &joined)?;
-            let new_path = alloc_record_n_fields(state, "Path", &[new_text])?;
-            let pathbuf = alloc_record_n_fields(state, "PathBuf", &[new_path])?;
+            let new_path = alloc_record_n_fields(state, "core.io.path.Path", &[new_text])?;
+            let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[new_path])?;
             Ok(Some(pathbuf))
         }
         "join_str" => {
@@ -156,8 +130,8 @@ pub(in super::super) fn try_intercept_path_method(
             };
             let joined = join_paths(&inner_text, &other_text);
             let new_text = alloc_string_value(state, &joined)?;
-            let new_path = alloc_record_n_fields(state, "Path", &[new_text])?;
-            let pathbuf = alloc_record_n_fields(state, "PathBuf", &[new_path])?;
+            let new_path = alloc_record_n_fields(state, "core.io.path.Path", &[new_text])?;
+            let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[new_path])?;
             Ok(Some(pathbuf))
         }
         "parent" => {
@@ -173,7 +147,7 @@ pub(in super::super) fn try_intercept_path_method(
             match parent {
                 Some(p) => {
                     let t = alloc_string_value(state, &p)?;
-                    let path = alloc_record_n_fields(state, "Path", &[t])?;
+                    let path = alloc_record_n_fields(state, "core.io.path.Path", &[t])?;
                     // Maybe.Some has tag=1 (None=0, Some=1 by stdlib convention).
                     let some = wrap_in_variant(state, "Maybe", 1, &[path])?;
                     Ok(Some(some))
@@ -294,19 +268,19 @@ pub(in super::super) fn try_intercept_path_constructor(
                 None => return Ok(None),
             };
             let text = alloc_string_value(state, &s)?;
-            let path = alloc_record_n_fields(state, "Path", &[text])?;
+            let path = alloc_record_n_fields(state, "core.io.path.Path", &[text])?;
             Ok(Some(path))
         }
         ("PathBuf.new", _, 0) => {
             let text = alloc_string_value(state, "")?;
-            let path = alloc_record_n_fields(state, "Path", &[text])?;
-            let pathbuf = alloc_record_n_fields(state, "PathBuf", &[path])?;
+            let path = alloc_record_n_fields(state, "core.io.path.Path", &[text])?;
+            let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[path])?;
             Ok(Some(pathbuf))
         }
         ("PathBuf.with_capacity", _, 1) => {
             let text = alloc_string_value(state, "")?;
-            let path = alloc_record_n_fields(state, "Path", &[text])?;
-            let pathbuf = alloc_record_n_fields(state, "PathBuf", &[path])?;
+            let path = alloc_record_n_fields(state, "core.io.path.Path", &[text])?;
+            let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[path])?;
             Ok(Some(pathbuf))
         }
         ("PathBuf.from", _, 1)
@@ -316,8 +290,8 @@ pub(in super::super) fn try_intercept_path_constructor(
                 None => return Ok(None),
             };
             let text = alloc_string_value(state, &s)?;
-            let path = alloc_record_n_fields(state, "Path", &[text])?;
-            let pathbuf = alloc_record_n_fields(state, "PathBuf", &[path])?;
+            let path = alloc_record_n_fields(state, "core.io.path.Path", &[text])?;
+            let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[path])?;
             Ok(Some(pathbuf))
         }
         _ => {
@@ -329,8 +303,8 @@ pub(in super::super) fn try_intercept_path_constructor(
                 if let (Some(b), Some(o)) = (base, other) {
                     let joined = join_paths(&b, &o);
                     let text = alloc_string_value(state, &joined)?;
-                    let path = alloc_record_n_fields(state, "Path", &[text])?;
-                    let pathbuf = alloc_record_n_fields(state, "PathBuf", &[path])?;
+                    let path = alloc_record_n_fields(state, "core.io.path.Path", &[text])?;
+                    let pathbuf = alloc_record_n_fields(state, "core.io.path.PathBuf", &[path])?;
                     return Ok(Some(pathbuf));
                 }
             }
