@@ -73,7 +73,13 @@ impl TypeChecker {
         &mut self, receiver: &verum_ast::Expr, method: &verum_ast::Ident,
         arguments: &List<verum_ast::GenericArg>, operands: &[verum_ast::Expr], span: Span,
     ) -> Result<Option<super::InferResult>> {
-        let (ty, projected) = match &receiver.kind {
+        let (ty, requires_bound) = match &receiver.kind {
+            verum_ast::ExprKind::Path(path) if path.as_ident().is_some_and(|name| name.as_str() == "Self") => {
+                // In a default body the declaration owns a fresh, universally
+                // quantified Self with the exact applied protocol as its premise.
+                let Some(ty @ Type::Var(_)) = self.current_self_type.clone() else { return Ok(None) };
+                (ty, true)
+            }
             verum_ast::ExprKind::Path(path) => {
                 let Some(name) = path.as_ident() else { return Ok(None) };
                 if self.ctx.env.is_locally_bound_value(name.as_str())
@@ -113,14 +119,17 @@ impl TypeChecker {
         }
         let selected = match candidates.as_slice() {
             [candidate] => candidate,
-            [] if !projected => return Ok(None),
+            [] if !requires_bound => return Ok(None),
             [] => return Err(invalid(span, format!("no bound on `{ty}` declares static member `{method}`"))),
             _ => return Err(invalid(span, format!("multiple bounds on `{ty}` declare static member `{method}`"))),
         };
         let signature = self.instantiate_applied_protocol_method(&selected.method, &ty, arguments, span)?;
-        let Type::Function { params, return_type, .. } = &signature else {
+        let Type::Function { params, return_type, contexts, .. } = &signature else {
             return Err(TypeError::NotAFunction { ty: signature.to_string().into(), span });
         };
+        if let Some(contexts) = contexts {
+            self.check_callable_contexts(contexts, span)?;
+        }
         if params.len() != operands.len() {
             return Err(self.arity_error(method.name.clone(), params.len(), operands.len(), span));
         }
