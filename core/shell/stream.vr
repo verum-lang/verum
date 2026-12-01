@@ -31,8 +31,14 @@ mount core.async.channel.{
     Sender, Receiver, bounded,
     TrySendError,
 };
-mount core.async.cancellation.{CancellationToken, CancellationTokenSource};
-mount core.async.task.{spawn};
+mount core.async.cancellation.CancellationTokenSource;
+mount core.async.task.JoinHandle;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.sync.Send;
+mount core.time.instant.Instant;
+mount core.shell.exec.schedule_pipe_retry;
 mount core.io.process.{Command, Child, ExitStatus, Stdio};
 mount core.shell.context.{ShellContext};
 mount core.shell.jobs.{JobHandle};
@@ -119,7 +125,7 @@ implement Clone for StreamConfig {
 // LineStream — handle pair returned by stream_lines_bounded
 // =============================================================================
 
-public type LineStream is {
+public type affine LineStream is {
     /// The receiver of UTF-8 lines (without trailing newline). `Maybe.None` =
     /// stream ended (process exited normally).
     pub receiver: Receiver<Result<Text, ShellError>>,
@@ -220,23 +226,16 @@ pub async fn stream_lines_bounded(
     ctx.configure_command(&mut command);
     command.stdout(Stdio.Piped);
 
-    let child = command.spawn().map_err(|reason| ShellError.SpawnFailed {
-        command: cmd_text.clone(),
-        reason,
-    })?;
-
     let (tx, rx): (Sender<Result<Text, ShellError>>, Receiver<Result<Text, ShellError>>) = bounded(config.buffer);
     let cancel = CancellationTokenSource.new();
-    let token = cancel.token();
-    let cmd_for_producer = cmd_text.clone();
-    let read_chunk = config.read_chunk;
-    let mem_limit = config.max_memory;
-    let policy = config.on_overflow.clone();
-
-    // Producer task — reads lines, applies overflow policy, watches cancel.
-    let task = spawn(async move {
-        pump_lines(child, tx, &token, cmd_for_producer, read_chunk, mem_limit, &policy).await
-    });
+    let command_name = cmd_text.clone();
+    let child = command.spawn().map_err(|reason| ShellError.SpawnFailed {
+        command: cmd_text.clone(), reason,
+    })?;
+    let producer = LineProducer {
+        reader: LineReader.new(child, command_name, config), sender: tx, cancel,
+    };
+    let task: JoinHandle<Result<ShellResult, ShellError>> = core.async.task.spawn(producer);
 
     Result.Ok(LineStream {
         receiver: rx,
@@ -244,139 +243,179 @@ pub async fn stream_lines_bounded(
     })
 }
 
-/// One producer owns both the read end and the unreaped child. A partial
-/// line remains buffered across polls, including across UTF-8 boundaries.
-async fn pump_lines(
-    mut child: Child, tx: Sender<Result<Text, ShellError>>, token: &CancellationToken,
-    command: Text, read_chunk: Int, mem_limit: Int, policy: &OverflowPolicy,
-) -> Result<ShellResult, ShellError> {
-    let start = core.time.instant.Instant.now();
-    let mut status: Maybe<ExitStatus> = Maybe.None;
-    let mut pending: List<Byte> = [];
-    let mut seen: Int = 0;
-    let mut sample_counter: Int = 0;
-    let mut failure: Maybe<ShellError> = Maybe.None;
-    loop {
-        if status.is_none() {
-            match child.try_wait() {
-                Result.Ok(s) => { status = s; },
+// Each poll handles at most one read chunk and publishes at most one line.
+// Bytes following a delimiter and a line awaiting channel space stay owned by
+// this task between polls. The reader can therefore run on the same executor.
+type ProducerStep is Progress | Waiting | Exited(ExitStatus);
+
+type affine LineProducer is {
+    reader: LineReader,
+    sender: Sender<Result<Text, ShellError>>,
+    cancel: CancellationTokenSource,
+};
+
+type affine LineReader is {
+    child: Child,
+    command: Text,
+    config: StreamConfig,
+    started: Instant,
+    owns_pid: Bool,
+    status: Maybe<ExitStatus>,
+    eof: Bool,
+    chunk: List<Byte>,
+    offset: Int,
+    partial: List<Byte>,
+    pending: Maybe<Text>,
+    seen: Int,
+    line_index: Int,
+};
+
+// The task owns its live child, input bytes and channel endpoint. The cancellation
+// source shares its synchronized flag with the job handle. Coalescing uses a
+// function pointer and runs on the sole producer.
+implement Send for LineProducer {}
+
+implement LineReader {
+    fn new(child: Child, command: Text, config: StreamConfig) -> LineReader {
+        LineReader {
+            child, command, config, started: Instant.now(), owns_pid: true,
+            status: Maybe.None, eof: false, chunk: [], offset: 0, partial: [],
+            pending: Maybe.None, seen: 0, line_index: 0,
+        }
+    }
+
+    fn stop(&mut self) {
+        self.child.close_output();
+        if self.owns_pid {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.owns_pid = false;
+        }
+    }
+
+    fn failed(&self, reason: Text) -> ShellError {
+        ShellError.SpawnFailed { command: self.command.clone(), reason }
+    }
+
+    fn publish(&mut self, sender: &Sender<Result<Text, ShellError>>, line: Text) -> Result<ProducerStep, ShellError> {
+        match sender.try_send(Result.Ok(line)) {
+            Result.Ok(_) => Result.Ok(ProducerStep.Progress),
+            Result.Err(TrySendError.Disconnected(_)) => Result.Err(self.failed("stream receiver closed")),
+            Result.Err(TrySendError.Full(Result.Ok(value))) => {
+                match &self.config.on_overflow {
+                    OverflowPolicy.DropNewest => Result.Ok(ProducerStep.Progress),
+                    OverflowPolicy.DropOldest => {
+                        let _ = sender.take_oldest_if_full();
+                        self.pending = Maybe.Some(value);
+                        Result.Ok(ProducerStep.Progress)
+                    },
+                    OverflowPolicy.Coalesce(merge) => {
+                        let combine: fn(Text, Text) -> Text = *merge;
+                        let next = match sender.take_oldest_if_full() {
+                            Maybe.Some(Result.Ok(old)) => combine(old, value), _ => value,
+                        };
+                        self.pending = Maybe.Some(next);
+                        Result.Ok(ProducerStep.Progress)
+                    },
+                    _ => {
+                        self.pending = Maybe.Some(value);
+                        Result.Ok(ProducerStep.Waiting)
+                    },
+                }
+            },
+            Result.Err(TrySendError.Full(Result.Err(_))) => unreachable(),
+        }
+    }
+
+    fn finish_line(&mut self, sender: &Sender<Result<Text, ShellError>>) -> Result<ProducerStep, ShellError> {
+        let line = decode_stdout_line(self.partial.as_slice(), &self.command)?;
+        self.partial.clear();
+        if let OverflowPolicy.Sample(interval) = &self.config.on_overflow {
+            let index = self.line_index;
+            self.line_index += 1;
+            if index % *interval != 0 { return Result.Ok(ProducerStep.Progress); }
+        }
+        self.publish(sender, line)
+    }
+
+    fn step(&mut self, sender: &Sender<Result<Text, ShellError>>, cancel: &CancellationTokenSource) -> Result<ProducerStep, ShellError> {
+        if self.owns_pid {
+            match self.child.try_wait() {
+                Result.Ok(Maybe.Some(status)) => {
+                    self.owns_pid = false;
+                    self.status = Maybe.Some(status);
+                },
+                Result.Ok(Maybe.None) => {},
                 Result.Err(reason) => {
-                    child.close_output();
-                    return finish_stream_error(&tx, ShellError.SpawnFailed { command, reason });
+                    self.owns_pid = false;
+                    return Result.Err(self.failed(reason));
                 },
             }
         }
-        if tx.is_closed() {
-            failure = Maybe.Some(stream_stopped(&command, token));
-            break;
+        if let Maybe.Some(reason) = cancel.reason() {
+            return Result.Err(ShellError.Cancelled { command: self.command.clone(), reason: reason.message() });
         }
-        if let Maybe.Some(reason) = token.reason() {
-            failure = Maybe.Some(ShellError.Cancelled { command: command.clone(), reason: reason.message() });
-            break;
+        if sender.is_closed() { return Result.Err(self.failed("stream receiver closed")); }
+        if let Maybe.Some(line) = self.pending.take() { return self.publish(sender, line); }
+
+        if !self.eof && self.offset == self.chunk.len() {
+            match self.child.read_stdout_ready(self.config.read_chunk) {
+                Result.Ok(Maybe.None) => return Result.Ok(ProducerStep.Waiting),
+                Result.Err(reason) => return Result.Err(self.failed(reason)),
+                Result.Ok(Maybe.Some(bytes)) => {
+                    self.eof = bytes.is_empty();
+                    self.chunk = bytes;
+                    self.offset = 0;
+                },
+            }
         }
-        let chunk: Maybe<List<Byte>> = match child.read_stdout_ready(read_chunk) {
-            Result.Ok(value) => value,
-            Result.Err(reason) => {
-                failure = Maybe.Some(ShellError.SpawnFailed { command: command.clone(), reason });
-                break;
+        while self.offset < self.chunk.len() {
+            let byte = self.chunk[self.offset];
+            self.offset += 1;
+            self.seen += 1;
+            if self.config.max_memory > 0 && self.seen > self.config.max_memory {
+                let limit = self.config.max_memory;
+                return Result.Err(self.failed(f"stdout byte limit ({limit} bytes) exceeded"));
+            }
+            self.partial.push(byte);
+            if byte == ('\n' as Byte) { return self.finish_line(sender); }
+        }
+        if self.eof {
+            if !self.partial.is_empty() { return self.finish_line(sender); }
+            if let Maybe.Some(status) = self.status.take() { return Result.Ok(ProducerStep.Exited(status)); }
+            return Result.Ok(ProducerStep.Waiting);
+        }
+        Result.Ok(ProducerStep.Progress)
+    }
+
+    fn poll_output(&mut self, sender: &Sender<Result<Text, ShellError>>, cancel: &CancellationTokenSource,
+                   cx: &mut Context) -> Poll<Result<ShellResult, ShellError>> {
+        match self.step(sender, cancel) {
+            Result.Ok(ProducerStep.Progress) => { cx.waker().wake_by_ref(); Poll.Pending },
+            Result.Ok(ProducerStep.Waiting) => { schedule_pipe_retry(cx.waker().clone()); Poll.Pending },
+            Result.Ok(ProducerStep.Exited(status)) => {
+                Poll.Ready(Result.Ok(ShellResult.new(status, [], [], self.command.clone(), self.started.elapsed())))
             },
-        };
-        if let Maybe.Some(bytes) = chunk {
-            let eof = bytes.is_empty();
-            for byte in bytes {
-                seen = seen + 1;
-                if mem_limit > 0 && seen > mem_limit {
-                    failure = Maybe.Some(ShellError.SpawnFailed { command: command.clone(),
-                        reason: f"stdout byte limit ({mem_limit} bytes) exceeded" });
-                    break;
-                }
-                pending.push(byte);
-                if byte != ('\n' as Byte) { continue; }
-                if let Result.Err(error) = publish_line(&pending, &tx, policy, &mut sample_counter, token, &command).await {
-                    failure = Maybe.Some(error);
-                    break;
-                }
-                pending.clear();
-            }
-            if failure.is_some() { break; }
-            if eof && !pending.is_empty() {
-                if let Result.Err(error) = publish_line(&pending, &tx, policy, &mut sample_counter, token, &command).await {
-                    failure = Maybe.Some(error);
-                }
-                pending.clear();
-            }
-            if failure.is_some() { break; }
-            core.async.task.yield_now().await;
-        } else if child.output_is_closed() && status.is_some() {
-            return Result.Ok(ShellResult.new(status.unwrap(), [], [], command, start.elapsed()));
-        } else {
-            core.async.timer.sleep_ms(1).await;
-        }
-    }
-    child.close_output();
-    if status.is_none() { let _ = child.kill(); let _ = child.wait(); }
-    finish_stream_error(&tx, failure.unwrap())
-}
-
-fn finish_stream_error(tx: &Sender<Result<Text, ShellError>>, error: ShellError) -> Result<ShellResult, ShellError> {
-    // The stream has one producer. Reserve room for the terminal error even
-    // when the consumer has stopped reading; joining the job must still finish.
-    let _ = tx.take_oldest_if_full();
-    let _ = tx.try_send(Result.Err(error.clone()));
-    Result.Err(error)
-}
-
-async fn publish_line(
-    bytes: &List<Byte>, tx: &Sender<Result<Text, ShellError>>, policy: &OverflowPolicy,
-    sample_counter: &mut Int, token: &CancellationToken, command: &Text,
-) -> Result<(), ShellError> {
-    let line = decode_stdout_line(bytes.as_slice(), command)?;
-    let sent = route_via_policy(tx, Result.Ok(line), policy, sample_counter, token).await;
-    if sent { Result.Ok(()) } else { Result.Err(stream_stopped(command, token)) }
-}
-
-fn stream_stopped(command: &Text, token: &CancellationToken) -> ShellError {
-    match token.reason() {
-        Maybe.Some(r) => ShellError.Cancelled { command: command.clone(), reason: r.message() },
-        Maybe.None => ShellError.SpawnFailed { command: command.clone(), reason: "stream receiver closed" },
-    }
-}
-
-/// Return the pending item on backpressure so cancellation can be observed
-/// even while a connected consumer has stopped draining the channel.
-async fn route_via_policy(
-    tx: &Sender<Result<Text, ShellError>>, mut item: Result<Text, ShellError>,
-    policy: &OverflowPolicy, sample_counter: &mut Int, token: &CancellationToken,
-) -> Bool {
-    if let OverflowPolicy.Sample(n) = policy {
-        let index = *sample_counter;
-        *sample_counter = index + 1;
-        if index % *n != 0 { return true; }
-    }
-    loop {
-        if token.is_cancelled() { return false; }
-        match tx.try_send(item) {
-            Result.Ok(_) => return true,
-            Result.Err(TrySendError.Disconnected(_)) => return false,
-            Result.Err(TrySendError.Full(value)) => {
-                match policy {
-                    DropNewest => return true,
-                    DropOldest => {
-                        let _ = tx.take_oldest_if_full();
-                        item = value;
-                    },
-                    Coalesce(merge) => {
-                        item = match (tx.take_oldest_if_full(), value) {
-                            (Maybe.Some(Result.Ok(old)), Result.Ok(new)) => Result.Ok(merge(old, new)),
-                            (_, current) => current,
-                        };
-                    },
-                    _ => {
-                        item = value;
-                        core.async.timer.sleep_ms(1).await;
-                    },
-                }
+            Result.Err(error) => {
+                self.stop();
+                // Make space for the terminal error even if the client joins the
+                // job without consuming a full buffer.
+                let _ = sender.take_oldest_if_full();
+                let _ = sender.try_send(Result.Err(error.clone()));
+                Poll.Ready(Result.Err(error))
             },
         }
     }
+}
+
+implement Future for LineProducer {
+    type Output = Result<ShellResult, ShellError>;
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<ShellResult, ShellError>> {
+        self.reader.poll_output(&self.sender, &self.cancel, cx)
+    }
+}
+
+implement Drop for LineReader {
+    fn drop(&mut self) { self.stop(); }
 }
