@@ -42,7 +42,7 @@ mount sys.linux.syscall.{
     syscall_raw,
     SYS_IO_URING_SETUP, SYS_IO_URING_ENTER, SYS_IO_URING_REGISTER,
     SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT,
-    SYS_MMAP, SYS_MUNMAP, SYS_CLOSE, SYS_EVENTFD2, SYS_READ, SYS_WRITE,
+    SYS_MMAP, SYS_MUNMAP, SYS_CLOSE, SYS_EVENTFD2, SYS_READ, SYS_WRITE, SYS_PREAD64, SYS_PWRITE64,
     read, write,
 };
 mount sys.linux.errno.{EAGAIN, EINTR, ENOSYS};
@@ -1605,7 +1605,7 @@ implement IOEngine for EpollDriver {
                         op_type: OpType.Read,
                         buf: buf.as_ptr() as &unsafe Byte,
                         len: buf.len(),
-                        offset: 0,
+                        offset: -1,
                     });
                     Result.Ok(())
                 }
@@ -1616,7 +1616,7 @@ implement IOEngine for EpollDriver {
                         op_type: OpType.Write,
                         buf: buf.as_ptr() as &unsafe Byte,
                         len: buf.len(),
-                        offset: 0,
+                        offset: -1,
                     });
                     Result.Ok(())
                 }
@@ -1673,12 +1673,20 @@ implement IOEngine for EpollDriver {
                             let io_result = match pending.op_type {
                                 OpType.Read => {
                                     unsafe {
-                                        syscall_raw(SYS_READ, pending.fd, pending.buf as Int, pending.len as Int, 0, 0, 0)
+                                        if pending.offset == -1 {
+                                            syscall_raw(SYS_READ, pending.fd, pending.buf as Int, pending.len as Int, 0, 0, 0)
+                                        } else {
+                                            syscall_raw(SYS_PREAD64, pending.fd, pending.buf as Int, pending.len as Int, pending.offset as Int, 0, 0)
+                                        }
                                     }
                                 }
                                 OpType.Write => {
                                     unsafe {
-                                        syscall_raw(SYS_WRITE, pending.fd, pending.buf as Int, pending.len as Int, 0, 0, 0)
+                                        if pending.offset == -1 {
+                                            syscall_raw(SYS_WRITE, pending.fd, pending.buf as Int, pending.len as Int, 0, 0, 0)
+                                        } else {
+                                            syscall_raw(SYS_PWRITE64, pending.fd, pending.buf as Int, pending.len as Int, pending.offset as Int, 0, 0)
+                                        }
                                     }
                                 }
                                 _ => 0,  // Accept/Connect complete on readiness
