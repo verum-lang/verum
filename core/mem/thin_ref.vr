@@ -51,6 +51,8 @@
     lifecycle: Lifecycle.Definition
 )
 module core.mem.thin_ref;
+mount core.base.memory.Heap;
+mount core.intrinsics.runtime.cbgr.cbgr_validate_ref;
 mount super.header.{AllocationHeader, HEADER_SIZE, GEN_UNALLOCATED};
 mount super.capability.{
     CAP_READ, CAP_WRITE, CAP_MUTABLE, CAP_REVOKE,
@@ -78,17 +80,11 @@ mount core.intrinsics.memory.{ptr_offset};
 ///
 
 /// ```verum
-/// let x = Heap.new(42);
-/// let thin: ThinRef<Int> = x.as_thin_ref();
-///
-
-/// // Safe access with automatic validation
-/// let value = thin.try_deref()?;
-///
-
-/// // After deallocation, validation fails
-/// drop(x);
-/// assert(thin.try_deref().is_err());
+/// let (mut owner, thin) = unsafe {
+///     thin_ref_from_heap(Heap.new(42), CAP_READ | CAP_WRITE | CAP_MUTABLE)
+/// };
+/// thin.try_with_mut(&mut owner, |value: &mut Int| { *value = 43; })?;
+/// assert(*owner.as_ref() == 43);
 /// ```
 @repr(C, size(16), align(8))
 public type ThinRef<T> is {
@@ -98,7 +94,7 @@ public type ThinRef<T> is {
     /// Expected generation counter from allocation time.
     generation: UInt32,
 
-    /// Packed epoch (bits 0-15) and capabilities (bits 16-31).
+    /// Packed capabilities (bits 0-15) and epoch (bits 16-31).
     epoch_and_caps: UInt32,
 };
 
@@ -241,56 +237,22 @@ implement<T> ThinRef<T> {
     /// ~15ns for full validation with header access.
     @inline
     public fn validate(&self) -> Result<(), UseAfterFreeError> {
-        if self.is_null() {
+        if (*self).is_null() {
             return Result.Err(UseAfterFreeError.null_pointer(T.name));
         }
 
-        // Access header to get current generation/epoch
-        unsafe {
-            let header = AllocationHeader.from_user_ptr(self.ptr as &unsafe Byte);
-            let (actual_gen, actual_epoch) = header.load_generation_epoch_fast();
-
-            if self.generation == actual_gen && self.epoch() == actual_epoch {
-                return Result.Ok(());
-            }
-
-            Result.Err(UseAfterFreeError.new(
-                self.generation,
-                actual_gen,
-                self.epoch(),
-                actual_epoch,
-                T.name,
-            ))
-        }
-    }
-
-    /// Fast validation using combined 64-bit load.
-    ///
-
-    /// # Safety
-    ///
-
-    /// Requires header to be properly aligned for 64-bit access.
-    @inline
-    public unsafe fn validate_fast(&self) -> Result<(), UseAfterFreeError> {
-        if self.is_null() {
-            return Result.Err(UseAfterFreeError.null_pointer(T.name));
-        }
-
-        let header = AllocationHeader.from_user_ptr(self.ptr as &unsafe Byte);
-        let (actual_gen, actual_epoch) = header.load_generation_epoch_combined();
-
-        if self.generation == actual_gen && self.epoch() == actual_epoch {
+        let expected = (self.generation as Int) | ((self.epoch() as Int) << 32);
+        if unsafe { cbgr_validate_ref(self.ptr as Int, expected) } == 1 {
             return Result.Ok(());
         }
 
-        Result.Err(UseAfterFreeError.new(
-            self.generation,
-            actual_gen,
-            self.epoch(),
-            actual_epoch,
-            T.name,
-        ))
+        Result.Err(UseAfterFreeError.invalid_snapshot(self.generation, self.epoch(), T.name))
+    }
+
+    /// Validate the stored generation and epoch against the registered allocation.
+    @inline
+    public unsafe fn validate_fast(&self) -> Result<(), UseAfterFreeError> {
+        self.validate()
     }
 
     /// Check if reference is valid (does not panic).
@@ -337,7 +299,7 @@ implement<T> ThinRef<T> {
     /// Only null check for compiler-proven paths.
     @inline
     fn validate_tier3(&self) -> Result<(), UseAfterFreeError> {
-        if self.is_null() {
+        if (*self).is_null() {
             Result.Err(UseAfterFreeError.null_pointer(T.name))
         } else {
             Result.Ok(())
@@ -382,36 +344,34 @@ implement<T> ThinRef<T> {
         unsafe { Result.Ok(&*self.ptr) }
     }
 
-    /// Dereference mutably with generation check.
-    ///
-
-    /// Same as try_deref but also validates write and mutable capabilities.
+    /// Validate the snapshot and lend the matching owner's value to the callback.
     @inline
-    public fn try_deref_mut(&mut self) -> Result<&mut T, UseAfterFreeError> {
-        // Acquire hazard pointer
-        let _guard = acquire_hazard(self.ptr as &unsafe Byte);
+    public fn try_with_mut(
+        &self, owner: &mut Heap<T>, update: fn(&mut T) -> (),
+    ) -> Result<(), UseAfterFreeError> {
+        if (*self).is_null() {
+            return Result.Err(UseAfterFreeError.null_pointer(T.name));
+        }
+        if self.ptr as Int != owner.allocation_address() {
+            return Result.Err(UseAfterFreeError.wrong_owner(self.generation, self.epoch(), T.name));
+        }
+        self.validate()?;
 
-        // Validate generation/epoch
-        self.validate_for_tier()?;
-
-        // Check write capability
-        if !self.has_capability(CAP_WRITE) {
-            return Result.Err(UseAfterFreeError.capability_violation(
-                "write",
-                T.name,
+        let allowed = self.capabilities() & owner.capabilities();
+        if !has_capability(allowed, CAP_WRITE) {
+            return Result.Err(UseAfterFreeError.missing_capability(
+                self.generation, self.epoch(), "write", T.name,
             ));
         }
 
-        // Check mutable capability
-        if !self.has_capability(CAP_MUTABLE) {
-            return Result.Err(UseAfterFreeError.capability_violation(
-                "mutable",
-                T.name,
+        if !has_capability(allowed, CAP_MUTABLE) {
+            return Result.Err(UseAfterFreeError.missing_capability(
+                self.generation, self.epoch(), "mutable", T.name,
             ));
         }
 
-        // Safe to dereference mutably
-        unsafe { Result.Ok(&mut *self.ptr) }
+        update(owner.as_mut());
+        Result.Ok(())
     }
 
     /// Dereference without checking (unsafe).
@@ -422,27 +382,14 @@ implement<T> ThinRef<T> {
 
     /// Caller must ensure:
     /// - Reference is valid (correct generation/epoch)
+    /// - The allocation contains an initialized Verum value slot for T
     /// - No concurrent deallocation
     @inline
     public unsafe fn deref_unchecked(&self) -> &T {
-        @debug_assert(self.is_valid(), "deref_unchecked on invalid ThinRef");
-        &*self.ptr
-    }
-
-    /// Dereference mutably without checking (unsafe).
-    ///
-
-    /// # Safety
-    ///
-
-    /// Caller must ensure:
-    /// - Reference is valid (correct generation/epoch)
-    /// - Exclusive access (no aliasing)
-    /// - No concurrent deallocation
-    @inline
-    public unsafe fn deref_mut_unchecked(&mut self) -> &mut T {
-        @debug_assert(self.is_valid(), "deref_mut_unchecked on invalid ThinRef");
-        &mut *self.ptr
+        @cfg(debug) {
+            assert(self.is_valid(), "deref_unchecked on invalid ThinRef");
+        }
+        unsafe { @intrinsic("heap_slot_ref", self.ptr) }
     }
 
     // =========================================================================
@@ -519,7 +466,7 @@ implement<T> ThinRef<T> {
     /// CAS-based `try_revoke` primitive on the header makes the
     /// "verify and bump" atomic.
     public fn revoke(&self) -> Result<(), RevocationError> {
-        if self.is_null() {
+        if (*self).is_null() {
             return Result.Err(RevocationError.null_pointer(T.name));
         }
 
@@ -623,17 +570,19 @@ unsafe implement<T: Sync> Sync for ThinRef<T> {}
 // Convenience Functions
 // =============================================================================
 
-/// Create a ThinRef from a heap allocation.
+/// Return the allocation and a snapshot with the requested subset of its rights.
 ///
 
 /// # Safety
 ///
 
-/// Caller must ensure `ptr` is a valid heap allocation with CBGR header.
+/// The returned snapshot may outlive the returned allocation. The caller
+/// must uphold the requirements of any unchecked access through it.
 @inline
-public unsafe fn thin_ref_from_heap<T>(ptr: &unsafe T, capabilities: UInt16) -> ThinRef<T> {
-    let header = AllocationHeader.from_user_ptr(ptr as &unsafe Byte);
-    ThinRef.from_header(ptr, header, capabilities)
+public unsafe fn thin_ref_from_heap<T>(owner: Heap<T>, capabilities: UInt16) -> (Heap<T>, ThinRef<T>) {
+    let ptr = owner.allocation_address() as &unsafe T;
+    let snapshot = ThinRef.new(ptr, owner.generation(), owner.epoch(), capabilities & owner.capabilities());
+    (owner, snapshot)
 }
 
 /// Validate a ThinRef and return the inner reference.
@@ -645,8 +594,10 @@ public fn deref_thin<T>(thin: &ThinRef<T>) -> Result<&T, UseAfterFreeError> {
     thin.try_deref()
 }
 
-/// Validate a ThinRef and return a mutable inner reference.
+/// Run a mutation while the matching allocation is exclusively borrowed.
 @inline
-public fn deref_thin_mut<T>(thin: &mut ThinRef<T>) -> Result<&mut T, UseAfterFreeError> {
-    thin.try_deref_mut()
+public fn with_thin_mut<T>(
+    thin: &ThinRef<T>, owner: &mut Heap<T>, update: fn(&mut T) -> (),
+) -> Result<(), UseAfterFreeError> {
+    thin.try_with_mut(owner, update)
 }

@@ -69,25 +69,11 @@ fn regression_gen_unallocated_is_zero_sentinel() {
 
 @test
 fn regression_gen_initial_separates_null_from_uaf_branch() {
-    let null_e: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: GEN_UNALLOCATED,
-        actual_gen: GEN_UNALLOCATED,
-        expected_epoch: 0 as UInt16,
-        actual_epoch: 0 as UInt16,
-        type_name: "T".to_text(),
-    };
-    let init_e: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: GEN_INITIAL,
-        actual_gen: GEN_INITIAL + 1 as UInt32,
-        expected_epoch: 0 as UInt16,
-        actual_epoch: 0 as UInt16,
-        type_name: "T".to_text(),
-    };
-    // Direct field reads at the test site — no method-body dispatch
-    // (avoids the cross-module .message() field-shift defect).
-    assert_eq(null_e.expected_gen, GEN_UNALLOCATED);
-    assert(init_e.expected_gen != GEN_UNALLOCATED);
-    assert_eq(init_e.expected_gen, GEN_INITIAL);
+    let null_e: UseAfterFreeError = UseAfterFreeError.new(GEN_UNALLOCATED, GEN_UNALLOCATED, 0_u16, 0_u16, "T".to_text());
+    let init_e: UseAfterFreeError = UseAfterFreeError.new(GEN_INITIAL, GEN_INITIAL + 1_u32, 0_u16, 0_u16, "T".to_text());
+    assert_eq(null_e.expected_snapshot().0, GEN_UNALLOCATED);
+    assert(init_e.expected_snapshot().0 != GEN_UNALLOCATED);
+    assert_eq(init_e.expected_snapshot().0, GEN_INITIAL);
 }
 
 // =============================================================================

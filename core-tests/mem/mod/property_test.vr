@@ -167,40 +167,14 @@ fn law_cbgr_tier_variants_pairwise_disjoint_exhaustive() {
 // =============================================================================
 // §F — UseAfterFreeError direct-literal Eq reflexivity (gen-axes only)
 // =============================================================================
-//
-// Per the cross-module method-body field-shift defect documented in
-// unit_test.vr, the `.eq()` body's payload comparison may read shifted
-// field indices.  Surface that DOES work consistently: structural
-// reflexivity on records where shift produces the same incorrect
-// comparison on both sides.  Pin the law on the gen + epoch + type_name
-// axes via record-literal at the test site (no method body involved).
 
 @test
-fn law_use_after_free_error_record_literal_field_reads_round_trip() {
-    // Direct field read at test site works correctly — the variable's
-    // `let e: UseAfterFreeError` annotation propagates type info to
-    // `compile_field_access`.  Sample 4 distinct shapes.
+fn law_use_after_free_error_snapshot_round_trip() {
     let cases: List<UseAfterFreeError> = [
-        UseAfterFreeError {
-            expected_gen: 1 as UInt32, actual_gen: 2 as UInt32,
-            expected_epoch: 3 as UInt16, actual_epoch: 4 as UInt16,
-            type_name: "T1".to_text(),
-        },
-        UseAfterFreeError {
-            expected_gen: 0 as UInt32, actual_gen: 0 as UInt32,
-            expected_epoch: 0 as UInt16, actual_epoch: 0 as UInt16,
-            type_name: "T2".to_text(),
-        },
-        UseAfterFreeError {
-            expected_gen: 100 as UInt32, actual_gen: 99 as UInt32,
-            expected_epoch: 7 as UInt16, actual_epoch: 6 as UInt16,
-            type_name: "T3".to_text(),
-        },
-        UseAfterFreeError {
-            expected_gen: 0xFFFFFFFE as UInt32, actual_gen: 0xFFFFFFFF as UInt32,
-            expected_epoch: 0xFFFF as UInt16, actual_epoch: 0xFFFE as UInt16,
-            type_name: "T4".to_text(),
-        },
+        UseAfterFreeError.new(1_u32, 2_u32, 3_u16, 4_u16, "T1".to_text()),
+        UseAfterFreeError.new(0_u32, 0_u32, 0_u16, 0_u16, "T2".to_text()),
+        UseAfterFreeError.new(100_u32, 99_u32, 7_u16, 6_u16, "T3".to_text()),
+        UseAfterFreeError.new(0xFFFFFFFE_u32, 0xFFFFFFFF_u32, 0xFFFF_u16, 0xFFFE_u16, "T4".to_text()),
     ];
     let g0s: List<UInt32> = [1, 0, 100, 0xFFFFFFFE];
     let g1s: List<UInt32> = [2, 0, 99, 0xFFFFFFFF];
@@ -208,10 +182,10 @@ fn law_use_after_free_error_record_literal_field_reads_round_trip() {
     let e1s: List<UInt16> = [4, 0, 6, 0xFFFE];
     for i in 0..4 {
         let e = &cases[i];
-        assert_eq(e.expected_gen,   g0s[i]);
-        assert_eq(e.actual_gen,     g1s[i]);
-        assert_eq(e.expected_epoch, e0s[i]);
-        assert_eq(e.actual_epoch,   e1s[i]);
+        assert_eq(e.expected_snapshot().0, g0s[i]);
+        assert_eq(e.actual_snapshot().unwrap().0, g1s[i]);
+        assert_eq(e.expected_snapshot().1, e0s[i]);
+        assert_eq(e.actual_snapshot().unwrap().1, e1s[i]);
     }
 }
 
@@ -221,18 +195,7 @@ fn law_use_after_free_error_record_literal_field_reads_round_trip() {
 
 @test
 fn law_use_after_free_error_zero_state_message_routes_to_null_pointer() {
-    // Only the path that branches on `self.expected_gen == GEN_UNALLOCATED`
-    // (slot 0, the offset that doesn't shift) and returns the short
-    // f-string `f"null pointer dereference for {self.type_name}"`.  The
-    // shift causes `{self.type_name}` to render incorrectly, but the
-    // "null pointer" substring is preserved.
-    let e: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: GEN_UNALLOCATED,
-        actual_gen: GEN_UNALLOCATED,
-        expected_epoch: 0 as UInt16,
-        actual_epoch: 0 as UInt16,
-        type_name: "T".to_text(),
-    };
+    let e: UseAfterFreeError = UseAfterFreeError.new(GEN_UNALLOCATED, GEN_UNALLOCATED, 0_u16, 0_u16, "T".to_text());
     assert(e.message().contains("null pointer"));
 }
 

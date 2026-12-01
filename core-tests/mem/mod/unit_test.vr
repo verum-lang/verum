@@ -7,7 +7,7 @@
 // `core/mem/mod.vr` itself declares THREE pieces of public surface beyond
 // the submodule re-exports:
 //
-//   1. `UseAfterFreeError`   — 5-field record + 3 static constructors
+//   1. `UseAfterFreeError`   — allocation diagnostics and observed snapshots
 //                              (`new` / `null_pointer` / `capability_violation`)
 //                              + `message()` + Debug + Display + Eq impls.
 //   2. `RevocationError`     — 4-variant sum + 4 static constructors
@@ -29,13 +29,6 @@
 //   regression_test.vr   — pinned defects (cross-module 5-arg .new shift, etc.)
 //   audit.md             — drift surfaces & action items
 //
-// NOTE: `UseAfterFreeError.new(...)` cross-module 5-arg static constructor
-// has a known field-shift defect (memory `use_after_free_error_field_shift_2026-05-27`)
-// — the constructor BODY writes correct offsets, but field READS at the
-// call site shift by +2 indices via the global `intern_field_name`
-// fallback in `compile_field_access`. Workaround: build via direct record
-// literal at the test site. The `.message()` invocation chain works because
-// the receiver does not undergo cross-module field-resolution on read.
 // =============================================================================
 
 mount core.prelude.*;
@@ -74,22 +67,16 @@ mount core.mem.{
 };
 
 // =============================================================================
-// Section 1: UseAfterFreeError — direct record literal construction
+// Section 1: UseAfterFreeError — observed allocation snapshots
 // =============================================================================
 
 @test
-fn test_use_after_free_error_record_literal_round_trip() {
-    let e: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: 7 as UInt32,
-        actual_gen: 8 as UInt32,
-        expected_epoch: 1 as UInt16,
-        actual_epoch: 2 as UInt16,
-        type_name: "Heap<Int>".to_text(),
-    };
-    assert_eq(e.expected_gen, 7 as UInt32);
-    assert_eq(e.actual_gen, 8 as UInt32);
-    assert_eq(e.expected_epoch, 1 as UInt16);
-    assert_eq(e.actual_epoch, 2 as UInt16);
+fn test_use_after_free_error_observed_snapshot_round_trip() {
+    let e: UseAfterFreeError = UseAfterFreeError.new(7_u32, 8_u32, 1_u16, 2_u16, "Heap<Int>".to_text());
+    assert_eq(e.expected_snapshot().0, 7 as UInt32);
+    assert_eq(e.actual_snapshot().unwrap().0, 8 as UInt32);
+    assert_eq(e.expected_snapshot().1, 1 as UInt16);
+    assert_eq(e.actual_snapshot().unwrap().1, 2 as UInt16);
 }
 
 @test
@@ -97,61 +84,14 @@ fn test_use_after_free_error_default_zero_state() {
     // The all-zero record is a defined sentinel value: expected_gen == 0
     // matches GEN_UNALLOCATED, hence message() routes to the null-pointer
     // path.  Pin the zero-state interpretation explicitly.
-    let e: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: 0 as UInt32,
-        actual_gen: 0 as UInt32,
-        expected_epoch: 0 as UInt16,
-        actual_epoch: 0 as UInt16,
-        type_name: "T".to_text(),
-    };
+    let e: UseAfterFreeError = UseAfterFreeError.new(0_u32, 0_u32, 0_u16, 0_u16, "T".to_text());
     let m = e.message();
     assert(m.contains("null pointer"));
 }
 
-// REGRESSION: `.message()` body reads `self.<field>` at the WRONG offsets
-// when `UseAfterFreeError` is loaded from the precompiled stdlib archive
-// and the method body is compiled in `core/mem/mod.vr` context.  Reading
-// `self.type_name` returns slot 2 (= expected_epoch), reading
-// `self.expected_epoch` returns slot 0 (= expected_gen), etc.  Direct
-// field READ at the test site (with explicit `let e: UseAfterFreeError`
-// annotation) resolves field indices CORRECTLY — only the method body
-// drift is broken.
-//
-// Demonstration output (interpolated message under --interp 2026-05-28):
-//     "use-after-free detected for 1: expected gen=5 epoch=5,
-//                                     actual gen=6 epoch=6"
-// where actual record has type_name="Shared<Int>", expected_epoch=1,
-// actual_epoch=2 — proving the `.message()` body reads the wrong fields.
-//
-// Defect class: cross-module instance-method-body field-access OOB.
-// Same root cause as the @ignore'd `_new_constructor_round_trip` and
-// `_null_pointer_uses_gen_unallocated_sentinel` pins in
-// `core-tests/mem/thin_ref/unit_test.vr §6` — they READ via direct
-// field access at the test site after the `.new()` static constructor
-// shifts; here the shift happens inside the instance-method body itself.
-//
-// Surface where the fix must land (same as thin_ref/unit_test.vr §6):
-//   * `compile_function` in core/mem/mod.vr context must propagate the
-//     enclosing `UseAfterFreeError` `Self` type binding to
-//     `variable_type_names` for `self` so `compile_field_access` resolves
-//     field indices via the type-aware lookup rather than the global
-//     `intern_field_name` fallback in `crates/verum_vbc/src/codegen/mod.rs:13687`.
-//   * `register_impl_function` (codegen/mod.rs:8225) must record the
-//     receiver's type-name on the function-info entry so cross-module
-//     method-body field-access can look it up at compile time.
-//
-// Pinned @ignore here until the fundamental fix lands.  Flips green
-// when [[use_after_free_error_field_shift_2026-05-27]] closes.
-// Un-@ignore'd 2026-05-29: D2/CLASS-9 closed.
 @test
 fn test_use_after_free_error_message_routes_to_uaf_path_when_gen_nonzero() {
-    let e: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: 5 as UInt32,
-        actual_gen: 6 as UInt32,
-        expected_epoch: 1 as UInt16,
-        actual_epoch: 2 as UInt16,
-        type_name: "Shared<Int>".to_text(),
-    };
+    let e: UseAfterFreeError = UseAfterFreeError.new(5_u32, 6_u32, 1_u16, 2_u16, "Shared<Int>".to_text());
     let m = e.message();
     assert(m.contains("use-after-free"));
     assert(m.contains("Shared<Int>"));
@@ -159,16 +99,7 @@ fn test_use_after_free_error_message_routes_to_uaf_path_when_gen_nonzero() {
 
 @test
 fn test_use_after_free_error_message_contains_type_name() {
-    // Sister pin to the routing test above — `.message()` body must
-    // interpolate `self.type_name` correctly. Pinned @ignore on the
-    // same cross-module method-body field-shift defect.
-    let e: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: 5 as UInt32,
-        actual_gen: 6 as UInt32,
-        expected_epoch: 1 as UInt16,
-        actual_epoch: 2 as UInt16,
-        type_name: "MyType".to_text(),
-    };
+    let e: UseAfterFreeError = UseAfterFreeError.new(5_u32, 6_u32, 1_u16, 2_u16, "MyType".to_text());
     let m = e.message();
     assert(m.contains("MyType"));
 }
@@ -179,51 +110,21 @@ fn test_use_after_free_error_message_contains_type_name() {
 
 @test
 fn test_use_after_free_error_eq_reflexive() {
-    let e: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: 1 as UInt32,
-        actual_gen: 2 as UInt32,
-        expected_epoch: 3 as UInt16,
-        actual_epoch: 4 as UInt16,
-        type_name: "T".to_text(),
-    };
+    let e: UseAfterFreeError = UseAfterFreeError.new(1_u32, 2_u32, 3_u16, 4_u16, "T".to_text());
     assert(e == e);
 }
 
 @test
 fn test_use_after_free_error_eq_payload_compared() {
-    let a: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: 1 as UInt32,
-        actual_gen: 2 as UInt32,
-        expected_epoch: 3 as UInt16,
-        actual_epoch: 4 as UInt16,
-        type_name: "T".to_text(),
-    };
-    let b: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: 1 as UInt32,
-        actual_gen: 2 as UInt32,
-        expected_epoch: 3 as UInt16,
-        actual_epoch: 4 as UInt16,
-        type_name: "T".to_text(),
-    };
+    let a: UseAfterFreeError = UseAfterFreeError.new(1_u32, 2_u32, 3_u16, 4_u16, "T".to_text());
+    let b: UseAfterFreeError = UseAfterFreeError.new(1_u32, 2_u32, 3_u16, 4_u16, "T".to_text());
     assert(a == b);
 }
 
 @test
 fn test_use_after_free_error_eq_distinct_on_expected_gen() {
-    let a: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: 1 as UInt32,
-        actual_gen: 2 as UInt32,
-        expected_epoch: 3 as UInt16,
-        actual_epoch: 4 as UInt16,
-        type_name: "T".to_text(),
-    };
-    let b: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: 99 as UInt32,
-        actual_gen: 2 as UInt32,
-        expected_epoch: 3 as UInt16,
-        actual_epoch: 4 as UInt16,
-        type_name: "T".to_text(),
-    };
+    let a: UseAfterFreeError = UseAfterFreeError.new(1_u32, 2_u32, 3_u16, 4_u16, "T".to_text());
+    let b: UseAfterFreeError = UseAfterFreeError.new(99_u32, 2_u32, 3_u16, 4_u16, "T".to_text());
     assert(!(a == b));
 }
 
@@ -233,20 +134,8 @@ fn test_use_after_free_error_eq_distinct_on_expected_gen() {
 // Un-@ignore'd 2026-05-29: D2/CLASS-9 closed.
 @test
 fn test_use_after_free_error_eq_distinct_on_type_name() {
-    let a: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: 1 as UInt32,
-        actual_gen: 2 as UInt32,
-        expected_epoch: 3 as UInt16,
-        actual_epoch: 4 as UInt16,
-        type_name: "A".to_text(),
-    };
-    let b: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: 1 as UInt32,
-        actual_gen: 2 as UInt32,
-        expected_epoch: 3 as UInt16,
-        actual_epoch: 4 as UInt16,
-        type_name: "B".to_text(),
-    };
+    let a: UseAfterFreeError = UseAfterFreeError.new(1_u32, 2_u32, 3_u16, 4_u16, "A".to_text());
+    let b: UseAfterFreeError = UseAfterFreeError.new(1_u32, 2_u32, 3_u16, 4_u16, "B".to_text());
     assert(!(a == b));
 }
 

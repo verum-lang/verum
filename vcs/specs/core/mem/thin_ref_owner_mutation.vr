@@ -1,0 +1,89 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+module thin_ref_owner_mutation;
+mount core.base.memory.Heap;
+mount core.mem.UseAfterFreeError;
+mount core.mem.capability.{CAP_READ, CAP_WRITE, CAP_MUTABLE};
+mount core.mem.thin_ref.{ThinRef, thin_ref_from_heap, with_thin_mut};
+
+fn replace_int(slot: &mut Int) { *slot = 53; }
+fn replace_byte(slot: &mut Byte) { *slot = 29_u8; }
+
+fn probe_matching_owner() -> Int {
+    let (mut owner, handle) = unsafe {
+        thin_ref_from_heap(Heap.new(37), CAP_READ | CAP_WRITE | CAP_MUTABLE)
+    };
+    let copy = handle.clone_ref();
+    if !handle.is_valid() || !copy.is_valid() { return 2; }
+    if unsafe { *handle.deref_unchecked() } != 37 { return 3; }
+    copy.try_with_mut(&mut owner, replace_int).unwrap();
+    if *owner.as_ref() != 53 { return 4; }
+    with_thin_mut(&handle, &mut owner, |value: &mut Int| { *value = 71; }).unwrap();
+    if *owner.as_ref() == 71 { 1 } else { 5 }
+}
+
+fn probe_narrow_heap_slot() -> Int {
+    let (mut owner, handle) = unsafe {
+        thin_ref_from_heap(Heap.new(11_u8), CAP_READ | CAP_WRITE | CAP_MUTABLE)
+    };
+    with_thin_mut(&handle, &mut owner, replace_byte).unwrap();
+    if *owner.as_ref() == 29_u8 { 1 } else { 2 }
+}
+
+fn probe_missing_write() -> Int {
+    let (mut owner, handle) = unsafe { thin_ref_from_heap(Heap.new(41), CAP_READ | CAP_MUTABLE) };
+    let err = handle.try_with_mut(&mut owner, replace_int).unwrap_err();
+    if err.expected_snapshot().0 != owner.generation() || err.expected_snapshot().1 != owner.epoch() { return 3; }
+    if *owner.as_ref() == 41 && err.actual_snapshot().is_none() && err.message().contains("write") { 1 } else { 2 }
+}
+
+fn probe_missing_mutable() -> Int {
+    let (mut owner, handle) = unsafe { thin_ref_from_heap(Heap.new(43), CAP_READ | CAP_WRITE) };
+    let err = handle.try_with_mut(&mut owner, replace_int).unwrap_err();
+    if err.expected_snapshot().0 != owner.generation() || err.expected_snapshot().1 != owner.epoch() { return 3; }
+    if *owner.as_ref() == 43 && err.actual_snapshot().is_none() && err.message().contains("mutable") { 1 } else { 2 }
+}
+
+fn probe_wrong_owner() -> Int {
+    let (owner, handle) = unsafe {
+        thin_ref_from_heap(Heap.new(47), CAP_READ | CAP_WRITE | CAP_MUTABLE)
+    };
+    let mut other: Heap<Int> = Heap.new(47);
+    let err = with_thin_mut(&handle, &mut other, replace_int).unwrap_err();
+    if !err.message().contains("different allocation") || !err.actual_snapshot().is_none() { return 2; }
+    if *owner.as_ref() == 47 && *other.as_ref() == 47 { 1 } else { 3 }
+}
+
+fn probe_released_snapshot() -> Int {
+    let (owner, handle) = unsafe { thin_ref_from_heap(Heap.new(31), CAP_READ) };
+    let copy = handle.clone_ref();
+    let gen = owner.generation();
+    let epoch = owner.epoch();
+    if owner.into_inner() != 31 { return 2; }
+    let err = copy.validate().unwrap_err();
+    if handle.is_valid() || !(unsafe { copy.validate_fast() }).is_err() { return 3; }
+    if err.expected_snapshot().0 != gen || err.expected_snapshot().1 != epoch { return 4; }
+    if err.actual_snapshot().is_none() && err.message().contains("does not match") { 1 } else { 5 }
+}
+
+fn probe_null_and_observed_metadata() -> Int {
+    let missing: ThinRef<Int> = unsafe { ThinRef.null() };
+    let err = missing.validate().unwrap_err();
+    if !err.actual_snapshot().is_none() || !err.message().contains("null pointer") { return 2; }
+    let observed = UseAfterFreeError.new(7_u32, 8_u32, 3_u16, 5_u16, "Int");
+    let actual = observed.actual_snapshot().unwrap();
+    if actual.0 == 8_u32 && actual.1 == 5_u16 { 1 } else { 3 }
+}
+
+fn main() {
+    assert_eq(probe_matching_owner(), 1);
+    assert_eq(probe_narrow_heap_slot(), 1);
+    assert_eq(probe_missing_write(), 1);
+    assert_eq(probe_missing_mutable(), 1);
+    assert_eq(probe_wrong_owner(), 1);
+    assert_eq(probe_released_snapshot(), 1);
+    assert_eq(probe_null_and_observed_metadata(), 1);
+}

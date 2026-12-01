@@ -62,28 +62,27 @@ fn test_use_after_free_error_new() {
         2 as UInt16,    // actual epoch
         "MyType",
     );
-    assert_eq(err.expected_gen, 5 as UInt32);
-    assert_eq(err.actual_gen, 10 as UInt32);
-    assert_eq(err.expected_epoch, 1 as UInt16);
-    assert_eq(err.actual_epoch, 2 as UInt16);
+    assert_eq(err.expected_snapshot().0, 5 as UInt32);
+    assert_eq(err.actual_snapshot().unwrap().0, 10 as UInt32);
+    assert_eq(err.expected_snapshot().1, 1 as UInt16);
+    assert_eq(err.actual_snapshot().unwrap().1, 2 as UInt16);
 }
 
 @test
 fn test_use_after_free_error_null_pointer() {
     let err = UseAfterFreeError.null_pointer("Foo");
-    assert_eq(err.expected_gen, GEN_UNALLOCATED);
-    assert_eq(err.actual_gen, GEN_UNALLOCATED);
-    assert_eq(err.expected_epoch, 0 as UInt16);
-    assert_eq(err.actual_epoch, 0 as UInt16);
+    assert_eq(err.expected_snapshot().0, GEN_UNALLOCATED);
+    assert(err.actual_snapshot().is_none());
+    assert_eq(err.expected_snapshot().1, 0 as UInt16);
 }
 
 @test
 fn test_use_after_free_error_capability_violation() {
     let err = UseAfterFreeError.capability_violation("WRITE", "Buffer");
-    // Capability violations encode info in type_name
-    assert(err.type_name.contains("capability violation"));
-    assert(err.type_name.contains("WRITE"));
-    assert(err.type_name.contains("Buffer"));
+    assert(err.actual_snapshot().is_none());
+    assert(err.message().contains("capability violation"));
+    assert(err.message().contains("WRITE"));
+    assert_eq(*err.type_name(), "Buffer");
 }
 
 // =============================================================================
@@ -114,10 +113,8 @@ fn test_use_after_free_message_null() {
 fn test_use_after_free_message_capability() {
     let err = UseAfterFreeError.capability_violation("READ", "Secret");
     let msg = err.message();
-    // This error has GEN_UNALLOCATED-like gens (0,0), so message
-    // may be either "null pointer" or "use-after-free"
-    // Either way it should contain type info
-    assert(msg.len() > 0);
+    assert(msg.contains("READ"));
+    assert(msg.contains("Secret"));
 }
 
 // =============================================================================
@@ -313,7 +310,7 @@ fn test_use_after_free_error_matching_gens() {
         1 as UInt16, 1 as UInt16,
         "Test",
     );
-    assert_eq(err.expected_gen, err.actual_gen);
+    assert_eq(err.expected_snapshot().0, err.actual_snapshot().unwrap().0);
 }
 
 // =============================================================================
@@ -350,8 +347,8 @@ fn test_use_after_free_error_gen_initial() {
         0 as UInt16, 0 as UInt16,
         "Widget",
     );
-    assert_eq(err.expected_gen, GEN_INITIAL);
-    assert_eq(err.actual_gen, GEN_INITIAL + 1);
+    assert_eq(err.expected_snapshot().0, GEN_INITIAL);
+    assert_eq(err.actual_snapshot().unwrap().0, GEN_INITIAL + 1);
 }
 
 @test
@@ -361,8 +358,8 @@ fn test_use_after_free_error_gen_max() {
         0 as UInt16, 0 as UInt16,
         "Buffer",
     );
-    assert_eq(err.expected_gen, GEN_MAX);
-    assert_eq(err.actual_gen, GEN_UNALLOCATED);
+    assert_eq(err.expected_snapshot().0, GEN_MAX);
+    assert_eq(err.actual_snapshot().unwrap().0, GEN_UNALLOCATED);
     let msg = err.message();
     assert(msg.len() > 0);
 }
@@ -374,8 +371,8 @@ fn test_use_after_free_error_different_epochs() {
         1 as UInt16, 2 as UInt16,
         "Node",
     );
-    assert_eq(err.expected_epoch, 1 as UInt16);
-    assert_eq(err.actual_epoch, 2 as UInt16);
+    assert_eq(err.expected_snapshot().1, 1 as UInt16);
+    assert_eq(err.actual_snapshot().unwrap().1, 2 as UInt16);
 }
 
 @test
@@ -385,7 +382,7 @@ fn test_use_after_free_error_type_name_preserved() {
         0 as UInt16, 0 as UInt16,
         "MyCustomType",
     );
-    assert(err.type_name.contains("MyCustomType"));
+    assert(err.type_name().contains("MyCustomType"));
 }
 
 // =============================================================================
@@ -447,8 +444,8 @@ fn test_use_after_free_error_epoch_overflow_boundary() {
         0xFFFF as UInt16, 0 as UInt16,
         "EpochWrap",
     );
-    assert_eq(err.expected_epoch, 0xFFFF as UInt16);
-    assert_eq(err.actual_epoch, 0 as UInt16);
+    assert_eq(err.expected_snapshot().1, 0xFFFF as UInt16);
+    assert_eq(err.actual_snapshot().unwrap().1, 0 as UInt16);
 }
 
 @test
@@ -458,8 +455,8 @@ fn test_use_after_free_error_gen_max_boundary() {
         0 as UInt16, 0 as UInt16,
         "MaxGen",
     );
-    assert_eq(err.expected_gen, GEN_MAX);
-    assert_eq(err.actual_gen, GEN_MAX);
+    assert_eq(err.expected_snapshot().0, GEN_MAX);
+    assert_eq(err.actual_snapshot().unwrap().0, GEN_MAX);
 }
 
 @test
@@ -540,8 +537,8 @@ fn test_use_after_free_error_max_epoch_and_gen() {
         0xFFFF as UInt16, 0xFFFF as UInt16,
         "MaxBoundary",
     );
-    assert_eq(err.expected_gen, GEN_MAX);
-    assert_eq(err.expected_epoch, 0xFFFF as UInt16);
+    assert_eq(err.expected_snapshot().0, GEN_MAX);
+    assert_eq(err.expected_snapshot().1, 0xFFFF as UInt16);
     let msg = err.message();
     assert(msg.len() > 0);
 }
@@ -582,10 +579,10 @@ fn test_use_after_free_error_zero_gen_and_epoch() {
         0 as UInt16, 0 as UInt16,
         "ZeroAll",
     );
-    assert_eq(err.expected_gen, 0 as UInt32);
-    assert_eq(err.actual_gen, 0 as UInt32);
-    assert_eq(err.expected_epoch, 0 as UInt16);
-    assert_eq(err.actual_epoch, 0 as UInt16);
+    assert_eq(err.expected_snapshot().0, 0 as UInt32);
+    assert_eq(err.actual_snapshot().unwrap().0, 0 as UInt32);
+    assert_eq(err.expected_snapshot().1, 0 as UInt16);
+    assert_eq(err.actual_snapshot().unwrap().1, 0 as UInt16);
 }
 
 @test

@@ -266,22 +266,17 @@ public mount .cap_audit_ring.{
 // CBGR Error Types
 // =============================================================================
 
-/// Error returned when use-after-free is detected.
+/// Describes a rejected reference and any allocation metadata observed during validation.
 public type UseAfterFreeError is {
-    /// Expected generation from reference.
     expected_gen: UInt32,
-    /// Actual generation from header.
-    actual_gen: UInt32,
-    /// Expected epoch from reference.
     expected_epoch: UInt16,
-    /// Actual epoch from header.
-    actual_epoch: UInt16,
-    /// Type name for diagnostics.
+    actual: Maybe<(UInt32, UInt16)>,
     type_name: Text,
+    description: Text,
 };
 
 implement UseAfterFreeError {
-    /// Create a new use-after-free error.
+    /// Record the generation and epoch observed in an allocation header.
     public fn new(
         expected_gen: UInt32,
         actual_gen: UInt32,
@@ -289,47 +284,56 @@ implement UseAfterFreeError {
         actual_epoch: UInt16,
         type_name: Text,
     ) -> UseAfterFreeError {
-        UseAfterFreeError {
-            expected_gen: expected_gen,
-            actual_gen: actual_gen,
-            expected_epoch: expected_epoch,
-            actual_epoch: actual_epoch,
-            type_name: type_name,
-        }
-    }
-
-    /// Create error for null pointer access.
-    public fn null_pointer(type_name: Text) -> UseAfterFreeError {
-        UseAfterFreeError {
-            expected_gen: GEN_UNALLOCATED,
-            actual_gen: GEN_UNALLOCATED,
-            expected_epoch: 0,
-            actual_epoch: 0,
-            type_name: type_name,
-        }
-    }
-
-    /// Create error for capability violation.
-    public fn capability_violation(capability: Text, type_name: Text) -> UseAfterFreeError {
-        UseAfterFreeError {
-            expected_gen: 0,
-            actual_gen: 0,
-            expected_epoch: 0,
-            actual_epoch: 0,
-            type_name: f"capability violation: {capability} on {type_name}",
-        }
-    }
-
-    /// Get error message.
-    public fn message(&self) -> Text {
-        if self.expected_gen == GEN_UNALLOCATED {
-            f"null pointer dereference for {self.type_name}"
+        let description = if expected_gen == GEN_UNALLOCATED {
+            f"null pointer dereference for {type_name}"
         } else {
-            f"use-after-free detected for {self.type_name}: " +
-            f"expected gen={self.expected_gen} epoch={self.expected_epoch}, " +
-            f"actual gen={self.actual_gen} epoch={self.actual_epoch}"
+            f"use-after-free detected for {type_name}: expected gen={expected_gen} epoch={expected_epoch}, actual gen={actual_gen} epoch={actual_epoch}"
+        };
+        UseAfterFreeError {
+            expected_gen, expected_epoch, type_name, description,
+            actual: Maybe.Some((actual_gen, actual_epoch)),
         }
     }
+
+    public fn null_pointer(type_name: Text) -> UseAfterFreeError {
+        let description = f"null pointer dereference for {type_name}";
+        UseAfterFreeError {
+            expected_gen: GEN_UNALLOCATED, expected_epoch: 0,
+            actual: Maybe.None, type_name, description,
+        }
+    }
+
+    public fn capability_violation(capability: Text, type_name: Text) -> UseAfterFreeError {
+        UseAfterFreeError.missing_capability(GEN_UNALLOCATED, 0, capability, type_name)
+    }
+
+    public(in core.mem) fn missing_capability(
+        expected_gen: UInt32, expected_epoch: UInt16, capability: Text, type_name: Text,
+    ) -> UseAfterFreeError {
+        let description = f"capability violation: {capability} on {type_name}";
+        UseAfterFreeError {
+            expected_gen, expected_epoch, actual: Maybe.None, type_name, description,
+        }
+    }
+
+    public(in core.mem) fn invalid_snapshot(
+        expected_gen: UInt32, expected_epoch: UInt16, type_name: Text,
+    ) -> UseAfterFreeError {
+        let description = f"allocation does not match the reference to {type_name} at generation {expected_gen}, epoch {expected_epoch}";
+        UseAfterFreeError { expected_gen, expected_epoch, actual: Maybe.None, type_name, description }
+    }
+
+    public(in core.mem) fn wrong_owner(
+        expected_gen: UInt32, expected_epoch: UInt16, type_name: Text,
+    ) -> UseAfterFreeError {
+        let description = f"mutable owner refers to a different allocation than the reference to {type_name}";
+        UseAfterFreeError { expected_gen, expected_epoch, actual: Maybe.None, type_name, description }
+    }
+
+    public fn expected_snapshot(&self) -> (UInt32, UInt16) { (self.expected_gen, self.expected_epoch) }
+    public fn actual_snapshot(&self) -> Maybe<(UInt32, UInt16)> { self.actual }
+    public fn type_name(&self) -> &Text { &self.type_name }
+    public fn message(&self) -> Text { self.description.clone() }
 }
 
 implement Debug for UseAfterFreeError {
@@ -349,9 +353,9 @@ implement Display for UseAfterFreeError {
 implement PartialEq for UseAfterFreeError {
     fn eq(&self, other: &UseAfterFreeError) -> Bool {
         self.expected_gen == other.expected_gen
-            && self.actual_gen == other.actual_gen
             && self.expected_epoch == other.expected_epoch
-            && self.actual_epoch == other.actual_epoch
+            && self.actual == other.actual
+            && self.description == other.description
             && self.type_name == other.type_name
     }
 }

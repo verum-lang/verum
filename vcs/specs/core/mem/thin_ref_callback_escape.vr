@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312 "reference outlives referent"
+
+module thin_saved_callback;
+mount core.base.memory.Heap;
+mount core.mem.thin_ref.{ThinRef, with_thin_mut};
+fn escape<'a>(handle: &ThinRef<Int>, owner: &mut Heap<Int>, outside: &mut Maybe<&'a mut Int>) {
+    with_thin_mut(handle, owner, |v: &mut Int| { *outside = Maybe.Some(v); }).unwrap();
+}

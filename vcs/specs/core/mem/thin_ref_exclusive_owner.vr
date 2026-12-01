@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E310 "already borrowed as mutable"
+
+module thin_callback_owner_twice;
+mount core.base.memory.Heap;
+mount core.mem.thin_ref.{ThinRef, with_thin_mut};
+fn replace_value(slot: &mut Int) { *slot = 53; }
+fn use_both(handle: ThinRef<Int>, mut owner: Heap<Int>) {
+    let second = handle;
+    let active = &mut owner;
+    with_thin_mut(&second, &mut owner, replace_value).unwrap();
+    with_thin_mut(&handle, active, replace_value).unwrap();
+}

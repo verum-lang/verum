@@ -15,7 +15,7 @@
 // =============================================================================
 
 mount core.mem.thin_ref.{
-    ThinRef, thin_ref_from_heap, deref_thin, deref_thin_mut,
+    ThinRef, deref_thin,
 };
 mount core.mem.header.{
     AllocationHeader, HEADER_SIZE, GEN_INITIAL, GEN_UNALLOCATED,
@@ -377,103 +377,6 @@ fn test_thin_ref_try_deref_no_read_capability() {
     assert(result.is_err());
 }
 
-@test
-fn test_thin_ref_try_deref_mut_success() {
-    let buffer: [Byte; 96] = [0; 96];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(64, 8, 0, CAP_OWNED);
-    }
-
-    let user_ptr = unsafe {
-        ptr_offset(&buffer[0] as &unsafe Byte, HEADER_SIZE as ISize) as &unsafe Int
-    };
-
-    let mut thin = unsafe {
-        ThinRef.from_header(user_ptr, header_ptr, CAP_OWNED)
-    };
-
-    let result = thin.try_deref_mut();
-    assert(result.is_ok());
-
-    // Modify through the reference
-    *result.unwrap() = 123;
-
-    // Verify modification
-    let read_result = thin.try_deref();
-    assert_eq(*read_result.unwrap(), 123);
-}
-
-@test
-fn test_thin_ref_try_deref_mut_no_write_capability() {
-    let buffer: [Byte; 96] = [0; 96];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(64, 8, 0, CAP_OWNED);
-    }
-
-    let user_ptr = unsafe {
-        ptr_offset(&buffer[0] as &unsafe Byte, HEADER_SIZE as ISize) as &unsafe Int
-    };
-
-    // Create ThinRef without WRITE capability
-    let mut thin = unsafe {
-        ThinRef.from_header(user_ptr, header_ptr, CAP_READ)
-    };
-
-    let result = thin.try_deref_mut();
-    assert(result.is_err());
-}
-
-@test
-fn test_thin_ref_try_deref_mut_no_mutable_capability() {
-    let buffer: [Byte; 96] = [0; 96];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(64, 8, 0, CAP_OWNED);
-    }
-
-    let user_ptr = unsafe {
-        ptr_offset(&buffer[0] as &unsafe Byte, HEADER_SIZE as ISize) as &unsafe Int
-    };
-
-    // Create ThinRef with WRITE but no MUTABLE
-    let mut thin = unsafe {
-        ThinRef.new(user_ptr, GEN_INITIAL, 0, CAP_READ_WRITE)
-    };
-
-    let result = thin.try_deref_mut();
-    assert(result.is_err());
-}
-
-@test
-fn test_thin_ref_deref_unchecked() {
-    let buffer: [Byte; 96] = [0; 96];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(64, 8, 0, CAP_OWNED);
-
-        let value_ptr = ptr_offset(&buffer[0] as &unsafe Byte, HEADER_SIZE as ISize) as &unsafe mut Int;
-        ptr_write(value_ptr, 99);
-    }
-
-    let user_ptr = unsafe {
-        ptr_offset(&buffer[0] as &unsafe Byte, HEADER_SIZE as ISize) as &unsafe Int
-    };
-
-    let thin = unsafe {
-        ThinRef.from_header(user_ptr, header_ptr, CAP_READ)
-    };
-
-    // deref_unchecked bypasses validation
-    let value = unsafe { thin.deref_unchecked() };
-    assert_eq(*value, 99);
-}
-
 // =============================================================================
 // Reference Operations Tests
 // =============================================================================
@@ -694,27 +597,6 @@ fn test_deref_thin_function() {
     let result = deref_thin(&thin);
     assert(result.is_ok());
     assert_eq(*result.unwrap(), 777);
-}
-
-@test
-fn test_deref_thin_mut_function() {
-    let buffer: [Byte; 96] = [0; 96];
-    let header_ptr = &buffer[0] as &unsafe mut AllocationHeader;
-
-    unsafe {
-        *header_ptr = AllocationHeader.new(64, 8, 0, CAP_OWNED);
-    }
-
-    let user_ptr = unsafe {
-        ptr_offset(&buffer[0] as &unsafe Byte, HEADER_SIZE as ISize) as &unsafe Int
-    };
-
-    let mut thin = unsafe {
-        ThinRef.from_header(user_ptr, header_ptr, CAP_OWNED)
-    };
-
-    let result = deref_thin_mut(&mut thin);
-    assert(result.is_ok());
 }
 
 // =============================================================================

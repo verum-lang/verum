@@ -48,14 +48,8 @@ mount core.mem.{
 fn integration_uaf_error_default_sentinel_uses_gen_unallocated() {
     // The all-zero record models a null-pointer dereference; the
     // expected_gen field aliases with the GEN_UNALLOCATED sentinel.
-    let e: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: GEN_UNALLOCATED,
-        actual_gen: GEN_UNALLOCATED,
-        expected_epoch: 0 as UInt16,
-        actual_epoch: 0 as UInt16,
-        type_name: "T".to_text(),
-    };
-    assert_eq(e.expected_gen, GEN_UNALLOCATED);
+    let e: UseAfterFreeError = UseAfterFreeError.new(GEN_UNALLOCATED, GEN_UNALLOCATED, 0_u16, 0_u16, "T".to_text());
+    assert_eq(e.expected_snapshot().0, GEN_UNALLOCATED);
     assert(e.message().contains("null pointer"));
 }
 
@@ -64,31 +58,19 @@ fn integration_uaf_error_post_initial_alloc_uses_gen_initial() {
     // After the first allocation cycle, expected_gen == GEN_INITIAL.
     // The error's expected_epoch/actual_epoch sit on the (epoch, caps)
     // packed lane shared with ThinRef.
-    let e: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: GEN_INITIAL,
-        actual_gen: GEN_INITIAL + 1 as UInt32,   // bumped post-free
-        expected_epoch: 7 as UInt16,
-        actual_epoch: 8 as UInt16,
-        type_name: "Heap<Int>".to_text(),
-    };
-    assert(e.expected_gen != GEN_UNALLOCATED);
+    let e: UseAfterFreeError = UseAfterFreeError.new(GEN_INITIAL, GEN_INITIAL + 1_u32, 7_u16, 8_u16, "Heap<Int>".to_text());
+    assert(e.expected_snapshot().0 != GEN_UNALLOCATED);
     // expected != actual ⇒ post-free divergence detected.
-    assert(e.expected_gen != e.actual_gen);
+    assert(e.expected_snapshot().0 != e.actual_snapshot().unwrap().0);
 }
 
 @test
 fn integration_uaf_error_at_gen_max_boundary() {
     // GEN_MAX is the wraparound boundary.  An error captured at
     // gen=GEN_MAX is the last legal pre-wraparound state.
-    let e: UseAfterFreeError = UseAfterFreeError {
-        expected_gen: GEN_MAX,
-        actual_gen: GEN_MAX,
-        expected_epoch: 0xFFFF as UInt16,
-        actual_epoch: 0xFFFF as UInt16,
-        type_name: "Boundary".to_text(),
-    };
-    assert(e.expected_gen < 0xFFFFFFFF as UInt32);
-    assert_eq(e.expected_gen, GEN_MAX);
+    let e: UseAfterFreeError = UseAfterFreeError.new(GEN_MAX, GEN_MAX, 0xFFFF_u16, 0xFFFF_u16, "Boundary".to_text());
+    assert(e.expected_snapshot().0 < 0xFFFFFFFF as UInt32);
+    assert_eq(e.expected_snapshot().0, GEN_MAX);
 }
 
 // =============================================================================

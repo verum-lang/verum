@@ -379,6 +379,11 @@ implement<T> Heap<T> {
         self.epoch
     }
 
+    /// Physical allocation identity used to compare generational snapshots.
+    public(in core) fn allocation_address(&self) -> Int {
+        self.ptr as Int
+    }
+
     /// Validate CBGR (explicit check for debugging).
     ///
 
