@@ -1,0 +1,27 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, shape
+
+module core.math.reshape_checks;
+mount core.math.tensor.resolve_reshape_shape;
+
+fn probe_orders() -> Int {
+    let mixed = resolve_reshape_shape(24, &[2, -1, 3]);
+    if mixed.len() != 3 || mixed[0] != 2 || mixed[1] != 4 || mixed[2] != 3 { return 0; }
+    let first = resolve_reshape_shape(18, &[-1, 3]);
+    let last = resolve_reshape_shape(18, &[3, -1]);
+    if first[0] != 6 || first[1] != 3 || last[0] != 3 || last[1] != 6 { return 0; }
+    let scalar = resolve_reshape_shape(1, &[]);
+    let zero = resolve_reshape_shape(0, &[3, -1]);
+    if scalar.len() != 0 || zero[0] != 3 || zero[1] != 0 { return 0; }
+    let large: ISize = ((~(0 as USize)) >> 1) as ISize;
+    let empty = resolve_reshape_shape(0, &[large, large, 0]);
+    let inferred_empty = resolve_reshape_shape(0, &[large, large, -1]);
+    if inferred_empty[0] != large as USize || inferred_empty[1] != large as USize || inferred_empty[2] != 0 { return 0; }
+    if empty[0] != large as USize || empty[1] != large as USize || empty[2] != 0 { return 0; }
+    1
+}
+
+fn main() -> Int { if probe_orders() == 1 { 0 } else { 1 } }

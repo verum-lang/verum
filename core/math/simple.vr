@@ -61,7 +61,7 @@ mount super.tensor.{
     from_list as tensor_from_list,
     matmul as tensor_matmul,
     transpose as tensor_transpose,
-    reshape as tensor_reshape,
+    reshape as tensor_reshape, resolve_reshape_shape,
     squeeze as tensor_squeeze,
     unsqueeze as tensor_unsqueeze,
     sum as tensor_sum,
@@ -215,29 +215,8 @@ public fn transpose(a: &SimpleTensor) -> SimpleTensor {
 // let y = reshape(&x, &[2, -1]); // Auto-infer second dim
 // ```
 public fn reshape(a: &SimpleTensor, shape: &[ISize]) -> SimpleTensor {
-    // Convert shape with possible -1 to actual sizes
-    let numel = a.numel();
-    let mut new_shape = List.new();
-    let mut infer_idx: Maybe<USize> = Maybe.None;
-    let mut known_product: USize = 1;
-
-    for (i, s) in shape.iter().enumerate() {
-        if *s == -1 {
-            infer_idx = Maybe.Some(i);
-            new_shape.push(0);  // Placeholder
-        } else {
-            let dim = *s as USize;
-            known_product *= dim;
-            new_shape.push(dim);
-        }
-    }
-
-    // Infer -1 dimension
-    if let Maybe.Some(idx) = infer_idx {
-        new_shape[idx] = numel / known_product;
-    }
-
-    tensor_reshape(a, &new_shape)
+    let resolved = resolve_reshape_shape(a.numel(), shape);
+    tensor_reshape(a, resolved.as_slice())
 }
 
 // Remove dimensions of size 1

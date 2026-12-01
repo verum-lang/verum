@@ -1,0 +1,14 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: element count must match
+// @tags: math, tensor, shape
+
+module core.math.reshape_checks;
+mount core.math.tensor.resolve_reshape_shape;
+fn probe_reshape_guard() -> Int {
+    let result = resolve_reshape_shape(7, &[2, -1]);
+    result.len() as Int
+}
+
+fn main() -> Int { probe_reshape_guard() }
