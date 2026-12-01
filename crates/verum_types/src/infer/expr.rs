@@ -1750,13 +1750,26 @@ impl TypeChecker {
     fn check_record_field_value(
         &mut self,
         field_init: &verum_ast::expr::FieldInit,
-        value_expr: &Expr,
         expected_field_ty: &Type,
         type_name: &str,
     ) -> Result<()> {
+        // A shorthand binding transfers or borrows under the same field contract
+        // as an explicit path. Its field span also carries aggregate loan evidence.
+        let shorthand;
+        let value_expr = if let Some(value) = &field_init.value {
+            value
+        } else {
+            shorthand = Expr::ident(field_init.name.clone());
+            &shorthand
+        };
         let diag_len_before = self.diagnostics.len();
         match self.check_expr(value_expr, expected_field_ty) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                if field_init.value.is_none() {
+                    self.observe_record_shorthand_origins(field_init, expected_field_ty);
+                }
+                Ok(())
+            }
             // Plain type mismatch → field-scoped diagnostic, then keep going so
             // sibling fields are still checked (report ALL bad fields, not just
             // the first).
@@ -2032,27 +2045,9 @@ impl TypeChecker {
                             }
                         };
 
-                        if let Some(ref value_expr) = field_init.value {
-                            self.check_record_field_value(
-                                field_init,
-                                value_expr,
-                                expected_field_ty,
-                                type_name.as_str(),
-                            )?;
-                        } else {
-                            // Shorthand syntax
-                            if let Some(scheme) = self.ctx.env.lookup(field_name.as_str()).cloned() {
-                                let var_ty = self.instantiate_value_scheme(&scheme, field_init.span)?;
-                                self.unifier
-                                    .unify(&var_ty, expected_field_ty, field_init.span)?;
-                                self.observe_record_shorthand_origins(field_init, expected_field_ty);
-                            } else {
-                                return Err(TypeError::UnboundVariable {
-                                    name: field_name,
-                                    span: field_init.span,
-                                });
-                            }
-                        }
+                        self.check_record_field_value(
+                            field_init, expected_field_ty, type_name.as_str(),
+                        )?;
                     }
 
                     // MISSING-FIELD-CHECK-PARITY-1 (T1367): every field the type
@@ -10145,6 +10140,7 @@ impl TypeChecker {
                             verum_common::Text,
                             Type,
                         > = indexmap::IndexMap::new();
+                        let variant_path = format!("{type_name}.{variant_name}");
 
                         for field_init in fields {
                             let field_name = field_init.name.name.as_str();
@@ -10162,38 +10158,10 @@ impl TypeChecker {
                                     }
                                 };
 
-                            // Handle shorthand syntax
-                            let field_ty =
-                                if let Some(ref value_expr) = field_init.value {
-                                    self.check_record_field_value(
-                                        field_init,
-                                        value_expr,
-                                        expected_field_ty,
-                                        &format!("{}.{}", type_name, variant_name),
-                                    )?;
-                                    expected_field_ty.clone()
-                                } else {
-                                    match self.ctx.env.lookup(field_name).cloned() {
-                                        Some(scheme) => {
-                                            let var_ty = self.instantiate_value_scheme(&scheme, field_init.span)?;
-                                            self.unifier.unify(
-                                                &var_ty,
-                                                expected_field_ty,
-                                                field_init.span,
-                                            )?;
-                                            self.observe_record_shorthand_origins(field_init, expected_field_ty);
-                                            expected_field_ty.clone()
-                                        }
-                                        None => {
-                                            return Err(TypeError::UnboundVariable {
-                                                name: field_name.to_text(),
-                                                span: field_init.span,
-                                            });
-                                        }
-                                    }
-                                };
-
-                            provided_fields.insert(field_name.into(), field_ty);
+                            self.check_record_field_value(
+                                field_init, expected_field_ty, &variant_path,
+                            )?;
+                            provided_fields.insert(field_name.into(), expected_field_ty.clone());
                         }
 
                         // Validate all required fields are present
@@ -10384,41 +10352,8 @@ impl TypeChecker {
                     }
                 };
 
-                // Handle shorthand syntax: { x } means { x: x }
-                let field_ty = if let Some(ref value_expr) = field_init.value {
-                    // Explicit value provided: check against expected type
-                    self.check_record_field_value(
-                        field_init,
-                        value_expr,
-                        expected_field_ty,
-                        type_name.as_str(),
-                    )?;
-                    expected_field_ty.clone()
-                } else {
-                    // Shorthand: lookup variable in environment
-                    match self.ctx.env.lookup(field_name).cloned() {
-                        Some(scheme) => {
-                            let var_ty = self.instantiate_value_scheme(&scheme, field_init.span)?;
-                            // Check if variable type matches expected field type
-                            self.unifier.unify(
-                                &var_ty,
-                                expected_field_ty,
-                                field_init.span,
-                            )?;
-                            self.observe_record_shorthand_origins(field_init, expected_field_ty);
-                            expected_field_ty.clone()
-                        }
-                        None => {
-                            return Err(TypeError::UnboundVariable {
-                                name: field_name.to_text(),
-                                span: field_init.span,
-                            });
-                        }
-                    }
-                };
-
-                // Add to provided fields (overriding base if present)
-                provided_fields.insert(field_name.into(), field_ty);
+                self.check_record_field_value(field_init, expected_field_ty, type_name.as_str())?;
+                provided_fields.insert(field_name.into(), expected_field_ty.clone());
             }
 
             // Step 5: Validate all required fields are present

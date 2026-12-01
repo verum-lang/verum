@@ -77,3 +77,46 @@ fn ordinary_copy_does_not_apply_affine_consumption() {
     );
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+const AGGREGATES: &str = "
+    type affine Ticket is { number: Int };
+    type Holder<T> is { entry: T };
+    type Message<T> is Full { entry: T } | Empty;
+    fn observe(holder: &Holder<Ticket>) -> Int { holder.entry.number }
+";
+
+#[test]
+fn shorthand_and_explicit_fields_consume_the_same_affine_binding() {
+    for field in ["entry", "entry: entry"] {
+        for body in [
+            format!("let first = Holder {{ {field} }}; let second = Holder {{ {field} }}; 0"),
+            format!("let first: Holder<Ticket> = Holder {{ {field} }}; entry.number"),
+            format!("let first: Message<Ticket> = Message.Full {{ {field} }}; entry.number"),
+            format!("let first = Message.Full {{ {field} }}; entry.number"),
+            format!("observe(&Holder {{ {field} }}); entry.number"),
+        ] {
+            let source: Text =
+                format!("{AGGREGATES} fn check(entry: Ticket) -> Int {{ {body} }}").into();
+            let errors = diagnostics(&source);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("MovedValueUsed") || e.contains("PartiallyMovedValue")),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn aggregate_fields_preserve_borrowed_and_copyable_values() {
+    for body in [
+        "fn one(entry: Ticket) -> Int { let holder = Holder { entry }; holder.entry.number }",
+        "fn repeated(entry: Int) -> Int { let a = Holder { entry }; let b = Holder { entry }; a.entry + b.entry }",
+        "fn borrowed(entry: &Ticket) -> Int { let a = Holder { entry }; let b = Holder { entry }; a.entry.number + b.entry.number }",
+        "fn choices(entry: Ticket, flag: Bool) -> Message<Ticket> { if flag { Message.Full { entry } } else { Message.Full { entry } } }",
+    ] {
+        let source: Text = format!("{AGGREGATES} {body}").into();
+        assert!(diagnostics(&source).is_empty(), "{source}");
+    }
+}
