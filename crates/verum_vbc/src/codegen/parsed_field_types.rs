@@ -122,6 +122,7 @@ impl Visitor for TypeEdits<'_> {
             | TypeKind::CheckedReference { .. }
             | TypeKind::UnsafeReference { .. }
             | TypeKind::Pointer { .. }
+            | TypeKind::VolatilePointer { .. }
             | TypeKind::Function { .. } => walk_type(self, ty),
             kind if kind.primitive_name().is_some() => {}
             // Includes type lambdas and dependent binders. They must not be

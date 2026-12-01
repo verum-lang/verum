@@ -620,6 +620,7 @@ impl VbcCodegen {
                 | TypeKind::CheckedReference { inner, .. }
                 | TypeKind::UnsafeReference { inner, .. }
                 | TypeKind::Pointer { inner, .. }
+                | TypeKind::VolatilePointer { inner, .. }
                 | TypeKind::Slice(inner) => supported(inner, depth + 1, budget, cg, declaration, scope, declared_ids, binders, retained),
                 TypeKind::Array { element, size } => {
                     size.is_some() && supported(element, depth + 1, budget, cg, declaration, scope, declared_ids, binders, retained)

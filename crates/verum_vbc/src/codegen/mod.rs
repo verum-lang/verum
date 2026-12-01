@@ -17770,7 +17770,7 @@ impl VbcCodegen {
                 TypeKind::UnsafeReference { inner, mutable } => {
                     Some((inner, *mutable, crate::types::CbgrTier::Tier2))
                 }
-                TypeKind::Pointer { inner, mutable } => {
+                TypeKind::Pointer { inner, mutable } | TypeKind::VolatilePointer { inner, mutable } => {
                     Some((inner, *mutable, crate::types::CbgrTier::Tier2))
                 }
                 _ => None,
@@ -17796,7 +17796,7 @@ impl VbcCodegen {
         // registration actually uses). `&unsafe Byte` serialized as U8
         // made the AOT parameter i8-wide and the caller truncated the
         // pointer to its low byte.
-        if matches!(&ty.kind, TypeKind::UnsafeReference { .. }) {
+        if matches!(&ty.kind, TypeKind::UnsafeReference { .. } | TypeKind::Pointer { .. } | TypeKind::VolatilePointer { .. }) {
             return Ok(TypeRef::Concrete(TypeId::PTR));
         }
         if let TypeKind::Reference { inner, .. }
@@ -18292,7 +18292,7 @@ impl VbcCodegen {
             // the whole 677-site `&unsafe` syscall/FFI belt shares this
             // shape). Raw pointers are opaque by definition: no consumer
             // legitimately reads a pointee width out of them.
-            TypeKind::UnsafeReference { .. } | TypeKind::Pointer { .. } => {
+            TypeKind::UnsafeReference { .. } | TypeKind::Pointer { .. } | TypeKind::VolatilePointer { .. } => {
                 TypeRef::Concrete(TypeId::PTR)
             }
             TypeKind::Reference { inner, .. }
@@ -18598,6 +18598,10 @@ impl VbcCodegen {
                 let prefix = if *mutable { "*mut " } else { "*const " };
                 self.extract_type_name_at(inner, false)
                     .map(|n| format!("{}{}", prefix, n))
+            }
+            TypeKind::VolatilePointer { inner, mutable } => {
+                let qualifier = if *mutable { "*volatile mut " } else { "*volatile " };
+                self.extract_type_name_at(inner, false).map(|name| format!("{qualifier}{name}"))
             }
             TypeKind::UnsafeReference { inner, .. } => self
                 .extract_type_name_at(inner, false)
@@ -22571,6 +22575,10 @@ impl VbcCodegen {
             TypeKind::Pointer { inner, mutable, .. } => {
                 let prefix = if *mutable { "*mut " } else { "*const " };
                 format!("{}{}", prefix, Self::render_type_name(inner, qualified_paths, bound_path))
+            }
+            TypeKind::VolatilePointer { inner, mutable } => {
+                let qualifier = if *mutable { "*volatile mut " } else { "*volatile " };
+                format!("{qualifier}{}", Self::render_type_name(inner, qualified_paths, bound_path))
             }
             // Refinement types erase to their base at runtime — the
             // carrier name IS the base name (`Float{>= 0.0, <= 1.0}` →

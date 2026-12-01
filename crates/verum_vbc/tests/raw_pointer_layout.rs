@@ -30,6 +30,30 @@ fn variants(module: VbcModule) -> [VbcModule; 2] {
 }
 
 #[test]
+fn volatile_formals_retain_their_pointee_while_using_the_pointer_abi() {
+    use verum_vbc::types::Mutability;
+    let source = "
+        fn choose<T>(read: *volatile T, write: *volatile mut T) -> *volatile T { read }
+    ";
+    for unit in [false, true] {
+        for module in variants(compile(source, unit)) {
+            verum_vbc::validate::validate_module(&module).unwrap();
+            let function = module.get_function(module.find_function_by_name("pointer_layout.choose").unwrap()).unwrap();
+            let formals = function.semantic_parameter_types().unwrap();
+            for (index, permission) in [Mutability::Immutable, Mutability::Mutable].into_iter().enumerate() {
+                let expected = TypeRef::Reference {
+                    inner: Box::new(TypeRef::Generic(TypeParamId(0))),
+                    mutability: permission,
+                    tier: CbgrTier::Tier2,
+                };
+                assert_eq!(formals[index], Some(expected));
+                assert_eq!(function.params[index].type_ref, TypeRef::Concrete(TypeId::PTR));
+            }
+        }
+    }
+}
+
+#[test]
 fn generic_raw_pointee_and_integer_offset_survive_both_publication_paths() {
     for unit in [false, true] {
         for module in variants(compile(r#"
