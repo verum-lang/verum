@@ -78,7 +78,10 @@ fn an_exact_impl_does_not_hide_a_conditional_impl_of_another_protocol() {
         let (_, rejected) = check(&format!(
             "{source} fn read(p: &Parcel<Outsider>) -> Int {{ p.inspect() }}"
         ), &[]);
-        assert!(rejected.iter().any(|error| error.contains("inspect")), "{rejected:?}");
+        assert!(rejected.iter().any(|error| {
+            error.contains("E405") && error.contains("Parcel<demo.main.Outsider>: demo.main.Inspect")
+                && error.contains("demo.main.Outsider: demo::main::Allowed")
+        }), "{rejected:?}");
     }
 }
 
