@@ -196,6 +196,30 @@ impl ProtocolChecker {
         Obligations::new(self, environment).assumption(subject, bound)
     }
 
+    /// Collect every proof of one applied protocol, including the equalities
+    /// on inherited edges. Different paths must agree on each fixed member.
+    pub(super) fn selected_assumption(
+        &self, receiver: &Type, application: &ProtocolBound, environment: ConstraintEnvironment<'_>,
+    ) -> Result<Option<ProtocolBound>, Text> {
+        let mut selected: Option<ProtocolBound> = None;
+        Obligations::new(self, environment).visit_assumptions(receiver, |subject, bound, _| {
+            if self.types_structurally_equal(subject, receiver) && self.bound_entails(bound, application) {
+                let selected = selected.get_or_insert_with(|| application.clone());
+                for (member, value) in &bound.associated_types {
+                    if let Some(prior) = selected.associated_types.get(member) {
+                        if !self.types_structurally_equal(prior, value) {
+                            return Err("symbolic family has conflicting associated equalities".into());
+                        }
+                    } else {
+                        selected.associated_types.insert(member.clone(), value.clone());
+                    }
+                }
+            }
+            Ok(false)
+        })?;
+        Ok(selected)
+    }
+
     pub(crate) fn projected_value_bounds(
         &self, subject: &Type, environment: ConstraintEnvironment<'_>,
     ) -> Result<List<ProtocolBound>, Text> {
@@ -252,6 +276,37 @@ impl<'a> Obligations<'a> {
     }
 
     fn assumption(&mut self, ty: &Type, expected: &ProtocolBound) -> Result<bool, Text> {
+        let checker = self.checker;
+        self.visit_assumptions(ty, |subject, actual, assumptions| {
+            if checker.types_structurally_equal(subject, ty) && checker.bound_entails(actual, expected) {
+                return Ok(true);
+            }
+            if checker.types_structurally_equal(subject, ty)
+                && !actual.is_negative && !expected.is_negative
+                && checker.paths_equal(&actual.protocol, &expected.protocol)
+                && actual.args.len() == expected.args.len()
+                && actual.args.iter().zip(&expected.args).all(|(a, b)| checker.types_structurally_equal(a, b))
+            {
+                let mut proved = true;
+                for name in expected.associated_types.keys() {
+                    let equations = checker.associated_premise_equations(
+                        ty, expected, name, assumptions,
+                    )?;
+                    if equations.is_empty() || !equations.iter().all(|(a, b)| checker.types_structurally_equal(a, b)) {
+                        proved = false;
+                        break;
+                    }
+                }
+                if proved { return Ok(true); }
+            }
+            Ok(false)
+        })
+    }
+
+    fn visit_assumptions(
+        &mut self, ty: &Type,
+        mut visit: impl FnMut(&Type, &ProtocolBound, &[WhereClause]) -> Result<bool, Text>,
+    ) -> Result<bool, Text> {
         let assumptions = self.projection_premises(ty)?;
         let mut pending: Vec<_> = assumptions
             .iter()
@@ -266,27 +321,7 @@ impl<'a> Obligations<'a> {
             .map(|bound| (ty.clone(), bound)));
         let mut seen: Vec<(Type, ProtocolBound)> = Vec::new();
         while let Some((subject, actual)) = pending.pop() {
-            if self.same(&subject, ty) && self.checker.bound_entails(&actual, expected) {
-                return Ok(true);
-            }
-            if self.same(&subject, ty)
-                && !actual.is_negative && !expected.is_negative
-                && self.checker.paths_equal(&actual.protocol, &expected.protocol)
-                && actual.args.len() == expected.args.len()
-                && actual.args.iter().zip(&expected.args).all(|(a, b)| self.same(a, b))
-            {
-                let mut proved = true;
-                for name in expected.associated_types.keys() {
-                    let equations = self.checker.associated_premise_equations(
-                        ty, expected, name, &assumptions,
-                    )?;
-                    if equations.is_empty() || !equations.iter().all(|(a, b)| self.same(a, b)) {
-                        proved = false;
-                        break;
-                    }
-                }
-                if proved { return Ok(true); }
-            }
+            if visit(&subject, &actual, &assumptions)? { return Ok(true); }
             if actual.is_negative
                 || seen.iter().any(|(prior, bound)| {
                     self.same(prior, &subject)

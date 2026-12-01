@@ -3700,6 +3700,7 @@ impl TypeChecker {
                 // Negation: check via Neg protocol or neg method.
                 // Refinement types unwrap to their base type for negation.
                 // Sized integers (Int8-Int64, I8-I64, ISize) also support negation.
+                if let Some(output) = self.declared_negation_output(inner_ty, span)? { return Ok(output); }
                 match inner_ty {
                     Type::Int => Ok(Type::int()),
                     Type::Float => Ok(Type::float()),
@@ -3776,7 +3777,6 @@ impl TypeChecker {
                         }
                     }
                     Type::Var(_) => {
-                        // Type variable - default to Int for now
                         self.unifier.unify(inner_ty, &Type::int(), span)?;
                         Ok(Type::int())
                     }

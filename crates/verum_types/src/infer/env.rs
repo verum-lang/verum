@@ -12171,6 +12171,9 @@ with .to_float() or .to_int() (at {:?})",
                 // Negation: check via Neg protocol or neg method.
                 // Refinement types unwrap to their base type for negation.
                 let result = self.synth_expr(expr)?;
+                if let Some(output) = self.declared_negation_output(&result.ty, _span)? {
+                    return Ok(InferResult::new(output));
+                }
                 match &result.ty {
                     Type::Int => Ok(InferResult::new(Type::int())),
                     Type::Float => Ok(InferResult::new(Type::float())),

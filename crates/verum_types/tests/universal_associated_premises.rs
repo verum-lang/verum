@@ -186,3 +186,43 @@ fn a_later_binder_must_still_belong_to_the_implementation() {
         .replace("type Factory", "type Derived is protocol extends Stream<Item=Int> {}; type Factory");
     reject(&base);
 }
+
+#[test]
+fn unary_negation_uses_the_selected_implementations_output() {
+    let neg = "type Neg is protocol { type Output; fn neg(self)->Self.Output; };";
+    for (output, body) in [
+        ("Int", "fn value<T:Neg<Output=Int>>(v:T)->Int{-v}"),
+        ("Int", "fn value<T:Neg<Output=T>>(v:T)->T{-v}"),
+        ("Int", "fn value<T:Neg>(v:T)->T.Output{-v}"),
+        ("Int", "fn value(v:Sample)->Int{-v}"),
+        ("Bool", "fn value(v:Sample)->Bool{-v}"),
+    ] {
+        let literal = if output == "Bool" { "true" } else { "9" };
+        accept(&format!("{neg} type Sample is {{}}; implement Neg for Sample {{
+            type Output={output}; fn neg(self)->{output}{{{literal}}} }} {body}"));
+    }
+    let sample = "type Sample is {}; implement Neg for Sample { type Output=Int; fn neg(self)->Int{9} }";
+    reject(&format!("{neg}{sample} fn wrong(v:Sample)->Sample{{-v}}"));
+    for invalid in [
+        "fn wrong<T>(v:T)->Int{-v}",
+        "fn wrong<T:Neg<Output=Bool>>(v:T)->Int{-v}",
+        "type Other is protocol { type Output; fn neg(self)->Self.Output; }; fn wrong<T:Other<Output=Int>>(v:T)->Int{-v}",
+    ] { reject(&format!("{neg}{invalid}")); }
+}
+
+#[test]
+fn operator_output_keeps_its_inherited_owner_and_each_equality() {
+    let parents = "type Neg is protocol { type Output; fn neg(self)->Self.Output; };
+        type Other is protocol { type Output; }; type Signed<T> is protocol extends Neg<Output=T> {};
+        type More is protocol extends Signed<Bool> {};";
+    for order in ["Other<Output=Int> + More", "More + Other<Output=Int>"] {
+        let api = format!("{parents} type Combined is protocol extends {order} {{}};");
+        accept(&format!("{api} fn value<T:Combined>(v:T)->Bool{{-v}}"));
+        reject(&format!("{api} fn value<T:Combined>(v:T)->Int{{-v}}"));
+    }
+    let family = format!("{parents} type Family is protocol {{ type Item; }};");
+    accept(&format!("{family} fn value<T:Family>(v:T.Item)->Bool where T.Item:Signed<Bool>{{-v}}"));
+    reject(&format!("{family} fn value<T:Family>(v:T.Item)->Int where T.Item:Signed<Bool>{{-v}}"));
+    reject(&format!("{parents} type Conflict is protocol extends Signed<Bool> + Signed<Int> {{}};
+        fn wrong<T:Conflict>(v:T)->Int{{-v}}"));
+}

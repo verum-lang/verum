@@ -259,7 +259,7 @@ impl OperatorProtocols {
                 protocol: "Neg".into(),
                 method: "neg".into(),
                 commutative: false,
-                output_strategy: OutputStrategy::SameAsOperand,
+                output_strategy: OutputStrategy::Associated,
             },
         );
         unary_ops.insert(
