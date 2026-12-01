@@ -142,6 +142,13 @@ impl std::fmt::Debug for ReceiverProofs {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ReceiverOperation {
+    Ordinary,
+    TransferElement,
+    ReborrowClosedStorage,
+}
+
 struct PreparedReceiver {
     source: CallableSource,
     checker: Heap<TypeChecker>,
@@ -186,7 +193,7 @@ impl TypeChecker {
                     if matches!(params.as_slice(), [input] if self.types_equivalent(element, input))
                         && self.unifier.apply(return_type) == Type::Unit);
         if carrier.is_none() {
-            let fields = self.extract_record_fields(&inner).ok()?;
+            let fields = self.resolve_to_record_type(&inner)?;
             if !fields.values().any(|field| match field {
                 Type::Reference { mutable: true, inner } => matches!(inner.as_ref(), Type::DynProtocol { .. })
                     || !self.may_supply_call_borrow(inner),
@@ -195,7 +202,7 @@ impl TypeChecker {
                 return None;
             }
         }
-        let (owner, source, needs_transfer) =
+        let (owner, source, operation) =
             self.receiver_forwarding_target(span, &inner, element_parameter)?;
         let previous = self
             .source_type_registration
@@ -218,7 +225,7 @@ impl TypeChecker {
                 }
             }
         };
-        let result = prepared.prove(&owner, &inner, source, element_parameter, needs_transfer);
+        let result = prepared.prove(&owner, &inner, source, element_parameter, operation);
         if !snapshot.shares_read_context(&self.module_registry.read()) {
             return None;
         }
@@ -236,17 +243,17 @@ impl PreparedReceiver {
         receiver: &Type,
         source: SourceFunction,
         element_parameter: bool,
-        needs_transfer: bool,
+        operation: ReceiverOperation,
     ) -> Option<ReceiverLoanWrites> {
         let mut remaining =
             MAX_SOURCE_CALL_STEPS.checked_sub(source.source.module().items.len())?;
         let checker = &mut self.checker;
         enum Visit {
-            Enter(SourceFunction),
+            Enter(SourceFunction, ReceiverOperation),
             Leave(SourceFunction),
         }
         let root = source.identity();
-        let mut pending = List::from_single(Visit::Enter(source));
+        let mut pending = List::from_single(Visit::Enter(source, operation));
         let mut active = Set::new();
         let mut proved = Map::new();
         let mut writes = List::new();
@@ -254,8 +261,8 @@ impl PreparedReceiver {
         let mut transforms = Map::new();
         while let Some(visit) = pending.pop() {
             remaining = remaining.checked_sub(1)?;
-            let selected = match visit {
-                Visit::Enter(selected) => selected,
+            let (selected, operation) = match visit {
+                Visit::Enter(selected, operation) => (selected, operation),
                 Visit::Leave(selected) => {
                     active.remove(&selected.identity());
                     proved.insert(selected.identity(), selected);
@@ -298,7 +305,7 @@ impl PreparedReceiver {
             let store = if selected.identity() == root && element_parameter {
                 let store =
                     checker.unconditional_element_store(selected.declaration(), &mut remaining);
-                if needs_transfer && store.is_none() {
+                if operation == ReceiverOperation::TransferElement && store.is_none() {
                     return None;
                 }
                 stores_element = store.is_some();
@@ -306,8 +313,13 @@ impl PreparedReceiver {
             } else {
                 None
             };
+            if operation == ReceiverOperation::ReborrowClosedStorage {
+                checker.isolated_reborrow_body(selected.declaration(), None, &mut remaining)?;
+                pending.push(Visit::Leave(selected));
+                continue;
+            }
             if let Some(referent) = checker.dynamic_field_reborrow(receiver, selected.declaration()) {
-                checker.isolated_reborrow_body(selected.declaration(), &referent, &mut remaining)?;
+                checker.isolated_reborrow_body(selected.declaration(), Some(&referent), &mut remaining)?;
                 pending.push(Visit::Leave(selected));
                 continue;
             }
@@ -333,12 +345,12 @@ impl PreparedReceiver {
             }
             pending.push(Visit::Leave(selected));
             for (call, receiver) in calls {
-                let (nested_owner, nested, _) =
+                let (nested_owner, nested, operation) =
                     checker.receiver_forwarding_target(call, &receiver, false)?;
                 if &nested_owner != owner {
                     return None;
                 }
-                pending.push(Visit::Enter(nested));
+                pending.push(Visit::Enter(nested, operation));
             }
         }
         // A registered signature fixes the by-value calling convention. Check
@@ -370,7 +382,7 @@ impl TypeChecker {
         span: Span,
         receiver: &Type,
         element_parameter: bool,
-    ) -> Option<(Text, SourceFunction, bool)> {
+    ) -> Option<(Text, SourceFunction, ReceiverOperation)> {
         let Type::Reference { inner, .. } = self.type_registry.declared_receiver(span)? else {
             return None;
         };
@@ -392,7 +404,6 @@ impl TypeChecker {
         let (owner, declaration) = self.type_registry.callable_declaration(span)?;
         if has_implicit_call_computation(declaration)
             || declaration.throws_clause.is_some()
-            || !declaration.generics.is_empty()
             || declaration.is_unsafe
             || declaration.is_variadic
         {
@@ -400,8 +411,14 @@ impl TypeChecker {
         }
         let owner = owner.clone();
         let selected = self.selected_callable_source(span, &owner, declaration)?;
+        if self.closed_storage_reborrow(receiver, selected.declaration(), &params, &return_type, span) {
+            return Some((owner, selected, ReceiverOperation::ReborrowClosedStorage));
+        }
+        if !selected.declaration().generics.is_empty() {
+            return None;
+        }
         if self.dynamic_field_reborrow(receiver, selected.declaration()).is_some() {
-            return Some((owner, selected, false));
+            return Some((owner, selected, ReceiverOperation::Ordinary));
         }
         let borrowed_backing =
             params.is_empty() && self.returns_shared_receiver_backing(receiver, span);
@@ -410,7 +427,7 @@ impl TypeChecker {
         {
             return None;
         }
-        let mut needs_transfer = false;
+        let mut operation = ReceiverOperation::Ordinary;
         for parameter in &params {
             let value = match parameter {
                 Type::Reference {
@@ -423,10 +440,10 @@ impl TypeChecker {
                 if !element_parameter {
                     return None;
                 }
-                needs_transfer = true;
+                operation = ReceiverOperation::TransferElement;
             }
         }
-        Some((owner, selected, needs_transfer))
+        Some((owner, selected, operation))
     }
 
     /// Keep managed values whose cleanup is known, including unused owned
