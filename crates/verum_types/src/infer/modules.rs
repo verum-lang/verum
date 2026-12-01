@@ -14269,6 +14269,10 @@ impl TypeChecker {
                     mutable: *mutable,
                 }
             }
+            Type::VolatilePointer { inner, mutable } => Type::VolatilePointer {
+                inner: Box::new(self.substitute_type_vars_impl(inner, subst, d)),
+                mutable: *mutable,
+            },
             Type::Refined { base, predicate } => {
                 let subst_base = Box::new(self.substitute_type_vars_impl(base, subst, d));
                 // Audit-A4: substitute meta-param references inside the
@@ -14481,6 +14485,14 @@ impl TypeChecker {
                 mutable: *mutable,
             },
             Type::UnsafeReference { inner, mutable } => Type::UnsafeReference {
+                inner: Box::new(self.substitute_type_params_impl(inner, param_subst, d)),
+                mutable: *mutable,
+            },
+            Type::Pointer { inner, mutable } => Type::Pointer {
+                inner: Box::new(self.substitute_type_params_impl(inner, param_subst, d)),
+                mutable: *mutable,
+            },
+            Type::VolatilePointer { inner, mutable } => Type::VolatilePointer {
                 inner: Box::new(self.substitute_type_params_impl(inner, param_subst, d)),
                 mutable: *mutable,
             },

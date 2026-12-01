@@ -44,6 +44,29 @@ fn accepts(source: &str, providers: &[(&str, &str)]) {
     assert!(errors.is_empty(), "{source}\n{errors:?}");
 }
 
+#[test]
+fn generic_record_fields_preserve_pointer_pointees_and_permissions() {
+    for kind in ["*mut", "*const", "*volatile mut", "*volatile"] {
+        let declaration = format!("type Port<T> is {{ address: {kind} T }};");
+        let method = |pointee: &str| {
+            format!(
+                "{declaration} implement Port<UInt32> {{ \
+                    fn address_of(&self) -> {kind} {pointee} {{ self.address }} \
+                 }}"
+            )
+        };
+        accepts(&method("UInt32"), &[]);
+        rejects_call(&method("Bool"), &[]);
+    }
+
+    rejects_call(
+        "type Port<T> is { address: *volatile T }; implement Port<UInt32> { \
+             fn writable(&self) -> *volatile mut UInt32 { self.address } \
+         }",
+        &[],
+    );
+}
+
 fn rejects_call(source: &str, providers: &[(&str, &str)]) {
     let (_, errors) = checked(source, providers);
     assert!(!errors.is_empty(), "incompatible receiver was accepted: {source}");
