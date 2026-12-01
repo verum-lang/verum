@@ -1913,7 +1913,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
                 Ok(())
             }
             CopyNode::List { element, .. } => self.list(frame, *element, None, plan),
-            CopyNode::Array { element, length, .. } => self.list(frame, *element, Some(*length), plan),
+            CopyNode::Array { element, fixed_length, .. } => self.list(frame, *element, *fixed_length, plan),
             CopyNode::Map { owner, .. } => self.container(frame, *owner, true),
             CopyNode::Deque { owner, .. } => self.container(frame, *owner, false),
             CopyNode::Shared {
@@ -1962,9 +1962,9 @@ pub(super) fn lower<'ctx>(
                 }
                 return super::lower_mov(ctx, dst, src);
             }
-            CopyNode::Array { length, packed, .. } => match ctx.array_storage_fact(src) {
+            CopyNode::Array { fixed_length, packed, .. } => match ctx.array_storage_fact(src) {
                 Some(ArrayResultFact::Packed { width, float, count }) => {
-                    if count != *length || *packed != Some(verum_vbc::array_storage::PackedElement { width, float }) {
+                    if fixed_length.is_some_and(|expected| count != expected) || *packed != Some(verum_vbc::array_storage::PackedElement { width, float }) {
                         return Err(LlvmLoweringError::UnprovenArrayStorage(
                             "packed array encoding or extent differs from its declaration".into(),
                         ));

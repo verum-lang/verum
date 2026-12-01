@@ -186,11 +186,9 @@ fn build_inner(
     // A runtime extent still carries its exact element declaration. The storage
     // supplies the initialized prefix; only a fixed extent asserts its length.
     let array = match ty {
-        TypeRef::Array { element, length } => Some((element.as_ref(), Some(*length))),
-        TypeRef::Instantiated { base: TypeId::ARRAY, .. } => Some((
-            ty.runtime_array_element().ok_or("runtime-extent array destruction requires one declared element witness")?,
-            None,
-        )),
+        TypeRef::Array { .. } | TypeRef::Instantiated { base: TypeId::ARRAY, .. } => Some(
+            ty.array_storage_parts().ok_or("array destruction requires one declared element witness")?
+        ),
         _ => None,
     };
     if let Some((element_type, fixed_length)) = array {

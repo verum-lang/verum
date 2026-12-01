@@ -471,14 +471,14 @@ fn inspect<'a>(
                 return Ok((operation, children, allocations, true));
             }
             CopyNode::List { element, .. } | CopyNode::Array { element, .. } => {
-                let shape = if let CopyNode::Array { length, packed, .. } = &plan.nodes[node.0]
+                let shape = if let CopyNode::Array { fixed_length, packed, .. } = &plan.nodes[node.0]
                     && let Some((data, len, encoding)) = state.heap.array_copy_view(source)?
                 {
                     if let Some(owner) = encoding.packed_type() {
                         let (width, float) = heap::typed_array_element_spec(owner)
                             .ok_or_else(|| invalid("unknown packed array encoding"))?;
                         if *packed != Some(PackedElement { width, float })
-                            || u64::try_from(len).ok() != Some(*length)
+                            || fixed_length.is_some_and(|count| u64::try_from(len).ok() != Some(count))
                         {
                             return Err(invalid("packed array encoding or extent differs from its declaration"));
                         }
@@ -491,8 +491,8 @@ fn inspect<'a>(
                 } else {
                     list_storage::CopyElements::resolve(state, source).map_err(preparation_error)?
                 };
-                if let CopyNode::Array { length, packed, .. } = &plan.nodes[node.0] {
-                    if u64::try_from(shape.len).ok() != Some(*length) {
+                if let CopyNode::Array { fixed_length, packed, .. } = &plan.nodes[node.0] {
+                    if fixed_length.is_some_and(|count| u64::try_from(shape.len).ok() != Some(count)) {
                         return Err(invalid(
                             "typed copy array length differs from its declaration",
                         ));

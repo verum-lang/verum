@@ -235,6 +235,12 @@ fn resolve_discipline(
         let ty = types[cursor].clone();
         let mut children: List<(TypeRef, bool)> = List::new();
         let nominal = match &ty {
+            TypeRef::Concrete(TypeId::ARRAY) => return Err(DisciplineError::UnresolvedType),
+            TypeRef::Array { .. } | TypeRef::Instantiated { base: TypeId::ARRAY, .. } => {
+                let (element, _) = ty.array_storage_parts().ok_or(DisciplineError::UnresolvedType)?;
+                children.push((element.clone(), false));
+                None
+            }
             TypeRef::Concrete(id) => Some((*id, &[][..])),
             TypeRef::Instantiated { base, args } => Some((*base, args.as_slice())),
             TypeRef::Tuple(parts) => {
@@ -242,10 +248,6 @@ fn resolve_discipline(
                     return Err(DisciplineError::WorkLimit);
                 }
                 children.extend(parts.iter().cloned().map(|part| (part, false)));
-                None
-            }
-            TypeRef::Array { element, .. } => {
-                children.push(((**element).clone(), false));
                 None
             }
             _ if is_reference_or_callable(&ty) => None,

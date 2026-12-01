@@ -959,6 +959,15 @@ impl TypeRef {
         }
     }
 
+    /// Array storage always declares its element. Only a fixed extent constrains
+    /// the number of initialized elements reported by the selected storage.
+    pub(crate) fn array_storage_parts(&self) -> Option<(&Self, Option<u64>)> {
+        match self {
+            Self::Array { element, length } => Some((element, Some(*length))),
+            _ => self.runtime_array_element().map(|element| (element, None)),
+        }
+    }
+
     pub(crate) fn fixed_array_parts(&self) -> Option<(&Self, ArrayExtent)> {
         match self {
             Self::Array { element, length } => Some((element, ArrayExtent::Known(*length))),
