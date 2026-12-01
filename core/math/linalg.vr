@@ -106,8 +106,21 @@ public type Matrix<T> is {
 
 // Static matrix with compile-time dimensions (row-major storage)
 public type StaticMatrix<T, M: meta USize{M > 0}, N: meta USize{N > 0}> is {
-    data: [T; M * N],
+    data: [[T; N]; M],
 };
+
+implement<T, M: meta USize{M > 0}, N: meta USize{N > 0}> StaticMatrix<T, M, N> {
+    /// Build a matrix from exactly M rows of N elements each.
+    public fn from_rows(rows: [[T; N]; M]) -> Self {
+        StaticMatrix { data: rows }
+    }
+
+    /// Transfer the stored rows back to the caller in their original order.
+    public fn into_rows(self) -> [[T; N]; M] {
+        self.data
+    }
+}
+
 
 // =============================================================================
 // BLAS Enums

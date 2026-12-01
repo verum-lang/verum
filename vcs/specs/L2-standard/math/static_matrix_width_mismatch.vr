@@ -1,0 +1,9 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E400
+// @description: A two-column row cannot construct a three-column static matrix.
+
+module case.static_matrix_width_mismatch;
+mount core.math.linalg.StaticMatrix;
+fn bad_width() -> StaticMatrix<Int,2,3> { StaticMatrix.from_rows([[1,2], [3,4]]) }

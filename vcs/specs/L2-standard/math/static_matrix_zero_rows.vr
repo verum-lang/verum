@@ -1,0 +1,9 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E405
+// @description: A fixed matrix row count must be positive.
+
+module case.static_matrix_zero_rows;
+mount core.math.linalg.StaticMatrix;
+fn zero_height(m: StaticMatrix<Int,0,3>) { }
