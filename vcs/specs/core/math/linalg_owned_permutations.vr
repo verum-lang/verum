@@ -1,0 +1,77 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: math, ownership, matrix, vector
+
+module linalg_ownership;
+mount core.math.linalg.{Vector, Matrix, swap};
+mount core.base.protocols.Clone;
+
+type Entry is { value: Int };
+implement Clone for Entry {
+    fn clone(&self) -> Entry { Entry { value: self.value + 10 } }
+}
+
+fn probe_clone() -> Int {
+    let mut entries: List<Entry> = List.new();
+    entries.push(Entry { value: 7 });
+    entries.push(Entry { value: 13 });
+    let mut vector = Vector.from_list(entries);
+    let cloned = vector.clone();
+    if vector.get(0).value != 7 || cloned.get(0).value != 17 || cloned.get(1).value != 23 { return -1; }
+    vector.set(0, Entry { value: 72 });
+    if cloned.get(0).value != 17 || vector.get(0).value != 72 { return -2; }
+    let mut more: List<Entry> = List.new();
+    more.push(Entry { value: 31 });
+    let matrix = Matrix.from_data(more, 1, 1);
+    let other = matrix.clone();
+    if matrix.get(0, 0).value != 31 || other.get(0, 0).value != 41 { return -3; }
+    1
+}
+
+fn probe_swaps() -> Int {
+    let mut left = Vector.from_list([11, 12]);
+    let mut right = Vector.from_list([21, 22]);
+    swap(&mut left, &mut right);
+    if left.get(0) != 21 || left.get(1) != 22 || right.get(0) != 11 || right.get(1) != 12 { return -1; }
+    let mut matrix = Matrix.from_data([1, 2, 3, 4, 5, 6], 2, 3);
+    matrix.swap_rows(1, 0);
+    matrix.swap_rows(1, 1);
+    if matrix.rows() != 2 || matrix.cols() != 3 { return -2; }
+    if matrix.get(0, 0) != 4 || matrix.get(0, 1) != 5 || matrix.get(0, 2) != 6 { return -3; }
+    if matrix.get(1, 0) != 1 || matrix.get(1, 1) != 2 || matrix.get(1, 2) != 3 { return -4; }
+    1
+}
+
+type affine Ticket is { number: Int };
+
+fn probe_affine() -> Int {
+    let mut left = Vector.from_list([Ticket { number: 31 }]);
+    let mut right = Vector.from_list([Ticket { number: 72 }]);
+    swap(&mut left, &mut right);
+    if left.get_ref(0).number != 72 || right.get_ref(0).number != 31 { return -1; }
+    let mut grid = Matrix.from_data([Ticket { number: 85 }, Ticket { number: 14 }], 2, 1);
+    grid.swap_rows(0, 1);
+    if grid.get_ref(0, 0).number != 14 || grid.get_ref(1, 0).number != 85 { return -2; }
+    1
+}
+
+fn probe_empty() -> Int {
+    let a: List<Int> = List.new();
+    let b: List<Int> = List.new();
+    let mut left = Vector.from_list(a);
+    let mut right = Vector.from_list(b);
+    left.swap(&mut right);
+    let data: List<Int> = List.new();
+    let mut matrix = Matrix.from_data(data, 2, 0);
+    matrix.swap_rows(1, 0);
+    if left.len() != 0 || right.len() != 0 || matrix.rows() != 2 || matrix.cols() != 0 { return -1; }
+    1
+}
+
+fn main() {
+    assert(probe_empty() == 1);
+    assert(probe_affine() == 1);
+    assert(probe_clone() == 1);
+    assert(probe_swaps() == 1);
+}

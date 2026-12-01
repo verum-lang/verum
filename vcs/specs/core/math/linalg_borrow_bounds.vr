@@ -1,0 +1,13 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: index out of bounds
+
+module linalg_borrow_bounds;
+mount core.math.linalg.Vector;
+fn probe_bounds() -> Int {
+    let a = Vector.from_list([7]);
+    *a.get_ref(-1)
+}
+
+fn main() { let _ = probe_bounds(); }

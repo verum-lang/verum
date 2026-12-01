@@ -47,6 +47,7 @@ mount super.algebra.{Semiring, Ring, CommutativeRing, Field, StarRing, Normed, R
 // Reached through ambient visibility rather than a request
 // until now (T0780 census).
 mount core.collections.list.{List};
+mount core.base.memory.swap as swap_values;
 
 // =============================================================================
 // Scalar requirements — the algebra tower
@@ -176,30 +177,33 @@ implement<T> Vector<T> {
     // Get element at index
     @inline(always)
     public fn get(&self, i: Int) -> T {
-        assert(i < self.len, "index out of bounds");
+        assert(i >= 0 && i < self.len, "index out of bounds");
         self.data[i]
+    }
+
+    /// Borrow the stored element without copying it.
+    @inline(always)
+    public fn get_ref(&self, i: Int) -> &T {
+        assert(i >= 0 && i < self.len, "index out of bounds");
+        &self.data[i]
     }
 
     // Set element at index
     @inline(always)
     public fn set(&mut self, i: Int, value: T) {
-        assert(i < self.len, "index out of bounds");
+        assert(i >= 0 && i < self.len, "index out of bounds");
         self.data[i] = value;
     }
 
     // Clone the vector
-    public fn clone(&self) -> Self {
+    public fn clone(&self) -> Self where T: Clone {
         Vector { data: self.data.clone(), len: self.len }
     }
 
     // Swap contents with another vector
     public fn swap(&mut self, other: &mut Vector<T>) {
         assert(self.len == other.len, "dimension mismatch");
-        for i in 0..self.len {
-            let tmp = self.data[i];
-            self.data[i] = other.data[i];
-            other.data[i] = tmp;
-        }
+        swap_values(&mut self.data, &mut other.data);
     }
 
     // Copy from another vector
@@ -388,6 +392,12 @@ implement<T> Matrix<T> {
         self.data[self.offset(i, j)]
     }
 
+    /// Borrow the stored element at the given row and column.
+    @inline(always)
+    public fn get_ref(&self, i: Int, j: Int) -> &T {
+        &self.data[self.offset(i, j)]
+    }
+
     // Set element at (i, j)
     @inline(always)
     public fn set(&mut self, i: Int, j: Int, value: T) {
@@ -396,7 +406,7 @@ implement<T> Matrix<T> {
     }
 
     // Clone the matrix
-    public fn clone(&self) -> Self {
+    public fn clone(&self) -> Self where T: Clone {
         Matrix { data: self.data.clone(), rows: self.rows, cols: self.cols }
     }
 
@@ -420,10 +430,10 @@ implement<T> Matrix<T> {
     public fn swap_rows(&mut self, i: Int, j: Int) {
         assert(i >= 0 && i < self.rows && j >= 0 && j < self.rows, "row index out of bounds");
         if i == j { return; }
+        let left = i * self.cols;
+        let right = j * self.cols;
         for k in 0..self.cols {
-            let tmp = self.get(i, k);
-            self.set(i, k, self.get(j, k));
-            self.set(j, k, tmp);
+            self.data.swap(left + k, right + k);
         }
     }
 }
