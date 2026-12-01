@@ -149,6 +149,31 @@ fn a_generic_operator_uses_both_evaluated_operands_for_its_method_witnesses() {
 }
 
 #[test]
+fn a_bounded_operator_preserves_its_generic_receivers_component_type() {
+    run(r#"
+        type Cell<T> is { value: T };
+        type Mark is { n: Int };
+        implement<T> Mul for Cell<T> {
+            type Output = Self;
+            fn mul(self, rhs: Self) -> Self {
+                let selected: T = rhs.value;
+                Cell { value: selected }
+            }
+        }
+        fn via_second<A, B: Mul<Output = B>>(tag: A, left: B, right: B) -> B {
+            left * right
+        }
+        fn probe() -> Int {
+            let left = Cell { value: Mark { n: 1 } };
+            let right = Cell { value: Mark { n: 73 } };
+            let infix = via_second(4.0, left, right);
+            let method = generic_method(left, right);
+            if infix.value.n == 73 && method.value.n == 73 { 73 } else { 0 }
+        }
+    "#);
+}
+
+#[test]
 fn a_generic_operator_requires_both_operands_to_match_its_declaration() {
     let source = r#"
         type Cell<T> is { value: T };

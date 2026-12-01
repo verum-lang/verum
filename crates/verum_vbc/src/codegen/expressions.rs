@@ -3679,6 +3679,10 @@ impl VbcCodegen {
                 selected.inputs.first(), right, right_reg, Some(right_type),
             )?;
             let method_id = self.intern_string(&format!("dyn:{identity}.{method}"));
+            self.ctx.emit(Instruction::BindProtocolReceiver {
+                receiver: left_type.clone(),
+                application: selected.application,
+            });
             self.ctx.emit(Instruction::CallM {
                 dst: dest, receiver, method_id,
                 args: crate::instruction::RegRange { start: argument, count: 1 },
