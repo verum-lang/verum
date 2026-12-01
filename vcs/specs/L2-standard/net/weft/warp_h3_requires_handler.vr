@@ -1,0 +1,10 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E405
+// @tags: weft, h3, handler
+module warp_h3_requires_handler;
+mount core.async.cancellation.CancellationToken;
+mount core.net.weft.h3.WarpRequestHandler;
+type Plain is { value: Int };
+fn main() { WarpRequestHandler.new(Plain { value: 5 }, 1, CancellationToken.new()); }

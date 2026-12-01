@@ -1,52 +1,5 @@
-// =============================================================================
-// core/net/weft/h3.vr — pure-Verum HTTP/3 (warp) server adapter
-// =============================================================================
-// Layer: 6 (Weft)
-// Spec: net-framework spec §6.3 / §6.10 / §6.11 (Phase 4)
-//  tls-quic spec (warp stack)
-// RFCs: 9114 (HTTP/3), 9204 (QPACK), 9000 (QUIC), 9001 (QUIC-TLS),
-//  8446 (TLS 1.3), 9218 (priorities)
-// =============================================================================
-//
-
-// Plugs `core/net/h3.server.H3Server` (the pure-Verum warp stack —
-// 76 tls13 + 128 quic + 24 h3 L2 tests, V1–V10 verification
-// theorems) into Weft's `Handler` + `Router` stack. Companion to
-// `weft/http3.vr` which targets the legacy intrinsic-backed
-// `core.net.http3` surface.
-//
-
-// Choosing between adapters:
-//
-
-//  * `weft/http3.vr` — uses the legacy intrinsic backend (rustls /
-//  quiche / msquic via FFI). Production-ready today; depends on
-//  the OS-level QUIC library.
-//  * `weft/h3.vr` — uses the pure-Verum warp stack. Zero FFI,
-//  compile-time-discharged refinement contracts, byte-exact KAT
-//  coverage of every wire form. Production target as warp Phase 7
-//  completes its perf intrinsics (AES-NI / AVX-512 / io_uring).
-//
-
-// Phase 4 scope (in):
-//
-
-//  * Unary request/response over h3 streams (the 90% case).
-//  * Response stamping via the H3Response builder.
-//  * `WarpQuicConfig` exposure with the §6.11 PQ-hybrid defaults.
-//  * Drain on shutdown — best-effort cancellation notify on next
-//  await, then poll-based grace window.
-//
-
-// Phase 4 follow-up:
-//
-
-//  * Server-streaming through `H3Response.streaming(callback)`.
-//  * RFC 9114 §4.6 server push via `core.net.h3.push.PushEmitter`.
-//  * RFC 9218 priority field consumption from request headers.
-//
-
-// =============================================================================
+// Dispatch decoded HTTP/3 requests through a Weft application.
+// Transport operations are provided by core.net.h3.server.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -60,29 +13,24 @@ mount core.net.h3.server.{H3Server, ServerOptions, H3Handler};
 mount core.net.h3.request.{H3Request, H3Response};
 mount core.net.tls13.handshake.server_sm.{CertSigner};
 mount core.async.cancellation.{CancellationToken};
-mount core.sync.atomic.{AtomicBool, AtomicInt, MemoryOrdering};
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
 mount core.net.weft.handler.{Handler};
-mount core.net.weft.error.{WeftError};
+mount core.net.weft.error.{IntoResponse, WeftError};
 mount core.net.weft.h3_conversion.{h3_to_weft_request, weft_to_h3_response, error_to_h3_response};
 
 // =============================================================================
-// WarpQuicConfig — §6.11 PQ-hybrid defaults wrapped over warp ServerOptions
+// WarpQuicConfig
 // =============================================================================
 
 public type WarpQuicConfig is {
     /// Underlying warp `core.net.h3.server.ServerOptions`.
     inner: ServerOptions,
-    /// Max concurrent in-flight HTTP/3 requests across all
-    /// connections handled by this server. Excess streams receive
-    /// best-effort `H3_REQUEST_REJECTED`.
+    /// Maximum concurrent calls across this application. Excess requests receive HTTP 503.
     max_concurrent_requests: Int,
 };
 
 implement WarpQuicConfig {
-    /// Build a server config with the §6.11 defaults. PQ-hybrid via
-    /// X25519 + ML-KEM-768 lands once `core.net.tls13.named_group`
-    /// adds the codepoint; today we ship X25519 + Secp256r1 which is
-    /// what the warp `ServerOptions.from_cert` defaults to.
+    /// Move the certificate chain and its signer into the standard H3 server options.
     public fn server(
         cert_chain: List<List<Byte>>,
         signer: Heap<dyn CertSigner>,
@@ -100,12 +48,12 @@ implement WarpQuicConfig {
     }
 
     public fn with_alpn(mut self, alpn: List<List<Byte>>) -> WarpQuicConfig {
-        self.inner = self.inner.with_alpn(alpn);
+        self.inner.set_alpn(alpn);
         self
     }
 
     public fn with_idle_timeout(mut self, d: core.time.Duration) -> WarpQuicConfig {
-        self.inner = self.inner.with_idle_timeout(d);
+        self.inner.set_idle_timeout(d);
         self
     }
 }
@@ -115,69 +63,43 @@ implement WarpQuicConfig {
 // =============================================================================
 
 public type WarpH3Server<H> is {
-    inner:    H3Server,
-    app:      Heap<H>,
-    config:   WarpQuicConfig,
-    token:    CancellationToken,
-    draining: Shared<AtomicBool>,
+    inner: H3Server,
+    handler: WarpRequestHandler<H>,
 };
 
 implement<H: Handler + Send + Sync + 'static> WarpH3Server<H> {
-    /// Bind a UDP socket + prepare the warp QUIC listener.
+    /// Prepare the HTTP/3 server and application for the supplied address.
     pub async fn bind(
         addr: &Text,
         app: H,
         config: WarpQuicConfig,
     ) -> Result<WarpH3Server<H>, Text> {
-        let server = match H3Server.bind(addr, config.inner.clone()).await {
-            Result.Ok(s)  => s,
+        let WarpQuicConfig { inner, max_concurrent_requests } = config;
+        let server = match H3Server.bind(addr, inner).await {
+            Result.Ok(s) => s,
             Result.Err(e) => return Result.Err(f"warp h3 bind: {e}"),
         };
-        Result.Ok(WarpH3Server {
-            inner:    server,
-            app:      Heap.new(app),
-            config:   config,
-            token:    CancellationToken.new(),
-            draining: Shared.new(AtomicBool.new(false)),
-        })
+        let handler = WarpRequestHandler.new(app, max_concurrent_requests, CancellationToken.new());
+        Result.Ok(WarpH3Server { inner: server, handler: handler })
     }
 
     /// Snapshot the cancellation token so callers can wire it into a
     /// supervisor signal handler.
     public fn shutdown_token(&self) -> CancellationToken {
-        self.token.clone()
+        self.handler.token.clone()
     }
 
-    /// Initiate two-phase graceful shutdown — stop accepting new
-    /// requests, then notify in-flight handlers via cancellation.
+    /// Cancel the shared token so subsequent requests receive HTTP 503.
     public fn shutdown(&self) {
-        self.draining.store(true, MemoryOrdering.Release);
-        self.token.cancel();
+        self.handler.token.cancel();
     }
 
-    /// Accept-dispatch loop. Returns when:
-    ///
-
-    ///  * `shutdown` was called, OR
-    ///  * the accept loop bubbles up a transport-level error.
-    ///
-
-    /// Exits perform a best-effort grace window (poll for in-flight
-    /// requests to drain) capped at 30 s.
+    /// Run the transport, then wait up to 30 seconds for admitted requests to finish.
     pub async fn serve(self) -> Result<(), Text> {
-        let WarpH3Server { inner, app, config, token, draining } = self;
-        let in_flight: Shared<AtomicInt> = Shared.new(AtomicInt.new(0));
-        let max = config.max_concurrent_requests;
-
-        let handler = Heap.new(WarpRequestHandler {
-            app: app,
-            token: token,
-            draining: draining,
-            in_flight: in_flight.clone(),
-            max: max,
-        });
+        let WarpH3Server { inner, handler } = self;
+        let in_flight = handler.in_flight.clone();
         let mut server = inner;
-        let serve_result = server.run_with(handler).await;
+        let serve_result = server.run_with(box_handler(handler)).await;
 
         // Drain wait — poll-based.
         let mut elapsed: Int = 0;
@@ -193,30 +115,47 @@ implement<H: Handler + Send + Sync + 'static> WarpH3Server<H> {
     }
 }
 
-// One protocol adapter owns the per-request state passed to H3Server.
-type WarpRequestHandler<H> is {
-    app: Heap<H>,
+/// Adapts a Weft application to an HTTP/3 request stream. One instance
+/// shares its application, cancellation token and limit across all calls.
+public type WarpRequestHandler<H> is {
+    app: H,
     token: CancellationToken,
-    draining: Shared<AtomicBool>,
     in_flight: Shared<AtomicInt>,
     max: Int,
 };
 
+implement<H: Handler> WarpRequestHandler<H> {
+    /// A nonpositive limit refuses all requests. Cancellation prevents new dispatches.
+    public fn new(app: H, max: Int, token: CancellationToken) -> WarpRequestHandler<H> {
+        WarpRequestHandler {
+            app: app,
+            token: token,
+            in_flight: Shared.new(AtomicInt.new(0)),
+            max: max,
+        }
+    }
+}
+
 type ActiveH3Request is { count: Shared<AtomicInt> };
+
+fn box_handler<T: H3Handler>(handler: T) -> Heap<dyn H3Handler> {
+    Heap.new(handler) as Heap<dyn H3Handler>
+}
+
 implement Drop for ActiveH3Request {
     fn drop(&mut self) {
         self.count.fetch_sub(1, MemoryOrdering.AcqRel);
     }
 }
 
-implement<H: Handler + Send + Sync + 'static> H3Handler for WarpRequestHandler<H> {
+implement<H: Handler> H3Handler for WarpRequestHandler<H> {
     async fn serve(&self, req: H3Request) -> H3Response {
         let active = self.in_flight.fetch_add(1, MemoryOrdering.AcqRel) + 1;
         let _lease = ActiveH3Request { count: self.in_flight.clone() };
-        if active > self.max || self.draining.load(MemoryOrdering.Acquire) {
+        if active > self.max || self.token.is_cancelled() {
             return error_to_h3_response(WeftError.Overloaded);
         }
-        dispatch_one_request(req, &*self.app, &self.token).await
+        dispatch_one_request(req, &self.app, &self.token).await
     }
 }
 
@@ -235,16 +174,9 @@ async fn dispatch_one_request<H: Handler>(
         Result.Err(error) => return error_to_h3_response(error),
     };
 
-    // Cancellation propagates to the user handler's first await
-    // boundary if the server is shutting down mid-request.
-    let result = if token.is_cancelled() {
-        Result.Err(WeftError.Overloaded)
-    } else {
-        app.handle(&weft_req).await
-    };
-
-    match result {
-        Result.Ok(weft_resp) => weft_to_h3_response(weft_resp),
-        Result.Err(err)      => error_to_h3_response(err),
+    if token.is_cancelled() { return error_to_h3_response(WeftError.Overloaded); }
+    match app.handle(weft_req).await {
+        Result.Ok(response) => weft_to_h3_response(response),
+        Result.Err(error) => weft_to_h3_response(error.into_response()),
     }
 }

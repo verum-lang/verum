@@ -1,0 +1,96 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: weft, h3, handler, cancellation
+module warp_h3_dispatch;
+
+mount core.base.result.Result;
+mount core.async.cancellation.{CancellationToken, CancellationTokenSource};
+mount core.net.h3.request.{H3Request, H3Response, parse_request_from_fields};
+mount core.net.h3.qpack.decoder.QpackHeaderField;
+mount core.net.h3.server.H3Handler;
+mount core.net.weft.h3.WarpRequestHandler;
+mount core.net.weft.handler.{Handler, WeftRequest};
+mount core.net.weft.error.IntoResponse;
+mount core.net.http.{Method, Response, StatusCode};
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
+
+type App is { calls: Shared<AtomicInt> };
+type AppError is Unavailable | Unexpected;
+
+implement IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        match self {
+            AppError.Unavailable => Response.new(StatusCode.new(418)).header("x-kind", "application").body([91_u8]),
+            AppError.Unexpected => Response.new(StatusCode.new(409)),
+        }
+    }
+}
+
+implement Handler for App {
+    type Error = AppError;
+    async fn handle(&self, req: WeftRequest) -> Result<Response, AppError> {
+        self.calls.fetch_add(1, MemoryOrdering.AcqRel);
+        if req.path == "/missing" { return Result.Err(AppError.Unavailable); }
+        if req.path != "/upload" || !(req.method is Method.Post) { return Result.Err(AppError.Unexpected); }
+        match req.header(&"host") {
+            Maybe.Some(authority) if *authority == "example.test" => {},
+            _ => return Result.Err(AppError.Unexpected),
+        }
+        match req.raw_query {
+            Maybe.Some(query) if query == "part=2" => {},
+            _ => return Result.Err(AppError.Unexpected),
+        }
+        Result.Ok(Response.new(StatusCode.new(201)).header("x-kind", "stored").body(req.body))
+    }
+}
+
+async fn request<H: H3Handler>(handler: &H, req: H3Request) -> H3Response {
+    handler.serve(req).await
+}
+
+async fn probe_application() -> Int {
+    let calls: Shared<AtomicInt> = Shared.new(AtomicInt.new(0));
+    let handler = WarpRequestHandler.new(App { calls: calls.clone() }, 1, CancellationToken.new());
+    let rejected = request(&handler, H3Request.get("example.test", "/missing")).await;
+    if rejected.status != 418_u16 || rejected.headers.len() != 1 || rejected.headers[0].name != "x-kind"
+        || rejected.headers[0].value != "application" || rejected.body.len() != 1 || rejected.body[0] != 91_u8 { return 11; }
+    let accepted = request(&handler, H3Request.post("example.test", "/upload?part=2", [7_u8, 41_u8])).await;
+    if accepted.status != 201_u16 || accepted.headers.len() != 1 || accepted.headers[0].value != "stored"
+        || accepted.body.len() != 2 || accepted.body[0] != 7_u8 || accepted.body[1] != 41_u8 { return 12; }
+    if calls.load(MemoryOrdering.Acquire) == 2 { 1 } else { 13 }
+}
+
+async fn probe_method() -> Int {
+    let calls: Shared<AtomicInt> = Shared.new(AtomicInt.new(0));
+    let handler = WarpRequestHandler.new(App { calls: calls.clone() }, 1, CancellationToken.new());
+    let mut fields = H3Request.get("example.test", "/").to_field_list();
+    fields[0] = QpackHeaderField { name: ":method", value: "BREW" };
+    let invalid = match parse_request_from_fields(&fields, []) {
+        Maybe.Some(req) => req,
+        _ => return 21,
+    };
+    let response = request(&handler, invalid).await;
+    if response.status != 405_u16 || calls.load(MemoryOrdering.Acquire) != 0 { return 22; }
+    let next = request(&handler, H3Request.get("example.test", "/missing")).await;
+    if next.status == 418_u16 && calls.load(MemoryOrdering.Acquire) == 1 { 1 } else { 23 }
+}
+
+async fn probe_admission() -> Int {
+    let calls: Shared<AtomicInt> = Shared.new(AtomicInt.new(0));
+    let disabled = WarpRequestHandler.new(App { calls: calls.clone() }, 0, CancellationToken.new());
+    if request(&disabled, H3Request.get("example.test", "/missing")).await.status != 503_u16 { return 31; }
+    let source = CancellationTokenSource.new();
+    let live = WarpRequestHandler.new(App { calls: calls.clone() }, 1, source.token());
+    source.cancel();
+    if request(&live, H3Request.get("example.test", "/missing")).await.status != 503_u16 { return 32; }
+    if calls.load(MemoryOrdering.Acquire) == 0 { 1 } else { 33 }
+}
+
+async fn main() -> Int {
+    if probe_application().await != 1 { return 41; }
+    if probe_method().await != 1 { return 42; }
+    if probe_admission().await != 1 { return 43; }
+    0
+}

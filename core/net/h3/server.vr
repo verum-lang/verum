@@ -104,8 +104,12 @@ implement ServerOptions {
     }
 
     public fn with_alpn(mut self, alpn: List<List<Byte>>) -> ServerOptions {
-        self.alpn_prefs = alpn;
+        self.set_alpn(alpn);
         self
+    }
+
+    pub(in core.net) fn set_alpn(&mut self, alpn: List<List<Byte>>) {
+        self.alpn_prefs = alpn;
     }
 
     public fn with_settings(mut self, settings: H3Settings) -> ServerOptions {
@@ -114,8 +118,12 @@ implement ServerOptions {
     }
 
     public fn with_idle_timeout(mut self, d: Duration) -> ServerOptions {
-        self.idle_timeout = d;
+        self.set_idle_timeout(d);
         self
+    }
+
+    pub(in core.net) fn set_idle_timeout(&mut self, d: Duration) {
+        self.idle_timeout = d;
     }
 }
 
