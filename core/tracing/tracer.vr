@@ -15,7 +15,7 @@
 )
 module core.tracing.tracer;
 
-mount core.sync.mutex.{Mutex};
+mount core.sync.mutex.{Mutex, MutexGuard};
 mount core.time.instant.{Instant};
 mount core.time.system_time.{SystemTime};
 mount core.time.duration.{Duration};
@@ -416,7 +416,19 @@ implement TracerProviderBuilder {
 // once per component"; per-request get_tracer calls are a misuse the
 // docs warn about.
 
-static GLOBAL_PROVIDER: Mutex<Maybe<Shared<TracerProvider>>> = Mutex.new(Maybe.None);
+type GlobalProviderSlot is {
+    provider: Maybe<Shared<TracerProvider>>,
+};
+
+implement Clone for GlobalProviderSlot {
+    fn clone(&self) -> GlobalProviderSlot {
+        GlobalProviderSlot { provider: self.provider.clone() }
+    }
+}
+
+fn provider_lock() -> &'static Mutex<GlobalProviderSlot> { &GLOBAL_PROVIDER }
+
+static GLOBAL_PROVIDER: Mutex<GlobalProviderSlot> = Mutex.new(GlobalProviderSlot { provider: Maybe.None });
 
 /// Install the global TracerProvider. Intended to be called once at
 /// startup. Replaces any previous provider WITHOUT flushing it — call
@@ -427,19 +439,28 @@ public fn set_global_tracer_provider(provider: TracerProvider) {
     // the guarded state is always either Maybe.None (uninstalled) or
     // Maybe.Some(provider); both observable values stay safe even if
     // an unrelated thread panicked.
-    let mut guard = GLOBAL_PROVIDER.lock_recover();
-    *guard = Maybe.Some(Shared.new(provider));
+    let installed = Shared.new(provider);
+    let mut guard: MutexGuard<GlobalProviderSlot> = provider_lock().lock_recover();
+    let slot: &mut GlobalProviderSlot = &mut *guard;
+    slot.provider = Maybe.Some(installed);
 }
 
 /// Return the installed provider, or a fresh no-op provider if none has
 /// been installed — `get_tracer(...)` always succeeds, so instrumented
 /// code never branches on "is tracing configured".
 public fn global_tracer_provider() -> Shared<TracerProvider> {
-    let guard = GLOBAL_PROVIDER.lock_recover();
-    match &*guard {
-        Maybe.Some(provider) => provider.clone(),
+    match installed_provider() {
+        Maybe.Some(provider) => provider,
         Maybe.None => Shared.new(TracerProvider.noop()),
     }
+}
+
+fn installed_provider() -> Maybe<Shared<TracerProvider>> {
+    let saved: GlobalProviderSlot = {
+        let guard: MutexGuard<GlobalProviderSlot> = provider_lock().lock_recover();
+        (*guard).clone()
+    };
+    saved.provider
 }
 
 /// Shorthand — `get_tracer(name, version)` = `global_tracer_provider().tracer(...)`.
@@ -448,6 +469,8 @@ public fn get_tracer(name: &Text, version: &Text) -> TracerHandle {
 }
 
 public(in core.tracing) fn tracer_for_scope(name: Text, version: Text) -> TracerHandle {
-    let provider = global_tracer_provider();
-    provider.tracer_for_scope(name, version)
+    match installed_provider() {
+        Maybe.Some(provider) => provider.tracer_for_scope(name, version),
+        Maybe.None => TracerHandle.ThNoop(NoopTracer.new(name, version)),
+    }
 }

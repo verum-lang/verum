@@ -11,7 +11,7 @@
 // attributes, and sampling flags.
 // =============================================================================
 
-mount core.tracing.tracer.{TracerProvider, TracerHandle, NoopTracer};
+mount core.tracing.tracer.{TracerProvider, TracerHandle, NoopTracer, get_tracer, global_tracer_provider, set_global_tracer_provider};
 mount core.tracing.processor.{ProcessorHandle};
 mount core.tracing.exporter.{ExporterHandle, InMemoryExporter, FileExporter};
 mount core.io.file.{read_to_string as file_read_to_string, write as file_write};
@@ -473,3 +473,23 @@ fn test_clone_of_exporter_sees_the_same_buffer() {
     assert(via_other.contains(&"crosshandle".into()));
 }
 
+
+
+@test
+fn test_installed_provider_is_retained_across_replacement() {
+    let active = TracerProvider.builder().with_processor(ProcessorHandle.noop()).build();
+    set_global_tracer_provider(active);
+    let installed = global_tracer_provider();
+    assert(installed.ptr_eq(&global_tracer_provider()));
+    let name = "worker".to_text();
+    let version = "2.3".to_text();
+    let tracer = get_tracer(&name, &version);
+    assert(tracer is TracerHandle.ThSdk(_));
+
+    set_global_tracer_provider(TracerProvider.noop());
+    assert(!installed.ptr_eq(&global_tracer_provider()));
+    assert(get_tracer(&name, &version) is TracerHandle.ThNoop(_));
+    assert(installed.tracer(&name, &version) is TracerHandle.ThSdk(_));
+    assert(tracer.instrumentation_scope() == name);
+    assert(tracer.instrumentation_version() == version);
+}
