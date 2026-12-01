@@ -1839,14 +1839,18 @@ implement PgConnection {
     /// TCP stream. Affine: the value is moved out so further use is
     /// a compile error.
     public fn close(mut self) -> Result<(), DbError> {
+        self.terminate_wire()
+    }
+
+    public(in super) fn terminate_wire(&mut self) -> Result<(), DbError> {
         match self.state {
             PcsClosed => return Result.Ok(()),
             _ => {}
         }
         let payload = terminate();
-        let _ = write_all(&mut self.stream, payload.as_slice());
+        let written = write_all(&mut self.stream, payload.as_slice());
         self.state = PcsClosed;
-        Result.Ok(())
+        written
     }
 }
 

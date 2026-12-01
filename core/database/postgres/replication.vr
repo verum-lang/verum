@@ -566,9 +566,8 @@ implement PgReplicationConnection {
 
     /// Tear down the replication session. Closes the underlying
     /// connection — replication conns are not reusable.
-    public fn close(self) -> Result<(), DbError> {
-        let PgReplicationConnection { conn, .. } = self;
-        conn.close()
+    public fn close(mut self) -> Result<(), DbError> {
+        self.conn.terminate_wire()
     }
 }
 
