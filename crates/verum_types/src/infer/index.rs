@@ -3,7 +3,7 @@ use super::TypeChecker;
 use crate::{
     Result, Type, TypeError,
     protocol::{IndexResolution, ProtocolBound, ProtocolChecker},
-    ty::{TypeVar, skolem},
+    ty::TypeVar,
 };
 use verum_ast::Span;
 use verum_common::{List, Text, well_known_types::WellKnownProtocol};
@@ -61,33 +61,10 @@ impl TypeChecker {
         let role = WellKnownProtocol::Index;
         let name = self.source_operator_in(role.canonical_archive_modules()[0], role.as_str());
         let application = ProtocolBound::positive(Self::text_to_path(&name), List::from_single(key.clone()));
-        let (mut premises, callables) = self.method_dispatch_premises(span)?;
-        self.equality_projection_premises(&mut premises, span)?;
         let refusal = |cause: Text| TypeError::InvalidIndex {
             message: format!("indexing {receiver} requires {name}<{key}>: {cause}").into(), span,
         };
-        self.prove_associated_bounds(&receiver, std::slice::from_ref(&application), &premises, &callables, span)
-            .map_err(|cause| refusal(cause.to_string().into()))?;
-        let registry = self.protocol_checker.read();
-        let member = Text::from("Output");
-        let environment = self.source_type_registration.proof_environment(&premises, &callables);
-        let family = registry.resolve_owned_associated_family_in(&receiver, &application, &member, &[], environment)
-            .map_err(refusal)?.ok_or_else(|| refusal("the selected application has no Output".into()))?;
-        let mut output = family.result;
-        if output.ordinary_projection().is_some_and(|(base, name)| base == &receiver && name == member.as_str())
-            && !registry.has_unique_projection_owner(&receiver, &member, &premises).map_err(refusal)?
-        {
-            // The unqualified T.Output carrier cannot distinguish two keys.
-            // Repeated uses of the same declared application share a rigid
-            // witness for this body, while distinct applications stay apart.
-            let outputs = self.source_type_registration.abstract_index_outputs.entry(variable).or_default();
-            if let Some((_, prior)) = outputs.iter().find(|(owner, _)| registry.same_associated_owner(owner, &application)) {
-                output = prior.clone();
-            } else {
-                output = skolem::fresh(span);
-                outputs.push((application, output.clone()));
-            }
-        }
+        let output = self.abstract_operator_output(&receiver, application, span, refusal)?;
         Ok(Some(IndexResolution { key: key.clone(), output }))
     }
 

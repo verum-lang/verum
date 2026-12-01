@@ -14,6 +14,62 @@ use verum_ast::{
 use verum_common::{List, Map, Text};
 
 impl TypeChecker {
+    /// Project Output from the exact declared operator application, even when
+    /// several independent bounds give a receiver a member with that name.
+    pub(super) fn abstract_operator_output(
+        &mut self, receiver: &Type, application: ProtocolBound, span: Span,
+        refusal: impl Fn(Text) -> TypeError,
+    ) -> Result<Type> {
+        let (mut premises, callables) = self.method_dispatch_premises(span)?;
+        self.equality_projection_premises(&mut premises, span)?;
+        self.prove_associated_bounds(receiver, std::slice::from_ref(&application), &premises, &callables, span)
+            .map_err(|cause| refusal(cause.to_string().into()))?;
+        let registry = self.protocol_checker.read();
+        let member = Text::from("Output");
+        let environment = self.source_type_registration.proof_environment(&premises, &callables);
+        let family = registry.resolve_owned_associated_family_in(receiver, &application, &member, &[], environment)
+            .map_err(&refusal)?.ok_or_else(|| refusal("the selected application has no Output".into()))?;
+        let mut output = family.result;
+        if output.ordinary_projection().is_some_and(|(base, name)| base == receiver && name == member.as_str())
+            && !registry.has_unique_projection_owner(receiver, &member, &premises).map_err(&refusal)?
+        {
+            // The unqualified T.Output carrier cannot distinguish two operator applications.
+            // Repeated uses of the same declared application share a rigid
+            // witness for this body, while distinct applications stay apart.
+            let outputs = &mut self.source_type_registration.abstract_operator_outputs;
+            if let Some((_, _, prior)) = outputs.iter().find(|(subject, owner, _)|
+                registry.types_structurally_equal(subject, receiver) && registry.same_associated_owner(owner, &application)) {
+                output = prior.clone();
+            } else {
+                output = crate::ty::skolem::fresh(span);
+                outputs.push((receiver.clone(), application, output.clone()));
+            }
+        }
+        Ok(output)
+    }
+
+    pub(super) fn declared_negation_output(&mut self, operand: &Type, span: Span) -> Result<Option<Type>> {
+        let abstract_receiver = match operand {
+            Type::Var(variable) => self.unifier.is_rigid(*variable),
+            Type::Named { .. } | Type::Generic { .. } => operand.ordinary_projection().is_some(),
+            _ => return Ok(None),
+        };
+        if matches!(operand, Type::Var(_)) && !abstract_receiver { return Ok(None); }
+        let mapping = self.operator_protocols.get_unary_protocol(verum_ast::UnOp::Neg)
+            .ok_or_else(|| refusal(span, "unary negation has no registered protocol"))?;
+        let name = self.source_operator_in("core.base.protocols", &mapping.protocol);
+        if abstract_receiver {
+            let application = ProtocolBound::simple(Self::text_to_path(&name));
+            return self.abstract_operator_output(operand, application, span, |cause| refusal(span, cause)).map(Some);
+        }
+        self.with_source_operator(operand, name.clone(), span, |registry, protocol, environment| {
+            if !registry.has_protocol(&name) { return Ok(None); }
+            let application = ProtocolBound::simple(protocol.clone());
+            Ok(registry.resolve_owned_associated_family_in(operand, &application, &"Output".into(), &[], environment)?
+                .map(|family| family.result))
+        })
+    }
+
     pub(super) fn check_associated_type_obligations(
         &mut self,
         declaration: &ImplDecl,

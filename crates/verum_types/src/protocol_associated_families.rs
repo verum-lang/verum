@@ -251,9 +251,14 @@ impl ProtocolChecker {
             let required = ProtocolBound::positive(owner.protocol.clone(), owner.args.clone());
             self.check_universal_bounds_in(receiver, std::slice::from_ref(&required), environment)?;
         }
-        if let Some(application) = self.assumed_family(
-            receiver, name, arguments, environment.protocols, None, Some(&declaration),
-        )? { return Ok(Some(application)); }
+        let mut declaring = ProtocolBound::object(&declaration.owner);
+        declaring.args = declaration.arguments.clone();
+        if let Some(bound) = self.selected_assumption(receiver, &declaring, environment)? {
+            let selected = WhereClause { ty: receiver.clone(), bounds: List::from_single(bound) };
+            if let Some(application) = self.assumed_family(
+                receiver, name, arguments, environment.protocols, None, std::slice::from_ref(&selected),
+            )? { return Ok(Some(application)); }
+        }
         // An inherited member is assigned by the implementation of its
         // declaring parent, with the arguments on that inheritance edge.
         self.select_family_implementation(
@@ -446,7 +451,7 @@ impl ProtocolChecker {
         &self, receiver: &Type, name: &Text, arguments: &[Type],
         assumptions: &[WhereClause], header: Option<AssociatedDeclarationHeader<'_>>,
     ) -> Result<Option<FamilyApplication>, Text> {
-        if let Some(application) = self.assumed_family(receiver, name, arguments, assumptions, header, None)? {
+        if let Some(application) = self.assumed_family(receiver, name, arguments, assumptions, header, assumptions)? {
             return Ok(Some(application));
         }
         self.resolve_family_implementations(
@@ -457,10 +462,10 @@ impl ProtocolChecker {
 
     fn assumed_family(
         &self, receiver: &Type, name: &Text, arguments: &[Type], assumptions: &[WhereClause],
-        header: Option<AssociatedDeclarationHeader<'_>>, owner: Option<&DeclarationApplication>,
+        header: Option<AssociatedDeclarationHeader<'_>>, witnesses: &[WhereClause],
     ) -> Result<Option<FamilyApplication>, Text> {
         let mut symbolic: Option<(Text, List<Type>, FamilyApplication, bool)> = None;
-        for assumption in assumptions {
+        for assumption in witnesses {
             if !self.types_structurally_equal(&assumption.ty, receiver) {
                 continue;
             }
@@ -480,12 +485,6 @@ impl ProtocolChecker {
                 else {
                     continue;
                 };
-                if owner.is_some_and(|owner| owner.owner != selected.owner
-                    || owner.arguments.len() != selected.arguments.len()
-                    || !owner.arguments.iter().zip(&selected.arguments).all(|(left, right)| self.types_structurally_equal(left, right)))
-                {
-                    continue;
-                }
                 let (completed, _) = self.complete_associated_family_arguments(
                     &selected.declaration,
                     receiver,
