@@ -1,0 +1,41 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: net, weft, refinement, routes
+// @expected-exit: 0
+
+module weft_validated_route;
+
+mount core.net.http.{Headers, Method, Response, StatusCode};
+mount core.net.weft.error.{WeftError};
+mount core.net.weft.handler.{Handler, WeftRequest};
+mount core.net.weft.refined_routes.{int_between, refined_path_int, refined_path_text, slug};
+mount core.net.weft.router.{Router};
+
+type UserPath is {};
+implement Handler for UserPath {
+    type Error = WeftError;
+    async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
+        let rule = int_between("id", 2, 4);
+        let words = slug("handle");
+        match (refined_path_int(&req, &rule), refined_path_text(&req, &words)) {
+            (Result.Ok(3), Result.Ok(name)) if name == "Article-1" => Result.Ok(Response.new(StatusCode.new(209))),
+            (Result.Err(reason), _) => Result.Ok(Response.new(reason.status())),
+            (_, Result.Err(reason)) => Result.Ok(Response.new(reason.status())),
+            _ => Result.Ok(Response.new(StatusCode.new(404))),
+        }
+    }
+}
+
+async fn probe_router() -> Int {
+    let routes = Router.new().get("/users/:id/:handle", UserPath {});
+    let req = WeftRequest.new(Method.Get, "/users/03/Article-1", Maybe.None, Headers.new(), []);
+    match routes.dispatch(req).await {
+        Result.Ok(response) if response.status_code().code() == 209 => {}, _ => return 0,
+    }
+    let bad = WeftRequest.new(Method.Get, "/users/005/Article-1", Maybe.None, Headers.new(), []);
+    match routes.dispatch(bad).await {
+        Result.Ok(response) if response.status_code().code() == 400 => 1, _ => 0,
+    }
+}
+async fn main() -> Int { if probe_router().await == 1 { 0 } else { 41 } }
