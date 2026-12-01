@@ -657,10 +657,19 @@ implement<K: Hash + Eq, V> Map<K, V> {
     ///
     /// The map transfers the removed value to the caller.
     public fn remove(&mut self, key: K) -> Maybe<V> {
-        let hash = self.make_hash_val(&key);
-        match self.find_index(&key, hash) {
-            Maybe.Some(index) => {
-                let (_key, value) = self.remove_slot(index);
+        let index = self.lookup_key_index(&key);
+        self.remove_value_at(index)
+    }
+
+    public(in core.collections) fn remove_by_ref(&mut self, key: &K) -> Maybe<V> {
+        let index = self.lookup_key_index(key);
+        self.remove_value_at(index)
+    }
+
+    fn remove_value_at(&mut self, index: Maybe<Int>) -> Maybe<V> {
+        match index {
+            Maybe.Some(slot) => {
+                let (_key, value) = self.remove_slot(slot);
                 Maybe.Some(value)
             }
             Maybe.None => Maybe.None,
@@ -1454,7 +1463,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
         for i in range(0, self.cap) {
             let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
-                if !other.contains_key(entry.key.clone()) {
+                if other.lookup_key_index(&entry.key).is_none() {
                     result.insert(entry.key.clone(), entry.value.clone());
                 }
             }
@@ -1480,7 +1489,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
         for i in range(0, self.cap) {
             let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
-                if other.contains_key(entry.key.clone()) {
+                if other.lookup_key_index(&entry.key).is_some() {
                     result.insert(entry.key.clone(), entry.value.clone());
                 }
             }
@@ -1508,7 +1517,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
         for i in range(0, self.cap) {
             let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
             if (entry.hash > 0) {
-                if !other.contains_key(entry.key.clone()) {
+                if other.lookup_key_index(&entry.key).is_none() {
                     result.insert(entry.key.clone(), entry.value.clone());
                 }
             }
@@ -1517,7 +1526,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
         for i in range(0, other.cap) {
             let entry: &Slot<K, V> = unsafe { &*other.slot_address(i) };
             if (entry.hash > 0) {
-                if !self.contains_key(entry.key.clone()) {
+                if self.lookup_key_index(&entry.key).is_none() {
                     result.insert(entry.key.clone(), entry.value.clone());
                 }
             }
@@ -1551,9 +1560,10 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// Fold over all key-value pairs, accumulating a result.
     public fn fold<U>(&self, init: U, f: fn(U, &K, &V) -> U) -> U {
         let mut acc = init;
-        let mut iter = self.iter();
-        while let Maybe.Some((k, v)) = iter.next() {
-            acc = f(acc, k, v);
+        for index in range(0, self.cap) {
+            if let Maybe.Some((key, value)) = self.occupied_pair_at(index) {
+                acc = f(acc, key, value);
+            }
         }
         acc
     }
@@ -1584,9 +1594,10 @@ implement<K: Hash + Eq, V> Map<K, V> {
     where K: Clone, V: Clone
     {
         let mut result: List<(K, V)> = List.with_capacity(self.len);
-        let mut iter = self.iter();
-        while let Maybe.Some(pair) = iter.next() {
-            result.push((pair.0.clone(), pair.1.clone()));
+        for index in range(0, self.cap) {
+            if let Maybe.Some(pair) = self.occupied_pair_at(index) {
+                result.push((pair.0.clone(), pair.1.clone()));
+            }
         }
         result
     }
@@ -1597,9 +1608,10 @@ implement<K: Hash + Eq, V> Map<K, V> {
     where K: Clone
     {
         let mut result: List<K> = List.with_capacity(self.len);
-        let mut iter = self.keys();
-        while let Maybe.Some(k) = iter.next() {
-            result.push(k.clone());
+        for index in range(0, self.cap) {
+            if let Maybe.Some(pair) = self.occupied_pair_at(index) {
+                result.push(pair.0.clone());
+            }
         }
         result
     }
@@ -1610,9 +1622,10 @@ implement<K: Hash + Eq, V> Map<K, V> {
     where V: Clone
     {
         let mut result: List<V> = List.with_capacity(self.len);
-        let mut iter = self.values();
-        while let Maybe.Some(v) = iter.next() {
-            result.push(v.clone());
+        for index in range(0, self.cap) {
+            if let Maybe.Some(pair) = self.occupied_pair_at(index) {
+                result.push(pair.1.clone());
+            }
         }
         result
     }
@@ -2053,16 +2066,17 @@ public type MapIter<K: Hash + Eq, V> is {
 };
 
 implement<K: Hash + Eq, V> Iterator for MapIter<K, V> {
-    type Item = (K, V);
+    type Item = (&K, &V);
 
-    fn next(&mut self) -> Maybe<(K, V)> {
+    fn next(&mut self) -> Maybe<(&K, &V)> {
+        let table = self.map;
         while self.idx < self.cap {
             let pos = self.idx;
             self.idx = self.idx + 1;
-            match self.map.occupied_pair_at(pos) {
+            match table.occupied_pair_at(pos) {
                 Maybe.Some(pair) => {
                     self.remaining = self.remaining - 1;
-                    return Maybe.Some((*pair.0, *pair.1));
+                    return Maybe.Some(pair);
                 },
                 Maybe.None => {},
             }
@@ -2085,9 +2099,9 @@ public type MapKeys<K: Hash + Eq, V> is {
 };
 
 implement<K: Hash + Eq, V> Iterator for MapKeys<K, V> {
-    type Item = K;
+    type Item = &K;
 
-    fn next(&mut self) -> Maybe<K> {
+    fn next(&mut self) -> Maybe<&K> {
         match self.iter.next() {
             Maybe.None => Maybe.None,
             Maybe.Some(pair) => Maybe.Some(pair.0),
@@ -2105,9 +2119,9 @@ public type MapValues<K: Hash + Eq, V> is {
 };
 
 implement<K: Hash + Eq, V> Iterator for MapValues<K, V> {
-    type Item = V;
+    type Item = &V;
 
-    fn next(&mut self) -> Maybe<V> {
+    fn next(&mut self) -> Maybe<&V> {
         match self.iter.next() {
             Maybe.None => Maybe.None,
             Maybe.Some(pair) => Maybe.Some(pair.1),
@@ -2189,7 +2203,7 @@ implement<K: Hash + Eq, V> ExactSizeIterator for MapIterMut<K, V> {
 // =============================================================================
 
 implement<K: Hash + Eq, V> IntoIterator for MapIter<K, V> {
-    type Item = (K, V);
+    type Item = (&K, &V);
     type IntoIter = MapIter<K, V>;
 
     fn into_iter(self) -> MapIter<K, V> {
@@ -2198,7 +2212,7 @@ implement<K: Hash + Eq, V> IntoIterator for MapIter<K, V> {
 }
 
 implement<K: Hash + Eq, V> IntoIterator for MapKeys<K, V> {
-    type Item = K;
+    type Item = &K;
     type IntoIter = MapKeys<K, V>;
 
     fn into_iter(self) -> MapKeys<K, V> {
@@ -2207,7 +2221,7 @@ implement<K: Hash + Eq, V> IntoIterator for MapKeys<K, V> {
 }
 
 implement<K: Hash + Eq, V> IntoIterator for MapValues<K, V> {
-    type Item = V;
+    type Item = &V;
     type IntoIter = MapValues<K, V>;
 
     fn into_iter(self) -> MapValues<K, V> {

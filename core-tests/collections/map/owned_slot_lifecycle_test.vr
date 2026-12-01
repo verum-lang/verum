@@ -74,6 +74,37 @@ implement Drop for OwnedKey {
     fn drop(&mut self) { unsafe { KEY_DROPS = KEY_DROPS + self.weight; } }
 }
 
+@test
+fn test_shared_iterator_references_affine_buckets_until_the_map_drops() {
+    unsafe { KEY_DROPS = 0; VALUE_DROPS = 0; }
+    {
+        let mut table: Map<OwnedKey, Guard> = Map.new();
+        table.insert(OwnedKey { id: 3, weight: 1 }, Guard { weight: 2 });
+        table.insert(OwnedKey { id: 7, weight: 4 }, Guard { weight: 8 });
+
+        let mut score = 0;
+        let mut pairs = table.iter();
+        while let Maybe.Some(pair) = pairs.next() {
+            let key: &OwnedKey = pair.0;
+            let value: &Guard = pair.1;
+            score += key.id * 10 + value.weight;
+        }
+        assert(score == 110);
+
+        let mut key_sum = 0;
+        let mut keys = table.keys();
+        while let Maybe.Some(key) = keys.next() { key_sum += key.id; }
+        assert(key_sum == 10);
+
+        let mut value_sum = 0;
+        let mut values = table.values();
+        while let Maybe.Some(value) = values.next() { value_sum += value.weight; }
+        assert(value_sum == 10);
+        assert(unsafe { KEY_DROPS } == 0 && unsafe { VALUE_DROPS } == 0);
+    }
+    assert(unsafe { KEY_DROPS } == 5 && unsafe { VALUE_DROPS } == 10);
+}
+
 fn use_owned_keys() {
     let mut values: Map<OwnedKey, Int> = Map.new();
     assert(values.insert(OwnedKey { id: 7, weight: 1 }, 10) is Maybe.None);
@@ -261,7 +292,7 @@ fn test_fallible_table_initializes_only_empty_slots() {
             table.insert(4, 21);
             let mut pairs = table.iter();
             match pairs.next() {
-                Maybe.Some(pair) => { assert(pair.0 == 4); assert(pair.1 == 21); }
+                Maybe.Some(pair) => { assert(*pair.0 == 4); assert(*pair.1 == 21); }
                 Maybe.None => panic("missing initialized entry"),
             }
         }
