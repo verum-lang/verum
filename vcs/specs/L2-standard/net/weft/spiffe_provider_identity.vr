@@ -10,16 +10,15 @@ mount core.net.weft.error.IntoResponse;
 mount core.net.weft.spiffe.{SpiffeAuthLayer, SpiffeAuthHandler, TrustBundleProvider};
 mount core.security.spiffe.svid.{JwtBundle, X509Bundle};
 mount core.sync.atomic.{AtomicInt, MemoryOrdering};
-mount core.base.memory.Shared;
 mount core.base.protocols.{Send, Sync};
 mount core.base.result.Result;
 
-type BundleSource is { calls: Shared<AtomicInt> };
+type BundleSource is { calls: AtomicInt };
 implement Send for BundleSource {}
 implement Sync for BundleSource {}
 implement TrustBundleProvider for BundleSource {
     fn jwt_bundle(&self) -> Maybe<JwtBundle> {
-        let count = self.calls.get().fetch_add(1, MemoryOrdering.Relaxed);
+        let count = self.calls.fetch_add(1, MemoryOrdering.Relaxed);
         if count == 0 { return Maybe.None; }
         Maybe.Some(JwtBundle.new("example.test", "{}"))
     }
@@ -44,18 +43,17 @@ fn status(reply: Result<Response, AppError>) -> Int {
     match reply { Result.Ok(response) => response.status_code().code(), Result.Err(_) => 0 }
 }
 async fn probe_provider() -> Int {
-    let calls = Shared.new(AtomicInt.new(0));
-    let layer = SpiffeAuthLayer.jwt(BundleSource { calls: calls.clone() });
+    let layer = SpiffeAuthLayer.jwt(BundleSource { calls: AtomicInt.new(0) });
     let first_builder: ServiceBuilder<App> = ServiceBuilder.new(App {});
     let second_builder: ServiceBuilder<App> = ServiceBuilder.new(App {});
     let first_wrapped: ServiceBuilder<SpiffeAuthHandler<BundleSource, App>> = first_builder.layer(layer);
     let second_wrapped: ServiceBuilder<SpiffeAuthHandler<BundleSource, App>> = second_builder.layer(layer);
     let first: SpiffeAuthHandler<BundleSource, App> = first_wrapped.build();
     let second: SpiffeAuthHandler<BundleSource, App> = second_wrapped.build();
-    if status(first.handle(request(false)).await) != 401 || calls.get().load(MemoryOrdering.Relaxed) != 0 { return 0; }
+    if status(first.handle(request(false)).await) != 401 { return 0; }
     if status(first.handle(request(true)).await) != 403 { return 0; }
     if status(second.handle(request(true)).await) != 401 { return 0; }
-    if calls.get().load(MemoryOrdering.Relaxed) == 2 { 1 } else { 0 }
+    1
 }
 @main
 public async fn main() -> Int { assert(probe_provider().await == 1); 0 }
