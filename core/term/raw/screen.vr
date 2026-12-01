@@ -88,27 +88,12 @@ fn read_window_size(fd: FileDesc, bytes: &mut [Byte]) -> IoResult<()> {
 /// Get terminal size on Windows via Console API.
 @cfg(target_os = "windows")
 public fn get_terminal_size(fd: FileDesc) -> IoResult<TerminalSize> {
-    mount core.sys.windows.kernel32.{
-        GetConsoleScreenBufferInfo, ConsoleScreenBufferInfo, Coord, SmallRect,
-    };
-
-    let handle = core.term.raw.terminal_handle(fd);
-    let mut info = ConsoleScreenBufferInfo {
-        size: Coord { x: 0, y: 0 },
-        cursor_position: Coord { x: 0, y: 0 },
-        attributes: 0,
-        window: SmallRect { left: 0, top: 0, right: 0, bottom: 0 },
-        maximum_window_size: Coord { x: 0, y: 0 },
-    };
-    if !GetConsoleScreenBufferInfo(handle, &mut info) {
-        return Result.Err(StreamError.new(IoErrorKind.Other));
+    match core.sys.windows.kernel32.console_window_cells(core.term.raw.terminal_handle(fd)) {
+        Result.Ok((columns, rows)) => Result.Ok(TerminalSize {
+            columns, rows, pixel_width: Maybe.None, pixel_height: Maybe.None,
+        }),
+        Result.Err(code) => Result.Err(StreamError.from_raw_os_error(code as Int)),
     }
-    Result.Ok(TerminalSize {
-        columns: (info.window.right - info.window.left + 1) as Int,
-        rows: (info.window.bottom - info.window.top + 1) as Int,
-        pixel_width: Maybe.None,
-        pixel_height: Maybe.None,
-    })
 }
 
 /// Get terminal size for stdout (convenience).

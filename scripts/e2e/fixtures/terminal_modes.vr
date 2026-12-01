@@ -1,0 +1,39 @@
+module terminal_modes;
+mount core.term.raw.{RawTerminal, PosixTerminal};
+mount core.io.{Read, IoResult};
+mount core.sys.common.FileDesc;
+
+fn report(terminal: &mut PosixTerminal, marker: &Text) -> IoResult<Bool> {
+    terminal.write_str(marker)?;
+    terminal.flush()?;
+    let mut reply: [Byte; 1] = [0_u8; 1];
+    let count = terminal.read(&mut reply[..])?;
+    Result.Ok(count == 1 && reply[0] == 33_u8)
+}
+
+fn exchange() -> IoResult<Bool> {
+    {
+        let mut terminal = PosixTerminal.from_fd(FileDesc.from_raw(0))?;
+        if !terminal.is_tty() { return Result.Ok(false); }
+        terminal.enable_raw_mode()?;
+        terminal.enable_raw_mode()?;
+        if !report(&mut terminal, "<raw-one>")? { return Result.Ok(false); }
+        terminal.disable_raw_mode()?;
+        terminal.disable_raw_mode()?;
+        if !report(&mut terminal, "<restored>")? { return Result.Ok(false); }
+        terminal.enable_raw_mode()?;
+        if !report(&mut terminal, "<raw-two>")? { return Result.Ok(false); }
+    }
+    let mut restored = PosixTerminal.new()?;
+    report(&mut restored, "<dropped>")
+}
+
+fn probe_terminal_modes() -> Int {
+    if PosixTerminal.from_fd(FileDesc.from_raw(-1)).is_ok() { return 2; }
+    match exchange() { Result.Ok(true) => 1, _ => 3 }
+}
+
+fn main() {
+    assert(probe_terminal_modes() == 1);
+    print("terminal mode checks passed");
+}

@@ -36,14 +36,14 @@ fn saved_state_scope_survives_target_selection() {
 
     for (target, bodies) in [
         ("aarch64-apple-darwin", [
-            "fn create()->TermiosState { TermiosState { data:[0;60] } }",
-            "fn read(state:&TermiosState)->Byte { state.data[0] }",
-            "fn write(state:&mut TermiosState) { state.data[0] = 7 as Byte; }",
+            "fn create()->TermiosState { TermiosState { darwin:[0;72] } }",
+            "fn read(state:&TermiosState)->Byte { state.darwin[0] }",
+            "fn write(state:&mut TermiosState) { state.darwin[0] = 7 as Byte; }",
         ]),
         ("x86_64-unknown-linux-gnu", [
-            "fn create()->TermiosState { TermiosState { data:[0;60] } }",
-            "fn read(state:&TermiosState)->Byte { state.data[0] }",
-            "fn write(state:&mut TermiosState) { state.data[0] = 7 as Byte; }",
+            "fn create()->TermiosState { TermiosState { linux:[0;36] } }",
+            "fn read(state:&TermiosState)->Byte { state.linux[0] }",
+            "fn write(state:&mut TermiosState) { state.linux[0] = 7 as Byte; }",
         ]),
         ("x86_64-pc-windows-msvc", [
             "fn create()->TermiosState { TermiosState { input_mode:0, output_mode:0 } }",

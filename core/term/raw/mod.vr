@@ -34,9 +34,11 @@ mount core.io.{Read, Write, IoResult, StreamError, IoErrorKind};
 // =============================================================================
 
 /// POSIX termios manipulation
+@cfg(any(target_os = "linux", target_os = "macos"))
 public module termios;
 
 /// Windows Console API
+@cfg(target_os = "windows")
 public module wincon;
 
 /// ANSI escape sequence writer
@@ -58,6 +60,7 @@ public module clipboard;
 // Re-exports
 // =============================================================================
 
+@cfg(any(target_os = "linux", target_os = "macos"))
 public mount .termios.PosixTerminal;
 public mount .escape.{EscapeWriter, ClearMode};
 public mount .capabilities.{
@@ -82,8 +85,12 @@ public type TerminalMode is {
 
 /// Saved platform state shared by the raw terminal backends.
 public(in core.term.raw) type TermiosState is {
-    @cfg(not(target_os = "windows"))
-    public(in core.term.raw) data: [Byte; 60],
+    // Darwin LP64 has four unsigned-long flags, 20 control characters and two speeds.
+    @cfg(target_os = "macos")
+    public(in core.term.raw) darwin: [Byte; 72],
+    // Linux x86_64 and AArch64 use the kernel TCGETS layout, including c_line and 19 cc bytes.
+    @cfg(target_os = "linux")
+    public(in core.term.raw) linux: [Byte; 36],
     @cfg(target_os = "windows")
     public(in core.term.raw) input_mode: UInt32,
     @cfg(target_os = "windows")
@@ -254,29 +261,32 @@ public(in core.term.raw) fn read_terminal_reply(fd: FileDesc, bytes: &mut [Byte]
     Result.Err(StreamError.new(IoErrorKind.InvalidData))
 }
 
+/// Make one successful write from a possibly non-contiguous Verum byte slice.
+/// The result acknowledges exactly the prefix accepted by the descriptor.
+public(in core.term.raw) fn write_chunk(fd: FileDesc, bytes: &[Byte]) -> IoResult<Int> {
+    if bytes.len() == 0 { return Result.Ok(0); }
+    let mut packed: [Byte; 256] = [0_u8; 256];
+    let count = bytes.len().min(packed.len());
+    let mut i = 0;
+    while i < count { packed[i] = bytes[i]; i += 1; }
+    loop {
+        match write_packed(fd, &packed[..count]) {
+            Result.Ok(0) => return Result.Err(StreamError.new(IoErrorKind.WriteZero)),
+            Result.Ok(n) => {
+                if n < 0 || n > count { return Result.Err(StreamError.Other("invalid terminal write count")); }
+                return Result.Ok(n);
+            }
+            Result.Err(error) => {
+                if !(error.kind() is IoErrorKind.Interrupted) { return Result.Err(error); }
+            }
+        }
+    }
+}
+
 /// Write the complete terminal control sequence, including after a short write.
 public(in core.term.raw) fn write_to_fd(fd: FileDesc, text: &Text) -> IoResult<()> {
     let bytes = text.as_bytes();
     let mut offset = 0;
-    let mut packed: [Byte; 256] = [0_u8; 256];
-    while offset < bytes.len() {
-        let count = (bytes.len() - offset).min(packed.len());
-        let mut i = 0;
-        while i < count { packed[i] = bytes[offset + i]; i += 1; }
-        let mut written = 0;
-        while written < count {
-            match write_packed(fd, &packed[written..count]) {
-                Result.Ok(0) => return Result.Err(StreamError.new(IoErrorKind.WriteZero)),
-                Result.Ok(n) => {
-                    if n < 0 || n > count - written { return Result.Err(StreamError.Other("invalid terminal write count")); }
-                    written += n;
-                }
-                Result.Err(error) => {
-                    if !(error.kind() is IoErrorKind.Interrupted) { return Result.Err(error); }
-                }
-            }
-        }
-        offset += count;
-    }
+    while offset < bytes.len() { offset += write_chunk(fd, &bytes[offset..])?; }
     Result.Ok(())
 }

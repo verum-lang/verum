@@ -29,21 +29,11 @@ mount super.ntdll.{Handle, LargeInteger, IoStatusBlock};
 
 // Re-export memory protection and allocation constants from ntdll for convenience
 // Tests and user code commonly import these from kernel32 (the higher-level API layer)
-public const MEM_COMMIT: UInt32 = 0x00001000;
-public const MEM_RESERVE: UInt32 = 0x00002000;
-public const MEM_DECOMMIT: UInt32 = 0x00004000;
-public const MEM_RELEASE: UInt32 = 0x00008000;
-public const MEM_RESET: UInt32 = 0x00080000;
-
-public const PAGE_NOACCESS: UInt32 = 0x01;
-public const PAGE_READONLY: UInt32 = 0x02;
-public const PAGE_READWRITE: UInt32 = 0x04;
-public const PAGE_WRITECOPY: UInt32 = 0x08;
-public const PAGE_EXECUTE: UInt32 = 0x10;
-public const PAGE_EXECUTE_READ: UInt32 = 0x20;
-public const PAGE_EXECUTE_READWRITE: UInt32 = 0x40;
-public const PAGE_EXECUTE_WRITECOPY: UInt32 = 0x80;
-public const PAGE_GUARD: UInt32 = 0x100;
+public mount core.sys.windows.ntdll.{
+    MEM_COMMIT, MEM_RESERVE, MEM_DECOMMIT, MEM_RELEASE, MEM_RESET,
+    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+};
 
 /// Sentinel value for invalid handles (as raw integer)
 public const INVALID_HANDLE_VALUE: UInt64 = 0xFFFFFFFFFFFFFFFF;
@@ -366,7 +356,7 @@ public fn WriteFile(
     buffer: &unsafe Byte,
     number_of_bytes_to_write: UInt32,
     number_of_bytes_written: &mut UInt32,
-    overlapped: &mut Overlapped,
+    overlapped: &unsafe mut Overlapped,
 ) -> Int32;
 
 /// Get overlapped result
@@ -1089,7 +1079,7 @@ public fn safe_alloc(size: Int, protect: UInt32) -> Maybe<&unsafe Byte> {
     let ptr = VirtualAlloc(
         0 as &unsafe Byte,
         size,
-        super.ntdll.MEM_COMMIT | super.ntdll.MEM_RESERVE,
+        MEM_COMMIT | MEM_RESERVE,
         protect,
     );
     if ptr as Int == 0 {
@@ -1101,29 +1091,29 @@ public fn safe_alloc(size: Int, protect: UInt32) -> Maybe<&unsafe Byte> {
 
 /// Free memory with VirtualFree
 public fn safe_free(ptr: &unsafe Byte) -> Int32 {
-    VirtualFree(ptr, 0, super.ntdll.MEM_RELEASE)
+    VirtualFree(ptr, 0, MEM_RELEASE)
 }
 
 /// Decommit memory (release physical pages but keep virtual address reservation)
 /// Equivalent to MADV_DONTNEED on Unix - decreases RSS immediately
 /// Note: Memory must be recommitted before use
 public fn mem_decommit(addr: &unsafe Byte, size: Int) -> Int32 {
-    VirtualFree(addr, size, super.ntdll.MEM_DECOMMIT)
+    VirtualFree(addr, size, MEM_DECOMMIT)
 }
 
 /// Reset memory (mark pages as not needed, may be discarded)
 /// Equivalent to MADV_FREE on Unix - lazy, doesn't decrease RSS immediately
 /// Note: Memory remains committed and accessible, but may be zeroed
 public fn mem_reset(addr: &unsafe Byte, size: Int) -> Int32 {
-    let result = VirtualAlloc(addr, size, super.ntdll.MEM_RESET, super.ntdll.PAGE_READWRITE);
-    (result as Int) != 0
+    let result = VirtualAlloc(addr, size, MEM_RESET, PAGE_READWRITE);
+    if (result as Int) != 0 { 1 } else { 0 }
 }
 
 /// Recommit previously decommitted memory
 /// Required after mem_decommit before memory can be used again
 public fn mem_recommit(addr: &unsafe Byte, size: Int) -> Int32 {
-    let result = VirtualAlloc(addr, size, super.ntdll.MEM_COMMIT, super.ntdll.PAGE_READWRITE);
-    (result as Int) != 0
+    let result = VirtualAlloc(addr, size, MEM_COMMIT, PAGE_READWRITE);
+    if (result as Int) != 0 { 1 } else { 0 }
 }
 
 /// Close handle safely
@@ -1131,7 +1121,7 @@ public fn safe_close(handle: Handle) -> Int32 {
     if handle.is_valid() {
         CloseHandle(handle)
     } else {
-        true
+        1
     }
 }
 
@@ -1210,6 +1200,19 @@ public fn GetConsoleScreenBufferInfo(
     console_output: Handle,
     console_screen_buffer_info: &mut ConsoleScreenBufferInfo,
 ) -> Int32;
+
+/// Read the visible cell dimensions of the supplied console screen buffer.
+public(in core) fn console_window_cells(handle: Handle) -> Result<(Int, Int), UInt32> {
+    let mut info = ConsoleScreenBufferInfo {
+        size: Coord { x: 0, y: 0 }, cursor_position: Coord { x: 0, y: 0 },
+        attributes: 0, window: SmallRect { left: 0, top: 0, right: 0, bottom: 0 },
+        maximum_window_size: Coord { x: 0, y: 0 },
+    };
+    if GetConsoleScreenBufferInfo(handle, &mut info) == 0 { return Result.Err(GetLastError()); }
+    let columns = (info.window.right as Int) - (info.window.left as Int) + 1;
+    let rows = (info.window.bottom as Int) - (info.window.top as Int) + 1;
+    Result.Ok((columns, rows))
+}
 
 /// Set console cursor position
 @extern("kernel32.dll")

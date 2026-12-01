@@ -103,8 +103,11 @@ public module app;
 public mount .raw.{
     TerminalMode, TerminalSize, CursorShape,
     RawTerminal, EscapeWriter, ClearMode,
-    PosixTerminal, TermCapabilities,
+    TermCapabilities,
 };
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+public mount .raw.PosixTerminal;
 
 // Layer 1: Events
 public mount .event.{
