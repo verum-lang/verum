@@ -75,6 +75,7 @@ pub fn compile_consumer(source: &str) -> VbcModule {
             &[
                 "new",
                 "len",
+                "as_slice",
                 "push",
                 "grow",
                 "next_cap",

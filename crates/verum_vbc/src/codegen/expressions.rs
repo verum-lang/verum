@@ -72,6 +72,12 @@ struct ActiveIteration {
     cursor: IterationCursor,
 }
 
+#[derive(Clone, Copy)]
+enum BorrowedSequence {
+    List,
+    Slice,
+}
+
 enum IterationCursor {
     OwnedArray {
         cursor: Reg,
@@ -19260,6 +19266,32 @@ impl VbcCodegen {
         Ok(())
     }
 
+    fn borrowed_sequence_item(&self, ty: &crate::types::TypeRef) -> Option<(BorrowedSequence, crate::types::TypeRef)> {
+        use crate::types::{Mutability, TypeRef};
+        let mut source = self.expand_declared_alias(ty.clone())?;
+        let mut mutability = Mutability::Mutable;
+        let mut depth = 0;
+        while let TypeRef::Reference { inner, mutability: access, .. } = source {
+            if access == Mutability::Immutable { mutability = access; }
+            source = self.expand_declared_alias(*inner)?;
+            depth += 1;
+        }
+        let (sequence, element) = match source {
+            TypeRef::Slice(element) => {
+                if depth == 0 { mutability = Mutability::Immutable; }
+                (BorrowedSequence::Slice, element)
+            }
+            TypeRef::Instantiated { base, args }
+                if depth == 1 && self.declared_runtime_carrier(base) == Some(WKT::List) =>
+            {
+                let [element] = args.as_slice() else { return None };
+                (BorrowedSequence::List, Box::new(element.clone()))
+            }
+            _ => return None,
+        };
+        Some((sequence, TypeRef::Reference { inner: element, mutability, tier: CbgrTier::Tier0 }))
+    }
+
     /// Compiles a for expression.
     fn compile_for(
         &mut self,
@@ -19287,16 +19319,7 @@ impl VbcCodegen {
         let converted = iterable.as_ref().and_then(|ty| self.proven_implementation_member(
             ty, verum_common::well_known_types::WellKnownProtocol::IntoIterator, "IntoIter",
         ));
-        let borrowed_list_item = iterable.as_ref().and_then(|ty| {
-            let TypeRef::Reference { inner, mutability, .. } = self.expand_declared_alias(ty.clone())? else {
-                return None;
-            };
-            let TypeRef::Instantiated { base, args } = *inner else { return None; };
-            let [item] = args.as_slice() else { return None; };
-            (self.declared_runtime_carrier(base) == Some(WKT::List)).then(|| TypeRef::Reference {
-                inner: Box::new(item.clone()), mutability, tier: CbgrTier::Tier0,
-            })
-        });
+        let borrowed = iterable.as_ref().and_then(|ty| self.borrowed_sequence_item(ty));
         let bounded_step = if converted.is_none() {
             iterable.as_ref().and_then(|ty| self.bounded_protocol_member(
                 ty, verum_common::well_known_types::WellKnownProtocol::Iterator, "Item"))
@@ -19308,7 +19331,7 @@ impl VbcCodegen {
             return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
                 "generic for-loop operand requires its declared Iterator or IntoIterator protocol".into()), iter.span));
         }
-        if converted.is_some() || bounded_step.is_some() || (borrowed_list_item.is_none() && self.is_custom_iterator_type(iter)) {
+        if converted.is_some() || bounded_step.is_some() || (borrowed.is_none() && self.is_custom_iterator_type(iter)) {
             return self.begin_protocol_iteration(label, pattern, iter, converted, bounded_step);
         }
 
@@ -19326,10 +19349,15 @@ impl VbcCodegen {
 
         let cursor = self.ctx.alloc_temp();
         let elem_reg = self.ctx.alloc_temp();
-        let limit = if borrowed_list_item.is_some() {
+        let limit = if let Some((source, _)) = &borrowed {
             let limit = self.ctx.alloc_temp();
             self.ctx.emit(Instruction::LoadSmallI { dst: cursor, value: 0 });
-            self.ctx.emit(Instruction::Len { dst: limit, arr: iter_reg, type_hint: WKT::List.len_type_hint() });
+            match source {
+                BorrowedSequence::List => {
+                    self.ctx.emit(Instruction::Len { dst: limit, arr: iter_reg, type_hint: WKT::List.len_type_hint() });
+                }
+                BorrowedSequence::Slice => self.emit_slice_len(limit, iter_reg),
+            }
             Some(limit)
         } else {
             self.ctx.emit(Instruction::IterNew { dst: cursor, iterable: iter_reg });
@@ -19338,12 +19366,12 @@ impl VbcCodegen {
         let loop_ctx = self.ctx.enter_loop(label.map(|s| s.to_string()), None);
         self.ctx.define_label(&loop_ctx.continue_label);
         if let Some(limit) = limit {
-            // A borrowed List yields a reference to its element slot. Loading
-            // the value would give a tuple pattern ownership of its fields.
+            // The binder projects the live element slot. It must not retire an
+            // affine element when control leaves the body before the next step.
             self.ctx.emit_forward_jump(&loop_ctx.break_label, |offset| Instruction::JmpCmp {
                 op: CompareOp::Ge, a: cursor, b: limit, offset,
             });
-            let writable = matches!(borrowed_list_item, Some(TypeRef::Reference { mutability: Mutability::Mutable, .. }));
+            let writable = matches!(&borrowed, Some((_, TypeRef::Reference { mutability: Mutability::Mutable, .. })));
             self.emit_list_element_reference(elem_reg, iter_reg, cursor, writable);
             self.ctx.emit(Instruction::UnaryI { op: UnaryIntOp::Inc, dst: cursor, src: cursor });
         } else {
@@ -19392,7 +19420,7 @@ impl VbcCodegen {
         };
         // For a declared iterator or adapter, the actual return value owns Item.
         // The container fallback applies only when the native iterator has no declaration.
-        let declared_item = borrowed_list_item.or_else(|| iterable.as_ref().and_then(|ty| {
+        let declared_item = borrowed.map(|(_, item)| item).or_else(|| iterable.as_ref().and_then(|ty| {
             self.declared_protocol_member(ty, verum_common::well_known_types::WellKnownProtocol::IntoIterator, "Item")
         }));
         let (item_type, borrow) = match declared_item {
@@ -21545,6 +21573,16 @@ impl VbcCodegen {
         operands.extend_from_slice(&allowed.0.to_le_bytes());
         self.ctx.emit(Instruction::CbgrExtended {
             sub_op: crate::instruction::CbgrSubOpcode::CapAttenuate as u8,
+            operands,
+        });
+    }
+
+    fn emit_slice_len(&mut self, dst: Reg, slice: Reg) {
+        let mut operands = List::with_capacity(4).into();
+        Self::write_reg(&mut operands, dst.0);
+        Self::write_reg(&mut operands, slice.0);
+        self.ctx.emit(Instruction::CbgrExtended {
+            sub_op: crate::instruction::CbgrSubOpcode::SliceLen.to_byte(),
             operands,
         });
     }
@@ -38232,13 +38270,7 @@ impl VbcCodegen {
             // lowerings — route there.
             InlineSequenceId::SliceLen => {
                 if !args.is_empty() {
-                    let mut operands = Vec::<u8>::new();
-                    Self::write_reg(&mut operands, dest.0);
-                    Self::write_reg(&mut operands, args[0].0);
-                    self.ctx.emit(Instruction::CbgrExtended {
-                        sub_op: crate::instruction::CbgrSubOpcode::SliceLen as u8,
-                        operands,
-                    });
+                    self.emit_slice_len(dest, args[0]);
                 } else {
                     self.ctx.emit(Instruction::LoadI {
                         dst: dest,
