@@ -30,3 +30,27 @@ fn conditional_replacement() -> Int {
     if forward_replacement(&mut counter, true) != 31 || counter.count != 31 { return -3; }
     73
 }
+
+type Summary is { stamp: Int, sequence: Int };
+type SlotRecord<T> is { stored: T, total: Int, summary: Summary };
+fn pair_values(a: Int, b: Int) -> (Int, Int) { (a, b) }
+
+implement<T> SlotRecord<T> {
+    fn new(value: T) -> SlotRecord<T> {
+        SlotRecord { stored: value, total: 11, summary: Summary { stamp: 37, sequence: 17 } }
+    }
+    fn install(&mut self, sequence: Int, number: Int) -> Int {
+        let previous = self.summary.sequence;
+        self.summary.sequence = sequence;
+        self.total += previous;
+        let (a, b) = pair_values(number, 7);
+        previous + a - b
+    }
+}
+fn update_and_unpack() -> Int {
+    let mut record: SlotRecord<Int> = SlotRecord.new(73);
+    if record.install(5, 19) != 29 { return 2; }
+    if record.stored != 73 || record.total != 28 { return 3; }
+    if record.summary.sequence != 5 || record.summary.stamp != 37 { return 4; }
+    73
+}

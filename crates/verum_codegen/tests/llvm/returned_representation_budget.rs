@@ -27,6 +27,30 @@ fn adopting_text_storage_preserves_the_independent_owner_and_tracks_the_buffer()
 }
 
 #[test]
+fn unpack_reads_only_the_tuple_and_overwrites_only_its_destination_registers() {
+    let ast = verum_fast_parser::Parser::new("fn choose(owner: Int, tuple: Int) -> Int { owner }")
+        .parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("choose").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    for (first, count, retained_owner) in [(2, 2, true), (0, 2, false), (0, 0, true)] {
+        module.functions.iter_mut().find(|function| function.id == id).unwrap().instructions = Some(vec![
+            I::Unpack { dst_start: Reg(first), tuple: Reg(1), count },
+            I::Ret { value: Reg(0) },
+        ]);
+        let facts = Analysis::new(&module, &calls, &Map::new()).body(id);
+        assert_eq!(facts.parameter_uses.as_slice(), [if retained_owner { 4 } else { 0 }, 8]);
+        assert_eq!(matches!(facts.result, R::Parameter(0, _)), retained_owner);
+        assert!(!facts.may_write);
+    }
+    module.functions.iter_mut().find(|function| function.id == id).unwrap().instructions = Some(vec![
+        I::Unpack { dst_start: Reg(u16::MAX), tuple: Reg(1), count: 2 },
+        I::Ret { value: Reg(0) },
+    ]);
+    assert!(Analysis::new(&module, &calls, &Map::new()).body(id).parameter_uses.is_empty());
+}
+
+#[test]
 fn allocating_a_list_preserves_unrelated_parameters_and_checks_the_packed_extent() {
     let ast = verum_fast_parser::Parser::new("fn collect(owner: Int, capacity: Int) -> Int { owner }")
         .parse_module().unwrap();

@@ -862,6 +862,11 @@ after storage facts have been invalidated. An overwrite clears the previous
 origins. A call-site load requires every observed use of that argument to
 consume the object value.
 
+`Unpack` reads one tuple and overwrites its consecutive destination registers.
+Each extracted word starts with an unknown representation. Registers outside
+that range keep their argument origins, including a mutable receiver whose
+method unpacks the result of a different call.
+
 Actual argument positions and adaptations govern parameter composition. A
 callee that only consumes an object value may receive a temporary loaded view
 of a proved slot. Forwarding, mutable-cell and mixed-use parameters keep the

@@ -826,6 +826,17 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     state.invalidate_storage();
                     write = Some((*dst, R::Value));
                 }
+                I::Unpack { dst_start, tuple, count } => {
+                    if dst_start.0.checked_add(u16::from(count.saturating_sub(1))).is_none() {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    // Unpack reads the tuple and overwrites just its destinations.
+                    // Extracted words alone establish neither a cell nor an object.
+                    use_input(*tuple, 8, &state);
+                    for register in verum_vbc::instruction::RegRange::new(*dst_start, *count).iter() {
+                        state.put(register, R::Unknown);
+                    }
+                }
                 I::Pack { dst, src_start, count } => {
                     if src_start.0.checked_add(u16::from(count.saturating_sub(1))).is_none() {
                         return BodyFacts::unknown(instructions.len());
