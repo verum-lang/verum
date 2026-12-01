@@ -61,7 +61,8 @@ public type BoolFormula is
     | Var(Text)
     | Not(Heap<BoolFormula>)
     | And(List<BoolFormula>)
-    | Or(List<BoolFormula>);
+    | Or(List<BoolFormula>)
+    | Iff { left: Heap<BoolFormula>, right: Heap<BoolFormula> };
 
 /// Convenience constructors (saves explicit `Heap.new()` boilerplate).
 public fn lit_true() -> BoolFormula { BoolFormula.True }
@@ -80,12 +81,9 @@ public fn imply_(a: BoolFormula, b: BoolFormula) -> BoolFormula {
     or_(alts)
 }
 
-/// `a ⟺ b`  ≡  `(¬a ∨ b) ∧ (¬b ∨ a)`.
+/// Equivalence is true when both operands have the same truth value.
 public fn iff(a: BoolFormula, b: BoolFormula) -> BoolFormula {
-    let mut both = List.new();
-    both.push(imply_(a.clone(), b.clone()));
-    both.push(imply_(b, a));
-    and_(both)
+    BoolFormula.Iff { left: Heap.new(a), right: Heap.new(b) }
 }
 
 /// At-most-one constraint: at most one of `vars` may be true.
@@ -150,6 +148,10 @@ fn walk_collect(f: &BoolFormula, out: &mut List<Text>, seen: &mut Set<Text>) {
             }
         },
         BoolFormula.Not(inner) => walk_collect(inner.as_ref(), out, seen),
+        BoolFormula.Iff { left, right } => {
+            walk_collect(left.as_ref(), out, seen);
+            walk_collect(right.as_ref(), out, seen);
+        },
         BoolFormula.And(parts) => {
             let mut i: Int = 0;
             while i < parts.len() {
@@ -187,6 +189,13 @@ public fn evaluate(f: &BoolFormula, assignment: &Map<Text, Bool>) -> EvalResult 
         BoolFormula.Var(name) => match assignment.get(name.clone()) {
             Maybe.Some(b) => EvalResult.Definite(b),
             Maybe.None => EvalResult.Unknown,
+        },
+        BoolFormula.Iff { left, right } => match evaluate(left.as_ref(), assignment) {
+            EvalResult.Definite(a) => match evaluate(right.as_ref(), assignment) {
+                EvalResult.Definite(b) => EvalResult.Definite(a == b),
+                EvalResult.Unknown => EvalResult.Unknown,
+            },
+            EvalResult.Unknown => EvalResult.Unknown,
         },
         BoolFormula.Not(inner) => match evaluate(inner.as_ref(), assignment) {
             EvalResult.Definite(b) => EvalResult.Definite(!b),
@@ -239,7 +248,7 @@ public type SatResult is
 public fn solve(f: &BoolFormula) -> SatResult {
     let vars = collect_vars(f);
     let mut assignment: Map<Text, Bool> = Map.new();
-    if dpll(f, &vars, 0, &mut assignment) {
+    if dpll(f, &vars, 0, &mut assignment, true) {
         SatResult.Sat(assignment)
     } else {
         SatResult.Unsat
@@ -267,7 +276,7 @@ public(in core.cli) fn is_sat_with_flags(f: &BoolFormula, required: List<Text>) 
         }
         i = i + 1;
     }
-    dpll(f, &remaining, 0, &mut assignment)
+    dpll(f, &remaining, 0, &mut assignment, true)
 }
 
 /// True iff `f` has at least one satisfying assignment.
@@ -292,9 +301,11 @@ public fn find_model(f: &BoolFormula) -> Maybe<Map<Text, Bool>> {
 }
 
 /// Check whether `f` is **valid** — true under every assignment.
-/// Reduces to `is_unsat(¬f)`.
+/// A formula is valid exactly when no assignment makes it false.
 public fn is_valid(f: &BoolFormula) -> Bool {
-    is_unsat(&not_(f.clone()))
+    let vars = collect_vars(f);
+    let mut assignment: Map<Text, Bool> = Map.new();
+    !dpll(f, &vars, 0, &mut assignment, false)
 }
 
 // -----------------------------------------------------------------------------
@@ -306,34 +317,28 @@ fn dpll(
     vars: &List<Text>,
     idx: Int,
     assignment: &mut Map<Text, Bool>,
+    target: Bool,
 ) -> Bool {
     // Early evaluation — if the formula already evaluates to a definite
     // value under the current partial assignment, we're done.
     match evaluate(f, assignment) {
-        EvalResult.Definite(true) => return true,
-        EvalResult.Definite(false) => return false,
+        EvalResult.Definite(result) => return result == target,
         EvalResult.Unknown => {},
     }
 
     if idx >= vars.len() {
-        // No more variables to branch on but still Unknown — vacuous
-        // unknowns can be resolved either way; default to false to
-        // make the answer deterministic.
-        match evaluate(f, assignment) {
-            EvalResult.Definite(b) => return b,
-            EvalResult.Unknown => return false,
-        }
+        return false;
     }
 
     let v = vars[idx].clone();
     // Try v = true first.
     assignment.insert(v.clone(), true);
-    if dpll(f, vars, idx + 1, assignment) {
+    if dpll(f, vars, idx + 1, assignment, target) {
         return true;
     }
     // Backtrack and try v = false.
     assignment.insert(v.clone(), false);
-    if dpll(f, vars, idx + 1, assignment) {
+    if dpll(f, vars, idx + 1, assignment, target) {
         return true;
     }
     // Both branches fail — clean up so the parent can backtrack cleanly.
@@ -348,23 +353,19 @@ fn dpll(
 /// Render an assignment as `"--a, --b, ¬--c"` (variables conventionally
 /// long-flag names; the renderer doesn't care).
 public fn render_assignment(assignment: &Map<Text, Bool>) -> Text {
-    let keys = assignment.keys();
+    let mut entries = assignment.iter();
     let mut out = Text.from("{ ");
-    let mut first: Bool = true;
-    let mut i: Int = 0;
-    while i < keys.len() {
-        let k = &keys[i];
-        if !first { out.push_str(", "); }
-        match assignment.get(k.clone()) {
-            Maybe.Some(true) => out.push_str(k),
-            Maybe.Some(false) => {
-                out.push_str("¬");
-                out.push_str(k);
+    let mut first = true;
+    loop {
+        match entries.next() {
+            Maybe.Some((name, enabled)) => {
+                if !first { out.push_str(", "); }
+                if !*enabled { out.push_str("¬"); }
+                out.push_str(name);
+                first = false;
             },
-            Maybe.None => {},
+            Maybe.None => break,
         }
-        first = false;
-        i = i + 1;
     }
     out.push_str(" }");
     out
