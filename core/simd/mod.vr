@@ -234,19 +234,20 @@ implement<T: SimdElement, N: meta USize> Vec<T, N> {
     /// let v = Vec4f.splat(1.0); // [1.0, 1.0, 1.0, 1.0]
     /// ```
     @inline(always)
-    @intrinsic("simd_splat")
-    public fn splat(value: T) -> Vec<T, N>;
+    public fn splat(value: T) -> Vec<T, N> {
+        Vec { lanes: @intrinsic("simd_splat_lanes", value) }
+    }
 
     /// Create vector from array.
     @inline(always)
     public fn from_array(arr: [T; N]) -> Vec<T, N> {
-        arr as Vec<T, N>
+        Vec { lanes: arr }
     }
 
     /// Convert to array.
     @inline(always)
     public fn to_array(self) -> [T; N] {
-        self as [T; N]
+        self.lanes
     }
 
     /// Load from aligned memory.

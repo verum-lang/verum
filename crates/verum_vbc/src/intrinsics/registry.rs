@@ -318,6 +318,8 @@ pub enum CodegenStrategy {
     TypeIdentity,
     /// Allocate a shallow handle before atomically retaining its explicit counter.
     RetainCopy,
+    /// Broadcast into a fixed array using its declared lane element and extent.
+    FixedArraySplat,
     /// Inspect an exact declaration after generic substitution.
     TypeInspect(crate::instruction::TypeInspection),
     /// Type-witness query against explicit backend target capabilities.
@@ -10084,6 +10086,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
     // SIMD Vector Intrinsics
     // =========================================================================
     // --- Vector Creation ---
+    Intrinsic {
+        name: "simd_splat_lanes",
+        category: IntrinsicCategory::Simd,
+        hints: &[IntrinsicHint::Inline, IntrinsicHint::Generic],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::FixedArraySplat,
+        mlir_op: None,
+        doc: "Broadcast one value into the declared fixed array of SIMD lanes",
+    },
     Intrinsic {
         name: "simd_splat",
         category: IntrinsicCategory::Simd,

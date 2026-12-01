@@ -1,0 +1,9 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E413
+
+module vector_lane_count_mismatch;
+mount core.simd.Vec;
+
+fn wrong(a: [Int32; 2]) -> Vec<Int32, 4> { Vec<Int32, 4>.from_array(a) }

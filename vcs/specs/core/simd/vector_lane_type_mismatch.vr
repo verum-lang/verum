@@ -1,0 +1,9 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E400
+
+module vector_lane_type_mismatch;
+mount core.simd.Vec;
+
+fn wrong(v: Bool) -> Vec<Int32, 4> { Vec<Int32, 4>.splat(v) }
