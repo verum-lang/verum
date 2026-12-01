@@ -51,7 +51,7 @@ impl PreparedCallableOwner {
 
 impl CallInstance {
     pub(super) fn specialize(&mut self, matcher: &crate::unify::Unifier) {
-        for parameter in &mut self.parameters {
+        for parameter in self.parameters.iter_mut().chain(&mut self.default_arguments) {
             *parameter = matcher.apply(parameter);
         }
         for (_, captures) in &mut self.environments {
@@ -107,6 +107,7 @@ impl TypeChecker {
             })
             .map(|ty| self.unifier.apply(ty));
         let instance = CallInstance {
+            default_arguments: List::new(),
             parameters: params,
             environments: arguments.iter().enumerate().filter_map(|(index, site)|
                 self.source_type_registration.callable_inputs.get(site).and_then(Option::as_ref).cloned().map(|captures| (index, captures))).collect(),
@@ -348,6 +349,7 @@ impl TypeChecker {
             return Ok(());
         };
         let mut instance = CallInstance {
+            default_arguments: List::new(),
             parameters: params.clone(),
             environments: List::new(),
             result: Some(return_type.as_ref().clone()),
@@ -420,7 +422,7 @@ impl TypeChecker {
         ));
         let mut prepared: Map<Text, PreparedCallableOwner> = Map::new();
         let mut visited: Map<_, (SourceFunction, List<(CallInstance, bool)>)> = Map::new();
-        let mut nested_calls: Map<_, List<CallObligation>> = Map::new();
+        let mut checked_bodies: Map<_, (List<CallObligation>, List<Type>)> = Map::new();
         let mut remaining = MAX_SOURCE_CALL_STEPS;
         while let Some(CallObligation {
             target: (owner, declaration),
@@ -467,21 +469,28 @@ impl TypeChecker {
             let method = match &item.kind {
                 ItemKind::Impl(implementation) if matches!(implementation.kind, verum_ast::decl::ImplKind::Inherent(_))
                     => selected.member,
+                kind if SourceFunction::protocol(kind).is_some() => selected.member,
                 _ => None,
             };
             let checked_item = (owner.clone(), selected.item, method);
-            if !nested_calls.contains_key(&checked_item) {
+            if !checked_bodies.contains_key(&checked_item) {
                 checker.source_type_registration.nested_callable_calls = Some(List::new());
-                let checked = if method.is_some() {
+                let checked = if let Some(source) = SourceFunction::protocol(&item.kind) {
+                    let identity = checker.declared_type_key(&source.name.name);
+                    let Some(protocol) = checker.protocol_checker.read().get_protocol_definition(&identity).cloned()
+                        else { return false; };
+                    if protocol.span != source.span { return false; }
+                    checker.check_selected_protocol_default(&protocol, source.parameters, &declaration)
+                } else if method.is_some() {
                     let Some(item) = selected.inherent_method_item() else { return false; };
-                    checker.check_item(&item)
+                    checker.check_item(&item).map(|_| List::new())
                 } else {
                     // Protocol conformance includes every member and associated type.
                     if let ItemKind::Impl(implementation) = &item.kind {
                         let Some(next) = remaining.checked_sub(implementation.items.len()) else { return false; };
                         remaining = next;
                     }
-                    checker.check_item(item)
+                    checker.check_item(item).map(|_| List::new())
                 };
                 let deferred = checker.take_deferred_errors();
                 if checked.is_err() || !deferred.is_empty() || !checker.diagnostic_sources().is_empty()
@@ -492,14 +501,18 @@ impl TypeChecker {
                         "selected declaration failed ordinary body checking");
                     return false;
                 }
-                nested_calls.insert(checked_item.clone(), checker.source_type_registration.nested_callable_calls
-                    .take().expect("the selected body owns its nested call obligations"));
+                checked_bodies.insert(checked_item.clone(), (
+                    checker.source_type_registration.nested_callable_calls.take().expect("the selected body owns its nested call obligations"),
+                    checked.expect("the ordinary check above succeeded"),
+                ));
             }
+            let (nested, default_parameters) = &checked_bodies[&checked_item];
             if !checker.collect_callable_evidence(
                 &declaration,
                 &specialization.0,
                 retire_result,
-                &nested_calls[&checked_item],
+                nested,
+                default_parameters,
                 &mut pending,
             ) {
                 tracing::debug!(target: "verum_types::callable_contract", %owner, name = %declaration.name.name,
@@ -694,6 +707,7 @@ impl TypeChecker {
         instance: &CallInstance,
         retire_result: bool,
         nested: &[CallObligation],
+        default_parameters: &[Type],
         pending: &mut List<CallObligation>,
     ) -> bool {
         let Some(body) = &function.body else {
@@ -718,6 +732,12 @@ impl TypeChecker {
                 .flat_map(Type::free_vars)
                 .map(|variable| (variable, Text::from("caller"), false, None)),
         );
+        if default_parameters.len() != instance.default_arguments.len()
+            || default_parameters.iter().zip(&instance.default_arguments)
+                .any(|(formal, actual)| matcher.unify(formal, actual, function.span).is_err())
+        {
+            return false;
+        }
         let mut actuals = instance.parameters.iter().enumerate();
         let self_name = Text::from("self");
         let mut retired = List::new();
@@ -860,6 +880,7 @@ impl TypeChecker {
         let Type::Function { params, return_type, .. } = specialize(self.type_registry.lookup_call_target(span)?)
             else { return None; };
         let instance = CallInstance {
+            default_arguments: List::new(),
             parameters: params,
             result: Some(*return_type),
             receiver: None,

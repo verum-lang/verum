@@ -197,7 +197,31 @@ struct SourceFunction {
     member: Option<usize>,
 }
 
+struct SourceProtocol<'a> {
+    name: &'a verum_ast::Ident,
+    parameters: &'a [verum_ast::GenericParam],
+    members: &'a [verum_ast::decl::ProtocolItem],
+    span: Span,
+}
+
 impl SourceFunction {
+    fn protocol(item: &ItemKind) -> Option<SourceProtocol<'_>> {
+        match item {
+            ItemKind::Type(declaration) => {
+                let verum_ast::decl::TypeDeclBody::Protocol(protocol) = &declaration.body else { return None };
+                Some(SourceProtocol {
+                    name: &declaration.name, parameters: &declaration.generics,
+                    members: &protocol.items, span: declaration.span,
+                })
+            }
+            ItemKind::Protocol(protocol) => Some(SourceProtocol {
+                name: &protocol.name, parameters: &protocol.generics,
+                members: &protocol.items, span: protocol.span,
+            }),
+            _ => None,
+        }
+    }
+
     fn declaration(&self) -> &FunctionDecl {
         match (&self.source.module().items[self.item].kind, self.member) {
             (ItemKind::Function(function), None) => function,
@@ -208,6 +232,12 @@ impl SourceFunction {
                         unreachable!("selected source method in immutable snapshot")
                     };
                 function
+            }
+            (kind, Some(member)) => {
+                let protocol = Self::protocol(kind).expect("selected protocol declaration");
+                let verum_ast::decl::ProtocolItemKind::Function { decl, .. } = &protocol.members[member].kind
+                    else { unreachable!("selected protocol method in immutable snapshot") };
+                decl
             }
             _ => unreachable!("selected source function in immutable snapshot"),
         }
@@ -289,6 +319,7 @@ struct Calls<'a> {
 
 #[derive(Clone, Debug, PartialEq)]
 struct CallInstance {
+    default_arguments: List<Type>,
     parameters: List<Type>,
     /// Actual argument environments, indexed without the method receiver.
     environments: List<(usize, List<Type>)>,

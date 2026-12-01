@@ -5373,20 +5373,33 @@ impl ProtocolChecker {
             .map(|implementation| implementation.is_some())
     }
 
-    pub(crate) fn method_source_for_implementation(
+    /// The selected source block may omit a method. Missing source or an
+    /// ambiguous member cannot establish that the implementation uses a default.
+    pub(crate) fn source_member_for_implementation(
         &self, implementation: &ProtocolImpl, name: &Text,
-    ) -> Option<(Text, Arc<verum_ast::decl::ImplDecl>, usize)> {
+    ) -> Option<(Text, Arc<verum_ast::decl::ImplDecl>, Option<usize>)> {
         for owner in self.source_impl_owners.get(&implementation.span)? {
             let (source, index) = self.source_impls.get(&(owner.clone(), implementation.span))?;
             if !std::ptr::eq(self.impls.get(*index)?, implementation) { continue; }
-            let mut matches = source.items.iter().enumerate().filter(|(_, member)| matches!(
+            let mut candidates = source.items.iter().enumerate().filter(|(_, member)| matches!(
                 &member.kind, verum_ast::decl::ImplItemKind::Function(function) if &function.name.name == name
             ));
-            let (method, _) = matches.next()?;
-            if matches.next().is_some() { return None; }
+            let method = candidates.next().map(|(index, _)| index);
+            // The methods table also contains inherited signatures. Only
+            // the selected source block distinguishes an explicit override.
+            if candidates.next().is_some() {
+                return None;
+            }
             return Some((owner.clone(), source.clone(), method));
         }
         None
+    }
+
+    pub(crate) fn method_source_for_implementation(
+        &self, implementation: &ProtocolImpl, name: &Text,
+    ) -> Option<(Text, Arc<verum_ast::decl::ImplDecl>, usize)> {
+        let (owner, source, member) = self.source_member_for_implementation(implementation, name)?;
+        Some((owner, source, member?))
     }
 
     pub(crate) fn refine_source_method_contract(

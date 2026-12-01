@@ -298,6 +298,7 @@ impl TypeChecker {
             Self::text_to_path(&self.source_operator_name(role)?),
         );
         let instance = CallInstance {
+            default_arguments: List::new(),
             parameters: List::new(),
             environments: List::new(),
             result: None,
@@ -322,27 +323,37 @@ impl TypeChecker {
             return None;
         }
         self.load_source_bound_implementations(receiver, bound, &[], &Default::default(), site).ok()?;
-        let (owner, implementation, member) = {
+        let (owner, selected, declaration) = {
             let protocols = self.protocol_checker.read();
-            let selected = protocols
+            let implementation = protocols
                 .find_impl_for_instantiation(receiver, &bound.protocol, &bound.args)?
                 .0;
-            protocols.method_source_for_implementation(selected, name)?
-        };
-        let source = self.callable_source_module(&owner)?;
-        let mut matches = source.module().items.iter().enumerate().filter(|(_, item)| {
-            self.cfg_evaluator.should_include(&item.attributes)
-                && matches!(&item.kind, ItemKind::Impl(block) if block == implementation.as_ref())
-        });
-        let (item, _) = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        let ImplItemKind::Function(declaration) = &implementation.items.get(member)?.kind else {
-            return None;
+            let (owner, block, member) = protocols.source_member_for_implementation(implementation, name)?;
+            if let Some(member) = member {
+                let method = block.items.get(member)?;
+                let ImplItemKind::Function(function) = &method.kind else { return None; };
+                if !self.cfg_evaluator.should_include(&method.attributes)
+                    || !self.cfg_evaluator.should_include(&function.attributes)
+                {
+                    return None;
+                }
+                let source = self.callable_source_module(&owner)?;
+                let mut matches = source.module().items.iter().enumerate().filter(|(_, item)| {
+                    self.cfg_evaluator.should_include(&item.attributes)
+                        && matches!(&item.kind, ItemKind::Impl(candidate) if candidate == block.as_ref())
+                });
+                let (item, _) = matches.next()?;
+                if matches.next().is_some() { return None; }
+                (owner, SourceFunction { source, item, member: Some(member) }, function.clone())
+            } else {
+                let protocol = protocols.lookup_protocol(&bound.protocol)?;
+                if !protocol.methods.get(name)?.has_default { return None; }
+                instance.default_arguments = bound.args.clone();
+                self.protocol_default_source(protocol, name)?
+            }
         };
         if declaration.params.len() != instance.parameters.len() + 1 || kind.is_some_and(|kind|
-            kind != crate::core_metadata::ReceiverKind::from_declaration(declaration)) {
+            kind != crate::core_metadata::ReceiverKind::from_declaration(&declaration)) {
             return None;
         }
         let receiver = match declaration.params.first()?.kind {
@@ -356,14 +367,38 @@ impl TypeChecker {
         instance.receiver = Some(receiver);
         Some(CallObligation {
             span: site,
-            target: (owner, Shared::new(declaration.clone())),
-            source: SourceFunction {
-                source,
-                item,
-                member: Some(member),
-            },
+            target: (owner, Shared::new(declaration)),
+            source: selected,
             instance,
             retire_result: false,
         })
+    }
+
+    fn protocol_default_source(
+        &self, protocol: &crate::protocol::Protocol, name: &Text,
+    ) -> Option<(Text, SourceFunction, verum_ast::FunctionDecl)> {
+        let (owner, declared_name) = protocol.name.rsplit_once('.')?;
+        let owner = Text::from(owner);
+        let source = self.callable_source_module(&owner)?;
+        let items = &source.module().items;
+        if items.len() > MAX_SOURCE_CALL_STEPS { return None; }
+        let mut declarations = items.iter().enumerate().filter_map(|(position, item)| {
+            let source = SourceFunction::protocol(&item.kind)?;
+            (source.name.as_str() == declared_name && source.span == protocol.span && self.cfg_evaluator.should_include(&item.attributes))
+                .then_some((position, source.members))
+        });
+        let (item, members) = declarations.next()?;
+        if declarations.next().is_some() || members.len() > MAX_SOURCE_CALL_STEPS { return None; }
+        let mut methods = members.iter().enumerate().filter_map(|(position, method)| match &method.kind {
+            verum_ast::decl::ProtocolItemKind::Function { decl, default_impl }
+                if &decl.name.name == name && self.cfg_evaluator.should_include(&decl.attributes) =>
+                    Some((position, decl, default_impl)),
+            _ => None,
+        });
+        let (member, header, default_body) = methods.next()?;
+        if methods.next().is_some() { return None; }
+        let mut declaration = header.clone();
+        declaration.body = Some(header.body.as_ref().or(default_body.as_ref())?.clone());
+        Some((owner, SourceFunction { source, item, member: Some(member) }, declaration))
     }
 }

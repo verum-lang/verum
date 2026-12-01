@@ -52,12 +52,21 @@ impl TypeChecker {
             if function.body.is_none() {
                 function.body = default_impl.clone();
             }
-            self.with_protocol_body_environment(parameters, &function, |checker| {
-                checker.install_protocol_body_owner(&protocol, parameters, &function)?;
-                checker.check_function(&function)
-            })?;
+            self.check_selected_protocol_default(&protocol, parameters, &function)?;
         }
         Ok(())
+    }
+
+    /// Return the exact owner variables used to check this body. A concrete
+    /// default invocation specializes them with its selected protocol arguments.
+    pub(super) fn check_selected_protocol_default(
+        &mut self, protocol: &Protocol, parameters: &[GenericParam], function: &FunctionDecl,
+    ) -> Result<List<Type>> {
+        self.with_protocol_body_environment(parameters, function, |checker| {
+            let arguments = checker.install_protocol_body_owner(protocol, parameters, function)?;
+            checker.check_function(function)?;
+            Ok(arguments)
+        })
     }
 
     fn install_protocol_body_owner(
@@ -65,7 +74,7 @@ impl TypeChecker {
         protocol: &Protocol,
         parameters: &[GenericParam],
         function: &FunctionDecl,
-    ) -> Result<()> {
+    ) -> Result<List<Type>> {
         let ProtocolConstraints::Declared {
             self_type,
             parameters: variables,
@@ -130,7 +139,7 @@ impl TypeChecker {
             receiver,
             List::from_iter([ProtocolBound {
                 protocol: path,
-                args: arguments,
+                args: arguments.clone(),
                 associated_types: Map::new(),
                 is_negative: false,
             }]),
@@ -153,7 +162,7 @@ impl TypeChecker {
         }
         rigid.push((receiver, "Self".into(), true, None));
         self.unifier.enter_rigid_scope(rigid);
-        Ok(())
+        Ok(arguments)
     }
 
     /// Isolate method-local state on every Result path, without undoing source
