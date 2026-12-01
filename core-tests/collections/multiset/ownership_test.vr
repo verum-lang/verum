@@ -1,0 +1,93 @@
+mount core.prelude.*;
+mount core.collections.multiset.Multiset;
+mount core.base.protocols.{Drop, Eq, Hash, Hasher, PartialEq};
+mount core.mem.allocator.AllocError;
+
+static mut KEY_DROPS: Int = 0;
+static mut PREDICATE_CALLS: Int = 0;
+type affine Key is { id: Int, weight: Int };
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Key) -> Bool { self.id == other.id }
+}
+implement Eq for Key {}
+implement Hash for Key {
+    // Every key shares the same bucket chain.
+    fn hash(&self, hasher: &mut Hasher) {}
+}
+implement Drop for Key {
+    fn drop(&mut self) { unsafe { KEY_DROPS += self.weight; } }
+}
+
+@test
+fn array_keys_move_once_and_borrowed_removal_preserves_the_query() {
+    unsafe { KEY_DROPS = 0; }
+    {
+        let query = Key { id: 2, weight: 8 };
+        let mut bag: Multiset<Key> = Multiset.from([
+            Key { id: 2, weight: 1 }, Key { id: 2, weight: 2 }, Key { id: 5, weight: 4 }
+        ]);
+        assert_eq(bag.cardinality(), 3);
+        assert_eq(bag.count(&query), 2);
+        assert_eq(unsafe { KEY_DROPS }, 2);
+        assert_eq(bag.remove_n(&query, 1), 1);
+        assert_eq(unsafe { KEY_DROPS }, 2);
+        assert_eq(bag.remove_all(&query), 1);
+        assert_eq(unsafe { KEY_DROPS }, 3);
+        assert_eq(query.id, 2);
+        assert_eq(bag.distinct_len(), 1);
+    }
+    assert_eq(unsafe { KEY_DROPS }, 15);
+}
+
+@test
+fn counted_pairs_dispose_of_duplicate_and_nonpositive_keys() {
+    unsafe { KEY_DROPS = 0; }
+    {
+        let bag: Multiset<Key> = Multiset.from_counts([
+            (Key { id: 2, weight: 1 }, 3), (Key { id: 2, weight: 2 }, 2),
+            (Key { id: 5, weight: 4 }, 0), (Key { id: 7, weight: 8 }, -1)
+        ]);
+        assert_eq(bag.cardinality(), 5);
+        assert_eq(bag.distinct_len(), 1);
+        assert_eq(unsafe { KEY_DROPS }, 14);
+    }
+    assert_eq(unsafe { KEY_DROPS }, 15);
+}
+
+@test
+fn fallible_capacity_preserves_the_request_on_overflow() {
+    let allocated: Result<Multiset<Int>, AllocError> = Multiset.try_with_capacity(17);
+    match allocated {
+        Result.Ok(mut bag) => {
+            assert(bag.capacity() >= 17);
+            assert_eq(bag.insert(8), 1);
+            assert_eq(bag.cardinality(), 1);
+        }
+        Result.Err(_) => panic("the small multiset must fit"),
+    }
+    let excessive: Result<Multiset<Int>, AllocError> = Multiset.try_with_capacity(Int.MAX);
+    match excessive {
+        Result.Err(AllocError.CapacityOverflow { requested }) => assert_eq(requested, Int.MAX),
+        _ => panic("the maximal request must report capacity overflow"),
+    }
+}
+
+fn interrupt_second(key: &Int, count: Int) -> Bool {
+    unsafe {
+        PREDICATE_CALLS += 1;
+        if PREDICATE_CALLS == 2 { throw 19; }
+    }
+    false
+}
+
+@test
+fn interrupted_retain_preserves_the_sum_of_surviving_counts() {
+    let mut bag: Multiset<Int> = Multiset.from_counts([(3, 2), (5, 3), (7, 4)]);
+    unsafe { PREDICATE_CALLS = 0; }
+    let status = try { bag.retain(interrupt_second); 0 } recover |_| { 19 };
+    assert_eq(status, 19);
+    assert_eq(unsafe { PREDICATE_CALLS }, 2);
+    assert_eq(bag.distinct_len(), 2);
+    assert_eq(bag.cardinality(), bag.count(&3) + bag.count(&5) + bag.count(&7));
+}

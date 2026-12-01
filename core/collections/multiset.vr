@@ -102,6 +102,8 @@ public type Multiset<T: Hash + Eq> is {
     cardinality: Int,
 };
 
+type CountContribution is All | Excess | Common;
+
 implement<T: Hash + Eq> Multiset<T> {
     // ─── Construction ────────────────────────────────────────────────────
 
@@ -120,9 +122,13 @@ implement<T: Hash + Eq> Multiset<T> {
 
     /// Fallible counterpart to `with_capacity`.
     public fn try_with_capacity(capacity: Int) -> Result<Multiset<T>, AllocError> {
-        match Map.try_with_capacity(capacity) {
-            Result.Ok(inner) => Result.Ok(Multiset { inner, cardinality: 0 }),
-            Result.Err(e)    => Result.Err(e),
+        let allocated: Result<Map<T, Int>, AllocError> = Map.try_with_capacity(capacity);
+        match allocated {
+            Result.Ok(inner) => {
+                let bag: Multiset<T> = Multiset { inner, cardinality: 0 };
+                Result.Ok(bag)
+            }
+            Result.Err(error) => Result.Err(error),
         }
     }
 
@@ -136,37 +142,27 @@ implement<T: Hash + Eq> Multiset<T> {
     /// assert_eq(m.count(&2), 2);
     /// assert_eq(m.count(&3), 3);
     /// ```
-    public fn from(values: [T; _]) -> Multiset<T>
-    where T: Clone
-    {
-        // Index-based iteration — `for item in [T; N]` silently
-        // no-ops in current codegen (see List.from commit
-        // 0360a343e for the same fix class).
-        let n = values.len();
-        let mut m = Multiset.with_capacity(n);
-        let mut i: Int = 0;
-        while i < n {
-            m.insert(values[i].clone());
-            i = i + 1;
-        }
-        m
+    public fn from(values: [T; _]) -> Multiset<T> {
+        Multiset.with_capacity(values.len()).with_values(values)
+    }
+
+    fn with_values(mut self, values: [T; _]) -> Multiset<T> {
+        for key in values { self.insert(key); }
+        self
     }
 
     /// Build from `(element, multiplicity)` pairs. Multiplicities ≤ 0
     /// are silently dropped — the multiset invariant is "every key has
     /// strictly positive count".
-    public fn from_counts(pairs: [(T, Int); _]) -> Multiset<T>
-    where T: Clone
-    {
-        let n = pairs.len();
-        let mut m = Multiset.with_capacity(n);
-        let mut i: Int = 0;
-        while i < n {
-            let (item, k) = pairs[i].clone();
-            if k > 0 { m.insert_n(item, k); }
-            i = i + 1;
+    public fn from_counts(pairs: [(T, Int); _]) -> Multiset<T> {
+        Multiset.with_capacity(pairs.len()).with_counts(pairs)
+    }
+
+    fn with_counts(mut self, pairs: [(T, Int); _]) -> Multiset<T> {
+        for (key, count) in pairs {
+            if count > 0 { self.insert_n(key, count); }
         }
-        m
+        self
     }
 
     // ─── Sizes ───────────────────────────────────────────────────────────
@@ -191,16 +187,16 @@ implement<T: Hash + Eq> Multiset<T> {
 
     /// Multiplicity of `value`. Zero when absent.
     public fn count(&self, value: &T) -> Int {
-        match self.inner.get(value) {
-            Maybe.None    => 0,
-            Maybe.Some(k) => *k,
+        match self.inner.get_key_value(value) {
+            Maybe.Some(pair) => *pair.1,
+            Maybe.None => 0,
         }
     }
 
     /// True iff `value` has multiplicity ≥ 1.
     @inline(always)
     public fn contains(&self, value: &T) -> Bool {
-        self.inner.contains_key(value)
+        self.count(value) > 0
     }
 
     // ─── Insertion ───────────────────────────────────────────────────────
@@ -215,10 +211,7 @@ implement<T: Hash + Eq> Multiset<T> {
     /// counts at the API boundary rather than via panic.
     public fn insert_n(&mut self, value: T, n: Int) -> Int {
         if n <= 0 { return self.count(&value); }
-        let next = match self.inner.get(&value) {
-            Maybe.None    => n,
-            Maybe.Some(k) => *k + n,
-        };
+        let next = self.count(&value) + n;
         self.inner.insert(value, next);
         self.cardinality = self.cardinality + n;
         next
@@ -231,10 +224,7 @@ implement<T: Hash + Eq> Multiset<T> {
 
     public fn try_insert_n(&mut self, value: T, n: Int) -> Result<Int, AllocError> {
         if n <= 0 { return Result.Ok(self.count(&value)); }
-        let next = match self.inner.get(&value) {
-            Maybe.None    => n,
-            Maybe.Some(k) => *k + n,
-        };
+        let next = self.count(&value) + n;
         match self.inner.try_insert(value, next) {
             Result.Ok(_)  => {
                 self.cardinality = self.cardinality + n;
@@ -260,21 +250,23 @@ implement<T: Hash + Eq> Multiset<T> {
         let cur = self.count(value);
         if cur == 0 { return 0; }
         let dec = if n >= cur { cur } else { n };
-        self.cardinality = self.cardinality - dec;
         let next = cur - dec;
         if next == 0 {
-            self.inner.remove(value);
-            0
+            self.remove_all(value);
         } else {
-            self.inner.insert(value.clone(), next);
-            next
+            match self.inner.get_mut(value) {
+                Maybe.Some(count) => { *count = next; }
+                Maybe.None => { return 0; }
+            };
+            self.cardinality = self.cardinality - dec;
         }
+        next
     }
 
     /// Remove every occurrence of `value`. Returns the multiplicity that
     /// was evicted (0 if absent).
     public fn remove_all(&mut self, value: &T) -> Int {
-        match self.inner.remove(value) {
+        match self.inner.remove_by_ref(value) {
             Maybe.None    => 0,
             Maybe.Some(k) => {
                 self.cardinality = self.cardinality - k;
@@ -316,15 +308,15 @@ implement<T: Hash + Eq> Multiset<T> {
     /// Retain elements satisfying `pred(element, count)`. Predicate
     /// returning `false` evicts the entry entirely (regardless of its
     /// multiplicity); this matches `Map.retain` semantics. The
-    /// cardinality counter is rebuilt during the pass.
+    /// cardinality changes with each removed entry, including when a later
+    /// predicate invocation throws.
     public fn retain<F: fn(&T, Int) -> Bool>(&mut self, pred: F) {
-        let mut new_card: Int = 0;
-        self.inner.retain(|k, v| {
-            let keep = pred(k, *v);
-            if keep { new_card = new_card + *v; }
+        let total = &mut self.cardinality;
+        self.inner.retain(|key, count| {
+            let keep = pred(key, *count);
+            if !keep { *total = *total - *count; }
             keep
         });
-        self.cardinality = new_card;
     }
 
     // ─── Algebraic operations ────────────────────────────────────────────
@@ -333,16 +325,7 @@ implement<T: Hash + Eq> Multiset<T> {
     public fn union(&self, other: &Multiset<T>) -> Multiset<T>
     where T: Clone
     {
-        let mut res = self.clone();
-        let mut iter = other.iter();
-        while let Maybe.Some((k, v)) = iter.next() {
-            let cur = res.count(k);
-            if v > cur {
-                res.cardinality = res.cardinality + (v - cur);
-                res.inner.insert(k.clone(), v);
-            }
-        }
-        res
+        self.clone().accumulate(other, self, CountContribution.Excess)
     }
 
     /// `A ∩ B` — per-element multiplicity min(count_A, count_B).
@@ -354,16 +337,8 @@ implement<T: Hash + Eq> Multiset<T> {
             (self, other)
         } else { (other, self) };
 
-        let mut res = Multiset.with_capacity(small.distinct_len());
-        let mut iter = small.iter();
-        while let Maybe.Some((k, v)) = iter.next() {
-            let other_v = large.count(k);
-            if other_v == 0 { continue; }
-            let m = if v <= other_v { v } else { other_v };
-            res.inner.insert(k.clone(), m);
-            res.cardinality = res.cardinality + m;
-        }
-        res
+        Multiset.with_capacity(small.distinct_len())
+            .accumulate(small, large, CountContribution.Common)
     }
 
     /// `A ⊎ B` — multiset sum (per-element count_A + count_B).
@@ -372,29 +347,42 @@ implement<T: Hash + Eq> Multiset<T> {
     public fn sum(&self, other: &Multiset<T>) -> Multiset<T>
     where T: Clone
     {
-        let mut res = self.clone();
-        let mut iter = other.iter();
-        while let Maybe.Some((k, v)) = iter.next() {
-            res.insert_n(k.clone(), v);
-        }
-        res
+        self.clone().accumulate(other, self, CountContribution.All)
     }
 
     /// `A − B` — per-element max(0, count_A − count_B). Saturates at 0.
     public fn difference(&self, other: &Multiset<T>) -> Multiset<T>
     where T: Clone
     {
-        let mut res = Multiset.with_capacity(self.distinct_len());
-        let mut iter = self.iter();
-        while let Maybe.Some((k, v)) = iter.next() {
-            let sub = other.count(k);
-            if v > sub {
-                let m = v - sub;
-                res.inner.insert(k.clone(), m);
-                res.cardinality = res.cardinality + m;
+        Multiset.with_capacity(self.distinct_len())
+            .accumulate(self, other, CountContribution.Excess)
+    }
+
+    fn accumulate(mut self, source: &Multiset<T>, other: &Multiset<T>,
+                  contribution: CountContribution) -> Multiset<T> where T: Clone {
+        self.extend_counts(source, other, contribution);
+        self
+    }
+
+    fn extend_counts(&mut self, source: &Multiset<T>, other: &Multiset<T>,
+                     contribution: CountContribution) where T: Clone {
+        let mut index = 0;
+        while index < source.inner.capacity() {
+            if source.inner.is_occupied_at(index) {
+                let key = source.inner.key_at(index);
+                let count = *source.inner.stored_value_at(index);
+                let add = match contribution {
+                    CountContribution.All => count,
+                    CountContribution.Excess => count - other.count(key),
+                    CountContribution.Common => {
+                        let limit = other.count(key);
+                        if count <= limit { count } else { limit }
+                    }
+                };
+                if add > 0 { self.insert_n(key.clone(), add); }
             }
+            index += 1;
         }
-        res
     }
 
     /// `A ⊆ B` (multiset sense) — every element of `self` has multiplicity
@@ -435,13 +423,18 @@ implement<T: Hash + Eq> Multiset<T> {
     where T: Clone
     {
         let mut out: List<T> = List.with_capacity(self.cardinality);
-        let mut iter = self.iter();
-        while let Maybe.Some((k, v)) = iter.next() {
-            let mut i: Int = 0;
-            while i < v {
-                out.push(k.clone());
-                i = i + 1;
+        let mut index = 0;
+        while index < self.inner.capacity() {
+            if self.inner.is_occupied_at(index) {
+                let key = self.inner.key_at(index);
+                let count = *self.inner.stored_value_at(index);
+                let mut i = 0;
+                while i < count {
+                    out.push(key.clone());
+                    i += 1;
+                }
             }
+            index += 1;
         }
         out
     }
@@ -451,12 +444,7 @@ implement<T: Hash + Eq> Multiset<T> {
     public fn to_count_list(&self) -> List<(T, Int)>
     where T: Clone
     {
-        let mut out: List<(T, Int)> = List.with_capacity(self.distinct_len());
-        let mut iter = self.iter();
-        while let Maybe.Some((k, v)) = iter.next() {
-            out.push((k.clone(), v));
-        }
-        out
+        self.inner.to_entries()
     }
 
     // ─── Most-common analytics (stat-style) ──────────────────────────────
@@ -464,17 +452,24 @@ implement<T: Hash + Eq> Multiset<T> {
     /// Return the element with the largest multiplicity, ties broken
     /// arbitrarily. Maybe.None when the multiset is empty.
     public fn mode(&self) -> Maybe<&T> {
-        let mut best: Maybe<(&T, Int)> = Maybe.None;
-        let mut iter = self.iter();
-        while let Maybe.Some((k, v)) = iter.next() {
-            best = match best {
-                Maybe.None        => Maybe.Some((k, v)),
-                Maybe.Some((_, b)) => if v > b { Maybe.Some((k, v)) } else { best },
+        let mut best = -1;
+        let mut highest = 0;
+        let mut i = 0;
+        while i < self.inner.capacity() {
+            match self.inner.occupied_pair_at(i) {
+                Maybe.Some(pair) => {
+                    if *pair.1 > highest {
+                        highest = *pair.1;
+                        best = i;
+                    }
+                }
+                Maybe.None => {},
             };
+            i += 1;
         }
-        match best {
-            Maybe.None         => Maybe.None,
-            Maybe.Some((k, _)) => Maybe.Some(k),
+        match self.inner.occupied_pair_at(best) {
+            Maybe.Some(pair) => Maybe.Some(pair.0),
+            Maybe.None => Maybe.None,
         }
     }
 }

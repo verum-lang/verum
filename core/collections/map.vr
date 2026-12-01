@@ -538,9 +538,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// the underlying entry slot is not removed / re-hashed.  Caller
     /// MUST NOT mutate the Map shape (insert / remove / clear) while
     /// holding the reference.
-    public fn get_mut(&mut self, key: &K) -> Maybe<&mut V>
-    where K: Clone
-    {
+    public fn get_mut(&mut self, key: &K) -> Maybe<&mut V> {
         match self.lookup_key_index(key) {
             Maybe.Some(index) => Maybe.Some(self.value_mut_at(index)),
             Maybe.None => Maybe.None,
@@ -814,10 +812,23 @@ implement<K: Hash + Eq, V> Map<K, V> {
         (self.entries as *const Slot<K, V>).offset(index)
     }
 
-    // Borrow the initialized key and value in an occupied bucket.
-    fn occupied_pair_at(&self, index: Int) -> Maybe<(&K, &V)> {
-        if index < 0 || index >= self.cap { return Maybe.None; }
-        if unsafe { (*self.slot_address(index)).hash } > 0 {
+    public(in core.collections) fn is_occupied_at(&self, index: Int) -> Bool {
+        index >= 0 && index < self.cap && unsafe { (*self.slot_address(index)).hash } > 0
+    }
+
+    public(in core.collections) fn key_at(&self, index: Int) -> &K {
+        assert(self.is_occupied_at(index), "bucket has no live key");
+        unsafe { &(*self.slot_address(index)).key }
+    }
+
+    public(in core.collections) fn stored_value_at(&self, index: Int) -> &V {
+        assert(self.is_occupied_at(index), "bucket has no live value");
+        unsafe { &(*self.slot_address(index)).value }
+    }
+
+    // Both fields are initialized while the occupied bucket is shared.
+    public(in core.collections) fn occupied_pair_at(&self, index: Int) -> Maybe<(&K, &V)> {
+        if self.is_occupied_at(index) {
             unsafe { Maybe.Some((&(*self.slot_address(index)).key, &(*self.slot_address(index)).value)) }
         } else { Maybe.None }
     }
@@ -1595,8 +1606,8 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: List<(K, V)> = List.with_capacity(self.len);
         for index in range(0, self.cap) {
-            if let Maybe.Some(pair) = self.occupied_pair_at(index) {
-                result.push((pair.0.clone(), pair.1.clone()));
+            if self.is_occupied_at(index) {
+                result.push((self.key_at(index).clone(), self.stored_value_at(index).clone()));
             }
         }
         result
@@ -1609,8 +1620,8 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: List<K> = List.with_capacity(self.len);
         for index in range(0, self.cap) {
-            if let Maybe.Some(pair) = self.occupied_pair_at(index) {
-                result.push(pair.0.clone());
+            if self.is_occupied_at(index) {
+                result.push(self.key_at(index).clone());
             }
         }
         result
@@ -1623,8 +1634,8 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: List<V> = List.with_capacity(self.len);
         for index in range(0, self.cap) {
-            if let Maybe.Some(pair) = self.occupied_pair_at(index) {
-                result.push(pair.1.clone());
+            if self.is_occupied_at(index) {
+                result.push(self.stored_value_at(index).clone());
             }
         }
         result
