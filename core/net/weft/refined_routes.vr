@@ -6,38 +6,8 @@
 // =============================================================================
 //
 
-// Bridges Verum's refinement-type system into the router. The Weft
-// value proposition here (§8.1) is:
-//
-
-//  "If someone forgets to update `ValidApiVersion`, the old endpoint
-//  `/api/v4/…` breaks at COMPILATION, not at runtime with 4xx."
-//
-
-// There are two layers:
-//
-
-//  1. **Runtime-checked extractors** (this file) — call at any point,
-//  predicate runs on the captured string. Rejection becomes
-//  `ExtractRejection.InvalidParam` → 400 Bad Request.
-//
-
-//  2. **Compile-time Z3 verification of route composition** — the
-//  `route#"..."` tagged-literal meta-fn (§5.7) parses the pattern
-//  at compile time and proves that the handler's parameter
-//  refinement is implied by the route refinement. Lives inside
-//  the compiler's meta-fn subsystem; exposed here through this
-//  module's types so future auto-generation has a stable target.
-//
-
-// Architectural note: refinement types themselves (`type UserId is
-// Int where |n| { 1 <= n && n <= 1_000_000_000 };`) live at the
-// language level — the Verum grammar + `verum_smt` crate already
-// proves/disproves them. This file does NOT reimplement refinement
-// checking; it only wires the router to call the user's predicate.
-//
-
-// =============================================================================
+// Parse a router capture, run the supplied predicate and preserve the original
+// text when reporting a rejected request.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -54,18 +24,17 @@ mount core.net.weft.error.{ExtractRejection};
 // =============================================================================
 
 /// A runtime-checked refinement for a single path parameter.
-/// Future `route#"..."` meta-fn expansions produce values of this
-/// type from compile-time predicates; handwritten predicates work too.
+/// The predicate receives an owned value and can keep it after the call.
 public type PathRefinement<T> is {
     name: Text,
-    check: fn(&T) -> Bool,
+    check: fn(T) -> Bool,
     /// Short human description returned to the client on rejection
     /// (e.g. "positive integer ≤ 10^9").
     expected: Text,
 };
 
 implement<T> PathRefinement<T> {
-    public fn new(name: Text, expected: Text, check: fn(&T) -> Bool) -> PathRefinement<T> {
+    public fn new(name: Text, expected: Text, check: fn(T) -> Bool) -> PathRefinement<T> {
         PathRefinement {
             name: name,
             check: check,
@@ -82,49 +51,36 @@ implement<T> PathRefinement<T> {
 /// on it. Returns the typed value on success; on miss / parse-error /
 /// predicate-fail returns an `ExtractRejection` that maps to 400.
 public fn refined_path_int(
-    req: &mut WeftRequest,
+    req: &WeftRequest,
     refinement: &PathRefinement<Int>,
 ) -> Result<Int, ExtractRejection> {
-    let raw = match req.path_params.get(&refinement.name) {
-        Maybe.None    => return Result.Err(ExtractRejection.MissingParam(refinement.name.clone())),
-        Maybe.Some(v) => v.clone(),
+    let raw = match req.path_param(&refinement.name) {
+        Maybe.None => return Result.Err(ExtractRejection.MissingParam(refinement.name.clone())),
+        Maybe.Some(raw) => raw,
     };
-    let value = match raw.parse_int() {
-        Result.Ok(n)  => n,
-        Result.Err(_) => return Result.Err(ExtractRejection.InvalidParam {
-            name: refinement.name.clone(),
-            value: raw,
-            expected: refinement.expected.clone(),
-        }),
-    };
-    if (refinement.check)(&value) {
-        Result.Ok(value)
-    } else {
-        Result.Err(ExtractRejection.InvalidParam {
-            name: refinement.name.clone(),
-            value: f"{value}",
-            expected: refinement.expected.clone(),
-        })
+    match raw.parse_int() {
+        Result.Ok(value) if (refinement.check)(value) => Result.Ok(value),
+        _ => Result.Err(ExtractRejection.invalid_param(
+            refinement.name.clone(), raw.clone(), refinement.expected.clone(),
+        )),
     }
 }
 
-/// Text variant — reject on empty string + apply `check`.
+/// Extract the original path text when it satisfies the requested predicate.
 public fn refined_path_text(
-    req: &mut WeftRequest,
+    req: &WeftRequest,
     refinement: &PathRefinement<Text>,
 ) -> Result<Text, ExtractRejection> {
-    let value = match req.path_params.get(&refinement.name) {
-        Maybe.None    => return Result.Err(ExtractRejection.MissingParam(refinement.name.clone())),
-        Maybe.Some(v) => v.clone(),
+    let raw = match req.path_param(&refinement.name) {
+        Maybe.None => return Result.Err(ExtractRejection.MissingParam(refinement.name.clone())),
+        Maybe.Some(raw) => raw,
     };
-    if (refinement.check)(&value) {
-        Result.Ok(value)
+    if (refinement.check)(raw.clone()) {
+        Result.Ok(raw.clone())
     } else {
-        Result.Err(ExtractRejection.InvalidParam {
-            name: refinement.name.clone(),
-            value: value,
-            expected: refinement.expected.clone(),
-        })
+        Result.Err(ExtractRejection.invalid_param(
+            refinement.name.clone(), raw.clone(), refinement.expected.clone(),
+        ))
     }
 }
 
@@ -135,46 +91,40 @@ public fn refined_path_text(
 /// Integer bounded above and below (inclusive). Corresponds to the
 /// `type UserId is Int where |n| { min <= n && n <= max }` pattern.
 public fn int_between(name: Text, min: Int, max: Int) -> PathRefinement<Int> {
-    let lo = min;
-    let hi = max;
-    let expected = f"integer in [{lo}, {hi}]";
-    PathRefinement.new(name, expected, |n| { *n >= lo && *n <= hi })
+    let expected = f"integer in [{min}, {max}]";
+    let check: fn(Int) -> Bool = |n: Int| { n >= min && n <= max };
+    PathRefinement.new(name, expected, check)
 }
 
 /// Text matching a small set of literal values (e.g. API versions).
 public fn text_one_of(name: Text, allowed: List<Text>) -> PathRefinement<Text> {
     let expected = f"one of {allowed.len()} allowed values";
-    let owned = allowed.clone();
-    PathRefinement.new(name, expected, |s| {
-        for v in owned.iter() {
-            if *s == *v { return true; }
+    let check: fn(Text) -> Bool = |s: Text| {
+        for v in allowed.iter() {
+            if s == *v { return true; }
         }
         false
-    })
+    };
+    PathRefinement.new(name, expected, check)
 }
 
-/// Slug — length 1..=64, alphanumeric + hyphen. §8.1 example
-/// refinement made ergonomic.
+/// A slug contains 1 to 64 ASCII letters, digits or hyphens.
 public fn slug(name: Text) -> PathRefinement<Text> {
-    PathRefinement.new(
-        name,
-        "slug: 1..64 chars, [0-9a-zA-Z-]",
-        |s| {
-            let len = s.len();
-            if len == 0 || len > 64 { return false; }
-            let bytes = s.as_bytes();
-            let mut i: Int = 0;
-            while i < bytes.len() {
-                let b = bytes[i];
-                let ok =
-                    (b >= 0x30 && b <= 0x39) ||   // 0-9
-                    (b >= 0x41 && b <= 0x5A) ||   // A-Z
-                    (b >= 0x61 && b <= 0x7A) ||   // a-z
-                    b == 0x2D;                    // -
-                if !ok { return false; }
-                i = i + 1;
-            }
-            true
-        },
-    )
+    PathRefinement.new(name, "slug: 1..64 chars, [0-9a-zA-Z-]", is_slug)
+}
+
+fn is_slug(value: Text) -> Bool {
+    let bytes = value.as_bytes();
+    let length = bytes.len();
+    if length == 0 || length > 64 { return false; }
+    let mut i: Int = 0;
+    while i < length {
+        let b = bytes[i];
+        if !((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A)
+            || (b >= 0x61 && b <= 0x7A) || b == 0x2D) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
 }

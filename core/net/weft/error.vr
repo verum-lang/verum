@@ -216,8 +216,8 @@ public type ExtractRejection is
     | MissingContext(Text);
 
 implement ExtractRejection {
-    public(in core.net.weft) fn invalid_integer(name: Text, value: Text) -> ExtractRejection {
-        ExtractRejection.InvalidParam { name: name, value: value, expected: "integer" }
+    public(in core.net.weft) fn invalid_param(name: Text, value: Text, expected: Text) -> ExtractRejection {
+        ExtractRejection.InvalidParam { name, value, expected }
     }
 
     public fn status(&self) -> StatusCode {
