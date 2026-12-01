@@ -1,0 +1,28 @@
+// @test: typecheck-fail
+// @expected-error: E400
+// @level: L2
+// @tier: 0
+// @tags: weft, zero_rtt, handler
+module early_gate_peer;
+mount core.net.http.{Response, StatusCode};
+mount core.net.weft.handler.{Handler, WeftRequest};
+mount core.net.weft.service.ServiceBuilder;
+mount core.net.weft.error.IntoResponse;
+mount core.net.weft.zero_rtt_gate.ZeroRttGateLayer;
+mount core.base.result.Result;
+
+type AppError is Offline | Busy;
+type App is {};
+implement IntoResponse for AppError {
+    fn into_response(self) -> Response { Response.new(StatusCode.new(503)) }
+}
+implement Handler for App {
+    type Error = AppError;
+    async fn handle(&self, req: WeftRequest) -> Result<Response, AppError> {
+        Result.Err(AppError.Offline)
+    }
+}
+async fn cannot_erase(req: WeftRequest) -> Result<Response, core.net.weft.error.WeftError> {
+    let gate = ServiceBuilder.new(App {}).layer(ZeroRttGateLayer.new()).build();
+    gate.handle(req).await
+}

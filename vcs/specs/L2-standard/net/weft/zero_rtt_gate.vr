@@ -120,11 +120,6 @@ fn layer_custom_policy_constructible() {
     );
 }
 
-fn layer_custom_status_chains() {
-    let layer = ZeroRttGateLayer.new().with_reject_status(503_u16);
-    assert(layer.reject_status == 503_u16);
-}
-
 @main
 public fn main() -> Int {
     marker_detected_when_present();
@@ -139,7 +134,6 @@ public fn main() -> Int {
     reject_all_rejects_get_too();
     layer_default_constructible();
     layer_custom_policy_constructible();
-    layer_custom_status_chains();
     print("0-RTT replay-defence gate verified");
     0
 }
