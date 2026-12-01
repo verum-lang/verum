@@ -697,7 +697,7 @@ impl TypeChecker {
         pending: &mut List<CallObligation>,
     ) -> bool {
         let Some(body) = &function.body else {
-            return false;
+            eprintln!("[selected-proof] {}.{} refusal 700", self.current_module_path, function.name.name); return false;
         };
         if !retire_result && self.returns_entire_affine_field(function, instance) { return true; }
         let result = instance.result.as_ref();
@@ -726,10 +726,10 @@ impl TypeChecker {
             let (name, actual, index) = match &parameter.kind {
                 Regular { pattern, .. } => {
                     let PatternKind::Ident { name, .. } = &pattern.kind else {
-                        return false;
+                        eprintln!("[selected-proof] {}.{} refusal 729", self.current_module_path, function.name.name); return false;
                     };
                     let Some((index, actual)) = actuals.next() else {
-                        return false;
+                        eprintln!("[selected-proof] {}.{} refusal 732", self.current_module_path, function.name.name); return false;
                     };
                     (&name.name, actual, Some(index))
                 }
@@ -738,11 +738,11 @@ impl TypeChecker {
                 | SelfRefUnsafeMut => continue,
                 SelfValue | SelfValueMut | SelfOwn | SelfOwnMut => {
                     let Some(ty) = self.type_registry.lookup_var(parameter.span, &self_name) else {
-                        return false;
+                        eprintln!("[selected-proof] {}.{} refusal 741", self.current_module_path, function.name.name); return false;
                     };
                     let ty = self.unifier.apply(ty);
                     if !ty.free_vars().is_empty() {
-                        return false;
+                        eprintln!("[selected-proof] {}.{} refusal 745", self.current_module_path, function.name.name); return false;
                     }
                     retired.push((ty, parameter.span));
                     continue;
@@ -750,13 +750,13 @@ impl TypeChecker {
                 _ => return false,
             };
             let Some(formal) = self.type_registry.lookup_var(parameter.span, name) else {
-                return false;
+                eprintln!("[selected-proof] {}.{} refusal 753", self.current_module_path, function.name.name); return false;
             };
             let formal = self.unifier.apply(formal);
             if !formal.free_vars().is_empty()
                 && matcher.unify(&formal, actual, parameter.span).is_err()
             {
-                return false;
+                eprintln!("[selected-proof] {}.{} refusal 759", self.current_module_path, function.name.name); return false;
             }
             let formal = matcher.apply(&formal);
             if Some(position) == transferred && result.is_some_and(|ty| self.returned_input_type_matches(&formal, ty)) {
@@ -778,7 +778,7 @@ impl TypeChecker {
             }
         }
         if actuals.next().is_some() {
-            return false;
+            eprintln!("[selected-proof] {}.{} refusal 781", self.current_module_path, function.name.name); return false;
         }
         if let Some(formal) = self.type_registry.lookup_func_return(function.span) {
             let formal = self.unifier.apply(formal);
@@ -786,29 +786,29 @@ impl TypeChecker {
                 && !formal.free_vars().is_empty()
                 && matcher.unify(&formal, result, function.span).is_err()
             {
-                return false;
+                eprintln!("[selected-proof] {}.{} refusal 789", self.current_module_path, function.name.name); return false;
             }
             if retire_result {
                 retired.push((matcher.apply(&formal), function.span));
             }
         } else if retire_result {
-            return false;
+            eprintln!("[selected-proof] {}.{} refusal 795", self.current_module_path, function.name.name); return false;
         }
         if !self.synchronous_cleanup(
             ScopeCleanup::for_body(&self.cfg_evaluator, body),
             Some(&matcher),
             Some(pending),
         ) {
-            return false;
+            eprintln!("[selected-proof] {}.{} refusal 802", self.current_module_path, function.name.name); return false;
         }
         for (ty, site) in retired {
             if !self.return_value_has_trivial_cleanup(&ty) && !self.storage_cleanup(&ty, site, Some(pending)) {
                 tracing::debug!(target: "verum_types::callable_contract", owner = %self.current_module_path,
                     name = %function.name.name, ?site, %ty, "parameter or discarded result has unresolved cleanup");
-                return false;
+                eprintln!("[selected-proof] {}.{} refusal 808", self.current_module_path, function.name.name); return false;
             }
         }
-        if nested.len() > MAX_SOURCE_CALL_STEPS.saturating_sub(pending.len()) { return false; }
+        if nested.len() > MAX_SOURCE_CALL_STEPS.saturating_sub(pending.len()) { eprintln!("[selected-proof] {}.{} refusal 811", self.current_module_path, function.name.name); return false; }
         let first = pending.len();
         pending.extend(nested.iter().cloned());
         let local = self.property_inferrer.infer_function_body(body);
@@ -825,23 +825,22 @@ impl TypeChecker {
             verum_ast::FunctionBody::Expr(expression) => calls.visit_expr(expression),
         }
         if calls.bound.may_be_async() {
-            return false;
+            eprintln!("[selected-proof] {}.{} refusal 828", self.current_module_path, function.name.name); return false;
         }
         for call in pending.iter_mut().skip(first) {
             call.instance.specialize(&matcher);
         }
-        if members.len() > MAX_SOURCE_CALL_STEPS.saturating_sub(pending.len()) { return false; }
+        if members.len() > MAX_SOURCE_CALL_STEPS.saturating_sub(pending.len()) { eprintln!("[selected-proof] {}.{} refusal 833", self.current_module_path, function.name.name); return false; }
         for (span, inputs) in members {
             let Some(selected) = self.concrete_bound_member(span, &inputs, &matcher) else {
                 tracing::debug!(target: "verum_types::callable_contract", owner = %self.current_module_path,
                     ?span, "bounded method lacks an applicable concrete source implementation");
-                return false;
+                eprintln!("[selected-proof] {}.{} refusal 838", self.current_module_path, function.name.name); return false;
             };
             pending.push(selected);
         }
         true
     }
-
     fn concrete_bound_member(
         &mut self,
         span: Span,
