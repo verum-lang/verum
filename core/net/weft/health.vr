@@ -108,108 +108,93 @@ implement ReadinessCheck for ReadinessFlag {
 // Readiness aggregator
 // =============================================================================
 
+type RegisteredReadiness is { sample: async fn(Bool) -> (Bool, Text) };
+
+fn registered_readiness<C: ReadinessCheck>(check: C) -> RegisteredReadiness {
+    let sample: async fn(Bool) -> (Bool, Text) = async |describe: Bool| {
+        let ok = check.is_ready().await;
+        let name = if describe { check.name() } else { "" };
+        (ok, name)
+    };
+    RegisteredReadiness { sample }
+}
+
 public type Readiness is {
-    checks: Shared<Mutex<List<Heap<dyn ReadinessCheck>>>>,
-    draining: Shared<AtomicBool>,
+    checks: Shared<Mutex<List<Shared<RegisteredReadiness>>>>,
+    shutdown: Shared<Mutex<List<CancellationToken>>>,
 };
 
 implement Readiness {
     public fn new() -> Readiness {
-        Readiness {
-            checks: Shared.new(Mutex.new(List.new())),
-            draining: Shared.new(AtomicBool.new(false)),
-        }
+        Readiness { checks: Shared.new(Mutex.new(List.new())), shutdown: Shared.new(Mutex.new(List.new())) }
     }
 
     public fn add<C: ReadinessCheck + 'static>(&self, check: C) {
-        let mut g = self.checks.lock();
-        g.push(Heap.new(check));
+        let entry = Shared.new(registered_readiness(check));
+        self.add_entry(entry);
     }
 
-    /// Tie readiness to a cancellation token: the token firing ==
-    /// draining phase begins; all readiness calls now return false.
-    /// Typically wired to the listener's shutdown token.
+    fn add_entry(&self, entry: Shared<RegisteredReadiness>) {
+        let mut guard = self.checks.lock_recover();
+        guard.push(entry);
+    }
+
+    /// Observing a bound token reads its monotonic cancellation flag. Keeping the
+    /// token also covers cancellation that happened before this call.
     public fn bind_to_shutdown(&self, token: &CancellationToken) {
-        let draining = self.draining.clone();
-        let tok = token.clone();
-        let _ = core.async.task.spawn(async move {
-            tok.cancelled().await;
-            draining.store(true, MemoryOrdering.Release);
-        });
+        self.add_token(token.clone());
     }
 
-    /// True iff NOT draining AND every registered check is ready.
-    ///
-
-    /// CRITICAL #318 fix — the previous implementation held
-    /// `self.checks.lock()` ACROSS the `c.is_ready().await` boundary
-    /// inside the loop. Holding a non-async Mutex across `.await`
-    /// is a classic deadlock pattern: any task that called
-    /// `Readiness.add()` while a check's future was suspended
-    /// would deadlock the runtime. Under the multi-threaded
-    /// scheduler (#271) this becomes a true cross-thread deadlock.
-    ///
-
-    /// The fix: clone the Heap<dyn ReadinessCheck> handles under
-    /// the lock, drop the lock, then iterate the clones. Each
-    /// `Heap<T>` clone is a refcount bump (CBGR-tracked), so the
-    /// snapshot is cheap. Holding-pattern is now lock-acquire →
-    /// clone N handles → lock-release → await on each.
-    pub async fn is_ready(&self) -> Bool {
-        if self.draining.load(MemoryOrdering.Acquire) {
-            return false;
-        }
-        let checks_snap: List<Heap<dyn ReadinessCheck>> = {
-            let g = self.checks.lock();
-            let mut out = List.with_capacity(g.len());
-            for c in g.iter() {
-                out.push(c.clone());
-            }
-            out
-        };
-        for c in checks_snap.iter() {
-            if !c.is_ready().await {
-                return false;
-            }
-        }
-        true
+    fn add_token(&self, token: CancellationToken) {
+        let mut guard = self.shutdown.lock_recover();
+        guard.push(token);
     }
 
-    /// Render a multi-line diagnostic body, one check per line. Returned
-    /// as the response body when readiness fails so operators can see
-    /// which dependency is blocking traffic.
-    ///
-
-    /// CRITICAL #318 fix — symmetric to is_ready: snapshot the
-    /// checks list under the lock, drop the lock, then iterate
-    /// the awaits. Eliminates the held-Mutex-across-await
-    /// deadlock pattern.
-    pub async fn diagnostic_body(&self) -> Text {
-        let mut out = TextBuilder.new();
-        if self.draining.load(MemoryOrdering.Acquire) {
-            out.push(&"draining=true\n");
+    fn is_draining(&self) -> Bool {
+        let guard = self.shutdown.lock_recover();
+        for token in guard.iter() {
+            if token.is_cancelled() { return true; }
         }
-        let checks_snap: List<Heap<dyn ReadinessCheck>> = {
-            let g = self.checks.lock();
-            let mut snap = List.with_capacity(g.len());
-            for c in g.iter() {
-                snap.push(c.clone());
-            }
-            snap
-        };
-        for c in checks_snap.iter() {
-            let ok = c.is_ready().await;
-            let mark = if ok { "ok  " } else { "FAIL" };
-            out.push(&f"{mark} {c.name()}\n");
-        }
-        out.into_text()
+        false
     }
+
+    /// A fast readiness probe can stop at the first unavailable dependency.
+    public async fn is_ready(&self) -> Bool {
+        if self.is_draining() { return false; }
+        let checks = self.checks.snapshot_handles();
+        for check in checks.iter() {
+            let (ok, _) = (check.get().sample)(false).await;
+            if !ok { return false; }
+        }
+        !self.is_draining()
+    }
+
+    /// Derive the HTTP status and its description from the same observation
+    /// of each check. Application code runs after the snapshot releases its lock.
+    async fn report(&self) -> (Bool, Text) {
+        let checks = self.checks.snapshot_handles();
+        let mut body = TextBuilder.new();
+        let mut ready = true;
+        for check in checks.iter() {
+            let (ok, name) = (check.get().sample)(true).await;
+            if !ok { ready = false; }
+            let label = if ok { "ok  " } else { "FAIL" };
+            body.push(&f"{label} {name}\n");
+        }
+        if self.is_draining() {
+            let mut result = TextBuilder.new();
+            result.push(&"draining=true\n");
+            result.push(&body.into_text());
+            (false, result.into_text())
+        } else {
+            (ready, body.into_text())
+        }
+    }
+
+    public async fn diagnostic_body(&self) -> Text { self.report().await.1 }
 
     public fn clone_handle(&self) -> Readiness {
-        Readiness {
-            checks: self.checks.clone(),
-            draining: self.draining.clone(),
-        }
+        Readiness { checks: self.checks.clone(), shutdown: self.shutdown.clone() }
     }
 }
 
@@ -241,8 +226,7 @@ implement ReadinessHandler {
 
 implement Handler for ReadinessHandler {
     async fn handle(&self, _req: WeftRequest) -> Result<Response, WeftError> {
-        let ready = self.readiness.is_ready().await;
-        let body = self.readiness.diagnostic_body().await;
+        let (ready, body) = self.readiness.report().await;
         if ready {
             Result.Ok(resp_with_body_text(resp_status(StatusCode.ok()), body))
         } else {

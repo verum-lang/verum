@@ -171,6 +171,17 @@ implement<T: Default> Default for Mutex<T> {
     }
 }
 
+// A cloned Shared retains its allocation. Take all handles while the registry
+// is protected, then let its caller invoke the independently owned entries.
+implement<T> Mutex<List<Shared<T>>> {
+    public(in core) fn snapshot_handles(&self) -> List<Shared<T>> {
+        let guard = self.lock_recover();
+        let handles = self.data.clone();
+        drop(guard);
+        handles
+    }
+}
+
 implement<T: Debug> Debug for Mutex<T> {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self.try_lock() {
