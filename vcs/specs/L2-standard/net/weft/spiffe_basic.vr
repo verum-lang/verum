@@ -6,7 +6,7 @@
 
 // §8.13 — Principal / SpiffeAuthLayer / TrustBundleProvider shape.
 
-mount core.collections.map.{Map};
+mount core.base.protocols.{Send, Sync};
 mount core.time.{Instant};
 mount core.net.http.{Response};
 mount core.security.spiffe.id.{SpiffeId};
@@ -26,9 +26,12 @@ type StaticBundles is {
     jwt: Maybe<JwtBundle>,
 };
 
+implement Send for StaticBundles {}
+implement Sync for StaticBundles {}
+
 implement TrustBundleProvider for StaticBundles {
-    fn x509_bundle(&self) -> Maybe<X509Bundle> { self.x509.clone() }
-    fn jwt_bundle(&self) -> Maybe<JwtBundle>  { self.jwt.clone() }
+    fn x509_bundle(&self) -> Maybe<X509Bundle> { self.x509 }
+    fn jwt_bundle(&self) -> Maybe<JwtBundle>  { self.jwt }
     fn reload(&self) -> Result<(), Text> { Ok(()) }
 }
 
@@ -46,7 +49,7 @@ fn typecheck_layer_shape(b: StaticBundles) -> impl Handler {
 }
 
 fn typecheck_principal_match(p: &Principal) -> Bool {
-    p.matches(&"spiffe://prod/*/sa/admin".into())
+    p.matches(&"spiffe://prod/*/sa/admin")
 }
 
 fn typecheck_rejection_shapes() -> (Int, Text) {
