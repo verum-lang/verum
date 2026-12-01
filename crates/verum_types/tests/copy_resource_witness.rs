@@ -78,6 +78,48 @@ fn ordinary_storage_and_shared_borrows_can_be_copied() {
 }
 
 #[test]
+fn repeatable_captures_preserve_the_payload_of_a_copy_parameter() {
+    let replay = "fn repeat<T:Copy>(value:T)->fn()->T { move || -> T { value } }";
+    let borrowed = r#"
+        type Borrowed is { ptr:&Int };
+        implement Clone for Borrowed { fn clone(&self)->Borrowed { Borrowed { ptr:self.ptr } } }
+        implement Copy for Borrowed {}
+    "#;
+    accepts(&format!(
+        "{MOUNTS} {replay} {borrowed}
+         fn retain(value:&Int)->fn()->Borrowed {{ repeat(Borrowed {{ ptr:value }}) }}"
+    ));
+    let escaping = format!(
+        "{MOUNTS} {replay} {borrowed}
+         fn escape()->fn()->Borrowed {{ let local=7; repeat(Borrowed {{ ptr:&local }}) }}"
+    );
+    assert!(errors(&escaping).iter().any(|e| e.contains("E312") && e.contains("local")));
+}
+
+#[test]
+fn copying_a_capture_does_not_authorize_lending_its_storage() {
+    let lending_clone = r#"
+        type Tracked is { value:Int, ptr:&Int };
+        implement Clone for Tracked {
+            fn clone(&self)->Tracked { Tracked { value:self.value, ptr:&self.value } }
+        }
+        implement Copy for Tracked {}
+        fn replay(value:Tracked)->fn()->Tracked { move || -> Tracked { value.clone() } }
+    "#;
+    let foreign = "type Copy is protocol {}; fn replay<T:Copy>(value:T)->fn()->T { move || -> T { value } }";
+    for source in [
+        format!("{MOUNTS} {lending_clone}"),
+        format!("{MOUNTS} fn replay<T:Copy>(value:T)->fn()->T {{ move || -> T {{ value.clone() }} }}"),
+        format!("{MOUNTS} fn replay<T:Copy>(value:T)->fn()->&T {{ move || -> &T {{ &value }} }}"),
+        "fn replay(value:&mut Int)->fn()->&mut Int { move || -> &mut Int { value } }".into(),
+        foreign.into(),
+    ] {
+        let errors = errors(&source);
+        assert!(errors.iter().any(|e| e.contains("E312") && e.contains("value")), "{source}: {errors:#?}");
+    }
+}
+
+#[test]
 fn shared_names_do_not_confer_resource_authority() {
     accepts(&format!(
         "mount core.base.protocols.Clone; type Copy is protocol {{}}; type linear Word is {{n:Int}}; {CLONE} {COPY}"

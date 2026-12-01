@@ -888,7 +888,8 @@ impl TypeChecker {
             // Formation copies an immutable capture into distinct owned
             // storage. Its payload keeps the old loans; taking its address
             // borrows this new slot, not the captured reference's referent.
-            let can_lend_exclusively = self.may_store_writable_reference(&capture.scheme.ty);
+            let can_lend_exclusively = self.may_store_writable_reference(&capture.scheme.ty)
+                && !self.parameter_has_copy_bound(&capture.scheme.ty);
             let callable = self.is_callable_value(&capture.scheme.ty);
             self.ctx.env.insert(capture.name.clone(), capture.scheme);
             self.ctx.env.set_binding_loan_region(&capture.name, self.borrow_tracker.scope_depth());

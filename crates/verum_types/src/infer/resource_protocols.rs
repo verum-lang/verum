@@ -23,6 +23,20 @@ impl TypeChecker {
         ProtocolBound::simple(Self::text_to_path(&name))
     }
 
+    /// A rigid source parameter can carry shared loans even when its Copy
+    /// witness guarantees that duplicating the value needs no exclusive loan.
+    pub(super) fn parameter_has_copy_bound(&self, ty: &Type) -> bool {
+        let Type::Var(var) = ty else { return false; };
+        if !self.unifier.is_rigid(*var) { return false; }
+        let Some(bounds) = self.type_var_bounds.get(var) else { return false; };
+        let premise = WhereClause { ty: ty.clone(), bounds: bounds.clone() };
+        self.protocol_checker.read().bound_follows_from_assumptions(
+            ty,
+            &Self::resource_bound(WellKnownProtocol::Copy),
+            self.source_type_registration.proof_environment(std::slice::from_ref(&premise), &Map::new()),
+        ).unwrap_or(false)
+    }
+
     fn resource_nominal_key(&self, receiver: &Type) -> Option<Text> {
         self.conversion_nominal_head(receiver).map(|(name, _)| {
             if name.contains(".") {

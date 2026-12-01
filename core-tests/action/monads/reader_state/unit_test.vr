@@ -1,6 +1,6 @@
 mount core.base.protocols.Clone;
 mount core.action.monads.reader.{Reader, reader_ask, reader_unit, reader_bind, reader_strength, reader_local, reader_run};
-mount core.action.monads.state.{State, state_get, state_put, state_bind, state_strength, state_modify, state_run};
+mount core.action.monads.state.{State, state_unit, state_get, state_put, state_bind, state_strength, state_modify, state_run};
 
 type Number is { n: Int };
 implement Clone for Number {
@@ -30,4 +30,26 @@ fn reading_and_updating_preserves_the_environment_and_results() {
     assert_eq(result.0.0.n, 9);
     assert_eq(result.1.n, 11);
     assert_eq(modified.1.n, 7);
+}
+
+fn read_again(reader: &Reader<Int, Int>, environment: Int) -> Int {
+    reader_run(*reader, environment)
+}
+
+fn run_again(state: &State<Int, Int>, initial: Int) -> (Int, Int) {
+    state_run(*state, initial)
+}
+
+@test
+fn reuses_the_same_reader_and_state_with_distinct_inputs() {
+    let reader = reader_unit<Int, Int>(22);
+    assert_eq(read_again(&reader, 3), 22);
+    assert_eq(read_again(&reader, 7), 22);
+    let state = state_unit<Int, Int>(25);
+    let (first, first_state) = run_again(&state, 3);
+    let (second, second_state) = run_again(&state, 7);
+    assert_eq(first, 25);
+    assert_eq(second, 25);
+    assert_eq(first_state, 3);
+    assert_eq(second_state, 7);
 }

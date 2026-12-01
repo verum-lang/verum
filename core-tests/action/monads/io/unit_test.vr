@@ -20,3 +20,14 @@ fn composes_clonable_values_and_returns_an_owned_result() {
     let item = io_run(io_then(io_unit(Number { n: 90 }), io_from_thunk(|| Token { n: 8 })));
     assert_eq(pair.0.n + pair.1.n + item.n, 53);
 }
+
+fn replay(action: &Io<Int>) -> Int {
+    io_run(*action)
+}
+
+@test
+fn reuses_the_same_suspended_value() {
+    let action: Io<Int> = io_unit(22);
+    assert_eq(replay(&action), 22);
+    assert_eq(replay(&action), 22);
+}
