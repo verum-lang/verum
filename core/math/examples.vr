@@ -2968,6 +2968,12 @@ public fn bool2_leq(x: &Bool2, y: &Bool2) -> Bool {
 // The diamond inheritance is resolved by supplying the base `Lattice`
 // impl once and letting the protocol system reuse it for each branch.
 
+implement PartialEq for Bool2 {
+    fn eq(&self, other: &Self) -> Bool {
+        self.value == other.value
+    }
+}
+
 implement Lattice for Bool2 {
     fn meet(&self, other: &Bool2) -> Bool2 {
         Bool2 { value: self.value && other.value }
@@ -3375,6 +3381,12 @@ public fn pow2_subset(x: &Pow2, y: &Pow2) -> Bool {
 // `Pow2` exercises the non-trivial diamond in a Boolean algebra, so
 // it is the richer acid test for the `Lattice → BoundedLattice /
 // DistributiveLattice → ComplementedLattice → BooleanAlgebra` chain.
+
+implement PartialEq for Pow2 {
+    fn eq(&self, other: &Self) -> Bool {
+        self.has_zero == other.has_zero && self.has_one == other.has_one
+    }
+}
 
 implement Lattice for Pow2 {
     fn meet(&self, other: &Pow2) -> Pow2 {
