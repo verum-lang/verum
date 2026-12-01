@@ -106,6 +106,15 @@ public type ExtensionSet is {
 };
 
 implement ExtensionSet {
+    /// Raw extensions have no registered typed decoder. A critical one
+    /// requires processing before this certificate can be accepted in a path.
+    public(in core.security.x509) fn unprocessed_critical(&self) -> Maybe<&Oid> {
+        for extension in self.others.iter() {
+            if extension.critical { return Maybe.Some(&extension.oid); }
+        }
+        Maybe.None
+    }
+
     public(in core.security) fn unparsed_value(&self, oid: &Oid) -> Maybe<&[Byte]> {
         for extension in self.others.iter() {
             if extension.oid.eq(oid) { return Maybe.Some(extension.value_der.as_slice()); }

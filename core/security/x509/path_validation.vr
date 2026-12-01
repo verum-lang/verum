@@ -90,7 +90,6 @@ mount core.collections.{List, Set};
 mount core.security.x509.certificate.{X509Certificate};
 mount core.security.x509.name.{DistinguishedName};
 mount core.security.x509.spki.{Spki};
-mount core.security.x509.time.{is_valid_at};
 mount core.security.x509.ext.{ExtensionSet};
 mount core.security.x509.ext.subject_alt_name.{GeneralName};
 mount core.security.x509.ext.name_constraints.{NameConstraints, GeneralSubtree};
@@ -315,6 +314,7 @@ public fn validate_path(input: &PathValidationInput) -> Result<ValidatedPath, Pa
 
         // §6.1.3 basic processing
         basic_processing(cert, &state, cert_index_rfc, is_last, input.now_secs)?;
+        check_critical_extensions(cert, cert_index_rfc)?;
 
         // §6.1.3(b) name-constraint check on subject + SAN
         check_name_constraints(cert, &state, cert_index_rfc, is_last)?;
@@ -361,8 +361,8 @@ fn init_state(
     let (permitted, excluded) = anchor_name_constraints(anchor);
 
     ValidationState {
-        working_public_key: anchor.tbs.spki.clone(),
-        working_issuer_name: anchor.tbs.subject.clone(),
+        working_public_key: anchor.subject_spki().clone(),
+        working_issuer_name: anchor.subject_name().clone(),
         explicit_policy: if input.initial_explicit_policy { 0 } else { n + 1 },
         inhibit_any_policy: if input.initial_any_policy_inhibit { 0 } else { n + 1 },
         policy_mapping_inhibit: if input.initial_policy_mapping_inhibit { 0 } else { n + 1 },
@@ -376,7 +376,7 @@ fn init_state(
 fn anchor_name_constraints(anchor: &X509Certificate) -> (NameConstraintsState, NameConstraintsState) {
     let mut perm = name_constraints_state_unconstrained();
     let mut excl = name_constraints_state_empty();
-    if let Maybe.Some((_, nc)) = &anchor.tbs.extensions.name_constraints {
+    if let Maybe.Some(nc) = anchor.extensions().name_limits() {
         absorb_name_constraints(&mut perm, &mut excl, nc);
     }
     (perm, excl)
@@ -418,13 +418,11 @@ fn basic_processing(
     // (a)(1) signature verifies
     let _ = chain_to_path_error_signature(verify_signature(cert, &state.working_public_key), i)?;
     // (a)(2) validity
-    if !is_valid_at(&cert.tbs.validity, now_secs) {
-        let nb = core.security.x509.time.time_to_unix(&cert.tbs.validity.not_before);
-        if now_secs < nb { return Result.Err(NotYetValid { index: i }); }
-        return Result.Err(Expired { index: i });
-    }
+    let (first, last) = cert.validity_unix_bounds();
+    if now_secs < first { return Result.Err(NotYetValid { index: i }); }
+    if now_secs > last { return Result.Err(Expired { index: i }); }
     // (a)(4) issuer name
-    if !cert.tbs.issuer.raw_eq(&state.working_issuer_name) {
+    if !cert.issuer_name().raw_eq(&state.working_issuer_name) {
         return Result.Err(IssuerMismatch { index: i });
     }
     Result.Ok(())
@@ -462,9 +460,9 @@ fn check_name_constraints(
     if !is_last && is_self_issued(cert) { return Result.Ok(()); }
 
     // Subject DN check — only meaningful when subject is non-empty.
-    if !cert.tbs.subject.is_empty() {
+    if !cert.subject_name().is_empty() {
         check_dn_against_subtrees(
-            cert.tbs.subject.raw_der.as_slice(),
+            cert.subject_name().encoded_name(),
             &state.permitted_subtrees,
             &state.excluded_subtrees,
             cert_index_rfc,
@@ -472,11 +470,12 @@ fn check_name_constraints(
     }
 
     // SAN: every typed name must be permitted + non-excluded.
-    if let Maybe.Some((_, san)) = &cert.tbs.extensions.subject_alt_name {
+    if let Maybe.Some(san) = cert.extensions().alternative_names() {
         let mut k: Int = 0;
-        while k < san.names.len() {
+        let names = san.names();
+        while k < names.len() {
             check_general_name(
-                &san.names[k],
+                &names[k],
                 &state.permitted_subtrees,
                 &state.excluded_subtrees,
                 cert_index_rfc,
@@ -488,7 +487,7 @@ fn check_name_constraints(
 }
 
 fn is_self_issued(cert: &X509Certificate) -> Bool {
-    cert.tbs.subject.raw_eq(&cert.tbs.issuer)
+    cert.subject_name().raw_eq(cert.issuer_name())
 }
 
 fn check_dn_against_subtrees(
@@ -800,27 +799,11 @@ fn process_policies(
 }
 
 fn extract_policies(cert: &X509Certificate) -> List<Oid> {
-    // Walk `extensions.others` for the certificatePolicies OID and
-    // pull out per-policy IDs. The full extension parse is in
-    // ext/certificate_policies.vr (Phase-3 follow-up); we expose a
-    // best-effort surface here.
-    let cp_oid = Oid.from(&[2, 5, 29, 32]);
-    let mut out: List<Oid> = List.new();
-    let mut i: Int = 0;
-    while i < cert.tbs.extensions.others.len() {
-        let raw = &cert.tbs.extensions.others[i];
-        if raw.oid.eq(&cp_oid) {
-            // Quick scan: each policy is OBJECT IDENTIFIER inside
-            // SEQUENCE OF PolicyInformation. We parse loosely (DER
-            // SEQUENCE OF SEQUENCE { OID, …}) and harvest top-level OIDs.
-            let oids = harvest_oids(raw.value_der.as_slice());
-            let mut k: Int = 0;
-            while k < oids.len() { out.push(oids[k].clone()); k = k + 1; }
-            break;
-        }
-        i = i + 1;
+    let oid = Oid.from(&[2, 5, 29, 32]);
+    match cert.extensions().unparsed_value(&oid) {
+        Maybe.Some(value) => harvest_oids(value),
+        Maybe.None => List.new(),
     }
-    out
 }
 
 fn harvest_oids(_der: &[Byte]) -> List<Oid> {
@@ -842,7 +825,7 @@ fn prepare_for_next(
 ) -> Result<(), PathError> {
     let i = cert_index_rfc;
     // (a) name constraints union
-    if let Maybe.Some((_, nc)) = &cert.tbs.extensions.name_constraints {
+    if let Maybe.Some(nc) = cert.extensions().name_limits() {
         absorb_name_constraints(&mut state.permitted_subtrees, &mut state.excluded_subtrees, nc);
     }
 
@@ -854,18 +837,10 @@ fn prepare_for_next(
     }
 
     // (k) basic-constraints: cA must be TRUE.
-    let bc = match &cert.tbs.extensions.basic_constraints {
-        Maybe.Some((_, b)) => b.clone(),
-        Maybe.None         => return Result.Err(NotCa { index: i }),
-    };
-    if !bc.is_ca { return Result.Err(NotCa { index: i }); }
-
-    // (l) keyUsage check.
-    match &cert.tbs.extensions.key_usage {
-        Maybe.Some((_, ku)) => {
-            if !ku.key_cert_sign { return Result.Err(NoKeyCertSign { index: i }); }
-        }
-        Maybe.None => {} // absent KU is permissive (not ideal but RFC-legal)
+    let (is_ca, path_len) = cert.extensions().ca_limits();
+    if !is_ca { return Result.Err(NotCa { index: i }); }
+    if !cert.extensions().allows_signing_certificates() {
+        return Result.Err(NoKeyCertSign { index: i });
     }
 
     // (m) max_path_length: decrement for non-self-issued; check.
@@ -875,7 +850,7 @@ fn prepare_for_next(
         }
         state.max_path_length = state.max_path_length - 1;
     }
-    if let Maybe.Some(plc) = bc.path_len_constraint {
+    if let Maybe.Some(plc) = path_len {
         if plc < state.max_path_length {
             state.max_path_length = plc;
         }
@@ -885,11 +860,10 @@ fn prepare_for_next(
     // recognised. The decoder either parsed it into a typed field
     // (recognised) or into `others`. Walk `others` and look for any
     // critical extension that isn't on the well-known list.
-    check_critical_extensions(cert, i)?;
 
     // (o) update working public key + working issuer name.
-    state.working_public_key = cert.tbs.spki.clone();
-    state.working_issuer_name = cert.tbs.subject.clone();
+    state.working_public_key = cert.subject_spki().clone();
+    state.working_issuer_name = cert.subject_name().clone();
 
     Result.Ok(())
 }
@@ -938,51 +912,11 @@ fn absorb_subtree(state: &mut NameConstraintsState, gs: &GeneralSubtree) {
     }
 }
 
-fn check_critical_extensions(cert: &X509Certificate, cert_index_rfc: Int) -> Result<(), PathError> {
-    let mut i: Int = 0;
-    while i < cert.tbs.extensions.others.len() {
-        let raw = &cert.tbs.extensions.others[i];
-        if raw.critical {
-            // Whitelist of critical extensions a strict validator
-            // recognises but parses leniently (or that it tolerates
-            // in practice). The truly critical-but-unknown case fails.
-            if !is_recognised_critical(&raw.oid) {
-                return Result.Err(UnrecognisedCriticalExtension {
-                    index: cert_index_rfc,
-                    oid_text: "<unknown>".to_text(),
-                });
-            }
-        }
-        i = i + 1;
+fn check_critical_extensions(cert: &X509Certificate, index: Int) -> Result<(), PathError> {
+    match cert.extensions().unprocessed_critical() {
+        Maybe.Some(oid) => Result.Err(UnrecognisedCriticalExtension { index, oid_text: oid.dotted() }),
+        Maybe.None => Result.Ok(()),
     }
-    Result.Ok(())
-}
-
-fn is_recognised_critical(oid: &Oid) -> Bool {
-    // Conservative whitelist of critical extensions known to RFC
-    // 5280 §4.2 that a strict validator must understand. Anything
-    // else marked critical fails closed.
-    let known: List<Oid> = make_known_critical_oids();
-    let mut i: Int = 0;
-    while i < known.len() {
-        if oid.eq(&known[i]) { return true; }
-        i = i + 1;
-    }
-    false
-}
-
-fn make_known_critical_oids() -> List<Oid> {
-    let mut out: List<Oid> = List.new();
-    out.push(Oid.from(&[2, 5, 29, 19])); // basicConstraints
-    out.push(Oid.from(&[2, 5, 29, 15])); // keyUsage
-    out.push(Oid.from(&[2, 5, 29, 17])); // subjectAltName
-    out.push(Oid.from(&[2, 5, 29, 30])); // nameConstraints
-    out.push(Oid.from(&[2, 5, 29, 32])); // certificatePolicies
-    out.push(Oid.from(&[2, 5, 29, 33])); // policyMappings
-    out.push(Oid.from(&[2, 5, 29, 36])); // policyConstraints
-    out.push(Oid.from(&[2, 5, 29, 37])); // extKeyUsage
-    out.push(Oid.from(&[2, 5, 29, 54])); // inhibitAnyPolicy
-    out
 }
 
 // =============================================================================
