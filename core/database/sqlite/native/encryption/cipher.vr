@@ -242,8 +242,7 @@ implement PageCipher for AesGcmCipher {
         match cipher.decrypt(&nonce, &aad, body_view, &tag, &mut plaintext) {
             Result.Ok(()) => Result.Ok(plaintext),
             Result.Err(GcmError.TagMismatch) => Result.Err(CeAuthFailure),
-            Result.Err(GcmError.InvalidInput { reason: _ }) => Result.Err(CeMalformedPage),
-            Result.Err(GcmError.InputTooLarge { limit_bytes: _ }) => Result.Err(CeMalformedPage),
+            Result.Err(_) => Result.Err(CeMalformedPage),
         }
     }
 }
@@ -312,8 +311,7 @@ implement PageCipher for Chacha20Cipher {
         match cipher.decrypt(&nonce, &aad, body_view, &tag, &mut plaintext) {
             Result.Ok(()) => Result.Ok(plaintext),
             Result.Err(AeadError.TagMismatch) => Result.Err(CeAuthFailure),
-            Result.Err(AeadError.InvalidInput { reason: _ }) => Result.Err(CeMalformedPage),
-            Result.Err(AeadError.InputTooLarge { limit_bytes: _ }) => Result.Err(CeMalformedPage),
+            Result.Err(_) => Result.Err(CeMalformedPage),
         }
     }
 }

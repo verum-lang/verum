@@ -1,0 +1,72 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: sqlite, page_cipher, authentication
+// @expected-exit: 0
+
+module sqlite_authenticated_page;
+mount core.base.result.Result;
+mount core.database.sqlite.native.encryption.cipher.{aes_gcm_cipher, chacha20_cipher, PageCipher, CipherError};
+
+fn key_bytes(first: Byte) -> List<Byte> {
+    let mut key: List<Byte> = List.new();
+    key.push(first);
+    while key.len() < 32 { key.push(0); }
+    key
+}
+
+fn aes_packet() -> List<Byte> {
+    [7,0,0,0,0,0,0,0,0,0,0,0,103,77,221,176,158,181,175,251,222,239,53,140,95,140,64,220,68,61,218,101,155]
+}
+
+fn chacha_packet() -> List<Byte> {
+    [7,0,0,0,0,0,0,0,0,0,0,0,111,62,113,69,111,43,254,244,97,166,65,154,121,155,46,129,201,228,168,253,74]
+}
+
+fn same_bytes(one: &List<Byte>, other: &List<Byte>) -> Bool {
+    if one.len() != other.len() { return false; }
+    let mut i = 0;
+    while i < one.len() {
+        if one[i] != other[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn probe_authenticated_page() -> Int {
+    let cipher = aes_gcm_cipher(key_bytes(0)).unwrap();
+    let plain: List<Byte> = [0,16,128,255,90];
+    let encoded = aes_packet();
+    let restored = cipher.decrypt(7, &encoded).unwrap();
+    let actual = cipher.encrypt(7, &plain).unwrap();
+    if same_bytes(&plain, &restored) && same_bytes(&encoded, &actual) { 1 } else { 0 }
+}
+
+fn probe_rejections() -> Int {
+    if !(aes_gcm_cipher([]) is Result.Err(CipherError.CeUnsupported(_))) { return 0; }
+    let cipher = aes_gcm_cipher(key_bytes(0)).unwrap();
+    if !(cipher.decrypt(7, &[]) is Result.Err(CipherError.CeMalformedPage)) { return 0; }
+    let mut changed = aes_packet();
+    changed[32] = 154;
+    if !(cipher.decrypt(7, &changed) is Result.Err(CipherError.CeAuthFailure)) { return 0; }
+    let other = aes_gcm_cipher(key_bytes(1)).unwrap();
+    if other.decrypt(7, &aes_packet()) is Result.Err(CipherError.CeAuthFailure) { 1 } else { 0 }
+}
+
+fn probe_chacha_page() -> Int {
+    let cipher = chacha20_cipher(key_bytes(0)).unwrap();
+    let plain: List<Byte> = [0,16,128,255,90];
+    let mut packet = chacha_packet();
+    let opened = cipher.decrypt(7, &packet).unwrap();
+    let sealed = cipher.encrypt(7, &plain).unwrap();
+    if !same_bytes(&opened, &plain) || !same_bytes(&sealed, &packet) { return 0; }
+    if !(cipher.decrypt(7, &[]) is Result.Err(CipherError.CeMalformedPage)) { return 0; }
+    packet[32] = 75;
+    if cipher.decrypt(7, &packet) is Result.Err(CipherError.CeAuthFailure) { 1 } else { 0 }
+}
+
+fn main() {
+    assert_eq(probe_authenticated_page(), 1);
+    assert_eq(probe_rejections(), 1);
+    assert_eq(probe_chacha_page(), 1);
+}
