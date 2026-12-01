@@ -197,3 +197,36 @@ fn consuming_match_preserves_actual_returned_inputs() {
     assert!(local.iter().any(|message| message.contains("local")
         && message.contains("does not live long enough")), "{local:?}");
 }
+
+#[test]
+fn concrete_protocol_member_preserves_the_declaring_sum() {
+    let declarations = "
+        type Other<T> is Empty | Ready(T) | Pair(Int, T);
+        type Payload is protocol {
+            fn poll(&mut self)->Slot<&Int>;
+            fn wrap(source:&Int)->Slot<&Int>;
+            fn decode(input:Slot<&Int>)->Int;
+        };
+        type Source is { value:&Int };
+        implement Payload for Source {
+            fn poll(&mut self)->Slot<&Int> { Slot.Ready(self.value) }
+            fn wrap(source:&Int)->Slot<&Int> { Slot.Ready(source) }
+            fn decode(input:Slot<&Int>)->Int {
+                match input { Slot.Empty=>0, Slot.Ready(v)=>*v, Slot.Pair(_,v)=>*v, }
+            }
+        }
+    ";
+    let valid = diagnostics(declarations, "
+        fn extract(mut source:Source)->Slot<&Int> { source.poll() }
+        fn value(n:&Int)->Int { Source.decode(Source.wrap(n)) }
+    ");
+    assert!(valid.is_empty(), "{valid:?}");
+    for (consumer, expected) in [
+        ("fn local()->Slot<&Int> { let short=73; Source.wrap(&short) }", "short"),
+        ("fn wrong(mut s:Source)->Other<&Int> { s.poll() }", "mismatch"),
+        ("fn wrong(v:Other<&Int>)->Int { Source.decode(v) }", "mismatch"),
+    ] {
+        let errors = diagnostics(declarations, consumer);
+        assert!(errors.iter().any(|message| message.contains(expected)), "{consumer}: {errors:?}");
+    }
+}
