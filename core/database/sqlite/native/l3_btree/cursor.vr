@@ -53,6 +53,7 @@ public type PathStep is {
 public type affine BtreeCursor is {
     root_page: Int,
     page_size: Int,
+    reserved_bytes: Int,
     path: List<PathStep>,
     valid: Bool,
     at_end: Bool,
@@ -67,6 +68,7 @@ public fn cursor_new(tree: &Btree) -> BtreeCursor {
     BtreeCursor {
         root_page: tree.root(),
         page_size: tree.page_size(),
+        reserved_bytes: tree.reserved_bytes(),
         path: List.new(),
         valid: false,
         at_end: false,
@@ -119,6 +121,10 @@ public fn cursor_current_cell(c: &BtreeCursor) -> Int {
 // -----------------------------------------------------------------------------
 
 implement BtreeCursor {
+    public(in core.database.sqlite.native) fn page_geometry(&self) -> (Int, Int) {
+        (self.page_size, self.reserved_bytes)
+    }
+
     public(in core.database.sqlite.native.l3_btree) fn on_root_page(&self) -> Bool {
         cursor_current_page(self) == self.root_page
     }
@@ -144,6 +150,7 @@ implement BtreeCursor {
         BtreeCursor {
             root_page: self.root_page,
             page_size: self.page_size,
+            reserved_bytes: self.reserved_bytes,
             path: path,
             valid: self.valid,
             at_end: self.at_end,
