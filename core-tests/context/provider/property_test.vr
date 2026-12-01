@@ -16,6 +16,42 @@
 // =============================================================================
 
 mount core.context.provider.{Provider};
+mount core.collections.list.List;
+
+static mut SEQUENCED_FACTORY_CALLS: Int = 0;
+
+fn next_provider_value() -> List<Int> {
+    let value = unsafe {
+        SEQUENCED_FACTORY_CALLS += 1;
+        SEQUENCED_FACTORY_CALLS
+    };
+    [value]
+}
+
+fn check_cache_lifetimes(provider: &mut Provider<List<Int>>) {
+    {
+        let cached: &List<Int> = provider.get_ref();
+        assert_eq(cached[0], 1);
+    }
+    let mut owned: List<Int> = provider.get();
+    owned.push(20);
+    let original: List<Int> = provider.get();
+    assert_eq(original.len(), 1);
+    assert_eq(original[0], 1);
+    provider.reset();
+    assert(!provider.is_resolved());
+    let renewed: List<Int> = provider.get();
+    assert_eq(renewed[0], 2);
+    assert_eq(owned[0], 1);
+    assert_eq(owned[1], 20);
+}
+
+@test
+fn property_factory_runs_once_per_cache_lifetime() {
+    unsafe { SEQUENCED_FACTORY_CALLS = 0; }
+    let mut provider = Provider.new(next_provider_value);
+    check_cache_lifetimes(&mut provider);
+}
 
 @test
 fn property_of_value_get_returns_value() {

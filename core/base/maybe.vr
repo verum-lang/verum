@@ -16,6 +16,7 @@ module core.base.maybe;
 
 mount core.base.coercion.{IntCoercible};
 mount core.base.memory.replace as replace_value;
+mount core.base.memory.drop;
 mount core.base.ordering.{Ordering, Less, Equal, Greater};
 mount core.base.result.{Result, Ok, Err};
 mount core.base.ops.{ControlFlow, Continue, Break, Try, FromResidual, Never};
@@ -397,7 +398,7 @@ implement<T> Maybe<T> {
     /// when `self` is `None` (lazy initialisation).
     public fn get_or_insert_with<F: fn() -> T>(&mut self, f: F) -> &mut T {
         if self.is_none() {
-            *self = Some(f());
+            drop(self.replace(f()));
         }
         self.stored_value_mut()
     }
