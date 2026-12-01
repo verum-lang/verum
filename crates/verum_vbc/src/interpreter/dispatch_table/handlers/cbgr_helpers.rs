@@ -265,7 +265,7 @@ impl MutableValueSlot {
             require_reference_write(state, reference)?;
             return Ok(Self::Register(index));
         }
-        if let Some((pointer, encoding)) = state.heap.mutable_projection_storage(reference)? {
+        if let Some((pointer, encoding)) = state.heap.projection_storage(reference, Capabilities::READ | Capabilities::WRITE)? {
             use crate::interpreter::heap::ProjectionEncoding;
             return Ok(match encoding {
                 ProjectionEncoding::Value => Self::Memory(pointer.cast()),
@@ -427,7 +427,7 @@ pub(super) fn require_reference_write(state: &super::super::super::state::Interp
     require_reference_capability(state, reference, Capabilities::WRITE)
 }
 
-fn require_reference_capability(state: &InterpreterState, reference: Value, required: u16) -> InterpreterResult<()> {
+pub(super) fn require_reference_capability(state: &InterpreterState, reference: Value, required: u16) -> InterpreterResult<()> {
     let actual = if is_cbgr_ref(&reference) {
         if is_cbgr_ref_mutable(reference) { Capabilities::MUT_EXCLUSIVE } else { Capabilities::READ_ONLY }
     } else if let Some(caps) = state.heap.projection_capabilities(reference)? { caps
