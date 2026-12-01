@@ -3,9 +3,16 @@ module shell_builtins_test;
 mount core.base.env.{temp_dir};
 mount core.base.result.{Result};
 mount core.id.nanoid.{generate_len};
+mount core.io.file.File;
 mount core.io.fs.{metadata, remove_file};
-mount core.io.path.{Path};
-mount core.shell.builtins.{append};
+mount core.io.path.{Path, PathBuf};
+mount core.shell.builtins.{append, temp_file};
+mount core.shell.resources.FileLock;
+mount core.sys.common.FileDesc;
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.{F_GETFD, safe_fcntl as inspect_fd};
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{F_GETFD, fcntl as inspect_fd};
 
 @test
 fn append_creates_files_preserves_length_and_reports_open_errors() {
@@ -25,4 +32,77 @@ fn append_creates_files_preserves_length_and_reports_open_errors() {
     let removed = remove_file(&path).is_ok();
     assert(created && appended && rejected && removed);
     assert_eq(length, 5);
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn inspect_temp_file() -> (PathBuf, Int) {
+    let mut created = temp_file();
+    let name = match created.as_ref() {
+        Result.Ok(file) => file.path().clone(),
+        Result.Err(_) => panic("failed to create temporary file"),
+    };
+    assert(File.open(name.to_str()).is_ok());
+    let fd = match created.as_mut() {
+        Result.Ok(file) => match file.file() {
+            Maybe.Some(owner) => owner.as_raw_fd(),
+            Maybe.None => panic("temporary file has no descriptor"),
+        },
+        Result.Err(_) => panic("temporary file disappeared after borrowing"),
+    };
+    assert(inspect_fd(FileDesc.from_raw(fd), F_GETFD, 0).is_ok());
+    (name, fd)
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+@test
+fn temporary_file_closes_and_unlinks_after_borrowing_its_result() {
+    let (path, fd) = inspect_temp_file();
+    assert(inspect_fd(FileDesc.from_raw(fd), F_GETFD, 0).is_err());
+    assert(File.open(path.to_str()).is_err());
+    let saved = match temp_file() {
+        Result.Ok(file) => file.persist(),
+        Result.Err(_) => panic("failed to create persistent file"),
+    };
+    assert(File.open(saved.to_str()).is_ok());
+    assert(remove_file(&saved.as_path()).is_ok());
+}
+
+@test
+fn independent_opens_contend_until_the_last_compatible_lock_releases() {
+    let name = match temp_file() {
+        Result.Ok(file) => file.persist(),
+        Result.Err(_) => panic("failed to create lock file"),
+    };
+    let path = name.as_path();
+    let writer = match FileLock.lock_exclusive(&path) {
+        Result.Ok(lock) => lock, Result.Err(_) => panic("failed to acquire exclusive lock"),
+    };
+    assert(FileLock.try_lock_exclusive(&path) is Result.Ok(Maybe.None));
+    writer.release();
+    let first = match FileLock.lock_shared(&path) {
+        Result.Ok(lock) => lock, Result.Err(_) => panic("failed to acquire shared lock"),
+    };
+    let second = match FileLock.lock_shared(&path) {
+        Result.Ok(lock) => lock, Result.Err(_) => panic("failed to acquire second shared lock"),
+    };
+    first.release();
+    assert(FileLock.try_lock_exclusive(&path) is Result.Ok(Maybe.None));
+    second.release();
+    match FileLock.try_lock_exclusive(&path) {
+        Result.Ok(Maybe.Some(lock)) => lock.release(),
+        _ => panic("failed to reacquire exclusive lock"),
+    }
+    {
+        let held = match FileLock.lock_exclusive(&path) {
+            Result.Ok(lock) => lock, Result.Err(_) => panic("failed to acquire scoped lock"),
+        };
+        assert(FileLock.try_lock_exclusive(&path) is Result.Ok(Maybe.None));
+    }
+    match FileLock.try_lock_exclusive(&path) {
+        Result.Ok(Maybe.Some(lock)) => lock.release(),
+        _ => panic("scoped lock was retained"),
+    }
+    let child = path.join_str(&"child");
+    assert(FileLock.try_lock_exclusive(&child.as_path()).is_err());
+    assert(remove_file(&path).is_ok());
 }

@@ -492,6 +492,11 @@ public const SYS_FCNTL: Int = 72;
 @cfg(target_arch = "aarch64")
 public const SYS_FCNTL: Int = 25;
 
+@cfg(target_arch = "x86_64")
+public const SYS_FLOCK: Int = 73;
+@cfg(target_arch = "aarch64")
+public const SYS_FLOCK: Int = 32;
+
 // -----------------------------------------------------------------------------
 // Directory / path
 // -----------------------------------------------------------------------------

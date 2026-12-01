@@ -6,23 +6,8 @@
 // =============================================================================
 //
 
-// File descriptors, child processes, temporary files and lock files all
-// share an ownership pattern: the resource MUST be released exactly once,
-// at a deterministic point. Verum's CBGR (Capability-Based Generation
-// References) achieves this through:
-//
-
-//  * `Drop` semantics — release at scope exit, including unwind
-//  * `@must_consume` — compile error if a resource is dropped without
-//  calling its release method (e.g. `wait()` on a Child)
-//  * Generation-tagged refs — runtime use-after-free detection at ~15 ns
-//
-
-// This module wraps the platform-level handles (ShellFd, file paths, locks)
-// in CBGR-friendly types with explicit Drop impls. Where possible, we
-// reuse `core.io.file.File` and `core.io.process.Child` directly — this
-// module exists to add shell-specific niceties (TempFile auto-unlink,
-// FileLock with flock, scoped lock guards).
+// Shell resources own their open File. TempFile also owns the pathname it
+// removes on drop, and FileLock releases its advisory lock before closing.
 //
 
 // =============================================================================
@@ -39,10 +24,11 @@ mount core.base.protocols.{Display, Debug, Clone, Drop};
 mount core.base.memory.{Shared};
 mount core.io.path.{Path, PathBuf};
 mount core.io.file.{File, OpenOptions};
-mount core.io.fs.{remove_file as fs_remove_file};
+mount core.io.fs.{remove_file as fs_remove_file, temp_dir};
+mount core.sys.common.{FileDesc, FcntlLockKind};
+mount core.sys.locking.whole_file_lock;
 mount core.text.format.{Formatter};
 mount core.base.protocols.{FormatError};
-mount core.shell.context.{ShellContext};
 mount core.shell.result.{ShellError};
 
 // =============================================================================
@@ -50,67 +36,35 @@ mount core.shell.result.{ShellError};
 // =============================================================================
 //
 
-// A thin owning wrapper around an integer fd / handle. Drop closes
-// unconditionally; double-close is impossible because the inner fd is
-// nulled out on close.
+// A ShellFd owns its File and closing it consumes the ownership of that descriptor.
 
-@must_consume
-public type ShellFd is {
-    raw:     Int,
-    closed:  Bool,
+public type affine ShellFd is {
+    file: Maybe<File>,
 }
 
 implement ShellFd {
-    /// Take ownership of a raw fd that the caller obtained via low-level
-    /// syscall (open, dup, etc). The ShellFd is now responsible for closing it.
-    public fn from_raw(fd: Int) -> ShellFd {
-        ShellFd { raw: fd, closed: false }
+    /// Take ownership of an already-open File.
+    public fn from_file(file: File) -> ShellFd { ShellFd { file: Maybe.Some(file) } }
+
+    /// Adopt an open descriptor. The caller transfers its sole ownership.
+    public unsafe fn from_raw(fd: Int) -> ShellFd {
+        ShellFd.from_file(unsafe { File.from_raw_fd(fd) })
     }
 
-    /// Get the underlying raw fd. Use only for FFI; ownership stays with self.
-    public fn as_raw(&self) -> Int { self.raw }
-
-    /// Explicitly close the fd. Idempotent — second close is a no-op.
-    public fn close(mut self) {
-        if !self.closed {
-            // Reuse the platform-specific close from io.process via the
-            // common fd-ops pathway. On Unix this is `close(2)`, on
-            // Windows `CloseHandle`.
-            __platform_fd_close(self.raw);
-            self.closed = true;
-        }
+    /// Borrow the raw descriptor for OS calls. A closed descriptor reports -1.
+    public fn as_raw(&self) -> Int {
+        match &self.file { Maybe.Some(file) => file.as_raw_fd(), Maybe.None => -1 }
     }
 
-    /// True iff close() has been called.
-    public fn is_closed(&self) -> Bool { self.closed }
-}
+    /// Consume the handle and release its descriptor.
+    public fn close(mut self) { self.file = Maybe.None; }
 
-implement Drop for ShellFd {
-    fn drop(&mut self) {
-        if !self.closed {
-            __platform_fd_close(self.raw);
-            self.closed = true;
-        }
-    }
+    public fn is_closed(&self) -> Bool { self.file.is_none() }
 }
 
 implement Debug for ShellFd {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
-        f.write_str(f"ShellFd(raw={self.raw}, closed={self.closed})".as_str())
-    }
-}
-
-// Platform shim — single point that resolves to the right close.
-fn __platform_fd_close(fd: Int) {
-    @cfg(any(target_os = "linux", target_os = "macos"))
-    {
-        // libsystem.B / libc close(2)
-        unsafe { core.sys.darwin.libsystem.close(fd as Int32); }
-    }
-    @cfg(target_os = "windows")
-    {
-        let handle = core.sys.windows.kernel32.Handle.from_raw(fd as UInt64);
-        core.sys.windows.kernel32.CloseHandle(handle);
+        f.write_str(f"ShellFd(raw={self.as_raw()}, closed={self.is_closed()})".as_str())
     }
 }
 
@@ -119,16 +73,10 @@ fn __platform_fd_close(fd: Int) {
 // =============================================================================
 //
 
-// Created in the host's temp directory or an explicit parent. The file
-// path is removed when the `TempFile` is dropped, *regardless* of whether
-// the dispatch path was successful, errored, panicked, or unwound.
-//
+// Created in the system temp directory or an explicit parent. Dropping the
+// owner closes the file and removes its pathname. `persist()` keeps the name.
 
-// To prevent the auto-delete (e.g. when atomically renaming to a target),
-// call `persist()` or move the path into a `PathBuf` and clear `path`.
-
-@must_consume
-public type TempFile is {
+public type affine TempFile is {
     path:        PathBuf,
     file:        Maybe<File>,
     persisted:   Bool,
@@ -137,7 +85,8 @@ public type TempFile is {
 implement TempFile {
     /// Create a temp file in the system temp directory with a unique name.
     public fn new() -> Result<TempFile, ShellError> {
-        TempFile.new_in(&PathBuf.from(&core.base.env.temp_dir()))
+        let dir = temp_dir();
+        TempFile.new_in(&dir)
     }
 
     /// Create a temp file in `dir`. Name uses a fast random suffix.
@@ -146,7 +95,9 @@ implement TempFile {
         let mut p = dir.clone();
         p.push_str(&f"verum-tmp-{suffix}");
         let mut opts = OpenOptions.new();
-        opts.write(true).create_new(true).read(true);
+        opts.read(true);
+        opts.write(true);
+        opts.create_new(true);
         match opts.open(p.to_str()) {
             Result.Ok(file) => Result.Ok(TempFile { path: p, file: Maybe.Some(file), persisted: false }),
             Result.Err(io)  => Result.Err(ShellError.SpawnFailed {
@@ -162,7 +113,7 @@ implement TempFile {
     /// Mutable access to the underlying file handle.
     public fn file(&mut self) -> Maybe<&mut File> { self.file.as_mut() }
 
-    /// Persist — Drop will not delete. Returns the final path.
+    /// Close the file and return the pathname to keep.
     public fn persist(mut self) -> PathBuf {
         self.persisted = true;
         self.path.clone()
@@ -175,7 +126,8 @@ implement Drop for TempFile {
         // (where open files cannot be deleted).
         self.file = Maybe.None;
         if !self.persisted {
-            let _ = fs_remove_file(self.path.as_path());
+            let path = self.path.as_path();
+            let _ = fs_remove_file(&path);
         }
     }
 }
@@ -192,123 +144,78 @@ fn generate_suffix() -> Text {
 }
 
 // =============================================================================
-// FileLock — flock-based mutual exclusion
+// FileLock — whole-file advisory locking
 // =============================================================================
 //
 
-// A `FileLock` wraps an open ShellFd plus a flag indicating advisory-vs-exclusive
-// lock acquired via `flock(2)` (Unix) or `LockFileEx` (Windows). Drop
-// releases the lock automatically.
+// A lock owns the same open File used for acquisition, through explicit release
+// or scope exit. Other opens of the same path remain independent owners.
 
 public type LockKind is Shared | Exclusive;
 
-@must_consume
-public type FileLock is {
-    fd:       ShellFd,
-    kind:     LockKind,
+public type affine FileLock is {
+    file: File,
     released: Bool,
 }
 
+fn open_lock_file(path: &Path) -> Result<File, ShellError> {
+    let mut options = OpenOptions.new();
+    options.read(true);
+    options.write(true);
+    options.create(true);
+    options.open(path.as_str()).map_err(|error| ShellError.SpawnFailed {
+        command: path.to_text(), reason: f"opening lock file: {error}",
+    })
+}
+
 implement FileLock {
-    /// Acquire an exclusive (LOCK_EX) lock, blocking until granted.
+    /// Wait until an exclusive lock is available.
     public fn lock_exclusive(path: &Path) -> Result<FileLock, ShellError> {
-        FileLock.acquire(path, LockKind.Exclusive, true)
+        FileLock.acquire(path, LockKind.Exclusive)
     }
 
-    /// Acquire a shared (LOCK_SH) lock, blocking until granted.
+    /// Wait until the file can be locked for sharing with other readers.
     public fn lock_shared(path: &Path) -> Result<FileLock, ShellError> {
-        FileLock.acquire(path, LockKind.Shared, true)
+        FileLock.acquire(path, LockKind.Shared)
     }
 
-    /// Try to acquire a lock without blocking. Returns `Result.Ok(Maybe.None)` if
-    /// another holder has it.
-    public fn try_lock_exclusive(path: &Path)
-        -> Result<Maybe<FileLock>, ShellError>
-    {
-        match FileLock.acquire(path, LockKind.Exclusive, false) {
-            Result.Ok(l)  => Result.Ok(Maybe.Some(l)),
-            Result.Err(_) => Result.Ok(Maybe.None),
+    /// A competing holder returns None. Opening and locking failures carry their error.
+    public fn try_lock_exclusive(path: &Path) -> Result<Maybe<FileLock>, ShellError> {
+        let file = open_lock_file(path)?;
+        let fd = FileDesc.from_raw(file.as_raw_fd());
+        match whole_file_lock(fd, FcntlLockKind.Exclusive, false) {
+            Result.Ok(true) => Result.Ok(Maybe.Some(FileLock { file, released: false })),
+            Result.Ok(false) => Result.Ok(Maybe.None),
+            Result.Err(error) => Result.Err(ShellError.SpawnFailed {
+                command: path.to_text(), reason: f"acquiring lock: {error}",
+            }),
         }
     }
 
-    fn acquire(path: &Path, kind: LockKind, blocking: Bool) -> Result<FileLock, ShellError> {
-        // Open or create the file
-        let opts = OpenOptions.new().write(true).create(true).read(true);
-        let file = opts.open(path).map_err(|io| ShellError.SpawnFailed {
-            command: f"<flock {path}>",
-            reason:  f"failed to open lock file: {io}",
+    fn acquire(path: &Path, kind: LockKind) -> Result<FileLock, ShellError> {
+        let file = open_lock_file(path)?;
+        let fd = FileDesc.from_raw(file.as_raw_fd());
+        let mode = match kind { LockKind.Exclusive => FcntlLockKind.Exclusive, LockKind.Shared => FcntlLockKind.Shared };
+        whole_file_lock(fd, mode, true).map_err(|error| ShellError.SpawnFailed {
+            command: path.to_text(), reason: f"acquiring lock: {error}",
         })?;
-        let raw_fd = file.as_raw_fd();
-        // Apply lock at the platform layer
-        let op = match kind {
-            LockKind.Exclusive => if blocking { 2 } else { 2 | 4 },  // LOCK_EX | LOCK_NB
-            LockKind.Shared    => if blocking { 1 } else { 1 | 4 },  // LOCK_SH | LOCK_NB
-        };
-        let r = __platform_flock(raw_fd, op);
-        if r != 0 {
-            return Result.Err(ShellError.SpawnFailed {
-                command: f"<flock {path}>",
-                reason:  "flock failed".into(),
-            });
-        }
-        Result.Ok(FileLock {
-            fd: ShellFd.from_raw(raw_fd),
-            kind,
-            released: false,
-        })
+        Result.Ok(FileLock { file, released: false })
     }
 
-    /// Release the lock explicitly. Idempotent.
-    public fn release(mut self) {
+    /// Release the advisory lock and close its file at the end of the call.
+    public fn release(mut self) { self.release_lock(); }
+
+    fn release_lock(&mut self) {
         if !self.released {
-            let _ = __platform_flock(self.fd.as_raw(), 8);  // LOCK_UN
+            let fd = FileDesc.from_raw(self.file.as_raw_fd());
+            let _ = whole_file_lock(fd, FcntlLockKind.Unlock, true);
             self.released = true;
         }
     }
 }
 
 implement Drop for FileLock {
-    fn drop(&mut self) {
-        if !self.released {
-            let _ = __platform_flock(self.fd.as_raw(), 8);
-            self.released = true;
-        }
-    }
-}
-
-fn __platform_flock(fd: Int, op: Int) -> Int {
-    // ONE ARM PER PLATFORM.  This used to be a single
-    // `any(linux, macos)` arm calling `core.sys.darwin.libsystem` — the
-    // DARWIN module — on Linux too, where libSystem does not exist. It
-    // survived because a call through a module path that names nothing
-    // returns nil rather than failing (T0806), so the lock quietly did
-    // nothing on both platforms: `flock` was not declared in libsystem
-    // either until this change.
-    @cfg(target_os = "macos")
-    {
-        return unsafe { core.sys.darwin.libsystem.flock(fd as Int32, op as Int32) as Int };
-    }
-
-    @cfg(target_os = "linux")
-    {
-        // `flock(2)`. Syscall number differs per arch, like the
-        // `sched_yield` pair in core/runtime/thread.vr.
-        @cfg(target_arch = "x86_64")
-        {
-            return unsafe { core.sys.linux.syscall.syscall_raw(73, fd, op, 0, 0, 0, 0) };
-        }
-        @cfg(target_arch = "aarch64")
-        {
-            return unsafe { core.sys.linux.syscall.syscall_raw(32, fd, op, 0, 0, 0, 0) };
-        }
-    }
-    @cfg(target_os = "windows")
-    {
-        // Windows: emulate via LockFileEx / UnlockFileEx — not implemented yet
-        // in this layer; Windows callers should rely on directory-based
-        // lock conventions instead.
-        return 0;
-    }
+    fn drop(&mut self) { self.release_lock(); }
 }
 
 // =============================================================================
@@ -333,7 +240,7 @@ implement SharedFd {
         SharedFd { inner: self.inner.clone() }
     }
 
-    public fn as_raw(&self) -> Int { self.inner.borrow().as_raw() }
+    public fn as_raw(&self) -> Int { self.inner.as_raw() }
 
     /// True iff this is the only owner. Useful for last-writer optimisations.
     public fn is_unique(&self) -> Bool { self.inner.strong_count() == 1 }

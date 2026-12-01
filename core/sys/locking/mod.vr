@@ -31,7 +31,7 @@ module core.sys.locking;
 // =============================================================================
 
 mount core.sys.common;
-mount core.sys.common.{FileDesc, OSError, FcntlLockKind, Shared as SharedKind, Exclusive as ExclusiveKind, try_lock_region, unlock_region};
+mount core.sys.common.{FileDesc, OSError, FcntlLockKind, try_lock_region, unlock_region};
 mount core.base.maybe.Maybe;
 mount core.base.result.Result;
 
@@ -197,8 +197,8 @@ public fn try_lock(
     kind: FileLockKind,
 ) -> Result<LockHandle, LockError> {
     let backend_kind: FcntlLockKind = match kind {
-        Shared    => SharedKind,
-        Exclusive => ExclusiveKind,
+        FileLockKind.Shared    => FcntlLockKind.Shared,
+        FileLockKind.Exclusive => FcntlLockKind.Exclusive,
     };
     // try_lock_region treats `len == 0` as "to EOF". Our
     // LockRegion carries that intent as `length == -1`.
@@ -241,7 +241,7 @@ public fn try_lock_byte_exclusive(
     fd: FileDesc,
     offset: Int,
 ) -> Result<LockHandle, LockError> {
-    try_lock(fd, LockRegion.byte(offset), Exclusive)
+    try_lock(fd, LockRegion.byte(offset), FileLockKind.Exclusive)
 }
 
 /// Convenience: acquire a shared lock on a single byte. SQLite's
@@ -250,5 +250,58 @@ public fn try_lock_byte_shared(
     fd: FileDesc,
     offset: Int,
 ) -> Result<LockHandle, LockError> {
-    try_lock(fd, LockRegion.byte(offset), Shared)
+    try_lock(fd, LockRegion.byte(offset), FileLockKind.Shared)
+}
+
+/// Change a whole-file lock attached to this open descriptor. A nonblocking
+/// conflict returns false. Other operating-system failures retain their code.
+@cfg(any(target_os = "linux", target_os = "macos"))
+public(in core) fn whole_file_lock(fd: FileDesc, mode: FcntlLockKind, blocking: Bool) -> Result<Bool, OSError> {
+    let operation = match mode {
+        FcntlLockKind.Shared => 1,
+        FcntlLockKind.Exclusive => 2,
+        FcntlLockKind.Unlock => 8,
+    };
+    let flags = if blocking { operation } else { operation | 4 };
+    loop {
+        let code = whole_file_lock_errno(fd, flags);
+        if code == 0 { return Result.Ok(true); }
+        let error = OSError.from_code(code);
+        if error.interrupted() { continue; }
+        if !blocking && error.would_block() { return Result.Ok(false); }
+        return Result.Err(error);
+    }
+}
+
+@cfg(target_os = "macos")
+fn whole_file_lock_errno(fd: FileDesc, flags: Int) -> Int {
+    let status = unsafe { core.sys.darwin.libsystem.flock(fd.as_raw() as Int32, flags as Int32) };
+    if status < 0 { core.sys.darwin.libsystem.errno() } else { 0 }
+}
+
+@cfg(target_os = "linux")
+fn whole_file_lock_errno(fd: FileDesc, flags: Int) -> Int {
+    let status = unsafe { core.sys.linux.syscall.syscall_raw(core.sys.linux.arch.SYS_FLOCK, fd.as_raw(), flags, 0, 0, 0, 0) };
+    if status < 0 { -status } else { 0 }
+}
+
+@cfg(target_os = "windows")
+public(in core) fn whole_file_lock(fd: FileDesc, mode: FcntlLockKind, blocking: Bool) -> Result<Bool, OSError> {
+    let handle = core.sys.windows.ntdll.Handle(fd.as_raw());
+    let mut offset = core.sys.windows.kernel32.Overlapped.new();
+    let span: UInt32 = 0xFFFFFFFF as UInt32;
+    let ok = match mode {
+        FcntlLockKind.Unlock => unsafe {
+            core.sys.windows.kernel32.UnlockFileEx(handle, 0 as UInt32, span, span, &mut offset)
+        },
+        _ => {
+            let mut flags: UInt32 = if blocking { 0 as UInt32 } else { core.sys.windows.kernel32.LOCKFILE_FAIL_IMMEDIATELY };
+            if mode is FcntlLockKind.Exclusive { flags = flags | core.sys.windows.kernel32.LOCKFILE_EXCLUSIVE_LOCK; }
+            unsafe { core.sys.windows.kernel32.LockFileEx(handle, flags, 0 as UInt32, span, span, &mut offset) }
+        },
+    };
+    if ok != 0 { return Result.Ok(true); }
+    let code = core.sys.windows.kernel32.GetLastError();
+    if !blocking && code == core.sys.windows.winerror.ERROR_LOCK_VIOLATION { return Result.Ok(false); }
+    Result.Err(OSError.from_code(code as Int))
 }
