@@ -38,3 +38,4 @@ base/primitives.vr Hash@Int.hash Hash@Int.hash_value PartialEq@Int.eq Int.rotate
 intrinsics/bitwise.vr rotl shl ashr lshr
 runtime/pool.vr ThreadPool ThreadPool.global_dispatch __pool_global_dispatch_raw
 intrinsics/runtime/time.vr monotonic_nanos sleep_ns
+async/executor.vr register_protocol_await protocol_await_waker service_protocol_await ready_queue_size take_ready_task

@@ -26945,6 +26945,18 @@ impl VbcCodegen {
         };
         let noop_id = resolve("core.async.waker.noop_waker", "noop_waker")?;
         let context_id = resolve("core.async.waker.Context.from_waker", "Context.from_waker")?;
+        // The waker-only standard library also works in a standalone VM.
+        // Only the canonical executor declarations can install an active driver.
+        let executor = self.ctx.lookup_function_in_scope("core.async.executor.register_protocol_await")
+            .map(|info| (info.id.0, info.return_type.clone()))
+            .map(|(register, signal_type)| -> CodegenResult<_> {
+                let waker = resolve("core.async.executor.protocol_await_waker", "core.async.executor.protocol_await_waker")?;
+                let service = resolve("core.async.executor.service_protocol_await", "core.async.executor.service_protocol_await")?;
+                let signal_type = signal_type.or_internal("protocol await notification type missing")?;
+                let waker_type = self.ctx.lookup_function_in_scope("core.async.executor.protocol_await_waker")
+                    .and_then(|info| info.return_type.clone()).or_internal("protocol await waker type missing")?;
+                Ok((register, waker, service, signal_type, waker_type))
+            }).transpose()?;
         let result = self.ctx.alloc_temp();
         let waker = self.ctx.alloc_temp();
         let context = self.ctx.alloc_temp();
@@ -26953,11 +26965,17 @@ impl VbcCodegen {
         let args = self.ctx.registers.reserve(2);
         let cx_arg = Reg(args.0 + 1);
 
-        self.ctx.emit(Instruction::Call {
-            dst: waker,
-            func_id: noop_id,
-            args: RegRange::new(args, 0),
-        });
+        let notification = if let Some((register, make_waker, service, signal_type, waker_type)) = executor {
+            let signal = self.ctx.alloc_temp();
+            let argument = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::Call { dst: signal, func_id: register, args: RegRange::new(args, 0) });
+            self.ctx.emit(Instruction::RefObj { dst: argument, src: signal });
+            self.ctx.emit(Instruction::Call { dst: waker, func_id: make_waker, args: RegRange::new(argument, 1) });
+            Some((signal, argument, service, signal_type, waker_type))
+        } else {
+            self.ctx.emit(Instruction::Call { dst: waker, func_id: noop_id, args: RegRange::new(args, 0) });
+            None
+        };
         self.ctx.emit(Instruction::RefObj {
             dst: args,
             src: waker,
@@ -26994,12 +27012,25 @@ impl VbcCodegen {
             });
         self.assert_poll_pending(polled, ready, poll.pending_tag);
         self.ctx.emit(Instruction::DropRef { src: polled });
+        let wait_label = self.ctx.new_label("await_notification");
+        self.ctx.define_label(&wait_label);
         self.ctx.emit(Instruction::AsyncYield);
+        if let Some((_, argument, service, _, _)) = &notification {
+            self.ctx.emit(Instruction::Call { dst: ready, func_id: *service, args: RegRange::new(*argument, 1) });
+            self.ctx.emit_backward_jump(&wait_label, |offset| Instruction::JmpNot { cond: ready, offset })?;
+        }
         self.ctx
             .emit_backward_jump(&poll_label, |offset| Instruction::Jmp { offset })?;
         self.ctx.define_label(&ready_label);
         self.take_poll_output(polled, result, ready);
         if owned { self.ctx.emit(Instruction::DropTyped { src: future, type_ref: poll.future_type.clone() }); }
+
+        if let Some((signal, argument, _, signal_type, waker_type)) = notification {
+            self.ctx.emit(Instruction::DropTyped { src: waker, type_ref: waker_type });
+            self.ctx.emit(Instruction::DropTyped { src: signal, type_ref: signal_type });
+            self.ctx.free_temp(argument);
+            self.ctx.free_temp(signal);
+        }
 
         for reg in [future, waker, context, polled, ready, args, cx_arg] {
             self.ctx.free_temp(reg);

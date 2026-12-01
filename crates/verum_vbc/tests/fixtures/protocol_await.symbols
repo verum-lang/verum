@@ -1,0 +1,5 @@
+async/task.vr ChildControl ChildPhase ChildControl.new ChildControl.stopping ChildControl.claim_success ChildControl.claim_error ChildControl.record_failure Task<T>.new_observed spawn active_runtime
+sync/mutex.vr Mutex<T>.lock_recover
+async/executor.vr AsyncRuntime.submit
+runtime/thread.vr mount:Duration mount:PlatformThread
+collections/map.vr Map<K,V>.lookup_key_index Map<K,V>.remove_value_at

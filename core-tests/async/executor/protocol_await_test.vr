@@ -1,0 +1,96 @@
+mount core.async.executor.{AsyncRuntime, current_runtime};
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.task.{JoinError, JoinHandle};
+mount core.async.waker.{Context, noop_waker};
+mount core.sync.Send;
+mount core.intrinsics.runtime.time.monotonic_nanos;
+
+type WakeOnce is { waiting: Bool, timer: Bool };
+implement Send for WakeOnce {}
+
+implement Future for WakeOnce {
+    type Output = Int;
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if self.waiting { return Poll.Ready(73); }
+        self.waiting = true;
+        if self.timer {
+            let runtime = current_runtime().unwrap();
+            let deadline: UInt64 = monotonic_nanos() + (4_000_000 as UInt64);
+            runtime.register_timer(deadline, cx.waker().clone());
+        } else {
+            cx.waker().wake_by_ref();
+        }
+        Poll.Pending
+    }
+}
+
+type AwaitChild is { advance_first: Bool, timer: Bool };
+implement Send for AwaitChild {}
+
+implement Future for AwaitChild {
+    type Output = Int;
+
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        let mut child = core.async.task.spawn(WakeOnce { waiting: false, timer: self.timer });
+        if self.advance_first { current_runtime().unwrap().run_until_idle(); }
+        let result: Result<Int, JoinError> = async { child.await };
+        match result { Result.Ok(value) => Poll.Ready(value), _ => panic("child failed") }
+    }
+}
+
+fn nested_await(advance_first: Bool, timer: Bool) -> Int {
+    let runtime = AsyncRuntime.new();
+    let mut parent = runtime.spawn(AwaitChild { advance_first, timer });
+    runtime.run_until_idle();
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    match parent.poll(&mut cx) {
+        Poll.Ready(Result.Ok(value)) => value,
+        _ => panic("parent failed to observe its child"),
+    }
+}
+
+@test
+fn test_waiting_join_handle_runs_and_observes_woken_child() { assert_eq(nested_await(false, false), 73); }
+
+@test
+fn test_join_handle_with_ready_child_retains_result() { assert_eq(nested_await(true, false), 73); }
+
+type AwaitSibling is { task: JoinHandle<Int> };
+implement Send for AwaitSibling {}
+
+implement Future for AwaitSibling {
+    type Output = Int;
+
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        let result: Result<Int, JoinError> = async { self.task.await };
+        match result { Result.Ok(value) => Poll.Ready(value), _ => panic("sibling failed") }
+    }
+}
+
+fn queued_sibling(runtime: &AsyncRuntime) -> JoinHandle<Int> {
+    let task = runtime.spawn(WakeOnce { waiting: false, timer: false });
+    runtime.spawn(AwaitSibling { task })
+}
+
+@test
+fn test_waiting_task_can_reach_an_already_queued_sibling() {
+    let runtime = AsyncRuntime.new();
+    let mut sibling: JoinHandle<Int> = queued_sibling(&runtime);
+    runtime.run_until_idle();
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    assert(sibling.poll(&mut cx) is Poll.Ready(Result.Ok(73)));
+}
+
+@test
+fn test_standalone_future_still_repolls_after_yield() {
+    let mut future = WakeOnce { waiting: false, timer: false };
+    let value: Int = async { future.await };
+    assert_eq(value, 73);
+}
+
+@test
+fn test_waiting_join_handle_observes_timer_wake() { assert_eq(nested_await(false, true), 73); }
