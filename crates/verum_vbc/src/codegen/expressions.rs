@@ -36339,7 +36339,11 @@ impl VbcCodegen {
         let stored = info.intrinsic.stored_value_operand();
         for (index, arg) in args.iter().enumerate() {
             let start = self.ctx.instructions.len();
+            let enum_code = info.intrinsic.enum_code_operand(index);
             let Some(value) = self.compile_expr(arg)? else {
+                if let Some(owner) = enum_code {
+                    return Err(CodegenError::unsupported_expr(format!("expected {owner} or an integer operation code")));
+                }
                 if stored == Some(index) {
                     return Err(CodegenError::unsupported_expr("a stored intrinsic operand must produce a value"));
                 }
@@ -36348,11 +36352,36 @@ impl VbcCodegen {
             let received = if stored == Some(index) {
                 let declared = self.copy_source_type(arg, value, start, self.ctx.instructions.len());
                 self.receive_owned_place(arg, value, declared.as_ref(), ResultDemand::Used)?
+            } else if let Some(owner) = enum_code {
+                self.compile_enum_code_operand(arg, value, start, owner)?
             } else { value };
             if received != value { self.ctx.free_temp(value); }
             registers.push(received);
         }
         Ok(registers)
+    }
+
+    fn compile_enum_code_operand(
+        &mut self, arg: &Expr, value: Reg, start: usize, owner: &str,
+    ) -> CodegenResult<Reg> {
+        use crate::types::{TypeKind, TypeRef, VariantKind};
+        let declared = self.copy_source_type(arg, value, start, self.ctx.instructions.len())
+            .and_then(|ty| self.expand_declared_alias(ty));
+        if let Some(TypeRef::Concrete(id)) = declared {
+            if id.is_integer() {
+                return Ok(value);
+            }
+            if self.type_by_id(id).is_some_and(|ty| {
+                ty.kind == TypeKind::Sum
+                    && self.type_declaration_identity(ty).as_deref() == Some(owner)
+                    && ty.variants.iter().all(|variant| variant.kind == VariantKind::Unit)
+            }) {
+                let code = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::GetTag { dst: code, variant: value });
+                return Ok(code);
+            }
+        }
+        Err(CodegenError::unsupported_expr(format!("expected {owner} or an integer operation code")))
     }
 
     /// Leaf identifier of a possibly-qualified call name — both
