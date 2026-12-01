@@ -1,0 +1,64 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: cli, sat, logic, ownership
+
+module public_boolean_solver;
+mount core.cli.sat.{BoolFormula, EvalResult, SatResult, var, lit_true, lit_false, not_, iff, imply_,
+    evaluate, collect_vars, solve, is_sat, is_unsat, is_valid, find_model, render_assignment};
+
+fn probe_equivalence() -> Int {
+    let formula = iff(var("p"), var("q"));
+    let mut assignment: Map<Text, Bool> = Map.new();
+    if !(evaluate(&formula, &assignment) is EvalResult.Unknown) { return 0; }
+    assignment.insert("p", true);
+    if !(evaluate(&formula, &assignment) is EvalResult.Unknown) { return 0; }
+    assignment.insert("q", true);
+    if !(evaluate(&formula, &assignment) is EvalResult.Definite(true)) { return 0; }
+    assignment.insert("q", false);
+    if !(evaluate(&formula, &assignment) is EvalResult.Definite(false)) { return 0; }
+    assignment.insert("p", false);
+    if evaluate(&formula, &assignment) is EvalResult.Definite(true) { 1 } else { 0 }
+}
+
+fn probe_validity() -> Int {
+    let same = iff(var("p"), var("p"));
+    let opposite = iff(var("p"), not_(var("p")));
+    let conditional = imply_(var("a"), var("b"));
+    if !is_valid(&same) || !is_sat(&same) { return 0; }
+    if !is_unsat(&opposite) || is_valid(&opposite) || !(solve(&opposite) is SatResult.Unsat) { return 0; }
+    if !is_sat(&conditional) || is_valid(&conditional) { return 0; }
+    if is_valid(&lit_true()) && !is_valid(&lit_false()) { 1 } else { 0 }
+}
+
+fn probe_model() -> Int {
+    let formula = iff(var("x"), not_(var("y")));
+    let names = collect_vars(&formula);
+    if names.len() != 2 || names[0] != "x" || names[1] != "y" { return 0; }
+    match find_model(&formula) {
+        Maybe.Some(assignment) => {
+            if evaluate(&formula, &assignment) is EvalResult.Definite(true) { 1 } else { 0 }
+        },
+        Maybe.None => 0,
+    }
+}
+
+fn probe_nested() -> Int {
+    let f = iff(iff(var("a"), var("b")), iff(var("b"), var("a")));
+    if collect_vars(&f).len() == 2 && is_valid(&f) { 1 } else { 0 }
+}
+
+fn probe_rendered_model() -> Int {
+    let mut assignment: Map<Text, Bool> = Map.new();
+    if render_assignment(&assignment) != "{  }" { return 0; }
+    assignment.insert("--fast", false);
+    if render_assignment(&assignment) != "{ ¬--fast }" { return 0; }
+    assignment.insert("--fast", true);
+    if render_assignment(&assignment) == "{ --fast }" { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_equivalence() == 1 && probe_validity() == 1 && probe_model() == 1
+        && probe_nested() == 1 && probe_rendered_model() == 1 { 0 } else { 1 }
+}

@@ -1,0 +1,10 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E310
+// @tags: cli, sat, ownership
+module borrowed_boolean_tree;
+mount core.cli.sat.BoolFormula;
+
+fn take_formula(borrowed: &Heap<BoolFormula>) -> BoolFormula {
+    **borrowed
+}
