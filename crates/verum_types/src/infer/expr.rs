@@ -1819,6 +1819,14 @@ impl TypeChecker {
         if !prefix.iter().all(|part| matches!(part, verum_ast::PathSegment::Name(_))) {
             return Ok(None);
         }
+        // A public re-export still denotes its declaring record. Look up the
+        // whole path before interpreting a module namespace as a sum owner.
+        let owner_scope = verum_modules::ModulePath::from_str(self.current_module_path.as_str());
+        let qualified: Text = verum_modules::imports::path_to_module_path_resolved(path, &owner_scope)
+            .to_string().into();
+        if let Some((_, Some(_))) = self.qualified_source_declaration(&qualified, span)? {
+            return Ok(None);
+        }
         let parent = Path::new(prefix.iter().cloned().collect(), span);
         Ok(Some((self.path_to_string(&parent), variant.name.clone())))
     }

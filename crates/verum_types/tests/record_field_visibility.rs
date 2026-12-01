@@ -95,6 +95,13 @@ fn check(consumer: &str, input: Input, reverse: bool, local: bool) -> (TypeCheck
 }
 
 fn check_in_module(owner: &str, consumer: &str, input: Input, reverse: bool, local: bool) -> (TypeChecker, List<Text>) {
+    check_with_facades(owner, consumer, input, reverse, local, &[])
+}
+
+fn check_with_facades(
+    owner: &str, consumer: &str, input: Input, reverse: bool, local: bool,
+    facades: &[(&str, &str)],
+) -> (TypeChecker, List<Text>) {
     let mut checker = match input {
         Input::Source => TypeChecker::new(),
         Input::Metadata { eager } => {
@@ -109,7 +116,9 @@ fn check_in_module(owner: &str, consumer: &str, input: Input, reverse: bool, loc
     checker.register_primitives();
     checker.set_current_module_path(owner);
     let mut registry = ModuleRegistry::new();
-    let mut declarations = [(OWNERS[0], ALPHA), (OWNERS[1], BETA)];
+    let mut declarations = List::from_iter([(OWNERS[0], ALPHA), (OWNERS[1], BETA)]);
+    declarations.extend(facades.iter().copied());
+    let consumer_id = declarations.len() as u32;
     if reverse {
         declarations.reverse();
     }
@@ -130,15 +139,15 @@ fn check_in_module(owner: &str, consumer: &str, input: Input, reverse: bool, loc
         registry.register(info);
     }
     let ast = FastParser::new()
-        .parse_module_str(consumer, FileId::new(2))
+        .parse_module_str(consumer, FileId::new(consumer_id))
         .expect("consumer grammar");
-    let id = ModuleId::new(2);
+    let id = ModuleId::new(consumer_id);
     let path = ModulePath::from_str(owner);
     let mut info = ModuleInfo::new(
         id,
         path.clone(),
         ast.clone(),
-        FileId::new(2),
+        FileId::new(consumer_id),
         consumer.into(),
     );
     info.exports = extract_exports_from_module(&ast, id, &path).expect("consumer exports");
@@ -540,6 +549,42 @@ fn a_structural_annotation_preserves_public_record_fields() {
                 errors.is_empty(),
                 "{input:?}: public structural view: {errors:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn a_qualified_reexport_constructs_the_declaring_record() {
+    let facades = [
+        ("core.packets", "public mount core.field_beta.Packet;"),
+        ("core.routed", "public mount core.packets.Packet as Envelope;"),
+    ];
+    for reverse in [false, true] {
+        for path in ["core.packets.Packet", "core.routed.Envelope"] {
+            let good = format!("fn read() -> Bool {{ let p = {path} {{ body: true, beta_only: 7 }}; p.body }}");
+            let (_, errors) = check_with_facades("consumer", &good, Input::Source, reverse, false, &facades);
+            assert!(errors.is_empty(), "{path}: {errors:?}");
+            let wrong = format!("fn read() -> Bool {{ let p = {path} {{ body: 99, beta_only: 7 }}; p.body }}");
+            let (_, errors) = check_with_facades("consumer", &wrong, Input::Source, reverse, false, &facades);
+            assert!(!errors.is_empty(), "{path} accepted an Int for Bool");
+        }
+    }
+}
+
+#[test]
+fn reexporting_a_record_preserves_private_fields_and_mounts() {
+    let facades = [
+        ("core.locked", "public mount core.field_alpha.Packet;"),
+        ("core.hidden", "mount core.field_beta.Packet;"),
+    ];
+    let private = "fn wrong() -> core.field_alpha.Packet { core.locked.Packet { body: 1, alpha_only: 2 } }";
+    for reverse in [false, true] {
+        let (_, errors) = check_with_facades("consumer", private, Input::Source, reverse, false, &facades);
+        assert!(errors.iter().any(|e| e.contains("body") && e.contains("private")), "{errors:?}");
+        for bad in ["core.hidden.Packet", "core.locked.Unknown"] {
+            let client = format!("fn wrong() -> Bool {{ let p = {bad} {{ body: true, beta_only: 2 }}; p.body }}");
+            let (_, errors) = check_with_facades("consumer", &client, Input::Source, reverse, false, &facades);
+            assert!(!errors.is_empty(), "{bad} became publicly constructible");
         }
     }
 }
