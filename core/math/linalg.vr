@@ -599,13 +599,16 @@ implement<T: StarRing> Matrix<T> {
     // structure, density matrices, inner-product adjointness are all
     // stated through it. Coincides with `transpose` on real carriers.
     public fn adjoint(&self) -> Matrix<T> {
-        let mut result = Matrix.zeros(self.cols, self.rows);
-        for i in 0..self.rows {
+        let mut data: List<T> = List.with_capacity(self.data.len());
+        if self.rows != 0 {
             for j in 0..self.cols {
-                result.set(j, i, self.get(i, j).conj());
+                for i in 0..self.rows {
+                    let value = self.data[self.offset(i, j)];
+                    data.push(value.conj());
+                }
             }
         }
-        result
+        Matrix.from_data(data, self.cols, self.rows)
     }
 }
 

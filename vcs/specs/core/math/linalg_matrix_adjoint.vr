@@ -1,0 +1,35 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+
+module linalg_matrix_adjoint;
+mount core.math.linalg.Matrix;
+mount core.math.complex.Complex;
+
+fn probe_shape_and_order() -> Int {
+    let m: Matrix<Int> = Matrix.from_data([1, 2, 3, 4, 5, 6], 2, 3);
+    let a = m.adjoint();
+    assert(a.rows() == 3 && a.cols() == 2);
+    assert(a.get(0, 0) == 1 && a.get(0, 1) == 4 && a.get(2, 0) == 3 && a.get(2, 1) == 6);
+    let restored = a.adjoint();
+    assert(restored.get(1, 1) == 5 && restored.get(0, 1) == 2);
+    let empty: Matrix<Int> = Matrix.from_data([], 0, 2147483647);
+    let result = empty.adjoint();
+    assert(result.rows() == 2147483647 && result.cols() == 0);
+    1
+}
+
+fn probe_complex_adjoint() -> Int {
+    let x = Complex.new(2.0, -3.0);
+    let y = Complex.new(-5.0, 4.0);
+    let m: Matrix<Complex<Float>> = Matrix.from_data([x, y], 1, 2);
+    let a = m.adjoint();
+    assert(a.rows() == 2 && a.cols() == 1);
+    assert(a.get(0, 0) == Complex.new(2.0, 3.0));
+    assert(a.get(1, 0) == Complex.new(-5.0, -4.0));
+    let restored = a.adjoint();
+    assert(restored.get(0, 1) == Complex.new(-5.0, 4.0));
+    1
+}
+
+fn main() { assert(probe_shape_and_order() == 1 && probe_complex_adjoint() == 1); }
