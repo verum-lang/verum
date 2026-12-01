@@ -1,0 +1,30 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @description: A shortest-path result cannot return a vertex key borrowing local data.
+
+module case.borrowed_vertex_escape;
+mount core.math.graph.{Graph, dijkstra};
+mount core.base.protocols.{Clone, Eq, PartialEq, Hash, Hasher};
+
+type Key is { token: &Int };
+
+implement Clone for Key {
+    fn clone(&self) -> Key { Key { token: self.token } }
+}
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Key) -> Bool { *self.token == *other.token }
+}
+
+implement Eq for Key {}
+
+implement Hash for Key {
+    fn hash(&self, hasher: &mut Hasher) { hasher.write_int(*self.token); }
+}
+
+fn leak<G: Graph<Key, Int>>(graph: &G) -> Map<Key, Int> {
+    let local = 7;
+    dijkstra<Key, Int, G>(graph, Key { token: &local })
+}

@@ -858,20 +858,30 @@ impl TypeChecker {
             !self.carries_stored_loan(&ty) || self.observed_known_owned_payload(value))
     }
 
-    /// A bound method that consumes its only input cannot lend its local
-    /// receiver slot. The result may retain every loan already in that input.
+    /// Consuming a rigid parameter cannot lend the slot that held it. A method
+    /// accepting additional values of that same parameter may return payload
+    /// loans from any of them, including the receiver, in any combination.
     pub(super) fn observe_consumed_parameter_result(
-        &mut self, span: verum_ast::Span, receiver: &Expr, result: &Type,
+        &mut self, span: verum_ast::Span, receiver: &Expr, args: &[Expr], result: &Type,
     ) -> bool {
         let Some(Type::Var(parameter)) = self.observed_operand_type(receiver) else { return false; };
+        let Some(Type::Function { params, contexts, .. }) = self.type_registry.lookup_call_target(span) else {
+            return false;
+        };
         if !self.unifier.is_rigid(parameter) || !self.carries_stored_loan(result)
+            || contexts.as_ref().is_some_and(|contexts| !contexts.is_empty()) || params.len() != args.len()
             || !self.observed_known_owned_payload(receiver)
-            || !matches!(self.type_registry.lookup_call_target(span),
-                Some(Type::Function { params, contexts, .. }) if params.is_empty()
-                    && contexts.as_ref().is_none_or(|contexts| contexts.is_empty()))
+            || !params.iter().all(|ty| self.unifier.apply(ty) == Type::Var(parameter))
         { return false; }
         let mut origins = List::new();
         self.collect_evaluated_operand_origins(receiver, &mut origins);
+        for argument in args {
+            if self.observed_operand_type(argument) != Some(Type::Var(parameter))
+                || self.deref_adjustments.contains_key(&argument.span)
+                || !self.observed_known_owned_payload(argument)
+            { return false; }
+            self.collect_evaluated_operand_origins(argument, &mut origins);
+        }
         self.record_owned_value_origins(span, Some(origins), true);
         true
     }

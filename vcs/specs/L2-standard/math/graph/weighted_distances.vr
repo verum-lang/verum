@@ -1,0 +1,46 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @description: Dijkstra sums path weights over parallel edges, cycles and disconnected vertices.
+
+module case.weighted_distances;
+mount core.collections.adjacency_list.AdjacencyList;
+mount core.math.graph.dijkstra;
+
+fn weighted_paths() {
+    let source = 10;
+    let mid = 20;
+    let target = 30;
+    let later = 40;
+    let isolated = 50;
+    let mut graph: AdjacencyList<Int, Int> = AdjacencyList.empty();
+    graph.add_vertex(&isolated);
+    graph.add_edge(&source, &target, 20);
+    graph.add_edge(&source, &mid, 9);
+    graph.add_edge(&source, &mid, 4);
+    graph.add_edge(&mid, &target, 3);
+    graph.add_edge(&target, &mid, 1);
+    graph.add_edge(&target, &later, 0);
+    let distances = dijkstra<Int, Int, AdjacencyList<Int, Int>>(&graph, source);
+    assert_eq(distances.len(), 4);
+    assert_eq(distances.get(source), Maybe.Some(0));
+    assert_eq(distances.get(mid), Maybe.Some(4));
+    assert_eq(distances.get(target), Maybe.Some(7));
+    assert_eq(distances.get(later), Maybe.Some(7));
+    assert(distances.get(isolated).is_none());
+}
+
+fn unlisted_source() {
+    let mut graph: AdjacencyList<Int, Int> = AdjacencyList.empty();
+    let isolated = 1;
+    graph.add_vertex(&isolated);
+    let distances = dijkstra<Int, Int, AdjacencyList<Int, Int>>(&graph, 21);
+    assert_eq(distances.len(), 1);
+    assert_eq(distances.get(21), Maybe.Some(0));
+    assert(distances.get(isolated).is_none());
+}
+
+fn main() {
+    weighted_paths();
+    unlisted_source();
+}

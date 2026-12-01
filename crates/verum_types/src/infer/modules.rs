@@ -17194,10 +17194,10 @@ impl TypeChecker {
                 }
             }
             tc.type_registry.record_receiver_kind(span, kind);
-            let consumed_parameter = precise_origins.is_none() && args.is_empty()
+            let consumed_parameter = precise_origins.is_none()
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
                 && borrowed_deref_target.is_none()
-                && tc.observe_consumed_parameter_result(span, receiver, &result.ty);
+                && tc.observe_consumed_parameter_result(span, receiver, args, &result.ty);
             if !consumed_parameter {
                 tc.observe_call_result_origins(
                     span, &result.ty, args, parameters, None,

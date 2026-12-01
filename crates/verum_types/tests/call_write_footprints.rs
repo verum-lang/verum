@@ -901,6 +901,57 @@ fn dynamic_list_push_retains_the_inserted_value_in_its_canonical_owner() {
 }
 
 #[test]
+fn consuming_generic_operands_retains_loans_from_each_value() {
+    let list = list_with_push();
+    let choose = r#"
+        mount core.collections.list.List;
+        type Choose is protocol { fn choose(self, other: Self) -> Self; };
+        type Held is { value: &Int };
+        implement Choose for Held { fn choose(self, other: Held) -> Held { other } }
+        fn selected<T: Choose>(left: T, right: T) -> List<T> {
+            let mut out: List<T> = [];
+            out.push(left.choose(right));
+            out
+        }
+    "#;
+    for (caller, short) in [
+        ("fn keep(a: &Int, b: &Int) -> List<Held> { selected(Held {value:a}, Held {value:b}) }", None),
+        ("fn leak(b: &Int) -> List<Held> { let local=37; selected(Held {value:&local}, Held {value:b}) }", Some("local")),
+        ("fn leak(a: &Int) -> List<Held> { let local=41; selected(Held {value:a}, Held {value:&local}) }", Some("local")),
+    ] {
+        let errors = registered_errors([
+            ("core.collections.list", list.clone()),
+            ("consumer", format!("{choose} {caller}").into()),
+        ]);
+        if let Some(binding) = short {
+            assert!(errors.iter().any(|e| e.contains(binding) && e.contains("does not live long enough")), "{caller}: {errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{caller}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn consumed_method_inputs_must_own_their_values_and_cover_the_call_context() {
+    let list = list_with_push();
+    let imports = "mount core.collections.list.List;";
+    for (contract, body, expected) in [
+        ("type Pick is protocol { fn pick(self, other: &Self) -> Self; };",
+         "fn store<T: Pick>(a:T, b:T, mut out:List<T>)->List<T> { out.push(a.pick(&b)); out }", "cannot establish the lifetime"),
+        ("type Pick is protocol { fn pick(self, other: &Int) -> Self; };",
+         "fn store<T: Pick>(a:T, mut out:List<T>)->List<T> { let local=7; out.push(a.pick(&local)); out }", "`local` does not live long enough"),
+        ("context protocol Source { fn number() -> &Int; } type Pick is protocol { fn pick(self, other: Self) -> Self using [Source]; };",
+         "fn store<T: Pick>(a:T, b:T, mut out:List<T>)->List<T> using [Source] { out.push(a.pick(b)); out }", "cannot establish the lifetime"),
+    ] {
+        let errors = registered_errors([
+            ("core.collections.list", list.clone()),
+            ("consumer", format!("{imports} {contract} {body}").into()),
+        ]);
+        assert!(errors.iter().any(|e| e.contains(expected)), "{body}: {errors:?}");
+    }
+}
+
+#[test]
 fn moving_a_pattern_payload_preserves_its_known_origins() {
     let list = list_with_push();
     let maybe = declaration(include_str!("../../../core/base/maybe.vr"), "Maybe");
