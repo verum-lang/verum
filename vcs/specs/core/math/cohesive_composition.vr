@@ -1,0 +1,61 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, cohesive, composition
+
+module cohesive_composition;
+mount core.math.cohesive.{
+    composed_apply, make_shape_modality, make_flat_modality, make_sharp_modality,
+    make_adjunction, adjunction_triangle_left, adjunction_triangle_right,
+};
+mount core.math.examples.PointSimplicialSet;
+
+static mut call_order: Int = 0;
+
+fn first(x: &Int) -> Int {
+    unsafe { call_order = call_order * 10 + 1; }
+    *x + 4
+}
+
+fn second(x: &Int) -> Int {
+    unsafe { call_order = call_order * 10 + 2; }
+    *x * 3
+}
+
+fn unit_map(x: &Int) -> Int { *x }
+fn increment(x: &Int) -> Int { *x + 1 }
+fn decrement(x: &Int) -> Int { *x - 1 }
+
+fn probe_shape() -> Int {
+    let m = make_shape_modality<PointSimplicialSet>(second, first, unit_map);
+    unsafe { call_order = 0; }
+    let input = 5;
+    let output = composed_apply(&m, &input);
+    if output == 27 && input == 5 && unsafe { call_order } == 12 { 1 } else { 0 }
+}
+
+fn probe_flat_and_sharp() -> Int {
+    let flat = make_flat_modality<PointSimplicialSet>(first, second, unit_map);
+    let sharp = make_sharp_modality<PointSimplicialSet>(second, first, unit_map);
+    let input = 2;
+    unsafe { call_order = 0; }
+    let flat_value = composed_apply(&flat, &input);
+    let sharp_value = composed_apply(&sharp, &flat_value);
+    if flat_value == 10 && sharp_value == 42 && unsafe { call_order } == 2112 { 1 } else { 0 }
+}
+
+fn probe_adjunction() -> Int {
+    let input = 5;
+    let valid = make_adjunction(increment, decrement, unit_map, unit_map);
+    if !adjunction_triangle_left(&valid, &input) { return 0; }
+    if !adjunction_triangle_right(&valid, &input) { return 0; }
+    let shifted = make_adjunction(increment, decrement, unit_map, increment);
+    if adjunction_triangle_left(&shifted, &input) { return 0; }
+    if adjunction_triangle_right(&shifted, &input) { return 0; }
+    1
+}
+
+fn main() -> Int {
+    if probe_shape() == 1 && probe_flat_and_sharp() == 1 && probe_adjunction() == 1 { 0 } else { 1 }
+}

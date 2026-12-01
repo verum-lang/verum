@@ -118,8 +118,11 @@ public type ComposedModality<H: InfinityTopos> is {
 };
 
 /// Apply a ComposedModality to an object.
-public fn composed_apply(m: &ComposedModality, x: &Int) -> Int {
-    (m.outer_apply)((m.inner_apply)(x))
+public fn composed_apply<H: InfinityTopos>(m: &ComposedModality<H>, x: &Int) -> Int {
+    let inner = &m.inner_apply;
+    let outer = &m.outer_apply;
+    let intermediate = inner(x);
+    outer(&intermediate)
 }
 
 // =============================================================================
@@ -153,17 +156,20 @@ public type AdjunctionWitness is {
 /// The composition must equal the identity on F(c).
 @verify(formal)
 public fn adjunction_triangle_left(adj: &AdjunctionWitness, c: &Int) -> Bool {
+    let left_apply = &adj.left_apply;
+    let unit = &adj.unit;
+    let counit = &adj.counit;
     // Step 1: compute F(c) — the image of c under the left adjoint.
-    let fc = (adj.left_apply)(c);
+    let fc = left_apply(c);
     // Step 2: compute η_c — the unit at c (a morphism c → G(F(c)) in C).
-    let eta_c = (adj.unit)(c);
+    let eta_c = unit(c);
     // Step 3: apply F to η_c — yielding F(η_c) : F(c) → F(G(F(c))) in D.
     // Since η_c is represented as an object handle (the codomain G(F(c))),
     // F(η_c) is the image of that handle under the left adjoint.
-    let f_eta_c = (adj.left_apply)(&eta_c);
+    let f_eta_c = left_apply(&eta_c);
     // Step 4: apply the counit ε at F(c) — yielding ε_{F(c)} : F(G(F(c))) → F(c).
     // The counit acts on the handle f_eta_c (= F(G(F(c)))).
-    let epsilon_fc = (adj.counit)(&f_eta_c);
+    let epsilon_fc = counit(&f_eta_c);
     // Triangle identity: ε_{F(c)} ∘ F(η_c) = id_{F(c)}.
     // In our handle-level model, this means the composed handle equals fc.
     epsilon_fc == fc
@@ -177,14 +183,17 @@ public fn adjunction_triangle_left(adj: &AdjunctionWitness, c: &Int) -> Bool {
 /// The composition must equal the identity on G(d).
 @verify(formal)
 public fn adjunction_triangle_right(adj: &AdjunctionWitness, d: &Int) -> Bool {
+    let right_apply = &adj.right_apply;
+    let unit = &adj.unit;
+    let counit = &adj.counit;
     // Step 1: compute G(d) — the image of d under the right adjoint.
-    let gd = (adj.right_apply)(d);
+    let gd = right_apply(d);
     // Step 2: compute η_{G(d)} — the unit at G(d) (a morphism G(d) → G(F(G(d))) in C).
-    let eta_gd = (adj.unit)(&gd);
+    let eta_gd = unit(&gd);
     // Step 3: compute ε_d — the counit at d (a morphism F(G(d)) → d in D).
-    let epsilon_d = (adj.counit)(d);
+    let epsilon_d = counit(d);
     // Step 4: apply G to ε_d — yielding G(ε_d) : G(F(G(d))) → G(d).
-    let g_epsilon_d = (adj.right_apply)(&epsilon_d);
+    let g_epsilon_d = right_apply(&epsilon_d);
     // Triangle identity: G(ε_d) ∘ η_{G(d)} = id_{G(d)}.
     // In our handle-level model, the composed handle must equal gd.
     g_epsilon_d == gd
@@ -637,14 +646,16 @@ public fn verify_cohesive_axioms<H: InfinityTopos>(
     cs: &CohesiveToposData<H>,
     test_objects: &List<Int>,
 ) -> Bool {
+    let disc = &cs.disc;
+    let gamma = &cs.gamma;
     let mut all_pass = true;
 
     // ------------------------------------------------------------------
     // Axiom 1 (C2): Disc is fully faithful — Γ(Disc(s)) = s.
     // ------------------------------------------------------------------
     for s in test_objects {
-        let disc_s       = (cs.disc)(&s);
-        let gamma_disc_s = (cs.gamma)(&disc_s);
+        let disc_s       = disc(&s);
+        let gamma_disc_s = gamma(&disc_s);
         if gamma_disc_s != s {
             all_pass = false;
         }
@@ -654,8 +665,8 @@ public fn verify_cohesive_axioms<H: InfinityTopos>(
     // Axiom 2: Shape modality idempotency — ʃ(ʃ(x)) = ʃ(x).
     // ------------------------------------------------------------------
     for x in test_objects {
-        let sx  = composed_apply(cs.shape_mod, &x);
-        let ssx = composed_apply(cs.shape_mod, &sx);
+        let sx  = composed_apply(&cs.shape_mod, &x);
+        let ssx = composed_apply(&cs.shape_mod, &sx);
         if ssx != sx {
             all_pass = false;
         }
@@ -665,8 +676,8 @@ public fn verify_cohesive_axioms<H: InfinityTopos>(
     // Axiom 3: Flat modality idempotency — ♭(♭(x)) = ♭(x).
     // ------------------------------------------------------------------
     for x in test_objects {
-        let fx  = composed_apply(cs.flat_mod, &x);
-        let ffx = composed_apply(cs.flat_mod, &fx);
+        let fx  = composed_apply(&cs.flat_mod, &x);
+        let ffx = composed_apply(&cs.flat_mod, &fx);
         if ffx != fx {
             all_pass = false;
         }
@@ -676,8 +687,8 @@ public fn verify_cohesive_axioms<H: InfinityTopos>(
     // Axiom 4: Sharp modality idempotency — ♯(♯(x)) = ♯(x).
     // ------------------------------------------------------------------
     for x in test_objects {
-        let sharp_x  = composed_apply(cs.sharp_mod, &x);
-        let sharp_sx = composed_apply(cs.sharp_mod, &sharp_x);
+        let sharp_x  = composed_apply(&cs.sharp_mod, &x);
+        let sharp_sx = composed_apply(&cs.sharp_mod, &sharp_x);
         if sharp_sx != sharp_x {
             all_pass = false;
         }
