@@ -139,4 +139,15 @@ fn test_complex_int_field_independence() {
     assert_eq(b.im, 40);
 }
 
+@test
+fn test_complex_owned_and_borrowed_products_and_scale() {
+    let left = Complex<Int>.new(2, 3);
+    let right = Complex<Int>.new(4, 5);
+    let expected = Complex<Int>.new(-7, 22);
+    let factor = 3;
+    assert(left.product(&right) == expected);
+    assert(left.scale(&factor) == Complex<Int>.new(6, 9));
+    assert(left * right == expected);
+}
+
 fn main() {}
