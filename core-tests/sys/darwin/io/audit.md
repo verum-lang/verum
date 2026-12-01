@@ -1,14 +1,13 @@
 # `core.sys.darwin.io` — implementation audit
 
-## Status: **partial** (data-shape + errno-mapping surface complete; live kqueue deferred)
+## Status
 
-* DarwinIoDriverError 13-variant ADT + from_errno mapper +
-  is_retryable classifier pinned.
-* DarwinIoOpKind 9-variant exhausted.
-* DarwinIoToken / DarwinIoOp / DarwinIoCqe record construction pinned.
-* MAX_EVENTS=256 + DEFAULT_TIMEOUT_NS=1e9 invariants pinned.
-* Live `KqueueDriver.new` / `kevent` / `kevent64` flow deferred —
-  needs real kqueue + fd fixture.
+The Darwin readiness driver registers descriptors and timers with kqueue. The
+ordinary CLI regression `scripts/e2e/kqueue_readiness.py` supplies a real pipe,
+checks delivery of an opaque 64-bit token, checks both bounded and indefinite
+waits and verifies that a failed registration preserves the remaining changes.
+The generic completion interface also exposes operations that require actual
+I/O on readiness. A readiness notification alone cannot complete those operations.
 
 ## Action items landed
 
@@ -30,6 +29,4 @@
 
 | # | Defect / gap | Notes |
 |---|---|---|
-| 1 | Live `KqueueDriver.new` round-trip | Needs real kqueue fd. |
-| 2 | kevent / kevent64 submit + poll cycle | Needs paired fd fixture + event injection. |
 | 3 | Wake-event (EVFILT_USER with WAKE_IDENT=0x56524D57) round-trip | Needs cross-thread wake test. |

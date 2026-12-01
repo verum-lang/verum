@@ -1,0 +1,69 @@
+module kqueue_readiness;
+mount core.sys.darwin.io.{DarwinIoDriverError, DarwinIoToken, KqueueDriver};
+
+fn probe_ready_descriptor() -> Int {
+    let mut driver = match KqueueDriver.new() { Result.Ok(value) => value, Result.Err(_) => return 2 };
+    if driver.get_event(0).is_some() { return 3; }
+    let cookie: UInt64 = 0xfedcba9876543210_u64;
+    if driver.add_read_oneshot(0, DarwinIoToken(cookie)).is_err() { return 4; }
+    if !(driver.poll(1000) is Result.Ok(1)) { return 5; }
+    let event = match driver.get_event(0) { Maybe.Some(value) => value, Maybe.None => return 6 };
+    if event.token.0 != cookie || event.result <= 0 { return 7; }
+    if driver.get_event(-1).is_some() || driver.get_event(1).is_some() { return 8; }
+    if !(driver.poll_nowait() is Result.Ok(0)) || driver.get_event(0).is_some() { return 9; }
+    if driver.close().is_err() || driver.close().is_err() { return 10; }
+    if !(driver.poll_nowait() is Result.Err(DarwinIoDriverError.Closed)) { return 11; }
+    1
+}
+
+fn probe_timer_batch() -> Int {
+    let mut driver = match KqueueDriver.new() { Result.Ok(value) => value, Result.Err(_) => return 2 };
+    if driver.add_timer(101, 5, DarwinIoToken(41), true).is_err() { return 3; }
+    if driver.add_timer(102, 5, DarwinIoToken(73), true).is_err() { return 4; }
+    let mut mask = 0;
+    let mut delivered = 0;
+    while delivered < 2 {
+        let count = match driver.poll(1000) { Result.Ok(n) => n, Result.Err(_) => return 5 };
+        if count == 0 { return 6; }
+        for i in 0..count {
+            let event = match driver.get_event(i) { Maybe.Some(value) => value, Maybe.None => return 7 };
+            if event.result <= 0 { return 8; }
+            if event.token.0 == 41 { mask = mask | 1; }
+            if event.token.0 == 73 { mask = mask | 2; }
+            delivered += 1;
+        }
+    }
+    if delivered != 2 || mask != 3 || !(driver.poll_nowait() is Result.Ok(0)) { return 9; }
+    if driver.add_timer(103, 1, DarwinIoToken(127), true).is_err() { return 10; }
+    if !(driver.poll(-1) is Result.Ok(1)) { return 11; }
+    let last = match driver.get_event(0) { Maybe.Some(value) => value, Maybe.None => return 12 };
+    if last.token.0 != 127 { return 13; }
+    1
+}
+
+fn probe_failed_registration() -> Int {
+    let mut driver = match KqueueDriver.new() { Result.Ok(value) => value, _ => return 2 };
+    if driver.add_read_oneshot(0, DarwinIoToken(71)).is_err() { return 3; }
+    if driver.add_read_oneshot(-1, DarwinIoToken(72)).is_err() { return 4; }
+    if driver.add_timer(929, 1, DarwinIoToken(73), true).is_err() { return 5; }
+    if driver.poll(1000).is_ok() { return 6; }
+    let mut mask = 0;
+    let mut delivered = 0;
+    while delivered < 2 {
+        let count = match driver.poll(1000) { Result.Ok(n) => n, _ => return 7 };
+        if count <= 0 { return 8; }
+        for i in 0..count {
+            let event = match driver.get_event(i) { Maybe.Some(value) => value, _ => return 9 };
+            if event.token.0 == 71 { mask = mask | 1; }
+            if event.token.0 == 73 { mask = mask | 2; }
+            delivered += 1;
+        }
+    }
+    if delivered == 2 && mask == 3 { 1 } else { 10 }
+}
+
+fn main() {
+    assert(probe_ready_descriptor() == 1);
+    assert(probe_timer_batch() == 1);
+    assert(probe_failed_registration() == 1);
+}
