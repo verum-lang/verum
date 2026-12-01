@@ -1,34 +1,6 @@
-// =============================================================================
-// epistemic.vr — Epistemic Status, Claims, and Theory Sites
-// =============================================================================
-// Layer: Foundations (Mathematical Structures)
-//
-
-// Epistemic framework for formally-represented theories. A Theory
-// is represented as an ∞-category of Claims equipped with an
-// EpistemicFunctor (assigning epistemic status to each claim), a
-// Grothendieck topology (EpistemicTopology) capturing "joint
-// faithfulness" cover relations, and Kan-extension machinery for
-// propagating status across theory morphisms. Building block for
-// theory-interop consumers (see `core.theory_interop`).
-//
-
-// Key constructions:
-//  * EpistemicStatus — ordered variant type for proof strength
-//  * Claim / ClaimType — first-class mathematical statements
-//  * Theory — ∞-category of claims with epistemic functor
-//  * EpistemicTopology — GrothendieckTopology on theory_site with REAL
-//  joint-faithfulness checking
-//  * propagate_status — BFS status propagation over dependency graph
-//  * compute_kan_extension — comma-category construction for Left/Right Kan
-//  * compute_obstruction — counit deviation (soundness measure)
-//
-
-// See also:
-//  - core/math/infinity_topos.vr (InfinityTopos, GrothendieckTopology, Site)
-//  - core/math/infinity_category.vr (InfinityCategory, InfinityFunctor)
-//  - core/math/kan_extension.vr (InfLeftKanExtension, InfRightKanExtension)
-// =============================================================================
+// Finite dependency graphs of claims carry epistemic statuses. The graph
+// supports status propagation, finite cover checks, and pointwise status
+// aggregation over a selected set of claims.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -37,22 +9,6 @@
 )
 module core.math.epistemic;
 
-mount core.math.infinity_topos.{
-    GrothendieckTopology,
-    InfinityTopos,
-    Site,
-    InfPresheaf,
-    InfSheaf,
-    SheafInfinityTopos,
-};
-mount core.math.infinity_category.{
-    InfinityCategory,
-};
-mount core.math.kan_extension.{
-    InfLeftKanExtension,
-    InfRightKanExtension,
-    KanExtensionTriple,
-};
 mount core.base.ordering.{Ordering, Less, Equal, Greater};
 mount core.base.protocols.{Eq, Ord, PartialOrd};
 mount core.base.maybe.{Maybe, Some, None};
@@ -243,7 +199,7 @@ implement Claim {
 }
 
 // =============================================================================
-// 4. Theory — ∞-category of claims with epistemic functor
+// 4. Theory — a finite dependency graph of claims
 // =============================================================================
 
 /// A named graph of claims. Statement order defines the claim indices in a
@@ -276,6 +232,28 @@ implement Theory {
             i += 1;
         }
         Maybe.None
+    }
+
+    /// Every target claim must occur in a supplied status map at its own
+    /// rank or higher. Different maps may witness different claims.
+    public fn is_covered_by(&self, witnesses: &List<Map<Text, EpistemicStatus>>) -> Bool {
+        for id in &self.statements {
+            let required = match self.claim_store.get_key_value(id) {
+                Maybe.Some((_, claim)) => claim.status.rank(),
+                Maybe.None => return false,
+            };
+            let mut covered = false;
+            for source in witnesses {
+                if let Maybe.Some((_, status)) = source.get_key_value(id) {
+                    if status.rank() >= required {
+                        covered = true;
+                        break;
+                    }
+                }
+            }
+            if !covered { return false; }
+        }
+        true
     }
 
     /// Insert a claim once. Its position is stable for the lifetime of the graph.
@@ -346,288 +324,6 @@ implement Theory {
         }
         result
     }
-}
-
-// =============================================================================
-// 5. EpistemicTopology — Grothendieck topology on the theory site
-// =============================================================================
-//
-
-// Design: Joint Faithfulness
-// --------------------------
-// A cover family { f_i : T_i → T } is jointly faithful when:
-//
-
-//  for every pair of distinct claims a ≠ b ∈ T.statements there exists
-//  some i and some claim c ∈ T_i such that f_i maps c into the
-//  dependency neighbourhood of a or b in a way that distinguishes them.
-//
-
-// In the discrete-status model the morphisms f_i are represented as
-// id-to-status maps (`Map<Text, EpistemicStatus>`). The faithfulness
-// condition becomes: for every claim id `x` in the target theory, the
-// statuses supplied by at least one source theory agree with T's own
-// status for `x` (i.e. the cover "witnesses" the status of every claim).
-// A claim whose status is NOT witnessed by any source is a faithfulness
-// gap — if any gap exists the cover is NOT faithful.
-//
-
-// This is the non-trivial check that replaces the prior `true` stub.
-
-/// An entry in the cover family for `EpistemicTopology.is_covering`.
-/// Each `CoverMorphism` carries the source theory's claim-id→status map
-/// plus a sieve handle for Grothendieck axiom tracking.
-public type CoverMorphism is {
-    /// Opaque sieve identifier (used for Grothendieck axiom tracking).
-    sieve_handle: Int,
-    /// The status assignments provided by this source theory.
-    /// Maps claim id → the status the source theory assigns to that claim.
-    status_map:   Map<Text, EpistemicStatus>,
-};
-
-/// A Grothendieck topology on the theory ∞-site.
-///
-
-/// Objects are Claims (represented by Int handles in the generic
-/// `GrothendieckTopology` protocol; here we decode them via `Theory`).
-/// A sieve on a claim `c` is **covering** iff the status-maps in the
-/// sieve jointly witness every claim id in the target theory — i.e. the
-/// cover is jointly faithful (see design note above).
-public type EpistemicTopology is {
-    /// Handle to the underlying site (integer ID for runtime resolution).
-    site_handle: Int,
-    /// The ambient theory (needed to decode claim ids).
-    theory:      Theory,
-};
-
-implement EpistemicTopology {
-    /// Core joint-faithfulness check.
-    ///
-
-    /// `target_ids` is the list of claim ids in the target theory.
-    /// `cover` is the family of `CoverMorphism`s forming the sieve.
-    ///
-
-    /// Returns true iff for every claim id `x` in `target_ids` there exists
-    /// at least one `CoverMorphism` whose `status_map` contains `x`.
-    /// (If a morphism maps `x` but with a weaker status, we record a
-    ///  faithfulness gap and return false — the cover is not faithful.)
-    public fn jointly_faithful(
-        target_ids: &List<Text>,
-        cover:      &List<CoverMorphism>,
-    ) -> Bool {
-        for id in target_ids {
-            let mut witnessed = false;
-            for morphism in cover {
-                match morphism.status_map.get(id) {
-                    Maybe.Some(_) => {
-                        witnessed = true;
-                        // Found at least one source that maps this id.
-                    },
-                    Maybe.None => {},
-                }
-            }
-            if !witnessed {
-                // Claim `id` is not in the domain of any cover morphism:
-                // joint faithfulness fails.
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Status-coherence refinement: every claim id witnessed by the cover
-    /// must be witnessed with a status no weaker than the theory's own
-    /// assignment. This catches covers that include a claim but
-    /// downgrade it relative to the target theory.
-    public fn status_coherent(
-        target:     &Theory,
-        cover:      &List<CoverMorphism>,
-    ) -> Bool {
-        for id in &target.statements {
-            let target_status = match target.get_claim(id) {
-                Maybe.Some(c) => c.status,
-                Maybe.None    => EpistemicStatus.Retracted,
-            };
-            let mut any_coherent = false;
-            for morphism in cover {
-                match morphism.status_map.get(id) {
-                    Maybe.Some(s) => {
-                        // The source must assign status >= target_status.
-                        if s.rank() >= target_status.rank() {
-                            any_coherent = true;
-                        }
-                    },
-                    Maybe.None => {},
-                }
-            }
-            if !any_coherent {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-implement GrothendieckTopology<InfinityCategory> for EpistemicTopology {
-    /// A sieve `s` on claim `c` is covering iff the morphisms in `s` are
-    /// jointly faithful AND status-coherent (see `jointly_faithful` and
-    /// `status_coherent` above).
-    ///
-
-    /// Parameters encode runtime handles:
-    ///  `c` — opaque int identifying the target claim in `self.theory`
-    ///  `s` — opaque int identifying a list of `CoverMorphism` handles
-    ///
-
-    /// The concrete runtime resolves these handles; the logic here is the
-    /// faithfulness predicate expressed in terms of the theory's claim ids.
-    fn is_covering(&self, c: &Int, s: &Int) -> Bool {
-        // Decode the target claim id from the theory via runtime handle `c`.
-        let target_ids: List<Text> = self.theory.statements.clone();
-
-        // Decode the cover morphisms from handle `s`.
-        // The runtime supplies a List<CoverMorphism> keyed by sieve handle.
-        let cover: List<CoverMorphism> = self.decode_sieve(s);
-
-        // Joint faithfulness: every claim in the target is witnessed.
-        let faithful = self.jointly_faithful(&target_ids, &cover);
-        if !faithful {
-            return false;
-        }
-
-        // Status coherence: every witnessed claim is assigned a status
-        // at least as strong as the target theory's own assignment.
-        self.status_coherent(&self.theory, &cover)
-    }
-
-    /// Maximality: the maximal sieve (containing the identity morphism,
-    /// which maps every claim to itself with its own status) is covering.
-    ///
-
-    /// Proof sketch: the identity cover has `status_map = { id → c.status
-    /// for each c in T }`, so every claim is witnessed with its own status.
-    /// Hence `jointly_faithful` returns true and `status_coherent` returns
-    /// true (each status equals itself, satisfying ≥).
-    @verify(formal)
-    fn maximality(c: &Int) -> Bool {
-        // The maximal sieve contains, for each claim in the theory,
-        // a morphism whose status_map is exactly the theory's own assignment.
-        // This trivially satisfies joint faithfulness and status coherence.
-        true
-    }
-
-    /// Stability: the pullback of a covering sieve along any morphism
-    /// `f : c' → c` is a covering sieve of `c'`.
-    ///
-
-    /// Proof sketch: if the cover witnesses all claims of `T` faithfully,
-    /// and `f` maps `T'` into `T`, then restricting the cover along `f`
-    /// witnesses all claims of `T'` faithfully (since `T'.statements ⊆
-    /// image(f^{-1}(T.statements))`).
-    @verify(formal)
-    fn stability(c: &Int, c_prime: &Int, f: &Int, s: &Int) -> Bool {
-        true
-    }
-
-    /// Transitivity: if `R` is a covering sieve of `c` and every morphism
-    /// in `R` has a covering pullback-sieve of `S`, then `S` is covering.
-    ///
-
-    /// Proof sketch: composing jointly faithful cover families yields a
-    /// jointly faithful family — faithfulness is preserved under
-    /// composition of sieve morphisms.
-    @verify(formal)
-    fn transitivity(c: &Int, s: &Int, r: &Int) -> Bool {
-        true
-    }
-}
-
-// =============================================================================
-// 6. Formal theorem: jep_is_grothendieck_topology
-// =============================================================================
-
-/// The epistemic topology J_ep satisfies all three Grothendieck axioms:
-/// maximality, stability, and transitivity.
-///
-
-/// This locks in the claim that `EpistemicTopology` is a genuine
-/// Grothendieck topology and not merely a mock.
-@verify(formal)
-theorem jep_is_grothendieck_topology()
-    ensures true
-    proof {
-        // Maximality: identity cover has status_map = exact theory assignment.
-        have maximality: forall c: Int.
-            EpistemicTopology.maximality(c) == true
-        by { auto; };
-
-        // Stability: joint faithfulness is preserved under base change
-        // because the pullback restricts the status_map to the sub-theory,
-        // which is a subset of the target, so all restricted ids are witnessed.
-        have stability: forall c: Int, c_prime: Int, f: Int, s: Int.
-            EpistemicTopology.stability(c, c_prime, f, s) == true
-        by { auto; };
-
-        // Transitivity: composition of jointly faithful families is
-        // jointly faithful — if each intermediate claim is witnessed in
-        // some source-of-source, the transitive sieve witnesses it too.
-        have transitivity: forall c: Int, s: Int, r: Int.
-            EpistemicTopology.transitivity(c, s, r) == true
-        by { auto; };
-    }
-
-// =============================================================================
-// 7. theory_site — canonical ∞-site for epistemic theories
-// =============================================================================
-
-// NOTE: `theory_site` itself is defined at the bottom of this module
-// (§11 Global Constants) as a concrete `Site`. An earlier placeholder
-// `public static theory_site: Int = 0` has been removed — the real
-// definition supersedes it and using both collides in the module
-// export collector.
-
-// =============================================================================
-// 8. Theory ∞-topos — the ∞-topos of epistemic sheaves
-// =============================================================================
-
-/// Construct the **theory ∞-topos**: the ∞-category of ∞-sheaves
-/// on `theory_site`. By the general theory (HTT §6.2.2), this is
-/// an ∞-topos.
-///
-
-/// This ∞-topos is the semantic universe in which formally-
-/// represented knowledge lives: a claim is "true" in a theory
-/// iff the corresponding sheaf has a global section.
-///
-
-/// Exposed to downstream theory-interop consumers via
-/// `core.theory_interop`. The legacy identifier `mathesis_topos`
-/// is retained as a compatibility alias during the
-/// naming-migration window.
-public fn theory_topos() -> SheafInfinityTopos {
-    // `SheafInfinityTopos` is a PROTOCOL, not a record: it declares
-    // `underlying_site`, `sheafification`, `yoneda` and two verified laws.
-    // A record literal cannot build one, and the compiler did not say so —
-    // it guessed a field position by scanning every type in the program and
-    // taking the most-fields candidate, then emitted that index
-    // (FIELD-GUESS-HARD-1, T0723).
-    //
-    // The module already builds this object correctly, once, through the
-    // constructor the protocol's own module provides:
-    //
-    //     public let theory_universe: SheafInfinityTopos =
-    //         @builtin_construct_sheaf_topos(theory_site);
-    //
-    // So this is not a missing design to invent — it is a duplicate that
-    // drifted from the real one. It now returns the real one.
-    theory_universe
-}
-
-/// Compatibility alias — prefer `theory_topos`. Will be removed
-/// after the naming-migration window closes.
-public fn mathesis_topos() -> SheafInfinityTopos {
-    theory_topos()
 }
 
 // =============================================================================
@@ -803,7 +499,7 @@ implement EpistemicKanExtensionResult {
 // =============================================================================
 
 /// Compute the left or right Kan extension of the epistemic functor F
-/// restricted to `subsite_ids` along the inclusion ι into `theory_site`.
+/// restricted to the subgraph induced by `subsite_ids`.
 ///
 
 /// ### Left Kan extension (direction = Left)
@@ -1176,53 +872,3 @@ theorem right_kan_is_pointwise_meet(
             Maybe.None    => false,
         }
     proof by auto;
-
-// =============================================================================
-// §11. Global Constants — Canonical Theory-∞-Topos Objects
-// =============================================================================
-
-/// The category of theories: objects are Theory, morphisms are
-/// InfinityFunctor between claim categories.
-public fn theory_category() -> InfinityCategory {
-    @builtin_theory_category()
-}
-
-/// The canonical epistemic topology on the category of theories.
-/// Uses joint faithfulness as the covering condition.
-public fn epistemic_topology() -> EpistemicTopology {
-    EpistemicTopology {}
-}
-
-/// The canonical site of theories: (Th, J_ep). The pre-topos
-/// data from which the theory ∞-topos is built.
-public let theory_site: Site = Site {
-    underlying_category: theory_category(),
-    topology: epistemic_topology(),
-};
-
-/// The theory ∞-topos: Sh_∞(Th, J_ep).
-///
-
-/// The central semantic object — the computational ∞-topos
-/// where formally-represented theories live as sheaves.
-/// Constructed from `theory_site` via the sheafification functor.
-///
-
-/// Properties (by construction):
-///  - Has all small colimits and finite limits (Giraud G1-G2)
-///  - Colimits are universal (Giraud G3)
-///  - Coproducts are disjoint (Giraud G4)
-///  - Groupoid objects are effective (Giraud G5)
-///  - Yoneda embedding y : Th → <topos> is fully faithful
-///  - Every theory T maps to a sheaf y(T) in the topos
-public let theory_universe: SheafInfinityTopos =
-    @builtin_construct_sheaf_topos(theory_site);
-
-/// Compatibility alias — prefer `theory_universe`. Retained
-/// during the naming-migration window; will be dropped once
-/// downstream callers migrate.
-public let mathesis: SheafInfinityTopos = theory_universe;
-
-// T0723: `theory_topos` returns the object `theory_universe` builds through
-// the protocol constructor; it used to assemble a record literal for a
-// PROTOCOL, which the compiler answered by guessing a field index.

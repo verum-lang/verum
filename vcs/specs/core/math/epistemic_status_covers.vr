@@ -1,0 +1,58 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, epistemic, coverage
+
+module finite_claim_status_coverage;
+mount core.math.epistemic.{Theory, Claim, ClaimType, EpistemicStatus};
+
+fn target() -> Theory {
+    let mut theory = Theory.new("target");
+    theory.add_claim(Claim.new("A", ClaimType.Axiom, "first", EpistemicStatus.Definition));
+    theory.add_claim(Claim.new("B", ClaimType.Lemma, "second", EpistemicStatus.Conditional));
+    theory
+}
+
+fn probe_joint_cover() -> Int {
+    let theory = target();
+    let mut first: Map<Text, EpistemicStatus> = Map.new();
+    first.insert("A", EpistemicStatus.Hypothesis);
+    first.insert("B", EpistemicStatus.Theorem);
+    let mut second: Map<Text, EpistemicStatus> = Map.new();
+    second.insert("A", EpistemicStatus.Definition);
+    let cover: List<Map<Text, EpistemicStatus>> = [first, second];
+    if theory.claim_count() == 2 && theory.is_covered_by(&cover) { 1 } else { 0 }
+}
+
+fn probe_missing_and_weak() -> Int {
+    let theory = target();
+    let mut missing: Map<Text, EpistemicStatus> = Map.new();
+    missing.insert("A", EpistemicStatus.Theorem);
+    missing.insert("unrelated", EpistemicStatus.Theorem);
+    let partial: List<Map<Text, EpistemicStatus>> = [missing];
+    if theory.is_covered_by(&partial) { return 0; }
+    let mut insufficient: Map<Text, EpistemicStatus> = Map.new();
+    insufficient.insert("A", EpistemicStatus.Theorem);
+    insufficient.insert("B", EpistemicStatus.Definition);
+    let weak: List<Map<Text, EpistemicStatus>> = [insufficient];
+    if theory.is_covered_by(&weak) { 0 } else { 1 }
+}
+
+fn probe_empty_and_absent_status() -> Int {
+    let empty = Theory.new("empty");
+    let none: List<Map<Text, EpistemicStatus>> = List.new();
+    if !empty.is_covered_by(&none) { return 0; }
+    let mut retracted = Theory.new("withdrawn");
+    retracted.add_claim(Claim.new("A", ClaimType.Retraction, "", EpistemicStatus.Retracted));
+    if retracted.is_covered_by(&none) { return 0; }
+    let mut lowest: Map<Text, EpistemicStatus> = Map.new();
+    lowest.insert("A", EpistemicStatus.Retracted);
+    let supplied: List<Map<Text, EpistemicStatus>> = [lowest];
+    if retracted.is_covered_by(&supplied) { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_joint_cover() == 1 && probe_missing_and_weak() == 1
+        && probe_empty_and_absent_status() == 1 { 0 } else { 1 }
+}

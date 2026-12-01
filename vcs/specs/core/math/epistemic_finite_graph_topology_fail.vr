@@ -1,0 +1,17 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E405
+// @expected-error-count: 1
+// @tags: math, epistemic, protocol
+
+module finite_graph_is_not_a_topology;
+mount core.math.epistemic.Theory;
+mount core.math.infinity_category.InfinityCategory;
+mount core.math.infinity_topos.GrothendieckTopology;
+
+fn require_topology<C: InfinityCategory, J: GrothendieckTopology<C>>(_: &J) {}
+
+fn unsupported<C: InfinityCategory>(graph: &Theory) {
+    require_topology<C, Theory>(graph)
+}
