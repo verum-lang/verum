@@ -147,7 +147,7 @@ implement<T> Deque<T> {
 
     // Number of elements.
     @inline(always)
-    public fn len(&self) -> Int {
+    public pure fn len(&self) -> Int {
         self.len
     }
 
