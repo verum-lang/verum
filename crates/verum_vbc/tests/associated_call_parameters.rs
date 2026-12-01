@@ -110,7 +110,8 @@ fn a_closed_assignment_requires_the_receiver_in_its_declaring_scope() {
                 .unwrap()
                 .id
         };
-        let actual = TypeRef::instantiated(named("Packet"), [TypeRef::Concrete(TypeId::I64)]);
+        let packet = named("Packet");
+        let actual = TypeRef::instantiated(packet, [TypeRef::Concrete(TypeId::I64)]);
         let application = ProtocolApplication {
             protocol: ProtocolId(named("Owned").0),
             args: Default::default(),
@@ -123,7 +124,42 @@ fn a_closed_assignment_requires_the_receiver_in_its_declaring_scope() {
             .declaration_type_bindings
             .get_mut(&verum_common::Text::from("fixture.families"))
             .unwrap();
-        assert!(bindings.insert("Packet".into(), None).flatten().is_some());
+        let mounted = bindings.insert("Packet".into(), None).flatten().unwrap();
+        assert_eq!(
+            resolve_projection(&module, &actual, Some(&application), "Part", &[]).unwrap(),
+            None
+        );
+        module
+            .declaration_type_bindings
+            .get_mut(&verum_common::Text::from("fixture.families"))
+            .unwrap()
+            .insert("Packet".into(), Some(mounted));
+        let ty = module.types.iter_mut().find(|ty| ty.id == packet).unwrap();
+        let slot_for = |receiver: &str| {
+            ty.protocols
+                .iter()
+                .position(|row| {
+                    if row.protocol != application.protocol {
+                        return false;
+                    }
+                    let declaration = row
+                        .source_implementation
+                        .as_ref()
+                        .unwrap()
+                        .declaration()
+                        .unwrap();
+                    let verum_ast::decl::ImplKind::Protocol { for_type, .. } = declaration.kind
+                    else {
+                        return false;
+                    };
+                    verum_ast::pretty::format_type(&for_type) == receiver
+                })
+                .unwrap()
+        };
+        let int = slot_for("Packet<Int>");
+        let boolean = slot_for("Packet<Bool>");
+        ty.protocols[int].source_implementation =
+            ty.protocols[boolean].source_implementation.clone();
         assert_eq!(
             resolve_projection(&module, &actual, Some(&application), "Part", &[]).unwrap(),
             None
