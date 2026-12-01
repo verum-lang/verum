@@ -258,3 +258,43 @@ fn self_associated_calls_follow_applied_parents_and_declared_defaults() {
         }
     }
 }
+
+#[test]
+fn unary_negation_dispatches_to_its_declared_owner_and_output() {
+    let mut protocols = Parser::new(include_str!("../../../core/base/protocols.vr")).parse_module().unwrap();
+    protocols.items.retain(|item| matches!(&item.kind, ItemKind::Module(module) if module.items.is_none())
+        || matches!(&item.kind, ItemKind::Type(declaration) if declaration.name.as_str() == "Neg"));
+    let left = "implement Neg for Left { type Output=Int; fn neg(self)->Int { self.n + 1 } }";
+    let right = "implement Neg for Right { type Output=Int; fn neg(self)->Int { self.n + 3 } }";
+    for (first, second) in [(left, right), (right, left)] {
+        let source = format!("module consumer; mount core.base.protocols.Neg;
+            type Left is {{ n:Int }}; type Right is {{ n:Int }}; {first} {second}
+            type Decoy is protocol {{ fn neg(self)->Int; }};
+            implement Decoy for Left {{ fn neg(self)->Int {{ 91 }} }}
+            implement Decoy for Right {{ fn neg(self)->Int {{ 92 }} }}
+            implement Neg for Int {{ type Output=Int; fn neg(self)->Int {{ 0-self }} }}
+            fn invert<T:Neg<Output=Int>>(v:T)->Int {{ -v }}
+            fn selected<T:Decoy + Neg<Output=Int>>(v:T)->Int {{ -v }}
+            fn records()->Int {{ selected(Left {{ n:34 }}) + selected(Right {{ n:35 }}) }}
+            fn concrete()->Int {{ -(Left {{ n:72 }}) }}
+            fn scalar()->Int {{ invert(-73) }}");
+        let client = Parser::new(&source).parse_module().unwrap();
+        let files = [("core.base.protocols", &protocols), ("consumer", &client)];
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new("consumer"));
+        cg.initialize();
+        cg.collect_owned_unit_declarations(&files).unwrap();
+        cg.resolve_pending_imports();
+        cg.compile_owned_unit_items(&files, ItemFailurePolicy::Strict).unwrap();
+        let mut module = cg.finalize_module().unwrap();
+        module.resolve_protocol_dispatch();
+        let encoded = verum_vbc::serialize::serialize_module(&module).unwrap();
+        for image in [module, verum_vbc::deserialize::deserialize_module_validated(&encoded).unwrap()] {
+            let calls = ["records", "concrete", "scalar"].map(|entry| {
+                image.find_function_by_name(&format!("consumer.{entry}")).unwrap()
+            });
+            let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+            vm.run_global_ctors().unwrap();
+            for call in calls { assert_eq!(vm.execute_function(call).unwrap().try_as_i64(), Some(73)); }
+        }
+    }
+}

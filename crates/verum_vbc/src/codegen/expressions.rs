@@ -5791,6 +5791,24 @@ impl VbcCodegen {
             .or_internal("unary operand has no value")?;
 
         let dest = self.ctx.alloc_temp();
+        if op == UnOp::Neg
+            && let Some(operand) = self.declared_expression_result(inner, Some(inner_reg), operand_start, self.ctx.instructions.len())
+            && let Some(member) = self.declared_negation_method(&operand)
+        {
+            let member = member?;
+            let identity = self.type_by_id(member.owner).and_then(|ty| self.type_declaration_identity(ty))
+                .or_internal("negation protocol requires its declaration identity")?;
+            let receiver = if member.receiver.meta().is_by_value {
+                self.emit_declared_call_argument(Some(&operand), inner, inner_reg, Some(&operand))?
+            } else { inner_reg };
+            let method_id = self.intern_string(&format!("dyn:{identity}.neg"));
+            self.ctx.emit(Instruction::CallM {
+                dst: dest, receiver, method_id, args: crate::instruction::RegRange { start: Reg(0), count: 0 },
+            });
+            if receiver != inner_reg { self.ctx.free_temp(receiver); }
+            self.ctx.free_temp(inner_reg);
+            return Ok(Some(dest));
+        }
         if matches!(op, UnOp::Not | UnOp::BitNot)
             && let Some(crate::types::TypeRef::Concrete(id)) = self
                 .declared_expression_result(
