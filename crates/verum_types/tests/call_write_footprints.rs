@@ -2457,3 +2457,41 @@ fn an_owned_arithmetic_result_preserves_loans_from_either_nominal_operand() {
         }
     }
 }
+
+#[test]
+fn forwarding_a_reborrow_to_a_generic_method_respects_the_actual_sink_layout() {
+    let declarations = r#"
+        type Output is protocol { fn write(&mut self, n:&Int)->Int; };
+        type Entry is protocol { fn render<S:Output>(&self,sink:&mut S)->Int; };
+        type Count is { value:Int };
+        implement Output for Count {
+            fn write(&mut self,n:&Int)->Int { self.value=self.value+*n; self.value }
+        }
+        type Stored is { last:&Int };
+        implement Output for Stored {
+            fn write(&mut self,n:&Int)->Int { self.last=n; 0 }
+        }
+        type Number is { n:Int };
+        implement Entry for Number {
+            fn render<S:Output>(&self,sink:&mut S)->Int { sink.write(&self.n) }
+        }
+        type Writer<S:Output> is { dest:&mut S, remaining:Int };
+        implement<S:Output> Writer<S> {
+            fn append<T:Entry>(&mut self,key:&Int,item:&T) {
+                let sink:&mut S=&mut *self.dest;
+                sink.write(key);
+                item.render(sink);
+                self.remaining=self.remaining-1;
+            }
+        }
+    "#;
+    let caller = |sink| format!("{declarations}
+        fn kept(mut writer:Writer<{sink}>)->Writer<{sink}> {{
+            {{ let key=5; let item=Number{{n:7}}; writer.append(&key,&item); }}
+            writer
+        }}");
+    let accepted = module_errors("format_writer", &caller("Count"));
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let rejected = module_errors("format_writer", &caller("Stored"));
+    assert!(rejected.iter().any(|e| e.contains("does not live long enough")), "{rejected:?}");
+}

@@ -18340,22 +18340,6 @@ impl TypeChecker {
                 if let Some(((method_ty, ordered_fresh_vars, impl_var_count, explicit_vars), type_bounds, receiver_kind, impl_self_type, protocol_bounds, where_clauses, type_equalities, source_scheme)) =
                     early_method_info
                 {
-                    self.type_registry.register_declared_method_target(span, method_ty.clone(), recv_ty.clone(), &source_scheme);
-                    // Source-selected instance methods also retain their exact declaration
-                    // on computed receivers. Codegen supplies the receiver as argument zero.
-                    let is_static_path = matches!(
-                        &receiver.kind,
-                        verum_ast::expr::ExprKind::Path(p)
-                            if p.segments.len() == 1
-                                && matches!(
-                                    p.segments[0],
-                                    verum_ast::ty::PathSegment::Name(_)
-                                )
-                    );
-                    if source_scheme.declared_inherent || is_static_path {
-                        let qualified = format!("{type_name_text}.{method_name_text}");
-                        self.record_resolved_static_call(span, qualified, &source_scheme);
-                    }
                     // Register type bounds for fresh type variables
                     for (fresh_var, bounds) in &type_bounds {
                         for bound in bounds {
@@ -18538,6 +18522,24 @@ impl TypeChecker {
                                         method_ty,
                                         final_return_type
                                     );
+                                }
+                                self.record_checked_inherent_target(
+                                    span, &method_ty, &combined_subst, &final_return_type, &recv_ty, &source_scheme,
+                                );
+                                // Source-selected instance methods also retain their exact declaration
+                                // on computed receivers. Codegen supplies the receiver as argument zero.
+                                let is_static_path = matches!(
+                                    &receiver.kind,
+                                    verum_ast::expr::ExprKind::Path(p)
+                                        if p.segments.len() == 1
+                                            && matches!(
+                                                p.segments[0],
+                                                verum_ast::ty::PathSegment::Name(_)
+                                            )
+                                );
+                                if source_scheme.declared_inherent || is_static_path {
+                                    let qualified = format!("{type_name_text}.{method_name_text}");
+                                    self.record_resolved_static_call(span, qualified, &source_scheme);
                                 }
                                 return Ok(Some(InferResult::method(final_return_type, receiver_kind)));
                             }
@@ -22302,13 +22304,27 @@ impl TypeChecker {
         self.enforce_call_protocol_bounds(&protocol_bounds, span)?;
         self.enforce_call_type_bounds(&type_bounds, span)?;
         let output = self.resolve_call_output(return_type, &protocol_bounds, &where_clauses, &substitution, span)?;
-        self.type_registry.register_declared_method_target(
-            span, self.unifier.apply(&method_ty), self.unifier.apply(recv_ty), scheme,
-        );
+        self.record_checked_inherent_target(span, &method_ty, &substitution, &output, recv_ty, scheme);
         if scheme.declared_inherent && let Some(owner) = self.get_type_name(recv_ty) {
             self.record_resolved_static_call(span, format!("{owner}.{}", method.name), scheme);
         }
         Ok(Some(InferResult::method(self.unifier.apply(&output), receiver_kind)))
+    }
+
+    /// Downstream loan and calling-convention checks consume the signature of
+    /// the selected call, with its receiver, explicit arguments and associated
+    /// result already resolved by the corresponding method check.
+    fn record_checked_inherent_target(
+        &mut self, span: Span, signature: &Type, substitution: &crate::ty::Substitution,
+        output: &Type, receiver: &Type, scheme: &TypeScheme,
+    ) {
+        let mut signature = self.unifier.apply(&signature.apply_subst(substitution));
+        if let Type::Function { return_type, .. } = &mut signature {
+            **return_type = self.unifier.apply(output);
+        }
+        self.type_registry.register_declared_method_target(
+            span, signature, self.unifier.apply(receiver), scheme,
+        );
     }
 
     /// Handle method calls on built-in non-nominal types that are not covered by the

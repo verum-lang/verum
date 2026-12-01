@@ -43,18 +43,24 @@ fn write_field(fail_at: Int) -> (Int, Int) {
     let field: Text = "mass";
     let value = FieldValue { number: 73 };
     let mut format = RecordingFormat { fail_at: fail_at, events: 0 };
-    let code = {
+    let (code, events) = {
         let opened = format.serialize_record(&name, 1);
         let mut writer: RecordSerializer<RecordingFormat> = match opened {
             Result.Ok(state) => state,
             Result.Err(error) => return (error, 0),
         };
-        match writer.serialize_field(&field, &value) {
+        let code = match writer.serialize_field(&field, &value) {
             Result.Ok(_) => 0,
             Result.Err(error) => error,
-        }
+        };
+        let output = match writer.end() {
+            Result.Ok(output) => output,
+            Result.Err(error) => return (error, -1),
+        };
+        (code, output)
     };
-    (code, format.events)
+    assert_eq(events, format.events);
+    (code, events)
 }
 
 @test
