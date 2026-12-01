@@ -1,0 +1,44 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: net, shutdown, ownership
+// @description: Count live connections and notify observers once upon shutdown.
+module shutdown_client;
+mount core.net.shutdown.{GracefulShutdown, ShutdownError};
+mount core.async.cancellation.CancelReason;
+mount core.time.duration.{Duration};
+mount core.base.memory.drop;
+
+public async fn probe_charges() -> Int {
+    let shutdown = GracefulShutdown.new();
+    let first = shutdown.track();
+    let second = shutdown.track();
+    if shutdown.in_flight() != 2 { return 2; }
+    match shutdown.wait_drained(Duration.millis(0)).await {
+        Result.Err(ShutdownError.DrainTimeout { remaining }) => { if remaining != 2 { return 3; } }
+        _ => return 4,
+    };
+    drop(first);
+    if shutdown.in_flight() != 1 { return 5; }
+    drop(second);
+    if shutdown.in_flight() != 0 { return 6; }
+    match shutdown.wait_drained(Duration.millis(0)).await {
+        Result.Ok(_) => 1,
+        Result.Err(_) => 7,
+    }
+}
+public fn probe_signal() -> Int {
+    let shutdown = GracefulShutdown.new();
+    let token = shutdown.token();
+    if shutdown.is_initiated() || token.is_cancelled() { return 2; }
+    shutdown.initiate();
+    shutdown.initiate();
+    if !shutdown.is_initiated() || !token.is_cancelled() { return 3; }
+    if token.reason() is Maybe.Some(CancelReason.Cancelled) { 1 } else { 4 }
+}
+@main
+public async fn main() -> Int {
+    assert(probe_charges().await == 1);
+    assert(probe_signal() == 1);
+    0
+}
