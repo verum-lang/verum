@@ -1,0 +1,20 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+
+module linalg_matrix_replacement;
+mount core.math.linalg.{Matrix, Vector};
+
+fn probe_replacement() -> Int {
+    let mut m = Matrix.from_data([1, 2, 3, 4, 5, 6], 2, 3);
+    let row = Vector.from_list([7, 8, 9]);
+    m.set_row(1, &row);
+    let col = Vector.from_list([31, 32]);
+    m.set_col(1, &col);
+    if m.get(0, 0) != 1 || m.get(0, 1) != 31 || m.get(0, 2) != 3 { return -1; }
+    if m.get(1, 0) != 7 || m.get(1, 1) != 32 || m.get(1, 2) != 9 { return -2; }
+    if row.get(1) != 8 || col.get(0) != 31 { return -3; }
+    1
+}
+
+fn main() { assert(probe_replacement() == 1); }
