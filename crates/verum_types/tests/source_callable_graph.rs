@@ -792,6 +792,29 @@ fn an_owned_recursive_element_preserves_every_reachable_destructor() {
 }
 
 #[test]
+fn parenthesized_temporaries_retain_the_selected_cleanup() {
+    let protocol = "public type Drop is protocol { fn drop(&mut self); };";
+    let client = "mount provider.inspect; fn select() { let callback:fn(Int)->Int = inspect; }";
+    for (drop_body, accepts) in [("", true), ("@intrinsic(\"syscall0\", self.n);", false)] {
+        for value in ["Ticket{n}", "(Ticket{n})", "((Ticket{n}))"] {
+            let provider = format!("mount core.base.protocols.Drop;
+                type Ticket is {{ n:Int }};
+                implement Ticket {{ fn read(&self)->Int {{ self.n }} }}
+                implement Drop for Ticket {{ fn drop(&mut self) {{ {drop_body} }} }}
+                public fn inspect(n:Int)->Int {{ {value}.read() }}");
+            assert_callback_check(registry(&[("core.base.protocols", protocol), ("provider", &provider),
+                ("client", client)]), accepts, &provider);
+        }
+    }
+
+    let provider = "public fn advance(p:*mut Int, n:Int)->*const Int {
+        unsafe { ((p as *const Int)).offset(n) } }";
+    let client = "mount provider.advance; fn select() {
+        let callback:fn(*mut Int, Int)->*const Int = advance; }";
+    assert_callback_check(registry(&[("provider", provider), ("client", client)]), true, provider);
+}
+
+#[test]
 fn a_matched_temporary_retires_only_the_payload_that_stays_in_the_callback() {
     let protocol = "public type Drop is protocol { fn drop(&mut self); };";
     for (drop_body, can_retire) in [("", true), ("@intrinsic(\"syscall0\", self.n);", false), ("later();", false)] {

@@ -258,10 +258,18 @@ impl TypeChecker {
         if !expr.span.is_empty() {
             self.type_registry.register_expr(expr.span, ty.clone());
         }
+        let operand = unparen(expr);
+        // Inference can skip all parentheses in one step. Cleanup and call
+        // selection inspect the inner operation, which has its own source span.
+        if operand.span != expr.span && !operand.span.is_empty()
+            && self.type_registry.lookup_expr(operand.span).is_none()
+        {
+            self.type_registry.register_expr(operand.span, ty.clone());
+        }
         if self.place_operands.is_empty() {
             return;
         }
-        let key = std::ptr::from_ref(unparen(expr)).addr();
+        let key = std::ptr::from_ref(operand).addr();
         let mut observe_value = false;
         for scope in &mut self.place_operands {
             match scope.get_mut(&key) {
