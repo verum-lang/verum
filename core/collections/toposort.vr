@@ -222,7 +222,8 @@ implement<N: Hash + Eq> TopoGraph<N> {
 
         let offset = out.len();
         out.reserve(count);
-        let mut cursor = self.nodes.into_iter();
+        let TopoGraph { nodes, .. } = self;
+        let mut cursor = nodes.into_iter();
         loop {
             match cursor.into_next() {
                 Maybe.Some((node, rest)) => {

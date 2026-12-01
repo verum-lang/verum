@@ -328,7 +328,7 @@ fn prop_toposort_add_node_idempotent() {
 
 fn main() {}
 
-type CollidingNode is { id: Int, label: Text };
+type affine CollidingNode is { id: Int, label: Text };
 
 implement PartialEq for CollidingNode {
     fn eq(&self, other: &CollidingNode) -> Bool { self.id == other.id }
