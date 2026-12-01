@@ -1986,17 +1986,17 @@ public fn ge<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<Bool
 
 // Sum all elements
 public fn sum<T: RealField>(x: &DynTensor<T>) -> T {
-    @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Sum)
+    @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Sum), 0) as T
 }
 
 // Sum along axis
 public fn sum_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Sum, axis)
+    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Sum, normalize_axis(axis, x.rank()))
 }
 
 // Sum along axis, keeping dimension
 public fn sum_keepdim<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE_KEEPDIM, x.data, ReduceOp.Sum, axis)
+    @vbc(TENSOR_REDUCE_KEEPDIM, x.data, ReduceOp.Sum, normalize_axis(axis, x.rank()))
 }
 
 // Mean of all elements
@@ -2006,37 +2006,37 @@ public fn mean<T: RealField>(x: &DynTensor<T>) -> T {
 
 // Mean along axis
 public fn mean_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Mean, axis)
+    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Mean, normalize_axis(axis, x.rank()))
 }
 
 // Product of all elements
 public fn prod<T: RealField>(x: &DynTensor<T>) -> T {
-    @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Prod)
+    @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Prod), 0) as T
 }
 
 // Product along axis
 public fn prod_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Prod, axis)
+    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Prod, normalize_axis(axis, x.rank()))
 }
 
 // Maximum of all elements
 public fn tensor_max<T: RealField>(x: &DynTensor<T>) -> T {
-    @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Max)
+    @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Max), 0) as T
 }
 
 // Maximum along axis
 public fn max_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Max, axis)
+    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Max, normalize_axis(axis, x.rank()))
 }
 
 // Minimum of all elements
 public fn tensor_min<T: RealField>(x: &DynTensor<T>) -> T {
-    @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Min)
+    @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Min), 0) as T
 }
 
 // Minimum along axis
 public fn min_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Min, axis)
+    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Min, normalize_axis(axis, x.rank()))
 }
 
 // Argmax of flattened tensor
@@ -2073,12 +2073,14 @@ public fn std_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> 
 
 // Check if all elements are true
 public fn all(x: &DynTensor<Bool>) -> Bool {
-    @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.All)
+    let result: Float = @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.All), 0);
+    result != 0.0
 }
 
 // Check if any element is true
 public fn any(x: &DynTensor<Bool>) -> Bool {
-    @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Any)
+    let result: Float = @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Any), 0);
+    result != 0.0
 }
 
 // =============================================================================
@@ -2854,9 +2856,14 @@ public fn det<T: RealField>(x: &DynTensor<T>) -> T {
 // Normalize negative axis index
 fn normalize_axis(axis: ISize, rank: USize) -> USize {
     if axis >= 0 {
-        axis as USize
+        let position = axis as USize;
+        assert(position < rank, "tensor axis out of bounds");
+        position
     } else {
-        (rank as ISize + axis) as USize
+        // -1 selects the last axis. Adding one before negation also handles ISize.min.
+        let from_last = -(axis + 1) as USize;
+        assert(from_last < rank, "tensor axis out of bounds");
+        (rank - 1) - from_last
     }
 }
 
