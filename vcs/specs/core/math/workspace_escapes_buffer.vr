@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @expected-error-count: 1
+// @tags: math, workspace, borrow
+
+module escaped_workspace;
+mount core.math.advanced.Workspace;
+fn escape() -> Maybe<Workspace> {
+    let mut storage: List<Byte> = [37 as Byte];
+    Workspace.from_buffer(&mut storage, 0, 1)
+}

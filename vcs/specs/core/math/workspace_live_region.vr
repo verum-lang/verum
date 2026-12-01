@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E310
+// @expected-error-count: 1
+// @tags: math, workspace, borrow
+
+module workspace_live_region;
+mount core.math.advanced.Workspace;
+
+fn reset_with_live_bytes(workspace: &mut Workspace) -> Int {
+    match workspace.alloc(1, 1) {
+        Maybe.Some(first) => {
+            workspace.reset();
+            first[0] as Int
+        }
+        Maybe.None => 0,
+    }
+}

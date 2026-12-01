@@ -21,7 +21,6 @@ mount core.math.advanced.{
     profile, profile_cbgr,
     cbgr_stats, register_kernel,
     tensor_with_buffer,
-    allocate_tensor_memory, deallocate_tensor_memory,
     register_vjp,
     with_stream, record_event, wait_event, stream_synchronize,
 };
@@ -492,21 +491,16 @@ fn test_kernel_variant_in_collection() {
 // =============================================================================
 
 @test
-fn test_workspace_type_exists() {
-    fn accept_workspace(w: &Workspace) -> Bool { true }
-    let _ = accept_workspace;
-}
-
-@test
-fn test_workspace_has_size_field() {
-    fn get_size(w: &Workspace) -> USize { w.size }
-    let _ = get_size;
-}
-
-@test
-fn test_workspace_has_offset_field() {
-    fn get_offset(w: &Workspace) -> USize { w.offset }
-    let _ = get_offset;
+fn test_workspace_capacity_and_cursor() {
+    let mut buffer: List<Byte> = [0 as Byte, 0 as Byte];
+    match Workspace.from_buffer(&mut buffer, 0, 2) {
+        Maybe.Some(workspace) => {
+            assert(workspace.capacity() == 2);
+            assert(workspace.used() == 0);
+            assert(workspace.remaining() == 2);
+        }
+        Maybe.None => panic("packed byte buffer rejected"),
+    }
 }
 
 // =============================================================================
@@ -588,16 +582,6 @@ fn test_profile_cbgr_fn_exists() {
 @test
 fn test_tensor_with_buffer_fn_exists() {
     let _ = tensor_with_buffer;
-}
-
-@test
-fn test_allocate_tensor_memory_fn_exists() {
-    let _ = allocate_tensor_memory;
-}
-
-@test
-fn test_deallocate_tensor_memory_fn_exists() {
-    let _ = deallocate_tensor_memory;
 }
 
 // =============================================================================
