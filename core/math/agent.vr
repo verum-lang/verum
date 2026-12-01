@@ -45,6 +45,7 @@ mount core.math.tensor.{
     index_select,
 };
 mount core.math.nn.{Module, Linear};
+mount core.math.gpu.ComputeDevice;
 mount core.io.path.{Path};
 // Prelude is curated (core/mod.vr): serde is mounted explicitly.
 mount core.base.serde.{Serialize, Deserialize};
@@ -164,15 +165,16 @@ implement KVCache {
         num_heads: USize,
         head_dim: USize,
         max_seq_len: USize,
-    ) -> Self {
-        let key_cache = (0..num_layers).map(|_| {
-            zeros(&[batch_size, num_heads, max_seq_len, head_dim])
-        }).collect();
-
-        let value_cache = (0..num_layers).map(|_| {
-            zeros(&[batch_size, num_heads, max_seq_len, head_dim])
-        }).collect();
-
+    ) -> Self using [ComputeDevice] {
+        let shape: [USize; 4] = [batch_size, num_heads, max_seq_len, head_dim];
+        let mut key_cache: List<DynTensor<Float>> = [];
+        let mut value_cache: List<DynTensor<Float>> = [];
+        let mut layer: USize = 0;
+        while layer < num_layers {
+            key_cache.push(zeros(&shape));
+            value_cache.push(zeros(&shape));
+            layer = layer + 1;
+        }
         KVCache { key_cache, value_cache, max_seq_len, current_len: 0 }
     }
 
@@ -242,6 +244,7 @@ public type PagedKVCache is {
     value_blocks: DynTensor<Float>,
     block_tables: Map<U64, List<USize>>,  // request_id -> block indices
     free_blocks: List<USize>,
+    block_users: List<USize>,
 };
 
 // Semantic alias for PagedKVCache
@@ -254,56 +257,86 @@ implement PagedKVCache {
         block_size: USize,
         num_heads: USize,
         head_dim: USize,
-    ) -> Self {
+    ) -> Self using [ComputeDevice] {
+        assert(block_size > 0, "attention page size must be positive");
+        let mut free_blocks: List<USize> = [];
+        let mut block_users: List<USize> = [];
+        let mut block: USize = 0;
+        while block < num_blocks {
+            free_blocks.push(block);
+            block_users.push(0);
+            block = block + 1;
+        }
         PagedKVCache {
             block_size,
             num_blocks,
             key_blocks: zeros(&[num_blocks, num_heads, block_size, head_dim]),
             value_blocks: zeros(&[num_blocks, num_heads, block_size, head_dim]),
             block_tables: Map.new(),
-            free_blocks: (0..num_blocks).collect(),
+            free_blocks,
+            block_users,
         }
     }
 
     // Allocate blocks for new request
     public fn allocate(&mut self, request_id: U64, num_tokens: USize) -> Result<(), Error> {
-        let num_blocks_needed = (num_tokens + self.block_size - 1) / self.block_size;
-
-        if self.free_blocks.len() < num_blocks_needed {
-            return Err(Error.new("Not enough free blocks"));
+        if self.block_tables.contains_key(request_id) {
+            return Result.Err(Error.new("Request already owns attention pages"));
+        }
+        let mut needed = num_tokens / self.block_size;
+        if num_tokens % self.block_size != 0 { needed = needed + 1; }
+        if (self.free_blocks.len() as USize) < needed {
+            return Result.Err(Error.new("Not enough free blocks"));
         }
 
-        let allocated: List<_> = (0..num_blocks_needed)
-            .map(|_| self.free_blocks.pop().unwrap())
-            .collect();
-
+        let mut allocated: List<USize> = [];
+        while (allocated.len() as USize) < needed {
+            let block = self.free_blocks.pop().unwrap();
+            self.block_users[block as Int] = 1;
+            allocated.push(block);
+        }
         self.block_tables.insert(request_id, allocated);
-        Ok(())
+        Result.Ok(())
     }
 
-    // Free blocks for completed request
+    /// Return a physical page to the allocator after its last request releases it.
     public fn free(&mut self, request_id: U64) {
-        if let Maybe.Some(blocks) = self.block_tables.remove(&request_id) {
-            self.free_blocks.extend(blocks);
+        if let Maybe.Some(blocks) = self.block_tables.remove(request_id) {
+            for block in blocks {
+                let i = block as Int;
+                let remaining = self.block_users[i] - 1;
+                self.block_users[i] = remaining;
+                if remaining == 0 { self.free_blocks.push(block); }
+            }
         }
     }
 
-    // Copy-on-write for beam search
-    public fn copy_on_write(&mut self, src_request: U64, dst_request: U64) {
-        if let Maybe.Some(blocks) = self.block_tables.get(&src_request) {
-            // Reference same blocks (copy-on-write semantics)
-            self.block_tables.insert(dst_request, blocks.clone());
+    /// Give a second request the same read-only block table.
+    public fn share_blocks(&mut self, source: U64, destination: U64) -> Result<(), Error> {
+        if self.block_tables.contains_key(destination) {
+            return Result.Err(Error.new("Request already owns attention pages"));
         }
+        let blocks = match self.block_tables.get(source) {
+            Maybe.Some(pages) => pages,
+            Maybe.None => return Result.Err(Error.new("Unknown attention page owner")),
+        };
+        let mut i: Int = 0;
+        while i < blocks.len() {
+            let page = blocks[i] as Int;
+            self.block_users[page] = self.block_users[page] + 1;
+            i = i + 1;
+        }
+        self.block_tables.insert(destination, blocks);
+        Result.Ok(())
     }
 
-    // Get block table for request
     public fn get_block_table(&self, request_id: U64) -> Maybe<&List<USize>> {
-        self.block_tables.get(&request_id)
+        self.block_tables.get_ref_by_owned_key(request_id)
     }
 
     // Get number of free blocks
     public fn free_block_count(&self) -> USize {
-        self.free_blocks.len()
+        self.free_blocks.len() as USize
     }
 }
 
@@ -435,7 +468,7 @@ implement<M: Module<DynTensor<USize>, DynTensor<Float>>> ContinuousBatcher<M> {
 
     // Run one iteration of generation
     // Returns list of (request_id, generated_tokens) for completed requests
-    public fn step(&mut self) -> List<(U64, List<U32>)> {
+    public fn step(&mut self) -> List<(U64, List<U32>)> using [ComputeDevice] {
         // Admit new requests if capacity available
         while self.active_requests.len() < self.max_batch_size && !self.pending_requests.is_empty() {
             let request = self.pending_requests.remove(0);

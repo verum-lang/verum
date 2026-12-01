@@ -157,9 +157,15 @@ public type Device is
     | GPU(USize);  // GPU device index
 
 implement Device {
-    // Get current default device from context
+    /// Convert a registry identity into a supported tensor placement.
+    public fn from_device_id(id: DeviceId) -> Maybe<Device> {
+        if id.is_cpu() { return Maybe.Some(Device.CPU); }
+        if id.is_gpu() { return Maybe.Some(Device.GPU(id.device_index() as USize)); }
+        Maybe.None
+    }
+
     public fn current() -> Self using [ComputeDevice] {
-        ComputeDevice.device()
+        Device.from_device_id(ComputeDevice.device()).expect("unsupported tensor computation device")
     }
 }
 
@@ -315,7 +321,7 @@ public type RuntimeShapedTensor<T> is DynTensor<T>;
 implement<T> DynTensor<T> {
     // Get shape reference
     public fn shape(&self) -> &[USize] {
-        &self.shape
+        self.shape.as_slice()
     }
 
     // Total element count
@@ -363,7 +369,7 @@ implement<T: RealField> DynTensor<T> {
     public fn zeros(shape: &[USize]) -> DynTensor<T>
         using [ComputeDevice]
     {
-        let data = TensorHandle.allocate(dtype_of<T>(), shape, ComputeDevice.device_type());
+        let data = TensorHandle.allocate(dtype_of<T>(), shape, Device.current());
         @vbc(TENSOR_FILL, data, T.zero());
         DynTensor { data, shape: List.from(shape) }
     }
@@ -372,7 +378,7 @@ implement<T: RealField> DynTensor<T> {
     public fn ones(shape: &[USize]) -> DynTensor<T>
         using [ComputeDevice]
     {
-        let data = TensorHandle.allocate(dtype_of<T>(), shape, ComputeDevice.device_type());
+        let data = TensorHandle.allocate(dtype_of<T>(), shape, Device.current());
         @vbc(TENSOR_FILL, data, T.one());
         DynTensor { data, shape: List.from(shape) }
     }
@@ -381,7 +387,7 @@ implement<T: RealField> DynTensor<T> {
     public fn full(shape: &[USize], value: T) -> DynTensor<T>
         using [ComputeDevice]
     {
-        let data = TensorHandle.allocate(dtype_of<T>(), shape, ComputeDevice.device_type());
+        let data = TensorHandle.allocate(dtype_of<T>(), shape, Device.current());
         @vbc(TENSOR_FILL, data, value);
         DynTensor { data, shape: List.from(shape) }
     }
@@ -672,7 +678,7 @@ implement<T: RealField> TensorView<T> {
 public fn zeros<T: RealField>(shape: &[USize]) -> DynTensor<T>
     using [ComputeDevice]
 {
-    let data = TensorHandle.allocate(dtype_of<T>(), shape, ComputeDevice.device_type());
+    let data = TensorHandle.allocate(dtype_of<T>(), shape, Device.current());
     @vbc(TENSOR_FILL, data, T.zero());
     DynTensor { data, shape: List.from(shape) }
 }
@@ -681,7 +687,7 @@ public fn zeros<T: RealField>(shape: &[USize]) -> DynTensor<T>
 public fn ones<T: RealField>(shape: &[USize]) -> DynTensor<T>
     using [ComputeDevice]
 {
-    let data = TensorHandle.allocate(dtype_of<T>(), shape, ComputeDevice.device_type());
+    let data = TensorHandle.allocate(dtype_of<T>(), shape, Device.current());
     @vbc(TENSOR_FILL, data, T.one());
     DynTensor { data, shape: List.from(shape) }
 }
@@ -690,7 +696,7 @@ public fn ones<T: RealField>(shape: &[USize]) -> DynTensor<T>
 public fn full<T: RealField>(shape: &[USize], value: T) -> DynTensor<T>
     using [ComputeDevice]
 {
-    let data = TensorHandle.allocate(dtype_of<T>(), shape, ComputeDevice.device_type());
+    let data = TensorHandle.allocate(dtype_of<T>(), shape, Device.current());
     @vbc(TENSOR_FILL, data, value);
     DynTensor { data, shape: List.from(shape) }
 }
