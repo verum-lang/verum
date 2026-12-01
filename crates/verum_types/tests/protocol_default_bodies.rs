@@ -357,6 +357,33 @@ fn consuming_a_producer_cannot_return_an_item_borrowed_from_its_storage() {
 }
 
 #[test]
+fn static_self_members_follow_applied_protocol_bounds() {
+    accepted("type Seed is protocol { fn seed()->Int; fn value(self)->Int { Self.seed() } };");
+    let parents = "type Origin<T> is protocol { fn initial(input:T)->T; };
+        type Left<T> is protocol extends Origin<T> {}; type Right<T> is protocol extends Origin<T> {};";
+    accepted(&format!("{parents} type Combined is protocol extends Left<Bool> + Right<Bool> {{
+        fn value(self)->Bool {{ Self.initial(true) }} }};"));
+    for wrong in ["fn value(self)->Bool { Self.initial(19) }", "fn value(self)->Int { Self.initial(true) }", "fn value(self)->Bool { Self.initial() }"] {
+        rejected(&format!("{parents} type Combined is protocol extends Left<Bool> {{ {wrong} }};"));
+    }
+    rejected("type Unrelated is protocol { fn seed()->Int; }; type Rule is protocol { fn value(self)->Int { Self.seed() } };");
+    rejected("type Rule is protocol { fn seed(&self)->Int; fn value(self)->Int { Self.seed() } };");
+    rejected("type A is protocol { fn seed()->Int; }; type B is protocol { fn seed()->Int; };
+        type Rule is protocol extends A + B { fn value(self)->Int { Self.seed() } };");
+}
+
+#[test]
+fn static_self_calls_require_their_declared_context_and_async_scope() {
+    let service = "context Clock { fn number()->Int; }";
+    accepted(&format!("{service} type Fetch is protocol {{ fn obtain()->Int using [Clock];
+        fn read(self)->Int using [Clock] {{ Self.obtain() }} }};"));
+    rejected(&format!("{service} type Fetch is protocol {{ fn obtain()->Int using [Clock];
+        fn read(self)->Int {{ Self.obtain() }} }};"));
+    accepted("type Fetch is protocol { async fn obtain()->Int; async fn read(self)->Int { Self.obtain().await } };");
+    rejected("type Fetch is protocol { async fn obtain()->Int; fn read(self)->Int { Self.obtain().await } };");
+}
+
+#[test]
 fn associated_static_members_require_the_bound_on_that_projection() {
     let declarations = "type Origin is protocol { fn origin() -> Self; };";
     accepted(&format!("{declarations} type Family is protocol {{
