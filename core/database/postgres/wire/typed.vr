@@ -49,7 +49,7 @@ mount base.{Result, Ok, Err, Text, Maybe, None, Some};
 mount collections.List;
 mount core.database.common.error.{DbError, DecodeFault, EncodeFault};
 mount core.database.common.arena.{SpindleArena, ArenaScope, ApQuery};
-mount core.database.common.types.{ArenaSlice, ArenaWireBuf};
+mount core.database.common.types.{ArenaSlice, ArenaWireBuf, WireFormat, WireValue};
 mount core.database.postgres.wire.codec.{
     PG_TYPE_BOOL, PG_TYPE_BYTEA, PG_TYPE_INT2, PG_TYPE_INT4, PG_TYPE_INT8,
     PG_TYPE_FLOAT4, PG_TYPE_FLOAT8, PG_TYPE_TEXT, PG_TYPE_VARCHAR,
@@ -640,6 +640,23 @@ fn encode_typed_array(
         }
     }
     Result.Ok(true)
+}
+
+pub(in core.database.postgres) fn encode_result_cells(
+    oids: &[Int], cells: &[TypedValue], arena: &mut SpindleArena,
+) -> Result<List<WireValue>, DbError> {
+    if cells.len() != oids.len() { return Result.Err(encode_fault("prepared row width differs from its description")); }
+    let mut values: List<WireValue> = List.with_capacity(cells.len());
+    let mut i = 0;
+    while i < cells.len() as Int {
+        let wire = match &cells[i] {
+            TypedValue.TvNull => WireValue.WvNull,
+            cell => WireValue.WvPresent { bytes: encode_owned(oids[i], cell, arena)?, format: WireFormat.FmtBinary },
+        };
+        values.push(wire);
+        i += 1;
+    }
+    Result.Ok(values)
 }
 
 // Take ownership of the encoded bytes before rewinding the temporary arena.
