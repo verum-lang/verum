@@ -1,0 +1,21 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, spawn, send
+// @expected-error: E405
+module configured_spawn_requires_send;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.async.spawn_config.{SpawnConfig, spawn_with_config};
+mount core.async.task.JoinHandle;
+mount core.sync.Send;
+type Job is ();
+
+implement Future for Job {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> { Poll.Ready(13) }
+}
+fn submit() -> JoinHandle<Int> { spawn_with_config(SpawnConfig.new(), Job()) }
+
+fn main() {}

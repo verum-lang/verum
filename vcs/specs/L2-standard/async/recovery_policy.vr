@@ -1,0 +1,75 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, retry, circuit-breaker
+// @expected-exit: 0
+module recovery_policy;
+mount core.async.spawn_config.{CircuitBreakerConfig, RetryConfig};
+mount core.async.spawn_with.{CircuitBreaker, execute_with_retry, execute_with_retry_config};
+mount core.intrinsics.runtime.time.monotonic_nanos;
+
+// These callbacks are invoked synchronously, in order, by a single test thread.
+static mut ATTEMPTS: Int = 0;
+fn succeeds_on_third_call() -> Result<Int, Text> {
+    unsafe { ATTEMPTS = ATTEMPTS + 1; }
+    if unsafe { ATTEMPTS } < 3 { Result.Err("again") } else { Result.Ok(23) }
+}
+fn always_fails() -> Result<Int, Text> {
+    unsafe { ATTEMPTS = ATTEMPTS + 1; }
+    Result.Err("original")
+}
+
+fn probe_recovery_policy() -> Int {
+    unsafe { ATTEMPTS = 0; }
+    match execute_with_retry_config(always_fails, RetryConfig.new(0, 0, 0, 1)) {
+        Result.Err(why) => assert(why == "retry requires at least one attempt"),
+        Result.Ok(_) => panic("empty attempt budget ran a callback"),
+    }
+    assert_eq(unsafe { ATTEMPTS }, 0);
+
+    let start = monotonic_nanos();
+    match execute_with_retry_config(succeeds_on_third_call, RetryConfig.new(4, 2, 1, 200)) {
+        Result.Ok(value) => assert_eq(value, 23),
+        Result.Err(why) => panic(why),
+    }
+    assert(monotonic_nanos() - start >= 2_000_000_u64);
+    assert_eq(unsafe { ATTEMPTS }, 3);
+
+    unsafe { ATTEMPTS = 0; }
+    match execute_with_retry(always_fails, 2, 0) {
+        Result.Err(why) => assert(why == "original"),
+        Result.Ok(_) => panic("the final failure was lost"),
+    }
+    assert_eq(unsafe { ATTEMPTS }, 2);
+
+    let mut breaker = CircuitBreaker.new(CircuitBreakerConfig.new(2, 0, 2));
+    assert_eq(breaker.configuration().failures_to_open(), 2);
+    assert(breaker.is_call_allowed());
+    breaker.record_failure();
+    assert(breaker.is_call_allowed());
+    breaker.record_failure();
+    assert(breaker.is_call_allowed());
+    assert(breaker.is_call_allowed());
+    assert(!breaker.is_call_allowed());
+    breaker.record_failure();
+    assert(breaker.is_call_allowed());
+    assert(breaker.is_call_allowed());
+    assert(!breaker.is_call_allowed());
+    breaker.record_success();
+    assert(breaker.is_call_allowed());
+    assert(breaker.is_call_allowed());
+    assert(breaker.is_call_allowed());
+
+    let mut cooling = CircuitBreaker.new(CircuitBreakerConfig.new(1, 30_000, 1));
+    cooling.record_failure();
+    assert(!cooling.is_call_allowed());
+    cooling.record_success();
+    assert(!cooling.is_call_allowed());
+    let mut disabled = CircuitBreaker.new(CircuitBreakerConfig.new(0, 0, 0));
+    assert(disabled.is_call_allowed());
+    disabled.record_failure();
+    assert(!disabled.is_call_allowed());
+    73
+}
+
+fn main() { assert_eq(probe_recovery_policy(), 73); }
