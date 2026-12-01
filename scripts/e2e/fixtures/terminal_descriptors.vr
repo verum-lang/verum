@@ -1,0 +1,39 @@
+module terminal_descriptors;
+mount core.term.raw.screen.{get_terminal_size, query_cursor_position};
+mount core.term.raw.query_background_color;
+mount core.sys.common.FileDesc;
+mount core.io.protocols.IoErrorKind;
+
+fn probe_pty_size() -> Int {
+    match get_terminal_size(FileDesc.from_raw(0)) {
+        Result.Ok(size) => if size.columns == 101 && size.rows == 37 && size.pixel_width == Maybe.Some(640) && size.pixel_height == Maybe.Some(480) { 1 } else { 2 },
+        Result.Err(_) => 3,
+    }
+}
+fn probe_invalid_descriptor() -> Int {
+    match get_terminal_size(FileDesc.from_raw(-1)) { Result.Err(_) => 1, Result.Ok(_) => 2 }
+}
+
+fn probe_pty_cursor() -> Int {
+    let fd = FileDesc.from_raw(0);
+    match query_cursor_position(fd) { Result.Ok((11, 33)) => {}, _ => return 2 }
+    match query_cursor_position(fd) { Result.Err(error) if error.kind() is IoErrorKind.InvalidData => {}, _ => return 3 }
+    match query_cursor_position(fd) { Result.Err(error) if error.kind() is IoErrorKind.TimedOut => 1, _ => 4 }
+}
+
+fn probe_pty_color() -> Int {
+    let fd = FileDesc.from_raw(0);
+    match query_background_color(fd) { Maybe.Some(rgb) if rgb.r == 255 && rgb.g == 0 && rgb.b == 170 => {}, _ => return 2 }
+    match query_background_color(fd) { Maybe.Some(rgb) if rgb.r == 17 && rgb.g == 34 && rgb.b == 51 => {}, _ => return 3 }
+    if query_background_color(fd).is_some() { return 4; }
+    if query_background_color(fd).is_some() { return 5; }
+    1
+}
+
+fn main() {
+    assert(probe_pty_size() == 1);
+    assert(probe_invalid_descriptor() == 1);
+    assert(probe_pty_cursor() == 1);
+    assert(probe_pty_color() == 1);
+    print("terminal descriptor checks passed");
+}

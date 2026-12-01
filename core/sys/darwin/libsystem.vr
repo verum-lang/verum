@@ -43,6 +43,9 @@ extern {
     // File I/O
     // =========================================================================
 
+    /// The kernel consumes the pointer argument from the variadic ABI slot.
+    fn ioctl(fd: Int32, request: UInt64, ...) -> Int32;
+
     /// Read from file descriptor. C: `ssize_t read(int fd, void *buf, size_t nbyte)`.
     /// fd is `int` (i32); nbyte is `size_t` (i64 on 64-bit); return is `ssize_t` (i64). T0.4 fix.
     public fn read(fd: Int32, buf: &unsafe Byte, nbyte: Int) -> Int;
@@ -1199,6 +1202,14 @@ fn copy_path_nul(path_buf: &mut [Byte; 4096], path: &[Byte]) -> Result<(), OSErr
         i = i + 1;
     }
     path_buf[len] = 0 as Byte;
+    Result.Ok(())
+}
+
+/// Fill the four native UInt16 fields of Darwin's `struct winsize`.
+public(in core) fn read_terminal_window(fd: FileDesc, bytes: &mut [Byte]) -> Result<(), OSError> {
+    if bytes.len() < 8 { return Result.Err(OSError.from_code(EINVAL)); }
+    let result = unsafe { ioctl(fd.0, 0x40087468_u64, bytes.as_mut_ptr()) };
+    if result < 0 { return Result.Err(OSError.from_code(errno())); }
     Result.Ok(())
 }
 

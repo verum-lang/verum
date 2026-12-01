@@ -20,7 +20,13 @@
 )
 module core.term.raw;
 
-mount core.sys.{FileDesc, OSError};
+mount core.sys.common.{FileDesc, OSError};
+mount core.time.duration.Duration;
+mount core.time.instant.Instant;
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.{safe_read as read_descriptor, safe_write as write_descriptor};
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{read as read_descriptor, write as write_descriptor};
 mount core.io.{Read, Write, IoResult, StreamError, IoErrorKind};
 
 // =============================================================================
@@ -141,3 +147,136 @@ public type RawTerminal is protocol extends Read + Write {
     /// Show/hide cursor (DECTCEM).
     fn set_cursor_visible(&mut self, visible: Bool) -> IoResult<()>;
 };
+
+/// Poll an exclusively read descriptor for input, returning zero on timeout or error.
+@cfg(any(target_os = "linux", target_os = "macos"))
+public fn poll_read(fd: FileDesc, buf: &mut [Byte], timeout: Duration) -> Int {
+    let ms = timeout.as_millis();
+    let wait = if ms < 0 { -1 } else { ms.min(2147483647) };
+    match core.sys.common.poll_readable(fd.as_raw(), wait as Int32) {
+        Result.Ok(true) => match blocking_read(fd, buf) {
+            Result.Ok(n) => n,
+            Result.Err(_) => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// Read from terminal with timeout on Windows.
+/// Uses WaitForSingleObject with timeout.
+@cfg(target_os = "windows")
+public fn poll_read(fd: FileDesc, buf: &mut [Byte], timeout: Duration) -> Int {
+    mount core.sys.windows.kernel32.{WaitForSingleObject, WAIT_OBJECT_0};
+    let ms = timeout.as_millis();
+    let wait = if ms < 0 { 0xffffffff_u32 } else { ms.min(4294967294) as UInt32 };
+    if WaitForSingleObject(terminal_handle(fd), wait) != WAIT_OBJECT_0 { return 0; }
+    match blocking_read(fd, buf) { Result.Ok(count) => count, Result.Err(_) => 0 }
+}
+
+/// Read initialized bytes through a packed OS buffer and preserve short reads.
+@cfg(any(target_os = "linux", target_os = "macos"))
+public fn blocking_read(fd: FileDesc, buf: &mut [Byte]) -> IoResult<Int> {
+    if buf.len() == 0 { return Result.Ok(0); }
+    let mut packed: [Byte; 1024] = [0_u8; 1024];
+    let count = buf.len().min(packed.len());
+    match read_descriptor(fd, &mut packed[..count]) {
+        Result.Ok(n) => {
+            if n < 0 || n > count { return Result.Err(StreamError.Other("invalid terminal read count")); }
+            let mut i = 0;
+            while i < n { buf[i] = packed[i]; i = i + 1; }
+            Result.Ok(n)
+        },
+        Result.Err(e) => Result.Err(StreamError.from_os(e)),
+    }
+}
+
+/// Read from the supplied handle into a packed buffer.
+@cfg(target_os = "windows")
+public fn blocking_read(fd: FileDesc, buf: &mut [Byte]) -> IoResult<Int> {
+    mount core.sys.windows.kernel32.{ReadFile, GetLastError, Overlapped};
+    if buf.len() == 0 { return Result.Ok(0); }
+    let mut packed: [Byte; 1024] = [0_u8; 1024];
+    let count = buf.len().min(packed.len());
+    let mut used: UInt32 = 0;
+    let ok = ReadFile(terminal_handle(fd), (&mut packed[..count]).as_mut_ptr(), count as UInt32, &mut used, 0 as &unsafe mut Overlapped);
+    if ok == 0 { return Result.Err(StreamError.from_raw_os_error(GetLastError() as Int)); }
+    if used as Int > count { return Result.Err(StreamError.Other("invalid terminal read count")); }
+    let mut i = 0;
+    while i < used as Int { buf[i] = packed[i]; i += 1; }
+    Result.Ok(used as Int)
+}
+
+@cfg(target_os = "windows")
+public(in core.term.raw) fn terminal_handle(fd: FileDesc) -> core.sys.windows.ntdll.Handle {
+    mount core.sys.windows.kernel32.{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+    match fd.as_raw() {
+        0 => GetStdHandle(STD_INPUT_HANDLE),
+        1 => GetStdHandle(STD_OUTPUT_HANDLE),
+        2 => GetStdHandle(STD_ERROR_HANDLE),
+        raw => core.sys.windows.ntdll.Handle(raw),
+    }
+}
+
+@cfg(any(target_os = "macos", target_os = "linux"))
+fn write_packed(fd: FileDesc, bytes: &[Byte]) -> IoResult<Int> {
+    match write_descriptor(fd, bytes) {
+        Result.Ok(count) => Result.Ok(count),
+        Result.Err(error) => Result.Err(StreamError.from_os(error)),
+    }
+}
+
+@cfg(target_os = "windows")
+fn write_packed(fd: FileDesc, bytes: &[Byte]) -> IoResult<Int> {
+    mount core.sys.windows.kernel32.{WriteFile, GetLastError, Overlapped};
+    let mut used: UInt32 = 0;
+    let ok = WriteFile(terminal_handle(fd), bytes.as_ptr(), bytes.len() as UInt32, &mut used, 0 as &unsafe mut Overlapped);
+    if ok == 0 { return Result.Err(StreamError.from_raw_os_error(GetLastError() as Int)); }
+    Result.Ok(used as Int)
+}
+
+/// Read one terminal reply within 100 ms. Reading through its terminator leaves
+/// subsequent input on the descriptor. OSC replies accept either BEL or ST.
+public(in core.term.raw) fn read_terminal_reply(fd: FileDesc, bytes: &mut [Byte], end: Byte) -> IoResult<Int> {
+    let start = Instant.now();
+    let mut size = 0;
+    while size < bytes.len() {
+        let remaining = 100_000_000 - start.elapsed().as_nanos();
+        if remaining <= 0 { return Result.Err(StreamError.new(IoErrorKind.TimedOut)); }
+        let wait = Duration.from_millis((remaining + 999_999) / 1_000_000);
+        let mut single: [Byte; 1] = [0_u8; 1];
+        if poll_read(fd, &mut single[..], wait) != 1 { return Result.Err(StreamError.new(IoErrorKind.TimedOut)); }
+        let byte = single[0];
+        let stop = byte == end || (end == 7_u8 && byte == 92_u8 && size > 0 && bytes[size - 1] == 27_u8);
+        bytes[size] = byte;
+        size += 1;
+        if stop { return Result.Ok(size); }
+    }
+    Result.Err(StreamError.new(IoErrorKind.InvalidData))
+}
+
+/// Write the complete terminal control sequence, including after a short write.
+public(in core.term.raw) fn write_to_fd(fd: FileDesc, text: &Text) -> IoResult<()> {
+    let bytes = text.as_bytes();
+    let mut offset = 0;
+    let mut packed: [Byte; 256] = [0_u8; 256];
+    while offset < bytes.len() {
+        let count = (bytes.len() - offset).min(packed.len());
+        let mut i = 0;
+        while i < count { packed[i] = bytes[offset + i]; i += 1; }
+        let mut written = 0;
+        while written < count {
+            match write_packed(fd, &packed[written..count]) {
+                Result.Ok(0) => return Result.Err(StreamError.new(IoErrorKind.WriteZero)),
+                Result.Ok(n) => {
+                    if n < 0 || n > count - written { return Result.Err(StreamError.Other("invalid terminal write count")); }
+                    written += n;
+                }
+                Result.Err(error) => {
+                    if !(error.kind() is IoErrorKind.Interrupted) { return Result.Err(error); }
+                }
+            }
+        }
+        offset += count;
+    }
+    Result.Ok(())
+}
