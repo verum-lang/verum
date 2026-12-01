@@ -11,25 +11,9 @@ module core.database.sqlite.native.l3_btree.comparator;
 // Layer: 3
 // Spec: sqlite-native.md §10.4 (key ordering)
 //
-// B-tree cursors descend by comparing a `target_key` against the cell
-// keys at each level.  Three flavours of keys live in SQLite trees:
-//
-//   1. Table B-tree    — key = `rowid` (Int64)
-//   2. Index B-tree    — key = SQLite Record (List<Byte>) compared
-//                        column-by-column with collation
-//   3. Sorter ephemeral — key = synthetic Record built by SortRowStore
-//
-// Pre-fix: `cursor.vr` shipped only the cursor TYPE; no comparison
-// machinery existed, so the cursor couldn't actually seek.  This
-// module delivers the missing ordering layer.
-//
-// Architecture: a `KeyKind` sum type discriminates the key shape;
-// `SeekKey` carries the actual key payload; `cmp_keys` is the
-// branch-table comparator dispatching on the (key shape, cell shape)
-// pair.  All comparators are PURE — they consume `&` references
-// and return a `Ordering` (Less/Equal/Greater) without touching
-// the pager.
-// =============================================================================
+// A table key is a signed rowid. SkRecord carries an encoded record
+// with binary byte ordering. Schema and collation comparisons are provided
+// by record_compare.cmp_records_with_schema.
 
 mount collections.List;
 mount core.base.result.Result;
@@ -38,12 +22,7 @@ mount core.base.result.Result;
 // KeyKind / SeekKey
 // -----------------------------------------------------------------------------
 
-/// Discriminator for the three key flavours.  Tables key by Int64
-/// rowid; indices key by a SQLite-encoded Record (`MakeRecord`
-/// output) that the comparator decodes column-by-column with
-/// collation.  `KkRecordKey` carries the schema tuple required for
-/// per-column collation lookup; for the foundation pass we ship
-/// the BINARY collation only.
+/// Distinguishes signed rowids from byte record keys.
 public type KeyKind is
       KkRowId
     | KkRecord;
@@ -128,7 +107,7 @@ public fn cmp_keys(target: &SeekKey, cell: &CellKey) -> Result<Ordering, Text> {
             CkRecord(_) => Result.Err("cmp_keys: rowid target vs record cell".clone()),
         }
         SkRecord(t) => match cell {
-            CkRecord(c) => Result.Ok(cmp_bytes(&t, c)),
+            CkRecord(c) => Result.Ok(cmp_bytes(t, c)),
             CkRowId(_)  => Result.Err("cmp_keys: record target vs rowid cell".clone()),
         }
     }
@@ -154,15 +133,34 @@ public type BinarySearchResult is {
     public ordering: Ordering,
 };
 
-/// `cell_at` is a pure callback returning the cell key at index `i`
-/// (0-based).  Caller holds the page bytes; the comparator never
-/// touches the pager.
-///
-/// Algorithm: standard half-open binary search [lo, hi).  Returns
-/// `Equal` if a hit was found; otherwise the index of the first
-/// cell strictly greater than target (or `cell_count` if all are
-/// less).  Caller interprets this against `SeekOp` to decide the
-/// final cursor position.
+/// Half-open binary-search interval shared by the in-memory and paged readers.
+public(in core.database.sqlite.native.l3_btree) type CellSearch is {
+    low: Int, high: Int, count: Int,
+};
+
+implement CellSearch {
+    public(in core.database.sqlite.native.l3_btree) fn new(count: Int) -> CellSearch {
+        CellSearch { low: 0, high: count, count: count }
+    }
+
+    public(in core.database.sqlite.native.l3_btree) fn probe(&self) -> Maybe<Int> {
+        if self.low < self.high { Maybe.Some(self.low + (self.high - self.low) / 2) }
+        else { Maybe.None }
+    }
+
+    public(in core.database.sqlite.native.l3_btree) fn narrow(&mut self, mid: Int, order: Ordering) {
+        if order == Less { self.high = mid; }
+        else { self.low = mid + 1; }
+    }
+
+    public(in core.database.sqlite.native.l3_btree) fn insertion(&self) -> BinarySearchResult {
+        BinarySearchResult {
+            index: self.low, ordering: if self.low == self.count { Less } else { Greater },
+        }
+    }
+}
+
+/// Search keys supplied by a synchronous in-memory reader.
 public fn binary_search_cells<F>(
     cell_count: Int,
     target: &SeekKey,
@@ -170,33 +168,12 @@ public fn binary_search_cells<F>(
 ) -> Result<BinarySearchResult, Text>
 where F: fn(Int) -> CellKey
 {
-    let mut lo: Int = 0;
-    let mut hi: Int = cell_count;
-
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let ck = cell_at(mid);
-        let ord = match cmp_keys(target, &ck) {
-            Result.Ok(o)  => o,
-            Result.Err(e) => { return Result.Err(e); }
-        };
-        match ord {
-            Equal   => {
-                return Result.Ok(BinarySearchResult { index: mid, ordering: Equal });
-            }
-            Less    => {
-                // target < cell[mid] — search left half.
-                hi = mid;
-            }
-            Greater => {
-                // target > cell[mid] — search right half.
-                lo = mid + 1;
-            }
-        }
+    let mut search = CellSearch.new(cell_count);
+    while let Maybe.Some(mid) = search.probe() {
+        let key = cell_at(mid);
+        let order = cmp_keys(target, &key)?;
+        if order == Equal { return Result.Ok(BinarySearchResult { index: mid, ordering: Equal }); }
+        search.narrow(mid, order);
     }
-
-    Result.Ok(BinarySearchResult {
-        index: lo,
-        ordering: if lo == cell_count { Less } else { Greater },
-    })
+    Result.Ok(search.insertion())
 }

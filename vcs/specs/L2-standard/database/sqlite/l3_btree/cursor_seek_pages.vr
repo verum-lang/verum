@@ -1,0 +1,391 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, btree, cursor, overflow
+// @expected-exit: 0
+// @description: Seek table rowids and binary record keys on SQLite-format pages.
+
+module sqlite_seek_pages;
+mount core.collections.list.List;
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.database.sqlite.native.l3_btree.btree.{btree_new, BtreeKind, BtreeError};
+mount core.database.sqlite.native.l3_btree.cursor.{BtreeCursor, cursor_new, cursor_current_page, cursor_current_cell, cursor_is_valid};
+mount core.database.sqlite.native.l3_btree.cursor_seek.{PageStore, page_store_new, SeekOutcome, cursor_seek, cursor_first, cursor_last, cursor_next, cursor_prev};
+mount core.database.sqlite.native.l3_btree.comparator.{CellKey, SeekKey, binary_search_cells, cmp_keys};
+mount core.database.sqlite.native.l4_vdbe.cursor_btree_bridge.{op_column, CursorBridgeError};
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.btree_seek_op_codes.op.SeekOp;
+
+fn blank(size: Int) -> List<Byte> {
+    let mut page: List<Byte> = List.with_capacity(size);
+    let mut i = 0;
+    while i < size { page.push(0_u8); i = i + 1; }
+    page
+}
+
+// SQLite used 512-byte pages for a rowid table and a WITHOUT ROWID table
+// with three 1100-byte BLOB primary keys. Unspecified bytes are zero.
+fn sqlite_page(number: Int) -> List<Byte> {
+    let mut page = blank(512);
+    if number == 2 {
+        page[0] = 13_u8; page[4] = 3_u8; page[5] = 1_u8;
+        page[6] = 244_u8; page[8] = 1_u8; page[9] = 252_u8;
+        page[10] = 1_u8; page[11] = 248_u8; page[12] = 1_u8;
+        page[13] = 244_u8; page[500] = 2_u8; page[501] = 35_u8;
+        page[502] = 2_u8; page[504] = 2_u8; page[505] = 7_u8;
+        page[506] = 2_u8; page[508] = 2_u8; page[510] = 2_u8;
+    }
+    if number == 3 {
+        page[0] = 10_u8; page[4] = 3_u8; page[6] = 233_u8;
+        page[8] = 1_u8; page[9] = 163_u8; page[10] = 1_u8;
+        page[11] = 70_u8; page[13] = 233_u8; page[233] = 136_u8;
+        page[234] = 79_u8; page[235] = 3_u8; page[236] = 145_u8;
+        page[237] = 36_u8; page[325] = 8_u8; page[326] = 136_u8;
+        page[327] = 79_u8; page[328] = 3_u8; page[329] = 145_u8;
+        page[330] = 36_u8; page[418] = 6_u8; page[419] = 136_u8;
+        page[420] = 79_u8; page[421] = 3_u8; page[422] = 145_u8;
+        page[423] = 36_u8; page[511] = 4_u8;
+    }
+    if number == 4 {
+        page[3] = 5_u8;
+    }
+    if number == 5 {
+        page[511] = 33_u8;
+    }
+    if number == 6 {
+        page[3] = 7_u8;
+    }
+    if number == 7 {
+        page[511] = 97_u8;
+    }
+    if number == 8 {
+        page[3] = 9_u8;
+    }
+    if number == 9 {
+        page[511] = 225_u8;
+    }
+    page
+}
+
+fn database() -> PageStore {
+    let mut store = page_store_new();
+    let mut n = 2;
+    while n <= 9 { store.install(n, sqlite_page(n)); n = n + 1; }
+    store
+}
+
+fn row_cursor(root: Int) -> BtreeCursor {
+    let tree = match btree_new(BtreeKind.TableBtree, root, 512, 0) {
+        Result.Ok(tree) => tree, Result.Err(_) => panic("invalid test tree"),
+    };
+    cursor_new(&tree)
+}
+
+fn key_cursor(root: Int) -> BtreeCursor {
+    let tree = match btree_new(BtreeKind.IndexBtree, root, 512, 0) {
+        Result.Ok(tree) => tree, Result.Err(_) => panic("invalid test tree"),
+    };
+    cursor_new(&tree)
+}
+
+fn blob_key(last: Byte) -> SeekKey {
+    let mut bytes = blank(1103);
+    bytes[0] = 3_u8; bytes[1] = 145_u8; bytes[2] = 36_u8;
+    bytes[1102] = last;
+    SeekKey.SkRecord(bytes)
+}
+
+fn probe_rowids() -> Int {
+    let pages = database();
+    let mut c = row_cursor(2);
+    if !(cursor_seek(&mut c, &pages, &SeekKey.SkRowId(0_i64), SeekOp.SoEq) is Result.Ok(SeekOutcome.SoExactMatch)) { return 0; }
+    if cursor_current_cell(&c) != 0 { return 0; }
+    if !(cursor_seek(&mut c, &pages, &SeekKey.SkRowId(5_i64), SeekOp.SoGe) is Result.Ok(SeekOutcome.SoFoundLarger)) { return 0; }
+    if cursor_current_cell(&c) != 1 { return 0; }
+    if !(cursor_seek(&mut c, &pages, &SeekKey.SkRowId(5_i64), SeekOp.SoLe) is Result.Ok(SeekOutcome.SoFoundSmaller)) { return 0; }
+    if cursor_current_cell(&c) != 0 { return 0; }
+    if !(cursor_seek(&mut c, &pages, &SeekKey.SkRowId(5_i64), SeekOp.SoEq) is Result.Ok(SeekOutcome.SoEmpty)) { return 0; }
+    if cursor_is_valid(&c) { return 0; }
+    1
+}
+
+fn probe_overflow_keys() -> Int {
+    let pages = database();
+    let mut c = key_cursor(3);
+    if !(cursor_seek(&mut c, &pages, &blob_key(33_u8), SeekOp.SoEq) is Result.Ok(SeekOutcome.SoExactMatch)) { return 0; }
+    if cursor_current_cell(&c) != 0 { return 0; }
+    if !(cursor_seek(&mut c, &pages, &blob_key(225_u8), SeekOp.SoLe) is Result.Ok(SeekOutcome.SoExactMatch)) { return 0; }
+    if cursor_current_cell(&c) != 2 { return 0; }
+    if !(cursor_seek(&mut c, &pages, &blob_key(97_u8), SeekOp.SoGt) is Result.Ok(SeekOutcome.SoFoundLarger)) { return 0; }
+    if cursor_current_cell(&c) != 2 { return 0; }
+    if !(cursor_seek(&mut c, &pages, &blob_key(96_u8), SeekOp.SoGe) is Result.Ok(SeekOutcome.SoFoundLarger)) { return 0; }
+    if cursor_current_cell(&c) != 1 { return 0; }
+    if !(cursor_seek(&mut c, &pages, &blob_key(33_u8), SeekOp.SoLt) is Result.Ok(SeekOutcome.SoEmpty)) { return 0; }
+    if !(cursor_seek(&mut c, &pages, &blob_key(225_u8), SeekOp.SoGt) is Result.Ok(SeekOutcome.SoPastEnd)) { return 0; }
+    1
+}
+
+fn probe_bad_cells() -> Int {
+    let mut pages = database();
+    let mut c = row_cursor(2);
+    let mut bad = sqlite_page(2);
+    // The middle cell points to a truncated varint at the last byte.
+    bad[10] = 1_u8; bad[11] = 255_u8; bad[511] = 128_u8;
+    pages.install(2, bad);
+    if !(cursor_seek(&mut c, &pages, &SeekKey.SkRowId(0_i64), SeekOp.SoEq) is Result.Err(BtreeError.CorruptPage(2))) { return 0; }
+    if cursor_is_valid(&c) { return 0; }
+    let mut pointer = sqlite_page(2);
+    pointer[10] = 0_u8; pointer[11] = 5_u8;
+    pages.install(2, pointer);
+    if !(cursor_seek(&mut c, &pages, &SeekKey.SkRowId(0_i64), SeekOp.SoEq) is Result.Err(BtreeError.CorruptPage(2))) { return 0; }
+    1
+}
+
+fn probe_bad_overflow() -> Int {
+    let mut pages = database();
+    let mut c = key_cursor(3);
+    let mut repeat = sqlite_page(6);
+    repeat[3] = 6_u8;
+    pages.install(6, repeat);
+    if !(cursor_seek(&mut c, &pages, &blob_key(97_u8), SeekOp.SoEq) is Result.Err(BtreeError.CorruptPage(3))) { return 0; }
+    if cursor_is_valid(&c) { return 0; }
+    let mut absent = sqlite_page(6);
+    absent[3] = 250_u8;
+    pages.install(6, absent);
+    if !(cursor_seek(&mut c, &pages, &blob_key(97_u8), SeekOp.SoEq) is Result.Err(BtreeError.PageNotFound(250))) { return 0; }
+    pages.install(6, sqlite_page(6));
+    let mut extra = sqlite_page(7);
+    extra[3] = 222_u8;
+    pages.install(7, extra);
+    if !(cursor_seek(&mut c, &pages, &blob_key(97_u8), SeekOp.SoEq) is Result.Err(BtreeError.CorruptPage(3))) { return 0; }
+    1
+}
+
+// Pages from a second 512-byte SQLite database: four table leaves and
+// three index leaves. The index root physically stores the 70 and 130 keys.
+fn branch_page(number: Int) -> List<Byte> {
+    let mut page = blank(512);
+    if number == 2 {
+        page[0] = 5_u8; page[4] = 3_u8; page[5] = 1_u8;
+        page[6] = 241_u8; page[11] = 7_u8; page[12] = 1_u8;
+        page[13] = 251_u8; page[14] = 1_u8; page[15] = 246_u8;
+        page[16] = 1_u8; page[17] = 241_u8; page[500] = 6_u8;
+        page[501] = 60_u8; page[505] = 5_u8; page[506] = 40_u8;
+        page[510] = 4_u8; page[511] = 20_u8;
+    }
+    if number == 3 {
+        page[0] = 2_u8; page[4] = 2_u8; page[5] = 1_u8;
+        page[6] = 120_u8; page[11] = 10_u8; page[12] = 1_u8;
+        page[13] = 188_u8; page[14] = 1_u8; page[15] = 120_u8;
+        page[379] = 9_u8; page[380] = 63_u8; page[381] = 3_u8;
+        page[382] = 129_u8; page[383] = 4_u8; page[443] = 130_u8;
+        page[447] = 8_u8; page[448] = 63_u8; page[449] = 3_u8;
+        page[450] = 129_u8; page[451] = 4_u8; page[511] = 70_u8;
+    }
+    if number == 4 {
+        page[0] = 13_u8; page[4] = 2_u8; page[6] = 110_u8;
+        page[8] = 1_u8; page[9] = 55_u8; page[11] = 110_u8;
+        page[110] = 129_u8; page[111] = 70_u8; page[112] = 20_u8;
+        page[113] = 3_u8; page[114] = 131_u8; page[115] = 18_u8;
+        page[311] = 129_u8; page[312] = 70_u8; page[313] = 10_u8;
+        page[314] = 3_u8; page[315] = 131_u8; page[316] = 18_u8;
+    }
+    if number == 5 {
+        page[0] = 13_u8; page[4] = 2_u8; page[6] = 110_u8;
+        page[8] = 1_u8; page[9] = 55_u8; page[11] = 110_u8;
+        page[110] = 129_u8; page[111] = 70_u8; page[112] = 40_u8;
+        page[113] = 3_u8; page[114] = 131_u8; page[115] = 18_u8;
+        page[311] = 129_u8; page[312] = 70_u8; page[313] = 30_u8;
+        page[314] = 3_u8; page[315] = 131_u8; page[316] = 18_u8;
+    }
+    if number == 6 {
+        page[0] = 13_u8; page[4] = 2_u8; page[6] = 110_u8;
+        page[8] = 1_u8; page[9] = 55_u8; page[11] = 110_u8;
+        page[110] = 129_u8; page[111] = 70_u8; page[112] = 60_u8;
+        page[113] = 3_u8; page[114] = 131_u8; page[115] = 18_u8;
+        page[311] = 129_u8; page[312] = 70_u8; page[313] = 50_u8;
+        page[314] = 3_u8; page[315] = 131_u8; page[316] = 18_u8;
+    }
+    if number == 7 {
+        page[0] = 13_u8; page[4] = 2_u8; page[6] = 110_u8;
+        page[8] = 1_u8; page[9] = 55_u8; page[11] = 110_u8;
+        page[110] = 129_u8; page[111] = 70_u8; page[112] = 80_u8;
+        page[113] = 3_u8; page[114] = 131_u8; page[115] = 18_u8;
+        page[311] = 129_u8; page[312] = 70_u8; page[313] = 70_u8;
+        page[314] = 3_u8; page[315] = 131_u8; page[316] = 18_u8;
+    }
+    if number == 8 {
+        page[0] = 10_u8; page[4] = 6_u8; page[6] = 128_u8;
+        page[8] = 1_u8; page[9] = 192_u8; page[10] = 1_u8;
+        page[11] = 128_u8; page[12] = 1_u8; page[13] = 64_u8;
+        page[14] = 1_u8; page[17] = 192_u8; page[19] = 128_u8;
+        page[21] = 64_u8; page[128] = 63_u8; page[129] = 3_u8;
+        page[130] = 129_u8; page[131] = 4_u8; page[191] = 60_u8;
+        page[192] = 63_u8; page[193] = 3_u8; page[194] = 129_u8;
+        page[195] = 4_u8; page[255] = 50_u8; page[256] = 63_u8;
+        page[257] = 3_u8; page[258] = 129_u8; page[259] = 4_u8;
+        page[319] = 40_u8; page[320] = 63_u8; page[321] = 3_u8;
+        page[322] = 129_u8; page[323] = 4_u8; page[383] = 30_u8;
+        page[384] = 63_u8; page[385] = 3_u8; page[386] = 129_u8;
+        page[387] = 4_u8; page[447] = 20_u8; page[448] = 63_u8;
+        page[449] = 3_u8; page[450] = 129_u8; page[451] = 4_u8;
+        page[511] = 10_u8;
+    }
+    if number == 9 {
+        page[0] = 10_u8; page[1] = 1_u8; page[2] = 64_u8;
+        page[4] = 5_u8; page[6] = 64_u8; page[8] = 1_u8;
+        page[9] = 192_u8; page[10] = 1_u8; page[13] = 192_u8;
+        page[15] = 128_u8; page[17] = 64_u8; page[18] = 1_u8;
+        page[19] = 128_u8; page[20] = 1_u8; page[21] = 64_u8;
+        page[64] = 63_u8; page[65] = 3_u8; page[66] = 129_u8;
+        page[67] = 4_u8; page[127] = 120_u8; page[128] = 63_u8;
+        page[129] = 3_u8; page[130] = 129_u8; page[131] = 4_u8;
+        page[191] = 110_u8; page[192] = 63_u8; page[193] = 3_u8;
+        page[194] = 129_u8; page[195] = 4_u8; page[255] = 100_u8;
+        page[256] = 63_u8; page[257] = 3_u8; page[258] = 129_u8;
+        page[259] = 4_u8; page[319] = 90_u8; page[323] = 128_u8;
+        page[448] = 63_u8; page[449] = 3_u8; page[450] = 129_u8;
+        page[451] = 4_u8; page[511] = 80_u8;
+    }
+    if number == 10 {
+        page[0] = 10_u8; page[4] = 5_u8; page[6] = 192_u8;
+        page[8] = 1_u8; page[9] = 192_u8; page[10] = 1_u8;
+        page[11] = 128_u8; page[12] = 1_u8; page[13] = 64_u8;
+        page[14] = 1_u8; page[17] = 192_u8; page[192] = 63_u8;
+        page[193] = 3_u8; page[194] = 129_u8; page[195] = 4_u8;
+        page[255] = 180_u8; page[256] = 63_u8; page[257] = 3_u8;
+        page[258] = 129_u8; page[259] = 4_u8; page[319] = 170_u8;
+        page[320] = 63_u8; page[321] = 3_u8; page[322] = 129_u8;
+        page[323] = 4_u8; page[383] = 160_u8; page[384] = 63_u8;
+        page[385] = 3_u8; page[386] = 129_u8; page[387] = 4_u8;
+        page[447] = 150_u8; page[448] = 63_u8; page[449] = 3_u8;
+        page[450] = 129_u8; page[451] = 4_u8; page[511] = 140_u8;
+    }
+    page
+}
+
+fn branch_store() -> PageStore {
+    let mut pages = page_store_new();
+    let mut i = 2;
+    while i <= 10 { pages.install(i, branch_page(i)); i = i + 1; }
+    pages
+}
+
+fn index_key(tail: Byte) -> SeekKey {
+    let mut key = blank(63);
+    key[0] = 3_u8; key[1] = 0x81_u8; key[2] = 4_u8; key[62] = tail;
+    SeekKey.SkRecord(key)
+}
+
+fn probe_table_branches() -> Int {
+    let pages = branch_store();
+    let mut c = row_cursor(2);
+    if !(cursor_seek(&mut c, &pages, &SeekKey.SkRowId(25_i64), SeekOp.SoLe) is Result.Ok(SeekOutcome.SoFoundSmaller)) { return 0; }
+    if cursor_current_page(&c) != 4 || cursor_current_cell(&c) != 1 { return 0; }
+    if !(cursor_next(&mut c, &pages) is Result.Ok(true)) || cursor_current_page(&c) != 5 || cursor_current_cell(&c) != 0 { return 0; }
+    if !(cursor_prev(&mut c, &pages) is Result.Ok(true)) || cursor_current_page(&c) != 4 || cursor_current_cell(&c) != 1 { return 0; }
+    if !(cursor_seek(&mut c, &pages, &SeekKey.SkRowId(20_i64), SeekOp.SoGt) is Result.Ok(SeekOutcome.SoFoundLarger)) { return 0; }
+    if cursor_current_page(&c) != 5 || cursor_current_cell(&c) != 0 { return 0; }
+    if !(cursor_last(&mut c, &pages) is Result.Ok(true)) || cursor_current_page(&c) != 7 || cursor_current_cell(&c) != 1 { return 0; }
+    if !(cursor_first(&mut c, &pages) is Result.Ok(true)) || cursor_current_page(&c) != 4 || cursor_current_cell(&c) != 0 { return 0; }
+    1
+}
+
+fn probe_index_branches() -> Int {
+    let pages = branch_store();
+    let mut c = key_cursor(3);
+    if !(cursor_seek(&mut c, &pages, &index_key(70_u8), SeekOp.SoEq) is Result.Ok(SeekOutcome.SoExactMatch)) { return 0; }
+    if cursor_current_page(&c) != 3 || cursor_current_cell(&c) != 0 { return 0; }
+    if !(cursor_next(&mut c, &pages) is Result.Ok(true)) || cursor_current_page(&c) != 9 || cursor_current_cell(&c) != 0 { return 0; }
+    if !(cursor_prev(&mut c, &pages) is Result.Ok(true)) || cursor_current_page(&c) != 3 || cursor_current_cell(&c) != 0 { return 0; }
+    if !(cursor_seek(&mut c, &pages, &index_key(130_u8), SeekOp.SoLt) is Result.Ok(SeekOutcome.SoFoundSmaller)) { return 0; }
+    if cursor_current_page(&c) != 9 || cursor_current_cell(&c) != 4 { return 0; }
+    if !(cursor_seek(&mut c, &pages, &index_key(129_u8), SeekOp.SoGe) is Result.Ok(SeekOutcome.SoFoundLarger)) { return 0; }
+    if cursor_current_page(&c) != 3 || cursor_current_cell(&c) != 1 { return 0; }
+    1
+}
+
+fn probe_bad_children() -> Int {
+    let mut pages = branch_store();
+    let mut c = row_cursor(2);
+    let mut broken = branch_page(2);
+    broken[510] = 0_u8;
+    pages.install(2, broken);
+    if !(cursor_seek(&mut c, &pages, &SeekKey.SkRowId(10_i64), SeekOp.SoEq) is Result.Err(BtreeError.CorruptPage(2))) { return 0; }
+    let mut cycle = branch_page(2);
+    cycle[510] = 2_u8;
+    pages.install(2, cycle);
+    if !(cursor_seek(&mut c, &pages, &SeekKey.SkRowId(10_i64), SeekOp.SoEq) is Result.Err(BtreeError.CorruptPage(2))) { return 0; }
+    let mut absent = branch_page(2);
+    absent[11] = 31_u8;
+    pages.install(2, absent);
+    if !(cursor_seek(&mut c, &pages, &SeekKey.SkRowId(80_i64), SeekOp.SoEq) is Result.Err(BtreeError.PageNotFound(31))) { return 0; }
+    let mut wrong = branch_page(2);
+    wrong[11] = 8_u8;
+    pages.install(2, wrong);
+    if !(cursor_seek(&mut c, &pages, &SeekKey.SkRowId(80_i64), SeekOp.SoEq) is Result.Err(BtreeError.CorruptPage(8))) { return 0; }
+    1
+}
+
+fn probe_column_after_seek() -> Int {
+    let mut pages = database();
+    let mut c = key_cursor(3);
+    if !(cursor_seek(&mut c, &pages, &blob_key(225_u8), SeekOp.SoEq) is Result.Ok(SeekOutcome.SoExactMatch)) { return 0; }
+    match op_column(&c, &pages, 0) {
+        Result.Ok(Register.RBlob(blob)) => {
+            if blob.len() != 1100 || blob[0] != 0_u8 || blob[1099] != 225_u8 { return 0; }
+        }
+        _ => return 0,
+    }
+    let mut missing = sqlite_page(8);
+    missing[3] = 38_u8;
+    pages.install(8, missing);
+    if !(op_column(&c, &pages, 0) is Result.Err(CursorBridgeError.BePageNotFound(38))) { return 0; }
+    1
+}
+
+fn probe_absent_root_and_empty_child() -> Int {
+    let mut store = branch_store();
+    let mut absent = row_cursor(99);
+    if !(cursor_seek(&mut absent, &store, &SeekKey.SkRowId(0_i64), SeekOp.SoEq) is Result.Err(BtreeError.InvalidRootPage(99))) { return 0; }
+    let mut empty = blank(512);
+    empty[0] = 13_u8; empty[5] = 2_u8;
+    store.install(4, empty);
+    let mut c = row_cursor(2);
+    if !(cursor_seek(&mut c, &store, &SeekKey.SkRowId(10_i64), SeekOp.SoGe) is Result.Err(BtreeError.CorruptPage(4))) { return 0; }
+    if cursor_is_valid(&c) { return 0; }
+    1
+}
+
+fn counted_key(i: Int) -> CellKey { CellKey.CkRowId((i * 3) as Int64) }
+
+fn probe_comparator() -> Int {
+    let target = SeekKey.SkRowId(6_i64);
+    let pos = match binary_search_cells(4, &target, counted_key) {
+        Result.Ok(pos) => pos, Result.Err(_) => return 0,
+    };
+    if pos.index != 2 || pos.ordering != Equal { return 0; }
+    let bytes: List<Byte> = [2_u8, 41_u8];
+    let earlier: List<Byte> = [2_u8, 39_u8];
+    let equal: List<Byte> = [2_u8, 41_u8];
+    let key = SeekKey.SkRecord(bytes);
+    if !(cmp_keys(&key, &CellKey.CkRecord(earlier)) is Result.Ok(Greater)) { return 0; }
+    if !(cmp_keys(&key, &CellKey.CkRecord(equal)) is Result.Ok(Equal)) { return 0; }
+    if !(cmp_keys(&key, &CellKey.CkRowId(0_i64)) is Result.Err(_)) { return 0; }
+    1
+}
+
+fn main() -> Int {
+    assert(probe_comparator() == 1);
+    assert(probe_absent_root_and_empty_child() == 1);
+    assert(probe_column_after_seek() == 1);
+    assert(probe_bad_children() == 1);
+    assert(probe_table_branches() == 1);
+    assert(probe_index_branches() == 1);
+    assert(probe_rowids() == 1);
+    assert(probe_overflow_keys() == 1);
+    assert(probe_bad_cells() == 1);
+    assert(probe_bad_overflow() == 1);
+    0
+}

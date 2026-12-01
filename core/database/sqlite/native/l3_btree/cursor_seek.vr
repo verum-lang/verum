@@ -11,47 +11,24 @@ module core.database.sqlite.native.l3_btree.cursor_seek;
 // Layer: 3
 // Spec: sqlite-native.md §10.3 / §10.4
 //
-// Pre-fix: `cursor.vr` shipped the cursor TYPE + low-level path
-// helpers (`descend` / `ascend` / `bump_cell`) but NO seek
-// algorithm.  The L4 cursor opcodes (Column / Next / SeekGE) had
-// nothing to call.
-//
-// Post-fix: this module delivers the full seek + next/prev surface:
-//
-//   * `cursor_seek(c, &mut pager, key, op)` — root-to-leaf descent
-//     with binary search at each level.  Positions the cursor at
-//     the matching cell per the SeekOp semantics (Eq/Ge/Le/Gt/Lt).
-//   * `cursor_next(c, &mut pager)` — advance to the next cell in
-//     in-order traversal.  Crosses page boundaries by ascending the
-//     path and re-descending into the next subtree.
-//   * `cursor_prev(c, &mut pager)` — symmetric backward step.
-//   * `cursor_first(c, &mut pager)` — leftmost leaf, cell 0.
-//   * `cursor_last(c, &mut pager)` — rightmost leaf, last cell.
-//
-// All seek paths operate on PageStore — a tiny abstraction over
-// "give me the bytes of page N".  In production this is backed by
-// the WalPager / PagerActor; tests inject a `Map<Int, List<Byte>>`
-// directly so they don't need a full pager fixture.
-// =============================================================================
+// A path records the child slot selected at each interior page. Table
+// separators route rowids to leaves. Index separators are also records and
+// participate in seek and in-order traversal.
 
 mount collections.{List, Map};
 mount base.{Result, Ok, Err, Text, Maybe};
 mount core.database.sqlite.native.l3_btree.cursor.{
-    BtreeCursor, cursor_root, cursor_is_valid, cursor_is_at_end,
+    BtreeCursor, cursor_root, cursor_is_valid, cursor_is_at_end, cursor_depth,
     cursor_current_page, cursor_current_cell,
 };
-mount core.database.sqlite.native.l3_btree.btree.{Btree, BtreeError};
+mount core.database.sqlite.native.l3_btree.btree.BtreeError;
 mount core.database.sqlite.native.l3_btree.page_layout.{
-    PageKind, TableLeaf, TableInterior, IndexLeaf, IndexInterior,
-    PageHeader, parse_page_header, parse_cell_pointer_array,
-    parse_cell, CellParts, TableLeafCell, TableInteriorCell,
-    IndexLeafCell, IndexInteriorCell, PageLayoutError,
+    PageHeader, LocalPayloadBudget, compute_local_payload_budget,
+    CellParts, TableLeafCell, TableInteriorCell, IndexLeafCell, IndexInteriorCell,
     page_kind_is_interior, page_kind_is_table,
 };
 mount core.database.sqlite.native.l3_btree.comparator.{
-    KeyKind, SeekKey, CellKey, CkRowId, CkRecord,
-    SkRowId, SkRecord,
-    cmp_keys, binary_search_cells, BinarySearchResult,
+    SeekKey, CellKey, CkRowId, CkRecord, cmp_keys, CellSearch, BinarySearchResult,
 };
 mount core.database.sqlite.native.btree_seek_op_codes.op.{
     SeekOp, SoEq, SoGe, SoLe, SoGt, SoLt,
@@ -61,10 +38,7 @@ mount core.database.sqlite.native.btree_seek_op_codes.op.{
 // PageStore — abstraction over "fetch page N's bytes"
 // -----------------------------------------------------------------------------
 
-/// Pure read-only abstraction over the pager.  The seek code never
-/// MUTATES pages — that's the balance/insert path's job.  By
-/// taking a `&PageStore` we keep `cursor_seek` pure and trivially
-/// testable (the test injects a `Map<Int, List<Byte>>`).
+/// Database pages indexed by their SQLite page numbers.
 public type PageStore is {
     pages: Map<Int, List<Byte>>,
 };
@@ -78,14 +52,43 @@ implement PageStore {
         self.pages.insert(page_no, bytes);
     }
 
-    /// Fetch page bytes.  Returns `Maybe.None` if the page is absent —
-    /// caller surfaces this as `BtreeError.PageNotFound`.
+    /// Fetch an owned snapshot of the installed page.
     public fn fetch(&self, page_no: Int) -> Maybe<List<Byte>> {
         match self.pages.get(&page_no) {
             Maybe.Some(bs) => Maybe.Some(clone_bytes(bs)),
             Maybe.None => Maybe.None,
         }
     }
+
+    /// Reconstruct the declared payload from its inline bytes and linked pages.
+    public(in core.database.sqlite.native) fn read_payload(
+        &self, page: Int, size: Int, usable: Int, local: &[Byte], total: Int64, first: UInt32,
+    ) -> Result<List<Byte>, BtreeError> {
+        if usable <= 4 || usable > size || total < (local.len() as Int64) || (total as Int) as Int64 != total {
+            return Result.Err(CorruptPage(page));
+        }
+        let mut bytes = List.from_slice(local);
+        let mut next = first;
+        let mut seen: Map<Int, Bool> = Map.new();
+        while bytes.len() < (total as Int) {
+            let number = next as Int;
+            if next < 2_u32 || next == 0xffffffff_u32 || number == page || seen.insert(number, true) is Maybe.Some(_) {
+                return Result.Err(CorruptPage(page));
+            }
+            let block = match self.fetch(number) {
+                Maybe.Some(block) => block,
+                Maybe.None => return Result.Err(PageNotFound(number)),
+            };
+            if block.len() != size { return Result.Err(CorruptPage(number)); }
+            let count = ((total as Int) - bytes.len()).min(usable - 4);
+            bytes.extend_from_slice(&block[4..4 + count]);
+            next = ((block[0] as UInt32) << 24) | ((block[1] as UInt32) << 16)
+                | ((block[2] as UInt32) << 8) | (block[3] as UInt32);
+        }
+        if next != 0_u32 { return Result.Err(CorruptPage(page)); }
+        Result.Ok(bytes)
+    }
+
 }
 
 fn clone_bytes(src: &List<Byte>) -> List<Byte> {
@@ -108,8 +111,8 @@ public type SeekOutcome is
                           // (relevant for Ge/Gt)
     | SoFoundSmaller     // cursor at the last cell whose key < target
                           // (relevant for Le/Lt)
-    | SoEmpty            // tree is empty; cursor is invalid
-    | SoPastEnd;         // target > every key; cursor at_end
+    | SoEmpty            // empty tree, absent exact key, or no qualifying lower key
+    | SoPastEnd;         // forward range exhausted
 
 public fn outcome_name(o: &SeekOutcome) -> Text {
     match o {
@@ -125,414 +128,231 @@ public fn outcome_name(o: &SeekOutcome) -> Text {
 // Seek — root-to-leaf descent
 // -----------------------------------------------------------------------------
 
-/// Seat the cursor at the cell matching `(target, op)`.
-///
-/// Algorithm:
-///   1. Reset cursor to root, push (root, 0).
-///   2. While current page is INTERIOR:
-///        binary-search the cell-key array
-///        descend via the child pointer indicated by the search
-///        push the new (page, 0) onto the cursor path
-///   3. At LEAF:
-///        binary-search again to find the final position
-///        adjust per `op` (Eq exact-only, Ge first ≥, Le last ≤, etc.)
-///   4. Return SeekOutcome.
+/// Seek a rowid or a binary record key. Only an actual row is a successful position.
 public fn cursor_seek(
-    c: &mut BtreeCursor,
-    pages: &PageStore,
-    target: &SeekKey,
-    op: SeekOp,
+    c: &mut BtreeCursor, pages: &PageStore, target: &SeekKey, op: SeekOp,
 ) -> Result<SeekOutcome, BtreeError> {
-    // Re-root the path.
-    cursor_root(c)?;
-
-    // An empty interior root still has a right child to search.
-    let root_page = cursor_current_page(c);
-    let root_bytes = match pages.fetch(root_page) {
-        Maybe.Some(b) => b,
-        Maybe.None    => return Result.Err(InvalidRootPage(root_page)),
-    };
-    let root_hdr = match parse_page_header(root_bytes.as_slice(), page_header_offset(root_page)) {
-        Result.Ok(p)  => p,
-        Result.Err(_) => return Result.Err(CorruptPage(root_page)),
-    };
-    if root_hdr.cell_count() == 0 && !page_kind_is_interior(root_hdr.kind()) {
-        c.mark_at_end();
-        return Result.Ok(SoEmpty);
+    match seek_position(c, pages, target, op) {
+        Result.Ok(outcome) => Result.Ok(outcome),
+        Result.Err(error) => { c.invalidate(); Result.Err(error) }
     }
+}
 
-    // Descent loop.  Each iteration either descends into a child
-    // (interior page) or breaks out (leaf page).
-    let mut depth: Int = 0;
-    let max_depth: Int = 64;   // SQLite enforces a hard cap; matches.
+fn seek_position(
+    c: &mut BtreeCursor, pages: &PageStore, target: &SeekKey, op: SeekOp,
+) -> Result<SeekOutcome, BtreeError> {
+    cursor_root(c)?;
+    let (size, reserved) = c.page_geometry();
+    let budget = compute_local_payload_budget(size, reserved);
+    let forward = op is SoGe || op is SoGt;
+    let table = target is SeekKey.SkRowId(_);
 
-    while depth < max_depth {
-        let cur_page = cursor_current_page(c);
-        let bytes = match pages.fetch(cur_page) {
-            Maybe.Some(b) => b,
-            Maybe.None    => return Result.Err(PageNotFound(cur_page)),
+    while cursor_depth(c) <= 64 {
+        let page = cursor_current_page(c);
+        let (bytes, hdr) = match read_page(pages, &budget, page) {
+            Result.Ok(found) => found,
+            Result.Err(PageNotFound(missing)) if cursor_depth(c) == 1 => return Result.Err(InvalidRootPage(missing)),
+            Result.Err(error) => return Result.Err(error),
         };
-        let hdr_off = page_header_offset(cur_page);
-        let hdr = match parse_page_header(bytes.as_slice(), hdr_off) {
-            Result.Ok(p)  => p,
-            Result.Err(_) => return Result.Err(CorruptPage(cur_page)),
-        };
-
-        // Binary-search cells at this level.
-        let bsr = match binary_search_with_layout(&bytes, hdr_off, &hdr, target) {
-            Result.Ok(r)  => r,
-            Result.Err(_) => return Result.Err(CorruptPage(cur_page)),
-        };
-
+        if page_kind_is_table(hdr.kind()) != table { return Result.Err(CorruptPage(page)); }
+        if hdr.cell_count() == 0 && cursor_depth(c) > 1 { return Result.Err(CorruptPage(page)); }
+        let result = search_page(pages, &budget, &bytes, page, &hdr, target)?;
+        let hit = result.ordering == Equal;
         if page_kind_is_interior(hdr.kind()) {
-            // Decide which child to descend into.  If the search
-            // returned `Equal` at index `i`, descend via cell i's
-            // left_child for index trees; for table interior cells
-            // (which only carry rowids) descend via cell i's left_child
-            // when the rowid is <= target, else cell i+1's left_child.
-            let child_page = pick_interior_child(&bytes, hdr_off, &hdr, &bsr);
-            // Update path: bump current cell index to the chosen
-            // separator, then push child.
-            c.bump_cell(bsr.index - cursor_current_cell(c));
-            c.descend(child_page);
-            depth = depth + 1;
+            if !table && hit && !(op is SoGt || op is SoLt) {
+                set_position(c, result.index);
+                return Result.Ok(SoExactMatch);
+            }
+            let slot = if hit && op is SoGt { result.index + 1 } else { result.index };
+            descend_child(c, &budget, &bytes, &hdr, slot)?;
             continue;
         }
-
-        // LEAF — finalise position per op.
-        finalise_leaf_position(c, &hdr, &bsr, op);
-        return Result.Ok(seek_outcome_from_bsr(&bsr, op));
-    }
-    Result.Err(MaxDepthExceeded(max_depth))
-}
-
-// -----------------------------------------------------------------------------
-// Helpers
-// -----------------------------------------------------------------------------
-
-/// Page 1 carries the 100-byte database header before its B-tree
-/// page header.  Other pages start at offset 0.
-fn page_header_offset(page_no: Int) -> Int {
-    if page_no == 1 { 100 } else { 0 }
-}
-
-/// Run binary search using parsed cell-pointer array + per-cell
-/// key extraction.  Wraps the raw `binary_search_cells` from
-/// comparator.vr with the page-layout-aware cell-at closure.
-fn binary_search_with_layout(
-    bytes: &List<Byte>,
-    page_start: Int,
-    hdr: &PageHeader,
-    target: &SeekKey,
-) -> Result<BinarySearchResult, Text> {
-    // Parse cell-pointer array once; reuse it for each `cell_at`
-    // call inside the binary search.
-    let pointers = match parse_cell_pointer_array(bytes.as_slice(), page_start, hdr) {
-        Result.Ok(p)  => p,
-        Result.Err(_) => return Result.Err("cell pointer array parse failed".clone()),
-    };
-    let kind_local = hdr.kind();
-    let bytes_local = clone_bytes(bytes);
-    let local_max: Int = 100;   // foundation: assume small inline payloads
-
-    binary_search_cells(
-        hdr.cell_count(),
-        target,
-        |i: Int| -> CellKey {
-            extract_key_at(&bytes_local, pointers[i], &kind_local, local_max)
-        },
-    )
-}
-
-/// Extract the comparator-relevant key from a parsed cell.
-fn extract_key_at(
-    bytes: &List<Byte>,
-    cell_off: Int,
-    kind: &PageKind,
-    local_max: Int,
-) -> CellKey {
-    match parse_cell(bytes.as_slice(), cell_off, kind.clone(), local_max) {
-        Result.Ok(parts) => match parts {
-            TableLeafCell(_, rowid, _, _)         => CkRowId(rowid),
-            TableInteriorCell(_, rowid)            => CkRowId(rowid),
-            IndexLeafCell(_, local_end, _)         => {
-                // Foundation: use the local payload bytes as the key.
-                // Real implementation needs to chase overflow chains
-                // for keys longer than local_max.
-                CkRecord(slice_bytes(bytes, cell_off, local_end))
-            }
-            IndexInteriorCell(_, _, local_end, _) => {
-                CkRecord(slice_bytes(bytes, cell_off, local_end))
-            }
+        if hit && !(op is SoGt || op is SoLt) {
+            set_position(c, result.index);
+            return Result.Ok(SoExactMatch);
         }
-        Result.Err(_) => CkRowId(0_i64),   // defensive — caller treats as last
-    }
-}
-
-fn slice_bytes(src: &List<Byte>, start: Int, end: Int) -> List<Byte> {
-    let mut out: List<Byte> = List.new();
-    let mut i: Int = start;
-    while i < end && i < src.len() {
-        out.push(src[i]);
-        i = i + 1;
-    }
-    out
-}
-
-/// Pick the child to descend into given the binary-search result on
-/// an interior page.  Interior cells carry the LEFT child pointer;
-/// the last child sits in the page's `right_pointer` field.
-fn pick_interior_child(
-    bytes: &List<Byte>,
-    page_start: Int,
-    hdr: &PageHeader,
-    bsr: &BinarySearchResult,
-) -> Int {
-    if bsr.index >= hdr.cell_count() {
-        return hdr.right_child() as Int;
-    }
-    let pointers = match parse_cell_pointer_array(bytes.as_slice(), page_start, hdr) {
-        Result.Ok(p)  => p,
-        Result.Err(_) => return hdr.right_child() as Int,
-    };
-    let cell_off = pointers[bsr.index];
-    let local_max: Int = 100;
-    match parse_cell(bytes.as_slice(), cell_off, hdr.kind(), local_max) {
-        Result.Ok(TableInteriorCell(left, _))                  => left as Int,
-        Result.Ok(IndexInteriorCell(left, _, _, _))           => left as Int,
-        _ => hdr.right_child() as Int,
-    }
-}
-
-/// After binary search at the leaf, finalise the cursor position
-/// per the SeekOp.  For Eq we leave the cursor on the matching
-/// cell or invalidate; for Ge/Gt we may need to advance one cell;
-/// for Le/Lt we may need to step back.
-fn finalise_leaf_position(
-    c: &mut BtreeCursor,
-    hdr: &PageHeader,
-    bsr: &BinarySearchResult,
-    op: SeekOp,
-) {
-    let target_idx = match (op, &bsr.ordering) {
-        (SoEq, Equal)    => bsr.index,
-        (SoEq, _)        => -1,                              // miss
-        (SoGe, Equal)    => bsr.index,
-        (SoGe, Greater)  => bsr.index,
-        (SoGe, Less)     => hdr.cell_count(),                  // past end
-        (SoGt, Equal)    => bsr.index + 1,
-        (SoGt, Greater)  => bsr.index,
-        (SoGt, Less)     => hdr.cell_count(),
-        (SoLe, Equal)    => bsr.index,
-        (SoLe, Greater)  => bsr.index - 1,
-        (SoLe, Less)     => hdr.cell_count() - 1,
-        (SoLt, Equal)    => bsr.index - 1,
-        (SoLt, Greater)  => bsr.index - 1,
-        (SoLt, Less)     => hdr.cell_count() - 1,
-    };
-    if target_idx < 0 || target_idx >= hdr.cell_count() {
-        c.mark_at_end();
-    } else {
-        c.bump_cell(target_idx - cursor_current_cell(c));
-    }
-}
-
-fn seek_outcome_from_bsr(bsr: &BinarySearchResult, op: SeekOp) -> SeekOutcome {
-    match (op, &bsr.ordering) {
-        (SoEq, Equal) => SoExactMatch,
-        (SoEq, _)     => SoEmpty,                            // miss
-        (_, Equal)    => SoExactMatch,
-        (SoGe, Less)  => SoPastEnd,
-        (SoGt, Less)  => SoPastEnd,
-        (SoLe, Less)  => SoFoundSmaller,
-        (SoLt, Less)  => SoFoundSmaller,
-        (SoGe, _)     => SoFoundLarger,
-        (SoGt, _)     => SoFoundLarger,
-        (SoLe, _)     => SoFoundSmaller,
-        (SoLt, _)     => SoFoundSmaller,
-    }
-}
-
-// -----------------------------------------------------------------------------
-// next / prev — single-cell advance with page-boundary crossing
-// -----------------------------------------------------------------------------
-
-/// Advance to the next cell in in-order traversal.  Returns `Result.Ok(true)`
-/// if a fresh cell is now under the cursor; `Result.Ok(false)` if we've
-/// fallen off the right end (cursor is now `at_end`).
-public fn cursor_next(
-    c: &mut BtreeCursor,
-    pages: &PageStore,
-) -> Result<Bool, BtreeError> {
-    if cursor_is_at_end(c) { return Result.Ok(false); }
-    if !cursor_is_valid(c) { return Result.Ok(false); }
-
-    // Bump within the current leaf.
-    c.bump_cell(1);
-    let cur_page = cursor_current_page(c);
-    let bytes = match pages.fetch(cur_page) {
-        Maybe.Some(b) => b,
-        Maybe.None    => return Result.Err(PageNotFound(cur_page)),
-    };
-    let hdr = match parse_page_header(bytes.as_slice(), page_header_offset(cur_page)) {
-        Result.Ok(p)  => p,
-        Result.Err(_) => return Result.Err(CorruptPage(cur_page)),
-    };
-
-    if cursor_current_cell(c) < hdr.cell_count() {
-        return Result.Ok(true);
-    }
-
-    // Off the right end of this leaf — ascend until we find an
-    // interior page where we can step right, then descend leftmost
-    // through the new subtree.  Foundation: ascend once + try
-    // descend; full implementation iterates this until we either
-    // find a slot or exhaust the path.
-    c.ascend();
-    if !cursor_is_valid(c) {
-        c.mark_at_end();
-        return Result.Ok(false);
-    }
-    c.bump_cell(1);
-    // Descend leftmost through the new subtree until we hit a leaf.
-    let mut guard: Int = 0;
-    while guard < 64 {
-        let cp = cursor_current_page(c);
-        let pb = match pages.fetch(cp) {
-            Maybe.Some(b) => b,
-            Maybe.None    => return Result.Err(PageNotFound(cp)),
-        };
-        let pg_start = page_header_offset(cp);
-        let h = match parse_page_header(pb.as_slice(), pg_start) {
-            Result.Ok(p)  => p,
-            Result.Err(_) => return Result.Err(CorruptPage(cp)),
-        };
-        if !page_kind_is_interior(h.kind()) { break; }
-        // Pick the leftmost child = first cell's left_child.
-        let pointers = match parse_cell_pointer_array(pb.as_slice(), pg_start, &h) {
-            Result.Ok(p)  => p,
-            Result.Err(_) => return Result.Err(CorruptPage(cp)),
-        };
-        if h.cell_count() == 0 {
-            // Empty interior — descend via right_child as fallback.
-            c.descend(h.right_child() as Int);
-        } else {
-            let cell_off = pointers[0];
-            let child = match parse_cell(pb.as_slice(), cell_off, h.kind(), 100) {
-                Result.Ok(TableInteriorCell(l, _))               => l as Int,
-                Result.Ok(IndexInteriorCell(l, _, _, _))         => l as Int,
-                _ => h.right_child() as Int,
-            };
-            c.descend(child);
-        }
-        guard = guard + 1;
-    }
-    Result.Ok(true)
-}
-
-/// Symmetric backward step.  Foundation implements one-cell decrement
-/// + ascend-once; full implementation iterates the ascend until a
-/// real previous cell is found.
-public fn cursor_prev(
-    c: &mut BtreeCursor,
-    pages: &PageStore,
-) -> Result<Bool, BtreeError> {
-    if !cursor_is_valid(c) && !cursor_is_at_end(c) { return Result.Ok(false); }
-    if cursor_is_at_end(c) {
-        // Re-position to the last cell of the rightmost leaf.
-        cursor_root(c)?;
-        return descend_rightmost(c, pages);
-    }
-    c.bump_cell(-1);
-    if cursor_current_cell(c) >= 0 { return Result.Ok(true); }
-
-    // Off the left end — ascend, decrement parent cell.
-    c.ascend();
-    if !cursor_is_valid(c) {
-        c.invalidate();
-        return Result.Ok(false);
-    }
-    c.bump_cell(-1);
-    descend_rightmost(c, pages)
-}
-
-fn descend_rightmost(c: &mut BtreeCursor, pages: &PageStore) -> Result<Bool, BtreeError> {
-    let mut guard: Int = 0;
-    while guard < 64 {
-        let cp = cursor_current_page(c);
-        let pb = match pages.fetch(cp) {
-            Maybe.Some(b) => b,
-            Maybe.None    => return Result.Err(PageNotFound(cp)),
-        };
-        let pg_start = page_header_offset(cp);
-        let h = match parse_page_header(pb.as_slice(), pg_start) {
-            Result.Ok(p)  => p,
-            Result.Err(_) => return Result.Err(CorruptPage(cp)),
-        };
-        if !page_kind_is_interior(h.kind()) {
-            // Position at the last cell of this leaf.
-            if h.cell_count() > 0 {
-                c.bump_cell((h.cell_count() - 1) - cursor_current_cell(c));
-                return Result.Ok(true);
-            }
+        if op is SoEq || (cursor_depth(c) == 1 && hdr.cell_count() == 0) {
             c.mark_at_end();
-            return Result.Ok(false);
+            return Result.Ok(SoEmpty);
         }
-        c.descend(h.right_child() as Int);
-        guard = guard + 1;
+        let index = if forward { if hit { result.index + 1 } else { result.index } }
+            else { result.index - 1 };
+        if index >= 0 && index < hdr.cell_count() {
+            let _ = cell_key(pages, &budget, &bytes, page, &hdr, index)?;
+            set_position(c, index);
+        } else if !seek_sibling(c, pages, &budget, table, forward)? {
+            return Result.Ok(if forward { SoPastEnd } else { SoEmpty });
+        }
+        return Result.Ok(if forward { SoFoundLarger } else { SoFoundSmaller });
     }
     Result.Err(MaxDepthExceeded(64))
 }
 
-/// Position cursor at the FIRST cell of the leftmost leaf.
-public fn cursor_first(
-    c: &mut BtreeCursor,
-    pages: &PageStore,
+fn set_position(c: &mut BtreeCursor, index: Int) {
+    c.bump_cell(index - cursor_current_cell(c));
+}
+
+fn read_page(pages: &PageStore, budget: &LocalPayloadBudget, page: Int)
+    -> Result<(List<Byte>, PageHeader), BtreeError>
+{
+    let bytes = match pages.fetch(page) {
+        Maybe.Some(bytes) => bytes, Maybe.None => return Result.Err(PageNotFound(page)),
+    };
+    let hdr = match budget.checked_header(bytes.as_slice(), page) {
+        Result.Ok(hdr) => hdr, Result.Err(_) => return Result.Err(CorruptPage(page)),
+    };
+    Result.Ok((bytes, hdr))
+}
+
+fn search_page(
+    pages: &PageStore, budget: &LocalPayloadBudget, bytes: &List<Byte>, page: Int,
+    hdr: &PageHeader, target: &SeekKey,
+) -> Result<BinarySearchResult, BtreeError> {
+    let mut search = CellSearch.new(hdr.cell_count());
+    while let Maybe.Some(mid) = search.probe() {
+        let key = cell_key(pages, budget, bytes, page, hdr, mid)?;
+        let order = match cmp_keys(target, &key) {
+            Result.Ok(order) => order, Result.Err(_) => return Result.Err(CorruptPage(page)),
+        };
+        if order == Equal { return Result.Ok(BinarySearchResult { index: mid, ordering: Equal }); }
+        search.narrow(mid, order);
+    }
+    Result.Ok(search.insertion())
+}
+
+fn cell_key(
+    pages: &PageStore, budget: &LocalPayloadBudget, bytes: &List<Byte>, page: Int,
+    hdr: &PageHeader, index: Int,
+) -> Result<CellKey, BtreeError> {
+    let (parts, start) = match budget.selected_cell(bytes.as_slice(), page, hdr, index) {
+        Result.Ok(cell) => cell, Result.Err(_) => return Result.Err(CorruptPage(page)),
+    };
+    match parts {
+        TableLeafCell(_, rowid, _, _) | TableInteriorCell(_, rowid) => Result.Ok(CkRowId(rowid)),
+        IndexLeafCell(total, end, next) | IndexInteriorCell(_, total, end, next) =>
+            Result.Ok(CkRecord(pages.read_payload(page, bytes.len(), budget.usable_bytes(), &bytes[start..end], total, next)?)),
+    }
+}
+
+/// Slot n is the rightmost child of an interior page with n separators.
+fn descend_child(
+    c: &mut BtreeCursor, budget: &LocalPayloadBudget, bytes: &List<Byte>, hdr: &PageHeader, slot: Int,
+) -> Result<(), BtreeError> {
+    let page = cursor_current_page(c);
+    let child = if slot == hdr.cell_count() {
+        hdr.right_child()
+    } else {
+        match budget.selected_cell(bytes.as_slice(), page, hdr, slot) {
+            Result.Ok((TableInteriorCell(left, _), _)) => left,
+            Result.Ok((IndexInteriorCell(left, _, _, _), _)) => left,
+            _ => return Result.Err(CorruptPage(page)),
+        }
+    };
+    if child < 2_u32 || child == 0xffffffff_u32 || c.contains_page(child as Int) {
+        return Result.Err(CorruptPage(page));
+    }
+    if cursor_depth(c) >= 64 { return Result.Err(MaxDepthExceeded(64)); }
+    set_position(c, slot);
+    c.descend(child as Int);
+    Result.Ok(())
+}
+
+/// Enter the first or last row in the subtree rooted at the current page.
+fn subtree_edge(
+    c: &mut BtreeCursor, pages: &PageStore, budget: &LocalPayloadBudget, table: Bool, first: Bool,
 ) -> Result<Bool, BtreeError> {
-    cursor_root(c)?;
-    let mut guard: Int = 0;
-    while guard < 64 {
-        let cp = cursor_current_page(c);
-        let pb = match pages.fetch(cp) {
-            Maybe.Some(b) => b,
-            Maybe.None    => return Result.Err(PageNotFound(cp)),
-        };
-        let pg_start = page_header_offset(cp);
-        let h = match parse_page_header(pb.as_slice(), pg_start) {
-            Result.Ok(p)  => p,
-            Result.Err(_) => return Result.Err(CorruptPage(cp)),
-        };
-        if !page_kind_is_interior(h.kind()) {
-            if h.cell_count() == 0 {
+    loop {
+        let page = cursor_current_page(c);
+        let (bytes, hdr) = read_page(pages, budget, page)?;
+        if page_kind_is_table(hdr.kind()) != table { return Result.Err(CorruptPage(page)); }
+        if !page_kind_is_interior(hdr.kind()) {
+            if hdr.cell_count() == 0 {
+                if cursor_depth(c) != 1 { return Result.Err(CorruptPage(page)); }
                 c.mark_at_end();
                 return Result.Ok(false);
             }
+            let index = if first { 0 } else { hdr.cell_count() - 1 };
+            let _ = cell_key(pages, budget, &bytes, page, &hdr, index)?;
+            set_position(c, index);
             return Result.Ok(true);
         }
-        let pointers = match parse_cell_pointer_array(pb.as_slice(), pg_start, &h) {
-            Result.Ok(p)  => p,
-            Result.Err(_) => return Result.Err(CorruptPage(cp)),
-        };
-        let child = if h.cell_count() == 0 {
-            h.right_child() as Int
-        } else {
-            match parse_cell(pb.as_slice(), pointers[0], h.kind(), 100) {
-                Result.Ok(TableInteriorCell(l, _))               => l as Int,
-                Result.Ok(IndexInteriorCell(l, _, _, _))         => l as Int,
-                _ => h.right_child() as Int,
-            }
-        };
-        c.descend(child);
-        guard = guard + 1;
+        descend_child(c, budget, &bytes, &hdr, if first { 0 } else { hdr.cell_count() })?;
     }
-    Result.Err(MaxDepthExceeded(64))
 }
 
-/// Position cursor at the LAST cell of the rightmost leaf.
-public fn cursor_last(
-    c: &mut BtreeCursor,
-    pages: &PageStore,
+/// Move past the current subtree. The nearest index separator is itself a
+/// row; table separators lead to the edge of the adjacent child instead.
+fn seek_sibling(
+    c: &mut BtreeCursor, pages: &PageStore, budget: &LocalPayloadBudget, table: Bool, forward: Bool,
 ) -> Result<Bool, BtreeError> {
+    while cursor_depth(c) > 1 {
+        c.ascend();
+        let page = cursor_current_page(c);
+        let (bytes, hdr) = read_page(pages, budget, page)?;
+        if !page_kind_is_interior(hdr.kind()) || page_kind_is_table(hdr.kind()) != table {
+            return Result.Err(CorruptPage(page));
+        }
+        let slot = cursor_current_cell(c);
+        if (forward && slot < hdr.cell_count()) || (!forward && slot > 0) {
+            if !table {
+                let index = if forward { slot } else { slot - 1 };
+                let _ = cell_key(pages, budget, &bytes, page, &hdr, index)?;
+                set_position(c, index);
+                return Result.Ok(true);
+            }
+            descend_child(c, budget, &bytes, &hdr, if forward { slot + 1 } else { slot - 1 })?;
+            return subtree_edge(c, pages, budget, table, forward);
+        }
+    }
+    c.mark_at_end();
+    Result.Ok(false)
+}
+
+fn step_cursor(c: &mut BtreeCursor, pages: &PageStore, forward: Bool) -> Result<Bool, BtreeError> {
+    if !cursor_is_valid(c) {
+        if !forward && cursor_is_at_end(c) { return cursor_last(c, pages); }
+        return Result.Ok(false);
+    }
+    let (size, reserved) = c.page_geometry();
+    let budget = compute_local_payload_budget(size, reserved);
+    let page = cursor_current_page(c);
+    let (bytes, hdr) = read_page(pages, &budget, page)?;
+    let table = page_kind_is_table(hdr.kind());
+    let pos = cursor_current_cell(c);
+    if page_kind_is_interior(hdr.kind()) {
+        if table { return Result.Err(CorruptPage(page)); }
+        descend_child(c, &budget, &bytes, &hdr, if forward { pos + 1 } else { pos })?;
+        return subtree_edge(c, pages, &budget, table, forward);
+    }
+    let next = if forward { pos + 1 } else { pos - 1 };
+    if next >= 0 && next < hdr.cell_count() {
+        let _ = cell_key(pages, &budget, &bytes, page, &hdr, next)?;
+        set_position(c, next);
+        return Result.Ok(true);
+    }
+    seek_sibling(c, pages, &budget, table, forward)
+}
+
+public fn cursor_next(c: &mut BtreeCursor, pages: &PageStore) -> Result<Bool, BtreeError> {
+    step_cursor(c, pages, true)
+}
+
+public fn cursor_prev(c: &mut BtreeCursor, pages: &PageStore) -> Result<Bool, BtreeError> {
+    step_cursor(c, pages, false)
+}
+
+fn root_edge(c: &mut BtreeCursor, pages: &PageStore, first: Bool) -> Result<Bool, BtreeError> {
     cursor_root(c)?;
-    descend_rightmost(c, pages)
+    let (size, reserved) = c.page_geometry();
+    let budget = compute_local_payload_budget(size, reserved);
+    let (_, hdr) = read_page(pages, &budget, cursor_current_page(c))?;
+    subtree_edge(c, pages, &budget, page_kind_is_table(hdr.kind()), first)
+}
+
+public fn cursor_first(c: &mut BtreeCursor, pages: &PageStore) -> Result<Bool, BtreeError> {
+    root_edge(c, pages, true)
+}
+
+public fn cursor_last(c: &mut BtreeCursor, pages: &PageStore) -> Result<Bool, BtreeError> {
+    root_edge(c, pages, false)
 }

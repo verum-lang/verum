@@ -29,7 +29,7 @@ module core.database.sqlite.native.l4_vdbe.cursor_btree_bridge;
 // `btree_ops.vr`, etc.
 // =============================================================================
 
-mount collections.{List, Map};
+mount collections.List;
 mount base.{Result, Ok, Err, Text, Maybe};
 mount core.database.sqlite.native.l3_btree.cursor.{
     BtreeCursor,
@@ -142,25 +142,11 @@ public fn op_column(c: &BtreeCursor, pages: &PageStore, col_idx: Int) -> Result<
         return decode_record_column(&page[start..end], col_idx, page_no, pages);
     }
     let (page_size, reserved) = c.page_geometry();
-    let usable = page_size - reserved;
-    let mut record: List<Byte> = List.from_slice(&page[start..end]);
-    let mut overflow = next;
-    let mut visited: Map<Int, Bool> = Map.new();
-    while record.len() < (total as Int) {
-        if overflow < 2_u32 || (overflow as Int) == page_no || visited.insert(overflow as Int, true) is Maybe.Some(_) {
-            return Result.Err(BeBtree(CorruptPage(page_no)));
-        }
-        let block = match pages.fetch(overflow as Int) {
-            Maybe.Some(block) => block,
-            Maybe.None => return Result.Err(BePageNotFound(overflow as Int)),
-        };
-        if block.len() != page_size { return Result.Err(BeBtree(CorruptPage(overflow as Int))); }
-        let count = ((total as Int) - record.len()).min(usable - 4);
-        record.extend_from_slice(&block[4..4 + count]);
-        overflow = ((block[0] as UInt32) << 24) | ((block[1] as UInt32) << 16)
-            | ((block[2] as UInt32) << 8) | (block[3] as UInt32);
-    }
-    if overflow != 0_u32 { return Result.Err(BeBtree(CorruptPage(page_no))); }
+    let record = match pages.read_payload(page_no, page_size, page_size - reserved, &page[start..end], total, next) {
+        Result.Ok(record) => record,
+        Result.Err(BtreeError.PageNotFound(p)) => return Result.Err(BePageNotFound(p)),
+        Result.Err(e) => return Result.Err(BeBtree(e)),
+    };
     decode_record_column(record.as_slice(), col_idx, page_no, pages)
 }
 

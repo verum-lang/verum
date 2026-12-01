@@ -498,6 +498,15 @@ implement LocalPayloadBudget {
     public(in core.database.sqlite.native) fn cell_at(&self, buf: &[Byte], page_no: Int, index: Int)
         -> Result<Maybe<(CellParts, Int)>, PageLayoutError>
     {
+        let header = self.checked_header(buf, page_no)?;
+        if index < 0 || index >= header.cell_count() { return Result.Ok(Maybe.None); }
+        let cell = self.selected_cell(buf, page_no, &header, index)?;
+        Result.Ok(Maybe.Some(cell))
+    }
+
+    public(in core.database.sqlite.native.l3_btree) fn checked_header(&self, buf: &[Byte], page_no: Int)
+        -> Result<PageHeader, PageLayoutError>
+    {
         self.check_repack_size(buf.len())?;
         let start = if page_no == 1 { 100 } else { 0 };
         let header = parse_page_header(buf, start)?;
@@ -505,12 +514,20 @@ implement LocalPayloadBudget {
         if header.content_start() < pointers_end || header.content_start() > self.usable_size {
             return Result.Err(InvalidCell);
         }
-        if index < 0 || index >= header.cell_count() { return Result.Ok(Maybe.None); }
-        let pointers = parse_cell_pointer_array(buf, start, &header)?;
-        let cell_off = pointers[index];
-        if cell_off < header.content_start() { return Result.Err(InvalidCell); }
-        let (parts, payload_start, _) = self.locate_cell(buf, cell_off, header.kind())?;
-        Result.Ok(Maybe.Some((parts, payload_start)))
+        Result.Ok(header)
+    }
+
+    /// The caller obtained this header from checked_header on the same page.
+    public(in core.database.sqlite.native.l3_btree) fn selected_cell(
+        &self, buf: &[Byte], page_no: Int, header: &PageHeader, index: Int,
+    ) -> Result<(CellParts, Int), PageLayoutError> {
+        if index < 0 || index >= header.cell_count() { return Result.Err(InvalidCell); }
+        let start = if page_no == 1 { 100 } else { 0 };
+        let ptr = start + page_kind_header_size(header.kind()) + index * 2;
+        let off = read_u16_be(buf, ptr) as Int;
+        if off < header.content_start() { return Result.Err(InvalidCell); }
+        let (parts, payload_start, _) = self.locate_cell(buf, off, header.kind())?;
+        Result.Ok((parts, payload_start))
     }
 
     /// Physical bytes occupied by one cell, including a local overflow link.

@@ -157,6 +157,15 @@ implement BtreeCursor {
         }
     }
 
+    public(in core.database.sqlite.native.l3_btree) fn contains_page(&self, page: Int) -> Bool {
+        let mut i = 0;
+        while i < self.path.len() {
+            if self.path[i].page_no == page { return true; }
+            i = i + 1;
+        }
+        false
+    }
+
     /// Push one step onto the path — a descent into a child page.
     public fn descend(&mut self, child_page: Int) {
         self.path.push(PathStep { page_no: child_page, cell_index: 0 });
