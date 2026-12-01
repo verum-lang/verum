@@ -226,3 +226,35 @@ fn operator_output_keeps_its_inherited_owner_and_each_equality() {
     reject(&format!("{parents} type Conflict is protocol extends Signed<Bool> + Signed<Int> {{}};
         fn wrong<T:Conflict>(v:T)->Int{{-v}}"));
 }
+
+#[test]
+fn concrete_arithmetic_checks_the_declared_rhs_premises_and_result() {
+    let declarations = r#"
+        type Mul<Rhs=Self> is protocol { type Output; fn mul(self,rhs:Rhs)->Self.Output; };
+        type Marker is protocol {};
+        type Missing is ();
+        type Supplied is ();
+        type Wrap<T> is { value:T };
+        implement Marker for Supplied {}
+        implement<T:Marker> Mul for Wrap<T> {
+            type Output=Int;
+            fn mul(self,rhs:Wrap<T>)->Int {73}
+        }
+    "#;
+    for client in [
+        "fn allow(a:Wrap<Supplied>,b:Wrap<Supplied>)->Int{a*b}",
+        "fn allow<T:Marker>(a:Wrap<T>,b:Wrap<T>)->Int{a*b}",
+        "fn allow(a:Wrap<Supplied>,b:Wrap<Supplied>)->Int{a.mul(b)}",
+        "fn primitive(a:Int,b:Int)->Int{a*b}",
+    ] {
+        accept(&format!("{declarations} {client}"));
+    }
+    for client in [
+        "fn wrong(a:Wrap<Missing>,b:Wrap<Missing>)->Wrap<Missing>{a*b}",
+        "fn different(a:Wrap<Supplied>,b:Wrap<Missing>)->Int{a*b}",
+        "fn wrong_result(a:Wrap<Supplied>,b:Wrap<Supplied>)->Bool{a*b}",
+    ] {
+        reject(&format!("{declarations} {client}"));
+    }
+    reject("type NoOperator is {value:Int}; fn wrong(a:NoOperator,b:NoOperator)->NoOperator{a*b}");
+}
