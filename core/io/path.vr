@@ -71,13 +71,12 @@ const SEPARATORS: List<Char> = ['/'];
 @cfg(windows)
 const SEPARATORS: List<Char> = ['/', '\\'];
 
-/// Check if character is a path separator
-fn is_separator(c: Char) -> Bool {
-    // Unix: only '/' is a separator
-    // Windows: both '/' and '\' are separators
-    // For cross-platform, we accept both
-    c == '/' || c == '\\'
-}
+/// Check a separator in the selected platform's path syntax.
+@cfg(unix)
+fn is_separator(c: Char) -> Bool { c == '/' }
+
+@cfg(windows)
+fn is_separator(c: Char) -> Bool { c == '/' || c == '\\' }
 
 // =============================================================================
 // Component
@@ -258,25 +257,14 @@ implement Path {
             return false;
         }
 
-        // Unix-style: starts with /
-        if self.inner.starts_with("/") {
-            return true;
-        }
-
-        // Windows-style: drive letter (C:\) or UNC path (\\)
-        if self.inner.len() >= 3 {
+        @cfg(unix)
+        { return self.inner.starts_with("/"); }
+        @cfg(windows)
+        {
             let bytes = self.inner.as_bytes();
-            // Drive letter
-            if bytes[1] == ':' as Byte && is_separator(bytes[2] as Char) {
-                return true;
-            }
-        }
-        if self.inner.len() >= 2 {
-            let bytes = self.inner.as_bytes();
-            // UNC path
-            if is_separator(bytes[0] as Char) && is_separator(bytes[1] as Char) {
-                return true;
-            }
+            let prefix = windows_prefix_len(bytes);
+            if prefix > 2 { return true; }
+            if prefix == 2 && bytes.len() > 2 { return is_separator(bytes[2] as Char); }
         }
         false
     }
@@ -925,78 +913,62 @@ public type Components is {
     pos: Int,
 };
 
+/// Length of a Windows drive prefix or the server and share of a UNC path.
+@cfg(windows)
+fn windows_prefix_len(bytes: &[Byte]) -> Int {
+    let n = bytes.len();
+    if n < 2 { return 0; }
+    let first = bytes[0];
+    if bytes[1] == (':' as Byte) {
+        if (first >= ('A' as Byte) && first <= ('Z' as Byte)) ||
+           (first >= ('a' as Byte) && first <= ('z' as Byte)) { return 2; }
+    }
+    if !is_separator(first as Char) || !is_separator(bytes[1] as Char) { return 0; }
+    let mut i = 2;
+    while i < n && !is_separator(bytes[i] as Char) { i = i + 1; }
+    if i == 2 || i == n { return 0; }
+    let share = i + 1;
+    i = share;
+    while i < n && !is_separator(bytes[i] as Char) { i = i + 1; }
+    if i == share { 0 } else { i }
+}
+
 implement Iterator for Components {
     type Item = Component;
 
     fn next(&mut self) -> Maybe<Component> {
-        if self.pos >= self.path.len() {
-            return Maybe.None;
-        }
-
-        // Skip leading separators (except for root)
-        if self.pos == 0 {
-            let first_char = self.path.char_at(0)?;
-            if is_separator(first_char) {
-                self.pos = 1;
-                return Maybe.Some(RootDir);
-            }
-
-            // Check for Windows drive letter (e.g., C:)
-            // This is cross-platform: won't match Unix paths (which don't have colons in this position)
-            if self.path.len() >= 2 {
-                let second = self.path.char_at(1);
-                if second == Maybe.Some(':') {
-                    let prefix = self.path.slice(0, 2);
-                    self.pos = 2;
-                    if self.path.len() > 2 && is_separator(self.path.char_at(2).expect("Path component iter: len > 2 guaranteed by guard above")) {
-                        self.pos = 3;
-                    }
-                    return Maybe.Some(Prefix(prefix));
+        let bytes = self.path.as_bytes();
+        let size = bytes.len();
+        if self.pos >= size { return Maybe.None; }
+        @cfg(windows)
+        {
+            if self.pos == 0 {
+                let prefix = windows_prefix_len(bytes);
+                if prefix > 0 {
+                    self.pos = prefix;
+                    return Maybe.Some(Component.Prefix(self.path.slice(0, prefix)));
                 }
             }
         }
-
-        // Skip any separators.
-        //
-
-        // SOUNDNESS: previous revision had `if let Maybe.Some(c) = char_at()
-        // { ... }` with no else branch. If `char_at` ever returned
-        // Maybe.None mid-string (e.g. on an invalid UTF-8 boundary), the
-        // loop would never advance `self.pos` and would spin forever.
-        // The fix treats Maybe.None as end-of-string and breaks out — same
-        // semantics as the documented `pos >= path.len()` exit.
-        while self.pos < self.path.len() {
-            match self.path.char_at(self.pos) {
-                Maybe.Some(c) => {
-                    if is_separator(c) {
-                        self.pos = self.pos + 1;
-                    } else {
-                        break;
-                    }
-                }
-                Maybe.None => break,
+        let start_pos = self.pos;
+        while self.pos < size && is_separator(bytes[self.pos] as Char) {
+            self.pos = self.pos + 1;
+        }
+        if self.pos > start_pos {
+            if start_pos == 0 { return Maybe.Some(Component.RootDir); }
+            @cfg(windows)
+            {
+                if start_pos == windows_prefix_len(bytes) { return Maybe.Some(Component.RootDir); }
             }
         }
+        if self.pos == size { return Maybe.None; }
 
-        if self.pos >= self.path.len() {
-            return Maybe.None;
-        }
-
-        // Find the end of this component. Same defensive handling
-        // for `char_at == Maybe.None` as the separator-skip loop above.
+        // A separator is one ASCII byte. Scanning to the next separator
+        // leaves both ends of a component on UTF-8 character boundaries.
         let start = self.pos;
-        while self.pos < self.path.len() {
-            match self.path.char_at(self.pos) {
-                Maybe.Some(c) => {
-                    if is_separator(c) {
-                        break;
-                    }
-                    self.pos = self.pos + 1;
-                }
-                Maybe.None => break,
-            }
+        while self.pos < size && !is_separator(bytes[self.pos] as Char) {
+            self.pos = self.pos + 1;
         }
-
         let component = self.path.slice(start, self.pos);
 
         if component == "." {
@@ -1067,72 +1039,36 @@ implement Iterator for PathIter {
 /// assert_eq(normalized.to_str(), "/home/docs/file.txt");
 /// ```
 public fn normalize(path: &Path) -> PathBuf {
-    let mut res = PathBuf.new();
     let mut components: List<Component> = List.new();
-
-    for comp in path.components() {
-        let c: Component = comp;
-        if c is RootDir {
-            components.clear();
-            components.push(RootDir);
-        } else if let Prefix(p) = c {
-            components.clear();
-            components.push(Prefix(p));
-        } else if c is CurDir {
-            // Skip current directory
-        } else if c is ParentDir {
-            // Pop last component if it's not root or another ParentDir
-            let should_pop = if let Maybe.Some(last) = components.last() {
-                if last is RootDir || last is ParentDir { false }
-                else if let Prefix(_) = last { false }
-                else { true }
-            } else {
-                false
-            };
-
-            let should_push = if components.is_empty() {
-                true
-            } else if let Maybe.Some(last) = components.last() {
-                if last is RootDir { false }
-                else if let Prefix(_) = last { false }
-                else if last is ParentDir { true }
-                else { false }
-            } else {
-                false
-            };
-
-            if should_pop {
-                components.pop();
-            } else if should_push {
-                components.push(ParentDir);
-            }
-        } else if let Normal(s) = c {
-            components.push(Component.Normal(s));
-        }
-    }
-
-    // Rebuild path
-    for (i, comp) in components.iter().enumerate() {
-        if i > 0 {
-            match comp {
-                RootDir | Prefix(_) => {}
-                _ => {
-                    let prev = &components[i - 1];
-                    match prev {
-                        RootDir | Prefix(_) => {}
-                        _ => res.inner.push(MAIN_SEPARATOR),
+    for component in path.components() {
+        match component {
+            Component.CurDir => {}
+            Component.ParentDir => {
+                match components.last() {
+                    Maybe.Some(Component.Normal(_)) => { components.pop(); }
+                    Maybe.Some(Component.RootDir) => {}
+                    Maybe.Some(Component.Prefix(_)) => {
+                        if !path.is_absolute() { components.push(Component.ParentDir); }
                     }
+                    _ => { components.push(Component.ParentDir); }
                 }
             }
+            _ => { components.push(component); }
         }
-        res.inner.push_str(&comp.to_text());
     }
 
-    if res.is_empty() {
-        res.inner.push('.');
+    let mut text = Text.new();
+    let mut separate = false;
+    for component in components.iter() {
+        if separate { text.push(MAIN_SEPARATOR); }
+        text.push_str(&component.to_text());
+        match component {
+            Component.Prefix(_) | Component.RootDir => { separate = false; }
+            _ => { separate = true; }
+        }
     }
-
-    res
+    if text.is_empty() { text.push('.'); }
+    PathBuf { path: Path { inner: text } }
 }
 
 /// Join two paths.

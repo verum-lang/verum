@@ -1,0 +1,39 @@
+// @test: run
+// @tier: all
+// @level: L2
+// @expected-exit: 0
+module lexical_normalization;
+mount core.io.path.{Path, normalize};
+
+fn normalized(value: &Text) -> Text {
+    normalize(&Path.new(value)).to_text()
+}
+
+fn probe_parent_components() -> Int {
+    if normalized("") != "." || normalized("data/..") != "." { return 2; }
+    if normalized("../a/../..") != normalized("../..") { return 3; }
+    if normalized("notes/./café/../東京") != normalized("notes/東京") { return 4; }
+    1
+}
+
+@cfg(unix)
+fn probe_platform_paths() -> Int {
+    if normalized("//home/../../") != "/" { return 2; }
+    if normalized("/café/tmp/../東京//doc") != "/café/東京/doc" { return 3; }
+    if normalized("a\\b/../c") != "c" || normalized("a\\b") != "a\\b" { return 4; }
+    if normalized("d:work/examples") != "d:work/examples" { return 5; }
+    1
+}
+
+@cfg(windows)
+fn probe_platform_paths() -> Int {
+    if normalized("C:/tmp/../docs") != "C:\\docs" { return 2; }
+    if normalized("C:tmp/../docs") != "C:docs" { return 3; }
+    if normalized("\\\\server\\share\\..\\docs") != "\\\\server\\share\\docs" { return 4; }
+    1
+}
+
+fn main() {
+    assert(probe_parent_components() == 1);
+    assert(probe_platform_paths() == 1);
+}
