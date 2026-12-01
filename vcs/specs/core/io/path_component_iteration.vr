@@ -1,0 +1,22 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: path, components
+// @timeout: 5000
+module path_parts_peer;
+mount core.io.path.Path;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+
+fn probe_path_parts() -> Int {
+    let p = Path.from_str(&"/alpha/../beta");
+    let mut it = p.iter();
+    if it.next() != Maybe.Some("/") || it.next() != Maybe.Some("alpha") ||
+       it.next() != Maybe.Some("..") || it.next() != Maybe.Some("beta") || it.next() != Maybe.None { return 0; }
+    let empty = Path.from_str(&"");
+    let mut no_parts = empty.iter();
+    if no_parts.next() == Maybe.None { 1 } else { 0 }
+}
+
+@main
+public fn main() -> Int { assert(probe_path_parts() == 1); 0 }

@@ -44,8 +44,8 @@
     lifecycle: Lifecycle.Definition
 )
 module core.io.path;
-mount collections.*;
-mount io.fs.{metadata as fs_metadata};
+mount core.collections.list.List;
+mount core.io.fs.{metadata as fs_metadata};
 
 // IntCoercible — Path / PathBuf coerce into Int contexts via
 // length and indexing operations at file-IO call sites. Explicit
@@ -1043,7 +1043,11 @@ implement Iterator for PathIter {
     type Item = Text;
 
     fn next(&mut self) -> Maybe<Text> {
-        self.components.next().map(|c| c.to_text())
+        match self.components.next() {
+            Maybe.Some(Component.Normal(name)) | Maybe.Some(Component.Prefix(name)) => Maybe.Some(name),
+            Maybe.Some(component) => Maybe.Some(component.to_text()),
+            Maybe.None => Maybe.None,
+        }
     }
 }
 
