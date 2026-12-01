@@ -42,7 +42,7 @@
 module core.net.weft.backpressure;
 
 mount core.sync.semaphore.{Semaphore};
-mount core.sync.rwlock.RwLock;
+mount core.sync.rwlock.{RwLock, RwLockReadGuard, RwLockWriteGuard};
 mount core.collections.map.Map;
 mount core.sync.atomic.{AtomicInt, MemoryOrdering};
 mount core.time.{Instant, SystemTime};
@@ -504,7 +504,10 @@ implement WfqLayer {
     /// reset the fairness ledger.
     public fn register_tenant(&self, name: Text, weight: Int) {
         assert(weight > 0, "WFQ tenant weight must be positive");
-        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
+        let mut tenants: RwLockWriteGuard<Map<Text, TenantSlot>> = match self.tenants.write() {
+            Result.Ok(guard) => guard,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
         let slot = tenants.entry(name).or_insert(TenantSlot {
             weight: weight,
             deficit_us: AtomicInt.new(0),
@@ -515,7 +518,10 @@ implement WfqLayer {
     /// Per-request admission gate.
     public fn admit(&self, tenant: &Text, cost_us: Int) -> Bool {
         if cost_us <= 0 { return false; }
-        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
+        let tenants: RwLockReadGuard<Map<Text, TenantSlot>> = match self.tenants.read() {
+            Result.Ok(guard) => guard,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
         let default_key: Text = Text.from("_default");
         let slot: &TenantSlot = match tenants.get_key_value(tenant) {
             Maybe.Some((_, t)) => t,
