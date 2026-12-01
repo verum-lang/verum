@@ -8,261 +8,248 @@
 )
 module core.term.app.prompt;
 
-mount core.io.{IoResult, StreamError, IoErrorKind};
-mount super.super.event.{Event, KeyEvent, KeyCode, Modifiers, EventStream};
-mount super.super.render.frame.{Terminal, Frame};
-mount super.super.render.buffer.Buffer;
-mount super.super.layout.rect.Rect;
+mount core.io.IoResult;
+mount super.super.event.{Event, EventStream, KeyCode};
+mount super.super.event.types.KeyEventKind;
+mount super.super.render.frame.{Frame, Terminal};
 mount super.super.style.style.Style;
-mount super.super.style.theme.Theme;
-mount super.super.widget.paragraph.{Paragraph, Line, Wrap};
-mount super.super.widget.block.{Block, Borders, Alignment};
+mount super.super.widget.input.{TextInputState, grapheme_next};
+mount super.super.widget.paragraph.{Line, Paragraph};
 
-/// Confirmation prompt: "Are you sure? [y/N]"
+type PromptScreen is {
+    lines: List<Line>,
+    cursor: Maybe<Int>,
+};
+
+type PromptAction is Pending | Accept | Cancel;
+
+type PromptModel is protocol {
+    fn screen(&self, message: &Text, options: &[Text]) -> PromptScreen;
+    fn key(&mut self, code: KeyCode) -> PromptAction;
+};
+
+fn draw_prompt(frame: &mut Frame, screen: PromptScreen) {
+    let area = frame.size();
+    let paragraph = Paragraph.new().text(screen.lines);
+    frame.render_widget(&paragraph, area);
+    if let Maybe.Some(column) = screen.cursor {
+        if area.height() > 0 && column < area.width() {
+            frame.set_cursor(area.x + column, area.y);
+        }
+    }
+}
+
+type PromptTerminal is protocol {
+    fn init(&mut self) -> IoResult<()>;
+    fn next_event(&mut self, screen: PromptScreen) -> IoResult<Event>;
+    fn restore(&mut self) -> IoResult<()>;
+};
+
+type InteractiveTerminal is { terminal: Terminal, events: EventStream };
+
+implement InteractiveTerminal {
+    fn new() -> IoResult<InteractiveTerminal> {
+        Result.Ok(InteractiveTerminal { terminal: Terminal.new()?, events: EventStream.stdin() })
+    }
+}
+
+implement PromptTerminal for InteractiveTerminal {
+    fn init(&mut self) -> IoResult<()> { self.terminal.init() }
+
+    fn next_event(&mut self, screen: PromptScreen) -> IoResult<Event> {
+        self.terminal.begin_frame()?;
+        draw_prompt(self.terminal.frame_mut(), screen);
+        self.terminal.present()?;
+        self.events.read()
+    }
+
+    fn restore(&mut self) -> IoResult<()> { self.terminal.restore() }
+}
+
+fn prompt_session<P: PromptModel, T: PromptTerminal>(
+    model: &mut P, terminal: &mut T, message: &Text, options: &[Text],
+) -> IoResult<Bool> {
+    let result: IoResult<Bool> = match terminal.init() {
+        Result.Err(error) => Result.Err(error),
+        Result.Ok(_) => loop {
+            let screen = model.screen(message, options);
+            match terminal.next_event(screen) {
+                Result.Ok(Event.Key(key)) => {
+                    if !(key.kind() is KeyEventKind.Release) {
+                        match model.key(key.code()) {
+                            PromptAction.Accept => break Result.Ok(true),
+                            PromptAction.Cancel => break Result.Ok(false),
+                            PromptAction.Pending => {}
+                        }
+                    }
+                },
+                Result.Ok(_) => {},
+                Result.Err(error) => break Result.Err(error),
+            }
+        }
+    };
+    let restored = terminal.restore();
+    match result {
+        Result.Err(error) => Result.Err(error),
+        Result.Ok(answer) => { restored?; Result.Ok(answer) }
+    }
+}
+
+type Confirmation is ();
+
+implement PromptModel for Confirmation {
+    fn screen(&self, message: &Text, options: &[Text]) -> PromptScreen {
+        PromptScreen { lines: [Line.raw(f"{message} [y/N] ")], cursor: Maybe.None }
+    }
+
+    fn key(&mut self, code: KeyCode) -> PromptAction {
+        match code {
+            KeyCode.Char('y') | KeyCode.Char('Y') => PromptAction.Accept,
+            KeyCode.Char('n') | KeyCode.Char('N') | KeyCode.Enter | KeyCode.Escape => PromptAction.Cancel,
+            _ => PromptAction.Pending,
+        }
+    }
+}
+
+/// Ask for confirmation. Enter and Escape select the default answer, false.
 public fn confirm(message: Text) -> IoResult<Bool> {
-    let mut terminal = Terminal.new()?;
-    terminal.init()?;
-
-    let mut events = EventStream.new(terminal.backend_mut());
-    let mut result = false;
-
-    loop {
-        terminal.draw(|frame| {
-            let area = frame.size();
-            let mut lines = List.new();
-            lines.push(Line.raw(f"{message} [y/N] "));
-            let p = Paragraph.new()
-                .text(lines);
-            p.render(area, frame.buffer);
-        })?;
-
-        match events.read() {
-            Result.Ok(Event.Key(ke)) => match ke.code {
-                KeyCode.Char('y') | KeyCode.Char('Y') => { result = true; break; }
-                KeyCode.Char('n') | KeyCode.Char('N') | KeyCode.Enter | KeyCode.Escape => { result = false; break; }
-                _ => {}
-            },
-            Result.Ok(_) => {}
-            Result.Err(_) => break,
-        }
-    }
-
-    terminal.restore()?;
-    Result.Ok(result)
+    let mut terminal = InteractiveTerminal.new()?;
+    let mut prompt = Confirmation();
+    prompt_session(&mut prompt, &mut terminal, &message, &[])
 }
 
-/// Selection prompt: choose from a list of options.
-/// Returns the index of the selected option, or Maybe.None if cancelled.
+type ChoicePrompt is {
+    cursor: Int,
+    picks: List<Bool>,
+    multiple: Bool,
+};
+
+implement ChoicePrompt {
+    fn new(count: Int, multiple: Bool) -> ChoicePrompt {
+        let mut picks: List<Bool> = List.with_capacity(count);
+        for _ in 0..count { picks.push(false); }
+        ChoicePrompt { cursor: 0, picks, multiple }
+    }
+
+    fn selected(&self) -> List<Int> {
+        let mut result = List.new();
+        for i in 0..self.picks.len() {
+            if self.picks[i] { result.push(i); }
+        }
+        result
+    }
+}
+
+implement PromptModel for ChoicePrompt {
+    fn screen(&self, message: &Text, options: &[Text]) -> PromptScreen {
+        let heading = if self.multiple { f"{message} (Space to toggle, Enter to confirm)" } else { message.clone() };
+        let mut lines: List<Line> = [Line.raw(heading), Line.raw("")];
+        for i in 0..options.len() {
+            let pointer = if i == self.cursor { "▸ " } else { "  " };
+            let style = if i == self.cursor { Style.new().bold() } else { Style.DEFAULT };
+            let indicator = if self.multiple {
+                if self.picks[i] { "[✓] " } else { "[ ] " }
+            } else { "" };
+            lines.push(Line.styled(f"{pointer}{indicator}{options[i]}", style));
+        }
+        PromptScreen { lines, cursor: Maybe.None }
+    }
+
+    fn key(&mut self, code: KeyCode) -> PromptAction {
+        let count = self.picks.len();
+        match code {
+            KeyCode.Up | KeyCode.Char('k') => {
+                self.cursor = if self.cursor > 0 { self.cursor - 1 } else { count - 1 };
+            },
+            KeyCode.Down | KeyCode.Char('j') => {
+                self.cursor = if self.cursor + 1 < count { self.cursor + 1 } else { 0 };
+            },
+            KeyCode.Space | KeyCode.Char(' ') => {
+                if self.multiple { self.picks[self.cursor] = !self.picks[self.cursor]; }
+            },
+            KeyCode.Enter => return PromptAction.Accept,
+            KeyCode.Escape => return PromptAction.Cancel,
+            KeyCode.Char('q') if !self.multiple => return PromptAction.Cancel,
+            _ => {}
+        }
+        PromptAction.Pending
+    }
+}
+
+/// Choose an option by index. Cancellation or an empty list returns None.
 public fn select(message: Text, options: &List<Text>) -> IoResult<Maybe<Int>> {
-    let mut terminal = Terminal.new()?;
-    terminal.init()?;
-
-    let mut events = EventStream.new(terminal.backend_mut());
-    let mut selected: Int = 0;
-    let total = options.len();
-    let mut cancelled = false;
-
-    loop {
-        terminal.draw(|frame| {
-            let area = frame.size();
-            let mut lines = List.new();
-            lines.push(Line.raw(message.clone()));
-            lines.push(Line.raw(""));
-
-            for i in 0..total {
-                let prefix = if i == selected { "▸ " } else { "  " };
-                let style = if i == selected {
-                    Style.new().bold()
-                } else {
-                    Style.DEFAULT
-                };
-                lines.push(Line.styled(f"{prefix}{options[i]}", style));
-            }
-
-            let p = Paragraph.new().text(lines);
-            p.render(area, frame.buffer);
-        })?;
-
-        match events.read() {
-            Result.Ok(Event.Key(ke)) => match ke.code {
-                KeyCode.Up | KeyCode.Char('k') => {
-                    selected = if selected > 0 { selected - 1 } else { total - 1 };
-                }
-                KeyCode.Down | KeyCode.Char('j') => {
-                    selected = if selected < total - 1 { selected + 1 } else { 0 };
-                }
-                KeyCode.Enter => break,
-                KeyCode.Escape | KeyCode.Char('q') => { cancelled = true; break; }
-                _ => {}
-            },
-            Result.Ok(_) => {}
-            Result.Err(_) => break,
-        }
-    }
-
-    terminal.restore()?;
-    if cancelled { Result.Ok(Maybe.None) } else { Result.Ok(Maybe.Some(selected)) }
+    if options.is_empty() { return Result.Ok(Maybe.None); }
+    let mut terminal = InteractiveTerminal.new()?;
+    let mut prompt = ChoicePrompt.new(options.len(), false);
+    if prompt_session(&mut prompt, &mut terminal, &message, options.as_slice())? {
+        Result.Ok(Maybe.Some(prompt.cursor))
+    } else { Result.Ok(Maybe.None) }
 }
 
-/// Text input prompt.
-public fn input(message: Text) -> IoResult<Text> {
-    let mut terminal = Terminal.new()?;
-    terminal.init()?;
-
-    let mut events = EventStream.new(terminal.backend_mut());
-    let mut value = "";
-    let mut cursor = 0;
-
-    loop {
-        terminal.draw(|frame| {
-            let area = frame.size();
-            let mut lines = List.new();
-            lines.push(Line.raw(f"{message}: {value}"));
-            let p = Paragraph.new().text(lines);
-            p.render(area, frame.buffer);
-
-            // Show cursor
-            frame.set_cursor(message.len() + 2 + cursor, 0);
-        })?;
-
-        match events.read() {
-            Result.Ok(Event.Key(ke)) => match ke.code {
-                KeyCode.Enter => break,
-                KeyCode.Escape => { value = ""; break; }
-                KeyCode.Backspace => {
-                    if cursor > 0 {
-                        let before = value.slice(0, cursor - 1);
-                        let after = value.slice(cursor, value.len());
-                        value = before + &after;
-                        cursor = cursor - 1;
-                    }
-                }
-                KeyCode.Delete => {
-                    if cursor < value.len() {
-                        let before = value.slice(0, cursor);
-                        let after = value.slice(cursor + 1, value.len());
-                        value = before + &after;
-                    }
-                }
-                KeyCode.Left => { if cursor > 0 { cursor = cursor - 1; } }
-                KeyCode.Right => { if cursor < value.len() { cursor = cursor + 1; } }
-                KeyCode.Home => { cursor = 0; }
-                KeyCode.End => { cursor = value.len(); }
-                KeyCode.Char(ch) => {
-                    let before = value.slice(0, cursor);
-                    let after = value.slice(cursor, value.len());
-                    value = before + &ch.to_text() + &after;
-                    cursor = cursor + 1;
-                }
-                _ => {}
-            },
-            Result.Ok(_) => {}
-            Result.Err(_) => break,
-        }
-    }
-
-    terminal.restore()?;
-    Result.Ok(value)
-}
-
-/// Multi-select prompt: choose multiple options.
-/// Returns list of selected indices.
+/// Choose multiple options. Cancellation or an empty list returns an empty list.
 public fn multi_select(message: Text, options: &List<Text>) -> IoResult<List<Int>> {
-    let mut terminal = Terminal.new()?;
-    terminal.init()?;
-
-    let mut events = EventStream.new(terminal.backend_mut());
-    let total = options.len();
-    let mut cursor: Int = 0;
-    let mut selected: List<Bool> = List.new();
-    for _ in 0..total { selected.push(false); }
-
-    loop {
-        terminal.draw(|frame| {
-            let area = frame.size();
-            let mut lines = List.new();
-            lines.push(Line.raw(f"{message} (Space to toggle, Enter to confirm)"));
-            lines.push(Line.raw(""));
-
-            for i in 0..total {
-                let pointer = if i == cursor { "▸" } else { " " };
-                let check = if selected[i] { "✓" } else { " " };
-                let style = if i == cursor { Style.new().bold() } else { Style.DEFAULT };
-                lines.push(Line.styled(f"{pointer} [{check}] {options[i]}", style));
-            }
-
-            let p = Paragraph.new().text(lines);
-            p.render(area, frame.buffer);
-        })?;
-
-        match events.read() {
-            Result.Ok(Event.Key(ke)) => match ke.code {
-                KeyCode.Up | KeyCode.Char('k') => {
-                    cursor = if cursor > 0 { cursor - 1 } else { total - 1 };
-                }
-                KeyCode.Down | KeyCode.Char('j') => {
-                    cursor = if cursor < total - 1 { cursor + 1 } else { 0 };
-                }
-                KeyCode.Space => { selected[cursor] = !selected[cursor]; }
-                KeyCode.Enter => break,
-                KeyCode.Escape => {
-                    terminal.restore()?;
-                    return Result.Ok(List.new());
-                }
-                _ => {}
-            },
-            Result.Ok(_) => {}
-            Result.Err(_) => break,
-        }
-    }
-
-    terminal.restore()?;
-
-    let mut result = List.new();
-    for i in 0..total {
-        if selected[i] { result.push(i); }
-    }
-    Result.Ok(result)
+    if options.is_empty() { return Result.Ok(List.new()); }
+    let mut terminal = InteractiveTerminal.new()?;
+    let mut prompt = ChoicePrompt.new(options.len(), true);
+    if prompt_session(&mut prompt, &mut terminal, &message, options.as_slice())? {
+        Result.Ok(prompt.selected())
+    } else { Result.Ok(List.new()) }
 }
 
-/// Password prompt (hidden input).
-public fn password(message: Text) -> IoResult<Text> {
-    let mut terminal = Terminal.new()?;
-    terminal.init()?;
+type TextPrompt is {
+    editor: TextInputState,
+    hidden: Bool,
+};
 
-    let mut events = EventStream.new(terminal.backend_mut());
-    let mut value = "";
-
-    loop {
-        terminal.draw(|frame| {
-            let area = frame.size();
-            let mut masked = "";
-            for _ in 0..value.len() { masked = masked + "•"; }
-            let mut lines = List.new();
-            lines.push(Line.raw(f"{message}: {masked}"));
-            let p = Paragraph.new().text(lines);
-            p.render(area, frame.buffer);
-        })?;
-
-        match events.read() {
-            Result.Ok(Event.Key(ke)) => match ke.code {
-                KeyCode.Enter => break,
-                KeyCode.Escape => { value = ""; break; }
-                KeyCode.Backspace => {
-                    if value.len() > 0 {
-                        value = value.slice(0, value.len() - 1);
-                    }
-                }
-                KeyCode.Char(ch) => {
-                    value = value + &ch.to_text();
-                }
-                _ => {}
-            },
-            Result.Ok(_) => {}
-            Result.Err(_) => break,
+implement PromptModel for TextPrompt {
+    fn screen(&self, message: &Text, options: &[Text]) -> PromptScreen {
+        let value = self.editor.value();
+        if self.hidden {
+            let mut masked = Text.new();
+            let mut i = 0;
+            while i < value.len() {
+                masked.push('•');
+                i = grapheme_next(value, i);
+            }
+            return PromptScreen { lines: [Line.raw(f"{message}: {masked}")], cursor: Maybe.None };
         }
+        let before = value.slice(0, self.editor.cursor_byte());
+        let column = Line.raw(f"{message}: {before}").width();
+        PromptScreen { lines: [Line.raw(f"{message}: {value}")], cursor: Maybe.Some(column) }
     }
 
-    terminal.restore()?;
-    Result.Ok(value)
+    fn key(&mut self, code: KeyCode) -> PromptAction {
+        match code {
+            KeyCode.Enter => return PromptAction.Accept,
+            KeyCode.Escape => return PromptAction.Cancel,
+            KeyCode.Char(ch) => self.editor.insert_char(ch),
+            KeyCode.Space => self.editor.insert_char(' '),
+            KeyCode.Backspace => self.editor.delete_backward(),
+            KeyCode.Delete => self.editor.delete_forward(),
+            KeyCode.Left => self.editor.move_left(false),
+            KeyCode.Right => self.editor.move_right(false),
+            KeyCode.Home => self.editor.move_home(false),
+            KeyCode.End => self.editor.move_end(false),
+            _ => {}
+        }
+        PromptAction.Pending
+    }
+}
+
+fn read_text(message: Text, hidden: Bool) -> IoResult<Text> {
+    let mut terminal = InteractiveTerminal.new()?;
+    let mut prompt = TextPrompt { editor: TextInputState.new(), hidden };
+    if prompt_session(&mut prompt, &mut terminal, &message, &[])? {
+        Result.Ok(prompt.editor.value().clone())
+    } else { Result.Ok("") }
+}
+
+/// Read a line of text. Escape returns empty text.
+public fn input(message: Text) -> IoResult<Text> {
+    read_text(message, false)
+}
+
+/// Read a line while displaying one mask glyph per grapheme.
+public fn password(message: Text) -> IoResult<Text> {
+    read_text(message, true)
 }

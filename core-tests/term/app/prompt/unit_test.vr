@@ -1,0 +1,16 @@
+mount core.term.app.prompt.{multi_select, select};
+
+@test
+fn test_empty_choices_complete_without_terminal_input() {
+    let options: List<Text> = [];
+    match select("Choose a color", &options) {
+        Result.Ok(Maybe.None) => {},
+        _ => panic("expected no selected index"),
+    }
+    match multi_select("Choose colors", &options) {
+        Result.Ok(indices) => assert(indices.is_empty()),
+        Result.Err(_) => panic("expected an empty selection"),
+    }
+}
+
+fn main() {}

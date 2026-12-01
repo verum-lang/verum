@@ -140,6 +140,12 @@ implement TextInputState {
         }
     }
 
+    /// Text currently held by the editor.
+    public(in core.term) fn value(&self) -> &Text { &self.value }
+
+    /// Byte offset of the cursor at a grapheme boundary.
+    public(in core.term) fn cursor_byte(&self) -> Int { self.cursor }
+
     /// Set the maximum number of undo snapshots kept.
     public fn history_cap(self, cap: Int) -> TextInputState {
         TextInputState { history_cap: cap.max(1), ..self }
