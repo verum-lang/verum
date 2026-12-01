@@ -50,7 +50,6 @@ mount core.net.tls13.keyschedule.schedule.{EarlySecret, SecretBytes};
 mount core.net.tls13.keyschedule.hkdf_label.{hkdf_expand_label};
 mount core.net.tls13.keyschedule.derive_secret.{LABEL_RESUMPTION};
 mount core.net.tls13.handshake.psk.{
-    BinderFlavor, derive_binder_key,
     PskIdentity, OfferedPsks, BinderFlavor,
     derive_binder_key, compute_binder,
 };
