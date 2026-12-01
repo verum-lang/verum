@@ -1,0 +1,62 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: simd, vector, array
+
+module simd_lane_values;
+
+mount core.simd.{Vec, Vec4f, SimdElement};
+mount core.intrinsics.float.{f32_to_bits, f32_from_bits};
+
+fn round_trip<T: SimdElement, N: meta USize>(input: [T; N]) -> [T; N] {
+    let vector: Vec<T, N> = Vec.from_array(input);
+    vector.to_array()
+}
+
+fn probe_arrays() -> Int {
+    let words: [Int32; 4] = [-90_i32, 0_i32, 61_i32, 73_i32];
+    let output = round_trip(words);
+    if output[0] != -90_i32 || output[1] != 0_i32 || output[2] != 61_i32 || output[3] != 73_i32 { return -1; }
+    let values: [Float32; 2] = [-1.25f32, 32768.5f32];
+    let floats = round_trip(values);
+    if floats[0] != -1.25f32 || floats[1] != 32768.5f32 { return -2; }
+    1
+}
+
+fn probe_splat() -> Int {
+    let vector: Vec<Int32, 4> = Vec.splat(37_i32);
+    let slots = vector.to_array();
+    if slots[0] != 37_i32 || slots[1] != 37_i32 || slots[2] != 37_i32 || slots[3] != 37_i32 { return -1; }
+    let pair: Vec<Float32, 2> = Vec.splat(-1.25f32);
+    let two = pair.to_array();
+    if two[0] != -1.25f32 || two[1] != -1.25f32 { return -2; }
+    1
+}
+
+fn probe_signed_zero() -> Int {
+    let bits = 2147483648_u32;
+    let value = f32_from_bits(bits);
+    let vector: Vec4f = Vec4f.splat(value);
+    let lanes = vector.to_array();
+    for i in 0..4 {
+        if f32_to_bits(lanes[i]) != bits { return -1; }
+    }
+    1
+}
+
+fn probe_bytes() -> Int {
+    let wide: Vec<UInt8, 16> = Vec.splat(231_u8);
+    let bytes = wide.to_array();
+    for i in 0..16 { if bytes[i] != 231_u8 { return -1; } }
+    let signed: Vec<Int16, 8> = Vec.splat(-30121_i16);
+    let shorts = signed.to_array();
+    for i in 0..8 { if shorts[i] != -30121_i16 { return -2; } }
+    1
+}
+
+fn main() {
+    assert(probe_signed_zero() == 1);
+    assert(probe_bytes() == 1);
+    assert(probe_arrays() == 1);
+    assert(probe_splat() == 1);
+}

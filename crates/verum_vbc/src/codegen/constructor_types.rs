@@ -660,12 +660,21 @@ impl VbcCodegen {
         value.suffix.is_none().then_some(if negative { -value.value } else { value.value })
     }
 
+    pub(super) fn result_directed_intrinsic(expr: &Expr) -> bool {
+        let ExprKind::MetaFunction { name, args, .. } = &Self::normalized_place(expr).kind else { return false; };
+        args.first()
+            .and_then(|operand| Self::intrinsic_operand_name(name.as_str(), operand))
+            .and_then(|name| crate::intrinsics::lookup_intrinsic(name.as_ref()))
+            .is_some_and(|info| matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::FixedArraySplat))
+    }
+
     pub(super) fn admits_value_context(expr: &Expr) -> bool {
         matches!(Self::normalized_place(expr).kind,
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Record { .. }
                 | ExprKind::Array(_) | ExprKind::Tuple(_)
                 | ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Block(_) | ExprKind::Closure { .. }
                 | ExprKind::Unsafe(_) | ExprKind::If { .. } | ExprKind::Match { .. })
+            || Self::result_directed_intrinsic(expr)
             || Self::contextual_float_literal(expr).is_some()
     }
 

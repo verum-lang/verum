@@ -1404,7 +1404,7 @@ impl VbcCodegen {
         // The callee's result constrains a constructor on an actual return
         // edge, including a selected match arm. Nested operands have their own scope.
         let return_expectation = if demand.is_callable_return()
-            && self.ctx.selected_call_result_span.is_some()
+            && (self.ctx.selected_call_result_span.is_some() || Self::result_directed_intrinsic(expr))
             && self.ctx.expected_value_span != Some(expr.span)
             && let Some(declared) = self.ctx.function_return_declaration.clone()
         {
@@ -23221,107 +23221,171 @@ impl VbcCodegen {
                     self.ctx.free_temp(valid);
                     self.ctx.free_temp(zero);
                 }
-                let result = self.emit_empty_list(list_element, Some(size_reg), 0);
-
                 let expected = target.as_ref().and_then(|ty| self.array_literal_element(ty));
-                let (initializer, declaration) = self.compile_array_operand(value, expected)?;
-                let element = declaration.ok_or_else(|| CodegenError::with_span(
-                    CodegenErrorKind::InvalidSourceSignature(
-                        "repeated array element requires its source declaration".into(),
-                    ), value.span,
-                ))?;
-                if known_count == Some(1) {
-                    self.emit_declared_value_store(value, initializer, Some(&element), |val|
-                        Instruction::ListPush { list: result, val })?;
-                    self.ctx.free_temp(initializer);
-                    self.ctx.free_temp(size_reg);
-                    return Ok(Some(result));
-                }
-                let discipline = self.value_resource_discipline(&element);
-                if matches!(discipline, verum_common::ResourceDiscipline::Affine | verum_common::ResourceDiscipline::Linear)
-                    && (known_count != Some(0) || discipline == verum_common::ResourceDiscipline::Linear)
-                {
-                    return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
-                        "array repetition cannot duplicate an exclusive element or discard a linear element".into(),
-                    ), value.span));
-                }
-
-                // Receive the initializer once. The seed owns its own value even
-                // when the initializer is a named or projected place.
-                let seed = self.ctx.alloc_temp();
-                self.emit_declared_value_store(value, initializer, Some(&element), |src|
-                    Instruction::Mov { dst: seed, src })?;
-                self.ctx.free_temp(initializer);
-                if known_count == Some(0) {
-                    self.emit_local_drop(seed, Some(&element));
-                    self.ctx.free_temp(seed);
-                    self.ctx.free_temp(size_reg);
-                    return Ok(Some(result));
-                }
-
-                // Create loop to push elements
-                let loop_counter = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::LoadI {
-                    dst: loop_counter,
-                    value: 0,
-                });
-
-                let loop_start = self.ctx.new_label("repeat_start");
-                let loop_end = self.ctx.new_label("repeat_end");
-
-                self.ctx.define_label(&loop_start);
-
-                // Check if counter < size
-                let cmp_reg = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::CmpI {
-                    op: CompareOp::Lt,
-                    dst: cmp_reg,
-                    a: loop_counter,
-                    b: size_reg,
-                });
-
-                self.ctx
-                    .emit_forward_jump(&loop_end, |offset| Instruction::JmpNot {
-                        cond: cmp_reg,
-                        offset,
-                    });
-                self.ctx.free_temp(cmp_reg);
-
-                // Each element receives the declaration's copy, including
-                // nested owners, shared retains and borrowed references.
-                let clone_reg = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::CloneTyped {
-                    dst: clone_reg,
-                    src: seed,
-                    type_ref: element.clone(),
-                });
-                self.ctx.emit(Instruction::ListPush {
-                    list: result,
-                    val: clone_reg,
-                });
-                self.ctx.free_temp(clone_reg);
-
-                // Increment counter
-                self.ctx.emit(Instruction::UnaryI {
-                    op: UnaryIntOp::Inc,
-                    dst: loop_counter,
-                    src: loop_counter,
-                });
-
-                // Jump back
-                self.ctx
-                    .emit_backward_jump(&loop_start, |offset| Instruction::Jmp { offset })?;
-
-                self.ctx.define_label(&loop_end);
-
-                self.ctx.free_temp(size_reg);
-                self.emit_local_drop(seed, Some(&element));
-                self.ctx.free_temp(seed);
-                self.ctx.free_temp(loop_counter);
-
-                Ok(Some(result))
+                self.emit_array_repeat(value, size_reg, known_count, list_element, expected).map(Some)
             }
         }
+    }
+
+    /// Receive the seed once and apply the element declaration at each initialized slot.
+    fn emit_array_repeat(
+        &mut self, value: &Expr, size_reg: Reg, known_count: Option<usize>,
+        list_element: Option<&crate::types::TypeRef>, expected: Option<&crate::types::TypeRef>,
+    ) -> CodegenResult<Reg> {
+        let result = self.emit_empty_list(list_element, Some(size_reg), 0);
+
+        let (initializer, declaration) = self.compile_array_operand(value, expected)?;
+        let element = declaration.ok_or_else(|| CodegenError::with_span(
+            CodegenErrorKind::InvalidSourceSignature(
+                "repeated array element requires its source declaration".into(),
+            ), value.span,
+        ))?;
+        self.emit_list_repeat(result, value, initializer, &element, size_reg, known_count)
+    }
+
+    fn emit_list_repeat(
+        &mut self, result: Reg, value: &Expr, initializer: Reg, element: &crate::types::TypeRef,
+        size_reg: Reg, known_count: Option<usize>,
+    ) -> CodegenResult<Reg> {
+        if known_count == Some(1) {
+            self.emit_declared_value_store(value, initializer, Some(element), |val|
+                Instruction::ListPush { list: result, val })?;
+            self.ctx.free_temp(initializer);
+            self.ctx.free_temp(size_reg);
+            return Ok(result);
+        }
+        let discipline = self.value_resource_discipline(element);
+        if matches!(discipline, verum_common::ResourceDiscipline::Affine | verum_common::ResourceDiscipline::Linear)
+            && (known_count != Some(0) || discipline == verum_common::ResourceDiscipline::Linear)
+        {
+            return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                "array repetition cannot duplicate an exclusive element or discard a linear element".into(),
+            ), value.span));
+        }
+
+        // Receive the initializer once. The seed owns its own value even
+        // when the initializer is a named or projected place.
+        let seed = self.ctx.alloc_temp();
+        self.emit_declared_value_store(value, initializer, Some(element), |src|
+            Instruction::Mov { dst: seed, src })?;
+        self.ctx.free_temp(initializer);
+        if known_count == Some(0) {
+            self.emit_local_drop(seed, Some(element));
+            self.ctx.free_temp(seed);
+            self.ctx.free_temp(size_reg);
+            return Ok(result);
+        }
+
+        // Create loop to push elements
+        let loop_counter = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::LoadI {
+            dst: loop_counter,
+            value: 0,
+        });
+
+        let loop_start = self.ctx.new_label("repeat_start");
+        let loop_end = self.ctx.new_label("repeat_end");
+
+        self.ctx.define_label(&loop_start);
+
+        // Check if counter < size
+        let cmp_reg = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::CmpI {
+            op: CompareOp::Lt,
+            dst: cmp_reg,
+            a: loop_counter,
+            b: size_reg,
+        });
+
+        self.ctx
+            .emit_forward_jump(&loop_end, |offset| Instruction::JmpNot {
+                cond: cmp_reg,
+                offset,
+            });
+        self.ctx.free_temp(cmp_reg);
+
+        // Each element receives the declaration's copy, including
+        // nested owners, shared retains and borrowed references.
+        let clone_reg = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::CloneTyped {
+            dst: clone_reg,
+            src: seed,
+            type_ref: element.clone(),
+        });
+        self.ctx.emit(Instruction::ListPush {
+            list: result,
+            val: clone_reg,
+        });
+        self.ctx.free_temp(clone_reg);
+
+        // Increment counter
+        self.ctx.emit(Instruction::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: loop_counter,
+            src: loop_counter,
+        });
+
+        // Jump back
+        self.ctx
+            .emit_backward_jump(&loop_start, |offset| Instruction::Jmp { offset })?;
+
+        self.ctx.define_label(&loop_end);
+
+        self.ctx.free_temp(size_reg);
+        self.emit_local_drop(seed, Some(element));
+        self.ctx.free_temp(seed);
+        self.ctx.free_temp(loop_counter);
+
+        Ok(result)
+    }
+
+    fn compile_fixed_array_splat(
+        &mut self, args: &[Expr], dest: Reg, declared_return: Option<&crate::types::TypeRef>,
+    ) -> CodegenResult<Option<Reg>> {
+        let [seed] = args else {
+            return Err(CodegenError::internal("SIMD lane broadcast requires one scalar"));
+        };
+        let target = declared_return.or(self.ctx.expected_value_type.as_ref())
+            .cloned().and_then(|ty| self.expand_declared_alias(ty));
+        let (element, extent) = target.as_ref().and_then(|ty| ty.fixed_array_parts())
+            .ok_or_else(|| CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                "SIMD lane broadcast requires a declared fixed array result".into(),
+            ), seed.span))?;
+        let (count, known) = self.emit_fixed_array_extent(extent, seed.span)?;
+        let (value, _) = self.compile_array_operand(seed, Some(element))?;
+        if let Some(packed) = crate::array_storage::PackedElement::for_declaration(
+            element, |id| self.type_by_id(id),
+        ) {
+            self.emit_packed_broadcast(dest, count, value, packed.format())?;
+            self.ctx.free_temp(value);
+            self.ctx.free_temp(count);
+        } else {
+            let done = self.ctx.new_label("broadcast_ready");
+            if element.is_generic() {
+                let format = self.ctx.alloc_temp();
+                let expected = self.ctx.alloc_temp();
+                let matched = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::TypeLayout {
+                    dst: format, type_ref: element.clone(), property: crate::instruction::LayoutProperty::PackedArrayFormat,
+                });
+                for packed in [1u8, 2, 4, 8, 0x84, 0x88] {
+                    let next = self.ctx.new_label("broadcast_format");
+                    self.ctx.emit(Instruction::LoadI { dst: expected, value: i64::from(packed) });
+                    self.ctx.emit(Instruction::CmpI { dst: matched, a: format, b: expected, op: CompareOp::Eq });
+                    self.ctx.emit_forward_jump(&next, |offset| Instruction::JmpNot { cond: matched, offset });
+                    self.emit_packed_broadcast(dest, count, value, packed)?;
+                    self.ctx.emit_forward_jump(&done, |offset| Instruction::Jmp { offset });
+                    self.ctx.define_label(&next);
+                }
+                for reg in [matched, expected, format] { self.ctx.free_temp(reg); }
+            }
+            let list = self.emit_empty_list(None, Some(count), 0);
+            self.emit_list_repeat(list, seed, value, element, count, known)?;
+            self.ctx.emit(Instruction::Mov { dst: dest, src: list });
+            self.ctx.free_temp(list);
+            self.ctx.define_label(&done);
+        }
+        Ok(Some(dest))
     }
 
     /// Compiles a stream literal expression.
@@ -35624,6 +35688,24 @@ impl VbcCodegen {
         Ok(Some(dest))
     }
 
+    pub(super) fn intrinsic_operand_name<'a>(
+        spelling: &str, operand: &'a Expr,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        match (spelling, &operand.kind) {
+            ("intrinsic" | "vbc", ExprKind::Literal(lit)) => match &lit.kind {
+                LiteralKind::Text(text) => Some(text.as_str().into()),
+                _ => None,
+            },
+            ("vbc", ExprKind::Path(path)) => Some(std::borrow::Cow::Owned(path.segments.iter()
+                .filter_map(|segment| match segment {
+                    verum_ast::PathSegment::Name(name) => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect::<verum_common::List<_>>().join("_").into())),
+            _ => None,
+        }
+    }
+
     /// Compiles @intrinsic("name", args...) call.
     ///
     /// Maps the intrinsic name to optimal VBC instruction sequences using
@@ -35633,23 +35715,11 @@ impl VbcCodegen {
         args: &verum_common::List<Expr>,
         dest: Reg,
     ) -> CodegenResult<Option<Reg>> {
-        // Extract intrinsic name from first argument (must be string literal)
-        let intrinsic_name = if let Some(first_arg) = args.first() {
-            if let ExprKind::Literal(lit) = &first_arg.kind {
-                if let LiteralKind::Text(text) = &lit.kind {
-                    text.as_str()
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                    return Ok(Some(dest));
-                }
-            } else {
-                self.ctx.emit(Instruction::LoadNil { dst: dest });
-                return Ok(Some(dest));
-            }
-        } else {
+        let Some(name) = args.first().and_then(|op| Self::intrinsic_operand_name("intrinsic", op)) else {
             self.ctx.emit(Instruction::LoadNil { dst: dest });
             return Ok(Some(dest));
         };
+        let intrinsic_name = name.as_ref();
 
         // Look up intrinsic in registry
         let intrinsic_info = match lookup_intrinsic(intrinsic_name) {
@@ -35699,6 +35769,9 @@ impl VbcCodegen {
             }
         };
 
+        if matches!(intrinsic_info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::FixedArraySplat) {
+            return self.compile_fixed_array_splat(&args.as_slice()[1..], dest, None);
+        }
         if self.emit_type_operand_intrinsic(&intrinsic_info.intrinsic.strategy, args, dest)? {
             return Ok(Some(dest));
         }
@@ -35782,37 +35855,9 @@ impl VbcCodegen {
         args: &verum_common::List<Expr>,
         dest: Reg,
     ) -> CodegenResult<Option<Reg>> {
-        // Extract intrinsic name from first argument (must be an identifier/path)
-        let intrinsic_name = if let Some(first_arg) = args.first() {
-            match &first_arg.kind {
-                // Simple identifier: @vbc(TENSOR_FILL, ...)
-                ExprKind::Path(path) => {
-                    // Join path segments with underscore for nested paths like TENSOR.FILL
-                    use verum_ast::ty::PathSegment;
-                    path.segments
-                        .iter()
-                        .filter_map(|s| match s {
-                            PathSegment::Name(ident) => Some(ident.name.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("_")
-                }
-                // Also support string literals for compatibility: @vbc("TENSOR_FILL", ...)
-                ExprKind::Literal(lit) => {
-                    if let LiteralKind::Text(text) = &lit.kind {
-                        text.to_string()
-                    } else {
-                        return Err(CodegenError::unsupported_expr("@vbc requires an operation name"));
-                    }
-                }
-                _ => {
-                    return Err(CodegenError::unsupported_expr("@vbc requires an operation name"));
-                }
-            }
-        } else {
-            return Err(CodegenError::unsupported_expr("@vbc requires an operation name"));
-        };
+        let intrinsic_name = args.first().and_then(|op| Self::intrinsic_operand_name("vbc", op))
+            .ok_or_else(|| CodegenError::unsupported_expr("@vbc requires an operation name"))?
+            .into_owned();
 
         // **Cell-family interior-mutability intrinsics.**
         //
@@ -35852,6 +35897,9 @@ impl VbcCodegen {
             }
         };
 
+        if matches!(intrinsic_info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::FixedArraySplat) {
+            return self.compile_fixed_array_splat(&args.as_slice()[1..], dest, None);
+        }
         if self.emit_type_operand_intrinsic(&intrinsic_info.intrinsic.strategy, args, dest)? {
             return Ok(Some(dest));
         }
@@ -36206,7 +36254,10 @@ impl VbcCodegen {
         type_args: &[verum_ast::ty::GenericArg],
         receiver: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
-        let value = self.compile_imported_intrinsic_call(intrinsic, args, function.return_type.as_ref())?;
+        let shape = if matches!(intrinsic.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::FixedArraySplat) {
+            self.source_call_result(function, receiver, type_args, args, self.ctx.expected_value_type.as_ref(), 0)
+        } else { None };
+        let value = self.compile_imported_intrinsic_call(intrinsic, args, shape.as_ref().or(function.return_type.as_ref()))?;
         if value.is_some() && let Some(span) = self.ctx.selected_call_result_span
             && let Some(ty) = self.source_call_result(
                 function, receiver, type_args, args, self.ctx.expected_value_type.as_ref(), 0,
@@ -36253,6 +36304,9 @@ impl VbcCodegen {
         }
 
         let dest = self.ctx.alloc_temp();
+        if matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::FixedArraySplat) {
+            return self.compile_fixed_array_splat(args.as_slice(), dest, declared_return);
+        }
         if matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::RetainCopy) {
             return self.compile_retain_copy(args.as_slice(), dest);
         }
@@ -36671,6 +36725,7 @@ impl VbcCodegen {
             CodegenStrategy::CompileTimeConstant => {
                 self.emit_intrinsic_compile_time_constant(intrinsic.name, dest)?;
             }
+            CodegenStrategy::FixedArraySplat => return Err(CodegenError::internal("SIMD lane broadcast requires its declared array shape")),
             CodegenStrategy::RetainCopy | CodegenStrategy::TypeLayout(_) | CodegenStrategy::TypeIdentity | CodegenStrategy::TypeInspect(_) | CodegenStrategy::TargetHasAtomic => return Err(CodegenError::internal("type query requires its declaration-owned type operand")),
             CodegenStrategy::TargetHasFeature => {
                 let [feature] = args else { return Err(CodegenError::internal("target_has_feature requires one Text operand")); };

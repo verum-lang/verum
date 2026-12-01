@@ -30,6 +30,50 @@ impl VbcCodegen {
         self.ctx.emit(Instruction::MemExtended { sub_op: opcode.to_byte(), operands });
     }
 
+    /// NewTypedArray accepts integer bits. A float store encodes the scalar
+    /// through its declared width, including binary32 rounding and signed zero.
+    pub(super) fn emit_packed_broadcast(&mut self, dst: Reg, count: Reg, value: Reg, format: u8) -> super::CodegenResult<()> {
+        if format & 0x80 == 0 {
+            self.emit_packed_allocation(dst, count, value, (format != 1).then_some(format));
+            return Ok(());
+        }
+        let index = self.ctx.alloc_temp();
+        let more = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::LoadI { dst: index, value: 0 });
+        self.emit_packed_allocation(dst, count, index, Some(format));
+        let next = self.ctx.new_label("broadcast_lane");
+        let done = self.ctx.new_label("broadcast_end");
+        self.ctx.define_label(&next);
+        self.ctx.emit(Instruction::CmpI { dst: more, a: index, b: count, op: crate::instruction::CompareOp::Lt });
+        self.ctx.emit_forward_jump(&done, |offset| Instruction::JmpNot { cond: more, offset });
+        self.emit_packed_store(dst, index, value, Some(format & 0x7f));
+        self.ctx.emit(Instruction::UnaryI { dst: index, src: index, op: crate::instruction::UnaryIntOp::Inc });
+        self.ctx.emit_backward_jump(&next, |offset| Instruction::Jmp { offset })?;
+        self.ctx.define_label(&done);
+        self.ctx.free_temp(more);
+        self.ctx.free_temp(index);
+        Ok(())
+    }
+
+    pub(super) fn emit_fixed_array_extent(
+        &mut self, extent: crate::types::ArrayExtent, span: verum_ast::Span,
+    ) -> super::CodegenResult<(Reg, Maybe<usize>)> {
+        use crate::types::ArrayExtent;
+        let count = self.ctx.alloc_temp();
+        let known = match extent {
+            ArrayExtent::Known(n) => {
+                let n = Self::checked_packed_count(n, 1, span)?;
+                self.ctx.emit(Instruction::LoadI { dst: count, value: n as i64 });
+                Some(n)
+            }
+            ArrayExtent::Parameter(id) => {
+                self.ctx.emit(Instruction::LoadT { dst: count, type_ref: TypeRef::Generic(id) });
+                None
+            }
+        };
+        Ok((count, known))
+    }
+
     /// A comprehension owns its initialized prefix in a fresh List. Once the exact
     /// length is established, scalar arrays get their packed representation;
     /// other elements move with the spine and keep their original ownership.
@@ -38,17 +82,7 @@ impl VbcCodegen {
         span: verum_ast::Span,
     ) -> super::CodegenResult<Reg> {
         use crate::instruction::{CompareOp, LayoutProperty};
-        use crate::types::ArrayExtent;
-        let count = self.ctx.alloc_temp();
-        match extent {
-            ArrayExtent::Known(n) => {
-                let n = Self::checked_packed_count(n, 1, span)?;
-                self.ctx.emit(Instruction::LoadI { dst: count, value: n as i64 });
-            }
-            ArrayExtent::Parameter(id) => {
-                self.ctx.emit(Instruction::LoadT { dst: count, type_ref: TypeRef::Generic(id) });
-            }
-        }
+        let (count, _) = self.emit_fixed_array_extent(extent, span)?;
         let length = self.ctx.alloc_temp();
         let matched = self.ctx.alloc_temp();
         self.ctx.emit(Instruction::Len { dst: length, arr: list, type_hint: 0 });

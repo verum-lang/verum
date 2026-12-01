@@ -1,0 +1,16 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+
+module simd_spelling_checks;
+fn lane_return(value: Int32) -> [Int32; 4] { @vbc(simd_splat_lanes, value) }
+fn probe_width() -> Int {
+    let a: [Int32; 4] = @intrinsic("simd_splat_lanes", 17_i32);
+    let b = lane_return(-19_i32);
+    let empty: [Int32; 0] = @vbc(simd_splat_lanes, 41_i32);
+    if a[0] != 17_i32 || a[3] != 17_i32 || b[0] != -19_i32 || b[3] != -19_i32 { return -1; }
+    if empty.len() != 0 { return -2; }
+    1
+}
+
+fn main() { assert(probe_width() == 1); }
