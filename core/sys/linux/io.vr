@@ -28,6 +28,8 @@ module core.sys.linux.io;
 // Spec: new-arch-spec.md §5.5 (Cross-Platform IOEngine)
 // =============================================================================
 
+mount core.collections.deque.Deque;
+mount core.intrinsics.memory.{slice_from_raw_parts, slice_from_raw_parts_mut};
 mount sys.common.{OSError, FileDesc, IOVec};
 mount core.intrinsics.{
     atomic_load_u32, atomic_store_u32,
@@ -38,12 +40,11 @@ mount sys.io_engine.{
     ValidFd, Fd, RawSocketAddr, TimeSpec, MsgHdr,
     EngineIoError,
 };
-mount sys.linux.syscall.{
-    syscall_raw,
+mount core.sys.linux.syscall.{syscall_raw, read, write};
+mount core.sys.linux.arch.{
     SYS_IO_URING_SETUP, SYS_IO_URING_ENTER, SYS_IO_URING_REGISTER,
     SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT,
     SYS_MMAP, SYS_MUNMAP, SYS_CLOSE, SYS_EVENTFD2, SYS_READ, SYS_WRITE, SYS_PREAD64, SYS_PWRITE64,
-    read, write,
 };
 mount sys.linux.errno.{EAGAIN, EINTR, ENOSYS};
 
@@ -182,6 +183,23 @@ public type IoUringParams is {
     cq_off: IoUringCqRingOffsets,
 };
 
+implement IoUringParams {
+    fn zeroed() -> IoUringParams {
+        IoUringParams {
+            sq_entries: 0, cq_entries: 0, flags: 0, sq_thread_cpu: 0,
+            sq_thread_idle: 0, features: 0, wq_fd: 0, resv: [0; 3],
+            sq_off: IoUringSqRingOffsets {
+                head: 0, tail: 0, ring_mask: 0, ring_entries: 0, flags: 0,
+                dropped: 0, array: 0, resv1: 0, resv2: 0,
+            },
+            cq_off: IoUringCqRingOffsets {
+                head: 0, tail: 0, ring_mask: 0, ring_entries: 0, overflow: 0,
+                cqes: 0, flags: 0, resv1: 0, resv2: 0,
+            },
+        }
+    }
+}
+
 /// SQ ring offsets
 @repr(C)
 public type IoUringSqRingOffsets is {
@@ -225,8 +243,8 @@ public type IoUringDriver is {
     sq_head: &unsafe UInt32,
     sq_tail: &unsafe UInt32,
     sq_mask: UInt32,
-    sq_array: &unsafe [UInt32],
-    sqes: &unsafe [IoUringSqe],
+    sq_array: &mut [UInt32],
+    sqes: &mut [IoUringSqe],
 
     // Completion queue
     cq_ring_ptr: &unsafe Byte,
@@ -234,10 +252,11 @@ public type IoUringDriver is {
     cq_head: &unsafe UInt32,
     cq_tail: &unsafe UInt32,
     cq_mask: UInt32,
-    cqes: &unsafe [IoUringCqe],
+    cqes: &[IoUringCqe],
 
     // A published SQE remains owned by the ring if entering the kernel fails.
     submit_error: Maybe<LinuxIoDriverError>,
+    outstanding: UInt32,
     // Eventfd for waking blocked wait
     wake_fd: Int,
 };
@@ -254,6 +273,7 @@ public type LinuxIoDriverError is
     | Unsupported
     | EpollFailed { code: Int }
     | Cancelled
+    | Closed
     | Timeout
     ;
 
@@ -268,6 +288,7 @@ implement Display for LinuxIoDriverError {
             QueueFull                   => f.write_str("Linux io: submission queue full"),
             Unsupported                 => f.write_str("Linux io: io_uring unsupported"),
             EpollFailed { code }        => f.write_str(f"Linux io: epoll failed (code {code})".as_str()),
+            Closed                      => f.write_str("Linux io: closed"),
             Cancelled                   => f.write_str("Linux io: cancelled"),
             Timeout                     => f.write_str("Linux io: timed out"),
         }
@@ -285,6 +306,7 @@ implement Debug for LinuxIoDriverError {
             QueueFull                   => f.write_str("QueueFull"),
             Unsupported                 => f.write_str("Unsupported"),
             EpollFailed { code }        => f.write_str(f"EpollFailed {{ code: {code} }}".as_str()),
+            Closed                      => f.write_str("Closed"),
             Cancelled                   => f.write_str("Cancelled"),
             Timeout                     => f.write_str("Timeout"),
         }
@@ -302,6 +324,7 @@ implement PartialEq for LinuxIoDriverError {
             (QueueFull,                    QueueFull)                    => true,
             (Unsupported,                  Unsupported)                  => true,
             (EpollFailed { code: a },      EpollFailed { code: b })      => a == b,
+            (Closed,                       Closed)                       => true,
             (Cancelled,                    Cancelled)                    => true,
             (Timeout,                      Timeout)                      => true,
             _ => false,
@@ -423,21 +446,24 @@ implement IoUringDriver {
             sq_head: unsafe { sq_base.offset(params.sq_off.head as Int) } as &unsafe UInt32,
             sq_tail: unsafe { sq_base.offset(params.sq_off.tail as Int) } as &unsafe UInt32,
             sq_mask: unsafe { *(sq_base.offset(params.sq_off.ring_mask as Int) as &UInt32) },
-            sq_array: unsafe { sq_base.offset(params.sq_off.array as Int) } as &unsafe [UInt32],
-            sqes: sqes_ptr as &unsafe [IoUringSqe],
+            sq_array: unsafe { slice_from_raw_parts_mut(sq_base.offset(params.sq_off.array as Int) as *mut UInt32, params.sq_entries as USize) },
+            sqes: unsafe { slice_from_raw_parts_mut(sqes_ptr as *mut IoUringSqe, params.sq_entries as USize) },
             cq_ring_ptr: cq_base,
             cq_ring_size: cq_ring_size,
             cq_head: unsafe { cq_base.offset(params.cq_off.head as Int) } as &unsafe UInt32,
             cq_tail: unsafe { cq_base.offset(params.cq_off.tail as Int) } as &unsafe UInt32,
             cq_mask: unsafe { *(cq_base.offset(params.cq_off.ring_mask as Int) as &UInt32) },
-            cqes: unsafe { cq_base.offset(params.cq_off.cqes as Int) } as &unsafe [IoUringCqe],
+            cqes: unsafe { slice_from_raw_parts(cq_base.offset(params.cq_off.cqes as Int) as *const IoUringCqe, params.cq_entries as USize) },
             submit_error: Maybe.None,
+            outstanding: 0,
             wake_fd: wake_fd,
         })
     }
 
     /// Get a free SQE slot.
     fn get_sqe(&mut self) -> Result<&mut IoUringSqe, LinuxIoDriverError> {
+        if self.ring_fd < 0 { return Result.Err(LinuxIoDriverError.Closed); }
+        if self.outstanding == UInt32.MAX { return Result.Err(LinuxIoDriverError.QueueFull); }
         let tail = unsafe { *self.sq_tail };
         let head = atomic_load_u32(self.sq_head, ORDERING_ACQUIRE);
 
@@ -455,6 +481,7 @@ implement IoUringDriver {
 
     /// Advance SQ tail after filling SQE.
     fn submit_sqe(&mut self) {
+        self.outstanding += 1;
         unsafe {
             atomic_store_u32(self.sq_tail, *self.sq_tail + 1, ORDERING_RELEASE);
         }
@@ -462,6 +489,7 @@ implement IoUringDriver {
 
     /// Submit pending SQEs to the kernel.
     public fn submit(&mut self) -> Result<Int, LinuxIoDriverError> {
+        if self.ring_fd < 0 { return Result.Err(LinuxIoDriverError.Closed); }
         let tail = unsafe { *self.sq_tail };
         let head = atomic_load_u32(self.sq_head, ORDERING_ACQUIRE);
         let to_submit = tail - head;
@@ -495,6 +523,7 @@ implement IoUringDriver {
     /// * `min_complete` - Minimum completions to wait for
     /// * `timeout_ns` - Timeout in nanoseconds (0 = no timeout)
     public fn wait(&mut self, min_complete: UInt32, timeout_ns: UInt64) -> Result<Int, LinuxIoDriverError> {
+        if self.ring_fd < 0 { return Result.Err(LinuxIoDriverError.Closed); }
         let flags = if min_complete > 0 { IORING_ENTER_GETEVENTS } else { 0 };
 
         let result = unsafe {
@@ -528,6 +557,7 @@ implement IoUringDriver {
 
     /// Peek at the next CQE without consuming it.
     public fn peek_cqe(&self) -> Maybe<&IoUringCqe> {
+        if self.ring_fd < 0 { return Maybe.None; }
         let head = unsafe { *self.cq_head };
         let tail = atomic_load_u32(self.cq_tail, ORDERING_ACQUIRE);
 
@@ -541,9 +571,13 @@ implement IoUringDriver {
 
     /// Consume a CQE (advance CQ head).
     public fn consume_cqe(&mut self) {
-        unsafe {
-            atomic_store_u32(self.cq_head, *self.cq_head + 1, ORDERING_RELEASE);
-        }
+        if self.ring_fd < 0 { return; }
+        let head = unsafe { *self.cq_head };
+        let tail = atomic_load_u32(self.cq_tail, ORDERING_ACQUIRE);
+        if head == tail { return; }
+        let flags = unsafe { self.cqes[head & self.cq_mask].flags };
+        if (flags & IORING_CQE_F_MORE) == 0 && self.outstanding > 0 { self.outstanding -= 1; }
+        atomic_store_u32(self.cq_head, head + 1, ORDERING_RELEASE);
     }
 
     /// Wake a blocked wait.
@@ -1072,6 +1106,7 @@ implement IoUringDriver {
 
     /// Clean up resources.
     public fn close(&mut self) {
+        if self.ring_fd < 0 { return; }
         unsafe {
             syscall_raw(SYS_CLOSE, self.wake_fd, 0, 0, 0, 0, 0);
             syscall_raw(SYS_MUNMAP, self.cq_ring_ptr as Int, self.cq_ring_size as Int, 0, 0, 0, 0);
@@ -1079,6 +1114,10 @@ implement IoUringDriver {
             syscall_raw(SYS_MUNMAP, self.sq_ring_ptr as Int, self.sq_ring_size as Int, 0, 0, 0, 0);
             syscall_raw(SYS_CLOSE, self.ring_fd, 0, 0, 0, 0, 0);
         }
+        self.ring_fd = -1;
+        self.wake_fd = -1;
+        self.outstanding = 0;
+        self.submit_error = Maybe.None;
     }
 }
 
@@ -1127,11 +1166,15 @@ implement EpollEvent {
 public type EpollDriver is {
     epfd: Int,
     wake_fd: Int,
-    pending_ops: Map<UInt64, PendingOp>,  // user_data -> operation
+    pending_ops: Map<UInt64, PendingOp>,
+    next_registration: UInt64,
+    outstanding: UInt32,
+    ready: Deque<CompletionResult>,
 };
 
 /// Pending operation waiting for readiness
 type PendingOp is {
+    user_data: UInt64,
     fd: Int,
     op_type: OpType,
     buf: &unsafe Byte,
@@ -1189,6 +1232,9 @@ implement EpollDriver {
             epfd: epfd,
             wake_fd: wake_fd,
             pending_ops: Map.new(),
+            next_registration: 1,
+            outstanding: 0,
+            ready: Deque.new(),
         })
     }
 
@@ -1281,10 +1327,16 @@ implement EpollDriver {
 
     /// Close the driver.
     public fn close(&mut self) {
+        if self.epfd < 0 { return; }
         unsafe {
             syscall_raw(SYS_CLOSE, self.wake_fd, 0, 0, 0, 0, 0);
             syscall_raw(SYS_CLOSE, self.epfd, 0, 0, 0, 0, 0);
         }
+        self.epfd = -1;
+        self.wake_fd = -1;
+        self.pending_ops.clear();
+        self.ready.clear();
+        self.outstanding = 0;
     }
 }
 
@@ -1314,18 +1366,16 @@ public fn is_io_uring_available() -> Bool {
 
 /// Prefers io_uring (Linux 5.1+), falls back to epoll.
 public fn create_io_driver() -> Result<LinuxIoDriver, LinuxIoDriverError> {
-    // Try io_uring first
-    if is_io_uring_available() {
-        match IoUringDriver.new(256) {
-            Result.Ok(driver) => return Result.Ok(LinuxIoDriver.Uring(driver)),
-            Result.Err(_) => {}  // Fall through to epoll
-        }
-    }
+    create_io_driver_with_depth(256)
+}
 
-    // Fall back to epoll
+public(cog) fn create_io_driver_with_depth(sq_entries: UInt32) -> Result<LinuxIoDriver, LinuxIoDriverError> {
+    if let Result.Ok(driver) = IoUringDriver.new(sq_entries) {
+        return Result.Ok(LinuxIoDriver.Uring(driver));
+    }
     match EpollDriver.new() {
         Result.Ok(driver) => Result.Ok(LinuxIoDriver.Epoll(driver)),
-        Result.Err(e) => Result.Err(e),
+        Result.Err(error) => Result.Err(error),
     }
 }
 
@@ -1336,6 +1386,8 @@ public type LinuxIoDriver is
     ;
 
 implement LinuxIoDriver {
+
+
     /// Wake a blocked wait.
     public fn wake(&self) -> Result<(), LinuxIoDriverError> {
         match self {
@@ -1380,6 +1432,7 @@ public(cog) fn convert_error(err: LinuxIoDriverError) -> EngineIoError {
         QueueFull => EngineIoError.SubmissionQueueFull,
         Unsupported => EngineIoError.NotSupported,
         EpollFailed { code } => EngineIoError.from_os_code(code),
+        Closed => EngineIoError.Closed,
         Cancelled => EngineIoError.Cancelled,
         Timeout => EngineIoError.TimedOut,
     }
@@ -1388,6 +1441,7 @@ public(cog) fn convert_error(err: LinuxIoDriverError) -> EngineIoError {
 /// Implement IOEngine for IoUringDriver
 implement IoUringDriver {
     fn check_submit_error(&mut self) -> Result<(), EngineIoError> {
+        if self.ring_fd < 0 { return Result.Err(EngineIoError.Closed); }
         if let Maybe.Some(error) = self.submit_error.take() { return Result.Err(convert_error(error)); }
         Result.Ok(())
     }
@@ -1537,10 +1591,8 @@ implement IOEngine for IoUringDriver {
         self.wake().map_err(convert_error)
     }
 
-    fn pending(&self) -> UInt32 {
-        let tail = unsafe { *self.sq_tail };
-        let head = atomic_load_u32(self.sq_head, ORDERING_ACQUIRE);
-        (tail - head) as UInt32
+    pure fn pending(&self) -> UInt32 {
+        self.outstanding
     }
 
     fn flush(&mut self) -> Result<(), EngineIoError> {
@@ -1567,11 +1619,15 @@ implement IOEngine for IoUringDriver {
 /// 3. Returns CompletionResult with bytes transferred
 implement EpollDriver {
     fn queue_completion(&mut self, op: &CompletionOp, user_data: UInt64) -> Result<(), LinuxIoDriverError> {
-        match op {
+        if self.epfd < 0 { return Result.Err(LinuxIoDriverError.Closed); }
+        if self.outstanding == UInt32.MAX { return Result.Err(LinuxIoDriverError.QueueFull); }
+        let registration = self.next_registration;
+        let submitted = match op {
             CompletionOp.Read { fd, buf, offset } => {
                 // Register EPOLLIN interest, store pending op
-                self.add(fd.as_raw() as Int, EPOLLIN | EPOLLET | EPOLLONESHOT, user_data)?;
-                self.pending_ops.insert(user_data, PendingOp {
+                self.add(fd.as_raw() as Int, EPOLLIN | EPOLLET | EPOLLONESHOT, registration)?;
+                self.pending_ops.insert(registration, PendingOp {
+                    user_data,
                     fd: fd.as_raw() as Int,
                     op_type: OpType.Read,
                     buf: buf.as_ptr() as &unsafe Byte,
@@ -1581,8 +1637,9 @@ implement EpollDriver {
                 Result.Ok(())
             }
             CompletionOp.Write { fd, buf, offset } => {
-                self.add(fd.as_raw() as Int, EPOLLOUT | EPOLLET | EPOLLONESHOT, user_data)?;
-                self.pending_ops.insert(user_data, PendingOp {
+                self.add(fd.as_raw() as Int, EPOLLOUT | EPOLLET | EPOLLONESHOT, registration)?;
+                self.pending_ops.insert(registration, PendingOp {
+                    user_data,
                     fd: fd.as_raw() as Int,
                     op_type: OpType.Write,
                     buf: buf.as_ptr() as &unsafe Byte,
@@ -1592,8 +1649,9 @@ implement EpollDriver {
                 Result.Ok(())
             }
             CompletionOp.Accept { fd, .. } => {
-                self.add(fd.as_raw() as Int, EPOLLIN | EPOLLET | EPOLLONESHOT, user_data)?;
-                self.pending_ops.insert(user_data, PendingOp {
+                self.add(fd.as_raw() as Int, EPOLLIN | EPOLLET | EPOLLONESHOT, registration)?;
+                self.pending_ops.insert(registration, PendingOp {
+                    user_data,
                     fd: fd.as_raw() as Int,
                     op_type: OpType.Accept,
                     buf: 0 as &unsafe Byte,
@@ -1603,8 +1661,9 @@ implement EpollDriver {
                 Result.Ok(())
             }
             CompletionOp.Connect { fd, .. } => {
-                self.add(fd.as_raw() as Int, EPOLLOUT | EPOLLET | EPOLLONESHOT, user_data)?;
-                self.pending_ops.insert(user_data, PendingOp {
+                self.add(fd.as_raw() as Int, EPOLLOUT | EPOLLET | EPOLLONESHOT, registration)?;
+                self.pending_ops.insert(registration, PendingOp {
+                    user_data,
                     fd: fd.as_raw() as Int,
                     op_type: OpType.Connect,
                     buf: 0 as &unsafe Byte,
@@ -1614,8 +1673,9 @@ implement EpollDriver {
                 Result.Ok(())
             }
             CompletionOp.Recv { fd, buf, .. } => {
-                self.add(fd.as_raw() as Int, EPOLLIN | EPOLLET | EPOLLONESHOT, user_data)?;
-                self.pending_ops.insert(user_data, PendingOp {
+                self.add(fd.as_raw() as Int, EPOLLIN | EPOLLET | EPOLLONESHOT, registration)?;
+                self.pending_ops.insert(registration, PendingOp {
+                    user_data,
                     fd: fd.as_raw() as Int,
                     op_type: OpType.Read,
                     buf: buf.as_ptr() as &unsafe Byte,
@@ -1625,8 +1685,9 @@ implement EpollDriver {
                 Result.Ok(())
             }
             CompletionOp.Send { fd, buf, .. } => {
-                self.add(fd.as_raw() as Int, EPOLLOUT | EPOLLET | EPOLLONESHOT, user_data)?;
-                self.pending_ops.insert(user_data, PendingOp {
+                self.add(fd.as_raw() as Int, EPOLLOUT | EPOLLET | EPOLLONESHOT, registration)?;
+                self.pending_ops.insert(registration, PendingOp {
+                    user_data,
                     fd: fd.as_raw() as Int,
                     op_type: OpType.Write,
                     buf: buf.as_ptr() as &unsafe Byte,
@@ -1640,16 +1701,31 @@ implement EpollDriver {
                 let close_result = unsafe {
                     syscall_raw(SYS_CLOSE, fd.as_raw() as Int, 0, 0, 0, 0, 0)
                 };
+                self.ready.push_back(CompletionResult.from_native(user_data, close_result as Int32, 0));
                 Result.Ok(())
             }
-            CompletionOp.Nop => Result.Ok(()),
+            CompletionOp.Nop => {
+                self.ready.push_back(CompletionResult.from_native(user_data, 0, 0));
+                Result.Ok(())
+            }
             _ => Result.Err(LinuxIoDriverError.Unsupported),
+        };
+        if submitted.is_ok() {
+            self.outstanding += 1;
+            // Zero is reserved for the wake descriptor. Keep live registrations
+            // distinct even when user-supplied completion tags are repeated.
+            loop {
+                self.next_registration = self.next_registration.wrapping_add(1);
+                if self.next_registration != 0 && !self.pending_ops.contains_key(&self.next_registration) { break; }
+            }
         }
+        submitted
     }
 }
 
 implement IOEngine for EpollDriver {
     fn submit(&mut self, ops: &[(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
+        if self.epfd < 0 { return Result.Err(EngineIoError.Closed); }
         let mut submitted = 0;
         while submitted < ops.len() {
             match self.queue_completion(&ops[submitted].0, ops[submitted].1).map_err(convert_error) {
@@ -1673,6 +1749,18 @@ implement IOEngine for EpollDriver {
         min_complete: UInt32,
         timeout: Maybe<EngineDuration>,
     ) -> Result<Int{>= 0}, EngineIoError> {
+        if self.epfd < 0 { return Result.Err(EngineIoError.Closed); }
+        if min_complete as Int > results.len() {
+            return Result.Err(EngineIoError.InvalidInput { reason: "minimum exceeds the result buffer" });
+        }
+        let mut filled = 0;
+        while filled < results.len() {
+            match self.ready.pop_front() {
+                Maybe.Some(value) => { results[filled] = value; filled += 1; self.outstanding -= 1; }
+                Maybe.None => break,
+            }
+        }
+        if filled == results.len() || (filled > 0 && filled >= min_complete as Int) { return Result.Ok(filled); }
         let timeout_ms = match timeout {
             Maybe.Some(d) => d.as_millis() as Int,
             Maybe.None => -1,
@@ -1680,14 +1768,13 @@ implement IOEngine for EpollDriver {
 
         let actual_timeout = if min_complete == 0 { 0 } else { timeout_ms };
 
-        let max_events = results.len().min(64) as Int;
+        let max_events = (results.len() - filled).min(64) as Int;
         // `EpollEvent.zeroed()`, not `@zero<...>()` — T1352.
         let mut epoll_events: [EpollEvent; 64] = [EpollEvent.zeroed(); 64];
 
-        match self.wait(&mut epoll_events, actual_timeout) {
+        match self.wait(&mut epoll_events[..max_events], actual_timeout) {
             Result.Ok(count) => {
-                let result_count = count.min(results.len() as Int);
-                let mut filled = 0;
+                let result_count = count.min(max_events);
 
                 for i in 0..result_count {
                     let ev = &epoll_events[i];
@@ -1720,11 +1807,12 @@ implement IOEngine for EpollDriver {
                             };
 
                             results[filled] = CompletionResult {
-                                user_data: user_data,
+                                user_data: pending.user_data,
                                 result: if io_result < 0 { -((-io_result) as Int32) } else { io_result as Int32 },
                                 flags: 0,
                             };
                             filled += 1;
+                            self.outstanding -= 1;
                         }
                         Maybe.None => {
                             // Wake event or unknown — skip
@@ -1734,7 +1822,7 @@ implement IOEngine for EpollDriver {
 
                 Result.Ok(filled)
             }
-            Result.Err(e) => Result.Err(convert_error(e)),
+            Result.Err(e) => if filled > 0 { Result.Ok(filled) } else { Result.Err(convert_error(e)) },
         }
     }
 
@@ -1742,8 +1830,8 @@ implement IOEngine for EpollDriver {
         self.wake().map_err(convert_error)
     }
 
-    fn pending(&self) -> UInt32 {
-        self.pending_ops.len() as UInt32
+    pure fn pending(&self) -> UInt32 {
+        self.outstanding
     }
 
     fn flush(&mut self) -> Result<(), EngineIoError> {
@@ -1795,7 +1883,7 @@ implement IOEngine for LinuxIoDriver {
         }
     }
 
-    fn pending(&self) -> UInt32 {
+    pure fn pending(&self) -> UInt32 {
         match self {
             Uring(d) => d.pending(),
             Epoll(d) => d.pending(),

@@ -34,6 +34,7 @@ public mount sys.common.{OSError, FileDesc, IOVec, MemProt, MapFlags};
 
 // Import syscall intrinsic from consolidated stdlib.intrinsics
 mount core.intrinsics.syscall6;
+mount core.intrinsics.platform.target_is_little_endian;
 mount core.sys.linux.errno.EINVAL;
 
 // IntCoercible — for Timespec / SockaddrIn syscall-arg types.
@@ -60,7 +61,7 @@ public mount sys.linux.arch.{
     SYS_RENAMEAT, SYS_RENAMEAT2, SYS_MKDIRAT, SYS_UNLINKAT,
     SYS_SYMLINKAT, SYS_READLINKAT, SYS_LINKAT,
     SYS_FCHMODAT, SYS_FCHOWNAT, SYS_DUP3,
-    SYS_EPOLL_CREATE1, SYS_EPOLL_PWAIT, SYS_EPOLL_PWAIT2,
+    SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EPOLL_PWAIT2,
     SYS_EVENTFD2, SYS_SIGNALFD4,
 
     // Memory
@@ -160,12 +161,6 @@ public unsafe fn syscall_raw(
 // x86_64-only legacy numbers kept for callers gated with
 // @cfg(target_arch = "x86_64").
 // =============================================================================
-
-// SYS_EPOLL_CTL — syscall number for epoll_ctl (differs across architectures).
-@cfg(target_arch = "x86_64")
-public const SYS_EPOLL_CTL: Int = 233;
-@cfg(target_arch = "aarch64")
-public const SYS_EPOLL_CTL: Int = 21;
 
 // x86_64-only legacy file syscalls. aarch64 must use the *at variants
 // exported above (openat with AT_FDCWD, newfstatat, mkdirat, unlinkat,
@@ -354,13 +349,13 @@ public fn pipe(fds: &mut [Int32; 2]) -> Result<(), OSError> {
     @cfg(target_arch = "x86_64")
     {
         let r = unsafe { syscall_raw(SYS_PIPE, fds.as_ptr() as Int, 0, 0, 0, 0, 0) };
-        if r < 0 { Result.Err(OSError.from_code(-r as Int)) } else { Result.Ok(()) }
+        return if r < 0 { Result.Err(OSError.from_code(-r as Int)) } else { Result.Ok(()) };
     }
     @cfg(target_arch = "aarch64")
     {
         // aarch64 has no SYS_PIPE; use pipe2(flags=0).
         let r = unsafe { syscall_raw(SYS_PIPE2, fds.as_ptr() as Int, 0, 0, 0, 0, 0) };
-        if r < 0 { Result.Err(OSError.from_code(-r as Int)) } else { Result.Ok(()) }
+        return if r < 0 { Result.Err(OSError.from_code(-r as Int)) } else { Result.Ok(()) };
     }
 }
 
@@ -1327,10 +1322,15 @@ implement BytewiseFfi for SockaddrIn {}
 implement SockaddrIn {
     /// Create a new IPv4 socket address.
     public fn new(addr: UInt32, port: UInt16) -> SockaddrIn {
+        let (network_port, network_addr) = if target_is_little_endian() {
+            (port.swap_bytes(), addr.swap_bytes())
+        } else {
+            (port, addr)
+        };
         SockaddrIn {
             sin_family: AF_INET as UInt16,
-            sin_port: port.to_be(),      // Convert to network byte order
-            sin_addr: addr.to_be(),
+            sin_port: network_port,
+            sin_addr: network_addr,
             sin_zero: [0; 8],
         }
     }

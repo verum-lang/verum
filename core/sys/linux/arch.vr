@@ -291,6 +291,12 @@ public const SYS_DUP3: Int = 292;
 @cfg(target_arch = "aarch64")
 public const SYS_DUP3: Int = 24;
 
+// SYS_EPOLL_CTL — syscall number for epoll_ctl (differs across architectures).
+@cfg(target_arch = "x86_64")
+public const SYS_EPOLL_CTL: Int = 233;
+@cfg(target_arch = "aarch64")
+public const SYS_EPOLL_CTL: Int = 21;
+
 @cfg(target_arch = "x86_64")
 public const SYS_EPOLL_CREATE1: Int = 291;
 @cfg(target_arch = "aarch64")
