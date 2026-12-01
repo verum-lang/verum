@@ -20732,7 +20732,7 @@ impl VbcCodegen {
     ///
     /// Runtime spans carry no source location. The standard library constructs
     /// spans with registry-owned hygiene marks. The remaining queries here
-    /// return no location, zero offsets, or the input span for cross-file joins.
+    /// return no location or zero offsets.
     ///
     /// `TokenStream.from_str` is deliberately NOT synthesized: it
     /// requires real lexing; an honest nil today, tracked for a
@@ -20752,11 +20752,6 @@ impl VbcCodegen {
                 self.ctx.emit(Instruction::LoadI { dst: zero, value: 0 });
                 self.ctx.emit(Instruction::Ret { value: zero });
                 self.ctx.free_temp(zero);
-                true
-            }
-            "MetaSpan.join" | "MetaSpan.subspan" => {
-                // Documented fallback: return self (receiver = param 0).
-                self.ctx.emit(Instruction::Ret { value: Reg(0) });
                 true
             }
             _ => false,
