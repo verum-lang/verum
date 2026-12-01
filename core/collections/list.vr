@@ -270,7 +270,7 @@ implement<T> List<T> {
 
     // Check if empty.
     @inline(always)
-    public fn is_empty(&self) -> Bool {
+    public pure fn is_empty(&self) -> Bool {
         self.len == 0
     }
 

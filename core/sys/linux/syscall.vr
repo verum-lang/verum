@@ -60,7 +60,7 @@ public mount sys.linux.arch.{
     SYS_RENAMEAT, SYS_RENAMEAT2, SYS_MKDIRAT, SYS_UNLINKAT,
     SYS_SYMLINKAT, SYS_READLINKAT, SYS_LINKAT,
     SYS_FCHMODAT, SYS_FCHOWNAT, SYS_DUP3,
-    SYS_EPOLL_CREATE1, SYS_EPOLL_PWAIT, SYS_EPOLL_PWAIT2,
+    SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EPOLL_PWAIT2,
     SYS_EVENTFD2, SYS_SIGNALFD4,
 
     // Memory
@@ -160,12 +160,6 @@ public unsafe fn syscall_raw(
 // x86_64-only legacy numbers kept for callers gated with
 // @cfg(target_arch = "x86_64").
 // =============================================================================
-
-// SYS_EPOLL_CTL — syscall number for epoll_ctl (differs across architectures).
-@cfg(target_arch = "x86_64")
-public const SYS_EPOLL_CTL: Int = 233;
-@cfg(target_arch = "aarch64")
-public const SYS_EPOLL_CTL: Int = 21;
 
 // x86_64-only legacy file syscalls. aarch64 must use the *at variants
 // exported above (openat with AT_FDCWD, newfstatat, mkdirat, unlinkat,

@@ -837,16 +837,10 @@ public type IOEngine is protocol {
 /// On Windows, returns IOCP driver.
 @cfg(target_os = "linux")
 public fn create_io_engine(sq_entries: UInt32) -> Result<some E: IOEngine, EngineIoError> {
-    mount sys.linux.io.{IoUringDriver, EpollDriver, LinuxIoDriver, convert_error};
-
-    // Try io_uring first (Linux 5.1+)
-    match IoUringDriver.new(sq_entries) {
-        Result.Ok(driver) => Result.Ok(LinuxIoDriver.Uring(driver)),
-        Result.Err(_) => {
-            // Fall back to epoll
-            let epoll = EpollDriver.new().map_err(convert_error)?;
-            Result.Ok(LinuxIoDriver.Epoll(epoll))
-        }
+    mount core.sys.linux.io.{create_io_driver_with_depth, convert_error};
+    match create_io_driver_with_depth(sq_entries) {
+        Result.Ok(driver) => Result.Ok(driver),
+        Result.Err(error) => Result.Err(convert_error(error)),
     }
 }
 
