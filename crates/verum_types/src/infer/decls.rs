@@ -8527,13 +8527,23 @@ impl TypeChecker {
     }
 
     /// The selected exclusive receiver can invalidate loans regardless of its spelling.
-    pub(super) fn check_exclusive_method_loans(&self, receiver: &Expr, span: Span) -> Result<()> {
+    pub(super) fn check_exclusive_method_loans(&mut self, receiver: &Expr, span: Span, direct_receiver: Option<&Type>) -> Result<()> {
         let Some(owner) = self.extract_receiver_name(receiver) else { return Ok(()); };
         self.borrow_tracker.check_iterator_invalidation(&owner, span)?;
         if self.borrow_tracker.is_captured(&owner) {
             return Err(TypeError::Other(format!("cannot borrow `{owner}` as mutable because it is captured by a closure").into()));
         }
-        if let Some(error) = self.borrow_tracker.check_borrow_allowed(&owner, true, span) {
+        // An exclusive method on an inline field can invalidate loans of that
+        // field. Reborrowing the whole root would also block unrelated fields.
+        // A selected Deref, an alias of another root or an unknown projection
+        // has no such storage proof.
+        let projection = direct_receiver.and_then(|selected| {
+            let (place, ty) = self.call_input_place(receiver)?;
+            if place.fields.is_empty() || self.ctx.env.record_storage_name(place.binding).as_ref() != Some(&owner)
+                || !self.types_equivalent(&ty, selected) { return None; }
+            Some(place.fields.join("."))
+        });
+        if let Some(error) = self.borrow_tracker.check_place_borrow(&owner, projection.as_deref(), true, span) {
             return Err(error);
         }
         Ok(())

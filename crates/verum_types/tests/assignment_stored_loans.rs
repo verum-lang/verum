@@ -80,6 +80,29 @@ fn reference_bearing_assignment_keeps_its_real_referent_alive() {
 }
 
 #[test]
+fn exclusive_methods_borrow_their_selected_inline_field() {
+    let declarations = r#"
+        type Counter is { value: Int };
+        implement Counter { fn bump(&mut self) { self.value += 1; } }
+        type Pair is { left: Counter, right: Counter };
+    "#;
+    for (field, allowed) in [("right", true), ("left", false)] {
+        let source = format!("{declarations}
+            fn update(pair: &mut Pair) -> Int {{
+                let saved = &pair.left.value;
+                pair.{field}.bump();
+                *saved
+            }}");
+        let messages = errors(&source);
+        if allowed {
+            assert!(messages.is_empty(), "{messages:?}");
+        } else {
+            assert!(messages.iter().any(|message| message.contains("borrow") || message.contains("BorrowConflict")), "{messages:?}");
+        }
+    }
+}
+
+#[test]
 fn a_protocol_deref_does_not_make_its_referent_local_to_the_guard() {
     let declarations = r#"
         type Payload is { loan: &Int };
