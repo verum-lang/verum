@@ -122,15 +122,26 @@ impl TypeChecker {
         })
     }
 
-    /// A checked source body may exclude a shared argument from every return
-    /// path. A borrowed receiver remains live independently at the call site.
+    /// A checked body can exclude shared arguments from its return. The caller
+    /// tracks the receiver's storage or transferred payload independently.
     pub(in crate::infer) fn checked_return_parameters(&self, call: Span, method: bool) -> Option<List<bool>> {
         use verum_ast::FunctionParamKind;
         if self.source_type_registration.checking_callable_evidence { return None; }
         let (owner, declaration) = self.type_registry.callable_declaration(call)?;
-        if !has_explicit_source_semantics(declaration) || declaration.params.len() < 2
-            || (method && !matches!(declaration.params.first()?.kind, FunctionParamKind::SelfRef))
-        { return None; }
+        if !has_explicit_source_semantics(declaration) || declaration.params.len() < 2 { return None; }
+        let consumed_arms = if method {
+            match declaration.params.first()?.kind {
+                FunctionParamKind::SelfRef => None,
+                FunctionParamKind::SelfValue | FunctionParamKind::SelfValueMut => {
+                    let verum_ast::FunctionBody::Block(body) = declaration.body.as_ref()? else { return None; };
+                    let ExprKind::Match { expr, arms } = &body.expr.as_deref()?.kind else { return None; };
+                    if !body.stmts.is_empty() || !matches!(&expr.kind, ExprKind::Path(path)
+                        if matches!(path.segments.as_slice(), [verum_ast::PathSegment::SelfValue])) { return None; }
+                    Some(arms.as_slice())
+                }
+                _ => return None,
+            }
+        } else { None };
         let Type::Function { ref params, .. } = *self.type_registry.lookup_call_target(call)? else { return None; };
         if params.len() + usize::from(method) != declaration.params.len()
             || !params.iter().all(|ty| matches!(ty, Type::Reference { mutable: false, .. }))
@@ -147,18 +158,24 @@ impl TypeChecker {
         };
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
         let mut checker = self.prepare_callable_evidence(owner, module, &graph)?;
-        checker.source_type_registration.returned_loan_inputs = Some(
-            crate::infer::reference_origin::ReturnedLoanInputs {
-                signature: declaration.return_type.as_ref()?.span,
-                names: Some(Set::new()), saw_return: false,
-            },
-        );
+        if consumed_arms.is_none() {
+            checker.source_type_registration.returned_loan_inputs = Some(
+                crate::infer::reference_origin::ReturnedLoanInputs {
+                    signature: declaration.return_type.as_ref()?.span,
+                    names: Some(Set::new()), saw_return: false,
+                },
+            );
+        }
         checker.check_item(&item).ok()?;
         if !checker.take_deferred_errors().is_empty() || !checker.diagnostic_sources().is_empty()
             || checker.diagnostics().iter().any(|error| error.is_error()) { return None; }
-        let proof = checker.source_type_registration.returned_loan_inputs?;
-        if !proof.saw_return { return None; }
-        let names = proof.names?;
+        let names = if let Some(arms) = consumed_arms {
+            checker.consuming_match_return_inputs(arms)?
+        } else {
+            let proof = checker.source_type_registration.returned_loan_inputs?;
+            if !proof.saw_return { return None; }
+            proof.names?
+        };
         declaration.params.iter().skip(usize::from(method)).map(|param| match &param.kind {
             FunctionParamKind::Regular { pattern, default_value: None, .. } => match &pattern.kind {
                 PatternKind::Ident { name, by_ref: false, subpattern: None, .. } =>
@@ -167,6 +184,63 @@ impl TypeChecker {
             },
             _ => None,
         }).collect()
+    }
+
+    /// A match on an owned receiver can return an input as well as a moved
+    /// payload. Only returning arms contribute input names. In a terminal call
+    /// the callable and arguments must be leaves: evaluating a nested argument
+    /// could return from this very function before the never-returning call.
+    fn consuming_match_return_inputs(&self, arms: &[verum_ast::pattern::MatchArm]) -> Option<Set<Text>> {
+        use verum_ast::VariantPatternData;
+        let mut returned = Set::new();
+        let mut remaining = MAX_SOURCE_CALL_STEPS.checked_sub(arms.len())?;
+        for arm in arms {
+            if arm.guard.is_some() || arm.with_clause.is_some() || !arm.attributes.is_empty() {
+                return None;
+            }
+            let binding = |pattern: &verum_ast::Pattern| {
+                matches!(
+                    pattern.kind,
+                    PatternKind::Ident {
+                        by_ref: false,
+                        subpattern: None,
+                        ..
+                    } | PatternKind::Wildcard
+                )
+            };
+            match &arm.pattern.kind {
+                PatternKind::Variant {
+                    data: Some(VariantPatternData::Tuple(parts)),
+                    ..
+                } => {
+                    remaining = remaining.checked_sub(parts.len())?;
+                    if !parts.iter().all(binding) {
+                        return None;
+                    }
+                }
+                PatternKind::Variant { data: None, .. } => (),
+                _ if binding(&arm.pattern) => (),
+                _ => return None,
+            }
+            match &arm.body.kind {
+                ExprKind::Path(path) => {
+                    returned.insert(path.as_ident()?.name.clone());
+                }
+                ExprKind::Call { func, args, .. } => {
+                    remaining = remaining.checked_sub(args.len())?;
+                    let named = |value: &Expr| matches!(&value.kind,
+                        ExprKind::Path(path) if path.as_ident().is_some());
+                    let leaf_args = args.iter().all(|arg|
+                        named(arg) || matches!(arg.kind, ExprKind::Literal(_)));
+                    let ty = self.type_registry.lookup_expr(arm.body.span)?;
+                    if !named(func) || !leaf_args || !self.is_never_type(ty) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(returned)
     }
 
     /// A selected destructive read may return the loans in the old value
