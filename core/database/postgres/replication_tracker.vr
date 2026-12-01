@@ -25,7 +25,9 @@ mount core.database.common.error.DbError;
 mount core.database.postgres.replication.Lsn;
 mount core.database.postgres.pgoutput.PG_EPOCH_OFFSET_US;
 mount core.database.postgres.async_replication.AsyncPgReplicationConnection;
-mount core.async.cancellation.{CancellationToken, CancelReason, CancelledFuture, Registration};
+mount core.async.channel.{oneshot, OneshotReceiver, OneshotSender};
+mount core.database.postgres.async_replication.wait_for_replication_cancellation;
+mount core.async.cancellation.{CancellationToken, CancelReason, CancelledFuture};
 mount core.async.select.{Either, select_either};
 mount core.async.semaphore.{AsyncSemaphore};
 mount core.base.memory.Weak;
@@ -214,8 +216,21 @@ type TrackerShutdown is {
     watcher_done: CancellationToken,
     flush_permit: AsyncSemaphore,
     flushed: AtomicBool,
-    registrations: Mutex<List<Registration>>,
+    registrations: Mutex<List<OneshotSender<()>>>,
 };
+
+implement TrackerShutdown {
+    fn withdraw_registrations(&self) {
+        let mut entries = self.registrations.lock().unwrap_or_else(|p| p.into_inner());
+        entries.clear();
+    }
+
+    fn keep_registration(&self, registration: OneshotSender<()>) {
+        let stop = self.stop.clone();
+        let mut entries = self.registrations.lock().unwrap_or_else(|p| p.into_inner());
+        if !stop.is_cancelled() { entries.push(registration); }
+    }
+}
 
 public type LsnTracker is {
     state: Shared<Mutex<TrackedPosition>>,
@@ -277,17 +292,7 @@ implement LsnTracker {
     /// via PositionStore when `persist_on_flush`. Returns the
     /// store outcome — `SoSkipped` if persist_on_flush is false.
     public async fn confirm_flush(&self, lsn: Lsn) -> StoreOutcome {
-        let snap_for_save = {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let position: &mut TrackedPosition = &mut *guard;
-            if lsn.follows(&position.flush) {
-                position.flush = Lsn.from_int(lsn.raw());
-                if position.flush.follows(&position.write) {
-                    position.write = Lsn.from_int(position.flush.raw());
-                }
-            }
-            position.reportable()
-        };
+        let snap_for_save = self.advance_flush(lsn);
         let outcome = if self.config.persist_on_flush {
             self.store.save(&snap_for_save)
         } else {
@@ -295,6 +300,18 @@ implement LsnTracker {
         };
         record_flush_outcome(&self.metrics, &outcome);
         outcome
+    }
+
+    fn advance_flush(&self, lsn: Lsn) -> TrackedPosition {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let position: &mut TrackedPosition = &mut *guard;
+        if lsn.follows(&position.flush) {
+            position.flush = Lsn.from_int(lsn.raw());
+            if position.flush.follows(&position.write) {
+                position.write = Lsn.from_int(position.flush.raw());
+            }
+        }
+        position.reportable()
     }
 
     /// Mark `lsn` as fully applied downstream. Pure tuple
@@ -320,14 +337,13 @@ implement LsnTracker {
 
     /// Request the same final feedback when the token fires. Registering an
     /// already-cancelled token also stops the watcher.
-    public fn attach_cancellation_token(&self, token: CancellationToken) {
-        let stop: CancellationToken = self.finish.get().stop.clone();
-        let registration = token.register(move || { stop.cancel(); });
-        let mut guard = self.finish.get().registrations.lock().unwrap_or_else(|p| p.into_inner());
-        if !self.finish.get().stop.is_cancelled() {
-            let registrations: &mut List<Registration> = &mut *guard;
-            registrations.push(registration);
-        }
+    public fn attach_cancellation_token(&self, token: &CancellationToken) {
+        if token.is_cancelled() { self.finish.get().stop.cancel(); return; }
+        let weak = self.finish.downgrade();
+        let observed = token.clone();
+        let (detach, detached) = oneshot<()>();
+        self.finish.get().keep_registration(detach);
+        let _ = spawn { stop_on_cancellation(weak, observed, detached).await; };
     }
 
     /// Stop the watcher task, send a final standby-status with
@@ -363,7 +379,7 @@ public fn attach_tracker(
     let state: Shared<Mutex<TrackedPosition>> = Shared.new(positions);
     let counters: Mutex<LsnTrackerMetrics> = Mutex.new(LsnTrackerMetrics.zero());
     let metrics: Shared<Mutex<LsnTrackerMetrics>> = Shared.new(counters);
-    let registrations: List<Registration> = List.new();
+    let registrations: List<OneshotSender<()>> = List.new();
     let finish: TrackerShutdown = TrackerShutdown {
         stop: CancellationToken.new(),
         watcher_done: CancellationToken.new(),
@@ -372,22 +388,12 @@ public fn attach_tracker(
         registrations: Mutex.new(registrations),
     };
     let finish_handle: Shared<TrackerShutdown> = Shared.new(finish);
-    let watcher: StatusWatcher = StatusWatcher {
-        owner: finish_handle.downgrade(),
-        repl: repl.clone(),
-        state: state.clone(),
-        metrics: metrics.clone(),
-        interval_ms: if config.interval_ms < 1 { 1 } else { config.interval_ms },
+    let tracker = LsnTracker {
+        state: state, store: store, repl: repl, config: config,
+        finish: finish_handle, metrics: metrics,
     };
-    schedule_tick(Shared.new(watcher));
-    LsnTracker {
-        state: state,
-        store: store,
-        repl: repl,
-        config: config,
-        finish: finish_handle,
-        metrics: metrics,
-    }
+    tracker.start_watcher();
+    tracker
 }
 
 /// Restart helper — convenience over `store.load()`. Returns the
@@ -412,45 +418,63 @@ type StatusWatcher is {
     interval_ms: Int,
 };
 
-// Arm the successor only after this write completes. At most one timer or
-// periodic write is outstanding, even when the socket is slow.
-fn schedule_tick(watcher: Shared<StatusWatcher>) {
-    let _ = spawn {
-        if watcher.get().tick().await { schedule_tick(watcher); }
-    };
+implement LsnTracker {
+    fn start_watcher(&self) {
+        let watcher = StatusWatcher {
+            owner: self.finish.downgrade(),
+            repl: self.repl.clone(),
+            state: self.state.clone(),
+            metrics: self.metrics.clone(),
+            interval_ms: if self.config.interval_ms < 1 { 1 } else { self.config.interval_ms },
+        };
+        let _ = spawn { run_status_watcher(watcher); };
+    }
+}
+
+async fn stop_on_cancellation(
+    weak: Weak<TrackerShutdown>, token: CancellationToken, detached: OneshotReceiver<()>,
+) {
+    if wait_for_replication_cancellation(token, detached).await {
+        if let Maybe.Some(finish) = weak.upgrade() { finish.get().stop.cancel(); }
+    }
+}
+
+async fn timer_stopped(stop: CancellationToken, interval_ms: Int) -> Bool {
+    match select_either<CancelReason, (), CancelledFuture, Sleep>(
+        stop.cancelled(), sleep_ms(interval_ms),
+    ).await {
+        Either.Left(_) => true,
+        Either.Right(_) => false,
+    }
+}
+
+async fn run_status_watcher(watcher: StatusWatcher) {
+    loop {
+        match watcher.owner.upgrade() {
+            Maybe.Some(finish) => { if !watcher.tick(finish).await { return; } }
+            Maybe.None => { return; }
+        }
+    }
 }
 
 implement StatusWatcher {
-    async fn tick(&self) -> Bool {
-        let finish = match self.owner.upgrade() {
-            Maybe.Some(owner) => owner,
-            Maybe.None => { return false; }
-        };
-        match select_either<CancelReason, (), CancelledFuture, Sleep>(
-            finish.get().stop.cancelled(), sleep_ms(self.interval_ms),
-        ).await {
-            Either.Left(_) => {
-                {
-                    let mut guard = finish.get().registrations.lock().unwrap_or_else(|p| p.into_inner());
-                    let registrations: &mut List<Registration> = &mut *guard;
-                    registrations.clear();
-                }
-                let _ = write_final(finish.get(), &self.repl, &self.state, &self.metrics).await;
-                finish.get().watcher_done.cancel();
-                false
-            }
-            Either.Right(_) => {
-                let snap = {
-                    let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    let position: &TrackedPosition = &*guard;
-                    position.reportable()
-                };
-                if write_position(&self.repl, snap).await.is_ok() {
-                    bump_status_write(&self.metrics);
-                }
-                true
-            }
+    async fn tick(&self, finish: Shared<TrackerShutdown>) -> Bool {
+        if timer_stopped(finish.get().stop.clone(), self.interval_ms).await {
+            let done = finish.get().watcher_done.clone();
+            finish.get().withdraw_registrations();
+            let _ = write_final(finish.get(), &self.repl, &self.state, &self.metrics).await;
+            done.cancel();
+            return false;
         }
+        let snap = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let position: &TrackedPosition = &*guard;
+            position.reportable()
+        };
+        if write_position(&self.repl, snap).await.is_ok() {
+            bump_status_write(&self.metrics);
+        }
+        true
     }
 }
 

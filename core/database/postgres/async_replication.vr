@@ -20,8 +20,9 @@ mount core.database.postgres.replication.{
     Lsn, ReplicationMessage, RmKeepalive,
     connect_replication,
 };
-mount core.async.channel.OneshotSender;
-mount core.async.cancellation.{CancellationToken, Registration};
+mount core.async.channel.{oneshot, OneshotReceiver, OneshotSender, RecvError};
+mount core.async.select.{Either, select_either};
+mount core.async.cancellation.{CancellationToken, CancelReason, CancelledFuture};
 mount core.time.instant.Instant;
 
 // =============================================================================
@@ -87,12 +88,28 @@ public type ReplActorEvent is
     | ReaTerminated(DbError)
     | ReaClosed;
 
-// A clone shares the session lock. The PostgreSQL protocol and its framing
-// buffer always have a single owner, including while writing standby feedback.
+type ReplicationCancellation is {
+    token: CancellationToken,
+    detached: OneshotSender<()>,
+};
+
+// Dropping the owner withdraws this watch, including a token that never fires.
+public(in super) async fn wait_for_replication_cancellation(
+    token: CancellationToken, detached: OneshotReceiver<()>,
+) -> Bool {
+    match select_either<CancelReason, Result<(), RecvError>, CancelledFuture, OneshotReceiver<()>>(
+        token.cancelled(), detached,
+    ).await {
+        Either.Left(_) => true,
+        Either.Right(_) => false,
+    }
+}
+
+// Every clone serializes protocol operations on the same connection and framing buffer.
 type ReplicationSession is {
     wire: Maybe<PgReplicationConnection>,
     terminal: Maybe<ReplActorEvent>,
-    registrations: List<Registration>,
+    registrations: List<ReplicationCancellation>,
     sent_at: Maybe<Instant>,
     estimate_us: Int,
     samples: Int,
@@ -101,7 +118,19 @@ type ReplicationSession is {
 type ReadStep is RsWaitForStart | RsRetry | RsEnd | RsEvent(ReplActorEvent);
 
 implement ReplicationSession {
+    fn observe_cancellation(&mut self) {
+        let mut i = 0;
+        while i < self.registrations.len() {
+            if self.registrations[i].token.is_cancelled() {
+                let _ = self.close_wire();
+                return;
+            }
+            i = i + 1;
+        }
+    }
+
     fn active(&mut self) -> Result<&mut PgReplicationConnection, DbError> {
+        self.observe_cancellation();
         match self.wire.as_mut() {
             Maybe.Some(wire) => Result.Ok(wire),
             Maybe.None => Result.Err(DbError.Adapter(AdapterSpecific.new(
@@ -117,7 +146,7 @@ implement ReplicationSession {
                 let result = wire.close();
                 self.terminal = match &result {
                     Result.Ok(()) => Maybe.Some(ReaClosed),
-                    Result.Err(e) => Maybe.Some(ReaTerminated(e.clone())),
+                    Result.Err(e) => Maybe.Some(ReaTerminated(*e)),
                 };
                 result
             }
@@ -179,7 +208,7 @@ implement ReplicationSession {
             Result.Err(e) => {
                 if streaming {
                     let _ = self.close_wire();
-                    self.terminal = Maybe.Some(ReaTerminated(e.clone()));
+                    self.terminal = Maybe.Some(ReaTerminated(e));
                 }
                 Result.Err(e)
             }
@@ -187,6 +216,7 @@ implement ReplicationSession {
     }
 
     fn step(&mut self) -> ReadStep {
+        self.observe_cancellation();
         match self.terminal.take() {
             Maybe.Some(event) => { return RsEvent(event); }
             Maybe.None => {}
@@ -249,19 +279,27 @@ implement AsyncPgReplicationConnection {
         self.lock_session().samples
     }
 
-    /// Closing the last handle releases the registration. The weak session
-    /// reference lets a token outlive the connection.
-    public fn attach_cancellation_token(&self, token: CancellationToken) {
-        let weak: Weak<Mutex<ReplicationSession>> = self.session.downgrade();
-        let registration = token.register(move || {
-            let live: Maybe<Shared<Mutex<ReplicationSession>>> = weak.upgrade();
-            if let Maybe.Some(session) = live {
-                let connection = AsyncPgReplicationConnection { session: session };
-                let _ = connection.close_sync();
-            }
-        });
+    /// Cancellation closes the wire and publishes one terminal event. A later
+    /// command observes the token even before the background task runs.
+    /// Closing the session withdraws its outstanding token watches.
+    public fn attach_cancellation_token(&self, token: &CancellationToken) {
+        if token.is_cancelled() { let _ = self.close_sync(); return; }
+        self.install_cancellation_watch(token.clone(), token.clone());
+    }
+
+    fn install_cancellation_watch(&self, session_token: CancellationToken, watcher_token: CancellationToken) {
+        let weak = self.session.downgrade();
+        let (detach, detached) = oneshot<()>();
+        if self.keep_cancellation(ReplicationCancellation { token: session_token, detached: detach }) {
+            let _ = spawn { close_on_cancellation(weak, watcher_token, detached).await; };
+        }
+    }
+
+    fn keep_cancellation(&self, registration: ReplicationCancellation) -> Bool {
         let mut state = self.lock_session();
-        if state.wire.is_some() { state.registrations.push(registration); }
+        if state.wire.is_none() { return false; }
+        state.registrations.push(registration);
+        true
     }
 
     public async fn identify_system(&self) -> Result<IdentifySystemRow, DbError> {
@@ -334,6 +372,17 @@ implement AsyncPgReplicationConnection {
     }
 
     public async fn close(&self) -> Result<(), DbError> { self.close_sync() }
+}
+
+async fn close_on_cancellation(
+    weak: Weak<Mutex<ReplicationSession>>, token: CancellationToken, detached: OneshotReceiver<()>,
+) {
+    if wait_for_replication_cancellation(token, detached).await {
+        if let Maybe.Some(session) = weak.upgrade() {
+            let connection = AsyncPgReplicationConnection { session: session };
+            let _ = connection.close().await;
+        }
+    }
 }
 
 /// The handshake and command I/O use the synchronous PostgreSQL transport.
