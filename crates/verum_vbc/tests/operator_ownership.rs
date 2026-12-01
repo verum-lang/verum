@@ -203,6 +203,37 @@ fn the_selected_operator_supplies_the_type_of_a_copied_result() {
 }
 
 #[test]
+fn a_chained_operator_uses_the_declared_result_carrier_and_its_arguments() {
+    run(r#"
+        type Add<Rhs = Self> is protocol {
+            type Output;
+            fn add(self, rhs: Rhs) -> Self.Output;
+        };
+        type Factor<T> is { value: T };
+        type Product<T> is { value: T };
+        type Mark is { n: Int };
+        implement<T> Mul for Factor<T> {
+            type Output = Product<T>;
+            fn mul(self, rhs: Self) -> Product<T> { Product { value: rhs.value } }
+        }
+        implement<T> Add for Product<T> {
+            type Output = Self;
+            fn add(self, rhs: Self) -> Self {
+                let selected: T = self.value;
+                Product { value: selected }
+            }
+        }
+        fn probe() -> Int {
+            let a = Factor { value: Mark { n: 1 } };
+            let b = Factor { value: Mark { n: 73 } };
+            let c = Product { value: Mark { n: 9 } };
+            let result = a * b + c;
+            result.value.n
+        }
+    "#);
+}
+
+#[test]
 fn a_borrowed_affine_operand_cannot_become_an_owned_operator_parameter() {
     let source = r#"
         type affine Ticket is { value: Int };

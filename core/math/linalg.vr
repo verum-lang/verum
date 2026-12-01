@@ -249,7 +249,10 @@ implement<T: Semiring> Vector<T> {
         assert(self.len == y.len, "dimension mismatch");
         let mut sum = T.zero();
         for i in 0..self.len {
-            sum = self.data[i].mul_add(y.data[i], sum);
+            let left = self.data[i];
+            let right = y.data[i];
+            let previous = sum;
+            sum = left.mul_add(right, previous);
         }
         sum
     }
@@ -294,7 +297,10 @@ implement<T: StarRing> Vector<T> {
         assert(self.len == y.len, "dimension mismatch");
         let mut sum = T.zero();
         for i in 0..self.len {
-            sum = self.data[i].conj().mul_add(y.data[i], sum);
+            let left = self.data[i].conj();
+            let right = y.data[i];
+            let previous = sum;
+            sum = left.mul_add(right, previous);
         }
         sum
     }

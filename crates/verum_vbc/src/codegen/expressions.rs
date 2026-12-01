@@ -3439,7 +3439,10 @@ impl VbcCodegen {
                 | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
                 .then(|| op.standard_protocol_member().map(|(_, method)| method)).flatten();
             if let Some(method) = op_method_name
-                && let Some(type_name) = self.extract_expr_type_name(left)
+                && let Some(type_name) = self.extract_expr_type_name(left).or_else(|| {
+                    let id = left_declaration.as_ref()?.base_type_id()?;
+                    self.type_declaration_identity(self.type_by_id(id)?).map(|name| name.to_string())
+                })
             {
                 // Function keys are generic-stripped ("Complex.add", never
                 // "Complex<Float>.add") — normalise exactly like the
@@ -3447,7 +3450,8 @@ impl VbcCodegen {
                 // (`let z: Complex<Float> = …`) skips its operator impl
                 // and falls through to raw pointer arithmetic.
                 let base_ty = VbcCodegen::strip_generic_args(&type_name);
-                let qualified = format!("{}.{}", base_ty, method);
+                let qualified = self.registered_receiver_method(&type_name, method)
+                    .unwrap_or_else(|| format!("{base_ty}.{method}"));
                 // SIBLING-IMPL selection by the RIGHT operand's type
                 // (T0756).
                 //
