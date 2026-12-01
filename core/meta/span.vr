@@ -452,10 +452,43 @@ implement MultiSpan {
         self.primary
     }
 
-    /// Iterate over all spans with labels
-    public fn iter(&self) -> some I: Iterator<Item = (MetaSpan, Maybe<Text>)> {
-        let primary_iter = self.primary.iter().map(|s| (s, Maybe.None));
-        let spans_iter = self.spans.iter().map(|(s, l)| (s, Maybe.Some(l)));
-        primary_iter.chain(spans_iter)
+    /// Iterate over an owned snapshot, with the primary span first.
+    public fn iter(&self) -> MultiSpanIter {
+        let snapshot = MultiSpan { primary: self.primary, spans: self.spans };
+        MultiSpanIter { source: snapshot, position: 0 }
+    }
+}
+
+implement IntoIterator for MultiSpan {
+    type Item = (MetaSpan, Maybe<Text>);
+    type IntoIter = MultiSpanIter;
+
+    fn into_iter(self) -> MultiSpanIter {
+        MultiSpanIter { source: self, position: 0 }
+    }
+}
+
+/// Iterates the primary span, then the labelled spans in insertion order.
+public type MultiSpanIter is {
+    source: MultiSpan,
+    position: Int,
+};
+
+implement Iterator for MultiSpanIter {
+    type Item = (MetaSpan, Maybe<Text>);
+
+    fn next(&mut self) -> Maybe<(MetaSpan, Maybe<Text>)> {
+        if self.position == 0 {
+            self.position = 1;
+            if let Maybe.Some(span) = &self.source.primary {
+                return Maybe.Some((*span, Maybe.None));
+            }
+        }
+
+        let index = self.position - 1;
+        if index >= self.source.spans.len() { return Maybe.None; }
+        self.position = self.position + 1;
+        let item = &self.source.spans[index];
+        Maybe.Some((item.0, Maybe.Some(item.1.clone())))
     }
 }
