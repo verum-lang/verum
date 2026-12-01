@@ -1127,6 +1127,66 @@ fn inherent_receiver_overwrites_check_the_instantiated_sum() {
 }
 
 #[test]
+fn indexed_receiver_fields_check_only_the_stored_list_element() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    let owner = r#"
+        mount core.collections.list.List;
+        public type linear Ticket is { public number: Int };
+        public type Choice<T> is Empty | Full(T);
+        public type Bin<T> is { public values: List<T> };
+        public type Store<T> is { public bin: Bin<T>, public other: Ticket };
+        implement<T> Store<T> {
+            public fn put(&mut self, n: Int, next: T) { self.bin.values[n] = next; }
+        }
+    "#;
+    for (client, expected) in [
+        ("fn update(s:&mut Store<Int>){s.put(0,7);}", None),
+        ("fn update(s:&mut Store<Ticket>, next:Ticket){s.put(0,next);}", Some("linear")),
+        ("fn update(s:&mut Store<Choice<Ticket>>){s.put(0,Choice.Empty);}", Some("linear")),
+        ("fn update<T>(s:&mut Store<T>, next:T){s.put(0,next);}", Some("cannot overwrite")),
+    ] {
+        let found = registered_errors([
+            ("core.collections.list", list.into()),
+            ("owner", owner.into()),
+            ("consumer", format!("mount owner.{{Store,Ticket,Choice}}; {client}").into()),
+        ]);
+        match expected {
+            Some(message) => assert!(found.iter().any(|e| e.contains(message)), "{client}: {found:?}"),
+            None => assert!(found.is_empty(), "{client}: {found:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_custom_indexed_field_keeps_its_own_output_contract() {
+    let source = include_str!("../../../core/base/protocols.vr");
+    let protocols = format!("{} {}", declaration(source, "Index"), declaration(source, "IndexMut"));
+    for (output, field, value, should_fail) in [("Int", "number", "7", false), ("T", "payload", "next", true)] {
+        let client = format!(r#"
+            mount core.base.protocols.{{Index,IndexMut}};
+            type linear Ticket is {{ number:Int }};
+            type List<T> is {{ public number:Int, public payload:T }};
+            implement<T> Index<Int> for List<T> {{
+                type Output={output};
+                fn index(&self, n:Int)->&{output} {{ &self.{field} }}
+            }}
+            implement<T> IndexMut<Int> for List<T> {{
+                fn index_mut(&mut self, n:Int)->&mut {output} {{ &mut self.{field} }}
+            }}
+            type Holder<T> is {{ public data:List<T> }};
+            implement<T> Holder<T> {{ fn put(&mut self, next:T) {{ self.data[0]={value}; }} }}
+            fn call(owner:&mut Holder<Ticket>, next:Ticket) {{ owner.put(next); }}
+        "#);
+        let found = registered_errors([("core.base.protocols", protocols.clone().into()), ("consumer", client.into())]);
+        if should_fail {
+            assert!(found.iter().any(|e| e.contains("cannot overwrite")), "{found:?}");
+        } else {
+            assert!(found.is_empty(), "{found:?}");
+        }
+    }
+}
+
+#[test]
 fn a_protocol_implementation_cannot_impose_a_hidden_overwrite_on_its_callers() {
     let found = module_errors("consumer", r#"
         type Slot<T> is Empty | Full(T);

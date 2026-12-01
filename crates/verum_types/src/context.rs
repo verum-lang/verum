@@ -337,6 +337,7 @@ pub(crate) enum OverwriteProjection {
     Fields(List<Text>),
     WholeReceiver,
     IndexedElement,
+    IndexedListField(List<Text>),
 }
 
 /// One call's fresh body and obligations. All fields use the same simultaneous

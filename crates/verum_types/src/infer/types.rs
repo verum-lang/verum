@@ -2694,7 +2694,7 @@ fn substitute_refinement_binder(
         if let Some(owner) = &scheme.impl_self_type
             && (matches!(owner, Type::Slice { .. }) || !owner.free_vars().is_empty())
         {
-            scheme.receiver_writes = super::structural_clone::receiver_writes(func);
+            scheme.receiver_writes = super::structural_clone::receiver_writes(self, owner, func);
         }
         scheme.value_parameters = scheme.impl_self_type.as_ref()
             .map(Type::value_parameters).unwrap_or_default();
