@@ -342,6 +342,13 @@ public type LexerState is {
     input: List<Byte>,
     pos: Int,
     tokens: List<SqlToken>,
+    token_start: Int,
+    ranges: List<(Int, Int)>,
+};
+
+public(in core.database.sqlite.native.l5_sql) type LexedSql is {
+    public(in core.database.sqlite.native.l5_sql) tokens: List<SqlToken>,
+    public(in core.database.sqlite.native.l5_sql) ranges: List<(Int, Int)>,
 };
 
 fn lexer_new(input: &Text) -> LexerState {
@@ -352,7 +359,7 @@ fn lexer_new(input: &Text) -> LexerState {
         buf.push(raw[i]);
         i = i + 1;
     }
-    LexerState { input: buf, pos: 0, tokens: List.new() }
+    LexerState { input: buf, pos: 0, tokens: [], token_start: 0, ranges: [] }
 }
 
 fn peek(st: &LexerState, offset: Int) -> Byte {
@@ -367,6 +374,7 @@ fn at_eof(st: &LexerState) -> Bool {
 
 fn push_tok(st: &mut LexerState, t: SqlToken) {
     st.tokens.push(t);
+    st.ranges.push((st.token_start, st.pos));
 }
 
 // -----------------------------------------------------------------------------
@@ -374,9 +382,16 @@ fn push_tok(st: &mut LexerState, t: SqlToken) {
 // -----------------------------------------------------------------------------
 
 public fn lex(input: &Text) -> Result<List<SqlToken>, SqlLexError> {
-    let mut st = lexer_new(input);
+    match lex_with_ranges(input) {
+        Result.Ok(lexed) => Result.Ok(lexed.tokens),
+        Result.Err(error) => Result.Err(error),
+    }
+}
 
+public(in core.database.sqlite.native.l5_sql) fn lex_with_ranges(input: &Text) -> Result<LexedSql, SqlLexError> {
+    let mut st = lexer_new(input);
     while !at_eof(&st) {
+        st.token_start = st.pos;
         let b = peek(&st, 0);
 
         // Whitespace.
@@ -483,8 +498,9 @@ public fn lex(input: &Text) -> Result<List<SqlToken>, SqlLexError> {
         }
     }
 
-    st.tokens.push(TEof);
-    Result.Ok(st.tokens)
+    st.token_start = st.pos;
+    push_tok(&mut st, TEof);
+    Result.Ok(LexedSql { tokens: st.tokens, ranges: st.ranges })
 }
 
 // -----------------------------------------------------------------------------

@@ -34,6 +34,7 @@ module core.database.sqlite.native.l5_sql;
 public module lexer;
 public module ast;
 public module parser;
+public(in core.database.sqlite.native.l5_sql) module catalog_pragma;
 public module planner;
 public module resolver;
 public module access_planning;

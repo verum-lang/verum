@@ -1,0 +1,250 @@
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.database.sqlite.native.l5_sql.catalog_pragma;
+
+mount base.{Maybe, Result, Text};
+mount collections.List;
+mount core.text.case_fold.equal_ascii_nocase;
+mount core.database.sqlite.native.constraints.spec.{ForeignKeyConstraint, foreign_key_new, fk_action_name};
+mount core.database.sqlite.native.l5_sql.ast.{Expr, SqlLiteral, SqlStatement, CreateTableStmt, CreateIndexStmt};
+mount core.database.sqlite.native.l5_sql.parser.parse_one;
+mount core.database.sqlite.native.l6_session.schema_cache.{SchemaCache, TableMeta, IndexMeta, SessionSchemaError};
+mount core.database.sqlite.native.pragmas.registry.{PragmaKind, pragma_from_name};
+
+/// A prepared catalog request owns the same schema snapshot as its program.
+public(in core.database.sqlite.native.l5_sql) type CatalogPragma is {
+    public(in core.database.sqlite.native.l5_sql) columns: List<Text>,
+    public(in core.database.sqlite.native.l5_sql) rows: List<List<SqlLiteral>>,
+};
+
+fn number(value: Int) -> SqlLiteral { LInt(value as Int64) }
+fn flag(value: Bool) -> SqlLiteral { number(if value { 1 } else { 0 }) }
+
+public(in core.database.sqlite.native.l5_sql) fn bind_catalog_pragma(
+    qualified: &Text, arg: &Maybe<Expr>, schema: &SchemaCache,
+) -> Result<CatalogPragma, Text> {
+    let (database, pragma) = match qualified.split_once(".") {
+        Maybe.Some(parts) => parts,
+        Maybe.None => ("".clone(), qualified.clone()),
+    };
+    if !database.is_empty() && !equal_ascii_nocase(&database, "main") && !equal_ascii_nocase(&database, "temp") {
+        return Result.Err(f"unknown SQLite schema {database}");
+    }
+    let kind: PragmaKind = match pragma_from_name(&pragma) {
+        Maybe.Some(k) => k,
+        Maybe.None => { return Result.Err(f"unsupported SQL PRAGMA {pragma}"); }
+    };
+    let object: Maybe<Text> = match arg {
+        Maybe.None => Maybe.None,
+        Maybe.Some(EColumn(qualifier, name)) if qualifier.name.is_empty() && qualifier.schema.is_empty() => Maybe.Some(name.clone()),
+        Maybe.Some(ELit(LText(name))) => Maybe.Some(name.clone()),
+        _ => { return Result.Err("catalog PRAGMA expects an object name"); }
+    };
+    if kind is PTableList { return Ok(table_list(schema, &database, &object)); }
+    let name = match object {
+        Maybe.Some(s) => s,
+        Maybe.None => { return Result.Err(f"SQL PRAGMA {pragma} requires an object name"); }
+    };
+    if kind is PIndexInfo {
+        let columns: List<Text> = ["seqno", "cid", "name"];
+        let index = if database.is_empty() && schema.lookup_index("temp", &name).is_ok() {
+            schema.lookup_index("temp", &name)
+        } else { schema.lookup_index(&database, &name) };
+        let rows: List<List<SqlLiteral>> = match index {
+            Result.Ok(index) => index_info(schema, &index)?,
+            Result.Err(NotFound(_)) => [],
+            Result.Err(_) => { return Result.Err("invalid index catalog"); }
+        };
+        return Result.Ok(CatalogPragma { columns, rows });
+    }
+    let columns: List<Text> = match kind {
+        PTableInfo => ["cid", "name", "type", "notnull", "dflt_value", "pk"],
+        PIndexList => ["seq", "name", "unique", "origin", "partial"],
+        PForeignKeyList => ["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"],
+        _ => { return Result.Err(f"SQL PRAGMA {pragma} is unavailable through a prepared statement"); }
+    };
+    if kind is PTableInfo && root_catalog_name(&database, &name) {
+        return Result.Ok(CatalogPragma { columns, rows: root_catalog_columns() });
+    }
+    let target: Text = if database.is_empty() && schema.has_table("temp", &name) { "temp" } else { database };
+    let rows: List<List<SqlLiteral>> = match schema.lookup_table(&target, &name) {
+        Result.Err(NotFound(_)) => [],
+        Result.Err(_) => { return Result.Err("invalid table catalog"); }
+        Result.Ok(table) => match kind {
+            PIndexList => index_list(schema, &table)?,
+            PForeignKeyList => foreign_key_list(&table)?,
+            _ => table_info(&table)?,
+        },
+    };
+    Result.Ok(CatalogPragma { columns, rows })
+}
+
+fn table_list(schema: &SchemaCache, database: &Text, object: &Maybe<Text>) -> CatalogPragma {
+    let columns: List<Text> = ["schema", "name", "type", "ncol", "wr", "strict"];
+    let mut rows: List<List<SqlLiteral>> = [];
+    let databases: List<Text> = if database.is_empty() { ["main", "temp"] } else { [database.to_ascii_lowercase()] };
+    for db in databases {
+        for table in schema.catalog_tables(&db) {
+            if let Maybe.Some(name) = object {
+                if !equal_ascii_nocase(name, &table.name) { continue; }
+            }
+            rows.push([LText(db.clone()), LText(table.name.clone()), LText(table.catalog_kind()),
+                number(table.column_count()), flag(!table.has_rowid()), flag(table.is_strict())]);
+        }
+        // SQLite's root-page catalog has the five fixed fields type, name,
+        // tbl_name, rootpage and sql. It belongs to every open schema.
+        let system: Text = if db == "temp" { "sqlite_temp_schema" } else { "sqlite_schema" };
+        let alias: Text = if db == "temp" { "sqlite_temp_master" } else { "sqlite_master" };
+        let include = match object {
+            Maybe.Some(name) => equal_ascii_nocase(name, &system) || equal_ascii_nocase(name, &alias),
+            Maybe.None => true,
+        };
+        if include { rows.push([LText(db), LText(system), LText("table"), number(5), number(0), number(0)]); }
+    }
+    CatalogPragma { columns, rows }
+}
+
+fn root_catalog_name(database: &Text, name: &Text) -> Bool {
+    if equal_ascii_nocase(name, "sqlite_schema") || equal_ascii_nocase(name, "sqlite_master") { return true; }
+    (database.is_empty() || equal_ascii_nocase(database, "temp"))
+        && (equal_ascii_nocase(name, "sqlite_temp_schema") || equal_ascii_nocase(name, "sqlite_temp_master"))
+}
+
+fn root_catalog_columns() -> List<List<SqlLiteral>> {
+    let names: List<Text> = ["type", "name", "tbl_name", "rootpage", "sql"];
+    let mut rows: List<List<SqlLiteral>> = [];
+    for name in names {
+        let cid = rows.len();
+        let ty: Text = if name == "rootpage" { "INT" } else { "TEXT" };
+        rows.push([number(cid), LText(name), LText(ty), number(0), LNull, number(0)]);
+    }
+    rows
+}
+
+fn table_ddl(table: &TableMeta) -> Result<CreateTableStmt, Text> {
+    match parse_one(table.ddl_sql()) {
+        Result.Ok(SCreateTable(ddl)) => Result.Ok(ddl),
+        _ => Result.Err(f"table metadata requires the CREATE TABLE definition for {table.name}"),
+    }
+}
+
+fn table_info(table: &TableMeta) -> Result<List<List<SqlLiteral>>, Text> {
+    let ddl: CreateTableStmt = table_ddl(table)?;
+    let mut rows: List<List<SqlLiteral>> = [];
+    for column in &ddl.columns {
+        let pk = table.primary_key_position(&column.name);
+        let mut not_null = pk > 0 && (!table.has_rowid() || (table.is_strict() && !table.is_rowid_column(&column.name)));
+        let mut default_value = SqlLiteral.LNull;
+        for constraint in &column.constraints {
+            match constraint {
+                CcNotNull(_) => { not_null = true; }
+                CcDefault(_, Maybe.Some(spelling)) => { default_value = LText(spelling.clone()); }
+                CcDefault(_, Maybe.None) => { return Result.Err("default expression has no catalog spelling"); }
+                _ => {}
+            }
+        }
+        let cid = rows.len();
+        rows.push([number(cid), LText(column.name.clone()), LText(column.declared_type.clone()),
+            flag(not_null), default_value, number(pk)]);
+    }
+    Result.Ok(rows)
+}
+
+fn index_ddl(index: &IndexMeta) -> Result<Maybe<CreateIndexStmt>, Text> {
+    match &index.created_sql {
+        Maybe.Some(sql) => match parse_one(sql) {
+            Result.Ok(SCreateIndex(ddl)) => Result.Ok(Maybe.Some(ddl)),
+            _ => Result.Err(f"invalid CREATE INDEX definition for {index.name}"),
+        },
+        Maybe.None if index.origin == "c" => Result.Err(f"missing CREATE INDEX definition for {index.name}"),
+        Maybe.None => Result.Ok(Maybe.None),
+    }
+}
+
+fn index_list(schema: &SchemaCache, table: &TableMeta) -> Result<List<List<SqlLiteral>>, Text> {
+    let mut indexes: List<IndexMeta> = schema.indexes_for_table(&table.schema, &table.name);
+    indexes.sort_by_key(|index| 0 - index.created_order);
+    let mut rows: List<List<SqlLiteral>> = [];
+    for index in indexes {
+        let partial = match index_ddl(&index)? {
+            Maybe.Some(ddl) => ddl.where_clause.is_some(),
+            Maybe.None => false,
+        };
+        let seq = rows.len();
+        rows.push([number(seq), LText(index.name), flag(index.unique), LText(index.origin), flag(partial)]);
+    }
+    Result.Ok(rows)
+}
+
+fn named_index_term(table: &TableMeta, seq: Int, name: &Text) -> Result<List<SqlLiteral>, Text> {
+    match table.column_index(name) {
+        Maybe.Some(cid) => Result.Ok([number(seq), number(cid), LText(table.column_name(cid).clone())]),
+        Maybe.None if table.is_rowid_column(name) => Result.Ok([number(seq), number(-1), LNull]),
+        _ => Result.Err(f"unknown index column {name}"),
+    }
+}
+
+fn index_info(schema: &SchemaCache, index: &IndexMeta) -> Result<List<List<SqlLiteral>>, Text> {
+    let table = match schema.lookup_table(&index.schema, &index.table_name) {
+        Result.Ok(t) => t,
+        _ => { return Result.Err(f"index {index.name} has no owning table"); }
+    };
+    let mut rows: List<List<SqlLiteral>> = [];
+    match index_ddl(index)? {
+        Maybe.Some(ddl) => for term in &ddl.columns {
+            let seq = rows.len();
+            let row: List<SqlLiteral> = match &term.expr {
+                EColumn(_, name) => named_index_term(&table, seq, name)?,
+                _ => [number(seq), number(-2), LNull],
+            };
+            rows.push(row);
+        },
+        Maybe.None => for name in &index.columns {
+            let seq = rows.len();
+            rows.push(named_index_term(&table, seq, &name)?);
+        },
+    }
+    Result.Ok(rows)
+}
+
+fn foreign_key_list(table: &TableMeta) -> Result<List<List<SqlLiteral>>, Text> {
+    let ddl: CreateTableStmt = table_ddl(table)?;
+    let mut definitions: List<ForeignKeyConstraint> = [];
+    for col in &ddl.columns {
+        for constraint in &col.constraints {
+            if let CcForeignKey(target, columns, upd, del) = constraint {
+                let mut fk = foreign_key_new([col.name.clone()], target.name.clone(), *columns);
+                fk.on_update = *upd;
+                fk.on_delete = *del;
+                definitions.push(fk);
+            }
+        }
+    }
+    for constraint in &ddl.constraints {
+        if let TcForeignKey(source, target, columns, upd, del) = constraint {
+            let mut fk = foreign_key_new(*source, target.name.clone(), *columns);
+            fk.on_update = *upd;
+            fk.on_delete = *del;
+            definitions.push(fk);
+        }
+    }
+    let mut id = 0;
+    let mut rows: List<List<SqlLiteral>> = [];
+    while let Maybe.Some(fk) = definitions.pop() {
+        if !fk.target_columns.is_empty() && fk.target_columns.len() != fk.from_columns.len() {
+            return Result.Err("foreign key column counts differ");
+        }
+        let mut seq = 0;
+        while seq < fk.from_columns.len() {
+            let target = if fk.target_columns.is_empty() { LNull } else { LText(fk.target_columns[seq].clone()) };
+            rows.push([number(id), number(seq), LText(fk.target_table.clone()), LText(fk.from_columns[seq].clone()), target,
+                LText(fk_action_name(&fk.on_update)), LText(fk_action_name(&fk.on_delete)), LText("NONE")]);
+            seq += 1;
+        }
+        id += 1;
+    }
+    Result.Ok(rows)
+}

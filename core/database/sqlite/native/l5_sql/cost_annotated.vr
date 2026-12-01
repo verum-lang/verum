@@ -374,7 +374,7 @@ fn annotate_node(plan: &PlanNode, stats: &StatsCatalogue) -> CostAnnotatedPlan {
         PnCreateTable(_stmt) => annotate_constant_cost(plan, 0.0),
         PnDrop(_kind, _if_exists, _target) => annotate_constant_cost(plan, 0.0),
         PnTransaction(_tx) => annotate_constant_cost(plan, 0.0),
-        PnPragma(_n, _v) => annotate_constant_cost(plan, 0.0),
+        PnPragma(_) => annotate_constant_cost(plan, 0.0),
         PnNoop => annotate_constant_cost(plan, 0.0),
     }
 }
@@ -750,7 +750,7 @@ fn plan_node_name(plan: &PlanNode) -> Text {
         PnCreateTable(_)          => "CreateTable".clone(),
         PnDrop(_, _, _)           => "Drop".clone(),
         PnTransaction(_)          => "Transaction".clone(),
-        PnPragma(_, _)            => "Pragma".clone(),
+        PnPragma(_)            => "Pragma".clone(),
         PnNoop                    => "Noop".clone(),
     }
 }

@@ -33,7 +33,7 @@ module core.database.sqlite.native.l5_sql.codegen;
 //  Next)
 //  * PnTransaction — Begin/Commit/Rollback/Savepoint/Release
 //  via the corresponding opcodes
-//  * PnPragma — currently emits a Halt(0) + comment;
+//  * PnPragma — emits the bound catalog columns and result rows;
 //  pragma registry lookup lands in L6
 //
 
@@ -50,6 +50,7 @@ mount base.{Result, Ok, Err, Text, Maybe};
 // local name→code table of its own.
 mount core.database.sqlite.native.builtins.registry;
 mount core.database.sqlite.native.builtins.registry.{KLike, KNotLike};
+mount core.database.sqlite.native.l5_sql.catalog_pragma.CatalogPragma;
 mount core.database.sqlite.native.l5_sql.ast.{
     Expr, SqlLiteral, BinOp, UnOp,
     TableRef, OrderTerm, UpdateAssignment, SqlOnConflict,
@@ -58,8 +59,9 @@ mount core.database.sqlite.native.l5_sql.ast.{
 mount core.database.sqlite.native.l5_sql.planner.{
     PlanNode, PlanColumn, PlanError, DropPlanKind, TxAction, plan_error,
 };
+mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
 mount core.database.sqlite.native.l4_vdbe.{
-    Opcode, Register, VdbeProgram, ConstantEntry, ConstantPool,
+    Register, VdbeProgram, ConstantEntry, ConstantPool,
     ResultColumn, CursorKind, CursorDecl,
     program_new,
 };
@@ -258,7 +260,7 @@ fn emit_plan(st: &mut CgState, plan: &PlanNode) -> Result<(), CodegenError> {
         PnCreateTable(ref ct) => emit_create_table(st, ct),
         PnDrop(ref kind, if_exists, ref target) => emit_drop(st, kind, if_exists, target),
         PnTransaction(ref action) => emit_transaction(st, action),
-        PnPragma(ref name, ref val) => emit_pragma(st, name, val),
+        PnPragma(ref catalog) => emit_pragma(st, catalog),
         PnNoop => Result.Ok(()),
     }
 }
@@ -2449,11 +2451,19 @@ fn emit_transaction(st: &mut CgState, action: &TxAction) -> Result<(), CodegenEr
     }
 }
 
-fn emit_pragma(st: &mut CgState, _name: &Text, _value: &Maybe<Expr>) -> Result<(), CodegenError> {
-    // Pragma dispatch happens at the L6 API layer — the VDBE program
-    // for a PRAGMA is typically a single `Halt(0)` plus a side-effect
-    // registered on the SqliteNativeConnection. Emit the empty program.
-    let _ = st;
+fn emit_pragma(st: &mut CgState, catalog: &CatalogPragma) -> Result<(), CodegenError> {
+    let width = catalog.columns.len();
+    for column in &catalog.columns { st.program.declare_result_column(column.clone(), ""); }
+    let start = st.regs.alloc_n(width);
+    for row in &catalog.rows {
+        if row.len() != width { return Result.Err(InvalidPlan("invalid catalog PRAGMA row width")); }
+        let mut i = 0;
+        while i < width {
+            emit_literal(st, &row[i], start + i)?;
+            i += 1;
+        }
+        emit_result_row(st, start, width);
+    }
     Result.Ok(())
 }
 

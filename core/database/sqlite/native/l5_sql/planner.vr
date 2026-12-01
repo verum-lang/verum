@@ -44,6 +44,7 @@ module core.database.sqlite.native.l5_sql.planner;
 
 mount collections.List;
 mount base.{Result, Ok, Err, Text, Maybe};
+mount core.database.sqlite.native.l5_sql.catalog_pragma.{CatalogPragma, bind_catalog_pragma};
 mount core.database.sqlite.native.l5_sql.ast.{
     SqlStatement, Expr, SqlLiteral, BinOp,
     SelectStmt, SelectKind, SimpleSelect, CompoundOp,
@@ -151,7 +152,7 @@ public type PlanNode is
     | PnCreateTable(stmt: CreateTableStmt)
     | PnDrop(kind: DropPlanKind, if_exists: Bool, target: TableRef)
     | PnTransaction(tx: TxAction)
-    | PnPragma(name: Text, value: Maybe<Expr>)
+    | PnPragma(CatalogPragma)
     // DDL side-effects we don't need to codegen beyond a Halt — the
     // facade layer applies schema-cache mutations pre-compile.
     | PnNoop;
@@ -187,7 +188,7 @@ public fn plan_statement(stmt: &SqlStatement) -> Result<PlanNode, PlanError> {
         SRollback(sp)       => Result.Ok(PnTransaction(TxRollback(clone_opt_text(sp)))),
         SSavepoint(n)       => Result.Ok(PnTransaction(TxSavepoint(n.clone()))),
         SRelease(n)         => Result.Ok(PnTransaction(TxRelease(n.clone()))),
-        SPragma(name, val)  => Result.Ok(PnPragma(name.clone(), clone_opt_expr(val))),
+        SPragma(name, _) => Result.Err(plan_error(f"PRAGMA {name} requires a database schema")),
         SExplain(_, _)      => Result.Err(plan_error("EXPLAIN planning not supported yet".clone())),
         _                   => Result.Err(plan_error("statement kind not supported by v1 planner".clone())),
     }
@@ -525,7 +526,7 @@ fn copy_plan_node(node: &PlanNode, copies: &mut List<PlanNode>) -> PlanNode {
         PnCreateTable(ref stmt) => PnCreateTable(clone_create_table(stmt)),
         PnDrop(kind, if_exists, ref table) => PnDrop(kind, if_exists, clone_table_ref(table)),
         PnTransaction(tx) => PnTransaction(tx),
-        PnPragma(ref name, ref value) => PnPragma(name.clone(), clone_opt_expr(value)),
+        PnPragma(ref catalog) => PnPragma(*catalog),
         PnNoop => PnNoop,
     }
 }
@@ -752,9 +753,9 @@ fn clone_column_constraint(constraint: &ColumnConstraint) -> ColumnConstraint {
         CcNotNull(ref conflict) => CcNotNull(clone_opt_on_conflict(conflict)),
         CcUnique(ref conflict) => CcUnique(clone_opt_on_conflict(conflict)),
         CcCheck(ref expr) => CcCheck(clone_expr(expr)),
-        CcDefault(ref expr) => CcDefault(clone_expr(expr)),
+        CcDefault(ref expr, ref sql) => CcDefault(clone_expr(expr), sql.clone()),
         CcCollate(ref name) => CcCollate(name.clone()),
-        CcForeignKey(ref table, ref columns) => CcForeignKey(clone_table_ref(table), clone_text_list(columns)),
+        CcForeignKey(ref table, ref columns, upd, del) => CcForeignKey(clone_table_ref(table), clone_text_list(columns), upd, del),
     }
 }
 
@@ -765,8 +766,8 @@ fn clone_table_constraint(constraint: &TableConstraint) -> TableConstraint {
         ),
         TcUnique(ref columns, ref conflict) => TcUnique(clone_text_list(columns), clone_opt_on_conflict(conflict)),
         TcCheck(ref expr) => TcCheck(clone_expr(expr)),
-        TcForeignKey(ref columns, ref table, ref targets) => TcForeignKey(
-            clone_text_list(columns), clone_table_ref(table), clone_text_list(targets),
+        TcForeignKey(ref columns, ref table, ref targets, upd, del) => TcForeignKey(
+            clone_text_list(columns), clone_table_ref(table), clone_text_list(targets), upd, del,
         ),
     }
 }
@@ -803,6 +804,10 @@ public fn plan_statement_with_schema(
         SUpdate(ref upd) => plan_update_with_schema(upd, schema),
         SDelete(ref del) => plan_delete_with_schema(del, schema),
         SInsert(ref ins) => plan_insert_with_schema(ins, schema),
+        SPragma(name, value) => match bind_catalog_pragma(name, value, schema) {
+            Result.Ok(catalog) => Result.Ok(PnPragma(catalog)),
+            Result.Err(error) => Result.Err(plan_error(error)),
+        },
         _ => plan_statement(stmt),
     }
 }
