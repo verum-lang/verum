@@ -166,16 +166,28 @@ pub struct TypeTable {
     index: std::sync::OnceLock<TypeLookupIndex>,
 }
 
+type ImplementationSyntax = Result<verum_common::Shared<verum_ast::decl::ImplDecl>, Text>;
+
 #[derive(Debug, Clone, Default)]
 struct TypeLookupIndex {
     by_id: HashMap<TypeId, usize>,
+    by_name: Map<StringId, List<usize>>,
+    closed_sources: Map<(TypeId, usize), std::sync::OnceLock<ImplementationSyntax>>,
     structural: HashMap<TypeKind, Vec<TypeId>>,
 }
 
 impl TypeLookupIndex {
     fn insert(&mut self, position: usize, descriptor: &TypeDescriptor) {
+        self.by_name.entry(descriptor.name).or_default().push(position);
         if let std::collections::hash_map::Entry::Vacant(entry) = self.by_id.entry(descriptor.id) {
             entry.insert(position);
+            for (row, implementation) in descriptor.protocols.iter().enumerate() {
+                if implementation.source_implementation.as_ref()
+                    .is_some_and(|source| source.uniform_requirements().is_none())
+                {
+                    self.closed_sources.insert((descriptor.id, row), Default::default());
+                }
+            }
             if let Some(kind) = descriptor.structural_method_kind() {
                 self.structural.entry(kind).or_default().push(descriptor.id);
             }
@@ -910,6 +922,49 @@ impl VbcModule {
             return index.by_id.get(&id).map(|&position| &self.types[position]);
         }
         self.types.iter().find(|desc| desc.id == id)
+    }
+
+    /// All spellings that can contribute to this qualified name are suffixes
+    /// of its written path. Resolve each candidate against its actual owner.
+    pub(crate) fn qualified_declaration_id(&self, qualified: &str) -> Option<Option<TypeId>> {
+        let index = self.types.lookup_index();
+        let mut selected = None;
+        let suffixes = std::iter::once(qualified)
+            .chain(qualified.match_indices('.').map(|(i, _)| &qualified[i + 1..]));
+        for name in suffixes {
+            let Some(positions) = self.strings.lookup(name).and_then(|id| index.by_name.get(&id)) else {
+                continue;
+            };
+            for &position in positions {
+                let ty = &self.types[position];
+                let Ok(origin) = declaration_origin(&self.name, ty.origin_module, |id| self.get_string(id)) else {
+                    return Some(None);
+                };
+                if qualify_module_name(origin, name) != qualified { continue; }
+                let id = ty.canonical_record_type_id(name, Some(origin))
+                    .or_else(|| ty.canonical_scalar_type_id(name)).unwrap_or(ty.id);
+                if selected.replace(id).is_some_and(|previous| previous != id) { return Some(None); }
+            }
+        }
+        selected.map(Some)
+    }
+
+    /// Cache only the immutable source syntax. Mounts and actual type arguments
+    /// are resolved for each application. Editing a descriptor invalidates this
+    /// index, including its already decoded sources.
+    pub(crate) fn closed_implementation_declaration(
+        &self, receiver: TypeId, row: usize,
+    ) -> Result<&verum_ast::decl::ImplDecl, Text> {
+        let index = self.types.lookup_index();
+        let slot = index.closed_sources.get(&(receiver, row))
+            .ok_or_else(|| Text::from("closed implementation has no source entry"))?;
+        let parsed = slot.get_or_init(|| {
+            let source = self.get_type(receiver).and_then(|ty| ty.protocols.get(row))
+                .and_then(|implementation| implementation.source_implementation.as_ref())
+                .ok_or_else(|| Text::from("closed implementation has no source declaration"))?;
+            source.declaration().map(verum_common::Shared::new)
+        });
+        parsed.as_ref().map(|declaration| &**declaration).map_err(Clone::clone)
     }
 
     /// Gets the name of a type by its TypeId.

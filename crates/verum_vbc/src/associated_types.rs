@@ -5,7 +5,8 @@
 //! method name or replacing the projection with its receiver.
 use crate::{VbcError, VbcResult, module::VbcModule, mono::TypeSubstitution,
     types::{ProtocolApplication, ProtocolId, StringId, TypeDescriptor, TypeId, TypeRef}};
-use verum_ast::source_implementation::AssociatedImplementationSource;
+use std::borrow::Cow;
+use verum_ast::{decl::ImplDecl, source_implementation::AssociatedImplementationSource};
 use verum_common::{List, Text};
 
 /// Declaration and name IDs belong to one table. Source production and the
@@ -13,6 +14,11 @@ use verum_common::{List, Text};
 pub(crate) trait DeclarationLookup {
     fn descriptor(&self, id: TypeId) -> Option<&TypeDescriptor>;
     fn spelling(&self, id: StringId) -> Option<&str>;
+    fn implementation<'a>(&'a self, _owner: TypeId, _row: usize, source: &'a AssociatedImplementationSource)
+        -> Result<Cow<'a, ImplDecl>, Text>
+    {
+        source.declaration().map(Cow::Owned)
+    }
     /// A target in the implementation's own source scope. An ambiguous mount stays absent.
     fn closed_nominal(&self, owner: &str, path: &str) -> Option<TypeId>;
 }
@@ -20,20 +26,13 @@ pub(crate) trait DeclarationLookup {
 impl DeclarationLookup for VbcModule {
     fn descriptor(&self, id: TypeId) -> Option<&TypeDescriptor> { self.get_type(id) }
     fn spelling(&self, id: StringId) -> Option<&str> { self.get_string(id) }
+    fn implementation<'a>(&'a self, owner: TypeId, row: usize, _source: &'a AssociatedImplementationSource)
+        -> Result<Cow<'a, ImplDecl>, Text>
+    {
+        self.closed_implementation_declaration(owner, row).map(Cow::Borrowed)
+    }
     fn closed_nominal(&self, owner: &str, path: &str) -> Option<TypeId> {
-        let declared = |qualified: &str| -> Option<Option<TypeId>> {
-            let mut selected = None;
-            for ty in &self.types {
-                let Some(name) = self.get_string(ty.name) else { continue; };
-                if name.rsplit('.').next() != qualified.rsplit('.').next() { continue; }
-                let Ok(origin) = crate::module::declaration_origin(&self.name, ty.origin_module,
-                    |id| self.get_string(id)) else { return Some(None); };
-                if crate::module::qualify_module_name(origin, name) != qualified { continue; }
-                let id = ty.canonical_record_type_id(name, Some(origin)).or_else(|| ty.canonical_scalar_type_id(name)).unwrap_or(ty.id);
-                if selected.replace(id).is_some_and(|previous| previous != id) { return Some(None); }
-            }
-            selected.map(Some)
-        };
+        let declared = |qualified: &str| self.qualified_declaration_id(qualified);
         let local = crate::module::qualify_module_name(owner, path);
         if let Some(selected) = declared(&local) { return selected; }
         let mounts = self.declaration_type_bindings.get(&Text::from(owner));
@@ -304,16 +303,14 @@ fn closed_source_type(
 }
 
 fn closed_member(
-    declarations: &impl DeclarationLookup, source: &AssociatedImplementationSource,
+    declarations: &impl DeclarationLookup, owner: &str, implementation: &ImplDecl,
     protocol_id: ProtocolId, actual: &TypeRef, member: &str, depth: usize, remaining: &mut usize,
 ) -> VbcResult<Option<ClosedMember>> {
     use verum_ast::decl::{ImplItemKind, ImplKind};
-    let implementation = source.declaration().map_err(|why| VbcError::AssociatedType(why.to_string()))?;
     let ImplKind::Protocol { protocol, protocol_args, for_type } = &implementation.kind else { return Ok(None); };
     if !implementation.generics.is_empty() || !protocol_args.is_empty() || implementation.specialize_attr.is_some()
         || implementation.generic_where_clause.iter().chain(&implementation.meta_where_clause)
             .any(|clause| !clause.predicates.is_empty()) { return Ok(None); }
-    let owner = source.origin_module();
     if declarations.closed_nominal(owner, &protocol.to_string().replace("::", ".")) != Some(TypeId(protocol_id.0)) { return Ok(None); }
     let Some(receiver) = closed_source_type(declarations, owner, for_type, None, depth + 1, remaining)? else { return Ok(None); };
     if &receiver != actual { return Ok(Some(ClosedMember::DifferentReceiver)); }
@@ -338,7 +335,7 @@ fn projection_in(
     let Some((owner, arguments)) = nominal_subject(declarations, base)? else { return Ok(None); };
     if qualifier.is_some_and(|application| !application.args.is_empty()) { return Ok(None); }
     let mut selected: Option<(&crate::types::ProtocolImpl, Option<TypeRef>)> = None;
-    for row in &owner.protocols {
+    for (index, row) in owner.protocols.iter().enumerate() {
         if qualifier.is_some_and(|application| application.protocol != row.protocol) { continue; }
         let Some(protocol) = declarations.descriptor(TypeId(row.protocol.0)) else { return Ok(None); };
         let Some(mut members) = declared_members(protocol) else { return Ok(None); };
@@ -347,7 +344,9 @@ fn projection_in(
         // make a competing protocol the unique owner of an unqualified name.
         if !protocol.type_params.is_empty() || arity != 0 { return Ok(None); }
         let closed = if let Some(source) = &row.source_implementation && source.uniform_requirements().is_none() {
-            match closed_member(declarations, source, row.protocol, base, assoc, depth + 1, remaining)? {
+            let implementation = declarations.implementation(owner.id, index, source)
+                .map_err(|why| VbcError::AssociatedType(why.to_string()))?;
+            match closed_member(declarations, source.origin_module(), &implementation, row.protocol, base, assoc, depth + 1, remaining)? {
                 Some(ClosedMember::DifferentReceiver) => continue,
                 Some(ClosedMember::Value(ty)) => Some(ty),
                 None => return Ok(None),
