@@ -11,8 +11,8 @@ mount core.io.path.{Path, PathBuf};
 
 fn exercise_path_checks() {
     let p = PermissionSet.deny_all()
-        .with_fs_read(["/etc/*".into()])
-        .with_fs_write(["/tmp/*".into()]);
+        .with_fs_read(["/etc/*"])
+        .with_fs_write(["/tmp/*"]);
     let etc = PathBuf.from("/etc/hosts");
     let var = PathBuf.from("/var/log/x");
     let tmp = PathBuf.from("/tmp/file");
@@ -24,54 +24,53 @@ fn exercise_path_checks() {
 
 fn exercise_net_checks() {
     let p = PermissionSet.deny_all()
-        .with_net(["api.github.com:443".into(), "*.example.com".into()]);
-    let _: Result<(), ShellError> = p.check_net(&"api.github.com".into(), 443);
-    let _: Result<(), ShellError> = p.check_net(&"api.github.com".into(), 80);
-    let _: Result<(), ShellError> = p.check_net(&"foo.example.com".into(), 0);
-    let _: Result<(), ShellError> = p.check_net(&"badhost.com".into(), 0);
+        .with_net(["api.github.com:443", "*.example.com"]);
+    let _: Result<(), ShellError> = p.check_net(&"api.github.com", 443);
+    let _: Result<(), ShellError> = p.check_net(&"api.github.com", 80);
+    let _: Result<(), ShellError> = p.check_net(&"foo.example.com", 0);
+    let _: Result<(), ShellError> = p.check_net(&"badhost.com", 0);
 }
 
 fn exercise_cidr_v4() {
     let p = PermissionSet.deny_all().with_net([
-        "10.0.0.0/8".into(),
-        "192.168.1.0/24:8080".into(),
-        "127.0.0.1/32".into(),
+        "10.0.0.0/8",
+        "192.168.1.0/24:8080",
+        "127.0.0.1/32",
     ]);
-    let _: Result<(), ShellError> = p.check_net(&"10.5.6.7".into(), 0);
-    let _: Result<(), ShellError> = p.check_net(&"11.0.0.1".into(), 0);
-    let _: Result<(), ShellError> = p.check_net(&"192.168.1.42".into(), 8080);
-    let _: Result<(), ShellError> = p.check_net(&"192.168.1.42".into(), 80);
-    let _: Result<(), ShellError> = p.check_net(&"127.0.0.1".into(), 0);
-    let _: Result<(), ShellError> = p.check_net(&"127.0.0.2".into(), 0);
+    let _: Result<(), ShellError> = p.check_net(&"10.5.6.7", 0);
+    let _: Result<(), ShellError> = p.check_net(&"11.0.0.1", 0);
+    let _: Result<(), ShellError> = p.check_net(&"192.168.1.42", 8080);
+    let _: Result<(), ShellError> = p.check_net(&"192.168.1.42", 80);
+    let _: Result<(), ShellError> = p.check_net(&"127.0.0.1", 0);
+    let _: Result<(), ShellError> = p.check_net(&"127.0.0.2", 0);
 }
 
 fn exercise_cidr_v6() {
     let p = PermissionSet.deny_all().with_net([
-        "2001:db8::/32".into(),
-        "[2001:db8::1]:443".into(),
-        "[fe80::]/10".into(),
-        "::1/128".into(),
+        "2001:db8::/32",
+        "[2001:db8::1]:443",
+        "[fe80::]/10",
+        "::1/128",
     ]);
-    let _: Result<(), ShellError> = p.check_net(&"2001:db8:1234:5678::1".into(), 0);
-    let _: Result<(), ShellError> = p.check_net(&"2001:db9::1".into(), 0);
-    let _: Result<(), ShellError> = p.check_net(&"2001:db8::1".into(), 443);
-    let _: Result<(), ShellError> = p.check_net(&"fe80::abcd".into(), 22);
-    let _: Result<(), ShellError> = p.check_net(&"::1".into(), 0);
-    let _: Result<(), ShellError> = p.check_net(&"::ffff:10.0.0.1".into(), 0);
+    let _: Result<(), ShellError> = p.check_net(&"2001:db8:1234:5678::1", 0);
+    let _: Result<(), ShellError> = p.check_net(&"2001:db9::1", 0);
+    let _: Result<(), ShellError> = p.check_net(&"2001:db8::1", 443);
+    let _: Result<(), ShellError> = p.check_net(&"fe80::abcd", 22);
+    let _: Result<(), ShellError> = p.check_net(&"::1", 0);
+    let _: Result<(), ShellError> = p.check_net(&"::ffff:10.0.0.1", 0);
 }
 
 fn exercise_env_check() {
-    let p = PermissionSet.deny_all();
-    p.env = Some(["HOME".into(), "PATH".into()]);
-    let _: Result<(), ShellError> = p.check_env(&"HOME".into());
-    let _: Result<(), ShellError> = p.check_env(&"SECRET_TOKEN".into());
+    let p = PermissionSet.deny_all().with_env(["HOME", "PATH"]);
+    let _: Result<(), ShellError> = p.check_env(&"HOME");
+    let _: Result<(), ShellError> = p.check_env(&"SECRET_TOKEN");
 }
 
 fn exercise_frontmatter_parse() {
-    let source: Text = "// !@permission(run: [\"git\", \"kubectl\"])\n// !@permission(fs_read: [\"/etc/*\"])\nfn main() { }".into();
+    let source: Text = "// !@permission(run: [\"git\", \"kubectl\"])\n// !@permission(fs_read: [\"/etc/*\"])\nfn main() { }";
     let _: Result<PermissionSet, ShellError> = parse_frontmatter(&source);
 
-    let no_frontmatter = "fn main() {}".into();
+    let no_frontmatter = "fn main() {}";
     let _: Result<PermissionSet, ShellError> = parse_frontmatter(&no_frontmatter);
 }
 
