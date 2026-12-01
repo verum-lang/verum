@@ -42,15 +42,15 @@ not prove that its returned pointer names a fresh allocation.
   pointer duplication. `affine` plus `@must_consume` currently becomes
   linear; retain that stronger use constraint rather than losing the
   attribute on one producer route.
-* `Copy` is a marker extending `Clone` in `core/base/protocols.vr`;
-  `Clone` provides `clone(&self) -> Self`. Neither spelling is a resource
-  qualifier. Resolve the canonical protocol and implementation, not a
-  same-leaf user protocol. The GAT-bound checker mentions `Copy`/`Drop`
-  incompatibility, but this is not a general declaration validator.
-* Exact `Copy` on an affine/linear declaration, or a supposedly trivial
-  copy with custom cleanup, cannot become ownership proof. Such a
-  combination needs a declaration diagnostic before a new lifecycle
-  consumer uses it. This note does not claim that validation already exists.
+* `core.base.protocols.Copy` extends `Clone`, which provides `clone(&self) -> Self`.
+  The source checker validates both local and imported marker declarations against
+  the effective discipline of their owned fields and variant payloads. A shared
+  reference permits duplication. An exclusive reference, affine or linear storage,
+  or an overlapping `Drop` implementation yields E405. A generic owned field
+  requires a `Copy` premise for its actual parameter. Conditional cleanup and
+  duplication may coexist when their applicability is provably disjoint.
+* `Clone` may construct a new ownership obligation. Its declaration alone leaves
+  implicit duplication unproved.
 
 Do not encode unrestricted use as the wire value `Copy`. An explicit
 `Unknown` state distinguishes old/missing metadata from a new declaration

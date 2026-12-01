@@ -9,14 +9,15 @@ use verum_common::{List, ResourceDiscipline, Set, Text, well_known_types::Runtim
 mod tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StructuralUse {
+pub(super) enum StructuralUse {
+    CopyWitness,
     Clone,
     Overwrite,
 }
 
 impl TypeChecker {
     pub(super) fn check_structural_clone(&self, ty: &Type, span: Span) -> Result<()> {
-        self.check_resource_layout(ty, StructuralUse::Clone, None)
+        self.check_resource_layout(ty, StructuralUse::Clone, None, None)
             .map_err(|reason| TypeError::OtherWithCodeSpanned {
                 code: "E400".into(),
                 msg: format!("No implicit clone for `{ty}`: {reason}").into(),
@@ -120,7 +121,7 @@ impl TypeChecker {
         permitted: Option<&Set<TypeVar>>,
         span: Span,
     ) -> Result<()> {
-        self.check_resource_layout(ty, StructuralUse::Overwrite, permitted)
+        self.check_resource_layout(ty, StructuralUse::Overwrite, permitted, None)
             .map_err(|reason| TypeError::OtherWithCodeSpanned {
                 code: "E310".into(),
                 msg: format!("cannot overwrite `{ty}`: {reason}").into(),
@@ -128,7 +129,10 @@ impl TypeChecker {
             })
     }
 
-    fn check_resource_layout(&self, ty: &Type, operation: StructuralUse, permitted: Option<&Set<TypeVar>>) -> std::result::Result<(), Text> {
+    pub(super) fn check_resource_layout(
+        &self, ty: &Type, operation: StructuralUse, permitted: Option<&Set<TypeVar>>,
+        mut copy_owners: Option<&mut List<(Type, Text)>>,
+    ) -> std::result::Result<(), Text> {
         // Consume expanded components instead of recursively cloning a subtree
         // at each edge. Bound both expansion depth and total work, including
         // cycles and nonregular generic declarations.
@@ -152,6 +156,9 @@ impl TypeChecker {
             };
             match ty {
                 Type::Var(var) if permitted.is_some_and(|vars| vars.contains(&var)) => {}
+                Type::Text if operation == StructuralUse::CopyWitness => {
+                    return Err("Text owns a backing buffer and requires its declared Clone".into());
+                }
                 Type::Unit
                 | Type::Never
                 | Type::Bool
@@ -161,6 +168,8 @@ impl TypeChecker {
                 | Type::Text
                 | Type::Reference { mutable: false, .. }
                 | Type::CheckedReference { mutable: false, .. } => {}
+                Type::Pointer { .. } | Type::VolatilePointer { .. } | Type::UnsafeReference { mutable: false, .. }
+                    if operation == StructuralUse::CopyWitness => {}
                 Type::Reference { .. } | Type::CheckedReference { .. } | Type::UnsafeReference { .. }
                 | Type::Pointer { .. } | Type::VolatilePointer { .. } | Type::Function { .. }
                 | Type::Universe { .. }
@@ -202,8 +211,11 @@ impl TypeChecker {
                         return Err(format!("linear value `{key}` must be consumed exactly once").into());
                     }
                     if discipline == ResourceDiscipline::Unknown
-                        || (operation == StructuralUse::Clone && discipline != ResourceDiscipline::Unrestricted) {
+                        || (operation != StructuralUse::Overwrite && discipline != ResourceDiscipline::Unrestricted) {
                         return Err(format!("`{key}` has {discipline:?} resource discipline").into());
+                    }
+                    if let Some(owners) = copy_owners.as_deref_mut() {
+                        owners.push((ty.clone(), key.clone()));
                     }
                     if let Some(carrier) = self.declared_runtime_storage_carrier(&key) {
                         if carrier.retained_storage_parameters().len() != args.len() {
@@ -245,6 +257,7 @@ impl TypeChecker {
                     enqueue(instantiated)?;
                 }
                 _ => return Err(match operation {
+                    StructuralUse::CopyWitness => format!("cannot prove that component `{ty}` permits implicit duplication").into(),
                     StructuralUse::Clone => format!("component `{ty}` requires a declared clone").into(),
                     StructuralUse::Overwrite => format!("cannot establish that component `{ty}` may be discarded").into(),
                 }),

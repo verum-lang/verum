@@ -5864,6 +5864,9 @@ impl TypeChecker {
                     // keeps for_type as Named{Result, [T, E]} instead of expanding to the Variant form.
                     // This is necessary for get_implementations() to match lookups correctly.
                     let for_type_resolved = self.checked_impl_receiver(for_type)?;
+                    self.check_resource_protocol_declaration(
+                        &protocol_identity, &for_type_resolved, &impl_where_clauses, &type_param_fn_bounds, impl_decl.span,
+                    )?;
 
                     // Create and register ProtocolImpl
                     let protocol_impl = crate::protocol::ProtocolImpl {
@@ -6689,6 +6692,15 @@ impl TypeChecker {
         // Inline bounds and where clauses can constrain the same parameter.
         // Install all of its proved premises together for body method lookup.
         let (clauses, mut callables) = self.enter_source_impl_conditions(impl_decl, owner)?;
+        if let ImplKind::Protocol { protocol, for_type, .. } = &impl_decl.kind {
+            let identity = self.resolve_protocol_conformance_identity(protocol)?;
+            if Self::resource_protocol_role(&identity).is_some() {
+                // A selected opposite implementation can preload this signature.
+                // The ordinary declaration checker still verifies its storage.
+                let receiver = self.checked_impl_receiver(for_type)?;
+                self.check_resource_protocol_declaration(&identity, &receiver, &clauses, &callables, impl_decl.span)?;
+            }
+        }
         let mut bounds_by_variable: Map<TypeVar, List<crate::protocol::ProtocolBound>> = Map::new();
         for clause in clauses {
             if let Type::Var(variable) = clause.ty {
