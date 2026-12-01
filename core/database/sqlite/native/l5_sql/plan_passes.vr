@@ -140,8 +140,7 @@ public fn standard_pipeline() -> List<PlanPassFn> {
 /// becomes redundant once flattened.
 public fn flatten_project_chains(plan: PlanNode) -> (PlanNode, Int) {
     let mut edits: Int = 0;
-    let new_plan = walk_flatten_project(plan, &mut edits);
-    (new_plan, edits)
+    (walk_flatten_project(plan, &mut edits), edits)
 }
 
 fn walk_flatten_project(plan: PlanNode, edits: &mut Int) -> PlanNode {
@@ -201,8 +200,7 @@ fn walk_flatten_project(plan: PlanNode, edits: &mut Int) -> PlanNode {
 /// dispatch overhead at codegen.
 public fn merge_filter_chains(plan: PlanNode) -> (PlanNode, Int) {
     let mut edits: Int = 0;
-    let new_plan = walk_merge_filter(plan, &mut edits);
-    (new_plan, edits)
+    (walk_merge_filter(plan, &mut edits), edits)
 }
 
 fn walk_merge_filter(plan: PlanNode, edits: &mut Int) -> PlanNode {
@@ -266,8 +264,7 @@ fn walk_merge_filter(plan: PlanNode, edits: &mut Int) -> PlanNode {
 /// PnGroupBy (similar), or set-ops.
 public fn limit_pushdown_unsorted(plan: PlanNode) -> (PlanNode, Int) {
     let mut edits: Int = 0;
-    let new_plan = walk_limit_pushdown(plan, &mut edits);
-    (new_plan, edits)
+    (walk_limit_pushdown(plan, &mut edits), edits)
 }
 
 fn walk_limit_pushdown(plan: PlanNode, edits: &mut Int) -> PlanNode {
@@ -330,8 +327,7 @@ fn walk_limit_pushdown(plan: PlanNode, edits: &mut Int) -> PlanNode {
 /// model and index metadata in #142/#143 follow-ups).
 public fn unwrap_distinct_unique(plan: PlanNode) -> (PlanNode, Int) {
     let mut edits: Int = 0;
-    let new_plan = walk_unwrap_distinct(plan, &mut edits);
-    (new_plan, edits)
+    (walk_unwrap_distinct(plan, &mut edits), edits)
 }
 
 fn walk_unwrap_distinct(plan: PlanNode, edits: &mut Int) -> PlanNode {

@@ -32,13 +32,15 @@ public type MysqlPool is {
     config: MysqlConfig,
 }
 
+implement MysqlConfig {
+    fn open_for_pool(&self) -> Result<MysqlConnection, DbError> {
+        mysql_connect(self)
+    }
+}
+
 implement MysqlPool {
     public fn launch(mysql_cfg: MysqlConfig, pool_cfg: PoolConfig) -> Result<MysqlPool, DbError> {
-        let cfg_for_factory = mysql_cfg.clone();
-        let factory = || -> Result<MysqlConnection, DbError> {
-            mysql_connect(&cfg_for_factory)
-        };
-        match ConnectionPool.launch(pool_cfg, factory) {
+        match ConnectionPool.launch(pool_cfg, mysql_cfg.open_for_pool) {
             Result.Ok(p)  => Result.Ok(MysqlPool { inner: p, config: mysql_cfg }),
             Result.Err(e) => Result.Err(e),
         }
