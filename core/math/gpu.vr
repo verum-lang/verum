@@ -94,6 +94,7 @@ mount core.collections.list.{List};
 mount core.base.protocols.{Ord, Eq, Drop};
 mount core.base.ordering.Ordering;
 mount core.base.coercion.{IntCoercible};
+mount core.intrinsics.runtime.time.num_cpus;
 
 // =============================================================================
 // GPU Backend Types
@@ -322,6 +323,7 @@ public type CpuInfo is {
     l3_cache: USize,            // L3 cache bytes
 
     // x86_64 SIMD capabilities
+    has_sse2: Bool,
     has_sse42: Bool,
     has_avx: Bool,
     has_avx2: Bool,
@@ -342,6 +344,7 @@ implement CpuInfo {
             l1_cache: 32 * 1024,
             l2_cache: 256 * 1024,
             l3_cache: 8 * 1024 * 1024,
+            has_sse2: false,
             has_sse42: false,
             has_avx: false,
             has_avx2: false,
@@ -351,12 +354,37 @@ implement CpuInfo {
         }
     }
 
+    /// Query logical parallelism and the CPU features enabled for this target.
+    public fn detect() -> Self {
+        // The processor query reports logical parallelism. Physical core and
+        // cache counts remain unknown until the platform measures them.
+        CpuInfo {
+            vendor: "Unknown",
+            cores: 0,
+            threads: num_cpus() as USize,
+            l1_cache: 0,
+            l2_cache: 0,
+            l3_cache: 0,
+            has_sse2: @intrinsic("target_has_feature", "sse2"),
+            has_sse42: @intrinsic("target_has_feature", "sse4.2"),
+            has_avx: @intrinsic("target_has_feature", "avx"),
+            has_avx2: @intrinsic("target_has_feature", "avx2"),
+            has_fma: @intrinsic("target_has_feature", "fma"),
+            has_avx512f: @intrinsic("target_has_feature", "avx512f"),
+            has_neon: @intrinsic("target_has_feature", "neon"),
+        }
+    }
+
+    /// Number of logical processors available for execution.
+    public fn logical_processors(&self) -> USize {
+        self.threads
+    }
+
     // Get best SIMD width in bytes for this CPU
     public fn simd_width(&self) -> USize {
         if self.has_avx512f { 64 }
         else if self.has_avx2 || self.has_avx { 32 }
-        else if self.has_neon { 16 }
-        else if self.has_sse42 { 16 }
+        else if self.has_neon || self.has_sse2 || self.has_sse42 { 16 }
         else { 8 }
     }
 }
@@ -422,10 +450,10 @@ implement DeviceInfo {
         }
     }
 
-    // Get device memory in bytes
+    // Measured device memory in bytes, or zero when capacity is unknown.
     public fn memory_bytes(&self) -> USize {
         match self {
-            DeviceInfo.Cpu(_) => 8 * 1024 * 1024 * 1024,  // 8GB default
+            DeviceInfo.Cpu(_) => 0,
             DeviceInfo.Gpu(info) => info.memory_bytes,
         }
     }
@@ -486,6 +514,17 @@ public type DeviceRegistry is {
     default_device: DeviceId,
 };
 
+fn gpu_entry(entry: &(DeviceId, DeviceInfo)) -> Maybe<(DeviceId, &GpuInfo)> {
+    match &entry.1 {
+        DeviceInfo.Gpu(info) => Some((entry.0, info)),
+        DeviceInfo.Cpu(_) => None,
+    }
+}
+
+fn borrowed_device(entry: &(DeviceId, DeviceInfo)) -> (DeviceId, &DeviceInfo) {
+    match entry { (id, info) => (*id, info) }
+}
+
 // IntCoercible (core.base.coercion) — DeviceRegistry indices /
 // device-handle ids coerce into Int contexts at GPU runtime
 // call sites; the marker opts the type into Int-context
@@ -501,7 +540,7 @@ implement DeviceRegistry {
         };
 
         // Always detect CPU capabilities
-        registry.detect_cpu();
+        registry.devices.push((DeviceId.cpu(), DeviceInfo.Cpu(CpuInfo.detect())));
 
         // Platform-specific GPU detection
         @cfg(target_os = "macos") {
@@ -520,34 +559,6 @@ implement DeviceRegistry {
         // Select best default device
         registry.default_device = registry.select_best_device();
         registry
-    }
-
-    // Detect CPU SIMD capabilities
-    fn detect_cpu(&mut self) {
-        let threads = @intrinsic("available_parallelism");
-        let mut info = CpuInfo {
-            vendor: @intrinsic("cpu_vendor"),
-            cores: threads / 2,
-            threads: threads,
-            l1_cache: 32 * 1024,
-            l2_cache: 256 * 1024,
-            l3_cache: 8 * 1024 * 1024,
-            ..CpuInfo.default()
-        };
-
-        @cfg(target_arch = "x86_64") {
-            info.has_sse42 = @intrinsic("cpu_feature", "sse4.2");
-            info.has_avx = @intrinsic("cpu_feature", "avx");
-            info.has_avx2 = @intrinsic("cpu_feature", "avx2");
-            info.has_fma = @intrinsic("cpu_feature", "fma");
-            info.has_avx512f = @intrinsic("cpu_feature", "avx512f");
-        }
-
-        @cfg(target_arch = "aarch64") {
-            info.has_neon = true;  // Always available on AArch64
-        }
-
-        self.devices.push((DeviceId.cpu(), DeviceInfo.Cpu(info)));
     }
 
     // Detect Metal devices (macOS/iOS)
@@ -669,9 +680,8 @@ implement DeviceRegistry {
     public fn get_device(&self, id: DeviceId) -> Maybe<&DeviceInfo> {
         let mut i: Int = 0;
         while i < self.devices.len() {
-            if self.devices[i].0 == id {
-                return Some(&self.devices[i].1);
-            }
+            let (entry_id, info) = borrowed_device(&self.devices[i]);
+            if entry_id == id { return Some(info); }
             i = i + 1;
         }
         None
@@ -689,15 +699,7 @@ implement DeviceRegistry {
 
     // Get all GPU devices
     public fn gpus(&self) -> List<(DeviceId, &GpuInfo)> {
-        let mut result: List<(DeviceId, &GpuInfo)> = [];
-        let mut i: Int = 0;
-        while i < self.devices.len() {
-            if self.devices[i].1.is_gpu() {
-                result.push((self.devices[i].0, self.devices[i].1.as_gpu().expect("confirmed GPU entry")));
-            }
-            i = i + 1;
-        }
-        result
+        self.devices.filter_map(gpu_entry)
     }
 
     // Get CPU device info
@@ -720,8 +722,7 @@ implement DeviceRegistry {
             return None;
         }
         while i < self.devices.len() {
-            let entry = &self.devices[i];
-            let info = &entry.1;
+            let (entry_id, info) = borrowed_device(&self.devices[i]);
             let matched = match &selector {
                 DeviceSelector.Best => false,
                 DeviceSelector.ByIndex(index) => i as USize == *index,
@@ -733,7 +734,7 @@ implement DeviceRegistry {
                 },
                 DeviceSelector.Custom(predicate) => predicate(info),
             };
-            if matched { return Some((entry.0, info)); }
+            if matched { return Some((entry_id, info)); }
             i = i + 1;
         }
         None

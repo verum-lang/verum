@@ -848,6 +848,7 @@ fn test_cpu_info_custom_construction() {
         l1_cache: (64 * 1024) as USize,
         l2_cache: (512 * 1024) as USize,
         l3_cache: (16 * 1024 * 1024) as USize,
+        has_sse2: true,
         has_sse42: true,
         has_avx: true,
         has_avx2: true,
@@ -1043,9 +1044,7 @@ fn test_device_info_gpu_name() {
 @test
 fn test_device_info_cpu_memory_bytes() {
     let info = DeviceInfo.Cpu(CpuInfo.default());
-    // Default CPU memory is 8GB
-    let eight_gb = (8 * 1024 * 1024 * 1024) as USize;
-    assert_eq(info.memory_bytes(), eight_gb);
+    assert_eq(info.memory_bytes(), 0 as USize);
 }
 
 @test

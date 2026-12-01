@@ -1,0 +1,25 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: gpu, cpu, device
+module gpu_cpu_discovery;
+mount core.intrinsics.runtime.time.num_cpus;
+mount core.math.gpu.{CpuInfo, DeviceInfo};
+
+fn probe_cpu_discovery() -> Int {
+    let cpu = CpuInfo.detect();
+    if cpu.logical_processors() == 0 || cpu.logical_processors() != num_cpus() as USize {
+        return 0;
+    }
+    let width: USize = if @intrinsic("target_has_feature", "avx512f") { 64 }
+        else if @intrinsic("target_has_feature", "avx2") || @intrinsic("target_has_feature", "avx") { 32 }
+        else if @intrinsic("target_has_feature", "neon") || @intrinsic("target_has_feature", "sse2") || @intrinsic("target_has_feature", "sse4.2") { 16 }
+        else { 8 };
+    if cpu.simd_width() != width { return 0; }
+    if DeviceInfo.Cpu(cpu).memory_bytes() == 0 { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_cpu_discovery() == 1 { 0 } else { 1 }
+}
