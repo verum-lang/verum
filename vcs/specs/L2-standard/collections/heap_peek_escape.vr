@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: collections, heap, borrowing
+module heap_peek_escape;
+
+mount core.collections.heap.BinaryHeap;
+
+fn escape() -> Maybe<&Int> {
+    let mut queue: BinaryHeap<Int> = BinaryHeap.new();
+    queue.push(41);
+    queue.peek()
+}

@@ -103,7 +103,11 @@ implement<T: Ord> BinaryHeap<T> {
     // Get reference to maximum element.
     @inline(always)
     public fn peek(&self) -> Maybe<&T> {
-        self.data.first()
+        if self.data.is_empty() {
+            Maybe.None
+        } else {
+            Maybe.Some(&self.data[0])
+        }
     }
 
     /// Get a mutable reference to the maximum element.

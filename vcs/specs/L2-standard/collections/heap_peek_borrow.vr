@@ -1,0 +1,37 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: collections, heap, borrowing
+module heap_peek_borrow;
+
+mount core.collections.heap.BinaryHeap;
+
+fn maximum(queue: &BinaryHeap<Int>) -> Maybe<&Int> {
+    queue.peek()
+}
+
+fn top_or(queue: &BinaryHeap<Int>, otherwise: Int) -> Int {
+    match maximum(queue) {
+        Maybe.Some(top) => *top,
+        Maybe.None => otherwise,
+    }
+}
+
+fn probe_root() -> Int {
+    let mut queue: BinaryHeap<Int> = BinaryHeap.new();
+    assert_eq(top_or(&queue, -1), -1);
+    queue.push(13);
+    queue.push(37);
+    queue.push(5);
+    assert_eq(top_or(&queue, -1), 37);
+    assert_eq(queue.len(), 3);
+    assert_eq(queue.pop(), Maybe.Some(37));
+    assert_eq(top_or(&queue, -1), 13);
+    1
+}
+
+fn main() -> Int {
+    assert_eq(probe_root(), 1);
+    0
+}
