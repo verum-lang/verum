@@ -554,13 +554,19 @@ enum InferWork<'a> {
     /// (left_ty is on value stack, need to process right operand)
     BinaryOpRight {
         op: BinOp,
+        left: &'a Expr,
         right: &'a Expr,
         span: Span,
     },
 
     /// Compute binary operation final result after both operands are ready
     /// (both left_ty and right_ty are on value stack)
-    BinaryOpResult { op: BinOp, span: Span },
+    BinaryOpResult {
+        op: BinOp,
+        right: &'a Expr,
+        left_origins: Option<List<crate::ty::RecordReceiver>>,
+        span: Span,
+    },
 
     /// Compute unary operation result after operand is ready
     /// (inner_ty is on value stack)

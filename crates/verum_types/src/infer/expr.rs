@@ -4030,18 +4030,14 @@ impl TypeChecker {
                                 // infer_binop (atom probe needs no inference).
                                 self.law_check_bool_eq_conjunction(*op, left, right)?;
                                 // Schedule work in reverse order (LIFO)
-                                // 1. After both operands ready, compute result
-                                work_stack.push(InferWork::BinaryOpResult {
-                                    op: *op,
-                                    span: e.span,
-                                });
-                                // 2. After left ready, process right
+                                // Freeze the left value before evaluating the right operand.
                                 work_stack.push(InferWork::BinaryOpRight {
                                     op: *op,
+                                    left,
                                     right,
                                     span: e.span,
                                 });
-                                // 3. First process left (pushes left_ty to value_stack)
+                                // The left type is needed before checking right-side literal coercions.
                                 work_stack.push(InferWork::SynthExpr(left, PlaceUse::Value));
                             }
                         }
@@ -4089,7 +4085,9 @@ impl TypeChecker {
                     self.check_expr(e, &expected)?;
                 }
 
-                InferWork::BinaryOpRight { op, right, span } => {
+                InferWork::BinaryOpRight { op, left, right, span } => {
+                    let left_origins = value_stack.last().and_then(|ty| self.owned_arithmetic_input(op, left, ty));
+                    work_stack.push(InferWork::BinaryOpResult { op, right, left_origins, span });
                     // Left type is on value_stack, now process right operand
                     // Leave left_ty on stack, it will be used by BinaryOpResult
 
@@ -4157,7 +4155,7 @@ impl TypeChecker {
                     }
                 }
 
-                InferWork::BinaryOpResult { op, span } => {
+                InferWork::BinaryOpResult { op, right, left_origins, span } => {
                     // Both operands ready: value_stack has [... left_ty, right_ty]
                     let right_ty = value_stack.pop().ok_or_else(|| {
                         TypeError::Other("Internal error: value stack underflow (right)".into())
@@ -4168,6 +4166,13 @@ impl TypeChecker {
 
                     // Compute result type
                     let result_ty = self.compute_binop_result(op, &left_ty, &right_ty, span)?;
+                    if self.carries_stored_loan(&result_ty) {
+                        let origins = left_origins.and_then(|left| self.arithmetic_result_origins(
+                            op, right, &left_ty, &right_ty, &result_ty, left, span,
+                        ));
+                        let complete = origins.is_some();
+                        self.record_owned_value_origins(span, origins, complete);
+                    }
                     if self.source_type_registration.checking_callable_evidence && !span.is_empty() {
                         // The body query needs the operands at the operation.
                         // A comparison's Bool result does not establish them.

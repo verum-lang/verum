@@ -952,6 +952,55 @@ impl TypeChecker {
         true
     }
 
+    /// Take a value's loan bounds at its own evaluation point. In particular,
+    /// the right operand may replace storage that supplied the left operand.
+    pub(super) fn owned_arithmetic_input(
+        &mut self, op: verum_ast::BinOp, input: &Expr, ty: &Type,
+    ) -> Option<List<RecordReceiver>> {
+        use verum_ast::BinOp;
+        if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow)
+            || !matches!(ty, Type::Var(var) if self.unifier.is_rigid(*var))
+            || self.deref_adjustments.contains_key(&input.span)
+            || !self.complete_slot_value_origins(input)
+        {
+            return None;
+        }
+        Some(self.aggregate_origins(input, ty))
+    }
+
+    /// The homogeneous by-value protocol member may return any loan already
+    /// carried by either input. The declaration, its Output equation and both
+    /// evaluated values are required before these bounds are exhaustive.
+    pub(super) fn arithmetic_result_origins(
+        &mut self, op: verum_ast::BinOp, right: &Expr, left_ty: &Type, right_ty: &Type,
+        result: &Type, mut origins: List<RecordReceiver>, span: verum_ast::Span,
+    ) -> Option<List<RecordReceiver>> {
+        use crate::protocol::ProtocolBound;
+        use verum_ast::method_dispatch::ReceiverKind;
+        if left_ty != right_ty || left_ty != result { return None; }
+        let right_origins = self.owned_arithmetic_input(op, right, right_ty)?;
+        let mapping = self.operator_protocols.get_binary_protocol(op)?;
+        let name = self.source_operator_in("core.base.protocols", &mapping.protocol);
+        let method = self.protocol_checker.read().get_protocol_definition(&name)?
+            .methods.get(&mapping.method)?.apply_owner(std::slice::from_ref(right_ty), left_ty).ok()?;
+        let scope = method.scope.as_ref()?;
+        let Type::Function { params, contexts, return_type, .. } = &method.ty else { return None; };
+        if method.is_async || scope.requires_unsafe || scope.is_generator || scope.extern_abi.is_some()
+            || scope.is_variadic || method.dispatch?.receiver != ReceiverKind::SelfValue
+            || !method.context_requirements.is_empty() || contexts.as_ref().is_some_and(|c| !c.is_empty())
+            || params.as_slice() != std::slice::from_ref(right_ty)
+            || !(return_type.as_ref() == result || return_type.ordinary_projection().is_some_and(|(owner, member)|
+                owner == left_ty && member == "Output"))
+        { return None; }
+        let application = ProtocolBound::positive(Self::text_to_path(&name), List::from_single(right_ty.clone()));
+        let output = self.abstract_operator_output(left_ty, application, span, crate::TypeError::Other).ok()?;
+        if !self.types_equivalent(&output, result) { return None; }
+        for origin in right_origins {
+            if !origins.contains(&origin) { origins.push(origin); }
+        }
+        Some(origins)
+    }
+
     /// Aggregate fields are evaluated individually, before later fields can
     /// replace the places from which earlier field values were copied.
     pub(super) fn observe_aggregate_result_origins(&mut self, value: &Expr, ty: &Type) {
@@ -1411,7 +1460,7 @@ impl TypeChecker {
         let value = unparen(value);
         match &value.kind {
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::MetaFunction { .. } | ExprKind::Closure { .. }
-            | ExprKind::Index { .. } | ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Record { .. }
+            | ExprKind::Binary { .. } | ExprKind::Index { .. } | ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Record { .. }
             | ExprKind::Try(_) | ExprKind::TryBlock(_)
             | ExprKind::TryRecover { .. } | ExprKind::TryRecoverFinally { .. } =>
                 self.evaluated_value_origins.get(&value.span)?.origins.as_ref(),
