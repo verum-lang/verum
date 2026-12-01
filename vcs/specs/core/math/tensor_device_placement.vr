@@ -1,0 +1,27 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: tensor, device
+module tensor_placement_probe;
+mount core.base.maybe.Maybe;
+mount core.math.tensor.Device;
+mount core.math.gpu.{ComputeDevice, CPUDevice, DeviceId};
+
+fn probe_device_ids() -> Int {
+    if !(Device.from_device_id(DeviceId.cpu()) is Maybe.Some(Device.CPU)) { return 0; }
+    let index = match Device.from_device_id(DeviceId.gpu(17_u16)) {
+        Maybe.Some(Device.GPU(i)) => i,
+        _ => return 0,
+    };
+    if index == 17 && Device.from_device_id(DeviceId.tpu(2_u16)) is Maybe.None { 1 } else { 0 }
+}
+
+fn probe_cpu_context() -> Int {
+    provide ComputeDevice = CPUDevice;
+    if Device.current() is Device.CPU { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_device_ids() == 1 && probe_cpu_context() == 1 { 0 } else { 1 }
+}

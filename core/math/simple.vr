@@ -423,12 +423,12 @@ public fn gpu_available() -> Bool {
 
 // Get the best available device (GPU if available, else CPU)
 public fn device() -> Device {
-    default_device()
+    Device.from_device_id(default_device()).expect("unsupported tensor computation device")
 }
 
 // Move tensor to the best available device
 public fn to_device(a: &SimpleTensor) -> SimpleTensor {
-    a.to(default_device())
+    a.to(device())
 }
 
 // =============================================================================
