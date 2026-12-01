@@ -41,6 +41,8 @@
 )
 module core.intrinsics.lowlevel.aarch64;
 
+mount core.intrinsics.lowlevel.CpuCapabilities;
+
 mount core.simd.{Vec, Vec4f, Vec4i, Vec2l, Vec16b, Vec8s};
 
 // =============================================================================
@@ -70,6 +72,23 @@ public type Aarch64CpuFeatures is {
 
 /// Alias for convenience - matches x86_64 naming convention.
 public type CpuFeatures is Aarch64CpuFeatures;
+
+implement Aarch64CpuFeatures {
+    public(super) pure fn portable_capabilities(&self) -> CpuCapabilities {
+        CpuCapabilities {
+            has_128bit_simd: self.has_neon,
+            has_256bit_simd: self.has_sve && self.sve_width >= 256,
+            has_512bit_simd: self.has_sve && self.sve_width >= 512,
+            has_fma: true,  // Always present on aarch64
+            has_aes: self.has_aes,
+            has_sha: self.has_sha256,
+            has_crc32: self.has_crc32,
+            has_popcnt: true,  // Always present on aarch64
+            has_lzcnt: true,   // Always present on aarch64
+            has_atomic_16b: self.has_lse,
+        }
+    }
+}
 
 /// Detect CPU features at runtime.
 @inline(never)
