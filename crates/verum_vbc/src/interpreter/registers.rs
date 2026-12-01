@@ -303,6 +303,12 @@ impl RegisterFile {
         self.registers[idx]
     }
 
+    /// Address a live slot for one VM instruction. A register-file resize
+    /// invalidates the address, so it must never leave the dispatch operation.
+    pub(crate) fn live_slot_mut(&mut self, index: u32) -> Option<&mut Value> {
+        self.registers[..self.top].get_mut(index as usize)
+    }
+
     /// Sets a register value by absolute index (no base offset).
     ///
     /// Used for mutable reference write-through where the absolute register

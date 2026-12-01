@@ -60,7 +60,7 @@ impl ProjectionEncoding {
         }
     }
 
-    fn width(self) -> usize {
+    pub(crate) fn width(self) -> usize {
         match self {
             Self::Value => std::mem::size_of::<Value>(),
             Self::Byte => 1,
@@ -738,10 +738,11 @@ impl Heap {
         Ok(true)
     }
 
-    /// Resolve an initialized, readable and writable element before an exchange.
-    pub(crate) fn mutable_projection_storage(
+    /// Resolve the storage and capabilities of a live element for one operation.
+    pub(crate) fn projection_storage(
         &self,
         reference: Value,
+        mut required: u16,
     ) -> InterpreterResult<Option<(*mut u8, ProjectionEncoding)>> {
         let Some(id) = reference.projection_id() else {
             return Ok(None);
@@ -751,8 +752,7 @@ impl Heap {
             return Err(invalid("a sequence view is not an element slot"));
         };
         let slot = self.resolve_slot(target)?;
-        let mut required = Capabilities::READ | Capabilities::WRITE;
-        if target.container.is_some() {
+        if required & Capabilities::WRITE != 0 && target.container.is_some() {
             required |= Capabilities::EXCLUSIVE;
         }
         require(slot.capabilities(), required)?;

@@ -13,7 +13,7 @@ use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::bytecode_io::*;
 use crate::types::TypeId;
-use crate::value::Value;
+use crate::value::{Capabilities, Value};
 
 // ============================================================================
 // Syscall (0xE0)
@@ -99,16 +99,8 @@ pub(in super::super) fn handle_atomic_load(
     let ordering = read_u8(state)?;
     let size = read_u8(state)?;
 
-    // Accept both Pointer-tagged and Int-tagged values as raw addresses
-    // — StructFieldAddr (#37) returns Pointer-tagged via Value::from_ptr
-    // for true heap addresses; legacy callers may pass an Int. Same
-    // pattern as DerefRaw / DerefMutRaw.
-    let val = state.get_reg(ptr_reg);
-    let ptr = if val.is_ptr() {
-        val.as_ptr::<u8>() as usize
-    } else {
-        val.as_i64() as usize
-    };
+    let reference = state.get_reg(ptr_reg);
+    let (ptr, storage) = atomic_cell(state, reference, size, Capabilities::READ)?;
 
     use std::sync::atomic::Ordering;
     let ord = match ordering {
@@ -118,32 +110,29 @@ pub(in super::super) fn handle_atomic_load(
         _ => Ordering::SeqCst,
     };
 
-    let value = if ptr == 0 || ptr < 0x1000 || (size > 1 && !ptr.is_multiple_of(size as usize)) {
-        0i64
-    } else {
-        unsafe {
-            match size {
-                1 => {
-                    let atomic = &*(ptr as *const std::sync::atomic::AtomicU8);
-                    atomic.load(ord) as i64
-                }
-                2 => {
-                    let atomic = &*(ptr as *const std::sync::atomic::AtomicU16);
-                    atomic.load(ord) as i64
-                }
-                4 => {
-                    let atomic = &*(ptr as *const std::sync::atomic::AtomicU32);
-                    atomic.load(ord) as i64
-                }
-                8 => {
-                    let atomic = &*(ptr as *const std::sync::atomic::AtomicU64);
-                    AtomicWordStorage::at(state, ptr).decode(atomic.load(ord))?
-                }
-                _ => {
-                    return Err(InterpreterError::InvalidOperand {
-                        message: format!("invalid atomic size: {}", size),
-                    });
-                }
+    // SAFETY: atomic_cell checked the carrier, access, size and alignment.
+    let value = unsafe {
+        match size {
+            1 => {
+                let atomic = &*(ptr as *const std::sync::atomic::AtomicU8);
+                atomic.load(ord) as i64
+            }
+            2 => {
+                let atomic = &*(ptr as *const std::sync::atomic::AtomicU16);
+                atomic.load(ord) as i64
+            }
+            4 => {
+                let atomic = &*(ptr as *const std::sync::atomic::AtomicU32);
+                atomic.load(ord) as i64
+            }
+            8 => {
+                let atomic = &*(ptr as *const std::sync::atomic::AtomicU64);
+                storage.decode(atomic.load(ord))?
+            }
+            _ => {
+                return Err(InterpreterError::InvalidOperand {
+                    message: format!("invalid atomic size: {}", size),
+                });
             }
         }
     };
@@ -172,13 +161,15 @@ impl AtomicWordStorage {
     fn decode(self, bits: u64) -> InterpreterResult<i64> {
         match self {
             Self::MachineWord => Ok(bits as i64),
-            Self::ValueField => Value::from_bits(bits).try_as_i64().ok_or(
-                InterpreterError::TypeMismatch {
-                    expected: "64-bit integer",
-                    got: "non-integer record field",
-                    operation: "atomic word access",
-                },
-            ),
+            Self::ValueField => {
+                Value::from_bits(bits)
+                    .try_as_i64()
+                    .ok_or(InterpreterError::TypeMismatch {
+                        expected: "64-bit integer",
+                        got: "non-integer record field",
+                        operation: "atomic word access",
+                    })
+            }
         }
     }
 
@@ -198,6 +189,116 @@ impl AtomicWordStorage {
     }
 }
 
+/// Resolve the VBC pointer carrier before selecting an atomic representation.
+/// A projection ticket names a live VM slot. Only raw addresses already
+/// identify native storage. The returned pointer is used by this instruction
+/// before allocating, invoking a callback, or changing the register file.
+fn atomic_cell(
+    state: &mut InterpreterState,
+    reference: Value,
+    size: u8,
+    required: u16,
+) -> InterpreterResult<(usize, AtomicWordStorage)> {
+    use super::cbgr_helpers::{live_register_slot, require_reference_capability};
+    use crate::interpreter::heap::ProjectionEncoding;
+
+    if !matches!(size, 1 | 2 | 4 | 8) {
+        return Err(InterpreterError::InvalidOperand {
+            message: format!("invalid atomic size: {size}"),
+        });
+    }
+    let (address, storage) =
+        if let Some((pointer, encoding)) = state.heap.projection_storage(reference, required)? {
+            let storage = match encoding {
+                ProjectionEncoding::Value => AtomicWordStorage::ValueField,
+                _ if encoding.width() == usize::from(size)
+                    && encoding.packed_type().is_some_and(|id| id.is_integer()) =>
+                {
+                    AtomicWordStorage::MachineWord
+                }
+                _ => {
+                    return Err(InterpreterError::InvalidOperand {
+                        message: "atomic width or type does not match the projected element".into(),
+                    });
+                }
+            };
+            (pointer as usize, storage)
+        } else if let Some(index) = live_register_slot(state, reference)? {
+            require_reference_capability(state, reference, required)?;
+            let slot = state
+                .registers
+                .live_slot_mut(index)
+                .ok_or(InterpreterError::NullPointer)?;
+            (
+                std::ptr::from_mut(slot) as usize,
+                AtomicWordStorage::ValueField,
+            )
+        } else if reference.is_thin_ref() {
+            let snapshot = state.heap.thin_ref(reference)?;
+            let address = snapshot.ptr as usize;
+            let actual = super::cbgr_helpers::bridge_reference_capabilities(state, snapshot)?;
+            if actual.0 & required != required {
+                return Err(InterpreterError::CapabilityDenied {
+                    required: u64::from(required),
+                    actual: u64::from(actual.0),
+                });
+            }
+            if super::cbgr::bridge_extent_room(state, address)
+                .is_none_or(|room| room < usize::from(size))
+            {
+                return Err(InterpreterError::InvalidOperand {
+                    message: "atomic access exceeds its live allocation".into(),
+                });
+            }
+            (address, AtomicWordStorage::MachineWord)
+        } else {
+            let address = if reference.is_regular_ptr() {
+                reference.as_ptr::<u8>() as usize
+            } else if reference.is_nil() {
+                return Err(InterpreterError::NullPointer);
+            } else {
+                reference
+                    .try_as_i64()
+                    .ok_or(InterpreterError::TypeMismatch {
+                        expected: "atomic cell address",
+                        got: "non-address",
+                        operation: "atomic access",
+                    })? as usize
+            };
+            (address, AtomicWordStorage::at(state, address))
+        };
+    if address < 0x1000 {
+        return Err(InterpreterError::NullPointer);
+    }
+    if !address.is_multiple_of(usize::from(size)) {
+        return Err(InterpreterError::InvalidOperand {
+            message: format!("misaligned atomic access: ptr=0x{address:x}, size={size}"),
+        });
+    }
+    if matches!(storage, AtomicWordStorage::ValueField) && size < 8 {
+        // Narrow integer cells use their numeric payload. The remaining bytes
+        // carry the immutable inline-integer tag. Read only the disjoint tag.
+        let tag_offset = if cfg!(target_endian = "little") { 6 } else { 0 };
+        // SAFETY: the managed slot owns a complete aligned Value, and its
+        // type tag is disjoint from every supported narrow atomic operation.
+        let tag = unsafe { *((address + tag_offset) as *const u16) };
+        if tag != (Value::from_i64(0).bits() >> 48) as u16 {
+            return Err(InterpreterError::TypeMismatch {
+                expected: "narrow inline integer",
+                got: "non-integer slot",
+                operation: "atomic access",
+            });
+        }
+        let offset = if cfg!(target_endian = "little") {
+            0
+        } else {
+            8 - usize::from(size)
+        };
+        return Ok((address + offset, storage));
+    }
+    Ok((address, storage))
+}
+
 /// AtomicStore (0xE4)
 pub(in super::super) fn handle_atomic_store(
     state: &mut InterpreterState,
@@ -207,25 +308,11 @@ pub(in super::super) fn handle_atomic_store(
     let ordering = read_u8(state)?;
     let size = read_u8(state)?;
 
-    // Same pointer-extraction pattern as handle_atomic_load (#37).
-    let ptr_val = state.get_reg(ptr_reg);
-    let ptr = if ptr_val.is_ptr() {
-        ptr_val.as_ptr::<u8>() as usize
-    } else {
-        ptr_val.as_i64() as usize
-    };
+    let reference = state.get_reg(ptr_reg);
     let operand = state.get_reg(val_reg);
     let val = operand.as_i64();
 
-    if ptr == 0 || ptr < 0x1000 {
-        return Err(InterpreterError::NullPointer);
-    }
-
-    if size > 1 && !ptr.is_multiple_of(size as usize) {
-        return Err(InterpreterError::InvalidOperand {
-            message: format!("misaligned atomic store: ptr=0x{:x}, size={}", ptr, size),
-        });
-    }
+    let (ptr, storage) = atomic_cell(state, reference, size, Capabilities::WRITE)?;
 
     use std::sync::atomic::Ordering;
     let ord = match ordering {
@@ -235,6 +322,7 @@ pub(in super::super) fn handle_atomic_store(
         _ => Ordering::SeqCst,
     };
 
+    // SAFETY: atomic_cell resolved a live cell of the requested width.
     unsafe {
         match size {
             1 => {
@@ -251,7 +339,7 @@ pub(in super::super) fn handle_atomic_store(
             }
             8 => {
                 let atomic = &*(ptr as *const std::sync::atomic::AtomicU64);
-                atomic.store(AtomicWordStorage::at(state, ptr).encode_operand(operand, val), ord);
+                atomic.store(storage.encode_operand(operand, val), ord);
             }
             _ => {
                 return Err(InterpreterError::InvalidOperand {
@@ -275,26 +363,12 @@ pub(in super::super) fn handle_atomic_cas(
     let ordering = read_u8(state)?;
     let size = read_u8(state)?;
 
-    // Same pointer-extraction pattern as handle_atomic_load (#37).
-    let ptr_val = state.get_reg(ptr_reg);
-    let ptr = if ptr_val.is_ptr() {
-        ptr_val.as_ptr::<u8>() as usize
-    } else {
-        ptr_val.as_i64() as usize
-    };
+    let reference = state.get_reg(ptr_reg);
     let expected = state.get_reg(expected_reg).as_i64();
     let desired_value = state.get_reg(desired_reg);
     let desired = desired_value.as_i64();
 
-    if ptr == 0 || ptr < 0x1000 {
-        return Err(InterpreterError::NullPointer);
-    }
-
-    if size > 1 && !ptr.is_multiple_of(size as usize) {
-        return Err(InterpreterError::InvalidOperand {
-            message: format!("misaligned atomic CAS: ptr=0x{:x}, size={}", ptr, size),
-        });
-    }
+    let (ptr, storage) = atomic_cell(state, reference, size, Capabilities::READ | Capabilities::WRITE)?;
 
     use std::sync::atomic::Ordering;
     let (success_ord, failure_ord) = match ordering {
@@ -306,6 +380,7 @@ pub(in super::super) fn handle_atomic_cas(
         _ => (Ordering::SeqCst, Ordering::SeqCst),
     };
 
+    // SAFETY: atomic_cell resolved a live cell of the requested width.
     let (old_value, success) = unsafe {
         match size {
             1 => {
@@ -348,7 +423,6 @@ pub(in super::super) fn handle_atomic_cas(
                 // Equal wide integers can have distinct Value encodings.
                 // Compare their complete values, then swap the observed bits.
                 let atomic = &*(ptr as *const std::sync::atomic::AtomicU64);
-                let storage = AtomicWordStorage::at(state, ptr);
                 let replacement = storage.encode_operand(desired_value, desired);
                 let mut raw = atomic.load(failure_ord);
                 loop {
@@ -427,26 +501,12 @@ pub(in super::super) fn handle_atomic_rmw(
         message: format!("invalid atomic RMW op: {}", op_byte),
     })?;
 
-    // Same dual pointer extraction as the sibling atomic handlers:
-    // `StructFieldAddr` yields a Pointer-tagged value, older callers an Int.
-    let ptr_val = state.get_reg(ptr_reg);
-    let ptr = if ptr_val.is_ptr() {
-        ptr_val.as_ptr::<u8>() as usize
-    } else {
-        ptr_val.as_i64() as usize
-    };
+    let reference = state.get_reg(ptr_reg);
     // BOXED-INT-OPERAND-SWEEP-1: the operand comes from user
     // expressions (`val as UInt64`) which may arrive boxed.
     let operand = state.get_reg(val_reg).as_integer_compatible();
 
-    if ptr == 0 || ptr < 0x1000 {
-        return Err(InterpreterError::NullPointer);
-    }
-    if size > 1 && !ptr.is_multiple_of(size as usize) {
-        return Err(InterpreterError::InvalidOperand {
-            message: format!("misaligned atomic RMW: ptr=0x{:x}, size={}", ptr, size),
-        });
-    }
+    let (ptr, storage) = atomic_cell(state, reference, size, Capabilities::READ | Capabilities::WRITE)?;
 
     // SAFETY: `ptr` is non-null, above the reserved low page and
     // aligned for `size`; the caller owns a live atomic cell of that
@@ -495,7 +555,6 @@ pub(in super::super) fn handle_atomic_rmw(
             }
             8 => {
                 let a = &*(ptr as *const std::sync::atomic::AtomicU64);
-                let storage = AtomicWordStorage::at(state, ptr);
                 let mut raw = a.load(Ordering::SeqCst);
                 loop {
                     let current = storage.decode(raw)?;

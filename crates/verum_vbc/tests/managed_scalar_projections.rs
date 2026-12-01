@@ -85,6 +85,27 @@ fn fixture() -> Interpreter {
     function(&mut module, "value", &[I::Deref { dst: Reg(1), ref_reg: Reg(0) }, I::Ret { value: Reg(1) }]);
 
     for width in [1, 2, 4, 8] {
+        function(&mut module, &format!("atomic_load{width}"), &[
+            I::AtomicLoad { dst: Reg(4), ptr: Reg(0), ordering: 1, size: width },
+            I::Ret { value: Reg(4) },
+        ]);
+        function(&mut module, &format!("atomic_store{width}"), &[
+            I::AtomicStore { ptr: Reg(0), val: Reg(1), ordering: 2, size: width }, I::RetV,
+        ]);
+        function(&mut module, &format!("atomic_cas{width}"), &[
+            I::AtomicCas { dst: Reg(4), ptr: Reg(0), expected: Reg(1), desired: Reg(2), ordering: 3, size: width },
+            I::Ret { value: Reg(4) },
+        ]);
+        function(&mut module, &format!("atomic_add{width}"), &[
+            verum_vbc::instruction::AtomicRmwOp::Add.encode(Reg(4), Reg(0), Reg(1), width),
+            I::Ret { value: Reg(4) },
+        ]);
+        function(&mut module, &format!("atomic_register{width}"), &[
+            I::RefMut { dst: Reg(2), src: Reg(0) },
+            verum_vbc::instruction::AtomicRmwOp::Add.encode(Reg(4), Reg(2), Reg(1), width),
+            I::Ret { value: Reg(0) },
+        ]);
+
         function(
             &mut module,
             &format!("read{width}"),
@@ -551,4 +572,59 @@ fn record_projections_validate_both_registers_and_the_name_namespace() {
         function(&mut module, "invalid", &[cbgr(op, &operands), I::RetV]);
         assert!(validate_field_program(&module).is_err(), "{op:?} {operands:?}");
     }
+}
+
+#[test]
+fn atomic_instructions_address_the_issued_numeric_slot() {
+    for (width, number) in [(1, 0x7d), (2, 0x8001), (4, 0xfc00_0001), (8, i64::MIN + 23)] {
+        let mut vm = fixture();
+        let initial = Value::from_i64(number);
+        let one = Value::from_i64(1);
+        let (owner, projection) = field(&mut vm, initial);
+        let readonly = call(&mut vm, "readonly", &[projection]).unwrap();
+        let writeonly = call(&mut vm, "writeonly", &[projection]).unwrap();
+        let load = format!("atomic_load{width}");
+        let store = format!("atomic_store{width}");
+        let cas = format!("atomic_cas{width}");
+        let add = format!("atomic_add{width}");
+
+        assert_eq!(call(&mut vm, &load, &[readonly]).unwrap().as_i64(), number);
+        denied(call(&mut vm, &load, &[writeonly]), Capabilities::READ);
+        denied(call(&mut vm, &store, &[readonly, one]), Capabilities::WRITE);
+        denied(call(&mut vm, &cas, &[writeonly, initial, one]), Capabilities::READ);
+        denied(call(&mut vm, &add, &[readonly, one]), Capabilities::WRITE);
+        assert_slots(&owner, initial);
+
+        assert_eq!(call(&mut vm, &add, &[projection, one]).unwrap().as_i64(), number);
+        let incremented = Value::from_i64(number + 1);
+        call(&mut vm, &cas, &[projection, initial, one]).unwrap();
+        assert_eq!(call(&mut vm, &load, &[readonly]).unwrap().as_i64(), number + 1);
+        call(&mut vm, &cas, &[projection, incremented, one]).unwrap();
+        assert_slots(&owner, one);
+        call(&mut vm, &store, &[writeonly, Value::from_i64(73)]).unwrap();
+        assert_slots(&owner, Value::from_i64(73));
+        assert_eq!(call(&mut vm, &format!("atomic_register{width}"), &[initial, one]).unwrap().as_i64(), number + 1);
+
+        // SAFETY: all further operations use only the saved checked reference.
+        unsafe { vm.state.heap.free(owner) };
+        stale(call(&mut vm, &load, &[projection]));
+        stale(call(&mut vm, &store, &[projection, one]));
+    }
+}
+
+#[test]
+fn packed_atomic_element_preserves_bounds_and_permissions() {
+    let mut vm = fixture();
+    let (_owner, backing, span, element) = packed(&mut vm);
+    let readonly = call(&mut vm, "readonly", &[element]).unwrap();
+    let one = Value::from_i64(1);
+    let writable = call(&mut vm, "mutable_element", &[span, one]).unwrap();
+    assert_eq!(call(&mut vm, "atomic_load1", &[readonly]).unwrap().as_i64(), 254);
+    denied(call(&mut vm, "atomic_add1", &[readonly, one]), Capabilities::WRITE);
+    invalid(call(&mut vm, "atomic_load2", &[writable]));
+    invalid(call(&mut vm, "atomic_store1", &[span, one]));
+    assert_eq!(call(&mut vm, "atomic_add1", &[writable, one]).unwrap().as_i64(), 254);
+    assert_bytes(&backing, 255);
+    let null = call(&mut vm, "atomic_load4", &[Value::nil()]);
+    assert!(matches!(null, Err(InterpreterError::NullPointer | InterpreterError::NullPointerAt { .. })), "{null:?}");
 }
