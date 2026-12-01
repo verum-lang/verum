@@ -42,7 +42,7 @@ pub(crate) struct SourceTypeRegistration {
     /// callable runs under its own declaration and closure identity.
     pub(super) unsafe_function_body: Option<Option<crate::aliasing::RefId>>,
     pub active_impl_bounds: verum_common::Set<(Text, Text)>,
-    pub(super) loading_owner_candidates: verum_common::Set<(Text, Option<super::implementation_sources::StructuralProtocolHead>)>,
+    pub(super) loading_owner_candidates: verum_common::Set<(Text, super::implementation_sources::ProtocolOwnerSelection)>,
     /// Public sequence methods imported by each source scope. Store the
     /// actual receiver pattern so a method on [Int] cannot apply to [Bool].
     pub(super) structural_methods: Map<Text, Vec<super::implementation_sources::ImportedStructuralMethod>>,

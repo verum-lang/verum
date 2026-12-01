@@ -4276,6 +4276,14 @@ impl TypeChecker {
                                 self.publish_context_protocol_binding(
                                     &type_decl, &declaration_key, register_name.into(),
                                 );
+                                if source_module_path != *resolved_module_path
+                                    && matches!(type_decl.body, verum_ast::TypeDeclBody::Protocol(_))
+                                {
+                                    self.load_protocol_owner_candidates(
+                                        &declaration_key,
+                                        super::implementation_sources::ProtocolOwnerSelection::ImportedProtocol,
+                                    )?;
+                                }
                                 if import_span.is_none()
                                     && let Some(binding) = self.glob_import_provenance.get_mut(register_name)
                                     && binding.module_path == *resolved_module_path
@@ -5179,7 +5187,7 @@ impl TypeChecker {
 
     /// Compare the declaring identity without elaborating an unrelated body
     /// or importing any of its methods into the consumer.
-    fn source_path_declares(&self, path: &verum_ast::Path, owner: &str, name: &str) -> bool {
+    pub(super) fn source_path_declares(&self, path: &verum_ast::Path, owner: &str, name: &str) -> bool {
         let declaration = if let Some(ident) = path.as_ident() {
             self.declaring_source_type_declaration(ident.as_str())
         } else {

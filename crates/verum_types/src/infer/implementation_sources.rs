@@ -26,6 +26,14 @@ pub(super) enum StructuralProtocolHead {
     Slice,
 }
 
+/// A named mount brings the selected protocol's own implementation headers
+/// into scope. A proof query only needs candidates for its receiver shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ProtocolOwnerSelection {
+    ImportedProtocol,
+    Obligation(Option<StructuralProtocolHead>),
+}
+
 impl StructuralProtocolHead {
     pub(super) fn of(receiver: &Type) -> Option<Self> {
         match receiver {
@@ -160,13 +168,13 @@ impl TypeChecker {
     /// A protocol can own implementations for receivers with no declaring
     /// module of their own. Admit relevant headers in the protocol's scope.
     pub(super) fn load_protocol_owner_candidates(
-        &mut self, protocol: &Text, structural: Option<StructuralProtocolHead>,
+        &mut self, protocol: &Text, selection: ProtocolOwnerSelection,
     ) -> Result<()> {
         use verum_ast::{ItemKind, decl::ImplKind};
-        let Some((owner, _)) = protocol.rsplit_once('.') else { return Ok(()) };
-        if structural.is_none() && self.blanket_impls_registered_modules.contains(owner) { return Ok(()); }
+        let Some((owner, name)) = protocol.rsplit_once('.') else { return Ok(()) };
+        if !matches!(selection, ProtocolOwnerSelection::Obligation(Some(_))) && self.blanket_impls_registered_modules.contains(owner) { return Ok(()); }
         let Some(module) = self.module_registry.read().get_by_path(owner) else { return Ok(()) };
-        let key = (protocol.clone(), structural);
+        let key = (protocol.clone(), selection);
         if !self.source_type_registration.loading_owner_candidates.insert(key.clone()) { return Ok(()); }
         let result = self.with_implementation_owner(owner, |checker| {
             for item in &module.ast.items {
@@ -175,14 +183,20 @@ impl TypeChecker {
                 if !checker.cfg_evaluator.should_include_item(item) {
                     continue;
                 }
-                if !checker.is_blanket_impl_for_type(for_type, &declaration.generics)
-                    && !structural.is_some_and(|head| head.matches_source(for_type)) {
-                    continue;
+                match selection {
+                    ProtocolOwnerSelection::ImportedProtocol => {
+                        if !checker.source_path_declares(path, owner, name) { continue; }
+                    }
+                    ProtocolOwnerSelection::Obligation(structural) => {
+                        if !checker.is_blanket_impl_for_type(for_type, &declaration.generics)
+                            && !structural.is_some_and(|head| head.matches_source(for_type)) {
+                            continue;
+                        }
+                        let selected = checker.resolve_protocol_reference(path)?;
+                        if checker.path_to_string(&selected) != *protocol { continue; }
+                    }
                 }
-                let selected = checker.resolve_protocol_reference(path)?;
-                if checker.path_to_string(&selected) == *protocol {
-                    checker.register_blanket_impl_from_ast(declaration)?;
-                }
+                checker.register_blanket_impl_from_ast(declaration)?;
             }
             Ok(())
         });
