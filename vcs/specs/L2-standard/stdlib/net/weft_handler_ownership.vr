@@ -1,7 +1,7 @@
 // @test: typecheck-pass
 // @level: L2
 // @tier: 0
-// @description: Plain and TLS connections can share a handler with no Clone bound.
+// @description: HTTP/1, TLS and cleartext HTTP/2 can share a handler with no Clone bound.
 module core.weft_handler_ownership;
 
 mount core.async.cancellation.CancellationToken;
@@ -9,7 +9,8 @@ mount core.base.memory.Shared;
 mount core.net.tls.TlsConfig;
 mount core.net.weft.connection.ConnectionConfig;
 mount core.net.weft.handler.Handler;
-mount core.net.weft.listener.PlainHttp1Runner;
+mount core.net.weft.http2.Http2Limits;
+mount core.net.weft.listener.{PlainHttp1Runner, Server};
 mount core.net.weft.tls.TlsHttp1Runner;
 mount core.sync.{Send, Sync};
 mount core.sync.atomic.AtomicBool;
@@ -24,4 +25,10 @@ fn encrypted<H: Handler + Send + Sync + 'static>(
     app: Shared<H>, token: CancellationToken, draining: Shared<AtomicBool>, config: ConnectionConfig, tls: TlsConfig,
 ) -> TlsHttp1Runner<H> {
     TlsHttp1Runner.new(app, token, draining, config, tls)
+}
+
+async fn cleartext_http2<H: Handler + Send + Sync + 'static>(
+    server: Server<H>, limits: Http2Limits,
+) -> Result<(), Text> {
+    server.serve_h2c(limits).await
 }

@@ -69,20 +69,20 @@ module core.net.weft.http2;
 mount core.collections.list.{List};
 mount core.collections.map.{Map};
 mount core.net.addr.{SocketAddr};
-mount core.net.tcp.{TcpStream};
+mount core.net.tcp.{TcpListener, TcpStream};
 mount core.net.http.{Method, StatusCode, Version, Headers, Response};
 mount core.async.cancellation.{CancellationToken};
 mount core.sync.atomic.{AtomicBool, AtomicInt, MemoryOrdering};
 mount core.time.{Instant, SystemTime};
 mount core.net.http2.{
     PREFACE, FrameHeader, FrameType, FrameFlags, Http2Frame as Frame,
-    Settings, SettingId, ErrorCode, Http2Error,
+    Settings, SettingId, ErrorCode, Http2Error, connection_error,
     HpackEncoder, HpackDecoder, HeaderField,
     FRAME_HEADER_SIZE, MAX_FRAME_SIZE_INITIAL,
 };
 mount core.net.weft.handler.{WeftRequest, Handler};
 mount core.net.weft.error.{WeftError, IntoResponse};
-mount core.net.weft.listener.{ConnectionRunner, Server, accept_loop};
+mount core.net.weft.listener.{ConnectionRunner, ListenerConfig, accept_connections};
 mount core.net.weft.connection.{ConnectionConfig};
 
 // =============================================================================
@@ -354,6 +354,10 @@ public type Http2cRunner<H> is {
     limits: Http2Limits,
 };
 
+// The handler and drain state are shared. Each connection owns its protocol limits.
+implement<H: Send + Sync> Send for Http2cRunner<H> {}
+implement<H: Send + Sync> Sync for Http2cRunner<H> {}
+
 implement<H: Handler + Send + Sync + 'static> Http2cRunner<H> {
     public fn new(
         app: Heap<H>,
@@ -365,7 +369,7 @@ implement<H: Handler + Send + Sync + 'static> Http2cRunner<H> {
         Http2cRunner.from_shared(Shared.new(app.into_inner()), token, draining, connection_cfg, limits)
     }
 
-    fn from_shared(
+    public(in core.net.weft) fn from_shared(
         app: Shared<H>,
         token: CancellationToken,
         draining: Shared<AtomicBool>,
@@ -379,6 +383,10 @@ implement<H: Handler + Send + Sync + 'static> Http2cRunner<H> {
             connection_cfg: connection_cfg,
             limits: limits,
         }
+    }
+
+    public(in core.net.weft) async fn serve(self, listener: TcpListener, config: &ListenerConfig) -> Result<(), Text> {
+        accept_connections(listener, config, &self.token, self.draining.get(), &self).await
     }
 }
 
@@ -445,15 +453,7 @@ pub async fn run_h2_session<H: Handler>(
     // -------------------------------------------------------------------------
     // 2. Send server SETTINGS (bounded defaults per §6.16).
     // -------------------------------------------------------------------------
-    let settings_frame = build_server_settings(limits);
-    // Post-#316: emit bytes straight into the transport-typed buffer.
-    let mut out: List<Byte> = List.new();
-    core.net.http2.encode_frame(&settings_frame, &mut out);
-    match stream.write_async(&out).await {
-        Result.Err(_) => return Result.Err(
-            Http2Error.IoFailure("write server SETTINGS".into())),
-        Result.Ok(_) => {}
-    }
+    write_frame(&mut stream, build_server_settings(limits), "write server SETTINGS").await?;
 
     // -------------------------------------------------------------------------
     // 3. Frame loop.
@@ -486,7 +486,7 @@ pub async fn run_h2_session<H: Handler>(
                             &mut stream, 0,
                             ErrorCode.new(ErrorCode.ENHANCE_YOUR_CALM),
                         ).await;
-                        return Result.Err(Http2Error.ExcessiveRstStream);
+                        return Result.Err(connection_error(ErrorCode.ENHANCE_YOUR_CALM, &"reset budget exhausted"));
                     }
                 }
                 return Result.Err(e);
@@ -499,9 +499,7 @@ pub async fn run_h2_session<H: Handler>(
                 if !ack {
                     // Auto-PONG.
                     let pong = Frame.PingFrame { ack: true, opaque_data: opaque_data };
-                    let mut buf: List<Byte> = List.new();
-                    core.net.http2.encode_frame(&pong, &mut buf);
-                    let _ = stream.write_async(&buf).await;
+                    write_frame(&mut stream, pong, "write PING acknowledgement").await?;
                 }
             }
             Frame.SettingsFrame { ack, params } => {
@@ -509,9 +507,7 @@ pub async fn run_h2_session<H: Handler>(
                     // ACK client's settings; we don't change behaviour
                     // based on them in phase-3 (fixed defaults).
                     let ack_frame = Frame.SettingsFrame { ack: true, params: List.new() };
-                    let mut buf: List<Byte> = List.new();
-                    core.net.http2.encode_frame(&ack_frame, &mut buf);
-                    let _ = stream.write_async(&buf).await;
+                    write_frame(&mut stream, ack_frame, "write SETTINGS acknowledgement").await?;
                 }
             }
             Frame.GoAwayFrame { .. } => {
@@ -529,7 +525,7 @@ pub async fn run_h2_session<H: Handler>(
                         &mut stream, 0,
                         ErrorCode.new(ErrorCode.ENHANCE_YOUR_CALM),
                     ).await;
-                    return Result.Err(Http2Error.ExcessiveRstStream);
+                    return Result.Err(connection_error(ErrorCode.ENHANCE_YOUR_CALM, &"reset budget exhausted"));
                 }
             }
             Frame.HeadersFrame { .. } | Frame.DataFrame { .. } |
@@ -543,7 +539,7 @@ pub async fn run_h2_session<H: Handler>(
                         &mut stream, 0,
                         ErrorCode.new(ErrorCode.ENHANCE_YOUR_CALM),
                     ).await;
-                    return Result.Err(Http2Error.ExcessiveRstStream);
+                    return Result.Err(connection_error(ErrorCode.ENHANCE_YOUR_CALM, &"reset budget exhausted"));
                 }
                 // Request-handling path. Scaffolding: reply immediately
                 // with 501 Not Implemented until the full HPACK/body
@@ -584,30 +580,14 @@ type StreamSlot is {
 // =============================================================================
 
 async fn read_preface(stream: &mut TcpStream, token: &CancellationToken) -> Bool {
-    // Post-#316: transport hands out `List<Byte>` directly, so we
-    // accumulate bytes and compare against the spec constant without
-    // any mask + cast.
-    let mut buf: List<Byte> = List.with_capacity(24);
-    while buf.len() < 24 {
-        let mut chunk: List<Byte> = List.with_capacity(32);
-        match stream.read_cancellable(&mut chunk, token).await {
-            Result.Err(_) => return false,
-            Result.Ok(Result.Err(_)) => return false,
-            Result.Ok(Result.Ok(n)) => {
-                if n == 0 { return false; }
-                for i in 0..n { buf.push(chunk[i]); }
-            }
-        }
+    let bytes = match read_exact_bytes(stream, PREFACE.len(), token).await {
+        Maybe.Some(value) => value,
+        Maybe.None => return false,
+    };
+    for i in 0..PREFACE.len() {
+        if bytes[i] != PREFACE[i] { return false; }
     }
-    // Compare first 24 bytes with the spec constant.
-    let mut ok = true;
-    for i in 0..24 {
-        if buf[i] != PREFACE[i] {
-            ok = false;
-            break;
-        }
-    }
-    ok
+    true
 }
 
 fn build_server_settings(limits: &Http2Limits) -> Frame {
@@ -619,10 +599,14 @@ fn build_server_settings(limits: &Http2Limits) -> Frame {
     Frame.SettingsFrame { ack: false, params: params }
 }
 
-// Post-#316 follow-up: the byte-typed transport API lets callers
-// emit frames straight via `core.net.http2.encode_frame` (which
-// already targets `List<Byte>`). The previous `encode_frame_to_ints`
-// adaptor (Byte→Int re-pack) is now redundant and has been removed.
+async fn write_frame(stream: &mut TcpStream, frame: Frame, operation: Text) -> Result<(), Http2Error> {
+    let mut bytes: List<Byte> = List.new();
+    frame.encode(&mut bytes)?;
+    match stream.write_all_bytes(bytes.as_slice()).await {
+        Result.Ok(()) => Result.Ok(()),
+        Result.Err(_) => Result.Err(Http2Error.IoFailure(operation)),
+    }
+}
 
 /// CVE-2023-45288 (MadeYouReset) classifier. Returns true for
 /// frame-level protocol violations the server must answer with a
@@ -648,25 +632,23 @@ async fn read_frame(
 ) -> Result<Frame, Http2Error> {
     let hdr_bytes = match read_exact_bytes(stream, FRAME_HEADER_SIZE, token).await {
         Maybe.None => return Result.Err(
-            Http2Error.IoFailure("read frame header".into())),
+            Http2Error.IoFailure("read frame header")),
         Maybe.Some(b) => b,
     };
-    let header = FrameHeader.decode(&hdr_bytes)?;
-    if header.length > limits.max_frame_size {
-        // `FrameSizeExceeded` already exists and CARRIES the two numbers;
-        // `FrameTooLarge` never did — it named a variant the type does not
-        // declare, which made this whole function a panic stub.
+    let header = FrameHeader.decode(hdr_bytes.as_slice())?;
+    let length = header.payload_length();
+    if length > limits.max_frame_size {
         return Result.Err(Http2Error.FrameSizeExceeded {
-            size: header.length,
+            size: length,
             limit: limits.max_frame_size,
         });
     }
-    let payload = match read_exact_bytes(stream, header.length, token).await {
+    let payload = match read_exact_bytes(stream, length, token).await {
         Maybe.None => return Result.Err(
-            Http2Error.IoFailure("read frame payload".into())),
+            Http2Error.IoFailure("read frame payload")),
         Maybe.Some(b) => b,
     };
-    Frame.decode_payload(&header, &payload)
+    Frame.decode_payload(&header, payload.as_slice())
 }
 
 async fn read_exact_bytes(
@@ -716,12 +698,7 @@ async fn send_goaway(
         error_code: error,
         debug_data: List.new(),
     };
-    let mut out: List<Byte> = List.new();
-    core.net.http2.encode_frame(&frame, &mut out);
-    match stream.write_async(&out).await {
-        Result.Err(_) => Result.Err(Http2Error.IoFailure("write GOAWAY".into())),
-        Result.Ok(_)  => Result.Ok(()),
-    }
+    write_frame(stream, frame, "write GOAWAY").await
 }
 
 /// Emit a minimal HEADERS+DATA response with END_STREAM set. Used by
@@ -747,34 +724,5 @@ async fn send_minimal_response(
         end_stream: true,
         end_headers: true,
     };
-    let mut out: List<Byte> = List.new();
-    core.net.http2.encode_frame(&headers_frame, &mut out);
-    match stream.write_async(&out).await {
-        Result.Err(_) => Result.Err(
-            Http2Error.IoFailure("write response HEADERS".into())),
-        Result.Ok(_)  => Result.Ok(()),
-    }
-}
-
-// =============================================================================
-// Server<H>.serve_h2c — h2c variant entry point
-// =============================================================================
-
-implement<H: Handler + Send + Sync + 'static> Server<H> {
-    /// Serve this handler over HTTP/2 cleartext (h2c). No TLS.
-    /// Mostly useful for dev / intranet traffic; public deployments
-    /// should use `.serve_tls(cfg)` with ALPN dispatch (phase 3.5).
-    pub async fn serve_h2c(self, limits: Http2Limits) -> Result<(), Text> {
-        let runner = Http2cRunner.from_shared(
-            self.app.clone(),
-            self.token.clone(),
-            self.draining.clone(),
-            self.config.connection.clone(),
-            limits,
-        );
-        // Destructure to pull the listener out — Server methods that
-        // consume self already live in listener.vr.
-        let Server { listener, config, token, draining, .. } = self;
-        accept_loop(listener, config, token, draining, runner).await
-    }
+    write_frame(stream, headers_frame, "write response HEADERS").await
 }

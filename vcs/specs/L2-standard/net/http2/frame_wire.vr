@@ -1,0 +1,70 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+module http2_frame_wire;
+
+mount core.collections.list.List;
+mount core.net.http2.frame.{FrameHeader, Http2Frame, FrameFlags};
+
+fn round_trip(wire: List<Byte>) -> Bool {
+    let bytes = wire.as_slice();
+    let header = match FrameHeader.decode(bytes) {
+        Result.Ok(value) => value, Result.Err(_) => return false,
+    };
+    let frame = match Http2Frame.decode_payload(&header, &bytes[9..]) {
+        Result.Ok(value) => value, Result.Err(_) => return false,
+    };
+    let mut encoded: List<Byte> = [0xA7_u8];
+    if frame.encode(&mut encoded) is Result.Err(_) { return false; }
+    if encoded.len() != 1 + wire.len() || encoded[0] != 0xA7_u8 { return false; }
+    for i in 0..wire.len() {
+        if encoded[1 + i] != wire[i] { return false; }
+    }
+    true
+}
+
+fn probe_data_and_headers() -> Int {
+    // Padded DATA, then HEADERS with exclusive priority, then its CONTINUATION.
+    if !round_trip([0,0,4,0,9,0,0,0,3, 1,0xF1,8,0]) { return 0; }
+    if !round_trip([0,0,9,1,0x2D,0,0,0,3, 2,0x80,0,0,1,15,0x88,0,0]) { return 0; }
+    if !round_trip([0,0,1,9,4,0,0,0,3, 0x87]) { return 0; }
+    1
+}
+
+fn probe_control_frames() -> Int {
+    if !round_trip([0,0,5,2,0,0,0,0,5, 0,0,0,1,0xFF]) { return 0; }
+    if !round_trip([0,0,4,3,0,0,0,0,5, 0,0,0,8]) { return 0; }
+    if !round_trip([0,0,12,4,0,0,0,0,0, 0,3,0,0,0,100, 0,4,0,1,0,0]) { return 0; }
+    if !round_trip([0,0,0,4,1,0,0,0,0]) { return 0; }
+    if !round_trip([0,0,8,6,1,0,0,0,0, 1,2,3,4,5,6,7,8]) { return 0; }
+    if !round_trip([0,0,10,7,0,0,0,0,0, 0,0,0,5,0,0,0,11,0x70,0x71]) { return 0; }
+    if !round_trip([0,0,4,8,0,0,0,0,0, 0x7F,0xFF,0xFF,0xFF]) { return 0; }
+    1
+}
+
+fn probe_push_and_extension() -> Int {
+    if !round_trip([0,0,7,5,12,0,0,0,1, 1,0,0,0,2,0x82,0]) { return 0; }
+    if !round_trip([0,0,2,0xFE,0xA0,0,0,0,1, 0xCA,0xFE]) { return 0; }
+    1
+}
+
+fn refuses(frame: Http2Frame) -> Bool {
+    let mut dest: List<Byte> = [0xBC_u8];
+    let result = frame.encode(&mut dest);
+    result is Result.Err(_) && dest.len() == 1 && dest[0] == 0xBC_u8
+}
+
+fn probe_invalid_frames_leave_output_intact() -> Int {
+    if !refuses(Http2Frame.SettingsFrame { ack: true, params: [(3_u16, 5_u32)] }) { return 0; }
+    if !refuses(Http2Frame.WindowUpdateFrame { stream_id: 0, window_size_increment: 0 }) { return 0; }
+    if !refuses(Http2Frame.DataFrame { stream_id: 0, data: [], pad_length: 0, end_stream: true }) { return 0; }
+    if !refuses(Http2Frame.UnknownFrame { stream_id: 1, frame_type: 6, flags: FrameFlags.none(), payload: [] }) { return 0; }
+    1
+}
+
+fn main() -> Int {
+    if probe_data_and_headers() == 1 && probe_control_frames() == 1 &&
+       probe_push_and_extension() == 1 && probe_invalid_frames_leave_output_intact() == 1 { 0 } else { 1 }
+}

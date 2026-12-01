@@ -111,6 +111,8 @@ public type FrameHeader is {
 };
 
 implement FrameHeader {
+    public fn payload_length(&self) -> Int { self.length }
+
     public fn encode(&self, out: &mut List<Byte>) {
         // length: 24-bit big-endian
         out.push(((self.length >> 16) & 0xFF) as Byte);
@@ -152,67 +154,67 @@ implement FrameHeader {
 
 public type Http2Frame is
     | DataFrame {
-        stream_id: UInt32,
-        data: List<Byte>,
-        pad_length: UInt8,
-        end_stream: Bool,
+        public stream_id: UInt32,
+        public data: List<Byte>,
+        public pad_length: UInt8,
+        public end_stream: Bool,
     }
     | HeadersFrame {
-        stream_id: UInt32,
-        block_fragment: List<Byte>,
-        pad_length: UInt8,
-        priority: Maybe<PriorityData>,
-        end_stream: Bool,
-        end_headers: Bool,
+        public stream_id: UInt32,
+        public block_fragment: List<Byte>,
+        public pad_length: UInt8,
+        public priority: Maybe<PriorityData>,
+        public end_stream: Bool,
+        public end_headers: Bool,
     }
     | PriorityFrame {
-        stream_id: UInt32,
-        dependency: PriorityData,
+        public stream_id: UInt32,
+        public dependency: PriorityData,
     }
     | RstStreamFrame {
-        stream_id: UInt32,
-        error_code: ErrorCode,
+        public stream_id: UInt32,
+        public error_code: ErrorCode,
     }
     | SettingsFrame {
-        ack: Bool,
-        params: List<(UInt16, UInt32)>,
+        public ack: Bool,
+        public params: List<(UInt16, UInt32)>,
     }
     | PushPromiseFrame {
-        stream_id: UInt32,
-        promised_stream_id: UInt32,
-        block_fragment: List<Byte>,
-        pad_length: UInt8,
-        end_headers: Bool,
+        public stream_id: UInt32,
+        public promised_stream_id: UInt32,
+        public block_fragment: List<Byte>,
+        public pad_length: UInt8,
+        public end_headers: Bool,
     }
     | PingFrame {
-        ack: Bool,
-        opaque_data: [UInt8; 8],
+        public ack: Bool,
+        public opaque_data: [UInt8; 8],
     }
     | GoAwayFrame {
-        last_stream_id: UInt32,
-        error_code: ErrorCode,
-        debug_data: List<Byte>,
+        public last_stream_id: UInt32,
+        public error_code: ErrorCode,
+        public debug_data: List<Byte>,
     }
     | WindowUpdateFrame {
-        stream_id: UInt32,
-        window_size_increment: UInt32,
+        public stream_id: UInt32,
+        public window_size_increment: UInt32,
     }
     | ContinuationFrame {
-        stream_id: UInt32,
-        block_fragment: List<Byte>,
-        end_headers: Bool,
+        public stream_id: UInt32,
+        public block_fragment: List<Byte>,
+        public end_headers: Bool,
     }
     | UnknownFrame {
-        stream_id: UInt32,
-        frame_type: UInt8,
-        flags: FrameFlags,
-        payload: List<Byte>,
+        public stream_id: UInt32,
+        public frame_type: UInt8,
+        public flags: FrameFlags,
+        public payload: List<Byte>,
     };
 
 public type PriorityData is {
-    exclusive: Bool,
-    stream_dependency: UInt32,   // 31-bit
-    weight: UInt8,               // weight + 1 is the real value per §5.3.2
+    public exclusive: Bool,
+    public stream_dependency: UInt32,   // 31-bit
+    public weight: UInt8,               // weight + 1 is the real value per §5.3.2
 }
 
 // =============================================================================
@@ -220,6 +222,98 @@ public type PriorityData is {
 // =============================================================================
 
 implement Http2Frame {
+    /// Append a complete wire frame. Validation precedes the first output byte.
+    public fn encode(&self, out: &mut List<Byte>) -> Result<(), Http2Error> {
+        match self {
+            Http2Frame.DataFrame { stream_id, data, pad_length, end_stream } => {
+                let flags = flag(*end_stream, FrameFlags.END_STREAM) | flag(*pad_length != 0, FrameFlags.PADDED);
+                begin_frame(out, FrameType.Data, flags, *stream_id, data.len() + padding_size(*pad_length))?;
+                write_pad_length(out, *pad_length);
+                out.extend_from_slice(data.as_slice());
+                write_padding(out, *pad_length);
+            },
+            Http2Frame.HeadersFrame { stream_id, block_fragment, pad_length, priority, end_stream, end_headers } => {
+                let mut length = block_fragment.len() + padding_size(*pad_length);
+                let mut flags = flag(*end_stream, FrameFlags.END_STREAM) | flag(*end_headers, FrameFlags.END_HEADERS)
+                    | flag(*pad_length != 0, FrameFlags.PADDED);
+                if let Maybe.Some(p) = priority {
+                    validate_priority(p, *stream_id)?;
+                    length += 5;
+                    flags = flags | FrameFlags.PRIORITY;
+                }
+                begin_frame(out, FrameType.Headers, flags, *stream_id, length)?;
+                write_pad_length(out, *pad_length);
+                if let Maybe.Some(p) = priority { write_priority(out, p); }
+                out.extend_from_slice(block_fragment.as_slice());
+                write_padding(out, *pad_length);
+            },
+            Http2Frame.PriorityFrame { stream_id, dependency } => {
+                validate_priority(dependency, *stream_id)?;
+                begin_frame(out, FrameType.Priority, 0, *stream_id, 5)?;
+                write_priority(out, dependency);
+            },
+            Http2Frame.RstStreamFrame { stream_id, error_code } => {
+                begin_frame(out, FrameType.RstStream, 0, *stream_id, 4)?;
+                write_u32_be(out, error_code.value());
+            },
+            Http2Frame.SettingsFrame { ack, params } => {
+                if *ack && !params.is_empty() {
+                    return Result.Err(Http2Error.MalformedFrame("SETTINGS ACK carries parameters"));
+                }
+                begin_frame(out, FrameType.SettingsType, flag(*ack, FrameFlags.ACK), 0, params.len() * 6)?;
+                for i in 0..params.len() {
+                    let (id, value) = params[i];
+                    out.push((id >> 8) as Byte);
+                    out.push(id as Byte);
+                    write_u32_be(out, value);
+                }
+            },
+            Http2Frame.PushPromiseFrame { stream_id, promised_stream_id, block_fragment, pad_length, end_headers } => {
+                if *promised_stream_id == 0 || *promised_stream_id > 0x7FFFFFFF_u32 {
+                    return Result.Err(Http2Error.MalformedFrame("invalid promised stream identifier"));
+                }
+                let flags = flag(*end_headers, FrameFlags.END_HEADERS) | flag(*pad_length != 0, FrameFlags.PADDED);
+                begin_frame(out, FrameType.PushPromise, flags, *stream_id, 4 + block_fragment.len() + padding_size(*pad_length))?;
+                write_pad_length(out, *pad_length);
+                write_u32_be(out, *promised_stream_id);
+                out.extend_from_slice(block_fragment.as_slice());
+                write_padding(out, *pad_length);
+            },
+            Http2Frame.PingFrame { ack, opaque_data } => {
+                begin_frame(out, FrameType.Ping, flag(*ack, FrameFlags.ACK), 0, 8)?;
+                for i in 0..8 { out.push(opaque_data[i]); }
+            },
+            Http2Frame.GoAwayFrame { last_stream_id, error_code, debug_data } => {
+                if *last_stream_id > 0x7FFFFFFF_u32 {
+                    return Result.Err(Http2Error.MalformedFrame("invalid last stream identifier"));
+                }
+                begin_frame(out, FrameType.GoAway, 0, 0, 8 + debug_data.len())?;
+                write_u32_be(out, *last_stream_id);
+                write_u32_be(out, error_code.value());
+                out.extend_from_slice(debug_data.as_slice());
+            },
+            Http2Frame.WindowUpdateFrame { stream_id, window_size_increment } => {
+                if *window_size_increment == 0 || *window_size_increment > 0x7FFFFFFF_u32 {
+                    return Result.Err(Http2Error.MalformedFrame("invalid window increment"));
+                }
+                begin_frame(out, FrameType.WindowUpdate, 0, *stream_id, 4)?;
+                write_u32_be(out, *window_size_increment);
+            },
+            Http2Frame.ContinuationFrame { stream_id, block_fragment, end_headers } => {
+                begin_frame(out, FrameType.Continuation, flag(*end_headers, FrameFlags.END_HEADERS), *stream_id, block_fragment.len())?;
+                out.extend_from_slice(block_fragment.as_slice());
+            },
+            Http2Frame.UnknownFrame { stream_id, frame_type, flags, payload } => {
+                if *frame_type <= 0x09_u8 {
+                    return Result.Err(Http2Error.MalformedFrame("known type used as an extension frame"));
+                }
+                begin_frame(out, FrameType.Unknown(*frame_type), flags.raw(), *stream_id, payload.len())?;
+                out.extend_from_slice(payload.as_slice());
+            },
+        }
+        Result.Ok(())
+    }
+
     /// Decode the payload bytes given an already-parsed header.
     /// `payload.len() == header.length`.
     public fn decode_payload(header: &FrameHeader, payload: &[Byte]) -> Result<Http2Frame, Http2Error> {
@@ -245,6 +339,55 @@ implement Http2Frame {
             }),
         }
     }
+}
+
+fn begin_frame(out: &mut List<Byte>, kind: FrameType, bits: UInt8, stream_id: UInt32, length: Int) -> Result<(), Http2Error> {
+    if length > FRAME_LENGTH_LIMIT {
+        return Result.Err(Http2Error.FrameSizeExceeded { size: length, limit: FRAME_LENGTH_LIMIT });
+    }
+    let requires_stream = match &kind {
+        FrameType.Data | FrameType.Headers | FrameType.Priority | FrameType.RstStream |
+        FrameType.PushPromise | FrameType.Continuation => true,
+        _ => false,
+    };
+    if stream_id > 0x7FFFFFFF_u32 || (requires_stream && stream_id == 0) {
+        return Result.Err(Http2Error.MalformedFrame("invalid frame stream identifier"));
+    }
+    let header = FrameHeader { length, frame_type: kind, flags: FrameFlags.new(bits), stream_id };
+    header.encode(out);
+    Result.Ok(())
+}
+
+fn flag(enabled: Bool, bit: UInt8) -> UInt8 { if enabled { bit } else { 0 } }
+
+fn padding_size(count: UInt8) -> Int { if count == 0 { 0 } else { 1 + (count as Int) } }
+
+fn write_pad_length(out: &mut List<Byte>, count: UInt8) {
+    if count != 0 { out.push(count); }
+}
+
+fn write_padding(out: &mut List<Byte>, count: UInt8) {
+    for i in 0..(count as Int) { out.push(0); }
+}
+
+fn write_u32_be(out: &mut List<Byte>, value: UInt32) {
+    out.push((value >> 24) as Byte);
+    out.push((value >> 16) as Byte);
+    out.push((value >> 8) as Byte);
+    out.push(value as Byte);
+}
+
+fn validate_priority(p: &PriorityData, stream_id: UInt32) -> Result<(), Http2Error> {
+    if p.stream_dependency > 0x7FFFFFFF_u32 || p.stream_dependency == stream_id {
+        return Result.Err(Http2Error.MalformedFrame("invalid priority dependency"));
+    }
+    Result.Ok(())
+}
+
+fn write_priority(out: &mut List<Byte>, p: &PriorityData) {
+    let dependency = if p.exclusive { p.stream_dependency | 0x80000000_u32 } else { p.stream_dependency };
+    write_u32_be(out, dependency);
+    out.push(p.weight);
 }
 
 // =============================================================================

@@ -56,7 +56,7 @@ public type Http2Error is
     /// HPACK decoding failed (RFC 7541 §4.4 / §8.2).
     | HpackError(Text)
     /// Frame exceeded the negotiated MAX_FRAME_SIZE.
-    | FrameSizeExceeded { size: Int, limit: Int }
+    | FrameSizeExceeded { public size: Int, public limit: Int }
     /// The underlying transport failed (read or write on the socket).
     /// NOT a protocol fault: no RFC 7540 error code describes it, the
     /// peer is usually already gone, and no GOAWAY can be delivered —

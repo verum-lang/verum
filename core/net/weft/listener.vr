@@ -55,6 +55,7 @@ mount core.async.timer;
 mount core.sync.atomic.{AtomicBool, AtomicInt, MemoryOrdering};
 mount core.net.weft.handler.{Handler};
 mount core.net.weft.connection.{serve_http1, ConnectionConfig};
+mount core.net.weft.http2.{Http2cRunner, Http2Limits};
 mount core.net.weft.transport.WeftTransport;
 mount core.net.tls.TlsConfig;
 mount core.net.weft.tls.TlsHttp1Runner;
@@ -590,6 +591,13 @@ implement<H: Handler + Send + Sync + 'static> Server<H> {
             config.connection.clone(),
         );
         accept_connections(listener, &config, &runner.token, &*runner.draining, &runner).await
+    }
+
+    /// Serve cleartext HTTP/2 connections with the configured stream limits.
+    public async fn serve_h2c(self, limits: Http2Limits) -> Result<(), Text> {
+        let Server { listener, app, config, token, draining } = self;
+        let runner = Http2cRunner.from_shared(app, token, draining, config.connection.clone(), limits);
+        runner.serve(listener, &config).await
     }
 
     /// Accept TLS connections until the server is drained or cancelled.
