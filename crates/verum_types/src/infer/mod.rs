@@ -46,6 +46,7 @@ mod returned_values;
 mod stored_loans;
 mod write_places;
 mod index;
+mod resource_protocols;
 mod structural_clone;
 mod loan_ends;
 mod record_kernel;

@@ -5734,6 +5734,14 @@ impl TypeChecker {
                         }
                     }
 
+                    // Copy is the source authority for duplicating this storage.
+                    // A client may mount the declaration without checking the owner's body.
+                    if Self::resource_protocol_role(&identity) == Some(verum_common::well_known_types::WellKnownProtocol::Copy) {
+                        checker.check_resource_protocol_declaration(
+                            &identity, &for_type_resolved, &where_clauses, &type_param_fn_bounds, impl_decl.span,
+                        )?;
+                    }
+
                     // Create and register the ProtocolImpl
                     let protocol_impl = crate::protocol::ProtocolImpl {
                         parameters: owner_frame.values().map(crate::context::GenericBinder::declared)
