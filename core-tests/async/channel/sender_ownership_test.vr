@@ -1,0 +1,41 @@
+mount core.async.channel.{Sender, TryRecvError, TrySendError, bounded};
+
+type ChannelOwner is { sender: Sender<Int> };
+fn transfer(sender: Sender<Int>) -> ChannelOwner { ChannelOwner { sender } }
+
+@test
+fn test_sender_transfers_into_a_returned_record() {
+    let (original, mut receiver) = bounded<Int>(1);
+    let owner = transfer(original);
+    assert(owner.sender.try_send(73).is_ok());
+    drop(owner);
+    assert(receiver.try_recv() is Result.Ok(73));
+}
+
+@test
+fn test_other_sender_survives_clone_scope_exit() {
+    let (original, mut receiver) = bounded<Int>(2);
+    {
+        let other = original.clone();
+        assert(other.try_send(41).is_ok());
+    }
+    assert(original.try_send(73).is_ok());
+    let pair = receiver.recv_batch(2);
+    assert_eq(pair.len(), 2);
+    assert_eq(pair[0], 41);
+    assert_eq(pair[1], 73);
+}
+
+@test
+fn test_last_sender_disconnects_the_receiver() {
+    let (sender, mut receiver) = bounded<Int>(1);
+    drop(sender);
+    assert(receiver.try_recv() is Result.Err(TryRecvError.Disconnected));
+}
+
+@test
+fn test_failed_send_returns_the_message() {
+    let (sender, receiver) = bounded<Int>(1);
+    drop(receiver);
+    assert(sender.try_send(19) is Result.Err(TrySendError.Disconnected(19)));
+}
