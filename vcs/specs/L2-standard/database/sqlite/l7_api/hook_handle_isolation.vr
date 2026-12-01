@@ -1,0 +1,26 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: sqlite, hooks, registry
+// @expected-exit: 0
+
+module sqlite_handle_isolation;
+mount core.database.sqlite.native.l7_api.hook_registry.{HookHandle, HookHandleRegistry, hook_handle_registry_new};
+fn allow() -> Bool { false }
+fn veto() -> Bool { true }
+
+fn another(foreign: &HookHandle, local: &mut HookHandleRegistry) -> Bool {
+    let own = local.register_commit(veto);
+    if local.is_live(foreign) || local.unregister(foreign) { return false; }
+    local.is_live(&own) && local.fire_commit()
+}
+
+fn first(local: &mut HookHandleRegistry) -> Bool {
+    let own = local.register_commit(allow);
+    if !another(&own, &mut hook_handle_registry_new()) { return false; }
+    local.is_live(&own) && !local.fire_commit()
+}
+fn probe_isolation() -> Int {
+    if first(&mut hook_handle_registry_new()) { 1 } else { 0 }
+}
+fn main() { assert_eq(probe_isolation(), 1); }

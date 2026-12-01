@@ -1,4 +1,4 @@
-// @test: typecheck-pass
+// @test: run-interpreter
 // @level: L2
 // @tier: 0
 // @tags: sqlite, native, l7_api, hooks, ffi, registry, dispatch
@@ -57,7 +57,7 @@ fn auth_ignore(_a: &AuthAction) -> AuthDecision { AdIgnore }
 fn trace_noop(_sql: &Text) {}
 
 fn assert_handle_kind(h: &HookHandle, want: &HookKind) {
-    let h_name = hook_kind_name(&h.kind);
+    let h_name = hook_kind_name(&h.kind());
     let w_name = hook_kind_name(want);
     assert_eq(h_name, w_name);
 }
@@ -115,8 +115,9 @@ fn handle_ids_never_reused() {
     assert(r.is_live(&h1));
     // A subsequent registration gets a NEW id (no reuse of h0.id).
     let h2 = r.register_rollback(no_op_rollback);
-    assert(h2.id != h0.id);
-    assert(h2.id != h1.id);
+    assert(!r.is_live(&h0));
+    assert(r.is_live(&h1));
+    assert(r.is_live(&h2));
 }
 
 // -----------------------------------------------------------------------------
@@ -126,13 +127,17 @@ fn handle_ids_never_reused() {
 fn cross_kind_unregister_rejected() {
     let mut r = hook_handle_registry_new();
     let h = r.register_commit(always_allow_commit);
-    // Forge a handle that points to the same id but claims a
-    // different kind — unregister must reject.
-    let forged = HookHandle { id: h.id, kind: HkUpdate };
-    let rejected = r.unregister(&forged);
-    assert(!rejected);
-    // Original handle still live.
+    let mut other_kind = hook_handle_registry_new();
+    let other_update = other_kind.register_update(no_op_update);
+    let mut same_kind = hook_handle_registry_new();
+    let other_commit = same_kind.register_commit(always_allow_commit);
+    assert(!r.is_live(&other_update));
+    assert(!r.unregister(&other_update));
+    assert(!r.is_live(&other_commit));
+    assert(!r.unregister(&other_commit));
     assert(r.is_live(&h));
+    assert(other_kind.is_live(&other_update));
+    assert(same_kind.is_live(&other_commit));
 }
 
 // -----------------------------------------------------------------------------
