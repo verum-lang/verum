@@ -63,3 +63,26 @@ fn a_foreign_forward_constructor_cannot_acquire_a_runtime_meta_span_body() {
         assert!(vm.execute_function(entry).is_err());
     }
 }
+
+#[test]
+fn a_foreign_forward_range_query_cannot_return_its_receiver_as_an_owned_value() {
+    let source = r#"
+        type MetaSpan is { hygiene: Int };
+        type Optional<T> is Absent | Present(T);
+        implement MetaSpan {
+            @compiler_intrinsic fn join(&self, other: Self) -> Self;
+            @compiler_intrinsic fn subspan(&self, start: Int, end: Int) -> Optional<Self>;
+        }
+    "#;
+    for module in images(source) {
+        for query in ["site_test.MetaSpan.join", "site_test.MetaSpan.subspan"] {
+            let id = module.find_function_by_name(query).unwrap();
+            let descriptor = module.get_function(id).unwrap();
+            assert!(!descriptor.has_source_body);
+            let start = descriptor.bytecode_offset as usize;
+            let end = start + descriptor.bytecode_length as usize;
+            let code = decode_instructions(&module.bytecode[start..end]).unwrap();
+            assert!(!code.iter().any(|op| matches!(op, Instruction::Ret { value } if value.0 == 0)));
+        }
+    }
+}

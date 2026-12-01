@@ -235,7 +235,10 @@ implement MetaSpan {
     /// MetaSpan covering from start of self to end of other,
     /// or self if spans are from different files.
     @compiler_intrinsic
-    public fn join(&self, other: MetaSpan) -> Self;
+    public fn join(&self, other: MetaSpan) -> Self {
+        // Runtime spans have no source interval to combine.
+        self.clone()
+    }
 
     /// Get subspan from byte offset
     ///
@@ -246,9 +249,12 @@ implement MetaSpan {
     ///
 
     /// # Returns
-    /// Subspan, or self if offsets invalid
+    /// Subspan, or None if the half-open offsets fall outside this span.
     @compiler_intrinsic
-    public fn subspan(&self, start: Int, end: Int) -> Maybe<Self>;
+    public fn subspan(&self, start: Int, end: Int) -> Maybe<Self> {
+        // The only interval within a locationless runtime span is 0..0.
+        if start == 0 && end == 0 { Maybe.Some(self.clone()) } else { Maybe.None }
+    }
 
     /// Get source text covered by this span
     ///
