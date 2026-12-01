@@ -119,7 +119,7 @@
     lifecycle: Lifecycle.Definition
 )
 module core.security.ecc.bls12_381;
-mount core.random.secure.fill_secure_array;
+mount core.security.ecc.{scalar_below_order_le, sample_scalar_le};
 
 // =============================================================================
 // Sizes (draft-irtf-cfrg-bls-signature §3 + draft-pairing-friendly-curves §4.2.1)
@@ -486,35 +486,15 @@ const SCALAR_ORDER_LE: [Byte; 32] = [
     0x48, 0x7d, 0x9d, 0x29, 0x53, 0xa7, 0xed, 0x73,
 ];
 
-fn canonical_scalar(bytes: &[Byte; 32]) -> Bool {
-    let mut borrow: Int = 0;
-    for i in 0..32 {
-        let diff = (bytes[i] as Int) - (SCALAR_ORDER_LE[i] as Int) - borrow;
-        borrow = (diff >> 8) & 1;
-    }
-    borrow == 1
-}
-
-fn sample_scalar(nonzero: Bool) -> [Byte; 32] {
-    let mut bytes: [Byte; 32] = [0; 32];
-    loop {
-        fill_secure_array(&mut bytes);
-        bytes[31] = bytes[31] & 0x7f_u8;
-        let mut bits: Byte = 0;
-        for i in 0..32 { bits = bits | bytes[i]; }
-        if canonical_scalar(&bytes) && (!nonzero || bits != 0) { return bytes; }
-    }
-}
-
 implement Scalar {
     public fn from_bytes_le(bytes: &[Byte; 32]) -> Result<Scalar, BlsError> {
-        if !canonical_scalar(bytes) { return Result.Err(BlsError.InvalidScalar); }
+        if !scalar_below_order_le(bytes, &SCALAR_ORDER_LE) { return Result.Err(BlsError.InvalidScalar); }
         Result.Ok(Scalar { bytes: *bytes })
     }
 
     public fn to_bytes_le(&self) -> [Byte; 32] { self.bytes }
 
-    public fn random() -> Scalar { Scalar { bytes: sample_scalar(false) } }
+    public fn random() -> Scalar { Scalar { bytes: sample_scalar_le(&SCALAR_ORDER_LE, false) } }
 }
 
 // =============================================================================
@@ -553,7 +533,7 @@ public type BlsProofOfPossession is {
 implement BlsSecretKey {
     /// Sample a fresh secret key — calls into the runtime CSPRNG.
     pub fn generate() -> BlsSecretKey {
-        BlsSecretKey { bytes: sample_scalar(true) }
+        BlsSecretKey { bytes: sample_scalar_le(&SCALAR_ORDER_LE, true) }
     }
 
     /// Derive secret key from input keying material per IETF draft §2.3

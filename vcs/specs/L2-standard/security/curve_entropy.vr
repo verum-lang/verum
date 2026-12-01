@@ -5,6 +5,8 @@
 
 module curve_entropy;
 mount core.security.ecc.ed25519.Ed25519;
+mount core.security.ecc.x25519.X25519;
+mount core.security.ecc.p256.P256;
 mount core.security.ecc.vrf.Ecvrf;
 mount core.security.ecc.bls12_381.{Scalar, BlsError, BlsSecretKey};
 
@@ -38,4 +40,39 @@ fn probe_curve_entropy() -> Int {
     1
 }
 
-fn main() { assert(probe_scalar_bounds() == 1); assert(probe_curve_entropy() == 1); }
+fn probe_dh_scalars() -> Int {
+    let order: [Byte; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+        0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+    ];
+    let mut x_changes: [Byte; 32] = [0; 32];
+    let mut p_changes: [Byte; 32] = [0; 32];
+    let first_x = X25519.generate_secret_key();
+    let first_p = P256.generate_private_key();
+    for round in 0..12 {
+        let x = X25519.generate_secret_key();
+        let p = P256.generate_private_key();
+        if (x[0] & 7) != 0 || (x[31] & 192) != 64 { return 2; }
+        let mut nonzero: Byte = 0;
+        let mut comparison: Int = 0;
+        for i in 0..32 {
+            x_changes[i] = x_changes[i] | (first_x[i] ^ x[i]);
+            p_changes[i] = p_changes[i] | (first_p[i] ^ p[i]);
+            nonzero = nonzero | p[i];
+            if comparison == 0 {
+                comparison = (p[i] as Int) - (order[i] as Int);
+            }
+        }
+        if nonzero == 0 || comparison >= 0 { return 3; }
+    }
+    for i in 0..32 { if x_changes[i] == 0 || p_changes[i] == 0 { return 4; } }
+    1
+}
+
+fn main() {
+    assert(probe_scalar_bounds() == 1);
+    assert(probe_curve_entropy() == 1);
+    assert(probe_dh_scalars() == 1);
+}
