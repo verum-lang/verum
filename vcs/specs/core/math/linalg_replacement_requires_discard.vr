@@ -1,0 +1,10 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E310
+
+module linalg_reject_linear;
+mount core.math.linalg.{Vector, Matrix};
+type linear Ticket is { number: Int };
+fn replace_row(out: &mut Matrix<Ticket>, src: &Vector<Ticket>) { out.set_row(0, src); }
+fn replace_col(out: &mut Matrix<Ticket>, src: &Vector<Ticket>) { out.set_col(0, src); }

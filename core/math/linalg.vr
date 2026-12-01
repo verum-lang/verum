@@ -414,7 +414,8 @@ implement<T> Matrix<T> {
     public fn set_row(&mut self, i: Int, v: &Vector<T>) {
         assert(i >= 0 && i < self.rows && v.len() == self.cols, "dimension mismatch");
         for j in 0..self.cols {
-            self.set(i, j, v.get(j));
+            let offset = self.offset(i, j);
+            self.data[offset] = v.data[j];
         }
     }
 
@@ -422,7 +423,8 @@ implement<T> Matrix<T> {
     public fn set_col(&mut self, j: Int, v: &Vector<T>) {
         assert(j >= 0 && j < self.cols && v.len() == self.rows, "dimension mismatch");
         for i in 0..self.rows {
-            self.set(i, j, v.get(i));
+            let offset = self.offset(i, j);
+            self.data[offset] = v.data[i];
         }
     }
 
