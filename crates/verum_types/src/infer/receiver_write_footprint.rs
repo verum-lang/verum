@@ -444,10 +444,22 @@ impl TypeChecker {
         span: Span,
         mut calls: Option<&mut List<CallObligation>>,
     ) -> bool {
-        let mut pending = List::from_single(self.unifier.apply(ty));
+        enum Step {
+            Inspect(Type),
+            Complete(Text),
+        }
+        let mut pending = List::from_single(Step::Inspect(self.unifier.apply(ty)));
+        let mut complete = Set::new();
         let mut elements = List::new();
         let mut remaining = MAX_SOURCE_CALL_STEPS;
-        while let Some(ty) = pending.pop() {
+        while let Some(step) = pending.pop() {
+            let ty = match step {
+                Step::Inspect(ty) => ty,
+                Step::Complete(name) => {
+                    complete.insert(name);
+                    continue;
+                }
+            };
             let Some(next) = remaining.checked_sub(1) else {
                 return false;
             };
@@ -466,29 +478,44 @@ impl TypeChecker {
             match &ty {
                 // A refinement narrows which values of the base type occur.
                 // Its predicate does not introduce another runtime owner.
-                Type::Refined { base, .. } => pending.push(base.as_ref().clone()),
+                Type::Refined { base, .. } => pending.push(Step::Inspect(base.as_ref().clone())),
                 Type::Array { element, size: Some(_) }
                     if self.write_value_has_no_selected_drop(&ty, span) =>
                 {
-                    pending.push(element.as_ref().clone());
+                    pending.push(Step::Inspect(element.as_ref().clone()));
                 }
                 Type::Tuple(fields) if self.write_value_has_no_selected_drop(&ty, span) => {
-                    pending.extend(fields.iter().cloned());
+                    pending.extend(fields.iter().cloned().map(Step::Inspect));
                 }
                 Type::Record(fields) if self.write_value_has_no_selected_drop(&ty, span) => {
-                    pending.extend(fields.values().cloned());
+                    pending.extend(fields.values().cloned().map(Step::Inspect));
                 }
                 Type::Named { .. } | Type::Generic { .. } => {
                     let Some((name, arguments)) = self.conversion_nominal_head(&ty) else {
                         return false;
                     };
+                    // This call site checks each monomorphic declaration's
+                    // fields and Drop obligations once. An active expansion
+                    // cannot serve as evidence for another occurrence.
+                    if calls.is_some()
+                        && arguments.is_empty()
+                        && self
+                            .source_type_registration
+                            .completed_declaration(&name)
+                            .is_some_and(|declaration| declaration.generics.is_empty())
+                    {
+                        if complete.contains(&name) {
+                            continue;
+                        }
+                        pending.push(Step::Complete(name.clone()));
+                    }
                     if self.source_type_registration.completed_declaration(&name)
                         .is_some_and(|declaration| matches!(declaration.body, TypeDeclBody::Alias(_)))
                         && (calls.is_some() || self.write_value_has_no_selected_drop(&ty, span))
                     {
                         let Some(target) = self.expand_type_alias(&ty) else { return false; };
                         if target == ty { return false; }
-                        pending.push(target);
+                        pending.push(Step::Inspect(target));
                         continue;
                     }
                     if let Some(storage) = self.declared_runtime_storage_carrier(&name) {
@@ -521,7 +548,7 @@ impl TypeChecker {
                                 drop(shape);
                                 elements.push(element);
                             }
-                            pending.push(argument.clone());
+                            pending.push(Step::Inspect(argument.clone()));
                         }
                         if builtin_spine { continue; }
                     }
@@ -549,12 +576,13 @@ impl TypeChecker {
                                 self.ctx.lookup_type(&format!("__tuple_fields_{name}"))
                             {
                                 pending.extend(fields.iter().map(|field| {
-                                    self.substitute_with_params(&name, field, arguments)
+                                    Step::Inspect(self.substitute_with_params(&name, field, arguments))
                                 }));
                             } else if let Some(inner) =
                                 self.ctx.lookup_type(&format!("__newtype_inner_{name}"))
                             {
-                                pending.push(self.substitute_with_params(&name, inner, arguments));
+                                let inner = self.substitute_with_params(&name, inner, arguments);
+                                pending.push(Step::Inspect(inner));
                             } else {
                                 return false;
                             }
@@ -562,7 +590,7 @@ impl TypeChecker {
                         TypeDeclBody::Record(_) => {
                             let Some(Type::Record(fields)) = self.expand_generic_to_record(&ty)
                             else { return false; };
-                            pending.extend(fields.into_values());
+                            pending.extend(fields.into_values().map(Step::Inspect));
                         }
                         TypeDeclBody::Variant(variants) => {
                             let Ok(Type::Variant(mut cases)) = self.expand_generic_to_variant(&ty)
@@ -576,10 +604,10 @@ impl TypeChecker {
                                 ) {
                                     let Some(Type::Record(fields)) = cases.remove(&variant.name.name)
                                     else { return false; };
-                                    pending.extend(fields.into_values());
+                                    pending.extend(fields.into_values().map(Step::Inspect));
                                 }
                             }
-                            pending.extend(cases.into_values());
+                            pending.extend(cases.into_values().map(Step::Inspect));
                         }
                         _ => return false,
                     }
