@@ -1,0 +1,34 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+
+module linalg_norm_scalars;
+mount core.math.complex.Complex;
+mount core.math.linalg.{Matrix, Vector, asum, iamax, nrm2};
+
+fn probe_real_norms() -> Int {
+    let vector = Vector.from_list([-3.0, 4.0, -4.0]);
+    if asum<Float, Float>(&vector) != 11.0 { return -1; }
+    if vector.norm_inf<Float>() != 4.0 || iamax<Float, Float>(&vector) != 1 {
+        return -2;
+    }
+    let empty: Vector<Float> = Vector.from_list([]);
+    if nrm2<Float, Float>(&empty) != 0.0 { return -3; }
+    let matrix = Matrix.from_data([3.0, 4.0], 1, 2);
+    if matrix.norm_frobenius<Float>() != 5.0 { return -4; }
+    1
+}
+
+fn probe_complex_norms() -> Int {
+    let vector = Vector.from_list([Complex.new(3.0, 4.0), Complex.new(0.0, 12.0)]);
+    let length: Float = nrm2<Complex<Float>, Float>(&vector);
+    if length != 13.0 { return -1; }
+    if asum<Complex<Float>, Float>(&vector) != 17.0 { return -2; }
+    if iamax<Complex<Float>, Float>(&vector) != 1 { return -3; }
+    1
+}
+
+fn main() {
+    assert(probe_real_norms() == 1);
+    assert(probe_complex_norms() == 1);
+}
