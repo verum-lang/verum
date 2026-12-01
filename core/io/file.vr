@@ -242,8 +242,8 @@ implement OpenOptions {
 // File
 // =============================================================================
 
-// File handle.
-public type File is {
+/// Owns an operating-system descriptor. `try_clone` duplicates it for a second owner.
+public type affine File is {
     fd: Int,
 };
 

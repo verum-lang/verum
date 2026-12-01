@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @level: L0
+// @tags: io, ownership
+// @expected-error: E310
+module file_move_twice;
+
+mount core.io.file.File;
+
+fn retire(file: File) -> Int { file.as_raw_fd() }
+
+fn reuse(file: File) -> Int {
+    let first = retire(file);
+    first + retire(file)
+}

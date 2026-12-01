@@ -8,6 +8,11 @@
 mount core.io.file.{AsyncFile, File, OpenOptions, O_RDONLY, O_WRONLY, O_CREAT};
 mount core.collections.list.List;
 mount core.io.protocols.StreamError;
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.{F_GETFD, safe_fcntl as inspect_fd};
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{F_GETFD, fcntl as inspect_fd};
+mount core.sys.common.FileDesc;
 
 // =============================================================================
 // §1 — OpenOptions can be configured for read-only access pattern
@@ -70,6 +75,39 @@ async fn exercise_async_handles(path: &Text) -> Result<(), StreamError> {
 async fn asynchronous_constructors_return_live_handles() {
     let result: Result<(), StreamError> = exercise_async_handles(&"/dev/null").await;
     assert(result.is_ok());
+}
+
+type affine FileHolder is { file: File };
+
+fn open_file_holder(path: &Text) -> FileHolder {
+    let file = match File.open(path) {
+        Result.Ok(value) => value,
+        Result.Err(_) => panic("failed to open file for descriptor transfer"),
+    };
+    FileHolder { file: file }
+}
+
+fn retire_file_holder(holder: FileHolder) -> Int { holder.file.as_raw_fd() }
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn descriptor_live(fd: Int) -> Bool { inspect_fd(FileDesc.from_raw(fd), F_GETFD, 0).is_ok() }
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+@test
+fn transferring_file_keeps_its_descriptor_until_its_last_owner() {
+    let owner = open_file_holder(&"/dev/null");
+    let first = owner.file.as_raw_fd();
+    assert(descriptor_live(first));
+    let duplicate = match owner.file.try_clone() {
+        Result.Ok(file) => file,
+        Result.Err(_) => panic("failed to duplicate descriptor"),
+    };
+    let second = duplicate.as_raw_fd();
+    assert(first != second && descriptor_live(second));
+    assert_eq(retire_file_holder(owner), first);
+    assert(!descriptor_live(first) && descriptor_live(second));
+    assert_eq(retire_file_holder(FileHolder { file: duplicate }), second);
+    assert(!descriptor_live(second));
 }
 
 fn main() {}
