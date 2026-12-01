@@ -1,0 +1,19 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+
+module script_facade_eval;
+mount core.script.{Engine, ScriptValue, ScriptResult, ErrorKind};
+
+fn main() {
+    let engine = Engine.new();
+    assert(engine.last_error_kind() is ErrorKind.NoError);
+    match engine.eval("6 * 7") {
+        ScriptResult.Ok(ScriptValue.Int(value)) => assert(value == 42),
+        ScriptResult.Err(message) => panic(message),
+        _ => panic("expected an integer script result"),
+    };
+    assert(engine.eval("let = ;") is ScriptResult.Err(_));
+    assert(engine.last_error_kind() is ErrorKind.Compile);
+}
