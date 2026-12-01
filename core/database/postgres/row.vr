@@ -95,7 +95,7 @@ const PG_TYPE_BPCHAR_ARRAY:  Int = 1014; // _bpchar
 @derive(Clone, Debug)
 public type PgRow is {
     /// Owned wire metadata used for name lookup and OID validation.
-    description: RowDescription,
+    description: Shared<RowDescription>,
     /// One WireValue per column.  Position-aligned with
     /// `description.columns`.
     values: List<WireValue>,
@@ -106,12 +106,18 @@ implement PgRow {
     /// pair.  Used internally by `Database.query*` methods on the
     /// adapter side.
     public fn new(description: RowDescription, values: List<WireValue>) -> PgRow {
+        PgRow.from_shared_description(Shared.new(description), values)
+    }
+
+    pub(in core.database.postgres) fn from_shared_description(
+        description: Shared<RowDescription>, values: List<WireValue>,
+    ) -> PgRow {
         PgRow { description, values }
     }
 
     /// Number of columns.
     public fn column_count(&self) -> Int {
-        self.description.columns().len() as Int
+        self.description.get().columns().len() as Int
     }
 
     /// Lookup a column index by name.  Returns the first match
@@ -119,7 +125,7 @@ implement PgRow {
     /// callers should disambiguate via aliases when this matters).
     pub fn column_index(&self, name: &Text) -> Maybe<Int> {
         let mut i: Int = 0;
-        let cols = self.description.columns();
+        let cols = self.description.get().columns();
         while i < cols.len() as Int {
             if cols[i].name() == name {
                 return Maybe.Some(i);
@@ -322,7 +328,7 @@ implement PgRow {
 
     fn column_or_error(&self, name: &Text) -> Result<(Int, &ColumnDesc), DbError> {
         match self.column_index(name) {
-            Maybe.Some(i) => Result.Ok((i, &self.description.columns()[i])),
+            Maybe.Some(i) => Result.Ok((i, &self.description.get().columns()[i])),
             Maybe.None    => Result.Err(column_not_found(name)),
         }
     }
@@ -512,12 +518,21 @@ fn decode_timestamp_value(v: &WireValue, col_idx: Int, name: &Text)
 {
     match v {
         WvNull => Result.Err(null_decode_failed(col_idx, name, "timestamp")),
-        WvPresent { bytes, format: _ } => {
-            // Both TEXT and BINARY paths converge on RFC 3339 string
-            // post-decode.  The TEXT format from postgres is e.g.
-            // `2026-05-08 19:35:42.123456+00` — close to RFC 3339
-            // but uses ' ' instead of 'T'.  We normalise via a
-            // small adapter then reuse `core.time.rfc3339.parse`.
+        WvPresent { bytes, format: FmtBinary } => {
+            let micros = decode_int_binary(bytes, col_idx, name, PG_TYPE_INT8)?;
+            // PostgreSQL reserves the two extreme int64 values for infinities.
+            if micros == (-9223372036854775807 - 1) || micros == 9223372036854775807 {
+                return Result.Err(text_decode_failed(col_idx, name, "timestamp", "infinite timestamp has no RFC 3339 instant"));
+            }
+            let remainder = micros % 1_000_000;
+            let carry = if remainder < 0 { 1 } else { 0 };
+            Result.Ok(Rfc3339Time {
+                unix_seconds: 946_684_800 + micros / 1_000_000 - carry,
+                nanos: (remainder + carry * 1_000_000) * 1000,
+                offset_minutes: 0,
+            })
+        }
+        WvPresent { bytes, format: FmtText } => {
             match Text.from_bytes(bytes.as_slice()) {
                 Result.Ok(t) => {
                     let normalised = normalise_pg_timestamp(&t);
