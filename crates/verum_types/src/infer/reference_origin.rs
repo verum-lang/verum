@@ -1012,6 +1012,24 @@ impl TypeChecker {
         (left.complete || !left.origins.is_empty()).then_some(left)
     }
 
+    /// Observe the values that the eager collection stores while clause locals
+    /// are still resolvable. References to per-row bindings cannot outlive
+    /// the row. References to enclosing storage travel with the result.
+    pub(super) fn observe_comprehension_origins(
+        &mut self, span: verum_ast::Span, values: &[(&Expr, &Type)],
+    ) -> crate::Result<()> {
+        let mut origins = List::new();
+        let mut complete = true;
+        for &(value, ty) in values {
+            if !self.carries_stored_loan(ty) { continue; }
+            self.check_aggregate_escape(value, ty, false)?;
+            self.collect_evaluated_operand_origins(value, &mut origins);
+            complete &= self.operand_has_complete_payload(value);
+        }
+        self.record_owned_value_origins(span, Some(origins), complete);
+        Ok(())
+    }
+
     /// Aggregate fields are evaluated individually, before later fields can
     /// replace the places from which earlier field values were copied.
     pub(super) fn observe_aggregate_result_origins(&mut self, value: &Expr, ty: &Type) {
@@ -1472,6 +1490,7 @@ impl TypeChecker {
         match &value.kind {
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::MetaFunction { .. } | ExprKind::Closure { .. }
             | ExprKind::Binary { .. } | ExprKind::Index { .. } | ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Record { .. }
+            | ExprKind::Comprehension { .. } | ExprKind::MapComprehension { .. } | ExprKind::SetComprehension { .. }
             | ExprKind::Try(_) | ExprKind::TryBlock(_)
             | ExprKind::TryRecover { .. } | ExprKind::TryRecoverFinally { .. } =>
                 self.evaluated_value_origins.get(&value.span)?.origins.as_ref(),

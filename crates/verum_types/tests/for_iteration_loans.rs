@@ -3,9 +3,24 @@ use verum_fast_parser::Parser;
 use verum_types::TypeChecker;
 
 fn errors(source: &str) -> List<Text> {
+    scoped_errors(source, false)
+}
+
+fn scoped_errors(source: &str, list_interface: bool) -> List<Text> {
     let ast = Parser::new(source).parse_module().unwrap();
     let mut checker = TypeChecker::new();
     checker.register_primitives();
+    if list_interface {
+        checker.set_current_module_path("core.collections.list");
+        let source = include_str!("../../../core/collections/list.vr");
+        let core = Parser::new(source).parse_module().expect("standard List source");
+        let list = core.items.iter().find_map(|item| match &item.kind {
+            verum_ast::ItemKind::Type(declaration) if declaration.name.name == "List" => Some(declaration),
+            _ => None,
+        }).expect("List declaration");
+        checker.register_type_declaration(list).unwrap();
+        checker.set_current_module_path("consumer");
+    }
     let mut errors = checker.prepare_module_declarations(&ast);
     for item in &ast.items {
         if let Err(error) = checker.check_item(item) { errors.push(error); }
@@ -65,5 +80,33 @@ fn iteration_cannot_release_an_outer_or_escaped_loan() {
         let errors = errors(source);
         assert!(!errors.is_empty(), "released a live borrow: {source}");
         assert!(errors.iter().any(|e| e.contains("borrow") || e.contains("lifetime") || e.contains("outlive") || e.contains("reference")), "unrelated refusal: {source}: {errors:?}");
+    }
+}
+
+#[test]
+fn eager_collections_remember_the_referents_they_store() {
+    let valid = [
+        "fn collect(value:&Int, input:[Int;3])->List<&Int>{[value for n in input]}",
+        "fn collect(value:&Int)->[&Int;2]{[value for n in 0..2]}",
+        "fn read()->Int{let short=73;let result=[&short for n in 0..2];*result[0]}",
+        "fn collect(xs:[&Int;3])->List<&Int>{[r for r in xs]}",
+        "fn collect(value:&Int, xs:[Int;3])->List<&Int>{[alias for n in xs let alias=value]}",
+        "fn collect(xs:[Int;3])->List<Int>{[row for row in xs]}",
+    ];
+    for source in valid {
+        let found = scoped_errors(source, true);
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+
+    let invalid = [
+        "fn leak(xs:[Int;3])->List<&Int>{let short=73;[&short for n in xs]}",
+        "fn leak(xs:[Int;3])->List<&Int>{[&n for n in xs]}",
+        "fn leak(xs:[Int;3])->List<&Int>{let short=73;[alias for n in xs let alias=&short]}",
+        "fn leak(xs:[Int;3])->List<(&Int, Int)>{let short=73;[(&short,n) for n in xs]}",
+        "fn leak()->[&Int;2]{let short=73;[&short for n in 0..2]}",
+    ];
+    for source in invalid {
+        let found = scoped_errors(source, true);
+        assert!(found.iter().any(|e| e.contains("long enough") || e.contains("outlives")), "{source}: {found:?}");
     }
 }

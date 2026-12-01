@@ -5411,59 +5411,14 @@ impl TypeChecker {
     /// Type-check a `{k: v for (k, v) in iter if cond}` map comprehension.
     /// Returns `Map<K, V>` where K and V are inferred from key/value exprs.
     fn infer_map_comprehension_expr(&mut self, expr: &Expr) -> Result<InferResult> {
-        use ExprKind::*;
-        let ExprKind::MapComprehension { key_expr, value_expr, clauses } = &expr.kind
-            else { unreachable!() };
-                    self.ctx.enter_scope();
-
-                    // Process each clause (same as list comprehension)
-                    for clause in clauses.iter() {
-                        use verum_ast::expr::ComprehensionClauseKind;
-                        match &clause.kind {
-                            ComprehensionClauseKind::For { pattern, iter } => {
-                                let iter_result = self.synth_expr(iter)?;
-                                let elem_ty = self.synchronous_iteration_item(iter, &iter_result.ty)?;
-
-                                let elem_scheme = TypeScheme::mono(elem_ty);
-                                self.bind_pattern_scheme(pattern, elem_scheme)?;
-                            }
-                            ComprehensionClauseKind::If(condition) => {
-                                let cond_result = self.synth_expr(condition)?;
-                                self.unifier
-                                    .unify(&cond_result.ty, &Type::Bool, condition.span)?;
-                            }
-                            ComprehensionClauseKind::Let { pattern, ty, value } => {
-                                self.reject_refutable_comprehension_binding(pattern, value.span);
-                                let value_result = self.synth_expr(value)?;
-                                let binding_ty = if let Some(ty_ast) = ty {
-                                    let annotated_ty = self.ast_to_type(ty_ast)?;
-                                    self.unifier.unify(
-                                        &value_result.ty,
-                                        &annotated_ty,
-                                        value.span,
-                                    )?;
-                                    annotated_ty
-                                } else {
-                                    value_result.ty
-                                };
-                                let binding_scheme = TypeScheme::mono(binding_ty);
-                                self.bind_pattern_scheme(pattern, binding_scheme)?;
-                            }
-                        }
-                    }
-
-                    let key_result = self.synth_expr(key_expr)?;
-                    let value_result = self.synth_expr(value_expr)?;
-
-                    self.ctx.exit_scope();
-
-                    // Result is a Map<K, V>
-                    let result_ty = Type::Generic {
-                        name: verum_common::Text::from(WKT::Map.as_str()),
-                        args: vec![key_result.ty, value_result.ty].into(),
-                    };
-
-                    Ok(InferResult::new(result_ty))
+        let ExprKind::MapComprehension { key_expr, value_expr, clauses } = &expr.kind else { unreachable!() };
+        self.with_lexical_scope(|checker| {
+            checker.bind_eager_comprehension_clauses(clauses)?;
+            let key = checker.synth_expr(key_expr)?.ty;
+            let value = checker.synth_expr(value_expr)?.ty;
+            checker.observe_comprehension_origins(expr.span, &[(key_expr, &key), (value_expr, &value)])?;
+            checker.eager_collection_result(WKT::Map, List::from_iter([key, value]), expr.span)
+        })
     }
 
     /// A comprehension's `let` clause binds once per row and must always
@@ -6544,6 +6499,47 @@ impl TypeChecker {
         }
     }
 
+    /// Loops and eager comprehensions borrow or move the same selected Item.
+    fn bind_iteration_element(
+        &mut self, pattern: &verum_ast::Pattern, iter: &Expr, iterable_ty: &Type, elem_ty: &Type,
+    ) -> Result<()> {
+        let bindings = self.collect_pattern_bindings(pattern, elem_ty)?;
+        let (_, ref_bindings) = self.match_pattern_use(pattern, &bindings);
+        let stored = self.sequence_iteration_origins(iter, iterable_ty, elem_ty);
+        let mut sources = stored.clone().unwrap_or_else(|| self.aggregate_origins(iter, iterable_ty));
+        // A complete empty payload describes an owned element with no
+        // local loans. Only an unproved iterator needs a backing place.
+        if stored.is_none() && sources.is_empty() {
+            if let Some((source, _)) = self.borrowed_record_place(iter) {
+                sources.push(source);
+            } else if self.carries_stored_loan(elem_ty) {
+                // A computed iterand owns temporary storage. References
+                // into it cannot be assigned to a longer-lived holder.
+                let temporary = "<temporary iterand>";
+                self.ctx.env.insert_mono(temporary, iterable_ty.clone());
+                self.ctx.env.set_binding_loan_region(temporary, self.borrow_tracker.scope_depth());
+                sources.extend(self.ctx.env.record_source(temporary, false));
+            }
+        }
+        for source in &sources {
+            self.retain_iteration_origin(source, iter.span)?;
+        }
+        self.bind_pattern(pattern, elem_ty)?;
+        for (name, ty) in &bindings {
+            if !self.carries_stored_loan(ty) { continue; }
+            if let Some(stored) = &stored
+                && !ref_bindings.iter().any(|binding| &binding.name == name)
+            {
+                self.ctx.env.set_reference_origin(name,
+                    crate::context::ReferenceOrigin::OwnedPayload(stored.clone().into_boxed_slice()));
+            } else if !sources.is_empty() {
+                self.ctx.env.set_reference_origin(name,
+                    crate::context::ReferenceOrigin::Candidates(sources.clone().into_boxed_slice()));
+            }
+        }
+        Ok(())
+    }
+
     /// Infer a for-loop body under the element type selected for its iterand.
     fn infer_for_loop(&mut self, expr: &Expr) -> Result<InferResult> {
         let ExprKind::For { label: _, pattern, iter, body, invariants: _, decreases: _ } = &expr.kind
@@ -6556,43 +6552,10 @@ impl TypeChecker {
             let iter_result = checker.synth_expr(iter)?;
             let elem_ty = checker.synchronous_iteration_item(iter, &iter_result.ty)?;
             let elem_ty = checker.unifier.apply(&elem_ty);
-            let bindings = checker.collect_pattern_bindings(pattern, &elem_ty)?;
-            let (_, ref_bindings) = checker.match_pattern_use(pattern, &bindings);
-            let stored = checker.sequence_iteration_origins(iter, &iter_result.ty, &elem_ty);
-            let mut sources = stored.clone().unwrap_or_else(|| checker.aggregate_origins(iter, &iter_result.ty));
-            // A complete empty payload describes an owned element with no
-            // local loans. Only an unproved iterator needs a backing place.
-            if stored.is_none() && sources.is_empty() {
-                if let Some((source, _)) = checker.borrowed_record_place(iter) {
-                    sources.push(source);
-                } else if checker.carries_stored_loan(&elem_ty) {
-                    // A computed iterand owns temporary storage. References
-                    // into it cannot be assigned to a longer-lived holder.
-                    let temporary = "<temporary iterand>";
-                    checker.ctx.env.insert_mono(temporary, iter_result.ty.clone());
-                    checker.ctx.env.set_binding_loan_region(temporary, checker.borrow_tracker.scope_depth());
-                    sources.extend(checker.ctx.env.record_source(temporary, false));
-                }
-            }
-            for source in &sources {
-                checker.retain_iteration_origin(source, iter.span)?;
-            }
             checker.affine_tracker.enter_loop();
             checker.refinement_evidence.push_scope();
             let result = (|| {
-                checker.bind_pattern(pattern, &elem_ty)?;
-                for (name, ty) in &bindings {
-                    if !checker.carries_stored_loan(ty) { continue; }
-                    if let Some(stored) = &stored
-                        && !ref_bindings.iter().any(|binding| &binding.name == name)
-                    {
-                        checker.ctx.env.set_reference_origin(name,
-                            crate::context::ReferenceOrigin::OwnedPayload(stored.clone().into_boxed_slice()));
-                    } else if !sources.is_empty() {
-                        checker.ctx.env.set_reference_origin(name,
-                            crate::context::ReferenceOrigin::Candidates(sources.clone().into_boxed_slice()));
-                    }
-                }
+                checker.bind_iteration_element(pattern, iter, &iter_result.ty, &elem_ty)?;
                 if let Some(name) = checker.extract_simple_var_name(iter) {
                     checker.add_pattern_evidence(pattern, name, pattern.span);
                 }
@@ -10918,21 +10881,22 @@ impl TypeChecker {
     fn infer_expr_comprehension(&mut self, current_expr: &Expr) -> Result<InferResult> {
         use ExprKind::*;
         let ExprKind::Comprehension { expr, clauses } = &current_expr.kind else { unreachable!() };
-        self.ctx.enter_scope();
-        let element = self.infer_comprehension_element(expr, clauses);
-        self.ctx.exit_scope();
-        let element = element?;
-        // Comprehensions construct the language's list carrier even when a
-        // user declaration shadows its short name.
-        let name = WKT::List.as_str();
-        let owner = WKT::List.canonical_archive_modules()[0];
+        let element = self.infer_eager_comprehension_element(current_expr.span, expr, clauses)?;
+        self.eager_collection_result(WKT::List, List::from_single(element), current_expr.span)
+    }
+
+    /// Eager collection syntax constructs the language carrier even when a
+    /// user declaration shadows its short name.
+    fn eager_collection_result(&mut self, carrier: WKT, args: List<Type>, span: Span) -> Result<InferResult> {
+        let name = carrier.as_str();
+        let owner = carrier.canonical_archive_modules()[0];
         let key = Self::source_type_declaration_key(owner, name);
         let ty = if self.ctx.lookup_type(&key).is_some()
-            || self.resolve_qualified_source_type_with_parameter_key(&key, current_expr.span)?.is_some()
+            || self.resolve_qualified_source_type_with_parameter_key(&key, span)?.is_some()
         {
-            Type::Named { path: Self::text_to_path(&key), args: List::from_iter([element]) }
+            Type::Named { path: Self::text_to_path(&key), args }
         } else {
-            Type::list(element)
+            Type::Generic { name: name.into(), args }
         };
         Ok(InferResult::new(ty))
     }
@@ -10970,62 +10934,100 @@ impl TypeChecker {
             }
             _ => return Err(invalid()),
         };
-        self.ctx.enter_scope();
-        let item = self.infer_comprehension_element(element, clauses);
-        self.ctx.exit_scope();
-        let actual = Type::Array { element: Box::new(item?), size: Some(count) };
+        let item = self.infer_eager_comprehension_element(span, element, clauses)?;
+        let actual = Type::Array { element: Box::new(item), size: Some(count) };
         self.unifier.unify(&actual, expected, span)?;
         Ok(InferResult::new(expected.clone()))
     }
 
-    fn infer_comprehension_element(
-        &mut self, expr: &Expr, clauses: &[verum_ast::expr::ComprehensionClause],
+    fn infer_eager_comprehension_element(
+        &mut self, span: Span, value: &Expr, clauses: &[verum_ast::expr::ComprehensionClause],
     ) -> Result<Type> {
-        // Process each clause to introduce bindings
-        for clause in clauses.iter() {
-            use verum_ast::expr::ComprehensionClauseKind;
+        self.with_lexical_scope(|checker| {
+            checker.bind_eager_comprehension_clauses(clauses)?;
+            let ty = checker.synth_expr(value)?.ty;
+            checker.observe_comprehension_origins(span, &[(value, &ty)])?;
+            Ok(ty)
+        })
+    }
+
+    fn bind_eager_comprehension_clauses(
+        &mut self, clauses: &[verum_ast::expr::ComprehensionClause],
+    ) -> Result<()> {
+        use verum_ast::expr::ComprehensionClauseKind;
+        for clause in clauses {
             match &clause.kind {
                 ComprehensionClauseKind::For { pattern, iter } => {
-                    // Infer the iterator type
-                    let iter_result = self.synth_expr(iter)?;
-                    let elem_ty = self.synchronous_iteration_item(iter, &iter_result.ty)?;
-
-                    // Bind pattern to element type
-                    let elem_scheme = TypeScheme::mono(elem_ty);
-                    self.bind_pattern_scheme(pattern, elem_scheme)?;
+                    let iterable = self.synth_expr(iter)?.ty;
+                    let item = self.synchronous_iteration_item(iter, &iterable)?;
+                    let item = self.unifier.apply(&item);
+                    self.bind_iteration_element(pattern, iter, &iterable, &item)?;
                 }
                 ComprehensionClauseKind::If(condition) => {
-                    // Type check condition, must be Bool
-                    let cond_result = self.synth_expr(condition)?;
-                    self.unifier
-                        .unify(&cond_result.ty, &Type::Bool, condition.span)?;
+                    let inferred = self.synth_expr(condition)?;
+                    self.unifier.unify(&inferred.ty, &Type::Bool, condition.span)?;
                 }
                 ComprehensionClauseKind::Let { pattern, ty, value } => {
                     self.reject_refutable_comprehension_binding(pattern, value.span);
-                    // Type check the value
-                    let value_result = self.synth_expr(value)?;
-
-                    // If type annotation provided, unify
-                    let binding_ty = if let Some(ty_ast) = ty {
-                        let annotated_ty = self.ast_to_type(ty_ast)?;
-                        self.unifier.unify(
-                            &value_result.ty,
-                            &annotated_ty,
-                            value.span,
-                        )?;
-                        annotated_ty
-                    } else {
-                        value_result.ty
-                    };
-
-                    // Bind pattern
-                    let binding_scheme = TypeScheme::mono(binding_ty);
-                    self.bind_pattern_scheme(pattern, binding_scheme)?;
+                    let inferred = self.synth_expr(value)?.ty;
+                    let ty = if let Some(annotation) = ty {
+                        let ty = self.ast_to_type(annotation)?;
+                        self.unifier.unify(&inferred, &ty, value.span)?;
+                        ty
+                    } else { inferred };
+                    self.bind_eager_comprehension_value(pattern, value, &ty)?;
                 }
             }
         }
+        Ok(())
+    }
 
-        Ok(self.synth_expr(expr)?.ty)
+    fn bind_eager_comprehension_value(
+        &mut self, pattern: &verum_ast::Pattern, value: &Expr, ty: &Type,
+    ) -> Result<()> {
+        // A named clause stores its RHS in the same kind of local as a let
+        // statement. Retain the evaluated loan before a later clause mutates
+        // the owner or shadows the source name.
+        if let verum_ast::PatternKind::Ident { name, by_ref: false, subpattern: None, .. } = &pattern.kind {
+            let origin = if self.reference_mode(ty, value.span)?.is_some() {
+                let shared = self.is_shared_reference_head(ty, value.span)?;
+                self.bind_reference_result(value, &name.name, shared)?
+            } else {
+                self.bind_aggregate_result(value, ty)?
+            };
+            self.bind_pattern(pattern, ty)?;
+            if let Some(origin) = origin { self.ctx.env.set_reference_origin(&name.name, origin); }
+            return Ok(());
+        }
+        let bindings = self.collect_pattern_bindings(pattern, ty)?;
+        let (_, borrows) = self.match_pattern_use(pattern, &bindings);
+        let sources = self.aggregate_origins(value, ty);
+        let complete = self.complete_slot_value_origins(value);
+        let borrowed = if borrows.is_empty() { None } else {
+            Some(match self.borrowed_record_place(value) {
+                Some((place, _)) => place,
+                None => self.temporary_pattern_subject(ty, value.span)?,
+            })
+        };
+        self.bind_pattern(pattern, ty)?;
+        for (name, ty) in &bindings {
+            if !self.carries_stored_loan(ty) { continue; }
+            let origin = if let Some(place) = &borrowed
+                && borrows.iter().any(|binding| &binding.name == name)
+            {
+                let mut retained = sources.clone();
+                if !retained.contains(place) { retained.push(place.clone()); }
+                crate::context::ReferenceOrigin::Candidates(retained.into_boxed_slice())
+            } else if complete {
+                crate::context::ReferenceOrigin::OwnedPayload(sources.clone().into_boxed_slice())
+            } else if !sources.is_empty() {
+                crate::context::ReferenceOrigin::Candidates(sources.clone().into_boxed_slice())
+            } else {
+                continue;
+            };
+            self.ctx.env.set_reference_origin(name, origin);
+        }
+        Ok(())
     }
 
     fn infer_expr_stream_comprehension(&mut self, current_expr: &Expr) -> Result<InferResult> {
@@ -11158,57 +11160,9 @@ impl TypeChecker {
     }
 
     fn infer_expr_set_comprehension(&mut self, current_expr: &Expr) -> Result<InferResult> {
-        use ExprKind::*;
         let ExprKind::SetComprehension { expr, clauses } = &current_expr.kind else { unreachable!() };
-        self.ctx.enter_scope();
-
-        // Process each clause (same as list comprehension)
-        for clause in clauses.iter() {
-            use verum_ast::expr::ComprehensionClauseKind;
-            match &clause.kind {
-                ComprehensionClauseKind::For { pattern, iter } => {
-                    let iter_result = self.synth_expr(iter)?;
-                    let elem_ty = self.synchronous_iteration_item(iter, &iter_result.ty)?;
-
-                    let elem_scheme = TypeScheme::mono(elem_ty);
-                    self.bind_pattern_scheme(pattern, elem_scheme)?;
-                }
-                ComprehensionClauseKind::If(condition) => {
-                    let cond_result = self.synth_expr(condition)?;
-                    self.unifier
-                        .unify(&cond_result.ty, &Type::Bool, condition.span)?;
-                }
-                ComprehensionClauseKind::Let { pattern, ty, value } => {
-                    self.reject_refutable_comprehension_binding(pattern, value.span);
-                    let value_result = self.synth_expr(value)?;
-                    let binding_ty = if let Some(ty_ast) = ty {
-                        let annotated_ty = self.ast_to_type(ty_ast)?;
-                        self.unifier.unify(
-                            &value_result.ty,
-                            &annotated_ty,
-                            value.span,
-                        )?;
-                        annotated_ty
-                    } else {
-                        value_result.ty
-                    };
-                    let binding_scheme = TypeScheme::mono(binding_ty);
-                    self.bind_pattern_scheme(pattern, binding_scheme)?;
-                }
-            }
-        }
-
-        let elem_result = self.synth_expr(expr)?;
-
-        self.ctx.exit_scope();
-
-        // Result is a Set<T>
-        let result_ty = Type::Generic {
-            name: verum_common::Text::from(WKT::Set.as_str()),
-            args: vec![elem_result.ty].into(),
-        };
-
-        Ok(InferResult::new(result_ty))
+        let element = self.infer_eager_comprehension_element(current_expr.span, expr, clauses)?;
+        self.eager_collection_result(WKT::Set, List::from_single(element), current_expr.span)
     }
 
     fn infer_expr_generator_comprehension(&mut self, current_expr: &Expr) -> Result<InferResult> {
