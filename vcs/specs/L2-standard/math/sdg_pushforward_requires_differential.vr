@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E400
+// @tags: math, sdg, tangent
+module tangent_requires_differential;
+mount core.math.sdg.{TangentVector, pushforward};
+fn square(x: &Float) -> Float { *x * *x }
+fn main() {
+    let input = TangentVector.new(3.0, 2.0);
+    pushforward(square, square, &input);
+}

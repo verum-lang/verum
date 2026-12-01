@@ -48,8 +48,7 @@
 )
 module core.math.sdg;
 
-mount core.math.hott;
-mount core.collections.list;
+mount core.collections.list.List;
 
 // =============================================================================
 // 0. Abstract smooth ring
@@ -274,22 +273,32 @@ public type TangentVector<M> is {
     direction:  M,   // the infinitesimal displacement
 };
 
+implement<M> TangentVector<M> {
+    public fn new(base_point: M, direction: M) -> TangentVector<M> {
+        TangentVector { base_point, direction }
+    }
+
+    public fn base_point(&self) -> &M { &self.base_point }
+    public fn direction(&self) -> &M { &self.direction }
+}
+
 /// TangentBundle<M> = M^D — the space of all tangent vectors.
 /// This is the internal hom [D, M] in the smooth topos.
 public type TangentBundle<M> is {
     vectors: List<TangentVector<M>>,
 };
 
-/// Pushforward of a smooth map f : M → N along a tangent vector.
-/// Tf : TM → TN sends (p, v) ↦ (f(p), Df_p(v)).
+/// Push a tangent vector (p, v) to (f(p), Df_p(v)). The differential
+/// receives the original base point and the direction at that point.
 @verify(formal)
 public fn pushforward<M, N>(
-    f:  fn(M) -> N,
-    tv: TangentVector<M>,
+    f: fn(&M) -> N,
+    differential: fn(&M, &M) -> N,
+    tv: &TangentVector<M>,
 ) -> TangentVector<N> {
     TangentVector {
-        base_point: f(tv.base_point),
-        direction:  f(tv.direction),
+        base_point: f(&tv.base_point),
+        direction: differential(&tv.base_point, &tv.direction),
     }
 }
 

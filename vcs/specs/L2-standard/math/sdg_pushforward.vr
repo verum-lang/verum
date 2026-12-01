@@ -1,0 +1,56 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, sdg, calculus, tangent
+module tangent_pushforward;
+mount core.math.sdg.{TangentVector, pushforward};
+
+fn translate(x: &Float) -> Float { *x + 4.0 }
+fn translate_direction(x: &Float, v: &Float) -> Float { *v }
+fn square(x: &Float) -> Float { *x * *x }
+fn square_direction(x: &Float, v: &Float) -> Float { 2.0 * *x * *v }
+fn constant(x: &Float) -> Float { 7.0 }
+fn zero_direction(x: &Float, v: &Float) -> Float { 0.0 }
+fn components(value: &TangentVector<Float>, point: Float, tangent: Float) -> Bool {
+    *value.base_point() == point && *value.direction() == tangent
+}
+
+fn probe_square() -> Int {
+    let input = TangentVector.new(-3.0, 2.0);
+    let output = pushforward(square, square_direction, &input);
+    if components(&output, 9.0, -12.0) && components(&input, -3.0, 2.0) { 1 } else { 0 }
+}
+
+fn probe_constant() -> Int {
+    let input = TangentVector.new(5.0, -8.0);
+    let output = pushforward(constant, zero_direction, &input);
+    if components(&output, 7.0, 0.0) { 1 } else { 0 }
+}
+
+fn probe_composition() -> Int {
+    let input = TangentVector.new(-3.0, 2.0);
+    let shifted = pushforward(translate, translate_direction, &input);
+    if !components(&shifted, 1.0, 2.0) { return 0; }
+    let composed = pushforward(square, square_direction, &shifted);
+    if components(&composed, 1.0, 4.0) && components(&input, -3.0, 2.0) { 1 } else { 0 }
+}
+
+// The point and direction stay owned by the caller when a map targets a different type.
+type affine Coordinate is { value: Int };
+fn project(x: &Coordinate) -> Int { 3 * x.value + 5 }
+fn project_direction(x: &Coordinate, v: &Coordinate) -> Int { 3 * v.value }
+fn probe_affine() -> Int {
+    let input = TangentVector.new(Coordinate { value: 4 }, Coordinate { value: -2 });
+    let output = pushforward(project, project_direction, &input);
+    if *output.base_point() != 17 || *output.direction() != -6 { return 0; }
+    if input.base_point().value == 4 && input.direction().value == -2 { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_square() != 1 { return 11; }
+    if probe_constant() != 1 { return 12; }
+    if probe_composition() != 1 { return 13; }
+    if probe_affine() != 1 { return 14; }
+    0
+}
