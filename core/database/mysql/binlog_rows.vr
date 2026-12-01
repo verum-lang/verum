@@ -140,6 +140,7 @@ public const COL_TYPE_GEOMETRY:    Int = 0xFF;
 // TABLE_MAP_EVENT
 // =============================================================================
 
+@derive(Clone)
 public type ColumnMeta is {
     /// Raw column_type byte from TABLE_MAP.column_types[i].
     column_type: Int,
@@ -165,6 +166,7 @@ public type ColumnMeta is {
     string_values: List<Text>,
 };
 
+@derive(Clone)
 public type TableMapEvent is {
     table_id: Int,
     flags: Int,
@@ -644,6 +646,12 @@ public type RowsEvent is {
     kind: RowEventKind,
 };
 
+implement RowsEvent {
+    public(in core.database.mysql) fn table_id(&self) -> Int { self.table_id }
+
+    public(in core.database.mysql) fn into_kind(self) -> RowEventKind { self.kind }
+}
+
 public fn decode_rows_event_body(buf: &[Byte], kind: RowEventKind)
     -> Result<RowsEvent, DbError>
 {
@@ -652,11 +660,13 @@ public fn decode_rows_event_body(buf: &[Byte], kind: RowEventKind)
         Result.Ok(v)  => v,
         Result.Err(_) => { return Result.Err(bad_rows("ROWS.flags")); }
     };
-    // V2 has 2-byte extra_data_length right after flags.
-    let extra_len = match read_u16_le(buf, 8) {
+    // The V2 variable-header width includes its two length bytes.
+    let header_len = match read_u16_le(buf, 8) {
         Result.Ok(v)  => v,
         Result.Err(_) => { return Result.Err(bad_rows("ROWS.extra_data_length")); }
     };
+    if header_len < 2 { return Result.Err(bad_rows("ROWS.extra_data_length")); }
+    let extra_len = header_len - 2;
     let extra_data = match read_bytes(buf, 10, extra_len) {
         Result.Ok(b)  => b,
         Result.Err(_) => { return Result.Err(bad_rows("ROWS.extra_data")); }
@@ -677,7 +687,7 @@ public fn decode_rows_event_body(buf: &[Byte], kind: RowEventKind)
     };
     off = off + bitmap_bytes;
 
-    let cols_after = match kind {
+    let cols_after: List<Byte> = match kind {
         // Both UPDATE_ROWS_V2 and PARTIAL_UPDATE_ROWS carry the
         // AFTER bitmap (PARTIAL_UPDATE shares the standard prefix
         // with UPDATE_ROWS_V2; the partial-vs-full distinction

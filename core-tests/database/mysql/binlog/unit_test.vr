@@ -180,3 +180,34 @@ fn test_json_diff_vector_rejects_malformed_fields() {
 }
 
 fn main() {}
+
+mount core.database.mysql.binlog_rows.{
+    DecodedRows, RowEventKind, RowValue,
+    decode_rows_event_body, decode_table_map_body, decode_with_table_map,
+};
+
+@test
+fn row_event_header_length_includes_its_own_two_bytes() {
+    let schema: List<Byte> = [7,0,0,0,0,0, 0,0, 1,115,0, 1,116,0, 1,2,0,0];
+    let table = decode_table_map_body(schema.as_slice()).unwrap();
+    let empty_header: List<Byte> = [7,0,0,0,0,0, 0,0, 2,0, 1,1, 0,0x34,0x12];
+    let opaque_header: List<Byte> = [7,0,0,0,0,0, 0,0, 3,0, 0xFE, 1,1, 0,0x34,0x12];
+    for bytes in [empty_header, opaque_header] {
+        let event = decode_rows_event_body(bytes.as_slice(), RowEventKind.RkWrite).unwrap();
+        match decode_with_table_map(&event, &table).unwrap() {
+            DecodedRows.DrSimple(rows) => {
+                assert_eq(rows.len(), 1);
+                assert(&rows[0].as_slice()[0] is RowValue.RvInt(4660));
+            }
+            _ => panic("expected one write image"),
+        }
+    }
+}
+
+@test
+fn short_row_event_headers_are_rejected() {
+    let impossible: List<Byte> = [7,0,0,0,0,0, 0,0, 1,0, 1,1, 0,42];
+    let truncated: List<Byte> = [7,0,0,0,0,0, 0,0, 5,0, 0xFE];
+    assert(decode_rows_event_body(impossible.as_slice(), RowEventKind.RkWrite).is_err());
+    assert(decode_rows_event_body(truncated.as_slice(), RowEventKind.RkWrite).is_err());
+}
