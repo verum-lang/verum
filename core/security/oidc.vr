@@ -74,8 +74,9 @@ module core.security.oidc;
 // which principle 2 — no magic, every dependency explicit — forbids
 // twice over.
 mount core.context.standard.{Logger};
-mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
+mount base.{Result, Ok, Err, Maybe, Some, None, Text};
 mount collections.{List, Map, Set};
+mount core.base.memory.Shared;
 mount core.net.http.{HttpClient, Request, StatusCode, HttpError};
 mount core.security.jwt.{
     JwtAlgorithm, JwtKey, JwtError, JwtHeader, JwtPayload,
@@ -83,9 +84,9 @@ mount core.security.jwt.{
     decode_header_only,
 };
 mount core.encoding.json.{
-    JsonValue, JsonMap, decode,
+    JsonValue, JsonMap, decode, decode_bytes_strict,
 };
-mount core.encoding.base64.{decode_url_no_pad as b64url_decode};
+mount core.encoding.base64.{decode_url_no_pad as b64url_decode, encode_url_no_pad as b64url_encode};
 mount sync.rwlock.{RwLock};
 mount time.rfc3339.{Rfc3339Time};
 mount time.system_time.{epoch_seconds};
@@ -117,7 +118,7 @@ public const DEFAULT_LEEWAY_SECONDS: Int = 60;
 // Discovery document
 // =============================================================================
 
-@derive(Clone, Debug, Eq)
+@derive(Clone, Debug, PartialEq)
 public type OidcProviderConfig is {
     /// Issuer identifier — MUST match the `iss` claim of issued JWTs
     /// EXACTLY (no scheme normalisation, no trailing-slash leniency).
@@ -272,13 +273,7 @@ fn contains_supported_alg(algs: &List<Text>) -> Bool {
 }
 
 fn is_supported_alg(s: &Text) -> Bool {
-    match s.as_str() {
-        "RS256" | "RS384" | "RS512" => true,
-        "PS256" | "PS384" | "PS512" => true,
-        "ES256" | "ES384" | "ES512" => true,
-        "EdDSA" => true,
-        _ => false,
-    }
+    s == &"EdDSA"
 }
 
 // =============================================================================
@@ -293,25 +288,30 @@ fn is_supported_alg(s: &Text) -> Bool {
 
 @derive(Clone, Debug)
 public type Jwks is {
+    entries: Shared<JwksEntries>,
+};
+
+type JwksEntries is {
     keys: List<JwtKey>,
     /// Map kid → index into `keys` for O(1) lookup.
     by_kid: Map<Text, Int>,
 };
 
 public fn jwks_lookup<'a>(jwks: &'a Jwks, kid: &Text) -> Maybe<&'a JwtKey> {
-    match jwks.by_kid.get(kid) {
-        Maybe.Some(idx) => Maybe.Some(&jwks.keys[*idx]),
+    match jwks.entries.by_kid.get(kid.clone()) {
+        Maybe.Some(idx) => Maybe.Some(&jwks.entries.keys[idx]),
         Maybe.None      => Maybe.None,
     }
 }
 
-public fn jwks_size(jwks: &Jwks) -> Int { jwks.keys.len() }
+public fn jwks_size(jwks: &Jwks) -> Int { jwks.entries.keys.len() }
 
 public type JwksError is
     | NetworkError(HttpError)
     | InvalidStatus(StatusCode)
     | TooLarge { size: Int, limit: Int }
     | InvalidJson(Text)
+    | CachePoisoned
     | InvalidKey { index: Int, reason: Text };
 
 implement Display for JwksError {
@@ -321,6 +321,7 @@ implement Display for JwksError {
             InvalidStatus(s)       => f.write_str(f"oidc/jwks: HTTP {s}".as_str()),
             TooLarge { size, limit } => f.write_str(f"oidc/jwks: response too large ({size} > {limit})".as_str()),
             InvalidJson(reason)    => f.write_str(f"oidc/jwks: invalid JSON: {reason}".as_str()),
+            CachePoisoned          => f.write_str("oidc/jwks: cache lock is poisoned"),
             InvalidKey { index, reason } => f.write_str(f"oidc/jwks: invalid key[{index}]: {reason}".as_str()),
         }
     }
@@ -340,46 +341,85 @@ public async fn fetch_jwks<C: HttpClient>(
     if !resp.is_success() {
         return Result.Err(JwksError.InvalidStatus(resp.status_code()));
     }
-    let body = resp.body_bytes();
-    if body.len() > MAX_JWKS_BYTES {
-        return Result.Err(JwksError.TooLarge { size: body.len(), limit: MAX_JWKS_BYTES });
-    }
-    let text = Text.from_utf8(body).map_err(|e| JwksError.InvalidJson(e.to_text()))?;
-    let value = decode(&text)
-        .map_err(|e| JwksError.InvalidJson(f"{e}"))?;
-    parse_jwks(&value)
+    decode_jwks(resp.body_bytes())
 }
 
-fn parse_jwks(value: &JsonValue) -> Result<Jwks, JwksError> {
-    let obj = value.as_object()
-        .ok_or_else(|| JwksError.InvalidJson("not an object".to_text()))?;
-    let keys_arr = obj.get("keys").and_then(|v| v.as_array())
-        .ok_or_else(|| JwksError.InvalidJson("missing or invalid 'keys' array".to_text()))?;
+/// Decode a public verification key set from UTF-8. Keys for unsupported
+/// algorithms or uses are skipped. Duplicate eligible key identifiers are ambiguous.
+public fn decode_jwks(bytes: &[Byte]) -> Result<Jwks, JwksError> {
+    if bytes.len() > MAX_JWKS_BYTES {
+        return Result.Err(JwksError.TooLarge { size: bytes.len(), limit: MAX_JWKS_BYTES });
+    }
+    let value = decode_bytes_strict(bytes, MAX_JWKS_BYTES)
+        .map_err(|error| JwksError.InvalidJson(f"{error}"))?;
+    let obj = value.as_object().ok_or(JwksError.InvalidJson("expected a JWK set object"))?;
+    let rows = match obj.get_ref_by_owned_key("keys") {
+        Maybe.Some(JsonValue.JsonArray(items)) => items,
+        _ => return Result.Err(JwksError.InvalidJson("expected a keys array")),
+    };
     let mut keys: List<JwtKey> = List.new();
     let mut by_kid: Map<Text, Int> = Map.new();
-    let mut i: Int = 0;
-    while i < keys_arr.len() {
-        let k_obj = keys_arr[i].as_object()
-            .ok_or_else(|| JwksError.InvalidKey { index: i, reason: "not an object".to_text() })?;
-        let key = parse_jwk(&k_obj)
+    for i in 0..rows.len() {
+        let fields = rows[i].as_object()
+            .ok_or(JwksError.InvalidKey { index: i, reason: "expected a JWK object" })?;
+        let key = verification_jwk(fields)
             .map_err(|reason| JwksError.InvalidKey { index: i, reason })?;
-        if let Maybe.Some(kid) = jwt_key_kid(&key) {
-            by_kid.insert(kid, keys.len());
+        if let Maybe.Some((kid, material)) = key {
+            if let Maybe.Some(id) = kid {
+                if by_kid.insert(id, keys.len()).is_some() {
+                    return Result.Err(JwksError.InvalidKey { index: i, reason: "duplicate verification key identifier" });
+                }
+            }
+            keys.push(material);
         }
-        keys.push(key);
-        i = i + 1;
     }
-    Result.Ok(Jwks { keys, by_kid })
+    Result.Ok(Jwks { entries: Shared.new(JwksEntries { keys, by_kid }) })
 }
 
-/// Parse a single JWK into a `JwtKey`. Delegates to
-/// `core.security.jwt.JwtKey.from_jwk_object` for the actual
-/// per-algorithm decoding (RSA n+e, EC x+y+crv, OKP x+crv).
-fn parse_jwk(obj: &JsonMap) -> Result<JwtKey, Text> {
-    JwtKey.from_jwk_object(obj).map_err(|e| f"{e}")
+fn optional_jwk_text(fields: &JsonMap, name: Text) -> Result<Maybe<Text>, Text> {
+    match fields.get(name) {
+        Maybe.None => Result.Ok(Maybe.None),
+        Maybe.Some(JsonValue.JsonString(text)) => Result.Ok(Maybe.Some(text)),
+        _ => Result.Err("expected a JWK string member"),
+    }
 }
 
-fn jwt_key_kid(k: &JwtKey) -> Maybe<Text> { k.kid() }
+fn verification_jwk(fields: &JsonMap) -> Result<Maybe<(Maybe<Text>, JwtKey)>, Text> {
+    match optional_jwk_text(fields, "kty")? {
+        Maybe.Some(kind) if kind == "OKP" => {}
+        _ => return Result.Ok(Maybe.None),
+    }
+    match optional_jwk_text(fields, "crv")? {
+        Maybe.Some(curve) if curve == "Ed25519" => {}
+        _ => return Result.Ok(Maybe.None),
+    }
+    if let Maybe.Some(alg) = optional_jwk_text(fields, "alg")? {
+        if !is_supported_alg(&alg) { return Result.Ok(Maybe.None); }
+    }
+    if let Maybe.Some(usage) = optional_jwk_text(fields, "use")? {
+        if usage != "sig" { return Result.Ok(Maybe.None); }
+    }
+    if let Maybe.Some(ops) = fields.get_ref_by_owned_key("key_ops") {
+        let ops = ops.as_array().ok_or("expected a key_ops array")?;
+        let mut verify = false;
+        for i in 0..ops.len() {
+            let op = ops[i].as_string().ok_or("expected a key operation name")?;
+            if op == "verify" { verify = true; }
+        }
+        if !verify { return Result.Ok(Maybe.None); }
+    }
+    if fields.contains_key("d") { return Result.Err("expected a public Ed25519 key"); }
+    let encoded_member = optional_jwk_text(fields, "x")?;
+    let encoded = encoded_member.ok_or("missing Ed25519 public key")?;
+    if encoded.len() != 43 { return Result.Err("invalid Ed25519 public key length"); }
+    let bytes = b64url_decode(&encoded).map_err(|_| "invalid Ed25519 base64url")?;
+    if bytes.len() != 32 || b64url_encode(bytes.as_slice()) != encoded {
+        return Result.Err("expected a canonical 32-byte Ed25519 key");
+    }
+    let mut key: [Byte; 32] = [0_u8; 32];
+    for i in 0..32 { key[i] = bytes[i]; }
+    Result.Ok(Maybe.Some((optional_jwk_text(fields, "kid")?, JwtKey.Ed25519Public(key))))
+}
 
 // =============================================================================
 // JWKS cache
@@ -394,10 +434,8 @@ fn jwt_key_kid(k: &JwtKey) -> Maybe<Text> { k.kid() }
 //     handles graceful key rotation without requiring callers to
 //     wait for TTL expiry.
 //
-// Concurrency: an `RwLock<Inner>` allows many concurrent reads and
-// serialises refreshes. A single in-flight refresh is enforced via a
-// pending counter; concurrent callers that encounter an in-flight
-// refresh wait for it rather than launching their own.
+// The lock protects the cached snapshot. The HTTP request runs after the
+// read guard has been released, so concurrent misses may start separate requests.
 
 @derive(Debug)
 public type JwksCache<C: HttpClient> is {
@@ -411,8 +449,6 @@ public type JwksCache<C: HttpClient> is {
 type JwksCacheInner is {
     jwks:        Maybe<Jwks>,
     expires_at:  Int, // epoch seconds
-    last_refresh_ok_at: Int,
-    last_refresh_err:   Maybe<Text>,
 };
 
 public fn jwks_cache_new<C: HttpClient>(
@@ -427,8 +463,6 @@ public fn jwks_cache_new<C: HttpClient>(
         inner: RwLock.new(JwksCacheInner {
             jwks: Maybe.None,
             expires_at: 0,
-            last_refresh_ok_at: 0,
-            last_refresh_err: Maybe.None,
         }),
     }
 }
@@ -439,26 +473,23 @@ public async fn jwks_cache_get_key_for_kid<C: HttpClient>(
 ) -> Result<JwtKey, JwksError> {
     let now = epoch_seconds();
     {
-        let inner = cache.inner.read().await;
+        let inner = match cache.inner.read() {
+            Result.Ok(guard) => guard,
+            Result.Err(_) => return Result.Err(JwksError.CachePoisoned),
+        };
         if let Maybe.Some(jwks) = &inner.jwks {
             if now < inner.expires_at {
-                if let Maybe.Some(k) = jwks_lookup(jwks, kid) {
-                    return Result.Ok(k.clone());
+                if let Maybe.Some(k) = owned_verification_key(jwks, kid) {
+                    return Result.Ok(k);
                 }
             }
         }
     }
-    // Refresh path — write lock.
     let fresh = fetch_jwks(&cache.client, &cache.jwks_uri).await?;
-    {
-        let mut inner = cache.inner.write().await;
-        inner.jwks = Maybe.Some(fresh.clone());
-        inner.expires_at = now + cache.ttl_seconds;
-        inner.last_refresh_ok_at = now;
-        inner.last_refresh_err = Maybe.None;
-    }
-    match jwks_lookup(&fresh, kid) {
-        Maybe.Some(k) => Result.Ok(k.clone()),
+    let key = owned_verification_key(&fresh, kid);
+    publish_jwks(cache, fresh)?;
+    match key {
+        Maybe.Some(k) => Result.Ok(k),
         Maybe.None    => Result.Err(JwksError.InvalidKey {
             index: -1,
             reason: f"kid '{kid}' not found in JWKS even after refresh",
@@ -466,16 +497,27 @@ public async fn jwks_cache_get_key_for_kid<C: HttpClient>(
     }
 }
 
+fn owned_verification_key(jwks: &Jwks, kid: &Text) -> Maybe<JwtKey> {
+    match jwks_lookup(jwks, kid) {
+        Maybe.Some(JwtKey.Ed25519Public(bytes)) => Maybe.Some(JwtKey.Ed25519Public(*bytes)),
+        _ => Maybe.None,
+    }
+}
+
 public async fn jwks_cache_force_refresh<C: HttpClient>(
     cache: &JwksCache<C>,
 ) -> Result<(), JwksError> {
     let fresh = fetch_jwks(&cache.client, &cache.jwks_uri).await?;
-    let now = epoch_seconds();
-    let mut inner = cache.inner.write().await;
+    publish_jwks(cache, fresh)
+}
+
+fn publish_jwks<C: HttpClient>(cache: &JwksCache<C>, fresh: Jwks) -> Result<(), JwksError> {
+    let mut inner = match cache.inner.write() {
+        Result.Ok(guard) => guard,
+        Result.Err(_) => return Result.Err(JwksError.CachePoisoned),
+    };
     inner.jwks = Maybe.Some(fresh);
-    inner.expires_at = now + cache.ttl_seconds;
-    inner.last_refresh_ok_at = now;
-    inner.last_refresh_err = Maybe.None;
+    inner.expires_at = epoch_seconds().saturating_add(cache.ttl_seconds);
     Result.Ok(())
 }
 
@@ -571,51 +613,22 @@ public async fn verify_oidc_token<C: HttpClient>(
     // Step 1: peek at the JWT header to extract `kid` + `alg`.
     let header = decode_header_only(token)
         .map_err(|e| OidcVerifyError.MalformedToken(f"header decode: {e}"))?;
-    if !is_jwt_alg_supported(&header.alg) {
-        return Result.Err(OidcVerifyError.UnsupportedAlgorithm(jwt_alg_to_text(&header.alg)));
+    if !is_jwt_alg_supported(header.algorithm()) {
+        return Result.Err(OidcVerifyError.UnsupportedAlgorithm(jwt_alg_to_text(header.algorithm())));
     }
-    let kid = header.kid.ok_or_else(|| OidcVerifyError.MissingKid)?;
-
-    // Step 2: resolve the verification key from the JWKS cache.
+    let kid = header.key_id().ok_or(OidcVerifyError.MissingKid)?;
     let key = jwks_cache_get_key_for_kid(cache, &kid).await
-        .map_err(|e| OidcVerifyError.KeyLookupFailed(e))?;
+        .map_err(|error| OidcVerifyError.KeyLookupFailed(error))?;
 
-    // Step 3: signature verification + claim canonicalisation.
-    //
-    // Every field below is one `VerifyOptions` actually declares. The
-    // previous literal named `leeway_seconds`, `require_iat`, `require_exp`
-    // and `require_nbf` — NONE of which exist on the type — so the
-    // positional slots were filled from unrelated values: the algorithm
-    // allow-list received an integer and the issuer expectation a boolean,
-    // while `now_unix` and `clock_skew_sec` were never set at all. It
-    // compiled because the layout of this cross-module type was not
-    // available and the field indices were GUESSED (FIELD-GUESS-HARD-1).
     let now = epoch_seconds();
-    let verify_opts = VerifyOptions {
-        // Fails CLOSED: `algo_allowed` scans the list and returns false when
-        // it is empty, so this must be spelled out. It restates the policy
-        // `is_jwt_alg_supported` applied to the header above, deliberately —
-        // the allow-list is the defence that survives if that gate is ever
-        // loosened, which is exactly the algorithm-confusion case the field
-        // was declared for.
-        allowed_algorithms: oidc_allowed_algorithms(),
-        // `iss` and `aud` are enforced by `enforce_constraints` below, which
-        // reports the OIDC-specific IssuerMismatch / AudienceMismatch. One
-        // authority, so the two layers cannot disagree.
-        expected_iss:       Maybe.None,
-        expected_aud:       Maybe.None,
-        // Same clock and same tolerance as `enforce_constraints`, so the JWT
-        // layer can only reject what this function would reject anyway.
-        now_unix:           now,
-        clock_skew_sec:     opts.leeway_seconds,
-    };
+    let verify_opts = VerifyOptions.new(oidc_allowed_algorithms(), now, opts.leeway_seconds);
     let payload = jwt_verify_compact(token, &key, &verify_opts)
         .map_err(|e| match e {
             // An algorithm refusal is not a bad signature, and here the
             // right answer needs no invention — the header's alg IS the
             // rejected one.
             JwtError.AlgorithmMismatch | JwtError.AlgNone =>
-                OidcVerifyError.UnsupportedAlgorithm(jwt_alg_to_text(&header.alg)),
+                OidcVerifyError.UnsupportedAlgorithm(jwt_alg_to_text(header.algorithm())),
             // `Expired` / `NotYetValid` stay `SignatureFailed`, which reads
             // worse than it is, and the reason is worth stating rather than
             // hiding: both layers now share one clock and one tolerance, so
@@ -638,53 +651,65 @@ fn enforce_constraints(
     opts: &OidcVerifyOptions,
     now: Int,
 ) -> Result<(), OidcVerifyError> {
-    // iss
-    match &payload.iss {
-        Maybe.Some(iss) if iss == &opts.issuer => {}
-        Maybe.Some(iss) => return Result.Err(OidcVerifyError.IssuerMismatch { expected: opts.issuer.clone(), found: iss.clone() }),
-        Maybe.None => return Result.Err(OidcVerifyError.IssuerMismatch { expected: opts.issuer.clone(), found: "<missing>".to_text() }),
+    let claims = payload.claims().as_object().ok_or(OidcVerifyError.MalformedToken("expected a claims object"))?;
+    let issuer = match claims.get("iss") {
+        Maybe.Some(JsonValue.JsonString(value)) => value,
+        _ => return Result.Err(OidcVerifyError.RequiredClaimMissing("iss")),
+    };
+    if issuer != opts.issuer {
+        return Result.Err(OidcVerifyError.IssuerMismatch { expected: opts.issuer.clone(), found: issuer });
     }
-    // aud
-    match audience_matches(&payload.aud, &opts.audience) {
-        true => {}
-        false => return Result.Err(OidcVerifyError.AudienceMismatch {
-            expected: audience_describe(&opts.audience),
-            found:    payload.aud.clone(),
-        }),
+    match claims.get("sub") {
+        Maybe.Some(JsonValue.JsonString(subject)) if !subject.is_empty() => {}
+        _ => return Result.Err(OidcVerifyError.RequiredClaimMissing("sub")),
     }
-    // exp + leeway
-    if let Maybe.Some(exp) = payload.exp {
-        if now > exp + opts.leeway_seconds {
-            return Result.Err(OidcVerifyError.TokenExpired { exp, now });
-        }
-    }
-    // nbf + leeway
-    if let Maybe.Some(nbf) = payload.nbf {
-        if now + opts.leeway_seconds < nbf {
-            return Result.Err(OidcVerifyError.TokenNotYetValid { nbf, now });
-        }
-    }
-    // max_age
-    if opts.max_age_seconds > 0 {
-        if let Maybe.Some(iat) = payload.iat {
-            if now - iat > opts.max_age_seconds + opts.leeway_seconds {
-                return Result.Err(OidcVerifyError.TokenTooOld { iat, max_age: opts.max_age_seconds, now });
+    let mut audience: List<Text> = List.new();
+    match claims.get("aud") {
+        Maybe.Some(JsonValue.JsonString(value)) => { audience.push(value); }
+        Maybe.Some(JsonValue.JsonArray(values)) => {
+            for i in 0..values.len() {
+                let entry = values[i].as_string().ok_or(OidcVerifyError.MalformedToken("expected a string audience"))?;
+                audience.push(entry);
             }
         }
+        _ => return Result.Err(OidcVerifyError.RequiredClaimMissing("aud")),
     }
-    // required claims
+    if !audience_matches(&audience, &opts.audience) {
+        return Result.Err(OidcVerifyError.AudienceMismatch { expected: audience_describe(&opts.audience), found: audience });
+    }
+    let exp = match claims.get("exp") {
+        Maybe.Some(JsonValue.JsonInt(value)) => value,
+        _ => return Result.Err(OidcVerifyError.RequiredClaimMissing("exp")),
+    };
+    if now.saturating_sub(opts.leeway_seconds) >= exp {
+        return Result.Err(OidcVerifyError.TokenExpired { exp, now });
+    }
+    match claims.get("nbf") {
+        Maybe.Some(JsonValue.JsonInt(nbf)) => {
+            if now.saturating_add(opts.leeway_seconds) < nbf {
+                return Result.Err(OidcVerifyError.TokenNotYetValid { nbf, now });
+            }
+        }
+        Maybe.Some(_) => return Result.Err(OidcVerifyError.MalformedToken("expected an integer nbf")),
+        Maybe.None => {}
+    }
+    let iat = match claims.get("iat") {
+        Maybe.Some(JsonValue.JsonInt(value)) => value,
+        _ => return Result.Err(OidcVerifyError.RequiredClaimMissing("iat")),
+    };
+    if opts.max_age_seconds > 0 && now.saturating_sub(iat) > opts.max_age_seconds.saturating_add(opts.leeway_seconds) {
+        return Result.Err(OidcVerifyError.TokenTooOld { iat, max_age: opts.max_age_seconds, now });
+    }
     for (claim, expected) in opts.required_claims.iter() {
-        match payload.custom.get(claim).and_then(|v| v.as_string()) {
-            Maybe.Some(found) => {
+        match claims.get(claim.clone()) {
+            Maybe.Some(JsonValue.JsonString(found)) => {
                 if found != *expected {
                     return Result.Err(OidcVerifyError.RequiredClaimMismatch {
-                        claim: claim.clone(),
-                        expected: expected.clone(),
-                        found,
+                        claim: claim.clone(), expected: expected.clone(), found,
                     });
                 }
             }
-            Maybe.None => return Result.Err(OidcVerifyError.RequiredClaimMissing(claim.clone())),
+            _ => return Result.Err(OidcVerifyError.RequiredClaimMissing(claim.clone())),
         }
     }
     Result.Ok(())
@@ -727,30 +752,17 @@ fn audience_matches(token_aud: &List<Text>, opts: &OidcAudience) -> Bool {
     }
 }
 
-/// The algorithms an OIDC ID token may be signed with — the asymmetric
-/// families only, mirroring `is_jwt_alg_supported`.
+/// Public-key algorithms shared by the JWK decoder and the JWT verification API.
 ///
 /// Exists as a value because `VerifyOptions.allowed_algorithms` fails
 /// closed: an empty list rejects every algorithm, so "leave it out" is not
 /// a way to say "no restriction".
 fn oidc_allowed_algorithms() -> List<JwtAlgorithm> {
-    [
-        JwtAlgorithm.RS256, JwtAlgorithm.RS384, JwtAlgorithm.RS512,
-        JwtAlgorithm.PS256, JwtAlgorithm.PS384, JwtAlgorithm.PS512,
-        JwtAlgorithm.ES256, JwtAlgorithm.ES384, JwtAlgorithm.ES512,
-        JwtAlgorithm.EdDSA,
-    ]
+    [JwtAlgorithm.EdDSA]
 }
 
 fn is_jwt_alg_supported(alg: &JwtAlgorithm) -> Bool {
-    match alg {
-        JwtAlgorithm.HS256 | JwtAlgorithm.HS384 | JwtAlgorithm.HS512 => false, // symmetric — never used in OIDC
-        JwtAlgorithm.RS256 | JwtAlgorithm.RS384 | JwtAlgorithm.RS512 => true,
-        JwtAlgorithm.PS256 | JwtAlgorithm.PS384 | JwtAlgorithm.PS512 => true,
-        JwtAlgorithm.ES256 | JwtAlgorithm.ES384 | JwtAlgorithm.ES512 => true,
-        JwtAlgorithm.EdDSA => true,
-        JwtAlgorithm.None  => false, // RFC 8725 §3.1
-    }
+    alg is JwtAlgorithm.EdDSA
 }
 
 fn jwt_alg_to_text(alg: &JwtAlgorithm) -> Text {

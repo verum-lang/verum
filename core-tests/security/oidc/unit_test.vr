@@ -2,13 +2,14 @@
 // core-tests/security/oidc/unit_test.vr
 // =============================================================================
 //
-// `core/security/oidc.vr` — OpenID Connect discovery + JWKS constants.
+// OpenID Connect discovery limits and public verification-key decoding.
 // =============================================================================
 
 mount core.security.oidc.{
     DISCOVERY_PATH, MAX_DISCOVERY_BYTES, MAX_JWKS_BYTES,
-    DEFAULT_JWKS_TTL_SECONDS, DEFAULT_LEEWAY_SECONDS,
+    DEFAULT_JWKS_TTL_SECONDS, DEFAULT_LEEWAY_SECONDS, decode_jwks, jwks_lookup, jwks_size,
 };
+mount core.security.jwt.{JwtAlgorithm, JwtError, JwtKey, decode_header_only};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
@@ -91,6 +92,61 @@ fn test_oidc_constants_positive() {
     assert(MAX_JWKS_BYTES > 0);
     assert(DEFAULT_JWKS_TTL_SECONDS > 0);
     assert(DEFAULT_LEEWAY_SECONDS > 0);
+}
+
+// RFC 8032 test vector 1, expressed as an RFC 8037 public JWK.
+@test
+fn test_jwks_selects_only_verification_keys() {
+    let body = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"other\"},{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"sign-only\",\"key_ops\":[\"sign\"]},{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"active\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"key_ops\":[\"verify\"],\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}]}";
+    let keys = match decode_jwks(body.as_bytes()) {
+        Result.Ok(keys) => keys,
+        Result.Err(_) => panic("valid key set was rejected"),
+    };
+    assert_eq(jwks_size(&keys), 1);
+    assert(jwks_lookup(&keys, &"sign-only").is_none());
+    match jwks_lookup(&keys, &"active") {
+        Maybe.Some(JwtKey.Ed25519Public(key)) => {
+            assert_eq(key[0], 215u8);
+            assert_eq(key[7], 183u8);
+            assert_eq(key[31], 26u8);
+        },
+        _ => panic("verification key missing"),
+    }
+}
+
+@test
+fn test_jwks_refuses_ambiguous_names_and_short_keys() {
+    let key = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"active\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}";
+    let duplicate = "{\"keys\":[" + key + "," + key + "]}";
+    assert(decode_jwks(duplicate.as_bytes()).is_err());
+    let short = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"active\",\"x\":\"AA\"}]}";
+    assert(decode_jwks(short.as_bytes()).is_err());
+}
+
+@test
+fn test_jwks_refuses_private_and_noncanonical_key_material() {
+    let private_key = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\",\"d\":\"unused\"}]}";
+    assert(decode_jwks(private_key.as_bytes()).is_err());
+    let noncanonical = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURp\"}]}";
+    assert(decode_jwks(noncanonical.as_bytes()).is_err());
+}
+
+@test
+fn test_token_header_uses_unambiguous_key_metadata() {
+    let token = "eyJhbGciOiJFZERTQSIsImtpZCI6ImFjdGl2ZSJ9.e30.AA";
+    let header = match decode_header_only(&token) {
+        Result.Ok(header) => header,
+        Result.Err(_) => panic("valid JOSE header was rejected"),
+    };
+    assert(header.algorithm() is JwtAlgorithm.EdDSA);
+    match header.key_id() {
+        Maybe.Some(kid) => assert_eq(kid, "active"),
+        Maybe.None => panic("key identifier missing"),
+    }
+    let duplicate_alg = "eyJhbGciOiJFZERTQSIsImFsZyI6IkVkRFNBIn0.e30.AA";
+    assert(decode_header_only(&duplicate_alg) is Result.Err(JwtError.JsonDecode));
+    let numeric_kid = "eyJhbGciOiJFZERTQSIsImtpZCI6MX0.e30.AA";
+    assert(decode_header_only(&numeric_kid) is Result.Err(JwtError.MalformedToken));
 }
 
 fn main() {}

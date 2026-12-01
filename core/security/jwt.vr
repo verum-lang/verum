@@ -57,7 +57,7 @@ module core.security.jwt;
 
 mount core.collections.list.{List};
 mount core.encoding.base64.{encode_url, decode_url};
-mount core.encoding.json.{JsonValue, parse, stringify};
+mount core.encoding.json.{JsonValue, decode_bytes_strict, stringify};
 mount core.mac.hmac.{hmac_sha256, hmac_sha384, hmac_sha512};
 mount core.security.ecc.ed25519.{
     Ed25519, Ed25519Seed, Ed25519PublicKey, Ed25519Signature,
@@ -232,6 +232,10 @@ public type JwtHeader is {
 };
 
 implement JwtHeader {
+    public fn algorithm(&self) -> &JwtAlgorithm { &self.alg }
+
+    public fn key_id(&self) -> Maybe<Text> { self.kid.clone() }
+
     public fn new(alg: JwtAlgorithm) -> JwtHeader {
         JwtHeader { alg: alg, typ: Text.from("JWT"), kid: Maybe.None }
     }
@@ -325,6 +329,17 @@ public type JwtPayload is {
     signing_input: List<Byte>,
 };
 
+implement VerifyOptions {
+    /// Validate signatures against an explicit algorithm allow-list using the supplied clock.
+    public fn new(allowed_algorithms: List<JwtAlgorithm>, now_unix: Int, clock_skew_sec: Int) -> VerifyOptions {
+        VerifyOptions { allowed_algorithms, expected_iss: Maybe.None, expected_aud: Maybe.None, now_unix, clock_skew_sec }
+    }
+}
+
+implement JwtPayload {
+    public fn claims(&self) -> &JsonValue { &self.claims }
+}
+
 /// Decode ONLY the header of a compact JWT — no signature
 /// verification, no payload decode.
 ///
@@ -392,8 +407,8 @@ public fn verify_compact(
     verify_signature(&header.alg, signing_input.as_slice(), sig_bytes.as_slice(), key)?;
 
     // Parse claims; enforce exp / nbf / iss / aud.
-    let payload_text = Text.from_utf8_unchecked(payload_bytes.as_slice());
-    let claims = core.encoding.json.parse(&payload_text).map_err(|_| JwtError.JsonDecode)?;
+    let claims = decode_bytes_strict(payload_bytes.as_slice(), MAX_JWT_TOKEN_BYTES)
+        .map_err(|_| JwtError.JsonDecode)?;
     check_registered_claims(&claims, opts)?;
 
     Result.Ok(JwtPayload {
@@ -494,33 +509,33 @@ fn verify_signature(
 // =============================================================================
 
 fn parse_header(bytes: &[Byte]) -> Result<JwtHeader, JwtError> {
-    let text = Text.from_utf8_unchecked(bytes);
-    let v = core.encoding.json.parse(&text).map_err(|_| JwtError.JsonDecode)?;
+    let v = decode_bytes_strict(bytes, MAX_JWT_TOKEN_BYTES).map_err(|_| JwtError.JsonDecode)?;
     let obj = match v {
         JsonValue.JsonObject(m) => m,
         _                       => return Result.Err(JwtError.JsonDecode),
     };
-    let alg_text = match obj.get(&Text.from("alg")) {
-        Maybe.Some(JsonValue.JsonString(s)) => s.clone(),
+    let alg_text = match obj.get("alg") {
+        Maybe.Some(JsonValue.JsonString(s)) => s,
         _                              => return Result.Err(JwtError.MalformedToken),
     };
     // "none" is a permanent, unrecoverable no.
-    if alg_text.as_bytes() == b"none" { return Result.Err(JwtError.AlgNone); }
-
-    let alg = match alg_text.as_bytes() {
-        b"HS256" => JwtAlgorithm.HS256,
-        b"HS384" => JwtAlgorithm.HS384,
-        b"HS512" => JwtAlgorithm.HS512,
-        b"EdDSA" => JwtAlgorithm.EdDSA,
+    let alg = match alg_text.as_str() {
+        "none" => return Result.Err(JwtError.AlgNone),
+        "HS256" => JwtAlgorithm.HS256,
+        "HS384" => JwtAlgorithm.HS384,
+        "HS512" => JwtAlgorithm.HS512,
+        "EdDSA" => JwtAlgorithm.EdDSA,
         _        => return Result.Err(JwtError.AlgorithmMismatch),
     };
-    let typ = match obj.get(&Text.from("typ")) {
-        Maybe.Some(JsonValue.JsonString(s)) => s.clone(),
-        _                              => Text.from("JWT"),
+    let typ = match obj.get("typ") {
+        Maybe.Some(JsonValue.JsonString(s)) => s,
+        Maybe.None => Text.from("JWT"),
+        _ => return Result.Err(JwtError.MalformedToken),
     };
-    let kid = match obj.get(&Text.from("kid")) {
-        Maybe.Some(JsonValue.JsonString(s)) => Maybe.Some(s.clone()),
-        _                              => Maybe.None,
+    let kid = match obj.get("kid") {
+        Maybe.Some(JsonValue.JsonString(s)) => Maybe.Some(s),
+        Maybe.None => Maybe.None,
+        _ => return Result.Err(JwtError.MalformedToken),
     };
     Result.Ok(JwtHeader { alg: alg, typ: typ, kid: kid })
 }
