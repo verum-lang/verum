@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: meta, reflection, borrowing
+// @expected-error: E312
+// @expected-error-count: 1
+
+module reflected_attribute_escape;
+mount core.meta.reflection.FieldInfo;
+mount core.meta.attribute.Attribute;
+
+fn leaked(field: FieldInfo) -> Maybe<&Attribute> { field.get_attribute("level") }

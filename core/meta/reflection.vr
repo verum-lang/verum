@@ -160,15 +160,24 @@ public type FieldInfo is {
     span: MetaSpan,
 };
 
+fn find_attribute(attributes: &List<Attribute>, name: &Text) -> Maybe<&Attribute> {
+    let mut i = 0;
+    while i < attributes.len() {
+        if attributes[i].name() == name { return Maybe.Some(&attributes[i]); }
+        i += 1;
+    }
+    Maybe.None
+}
+
 implement FieldInfo {
     /// Check if field has specific attribute
     public fn has_attribute(&self, name: Text) -> Bool {
-        self.attributes.iter().any(|a| a.name == name)
+        self.get_attribute(name).is_some()
     }
 
     /// Get attribute by name
     public fn get_attribute(&self, name: Text) -> Maybe<&Attribute> {
-        self.attributes.iter().find(|a| a.name == name)
+        find_attribute(&self.attributes, &name)
     }
 
     /// Check if field is public
@@ -183,7 +192,13 @@ implement FieldInfo {
 
     /// Check if this is a tuple field (has numeric index, no name)
     public fn is_tuple_field(&self) -> Bool {
-        self.name.is_empty() || self.name.chars().all(|c| c.is_digit(10))
+        let bytes = self.name.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !bytes[i].is_ascii_digit() { return false; }
+            i += 1;
+        }
+        true
     }
 
     /// Get accessor expression for this field
@@ -227,12 +242,12 @@ public type VariantInfo is {
 implement VariantInfo {
     /// Check if variant has specific attribute
     public fn has_attribute(&self, name: Text) -> Bool {
-        self.attributes.iter().any(|a| a.name == name)
+        self.get_attribute(name).is_some()
     }
 
     /// Get attribute by name
     public fn get_attribute(&self, name: Text) -> Maybe<&Attribute> {
-        self.attributes.iter().find(|a| a.name == name)
+        find_attribute(&self.attributes, &name)
     }
 
     /// Check if this is a unit variant (no data)
@@ -255,24 +270,23 @@ implement VariantInfo {
 
     /// Returns pattern like "Maybe.Some(x)" or "Point { x, y }"
     public fn pattern(&self) -> Text {
-        match self.kind {
-            VariantKind.Unit => self.name.clone(),
-            VariantKind.Tuple => {
-                let bindings: Text = self.fields.iter()
-                    .enumerate()
-                    .map(|(i, _)| f"_{i}")
-                    .collect()
-                    .join(", ");
-                f"{self.name}({bindings})"
+        let mut rendered = self.name.clone();
+        if self.is_unit() { return rendered; }
+        let tuple = self.is_tuple();
+        if tuple { rendered.push('('); } else { rendered.push_str(" { "); }
+        let mut i = 0;
+        while i < self.fields.len() {
+            if i > 0 { rendered.push_str(", "); }
+            if tuple {
+                rendered.push('_');
+                rendered.push_int(i);
+            } else {
+                rendered.push_str(&self.fields[i].name);
             }
-            VariantKind.Struct => {
-                let bindings: Text = self.fields.iter()
-                    .map(|f| f.name.clone())
-                    .collect()
-                    .join(", ");
-                f"{self.name} {{ {bindings} }}"
-            }
+            i += 1;
         }
+        if tuple { rendered.push(')'); } else { rendered.push_str(" }"); }
+        rendered
     }
 
     /// Get wildcard pattern (ignores fields)
@@ -341,7 +355,8 @@ implement GenericParam {
         let mut decl: Text = self.name.clone();
 
         if !self.bounds.is_empty() {
-            decl = f"{decl}: {self.bounds.join(" + ")}";
+            decl.push_str(": ");
+            decl.push_str(&Text.join(self.bounds.as_slice(), " + "));
         }
 
         if let Maybe.Some(def) = &self.default {
@@ -407,19 +422,33 @@ implement ProtocolInfo {
 
     /// Get all methods (required + provided)
     public fn all_methods(&self) -> List<&FunctionInfo> {
-        self.required_methods.iter()
-            .chain(self.provided_methods.iter())
-            .collect()
+        let mut methods: List<&FunctionInfo> = List.with_capacity(self.required_methods.len() + self.provided_methods.len());
+        let mut i = 0;
+        while i < self.required_methods.len() {
+            methods.push(&self.required_methods[i]);
+            i += 1;
+        }
+        i = 0;
+        while i < self.provided_methods.len() {
+            methods.push(&self.provided_methods[i]);
+            i += 1;
+        }
+        methods
     }
 
     /// Check if protocol has associated type
     public fn has_associated_type(&self, name: Text) -> Bool {
-        self.associated_types.iter().any(|at| at.name == name)
+        self.get_associated_type(name).is_some()
     }
 
     /// Get associated type by name
     public fn get_associated_type(&self, name: Text) -> Maybe<&AssociatedTypeInfo> {
-        self.associated_types.iter().find(|at| at.name == name)
+        let mut i = 0;
+        while i < self.associated_types.len() {
+            if self.associated_types[i].name == name { return Maybe.Some(&self.associated_types[i]); }
+            i += 1;
+        }
+        Maybe.None
     }
 }
 
@@ -499,7 +528,8 @@ public type FunctionInfo is {
 implement FunctionInfo {
     /// Get self parameter if present
     public fn self_param(&self) -> Maybe<&ParamInfo> {
-        self.params.first().filter(|p| p.is_self())
+        if self.params.is_empty() || !self.params[0].is_self() { Maybe.None }
+        else { Maybe.Some(&self.params[0]) }
     }
 
     /// Check if this is a method (has self parameter)
@@ -514,7 +544,13 @@ implement FunctionInfo {
 
     /// Get non-self parameters
     public fn non_self_params(&self) -> List<&ParamInfo> {
-        self.params.iter().filter(|p| !p.is_self()).collect()
+        let mut params: List<&ParamInfo> = List.new();
+        let mut i = 0;
+        while i < self.params.len() {
+            if !self.params[i].is_self() { params.push(&self.params[i]); }
+            i += 1;
+        }
+        params
     }
 
     /// Check if function requires specific context
@@ -524,29 +560,34 @@ implement FunctionInfo {
 
     /// Get function signature as string
     public fn signature(&self) -> Text {
-        let params: Text = self.params.iter()
-            .map(|p| p.declaration())
-            .collect()
-            .join(", ");
-
-        let mut sig = f"fn {self.name}";
-
+        let mut sig = Text.from("fn ");
+        sig.push_str(&self.name);
         if !self.generics.is_empty() {
-            let gens: Text = self.generics.iter()
-                .map(|g| g.declaration())
-                .collect()
-                .join(", ");
-            sig = f"{sig}<{gens}>";
+            sig.push('<');
+            let mut i = 0;
+            while i < self.generics.len() {
+                if i > 0 { sig.push_str(", "); }
+                sig.push_str(&self.generics[i].declaration());
+                i += 1;
+            }
+            sig.push('>');
         }
-
-        sig = f"{sig}({params})";
-
+        sig.push('(');
+        let mut i = 0;
+        while i < self.params.len() {
+            if i > 0 { sig.push_str(", "); }
+            sig.push_str(&self.params[i].declaration());
+            i += 1;
+        }
+        sig.push(')');
         if self.return_type != "()" {
-            sig = f"{sig} -> {self.return_type}";
+            sig.push_str(" -> ");
+            sig.push_str(&self.return_type);
         }
-
         if !self.contexts.is_empty() {
-            sig = f"{sig} using [{self.contexts.join(", ")}]";
+            sig.push_str(" using [");
+            sig.push_str(&Text.join(self.contexts.as_slice(), ", "));
+            sig.push(']');
         }
 
         sig
@@ -600,7 +641,7 @@ implement ParamInfo {
                 Maybe.Some(SelfKind.Ref) => "&self",
                 Maybe.Some(SelfKind.RefMut) => "&mut self",
                 Maybe.None => "self",
-            }.to_string()
+            }
         } else {
             let mut decl = self.name.clone();
             if self.is_mut {
@@ -652,10 +693,10 @@ implement Visibility {
     /// Get keyword for this visibility
     public fn keyword(&self) -> Maybe<Text> {
         match self {
-            Public => Maybe.Some("public".to_string()),
+            Public => Maybe.Some("public"),
             Private => Maybe.None,
-            Crate => Maybe.Some("public(crate)".to_string()),
-            Super => Maybe.Some("public(super)".to_string()),
+            Crate => Maybe.Some("public(crate)"),
+            Super => Maybe.Some("public(super)"),
             In(path) => Maybe.Some(f"public(in {path})"),
         }
     }
@@ -689,7 +730,7 @@ implement PrimitiveType {
             Float32 => "Float32", Float64 => "Float64",
             Text => "Text",
             Unit => "()",
-        }.to_string()
+        }
     }
 
     /// Get size in bytes
@@ -871,9 +912,9 @@ implement LifetimeParam {
     /// Get lifetime syntax ('a, 'static, etc.)
     public fn syntax(&self) -> Text {
         if self.is_static {
-            "'static".to_string()
+            "'static"
         } else if self.is_anonymous {
-            "'_".to_string()
+            "'_"
         } else {
             f"'{self.name}"
         }
@@ -881,12 +922,12 @@ implement LifetimeParam {
 
     /// Get declaration with bounds
     public fn declaration(&self) -> Text {
-        let base: Text = self.syntax();
-        if self.bounds.is_empty() {
-            base
-        } else {
-            f"{base}: {self.bounds.iter().map(|b| f"'{b}").join(" + ")}"
+        let mut declaration = self.syntax();
+        if !self.bounds.is_empty() {
+            declaration.push_str(": '");
+            declaration.push_str(&Text.join(self.bounds.as_slice(), " + '"));
         }
+        declaration
     }
 
     /// Check if this lifetime has explicit bounds
@@ -974,9 +1015,9 @@ implement OwnershipInfo {
         } else if !self.blocking_fields.is_empty() {
             Maybe.Some(f"contains non-Copy field(s): {self.blocking_fields.join(", ")}")
         } else if self.has_drop {
-            Maybe.Some("has custom Drop implementation".to_string())
+            Maybe.Some("has custom Drop implementation")
         } else {
-            Maybe.Some("unknown reason".to_string())
+            Maybe.Some("unknown reason")
         }
     }
 }
