@@ -32,6 +32,11 @@ fn a_conditional_replacement_observes_the_live_contents_of_the_same_cell() {
     execute_record_client("conditional_replacement");
 }
 
+#[test]
+fn unpacking_result_fields_keeps_an_independent_generic_record_mutable() {
+    execute_record_client("update_and_unpack");
+}
+
 fn execute_erased_client(source: &str) {
     let child = source_image::execute_module(source_image::module(source), |_| {});
     assert_eq!(
