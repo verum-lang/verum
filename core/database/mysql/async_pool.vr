@@ -18,7 +18,6 @@
 )
 module core.database.mysql.async_pool;
 
-mount core.sync.mutex.{Mutex};
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
 mount core.database.common.error.{
@@ -30,10 +29,10 @@ mount core.database.mysql.async_connection.{
 };
 // Mounted rather than inherited: §4ter — the prelude carries only what
 // the LANGUAGE requires, and this is library API.
-mount core.sync.{AtomicInt};
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
 
 mount core.async.channel.{
-    Sender, Receiver, bounded_channel,
+    Sender, SerializedReceiver, TryRecvError, bounded_channel,
 };
 
 public type AsyncMysqlPoolConfig is {
@@ -88,7 +87,7 @@ public type AsyncMysqlPool is {
     config: MysqlConfig,
     pool_cfg: AsyncMysqlPoolConfig,
     available_tx: Sender<AsyncMysqlConnection>,
-    available_rx: Shared<Mutex<Receiver<AsyncMysqlConnection>>>,
+    available_rx: SerializedReceiver<AsyncMysqlConnection>,
     current: Shared<AtomicInt>,
 };
 
@@ -97,8 +96,10 @@ implement AsyncMysqlPool {
         config: MysqlConfig,
         pool_cfg: AsyncMysqlPoolConfig,
     ) -> Result<AsyncMysqlPool, DbError> {
-        let max = if pool_cfg.max_size < 1 { 1 } else { pool_cfg.max_size };
-        let (tx, rx) = bounded_channel<AsyncMysqlConnection>(max);
+        if pool_cfg.min_size < 0 || pool_cfg.max_size < 1 || pool_cfg.min_size > pool_cfg.max_size {
+            return Result.Err(pool_err("expected 0 <= min_size <= max_size and max_size >= 1"));
+        }
+        let (tx, rx) = bounded_channel<AsyncMysqlConnection>(pool_cfg.max_size);
 
         let mut opened: Int = 0;
         let mut i: Int = 0;
@@ -115,24 +116,22 @@ implement AsyncMysqlPool {
             config: config,
             pool_cfg: pool_cfg,
             available_tx: tx,
-            available_rx: Shared.new(Mutex.new(rx)),
+            available_rx: SerializedReceiver.new(rx),
             current: Shared.new(AtomicInt.new(opened)),
         })
     }
 
     public async fn acquire(&self) -> Result<AsyncMysqlPoolGuard, DbError> {
-        let mut guard = self.available_rx.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.try_recv() {
+        match self.available_rx.try_recv() {
             Result.Ok(h) => {
-                drop(guard);
                 return Result.Ok(AsyncMysqlPoolGuard {
                     handle: Maybe.Some(h),
                     available_tx: self.available_tx.clone(),
                 });
             }
-            Result.Err(_) => {}
+            Result.Err(TryRecvError.Disconnected) => return Result.Err(pool_err("available channel closed")),
+            Result.Err(TryRecvError.Empty) => {}
         }
-        drop(guard);
 
         let cur = self.current.fetch_add(1, MemoryOrdering.AcqRel);
         if cur < self.pool_cfg.max_size {
@@ -148,10 +147,7 @@ implement AsyncMysqlPool {
             }
         } else {
             let _ = self.current.fetch_sub(1, MemoryOrdering.AcqRel);
-            let mut g2 = self.available_rx.lock().unwrap_or_else(|p| p.into_inner());
-            let fut = g2.recv_fut();
-            drop(g2);
-            match fut.await {
+            match self.available_rx.recv().await {
                 Maybe.Some(h) => Result.Ok(AsyncMysqlPoolGuard {
                     handle: Maybe.Some(h),
                     available_tx: self.available_tx.clone(),
