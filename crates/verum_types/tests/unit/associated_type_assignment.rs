@@ -291,7 +291,7 @@ fn sibling_projections_preserve_lexical_binders_and_free_variables_of_their_imag
     let open = quantified(local, Type::function(List::from_single(Type::Var(local)), projection));
     let mut substitution = Substitution::new();
     substitution.insert(receiver, Type::Int);
-    let result = instantiate_result_type(&open, Some(receiver), &substitution, &|name| {
+    let result = instantiate_result_type(&open, Some(receiver), &substitution, &mut |name| {
         assert_eq!(name, "Element");
         Ok(Type::Var(local))
     }).unwrap();
@@ -299,7 +299,7 @@ fn sibling_projections_preserve_lexical_binders_and_free_variables_of_their_imag
     assert_ne!(vars[0], local);
     assert_eq!(*body, Type::function(List::from_single(Type::Var(vars[0])), Type::Var(local)));
     assert_eq!(
-        instantiate_result_type(&shadowed, Some(receiver), &substitution, &|_| {
+        instantiate_result_type(&shadowed, Some(receiver), &substitution, &mut |_| {
             Err("a locally bound receiver has no enclosing implementation".into())
         }).unwrap(),
         shadowed

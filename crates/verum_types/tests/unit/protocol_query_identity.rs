@@ -51,9 +51,9 @@
         let bounds = [ProtocolBound::simple(path())];
         let callables = Map::new();
         let prove = |heads: &DeclarationHeads| {
-            checker.check_universal_bounds_in(&key, &bounds, ConstraintEnvironment {
-                protocols: &[], callables: &callables, local_heads: Some(heads),
-            })
+            let environment = ConstraintEnvironment::new(&[], &callables)
+                .with_source_declarations(Some(heads), None);
+            checker.check_universal_bounds_in(&key, &bounds, environment)
         };
         for (owner, kind, arity, accepted) in [
             ("other.Key", Record, Some(0), false),
