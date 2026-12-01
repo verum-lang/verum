@@ -43,7 +43,7 @@ mount core.{Maybe, Result, List, Map, Text, Heap};
 mount core.base.env;
 mount core.io.stdio;
 mount core.cli.spec.{CommandSpec, FlagSpec, HandlerRef};
-mount core.cli.parser.{parse_argv, ParseOutcome, CapturedArg, CapturedFlag};
+mount core.cli.parser.{capture_argv, validate_command, ParseOutcome, CapturedArg, CapturedFlag};
 mount core.cli.help.{render_help, HelpStyle};
 mount core.cli.error.{ParseError, ParseErrorKind, ExitCode};
 
@@ -182,11 +182,11 @@ implement App {
     /// itself call `env.exit`; callers can decide whether to exit or
     /// continue (useful in REPL hosts).
     public fn try_run(&self, argv: List<Text>) -> Result<ExitCode, ParseError> {
-        let mut outcome = parse_argv(&self.spec, argv)?;
+        let mut outcome = capture_argv(&self.spec, argv)?;
+        let target = self.spec.command_at_path(outcome.command_path.clone());
 
         // --help short-circuit on root.
         if outcome.help_requested {
-            let target = self.find_at_path(outcome.command_path);
             let txt = render_help(target, &self.style);
             stdio.println(&txt);
             return Result.Ok(ExitCode.ok());
@@ -194,7 +194,6 @@ implement App {
 
         // --version short-circuit.
         if outcome.version_requested {
-            let target = self.find_at_path(outcome.command_path);
             let v = match &target.version {
                 Maybe.Some(v) => v.clone(),
                 Maybe.None => "unknown".to_text(),
@@ -206,9 +205,9 @@ implement App {
         // Apply env-fallback for any flag declared with `env` and not
         // captured during parse.
         apply_env_fallbacks(&self.spec, &outcome.command_path, &mut outcome.flags);
+        validate_command(target, &outcome)?;
 
         // Resolve handler.
-        let target = self.find_at_path(outcome.command_path.clone());
         match &target.handler {
             HandlerRef.NoHandler => {
                 if target.subcommands.len() > 0 {
@@ -255,19 +254,6 @@ implement App {
         }
     }
 
-    /// Locate the spec node at the given command-path (root-first).
-    fn find_at_path(&self, path: List<Text>) -> &CommandSpec {
-        let mut cur: &CommandSpec = &self.spec;
-        let mut i: Int = 1;     // skip root name
-        while i < path.len() {
-            match cur.subcommand_index(&path[i]) {
-                Maybe.Some(index) => { cur = &cur.subcommands[index]; },
-                Maybe.None => break,
-            }
-            i = i + 1;
-        }
-        cur
-    }
 }
 
 // =============================================================================
@@ -302,14 +288,11 @@ fn apply_env_for_command(cmd: &CommandSpec, flags: &mut Map<Text, CapturedFlag>)
         // Only flags with both an env-fallback AND a long-name participate.
         match (&f.env_fallback, &f.long) {
             (Maybe.Some(env_name), Maybe.Some(long)) => {
-                let key = long.clone();
-                if !flags.contains_key(&key) {
+                if flags.get_key_value(long) is Maybe.None {
                     match env.var_opt(env_name) {
                         Maybe.Some(v) => {
-                            let mut values = List.new();
-                            values.push(v);
-                            flags.insert(key, CapturedFlag {
-                                values: values,
+                            flags.insert(long.clone(), CapturedFlag {
+                                values: [v],
                                 occurrences: 1,
                             });
                         },

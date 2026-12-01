@@ -1,0 +1,30 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @expected-stdout-begin
+// Built renderer
+// DRY-RUN: would deploy to staging
+// Deploying to prod
+// @expected-stdout-end
+
+module worked_example_dispatch;
+mount core.cli.example.{build_demo_app, build_demo_spec};
+mount core.cli.error.ExitCode;
+mount core.cli.parser.parse_argv;
+
+fn probe_commands() -> Int {
+    let app = build_demo_app();
+    let build = app.try_run(["mytool", "build", "--release", "renderer"]);
+    let dry = app.try_run(["mytool", "deploy", "--env=staging", "--dry-run"]);
+    let deploy = app.try_run(["mytool", "deploy", "--env=prod"]);
+    let missing = app.try_run(["mytool", "build"]);
+    let tokens_only = parse_argv(&build_demo_spec(), ["mytool", "deploy"]);
+    if build is Result.Ok(ExitCode.Ok) && dry is Result.Ok(ExitCode.Ok)
+        && deploy is Result.Ok(ExitCode.Ok) && missing is Result.Err(_)
+        && tokens_only is Result.Err(_) { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_commands() == 1 { 0 } else { 1 }
+}

@@ -586,6 +586,18 @@ implement CommandSpec {
         Maybe.None
     }
 
+    /// Resolve the root-first command path recorded by the argv parser.
+    public(in core.cli) fn command_at_path(&self, path: List<Text>) -> &CommandSpec {
+        let mut command: &CommandSpec = self;
+        let mut i: Int = 1;
+        while i < path.len() {
+            let index = command.subcommand_index(&path[i]).expect("invalid parsed command path");
+            command = &command.subcommands[index];
+            i = i + 1;
+        }
+        command
+    }
+
     /// Find a flag by long-name.
     public fn find_flag_long(&self, long: &Text) -> Maybe<&FlagSpec> {
         let mut i: Int = 0;

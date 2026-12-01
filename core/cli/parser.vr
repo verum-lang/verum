@@ -213,6 +213,16 @@ public fn parse_argv(
     root: &CommandSpec,
     argv: List<Text>,
 ) -> Result<ParseOutcome, ParseError> {
+    let outcome = capture_argv(root, argv)?;
+    let command = root.command_at_path(outcome.command_path.clone());
+    validate_command(command, &outcome)?;
+    Result.Ok(outcome)
+}
+
+public(in core.cli) fn capture_argv(
+    root: &CommandSpec,
+    argv: List<Text>,
+) -> Result<ParseOutcome, ParseError> {
     let mut state = ParseState.new(argv);
 
     // Skip argv[0] (program name).
@@ -233,8 +243,7 @@ public fn parse_argv(
     Result.Ok(outcome)
 }
 
-/// Follow subcommands as their tokens are consumed. Only the selected leaf
-/// enforces required arguments, flags and groups.
+/// Follow subcommands as their tokens are consumed.
 fn parse_command(
     root: &CommandSpec,
     state: &mut ParseState,
@@ -277,7 +286,11 @@ fn parse_command(
         }
     }
 
-    // Check required-arg satisfaction at this leaf.
+    Result.Ok(())
+}
+
+/// Check the selected leaf after collecting values from all applicable sources.
+public(in core.cli) fn validate_command(cmd: &CommandSpec, outcome: &ParseOutcome) -> Result<Unit, ParseError> {
     let mut i: Int = 0;
     while i < cmd.args.len() {
         let a = &cmd.args[i];
