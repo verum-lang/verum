@@ -14,7 +14,7 @@
 //
 
 // Submodules:
-//  * `slot` — ClientDataSlot record (name + handle + has_destructor)
+//  * `slot` — owned handle and its optional destructor
 //  * `registry` — per-connection list + get/set/clear
 // =============================================================================
 

@@ -11,18 +11,52 @@
 )
 module core.database.sqlite.native.client_data.slot;
 
-mount base.{Bool, Text};
+mount base.{Bool, Maybe, Text};
+mount core.base.memory.replace;
+mount core.base.protocols.Drop;
 
-public type ClientDataSlot is {
+/// Called once with the nonzero handle being released.
+public type ClientDataDestructor is fn(Int64);
+
+public type affine ClientDataSlot is {
     name: Text,
     handle: Int64,
-    has_destructor: Bool,
+    destructor: Maybe<ClientDataDestructor>,
 }
 
-public fn new_slot(name: Text, handle: Int64, has_destructor: Bool) -> ClientDataSlot {
-    ClientDataSlot { name: name, handle: handle, has_destructor: has_destructor }
+public(in core.database.sqlite.native.client_data) fn new_slot(
+    name: Text, handle: Int64, destructor: Maybe<ClientDataDestructor>,
+) -> ClientDataSlot {
+    ClientDataSlot { name, handle, destructor }
 }
 
-public fn is_unset(s: &ClientDataSlot) -> Bool {
-    s.handle == 0_i64
+implement ClientDataSlot {
+    public(in core.database.sqlite.native.client_data) fn matches(&self, name: &Text) -> Bool {
+        self.name == *name
+    }
+
+    public(in core.database.sqlite.native.client_data) fn handle(&self) -> Int64 { self.handle }
+
+    public(in core.database.sqlite.native.client_data) fn replace_handle(
+        &mut self, handle: Int64, destructor: Maybe<ClientDataDestructor>,
+    ) {
+        let previous = self.handle;
+        self.handle = handle;
+        release_handle(previous, replace(&mut self.destructor, destructor));
+    }
+}
+
+implement Drop for ClientDataSlot {
+    fn drop(&mut self) {
+        self.replace_handle(0_i64, Maybe.None);
+    }
+}
+
+fn release_handle(
+    handle: Int64, destructor: Maybe<ClientDataDestructor>,
+) {
+    match destructor {
+        Maybe.Some(callback) if handle != 0_i64 => callback(handle),
+        _ => {},
+    }
 }
