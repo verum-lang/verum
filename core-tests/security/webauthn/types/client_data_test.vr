@@ -1,0 +1,58 @@
+module core.security.webauthn.tests.client_data;
+
+mount core.collections.list.List;
+mount core.security.webauthn.types.{ClientDataType, CollectedClientData, WebAuthnError};
+
+fn expected_challenge() -> List<Byte> {
+    let mut challenge: List<Byte> = [];
+    for i in 0..16 { challenge.push(i as Byte); }
+    challenge
+}
+
+fn registration_hash(raw: &[Byte]) -> Result<[Byte; 32], WebAuthnError> {
+    let challenge = expected_challenge();
+    let origins: List<Text> = ["https://rp.example"];
+    CollectedClientData.verified_hash(raw, ClientDataType.Create, &challenge, &origins)
+}
+
+fn assert_digest(value: Result<[Byte; 32], WebAuthnError>, expected: [Byte; 32]) {
+    let bytes = value.expect("valid client data");
+    for i in 0..32 { assert(bytes[i] == expected[i]); }
+}
+
+@test
+fn test_hash_uses_original_json_bytes() {
+    let json: Text = "{\"type\":\"webauthn.create\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODw\",\"origin\":\"https://rp.example\"}";
+    assert_digest(registration_hash(json.as_bytes()), [
+        0xB9_u8, 0x1B_u8, 0xF4_u8, 0x1C_u8, 0x98_u8, 0x21_u8, 0x0C_u8, 0xED_u8,
+        0x31_u8, 0xDA_u8, 0x5F_u8, 0x37_u8, 0xBA_u8, 0xF2_u8, 0x75_u8, 0x82_u8,
+        0xBC_u8, 0x1C_u8, 0xB5_u8, 0x73_u8, 0x24_u8, 0x23_u8, 0x8B_u8, 0x14_u8,
+        0x3F_u8, 0x76_u8, 0x03_u8, 0xCA_u8, 0x0B_u8, 0x61_u8, 0x37_u8, 0x03_u8,
+    ]);
+    let mut with_bom: List<Byte> = [0xEF_u8, 0xBB_u8, 0xBF_u8];
+    with_bom.extend_from_slice(json.as_bytes());
+    assert_digest(registration_hash(with_bom.as_slice()), [
+        0x4D_u8, 0xA8_u8, 0xD8_u8, 0x58_u8, 0xDF_u8, 0x71_u8, 0x51_u8, 0x77_u8,
+        0x08_u8, 0x5F_u8, 0x5F_u8, 0xA0_u8, 0x6A_u8, 0x2A_u8, 0x9B_u8, 0x56_u8,
+        0x04_u8, 0x27_u8, 0x47_u8, 0x57_u8, 0x61_u8, 0x5A_u8, 0x9B_u8, 0x44_u8,
+        0xFF_u8, 0xE3_u8, 0xAA_u8, 0x5A_u8, 0x7E_u8, 0x20_u8, 0xAA_u8, 0xAB_u8,
+    ]);
+}
+
+@test
+fn test_registration_checks_the_ceremony_and_challenge() {
+    let assertion: Text = "{\"type\":\"webauthn.get\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODw\",\"origin\":\"https://rp.example\"}";
+    let other_challenge: Text = "{\"type\":\"webauthn.create\",\"challenge\":\"AA\",\"origin\":\"https://rp.example\"}";
+    let noncanonical: Text = "{\"type\":\"webauthn.create\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODx\",\"origin\":\"https://rp.example\"}";
+    assert(registration_hash(assertion.as_bytes()) is Result.Err(WebAuthnError.InvalidClientDataType { .. }));
+    assert(registration_hash(other_challenge.as_bytes()) is Result.Err(WebAuthnError.ChallengeMismatch));
+    assert(registration_hash(noncanonical.as_bytes()) is Result.Err(WebAuthnError.InvalidJson(_)));
+}
+
+@test
+fn test_registration_requires_an_allowed_same_origin() {
+    let wrong_origin: Text = "{\"type\":\"webauthn.create\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODw\",\"origin\":\"https://other.example\"}";
+    let embedded: Text = "{\"type\":\"webauthn.create\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODw\",\"origin\":\"https://rp.example\",\"crossOrigin\":true}";
+    assert(registration_hash(wrong_origin.as_bytes()) is Result.Err(WebAuthnError.OriginMismatch { .. }));
+    assert(registration_hash(embedded.as_bytes()) is Result.Err(WebAuthnError.OriginMismatch { .. }));
+}
