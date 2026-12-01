@@ -1,0 +1,32 @@
+module terminal_prompts;
+mount core.term.event.stream.EventStream;
+mount core.term.app.prompt.{confirm, input, multi_select, password, select};
+
+fn probe_interactive() -> Int {
+    match confirm("ConfirmKey") {
+        Result.Ok(true) => {}, _ => return 2,
+    }
+    let options: List<Text> = ["uno", "dos", "tres"];
+    match select("SelectKey", &options) {
+        Result.Ok(Maybe.Some(2)) => {}, _ => return 3,
+    }
+    match multi_select("MultiKey", &options) {
+        Result.Ok(ids) => {
+            if ids.len() != 2 || ids[0] != 0 || ids[1] != 1 { return 4; }
+        }, _ => return 5,
+    }
+    match input("InputKey") {
+        Result.Ok(value) => { if value != "界" { return 6; } }, _ => return 7,
+    }
+    match password("PasswordKey") {
+        Result.Ok(value) => { if value != "é" { return 8; } }, _ => return 9,
+    }
+    let mut events = EventStream.stdin();
+    print("<prompts-restored>");
+    if events.read().is_ok() { 1 } else { 10 }
+}
+
+fn main() {
+    assert_eq(probe_interactive(), 1);
+    print("terminal prompt checks passed");
+}

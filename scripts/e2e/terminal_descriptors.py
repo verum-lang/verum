@@ -59,6 +59,33 @@ def mode_setup(slave):
     return {marker: [(b"!",)] if marker.startswith(b"<raw") else [(b"!\n",)] for marker in markers}, check
 
 
+def prompt_setup(slave):
+    original = termios.tcgetattr(slave)
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 5, 48, 0, 0))
+    restored = b"<prompts-restored>"
+    replies = {
+        b"ConfirmKey": [(b"Y",)],
+        b"SelectKey": [(b"\x1b[A\r",)],
+        b"MultiKey": [(b" \x1b[B \r",)],
+        "[✓]".encode(): [()],
+        b"InputKey": [("界e\u0301\x7f\r".encode(),)],
+        "界".encode(): [()],
+        b"PasswordKey": [("é".encode(),)],
+        "•".encode(): [(b"\r",)],
+        "é".encode(): [],  # Any plaintext echo of the password fails the test.
+        restored: [(b"\n",)],
+    }
+
+    def check(marker):
+        current = termios.tcgetattr(slave)
+        if marker == restored:
+            assert current == original, "prompt left the terminal in a different mode"
+        elif marker.endswith(b"Key") or marker == "•".encode():
+            assert current[3] & (termios.ICANON | termios.ECHO) == 0
+
+    return replies, check
+
+
 def exercise(command, *, runs=1, timeout=180, env=None, cwd=None, setup=descriptor_setup):
     master, slave = pty.openpty()
     try:
@@ -121,6 +148,7 @@ def main():
     cases = (
         ("terminal_descriptors.vr", descriptor_setup, b"terminal descriptor checks passed"),
         ("terminal_modes.vr", mode_setup, b"terminal mode checks passed"),
+        ("terminal_prompts.vr", prompt_setup, b"terminal prompt checks passed"),
     )
     with tempfile.TemporaryDirectory() as workdir:
         for name, setup, success in cases:
