@@ -48,37 +48,24 @@ implement HooksEngine {
     /// Install `reg` into the slot indicated by its kind. Returns the
     /// previous handle (0 if nothing was installed).
     public fn install(&mut self, reg: HookRegistration) -> Int64 {
-        match &reg.kind {
-            EhCommit => {
-                let prev = self.commit.handle;
-                self.commit = reg;
-                prev
-            }
-            EhRollback => {
-                let prev = self.rollback.handle;
-                self.rollback = reg;
-                prev
-            }
-            EhUpdate => {
-                let prev = self.update.handle;
-                self.update = reg;
-                prev
-            }
-            EhPreupdate => {
-                let prev = self.preupdate.handle;
-                self.preupdate = reg;
-                prev
-            }
-            EhWal => {
-                let prev = self.wal.handle;
-                self.wal = reg;
-                prev
-            }
-            EhAutovacuumPages => {
-                let prev = self.autovacuum_pages.handle;
-                self.autovacuum_pages = reg;
-                prev
-            }
+        match reg.kind() {
+            EhCommit => self.commit.replace(reg),
+            EhRollback => self.rollback.replace(reg),
+            EhUpdate => self.update.replace(reg),
+            EhPreupdate => self.preupdate.replace(reg),
+            EhWal => self.wal.replace(reg),
+            EhAutovacuumPages => self.autovacuum_pages.replace(reg),
+        }
+    }
+
+    public fn has_registration(&self, kind: EngineHookKind) -> Bool {
+        match kind {
+            EhCommit => is_installed(&self.commit),
+            EhRollback => is_installed(&self.rollback),
+            EhUpdate => is_installed(&self.update),
+            EhPreupdate => is_installed(&self.preupdate),
+            EhWal => is_installed(&self.wal),
+            EhAutovacuumPages => is_installed(&self.autovacuum_pages),
         }
     }
 
