@@ -421,7 +421,7 @@ async fn serve_one_message<T: WeftTransport, S: Handler>(
     // loop so we can `write_at` into the slab on every successful
     // read.  Drop is invoked on function exit (return / Err),
     // returning the slot to the free list.
-    let mut pool_lease: Maybe<BufferHandle> = match &config.pool {
+    let pool_lease: Maybe<BufferHandle> = match &config.pool {
         Maybe.Some(p) => p.acquire(),
         Maybe.None => Maybe.None,
     };
@@ -488,7 +488,7 @@ async fn serve_one_message<T: WeftTransport, S: Handler>(
         // pool is not configured.  Post-iouring: this mirror
         // collapses to a no-op since `prep_read_fixed` already
         // wrote the bytes directly to the slab.
-        if let Maybe.Some(ref mut lease) = pool_lease {
+        if let Maybe.Some(ref lease) = pool_lease {
             lease.write_at(&chunk[..n]);
         }
         match parser.feed(accum.as_slice()) {

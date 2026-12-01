@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E310
+// @expected-error-count: 1
+
+module moved;
+mount core.net.weft.bufpool.BufferHandle;
+fn invalid(lease: BufferHandle) -> Int {
+    let moved = lease;
+    let number = moved.fd_offset();
+    number + lease.fd_offset()
+}

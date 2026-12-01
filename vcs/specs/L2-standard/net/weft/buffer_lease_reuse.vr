@@ -13,8 +13,9 @@ fn probe_buffer_leases() -> Int {
     let descriptors: List<IOVec> = pool.build_iovecs();
     if descriptors.len() != 2 || alias.free_count() != 2 { return 0; }
     {
-        let mut first = pool.acquire().unwrap();
-        let mut second = alias.acquire().unwrap();
+        let issued = pool.acquire().unwrap();
+        let first = issued;
+        let second = alias.acquire().unwrap();
         let (offset, size) = first.slot();
         if offset != 4096 || size != 4096 || second.fd_offset() != 0 { return 0; }
         let values: List<Byte> = [17_u8, 41_u8];
