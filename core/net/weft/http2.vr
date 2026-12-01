@@ -347,7 +347,7 @@ fn monotonic_now_ms() -> Int {
 /// After ALPN lands in TlsHttp1Runner (phase 3.5), the same engine
 /// inside `run_h2_session` will be dispatched for TLS-h2 too.
 public type Http2cRunner<H> is {
-    app: Heap<H>,
+    app: Shared<H>,
     token: CancellationToken,
     draining: Shared<AtomicBool>,
     connection_cfg: ConnectionConfig,
@@ -356,7 +356,7 @@ public type Http2cRunner<H> is {
 
 implement<H: Handler + Send + Sync + 'static> Http2cRunner<H> {
     public fn new(
-        app: Heap<H>,
+        app: Shared<H>,
         token: CancellationToken,
         draining: Shared<AtomicBool>,
         connection_cfg: ConnectionConfig,
@@ -388,7 +388,7 @@ implement<H: Handler + Send + Sync + 'static> ConnectionRunner for Http2cRunner<
     async fn run(&self, stream: TcpStream, peer: SocketAddr) {
         let _ = run_h2_session(
             stream, peer,
-            &*self.app,
+            self.app.get(),
             &self.token,
             &self.draining,
             &self.limits,

@@ -44,6 +44,11 @@ public type Mutex<T> is {
     poisoned: AtomicBool,
 };
 
+// SAFETY: the calling thread holds the guard for this mutex until the reference expires.
+unsafe fn locked_data_mut<T>(mutex: &Mutex<T>) -> &mut T {
+    unsafe { &mut *(&mutex.data as *const T as *mut T) }
+}
+
 implement<T> Mutex<T> {
     // Create new mutex with initial value.
     @inline(always)
@@ -71,6 +76,14 @@ implement<T> Mutex<T> {
     public(in core) fn lock_recover(&self) -> MutexGuard<T> {
         self.futex.lock();
         MutexGuard { mutex: self }
+    }
+
+    /// Exchange the protected value, including when a previous holder marked the mutex poisoned.
+    public(in core) fn replace_recover(&self, value: T) -> T {
+        let guard = self.lock_recover();
+        let old = unsafe { core.base.memory.replace(locked_data_mut(self), value) };
+        drop(guard);
+        old
     }
 
     // Try to acquire lock without blocking.
@@ -210,7 +223,7 @@ implement<T> MutexGuard<T> {
 
     // Get mutable reference to protected data.
     fn data_mut(&mut self) -> &mut T {
-        unsafe { &mut *(&self.mutex.data as *const T as *mut T) }
+        unsafe { locked_data_mut(self.mutex) }
     }
 }
 
