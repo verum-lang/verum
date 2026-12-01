@@ -7,6 +7,7 @@ use crate::error::VbcResult;
 use crate::instruction::{Reg, RegRange};
 use crate::types::TypeId;
 use crate::value::Value;
+use verum_common::List;
 
 // ============================================================================
 // Bytecode Reading Helpers (inlined for performance)
@@ -98,49 +99,77 @@ pub(super) fn read_type_ref(state: &mut InterpreterState) -> InterpreterResult<c
 // Tensor Register Helpers
 // ============================================================================
 
-/// Extracts a shape (Vec<usize>) from a register value.
-/// The register may contain a List of integers or a single integer (1D shape).
+/// Tensor shape operands use the same initialized elements and access rights as indexing.
 pub(super) fn extract_shape_from_register(
     state: &InterpreterState,
     reg: Reg,
-) -> InterpreterResult<Vec<usize>> {
-    let val = state.get_reg(reg);
+) -> InterpreterResult<List<usize>> {
+    use super::{cbgr_helpers::read_live_reference, list_storage, memory_collections};
+    use crate::interpreter::tensor::MAX_DIMS;
 
-    // Single integer → 1D shape
-    if val.is_int() {
-        return Ok(vec![val.as_i64() as usize]);
+    fn dimension(value: Value) -> InterpreterResult<usize> {
+        value
+            .is_int()
+            .then(|| value.as_i128_raw())
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| InterpreterError::InvalidOperand {
+                message: "tensor shape requires nonnegative integer dimensions".into(),
+            })
     }
 
-    // Pointer → List object
-    if val.is_ptr() {
-        let ptr = val.as_ptr::<u8>();
-        if ptr.is_null() {
-            return Ok(vec![]);
-        }
-        let header = unsafe { &*(ptr as *const crate::interpreter::heap::ObjectHeader) };
-        if header.type_id == TypeId::LIST {
-            let data_ptr =
-                unsafe { ptr.add(crate::interpreter::heap::OBJECT_HEADER_SIZE) as *const Value };
-            let len = unsafe { (*data_ptr).as_i64() } as usize;
-            let backing_ptr = unsafe { (*data_ptr.add(2)).as_ptr::<u8>() };
-            if !backing_ptr.is_null() {
-                let backing_header =
-                    unsafe { &*(backing_ptr as *const crate::interpreter::heap::ObjectHeader) };
-                let elem_ptr = unsafe {
-                    backing_ptr.add(crate::interpreter::heap::OBJECT_HEADER_SIZE) as *const Value
-                };
-                let max_len = len.min(backing_header.size as usize / std::mem::size_of::<Value>());
-                let mut shape = Vec::with_capacity(max_len);
-                for i in 0..max_len {
-                    let elem = unsafe { *elem_ptr.add(i) };
-                    shape.push(elem.as_i64() as usize);
-                }
-                return Ok(shape);
-            }
+    fn rank_error() -> InterpreterError {
+        InterpreterError::InvalidOperand {
+            message: format!("tensor rank exceeds {MAX_DIMS}"),
         }
     }
 
-    Ok(vec![])
+    fn from_view(
+        len: usize,
+        mut element: impl FnMut(usize) -> InterpreterResult<Value>,
+    ) -> InterpreterResult<List<usize>> {
+        if len > MAX_DIMS {
+            return Err(rank_error());
+        }
+        (0..len).map(|i| dimension(element(i)?)).collect()
+    }
+
+    let value = read_live_reference(state, state.get_reg(reg))?;
+    if value.is_int() {
+        return Ok(List::from_iter([dimension(value)?]));
+    }
+    if let Some(len) = state.heap.projection_len(value)? {
+        return from_view(len, |i| state.heap.read_projected_index(value, i));
+    }
+    if let Some(slice) = value.try_as_fat_ref() {
+        state.heap.readable_slice_access(slice)?;
+        let len = usize::try_from(slice.len()).map_err(|_| rank_error())?;
+        if len != 0 && slice.ptr().is_null() {
+            return Err(InterpreterError::NullPointer);
+        }
+        return from_view(len, |i| {
+            Ok(memory_collections::fat_ref_read_element(&slice, i))
+        });
+    }
+    if !value.is_regular_ptr() || !state.heap.contains(value.as_ptr()) {
+        return Err(InterpreterError::InvalidOperand {
+            message: "expected a tensor shape sequence or a single dimension".into(),
+        });
+    }
+    if let Some((data, len, encoding)) = state.heap.array_copy_view(value)? {
+        return from_view(len, |i| {
+            // SAFETY: the live array view established the encoding and its initialized
+            // extent. This read stays inside it without changing the owner or its storage.
+            Ok(unsafe { encoding.read(data, i) })
+        });
+    }
+    let mut shape = List::new();
+    while let Some(element) = list_storage::iteration_element(state, value, shape.len())? {
+        if shape.len() == MAX_DIMS {
+            return Err(rank_error());
+        }
+        shape.push(dimension(element)?);
+    }
+    Ok(shape)
 }
 
 /// Extracts a list of f64 values from a register.

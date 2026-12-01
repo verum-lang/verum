@@ -60,6 +60,23 @@ impl ProjectionEncoding {
         }
     }
 
+    /// Read one initialized element from a range with this physical encoding.
+    ///
+    /// # Safety
+    /// The caller must establish read access to a live, suitably aligned range
+    /// of this encoding that includes the specified index.
+    pub(crate) unsafe fn read(self, data: *const u8, index: usize) -> Value {
+        // SAFETY: the caller checked the complete element against its storage.
+        unsafe {
+            match self {
+                Self::Value => data.cast::<Value>().add(index).read(),
+                Self::Byte => Value::from_i64(i64::from(data.add(index).read())),
+                Self::Packed(id) => super::typed_array_element(id, data, index)
+                    .expect("checked packed scalar"),
+            }
+        }
+    }
+
     pub(crate) fn width(self) -> usize {
         match self {
             Self::Value => std::mem::size_of::<Value>(),
@@ -781,14 +798,7 @@ impl Heap {
         let reference = self.resolve_slot(target)?;
         require(reference.capabilities(), Capabilities::READ)?;
         // SAFETY: lifetime and the encoding-specific complete extent were checked.
-        Ok(unsafe {
-            match encoding {
-                ProjectionEncoding::Value => reference.ptr.cast::<Value>().read(),
-                ProjectionEncoding::Byte => Value::from_i64(i64::from(reference.ptr.read())),
-                ProjectionEncoding::Packed(id) => super::typed_array_element(id, reference.ptr, 0)
-                    .expect("checked packed scalar"),
-            }
-        })
+        Ok(unsafe { encoding.read(reference.ptr, 0) })
     }
     pub(crate) fn write_projected_element(
         &self,

@@ -4660,7 +4660,7 @@ fn read_operand_i64(state: &mut InterpreterState) -> InterpreterResult<i64> {
 }
 
 /// Reads the next operand register, then extracts a shape list.
-fn read_operand_shape(state: &mut InterpreterState) -> InterpreterResult<Vec<usize>> {
+fn read_operand_shape(state: &mut InterpreterState) -> InterpreterResult<verum_common::List<usize>> {
     let r = read_reg(state)?;
     extract_shape_from_register(state, r)
 }
