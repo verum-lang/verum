@@ -28,6 +28,7 @@ mount core.collections.list.{List};
 mount core.encoding.varint.QUIC_VARINT_MAX;
 mount core.net.h3.error.H3Error;
 
+@derive(Clone)
 public type H3Settings is {
     /// RFC 9204 §5 QPACK maximum dynamic-table capacity.
     qpack_max_table_capacity:  UInt64,

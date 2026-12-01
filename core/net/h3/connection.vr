@@ -47,7 +47,7 @@ mount core.net.h3.frame.{
     H3Frame, H3FrameError, UniStreamType,
     encode_frame, decode_frame,
     encode_stream_type, decode_stream_type,
-    STREAM_TYPE_CONTROL, STREAM_TYPE_QPACK_ENCODER, STREAM_TYPE_QPACK_DECODER,
+    FT_DATA, FT_HEADERS, STREAM_TYPE_CONTROL, STREAM_TYPE_QPACK_ENCODER, STREAM_TYPE_QPACK_DECODER,
 };
 mount core.net.h3.settings.{H3Settings};
 mount core.net.h3.error.{H3Error, H3ErrorCode};
@@ -63,6 +63,7 @@ mount core.net.h3.request.{
 
 public type H3Role is ClientEnd | ServerEnd;
 
+@derive(Clone, Copy)
 public type H3Phase is
       InitialPhase
     | AwaitingPeerControl      // sent our control stream; waiting for peer's
@@ -79,6 +80,13 @@ public type StreamWrite is {
     bytes:     List<Byte>,
     fin:       Bool,
 };
+
+implement StreamWrite {
+    /// Transfer the stream ID, encoded bytes and FIN flag to the transport.
+    public fn into_parts(self) -> (UInt64, List<Byte>, Bool) {
+        (self.stream_id, self.bytes, self.fin)
+    }
+}
 
 // =============================================================================
 // Peer unidirectional stream kinds we track
@@ -99,20 +107,117 @@ type PeerUniState is {
     kind:      PeerUniKind,
 };
 
+implement PeerUniState {
+    fn receive(&mut self, bytes: &[Byte]) -> Bool {
+        let kind = match &mut self.kind {
+            PeerUniKind.UnknownUni { buf } => {
+                buf.extend_from_slice(bytes);
+                match decode_stream_type(buf.as_slice()) {
+                    Result.Ok((UniStreamType.ControlStream, pos)) =>
+                        PeerUniKind.ControlStream { buf: List.from_slice(&buf.as_slice()[pos..]) },
+                    Result.Ok((UniStreamType.QpackEncoderStream, _)) => PeerUniKind.QpackEncoderStream,
+                    Result.Ok((UniStreamType.QpackDecoderStream, _)) => PeerUniKind.QpackDecoderStream,
+                    Result.Ok(_) => PeerUniKind.DroppedUni,
+                    Result.Err(_) => {
+                        if buf.len() <= 16 { return false; }
+                        PeerUniKind.DroppedUni
+                    },
+                }
+            },
+            PeerUniKind.ControlStream { buf } => {
+                buf.extend_from_slice(bytes);
+                return true;
+            },
+            _ => return false,
+        };
+        let control = kind is PeerUniKind.ControlStream { .. };
+        self.kind = kind;
+        control
+    }
+}
+
 // =============================================================================
 // Request stream state (bidi)
 // =============================================================================
 
-type RequestPhase is
-      AwaitingHeaders
-    | ReceivingBody { decoded_headers: List<QpackHeaderField>, body: List<Byte> }
-    | Complete { request: H3Request };
-
 type RequestStreamState is {
     stream_id: UInt64,
-    buf:       List<Byte>,
-    phase:     RequestPhase,
+    buf: List<Byte>,
+    headers: Maybe<List<QpackHeaderField>>,
+    body: List<Byte>,
+    trailers: Maybe<List<QpackHeaderField>>,
 };
+
+implement RequestStreamState {
+    fn receive(&mut self, bytes: &[Byte], response_stream: Bool) -> Result<(), H3Error> {
+        self.buf.extend_from_slice(bytes);
+        let mut offset = 0;
+        while offset < self.buf.len() {
+            match decode_frame(self.buf.as_slice(), offset) {
+                Result.Ok((frame, next)) => {
+                    self.accept_frame(frame, response_stream)?;
+                    offset = next;
+                },
+                Result.Err(H3FrameError.InvalidValue(reason)) =>
+                    return Result.Err(H3Error.connection(H3ErrorCode.H3_FRAME_ERROR, reason)),
+                Result.Err(_) => break,
+            }
+        }
+        if offset > 0 { self.buf = List.from_slice(&self.buf.as_slice()[offset..]); }
+        Result.Ok(())
+    }
+
+    fn accept_frame(&mut self, frame: H3Frame, response_stream: Bool) -> Result<(), H3Error> {
+        match frame {
+            H3Frame.HeadersFrame(encoded) => {
+                let fields = match decode_field_section(encoded.as_slice()) {
+                    Result.Ok(decoded) => decoded,
+                    Result.Err(_) => return Result.Err(H3Error.connection(
+                        H3ErrorCode.QPACK_DECOMPRESSION_FAILED, "QPACK decompression failed",
+                    )),
+                };
+                if self.headers.is_none() {
+                    if response_stream {
+                        match parse_response_from_fields(&fields, []) {
+                            Maybe.Some(head) => {
+                                if head.status >= 100_u16 && head.status < 200_u16 {
+                                    return Result.Ok(());
+                                }
+                            },
+                            Maybe.None => return Result.Err(H3Error.connection(
+                                H3ErrorCode.H3_MESSAGE_ERROR, "malformed response :status",
+                            )),
+                        }
+                    }
+                    self.headers = Maybe.Some(fields);
+                } else if self.trailers.is_none() {
+                    for field in &fields {
+                        if field.name.starts_with(&":") {
+                            return Result.Err(H3Error.connection(
+                                H3ErrorCode.H3_MESSAGE_ERROR, "pseudo-header in trailers",
+                            ));
+                        }
+                    }
+                    self.trailers = Maybe.Some(fields);
+                } else {
+                    return Result.Err(H3Error.unexpected("request", FT_HEADERS));
+                }
+            },
+            H3Frame.DataFrame(chunk) => {
+                if self.headers.is_none() || self.trailers.is_some() {
+                    return Result.Err(H3Error.unexpected("request", FT_DATA));
+                }
+                self.body.extend_from_slice(chunk.as_slice());
+            },
+            other => {
+                if !other.is_request_stream_legal() {
+                    return Result.Err(H3Error.unexpected("request", other.wire_type()));
+                }
+            },
+        }
+        Result.Ok(())
+    }
+}
 
 // =============================================================================
 // Connection state
@@ -135,7 +240,7 @@ public type H3Connection is {
 
     // Deliverables — requests the server accepted, responses the
     // client received.
-    inbound_requests:  List<H3Request>,
+    inbound_requests:  List<(UInt64, H3Request)>,
     inbound_responses: List<(UInt64, H3Response)>,   // (stream_id, response)
 
     // Queued writes.
@@ -251,8 +356,9 @@ implement H3Connection {
         let field_bytes = encode_field_section(&req.to_field_list());
         encode_frame(&H3Frame.HeadersFrame(field_bytes), &mut wire);
         // DATA frame(s) for body if non-empty.
-        if req.body.len() > 0 {
-            encode_frame(&H3Frame.DataFrame(req.body.clone()), &mut wire);
+        let body = req.body_bytes();
+        if body.len() > 0 {
+            encode_frame(&H3Frame.DataFrame(List.from_slice(body)), &mut wire);
         }
         self.outbound.push(StreamWrite {
             stream_id: sid, bytes: wire, fin: true,
@@ -263,8 +369,7 @@ implement H3Connection {
     public fn take_response(&mut self, stream_id: UInt64) -> Maybe<H3Response> {
         let mut i: Int = 0;
         while i < self.inbound_responses.len() {
-            let (sid, _) = &self.inbound_responses[i];
-            if *sid == stream_id {
+            if self.inbound_responses[i].0 == stream_id {
                 let (_, resp) = self.inbound_responses.remove(i);
                 return Maybe.Some(resp);
             }
@@ -278,21 +383,8 @@ implement H3Connection {
     /// Server: consume the next accepted request. Returns (stream_id,
     /// request) — caller must use the stream_id when replying.
     public fn take_request(&mut self) -> Maybe<(UInt64, H3Request)> {
-        // Pair inbound requests with their originating stream.
-        let mut j: Int = 0;
-        while j < self.peer_req_streams.len() {
-            let st = &self.peer_req_streams[j];
-            match &st.phase {
-                RequestPhase.Complete { request } => {
-                    let sid = st.stream_id;
-                    let r = request.clone();
-                    self.peer_req_streams.remove(j);
-                    return Maybe.Some((sid, r));
-                },
-                _ => { j = j + 1; },
-            }
-        }
-        Maybe.None
+        if self.inbound_requests.is_empty() { Maybe.None }
+        else { Maybe.Some(self.inbound_requests.remove(0)) }
     }
 
     /// Server: send a response on the given stream. Closes the stream
@@ -318,63 +410,8 @@ implement H3Connection {
 
     /// Feed bytes that arrived on a unidirectional stream.
     public fn on_uni_stream(&mut self, stream_id: UInt64, bytes: &[Byte]) -> Result<(), H3Error> {
-        let st = self.find_or_create_uni(stream_id);
-        match &mut st.kind {
-            PeerUniKind.UnknownUni { buf: pending } => {
-                // Stream type prefix is a QUIC varint (1-8 B); a TCP /
-                // TLS-record split can deliver it across multiple
-                // on_uni_stream calls. Append, then attempt to parse.
-                pending.extend_from_slice(bytes);
-                match decode_stream_type(pending.as_slice()) {
-                    Result.Ok((uk, pos)) => {
-                        let mut remaining: List<Byte> = List.with_capacity(pending.len() - pos);
-                        remaining.extend_from_slice(&pending.as_slice()[pos..]);
-                        match uk {
-                            UniStreamType.ControlStream => {
-                                st.kind = PeerUniKind.ControlStream { buf: remaining };
-                                // Try to parse any already-buffered frames.
-                                self.drain_control_stream(stream_id)?;
-                            },
-                            UniStreamType.QpackEncoderStream => {
-                                st.kind = PeerUniKind.QpackEncoderStream;
-                                // Encoder-stream payload follows the prefix; v1.1
-                                // dynamic-table work consumes `remaining`.
-                                let _ = remaining;
-                            },
-                            UniStreamType.QpackDecoderStream => {
-                                st.kind = PeerUniKind.QpackDecoderStream;
-                                let _ = remaining;
-                            },
-                            _ => { st.kind = PeerUniKind.DroppedUni; },
-                        }
-                    },
-                    Result.Err(_) => {
-                        // Prefix incomplete — keep accumulating. Cap the
-                        // buffer at 16 bytes (max QUIC varint is 8 B; 2x
-                        // gives slack for malformed peers without unbounded
-                        // memory growth) and drop the stream past that.
-                        if pending.len() > 16 {
-                            st.kind = PeerUniKind.DroppedUni;
-                        }
-                    },
-                }
-            },
-            PeerUniKind.ControlStream { buf } => {
-                buf.extend_from_slice(bytes);
-                self.drain_control_stream(stream_id)?;
-            },
-            PeerUniKind.QpackEncoderStream => {
-                // Dynamic-table v1.1 — drop for now.
-                let _ = bytes;
-            },
-            PeerUniKind.QpackDecoderStream => {
-                // Decoder ACK stream — drop for now.
-                let _ = bytes;
-            },
-            PeerUniKind.DroppedUni => {
-                let _ = bytes;
-            },
-        }
+        let control = self.find_or_create_uni(stream_id).receive(bytes);
+        if control { self.drain_control_stream(stream_id)?; }
         Result.Ok(())
     }
 
@@ -448,10 +485,7 @@ implement H3Connection {
                 H3Frame.CancelPushFrame(_) => Result.Ok(()),
                 H3Frame.MaxPushIdFrame(_)  => Result.Ok(()),
                 H3Frame.ReservedFrame {..} => Result.Ok(()),
-                _ => Result.Err(H3Error.UnexpectedFrame {
-                    on_stream_kind: Text.from("control"),
-                    frame_type: 0_u64,
-                }),
+                other => Result.Err(H3Error.unexpected("control", other.wire_type())),
             },
         }
     }
@@ -464,112 +498,44 @@ implement H3Connection {
         bytes: &[Byte],
         fin: Bool,
     ) -> Result<(), H3Error> {
-        let st = self.find_or_create_req(stream_id);
-        st.buf.extend_from_slice(bytes);
-
-        // Drain frames.
-        let mut decoded_headers: Maybe<List<QpackHeaderField>> = Maybe.None;
-        let mut accumulated_body: List<Byte> = [];
-        loop {
-            if st.buf.len() == 0 { break; }
-            match decode_frame(st.buf.as_slice(), 0) {
-                Result.Ok((frame, consumed)) => {
-                    // Remove consumed bytes.
-                    let mut new_buf: List<Byte> = List.with_capacity(st.buf.len() - consumed);
-                    new_buf.extend_from_slice(&st.buf.as_slice()[consumed..]);
-                    st.buf = new_buf;
-
-                    match frame {
-                        H3Frame.HeadersFrame(encoded) => {
-                            match decode_field_section(encoded.as_slice()) {
-                                Result.Ok(fs) => { decoded_headers = Maybe.Some(fs); },
-                                Result.Err(_) => return Result.Err(H3Error.ConnectionError {
-                                    code: H3ErrorCode.new(H3ErrorCode.QPACK_DECOMPRESSION_FAILED),
-                                    reason: Text.from("QPACK decompression failed"),
-                                }),
-                            }
-                        },
-                        H3Frame.DataFrame(body_chunk) => {
-                            accumulated_body.extend_from_slice(body_chunk.as_slice());
-                        },
-                        _ => {
-                            // Other frames on request stream — skip
-                            // unknown / reserved, reject control-only
-                            // frames per RFC 9114 §7.2.1.
-                        },
-                    }
-                },
-                Result.Err(_) => break,   // need more bytes
-            }
+        let response_stream = self.role is H3Role.ClientEnd;
+        let slot = self.request_slot(stream_id);
+        self.peer_req_streams[slot].receive(bytes, response_stream)?;
+        if !fin { return Result.Ok(()); }
+        let state = self.peer_req_streams.remove(slot);
+        if !state.buf.is_empty() {
+            return Result.Err(H3Error.connection(H3ErrorCode.H3_FRAME_ERROR, "stream ended inside a frame"));
         }
-
-        // Transition logic: if we have headers and fin, we're complete.
-        if fin {
-            match decoded_headers {
-                Maybe.Some(fs) => {
-                    match self.role {
-                        H3Role.ServerEnd => {
-                            match parse_request_from_fields(&fs, accumulated_body) {
-                                Maybe.Some(req) => {
-                                    st.phase = RequestPhase.Complete { request: req };
-                                },
-                                Maybe.None => return Result.Err(H3Error.ConnectionError {
-                                    code: H3ErrorCode.new(H3ErrorCode.H3_MESSAGE_ERROR),
-                                    reason: Text.from("malformed request pseudo-headers"),
-                                }),
-                            }
-                        },
-                        H3Role.ClientEnd => {
-                            match parse_response_from_fields(&fs, accumulated_body) {
-                                Maybe.Some(resp) => {
-                                    self.inbound_responses.push((stream_id, resp));
-                                },
-                                Maybe.None => return Result.Err(H3Error.ConnectionError {
-                                    code: H3ErrorCode.new(H3ErrorCode.H3_MESSAGE_ERROR),
-                                    reason: Text.from("malformed response :status"),
-                                }),
-                            }
-                        },
-                    }
+        let fields = match state.headers {
+            Maybe.Some(fields) => fields,
+            Maybe.None => return Result.Err(H3Error.connection(H3ErrorCode.H3_FRAME_UNEXPECTED, "stream ended before headers")),
+        };
+        match self.role {
+            H3Role.ServerEnd => match parse_request_from_fields(&fields, state.body) {
+                Maybe.Some(request) => { self.inbound_requests.push((stream_id, request)); },
+                Maybe.None => return Result.Err(H3Error.connection(H3ErrorCode.H3_MESSAGE_ERROR, "malformed request pseudo-headers")),
+            },
+            H3Role.ClientEnd => match parse_response_from_fields(&fields, state.body) {
+                Maybe.Some(mut response) => {
+                    if let Maybe.Some(trailers) = state.trailers { response.trailers = trailers; }
+                    self.inbound_responses.push((stream_id, response));
                 },
-                Maybe.None => {
-                    // Body-only and peer closed without headers = error.
-                    return Result.Err(H3Error.ConnectionError {
-                        code: H3ErrorCode.new(H3ErrorCode.H3_FRAME_UNEXPECTED),
-                        reason: Text.from("stream ended before headers"),
-                    });
-                },
-            }
-        } else {
-            match decoded_headers {
-                Maybe.Some(fs) => {
-                    st.phase = RequestPhase.ReceivingBody {
-                        decoded_headers: fs,
-                        body: accumulated_body,
-                    };
-                },
-                Maybe.None => {
-                    // Still buffering; nothing to record yet.
-                },
-            }
+                Maybe.None => return Result.Err(H3Error.connection(H3ErrorCode.H3_MESSAGE_ERROR, "malformed response :status")),
+            },
         }
-
         Result.Ok(())
     }
 
-    fn find_or_create_req(&mut self, sid: UInt64) -> &mut RequestStreamState {
-        let mut i: Int = 0;
+    fn request_slot(&mut self, sid: UInt64) -> Int {
+        let mut i = 0;
         while i < self.peer_req_streams.len() {
-            if self.peer_req_streams[i].stream_id == sid {
-                return &mut self.peer_req_streams[i];
-            }
+            if self.peer_req_streams[i].stream_id == sid { return i; }
             i = i + 1;
         }
         self.peer_req_streams.push(RequestStreamState {
-            stream_id: sid, buf: [], phase: RequestPhase.AwaitingHeaders,
+            stream_id: sid, buf: [], headers: Maybe.None, body: [], trailers: Maybe.None,
         });
-        let last = self.peer_req_streams.len() - 1;
-        &mut self.peer_req_streams[last]
+        i
     }
 
     /// Drain queued outbound writes.
@@ -582,5 +548,10 @@ implement H3Connection {
     }
 
     public fn phase(&self) -> H3Phase { self.phase.clone() }
-    public fn peer_settings(&self) -> Maybe<H3Settings> { self.peer_settings.clone() }
+    public fn peer_settings(&self) -> Maybe<H3Settings> {
+        match &self.peer_settings {
+            Maybe.Some(settings) => Maybe.Some(settings.clone()),
+            Maybe.None => Maybe.None,
+        }
+    }
 }
