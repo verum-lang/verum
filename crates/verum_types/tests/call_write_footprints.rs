@@ -998,6 +998,46 @@ fn consuming_generic_operands_retains_loans_from_each_value() {
 }
 
 #[test]
+fn a_conditional_consuming_call_can_only_store_loans_from_its_inputs() {
+    let source = r#"
+        type Blend is protocol { fn blend(self, next: Self, last: Self) -> Self; };
+        type Held is { value: &Int };
+        implement Blend for Held { fn blend(self, next: Held, last: Held) -> Held { next } }
+        fn fold<T: Blend>(a: T, b: T, mut sum: T, count: Int) -> T {
+            let mut i = 0;
+            while i < count { sum = a.blend(b, sum); i = i + 1; }
+            sum
+        }
+    "#;
+    for (caller, short) in [
+        ("fn keep(x:&Int,y:&Int)->Held {fold(Held{value:x},Held{value:y},Held{value:x},2)}", false),
+        ("fn leak(x:&Int)->Held {let local=9;fold(Held{value:x},Held{value:&local},Held{value:x},2)}", true),
+    ] {
+        let errors = module_errors("consumer", &format!("{source} {caller}"));
+        if short {
+            assert!(errors.iter().any(|e| e.contains("`local` does not live long enough")), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn a_conditional_consuming_call_requires_complete_inputs_to_bound_its_writes() {
+    let borrow = "type Blend is protocol { fn blend(self, next: Self, last: &Int) -> Self; };";
+    let incomplete = "type Blend is protocol { fn blend(self, next: Self, last: Self) -> Self; };";
+    let context = "context protocol Loan { fn read() -> &Int; } type Blend is protocol { fn blend(self, next: Self, last: Self) -> Self using [Loan]; };";
+    for (contract, body, expected) in [
+        (borrow, "fn fold<T:Blend>(a:T,mut sum:T,t:Bool)->T {let local=9;if t {sum=a.blend(sum,&local);} sum}", "`local` does not live long enough"),
+        (incomplete, "fn fold<T:Blend>(a:T,mut sum:T,f:fn()->T,t:Bool)->T {if t {sum=a.blend(f(),sum);} sum}", "cannot establish the lifetime"),
+        (context, "fn fold<T:Blend>(a:T,b:T,mut sum:T,t:Bool)->T using [Loan] {if t {sum=a.blend(b,sum);} sum}", "cannot establish the lifetime"),
+    ] {
+        let errors = module_errors("consumer", &format!("{contract} {body}"));
+        assert!(errors.iter().any(|e| e.contains(expected)), "{body}: {errors:?}");
+    }
+}
+
+#[test]
 fn consumed_method_inputs_must_own_their_values_and_cover_the_call_context() {
     let list = list_with_push();
     let imports = "mount core.collections.list.List;";
