@@ -190,6 +190,14 @@ implement Device {
     }
 }
 
+// These scalar factories currently allocate through the CPU tensor kernels.
+fn scalar_factory_device() -> U16 using [ComputeDevice] {
+    let device = ComputeDevice.device();
+    let id = device.raw();
+    assert(id == DeviceId.cpu().raw(), "tensor scalar factory requires the CPU device");
+    id
+}
+
 // =============================================================================
 // Tensor Storage
 // =============================================================================
@@ -483,28 +491,28 @@ implement<T: RealField> DynTensor<T> {
     public fn arange(start: T, end: T, step: T) -> DynTensor<T>
         using [ComputeDevice]
     {
-        @vbc(TENSOR_ARANGE, start, end, step, ComputeDevice.device())
+        @vbc(TENSOR_ARANGE, start, end, step, scalar_factory_device())
     }
 
     // Create linearly spaced tensor of `num` values from start to end.
     public fn linspace(start: T, end: T, num: USize) -> DynTensor<T>
         using [ComputeDevice]
     {
-        @vbc(TENSOR_LINSPACE, start, end, num, ComputeDevice.device())
+        @vbc(TENSOR_LINSPACE, start, end, num, scalar_factory_device())
     }
 
     // Create n×n identity matrix.
     public fn eye(n: USize) -> DynTensor<T>
         using [ComputeDevice]
     {
-        @vbc(TENSOR_EYE, n, ComputeDevice.device())
+        @vbc(TENSOR_EYE, n, scalar_factory_device())
     }
 
     // Create n×n identity matrix (alias for eye).
     public fn identity(n: USize) -> DynTensor<T>
         using [ComputeDevice]
     {
-        @vbc(TENSOR_EYE, n, ComputeDevice.device())
+        @vbc(TENSOR_EYE, n, scalar_factory_device())
     }
 
     // Create tensor from a flat data slice with the given shape.
@@ -800,21 +808,21 @@ public fn full_like<T: RealField>(x: &DynTensor<T>, value: T) -> DynTensor<T> {
 public fn arange<T: RealField>(start: T, end: T, step: T) -> DynTensor<T>
     using [ComputeDevice]
 {
-    @vbc(TENSOR_ARANGE, start, end, step, ComputeDevice.device())
+    @vbc(TENSOR_ARANGE, start, end, step, scalar_factory_device())
 }
 
 // Create linearly spaced tensor
 public fn linspace<T: RealField>(start: T, end: T, num: USize) -> DynTensor<T>
     using [ComputeDevice]
 {
-    @vbc(TENSOR_LINSPACE, start, end, num, ComputeDevice.device())
+    @vbc(TENSOR_LINSPACE, start, end, num, scalar_factory_device())
 }
 
 // Create identity matrix
 public fn eye<T: RealField>(n: USize) -> DynTensor<T>
     using [ComputeDevice]
 {
-    @vbc(TENSOR_EYE, n, ComputeDevice.device())
+    @vbc(TENSOR_EYE, n, scalar_factory_device())
 }
 
 // Create tensor from data list

@@ -1,0 +1,24 @@
+// @test: run-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: tensor scalar factory requires the CPU device
+// @tags: tensor, device
+module tensor_scalar_factory_placement;
+mount core.math.gpu.{ComputeDevice, DeviceId, DeviceInfo};
+mount core.math.simple.eye;
+
+type SelectedGpu is ();
+implement ComputeDevice for SelectedGpu {
+    fn device_type() -> DeviceId { DeviceId.gpu(17_u16) }
+    fn device() -> DeviceId { DeviceId.gpu(17_u16) }
+    fn device_info() -> &DeviceInfo { panic("factory requested device info"); }
+    fn is_gpu() -> Bool { true }
+}
+
+fn probe_gpu_factory() -> Int {
+    provide ComputeDevice = SelectedGpu;
+    let diagonal: Float = @vbc(TENSOR_GET_SCALAR, eye(2), 3);
+    if diagonal == 1.0 { 1 } else { 0 }
+}
+
+fn main() -> Int { probe_gpu_factory() }

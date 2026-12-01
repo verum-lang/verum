@@ -1,0 +1,20 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: tensor, device
+module tensor_scalar_factories;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.simple.{arange, eye, linspace};
+
+fn probe_cpu_factories() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let diagonal: Float = @vbc(TENSOR_GET_SCALAR, eye(2), 3);
+    let last: Float = @vbc(TENSOR_GET_SCALAR, arange(1.0, 7.0, 2.0), 2);
+    let midpoint: Float = @vbc(TENSOR_GET_SCALAR, linspace(-2.0, 4.0, 3), 1);
+    if diagonal == 1.0 && last == 5.0 && midpoint == 1.0 { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_cpu_factories() == 1 { 0 } else { 1 }
+}
