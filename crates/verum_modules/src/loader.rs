@@ -534,6 +534,7 @@ impl ModuleLoader {
         crate::path::qualified_module_key(path, self.cog_name.as_deref(), |first| {
             self.cog_resolver.as_ref().is_some_and(|resolver| resolver.is_external_cog(first))
         })
+        .into_owned()
     }
 
     /// Attach a CogResolver for cross-cog module resolution.

@@ -316,10 +316,13 @@ impl RegistryData {
     /// ambiguous direct request by selecting an unrelated third declaration.
     fn resolve_path_id(&self, path: &str) -> Result<Option<ModuleId>, ()> {
         let qualified = path::qualified_module_key(path, self.cog_name.as_deref(), |first| {
-            self.external_cogs.contains(&Text::from(first))
+            self.external_cogs.contains_borrowed(first)
         });
-        let exact = self.path_to_id.get(&Text::from(path)).copied();
-        let relative = self.path_to_id.get(&Text::from(qualified)).copied();
+        let exact = self.path_to_id.get_borrowed(path).copied();
+        if qualified.as_ref() == path {
+            return Ok(exact);
+        }
+        let relative = self.path_to_id.get_borrowed(qualified.as_ref()).copied();
         match (exact, relative) {
             (Some(left), Some(right)) if left != right => Err(()),
             (Some(id), _) | (_, Some(id)) => Ok(Some(id)),
@@ -335,7 +338,7 @@ impl RegistryData {
     fn lookup_by_path_aliased(&self, path: &str) -> Maybe<Shared<ModuleInfo>> {
         match self.resolve_path_id(path) {
             Ok(Some(id)) => self.modules.get(&id).cloned(),
-            Ok(None) => self.path_aliases.get(&Text::from(path))
+            Ok(None) => self.path_aliases.get_borrowed(path)
                 .and_then(|canonical| self.lookup_by_path(canonical.as_str())),
             Err(()) => Maybe::None,
         }

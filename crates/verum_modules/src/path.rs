@@ -635,23 +635,24 @@ mod super_resolution_tests {
 
 /// Qualify a local request without erasing external cog identity. Callers
 /// supply the configured namespace boundaries; spellings do not imply one.
-pub(crate) fn qualified_module_key(
-    path: &str,
-    cog: Option<&str>,
+pub(crate) fn qualified_module_key<'a>(
+    path: &'a str,
+    cog: Option<&'a str>,
     external: impl FnOnce(&str) -> bool,
-) -> String {
+) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
     if path.split('.').next().is_some_and(external) {
-        return path.to_string();
+        return Cow::Borrowed(path);
     }
     let Some(cog) = cog.filter(|name| !name.is_empty()) else {
-        return path.to_string();
+        return Cow::Borrowed(path);
     };
     if path.is_empty() {
-        return cog.to_string();
+        return Cow::Borrowed(cog);
     }
     if path == cog || path.strip_prefix(cog).is_some_and(|rest| rest.starts_with('.')) {
-        path.to_string()
+        Cow::Borrowed(path)
     } else {
-        format!("{cog}.{path}")
+        Cow::Owned([cog, ".", path].concat())
     }
 }

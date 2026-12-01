@@ -1749,6 +1749,14 @@ where
         self.inner.get(key)
     }
 
+    /// Look up a key by its borrowed representation.
+    pub fn get_borrowed<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.inner.get(key)
+    }
+
     /// Get mutable value by key
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         self.inner.get_mut(key)
@@ -2136,6 +2144,14 @@ where
 
     /// Check if contains element
     pub fn contains(&self, value: &T) -> bool {
+        self.inner.contains(value)
+    }
+
+    /// Check membership without constructing an owned element.
+    pub fn contains_borrowed<Q: Hash + Eq + ?Sized>(&self, value: &Q) -> bool
+    where
+        T: std::borrow::Borrow<Q>,
+    {
         self.inner.contains(value)
     }
 
