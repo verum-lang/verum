@@ -53,6 +53,40 @@ fn owned_reads_survive_mutation_and_destruction_in_either_order() {
 }
 
 #[test]
+fn endpoint_reads_keep_separate_owners_after_both_drop_orders() {
+    let source = r#"
+        type Row is { bytes: List<Int> };
+        fn endpoints<T>(rows: &List<T>) -> (Maybe<T>, Maybe<T>) {
+            (rows.first(), rows.last())
+        }
+        fn return_last() -> Maybe<Row> {
+            let mut rows: List<Row> = List.new();
+            assert(rows.first() is Maybe.None && rows.last() is Maybe.None);
+            rows.push(Row { bytes: [31] });
+            rows.push(Row { bytes: [73] });
+            let (mut front, back) = endpoints(&rows);
+            match &mut front {
+                Maybe.Some(row) => { row.bytes[0] = 19; },
+                Maybe.None => assert(false),
+            };
+            drop(front);
+            match rows.get(0) {
+                Maybe.Some(row) => assert_eq(row.bytes[0], 31),
+                Maybe.None => assert(false),
+            };
+            back
+        }
+        fn probe() -> Int {
+            match return_last() {
+                Maybe.Some(row) => row.bytes[0],
+                Maybe.None => -1,
+            }
+        }
+    "#;
+    assert_source_and_wire(source, "probe");
+}
+
+#[test]
 fn front_removal_moves_the_owner_out_of_its_slot() {
     assert_source_and_wire(list_storage::FRONT_TRANSFER, "probe");
 }
@@ -100,26 +134,33 @@ fn reading_a_slot_cannot_duplicate_an_affine_resource() {
         fn affine_probe() -> Int {
             let mut tickets: List<Ticket> = List.new();
             tickets.PUSH(Ticket { serial: 4 });
-            match tickets.GET(0) {
+            match tickets.READ() {
                 Maybe.Some(ticket) => ticket.serial,
                 Maybe.None => -1,
             }
         }
     "#;
-    for (get, push, force_source) in [
-        ("get", "push", false),
-        ("checked_get", "checked_push", true),
+    for (read, push, force_source) in [
+        ("get(0)", "push", false),
+        ("checked_get(0)", "checked_push", true),
+        ("first()", "push", false),
+        ("last()", "push", false),
+        ("checked_first()", "checked_push", true),
+        ("checked_last()", "checked_push", true),
     ] {
-        let source = source.replace("GET", get).replace("PUSH", push);
+        let source = source.replace("READ()", read).replace("PUSH", push);
         let module = list_storage::compile(&source, force_source);
-        let entry = module.find_function_by_name("affine_probe").unwrap();
-        let error = Interpreter::new(Arc::new(module))
-            .execute_function(entry)
-            .unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.contains("effective ownership is Affine") && message.contains("Ticket"),
-            "{get}: {error}"
-        );
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        for (route, image) in [("source", module), ("wire", decoded)] {
+            let entry = image.find_function_by_name("affine_probe").unwrap();
+            let error = Interpreter::try_new_validated(image.into()).unwrap()
+                .execute_function(entry).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("effective ownership is Affine") && message.contains("Ticket"),
+                "{read} {route}: {error}"
+            );
+        }
     }
 }
