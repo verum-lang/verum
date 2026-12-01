@@ -225,6 +225,8 @@ pub(crate) enum ReturnedValueNode {
     Condition(usize),
     Choice { condition: usize, arms: [usize; 2] },
     Index { source: usize, index: usize },
+    /// A reborrow of an element or range in pre-existing borrowed storage.
+    BorrowedIndex { source: usize, bounds: List<usize>, range: bool, mutable: bool },
     SelectedCall { span: Span, receiver: Option<usize>, arguments: List<usize> },
     RetainedCopy { handle: usize, counter: usize, access: List<CounterAccess>, address: CounterAddress },
 }

@@ -230,3 +230,50 @@ fn concrete_protocol_member_preserves_the_declaring_sum() {
         assert!(errors.iter().any(|message| message.contains(expected)), "{consumer}: {errors:?}");
     }
 }
+
+#[test]
+fn returned_slice_elements_and_ranges_follow_the_borrowed_backing_storage() {
+    let record = "type Window is { data: &[Int], step: Int };";
+    for caller in [
+        "fn read(w: Window, i: Int) -> &Int { &w.data[i] }",
+        "fn read(w: Window) -> &[Int] { &w.data[1..3] }",
+        "fn read(xs: &[Int]) -> &Int { let w = Window { data: xs, step: 0 }; &w.data[0] }",
+        "fn read(w: &Window) -> &Int { &w.data[0] }",
+    ] {
+        let errors = check_module(&format!("{record} {caller}"), None);
+        assert!(errors.is_empty(), "{caller}: {errors:?}");
+    }
+
+    for caller in [
+        "fn leak() -> &Int { let short = [2,3]; let w = Window { data: &short[..], step: 0 }; &w.data[0] }",
+        "fn leak(w: Window) -> &&[Int] { &w.data }",
+        "fn leak(xs: &[Int]) -> &Int { let short = [2,3]; let mut w = Window { data: xs, step: 0 }; w.data = &short[..]; &w.data[0] }",
+        "fn leak(xs: &[Int], change: fn(&mut Window, &[Int])) -> &Int { let short = [2,3]; let mut w = Window { data: xs, step: 0 }; change(&mut w, &short[..]); &w.data[0] }",
+        "fn bad() -> Int { let mut buf = [1,2]; let w = Window { data: &buf[..], step: 0 }; let held = &w.data[0]; buf[0] = 9; *held }",
+    ] {
+        let errors = check_module(&format!("{record} {caller}"), None);
+        assert!(errors.iter().any(|e| e.contains("long enough") || e.contains("conflicting borrows") || e.contains("lifetime")), "{caller}: {errors:?}");
+    }
+}
+
+#[test]
+fn cursor_results_keep_every_returning_branch_and_source_place() {
+    let declarations = "type Event<T> is End | Value(T);
+        type Cursor is { data: &[Int], step: Int };
+        type Advance is protocol { fn advance(&mut self) -> Event<&Int>; };";
+    let read = "fn read(mut c: Cursor) -> Event<&Int> { c.advance() }";
+    for (body, accepted) in [
+        ("if self.step == 1 { return Event.End; } if self.step == 2 { return Event.Value(&self.data[1]); }
+          self.step += 1; Event.Value(&self.data[0])", true),
+        ("if self.step == 1 { return Event.Value(&self.step); } self.step += 1; Event.Value(&self.data[0])", false),
+        ("if self.step == 1 { return Event.Value(&self.data[0]); } self.step += 1; Event.Value(&self.step)", false),
+    ] {
+        let source = format!("{declarations} implement Advance for Cursor {{ fn advance(&mut self) -> Event<&Int> {{ {body} }} }} {read}");
+        let errors = check_module(&source, None);
+        if accepted {
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains("long enough")), "{body}: {errors:?}");
+        }
+    }
+}

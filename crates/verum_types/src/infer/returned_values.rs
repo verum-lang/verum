@@ -142,7 +142,7 @@ pub(super) fn returned_value(
         }
         nodes.push(node);
     }
-    let (statements, value) = match function.body.as_ref()? {
+    let (mut statements, value) = match function.body.as_ref()? {
         FunctionBody::Expr(value) => (&[][..], Some(value)),
         FunctionBody::Block(block) => match block.expr.as_deref() {
             Some(value) => (block.stmts.as_slice(), Some(value)),
@@ -161,12 +161,24 @@ pub(super) fn returned_value(
             },
         },
     };
+    // A leading guard returns before the subsequent statements run. Keep
+    // its value as a distinct alternative, including the condition's uses,
+    // so callers retain inputs from every possible normal return.
+    let mut exits = List::new();
+    while let Some((first, rest)) = statements.split_first() {
+        let Some((condition, returned)) = guarded_return(first) else { break; };
+        if nodes.len() >= MAX_RETURNED_VALUE_STEPS { return None; }
+        let condition = append_expression(checker, condition, &bindings, &mut nodes)?;
+        let returned = append_expression(checker, returned, &bindings, &mut nodes)?;
+        exits.push((condition, returned));
+        statements = rest;
+    }
     let control = value.filter(|value| matches!(unparen(value).kind,
         ExprKind::If { .. } | ExprKind::While { .. } | ExprKind::Block(_))
         && control_tail_is_unit(value));
     append_statements(checker, statements, control, &mut bindings, &mut nodes, &mut locals, &mut writes)?;
     let value = value.filter(|_| control.is_none());
-    let result = match value {
+    let mut result = match value {
         Some(value) => append_expression(checker, value, &bindings, &mut nodes)?,
         None => {
             let index = nodes.len();
@@ -174,6 +186,12 @@ pub(super) fn returned_value(
             index
         }
     };
+    for (condition, early) in exits.into_iter().rev() {
+        if nodes.len() >= MAX_RETURNED_VALUE_STEPS { return None; }
+        let joined = nodes.len();
+        nodes.push(ReturnedValueNode::Choice { condition, arms: [early, result] });
+        result = joined;
+    }
     let body = ReturnedValue {
         nodes,
         result,
@@ -187,6 +205,23 @@ pub(super) fn returned_value(
         return None;
     }
     Some(Shared::new(body))
+}
+
+fn guarded_return(statement: &verum_ast::Stmt) -> Option<(&Expr, &Expr)> {
+    if !statement.attributes.is_empty() { return None; }
+    let StmtKind::Expr { expr, .. } = &statement.kind else { return None; };
+    let ExprKind::If { condition, then_branch, else_branch: None } = &unparen(expr).kind else { return None; };
+    let only = match (then_branch.stmts.as_slice(), then_branch.expr.as_deref()) {
+        ([], Some(value)) => value,
+        ([stmt], None) if stmt.attributes.is_empty() => {
+            let StmtKind::Expr { expr, .. } = &stmt.kind else { return None; };
+            expr
+        }
+        _ => return None,
+    };
+    let ExprKind::Return(Some(value)) = &unparen(only).kind else { return None; };
+    let [verum_ast::expr::ConditionKind::Expr(test)] = condition.conditions.as_slice() else { return None; };
+    Some((test, value))
 }
 
 /// Do not invent a Unit result for an unannotated value-producing branch.
@@ -587,6 +622,7 @@ fn append_expression(
         Binary(BinOp),
         Choice,
         Index,
+        BorrowIndex { bounds: usize, range: bool, mutable: bool },
     }
     let mut pending = List::from_iter([Step::Enter(value)]);
     let mut values = List::new();
@@ -596,7 +632,24 @@ fn append_expression(
         if pending.len() > remaining || nodes.len() >= MAX_RETURNED_VALUE_STEPS { return None; }
         let node = match step {
             Step::Enter(expression) => match &unparen(expression).kind {
-                ExprKind::Unary { op: verum_ast::UnOp::Ref | verum_ast::UnOp::RefMut, .. } => {
+                ExprKind::Unary { op: op @ (verum_ast::UnOp::Ref | verum_ast::UnOp::RefMut), expr } => {
+                    if let ExprKind::Index { expr: source, index } = &unparen(expr).kind {
+                        let mutable = *op == verum_ast::UnOp::RefMut;
+                        match &unparen(index).kind {
+                            ExprKind::Range { start, end, .. } => {
+                                let bounds = usize::from(start.is_some()) + usize::from(end.is_some());
+                                pending.push(Step::BorrowIndex { bounds, range: true, mutable });
+                                if let Some(end) = end { pending.push(Step::Enter(end)); }
+                                if let Some(start) = start { pending.push(Step::Enter(start)); }
+                            }
+                            _ => {
+                                pending.push(Step::BorrowIndex { bounds: 1, range: false, mutable });
+                                pending.push(Step::Enter(index));
+                            }
+                        }
+                        pending.push(Step::Enter(source));
+                        continue;
+                    }
                     let (input, fields, mutable) = borrowed_input_path(expression, bindings, nodes)?;
                     if fields.is_empty() { return None; }
                     ReturnedValueNode::BorrowedField { input, fields, mutable }
@@ -800,6 +853,11 @@ fn append_expression(
                 let right = values.pop()?;
                 let left = values.pop()?;
                 ReturnedValueNode::ScalarBinary { op, left, right }
+            }
+            Step::BorrowIndex { bounds, range, mutable } => {
+                let start = values.len().checked_sub(bounds)?;
+                let bounds = values.split_off(start);
+                ReturnedValueNode::BorrowedIndex { source: values.pop()?, bounds, range, mutable }
             }
             Step::Index => {
                 let index = values.pop()?;
@@ -1162,7 +1220,8 @@ impl TypeChecker {
             };
             match node {
                 ReturnedValueNode::Field { source, .. }
-                | ReturnedValueNode::TupleIndex { source, .. } => mark(*source)?,
+                | ReturnedValueNode::TupleIndex { source, .. }
+                | ReturnedValueNode::BorrowedIndex { source, .. } => mark(*source)?,
                 ReturnedValueNode::RetainedCopy { handle, .. } => mark(*handle)?,
                 ReturnedValueNode::BorrowedField { input, .. }
                 | ReturnedValueNode::BorrowedVariant { input, .. } => mark(*input)?,
@@ -1214,6 +1273,7 @@ impl TypeChecker {
                         facts.nodes.get(*handle)?.clone(), values.get(*handle)?.clone(), span, true,
                     )?.1
                 }
+                ReturnedValueNode::BorrowedIndex { source, .. } => values.get(*source)?.clone(),
                 ReturnedValueNode::BorrowedField { input, fields, .. } => {
                     let mut places = values.get(*input)?.clone();
                     for place in &mut places { place.fields.extend(fields.iter().cloned()); }
@@ -1574,6 +1634,27 @@ impl TypeChecker {
                 ReturnedValueNode::Condition(source) => {
                     if nodes.get(*source)? != &Type::Bool { return None; }
                     Type::Unit
+                }
+                ReturnedValueNode::BorrowedIndex { source, bounds, range, mutable } => {
+                    // This address is tied to the previously evaluated descriptor.
+                    // Replacing a reference-bearing place needs an ordering proof.
+                    if writes.iter().any(|ty| self.carries_stored_loan(ty))
+                        || bounds.iter().any(|bound| nodes.get(*bound) != Some(&Type::Int))
+                    {
+                        return None;
+                    }
+                    let source = self.place_reference_head(nodes.get(*source)?, span).ok()?;
+                    let (inner, exclusive) = match source {
+                        Type::Reference { inner, mutable } | Type::CheckedReference { inner, mutable } => (inner, mutable),
+                        _ => return None,
+                    };
+                    if *mutable && !exclusive { return None; }
+                    let element = match *inner {
+                        Type::Slice { element } | Type::Array { element, .. } => element,
+                        _ => return None,
+                    };
+                    let place = if *range { Type::Slice { element } } else { *element };
+                    Type::reference(*mutable, place)
                 }
                 ReturnedValueNode::Index { source, index } => {
                     if nodes.get(*index)? != &Type::Int { return None; }

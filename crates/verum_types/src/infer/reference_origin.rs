@@ -1535,9 +1535,10 @@ impl TypeChecker {
             }
             ExprKind::Unary {
                 op: UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut,
-                ..
+                expr: place,
             } => self.reference_result_origin(value).is_some()
-                || self.interior_storage_of_reference(value).is_some(),
+                || self.interior_storage_of_reference(value).is_some()
+                || self.stored_slice_borrow_origins(place).is_some(),
             ExprKind::Record {
                 fields, base: None, ..
             } => fields.iter().all(|field| {
@@ -1851,7 +1852,11 @@ impl TypeChecker {
     pub(super) fn collect_borrowed_place_candidates(
         &mut self, expr: &Expr, found: &mut List<RecordReceiver>,
     ) {
-        if let Some(storage) = self.interior_storage_of_place(expr) {
+        if let Some(origins) = self.stored_slice_borrow_origins(expr) {
+            for origin in origins {
+                if !found.contains(&origin) { found.push(origin); }
+            }
+        } else if let Some(storage) = self.interior_storage_of_place(expr) {
             if !found.contains(&storage) { found.push(storage); }
         } else if let Some((root, path)) = self.borrow_place(expr) {
             let referents = self.ctx.env.reference_candidates(&root);
@@ -3050,7 +3055,43 @@ impl TypeChecker {
         self.ctx.env.borrowed_temporary(self.borrow_tracker.scope_depth() + 1, payload)
     }
 
+    /// Indexing through a stored slice takes an address in its backing
+    /// allocation. Borrowing the descriptor field itself still refers to
+    /// the record. The index must leave the observed descriptor intact.
+    fn stored_slice_borrow_origins(&mut self, place: &Expr) -> Option<List<RecordReceiver>> {
+        let (indexed, fields) = field_root(place);
+        let ExprKind::Index { expr: owner, index } = &indexed.kind else { return None; };
+        let simple = |value: &Expr| match &unparen(value).kind {
+            ExprKind::Literal(_) => true,
+            ExprKind::Path(path) => path.as_ident().is_some(),
+            _ => false,
+        };
+        match &unparen(index).kind {
+            ExprKind::Range { start, end, .. } if fields.is_empty() && start.as_deref().is_none_or(simple)
+                && end.as_deref().is_none_or(simple) => (),
+            _ if simple(index) => (),
+            _ => return None,
+        }
+        let ExprKind::Field { expr: record, field } = &unparen(owner).kind else { return None; };
+        let (_, record_ty) = self.call_input_place(record)?;
+        let declared = self.lookup_field_type(&self.record_conversion_head(&record_ty), &field.name)?;
+        let ty = self.place_reference_head(&declared, field.span).ok()?;
+        let referent = match ty {
+            Type::Reference { inner, .. } | Type::CheckedReference { inner, .. } => inner,
+            _ => return None,
+        };
+        let (element, _) = referent.sequence_domain()?;
+        if !fields.is_empty() && self.reference_mode(element, field.span).ok()?.is_some() { return None; }
+        self.project_inline_fields(element.clone(), fields, &mut [], FieldProjection::Value)?;
+        if !self.complete_slot_value_origins(owner) { return None; }
+        match self.projected_value_origins(owner) {
+            ProjectionOrigins::Known(origins) => Some(origins),
+            ProjectionOrigins::Unknown | ProjectionOrigins::Invalidated => None,
+        }
+    }
+
     pub(super) fn indexed_container_origins(&mut self, expr: &Expr) -> Option<List<RecordReceiver>> {
+        if let Some(origins) = self.stored_slice_borrow_origins(expr) { return Some(origins); }
         let (indexed, fields) = field_root(expr);
         let ExprKind::Index { expr: owner, index } = &indexed.kind else { return None };
         if matches!(unparen(index).kind, ExprKind::Range { .. }) { return None; }
