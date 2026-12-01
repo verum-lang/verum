@@ -1,0 +1,104 @@
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{Drop, Eq, Ord, PartialEq};
+mount core.collections.slice.*;
+
+type affine Rank is { number: Int };
+implement PartialEq for Rank {
+    fn eq(&self, other: &Rank) -> Bool { self.number == other.number }
+}
+implement Eq for Rank {}
+implement Ord for Rank {
+    fn cmp(&self, other: &Rank) -> Ordering {
+        if self.number < other.number { Ordering.Less }
+        else if self.number > other.number { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+}
+
+fn decade(value: &Int) -> Rank { Rank { number: *value / 10 } }
+
+@test
+fn binary_search_by_key_finds_affine_keys_and_insertion_positions() {
+    let rows: List<Int> = [10, 30, 31, 32, 90];
+    let values = rows.as_slice();
+    let hit = values.binary_search_by_key(&Rank { number: 3 }, decade);
+    match hit {
+        Result.Ok(index) => assert(index >= 1 && index <= 3),
+        Result.Err(_) => panic("missing equal key"),
+    }
+    let missing = values.binary_search_by_key(&Rank { number: 5 }, decade);
+    match missing {
+        Result.Err(index) => assert_eq(index, 4),
+        Result.Ok(_) => panic("unexpected key"),
+    }
+    let empty: List<Int> = [];
+    match empty.as_slice().binary_search_by_key(&Rank { number: 3 }, decade) {
+        Result.Err(index) => assert_eq(index, 0),
+        Result.Ok(_) => panic("found a key in an empty slice"),
+    }
+}
+
+static mut ELEMENT_DROPS: Int = 0;
+type affine Entry is { rank: Int, serial: Int };
+implement Drop for Entry {
+    fn drop(&mut self) { unsafe { ELEMENT_DROPS += 1; } }
+}
+fn entry_key(item: &Entry) -> Rank { Rank { number: item.rank } }
+fn entry_order(left: &Entry, right: &Entry) -> Ordering {
+    if left.rank < right.rank { Ordering.Less }
+    else if left.rank > right.rank { Ordering.Greater }
+    else { Ordering.Equal }
+}
+fn entries() -> List<Entry> {
+    let mut rows: List<Entry> = [];
+    let mut serial = 0;
+    while serial < 70 {
+        rows.push(Entry { rank: (serial * 13 + 1) % 7, serial });
+        serial += 1;
+    }
+    rows
+}
+fn check_ties(rows: &[Entry]) {
+    assert_eq(rows.len(), 70);
+    let mut i = 0;
+    while i < rows.len() {
+        assert_eq(rows[i].rank, i / 10);
+        if i % 10 != 0 { assert(rows[i - 1].serial < rows[i].serial); }
+        i += 1;
+    }
+}
+
+@test
+fn stable_sort_preserves_ties_and_disposes_each_affine_element_once() {
+    unsafe { ELEMENT_DROPS = 0; }
+    {
+        let mut rows = entries();
+        rows.as_mut_slice().sort_by(entry_order);
+        check_ties(rows.as_slice());
+        assert_eq(unsafe { ELEMENT_DROPS }, 0);
+    }
+    assert_eq(unsafe { ELEMENT_DROPS }, 70);
+    {
+        let mut rows = entries();
+        rows.as_mut_slice().sort_by_key(entry_key);
+        check_ties(rows.as_slice());
+        assert_eq(unsafe { ELEMENT_DROPS }, 70);
+    }
+    assert_eq(unsafe { ELEMENT_DROPS }, 140);
+}
+
+@test
+fn natural_selection_partitions_duplicates_before_sorting() {
+    let mut rows: List<Int> = [9, 3, 5, 1, 5, 0, 4, 8, 2, 6, 7];
+    rows.as_mut_slice().select_nth_unstable(5);
+    assert_eq(rows[5], 5);
+    let mut i = 0;
+    while i < 5 { assert(rows[i] <= 5); i += 1; }
+    i = 6;
+    while i < rows.len() { assert(rows[i] >= 5); i += 1; }
+    rows.as_mut_slice().sort_unstable();
+    i = 1;
+    while i < rows.len() { assert(rows[i - 1] <= rows[i]); i += 1; }
+    assert_eq(rows[0], 0);
+    assert_eq(rows[10], 9);
+}

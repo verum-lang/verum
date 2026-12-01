@@ -42,7 +42,7 @@ module core.collections.slice;
 // Explicitly import comparison Ordering to avoid conflict with core.sync.atomic.Ordering
 mount core.base.ordering.{Ordering};
 mount core.base.protocols.equal_elements;
-mount core.base.memory.swap as swap_values;
+mount core.base.memory.{drop, replace, swap as swap_values};
 
 // Import intrinsics as functions
 mount core.intrinsics.memory.{
@@ -169,7 +169,7 @@ implement<T> [T] {
         }
     }
 
-    /// Iterate over exact chunks (panics if !evenly divisible).
+    /// Iterate over full chunks. Get the remaining tail with remainder().
     public fn chunks_exact(&self, chunk_size: Int) -> ChunksExact<T> {
         assert(chunk_size > 0, "chunk size must be positive");
         ChunksExact {
@@ -370,12 +370,18 @@ implement<T> [T] {
 
     /// Binary search by key.
     public fn binary_search_by_key<K: Ord>(&self, key: &K, f: fn(&T) -> K) -> Result<Int, Int> {
-        self.binary_search_by(|item| {
-            let k: K = f(item);
-            if k < *key { Ordering.Less }
-            else if k > *key { Ordering.Greater }
-            else { Ordering.Equal }
-        })
+        let mut left = 0;
+        let mut right = self.len();
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let candidate = f(&self[mid]);
+            match candidate.cmp(key) {
+                Ordering.Less => left = mid + 1,
+                Ordering.Greater => right = mid,
+                Ordering.Equal => return Result.Ok(mid),
+            }
+        }
+        Result.Err(left)
     }
 
     // =========================================================================
@@ -660,6 +666,148 @@ implement<T> [T] {
 // Mutable Slice Methods
 // =============================================================================
 
+// All sort variants compare borrowed elements and move them only by swapping.
+type SliceOrder<T> is protocol {
+    fn compare(&self, left: &T, right: &T) -> Ordering;
+};
+
+type NaturalOrder<T> is ();
+implement<T: Ord> SliceOrder<T> for NaturalOrder<T> {
+    fn compare(&self, left: &T, right: &T) -> Ordering { left.cmp(right) }
+}
+
+type FunctionOrder<T> is { by: fn(&T, &T) -> Ordering };
+implement<T> SliceOrder<T> for FunctionOrder<T> {
+    fn compare(&self, left: &T, right: &T) -> Ordering { (self.by)(left, right) }
+}
+
+type KeyOrder<T, K> is { by: fn(&T) -> K };
+implement<T, K: Ord> SliceOrder<T> for KeyOrder<T, K> {
+    fn compare(&self, left: &T, right: &T) -> Ordering {
+        compare_extracted(left, right, self.by)
+    }
+}
+
+fn compare_extracted<T, K: Ord>(left: &T, right: &T, extract: fn(&T) -> K) -> Ordering {
+    let a = extract(left);
+    let b = extract(right);
+    a.cmp(&b)
+}
+
+fn natural_partition<T: Ord>(values: &mut [T], low: Int, high: Int) -> Int {
+    let middle = low + (high - low) / 2;
+    values.swap(middle, high);
+    let mut next = low;
+    let mut i = low;
+    while i < high {
+        if values[i].cmp(&values[high]) is Ordering.Less {
+            values.swap(next, i);
+            next += 1;
+        }
+        i += 1;
+    }
+    values.swap(next, high);
+    next
+}
+
+fn slot_order(length: Int) -> List<Int> {
+    let mut order: List<Int> = List.with_capacity(length);
+    let mut i = 0;
+    while i < length {
+        order.push(i);
+        i += 1;
+    }
+    order
+}
+
+// Each output position stores the source index that belongs there. Merging
+// these integers keeps the borrowed elements at their original addresses.
+fn merge_slots<T, C: SliceOrder<T>>(
+    values: &[T], offset: Int, order: &List<Int>, merged: &mut List<Int>,
+    first: Int, mid: Int, end: Int, comparison: &C,
+) {
+    let mut left = first;
+    let mut right = mid;
+    let mut dest = first;
+    while dest < end {
+        if right == end || (left < mid && !(comparison.compare(
+            &values[offset + order[right]], &values[offset + order[left]]
+        ) is Ordering.Less)) {
+            merged[dest] = order[left];
+            left += 1;
+        } else {
+            merged[dest] = order[right];
+            right += 1;
+        }
+        dest += 1;
+    }
+}
+
+// The inverse permutation follows one cycle at a time. Every element moves
+// to its destination through swaps, preserving affine values and their Drop.
+fn apply_slot_order<T>(values: &mut [T], start: Int, order: List<Int>) {
+    let count = order.len();
+    let mut destination = slot_order(count);
+    let mut i = 0;
+    while i < count {
+        destination[order[i]] = i;
+        i += 1;
+    }
+    i = 0;
+    while i < count {
+        while destination[i] != i {
+            let target = destination[i];
+            values.swap(start + i, start + target);
+            destination.swap(i, target);
+        }
+        i += 1;
+    }
+}
+
+fn stable_slice_sort<T, C: SliceOrder<T>>(values: &mut [T], comparison: C) {
+    let length = values.len();
+    if length <= 1 { return; }
+    let mut order = slot_order(length);
+    let mut merged = slot_order(length);
+    let mut width = 1;
+    while width < length {
+        let mut first = 0;
+        while first < length {
+            let mid = first + width.min(length - first);
+            let end = mid + width.min(length - mid);
+            merge_slots(values, 0, &order, &mut merged, first, mid, end, &comparison);
+            first = end;
+        }
+        swap_values(&mut order, &mut merged);
+        width += width.min(length - width);
+    }
+    apply_slot_order(values, 0, order);
+}
+
+fn merge_slice_runs<T, C: SliceOrder<T>>(
+    values: &mut [T], first: Int, mid: Int, end: Int, comparison: C,
+) {
+    assert(first >= 0 && first <= mid && mid <= end && end <= values.len(),
+           "merge indices out of bounds");
+    if first == mid || mid == end { return; }
+    let count = end - first;
+    let order = slot_order(count);
+    let mut merged = slot_order(count);
+    merge_slots(values, first, &order, &mut merged, 0, mid - first, count, &comparison);
+    apply_slot_order(values, first, merged);
+}
+
+fn copy_slice<T: Copy>(values: &mut [T], src: &[T]) {
+    assert(values.len() == src.len(), "slice lengths must match");
+    let mut i = 0;
+    while i < values.len() {
+        let incoming: &T = &src[i];
+        let place: &mut T = &mut values[i];
+        drop(replace<T>(place, *incoming));
+        i += 1;
+    }
+}
+
 implement<T> [T] {
     /// Get mutable reference by index.
     public fn get_mut(&mut self, idx: Int) -> Maybe<&mut T> {
@@ -725,11 +873,11 @@ implement<T> [T] {
     }
 
     /// Fill slice with value.
-    public fn fill(&mut self, value: T)
+    public fn fill(&mut self, value: &T)
     where T: Clone
     {
         for i in range(0, self.len()) {
-            self[i] = value.clone();
+            self[i] = (*value).clone();
         }
     }
 
@@ -761,10 +909,7 @@ implement<T> [T] {
     public fn copy_from_slice(&mut self, src: &[T])
     where T: Copy
     {
-        assert(self.len() == src.len(), "slice lengths must match");
-        for i in range(0, self.len()) {
-            self[i] = src[i];
-        }
+        copy_slice(self, src);
     }
 
     /// Alias for `copy_from_slice` — matches the short spelling that
@@ -773,7 +918,7 @@ implement<T> [T] {
     public fn copy_from(&mut self, src: &[T])
     where T: Copy
     {
-        self.copy_from_slice(src);
+        copy_slice(self, src);
     }
 
     /// Clone from another slice.
@@ -819,7 +964,7 @@ implement<T> [T] {
     public fn sort(&mut self)
     where T: Ord
     {
-        self.sort_by(|a, b| a.cmp(b));
+        stable_slice_sort<T, NaturalOrder<T>>(self, NaturalOrder<T>());
     }
 
     /// Sort with custom comparator (stable, merge sort).
@@ -828,30 +973,12 @@ implement<T> [T] {
     /// Guarantees O(n log n) worst-case and preserves the relative
     /// order of equal elements.
     public fn sort_by(&mut self, compare: fn(&T, &T) -> Ordering) {
-        let len = self.len();
-        if len <= 1 {
-            return;
-        }
-
-        // Use insertion sort for small slices
-        if len <= 32 {
-            self.insertion_sort_by(compare);
-            return;
-        }
-
-        // Bottom-up merge sort
-        self.merge_sort_by(compare);
+        stable_slice_sort(self, FunctionOrder { by: compare });
     }
 
     /// Sort by key (stable).
     public fn sort_by_key<K: Ord>(&mut self, key: fn(&T) -> K) {
-        self.sort_by(|a, b| {
-            let ka: K = key(a);
-            let kb: K = key(b);
-            if ka < kb { Ordering.Less }
-            else if ka > kb { Ordering.Greater }
-            else { Ordering.Equal }
-        });
+        stable_slice_sort(self, KeyOrder { by: key });
     }
 
     /// Insertion sort for small slices (stable, O(n^2)).
@@ -866,83 +993,13 @@ implement<T> [T] {
     }
 
     /// Bottom-up merge sort (stable, O(n log n)).
-    public fn merge_sort_by(&mut self, compare: fn(&T, &T) -> Ordering)
-    where T: Clone
-    {
-        let len = self.len();
-
-        // First pass: insertion sort small runs of size 32
-        let run_size = 32;
-        let mut start = 0;
-        while start < len {
-            let end = (start + run_size).min(len);
-            // Insertion sort this run
-            for i in range(start + 1, end) {
-                let mut j = i;
-                while j > start && compare(&self[j], &self[j - 1]) is Ordering.Less {
-                    self.swap(j, j - 1);
-                    j = j - 1;
-                }
-            }
-            start = start + run_size;
-        }
-
-        // Iteratively merge runs of increasing size
-        let mut width = run_size;
-        while width < len {
-            let mut left_start = 0;
-            while left_start < len {
-                let mid = (left_start + width).min(len);
-                let right_end = (left_start + 2 * width).min(len);
-
-                if mid < right_end {
-                    self.merge_by(left_start, mid, right_end, compare);
-                }
-
-                left_start = left_start + 2 * width;
-            }
-            width = width * 2;
-        }
+    public fn merge_sort_by(&mut self, compare: fn(&T, &T) -> Ordering) {
+        stable_slice_sort(self, FunctionOrder { by: compare });
     }
 
     /// Merge two adjacent sorted runs [left_start..mid) and [mid..right_end).
-    public fn merge_by(&mut self, left_start: Int, mid: Int, right_end: Int, compare: fn(&T, &T) -> Ordering)
-    where T: Clone
-    {
-        // Copy left run to temporary buffer
-        let mut left_buf: List<T> = [];
-        for i in range(left_start, mid) {
-            left_buf.push(self[i].clone());
-        }
-
-        let mut li = 0;        // index into left buffer
-        let mut ri = mid;       // index into right run (in-place)
-        let mut wi = left_start; // write index
-
-        let left_len = mid - left_start;
-
-        while li < left_len && ri < right_end {
-            // Use <= for stability: take from left when equal
-            if !(compare(&self[ri], &left_buf[li]) is Ordering.Less) {
-                self[wi] = left_buf[li].clone();
-                li = li + 1;
-            } else {
-                // self[wi] = self[ri] — but wi might equal ri, so use swap logic
-                if wi != ri {
-                    self[wi] = self[ri].clone();
-                }
-                ri = ri + 1;
-            }
-            wi = wi + 1;
-        }
-
-        // Copy remaining left buffer elements
-        while li < left_len {
-            self[wi] = left_buf[li].clone();
-            li = li + 1;
-            wi = wi + 1;
-        }
-        // Right elements are already in place
+    public fn merge_by(&mut self, left_start: Int, mid: Int, right_end: Int, compare: fn(&T, &T) -> Ordering) {
+        merge_slice_runs(self, left_start, mid, right_end, FunctionOrder { by: compare });
     }
 
     // =========================================================================
@@ -957,7 +1014,27 @@ implement<T> [T] {
     public fn sort_unstable(&mut self)
     where T: Ord
     {
-        self.sort_unstable_by(|a, b| a.cmp(b));
+        let mut low = 0;
+        let mut high = self.len() - 1;
+        let mut pending: List<(Int, Int)> = [];
+        loop {
+            // Handle the smaller side immediately so the pending stack
+            // stays logarithmic even when partitions are unbalanced.
+            while low < high {
+                let pivot = natural_partition<T>(self, low, high);
+                if pivot - low < high - pivot {
+                    if pivot + 1 < high { pending.push((pivot + 1, high)); }
+                    high = pivot - 1;
+                } else {
+                    if low < pivot - 1 { pending.push((low, pivot - 1)); }
+                    low = pivot + 1;
+                }
+            }
+            match pending.pop() {
+                Maybe.Some((first, last)) => { low = first; high = last; },
+                Maybe.None => return,
+            }
+        }
     }
 
     /// Sort with custom comparator (unstable, quicksort).
@@ -974,15 +1051,10 @@ implement<T> [T] {
         self.quicksort_by(0, self.len() - 1, compare);
     }
 
-    /// Sort by key (unstable).
+    /// Sort by key using the index merge. Equal-key order is unspecified
+    /// by this interface. The temporary permutation holds integers only.
     public fn sort_unstable_by_key<K: Ord>(&mut self, key: fn(&T) -> K) {
-        self.sort_unstable_by(|a, b| {
-            let ka: K = key(a);
-            let kb: K = key(b);
-            if ka < kb { Ordering.Less }
-            else if ka > kb { Ordering.Greater }
-            else { Ordering.Equal }
-        });
+        stable_slice_sort<T, KeyOrder<T, K>>(self, KeyOrder { by: key });
     }
 
     /// Quicksort implementation.
@@ -1025,7 +1097,14 @@ implement<T> [T] {
     public fn select_nth_unstable(&mut self, index: Int)
     where T: Ord
     {
-        self.select_nth_unstable_by(index, |a, b| a.cmp(b));
+        assert(index >= 0 && index < self.len(), "select_nth_unstable: index out of bounds");
+        let mut low = 0;
+        let mut high = self.len() - 1;
+        while low < high {
+            let pivot = natural_partition<T>(self, low, high);
+            if pivot == index { return; }
+            if pivot < index { low = pivot + 1; } else { high = pivot - 1; }
+        }
     }
 
     /// Quickselect with custom comparator.
@@ -1236,9 +1315,9 @@ implement<T> Iterator for SliceIter<T> {
         if self.front >= self.back {
             return Maybe.None;
         }
-        let item = &self.slice[self.front];
-        self.front = self.front + 1;
-        Maybe.Some(item)
+        let index = self.front;
+        self.front += 1;
+        Maybe.Some(&self.slice[index])
     }
 
     public fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -1269,7 +1348,9 @@ implement<T> DoubleEndedIterator for SliceIter<T> {
     }
 }
 
-implement<T> ExactSizeIterator for SliceIter<T> {}
+implement<T> ExactSizeIterator for SliceIter<T> {
+    fn len(&self) -> Int { self.back - self.front }
+}
 
 implement<T> IntoIterator for SliceIter<T> {
     type Item = &T;
@@ -1349,9 +1430,9 @@ implement<T> Iterator for SliceIterMut<T> {
         if self.front >= self.back {
             return Maybe.None;
         }
-        let item = &mut self.slice[self.front];
-        self.front = self.front + 1;
-        Maybe.Some(item)
+        let index = self.front;
+        self.front += 1;
+        Maybe.Some(&mut self.slice[index])
     }
 
     public fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -1374,7 +1455,9 @@ implement<T> DoubleEndedIterator for SliceIterMut<T> {
     }
 }
 
-implement<T> ExactSizeIterator for SliceIterMut<T> {}
+implement<T> ExactSizeIterator for SliceIterMut<T> {
+    fn len(&self) -> Int { self.back - self.front }
+}
 
 implement<T> IntoIterator for SliceIterMut<T> {
     type Item = &mut T;
@@ -1406,15 +1489,16 @@ implement<T> Iterator for Chunks<T> {
         if self.pos >= self.slice.len() {
             return Maybe.None;
         }
-        let end = (self.pos + self.size).min(self.slice.len());
-        let chunk = self.slice.slice(self.pos, end);
+        let start = self.pos;
+        let end = start + self.size.min(self.slice.len() - start);
         self.pos = end;
-        Maybe.Some(chunk)
+        Maybe.Some(&self.slice[start..end])
     }
 
     public fn size_hint(&self) -> (Int, Maybe<Int>) {
         let remaining = self.slice.len() - self.pos;
-        let count = (remaining + self.size - 1) / self.size;
+        let extra = if remaining % self.size > 0 { 1 } else { 0 };
+        let count = remaining / self.size + extra;
         (count, Maybe.Some(count))
     }
 }
@@ -1443,9 +1527,9 @@ implement<T> Iterator for ChunksExact<T> {
         if self.pos >= self.slice.len() {
             return Maybe.None;
         }
-        let chunk = self.slice.slice(self.pos, self.pos + self.size);
-        self.pos = self.pos + self.size;
-        Maybe.Some(chunk)
+        let start = self.pos;
+        self.pos += self.size;
+        Maybe.Some(&self.slice[start..self.pos])
     }
 
     public fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -1481,12 +1565,12 @@ implement<T> Iterator for Windows<T> {
     type Item = &[T];
 
     public fn next(&mut self) -> Maybe<&[T]> {
-        if self.pos + self.size > self.slice.len() {
+        if self.size > self.slice.len() - self.pos {
             return Maybe.None;
         }
-        let window = self.slice.slice(self.pos, self.pos + self.size);
-        self.pos = self.pos + 1;
-        Maybe.Some(window)
+        let start = self.pos;
+        self.pos += 1;
+        Maybe.Some(&self.slice[start..start + self.size])
     }
 
     public fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -1515,6 +1599,18 @@ implement<T> IntoIterator for Windows<T> {
 ///
 
 /// Created by the `split()` method on slices.
+fn find_separator<T, P: fn(&T) -> Bool>(
+    values: &[T], predicate: &P, start: Int, end: Int, backwards: Bool,
+) -> Maybe<Int> {
+    let mut offset = 0;
+    while offset < end - start {
+        let i = if backwards { end - 1 - offset } else { start + offset };
+        if (*predicate)(&values[i]) { return Maybe.Some(i); }
+        offset += 1;
+    }
+    Maybe.None
+}
+
 public type Split<T, P> is {
     slice: &[T],
     predicate: P,
@@ -1534,20 +1630,14 @@ implement<T, P: fn(&T) -> Bool> Iterator for Split<T, P> {
         let len = self.slice.len();
 
         // Search for next match
-        let mut i = start;
-        while i < len {
-            let item: &T = &self.slice[i];
-            if (self.predicate)(item) {
-                let result = self.slice.slice(start, i);
-                self.pos = i + 1;
-                return Maybe.Some(result);
-            }
-            i = i + 1;
+        if let Maybe.Some(i) = find_separator(self.slice, &self.predicate, start, len, false) {
+            self.pos = i + 1;
+            return Maybe.Some(&self.slice[start..i]);
         }
 
         // No more matches — yield remainder
         self.finished = true;
-        Maybe.Some(self.slice.slice(start, len))
+        Maybe.Some(&self.slice[start..len])
     }
 
     public fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -1596,20 +1686,14 @@ implement<T, P: fn(&T) -> Bool> Iterator for SplitInclusive<T, P> {
         }
 
         // Search for next match
-        let mut i = start;
-        while i < len {
-            let item: &T = &self.slice[i];
-            if (self.predicate)(item) {
-                let result = self.slice.slice(start, i + 1);
-                self.pos = i + 1;
-                return Maybe.Some(result);
-            }
-            i = i + 1;
+        if let Maybe.Some(i) = find_separator(self.slice, &self.predicate, start, len, false) {
+            self.pos = i + 1;
+            return Maybe.Some(&self.slice[start..i + 1]);
         }
 
         // No more matches — yield remainder
         self.finished = true;
-        Maybe.Some(self.slice.slice(start, len))
+        Maybe.Some(&self.slice[start..len])
     }
 
     public fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -1657,26 +1741,20 @@ implement<T, P: fn(&T) -> Bool> Iterator for SplitN<T, P> {
         if self.remaining == 1 {
             self.remaining = 0;
             self.finished = true;
-            return Maybe.Some(self.slice.slice(start, len));
+            return Maybe.Some(&self.slice[start..len]);
         }
 
         // Search for next match
-        let mut i = start;
-        while i < len {
-            let item: &T = &self.slice[i];
-            if (self.predicate)(item) {
-                let result = self.slice.slice(start, i);
-                self.pos = i + 1;
-                self.remaining = self.remaining - 1;
-                return Maybe.Some(result);
-            }
-            i = i + 1;
+        if let Maybe.Some(i) = find_separator(self.slice, &self.predicate, start, len, false) {
+            self.pos = i + 1;
+            self.remaining = self.remaining - 1;
+            return Maybe.Some(&self.slice[start..i]);
         }
 
         // No more matches — yield remainder
         self.finished = true;
         self.remaining = 0;
-        Maybe.Some(self.slice.slice(start, len))
+        Maybe.Some(&self.slice[start..len])
     }
 
     public fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -1719,20 +1797,14 @@ implement<T, P: fn(&T) -> Bool> Iterator for RSplit<T, P> {
         let end = self.end;
 
         // Search backwards for match
-        let mut i = end;
-        while i > 0 {
-            i = i - 1;
-            let item: &T = &self.slice[i];
-            if (self.predicate)(item) {
-                let result = self.slice.slice(i + 1, end);
-                self.end = i;
-                return Maybe.Some(result);
-            }
+        if let Maybe.Some(i) = find_separator(self.slice, &self.predicate, 0, end, true) {
+            self.end = i;
+            return Maybe.Some(&self.slice[i + 1..end]);
         }
 
         // No more matches — yield remainder (from beginning to current end)
         self.finished = true;
-        Maybe.Some(self.slice.slice(0, end))
+        Maybe.Some(&self.slice[0..end])
     }
 
     public fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -1779,26 +1851,20 @@ implement<T, P: fn(&T) -> Bool> Iterator for RSplitN<T, P> {
         if self.remaining == 1 {
             self.remaining = 0;
             self.finished = true;
-            return Maybe.Some(self.slice.slice(0, end));
+            return Maybe.Some(&self.slice[0..end]);
         }
 
         // Search backwards for match
-        let mut i = end;
-        while i > 0 {
-            i = i - 1;
-            let item: &T = &self.slice[i];
-            if (self.predicate)(item) {
-                let result = self.slice.slice(i + 1, end);
-                self.end = i;
-                self.remaining = self.remaining - 1;
-                return Maybe.Some(result);
-            }
+        if let Maybe.Some(i) = find_separator(self.slice, &self.predicate, 0, end, true) {
+            self.end = i;
+            self.remaining = self.remaining - 1;
+            return Maybe.Some(&self.slice[i + 1..end]);
         }
 
         // No more matches — yield remainder
         self.finished = true;
         self.remaining = 0;
-        Maybe.Some(self.slice.slice(0, end))
+        Maybe.Some(&self.slice[0..end])
     }
 
     public fn size_hint(&self) -> (Int, Maybe<Int>) {
