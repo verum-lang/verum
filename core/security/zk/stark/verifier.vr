@@ -90,9 +90,9 @@ public fn verify(
     public_inputs: &List<List<Byte>>,
     params:        &ProofParams,
 ) -> Result<(), VerifierError> {
-    if public_inputs.len() != vk.air.public_input_arity {
+    if public_inputs.len() != vk.air.input_arity() {
         return Result.Err(PublicInputArity {
-            expected: vk.air.public_input_arity,
+            expected: vk.air.input_arity(),
             got: public_inputs.len(),
         });
     }

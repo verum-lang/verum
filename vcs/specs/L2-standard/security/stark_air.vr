@@ -1,0 +1,86 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+
+module stark_air;
+mount core.security.zk.stark.{Air, AirBuilder, AirError, BoundaryConstraint, Expr, FieldChoice, ProofParams, TraceLayout, TransitionConstraint, prove, ProverError};
+mount core.base.memory.replace;
+
+fn configuration(rows: Int, columns: Int) -> AirBuilder {
+    AirBuilder.new(FieldChoice.Goldilocks, TraceLayout.new(rows, columns))
+}
+
+fn probe_shape() -> Int {
+    if !(configuration(0, 1).build() is Result.Err(AirError.TraceTooSmall(_))) { return 2; }
+    if !(configuration(3, 1).build() is Result.Err(AirError.NonPowerOfTwoTrace(_))) { return 3; }
+    if !(configuration(4, 0).build() is Result.Err(AirError.InvalidTraceWidth(_))) { return 4; }
+    if !(configuration(4, 1).with_public_input_arity(-1).build() is Result.Err(AirError.InvalidInputArity(_))) { return 5; }
+    if !(configuration(4, Int.MAX).build() is Result.Err(AirError.TraceSizeOverflow)) { return 6; }
+    if !(configuration(4, 2).build().is_ok()) { return 7; }
+    1
+}
+
+fn probe_constraints() -> Int {
+    let mut valid = configuration(4, 2);
+    let poly = Expr.next(1).sub(Expr.cell(0).mul(Expr.cell(1))).add(Expr.cell(0).pow(2));
+    valid.add_transition(TransitionConstraint.new("step", poly));
+    let value: List<Byte> = [0; 8];
+    valid.add_boundary(BoundaryConstraint.new("start", 1, 0, value));
+    if valid.build().is_err() { return 2; }
+    let mut invalid = configuration(4, 2);
+    invalid.add_transition(TransitionConstraint.new("right", Expr.cell(0).sub(Expr.next(2))));
+    if !(invalid.build() is Result.Err(AirError.InvalidExprColumn)) { return 3; }
+    let mut negative = configuration(4, 2);
+    negative.add_transition(TransitionConstraint.new("below", Expr.cell(-1).pow(1)));
+    if !(negative.build() is Result.Err(AirError.InvalidExprColumn)) { return 4; }
+    let mut bad_power = configuration(4, 2);
+    bad_power.add_transition(TransitionConstraint.new("exponent", Expr.cell(1).pow(-1)));
+    if !(bad_power.build() is Result.Err(AirError.InvalidExponent(_))) { return 5; }
+    let mut bad_row = configuration(4, 2);
+    let bytes: List<Byte> = [0; 8];
+    bad_row.add_boundary(BoundaryConstraint.new("end", 0, 4, bytes));
+    if !(bad_row.build() is Result.Err(AirError.BoundaryRowOutOfRange { .. })) { return 6; }
+    1
+}
+
+fn probe_proof_inputs() -> Int {
+    let air = match configuration(4, 2).with_public_input_arity(1).build() { Result.Ok(value) => value, Result.Err(_) => return 4 };
+    let params = ProofParams.fast();
+    let trace: [Byte; 7] = [0; 7];
+    let short: [Byte; 16] = [0; 16];
+    let mut inputs: List<List<Byte>> = List.new();
+    if !(prove(&air, &trace[..], inputs.as_slice(), &params) is Result.Err(ProverError.PublicInputArityMismatch { .. })) { return 2; }
+    let one: List<Byte> = [0; 8];
+    inputs.push(one);
+    if !(prove(&air, &trace[..], inputs.as_slice(), &params) is Result.Err(ProverError.PartialTraceRow { .. })) { return 3; }
+    if !(prove(&air, &short[..], inputs.as_slice(), &params) is Result.Err(ProverError.TraceShapeMismatch { .. })) { return 5; }
+    1
+}
+
+fn probe_nested() -> Int {
+    let mut expr = Expr.cell(1);
+    for i in 0..96 {
+        let prior = replace(&mut expr, Expr.cell(0));
+        expr = prior.pow(2);
+    }
+    let mut good = configuration(4, 2);
+    good.add_transition(TransitionConstraint.new("nested", expr));
+    if good.build().is_err() { return 2; }
+    let mut bad = configuration(4, 2);
+    let mut sibling = Expr.cell(1);
+    for i in 0..96 {
+        let prior = replace(&mut sibling, Expr.cell(0));
+        sibling = prior.pow(2);
+    }
+    bad.add_transition(TransitionConstraint.new("bad root", Expr.cell(-1).sub(sibling)));
+    if !(bad.build() is Result.Err(AirError.InvalidExprColumn)) { return 3; }
+    1
+}
+
+fn main() {
+    assert(probe_nested() == 1);
+    assert(probe_shape() == 1);
+    assert(probe_constraints() == 1);
+    assert(probe_proof_inputs() == 1);
+}
