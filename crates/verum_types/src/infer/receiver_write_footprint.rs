@@ -479,9 +479,9 @@ impl TypeChecker {
                     let Some((name, arguments)) = self.conversion_nominal_head(&ty) else {
                         return false;
                     };
-                    if calls.is_some()
-                        && self.source_type_registration.completed_declaration(&name)
-                            .is_some_and(|declaration| matches!(declaration.body, TypeDeclBody::Alias(_)))
+                    if self.source_type_registration.completed_declaration(&name)
+                        .is_some_and(|declaration| matches!(declaration.body, TypeDeclBody::Alias(_)))
+                        && (calls.is_some() || self.write_value_has_no_selected_drop(&ty, span))
                     {
                         let Some(target) = self.expand_type_alias(&ty) else { return false; };
                         if target == ty { return false; }
