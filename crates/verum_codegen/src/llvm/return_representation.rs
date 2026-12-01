@@ -826,6 +826,22 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     state.invalidate_storage();
                     write = Some((*dst, R::Value));
                 }
+                I::PtrWriteRecord { address, value, .. } => {
+                    use_input(*address, 2, &state);
+                    use_input(*value, 4, &state);
+                    may_write = true;
+                    state.invalidate_storage();
+                    // The native transfer consumes the boxed owner and clears its word.
+                    write = Some((*value, R::Value));
+                }
+                I::Spec { reg, .. } => {
+                    // This annotation can select headerless record layout for its
+                    // operand. It never mutates another register or heap storage.
+                    use_input(*reg, 8, &state);
+                    written_cell = state.cells.get(&reg.0).copied();
+                    written_origin = state.parameter_origins.get(&reg.0).cloned();
+                    write = Some((*reg, R::Unknown));
+                }
                 I::Unpack { dst_start, tuple, count } => {
                     if dst_start.0.checked_add(u16::from(count.saturating_sub(1))).is_none() {
                         return BodyFacts::unknown(instructions.len());
