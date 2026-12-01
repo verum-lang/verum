@@ -23018,9 +23018,9 @@ impl VbcCodegen {
         Ok(Some(result))
     }
 
-    fn push_array_element(
-        &mut self, array: Reg, element: &Expr, expected: Option<&crate::types::TypeRef>,
-    ) -> CodegenResult<Option<crate::types::TypeRef>> {
+    fn compile_array_operand(
+        &mut self, element: &Expr, expected: Option<&crate::types::TypeRef>,
+    ) -> CodegenResult<(Reg, Option<crate::types::TypeRef>)> {
         let start = self.ctx.instructions.len();
         let value = self.compile_call_operand(element, expected)?
             .or_internal("array element has no value")?;
@@ -23035,6 +23035,13 @@ impl VbcCodegen {
             ),
             _ => actual,
         };
+        Ok((value, declared))
+    }
+
+    fn push_array_element(
+        &mut self, array: Reg, element: &Expr, expected: Option<&crate::types::TypeRef>,
+    ) -> CodegenResult<Option<crate::types::TypeRef>> {
+        let (value, declared) = self.compile_array_operand(element, expected)?;
         self.emit_declared_value_store(element, value, declared.as_ref(), |val|
             Instruction::ListPush { list: array, val })?;
         self.ctx.free_temp(value);
@@ -23060,22 +23067,56 @@ impl VbcCodegen {
                 Ok(Some(result))
             }
             verum_ast::ArrayExpr::Repeat { value, count } => {
+                let known_count = self.checked_array_count(count, 1)?;
                 let size_reg = self
                     .compile_expr(count)?
                     .or_internal("array size has no value")?;
+                if known_count.is_none() {
+                    let zero = self.ctx.alloc_temp();
+                    self.ctx.emit(Instruction::LoadI { dst: zero, value: 0 });
+                    let valid = self.ctx.alloc_temp();
+                    self.ctx.emit(Instruction::CmpI { dst: valid, a: size_reg, b: zero, op: CompareOp::Ge });
+                    let message_id = self.intern_string("array repeat count must be nonnegative");
+                    self.ctx.emit(Instruction::Assert { cond: valid, message_id });
+                    self.ctx.free_temp(valid);
+                    self.ctx.free_temp(zero);
+                }
                 let result = self.emit_empty_list(list_element, Some(size_reg), 0);
 
-                // A repeated List element has the same declaration as a
-                // single literal element; the count is evaluated only once.
-                let val_reg = self
-                    .compile_call_operand(value, list_element)?
-                    .or_internal("array value has no value")?;
-                if let Some(element) = list_element
-                    && self.source_expression_declaration(value, Some(element), 0).as_ref() != Some(element)
+                let expected = target.as_ref().and_then(|ty| self.array_literal_element(ty));
+                let (initializer, declaration) = self.compile_array_operand(value, expected)?;
+                let element = declaration.ok_or_else(|| CodegenError::with_span(
+                    CodegenErrorKind::InvalidSourceSignature(
+                        "repeated array element requires its source declaration".into(),
+                    ), value.span,
+                ))?;
+                if known_count == Some(1) {
+                    self.emit_declared_value_store(value, initializer, Some(&element), |val|
+                        Instruction::ListPush { list: result, val })?;
+                    self.ctx.free_temp(initializer);
+                    self.ctx.free_temp(size_reg);
+                    return Ok(Some(result));
+                }
+                let discipline = self.value_resource_discipline(&element);
+                if matches!(discipline, verum_common::ResourceDiscipline::Affine | verum_common::ResourceDiscipline::Linear)
+                    && (known_count != Some(0) || discipline == verum_common::ResourceDiscipline::Linear)
                 {
                     return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
-                        "repeated value does not establish the declared List element type".into(),
+                        "array repetition cannot duplicate an exclusive element or discard a linear element".into(),
                     ), value.span));
+                }
+
+                // Receive the initializer once. The seed owns its own value even
+                // when the initializer is a named or projected place.
+                let seed = self.ctx.alloc_temp();
+                self.emit_declared_value_store(value, initializer, Some(&element), |src|
+                    Instruction::Mov { dst: seed, src })?;
+                self.ctx.free_temp(initializer);
+                if known_count == Some(0) {
+                    self.emit_local_drop(seed, Some(&element));
+                    self.ctx.free_temp(seed);
+                    self.ctx.free_temp(size_reg);
+                    return Ok(Some(result));
                 }
 
                 // Create loop to push elements
@@ -23106,11 +23147,13 @@ impl VbcCodegen {
                     });
                 self.ctx.free_temp(cmp_reg);
 
-                // Push cloned value
+                // Each element receives the declaration's copy, including
+                // nested owners, shared retains and borrowed references.
                 let clone_reg = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::Clone {
+                self.ctx.emit(Instruction::CloneTyped {
                     dst: clone_reg,
-                    src: val_reg,
+                    src: seed,
+                    type_ref: element.clone(),
                 });
                 self.ctx.emit(Instruction::ListPush {
                     list: result,
@@ -23132,7 +23175,8 @@ impl VbcCodegen {
                 self.ctx.define_label(&loop_end);
 
                 self.ctx.free_temp(size_reg);
-                self.ctx.free_temp(val_reg);
+                self.emit_local_drop(seed, Some(&element));
+                self.ctx.free_temp(seed);
                 self.ctx.free_temp(loop_counter);
 
                 Ok(Some(result))

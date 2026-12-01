@@ -74,9 +74,16 @@ An integer becomes an integer value. An unrestricted record supplies an
 independent record. A parameter instantiated with a reference type receives
 the reference itself.
 
-This is an implementation boundary, not a claim that every copy producer has
-been migrated. Runtime-intercepted container arguments, repeat initialization
-and other remaining untyped `Clone` sites still require their own integration.
+An array repeat `[value; count]` evaluates the initializer once. The general
+array emitter receives it under the same declaration as a literal element.
+A single element receives the initializer directly. When several elements are
+needed, each receives a typed copy, and a temporary seed is retired after the
+fill. Record elements own their nested fields independently, and borrowed
+elements retain their referent. Repetition of a statically exclusive element
+requires a count that permits its ownership transfer or disposal.
+
+Runtime-intercepted container arguments and other remaining untyped `Clone`
+sites still require their own integration.
 An explicit `.clone()` follows method selection and its declared contract.
 When no declared method applies, a structural clone admitted by the checker
 carries an explicit value-copy selection into VBC. The source admission phase
