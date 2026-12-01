@@ -168,8 +168,8 @@ impl Builder<'_> {
     fn node(&mut self, ty: &TypeRef) -> Result<CopyNode, Text> {
         let (owner, args) = match ty {
             TypeRef::Reference { .. } => return Ok(CopyNode::Identity),
-            TypeRef::Function { .. } => {
-                if !crate::mono::is_concrete_type(ty) {
+            TypeRef::Function { .. } | TypeRef::Rank2Function { .. } => {
+                if !crate::mono::closed_signature(ty) {
                     return Err("typed callable copy requires a resolved semantic signature".into());
                 }
                 return Ok(CopyNode::Callable(ty.clone()));

@@ -90,6 +90,71 @@ fn callable_declarations_distinguish_lexical_witnesses_from_local_quantifiers() 
 }
 
 #[test]
+fn copying_and_retiring_a_sum_visits_its_active_callable_or_value() {
+    let source = "
+        type Action is Number(Int) | Map(fn(Int) -> Int) | Poly(fn<R>(R) -> R);
+        fn double(value: Int) -> Int { value + value }
+        fn retire(poly: fn<R>(R) -> R) -> Int { 42 }
+        fn read(action: &Action) -> Int {
+            match action {
+                Action.Number(n) => *n,
+                Action.Map(f) => (*f)(8),
+                Action.Poly(_) => 0,
+            }
+        }
+        fn probe() -> Int {
+            let value = Action.Number(21);
+            let mapped = Action.Map(double);
+            let first = value;
+            let second = mapped;
+            read(&value) + read(&first) + read(&mapped) + read(&second)
+        }
+    ";
+    for unit in [false, true] {
+        let module = compile(source, unit);
+        let entry = module.find_function_by_name("callable_parameter.probe").unwrap();
+        let retire = module.find_function_by_name("callable_parameter.retire").unwrap();
+        let monomorphic = module.find_function_by_name("callable_parameter.double").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(74));
+        let error = vm.execute_function_with_args(retire, &[Value::from_function(monomorphic)])
+            .expect_err("monomorphic producer satisfied a universally quantified field");
+        assert!(error.to_string().contains("callable ownership"), "{error}");
+    }
+}
+
+#[test]
+fn a_locally_quantified_field_keeps_its_contract_and_rejects_free_slots() {
+    use verum_vbc::{copy_plan, drop_plan, types::{TypeParamId, TypeRef}};
+    let module = VbcModule::new("quantified_field".into());
+    let field = |parameter| TypeRef::Rank2Function {
+        is_async: false,
+        type_param_count: 1,
+        params: vec![TypeRef::Generic(TypeParamId(parameter))],
+        return_type: Box::new(TypeRef::Generic(TypeParamId(0))),
+        contexts: Default::default(),
+    };
+    let family = field(0);
+    let copy = copy_plan::build(&module, &family).unwrap();
+    assert!(matches!(
+        copy.nodes.as_slice(), [copy_plan::CopyNode::Callable(signature)] if signature == &family
+    ));
+    assert!(matches!(
+        drop_plan::build(&module, &family).unwrap(),
+        drop_plan::DropPlan::Callable { signature } if signature == family
+    ));
+    let concrete = TypeRef::Function {
+        is_async: false,
+        params: vec![TypeRef::Concrete(TypeId::INT)],
+        return_type: Box::new(TypeRef::Concrete(TypeId::INT)),
+        contexts: Default::default(),
+    };
+    assert!(module.validate_callable_contract(&concrete, &family).is_err());
+    assert!(copy_plan::build(&module, &field(1)).is_err());
+    assert!(drop_plan::build(&module, &field(1)).is_err());
+}
+
+#[test]
 fn copying_a_callable_requires_the_actual_producer_and_signature() {
     for unit in [false, true] {
         let module = compile(COPIES, unit);

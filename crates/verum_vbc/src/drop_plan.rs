@@ -1,7 +1,7 @@
 //! Declaration-owned destruction shared by interpreted and native execution.
 //! Runtime tags select a declared sum branch; they never establish ownership.
 use crate::{
-    associated_types::{WitnessUse, instantiate_storage},
+    associated_types::instantiate_storage,
     module::{FunctionId, VbcModule},
     mono::TypeSubstitution,
     types::{BuiltinValueStorage, TypeId, TypeKind, TypeRef},
@@ -167,7 +167,7 @@ pub fn build(module: &VbcModule, ty: &TypeRef) -> Result<DropPlan, Text> {
     }
     let root = instantiate_storage(module, &TypeSubstitution::empty(), ty)
         .map_err(|error| Text::from(error.to_string()))?;
-    if !crate::mono::concrete_for(&root, WitnessUse::Storage) {
+    if !crate::mono::closed_storage(&root) {
         return Err("typed destruction has unresolved declaration witnesses".into());
     }
     build_inner(module, &root, &mut List::new(), &mut 4096)
@@ -206,7 +206,12 @@ fn build_inner(
     }
     let (owner, args) = match ty {
         TypeRef::Reference { .. } => return Ok(DropPlan::Ignore),
-        TypeRef::Function { .. } => return Ok(DropPlan::Callable { signature: ty.clone() }),
+        TypeRef::Function { .. } | TypeRef::Rank2Function { .. } => {
+            if !crate::mono::closed_signature(ty) {
+                return Err("typed callable destruction requires a resolved semantic signature".into());
+            }
+            return Ok(DropPlan::Callable { signature: ty.clone() });
+        }
         TypeRef::Concrete(id) => {
             if let Some(plan) = builtin_drop_plan(*id) {
                 return Ok(plan);

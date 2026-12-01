@@ -10,17 +10,19 @@ use crate::types::TypeRef;
 // An associated projection is still a deferred type, even when its base is
 // concrete. Rank-2 binders need their own substitution scope (T1521).
 pub(crate) fn concrete(ty: &TypeRef) -> bool {
-    concrete_for(ty, crate::associated_types::WitnessUse::Signature)
-}
-
-pub(crate) fn concrete_for(ty: &TypeRef, scope: crate::associated_types::WitnessUse) -> bool {
-    closed(ty, scope, false)
+    closed(ty, crate::associated_types::WitnessUse::Signature, false)
 }
 
 /// A signature can quantify its own parameters. Such a binder does not
 /// provide a monomorphic specialization for the implementation of its body.
 pub(crate) fn closed_signature(ty: &TypeRef) -> bool {
     closed(ty, crate::associated_types::WitnessUse::Signature, true)
+}
+
+/// Storage can own a polymorphic callable. Its local binders are part of
+/// the value's declaration, while free parameters still require witnesses.
+pub(crate) fn closed_storage(ty: &TypeRef) -> bool {
+    closed(ty, crate::associated_types::WitnessUse::Storage, true)
 }
 
 fn closed(ty: &TypeRef, scope: crate::associated_types::WitnessUse, accepts_quantifiers: bool) -> bool {
