@@ -61,7 +61,6 @@ module core.net.weft.zero_rtt_gate;
 mount core.net.http.{Method, Response, StatusCode};
 mount core.net.weft.handler.{WeftRequest, Handler};
 mount core.net.weft.service.{Layer};
-mount core.net.weft.error.{WeftError};
 
 // =============================================================================
 // Marker header
@@ -110,7 +109,7 @@ public type ZeroRttPolicy is
       RejectAll
     | SafeMethodsOnly
     | IdempotentMethodsOnly
-    | IdempotencyKeyed { header_name: Text };
+    | IdempotencyKeyed { public header_name: Text };
 
 implement ZeroRttPolicy {
     public fn admits(&self, req: &WeftRequest) -> Bool {
@@ -179,7 +178,9 @@ implement<H: Handler> Layer<H> for ZeroRttGateLayer {
 }
 
 implement<H: Handler> Handler for ZeroRttGateHandler<H> {
-    async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
+    type Error = H.Error;
+
+    async fn handle(&self, req: WeftRequest) -> Result<Response, H.Error> {
         // Non-0-RTT requests pass straight through — no header, no
         // policy applied.
         if !was_via_0rtt(&req) {

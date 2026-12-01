@@ -1,0 +1,57 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: weft, zero_rtt, handler
+module early_gate_peer;
+mount core.net.http.{Headers, Method, Response, StatusCode};
+mount core.net.weft.handler.{Handler, WeftRequest};
+mount core.net.weft.service.ServiceBuilder;
+mount core.net.weft.error.IntoResponse;
+mount core.net.weft.zero_rtt_gate.{ZeroRttGateLayer, ZeroRttGateHandler, ZeroRttPolicy};
+mount core.base.result.Result;
+
+type AppError is Offline | Busy;
+type App is {};
+implement IntoResponse for AppError {
+    fn into_response(self) -> Response { Response.new(StatusCode.new(503)) }
+}
+implement Handler for App {
+    type Error = AppError;
+    async fn handle(&self, req: WeftRequest) -> Result<Response, AppError> {
+        Result.Err(AppError.Offline)
+    }
+}
+fn request(method: Method, early: Bool, keyed: Bool) -> WeftRequest {
+    let mut headers = Headers.new();
+    if early { headers.append("x-weft-via-0rtt", "1"); }
+    if keyed { headers.append("idempotency-key", "request-id"); }
+    WeftRequest.new(method, "/resource", Maybe.None, headers, [])
+}
+fn rejected(reply: Result<Response, AppError>, status: Int) -> Bool {
+    match reply {
+        Result.Ok(response) => {
+            match response.headers().get("connection") {
+                Maybe.Some(value) => response.status_code().code() == status && value == &"close",
+                Maybe.None => false,
+            }
+        },
+        Result.Err(_) => false,
+    }
+}
+async fn probe_gate() -> Int {
+    let builder: ServiceBuilder<App> = ServiceBuilder.new(App {});
+    let wrapped: ServiceBuilder<ZeroRttGateHandler<App>> = builder.layer(ZeroRttGateLayer.new());
+    let gate: ZeroRttGateHandler<App> = wrapped.build();
+    if !(gate.handle(request(Method.Post, false, false)).await is Result.Err(AppError.Offline)) { return 0; }
+    if !(gate.handle(request(Method.Get, true, false)).await is Result.Err(AppError.Offline)) { return 0; }
+    if !rejected(gate.handle(request(Method.Post, true, false)).await, 425) { return 0; }
+    let keyed_layer = ZeroRttGateLayer.with_policy(ZeroRttPolicy.IdempotencyKeyed { header_name: "idempotency-key" }).with_reject_status(503_u16);
+    let second: ServiceBuilder<App> = ServiceBuilder.new(App {});
+    let keyed_builder: ServiceBuilder<ZeroRttGateHandler<App>> = second.layer(keyed_layer);
+    let keyed: ZeroRttGateHandler<App> = keyed_builder.build();
+    if !rejected(keyed.handle(request(Method.Post, true, false)).await, 503) { return 0; }
+    if !(keyed.handle(request(Method.Post, true, true)).await is Result.Err(AppError.Offline)) { return 0; }
+    1
+}
+@main
+public async fn main() -> Int { assert(probe_gate().await == 1); 0 }
