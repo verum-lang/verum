@@ -1,0 +1,32 @@
+module core.sys.tests.completion_offsets;
+mount core.sys.io_engine.{CompletionOp, Fd, ValidFd, op_read, op_write};
+
+fn read_offset(offset: Int64{>= -1}) -> Int64 {
+    let mut buffer: [Byte; 1] = [0];
+    match op_read(Fd(3) as ValidFd, &mut buffer[..], offset) {
+        CompletionOp.Read { offset: actual, .. } => actual,
+        _ => -2,
+    }
+}
+
+fn write_offset(offset: Int64{>= -1}) -> Int64 {
+    let buffer: [Byte; 1] = [7];
+    match op_write(Fd(3) as ValidFd, &buffer[..], offset) {
+        CompletionOp.Write { offset: actual, .. } => actual,
+        _ => -2,
+    }
+}
+
+@test
+fn test_read_offsets() {
+    assert_eq(read_offset(-1), -1);
+    assert_eq(read_offset(0), 0);
+    assert_eq(read_offset(4294967297_i64), 4294967297_i64);
+}
+
+@test
+fn test_write_offsets() {
+    assert_eq(write_offset(-1), -1);
+    assert_eq(write_offset(0), 0);
+    assert_eq(write_offset(4294967297_i64), 4294967297_i64);
+}

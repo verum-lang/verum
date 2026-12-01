@@ -271,9 +271,9 @@ implement ValidFd {
 /// close descriptors that we can't statically prove are valid.
 public type CompletionOp is
     /// Read from file descriptor into buffer
-    | Read { public(in core.sys) fd: ValidFd, public(in core.sys) buf: &mut [Byte], public(in core.sys) offset: Int64{>= 0} }
+    | Read { public(in core.sys) fd: ValidFd, public(in core.sys) buf: &mut [Byte], public(in core.sys) offset: Int64{>= -1} }
     /// Write to file descriptor from buffer
-    | Write { public(in core.sys) fd: ValidFd, public(in core.sys) buf: &[Byte], public(in core.sys) offset: Int64{>= 0} }
+    | Write { public(in core.sys) fd: ValidFd, public(in core.sys) buf: &[Byte], public(in core.sys) offset: Int64{>= -1} }
     /// Vectored read (scatter)
     | ReadV { public(in core.sys) fd: ValidFd, public(in core.sys) iovecs: &[IOVec] }
     /// Vectored write (gather)
@@ -881,10 +881,10 @@ public fn create_io_engine(num_concurrent: UInt32) -> Result<some E: IOEngine, E
 /// # Arguments
 /// * `fd` - Valid file descriptor to read from
 /// * `buf` - Buffer to read into
-/// * `offset` - File offset (use 0 for sequential reads, -1 for current position)
+/// * `offset` - Byte offset from the start of the file, or -1 to read at the current position
 @inline
 public pure fn op_read(fd: ValidFd, buf: &mut [Byte], offset: Int64{>= -1}) -> CompletionOp {
-    CompletionOp.Read { fd: fd, buf: buf, offset: offset.max(0) }
+    CompletionOp.Read { fd: fd, buf: buf, offset: offset }
 }
 
 /// Prepare a write operation
@@ -893,10 +893,10 @@ public pure fn op_read(fd: ValidFd, buf: &mut [Byte], offset: Int64{>= -1}) -> C
 /// # Arguments
 /// * `fd` - Valid file descriptor to write to
 /// * `buf` - Buffer containing data to write
-/// * `offset` - File offset (use 0 for sequential writes, -1 for current position)
+/// * `offset` - Byte offset from the start of the file, or -1 to write at the current position
 @inline
 public pure fn op_write(fd: ValidFd, buf: &[Byte], offset: Int64{>= -1}) -> CompletionOp {
-    CompletionOp.Write { fd: fd, buf: buf, offset: offset.max(0) }
+    CompletionOp.Write { fd: fd, buf: buf, offset: offset }
 }
 
 /// Prepare a vectored read (scatter) operation

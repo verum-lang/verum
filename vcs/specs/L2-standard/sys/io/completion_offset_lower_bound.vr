@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E500
+// @tags: stdlib, io, refinement
+module invalid_completion_offset;
+mount core.sys.io_engine.{Fd, ValidFd, op_write};
+
+fn main() {
+    let buffer: [Byte; 1] = [7];
+    let op = op_write(Fd(3) as ValidFd, &buffer[..], -2);
+}
