@@ -810,6 +810,18 @@ impl TensorHandle {
         (physical < capacity).then_some(physical)
     }
 
+    /// Index tensors carry integer bits, including values above the binary64 precision limit.
+    pub fn index_value(&self, index: usize) -> Option<u64> {
+        if self.ndim != 1 || !matches!(self.dtype, DType::I64 | DType::U64) {
+            return None;
+        }
+        let physical = self.logical_to_physical(index)?;
+        // SAFETY: the dtype fixes the size and alignment. The checked physical offset
+        // points inside the initialized integer storage shared by this view.
+        let value = unsafe { self.data?.as_ref().as_ptr().cast::<u64>().add(physical).read() };
+        (self.dtype == DType::U64 || value <= i64::MAX as u64).then_some(value)
+    }
+
     /// Gets element at flat index as f64.
     /// Unlike `get_scalar_f64`, this works for multi-element tensors.
     /// Honors this view's `offset` and `strides` (see

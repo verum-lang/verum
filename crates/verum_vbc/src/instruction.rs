@@ -2281,6 +2281,10 @@ pub enum TensorSubOpcode {
     /// Format: `dst:reg, src:reg, shift:i32, axis:i8`
     Roll = 0x23,
 
+    /// Read a U64 or nonnegative I64 entry from a rank-one index tensor.
+    /// Format: `dst:reg, src:reg, index:reg`.
+    IndexValue = 0x24,
+
     // ========================================================================
     // Linear System Solvers (0x30-0x3F)
     // ========================================================================
@@ -3378,6 +3382,7 @@ impl TensorSubOpcode {
             0x21 => Some(Self::Permute),
             0x22 => Some(Self::Flip),
             0x23 => Some(Self::Roll),
+            0x24 => Some(Self::IndexValue),
             // Linear System Solvers
             0x30 => Some(Self::Solve),
             0x31 => Some(Self::Lstsq),
@@ -3589,6 +3594,7 @@ impl TensorSubOpcode {
             Self::Permute               => m!("TENSOR_PERMUTE",            AdvancedIndexing,         multi=false, square=false),
             Self::Flip                  => m!("TENSOR_FLIP",               AdvancedIndexing,         multi=false, square=false),
             Self::Roll                  => m!("TENSOR_ROLL",               AdvancedIndexing,         multi=false, square=false),
+            Self::IndexValue            => m!("TENSOR_INDEX_VALUE",        AdvancedIndexing,         multi=false, square=false),
 
             // ===== Linear System Solvers (0x30-0x3F) =====
             // Lstsq returns (x, residuals, rank, s) — multi-output.

@@ -182,7 +182,8 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.81 permits a typed cleanup sequence at a rethrowing handler entry.
 /// VBC 2.82 transfers the initialized spans when resizing a Deque ring.
 /// VBC 2.83 selects stack frame capture by operation identity.
-pub const VERSION_MINOR: u16 = 83;
+/// VBC 2.84 reads a rank-one tensor's integer indices without a floating-point conversion.
+pub const VERSION_MINOR: u16 = 84;
 pub const BACKTRACE_FRAMES_VERSION: u16 = 83;
 pub const DEQUE_STORAGE_RESIZE_VERSION: u16 = 82;
 pub const TYPED_UNWIND_CLEANUP_VERSION: u16 = 81;

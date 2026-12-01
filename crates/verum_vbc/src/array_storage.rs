@@ -50,6 +50,8 @@ impl PackedElement {
 pub enum ArrayResultFact {
     /// Growable List object, not a packed payload.
     List,
+    /// A rank-one U64 tensor allocated from an initialized integer sequence.
+    IndexTensor,
     /// Packed allocation with checked geometry and a known element count.
     Packed {
         /// Bytes per element.
@@ -164,6 +166,16 @@ impl ArrayResultFacts {
             I::NewList { dst, .. } => {
                 self.values.insert(*dst, ArrayResultFact::List);
                 self.fresh_lists.insert(*dst);
+            }
+            I::TensorExtended { sub_op, operands }
+                if crate::instruction::TensorSubOpcode::from_byte(*sub_op)
+                    == Some(crate::instruction::TensorSubOpcode::TensorFromSliceUsize) =>
+            {
+                let Some((destination, [])) = scalar_register_pair(operands) else {
+                    self.clear();
+                    return false;
+                };
+                self.record_selected_result(destination, ArrayResultFact::IndexTensor);
             }
             I::MemExtended { sub_op, operands } => {
                 let Some(layout) = crate::encoding::PackedArrayLayout::for_subopcode(*sub_op) else {

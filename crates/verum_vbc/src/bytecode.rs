@@ -3446,7 +3446,7 @@ fn registry_driven_tensor_arity(sub_op: u8) -> Option<usize> {
         T::ToDevice => 3,
         T::Contiguous => 2,
         // Element access.
-        T::GetElementFromArgs => 3,
+        T::GetElementFromArgs | T::IndexValue => 3,
         T::SetElementFromArgs => 4,
         T::GetScalar => 3,
         T::SetScalar => 4,
@@ -4586,6 +4586,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 | Some(TensorSubOpcode::TransposeFromArgs)
                 | Some(TensorSubOpcode::SliceFromArgs)
                 | Some(TensorSubOpcode::GetElementFromArgs)
+                | Some(TensorSubOpcode::IndexValue)
                 | Some(TensorSubOpcode::SetElementFromArgs)
                 | Some(TensorSubOpcode::OneHot)
                 | Some(TensorSubOpcode::Split)
@@ -4634,7 +4635,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                         TensorSubOpcode::ReshapeFromArgs => 3,    // dst, src, shape
                         TensorSubOpcode::TransposeFromArgs => 2,  // dst, src
                         TensorSubOpcode::SliceFromArgs => 3,      // dst, src, ranges
-                        TensorSubOpcode::GetElementFromArgs => 3, // dst, src, index
+                        TensorSubOpcode::GetElementFromArgs | TensorSubOpcode::IndexValue => 3,
                         TensorSubOpcode::SetElementFromArgs => 4, // dst, src, index, value
                         // Added — registry param_count + 1 (dst).
                         TensorSubOpcode::OneHot => 4,             // dst, indices, num_classes, dtype

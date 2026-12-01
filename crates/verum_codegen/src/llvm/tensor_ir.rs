@@ -30,6 +30,8 @@ use verum_llvm::types::FunctionType;
 use verum_llvm::values::FunctionValue;
 use verum_llvm::{AddressSpace, FloatPredicate, IntPredicate};
 
+mod index_vector;
+
 // ============================================================================
 // Tensor header layout constants (must match VerumTensor in verum_tensor.c)
 // ============================================================================
@@ -104,6 +106,8 @@ impl<'ctx> TensorIR<'ctx> {
         self.emit_tensor_free(module)?;
         self.emit_tensor_clone(module)?;
         self.emit_tensor_get_scalar(module)?;
+        self.emit_tensor_index_value(module)?;
+        self.emit_tensor_from_indices(module)?;
         self.emit_tensor_set_scalar(module)?;
 
         // Core tensor operations
@@ -3471,6 +3475,27 @@ impl<'ctx> TensorIR<'ctx> {
         let builder = ctx.create_builder();
         builder.position_at_end(entry);
 
+        let text = format!("{}: no Tier-1 lowering yet (T0193/T0179)", name);
+        self.emit_failure(module, &builder, &text, &format!("{}_stub_msg", name))?;
+        // Keep IR well-formed: the panic never returns, but the block
+        // still needs a terminator with the declared return type.
+        match fn_type.get_return_type() {
+            Some(rt) => {
+                let zero = rt.const_zero();
+                builder.build_return(Some(&zero)).or_llvm_err()?;
+            }
+            None => {
+                builder.build_return(None).or_llvm_err()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_failure(
+        &self, module: &Module<'ctx>, builder: &verum_llvm::builder::Builder<'ctx>,
+        text: &str, name: &str,
+    ) -> Result<()> {
+        let ctx = self.context;
         // verum_panic canonical 4-param ABI: void(ptr, i64, ptr, i32)
         let void_type = ctx.void_type();
         let ptr_type = ctx.ptr_type(AddressSpace::default());
@@ -3489,9 +3514,8 @@ impl<'ctx> TensorIR<'ctx> {
             .get_function("verum_panic")
             .unwrap_or_else(|| module.add_function("verum_panic", panic_ty, None));
 
-        let text = format!("{}: no Tier-1 lowering yet (T0193/T0179)", name);
         let msg = builder
-            .build_global_string_ptr(&text, &format!("{}_stub_msg", name))
+            .build_global_string_ptr(text, name)
             .or_llvm_err()?;
         builder
             .build_call(
@@ -3505,17 +3529,6 @@ impl<'ctx> TensorIR<'ctx> {
                 "",
             )
             .or_llvm_err()?;
-        // Keep IR well-formed: the panic never returns, but the block
-        // still needs a terminator with the declared return type.
-        match fn_type.get_return_type() {
-            Some(rt) => {
-                let zero = rt.const_zero();
-                builder.build_return(Some(&zero)).or_llvm_err()?;
-            }
-            None => {
-                builder.build_return(None).or_llvm_err()?;
-            }
-        }
         Ok(())
     }
 

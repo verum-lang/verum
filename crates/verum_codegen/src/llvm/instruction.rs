@@ -37,6 +37,7 @@ mod environment;
 mod field_carrier;
 mod flat_record;
 mod integer_width;
+mod tensor_indices;
 mod inverse_trig;
 
 /// Emit a diagnosable runtime abort for an operation that has no honest
@@ -39820,6 +39821,18 @@ fn lower_tensor_extended<'ctx>(
             .basic_value_or("ReshapeFromArgs: expected return value")?;
             ctx.set_register(dst_reg, result);
         }
+        Some(TensorSubOpcode::IndexValue) => {
+            let [dst, source, index] = exact_operand_registers(operands)?;
+            if ctx.array_storage_fact(source) != Some(ArrayResultFact::IndexTensor) {
+                return Err(LlvmLoweringError::UnprovenArrayStorage(
+                    format!("integer tensor read requires its selected storage producer in {}", ctx.function_name()).into(),
+                ));
+            }
+            let source = as_i64(ctx, ctx.get_register(source.0)?, "index_tensor")?;
+            let index = as_i64(ctx, ctx.get_register(index.0)?, "position")?;
+            let value = call_tensor_runtime_i64(ctx, "verum_tensor_index_value", &[source, index], "index_value")?;
+            ctx.set_register(dst.0, value.into());
+        }
         Some(TensorSubOpcode::GetElementFromArgs) => {
             // @intrinsic("TENSOR_GET_SCALAR", tensor, idx) -> f64
             let tensor = get_arg(ctx, 0)?;
@@ -40338,9 +40351,8 @@ fn lower_tensor_extended<'ctx>(
             ctx.set_register(dst_reg, i64_ty.const_zero().into());
         }
         Some(TensorSubOpcode::TensorFromSliceUsize) => {
-            let data = get_arg(ctx, 0)?;
-            let result = call_tensor_runtime_i64(ctx, "verum_tensor_clone", &[data], "from_usize")?;
-            ctx.set_register(dst_reg, result.into());
+            let [dst, source] = exact_operand_registers(operands)?;
+            tensor_indices::lower_vector(ctx, dst, source)?;
         }
         Some(TensorSubOpcode::QuantizedMatmul) => {
             let input = get_arg(ctx, 0)?;

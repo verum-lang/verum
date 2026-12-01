@@ -99,77 +99,94 @@ pub(super) fn read_type_ref(state: &mut InterpreterState) -> InterpreterResult<c
 // Tensor Register Helpers
 // ============================================================================
 
-/// Tensor shape operands use the same initialized elements and access rights as indexing.
-pub(super) fn extract_shape_from_register(
-    state: &InterpreterState,
-    reg: Reg,
-) -> InterpreterResult<List<usize>> {
-    use super::{cbgr_helpers::read_live_reference, list_storage, memory_collections};
-    use crate::interpreter::tensor::MAX_DIMS;
+/// Shape and index operands read initialized elements through their actual storage owner.
+#[derive(Clone, Copy)]
+enum TensorIntegerSequence {
+    Shape,
+    Indices,
+}
 
-    fn dimension(value: Value) -> InterpreterResult<usize> {
-        value
-            .is_int()
-            .then(|| value.as_i128_raw())
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| InterpreterError::InvalidOperand {
-                message: "tensor shape requires nonnegative integer dimensions".into(),
-            })
+impl TensorIntegerSequence {
+    fn element(self, value: Value) -> InterpreterResult<usize> {
+        let n = match self {
+            Self::Shape if value.is_int() => usize::try_from(value.as_i128_raw()).ok(),
+            // A typed USize occupies the register's integer bits. A negative signed
+            // dimension has a different contract and is refused by the shape arm.
+            Self::Indices if value.is_int() && !value.is_boxed_i128() => {
+                usize::try_from(value.as_i64() as u64).ok()
+            }
+            _ => None,
+        };
+        n.ok_or_else(|| InterpreterError::InvalidOperand {
+            message: match self {
+                Self::Shape => "tensor shape requires nonnegative integer dimensions",
+                Self::Indices => "index tensor requires USize elements",
+            }.into(),
+        })
     }
 
-    fn rank_error() -> InterpreterError {
-        InterpreterError::InvalidOperand {
-            message: format!("tensor rank exceeds {MAX_DIMS}"),
+    fn check_length(self, len: usize) -> InterpreterResult<()> {
+        use crate::interpreter::tensor::MAX_DIMS;
+        match self {
+            Self::Shape if len > MAX_DIMS => Err(InterpreterError::InvalidOperand {
+                message: format!("tensor rank exceeds {MAX_DIMS}"),
+            }),
+            Self::Indices if len > verum_common::layout::MAX_ALLOCATION_SIZE / size_of::<u64>() => {
+                Err(InterpreterError::InvalidOperand { message: "index tensor exceeds allocation limit".into() })
+            }
+            _ => Ok(()),
         }
     }
 
-    fn from_view(
-        len: usize,
-        mut element: impl FnMut(usize) -> InterpreterResult<Value>,
-    ) -> InterpreterResult<List<usize>> {
-        if len > MAX_DIMS {
-            return Err(rank_error());
+    fn read(self, state: &InterpreterState, reg: Reg) -> InterpreterResult<List<usize>> {
+        use super::{cbgr_helpers::read_live_reference, list_storage, memory_collections};
+        let value = read_live_reference(state, state.get_reg(reg))?;
+        if matches!(self, Self::Shape) && value.is_int() {
+            return Ok(List::from_iter([self.element(value)?]));
         }
-        (0..len).map(|i| dimension(element(i)?)).collect()
+        if let Some(len) = state.heap.projection_len(value)? {
+            self.check_length(len)?;
+            return (0..len).map(|i| self.element(state.heap.read_projected_index(value, i)?)).collect();
+        }
+        if let Some(slice) = value.try_as_fat_ref() {
+            state.heap.readable_slice_access(slice)?;
+            let len = usize::try_from(slice.len()).map_err(|_| InterpreterError::InvalidOperand {
+                message: "tensor sequence length exceeds addressable storage".into(),
+            })?;
+            self.check_length(len)?;
+            if len != 0 && slice.ptr().is_null() { return Err(InterpreterError::NullPointer); }
+            return (0..len).map(|i| self.element(memory_collections::fat_ref_read_element(&slice, i))).collect();
+        }
+        if !value.is_regular_ptr() || !state.heap.contains(value.as_ptr()) {
+            return Err(InterpreterError::InvalidOperand {
+                message: match self {
+                    Self::Shape => "expected a tensor shape sequence or a single dimension",
+                    Self::Indices => "expected a live USize sequence for an index tensor",
+                }.into(),
+            });
+        }
+        if let Some((data, len, encoding)) = state.heap.array_copy_view(value)? {
+            self.check_length(len)?;
+            return (0..len).map(|i| {
+                // SAFETY: the live owner established the encoding and initialized extent.
+                self.element(unsafe { encoding.read(data, i) })
+            }).collect();
+        }
+        let mut elements = List::new();
+        while let Some(element) = list_storage::iteration_element(state, value, elements.len())? {
+            self.check_length(elements.len() + 1)?;
+            elements.push(self.element(element)?);
+        }
+        Ok(elements)
     }
+}
 
-    let value = read_live_reference(state, state.get_reg(reg))?;
-    if value.is_int() {
-        return Ok(List::from_iter([dimension(value)?]));
-    }
-    if let Some(len) = state.heap.projection_len(value)? {
-        return from_view(len, |i| state.heap.read_projected_index(value, i));
-    }
-    if let Some(slice) = value.try_as_fat_ref() {
-        state.heap.readable_slice_access(slice)?;
-        let len = usize::try_from(slice.len()).map_err(|_| rank_error())?;
-        if len != 0 && slice.ptr().is_null() {
-            return Err(InterpreterError::NullPointer);
-        }
-        return from_view(len, |i| {
-            Ok(memory_collections::fat_ref_read_element(&slice, i))
-        });
-    }
-    if !value.is_regular_ptr() || !state.heap.contains(value.as_ptr()) {
-        return Err(InterpreterError::InvalidOperand {
-            message: "expected a tensor shape sequence or a single dimension".into(),
-        });
-    }
-    if let Some((data, len, encoding)) = state.heap.array_copy_view(value)? {
-        return from_view(len, |i| {
-            // SAFETY: the live array view established the encoding and its initialized
-            // extent. This read stays inside it without changing the owner or its storage.
-            Ok(unsafe { encoding.read(data, i) })
-        });
-    }
-    let mut shape = List::new();
-    while let Some(element) = list_storage::iteration_element(state, value, shape.len())? {
-        if shape.len() == MAX_DIMS {
-            return Err(rank_error());
-        }
-        shape.push(dimension(element)?);
-    }
-    Ok(shape)
+pub(super) fn extract_shape_from_register(state: &InterpreterState, reg: Reg) -> InterpreterResult<List<usize>> {
+    TensorIntegerSequence::Shape.read(state, reg)
+}
+
+pub(super) fn extract_indices_from_register(state: &InterpreterState, reg: Reg) -> InterpreterResult<List<usize>> {
+    TensorIntegerSequence::Indices.read(state, reg)
 }
 
 /// Extracts a list of f64 values from a register.

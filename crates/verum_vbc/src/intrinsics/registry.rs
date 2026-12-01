@@ -11569,6 +11569,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
     },
     // Tensor Element Access
     Intrinsic {
+        name: "TENSOR_INDEX_VALUE",
+        category: IntrinsicCategory::Tensor,
+        hints: &[IntrinsicHint::Pure],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::IndexValue),
+        mlir_op: Some("verum.tensor_index_value"),
+        doc: "Read a nonnegative 64-bit index from a rank-one integer tensor",
+    },
+    Intrinsic {
         name: "TENSOR_GET_SCALAR",
         category: IntrinsicCategory::Tensor,
         hints: &[IntrinsicHint::Pure],

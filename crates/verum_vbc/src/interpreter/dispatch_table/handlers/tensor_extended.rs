@@ -473,6 +473,28 @@ fn tensor_extended_body(
             Ok(DispatchResult::Continue)
         }
 
+        Some(TensorSubOpcode::IndexValue) => {
+            let dst = read_reg(state)?;
+            let source = read_reg(state)?;
+            let position = read_reg(state)?;
+            let index = state.get_reg(position).try_as_i64()
+                .and_then(|n| usize::try_from(n).ok());
+            let carrier = state.get_reg(source);
+            let tensor = if carrier.is_regular_ptr() && state.heap.contains(carrier.as_ptr()) {
+                // SAFETY: the interpreter owns this live allocation. Its TENSOR header
+                // is checked before the payload is interpreted as a TensorHandle.
+                unsafe { tensor_handle_ptr(carrier).as_ref() }
+            } else {
+                None
+            };
+            let value = tensor.zip(index).and_then(|(tensor, index)| tensor.index_value(index))
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "expected a valid nonnegative entry in a rank-one index tensor".into(),
+                })?;
+            state.set_reg(dst, Value::from_i64(value as i64));
+            Ok(DispatchResult::Continue)
+        }
+
         Some(TensorSubOpcode::GetElementFromArgs) => {
             // tensor_get_element(tensor, index) — get element at flat index
             let dst = read_reg(state)?;
@@ -2167,31 +2189,12 @@ fn tensor_extended_body(
         Some(TensorSubOpcode::TensorFromSliceUsize) => {
             let dst = read_reg(state)?;
             let values_reg = read_reg(state)?;
-
-            let values_val = state.get_reg(values_reg);
-            let values_ptr = tensor_handle_ptr(values_val);
-
-            if !values_ptr.is_null() {
-                let values_handle = unsafe { &*values_ptr };
-                let numel = values_handle.numel;
-                let data_ptr = values_handle.data_ptr_f64();
-                let values: Vec<usize> = if !data_ptr.is_null() {
-                    unsafe { std::slice::from_raw_parts(data_ptr, numel) }
-                        .iter()
-                        .map(|&f| f as usize)
-                        .collect()
-                } else {
-                    vec![]
-                };
-                if let Some(result) = dispatch_tensor_from_slice_usize(&values) {
-                    let carrier = alloc_tensor_value(state, result)?;
-                    state.set_reg(dst, carrier);
-                } else {
-                    state.set_reg(dst, Value::nil());
-                }
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
+            let values = super::bytecode_io::extract_indices_from_register(state, values_reg)?;
+            let tensor = dispatch_tensor_from_slice_usize(&values).ok_or_else(|| {
+                InterpreterError::InvalidOperand { message: "could not allocate index tensor".into() }
+            })?;
+            let carrier = alloc_tensor_value(state, tensor)?;
+            state.set_reg(dst, carrier);
             Ok(DispatchResult::Continue)
         }
 
