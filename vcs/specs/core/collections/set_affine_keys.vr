@@ -1,0 +1,36 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: collections, set, ownership
+
+module owned_set_keys;
+mount core.base.protocols.{Drop, Eq, PartialEq, Hash, Hasher};
+mount core.collections.set.Set;
+
+static mut released: Int = 0;
+type affine Key is { id: Int, weight: Int };
+implement PartialEq for Key {
+    fn eq(&self, other: &Self) -> Bool { self.id == other.id }
+}
+implement Eq for Key {}
+implement Hash for Key {
+    fn hash(&self, sink: &mut Hasher) { sink.write_int(self.id); }
+}
+implement Drop for Key {
+    fn drop(&mut self) { unsafe { released = released + self.weight; } }
+}
+
+fn probe_key_lifecycle() -> Int {
+    unsafe { released = 0; }
+    {
+        let mut keys: Set<Key> = Set.new();
+        if !keys.insert(Key { id: 1, weight: 1 }) { return 0; }
+        if keys.insert(Key { id: 1, weight: 2 }) { return 0; }
+        if !keys.insert(Key { id: 2, weight: 4 }) { return 0; }
+        if keys.len() != 2 { return 0; }
+    }
+    if unsafe { released } == 7 { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_key_lifecycle() == 1 { 0 } else { 1 } }

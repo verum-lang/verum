@@ -7711,34 +7711,8 @@ impl VbcCodegen {
                     // the WKT length type-hint (same as the `.len()` method
                     // path) instead of failing UndefinedFunction("len").
                     if func_name == "len" && args.len() == 1 {
-                        // T1269: the free-function spelling of `.len()`
-                        // folds on the same rule as the method one — a
-                        // fixed-size array's count lives only in the
-                        // frontend (see `static_array_count`).
-                        if let Some(n) = self.static_array_count(&args[0]) {
-                            let result = self.ctx.alloc_temp();
-                            self.ctx.emit(Instruction::LoadI {
-                                dst: result,
-                                value: n as i64,
-                            });
-                            return Ok(Some(result));
-                        }
-                        let arg_reg = self
-                            .compile_expr(&args[0])?
-                            .or_internal("len() argument has no value")?;
-                        let result = self.ctx.alloc_temp();
-                        let hint = self
-                            .extract_expr_type_name(&args[0])
-                            .and_then(|tn| WKT::from_name(VbcCodegen::strip_generic_args(&tn)))
-                            .map(|wkt| wkt.len_type_hint())
-                            .unwrap_or(0);
-                        self.ctx.emit(Instruction::Len {
-                            dst: result,
-                            arr: arg_reg,
-                            type_hint: hint,
-                        });
-                        self.ctx.free_temp(arg_reg);
-                        return Ok(Some(result));
+                        let method = verum_ast::Ident::new("len", func.span);
+                        return self.compile_method_call(&args[0], &method, &List::new(), None, &List::new());
                     }
                     return Err(CodegenError::with_span(
                         CodegenErrorKind::UndefinedFunction(func_name.clone()),
@@ -14216,7 +14190,11 @@ impl VbcCodegen {
                 return self.compile_empty_list(element.as_ref(), args.first()).map(Some);
             }
         }
-        if constructor && static_receiver_type.as_deref() == Some(type_names::SET) {
+        // A declared Set owns its layout and constructors. The flat bootstrap
+        // set operation is available only in the absence of that declaration.
+        if constructor && static_receiver_type.as_deref() == Some(type_names::SET)
+            && self.nominal_type_id(type_names::SET).and_then(|id| self.type_by_id(id)).is_none()
+        {
             if let Some(capacity) = args.first()
                 && let Some(value) = self.compile_expr(capacity)?
             {
@@ -15357,9 +15335,15 @@ impl VbcCodegen {
             }
         }
 
-        // Handle built-in methods that map to dedicated opcodes
-        // BUT only if the receiver doesn't have a user-defined method with the same name
-        if method.name == "len" && args.is_empty() {
+        // A declared Set stores its Map in a field. Its size queries must enter
+        // the selected method, as must those of foreign nominal records.
+        let declared_size_method = args.is_empty() && matches!(method.as_str(), "len" | "is_empty")
+            && receiver_result_declaration.clone().or_else(|| self.projection_operand_declaration(receiver))
+                .and_then(|ty| self.expand_declared_alias(ty))
+                .and_then(|ty| crate::receiver_methods::pointee(&ty).base_type_id())
+                .is_some_and(|id| self.type_by_id(id).is_some()
+                    && matches!(self.declared_runtime_carrier(id), None | Some(WKT::Set)));
+        if method.name == "len" && args.is_empty() && !declared_size_method {
             use crate::types::{TypeId, TypeRef};
 
             let declaration = receiver_result_declaration.clone()
@@ -15440,7 +15424,7 @@ impl VbcCodegen {
             }
         }
 
-        if method.name == "is_empty" && args.is_empty() {
+        if method.name == "is_empty" && args.is_empty() && !declared_size_method {
             // Check if receiver has a user-defined is_empty method.
             // Skip stdlib types (Text, List, Map, etc.) — their is_empty is best
             // handled by the built-in Len + CmpI path.
