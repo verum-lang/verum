@@ -1,0 +1,46 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: security, tuf, repository
+
+module tuf_cache_client;
+
+mount core.security.tuf.repository.{compose_target_url, repo_cache_new, repo_cache_lookup, repo_cache_insert};
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+
+fn probe_target_names() -> Int {
+    let prefix = "abcd".to_text();
+    let root = "https://mirror.invalid/targets".to_text();
+    if compose_target_url(&root, "image", Maybe.Some(&prefix), true) != "https://mirror.invalid/targets/abcd.image" { return -1; }
+    if compose_target_url(&root, "圏/é/π", Maybe.Some(&prefix), true) != "https://mirror.invalid/targets/圏/é/abcd.π" { return -2; }
+    if compose_target_url(&root, "a/b", Maybe.Some(&prefix), false) != "https://mirror.invalid/targets/a/b" { return -3; }
+    if compose_target_url(&root, "a/b", Maybe.None, true) != "https://mirror.invalid/targets/a/b" { return -4; }
+    1
+}
+
+async fn probe_cached_bytes() -> Int {
+    let cache = repo_cache_new(3600);
+    if repo_cache_lookup(&cache, "one").await.is_some() { return -1; }
+    let mut bytes: List<Byte> = List.new();
+    bytes.push(23_u8);
+    repo_cache_insert(&cache, "one".to_text(), bytes).await;
+    let mut first = match repo_cache_lookup(&cache, "one").await {
+        Maybe.Some(value) => value, Maybe.None => return -2,
+    };
+    if first.len() != 1 || first[0] != 23_u8 { return -3; }
+    first.push(78_u8);
+    let second = match repo_cache_lookup(&cache, "one").await {
+        Maybe.Some(value) => value, Maybe.None => return -4,
+    };
+    if second.len() != 1 || second[0] != 23_u8 { return -5; }
+    let expired = repo_cache_new(-1);
+    repo_cache_insert(&expired, "one".to_text(), second).await;
+    if repo_cache_lookup(&expired, "one").await.is_some() { return -6; }
+    1
+}
+
+async fn main() {
+    assert_eq(probe_target_names(), 1);
+    assert_eq(probe_cached_bytes().await, 1);
+}
