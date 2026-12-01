@@ -119,6 +119,10 @@ implement RsaPublicKey {
     /// Modulus size in bytes.
     public fn modulus_bytes(&self) -> Int { self.n.len() }
 
+    public(in core.security) fn modulus_be(&self) -> &[Byte] { self.n.as_slice() }
+
+    public(in core.security) fn exponent_be(&self) -> &[Byte] { self.e.as_slice() }
+
     /// Nominal security level in bits — informational only. Uses
     /// NIST SP 800-57 Part 1 §5.6.1 (Table 2) mapping.
     public fn security_level_bits(&self) -> Int {

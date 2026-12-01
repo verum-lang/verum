@@ -199,7 +199,8 @@ public fn encrypt_oaep_sha1(
     if k > OAEP_MAX_MODULUS_BYTES {
         return Result.Err(OeModulusTooLarge(k));
     }
-    if pubkey.n.len() == 0 || pubkey.e.len() == 0 {
+    let exponent = pubkey.exponent_be();
+    if exponent.len() == 0 {
         return Result.Err(OeMalformedKey);
     }
     let m_len = message.len() as Int;
@@ -269,8 +270,8 @@ public fn encrypt_oaep_sha1(
 
     // Step 10-11: m = OS2IP(EM); c = m^e mod n.
     let m = BigUint.from_bytes_be(em.as_slice());
-    let n = BigUint.from_bytes_be(pubkey.n.as_slice());
-    let e = BigUint.from_bytes_be(pubkey.e.as_slice());
+    let n = BigUint.from_bytes_be(pubkey.modulus_be());
+    let e = BigUint.from_bytes_be(exponent);
     let c = modexp(&m, &e, &n);
 
     // Step 12: C = I2OSP(c, k).

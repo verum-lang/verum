@@ -6,7 +6,8 @@
 // §7.1, PKCS #1 v2.2).
 // =============================================================================
 
-mount core.security.encrypt.rsa_oaep.{OAEP_SHA1_HLEN, OAEP_MAX_MODULUS_BYTES};
+mount core.security.encrypt.rsa_oaep.{OAEP_SHA1_HLEN, OAEP_MAX_MODULUS_BYTES, OaepError, encrypt_oaep_sha1};
+mount core.security.sig.rsa.RsaPublicKey;
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
@@ -44,6 +45,15 @@ fn test_oaep_max_modulus_supports_rsa_4096() {
 fn test_oaep_constants_positive() {
     assert(OAEP_SHA1_HLEN > 0);
     assert(OAEP_MAX_MODULUS_BYTES > 0);
+}
+
+@test
+fn test_oaep_rejects_empty_public_exponent() {
+    let mut modulus: List<Byte> = [];
+    while modulus.len() < 64 { modulus.push(255); }
+    let key = RsaPublicKey.new(modulus, []);
+    let empty: [Byte; 0] = [];
+    assert(encrypt_oaep_sha1(&key, &empty, &empty) is Result.Err(OeMalformedKey));
 }
 
 fn main() {}
