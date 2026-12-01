@@ -28,9 +28,9 @@ module core.tracing.provider;
 
 mount base.{Text, Bool, Int, Maybe};
 mount collections.{List};
-mount core.tracing.tracer.{TracerHandle, get_tracer};
-mount core.tracing.data.{Span, SpanKind, KindInternal, AttributeSet, SpanLink};
-mount core.tracing.attribute.{AttributeValue};
+mount core.tracing.tracer.{TracerHandle, tracer_for_scope};
+mount core.tracing.data.Span;
+mount core.tracing.attribute.AttributeValue;
 mount core.tracing.context.{SpanContext};
 
 /// Production `Tracer`-context provider delegating to `core.tracing`.
@@ -48,7 +48,7 @@ implement TracingTracer {
     /// provider value.
     public fn new(name: Text, version: Text) -> TracingTracer {
         TracingTracer {
-            handle: get_tracer(&name, &version),
+            handle: tracer_for_scope(name, version),
             open: List.new(),
         }
     }
@@ -56,20 +56,7 @@ implement TracingTracer {
     /// Start a span, parented on the current top-of-stack span (or as a
     /// new root when none is open), and make it the current span.
     public fn start_span(&mut self, name: Text) -> Span {
-        let parent = if self.open.len() > 0 {
-            self.open[self.open.len() - 1].context()
-        } else {
-            SpanContext.invalid()
-        };
-        let span = self.handle.start_span(
-            &name,
-            KindInternal,
-            AttributeSet.new(),
-            List.new(),
-            &parent,
-        );
-        self.open.push(span.clone());
-        span
+        open_child_span(&self.handle, &mut self.open, name)
     }
 
     /// End a span and drop it from the open stack (innermost match —
@@ -113,4 +100,14 @@ implement TracingTracer {
             Maybe.None
         }
     }
+}
+
+fn open_child_span(tracer: &TracerHandle, open: &mut List<Span>, name: Text) -> Span {
+    let parent = if open.len() > 0 {
+        open[open.len() - 1].context()
+    } else {
+        SpanContext.invalid()
+    };
+    open.push(tracer.start_owned_span(name, parent));
+    open[open.len() - 1].clone()
 }
