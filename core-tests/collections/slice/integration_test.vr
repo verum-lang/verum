@@ -8,6 +8,8 @@
 // =============================================================================
 
 mount core.prelude.*;
+mount core.collections.slice.*;
+mount core.base.iterator.Iterator;
 
 // =============================================================================
 // Integration: List.as_slice() round-trip with iter().sum
@@ -101,4 +103,24 @@ fn int_slice_contains_filters_list_to_subset() {
         }
     }
     assert_eq(kept, 3);
+}
+
+@test
+fn retained_chunks_borrow_the_original_list() {
+    let rows: List<Int> = [11, 13, 17];
+    let mut chunks = rows.as_slice().chunks(2);
+    let first = match chunks.next() {
+        Maybe.Some(part) => part,
+        Maybe.None => panic("missing first chunk"),
+    };
+    let second = match chunks.next() {
+        Maybe.Some(part) => part,
+        Maybe.None => panic("missing final chunk"),
+    };
+    assert_eq(first.len(), 2);
+    assert_eq(first[0], 11);
+    assert_eq(first[1], 13);
+    assert_eq(second.len(), 1);
+    assert_eq(second[0], 17);
+    assert(chunks.next().is_none());
 }

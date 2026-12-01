@@ -403,7 +403,10 @@ impl TypeChecker {
         if self.dynamic_field_reborrow(receiver, selected.declaration()).is_some() {
             return Some((owner, selected, false));
         }
-        if self.may_return_input_loan(&return_type) || !self.footprint_cleanup(&return_type, span)
+        let borrowed_backing =
+            params.is_empty() && self.returns_shared_receiver_backing(receiver, span);
+        if (self.may_return_input_loan(&return_type) && !borrowed_backing)
+            || !self.footprint_cleanup(&return_type, span)
         {
             return None;
         }
@@ -679,6 +682,23 @@ impl TypeChecker {
         found
     }
 
+    /// Shared indexing of an already borrowed array or slice takes an
+    /// address in its backing allocation. The borrow cannot give a caller
+    /// the address of the descriptor stored in the receiver.
+    fn shared_index_uses_external_storage(&self, receiver: &Type, place: &Expr) -> bool {
+        let ExprKind::Index { expr: field, .. } = &place.kind else {
+            return false;
+        };
+        let ExprKind::Field { expr: owner, field } = &field.kind else {
+            return false;
+        };
+        is_receiver(owner) && matches!(
+            self.lookup_field_type(receiver, &field.name),
+            Some(Type::Reference { mutable: false, inner } | Type::CheckedReference { mutable: false, inner })
+                if matches!(inner.as_ref(), Type::Array { .. } | Type::Slice { .. })
+        )
+    }
+
     fn receiver_body_footprint(
         &mut self,
         receiver_ty: &Type,
@@ -794,7 +814,10 @@ impl TypeChecker {
                         if !matches!(
                             op,
                             UnOp::Neg | UnOp::Not | UnOp::BitNot | UnOp::Ref | UnOp::RefMut
-                        ) || (matches!(op, UnOp::Ref | UnOp::RefMut) && rooted_in_receiver(expr))
+                        ) || (matches!(op, UnOp::Ref | UnOp::RefMut)
+                            && rooted_in_receiver(expr)
+                            && !(*op == UnOp::Ref
+                                && self.shared_index_uses_external_storage(receiver_ty, expr)))
                         {
                             return None;
                         }
