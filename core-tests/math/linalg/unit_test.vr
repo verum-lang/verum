@@ -2,7 +2,7 @@
 // core-tests/math/linalg/unit_test.vr
 // =============================================================================
 //
-// `core/math/linalg.vr` — Linear algebra ADT surface.
+// Linear algebra selectors and matrix-vector products.
 //
 // Surface tested:
 //   * Transpose 3-variant (NoTrans / Trans / ConjTrans)
@@ -10,14 +10,10 @@
 //   * DiagonalType 2-variant (Unit / NonUnit)
 //   * Side 2-variant (Left / Right)
 //
-// Vector / Matrix / StaticVector / StaticMatrix / LUDecomposition + linear-
-// algebra ops require Numeric protocol — tested at language-level under
-// `vcs/specs/L2-standard/math/linalg/`.
 // =============================================================================
 
-mount core.math.linalg.{
-    Transpose, TriangularType, DiagonalType, Side,
-};
+mount core.collections.list.List;
+mount core.math.linalg.{DiagonalType, Matrix, Side, Transpose, TriangularType, Vector, gemv};
 
 // =============================================================================
 // Section 1: Transpose 3-variant
@@ -135,6 +131,27 @@ fn test_side_left_disjoint_from_right() {
     let r: Side = Side.Right;
     assert(l is Side.Left && !(l is Side.Right));
     assert(r is Side.Right && !(r is Side.Left));
+}
+
+@test
+fn test_gemv_transposed_rectangular_matrix_accumulates_every_output() {
+    let data: List<Int> = [1, 2, 3, 4, 5, 6];
+    let a = Matrix.from_data(data, 2, 3);
+    let x = Vector.from_list([10, 20]);
+    let mut y = Vector.from_list([1, 2, 3]);
+    gemv(Transpose.Trans, 2, &a, &x, 3, &mut y);
+    assert(y.get(0) == 183 && y.get(1) == 246 && y.get(2) == 309);
+}
+
+@test
+fn test_gemv_conjugate_transpose_with_empty_input_scales_every_output() {
+    let data: List<Int> = List.new();
+    let a = Matrix.from_data(data, 0, 3);
+    let input: List<Int> = List.new();
+    let x = Vector.from_list(input);
+    let mut y = Vector.from_list([1, 2, 3]);
+    gemv(Transpose.ConjTrans, 2, &a, &x, 3, &mut y);
+    assert(y.get(0) == 3 && y.get(1) == 6 && y.get(2) == 9);
 }
 
 fn main() {}
