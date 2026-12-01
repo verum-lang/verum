@@ -347,7 +347,7 @@ fn monotonic_now_ms() -> Int {
 /// After ALPN lands in TlsHttp1Runner (phase 3.5), the same engine
 /// inside `run_h2_session` will be dispatched for TLS-h2 too.
 public type Http2cRunner<H> is {
-    app: Heap<H>,
+    app: Shared<H>,
     token: CancellationToken,
     draining: Shared<AtomicBool>,
     connection_cfg: ConnectionConfig,
@@ -357,6 +357,16 @@ public type Http2cRunner<H> is {
 implement<H: Handler + Send + Sync + 'static> Http2cRunner<H> {
     public fn new(
         app: Heap<H>,
+        token: CancellationToken,
+        draining: Shared<AtomicBool>,
+        connection_cfg: ConnectionConfig,
+        limits: Http2Limits,
+    ) -> Http2cRunner<H> {
+        Http2cRunner.from_shared(Shared.new(app.into_inner()), token, draining, connection_cfg, limits)
+    }
+
+    fn from_shared(
+        app: Shared<H>,
         token: CancellationToken,
         draining: Shared<AtomicBool>,
         connection_cfg: ConnectionConfig,
@@ -388,7 +398,7 @@ implement<H: Handler + Send + Sync + 'static> ConnectionRunner for Http2cRunner<
     async fn run(&self, stream: TcpStream, peer: SocketAddr) {
         let _ = run_h2_session(
             stream, peer,
-            &*self.app,
+            self.app.get(),
             &self.token,
             &self.draining,
             &self.limits,
@@ -755,7 +765,7 @@ implement<H: Handler + Send + Sync + 'static> Server<H> {
     /// Mostly useful for dev / intranet traffic; public deployments
     /// should use `.serve_tls(cfg)` with ALPN dispatch (phase 3.5).
     pub async fn serve_h2c(self, limits: Http2Limits) -> Result<(), Text> {
-        let runner = Http2cRunner.new(
+        let runner = Http2cRunner.from_shared(
             self.app.clone(),
             self.token.clone(),
             self.draining.clone(),
