@@ -123,6 +123,7 @@ type GlobPart is
     | AnySingle                      // ?
     | AnySequence                    // *
     | Globstar                       // **
+    | Directories                    // **/
     | Separator                      // /
     | Class { negated: Bool, chars: List<Byte>, ranges: List<(Byte, Byte)> };
 
@@ -143,8 +144,13 @@ public fn compile_with(pattern: &Text, case_sensitive: Bool) -> Result<GlobPatte
         if c == ('*' as Byte) {
             // Check for `**`.
             if i + 1 < b.len() && b[i + 1] == ('*' as Byte) {
-                parts.push(GlobPart.Globstar);
                 i = i + 2;
+                if i < b.len() && b[i] == ('/' as Byte) {
+                    parts.push(GlobPart.Directories);
+                    i = i + 1;
+                } else {
+                    parts.push(GlobPart.Globstar);
+                }
             } else {
                 parts.push(GlobPart.AnySequence);
                 i = i + 1;
@@ -233,77 +239,88 @@ public fn matches(pattern: &Text, path: &Text) -> Bool {
 
 implement GlobPattern {
     public fn matches_path(&self, path: &Text) -> Bool {
-        let pb = path.as_bytes();
-        let mut text_buf: List<Byte> = [];
-        let mut i: Int = 0;
-        while i < pb.len() {
-            text_buf.push(normalise(pb[i], self.case_sensitive));
-            i = i + 1;
-        }
-        matches_impl(self.parts.as_slice(), 0, text_buf.as_slice(), 0)
+        matches_impl(self.parts.as_slice(), path.as_bytes(), self.case_sensitive)
     }
 }
 
-fn matches_impl(parts: &[GlobPart], pi: Int, text: &[Byte], ti: Int) -> Bool {
-    if pi >= parts.len() {
-        return ti >= text.len();
-    }
-    let part = &parts[pi];
+fn variable_width(part: &GlobPart) -> Bool {
     match part {
-        GlobPart.Literal(c) => {
-            if ti >= text.len() { return false; }
-            if text[ti] != c { return false; }
-            matches_impl(parts, pi + 1, text, ti + 1)
-        },
-        GlobPart.AnySingle => {
-            if ti >= text.len() || text[ti] == ('/' as Byte) { return false; }
-            matches_impl(parts, pi + 1, text, ti + 1)
-        },
-        GlobPart.Separator => {
-            if ti >= text.len() { return false; }
-            if text[ti] != ('/' as Byte) { return false; }
-            matches_impl(parts, pi + 1, text, ti + 1)
-        },
-        GlobPart.Class { negated, chars, ranges } => {
-            if ti >= text.len() || text[ti] == ('/' as Byte) { return false; }
-            let ch = text[ti];
-            let inside = class_contains(ch, chars, ranges);
-            if (*negated && inside) || (!*negated && !inside) { return false; }
-            matches_impl(parts, pi + 1, text, ti + 1)
-        },
-        GlobPart.AnySequence => {
-            // `*` matches any non-separator run.
-            let mut k: Int = ti;
-            // Try matching rest at every position.
-            while k <= text.len() {
-                if matches_impl(parts, pi + 1, text, k) { return true; }
-                if k >= text.len() || text[k] == ('/' as Byte) { return false; }
-                k = k + 1;
-            }
-            false
-        },
-        GlobPart.Globstar => {
-            // `**` matches any sequence including `/`. If followed by
-            // `/`, skip the trailing separator in the pattern so
-            // `a/**/b` matches `a/b`.
-            let mut next_pi = pi + 1;
-            if next_pi < parts.len() {
-                match &parts[next_pi] {
-                    GlobPart.Separator => { next_pi = next_pi + 1; },
-                    _ => {},
-                }
-            }
-            // Option A: `**` consumes zero segments.
-            if matches_impl(parts, next_pi, text, ti) { return true; }
-            // Option B: `**` consumes one or more segments.
-            let mut k: Int = ti;
-            while k < text.len() {
-                if matches_impl(parts, next_pi, text, k) { return true; }
-                k = k + 1;
-            }
-            false
-        },
+        GlobPart.AnySequence | GlobPart.Globstar | GlobPart.Directories => true,
+        _ => false,
     }
+}
+
+fn matches_byte(part: &GlobPart, raw: Byte, case_sensitive: Bool) -> Bool {
+    let c = normalise(raw, case_sensitive);
+    match part {
+        GlobPart.Literal(expected) => c == *expected,
+        GlobPart.Separator => c == ('/' as Byte),
+        GlobPart.AnySingle => c != ('/' as Byte),
+        GlobPart.Class { negated, chars, ranges } =>
+            c != ('/' as Byte) && class_contains(c, chars, ranges) != *negated,
+        _ => false,
+    }
+}
+
+fn matches_impl(parts: &[GlobPart], text: &[Byte], case_sensitive: Bool) -> Bool {
+    // Consume deterministic ends once. Literal-only matches use no scratch storage.
+    let mut start = 0;
+    let mut end = parts.len();
+    let mut limit = text.len();
+    while start < end && !variable_width(&parts[start]) {
+        if start >= limit || !matches_byte(&parts[start], text[start], case_sensitive) { return false; }
+        start = start + 1;
+    }
+    while end > start && !variable_width(&parts[end - 1]) {
+        if limit <= start || !matches_byte(&parts[end - 1], text[limit - 1], case_sensitive) { return false; }
+        end = end - 1;
+        limit = limit - 1;
+    }
+    if end == start { return start == limit; }
+
+    // row[i] means the remaining pattern matches text[start + i .. limit].
+    // Each pattern part updates one row in place, independent of input nesting.
+    let width = limit - start;
+    let mut row: List<Bool> = List.with_capacity(width + 1);
+    let mut count = 0;
+    while count < width { row.push(false); count = count + 1; }
+    row.push(true);
+    while end > start {
+        end = end - 1;
+        let part = &parts[end];
+        match part {
+            GlobPart.AnySequence | GlobPart.Globstar => {
+                let crosses = part is GlobPart.Globstar;
+                let mut i = width;
+                while i > 0 {
+                    i = i - 1;
+                    row[i] = row[i] || ((crosses || text[start + i] != ('/' as Byte)) && row[i + 1]);
+                }
+            },
+            GlobPart.Directories => {
+                // A nonempty match of **/ ends immediately after a slash.
+                let mut after = row[width];
+                let mut boundary = false;
+                let mut i = width;
+                while i > 0 {
+                    i = i - 1;
+                    let here = row[i];
+                    boundary = boundary || (text[start + i] == ('/' as Byte) && after);
+                    row[i] = here || boundary;
+                    after = here;
+                }
+            },
+            _ => {
+                let mut i = 0;
+                while i < width {
+                    row[i] = row[i + 1] && matches_byte(part, text[start + i], case_sensitive);
+                    i = i + 1;
+                }
+                row[width] = false;
+            },
+        }
+    }
+    row[0]
 }
 
 fn class_contains(ch: Byte, chars: &List<Byte>, ranges: &List<(Byte, Byte)>) -> Bool {
