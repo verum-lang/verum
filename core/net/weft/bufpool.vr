@@ -298,7 +298,8 @@ implement Clone for BufferPool {
 // BufferHandle — RAII lease
 // =============================================================================
 
-public type BufferHandle is {
+/// Owns the sole return of its slot to the pool. Rebinding this handle transfers the lease.
+public type affine BufferHandle is {
     index: Int,
     pool: Shared<BufferPoolState>,
 };
