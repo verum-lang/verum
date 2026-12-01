@@ -479,7 +479,7 @@ implement Database {
         self.collect_rows(stmt)
     }
 
-    public(in core.database.sqlite.native) fn collect_rows(
+    public(in core.database.sqlite) fn collect_rows(
         &mut self, mut stmt: PreparedStatement,
     ) -> Result<List<List<Register>>, SqliteApiDbError> {
         let mut out: List<List<Register>> = List.new();

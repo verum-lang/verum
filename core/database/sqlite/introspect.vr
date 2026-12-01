@@ -41,7 +41,7 @@ module core.database.sqlite.introspect;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
 mount collections.List;
-mount core.database.common.error.{DbError, AdapterId};
+mount core.database.common.error.{DbError, AdapterId, AdapterSpecific};
 mount core.database.common.schema.{
     SchemaSnapshot, TableSnap, ColumnSnap, IndexSnap, ForeignKeySnap,
 };
@@ -50,19 +50,13 @@ mount core.database.sqlite.connection.{SqliteConnection, SqliteValue, SvText, Sv
 /// Build a SchemaSnapshot off a live SQLite connection. The
 /// connection's mode must be at least `read` (no DDL is issued).
 public fn introspect(conn: &mut SqliteConnection) -> Result<SchemaSnapshot, DbError> {
-    let version = match probe_version(conn) {
-        Result.Ok(v)  => v,
-        Result.Err(_) => "unknown".clone(),
-    };
+    let version = probe_version(conn)?;
     let mut snap = SchemaSnapshot.from_catalog(AdSqlite, "main".clone(), version);
 
-    // Pull the user-table list.
-    let table_names = list_user_tables(conn)?;
-    let mut i: Int = 0;
-    while i < table_names.len() as Int {
-        let table = build_table_snap(conn, &table_names[i])?;
+    let table_names: List<Text> = list_user_tables(conn)?;
+    for name in table_names {
+        let table = build_table_snap(conn, name)?;
         snap.add_table(table);
-        i = i + 1;
     }
     Result.Ok(snap)
 }
@@ -71,200 +65,191 @@ public fn introspect(conn: &mut SqliteConnection) -> Result<SchemaSnapshot, DbEr
 // Helpers
 // -----------------------------------------------------------------------------
 
+const VERSION_QUERY: Text = "SELECT sqlite_version()";
+
 fn probe_version(conn: &mut SqliteConnection) -> Result<Text, DbError> {
-    match conn.query_first("SELECT sqlite_version()") {
-        Result.Ok(row) => {
-            if (row.len() as Int) >= 1 {
-                Result.Ok(value_to_text(&row[0]))
-            } else {
-                Result.Ok("".clone())
-            }
-        }
-        Result.Err(e) => Result.Err(e),
+    let response: Result<List<SqliteValue>, DbError> = conn.query_first(&VERSION_QUERY);
+    match response {
+        Result.Ok(values) => version_from_row(values),
+        Result.Err(error) => Result.Err(error),
     }
 }
+
+public(in core.database.sqlite.introspect) fn version_from_row(mut values: List<SqliteValue>) -> Result<Text, DbError> {
+    if values.len() != 1 {
+        return Result.Err(catalog_error("sqlite_version() returned an invalid row"));
+    }
+    match values.pop() {
+        Maybe.Some(SvText(version)) if version.len() > 0 => Result.Ok(version),
+        _ => Result.Err(catalog_error("sqlite_version() returned an invalid version")),
+    }
+}
+
+fn catalog_error(detail: Text) -> DbError {
+    DbError.Adapter(AdapterSpecific.new(AdSqlite, "SQLITE_CATALOG", detail, false))
+}
+
+const TABLES_QUERY: Text = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name";
 
 fn list_user_tables(conn: &mut SqliteConnection) -> Result<List<Text>, DbError> {
-    // Filter out internal sqlite_* tables — they all start with
-    // "sqlite_".
-    match conn.query_all("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name") {
-        Result.Ok(rows) => {
-            let mut out: List<Text> = List.new();
-            let mut i: Int = 0;
-            while i < rows.len() as Int {
-                let r = &rows[i];
-                if (r.len() as Int) >= 1 {
-                    out.push(value_to_text(&r[0]));
-                }
-                i = i + 1;
-            }
-            Result.Ok(out)
+    let response: Result<List<List<SqliteValue>>, DbError> = conn.query_all(&TABLES_QUERY);
+    match response {
+        Result.Ok(rows) => table_names_from_rows(rows),
+        Result.Err(error) => Result.Err(error),
+    }
+}
+
+public(in core.database.sqlite.introspect) fn table_names_from_rows(rows: List<List<SqliteValue>>) -> Result<List<Text>, DbError> {
+    let mut names: List<Text> = List.new();
+    for mut row in rows {
+        if row.len() != 1 {
+            return Result.Err(catalog_error("sqlite_master returned an invalid table row"));
         }
-        Result.Err(e) => Result.Err(e),
-    }
-}
-
-fn build_table_snap(conn: &mut SqliteConnection, name: &Text) -> Result<TableSnap, DbError> {
-    let columns = read_columns(conn, name)?;
-    let indexes = read_indexes(conn, name)?;
-    let foreign_keys = read_foreign_keys(conn, name)?;
-    Result.Ok(TableSnap.from_catalog("main".clone(), name.clone(), columns, indexes, foreign_keys))
-}
-
-fn read_columns(conn: &mut SqliteConnection, table: &Text) -> Result<List<ColumnSnap>, DbError> {
-    let sql = render_pragma("table_info", table);
-    match conn.query_all(&sql) {
-        Result.Ok(rows) => {
-            let mut out: List<ColumnSnap> = List.new();
-            let mut i: Int = 0;
-            while i < rows.len() as Int {
-                let r = &rows[i];
-                // Columns: cid, name, type, notnull, dflt_value, pk
-                if (r.len() as Int) >= 6 {
-                    let col_name = value_to_text(&r[1]);
-                    let col_type = value_to_text(&r[2]);
-                    let notnull  = value_to_int(&r[3]) != 0;
-                    let default_expr = match &r[4] {
-                        SvNull => Maybe.None,
-                        _      => Maybe.Some(value_to_text(&r[4])),
-                    };
-                    let pk = value_to_int(&r[5]) > 0;
-                    out.push(ColumnSnap.from_catalog(
-                        col_name, col_type, !notnull, pk, false, false, default_expr,
-                    ));
-                }
-                i = i + 1;
-            }
-            Result.Ok(out)
+        match row.pop() {
+            Maybe.Some(SvText(name)) => names.push(name),
+            _ => { return Result.Err(catalog_error("sqlite_master returned an invalid table name")); }
         }
-        Result.Err(e) => Result.Err(e),
     }
+    Result.Ok(names)
 }
 
-fn read_indexes(conn: &mut SqliteConnection, table: &Text) -> Result<List<IndexSnap>, DbError> {
-    let sql = render_pragma("index_list", table);
-    match conn.query_all(&sql) {
-        Result.Ok(rows) => {
-            let mut out: List<IndexSnap> = List.new();
-            let mut i: Int = 0;
-            while i < rows.len() as Int {
-                let r = &rows[i];
-                // Columns: seq, name, unique, origin, partial
-                if (r.len() as Int) >= 5 {
-                    let idx_name = value_to_text(&r[1]);
-                    let unique   = value_to_int(&r[2]) != 0;
-                    let cols = read_index_columns(conn, &idx_name)?;
-                    // index_list does not expose the partial-index predicate.
-                    out.push(IndexSnap.from_catalog(idx_name, cols, unique, Maybe.None));
-                }
-                i = i + 1;
-            }
-            Result.Ok(out)
+fn build_table_snap(conn: &mut SqliteConnection, name: Text) -> Result<TableSnap, DbError> {
+    let columns_sql = render_pragma("table_info", &name);
+    let indexes_sql = render_pragma("index_list", &name);
+    let keys_sql = render_pragma("foreign_key_list", &name);
+    let columns: List<ColumnSnap> = columns_from_rows(query_catalog(conn, columns_sql)?)?;
+    if columns.is_empty() {
+        return Result.Err(catalog_error(f"table_info returned no columns for {name}"));
+    }
+    let index_rows = query_catalog(conn, indexes_sql)?;
+    let indexes = indexes_from_rows(conn, index_rows)?;
+    let foreign_keys = foreign_keys_from_rows(query_catalog(conn, keys_sql)?)?;
+    Result.Ok(TableSnap.from_catalog("main", name, columns, indexes, foreign_keys))
+}
+
+fn query_catalog(conn: &mut SqliteConnection, sql: Text) -> Result<List<List<SqliteValue>>, DbError> {
+    let stmt = conn.prepare_rows(&sql)?;
+    conn.collect_prepared_rows(stmt)
+}
+
+public(in core.database.sqlite.introspect) fn columns_from_rows(rows: List<List<SqliteValue>>) -> Result<List<ColumnSnap>, DbError> {
+    let mut columns: List<ColumnSnap> = [];
+    for row in rows {
+        if row.len() != 6 {
+            return Result.Err(catalog_error("table_info returned an invalid row"));
         }
-        Result.Err(e) => Result.Err(e),
-    }
-}
-
-fn read_index_columns(conn: &mut SqliteConnection, idx_name: &Text) -> Result<List<Text>, DbError> {
-    let sql = render_pragma("index_info", idx_name);
-    match conn.query_all(&sql) {
-        Result.Ok(rows) => {
-            let mut out: List<Text> = List.new();
-            let mut i: Int = 0;
-            while i < rows.len() as Int {
-                let r = &rows[i];
-                // Columns: seqno, cid, col_name
-                if (r.len() as Int) >= 3 {
-                    out.push(value_to_text(&r[2]));
-                }
-                i = i + 1;
-            }
-            Result.Ok(out)
+        let cid = catalog_int(&row[0])?;
+        if cid != columns.len() as Int {
+            return Result.Err(catalog_error("table_info returned an invalid column position"));
         }
-        Result.Err(e) => Result.Err(e),
+        let name = catalog_text(&row[1])?;
+        let ty = catalog_text(&row[2])?;
+        let not_null = catalog_flag(&row[3])?;
+        let default_expr = match &row[4] {
+            SvNull => Maybe.None,
+            _ => Maybe.Some(catalog_text(&row[4])?),
+        };
+        let pk: Int = catalog_int(&row[5])?;
+        if pk < 0 { return Result.Err(catalog_error("table_info returned a negative key position")); }
+        columns.push(ColumnSnap.from_catalog(name, ty, !not_null, pk > 0, false, false, default_expr));
     }
+    Result.Ok(columns)
 }
 
-fn read_foreign_keys(conn: &mut SqliteConnection, table: &Text) -> Result<List<ForeignKeySnap>, DbError> {
-    let sql = render_pragma("foreign_key_list", table);
-    match conn.query_all(&sql) {
-        Result.Ok(rows) => {
-            // Multiple rows can belong to the same composite FK — group by id.
-            let mut grouped: List<ForeignKeySnap> = List.new();
-            let mut current_id: Int = -1;
-            let mut i: Int = 0;
-            while i < rows.len() as Int {
-                let r = &rows[i];
-                // Columns: id, seq, ref_table, from_col, to_col, on_update, on_delete, match
-                if (r.len() as Int) >= 7 {
-                    let id      = value_to_int(&r[0]);
-                    let ref_tab = value_to_text(&r[2]);
-                    let from_c  = value_to_text(&r[3]);
-                    let to_c    = value_to_text(&r[4]);
-                    let on_upd  = value_to_text(&r[5]);
-                    let on_del  = value_to_text(&r[6]);
-                    if grouped.is_empty() || id != current_id {
-                        grouped.push(ForeignKeySnap.from_catalog(
-                            ref_tab, from_c, to_c, on_del, on_upd,
-                        ));
-                        current_id = id;
-                    } else {
-                        let last = (grouped.len() as Int) - 1;
-                        grouped[last].add_column_pair(from_c, to_c);
-                    }
-                }
-                i = i + 1;
-            }
-            Result.Ok(grouped)
+fn indexes_from_rows(conn: &mut SqliteConnection, rows: List<List<SqliteValue>>) -> Result<List<IndexSnap>, DbError> {
+    let mut indexes: List<IndexSnap> = [];
+    for row in rows {
+        if row.len() != 5 {
+            return Result.Err(catalog_error("index_list returned an invalid row"));
         }
-        Result.Err(e) => Result.Err(e),
+        let name = catalog_text(&row[1])?;
+        let unique = catalog_flag(&row[2])?;
+        if catalog_flag(&row[4])? {
+            return Result.Err(catalog_error(f"index_list does not provide the partial predicate for {name}"));
+        }
+        let sql = render_pragma("index_info", &name);
+        let columns: List<Text> = index_columns_from_rows(query_catalog(conn, sql)?)?;
+        if columns.is_empty() {
+            return Result.Err(catalog_error(f"index_info returned no columns for {name}"));
+        }
+        indexes.push(IndexSnap.from_catalog(name, columns, unique, Maybe.None));
+    }
+    Result.Ok(indexes)
+}
+
+public(in core.database.sqlite.introspect) fn index_columns_from_rows(rows: List<List<SqliteValue>>) -> Result<List<Text>, DbError> {
+    let mut columns: List<Text> = [];
+    for row in rows {
+        if row.len() != 3 {
+            return Result.Err(catalog_error("index_info returned an invalid row"));
+        }
+        let seq: Int = catalog_int(&row[0])?;
+        if seq != columns.len() as Int {
+            return Result.Err(catalog_error("index_info returned an invalid column position"));
+        }
+        let cid: Int = catalog_int(&row[1])?;
+        if cid < 0 {
+            return Result.Err(catalog_error("index_info contains an expression or an unnamed rowid"));
+        }
+        columns.push(catalog_text(&row[2])?);
+    }
+    Result.Ok(columns)
+}
+
+public(in core.database.sqlite.introspect) fn foreign_keys_from_rows(rows: List<List<SqliteValue>>) -> Result<List<ForeignKeySnap>, DbError> {
+    let mut keys: List<ForeignKeySnap> = [];
+    let mut current_id: Int = -1;
+    let mut next_seq: Int = 0;
+    for row in rows {
+        if row.len() != 8 {
+            return Result.Err(catalog_error("foreign_key_list returned an invalid row"));
+        }
+        let id: Int = catalog_int(&row[0])?;
+        let seq: Int = catalog_int(&row[1])?;
+        let parent = catalog_text(&row[2])?;
+        let from_col = catalog_text(&row[3])?;
+        let to_col = catalog_text(&row[4])?;
+        let on_update = catalog_text(&row[5])?;
+        let on_delete = catalog_text(&row[6])?;
+        if id < 0 || seq < 0 {
+            return Result.Err(catalog_error("foreign_key_list returned a negative key position"));
+        }
+        if id != current_id {
+            if seq != 0 { return Result.Err(catalog_error("foreign_key_list omitted the first key column")); }
+            keys.push(ForeignKeySnap.from_catalog(parent, from_col, to_col, on_delete, on_update));
+            current_id = id;
+        } else {
+            if seq != next_seq { return Result.Err(catalog_error("foreign_key_list returned unordered key columns")); }
+            let last = (keys.len() as Int) - 1;
+            keys[last].add_column_pair(from_col, to_col);
+        }
+        next_seq = seq + 1;
+    }
+    Result.Ok(keys)
+}
+
+fn catalog_text(value: &SqliteValue) -> Result<Text, DbError> {
+    match value {
+        SvText(s) => Result.Ok(s.clone()),
+        _ => Result.Err(catalog_error("expected a TEXT catalog value")),
     }
 }
 
-// -----------------------------------------------------------------------------
-// SqliteValue → text/int helpers (text rows decoded from SQLite)
-// -----------------------------------------------------------------------------
-
-fn value_to_text(v: &SqliteValue) -> Text {
-    match v {
-        SvNull       => "".clone(),
-        SvInt(i)     => Text.from_int(*i),
-        SvText(t)    => t.clone(),
-        _            => "".clone(),
+fn catalog_int(value: &SqliteValue) -> Result<Int, DbError> {
+    match value {
+        SvInt(n) => Result.Ok(*n),
+        _ => Result.Err(catalog_error("expected an INTEGER catalog value")),
     }
 }
 
-fn value_to_int(v: &SqliteValue) -> Int {
-    match v {
-        SvInt(i)  => *i,
-        SvText(t) => parse_int_lossy(t),
-        _         => 0,
-    }
+fn catalog_flag(value: &SqliteValue) -> Result<Bool, DbError> {
+    let number: Int = catalog_int(value)?;
+    if number == 0 { return Result.Ok(false); }
+    if number == 1 { return Result.Ok(true); }
+    Result.Err(catalog_error("expected a 0 or 1 catalog flag"))
 }
 
-fn parse_int_lossy(t: &Text) -> Int {
-    let bytes = t.as_bytes();
-    let mut i: Int = 0;
-    let n = bytes.len();
-    let mut neg = false;
-    if n > 0 && bytes[0] == (0x2D as Byte) { neg = true; i = 1; }
-    // 3-layer overflow defense — introspection input arrives from
-    // schema text / DDL fragments which can be hostile.
-    let mut acc: Int = 0;
-    let mut digit_count: Int = 0;
-    while i < n {
-        let b = bytes[i];
-        if b < (0x30 as Byte) || b > (0x39 as Byte) { break; }
-        if digit_count >= 19 || acc > 922_337_203_685_477_580 { return 0; }
-        acc = acc * 10 + ((b as Int) - 0x30);
-        if acc < 0 { return 0; }
-        digit_count = digit_count + 1;
-        i = i + 1;
-    }
-    if neg { 0 - acc } else { acc }
-}
-
-fn render_pragma(name: &Text, arg: &Text) -> Text {
+public(in core.database.sqlite.introspect) fn render_pragma(name: &Text, arg: &Text) -> Text {
     let mut out: Text = "PRAGMA ".clone();
     out.push_str(name);
     out.push_str(&"(\"".clone());

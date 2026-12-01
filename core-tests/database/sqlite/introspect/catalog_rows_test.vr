@@ -1,0 +1,72 @@
+module core.database.sqlite.introspect.tests.catalog_rows;
+
+mount core.base.result.Result;
+mount core.database.sqlite.connection.{SqliteValue, SvText, SvInt, SvNull};
+mount core.database.common.schema.{ColumnSnap, TableSnap, ForeignKeySnap};
+mount core.database.sqlite.introspect.{
+    version_from_row, table_names_from_rows, columns_from_rows, index_columns_from_rows,
+    foreign_keys_from_rows, render_pragma,
+};
+
+fn probe_version_and_table_names() -> Int {
+    match version_from_row([SvText("3.46.0")]) {
+        Result.Ok(version) if version == "3.46.0" => {},
+        _ => { return 2; }
+    }
+    if !version_from_row([]).is_err() || !version_from_row([SvNull]).is_err()
+        || !version_from_row([SvText("")]).is_err() { return 3; }
+    let empty: List<Text> = table_names_from_rows([]).unwrap();
+    if !empty.is_empty() { return 4; }
+    if !table_names_from_rows([[SvNull]]).is_err() || !table_names_from_rows([[]]).is_err() { return 5; }
+    let names: List<Text> = table_names_from_rows([[SvText("")], [SvText("a\"b")]]).unwrap();
+    if names.len() != 2 || names[0] != "" || names[1] != "a\"b" { return 6; }
+    if render_pragma("table_info", &names[1]) != "PRAGMA table_info(\"a\"\"b\")" { return 7; }
+    1
+}
+
+fn probe_column_metadata() -> Int {
+    let rows: List<List<SqliteValue>> = [
+        [SvInt(0), SvText("id"), SvText("INTEGER"), SvInt(0), SvNull, SvInt(1)],
+        [SvInt(1), SvText("label"), SvText("TEXT"), SvInt(1), SvText("'q'"), SvInt(0)],
+    ];
+    let columns: List<ColumnSnap> = columns_from_rows(rows).unwrap();
+    let table = TableSnap.from_catalog("main", "items", columns, [], []);
+    if table.column("id").is_none() || table.column("label").is_none()
+        || table.column("missing").is_some() { return 2; }
+    if !columns_from_rows([[SvInt(0)]]).is_err() { return 3; }
+    if !columns_from_rows([[SvInt(0), SvText("x"), SvText(""), SvText("1"), SvNull, SvInt(0)]]).is_err() { return 4; }
+    if !columns_from_rows([[SvInt(0), SvText("x"), SvText(""), SvInt(2), SvNull, SvInt(0)]]).is_err() { return 5; }
+    1
+}
+
+fn probe_index_columns() -> Int {
+    let names: List<Text> = index_columns_from_rows([
+        [SvInt(0), SvInt(2), SvText("second")], [SvInt(1), SvInt(0), SvText("first")],
+    ]).unwrap();
+    if names.len() != 2 || names[0] != "second" || names[1] != "first" { return 2; }
+    if !index_columns_from_rows([[SvInt(0), SvInt(-2), SvNull]]).is_err() { return 3; }
+    if !index_columns_from_rows([[SvInt(1), SvInt(0), SvText("first")]]).is_err() { return 4; }
+    1
+}
+
+fn probe_foreign_key_columns() -> Int {
+    let rows: List<List<SqliteValue>> = [
+        [SvInt(0), SvInt(0), SvText("p"), SvText("x"), SvText("b"), SvText("CASCADE"), SvText("SET NULL"), SvText("NONE")],
+        [SvInt(0), SvInt(1), SvText("p"), SvText("y"), SvText("a"), SvText("CASCADE"), SvText("SET NULL"), SvText("NONE")],
+    ];
+    let keys: List<ForeignKeySnap> = foreign_keys_from_rows(rows).unwrap();
+    if keys.len() != 1 { return 2; }
+    if !foreign_keys_from_rows([[SvInt(2), SvInt(1), SvText("p"), SvText("z"), SvText("a"), SvText("NO ACTION"), SvText("RESTRICT"), SvText("NONE")]]).is_err() { return 3; }
+    if !foreign_keys_from_rows([[SvInt(0), SvInt(0), SvText("p"), SvText("z"), SvNull, SvText("CASCADE"), SvText("RESTRICT"), SvText("NONE")]]).is_err() { return 4; }
+    1
+}
+
+@test
+fn test_catalog_rows_preserve_storage_classes_and_composite_positions() {
+    assert_eq(probe_version_and_table_names(), 1);
+    assert_eq(probe_column_metadata(), 1);
+    assert_eq(probe_index_columns(), 1);
+    assert_eq(probe_foreign_key_columns(), 1);
+}
+
+fn main() {}
