@@ -1,0 +1,26 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+module token_backing_transfer;
+mount core.meta.token.{TokenStream, Delimiter};
+mount core.intrinsics.memory.slice_as_ptr;
+mount core.base.memory.replace;
+
+fn probe_transfer() -> Int {
+    let mut source = TokenStream.ident("alive").wrap(Delimiter.Bracket);
+    let initial = slice_as_ptr(source.trees().as_slice()) as USize;
+    let again = slice_as_ptr(source.trees().as_slice()) as USize;
+    let copy = source.clone();
+    let copied = slice_as_ptr(copy.trees().as_slice()) as USize;
+    let moved = replace(&mut source, TokenStream.empty()).into_trees();
+    let transferred = slice_as_ptr(moved.as_slice()) as USize;
+    if initial == 0 { return 2; }
+    if again != initial { return 3; }
+    if initial == copied { return 4; }
+    if transferred != initial { return 5; }
+    if copy.flatten()[0].as_ident().unwrap_or("") != "alive" || moved.len() != 1 { return 6; }
+    1
+}
+
+fn main() -> Int { if probe_transfer() == 1 { 0 } else { 1 } }
