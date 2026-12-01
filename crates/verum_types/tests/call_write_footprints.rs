@@ -2400,3 +2400,33 @@ fn a_static_protocol_result_retains_loans_from_all_shared_inputs() {
         }
     }
 }
+
+#[test]
+fn an_owned_arithmetic_result_preserves_loans_from_either_nominal_operand() {
+    let protocol = declaration(include_str!("../../../core/base/protocols.vr"), "Mul");
+    let declarations = r#"
+        mount core.base.protocols.Mul;
+        type BorrowedNumber is { number:&Int };
+        implement Mul for BorrowedNumber {
+            type Output=BorrowedNumber;
+            fn mul(self, rhs:BorrowedNumber)->BorrowedNumber { rhs }
+        }
+        fn wrap(input:&Int)->BorrowedNumber { BorrowedNumber{number:input} }
+    "#;
+    for (expression, escaping) in [
+        ("wrap(arg)*wrap(arg)", false),
+        ("wrap(&local)*wrap(arg)", true),
+        ("wrap(arg)*wrap(&local)", true),
+        ("wrap(arg).mul(wrap(&local))", true),
+    ] {
+        let found = registered_errors([
+            ("core.base.protocols", protocol.into()),
+            ("consumer", format!("{declarations} fn value(arg:&Int)->BorrowedNumber {{let local=9;{expression}}}").into()),
+        ]);
+        if escaping {
+            assert!(found.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{expression}: {found:?}");
+        } else {
+            assert!(found.is_empty(), "{expression}: {found:?}");
+        }
+    }
+}

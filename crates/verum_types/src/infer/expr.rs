@@ -4170,8 +4170,8 @@ impl TypeChecker {
                         let origins = left_origins.and_then(|left| self.arithmetic_result_origins(
                             op, right, &left_ty, &right_ty, &result_ty, left, span,
                         ));
-                        let complete = origins.is_some();
-                        self.record_owned_value_origins(span, origins, complete);
+                        let complete = origins.as_ref().is_some_and(|operand| operand.complete);
+                        self.record_owned_value_origins(span, origins.map(|operand| operand.origins), complete);
                     }
                     if self.source_type_registration.checking_callable_evidence && !span.is_empty() {
                         // The body query needs the operands at the operation.
