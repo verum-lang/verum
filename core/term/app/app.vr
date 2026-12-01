@@ -29,16 +29,14 @@ module core.term.app.app;
 
 mount core.time.{Duration, Instant};
 mount core.io.IoResult;
-mount core.base.memory.Heap;
+mount core.base.memory.{Heap, replace};
+mount core.collections.deque.Deque;
+mount core.async.future.Future;
+mount core.async.stream.Stream;
+mount core.async.poll.Poll;
+mount core.async.waker.noop_context;
 
-mount core.async.{
-    channel, Sender, Receiver, TryRecvError,
-    CancellationToken, CancellationTokenSource,
-    spawn_detached, sleep, block_on,
-    Stream, StreamExt,
-};
-
-mount super.super.event.{Event, KeyEvent, KeyCode, Modifiers, EventStream};
+mount super.super.event.{Event, EventStream};
 mount super.super.render.frame.{Terminal, Frame};
 mount super.command.Command;
 mount super.subscription.Subscription;
@@ -106,7 +104,7 @@ public type Model is protocol {
 /// This is the recommended entry point for `main` functions. If you need to
 /// integrate with other futures, use `run_async` instead.
 public fn run<M: Model>(model: M) -> IoResult<()> {
-    block_on(run_async(model))
+    run_async(model)
 }
 
 /// Async entry point. Returns a future that drives the Elm loop.
@@ -114,266 +112,208 @@ public fn run<M: Model>(model: M) -> IoResult<()> {
 
 /// Compose with user futures via `select`, `join`, or structured concurrency.
 public async fn run_async<M: Model>(mut model: M) -> IoResult<()> {
-    // ----- terminal init ----------------------------------------------------
     let mut terminal = Terminal.new()?;
     terminal.init()?;
+    let mut events = EventStream.stdin();
+    let mut active: Deque<AppPlan<M.Msg>> = Deque.new();
+    active.push_back(AppPlan.new(AppWork.Cmd(model.init())));
+    active.push_back(AppPlan.new(AppWork.Sub(model.subscriptions())));
+    let frame_budget = Duration.from_millis(16);
+    let mut quit = false;
+    let result: IoResult<()> = loop {
+        if let Result.Err(error) = terminal.begin_frame() { break Result.Err(error); }
+        model.view(terminal.frame_mut());
+        if let Result.Err(error) = terminal.present() { break Result.Err(error); }
 
-    // ----- async plumbing ---------------------------------------------------
-    // Unbounded MPSC channel — the application message bus. Receiver is owned
-    // by the main loop; Sender is cloned into every spawned command and
-    // subscription task.
-    let (tx, mut rx) = channel<M.Msg>();
-
-    // Cancellation token — cancelled when the loop exits (Quit, Ctrl+C, error).
-    // Every spawned task observes this and terminates cooperatively.
-    let cancel_src = CancellationTokenSource.new();
-    let cancel = cancel_src.token();
-
-    // ----- dispatch initial command -----------------------------------------
-    dispatch_command(&model.init(), &tx, &cancel);
-
-    // ----- spawn subscriptions ----------------------------------------------
-    // NOTE: subscriptions() is called once on startup. A future extension can
-    // diff the subscription set each frame (like Elm's subscription diff) to
-    // add/remove live subscriptions in response to model state.
-    dispatch_subscription(&model.subscriptions(), &tx, &cancel);
-
-    // ----- main loop --------------------------------------------------------
-    let mut events = EventStream.new(terminal.backend_mut());
-    let frame_budget = Duration.from_millis(16);  // ~60 FPS cap
-    let mut should_quit = false;
-
-    let loop_result: IoResult<()> = loop {
-        // --- render ---------------------------------------------------------
-        match terminal.draw(|frame| model.view(frame)) {
-            Result.Ok(_) => {}
-            Result.Err(e) => { break Result.Err(e); }
-        }
-
-        // --- drain async-produced messages (non-blocking, capped per tick) --
-        // Cap prevents message floods from starving rendering.
-        let mut drained = 0;
-        let drain_cap = 64;
-        while drained < drain_cap {
-            match rx.try_recv() {
-                Result.Ok(msg) => {
-                    let cmd = model.update(msg);
-                    match cmd {
-                        Command.Quit => { should_quit = true; break; }
-                        other => { dispatch_command(&other, &tx, &cancel); }
-                    }
-                    drained = drained + 1;
-                }
-                Result.Err(_) => break,
+        let now = Instant.now();
+        let mut messages: List<M.Msg> = List.new();
+        let mut pending = active.len();
+        while pending > 0 {
+            if let Maybe.Some(mut plan) = active.pop_front() {
+                if plan.step(now, &mut messages) { quit = true; break; }
+                if !plan.complete { active.push_back(plan); }
             }
+            pending = pending - 1;
         }
-        if should_quit { break Result.Ok(()); }
+        if quit { break Result.Ok(()); }
+        messages.reverse();
+        while let Maybe.Some(msg) = messages.pop() {
+            let command = model.update(msg);
+            if command is Command.Quit { quit = true; break; }
+            active.push_back(AppPlan.new(AppWork.Cmd(command)));
+        }
+        if quit { break Result.Ok(()); }
 
-        // --- poll a single terminal event with frame budget -----------------
-        match events.poll(frame_budget) {
-            Maybe.Some(event) => {
-                // Global hotkey: Ctrl+C always quits.
-                match &event {
-                    Event.Key(ke) => {
-                        if ke.is_ctrl_c() { break Result.Ok(()); }
-                    }
-                    _ => {}
+        match events.poll_result(frame_budget) {
+            Result.Err(error) => break Result.Err(error),
+            Result.Ok(Maybe.None) => {},
+            Result.Ok(Maybe.Some(event)) => {
+                if let Event.Key(key) = &event {
+                    if key.is_ctrl_c() { break Result.Ok(()); }
                 }
-
-                // User-defined event → Msg mapping.
-                match model.handle_event(event) {
-                    Maybe.Some(msg) => {
-                        let cmd = model.update(msg);
-                        match cmd {
-                            Command.Quit => { break Result.Ok(()); }
-                            other => { dispatch_command(&other, &tx, &cancel); }
-                        }
-                    }
-                    Maybe.None => {}
+                if let Maybe.Some(msg) = model.handle_event(event) {
+                    let command = model.update(msg);
+                    if command is Command.Quit { break Result.Ok(()); }
+                    active.push_back(AppPlan.new(AppWork.Cmd(command)));
                 }
-            }
-            Maybe.None => { /* timeout: re-render for animation */ }
+            },
         }
     };
-
-    // ----- cleanup ----------------------------------------------------------
-    cancel_src.cancel();     // tear down subscriptions and async commands
-    model.on_quit();         // user-defined cleanup
-    terminal.restore()?;     // restore terminal state (always)
-
-    loop_result
+    model.on_quit();
+    let restored = terminal.restore();
+    match result { Result.Err(error) => Result.Err(error), Result.Ok(_) => restored }
 }
 
-// =============================================================================
-// Command dispatch — interpret the Command description
-// =============================================================================
+// Each command or subscription owns one operation. A group wakes its parent
+// after its last child, and a sequence wakes one successor at a time.
+type AppWork<Msg> is
+    | Cmd(Command<Msg>)
+    | Sub(Subscription<Msg>)
+    | FutureWork(Heap<dyn Future<Output = Msg>>)
+    | StreamWork(Heap<dyn Stream<Item = Msg>>)
+    | Timer(Instant, Duration, fn() -> Msg, Bool)
+    | Clock(Instant, Duration, fn(Instant) -> Msg)
+    | Idle;
 
-/// Execute a command: synchronous side effects are run inline; async effects
-/// are spawned on the global runtime and pipe their results through `tx`.
-fn dispatch_command<Msg>(
-    cmd: &Command<Msg>,
-    tx: &Sender<Msg>,
-    cancel: &CancellationToken,
-) {
-    match cmd {
-        Command.Noop => {}
+type AppNode<Msg> is {
+    parent: Int,
+    successor: Int,
+    children: Int,
+    work: AppWork<Msg>,
+};
 
-        Command.Quit => {
-            // Deliver a Quit via the channel so the main loop observes it on
-            // the next drain. Implemented by cancelling and dropping the sender;
-            // a cleaner approach would be to reserve a special Msg value, but
-            // that would require Msg: From<QuitMarker>. For now, the main loop
-            // handles Command.Quit returned from `update` directly.
-            cancel.cancel();
+type AppPlan<Msg> is {
+    nodes: List<AppNode<Msg>>,
+    ready: Deque<Int>,
+    complete: Bool,
+};
+
+implement<Msg> AppPlan<Msg> {
+    fn new(work: AppWork<Msg>) -> AppPlan<Msg> {
+        let mut plan = AppPlan { nodes: List.new(), ready: Deque.new(), complete: false };
+        plan.add(-1, -1, work);
+        plan
+    }
+
+    fn add(&mut self, parent: Int, previous: Int, work: AppWork<Msg>) -> Int {
+        let id = self.nodes.len();
+        self.nodes.push(AppNode { parent: parent, successor: -1, children: 0, work: work });
+        if parent >= 0 { self.nodes[parent].children = self.nodes[parent].children + 1; }
+        if previous >= 0 {
+            self.nodes[previous].successor = id;
+        } else {
+            self.ready.push_back(id);
         }
+        id
+    }
 
-        Command.Perform(f) => {
-            // Synchronous — execute now, send result.
-            let msg = f();
-            let _ = tx.try_send(msg);
-        }
-
-        Command.Async(fut) => {
-            // Fire-and-forget: spawn on the runtime, pipe result through tx.
-            let tx2 = tx.clone();
-            let tok = cancel.clone();
-            let boxed = fut.clone();
-            spawn_detached(async {
-                if tok.is_cancelled() { return; }
-                let msg = boxed.await;
-                if !tok.is_cancelled() {
-                    let _ = tx2.try_send(msg);
-                }
-            });
-        }
-
-        Command.Batch(cmds) => {
-            // Parallel fan-out — each child dispatched independently.
-            for c in cmds {
-                dispatch_command(c, tx, cancel);
-            }
-        }
-
-        Command.Sequence(cmds) => {
-            // Sequential fan-in — spawn one task that chains them.
-            let tx2 = tx.clone();
-            let tok = cancel.clone();
-            let cmds2 = cmds.clone();
-            spawn_detached(async {
-                for c in &cmds2 {
-                    if tok.is_cancelled() { return; }
-                    match c {
-                        Command.Perform(f) => {
-                            let _ = tx2.try_send(f());
-                        }
-                        Command.Async(fut) => {
-                            let msg = fut.clone().await;
-                            if tok.is_cancelled() { return; }
-                            let _ = tx2.try_send(msg);
-                        }
-                        Command.Tick(d, f) => {
-                            sleep(*d).await;
-                            if tok.is_cancelled() { return; }
-                            let _ = tx2.try_send((*f)());
-                        }
-                        _ => { /* nested Batch/Sequence/Quit: no-op here */ }
-                    }
-                }
-            });
-        }
-
-        Command.Tick(delay, f) => {
-            let tx2 = tx.clone();
-            let tok = cancel.clone();
-            let d = *delay;
-            let f2 = *f;
-            spawn_detached(async {
-                sleep(d).await;
-                if !tok.is_cancelled() {
-                    let _ = tx2.try_send(f2());
-                }
-            });
+    fn finish(&mut self, mut id: Int) {
+        loop {
+            let next = self.nodes[id].successor;
+            if next >= 0 { self.ready.push_back(next); }
+            let parent = self.nodes[id].parent;
+            if parent < 0 { self.complete = true; return; }
+            self.nodes[parent].children = self.nodes[parent].children - 1;
+            if self.nodes[parent].children > 0 { return; }
+            id = parent;
         }
     }
-}
 
-// =============================================================================
-// Subscription dispatch
-// =============================================================================
-
-/// Spawn detached tasks for a subscription tree. All tasks observe `cancel`
-/// and terminate when it is cancelled.
-fn dispatch_subscription<Msg>(
-    sub: &Subscription<Msg>,
-    tx: &Sender<Msg>,
-    cancel: &CancellationToken,
-) {
-    match sub {
-        Subscription.None => {}
-
-        Subscription.Interval(period, f) => {
-            let tx2 = tx.clone();
-            let tok = cancel.clone();
-            let p = *period;
-            let f2 = *f;
-            spawn_detached(async {
-                while !tok.is_cancelled() {
-                    sleep(p).await;
-                    if tok.is_cancelled() { return; }
-                    let _ = tx2.try_send(f2());
-                }
-            });
+    fn commands(&mut self, id: Int, mut children: List<Command<Msg>>, sequential: Bool) {
+        if children.is_empty() { self.finish(id); return; }
+        children.reverse();
+        let mut previous = -1;
+        while let Maybe.Some(child) = children.pop() {
+            let added = self.add(id, previous, AppWork.Cmd(child));
+            if sequential { previous = added; }
         }
+    }
 
-        Subscription.Every(period, f) => {
-            let tx2 = tx.clone();
-            let tok = cancel.clone();
-            let p = *period;
-            let f2 = *f;
-            spawn_detached(async {
-                while !tok.is_cancelled() {
-                    sleep(p).await;
-                    if tok.is_cancelled() { return; }
-                    let now = Instant.now();
-                    let _ = tx2.try_send(f2(now));
-                }
-            });
-        }
-
-        Subscription.Once(delay, f) => {
-            let tx2 = tx.clone();
-            let tok = cancel.clone();
-            let d = *delay;
-            let f2 = *f;
-            spawn_detached(async {
-                sleep(d).await;
-                if !tok.is_cancelled() {
-                    let _ = tx2.try_send(f2());
-                }
-            });
-        }
-
-        Subscription.StreamSub(stream) => {
-            let tx2 = tx.clone();
-            let tok = cancel.clone();
-            let mut s = stream.clone();
-            spawn_detached(async {
-                while !tok.is_cancelled() {
-                    match s.next().await {
-                        Maybe.Some(msg) => {
-                            if tok.is_cancelled() { return; }
-                            let _ = tx2.try_send(msg);
-                        }
-                        Maybe.None => return,
+    fn step(&mut self, now: Instant, messages: &mut List<Msg>) -> Bool {
+        let mut parked: List<Int> = List.new();
+        let mut cx = noop_context();
+        let mut count = 0;
+        while count < 64 {
+            let id = match self.ready.pop_front() {
+                Maybe.Some(id) => id,
+                Maybe.None => break,
+            };
+            count = count + 1;
+            let work = replace(&mut self.nodes[id].work, AppWork.Idle);
+            match work {
+                AppWork.Cmd(command) => match command {
+                    Command.Noop => self.finish(id),
+                    Command.Quit => return true,
+                    Command.Perform(f) => { messages.push(f()); self.finish(id); },
+                    Command.Async(future) => {
+                        self.nodes[id].work = AppWork.FutureWork(future);
+                        self.ready.push_back(id);
+                    },
+                    Command.Tick(delay, f) => {
+                        self.nodes[id].work = AppWork.Timer(now, delay, f, false);
+                        self.ready.push_back(id);
+                    },
+                    Command.Sequence(children) => self.commands(id, children, true),
+                    Command.Batch(children) => self.commands(id, children, false),
+                },
+                AppWork.Sub(subscription) => match subscription {
+                    Subscription.None => self.finish(id),
+                    Subscription.Once(delay, f) => {
+                        self.nodes[id].work = AppWork.Timer(now, delay, f, false);
+                        self.ready.push_back(id);
+                    },
+                    Subscription.Interval(period, f) => {
+                        self.nodes[id].work = AppWork.Timer(now, period, f, true);
+                        self.ready.push_back(id);
+                    },
+                    Subscription.Every(period, f) => {
+                        self.nodes[id].work = AppWork.Clock(now, period, f);
+                        self.ready.push_back(id);
+                    },
+                    Subscription.StreamSub(stream) => {
+                        self.nodes[id].work = AppWork.StreamWork(stream);
+                        self.ready.push_back(id);
+                    },
+                    Subscription.Batch(mut children) => {
+                        if children.is_empty() { self.finish(id); }
+                        children.reverse();
+                        while let Maybe.Some(child) = children.pop() { self.add(id, -1, AppWork.Sub(child)); }
+                    },
+                },
+                AppWork.FutureWork(mut future) => match future.as_mut().poll(&mut cx) {
+                    Poll.Ready(msg) => { messages.push(msg); self.finish(id); },
+                    Poll.Pending => { self.nodes[id].work = AppWork.FutureWork(future); parked.push(id); },
+                },
+                AppWork.StreamWork(mut stream) => {
+                    match stream.as_mut().poll_next(&mut cx) {
+                        Poll.Ready(Maybe.None) => { self.finish(id); continue; },
+                        Poll.Ready(Maybe.Some(msg)) => messages.push(msg),
+                        Poll.Pending => {},
                     }
-                }
-            });
-        }
-
-        Subscription.Batch(subs) => {
-            for s in subs {
-                dispatch_subscription(s, tx, cancel);
+                    self.nodes[id].work = AppWork.StreamWork(stream);
+                    parked.push(id);
+                },
+                AppWork.Timer(started, delay, f, repeat) => {
+                    let elapsed = now.duration_since(started).unwrap_or(Duration.zero());
+                    if elapsed >= delay {
+                        messages.push(f());
+                        if !repeat { self.finish(id); continue; }
+                        self.nodes[id].work = AppWork.Timer(now, delay, f, repeat);
+                    } else { self.nodes[id].work = AppWork.Timer(started, delay, f, repeat); }
+                    parked.push(id);
+                },
+                AppWork.Clock(started, period, f) => {
+                    let elapsed = now.duration_since(started).unwrap_or(Duration.zero());
+                    if elapsed >= period {
+                        messages.push(f(now));
+                        self.nodes[id].work = AppWork.Clock(now, period, f);
+                    } else { self.nodes[id].work = AppWork.Clock(started, period, f); }
+                    parked.push(id);
+                },
+                AppWork.Idle => {},
             }
         }
+        for id in parked { self.ready.push_back(id); }
+        false
     }
 }
