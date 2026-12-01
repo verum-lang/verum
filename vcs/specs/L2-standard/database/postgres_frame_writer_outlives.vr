@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E312
+// @tags: database, postgres, ownership
+module postgres_frame_writer_outlives;
+mount core.database.common.types.WireBuf;
+mount core.database.postgres.wire.frame.frame;
+
+fn retain(slot: &mut Maybe<&WireBuf>) {
+    let _ = frame(90 as Byte, |out: &mut WireBuf| {
+        *slot = Maybe.Some(out);
+    });
+}

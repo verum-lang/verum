@@ -1,4 +1,5 @@
-mount core.database.postgres.wire.frame.try_parse_tagged;
+mount core.database.common.types.WireBuf;
+mount core.database.postgres.wire.frame.{frame, frame_untagged, frame_payload, try_parse_tagged};
 
 @test
 fn consumes_one_complete_frame_and_preserves_the_following_bytes() {
@@ -25,4 +26,30 @@ fn consumes_one_complete_frame_and_preserves_the_following_bytes() {
 
     let invalid: List<Byte> = [90, 0, 0, 0, 3];
     assert(try_parse_tagged(invalid.as_slice()) is Result.Err(_));
+}
+
+@test
+fn a_borrowed_writer_runs_once_with_the_empty_payload() {
+    let mut calls = 0;
+    let tagged: List<Byte> = {
+        let counter = &mut calls;
+        frame(90 as Byte, |out: &mut WireBuf| {
+            *counter = *counter + out.len() + 1;
+        })
+    };
+    assert(calls == 1);
+    assert_eq(tagged.len(), 5);
+    assert_eq(tagged[0], 90_u8);
+    assert_eq(tagged[4], 4_u8);
+    let startup: List<Byte> = frame_untagged(|_out: &mut WireBuf| {});
+    assert_eq(startup.len(), 4);
+    assert_eq(startup[0], 0_u8);
+    assert_eq(startup[3], 4_u8);
+
+    let mut data = WireBuf.new();
+    data.put_i32_be(0x01234567);
+    let message = frame_payload(90 as Byte, data.as_bytes());
+    let expected: List<Byte> = [90, 0, 0, 0, 8, 1, 35, 69, 103];
+    assert_eq(message.len(), expected.len());
+    for i in 0..expected.len() { assert(message[i] == expected[i]); }
 }
