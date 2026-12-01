@@ -1,0 +1,45 @@
+// @test: typecheck-pass
+// @level: L2
+// @tier: 0
+// @tags: math, rag, ownership
+module rag_owned_ingestion;
+mount core.math.rag.{Document, OwningVectorStore, RAGPipeline, VectorStore};
+mount core.math.nn.Module;
+mount core.math.tensor.DynTensor;
+mount core.math.agent.ChatMessage;
+mount core.encoding.value.Value;
+
+type LastDocument is { latest: Maybe<Document> };
+fn includes(ids: &[Text], wanted: &Text) -> Bool {
+    for id in ids { if *id == *wanted { return true; } }
+    false
+}
+
+implement VectorStore for LastDocument {
+    fn add(&mut self, docs: &[Document]) {
+        for doc in docs { self.latest = Maybe.Some((*doc).clone()); }
+    }
+    fn count(&self) -> USize { if self.latest.is_some() { 1 } else { 0 } }
+    fn search(&self, query: &DynTensor<Float>, k: USize) -> List<(Document, Float)> { [] }
+    fn delete(&mut self, ids: &[Text]) {
+        let remove = match &self.latest {
+            Maybe.Some(doc) => includes(ids, &doc.id),
+            Maybe.None => false,
+        };
+        if remove { self.latest = Maybe.None; }
+    }
+}
+
+implement OwningVectorStore for LastDocument {
+    fn insert_document(&mut self, doc: Document) { self.latest = Maybe.Some(doc); }
+}
+
+fn accept_fresh<S: OwningVectorStore>(store: &mut S) {
+    store.insert_document(Document.new("entry", "birch"));
+}
+fn ingest<E, G>(pipeline: &mut RAGPipeline<E, G, LastDocument>, text: &Text, fields: Map<Text, Value>, texts: &[Text], attributes: &[Map<Text, Value>])
+where E: Module<Text, DynTensor<Float>>, G: Module<List<ChatMessage>, Text>
+{
+    pipeline.add_document(text, fields);
+    pipeline.add_documents(texts, attributes);
+}

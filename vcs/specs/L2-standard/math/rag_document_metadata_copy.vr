@@ -1,0 +1,38 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, rag, metadata
+module rag_document_copy;
+mount core.math.rag.Document;
+mount core.encoding.value.Value;
+
+fn page() -> Document {
+    let mut fields: Map<Text, Value> = Map.new();
+    fields.insert("region", Value.text("north"));
+    fields.insert("page", Value.int_(4));
+    Document.with_metadata("a", "birch", fields)
+}
+fn revise(original: &Document) -> Document {
+    let mut copy = original.clone();
+    copy.add_metadata("region", Value.text("south"));
+    copy.add_metadata("extra", Value.bool_(true));
+    copy
+}
+static ORIGINAL: Document = page();
+static REVISED: Document = revise(&ORIGINAL);
+fn has(doc: &Document, name: &Text, size: Int) -> Bool {
+    if doc.id != "a" || doc.content != "birch" || doc.metadata.len() != size { return false; }
+    match (doc.metadata.get("region"), doc.metadata.get("page")) {
+        (Maybe.Some(Value.VText(region)), Maybe.Some(Value.VInt(page))) => region == *name && page == 4,
+        _ => false,
+    }
+}
+fn probe_metadata() -> Int {
+    if !has(&ORIGINAL, &"north", 2) || !has(&REVISED, &"south", 3) { return 14; }
+    match (ORIGINAL.metadata.get("extra"), REVISED.metadata.get("extra")) {
+        (Maybe.None, Maybe.Some(Value.VBool(true))) => 1,
+        _ => 15,
+    }
+}
+fn main() -> Int { if probe_metadata() == 1 { 0 } else { 1 } }

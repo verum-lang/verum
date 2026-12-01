@@ -30,6 +30,7 @@ mount core.collections.heap.{BinaryHeap, Reverse};
 mount core.math.nn.Module;
 mount core.math.agent.ChatMessage;
 mount core.encoding.value.Value;
+mount core.base.memory.replace;
 mount core.base.protocols.{Clone, Eq, Ord, PartialEq};
 mount core.base.ordering.Ordering;
 
@@ -104,9 +105,9 @@ fn copy_metadata(source: &Map<Text, Value>) -> Map<Text, Value> {
     let mut metadata: Map<Text, Value> = Map.with_capacity(source.len());
     let mut entries = source.iter();
     loop {
-        let pair: Maybe<(Text, Value)> = entries.next();
+        let pair: Maybe<(&Text, &Value)> = entries.next();
         match pair {
-            Maybe.Some((key, value)) => { metadata.insert(key, value); },
+            Maybe.Some((key, value)) => { metadata.insert(key.clone(), *value); },
             Maybe.None => break,
         }
     }
@@ -137,7 +138,7 @@ implement Clone for Document {
 // Vector stores index document embeddings and provide efficient
 // nearest neighbor search.
 public type VectorStore is protocol {
-    // Add documents to the store
+    // Submit a batch borrowed from its caller.
     fn add(&mut self, docs: &[Document]);
 
     // Search for k nearest documents to query embedding
@@ -149,6 +150,12 @@ public type VectorStore is protocol {
 
     // Get total document count
     fn count(&self) -> USize;
+};
+
+/// Vector stores that can take ownership of a newly produced document.
+public type OwningVectorStore is protocol extends VectorStore {
+    /// Accept one document by value so its producer can release its local data.
+    fn insert_document(&mut self, doc: Document);
 };
 
 // =============================================================================
@@ -280,11 +287,11 @@ implement HNSWIndex {
     public fn add(&mut self, id: &Text, embedding: &DynTensor<Float>) -> USize {
         assert(embedding.numel() == self.dim, "embedding dimension mismatch");
 
-        let idx = self.nodes.len();
+        let idx = self.nodes.len() as USize;
         let level = self.random_level();
 
         // Create node
-        let mut connections = List.new();
+        let mut connections: List<List<USize>> = List.new();
         for _ in 0..=level {
             connections.push(List.new());
         }
@@ -381,12 +388,14 @@ implement HNSWIndex {
             let neighbors = self.search_level(
                 &self.nodes[new_idx].embedding, current, level, self.config.ef_construction,
             );
-            let m = if level == 0 { self.config.m * 2 } else { self.config.m };
-            for (neighbor_idx, _) in neighbors.iter().take(m) {
-                self.nodes[new_idx].connections[level].push(*neighbor_idx);
-                self.nodes[*neighbor_idx].connections[level].push(new_idx);
-                if self.nodes[*neighbor_idx].connections[level].len() > m {
-                    self.prune_connections(*neighbor_idx, level, m);
+            let m = if level == 0 { self.config.m.saturating_mul(2) } else { self.config.m };
+            let limit = m.min(neighbors.len() as USize);
+            for position in 0..limit {
+                let neighbor_idx: USize = neighbors[position].0;
+                self.nodes[new_idx].connections[level].push(neighbor_idx);
+                self.nodes[neighbor_idx].connections[level].push(new_idx);
+                if self.nodes[neighbor_idx].connections[level].len() as USize > m {
+                    self.prune_connections(neighbor_idx, level, m);
                 }
             }
             if level == 0 { break; }
@@ -402,7 +411,9 @@ implement HNSWIndex {
         loop {
             let mut improved = false;
 
-            for &neighbor in &self.nodes[current].connections[level] {
+            let neighbors: &List<USize> = &self.nodes[current].connections[level];
+            for position in 0..neighbors.len() {
+                let neighbor: USize = neighbors[position];
                 let dist = euclidean_distance(query, &self.nodes[neighbor].embedding);
                 if dist < current_dist {
                     current = neighbor;
@@ -427,7 +438,7 @@ implement HNSWIndex {
         ef: USize,
     ) -> List<(USize, Float)> {
         if ef == 0 { return List.new(); }
-        let mut visited = Set.new();
+        let mut visited: Set<USize> = Set.new();
         let mut candidates: BinaryHeap<Reverse<HNSWNeighbor>> = BinaryHeap.new();
         let mut results: BinaryHeap<HNSWNeighbor> = BinaryHeap.new();
 
@@ -441,7 +452,9 @@ implement HNSWIndex {
             if results.len() >= ef && nearest.distance > results.peek().unwrap().distance {
                 break;
             }
-            for &idx in &self.nodes[nearest.idx].connections[level] {
+            let neighbors: &List<USize> = &self.nodes[nearest.idx].connections[level];
+            for position in 0..neighbors.len() {
+                let idx: USize = neighbors[position];
                 if visited.contains(&idx) { continue; }
                 visited.insert(idx);
                 let next = HNSWNeighbor { idx, distance: euclidean_distance(query, &self.nodes[idx].embedding) };
@@ -455,7 +468,9 @@ implement HNSWIndex {
 
     fn prune_connections(&mut self, node_idx: USize, level: USize, max_m: USize) {
         let mut best: BinaryHeap<HNSWNeighbor> = BinaryHeap.new();
-        for &idx in &self.nodes[node_idx].connections[level] {
+        let count = self.nodes[node_idx].connections[level].len();
+        for position in 0..count {
+            let idx: USize = self.nodes[node_idx].connections[level][position];
             let distance = euclidean_distance(&self.nodes[node_idx].embedding, &self.nodes[idx].embedding);
             retain_nearest(&mut best, HNSWNeighbor { idx, distance }, max_m);
         }
@@ -498,9 +513,8 @@ implement HNSWVectorStore {
 implement VectorStore for HNSWVectorStore {
     fn add(&mut self, docs: &[Document]) {
         for doc in docs {
-            if let Maybe.Some(embedding) = &doc.embedding {
-                self.index.add(&doc.id, embedding);
-                self.documents.insert(doc.id.clone(), (*doc).clone());
+            if doc.has_embedding() {
+                self.insert_document((*doc).clone());
             }
         }
     }
@@ -525,6 +539,15 @@ implement VectorStore for HNSWVectorStore {
 
     fn count(&self) -> USize {
         self.documents.len()
+    }
+}
+
+implement OwningVectorStore for HNSWVectorStore {
+    fn insert_document(&mut self, doc: Document) {
+        if let Maybe.Some(embedding) = &doc.embedding {
+            self.index.add(&doc.id, embedding);
+            self.documents.insert(doc.id.clone(), doc);
+        }
     }
 }
 
@@ -661,6 +684,8 @@ public type RAGPipeline<E, G, V> is {
     chunker: TextChunker,
     // Number of documents to retrieve
     retrieval_k: USize,
+    // Source numbers count submitted texts across single and batched calls.
+    next_source: USize,
     // System prompt template
     system_prompt: Text,
 };
@@ -679,6 +704,7 @@ where
             vector_store,
             chunker: TextChunker.new(512, 50),
             retrieval_k: 5,
+            next_source: 0,
             system_prompt: "You are a helpful assistant. Use the following context to answer questions. If the context doesn't contain relevant information, say so.".to_text(),
         }
     }
@@ -702,26 +728,41 @@ where
     }
 
     // Add documents to knowledge base
-    public fn add_documents(&mut self, texts: &[Text], metadata: &[Map<Text, Value>]) {
-        let mut documents: List<Document> = List.new();
+    public fn add_documents(&mut self, texts: &[Text], metadata: &[Map<Text, Value>])
+    where V: OwningVectorStore
+    {
         for i in 0..texts.len().min(metadata.len()) {
-            let chunks = self.chunker.chunk(&texts[i]);
-            for (j, chunk) in chunks.into_iter().enumerate() {
-                let embedding = self.embedder.forward(chunk.clone());
-                documents.push(Document {
-                    id: f"doc_{i}_chunk_{j}",
-                    content: chunk,
-                    metadata: copy_metadata(&metadata[i]),
-                    embedding: Maybe.Some(embedding),
-                });
-            }
+            self.index_chunks(self.chunker.chunk(&texts[i]), copy_metadata(&metadata[i]));
         }
-        self.vector_store.add(documents.as_slice());
     }
 
     // Add single document
-    public fn add_document(&mut self, text: &Text, metadata: Map<Text, Value>) {
-        self.add_documents(&[text.clone()], &[metadata]);
+    public fn add_document(&mut self, text: &Text, metadata: Map<Text, Value>)
+    where V: OwningVectorStore
+    {
+        self.index_chunks(self.chunker.chunk(text), metadata);
+    }
+
+    fn index_chunks(&mut self, chunks: List<Text>, mut metadata: Map<Text, Value>)
+    where V: OwningVectorStore
+    {
+        let source = self.next_source;
+        assert(source < ~(0 as USize), "RAG source identifiers exhausted");
+        self.next_source = source + 1;
+        let total = chunks.len();
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let fields = if index + 1 == total {
+                replace(&mut metadata, Map.new())
+            } else {
+                copy_metadata(&metadata)
+            };
+            self.vector_store.insert_document(Document {
+                id: f"doc_{source}_chunk_{index}",
+                embedding: Maybe.Some(self.embedder.forward(chunk.clone())),
+                content: chunk,
+                metadata: fields,
+            });
+        }
     }
 
     // Query with retrieval augmentation
@@ -1030,10 +1071,12 @@ implement<D: VectorStore, S: SparseIndex> HybridRetriever<D, S> {
     }
 
     // Add document to both indices
-    public fn add(&mut self, doc: &Document) {
+    public fn add(&mut self, doc: &Document)
+    where D: OwningVectorStore
+    {
         // Add to dense store (requires embedding)
         if doc.embedding.is_some() {
-            self.dense_store.add(&[(*doc).clone()]);
+            self.dense_store.insert_document((*doc).clone());
         }
 
         // Add to sparse index

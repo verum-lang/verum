@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: math, rag, ownership
+module rag_escaping_store;
+mount core.math.rag.{VectorStore, Document};
+mount core.math.tensor.DynTensor;
+type Holding is { items: &[Document] };
+implement VectorStore for Holding {
+    fn add(&mut self, docs: &[Document]) { self.items = docs; }
+    fn count(&self) -> USize { self.items.len() }
+    fn search(&self, query: &DynTensor<Float>, k: USize) -> List<(Document, Float)> { [] }
+    fn delete(&mut self, ids: &[Text]) {}
+}
+fn escape(store: &mut Holding) {
+    let docs: List<Document> = [Document.new("a", "birch")];
+    store.add(docs.as_slice());
+}

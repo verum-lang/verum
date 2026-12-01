@@ -1,0 +1,50 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, rag, ownership, metadata
+module rag_catalog;
+mount core.math.rag.{VectorStore, Document};
+mount core.math.tensor.DynTensor;
+mount core.encoding.value.Value;
+
+fn page(id: Text, content: Text, region: Text) -> Document {
+    let mut fields: Map<Text, Value> = Map.new();
+    fields.insert("region", Value.text(region));
+    Document.with_metadata(id, content, fields)
+}
+static PAGES: [Document; 2] = [page("a", "birch", "north"), page("b", "elm", "south")];
+
+type Titles is { rows: Map<Text, Text> };
+implement VectorStore for Titles {
+    fn add(&mut self, docs: &[Document]) {
+        for doc in docs {
+            let region = match doc.metadata.get("region") {
+                Maybe.Some(Value.VText(name)) => name,
+                _ => panic("missing region"),
+            };
+            self.rows.insert(doc.id.clone(), f"{doc.content}/{region}");
+        }
+    }
+    fn count(&self) -> USize { self.rows.len() }
+    fn search(&self, query: &DynTensor<Float>, k: USize) -> List<(Document, Float)> { [] }
+    fn delete(&mut self, ids: &[Text]) {
+        for id in ids { self.rows.remove(id.clone()); }
+    }
+}
+fn submit<S: VectorStore>(store: &mut S, docs: &[Document]) { store.add(docs); }
+fn right_rows(store: &Titles) -> Bool {
+    store.count() == 2 && store.rows.get("a").unwrap_or("?") == "birch/north"
+        && store.rows.get("b").unwrap_or("?") == "elm/south"
+}
+fn probe_catalog() -> Int {
+    let mut first = Titles { rows: Map.new() };
+    submit(&mut first, &PAGES);
+    if !right_rows(&first) { return 11; }
+    first.delete(&["a"]);
+    if first.count() != 1 { return 12; }
+    let mut second = Titles { rows: Map.new() };
+    submit(&mut second, &PAGES);
+    if right_rows(&second) { 1 } else { 13 }
+}
+fn main() -> Int { if probe_catalog() == 1 { 0 } else { 1 } }
