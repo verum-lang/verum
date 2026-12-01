@@ -146,7 +146,7 @@ implement Attribute {
 
     /// Check if specific named argument exists
     public fn has_arg(&self, name: Text) -> Bool {
-        self.args.iter().any(|a| a.name == Maybe.Some(name))
+        self.get_named_arg(name).is_some()
     }
 
     // =========================================================================
@@ -166,17 +166,32 @@ implement Attribute {
 
     /// Get argument by name
     public fn get_named_arg(&self, name: Text) -> Maybe<&AttributeArg> {
-        self.args.iter().find(|a| a.name == Maybe.Some(name))
+        let mut i = 0;
+        while i < self.args.len() {
+            if self.args[i].has_name(&name) { return Maybe.Some(&self.args[i]); }
+            i += 1;
+        }
+        Maybe.None
     }
 
     /// Get all positional arguments (unnamed)
     public fn positional_args(&self) -> List<&AttributeArg> {
-        self.args.iter().filter(|a| a.name.is_none()).collect()
+        self.arguments_with_names(false)
     }
 
     /// Get all named arguments
     public fn named_args(&self) -> List<&AttributeArg> {
-        self.args.iter().filter(|a| a.name.is_some()).collect()
+        self.arguments_with_names(true)
+    }
+
+    fn arguments_with_names(&self, named: Bool) -> List<&AttributeArg> {
+        let mut args: List<&AttributeArg> = List.new();
+        let mut i = 0;
+        while i < self.args.len() {
+            if self.args[i].is_named() == named { args.push(&self.args[i]); }
+            i += 1;
+        }
+        args
     }
 
     // =========================================================================
@@ -211,16 +226,26 @@ implement Attribute {
             .collect()
     }
 
-    /// Parse attribute as key-value pairs
-    ///
+    /// Copy the named keys and borrow their values in source order.
+    public fn as_key_values(&self) -> List<(Text, &MetaAttributeValue)> {
+        let mut pairs: List<(Text, &MetaAttributeValue)> = List.new();
+        let mut i = 0;
+        while i < self.args.len() {
+            if let Maybe.Some(name) = &self.args[i].name {
+                pairs.push((name.clone(), &self.args[i].value));
+            }
+            i += 1;
+        }
+        pairs
+    }
 
-    /// For `@attr(key1 = "value1", key2 = 42)`
-    public fn as_key_values(&self) -> List<(Text, MetaAttributeValue)> {
-        self.args.iter()
-            .filter_map(|a| {
-                a.name.clone().map(|n| (n, a.value.clone()))
-            })
-            .collect()
+    /// Move the named arguments into owned key-value pairs in source order.
+    public fn into_key_values(self) -> List<(Text, MetaAttributeValue)> {
+        let mut pairs: List<(Text, MetaAttributeValue)> = List.new();
+        for arg in self.args {
+            if let Maybe.Some(name) = arg.name { pairs.push((name, arg.value)); }
+        }
+        pairs
     }
 
     // =========================================================================
@@ -259,7 +284,12 @@ implement Attribute {
 
     /// Check if attribute is compiler-known
     public fn is_builtin(&self) -> Bool {
-        BUILTIN_ATTRIBUTES.contains(&self.name.as_str())
+        let mut i = 0;
+        while i < BUILTIN_ATTRIBUTES.len() {
+            if self.name == BUILTIN_ATTRIBUTES[i] { return true; }
+            i += 1;
+        }
+        false
     }
 }
 
@@ -502,28 +532,22 @@ implement CfgPredicate {
                 if let Maybe.Some(first) = args.first() {
                     if let Maybe.Some(name) = first.value.as_ident() {
                         match name.as_str() {
-                            "all" => {
-                                let preds = args.iter()
-                                    .skip(1)
-                                    .filter_map(|a| Self.parse_value(&a.value))
-                                    .collect();
-                                Maybe.Some(CfgPredicate.All(preds))
-                            }
-                            "any" => {
-                                let preds = args.iter()
-                                    .skip(1)
-                                    .filter_map(|a| Self.parse_value(&a.value))
-                                    .collect();
-                                Maybe.Some(CfgPredicate.Any(preds))
-                            }
-                            "not" => {
-                                if args.len() == 2 {
-                                    Self.parse_value(&args[1].value)
-                                        .map(|p| CfgPredicate.Not(Heap.new(p)))
-                                } else {
-                                    Maybe.None
+                            "all" | "any" => {
+                                let mut preds: List<CfgPredicate> = List.new();
+                                let mut i = 1;
+                                while i < args.len() {
+                                    if let Maybe.Some(child) = Self.parse_value(&args[i].value) {
+                                        preds.push(child);
+                                    }
+                                    i += 1;
                                 }
+                                if name == "all" { Maybe.Some(CfgPredicate.All(preds)) }
+                                else { Maybe.Some(CfgPredicate.Any(preds)) }
                             }
+                            "not" if args.len() == 2 => match Self.parse_value(&args[1].value) {
+                                Maybe.Some(child) => Maybe.Some(CfgPredicate.Not(Heap.new(child))),
+                                Maybe.None => Maybe.None,
+                            },
                             _ => Maybe.None,
                         }
                     } else {
@@ -622,11 +646,11 @@ implement ReprInfo {
                 Maybe.Some("C") => kind = ReprKind.C,
                 Maybe.Some("transparent") => kind = ReprKind.Transparent,
                 Maybe.Some("packed") => packed = true,
-                Maybe.Some(int_type) if is_int_repr(int_type) => kind = ReprKind.Int(int_type.to_string()),
+                Maybe.Some(int_type) if is_int_repr(&int_type) => kind = ReprKind.Int(int_type),
                 _ => {}
             }
 
-            if arg.name == Maybe.Some("align".to_string()) {
+            if arg.has_name("align") {
                 if let Maybe.Some(n) = arg.as_int() {
                     align = Maybe.Some(n);
                 }

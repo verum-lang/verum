@@ -1,0 +1,92 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: meta, attributes, ownership
+
+module attribute_arguments_public;
+mount core.meta.attribute.{Attribute, AttributeArg, MetaAttributeValue, CfgPredicate};
+
+fn arg_number(arg: &AttributeArg) -> Int { arg.as_int().unwrap_or(-1) }
+
+fn sample() -> Attribute {
+    let mut args: List<AttributeArg> = List.new();
+    args.push(AttributeArg.positional(MetaAttributeValue.Int(2)));
+    args.push(AttributeArg.named("x", MetaAttributeValue.Int(3)));
+    args.push(AttributeArg.positional(MetaAttributeValue.Int(5)));
+    args.push(AttributeArg.named("x", MetaAttributeValue.Int(7)));
+    Attribute.with_args("sample", args)
+}
+
+fn probe_argument_views() -> Int {
+    let attr = sample();
+    let positional = attr.positional_args();
+    let named = attr.named_args();
+    let first = match attr.get_named_arg("x") { Maybe.Some(a) => arg_number(a), _ => -1 };
+    if positional.len() == 2 && named.len() == 2 && first == 3 && !attr.has_arg("missing")
+        && attr.has_arg("x") && attr.get_named_arg("missing") is Maybe.None
+        && arg_number(positional[0]) == 2 && arg_number(positional[1]) == 5
+        && arg_number(named[0]) == 3 && arg_number(named[1]) == 7 { 1 } else { 0 }
+}
+
+fn probe_borrowed_values() -> Int {
+    let source = sample();
+    let pairs = source.as_key_values();
+    if pairs.len() != 2 || source.arg_count() != 4 { return 0; }
+    match (pairs[0].1, pairs[1].1) {
+        (MetaAttributeValue.Int(first), MetaAttributeValue.Int(second)) => {
+            if pairs[0].0 == "x" && pairs[1].0 == "x" && *first == 3 && *second == 7 { 1 } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+fn probe_owned_values() -> Int {
+    let pairs = sample().into_key_values();
+    if pairs.len() != 2 { return 0; }
+    match (&pairs[0].0, &pairs[0].1, &pairs[1].0, &pairs[1].1) {
+        (a, MetaAttributeValue.Int(x), b, MetaAttributeValue.Int(y)) if a == "x" && b == "x" => {
+            if *x == 3 && *y == 7 { 1 } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+fn probe_nested_value() -> Int {
+    let inside = List.of(AttributeArg.positional(MetaAttributeValue.Int(42)));
+    let attr = Attribute.with_args("nested", List.of(AttributeArg.named("payload", MetaAttributeValue.Nested(inside))));
+    let pairs = attr.into_key_values();
+    match &pairs[0].1 {
+        MetaAttributeValue.Nested(args) if args.len() == 1 => {
+            if arg_number(&args[0]) == 42 { 1 } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+fn probe_builtin_membership() -> Int {
+    if Attribute.simple("cfg").is_builtin() && Attribute.simple("non_exhaustive").is_builtin()
+        && !Attribute.simple("ordinary").is_builtin() { 1 } else { 0 }
+}
+
+fn probe_cfg_children() -> Int {
+    let mut children: List<AttributeArg> = List.new();
+    children.push(AttributeArg.positional(MetaAttributeValue.Ident("any")));
+    children.push(AttributeArg.positional(MetaAttributeValue.Ident("first")));
+    children.push(AttributeArg.positional(MetaAttributeValue.Ident("second")));
+    let cfg = Attribute.with_value("cfg", MetaAttributeValue.Nested(children));
+    match CfgPredicate.from_attribute(&cfg) {
+        Maybe.Some(CfgPredicate.Any(parts)) if parts.len() == 2 => {
+            match (&parts[0], &parts[1]) {
+                (CfgPredicate.Simple(a), CfgPredicate.Simple(b)) if a == "first" && b == "second" => 1,
+                _ => 0,
+            }
+        },
+        _ => 0,
+    }
+}
+
+fn main() -> Int {
+    if probe_argument_views() == 1 && probe_borrowed_values() == 1 && probe_owned_values() == 1 && probe_nested_value() == 1
+        && probe_builtin_membership() == 1 && probe_cfg_children() == 1 { 0 } else { 1 }
+}
