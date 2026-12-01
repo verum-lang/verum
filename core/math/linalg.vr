@@ -452,82 +452,94 @@ implement<T: Semiring> Matrix<T> {
 
     // Create an identity matrix
     public fn eye(n: Int) -> Self {
-        let mut m = Matrix.zeros(n, n);
+        let mut data: List<T> = List.with_capacity(matrix_element_count(n, n));
         for i in 0..n {
-            m.set(i, i, T.one());
+            for j in 0..n {
+                if i == j { data.push(T.one()); } else { data.push(T.zero()); }
+            }
         }
-        m
+        Matrix.from_data(data, n, n)
     }
 
     // Create a diagonal matrix from a vector
     public fn diag(v: &Vector<T>) -> Self {
         let n = v.len();
-        let mut m = Matrix.zeros(n, n);
+        let mut data: List<T> = List.with_capacity(matrix_element_count(n, n));
         for i in 0..n {
-            m.set(i, i, v.get(i));
+            for j in 0..n {
+                if i == j { data.push(v.data[i]); } else { data.push(T.zero()); }
+            }
         }
-        m
+        Matrix.from_data(data, n, n)
     }
 
     // Transpose
     public fn transpose(&self) -> Matrix<T> {
-        let mut result = Matrix.zeros(self.cols, self.rows);
-        for i in 0..self.rows {
+        let mut data: List<T> = List.with_capacity(self.data.len());
+        if self.rows != 0 {
             for j in 0..self.cols {
-                result.set(j, i, self.get(i, j));
+                for i in 0..self.rows {
+                    data.push(self.data[self.offset(i, j)]);
+                }
             }
         }
-        result
+        Matrix.from_data(data, self.cols, self.rows)
     }
 
     // Get row as vector
     public fn row(&self, i: Int) -> Vector<T> {
         assert(i >= 0 && i < self.rows, "row index out of bounds");
-        let mut v = Vector.zeros(self.cols);
+        let mut data: List<T> = List.with_capacity(self.cols);
         for j in 0..self.cols {
-            v.set(j, self.get(i, j));
+            data.push(self.data[self.offset(i, j)]);
         }
-        v
+        Vector.from_list(data)
     }
 
     // Get column as vector
     public fn col(&self, j: Int) -> Vector<T> {
         assert(j >= 0 && j < self.cols, "column index out of bounds");
-        let mut v = Vector.zeros(self.rows);
+        let mut data: List<T> = List.with_capacity(self.rows);
         for i in 0..self.rows {
-            v.set(i, self.get(i, j));
+            data.push(self.data[self.offset(i, j)]);
         }
-        v
+        Vector.from_list(data)
     }
 
     // Matrix-vector multiplication: y = A*x
     public fn matvec(&self, x: &Vector<T>) -> Vector<T> {
         assert(self.cols == x.len(), "dimension mismatch");
-        let mut y = Vector.zeros(self.rows);
+        let mut data: List<T> = List.with_capacity(self.rows);
         for i in 0..self.rows {
             let mut sum = T.zero();
             for j in 0..self.cols {
-                sum = self.get(i, j).mul_add(x.get(j), sum);
+                let coefficient = self.data[self.offset(i, j)];
+                sum = coefficient.mul_add(x.data[j], sum);
             }
-            y.set(i, sum);
+            data.push(sum);
         }
-        y
+        Vector.from_list(data)
     }
 
     // Matrix-matrix multiplication: C = A*B
     public fn matmul(&self, b: &Matrix<T>) -> Matrix<T> {
         assert(self.cols == b.rows, "dimension mismatch");
-        let mut c = Matrix.zeros(self.rows, b.cols);
-        for i in 0..self.rows {
-            for j in 0..b.cols {
-                let mut sum = T.zero();
-                for k in 0..self.cols {
-                    sum = self.get(i, k).mul_add(b.get(k, j), sum);
+        let size = matrix_element_count(self.rows, b.cols);
+        let mut data: List<T> = List.with_capacity(size);
+        if size != 0 {
+            for i in 0..self.rows {
+                for j in 0..b.cols {
+                    let mut sum = T.zero();
+                    for k in 0..self.cols {
+                        let left = self.data[self.offset(i, k)];
+                        let right = b.data[b.offset(k, j)];
+                        sum = left.mul_add(right, sum);
+                    }
+                    data.push(sum);
                 }
-                c.set(i, j, sum);
             }
         }
-        c
+        Matrix.from_data(data, self.rows, b.cols)
     }
 
     // Trace (sum of diagonal elements)
@@ -543,13 +555,11 @@ implement<T: Semiring> Matrix<T> {
     // Element-wise addition
     public fn add(&self, other: &Matrix<T>) -> Matrix<T> {
         assert(self.rows == other.rows && self.cols == other.cols, "dimension mismatch");
-        let mut result = Matrix.zeros(self.rows, self.cols);
-        for i in 0..self.rows {
-            for j in 0..self.cols {
-                result.set(i, j, self.get(i, j) + other.get(i, j));
-            }
+        let mut data: List<T> = List.with_capacity(self.data.len());
+        for i in 0..self.data.len() {
+            data.push(self.data[i] + other.data[i]);
         }
-        result
+        Matrix.from_data(data, self.rows, self.cols)
     }
 
     // Scale matrix by scalar
@@ -561,9 +571,11 @@ implement<T: Semiring> Matrix<T> {
 
     // Scaled copy
     public fn scaled(&self, alpha: T) -> Matrix<T> {
-        let mut result = self.clone();
-        result.scale(alpha);
-        result
+        let mut data: List<T> = List.with_capacity(self.data.len());
+        for i in 0..self.data.len() {
+            data.push(self.data[i] * alpha);
+        }
+        Matrix.from_data(data, self.rows, self.cols)
     }
 }
 

@@ -154,4 +154,75 @@ fn test_gemv_conjugate_transpose_with_empty_input_scales_every_output() {
     assert(y.get(0) == 3 && y.get(1) == 6 && y.get(2) == 9);
 }
 
+@test
+fn test_matrix_rows_columns_and_products_preserve_output_order() {
+    let a: Matrix<Int> = Matrix.from_data([1, 2, 3, 4, 5, 6], 2, 3);
+    let row = a.row(1);
+    let col = a.col(2);
+    assert(row.len() == 3 && row.get(0) == 4 && row.get(2) == 6);
+    assert(col.len() == 2 && col.get(0) == 3 && col.get(1) == 6);
+
+    let transposed = a.transpose();
+    assert(transposed.rows() == 3 && transposed.cols() == 2);
+    assert(transposed.get(0, 1) == 4 && transposed.get(2, 0) == 3);
+    let b: Matrix<Int> = Matrix.from_data([7, 8, 9, 10, 11, 12], 3, 2);
+    let product = a.matmul(&b);
+    assert(product.rows() == 2 && product.cols() == 2);
+    assert(product.get(0, 0) == 58 && product.get(0, 1) == 64);
+    assert(product.get(1, 0) == 139 && product.get(1, 1) == 154);
+    let x = Vector.from_list([2, -1, 3]);
+    let y = a.matvec(&x);
+    assert(y.len() == 2 && y.get(0) == 9 && y.get(1) == 21);
+}
+
+@test
+fn test_diagonal_identity_and_elementwise_matrix_results() {
+    let values = Vector.from_list([4, -2, 7]);
+    let diagonal: Matrix<Int> = Matrix.diag(&values);
+    let identity: Matrix<Int> = Matrix.eye(3);
+    let sum: Matrix<Int> = diagonal.add(&identity);
+    let result = sum.scaled(-2);
+    assert(result.rows() == 3 && result.cols() == 3);
+    assert(result.get(0, 0) == -10 && result.get(1, 1) == 2 && result.get(2, 2) == -16);
+    assert(result.get(0, 2) == 0 && result.get(2, 1) == 0);
+    assert(diagonal.get(0, 0) == 4 && identity.get(1, 1) == 1);
+}
+
+@test
+fn test_matrix_results_retain_the_shape_of_empty_products() {
+    let left: Matrix<Int> = Matrix.from_data([], 2, 0);
+    let right: Matrix<Int> = Matrix.from_data([], 0, 3);
+    let product = left.matmul(&right);
+    assert(product.rows() == 2 && product.cols() == 3);
+    assert(product.get(0, 0) == 0 && product.get(1, 2) == 0);
+    assert(left.row(1).len() == 0 && right.col(2).len() == 0);
+    let transposed = right.transpose();
+    assert(transposed.rows() == 3 && transposed.cols() == 0);
+    let empty: Vector<Int> = Vector.from_list([]);
+    let vector = left.matvec(&empty);
+    assert(vector.len() == 2 && vector.get(0) == 0 && vector.get(1) == 0);
+    let empty_diagonal: Matrix<Int> = Matrix.diag(&empty);
+    let empty_identity: Matrix<Int> = Matrix.eye(0);
+    let empty_sum: Matrix<Int> = empty_identity.add(&empty_diagonal);
+    let sum = empty_sum.scaled(3);
+    assert(sum.rows() == 0 && sum.cols() == 0);
+
+    let wide: Matrix<Int> = Matrix.from_data([], 0, 9223372036854775807);
+    let tall: Matrix<Int> = wide.transpose();
+    let empty_product = tall.matmul(&empty_identity);
+    let empty_add = tall.add(&empty_product);
+    assert(empty_add.rows() == 9223372036854775807 && empty_add.cols() == 0);
+}
+
+@test
+fn test_matrix_products_use_fused_scalar_multiplication() {
+    let left: Matrix<Float> = Matrix.from_data([-1.0, 1.0000000074505806], 1, 2);
+    let right: Matrix<Float> = Matrix.from_data([1.0, 0.9999999925494194], 2, 1);
+    let vector: Vector<Float> = Vector.from_list([1.0, 0.9999999925494194]);
+    let product: Matrix<Float> = left.matmul(&right);
+    let applied: Vector<Float> = left.matvec(&vector);
+    assert(product.get(0, 0) == -5.551115123125783e-17);
+    assert(applied.get(0) == -5.551115123125783e-17);
+}
+
 fn main() {}
