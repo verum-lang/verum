@@ -1235,7 +1235,7 @@ impl TypeChecker {
             self.borrow_tracker = loans_at_match.clone_for_branch();
             self.refinement_evidence = pending_evidence.clone();
             let arm_result =
-                self.infer_scoped_match_arm(arm, scrutinee, &scrutinee_ty, None, Some(expected), &sources, &mut pending_evidence)?;
+                self.infer_scoped_match_arm(expr.span, arm, scrutinee, &scrutinee_ty, None, Some(expected), &sources, &mut pending_evidence)?;
             // An arm that diverges never reaches the code after the
             // match, so what it consumed cannot reach it either.
             if !self.is_never_type(&arm_result.ty) {
@@ -5723,6 +5723,7 @@ impl TypeChecker {
 
     fn infer_scoped_match_arm(
         &mut self,
+        match_span: Span,
         arm: &verum_ast::pattern::MatchArm,
         scrutinee: &Expr,
         scrutinee_ty: &Type,
@@ -5758,6 +5759,15 @@ impl TypeChecker {
         })();
         let carries_loans = result.as_ref()
             .is_ok_and(|inferred| self.carries_stored_loan(&self.unifier.apply(&inferred.ty)));
+        if let Ok(inferred) = &result
+            && carries_loans && !self.is_never_type(&inferred.ty)
+        {
+            // Collect the payload before its pattern bindings leave scope. The
+            // match receipt joins only the bounds of alternatives that return.
+            let origins = self.aggregate_origins(&arm.body, &self.unifier.apply(&inferred.ty));
+            let complete = self.complete_slot_value_origins(&arm.body);
+            self.record_owned_value_origins(match_span, Some(origins), complete);
+        }
         self.observe_match_arm_origins(&arm.body, carries_loans && scope.tracks_origins);
         let escapes = if carries_loans && scope.borrowed {
             self.check_aggregate_escape(&arm.body, &result.as_ref().expect("inferred result").ty, false)
@@ -5875,7 +5885,7 @@ impl TypeChecker {
                         self.refinement_evidence = pending_evidence.clone();
                         let resolved_scrut_ty = self.unifier.apply(&binding_ty);
                         let arm_result = self.infer_scoped_match_arm(
-                            arm, scrutinee, &resolved_scrut_ty, scrutinee_var.as_ref(), None, &sources, &mut pending_evidence,
+                            expr.span, arm, scrutinee, &resolved_scrut_ty, scrutinee_var.as_ref(), None, &sources, &mut pending_evidence,
                         )?;
                         let is_arm_never = self.is_never_type(&arm_result.ty);
 
