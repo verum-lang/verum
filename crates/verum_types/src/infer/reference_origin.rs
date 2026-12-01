@@ -2678,6 +2678,31 @@ impl TypeChecker {
         self.retain_input_writes(args, params, callable, receiver, bounds.as_deref())
     }
 
+    /// Consuming the inputs can mutate their shared backing, but a safe
+    /// synchronous member with no context receives no other local capability.
+    /// Keep all reachable writes and retain their observed incoming loan bounds.
+    pub(super) fn retain_consumed_parameter_writes(
+        &mut self, call: verum_ast::Span, receiver: &Expr, args: &[Expr], params: Option<&[Type]>,
+    ) -> crate::Result<()> {
+        // An open protocol selects a declaration without selecting a concrete body.
+        // Bound members already require safe, non-variadic context-free inputs.
+        let safe = self.type_registry.bound_member(call).is_some_and(|selected| {
+            selected.kind == crate::core_metadata::ReceiverKind::SelfValue
+                && self.protocol_checker.read().get_protocol_definition(&selected.protocol)
+                    .and_then(|protocol| protocol.methods.get(&selected.name))
+                    .is_some_and(|method| method.scope.as_ref().is_some_and(|scope| !scope.is_generator))
+        }) || self.type_registry.callable_declaration(call).is_some_and(|(_, source)|
+            !source.is_unsafe && !source.is_async && !source.is_generator && !source.is_meta
+                && source.extern_abi.is_none() && !source.is_variadic && source.body.is_some()
+                && source.contexts.is_empty());
+        let bounds = self.evaluated_value_origins.get(&call)
+            .filter(|value| safe && value.complete)
+            .and_then(|value| value.origins.as_ref())
+            .filter(|origins| origins.iter().all(|origin| self.ctx.env.is_incoming_referent(origin.binding)))
+            .cloned();
+        self.retain_input_writes(args, params, Some(receiver), None, bounds.as_deref())
+    }
+
     /// If a checked element transfer fails before installing the value, its
     /// destructor receives only that value and may write through its contents.
     pub(super) fn retain_element_cleanup_writes(&mut self, input: &Expr, element: &Type) -> crate::Result<()> {

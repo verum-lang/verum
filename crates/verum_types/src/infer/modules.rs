@@ -17235,8 +17235,11 @@ impl TypeChecker {
                             _ => None,
                         };
                         let receiver_writes = borrow.map(|(expr, mutable, ty)| (expr, mutable, ty, fields));
-                        // A consumed receiver can still write through its capabilities.
-                        tc.retain_possible_call_writes(args, parameters, consumed_parameter.then_some(receiver), receiver_writes)?;
+                        if consumed_parameter {
+                            tc.retain_consumed_parameter_writes(span, receiver, args, parameters)?;
+                        } else {
+                            tc.retain_possible_call_writes(args, parameters, None, receiver_writes)?;
+                        }
                     }
                 }
             }
