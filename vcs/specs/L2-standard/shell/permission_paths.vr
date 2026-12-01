@@ -1,0 +1,21 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @expected-exit: 0
+module permission_paths;
+mount core.shell.PermissionSet;
+mount core.io.path.Path;
+
+fn probe_read_write() -> Int {
+    let p = PermissionSet.deny_all().with_fs_read(["/project/data"]).with_fs_write(["/project/out/*.log"]);
+    let exact = Path.new("/project/data");
+    let child = Path.new("/project/data/archive/file");
+    let sibling = Path.new("/project/dataset");
+    let file = Path.new("/project/tmp/../out/build.log");
+    if p.check_fs_read(&exact).is_err() || p.check_fs_read(&child).is_err() { return 2; }
+    if p.check_fs_read(&sibling).is_ok() || p.check_fs_write(&child).is_ok() { return 3; }
+    if p.check_fs_write(&file).is_err() || p.check_fs_read(&file).is_ok() { return 4; }
+    1
+}
+
+fn main() { assert(probe_read_write() == 1); }

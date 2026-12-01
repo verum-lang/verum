@@ -1,0 +1,8 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: shell, visibility
+// @expected-error: E202
+module permission_private_storage;
+mount core.shell.context.PermissionSet;
+fn overwrite(p: &mut PermissionSet) { p.env = Maybe.None; }

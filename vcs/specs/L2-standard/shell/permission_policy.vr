@@ -1,0 +1,42 @@
+// @test: run
+// @level: L2
+// @tier: all
+// @expected-exit: 0
+module permission_policy;
+mount core.shell.context.PermissionSet;
+mount core.shell.permissions.parse_frontmatter;
+
+fn probe_bindings() -> Int {
+    let p = PermissionSet.deny_all().with_env(["REGION"]).with_run(["build"]);
+    if p.check_env("REGION").is_err() || p.check_env("MODE").is_ok() { return 2; }
+    if p.check_run("/tools/build").is_err() || p.check_run("/tools/test").is_ok() { return 3; }
+    let copy = p.clone().with_env(["MODE"]);
+    if copy.check_env("MODE").is_err() || p.check_env("MODE").is_ok() { return 4; }
+    if PermissionSet.unrestricted().check_env("MODE").is_err() { return 5; }
+    1
+}
+
+fn probe_directives() -> Int {
+    let config: Text = "// !@permission(env: [\"REGION\", \"MODE\"])\n// !@permission(env: [\"TZ\"], run: [\"build\"])\nfn main() {}";
+    let p = match parse_frontmatter(&config) { Result.Ok(parsed) => parsed, Result.Err(_) => return 2 };
+    if p.check_env("TZ").is_err() || p.check_env("REGION").is_err() || p.check_env("MODE").is_err() { return 3; }
+    if p.check_env("LOCAL").is_ok() || p.check_run("/tools/build").is_err() { return 4; }
+    let script = match parse_frontmatter("fn main() {}") { Result.Ok(parsed) => parsed, Result.Err(_) => return 5 };
+    if script.check_env("LOCAL").is_err() { return 6; }
+    1
+}
+
+fn probe_network() -> Int {
+    let p = PermissionSet.deny_all().with_net(["*.example.invalid:443", "192.0.2.0/24:8080", "[2001:db8::]/32:443", "[::1]:22"]);
+    if p.check_net("api.example.invalid", 443).is_err() || p.check_net("api.example.invalid", 80).is_ok() { return 2; }
+    if p.check_net("192.0.2.7", 8080).is_err() || p.check_net("198.51.100.7", 8080).is_ok() { return 3; }
+    if p.check_net("2001:db8:1::1", 443).is_err() || p.check_net("2001:db9::1", 443).is_ok() { return 4; }
+    if p.check_net("0:0:0:0:0:0:0:1", 22).is_err() || p.check_net("::1", 23).is_ok() { return 5; }
+    1
+}
+
+fn main() {
+    assert(probe_bindings() == 1);
+    assert(probe_directives() == 1);
+    assert(probe_network() == 1);
+}

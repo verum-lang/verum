@@ -85,7 +85,7 @@ public mount .escape.{
 public mount .result.{ ShellResult, ShellError };
 
 public mount .context.{
-    ShellContext, PermissionSet, PermissionKind,
+    ShellContext,
     MockLayer, MockResponse,
     cd, set_env, cwd,
 };
@@ -187,4 +187,4 @@ public mount .script.{
     bootstrap, bootstrap_from_file,
     script_main,
 };
-public mount .permissions.{ parse_frontmatter };
+public mount .permissions.{ PermissionSet, PermissionKind, parse_frontmatter };
