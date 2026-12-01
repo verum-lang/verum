@@ -199,7 +199,27 @@ public type CapEvent is {
     timestamp_ns: UInt64,
 };
 
+public(in core.mem) const EMPTY_CAP_EVENT: CapEvent = CapEvent {
+    kind: CapEventKind.Revoke,
+    seq: 0,
+    ptr_id: 0,
+    generation_before: 0,
+    generation_after: 0,
+    capabilities_before: 0,
+    capabilities_after: 0,
+    timestamp_ns: 0,
+};
+
 implement CapEvent {
+    public(in core.mem) fn with_sequence(mut self, seq: UInt64) -> CapEvent {
+        self.seq = seq;
+        self
+    }
+
+    /// The sequence reserved by the audit ring. New events have sequence zero.
+    public fn sequence(&self) -> UInt64 { self.seq }
+
+
     /// Construct an un-committed event (seq=0). The producer-side
     /// ring buffer assigns `seq` on commit; callers should not set
     /// it by hand.
