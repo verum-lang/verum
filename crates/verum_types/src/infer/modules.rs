@@ -17172,7 +17172,8 @@ impl TypeChecker {
                     }
                 }
                 Some(crate::core_metadata::ReceiverKind::SelfMut) => {
-                    tc.check_exclusive_method_loans(receiver, span)?;
+                    let direct_receiver = receiver_type.as_ref().filter(|_| borrowed_deref_target.is_none());
+                    tc.check_exclusive_method_loans(receiver, span, direct_receiver)?;
                     if let Some((_, hops)) = borrowed_deref_target {
                         // A mutable borrow requires DerefMut at every selected
                         // step, including carriers elided on shared reads.
@@ -22130,7 +22131,7 @@ impl TypeChecker {
             } else { Ok(None) };
         };
         if scheme.receiver_kind == Some(crate::core_metadata::ReceiverKind::SelfMut) {
-            self.check_exclusive_method_loans(place, span)?;
+            self.check_exclusive_method_loans(place, span, None)?;
             self.check_write_access(place, Some(captured), method.span)?;
         }
         if self.type_contains_affine(captured) {
