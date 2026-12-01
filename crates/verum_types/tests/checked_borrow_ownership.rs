@@ -200,3 +200,17 @@ fn reference_tiers_preserve_affine_operand_modes() {
         }
     }
 }
+
+#[test]
+fn consuming_array_items_preserve_the_owner_of_a_borrowed_array() {
+    let check = |body: &str| errors(&format!("{DECLARATIONS} {body}"));
+    let borrowed = check("fn inspect(items:&[Token;_])->Int { items[0].value }");
+    assert!(borrowed.is_empty(), "{borrowed:?}");
+    for source in [
+        "fn invalid(items:&[Token;_]) { for item in items { take(item); } }",
+        "fn invalid(items:&[Token;_]) { take(items[0]); }",
+    ] {
+        let found = check(source);
+        assert!(found.iter().any(|error| error.contains("out of borrowed storage")), "{source}: {found:?}");
+    }
+}

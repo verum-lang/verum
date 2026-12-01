@@ -59,6 +59,8 @@ mod or_patterns;
 pub(super) mod index_projection;
 #[path = "integer_cast.rs"]
 mod integer_cast;
+#[path = "owned_array_iteration.rs"]
+mod owned_array_iteration;
 #[path = "eager_comprehensions.rs"]
 mod eager_comprehensions;
 #[path = "sum_constructor_values.rs"]
@@ -71,6 +73,12 @@ struct ActiveIteration {
 }
 
 enum IterationCursor {
+    OwnedArray {
+        cursor: Reg,
+        index: Reg,
+        array_unwind: super::value_uses::LocalUnwind,
+        item_unwind: Option<super::value_uses::LocalUnwind>,
+    },
     Native { iterable: Reg, cursor: Reg, limit: Option<Reg> },
     Protocol { cursor: Reg, step: Reg, owned: Option<crate::types::TypeRef> },
 }
@@ -19304,6 +19312,13 @@ impl VbcCodegen {
             return self.begin_protocol_iteration(label, pattern, iter, converted, bounded_step);
         }
 
+        if let Some(array) = iterable.as_ref().and_then(|ty| self.expand_declared_alias(ty.clone()))
+            && let Some(item) = array.runtime_array_element().or_else(|| array.fixed_array_parts().map(|(ty, _)| ty))
+            && self.declaration_requires_drop(item)
+        {
+            return self.begin_owned_array_iteration(label, pattern, iter, &array, item);
+        }
+
         // Compile iterator (built-in collections: List, Map, Set, Deque, Range)
         let iter_reg = self
             .compile_expr(iter)?
@@ -19354,7 +19369,7 @@ impl VbcCodegen {
             pattern.kind,
             verum_ast::PatternKind::Ident { .. } | verum_ast::PatternKind::Tuple(_)
         ) {
-            use crate::types::{TypeId, TypeRef};
+            use crate::types::TypeRef;
             let container = container_for_element
                 .and_then(|expr| self.source_expression_declaration(expr, None, 0));
             let mut owner = if container_for_element.is_some() { container.as_ref() } else { iterable.as_ref() };
@@ -19362,10 +19377,11 @@ impl VbcCodegen {
                 owner = Some(inner);
             }
             match owner {
-                Some(TypeRef::Instantiated { base, args }) if args.len() == 1
-                    && (*base == TypeId::ARRAY || matches!(self.declared_runtime_carrier(*base),
-                        Some(WKT::List | WKT::Set | WKT::Deque))) => args.first().cloned(),
-                Some(TypeRef::Array { element, .. } | TypeRef::Slice(element)) => Some(element.as_ref().clone()),
+                Some(array) if let Some(element) = array.fixed_array_parts().map(|(item, _)| item)
+                    .or_else(|| array.runtime_array_element()) => Some(element.clone()),
+                Some(TypeRef::Instantiated { base, args }) if args.len() == 1 &&
+                    matches!(self.declared_runtime_carrier(*base), Some(WKT::List | WKT::Set | WKT::Deque)) => args.first().cloned(),
+                Some(TypeRef::Slice(element)) => Some(element.as_ref().clone()),
                 _ => match &iter.kind {
                     ExprKind::Range { start: Some(start), .. } => self.source_expression_declaration(start, None, 0),
                     _ => None,
@@ -19501,13 +19517,22 @@ impl VbcCodegen {
         })
     }
 
-    fn finish_iteration(&mut self, iteration: ActiveIteration) -> CodegenResult<()> {
-        let (_, defers) = self.ctx.exit_scope(false);
-        for instruction in defers.into_iter().flatten() { self.ctx.emit(instruction); }
+    fn finish_iteration(&mut self, mut iteration: ActiveIteration) -> CodegenResult<()> {
+        if let IterationCursor::OwnedArray { item_unwind, .. } = &mut iteration.cursor {
+            self.finish_array_owner_scope(item_unwind.take());
+        } else {
+            let (_, defers) = self.ctx.exit_scope(false);
+            for instruction in defers.into_iter().flatten() { self.ctx.emit(instruction); }
+        }
         self.ctx.emit_backward_jump(&iteration.control.continue_label, |offset| Instruction::Jmp { offset })?;
         self.ctx.define_label(&iteration.control.break_label);
         self.ctx.exit_loop();
         match iteration.cursor {
+            IterationCursor::OwnedArray { cursor, index, array_unwind, .. } => {
+                self.ctx.free_temp(cursor);
+                self.ctx.free_temp(index);
+                self.finish_array_owner_scope(Some(array_unwind));
+            }
             IterationCursor::Native { iterable, cursor, limit } => {
                 self.ctx.free_temp(iterable);
                 self.ctx.free_temp(cursor);
@@ -19707,10 +19732,6 @@ impl VbcCodegen {
         &mut self, pattern: &verum_ast::Pattern, owner: Reg, ty: &crate::types::TypeRef,
         temporary: bool, body: &Expr, subject: Option<&str>,
     ) {
-        use super::value_uses::{PatternProjection, RetiringVariantField};
-        use crate::types::TypeRef;
-        use verum_ast::{PatternKind, VariantPatternData};
-        use verum_common::{List, ResourceDiscipline};
         // A straight-line result can hand an owned operand directly to its
         // declared destination. Captures, repeated evaluation, and observing
         // the original sum all keep the ownership obligation in its shell.
@@ -19754,6 +19775,17 @@ impl VbcCodegen {
                 _ => { names.clear(); break; }
             }
         }
+        self.record_owned_pattern_fields(pattern, owner, ty, temporary, &names);
+    }
+
+    fn record_owned_pattern_fields(
+        &mut self, pattern: &verum_ast::Pattern, owner: Reg, ty: &crate::types::TypeRef,
+        temporary: bool, names: &verum_common::Map<&str, u8>,
+    ) {
+        use super::value_uses::{PatternProjection, RetiringVariantField};
+        use crate::types::TypeRef;
+        use verum_ast::{PatternKind, VariantPatternData};
+        use verum_common::{List, ResourceDiscipline};
         let mut pending = vec![(pattern, ty.clone(), List::<PatternProjection>::new())];
         let mut bindings = List::new();
         while let Some((pattern, ty, path)) = pending.pop() {

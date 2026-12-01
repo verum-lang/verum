@@ -889,7 +889,7 @@ impl super::VbcCodegen {
         let declared = declared.map(|ty| self.local_drop_declaration(ty));
         if let Some(ty) = declared.as_ref()
             && (matches!(ty, TypeRef::Reference { .. } | TypeRef::Tuple(_) | TypeRef::Generic(_))
-                || ty.fixed_array_parts().is_some()
+                || ty.fixed_array_parts().is_some() || ty.runtime_array_element().is_some()
                 || matches!(ty, TypeRef::Concrete(base)
                     if crate::drop_plan::builtin_drop_plan(*base).is_some())
                 || matches!(ty, TypeRef::Concrete(base) | TypeRef::Instantiated { base, .. }
