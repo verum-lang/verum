@@ -128,10 +128,7 @@ implement TokenStream {
 
     /// Create token stream from single token
     public fn from_token(token: Token) -> Self {
-        Self {
-            tokens: List.of(TokenTree.Leaf(token)),
-            span: token.span,
-        }
+        Self.from_tree(TokenTree.Leaf(token))
     }
 
     /// Create token stream from token tree
@@ -145,12 +142,7 @@ implement TokenStream {
 
     /// Create token stream from list of trees
     public fn from_trees(trees: List<TokenTree>) -> Self {
-        let span = if trees.is_empty() {
-            MetaSpan.call_site()
-        } else {
-            trees.first().expect("from_trees: non-empty branch (else-branch above)").span()
-                .join(trees.last().expect("from_trees: non-empty branch — last is_some too").span())
-        };
+        let span = Self.covering_span(&trees);
 
         Self { tokens: trees, span }
     }
@@ -204,12 +196,12 @@ implement TokenStream {
 
     /// Get first token tree
     public fn first(&self) -> Maybe<&TokenTree> {
-        self.tokens.first()
+        if self.tokens.is_empty() { Maybe.None } else { Maybe.Some(&self.tokens[0]) }
     }
 
     /// Get last token tree
     public fn last(&self) -> Maybe<&TokenTree> {
-        self.tokens.last()
+        if self.tokens.is_empty() { Maybe.None } else { Maybe.Some(&self.tokens[self.tokens.len() - 1]) }
     }
 
     // =========================================================================
@@ -226,18 +218,14 @@ implement TokenStream {
         &mut self.tokens
     }
 
-    /// Convert to vector of token trees (clone)
+    /// Copy the complete trees, including their delimiter and span metadata.
     public fn to_trees(&self) -> List<TokenTree> {
-        self.tokens.clone()
+        self.collect_tokens(true).trees
     }
 
-    /// Flatten to individual tokens (descends into groups)
+    /// Copy the leaf tokens in source order without inserting delimiters.
     public fn flatten(&self) -> List<Token> {
-        let mut result = List.new();
-        for tree in self.tokens.iter() {
-            result.extend(tree.flatten());
-        }
-        result
+        self.collect_tokens(false).leaves
     }
 
     // =========================================================================
@@ -245,20 +233,22 @@ implement TokenStream {
     // =========================================================================
 
     /// Append another token stream
-    public fn append(mut self, other: Self) -> Self {
-        self.tokens.extend(other.tokens);
+    public fn append(mut self, mut other: Self) -> Self {
+        if other.is_empty() { return self; }
+        if self.is_empty() { return other; }
+        self.tokens.append(&mut other.tokens);
         self.span = self.span.join(other.span);
         self
     }
 
     /// Prepend another token stream
-    public fn prepend(self, mut other: Self) -> Self {
+    public fn prepend(self, other: Self) -> Self {
         other.append(self)
     }
 
     /// Push single token tree
     public fn push(mut self, tree: TokenTree) -> Self {
-        self.span = self.span.join(tree.span());
+        self.span = if self.is_empty() { tree.span() } else { self.span.join(tree.span()) };
         self.tokens.push(tree);
         self
     }
@@ -291,25 +281,24 @@ implement TokenStream {
     /// Skip first n token trees
     public fn skip(mut self, n: Int) -> Self {
         if n > 0 {
-            self.tokens = self.tokens.into_iter().skip(n).collect();
+            let at = n.min(self.len());
+            self.tokens = self.tokens.split_off(at);
             self.recalculate_span();
         }
         self
     }
 
     /// Split at index
-    public fn split_at(self, index: Int) -> (Self, Self) {
-        let (left, right) = self.tokens.split_at(index);
-        (Self.from_trees(left), Self.from_trees(right))
+    public fn split_at(mut self, index: Int) -> (Self, Self) {
+        assert(index >= 0 && index <= self.len(), "split_at index out of bounds");
+        let right = self.tokens.split_off(index);
+        self.recalculate_span();
+        (self, Self.from_trees(right))
     }
 
     /// Wrap in delimiter group
     public fn wrap(self, delimiter: Delimiter) -> Self {
-        Self.from_tree(TokenTree.Grouped(TokenGroup {
-            delimiter,
-            tokens: self,
-            span: self.span,
-        }))
+        Self.from_tree(TokenTree.Grouped(TokenGroup.new(delimiter, self)))
     }
 
     // =========================================================================
@@ -317,21 +306,32 @@ implement TokenStream {
     // =========================================================================
 
     /// Map over token trees
-    public fn map<F: fn(TokenTree) -> TokenTree>(self, f: F) -> Self {
-        let tokens = self.tokens.into_iter().map(f).collect();
-        Self.from_trees(tokens)
+    public fn map<F: fn(TokenTree) -> TokenTree>(mut self, f: F) -> Self {
+        self.tokens.reverse();
+        let mut output: List<TokenTree> = List.with_capacity(self.len());
+        while !self.is_empty() {
+            let last = self.len() - 1;
+            output.push(f(self.tokens.remove(last)));
+        }
+        Self.from_trees(output)
     }
 
-    /// Filter token trees
-    public fn filter<P: fn(&TokenTree) -> Bool>(self, predicate: P) -> Self {
-        let tokens = self.tokens.into_iter().filter(predicate).collect();
-        Self.from_trees(tokens)
+    /// Filter token trees in source order.
+    public fn filter<P: fn(&TokenTree) -> Bool>(mut self, predicate: P) -> Self {
+        self.tokens.retain(predicate);
+        self.recalculate_span();
+        self
     }
 
-    /// Map and filter token trees
-    public fn filter_map<F: fn(TokenTree) -> Maybe<TokenTree>>(self, f: F) -> Self {
-        let tokens = self.tokens.into_iter().filter_map(f).collect();
-        Self.from_trees(tokens)
+    /// Map and filter token trees in source order.
+    public fn filter_map<F: fn(TokenTree) -> Maybe<TokenTree>>(mut self, f: F) -> Self {
+        self.tokens.reverse();
+        let mut output: List<TokenTree> = List.new();
+        while !self.is_empty() {
+            let last = self.len() - 1;
+            if let Maybe.Some(tree) = f(self.tokens.remove(last)) { output.push(tree); }
+        }
+        Self.from_trees(output)
     }
 
     /// Apply span to all tokens
@@ -347,17 +347,73 @@ implement TokenStream {
     // Private helpers
     // =========================================================================
 
-    fn recalculate_span(&mut self) {
-        if self.tokens.is_empty() {
-            self.span = MetaSpan.call_site();
-        } else {
-            self.span = self.tokens.first()
-                .expect("recalculate_span: non-empty branch (else-branch above)")
-                .span()
-                .join(self.tokens.last()
-                    .expect("recalculate_span: non-empty branch — last is_some too")
-                    .span());
+    fn describe_tree(&self, path: &List<Int>) -> TokenVisit {
+        let mut trees = &self.tokens;
+        let mut depth = 0;
+        while depth + 1 < path.len() {
+            let group = trees[path[depth]].as_group().expect("interior token path must name a group");
+            trees = group.tokens().trees();
+            depth += 1;
         }
+        match &trees[path[depth]] {
+            TokenTree.Leaf(token) => TokenVisit.Leaf(token.clone()),
+            TokenTree.Grouped(group) => TokenVisit.Open(group.tokens.len(), group.delimiter, group.span, group.tokens.span),
+        }
+    }
+
+    fn collect_tokens(&self, keep_groups: Bool) -> CollectedTokens {
+        let mut result = CollectedTokens { trees: List.new(), leaves: List.new() };
+        let mut path: List<Int> = List.new();
+        let mut parents: List<TokenParent> = List.new();
+        let mut index = 0;
+        let mut count = self.len();
+        loop {
+            if index < count {
+                path.push(index);
+                match self.describe_tree(&path) {
+                    TokenVisit.Leaf(token) => {
+                        if keep_groups { result.trees.push(TokenTree.Leaf(token)); }
+                        else { result.leaves.push(token); }
+                        path.pop();
+                        index += 1;
+                    },
+                    TokenVisit.Open(children, delimiter, span, inner_span) => {
+                        parents.push(TokenParent { next: index + 1, count, start: result.trees.len(),
+                            delimiter, span, inner_span });
+                        count = children;
+                        index = 0;
+                    },
+                }
+            } else if parents.is_empty() {
+                break;
+            } else {
+                let last = parents.len() - 1;
+                let parent = parents.remove(last);
+                if keep_groups {
+                    let children = result.trees.split_off(parent.start);
+                    let inner = TokenStream { tokens: children, span: parent.inner_span };
+                    result.trees.push(TokenTree.Grouped(TokenGroup {
+                        delimiter: parent.delimiter, tokens: inner, span: parent.span,
+                    }));
+                }
+                path.pop();
+                index = parent.next;
+                count = parent.count;
+            }
+        }
+        result
+    }
+
+    fn covering_span(trees: &List<TokenTree>) -> MetaSpan {
+        let count = trees.len();
+        if count == 0 { return MetaSpan.call_site(); }
+        let first = trees[0].span();
+        if count == 1 { return first; }
+        first.join(trees[count - 1].span())
+    }
+
+    fn recalculate_span(&mut self) {
+        self.span = Self.covering_span(&self.tokens);
     }
 }
 
@@ -398,6 +454,7 @@ implement Display for TokenStream {
 
 /// Delimiter type for groups (forward declaration)
 @repr(UInt8)
+@derive(Clone)
 public type Delimiter is
     /// Parentheses: `( ... )`
     | Parenthesis
@@ -430,6 +487,15 @@ public type TokenTree is
     | Leaf(Token)
     /// Delimited group of tokens
     | Grouped(TokenGroup);
+
+type TokenVisit is Leaf(Token) | Open(Int, Delimiter, MetaSpan, MetaSpan);
+
+type CollectedTokens is { trees: List<TokenTree>, leaves: List<Token> };
+
+type TokenParent is {
+    next: Int, count: Int, start: Int,
+    delimiter: Delimiter, span: MetaSpan, inner_span: MetaSpan,
+};
 
 implement TokenTree {
     /// Get span of this tree
@@ -483,7 +549,7 @@ implement TokenTree {
     /// Flatten to individual tokens
     public fn flatten(&self) -> List<Token> {
         match self {
-            Leaf(t) => List.of(*t),
+            Leaf(t) => List.of(t.clone()),
             Grouped(g) => g.tokens.flatten(),
         }
     }
@@ -494,6 +560,7 @@ implement TokenTree {
 // =============================================================================
 
 /// Individual token
+@derive(Clone)
 public type Token is {
     /// Token kind
     kind: TokenKind,
@@ -612,6 +679,7 @@ implement Token {
 
 /// Token classification
 @repr(UInt8)
+@derive(Clone)
 public type TokenKind is
     /// Identifier (variable, type, function name)
     | Ident(Text)
@@ -689,6 +757,7 @@ implement Delimiter {
 
 /// Punctuation spacing
 @repr(UInt8)
+@derive(Clone)
 public type Spacing is
     /// Followed by another punct (no space): `&&`, `.`, `->`, etc.
     | Joint
@@ -701,6 +770,7 @@ public type Spacing is
 
 /// Verum keywords
 @repr(UInt8)
+@derive(Clone)
 public type Keyword is
     // Reserved keywords (v5.1)
     | Let | Fn | Is
@@ -721,6 +791,7 @@ public type Keyword is
 
 /// Literal values
 @repr(UInt8)
+@derive(Clone)
 public type Literal is
     /// Integer literal
     | Int { value: Int, suffix: Maybe<Text> }
@@ -774,6 +845,7 @@ implement Literal {
 
 /// String literal kind
 @repr(UInt8)
+@derive(Clone)
 public type StringKind is
     /// Normal string: `"..."`
     | Normal
