@@ -93,9 +93,9 @@ public module srs;
 
 public mount .circuit.{
     // Layout primitives
-    Column, ColumnType, Selector, Region, Cell,
+    Column, CircuitColumnType, Selector, Region, Cell,
     // Constraints
-    Constraint, Gate, Lookup, Permutation,
+    GateConstraint, Gate, Lookup, Permutation,
     // Circuit container
     Circuit, ConfigureContext, SynthesizeContext,
     // Helpers — generic constraint shapes
@@ -105,11 +105,11 @@ public mount .circuit.{
 };
 
 public mount .prover.{
-    Halo2Proof, ProvingKey, prove, prove_with_aux, ProverError,
+    Halo2Proof, ProvingKey, VerifyingKey, precompute, prove, prove_with_aux, ProverError,
 };
 
 public mount .verifier.{
-    VerifyingKey, verify, verify_batch, VerifierError,
+    verify, verify_batch, VerifierError,
 };
 
 public mount .srs.{

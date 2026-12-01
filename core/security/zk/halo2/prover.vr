@@ -102,8 +102,10 @@ public fn precompute(
     circuit: &Circuit,
     srs:     &UniversalSrs,
 ) -> Result<(ProvingKey, VerifyingKey), ProverError> {
-    if circuit.k > srs.params.k {
-        return Err(InsufficientCapacity { circuit_k: circuit.k, srs_k: srs.params.k });
+    let circuit_k = circuit.dimension_exponent();
+    let srs_k = srs.capacity_exponent();
+    if circuit_k > srs_k {
+        return Err(InsufficientCapacity { circuit_k, srs_k });
     }
     match @intrinsic("verum.crypto.halo2_precompute", circuit, srs) {
         PrecomputeResult.Ok(pk, vk) => Ok((pk, vk)),

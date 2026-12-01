@@ -130,6 +130,9 @@ public fn setup_with_entropy(
 }
 
 implement UniversalSrs {
+    /// Largest circuit dimension exponent supported by this SRS.
+    public pure fn capacity_exponent(&self) -> Int { self.params.k }
+
     /// Verify that an SRS handle is internally consistent — every
     /// power of τ relates to its predecessor by τ^i = τ · τ^(i-1) under
     /// pairing on the side h_τ basis. This is what the chain runs at
