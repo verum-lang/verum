@@ -1,0 +1,10 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E310
+// @tags: logic, ownership
+module borrowed_formula_move;
+mount core.logic.kripke.ModalForm;
+
+fn take_formula(borrowed: &Heap<ModalForm>) -> ModalForm {
+    **borrowed
+}
