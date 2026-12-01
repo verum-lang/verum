@@ -106,14 +106,9 @@ public fn fnv1_64(data: &[Byte]) -> UInt64 {
 }
 
 public fn fnv1a_64(data: &[Byte]) -> UInt64 {
-    let mut h = FNV_OFFSET_64;
-    let mut i: Int = 0;
-    while i < data.len() {
-        h = h ^ (data[i] as UInt64);
-        h = h * FNV_PRIME_64;
-        i = i + 1;
-    }
-    h
+    let mut hash = Fnv1a64.new();
+    hash.update(data);
+    hash.finalize()
 }
 
 // =============================================================================
@@ -148,7 +143,7 @@ implement Fnv1a64 {
         let mut i: Int = 0;
         while i < data.len() {
             h = h ^ (data[i] as UInt64);
-            h = h * FNV_PRIME_64;
+            h = h *% FNV_PRIME_64;
             i = i + 1;
         }
         self.state = h;

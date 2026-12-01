@@ -5,7 +5,7 @@
 // `core/security/permission.vr` — PermissionScope router scope tags.
 // =============================================================================
 
-mount core.security.permission.PermissionScope;
+mount core.security.permission.{PermissionScope, stable_path_id, stable_address_id};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
@@ -152,6 +152,25 @@ fn test_permission_scope_cryptography_wire_tag_is_5() {
 fn test_permission_scope_time_wire_tag_is_6() {
     let s: PermissionScope = PermissionScope.Time;
     assert_eq(s.to_wire_tag(), 6_u32);
+}
+
+@test
+fn test_stable_path_ids_use_utf8_bytes() {
+    assert_eq(stable_path_id(&""), 0xCBF29CE484222325_u64);
+    assert_eq(stable_path_id(&"hello"), 0xA430D84680AABD0B_u64);
+    assert_eq(stable_path_id(&"/tmp/数据"), 0x04BD1136FD2614C8_u64);
+}
+
+@test
+fn test_stable_address_ids_use_decimal_ports() {
+    assert_eq(stable_address_id(&"", 0_u16), 0x081E1407B4DA01C7_u64);
+    assert_eq(stable_address_id(&"test", 9_u16), 0x8D2A73DC855D3A7C_u64);
+    assert_eq(stable_address_id(&"test", 10_u16), 0x3C789BB69D81952C_u64);
+    assert_eq(stable_address_id(&"test", 100_u16), 0x4285B34DA3305E94_u64);
+    assert_eq(stable_address_id(&"test", 1000_u16), 0x398E50EC4B30D0AC_u64);
+    assert_eq(stable_address_id(&"test", 10000_u16), 0xFDA41D83C3F27914_u64);
+    assert_eq(stable_address_id(&"[::1]", 443_u16), 0xF502087854756137_u64);
+    assert_eq(stable_address_id(&"münchen", 65535_u16), 0x5DE56F86BCFD8991_u64);
 }
 
 fn main() {}

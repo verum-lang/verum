@@ -62,9 +62,7 @@
     lifecycle: Lifecycle.Definition
 )
 module core.security.permission;
-// Mounted rather than inherited: §4ter — the prelude carries only what
-// the LANGUAGE requires, and this is library API.
-mount core.time.{Time};
+mount core.hash.fast.fnv.{Fnv1a64, fnv1a_64};
 
 // =============================================================================
 // 1. Capability scope — coarse-grained namespace.
@@ -408,49 +406,21 @@ public fn stable_path_id(path: &Text) -> UInt64 {
 /// `"host:port"`) into a stable `target_id` for
 /// `PermissionScope.Network`.
 public fn stable_address_id(host: &Text, port: UInt16) -> UInt64 {
-    let mut buf: List<Byte> = List.with_capacity(host.byte_len() + 7);
-    buf.extend_from_slice(host.as_bytes());
-    buf.push(58_u8); // ':'
-    buf.extend_from_slice(format_u16_decimal(port).as_bytes());
-    fnv1a_64(buf.as_slice())
-}
+    // A colon and the decimal spelling of a UInt16 fit in six bytes.
+    let mut suffix: [Byte; 6] = [0_u8; 6];
+    let mut start = 6;
+    let mut remaining = port;
+    loop {
+        start -= 1;
+        suffix[start] = 48_u8 + ((remaining % 10_u16) as Byte);
+        remaining = remaining / 10_u16;
+        if remaining == 0_u16 { break; }
+    }
+    start -= 1;
+    suffix[start] = 58_u8;
 
-/// FNV-1a 64-bit. Inlined here to avoid pulling in
-/// `core.hash.fast.fnv` from the gating hot path — that
-/// module is part of the layer-2 crypto stack and would
-/// circular-import.
-fn fnv1a_64(bytes: &[Byte]) -> UInt64 {
-    let mut hash: UInt64 = 14_695_981_039_346_656_037_u64;
-    let prime: UInt64 = 1_099_511_628_211_u64;
-    let mut i: Int = 0;
-    while i < bytes.len() {
-        hash = hash ^ (bytes[i] as UInt64);
-        hash = hash *% prime; // wrapping mul
-        i = i + 1;
-    }
-    hash
-}
-
-/// Render a `UInt16` as decimal text. Used by
-/// `stable_address_id`; lives here so the hot path doesn't pull
-/// in `core.text.format`.
-fn format_u16_decimal(n: UInt16) -> Text {
-    if n == 0_u16 {
-        return "0".to_text();
-    }
-    let mut digits: [Byte; 5] = [0_u8, 0_u8, 0_u8, 0_u8, 0_u8];
-    let mut len: Int = 0;
-    let mut v: UInt16 = n;
-    while v > 0_u16 {
-        digits[len] = ((v % 10_u16) as Byte) + 48_u8; // '0'
-        v = v / 10_u16;
-        len = len + 1;
-    }
-    let mut out: List<Byte> = List.with_capacity(len);
-    let mut i: Int = len - 1;
-    while i >= 0 {
-        out.push(digits[i]);
-        i = i - 1;
-    }
-    Text.from_utf8_lossy(out.as_slice())
+    let mut hash = Fnv1a64.new();
+    hash.update(host.as_bytes());
+    hash.update(&suffix[start..]);
+    hash.finalize()
 }
