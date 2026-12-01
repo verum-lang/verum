@@ -44,7 +44,7 @@
 module core.meta.quote;
 
 mount core.{Text, List, Maybe};
-mount meta.token.{TokenStream, Token, TokenTree, TokenKind, Delimiter, TokenGroup, Keyword};
+mount meta.token.{TokenStream, Token, TokenTree, Delimiter, TokenGroup, Keyword, Spacing, Literal as TokenLiteral};
 mount meta.span.{MetaSpan};
 mount meta.contexts.{AstAccess, ToTokens};
 
@@ -64,29 +64,11 @@ mount meta.contexts.{AstAccess, ToTokens};
 
 /// ```verum
 /// meta fn build_struct(name: Text, fields: List<(Text, Text)>) -> TokenStream {
-///  let mut builder = QuoteBuilder.new();
-///
-
-///  builder
-///  .keyword("type")
-///  .ident(name)
-///  .keyword("is")
-///  .brace_open();
-///
-
+///  let mut group = QuoteBuilder.new().keyword("type").ident(name).keyword("is").brace_open();
 ///  for (field_name, field_type) in fields {
-///  builder
-///  .ident(field_name)
-///  .punct(':')
-///  .ident(field_type)
-///  .punct(',');
+///      group = group.ident(field_name).punct(':').ident(field_type).punct(',');
 ///  }
-///
-
-///  builder.brace_close();
-///
-
-///  builder.build()
+///  group.close().build()
 /// }
 /// ```
 public type QuoteBuilder is {
@@ -122,41 +104,43 @@ implement QuoteBuilder {
     // Basic Tokens
     // =========================================================================
 
+    fn push_token(&mut self, token: Token) {
+        self.tokens.push(TokenTree.Leaf(token.with_span(self.span)));
+    }
+
     /// Add identifier
     public fn ident(mut self, name: Text) -> Self {
-        self.tokens.push(TokenTree.Leaf(Token.ident_spanned(name, self.span)));
+        self.push_token(Token.ident(name));
         self
     }
 
     /// Add keyword
     public fn keyword(mut self, kw: Text) -> Self {
-        self.tokens.push(TokenTree.Leaf(Token {
-            kind: TokenKind.Kw(keyword_from_str(kw)),
-            span: self.span,
-        }));
+        let keyword = Keyword.from_name(&kw).expect("unsupported quote keyword");
+        self.push_token(Token.keyword(keyword));
         self
     }
 
     /// Add punctuation (joint with next)
     public fn punct_joint(mut self, ch: Char) -> Self {
-        self.tokens.push(TokenTree.Leaf(Token.punct(ch, Spacing.Joint)));
+        self.push_token(Token.punct(ch, Spacing.Joint));
         self
     }
 
     /// Add punctuation (alone)
     public fn punct(mut self, ch: Char) -> Self {
-        self.tokens.push(TokenTree.Leaf(Token.punct(ch, Spacing.Alone)));
+        self.push_token(Token.punct(ch, Spacing.Alone));
         self
     }
 
     /// Add multi-character operator
     public fn operator(mut self, op: Text) -> Self {
-        let chars: List<Char> = op.chars().collect();
-        let len = chars.len();
-
-        for (i, ch) in chars.iter().enumerate() {
-            let spacing = if i < len - 1 { Spacing.Joint } else { Spacing.Alone };
-            self.tokens.push(TokenTree.Leaf(Token.punct(*ch, spacing)));
+        let mut chars = op.chars();
+        let mut current = chars.next();
+        while let Maybe.Some(ch) = current {
+            current = chars.next();
+            let spacing = if current.is_some() { Spacing.Joint } else { Spacing.Alone };
+            self.push_token(Token.punct(ch, spacing));
         }
         self
     }
@@ -167,31 +151,31 @@ implement QuoteBuilder {
 
     /// Add integer literal
     public fn int_lit(mut self, value: Int) -> Self {
-        self.tokens.push(TokenTree.Leaf(Token.literal(Literal.int(value))));
+        self.push_token(Token.literal(TokenLiteral.int(value)));
         self
     }
 
     /// Add float literal
     public fn float_lit(mut self, value: Float64) -> Self {
-        self.tokens.push(TokenTree.Leaf(Token.literal(Literal.float(value))));
+        self.push_token(Token.literal(TokenLiteral.float(value)));
         self
     }
 
     /// Add string literal
     public fn string_lit(mut self, value: Text) -> Self {
-        self.tokens.push(TokenTree.Leaf(Token.literal(Literal.string(value))));
+        self.push_token(Token.literal(TokenLiteral.string(value)));
         self
     }
 
     /// Add char literal
     public fn char_lit(mut self, value: Char) -> Self {
-        self.tokens.push(TokenTree.Leaf(Token.literal(Literal.char(value))));
+        self.push_token(Token.literal(TokenLiteral.char(value)));
         self
     }
 
     /// Add boolean literal
     public fn bool_lit(mut self, value: Bool) -> Self {
-        self.tokens.push(TokenTree.Leaf(Token.literal(Literal.bool(value))));
+        self.push_token(Token.literal(TokenLiteral.bool(value)));
         self
     }
 
@@ -199,32 +183,19 @@ implement QuoteBuilder {
     // Delimiters
     // =========================================================================
 
-    /// Open parenthesis group
-    public fn paren_open(mut self) -> GroupBuilder {
-        GroupBuilder {
-            parent: self,
-            delimiter: Delimiter.Parenthesis,
-            tokens: List.new(),
-        }
+    fn open_group(self, delimiter: Delimiter) -> GroupBuilder {
+        let inner = Self.new_spanned(self.span);
+        GroupBuilder { parent: self, delimiter, inner }
     }
+
+    /// Open parenthesis group
+    public fn paren_open(self) -> GroupBuilder { self.open_group(Delimiter.Parenthesis) }
 
     /// Open brace group
-    public fn brace_open(mut self) -> GroupBuilder {
-        GroupBuilder {
-            parent: self,
-            delimiter: Delimiter.Brace,
-            tokens: List.new(),
-        }
-    }
+    public fn brace_open(self) -> GroupBuilder { self.open_group(Delimiter.Brace) }
 
     /// Open bracket group
-    public fn bracket_open(mut self) -> GroupBuilder {
-        GroupBuilder {
-            parent: self,
-            delimiter: Delimiter.Bracket,
-            tokens: List.new(),
-        }
-    }
+    public fn bracket_open(self) -> GroupBuilder { self.open_group(Delimiter.Bracket) }
 
     /// Add parenthesized group
     public fn paren(self, inner: TokenStream) -> Self {
@@ -243,11 +214,9 @@ implement QuoteBuilder {
 
     /// Add group with delimiter
     public fn group(mut self, delimiter: Delimiter, inner: TokenStream) -> Self {
-        self.tokens.push(TokenTree.Grouped(TokenGroup {
-            delimiter,
-            tokens: inner,
-            span: self.span,
-        }));
+        let mut tree = TokenTree.Grouped(TokenGroup.new(delimiter, inner));
+        tree.set_span(self.span);
+        self.tokens.push(tree);
         self
     }
 
@@ -256,28 +225,27 @@ implement QuoteBuilder {
     // =========================================================================
 
     /// Interpolate token stream
-    public fn splice(mut self, tokens: TokenStream) -> Self {
-        self.tokens.extend(tokens.to_trees());
+    public fn splice(mut self, mut tokens: TokenStream) -> Self {
+        self.tokens.append(tokens.trees_mut());
         self
     }
 
     /// Interpolate value implementing ToTokens
-    public fn interpolate<T: ToTokens>(mut self, value: T) -> Self using AstAccess {
-        let tokens = value.to_tokens();
-        self.tokens.extend(tokens.to_trees());
-        self
+    public fn interpolate<T: ToTokens>(self, value: T) -> Self using AstAccess {
+        self.splice(value.to_tokens())
     }
 
     /// Interpolate list with separator
     public fn join<T: ToTokens>(mut self, items: List<T>, separator: Text) -> Self using AstAccess {
-        let len = items.len();
-        for (i, item) in items.iter().enumerate() {
-            self = self.interpolate(item);
-            if i < len - 1 {
-                for ch in separator.chars() {
-                    self = self.punct(ch);
-                }
+        let mut source = items.into_iter();
+        let mut first = true;
+        while let Maybe.Some(item) = source.next() {
+            if !first {
+                let mut chars = separator.chars();
+                while let Maybe.Some(ch) = chars.next() { self = self.punct(ch); }
             }
+            self = self.interpolate(item);
+            first = false;
         }
         self
     }
@@ -361,56 +329,43 @@ implement QuoteBuilder {
 public type GroupBuilder is {
     parent: QuoteBuilder,
     delimiter: Delimiter,
-    tokens: List<TokenTree>,
+    inner: QuoteBuilder,
 };
 
 implement GroupBuilder {
-    /// Add identifier
+    /// Add an identifier with this group's span.
     public fn ident(mut self, name: Text) -> Self {
-        self.tokens.push(TokenTree.Leaf(Token.ident_spanned(name, self.parent.span)));
+        self.inner = self.inner.ident(name);
         self
     }
 
-    /// Add punctuation
+    /// Add punctuation with this group's span.
     public fn punct(mut self, ch: Char) -> Self {
-        self.tokens.push(TokenTree.Leaf(Token.punct(ch, Spacing.Alone)));
+        self.inner = self.inner.punct(ch);
         self
     }
 
-    /// Add keyword
+    /// Add a keyword with this group's span.
     public fn keyword(mut self, kw: Text) -> Self {
-        self.tokens.push(TokenTree.Leaf(Token {
-            kind: TokenKind.Kw(keyword_from_str(kw)),
-            span: self.parent.span,
-        }));
+        self.inner = self.inner.keyword(kw);
         self
     }
 
-    /// Splice token stream
+    /// Splice the supplied trees, preserving their spans.
     public fn splice(mut self, tokens: TokenStream) -> Self {
-        self.tokens.extend(tokens.to_trees());
+        self.inner = self.inner.splice(tokens);
         self
     }
 
-    /// Close group and return to parent builder
-    public fn close(mut self) -> QuoteBuilder {
-        let group = TokenGroup {
-            delimiter: self.delimiter,
-            tokens: TokenStream.from_trees(self.tokens),
-            span: self.parent.span,
-        };
-        self.parent.tokens.push(TokenTree.Grouped(group));
-        self.parent
+    /// Close the group and return the enclosing builder.
+    public fn close(self) -> QuoteBuilder {
+        self.parent.group(self.delimiter, self.inner.build())
     }
 }
 
 // =============================================================================
 // Helper Functions
 // =============================================================================
-
-/// Convert string to keyword (compiler intrinsic)
-@compiler_intrinsic
-fn keyword_from_str(s: Text) -> Keyword;
 
 /// Create token stream from format string with interpolations
 ///
@@ -483,26 +438,24 @@ public fn ident(name: Text) -> TokenStream {
 
 /// Create token stream with single string literal
 public fn string(value: Text) -> TokenStream {
-    TokenStream.literal(Literal.string(value))
+    TokenStream.literal(TokenLiteral.string(value))
 }
 
 /// Create token stream with single integer literal
 public fn int(value: Int) -> TokenStream {
-    TokenStream.literal(Literal.int(value))
+    TokenStream.literal(TokenLiteral.int(value))
 }
 
 /// Join multiple token streams with separator
 public fn join_with(streams: List<TokenStream>, sep: TokenStream) -> TokenStream {
-    let mut result = TokenStream.empty();
-    let len = streams.len();
-
-    for (i, stream) in streams.iter().enumerate() {
-        result = result.append(stream.clone());
-        if i < len - 1 {
-            result = result.append(sep.clone());
-        }
+    let mut source = streams.into_iter();
+    let mut result = match source.next() {
+        Maybe.Some(first) => first,
+        Maybe.None => return TokenStream.empty(),
+    };
+    while let Maybe.Some(next) = source.next() {
+        result = result.append(sep.clone()).append(next);
     }
-
     result
 }
 

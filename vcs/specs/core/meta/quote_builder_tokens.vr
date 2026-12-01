@@ -1,0 +1,107 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: meta, quote, tokens, ownership
+
+module public_token_quotes;
+mount core.meta.quote.{QuoteBuilder, join_with};
+mount core.meta.token.{TokenStream, TokenTree, Token, Literal, Keyword, Spacing, Delimiter};
+mount core.meta.span.MetaSpan;
+
+fn kw(token: &Token, expected: Keyword) -> Bool {
+    match (token.as_keyword(), expected) {
+        (Maybe.Some(Keyword.Fn), Keyword.Fn) | (Maybe.Some(Keyword.SomeKw), Keyword.SomeKw)
+        | (Maybe.Some(Keyword.Mount), Keyword.Mount) | (Maybe.Some(Keyword.Return), Keyword.Return) => true,
+        _ => false,
+    }
+}
+
+fn probe_keywords_and_span() -> Int {
+    let span = MetaSpan.def_site();
+    let s = QuoteBuilder.new_spanned(span).keyword("fn").keyword("Some").keyword("mount").build();
+    let flat = s.flatten();
+    if flat.len() != 3 || !kw(&flat[0], Keyword.Fn) || !kw(&flat[1], Keyword.SomeKw) || !kw(&flat[2], Keyword.Mount) { return 0; }
+    if s.trees()[0].span() == span && s.trees()[1].span() == span && s.trees()[2].span() == span
+        && Keyword.from_name("ordinary") is Maybe.None && Keyword.from_name("some") is Maybe.None
+        && Keyword.from_name("link") is Maybe.Some(Keyword.Link) { 1 } else { 0 }
+}
+
+fn probe_operator_and_literals() -> Int {
+    let span = MetaSpan.mixed_site();
+    let s = QuoteBuilder.new_spanned(span).operator("").operator("->").int_lit(37)
+        .string_lit("tag").char_lit('z').bool_lit(true).float_lit(1.5).build();
+    let flat = s.flatten();
+    if flat.len() != 7 { return 0; }
+    if !(flat[0].as_punct() is Maybe.Some(('-', Spacing.Joint))) || !(flat[1].as_punct() is Maybe.Some(('>', Spacing.Alone))) { return 0; }
+    let whole = match flat[2].as_literal() { Maybe.Some(lit) => lit.as_int().unwrap_or(-1), _ => -1 };
+    let word = match flat[3].as_literal() { Maybe.Some(lit) => match lit.as_string() { Maybe.Some(text) => text == "tag", _ => false }, _ => false };
+    let decimal = match flat[6].as_literal() { Maybe.Some(lit) => lit.as_float().unwrap_or(0.0) == 1.5, _ => false };
+    if whole == 37 && word && decimal && flat[4].as_literal() is Maybe.Some(Literal.Char('z'))
+        && flat[5].as_literal() is Maybe.Some(Literal.Bool(true)) && s.trees()[6].span() == span { 1 } else { 0 }
+}
+
+fn probe_nested_splice() -> Int {
+    let outer = MetaSpan.def_site();
+    let original = TokenStream.from_token(Token.ident_spanned("placed", MetaSpan.mixed_site()));
+    let s = QuoteBuilder.new_spanned(outer).ident("before").brace_open().keyword("return").splice(original)
+        .punct(';').close().bracket(TokenStream.ident("inside")).build();
+    if s.len() != 3 { return 0; }
+    match (s.trees()[1].as_group(), s.trees()[2].as_group()) {
+        (Maybe.Some(body), Maybe.Some(tail)) if body.delimiter() is Delimiter.Brace && tail.delimiter() is Delimiter.Bracket => {
+            let children = body.tokens();
+            if children.len() != 3 || s.trees()[1].span() != outer { return 0; }
+            let leaves = children.flatten();
+            if kw(&leaves[0], Keyword.Return) && leaves[1].as_ident().unwrap_or("") == "placed"
+                && children.trees()[1].span() == MetaSpan.mixed_site() && children.trees()[2].span() == outer
+                && leaves[2].as_punct() is Maybe.Some((';', Spacing.Alone)) { 1 } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+fn probe_joined_streams() -> Int {
+    let separator = TokenStream.ident("gap").wrap(Delimiter.Parenthesis);
+    let mut streams = List.of(TokenStream.ident("a"));
+    streams.push(TokenStream.ident("b"));
+    streams.push(TokenStream.ident("c"));
+    let joined = join_with(streams, separator);
+    let leaves = joined.flatten();
+    if leaves.len() != 5 || joined.len() != 5 { return 0; }
+    if leaves[0].as_ident().unwrap_or("") == "a" && leaves[1].as_ident().unwrap_or("") == "gap"
+        && leaves[2].as_ident().unwrap_or("") == "b" && leaves[3].as_ident().unwrap_or("") == "gap"
+        && leaves[4].as_ident().unwrap_or("") == "c" && joined.trees()[1].is_group() && joined.trees()[3].is_group()
+        && join_with(List.new(), TokenStream.ident("unused")).is_empty()
+        && join_with(List.of(TokenStream.ident("only")), TokenStream.ident("unused")).len() == 1 { 1 } else { 0 }
+}
+
+fn probe_cloned_stream() -> Int {
+    let source = TokenStream.from_token(Token.ident_spanned("x", MetaSpan.def_site())).wrap(Delimiter.Bracket);
+    let copy = source.clone();
+    let mut trees = copy.into_trees();
+    trees[0].set_span(MetaSpan.mixed_site());
+    if trees[0].span() == MetaSpan.mixed_site() && source.trees()[0].span() == MetaSpan.def_site()
+        && source.flatten()[0].as_ident().unwrap_or("") == "x" { 1 } else { 0 }
+}
+
+fn probe_declaration_builder() -> Int {
+    let params = TokenStream.ident("input");
+    let ret = TokenStream.ident("Int");
+    let body = QuoteBuilder.new().let_binding("copy", TokenStream.ident("input")).build();
+    let function = QuoteBuilder.new().function("read", params, ret, body).build();
+    if function.len() != 7 { return 0; }
+    match (function.trees()[2].as_group(), function.trees()[6].as_group()) {
+        (Maybe.Some(args), Maybe.Some(code)) if args.delimiter() is Delimiter.Parenthesis && code.delimiter() is Delimiter.Brace => {
+            let leaves = code.tokens().flatten();
+            if args.tokens().len() == 1 && leaves.len() == 5 && leaves[0].as_keyword() is Maybe.Some(Keyword.Let)
+                && leaves[1].as_ident().unwrap_or("") == "copy" && leaves[2].as_punct() is Maybe.Some(('=', Spacing.Alone))
+                && leaves[3].as_ident().unwrap_or("") == "input" && leaves[4].as_punct() is Maybe.Some((';', Spacing.Alone)) { 1 } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+fn main() -> Int {
+    if probe_keywords_and_span() == 1 && probe_operator_and_literals() == 1 && probe_nested_splice() == 1
+        && probe_joined_streams() == 1 && probe_cloned_stream() == 1 && probe_declaration_builder() == 1 { 0 } else { 1 }
+}

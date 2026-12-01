@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E312
+// @tags: meta, tokens, borrow
+module quote_string_loan;
+mount core.meta.token.{Literal, Token};
+
+fn rejected() -> Maybe<&Text> {
+    let own = Token.literal(Literal.string("owned"));
+    let value = own.as_literal()?;
+    value.as_string()
+}

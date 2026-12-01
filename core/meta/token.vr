@@ -52,6 +52,7 @@ module core.meta.token;
 
 mount core.{Result, Maybe, Text, List, Iterator};
 mount core.base.Bytes;
+mount core.base.memory.replace;
 mount meta.span.{MetaSpan};
 
 // =============================================================================
@@ -216,6 +217,11 @@ implement TokenStream {
     /// Get mutable reference to token trees
     public fn trees_mut(&mut self) -> &mut List<TokenTree> {
         &mut self.tokens
+    }
+
+    /// Consume the stream and transfer its top-level trees in source order.
+    public fn into_trees(mut self) -> List<TokenTree> {
+        replace(&mut self.tokens, List.new())
     }
 
     /// Copy the complete trees, including their delimiter and span metadata.
@@ -415,6 +421,10 @@ implement TokenStream {
     fn recalculate_span(&mut self) {
         self.span = Self.covering_span(&self.tokens);
     }
+}
+
+implement Clone for TokenStream {
+    fn clone(&self) -> Self { TokenStream { tokens: self.to_trees(), span: self.span } }
 }
 
 // Implement concatenation via +
@@ -642,12 +652,22 @@ implement Token {
         }
     }
 
+    /// Get the keyword carried by this token.
+    public fn as_keyword(&self) -> Maybe<Keyword> {
+        match &self.kind { TokenKind.Kw(keyword) => Maybe.Some(keyword.clone()), _ => Maybe.None }
+    }
+
     /// Check if this is a literal
     public fn is_literal(&self) -> Bool {
         match self.kind {
             TokenKind.Lit(_) => true,
             _ => false,
         }
+    }
+
+    /// Borrow the literal payload carried by this token.
+    public fn as_literal(&self) -> Maybe<&Literal> {
+        match &self.kind { TokenKind.Lit(literal) => Maybe.Some(literal), _ => Maybe.None }
     }
 
     /// Check if this is punctuation
@@ -783,7 +803,56 @@ public type Keyword is
     | Implement | Extends | Protocol
     | Where | As | Mut | Ref
     | True | False | NoneKw | SomeKw
-    | Self_ | Super;
+    | Self_ | Super
+    | Mount | Link;
+
+implement Keyword {
+    /// Resolve a source spelling represented by this keyword vocabulary.
+    public fn from_name(name: &Text) -> Maybe<Self> {
+        match name {
+            "let" => Maybe.Some(Keyword.Let),
+            "fn" => Maybe.Some(Keyword.Fn),
+            "is" => Maybe.Some(Keyword.Is),
+            "type" => Maybe.Some(Keyword.Type),
+            "module" => Maybe.Some(Keyword.Module),
+            "pub" | "public" => Maybe.Some(Keyword.Public),
+            "private" => Maybe.Some(Keyword.Private),
+            "if" => Maybe.Some(Keyword.If),
+            "else" => Maybe.Some(Keyword.Else),
+            "match" => Maybe.Some(Keyword.Match),
+            "for" => Maybe.Some(Keyword.For),
+            "while" => Maybe.Some(Keyword.While),
+            "loop" => Maybe.Some(Keyword.Loop),
+            "in" => Maybe.Some(Keyword.In),
+            "return" => Maybe.Some(Keyword.Return),
+            "break" => Maybe.Some(Keyword.Break),
+            "continue" => Maybe.Some(Keyword.Continue),
+            "meta" => Maybe.Some(Keyword.Meta),
+            "pure" => Maybe.Some(Keyword.Pure),
+            "async" => Maybe.Some(Keyword.Async),
+            "await" => Maybe.Some(Keyword.Await),
+            "using" => Maybe.Some(Keyword.Using),
+            "provide" => Maybe.Some(Keyword.Provide),
+            "context" => Maybe.Some(Keyword.Context),
+            "implement" => Maybe.Some(Keyword.Implement),
+            "extends" => Maybe.Some(Keyword.Extends),
+            "protocol" => Maybe.Some(Keyword.Protocol),
+            "where" => Maybe.Some(Keyword.Where),
+            "as" => Maybe.Some(Keyword.As),
+            "mut" => Maybe.Some(Keyword.Mut),
+            "ref" => Maybe.Some(Keyword.Ref),
+            "true" => Maybe.Some(Keyword.True),
+            "false" => Maybe.Some(Keyword.False),
+            "None" => Maybe.Some(Keyword.NoneKw),
+            "Some" => Maybe.Some(Keyword.SomeKw),
+            "self" => Maybe.Some(Keyword.Self_),
+            "super" => Maybe.Some(Keyword.Super),
+            "mount" => Maybe.Some(Keyword.Mount),
+            "link" => Maybe.Some(Keyword.Link),
+            _ => Maybe.None,
+        }
+    }
+}
 
 // =============================================================================
 // Literal
@@ -807,6 +876,21 @@ public type Literal is
     | ByteString(Bytes);
 
 implement Literal {
+    /// Read the stored integer independently of its optional suffix.
+    public fn as_int(&self) -> Maybe<Int> {
+        match self { Literal.Int { value, .. } => Maybe.Some(*value), _ => Maybe.None }
+    }
+
+    /// Read the stored floating-point value independently of its optional suffix.
+    public fn as_float(&self) -> Maybe<Float64> {
+        match self { Literal.Float { value, .. } => Maybe.Some(*value), _ => Maybe.None }
+    }
+
+    /// Borrow the contents of a string literal, including raw and format strings.
+    public fn as_string(&self) -> Maybe<&Text> {
+        match self { Literal.String { value, .. } => Maybe.Some(value), _ => Maybe.None }
+    }
+
     /// Create integer literal
     public fn int(value: Int) -> Self {
         Literal.Int { value, suffix: Maybe.None }

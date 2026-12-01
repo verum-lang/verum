@@ -1,0 +1,10 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: unsupported quote keyword
+// @tags: meta, quote, tokens
+module unrecognized_quote_word;
+mount core.meta.quote.QuoteBuilder;
+fn probe_unknown() -> Int { QuoteBuilder.new().keyword("ordinary").build().len() }
+
+fn main() -> Int { probe_unknown() }
