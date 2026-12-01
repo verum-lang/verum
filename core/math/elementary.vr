@@ -548,7 +548,7 @@ public fn cbrt(x: Float) -> Float {
 
     // Initial guess using bit manipulation
     let bits = abs_x.to_bits();
-    let guess_bits = (bits / 3) + 0x2A9F7893F0000000;
+    let guess_bits: Int = (bits / 3) + 0x2A9F7893F0000000;
     let mut y = Float.from_bits(guess_bits);
 
     // Newton-Raphson iterations: y = (2y + x/y²) / 3

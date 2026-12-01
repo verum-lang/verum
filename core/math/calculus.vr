@@ -61,7 +61,11 @@ where F: fn(Float) -> Float
 public fn diff_central<F>(f: F, x: Float, h: Float) -> Float
 where F: fn(Float) -> Float
 {
-    (f(x + h) - f(x - h)) / (2.0 * h)
+    central_difference(f(x + h), f(x - h), h)
+}
+
+fn central_difference(upper: Float, lower: Float, h: Float) -> Float {
+    (upper - lower) / (2.0 * h)
 }
 
 // Second derivative using central difference: f''(x) ≈ (f(x+h) - 2f(x) + f(x-h)) / h²
@@ -104,25 +108,22 @@ where F: fn(Float) -> Float
 {
     assert(order > 0 && order <= 10, "order must be between 1 and 10");
 
-    let mut table = Matrix.zeros(order, order);
-
-    // First column: central differences with decreasing h
+    // At column j the old slot is the previous row's estimate of order j.
+    let mut row: [Float; 10] = [0.0; 10];
+    let mut hi = h;
     for i in 0..order {
-        let hi = h / pow(2.0, i as Float);
-        table.set(i, 0, diff_central(&f, x, hi));
-    }
-
-    // Richardson extrapolation
-    for j in 1..order {
-        let factor = pow(4.0, j as Float);
-        for i in j..order {
-            let t1 = table.get(i, j - 1);
-            let t0 = table.get(i - 1, j - 1);
-            table.set(i, j, (factor * t1 - t0) / (factor - 1.0));
+        let mut estimate = central_difference(f(x + hi), f(x - hi), hi);
+        let mut factor = 4.0;
+        for j in 0..i {
+            let previous = row[j];
+            row[j] = estimate;
+            estimate = estimate + (estimate - previous) / (factor - 1.0);
+            factor = 4.0 * factor;
         }
+        row[i] = estimate;
+        hi = hi / 2.0;
     }
-
-    table.get(order - 1, order - 1)
+    row[order - 1]
 }
 
 // Gradient of a scalar function: ∇f(x)
@@ -230,7 +231,6 @@ where F: fn(Float) -> Float
 {
     assert(n > 0 && n % 2 == 0, "Simpson requires positive even n");
     let h = (b - a) / (n as Float);
-
     let mut sum = f(a) + f(b);
     for i in 1..n {
         let x = a + (i as Float) * h;
@@ -340,38 +340,56 @@ where F: fn(Float) -> Float
     sum * half_width
 }
 
-// Adaptive Simpson's rule with error control
+// A pending interval owns its sampled values. Subdivision reuses both
+// endpoints and the midpoint, so only two new samples are needed.
+type SimpsonInterval is {
+    left: Float, right: Float,
+    left_value: Float, middle_value: Float, right_value: Float,
+    estimate: Float, tolerance: Float, depth: USize,
+};
+
+fn simpson_interval(a: Float, b: Float, fa: Float, fm: Float, fb: Float) -> Float {
+    (b - a) / 6.0 * (fa + 4.0 * fm + fb)
+}
+
+// Adaptive Simpson's rule with error control.
 public fn adaptive_simpson<F>(f: F, a: Float, b: Float, tol: Float, max_depth: USize) -> Float
 where F: fn(Float) -> Float
 {
-    let whole = simpson(&f, a, b, 2);
-    adaptive_simpson_impl(&f, a, b, tol, max_depth, 0, whole)
-}
-
-fn adaptive_simpson_impl<F>(
-    f: &F,
-    a: Float,
-    b: Float,
-    tol: Float,
-    max_depth: USize,
-    depth: USize,
-    whole: Float,
-) -> Float
-where F: fn(Float) -> Float
-{
-    let mid = (a + b) / 2.0;
-    let left = simpson(f, a, mid, 2);
-    let right = simpson(f, mid, b, 2);
-    let delta = left + right - whole;
-
-    if depth >= max_depth || abs(delta) <= 15.0 * tol {
-        // Richardson extrapolation correction
-        left + right + delta / 15.0
-    } else {
-        let half_tol = tol / 2.0;
-        adaptive_simpson_impl(f, a, mid, half_tol, max_depth, depth + 1, left)
-            + adaptive_simpson_impl(f, mid, b, half_tol, max_depth, depth + 1, right)
+    let fa = f(a);
+    let fm = f((a + b) / 2.0);
+    let fb = f(b);
+    let mut pending: List<SimpsonInterval> = List.new();
+    pending.push(SimpsonInterval {
+        left: a, right: b, left_value: fa, middle_value: fm, right_value: fb,
+        estimate: simpson_interval(a, b, fa, fm, fb), tolerance: tol, depth: 0,
+    });
+    let mut total = 0.0;
+    while let Maybe.Some(panel) = pending.pop() {
+        let mid = (panel.left + panel.right) / 2.0;
+        let left_mid = f((panel.left + mid) / 2.0);
+        let right_mid = f((mid + panel.right) / 2.0);
+        let left = simpson_interval(panel.left, mid, panel.left_value, left_mid, panel.middle_value);
+        let right = simpson_interval(mid, panel.right, panel.middle_value, right_mid, panel.right_value);
+        let delta = left + right - panel.estimate;
+        if panel.depth >= max_depth || abs(delta) <= 15.0 * panel.tolerance {
+            total = total + left + right + delta / 15.0;
+        } else {
+            let tol: Float = panel.tolerance / 2.0;
+            let depth: USize = panel.depth + 1;
+            pending.push(SimpsonInterval {
+                left: mid, right: panel.right, left_value: panel.middle_value,
+                middle_value: right_mid, right_value: panel.right_value,
+                estimate: right, tolerance: tol, depth,
+            });
+            pending.push(SimpsonInterval {
+                left: panel.left, right: mid, left_value: panel.left_value,
+                middle_value: left_mid, right_value: panel.middle_value,
+                estimate: left, tolerance: tol, depth,
+            });
+        }
     }
+    total
 }
 
 // =============================================================================
@@ -716,7 +734,7 @@ where F: fn(Float) -> Float
         }
 
         let h = optimal_h(x);
-        let dfx = diff_central(&f, x, h);
+        let dfx = central_difference(f(x + h), f(x - h), h);
         if abs(dfx) < EPSILON {
             return RootResult.NoConvergence(x);
         }
@@ -888,7 +906,7 @@ where
 
     for iter in 0..max_iter {
         let g = grad_f(&x);
-        let g_norm = g.norm_l2();
+        let g_norm = g.norm_l2<Float>();
 
         if g_norm < tol {
             return OptimResult {
@@ -931,7 +949,7 @@ where
 
     for iter in 0..max_iter {
         let g = grad_f(&x);
-        let g_norm = g.norm_l2();
+        let g_norm = g.norm_l2<Float>();
 
         if g_norm < tol {
             return OptimResult {
@@ -998,7 +1016,7 @@ where
 
     for iter in 0..max_iter {
         let g = grad_f(&x);
-        let g_norm = g.norm_l2();
+        let g_norm = g.norm_l2<Float>();
 
         if g_norm < tol {
             return OptimResult {
@@ -1015,7 +1033,7 @@ where
         let mut neg_g = g.clone();
         neg_g.scale(-1.0);
 
-        match solve(&hess, &neg_g) {
+        match solve<Float, Float>(&hess, &neg_g) {
             Maybe.Some(p) => {
                 // Line search along Newton direction
                 let mut alpha = 1.0;
@@ -1078,7 +1096,7 @@ where
     let mut h_inv = Matrix.eye(n);
 
     for iter in 0..max_iter {
-        let g_norm = g.norm_l2();
+        let g_norm = g.norm_l2<Float>();
         if g_norm < tol {
             return OptimResult {
                 x,
