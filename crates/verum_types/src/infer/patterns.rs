@@ -39,12 +39,21 @@ fn freshen_template_vars(ty: &Type) -> Type {
     ty.apply_subst(&subst)
 }
 
+/// A predicate restricts which values can appear. Matching those values uses
+/// the same constructor and reference layout as their base type.
+fn pattern_storage(mut ty: &Type) -> &Type {
+    while let Type::Refined { base, .. } = ty {
+        ty = base;
+    }
+    ty
+}
+
 /// Destructuring borrows each field through every reference to the scrutinee.
 /// An intervening shared reference cannot lend exclusive access to a nested value.
 fn pattern_field_type(scrutinee: &Type, field: &Type) -> Type {
     use verum_ast::expr::ReferenceKind;
 
-    let mut source = scrutinee;
+    let mut source = pattern_storage(scrutinee);
     let mut mutable = true;
     let mut borrow = None;
     while let Some((inner, exclusive, kind)) = source.reference_parts() {
@@ -54,7 +63,7 @@ fn pattern_field_type(scrutinee: &Type, field: &Type) -> Type {
             (Some(ReferenceKind::Managed), _) | (_, ReferenceKind::Managed) => ReferenceKind::Managed,
             _ => ReferenceKind::Checked,
         });
-        source = inner;
+        source = pattern_storage(inner);
     }
     match borrow {
         None => field.clone(),
@@ -64,9 +73,10 @@ fn pattern_field_type(scrutinee: &Type, field: &Type) -> Type {
     }
 }
 
-fn pattern_referent(mut ty: &Type) -> &Type {
+fn pattern_referent(ty: &Type) -> &Type {
+    let mut ty = pattern_storage(ty);
     while let Some((inner, _, _)) = ty.reference_parts() {
-        ty = inner;
+        ty = pattern_storage(inner);
     }
     ty
 }
@@ -517,7 +527,7 @@ impl TypeChecker {
         self.bind_place_pattern(
             pattern,
             TypeScheme::mono(pattern_field_type(scrutinee, field)),
-            scrutinee.reference_parts().is_some(),
+            pattern_storage(scrutinee).reference_parts().is_some(),
         )
     }
 
@@ -686,7 +696,7 @@ impl TypeChecker {
                 };
 
                 // Expand the scrutinee type and check if it's a variant
-                let mut expanded_ty = self.expand_generic_to_variant(&scheme.ty)?;
+                let mut expanded_ty = self.expand_generic_to_variant(pattern_referent(&scheme.ty))?;
 
                 // If the pattern is explicitly qualified and the qualifier
                 // resolves to a known variant type in scope, prefer the
@@ -914,7 +924,7 @@ impl TypeChecker {
                 };
 
                 // Expand Generic types like Maybe<T> and Result<T,E> to their variant form
-                let mut expanded_ty = self.expand_generic_to_variant(&scheme.ty)?;
+                let mut expanded_ty = self.expand_generic_to_variant(pattern_referent(&scheme.ty))?;
                 if crate::ctor_trace_enabled() {
                     let st = format!("{:?}", scheme.ty);
                     let et = format!("{:?}", expanded_ty);
@@ -2578,7 +2588,7 @@ impl TypeChecker {
 
                 // Try variant resolution first if scrutinee is a variant type
                 let variant_resolved = if let Some(ref name) = variant_name_str {
-                    let expanded = self.expand_generic_to_variant(&scheme.ty)?;
+                    let expanded = self.expand_generic_to_variant(pattern_referent(&scheme.ty))?;
                     if let Type::Variant(variants) = expanded {
                         variants
                             .get(name.as_str())
@@ -2710,7 +2720,7 @@ impl TypeChecker {
         self.collect_place_bindings(
             pattern,
             &pattern_field_type(scrutinee, field),
-            scrutinee.reference_parts().is_some(),
+            pattern_storage(scrutinee).reference_parts().is_some(),
         )
     }
 
@@ -2782,17 +2792,7 @@ impl TypeChecker {
                     }
                 };
 
-                // CRITICAL FIX: Auto-dereference reference types for variant pattern matching.
-                // This enables patterns like `match self { Prefix(s) => ... }` where self: &Component.
-                // Without this, the type checker fails with "variant pattern requires variant type, found &..."
-                //
-
-                // Spec: Variant patterns should implicitly dereference references, similar to Rust's
-                // match ergonomics that allow matching &T with T patterns.
-                let dereferenced_ty = self.unwrap_reference_type(ty);
-
-                // Expand the type to variant form (handles custom sum types)
-                let expanded_ty = self.expand_generic_to_variant(dereferenced_ty)?;
+                let expanded_ty = self.expand_generic_to_variant(pattern_referent(ty))?;
 
                 if let Type::Variant(variants) = &expanded_ty {
                     if let Some(payload_ty) = variants.get(&tag) {
