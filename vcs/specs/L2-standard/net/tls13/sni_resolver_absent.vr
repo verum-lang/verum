@@ -1,0 +1,18 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: tls13, sni, resolver
+// @expected-exit: 0
+module sni_strict_configuration;
+mount core.base.result.Result;
+mount core.base.maybe.Maybe;
+mount core.net.tls13.handshake.sni_resolver.{ServerNameResolver, SniResolveError, ExactMatchResolver};
+fn probe_no_name() -> Int {
+    let resolver = ExactMatchResolver.new();
+    match resolver.resolve(Maybe.None) {
+        Result.Err(SniResolveError.NoSniProvided) => 1,
+        _ => 0,
+    }
+}
+@main
+public fn main() -> Int { assert(probe_no_name() == 1); 0 }

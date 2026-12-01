@@ -4,56 +4,52 @@
 // @tags: tls13, rfc6066, sni, resolver, typecheck
 // @timeout: 10000
 
-mount core.net.tls13.handshake.{
-    ServerNameResolver, ServerIdentity, SniResolveError,
-    ExactMatchResolver, CertSigner,
-};
+module sni_resolver_typecheck;
+mount core.base.memory.Heap;
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.net.tls13.handshake.sni_resolver.{ServerNameResolver, ServerIdentity, SniResolveError, ExactMatchResolver};
+mount core.net.tls13.handshake.server_sm.CertSigner;
 mount core.net.tls13.sig_scheme.{SignatureScheme};
 mount core.net.tls13.error.{TlsError};
-mount core.collections.List;
+mount core.collections.list.List;
 
 // Simple always-Ed25519 signer stub — exercises the protocol.
-type StubSigner is ();
-
-implement StubSigner {
-    public fn new() -> StubSigner { () }
-}
+type StubSigner is { marker: Byte };
 
 implement CertSigner for StubSigner {
     fn sign(&self, _scheme: SignatureScheme, _signed_input: &[Byte]) -> Result<List<Byte>, TlsError> {
-        Ok([])
+        Result.Ok([])
     }
-    fn scheme(&self) -> SignatureScheme { SignatureScheme.Ed25519 }
+    fn scheme(&self) -> SignatureScheme { SignatureScheme.Ed25519Scheme }
 }
 
 fn build_identity() -> ServerIdentity {
-    ServerIdentity {
-        cert_chain: [],
-        signer:     Heap.new(StubSigner.new()),
-    }
+    let signer: Heap<dyn CertSigner> = Heap.new(StubSigner { marker: 0_u8 }) as Heap<dyn CertSigner>;
+    ServerIdentity.new([], signer)
 }
 
 fn exercise_resolver() -> Result<(), SniResolveError> {
-    let mut r = ExactMatchResolver.new();
-    r.add(Text.from("api.example.com"), build_identity());
-    r.add_wildcard(Text.from("*.example.com"), build_identity());
-    r.set_default(build_identity());
+    let r = ExactMatchResolver.new();
+    let r = r.with_exact(Text.from("api.example.com"), build_identity());
+    let r = r.with_wildcard(Text.from("*.example.com"), build_identity());
+    let r = r.with_default(build_identity());
 
     // Exact match wins.
     let sni_a = Text.from("api.example.com");
-    let _ = r.resolve(Some(&sni_a))?;
+    let _ = r.resolve(Maybe.Some(&sni_a))?;
 
     // Wildcard match: subdomain not in exact table.
     let sni_b = Text.from("www.example.com");
-    let _ = r.resolve(Some(&sni_b))?;
+    let _ = r.resolve(Maybe.Some(&sni_b))?;
 
     // Unmatched SNI → falls through to default.
     let sni_c = Text.from("elsewhere.test");
-    let _ = r.resolve(Some(&sni_c))?;
+    let _ = r.resolve(Maybe.Some(&sni_c))?;
 
     // No SNI offered → default.
-    let _ = r.resolve(None)?;
-    Ok(())
+    let _ = r.resolve(Maybe.None)?;
+    Result.Ok(())
 }
 
 fn main() {
