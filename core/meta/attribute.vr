@@ -240,11 +240,14 @@ implement Attribute {
     }
 
     /// Move the named arguments into owned key-value pairs in source order.
-    public fn into_key_values(self) -> List<(Text, MetaAttributeValue)> {
+    public fn into_key_values(mut self) -> List<(Text, MetaAttributeValue)> {
         let mut pairs: List<(Text, MetaAttributeValue)> = List.new();
-        for arg in self.args {
-            if let Maybe.Some(name) = arg.name { pairs.push((name, arg.value)); }
+        while !self.args.is_empty() {
+            let last = self.args.len() - 1;
+            let AttributeArg { name, value, .. } = self.args.remove(last);
+            if let Maybe.Some(key) = name { pairs.push((key, value)); }
         }
+        pairs.reverse();
         pairs
     }
 
@@ -284,28 +287,17 @@ implement Attribute {
 
     /// Check if attribute is compiler-known
     public fn is_builtin(&self) -> Bool {
-        let mut i = 0;
-        while i < BUILTIN_ATTRIBUTES.len() {
-            if self.name == BUILTIN_ATTRIBUTES[i] { return true; }
-            i += 1;
+        match self.name.as_str() {
+            "cfg" | "cfg_attr" | "derive" | "repr" | "align" | "packed" |
+            "inline" | "cold" | "hot" | "must_use" | "allow" | "warn" | "deny" | "forbid" |
+            "deprecated" | "doc" | "test" | "bench" | "ignore" |
+            "entry" | "no_mangle" | "export_name" | "link_name" |
+            "intrinsic" | "compiler_intrinsic" | "compiler_provided" | "compiler_type" |
+            "transparent" | "non_exhaustive" => true,
+            _ => false,
         }
-        false
     }
 }
-
-/// Built-in attribute names
-const BUILTIN_ATTRIBUTES: &[&Text] = &[
-    "cfg", "cfg_attr",
-    "derive",
-    "repr", "align", "packed",
-    "inline", "cold", "hot",
-    "must_use", "allow", "warn", "deny", "forbid",
-    "deprecated", "doc",
-    "test", "bench", "ignore",
-    "entry", "no_mangle", "export_name", "link_name",
-    "intrinsic", "compiler_intrinsic", "compiler_provided", "compiler_type",
-    "transparent", "non_exhaustive",
-];
 
 // =============================================================================
 // AttributeStyle
@@ -529,29 +521,25 @@ implement CfgPredicate {
                 }
             }
             MetaAttributeValue.Nested(args) if args.len() > 0 => {
-                if let Maybe.Some(first) = args.first() {
-                    if let Maybe.Some(name) = first.value.as_ident() {
-                        match name.as_str() {
-                            "all" | "any" => {
-                                let mut preds: List<CfgPredicate> = List.new();
-                                let mut i = 1;
-                                while i < args.len() {
-                                    if let Maybe.Some(child) = Self.parse_value(&args[i].value) {
-                                        preds.push(child);
-                                    }
-                                    i += 1;
+                if let Maybe.Some(name) = args[0].as_ident() {
+                    match name.as_str() {
+                        "all" | "any" => {
+                            let mut preds: List<CfgPredicate> = List.new();
+                            let mut i = 1;
+                            while i < args.len() {
+                                if let Maybe.Some(child) = Self.parse_value(&args[i].value) {
+                                    preds.push(child);
                                 }
-                                if name == "all" { Maybe.Some(CfgPredicate.All(preds)) }
-                                else { Maybe.Some(CfgPredicate.Any(preds)) }
+                                i += 1;
                             }
-                            "not" if args.len() == 2 => match Self.parse_value(&args[1].value) {
-                                Maybe.Some(child) => Maybe.Some(CfgPredicate.Not(Heap.new(child))),
-                                Maybe.None => Maybe.None,
-                            },
-                            _ => Maybe.None,
+                            if name == "all" { Maybe.Some(CfgPredicate.All(preds)) }
+                            else { Maybe.Some(CfgPredicate.Any(preds)) }
                         }
-                    } else {
-                        Maybe.None
+                        "not" if args.len() == 2 => match Self.parse_value(&args[1].value) {
+                            Maybe.Some(child) => Maybe.Some(CfgPredicate.Not(Heap.new(child))),
+                            Maybe.None => Maybe.None,
+                        },
+                        _ => Maybe.None,
                     }
                 } else {
                     Maybe.None
