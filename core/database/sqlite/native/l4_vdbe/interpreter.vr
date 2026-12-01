@@ -961,7 +961,10 @@ public fn step(state: &mut VdbeState, program: &VdbeProgram) -> StepResult {
                 arg_i = arg_i + 1;
             }
             let result: Register = match registry.kind_from_code(kind) {
-                Maybe.Some(k) => dispatch.eval_scalar(&k, &call_args),
+                Maybe.Some(k) => match dispatch.eval_scalar(&k, &call_args) {
+                    Result.Ok(value) => value,
+                    Result.Err(message) => return ExecError(1, message),
+                },
                 Maybe.None    => RNull,
             };
             state.regs.set(dst, result);

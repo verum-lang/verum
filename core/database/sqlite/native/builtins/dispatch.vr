@@ -43,7 +43,7 @@
 )
 module core.database.sqlite.native.builtins.dispatch;
 
-mount base.{Int};
+mount base.{Int, Result, Text};
 mount collections.List;
 
 // Register value type + the constructors this file names directly. The
@@ -123,8 +123,8 @@ fn invert_bool(r: Register) -> Register {
 
 /// Evaluate one built-in scalar call. `k` is the semantic kind the interpreter
 /// resolved from the opcode's wire code; `args` are its evaluated arguments.
-public fn eval_scalar(k: &ScalarKind, args: &List<Register>) -> Register {
-    match k {
+public fn eval_scalar(k: &ScalarKind, args: &List<Register>) -> Result<Register, Text> {
+    let value = match k {
         // ---- String -------------------------------------------------------
         KLength   => { let a0 = arg(args, 0); string_fns.length(&a0) }
         KLower    => { let a0 = arg(args, 0); string_fns.lower(&a0) }
@@ -192,7 +192,7 @@ public fn eval_scalar(k: &ScalarKind, args: &List<Register>) -> Register {
         KSoundex => { let a0 = arg(args, 0); string_fns.soundex(&a0) }
 
         // ---- Numeric / generic --------------------------------------------
-        KAbs   => { let a0 = arg(args, 0); numeric_fns.abs(&a0) }
+        KAbs   => { let a0 = arg(args, 0); return numeric_fns.abs(&a0); }
         KRound => {
             let a0 = arg(args, 0);
             let a1 = arg(args, 1);           // digits, RNull → 0
@@ -321,5 +321,6 @@ public fn eval_scalar(k: &ScalarKind, args: &List<Register>) -> Register {
             let a1 = arg(args, 1);
             datetime_fns.timediff(&a0, &a1, &clock)
         }
-    }
+    };
+    Result.Ok(value)
 }
