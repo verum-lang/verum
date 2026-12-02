@@ -1554,6 +1554,12 @@ impl TypeChecker {
         ty: &Type,
         visited: &mut std::collections::HashSet<Text>,
     ) -> bool {
+        // A named variant payload is a refinement of the stored value. Its
+        // predicate does not change ownership of that value.
+        let mut ty = ty;
+        while let Type::Refined { base, .. } = ty {
+            ty = base;
+        }
         // Transparent aliases bind their declaration parameters before we ask
         // whether the value owns a resource. A parameter underneath a reference
         // does not transfer ownership to the reference or its alias.

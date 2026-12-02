@@ -229,3 +229,31 @@ fn unrelated_positive_requirements_do_not_make_two_cleanup_domains_disjoint() {
         "{errors:#?}"
     );
 }
+
+#[test]
+fn imported_sum_ownership_follows_its_payloads() {
+    let library = r#"
+        public type affine Handle<T> is { number:Int };
+        public type Tree is Empty | Next(child:Handle<Tree>);
+        public type Tag is NoTag | Number(value:Int);
+        public type Borrowed is Absent | Ref(child:&Handle<Tree>);
+    "#;
+    for (name, owns_handle) in [("Tree", true), ("Tag", false), ("Borrowed", false)] {
+        let client = format!(
+            "mount library.{name};
+             fn take(item: {name}) -> Int {{ 1 }}
+             fn reuse(item: {name}) -> Int {{ take(item); take(item) }}"
+        );
+        let diagnostics = application(&client, library);
+        if owns_handle {
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            assert!(diagnostics[0].contains("E310") && diagnostics[0].contains("item"), "{diagnostics:?}");
+        } else {
+            assert!(diagnostics.is_empty(), "{name}: {diagnostics:?}");
+        }
+    }
+    let duplicate = "mount library.Tree; fn pair(item: Tree) -> (Tree, Tree) { (item, item) }";
+    let diagnostics = application(duplicate, library);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].contains("E310") && diagnostics[0].contains("item"), "{diagnostics:?}");
+}
