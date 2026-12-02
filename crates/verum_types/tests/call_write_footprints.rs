@@ -78,6 +78,32 @@ fn nested_scalar_write_preserves_sibling_payloads() {
 }
 
 #[test]
+fn exclusive_method_on_a_closed_field_preserves_an_external_sibling() {
+    let found = errors(
+        "type Count is { value:Int };
+         implement Count { fn set(&mut self, n:Int) { self.value=n; } }
+         type Registry is { retained:&Int, count:Count };
+         implement Registry { fn update(&mut self, n:Int) { self.count.set(n); } }",
+        "fn preserve(mut registry:Registry)->Registry { registry.update(73); registry }",
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn exclusive_method_on_a_borrow_holding_field_retains_its_write_authority() {
+    let found = errors(
+        "type Binding is { retained:&Int };
+         implement Binding { fn set(&mut self, n:&Int) { self.retained=n; } }
+         type Registry is { binding:Binding };
+         implement Registry { fn update(&mut self, n:&Int) { self.binding.set(n); } }",
+        "fn outside(mut registry:Registry)->Registry {
+             let local=73; registry.update(&local); registry
+         }",
+    );
+    assert!(found.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{found:?}");
+}
+
+#[test]
 fn scalar_receiver_write_uses_self_before_explicit_arguments() {
     let found = errors(
         "implement Cell { fn update(&mut self, value:Int, unrelated:&Int) { self.value=value; } }",

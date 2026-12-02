@@ -1025,7 +1025,9 @@ impl TypeChecker {
                         } else {
                             // A sibling field may be read or copied; a method on
                             // it may not expose its address as a new local value.
-                            if rooted_in_receiver(func) && !self.closed_field_call(value.span) {
+                            if rooted_in_receiver(func)
+                                && !self.closed_field_call(receiver_ty, func, value.span)
+                            {
                                 return None;
                             }
                             pending.push(Value(func));
@@ -1098,16 +1100,29 @@ impl TypeChecker {
             matches!(ty, Type::Function { return_type, .. } if !self.may_supply_call_borrow(&self.unifier.apply(return_type))))
     }
 
-    fn closed_field_call(&self, span: Span) -> bool {
-        self.footprint_call_returns_closed_value(span)
-            && self
-                .type_registry
-                .callable_declaration(span)
+    fn closed_field_call(&mut self, receiver: &Type, place: &Expr, span: Span) -> bool {
+        if !self.footprint_call_returns_closed_value(span)
+            || !self.type_registry.callable_declaration(span)
                 .is_some_and(|(_, function)| !function.is_unsafe)
-            && !matches!(
-                self.type_registry.declared_receiver(span),
-                Some(Type::Reference { mutable: true, .. })
-            )
+        {
+            return false;
+        }
+        let Some(Type::Reference { mutable: true, inner }) =
+            self.type_registry.declared_receiver(span)
+        else {
+            return true;
+        };
+        // A selected exclusive borrow of an owned field grants access to that
+        // field alone. Follow its declared storage before preserving sibling loans.
+        let ExprKind::Field { expr, field } = &place.kind else { return false; };
+        if !is_receiver(expr) || self.deref_adjustments.contains_key(&place.span) {
+            return false;
+        }
+        let Some(field_ty) = self.lookup_field_type(receiver, &field.name) else { return false; };
+        self.types_equivalent(inner, &field_ty)
+            && !self.carries_stored_loan(&field_ty)
+            && !self.may_store_writable_reference(&field_ty)
+            && self.footprint_cleanup(&field_ty, span)
     }
 
     fn is_declared_footprint_operation(&mut self, span: Span) -> bool {
