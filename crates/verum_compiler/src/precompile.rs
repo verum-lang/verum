@@ -3274,7 +3274,7 @@ fn inject_declared_module_free_fn_keys(
                 if !matches!(fd.visibility, verum_ast::decl::Visibility::Public) {
                     continue;
                 }
-                let source_signature = verum_ast::source_signature::capture_source_signature(fd, false)
+                let mut source_signature = verum_ast::source_signature::capture_source_signature(fd, false)
                     .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
                 let simple = fd.name.name.as_str();
                 let qualified: Text = format!("{}.{}", source_module, simple).into();
@@ -3298,9 +3298,12 @@ fn inject_declared_module_free_fn_keys(
                             existing.name, signature.name.name, signature.params.len(), existing.params.len()
                         );
                     }
-                    // Source positions are diagnostics, not declaration identity.
-                    // Compare the same complete, typed body-free contract used by
-                    // VBC, after checking its actual declaring owner above.
+                    // This is a second parse of the same snapshot. The checked
+                    // declaring body supplies its inferred requirements. All
+                    // source-written bounds and the declaring owner must agree.
+                    if let Some(conditions) = verum_ast::source_signature::checked_receiver_results(signature) {
+                        verum_ast::source_signature::set_checked_receiver_results(&mut source_signature, conditions);
+                    }
                     if !verum_ast::source_signature::semantically_equal_signatures(&source_signature, signature)
                         .map_err(|error| anyhow::anyhow!("{qualified}: {error}"))?
                     {
@@ -3316,6 +3319,9 @@ fn inject_declared_module_free_fn_keys(
                         eprintln!("[descskip] {}", qualified.as_str());
                     }
                     continue;
+                }
+                if verum_ast::source_signature::needs_checked_receiver_results(&source_signature) {
+                    anyhow::bail!("absent checked receiver-result evidence for {qualified}; rebuild from its declaring source");
                 }
                 let params: List<ParamDescriptor> = fd
                     .params

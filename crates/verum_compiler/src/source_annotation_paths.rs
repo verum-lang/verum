@@ -637,6 +637,8 @@ impl Visitor for Paths {
                 this.visit_expr(postcondition);
             }),
             WherePredicateKind::Meta { constraint } => self.visit_expr(constraint),
+            // The checker has already selected the declaring protocol.
+            WherePredicateKind::ReceiverResults(_) => {},
         }
     }
     fn visit_block(&mut self, block: &Block) {

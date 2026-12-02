@@ -70,6 +70,109 @@ fn publish(module: &VbcModule) -> Result<CoreMetadata, Text> {
     )?)
 }
 
+#[test]
+fn generic_receivers_publish_only_the_conditions_from_a_checked_body() {
+    use verum_ast::ItemKind;
+    use verum_ast::source_signature::checked_receiver_results;
+    let source = r#"
+        module archive.equalities;
+        public type Duplicate is protocol { fn duplicate(&self)->Self; };
+        public fn make<T:Duplicate>(item:T)->async fn()->T { move || -> T {item.duplicate()} }
+        public fn identity<T:Duplicate>(item:T)->T {item}
+    "#;
+    let mut ast = parse(source);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, source);
+    assert!(failures.is_empty(), "{failures:?}");
+    let unchecked = VbcCodegen::with_config(CodegenConfig::new(OWNER))
+        .collect_declaration_interface(&[&ast])
+        .expect("unelaborated declarations");
+    let mut old = verum_vbc::serialize::serialize_module(&unchecked).unwrap();
+    let previous = verum_vbc::format::SOURCE_RECEIVER_RESULTS_VERSION - 1;
+    old[6..8].copy_from_slice(&previous.to_le_bytes());
+    let legacy = verum_vbc::deserialize::deserialize_module(&old)
+        .expect("an earlier executable without a receiver-result marker remains readable");
+    assert_eq!(legacy.header.version_minor, previous);
+    for declarations in [&unchecked, &legacy] {
+        assert!(
+            publish(declarations)
+                .unwrap_err()
+                .contains("receiver-result"),
+            "an unverified generic header must not publish as unconditional"
+        );
+    }
+    checker.commit_resolved_call_targets(&mut ast);
+    for item in &ast.items {
+        if let ItemKind::Function(function) = &item.kind {
+            assert!(checked_receiver_results(function).is_some());
+        }
+    }
+    for interface in [true, false] {
+        let mut producer = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface {
+            producer.collect_declaration_interface(&[&ast])
+        } else {
+            producer.compile_module(&ast)
+        }
+        .expect("checked declaration producer");
+        for mut wire in [
+            verum_vbc::serialize::serialize_module(&module).unwrap(),
+            verum_vbc::serialize::serialize_archive_member(&module).unwrap(),
+        ] {
+            verum_vbc::deserialize::deserialize_module(&wire).expect("checked wire");
+            wire[6..8].copy_from_slice(&previous.to_le_bytes());
+            let error = verum_vbc::deserialize::deserialize_module(&wire)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("receiver-result") && error.contains("rebuild"),
+                "{error}"
+            );
+        }
+        let metadata = publish(&module).expect("validated archive and sidecar");
+        let factory = metadata
+            .functions
+            .get(&format!("{OWNER}.make").into())
+            .and_then(|descriptor| descriptor.source_signature.as_ref())
+            .unwrap();
+        let selected = checked_receiver_results(factory).expect("checked factory");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].parameter, 0);
+        assert_eq!(
+            selected[0].protocol.as_str(),
+            "archive.equalities.Duplicate"
+        );
+        assert_eq!(selected[0].method.as_str(), "duplicate");
+        let identity = metadata
+            .functions
+            .get(&format!("{OWNER}.identity").into())
+            .and_then(|descriptor| descriptor.source_signature.as_ref())
+            .unwrap();
+        assert_eq!(checked_receiver_results(identity), Some([].as_slice()));
+        for eager in [false, true] {
+            for (field, allowed) in [("self.link", true), ("&self.value", false)] {
+                let client = format!("mount archive.equalities.{{Duplicate,make}};
+                    type Payload is {{ link:&Int, value:Int }};
+                    implement Duplicate for Payload {{fn duplicate(&self)->Self {{
+                        Payload {{link:{field}, value:self.value}}
+                    }} }}
+                    fn build(input:&Int)->async fn()->Payload {{
+                        make(Payload {{link:input, value:41}})
+                    }}");
+                let diagnostics = consumer_errors(&metadata, &client, eager);
+                if allowed {
+                    assert!(diagnostics.is_empty(), "interface={interface} eager={eager}: {diagnostics:?}");
+                } else {
+                    assert!(diagnostics.iter().any(|d| d.contains("E312") && d.contains("duplicate")),
+                        "interface={interface} eager={eager}: {diagnostics:?}");
+                }
+            }
+        }
+    }
+}
+
 fn consumer_errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<Text> {
     let metadata = Shared::new(metadata.clone()).into_arc();
     let mut checker = if eager {

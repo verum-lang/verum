@@ -27,7 +27,9 @@ mod source_signature_wire;
 // may have erased them and cannot establish that a missing constraint is empty.
 // Schema 11 also separates directional Callable bounds from exact Equality;
 // the old Equality(Function) payload cannot establish which was authored.
-pub const CORE_METADATA_VERSION: u32 = 11;
+// Schema 12 carries inferred obligations on results of bound receiver methods.
+// A legacy body-free header cannot establish that its obligation set is empty.
+pub const CORE_METADATA_VERSION: u32 = 12;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";
@@ -101,7 +103,7 @@ fn validate_metadata_descriptors(metadata: &CoreMetadata) -> Result<(), Text> {
     NominalSourceOwners::default().admit(metadata)?;
     for descriptor in metadata.functions.values() {
         if let Some(signature) = &descriptor.source_signature {
-            verum_ast::source_signature::validate_source_signature(signature, descriptor.parent_type.is_some())?;
+            verum_ast::source_signature::validate_published_source_signature(signature, descriptor.parent_type.is_some())?;
             if signature.name.name.as_str() != descriptor.name.as_str().rsplit('.').next().unwrap_or("")
                 || signature.params.len() != descriptor.params.len()
             {

@@ -1051,9 +1051,7 @@ impl TypeChecker {
         if self.source_type_registration.checking_callable_evidence { return Ok(()) }
         let signature = self.unifier.apply(signature);
         let Type::Function { params, return_type, .. } = &signature else { return Ok(()) };
-        if !self.carries_stored_loan(return_type)
-            || !params.iter().all(|ty| self.protocol_dispatch_type_is_known(ty))
-        { return Ok(()) }
+        if !self.carries_stored_loan(return_type) { return Ok(()) }
         let mut arguments = params.clone();
         let mut owner = owner.clone();
         let mut declaration = declaration.clone();
@@ -1061,6 +1059,10 @@ impl TypeChecker {
         let mut visited = Set::new();
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
         loop {
+            if verum_ast::source_signature::checked_receiver_results(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
+                let checked = self.scheme_from_source_function(&declaration, owner.as_str())?;
+                self.check_forwarded_receiver_requirements(&declaration, &arguments, &checked.receiver_results, site)?;
+            }
             let Some(expression) = Self::source_forwarding_expression(&declaration) else { break };
             let captures = super::captured_result_conditions::captured_result_calls(&declaration);
             if (captures.is_empty() && !matches!(expression.kind, ExprKind::MethodCall { .. } | ExprKind::Call { .. }))
@@ -1071,6 +1073,8 @@ impl TypeChecker {
             remaining = next;
             let Some(mut checker) = self.prepare_callable_evidence(&owner, source.module(), &graph) else { break };
             if !captures.is_empty() {
+                let checked = checker.scheme_from_source_function(&declaration, owner.as_str())?;
+                self.check_forwarded_receiver_requirements(&declaration, &arguments, &checked.receiver_results, site)?;
                 self.check_captured_receiver_results(&declaration, &arguments, &captures,
                     &mut checker, &graph, &mut remaining, site)?;
                 break;
@@ -1083,7 +1087,8 @@ impl TypeChecker {
                     let Some(index) = forwarded_parameter_index(&declaration, receiver) else { break };
                     let Some(actual) = arguments.get(index) else { break };
                     let Some(member) = checker.type_registry.bound_member(expression.span) else { break };
-                    if member.kind == crate::core_metadata::ReceiverKind::SelfValue && member.arguments.is_empty() {
+                    if self.protocol_dispatch_type_is_known(actual)
+                        && member.kind == crate::core_metadata::ReceiverKind::SelfValue && member.arguments.is_empty() {
                         self.check_consumed_default_result(actual, &Self::text_to_path(&member.protocol), &member.name, &signature, site)?;
                     }
                     break;

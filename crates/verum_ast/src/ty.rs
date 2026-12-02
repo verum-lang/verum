@@ -1436,6 +1436,21 @@ pub enum WherePredicateKind {
     /// Postcondition: where ensures result >= 0
     /// Example: fn abs(x: Int) -> Int where ensures result >= 0
     Ensures { postcondition: Expr },
+
+    /// A checked generic body returns a result of this shared receiver method
+    /// beyond the lifetime of the receiver's own storage. The chosen method
+    /// may copy references stored in the input. The consumer must establish
+    /// that it does not return a reference to the receiver slot itself.
+    /// An empty list records a body checked without these requirements.
+    ReceiverResults(List<ReceiverResultCondition>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
+pub struct ReceiverResultCondition {
+    /// Ordinal in the declaring function's complete generic telescope.
+    pub parameter: u16,
+    pub protocol: Text,
+    pub method: Text,
 }
 
 // Forward declaration - actual Expr is in expr.rs

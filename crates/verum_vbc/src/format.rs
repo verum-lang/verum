@@ -189,7 +189,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.88 reads rank, dtype, extents and signed strides from issued tensor storage.
 /// VBC 2.89 carries the exact inherent method declarations installed by a structural provider.
 /// VBC 2.90 carries distinct managed and foreign byte offsets in a record field address.
-pub const VERSION_MINOR: u16 = 90;
+/// VBC 2.91 carries the checked result origins required of bounded shared receiver methods.
+pub const VERSION_MINOR: u16 = 91;
+pub const SOURCE_RECEIVER_RESULTS_VERSION: u16 = 91;
 pub const FOREIGN_FIELD_ADDRESS_VERSION: u16 = 90;
 pub const STRUCTURAL_CONTEXT_METHOD_VERSION: u16 = 89;
 pub const STATIC_SLOT_REFERENCE_VERSION: u16 = 87;

@@ -27,26 +27,144 @@ pub fn signature_uses_universes(function: &FunctionDecl) -> Result<bool> {
     scan.finish().map(|_| scan.uses_universes)
 }
 
-/// Whether replay needs the source schema that classifies callable bounds,
-/// exact type equations, and value predicates without the old ambiguities.
-pub fn signature_requires_constraint_classification(function: &FunctionDecl) -> Result<bool> {
+/// Semantic distinctions a reader must preserve when replaying a header.
+#[derive(Debug)]
+pub struct SourceConstraintFeatures {
+    pub classified_predicates: bool,
+    pub receiver_results: bool,
+}
+
+pub fn signature_constraint_features(function: &FunctionDecl) -> Result<SourceConstraintFeatures> {
     check_size(function)?;
     let mut scan = SignatureScan::new(false);
     scan.visit_function(function);
     scan.finish()?;
-    Ok(scan.requires_constraint_classification)
+    Ok(scan.constraint_features())
 }
 
-pub fn type_declaration_requires_constraint_classification(declaration: &crate::TypeDecl) -> Result<bool> {
+/// Requirements refer to the declaring function's type binders, never to a
+/// checker-local inference variable or to a source location in another unit.
+pub fn checked_receiver_results(
+    function: &FunctionDecl,
+) -> Option<&[crate::ty::ReceiverResultCondition]> {
+    function
+        .generic_where_clause
+        .iter()
+        .flat_map(|clause| &clause.predicates)
+        .find_map(|predicate| match &predicate.kind {
+            WherePredicateKind::ReceiverResults(requirements) => Some(requirements.as_slice()),
+            _ => None,
+        })
+}
+
+/// A checked declaration can be imported without its body. A legacy
+/// executable may still carry an earlier, unelaborated source header.
+pub fn validate_published_source_signature(function: &FunctionDecl, is_method: bool) -> Result<()> {
+    validate_source_signature(function, is_method)?;
+    if !is_method
+        && needs_checked_receiver_results(function)
+        && checked_receiver_results(function).is_none()
+    {
+        return Err(format!(
+            "{} lacks checked receiver-result evidence; rebuild from its declaring source",
+            function.name.name
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub fn set_checked_receiver_results(
+    function: &mut FunctionDecl,
+    conditions: &[crate::ty::ReceiverResultCondition],
+) {
+    let span = function.span;
+    let mut conditions: List<_> = conditions.iter().cloned().collect();
+    conditions.sort();
+    conditions.dedup();
+    let clause = function
+        .generic_where_clause
+        .get_or_insert_with(|| crate::ty::WhereClause::empty(span));
+    if let Some(predicate) = clause
+        .predicates
+        .iter_mut()
+        .find(|predicate| matches!(predicate.kind, WherePredicateKind::ReceiverResults(_)))
+    {
+        predicate.kind = WherePredicateKind::ReceiverResults(conditions);
+        return;
+    }
+    clause.predicates.push(crate::ty::WherePredicate {
+        kind: WherePredicateKind::ReceiverResults(conditions),
+        span,
+    });
+}
+
+/// A checked body can attach a result condition only to the type of an
+/// owned parameter with an applicable protocol bound. Preserve that boundary
+/// when deciding whether a body-free declaration can stand on its own.
+pub fn needs_checked_receiver_results(function: &FunctionDecl) -> bool {
+    if function.generics.is_empty()
+        || function.is_method()
+        || function.extern_abi.is_some()
+        || function.return_type.as_ref().is_none_or(|ty| {
+            matches!(
+                ty.kind,
+                TypeKind::Unit
+                    | TypeKind::Never
+                    | TypeKind::Bool
+                    | TypeKind::Int
+                    | TypeKind::Float
+                    | TypeKind::Char
+                    | TypeKind::Text
+            )
+        })
+    {
+        return false;
+    }
+    let positive = |bounds: &[TypeBound]| {
+        bounds.iter().any(|bound| {
+            matches!(
+                bound.kind,
+                TypeBoundKind::Protocol(_) | TypeBoundKind::GenericProtocol(_)
+            )
+        })
+    };
+    let mut bounded = verum_common::Set::new();
+    for parameter in &function.generics {
+        if let GenericParamKind::Type { name, bounds, .. } = &parameter.kind
+            && positive(bounds)
+        {
+            bounded.insert(name.name.clone());
+        }
+    }
+    if let Some(clause) = &function.generic_where_clause {
+        for predicate in &clause.predicates {
+            if let WherePredicateKind::Type { ty, bounds } = &predicate.kind
+                && let TypeKind::Path(path) = &ty.kind
+                && let Some(parameter) = path.as_ident()
+                && positive(bounds)
+            {
+                bounded.insert(parameter.name.clone());
+            }
+        }
+    }
+    function.params.iter().any(|parameter|
+        matches!(&parameter.kind, FunctionParamKind::Regular { ty, .. }
+            if matches!(&ty.kind, TypeKind::Path(path) if path.as_ident().is_some_and(|id| bounded.contains(&id.name)))))
+}
+
+pub fn type_declaration_constraint_features(declaration: &crate::TypeDecl) -> Result<SourceConstraintFeatures> {
     check_type_declaration_size(declaration)?;
     let mut scan = SignatureScan::new(false);
     scan.visit_type_decl(declaration);
     scan.finish()?;
-    Ok(scan.requires_constraint_classification)
+    Ok(scan.constraint_features())
 }
 
-pub fn implementation_requires_constraint_classification(declaration: &crate::decl::ImplDecl) -> Result<bool> {
-    Ok(scan_source_associated_implementation(declaration)?.requires_constraint_classification)
+pub fn implementation_constraint_features(
+    declaration: &crate::decl::ImplDecl,
+) -> Result<SourceConstraintFeatures> {
+    Ok(scan_source_associated_implementation(declaration)?.constraint_features())
 }
 
 /// Detect universe annotations in an independently declared type, such as a
@@ -235,7 +353,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
                 if bounds.iter().any(|bound| matches!(bound.kind, crate::ty::TypeBoundKind::Equality(_))))));
     if !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
-        && !has_owned_parameter_header && !has_type_equalities
+        && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result
     {
         return Ok(None);
     }
@@ -318,6 +436,7 @@ struct SignatureScan {
     uses_rank_two: bool,
     uses_callable_contexts: bool,
     requires_constraint_classification: bool,
+    uses_receiver_result: bool,
     uses_refinements: bool,
     universe_in_rank_two: bool,
     rank_two_depth: usize,
@@ -329,6 +448,13 @@ struct SignatureScan {
 }
 
 impl SignatureScan {
+    fn constraint_features(&self) -> SourceConstraintFeatures {
+        SourceConstraintFeatures {
+            classified_predicates: self.requires_constraint_classification,
+            receiver_results: self.uses_receiver_result,
+        }
+    }
+
     fn new(validate: bool) -> Self {
         Self {
             validate,
@@ -337,6 +463,7 @@ impl SignatureScan {
             uses_rank_two: false,
             uses_callable_contexts: false,
             requires_constraint_classification: false,
+            uses_receiver_result: false,
             uses_refinements: false,
             universe_in_rank_two: false,
             rank_two_depth: 0,
@@ -578,6 +705,9 @@ impl Visitor for SignatureScan {
             WherePredicateKind::Meta { constraint } => self.visit_expr(constraint),
             WherePredicateKind::Value { predicate } => self.visit_expr(predicate),
             WherePredicateKind::Ensures { postcondition } => self.visit_expr(postcondition),
+            WherePredicateKind::ReceiverResults(_) => {
+                self.fail("a receiver-result requirement belongs to a function's generic where clause");
+            }
         }
     }
     fn visit_type_decl(&mut self, declaration: &crate::TypeDecl) {
@@ -685,7 +815,37 @@ impl Visitor for SignatureScan {
         for context in &function.contexts {
             self.context(context);
         }
-        self.generic_where_clause(function.generic_where_clause.as_ref());
+        if let Some(clause) = &function.generic_where_clause {
+            let mut saw_receiver_results = false;
+            for predicate in &clause.predicates {
+                if let WherePredicateKind::ReceiverResults(requirements) = &predicate.kind {
+                    self.uses_receiver_result = true;
+                    if self.validate
+                        && (saw_receiver_results
+                            || requirements.windows(2).any(|pair| pair[0] >= pair[1])
+                            || requirements.iter().any(|requirement| {
+                                !matches!(
+                                    function
+                                        .generics
+                                        .get(usize::from(requirement.parameter))
+                                        .map(|parameter| &parameter.kind),
+                                    Some(GenericParamKind::Type { .. })
+                                ) || !requirement.protocol.contains(".")
+                                    || requirement.protocol.as_str().split('.').any(str::is_empty)
+                                    || requirement.method.is_empty()
+                                    || requirement.method.contains(".")
+                            }))
+                    {
+                        self.fail("invalid or duplicate receiver-result requirement in the function telescope");
+                    }
+                    saw_receiver_results = true;
+                } else {
+                    self.requires_constraint_classification |=
+                        matches!(predicate.kind, WherePredicateKind::Value { .. });
+                    self.visit_where_predicate(predicate);
+                }
+            }
+        }
         if let Some(clause) = &function.meta_where_clause {
             self.visit_where_clause(clause);
         }

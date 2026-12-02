@@ -9402,6 +9402,8 @@ impl TypeChecker {
         let assumption_depth = self.source_type_registration.projection_assumptions.len();
         let callable_depth = self.source_type_registration.callable_assumptions.len();
         let equality_depth = self.source_type_registration.type_equalities.len();
+        let diagnostics_before = self.diagnostics.len();
+        let deferred_before = self.deferred_soundness_errors.len();
         let result = self.with_function_parameter_scope(func, |checker| {
             checker.with_value_obligation_scope(true, |checker| {
                 checker.with_declared_universe_scope("function", &func.name.name, &func.generics, |checker| {
@@ -9412,7 +9414,12 @@ impl TypeChecker {
                         checker.source_type_registration.unsafe_function_body =
                             func.is_unsafe.then(|| checker.borrow_tracker.current_closure_id());
                         let terms = std::mem::take(&mut checker.source_type_registration.body_terms);
+                        let sites = std::mem::replace(&mut checker.source_type_registration.captured_result_sites,
+                            Self::captured_receiver_sites(func));
+                        let forwarder = checker.source_type_registration.receiver_result_forwarder.take();
                         let result = checker.check_function_inner(func);
+                        checker.source_type_registration.receiver_result_forwarder = forwarder;
+                        checker.source_type_registration.captured_result_sites = sites;
                         checker.source_type_registration.body_terms = terms;
                         checker.source_type_registration.unsafe_function_body = previous;
                         checker.source_type_registration.referent_overwrites = previous_overwrites;
@@ -9426,6 +9433,11 @@ impl TypeChecker {
         self.source_type_registration.callable_assumptions.truncate(callable_depth);
         self.source_type_registration.type_equalities.truncate(equality_depth);
         self.unifier.exit_rigid_scope(saved_rigid);
+        if func.body.is_some() && verum_ast::source_signature::needs_checked_receiver_results(func) {
+            let complete = result.is_ok() && self.deferred_soundness_errors.len() == deferred_before
+                && !self.diagnostics.iter().skip(diagnostics_before).any(|entry| entry.is_error());
+            self.type_registry.complete_receiver_result_check(func.span, complete);
+        }
         result.map(Some)
     }
 
@@ -9842,6 +9854,13 @@ impl TypeChecker {
             .map_err(|message| TypeError::UniverseBinding { message, span: func.span })?;
         scheme.where_clauses = structural_conditions.clone();
         scheme.type_equalities = type_equalities.clone();
+        scheme.receiver_results = self.signature_receiver_results(func, &scheme)?;
+        self.source_type_registration.receiver_result_forwarder = self.receiver_result_forwarder(func);
+        for site in self.source_type_registration.captured_result_sites.values_mut() {
+            site.declared_protocol = scheme.receiver_results.iter().find(|condition|
+                condition.parameter == site.parameter && condition.method == site.method)
+                .map(|condition| condition.protocol.clone());
+        }
         self.record_callable_declaration(&mut scheme, func);
         self.source_type_registration.referent_overwrites = scheme.referent_overwrites(self.in_inherent_impl);
         let source_returned_value = scheme.returned_value.clone();
@@ -11729,6 +11748,7 @@ impl TypeChecker {
             .map_err(|message| TypeError::UniverseBinding { message, span: func.span })?;
         final_scheme.where_clauses = structural_conditions;
         final_scheme.type_equalities = type_equalities;
+        final_scheme.receiver_results = self.signature_receiver_results(func, &final_scheme)?;
         final_scheme.explicit_method_vars = source_explicit_slots;
         final_scheme.value_parameters = source_value_parameters;
         final_scheme.returned_value = source_returned_value;

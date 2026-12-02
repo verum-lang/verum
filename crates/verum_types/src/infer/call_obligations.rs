@@ -18,6 +18,7 @@ pub(super) struct PendingValueObligation {
     type_equalities: List<TypeEquality>,
     nominal_applications: List<crate::context::NominalApplication>,
     referent_overwrites: List<crate::context::ReferentOverwrite>,
+    receiver_results: List<crate::context::ReceiverResultRequirement>,
     forwarded_result: Option<(Text, verum_common::Shared<verum_ast::FunctionDecl>, Type)>,
     span: Span,
 }
@@ -135,7 +136,7 @@ impl TypeChecker {
         self.pending_value_obligations.push(PendingValueObligation {
             inference_variables: List::new(),
             value_parameters: parameters, type_bounds: Map::new(), protocol_bounds: Map::new(),
-            where_clauses: List::new(), type_equalities: List::new(), nominal_applications, referent_overwrites, forwarded_result: None, span,
+            where_clauses: List::new(), type_equalities: List::new(), nominal_applications, referent_overwrites, receiver_results: List::new(), forwarded_result: None, span,
         });
         Ok(())
     }
@@ -217,6 +218,46 @@ impl TypeChecker {
         Some(alias)
     }
 
+    /// An unannotated immutable alias retains the complete declaration
+    /// scheme. Its initializer's provisional instantiation is discarded.
+    /// Check the receiver on each actual instantiation of the alias.
+    pub(super) fn retain_polymorphic_alias_receiver_results(
+        &mut self,
+        scheme: &TypeScheme,
+        initializer: Span,
+    ) {
+        let Some((owner, function)) = &scheme.callable_source else {
+            return;
+        };
+        if scheme.vars.is_empty() {
+            return;
+        }
+        for obligation in self
+            .pending_value_obligations
+            .iter_mut()
+            .filter(|entry| entry.span == initializer && !entry.inference_variables.is_empty())
+        {
+            obligation.receiver_results.retain(|pending| {
+                !scheme.receiver_results.iter().any(|retained| {
+                    retained.parameter == pending.parameter
+                        && retained.protocol == pending.protocol
+                        && retained.method == pending.method
+                })
+            });
+            if obligation
+                .forwarded_result
+                .as_ref()
+                .is_some_and(|(source_owner, source, _)| {
+                    source_owner == owner
+                        && source.span == function.span
+                        && source.name == function.name
+                })
+            {
+                obligation.forwarded_result = None;
+            }
+        }
+    }
+
     pub(super) fn instantiate_value_instance(
         &mut self,
         scheme: &TypeScheme,
@@ -258,6 +299,7 @@ impl TypeChecker {
             || !instance.where_clauses.is_empty()
             || !instance.type_equalities.is_empty()
             || !instance.nominal_applications.is_empty()
+            || !instance.receiver_results.is_empty()
             || !instance.referent_overwrites.is_empty()
             || instance.result_forwarder.is_some()
             || !instance.value_parameters.is_empty()
@@ -283,6 +325,7 @@ impl TypeChecker {
                 type_equalities: instance.type_equalities.clone(),
                 nominal_applications: instance.nominal_applications.clone(),
                 referent_overwrites: instance.referent_overwrites.clone(),
+                receiver_results: instance.receiver_results.clone(),
                 forwarded_result: instance.result_forwarder.as_ref().map(|(owner, declaration)|
                     (owner.clone(), declaration.clone(), instance.ty.clone())),
                 span,
@@ -350,6 +393,9 @@ impl TypeChecker {
                 for write in &obligation.referent_overwrites {
                     self.check_instantiated_referent_overwrite(write, obligation.span)?;
                 }
+                for condition in &obligation.receiver_results {
+                    self.prove_receiver_result(condition, obligation.span)?;
+                }
                 if let Some((owner, function, signature)) = &obligation.forwarded_result {
                     self.check_forwarded_consuming_result(owner, function, signature, obligation.span)?;
                 }
@@ -374,6 +420,7 @@ impl TypeChecker {
             .try_instantiate()
             .map_err(|message| TypeError::UniverseBinding { message, span })?;
         let needs_call_conditions = !instance.where_clauses.is_empty() || !instance.value_parameters.is_empty()
+            || !instance.receiver_results.is_empty()
             || !instance.type_equalities.is_empty()
             || !instance.nominal_applications.is_empty()
             || !instance.referent_overwrites.is_empty();
@@ -395,6 +442,7 @@ impl TypeChecker {
                 type_equalities: instance.type_equalities.clone(),
                 nominal_applications: instance.nominal_applications.clone(),
                 referent_overwrites: instance.referent_overwrites.clone(),
+                receiver_results: instance.receiver_results.clone(),
                 forwarded_result: instance.result_forwarder.as_ref().map(|(owner, declaration)|
                     (owner.clone(), declaration.clone(), instance.ty.clone())),
                 span,

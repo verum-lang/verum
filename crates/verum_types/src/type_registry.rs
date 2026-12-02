@@ -39,7 +39,7 @@
 //! ```
 
 use verum_ast::span::Span;
-use verum_common::{List, Map, Maybe, Shared, Text};
+use verum_common::{List, Map, Maybe, Set, Shared, Text};
 
 use crate::ty::Type;
 
@@ -129,9 +129,33 @@ pub struct TypeRegistry {
     /// codegen to determine the correct LLVM return type without re-analyzing
     /// the AST type annotation.
     func_return_types: Map<Span, Type>,
+    receiver_result_conditions: Map<Span, List<verum_ast::ty::ReceiverResultCondition>>,
+    checked_receiver_result_bodies: Set<Span>,
 }
 
 impl TypeRegistry {
+    pub(crate) fn retain_receiver_result_condition(&mut self, function: Span, condition: verum_ast::ty::ReceiverResultCondition) {
+        let conditions = self.receiver_result_conditions.entry(function).or_default();
+        if !conditions.contains(&condition) { conditions.push(condition); }
+    }
+
+    pub(crate) fn receiver_result_conditions(&self, function: Span) -> &[verum_ast::ty::ReceiverResultCondition] {
+        self.receiver_result_conditions.get(&function).map_or(&[], List::as_slice)
+    }
+
+    pub(crate) fn complete_receiver_result_check(&mut self, function: Span, complete: bool) {
+        if complete {
+            self.checked_receiver_result_bodies.insert(function);
+        } else {
+            self.checked_receiver_result_bodies.remove(&function);
+            self.receiver_result_conditions.remove(&function);
+        }
+    }
+
+    pub(crate) fn checked_receiver_results(&self, function: Span) -> Option<&[verum_ast::ty::ReceiverResultCondition]> {
+        self.checked_receiver_result_bodies.contains(&function)
+            .then(|| self.receiver_result_conditions(function))
+    }
     /// Create a new empty type registry
     pub fn new() -> Self {
         Self::default()

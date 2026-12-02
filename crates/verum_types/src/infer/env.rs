@@ -9828,6 +9828,9 @@ impl TypeChecker {
                     }
 
                     let scheme = if let Some(scheme) = aliased_scheme {
+                        if ty.is_none() {
+                            self.retain_polymorphic_alias_receiver_results(&scheme, val.span);
+                        }
                         scheme
                     } else if is_closure_with_unresolved_vars
                         || is_mutable_with_unresolved_vars

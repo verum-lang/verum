@@ -2150,6 +2150,7 @@ pub fn walk_where_predicate<V: Visitor>(visitor: &mut V, predicate: &WherePredic
         WherePredicateKind::Ensures { postcondition } => {
             visit_child!(visitor, postcondition, Expr);
         }
+        WherePredicateKind::ReceiverResults(_) => {}
     }
 }
 

@@ -608,7 +608,11 @@ impl PrettyPrinter {
     }
 
     fn format_where_clause(&mut self, where_clause: &WhereClause, kind: &str) {
-        if where_clause.predicates.is_empty() {
+        // Inferred receiver obligations are stored in the checked interface.
+        // Source formatting reproduces only authored predicates.
+        let mut source = where_clause.predicates.iter().filter(|predicate|
+            !matches!(predicate.kind, WherePredicateKind::ReceiverResults(_))).peekable();
+        if source.peek().is_none() {
             return;
         }
 
@@ -618,7 +622,7 @@ impl PrettyPrinter {
         self.write(" ");
 
         let mut first = true;
-        for pred in &where_clause.predicates {
+        for pred in source {
             if !first {
                 self.write(", ");
             }
@@ -648,6 +652,7 @@ impl PrettyPrinter {
                 self.write("ensures ");
                 self.format_expr(postcondition);
             }
+            WherePredicateKind::ReceiverResults(_) => {}
         }
     }
 

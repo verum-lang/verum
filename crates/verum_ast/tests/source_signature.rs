@@ -96,6 +96,50 @@ fn retained() -> FunctionDecl {
 }
 
 #[test]
+fn receiver_result_names_one_type_binder_and_survives_a_body_free_header() {
+    use verum_ast::source_signature::{
+        checked_receiver_results, set_checked_receiver_results, signature_constraint_features,
+    };
+    use verum_ast::ty::ReceiverResultCondition;
+    let mut source = function();
+    source.generics.extend([level("u"), ordinary("T")]);
+    let requirement = ReceiverResultCondition {
+        parameter: 1,
+        protocol: "library.Duplicate".into(),
+        method: "duplicate".into(),
+    };
+    set_checked_receiver_results(&mut source, &[requirement.clone(), requirement.clone()]);
+    let header = source_signature(&source, false).unwrap().unwrap();
+    assert!(
+        signature_constraint_features(&header)
+            .unwrap()
+            .receiver_results
+    );
+    assert_eq!(
+        checked_receiver_results(&header),
+        Some(std::slice::from_ref(&requirement))
+    );
+    for (slot, owner, member) in [
+        (0, "library.Duplicate", "duplicate"),
+        (2, "library.Duplicate", "duplicate"),
+        (1, "library..Duplicate", "duplicate"),
+        (1, "library.Duplicate", "duplicate.extra"),
+    ] {
+        let mut malformed = header.clone();
+        malformed.generic_where_clause = None;
+        set_checked_receiver_results(
+            &mut malformed,
+            &[ReceiverResultCondition {
+                parameter: slot,
+                protocol: owner.into(),
+                method: member.into(),
+            }],
+        );
+        assert!(validate_source_signature(&malformed, false).is_err());
+    }
+}
+
+#[test]
 fn whole_signature_roundtrips_without_erasing_binder_kinds_or_constraints() {
     let mut declaration = retained();
     declaration.is_async = true;

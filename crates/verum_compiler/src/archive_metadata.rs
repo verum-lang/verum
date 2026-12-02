@@ -365,7 +365,7 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
         let open_methods = validate_implementation_method_ids(&module)?;
         for function in &module.functions {
             if let Some(signature) = &function.source_signature {
-                verum_ast::source_signature::validate_source_signature(signature, function.parent_type.is_some() || open_methods.contains(&function.id.0))?;
+                verum_ast::source_signature::validate_published_source_signature(signature, function.parent_type.is_some() || open_methods.contains(&function.id.0))?;
                 let name = module.strings.get(function.name)
                     .ok_or_else(|| Text::from("universe signature descriptor has no name"))?;
                 let owner = match function.origin_module {

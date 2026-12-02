@@ -6396,6 +6396,7 @@ impl TypeChecker {
             .map_err(|message| TypeError::UniverseBinding { message, span: func.span })?;
         scheme.where_clauses = structural_conditions;
         scheme.type_equalities = type_equalities;
+        scheme.receiver_results = self.signature_receiver_results(func, &scheme)?;
         self.record_callable_declaration(&mut scheme, func);
         if func.return_type.is_none()
             && let Some(body) = &scheme.returned_value

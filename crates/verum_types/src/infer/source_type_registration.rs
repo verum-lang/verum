@@ -4,8 +4,28 @@ use verum_ast::TypeDecl;
 use verum_common::{List, Map, Shared, Text};
 use verum_modules::ModuleDependencies;
 
+#[derive(Debug)]
+pub(super) struct CapturedResultSite {
+    pub function: verum_ast::Span,
+    pub parameter: u16,
+    pub input_span: verum_ast::Span,
+    pub input: Text,
+    pub method: Text,
+    pub declared_protocol: Option<Text>,
+}
+
+#[derive(Debug)]
+pub(super) struct ReceiverResultForwarder {
+    pub function: verum_ast::Span,
+    pub call: verum_ast::Span,
+    pub callee: verum_ast::Span,
+    pub parameters: Map<crate::ty::TypeVar, u16>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SourceTypeRegistration {
+    pub(super) captured_result_sites: Map<verum_ast::Span, CapturedResultSite>,
+    pub(super) receiver_result_forwarder: Option<ReceiverResultForwarder>,
     /// A source evidence query checks its obligations on an iterative worklist.
     pub(super) checking_callable_evidence: bool,
     /// Dependencies of callbacks checked inside a selected declaration. Only

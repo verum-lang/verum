@@ -420,6 +420,11 @@ fn commit_resolved_in_items(
                 }
             }
             ItemKind::Function(func) => {
+                if let Some((registry, _)) = table.inferred
+                    && let Some(conditions) = registry.checked_receiver_results(func.span)
+                {
+                    verum_ast::source_signature::set_checked_receiver_results(func, conditions);
+                }
                 if let Maybe::Some(body) = &mut func.body {
                     commit_resolved_in_function_body(body, table);
                 }

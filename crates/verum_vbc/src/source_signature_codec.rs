@@ -50,13 +50,22 @@ pub(crate) fn encode(signature: &FunctionDecl, is_method: bool) -> VbcResult<Vec
 
 fn check_constraint_version(
     minor: u16,
-    requires_distinction: impl FnOnce() -> Result<bool, Text>,
+    features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
+    if minor >= crate::format::SOURCE_RECEIVER_RESULTS_VERSION {
+        return Ok(());
+    }
+    let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
+    if features.receiver_results {
+        return Err(VbcError::Deserialization(
+            "receiver-result conditions require VBC 2.91; rebuild from source".into(),
+        ));
+    }
     if minor < crate::format::SOURCE_CONSTRAINT_CLASSIFICATION_VERSION
-        && requires_distinction().map_err(|error| VbcError::Deserialization(error.to_string()))?
+        && features.classified_predicates
     {
         return Err(VbcError::Deserialization(
-            "source constraint classification are ambiguous before VBC 2.64; rebuild from source"
+            "source constraint classification is ambiguous before VBC 2.64; rebuild from source"
                 .into(),
         ));
     }
@@ -68,7 +77,7 @@ pub(crate) fn decode(bytes: &[u8], is_method: bool, minor: u16) -> VbcResult<Fun
         verum_ast::source_signature::validate_source_signature(signature, is_method)
     })?;
     check_constraint_version(minor, || {
-        verum_ast::source_signature::signature_requires_constraint_classification(&signature)
+        verum_ast::source_signature::signature_constraint_features(&signature)
     })?;
     Ok(signature)
 }
@@ -86,7 +95,7 @@ pub(crate) fn decode_type(bytes: &[u8], minor: u16) -> VbcResult<TypeDecl> {
         verum_ast::source_signature::validate_source_type_declaration,
     )?;
     check_constraint_version(minor, || {
-        verum_ast::source_signature::type_declaration_requires_constraint_classification(
+        verum_ast::source_signature::type_declaration_constraint_features(
             &declaration,
         )
     })?;
@@ -110,7 +119,7 @@ pub(crate) fn decode_implementation(
         },
     )?;
     check_constraint_version(minor, || {
-        verum_ast::source_signature::implementation_requires_constraint_classification(
+        verum_ast::source_signature::implementation_constraint_features(
             &source.declaration()?,
         )
     })?;

@@ -1640,6 +1640,35 @@ impl TypeChecker {
         self.returned_body_types_with_calls(body, parameters, receiver, result, span, &calls)
     }
 
+    /// Validate that any references returned by this concrete shared-receiver
+    /// implementation came from stored values. Accessing a field by value
+    /// can copy its existing reference. Taking the address of an inline field
+    /// creates a loan of different storage.
+    pub(super) fn receiver_result_only_uses_payloads(
+        &mut self, body: &ReturnedValue, subject: &Type, span: verum_ast::Span,
+    ) -> bool {
+        use ReturnedValueNode as Node;
+        if !body.writes.is_empty() { return false; }
+        let receiver = Type::Reference { mutable: false, inner: Box::new(subject.clone()) };
+        let Some(facts) = self.returned_body_types(body, &[], Some(&receiver), Some(subject), span)
+            else { return false; };
+        let mut outside: List<bool> = List::new();
+        for (index, node) in body.nodes.iter().enumerate() {
+            let Some(ty) = facts.nodes.get(index) else { return false; };
+            let known = |part: &usize| outside.get(*part) == Some(&true);
+            let independent = !self.carries_stored_loan(ty) || match node {
+                Node::Field {source, ..} | Node::TupleIndex {source, ..} =>
+                    matches!(body.nodes.get(*source), Some(Node::Receiver)) || known(source),
+                Node::Record {fields, ..} => fields.iter().all(|(_, part)| known(part)),
+                Node::Tuple(parts) | Node::Variant {fields:parts, ..} => parts.iter().all(known),
+                Node::Choice {arms, ..} => arms.iter().all(known),
+                _ => false,
+            };
+            outside.push(independent);
+        }
+        outside.get(body.result) == Some(&true)
+    }
+
     pub(super) fn constructor_accepts_match_payload(
         &mut self,
         body: &ReturnedValue,

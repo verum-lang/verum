@@ -1178,6 +1178,11 @@ impl TypeChecker {
             self.record_evaluated_origins(span, Some(List::new()));
             return Ok(());
         }
+        if callable.is_none() && args.is_empty() && let Some((receiver, true)) = receiver
+            && let Some(origins) = self.captured_receiver_payload(receiver, span) {
+            self.record_owned_value_origins(span, Some(origins), true);
+            return Ok(());
+        }
         if let Some(origins) = precise {
             // A checked whole-value forward transfers exactly the payload
             // observed at its argument, including any uncertainty.
@@ -2158,7 +2163,7 @@ impl TypeChecker {
         Ok(())
     }
 
-    fn check_payload_origin_observation(&mut self, source: &RecordReceiver, read_span: verum_ast::Span) -> bool {
+    pub(super) fn check_payload_origin_observation(&mut self, source: &RecordReceiver, read_span: verum_ast::Span) -> bool {
         let Some(write_span) = self.ctx.env.unverified_payload_write(source) else {
             return true;
         };

@@ -299,6 +299,7 @@ pub struct TypeScheme {
     pub where_clauses: List<crate::protocol::WhereClause>,
     /// Exact declaration equations, separate from directional callable bounds.
     pub type_equalities: List<TypeEquality>,
+    pub(crate) receiver_results: List<ReceiverResultRequirement>,
     /// Constructor applications retain the selected nominal and its argument
     /// telescope; bounds are discharged after the caller has inferred arguments.
     pub(crate) nominal_applications: List<NominalApplication>,
@@ -363,6 +364,7 @@ pub struct InstantiatedScheme {
     pub protocol_bounds: Map<TypeVar, List<ProtocolBound>>,
     pub where_clauses: List<crate::protocol::WhereClause>,
     pub type_equalities: List<TypeEquality>,
+    pub(crate) receiver_results: List<ReceiverResultRequirement>,
     pub(crate) nominal_applications: List<NominalApplication>,
     pub(crate) referent_overwrites: List<ReferentOverwrite>,
     /// A generic function whose whole returned value is a selected call.
@@ -377,6 +379,23 @@ pub struct InstantiatedScheme {
 pub struct TypeEquality {
     pub subject: Type,
     pub expected: Type,
+}
+
+/// A conditional use of a selected shared receiver method, instantiated in
+/// the same substitution as the function's parameter and result types.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReceiverResultRequirement {
+    pub parameter: u16,
+    pub subject: Type,
+    pub protocol: Text,
+    pub method: Text,
+    pub input_name: Option<Text>,
+}
+
+impl ReceiverResultRequirement {
+    fn try_apply_subst(&self, substitution: &Substitution) -> Result<Self, Text> {
+        Ok(Self { subject: self.subject.try_apply_subst(substitution)?, ..self.clone() })
+    }
 }
 
 impl TypeEquality {
@@ -568,6 +587,8 @@ impl TypeScheme {
                 .iter()
                 .map(|clause| clause.try_apply_subst(&subst))
                 .collect::<Result<_, _>>()?,
+            receiver_results: self.receiver_results.iter().map(|requirement|
+                requirement.try_apply_subst(&subst)).collect::<Result<_, _>>()?,
             type_equalities: self.type_equalities.iter()
                 .map(|equality| equality.try_apply_subst(&subst))
                 .collect::<Result<_, _>>()?,
@@ -603,6 +624,7 @@ impl TypeScheme {
             var_protocol_bounds: Map::new(),
             where_clauses: List::new(),
             type_equalities: List::new(),
+            receiver_results: List::new(),
             nominal_applications: List::new(),
             impl_var_count: 0,
             impl_self_type: None,
