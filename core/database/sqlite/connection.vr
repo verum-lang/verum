@@ -152,6 +152,7 @@ implement SqliteValue {
 // ConnectionMode and is convertible from common-side capability tokens.
 // -----------------------------------------------------------------------------
 
+@derive(Clone)
 public type SqliteCapability is
       ScRead
     | ScReadWrite

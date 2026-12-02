@@ -1,0 +1,24 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, capability, clone
+// @expected-exit: 0
+
+module sqlite_capability_clone;
+mount core.base.protocols.Clone;
+mount core.database.sqlite.connection.SqliteCapability;
+mount core.database.sqlite.native.l6_session.connection.ConnectionMode;
+
+fn duplicate<T: Clone>(capability: &T) -> T { capability.clone() }
+
+fn probe_modes() -> Int {
+    let read = SqliteCapability.ScRead;
+    let write = SqliteCapability.ScReadWrite;
+    let admin = SqliteCapability.ScAdmin;
+    if duplicate(&read).to_loom_mode() is ConnectionMode.CmRead
+        && duplicate(&write).to_loom_mode() is ConnectionMode.CmWrite
+        && duplicate(&admin).to_loom_mode() is ConnectionMode.CmAdmin
+        && read.to_loom_mode() is ConnectionMode.CmRead { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_modes() == 1 { 0 } else { 1 } }
