@@ -2543,7 +2543,7 @@ fn call_indexed_callback<'ctx>(ctx: &FunctionContext<'_, 'ctx>, callable: Reg, c
     }
     if places.is_empty() { return Ok(None); }
     let original = ctx.resolve_declared_function(declaration)?;
-    let selected = entries.borrow_mut().select(ctx.get_module(), declaration.id, original,
+    let selected = entries.borrow_mut().select(ctx.get_module(), declaration, original,
         producer.captured.clone(), places)?;
     let types = selected.get_type().get_param_types();
     let mut args = verum_common::List::new();
@@ -3951,7 +3951,7 @@ fn lower_instruction_impl<'ctx>(
                 }
             }
             let llvm_fn = if let Some(entries) = ctx.callable_entries {
-                entries.borrow_mut().select(ctx.get_module(), func_desc.id, llvm_fn, captured_callables.clone(), Default::default())?
+                entries.borrow_mut().select(ctx.get_module(), func_desc, llvm_fn, captured_callables.clone(), Default::default())?
             } else { llvm_fn };
 
             func_desc.validate_closure_environment(captures.len())

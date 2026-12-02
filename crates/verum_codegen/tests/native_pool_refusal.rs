@@ -561,7 +561,7 @@ mod native {
             ("let bias = 3;", "x + bias"),
             ("let mut local = 2; let reference = &mut local;", "*reference += x; *reference"),
         ] {
-            let callback = format!("fn submit_from_caller() -> Int {{ {owner} let f = |x| {{ {body} }}; queue(f) }}");
+            let callback = format!("fn submit_from_caller() -> Int {{ {owner} let f: fn(Int) -> Int = |x: Int| {{ {body} }}; queue(f) }}");
             let child = run_declared_pool(&callback);
             assert_eq!(child.status.code(), Some(1), "{}", String::from_utf8_lossy(&child.stderr));
             assert_eq!(String::from_utf8_lossy(&child.stderr).trim(),

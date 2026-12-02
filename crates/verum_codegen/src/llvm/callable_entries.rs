@@ -58,14 +58,17 @@ impl<'ctx> CallableEntries<'ctx> {
     pub(super) fn select(
         &mut self,
         module: &Module<'ctx>,
-        id: FunctionId,
+        callee: &FunctionDescriptor,
         original: FunctionValue<'ctx>,
         inputs: Inputs,
         places: List<Reg>,
     ) -> Result<FunctionValue<'ctx>> {
-        if inputs.is_empty() && places.is_empty() {
+        // A registered intrinsic receives its backend implementation after
+        // source specialization. It has no VBC body to instantiate.
+        if callee.requires_intrinsic_implementation() || (inputs.is_empty() && places.is_empty()) {
             return Ok(original);
         }
+        let id = callee.id;
         if let Some(previous) = self.entries.get(&(id, inputs.clone(), places.clone())) {
             return Ok(*previous);
         }
@@ -119,7 +122,7 @@ pub(super) fn select_call<'ctx>(
     }
     entries
         .borrow_mut()
-        .select(ctx.get_module(), callee.id, original, inputs, List::new())
+        .select(ctx.get_module(), callee, original, inputs, List::new())
 }
 
 /// Defer these declarations until their actual callers and formations have had

@@ -125,10 +125,10 @@ fn transfer_requires_a_captureless_callable_even_behind_an_indirect_parameter() 
     let (protocols, pool) = standard_pool();
     for (setup, callback, expected) in [
         ("", "double", Some(42)),
-        ("let bias = 3;", "|x| x + bias", None),
+        ("let bias = 3;", "|x: Int| x + bias", None),
         (
             "let mut local = 3; let reference = &mut local;",
-            "|x| { *reference += x; *reference }",
+            "|x: Int| { *reference += x; *reference }",
             None,
         ),
     ] {
@@ -141,7 +141,7 @@ fn transfer_requires_a_captureless_callable_even_behind_an_indirect_parameter() 
                 ThreadPool.global_submit(callback, 21)
             }}
             fn submit_from_caller() -> PoolTaskHandle {{
-                {setup} let callback = {callback}; queue(callback)
+                {setup} let callback: fn(Int) -> Int = {callback}; queue(callback)
             }}
             fn probe() -> Int {{ let mut handle = submit_from_caller(); handle.join() }}
         "#
