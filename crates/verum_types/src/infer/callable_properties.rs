@@ -102,6 +102,24 @@ fn has_implicit_call_computation(function: &FunctionDecl) -> bool {
         || !function.requires.is_empty() || !function.ensures.is_empty() || has_defaults
 }
 
+/// This registered operation consumes its only callback and invokes it once.
+/// A guard, default, or context lookup can run before or after that call.
+pub(super) fn consumes_unwind_callback_once(function: &FunctionDecl) -> bool {
+    use verum_vbc::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
+
+    function.params.len() == 1
+        && function.body.is_none()
+        && !has_implicit_call_computation(function)
+        && !function.is_variadic
+        && !function.is_unsafe
+        && !function.is_meta
+        && function.throws_clause.is_none()
+        && crate::core_pipeline::extract_intrinsic_name(function)
+            .and_then(|name| lookup_intrinsic(&name))
+            .is_some_and(|entry| matches!(entry.intrinsic.strategy,
+                CodegenStrategy::InlineSequence(InlineSequenceId::CatchUnwind)))
+}
+
 /// Only the source body and the cleanup of its inputs may execute. An
 /// inline hint changes placement of that code without introducing a call.
 pub(super) fn has_explicit_source_semantics(function: &FunctionDecl) -> bool {

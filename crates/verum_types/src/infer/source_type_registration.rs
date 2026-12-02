@@ -38,6 +38,8 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) referent_overwrites: List<crate::context::ReferentOverwrite>,
     /// Result declared by the current catch_unwind wrapper and the enclosing closure identity.
     pub(super) catch_unwind_body: Option<(Option<crate::aliasing::RefId>, Type)>,
+    /// Literal callback evaluated once by the selected synchronous unwind primitive.
+    pub(super) unwind_callback: Option<verum_ast::Span>,
     /// The unsafe function currently authorizing raw operations. A nested
     /// callable runs under its own declaration and closure identity.
     pub(super) unsafe_function_body: Option<Option<crate::aliasing::RefId>>,

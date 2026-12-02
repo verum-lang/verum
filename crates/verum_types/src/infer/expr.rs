@@ -6319,7 +6319,8 @@ impl TypeChecker {
                 checker.borrow_tracker.enter_async_scope();
             }
             let result = checker.with_lexical_scope(|checker| {
-                checker.bind_copied_capture_values(captures.copied);
+                let invoked_once = checker.source_type_registration.unwind_callback == Some(expression.span);
+                checker.bind_copied_capture_values(captures.copied, invoked_once);
                 let value = check(checker)?;
                 checker.exit_closure_capture_tracking(closure_id, *async_)?;
                 Ok(value)
@@ -7804,7 +7805,17 @@ impl TypeChecker {
             unreachable!()
         };
         self.validate_function_call(expr, params, contexts)?;
-        self.check_function_call_arguments(args, params, &prepared.callee_name)?;
+        let once = match args.as_slice() {
+            [callback] if matches!(callback.kind, ExprKind::Closure { move_: true, async_: false, .. })
+                && self.type_registry.callable_declaration(expr.span).is_some_and(|(_, declaration)| {
+                    super::callable_properties::consumes_unwind_callback_once(declaration)
+                }) => Some(callback.span),
+            _ => None,
+        };
+        let previous = std::mem::replace(&mut self.source_type_registration.unwind_callback, once);
+        let arguments = self.check_function_call_arguments(args, params, &prepared.callee_name);
+        self.source_type_registration.unwind_callback = previous;
+        arguments?;
         self.finish_function_call(expr, prepared)
     }
 

@@ -950,20 +950,26 @@ impl TypeChecker {
         ClosureCaptures { copied, mutable_origins }
     }
 
-    pub(super) fn bind_copied_capture_values(&mut self, captures: List<CopiedCapture>) {
+    pub(super) fn bind_copied_capture_values(&mut self, captures: List<CopiedCapture>, invoked_once: bool) {
         for mut capture in captures {
             // Formation copies an immutable capture into distinct owned
             // storage. Its payload keeps the old loans; taking its address
             // borrows this new slot, not the captured reference's referent.
             let can_lend_exclusively = self.may_store_writable_reference(&capture.scheme.ty)
                 && !self.parameter_has_copy_bound(&capture.scheme.ty);
+            let transfers_reference = invoked_once && matches!(capture.scheme.ty,
+                Type::Reference { mutable: true, .. } | Type::CheckedReference { mutable: true, .. });
             let callable = self.is_callable_value(&capture.scheme.ty);
             self.ctx.env.insert(capture.name.clone(), capture.scheme);
             self.ctx.env.set_binding_loan_region(&capture.name, self.borrow_tracker.scope_depth());
             // The same closure can be called again while a previous result
             // is live. A writable capability held by the closure may only
             // be reborrowed for this invocation.
-            if can_lend_exclusively && let Some(slot) = self.ctx.env.record_source(&capture.name, false) {
+            // A consumed move closure can hand its existing external reference
+            // to its result once. Taking the address of the capture itself
+            // still borrows this invocation's local slot.
+            if can_lend_exclusively && !transfers_reference
+                && let Some(slot) = self.ctx.env.record_source(&capture.name, false) {
                 if callable { self.ctx.env.mark_copied_callable(&capture.name); }
                 capture.origins.push(slot);
             }

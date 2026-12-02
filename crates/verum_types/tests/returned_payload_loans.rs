@@ -4,6 +4,42 @@ use verum_common::{List, Text};
 use verum_fast_parser::FastParser;
 use verum_types::TypeChecker;
 
+#[test]
+fn an_immediately_consumed_unwind_callback_can_transfer_an_external_mutable_reference() {
+    let declarations = r#"
+        type Site is { file: Text, line: Int, column: Int };
+        type Maybe<T> is None | Some(T);
+        type Packet is { message: Text, location: Maybe<Site> };
+        type Result<T, E> is Ok(T) | Err(E);
+        @intrinsic("catch_unwind")
+        fn protect<T>(operation: fn() -> T) -> Result<T, Packet>;
+        @intrinsic("catch_unwind")
+        fn guarded<T>(operation: fn() -> T) -> Result<T, Packet> requires true;
+        fn call_again<T>(operation: fn() -> T) -> T { operation() }
+    "#;
+    let accepted = diagnostics(declarations,
+        "fn from_caller(input:&mut Int)->Result<&mut Int,Packet> { protect(move || input) }");
+    assert!(accepted.is_empty(), "{accepted:?}");
+
+    for (body, reason) in [
+        ("fn local()->Result<&mut Int,Packet> { let mut n=3; let p=&mut n; protect(move || p) }",
+         "does not live long enough"),
+        ("fn cell(input:Text)->Result<&Text,Packet> { protect(move || &input) }",
+         "does not live long enough"),
+        ("fn nested(input:&mut Int)->Result<fn()->&mut Int,Packet> { protect(move || move || input) }",
+         "does not live long enough"),
+        ("fn repeated(input:&mut Int)->&mut Int { call_again(move || input) }",
+         "does not live long enough"),
+        ("fn guarded_capture(input:&mut Int)->Result<&mut Int,Packet> { guarded(move || input) }",
+         "does not live long enough"),
+        ("fn aliased(input:&mut Int)->Int { let held=protect(move || input); *input=8;
+            match held { Result.Ok(value)=>*value, Result.Err(_)=>0 } }", "cannot borrow"),
+    ] {
+        let errors = diagnostics(declarations, body);
+        assert!(errors.iter().any(|error| error.contains(reason)), "{body}: {errors:?}");
+    }
+}
+
 fn diagnostics(declaration: &str, caller: &str) -> List<Text> {
     let source =
         format!("type Payload is {{ public ptr:&Int, public marker:Int }}; {declaration} {caller}");
