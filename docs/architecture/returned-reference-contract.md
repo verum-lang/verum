@@ -47,7 +47,7 @@ happened to be.
 | Source spelling | Opcode | Register holds |
 |-----------------|--------|----------------|
 | `&self.field` | `CbgrExtended{RefField}` `0x0C` | the slot **ADDRESS** |
-| `unsafe { &(*ptr).field }` | `FfiExtended{StructFieldAddr}` `0x4F` | the slot **ADDRESS** |
+| `unsafe { &(*ptr).field }` | `FfiExtended{StructFieldAddr}` `0x4F` | the field **ADDRESS** at the managed slot offset or the foreign ABI byte offset |
 | `&self.items[i]` | `CbgrExtended{RefListElement}` `0x0B`, shared access | a checked element reference (Tier 0) / the element **VALUE** (Tier 1) |
 | `&mut self.items[i]` | `CbgrExtended{RefListElement}` `0x0B`, writable access | a checked element reference (Tier 0) / the storage **ADDRESS** with its physical width (Tier 1) |
 | `unsafe { &*p.offset(i) }` | `MemExtended{DerefValue}` `0x1E` | the element **VALUE** (Tier 0) / the **ADDRESS** (Tier 1) |

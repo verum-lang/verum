@@ -347,6 +347,63 @@ pub fn encode_field_address(
     operands
 }
 
+/// The byte offset belongs to the external record, and the slot belongs to its
+/// managed representation. The scalar type determines the size and conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForeignScalarField {
+    /// Byte offset in the managed record's Value slots.
+    pub slot: u16,
+    /// Byte offset in the native record.
+    pub offset: u32,
+    /// ABI storage used for the scalar.
+    pub kind: crate::module::CType,
+    /// A Unicode scalar and a UInt32 share ABI storage.
+    pub is_char: bool,
+}
+
+impl ForeignScalarField {
+    pub(crate) fn load(self, dst: Reg, receiver: Reg) -> crate::instruction::Instruction {
+        crate::instruction::Instruction::FfiExtended {
+            sub_op: crate::instruction::SystemSubOpcode::StructFieldLoad.to_byte(),
+            operands: self.encode(dst, receiver),
+        }
+    }
+
+    pub(crate) fn store(self, value: Reg, receiver: Reg) -> crate::instruction::Instruction {
+        crate::instruction::Instruction::FfiExtended {
+            sub_op: crate::instruction::SystemSubOpcode::StructFieldStore.to_byte(),
+            operands: self.encode(value, receiver),
+        }
+    }
+
+    pub fn encode(self, value: Reg, receiver: Reg) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        encode_reg(value, &mut bytes);
+        encode_reg(receiver, &mut bytes);
+        encode_u16(self.slot, &mut bytes);
+        encode_u32(self.offset, &mut bytes);
+        bytes.push(self.kind as u8 | if self.is_char { 0x80 } else { 0 });
+        bytes
+    }
+
+    pub fn decode(data: &[u8], cursor: &mut usize) -> VbcResult<([Reg; 2], Self)> {
+        use crate::module::CType::*;
+        let regs = [decode_reg(data, cursor)?, decode_reg(data, cursor)?];
+        let slot = decode_u16(data, cursor)?;
+        let offset = decode_u32(data, cursor)?;
+        let tag = decode_u8(data, cursor)?;
+        let is_char = tag & 0x80 != 0;
+        let kind = [I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Ptr, CStr,
+                    Bool, Size, Ssize, StructPtr, ArrayPtr, FnPtr]
+            .into_iter().find(|ty| *ty as u8 == tag & 0x7f)
+            .filter(|&ty| (!is_char || ty == U32) && *cursor == data.len() && slot.is_multiple_of(8))
+            .ok_or_else(|| VbcError::InvalidInstructionEncoding {
+                offset: *cursor, reason: "invalid foreign scalar field operands".into(),
+            })?;
+        Ok((regs, Self { slot, offset, kind, is_char }))
+    }
+}
+
 /// Name remapping keeps the original bytes of both registers and replaces the selector.
 pub(crate) fn decode_record_field_selector(data: &[u8], cursor: &mut usize) -> VbcResult<u32> {
     let start = *cursor;

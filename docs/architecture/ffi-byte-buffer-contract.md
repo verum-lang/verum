@@ -340,6 +340,22 @@ The repair is rule 7: the wrapper takes `&[Byte]` and calls `.as_ptr()`
 itself. `safe_getsockopt` already had that shape; the asymmetry between
 get and set was the defect.
 
+### Scalar fields in foreign records
+
+For a pointer to a declared `@repr(C)` record, `(*p).field` reads or writes
+the field at its native byte offset. An immutable local initialized with
+`unsafe { &mut *p }` carries the same layout. For a record containing
+`Byte`, `Int32` and `UInt64` in order, the Darwin offsets are 0, 4 and 8.
+A signed 32-bit read sign-extends the stored value. A write touches only the
+bytes of the selected field.
+
+VBC 2.92 encodes the native offset, managed slot offset and scalar type for
+these accesses. The interpreter uses the slot offset for its own record
+allocations and the native offset for foreign storage. LLVM lowers the
+foreign operation to a typed load or store. The source and wire tests use
+a Rust C-layout record and guarded VM storage. The native test checks the
+bytes of a Darwin memory mapping.
+
 ## 5. sockaddr layout is per-platform
 
 > **BSD (macOS/FreeBSD) `struct sockaddr_in` is `{ uint8_t sin_len@0,

@@ -998,6 +998,21 @@ impl<'a> Validator<'a> {
                 }
             }
             Instruction::FfiExtended { sub_op, operands }
+                if matches!(crate::instruction::SystemSubOpcode::from_byte(*sub_op),
+                    Some(crate::instruction::SystemSubOpcode::StructFieldLoad
+                        | crate::instruction::SystemSubOpcode::StructFieldStore)) =>
+            {
+                if self.module.header.version_minor < crate::format::FOREIGN_SCALAR_FIELD_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "foreign scalar field access requires VBC 2.92".into(),
+                    });
+                }
+                match crate::encoding::ForeignScalarField::decode(operands, &mut 0) {
+                    Ok((regs, _)) => for reg in regs { self.check_reg(reg, max_reg, &func_name); },
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::FfiExtended { sub_op, operands }
                 if *sub_op == crate::instruction::SystemSubOpcode::StructFieldAddr.to_byte() =>
             {
                 match crate::encoding::decode_field_address(operands, &mut 0) {

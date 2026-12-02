@@ -610,7 +610,15 @@ impl VbcCodegen {
         binding_result: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
         let first = self.ctx.registers.current_scope_names().len();
+        let foreign_owner = value.and_then(|expr| self.foreign_record_reborrow_owner(expr));
         let result = self.compile_let_value(pattern, ty, value, binding_result)?;
+        if let Some(owner) = foreign_owner
+            && let verum_ast::PatternKind::Ident { name, by_ref: false, subpattern: None, .. } = &pattern.kind
+            && let Some(local) = self.ctx.registers.lookup_mut(name.as_str())
+            && !local.is_mutable
+        {
+            local.foreign_record_owner = Some(owner);
+        }
         // A call returns its result to this scope. A fresh binding can pass its
         // sum payload on at function exit until user code observes the binding.
         if value.is_some_and(|value| matches!(Self::normalized_place(value).kind,

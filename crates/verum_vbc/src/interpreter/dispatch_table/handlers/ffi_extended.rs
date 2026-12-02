@@ -494,14 +494,16 @@ fn ffi_extended_body(
         // ================================================================
         // Struct Field Address (#37 — atomic-stdlib runtime enabler)
         // ================================================================
-        Some(SystemSubOpcode::StructFieldAddr) => {
-            // Expose a physical field address for a pointer cast. Managed records
-            // and raw ABI storage have distinct payload layouts.
-            use crate::encoding::FieldAddressStorage;
-            let ([dst, obj_reg], field_offset, storage) =
-                read_operand(state, crate::encoding::decode_field_address)?;
-
-            let obj_val = state.get_reg(obj_reg);
+        Some(op @ (SystemSubOpcode::StructFieldAddr | SystemSubOpcode::StructFieldLoad
+            | SystemSubOpcode::StructFieldStore)) => {
+            use crate::encoding::{FieldAddressStorage, ForeignScalarField};
+            let ([dst, obj_reg], field_offset, storage, scalar) = if op == SystemSubOpcode::StructFieldAddr {
+                let (regs, slot, storage) = read_operand(state, crate::encoding::decode_field_address)?;
+                (regs, slot, storage, None)
+            } else {
+                let (regs, field) = read_operand(state, ForeignScalarField::decode)?;
+                (regs, field.slot, FieldAddressStorage::Foreign(field.offset), Some(field))
+            };
 
             // Resolve the receiver the SAME WAY `handle_get_field` does.
             //
@@ -521,7 +523,14 @@ fn ffi_extended_body(
             // `handlers/cbgr.rs` already had to mirror it by hand
             // ("Mirror the GetF auto-deref chain") — a third private copy
             // would guarantee the next divergence.
-            let obj_val = super::cbgr_helpers::resolve_receiver(state, obj_val)?;
+            let receiver = state.get_reg(obj_reg);
+            let obj_val = if scalar.is_some() {
+                let place = super::cbgr_helpers::resolve_receiver_place(state, receiver)?;
+                if op == SystemSubOpcode::StructFieldStore { place.require_write()?; }
+                place.value
+            } else {
+                super::cbgr_helpers::resolve_receiver(state, receiver)?
+            };
             // The struct receiver lives in the register either as an
             // Object/Pointer Value (heap-allocated struct) or — for
             // some single-field receivers — as the inline payload
@@ -585,30 +594,37 @@ fn ffi_extended_body(
 
             let owner = obj_ptr as usize;
             let offset = usize::from(field_offset);
-            let field_addr = if let Some(room) = super::cbgr::bridge_extent_room(state, owner) {
-                if offset >= room {
+            let slot_size = if scalar.is_some() { size_of::<Value>() } else { 1 };
+            let (field_addr, managed_slot) = if let Some(room) = super::cbgr::bridge_extent_room(state, owner) {
+                if offset + slot_size > room || (scalar.is_some() && !owner.is_multiple_of(align_of::<Value>())) {
                     return Err(InterpreterError::InvalidOperand {
                         message: format!("StructFieldAddr: offset {offset} exceeds {room} bytes of raw storage"),
                     });
                 }
-                obj_ptr.wrapping_add(offset)
+                (obj_ptr.wrapping_add(offset), true)
             } else if state.heap.contains(obj_ptr.cast()) {
                 // SAFETY: exact membership proves a live allocation header.
                 let header = unsafe { &*obj_ptr.cast::<super::super::super::heap::ObjectHeader>() };
-                if offset >= header.size as usize {
+                if offset + slot_size > header.size as usize {
                     return Err(InterpreterError::InvalidOperand {
                         message: format!("StructFieldAddr: offset {offset} exceeds {} bytes of record storage", header.size),
                     });
                 }
                 // Only a field in the object's declared Value layout can later
                 // be borrowed as a typed place. Raw scalar ABI offsets stay raw.
-                if state.module.get_type(header.type_id).is_some_and(|ty| {
+                let declared = state.module.get_type(header.type_id).is_some_and(|ty| {
                     ty.fields.get(offset / std::mem::size_of::<Value>())
                         .is_some_and(|field| field.offset as usize == offset)
-                }) {
+                });
+                if scalar.is_some() && !declared {
+                    return Err(InterpreterError::InvalidOperand {
+                        message: format!("foreign field has no managed slot at offset {offset}"),
+                    });
+                }
+                if scalar.is_none() && declared {
                     state.heap.expose_object_field(owner, offset)?;
                 }
-                obj_ptr.wrapping_add(super::super::super::heap::OBJECT_HEADER_SIZE + offset)
+                (obj_ptr.wrapping_add(super::super::super::heap::OBJECT_HEADER_SIZE + offset), true)
             } else {
                 // An unsafe external record uses its declared ABI layout.
                 // A managed object requires a live allocation in this heap.
@@ -621,13 +637,46 @@ fn ffi_extended_body(
                         });
                     }
                 };
-                obj_ptr.wrapping_add(byte_offset)
+                (obj_ptr.wrapping_add(byte_offset), false)
             };
             if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceFieldaddr) {
                 eprintln!("[fieldaddr-ok] obj={obj_ptr:p} field_addr={field_addr:p} offset={offset}");
             }
-            state.cbgr_mutable_ptrs.insert(field_addr as usize);
-            state.set_reg(dst, Value::from_ptr(field_addr));
+            if let Some(field) = scalar {
+                if managed_slot {
+                    let slot = field_addr.cast::<Value>();
+                    if op == SystemSubOpcode::StructFieldLoad {
+                        // SAFETY: the live aligned slot and its full extent were checked above.
+                        state.set_reg(dst, unsafe { slot.read() });
+                    } else {
+                        // SAFETY: the receiver grants write access to this complete scalar slot.
+                        unsafe { slot.write(state.get_reg(dst)); }
+                    }
+                } else {
+                    let kind = field.kind;
+                    let width = kind.host_scalar_size().ok_or_else(|| InterpreterError::InvalidOperand {
+                        message: "expected a scalar foreign field".into(),
+                    })?;
+                    if op == SystemSubOpcode::StructFieldLoad {
+                        // SAFETY: the unsafe foreign pointer denotes the ABI record; byte alignment suffices.
+                        let bytes = unsafe { std::slice::from_raw_parts(field_addr, width) };
+                        let value = crate::ffi::read_native_scalar(kind, bytes).ok_or_else(|| InterpreterError::InvalidOperand {
+                            message: "invalid foreign scalar field size".into(),
+                        })?;
+                        if field.is_char && char::from_u32(value.as_i64() as u32).is_none() {
+                            return Err(InterpreterError::InvalidOperand { message: "foreign Char is not a Unicode scalar".into() });
+                        }
+                        state.set_reg(dst, value);
+                    } else {
+                        // SAFETY: the caller provided writable ABI storage for this scalar, including packed fields.
+                        let bytes = unsafe { std::slice::from_raw_parts_mut(field_addr, width) };
+                        crate::ffi::write_native_scalar(kind, state.get_reg(dst), bytes);
+                    }
+                }
+            } else {
+                state.cbgr_mutable_ptrs.insert(field_addr as usize);
+                state.set_reg(dst, Value::from_ptr(field_addr));
+            }
             Ok(DispatchResult::Continue)
         }
 

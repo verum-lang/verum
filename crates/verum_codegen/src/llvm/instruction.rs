@@ -34983,6 +34983,75 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
             Ok(())
         }
 
+        Some(op @ (SystemSubOpcode::StructFieldLoad | SystemSubOpcode::StructFieldStore)) => {
+            let ([value, receiver], field) = verum_vbc::encoding::ForeignScalarField::decode(operands, &mut 0)
+                .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
+            let base = as_ptr(ctx, ctx.get_register(receiver.0)?, "foreign_record")?;
+            let offset = ctx.types().i64_type().const_int(u64::from(field.offset), false);
+            // SAFETY: the unsafe receiver points to the record's declared C storage.
+            let ptr = unsafe { ctx.builder().build_gep(ctx.llvm_context().i8_type(), base, &[offset], "foreign_field") }
+                .or_llvm_err()?;
+            let ty = match field.kind {
+                CType::Size | CType::Ssize => {
+                    let machine = ctx.target_machine.or_internal("foreign field requires the selected target machine")?;
+                    let width = machine.get_target_data().get_pointer_byte_size(None) * 8;
+                    ctx.llvm_context().custom_width_int_type(width).into()
+                }
+                kind => ctype_to_llvm_type(ctx.llvm_context(), kind).or_internal("invalid foreign scalar field")?,
+            };
+            if op == SystemSubOpcode::StructFieldLoad {
+                let raw = ctx.builder().build_load(ty, ptr, "foreign_load").or_llvm_err()?;
+                raw.as_instruction_value().or_internal("foreign load has no instruction")?.set_alignment(1)
+                    .map_err(|error| LlvmLoweringError::internal(format!("foreign load alignment: {error:?}")))?;
+                if field.is_char {
+                    use verum_llvm::IntPredicate;
+                    let point = raw.into_int_value();
+                    let limit = |n| point.get_type().const_int(n, false);
+                    let builder = ctx.builder();
+                    let in_range = builder.build_int_compare(IntPredicate::ULE, point, limit(0x10ffff), "unicode_range").or_llvm_err()?;
+                    let before = builder.build_int_compare(IntPredicate::ULT, point, limit(0xd800), "before_surrogates").or_llvm_err()?;
+                    let after = builder.build_int_compare(IntPredicate::UGT, point, limit(0xdfff), "after_surrogates").or_llvm_err()?;
+                    let scalar = builder.build_or(before, after, "outside_surrogates").or_llvm_err()?;
+                    let valid = builder.build_and(in_range, scalar, "valid_unicode").or_llvm_err()?;
+                    let accepted = ctx.llvm_context().append_basic_block(ctx.function(), "foreign_char_valid");
+                    let refused = ctx.llvm_context().append_basic_block(ctx.function(), "foreign_char_invalid");
+                    builder.build_conditional_branch(valid, accepted, refused).or_llvm_err()?;
+                    builder.position_at_end(refused);
+                    emit_runtime_abort(ctx, "foreign Char is not a Unicode scalar", "foreign_char")?;
+                    builder.build_unreachable().or_llvm_err()?;
+                    builder.position_at_end(accepted);
+                }
+                let result = match raw {
+                    BasicValueEnum::IntValue(bits) if field.kind == CType::Bool => ctx.builder()
+                        .build_int_compare(verum_llvm::IntPredicate::NE, bits, bits.get_type().const_zero(), "foreign_bool")
+                        .or_llvm_err()?.into(),
+                    BasicValueEnum::IntValue(bits) if bits.get_type().get_bit_width() < 64 => {
+                        let word = ctx.types().i64_type();
+                        if field.kind.is_signed_integer() {
+                            ctx.builder().build_int_s_extend(bits, word, "foreign_signed")
+                        } else {
+                            ctx.builder().build_int_z_extend(bits, word, "foreign_unsigned")
+                        }.or_llvm_err()?.into()
+                    }
+                    BasicValueEnum::FloatValue(bits) if field.kind == CType::F32 => ctx.builder()
+                        .build_float_ext(bits, ctx.types().f64_type(), "foreign_float").or_llvm_err()?.into(),
+                    other => other,
+                };
+                ctx.set_register(value.0, result);
+            } else {
+                let mut raw = ctx.get_register(value.0)?;
+                if field.kind == CType::Bool {
+                    let bits = as_i64(ctx, raw, "foreign_bool_word")?;
+                    raw = ctx.builder().build_int_compare(verum_llvm::IntPredicate::NE, bits,
+                        bits.get_type().const_zero(), "foreign_bool").or_llvm_err()?.into();
+                }
+                let raw = coerce_value(ctx, raw, ty, "foreign_store_value")?;
+                ctx.builder().build_store(ptr, raw).or_llvm_err()?.set_alignment(1)
+                    .map_err(|error| LlvmLoweringError::internal(format!("foreign store alignment: {error:?}")))?;
+            }
+            Ok(())
+        }
+
         Some(SystemSubOpcode::StructFieldAddr) => {
             use verum_vbc::encoding::{decode_field_address, FieldAddressStorage};
             let ([dst, receiver], slot, storage) = decode_field_address(operands, &mut 0)

@@ -4735,6 +4735,19 @@ pub enum CType {
 }
 
 impl CType {
+    /// Size of a scalar in the interpreter host's foreign ABI.
+    pub(crate) fn host_scalar_size(self) -> Option<usize> {
+        use CType::*;
+        Some(match self {
+            Bool | I8 | U8 => 1,
+            I16 | U16 => 2,
+            I32 | U32 | F32 => 4,
+            I64 | U64 | F64 => 8,
+            Size | Ssize | Ptr | CStr | StructPtr | ArrayPtr | FnPtr => std::mem::size_of::<usize>(),
+            Void | StructValue => return None,
+        })
+    }
+
     /// Native representation of a language scalar narrower than a VM value.
     /// The semantic type stays on the wire: Bool and Char use their own VM tags.
     pub fn narrow_scalar(ty: TypeId) -> Option<(Self, u8)> {

@@ -4363,10 +4363,14 @@ impl VbcCodegen {
             ExprKind::Field { expr: base, field } => {
                 let (base_reg, owner, ordinal) = self.compile_field_storage(base, &field.name, true)?;
                 self.emit_field_refinement_assert(value_reg, &owner, ordinal)?;
-                let declared = self.projected_field_declaration(owner, &field.name);
-                self.emit_declared_replacement(value_reg, declared.as_ref(),
-                    |dst| Instruction::GetF { dst, obj: base_reg, field_idx: ordinal },
-                    |value| Instruction::SetF { obj: base_reg, field_idx: ordinal, value })?;
+                if let Some(native) = self.foreign_scalar_field(base, base_reg, owner.base_type_id(), &field.name, ordinal)? {
+                    self.ctx.emit(native.store(value_reg, base_reg));
+                } else {
+                    let declared = self.projected_field_declaration(owner, &field.name);
+                    self.emit_declared_replacement(value_reg, declared.as_ref(),
+                        |dst| Instruction::GetF { dst, obj: base_reg, field_idx: ordinal },
+                        |value| Instruction::SetF { obj: base_reg, field_idx: ordinal, value })?;
+                }
 
                 self.ctx.free_temp(base_reg);
                 self.ctx.free_temp(value_reg);
@@ -4779,9 +4783,12 @@ impl VbcCodegen {
             ExprKind::Field { expr: obj, field } => {
                 let field_name = &field.name;
                 let (obj_reg, owner, field_idx) = self.compile_field_storage(obj, field_name, true)?;
+                let native = self.foreign_scalar_field(obj, obj_reg, owner.base_type_id(), field_name, field_idx)?;
                 let idx_guessed = false;
                 let current_val = self.ctx.alloc_temp();
-                {
+                if let Some(native) = native {
+                    self.ctx.emit(native.load(current_val, obj_reg));
+                } else {
                     let fname = field_name.clone();
                     self.emit_field_read(current_val, obj_reg, field_idx, idx_guessed, &fname);
                 }
@@ -4822,7 +4829,9 @@ impl VbcCodegen {
                 // the write-back (T1-F parity for compound assignment).
                 self.emit_field_refinement_assert(result, &owner, field_idx)?;
 
-                if field_is_text {
+                if let Some(native) = native {
+                    self.ctx.emit(native.store(result, obj_reg));
+                } else if field_is_text {
                     self.emit_declared_replacement(result, Some(&carrier),
                         |dst| Instruction::Mov { dst, src: current_val },
                         |value| Instruction::SetF { obj: obj_reg, field_idx, value })?;
@@ -25116,7 +25125,10 @@ impl VbcCodegen {
         // help, because `magic` is still index 0 — which is what refuted
         // the transparent-wrapper theory this defect was filed under.
 
-        {
+        let owner = base_type.as_deref().and_then(|name| self.nominal_type_id(Self::strip_generic_args(name)));
+        if let Some(native) = self.foreign_scalar_field(base, base_reg, owner, field, field_idx)? {
+            self.ctx.emit(native.load(result, base_reg));
+        } else {
             let fname = field.to_string();
             self.emit_field_read(result, base_reg, field_idx, idx_guessed, &fname);
         }
@@ -28426,6 +28438,54 @@ impl VbcCodegen {
             return None;
         }
         Some((raw_ptr.as_ref(), type_name))
+    }
+
+    pub(super) fn foreign_record_reborrow_owner(&mut self, mut value: &Expr) -> Option<crate::types::TypeId> {
+        loop {
+            value = Self::normalized_place(value);
+            match &value.kind {
+                ExprKind::Unsafe(block) | ExprKind::Block(block) if block.stmts.is_empty() => {
+                    value = block.expr.as_deref()?;
+                }
+                ExprKind::Unary { op: UnOp::Ref | UnOp::RefMut, expr } => {
+                    let (_, name) = self.record_pointer_base(expr)?;
+                    let owner = self.nominal_type_id(&name)?;
+                    return self.ffi_record_layouts.get(&owner).filter(|r| r.declared_repr_c).map(|_| owner);
+                }
+                ExprKind::Path(_) => {
+                    let name = Self::named_place_binding(value)?;
+                    return self.ctx.registers.foreign_record_owner(name);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn foreign_scalar_field(
+        &mut self, base: &Expr, register: Reg, owner: Option<crate::types::TypeId>, name: &str, ordinal: u32,
+    ) -> CodegenResult<Option<crate::encoding::ForeignScalarField>> {
+        let reborrow = self.foreign_record_reborrow_owner(base);
+        if reborrow.is_none() && !self.ctx.is_raw_pointer(register) && self.record_pointer_base(base).is_none() {
+            return Ok(None);
+        }
+        let Some(owner) = reborrow.or(owner) else { return Ok(None) };
+        let Some(record) = self.ffi_record_layouts.get(&owner)
+            .filter(|record| record.declared_repr_c) else { return Ok(None) };
+        let field = self.ffi_layouts[record.index as usize].fields.get(ordinal as usize)
+            .filter(|field| self.field_name_indices.get(name) == Some(&field.name.0))
+            .ok_or_else(|| CodegenError::internal(format!("missing foreign field layout for {name}")))?;
+        if matches!(field.c_type, crate::module::CType::Void | crate::module::CType::StructValue) {
+            return Err(CodegenError::with_span(CodegenErrorKind::TypeInference(format!(
+                "foreign field {name} requires an aggregate value projection")), base.span));
+        }
+        let slot = u16::try_from(ordinal).ok().and_then(|idx| idx.checked_mul(8))
+            .ok_or_else(|| CodegenError::internal("foreign field slot exceeds the instruction range"))?;
+        let is_char = field.c_type == crate::module::CType::U32
+            && self.type_by_id(owner).and_then(|ty| ty.fields.get(ordinal as usize))
+                .and_then(|member| member.declaration_type.as_ref())
+                .and_then(|ty| self.expand_declared_alias(ty.clone()))
+                .and_then(|ty| ty.base_type_id()) == Some(crate::types::TypeId::CHAR);
+        Ok(Some(crate::encoding::ForeignScalarField { slot, offset: field.offset, kind: field.c_type, is_char }))
     }
 
     fn raw_field_address_storage(&self, owner: &str, field: &str) -> crate::encoding::FieldAddressStorage {

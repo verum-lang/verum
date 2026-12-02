@@ -97,6 +97,8 @@ pub struct RegisterAllocator {
 /// Information about a register binding.
 #[derive(Debug, Clone)]
 pub struct RegisterInfo {
+    /// Declared C layout of an immutable local reborrowed from foreign record storage.
+    pub(super) foreign_record_owner: Option<crate::types::TypeId>,
     /// Tracks observations of this exact binding across nested scopes and captures.
     lookup_observer: Option<Shared<AtomicUsize>>,
     /// Counter at the point this binding received an independently owned sum.
@@ -247,6 +249,7 @@ impl RegisterAllocator {
             self.variables.insert(
                 name.clone(),
                 RegisterInfo {
+                    foreign_record_owner: None,
                     lookup_observer: None,
                     return_owner_start: None,
                     binding_id,
@@ -307,6 +310,7 @@ impl RegisterAllocator {
         self.variables.insert(
             name.to_string(),
             RegisterInfo {
+                foreign_record_owner: None,
                 lookup_observer: None,
                 return_owner_start: None,
                 binding_id,
@@ -396,6 +400,10 @@ impl RegisterAllocator {
         let binding = self.variables.get(name)?;
         binding.observe_lookup();
         Some(binding)
+    }
+
+    pub(super) fn foreign_record_owner(&self, name: &str) -> Option<crate::types::TypeId> {
+        self.variables.get(name)?.foreign_record_owner
     }
 
     /// Looks up a variable's register (mutable).

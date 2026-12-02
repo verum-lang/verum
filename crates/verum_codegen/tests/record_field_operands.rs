@@ -92,6 +92,7 @@ fn wide_record_projections_write_only_the_declared_field() {
 fn addresses_in_a_mapped_c_record_use_the_darwin_layout() {
     source_image::run(r#"module mapped_record;
         @repr(C) type Fields is { tag: Byte, left: Int32, right: UInt64 };
+        @repr(C) type Scalars is { enabled: Bool, weight: Float32, count: Float64, target: *mut Byte, letter: Char };
         extern "C" {
             fn mmap(address: *mut Byte, size: USize, prot: Int32, flags: Int32,
                     descriptor: Int32, offset: Int64) -> *mut Byte;
@@ -106,6 +107,12 @@ fn addresses_in_a_mapped_c_record_use_the_darwin_layout() {
         fn tag(record: *mut Fields) -> *const Byte {
             unsafe { &(*record).tag as *const Byte }
         }
+        fn change(record: *mut Fields) -> Int {
+            let fields = unsafe { &mut *record };
+            fields.left += 36;
+            fields.right = 31_u64;
+            if fields.left == -87 && fields.right == 31_u64 { fields.tag as Int } else { 16 }
+        }
         fn main() -> Int {
             let region = unsafe { mmap(0 as *mut Byte, 4096, 3, 0x1002, -1, 0) };
             let base = region as Int;
@@ -114,11 +121,33 @@ fn addresses_in_a_mapped_c_record_use_the_darwin_layout() {
             let a = left(record) as Int;
             let b = right(record) as Int;
             let first = tag(record) as Int;
+            unsafe {
+                (*record).tag = 73;
+                (*record).left = -123;
+                (*record).right = 0x7ff9000000000029_u64;
+            };
+            if unsafe { (*record).right } != 0x7ff9000000000029_u64 { return 17; }
+            if change(record) != 73 { return 18; }
+            let left_bits = unsafe { *((base + 4) as *mut Int32) };
+            let right_bits = unsafe { *((base + 8) as *mut UInt64) };
+            let neighbor = unsafe { *((base + 1) as *mut Byte) };
+            let scalars = (base + 64) as *mut Scalars;
+            unsafe {
+                (*scalars).enabled = true;
+                (*scalars).weight = 0.5 as Float32;
+                (*scalars).count = -3.25;
+                (*scalars).target = region;
+                (*scalars).letter = 'Ж';
+                if !(*scalars).enabled || (*scalars).weight != 0.5 as Float32 { return 20; }
+                if (*scalars).count != -3.25 || (*scalars).target as Int != base { return 21; }
+                if (*scalars).letter != 'Ж' { return 22; }
+            }
             let closed = unsafe { munmap(region, 4096) };
             if closed != 0 { return 12; }
             if a - base != 4 { return 13; }
             if b - base != 8 { return 14; }
             if first != base { return 15; }
+            if left_bits != -87 || right_bits != 31_u64 || neighbor != 0 { return 19; }
             73
         }
     "#);

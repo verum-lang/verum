@@ -4739,6 +4739,10 @@ pub enum SystemSubOpcode {
     /// Returns: negative if ptr1 < ptr2, 0 if equal, positive if ptr1 > ptr2
     CMemcmp = 0x46,
 
+    /// Read a declared scalar in a foreign record or its managed VM slot.
+    StructFieldLoad = 0x4D,
+    /// Replace a declared scalar in a foreign record or its managed VM slot.
+    StructFieldStore = 0x4E,
 
 
 
@@ -5740,6 +5744,8 @@ impl SystemSubOpcode {
             0x44 => Some(Self::CMemset),
             0x45 => Some(Self::CMemmove),
             0x46 => Some(Self::CMemcmp),
+            0x4D => Some(Self::StructFieldLoad),
+            0x4E => Some(Self::StructFieldStore),
             0x4F => Some(Self::StructFieldAddr),
             // Callback Support
             0x50 => Some(Self::CreateCallback),
@@ -5836,6 +5842,8 @@ impl SystemSubOpcode {
             Self::CMemset                => m!("FFI_C_MEMSET",               MemoryOperations,         call=false, marshal=false, alloc=false, dealloc=false),
             Self::CMemmove               => m!("FFI_C_MEMMOVE",              MemoryOperations,         call=false, marshal=false, alloc=false, dealloc=false),
             Self::CMemcmp                => m!("FFI_C_MEMCMP",               MemoryOperations,         call=false, marshal=false, alloc=false, dealloc=false),
+            Self::StructFieldLoad        => m!("FFI_STRUCT_FIELD_LOAD",      MemoryOperations,         call=false, marshal=false, alloc=false, dealloc=false),
+            Self::StructFieldStore       => m!("FFI_STRUCT_FIELD_STORE",     MemoryOperations,         call=false, marshal=false, alloc=false, dealloc=false),
             Self::StructFieldAddr        => m!("FFI_STRUCT_FIELD_ADDR",      MemoryOperations,         call=false, marshal=false, alloc=false, dealloc=false),
 
             // ===== Callback Support (0x50-0x5F) =====
