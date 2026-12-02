@@ -91,18 +91,20 @@ mount core.database.sqlite.native.l7_api.transaction.SqliteTransaction as Transa
 // Read-bound surface — DbRead / DbReadWriteTx / DbAdmin / DbUnsafe.
 // -----------------------------------------------------------------------------
 
-implement<C: CanRead> Database<SqlitePool, C> {
-    /// Run a SELECT — acquire a connection, run `query_all`,
-    /// release. Returns the decoded rows as
-    /// `List<List<SqliteValue>>`. SQLite SELECT against an
-    /// in-memory database is sub-microsecond; per-call pool
-    /// acquire dominates.
+/// Read queries on SQLite database handles with a declared read capability.
+public type SqliteReadDatabase is protocol {
+    fn query_rows(&self, sql: &Text) -> Result<List<List<SqliteValue>>, DbError>;
+    fn query_first(&self, sql: &Text) -> Result<Maybe<List<SqliteValue>>, DbError>;
+};
+
+implement<C: CanRead> SqliteReadDatabase for Database<SqlitePool, C> {
+    /// Run a read query and return every decoded row in SQL result order.
     public fn query_rows(&self, sql: &Text) -> Result<List<List<SqliteValue>>, DbError> {
-        let mut handle: PooledConnection<SqliteConnection> = match self.adapter_pool().acquire() {
+        let handle: PooledConnection<SqliteConnection> = match self.adapter_pool().acquire() {
             Result.Ok(h)  => h,
             Result.Err(e) => return Result.Err(e),
         };
-        let result = handle.conn_mut().query_all(sql);
+        let result = handle.conn_ref().query_all(sql);
         match &result {
             Result.Ok(_)  => handle.release_healthy(),
             Result.Err(cause) => {
@@ -116,20 +118,16 @@ implement<C: CanRead> Database<SqlitePool, C> {
     /// First-row-only convenience. Returns `Result.Ok(Maybe.None)` when the
     /// query produced no rows.
     public fn query_first(&self, sql: &Text) -> Result<Maybe<List<SqliteValue>>, DbError> {
-        let mut handle: PooledConnection<SqliteConnection> = match self.adapter_pool().acquire() {
+        let handle: PooledConnection<SqliteConnection> = match self.adapter_pool().acquire() {
             Result.Ok(h)  => h,
             Result.Err(e) => return Result.Err(e),
         };
-        let result: Result<List<SqliteValue>, DbError> = handle.conn_mut().query_first(sql);
+        let result: Result<List<SqliteValue>, DbError> = handle.conn_ref().query_first(sql);
         match result {
             Result.Ok(value) => {
                 let row: List<SqliteValue> = value;
                 handle.release_healthy();
-                if row.is_empty() {
-                    Result.Ok(Maybe.None)
-                } else {
-                    Result.Ok(Maybe.Some(row))
-                }
+                if row.is_empty() { Result.Ok(Maybe.None) } else { Result.Ok(Maybe.Some(row)) }
             }
             Result.Err(cause) => {
                 let error: DbError = cause;

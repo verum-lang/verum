@@ -1,0 +1,16 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, query, capability
+// @expected-error: E400
+// @expected-error-count: 1
+// @description: A generic SQLite handle needs read authority to select a row.
+module sqlite_unbounded_reads;
+
+mount core.database.common.capability.Capability;
+mount core.database.common.db_handle.Database;
+mount core.database.sqlite.{SqlitePool, SqliteReadDatabase};
+
+fn read_unconstrained<C: Capability>(db: &Database<SqlitePool, C>) {
+    let _ = db.query_first(&"SELECT 7");
+}

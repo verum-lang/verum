@@ -271,18 +271,22 @@ implement SqliteConnection {
     /// Run a SELECT and return its first row (if any) as a list of
     /// public values. Returns `Result.Ok([])` if the query completes with no
     /// rows.
-    public fn query_first(&mut self, sql: &Text) -> Result<List<SqliteValue>, DbError> {
-        match self.inner.query_first_row(sql) {
-            Result.Ok(regs) => Result.Ok(registers_to_values(regs)),
-            Result.Err(e)   => Result.Err(dberr_from_loom(e)),
+    public fn query_first(&self, sql: &Text) -> Result<List<SqliteValue>, DbError> {
+        let mut rows: List<List<Register>> = match self.inner.read_rows(sql, true) {
+            Result.Ok(values) => values,
+            Result.Err(error) => return Result.Err(dberr_from_loom(error)),
+        };
+        match rows.pop() {
+            Maybe.Some(row) => Result.Ok(registers_to_values(row)),
+            Maybe.None => Result.Ok([]),
         }
     }
 
     /// Run a SELECT and collect every row. Acceptable for bounded
     /// result sets; large scans should use the streaming variant once
     /// landed.
-    public fn query_all(&mut self, sql: &Text) -> Result<List<List<SqliteValue>>, DbError> {
-        match self.inner.query_all(sql) {
+    public fn query_all(&self, sql: &Text) -> Result<List<List<SqliteValue>>, DbError> {
+        match self.inner.read_rows(sql, false) {
             Result.Ok(rows) => Result.Ok(register_rows_to_values(rows)),
             Result.Err(e)   => Result.Err(dberr_from_loom(e)),
         }
@@ -292,13 +296,6 @@ implement SqliteConnection {
         match self.inner.catalog_column_constraints(name) {
             Result.Ok(flags) => Result.Ok(flags),
             Result.Err(error) => Result.Err(dberr_from_loom(error)),
-        }
-    }
-
-    public(in core.database.sqlite) fn catalog_rows(&self, sql: &Text) -> Result<List<List<SqliteValue>>, DbError> {
-        match self.inner.catalog_rows(sql) {
-            Result.Ok(rows) => Result.Ok(register_rows_to_values(rows)),
-            Result.Err(e)   => Result.Err(dberr_from_loom(e)),
         }
     }
 

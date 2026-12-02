@@ -1,0 +1,49 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, query, capability
+// @description: Read ordered and empty results through one shared connection and check a rejected write.
+module sqlite_shared_read_client;
+
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.common.error.DbError;
+mount core.database.sqlite.connection.{SqliteConnection, SqliteValue};
+
+fn integer(row: &List<SqliteValue>, expected: Int) -> Bool {
+    if row.len() != 1 { return false; }
+    match &row[0] { SqliteValue.SvInt(value) => *value == expected, _ => false }
+}
+
+fn read(connection: &SqliteConnection) -> Result<Int, DbError> {
+    let query: Text = "SELECT 19 UNION ALL SELECT 41";
+    let rows = connection.query_all(&query)?;
+    if rows.len() != 2 || !integer(&rows[0], 19) || !integer(&rows[1], 41) { return Result.Ok(2); }
+    let first = connection.query_first(&query)?;
+    if !integer(&first, 19) { return Result.Ok(3); }
+
+    let empty: Text = "SELECT 7 LIMIT 0";
+    let absent_rows = connection.query_all(&empty)?;
+    let absent_first = connection.query_first(&empty)?;
+    if !absent_rows.is_empty() || !absent_first.is_empty() { return Result.Ok(4); }
+
+    let ddl: Text = "CREATE TABLE only_for_test (value INTEGER)";
+    match connection.query_first(&ddl) {
+        Result.Err(DbError.QueryFailed { sql_state, .. }) => {
+            if sql_state.code() != &"25006" { return Result.Ok(5); }
+        }
+        _ => { return Result.Ok(6); }
+    }
+    let schema = connection.query_all(&"PRAGMA main.table_info(only_for_test)")?;
+    if !schema.is_empty() { return Result.Ok(7); }
+    Result.Ok(1)
+}
+
+fn probe_read_rows() -> Int {
+    let connection = match SqliteConnection.open_in_memory_admin() {
+        Result.Ok(value) => value, Result.Err(_) => return 8,
+    };
+    match read(&connection) { Result.Ok(value) => value, Result.Err(_) => 9 }
+}
+
+fn main() { assert_eq(probe_read_rows(), 1); }

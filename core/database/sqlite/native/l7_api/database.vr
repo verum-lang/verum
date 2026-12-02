@@ -197,7 +197,7 @@ public type Database is {
     conn: SqliteNativeConnection,
 };
 
-fn collect_result_rows(mut stmt: PreparedStatement) -> Result<(PreparedStatement, List<List<Register>>), SqliteApiDbError> {
+fn collect_result_rows(mut stmt: PreparedStatement, first_only: Bool) -> Result<(PreparedStatement, List<List<Register>>), SqliteApiDbError> {
     let mut rows: List<List<Register>> = [];
     loop {
         match stmt.step() {
@@ -206,10 +206,13 @@ fn collect_result_rows(mut stmt: PreparedStatement) -> Result<(PreparedStatement
                 let mut i = 0;
                 while i < cols { row.push(stmt.column(i)); i += 1; }
                 rows.push(row);
+                if first_only { return Result.Ok((stmt, rows)); }
             }
             Done => { return Result.Ok((stmt, rows)); }
             ExecError(code, message) => { return Result.Err(DbStmtError(StmtExec(code, message))); }
-            Yield => {}
+            Yield => {
+                if first_only { return Result.Err(DbMisuse("yield outside run_until_row")); }
+            }
         }
     }
 }
@@ -490,7 +493,7 @@ implement Database {
     public(in core.database.sqlite.native) fn collect_rows(
         &mut self, stmt: PreparedStatement,
     ) -> Result<List<List<Register>>, SqliteApiDbError> {
-        let (completed, rows) = collect_result_rows(stmt)?;
+        let (completed, rows) = collect_result_rows(stmt, false)?;
         let _ = self.flush_statement(completed)?;
         Result.Ok(rows)
     }
@@ -504,11 +507,23 @@ implement Database {
         }
     }
 
-    public(in core.database.sqlite) fn catalog_rows(&self, sql: &Text) -> Result<List<List<Register>>, SqliteApiDbError> {
-        let stmt = self.prepare(sql)?;
-        let (completed, rows) = collect_result_rows(stmt)?;
+    public(in core.database.sqlite) fn read_rows(&self, sql: &Text, first_only: Bool) -> Result<List<List<Register>>, SqliteApiDbError> {
+        let statement = match parse_one(sql) {
+            Result.Ok(parsed) => parsed,
+            Result.Err(error) => { return Result.Err(DbStmtError(StmtError.StmtCompile(CompileError.CeParse(error)))); }
+        };
+        match &statement {
+            SSelect(_) | SPragma(_, _) | SExplain(_, _) => {}
+            _ => { return Result.Err(DbReadonly); }
+        }
+        let program = match compile_parsed_with_schema(&statement, sql.clone(), self.conn.schema()) {
+            Result.Ok(compiled) => compiled,
+            Result.Err(error) => { return Result.Err(DbStmtError(StmtError.StmtCompile(error))); }
+        };
+        let stmt = self.seed_statement(prepared_program(program));
+        let (completed, rows) = collect_result_rows(stmt, first_only)?;
         if !completed.state_ref().cursor_table_ref().pending_writes().is_empty() {
-            return Result.Err(DbMisuse("catalog statement attempted to write"));
+            return Result.Err(DbReadonly);
         }
         Result.Ok(rows)
     }

@@ -68,7 +68,7 @@ public fn introspect(conn: &SqliteConnection) -> Result<SchemaSnapshot, DbError>
 const VERSION_QUERY: Text = "SELECT sqlite_version()";
 
 fn probe_version(conn: &SqliteConnection) -> Result<Text, DbError> {
-    let mut rows: List<List<SqliteValue>> = conn.catalog_rows(&VERSION_QUERY)?;
+    let mut rows: List<List<SqliteValue>> = conn.query_all(&VERSION_QUERY)?;
     if rows.len() != 1 { return Result.Err(catalog_error("sqlite_version() returned an invalid row count")); }
     match rows.pop() {
         Maybe.Some(values) => version_from_row(values),
@@ -93,7 +93,7 @@ fn catalog_error(detail: Text) -> DbError {
 const TABLES_QUERY: Text = "PRAGMA main.table_list";
 
 fn list_user_tables(conn: &SqliteConnection) -> Result<List<Text>, DbError> {
-    let response: Result<List<List<SqliteValue>>, DbError> = conn.catalog_rows(&TABLES_QUERY);
+    let response: Result<List<List<SqliteValue>>, DbError> = conn.query_all(&TABLES_QUERY);
     match response {
         Result.Ok(rows) => table_names_from_rows(rows),
         Result.Err(error) => Result.Err(error),
@@ -142,7 +142,7 @@ fn build_table_snap(conn: &SqliteConnection, name: Text) -> Result<TableSnap, Db
 }
 
 fn query_catalog(conn: &SqliteConnection, sql: Text) -> Result<List<List<SqliteValue>>, DbError> {
-    conn.catalog_rows(&sql)
+    conn.query_all(&sql)
 }
 
 public(in core.database.sqlite.introspect) fn columns_from_rows(
