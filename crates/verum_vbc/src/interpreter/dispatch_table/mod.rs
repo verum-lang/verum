@@ -1029,21 +1029,7 @@ pub(crate) fn alloc_tensor_value(
     state: &mut InterpreterState,
     handle: super::tensor::TensorHandle,
 ) -> InterpreterResult<Value> {
-    let size = std::mem::size_of::<super::tensor::TensorHandle>();
-    let obj = state
-        .heap
-        .alloc_with_init(TypeId::TENSOR, size, move |data| {
-            // SAFETY: `data` is a fresh `size`-byte region aligned to
-            // MIN_HEAP_ALIGNMENT (≥ align_of::<TensorHandle>, asserted
-            // above); `ptr::write` moves the handle in without reading
-            // the uninitialized destination.
-            unsafe {
-                std::ptr::write(
-                    data.as_mut_ptr() as *mut super::tensor::TensorHandle,
-                    handle,
-                )
-            };
-        })?;
+    let obj = state.heap.alloc_tensor(handle)?;
     state.record_allocation();
     Ok(Value::from_ptr(obj.as_ptr() as *mut u8))
 }
@@ -1064,7 +1050,10 @@ pub(crate) fn tensor_handle_ptr(value: Value) -> *mut super::tensor::TensorHandl
     // SAFETY: alignment-gated header probe (`try_type_id` rejects null
     // and misaligned pointers); the TENSOR type id proves the inline
     // payload layout per the `alloc_tensor_value` contract.
-    if unsafe { super::heap::ObjectHeader::try_type_id(base) } != Some(TypeId::TENSOR) {
+    if unsafe { super::heap::ObjectHeader::try_type_id(base) } != Some(TypeId::TENSOR)
+        // SAFETY: the preceding probe verified a full readable object header.
+        || !unsafe { &*base.cast::<super::heap::ObjectHeader>() }.has_tensor_payload()
+    {
         return std::ptr::null_mut();
     }
     // SAFETY: TENSOR header established — the data region holds one

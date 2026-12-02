@@ -1871,6 +1871,20 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
                 self.store(frame, 32, self.load(frame, 0)?)?;
                 self.jump(self.finish)
             }
+            CopyNode::TensorStorage => {
+                let source = self.load(frame, 0)?;
+                let check = super::super::error::get_or_declare_function(self.module, "verum_tensor_storage_live",
+                    self.context.bool_type().fn_type(&[self.context.i64_type().into()], false));
+                let live = self.builder.build_call(check, &[source.into()], "live_tensor_storage")
+                    .or_llvm_err()?.basic_value_or("tensor storage receipt")?.into_int_value();
+                self.guard(live, "copy_tensor_storage")?;
+                self.journal_room()?;
+                // The refcount is the first 32-bit word of the issued tensor header.
+                let empty = self.context.ptr_type(Default::default()).const_null();
+                self.record_allocation(2, empty, self.integer(0), source, 1)?;
+                self.store(frame, 32, source)?;
+                self.jump(self.finish)
+            }
             CopyNode::Text => self.text(frame),
             CopyNode::Callable(_) => self.callable(frame, NodeId(id)),
             CopyNode::Alias(next) => {
@@ -2089,7 +2103,7 @@ fn lower_roots<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
     let counters = if !callable_targets.is_empty() || callable_roots.iter().any(|(_, _, owns)| *owns) || plan
         .nodes
         .iter()
-        .any(|node| matches!(node, CopyNode::Shared { .. }))
+        .any(|node| matches!(node, CopyNode::Shared { .. } | CopyNode::TensorStorage))
     {
         Some(
             ctx.retained_counters

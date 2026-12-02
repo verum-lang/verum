@@ -225,21 +225,18 @@ fn tensor_extended_body(
             let fill_val = if fill_raw.is_float() {
                 fill_raw.as_f64()
             } else {
-                fill_raw.as_i64() as f64
+                fill_raw.try_as_i64().ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "tensor fill requires a scalar value".into(),
+                })? as f64
             };
-            let dtype_val = state.get_reg(dtype_reg).as_i64() as u8;
-            let dtype = DType::from_type_id(dtype_val);
-
-            if let Some(mut tensor) = TensorHandle::zeros(&shape, dtype) {
-                // Dtype-converting fill (T0176 root: the old
-                // `data_ptr_f64_mut` loop was null for any dtype
-                // other than F64 — F32/int fills silently no-op'd).
-                tensor.fill_f64(fill_val);
-                let carrier = alloc_tensor_value(state, tensor)?;
-                state.set_reg(dst, carrier);
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
+            let dtype = state.get_reg(dtype_reg).try_as_i64()
+                .and_then(|value| u8::try_from(value).ok()).and_then(DType::from_byte)
+                .ok_or_else(|| InterpreterError::InvalidOperand { message: "invalid tensor element dtype".into() })?;
+            let tensor = TensorHandle::full(&shape, dtype, fill_val).ok_or_else(|| {
+                InterpreterError::InvalidOperand { message: "filled tensor shape or allocation is unsupported".into() }
+            })?;
+            let carrier = alloc_tensor_value(state, tensor)?;
+            state.set_reg(dst, carrier);
             Ok(DispatchResult::Continue)
         }
 
@@ -470,6 +467,34 @@ fn tensor_extended_body(
             } else {
                 state.set_reg(dst, Value::nil());
             }
+            Ok(DispatchResult::Continue)
+        }
+
+        Some(TensorSubOpcode::StorageGeometry) => {
+            use crate::instruction::TensorGeometryField;
+            let dst = read_reg(state)?;
+            let field = TensorGeometryField::from_byte(read_u8(state)?).ok_or_else(|| InterpreterError::InvalidOperand {
+                message: "unknown tensor geometry field".into(),
+            })?;
+            let src = read_reg(state)?;
+            let axis = if field.needs_axis() {
+                let reg = read_reg(state)?;
+                Some(state.get_reg(reg).try_as_i64().and_then(|axis| usize::try_from(axis).ok())
+                    .ok_or_else(|| InterpreterError::InvalidOperand { message: "tensor geometry requires a nonnegative axis".into() })?)
+            } else { None };
+            let source = super::cbgr_helpers::read_live_reference(state, state.get_reg(src))?;
+            let owner = state.heap.tensor_owner(source)?;
+            // SAFETY: the live owner carries an initialized tensor. No allocations occur while reading its header.
+            let handle = unsafe { &*owner.data_ptr().cast::<crate::interpreter::tensor::TensorHandle>() };
+            let rank = usize::from(handle.ndim);
+            let value = match (field, axis) {
+                (TensorGeometryField::Rank, None) => rank as i64,
+                (TensorGeometryField::Dtype, None) => handle.dtype as i64,
+                (TensorGeometryField::Extent, Some(i)) if i < rank => handle.shape[i] as i64,
+                (TensorGeometryField::Stride, Some(i)) if i < rank => handle.strides[i] as i64,
+                _ => return Err(InterpreterError::InvalidOperand { message: "tensor geometry axis out of bounds".into() }),
+            };
+            state.set_reg(dst, Value::from_i64(value));
             Ok(DispatchResult::Continue)
         }
 

@@ -1160,7 +1160,10 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 eprintln!("[aot-runtime-stage] emit_tensor_functions");
             }
             let tensor = super::tensor_ir::TensorIR::new(self.context);
-            tensor.emit_tensor_functions(&self.module)?;
+            let counters = super::retained_counter::RetainedCounters::for_lowering(
+                &self.module, &self.retained_counters,
+            );
+            tensor.emit_with_counters(&self.module, &counters)?;
 
             // Emit Metal GPU runtime functions as LLVM IR.
             // Uses the platform ObjC ABI through objc_msgSend.

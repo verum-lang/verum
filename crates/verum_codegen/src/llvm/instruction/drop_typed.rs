@@ -246,12 +246,26 @@ pub(super) fn emit<'ctx>(
         ctx.builder().position_at_end(end);
         return Ok(());
     }
+    if matches!(plan, DropPlan::TensorStorage) {
+        let word = as_i64(ctx, value, "tensor_storage")?;
+        let check = super::super::error::get_or_declare_function(ctx.get_module(), "verum_tensor_storage_live",
+            ctx.llvm_context().bool_type().fn_type(&[ctx.types().i64_type().into()], false));
+        let live = ctx.builder().build_call(check, &[word.into()], "live_tensor_storage")
+            .or_llvm_err()?.basic_value_or("tensor storage receipt")?.into_int_value();
+        require_storage(ctx, live)?;
+        let release = super::super::error::get_or_declare_function(ctx.get_module(), "verum_tensor_free",
+            ctx.llvm_context().void_type().fn_type(&[ctx.types().i64_type().into()], false));
+        ctx.builder().build_call(release, &[word.into()], "").or_llvm_err()?;
+        ctx.builder().build_unconditional_branch(end).or_llvm_err()?;
+        ctx.builder().position_at_end(end);
+        return Ok(());
+    }
     let owner = match plan {
         DropPlan::SequenceStorage { .. } => TypeId::LIST,
         DropPlan::Glue { owner, .. }
         | DropPlan::Record { owner, .. }
         | DropPlan::Sum { owner, .. } => *owner,
-        DropPlan::Ignore | DropPlan::Text | DropPlan::Callable { .. } => unreachable!(),
+        DropPlan::Ignore | DropPlan::Text | DropPlan::TensorStorage | DropPlan::Callable { .. } => unreachable!(),
     };
     let actual = ctx
         .builder()
@@ -386,7 +400,7 @@ pub(super) fn emit<'ctx>(
     ctx.builder().build_unreachable().or_llvm_err()?;
     ctx.builder().position_at_end(valid);
     match plan {
-        DropPlan::Ignore | DropPlan::Text | DropPlan::Callable { .. } => unreachable!(),
+        DropPlan::Ignore | DropPlan::Text | DropPlan::TensorStorage | DropPlan::Callable { .. } => unreachable!(),
         DropPlan::SequenceStorage { element, .. } => retire_list_storage(ctx, pointer, element)?,
         DropPlan::Glue {
             function,

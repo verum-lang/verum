@@ -6,6 +6,7 @@
 module tensor_scalar_factory_placement;
 mount core.math.gpu.{ComputeDevice, DeviceId, DeviceInfo};
 mount core.math.simple.eye;
+mount core.math.tensor.DynTensor;
 
 type SelectedGpu is ();
 implement ComputeDevice for SelectedGpu {
@@ -17,7 +18,8 @@ implement ComputeDevice for SelectedGpu {
 
 fn probe_gpu_factory() -> Int {
     provide ComputeDevice = SelectedGpu;
-    let diagonal: Float = @vbc(TENSOR_GET_SCALAR, eye(2), 3);
+    let value: DynTensor<Float> = eye(2);
+    let diagonal = value.get(&[1, 1]);
     if diagonal == 1.0 { 1 } else { 0 }
 }
 

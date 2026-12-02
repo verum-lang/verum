@@ -328,7 +328,13 @@ impl TensorData {
     /// Increments the reference count.
     #[inline]
     pub fn incref(&self) {
-        self.refcount.fetch_add(1, Ordering::Relaxed);
+        assert!(self.try_incref(), "tensor storage reference count exhausted");
+    }
+
+    fn try_incref(&self) -> bool {
+        self.refcount.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            if count == 0 { None } else { count.checked_add(1) }
+        }).is_ok()
     }
 
     /// Decrements the reference count. Returns true if count reaches zero.
@@ -1360,12 +1366,16 @@ impl TensorHandle {
     }
 }
 
-impl Clone for TensorHandle {
-    fn clone(&self) -> Self {
-        // Shallow clone - just increment refcount
-        self.incref();
-
-        Self {
+impl TensorHandle {
+    /// Acquire a distinct owner of this view, preserving its shape, offset and strides.
+    pub(crate) fn try_retain(&self) -> Option<Self> {
+        if let Some(data) = self.data {
+            // SAFETY: this live handle keeps the backing allocation alive.
+            if !unsafe { data.as_ref() }.try_incref() {
+                return None;
+            }
+        }
+        Some(Self {
             dtype: self.dtype,
             ndim: self.ndim,
             // T0202 refcount-balance: the clone bumped the TensorData
@@ -1381,7 +1391,13 @@ impl Clone for TensorHandle {
             strides: self.strides,
             data: self.data,
             offset: self.offset,
-        }
+        })
+    }
+}
+
+impl Clone for TensorHandle {
+    fn clone(&self) -> Self {
+        self.try_retain().expect("tensor storage reference count exhausted")
     }
 }
 

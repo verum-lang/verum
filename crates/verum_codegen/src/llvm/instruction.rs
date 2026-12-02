@@ -39671,58 +39671,7 @@ fn lower_tensor_extended<'ctx>(
                 call_tensor_runtime_i64(ctx, "verum_tensor_transpose", &[tensor], "ttransp")?;
             ctx.set_register(dst_reg, result.into());
         }
-        Some(TensorSubOpcode::FillFromArgs) => {
-            // @intrinsic("TENSOR_FILL", shape_size, fill_value, dtype)
-            // C: int64_t verum_tensor_fill(int64_t ndim, const int64_t* shape, double value, int64_t dtype)
-            let shape_size = get_arg(ctx, 0)?;
-            let fill_value = get_arg(ctx, 1)?;
-            let dtype = get_arg(ctx, 2)?;
-            let _ptr_ty = ctx.types().ptr_type();
-            let f64_ty = ctx.types().f64_type();
-            let shape_alloca = ctx
-                .builder()
-                .build_alloca(i64_ty, "fill_shape")
-                .or_llvm_err()?;
-            ctx.builder()
-                .build_store(shape_alloca, shape_size)
-                .or_llvm_err()?;
-            let ndim = i64_ty.const_int(1, false);
-            let value_f64 = ctx
-                .builder()
-                .build_signed_int_to_float(fill_value, f64_ty, "fill_f64")
-                .or_llvm_err()?;
-            // Shape pointer → i64 to match verum_tensor_fill(ndim, shape_i64, value_f64, dtype)
-            let shape_i64 = ctx
-                .builder()
-                .build_ptr_to_int(shape_alloca, i64_ty, "shape_i64")
-                .or_llvm_err()?;
-            let fn_type = i64_ty.fn_type(
-                &[i64_ty.into(), i64_ty.into(), f64_ty.into(), i64_ty.into()],
-                false,
-            );
-            let f = ctx
-                .get_module()
-                .get_function("verum_tensor_fill")
-                .unwrap_or_else(|| {
-                    ctx.get_module()
-                        .add_function("verum_tensor_fill", fn_type, None)
-                });
-            let result = ctx
-                .builder()
-                .build_call(
-                    f,
-                    &[
-                        ndim.into(),
-                        shape_i64.into(),
-                        value_f64.into(),
-                        dtype.into(),
-                    ],
-                    "tfill",
-                )
-                .or_llvm_err()?
-            .basic_value_or("FillFromArgs: expected return value")?;
-            ctx.set_register(dst_reg, result);
-        }
+        Some(TensorSubOpcode::FillFromArgs) => tensor_indices::fill(ctx, operands)?,
         Some(TensorSubOpcode::ReduceFromArgs) => {
             // Moded wire (T0193): operands = [dst][mode][t][op][axis?]
             //   mode 0 → verum_tensor_reduce(t, op, axis)
@@ -39802,6 +39751,17 @@ fn lower_tensor_extended<'ctx>(
             .basic_value_or("ReshapeFromArgs: expected return value")?;
             ctx.set_register(dst_reg, result);
         }
+        Some(TensorSubOpcode::StorageGeometry) => {
+            let (dst, field, source, axis) = verum_vbc::bytecode::decode_tensor_geometry_operands(operands)
+                .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
+            let source = as_i64(ctx, ctx.get_register(source.0)?, "tensor_storage")?;
+            let axis = match axis {
+                Some(reg) => as_i64(ctx, ctx.get_register(reg.0)?, "tensor_axis")?,
+                None => ctx.types().i64_type().const_zero(),
+            };
+            let value = call_tensor_runtime_i64(ctx, super::tensor_ir::geometry_function(field), &[source, axis], "tensor_geometry")?;
+            ctx.set_register(dst.0, value.into());
+        }
         Some(TensorSubOpcode::IndexValue) => {
             let [dst, source, index] = exact_operand_registers(operands)?;
             if ctx.array_storage_fact(source) != Some(ArrayResultFact::IndexTensor) {
@@ -39822,31 +39782,7 @@ fn lower_tensor_extended<'ctx>(
                 call_tensor_runtime_f64(ctx, "verum_tensor_get_scalar", &[tensor, idx], "getsc")?;
             ctx.set_register(dst_reg, result);
         }
-        Some(TensorSubOpcode::SetElementFromArgs) => {
-            // @intrinsic("TENSOR_SET_SCALAR", tensor, idx, value)
-            // C sig: void verum_tensor_set_scalar(i64 handle, i64 idx, double value)
-            let tensor = get_arg(ctx, 0)?;
-            let idx = get_arg(ctx, 1)?;
-            let val = get_arg(ctx, 2)?;
-            let f64_ty = ctx.types().f64_type();
-            let void_ty = ctx.types().void_type();
-            let fn_type = void_ty.fn_type(&[i64_ty.into(), i64_ty.into(), f64_ty.into()], false);
-            let f = ctx
-                .get_module()
-                .get_function("verum_tensor_set_scalar")
-                .unwrap_or_else(|| {
-                    ctx.get_module()
-                        .add_function("verum_tensor_set_scalar", fn_type, None)
-                });
-            let val_f64 = ctx
-                .builder()
-                .build_signed_int_to_float(val, f64_ty, "val_f64")
-                .or_llvm_err()?;
-            ctx.builder()
-                .build_call(f, &[tensor.into(), idx.into(), val_f64.into()], "")
-                .or_llvm_err()?;
-            ctx.set_register(dst_reg, tensor.into());
-        }
+        Some(TensorSubOpcode::SetElementFromArgs) => tensor_indices::set(ctx, operands)?,
 
         // ==================================================================
         // Pooling (0x00)

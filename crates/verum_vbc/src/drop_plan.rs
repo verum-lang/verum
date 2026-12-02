@@ -15,6 +15,8 @@ pub enum DropPlan {
     /// No implicit cleanup operation. Built-in lifecycle limitations are
     /// recorded by `builtin_drop_plan`; this is not identity-copy permission.
     Ignore,
+    /// Release one owning handle to the CPU tensor allocation.
+    TensorStorage,
     /// The canonical Text codec, with storage authority issued by its producer.
     Text,
     /// A callable handle whose actual producer and empty environment must be
@@ -128,7 +130,7 @@ impl DropPlan {
                 Self::Sum { variants, .. } => pending.extend(
                     variants.iter().rev().flat_map(|(_, fields)| fields.iter().rev()),
                 ),
-                Self::Ignore | Self::Text | Self::Callable { .. } => {}
+                Self::Ignore | Self::Text | Self::TensorStorage | Self::Callable { .. } => {}
             }
         }
     }
@@ -256,6 +258,9 @@ fn build_inner(
     };
     if declaration.type_params.len() != args.len() {
         return Err("typed destruction generic arity does not match its declaring owner".into());
+    }
+    if module.declares_tensor_storage(owner) {
+        return Ok(DropPlan::TensorStorage);
     }
     if let Some(payload) = crate::source_declaration_integrity::transparent_value_type(
         declaration, &module.strings,

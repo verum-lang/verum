@@ -31,6 +31,8 @@ use verum_llvm::values::FunctionValue;
 use verum_llvm::{AddressSpace, FloatPredicate, IntPredicate};
 
 mod index_vector;
+mod storage;
+pub(super) use storage::geometry_function;
 
 // ============================================================================
 // Tensor header layout constants (must match VerumTensor in verum_tensor.c)
@@ -38,6 +40,9 @@ mod index_vector;
 
 /// Offset of `refcount` (u32) in VerumTensor.
 const OFF_REFCOUNT: u64 = 0;
+/// The two reserved bytes distinguish the tensor producer from source records.
+const OFF_STORAGE_MARKER: u64 = 6;
+const STORAGE_MARKER: [u8; 2] = [0xD6, 0x71];
 /// Offset of `dtype` (u8) in VerumTensor.
 const OFF_DTYPE: u64 = 4;
 /// Offset of `ndim` (u8) in VerumTensor.
@@ -96,14 +101,21 @@ impl<'ctx> TensorIR<'ctx> {
 
     /// Emit all tensor runtime functions into the module.
     pub fn emit_tensor_functions(&self, module: &Module<'ctx>) -> Result<()> {
+        self.emit_with_counters(module, &super::retained_counter::RetainedCounters::new(module))
+    }
+
+    pub(super) fn emit_with_counters(&self, module: &Module<'ctx>, counters: &super::retained_counter::RetainedCounters<'_, 'ctx>) -> Result<()> {
         // LLVM math intrinsic declarations
         self.emit_math_intrinsics(module);
 
         // Core tensor lifecycle
         self.emit_tensor_new(module)?;
         self.emit_tensor_fill(module)?;
+        self.emit_tensor_fill_sequence(module)?;
         self.emit_tensor_from_data(module)?;
-        self.emit_tensor_free(module)?;
+        self.emit_tensor_storage_check(module)?;
+        self.emit_tensor_geometry(module)?;
+        self.emit_tensor_free(module, counters)?;
         self.emit_tensor_clone(module)?;
         self.emit_tensor_get_scalar(module)?;
         self.emit_tensor_index_value(module)?;
@@ -943,6 +955,11 @@ impl<'ctx> TensorIR<'ctx> {
             i32_type.const_int(1, false),
             "refcount",
         )?;
+        for (index, marker) in STORAGE_MARKER.iter().enumerate() {
+            self.store_header_i8(&builder, header_ptr, OFF_STORAGE_MARKER + index as u64,
+                i8_type.const_int(u64::from(*marker), false), "tensor_storage_marker")?;
+        }
+
         // Store dtype (u8)
         let dtype_u8 = builder
             .build_int_truncate(dtype_param, i8_type, "dtype_u8")
@@ -1213,24 +1230,25 @@ impl<'ctx> TensorIR<'ctx> {
         let data_size = builder
             .build_int_mul(numel, i64_type.const_int(8, false), "data_size")
             .or_llvm_err()?;
-        let data_ptr_val = builder
-            .build_call(alloc_fn, &[data_size.into()], "data")
-            .or_llvm_err()?;
-        let data_ptr = data_ptr_val
-            .try_as_basic_value()
-            .basic()
-            .or_internal("expected basic value")?
-            .into_pointer_value();
+        let allocate_data = ctx.append_basic_block(func, "allocate_data");
+        let initialized = ctx.append_basic_block(func, "initialize_data");
+        let release_header = ctx.append_basic_block(func, "release_empty_header");
+        let empty = builder.build_int_compare(IntPredicate::EQ, data_size, i64_type.const_zero(), "empty_shape").or_llvm_err()?;
+        builder.build_conditional_branch(empty, bb_zero, allocate_data).or_llvm_err()?;
+        builder.position_at_end(allocate_data);
+        let data_ptr = builder.build_call(alloc_fn, &[data_size.into()], "data").or_llvm_err()?
+            .basic_value_or("tensor backing allocation")?.into_pointer_value();
+        let present = builder.build_is_not_null(data_ptr, "allocated_data").or_llvm_err()?;
+        builder.build_conditional_branch(present, initialized, release_header).or_llvm_err()?;
+        builder.position_at_end(release_header);
+        let release = self.get_or_declare(module, "verum_dealloc", ctx.void_type().fn_type(
+            &[ptr_type.into(), i64_type.into()], false));
+        builder.build_call(release, &[header_ptr.into(), header_size.into()], "").or_llvm_err()?;
+        builder.build_unconditional_branch(bb_fail).or_llvm_err()?;
+        builder.position_at_end(initialized);
         self.store_header_ptr(&builder, header_ptr, OFF_DATA, data_ptr, "data")?;
-
-        // Zero data
-        builder
-            .build_memset(data_ptr, 1, i8_type.const_zero(), data_size)
-            .or_llvm_err()?;
-
+        builder.build_memset(data_ptr, 1, i8_type.const_zero(), data_size).or_llvm_err()?;
         builder.build_unconditional_branch(bb_ret).or_llvm_err()?;
-
-        // Terminate unused zero_data block (dead code, needed for LLVM verification)
         builder.position_at_end(bb_zero);
         builder.build_unconditional_branch(bb_ret).or_llvm_err()?;
 
@@ -1299,6 +1317,16 @@ impl<'ctx> TensorIR<'ctx> {
             .basic_value_or("expected basic value")?
             .into_int_value();
 
+        let ready = ctx.append_basic_block(func, "allocated");
+        let failed = ctx.append_basic_block(func, "allocation_failed");
+        let present = builder.build_int_compare(IntPredicate::NE, handle, i64_type.const_zero(), "has_tensor").or_llvm_err()?;
+        builder.build_conditional_branch(present, ready, failed).or_llvm_err()?;
+        builder.position_at_end(failed);
+        self.emit_failure(module, &builder, "filled tensor allocation failed", "tensor_fill_allocation")?;
+        builder.build_unreachable().or_llvm_err()?;
+        builder.position_at_end(ready);
+        let value = self.round_real_storage(&builder, dtype, value)?;
+
         // Get data pointer and numel
         let ptr = self.handle_to_ptr(&builder, handle, "hdr_ptr")?;
         let numel = self.load_header_i64(&builder, ptr, OFF_NUMEL, "numel")?;
@@ -1308,7 +1336,7 @@ impl<'ctx> TensorIR<'ctx> {
         // Fill loop
         builder.position_at_end(bb_loop);
         let phi_i = builder.build_phi(i64_type, "i").or_llvm_err()?;
-        phi_i.add_incoming(&[(&i64_type.const_zero(), entry)]);
+        phi_i.add_incoming(&[(&i64_type.const_zero(), ready)]);
         let i_val = phi_i.as_basic_value().into_int_value();
         let cmp = builder
             .build_int_compare(IntPredicate::ULT, i_val, numel, "cmp")
@@ -1431,7 +1459,7 @@ impl<'ctx> TensorIR<'ctx> {
     }
 
     /// verum_tensor_free(handle: i64) -> void
-    fn emit_tensor_free(&self, module: &Module<'ctx>) -> Result<()> {
+    fn emit_tensor_free(&self, module: &Module<'ctx>, counters: &super::retained_counter::RetainedCounters<'_, 'ctx>) -> Result<()> {
         let ctx = self.context;
         let i64_type = ctx.i64_type();
         let i32_type = ctx.i32_type();
@@ -1462,13 +1490,29 @@ impl<'ctx> TensorIR<'ctx> {
 
         builder.position_at_end(bb_not_null);
         let ptr = self.handle_to_ptr(&builder, handle, "hdr")?;
-        // Decrement refcount
-        let rc = self.load_header_i32(&builder, ptr, OFF_REFCOUNT, "rc")?;
-        let new_rc = builder
-            .build_int_sub(rc, i32_type.const_int(1, false), "new_rc")
-            .or_llvm_err()?;
-        self.store_header_i32(&builder, ptr, OFF_REFCOUNT, new_rc, "rc")?;
-        // No actual deallocation (arena allocator - freed with arena)
+        let release = counters.owner_release()?;
+        let previous = builder.build_call(release, &[ptr.into()], "previous_tensor_owners")
+            .or_llvm_err()?.basic_value_or("tensor release result")?.into_int_value();
+        let last = builder.build_int_compare(IntPredicate::EQ, previous,
+            i32_type.const_int(1, false), "last_tensor_owner").or_llvm_err()?;
+        let reclaim = ctx.append_basic_block(func, "reclaim_tensor_storage");
+        builder.build_conditional_branch(last, reclaim, bb_ret).or_llvm_err()?;
+        builder.position_at_end(reclaim);
+        self.store_header_i8(&builder, ptr, OFF_STORAGE_MARKER, ctx.i8_type().const_zero(), "retire_marker")?;
+        let data = self.load_header_ptr(&builder, ptr, OFF_DATA, "retired_data")?;
+        let count = self.load_header_i64(&builder, ptr, OFF_NUMEL, "retired_elements")?;
+        let data_bytes = builder.build_int_mul(count, i64_type.const_int(8, false), "issued_data_bytes").or_llvm_err()?;
+        let dealloc = self.get_or_declare(module, "verum_dealloc", ctx.void_type().fn_type(
+            &[ctx.ptr_type(AddressSpace::default()).into(), i64_type.into()], false));
+        let release_data = ctx.append_basic_block(func, "release_data");
+        let release_header = ctx.append_basic_block(func, "release_header");
+        let present = builder.build_is_not_null(data, "has_buffer").or_llvm_err()?;
+        builder.build_conditional_branch(present, release_data, release_header).or_llvm_err()?;
+        builder.position_at_end(release_data);
+        builder.build_call(dealloc, &[data.into(), data_bytes.into()], "").or_llvm_err()?;
+        builder.build_unconditional_branch(release_header).or_llvm_err()?;
+        builder.position_at_end(release_header);
+        builder.build_call(dealloc, &[ptr.into(), i64_type.const_int(TENSOR_HEADER_SIZE, false).into()], "").or_llvm_err()?;
         builder.build_unconditional_branch(bb_ret).or_llvm_err()?;
 
         builder.position_at_end(bb_ret);
@@ -1603,6 +1647,13 @@ impl<'ctx> TensorIR<'ctx> {
 
         builder.position_at_end(bb_ok);
         let ptr = self.handle_to_ptr(&builder, handle, "hdr")?;
+        let count = self.load_header_i64(&builder, ptr, OFF_NUMEL, "element_count")?;
+        let in_bounds = builder
+            .build_int_compare(IntPredicate::ULT, idx, count, "in_bounds")
+            .or_llvm_err()?;
+        let read = ctx.append_basic_block(func, "read_element");
+        builder.build_conditional_branch(in_bounds, read, bb_fail).or_llvm_err()?;
+        builder.position_at_end(read);
         let data_ptr = self.load_header_ptr(&builder, ptr, OFF_DATA, "data_ptr")?;
         let elem_ptr = unsafe {
             builder
@@ -1659,6 +1710,14 @@ impl<'ctx> TensorIR<'ctx> {
 
         builder.position_at_end(bb_ok);
         let ptr = self.handle_to_ptr(&builder, handle, "hdr")?;
+        let numel = self.load_header_i64(&builder, ptr, OFF_NUMEL, "numel")?;
+        let valid = builder.build_int_compare(IntPredicate::ULT, idx, numel, "in_bounds").or_llvm_err()?;
+        let write = ctx.append_basic_block(func, "write_element");
+        builder.build_conditional_branch(valid, write, bb_ret).or_llvm_err()?;
+        builder.position_at_end(write);
+        let dtype = self.load_header_i8(&builder, ptr, OFF_DTYPE, "dtype")?;
+        let dtype = builder.build_int_z_extend(dtype, i64_type, "dtype_tag").or_llvm_err()?;
+        let value = self.round_real_storage(&builder, dtype, value)?;
         let data_ptr = self.load_header_ptr(&builder, ptr, OFF_DATA, "data_ptr")?;
         let elem_ptr = unsafe {
             builder

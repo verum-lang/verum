@@ -1,0 +1,24 @@
+// @test: run-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: filled tensor requires the CPU device
+// @tags: tensor, device
+module filled_placement;
+mount core.math.gpu.{ComputeDevice, DeviceId, DeviceInfo};
+mount core.math.tensor.{DynTensor, full};
+
+type SelectedGpu is ();
+implement ComputeDevice for SelectedGpu {
+    fn device_type() -> DeviceId { DeviceId.gpu(17_u16) }
+    fn device() -> DeviceId { DeviceId.gpu(17_u16) }
+    fn device_info() -> &DeviceInfo { panic("factory requested device info"); }
+    fn is_gpu() -> Bool { true }
+}
+
+fn probe_gpu_factory() -> Int {
+    provide ComputeDevice = SelectedGpu;
+    let input: DynTensor<Float> = full<Float>(&[2,3], 7.25);
+    input.rank() as Int
+}
+
+fn main() -> Int { probe_gpu_factory() }

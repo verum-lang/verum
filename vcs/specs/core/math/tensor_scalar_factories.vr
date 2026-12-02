@@ -6,13 +6,17 @@
 module tensor_scalar_factories;
 mount core.math.gpu.{ComputeDevice, CPUDevice};
 mount core.math.simple.{arange, eye, linspace};
+mount core.math.tensor.DynTensor;
 
 fn probe_cpu_factories() -> Int {
     provide ComputeDevice = CPUDevice;
-    let diagonal: Float = @vbc(TENSOR_GET_SCALAR, eye(2), 3);
-    let last: Float = @vbc(TENSOR_GET_SCALAR, arange(1.0, 7.0, 2.0), 2);
-    let midpoint: Float = @vbc(TENSOR_GET_SCALAR, linspace(-2.0, 4.0, 3), 1);
-    if diagonal == 1.0 && last == 5.0 && midpoint == 1.0 { 1 } else { 0 }
+    let diagonal: DynTensor<Float> = eye(2);
+    let ticks: DynTensor<Float> = arange(1.0, 7.0, 2.0);
+    let line: DynTensor<Float> = linspace(-2.0, 4.0, 3);
+    if diagonal.rank() == 2 && diagonal.dim(1) == 2
+        && diagonal.get(&[1, 1]) == 1.0 && diagonal.get(&[0, 1]) == 0.0
+        && ticks.rank() == 1 && ticks.dim(0) == 3 && ticks.get(&[2]) == 5.0
+        && line.get(&[1]) == 1.0 { 1 } else { 0 }
 }
 
 fn main() -> Int {

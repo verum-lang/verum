@@ -210,6 +210,7 @@ enum Backing {
 }
 enum Operation {
     Identity(Value),
+    TensorStorage(Value),
     Callable { value: Value, owner: heap::CallableOwner },
     Text {
         source: *const u8,
@@ -435,6 +436,11 @@ fn inspect<'a>(
             }
             CopyNode::Identity => {
                 return Ok((Operation::Identity(source), Children::None, 0, false));
+            }
+            CopyNode::TensorStorage => {
+                state.heap.tensor_owner(source)?;
+                budget.allocation(std::mem::size_of::<crate::interpreter::tensor::TensorHandle>())?;
+                return Ok((Operation::TensorStorage(source), Children::None, 1, false));
             }
             CopyNode::Text => {
                 let (operation, allocations) = text(state, source, budget)?;
@@ -918,6 +924,19 @@ impl Transaction {
     ) -> InterpreterResult<Output> {
         match operation {
             Operation::Identity(value) => Ok(Output::scalar(*value)),
+            Operation::TensorStorage(source) => {
+                self.room()?;
+                let owner = state.heap.tensor_owner(*source)?;
+                // SAFETY: the live owner carries one initialized TensorHandle. Its clone retains
+                // the allocation. Each result gets a separate header and can be retired independently.
+                let tensor = unsafe { &*owner.data_ptr().cast::<crate::interpreter::tensor::TensorHandle>() };
+                let retained = tensor.try_retain().ok_or_else(|| failed(CopyFailure::RetainRefused))?;
+                let object = state.heap.alloc_tensor(retained)?;
+                state.record_allocation();
+                let output = Output::scalar(Value::from_ptr(object.as_ptr().cast::<u8>()));
+                self.entries.push(Entry::Managed(object));
+                Ok(output)
+            }
             Operation::Callable { value, owner } => {
                 self.room()?;
                 self.entries.push(Entry::CallablePrepared(*owner));

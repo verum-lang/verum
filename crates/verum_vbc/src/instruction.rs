@@ -2285,6 +2285,10 @@ pub enum TensorSubOpcode {
     /// Format: `dst:reg, src:reg, index:reg`.
     IndexValue = 0x24,
 
+    /// Read a property of a kernel-issued tensor header.
+    /// Encoding: destination, field byte, tensor and optional axis register.
+    StorageGeometry = 0x25,
+
     // ========================================================================
     // Linear System Solvers (0x30-0x3F)
     // ========================================================================
@@ -3383,6 +3387,7 @@ impl TensorSubOpcode {
             0x22 => Some(Self::Flip),
             0x23 => Some(Self::Roll),
             0x24 => Some(Self::IndexValue),
+            0x25 => Some(Self::StorageGeometry),
             // Linear System Solvers
             0x30 => Some(Self::Solve),
             0x31 => Some(Self::Lstsq),
@@ -3595,6 +3600,7 @@ impl TensorSubOpcode {
             Self::Flip                  => m!("TENSOR_FLIP",               AdvancedIndexing,         multi=false, square=false),
             Self::Roll                  => m!("TENSOR_ROLL",               AdvancedIndexing,         multi=false, square=false),
             Self::IndexValue            => m!("TENSOR_INDEX_VALUE",        AdvancedIndexing,         multi=false, square=false),
+            Self::StorageGeometry       => m!("TENSOR_STORAGE_GEOMETRY",   AdvancedIndexing,         multi=false, square=false),
 
             // ===== Linear System Solvers (0x30-0x3F) =====
             // Lstsq returns (x, residuals, rank, s) — multi-output.
@@ -14467,6 +14473,33 @@ impl TensorDType {
             _ => Self::F64, // Default
         }
     }
+}
+
+/// Properties read directly from the issued tensor handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TensorGeometryField {
+    /// Number of axes.
+    Rank = 0,
+    /// Physical scalar encoding, using the canonical DType code.
+    Dtype = 1,
+    /// Length of an existing axis.
+    Extent = 2,
+    /// Signed stride of an existing axis, in elements.
+    Stride = 3,
+}
+
+impl TensorGeometryField {
+    /// Decode the storage query, rejecting unknown field codes.
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Rank), 1 => Some(Self::Dtype),
+            2 => Some(Self::Extent), 3 => Some(Self::Stride), _ => None,
+        }
+    }
+
+    /// Extents and strides select one axis of the tensor.
+    pub fn needs_axis(self) -> bool { matches!(self, Self::Extent | Self::Stride) }
 }
 
 /// Tensor binary operations.

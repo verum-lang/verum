@@ -146,6 +146,20 @@ impl VbcModule {
         }
     }
 
+    /// The standard library exposes kernel-issued tensor ownership through a
+    /// private opaque declaration. Foreign names and ordinary records retain
+    /// their own layout and lifecycle, including when an archive reuses an ID.
+    pub(crate) fn declares_tensor_storage(&self, id: TypeId) -> bool {
+        let Some(declaration) = self.get_type(id) else { return false };
+        let owner = declaration.origin_module.and_then(|name| self.get_string(name))
+            .unwrap_or(self.name.as_str());
+        owner == "core.math.tensor"
+            && matches!(self.get_string(declaration.name), Some("TensorStorage" | "core.math.tensor.TensorStorage"))
+            && declaration.kind == TypeKind::Record
+            && declaration.type_params.is_empty() && declaration.fields.is_empty()
+            && declaration.drop_fn.is_none() && declaration.clone_fn.is_none()
+    }
+
     /// The canonical runtime carrier of an exact source-owned record.
     pub fn declared_runtime_carrier(&self, id: TypeId) -> Option<WellKnownType> {
         let declaration = self.get_type(id)?;

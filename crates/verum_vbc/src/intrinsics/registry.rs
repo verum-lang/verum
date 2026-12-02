@@ -34,7 +34,7 @@ use std::sync::LazyLock;
 
 use crate::instruction::{
     ArithSubOpcode, GpuSubOpcode, MathSubOpcode, MlSubOpcode, Opcode, TensorExtSubOpcode,
-    TensorSubOpcode,
+    TensorGeometryField, TensorSubOpcode,
 };
 
 /// Global intrinsic registry singleton.
@@ -11607,6 +11607,46 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         doc: "Repeat tensor along dimensions",
     },
     // Tensor Element Access
+    Intrinsic {
+        name: "TENSOR_STORAGE_RANK",
+        category: IntrinsicCategory::Tensor,
+        hints: &[IntrinsicHint::Pure],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::TensorExtendedOpcodeWithMode(TensorSubOpcode::StorageGeometry, TensorGeometryField::Rank as u8),
+        mlir_op: Some("verum.tensor_storage_rank"),
+        doc: "Read the number of tensor axes",
+    },
+    Intrinsic {
+        name: "TENSOR_STORAGE_DTYPE",
+        category: IntrinsicCategory::Tensor,
+        hints: &[IntrinsicHint::Pure],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::TensorExtendedOpcodeWithMode(TensorSubOpcode::StorageGeometry, TensorGeometryField::Dtype as u8),
+        mlir_op: Some("verum.tensor_storage_dtype"),
+        doc: "Read the physical tensor element dtype",
+    },
+    Intrinsic {
+        name: "TENSOR_STORAGE_EXTENT",
+        category: IntrinsicCategory::Tensor,
+        hints: &[IntrinsicHint::Pure],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::TensorExtendedOpcodeWithMode(TensorSubOpcode::StorageGeometry, TensorGeometryField::Extent as u8),
+        mlir_op: Some("verum.tensor_storage_extent"),
+        doc: "Read one tensor axis length",
+    },
+    Intrinsic {
+        name: "TENSOR_STORAGE_STRIDE",
+        category: IntrinsicCategory::Tensor,
+        hints: &[IntrinsicHint::Pure],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::TensorExtendedOpcodeWithMode(TensorSubOpcode::StorageGeometry, TensorGeometryField::Stride as u8),
+        mlir_op: Some("verum.tensor_storage_stride"),
+        doc: "Read one signed tensor axis stride in elements",
+    },
     Intrinsic {
         name: "TENSOR_INDEX_VALUE",
         category: IntrinsicCategory::Tensor,

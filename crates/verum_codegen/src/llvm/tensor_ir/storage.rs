@@ -1,0 +1,386 @@
+//! The native tensor allocator issues its receipt alongside its positive reference count.
+use super::*;
+
+impl<'ctx> TensorIR<'ctx> {
+    pub(super) fn emit_tensor_storage_check(&self, module: &Module<'ctx>) -> Result<()> {
+        let ctx = self.context;
+        let word = ctx.i64_type();
+        let signature = ctx.bool_type().fn_type(&[word.into()], false);
+        let Some(function) =
+            self.get_or_declare_new(module, "verum_tensor_storage_live", signature)
+        else {
+            return Ok(());
+        };
+        let builder = ctx.create_builder();
+        let entry = ctx.append_basic_block(function, "entry");
+        let inspect = ctx.append_basic_block(function, "inspect_tensor");
+        let refused = ctx.append_basic_block(function, "not_tensor_storage");
+        builder.position_at_end(entry);
+        let handle = function
+            .get_first_param()
+            .or_internal("tensor storage handle")?
+            .into_int_value();
+        let above_floor = builder
+            .build_int_compare(
+                IntPredicate::UGE,
+                handle,
+                word.const_int(super::super::target_triple::heap_floor(module), false),
+                "plausible_tensor_address",
+            )
+            .or_llvm_err()?;
+        let low_bits = builder
+            .build_and(handle, word.const_int(7, false), "tensor_address_alignment")
+            .or_llvm_err()?;
+        let aligned = builder
+            .build_int_compare(IntPredicate::EQ, low_bits, word.const_zero(), "aligned_header")
+            .or_llvm_err()?;
+        let plausible = builder
+            .build_and(above_floor, aligned, "plausible_header")
+            .or_llvm_err()?;
+        builder
+            .build_conditional_branch(plausible, inspect, refused)
+            .or_llvm_err()?;
+        builder.position_at_end(refused);
+        builder
+            .build_return(Some(&ctx.bool_type().const_zero()))
+            .or_llvm_err()?;
+        builder.position_at_end(inspect);
+        let pointer = self.handle_to_ptr(&builder, handle, "tensor_header")?;
+        let count = self.load_header_i32(&builder, pointer, OFF_REFCOUNT, "owners")?;
+        use verum_llvm::values::BasicValue;
+        count
+            .as_instruction_value()
+            .or_internal("tensor owner counter read")?
+            .set_atomic_ordering(verum_llvm::AtomicOrdering::Monotonic)
+            .map_err(|_| {
+                super::super::error::LlvmLoweringError::internal("tensor owner counter ordering")
+            })?;
+        let mut valid = builder
+            .build_int_compare(
+                IntPredicate::NE,
+                count,
+                ctx.i32_type().const_zero(),
+                "has_owner",
+            )
+            .or_llvm_err()?;
+        for (index, marker) in STORAGE_MARKER.iter().enumerate() {
+            let byte = self.load_header_i8(
+                &builder,
+                pointer,
+                OFF_STORAGE_MARKER + index as u64,
+                "storage_marker",
+            )?;
+            let matches = builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    byte,
+                    ctx.i8_type().const_int(u64::from(*marker), false),
+                    "marker_matches",
+                )
+                .or_llvm_err()?;
+            valid = builder
+                .build_and(valid, matches, "tensor_receipt")
+                .or_llvm_err()?;
+        }
+        builder.build_return(Some(&valid)).or_llvm_err()?;
+        Ok(())
+    }
+}
+
+impl<'ctx> TensorIR<'ctx> {
+    /// Native scalar lanes carry f64. Apply the declared F32 precision before storing a lane.
+    pub(super) fn round_real_storage(
+        &self,
+        builder: &verum_llvm::builder::Builder<'ctx>,
+        dtype: verum_llvm::values::IntValue<'ctx>,
+        value: verum_llvm::values::FloatValue<'ctx>,
+    ) -> Result<verum_llvm::values::FloatValue<'ctx>> {
+        let single = builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                dtype,
+                self.context
+                    .i64_type()
+                    .const_int(verum_vbc::dtype::DType::F32 as u64, false),
+                "f32_storage",
+            )
+            .or_llvm_err()?;
+        let narrow = builder
+            .build_float_trunc(value, self.context.f32_type(), "round_f32")
+            .or_llvm_err()?;
+        let wide = builder
+            .build_float_ext(narrow, self.context.f64_type(), "f32_lane")
+            .or_llvm_err()?;
+        Ok(builder
+            .build_select(single, wide, value, "storage_value")
+            .or_llvm_err()?
+            .into_float_value())
+    }
+
+    /// Convert a checked USize sequence to the tensor allocator's fixed-width dimension vector.
+    pub(super) fn emit_tensor_fill_sequence(&self, module: &Module<'ctx>) -> Result<()> {
+        use verum_vbc::dtype::DType;
+        let ctx = self.context;
+        let word = ctx.i64_type();
+        let zero = word.const_zero();
+        let one = word.const_int(1, false);
+        let real = ctx.f64_type();
+        let signature = word.fn_type(
+            &[
+                word.into(),
+                word.into(),
+                word.into(),
+                real.into(),
+                word.into(),
+            ],
+            false,
+        );
+        let Some(function) =
+            self.get_or_declare_new(module, "verum_tensor_fill_sequence", signature)
+        else {
+            return Ok(());
+        };
+        let b = ctx.create_builder();
+        let entry = ctx.append_basic_block(function, "entry");
+        let loop_head = ctx.append_basic_block(function, "read_shape");
+        let read = ctx.append_basic_block(function, "read_axis");
+        let write = ctx.append_basic_block(function, "write_axis");
+        let size_check = ctx.append_basic_block(function, "check_size");
+        let allocate = ctx.append_basic_block(function, "fill");
+        let reject = ctx.append_basic_block(function, "invalid_shape");
+        b.position_at_end(entry);
+        let input = self.param_as_i64(
+            &b,
+            function.get_nth_param(0).or_internal("tensor shape data")?,
+            "data",
+        )?;
+        let rank = self.param_as_i64(
+            &b,
+            function.get_nth_param(1).or_internal("tensor shape rank")?,
+            "rank",
+        )?;
+        let width = self.param_as_i64(
+            &b,
+            function
+                .get_nth_param(2)
+                .or_internal("tensor shape width")?,
+            "width",
+        )?;
+        let scalar = function
+            .get_nth_param(3)
+            .or_internal("tensor fill scalar")?
+            .into_float_value();
+        let dtype = self.param_as_i64(
+            &b,
+            function.get_nth_param(4).or_internal("tensor dtype")?,
+            "dtype",
+        )?;
+        let shape = b
+            .build_alloca(word.array_type(TENSOR_MAX_DIMS as u32), "dimensions")
+            .or_llvm_err()?;
+        let in_rank = b
+            .build_int_compare(
+                IntPredicate::ULE,
+                rank,
+                word.const_int(TENSOR_MAX_DIMS, false),
+                "permitted_rank",
+            )
+            .or_llvm_err()?;
+        let empty_shape = b
+            .build_int_compare(IntPredicate::EQ, rank, zero, "scalar_shape")
+            .or_llvm_err()?;
+        let nonnull = b
+            .build_int_compare(IntPredicate::NE, input, zero, "data_present")
+            .or_llvm_err()?;
+        let word32 = b
+            .build_int_compare(IntPredicate::EQ, width, word.const_int(4, false), "word32")
+            .or_llvm_err()?;
+        let word64 = b
+            .build_int_compare(IntPredicate::EQ, width, word.const_int(8, false), "word64")
+            .or_llvm_err()?;
+        let width_ok = b.build_or(word32, word64, "usize_width").or_llvm_err()?;
+        let readable = b.build_and(nonnull, width_ok, "readable").or_llvm_err()?;
+        let valid_source = b
+            .build_or(empty_shape, readable, "valid_source")
+            .or_llvm_err()?;
+        let dtype_ok = b
+            .build_int_compare(
+                IntPredicate::ULE,
+                dtype,
+                word.const_int(DType::Complex128 as u64, false),
+                "known_dtype",
+            )
+            .or_llvm_err()?;
+        let valid = b
+            .build_and(in_rank, valid_source, "valid_shape")
+            .or_llvm_err()?;
+        let valid = b.build_and(valid, dtype_ok, "valid_fill").or_llvm_err()?;
+        b.build_conditional_branch(valid, loop_head, reject)
+            .or_llvm_err()?;
+
+        b.position_at_end(loop_head);
+        let position = b.build_phi(word, "axis").or_llvm_err()?;
+        let elements = b.build_phi(word, "bounded_product").or_llvm_err()?;
+        position.add_incoming(&[(&zero, entry)]);
+        elements.add_incoming(&[(&one, entry)]);
+        let axis = position.as_basic_value().into_int_value();
+        let count = elements.as_basic_value().into_int_value();
+        let more = b
+            .build_int_compare(IntPredicate::ULT, axis, rank, "has_axis")
+            .or_llvm_err()?;
+        b.build_conditional_branch(more, read, size_check)
+            .or_llvm_err()?;
+        b.position_at_end(read);
+        let base = self.handle_to_ptr(&b, input, "shape_data")?;
+        let offset = b.build_int_mul(axis, width, "shape_offset").or_llvm_err()?;
+        // SAFETY: the live USize sequence has rank elements and axis < rank <= TENSOR_MAX_DIMS.
+        let source = unsafe {
+            b.build_in_bounds_gep(ctx.i8_type(), base, &[offset], "source_axis")
+                .or_llvm_err()?
+        };
+        let cell = super::super::slice_cell::CellEnv {
+            llvm: ctx,
+            heap_floor: super::super::target_triple::heap_floor(module),
+        };
+        let extent = cell.elem_load(&b, width, source, "extent")?;
+        let nonnegative = b
+            .build_int_compare(IntPredicate::SGE, extent, zero, "nonnegative_extent")
+            .or_llvm_err()?;
+        b.build_conditional_branch(nonnegative, write, reject)
+            .or_llvm_err()?;
+        b.position_at_end(write);
+        // SAFETY: shape has TENSOR_MAX_DIMS word slots and axis < rank <= TENSOR_MAX_DIMS.
+        let dest = unsafe {
+            b.build_in_bounds_gep(word, shape, &[axis], "normalized_axis")
+                .or_llvm_err()?
+        };
+        b.build_store(dest, extent).or_llvm_err()?;
+        // Saturate until a zero axis is found. Large empty shapes require no element allocation.
+        let capacity = verum_common::layout::MAX_ALLOCATION_SIZE / size_of::<u64>();
+        let maximum = word.const_int(capacity as u64, false);
+        let empty_axis = b
+            .build_int_compare(IntPredicate::EQ, extent, zero, "zero_extent")
+            .or_llvm_err()?;
+        let divisor = b
+            .build_select(empty_axis, one, extent, "nonzero_extent")
+            .or_llvm_err()?
+            .into_int_value();
+        let limit = b
+            .build_int_unsigned_div(maximum, divisor, "earlier_axis_limit")
+            .or_llvm_err()?;
+        let fits = b
+            .build_int_compare(IntPredicate::ULE, count, limit, "fits_allocation")
+            .or_llvm_err()?;
+        let product = b.build_int_mul(count, extent, "product").or_llvm_err()?;
+        let representable = b
+            .build_or(empty_axis, fits, "representable")
+            .or_llvm_err()?;
+        let next_count = b
+            .build_select(
+                representable,
+                product,
+                word.const_int(capacity as u64 + 1, false),
+                "next_count",
+            )
+            .or_llvm_err()?
+            .into_int_value();
+        let next_axis = b.build_int_add(axis, one, "next_axis").or_llvm_err()?;
+        position.add_incoming(&[(&next_axis, write)]);
+        elements.add_incoming(&[(&next_count, write)]);
+        b.build_unconditional_branch(loop_head).or_llvm_err()?;
+        b.position_at_end(size_check);
+        let fits = b
+            .build_int_compare(IntPredicate::ULE, count, maximum, "allocation_fits")
+            .or_llvm_err()?;
+        b.build_conditional_branch(fits, allocate, reject)
+            .or_llvm_err()?;
+        b.position_at_end(allocate);
+        let shape_ptr = self.ptr_to_handle(&b, shape, "shape_address")?;
+        let fill = self.get_or_declare(
+            module,
+            "verum_tensor_fill",
+            word.fn_type(&[word.into(), word.into(), real.into(), word.into()], false),
+        );
+        let result = b
+            .build_call(
+                fill,
+                &[rank.into(), shape_ptr.into(), scalar.into(), dtype.into()],
+                "tensor",
+            )
+            .or_llvm_err()?
+            .basic_value_or("tensor fill")?;
+        b.build_return(Some(&result)).or_llvm_err()?;
+        b.position_at_end(reject);
+        self.emit_failure(
+            module,
+            &b,
+            "invalid tensor shape, dtype or allocation extent",
+            "tensor_fill_input",
+        )?;
+        b.build_unreachable().or_llvm_err()?;
+        Ok(())
+    }
+}
+
+use verum_vbc::instruction::TensorGeometryField;
+
+pub(in crate::llvm) fn geometry_function(field: TensorGeometryField) -> &'static str {
+    match field {
+        TensorGeometryField::Rank => "verum_tensor_storage_rank",
+        TensorGeometryField::Dtype => "verum_tensor_storage_dtype",
+        TensorGeometryField::Extent => "verum_tensor_storage_extent",
+        TensorGeometryField::Stride => "verum_tensor_storage_stride",
+    }
+}
+
+impl<'ctx> TensorIR<'ctx> {
+    pub(super) fn emit_tensor_geometry(&self, module: &Module<'ctx>) -> Result<()> {
+        use TensorGeometryField::{Dtype, Extent, Rank, Stride};
+        let ctx = self.context;
+        let word = ctx.i64_type();
+        let signature = word.fn_type(&[word.into(), word.into()], false);
+        let validator = module.get_function("verum_tensor_storage_live").or_internal("tensor storage receipt")?;
+        for field in [Rank, Dtype, Extent, Stride] {
+            let Some(function) = self.get_or_declare_new(module, geometry_function(field), signature) else { continue };
+            let builder = ctx.create_builder();
+            let entry = ctx.append_basic_block(function, "entry");
+            let inspect = ctx.append_basic_block(function, "inspect_header");
+            let reject = ctx.append_basic_block(function, "invalid_tensor_geometry");
+            builder.position_at_end(entry);
+            let handle = function.get_first_param().or_internal("geometry storage")?.into_int_value();
+            let axis = function.get_nth_param(1).or_internal("geometry axis")?.into_int_value();
+            let valid = builder.build_call(validator, &[handle.into()], "live_storage").or_llvm_err()?
+                .basic_value_or("storage receipt")?.into_int_value();
+            builder.build_conditional_branch(valid, inspect, reject).or_llvm_err()?;
+            builder.position_at_end(reject);
+            self.emit_failure(module, &builder, "invalid tensor storage or geometry axis", "tensor_geometry_input")?;
+            builder.build_unreachable().or_llvm_err()?;
+            builder.position_at_end(inspect);
+            let pointer = self.handle_to_ptr(&builder, handle, "tensor_header")?;
+            let rank = self.load_header_i8(&builder, pointer, OFF_NDIM, "rank_byte")?;
+            let rank = builder.build_int_z_extend(rank, word, "rank").or_llvm_err()?;
+            let result = match field {
+                Rank => rank,
+                Dtype => {
+                    let dtype = self.load_header_i8(&builder, pointer, OFF_DTYPE, "dtype_byte")?;
+                    builder.build_int_z_extend(dtype, word, "dtype").or_llvm_err()?
+                }
+                Extent | Stride => {
+                    let in_bounds = builder.build_int_compare(IntPredicate::ULT, axis, rank, "axis_in_header").or_llvm_err()?;
+                    let read = ctx.append_basic_block(function, "read_axis");
+                    builder.build_conditional_branch(in_bounds, read, reject).or_llvm_err()?;
+                    builder.position_at_end(read);
+                    let offset = if field == Extent { OFF_SHAPE } else { OFF_STRIDES };
+                    // SAFETY: the issued header stores eight i64 entries in each of these arrays.
+                    let address = unsafe {
+                        let base = builder.build_in_bounds_gep(ctx.i8_type(), pointer, &[word.const_int(offset, false)], "axis_fields").or_llvm_err()?;
+                        builder.build_in_bounds_gep(word, base, &[axis], "axis_address").or_llvm_err()?
+                    };
+                    builder.build_load(word, address, "axis_value").or_llvm_err()?.into_int_value()
+                }
+            };
+            builder.build_return(Some(&result)).or_llvm_err()?;
+        }
+        Ok(())
+    }
+}

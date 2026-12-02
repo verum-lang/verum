@@ -210,7 +210,6 @@ fn scalar_factory_device() -> U16 using [ComputeDevice] {
 // - CBGR generation tracking for safety
 // - Device-agnostic interface
 public type TensorHandle is {
-    id: U64,                    // Unique ID for CBGR tracking
     dtype: DType,
     shape: List<USize>,
     strides: List<ISize>,
@@ -282,30 +281,12 @@ public(in core.math) fn resolve_reshape_shape(count: USize, requested: &[ISize])
     resolved
 }
 
-// Storage backend
-type TensorStorage is
-    | Owned(RawPtr, USize)           // Owned memory (ptr, size)
-    | View(Heap<TensorHandle>, USize)  // View with offset
-    | External(RawPtr, USize);         // FFI memory
+// The tensor kernels issue this private owner. Its copy retains the backing
+// allocation, so views can outlive the binding from which they were formed.
+@opaque
+type TensorStorage is {};
 
 implement TensorHandle {
-    // Allocate new handle on device
-    fn allocate(dtype: DType, shape: &[USize], device: Device) -> Self {
-        let numel: USize = shape_element_count(shape);
-        let size = numel * dtype.size_bytes();
-        let layout = TensorLayout.RowMajor;
-        let strides = layout.compute_strides(shape);
-
-        TensorHandle {
-            id: @vbc(MEM_NEW_ID),
-            dtype,
-            shape: List.from(shape),
-            strides,
-            device,
-            storage: @vbc(MEM_ALLOC_TENSOR, size, device),
-        }
-    }
-
     // Total element count
     fn numel(&self) -> USize {
         shape_element_count(self.shape.as_slice())
@@ -382,7 +363,6 @@ public type Tensor<T> is DynTensor<T>;
 /// Shape metadata is independent of the element's arithmetic operations.
 public type DynTensor<T> is {
     data: TensorHandle,
-    shape: List<USize>,
 };
 
 // TensorLike: DynTensor is the canonical tensor-shaped value;
@@ -397,19 +377,26 @@ implement<T: RealField> Indexable for DynTensor<T> {}
 public type RuntimeShapedTensor<T> is DynTensor<T>;
 
 implement<T> DynTensor<T> {
+    /// Convert numeric elements or a predicate mask to a supported real representation.
+    public fn cast<U: RealField>(&self) -> DynTensor<U> {
+        let dtype = dtype_of<U>();
+        let storage: TensorStorage = @vbc(TENSOR_CAST, self.data.storage, real_dtype_tag(dtype));
+        from_storage<U>(storage, self.device())
+    }
+
     // Get shape reference
     public fn shape(&self) -> &[USize] {
-        self.shape.as_slice()
+        self.data.shape.as_slice()
     }
 
     // Total element count
     public fn numel(&self) -> USize {
-        shape_element_count(self.shape.as_slice())
+        shape_element_count(self.data.shape.as_slice())
     }
 
     // Number of dimensions
     public fn rank(&self) -> USize {
-        self.shape.len()
+        self.data.shape.len()
     }
 
     // Number of dimensions.
@@ -419,7 +406,7 @@ implement<T> DynTensor<T> {
 
     // Dimension size at index
     public fn dim(&self, idx: USize) -> USize {
-        self.shape[idx]
+        self.data.shape[idx]
     }
 
     // Check if contiguous
@@ -439,13 +426,13 @@ implement<T> DynTensor<T> {
 implement DynTensor<USize> {
     /// Convert index storage to floating point while retaining its shape.
     public(in core.math) fn to_float(&self) -> DynTensor<Float> {
-        let data: TensorHandle = @vbc(TENSOR_CAST, self.data, core.intrinsics.tensor.DTYPE_F64);
-        DynTensor { data, shape: self.shape.clone() }
+        let storage: TensorStorage = @vbc(TENSOR_CAST, self.data.storage, core.intrinsics.tensor.DTYPE_F64);
+        from_storage<Float>(storage, self.device())
     }
 
     public(in core.math) fn class_index(&self, index: USize) -> USize {
         assert(self.rank() == 1 && index < self.dim(0), "class index position out of bounds");
-        @vbc(TENSOR_INDEX_VALUE, self.data, index)
+        @vbc(TENSOR_INDEX_VALUE, self.data.storage, index)
     }
 }
 
@@ -459,66 +446,48 @@ implement<T: RealField> DynTensor<T> {
     // dispatch.
     // ---------------------------------------------------------------------
 
-    // Create tensor filled with zeros.
-    public fn zeros(shape: &[USize]) -> DynTensor<T>
-        using [ComputeDevice]
-    {
-        let data = TensorHandle.allocate(dtype_of<T>(), shape, Device.current());
-        @vbc(TENSOR_FILL, data, T.zero());
-        DynTensor { data, shape: List.from(shape) }
+    public fn zeros(shape: &[USize]) -> DynTensor<T> using [ComputeDevice] {
+        zeros<T>(shape)
     }
 
-    // Create tensor filled with ones.
-    public fn ones(shape: &[USize]) -> DynTensor<T>
-        using [ComputeDevice]
-    {
-        let data = TensorHandle.allocate(dtype_of<T>(), shape, Device.current());
-        @vbc(TENSOR_FILL, data, T.one());
-        DynTensor { data, shape: List.from(shape) }
+    public fn ones(shape: &[USize]) -> DynTensor<T> using [ComputeDevice] {
+        ones<T>(shape)
     }
 
-    // Create tensor filled with a given value.
-    public fn full(shape: &[USize], value: T) -> DynTensor<T>
-        using [ComputeDevice]
-    {
-        let data = TensorHandle.allocate(dtype_of<T>(), shape, Device.current());
-        @vbc(TENSOR_FILL, data, value);
-        DynTensor { data, shape: List.from(shape) }
+    public fn full(shape: &[USize], value: T) -> DynTensor<T> using [ComputeDevice] {
+        full<T>(shape, value)
     }
 
-    // Create tensor with the same shape as another, filled with zeros.
     public fn zeros_like(x: &DynTensor<T>) -> DynTensor<T> {
-        let data = TensorHandle.allocate(dtype_of<T>(), x.shape.as_slice(), x.device());
-        @vbc(TENSOR_FILL, data, T.zero());
-        DynTensor { data, shape: x.shape.clone() }
+        zeros_like<T>(x)
     }
 
     // Create range tensor [start, end) with step.
     public fn arange(start: T, end: T, step: T) -> DynTensor<T>
         using [ComputeDevice]
     {
-        @vbc(TENSOR_ARANGE, start, end, step, scalar_factory_device())
+        arange<T>(start, end, step)
     }
 
     // Create linearly spaced tensor of `num` values from start to end.
     public fn linspace(start: T, end: T, num: USize) -> DynTensor<T>
         using [ComputeDevice]
     {
-        @vbc(TENSOR_LINSPACE, start, end, num, scalar_factory_device())
+        linspace<T>(start, end, num)
     }
 
     // Create n×n identity matrix.
     public fn eye(n: USize) -> DynTensor<T>
         using [ComputeDevice]
     {
-        @vbc(TENSOR_EYE, n, scalar_factory_device())
+        eye<T>(n)
     }
 
     // Create n×n identity matrix (alias for eye).
     public fn identity(n: USize) -> DynTensor<T>
         using [ComputeDevice]
     {
-        @vbc(TENSOR_EYE, n, scalar_factory_device())
+        eye<T>(n)
     }
 
     // Create tensor from a flat data slice with the given shape.
@@ -546,36 +515,32 @@ implement<T: RealField> DynTensor<T> {
 
     // Create tensor with the same shape as another, filled with ones.
     public fn ones_like(x: &DynTensor<T>) -> DynTensor<T> {
-        let data = TensorHandle.allocate(dtype_of<T>(), x.shape.as_slice(), x.device());
-        @vbc(TENSOR_FILL, data, T.one());
-        DynTensor { data, shape: x.shape.clone() }
+        ones_like<T>(x)
     }
 
     // Get single element (for scalars)
     public fn item(&self) -> T {
         assert(self.numel() == 1, "item() requires single-element tensor");
-        @vbc(TENSOR_GET_SCALAR, self.data, 0)
+        @vbc(TENSOR_GET_SCALAR, self.data.storage, 0)
     }
 
     // Get element at indices
     public fn get(&self, indices: &[USize]) -> T {
         let index = coordinate_index(self.shape(), indices);
-        @vbc(TENSOR_GET_SCALAR, self.data, index)
+        @vbc(TENSOR_GET_SCALAR, self.data.storage, index)
     }
 
     // Set element at indices
     public fn set(&mut self, indices: &[USize], value: T) {
         let index = coordinate_index(self.shape(), indices);
-        self.data = @vbc(TENSOR_SET_SCALAR, self.data, index, value);
+        let scalar: Float = value as Float;
+        self.data.storage = @vbc(TENSOR_SET_SCALAR, self.data.storage, index, scalar);
     }
 
     // Clone tensor data
     public fn clone(&self) -> Self {
-        let new_data: TensorHandle = @vbc(TENSOR_CLONE, self.data);
-        DynTensor {
-            data: new_data,
-            shape: self.shape.clone(),
-        }
+        let storage: TensorStorage = @vbc(TENSOR_CLONE, self.data.storage);
+        from_storage<T>(storage, self.device())
     }
 
     // Make contiguous copy if needed
@@ -594,11 +559,6 @@ implement<T: RealField> DynTensor<T> {
         } else {
             @vbc(TENSOR_TO_DEVICE, self.data, device)
         }
-    }
-
-    // Cast to different dtype
-    public fn cast<U: RealField>(&self) -> DynTensor<U> {
-        @vbc(TENSOR_CAST, self.data, dtype_of<U>())
     }
 
     // ---------------------------------------------------------------
@@ -748,10 +708,8 @@ implement<T: RealField> TensorView<T> {
     // Convert to owned tensor
     public fn to_tensor(&self) -> DynTensor<T> {
         if self.is_contiguous() && self.offset == 0 {
-            DynTensor {
-                data: self.base.clone(),
-                shape: self.shape.clone(),
-            }
+            let storage: TensorStorage = @vbc(TENSOR_RESHAPE, self.base.storage, self.shape.as_slice());
+            from_storage<T>(storage, self.base.device)
         } else {
             @vbc(TENSOR_CONTIGUOUS_VIEW, self)
         }
@@ -762,73 +720,115 @@ implement<T: RealField> TensorView<T> {
 // Creation Operations
 // =============================================================================
 
-// Create tensor filled with zeros
-public fn zeros<T: RealField>(shape: &[USize]) -> DynTensor<T>
-    using [ComputeDevice]
-{
-    let data = TensorHandle.allocate(dtype_of<T>(), shape, Device.current());
-    @vbc(TENSOR_FILL, data, T.zero());
-    DynTensor { data, shape: List.from(shape) }
+fn filled_on<T: RealField>(shape: &[USize], value: T, device: Device) -> DynTensor<T> {
+    assert(device is Device.CPU, "filled tensor requires the CPU device");
+    let dtype = dtype_of<T>();
+    let wire_dtype = real_dtype_tag(dtype);
+    let numeric: Float = value as Float;
+    let storage: TensorStorage = @vbc(TENSOR_FILL, shape, numeric, wire_dtype);
+    from_storage<T>(storage, device)
 }
 
-// Create tensor filled with ones
-public fn ones<T: RealField>(shape: &[USize]) -> DynTensor<T>
-    using [ComputeDevice]
-{
-    let data = TensorHandle.allocate(dtype_of<T>(), shape, Device.current());
-    @vbc(TENSOR_FILL, data, T.one());
-    DynTensor { data, shape: List.from(shape) }
+fn real_dtype_tag(dtype: DType) -> Int {
+    match dtype {
+        DType.F32 => core.intrinsics.tensor.DTYPE_F32,
+        DType.F64 => core.intrinsics.tensor.DTYPE_F64,
+        _ => panic("unsupported real tensor element type"),
+    }
 }
 
-// Create tensor filled with value
-public fn full<T: RealField>(shape: &[USize], value: T) -> DynTensor<T>
-    using [ComputeDevice]
-{
-    let data = TensorHandle.allocate(dtype_of<T>(), shape, Device.current());
-    @vbc(TENSOR_FILL, data, value);
-    DynTensor { data, shape: List.from(shape) }
+fn storage_dtype(code: Int) -> DType {
+    if code == core.intrinsics.tensor.DTYPE_F32 { return DType.F32; }
+    if code == core.intrinsics.tensor.DTYPE_F64 { return DType.F64; }
+    if code == core.intrinsics.tensor.DTYPE_F16 { return DType.F16; }
+    if code == core.intrinsics.tensor.DTYPE_BF16 { return DType.BF16; }
+    if code == core.intrinsics.tensor.DTYPE_I64 { return DType.I64; }
+    if code == core.intrinsics.tensor.DTYPE_I32 { return DType.I32; }
+    if code == core.intrinsics.tensor.DTYPE_I16 { return DType.I16; }
+    if code == core.intrinsics.tensor.DTYPE_I8 { return DType.I8; }
+    if code == core.intrinsics.tensor.DTYPE_U64 { return DType.U64; }
+    if code == core.intrinsics.tensor.DTYPE_U32 { return DType.U32; }
+    if code == core.intrinsics.tensor.DTYPE_U16 { return DType.U16; }
+    if code == core.intrinsics.tensor.DTYPE_U8 { return DType.U8; }
+    if code == core.intrinsics.tensor.DTYPE_BOOL { return DType.Bool; }
+    if code == core.intrinsics.tensor.DTYPE_COMPLEX64 { return DType.Complex64; }
+    if code == core.intrinsics.tensor.DTYPE_COMPLEX128 { return DType.Complex128; }
+    panic("unknown tensor storage dtype")
 }
 
-// Create tensor like another (same shape and device)
+fn from_storage<T>(storage: TensorStorage, device: Device) -> DynTensor<T> {
+    let rank: USize = @vbc(TENSOR_STORAGE_RANK, storage);
+    let code: Int = @vbc(TENSOR_STORAGE_DTYPE, storage);
+    let mut shape: List<USize> = List.with_capacity(rank as Int);
+    let mut strides: List<ISize> = List.with_capacity(rank as Int);
+    for axis in 0..rank {
+        let length: USize = @vbc(TENSOR_STORAGE_EXTENT, storage, axis);
+        let stride: ISize = @vbc(TENSOR_STORAGE_STRIDE, storage, axis);
+        shape.push(length);
+        strides.push(stride);
+    }
+    let data = TensorHandle { dtype: storage_dtype(code), shape, strides, device, storage };
+    DynTensor { data }
+}
+
+public fn zeros<T: RealField>(shape: &[USize]) -> DynTensor<T> using [ComputeDevice] {
+    let value: T = T.zero();
+    filled_on<T>(shape, value, Device.current())
+}
+
+public fn ones<T: RealField>(shape: &[USize]) -> DynTensor<T> using [ComputeDevice] {
+    let value: T = T.one();
+    filled_on<T>(shape, value, Device.current())
+}
+
+public fn full<T: RealField>(shape: &[USize], value: T) -> DynTensor<T> using [ComputeDevice] {
+    filled_on<T>(shape, value, Device.current())
+}
+
 public fn zeros_like<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    let data = TensorHandle.allocate(dtype_of<T>(), x.shape.as_slice(), x.device());
-    @vbc(TENSOR_FILL, data, T.zero());
-    DynTensor { data, shape: x.shape.clone() }
+    let value: T = T.zero();
+    filled_on<T>(x.shape(), value, x.device())
 }
 
-// Create ones tensor like another
 public fn ones_like<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    let data = TensorHandle.allocate(dtype_of<T>(), x.shape.as_slice(), x.device());
-    @vbc(TENSOR_FILL, data, T.one());
-    DynTensor { data, shape: x.shape.clone() }
+    let value: T = T.one();
+    filled_on<T>(x.shape(), value, x.device())
 }
 
-// Create tensor filled with value like another
 public fn full_like<T: RealField>(x: &DynTensor<T>, value: T) -> DynTensor<T> {
-    let data = TensorHandle.allocate(dtype_of<T>(), x.shape.as_slice(), x.device());
-    @vbc(TENSOR_FILL, data, value);
-    DynTensor { data, shape: x.shape.clone() }
+    filled_on<T>(x.shape(), value, x.device())
+}
+
+fn from_cpu_real<T: RealField>(storage: TensorStorage) -> DynTensor<T> {
+    let wanted = real_dtype_tag(dtype_of<T>());
+    let actual: Int = @vbc(TENSOR_STORAGE_DTYPE, storage);
+    if wanted == actual { return from_storage<T>(storage, Device.CPU); }
+    let converted: TensorStorage = @vbc(TENSOR_CAST, storage, wanted);
+    from_storage<T>(converted, Device.CPU)
 }
 
 // Create range tensor [start, end) with step
 public fn arange<T: RealField>(start: T, end: T, step: T) -> DynTensor<T>
     using [ComputeDevice]
 {
-    @vbc(TENSOR_ARANGE, start, end, step, scalar_factory_device())
+    let storage: TensorStorage = @vbc(TENSOR_ARANGE, start, end, step, scalar_factory_device());
+    from_cpu_real<T>(storage)
 }
 
 // Create linearly spaced tensor
 public fn linspace<T: RealField>(start: T, end: T, num: USize) -> DynTensor<T>
     using [ComputeDevice]
 {
-    @vbc(TENSOR_LINSPACE, start, end, num, scalar_factory_device())
+    let storage: TensorStorage = @vbc(TENSOR_LINSPACE, start, end, num, scalar_factory_device());
+    from_cpu_real<T>(storage)
 }
 
 // Create identity matrix
 public fn eye<T: RealField>(n: USize) -> DynTensor<T>
     using [ComputeDevice]
 {
-    @vbc(TENSOR_EYE, n, scalar_factory_device())
+    let storage: TensorStorage = @vbc(TENSOR_EYE, n, scalar_factory_device());
+    from_cpu_real<T>(storage)
 }
 
 // Create tensor from data list
@@ -2144,7 +2144,8 @@ public fn any(x: &DynTensor<Bool>) -> Bool {
 public fn reshape<T: RealField>(x: &DynTensor<T>, new_shape: &[USize]) -> DynTensor<T> {
     let new_numel: USize = shape_element_count(new_shape);
     assert(new_numel == x.numel(), "reshape: element count must match");
-    @vbc(TENSOR_RESHAPE, x.data, new_shape)
+    let storage: TensorStorage = @vbc(TENSOR_RESHAPE, x.data.storage, new_shape);
+    from_storage<T>(storage, x.device())
 }
 
 // Flatten tensor to 1D
@@ -2156,54 +2157,67 @@ public fn flatten<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
 public fn transpose<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
     let n = x.rank();
     assert(n >= 2, "transpose requires rank >= 2");
-    let mut perm: List<USize> = (0..n).collect();
-    perm.swap(n - 1, n - 2);
-    permute(x, &perm)
+    transpose_dims(x, n - 1, n - 2)
 }
 
 // Transpose with explicit dimensions
 public fn transpose_dims<T: RealField>(x: &DynTensor<T>, dim0: USize, dim1: USize) -> DynTensor<T> {
     let n = x.rank();
-    let mut perm: List<USize> = (0..n).collect();
-    perm.swap(dim0, dim1);
-    permute(x, &perm)
+    assert(dim0 < n && dim1 < n, "transpose axis out of bounds");
+    let mut dims: List<USize> = List.with_capacity(n as Int);
+    for axis in 0..n {
+        let selected: USize = if axis == dim0 { dim1 } else if axis == dim1 { dim0 } else { axis };
+        dims.push(selected);
+    }
+    permute(x, dims.as_slice())
 }
 
 // Permute dimensions
 public fn permute<T: RealField>(x: &DynTensor<T>, dims: &[USize]) -> DynTensor<T> {
     assert(dims.len() == x.rank(), "permute dims must match rank");
-    @vbc(TENSOR_PERMUTE, x.data, dims)
+    for position in 0..dims.len() {
+        let axis = dims[position];
+        assert(axis < x.rank(), "permute axis out of bounds");
+        for earlier in 0..position {
+            assert(dims[earlier] != axis, "permute axis occurs twice");
+        }
+    }
+    let storage: TensorStorage = @vbc(TENSOR_PERMUTE, x.data.storage, dims);
+    from_storage<T>(storage, x.device())
 }
 
 // Add dimension at position
 public fn unsqueeze<T: RealField>(x: &DynTensor<T>, dim: ISize) -> DynTensor<T> {
     let axis = normalize_axis(dim, x.rank() + 1);
-    @vbc(TENSOR_UNSQUEEZE, x.data, axis)
+    let storage: TensorStorage = @vbc(TENSOR_UNSQUEEZE, x.data.storage, axis);
+    from_storage<T>(storage, x.device())
 }
 
 // Remove singleton dimensions
 public fn squeeze<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    let new_shape: List<USize> = x.shape.iter()
-        .filter(|&d| *d != 1)
-        .cloned()
-        .collect();
-    if new_shape.is_empty() {
-        reshape(x, &[1])
-    } else {
-        reshape(x, &new_shape)
+    let mut shape: List<USize> = List.with_capacity(x.rank() as Int);
+    for axis in 0..x.rank() {
+        let extent = x.dim(axis);
+        if extent != 1 { shape.push(extent); }
     }
+    reshape(x, shape.as_slice())
 }
 
 // Remove dimension at position if singleton
 public fn squeeze_dim<T: RealField>(x: &DynTensor<T>, dim: ISize) -> DynTensor<T> {
     let axis = normalize_axis(dim, x.rank());
-    assert(x.shape[axis] == 1, "squeeze_dim: dimension must be 1");
-    @vbc(TENSOR_SQUEEZE, x.data, axis)
+    assert(x.dim(axis) == 1, "squeeze_dim: dimension must be 1");
+    let mut shape: List<USize> = List.with_capacity((x.rank() - 1) as Int);
+    for i in 0..x.rank() {
+        if i != axis { shape.push(x.dim(i)); }
+    }
+    reshape<T>(x, shape.as_slice())
 }
 
 // Expand tensor to new shape (broadcasting)
 public fn expand<T: RealField>(x: &DynTensor<T>, new_shape: &[USize]) -> DynTensor<T> {
-    @vbc(TENSOR_EXPAND, x.data, new_shape)
+    let storage: TensorStorage = @vbc(TENSOR_EXPAND, x.data.storage, new_shape);
+    from_storage<T>(storage, x.device())
 }
 
 // =============================================================================
@@ -2625,7 +2639,8 @@ public fn repeat_interleave<T: RealField>(
 // #74 Tier B — `clip(x, min, max)` matches numpy.clip exactly.
 // The scalar clamp matches the existing primitive's signature.
 public fn clip<T: RealField>(x: &DynTensor<T>, min_val: T, max_val: T) -> DynTensor<T> {
-    tensor_clamp(x, min_val, max_val)
+    let storage: TensorStorage = @vbc(TENSOR_CLAMP, x.data.storage, min_val, max_val);
+    from_storage<T>(storage, x.device())
 }
 
 // Clip below: `max(x, min_val)`. Floor-clamping only.
@@ -2922,8 +2937,9 @@ public(in core.math) fn normalize_axis(axis: ISize, rank: USize) -> USize {
 
 // Get dtype for type T
 fn dtype_of<T: RealField>() -> DType {
-    // Default to F64; specialized via @const dispatch in codegen
-    DType.F64
+    if T.id == Float.id { return DType.F64; }
+    if T.id == Float32.id { return DType.F32; }
+    panic("unsupported real tensor element type")
 }
 
 // =============================================================================

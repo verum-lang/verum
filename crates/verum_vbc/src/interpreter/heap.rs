@@ -639,6 +639,8 @@ bitflags! {
         const TEXT_BORROWED = 1 << 13;
         /// Storage retained by the module literal cache, not a local binding.
         const MODULE_LITERAL = 1 << 14;
+        /// A tensor kernel initialized a live Rust TensorHandle in this allocation.
+        const TENSOR_PAYLOAD = 1 << 15;
         /// Mutually exclusive producer-issued Text storage receipts.
         const TEXT_STORAGE = Self::TEXT_INLINE.bits() | Self::TEXT_OWNED_BUFFER.bits()
             | Self::TEXT_BORROWED.bits();
@@ -700,6 +702,11 @@ impl ObjectHeader {
         self.flags.contains(ObjectFlags::NATIVE_ITERATOR)
             && self.is_valid()
             && self.size as usize == slots * std::mem::size_of::<Value>()
+    }
+
+    pub(crate) fn has_tensor_payload(&self) -> bool {
+        self.type_id == TypeId::TENSOR && self.flags.contains(ObjectFlags::TENSOR_PAYLOAD)
+            && self.size as usize == std::mem::size_of::<super::tensor::TensorHandle>()
     }
 
     /// Creates a new object header with CBGR tracking.
@@ -992,6 +999,18 @@ impl Object {
         unsafe { (self.ptr.as_ptr() as *mut u8).add(OBJECT_HEADER_SIZE) }
     }
 
+    /// Drops the kernel-issued storage exactly once, including empty tensors.
+    /// SAFETY: the caller must own this live heap allocation exclusively.
+    pub(crate) unsafe fn retire_tensor(&self) {
+        if self.header().has_tensor_payload() {
+            // SAFETY: only alloc_tensor issues this receipt after initializing the payload.
+            unsafe {
+                (*self.as_ptr()).flags.remove(ObjectFlags::TENSOR_PAYLOAD);
+                super::tensor::take_and_drop_payload(self.data_ptr().cast());
+            }
+        }
+    }
+
     /// Returns the raw pointer.
     pub fn as_ptr(&self) -> *mut ObjectHeader {
         self.ptr.as_ptr()
@@ -1167,6 +1186,29 @@ impl Heap {
     /// Allocates an object of the given type and size.
     pub fn alloc(&mut self, type_id: TypeId, size: usize) -> InterpreterResult<Object> {
         self.alloc_with_init(type_id, size, |_| {})
+    }
+
+    pub(crate) fn alloc_tensor(&mut self, tensor: super::tensor::TensorHandle) -> InterpreterResult<Object> {
+        let bytes = std::mem::size_of::<super::tensor::TensorHandle>();
+        let object = self.alloc_with_init(TypeId::TENSOR, bytes, |data| {
+            // SAFETY: the tensor arena guarantees the size and alignment of this fresh payload.
+            unsafe { data.as_mut_ptr().cast::<super::tensor::TensorHandle>().write(tensor) };
+        })?;
+        // SAFETY: this heap owns the freshly initialized object exclusively.
+        unsafe { (*object.as_ptr()).flags.insert(ObjectFlags::TENSOR_PAYLOAD) };
+        Ok(object)
+    }
+
+    pub(crate) fn tensor_owner(&self, value: Value) -> InterpreterResult<Object> {
+        if value.is_regular_ptr() {
+            let pointer = value.as_ptr::<ObjectHeader>();
+            if self.contains(pointer) {
+                // SAFETY: exact membership establishes a live and aligned object header.
+                let object = unsafe { Object::from_raw(pointer) }.expect("live heap allocation");
+                if object.header().has_tensor_payload() { return Ok(object); }
+            }
+        }
+        Err(InterpreterError::InvalidOperand { message: "expected live kernel-issued tensor storage".into() })
     }
 
     /// Allocates an object with custom initialization.
@@ -1437,6 +1479,7 @@ impl Heap {
         unsafe {
             let layout = Layout::from_size_align_unchecked(total_size, MIN_ALIGNMENT);
 
+            obj.retire_tensor();
             // Mark as freed
             (*obj.ptr.as_ptr()).flags |= ObjectFlags::FREED;
 
@@ -1561,22 +1604,9 @@ impl Heap {
         for obj_ptr in self.objects.drain() {
             // SAFETY: All objects were allocated by this heap with MIN_ALIGNMENT.
             unsafe {
-                let header = obj_ptr.as_ref();
-                // T0202 TENSOR-HANDLE-OBJECT-1 (teardown leg): TENSOR
-                // carriers hold one inline `TensorHandle` whose `Drop`
-                // (decref → free TensorData) must run before the raw
-                // bytes go away — otherwise every tensor that never hit
-                // `DropRef` (expression temps, still-live bindings at
-                // exit) leaks its TensorData for the process lifetime.
-                // Idempotent with the DropRef-time reclaim: a payload
-                // already dropped there is the empty handle, whose drop
-                // is a no-op.
-                if header.type_id == crate::types::TypeId::TENSOR {
-                    let payload = (obj_ptr.as_ptr() as *mut u8).add(OBJECT_HEADER_SIZE)
-                        as *mut super::tensor::TensorHandle;
-                    super::tensor::take_and_drop_payload(payload);
-                }
-                let total_size = OBJECT_HEADER_SIZE + header.size as usize;
+                let total_size = OBJECT_HEADER_SIZE + obj_ptr.as_ref().size as usize;
+                // Every live kernel payload must release its backing before its header is freed.
+                Object { ptr: obj_ptr }.retire_tensor();
                 let layout = Layout::from_size_align_unchecked(total_size, MIN_ALIGNMENT);
                 dealloc(obj_ptr.as_ptr() as *mut u8, layout);
             }
@@ -2171,15 +2201,7 @@ mod tests {
         };
         assert_eq!(rc(&witness), 2);
 
-        let size = std::mem::size_of::<TensorHandle>();
-        let mut moved = Some(handle);
-        heap.alloc_with_init(crate::types::TypeId::TENSOR, size, |data| {
-            // SAFETY: fresh `size`-byte 8-aligned region; `ptr::write`
-            // moves the handle in without reading the destination.
-            let h = moved.take().expect("init runs once");
-            unsafe { std::ptr::write(data.as_mut_ptr() as *mut TensorHandle, h) };
-        })
-        .unwrap();
+        heap.alloc_tensor(handle).unwrap();
 
         // SAFETY: no outstanding references into this test-local heap.
         unsafe { heap.clear() };

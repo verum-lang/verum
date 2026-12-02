@@ -1376,6 +1376,10 @@ fn typed_drop_fields<'a>(state: &InterpreterState, value: Value, plan: &'a crate
     }
     let (owner, record, variants) = match plan {
         DropPlan::Ignore => return Ok(None),
+        DropPlan::TensorStorage => {
+            state.heap.tensor_owner(value)?;
+            return Ok(None);
+        }
         DropPlan::Text => {
             if !value.is_small_string() {
                 super::text_storage::TextStorage::checked(state, value)?.validate_release(state)?;
@@ -1616,6 +1620,12 @@ fn execute_drop_plan(state: &mut InterpreterState, value: Value, plan: &crate::d
             }
         };
         if value.is_unit() || matches!(plan, DropPlan::Ignore) { continue; }
+        if matches!(plan, DropPlan::TensorStorage) {
+            let owner = state.heap.tensor_owner(value)?;
+            // SAFETY: this slot transfers the validated tensor lease to its destructor.
+            unsafe { owner.retire_tensor() };
+            continue;
+        }
         if matches!(plan, DropPlan::Text) {
             if !value.is_small_string() {
                 super::text_storage::TextStorage::checked(state, value)?.destroy(state)?;
@@ -1819,27 +1829,9 @@ pub(in super::super) fn handle_drop_ref(
                 // owned drop, including when the checked carrier is refused.
             }
 
-            // **T0202 TENSOR-HANDLE-OBJECT-1 (drop leg)** — the tensor
-            // carrier reclaims its payload when the owning binding
-            // drops: the inline `TensorHandle` is replaced by the
-            // empty handle and dropped (its `Drop` decrefs, freeing
-            // the shared `TensorData` when this was the last owner).
-            // `take_and_drop_payload` is idempotent, so alias
-            // bindings' later DropRefs are no-ops on a dead-but-valid
-            // handle.  The carrier OBJECT stays alive for the
-            // interpreter heap to reclaim (`Heap::clear` runs the same
-            // glue at teardown), mirroring Shared's no-hard-free
-            // policy; control falls through to the builtin CBGR
-            // cleanup below (register-generation bump + clear).
-            if type_id == crate::types::TypeId::TENSOR {
-                let payload = unsafe {
-                    obj_ptr.add(heap::OBJECT_HEADER_SIZE)
-                        as *mut crate::interpreter::tensor::TensorHandle
-                };
-                // SAFETY: the TENSOR header proves an initialized
-                // inline `TensorHandle` payload (the
-                // `alloc_tensor_value` contract).
-                unsafe { crate::interpreter::tensor::take_and_drop_payload(payload) };
+            if type_id == TypeId::TENSOR && let Ok(owner) = state.heap.tensor_owner(val) {
+                // SAFETY: this owning DropRef was validated against the issuing heap.
+                unsafe { owner.retire_tensor() };
             }
 
             // ARCHIVE-TYPE-GLUE-IDS-1: resolve the descriptor BY ID

@@ -3428,6 +3428,23 @@ fn encode_protocol_application(
 // Instruction Decoding
 // ============================================================================
 
+/// Read the exact register layout of a tensor storage query.
+pub fn decode_tensor_geometry_operands(bytes: &[u8]) -> VbcResult<(Reg, crate::instruction::TensorGeometryField, Reg, Option<Reg>)> {
+    use crate::instruction::TensorGeometryField;
+    let mut offset = 0;
+    let destination = decode_reg(bytes, &mut offset)?;
+    let code = decode_u8(bytes, &mut offset)?;
+    let field = TensorGeometryField::from_byte(code).ok_or_else(|| VbcError::InvalidInstructionEncoding {
+        offset: offset - 1, reason: "unknown tensor geometry field".into(),
+    })?;
+    let source = decode_reg(bytes, &mut offset)?;
+    let axis = field.needs_axis().then(|| decode_reg(bytes, &mut offset)).transpose()?;
+    if offset != bytes.len() {
+        return Err(VbcError::InvalidInstructionEncoding { offset, reason: "unexpected tensor geometry operands".into() });
+    }
+    Ok((destination, field, source, axis))
+}
+
 /// Registry-driven `TensorExtended` operand arity for sub-ops emitted
 /// by `emit_intrinsic_tensor_extended` (registry strategy
 /// `TensorExtendedOpcode(...)`).  The arity is `param_count + 1`
@@ -4527,6 +4544,9 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 || registry_driven_tensor_arity(sub_opcode_byte).is_some()
             {
                 let operands = decode_bytes(data, offset)?;
+                if sub_opcode == Some(TensorSubOpcode::StorageGeometry) {
+                    decode_tensor_geometry_operands(&operands)?;
+                }
                 if sub_opcode_byte == 0xFF
                     && let Some(&extended) = operands.first()
                 {

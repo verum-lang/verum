@@ -69,6 +69,8 @@ pub struct NodeId(pub usize);
 /// The storage operation established by one exact source declaration.
 #[derive(Clone, Debug)]
 pub enum CopyNode {
+    /// Retain the producer-issued tensor allocation in an independent owning handle.
+    TensorStorage,
     /// Scalars and explicit references retain their carrier.
     Identity,
     /// Immediate text retains its codec value; a record receives independent
@@ -216,6 +218,9 @@ impl Builder<'_> {
             let payload = instantiate_storage(self.module, &substitution, payload)
                 .map_err(|error| Text::from(error.to_string()))?;
             return Ok(CopyNode::Alias(self.intern(payload)?));
+        }
+        if self.module.declares_tensor_storage(owner) {
+            return Ok(CopyNode::TensorStorage);
         }
         let standard = self.module.declared_runtime_carrier(owner);
         if declaration.kind == TypeKind::Record {
