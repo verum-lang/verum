@@ -65,6 +65,16 @@ pub(super) fn source_mount_targets(
     mount: &verum_ast::MountDecl,
     owner: &ModulePath,
     name: &str,
+    visit: impl FnMut(ModulePath, MountTargetKind),
+) {
+    source_mount_targets_with_owner(mount, || owner, name, visit)
+}
+
+/// A lexical lookup may examine many mounts without ever resolving a path.
+pub(super) fn source_mount_targets_with_owner<'a>(
+    mount: &verum_ast::MountDecl,
+    owner: impl Fn() -> &'a ModulePath,
+    name: &str,
     mut visit: impl FnMut(ModulePath, MountTargetKind),
 ) {
     use verum_ast::{decl::MountTreeKind, ty::PathSegment};
@@ -89,7 +99,7 @@ pub(super) fn source_mount_targets(
             MountPathKind::Named => MountTargetKind::Named,
             MountPathKind::Glob => MountTargetKind::Glob,
         };
-        visit(path_to_module_path_resolved(&leaf.path, owner), kind);
+        visit(path_to_module_path_resolved(&leaf.path, owner()), kind);
     }
 }
 

@@ -6762,7 +6762,13 @@ impl TypeChecker {
                         continue;
                     }
 
-                    let owner = verum_modules::ModulePath::from_str(&scope.owner);
+                    let lexical_owner = std::cell::LazyCell::new(|| {
+                        verum_modules::ModulePath::from_str(&scope.owner)
+                    });
+                    let owner = || match &scope.source {
+                        Source::Registered(module) => &module.path,
+                        Source::Borrowed(_) => &*lexical_owner,
+                    };
                     let mut targets = List::new();
                     let mut glob_targets = List::new();
                     let mut denied_mount = None;
@@ -6776,8 +6782,8 @@ impl TypeChecker {
                         let accessible = scope.allow_local_mounts
                             || visible(&mount.visibility, scope.owner.as_str());
                         let mut denied_binding = false;
-                        super::source_declarations::source_mount_targets(
-                            mount, &owner, &scope.name,
+                        super::source_declarations::source_mount_targets_with_owner(
+                            mount, owner, &scope.name,
                             |path, kind| {
                                 use super::source_declarations::MountTargetKind;
                                 let full = path.to_string();
