@@ -1,0 +1,14 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: index count must match shape
+// @tags: math, tensor, bounds
+
+module invalid_index_shape;
+mount core.math.tensor.DynTensor;
+fn probe_guard() -> Int {
+    let ids: [USize; 2] = [3, 5];
+    let matrix = DynTensor.from_indices(&ids[..], &[2, 2]);
+    matrix.numel() as Int
+}
+fn main() -> Int { probe_guard() }

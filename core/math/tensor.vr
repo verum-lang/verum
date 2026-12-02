@@ -394,6 +394,11 @@ implement<T> DynTensor<T> {
         shape_element_count(self.data.shape.as_slice())
     }
 
+    /// Keep the elements in logical order and change the shape.
+    public fn reshape(&self, new_shape: &[USize]) -> DynTensor<T> {
+        reshape(self, new_shape)
+    }
+
     // Number of dimensions
     public fn rank(&self) -> USize {
         self.data.shape.len()
@@ -424,6 +429,25 @@ implement<T> DynTensor<T> {
 }
 
 implement DynTensor<USize> {
+    /// Build a CPU index tensor from exact, row-major token or class identifiers.
+    public fn from_indices(values: &[USize], shape: &[USize]) -> DynTensor<USize> {
+        assert(values.len() == shape_element_count(shape), "index count must match shape");
+        let vector: TensorStorage = @vbc(TENSOR_FROM_SLICE_USIZE, values);
+        let storage: TensorStorage = @vbc(TENSOR_RESHAPE, vector, shape);
+        from_storage<USize>(storage, Device.CPU)
+    }
+
+    /// Return the integer elements in logical row-major order.
+    public fn to_indices(&self) -> List<USize> {
+        let vector = flatten(self);
+        let count = vector.dim(0);
+        let mut values: List<USize> = List.with_capacity(count as Int);
+        for index in 0..count {
+            values.push(vector.class_index(index));
+        }
+        values
+    }
+
     /// Convert index storage to floating point while retaining its shape.
     public(in core.math) fn to_float(&self) -> DynTensor<Float> {
         let storage: TensorStorage = @vbc(TENSOR_CAST, self.data.storage, core.intrinsics.tensor.DTYPE_F64);
@@ -604,11 +628,6 @@ implement<T: RealField> DynTensor<T> {
     /// Rectangular slice: one `(start, end)` pair per dimension.
     public fn slice(&self, ranges: &[(Maybe<USize>, Maybe<USize>)]) -> DynTensor<T> {
         slice(self, ranges)
-    }
-
-    /// Same elements, new shape. The element count must match.
-    public fn reshape(&self, new_shape: &[USize]) -> DynTensor<T> {
-        reshape(self, new_shape)
     }
 
     /// Drop every length-1 axis.
@@ -2191,7 +2210,7 @@ public fn any(x: &DynTensor<Bool>) -> Bool {
 // =============================================================================
 
 // Reshape tensor (runtime shape check)
-public fn reshape<T: RealField>(x: &DynTensor<T>, new_shape: &[USize]) -> DynTensor<T> {
+public fn reshape<T>(x: &DynTensor<T>, new_shape: &[USize]) -> DynTensor<T> {
     let new_numel: USize = shape_element_count(new_shape);
     assert(new_numel == x.numel(), "reshape: element count must match");
     let storage: TensorStorage = @vbc(TENSOR_RESHAPE, x.data.storage, new_shape);
@@ -2199,7 +2218,7 @@ public fn reshape<T: RealField>(x: &DynTensor<T>, new_shape: &[USize]) -> DynTen
 }
 
 // Flatten tensor to 1D
-public fn flatten<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
+public fn flatten<T>(x: &DynTensor<T>) -> DynTensor<T> {
     reshape(x, &[x.numel()])
 }
 

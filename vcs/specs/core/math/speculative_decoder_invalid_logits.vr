@@ -1,0 +1,33 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: expected model logits shaped [1, prefix length, vocabulary]
+// @tags: math, tensor, inference, bounds
+
+module invalid_decoder_logits;
+mount core.math.agent.SpeculativeDecoder;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.nn.Module;
+mount core.math.tensor.DynTensor;
+
+type WrongLength is ();
+implement Module<DynTensor<USize>, DynTensor<Float>> for WrongLength {
+    fn forward(&self, input: DynTensor<USize>) -> DynTensor<Float> {
+        provide ComputeDevice = CPUDevice;
+        let scores: [Float; 2] = [1.0, 3.0];
+        DynTensor<Float>.from_slice(&scores[..], &[1, 1, 2])
+    }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+
+fn probe_guard() -> Int {
+    let ids: [USize; 2] = [8, 3];
+    let prefix = DynTensor.from_indices(&ids[..], &[1, 2]);
+    let draft: WrongLength = WrongLength;
+    let target: WrongLength = WrongLength;
+    let decoder = SpeculativeDecoder<WrongLength, WrongLength>.new(draft, target, 0);
+    let (tokens, _) = decoder.generate_step(&prefix);
+    tokens.len()
+}
+fn main() -> Int { probe_guard() }

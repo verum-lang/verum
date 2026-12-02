@@ -1,0 +1,116 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, inference, tokenization
+
+module speculative_decoder_client;
+mount core.math.agent.{LlmTokenizer, SpeculativeDecoder};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.nn.Module;
+mount core.math.tensor.DynTensor;
+
+// Each decimal digit is one token. The decoder receives the public tokenizer's output.
+type Digits is ();
+implement LlmTokenizer for Digits {
+    fn encode(&self, text: &Text) -> List<U32> {
+        let bytes = text.as_bytes();
+        let mut output: List<U32> = List.new();
+        for i in 0..bytes.len() {
+            let byte = bytes[i] as U32;
+            assert(byte >= 48 && byte <= 57, "decimal digit required");
+            let digit: U32 = byte - 48;
+            output.push(digit);
+        }
+        output
+    }
+    fn decode(&self, tokens: &[U32]) -> Text {
+        let mut bytes: List<Byte> = List.new();
+        for i in 0..tokens.len() {
+            assert(tokens[i] < 10, "invalid decimal token");
+            bytes.push((tokens[i] + 48) as Byte);
+        }
+        match Text.from_bytes(bytes.as_slice()) {
+            Ok(text) => text,
+            Err(_) => panic("digit decoding produced invalid UTF-8"),
+        }
+    }
+    fn vocab_size(&self) -> USize { 10 }
+}
+
+static mut draft_calls: Int = 0;
+static mut target_calls: Int = 0;
+type CausalModel is { target: Bool, change_after: Int };
+
+implement Module<DynTensor<USize>, DynTensor<Float>> for CausalModel {
+    fn forward(&self, input: DynTensor<USize>) -> DynTensor<Float> {
+        provide ComputeDevice = CPUDevice;
+        let ids = input.to_indices();
+        let length = input.dim(1);
+        assert(input.rank() == 2 && input.dim(0) == 1, "model requires a sequence");
+        if self.target { unsafe { target_calls += 1; } }
+        else { unsafe { draft_calls += 1; } }
+        let mut scores: List<Float> = List.new();
+        for i in 0..ids.len() {
+            let token = ids[i];
+            let step: USize = if token as Int == self.change_after { 2 } else { 1 };
+            let prediction = (token + step) % 10;
+            for class in (0 as USize)..(10 as USize) {
+                scores.push(if prediction == class { 4.0 } else { -1.0 });
+            }
+        }
+        DynTensor<Float>.from_slice(scores.as_slice(), &[1, length, 10])
+    }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+
+fn check_step<T: LlmTokenizer>(tokenizer: &T, budget: USize, mismatch: Int, expected: &[Byte]) -> Bool {
+    let tokens = tokenizer.encode("90");
+    let mut ids: List<USize> = List.new();
+    for i in 0..tokens.len() { ids.push(tokens[i] as USize); }
+    let prefix = DynTensor.from_indices(ids.as_slice(), &[1, ids.len() as USize]);
+    let decoder = SpeculativeDecoder.new(CausalModel { target: false, change_after: -1 },
+        CausalModel { target: true, change_after: mismatch }, budget);
+    unsafe { draft_calls = 0; target_calls = 0; }
+    let (emitted, count) = decoder.generate_step(&prefix);
+    if count != expected.len() || emitted.len() as USize != count { return false; }
+    if unsafe { draft_calls } != budget as Int || unsafe { target_calls } != 1 { return false; }
+    let decoded = tokenizer.decode(emitted.as_slice());
+    let bytes = decoded.as_bytes();
+    if bytes.len() != expected.len() { return false; }
+    for i in 0..bytes.len() { if bytes[i] != expected[i] { return false; } }
+    true
+}
+
+fn probe_speculation() -> Int {
+    let tokenizer: Digits = Digits;
+    if !check_step<Digits>(&tokenizer, 2, -1, &[49, 50, 51]) { return 11; }
+    if !check_step<Digits>(&tokenizer, 2, 0, &[50]) { return 12; }
+    if !check_step<Digits>(&tokenizer, 2, 1, &[49, 51]) { return 13; }
+    if !check_step<Digits>(&tokenizer, 0, -1, &[49]) { return 14; }
+    73
+}
+
+fn probe_exact_indices() -> Int {
+    let ids: [USize; 4] = [9007199254740993, 7, 9, 9007199254740997];
+    let matrix = DynTensor.from_indices(&ids[..], &[2, 2]);
+    let values = matrix.to_indices();
+    if matrix.rank() != 2 || matrix.dim(0) != 2 || matrix.dim(1) != 2 { return 21; }
+    if values.len() != 4 { return 22; }
+    for i in 0..4 { if values[i] != ids[i] { return 23; } }
+    73
+}
+
+fn probe_full_width_prefix() -> Int {
+    let ids: [USize; 1] = [9007199254740993];
+    let prefix = DynTensor.from_indices(&ids[..], &[1, 1]);
+    let decoder = SpeculativeDecoder.new(CausalModel { target: false, change_after: -1 },
+        CausalModel { target: true, change_after: -1 }, 1);
+    let (emitted, count) = decoder.generate_step(&prefix);
+    if count == 2 && emitted.len() == 2 && emitted[0] == 4 && emitted[1] == 5 { 73 } else { 24 }
+}
+
+fn main() -> Int {
+    if probe_speculation() == 73 && probe_exact_indices() == 73 && probe_full_width_prefix() == 73 { 0 } else { 1 }
+}

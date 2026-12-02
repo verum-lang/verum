@@ -23,7 +23,6 @@
 
 // - Flash Attention: O(n) memory instead of O(n²)
 // - PagedAttention: Up to 4x memory efficiency for serving
-// - Speculative Decoding: 2-3x speedup with 70-90% acceptance rate
 // - INT8/INT4 Quantization: 2-4x memory reduction
 //
 
@@ -38,9 +37,9 @@
 module core.math.agent;
 
 mount core.math.tensor.{
-    DynTensor, zeros, ones, full, slice, slice_assign, cat, from_slice,
-    add, sub, mul, div, matmul, softmax, argmax, topk,
-    reshape, unsqueeze, squeeze, transpose, clip,
+    DynTensor, Device, zeros, ones, full, slice, slice_assign, cat, from_slice,
+    add, sub, mul, div, matmul, softmax, argmax, argmax_axis, topk,
+    reshape, flatten, unsqueeze, squeeze, transpose, clip,
     sum_axis, mean_axis, min_axis, max_axis, norm_axis,
     index_select,
 };
@@ -363,47 +362,37 @@ where
         SpeculativeDecoder { draft_model, target_model, num_speculative }
     }
 
-    // Generate next tokens with speculation
-    // Returns (accepted_tokens, num_accepted)
-    public fn generate_step(
-        &self,
-        input_ids: &DynTensor<USize>,
-        draft_cache: &mut KVCache,
-        target_cache: &mut KVCache,
-    ) -> (List<U32>, USize) {
-        // Generate K speculative tokens with draft model
-        let mut speculative_tokens = List.new();
-        let mut draft_input = input_ids.clone();
-
+    /// Greedily extend one nonempty CPU sequence. Both models receive complete prefixes.
+    /// Return the matching proposals and the target's next token, with their total count.
+    public fn generate_step(&self, input_ids: &DynTensor<USize>) -> (List<U32>, USize) {
+        assert(input_ids.rank() == 2 && input_ids.dim(0) == 1, "expected one batch of token IDs");
+        assert(input_ids.device() is Device.CPU, "token prefixes require CPU index storage");
+        let prompt_len = input_ids.dim(1);
+        assert(prompt_len > 0, "speculative decoding needs a nonempty prefix");
+        let mut prefix = input_ids.to_indices();
         for _ in 0..self.num_speculative {
-            let logits = self.draft_model.forward(draft_input.clone());
-            let next_token = argmax(&logits.slice(&[.., -1, ..])).item() as U32;
-            speculative_tokens.push(next_token);
-            draft_input = cat(&[&draft_input, &tensor_u32(&[next_token]).unsqueeze(0)], -1);
+            let length = prefix.len() as USize;
+            let input = DynTensor.from_indices(prefix.as_slice(), &[1, length]);
+            let logits = self.draft_model.forward(input);
+            let predictions = greedy_predictions(&logits, length);
+            prefix.push(predictions.class_index(length - 1));
         }
 
-        // Verify all speculative tokens at once with target model
-        let spec_tensor = tensor_u32(&speculative_tokens);
-        let full_input = cat(&[input_ids, &spec_tensor.unsqueeze(0)], -1);
-        let target_logits = self.target_model.forward(full_input);
-
-        // Check which tokens match
-        let mut accepted = 0;
-        let input_len = input_ids.shape()[1];
+        let length = prefix.len() as USize;
+        let input = DynTensor.from_indices(prefix.as_slice(), &[1, length]);
+        let logits = self.target_model.forward(input);
+        let predictions = greedy_predictions(&logits, length);
+        let mut emitted: List<U32> = List.new();
         for i in 0..self.num_speculative {
-            let target_token = argmax(&target_logits.slice(&[.., input_len + i, ..])).item() as U32;
-            if target_token == speculative_tokens[i] {
-                accepted += 1;
-            } else {
-                // First mismatch - use target's prediction
-                speculative_tokens.truncate(i);
-                speculative_tokens.push(target_token);
-                accepted = i + 1;
-                break;
+            let token = predictions.class_index(prompt_len - 1 + i);
+            emitted.push(token as U32);
+            if token != prefix[(prompt_len + i) as Int] {
+                return (emitted, i + 1);
             }
         }
 
-        (speculative_tokens.slice(0, accepted).to_list(), accepted)
+        emitted.push(predictions.class_index(length - 1) as U32);
+        (emitted, self.num_speculative + 1)
     }
 
     // Set number of speculative tokens
@@ -411,6 +400,17 @@ where
         self.num_speculative = n;
         self
     }
+}
+
+// Each causal row predicts the token immediately following its input position.
+fn greedy_predictions(logits: &DynTensor<Float>, length: USize) -> DynTensor<USize> {
+    assert(logits.rank() == 3 && logits.dim(0) == 1 && logits.dim(1) == length,
+        "expected model logits shaped [1, prefix length, vocabulary]");
+    let vocabulary = logits.dim(2);
+    assert(vocabulary > 0 && vocabulary - 1 <= 0xFFFF_FFFF as USize,
+        "model vocabulary must have representable U32 token IDs");
+    let predictions = argmax_axis(logits, -1);
+    flatten(&predictions)
 }
 
 // =============================================================================
@@ -1089,7 +1089,7 @@ fn from_slice_u32(values: &List<U32>) -> DynTensor<USize> {
 
 // Create tensor from USize slice
 fn from_slice_usize(values: &List<USize>) -> DynTensor<USize> {
-    @vbc(TENSOR_FROM_SLICE_USIZE, values)
+    DynTensor.from_indices(values.as_slice(), &[values.len() as USize])
 }
 
 // Quantized matrix multiplication

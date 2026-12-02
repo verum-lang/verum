@@ -1,0 +1,28 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: speculative decoding needs a nonempty prefix
+// @tags: math, tensor, inference, bounds
+
+module empty_decoder_prefix;
+mount core.math.agent.SpeculativeDecoder;
+mount core.math.nn.Module;
+mount core.math.tensor.DynTensor;
+
+type Uncalled is ();
+implement Module<DynTensor<USize>, DynTensor<Float>> for Uncalled {
+    fn forward(&self, input: DynTensor<USize>) -> DynTensor<Float> { panic("model received an empty prefix") }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+
+fn probe_guard() -> Int {
+    let ids: [USize; 0] = [];
+    let prefix = DynTensor.from_indices(&ids[..], &[1, 0]);
+    let draft: Uncalled = Uncalled;
+    let target: Uncalled = Uncalled;
+    let decoder = SpeculativeDecoder<Uncalled, Uncalled>.new(draft, target, 0);
+    let (tokens, _) = decoder.generate_step(&prefix);
+    tokens.len()
+}
+fn main() -> Int { probe_guard() }
