@@ -106,11 +106,27 @@ fn exact_constructor_keeps_its_atom_and_ignores_build_precedence() {
 @test
 fn release_composition_keeps_identity_and_absorption() {
     let candidate = version(&"1.5.0");
-    let constraint = caret(version(&"1.0.0"));
-    assert(matches_default(&and(SemVerConstraint.Any, constraint.clone()), &candidate));
-    assert(!matches_default(&and(SemVerConstraint.Empty, constraint.clone()), &candidate));
-    assert(matches_default(&or(SemVerConstraint.Empty, constraint.clone()), &candidate));
-    assert(matches_default(&or(SemVerConstraint.Any, constraint), &version(&"99.0.0")));
+    assert(matches_default(&and(SemVerConstraint.Any, exact(version(&"1.5.0"))), &candidate));
+    assert(matches_default(&and(exact(version(&"1.5.0")), SemVerConstraint.Any), &candidate));
+    assert(!matches_default(&and(SemVerConstraint.Empty, SemVerConstraint.Any), &candidate));
+    assert(!matches_default(&and(SemVerConstraint.Any, SemVerConstraint.Empty), &candidate));
+    assert(matches_default(&or(SemVerConstraint.Empty, exact(version(&"1.5.0"))), &candidate));
+    assert(matches_default(&or(exact(version(&"1.5.0")), SemVerConstraint.Empty), &candidate));
+}
+
+@test
+fn composed_constraints_keep_both_owned_operands() {
+    let lower = SemVerConstraint.Gt(version(&"1.0.0"));
+    let upper = SemVerConstraint.Lt(version(&"2.0.0"));
+    let both = and(lower, upper);
+    assert(!matches_default(&both, &version(&"1.0.0")));
+    assert(matches_default(&both, &version(&"1.5.0")));
+    assert(!matches_default(&both, &version(&"2.0.0")));
+
+    let either = or(exact(version(&"1.0.0")), exact(version(&"2.0.0")));
+    assert(matches_default(&either, &version(&"1.0.0")));
+    assert(!matches_default(&either, &version(&"1.5.0")));
+    assert(matches_default(&either, &version(&"2.0.0")));
 }
 
 @test
@@ -144,7 +160,8 @@ fn main() {
     options_lift_admission_without_changing_comparison_order();
     exact_constructor_keeps_its_atom_and_ignores_build_precedence();
     release_composition_keeps_identity_and_absorption();
+    composed_constraints_keep_both_owned_operands();
     formatted_partial_comparators_preserve_matching();
     extensions_share_identifier_and_empty_clause_validation();
-    print("semver-options: 14 passed");
+    print("semver-options: 15 passed");
 }

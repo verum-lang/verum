@@ -242,22 +242,17 @@ fn partial_comparator(
 
 /// AND helper that flattens `Any` and absorbs `Empty`.
 public fn and(a: SemVerConstraint, b: SemVerConstraint) -> SemVerConstraint {
-    match (&a, &b) {
-        (SemVerConstraint.Any, _)   => b,
-        (_, SemVerConstraint.Any)   => a,
-        (SemVerConstraint.Empty, _) => SemVerConstraint.Empty,
-        (_, SemVerConstraint.Empty) => SemVerConstraint.Empty,
-        _ => SemVerConstraint.And(Heap.new(a), Heap.new(b)),
-    }
+    if a is SemVerConstraint.Empty || b is SemVerConstraint.Empty { return SemVerConstraint.Empty; }
+    if a is SemVerConstraint.Any { return b; }
+    if b is SemVerConstraint.Any { return a; }
+    SemVerConstraint.And(Heap.new(a), Heap.new(b))
 }
 
 /// OR helper that flattens `Empty` while retaining each branch's prerelease admission.
 public fn or(a: SemVerConstraint, b: SemVerConstraint) -> SemVerConstraint {
-    match (&a, &b) {
-        (SemVerConstraint.Empty, _) => b,
-        (_, SemVerConstraint.Empty) => a,
-        _ => SemVerConstraint.Or(Heap.new(a), Heap.new(b)),
-    }
+    if a is SemVerConstraint.Empty { return b; }
+    if b is SemVerConstraint.Empty { return a; }
+    SemVerConstraint.Or(Heap.new(a), Heap.new(b))
 }
 
 // =============================================================================

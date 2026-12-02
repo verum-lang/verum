@@ -741,7 +741,7 @@ implement Parser<Text> for FlagParser {
             let token = &tokens[at];
             if token.len() > 2 && token.starts_with(&"--") {
                 let (name, attached) = split_long_option(token);
-                if &name == expected {
+                if name == *expected {
                     return match attached {
                         Maybe.Some(value) => ParseStep.Matched { value, next: at + 1 },
                         Maybe.None if at + 1 == tokens.len() => ParseStep.Failed(ParseError.missing_value(name)),

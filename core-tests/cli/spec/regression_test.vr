@@ -75,7 +75,10 @@ fn test_flag_parser_preserves_attached_values_and_leaves_mismatches_in_place() {
     assert(mode.parse(input, 2) is ParseStep.Matched { value: "", next: 4 });
     assert(mode.parse(input, 4) is ParseStep.Mismatch(_));
     assert(model.parse(input, 4) is ParseStep.Matched { value: "z", next: 5 });
-    assert(mode.parse(input, 5) is ParseStep.Failed(_));
+    match mode.parse(input, 5) {
+        ParseStep.Failed(error) => assert_eq(*error.message(), "flag 'mode' requires a value"),
+        _ => panic("expected a missing value for the matched flag"),
+    };
 
     let repeated = many<Text, FlagParser>(mode);
     match repeated.parse(input, 0) {
