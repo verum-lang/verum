@@ -691,7 +691,8 @@ pub fn run_common_pipeline(
         }
     }
     all_sources.extend(sources.iter().cloned());
-    let sources = &all_sources;
+    let all_sources = std::sync::Arc::<[SourceFile]>::from(all_sources);
+    let sources = all_sources.as_ref();
 
     let mut all_diagnostics: List<Diagnostic> = List::new();
     let mut phase_metrics: List<PhaseMetrics> = List::new();
@@ -812,17 +813,18 @@ pub fn run_common_pipeline(
     }
 
     // Phase 2: Meta Registry (if macros enabled)
+    let mut registered_handlers = None;
     let mut current_data = PhaseData::AstModules(ast_modules.clone());
 
     if config.expand_macros {
-        let meta_phase = meta_registry_phase::MetaRegistryPhase::new()
+        let mut meta_phase = meta_registry_phase::MetaRegistryPhase::new()
             .with_source_owners(source_owners.clone());
         let meta_input = PhaseInput {
             data: current_data.clone(),
             context: context.clone(),
         };
 
-        let meta_output = meta_phase.execute(meta_input).map_err(|diags| {
+        let meta_output = meta_phase.execute_and_register(meta_input).map_err(|diags| {
             CompilationError::with_diagnostics(
                 CompilationErrorKind::InternalError,
                 "Meta registry failed",
@@ -833,11 +835,15 @@ pub fn run_common_pipeline(
         all_diagnostics.extend(meta_output.warnings.clone());
         phase_metrics.push(meta_output.metrics.clone());
         current_data = meta_output.data;
+        registered_handlers = Some(meta_phase.into_registries());
     }
 
     // Phase 3: Macro Expansion
-    if config.expand_macros {
-        let expansion_phase = macro_expansion::MacroExpansionPhase::new()
+    if let Some((meta, literals)) = registered_handlers {
+        let expansion_phase = macro_expansion::MacroExpansionPhase::with_registries(
+            crate::derives::DeriveRegistry::new(), meta, literals,
+        )
+            .with_syntax_sources(crate::meta::SyntaxSources::Common(all_sources.clone()))
             .with_source_owners(source_owners.clone())
             .with_derive_enabled(config.derive_enabled)
             .with_compile_time_enabled(config.compile_time_enabled)
@@ -1028,7 +1034,9 @@ pub fn run_common_pipeline(
     // Original staged bodies have passed semantic checking before replacement.
     {
         let modules = &mut ast_modules;
-        let mut lowering = crate::meta::const_lowering::ConstLowering::new(crate::meta::MetaContext::new());
+        let mut meta = crate::meta::MetaContext::new();
+        meta.syntax_sources = Some(crate::meta::SyntaxSources::Common(all_sources.clone()));
+        let mut lowering = crate::meta::const_lowering::ConstLowering::new(meta);
         let owners: List<Text> = modules.iter().map(|module| {
             source_owners.get(&module.file_id).map(|(owner, _)| owner.clone())
                 .ok_or_else(|| CompilationError::internal("Checked source lost its lexical owner"))

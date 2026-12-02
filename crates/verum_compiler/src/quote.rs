@@ -1785,6 +1785,30 @@ impl ToTokens for verum_ast::expr::TokenTree {
 
         match self {
             TokenTree::Token(tok) => {
+                // Parser-produced leaves retain source spellings, including escapes,
+                // literal suffixes and contextual keywords. Recover the exact lexer
+                // token before handling programmatically constructed, decoded leaves.
+                let mut lexed = verum_lexer::Lexer::new(tok.text.as_str(), tok.span.file_id);
+                if let Some(Ok(token)) = lexed.next()
+                    && matches!(lexed.next(), Some(Ok(Token { kind: TokenKind::Eof, .. })))
+                {
+                    let same_category = match &tok.kind {
+                        TokenTreeKind::Ident => matches!(token.kind, TokenKind::Ident(_)),
+                        TokenTreeKind::IntLiteral => matches!(token.kind, TokenKind::Integer(_)),
+                        TokenTreeKind::FloatLiteral => matches!(token.kind, TokenKind::Float(_)),
+                        TokenTreeKind::StringLiteral => matches!(token.kind, TokenKind::Text(_) | TokenKind::ByteString(_) | TokenKind::InterpolatedString(_)),
+                        TokenTreeKind::CharLiteral => matches!(token.kind, TokenKind::Char(_) | TokenKind::ByteChar(_)),
+                        TokenTreeKind::BoolLiteral => matches!(token.kind, TokenKind::True | TokenKind::False),
+                        TokenTreeKind::Keyword => token.kind.is_keyword_like(),
+                        TokenTreeKind::Punct => !token.is_literal() && !token.kind.is_keyword_like()
+                            && !matches!(token.kind, TokenKind::Ident(_) | TokenKind::Eof),
+                        TokenTreeKind::Eof => false,
+                    };
+                    if same_category {
+                        stream.push(Token::new(token.kind, tok.span));
+                        return;
+                    }
+                }
                 // Convert TokenTreeToken back to lexer Token
                 let kind = match &tok.kind {
                     TokenTreeKind::Ident => TokenKind::Ident(tok.text.as_str().to_string().into()),
@@ -1897,13 +1921,17 @@ impl ToTokens for verum_ast::expr::TokenTree {
                     MacroDelimiter::Bracket => (TokenKind::LBracket, TokenKind::RBracket),
                     MacroDelimiter::Brace => (TokenKind::LBrace, TokenKind::RBrace),
                 };
-                stream.push(Token::new(open, *span));
+                let (open_span, close_span) = if span.end.saturating_sub(span.start) >= 2 {
+                    (Span::new(span.start, span.start + 1, span.file_id),
+                     Span::new(span.end - 1, span.end, span.file_id))
+                } else { (*span, *span) };
+                stream.push(Token::new(open, open_span));
                 // Emit nested tokens
                 for token in tokens.iter() {
                     token.to_tokens(stream);
                 }
                 // Emit closing delimiter
-                stream.push(Token::new(close, *span));
+                stream.push(Token::new(close, close_span));
             }
         }
     }

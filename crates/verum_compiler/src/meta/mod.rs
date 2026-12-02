@@ -62,6 +62,8 @@ pub mod contexts;
 pub mod builtins;
 pub mod context;
 pub mod evaluator;
+mod syntax_tokens;
+pub(crate) use syntax_tokens::SyntaxSources;
 
 // Phase 2 consolidated modules (formerly meta_*.rs)
 pub mod async_executor;

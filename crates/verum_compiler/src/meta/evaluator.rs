@@ -511,6 +511,11 @@ impl MetaContext {
                 let val = ConstValue::from_literal(lit);
                 Ok(MetaExpr::Literal(val))
             }
+            ExprKind::Path(path)
+                if matches!(path.segments.as_slice(), [verum_ast::ty::PathSegment::SelfValue]) =>
+            {
+                Ok(MetaExpr::Variable(Text::from("self")))
+            }
             ExprKind::Path(path) => {
                 if let Some(ident) = path.as_ident() {
                     let name = ident.as_str();
@@ -1043,6 +1048,14 @@ impl MetaContext {
             MetaExpr::Variable(name) => self.eval_source_variable(name),
 
             MetaExpr::Call(func_name, args) => {
+                if let Some((receiver, member)) = func_name.as_str().split_once('.')
+                    && member == "to_tokens" && let Some(value) = self.get(&Text::from(receiver))
+                    && super::syntax_tokens::mirror(&value).is_some()
+                {
+                    let arguments = args.iter().map(|arg| self.eval_meta_expr(arg))
+                        .collect::<Result<List<_>, _>>()?;
+                    return self.eval_method_call(value, &Text::from(member), arguments);
+                }
                 if self.has_source_variable(func_name.as_str().split('.').next().unwrap_or(func_name.as_str())) {
                     return Err(MetaError::MetaEvaluationFailed {
                         message: format!("callable `{func_name}` is shadowed by a runtime declaration or value binding; compile-time call cannot fall through to a builtin or module function").into(),
@@ -1514,6 +1527,14 @@ impl MetaContext {
         method: &Text,
         args: List<ConstValue>,
     ) -> Result<ConstValue, MetaError> {
+        if method.as_str() == "to_tokens" && let Some(mirror) = super::syntax_tokens::mirror(&receiver) {
+            if !args.is_empty() {
+                return Err(MetaError::ArityMismatch { expected: 0, got: args.len() });
+            }
+            let emitter = self.registry.as_ref().and_then(|registry| registry.syntax_emitter(mirror))
+                .ok_or_else(|| MetaError::MetaFunctionNotFound(format!("{mirror}.to_tokens").into()))?;
+            return self.execute_user_meta_fn(&emitter, vec![receiver]);
+        }
         match (&receiver, method.as_str()) {
             // Array/List methods
             (ConstValue::Array(arr), "len") => Ok(ConstValue::UInt(arr.len() as u128)),
@@ -3755,14 +3776,8 @@ impl MetaContext {
                 )));
             }
 
-            ConstValue::Type(ty) => {
-                // Convert type to tokens - simplified version
-                let type_text = format!("{:?}", ty);
-                result.push(TokenTree::Token(TokenTreeToken::new(
-                    TokenTreeKind::Ident,
-                    Text::from(type_text),
-                    span,
-                )));
+            ConstValue::Expr(_) | ConstValue::Type(_) | ConstValue::Pattern(_) | ConstValue::Item(_) => {
+                return self.syntax_token_trees(value);
             }
 
             ConstValue::Array(arr) => {
@@ -3832,18 +3847,6 @@ impl MetaContext {
                 result.push(TokenTree::Token(TokenTreeToken::new(
                     TokenTreeKind::Punct,
                     Text::from(")"),
-                    span,
-                )));
-            }
-
-            ConstValue::Expr(expr) => {
-                // For AST expressions, we need to convert back to tokens
-                // This is complex - for now, output as a placeholder
-                // The proper implementation would use the quote.rs TokenStream
-                let expr_text = format!("{:?}", expr.kind);
-                result.push(TokenTree::Token(TokenTreeToken::new(
-                    TokenTreeKind::Ident,
-                    Text::from(expr_text),
                     span,
                 )));
             }

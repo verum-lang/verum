@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @level: L2
+// @tags: meta, token, purity
+// @expected-error: E501
+// @expected-error-count: 1
+
+module ast_emitter_callback_purity;
+mount core.meta.contexts.{AstAccess, MetaExpr};
+mount core.meta.token.TokenStream;
+
+public meta fn forward(node: &MetaExpr, emit: fn(&MetaExpr) -> TokenStream) -> TokenStream using AstAccess {
+    emit(node)
+}

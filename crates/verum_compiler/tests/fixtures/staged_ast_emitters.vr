@@ -1,0 +1,7 @@
+module ast_emitter_client;
+mount core.meta.contexts.{AstAccess, MetaExpr, Pattern, Item, ToTokens};
+mount core.meta.token.TokenStream;
+public meta fn expression(node: &MetaExpr) -> TokenStream using AstAccess { node.to_tokens() }
+public meta fn type_syntax(node: &core.meta.contexts.Type) -> TokenStream using AstAccess { node.to_tokens() }
+public meta fn pattern_syntax(node: &Pattern) -> TokenStream using AstAccess { node.to_tokens() }
+public meta fn item_syntax(node: &Item) -> TokenStream using AstAccess { node.to_tokens() }

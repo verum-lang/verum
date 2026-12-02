@@ -1632,6 +1632,9 @@ impl<'s> CompilationPipeline<'s> {
 
         debug!("Registering meta declarations from: {}", path.as_str());
 
+        self.meta_registry
+            .register_syntax_emitters(path, &module.items)
+            .map_err(|error| anyhow::anyhow!("Meta implementation registration failed: {error}"))?;
         for item in &module.items {
             match &item.kind {
                 ItemKind::Function(func) if func.is_meta => {
@@ -1803,6 +1806,7 @@ impl<'s> CompilationPipeline<'s> {
     /// re-invoking `git rev-parse HEAD` on every call.
     fn fresh_meta_ctx_with_version_stamp(&self) -> crate::meta::MetaContext {
         let mut ctx = crate::meta::MetaContext::new();
+        ctx.syntax_sources = Some(crate::meta::SyntaxSources::Pipeline(self.session.syntax_sources()));
         ctx.project_info.git_revision = self.cached_version_stamp.0.clone();
         ctx.project_info.build_time_unix_ms = self.cached_version_stamp.1;
         ctx

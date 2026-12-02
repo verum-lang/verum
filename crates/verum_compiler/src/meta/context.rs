@@ -71,6 +71,7 @@ pub struct MetaContext {
     pub def_site_span: Span,
     /// Source code map: file_id -> source text
     pub source_map: Map<u32, Text>,
+    pub(crate) syntax_sources: Option<super::SyntaxSources>,
     /// Source file path for parsing
     pub source_file: Option<Text>,
     /// Input token stream to the current macro
@@ -259,6 +260,7 @@ impl MetaContext {
             call_site_span: Span::dummy(),
             def_site_span: Span::dummy(),
             source_map: Map::new(),
+            syntax_sources: None,
             diagnostics: List::new(),
             error_count: 0,
             warning_count: 0,

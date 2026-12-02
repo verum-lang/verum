@@ -49,7 +49,8 @@ impl<'s> CompilationPipeline<'s> {
         // Create a macro expander visitor
         let mut expander = MacroExpander {
             registry: &self.meta_registry,
-            context: self.fresh_meta_ctx_with_version_stamp(),
+            context: self.fresh_meta_ctx_with_version_stamp()
+                .with_registry(std::sync::Arc::new(self.meta_registry.clone())),
             module_path: path.clone(),
             expansions: List::new(),
         };

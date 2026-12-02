@@ -87,6 +87,18 @@ struct SessionSources {
     by_path: Map<PathBuf, FileId>,
 }
 
+/// A read-only view of the inputs retained by this compiler session.
+#[derive(Clone, Debug)]
+pub(crate) struct SyntaxSourceLookup(Shared<RwLock<SessionSources>>);
+
+impl SyntaxSourceLookup {
+    pub(crate) fn snippet(&self, span: verum_ast::Span) -> Option<Text> {
+        let sources = self.0.read();
+        sources.by_id.get(&span.file_id)?.source.as_str()
+            .get(span.start as usize..span.end as usize).map(Text::from)
+    }
+}
+
 impl SessionSources {
     fn lookup(&self, path: &PathBuf, observed: Option<&str>) -> Result<Option<FileId>> {
         let Some(&id) = self.by_path.get(path) else {
@@ -1285,7 +1297,11 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             .and_then(|sf| sf.synthetic_origin)
     }
 
-    /// Get source file by ID
+    pub(crate) fn syntax_sources(&self) -> SyntaxSourceLookup {
+        SyntaxSourceLookup(self.source_files.clone())
+    }
+
+    /// Get source file by ID.
     pub fn get_source(&self, file_id: FileId) -> Option<Shared<SourceFile>> {
         self.source_files.read().by_id.get(&file_id).cloned()
     }

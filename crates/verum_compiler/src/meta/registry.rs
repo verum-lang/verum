@@ -339,7 +339,13 @@ impl MetaRegistry {
         module: &Text,
         func: &FunctionDecl,
     ) -> std::result::Result<(), MetaError> {
-        let key = (module.clone(), Text::from(func.name.as_str()));
+        self.register_source_callable(module, Text::from(func.name.as_str()), func, None)
+    }
+
+    fn register_source_callable(
+        &mut self, module: &Text, name: Text, func: &FunctionDecl, receiver: Option<&Type>,
+    ) -> Result<(), MetaError> {
+        let key = (module.clone(), name.clone());
 
         // Lock poisoning recovery: Use helper function
         let mut functions = lock_meta_functions_with_recovery(&self.meta_functions);
@@ -354,8 +360,10 @@ impl MetaRegistry {
             });
         }
 
-        // Extract parameters
-        let params = extract_params(func);
+        let mut params = extract_params(func);
+        if let Some(ty) = receiver {
+            params.insert(0, MetaParam { name: "self".into(), ty: ty.clone(), is_meta: false });
+        }
 
         // Create meta function
         // Convert FunctionBody to Expr
@@ -374,7 +382,7 @@ impl MetaRegistry {
         };
 
         let meta_func = MetaFunction {
-            name: Text::from(func.name.as_str()),
+            name,
             module: module.clone(),
             params,
             return_type: func
@@ -391,6 +399,62 @@ impl MetaRegistry {
 
         functions.insert(key, meta_func);
         Ok(())
+    }
+
+    pub(crate) fn register_syntax_emitters(
+        &mut self,
+        owner: &Text,
+        items: &[verum_ast::Item],
+    ) -> Result<(), MetaError> {
+        use verum_ast::decl::{FunctionParamKind, ImplItemKind, ImplKind, ItemKind};
+        use verum_ast::ty::{PathSegment, TypeKind};
+
+        if owner.as_str() != "core.meta.contexts" {
+            return Ok(());
+        }
+        let compiler_types: verum_common::Set<_> = items.iter().filter_map(|item| {
+            let ItemKind::Type(declaration) = &item.kind else { return None };
+            declaration.attributes.iter().chain(&item.attributes)
+                .any(|attribute| attribute.name.as_str() == "compiler_type")
+                .then_some(declaration.name.as_str())
+        }).collect();
+        for item in items {
+            let ItemKind::Impl(implementation) = &item.kind else { continue };
+            let ImplKind::Protocol { protocol, protocol_args, for_type } = &implementation.kind else { continue };
+            if protocol.as_ident().map(|name| name.as_str()) != Some("ToTokens")
+                || !protocol_args.is_empty() || !implementation.generics.is_empty()
+            {
+                continue;
+            }
+            let TypeKind::Path(path) = &for_type.kind else { continue };
+            let Some((PathSegment::Name(name), qualifier)) = path.segments.split_last() else { continue };
+            if !qualifier.is_empty() && !qualifier.iter().map(|segment| match segment {
+                PathSegment::Name(part) => Some(part.as_str()),
+                _ => None,
+            }).eq(owner.as_str().split('.').map(Some)) {
+                continue;
+            }
+            if !compiler_types.contains(&name.as_str()) {
+                continue;
+            }
+            for member in &implementation.items {
+                let ImplItemKind::Function(function) = &member.kind else { continue };
+                if function.is_meta && function.name.as_str() == "to_tokens" && function.body.is_some()
+                    && function.params.len() == 1 && matches!(function.params[0].kind, FunctionParamKind::SelfRef)
+                {
+                    self.register_source_callable(
+                        owner, format!("<{} as ToTokens>.to_tokens", name.as_str()).into(),
+                        function, Some(for_type),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn syntax_emitter(&self, mirror: &str) -> Option<MetaFunction> {
+        let key = (Text::from("core.meta.contexts"), format!("<{mirror} as ToTokens>.to_tokens").into());
+        lock_meta_functions_with_recovery(&self.meta_functions).get(&key).cloned()
     }
 
     /// Register a MetaFunction directly without going through FunctionDecl.

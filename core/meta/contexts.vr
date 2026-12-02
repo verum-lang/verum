@@ -76,7 +76,7 @@
 // // Level 2: AST manipulation
 // meta fn transform(input: TokenStream) -> TokenStream using AstAccess {
 //  let expr = AstAccess.parse_expr(input)?;
-//  AstAccess.emit(transform_expr(expr))
+//  transform_expr(expr).to_tokens()
 // }
 //
 
@@ -606,7 +606,7 @@ public context TypeInfo {
 ///  });
 ///
 
-///  AstAccess.emit(transformed)
+///  transformed.to_tokens()
 /// }
 /// ```
 @compiler_provided
@@ -633,7 +633,7 @@ public context AstAccess {
     /// # Returns
     /// - `Result.Ok(Type)`: Parsed type AST
     /// - `Result.Err(MetaParseError)`: Syntax error in tokens
-    fn parse_type(tokens: TokenStream) -> MetaResult<Type>;
+    fn parse_type(tokens: TokenStream) -> MetaResult<core.meta.contexts.Type>;
 
     /// Parse token stream as item (function, type, etc.)
     ///
@@ -664,12 +664,6 @@ public context AstAccess {
 
     /// Parse token stream as block
     fn parse_block(tokens: TokenStream) -> MetaResult<MetaBlock>;
-
-    /// Emit AST node as token stream
-    ///
-
-    /// Converts any AST node back to its token representation.
-    fn emit<T: ToTokens>(node: T) -> TokenStream;
 
     /// Validate token stream syntax without full parsing
     ///
@@ -718,13 +712,13 @@ public context AstAccess {
     ///  other => other,
     ///  }
     ///  });
-    ///  AstAccess.emit(transformed)
+    ///  transformed.to_tokens()
     /// }
     /// ```
     fn visit_expr(expr: MetaExpr, visitor: fn(MetaExpr) -> MetaExpr) -> MetaExpr;
 
     /// Visit and transform type tree
-    fn visit_type(ty: Type, visitor: fn(Type) -> Type) -> Type;
+    fn visit_type(ty: core.meta.contexts.Type, visitor: fn(core.meta.contexts.Type) -> core.meta.contexts.Type) -> core.meta.contexts.Type;
 
     /// Visit and transform pattern tree
     fn visit_pattern(pat: Pattern, visitor: fn(Pattern) -> Pattern) -> Pattern;
@@ -775,7 +769,7 @@ public context AstAccess {
     ///
 
     ///  if let Maybe.Some(expr) = result.expr {
-    ///  AstAccess.emit(transform(expr))
+    ///  transform(expr).to_tokens()
     ///  } else {
     ///  input // Return unchanged on total failure
     ///  }
@@ -784,7 +778,7 @@ public context AstAccess {
     fn parse_expr_recovery(tokens: TokenStream) -> ParseResult<MetaExpr>;
 
     /// Parse type with error recovery
-    fn parse_type_recovery(tokens: TokenStream) -> ParseResult<Type>;
+    fn parse_type_recovery(tokens: TokenStream) -> ParseResult<core.meta.contexts.Type>;
 
     /// Parse item with error recovery
     fn parse_item_recovery(tokens: TokenStream) -> ParseResult<Item>;
@@ -818,7 +812,7 @@ public context AstAccess {
     fn pretty_print_expr(expr: MetaExpr) -> Text;
 
     /// Pretty print type
-    fn pretty_print_type(ty: Type) -> Text;
+    fn pretty_print_type(ty: core.meta.contexts.Type) -> Text;
 
     // =========================================================================
     // Token Manipulation (NEW)
@@ -3714,25 +3708,29 @@ public type ToTokens is protocol {
 // Implement ToTokens for AST nodes
 implement ToTokens for MetaExpr {
     meta fn to_tokens(&self) -> TokenStream using AstAccess {
-        AstAccess.emit(*self)
+        let node = self;
+        quote { $node }
     }
 }
 
-implement ToTokens for Type {
+implement ToTokens for core.meta.contexts.Type {
     meta fn to_tokens(&self) -> TokenStream using AstAccess {
-        AstAccess.emit(*self)
+        let node = self;
+        quote { $node }
     }
 }
 
 implement ToTokens for Item {
     meta fn to_tokens(&self) -> TokenStream using AstAccess {
-        AstAccess.emit(*self)
+        let node = self;
+        quote { $node }
     }
 }
 
 implement ToTokens for Pattern {
     meta fn to_tokens(&self) -> TokenStream using AstAccess {
-        AstAccess.emit(*self)
+        let node = self;
+        quote { $node }
     }
 }
 

@@ -144,6 +144,9 @@ impl MetaRegistryPhase {
     /// Register handlers from a single module
     fn register_module_handlers(&mut self, module: &Module) -> Result<(), List<Diagnostic>> {
         let mut errors = List::new();
+        if let Err(error) = self.registry.register_syntax_emitters(&self.current_module, &module.items) {
+            errors.push(DiagnosticBuilder::error().message(Text::from(error.to_string())).build());
+        }
 
         for item in &module.items {
             match &item.kind {
@@ -651,6 +654,65 @@ impl MetaRegistryPhase {
         &self.stats
     }
 
+    pub(crate) fn execute_and_register(&mut self, input: PhaseInput) -> Result<PhaseOutput, List<Diagnostic>> {
+        let start = Instant::now();
+
+        let modules = match &input.data {
+            PhaseData::AstModules(modules) => modules,
+            _ => {
+                let diag = DiagnosticBuilder::new(Severity::Error)
+                    .message("Invalid input for meta registry phase".to_string())
+                    .build();
+                return Err(List::from(vec![diag]));
+            }
+        };
+
+        self.register_handlers(modules)?;
+
+        let duration = start.elapsed();
+        let mut metrics = PhaseMetrics::new(self.name()).with_duration(duration);
+
+        // Add comprehensive statistics
+        metrics.add_custom_metric("meta_functions", self.stats.meta_functions.to_string());
+        metrics.add_custom_metric(
+            "tagged_literal_handlers",
+            self.stats.tagged_literal_handlers.to_string(),
+        );
+        metrics.add_custom_metric(
+            "interpolation_handlers",
+            self.stats.interpolation_handlers.to_string(),
+        );
+        metrics.add_custom_metric("derive_macros", self.stats.derive_macros.to_string());
+        metrics.add_custom_metric(
+            "differentiable_functions",
+            self.stats.differentiable_functions.to_string(),
+        );
+        metrics.add_custom_metric(
+            "total_registry_items",
+            self.registry.all_meta_functions().len().to_string(),
+        );
+        metrics.add_custom_metric(
+            "total_macros",
+            self.registry.all_macros().len().to_string(),
+        );
+
+        tracing::info!(
+            "Meta registry phase complete in {:.2}ms: {} meta functions, \
+             {} tagged literal handlers, {} interpolation handlers, {} derive macros",
+            duration.as_secs_f64() * 1000.0,
+            self.stats.meta_functions,
+            self.stats.tagged_literal_handlers,
+            self.stats.interpolation_handlers,
+            self.stats.derive_macros,
+        );
+
+        Ok(PhaseOutput {
+            data: input.data, // Pass through AST
+            warnings: List::new(),
+            metrics,
+        })
+    }
+
     /// Take ownership of registries (for transfer to MacroExpansionPhase)
     pub fn into_registries(self) -> (MetaRegistry, LiteralRegistry) {
         (self.registry, self.literal_registry)
@@ -673,64 +735,9 @@ impl CompilationPhase for MetaRegistryPhase {
     }
 
     fn execute(&self, input: PhaseInput) -> Result<PhaseOutput, List<Diagnostic>> {
-        let start = Instant::now();
-
-        let modules = match &input.data {
-            PhaseData::AstModules(modules) => modules,
-            _ => {
-                let diag = DiagnosticBuilder::new(Severity::Error)
-                    .message("Invalid input for meta registry phase".to_string())
-                    .build();
-                return Err(List::from(vec![diag]));
-            }
-        };
-
-        // Build registry
-        let mut phase = MetaRegistryPhase::new().with_source_owners(self.source_owners.clone());
-        phase.register_handlers(modules)?;
-
-        let duration = start.elapsed();
-        let mut metrics = PhaseMetrics::new(self.name()).with_duration(duration);
-
-        // Add comprehensive statistics
-        metrics.add_custom_metric("meta_functions", phase.stats.meta_functions.to_string());
-        metrics.add_custom_metric(
-            "tagged_literal_handlers",
-            phase.stats.tagged_literal_handlers.to_string(),
-        );
-        metrics.add_custom_metric(
-            "interpolation_handlers",
-            phase.stats.interpolation_handlers.to_string(),
-        );
-        metrics.add_custom_metric("derive_macros", phase.stats.derive_macros.to_string());
-        metrics.add_custom_metric(
-            "differentiable_functions",
-            phase.stats.differentiable_functions.to_string(),
-        );
-        metrics.add_custom_metric(
-            "total_registry_items",
-            phase.registry.all_meta_functions().len().to_string(),
-        );
-        metrics.add_custom_metric(
-            "total_macros",
-            phase.registry.all_macros().len().to_string(),
-        );
-
-        tracing::info!(
-            "Meta registry phase complete in {:.2}ms: {} meta functions, \
-             {} tagged literal handlers, {} interpolation handlers, {} derive macros",
-            duration.as_secs_f64() * 1000.0,
-            phase.stats.meta_functions,
-            phase.stats.tagged_literal_handlers,
-            phase.stats.interpolation_handlers,
-            phase.stats.derive_macros,
-        );
-
-        Ok(PhaseOutput {
-            data: input.data, // Pass through AST
-            warnings: List::new(),
-            metrics,
-        })
+        MetaRegistryPhase::new()
+            .with_source_owners(self.source_owners.clone())
+            .execute_and_register(input)
     }
 
     fn can_parallelize(&self) -> bool {

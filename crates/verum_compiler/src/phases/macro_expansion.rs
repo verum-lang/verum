@@ -134,6 +134,11 @@ pub struct ExpansionStats {
 }
 
 impl MacroExpansionPhase {
+    pub(crate) fn with_syntax_sources(mut self, sources: crate::meta::SyntaxSources) -> Self {
+        self.meta_context.syntax_sources = Some(sources);
+        self
+    }
+
     pub(crate) fn with_source_owners(mut self, owners: verum_common::Map<verum_ast::FileId, (Text, Text)>) -> Self {
         self.source_owners = owners;
         self
@@ -1752,7 +1757,18 @@ impl CompilationPhase for MacroExpansionPhase {
         };
 
         // Create mutable phase for expansion
-        let mut phase = Self::new().with_source_owners(self.source_owners.clone());
+        let mut phase = Self::with_registries(
+            DeriveRegistry::new(), self.meta_registry.clone(), self.literal_registry.clone(),
+        )
+        .with_source_owners(self.source_owners.clone())
+        .with_derive_enabled(self.derive_enabled)
+        .with_compile_time_enabled(self.compile_time_enabled)
+        .with_quote_syntax_enabled(self.quote_syntax_enabled)
+        .with_reflection_enabled(self.reflection_enabled)
+        .with_max_stage_level(self.max_stage_level)
+        .with_macro_recursion_limit(self.macro_recursion_limit);
+        phase.meta_context = self.meta_context.clone();
+        phase.meta_context.set_registry(std::sync::Arc::new(self.meta_registry.clone()));
 
         // Expand macros
         let expanded_modules = phase.expand_modules(modules)?;

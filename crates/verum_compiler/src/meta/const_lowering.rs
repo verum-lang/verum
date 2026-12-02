@@ -203,6 +203,8 @@ impl ConstLowering {
         self.context.source_constants.declaration_items.insert(owner.into(), Arc::new(items.iter()
             .filter(|item| !matches!(item.kind, ItemKind::Function(_) | ItemKind::Static(_)))
             .cloned().collect()));
+        Arc::make_mut(self.context.registry.as_mut().unwrap())
+            .register_syntax_emitters(&Text::from(owner), items).map_err(|error| failure(error.to_string()))?;
         for item in items {
             match &item.kind {
                 ItemKind::Function(f) if f.is_meta && f.generics.is_empty() => {

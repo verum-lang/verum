@@ -1,0 +1,10 @@
+// @test: typecheck-fail
+// @level: L2
+// @tags: meta, token, universe
+// @expected-error: E400
+// @expected-error-count: 1
+
+module ast_emitter_requires_syntax_node;
+mount core.meta.contexts.{AstAccess, ToTokens};
+mount core.meta.token.TokenStream;
+public meta fn universe_value(node: &Type) -> TokenStream using AstAccess { node.to_tokens() }
