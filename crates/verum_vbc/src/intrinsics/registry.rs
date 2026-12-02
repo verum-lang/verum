@@ -1571,6 +1571,9 @@ impl Intrinsic {
     /// The kernel consumes this source sum's discriminant or a numeric ABI code.
     pub(crate) fn enum_code_operand(&self, index: usize) -> Option<&'static str> {
         match (&self.strategy, index) {
+            (CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::BinopFromArgs), 2) => Some("core.math.tensor.BinaryOp"),
+            (CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::UnopFromArgs), 1) => Some("core.math.tensor.UnaryOp"),
+            (CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::Cmp), 2) => Some("core.math.tensor.CompareOp"),
             (CodegenStrategy::TensorExtendedOpcodeWithMode(TensorSubOpcode::ReduceFromArgs, _), 1) => {
                 Some("core.math.tensor.ReduceOp")
             }

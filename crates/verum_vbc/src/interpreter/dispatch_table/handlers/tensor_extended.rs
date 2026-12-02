@@ -229,9 +229,7 @@ fn tensor_extended_body(
                     message: "tensor fill requires a scalar value".into(),
                 })? as f64
             };
-            let dtype = state.get_reg(dtype_reg).try_as_i64()
-                .and_then(|value| u8::try_from(value).ok()).and_then(DType::from_byte)
-                .ok_or_else(|| InterpreterError::InvalidOperand { message: "invalid tensor element dtype".into() })?;
+            let dtype = scalar_dtype(state.get_reg(dtype_reg))?;
             let tensor = TensorHandle::full(&shape, dtype, fill_val).ok_or_else(|| {
                 InterpreterError::InvalidOperand { message: "filled tensor shape or allocation is unsupported".into() }
             })?;
@@ -248,21 +246,14 @@ fn tensor_extended_body(
             let dtype_reg = read_reg(state)?;
 
             let shape = extract_shape_from_register(state, shape_reg)?;
-            let dtype_val = state.get_reg(dtype_reg).as_i64() as u8;
-            let dtype = DType::from_type_id(dtype_val);
-            let data_values = extract_f64_list_from_register(state, data_reg)?;
-
-            if let Some(mut tensor) = TensorHandle::zeros(&shape, dtype) {
-                // Dtype-converting copy (T0176/T0193).
-                let copy_len = data_values.len().min(tensor.numel);
-                for (i, &val) in data_values.iter().enumerate().take(copy_len) {
-                    tensor.set_element_f64(i, val);
-                }
-                let carrier = alloc_tensor_value(state, tensor)?;
-                state.set_reg(dst, carrier);
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
+            let dtype = scalar_dtype(state.get_reg(dtype_reg))?;
+            let data = extract_f64_list_from_register(state, data_reg)?;
+            let tensor = super::super::super::tensor::tensor_from_slice(&data, &shape, dtype)
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "tensor data length must match a supported shape and element type".into(),
+                })?;
+            let carrier = alloc_tensor_value(state, tensor)?;
+            state.set_reg(dst, carrier);
             Ok(DispatchResult::Continue)
         }
 
@@ -271,10 +262,7 @@ fn tensor_extended_body(
             let dst = read_reg(state)?;
             let a_reg = read_reg(state)?;
             let b_reg = read_reg(state)?;
-            let op_reg = read_reg(state)?;
-
-            let op_val = state.get_reg(op_reg).as_i64() as u8;
-            let op = TensorBinaryOp::from_byte(op_val);
+            let op = TensorBinaryOp::from_byte(read_tensor_code(state, TensorBinaryOp::Max as u8)?);
             let a_val = state.get_reg(a_reg);
             let b_val = state.get_reg(b_reg);
             let a_ptr = tensor_handle_ptr(a_val);
@@ -299,10 +287,7 @@ fn tensor_extended_body(
             // tensor_unop(tensor, op)
             let dst = read_reg(state)?;
             let src_reg = read_reg(state)?;
-            let op_reg = read_reg(state)?;
-
-            let op_val = state.get_reg(op_reg).as_i64() as u8;
-            let op = TensorUnaryOp::from_byte(op_val);
+            let op = TensorUnaryOp::from_byte(read_tensor_code(state, TensorUnaryOp::Erfc as u8)?);
             let src_val = state.get_reg(src_reg);
             let src_ptr = tensor_handle_ptr(src_val);
 
@@ -354,41 +339,32 @@ fn tensor_extended_body(
             //            reduced dimension is re-inserted as size 1.
             let dst = read_reg(state)?;
             let mode = read_u8(state)?;
+            if mode > 2 {
+                return Err(InterpreterError::InvalidOperand { message: "unknown tensor reduction mode".into() });
+            }
             let src_reg = read_reg(state)?;
-            let op_val = read_operand_i64(state)? as u8;
-            let op = TensorReduceOp::from_byte(op_val);
-
+            let op = TensorReduceOp::from_byte(read_tensor_code(state, TensorReduceOp::Any as u8)?);
             let axis = if mode == 1 {
                 None
             } else {
-                let axis_val = read_operand_i64(state)?;
-                if axis_val < 0 {
-                    None
-                } else {
-                    Some(axis_val as usize)
-                }
+                let reg = read_reg(state)?;
+                let axis = state.get_reg(reg).try_as_i64().ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "tensor reduction axis must be an integer".into(),
+                })?;
+                usize::try_from(axis).ok()
             };
-            let src_val = state.get_reg(src_reg);
-            let src_ptr = tensor_handle_ptr(src_val);
-
-            if !src_ptr.is_null() {
-                let src = unsafe { &*src_ptr };
-                let reduced = super::super::super::tensor::tensor_reduce(src, axis, op);
-                let result = match (mode, axis, reduced) {
-                    (2, Some(a), Some(r)) => {
-                        super::super::super::tensor::tensor_unsqueeze(&r, a as i32)
-                    }
-                    (_, _, r) => r,
-                };
-                if let Some(result) = result {
-                    let carrier = alloc_tensor_value(state, result)?;
-                    state.set_reg(dst, carrier);
-                } else {
-                    state.set_reg(dst, Value::nil());
-                }
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
+            let source = super::cbgr_helpers::read_live_reference(state, state.get_reg(src_reg))?;
+            let owner = state.heap.tensor_owner(source)?;
+            // SAFETY: the retained kernel owner contains an initialized TensorHandle.
+            let src = unsafe { &*owner.data_ptr().cast::<crate::interpreter::tensor::TensorHandle>() };
+            let reduced = crate::interpreter::tensor::tensor_reduce(src, axis, op)
+                .ok_or_else(|| InterpreterError::InvalidOperand { message: "cannot reduce this tensor axis or element type".into() })?;
+            let result = if let (2, Some(axis)) = (mode, axis) {
+                crate::interpreter::tensor::tensor_unsqueeze(&reduced, axis as i32)
+                    .ok_or_else(|| InterpreterError::InvalidOperand { message: "cannot retain reduced dimension".into() })?
+            } else { reduced };
+            let carrier = alloc_tensor_value(state, result)?;
+            state.set_reg(dst, carrier);
             Ok(DispatchResult::Continue)
         }
 
@@ -444,29 +420,19 @@ fn tensor_extended_body(
             let src_reg = read_reg(state)?;
             let ranges_reg = read_reg(state)?;
 
-            let ranges_vals = extract_f64_list_from_register(state, ranges_reg)?;
-            // Interpret as pairs: [start0, end0, start1, end1, ...]
-            let mut ranges = Vec::new();
-            let mut i = 0;
-            while i + 1 < ranges_vals.len() {
-                ranges.push((ranges_vals[i] as usize, ranges_vals[i + 1] as usize));
-                i += 2;
+            let bounds = extract_indices_from_register(state, ranges_reg)?;
+            if bounds.len() % 2 != 0 {
+                return Err(InterpreterError::InvalidOperand { message: "tensor slice requires start and end for each axis".into() });
             }
-
-            let src_val = state.get_reg(src_reg);
-            let src_ptr = tensor_handle_ptr(src_val);
-
-            if !src_ptr.is_null() {
-                let src = unsafe { &*src_ptr };
-                if let Some(result) = super::super::super::tensor::tensor_slice(src, &ranges) {
-                    let carrier = alloc_tensor_value(state, result)?;
-                    state.set_reg(dst, carrier);
-                } else {
-                    state.set_reg(dst, Value::nil());
-                }
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
+            let ranges = verum_common::List::from_iter(bounds.chunks_exact(2).map(|pair| (pair[0], pair[1])));
+            let source = super::cbgr_helpers::read_live_reference(state, state.get_reg(src_reg))?;
+            let owner = state.heap.tensor_owner(source)?;
+            // SAFETY: the live owner carries this initialized tensor throughout the slice operation.
+            let source = unsafe { &*owner.data_ptr().cast::<TensorHandle>() };
+            let result = super::super::super::tensor::tensor_slice(source, &ranges)
+                .ok_or_else(|| InterpreterError::InvalidOperand { message: "tensor slice is outside its axes".into() })?;
+            let carrier = alloc_tensor_value(state, result)?;
+            state.set_reg(dst, carrier);
             Ok(DispatchResult::Continue)
         }
 
@@ -3237,16 +3203,14 @@ fn tensor_extended_body(
             let dst = read_reg(state)?;
             let a_reg = read_reg(state)?;
             let b_reg = read_reg(state)?;
-            let op_byte = read_operand_i64(state)? as u8;
-
-            let op = match op_byte {
-                0x00 => CompareOp::Eq,
-                0x01 => CompareOp::Ne,
-                0x02 => CompareOp::Lt,
-                0x03 => CompareOp::Le,
-                0x04 => CompareOp::Gt,
-                0x05 => CompareOp::Ge,
-                _ => CompareOp::Eq, // Default to Eq for unknown
+            let op = match read_tensor_code(state, CompareOp::Ge as u8)? {
+                0 => CompareOp::Eq,
+                1 => CompareOp::Ne,
+                2 => CompareOp::Lt,
+                3 => CompareOp::Le,
+                4 => CompareOp::Gt,
+                5 => CompareOp::Ge,
+                _ => unreachable!("checked comparison discriminant"),
             };
 
             let a_val = state.get_reg(a_reg);
@@ -3347,23 +3311,16 @@ fn tensor_extended_body(
 
             let dst = read_reg(state)?;
             let src_reg = read_reg(state)?;
-            let dtype_byte = read_operand_i64(state)? as u8;
-
-            let dtype = DType::from_type_id(dtype_byte);
-            let src_val = state.get_reg(src_reg);
-            let src_ptr = tensor_handle_ptr(src_val);
-
-            if !src_ptr.is_null() {
-                let src = unsafe { &*src_ptr };
-                if let Some(result) = tensor_cast(src, dtype) {
-                    let carrier = alloc_tensor_value(state, result)?;
-                    state.set_reg(dst, carrier);
-                } else {
-                    state.set_reg(dst, Value::nil());
-                }
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
+            let dtype_reg = read_reg(state)?;
+            let dtype = scalar_dtype(state.get_reg(dtype_reg))?;
+            let source = super::cbgr_helpers::read_live_reference(state, state.get_reg(src_reg))?;
+            let owner = state.heap.tensor_owner(source)?;
+            // SAFETY: the live owner stores an initialized tensor throughout the conversion.
+            let src = unsafe { &*owner.data_ptr().cast::<crate::interpreter::tensor::TensorHandle>() };
+            let result = tensor_cast(src, dtype)
+                .ok_or_else(|| InterpreterError::InvalidOperand { message: "unsupported tensor dtype conversion".into() })?;
+            let carrier = alloc_tensor_value(state, result)?;
+            state.set_reg(dst, carrier);
             Ok(DispatchResult::Continue)
         }
 
@@ -4674,6 +4631,22 @@ fn tensor_extended_body(
 // NaN-box-tolerant conversions the FromArgs arms already used
 // inline, so re-shaped arms stay small.
 
+fn scalar_dtype(value: Value) -> InterpreterResult<crate::interpreter::tensor::DType> {
+    value.try_as_i64()
+        .and_then(|code| u8::try_from(code).ok())
+        .and_then(crate::interpreter::tensor::DType::from_byte)
+        .ok_or_else(|| InterpreterError::InvalidOperand { message: "invalid tensor element dtype".into() })
+}
+
+/// Operation families use contiguous discriminants in the checked instruction table.
+fn read_tensor_code(state: &mut InterpreterState, last: u8) -> InterpreterResult<u8> {
+    let reg = read_reg(state)?;
+    state.get_reg(reg).try_as_i64()
+        .and_then(|code| u8::try_from(code).ok())
+        .filter(|&code| code <= last)
+        .ok_or_else(|| InterpreterError::InvalidOperand { message: "invalid tensor operation code".into() })
+}
+
 /// Reads the next operand register from the stream, then its Value
 /// as f64. (Two steps because `read_reg` needs `&mut state`.)
 fn read_operand_f64(state: &mut InterpreterState) -> InterpreterResult<f64> {
@@ -4694,7 +4667,7 @@ fn read_operand_shape(state: &mut InterpreterState) -> InterpreterResult<verum_c
 }
 
 /// Reads the next operand register, then extracts an f64 list.
-fn read_operand_f64_list(state: &mut InterpreterState) -> InterpreterResult<Vec<f64>> {
+fn read_operand_f64_list(state: &mut InterpreterState) -> InterpreterResult<verum_common::List<f64>> {
     let r = read_reg(state)?;
     extract_f64_list_from_register(state, r)
 }
@@ -4702,37 +4675,23 @@ fn read_operand_f64_list(state: &mut InterpreterState) -> InterpreterResult<Vec<
 /// Reads the next operand register, then extracts tensor handles.
 fn read_operand_tensor_list(
     state: &mut InterpreterState,
-) -> InterpreterResult<Vec<*mut super::super::super::tensor::TensorHandle>> {
-    use super::cbgr_helpers::{
-        decode_cbgr_ref, is_cbgr_ref, resolve_arg_value, validate_cbgr_generation,
-    };
+) -> InterpreterResult<verum_common::List<*mut crate::interpreter::tensor::TensorHandle>> {
+    use crate::interpreter::tensor::TensorHandle;
+    use super::cbgr_helpers::read_live_reference;
+
     let reg = read_reg(state)?;
-    let resolve = |value| {
-        if is_cbgr_ref(&value) {
-            let (slot, generation) = decode_cbgr_ref(value);
-            validate_cbgr_generation(state, slot, generation)?;
-        }
-        resolve_arg_value(state, value)
-    };
-    let value = resolve(state.get_reg(reg))?;
-    let tensor = |value| {
-        let ptr = tensor_handle_ptr(value);
-        if ptr.is_null() {
-            Err(InterpreterError::InvalidOperand {
-                message: "tensor operand is not a tensor handle".into(),
-            })
-        } else {
-            Ok(ptr)
-        }
-    };
-    if let Some(elements) = state.list_elements(value) {
-        elements
-            .into_iter()
-            .map(|elem| tensor(resolve(elem)?))
-            .collect()
-    } else {
-        Ok(vec![tensor(value)?])
+    let value = read_live_reference(state, state.get_reg(reg))?;
+    if let Ok(owner) = state.heap.tensor_owner(value) {
+        return Ok(verum_common::List::from_iter([owner.data_ptr().cast::<TensorHandle>()]));
     }
+    read_tensor_sequence(
+        state, value, "expected a tensor or a live sequence of tensor storage",
+        check_tensor_sequence_length::<*mut TensorHandle>,
+        |item| {
+            let item = read_live_reference(state, item)?;
+            Ok(state.heap.tensor_owner(item)?.data_ptr().cast::<TensorHandle>())
+        },
+    )
 }
 
 /// Reads a register's Value as f64 (accepts Float, Int, Bool).

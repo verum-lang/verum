@@ -1,0 +1,36 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, classification
+
+module public_tensor_metrics;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, accuracy, argmax, argmax_axis, false_negatives, false_positives, from_list, mean_absolute_error, mean_squared_error, top_k_accuracy, true_positives};
+
+fn probe_losses_and_signs() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let scores: [Float; 4] = [-1.0, 3.0, 2.0, 0.0];
+    let truth: [Float; 4] = [1.0, 2.0, -2.0, 0.0];
+    let prediction: DynTensor<Float> = from_list<Float>(&scores[..], &[4]);
+    let target: DynTensor<Float> = from_list<Float>(&truth[..], &[4]);
+    if mean_squared_error(&prediction, &target) == 5.25
+        && mean_absolute_error(&prediction, &target) == 1.75
+        && accuracy(&prediction, &target) == 0.25
+        && true_positives(&prediction, &target) == 1 && false_positives(&prediction, &target) == 1
+        && false_negatives(&prediction, &target) == 1 { 1 } else { 0 }
+}
+
+fn probe_class_ties() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let scores: [Float; 6] = [5.0, 5.0, 0.0, 0.0, 4.0, 0.0];
+    let truth: [Float; 6] = [0.0, 7.0, 0.0, 0.0, 8.0, 0.0];
+    let prediction: DynTensor<Float> = from_list<Float>(&scores[..], &[2, 3]);
+    let target: DynTensor<Float> = from_list<Float>(&truth[..], &[2, 3]);
+    let labels: DynTensor<USize> = argmax_axis(&target, -1);
+    if labels.dim(0) == 2 && argmax(&prediction) == 0 && argmax(&target) == 4
+        && top_k_accuracy(&prediction, &labels, 1) == 0.5
+        && top_k_accuracy(&prediction, &labels, 2) == 1.0 { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_losses_and_signs() == 1 && probe_class_ties() == 1 { 0 } else { 1 } }

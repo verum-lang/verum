@@ -69,6 +69,46 @@ fn reduction_operands_preserve_the_declared_operation_and_numeric_abi() {
 }
 
 #[test]
+fn elementwise_instructions_use_the_declared_variant_or_a_valid_numeric_code() {
+    let operations = selected_stdlib::nominal_declaration("math/tensor.vr", "BinaryOp UnaryOp CompareOp", 1);
+    let source = Parser::new(r#"
+        mount core.math.tensor.{BinaryOp, CompareOp, UnaryOp};
+        fn cells(x: Float) -> Int { @vbc(TENSOR_FILL, 1, x, 1) }
+        fn difference(op: BinaryOp) -> Float {
+            @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_BINOP, cells(3.0), cells(8.0), op), 0)
+        }
+        fn absolute(op: UnaryOp) -> Float {
+            @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_UNOP, cells(-3.0), op), 0)
+        }
+        fn compare(op: CompareOp) -> Float {
+            @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_CMP, cells(8.0), cells(3.0), op), 0)
+        }
+        fn subtract() -> Float { difference(BinaryOp.Sub) }
+        fn magnitude() -> Float { absolute(UnaryOp.Abs) }
+        fn greater_equal() -> Float { compare(CompareOp.Ge) }
+        fn invalid_signed() { @vbc(TENSOR_UNOP, cells(1.0), -1); }
+        fn invalid_wide() { @vbc(TENSOR_BINOP, cells(1.0), cells(2.0), 257); }
+        fn invalid_comparison() { @vbc(TENSOR_CMP, cells(1.0), cells(2.0), 6); }
+    "#).parse_module().unwrap();
+    let module = compile(&[("core.math.tensor", &operations), ("application", &source)]).unwrap();
+    let wire = serialize_module(&module).unwrap();
+    for image in [module, deserialize_module_validated(&wire).unwrap()] {
+        let image = Arc::new(image);
+        for (entry, expected) in [("subtract", -5.0), ("magnitude", 3.0), ("greater_equal", 1.0)] {
+            let id = image.find_function_by_name(&format!("application.{entry}")).unwrap();
+            let mut vm = Interpreter::try_new_validated(image.clone()).unwrap();
+            assert_eq!(vm.execute_function(id).unwrap().try_as_f64(), Some(expected), "{entry}");
+        }
+        for entry in ["invalid_signed", "invalid_wide", "invalid_comparison"] {
+            let id = image.find_function_by_name(&format!("application.{entry}")).unwrap();
+            let mut vm = Interpreter::try_new_validated(image.clone()).unwrap();
+            let error = vm.execute_function(id).unwrap_err();
+            assert!(error.to_string().contains("invalid tensor operation code"), "{entry}: {error}");
+        }
+    }
+}
+
+#[test]
 fn a_foreign_sum_or_payload_cannot_supply_a_reduction_code() {
     for (owner, declaration) in [
         ("user.math", "public type ReduceOp is Sum | Mean;"),

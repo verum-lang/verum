@@ -494,16 +494,14 @@ implement<T: RealField> DynTensor<T> {
     public fn from_slice(data: &[T], shape: &[USize]) -> DynTensor<T>
         using [ComputeDevice]
     {
-        let expected_numel: USize = shape_element_count(shape);
-        assert(data.len() == expected_numel, "data length must match shape");
-        @vbc(TENSOR_FROM_DATA, data, shape, ComputeDevice.device())
+        from_list<T>(data, shape)
     }
 
     // Create random tensor from U[0, 1).
     public fn rand(shape: &[USize]) -> DynTensor<T>
         using [Random, ComputeDevice]
     {
-        @vbc(TENSOR_RAND, shape, Random.int(2147483647), ComputeDevice.device())
+        rand<T>(shape)
     }
 
     // Create random tensor from N(0, 1).
@@ -835,9 +833,16 @@ public fn eye<T: RealField>(n: USize) -> DynTensor<T>
 public fn from_list<T: RealField>(data: &[T], shape: &[USize]) -> DynTensor<T>
     using [ComputeDevice]
 {
-    let expected_numel: USize = shape_element_count(shape);
-    assert(data.len() == expected_numel, "data length must match shape");
-    @vbc(TENSOR_FROM_DATA, data, shape, ComputeDevice.device())
+    let device = Device.current();
+    assert(device is Device.CPU, "tensor data factory requires the CPU device");
+    data_on_cpu<T>(data, shape)
+}
+
+fn data_on_cpu<T: RealField>(data: &[T], shape: &[USize]) -> DynTensor<T> {
+    assert(data.len() == shape_element_count(shape), "data length must match shape");
+    let code = real_dtype_tag(dtype_of<T>());
+    let storage: TensorStorage = @vbc(TENSOR_FROM_SLICE, data, shape, code);
+    from_storage<T>(storage, Device.CPU)
 }
 
 // Create random tensor from N(0, 1)
@@ -851,7 +856,16 @@ public fn randn<T: RealField>(shape: &[USize]) -> DynTensor<T>
 public fn rand<T: RealField>(shape: &[USize]) -> DynTensor<T>
     using [Random, ComputeDevice]
 {
-    @vbc(TENSOR_RAND, shape, Random.int(2147483647), ComputeDevice.device())
+    let device = Device.current();
+    assert(device is Device.CPU, "random tensor requires the CPU device");
+    let count = shape_element_count(shape);
+    let mut samples: List<Float> = List.with_capacity(count as Int);
+    for index in 0..count {
+        samples.push(Random.float());
+    }
+    let code = real_dtype_tag(dtype_of<T>());
+    let storage: TensorStorage = @vbc(TENSOR_FROM_SLICE, samples.as_slice(), shape, code);
+    from_storage<T>(storage, device)
 }
 
 // Create random tensor from U[low, high)
@@ -876,97 +890,97 @@ public fn randint<T: RealField>(shape: &[USize], low: T, high: T) -> DynTensor<T
 
 // Negation: -x
 public fn neg<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Neg)
+    unary(x, UnaryOp.Neg)
 }
 
 // Absolute value: |x|
 public fn tensor_abs<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Abs)
+    unary(x, UnaryOp.Abs)
 }
 
 // Sign: -1, 0, or 1
 public fn sign<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Sign)
+    unary(x, UnaryOp.Sign)
 }
 
 // Exponential: e^x
 public fn tensor_exp<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Exp)
+    unary(x, UnaryOp.Exp)
 }
 
 // Natural logarithm: ln(x)
 public fn tensor_log<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Log)
+    unary(x, UnaryOp.Log)
 }
 
 // Square root: sqrt(x)
 public fn tensor_sqrt<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Sqrt)
+    unary(x, UnaryOp.Sqrt)
 }
 
 // Reciprocal square root: 1/sqrt(x)
 public fn rsqrt<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Rsqrt)
+    unary(x, UnaryOp.Rsqrt)
 }
 
 // Square: x^2
 public fn square<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Square)
+    unary(x, UnaryOp.Square)
 }
 
 // Sine
 public fn tensor_sin<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Sin)
+    unary(x, UnaryOp.Sin)
 }
 
 // Cosine
 public fn tensor_cos<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Cos)
+    unary(x, UnaryOp.Cos)
 }
 
 // Tangent
 public fn tensor_tan<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Tan)
+    unary(x, UnaryOp.Tan)
 }
 
 // Hyperbolic tangent
 public fn tensor_tanh<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Tanh)
+    unary(x, UnaryOp.Tanh)
 }
 
 // Hyperbolic sine
 public fn tensor_sinh<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Sinh)
+    unary(x, UnaryOp.Sinh)
 }
 
 // Hyperbolic cosine
 public fn tensor_cosh<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Cosh)
+    unary(x, UnaryOp.Cosh)
 }
 
 // Ceiling
 public fn ceil<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Ceil)
+    unary(x, UnaryOp.Ceil)
 }
 
 // Floor
 public fn tensor_floor<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Floor)
+    unary(x, UnaryOp.Floor)
 }
 
 // Round to nearest
 public fn tensor_round<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Round)
+    unary(x, UnaryOp.Round)
 }
 
 // Truncate toward zero
 public fn trunc<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Trunc)
+    unary(x, UnaryOp.Trunc)
 }
 
 // Error function
 public fn tensor_erf<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Erf)
+    unary(x, UnaryOp.Erf)
 }
 
 // =============================================================================
@@ -975,7 +989,7 @@ public fn tensor_erf<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
 
 // ReLU: max(0, x)
 public fn relu<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Relu)
+    unary(x, UnaryOp.Relu)
 }
 
 // Leaky ReLU: max(alpha*x, x)
@@ -985,17 +999,17 @@ public fn leaky_relu<T: RealField>(x: &DynTensor<T>, alpha: T) -> DynTensor<T> {
 
 // Sigmoid: 1 / (1 + e^-x)
 public fn sigmoid<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Sigmoid)
+    unary(x, UnaryOp.Sigmoid)
 }
 
 // GELU: x * Phi(x) (Gaussian Error Linear Unit)
 public fn gelu<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Gelu)
+    unary(x, UnaryOp.Gelu)
 }
 
 // SiLU/Swish: x * sigmoid(x)
 public fn silu<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_UNOP, x.data, UnaryOp.Silu)
+    unary(x, UnaryOp.Silu)
 }
 
 // Softplus: log(1 + e^x).  Smooth approximation of ReLU.
@@ -1038,7 +1052,7 @@ public fn swish<T: RealField>(x: &DynTensor<T>, beta: T) -> DynTensor<T> {
 // `tensor_clamp` primitive (already a thin wrapper). Provided as
 // a named alias so call sites read intentionally.
 public fn hardtanh<T: RealField>(x: &DynTensor<T>, min_val: T, max_val: T) -> DynTensor<T> {
-    tensor_clamp(x, min_val, max_val)
+    clip(x, min_val, max_val)
 }
 
 // Squared difference: `(a - b)^2`.
@@ -1053,7 +1067,8 @@ public fn square_diff<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTe
 // #74 Tier B — canonical regression loss. Composes
 // `square_diff` + `mean`. The output is a scalar of type `T`.
 public fn mean_squared_error<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> T {
-    mean(&square_diff(pred, target))
+    let differences = square_diff(pred, target);
+    scalar_reduction(&differences, ReduceOp.Mean) as T
 }
 
 // Mean absolute error: `mean(|pred - target|)`.
@@ -1061,7 +1076,8 @@ public fn mean_squared_error<T: RealField>(pred: &DynTensor<T>, target: &DynTens
 // than MSE). Composes `sub` + `tensor_abs` + `mean`.
 public fn mean_absolute_error<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> T {
     let d = sub(pred, target);
-    mean(&tensor_abs(&d))
+    let absolute = tensor_abs(&d);
+    scalar_reduction(&absolute, ReduceOp.Mean) as T
 }
 
 // Binary cross-entropy loss: `-mean(y*log(p) + (1-y)*log(1-p))`.
@@ -1087,9 +1103,12 @@ public fn binary_cross_entropy<T: RealField>(pred: &DynTensor<T>, target: &DynTe
 // raw logits, prefer `cross_entropy` below which fuses log_softmax
 // + nll into one numerically stable pass.
 public fn nll_loss<T: RealField>(log_pred: &DynTensor<T>, target: &DynTensor<T>) -> T {
+    negative_log_likelihood(log_pred, target) as T
+}
+
+fn negative_log_likelihood<T: RealField>(log_pred: &DynTensor<T>, target: &DynTensor<T>) -> Float {
     let weighted = mul(log_pred, target);
-    let m: T = mean(&weighted);
-    -m
+    -scalar_reduction(&weighted, ReduceOp.Mean)
 }
 
 // Cross-entropy loss for one-hot targets: `-mean(target * log_softmax(logits))`.
@@ -1098,7 +1117,7 @@ public fn nll_loss<T: RealField>(log_pred: &DynTensor<T>, target: &DynTensor<T>)
 // for [batch, classes] tensors).
 public fn cross_entropy<T: RealField>(logits: &DynTensor<T>, target: &DynTensor<T>, axis: ISize) -> T {
     let log_p = log_softmax(logits, axis);
-    nll_loss(&log_p, target)
+    negative_log_likelihood(&log_p, target) as T
 }
 
 // Kullback–Leibler divergence: `sum(p * (log(p) - log(q)))`.
@@ -1111,7 +1130,7 @@ public fn kl_divergence<T: RealField>(p: &DynTensor<T>, q: &DynTensor<T>) -> T {
     let log_q = tensor_log(q);
     let diff = sub(&log_p, &log_q);
     let weighted = mul(p, &diff);
-    sum(&weighted)
+    scalar_reduction(&weighted, ReduceOp.Sum) as T
 }
 
 // Hinge loss: `mean(max(0, 1 - pred*target))`. SVM-style loss
@@ -1121,7 +1140,8 @@ public fn kl_divergence<T: RealField>(p: &DynTensor<T>, q: &DynTensor<T>) -> T {
 public fn hinge_loss<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> T {
     let prod = mul(pred, target);
     let margin = rsub_scalar(1 as T, &prod);
-    mean(&relu(&margin))
+    let loss = relu(&margin);
+    scalar_reduction(&loss, ReduceOp.Mean) as T
 }
 
 // Sum of squared residuals along axis: `sum_axis((pred - target)^2)`.
@@ -1151,15 +1171,15 @@ public fn huber_loss<T: RealField>(
 ) -> T {
     let d = sub(pred, target);
     let abs_d = tensor_abs(&d);
-    let half_t: T = (0.5 as Float) as T;
+    let threshold = full_like(&abs_d, delta);
+    let half_threshold = mul_scalar(&threshold, (0.5 as Float) as T);
     let sq = square(&d);
-    let quad_branch = mul_scalar(&sq, half_t);
-    let scaled = mul_scalar(&abs_d, delta);
-    let half_field = full_like(&abs_d, half_t);
-    let half_delta_field = mul_scalar(&half_field, delta);
-    let slope_branch = sub(&scaled, &half_delta_field);
-    let mask = le(&abs_d, &full_like(&abs_d, delta));
-    mean(&where_tensor(&mask, &quad_branch, &slope_branch))
+    let quad_branch = mul_scalar(&sq, (0.5 as Float) as T);
+    let offset = sub(&abs_d, &half_threshold);
+    let slope_branch = mul(&threshold, &offset);
+    let mask = le(&abs_d, &threshold);
+    let losses = where_tensor(&mask, &quad_branch, &slope_branch);
+    scalar_reduction(&losses, ReduceOp.Mean) as T
 }
 
 // Smooth-L1 loss with delta=1.
@@ -1184,76 +1204,78 @@ public fn cosine_similarity_loss<T: RealField>(
 // Classification metrics (#74 Tier B)
 // =============================================================================
 
-// Element-wise accuracy: `mean(pred == target)`.
-// #74 Tier B — computes the fraction of matching elements. Both
-// inputs must be the same shape; output is a scalar Float in
-// [0, 1]. Composes `eq` + cast-to-numeric + `mean`.
-public fn accuracy<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> Float {
-    let mask = eq(pred, target);
-    let counts: DynTensor<USize> = mask.cast();
-    (sum(&counts) as Float) / (pred.numel() as Float)
+fn require_same_shape<A, B>(a: &DynTensor<A>, b: &DynTensor<B>) {
+    assert(a.rank() == b.rank(), "tensor ranks must match");
+    for axis in 0..a.rank() {
+        assert(a.dim(axis) == b.dim(axis), "tensor shapes must match");
+    }
 }
 
-// Top-k accuracy for one-hot / categorical targets.
-// #74 Tier B — `pred` is a [N, C] tensor of scores; `target` is
-// a [N] tensor of class indices. Returns the fraction of rows
-// where the target index is among the top-k predictions.
-// Composes `tensor_topk` + `eq` (per-row) + `any` + `mean`.
+fn scalar_at<T>(input: &DynTensor<T>, index: USize) -> Float {
+    @vbc(TENSOR_GET_SCALAR, input.data.storage, index)
+}
+
+/// Fraction of matching entries in two tensors of the same shape.
+public fn accuracy<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> Float {
+    require_same_shape(pred, target);
+    let mut matched: USize = 0;
+    for index in 0..pred.numel() {
+        if scalar_at(pred, index) == scalar_at(target, index) { matched += 1; }
+    }
+    (matched as Float) / (pred.numel() as Float)
+}
+
+/// Fraction of rows whose target class ranks in the first k scores.
+/// Equal scores keep their class-index order.
 public fn top_k_accuracy<T: RealField>(
     pred: &DynTensor<T>,
     target: &DynTensor<USize>,
     k: USize,
 ) -> Float {
-    assert(pred.rank() == 2, "top_k_accuracy requires [N, C] pred");
-    assert(target.rank() == 1, "top_k_accuracy requires [N] target");
-    let topk: DynTensor<USize> = @vbc(TENSOR_TOPK, pred.data, k, -1 as ISize);
-    // topk is the indices tensor [N, k]
-    let target_2d = unsqueeze(target, 1);
-    let matches = eq(&topk, &target_2d);  // [N, k]
-    // any(axis=-1) → [N], then mean → scalar
-    let row_any: DynTensor<Bool> = @vbc(TENSOR_REDUCE, matches.data, ReduceOp.Any, -1 as ISize);
-    let counts: DynTensor<USize> = row_any.cast();
-    (sum(&counts) as Float) / (target.numel() as Float)
+    assert(pred.rank() == 2, "top_k_accuracy requires [N, C] scores");
+    assert(target.rank() == 1 && target.dim(0) == pred.dim(0), "top_k_accuracy needs one target per row");
+    let classes = pred.dim(1);
+    assert(k > 0 && k <= classes, "top_k_accuracy requires 1 <= k <= classes");
+    let mut matched: USize = 0;
+    for row in 0..pred.dim(0) {
+        let label = target.class_index(row);
+        assert(label < classes, "class index out of bounds");
+        let start = (row as USize) * classes;
+        let score = scalar_at(pred, start + label);
+        let mut ahead: USize = 0;
+        for column in 0..classes {
+            let other = scalar_at(pred, start + (column as USize));
+            if other > score || (other == score && (column as USize) < label) { ahead += 1; }
+        }
+        if ahead < k { matched += 1; }
+    }
+    (matched as Float) / (pred.dim(0) as Float)
 }
 
-// True positives (TP): count of (pred_positive AND target_positive).
-// #74 Tier B — building block for precision / recall / F1.
+fn count_sign_pairs<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>,
+                                  positive_prediction: Bool, positive_target: Bool) -> USize {
+    require_same_shape(pred, target);
+    let mut count: USize = 0;
+    for index in 0..pred.numel() {
+        let score = scalar_at(pred, index);
+        let label = scalar_at(target, index);
+        let prediction_matches = if positive_prediction { score > 0.0 } else { score <= 0.0 };
+        let target_matches = if positive_target { label > 0.0 } else { label <= 0.0 };
+        if prediction_matches && target_matches { count += 1; }
+    }
+    count
+}
+
 public fn true_positives<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> USize {
-    let zeros = full_like(pred, 0 as T);
-    let pp = gt(pred, &zeros);     // pred > 0
-    let tp = gt(target, &zeros);   // target > 0
-    // Mask conjunction. `gt` masks are 0/1 indicators, and on
-    // indicators element-wise multiplication IS logical AND — the op
-    // table (TensorBinaryOp, 8 ring ops) deliberately carries no
-    // boolean op, and the `And` variant this line used to name was
-    // never declared by any enum on either side of the wire.
-    let both: DynTensor<Bool> = @vbc(TENSOR_BINOP, pp.data, tp.data, BinaryOp.Mul);
-    let counts: DynTensor<USize> = both.cast();
-    sum(&counts)
+    count_sign_pairs(pred, target, true, true)
 }
 
-// False positives: pred_positive AND NOT target_positive.
 public fn false_positives<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> USize {
-    let zeros_p = full_like(pred, 0 as T);
-    let zeros_t = full_like(target, 0 as T);
-    let pp = gt(pred, &zeros_p);
-    let tn = le(target, &zeros_t);
-    // Indicator-mask AND via Mul — see true_positives.
-    let both: DynTensor<Bool> = @vbc(TENSOR_BINOP, pp.data, tn.data, BinaryOp.Mul);
-    let counts: DynTensor<USize> = both.cast();
-    sum(&counts)
+    count_sign_pairs(pred, target, true, false)
 }
 
-// False negatives: NOT pred_positive AND target_positive.
 public fn false_negatives<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> USize {
-    let zeros_p = full_like(pred, 0 as T);
-    let zeros_t = full_like(target, 0 as T);
-    let pn = le(pred, &zeros_p);
-    let tp = gt(target, &zeros_t);
-    // Indicator-mask AND via Mul — see true_positives.
-    let both: DynTensor<Bool> = @vbc(TENSOR_BINOP, pn.data, tp.data, BinaryOp.Mul);
-    let counts: DynTensor<USize> = both.cast();
-    sum(&counts)
+    count_sign_pairs(pred, target, false, true)
 }
 
 // Precision: TP / (TP + FP). Returns 0 when the denominator is 0
@@ -1298,7 +1320,10 @@ public fn f1_score<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> 
 // callers should plumb their own seed through `rand`'s thread-
 // local state (TENSOR_RAND honours the `VERUM_RAND_SEED` env
 // var when set).
-public fn bernoulli<T: RealField>(shape: &[USize], p: Float) -> DynTensor<T> {
+public fn bernoulli<T: RealField>(shape: &[USize], p: Float) -> DynTensor<T>
+    using [Random, ComputeDevice]
+{
+    assert(p >= 0.0 && p <= 1.0, "Bernoulli probability must be between zero and one");
     let u = rand<T>(shape);
     let threshold = full_like(&u, p as T);
     let mask = lt(&u, &threshold);
@@ -1311,7 +1336,9 @@ public fn bernoulli<T: RealField>(shape: &[USize], p: Float) -> DynTensor<T> {
 // approximately ∝ softmax(logits). Composes `rand` (uniform) +
 // `tensor_log` twice (Gumbel = -log(-log(U))) + `add` +
 // `argmax_axis`.
-public fn categorical_sample<T: RealField>(logits: &DynTensor<T>) -> DynTensor<USize> {
+public fn categorical_sample<T: RealField>(logits: &DynTensor<T>) -> DynTensor<USize>
+    using [Random, ComputeDevice]
+{
     let u = rand<T>(logits.shape());
     // Gumbel(0, 1) = -log(-log(U)).
     let neg_log_u = neg(&tensor_log(&u));
@@ -1327,7 +1354,7 @@ public fn categorical_sample<T: RealField>(logits: &DynTensor<T>) -> DynTensor<U
 // the unweighted `mean`.
 public fn weighted_mean<T: RealField>(x: &DynTensor<T>, weights: &DynTensor<T>) -> T {
     let weighted = mul(x, weights);
-    sum(&weighted) / sum(weights)
+    (scalar_reduction(&weighted, ReduceOp.Sum) / scalar_reduction(weights, ReduceOp.Sum)) as T
 }
 
 // Geometric mean: `prod(x)^(1/n)`.
@@ -1346,8 +1373,7 @@ public fn geometric_mean<T: RealField>(x: &DynTensor<T>) -> T {
 // `1 / x` equals `div(full_like(x, 1), x)` element-wise.
 public fn harmonic_mean<T: RealField>(x: &DynTensor<T>) -> T {
     let recip = div(&full_like(x, 1 as T), x);
-    let n: T = x.numel() as T;
-    n / sum(&recip)
+    ((x.numel() as Float) / scalar_reduction(&recip, ReduceOp.Sum)) as T
 }
 
 // Softmin along axis: `softmax(-x, axis)`.
@@ -1529,7 +1555,9 @@ public fn dropout_inference<T: RealField>(x: &DynTensor<T>, _rate: Float) -> Dyn
 // `mul_scalar` + `sub_scalar`. Used for dense layers with
 // symmetric activations (tanh, sigmoid). For ReLU / GELU prefer
 // `he_uniform`.
-public fn glorot_uniform<T: RealField>(shape: &[USize], fan_in: USize, fan_out: USize) -> DynTensor<T> {
+public fn glorot_uniform<T: RealField>(shape: &[USize], fan_in: USize, fan_out: USize) -> DynTensor<T>
+    using [Random, ComputeDevice]
+{
     let a: Float = sqrt(6.0 / ((fan_in + fan_out) as Float));
     let u01 = rand<T>(shape);
     // Map [0, 1) -> [-a, a)
@@ -1542,7 +1570,9 @@ public fn glorot_uniform<T: RealField>(shape: &[USize], fan_in: USize, fan_out: 
 // #74 Tier B — like `glorot_uniform` but only fan-in matters.
 // Used for ReLU / GELU layers where the activation breaks the
 // symmetry assumption Glorot relies on.
-public fn he_uniform<T: RealField>(shape: &[USize], fan_in: USize) -> DynTensor<T> {
+public fn he_uniform<T: RealField>(shape: &[USize], fan_in: USize) -> DynTensor<T>
+    using [Random, ComputeDevice]
+{
     let a: Float = sqrt(6.0 / (fan_in as Float));
     let u01 = rand<T>(shape);
     let scaled = mul_scalar(&u01, (2.0 * a) as T);
@@ -1553,7 +1583,9 @@ public fn he_uniform<T: RealField>(shape: &[USize], fan_in: USize) -> DynTensor<
 // `sigma = sqrt(2 / (fan_in + fan_out))`.
 // #74 Tier B — composes `tensor_randn` (standard normal) +
 // `mul_scalar`.
-public fn glorot_normal<T: RealField>(shape: &[USize], fan_in: USize, fan_out: USize) -> DynTensor<T> {
+public fn glorot_normal<T: RealField>(shape: &[USize], fan_in: USize, fan_out: USize) -> DynTensor<T>
+    using [Random, ComputeDevice]
+{
     let sigma: Float = sqrt(2.0 / ((fan_in + fan_out) as Float));
     let z = randn<T>(shape);
     mul_scalar(&z, sigma as T)
@@ -1562,7 +1594,9 @@ public fn glorot_normal<T: RealField>(shape: &[USize], fan_in: USize, fan_out: U
 // He / Kaiming *normal* initialisation: N(0, sigma) with
 // `sigma = sqrt(2 / fan_in)`.
 // #74 Tier B — for ReLU / GELU layers.
-public fn he_normal<T: RealField>(shape: &[USize], fan_in: USize) -> DynTensor<T> {
+public fn he_normal<T: RealField>(shape: &[USize], fan_in: USize) -> DynTensor<T>
+    using [Random, ComputeDevice]
+{
     let sigma: Float = sqrt(2.0 / (fan_in as Float));
     let z = randn<T>(shape);
     mul_scalar(&z, sigma as T)
@@ -1635,39 +1669,56 @@ public fn log_softmax<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<
 // Element-wise Binary Operations
 // =============================================================================
 
+fn binary<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>, op: BinaryOp) -> DynTensor<T> {
+    assert(a.device() == b.device(), "tensor operands require the same device");
+    let storage: TensorStorage = @vbc(TENSOR_BINOP, a.data.storage, b.data.storage, op);
+    from_storage<T>(storage, a.device())
+}
+
+fn comparison<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>, op: CompareOp) -> DynTensor<Bool> {
+    assert(a.device() == b.device(), "tensor operands require the same device");
+    let storage: TensorStorage = @vbc(TENSOR_CMP, a.data.storage, b.data.storage, op);
+    from_storage<Bool>(storage, a.device())
+}
+
+fn unary<T: RealField>(x: &DynTensor<T>, op: UnaryOp) -> DynTensor<T> {
+    let storage: TensorStorage = @vbc(TENSOR_UNOP, x.data.storage, op);
+    from_storage<T>(storage, x.device())
+}
+
 // Addition with broadcasting
 public fn add<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_BINOP, a.data, b.data, BinaryOp.Add)
+    binary(a, b, BinaryOp.Add)
 }
 
 // Subtraction with broadcasting
 public fn sub<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_BINOP, a.data, b.data, BinaryOp.Sub)
+    binary(a, b, BinaryOp.Sub)
 }
 
 // Multiplication with broadcasting
 public fn mul<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_BINOP, a.data, b.data, BinaryOp.Mul)
+    binary(a, b, BinaryOp.Mul)
 }
 
 // Division with broadcasting
 public fn div<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_BINOP, a.data, b.data, BinaryOp.Div)
+    binary(a, b, BinaryOp.Div)
 }
 
 // Power with broadcasting
 public fn tensor_pow<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_BINOP, a.data, b.data, BinaryOp.Pow)
+    binary(a, b, BinaryOp.Pow)
 }
 
 // Element-wise maximum
 public fn maximum<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_BINOP, a.data, b.data, BinaryOp.Max)
+    binary(a, b, BinaryOp.Max)
 }
 
 // Element-wise minimum
 public fn minimum<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_BINOP, a.data, b.data, BinaryOp.Min)
+    binary(a, b, BinaryOp.Min)
 }
 
 // Scalar operations
@@ -1713,22 +1764,14 @@ public fn lerp<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>, t: T) -> DynTen
 }
 
 // Variance of all elements (population variance, divides by N).
-// #74 Tier B — Verum-language composition: `mean((x - mean(x))^2)`.
-// Note: returns the population variance (denominator N) to match
-// `mean`'s convention; pass through `mul_scalar(_, n / (n-1))` at
-// the call site for the sample-variance form.
+// The population variance divides the sum of squared deviations by N.
 public fn variance<T: RealField>(x: &DynTensor<T>) -> T {
-    let mu = mean(x);
-    let centered = sub_scalar(x, mu);
-    let squared = mul(&centered, &centered);
-    mean(&squared)
+    scalar_reduction(x, ReduceOp.Var) as T
 }
 
-// Standard deviation of all elements (square root of variance).
-// #74 Tier B — Verum-language composition.
+// Population standard deviation of all elements.
 public fn std_dev<T: RealField>(x: &DynTensor<T>) -> T {
-    let v: Float = variance(x) as Float;
-    sqrt(v) as T
+    scalar_reduction(x, ReduceOp.Std) as T
 }
 
 // Variance along axis (population variance).
@@ -1783,11 +1826,11 @@ public fn cumprod<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
 // boolean `cast` to numeric + `sum`. Result is a scalar count.
 // Avoids needing `tensor_nonzero` which returns indices.
 public fn count_nonzero<T: RealField>(x: &DynTensor<T>) -> USize {
-    let zeros = full_like(x, 0 as T);
-    let mask = ne(x, &zeros);
-    // bool tensor → numeric via cast; sum gives the count.
-    let counts: DynTensor<USize> = mask.cast();
-    sum(&counts)
+    let mut count: USize = 0;
+    for index in 0..x.numel() {
+        if scalar_at(x, index) != 0.0 { count += 1; }
+    }
+    count
 }
 
 // Where with scalar branches: `select(cond, true_val, false_val)`
@@ -1834,15 +1877,15 @@ public fn tensor_slice_axis<T: RealField>(
     end: USize,
 ) -> DynTensor<T> {
     let target = normalize_axis(axis, x.rank());
-    let mut ranges: List<(USize, USize)> = List.with_capacity(x.rank());
+    assert(start <= end && end <= x.dim(target), "tensor slice is outside its axis");
+    let mut bounds: List<USize> = List.with_capacity((2 * x.rank()) as Int);
     for d in 0..x.rank() {
-        if d == target {
-            ranges.push((start, end));
-        } else {
-            ranges.push((0, x.dim(d)));
-        }
+        let lower: USize = if d == target { start } else { 0 };
+        let upper: USize = if d == target { end } else { x.dim(d) };
+        bounds.push(lower);
+        bounds.push(upper);
     }
-    @vbc(TENSOR_SLICE, x.data, ranges)
+    slice_storage<T>(x, bounds.as_slice())
 }
 
 // Mean of two tensors element-wise: `(a + b) / 2`.
@@ -1875,7 +1918,7 @@ public fn median_of3<T: RealField>(
 public fn triangular<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
     let abs_x = tensor_abs(x);
     let raw = rsub_scalar(1 as T, &abs_x);
-    tensor_clamp(&raw, 0 as T, 1 as T)
+    clip(&raw, 0 as T, 1 as T)
 }
 
 // Element-wise sign: -1 / 0 / +1 as a tensor of T.
@@ -1915,7 +1958,8 @@ public fn rms<T: RealField>(x: &DynTensor<T>) -> T {
 // sums to 1. Composes `tensor_abs` + `sum` + `div_scalar`. For
 // the matrix / batched form callers should slice + apply per-row.
 public fn l1_normalize<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    let total = sum(&tensor_abs(x));
+    let magnitudes = tensor_abs(x);
+    let total = scalar_reduction(&magnitudes, ReduceOp.Sum) as T;
     div_scalar(x, total)
 }
 
@@ -1936,28 +1980,24 @@ public fn l2_normalize<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
 // `div_scalar`. Batched versions can wrap `mean_axis` /
 // `std_dev_axis` similarly.
 public fn standardize<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    let mu = mean(x);
-    let sigma = std_dev(x);
-    div_scalar(&sub_scalar(x, mu), sigma)
+    let center = scalar_reduction(x, ReduceOp.Mean) as T;
+    let sigma = scalar_reduction(x, ReduceOp.Std) as T;
+    div_scalar(&sub_scalar(x, center), sigma)
 }
 
-// Min-max normalisation: (x - min) / (max - min).
-// #74 Tier B — rescales values to [0, 1]. Composes `tensor_min` +
-// `tensor_max` + `sub_scalar` + `div_scalar`. Returns the input
-// unchanged when min == max (constant tensor) — caller must
-// pre-check for that pathological case if it matters.
+// Rescale values to [0, 1]. A constant tensor retains its values.
 public fn min_max_normalize<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
-    let lo = tensor_min(x);
-    let hi = tensor_max(x);
-    let range = hi - lo;
-    div_scalar(&sub_scalar(x, lo), range)
+    let lo = scalar_reduction(x, ReduceOp.Min);
+    let hi = scalar_reduction(x, ReduceOp.Max);
+    if hi == lo { return x.clone(); }
+    div_scalar(&sub_scalar(x, lo as T), (hi - lo) as T)
 }
 
 // Sum-squared error: `sum((pred - target)^2)`.
 // #74 Tier B — un-averaged version of MSE; useful when the
 // caller wants per-batch totals before its own averaging.
 public fn sum_squared_error<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> T {
-    sum(&square_diff(pred, target))
+    scalar_reduction(&square_diff(pred, target), ReduceOp.Sum) as T
 }
 
 // Root mean squared error: `sqrt(mean((pred - target)^2))`.
@@ -1991,46 +2031,46 @@ public fn euclidean_distance<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -
 // #74 Tier B — composes `sub` + `tensor_abs` + `sum`.
 public fn manhattan_distance<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> T {
     let d = sub(a, b);
-    sum(&tensor_abs(&d))
+    scalar_reduction(&tensor_abs(&d), ReduceOp.Sum) as T
 }
 
 // Chebyshev (L∞) distance: max(|a - b|).
 // #74 Tier B — composes `sub` + `tensor_abs` + `tensor_max`.
 public fn chebyshev_distance<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> T {
     let d = sub(a, b);
-    tensor_max(&tensor_abs(&d))
+    scalar_reduction(&tensor_abs(&d), ReduceOp.Max) as T
 }
 
 // Comparison operations
 
 // Element-wise equality
 public fn eq<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<Bool> {
-    @vbc(TENSOR_CMP, a.data, b.data, CompareOp.Eq)
+    comparison(a, b, CompareOp.Eq)
 }
 
 // Element-wise inequality
 public fn ne<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<Bool> {
-    @vbc(TENSOR_CMP, a.data, b.data, CompareOp.Ne)
+    comparison(a, b, CompareOp.Ne)
 }
 
 // Element-wise less than
 public fn lt<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<Bool> {
-    @vbc(TENSOR_CMP, a.data, b.data, CompareOp.Lt)
+    comparison(a, b, CompareOp.Lt)
 }
 
 // Element-wise less than or equal
 public fn le<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<Bool> {
-    @vbc(TENSOR_CMP, a.data, b.data, CompareOp.Le)
+    comparison(a, b, CompareOp.Le)
 }
 
 // Element-wise greater than
 public fn gt<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<Bool> {
-    @vbc(TENSOR_CMP, a.data, b.data, CompareOp.Gt)
+    comparison(a, b, CompareOp.Gt)
 }
 
 // Element-wise greater than or equal
 public fn ge<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<Bool> {
-    @vbc(TENSOR_CMP, a.data, b.data, CompareOp.Ge)
+    comparison(a, b, CompareOp.Ge)
 }
 
 // =============================================================================
@@ -2039,67 +2079,85 @@ public fn ge<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<Bool
 
 // Sum all elements
 public fn sum<T: RealField>(x: &DynTensor<T>) -> T {
-    @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Sum), 0) as T
+    scalar_reduction(x, ReduceOp.Sum) as T
 }
 
 // Sum along axis
 public fn sum_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Sum, normalize_axis(axis, x.rank()))
+    axis_reduction<T>(x, ReduceOp.Sum, axis, false)
 }
 
 // Sum along axis, keeping dimension
 public fn sum_keepdim<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE_KEEPDIM, x.data, ReduceOp.Sum, normalize_axis(axis, x.rank()))
+    axis_reduction<T>(x, ReduceOp.Sum, axis, true)
 }
 
 // Mean of all elements
 public fn mean<T: RealField>(x: &DynTensor<T>) -> T {
-    sum(x) / (x.numel() as T)
+    scalar_reduction(x, ReduceOp.Mean) as T
+}
+
+fn axis_reduction<T>(x: &DynTensor<T>, op: ReduceOp, axis: ISize, keep: Bool) -> DynTensor<T> {
+    let dimension = normalize_axis(axis, x.rank());
+    let reduced: TensorStorage = if keep {
+        @vbc(TENSOR_REDUCE_KEEPDIM, x.data.storage, op, dimension)
+    } else {
+        @vbc(TENSOR_REDUCE, x.data.storage, op, dimension)
+    };
+    from_storage<T>(reduced, x.device())
+}
+
+fn scalar_reduction<T>(x: &DynTensor<T>, op: ReduceOp) -> Float {
+    let reduced: TensorStorage = @vbc(TENSOR_REDUCE_ALL, x.data.storage, op);
+    @vbc(TENSOR_GET_SCALAR, reduced, 0)
 }
 
 // Mean along axis
 public fn mean_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Mean, normalize_axis(axis, x.rank()))
+    axis_reduction<T>(x, ReduceOp.Mean, axis, false)
 }
 
 // Product of all elements
 public fn prod<T: RealField>(x: &DynTensor<T>) -> T {
-    @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Prod), 0) as T
+    scalar_reduction(x, ReduceOp.Prod) as T
 }
 
 // Product along axis
 public fn prod_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Prod, normalize_axis(axis, x.rank()))
+    axis_reduction<T>(x, ReduceOp.Prod, axis, false)
 }
 
 // Maximum of all elements
 public fn tensor_max<T: RealField>(x: &DynTensor<T>) -> T {
-    @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Max), 0) as T
+    scalar_reduction(x, ReduceOp.Max) as T
 }
 
 // Maximum along axis
 public fn max_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Max, normalize_axis(axis, x.rank()))
+    axis_reduction<T>(x, ReduceOp.Max, axis, false)
 }
 
 // Minimum of all elements
 public fn tensor_min<T: RealField>(x: &DynTensor<T>) -> T {
-    @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Min), 0) as T
+    scalar_reduction(x, ReduceOp.Min) as T
 }
 
 // Minimum along axis
 public fn min_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_REDUCE, x.data, ReduceOp.Min, normalize_axis(axis, x.rank()))
+    axis_reduction<T>(x, ReduceOp.Min, axis, false)
 }
 
 // Argmax of flattened tensor
 public fn argmax<T: RealField>(x: &DynTensor<T>) -> USize {
-    @vbc(TENSOR_ARGMAX, x.data, -1 as ISize)
+    let indices: TensorStorage = @vbc(TENSOR_ARGMAX, x.data.storage, -1 as ISize);
+    @vbc(TENSOR_INDEX_VALUE, indices, 0)
 }
 
 // Argmax along axis
 public fn argmax_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<USize> {
-    @vbc(TENSOR_ARGMAX, x.data, axis)
+    let dimension = normalize_axis(axis, x.rank());
+    let indices: TensorStorage = @vbc(TENSOR_ARGMAX, x.data.storage, dimension);
+    from_storage<USize>(indices, x.device())
 }
 
 // Argmin of flattened tensor
@@ -2126,14 +2184,12 @@ public fn std_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> 
 
 // Check if all elements are true
 public fn all(x: &DynTensor<Bool>) -> Bool {
-    let result: Float = @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.All), 0);
-    result != 0.0
+    scalar_reduction(x, ReduceOp.All) != 0.0
 }
 
 // Check if any element is true
 public fn any(x: &DynTensor<Bool>) -> Bool {
-    let result: Float = @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_REDUCE_ALL, x.data, ReduceOp.Any), 0);
-    result != 0.0
+    scalar_reduction(x, ReduceOp.Any) != 0.0
 }
 
 // =============================================================================
@@ -2255,8 +2311,9 @@ public fn pad_constant<T: RealField>(
         }
     }
     let mut parts: List<&DynTensor<T>> = List.with_capacity(3);
-    let before = full(&before_shape, value);
-    let after = full(&after_shape, value);
+    let scalar = value as Float;
+    let before = filled_on<T>(before_shape.as_slice(), scalar as T, x.device());
+    let after = filled_on<T>(after_shape.as_slice(), scalar as T, x.device());
     if pad_before > 0 {
         parts.push(&before);
     }
@@ -2264,7 +2321,7 @@ public fn pad_constant<T: RealField>(
     if pad_after > 0 {
         parts.push(&after);
     }
-    cat(&parts, axis)
+    cat(parts.as_slice(), axis)
 }
 
 // Convenience: pad with zeros.
@@ -2303,7 +2360,7 @@ public fn masked_sum<T: RealField>(
 ) -> T {
     let zeros = full_like(x, 0 as T);
     let masked = where_tensor(mask, x, &zeros);
-    sum(&masked)
+    scalar_reduction(&masked, ReduceOp.Sum) as T
 }
 
 // Masked mean: `sum(x[mask]) / count(mask)`. When the mask has
@@ -2316,9 +2373,10 @@ public fn masked_mean<T: RealField>(
 ) -> T {
     let zeros = full_like(x, 0 as T);
     let masked = where_tensor(mask, x, &zeros);
-    let mask_int: DynTensor<USize> = mask.cast();
-    let count = sum(&mask_int);
-    if count == 0 { 0 as T } else { sum(&masked) / (count as T) }
+    let ones = ones_like(x);
+    let selected = where_tensor(mask, &ones, &zeros);
+    let count = scalar_reduction(&selected, ReduceOp.Sum);
+    if count == 0.0 { 0 as T } else { (scalar_reduction(&masked, ReduceOp.Sum) / count) as T }
 }
 
 // Masked max: `max(x[mask])`. When the mask has no true entries,
@@ -2328,12 +2386,9 @@ public fn masked_max<T: RealField>(
     x: &DynTensor<T>,
     mask: &DynTensor<Bool>,
 ) -> T {
-    // Use a very small sentinel for masked-out positions so they
-    // never win the max. T.MIN would be ideal but RealField doesn't
-    // expose it; this works for IEEE float and most signed ints.
-    let neg_inf = full_like(x, -((1 as T) << ((T.size as Int) * 8 - 2)));
+    let neg_inf = full_like(x, Float.NEG_INFINITY as T);
     let masked = where_tensor(mask, x, &neg_inf);
-    tensor_max(&masked)
+    scalar_reduction(&masked, ReduceOp.Max) as T
 }
 
 // Masked min: dual of `masked_max`.
@@ -2341,9 +2396,9 @@ public fn masked_min<T: RealField>(
     x: &DynTensor<T>,
     mask: &DynTensor<Bool>,
 ) -> T {
-    let pos_inf = full_like(x, (1 as T) << ((T.size as Int) * 8 - 2));
+    let pos_inf = full_like(x, Float.INFINITY as T);
     let masked = where_tensor(mask, x, &pos_inf);
-    tensor_min(&masked)
+    scalar_reduction(&masked, ReduceOp.Min) as T
 }
 
 // =============================================================================
@@ -2403,26 +2458,14 @@ public fn rolling_sum<T: RealField>(
 // Boolean axis-aware reductions (#74 Tier B)
 // =============================================================================
 
-// Reduce-any along axis: returns true if any element along `axis`
-// is true. Composes `cast` to integer + `sum_axis` + comparison.
-// #74 Tier B — convenience over `TENSOR_REDUCE.Any` when callers
-// want axis-collapsed boolean output rather than scalar.
+/// Reduce each Boolean line along the selected axis. An empty line has no true element.
 public fn any_axis(x: &DynTensor<Bool>, axis: ISize) -> DynTensor<Bool> {
-    let as_int: DynTensor<USize> = x.cast();
-    let counts: DynTensor<USize> = @vbc(TENSOR_REDUCE, as_int.data, ReduceOp.Sum, axis);
-    let zeros = full_like(&counts, 0 as USize);
-    gt(&counts, &zeros)
+    axis_reduction<Bool>(x, ReduceOp.Any, axis, false)
 }
 
-// Reduce-all along axis: returns true if every element along `axis`
-// is true. Composes via `cast` + `sum_axis` + count-equals-axis-len.
+/// Every element of an empty line is true by the empty conjunction convention.
 public fn all_axis(x: &DynTensor<Bool>, axis: ISize) -> DynTensor<Bool> {
-    let target = normalize_axis(axis, x.rank());
-    let n = x.dim(target);
-    let as_int: DynTensor<USize> = x.cast();
-    let counts: DynTensor<USize> = @vbc(TENSOR_REDUCE, as_int.data, ReduceOp.Sum, axis);
-    let n_tensor = full_like(&counts, n);
-    eq(&counts, &n_tensor)
+    axis_reduction<Bool>(x, ReduceOp.All, axis, false)
 }
 
 // =============================================================================
@@ -2438,13 +2481,11 @@ public fn all_axis(x: &DynTensor<Bool>, axis: ISize) -> DynTensor<Bool> {
 public fn trapz<T: RealField>(y: &DynTensor<T>, axis: ISize, dx: T) -> T {
     let n = y.dim(normalize_axis(axis, y.rank()));
     assert(n >= 2, "trapz requires axis size >= 2");
-    let total = sum(y);
-    // Subtract half of the endpoints (the trapezoid correction).
-    let first_slice = tensor_slice_axis(y, axis, 0, 1);
-    let last_slice = tensor_slice_axis(y, axis, n - 1, n);
-    let endpoints = add(&first_slice, &last_slice);
-    let half_endpoints = mul_scalar(&endpoints, (0.5 as Float) as T);
-    (total - sum(&half_endpoints)) * dx
+    let total = scalar_reduction(y, ReduceOp.Sum);
+    let first = tensor_slice_axis(y, axis, 0, 1);
+    let last = tensor_slice_axis(y, axis, n - 1, n);
+    let endpoints = scalar_reduction(&first, ReduceOp.Sum) + scalar_reduction(&last, ReduceOp.Sum);
+    ((total - 0.5 * endpoints) * (dx as Float)) as T
 }
 
 // Cumulative trapezoidal integration along `axis` with uniform
@@ -2469,18 +2510,28 @@ public fn cumtrapz<T: RealField>(y: &DynTensor<T>, axis: ISize, dx: T) -> DynTen
 // Concatenate borrowed tensors along axis. Owned collections can supply
 // references through their iterator without cloning tensor storage.
 public fn cat<T: RealField>(tensors: &[&DynTensor<T>], axis: ISize) -> DynTensor<T> {
-    assert(!tensors.is_empty(), "cat requires at least one tensor");
-    let handles: List<&TensorHandle> = tensors.iter().map(|t| &t.data).collect();
-    @vbc(TENSOR_CAT, &handles, axis)
+    join_tensors<T>(tensors, axis, false)
 }
 
-// Stack tensors along new axis
+// Stack tensors along a new axis.
 public fn stack<T: RealField>(tensors: &[&DynTensor<T>], axis: ISize) -> DynTensor<T> {
-    let expanded: List<DynTensor<T>> = tensors.iter()
-        .map(|t| unsqueeze(*t, axis))
-        .collect();
-    let refs: List<&DynTensor<T>> = expanded.iter().collect();
-    cat(&refs, axis)
+    join_tensors<T>(tensors, axis, true)
+}
+
+fn join_tensors<T: RealField>(tensors: &[&DynTensor<T>], axis: ISize, new_axis: Bool) -> DynTensor<T> {
+    assert(tensors.len() > 0, "joining tensors requires at least one input");
+    let device = tensors[0].device();
+    let mut handles: List<TensorStorage> = List.with_capacity(tensors.len() as Int);
+    for i in 0..tensors.len() {
+        assert(tensors[i].device() == device, "joining tensors requires one device");
+        handles.push(tensors[i].data.storage);
+    }
+    let result: TensorStorage = if new_axis {
+        @vbc(TENSOR_STACK, handles.as_slice(), axis)
+    } else {
+        @vbc(TENSOR_CAT, handles.as_slice(), axis)
+    };
+    from_storage<T>(result, device)
 }
 
 // Stack tensors row-wise (axis 0). NumPy-style alias.
@@ -2529,7 +2580,21 @@ public fn slice<T: RealField>(
     x: &DynTensor<T>,
     ranges: &[(Maybe<USize>, Maybe<USize>)],  // (start, end) per dim
 ) -> DynTensor<T> {
-    @vbc(TENSOR_SLICE, x.data, ranges)
+    assert(ranges.len() == x.rank(), "tensor slice requires one range per axis");
+    let mut bounds: List<USize> = List.with_capacity((2 * x.rank()) as Int);
+    for axis in 0..ranges.len() {
+        let start: USize = match ranges[axis].0 { Maybe.Some(n) => n, Maybe.None => 0 };
+        let end: USize = match ranges[axis].1 { Maybe.Some(n) => n, Maybe.None => x.dim(axis) };
+        assert(start <= end && end <= x.dim(axis), "tensor slice is outside its axis");
+        bounds.push(start);
+        bounds.push(end);
+    }
+    slice_storage<T>(x, bounds.as_slice())
+}
+
+fn slice_storage<T>(input: &DynTensor<T>, bounds: &[USize]) -> DynTensor<T> {
+    let storage: TensorStorage = @vbc(TENSOR_SLICE, input.data.storage, bounds);
+    from_storage<T>(storage, input.device())
 }
 
 // Index select along axis
@@ -2574,6 +2639,8 @@ public fn narrow<T: RealField>(
     start: USize,
     length: USize,
 ) -> DynTensor<T> {
+    let extent = x.dim(normalize_axis(axis, x.rank()));
+    assert(start <= extent && length <= extent - start, "narrow exceeds axis");
     tensor_slice_axis(x, axis, start, start + length)
 }
 
@@ -2622,17 +2689,18 @@ public fn repeat_interleave<T: RealField>(
             shape.push(unsq.dim(d));
         }
     }
-    let expanded = expand(&unsq, &shape);
+    let expanded = expand(&unsq, shape.as_slice());
     // Reshape: collapse axes (target, target+1) → (target * repeats).
     let mut new_shape: List<USize> = List.with_capacity(x.rank());
     for d in 0..x.rank() {
         if d == target {
+            assert(x.dim(d) <= ~(0 as USize) / repeats, "repeated tensor dimension exceeds USize");
             new_shape.push(x.dim(d) * repeats);
         } else {
             new_shape.push(x.dim(d));
         }
     }
-    reshape(&expanded, &new_shape)
+    reshape(&expanded, new_shape.as_slice())
 }
 
 // Clip: alias for `tensor_clamp` (NumPy / TF / JAX naming).
@@ -2798,7 +2866,7 @@ public fn outer<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T
 public fn tensor_dot<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> T {
     assert(a.rank() == 1 && b.rank() == 1, "dot requires 1D tensors");
     assert(a.dim(0) == b.dim(0), "dot: lengths must match");
-    sum(&mul(a, b))
+    scalar_reduction(&mul(a, b), ReduceOp.Sum) as T
 }
 
 // Vector norm
@@ -2806,9 +2874,9 @@ public fn norm<T: RealField>(x: &DynTensor<T>, ord: Float) -> T {
     if ord == 2.0 {
         sqrt(sum(&square(x)) as Float) as T
     } else if ord == 1.0 {
-        sum(&tensor_abs(x))
+        scalar_reduction(&tensor_abs(x), ReduceOp.Sum) as T
     } else if ord == Float.INFINITY {
-        tensor_max(&tensor_abs(x))
+        scalar_reduction(&tensor_abs(x), ReduceOp.Max) as T
     } else {
         let abs_x = tensor_abs(x);
         let powered = tensor_pow(&abs_x, &full_like(x, ord as T));
@@ -2819,7 +2887,7 @@ public fn norm<T: RealField>(x: &DynTensor<T>, ord: Float) -> T {
 
 // Frobenius norm of matrix
 public fn frobenius_norm<T: RealField>(x: &DynTensor<T>) -> T {
-    tensor_sqrt(&sum(&square(x))).item()
+    scalar_reduction(x, ReduceOp.Norm) as T
 }
 
 // Trace of matrix
@@ -2982,7 +3050,8 @@ public fn topk<T: RealField>(x: &DynTensor<T>, k: USize) -> (DynTensor<T>, DynTe
 
 /// Create tensor from a slice of values.
 public fn from_slice<T: RealField>(data: &[T]) -> DynTensor<T> {
-    @vbc(TENSOR_FROM_SLICE, data)
+    let shape = [data.len()];
+    data_on_cpu<T>(data, &shape[..])
 }
 
 /// Natural logarithm (alias for tensor_log).
@@ -3144,7 +3213,7 @@ public fn clip_grad_norm<T: RealField>(g: &DynTensor<T>, max_norm: T) -> DynTens
 /// to `[-max_val, max_val]`.
 /// #74 Tier B — alias for `tensor_clamp(g, -max_val, max_val)`.
 public fn clip_grad_value<T: RealField>(g: &DynTensor<T>, max_val: T) -> DynTensor<T> {
-    tensor_clamp(g, -max_val, max_val)
+    clip(g, -max_val, max_val)
 }
 
 /// Polynomial: `c0 + c1*x + c2*x^2 + … + cn*x^n` evaluated using
@@ -3153,7 +3222,7 @@ public fn clip_grad_value<T: RealField>(g: &DynTensor<T>, max_val: T) -> DynTens
 /// #74 Tier B — composes `mul_scalar` + `add_scalar` in a loop.
 /// Returns a tensor of the same shape as `x`.
 public fn polyval<T: RealField>(x: &DynTensor<T>, coeffs: &[T]) -> DynTensor<T> {
-    assert(!coeffs.is_empty(), "polyval requires at least one coefficient");
+    assert(coeffs.len() > 0, "polyval requires at least one coefficient");
     // Horner: start from the highest degree and fold downwards.
     let n = coeffs.len();
     let mut acc = full_like(x, coeffs[n - 1]);

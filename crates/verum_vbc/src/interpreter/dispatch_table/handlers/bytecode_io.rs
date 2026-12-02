@@ -5,7 +5,6 @@ use super::super::super::state::InterpreterState;
 use crate::encoding;
 use crate::error::VbcResult;
 use crate::instruction::{Reg, RegRange};
-use crate::types::TypeId;
 use crate::value::Value;
 use verum_common::List;
 
@@ -139,46 +138,69 @@ impl TensorIntegerSequence {
     }
 
     fn read(self, state: &InterpreterState, reg: Reg) -> InterpreterResult<List<usize>> {
-        use super::{cbgr_helpers::read_live_reference, list_storage, memory_collections};
-        let value = read_live_reference(state, state.get_reg(reg))?;
+        let value = super::cbgr_helpers::read_live_reference(state, state.get_reg(reg))?;
         if matches!(self, Self::Shape) && value.is_int() {
             return Ok(List::from_iter([self.element(value)?]));
         }
-        if let Some(len) = state.heap.projection_len(value)? {
-            self.check_length(len)?;
-            return (0..len).map(|i| self.element(state.heap.read_projected_index(value, i)?)).collect();
-        }
-        if let Some(slice) = value.try_as_fat_ref() {
-            state.heap.readable_slice_access(slice)?;
-            let len = usize::try_from(slice.len()).map_err(|_| InterpreterError::InvalidOperand {
-                message: "tensor sequence length exceeds addressable storage".into(),
-            })?;
-            self.check_length(len)?;
-            if len != 0 && slice.ptr().is_null() { return Err(InterpreterError::NullPointer); }
-            return (0..len).map(|i| self.element(memory_collections::fat_ref_read_element(&slice, i))).collect();
-        }
-        if !value.is_regular_ptr() || !state.heap.contains(value.as_ptr()) {
-            return Err(InterpreterError::InvalidOperand {
-                message: match self {
-                    Self::Shape => "expected a tensor shape sequence or a single dimension",
-                    Self::Indices => "expected a live USize sequence for an index tensor",
-                }.into(),
-            });
-        }
-        if let Some((data, len, encoding)) = state.heap.array_copy_view(value)? {
-            self.check_length(len)?;
-            return (0..len).map(|i| {
-                // SAFETY: the live owner established the encoding and initialized extent.
-                self.element(unsafe { encoding.read(data, i) })
-            }).collect();
-        }
-        let mut elements = List::new();
-        while let Some(element) = list_storage::iteration_element(state, value, elements.len())? {
-            self.check_length(elements.len() + 1)?;
-            elements.push(self.element(element)?);
-        }
-        Ok(elements)
+        let expected = match self {
+            Self::Shape => "expected a tensor shape sequence or a single dimension",
+            Self::Indices => "expected a live USize sequence for an index tensor",
+        };
+        read_tensor_sequence(state, value, expected, |len| self.check_length(len), |element| self.element(element))
     }
+}
+
+/// Read initialized elements of a live slice, fixed array, List or indexed projection.
+pub(super) fn read_tensor_sequence<T>(
+    state: &InterpreterState,
+    value: Value,
+    expected: &str,
+    check_length: impl Fn(usize) -> InterpreterResult<()>,
+    element: impl Fn(Value) -> InterpreterResult<T>,
+) -> InterpreterResult<List<T>> {
+    use super::{list_storage, memory_collections};
+    if let Some(len) = state.heap.projection_len(value)? {
+        check_length(len)?;
+        return (0..len)
+            .map(|index| element(state.heap.read_projected_index(value, index)?))
+            .collect();
+    }
+    if let Some(slice) = value.try_as_fat_ref() {
+        state.heap.readable_slice_access(slice)?;
+        let len = usize::try_from(slice.len()).map_err(|_| InterpreterError::InvalidOperand {
+            message: "tensor sequence length exceeds addressable storage".into(),
+        })?;
+        check_length(len)?;
+        if len != 0 && slice.ptr().is_null() {
+            return Err(InterpreterError::NullPointer);
+        }
+        return (0..len)
+            .map(|index| element(memory_collections::fat_ref_read_element(&slice, index)))
+            .collect();
+    }
+    if !value.is_regular_ptr() || !state.heap.contains(value.as_ptr()) {
+        return Err(InterpreterError::InvalidOperand { message: expected.into() });
+    }
+    if let Some((data, len, encoding)) = state.heap.array_copy_view(value)? {
+        check_length(len)?;
+        return (0..len).map(|index| {
+            // SAFETY: the live owner established the encoding and initialized extent.
+            element(unsafe { encoding.read(data, index) })
+        }).collect();
+    }
+    let mut result = List::new();
+    while let Some(value) = list_storage::iteration_element(state, value, result.len())? {
+        check_length(result.len() + 1)?;
+        result.push(element(value)?);
+    }
+    Ok(result)
+}
+
+pub(super) fn check_tensor_sequence_length<T>(len: usize) -> InterpreterResult<()> {
+    if len > verum_common::layout::MAX_ALLOCATION_SIZE / size_of::<T>() {
+        return Err(InterpreterError::InvalidOperand { message: "tensor sequence exceeds allocation limit".into() });
+    }
+    Ok(())
 }
 
 pub(super) fn extract_shape_from_register(state: &InterpreterState, reg: Reg) -> InterpreterResult<List<usize>> {
@@ -189,52 +211,23 @@ pub(super) fn extract_indices_from_register(state: &InterpreterState, reg: Reg) 
     TensorIntegerSequence::Indices.read(state, reg)
 }
 
-/// Extracts a list of f64 values from a register.
-/// If the register contains an integer, returns a single-element list.
+/// A scalar also represents a one-element numeric operand.
 pub(super) fn extract_f64_list_from_register(
     state: &InterpreterState,
     reg: Reg,
-) -> InterpreterResult<Vec<f64>> {
-    let val = state.get_reg(reg);
-
-    if val.is_int() {
-        return Ok(vec![val.as_i64() as f64]);
-    }
-    if val.is_float() {
-        return Ok(vec![val.as_f64()]);
-    }
-
-    if val.is_ptr() {
-        let ptr = val.as_ptr::<u8>();
-        if ptr.is_null() {
-            return Ok(vec![]);
+) -> InterpreterResult<List<f64>> {
+    let value = super::cbgr_helpers::read_live_reference(state, state.get_reg(reg))?;
+    let numeric = |element: Value| {
+        if element.is_float() {
+            Ok(element.as_f64())
+        } else if element.is_int() {
+            Ok(element.as_i128_raw() as f64)
+        } else {
+            Err(InterpreterError::InvalidOperand { message: "tensor data requires numeric elements".into() })
         }
-        let header = unsafe { &*(ptr as *const crate::interpreter::heap::ObjectHeader) };
-        if header.type_id == TypeId::LIST {
-            let data_ptr =
-                unsafe { ptr.add(crate::interpreter::heap::OBJECT_HEADER_SIZE) as *const Value };
-            let len = unsafe { (*data_ptr).as_i64() } as usize;
-            let backing_ptr = unsafe { (*data_ptr.add(2)).as_ptr::<u8>() };
-            if !backing_ptr.is_null() {
-                let backing_header =
-                    unsafe { &*(backing_ptr as *const crate::interpreter::heap::ObjectHeader) };
-                let elem_ptr = unsafe {
-                    backing_ptr.add(crate::interpreter::heap::OBJECT_HEADER_SIZE) as *const Value
-                };
-                let max_len = len.min(backing_header.size as usize / std::mem::size_of::<Value>());
-                let mut values = Vec::with_capacity(max_len);
-                for i in 0..max_len {
-                    let elem = unsafe { *elem_ptr.add(i) };
-                    if !elem.is_int() {
-                        values.push(elem.as_f64());
-                    } else {
-                        values.push(elem.as_i64() as f64);
-                    }
-                }
-                return Ok(values);
-            }
-        }
+    };
+    if value.is_float() || value.is_int() {
+        return Ok(List::from_iter([numeric(value)?]));
     }
-
-    Ok(vec![])
+    read_tensor_sequence(state, value, "expected a live numeric tensor sequence", check_tensor_sequence_length::<f64>, numeric)
 }

@@ -1685,148 +1685,104 @@ pub fn tensor_reduce(
     axis: Option<usize>,
     op: TensorReduceOp,
 ) -> Option<TensorHandle> {
-    // Full reduction (all elements -> scalar)
-    if axis.is_none() {
-        // Try kernel dispatch for optimized SIMD execution
-        if let Some(result) = super::kernel::dispatch_reduce(src, op, axis) {
+    let rank = usize::from(src.ndim);
+    let shape = src.shape.get(..rank)?;
+    if axis.is_none() && src.numel != 0 && src.is_contiguous() && src.offset == 0 {
+        // The vector kernels consume the underlying buffer starting at offset zero.
+        src.logical_to_physical(src.numel - 1)?;
+        if let Some(result) = super::kernel::dispatch_reduce(src, op, None) {
             return Some(result);
         }
-
-        // Fallback to manual implementation
-        let result_shape: &[usize] = &[];
-        let mut result = TensorHandle::zeros(result_shape, src.dtype)?;
-
-        let src_data = src.data.as_ref()?;
-
-        unsafe {
-            let src_ptr = (*src_data.as_ptr()).as_ptr();
-            let value = match src.dtype {
-                DType::F32 => reduce_f32(src_ptr as *const f32, src.numel, op),
-                DType::F64 => reduce_f64(src_ptr as *const f64, src.numel, op),
-                _ => return None,
-            };
-
-            // Store result as scalar
-            if let Some(data) = &result.data {
-                let out_ptr = (*data.as_ptr()).as_mut_ptr();
-                match result.dtype {
-                    DType::F32 => *(out_ptr as *mut f32) = value as f32,
-                    DType::F64 => *(out_ptr as *mut f64) = value,
-                    _ => {}
-                }
-            }
-            result.numel = 1;
-            result.ndim = 0;
-        }
-
-        return Some(result);
     }
 
-    // Axis-specific reduction
-    let axis = axis.unwrap();
-    if axis >= src.ndim as usize {
+    let predicates = matches!(op, TensorReduceOp::All | TensorReduceOp::Any);
+    if !matches!(src.dtype, DType::F32 | DType::F64) && !(predicates && src.dtype == DType::Bool) {
         return None;
     }
-
-    // Create result shape by removing the axis dimension
-    let mut result_shape = Vec::with_capacity(src.ndim as usize - 1);
-    for i in 0..src.ndim as usize {
-        if i != axis {
-            result_shape.push(src.shape[i]);
-        }
+    let mut output_shape = [0; MAX_DIMS];
+    let (dimensions, extent) = if let Some(axis) = axis {
+        let extent = *shape.get(axis)?;
+        output_shape[..axis].copy_from_slice(&shape[..axis]);
+        output_shape[axis..rank - 1].copy_from_slice(&shape[axis + 1..]);
+        (&output_shape[..rank - 1], extent)
+    } else {
+        (&output_shape[..0], src.numel)
+    };
+    let mut output = TensorHandle::zeros(dimensions, src.dtype)?;
+    if output.numel == 0 {
+        return Some(output);
     }
-
-    let result = TensorHandle::zeros(&result_shape, src.dtype)?;
-    let src_data = src.data.as_ref()?;
-    let axis_size = src.shape[axis];
-
-    unsafe {
-        let src_ptr = (*src_data.as_ptr()).as_ptr();
-        let out_ptr = if let Some(data) = &result.data {
-            (*data.as_ptr()).as_mut_ptr()
-        } else {
+    let inner = match axis {
+        Some(axis) => shape[axis + 1..].iter().copied().try_fold(1usize, usize::checked_mul)?,
+        None => 1,
+    };
+    // Each output coordinate selects one logical line on the original shape.
+    // TensorHandle translates these indices through any offset or signed strides.
+    for index in 0..output.numel {
+        let first = (index / inner).checked_mul(extent)?.checked_mul(inner)?
+            .checked_add(index % inner)?;
+        let value = reduce_tensor_line(src, first, extent, inner, op)?;
+        if !output.set_element_f64(index, value) {
             return None;
-        };
-
-        // Compute strides for indexing
-        let src_strides = &src.strides[..src.ndim as usize];
-        let axis_stride = src_strides[axis];
-
-        // Total output elements
-        let out_numel = result.numel;
-
-        match src.dtype {
-            DType::F32 => {
-                for out_idx in 0..out_numel {
-                    // Convert out_idx to multi-index (skipping axis)
-                    // Use signed arithmetic to support negative strides
-                    let mut src_base_idx = 0isize;
-                    let mut temp = out_idx;
-                    let mut dim_cursor = 0;
-
-                    for i in (0..src.ndim as usize).rev() {
-                        if i == axis {
-                            continue;
-                        }
-                        let out_dim = result_shape[dim_cursor];
-                        let coord = temp % out_dim;
-                        temp /= out_dim;
-                        src_base_idx += (coord as isize) * src_strides[i];
-                        dim_cursor += 1;
-                    }
-
-                    // Reduce along axis
-                    debug_assert!(
-                        src_base_idx >= 0,
-                        "Negative base index indicates invalid view"
-                    );
-                    let value = reduce_axis_f32(
-                        (src_ptr as *const f32).offset(src_base_idx),
-                        axis_size,
-                        axis_stride,
-                        op,
-                    );
-                    *(out_ptr as *mut f32).add(out_idx) = value as f32;
-                }
-            }
-            DType::F64 => {
-                for out_idx in 0..out_numel {
-                    // Convert out_idx to multi-index (skipping axis)
-                    // Use signed arithmetic to support negative strides
-                    let mut src_base_idx = 0isize;
-                    let mut temp = out_idx;
-                    let mut dim_cursor = 0;
-
-                    for i in (0..src.ndim as usize).rev() {
-                        if i == axis {
-                            continue;
-                        }
-                        let out_dim = result_shape[dim_cursor];
-                        let coord = temp % out_dim;
-                        temp /= out_dim;
-                        src_base_idx += (coord as isize) * src_strides[i];
-                        dim_cursor += 1;
-                    }
-
-                    // Reduce along axis
-                    debug_assert!(
-                        src_base_idx >= 0,
-                        "Negative base index indicates invalid view"
-                    );
-                    let value = reduce_axis_f64(
-                        (src_ptr as *const f64).offset(src_base_idx),
-                        axis_size,
-                        axis_stride,
-                        op,
-                    );
-                    *(out_ptr as *mut f64).add(out_idx) = value;
-                }
-            }
-            _ => return None,
         }
     }
+    Some(output)
+}
 
-    Some(result)
+fn reduce_tensor_line(
+    src: &TensorHandle,
+    first: usize,
+    extent: usize,
+    step: usize,
+    op: TensorReduceOp,
+) -> Option<f64> {
+    let values = || (0..extent).map(|i| src.get_element_f64(first.checked_add(i.checked_mul(step)?)?));
+    match op {
+        TensorReduceOp::Sum | TensorReduceOp::Mean => {
+            let sum = values().try_fold(0.0, |sum, value| Some(sum + value?))?;
+            Some(if op == TensorReduceOp::Mean { sum / extent as f64 } else { sum })
+        }
+        TensorReduceOp::Prod => values().try_fold(1.0, |product, value| Some(product * value?)),
+        TensorReduceOp::All | TensorReduceOp::Any => {
+            let all = op == TensorReduceOp::All;
+            for value in values() {
+                if (value? != 0.0) != all {
+                    return Some(if all { 0.0 } else { 1.0 });
+                }
+            }
+            Some(if all { 1.0 } else { 0.0 })
+        }
+        TensorReduceOp::Max | TensorReduceOp::Min | TensorReduceOp::LogSumExp => {
+            if extent == 0 && op == TensorReduceOp::LogSumExp {
+                return Some(f64::NEG_INFINITY);
+            }
+            let mut line = values();
+            let first_value = line.next()??;
+            let peak = line.try_fold(first_value, |best, next| {
+                let value = next?;
+                let replace = if op == TensorReduceOp::Min { value < best } else { value > best };
+                Some(if replace { value } else { best })
+            })?;
+            if op != TensorReduceOp::LogSumExp || peak.is_infinite() {
+                return Some(peak);
+            }
+            let weighted = values().try_fold(0.0, |sum, value| Some(sum + (value? - peak).exp()))?;
+            Some(peak + weighted.ln())
+        }
+        TensorReduceOp::Var | TensorReduceOp::Std => {
+            let mut mean = 0.0;
+            let mut squares = 0.0;
+            for (index, value) in values().enumerate() {
+                let value = value?;
+                let difference = value - mean;
+                mean += difference / (index + 1) as f64;
+                squares += difference * (value - mean);
+            }
+            let variance = squares / extent as f64;
+            Some(if op == TensorReduceOp::Std { variance.sqrt() } else { variance })
+        }
+        TensorReduceOp::Norm => values().try_fold(0.0_f64, |norm, value| Some(norm.hypot(value?))),
+    }
 }
 
 /// Performs reduction operation over multiple axes specified by a bitmask.
@@ -1874,478 +1830,6 @@ pub fn tensor_reduce_axes(
     }
 
     Some(current)
-}
-
-/// Axis-specific F32 reduction with stride.
-///
-/// # Safety
-/// - `src` must point to valid memory with at least `n * stride` elements
-/// - All accessed indices must be within bounds
-/// - Supports negative strides for reverse iteration
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn reduce_axis_f32(src: *const f32, n: usize, stride: isize, op: TensorReduceOp) -> f64 {
-    if n == 0 {
-        return 0.0;
-    }
-
-    match op {
-        TensorReduceOp::Sum => {
-            let mut acc = 0.0f64;
-            for i in 0..n {
-                acc += *src.offset((i as isize) * stride) as f64;
-            }
-            acc
-        }
-        TensorReduceOp::Prod => {
-            let mut acc = 1.0f64;
-            for i in 0..n {
-                acc *= *src.offset((i as isize) * stride) as f64;
-            }
-            acc
-        }
-        TensorReduceOp::Max => {
-            let mut acc = *src as f64;
-            for i in 1..n {
-                let v = *src.offset((i as isize) * stride) as f64;
-                if v > acc {
-                    acc = v;
-                }
-            }
-            acc
-        }
-        TensorReduceOp::Min => {
-            let mut acc = *src as f64;
-            for i in 1..n {
-                let v = *src.offset((i as isize) * stride) as f64;
-                if v < acc {
-                    acc = v;
-                }
-            }
-            acc
-        }
-        TensorReduceOp::Mean => {
-            let mut acc = 0.0f64;
-            for i in 0..n {
-                acc += *src.offset((i as isize) * stride) as f64;
-            }
-            acc / n as f64
-        }
-        TensorReduceOp::All => {
-            for i in 0..n {
-                if *src.offset((i as isize) * stride) == 0.0 {
-                    return 0.0;
-                }
-            }
-            1.0
-        }
-        TensorReduceOp::Any => {
-            for i in 0..n {
-                if *src.offset((i as isize) * stride) != 0.0 {
-                    return 1.0;
-                }
-            }
-            0.0
-        }
-        TensorReduceOp::Std | TensorReduceOp::Var => {
-            // Compute mean first
-            let mut sum = 0.0f64;
-            for i in 0..n {
-                sum += *src.offset((i as isize) * stride) as f64;
-            }
-            let mean = sum / n as f64;
-
-            // Compute variance
-            let mut var_sum = 0.0f64;
-            for i in 0..n {
-                let diff = *src.offset((i as isize) * stride) as f64 - mean;
-                var_sum += diff * diff;
-            }
-            let variance = var_sum / n as f64;
-
-            if matches!(op, TensorReduceOp::Std) {
-                variance.sqrt()
-            } else {
-                variance
-            }
-        }
-        TensorReduceOp::Norm => {
-            let mut sum_sq = 0.0f64;
-            for i in 0..n {
-                let v = *src.offset((i as isize) * stride) as f64;
-                sum_sq += v * v;
-            }
-            sum_sq.sqrt()
-        }
-        TensorReduceOp::LogSumExp => {
-            let mut max_val = *src as f64;
-            for i in 1..n {
-                let v = *src.offset((i as isize) * stride) as f64;
-                if v > max_val {
-                    max_val = v;
-                }
-            }
-            let mut sum_exp = 0.0f64;
-            for i in 0..n {
-                sum_exp += (*src.offset((i as isize) * stride) as f64 - max_val).exp();
-            }
-            max_val + sum_exp.ln()
-        }
-    }
-}
-
-/// Axis-specific F64 reduction with stride.
-///
-/// # Safety
-/// - `src` must point to valid memory with at least `n * stride` elements
-/// - All accessed indices must be within bounds
-/// - Supports negative strides for reverse iteration
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn reduce_axis_f64(src: *const f64, n: usize, stride: isize, op: TensorReduceOp) -> f64 {
-    if n == 0 {
-        return 0.0;
-    }
-
-    match op {
-        TensorReduceOp::Sum => {
-            let mut acc = 0.0f64;
-            for i in 0..n {
-                acc += *src.offset((i as isize) * stride);
-            }
-            acc
-        }
-        TensorReduceOp::Prod => {
-            let mut acc = 1.0f64;
-            for i in 0..n {
-                acc *= *src.offset((i as isize) * stride);
-            }
-            acc
-        }
-        TensorReduceOp::Max => {
-            let mut acc = *src;
-            for i in 1..n {
-                let v = *src.offset((i as isize) * stride);
-                if v > acc {
-                    acc = v;
-                }
-            }
-            acc
-        }
-        TensorReduceOp::Min => {
-            let mut acc = *src;
-            for i in 1..n {
-                let v = *src.offset((i as isize) * stride);
-                if v < acc {
-                    acc = v;
-                }
-            }
-            acc
-        }
-        TensorReduceOp::Mean => {
-            let mut acc = 0.0f64;
-            for i in 0..n {
-                acc += *src.offset((i as isize) * stride);
-            }
-            acc / n as f64
-        }
-        TensorReduceOp::All => {
-            for i in 0..n {
-                if *src.offset((i as isize) * stride) == 0.0 {
-                    return 0.0;
-                }
-            }
-            1.0
-        }
-        TensorReduceOp::Any => {
-            for i in 0..n {
-                if *src.offset((i as isize) * stride) != 0.0 {
-                    return 1.0;
-                }
-            }
-            0.0
-        }
-        TensorReduceOp::Std | TensorReduceOp::Var => {
-            // Compute mean first
-            let mut sum = 0.0f64;
-            for i in 0..n {
-                sum += *src.offset((i as isize) * stride);
-            }
-            let mean = sum / n as f64;
-
-            // Compute variance
-            let mut var_sum = 0.0f64;
-            for i in 0..n {
-                let diff = *src.offset((i as isize) * stride) - mean;
-                var_sum += diff * diff;
-            }
-            let variance = var_sum / n as f64;
-
-            if matches!(op, TensorReduceOp::Std) {
-                variance.sqrt()
-            } else {
-                variance
-            }
-        }
-        TensorReduceOp::Norm => {
-            let mut sum_sq = 0.0f64;
-            for i in 0..n {
-                let v = *src.offset((i as isize) * stride);
-                sum_sq += v * v;
-            }
-            sum_sq.sqrt()
-        }
-        TensorReduceOp::LogSumExp => {
-            let mut max_val = *src;
-            for i in 1..n {
-                let v = *src.offset((i as isize) * stride);
-                if v > max_val {
-                    max_val = v;
-                }
-            }
-            let mut sum_exp = 0.0f64;
-            for i in 0..n {
-                sum_exp += (*src.offset((i as isize) * stride) - max_val).exp();
-            }
-            max_val + sum_exp.ln()
-        }
-    }
-}
-
-/// F32 reduction.
-unsafe fn reduce_f32(src: *const f32, n: usize, op: TensorReduceOp) -> f64 {
-    if n == 0 {
-        return 0.0;
-    }
-
-    match op {
-        TensorReduceOp::Sum => {
-            let mut acc = 0.0f64;
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                acc += unsafe { *src.add(i) } as f64;
-            }
-            acc
-        }
-        TensorReduceOp::Prod => {
-            let mut acc = 1.0f64;
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                acc *= unsafe { *src.add(i) } as f64;
-            }
-            acc
-        }
-        TensorReduceOp::Max => {
-            // SAFETY: n > 0 checked above
-            let mut acc = unsafe { *src } as f64;
-            for i in 1..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                acc = acc.max(unsafe { *src.add(i) } as f64);
-            }
-            acc
-        }
-        TensorReduceOp::Min => {
-            // SAFETY: n > 0 checked above
-            let mut acc = unsafe { *src } as f64;
-            for i in 1..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                acc = acc.min(unsafe { *src.add(i) } as f64);
-            }
-            acc
-        }
-        TensorReduceOp::Mean => {
-            // SAFETY: Recursive call with same safety guarantees
-            let sum = unsafe { reduce_f32(src, n, TensorReduceOp::Sum) };
-            sum / n as f64
-        }
-        TensorReduceOp::All => {
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                if unsafe { *src.add(i) } == 0.0 {
-                    return 0.0;
-                }
-            }
-            1.0
-        }
-        TensorReduceOp::Any => {
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                if unsafe { *src.add(i) } != 0.0 {
-                    return 1.0;
-                }
-            }
-            0.0
-        }
-        TensorReduceOp::Std | TensorReduceOp::Var => {
-            // Compute mean first (two-pass algorithm for numerical stability)
-            let mut sum = 0.0f64;
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                sum += unsafe { *src.add(i) } as f64;
-            }
-            let mean = sum / n as f64;
-
-            // Compute variance: E[(X - mean)^2]
-            let mut var_sum = 0.0f64;
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                let diff = unsafe { *src.add(i) } as f64 - mean;
-                var_sum += diff * diff;
-            }
-            let variance = var_sum / n as f64;
-
-            if matches!(op, TensorReduceOp::Std) {
-                variance.sqrt()
-            } else {
-                variance
-            }
-        }
-        TensorReduceOp::Norm => {
-            // L2 norm: sqrt(sum(x^2))
-            let mut sum_sq = 0.0f64;
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                let v = unsafe { *src.add(i) } as f64;
-                sum_sq += v * v;
-            }
-            sum_sq.sqrt()
-        }
-        TensorReduceOp::LogSumExp => {
-            // Numerically stable log-sum-exp: max + log(sum(exp(x - max)))
-            // SAFETY: n > 0 checked above
-            let mut max_val = unsafe { *src } as f64;
-            for i in 1..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                let v = unsafe { *src.add(i) } as f64;
-                if v > max_val {
-                    max_val = v;
-                }
-            }
-            let mut sum_exp = 0.0f64;
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                sum_exp += (unsafe { *src.add(i) } as f64 - max_val).exp();
-            }
-            max_val + sum_exp.ln()
-        }
-    }
-}
-
-/// F64 reduction.
-unsafe fn reduce_f64(src: *const f64, n: usize, op: TensorReduceOp) -> f64 {
-    if n == 0 {
-        return 0.0;
-    }
-
-    match op {
-        TensorReduceOp::Sum => {
-            let mut acc = 0.0;
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                acc += unsafe { *src.add(i) };
-            }
-            acc
-        }
-        TensorReduceOp::Prod => {
-            let mut acc = 1.0;
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                acc *= unsafe { *src.add(i) };
-            }
-            acc
-        }
-        TensorReduceOp::Max => {
-            // SAFETY: n > 0 checked above
-            let mut acc = unsafe { *src };
-            for i in 1..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                acc = acc.max(unsafe { *src.add(i) });
-            }
-            acc
-        }
-        TensorReduceOp::Min => {
-            // SAFETY: n > 0 checked above
-            let mut acc = unsafe { *src };
-            for i in 1..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                acc = acc.min(unsafe { *src.add(i) });
-            }
-            acc
-        }
-        TensorReduceOp::Mean => {
-            // SAFETY: Recursive call with same safety guarantees
-            let sum = unsafe { reduce_f64(src, n, TensorReduceOp::Sum) };
-            sum / n as f64
-        }
-        TensorReduceOp::All => {
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                if unsafe { *src.add(i) } == 0.0 {
-                    return 0.0;
-                }
-            }
-            1.0
-        }
-        TensorReduceOp::Any => {
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                if unsafe { *src.add(i) } != 0.0 {
-                    return 1.0;
-                }
-            }
-            0.0
-        }
-        TensorReduceOp::Std | TensorReduceOp::Var => {
-            // Compute mean first (two-pass algorithm for numerical stability)
-            let mut sum = 0.0f64;
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                sum += unsafe { *src.add(i) };
-            }
-            let mean = sum / n as f64;
-
-            // Compute variance: E[(X - mean)^2]
-            let mut var_sum = 0.0f64;
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                let diff = unsafe { *src.add(i) } - mean;
-                var_sum += diff * diff;
-            }
-            let variance = var_sum / n as f64;
-
-            if matches!(op, TensorReduceOp::Std) {
-                variance.sqrt()
-            } else {
-                variance
-            }
-        }
-        TensorReduceOp::Norm => {
-            // L2 norm: sqrt(sum(x^2))
-            let mut sum_sq = 0.0f64;
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                let v = unsafe { *src.add(i) };
-                sum_sq += v * v;
-            }
-            sum_sq.sqrt()
-        }
-        TensorReduceOp::LogSumExp => {
-            // Numerically stable log-sum-exp: max + log(sum(exp(x - max)))
-            // SAFETY: n > 0 checked above
-            let mut max_val = unsafe { *src };
-            for i in 1..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                let v = unsafe { *src.add(i) };
-                if v > max_val {
-                    max_val = v;
-                }
-            }
-            let mut sum_exp = 0.0f64;
-            for i in 0..n {
-                // SAFETY: Caller ensures src points to valid memory of n elements
-                sum_exp += (unsafe { *src.add(i) } - max_val).exp();
-            }
-            max_val + sum_exp.ln()
-        }
-    }
 }
 
 /// Matrix multiplication (2D tensors).
@@ -2940,81 +2424,13 @@ pub fn tensor_squeeze(src: &TensorHandle, dim: Option<usize>) -> Option<TensorHa
 
 /// Creates a tensor from a flat slice of values.
 pub fn tensor_from_slice(data: &[f64], shape: &[usize], dtype: DType) -> Option<TensorHandle> {
-    let expected_numel: usize = shape.iter().product();
-    if data.len() != expected_numel {
+    if row_major_layout(shape, &mut [0; MAX_DIMS])? != data.len() {
         return None;
     }
-
-    let result = TensorHandle::zeros(shape, dtype)?;
-    let dst_data = result.data.as_ref()?;
-
-    // SAFETY: dst_ptr is valid for expected_numel elements
-    unsafe {
-        let dst_ptr = (*dst_data.as_ptr()).as_mut_ptr();
-        match dtype {
-            DType::F32 => {
-                let d = dst_ptr as *mut f32;
-                for (i, &val) in data.iter().enumerate() {
-                    *d.add(i) = val as f32;
-                }
-            }
-            DType::F64 => {
-                let d = dst_ptr as *mut f64;
-                for (i, &val) in data.iter().enumerate() {
-                    *d.add(i) = val;
-                }
-            }
-            DType::I32 => {
-                let d = dst_ptr as *mut i32;
-                for (i, &val) in data.iter().enumerate() {
-                    *d.add(i) = val as i32;
-                }
-            }
-            DType::I64 => {
-                let d = dst_ptr as *mut i64;
-                for (i, &val) in data.iter().enumerate() {
-                    *d.add(i) = val as i64;
-                }
-            }
-            DType::U8 => {
-                for (i, &val) in data.iter().enumerate() {
-                    *dst_ptr.add(i) = val as u8;
-                }
-            }
-            DType::U16 => {
-                let d = dst_ptr as *mut u16;
-                for (i, &val) in data.iter().enumerate() {
-                    *d.add(i) = val as u16;
-                }
-            }
-            DType::U32 => {
-                let d = dst_ptr as *mut u32;
-                for (i, &val) in data.iter().enumerate() {
-                    *d.add(i) = val as u32;
-                }
-            }
-            DType::U64 => {
-                let d = dst_ptr as *mut u64;
-                for (i, &val) in data.iter().enumerate() {
-                    *d.add(i) = val as u64;
-                }
-            }
-            DType::I8 => {
-                let d = dst_ptr as *mut i8;
-                for (i, &val) in data.iter().enumerate() {
-                    *d.add(i) = val as i8;
-                }
-            }
-            DType::I16 => {
-                let d = dst_ptr as *mut i16;
-                for (i, &val) in data.iter().enumerate() {
-                    *d.add(i) = val as i16;
-                }
-            }
-            _ => return None,
-        }
+    let mut result = TensorHandle::zeros(shape, dtype)?;
+    for (index, &value) in data.iter().enumerate() {
+        if !result.set_element_f64(index, value) { return None; }
     }
-
     Some(result)
 }
 
@@ -3469,75 +2885,20 @@ pub fn tensor_cast(src: &TensorHandle, dst_dtype: DType) -> Option<TensorHandle>
         return tensor_clone(src);
     }
 
-    let result = TensorHandle::zeros(&src.shape[..src.ndim as usize], dst_dtype)?;
-
-    let src_data = src.data.as_ref()?;
-    let dst_data = result.data.as_ref()?;
-
-    // SAFETY: all pointers are valid
-    unsafe {
-        let src_ptr = (*src_data.as_ptr()).as_ptr();
-        let dst_ptr = (*dst_data.as_ptr()).as_mut_ptr();
-
-        // Type conversion matrix
-        match (src.dtype, dst_dtype) {
-            (DType::F32, DType::F64) => {
-                let s = src_ptr as *const f32;
-                let d = dst_ptr as *mut f64;
-                for i in 0..result.numel {
-                    *d.add(i) = *s.add(i) as f64;
-                }
-            }
-            (DType::F64, DType::F32) => {
-                let s = src_ptr as *const f64;
-                let d = dst_ptr as *mut f32;
-                for i in 0..result.numel {
-                    *d.add(i) = *s.add(i) as f32;
-                }
-            }
-            (DType::I32, DType::F32) => {
-                let s = src_ptr as *const i32;
-                let d = dst_ptr as *mut f32;
-                for i in 0..result.numel {
-                    *d.add(i) = *s.add(i) as f32;
-                }
-            }
-            (DType::I32, DType::F64) => {
-                let s = src_ptr as *const i32;
-                let d = dst_ptr as *mut f64;
-                for i in 0..result.numel {
-                    *d.add(i) = *s.add(i) as f64;
-                }
-            }
-            (DType::F32, DType::I32) => {
-                let s = src_ptr as *const f32;
-                let d = dst_ptr as *mut i32;
-                for i in 0..result.numel {
-                    *d.add(i) = *s.add(i) as i32;
-                }
-            }
-            (DType::F64, DType::I32) => {
-                let s = src_ptr as *const f64;
-                let d = dst_ptr as *mut i32;
-                for i in 0..result.numel {
-                    *d.add(i) = *s.add(i) as i32;
-                }
-            }
-            (DType::I64, DType::F64) => {
-                let s = src_ptr as *const i64;
-                let d = dst_ptr as *mut f64;
-                for i in 0..result.numel {
-                    *d.add(i) = *s.add(i) as f64;
-                }
-            }
-            (DType::F64, DType::I64) => {
-                let s = src_ptr as *const f64;
-                let d = dst_ptr as *mut i64;
-                for i in 0..result.numel {
-                    *d.add(i) = *s.add(i) as i64;
-                }
-            }
-            _ => return None, // Unsupported cast
+    let supported = matches!(
+        (src.dtype, dst_dtype),
+        (DType::F32, DType::F64 | DType::I32)
+            | (DType::F64, DType::F32 | DType::I32 | DType::I64)
+            | (DType::I32 | DType::Bool, DType::F32 | DType::F64)
+            | (DType::I64 | DType::U64, DType::F64)
+    );
+    if !supported {
+        return None;
+    }
+    let mut result = TensorHandle::zeros(src.shape.get(..usize::from(src.ndim))?, dst_dtype)?;
+    for index in 0..result.numel {
+        if !result.set_element_f64(index, src.get_element_f64(index)?) {
+            return None;
         }
     }
 
@@ -4801,6 +4162,13 @@ pub fn tensor_cmp(a: &TensorHandle, b: &TensorHandle, op: CompareOp) -> Option<T
 
     let result = TensorHandle::zeros(&out_shape, DType::Bool)?;
 
+    if a.dtype != b.dtype || !matches!(a.dtype, DType::F32 | DType::F64 | DType::I32 | DType::I64) {
+        return None;
+    }
+    if result.numel == 0 {
+        return Some(result);
+    }
+
     let a_data = a.data.as_ref()?;
     let b_data = b.data.as_ref()?;
     let dst_data = result.data.as_ref()?;
@@ -4814,8 +4182,8 @@ pub fn tensor_cmp(a: &TensorHandle, b: &TensorHandle, op: CompareOp) -> Option<T
             let dst_ptr = (*dst_data.as_ptr()).as_mut_ptr();
 
             for i in 0..out_numel {
-                let a_idx = broadcast_index(i, &out_shape, a_shape);
-                let b_idx = broadcast_index(i, &out_shape, b_shape);
+                let a_idx = a.logical_to_physical(broadcast_index(i, &out_shape, a_shape))?;
+                let b_idx = b.logical_to_physical(broadcast_index(i, &out_shape, b_shape))?;
                 let av = *a_ptr.add(a_idx);
                 let bv = *b_ptr.add(b_idx);
 
@@ -4836,8 +4204,8 @@ pub fn tensor_cmp(a: &TensorHandle, b: &TensorHandle, op: CompareOp) -> Option<T
             let dst_ptr = (*dst_data.as_ptr()).as_mut_ptr();
 
             for i in 0..out_numel {
-                let a_idx = broadcast_index(i, &out_shape, a_shape);
-                let b_idx = broadcast_index(i, &out_shape, b_shape);
+                let a_idx = a.logical_to_physical(broadcast_index(i, &out_shape, a_shape))?;
+                let b_idx = b.logical_to_physical(broadcast_index(i, &out_shape, b_shape))?;
                 let av = *a_ptr.add(a_idx);
                 let bv = *b_ptr.add(b_idx);
 
@@ -4858,8 +4226,8 @@ pub fn tensor_cmp(a: &TensorHandle, b: &TensorHandle, op: CompareOp) -> Option<T
             let dst_ptr = (*dst_data.as_ptr()).as_mut_ptr();
 
             for i in 0..out_numel {
-                let a_idx = broadcast_index(i, &out_shape, a_shape);
-                let b_idx = broadcast_index(i, &out_shape, b_shape);
+                let a_idx = a.logical_to_physical(broadcast_index(i, &out_shape, a_shape))?;
+                let b_idx = b.logical_to_physical(broadcast_index(i, &out_shape, b_shape))?;
                 let av = *a_ptr.add(a_idx);
                 let bv = *b_ptr.add(b_idx);
 
@@ -4880,8 +4248,8 @@ pub fn tensor_cmp(a: &TensorHandle, b: &TensorHandle, op: CompareOp) -> Option<T
             let dst_ptr = (*dst_data.as_ptr()).as_mut_ptr();
 
             for i in 0..out_numel {
-                let a_idx = broadcast_index(i, &out_shape, a_shape);
-                let b_idx = broadcast_index(i, &out_shape, b_shape);
+                let a_idx = a.logical_to_physical(broadcast_index(i, &out_shape, a_shape))?;
+                let b_idx = b.logical_to_physical(broadcast_index(i, &out_shape, b_shape))?;
                 let av = *a_ptr.add(a_idx);
                 let bv = *b_ptr.add(b_idx);
 

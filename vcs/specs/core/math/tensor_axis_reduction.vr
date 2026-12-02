@@ -1,0 +1,48 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, reduction
+
+module public_tensor_reductions;
+mount core.math.gpu.{CPUDevice, ComputeDevice};
+mount core.math.simple.{max, mean, mean_dim, min, sum, sum_dim};
+mount core.math.tensor.{DynTensor, all, all_axis, any, any_axis, arange, from_list, full, ge, sum_keepdim};
+
+fn probe_axes() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let flat: DynTensor<Float> = arange<Float>(0.0, 24.0, 1.0);
+    let grid: DynTensor<Float> = flat.reshape(&[2, 3, 4]);
+    let first: DynTensor<Float> = sum_dim(&grid, 0);
+    let middle: DynTensor<Float> = sum_dim(&grid, 1);
+    let last: DynTensor<Float> = sum_dim(&grid, -1);
+    let middle_mean: DynTensor<Float> = mean_dim(&grid, -2);
+    let retained: DynTensor<Float> = sum_keepdim(&grid, 1);
+    if sum(&grid) == 276.0 && mean(&grid) == 11.5 && min(&grid) == 0.0 && max(&grid) == 23.0
+        && first.dim(0) == 3 && first.dim(1) == 4 && first.get(&[0, 0]) == 12.0
+        && first.get(&[2, 3]) == 34.0 && middle.dim(0) == 2 && middle.dim(1) == 4
+        && middle.get(&[1, 2]) == 54.0 && middle_mean.get(&[1, 2]) == 18.0
+        && last.dim(0) == 2 && last.dim(1) == 3 && last.get(&[1, 2]) == 86.0
+        && retained.dim(0) == 2 && retained.dim(1) == 1 && retained.dim(2) == 4
+        && retained.get(&[1, 0, 2]) == 54.0 { 1 } else { 0 }
+}
+
+fn probe_predicates() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let samples: [Float; 6] = [1.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let a: DynTensor<Float> = from_list<Float>(&samples[..], &[2, 3]);
+    let limit: DynTensor<Float> = full<Float>(&[], 0.5);
+    let mask: DynTensor<Bool> = ge(&a, &limit);
+    let columns: DynTensor<Bool> = all_axis(&mask, 0);
+    let rows: DynTensor<Bool> = any_axis(&mask, -1);
+    let values: DynTensor<Float> = columns.cast<Float>();
+    let empty: DynTensor<Float> = full<Float>(&[2, 0], 2.0);
+    let empty_mask: DynTensor<Bool> = ge(&empty, &limit);
+    let every: DynTensor<Bool> = all_axis(&empty_mask, 1);
+    let some: DynTensor<Bool> = any_axis(&empty_mask, 1);
+    if any(&mask) && !all(&mask) && all(&rows) && values.dim(0) == 3
+        && values.get(&[0]) == 1.0 && values.get(&[1]) == 0.0 && values.get(&[2]) == 1.0
+        && every.dim(0) == 2 && all(&every) && !any(&some) && all(&empty_mask) && !any(&empty_mask) { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_axes() == 1 && probe_predicates() == 1 { 0 } else { 1 } }

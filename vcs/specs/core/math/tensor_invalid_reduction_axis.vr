@@ -1,0 +1,24 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: tensor axis out of bounds
+// @tags: math, tensor, axis, bounds
+
+module public_invalid_reduction_axis;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.simple.sum_dim;
+mount core.math.tensor.{DynTensor, full};
+
+fn probe_high() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let matrix: DynTensor<Float> = full<Float>(&[2, 3], 1.0);
+    sum_dim(&matrix, 2).rank() as Int
+}
+
+fn probe_low() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let matrix: DynTensor<Float> = full<Float>(&[2, 3], 1.0);
+    sum_dim(&matrix, -3).rank() as Int
+}
+
+fn main() -> Int { probe_high() }

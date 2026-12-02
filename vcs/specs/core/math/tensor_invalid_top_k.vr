@@ -1,0 +1,19 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: top_k_accuracy requires 1 <= k <= classes
+// @tags: math, tensor, classification, bounds
+
+module public_invalid_classes;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, argmax_axis, from_list, top_k_accuracy};
+fn probe_guard() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let samples: [Float; 3] = [1.0, 2.0, 3.0];
+    let scores: DynTensor<Float> = from_list<Float>(&samples[..], &[1, 3]);
+    let enc: [Float; 3] = [0.0, 1.0, 0.0];
+    let target: DynTensor<Float> = from_list<Float>(&enc[..], &[1, 3]);
+    let indices: DynTensor<USize> = argmax_axis(&target, 1);
+    top_k_accuracy(&scores, &indices, 4) as Int
+}
+fn main() -> Int { probe_guard() }
