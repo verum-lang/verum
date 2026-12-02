@@ -1,0 +1,134 @@
+module shell_job_client;
+mount core.shell.jobs.{background, fail_fast, fanout, parallel_bounded};
+mount core.shell.exec.sh_check;
+mount core.shell.result.ShellError;
+mount core.async.executor.AsyncRuntime;
+mount core.async.future.Future;
+mount core.async.nursery.NurseryErrorBehavior;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, noop_waker};
+mount core.sync.Send;
+mount core.time.instant.Instant;
+
+type JobCase is Bounded | Window | Failure | Nursery;
+implement Send for JobCase {}
+
+implement Future for JobCase {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        Poll.Ready(match self {
+            Bounded => run_bounded(),
+            Window => run_window(),
+            Failure => run_failure(),
+            Nursery => run_nursery(),
+        })
+    }
+}
+
+fn on_runtime(sample: JobCase) -> Int {
+    let runtime = AsyncRuntime.new();
+    let mut task = runtime.spawn(sample);
+    runtime.run_until_idle();
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    match task.poll(&mut cx) {
+        Poll.Ready(Result.Ok(value)) => value,
+        _ => 99,
+    }
+}
+
+fn run_bounded() -> Int {
+    async {
+        let mut rows = parallel_bounded(["/bin/sleep 0.035; printf first", "printf second", "exit 17"], 2).await;
+        if rows.len() != 3 { return 11; }
+        let first = rows.remove(0).unwrap();
+        let second = rows.remove(0).unwrap();
+        let third = rows.remove(0).unwrap();
+        if first.stdout() != "first" || second.stdout() != "second" || third.code() != 17 { return 12; }
+        let empty = parallel_bounded([], 0).await;
+        if !empty.is_empty() { return 13; }
+        let job = background("printf direct; exit 23");
+        if job.command() != "printf direct; exit 23" { return 14; }
+        let direct = job.wait().await.unwrap();
+        if direct.stdout() == "direct" && direct.code() == 23 { 73 } else { 15 }
+    }
+}
+
+// The first two commands must overlap. The third can start only after the first exits.
+fn run_window() -> Int {
+    async {
+        let created = sh_check(&"/usr/bin/mktemp -d /tmp/verum-jobs.XXXXXX").await.unwrap();
+        let directory = created.stdout().trim();
+        if !created.success() || directory.is_empty() { return 21; }
+        let first = f"cd '{directory}' || exit 1; : > one; i=0; while test ! -f two && test $i -lt 200; do /bin/sleep 0.01; i=$((i+1)); done; test -f two || exit 51; /bin/sleep 0.15; rm one";
+        let second = f"cd '{directory}' || exit 1; : > two; i=0; while test ! -f three && test $i -lt 200; do /bin/sleep 0.01; i=$((i+1)); done; test -f three || exit 52";
+        let third = f"cd '{directory}' || exit 1; i=0; while test ! -f two && test $i -lt 200; do /bin/sleep 0.01; i=$((i+1)); done; : > three; test ! -f one || exit 53";
+        let mut outcomes = parallel_bounded([first, second, third], 2).await;
+        let clean = f"cd '{directory}' && rm -f one two three && rmdir '{directory}'";
+        if !sh_check(&clean).await.unwrap().success() || outcomes.len() != 3 { return 22; }
+        for result in outcomes.into_iter() {
+            if !result.unwrap().success() { return 23; }
+        }
+        73
+    }
+}
+
+fn run_failure() -> Int {
+    async {
+        let empty = fail_fast([]).await;
+        if !empty.unwrap().is_empty() { return 31; }
+        let mut ok = fail_fast(["/bin/sleep 0.025; printf first", "printf second"]).await.unwrap();
+        if ok.len() != 2 || ok.remove(0).stdout() != "first" || ok.remove(0).stdout() != "second" { return 32; }
+        let created = sh_check(&"/usr/bin/mktemp -d /tmp/verum-jobs.XXXXXX").await.unwrap();
+        let directory = created.stdout().trim();
+        if !created.success() || directory.is_empty() { return 33; }
+        let sleeper = f"printf '%s' $$ > '{directory}/pid'; exec /bin/sleep 8";
+        let failure = f"while test ! -s '{directory}/pid'; do /bin/sleep 0.01; done; printf job-broke >&2; exit 23";
+        let started = Instant.now();
+        let observed = match fail_fast([sleeper, failure]).await {
+            Result.Err(ShellError.NonZeroExit { status, stderr, .. }) => status.code() == 23 && stderr == "job-broke",
+            _ => false,
+        };
+        let duration = started.elapsed().as_millis();
+        let check = f"test -s '{directory}/pid' || exit 81; read -r p < '{directory}/pid'; if kill -0 \"$p\" 2>/dev/null; then exit 82; fi; rm '{directory}/pid' && rmdir '{directory}'";
+        let reaped = sh_check(&check).await.unwrap();
+        if observed && duration < 6500 && reaped.success() { 73 } else { 34 }
+    }
+}
+
+fn run_nursery() -> Int {
+    async {
+        let cmds: List<Text> = ["/bin/sleep 0.03; printf first", "printf failure >&2; exit 29", "printf last"];
+        let mut outcomes = fanout(cmds, NurseryErrorBehavior.WaitAll).await.unwrap();
+        if outcomes.len() != 3 { return 41; }
+        if outcomes.remove(0).unwrap().stdout() != "first" { return 42; }
+        let rejected = match outcomes.remove(0) {
+            Result.Err(ShellError.NonZeroExit { status, stderr, .. }) => status.code() == 29 && stderr == "failure",
+            _ => false,
+        };
+        if !rejected || outcomes.remove(0).unwrap().stdout() != "last" { return 43; }
+        let empty = fanout([], NurseryErrorBehavior.CancelAll).await;
+        if empty.unwrap().is_empty() { 73 } else { 44 }
+    }
+}
+
+fn probe_parallel_bounded() -> Int { on_runtime(JobCase.Bounded) }
+fn probe_window() -> Int { on_runtime(JobCase.Window) }
+fn probe_fail_fast() -> Int { on_runtime(JobCase.Failure) }
+fn probe_fanout() -> Int { on_runtime(JobCase.Nursery) }
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn test_parallel_jobs_keep_input_order_and_raw_status() { assert_eq(probe_parallel_bounded(), 73); }
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn test_later_failure_cancels_and_reaps_an_earlier_child() { assert_eq(probe_fail_fast(), 73); }
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn test_nursery_reports_each_commands_output_and_error() { assert_eq(probe_fanout(), 73); }
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn test_two_children_overlap_and_the_third_waits_for_capacity() { assert_eq(probe_window(), 73); }

@@ -33,8 +33,11 @@
 module core.shell.jobs;
 
 mount core.{List, Text};
+mount core.collections.deque.Deque;
 mount core.base.{Maybe, Result};
-mount core.base.protocols.{Display, Debug, Clone};
+mount core.base.protocols.{Clone, Describable};
+mount core.sync.{Mutex, Send};
+mount core.base.memory.Shared;
 mount core.async.task.{JoinHandle, JoinError};
 mount core.async.future.Future;
 mount core.async.poll.Poll;
@@ -42,7 +45,7 @@ mount core.async.waker.Context;
 mount core.async.cancellation.CancellationTokenSource;
 mount core.async.nursery.{TaskHandle, Nursery, NurseryOptions, NurseryErrorBehavior};
 mount core.time.duration.{Duration};
-mount core.shell.exec.{JobCancellation, background_process, sh_check};
+mount core.shell.exec.{JobCancellation, ProcessFuture, background_process, checked_process};
 mount core.shell.result.{ShellResult, ShellError};
 
 // =============================================================================
@@ -169,17 +172,17 @@ public async fn parallel_bounded(cmds: List<Text>, max_in_flight: Int)
         return parallel(cmds).await;
     }
     let mut out: List<Result<ShellResult, ShellError>> = [];
-    let mut buffer: List<JobHandle> = [];
-    for command in cmds.into_iter() {
-        buffer.push(background(command));
-        if buffer.len() as Int >= max_in_flight {
-            // Drain one slot before queuing more
-            let head = buffer.remove(0);
-            out.push(head.wait().await);
+    let mut buffer: Deque<JobHandle> = Deque.new();
+    let mut commands = cmds.into_iter();
+    loop {
+        if let Maybe.Some(command) = commands.next() {
+            buffer.push_back(background(command));
+            if buffer.len() < max_in_flight { continue; }
         }
-    }
-    for job in buffer.into_iter() {
-        out.push(job.wait().await);
+        match buffer.pop_front() {
+            Maybe.Some(head) => out.push(head.wait().await),
+            Maybe.None => break,
+        }
     }
     out
 }
@@ -187,6 +190,56 @@ public async fn parallel_bounded(cmds: List<Text>, max_in_flight: Int)
 // =============================================================================
 // fail_fast / fanout — abort sibling tasks on first failure
 // =============================================================================
+
+fn checked_outcome(outcome: Result<ShellResult, ShellError>) -> Result<ShellResult, ShellError> {
+    match outcome {
+        Result.Ok(result) => result.ok(),
+        Result.Err(error) => Result.Err(error),
+    }
+}
+
+// Publish the original process error before cancellation reaches its peers.
+type JobGroup is { cancel: JobCancellation, first: Shared<Mutex<Maybe<ShellError>>> };
+
+implement JobGroup {
+    fn new() -> JobGroup {
+        JobGroup { cancel: JobCancellation.new(), first: Shared.new(Mutex.new(Maybe.None)) }
+    }
+
+    fn record_failure(&self, error: ShellError) {
+        let mut first = self.first.get().lock_recover();
+        if (*first).is_none() {
+            *first = Maybe.Some(error);
+            self.cancel.cancel();
+        }
+    }
+
+    fn start(&self, command: Text) -> JobWait {
+        let process = background_process(command.clone(), self.cancel.clone(), Duration.from_millis(5000));
+        let group = JobGroup { cancel: self.cancel.clone(), first: self.first.clone() };
+        let task = core.async.task.spawn(GroupProcess { process, group });
+        JobWait { task, command }
+    }
+}
+
+type GroupProcess is { process: ProcessFuture<JobCancellation>, group: JobGroup };
+// The child owns its process handles. Only the atomic stop flag and locked error cross workers.
+implement Send for GroupProcess {}
+implement Future for GroupProcess {
+    type Output = Result<ShellResult, ShellError>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<ShellResult, ShellError>> {
+        match self.process.poll(cx) {
+            Poll.Pending => Poll.Pending,
+            Poll.Ready(outcome) => match checked_outcome(outcome) {
+                Result.Ok(result) => Poll.Ready(Result.Ok(result)),
+                Result.Err(error) => {
+                    self.group.record_failure(error.clone());
+                    Poll.Ready(Result.Err(error))
+                },
+            },
+        }
+    }
+}
 
 /// Runs commands in parallel; on the first failure, cancels the remaining
 /// jobs (SIGTERM → grace → SIGKILL). Returns:
@@ -196,37 +249,32 @@ public async fn fail_fast(cmds: List<Text>)
     -> Result<List<ShellResult>, ShellError>
 
 {
-    let mut jobs: List<JobHandle> = [];
-    for command in cmds.into_iter() { jobs.push(background(command)); }
-    // Watch every job; on first error, cancel the rest.
-    let mut results: List<Result<ShellResult, ShellError>> = [];
-    for j in jobs.iter() { results.push(Result.Ok(ShellResult.from_error(
-        ShellError.SpawnFailed { command: j.command().clone(), reason: "pending" }
-    ))); }
-    let mut error: Maybe<ShellError> = Maybe.None;
-    for (i, job) in jobs.into_iter().enumerate() {
-        match job.wait().await {
-            Result.Ok(r)  => { results[i] = Result.Ok(r); },
-            Result.Err(e) => {
-                if error.is_none() { error = Maybe.Some(e.clone()); }
-                results[i] = Result.Err(e);
-            }
+    let group = JobGroup.new();
+    let mut jobs: Deque<JobWait> = Deque.new();
+    let mut commands = cmds.into_iter();
+    let mut out: List<ShellResult> = [];
+    loop {
+        if let Maybe.Some(command) = commands.next() {
+            jobs.push_back(group.start(command));
+            continue;
+        }
+        let job = match jobs.pop_front() {
+            Maybe.Some(job) => job,
+            Maybe.None => break,
+        };
+        match job.await {
+            Result.Ok(result) => out.push(result),
+            Result.Err(error) => group.record_failure(error),
         }
     }
-    match error {
-        Maybe.Some(e) => Result.Err(e),
-        Maybe.None    => {
-            let mut ok: List<ShellResult> = [];
-            for r in results.into_iter() {
-                match r { Result.Ok(v) => ok.push(v), Result.Err(_) => {} }
-            }
-            Result.Ok(ok)
-        }
+    match group.first.get().replace_recover(Maybe.None) {
+        Maybe.Some(error) => Result.Err(error),
+        Maybe.None => Result.Ok(out),
     }
 }
 
 /// Convenience: spawn N commands in a structured nursery. The nursery
-/// handles error propagation per `policy` (CancelAll / WaitAll / FailFast).
+/// handles task failures according to `policy`. Nonzero command exits remain individual errors in input order.
 /// All spawned children are guaranteed to be waited-for or cancelled
 /// before this function returns.
 public async fn fanout(
@@ -236,26 +284,33 @@ public async fn fanout(
 
 {
     let mut nursery = Nursery.with_options(NurseryOptions.default().with_error_behavior(policy));
-    let mut handles: List<TaskHandle<Result<ShellResult, ShellError>>> = [];
-    for cmd in cmds.iter() {
-        let command = cmd.clone();
-        handles.push(nursery.spawn(async move { sh_check(&command).await }));
-    }
-    // A nursery counts completion as each TaskHandle observes its terminal
-    // poll. Drive every handle before asking the nursery for its outcome.
     let mut out: List<Result<ShellResult, ShellError>> = [];
-    for handle in handles.into_iter() {
-        match handle.await {
-            Result.Ok(result) => out.push(result),
-            Result.Err(error) => out.push(Result.Err(ShellError.SpawnFailed {
-                command: "<nursery task>", reason: error.to_string(),
-            })),
+    {
+        let mut commands = cmds.into_iter();
+        let mut handles: Deque<(Text, TaskHandle<Result<ShellResult, ShellError>>)> = Deque.new();
+        loop {
+            if let Maybe.Some(command) = commands.next() {
+                let process = checked_process(command.clone());
+                let handle = nursery.spawn<Result<ShellResult, ShellError>, ProcessFuture<JobCancellation>>(process);
+                handles.push_back((command, handle));
+                continue;
+            }
+            let (command, handle) = match handles.pop_front() {
+                Maybe.Some(handle) => handle,
+                Maybe.None => break,
+            };
+            match handle.await {
+                Result.Ok(result) => out.push(checked_outcome(result)),
+                Result.Err(error) => out.push(Result.Err(ShellError.SpawnFailed {
+                    command, reason: error.description(),
+                })),
+            }
         }
     }
     match nursery.wait_all().await {
         Result.Ok(_) => Result.Ok(out),
         Result.Err(error) => Result.Err(ShellError.SpawnFailed {
-            command: "<nursery>", reason: error.to_string(),
+            command: "<nursery>", reason: error.description(),
         }),
     }
 }
