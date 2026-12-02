@@ -1,0 +1,27 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-panic: data-parallel tensor transfer requires a supported CPU placement
+// @tags: math, tensor, parallel
+
+module data_parallel_unsupported_device;
+mount core.math.distributed.DataParallel;
+mount core.math.tensor.{Device, DynTensor};
+mount core.math.nn.Module;
+mount core.base.protocols.Clone;
+
+type Echo is ();
+implement Clone for Echo { fn clone(&self) -> Self { Echo } }
+implement Module<DynTensor<Float>, DynTensor<Float>> for Echo {
+    fn forward(&self, input: DynTensor<Float>) -> DynTensor<Float> { input }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+
+fn probe_unsupported_device() -> Int {
+    let source: Echo = Echo;
+    let plan = DataParallel<Echo, Float, Float>.new(source, &[Device.CPU, Device.GPU(7)]);
+    0
+}
+
+fn main() -> Int { probe_unsupported_device() }

@@ -1,0 +1,82 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, parallel
+
+module distributed_batch_client;
+mount core.math.distributed.DataParallel;
+mount core.math.nn.Module;
+mount core.math.tensor.{Device, DynTensor, full};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.base.protocols.Clone;
+
+type ShardModel is { strength: DynTensor<Float> };
+implement Clone for ShardModel {
+    fn clone(&self) -> Self {
+        let weight: &DynTensor<Float> = &self.strength;
+        ShardModel { strength: weight.clone() }
+    }
+}
+implement Module<DynTensor<Float>, DynTensor<Float>> for ShardModel {
+    fn forward(&self, input: DynTensor<Float>) -> DynTensor<Float> {
+        let mut result = input;
+        let rows = result.dim(0);
+        if rows > 0 {
+            let weight: &DynTensor<Float> = &self.strength;
+            let offset = weight.get(&[0]) * result.get(&[0, 0]);
+            for i in (0 as USize)..rows {
+                let before = result.get(&[i as USize, 0]);
+                result.set(&[i as USize, 0], before + offset);
+            }
+        }
+        result
+    }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.of(&self.strength) }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.of(&mut self.strength) }
+}
+
+fn probe_data_parallel() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let mut model = DataParallel<ShardModel, Float, Float>.new(
+        ShardModel { strength: full<Float>(&[1], 2.0) }, &[Device.CPU, Device.CPU]);
+    {
+        let mut parameters = model.parameters_mut();
+        match parameters.pop() {
+            Maybe.Some(weight) => { weight.set(&[0], 3.0); }
+            Maybe.None => { return 0; }
+        }
+    }
+    let samples: [Float; 5] = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let input = DynTensor<Float>.from_slice(&samples[..], &[5, 1]);
+    let output: DynTensor<Float> = model.forward(input);
+    if model.parameters()[0].get(&[0]) == 3.0 && output.rank() == 2 && output.dim(0) == 5
+        && output.dim(1) == 1 && output.get(&[0, 0]) == 4.0 && output.get(&[1, 0]) == 5.0
+        && output.get(&[2, 0]) == 6.0 && output.get(&[3, 0]) == 16.0
+        && output.get(&[4, 0]) == 17.0 { 73 } else { 0 }
+}
+
+fn probe_single_replica() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let model = DataParallel<ShardModel>.new(
+        ShardModel { strength: full<Float>(&[1], 3.0) }, &[Device.CPU]);
+    let samples: [Float; 5] = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let input = DynTensor<Float>.from_slice(&samples[..], &[5, 1]);
+    let output: DynTensor<Float> = model.forward(input);
+    if output.dim(0) == 5 && output.get(&[3, 0]) == 7.0 && output.get(&[4, 0]) == 8.0 { 73 } else { 0 }
+}
+
+fn probe_short_and_empty() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let model = DataParallel<ShardModel, Float, Float>.new(
+        ShardModel { strength: full<Float>(&[1], 3.0) }, &[Device.CPU, Device.CPU, Device.CPU]);
+    let samples: [Float; 2] = [2.0, 5.0];
+    let short: DynTensor<Float> = model.forward(DynTensor<Float>.from_slice(&samples[..], &[2, 1]));
+    let empty: DynTensor<Float> = model.forward(full<Float>(&[0, 1], 2.0));
+    if short.dim(0) == 2 && short.get(&[0, 0]) == 8.0 && short.get(&[1, 0]) == 20.0
+        && empty.rank() == 2 && empty.dim(0) == 0 && empty.dim(1) == 1 { 73 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_data_parallel() == 73 && probe_single_replica() == 73 && probe_short_and_empty() == 73 { 0 } else { 1 }
+}

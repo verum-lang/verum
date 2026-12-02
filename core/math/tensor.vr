@@ -2507,6 +2507,19 @@ public fn cat<T: RealField>(tensors: &[&DynTensor<T>], axis: ISize) -> DynTensor
     join_tensors<T>(tensors, axis, false)
 }
 
+// A batch of owned outputs provides contiguous tensor descriptors directly.
+public(in core.math) fn concatenate_batch<T: RealField>(tensors: &[DynTensor<T>]) -> DynTensor<T> {
+    assert(tensors.len() > 0, "concatenating a batch requires at least one tensor");
+    let device = tensors[0].device();
+    let mut handles: List<TensorStorage> = List.with_capacity(tensors.len() as Int);
+    for i in 0..tensors.len() {
+        assert(tensors[i].device() == device, "joining tensors requires one device");
+        handles.push(tensors[i].data.storage);
+    }
+    let storage: TensorStorage = @vbc(TENSOR_CAT, handles.as_slice(), 0);
+    from_storage<T>(storage, device)
+}
+
 // Stack tensors along a new axis.
 public fn stack<T: RealField>(tensors: &[&DynTensor<T>], axis: ISize) -> DynTensor<T> {
     join_tensors<T>(tensors, axis, true)

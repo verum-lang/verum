@@ -38,11 +38,11 @@
 module core.math.distributed;
 
 mount core.math.tensor.{
-    DynTensor, zeros, ones, full, slice, cat, reshape, gather, scatter_add,
+    Device, DynTensor, zeros, ones, full, slice, narrow, concatenate_batch, reshape, gather, scatter_add,
     add, mul, div, transpose, matmul, sum_axis, flatten,
 };
 mount core.math.nn.{Module, Linear, Parameter};
-mount core.math.gpu.{DeviceId, with_device, current_device};
+mount core.math.algebra.RealField;
 mount core.time.{Duration};
 mount core.time.instant.{Instant};
 mount core.async.channel.{Channel};
@@ -232,71 +232,51 @@ public fn barrier(group: &ProcessGroup) {
 // Data Parallelism
 // =============================================================================
 
-// Data-parallel model wrapper (single-node, multi-GPU)
-public type DataParallel<M> is {
+/// Runs each batch shard on a model replica. The current tensor kernels support CPU placement.
+public type DataParallel<M, I = Float, O = Float> is {
     model: M,
-    device_ids: List<USize>,
-    output_device: USize,
+    workers: USize,
 };
 
-implement<M: Module<In, Out>, In, Out> DataParallel<M> {
-    public fn new(model: M, device_ids: &[USize]) -> Self {
-        assert(!device_ids.is_empty(), "need at least one device");
-        DataParallel {
-            model,
-            device_ids: device_ids.to_list(),
-            output_device: device_ids[0],
+implement<I: RealField, O: RealField, M: Module<DynTensor<I>, DynTensor<O>> + Clone>
+DataParallel<M, I, O> {
+    /// A device entry reserves one replica. Repeated CPU entries use separate model clones.
+    public fn new(model: M, devices: &[Device]) -> Self {
+        assert(devices.len() > 0, "data parallelism needs at least one device");
+        for device in devices {
+            assert(*device is Device.CPU, "data-parallel tensor transfer requires a supported CPU placement");
         }
-    }
-
-    // Replicate model to all devices
-    fn replicate(&self) -> List<M> {
-        self.device_ids.iter().map(|&device| {
-            with_device(DeviceId.gpu(device as U16), || self.model.clone())
-        }).collect()
-    }
-
-    // Scatter input across devices
-    fn scatter(&self, input: &In) -> List<In> {
-        let batch_size = input.shape()[0];
-        let chunk_size = (batch_size + self.device_ids.len() - 1) / self.device_ids.len();
-
-        self.device_ids.iter().enumerate().map(|(i, &device)| {
-            let start = i * chunk_size;
-            let end = ((i + 1) * chunk_size).min(batch_size);
-            with_device(DeviceId.gpu(device as U16), || {
-                slice(input, &[start..end, ..])
-            })
-        }).collect()
-    }
-
-    // Gather outputs to output device
-    fn gather(&self, outputs: List<Out>) -> Out {
-        with_device(DeviceId.gpu(self.output_device as U16), || {
-            cat(&outputs.iter().collect<List<_>>(), 0)
-        })
+        DataParallel { model, workers: devices.len() }
     }
 }
 
-implement<M: Module<In, Out>, In: DistributedTensor, Out: DistributedTensor> Module<In, Out> for DataParallel<M> {
-    fn forward(&self, input: In) -> Out {
-        if self.device_ids.len() == 1 {
+implement<I: RealField, O: RealField, M: Module<DynTensor<I>, DynTensor<O>> + Clone>
+Module<DynTensor<I>, DynTensor<O>> for DataParallel<M, I, O> {
+    fn forward(&self, input: DynTensor<I>) -> DynTensor<O> {
+        assert(input.device() is Device.CPU, "data-parallel input must be on the selected CPU device");
+        if self.workers == 1 {
             return self.model.forward(input);
         }
-
-        // Scatter input across devices
-        let inputs = self.scatter(&input);
-
-        // Replicate model (shares weights via unified memory or explicit copy)
-        let replicas = self.replicate();
-
-        // Parallel forward on each device
-        let outputs: List<Out> = replicas.iter().zip(inputs).map(|(replica, inp)| {
-            replica.forward(inp)
-        }).collect();
-
-        // Gather outputs
-        self.gather(outputs)
+        assert(input.rank() > 0, "data parallelism requires a leading batch dimension");
+        let rows: USize = input.dim(0);
+        if rows == 0 {
+            return self.model.forward(input);
+        }
+        let workers: USize = self.workers.min(rows);
+        let width: USize = rows / workers;
+        let extra: USize = rows % workers;
+        let mut start: USize = 0;
+        let mut outputs: List<DynTensor<O>> = List.with_capacity(workers as Int);
+        for worker in 0..workers {
+            let count: USize = width + if worker < extra { 1 } else { 0 };
+            let shard: DynTensor<I> = narrow(&input, 0, start, count);
+            let replica: M = self.model.clone();
+            let output: DynTensor<O> = replica.forward(shard);
+            assert(output.device() is Device.CPU, "data-parallel output must be on the selected CPU device");
+            outputs.push(output);
+            start = start + count;
+        }
+        concatenate_batch<O>(outputs.as_slice())
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
