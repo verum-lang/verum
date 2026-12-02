@@ -10,7 +10,7 @@ mount core.sys.darwin.tls.{
     MAX_CONTEXT_SLOTS,
     CONTEXT_STACK_DEPTH,
     DEFAULT_STACK_SIZE,
-    GUARD_PAGE_SIZE,
+    guard_page_size,
 };
 
 // =============================================================================
@@ -33,8 +33,8 @@ fn law_context_stack_depth_power_of_two() {
 
 @test
 fn law_default_stack_size_page_aligned() {
-    // 1MB stack — divisible by 4KB page.
-    assert_eq(DEFAULT_STACK_SIZE % GUARD_PAGE_SIZE, 0);
+    // The default stack contains a whole number of native pages.
+    assert_eq(DEFAULT_STACK_SIZE % guard_page_size(), 0);
 }
 
 @test
@@ -46,7 +46,7 @@ fn law_default_stack_size_at_least_64kb() {
 
 @test
 fn law_guard_page_size_power_of_two() {
-    let v = GUARD_PAGE_SIZE as USize;
+    let v = guard_page_size() as USize;
     assert(v > (0 as USize));
     assert_eq(v & (v - (1 as USize)), 0 as USize);
 }

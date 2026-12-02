@@ -29,19 +29,18 @@ module core.sys.darwin.tls;
 // Spec: new-arch-spec.md §5.4, Appendix F.3.2.2
 // =============================================================================
 
-mount sys.common.OSError;
+mount core.intrinsics.atomic.{
+    atomic_load_u32, atomic_cas_u32, atomic_store_u32,
+    ORDERING_ACQUIRE, ORDERING_RELEASE, ORDERING_ACQ_REL,
+};
 mount super.libsystem.{
     PthreadKey,
     pthread_key_create,
-    pthread_key_delete,
     pthread_getspecific,
     pthread_setspecific,
-    pthread_self,
-    safe_getpid,
-    safe_gettid,
+    safe_page_size, safe_getpid, safe_gettid,
     random_u64,
-    mmap_ffi,
-    munmap,
+    mmap_ffi, mprotect, munmap, sched_yield,
     PROT_READ, PROT_WRITE, PROT_NONE,
     MAP_PRIVATE, MAP_ANON,
     errno,
@@ -63,8 +62,8 @@ public const TCB_MAGIC: UInt64 = 0x5645_5255_4D5F_5443;  // "VERUM_TC" in ASCII
 /// Default stack size for threads (1MB)
 public const DEFAULT_STACK_SIZE: Int = 1024 * 1024;
 
-/// Guard page size (4KB)
-public const GUARD_PAGE_SIZE: Int = 4096;
+/// Byte length of one protected page reported by libSystem.
+public fn guard_page_size() -> Int { safe_page_size() }
 
 // =============================================================================
 // TLS Error Type
@@ -157,16 +156,18 @@ implement SysTlsError {
 // =============================================================================
 
 /// Per-slot context entry with stack support
+@repr(C)
 public type DarwinContextEntry is {
     /// Current context value (opaque pointer)
-    value: &unsafe Byte,
+    value: *mut Byte,
     /// Stack for nested contexts
-    stack: [&unsafe Byte; 8],  // CONTEXT_STACK_DEPTH
+    stack: [*mut Byte; 8],  // CONTEXT_STACK_DEPTH
     /// Current stack depth
     depth: Int,
 };
 
 /// Context slots array
+@repr(C)
 public type DarwinContextSlots is {
     /// Context entries indexed by slot
     slots: [DarwinContextEntry; 256],  // MAX_CONTEXT_SLOTS
@@ -177,6 +178,7 @@ public type DarwinContextSlots is {
 
 /// This structure is allocated per-thread and contains all thread-local
 /// state needed by the V-LLSI runtime.
+@repr(C)
 public type DarwinThreadControlBlock is {
     /// Magic number for validation (TCB_MAGIC)
     magic: UInt64,
@@ -197,7 +199,7 @@ public type DarwinThreadControlBlock is {
     stack_canary: UInt64,
 
     /// User data pointer
-    user_data: &unsafe Byte,
+    user_data: *mut Byte,
 };
 
 // =============================================================================
@@ -205,26 +207,28 @@ public type DarwinThreadControlBlock is {
 // =============================================================================
 
 /// Global pthread key for TCB storage (initialized once)
-static mut TLS_KEY: PthreadKey = PthreadKey(0);
+static mut TLS_KEY: PthreadKey = 0;
 
-/// Flag indicating if TLS key has been created
-static mut TLS_KEY_INITIALIZED: Bool = false;
+/// One initializer publishes the new pthread key with release ordering.
+static mut TLS_KEY_STATE: UInt32 = 0;
+const CREATING: UInt32 = 1;
+const READY: UInt32 = 2;
 
 /// Destructor for TCB when thread exits
-fn tcb_destructor(value: &unsafe Byte) {
+fn tcb_destructor(value: *mut Byte) {
     if value as Int != 0 {
-        // Free the TCB memory
-        let tcb = value as &mut DarwinThreadControlBlock;
+        // SAFETY: pthread returns the address published by create_thread_tls.
+        let tcb = unsafe { &mut *(value as *mut DarwinThreadControlBlock) };
 
-        // Clear magic to prevent use-after-free
         tcb.magic = 0;
 
         // Calculate allocation size (guard + TCB aligned)
         let tcb_size = DarwinThreadControlBlock.size;
-        let total_size = GUARD_PAGE_SIZE + tcb_size;
+        let guard = guard_page_size();
+        let total_size = guard + tcb_size;
 
         // Unmap the entire allocation (guard page + TCB)
-        let base_addr = (value as Int) - GUARD_PAGE_SIZE;
+        let base_addr = (value as Int) - guard;
         unsafe { munmap(base_addr, total_size) };
     }
 }
@@ -235,36 +239,30 @@ fn tcb_destructor(value: &unsafe Byte) {
 
 /// Initialize the global TLS key (call once per process)
 public fn init_tls_key() -> Result<(), SysTlsError> {
-    unsafe {
-        if TLS_KEY_INITIALIZED {
+    let state = unsafe { &mut TLS_KEY_STATE as *mut UInt32 };
+    loop {
+        if atomic_load_u32(state as *const UInt32, ORDERING_ACQUIRE) == READY {
             return Result.Ok(());
         }
-
-        let result = pthread_key_create(&mut TLS_KEY, tcb_destructor);
-        if result != 0 {
-            return Result.Err(SysTlsError.PthreadError { code: result });
+        let (_, claimed) = atomic_cas_u32(state, 0, CREATING, ORDERING_ACQ_REL, ORDERING_ACQUIRE);
+        if claimed {
+            let code = unsafe { pthread_key_create(&mut TLS_KEY as *mut PthreadKey, tcb_destructor) };
+            if code != 0 {
+                atomic_store_u32(state, 0, ORDERING_RELEASE);
+                return Result.Err(SysTlsError.PthreadError { code });
+            }
+            atomic_store_u32(state, READY, ORDERING_RELEASE);
+            return Result.Ok(());
         }
-
-        TLS_KEY_INITIALIZED = true;
-        Result.Ok(())
+        unsafe { sched_yield(); };
     }
 }
 
 /// Initialize TLS for the main thread.
 ///
 
-/// Must be called once at program startup before any context operations.
-public fn init_main_thread_tls() -> Result<&mut DarwinThreadControlBlock, SysTlsError> {
-    // Ensure TLS key is created
-    init_tls_key()?;
-
-    // Check if already initialized
-    let existing = get_current_tcb_raw();
-    if existing as Int != 0 {
-        return Result.Err(SysTlsError.AlreadyInitialized);
-    }
-
-    // Create TCB for main thread
+/// A successful result points to this pthread’s mapping until cleanup or thread exit.
+public fn init_main_thread_tls() -> Result<*mut DarwinThreadControlBlock, SysTlsError> {
     create_thread_tls()
 }
 
@@ -272,14 +270,18 @@ public fn init_main_thread_tls() -> Result<&mut DarwinThreadControlBlock, SysTls
 ///
 
 /// Called automatically for threads created via spawn, or manually
-/// for threads created by other means.
-public fn create_thread_tls() -> Result<&mut DarwinThreadControlBlock, SysTlsError> {
+/// for threads created by other means. Cleanup or thread exit invalidates the returned address.
+public fn create_thread_tls() -> Result<*mut DarwinThreadControlBlock, SysTlsError> {
     // Ensure TLS key exists
     init_tls_key()?;
 
-    // Allocate TCB with guard page
+    if get_current_tcb_raw() as Int != 0 {
+        return Result.Err(SysTlsError.AlreadyInitialized);
+    }
+    let guard = guard_page_size();
+    // The following mapping holds one protected page followed by the TCB.
     let tcb_size = DarwinThreadControlBlock.size;
-    let total_size = GUARD_PAGE_SIZE + tcb_size;
+    let total_size = guard + tcb_size;
 
     // Allocate memory (guard page + TCB)
     let base = unsafe {
@@ -292,16 +294,18 @@ public fn create_thread_tls() -> Result<&mut DarwinThreadControlBlock, SysTlsErr
 
     // Make guard page inaccessible
     unsafe {
-        let guard_result = super.libsystem.mprotect(base, GUARD_PAGE_SIZE, PROT_NONE);
+        let guard_result = mprotect(base, guard, PROT_NONE);
         if guard_result != 0 {
+            let code = errno();
             munmap(base, total_size);
-            return Result.Err(SysTlsError.AllocationFailed { code: errno() });
+            return Result.Err(SysTlsError.AllocationFailed { code });
         }
     };
 
     // TCB is after the guard page
-    let tcb_addr = base + GUARD_PAGE_SIZE;
-    let tcb = tcb_addr as &mut DarwinThreadControlBlock;
+    let tcb_addr = base + guard;
+    // SAFETY: the mapping after the guard is writable and fits one native TCB.
+    let tcb = unsafe { &mut *(tcb_addr as *mut DarwinThreadControlBlock) };
 
     // Initialize TCB
     tcb.magic = TCB_MAGIC;
@@ -309,25 +313,17 @@ public fn create_thread_tls() -> Result<&mut DarwinThreadControlBlock, SysTlsErr
     tcb.pid = safe_getpid();
     tcb.errno_value = 0;
     tcb.stack_canary = random_u64();
-    tcb.user_data = 0 as &unsafe Byte;
-
-    // Initialize all context slots
-    for i in 0..MAX_CONTEXT_SLOTS {
-        tcb.context_slots.slots[i] = DarwinContextEntry {
-            value: 0 as &unsafe Byte,
-            stack: [0 as &unsafe Byte; 8],
-            depth: 0,
-        };
-    }
+    // An anonymous mapping starts with zeroed storage. Every raw context
+    // address, saved address and stack depth has that empty representation.
 
     // Store TCB in pthread TLS
-    let set_result = unsafe { pthread_setspecific(TLS_KEY, tcb_addr as &unsafe Byte) };
+    let set_result = unsafe { pthread_setspecific(TLS_KEY, tcb_addr as *const Byte) };
     if set_result != 0 {
         unsafe { munmap(base, total_size) };
         return Result.Err(SysTlsError.PthreadError { code: set_result });
     }
 
-    Result.Ok(tcb)
+    Result.Ok(tcb_addr as *mut DarwinThreadControlBlock)
 }
 
 /// Clean up TLS for the current thread.
@@ -337,11 +333,11 @@ public fn cleanup_thread_tls() -> Result<(), SysTlsError> {
         return Result.Ok(());  // Nothing to clean up
     }
 
-    // Clear the TLS slot (destructor will free memory)
-    unsafe { pthread_setspecific(TLS_KEY, 0 as &unsafe Byte) };
-
-    // Manually call destructor since setting to null won't trigger it
-    tcb_destructor(tcb as &unsafe Byte);
+    let code = unsafe { pthread_setspecific(TLS_KEY, 0 as *const Byte) };
+    if code != 0 {
+        return Result.Err(SysTlsError.PthreadError { code });
+    }
+    tcb_destructor(tcb as *mut Byte);
 
     Result.Ok(())
 }
@@ -350,42 +346,52 @@ public fn cleanup_thread_tls() -> Result<(), SysTlsError> {
 // TCB Access
 // =============================================================================
 
-/// Get raw TCB pointer (may be null)
-fn get_current_tcb_raw() -> &mut DarwinThreadControlBlock {
+/// Read the mapping published for the calling pthread.
+fn get_current_tcb_raw() -> *mut DarwinThreadControlBlock {
     unsafe {
-        if !TLS_KEY_INITIALIZED {
-            return 0 as &mut DarwinThreadControlBlock;
+        let state = &mut TLS_KEY_STATE as *const UInt32;
+        if atomic_load_u32(state, ORDERING_ACQUIRE) != READY {
+            return 0 as *mut DarwinThreadControlBlock;
         }
-        pthread_getspecific(TLS_KEY) as &mut DarwinThreadControlBlock
+        pthread_getspecific(TLS_KEY) as *mut DarwinThreadControlBlock
     }
 }
 
-/// Get the current thread's TCB.
-///
-
-/// Returns Maybe.None if TLS is not initialized for this thread.
-public fn get_current_tcb() -> Maybe<&mut DarwinThreadControlBlock> {
-    let tcb = get_current_tcb_raw();
-    if tcb as Int == 0 {
-        Maybe.None
-    } else if tcb.magic != TCB_MAGIC {
-        Maybe.None  // Corrupted TCB
-    } else {
-        Maybe.Some(tcb)
-    }
+/// Return this pthread’s mapping address after checking its magic value.
+public fn get_current_tcb() -> Maybe<*mut DarwinThreadControlBlock> {
+    let address = get_current_tcb_raw();
+    if address as Int == 0 { return Maybe.None; }
+    // SAFETY: only this thread owns the mapping stored under TLS_KEY.
+    if unsafe { (*address).magic } != TCB_MAGIC { return Maybe.None; }
+    Maybe.Some(address)
 }
 
-/// Get context slots for the current thread.
-public fn get_context_slots() -> Maybe<&mut DarwinContextSlots> {
+/// An internal operation borrows this thread's mapping until it returns.
+fn current_tcb_for_access() -> Maybe<&mut DarwinThreadControlBlock> {
     match get_current_tcb() {
-        Maybe.Some(tcb) => Maybe.Some(&mut tcb.context_slots),
+        Maybe.Some(address) => Maybe.Some(unsafe { &mut *address }),
+        Maybe.None => Maybe.None,
+    }
+}
+
+/// Return the per-thread slot address. Cleanup ends the mapping's lifetime.
+public fn get_context_slots() -> Maybe<*mut DarwinContextSlots> {
+    match current_tcb_for_access() {
+        Maybe.Some(tcb) => Maybe.Some(&mut tcb.context_slots as *mut DarwinContextSlots),
+        Maybe.None => Maybe.None,
+    }
+}
+
+fn current_slots_for_access() -> Maybe<&mut DarwinContextSlots> {
+    match get_context_slots() {
+        Maybe.Some(slots) => Maybe.Some(unsafe { &mut *slots }),
         Maybe.None => Maybe.None,
     }
 }
 
 /// Set context slots for the current thread.
 public fn set_context_slots(slots: DarwinContextSlots) -> Result<(), SysTlsError> {
-    match get_current_tcb() {
+    match current_tcb_for_access() {
         Maybe.Some(tcb) => {
             tcb.context_slots = slots;
             Result.Ok(())
@@ -407,7 +413,7 @@ public fn set_errno(err: Int) {
 
 /// Get cached thread ID (fast path).
 public fn get_tid_fast() -> Maybe<UInt64> {
-    match get_current_tcb() {
+    match current_tcb_for_access() {
         Maybe.Some(tcb) => Maybe.Some(tcb.tid),
         Maybe.None => Maybe.None,
     }
@@ -415,7 +421,7 @@ public fn get_tid_fast() -> Maybe<UInt64> {
 
 /// Check if stack canary is intact.
 public fn check_stack_guard() -> Bool {
-    match get_current_tcb() {
+    match current_tcb_for_access() {
         Maybe.Some(tcb) => tcb.stack_canary != 0,  // Basic check
         Maybe.None => true,  // No TCB = no canary to check
     }
@@ -426,12 +432,12 @@ public fn check_stack_guard() -> Bool {
 // =============================================================================
 
 /// Get a context value from a slot.
-public fn ctx_get(slot: Int) -> Maybe<&unsafe Byte> {
+public fn ctx_get(slot: Int) -> Maybe<*mut Byte> {
     if slot < 0 || slot >= MAX_CONTEXT_SLOTS {
         return Maybe.None;
     }
 
-    match get_context_slots() {
+    match current_slots_for_access() {
         Maybe.Some(slots) => {
             let entry = &slots.slots[slot];
             if entry.value as Int == 0 {
@@ -447,19 +453,19 @@ public fn ctx_get(slot: Int) -> Maybe<&unsafe Byte> {
 /// Get a mutable context value from a slot.
 ///
 
-/// Returns the same raw pointer as ctx_get - the caller is responsible
+/// Returns the raw pointer from ctx_get. The caller is responsible
 /// for ensuring exclusive access when modifying the value.
-public fn ctx_get_mut(slot: Int) -> Maybe<&unsafe Byte> {
+public fn ctx_get_mut(slot: Int) -> Maybe<*mut Byte> {
     ctx_get(slot)
 }
 
 /// Set a context value in a slot.
-public fn ctx_set(slot: Int, value: &unsafe Byte) -> Result<(), SysTlsError> {
+public fn ctx_set(slot: Int, value: *mut Byte) -> Result<(), SysTlsError> {
     if slot < 0 || slot >= MAX_CONTEXT_SLOTS {
         return Result.Err(SysTlsError.InvalidSlot { slot: slot });
     }
 
-    match get_context_slots() {
+    match current_slots_for_access() {
         Maybe.Some(slots) => {
             slots.slots[slot].value = value;
             Result.Ok(())
@@ -470,19 +476,19 @@ public fn ctx_set(slot: Int, value: &unsafe Byte) -> Result<(), SysTlsError> {
 
 /// Clear a context slot.
 public fn ctx_clear(slot: Int) -> Result<(), SysTlsError> {
-    ctx_set(slot, 0 as &unsafe Byte)
+    ctx_set(slot, 0 as *mut Byte)
 }
 
 /// Push a new context value onto a slot's stack.
 ///
 
 /// The previous value is saved and can be restored with ctx_pop.
-public fn ctx_push(slot: Int, value: &unsafe Byte) -> Result<(), SysTlsError> {
+public fn ctx_push(slot: Int, value: *mut Byte) -> Result<(), SysTlsError> {
     if slot < 0 || slot >= MAX_CONTEXT_SLOTS {
         return Result.Err(SysTlsError.InvalidSlot { slot: slot });
     }
 
-    match get_context_slots() {
+    match current_slots_for_access() {
         Maybe.Some(slots) => {
             let entry = &mut slots.slots[slot];
             if entry.depth >= CONTEXT_STACK_DEPTH {
@@ -506,12 +512,12 @@ public fn ctx_push(slot: Int, value: &unsafe Byte) -> Result<(), SysTlsError> {
 ///
 
 /// Restores the previous value that was saved by ctx_push.
-public fn ctx_pop(slot: Int) -> Result<&unsafe Byte, SysTlsError> {
+public fn ctx_pop(slot: Int) -> Result<*mut Byte, SysTlsError> {
     if slot < 0 || slot >= MAX_CONTEXT_SLOTS {
         return Result.Err(SysTlsError.InvalidSlot { slot: slot });
     }
 
-    match get_context_slots() {
+    match current_slots_for_access() {
         Maybe.Some(slots) => {
             let entry = &mut slots.slots[slot];
             if entry.depth == 0 {
@@ -524,7 +530,7 @@ public fn ctx_pop(slot: Int) -> Result<&unsafe Byte, SysTlsError> {
             // Restore previous value
             entry.depth -= 1;
             entry.value = entry.stack[entry.depth];
-            entry.stack[entry.depth] = 0 as &unsafe Byte;
+            entry.stack[entry.depth] = 0 as *mut Byte;
 
             Result.Ok(popped)
         }
@@ -553,8 +559,8 @@ public fn ctx_pop(slot: Int) -> Result<&unsafe Byte, SysTlsError> {
 /// This function is what `common.vr`'s macOS arm always called; it had
 /// never been written, and a call to a name that does not exist returns
 /// nil in silence.
-public fn ctx_push_frame() -> Result<&unsafe Byte, SysTlsError> {
-    match get_context_slots() {
+public fn ctx_push_frame() -> Result<*mut Byte, SysTlsError> {
+    match current_slots_for_access() {
         Maybe.Some(slots) => {
             let mut i = 0;
             while i < MAX_CONTEXT_SLOTS {
@@ -565,7 +571,7 @@ public fn ctx_push_frame() -> Result<&unsafe Byte, SysTlsError> {
                 }
                 i += 1;
             }
-            Result.Ok(0 as &unsafe Byte)
+            Result.Ok(0 as *mut Byte)
         }
         Maybe.None => Result.Err(SysTlsError.NotInitialized),
     }
@@ -578,7 +584,7 @@ public fn ctx_push_frame() -> Result<&unsafe Byte, SysTlsError> {
 /// nothing, so there is no channel for a per-slot underflow, and a slot
 /// that was never pushed has nothing to restore.
 public fn ctx_pop_frame() -> Result<(), SysTlsError> {
-    match get_context_slots() {
+    match current_slots_for_access() {
         Maybe.Some(slots) => {
             let mut i = 0;
             while i < MAX_CONTEXT_SLOTS {
@@ -586,7 +592,7 @@ public fn ctx_pop_frame() -> Result<(), SysTlsError> {
                 if entry.depth > 0 {
                     entry.depth -= 1;
                     entry.value = entry.stack[entry.depth];
-                    entry.stack[entry.depth] = 0 as &unsafe Byte;
+                    entry.stack[entry.depth] = 0 as *mut Byte;
                 }
                 i += 1;
             }
@@ -602,7 +608,7 @@ public fn ctx_depth(slot: Int) -> Maybe<Int> {
         return Maybe.None;
     }
 
-    match get_context_slots() {
+    match current_slots_for_access() {
         Maybe.Some(slots) => Maybe.Some(slots.slots[slot].depth),
         Maybe.None => Maybe.None,
     }
@@ -614,23 +620,25 @@ public fn ctx_depth(slot: Int) -> Maybe<Int> {
 
 /// Check if TLS is initialized for the current thread.
 public fn is_tls_initialized() -> Bool {
-    match get_current_tcb() {
+    match current_tcb_for_access() {
         Maybe.Some(_) => true,
         Maybe.None => false,
     }
 }
 
-/// Get user data pointer from TCB.
-public fn get_user_data() -> Maybe<&unsafe Byte> {
-    match get_current_tcb() {
-        Maybe.Some(tcb) => Maybe.Some(tcb.user_data),
+/// Return the address passed to set_user_data. Zero clears the binding.
+public fn get_user_data() -> Maybe<*mut Byte> {
+    match current_tcb_for_access() {
+        Maybe.Some(tcb) => {
+            if tcb.user_data as Int == 0 { Maybe.None } else { Maybe.Some(tcb.user_data) }
+        }
         Maybe.None => Maybe.None,
     }
 }
 
 /// Set user data pointer in TCB.
-public fn set_user_data(data: &unsafe Byte) -> Result<(), SysTlsError> {
-    match get_current_tcb() {
+public fn set_user_data(data: *mut Byte) -> Result<(), SysTlsError> {
+    match current_tcb_for_access() {
         Maybe.Some(tcb) => {
             tcb.user_data = data;
             Result.Ok(())

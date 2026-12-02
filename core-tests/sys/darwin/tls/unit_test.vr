@@ -7,20 +7,21 @@
 //
 // API surface tested here:
 //   Constants: MAX_CONTEXT_SLOTS=256, CONTEXT_STACK_DEPTH=8, TCB_MAGIC,
-//              DEFAULT_STACK_SIZE=1MB, GUARD_PAGE_SIZE=4KB.
+//              DEFAULT_STACK_SIZE=1MB, native guard page size.
 //   SysTlsError 8-variant — NotInitialized / AlreadyInitialized /
 //     AllocationFailed / InvalidSlot / StackOverflow / StackUnderflow /
 //     InvalidTcb / PthreadError.
 // =============================================================================
 
 mount core.prelude.*;
+mount core.sys.darwin.libsystem.safe_page_size;
 mount core.sys.darwin.tls.{
     SysTlsError,
     MAX_CONTEXT_SLOTS,
     CONTEXT_STACK_DEPTH,
     TCB_MAGIC,
     DEFAULT_STACK_SIZE,
-    GUARD_PAGE_SIZE,
+    guard_page_size,
 };
 
 // =============================================================================
@@ -52,8 +53,8 @@ fn test_default_stack_size_is_one_mb() {
 }
 
 @test
-fn test_guard_page_size_is_four_kb() {
-    assert_eq(GUARD_PAGE_SIZE, 4096);
+fn test_guard_uses_the_host_page_size() {
+    assert_eq(guard_page_size(), safe_page_size());
 }
 
 // =============================================================================

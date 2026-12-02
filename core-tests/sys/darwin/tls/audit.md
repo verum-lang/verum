@@ -4,21 +4,21 @@
 
 * This module ships the macOS TLS bootstrap + V-LLSI context system
   implementation, including the per-thread TCB allocator.
-* Conformance suite covers: 5 module constants (MAX_CONTEXT_SLOTS=256,
-  CONTEXT_STACK_DEPTH=8, TCB_MAGIC, DEFAULT_STACK_SIZE=1MB,
-  GUARD_PAGE_SIZE=4KB) + 8-variant SysTlsError ADT.
+* Conformance suite covers: the four TLS constants, the native guard-page size and the eight
+  variants of SysTlsError. A program calling guard_page_size() on arm64
+  macOS returned the page size reported by libSystem.
 * Live TLS exercises (`init_main_thread_tls`, `ctx_get/set`, etc.)
   require an initialized TCB — VCS specs domain.
 
 ## Action items landed
 
-1. `unit_test.vr` — 17 `@test`s: 5 constant pins (including the exact
+1. `unit_test.vr` — 17 `@test`s: 4 constant pins and the native page size (including the exact
    TCB_MAGIC ASCII pattern); 8 SysTlsError variant constructions (3
    unit + 5 payload); Eq reflexivity + payload sensitivity + variant
    disjointness; is_retryable always-false over the 6 representative
    error samples.
 2. `property_test.vr` — 7 algebraic laws: MAX_CONTEXT_SLOTS +
-   CONTEXT_STACK_DEPTH + GUARD_PAGE_SIZE power-of-two;
+   CONTEXT_STACK_DEPTH and guard_page_size() are powers of two;
    DEFAULT_STACK_SIZE page-aligned + ≥ 64 KiB; Eq reflexive over unit
    + payload variants; Eq payload-sensitive; cross-variant disjointness
    even with identical payload codes.
@@ -31,7 +31,7 @@
 
 | # | Defect / gap | Notes |
 |---|---|---|
-| 1 | Live `init_main_thread_tls` round-trip | Needs uninitialized thread context — VCS specs domain. |
+| 1 | Live `init_main_thread_tls` round-trip | Native execution reaches registration of the pthread destructor. |
 | 2 | `ctx_push` / `ctx_pop` stack overflow + underflow | Needs controlled context-stack fixture. |
-| 3 | `pthread_key_create` / `pthread_setspecific` integration | FFI exercise gated on the libsystem live binding work. |
+| 3 | `pthread_key_create` / `pthread_setspecific` integration | Native registration requires a C-callable adapter for the Verum destructor. |
 | 4 | TCB invariant scanning | Needs initialized thread + corruption injection. |

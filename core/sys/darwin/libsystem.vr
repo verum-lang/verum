@@ -368,16 +368,16 @@ extern {
     public fn __ulock_wake(operation: UInt32, addr: &unsafe Byte, wake_value: UInt64) -> Int;
 
     /// TLS key create
-    public fn pthread_key_create(key: &mut PthreadKey, destructor: fn(&unsafe Byte)) -> Int32;
+    public fn pthread_key_create(key: *mut PthreadKey, destructor: fn(*mut Byte)) -> Int32;
 
     /// TLS key delete
     public fn pthread_key_delete(key: PthreadKey) -> Int32;
 
     /// TLS get specific
-    public fn pthread_getspecific(key: PthreadKey) -> &unsafe Byte;
+    public fn pthread_getspecific(key: PthreadKey) -> *mut Byte;
 
     /// TLS set specific
-    public fn pthread_setspecific(key: PthreadKey, value: &unsafe Byte) -> Int32;
+    public fn pthread_setspecific(key: PthreadKey, value: *const Byte) -> Int32;
 
     /// Get thread ID (macOS extension). C: `int pthread_threadid_np(pthread_t,
     /// uint64_t *)`.
@@ -692,8 +692,8 @@ extern {
 /// pthread_t type
 public type PthreadT is (Int);
 
-/// pthread_key_t type
-public type PthreadKey is (Int);
+/// Darwin defines pthread_key_t as an unsigned long.
+public type PthreadKey is USize;
 
 /// pthread_attr_t (opaque)
 public type PthreadAttr is {

@@ -8,12 +8,12 @@
 // @description: Tests for macOS TLS and context system.
 //
 // Coverage:
-// - TlsError: Error types and variant matching
+// - SysTlsError: Error types and variant matching
 // - Constants (MAX_CONTEXT_SLOTS, CONTEXT_STACK_DEPTH, TCB_MAGIC)
 // - get_errno, set_errno: Thread-local errno
 // - is_tls_initialized: TLS state check
 //
-// Note: Context operations (ctx_get/set/push/pop) use opaque &unsafe Byte
+// Note: Context operations (ctx_get/set/push/pop) use opaque *mut Byte
 // pointers and require TLS to be initialized. They are tested separately
 // in integration tests that run with the full runtime.
 //
@@ -24,7 +24,7 @@
 module test.stdlib.sys.darwin.tls_test;
 
 mount core.sys.darwin.tls.{
-    TlsError,
+    SysTlsError,
 
     is_tls_initialized,
     get_errno,
@@ -106,65 +106,65 @@ fn test_errno_operations() {
 @test
 fn test_tls_error_types() {
     // Create TlsError variants matching actual API
-    let not_init = TlsError.NotInitialized;
-    let already_init = TlsError.AlreadyInitialized;
-    let alloc_err = TlsError.AllocationFailed { code: 12 };
-    let slot_err = TlsError.InvalidSlot { slot: 42 };
-    let overflow_err = TlsError.StackOverflow { slot: 10 };
-    let underflow_err = TlsError.StackUnderflow { slot: 10 };
-    let invalid_tcb = TlsError.InvalidTcb;
-    let pthread_err = TlsError.PthreadError { code: 22 };
+    let not_init = SysTlsError.NotInitialized;
+    let already_init = SysTlsError.AlreadyInitialized;
+    let alloc_err = SysTlsError.AllocationFailed { code: 12 };
+    let slot_err = SysTlsError.InvalidSlot { slot: 42 };
+    let overflow_err = SysTlsError.StackOverflow { slot: 10 };
+    let underflow_err = SysTlsError.StackUnderflow { slot: 10 };
+    let invalid_tcb = SysTlsError.InvalidTcb;
+    let pthread_err = SysTlsError.PthreadError { code: 22 };
 
     // Pattern matching
     match not_init {
-        TlsError.NotInitialized => { /* ok */ }
+        SysTlsError.NotInitialized => { /* ok */ }
         _ => assert(false),
     }
 
     match already_init {
-        TlsError.AlreadyInitialized => { /* ok */ }
+        SysTlsError.AlreadyInitialized => { /* ok */ }
         _ => assert(false),
     }
 
     match alloc_err {
-        TlsError.AllocationFailed { code } => {
+        SysTlsError.AllocationFailed { code } => {
             assert(code == 12);
         }
         _ => assert(false),
     }
 
     match slot_err {
-        TlsError.InvalidSlot { slot } => {
+        SysTlsError.InvalidSlot { slot } => {
             assert(slot == 42);
         }
         _ => assert(false),
     }
 
     match overflow_err {
-        TlsError.StackOverflow { slot } => {
+        SysTlsError.StackOverflow { slot } => {
             assert(slot == 10);
         }
         _ => assert(false),
     }
 
     match underflow_err {
-        TlsError.StackUnderflow { slot } => {
+        SysTlsError.StackUnderflow { slot } => {
             assert(slot == 10);
         }
         _ => assert(false),
     }
 
     match invalid_tcb {
-        TlsError.InvalidTcb => { /* ok */ }
+        SysTlsError.InvalidTcb => { /* ok */ }
         _ => assert(false),
     }
 
     match pthread_err {
-        TlsError.PthreadError { code } => {
+        SysTlsError.PthreadError { code } => {
             assert(code == 22);
         }
         _ => assert(false),
     }
 
-    print("TlsError type tests passed");
+    print("SysTlsError type tests passed");
 }
