@@ -856,7 +856,7 @@ public fn randn<T: RealField>(shape: &[USize]) -> DynTensor<T>
 public fn rand<T: RealField>(shape: &[USize]) -> DynTensor<T>
     using [Random, ComputeDevice]
 {
-    let device = Device.current();
+    let device: Device = Device.current();
     assert(device is Device.CPU, "random tensor requires the CPU device");
     let count = shape_element_count(shape);
     let mut samples: List<Float> = List.with_capacity(count as Int);
@@ -1312,22 +1312,16 @@ public fn f1_score<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> 
 // Random sampling helpers (#74 Tier B)
 // =============================================================================
 
-// Bernoulli sampling: returns a tensor of 0/1 values with each
-// element being 1 with probability `p`.
-// #74 Tier B — composes `rand` (uniform [0,1)) + comparison
-// vs. threshold. The probabilistic semantics depend on the
-// `rand` primitive's RNG; for deterministic / seeded sampling
-// callers should plumb their own seed through `rand`'s thread-
-// local state (TENSOR_RAND honours the `VERUM_RAND_SEED` env
-// var when set).
+// An element is one when the uniform draw from the active Random
+// provider is below p. Each element consumes one draw in storage order.
 public fn bernoulli<T: RealField>(shape: &[USize], p: Float) -> DynTensor<T>
     using [Random, ComputeDevice]
 {
     assert(p >= 0.0 && p <= 1.0, "Bernoulli probability must be between zero and one");
-    let u = rand<T>(shape);
-    let threshold = full_like(&u, p as T);
-    let mask = lt(&u, &threshold);
-    { let res: DynTensor<T> = mask.cast(); res }
+    let u: DynTensor<T> = rand<T>(shape);
+    let threshold: DynTensor<T> = full_like(&u, p as T);
+    let mask: DynTensor<Bool> = lt(&u, &threshold);
+    mask.cast<T>()
 }
 
 // Categorical sample by argmax over softmax-of-logits + Gumbel
@@ -1339,11 +1333,11 @@ public fn bernoulli<T: RealField>(shape: &[USize], p: Float) -> DynTensor<T>
 public fn categorical_sample<T: RealField>(logits: &DynTensor<T>) -> DynTensor<USize>
     using [Random, ComputeDevice]
 {
-    let u = rand<T>(logits.shape());
+    let u: DynTensor<T> = rand<T>(logits.shape());
     // Gumbel(0, 1) = -log(-log(U)).
-    let neg_log_u = neg(&tensor_log(&u));
-    let gumbel = neg(&tensor_log(&neg_log_u));
-    let perturbed = add(logits, &gumbel);
+    let neg_log_u: DynTensor<T> = neg(&tensor_log(&u));
+    let gumbel: DynTensor<T> = neg(&tensor_log(&neg_log_u));
+    let perturbed: DynTensor<T> = add(logits, &gumbel);
     argmax_axis(&perturbed, -1)
 }
 

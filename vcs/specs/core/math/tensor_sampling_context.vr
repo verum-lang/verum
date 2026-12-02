@@ -1,0 +1,56 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, random, contexts
+
+module public_tensor_sampling;
+mount core.collections.list.List;
+mount core.context.random.Random;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, bernoulli, categorical_sample, from_list, top_k_accuracy};
+
+static mut DRAWS: Int = 0;
+
+type Alternating is ();
+implement Alternating {
+    public fn float(&self) -> Float {
+        unsafe { DRAWS += 1; }
+        if unsafe { DRAWS } % 2 == 1 { 0.125 } else { 0.875 }
+    }
+
+    public fn int(&self, max: Int) -> Int { (self.float() * (max as Float)) as Int }
+    public fn int_range(&self, min: Int, max: Int) -> Int { min + self.int(max - min) }
+    public fn bool(&self) -> Bool { self.float() < 0.5 }
+    public fn bytes(&self, count: Int) -> List<Byte> {
+        let mut bytes: List<Byte> = List.with_capacity(count);
+        for i in 0..count { bytes.push(self.int(256) as Byte); }
+        bytes
+    }
+}
+
+fn probe_sampling() -> Int {
+    provide Random = Alternating;
+    provide ComputeDevice = CPUDevice;
+    unsafe { DRAWS = 0; }
+    let flips: DynTensor<Float> = bernoulli<Float>(&[4], 0.5);
+    if flips.get(&[0]) != 1.0 || flips.get(&[1]) != 0.0 { return 11; }
+    if flips.get(&[2]) != 1.0 || flips.get(&[3]) != 0.0 { return 12; }
+    let weights: [Float; 4] = [100.0, -100.0, -100.0, 100.0];
+    let logits: DynTensor<Float> = from_list<Float>(&weights[..], &[2, 2]);
+    let classes: DynTensor<USize> = categorical_sample<Float>(&logits);
+    let scores: [Float; 4] = [5.0, 1.0, 1.0, 5.0];
+    let expected: DynTensor<Float> = from_list<Float>(&scores[..], &[2, 2]);
+    if classes.dim(0) != 2 || top_k_accuracy(&expected, &classes, 1) != 1.0 { return 13; }
+    if unsafe { DRAWS } != 8 { return 14; }
+    let never: DynTensor<Float> = bernoulli<Float>(&[2], 0.0);
+    let always: DynTensor<Float> = bernoulli<Float>(&[2], 1.0);
+    if never.get(&[0]) != 0.0 || never.get(&[1]) != 0.0 { return 15; }
+    if always.get(&[0]) != 1.0 || always.get(&[1]) != 1.0 { return 16; }
+    if unsafe { DRAWS } == 12 { 1 } else { 17 }
+}
+
+fn main() -> Int {
+    let result = probe_sampling();
+    if result == 1 { 0 } else { result }
+}
