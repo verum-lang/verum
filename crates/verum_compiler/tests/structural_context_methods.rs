@@ -36,7 +36,11 @@ fn nested_contexts(stamp: bool) -> VbcModule {
             outer * 100 + inside + need()
         }}"
     );
-    let mut ast = Parser::new(&source)
+    compile_contexts(&source, stamp)
+}
+
+fn compile_contexts(source: &str, stamp: bool) -> VbcModule {
+    let mut ast = Parser::new(source)
         .parse_module()
         .expect("context fixture grammar");
     let mut checker = TypeChecker::new();
@@ -52,6 +56,36 @@ fn nested_contexts(stamp: bool) -> VbcModule {
     VbcCodegen::with_config(CodegenConfig::new("demo.contexts"))
         .compile_module(&ast)
         .expect("context declarations")
+}
+
+#[test]
+fn generic_call_arguments_use_the_declared_result_of_each_context() {
+    let image = compile_contexts(
+        "
+        context Flag { fn value() -> Bool; }
+        context Count { fn value() -> Int; }
+        type Bits is { on: Bool };
+        implement Bits { fn value(&self) -> Bool { self.on } }
+        type Rows is { total: Int };
+        implement Rows { fn value(&self) -> Int { self.total } }
+        fn same<T>(item: T) -> T { item }
+        fn read() -> Int using [Flag as switch, Count] {
+            if same(switch.value()) { same(Count.value()) + 6 } else { 0 }
+        }
+        fn probe() -> Int {
+            provide Flag = Bits { on: true };
+            provide Count = Rows { total: 67 };
+            read()
+        }",
+        true,
+    );
+    let bytes = verum_vbc::serialize::serialize_module(&image).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [image, wire] {
+        let entry = image.find_function_by_name("demo.contexts.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
 }
 
 #[test]

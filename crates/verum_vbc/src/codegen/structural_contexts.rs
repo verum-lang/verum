@@ -209,6 +209,21 @@ impl VbcCodegen {
                 .ok_or_else(|| {
                     CodegenError::internal(format!("no declared context member {owner}.{member}"))
                 })?;
+            if let Some(span) = self.ctx.selected_call_result_span {
+                let result = self
+                    .type_by_id(id)
+                    .and_then(|context| context.variants.get(usize::from(position)))
+                    .and_then(|slot| slot.payload.as_ref())
+                    .and_then(|signature| match signature {
+                        crate::types::TypeRef::Function {
+                            is_async: false,
+                            return_type,
+                            ..
+                        } if !return_type.is_generic() => Some((**return_type).clone()),
+                        _ => None,
+                    });
+                self.ctx.declared_result_types.insert(span, result);
+            }
             Instruction::CallContextMethod {
                 dst,
                 receiver,
