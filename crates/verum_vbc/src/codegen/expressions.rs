@@ -5236,11 +5236,8 @@ impl VbcCodegen {
                     && let Some(ptr_reg) = self.compile_expr(raw_ptr_expr)?
                 {
                     let dst = self.ctx.alloc_temp();
-                    let packed = self.repr_c_field_offset(&type_name, field.as_str()).is_some()
-                        || self.repr_c_field_offset(
-                            Self::strip_generic_args(&type_name), field.as_str(),
-                        ).is_some();
-                    if !packed && !matches!(op, UnOp::RefUnsafe | UnOp::RefUnsafeMut) {
+                    let storage = self.raw_field_address_storage(&type_name, field.as_str());
+                    if storage == crate::encoding::FieldAddressStorage::Headerless && !matches!(op, UnOp::RefUnsafe | UnOp::RefUnsafeMut) {
                         let (ordinal, guessed) = self.resolve_field_index_flagged(
                             Some(&type_name), field.as_str(),
                         );
@@ -5259,21 +5256,7 @@ impl VbcCodegen {
                         self.ctx.free_temp(ptr_reg);
                         return Ok(Some(dst));
                     }
-                    let off = field_offset as u16;
-                    let mut operands = Vec::<u8>::with_capacity(6);
-                    Self::write_reg(&mut operands, dst.0);
-                    Self::write_reg(&mut operands, ptr_reg.0);
-                    operands.push((off & 0xFF) as u8);
-                    operands.push(((off >> 8) & 0xFF) as u8);
-                    // headerless:u8 — this arm is reached only through
-                    // `record_pointer_base`, i.e. a record BEHIND A RAW
-                    // POINTER, so the receiver never carries an
-                    // ObjectHeader. See FIELDADDR-HEADERLESS-1.
-                    operands.push(1u8);
-                    self.ctx.emit(Instruction::FfiExtended {
-                        sub_op: crate::instruction::SystemSubOpcode::StructFieldAddr.to_byte(),
-                        operands,
-                    });
+                    self.emit_field_address(dst, ptr_reg, field_offset as u16, storage);
                     self.ctx.free_temp(ptr_reg);
                     self.ctx.mark_raw_pointer(dst);
                     return Ok(Some(dst));
@@ -28445,6 +28428,21 @@ impl VbcCodegen {
         Some((raw_ptr.as_ref(), type_name))
     }
 
+    fn raw_field_address_storage(&self, owner: &str, field: &str) -> crate::encoding::FieldAddressStorage {
+        use crate::encoding::FieldAddressStorage;
+        self.repr_c_field(owner, field)
+            .map_or(FieldAddressStorage::Headerless, |layout| FieldAddressStorage::Foreign(layout.offset))
+    }
+
+    fn emit_field_address(
+        &mut self, dst: Reg, receiver: Reg, slot: u16, storage: crate::encoding::FieldAddressStorage,
+    ) {
+        self.ctx.emit(Instruction::FfiExtended {
+            sub_op: crate::instruction::SystemSubOpcode::StructFieldAddr.to_byte(),
+            operands: crate::encoding::encode_field_address(dst, receiver, slot, storage),
+        });
+    }
+
     /// Tries to compile a struct-field address pattern: `&receiver.field as *const T`
     /// (or `&mut receiver.field as *mut T`).
     ///
@@ -28554,36 +28552,12 @@ impl VbcCodegen {
 
         let dst = self.ctx.alloc_temp();
 
-        // Encode operands: dst, recv_reg, offset_lo:u8, offset_hi:u8,
-        // headerless:u8
-        //
-        // **FIELDADDR-HEADERLESS-1 (T1159)** — the fifth byte says
-        // whether the receiver is a RECORD BEHIND A RAW POINTER rather
-        // than a heap object. Only this site knows: `ptr_base` is
-        // `Some` for exactly that shape, and it used to be computed and
-        // thrown away.
-        //
-        // It matters because a heap object carries a 24-byte
-        // ObjectHeader and a `cbgr_alloc` block does NOT — its field
-        // slots start at the user pointer. The interpreter discovers
-        // this at runtime from its live-extent index
-        // (`bridge_extent_room`); AOT has no such index and hardcoded
-        // `24 + field_offset`, so `&(*self.ptr).strong_count` on a
-        // `Shared` landed 24 bytes past the count and read 0. Carrying
-        // the fact in the instruction is what lets both tiers agree
-        // without AOT needing a runtime table.
-        let mut operands = Vec::<u8>::with_capacity(6);
-        Self::write_reg(&mut operands, dst.0);
-        Self::write_reg(&mut operands, recv_reg.0);
-        operands.push((field_offset & 0xFF) as u8);
-        operands.push(((field_offset >> 8) & 0xFF) as u8);
-        operands.push(u8::from(ptr_base.is_some()));
-
-        self.ctx.emit(Instruction::FfiExtended {
-            sub_op: crate::instruction::SystemSubOpcode::StructFieldAddr.to_byte(),
-            operands,
-        });
-
+        let storage = if ptr_base.is_some() {
+            self.raw_field_address_storage(&type_name, field_name)
+        } else {
+            crate::encoding::FieldAddressStorage::Managed
+        };
+        self.emit_field_address(dst, recv_reg, field_offset, storage);
         self.ctx.free_temp(recv_reg);
         self.ctx.mark_raw_pointer(dst);
 
@@ -44742,23 +44716,11 @@ impl VbcCodegen {
     /// as a denormal float. Bridge/FFI memory is the case where the C
     /// layout is also the storage layout, and that is A31's territory.
     fn abi_field_offset(&self, type_name: &str, field_name: &str) -> Option<i64> {
-        if let Some(off) = self.repr_c_field_offset(type_name, field_name) {
-            return Some(off);
-        }
-        if let Some(off) =
-            self.repr_c_field_offset(Self::strip_generic_args(type_name), field_name)
-        {
-            return Some(off);
-        }
-        self.compute_field_offset(type_name, field_name)
+        self.repr_c_field(type_name, field_name)
+            .map(|field| i64::from(field.offset))
+            .or_else(|| self.compute_field_offset(type_name, field_name))
     }
 
-    /// The C-ABI byte offset of `field` in a `@repr(C)` type, read from the
-    /// layout the compiler already built for it.
-    ///
-    /// `None` means "this type is not `@repr(C)`" (or the field is not one
-    /// of its declared fields) — a question about a different layout, not a
-    /// failure, so the caller falls through to the slot model.
     /// Render a `static_assert` condition compactly enough to name it in
     /// the failure. Not a pretty-printer — just the shapes const-eval
     /// understands, so the message says WHICH assertion failed.
@@ -45197,15 +45159,11 @@ impl VbcCodegen {
         }
     }
 
-    fn repr_c_field_offset(&self, type_name: &str, field_name: &str) -> Option<i64> {
-        // The DECLARATION decides, not the layout table: `repr_c_types` also
-        // holds records that merely cross an extern boundary, and those keep
-        // Verum's slot representation (they are marshalled AT the boundary).
-        if !self.declared_repr_c.contains(type_name) {
-            return None;
-        }
-        let layout_idx = *self.repr_c_types.get(type_name)?;
-        let layout = self.ffi_layouts.get(layout_idx as usize)?;
+    /// Look up the native field of the selected record declaration.
+    fn repr_c_field(&self, type_name: &str, field_name: &str) -> Option<&crate::module::FfiStructField> {
+        let record = self.ffi_record_layout(Self::strip_generic_args(type_name))
+            .filter(|layout| layout.declared_repr_c)?;
+        let layout = self.ffi_layouts.get(record.index as usize)?;
         // `FfiStructField::name` is NOT an index into `ctx.strings`: FFI
         // field names are interned by `intern_field_name`, which runs its
         // own counter (`field_name_indices` / `next_field_id`). Reading the
@@ -45218,7 +45176,6 @@ impl VbcCodegen {
             .fields
             .iter()
             .find(|f| f.name.0 == want)
-            .map(|f| i64::from(f.offset))
     }
 
     /// Compiles type expression in expression position

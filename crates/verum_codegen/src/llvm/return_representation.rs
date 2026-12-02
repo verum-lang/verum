@@ -1682,9 +1682,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::FfiExtended { sub_op, operands }
                     if *sub_op == verum_vbc::instruction::SystemSubOpcode::StructFieldAddr as u8 =>
                 {
-                    let mut cursor = 0;
-                    let mut reg = || verum_vbc::encoding::decode_reg(operands, &mut cursor);
-                    let (Ok(dst), Ok(base)) = (reg(), reg()) else {
+                    let Ok(([dst, base], _, _)) = verum_vbc::encoding::decode_field_address(operands, &mut 0) else {
                         return BodyFacts::unknown(instructions.len());
                     };
                     let boxed = sites.get(&pc).is_some_and(|markers|

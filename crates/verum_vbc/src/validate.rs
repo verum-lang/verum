@@ -997,6 +997,24 @@ impl<'a> Validator<'a> {
                     Err(error) => self.errors.push(error),
                 }
             }
+            Instruction::FfiExtended { sub_op, operands }
+                if *sub_op == crate::instruction::SystemSubOpcode::StructFieldAddr.to_byte() =>
+            {
+                match crate::encoding::decode_field_address(operands, &mut 0) {
+                    Ok((registers, _, storage)) => {
+                        for reg in registers { self.check_reg(reg, max_reg, &func_name); }
+                        if matches!(storage, crate::encoding::FieldAddressStorage::Foreign(_))
+                            && self.module.header.version_minor < crate::format::FOREIGN_FIELD_ADDRESS_VERSION
+                        {
+                            self.errors.push(VbcError::InvalidInstructionEncoding {
+                                offset: instr_start,
+                                reason: "a distinct foreign field offset requires VBC 2.90".into(),
+                            });
+                        }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
             Instruction::SysExtended { sub_op, operands } => {
                 use crate::instruction::SysSubOpcode;
                 let Some(operation) = SysSubOpcode::from_byte(*sub_op) else { return };

@@ -297,6 +297,56 @@ pub fn decode_record_field_projection(
     Ok((registers, decode_record_field_selector(data, cursor)?))
 }
 
+/// Physical storage described by a field-address instruction. Older modules
+/// omitted the storage byte and did not publish a typed slot to native callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldAddressStorage {
+    Legacy,
+    Managed,
+    Headerless,
+    /// Byte offset in an external C record, alongside the managed slot offset.
+    Foreign(u32),
+}
+
+/// The two registers use independent variable-length encodings.
+pub fn decode_field_address(
+    data: &[u8], cursor: &mut usize,
+) -> VbcResult<([Reg; 2], u16, FieldAddressStorage)> {
+    let regs = [decode_reg(data, cursor)?, decode_reg(data, cursor)?];
+    let slot = decode_u16(data, cursor)?;
+    let storage = match &data[*cursor..] {
+        [] => FieldAddressStorage::Legacy,
+        [0] => FieldAddressStorage::Managed,
+        [1] => FieldAddressStorage::Headerless,
+        [2, a, b, c, d] => FieldAddressStorage::Foreign(u32::from_le_bytes([*a, *b, *c, *d])),
+        _ => return Err(VbcError::InvalidInstructionEncoding {
+            offset: *cursor, reason: "invalid record field address storage".into(),
+        }),
+    };
+    *cursor = data.len();
+    Ok((regs, slot, storage))
+}
+
+/// Preserve the storage identity even when a foreign and managed offset coincide.
+pub fn encode_field_address(
+    dst: Reg, receiver: Reg, slot: u16, storage: FieldAddressStorage,
+) -> Vec<u8> {
+    let mut operands = Vec::new();
+    encode_reg(dst, &mut operands);
+    encode_reg(receiver, &mut operands);
+    encode_u16(slot, &mut operands);
+    match storage {
+        FieldAddressStorage::Legacy => {}
+        FieldAddressStorage::Managed => operands.push(0),
+        FieldAddressStorage::Headerless => operands.push(1),
+        FieldAddressStorage::Foreign(offset) => {
+            operands.push(2);
+            encode_u32(offset, &mut operands);
+        }
+    }
+    operands
+}
+
 /// Name remapping keeps the original bytes of both registers and replaces the selector.
 pub(crate) fn decode_record_field_selector(data: &[u8], cursor: &mut usize) -> VbcResult<u32> {
     let start = *cursor;

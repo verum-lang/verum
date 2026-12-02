@@ -87,3 +87,39 @@ fn wide_record_projections_write_only_the_declared_field() {
     }
     source_image::run_module(module, |_| {});
 }
+
+#[test]
+fn addresses_in_a_mapped_c_record_use_the_darwin_layout() {
+    source_image::run(r#"module mapped_record;
+        @repr(C) type Fields is { tag: Byte, left: Int32, right: UInt64 };
+        extern "C" {
+            fn mmap(address: *mut Byte, size: USize, prot: Int32, flags: Int32,
+                    descriptor: Int32, offset: Int64) -> *mut Byte;
+            fn munmap(address: *mut Byte, size: USize) -> Int32;
+        }
+        fn left(record: *mut Fields) -> *mut Int32 {
+            unsafe { &mut (*record).left as *mut Int32 }
+        }
+        fn right(record: *mut Fields) -> *const UInt64 {
+            unsafe { &(*record).right as *const UInt64 }
+        }
+        fn tag(record: *mut Fields) -> *const Byte {
+            unsafe { &(*record).tag as *const Byte }
+        }
+        fn main() -> Int {
+            let region = unsafe { mmap(0 as *mut Byte, 4096, 3, 0x1002, -1, 0) };
+            let base = region as Int;
+            if base == -1 { return 11; }
+            let record = region as *mut Fields;
+            let a = left(record) as Int;
+            let b = right(record) as Int;
+            let first = tag(record) as Int;
+            let closed = unsafe { munmap(region, 4096) };
+            if closed != 0 { return 12; }
+            if a - base != 4 { return 13; }
+            if b - base != 8 { return 14; }
+            if first != base { return 15; }
+            73
+        }
+    "#);
+}

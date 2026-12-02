@@ -497,13 +497,9 @@ fn ffi_extended_body(
         Some(SystemSubOpcode::StructFieldAddr) => {
             // Expose a physical field address for a pointer cast. Managed records
             // and raw ABI storage have distinct payload layouts.
-            let dst = read_reg(state)?;
-            let obj_reg = read_reg(state)?;
-            let offset_lo = read_u8(state)? as u16;
-            let offset_hi = read_u8(state)? as u16;
-            let field_offset = (offset_hi << 8) | offset_lo;
-            // An address outside the heap is valid only for a raw ABI receiver.
-            let headerless = read_u8(state)? != 0;
+            use crate::encoding::FieldAddressStorage;
+            let ([dst, obj_reg], field_offset, storage) =
+                read_operand(state, crate::encoding::decode_field_address)?;
 
             let obj_val = state.get_reg(obj_reg);
 
@@ -616,12 +612,16 @@ fn ffi_extended_body(
             } else {
                 // An unsafe external record uses its declared ABI layout.
                 // A managed object requires a live allocation in this heap.
-                if !headerless {
-                    return Err(InterpreterError::InvalidOperand {
-                        message: "StructFieldAddr: managed record has no live allocation".into(),
-                    });
-                }
-                obj_ptr.wrapping_add(offset)
+                let byte_offset = match storage {
+                    FieldAddressStorage::Foreign(native) => native as usize,
+                    FieldAddressStorage::Headerless => offset,
+                    FieldAddressStorage::Managed | FieldAddressStorage::Legacy => {
+                        return Err(InterpreterError::InvalidOperand {
+                            message: "StructFieldAddr: managed record has no live allocation".into(),
+                        });
+                    }
+                };
+                obj_ptr.wrapping_add(byte_offset)
             };
             if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceFieldaddr) {
                 eprintln!("[fieldaddr-ok] obj={obj_ptr:p} field_addr={field_addr:p} offset={offset}");

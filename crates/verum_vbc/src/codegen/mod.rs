@@ -781,6 +781,13 @@ struct PendingConstant {
     lexical_scopes: Vec<ConstantScope>,
 }
 
+#[derive(Clone, Copy)]
+struct NativeRecordLayout {
+    index: u16,
+    /// The record itself declares a C layout, including when projected from a foreign pointer.
+    declared_repr_c: bool,
+}
+
 /// AST-to-VBC code generator: owns the module under construction (string /
 /// constant / type pools, function descriptors, bytecode) plus the resolution
 /// tables — mounts, protocol registry, blanket impls — consulted while
@@ -918,20 +925,10 @@ pub struct VbcCodegen {
     /// FFI struct layouts for @repr(C) types.
     ffi_layouts: Vec<FfiStructLayout>,
 
-    /// Map from type name to FFI layout index (for @repr(C) struct types).
-    /// This allows FFI function signatures to reference struct types by layout index.
-    repr_c_types: std::collections::HashMap<String, u16>,
-    /// Types whose C layout was generated because the DECLARATION carries
-    /// `@repr(C)`, as opposed to those that merely appear in an extern
-    /// signature.
-    ///
-    /// `repr_c_types` conflates the two, and the difference decides the
-    /// in-memory representation: a `@repr(C)` record IS laid out the C way,
-    /// while a plain record referenced by an extern function keeps Verum's
-    /// slot representation and is marshalled only AT the boundary. Reading
-    /// C offsets for the latter would relocate every field access on a type
-    /// that never asked for it.
-    declared_repr_c: std::collections::HashSet<String>,
+    /// Native record layouts are selected by the same nominal declaration as the record.
+    ffi_record_layouts: Map<TypeId, NativeRecordLayout>,
+    /// Fixed C arrays have a structural element layout and extent.
+    ffi_array_layouts: Map<Text, u16>,
 
     /// Pending import aliases to resolve after all declarations are collected.
     /// Maps (qualified_path, alias_name) pairs for deferred resolution.
@@ -2376,8 +2373,8 @@ impl VbcCodegen {
             context_layers: std::collections::HashMap::new(),
             // FFI struct layouts for @repr(C) types
             ffi_layouts: Vec::new(),
-            repr_c_types: std::collections::HashMap::new(),
-            declared_repr_c: std::collections::HashSet::new(),
+            ffi_record_layouts: Map::new(),
+            ffi_array_layouts: Map::new(),
             // Deferred imports for multi-file modules
             pending_imports: Vec::new(),
             mount_aliases_buffer: Vec::new(),
@@ -14046,6 +14043,10 @@ impl VbcCodegen {
         self.bitfield_types.insert(type_name.to_string(), layout);
     }
 
+    fn ffi_record_layout(&self, name: &str) -> Option<&NativeRecordLayout> {
+        self.ffi_record_layouts.get(&self.nominal_type_id(name)?)
+    }
+
     /// Generates an FfiStructLayout for a @repr(C) record type.
     ///
     /// Calculates C-compatible struct layout with proper field alignment and padding.
@@ -14129,8 +14130,11 @@ impl VbcCodegen {
         let mut layout = FfiStructLayout::new(struct_name_id, current_offset, max_align);
         layout.fields = layout_fields.into();
 
-        // Store type name to layout index mapping
-        self.repr_c_types.insert(type_name.to_string(), layout_idx);
+        let owner = self.ctx.current_source_module.as_deref().unwrap_or(&self.config.module_name);
+        let identity = crate::module::qualify_module_name(owner, type_name);
+        let id = self.type_name_to_id.get(&identity).copied().ok_or_else(||
+            CodegenError::unsupported_expr(format!("native record {identity} has no declared type")))?;
+        self.ffi_record_layouts.insert(id, NativeRecordLayout { index: layout_idx, declared_repr_c: false });
         self.ffi_layouts.push(layout);
         self.validate_ffi_layout_depth(layout_idx)?;
 
@@ -14147,9 +14151,9 @@ impl VbcCodegen {
     fn ffi_nested_layout_index(&self, c_type: CType, ty: &verum_ast::ty::Type) -> Option<u16> {
         if c_type == CType::StructValue
             && let Some(name) = Self::ffi_referenced_struct_name(ty)
-            && let Some(&idx) = self.repr_c_types.get(&name)
+            && let Some(layout) = self.ffi_record_layout(&name)
         {
-            return Some(idx);
+            return Some(layout.index);
         }
         None
     }
@@ -14211,7 +14215,7 @@ impl VbcCodegen {
     /// valid layout regardless of source order.
     ///
     /// Root cause this closes: `verum_type_to_ctype` only maps a record type
-    /// to a struct C-type when the type is already present in `repr_c_types`,
+    /// to a struct C-type when the type is already registered for its nominal declaration,
     /// and layouts were previously generated ONLY for `@repr(C)` records, ONLY
     /// during Pass 2's `register_type_constructors`. In the stdlib the extern
     /// block precedes the struct declarations it references (e.g.
@@ -14231,7 +14235,7 @@ impl VbcCodegen {
     /// Scope is deliberately tight: only records ACTUALLY referenced by an
     /// extern signature get a layout (non-FFI records are untouched), and the
     /// generation is idempotent against `@repr(C)` records that Pass 2 also
-    /// handles (guarded by `repr_c_types` membership on both sides).
+    /// handles (keyed by declaration on both sides).
     fn pregenerate_ffi_struct_layouts(&mut self, module: &Module) -> CodegenResult<()> {
         use verum_ast::decl::{FunctionParamKind, TypeDeclBody};
 
@@ -14300,7 +14304,7 @@ impl VbcCodegen {
         //
         //    SORTED, and that is not tidiness. `needed` is a `HashSet`, whose
         //    iteration order Rust randomises per process. A record with a
-        //    record-typed field is sized from `repr_c_types`, so hash order
+        //    record-typed field is sized from its registered native layout, so hash order
         //    decided whether the NESTED type's layout existed yet when the
         //    OUTER type was laid out — nested first gave `CType::StructValue`,
         //    outer first gave `CType::Ptr`, and the two answers are eight
@@ -14312,7 +14316,7 @@ impl VbcCodegen {
         let mut ordered: Vec<String> = needed.into_iter().collect();
         ordered.sort();
         for name in ordered {
-            if self.repr_c_types.contains_key(&name) {
+            if self.ffi_record_layout(&name).is_some() {
                 continue;
             }
             if let Some(fields) = record_fields.get(&Text::from(name.as_str())) {
@@ -14550,7 +14554,7 @@ impl VbcCodegen {
                         let name = path.to_string();
 
                         // Check if this is a @repr(C) struct type
-                        if self.repr_c_types.contains_key(&name) {
+                        if self.ffi_record_layout(&name).is_some() {
                             return CType::StructValue;
                         }
 
@@ -14622,7 +14626,7 @@ impl VbcCodegen {
                         // Check if the inner type is a @repr(C) struct - use StructPtr
                         if let TypeKind::Path(path) = &inner.kind {
                             let name = path.to_string();
-                            if self.repr_c_types.contains_key(&name) {
+                            if self.ffi_record_layout(&name).is_some() {
                                 return CType::StructPtr;
                             }
                         }
@@ -14651,7 +14655,7 @@ impl VbcCodegen {
                     // Direct struct type
                     TypeKind::Path(path) => {
                         let name = path.to_string();
-                        self.repr_c_types.get(&name).copied()
+                        self.ffi_record_layout(&name).map(|layout| layout.index)
                     }
                     // Reference to struct type - extract the inner type.
                     // All three CBGR tiers, for the reason spelled out at
@@ -14665,7 +14669,7 @@ impl VbcCodegen {
                     | TypeKind::Pointer { inner, .. } => {
                         if let TypeKind::Path(path) = &inner.kind {
                             let name = path.to_string();
-                            self.repr_c_types.get(&name).copied()
+                            self.ffi_record_layout(&name).map(|layout| layout.index)
                         } else {
                             None
                         }
@@ -15635,20 +15639,13 @@ impl VbcCodegen {
             // Record types: register the type name as a constructor
             // For `type Point is { x: Int, y: Int }`, register `Point` as constructor
             TypeDeclBody::Record(fields) => {
-                // Check for @repr(C) attribute - generate FFI struct layout if present.
-                // The `!contains_key` guard keeps this idempotent with
-                // `pregenerate_ffi_struct_layouts` (#32), which may already have
-                // generated a layout for this record if an extern signature
-                // references it.
+                let type_id = self.claim_local_type_id(&type_name);
                 if self.has_repr_c(&type_decl.attributes) {
-                    // Record the DECLARATION fact separately from the layout
-                    // table: `repr_c_types` also collects records that only
-                    // appear in an extern signature, and those keep Verum's
-                    // slot representation.
-                    self.declared_repr_c.insert(type_name.clone());
-                    if !self.repr_c_types.contains_key(&type_name) {
+                    if !self.ffi_record_layouts.contains_key(&type_id) {
                         self.generate_ffi_struct_layout(&type_name, fields)?;
                     }
+                    self.ffi_record_layouts.get_mut(&type_id)
+                        .or_internal("declared C record layout has no matching owner")?.declared_repr_c = true;
                 }
 
                 // Check for @bitfield attribute - generate accessor methods
@@ -15656,9 +15653,6 @@ impl VbcCodegen {
                     let byte_order = self.get_byte_order(&type_decl.attributes);
                     self.generate_bitfield_accessors(&type_name, fields, byte_order);
                 }
-
-                // Use pre-allocated TypeId from Pass 1.5, or allocate a new one
-                let type_id = self.claim_local_type_id(&type_name);
 
                 // Generic parameters are populated below by the
                 // bounds-and-defaults pass (search for "Also populate
@@ -15717,10 +15711,9 @@ impl VbcCodegen {
                 type_desc.alignment = type_align;
                 // Property layout is declaration-owned; object fields retain
                 // their existing Value-slot extent even for repr(C) records.
-                type_desc.declared_layout = if self.declared_repr_c.contains(&type_name) {
+                type_desc.declared_layout = if let Some(record) = self.ffi_record_layouts.get(&type_id).filter(|r| r.declared_repr_c) {
                     if type_decl.generics.is_empty() {
-                        self.repr_c_types.get(&type_name)
-                            .and_then(|index| self.ffi_layouts.get(*index as usize))
+                        self.ffi_layouts.get(record.index as usize)
                             .map(|layout| crate::types::DeclaredTypeLayout {
                                 size: u64::from(layout.size), alignment: u64::from(layout.align),
                             })

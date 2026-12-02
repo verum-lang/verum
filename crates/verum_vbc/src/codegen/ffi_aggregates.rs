@@ -41,7 +41,7 @@ impl VbcCodegen {
                     )
                 })?;
             let name = format!("<array:{element_type:?}:{width}:{nested:?};{count}>");
-            let index = if let Some(index) = self.repr_c_types.get(&name) {
+            let index = if let Some(index) = self.ffi_array_layouts.get_borrowed(name.as_str()) {
                 *index
             } else {
                 let index = u16::try_from(self.ffi_layouts.len()).map_err(|_| {
@@ -61,13 +61,13 @@ impl VbcCodegen {
                     });
                 }
                 self.ffi_layouts.push(layout);
-                self.repr_c_types.insert(name, index);
+                self.ffi_array_layouts.insert(name.into(), index);
                 index
             };
             return Ok((CType::StructValue, bytes, align, Some(index)));
         }
         if let Some(name) = Self::ffi_referenced_struct_name(ty)
-            && !self.repr_c_types.contains_key(&name)
+            && self.ffi_record_layout(&name).is_none()
         {
             if active.iter().any(|entry| entry.as_str() == name)
                 && matches!(ty.kind, TypeKind::Path(_))

@@ -10874,6 +10874,8 @@ fn load_returned_slot_address<'ctx>(
             ctx.func_name_index()
                 .and_then(|ix| ix.find_by_name(callee_name))
                 .and_then(|entry| vbc.functions.get(entry.index))
+                .filter(|fd| !matches!(fd.return_type,
+                    TypeRef::Reference { tier: verum_vbc::types::CbgrTier::Tier2, .. }))
                 .and_then(|fd| fd.instructions.as_ref())
         })
         .map(|callee| returned_reference_kind(callee))
@@ -24430,10 +24432,20 @@ fn returned_register_kind(
                 return ReturnedReference::SlotAddress;
             }
             verum_vbc::Instruction::FfiExtended { sub_op, operands }
-                if *sub_op == FFI_SUB_STRUCT_FIELD_ADDR && operands.len() >= 3 =>
+                if *sub_op == verum_vbc::instruction::SystemSubOpcode::StructFieldAddr.to_byte() =>
             {
-                if op_reg(operands, 0) == r {
-                    return ReturnedReference::SlotAddress;
+                use verum_vbc::encoding::{decode_field_address, FieldAddressStorage};
+                let Ok(([dst, _], _, storage)) = decode_field_address(operands, &mut 0) else {
+                    return ReturnedReference::None;
+                };
+                if dst.0 == r {
+                    // A C field can be a single byte. It never authorizes loading
+                    // a machine word at the call site as a Verum value slot.
+                    return if matches!(storage, FieldAddressStorage::Foreign(_)) {
+                        ReturnedReference::None
+                    } else {
+                        ReturnedReference::SlotAddress
+                    };
                 }
             }
             verum_vbc::Instruction::CbgrExtended { sub_op, operands }
@@ -24464,11 +24476,6 @@ fn returned_register_kind(
 /// `returns_slot_address` above, which has to recognise the same opcode
 /// in a CALLEE's instruction list.
 const CBGR_SUB_REF_FIELD: u8 = 0x0C;
-
-/// `FfiSubOpcode::StructFieldAddr` — `&self.field` as a real heap
-/// address, which is what an `unsafe { &(*ptr).field }` accessor emits.
-/// The second producer `returns_slot_address` must recognise.
-const FFI_SUB_STRUCT_FIELD_ADDR: u8 = 0x4F;
 
 /// Byte offset of `SharedInner<T>.value` from the start of the
 /// `cbgr_alloc` block that holds it — `{ strong_count: UInt32,
@@ -34977,67 +34984,25 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
         }
 
         Some(SystemSubOpcode::StructFieldAddr) => {
-            // Get raw heap address of a struct field — task #37 closure.
-            //
-
-            // Format: dst:reg, obj:reg, offset_lo:u8, offset_hi:u8
-            // Result: dst = obj_ptr + OBJECT_HEADER_SIZE + field_offset
-            //
-
-            // Mirror of the Tier-0 interpreter handler (handlers/ffi_extended.rs).
-            // GEP at i8 element type so the offset is a simple byte add.
-            if operands.len() < 4 {
-                return Err(LlvmLoweringError::internal(
-                    "StructFieldAddr: insufficient operands",
-                ));
-            }
-            let mut cursor = 0usize;
-            let dst_reg = read_reg_varlen(operands, &mut cursor)?;
-            let base_reg = read_reg_varlen(operands, &mut cursor)?;
-            let [lo, hi, rest @ ..] = &operands[cursor..] else {
-                return Err(LlvmLoweringError::unsupported("missing StructFieldAddr byte offset"));
+            use verum_vbc::encoding::{decode_field_address, FieldAddressStorage};
+            let ([dst, receiver], slot, storage) = decode_field_address(operands, &mut 0)
+                .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
+            let dst_reg = dst.0;
+            let base = ctx.get_register(receiver.0)?;
+            let (base, total_offset) = match storage {
+                FieldAddressStorage::Foreign(offset) => (base, u64::from(offset)),
+                FieldAddressStorage::Headerless => (base, u64::from(slot)),
+                FieldAddressStorage::Managed | FieldAddressStorage::Legacy => (
+                    ctx.reference_value_view(receiver.0, base)?,
+                    RuntimeLowering::OBJECT_HEADER_SIZE + u64::from(slot),
+                ),
             };
-            let field_offset = u64::from(u16::from_le_bytes([*lo, *hi]));
-            // OBJECT_HEADER_SIZE = 24 (matches verum_vbc::interpreter::heap::OBJECT_HEADER_SIZE).
-            // We hardcode here rather than introduce a Rust-side cross-crate
-            // constant import because the layout is part of the ABI contract.
-            //
-            // **FIELDADDR-HEADERLESS-1 (T1159)** — but a `cbgr_alloc`
-            // block is HEADERLESS: its field slots start at the user
-            // pointer, so the 24-byte skip lands past the field. The
-            // SAFETY note below claims receivers are "proven to live in
-            // the heap (registered struct types)", and that premise is
-            // false for a record reached through `&unsafe T`.
-            //
-            // Measured: `Shared.strong_count` reads
-            // `&(*self.ptr).strong_count`, `self.ptr` names a
-            // `cbgr_alloc` block, and the emitted IR was
-            // `getelementptr i8, ptr %sf_obj, i64 24` — 24 bytes past a
-            // 24-byte payload. The count read 0 under AOT while the
-            // interpreter read 1.
-            //
-            // The interpreter answers this from its live-extent index
-            // (`bridge_extent_room`); AOT has no such table, so the
-            // EMITTER now carries the fact in a fifth operand byte — it
-            // is the only place that knows, and it knew all along
-            // (`record_pointer_base` computed it and threw it away).
-            let headerless = match rest {
-                [] | [0] => false,
-                [1] => true,
-                _ => return Err(LlvmLoweringError::unsupported("invalid StructFieldAddr storage kind")),
-            };
-            let base = ctx.get_register(base_reg)?;
-            let base = if headerless { base } else { ctx.reference_value_view(base_reg, base)? };
             let obj_ptr = as_ptr(ctx, base, "sf_obj")?;
-            let total_offset = if headerless { field_offset } else { 24u64 + field_offset };
             let i8_ty = ctx.llvm_context().i8_type();
             let i64_ty = ctx.types().i64_type();
             let offset_const = i64_ty.const_int(total_offset, false);
-            // SAFETY: Verum codegen only emits StructFieldAddr for receivers
-            // proven to live in the heap (registered struct types) and for
-            // field_offsets pre-validated against the struct's data section
-            // size by compute_field_offset; the GEP therefore stays within
-            // the live allocation.
+            // SAFETY: this non-inbounds byte GEP computes the selected address
+            // without accessing memory. The pointee is the declared ABI or VM slot.
             let field_ptr = unsafe {
                 ctx.builder()
                     .build_gep(i8_ty, obj_ptr, &[offset_const], "sf_field_ptr")
@@ -35046,7 +35011,7 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
             ctx.set_register(dst_reg, field_ptr.into());
             // A declared boxed-record field occupies a Value slot. Raw foreign
             // fields can be narrower and legacy operands carry no storage witness.
-            if rest == [0] && field_offset.is_multiple_of(8) {
+            if storage == FieldAddressStorage::Managed && slot.is_multiple_of(8) {
                 ctx.record_reference_site(super::native_call::ReferenceSiteKind::SlotOutput(dst_reg));
             }
             Ok(())

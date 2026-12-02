@@ -13,6 +13,93 @@ use verum_vbc::{
     value::Value,
 };
 
+#[test]
+fn same_named_record_declarations_keep_their_own_foreign_layouts() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::deserialize::deserialize_module_validated;
+
+    let narrow = Parser::new(r#"module narrow;
+        @repr(C) type Fields is { tag: Byte, left: Int32 };
+        fn address(p: *mut Fields) -> *mut Int32 { unsafe { &mut (*p).left as *mut Int32 } }
+    "#).parse_module().unwrap();
+    let wide = Parser::new(r#"module wide;
+        @repr(C) type Fields is { tag: Int64, left: Int32 };
+        fn address(p: *mut Fields) -> *mut Int32 { unsafe { &mut (*p).left as *mut Int32 } }
+    "#).parse_module().unwrap();
+    let plain = Parser::new(r#"module marshalled;
+        type Fields is { tag: Byte, left: Int32 };
+        extern "C" { fn consume(value: *mut Fields); }
+        fn address(p: *mut Fields) -> *mut Int32 { unsafe { &mut (*p).left as *mut Int32 } }
+    "#).parse_module().unwrap();
+    for units in [[&narrow, &wide, &plain], [&plain, &wide, &narrow]] {
+        let mut codegen = VbcCodegen::new();
+        codegen.initialize();
+        codegen.collect_unit_declarations(&units).unwrap();
+        codegen.resolve_pending_imports();
+        codegen.compile_unit_items(&units, ItemFailurePolicy::Strict).unwrap();
+        let module = codegen.finalize_module().unwrap();
+        let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+        for image in [module, wire] {
+            let entries = [("narrow.address", 4), ("wide.address", 8), ("marshalled.address", 8)]
+                .map(|(name, offset)| (image.find_function_by_name(name).unwrap(), offset));
+            let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+            let mut storage = [0_u64; 2];
+            let base = storage.as_mut_ptr().cast::<u8>();
+            for (entry, offset) in entries {
+                let field = vm.execute_function_with_args(entry, &[Value::from_ptr(base)]).unwrap();
+                assert_eq!(field.as_ptr::<u8>(), base.wrapping_add(offset));
+            }
+        }
+    }
+}
+
+#[test]
+fn field_addresses_follow_the_storage_of_mixed_width_c_records() {
+    use verum_vbc::deserialize::deserialize_module_validated;
+
+    #[repr(C)]
+    struct NativeFields { tag: u8, left: i32, right: u64 }
+
+    let source = r#"module mixed_fields;
+        @repr(C) type Fields is { tag: Byte, left: Int32, right: UInt64 };
+        fn left(p: *mut Fields) -> *mut Int32 { unsafe { &mut (*p).left as *mut Int32 } }
+        fn right(p: *mut Fields) -> &UInt64 { unsafe { &(*p).right } }
+        fn managed() -> Int {
+            let mut item = Fields { tag: 73, left: -31, right: 41_u64 };
+            unsafe { *(&mut item.left as *mut Int32) = -123; };
+            if item.left == -123 && item.right == 41_u64 { item.tag as Int } else { 1 }
+        }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let module = VbcCodegen::new().compile_module(&ast).unwrap();
+    let loaded = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    let mut older = module.clone();
+    older.header.version_minor = verum_vbc::format::FOREIGN_FIELD_ADDRESS_VERSION - 1;
+    assert!(validate_module(&older).is_err());
+    for image in [module, loaded] {
+        let left = image.find_function_by_name("mixed_fields.left").unwrap();
+        let right = image.find_function_by_name("mixed_fields.right").unwrap();
+        let managed = image.find_function_by_name("mixed_fields.managed").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        let mut c = NativeFields { tag: 41, left: -99, right: 43 };
+        let raw = Value::from_ptr(&raw mut c);
+        for (entry, expected) in [(left, (&raw mut c.left).addr()), (right, (&raw mut c.right).addr())] {
+            let field = vm.execute_function_with_args(entry, &[raw]).unwrap();
+            assert_eq!(field.as_ptr::<u8>().addr(), expected);
+        }
+        // The VM also holds headerless records in arrays of VM values.
+        let mut slots = [Value::from_i64(41), Value::from_i64(-99), Value::from_i64(43)];
+        let base = slots.as_mut_ptr();
+        vm.state.cbgr_bridge_extents.insert(base.addr(), std::mem::size_of_val(&slots));
+        for (entry, ordinal) in [(left, 1), (right, 2)] {
+            let projected = vm.execute_function_with_args(entry, &[Value::from_ptr(base)]).unwrap();
+            assert_eq!(projected.as_ptr::<Value>(), base.wrapping_add(ordinal));
+        }
+        vm.state.cbgr_bridge_extents.remove(&base.addr());
+        assert_eq!(vm.execute_function(managed).unwrap().try_as_i64(), Some(73));
+    }
+}
+
 fn interpreter(body: &str, resolved_calls: bool) -> Interpreter {
     let source = format!(
         "module raw_fields;
