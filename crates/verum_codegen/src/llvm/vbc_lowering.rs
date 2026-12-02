@@ -3138,6 +3138,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             ctx.position_at_end(entry);
         }
         ctx.initialize_integer_width_flags(&width_flags)?;
+        let type_tests = instruction_flow::type_tests::TypeTests::prepare(
+            &flow, vbc_module, &vbc_func.instructions, &ctx,
+        )?;
         ctx.initialize_addressed_scalars(vbc_module, &vbc_func.instructions)?;
 
         // Coverage instrumentation: increment function counter on entry.
@@ -4582,6 +4585,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 }
             }
             lowered_instructions += 1;
+            if !matches!(instr, Instruction::IsType { .. }) {
+                type_tests.record(instr_idx, &ctx)?;
+            }
             if cleanup_entries.contains_key(&instr_idx) {
                 let origin_type = ctx.types().context().i8_type();
                 let take_origin = super::error::get_or_declare_function(ctx.get_module(),
@@ -4596,6 +4602,10 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             }
             // For Jmp/JmpNot/JmpIf, resolve the offset to a block
             match instr {
+                Instruction::IsType { dst, value, type_id } => {
+                    type_tests.lower(instr_idx, &mut ctx, *dst, *value, *type_id)?;
+                    type_tests.record(instr_idx, &ctx)?;
+                }
                 Instruction::RethrowException if pending_cleanup.is_some() => {
                     let (value, origin) = pending_cleanup.take().expect("cleanup prefix");
                     let ty = ctx.types().void_type().fn_type(

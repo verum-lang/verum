@@ -5,7 +5,7 @@ use super::super::super::heap;
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::bytecode_io::*;
-use super::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref, peel_heap_cell, resolve_arg_value, resolve_receiver};
+use super::cbgr_helpers::{peel_heap_cell, resolve_arg_value, resolve_receiver, resolve_receiver_place};
 use crate::instruction::Reg;
 use crate::types::TypeId;
 use crate::value::Value;
@@ -383,7 +383,6 @@ pub(in super::super) fn handle_get_variant_data(
 pub(in super::super) fn handle_get_variant_data_ref(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    use super::cbgr_helpers::resolve_receiver_place;
     use crate::interpreter::{CbgrViolationKind, InterpreterError};
     use verum_common::layout::{VARIANT_PAYLOAD_OFFSET, VARIANT_TAG_OFFSET};
 
@@ -459,44 +458,26 @@ pub(in super::super) fn handle_is_type(
     let value_reg = read_reg(state)?;
     let expected = TypeId(read_varint(state)? as u32);
 
-    let mut value = state.get_reg(value_reg);
-
-    // Same auto-deref as `handle_match_tag`: a register-based CBGR reference
-    // stands for the value it points at, and a type test through a reference
-    // asks about the referent.
-    let mut deref_depth = 0;
-    while is_cbgr_ref(&value) && deref_depth < 8 {
-        let (abs_index, _generation) = decode_cbgr_ref(value);
-        let dereffed = state.registers.get_absolute(abs_index);
-        if dereffed.to_bits() == value.to_bits() {
-            break;
-        }
-        value = dereffed;
-        deref_depth += 1;
-    }
-
-    // ORDER MATTERS. In this NaN-boxing, ints and bools are boxed patterns
-    // while a float is an unboxed double, so `is_float` is true for shapes the
-    // boxed predicates claim first — it has to be asked LAST.
-    let actual = if value.is_nil() {
-        None
+    let operand = state.get_reg(value_reg);
+    let value = if operand.is_cbgr_regref() || operand.is_cbgr_ref() || operand.is_projected_slot() {
+        resolve_receiver_place(state, operand)?.into_record(state)?.value
+    } else {
+        operand
+    };
+    let actual = if value.is_unit() {
+        Some(TypeId::UNIT)
     } else if value.is_bool() {
         Some(TypeId::BOOL)
     } else if value.is_int() {
         Some(TypeId::INT)
     } else if value.is_small_string() {
-        // A Text of seven bytes or fewer lives IN the NaN-box and never gets
-        // an object header, so the pointer branch below cannot see it.
-        // Measured 2026-09-11: `"hi" is Text` answered false while
-        // `"this is definitely longer than seven bytes" is Text` answered
-        // true — the two differ only in whether the value was allocated.
         Some(TypeId::TEXT)
-    } else if value.is_ptr() {
-        // SAFETY: `try_type_id` discharges null and misalignment itself and
-        // returns None rather than reading a bad header.
-        unsafe { heap::ObjectHeader::try_type_id(value.as_ptr::<u8>()) }
-    } else if value.is_float() {
+    } else if value.is_float() || value.is_nan_float() {
         Some(TypeId::FLOAT)
+    } else if value.is_regular_ptr() && state.heap.contains(value.as_ptr::<heap::ObjectHeader>()) {
+        // SAFETY: this heap owns the exact object header. No allocation or
+        // callback can invalidate it between the membership check and the read.
+        unsafe { heap::ObjectHeader::try_type_id(value.as_ptr::<u8>()) }
     } else {
         None
     };

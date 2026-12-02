@@ -5550,14 +5550,10 @@ fn lower_instruction_impl<'ctx>(
         // ====================================================================
         // Pattern Matching Operations (0x90-0x95)
         // ====================================================================
-        // `x is Type` — a RUNTIME TYPE test, not a variant-tag test. Tier 0
-        // implements it (T1425); this backend does not yet, and says so rather
-        // than lowering it to something that answers the wrong question. The
-        // AOT value model does not carry the NaN-box tag the interpreter reads,
-        // so the lowering needs its own design — tracked as its own task.
+        // A type test consumes the identity of the executed value producer.
+        // Function lowering supplies this fact across predecessor blocks.
         Instruction::IsType { .. } => Err(LlvmLoweringError::unsupported(
-            "`x is Type` (IsType) is implemented for the interpreter only; \
-             AOT lowering is not written yet",
+            "native IsType requires function-level runtime type information",
         )),
 
         Instruction::IsVar { dst, value, tag } => {

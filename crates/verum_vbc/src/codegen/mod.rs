@@ -2517,6 +2517,8 @@ impl VbcCodegen {
                 m.insert("Float32".to_string(), TypeId::F32);
                 m.insert("F32".to_string(), TypeId::F32);
                 m.insert("f32".to_string(), TypeId::F32);
+                m.insert(verum_common::well_known_types::type_names::UNIT.to_string(), TypeId::UNIT);
+                m.insert("()".to_string(), TypeId::UNIT);
                 m.insert("Bool".to_string(), TypeId::BOOL);
                 m.insert("bool".to_string(), TypeId::BOOL);
                 m.insert("Char".to_string(), TypeId::CHAR);
