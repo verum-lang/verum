@@ -8,6 +8,28 @@ use verum_vbc::{
 };
 
 #[test]
+fn entropy_reads_synchronously_and_byte_construction_requires_checked_words() {
+    use verum_vbc::{intrinsics::registry::InlineSequenceId, types::TypeId};
+
+    let entropy = lookup_intrinsic("random_u64").unwrap().intrinsic;
+    assert_eq!(entropy.call_bound(), IntrinsicCallBound::Synchronous);
+    for (name, width) in [
+        ("to_be_bytes_2", 2), ("to_be_bytes_4", 4), ("to_be_bytes_8", 8),
+        ("to_le_bytes_2", 2), ("to_le_bytes_4", 4), ("to_le_bytes_8", 8),
+    ] {
+        let mut operation = lookup_intrinsic(name).unwrap().intrinsic.clone();
+        operation.name = "same_lowering";
+        assert_eq!(operation.call_bound_for_operands(&[TypeId::I64]), IntrinsicCallBound::ValueConstruction);
+        assert_eq!(operation.call_bound_for_operands(&[TypeId::U32]), IntrinsicCallBound::ValueConstruction);
+        for inputs in [&[][..], &[TypeId::TEXT][..], &[TypeId::I64, TypeId::I64][..]] {
+            assert_eq!(operation.call_bound_for_operands(inputs), IntrinsicCallBound::Unknown);
+        }
+        operation.strategy = CodegenStrategy::InlineSequenceWithWidth(InlineSequenceId::ToBeBytes, width + 1);
+        assert_eq!(operation.call_bound_for_operands(&[TypeId::I64]), IntrinsicCallBound::Unknown);
+    }
+}
+
+#[test]
 fn checked_value_construction_is_certified_by_the_selected_operation() {
     for name in [
         "checked_add",

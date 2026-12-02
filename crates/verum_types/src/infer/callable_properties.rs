@@ -416,8 +416,9 @@ impl Visitor for Calls<'_> {
                         let actual = match matcher { Some(matcher) => matcher.apply(&ty), None => ty };
                         verum_vbc::types::TypeId::from_well_known_scalar_name(actual.primitive_name()?)
                     };
-                    let [left, right] = self.checker.type_registry.integer_dispatch_inputs(expression.span)?;
-                    intrinsic_requirement_for_operands(&name, &[scalar(left)?, scalar(right)?])
+                    let inputs = self.checker.type_registry.integer_dispatch_inputs(expression.span)?;
+                    let operands = inputs.iter().map(scalar).collect::<Option<List<_>>>()?;
+                    intrinsic_requirement_for_operands(&name, &operands)
                 });
                 if let Some(requirement) = requirement {
                     self.bound = self.bound.join(&requirement);

@@ -448,6 +448,23 @@ fn assert_callback_check(graph: ModuleRegistry, accepts: bool, case: &str) {
 }
 
 #[test]
+fn callback_bounds_follow_the_selected_entropy_and_fixed_endian_operations() {
+    for (provider, signature, accepts) in [
+        (r#"public fn run()->UInt64 { @intrinsic("random_u64") }"#,
+            "fn()->UInt64", true),
+        (r#"public fn run(n:Int)->[Byte;4] { @intrinsic("to_be_bytes_4",n) }"#,
+            "fn(Int)->[Byte;4]", true),
+        (r#"public fn run(n:Text)->[Byte;4] { @intrinsic("to_be_bytes_4",n) }"#,
+            "fn(Text)->[Byte;4]", false),
+        (r#"async fn wait() {} public fn run(n:Int)->[Byte;4] { wait(); @intrinsic("to_be_bytes_4",n) }"#,
+            "fn(Int)->[Byte;4]", false),
+    ] {
+        let client = format!("mount provider.run; fn check() {{ let selected:{signature} = run; }}");
+        assert_callback_check(registry(&[("provider", provider), ("client", &client)]), accepts, provider);
+    }
+}
+
+#[test]
 fn specialized_bounds_check_the_selected_protocol_member_body() {
     let provider = r#"
         public type Measure<K> is protocol { fn sample(&self, base:Int)->Int; };

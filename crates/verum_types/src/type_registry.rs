@@ -39,7 +39,7 @@
 //! ```
 
 use verum_ast::span::Span;
-use verum_common::{Map, Maybe, Shared, Text};
+use verum_common::{List, Map, Maybe, Shared, Text};
 
 use crate::ty::Type;
 
@@ -110,9 +110,8 @@ pub struct TypeRegistry {
     call_targets: Map<Span, CallTarget>,
     /// Conflicting resolutions at a shared expansion span cannot establish a provider.
     context_providers: Map<Span, Option<StructuralContextProvider>>,
-    /// Word arithmetic can enter an overloaded object method. Repeated
-    /// observations of the same intrinsic must agree on both operand types.
-    integer_dispatch_inputs: Map<Span, Option<[Type; 2]>>,
+    /// Every observation at a shared source span must select the same scalar operands.
+    integer_dispatch_inputs: Map<Span, Option<List<Type>>>,
     /// A source site consumes its receiver only if every resolution at that
     /// span agrees. Expanded expressions can share a source location.
     consuming_receivers: Map<Span, bool>,
@@ -175,7 +174,7 @@ impl TypeRegistry {
         self.record_call_target(span, ty, None, StaticInputs::Unknown, None, None, None, None, None);
     }
 
-    pub(crate) fn register_integer_dispatch_inputs(&mut self, span: Span, inputs: [Type; 2]) {
+    pub(crate) fn register_integer_dispatch_inputs(&mut self, span: Span, inputs: List<Type>) {
         if !span.is_empty() {
             self.integer_dispatch_inputs.entry(span)
                 .and_modify(|previous| { if previous.as_ref() != Some(&inputs) { *previous = None; } })
@@ -183,8 +182,8 @@ impl TypeRegistry {
         }
     }
 
-    pub(crate) fn integer_dispatch_inputs(&self, span: Span) -> Option<&[Type; 2]> {
-        self.integer_dispatch_inputs.get(&span)?.as_ref()
+    pub(crate) fn integer_dispatch_inputs(&self, span: Span) -> Option<&[Type]> {
+        self.integer_dispatch_inputs.get(&span)?.as_deref()
     }
 
     pub(crate) fn register_declared_static_target(

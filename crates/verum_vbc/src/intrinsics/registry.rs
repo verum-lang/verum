@@ -1734,6 +1734,9 @@ impl Intrinsic {
             )
             | CodegenStrategy::InlineSequence(InlineSequenceId::FenceSeq | InlineSequenceId::CompilerFenceSeq)
             | CodegenStrategy::InlineSequence(InlineSequenceId::PanicAt)
+            // Both tiers read OS entropy on the calling thread. The draw
+            // observes external state and can block or fail.
+            | CodegenStrategy::InlineSequence(InlineSequenceId::RandomU64)
             // Tape recording and reverse replay run to completion on the
             // caller's stack. They may allocate, change tape state or fail.
             | CodegenStrategy::DirectOpcode(Opcode::GradBegin | Opcode::GradEnd)
@@ -1743,11 +1746,22 @@ impl Intrinsic {
         }
     }
 
-    /// MulI can dispatch a heap object's operator. A pair of checked builtin
-    /// integers selects the scalar branch in both the interpreter and LLVM.
+    /// Number of operands whose checked integer types select a narrower bound.
+    pub fn integer_dispatch_arity(&self) -> Option<usize> {
+        match self.strategy {
+            CodegenStrategy::DirectOpcode(Opcode::MulI) => Some(2),
+            CodegenStrategy::InlineSequenceWithWidth(
+                InlineSequenceId::ToBeBytes | InlineSequenceId::ToLeBytes, 2 | 4 | 8,
+            ) => Some(1),
+            _ => None,
+        }
+    }
+
+    /// MulI uses scalar multiplication for integer operands. Fixed-width
+    /// endian encoding shifts one integer into a freshly allocated byte array.
     pub fn call_bound_for_operands(&self, operands: &[crate::types::TypeId]) -> IntrinsicCallBound {
-        if matches!(self.strategy, CodegenStrategy::DirectOpcode(Opcode::MulI))
-            && matches!(operands, [left, right] if left.is_integer() && right.is_integer())
+        if self.integer_dispatch_arity() == Some(operands.len())
+            && operands.iter().all(|operand| operand.is_integer())
         {
             return IntrinsicCallBound::ValueConstruction;
         }

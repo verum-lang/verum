@@ -11912,13 +11912,16 @@ impl TypeChecker {
                 instruction::{Opcode, TypeInspection},
                 intrinsics::registry::{CodegenStrategy, InlineSequenceId},
             };
-            if matches!(operation.intrinsic.strategy, CodegenStrategy::DirectOpcode(Opcode::MulI)) {
-                let [_, left, right] = args.as_slice() else {
-                    return Err(TypeError::wrong_arg_count(operation.intrinsic.name.into(), 2, args.len() - 1, expr.span));
-                };
-                let left = self.synth_expr(left)?.ty;
-                let right = self.synth_expr(right)?.ty;
-                self.type_registry.register_integer_dispatch_inputs(expr.span, [left, right]);
+            if let Some(arity) = operation.intrinsic.integer_dispatch_arity() {
+                let operands = &args.as_slice()[1..];
+                if operands.len() != arity {
+                    return Err(TypeError::wrong_arg_count(operation.intrinsic.name.into(), arity, operands.len(), expr.span));
+                }
+                let mut inputs = List::with_capacity(arity);
+                for operand in operands {
+                    inputs.push(self.synth_expr(operand)?.ty);
+                }
+                self.type_registry.register_integer_dispatch_inputs(expr.span, inputs);
             }
             if let Some(carrier) = operation.intrinsic.owned_slot_write_carrier() {
                 return self.check_slot_intrinsic(operation.intrinsic, carrier, args, expr);
