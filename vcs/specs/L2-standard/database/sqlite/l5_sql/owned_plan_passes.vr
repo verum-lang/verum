@@ -1,0 +1,59 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @description: Run the standard SQLite plan rewrites to a fixed point and preserve a LIMIT above DISTINCT.
+
+module owned_plan_passes_client;
+mount core.base.memory.Heap;
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+mount core.database.sqlite.native.l5_sql.ast.{Expr, SqlLiteral};
+mount core.database.sqlite.native.l5_sql.{PlanNode, run_plan_passes, standard_pipeline};
+
+fn input_rows() -> PlanNode {
+    let rows: List<List<Expr>> = [
+        [Expr.ELit(SqlLiteral.LInt(3 as Int64))],
+        [Expr.ELit(SqlLiteral.LInt(8 as Int64))],
+    ];
+    PlanNode.PnValues(rows, 1)
+}
+
+fn probe_nested_distinct() -> Int {
+    let inner = PlanNode.PnDistinct(Heap.new(input_rows()), 1);
+    let outer = PlanNode.PnDistinct(Heap.new(inner), 1);
+    let (plan, report) = run_plan_passes(outer, standard_pipeline(), 8);
+    if report.iterations + 0 != 2 || report.total_edits + 0 != 1 || report.passes_run + 0 != 8 { return 0; }
+    match plan {
+        PlanNode.PnDistinct(child, 1) => match child.as_ref() {
+            PlanNode.PnValues(rows, 1) => {
+                if rows.len() != 2 { return 0; }
+                match &rows[1][0] {
+                    Expr.ELit(SqlLiteral.LInt(value)) => if value + 0 == 8 { 73 } else { 0 },
+                    _ => 0,
+                }
+            }
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn probe_limit_above_distinct() -> Int {
+    let distinct = PlanNode.PnDistinct(Heap.new(input_rows()), 1);
+    let count = Expr.ELit(SqlLiteral.LInt(2 as Int64));
+    let input = PlanNode.PnLimit(Heap.new(distinct), count, Maybe.None);
+    let (plan, report) = run_plan_passes(input, standard_pipeline(), 8);
+    if report.iterations + 0 != 1 || report.total_edits + 0 != 0 || report.passes_run + 0 != 4 { return 0; }
+    match plan {
+        PlanNode.PnLimit(child, Expr.ELit(SqlLiteral.LInt(n)), Maybe.None) => {
+            if n + 0 == 2 && child.as_ref() is PlanNode.PnDistinct(_, 1) { 73 } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+fn main() {
+    assert(probe_nested_distinct() == 73);
+    assert(probe_limit_above_distinct() == 73);
+}

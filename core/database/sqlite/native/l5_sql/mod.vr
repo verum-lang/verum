@@ -107,7 +107,7 @@ public mount .cost_annotated.{
 };
 
 public mount .plan_passes.{
-    PlanPassFn, PlanPassReport,
+    PlanPass, PlanPassFn, PlanPassReport, PlanRewrite,
     run_plan_passes, standard_pipeline,
     flatten_project_chains, merge_filter_chains,
     limit_pushdown_unsorted, unwrap_distinct_unique,

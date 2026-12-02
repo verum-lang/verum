@@ -17,12 +17,10 @@ module core.database.sqlite.native.l5_sql.plan_passes;
 // model parallel to L5's canonical `PlanNode` AST, with no
 // converter wired — they were architectural dead code.
 //
-// Post-fix: this module re-implements the highest-value passes
-// directly on `PlanNode`, using fn-typed pass functions (no `dyn`
-// requirement; matches the language-architecture pattern used by
-// `l4_vdbe.optimizer`).  The pipeline runs every pass to fixed
-// point; each pass returns `(new_plan, n_edits)` so the runner
-// converges when a full sweep produces zero edits.
+// The built-in passes operate directly on `PlanNode`. A pipeline
+// can also contain synchronous callbacks supplied by the caller.
+// Every pass returns `(new_plan, n_edits)`. A sweep that produces
+// zero edits ends the run.
 //
 // Implemented passes (highest-value subset):
 //
@@ -36,25 +34,19 @@ module core.database.sqlite.native.l5_sql.plan_passes;
 //      LEFT alone (LIMIT must run after Sort), but
 //      `PnLimit(PnProject(child))` → `PnProject(PnLimit(child))`
 //      so codegen can short-circuit early.
-//   4. **`unwrap_distinct_unique`** — `PnDistinct` over a source
-//      that is provably already unique (e.g. `PnTableScan` keyed
-//      by primary key, fall-through for foundation) → drop the
-//      Distinct wrapper.  Foundation: handled but conservative.
+//   4. **`unwrap_distinct_unique`** — collapse adjacent `PnDistinct`
+//      nodes into a single duplicate-elimination step.
 //
-// All passes are PURE — input PlanNode is consumed by `match`
-// destructuring, output is a fresh tree.  No mutation outside the
-// pipeline driver.
+// Each built-in pass takes ownership of the input tree and returns
+// the rewritten plan. Rebuilding nodes can allocate.
 // =============================================================================
 
-mount collections.{List, Map};
-mount base.{Result, Ok, Err, Text, Maybe};
+mount core.base.memory.{Heap, replace};
+mount core.collections.list.List;
 mount core.database.sqlite.native.l5_sql.ast.{Expr, EBinary, BinOp, BAnd};
 mount core.database.sqlite.native.l5_sql.planner.{
-    PlanNode, PnValues, PnTableScan, PnFilter, PnProject, PnSort,
-    PnDistinct, PnGroupBy, PnUnionAll, PnUnion, PnIntersect, PnExcept,
-    PnNestedLoopJoin, PnLimit, PnInsert, PnDelete, PnUpdate,
-    PnCreateTable, PnDrop, PnTransaction, PnPragma, PnNoop,
-    PlanColumn,
+    PlanNode, PnNoop, PnFilter, PnProject, PnSort, PnDistinct, PnGroupBy,
+    PnUnionAll, PnUnion, PnLimit,
 };
 
 // -----------------------------------------------------------------------------
@@ -66,14 +58,41 @@ mount core.database.sqlite.native.l5_sql.planner.{
 /// rewrite happened, this pass is at fixed point".
 public type PlanPassFn is fn(PlanNode) -> (PlanNode, Int);
 
+/// A built-in rewrite or a caller-supplied synchronous pass.
+public type PlanPass is FlattenProjects | MergeFilters | PushDownLimits
+    | RemoveRedundantDistinct | Custom(PlanPassFn);
+
+/// A reusable rewrite consumes the current plan and reports its edits.
+public type PlanRewrite is protocol {
+    fn rewrite(&self, plan: PlanNode) -> (PlanNode, Int);
+};
+
+implement PlanRewrite for PlanPass {
+    fn rewrite(&self, plan: PlanNode) -> (PlanNode, Int) {
+        match self {
+            PlanPass.FlattenProjects => flatten_project_chains(plan),
+            PlanPass.MergeFilters => merge_filter_chains(plan),
+            PlanPass.PushDownLimits => limit_pushdown_unsorted(plan),
+            PlanPass.RemoveRedundantDistinct => unwrap_distinct_unique(plan),
+            PlanPass.Custom(callback) => (*callback)(plan),
+        }
+    }
+}
+
+implement PlanRewrite for fn(PlanNode) -> (PlanNode, Int) {
+    fn rewrite(&self, plan: PlanNode) -> (PlanNode, Int) {
+        (*self)(plan)
+    }
+}
+
 // -----------------------------------------------------------------------------
 // PlanPassReport — pipeline observability
 // -----------------------------------------------------------------------------
 
 public type PlanPassReport is {
-    iterations: Int,
-    total_edits: Int,
-    passes_run: Int,
+    public iterations: Int,
+    public total_edits: Int,
+    public passes_run: Int,
 }
 
 fn empty_report() -> PlanPassReport {
@@ -88,9 +107,9 @@ fn empty_report() -> PlanPassReport {
 /// `max_iter` to defend against pathological cycles in user-
 /// supplied passes (the built-in passes are all idempotent and
 /// converge in 1-3 iterations on real workloads).
-public fn run_plan_passes(
+public fn run_plan_passes<P: PlanRewrite>(
     plan: PlanNode,
-    passes: List<PlanPassFn>,
+    passes: List<P>,
     max_iter: Int,
 ) -> (PlanNode, PlanPassReport) {
     let mut p = plan;
@@ -103,8 +122,7 @@ public fn run_plan_passes(
         let mut iter_edits: Int = 0;
         let mut i: Int = 0;
         while i < passes.len() {
-            let f = passes[i];
-            let (np, edits) = f(p);
+            let (np, edits) = passes[i].rewrite(p);
             p = np;
             iter_edits = iter_edits + edits;
             report.passes_run = report.passes_run + 1;
@@ -121,13 +139,20 @@ public fn run_plan_passes(
 /// canonical passes in dependency order: flatten projects first
 /// (creates more filter-chain opportunities), then merge filters,
 /// then push limit past project, then unwrap useless distincts.
-public fn standard_pipeline() -> List<PlanPassFn> {
-    let mut out: List<PlanPassFn> = List.new();
-    out.push(flatten_project_chains);
-    out.push(merge_filter_chains);
-    out.push(limit_pushdown_unsorted);
-    out.push(unwrap_distinct_unique);
-    out
+public fn standard_pipeline() -> List<PlanPass> {
+    List.from([
+        PlanPass.FlattenProjects, PlanPass.MergeFilters,
+        PlanPass.PushDownLimits, PlanPass.RemoveRedundantDistinct,
+    ])
+}
+
+fn has_rewritable_children(plan: &PlanNode) -> Bool {
+    match plan {
+        PnProject(_, _) | PnFilter(_, _) | PnSort(_, _) | PnDistinct(_, _)
+            | PnLimit(_, _, _) | PnGroupBy(_, _, _, _)
+            | PnUnionAll(_, _) | PnUnion(_, _, _) => true,
+        _ => false,
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -143,51 +168,54 @@ public fn flatten_project_chains(plan: PlanNode) -> (PlanNode, Int) {
     (walk_flatten_project(plan, &mut edits), edits)
 }
 
-fn walk_flatten_project(plan: PlanNode, edits: &mut Int) -> PlanNode {
-    match plan {
+fn walk_flatten_project(mut plan: PlanNode, edits: &mut Int) -> PlanNode {
+    if !has_rewritable_children(&plan) { return plan; }
+    match replace(&mut plan, PnNoop) {
         PnProject(child, outer_cols) => {
-            let unwrapped = unwrap_heap_plan(child);
-            let new_child = walk_flatten_project(unwrapped, edits);
-            match new_child {
+            let mut new_child = walk_flatten_project(child.into_inner(), edits);
+            if !(new_child is PnProject(_, _)) {
+                return PnProject(Heap.new(new_child), outer_cols);
+            }
+            match replace(&mut new_child, PnNoop) {
                 PnProject(inner_child, _inner_cols) => {
                     *edits = *edits + 1;
                     PnProject(inner_child, outer_cols)
                 }
-                other => PnProject(Heap.new(other), outer_cols),
+                _ => unreachable(),
             }
         }
         // Recurse into other unary/binary nodes.
         PnFilter(child, pred) => {
-            let new_child = walk_flatten_project(unwrap_heap_plan(child), edits);
+            let new_child = walk_flatten_project(child.into_inner(), edits);
             PnFilter(Heap.new(new_child), pred)
         }
         PnSort(child, terms) => {
-            let new_child = walk_flatten_project(unwrap_heap_plan(child), edits);
+            let new_child = walk_flatten_project(child.into_inner(), edits);
             PnSort(Heap.new(new_child), terms)
         }
         PnDistinct(child, n) => {
-            let new_child = walk_flatten_project(unwrap_heap_plan(child), edits);
+            let new_child = walk_flatten_project(child.into_inner(), edits);
             PnDistinct(Heap.new(new_child), n)
         }
         PnLimit(child, l, o) => {
-            let new_child = walk_flatten_project(unwrap_heap_plan(child), edits);
+            let new_child = walk_flatten_project(child.into_inner(), edits);
             PnLimit(Heap.new(new_child), l, o)
         }
         PnGroupBy(source, ge, proj, having) => {
-            let new_src = walk_flatten_project(unwrap_heap_plan(source), edits);
+            let new_src = walk_flatten_project(source.into_inner(), edits);
             PnGroupBy(Heap.new(new_src), ge, proj, having)
         }
         PnUnionAll(l, r) => {
-            let nl = walk_flatten_project(unwrap_heap_plan(l), edits);
-            let nr = walk_flatten_project(unwrap_heap_plan(r), edits);
+            let nl = walk_flatten_project(l.into_inner(), edits);
+            let nr = walk_flatten_project(r.into_inner(), edits);
             PnUnionAll(Heap.new(nl), Heap.new(nr))
         }
         PnUnion(l, r, n) => {
-            let nl = walk_flatten_project(unwrap_heap_plan(l), edits);
-            let nr = walk_flatten_project(unwrap_heap_plan(r), edits);
+            let nl = walk_flatten_project(l.into_inner(), edits);
+            let nr = walk_flatten_project(r.into_inner(), edits);
             PnUnion(Heap.new(nl), Heap.new(nr), n)
         }
-        other => other,
+        _ => unreachable(),
     }
 }
 
@@ -203,50 +231,54 @@ public fn merge_filter_chains(plan: PlanNode) -> (PlanNode, Int) {
     (walk_merge_filter(plan, &mut edits), edits)
 }
 
-fn walk_merge_filter(plan: PlanNode, edits: &mut Int) -> PlanNode {
-    match plan {
+fn walk_merge_filter(mut plan: PlanNode, edits: &mut Int) -> PlanNode {
+    if !has_rewritable_children(&plan) { return plan; }
+    match replace(&mut plan, PnNoop) {
         PnFilter(child, outer_pred) => {
-            let new_child = walk_merge_filter(unwrap_heap_plan(child), edits);
-            match new_child {
+            let mut new_child = walk_merge_filter(child.into_inner(), edits);
+            if !(new_child is PnFilter(_, _)) {
+                return PnFilter(Heap.new(new_child), outer_pred);
+            }
+            match replace(&mut new_child, PnNoop) {
                 PnFilter(inner_child, inner_pred) => {
                     *edits = *edits + 1;
                     let merged = EBinary(BAnd, Heap.new(outer_pred), Heap.new(inner_pred));
                     PnFilter(inner_child, merged)
                 }
-                other => PnFilter(Heap.new(other), outer_pred),
+                _ => unreachable(),
             }
         }
         PnProject(child, cols) => {
-            let new_child = walk_merge_filter(unwrap_heap_plan(child), edits);
+            let new_child = walk_merge_filter(child.into_inner(), edits);
             PnProject(Heap.new(new_child), cols)
         }
         PnSort(child, terms) => {
-            let new_child = walk_merge_filter(unwrap_heap_plan(child), edits);
+            let new_child = walk_merge_filter(child.into_inner(), edits);
             PnSort(Heap.new(new_child), terms)
         }
         PnDistinct(child, n) => {
-            let new_child = walk_merge_filter(unwrap_heap_plan(child), edits);
+            let new_child = walk_merge_filter(child.into_inner(), edits);
             PnDistinct(Heap.new(new_child), n)
         }
         PnLimit(child, l, o) => {
-            let new_child = walk_merge_filter(unwrap_heap_plan(child), edits);
+            let new_child = walk_merge_filter(child.into_inner(), edits);
             PnLimit(Heap.new(new_child), l, o)
         }
         PnGroupBy(source, ge, proj, having) => {
-            let new_src = walk_merge_filter(unwrap_heap_plan(source), edits);
+            let new_src = walk_merge_filter(source.into_inner(), edits);
             PnGroupBy(Heap.new(new_src), ge, proj, having)
         }
         PnUnionAll(l, r) => {
-            let nl = walk_merge_filter(unwrap_heap_plan(l), edits);
-            let nr = walk_merge_filter(unwrap_heap_plan(r), edits);
+            let nl = walk_merge_filter(l.into_inner(), edits);
+            let nr = walk_merge_filter(r.into_inner(), edits);
             PnUnionAll(Heap.new(nl), Heap.new(nr))
         }
         PnUnion(l, r, n) => {
-            let nl = walk_merge_filter(unwrap_heap_plan(l), edits);
-            let nr = walk_merge_filter(unwrap_heap_plan(r), edits);
+            let nl = walk_merge_filter(l.into_inner(), edits);
+            let nr = walk_merge_filter(r.into_inner(), edits);
             PnUnion(Heap.new(nl), Heap.new(nr), n)
         }
-        other => other,
+        _ => unreachable(),
     }
 }
 
@@ -267,52 +299,54 @@ public fn limit_pushdown_unsorted(plan: PlanNode) -> (PlanNode, Int) {
     (walk_limit_pushdown(plan, &mut edits), edits)
 }
 
-fn walk_limit_pushdown(plan: PlanNode, edits: &mut Int) -> PlanNode {
-    match plan {
+fn walk_limit_pushdown(mut plan: PlanNode, edits: &mut Int) -> PlanNode {
+    if !has_rewritable_children(&plan) { return plan; }
+    match replace(&mut plan, PnNoop) {
         PnLimit(child, lim, off) => {
-            let new_child = walk_limit_pushdown(unwrap_heap_plan(child), edits);
-            match new_child {
+            let mut new_child = walk_limit_pushdown(child.into_inner(), edits);
+            if !(new_child is PnProject(_, _)) {
+                return PnLimit(Heap.new(new_child), lim, off);
+            }
+            match replace(&mut new_child, PnNoop) {
                 PnProject(inner_child, cols) => {
                     *edits = *edits + 1;
-                    PnProject(
-                        Heap.new(PnLimit(inner_child, lim, off)),
-                        cols,
-                    )
+                    let limited: PlanNode = PnLimit(inner_child, lim, off);
+                    PnProject(Heap.new(limited), cols)
                 }
-                other => PnLimit(Heap.new(other), lim, off),
+                _ => unreachable(),
             }
         }
         PnFilter(child, pred) => {
-            let new_child = walk_limit_pushdown(unwrap_heap_plan(child), edits);
+            let new_child = walk_limit_pushdown(child.into_inner(), edits);
             PnFilter(Heap.new(new_child), pred)
         }
         PnProject(child, cols) => {
-            let new_child = walk_limit_pushdown(unwrap_heap_plan(child), edits);
+            let new_child = walk_limit_pushdown(child.into_inner(), edits);
             PnProject(Heap.new(new_child), cols)
         }
         PnSort(child, terms) => {
-            let new_child = walk_limit_pushdown(unwrap_heap_plan(child), edits);
+            let new_child = walk_limit_pushdown(child.into_inner(), edits);
             PnSort(Heap.new(new_child), terms)
         }
         PnDistinct(child, n) => {
-            let new_child = walk_limit_pushdown(unwrap_heap_plan(child), edits);
+            let new_child = walk_limit_pushdown(child.into_inner(), edits);
             PnDistinct(Heap.new(new_child), n)
         }
         PnGroupBy(source, ge, proj, having) => {
-            let new_src = walk_limit_pushdown(unwrap_heap_plan(source), edits);
+            let new_src = walk_limit_pushdown(source.into_inner(), edits);
             PnGroupBy(Heap.new(new_src), ge, proj, having)
         }
         PnUnionAll(l, r) => {
-            let nl = walk_limit_pushdown(unwrap_heap_plan(l), edits);
-            let nr = walk_limit_pushdown(unwrap_heap_plan(r), edits);
+            let nl = walk_limit_pushdown(l.into_inner(), edits);
+            let nr = walk_limit_pushdown(r.into_inner(), edits);
             PnUnionAll(Heap.new(nl), Heap.new(nr))
         }
         PnUnion(l, r, n) => {
-            let nl = walk_limit_pushdown(unwrap_heap_plan(l), edits);
-            let nr = walk_limit_pushdown(unwrap_heap_plan(r), edits);
+            let nl = walk_limit_pushdown(l.into_inner(), edits);
+            let nr = walk_limit_pushdown(r.into_inner(), edits);
             PnUnion(Heap.new(nl), Heap.new(nr), n)
         }
-        other => other,
+        _ => unreachable(),
     }
 }
 
@@ -330,59 +364,52 @@ public fn unwrap_distinct_unique(plan: PlanNode) -> (PlanNode, Int) {
     (walk_unwrap_distinct(plan, &mut edits), edits)
 }
 
-fn walk_unwrap_distinct(plan: PlanNode, edits: &mut Int) -> PlanNode {
-    match plan {
+fn walk_unwrap_distinct(mut plan: PlanNode, edits: &mut Int) -> PlanNode {
+    if !has_rewritable_children(&plan) { return plan; }
+    match replace(&mut plan, PnNoop) {
         PnDistinct(child, n) => {
-            let new_child = walk_unwrap_distinct(unwrap_heap_plan(child), edits);
-            match new_child {
+            let mut new_child = walk_unwrap_distinct(child.into_inner(), edits);
+            if !(new_child is PnDistinct(_, _)) {
+                return PnDistinct(Heap.new(new_child), n);
+            }
+            match replace(&mut new_child, PnNoop) {
                 PnDistinct(inner_child, _inner_n) => {
                     *edits = *edits + 1;
                     PnDistinct(inner_child, n)
                 }
-                other => PnDistinct(Heap.new(other), n),
+                _ => unreachable(),
             }
         }
         PnFilter(child, pred) => {
-            let new_child = walk_unwrap_distinct(unwrap_heap_plan(child), edits);
+            let new_child = walk_unwrap_distinct(child.into_inner(), edits);
             PnFilter(Heap.new(new_child), pred)
         }
         PnProject(child, cols) => {
-            let new_child = walk_unwrap_distinct(unwrap_heap_plan(child), edits);
+            let new_child = walk_unwrap_distinct(child.into_inner(), edits);
             PnProject(Heap.new(new_child), cols)
         }
         PnSort(child, terms) => {
-            let new_child = walk_unwrap_distinct(unwrap_heap_plan(child), edits);
+            let new_child = walk_unwrap_distinct(child.into_inner(), edits);
             PnSort(Heap.new(new_child), terms)
         }
         PnLimit(child, l, o) => {
-            let new_child = walk_unwrap_distinct(unwrap_heap_plan(child), edits);
+            let new_child = walk_unwrap_distinct(child.into_inner(), edits);
             PnLimit(Heap.new(new_child), l, o)
         }
         PnGroupBy(source, ge, proj, having) => {
-            let new_src = walk_unwrap_distinct(unwrap_heap_plan(source), edits);
+            let new_src = walk_unwrap_distinct(source.into_inner(), edits);
             PnGroupBy(Heap.new(new_src), ge, proj, having)
         }
         PnUnionAll(l, r) => {
-            let nl = walk_unwrap_distinct(unwrap_heap_plan(l), edits);
-            let nr = walk_unwrap_distinct(unwrap_heap_plan(r), edits);
+            let nl = walk_unwrap_distinct(l.into_inner(), edits);
+            let nr = walk_unwrap_distinct(r.into_inner(), edits);
             PnUnionAll(Heap.new(nl), Heap.new(nr))
         }
         PnUnion(l, r, n) => {
-            let nl = walk_unwrap_distinct(unwrap_heap_plan(l), edits);
-            let nr = walk_unwrap_distinct(unwrap_heap_plan(r), edits);
+            let nl = walk_unwrap_distinct(l.into_inner(), edits);
+            let nr = walk_unwrap_distinct(r.into_inner(), edits);
             PnUnion(Heap.new(nl), Heap.new(nr), n)
         }
-        other => other,
+        _ => unreachable(),
     }
-}
-
-// -----------------------------------------------------------------------------
-// Helpers
-// -----------------------------------------------------------------------------
-
-/// Take ownership of the node behind a `Heap<PlanNode>`.  Verum's
-/// affine analyser sees this as a single move-out; callers must
-/// not access the heap after this call.
-fn unwrap_heap_plan(h: Heap<PlanNode>) -> PlanNode {
-    *h
 }
