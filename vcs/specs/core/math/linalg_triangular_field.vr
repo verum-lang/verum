@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E405
+
+module linalg_triangular_field;
+mount core.math.linalg.{DiagonalType, Matrix, Side, Transpose, TriangularType, trsm};
+fn main() {
+    let a = Matrix.from_data([2], 1, 1);
+    let mut b = Matrix.from_data([1], 1, 1);
+    trsm(Side.Left, TriangularType.Upper, Transpose.NoTrans, DiagonalType.NonUnit, 1, &a, &mut b);
+}

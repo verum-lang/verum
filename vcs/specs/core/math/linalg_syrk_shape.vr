@@ -1,0 +1,14 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: dimension mismatch
+
+module linalg_syrk_shape;
+mount core.math.linalg.{Matrix, Transpose, TriangularType, syrk};
+fn probe_shape() -> Int {
+    let a = Matrix.from_data([1.0, 2.0], 1, 2);
+    let mut c = Matrix.from_data([3.0], 1, 1);
+    syrk(TriangularType.Upper, Transpose.Trans, 1.0, &a, 0.0, &mut c);
+    1
+}
+fn main() { probe_shape(); }

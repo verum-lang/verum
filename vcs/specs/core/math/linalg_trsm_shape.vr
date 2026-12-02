@@ -1,0 +1,14 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: dimension mismatch
+
+module linalg_trsm_shape;
+mount core.math.linalg.{DiagonalType, Matrix, Side, Transpose, TriangularType, trsm};
+fn probe_shape() -> Int {
+    let a = Matrix.from_data([1.0, 2.0], 1, 2);
+    let mut b: Matrix<Float> = Matrix.from_data([], 0, 2);
+    trsm(Side.Right, TriangularType.Upper, Transpose.NoTrans, DiagonalType.Unit, 0.0, &a, &mut b);
+    1
+}
+fn main() { probe_shape(); }

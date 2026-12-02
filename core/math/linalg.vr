@@ -850,7 +850,7 @@ implement<T: Semiring> Matrix<T> {
 // BLAS Level 3: Matrix-Matrix Operations
 // =============================================================================
 
-// GEMM: C := α*op(A)*op(B) + β*C
+// GEMM: C := α*op(A)*op(B) + β*C.
 public fn gemm<T: StarRing>(
     trans_a: Transpose,
     trans_b: Transpose,
@@ -860,43 +860,63 @@ public fn gemm<T: StarRing>(
     beta: T,
     c: &mut Matrix<T>,
 ) {
-    let (m, k_a) = match trans_a {
-        Transpose.NoTrans => (a.rows, a.cols),
-        _ => (a.cols, a.rows),
-    };
-    let (k_b, n) = match trans_b {
-        Transpose.NoTrans => (b.rows, b.cols),
-        _ => (b.cols, b.rows),
-    };
-    assert(k_a == k_b && c.rows == m && c.cols == n, "dimension mismatch");
-    let k = k_a;
+    c.update_product(trans_a, trans_b, alpha, a, b, beta, Maybe.None);
+}
 
-    // C := β*C
-    c.scale(beta);
+implement<T: StarRing> Matrix<T> {
+    fn op_element(&self, trans: Transpose, i: Int, j: Int) -> T {
+        match trans {
+            Transpose.NoTrans => self.data[self.offset(i, j)],
+            Transpose.Trans => self.data[self.offset(j, i)],
+            Transpose.ConjTrans => self.data[self.offset(j, i)].conj(),
+        }
+    }
 
-    // C := C + α*op(A)*op(B)
-    for i in 0..m {
-        for j in 0..n {
-            let mut sum = T.zero();
-            for l in 0..k {
-                let a_il = match trans_a {
-                    Transpose.NoTrans => a.get(i, l),
-                    Transpose.Trans => a.get(l, i),
-                    Transpose.ConjTrans => a.get(l, i).conj(),
-                };
-                let b_lj = match trans_b {
-                    Transpose.NoTrans => b.get(l, j),
-                    Transpose.Trans => b.get(j, l),
-                    Transpose.ConjTrans => b.get(j, l).conj(),
-                };
-                sum = a_il.mul_add(b_lj, sum);
+    fn product_element(
+        &self, trans_a: Transpose, trans_b: Transpose, b: &Matrix<T>,
+        row: Int, col: Int, width: Int,
+    ) -> T {
+        let mut sum = T.zero();
+        for l in 0..width {
+            let left = self.op_element(trans_a, row, l);
+            let right = b.op_element(trans_b, l, col);
+            let previous = sum;
+            sum = left.mul_add(right, previous);
+        }
+        sum
+    }
+
+    fn update_product(
+        &mut self, trans_a: Transpose, trans_b: Transpose, alpha: T,
+        a: &Matrix<T>, b: &Matrix<T>, beta: T, triangle: Maybe<TriangularType>,
+    ) {
+        let (m, k) = if trans_a is Transpose.NoTrans { (a.rows, a.cols) } else { (a.cols, a.rows) };
+        let (inner, n) = if trans_b is Transpose.NoTrans { (b.rows, b.cols) } else { (b.cols, b.rows) };
+        assert(k == inner && self.rows == m && self.cols == n, "dimension mismatch");
+        let multiply = k > 0 && !alpha.is_zero();
+        if !multiply && beta.is_one() { return; }
+        let scale = !beta.is_zero();
+        for i in 0..m {
+            let (first, end) = match triangle {
+                Maybe.Some(TriangularType.Upper) => (i, n),
+                Maybe.Some(TriangularType.Lower) => (0, i + 1),
+                Maybe.None => (0, n),
+            };
+            for j in first..end {
+                let offset = self.offset(i, j);
+                let updated = if multiply {
+                    let product = alpha * a.product_element(trans_a, trans_b, b, i, j, k);
+                    if scale { product + beta * self.data[offset] } else { product }
+                } else if scale {
+                    beta * self.data[offset]
+                } else { T.zero() };
+                drop(core.base.memory.replace(&mut self.data[offset], updated));
             }
-            c.set(i, j, c.get(i, j) + alpha * sum);
         }
     }
 }
 
-// TRSM: Solve op(A)*X = α*B or X*op(A) = α*B
+// TRSM: Solve op(A)*X = α*B or X*op(A) = α*B in place.
 public fn trsm<T: Field + StarRing>(
     side: Side,
     uplo: TriangularType,
@@ -906,34 +926,53 @@ public fn trsm<T: Field + StarRing>(
     a: &Matrix<T>,
     b: &mut Matrix<T>,
 ) {
-    let m = b.rows;
-    let n = b.cols;
+    b.solve_triangular(side, uplo, trans_a, diag, alpha, a);
+}
 
-    // Scale B by alpha
-    b.scale(alpha);
-
-    match side {
-        Side.Left => {
-            // Solve A*X = B column by column
-            for j in 0..n {
-                let mut col = b.col(j);
-                trsv(uplo, trans_a, diag, a, &mut col);
-                b.set_col(j, &col);
+implement<T: Field + StarRing> Matrix<T> {
+    fn solve_triangular(
+        &mut self, side: Side, uplo: TriangularType, trans: Transpose,
+        diag: DiagonalType, alpha: T, a: &Matrix<T>,
+    ) {
+        let left = side is Side.Left;
+        let n = if left { self.rows } else { self.cols };
+        assert(a.rows == n && a.cols == n, "dimension mismatch");
+        if alpha.is_zero() {
+            for i in 0..self.data.len() {
+                drop(core.base.memory.replace(&mut self.data[i], T.zero()));
             }
+            return;
         }
-        Side.Right => {
-            // Solve X*A = B row by row (transpose to column form)
-            let at = a.transpose();
-            for i in 0..m {
-                let mut row = b.row(i);
-                trsv(uplo, trans_a, diag, &at, &mut row);
-                b.set_row(i, &row);
+        // A left solve visits rows of op(A). A right solve visits its columns.
+        let lower = (uplo is TriangularType.Lower) == (trans is Transpose.NoTrans);
+        let forward = left == lower;
+        let systems = if left { self.cols } else { self.rows };
+        for system in 0..systems {
+            for step in 0..n {
+                let i = if forward { step } else { n - 1 - step };
+                let offset = if left { self.offset(i, system) } else { self.offset(system, i) };
+                let mut sum = alpha * self.data[offset];
+                let first = if forward { 0 } else { i + 1 };
+                let end = if forward { i } else { n };
+                for j in first..end {
+                    let term = if left {
+                        a.op_element(trans, i, j) * self.data[self.offset(j, system)]
+                    } else {
+                        self.data[self.offset(system, j)] * a.op_element(trans, j, i)
+                    };
+                    sum = sum - term;
+                }
+                let solution = match diag {
+                    DiagonalType.Unit => sum,
+                    DiagonalType.NonUnit => sum / a.op_element(trans, i, i),
+                };
+                drop(core.base.memory.replace(&mut self.data[offset], solution));
             }
         }
     }
 }
 
-// SYRK: C := α*A*Aᵀ + β*C or α*Aᵀ*A + β*C (symmetric rank-k update)
+// SYRK uses the ordinary transpose and updates only the selected half of C.
 public fn syrk<T: StarRing>(
     uplo: TriangularType,
     trans: Transpose,
@@ -942,56 +981,11 @@ public fn syrk<T: StarRing>(
     beta: T,
     c: &mut Matrix<T>,
 ) {
-    let (n, k) = match trans {
-        Transpose.NoTrans => (a.rows, a.cols),
-        _ => (a.cols, a.rows),
+    let (left, right) = match trans {
+        Transpose.NoTrans => (Transpose.NoTrans, Transpose.Trans),
+        _ => (Transpose.Trans, Transpose.NoTrans),
     };
-    assert(c.rows == n && c.cols == n, "dimension mismatch");
-
-    // Scale C by beta
-    c.scale(beta);
-
-    // C := C + α*A*Aᵀ or α*Aᵀ*A
-    match uplo {
-        TriangularType.Upper => {
-            for i in 0..n {
-                for j in i..n {
-                    let mut sum = T.zero();
-                    for l in 0..k {
-                        let a_il = match trans {
-                            Transpose.NoTrans => a.get(i, l),
-                            _ => a.get(l, i),
-                        };
-                        let a_jl = match trans {
-                            Transpose.NoTrans => a.get(j, l),
-                            _ => a.get(l, j),
-                        };
-                        sum = a_il.mul_add(a_jl, sum);
-                    }
-                    c.set(i, j, c.get(i, j) + alpha * sum);
-                }
-            }
-        }
-        TriangularType.Lower => {
-            for i in 0..n {
-                for j in 0..=i {
-                    let mut sum = T.zero();
-                    for l in 0..k {
-                        let a_il = match trans {
-                            Transpose.NoTrans => a.get(i, l),
-                            _ => a.get(l, i),
-                        };
-                        let a_jl = match trans {
-                            Transpose.NoTrans => a.get(j, l),
-                            _ => a.get(l, j),
-                        };
-                        sum = a_il.mul_add(a_jl, sum);
-                    }
-                    c.set(i, j, c.get(i, j) + alpha * sum);
-                }
-            }
-        }
-    }
+    c.update_product(left, right, alpha, a, a, beta, Maybe.Some(uplo));
 }
 
 // =============================================================================
