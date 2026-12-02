@@ -226,12 +226,12 @@ public module async;
 public module runtime;
 
 // =============================================================================
-// Layer 3.3: Async signal subscription (Depends on: async, broadcast, sys/signal)
+// Layer 3.3: Async signal subscription
 // =============================================================================
 
-// Async wrappers for OS signals — ctrl_c, terminate, shutdown_signals,
-// signal_stream. Backed by self-pipe-pattern over core.sys.signal flags.
+// Kernel signal watches with independent subscription cursors.
 // Spec: net-framework spec §7.8 (graceful shutdown)
+@cfg(any(target_os = "linux", target_os = "macos"))
 public module signal;
 
 // =============================================================================

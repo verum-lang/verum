@@ -7,47 +7,51 @@
 // Async signal subscription — ctrl_c / terminate / hup / shutdown_signals.
 
 mount core.signal.{
-    ctrl_c, terminate, hup, shutdown_signals, signal_stream, SignalStream,
+    ctrl_c, terminate, hup, shutdown_signals, signal_stream, SignalStreamError,
 };
 mount core.sys.signal.{Signal};
 
 // Shape: shortcuts return await-ready futures.
-async fn wait_ctrl_c() {
-    ctrl_c().await;
+async fn wait_ctrl_c() -> Result<(), SignalStreamError> {
+    ctrl_c().await
 }
 
-async fn wait_terminate() {
-    terminate().await;
+async fn wait_terminate() -> Result<(), SignalStreamError> {
+    terminate().await
 }
 
-async fn wait_hup() {
-    hup().await;
+async fn wait_hup() -> Result<(), SignalStreamError> {
+    hup().await
 }
 
 // shutdown_signals returns the actual Signal received
-async fn wait_shutdown() -> Signal {
+async fn wait_shutdown() -> Result<Signal, SignalStreamError> {
     shutdown_signals().await
 }
 
 // signal_stream yields Signal values repeatedly via AsyncIterator
-async fn poll_multiple_signals() -> Int {
-    let mut stream = signal_stream(&[Signal.Int, Signal.Term]);
+async fn poll_multiple_signals() -> Result<Int, SignalStreamError> {
+    let signals = [Signal.Int, Signal.Term];
+    let mut stream = signal_stream(&signals)?;
     let mut count = 0;
     // First signal
-    if let Some(_sig) = stream.next().await {
+    if let Some(result) = stream.next().await {
+        let _ = result?;
         count = count + 1;
     }
     // Second signal
-    if let Some(_sig) = stream.next().await {
+    if let Some(result) = stream.next().await {
+        let _ = result?;
         count = count + 1;
     }
-    count
+    Result.Ok(count)
 }
 
 // Empty signal list — stream immediately returns None.
-async fn empty_stream_terminates() -> Bool {
-    let mut stream = signal_stream(&[]);
-    stream.next().await.is_none()
+async fn empty_stream_terminates() -> Result<Bool, SignalStreamError> {
+    let signals: [Signal; 0] = [];
+    let mut stream = signal_stream(&signals)?;
+    Result.Ok(stream.next().await.is_none())
 }
 
 // Use with select for graceful shutdown.

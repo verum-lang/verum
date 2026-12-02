@@ -46,8 +46,9 @@
 
 //  // Listen for signals in the background
 //  spawn_detached(async move {
-//  shutdown_signals().await.next().await;
-//  shutdown.initiate();
+//  if shutdown_signals().await.is_ok() {
+//      shutdown.initiate();
+//  }
 //  });
 //
 

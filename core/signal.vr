@@ -1,65 +1,6 @@
-// =============================================================================
-// signal.vr — Async signal subscription for graceful shutdown
-// =============================================================================
-// Layer: 5 (high-level — depends on async + broadcast + sys/signal)
-// Dependencies: core.async.broadcast, core.async.timer, core.sys.signal,
-//  core.sync.atomic, core.base.memory
-// =============================================================================
-//
-
-// High-level async wrapper around `core.sys.signal`. Exposes signals as
-// awaitable Future / AsyncIterator so application code composes naturally
-// with `select`, structured concurrency (`nursery`), and cancellation:
-//
-
-// ```verum
-// // Wait for Ctrl-C once — ergonomic shutdown trigger.
-// ctrl_c().await;
-// drain_gracefully();
-//
-
-// // Compose with work via select.
-// select {
-//  _ = shutdown_signals() => cleanup().await,
-//  r = run_server() => handle_result(r),
-// }
-//
-
-// // Stream of many signals.
-// for await sig in signal_stream(&[Signal.Int, Signal.Term, Signal.Hup]) {
-//  handle_signal(sig);
-// }
-// ```
-//
-
-// # Architecture
-//
-
-// Direct invocation of any allocating or lock-taking operation from inside
-// a POSIX signal handler is undefined behavior — the handler may preempt
-// the mainline thread mid-malloc, mid-mutex-unlock, etc. Broadcast-channel
-// `send()` allocates internally; it is NOT async-signal-safe.
-//
-
-// Industry-standard fix — the "self-pipe" or "semaphore flag" trick:
-//
-
-// 1. The OS-level signal handler does only an async-signal-safe atomic
-//  store into a `SignalFlag` (set bit).
-// 2. A background async poller task polls these flags every ~20 ms,
-//  clears any set flags, and fans out the signal to subscribers via a
-//  `BroadcastSender`. The poller runs in normal runtime context, so
-//  broadcasting and waker handling are safe.
-//
-
-// Trade-off: up to ~20 ms signal-to-subscriber latency — acceptable for
-// shutdown/reload/heartbeat semantics (orders of magnitude below SLA). A
-// future upgrade to Linux `signalfd(2)` / `kqueue EVFILT_SIGNAL` / Windows
-// APC wakeups would collapse this to zero, behind the same public API.
-//
-
-// =============================================================================
-
+// Process-owned signal watches with independent, coalescing subscription cursors.
+// Each consumer polls the kernel and advances its own notification cursor.
+@cfg(any(target_os = "linux", target_os = "macos"))
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
     stratum: MsfsStratum.LCls,
@@ -68,238 +9,231 @@
 module core.signal;
 
 mount core.collections.slice.*;
-mount core.async.broadcast.{
-    BroadcastSender, BroadcastReceiver, BroadcastRecvError,
-    broadcast_channel,
-};
+mount core.async.async_iterator.AsyncIterator;
 mount core.async.timer.sleep;
-mount core.async.task.spawn_detached;
-mount core.async.future.{Future};
-mount core.async.stream.{Stream};
-mount core.async.async_iterator.{AsyncIterator};
-mount core.async.poll.{Poll};
-mount core.async.waker.{Context};
-mount core.sync.atomic.{AtomicBool, MemoryOrdering};
 mount core.sync.mutex.Mutex;
-mount base.memory.Shared;
+mount core.sync.atomic.{AtomicU64, AtomicBool, MemoryOrdering};
 mount core.time.duration.Duration;
+mount core.sys.common.OSError;
+mount core.sys.signal.Signal;
+@cfg(target_os = "linux")
+mount core.sys.linux.signal_watch.SignalWatch;
+@cfg(target_os = "macos")
+mount core.sys.darwin.signal_watch.SignalWatch;
 
-mount core.sys.signal.{Signal, SignalFlag, on_signal};
+/// Subscription, polling and resource failures remain distinguishable from
+/// signal delivery. A failed poll never fabricates a shutdown signal.
+public type SignalStreamError is
+    | Uncatchable(Signal)
+    | OperatingSystem(Signal, OSError)
+    | Poisoned
+    | SequenceExhausted(Signal)
+    | EmptySubscription;
 
-// One process-wide registry owns signal entries and the poller start flag.
-type SignalRegistry is {
-    entries: Mutex<List<SignalEntry>>,
-    poller_started: AtomicBool,
-};
+implement Display for SignalStreamError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            Uncatchable(sig) => f.write_str(f"cannot subscribe to {sig}"),
+            OperatingSystem(sig, error) => f.write_str(f"signal {sig}: {error}"),
+            Poisoned => f.write_str("signal registry is poisoned"),
+            SequenceExhausted(sig) => f.write_str(f"signal notification sequence exhausted: {sig}"),
+            EmptySubscription => f.write_str("cannot wait on an empty signal subscription"),
+        }
+    }
+}
+
+implement Debug for SignalStreamError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> { self.fmt(f) }
+}
+
+// Every nonempty kernel drain publishes one coalesced generation. An extra
+// delivery past the final generation permanently exhausts this signal.
+type DeliveryEpoch is { published: AtomicU64, exhausted: AtomicBool };
+
+implement DeliveryEpoch {
+    // The registry lock serializes publishers. Readers need no mutable loan
+    // into the registry's list to consume their independent cursor.
+    fn publish(&self, delivered: Bool) -> Bool {
+        if self.exhausted.load(MemoryOrdering.Relaxed) { return false; }
+        if delivered {
+            match self.published.load(MemoryOrdering.Relaxed).checked_add(1) {
+                Maybe.Some(next) => { self.published.store(next, MemoryOrdering.Relaxed); },
+                Maybe.None => { self.exhausted.store(true, MemoryOrdering.Relaxed); return false; },
+            }
+        }
+        true
+    }
+
+    fn consume(&self, observed: &mut UInt64) -> Bool {
+        let published = self.published.load(MemoryOrdering.Relaxed);
+        if *observed == published { return false; }
+        *observed = published;
+        true
+    }
+}
 
 type SignalEntry is {
-    sig: Signal,
-    flag: Shared<SignalFlag>,
-    sender: BroadcastSender<Signal>,
+    signal: Signal,
+    watch: SignalWatch,
+    epoch: DeliveryEpoch,
 };
 
-const POLL_INTERVAL_MS: Int = 20;
-const BROADCAST_CAPACITY: Int = 64;
+implement SignalEntry {
+    // All readers drain under the registry lock. One consumer publishes an
+    // advance for every other subscriber; consuming a cursor cannot steal it.
+    fn refresh(&self) -> Result<(), SignalStreamError> {
+        if self.epoch.exhausted.load(MemoryOrdering.Relaxed) {
+            return Result.Err(SignalStreamError.SequenceExhausted(self.signal));
+        }
+        let delivered = self.watch.take()
+            .map_err(|error| SignalStreamError.OperatingSystem(self.signal, error))?;
+        if self.epoch.publish(delivered > 0) { Result.Ok(()) }
+        else { Result.Err(SignalStreamError.SequenceExhausted(self.signal)) }
+    }
 
-static REGISTRY: SignalRegistry = SignalRegistry {
-    entries: Mutex.new(List.new()),
-    poller_started: AtomicBool.new(false),
-};
-
-// =============================================================================
-// Public API — convenience shortcuts
-// =============================================================================
-
-/// Wait for a single SIGINT (Ctrl-C) delivery.
-///
-
-/// Idiomatic shutdown-trigger in main():
-/// ```verum
-/// async fn main() {
-///  let server = start_server();
-///  ctrl_c().await;
-///  server.drain_and_stop().await;
-/// }
-/// ```
-public async fn ctrl_c() {
-    let mut stream = signal_stream(&[Signal.Int]);
-    let _ = stream.next().await;
-}
-
-/// Wait for a single SIGTERM. Standard container-termination signal
-/// (Kubernetes sends SIGTERM on pod eviction).
-public async fn terminate() {
-    let mut stream = signal_stream(&[Signal.Term]);
-    let _ = stream.next().await;
-}
-
-/// Wait for SIGHUP (process controlling-terminal disconnected, or reload-
-/// config convention).
-public async fn hup() {
-    let mut stream = signal_stream(&[Signal.Hup]);
-    let _ = stream.next().await;
-}
-
-/// Wait for any shutdown-class signal: SIGINT | SIGTERM | SIGHUP.
-/// Returns the actual signal received.
-///
-
-/// Convention: handler should interpret SIGHUP as reload-config, Int/Term
-/// as terminate. This function simply returns whichever arrived first.
-public async fn shutdown_signals() -> Signal {
-    let mut stream = signal_stream(&[Signal.Int, Signal.Term, Signal.Hup]);
-    match stream.next().await {
-        Maybe.Some(sig) => sig,
-        Maybe.None => Signal.Int,  // registry-shutdown fallback; caller treats as interrupt
+    fn poll(&self, observed: &mut UInt64) -> Result<Bool, SignalStreamError> {
+        if self.epoch.consume(observed) { return Result.Ok(true); }
+        self.refresh()?;
+        Result.Ok(self.epoch.consume(observed))
     }
 }
 
-/// Subscribe to a stream of specific signals. The returned `SignalStream`
-/// implements `AsyncIterator<Item = Signal>`; each subsequent `.next().await`
-/// yields the next signal of a subscribed type.
-///
+type SubscriptionCursor is { entry: Int, observed: UInt64 };
 
-/// Multiple calls with overlapping signal sets produce independent streams —
-/// each signal is fanned out to every subscriber.
-///
+// These registrations have process lifetime. A subscription does not own the
+// process disposition, so dropping one cannot disable another subscriber.
+// Successful registrations remain owned here even if a later registration in
+// a multi-signal request fails. Raw disposition changes must be coordinated
+// with this owner; SignalWatch.install's exclusive-disposition rule still holds.
+static REGISTRY: Mutex<List<SignalEntry>> = Mutex.new(List.new());
 
-/// # Errors
-///
-
-/// `signal_stream(&[])` returns an empty stream that immediately terminates
-/// on first `.next()`.
-public fn signal_stream(sigs: &[Signal]) -> SignalStream {
-    if sigs.is_empty() {
-        return SignalStream { recv: Maybe.None };
+/// Subscribe on Linux or macOS. Repeated signals in the input are deduplicated.
+/// Multiple deliveries may coalesce; this is a notification stream, not a count
+/// of sends. Each subscriber independently observes advances since subscribing.
+/// Kernel registration errors are returned before a stream is published.
+public fn signal_stream(signals: &[Signal]) -> Result<SignalStream, SignalStreamError> {
+    // Validate the entire request before installing any process disposition.
+    let mut position = 0;
+    while position < signals.len() {
+        let requested: Signal = signals[position];
+        if !requested.is_catchable() {
+            return Result.Err(SignalStreamError.Uncatchable(requested));
+        }
+        position = position + 1;
     }
-    let mut sender: Maybe<BroadcastSender<Signal>> = Maybe.None;
-    for sig in sigs {
-        let tx = REGISTRY.ensure_signal_registered(*sig);
-        sender = Maybe.Some(tx);
+    let mut guard = REGISTRY.lock().map_err(|_| SignalStreamError.Poisoned)?;
+    let entries: &mut List<SignalEntry> = guard.deref_mut();
+    let mut cursors: List<SubscriptionCursor> = List.new();
+    position = 0;
+    while position < signals.len() {
+        let signal: Signal = signals[position];
+        let mut index = 0;
+        while index < entries.len() && entries[index].signal != signal {
+            index = index + 1;
+        }
+        if index == entries.len() {
+            let mut watch = SignalWatch.new();
+            // SAFETY: REGISTRY serializes acquisition and retains the sole
+            // owner of this process disposition for the process lifetime.
+            unsafe { watch.install(signal.to_raw() as Int32) }
+                .map_err(|error| SignalStreamError.OperatingSystem(signal, error))?;
+            let epoch = DeliveryEpoch {
+                published: AtomicU64.new(0),
+                exhausted: AtomicBool.new(false),
+            };
+            entries.push(SignalEntry { signal, watch, epoch });
+        }
+        let mut duplicate = false;
+        for cursor in &cursors {
+            if cursor.entry == index { duplicate = true; break; }
+        }
+        if !duplicate {
+            // Publish pending deliveries for existing subscribers before taking
+            // the new subscriber's baseline. Do not replay the previous epoch.
+            entries[index].refresh()?;
+            let observed = entries[index].epoch.published.load(MemoryOrdering.Relaxed);
+            cursors.push(SubscriptionCursor { entry: index, observed });
+        }
+        position = position + 1;
     }
-    match sender {
-        Maybe.Some(tx) => SignalStream { recv: Maybe.Some(tx.subscribe()) },
-        Maybe.None => SignalStream { recv: Maybe.None },
-    }
+    Result.Ok(SignalStream { cursors, next_cursor: 0 })
 }
 
-// =============================================================================
-// SignalStream — AsyncIterator<Item = Signal>
-// =============================================================================
-
-/// Async-iterator over received signals. Returned by `signal_stream`.
-///
-
-/// Internally backed by a `BroadcastReceiver<Signal>` subscribed to a
-/// multi-signal fan-out. Slow subscribers observe `BroadcastRecvError.Lagged` on
-/// backlog overflow — the stream silently skips these and continues.
+/// Independent cursors over process-owned kernel watches. `try_next` acquires
+/// the registry lock but does not wait for a signal. `next` polls at the library
+/// interval using the async timer.
 public type SignalStream is {
-    recv: Maybe<BroadcastReceiver<Signal>>,
+    cursors: List<SubscriptionCursor>,
+    next_cursor: Int,
 };
 
 implement SignalStream {
-    /// Receive the next signal. `Maybe.None` when the registry shuts down
-    /// (process is exiting) or the stream was constructed with no signals.
-    pub async fn next(&mut self) -> Maybe<Signal> {
-        let r = match &mut self.recv {
-            Maybe.Some(r) => r,
-            Maybe.None => return Maybe.None,
-        };
-        // Loop over BroadcastRecvError.Lagged — treat skipped signals as delivered
-        // once already (caller can't do anything anyway, the real signal
-        // fired). Terminate on Closed.
+    /// Return one pending notification or None. Rotation prevents a frequently
+    /// delivered signal or a failing watch from starving the other signals. A
+    /// subscriber receives pending notifications before a terminal overflow.
+    public fn try_next(&mut self) -> Result<Maybe<Signal>, SignalStreamError> {
+        let count = self.cursors.len();
+        if count == 0 { return Result.Ok(Maybe.None); }
+        let guard = REGISTRY.lock().map_err(|_| SignalStreamError.Poisoned)?;
+        let entries: &List<SignalEntry> = guard.deref();
+        let mut visited = 0;
+        while visited < count {
+            let position = self.next_cursor;
+            self.next_cursor = (position + 1) % count;
+            let cursor = &mut self.cursors[position];
+            let entry = &entries[cursor.entry];
+            if entry.poll(&mut cursor.observed)? {
+                return Result.Ok(Maybe.Some(entry.signal));
+            }
+            visited = visited + 1;
+        }
+        Result.Ok(Maybe.None)
+    }
+
+    /// An empty subscription terminates immediately. Poll errors are delivered
+    /// as Err items so callers decide whether to retry or stop consuming.
+    public async fn next(&mut self) -> Maybe<Result<Signal, SignalStreamError>> {
+        if self.cursors.is_empty() { return Maybe.None; }
         loop {
-            match r.recv().await {
-                Result.Ok(sig) => return Maybe.Some(sig),
-                Result.Err(BroadcastRecvError.Lagged(_)) => continue,
-                Result.Err(BroadcastRecvError.Closed) => return Maybe.None,
+            match self.try_next() {
+                Result.Ok(Maybe.Some(signal)) => return Maybe.Some(Result.Ok(signal)),
+                Result.Err(error) => return Maybe.Some(Result.Err(error)),
+                Result.Ok(Maybe.None) => {},
             }
+            sleep(Duration.from_millis(20)).await;
         }
     }
 }
 
-// AsyncIterator impl — makes `for await sig in signal_stream(&[...])` work.
 implement AsyncIterator for SignalStream {
-    type Item = Signal;
+    type Item = Result<Signal, SignalStreamError>;
+    async fn next(&mut self) -> Maybe<Result<Signal, SignalStreamError>> { self.next().await }
+}
 
-    @inline
-    async fn next(&mut self) -> Maybe<Signal> {
-        self.next().await
+/// Wait for one notification; an empty request is an explicit error.
+public async fn wait_for(signals: &[Signal]) -> Result<Signal, SignalStreamError> {
+    let mut stream = signal_stream(signals)?;
+    match stream.next().await {
+        Maybe.Some(result) => result,
+        Maybe.None => Result.Err(SignalStreamError.EmptySubscription),
     }
 }
 
-implement SignalRegistry {
-    /// Register OS-level signal handler (idempotent) and return a
-    /// BroadcastSender that fans out to all subscribers of `sig`.
-    ///
+public async fn ctrl_c() -> Result<(), SignalStreamError> {
+    let _ = wait_for(&[Signal.Int]).await?;
+    Result.Ok(())
+}
 
-    /// Spawns the background poller on first-ever call.
-    public fn ensure_signal_registered(&self, sig: Signal) -> BroadcastSender<Signal> {
-        // The entries remain usable if a previous holder poisoned the mutex.
-        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+public async fn terminate() -> Result<(), SignalStreamError> {
+    let _ = wait_for(&[Signal.Term]).await?;
+    Result.Ok(())
+}
 
-        // Fast path — already registered.
-        for e in entries.iter() {
-            if e.sig == sig { return e.sender.clone(); }
-        }
+public async fn hup() -> Result<(), SignalStreamError> {
+    let _ = wait_for(&[Signal.Hup]).await?;
+    Result.Ok(())
+}
 
-        // Slow path — first subscribe to this signal.
-        let flag = Shared.new(SignalFlag.new());
-        let (tx, _initial_rx) = broadcast_channel<Signal>(BROADCAST_CAPACITY);
-
-        // Register async-signal-safe handler: JUST an atomic flag store.
-        // No allocation, no locking, no re-entrant calls — fully safe
-        // per POSIX rt_sigaction + our SignalFlag contract.
-        let flag_for_handler = flag.clone();
-        let _ = on_signal(sig, move || {
-            flag_for_handler.set();
-        });
-
-        entries.push(SignalEntry {
-            sig: sig,
-            flag: flag,
-            sender: tx.clone(),
-        });
-
-        drop(entries);
-
-        // Start the poller on first-ever entry.
-        if !self.poller_started.swap(true, MemoryOrdering.AcqRel) {
-            self.spawn_poller();
-        }
-
-        tx
-    }
-
-    /// The process owns REGISTRY for the entire lifetime of this detached task.
-    fn spawn_poller(&self) {
-        let _ = spawn_detached(async move {
-            loop {
-                sleep(Duration.from_millis(POLL_INTERVAL_MS)).await;
-
-                // Scan + drain.
-                let snapshot: List<(Signal, BroadcastSender<Signal>)> = {
-                    let entries = REGISTRY.entries.lock().unwrap_or_else(|p| p.into_inner());
-                    let mut fired: List<(Signal, BroadcastSender<Signal>)> = List.new();
-                    for e in entries.iter() {
-                        if e.flag.take() {
-                            fired.push((e.sig, e.sender.clone()));
-                        }
-                    }
-                    fired
-                };
-
-                // Fan out outside the lock — broadcast.send may re-enter
-                // unrelated wakers, and we don't want to hold the entries
-                // lock during that.
-                for (sig, sender) in snapshot {
-                    // Send via BroadcastSender — ok from normal task ctx.
-                    // Errors (no listeners) are silently ignored —
-                    // signal still observed by all currently-subscribed
-                    // receivers; later subscribers will see NEXT delivery.
-                    let _ = sender.send(sig);
-                }
-            }
-        });
-    }
+public async fn shutdown_signals() -> Result<Signal, SignalStreamError> {
+    wait_for(&[Signal.Int, Signal.Term, Signal.Hup]).await
 }

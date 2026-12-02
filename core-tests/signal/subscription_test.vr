@@ -1,0 +1,55 @@
+mount core.signal.{signal_stream, wait_for, SignalStreamError};
+mount core.sys.signal.Signal;
+
+@cfg(target_os = "macos")
+@ffi("libSystem.B.dylib")
+extern {
+    fn getpid() -> Int32;
+    fn kill(pid: Int32, sig: Int32) -> Int32;
+}
+
+@cfg(target_os = "macos")
+@test
+fn subscriptions_observe_independent_kernel_deliveries() {
+    let forbidden = [Signal.Kill, Signal.Stop];
+    assert(signal_stream(&forbidden) is Result.Err(SignalStreamError.Uncatchable(Signal.Kill)));
+    let repeated = [Signal.Winch, Signal.Winch];
+    let single = [Signal.Winch];
+    let mut first = match signal_stream(&repeated) {
+        Result.Ok(stream) => stream,
+        Result.Err(_) => panic("first signal subscription failed"),
+    };
+    let mut second = match signal_stream(&single) {
+        Result.Ok(stream) => stream,
+        Result.Err(_) => panic("second signal subscription failed"),
+    };
+    assert(first.try_next() is Result.Ok(Maybe.None));
+    let number = Signal.Winch.to_raw() as Int32;
+    assert(unsafe { kill(getpid(), number) } == 0);
+    assert(first.try_next() is Result.Ok(Maybe.Some(Signal.Winch)));
+    assert(first.try_next() is Result.Ok(Maybe.None));
+    assert(second.try_next() is Result.Ok(Maybe.Some(Signal.Winch)));
+
+    let mut later = match signal_stream(&single) {
+        Result.Ok(stream) => stream,
+        Result.Err(_) => panic("late signal subscription failed"),
+    };
+    assert(later.try_next() is Result.Ok(Maybe.None));
+    assert(unsafe { kill(getpid(), number) } == 0);
+    assert(later.try_next() is Result.Ok(Maybe.Some(Signal.Winch)));
+    assert(second.try_next() is Result.Ok(Maybe.Some(Signal.Winch)));
+    assert(first.try_next() is Result.Ok(Maybe.Some(Signal.Winch)));
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+@test
+async fn empty_subscription_terminates_and_empty_wait_reports_the_request() {
+    let signals: [Signal; 0] = [];
+    let mut stream = match signal_stream(&signals) {
+        Result.Ok(stream) => stream,
+        Result.Err(_) => panic("empty signal subscription failed"),
+    };
+    assert(stream.try_next() is Result.Ok(Maybe.None));
+    assert(stream.next().await is Maybe.None);
+    assert(wait_for(&signals).await is Result.Err(SignalStreamError.EmptySubscription));
+}
