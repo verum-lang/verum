@@ -40759,7 +40759,7 @@ impl VbcCodegen {
             }
             // `cbgr_current_epoch() -> UInt64`.  Emits the dedicated
             // `CbgrSubOpcode::CurrentEpoch` (0x24), whose Tier-0 handler
-            // reads `state.cbgr_epoch` and whose AOT arm reads the real
+            // reads the issuing heap's epoch and whose AOT arm reads the real
             // epoch — the two tiers already agreed, only the registry
             // binding was missing (it pointed at `Opcode::TlsGet`, whose
             // emission arm requires at least one argument, so this

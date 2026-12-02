@@ -627,7 +627,7 @@ pub(crate) fn do_return(
             let thin = crate::value::ThinRef::new(
                 ptr,
                 0,
-                state.cbgr_epoch as u16,
+                state.heap.current_epoch(),
                 crate::value::Capabilities::READ_ONLY,
             );
             value = Value::from_thin_ref(thin);

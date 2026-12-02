@@ -211,7 +211,7 @@ fn write_owned_record(state: &mut InterpreterState) -> InterpreterResult<Dispatc
         state.heap.free(object);
     }
     state.set_reg(owner_reg, Value::unit());
-    state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+    state.heap.advance_epoch();
     Ok(DispatchResult::Continue)
 }
 

@@ -1679,7 +1679,7 @@ fn execute_method_call(
                         ),
                     });
                 }
-                let epoch = (state.cbgr_epoch & 0xFFFF) as u16;
+                let epoch = state.heap.current_epoch();
                 let mut fr = crate::value::FatRef::slice(
                     unsafe { bs_ptr.add(a as usize) },
                     0,
@@ -2210,11 +2210,11 @@ fn execute_method_call(
     // (e.g., when called from a compiled stdlib function body via dyn: dispatch,
     // the receiver is an opaque heap pointer, not the "Runtime" type string).
     if bare_method_name == "current_epoch" {
-        state.set_reg(dst, Value::from_i64(state.cbgr_epoch as i64));
+        state.set_reg(dst, Value::from_i64(state.heap.epoch() as i64));
         return Ok(DispatchResult::Continue);
     }
     if bare_method_name == "advance_epoch" {
-        state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+        state.heap.advance_epoch();
         state.set_reg(dst, Value::unit());
         return Ok(DispatchResult::Continue);
     }
@@ -2222,11 +2222,11 @@ fn execute_method_call(
         match name.as_str() {
             "Runtime" => match bare_method_name.as_str() {
                 "current_epoch" => {
-                    state.set_reg(dst, Value::from_i64(state.cbgr_epoch as i64));
+                    state.set_reg(dst, Value::from_i64(state.heap.epoch() as i64));
                     return Ok(DispatchResult::Continue);
                 }
                 "advance_epoch" => {
-                    state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+                    state.heap.advance_epoch();
                     state.set_reg(dst, Value::unit());
                     return Ok(DispatchResult::Continue);
                 }
@@ -2234,11 +2234,11 @@ fn execute_method_call(
             },
             "Epoch" => match bare_method_name.as_str() {
                 "current" => {
-                    state.set_reg(dst, Value::from_i64(state.cbgr_epoch as i64));
+                    state.set_reg(dst, Value::from_i64(state.heap.epoch() as i64));
                     return Ok(DispatchResult::Continue);
                 }
                 "advance" => {
-                    state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+                    state.heap.advance_epoch();
                     state.set_reg(dst, Value::unit());
                     return Ok(DispatchResult::Continue);
                 }
@@ -5319,19 +5319,19 @@ pub(super) fn dispatch_primitive_method(
             }
             "epoch" => {
                 // Return the epoch from the interpreter state (register refs don't store epoch inline)
-                if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceGvd) { eprintln!("[epoch-arm] REGREF -> {}", state.cbgr_epoch); }
-                return Ok(Some(Value::from_i64(state.cbgr_epoch as i64)));
+                if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceGvd) { eprintln!("[epoch-arm] REGREF -> {}", state.heap.epoch()); }
+                return Ok(Some(Value::from_i64(state.heap.epoch() as i64)));
             }
             "epoch_caps" | "epoch_caps_raw" | "raw_epoch_caps" => {
                 // Return packed epoch + capabilities for register-based reference
-                let epoch = state.cbgr_epoch as u32;
+                let epoch = state.heap.epoch() as u32;
                 let is_mut = is_cbgr_ref_mutable(*receiver);
                 let cap_bits: u32 = if is_mut { 0x03 } else { 0x01 }; // read+write or read-only
                 let packed = ((epoch & 0x00FF_FFFF) << 8) | cap_bits;
                 return Ok(Some(Value::from_i64(packed as i64)));
             }
             "capabilities" => {
-                let epoch = state.cbgr_epoch as u32;
+                let epoch = state.heap.epoch() as u32;
                 let is_mut = is_cbgr_ref_mutable(*receiver);
                 let cap_bits: u32 = if is_mut { 0x03 } else { 0x01 };
                 let packed = ((epoch & 0x00FF_FFFF) << 8) | cap_bits;
@@ -5354,7 +5354,7 @@ pub(super) fn dispatch_primitive_method(
             "is_epoch_valid" => {
                 // Check if reference epoch is within validity window of current epoch
                 // Uses a default validity window of 1,000,000 epochs
-                let _current = state.cbgr_epoch;
+                let _current = state.heap.epoch();
                 // The reference epoch is the current epoch at creation time
                 // For register refs, we use the current epoch (they're always "fresh")
                 return Ok(Some(Value::from_bool(true)));
@@ -5512,7 +5512,7 @@ pub(super) fn dispatch_primitive_method(
                         .get(&data_ptr)
                         .map(|&e| e as u32)
                         .unwrap_or_else(|| unsafe { *((header_addr + 12) as *const u16) as u32 });
-                    let current = state.cbgr_epoch as u32;
+                    let current = state.heap.epoch() as u32;
                     let diff = current.wrapping_sub(ref_epoch);
                     return Ok(Some(Value::from_bool(diff < 1_000_000)));
                 }
@@ -6775,8 +6775,8 @@ pub(super) fn dispatch_primitive_method(
 
                         let thin_ref = ThinRef::new(
                             elem_ptr as *mut u8,
-                            state.cbgr_epoch as u32,
-                            state.cbgr_epoch as u16,
+                            state.heap.epoch() as u32,
+                            state.heap.current_epoch(),
                             Capabilities::READ_ONLY,
                         );
                         let ref_val = Value::from_thin_ref(thin_ref);
@@ -6822,8 +6822,8 @@ pub(super) fn dispatch_primitive_method(
 
                         let thin_ref = ThinRef::new(
                             elem_ptr as *mut u8,
-                            state.cbgr_epoch as u32,
-                            state.cbgr_epoch as u16,
+                            state.heap.epoch() as u32,
+                            state.heap.current_epoch(),
                             Capabilities::READ_ONLY,
                         );
                         let ref_val = Value::from_thin_ref(thin_ref);
@@ -6980,8 +6980,8 @@ pub(super) fn dispatch_primitive_method(
                             };
                             let thin_ref = ThinRef::new(
                                 elem_ptr as *mut u8,
-                                state.cbgr_epoch as u32,
-                                state.cbgr_epoch as u16,
+                                state.heap.epoch() as u32,
+                                state.heap.current_epoch(),
                                 Capabilities::READ_ONLY,
                             );
                             let elem_ref = Value::from_thin_ref(thin_ref);
@@ -7027,8 +7027,8 @@ pub(super) fn dispatch_primitive_method(
                             };
                             let thin_ref = ThinRef::new(
                                 elem_ptr as *mut u8,
-                                state.cbgr_epoch as u32,
-                                state.cbgr_epoch as u16,
+                                state.heap.epoch() as u32,
+                                state.heap.current_epoch(),
                                 Capabilities::READ_ONLY,
                             );
                             let elem_ref = Value::from_thin_ref(thin_ref);
@@ -7092,8 +7092,8 @@ pub(super) fn dispatch_primitive_method(
                             };
                             let thin_ref = ThinRef::new(
                                 elem_ptr as *mut u8,
-                                state.cbgr_epoch as u32,
-                                state.cbgr_epoch as u16,
+                                state.heap.epoch() as u32,
+                                state.heap.current_epoch(),
                                 Capabilities::READ_ONLY,
                             );
                             let elem_ref = Value::from_thin_ref(thin_ref);
@@ -7148,8 +7148,8 @@ pub(super) fn dispatch_primitive_method(
                             };
                             let thin_ref = ThinRef::new(
                                 elem_ptr as *mut u8,
-                                state.cbgr_epoch as u32,
-                                state.cbgr_epoch as u16,
+                                state.heap.epoch() as u32,
+                                state.heap.current_epoch(),
                                 Capabilities::READ_ONLY,
                             );
                             let elem_ref = Value::from_thin_ref(thin_ref);
@@ -9280,13 +9280,13 @@ pub(super) fn dispatch_primitive_method(
                     };
                     return Ok(Some(Value::from_i64(epoch as i64)));
                 }
-                return Ok(Some(Value::from_i64(state.cbgr_epoch as i64)));
+                return Ok(Some(Value::from_i64(state.heap.epoch() as i64)));
             }
             "epoch_caps" | "epoch_caps_raw" | "raw_epoch_caps" => {
                 // Return packed epoch + capabilities (u32)
                 // References capture epoch at CREATION time (current epoch), not allocation time
                 // Encoding: ((epoch & 0x00FF_FFFF) << 8) | capabilities
-                let epoch = state.cbgr_epoch as u32;
+                let epoch = state.heap.epoch() as u32;
                 let is_mut = state.cbgr_mutable_ptrs.contains(&ptr_addr);
                 let cap_bits: u32 = if is_mut { 0x03 } else { 0x01 };
                 let packed = ((epoch & 0x00FF_FFFF) << 8) | cap_bits;
@@ -9297,7 +9297,7 @@ pub(super) fn dispatch_primitive_method(
                 return Ok(Some(Value::from_i64(ptr_addr as i64)));
             }
             "capabilities" => {
-                let epoch = state.cbgr_epoch as u32;
+                let epoch = state.heap.epoch() as u32;
                 let is_mut = state.cbgr_mutable_ptrs.contains(&ptr_addr);
                 let cap_bits: u32 = if is_mut { 0x03 } else { 0x01 };
                 let packed = ((epoch & 0x00FF_FFFF) << 8) | cap_bits;

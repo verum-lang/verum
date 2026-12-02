@@ -112,7 +112,7 @@ pub(in super::super) fn try_intercept_char_mutator(
 
     if let Some(abs) = abs_index {
         state.registers.set_absolute(abs, Value::from_i64(new_codepoint));
-        state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+        state.heap.advance_epoch();
     } else {
         // CallM path: writeback to the receiver's caller-frame slot.
         // The caller passed receiver_reg as the "args_start_reg"
@@ -226,7 +226,7 @@ pub(in super::super) fn try_intercept_char_encode(
             let encoded = c.encode_utf8(&mut tmp);
             let n_bytes = encoded.len();
             write_utf8_bytes_to_buf(buf_val, &tmp, n_bytes)?;
-            state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+            state.heap.advance_epoch();
             Ok(Some(Value::from_i64(n_bytes as i64)))
         }
         EncodeKind::Utf16 => {
@@ -234,7 +234,7 @@ pub(in super::super) fn try_intercept_char_encode(
             let encoded = c.encode_utf16(&mut tmp);
             let n_units = encoded.len();
             write_utf16_units_to_buf(buf_val, &tmp, n_units)?;
-            state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+            state.heap.advance_epoch();
             Ok(Some(Value::from_i64(n_units as i64)))
         }
     }

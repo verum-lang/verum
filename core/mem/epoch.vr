@@ -684,7 +684,7 @@ public type Epoch is ();
 // ONE epoch scale (T0277 leg, closing the reference_system reds).
 // This type used to keep its own `static mut EPOCH_COUNTER` — a THIRD
 // epoch authority alongside the runtime's live counter (Tier-0
-// `state.cbgr_epoch`, advanced by reference lifecycle events) and the
+// `state.heap.epoch()`, advanced by reference lifecycle events) and the
 // Tier-1 `global_epoch` global.  Allocation headers and references are
 // stamped from the RUNTIME scale, so `ref.epoch() <= Epoch.current()`
 // was false the moment any reference had been created and dropped —

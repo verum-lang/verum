@@ -85,7 +85,7 @@ pub(in super::super) fn handle_ref_create(
         // returns the reference creation time, not the allocation time.
         state
             .cbgr_ref_creation_epoch
-            .insert(data_ptr_addr, state.cbgr_epoch);
+            .insert(data_ptr_addr, state.heap.epoch());
         // RefCreate (0x70) creates immutable references, so remove from mutable set.
         // This implements capability downgrade: &*mut_ref yields an immutable ref.
         state.cbgr_mutable_ptrs.remove(&data_ptr_addr);
@@ -127,7 +127,7 @@ pub(in super::super) fn handle_ref_mut(
     {
         state
             .cbgr_ref_creation_epoch
-            .insert(data_ptr_addr, state.cbgr_epoch);
+            .insert(data_ptr_addr, state.heap.epoch());
         state.set_reg(dst, Value::from_ptr(data_ptr_addr as *mut u8));
         state.cbgr_mutable_ptrs.insert(data_ptr_addr);
         return Ok(DispatchResult::Continue);
@@ -1013,7 +1013,7 @@ pub(super) fn bridge_flat_store(
             ),
         });
     }
-    state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+    state.heap.advance_epoch();
     Ok(DispatchResult::Continue)
 }
 
@@ -1074,7 +1074,7 @@ pub(super) fn store_referent(
                 std::ptr::write(thin_ref.ptr as *mut Value, value);
             }
             // Advance CBGR epoch on mutation
-            state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+            state.heap.advance_epoch();
         }
         return Ok(DispatchResult::Continue);
     }
@@ -1088,7 +1088,7 @@ pub(super) fn store_referent(
                 std::ptr::write(fat_ref.ptr() as *mut Value, value);
             }
             // Advance CBGR epoch on mutation
-            state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+            state.heap.advance_epoch();
         }
         return Ok(DispatchResult::Continue);
     }
@@ -1097,7 +1097,7 @@ pub(super) fn store_referent(
         state.registers.set_absolute(abs_index, value);
         // CBGR epoch advancement: mutation through reference advances the epoch
         // This enables temporal ordering detection for stale references
-        state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+        state.heap.advance_epoch();
     } else if ref_val.is_ptr() && !ref_val.is_nil() {
         // Heap pointer deref-mut: write value at pointer location.
         let base_ptr = ref_val.as_ptr::<u8>();
@@ -1127,7 +1127,7 @@ pub(super) fn store_referent(
             std::ptr::write(write_ptr, value);
         }
         // CBGR epoch advancement on heap mutation
-        state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+        state.heap.advance_epoch();
         // Update the epoch in the AllocationHeader for this allocation.
         // Keyed off the ORIGINAL carrier pointer — a Shared carrier is not a
         // CBGR allocation, so this stays a no-op for the redirected case.
@@ -1141,7 +1141,7 @@ pub(super) fn store_referent(
                 let epoch_ptr = (header_addr
                     + verum_common::layout::ALLOCATION_HEADER_EPOCH_OFFSET as usize)
                     as *mut u16;
-                *epoch_ptr = state.cbgr_epoch as u16;
+                *epoch_ptr = state.heap.current_epoch();
             }
         }
     } else if let Some(slot) = int_tagged_bridge_slot(state, ref_val, "ptr_write")? {
@@ -1179,7 +1179,7 @@ pub(super) fn store_referent(
         // pointer-tagged arm above does for the same allocations — the
         // tag a bridge address happens to carry must not change whether a
         // mutation is temporally observable.
-        state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+        state.heap.advance_epoch();
         let header_addr = (ref_val.as_i64() as usize)
             .wrapping_sub(verum_common::layout::ALLOCATION_HEADER_SIZE as usize);
         if state.cbgr_allocations.contains(&header_addr) {
@@ -1189,7 +1189,7 @@ pub(super) fn store_referent(
                 let epoch_ptr = (header_addr
                     + verum_common::layout::ALLOCATION_HEADER_EPOCH_OFFSET as usize)
                     as *mut u16;
-                *epoch_ptr = state.cbgr_epoch as u16;
+                *epoch_ptr = state.heap.current_epoch();
             }
         }
     }
@@ -1255,7 +1255,7 @@ pub(super) fn validate_reference(state: &InterpreterState, ref_val: Value) -> In
 
             // Check epoch against reference creation epoch
             if let Some(&ref_epoch) = state.cbgr_ref_creation_epoch.get(&ptr_addr) {
-                let current_epoch = state.cbgr_epoch;
+                let current_epoch = state.heap.epoch();
                 // Allow some drift but detect major epoch skips
                 if current_epoch.wrapping_sub(ref_epoch) > 0x1000_0000 {
                     return Err(InterpreterError::CbgrPanic {
@@ -2170,7 +2170,7 @@ pub(in super::super) fn handle_drop_ref(
                 *flags_ptr |= verum_common::cbgr::flags::FREED;
             }
             // Advance global epoch on deallocation
-            state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+            state.heap.advance_epoch();
         }
     }
 
@@ -2235,7 +2235,7 @@ fn container_slice_descriptor(
     }
     let base_ptr = src.as_ptr::<u8>();
     let header = unsafe { heap::ObjectHeader::try_from_ptr(base_ptr) }?;
-    let epoch = (state.cbgr_epoch & 0xFFFF) as u16;
+    let epoch = state.heap.current_epoch();
     match header.type_id {
         TypeId::LIST | TypeId::BYTE_LIST => {
             // Layout: [ObjectHeader][len: Value][cap: Value][backing_ptr: Value]
@@ -2792,7 +2792,7 @@ fn cbgr_extended_body(
             let mut fat_ref = FatRef::slice(
                 raw_ptr,
                 0,
-                (state.cbgr_epoch & 0xFFFF) as u16,
+                state.heap.current_epoch(),
                 Capabilities::MUT_EXCLUSIVE,
                 len,
             );
@@ -2867,7 +2867,7 @@ fn cbgr_extended_body(
                 } else {
                     unsafe { base.add(start) }
                 };
-                let mut view = FatRef::slice(new_ptr, 0, (state.cbgr_epoch & 0xFFFF) as u16,
+                let mut view = FatRef::slice(new_ptr, 0, state.heap.current_epoch(),
                     receiver.capabilities.intersect(&Capabilities::MUT_EXCLUSIVE), len);
                 view.reserved = 1;
                 state.set_reg(dst, Value::from_fat_ref(view));
@@ -2970,7 +2970,7 @@ fn cbgr_extended_body(
             let mut fat_ref = FatRef::slice(
                 slice_ptr,
                 0, // generation (not tracked in interpreter)
-                (state.cbgr_epoch & 0xFFFF) as u16,
+                state.heap.current_epoch(),
                 receiver.capabilities.intersect(&Capabilities::MUT_EXCLUSIVE),
                 len,
             );
@@ -3610,7 +3610,7 @@ fn cbgr_extended_body(
                     as *const u16;
                 unsafe { *epoch_ptr as i64 }
             } else {
-                state.cbgr_epoch as i64 // For non-refs, return current epoch
+                state.heap.epoch() as i64 // For non-refs, return current epoch
             };
 
             state.set_reg(dst, Value::from_i64(epoch));
@@ -3644,7 +3644,7 @@ fn cbgr_extended_body(
                     + verum_common::layout::ALLOCATION_HEADER_EPOCH_OFFSET as usize)
                     as *const u16;
                 let ref_epoch = unsafe { *epoch_ptr };
-                validate_epoch_window(ref_epoch, state.cbgr_epoch, EPOCH_WINDOW_SIZE)
+                validate_epoch_window(ref_epoch, state.heap.epoch(), EPOCH_WINDOW_SIZE)
             } else if src_val.is_nil() {
                 false // Null references are always invalid
             } else {
@@ -3658,7 +3658,7 @@ fn cbgr_extended_body(
         Some(CbgrSubOpcode::AdvanceEpoch) => {
             // Advance thread-local epoch
             // Format: (no operands)
-            state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+            state.heap.advance_epoch();
             Ok(DispatchResult::Continue)
         }
 
@@ -3666,7 +3666,7 @@ fn cbgr_extended_body(
             // Get current thread-local epoch
             // Format: dst:reg
             let dst = read_reg(state)?;
-            state.set_reg(dst, Value::from_i64(state.cbgr_epoch as i64));
+            state.set_reg(dst, Value::from_i64(state.heap.epoch() as i64));
             Ok(DispatchResult::Continue)
         }
 
@@ -3923,8 +3923,8 @@ fn cbgr_extended_body(
             // `cbgr_epoch_begin()`; the AOT twin advances the
             // global_epoch global.  Format: dst:reg
             let dst = read_reg(state)?;
-            state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
-            state.set_reg(dst, Value::from_i64(state.cbgr_epoch as i64));
+            state.heap.advance_epoch();
+            state.set_reg(dst, Value::from_i64(state.heap.epoch() as i64));
             Ok(DispatchResult::Continue)
         }
 
@@ -4059,7 +4059,7 @@ fn cbgr_extended_body(
             let dst = read_reg(state)?;
             let allocations = (state.stats.allocations as u16) as i64;
             let cbgr_allocs = (state.cbgr_allocations.len() as u16) as i64;
-            let epoch = (state.cbgr_epoch as u16) as i64;
+            let epoch = (state.heap.current_epoch()) as i64;
             let validation = (state.cbgr_validation_count as u16) as i64;
             let packed = (allocations << 48) | (cbgr_allocs << 32) | (epoch << 16) | validation;
             state.set_reg(dst, Value::from_i64(packed));
@@ -4147,7 +4147,7 @@ fn cbgr_extended_body(
             // header from ever drifting apart.  The legacy path has no
             // header to read, so it keeps synthesising the old constants.
             let (generation, epoch) = if legacy {
-                (1i64, state.cbgr_epoch as i64)
+                (1i64, state.heap.epoch() as i64)
             } else {
                 cbgr_header_generation_epoch(ptr)
             };
@@ -4312,7 +4312,7 @@ fn cbgr_extended_body(
                 cbgr_user_deallocate(state, old_ptr);
             }
             let (generation, epoch) = if legacy {
-                (1i64, state.cbgr_epoch as i64)
+                (1i64, state.heap.epoch() as i64)
             } else {
                 cbgr_header_generation_epoch(ptr)
             };

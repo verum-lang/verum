@@ -6144,7 +6144,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         // affected: it lowers 0x24 to a real epoch read.
         //
         // `CbgrSubOpcode::CurrentEpoch` (0x24) already existed with a live
-        // Tier-0 handler reading `state.cbgr_epoch` and a live AOT
+        // Tier-0 handler reading the issuing heap's epoch and a live AOT
         // lowering; only the binding was missing.
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::CbgrCurrentEpoch),
         mlir_op: Some("verum.cbgr.epoch"),
@@ -6163,7 +6163,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         // both before and after a `cbgr_advance_epoch()` call.
         //
         // `CbgrSubOpcode::AdvanceEpoch` (0x23) already carried the real
-        // operation on BOTH tiers — Tier-0 increments `state.cbgr_epoch`, and
+        // operation on BOTH tiers — Tier-0 advances the issuing heap's epoch, and
         // the AOT arm lowers it — so this is a binding correction, not a new
         // capability.  The sub-op takes no operands and yields no value.
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::CbgrAdvanceEpoch),

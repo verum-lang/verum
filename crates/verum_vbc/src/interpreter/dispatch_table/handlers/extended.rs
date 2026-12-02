@@ -357,7 +357,7 @@ pub(in super::super) fn handle_extended(
                     super::super::super::heap::OBJECT_HEADER_SIZE + idx * 8,
                 ) as *mut crate::value::Value) = value;
             }
-            state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+            state.heap.advance_epoch();
             Ok(DispatchResult::Continue)
         }
         Some(ExtendedSubOpcode::MakeVariantTyped) => {

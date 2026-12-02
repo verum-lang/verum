@@ -418,7 +418,7 @@ pub(super) fn swap_referents(
     second.validate_write(a)?;
     first.write(state, b);
     second.write(state, a);
-    state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+    state.heap.advance_epoch();
     Ok(())
 }
 

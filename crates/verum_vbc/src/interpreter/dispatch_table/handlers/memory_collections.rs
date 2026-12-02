@@ -1556,7 +1556,7 @@ pub(in super::super) fn handle_set_index(
             }
             place.require_write()?;
             fat_ref_write_element(&fat, idx_val as usize, state.get_reg(val));
-            state.cbgr_epoch = state.cbgr_epoch.wrapping_add(1);
+            state.heap.advance_epoch();
             return Ok(DispatchResult::Continue);
         }
     }

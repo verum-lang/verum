@@ -269,7 +269,9 @@ their declared body regardless of a matching name.
 bits 16–31, capabilities in bits 0–15. Reading this metadata does not
 validate the pointee, confer capabilities or dereference its address.
 The VM reads saved ThinRef/FatRef entries or an issuing managed-object
-projection ticket. The native instruction extracts the same word from a
+projection ticket. A managed allocation records its interpreter heap's epoch
+at creation. A slice or field projection keeps that allocation's epoch when
+the guest advances its clock. The native instruction extracts the same word from a
 canonical ThinRef/FatRef value. It does not dispatch to a function by name.
 
 An ordinary address, integer, register reference or raw projection ticket

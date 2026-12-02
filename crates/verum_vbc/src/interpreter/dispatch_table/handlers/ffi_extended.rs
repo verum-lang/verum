@@ -2099,7 +2099,7 @@ pub(super) fn cbgr_user_allocate(state: &mut InterpreterState, raw_size: i64, ra
             (header_addr - base_addr) as u16;
         *((header_addr + l::ALLOCATION_HEADER_GENERATION_OFFSET as usize) as *mut u32) = generation;
         *((header_addr + l::ALLOCATION_HEADER_EPOCH_OFFSET as usize) as *mut u16) =
-            state.cbgr_epoch as u16;
+            state.heap.current_epoch();
         *((header_addr + l::ALLOCATION_HEADER_CAPABILITIES_OFFSET as usize) as *mut u16) =
             verum_common::cbgr::caps::ALL as u16;
         *((header_addr + l::ALLOCATION_HEADER_FLAGS_OFFSET as usize) as *mut u32) = 0;

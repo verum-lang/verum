@@ -735,18 +735,6 @@ pub struct InterpreterState {
     /// the scalar cells above, at width. Keyed by the SAME slot ids.
     pub static_mut_wide_cells: HashMap<u16, Box<[std::cell::UnsafeCell<u64>]>>,
 
-    /// Current CBGR epoch for capability-based generational reference tracking.
-    ///
-    /// The epoch is incremented by AdvanceEpoch to invalidate all references
-    /// from previous epochs. This provides temporal memory safety.
-    ///
-    /// CBGR epoch for capability-based generational reference tracking.
-    /// Incremented by AdvanceEpoch to invalidate all references from previous
-    /// epochs. Each managed reference (&T) stores its creation epoch; on
-    /// dereference, the reference's epoch is compared against the current
-    /// epoch to detect use-after-free. Tier 0 (interpreter): ~100ns check.
-    pub cbgr_epoch: u64,
-
     /// CBGR bypass depth counter for performance-critical sections.
     ///
     /// When non-zero, CBGR validation is temporarily disabled.
@@ -2824,7 +2812,6 @@ impl InterpreterState {
             tls_slots: HashMap::new(),
             static_mut_cells: HashMap::new(),
             static_mut_wide_cells: HashMap::new(),
-            cbgr_epoch: 1,
             cbgr_bypass_depth: 0,
             intercept_verdicts: Vec::new(),
             cbgr_generation_counter: u64::from(verum_common::cbgr::GEN_INITIAL),
@@ -3343,7 +3330,6 @@ impl InterpreterState {
         self.static_mut_cells.clear();
         self.linux_signal_watches = Default::default();
         self.blocking_pools.clear();
-        self.cbgr_epoch = 1;
         self.cbgr_bypass_depth = 0;
         self.cbgr_allocations.clear();
         self.heap_cell_elements.clear();

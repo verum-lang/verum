@@ -115,13 +115,49 @@ fn a_real_source_slice_producer_preserves_its_packed_snapshot_through_wire() {
         verum_vbc::validate::validate_module(&module).unwrap();
         let function = module.find_function_by_name("main").unwrap();
         let mut vm = Interpreter::new(module.into());
-        vm.state.cbgr_epoch = 0xA55A;
+        for _ in vm.state.heap.epoch()..0xA55A {
+            vm.state.heap.advance_epoch();
+        }
         let expected = (0xA55Au32 << verum_common::layout::CAPS_BITS)
             | u32::from(Capabilities::MUT_EXCLUSIVE.0);
         assert_eq!(
             vm.execute_function(function).unwrap().try_as_i64(),
             Some(i64::from(expected))
         );
+    }
+}
+
+#[test]
+fn a_slice_keeps_the_issuing_epoch_after_the_guest_advances_its_clock() {
+    let source = Parser::new(
+        r#"
+        @intrinsic("cbgr_epoch_begin")
+        fn advance() -> Int;
+        fn main() -> UInt32 {
+            let mut values: [Int; 2] = [3, 5];
+            let part = &mut values[..];
+            advance();
+            @vbc(CBGR_GET_EPOCH_CAPS, part)
+        }
+    "#,
+    )
+    .parse_module()
+    .unwrap();
+    let module = VbcCodegen::new().compile_module(&source).unwrap();
+    let wire = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+    for (module, initial) in [(module, 2u64), (wire, 0x10007)] {
+        let main = module.find_function_by_name("main").unwrap();
+        let mut vm = Interpreter::new(module.into());
+        for _ in vm.state.heap.epoch()..initial {
+            vm.state.heap.advance_epoch();
+        }
+        let expected = (u32::from(initial as u16) << verum_common::layout::CAPS_BITS)
+            | u32::from(Capabilities::MUT_EXCLUSIVE.0);
+        assert_eq!(
+            vm.execute_function(main).unwrap().try_as_i64(),
+            Some(i64::from(expected))
+        );
+        assert_eq!(vm.state.heap.epoch(), initial + 1);
     }
 }
 
@@ -192,7 +228,9 @@ fn a_source_managed_field_uses_its_issued_snapshot() {
     verum_vbc::validate::validate_module(&wire).unwrap();
     let main = wire.find_function_by_name("main").unwrap();
     let mut vm = Interpreter::new(wire.into());
-    vm.state.cbgr_epoch = 0xA55A;
+    for _ in vm.state.heap.epoch()..0xA55A {
+        vm.state.heap.advance_epoch();
+    }
     let expected = (u32::from(vm.state.heap.current_epoch()) << verum_common::layout::CAPS_BITS)
         | u32::from(Capabilities::MUT_EXCLUSIVE.0);
     assert_eq!(

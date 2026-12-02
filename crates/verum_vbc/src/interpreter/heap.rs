@@ -704,18 +704,7 @@ impl ObjectHeader {
 
     /// Creates a new object header with CBGR tracking.
     pub fn new(type_id: TypeId, generation: u32, size: u32) -> Self {
-        // Get current epoch from global counter
-        let epoch = (verum_common::cbgr::current_epoch() & 0xFFFF) as u16;
-        Self {
-            type_id,
-            generation,
-            flags: ObjectFlags::empty(),
-            refcount: 1,
-            size,
-            epoch,
-            capabilities: DEFAULT_CAPS,
-            _padding: 0,
-        }
+        Self::with_epoch(type_id, generation, size, verum_common::cbgr::current_epoch_u16())
     }
 
     /// Creates a new object header with specific epoch.
@@ -1090,6 +1079,9 @@ impl BackingView {
 /// Uses simple bump allocation for fast allocation.
 /// Collection is mark-sweep when threshold is reached.
 pub struct Heap {
+    /// Clock shared by allocations and reference operations in this interpreter.
+    epoch: u64,
+
     /// Current generation counter.
     generation: u32,
 
@@ -1160,6 +1152,7 @@ impl Heap {
     /// Creates a new heap with the specified collection threshold.
     pub fn with_threshold(threshold: usize) -> Self {
         Self {
+            epoch: 1,
             generation: 1,
             objects: Set::with_capacity(1024),
             callables: Default::default(),
@@ -1231,8 +1224,11 @@ impl Heap {
 
         // Initialize header
         let header_ptr = ptr as *mut ObjectHeader;
+        // SAFETY: this live allocation has a complete, aligned ObjectHeader prefix.
         unsafe {
-            header_ptr.write(ObjectHeader::new(type_id, generation, size as u32));
+            header_ptr.write(ObjectHeader::with_epoch(
+                type_id, generation, size as u32, self.current_epoch(),
+            ));
         }
 
         // Initialize data
@@ -1459,7 +1455,7 @@ impl Heap {
 
     /// Returns the next generation number.
     ///
-    /// When generation reaches GEN_MAX, advances the global epoch and
+    /// When generation reaches GEN_MAX, advances the issuing heap epoch and
     /// resets to GEN_INITIAL to prevent generation counter reuse within
     /// the same epoch (ABA prevention).
     pub fn next_generation(&mut self) -> u32 {
@@ -1469,11 +1465,7 @@ impl Heap {
             // This invalidates all references from the current epoch, preventing
             // ABA attacks where a new allocation gets the same generation as a
             // freed object.
-            let new_epoch = verum_common::cbgr::advance_epoch();
-
-            // Verify epoch actually advanced (protects against epoch counter exhaustion)
-            debug_assert!(new_epoch > 0, "Epoch advance must produce a non-zero epoch");
-
+            self.advance_epoch();
             self.generation = verum_common::cbgr::GEN_INITIAL;
         } else {
             // SAFETY: checked addition - if wrapping_add would exceed GEN_MAX,
@@ -1544,9 +1536,20 @@ impl Heap {
         }
     }
 
-    /// Gets the current epoch for new references.
+    /// Full guest-visible clock for reference lifetime operations.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Advance the issuing clock used by subsequent allocations and references.
+    pub fn advance_epoch(&mut self) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch
+    }
+
+    /// The low 16 bits stored in allocation headers and reference snapshots.
     pub fn current_epoch(&self) -> u16 {
-        (verum_common::cbgr::current_epoch() & 0xFFFF) as u16
+        self.epoch as u16
     }
 
     /// Clears all objects (for reset).
@@ -1583,6 +1586,7 @@ impl Heap {
         self.projections = Default::default();
         self.allocated = 0;
         self.generation = 1;
+        self.epoch = 1;
     }
 
     /// Resolve an owned allocation base or its exact data address. An empty
