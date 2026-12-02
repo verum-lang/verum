@@ -1,0 +1,142 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: runtime, allocation, fixed-storage, alignment
+// @expected-exit: 0
+
+module public_fixed_allocators;
+mount core.runtime.stack_alloc.{StackAllocator, ArenaAllocator, PoolAllocator};
+mount core.mem.allocator.{Alloc, Layout, AllocError};
+
+fn reserve<A: Alloc>(store: &mut A, size: Int, alignment: Int) -> Result<*mut Byte, AllocError> {
+    store.alloc(Layout.from_size_align(size, alignment))
+}
+
+fn resize<A: Alloc>(store: &mut A, pointer: *mut Byte, old_size: Int, size: Int) -> Result<*mut Byte, AllocError> {
+    store.realloc(pointer, Layout.from_size_align(old_size, 1), Layout.from_size_align(size, 1))
+}
+
+fn exhausted(result: Result<*mut Byte, AllocError>, size: Int) -> Bool {
+    match result {
+        Result.Err(AllocError.OutOfMemory { requested }) => requested == size,
+        _ => false,
+    }
+}
+
+fn oversized(result: Result<*mut Byte, AllocError>, size: Int, capacity: Int) -> Bool {
+    match result {
+        Result.Err(AllocError.AllocationTooLarge { requested, max_size }) => requested == size && max_size == capacity,
+        _ => false,
+    }
+}
+
+fn probe_stack() -> Int {
+    let mut buffer: [Byte; 32] = [0; 32];
+    buffer[0] = 37;
+    let mut stack = StackAllocator<32>.from_buffer(buffer);
+    let first = match stack.alloc(Layout.from_size_align(1, 1)) {
+        Result.Ok(ptr) => ptr, Result.Err(_) => return 0,
+    };
+    if unsafe { *first } != 37 { return 0; }
+    let other = match reserve(&mut stack, 1, 8) {
+        Result.Ok(ptr) => ptr, Result.Err(_) => return 0,
+    };
+    if (other as Int & 7) != 0 || other == first { return 0; }
+    unsafe { *other = 51; }
+    let grown = match resize(&mut stack, first, 1, 5) {
+        Result.Ok(ptr) => ptr, Result.Err(_) => return 0,
+    };
+    if grown == other || unsafe { *grown } != 37 || unsafe { *other } != 51 { return 0; }
+    let used = stack.used();
+    let mark = stack.watermark();
+    let allocations = stack.alloc_count();
+    let maximum = reserve(&mut stack, Int.MAX, 8);
+    if !exhausted(maximum, Int.MAX) { return 0; }
+    let failed = reserve(&mut stack, 33, 1);
+    if exhausted(failed, 33) && stack.used() == used && stack.watermark() == mark
+        && stack.alloc_count() == allocations && unsafe { *other } == 51 { 1 } else { 0 }
+}
+
+fn probe_arena() -> Int {
+    let mut arena = ArenaAllocator<8, 2>.new();
+    let first = match reserve(&mut arena, 8, 1) {
+        Result.Ok(ptr) => ptr, Result.Err(_) => return 0,
+    };
+    unsafe { *first = 19; }
+    let huge = arena.alloc(Layout.from_size_align(9, 1));
+    if !oversized(huge, 9, 8) || arena.used() != 8 { return 0; }
+    let next = match arena.alloc(Layout.from_size_align(8, 1)) {
+        Result.Ok(ptr) => ptr, Result.Err(_) => return 0,
+    };
+    if next == first { return 0; }
+    unsafe { *next = 47; }
+    let full = reserve(&mut arena, 1, 1);
+    if exhausted(full, 1) && arena.used() == 16 && unsafe { *first } == 19 && unsafe { *next } == 47 {
+        1
+    } else { 0 }
+}
+
+fn release<A: Alloc>(store: &mut A, pointer: *mut Byte, size: Int) {
+    store.dealloc(pointer, Layout.from_size_align(size, 1));
+}
+
+fn probe_pool() -> Int {
+    let mut pool = PoolAllocator<4, 2>.new();
+    let first = match pool.alloc_block() {
+        Result.Ok(ptr) => ptr, Result.Err(_) => return 0,
+    };
+    let second = match reserve(&mut pool, 4, 1) {
+        Result.Ok(ptr) => ptr, Result.Err(_) => return 0,
+    };
+    if first == second || pool.allocated() != 2 || pool.available() != 0 { return 0; }
+    unsafe { *first = 17; *second = 41; }
+    if !exhausted(reserve(&mut pool, 1, 1), 1) { return 0; }
+    let too_large = resize(&mut pool, second, 4, 5);
+    if !oversized(too_large, 5, 4) || unsafe { *second } != 41 { return 0; }
+    release(&mut pool, second, 4);
+    pool.free_block(second);
+    if pool.allocated() != 1 || pool.available() != 1 { return 0; }
+    let reused = match pool.alloc_block() {
+        Result.Ok(ptr) => ptr, Result.Err(_) => return 0,
+    };
+    if reused != second || unsafe { *first } != 17 { return 0; }
+    unsafe { *reused = 59; }
+    let same = match resize(&mut pool, reused, 1, 4) {
+        Result.Ok(ptr) => ptr, Result.Err(_) => return 0,
+    };
+    if same != reused || unsafe { *same } != 59 { return 0; }
+    pool.free_block(first);
+    pool.free_block(same);
+    if pool.allocated() == 0 && pool.available() == 2 { 1 } else { 0 }
+}
+
+fn probe_arena_resize() -> Int {
+    let mut arena = ArenaAllocator<4, 2>.new();
+    let old = match reserve(&mut arena, 2, 1) {
+        Result.Ok(ptr) => ptr, Result.Err(_) => return 0,
+    };
+    unsafe { *old = 37; }
+    let next = match resize(&mut arena, old, 2, 4) {
+        Result.Ok(ptr) => ptr, Result.Err(_) => return 0,
+    };
+    if next == old || unsafe { *next } != 37 || arena.used() != 6 { return 0; }
+    unsafe { *next = 43; }
+    if unsafe { *old } == 37 && unsafe { *next } == 43 { 1 } else { 0 }
+}
+
+fn probe_empty() -> Int {
+    let mut stack = StackAllocator<0>.new();
+    let mut arena = ArenaAllocator<8, 0>.new();
+    let mut pool = PoolAllocator<4, 0>.new();
+    let mut short = PoolAllocator<0, 2>.new();
+    if reserve(&mut stack, 1, 1) is Result.Err && reserve(&mut arena, 1, 1) is Result.Err
+        && pool.alloc_block() is Result.Err && short.alloc_block() is Result.Err
+        && stack.used() == 0 && arena.used() == 0 && pool.allocated() == 0 && short.allocated() == 0 {
+        1
+    } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_stack() == 1 && probe_arena() == 1 && probe_pool() == 1 && probe_arena_resize() == 1
+        && probe_empty() == 1 { 0 } else { 1 }
+}

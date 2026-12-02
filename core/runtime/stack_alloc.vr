@@ -39,7 +39,7 @@
 /// │ ┌──────────────────────────────────────────────────────────────────────┐ │
 /// │ │ POOL ALLOCATOR │ │
 /// │ │ • Fixed-size block allocation │ │
-/// │ │ • O(1) alloc/free (freelist-based) │ │
+/// │ │ • Free list for available blocks │ │
 /// │ │ • No fragmentation │ │
 /// │ └──────────────────────────────────────────────────────────────────────┘ │
 /// │ │
@@ -52,9 +52,9 @@
 
 /// | Allocator | Alloc Time | Free Time | Fragmentation | Use Case |
 /// |------------------|------------|-----------|---------------|-------------------|
-/// | StackAllocator | O(1) ~5ns | O(1) ~2ns | Maybe.None (LIFO) | Scratch buffers |
-/// | ArenaAllocator | O(1) ~8ns | O(1) ~1ns | Maybe.None (bulk) | Request handling |
-/// | PoolAllocator | O(1) ~10ns | O(1) ~5ns | Maybe.None (fixed) | Connection pools |
+/// | StackAllocator | O(1) | O(1) | LIFO reclamation | Scratch buffers |
+/// | ArenaAllocator | O(remaining chunks) | O(1) bulk reset | Alignment and chunk tails | Request handling |
+/// | PoolAllocator | O(free blocks) with alignment | O(block count) worst case | Fixed blocks | Connection pools |
 ///
 
 /// ## Safety Guarantees
@@ -72,11 +72,21 @@
 )
 module core.runtime.stack_alloc;
 
-mount mem.{Alloc, Layout, AllocError};
-mount core.sync.{AtomicInt, MemoryOrdering};
-mount core.{Maybe, Result};
-mount core.intrinsics.{memcpy};
+mount core.mem.allocator.{Alloc, Layout, AllocError};
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.intrinsics.memory.{slice_as_ptr, slice_as_mut_ptr};
 mount core.intrinsics.runtime.mem_raw.{memcpy_addr};
+
+/// First aligned byte offset that leaves enough room in this backing buffer.
+fn allocation_offset(base: Int, cursor: Int, capacity: Int, size: Int, align: Int) -> Maybe<Int> {
+    if cursor < 0 || cursor > capacity { return Maybe.None; }
+    let remaining = capacity - cursor;
+    if size > remaining { return Maybe.None; }
+    let mask = align - 1;
+    let padding = (-(base & mask) - (cursor & mask)) & mask;
+    if padding > remaining - size { Maybe.None } else { Maybe.Some(cursor + padding) }
+}
 
 // =============================================================================
 // StackAllocator - Bump Allocator
@@ -222,18 +232,18 @@ implement<const SIZE: Int> StackAllocator<SIZE> {
     /// - Result.Ok(ptr): Pointer to allocated memory
     /// - Result.Err(AllocError): Not enough space
     public fn alloc(&mut self, layout: Layout) -> Result<*mut Byte, AllocError> {
-        // Calculate aligned position
-        let align = layout.align();
-        let aligned_top = (self.top + align - 1) & !(align - 1);
+        self.allocate_layout(layout)
+    }
 
-        // Check if we have space
-        let new_top = aligned_top + layout.size();
-        if new_top > SIZE {
-            return Result.Err(AllocError.OutOfMemory {
-                requested: layout.size(),
-                available: SIZE - aligned_top,
-            });
-        }
+    fn allocate_layout(&mut self, layout: Layout) -> Result<*mut Byte, AllocError> {
+        let size = layout.size();
+        if SIZE <= 0 { return Result.Err(AllocError.OutOfMemory { requested: size }); }
+        let base = &mut self.buffer[0] as *mut Byte as Int;
+        let aligned_top = match allocation_offset(base, self.top, SIZE, size, layout.align()) {
+            Maybe.Some(offset) => offset,
+            Maybe.None => return Result.Err(AllocError.OutOfMemory { requested: size }),
+        };
+        let new_top = aligned_top + size;
 
         // Bump the pointer
         self.top = new_top;
@@ -245,8 +255,7 @@ implement<const SIZE: Int> StackAllocator<SIZE> {
         }
 
         // Return pointer to allocated region
-        let ptr = &mut self.buffer[aligned_top] as *mut Byte;
-        Result.Ok(ptr)
+        Result.Ok(unsafe { (base + aligned_top) as *mut Byte })
     }
 
     /// Deallocate memory (LIFO only)
@@ -260,12 +269,16 @@ implement<const SIZE: Int> StackAllocator<SIZE> {
     /// ## Performance
     /// - O(1), ~2ns
     public fn dealloc(&mut self, ptr: *mut Byte, layout: Layout) {
+        self.release_layout(ptr, layout);
+    }
+
+    fn release_layout(&mut self, ptr: *mut Byte, layout: Layout) {
+        if SIZE <= 0 { return; }
         // Calculate the start position of this allocation
         let ptr_offset = (ptr as Int) - (&self.buffer[0] as *const Byte as Int);
 
         // Only deallocate if this was the most recent allocation
-        let expected_top = ptr_offset + layout.size();
-        if self.top == expected_top {
+        if ptr_offset >= 0 && ptr_offset == self.top - layout.size() {
             self.top = ptr_offset;
             self.alloc_count = self.alloc_count.saturating_sub(1);
         }
@@ -315,11 +328,11 @@ implement<const SIZE: Int> StackAllocator<SIZE> {
 
 implement<const SIZE: Int> Alloc for StackAllocator<SIZE> {
     fn alloc(&mut self, layout: Layout) -> Result<*mut Byte, AllocError> {
-        Self.alloc(self, layout)
+        self.allocate_layout(layout)
     }
 
     fn dealloc(&mut self, ptr: *mut Byte, layout: Layout) {
-        Self.dealloc(self, ptr, layout);
+        self.release_layout(ptr, layout);
     }
 
     fn realloc(
@@ -328,15 +341,15 @@ implement<const SIZE: Int> Alloc for StackAllocator<SIZE> {
         old_layout: Layout,
         new_layout: Layout,
     ) -> Result<*mut Byte, AllocError> {
-        // Stack allocators don't support true realloc
-        // Only allow in-place growth if this is the most recent allocation
-        let ptr_offset = (ptr as Int) - (&self.buffer[0] as *const Byte as Int);
-        let expected_top = ptr_offset + old_layout.size();
-
-        if self.top == expected_top {
-            // This is the most recent allocation, try to grow in place
-            let new_top = ptr_offset + new_layout.size();
-            if new_top <= SIZE {
+        // Only the most recent allocation can change its size in place.
+        let old_size = old_layout.size();
+        let size = new_layout.size();
+        let offset = self.top - old_size;
+        if SIZE > 0 && offset >= 0 && size <= SIZE - offset
+            && (ptr as Int & (new_layout.align() - 1)) == 0 {
+            let base = &self.buffer[0] as *const Byte as Int;
+            if ptr as Int == base + offset {
+                let new_top = offset + size;
                 self.top = new_top;
                 if self.top > self.watermark {
                     self.watermark = self.top;
@@ -346,11 +359,11 @@ implement<const SIZE: Int> Alloc for StackAllocator<SIZE> {
         }
 
         // Can't grow in place, need fresh allocation
-        let new_ptr = self.alloc(new_layout)?;
+        let new_ptr = self.allocate_layout(new_layout)?;
 
         // Copy old data
-        let copy_size = old_layout.size().min(new_layout.size());
-        memcpy_addr(new_ptr, ptr, copy_size);
+        let copy_size = old_size.min(size);
+        if copy_size > 0 { memcpy_addr(new_ptr as Int, ptr as Int, copy_size); }
 
         Result.Ok(new_ptr)
     }
@@ -407,8 +420,9 @@ public type ArenaAllocator<const CHUNK_SIZE: Int, const MAX_CHUNKS: Int> is {
 implement<const CHUNK_SIZE: Int, const MAX_CHUNKS: Int> ArenaAllocator<CHUNK_SIZE, MAX_CHUNKS> {
     /// Create new arena allocator
     public fn new() -> Self {
+        let empty_chunk: [Byte; CHUNK_SIZE] = [0; CHUNK_SIZE];
         Self {
-            chunks: [[0; CHUNK_SIZE]; MAX_CHUNKS],
+            chunks: [empty_chunk; MAX_CHUNKS],
             current_chunk: 0,
             chunk_pos: 0,
             total_allocated: 0,
@@ -437,47 +451,31 @@ implement<const CHUNK_SIZE: Int, const MAX_CHUNKS: Int> ArenaAllocator<CHUNK_SIZ
     ///
 
     /// ## Performance
-    /// - O(1), ~8ns
+    /// - Searches remaining chunks until the requested size and alignment fit.
     public fn alloc(&mut self, layout: Layout) -> Result<*mut Byte, AllocError> {
+        self.allocate_layout(layout)
+    }
+
+    fn allocate_layout(&mut self, layout: Layout) -> Result<*mut Byte, AllocError> {
         let size = layout.size();
         let align = layout.align();
-
-        // Align current position
-        let aligned_pos = (self.chunk_pos + align - 1) & !(align - 1);
-
-        // Check if fits in current chunk
-        if aligned_pos + size <= CHUNK_SIZE {
-            let ptr = &mut self.chunks[self.current_chunk][aligned_pos] as *mut Byte;
-            self.chunk_pos = aligned_pos + size;
-            self.total_allocated += size;
-            return Result.Ok(ptr);
+        if size > CHUNK_SIZE {
+            return Result.Err(AllocError.AllocationTooLarge { requested: size, max_size: CHUNK_SIZE });
         }
-
-        // Need new chunk
-        if self.current_chunk + 1 >= MAX_CHUNKS {
-            return Result.Err(AllocError.OutOfMemory {
-                requested: size,
-                available: self.remaining_in_chunk(),
-            });
+        let mut chunk = self.current_chunk;
+        let mut cursor = self.chunk_pos;
+        while chunk < MAX_CHUNKS && CHUNK_SIZE > 0 {
+            let base = slice_as_mut_ptr(&mut self.chunks[chunk][..]) as Int;
+            if let Maybe.Some(offset) = allocation_offset(base, cursor, CHUNK_SIZE, size, align) {
+                self.current_chunk = chunk;
+                self.chunk_pos = offset + size;
+                self.total_allocated += size;
+                return Result.Ok(unsafe { (base + offset) as *mut Byte });
+            }
+            chunk += 1;
+            cursor = 0;
         }
-
-        // Move to next chunk
-        self.current_chunk += 1;
-        self.chunk_pos = 0;
-
-        // Allocate from fresh chunk
-        let aligned_pos = (align - 1) & !(align - 1); // Align from start
-        if aligned_pos + size > CHUNK_SIZE {
-            return Result.Err(AllocError.AllocationTooLarge {
-                requested: size,
-                max_size: CHUNK_SIZE,
-            });
-        }
-
-        let ptr = &mut self.chunks[self.current_chunk][aligned_pos] as *mut Byte;
-        self.chunk_pos = aligned_pos + size;
-        self.total_allocated += size;
-        Result.Ok(ptr)
+        Result.Err(AllocError.OutOfMemory { requested: size })
     }
 
     /// Reset arena (bulk deallocation)
@@ -520,7 +518,7 @@ implement<const CHUNK_SIZE: Int, const MAX_CHUNKS: Int> ArenaAllocator<CHUNK_SIZ
 
 implement<const CHUNK_SIZE: Int, const MAX_CHUNKS: Int> Alloc for ArenaAllocator<CHUNK_SIZE, MAX_CHUNKS> {
     fn alloc(&mut self, layout: Layout) -> Result<*mut Byte, AllocError> {
-        Self.alloc(self, layout)
+        self.allocate_layout(layout)
     }
 
     fn dealloc(&mut self, _ptr: *mut Byte, _layout: Layout) {
@@ -529,17 +527,17 @@ implement<const CHUNK_SIZE: Int, const MAX_CHUNKS: Int> Alloc for ArenaAllocator
 
     fn realloc(
         &mut self,
-        _ptr: *mut Byte,
+        ptr: *mut Byte,
         old_layout: Layout,
         new_layout: Layout,
     ) -> Result<*mut Byte, AllocError> {
         // Arena doesn't support realloc, just allocate fresh
-        let new_ptr = self.alloc(new_layout)?;
+        let copy_size = old_layout.size().min(new_layout.size());
+        let new_ptr = self.allocate_layout(new_layout)?;
 
         // Copy old data (if ptr is non-null)
-        if !_ptr.is_null() {
-            let copy_size = old_layout.size().min(new_layout.size());
-            memcpy_addr(new_ptr, _ptr, copy_size);
+        if !ptr.is_null() && copy_size > 0 {
+            memcpy_addr(new_ptr as Int, ptr as Int, copy_size);
         }
 
         Result.Ok(new_ptr)
@@ -560,33 +558,14 @@ public type ArenaSavepoint is {
 /// Pool allocator for fixed-size block allocation
 ///
 
-/// Optimal for allocating many objects of the same size (connections,
-/// request contexts, etc.). Provides O(1) allocation and deallocation
-/// with zero fragmentation.
-///
-
-/// ## Memory Layout
-///
-
-/// ```
-/// ┌───────────────────────────────────────────────────────────────┐
-/// │ POOL │
-/// ├───────────────────────────────────────────────────────────────┤
-/// │ [block 0] │ [block 1] │ [block 2] │ ... │ [block N-1] │
-/// │ ┌───────┐ │ ┌───────┐ │ ┌───────┐ │ │ ┌───────┐ │
-/// │ │ data │ │ │ next→ │ │ │ next→ │ │ ... │ │ next→ │ │
-/// │ │ │ │ │ (free)│ │ │ (free)│ │ │ │ null │ │
-/// │ └───────┘ │ └───────┘ │ └───────┘ │ │ └───────┘ │
-/// │ (used) │ │ │ │ │
-/// │ │ ▲ │ │ │
-/// │ │ │ │ │ │
-/// │ └───────────┘ │ │ │
-/// │ freelist ───┘ │ │
-/// └───────────────────────────────────────────────────────────────┘
-/// ```
+/// Free-list indices are stored separately so every byte of a block belongs
+/// to its caller, including blocks smaller than an index.
 public type PoolAllocator<const BLOCK_SIZE: Int, const BLOCK_COUNT: Int> is {
     /// Block storage
     blocks: [[Byte; BLOCK_SIZE]; BLOCK_COUNT],
+
+    /// Successor for a free block, or -1 for a live allocation.
+    next_free: [Int; BLOCK_COUNT],
 
     /// Free list head (index, or BLOCK_COUNT if empty)
     freelist_head: Int,
@@ -598,22 +577,14 @@ public type PoolAllocator<const BLOCK_SIZE: Int, const BLOCK_COUNT: Int> is {
 implement<const BLOCK_SIZE: Int, const BLOCK_COUNT: Int> PoolAllocator<BLOCK_SIZE, BLOCK_COUNT> {
     /// Create new pool allocator with initialized freelist
     public fn new() -> Self {
-        let mut pool = Self {
-            blocks: [[0; BLOCK_SIZE]; BLOCK_COUNT],
-            freelist_head: 0,
-            allocated_count: 0,
-        };
-
-        // Initialize freelist: each block points to the next
-        for i in 0..(BLOCK_COUNT - 1) {
-            // Store next free index in first bytes of block
-            let next_index = i + 1;
-            pool.blocks[i][0..8].copy_from_slice(&(next_index as UInt64).to_le_bytes());
+        let empty_block: [Byte; BLOCK_SIZE] = [0; BLOCK_SIZE];
+        let mut next_free: [Int; BLOCK_COUNT] = [0; BLOCK_COUNT];
+        let mut i: Int = 0;
+        while i < BLOCK_COUNT {
+            next_free[i] = i + 1;
+            i += 1;
         }
-        // Last block points to BLOCK_COUNT (end marker)
-        pool.blocks[BLOCK_COUNT - 1][0..8].copy_from_slice(&(BLOCK_COUNT as UInt64).to_le_bytes());
-
-        pool
+        Self { blocks: [empty_block; BLOCK_COUNT], next_free, freelist_head: 0, allocated_count: 0 }
     }
 
     /// Get block size
@@ -651,51 +622,56 @@ implement<const BLOCK_SIZE: Int, const BLOCK_COUNT: Int> PoolAllocator<BLOCK_SIZ
     /// - Result.Ok(ptr): Pointer to block
     /// - Err: Pool exhausted
     public fn alloc_block(&mut self) -> Result<*mut Byte, AllocError> {
-        if self.freelist_head >= BLOCK_COUNT {
-            return Result.Err(AllocError.OutOfMemory {
-                requested: BLOCK_SIZE,
-                available: 0,
-            });
+        self.allocate_aligned_block(BLOCK_SIZE, 1)
+    }
+
+    fn allocate_aligned_block(&mut self, size: Int, alignment: Int) -> Result<*mut Byte, AllocError> {
+        let mut previous = BLOCK_COUNT;
+        let mut index = self.freelist_head;
+        while index < BLOCK_COUNT && BLOCK_SIZE > 0 {
+            let address = slice_as_mut_ptr(&mut self.blocks[index][..]) as Int;
+            let next = self.next_free[index];
+            if (address & (alignment - 1)) == 0 {
+                if previous == BLOCK_COUNT { self.freelist_head = next; }
+                else { self.next_free[previous] = next; }
+                self.next_free[index] = -1;
+                self.allocated_count += 1;
+                return Result.Ok(unsafe { address as *mut Byte });
+            }
+            previous = index;
+            index = next;
         }
-
-        // Pop from freelist
-        let block_index = self.freelist_head;
-        let next_bytes = &self.blocks[block_index][0..8];
-        let next_index = UInt64.from_le_bytes(next_bytes.try_into().unwrap()) as Int;
-        self.freelist_head = next_index;
-        self.allocated_count += 1;
-
-        // Return pointer to block
-        let ptr = &mut self.blocks[block_index][0] as *mut Byte;
-        Result.Ok(ptr)
+        Result.Err(AllocError.OutOfMemory { requested: size })
     }
 
     /// Free a block
     ///
 
     /// ## Performance
-    /// - O(1), ~5ns
+    /// - O(1) for contiguous blocks, O(block count) for separately backed blocks.
     ///
 
     /// ## Safety
     /// ptr must be a pointer previously returned by alloc_block
     public fn free_block(&mut self, ptr: *mut Byte) {
-        // Calculate block index from pointer
-        let base_ptr = &self.blocks[0][0] as *const Byte as Int;
-        let ptr_val = ptr as Int;
-        let offset = ptr_val - base_ptr;
-        let block_index = offset / BLOCK_SIZE;
-
-        // Sanity check
-        if block_index >= BLOCK_COUNT {
-            return; // Invalid pointer, ignore
+        if BLOCK_COUNT <= 0 || BLOCK_SIZE <= 0 { return; }
+        let base_ptr = slice_as_ptr(&self.blocks[0][..]) as Int;
+        let address = ptr as Int;
+        let offset = address - base_ptr;
+        let mut index = offset / BLOCK_SIZE;
+        if offset < 0 || offset % BLOCK_SIZE != 0 || index >= BLOCK_COUNT
+            || address != (slice_as_ptr(&self.blocks[index][..]) as Int) {
+            // Nested fixed arrays may have independent backing addresses.
+            index = 0;
+            while index < BLOCK_COUNT && address != (slice_as_ptr(&self.blocks[index][..]) as Int) {
+                index += 1;
+            }
         }
-
-        // Push to freelist
-        let next_bytes = (self.freelist_head as UInt64).to_le_bytes();
-        self.blocks[block_index][0..8].copy_from_slice(&next_bytes);
-        self.freelist_head = block_index;
-        self.allocated_count = self.allocated_count.saturating_sub(1);
+        if index < BLOCK_COUNT && self.next_free[index] == -1 {
+            self.next_free[index] = self.freelist_head;
+            self.freelist_head = index;
+            self.allocated_count -= 1;
+        }
     }
 }
 
@@ -707,7 +683,7 @@ implement<const BLOCK_SIZE: Int, const BLOCK_COUNT: Int> Alloc for PoolAllocator
                 max_size: BLOCK_SIZE,
             });
         }
-        self.alloc_block()
+        self.allocate_aligned_block(layout.size(), layout.align())
     }
 
     fn dealloc(&mut self, ptr: *mut Byte, _layout: Layout) {
@@ -717,7 +693,7 @@ implement<const BLOCK_SIZE: Int, const BLOCK_COUNT: Int> Alloc for PoolAllocator
     fn realloc(
         &mut self,
         ptr: *mut Byte,
-        _old_layout: Layout,
+        old_layout: Layout,
         new_layout: Layout,
     ) -> Result<*mut Byte, AllocError> {
         if new_layout.size() > BLOCK_SIZE {
@@ -726,8 +702,12 @@ implement<const BLOCK_SIZE: Int, const BLOCK_COUNT: Int> Alloc for PoolAllocator
                 max_size: BLOCK_SIZE,
             });
         }
-        // Pool blocks are fixed size, so realloc is a no-op if size fits
-        Result.Ok(ptr)
+        if (ptr as Int & (new_layout.align() - 1)) == 0 { return Result.Ok(ptr); }
+        let copy_size = old_layout.size().min(new_layout.size());
+        let next = self.allocate_aligned_block(new_layout.size(), new_layout.align())?;
+        if copy_size > 0 { memcpy_addr(next as Int, ptr as Int, copy_size); }
+        self.free_block(ptr);
+        Result.Ok(next)
     }
 }
 
