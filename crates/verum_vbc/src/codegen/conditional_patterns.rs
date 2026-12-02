@@ -29,7 +29,7 @@ impl ConditionalSubject {
 impl VbcCodegen {
     /// Keep the evaluated shell in the lexical exit inventory. Both a normal
     /// pattern exit and an early return must release its remaining fields.
-    pub(super) fn own_pattern_subject(&mut self, value: Reg, ty: &TypeRef) -> Reg {
+    pub(in crate::codegen) fn own_pattern_subject(&mut self, value: Reg, ty: &TypeRef) -> Reg {
         let name = self.ctx.new_label("$pattern_subject");
         let reg = self.ctx.define_var(&name, false);
         self.ctx.lookup_var_mut(&name).expect("new pattern subject").conditional_owner = true;

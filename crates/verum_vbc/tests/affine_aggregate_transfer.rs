@@ -68,6 +68,34 @@ fn run(body: &str, bootstrap: bool) -> i64 {
 }
 
 #[test]
+fn record_destructuring_retires_each_owner_once() {
+    let source = include_str!("fixtures/affine_record_destructure.vr");
+    for bootstrap in [false, true] {
+        let module = compile(source, bootstrap);
+        let bytes = serialize_module(&module).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        for (kind, image) in [("source", module), ("wire", wire)] {
+            let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+            vm.run_global_ctors().unwrap();
+            for name in [
+                "probe_omitted_sibling",
+                "probe_named",
+                "probe_borrowed",
+                "probe_fresh",
+                "probe_unwind",
+            ] {
+                let entry = vm
+                    .module()
+                    .find_function_by_name(&format!("aggregate_transfer.{name}"))
+                    .unwrap();
+                let result = vm.execute_function(entry).unwrap();
+                assert_eq!(result.try_as_i64(), Some(1), "{kind} {name} bootstrap={bootstrap}");
+            }
+        }
+    }
+}
+
+#[test]
 fn returned_aggregate_keeps_socket_like_resource_alive_until_owner_cleanup() {
     for (ty, constructor) in [
         ("Holder", "Holder { handle }"),

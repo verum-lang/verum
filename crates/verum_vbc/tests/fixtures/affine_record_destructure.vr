@@ -1,0 +1,69 @@
+fn retired_left(amount: Int) -> Int {
+    static mut LEFT_DROPS: Int = 0;
+    LEFT_DROPS += amount;
+    LEFT_DROPS
+}
+fn retired_right(amount: Int) -> Int {
+    static mut RIGHT_DROPS: Int = 0;
+    RIGHT_DROPS += amount;
+    RIGHT_DROPS
+}
+type affine RecordToken is { tag: Int };
+implement Drop for RecordToken {
+    fn drop(&mut self) {
+        if self.tag == 11 { let _ = retired_left(1); } else { let _ = retired_right(1); }
+    }
+}
+type Pair is { left: RecordToken, right: RecordToken };
+fn pair() -> Pair { Pair { left: RecordToken { tag: 11 }, right: RecordToken { tag: 22 } } }
+implement Pair {
+    fn take_left(self) -> RecordToken { let Pair { left: kept, .. } = self; kept }
+}
+fn probe_omitted_sibling() -> Int {
+    let a = retired_left(0);
+    let b = retired_right(0);
+    {
+        let alive = pair().take_left();
+        if alive.tag != 11 || retired_left(0) != a || retired_right(0) != b + 1 { return -1; }
+    }
+    if retired_left(0) == a + 1 && retired_right(0) == b + 1 { 1 } else { -2 }
+}
+fn probe_named() -> Int {
+    let a = retired_left(0);
+    let b = retired_right(0);
+    let source = pair();
+    {
+        let Pair { right, left: first } = source;
+        if first.tag != 11 || right.tag != 22 || retired_left(0) != a || retired_right(0) != b { return -3; }
+    }
+    if retired_left(0) == a + 1 && retired_right(0) == b + 1 { 1 } else { -4 }
+}
+fn probe_borrowed() -> Int {
+    let a = retired_left(0);
+    let b = retired_right(0);
+    {
+        let source = pair();
+        { let Pair { left, right } = &source; if left.tag != 11 || right.tag != 22 { return -5; } }
+        if source.left.tag != 11 || retired_left(0) != a || retired_right(0) != b { return -6; }
+    }
+    if retired_left(0) == a + 1 && retired_right(0) == b + 1 { 1 } else { -7 }
+}
+fn probe_fresh() -> Int {
+    let a = retired_left(0);
+    let b = retired_right(0);
+    {
+        let Pair { right: _, left } = pair();
+        if left.tag != 11 || retired_left(0) != a { return -8; }
+    }
+    if retired_left(0) == a + 1 && retired_right(0) == b + 1 { 1 } else { -9 }
+}
+fn explode(source: Pair) {
+    let Pair { right, .. } = source;
+    if right.tag == 22 { @intrinsic("panic_impl", "retire split", "records", 1, 0); }
+}
+fn probe_unwind() -> Int {
+    let a = retired_left(0);
+    let b = retired_right(0);
+    let caught = try { explode(pair()); false } recover |_| { true };
+    if caught && retired_left(0) == a + 1 && retired_right(0) == b + 1 { 1 } else { -10 }
+}

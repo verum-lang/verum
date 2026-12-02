@@ -460,6 +460,41 @@ impl VbcCodegen {
             if id.builtin_value_storage() == Some(crate::types::BuiltinValueStorage::Immediate))
     }
 
+    /// The named fields become independent owners after the pattern has bound them.
+    /// A named scrutinee retains its omitted fields, and a temporary needs a local
+    /// so both its remaining fields and any field borrows survive this statement.
+    fn owned_record_pattern(
+        &mut self, pattern: &verum_ast::Pattern, value: &verum_ast::Expr, reg: Reg,
+        declaration: &crate::types::TypeRef,
+    ) -> Option<(Reg, verum_common::List<u32>)> {
+        use verum_ast::PatternKind;
+        use verum_common::ResourceDiscipline;
+        let PatternKind::Record { fields, .. } = &pattern.kind else { return None; };
+        let owner = self.type_by_id(declaration.base_type_id()?)?;
+        if owner.kind != crate::types::TypeKind::Record || owner.drop_fn.is_some()
+            || owner.is_transparent_wrapper || matches!(declaration, crate::types::TypeRef::Reference { .. })
+            || !matches!(self.value_resource_discipline(declaration), ResourceDiscipline::Affine | ResourceDiscipline::Linear)
+        {
+            return None;
+        }
+        let temporary = self.observation_owns_temporary(value, reg);
+        if !temporary && !self.consumes_named_place(value, reg) { return None; }
+        let mut moved = verum_common::List::new();
+        for field in fields {
+            match field.pattern.as_ref().map(|pattern| &pattern.kind) {
+                Some(PatternKind::Wildcard | PatternKind::Ident { by_ref: true, subpattern: None, .. }) => continue,
+                Some(PatternKind::Ident { subpattern: None, .. }) | None => {},
+                _ => return None,
+            }
+            let ordinal = owner.fields.iter().position(|member|
+                self.ctx.strings.get(member.name.0 as usize).is_some_and(|name| name == field.name.as_str()))?;
+            let ty = self.declared_field_at(declaration, ordinal)?;
+            if self.declaration_requires_drop(&ty) { moved.push(u32::try_from(ordinal).ok()?); }
+        }
+        let owner = if temporary { self.own_pattern_subject(reg, declaration) } else { reg };
+        Some((owner, moved))
+    }
+
     /// Project a declaration onto the names introduced by a binding pattern.
     /// Reference patterns have their own binding mode and cannot inherit the
     /// owned element's type. Missing declarations grant no ownership evidence.
@@ -1551,14 +1586,17 @@ impl VbcCodegen {
             // The destination is established before invalidating the source.
             // Runtime source clearing makes lexical cleanup path-sensitive:
             // a branch that does not execute this move keeps its obligation.
-            // Destructuring requires a separate aggregate transfer contract.
             let transfer = matches!(pattern.kind, verum_ast::PatternKind::Ident {
                 subpattern: None,
                 by_ref: false,
                 ..
             }) && value.is_some_and(|expr| self.consumes_named_place(expr, reg));
+            let record = value.zip(pattern_declaration.as_ref()).and_then(|(expr, declaration)|
+                self.owned_record_pattern(pattern, expr, reg, declaration));
             let generic = value.and_then(|expr| self.generic_named_place(expr, reg));
-            let bound = if let Some(ty) = generic {
+            let bound = if let Some((owner, _)) = &record {
+                *owner
+            } else if let Some(ty) = generic {
                 self.emit_generic_value_handoff(reg, ty, true)
             } else { match value {
                 Some(expr) if !transfer && self.binds_a_copy_of_a_place(expr, reg, inferred_copy_type.as_ref())? => {
@@ -1570,6 +1608,14 @@ impl VbcCodegen {
                 self.bind_typed_pattern(pattern, bound, declaration, None)?;
             } else {
                 self.compile_pattern_bind(pattern, bound)?;
+            }
+            if let Some((owner, fields)) = record && !fields.is_empty() {
+                let retired = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::LoadUnit { dst: retired });
+                for field_idx in fields {
+                    self.ctx.emit(Instruction::SetF { obj: owner, field_idx, value: retired });
+                }
+                self.ctx.free_temp(retired);
             }
             if transfer {
                 self.ctx.clear_transferred_source(reg);

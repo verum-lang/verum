@@ -40,6 +40,27 @@ fn diagnostics(source: &str) -> List<Text> {
     errors
 }
 const RESOURCE: &str = "type affine Token is { value: Int };";
+
+#[test]
+fn a_destructured_record_cannot_be_passed_again() {
+    let source = format!(
+        "{RESOURCE}
+         type Packet is {{ first: Token, second: Token }};
+         fn take(packet: Packet) -> Int {{ packet.first.value }}
+         fn invalid(source: Packet) -> Int {{
+             let Packet {{ first, .. }} = source;
+             take(source) + first.value
+         }}"
+    );
+    let errors = diagnostics(&source);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("MovedValueUsed") || e.contains("PartiallyMovedValue")),
+        "{errors:?}"
+    );
+}
+
 #[test]
 fn affine_source_is_unavailable_after_local_transfer() {
     for body in [

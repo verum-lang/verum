@@ -6,19 +6,23 @@ module postgres_replication_lifecycle.main;
 mount core.base.env.var;
 mount core.async.cancellation.{CancellationToken, CancellationTokenSource};
 mount core.database.postgres.config.{PgConfig, PgTlsMode};
-mount core.database.postgres.replication.{PgReplicationConfig, Lsn};
+mount core.database.postgres.replication.{PgReplicationConfig, Lsn, connect_replication};
 mount core.database.postgres.async_replication.{
     AsyncPgReplicationConnection, ReplActorEvent, ReaClosed, connect_replication_async,
 };
 
-async fn open() -> AsyncPgReplicationConnection {
+fn physical_config() -> PgReplicationConfig {
     let host = var(&"VERUM_PG_TEST_HOST").unwrap_or("127.0.0.1");
     let port = var(&"VERUM_PG_TEST_PORT").unwrap_or("55432").parse_int().unwrap();
     let user = var(&"VERUM_PG_TEST_USER").unwrap_or("spindle_admin");
     let password = var(&"VERUM_PG_TEST_PASSWORD").unwrap_or("spindle_admin_pw");
     let database = var(&"VERUM_PG_TEST_DATABASE").unwrap_or("spindle_test");
     let config = PgConfig.new(host, port, user, password, database).with_tls(PgTlsMode.PtmDisable);
-    connect_replication_async(PgReplicationConfig.physical(config)).await.unwrap()
+    PgReplicationConfig.physical(config)
+}
+
+async fn open() -> AsyncPgReplicationConnection {
+    connect_replication_async(physical_config()).await.unwrap()
 }
 
 async fn expect_closed(repl: &AsyncPgReplicationConnection) {
@@ -32,6 +36,10 @@ async fn expect_closed(repl: &AsyncPgReplicationConnection) {
 }
 
 async fn main() {
+    let config = physical_config();
+    let direct = connect_replication(&config).unwrap();
+    direct.close().unwrap();
+
     let repl = open().await;
     let other = repl.clone();
     let _ = other.identify_system().await.unwrap();
