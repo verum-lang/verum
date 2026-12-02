@@ -1,0 +1,60 @@
+fn take_window(source: TensorStorage, bounds: &[USize]) -> TensorStorage {
+    @vbc(TENSOR_SLICE, source, bounds)
+}
+
+fn last_column_of_last_two_rows(source: TensorStorage) -> TensorStorage {
+    take_window(source, &[1, 3, 1, 2])
+}
+
+fn empty_corner(source: TensorStorage) -> TensorStorage {
+    take_window(source, &[3, 3, 2, 2])
+}
+
+fn scalar_from_shape(shape: &[USize]) -> TensorStorage {
+    let scalar: TensorStorage = @vbc(TENSOR_FILL, shape, -2.5, 0);
+    take_window(scalar, shape)
+}
+
+fn empty_grid(shape: &[USize]) -> TensorStorage {
+    @vbc(TENSOR_FILL, shape, -1.0, 1)
+}
+
+fn interior_columns(grid: TensorStorage) -> TensorStorage {
+    take_window(grid, &[0, 3, 1, 3])
+}
+
+fn middle_columns() -> TensorStorage {
+    let original = empty_grid(&[3, 4]);
+    let first: TensorStorage = @vbc(TENSOR_SET_SCALAR, original, 2, 12.5);
+    let second: TensorStorage = @vbc(TENSOR_SET_SCALAR, first, 6, 16.5);
+    let grid: TensorStorage = @vbc(TENSOR_SET_SCALAR, second, 10, 20.5);
+    let part = interior_columns(grid);
+    assert(@vbc(TENSOR_GET_SCALAR, grid, 2) == 12.5);
+    part
+}
+
+fn main() -> Int {
+    let columns = middle_columns();
+    assert(@vbc(TENSOR_STORAGE_RANK, columns) == 2);
+    assert(@vbc(TENSOR_STORAGE_DTYPE, columns) == 1);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, columns, 0) == 3);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, columns, 1) == 2);
+    assert(@vbc(TENSOR_STORAGE_STRIDE, columns, 0) == 2);
+    assert(@vbc(TENSOR_GET_SCALAR, columns, 0) == -1.0);
+    assert(@vbc(TENSOR_GET_SCALAR, columns, 1) == 12.5);
+    assert(@vbc(TENSOR_GET_SCALAR, columns, 3) == 16.5);
+    assert(@vbc(TENSOR_GET_SCALAR, columns, 5) == 20.5);
+
+    let small = last_column_of_last_two_rows(columns);
+    assert(@vbc(TENSOR_GET_SCALAR, small, 0) == 16.5);
+    assert(@vbc(TENSOR_GET_SCALAR, small, 1) == 20.5);
+    let empty = empty_corner(columns);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, empty, 0) == 0);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, empty, 1) == 0);
+
+    let copied = scalar_from_shape(&[]);
+    assert(@vbc(TENSOR_STORAGE_RANK, copied) == 0);
+    assert(@vbc(TENSOR_STORAGE_DTYPE, copied) == 0);
+    assert(@vbc(TENSOR_GET_SCALAR, copied, 0) == -2.5);
+    73
+}

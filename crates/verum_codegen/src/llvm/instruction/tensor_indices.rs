@@ -1,15 +1,18 @@
 use super::*;
 
+fn is_sequence(ctx: &FunctionContext<'_, '_>, source: Reg) -> bool {
+    ctx.is_slice_register(source.0)
+        || ctx.is_list_register(source.0)
+        || ctx.array_storage_fact(source) == Some(ArrayResultFact::List)
+}
+
 /// Read the live container's address, length and actual element width.
 pub(super) fn lower_vector<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     dst: Reg,
     source: Reg,
 ) -> Result<()> {
-    if !ctx.is_slice_register(source.0)
-        && ctx.array_storage_fact(source) != Some(ArrayResultFact::List)
-        && !ctx.is_list_register(source.0)
-    {
+    if !is_sequence(ctx, source) {
         return Err(LlvmLoweringError::UnprovenArrayStorage(
             format!(
                 "index tensor requires a List or a slice operand in {}",
@@ -24,6 +27,22 @@ pub(super) fn lower_vector<'ctx>(
         "verum_tensor_from_indices",
         &[data, length, width],
         "index_vector",
+    )?;
+    ctx.set_register(dst.0, result.into());
+    Ok(())
+}
+
+pub(super) fn slice<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -> Result<()> {
+    let [dst, source, bounds] = exact_operand_registers(operands)?;
+    if !is_sequence(ctx, bounds) {
+        return Err(LlvmLoweringError::UnprovenArrayStorage(
+            format!("tensor slicing requires a List or a slice of bounds in {}", ctx.function_name()).into(),
+        ));
+    }
+    let source = as_i64(ctx, ctx.get_register(source.0)?, "tensor_storage")?;
+    let (data, length, width) = geometry(ctx, bounds)?;
+    let result = call_tensor_runtime_i64(
+        ctx, "verum_tensor_slice_storage", &[source, data, length, width], "sliced_tensor",
     )?;
     ctx.set_register(dst.0, result.into());
     Ok(())
@@ -77,10 +96,7 @@ fn numeric_value<'ctx>(
 pub(super) fn fill<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -> Result<()> {
     let [dst, source, value, dtype] = exact_operand_registers(operands)?;
     let word = ctx.types().i64_type();
-    let (data, length, width) = if ctx.is_slice_register(source.0)
-        || ctx.is_list_register(source.0)
-        || ctx.array_storage_fact(source) == Some(ArrayResultFact::List)
-    {
+    let (data, length, width) = if is_sequence(ctx, source) {
         geometry(ctx, source)?
     } else {
         let dimension = ctx.get_register(source.0)?;

@@ -31,6 +31,7 @@ use verum_llvm::values::FunctionValue;
 use verum_llvm::{AddressSpace, FloatPredicate, IntPredicate};
 
 mod index_vector;
+mod slice;
 mod storage;
 pub(super) use storage::geometry_function;
 
@@ -115,6 +116,7 @@ impl<'ctx> TensorIR<'ctx> {
         self.emit_tensor_from_data(module)?;
         self.emit_tensor_storage_check(module)?;
         self.emit_tensor_geometry(module)?;
+        self.emit_tensor_slice(module)?;
         self.emit_tensor_free(module, counters)?;
         self.emit_tensor_clone(module)?;
         self.emit_tensor_get_scalar(module)?;

@@ -39536,6 +39536,7 @@ fn lower_tensor_extended<'ctx>(
                 call_tensor_runtime_i64(ctx, "verum_tensor_transpose", &[tensor], "ttransp")?;
             ctx.set_register(dst_reg, result.into());
         }
+        Some(TensorSubOpcode::SliceFromArgs) => tensor_indices::slice(ctx, operands)?,
         Some(TensorSubOpcode::FillFromArgs) => tensor_indices::fill(ctx, operands)?,
         Some(TensorSubOpcode::ReduceFromArgs) => {
             // Moded wire (T0193): operands = [dst][mode][t][op][axis?]

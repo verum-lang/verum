@@ -49,11 +49,11 @@ fn unsupported_body_is_not_a_successful_zero_result() {
         );
         let error = lower
             .lower_module(&module)
-            .expect_err("unsupported source operation must refuse AOT in default mode");
+            .expect_err("an unsupported slice operand must refuse AOT in default mode");
         assert!(
             error
                 .to_string()
-                .contains("Unimplemented TensorExtended sub_op: 0x19"),
+                .contains("tensor slicing requires a List or a slice of bounds"),
             "wrong refusal: {error}"
         );
     }

@@ -1,0 +1,23 @@
+// @test: run
+// @tier: all
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, bounds
+
+module public_slice_grid;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, full, narrow};
+
+fn probe_bounds() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let grid: DynTensor<Float> = full<Float>(&[3, 4], 13.5);
+    let rows: DynTensor<Float> = narrow<Float>(&grid, 0, 1, 2);
+    let cell_row: DynTensor<Float> = narrow<Float>(&rows, 0, 1, 1);
+    let cell: DynTensor<Float> = narrow<Float>(&cell_row, 1, 2, 1);
+    let empty: DynTensor<Float> = narrow<Float>(&grid, 0, 3, 0);
+    if rows.rank() == 2 && rows.dim(0) == 2 && rows.dim(1) == 4
+        && cell.rank() == 2 && cell.dim(0) == 1 && cell.dim(1) == 1 && cell.item() == 13.5
+        && empty.rank() == 2 && empty.dim(0) == 0 && empty.dim(1) == 4 { 73 } else { 0 }
+}
+
+fn main() -> Int { if probe_bounds() == 73 { 0 } else { 1 } }
