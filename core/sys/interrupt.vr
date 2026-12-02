@@ -5,6 +5,8 @@
 )
 module core.sys.interrupt;
 
+mount core.sync.mutex.{Mutex, TryLockError};
+
 /// Verum Standard Library: Interrupt Handling Infrastructure
 ///
 
@@ -35,7 +37,8 @@ module core.sys.interrupt;
 ///
 
 /// ## Critical Sections
-/// Critical sections disable interrupts for atomic operations:
+/// Critical sections request the target's local interrupt mask. Shared data
+/// accessed by other processors also needs synchronization.
 /// - RAII pattern with CriticalSection guard
 /// - Automatic interrupt restoration on drop
 /// - Nesting-safe (restores previous interrupt state)
@@ -54,12 +57,10 @@ module core.sys.interrupt;
 /// }
 ///
 
-/// // Critical section for atomic operations
-/// fn update_shared_data() {
+/// // Update a counter owned by this processor.
+/// fn tick(counter: &mut USize) {
 ///  let _guard = CriticalSection.enter();
-///  // Interrupts disabled in this block
-///  SHARED_DATA.value += 1;
-///  // Interrupts restored when guard is dropped
+///  *counter += 1;
 /// }
 /// ```
 ///
@@ -219,83 +220,70 @@ public fn with_interrupts_disabled<R, F: fn() -> R>(f: F) -> R {
 // INTERRUPT-SAFE DATA STRUCTURES
 // =============================================================================
 
-/// Interrupt-safe cell for shared data between interrupts and main code.
-///
+/// A callback could not take ownership of the cell's state.
+public type InterruptCellError is
+    | Busy
+    | Poisoned;
 
-/// Unlike RefCell which is not interrupt-safe, InterruptCell ensures
-/// atomic access by disabling interrupts during access.
+/// Shared state with nonblocking access across processors and interrupt handlers.
+/// The callback takes the value and returns its replacement and a separate result.
+/// A recursive or competing caller observes Busy while that value is in use.
+/// If a callback unwinds before handing the state back, later access observes Poisoned.
 ///
-
-/// # Example
-///
-
 /// ```verum
-/// static SHARED: InterruptCell<Counter> = InterruptCell.new(Counter.zero());
-///
-
-/// @interrupt(vector = 0x20)
-/// fn timer_handler(frame: &mut ExceptionFrame) {
-///  SHARED.with_disabled(|counter| {
-///  counter.increment();
-///  });
-/// }
-///
-
-/// fn main_loop() {
-///  loop {
-///  let count = SHARED.with_disabled(|counter| counter.value());
-///  process(count);
-///  }
-/// }
+/// fn increment(value: Int) -> (Int, Int) { (value + 1, value + 1) }
+/// let cell: InterruptCell<Int> = InterruptCell.new(0);
+/// let first = cell.try_with(increment);
 /// ```
-// The field holds `T` directly. It used to be declared `UnsafeCell<T>`
-// — a type that is declared nowhere in `core/` and mounted nowhere, so
-// `new`'s body could not compile, the function became a lenient stub,
-// and every `InterruptCell.new(v)` call site degraded to a method call
-// on its own argument (`method 'new' not found on receiver of runtime
-// kind `Int``). What that wrapper was for is exactly what
-// `with_disabled` already provides: the interrupt-disabled window is
-// the mutual exclusion, and the raw pointer is taken the way the rest
-// of `core/` takes one — see `core/mem/cap_audit_ring.vr`.
-public type InterruptCell<T> is {
-    value: T,
+public type affine InterruptCell<T> is {
+    state: Mutex<Maybe<T>>,
 };
 
 implement<T> InterruptCell<T> {
-    /// Create a new InterruptCell with the given value.
     @const
     public fn new(value: T) -> InterruptCell<T> {
-        InterruptCell { value: value }
+        InterruptCell { state: Mutex.new(Maybe.Some(value)) }
     }
 
-    /// Access the value with interrupts disabled.
-    ///
+    /// Attempt one update without changing the processor's interrupt mask.
+    public fn try_with<R, F: fn(T) -> (T, R)>(&self, f: F) -> Result<R, InterruptCellError> {
+        let mut locked = match self.state.try_lock() {
+            Result.Ok(guard) => guard,
+            Result.Err(TryLockError.WouldBlock) => return Result.Err(InterruptCellError.Busy),
+            Result.Err(TryLockError.Poisoned(_)) => return Result.Err(InterruptCellError.Poisoned),
+        };
+        let value = match (*locked).take() {
+            Maybe.Some(available) => available,
+            Maybe.None => return Result.Err(InterruptCellError.Poisoned),
+        };
+        let (replacement, result) = f(value);
+        // The guard covers both transfers, so the slot is still empty here.
+        let _empty = (*locked).replace(replacement);
+        Result.Ok(result)
+    }
 
-    /// The closure receives a mutable reference to the inner value.
-    /// Interrupts are disabled for the duration of the closure.
+    /// Attempt the update inside the target's local interrupt critical section.
+    /// Hosted targets leave the hardware interrupt mask under OS control.
     @inline(always)
-    public fn with_disabled<R, F: fn(&mut T) -> R>(&self, f: F) -> R {
+    public fn with_disabled<R, F: fn(T) -> (T, R)>(&self, f: F) -> Result<R, InterruptCellError> {
         let _guard = CriticalSection.enter();
-        let ptr = self.get_ptr();
-        // SAFETY: Interrupts are disabled, so no concurrent access
-        f(unsafe { &mut *ptr })
+        self.try_with(f)
     }
 
-    /// Get a raw pointer to the inner value.
-    ///
-
-    /// # Safety
-    /// Caller must ensure no concurrent access (e.g., via critical section).
-    @inline(always)
-    public fn get_ptr(&self) -> *mut T {
-        unsafe { &self.value as *mut T }
+    /// Borrow the state directly while the caller has exclusive ownership of the cell.
+    public fn get_mut(&mut self) -> Result<&mut T, InterruptCellError> {
+        match self.state.get_mut() {
+            Result.Ok(slot) => match slot.as_mut() {
+                Maybe.Some(value) => Result.Ok(value),
+                Maybe.None => Result.Err(InterruptCellError.Poisoned),
+            },
+            Result.Err(_) => Result.Err(InterruptCellError.Poisoned),
+        }
     }
 }
 
-// InterruptCell is Send if T is Send (can be accessed from interrupts)
+// The mutex grants exclusive ownership of T to one executor at a time.
 unsafe implement<T: Send> Send for InterruptCell<T> {}
-
-// InterruptCell is Sync because access is serialized via interrupts disabled
 unsafe implement<T: Send> Sync for InterruptCell<T> {}
 
 // =============================================================================

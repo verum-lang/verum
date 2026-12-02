@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @level: L1
+// @tier: 0
+// @tags: interrupt, ownership, borrow
+// @expected-error: E312
+// @description: A callback may not restore a moved value and return a mutable borrow into it.
+
+mount core.sys.interrupt.{InterruptCell, InterruptCellError};
+
+type affine Counter is { value: Int };
+
+fn leak(mut counter: Counter) -> (Counter, &mut Int) {
+    let field = &mut counter.value;
+    (counter, field)
+}
+
+fn expose(cell: &InterruptCell<Counter>) -> Result<&mut Int, InterruptCellError> {
+    cell.try_with(leak)
+}

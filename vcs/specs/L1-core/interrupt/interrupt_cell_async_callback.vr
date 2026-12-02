@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @level: L1
+// @tier: 0
+// @tags: interrupt, async, callback
+// @expected-error: E400
+// @description: An update holding the cell cannot suspend.
+
+mount core.sys.interrupt.{InterruptCell, InterruptCellError};
+
+async fn later(value: Int) -> Int { value + 1 }
+
+async fn suspended(value: Int) -> (Int, Int) {
+    let next = later(value).await;
+    (next, next)
+}
+
+fn update(cell: &InterruptCell<Int>) -> Result<Int, InterruptCellError> {
+    cell.try_with(suspended)
+}

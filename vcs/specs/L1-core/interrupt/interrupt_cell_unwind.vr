@@ -1,0 +1,23 @@
+// @test: run-interpreter
+// @level: L1
+// @tier: 0
+// @tags: interrupt, ownership, unwind
+// @description: An interrupted update releases the guard and poisons the missing state.
+
+mount core.sys.interrupt.{InterruptCell, InterruptCellError};
+mount core.intrinsics.control.{panic as fail_now, catch_unwind};
+
+fn fail(value: Int) -> (Int, Int) { fail_now("intentional interrupted update") }
+fn retain(value: Int) -> (Int, Int) { (value, value) }
+
+fn catch_stopped(cell: &InterruptCell<Int>) -> Bool {
+    catch_unwind(|| cell.try_with(fail)) is Result.Err(_)
+}
+
+fn main() -> Int {
+    let mut cell: InterruptCell<Int> = InterruptCell.new(9);
+    assert(catch_stopped(&cell));
+    assert(cell.try_with(retain) is Result.Err(InterruptCellError.Poisoned));
+    assert(cell.get_mut() is Result.Err(InterruptCellError.Poisoned));
+    0
+}

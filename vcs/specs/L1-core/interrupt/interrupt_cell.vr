@@ -3,89 +3,63 @@
 // @tier: 0
 // @tags: interrupt, interrupt-cell, shared-data, systems
 // @timeout: 5000
-// @description: Read and update the stored value through an InterruptCell callback.
+// @description: Transfer and restore cell state, reject reentry and retain independent callback results.
 
-mount core.sys.interrupt.{InterruptCell, CriticalSection};
+mount core.sys.interrupt.{InterruptCell, InterruptCellError};
 
-/// Simple counter type for testing.
-type Counter is {
-    value: Int,
-};
+type affine Counter is { value: Int };
 
-implement Counter {
-    @const
-    fn zero() -> Counter {
-        Counter { value: 0 }
+fn increment(mut counter: Counter) -> (Counter, Int) {
+    counter.value = counter.value + 1;
+    let result = counter.value;
+    (counter, result)
+}
+
+fn read_value(value: Int) -> (Int, Int) { (value, value) }
+
+// A kernel caller can additionally mask interrupts for the same operation.
+fn kernel_read(cell: &InterruptCell<Int>) -> Result<Int, InterruptCellError> {
+    cell.with_disabled(read_value)
+}
+
+fn local_mutation() -> Int {
+    let mut cell: InterruptCell<Counter> = InterruptCell.new(Counter { value: 40 });
+    let first = match cell.try_with(increment) { Result.Ok(value) => value, _ => return 0 };
+    match cell.get_mut() {
+        Result.Ok(counter) => { counter.value = counter.value + 1; },
+        _ => return 0,
     }
-
-    fn increment(&mut self) {
-        self.value += 1;
-    }
-
-    fn value(&self) -> Int {
-        self.value
-    }
+    let last = match cell.try_with(increment) { Result.Ok(value) => value, _ => return 0 };
+    if first == 41 && last == 43 { 73 } else { 0 }
 }
 
-/// Test InterruptCell creation.
-fn test_interrupt_cell_create() {
-    let cell: InterruptCell<Int> = InterruptCell.new(0);
-    let cell_struct: InterruptCell<Counter> = InterruptCell.new(Counter.zero());
+fn independent(cell: &InterruptCell<Int>, outside: &Int) -> Result<&Int, InterruptCellError> {
+    cell.try_with(|value: Int| { (value + 1, outside) })
 }
 
-/// Test with_disabled access pattern.
-fn test_with_disabled_read() {
-    let cell: InterruptCell<Int> = InterruptCell.new(42);
-
-    // Read value with interrupts disabled
-    let value = cell.with_disabled(|val| {
-        *val
-    });
-
-    assert(value == 42);
+fn nested(cell: &InterruptCell<Int>, value: Int) -> (Int, Bool) {
+    let busy = cell.try_with(read_value) is Result.Err(InterruptCellError.Busy);
+    (value + 1, busy)
 }
 
-/// Test with_disabled modification.
-fn test_with_disabled_modify() {
-    let cell: InterruptCell<Int> = InterruptCell.new(0);
-
-    // Modify value with interrupts disabled
-    cell.with_disabled(|val| {
-        *val += 1;
-    });
-
-    // Verify modification
-    let value = cell.with_disabled(|val| *val);
-    assert(value == 1);
-}
-
-/// Test with_disabled with counter struct.
-fn test_with_disabled_struct() {
-    // Test that InterruptCell works with custom struct types
-    // (using explicit type annotation to guide type inference)
-    let cell: InterruptCell<Int> = InterruptCell.new(10);
-    let value = cell.with_disabled(|v: &mut Int| *v);
-    assert(value == 10);
-}
-
-/// Test raw pointer access (for advanced usage).
-fn test_get_ptr() {
-    let cell: InterruptCell<Int> = InterruptCell.new(100);
-
-    // Get raw pointer (requires manual critical section management)
-    let ptr = cell.get_ptr();
-
-    // Use pointer inside critical section
-    let _guard = CriticalSection.enter();
-    let value = unsafe { *ptr };
-    assert(value == 100);
+fn reentry_and_external() -> Int {
+    let cell: InterruptCell<Int> = InterruptCell.new(9);
+    let shared = &cell;
+    let busy = match cell.try_with(|value: Int| nested(shared, value)) {
+        Result.Ok(value) => value,
+        _ => return 0,
+    };
+    let external = 51;
+    let selected = match independent(&cell, &external) {
+        Result.Ok(value) => *value,
+        _ => return 0,
+    };
+    let result = match cell.try_with(read_value) { Result.Ok(value) => value, _ => return 0 };
+    if busy && selected == 51 && result == 11 { 73 } else { 0 }
 }
 
 fn main() -> Int {
-    test_interrupt_cell_create();
-    test_with_disabled_read();
-    test_with_disabled_modify();
-    test_with_disabled_struct();
-    test_get_ptr();
+    assert(local_mutation() == 73);
+    assert(reentry_and_external() == 73);
     0
 }

@@ -225,6 +225,7 @@ public mount .interrupt.{
     ExceptionFrame,
     CriticalSection,
     InterruptCell,
+    InterruptCellError,
     CpuContext,
     disable_interrupts,
     restore_interrupts,

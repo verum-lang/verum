@@ -37,19 +37,21 @@ fn integration_list_of_interrupt_cells_int() {
 
 @test
 fn integration_list_of_interrupt_cells_polymorphic_construction() {
-    // Three independent monomorphisations (Int / Bool / Text) each
-    // produce their own cell — pinned by counting the constructed
-    // instances.
-    let i_cell: InterruptCell<Int>  = InterruptCell.new(7);
-    let b_cell: InterruptCell<Bool> = InterruptCell.new(true);
-    let t_cell: InterruptCell<Text> = InterruptCell.new("payload".clone());
-    let counts: List<Int> = [1, 1, 1];
-    assert_eq(counts.len(), 3);
-    // The three locals must be retained — pinning compilation of the
-    // monomorphisations.
-    let _ = i_cell;
-    let _ = b_cell;
-    let _ = t_cell;
+    let mut i_cell: InterruptCell<Int> = InterruptCell.new(7);
+    let mut b_cell: InterruptCell<Bool> = InterruptCell.new(true);
+    let mut t_cell: InterruptCell<Text> = InterruptCell.new("payload".clone());
+    match i_cell.get_mut() {
+        Result.Ok(value) => assert_eq(*value, 7),
+        Result.Err(_) => assert(false),
+    };
+    match b_cell.get_mut() {
+        Result.Ok(value) => assert(*value),
+        Result.Err(_) => assert(false),
+    };
+    match t_cell.get_mut() {
+        Result.Ok(value) => assert_eq(value.len(), 7),
+        Result.Err(_) => assert(false),
+    };
 }
 
 // =============================================================================
