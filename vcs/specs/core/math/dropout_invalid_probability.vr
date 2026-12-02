@@ -1,0 +1,16 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: dropout probability must be in [0, 1)
+// @description: Reject a unit dropout probability before computing the inverted scale.
+
+module invalid_neural_probability;
+
+mount core.math.nn.Dropout;
+
+fn probe_probability() -> Int {
+    let layer = Dropout.new(1.0);
+    layer.parameters().len()
+}
+
+fn main() -> Int { probe_probability() }

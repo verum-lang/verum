@@ -1,0 +1,102 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @description: Run deterministic and context-bound layers, inspect parameter views and update optimizer rates.
+
+module public_neural_layers;
+
+mount core.collections.list.List;
+mount core.context.random.Random;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.nn.{Module, StochasticModule, Parameterized, Dropout, Optimizer, SGD, AdamW};
+mount core.math.simple.arange;
+mount core.math.tensor.DynTensor;
+
+static mut DRAWS: Int = 0;
+type CountedSamples is { sample: Int };
+
+implement CountedSamples {
+    public fn int(&self, max: Int) -> Int { unsafe { DRAWS += 1; } self.sample % max }
+    public fn int_range(&self, min: Int, max: Int) -> Int { min + self.int(max - min) }
+    public fn float(&self) -> Float { unsafe { DRAWS += 1; } 0.25 }
+    public fn bytes(&self, count: Int) -> List<Byte> {
+        let mut bytes: List<Byte> = List.new();
+        for _ in 0..count { bytes.push(self.int(256) as Byte); }
+        bytes
+    }
+    public fn bool(&self) -> Bool { self.int(2) == 1 }
+}
+
+type Offset is { amount: Int };
+
+implement Module<Int, Int> for Offset {
+    fn forward(&self, x: Int) -> Int { x + self.amount }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+
+type PlacedOffset is { amount: Int };
+
+implement StochasticModule<Int, Int> for PlacedOffset {
+    fn forward(&self, x: Int) -> Int using [Random, ComputeDevice] {
+        if ComputeDevice.is_gpu() { return -1; }
+        x + self.amount
+    }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+
+fn predict<M: Module<Int, Int>>(layer: &M, input: Int) -> Int {
+    layer.forward(input)
+}
+
+fn sample<M: StochasticModule<Int, Int>>(layer: &M, input: Int) -> Int using [Random, ComputeDevice] {
+    layer.forward(input)
+}
+
+fn probe_contexts() -> Int {
+    let a = predict(&Offset { amount: 5 }, 11);
+    provide ComputeDevice = CPUDevice;
+    provide Random = CountedSamples { sample: 3 };
+    let b = sample(&PlacedOffset { amount: 4 }, 2);
+    if a == 16 && b == 6 { 1 } else { 0 }
+}
+
+fn probe_dropout() -> Int {
+    provide ComputeDevice = CPUDevice;
+    provide Random = CountedSamples { sample: 3 };
+    unsafe { DRAWS = 0; }
+    let mut layer = Dropout.new(0.5);
+    layer.eval();
+    let a: Float = @vbc(TENSOR_GET_SCALAR, layer.forward(arange(3.0,12.0,2.0)), 3);
+    layer.train();
+    let zero = Dropout.new(0.0);
+    let b: Float = @vbc(TENSOR_GET_SCALAR, zero.forward(arange(-2.0,6.0,2.0)), 2);
+    if a == 9.0 && b == 2.0 && unsafe { DRAWS } == 0 { 1 } else { 0 }
+}
+
+fn change_rate<O: Optimizer>(optimizer: &mut O, rate: Float) -> Float {
+    optimizer.set_lr(rate);
+    optimizer.lr()
+}
+
+fn probe_optimizer_rates() -> Int {
+    let mut sgd = SGD.simple(0.25);
+    let mut adam = AdamW.new(0.125, 0.01);
+    if sgd.lr() != 0.25 || adam.lr() != 0.125 { return 0; }
+    if change_rate(&mut sgd, 0.5) == 0.5 && change_rate(&mut adam, 0.75) == 0.75 { 1 } else { 0 }
+}
+
+fn probe_parameter_views() -> Int {
+    let mut layer = Dropout.new(0.5);
+    let weights = layer.parameters().len();
+    let writable_weights = layer.parameters_mut().len();
+    let parameters = layer.params().len();
+    let writable_parameters = layer.params_mut().len();
+    if weights == 0 && writable_weights == 0 && parameters == 0 && writable_parameters == 0 { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_contexts() == 1 && probe_dropout() == 1 && probe_optimizer_rates() == 1 && probe_parameter_views() == 1 { 0 } else { 1 }
+}

@@ -437,6 +437,12 @@ implement<T> DynTensor<T> {
 }
 
 implement DynTensor<USize> {
+    /// Convert index storage to floating point while retaining its shape.
+    public(in core.math) fn to_float(&self) -> DynTensor<Float> {
+        let data: TensorHandle = @vbc(TENSOR_CAST, self.data, core.intrinsics.tensor.DTYPE_F64);
+        DynTensor { data, shape: self.shape.clone() }
+    }
+
     public(in core.math) fn class_index(&self, index: USize) -> USize {
         assert(self.rank() == 1 && index < self.dim(0), "class index position out of bounds");
         @vbc(TENSOR_INDEX_VALUE, self.data, index)

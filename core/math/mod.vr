@@ -870,6 +870,7 @@ public mount .nn.{
 
     // Core protocols
     Module,
+    StochasticModule,
     Trainable,
     Serializable,
     // Parameters

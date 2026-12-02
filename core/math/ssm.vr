@@ -45,9 +45,11 @@ mount core.math.tensor.{
     sum_axis, mean_axis, softmax, topk, gather, scatter_add,
 };
 mount core.math.nn.{
-    Module, Linear, Conv1d, Embedding, RMSNorm, MultiHeadAttention,
+    Module, StochasticModule, AttentionInput, Linear, Conv1d, Embedding, RMSNorm, MultiHeadAttention,
     gelu, silu, relu, sigmoid, softplus,
 };
+mount core.context.random.Random;
+mount core.math.gpu.ComputeDevice;
 mount core.math.elementary.{sqrt, log};
 mount core.math.constants.{PI};
 mount core.math.autodiff.{Differentiable};
@@ -587,10 +589,10 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}> JambaLayer<D, N> {
 }
 
 implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
-    Module<DynTensor<Float>, DynTensor<Float>> for JambaLayer<D, N>
+    StochasticModule<DynTensor<Float>, DynTensor<Float>> for JambaLayer<D, N>
 {
     @differentiable
-    fn forward(&self, x: DynTensor<Float>) -> DynTensor<Float> {
+    fn forward(&self, x: DynTensor<Float>) -> DynTensor<Float> using [Random, ComputeDevice] {
         match self {
             JambaLayer.MambaOnly { block, norm } => {
                 add(&x, &block.forward(norm.forward(x.clone())))
@@ -600,7 +602,7 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
                 let h_mamba = mamba.forward(norm1.forward(x.clone()));
 
                 // Attention path
-                let h_attn = attention.forward((norm2.forward(x.clone()), Maybe.None));
+                let h_attn = attention.forward(AttentionInput(norm2.forward(x.clone()), Maybe.None));
 
                 // Gated combination: gate · mamba + (1 - gate) · attention
                 let g = sigmoid(gate).unsqueeze(0).unsqueeze(0);
@@ -685,10 +687,10 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}> Jamba<D, N> {
 }
 
 implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
-    Module<DynTensor<USize>, DynTensor<Float>> for Jamba<D, N>
+    StochasticModule<DynTensor<USize>, DynTensor<Float>> for Jamba<D, N>
 {
     @differentiable
-    fn forward(&self, input_ids: DynTensor<USize>) -> DynTensor<Float> {
+    fn forward(&self, input_ids: DynTensor<USize>) -> DynTensor<Float> using [Random, ComputeDevice] {
         let mut h = self.embedding.forward(input_ids);
 
         for lyr in &self.layers {
@@ -1060,12 +1062,12 @@ implement<D: meta USize{D > 0}, H: meta USize{H > 0}, E: meta USize{E > 1}>
 }
 
 implement<D: meta USize{D > 0}, H: meta USize{H > 0}, E: meta USize{E > 1}>
-    Module<DynTensor<Float>, DynTensor<Float>> for MoETransformerBlock<D, H, E>
+    StochasticModule<DynTensor<Float>, DynTensor<Float>> for MoETransformerBlock<D, H, E>
 {
     @differentiable
-    fn forward(&self, x: DynTensor<Float>) -> DynTensor<Float> {
+    fn forward(&self, x: DynTensor<Float>) -> DynTensor<Float> using [Random, ComputeDevice] {
         // Pre-norm attention
-        let h = add(&x, &self.attn.forward((self.ln1.forward(x.clone()), Maybe.None)));
+        let h = add(&x, &self.attn.forward(AttentionInput(self.ln1.forward(x.clone()), Maybe.None)));
 
         // Pre-norm MoE FFN
         add(&h, &self.moe.forward(self.ln2.forward(h.clone())))

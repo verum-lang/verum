@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E613
+// @expected-error-count: 1
+// @description: A compute device alone cannot satisfy a stochastic layer's forward contract.
+
+module missing_neural_entropy;
+
+mount core.math.gpu.ComputeDevice;
+mount core.math.nn.StochasticModule;
+
+fn call<M: StochasticModule<Int, Int>>(layer: &M, input: Int) -> Int using [ComputeDevice] {
+    layer.forward(input)
+}

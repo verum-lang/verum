@@ -50,18 +50,15 @@ mount super.gpu.{ComputeDevice};
 // which principle 2 — no magic, every dependency explicit — forbids
 // twice over.
 mount core.context.random.{Random};
+mount super.elementary.{sqrt, sin, cos, pow};
 mount super.tensor.{tensor_pow, tensor_exp, tensor_log, tensor_sqrt, tensor_sin, tensor_cos, tensor_tanh};
 
 // Convenience aliases for tensor math ops
 fn exp<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_exp(x) }
 fn log<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_log(x) }
-fn sqrt<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_sqrt(x) }
-fn sin<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_sin(x) }
-fn cos<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_cos(x) }
 fn tanh<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_tanh(x) }
-fn pow<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> { tensor_pow(a, b) }
 mount super.tensor.{matmul, transpose, softmax, sum_axis, mean_axis, var_axis, normalize_axis};
-mount super.tensor.{randn, rand, rand_uniform, index_select, scatter, unsqueeze, gather, mean, log_softmax};
+mount super.tensor.{arange, cat, from_list, randn, rand_uniform, index_select, scatter, unsqueeze, gather, mean, log_softmax};
 mount super.autodiff.{Differentiable, grad, value_and_grad, checkpoint};
 mount super.linalg.{Vector, Matrix};
 mount super.algebra.RealField;
@@ -71,13 +68,8 @@ mount super.tensor.{ReduceOp, UnaryOp, BinaryOp, CompareOp};
 // Module Protocol
 // =============================================================================
 
-// Core module protocol for neural network layers
-//
-
-// All neural network layers implement this protocol to provide
-// a uniform interface for forward pass and parameter access.
+/// A layer whose forward pass can run without a random source or device context.
 public type Module<In, Out> is protocol {
-    // Forward pass: compute output from input
     fn forward(&self, input: In) -> Out;
 
     // Get all parameters (for serialization/inspection)
@@ -88,9 +80,27 @@ public type Module<In, Out> is protocol {
 
     // Count total parameters
     fn num_parameters(&self) -> USize {
-        self.parameters().iter().map(|p| p.numel()).sum()
+        count_tensor_parameters(self.parameters())
     }
 };
+
+/// A layer whose forward pass can sample randomness on the selected device.
+public type StochasticModule<In, Out> is protocol {
+    fn forward(&self, input: In) -> Out using [Random, ComputeDevice];
+    fn parameters(&self) -> List<&DynTensor<Float>>;
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>>;
+    fn num_parameters(&self) -> USize {
+        count_tensor_parameters(self.parameters())
+    }
+};
+
+fn count_tensor_parameters(parameters: List<&DynTensor<Float>>) -> USize {
+    let mut count: USize = 0;
+    for parameter in parameters {
+        count += parameter.numel();
+    }
+    count
+}
 
 // Parameter-carrying module: exposes its `Parameter` records — value
 // AND gradient state together — which is the surface optimizers step
@@ -149,7 +159,7 @@ public type Parameter is {
 
 implement Parameter {
     // Create zero-initialized parameter with given shape
-    public fn new(shape: &[USize]) -> Self {
+    public fn new(shape: &[USize]) -> Self using [ComputeDevice] {
         Parameter {
             data: zeros(shape),
             grad: Maybe.None,
@@ -172,8 +182,9 @@ implement Parameter {
     // Suitable for layers followed by ReLU activation.
     // Variance = 2 / fan_in
     public fn kaiming_uniform(&mut self, fan_in: USize) using [Random, ComputeDevice] {
-        let bound: Float = sqrt(6.0 / fan_in as Float);
-        self.data = rand_uniform(self.data.shape(), -bound, bound);
+        assert(fan_in > 0, "Kaiming initialization requires a positive input fan");
+        let bound = sqrt(6.0 / (fan_in as Float));
+        self.data = rand_uniform<Float>(self.data.shape(), -bound, bound);
     }
 
     // Xavier/Glorot uniform initialization
@@ -182,8 +193,9 @@ implement Parameter {
     // Suitable for layers with linear/tanh activation.
     // Variance = 2 / (fan_in + fan_out)
     public fn xavier_uniform(&mut self, fan_in: USize, fan_out: USize) using [Random, ComputeDevice] {
-        let bound: Float = sqrt(6.0 / (fan_in + fan_out) as Float);
-        self.data = rand_uniform(self.data.shape(), -bound, bound);
+        assert(fan_in > 0 || fan_out > 0, "Xavier initialization requires a positive total fan");
+        let bound = sqrt(6.0 / ((fan_in as Float) + (fan_out as Float)));
+        self.data = rand_uniform<Float>(self.data.shape(), -bound, bound);
     }
 
     // Normal initialization with given standard deviation
@@ -224,6 +236,34 @@ public type Linear is {
     out_features: USize,
 };
 
+fn weight_and_bias_tensors(weight: &Parameter, bias: &Maybe<Parameter>) -> List<&DynTensor<Float>> {
+    match bias.as_ref() {
+        Maybe.Some(extra) => List.from([&weight.data, &extra.data]),
+        Maybe.None => List.of(&weight.data),
+    }
+}
+
+fn weight_and_bias_tensors_mut(weight: &mut Parameter, bias: &mut Maybe<Parameter>) -> List<&mut DynTensor<Float>> {
+    match bias.as_mut() {
+        Maybe.Some(extra) => List.from([&mut weight.data, &mut extra.data]),
+        Maybe.None => List.of(&mut weight.data),
+    }
+}
+
+fn weight_and_bias(weight: &Parameter, bias: &Maybe<Parameter>) -> List<&Parameter> {
+    match bias.as_ref() {
+        Maybe.Some(extra) => List.from([weight, extra]),
+        Maybe.None => List.of(weight),
+    }
+}
+
+fn weight_and_bias_mut(weight: &mut Parameter, bias: &mut Maybe<Parameter>) -> List<&mut Parameter> {
+    match bias.as_mut() {
+        Maybe.Some(extra) => List.from([weight, extra]),
+        Maybe.None => List.of(weight),
+    }
+}
+
 implement Linear {
     // Create linear layer with Kaiming initialization
     public fn new(in_features: USize, out_features: USize, use_bias: Bool) -> Self
@@ -256,37 +296,21 @@ implement Module<DynTensor<Float>, DynTensor<Float>> for Linear {
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
-        let mut params = List.from([&self.weight.data]);
-        if let Maybe.Some(bias) = &self.bias {
-            params.push(&bias.data);
-        }
-        params
+        weight_and_bias_tensors(&self.weight, &self.bias)
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
-        let mut params = List.from([&mut self.weight.data]);
-        if let Maybe.Some(bias) = &mut self.bias {
-            params.push(&mut bias.data);
-        }
-        params
+        weight_and_bias_tensors_mut(&mut self.weight, &mut self.bias)
     }
 }
 
 implement Parameterized for Linear {
     fn params(&self) -> List<&Parameter> {
-        let mut params = List.from([&self.weight]);
-        if let Maybe.Some(bias) = &self.bias {
-            params.push(&bias);
-        }
-        params
+        weight_and_bias(&self.weight, &self.bias)
     }
 
     fn params_mut(&mut self) -> List<&mut Parameter> {
-        let mut params = List.from([&mut self.weight]);
-        if let Maybe.Some(bias) = &mut self.bias {
-            params.push(&mut bias);
-        }
-        params
+        weight_and_bias_mut(&mut self.weight, &mut self.bias)
     }
 }
 
@@ -325,10 +349,13 @@ implement Embedding {
 
     // Set padding index (embedding at this index is zeroed)
     public fn with_padding(mut self, idx: USize) -> Self {
+        assert(idx < self.num_embeddings, "padding index outside embedding table");
+        let mut column: USize = 0;
+        while column < self.embedding_dim {
+            self.weight.data.set(&[idx, column], 0.0);
+            column += 1;
+        }
         self.padding_idx = Maybe.Some(idx);
-        // Zero out padding embedding
-        let zeros_row = zeros(&[1, self.embedding_dim]);
-        scatter(&mut self.weight.data, 0, &DynTensor.from_scalar(idx as USize), &zeros_row);
         self
     }
 }
@@ -340,21 +367,21 @@ implement Module<DynTensor<USize>, DynTensor<Float>> for Embedding {
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
-        List.from([&self.weight.data])
+        List.of(&self.weight.data)
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
-        List.from([&mut self.weight.data])
+        List.of(&mut self.weight.data)
     }
 }
 
 implement Parameterized for Embedding {
     fn params(&self) -> List<&Parameter> {
-        List.from([&self.weight])
+        List.of(&self.weight)
     }
 
     fn params_mut(&mut self) -> List<&mut Parameter> {
-        List.from([&mut self.weight])
+        List.of(&mut self.weight)
     }
 }
 
@@ -437,37 +464,21 @@ implement Module<DynTensor<Float>, DynTensor<Float>> for Conv2d {
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
-        let mut params = List.from([&self.weight.data]);
-        if let Maybe.Some(bias) = &self.bias {
-            params.push(&bias.data);
-        }
-        params
+        weight_and_bias_tensors(&self.weight, &self.bias)
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
-        let mut params = List.from([&mut self.weight.data]);
-        if let Maybe.Some(bias) = &mut self.bias {
-            params.push(&mut bias.data);
-        }
-        params
+        weight_and_bias_tensors_mut(&mut self.weight, &mut self.bias)
     }
 }
 
 implement Parameterized for Conv2d {
     fn params(&self) -> List<&Parameter> {
-        let mut params = List.from([&self.weight]);
-        if let Maybe.Some(bias) = &self.bias {
-            params.push(&bias);
-        }
-        params
+        weight_and_bias(&self.weight, &self.bias)
     }
 
     fn params_mut(&mut self) -> List<&mut Parameter> {
-        let mut params = List.from([&mut self.weight]);
-        if let Maybe.Some(bias) = &mut self.bias {
-            params.push(&mut bias);
-        }
-        params
+        weight_and_bias_mut(&mut self.weight, &mut self.bias)
     }
 }
 
@@ -533,37 +544,21 @@ implement Module<DynTensor<Float>, DynTensor<Float>> for Conv1d {
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
-        let mut params = List.from([&self.weight.data]);
-        if let Maybe.Some(bias) = &self.bias {
-            params.push(&bias.data);
-        }
-        params
+        weight_and_bias_tensors(&self.weight, &self.bias)
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
-        let mut params = List.from([&mut self.weight.data]);
-        if let Maybe.Some(bias) = &mut self.bias {
-            params.push(&mut bias.data);
-        }
-        params
+        weight_and_bias_tensors_mut(&mut self.weight, &mut self.bias)
     }
 }
 
 implement Parameterized for Conv1d {
     fn params(&self) -> List<&Parameter> {
-        let mut params = List.from([&self.weight]);
-        if let Maybe.Some(bias) = &self.bias {
-            params.push(&bias);
-        }
-        params
+        weight_and_bias(&self.weight, &self.bias)
     }
 
     fn params_mut(&mut self) -> List<&mut Parameter> {
-        let mut params = List.from([&mut self.weight]);
-        if let Maybe.Some(bias) = &mut self.bias {
-            params.push(&mut bias);
-        }
-        params
+        weight_and_bias_mut(&mut self.weight, &mut self.bias)
     }
 }
 
@@ -585,11 +580,11 @@ public type LayerNorm is {
 
 implement LayerNorm {
     // Create LayerNorm with ones/zeros initialization
-    public fn new(normalized_shape: &[USize]) -> Self {
+    public fn new(normalized_shape: &[USize]) -> Self using [ComputeDevice] {
         LayerNorm {
             weight: Parameter.from_tensor(ones(normalized_shape)),
             bias: Parameter.from_tensor(zeros(normalized_shape)),
-            normalized_shape: normalized_shape.to_list(),
+            normalized_shape: List.from_slice(normalized_shape),
             eps: 1e-5,
         }
     }
@@ -612,16 +607,16 @@ implement Module<DynTensor<Float>, DynTensor<Float>> for LayerNorm {
             i = i + 1;
         }
 
-        let mean = mean_axes(&input, &reduce_axes);
-        let var = var_axes(&input, &reduce_axes);
+        let mean = mean_axes(&input, reduce_axes.as_slice());
+        let var = var_axes(&input, reduce_axes.as_slice());
 
         // Expand mean and var to broadcast correctly
-        let mean_expanded = expand_dims(&mean, &reduce_axes);
-        let var_expanded = expand_dims(&var, &reduce_axes);
+        let mean_expanded = expand_dims(&mean, reduce_axes.as_slice());
+        let var_expanded = expand_dims(&var, reduce_axes.as_slice());
 
         let x_norm = div(
             &sub(&input, &mean_expanded),
-            &sqrt(&add(&var_expanded, &full_like(&var_expanded, self.eps))),
+            &tensor_sqrt(&add(&var_expanded, &full_like(&var_expanded, self.eps))),
         );
         add(&mul(&x_norm, &self.weight.data), &self.bias.data)
     }
@@ -656,7 +651,7 @@ public type RMSNorm is {
 };
 
 implement RMSNorm {
-    public fn new(dim: USize) -> Self {
+    public fn new(dim: USize) -> Self using [ComputeDevice] {
         RMSNorm {
             weight: Parameter.from_tensor(ones(&[dim])),
             eps: 1e-5,
@@ -669,28 +664,28 @@ implement Module<DynTensor<Float>, DynTensor<Float>> for RMSNorm {
     fn forward(&self, input: DynTensor<Float>) -> DynTensor<Float> {
         let sq = mul(&input, &input);
         let ms = mean_axis(&sq, input.rank() - 1);
-        let rms = sqrt(&add(&ms, &full_like(&ms, self.eps)));
+        let rms = tensor_sqrt(&add(&ms, &full_like(&ms, self.eps)));
         let rms_expanded = unsqueeze(&rms, input.rank() - 1);
         let x_norm = div(&input, &rms_expanded);
         mul(&x_norm, &self.weight.data)
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
-        List.from([&self.weight.data])
+        List.of(&self.weight.data)
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
-        List.from([&mut self.weight.data])
+        List.of(&mut self.weight.data)
     }
 }
 
 implement Parameterized for RMSNorm {
     fn params(&self) -> List<&Parameter> {
-        List.from([&self.weight])
+        List.of(&self.weight)
     }
 
     fn params_mut(&mut self) -> List<&mut Parameter> {
-        List.from([&mut self.weight])
+        List.of(&mut self.weight)
     }
 }
 
@@ -710,7 +705,7 @@ public type BatchNorm is {
 };
 
 implement BatchNorm {
-    public fn new(num_features: USize) -> Self {
+    public fn new(num_features: USize) -> Self using [ComputeDevice] {
         BatchNorm {
             weight: Parameter.from_tensor(ones(&[num_features])),
             bias: Parameter.from_tensor(zeros(&[num_features])),
@@ -735,8 +730,8 @@ implement Module<DynTensor<Float>, DynTensor<Float>> for BatchNorm {
             let reduce_axes: List<USize> = (0..input.rank())
                 .filter(|&i| i != 1)
                 .collect();
-            let mean = mean_axes(&input, &reduce_axes);
-            let var = var_axes(&input, &reduce_axes);
+            let mean = mean_axes(&input, reduce_axes.as_slice());
+            let var = var_axes(&input, reduce_axes.as_slice());
 
             // Update running statistics (detached from gradient)
             // Note: This would be handled via buffer updates in actual implementation
@@ -751,7 +746,7 @@ implement Module<DynTensor<Float>, DynTensor<Float>> for BatchNorm {
 
         let x_norm = div(
             &sub(&input, &mean_expanded),
-            &sqrt(&add(&var_expanded, &full_like(&var_expanded, self.eps))),
+            &tensor_sqrt(&add(&var_expanded, &full_like(&var_expanded, self.eps))),
         );
 
         let weight_expanded = reshape_for_broadcast(&self.weight.data, input.shape(), 1);
@@ -885,7 +880,7 @@ implement Dropout {
     public fn eval(&mut self) { self.training = false; }
 }
 
-implement Module<DynTensor<Float>, DynTensor<Float>> for Dropout {
+implement StochasticModule<DynTensor<Float>, DynTensor<Float>> for Dropout {
     @differentiable
     fn forward(&self, input: DynTensor<Float>) -> DynTensor<Float>
         using [Random, ComputeDevice]
@@ -894,13 +889,7 @@ implement Module<DynTensor<Float>, DynTensor<Float>> for Dropout {
             return input;
         }
 
-        // Generate random mask
-        let mask = tensor_gt(&rand(input.shape()), &full_like(&input, self.p));
-        let scale = 1.0 / (1.0 - self.p);
-
-        // Apply mask and scale
-        let mask_f: DynTensor<Float> = mask.cast();
-        mul(&mul(&input, &mask_f), &full_like(&input, scale))
+        apply_dropout(&input, self.p)
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
@@ -928,14 +917,26 @@ public fn dropout(
     p: Float,
     training: Bool,
 ) -> DynTensor<Float> using [Random, ComputeDevice] {
+    assert(p >= 0.0 && p < 1.0, "dropout probability must be in [0, 1)");
     if !training || p == 0.0 {
         return x.clone();
     }
+    apply_dropout(x, p)
+}
 
-    let mask = tensor_gt(&rand(x.shape()), &full_like(x, p));
-    let scale = 1.0 / (1.0 - p);
-    let mask_f: DynTensor<Float> = mask.cast();
-    mul(&mul(x, &mask_f), &full_like(x, scale))
+fn apply_dropout(x: &DynTensor<Float>, p: Float) -> DynTensor<Float> using [Random, ComputeDevice] {
+    let factors = dropout_factors(x.numel(), p);
+    let mask = from_list(factors.as_slice(), x.shape());
+    mul(x, &mask)
+}
+
+fn dropout_factors(count: USize, p: Float) -> List<Float> using [Random] {
+    let keep_scale = 1.0 / (1.0 - p);
+    let mut factors: List<Float> = List.new();
+    for _ in 0..count {
+        factors.push(if Random.float() < p { 0.0 } else { keep_scale });
+    }
+    factors
 }
 
 // =============================================================================
@@ -981,7 +982,7 @@ implement MultiHeadAttention {
 // Input type for attention: (x, optional_mask)
 public type AttentionInput is (DynTensor<Float>, Maybe<DynTensor<Float>>);
 
-implement Module<AttentionInput, DynTensor<Float>> for MultiHeadAttention {
+implement StochasticModule<AttentionInput, DynTensor<Float>> for MultiHeadAttention {
     @differentiable
     fn forward(&self, input: AttentionInput) -> DynTensor<Float>
         using [Random, ComputeDevice]
@@ -1027,37 +1028,33 @@ implement Module<AttentionInput, DynTensor<Float>> for MultiHeadAttention {
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
-        let mut params = self.q_proj.parameters();
-        params.extend(self.k_proj.parameters());
-        params.extend(self.v_proj.parameters());
-        params.extend(self.out_proj.parameters());
-        params
+        self.q_proj.parameters()
+            .concat(self.k_proj.parameters())
+            .concat(self.v_proj.parameters())
+            .concat(self.out_proj.parameters())
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
-        let mut params = self.q_proj.parameters_mut();
-        params.extend(self.k_proj.parameters_mut());
-        params.extend(self.v_proj.parameters_mut());
-        params.extend(self.out_proj.parameters_mut());
-        params
+        self.q_proj.parameters_mut()
+            .concat(self.k_proj.parameters_mut())
+            .concat(self.v_proj.parameters_mut())
+            .concat(self.out_proj.parameters_mut())
     }
 }
 
 implement Parameterized for MultiHeadAttention {
     fn params(&self) -> List<&Parameter> {
-        let mut params = self.q_proj.params();
-        params.extend(self.k_proj.params());
-        params.extend(self.v_proj.params());
-        params.extend(self.out_proj.params());
-        params
+        self.q_proj.params()
+            .concat(self.k_proj.params())
+            .concat(self.v_proj.params())
+            .concat(self.out_proj.params())
     }
 
     fn params_mut(&mut self) -> List<&mut Parameter> {
-        let mut params = self.q_proj.params_mut();
-        params.extend(self.k_proj.params_mut());
-        params.extend(self.v_proj.params_mut());
-        params.extend(self.out_proj.params_mut());
-        params
+        self.q_proj.params_mut()
+            .concat(self.k_proj.params_mut())
+            .concat(self.v_proj.params_mut())
+            .concat(self.out_proj.params_mut())
     }
 }
 
@@ -1088,7 +1085,7 @@ implement FeedForward {
     public fn eval(&mut self) { self.dropout.eval(); }
 }
 
-implement Module<DynTensor<Float>, DynTensor<Float>> for FeedForward {
+implement StochasticModule<DynTensor<Float>, DynTensor<Float>> for FeedForward {
     @differentiable
     fn forward(&self, x: DynTensor<Float>) -> DynTensor<Float>
         using [Random, ComputeDevice]
@@ -1100,29 +1097,25 @@ implement Module<DynTensor<Float>, DynTensor<Float>> for FeedForward {
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
-        let mut params = self.w1.parameters();
-        params.extend(self.w2.parameters());
-        params
+        self.w1.parameters()
+            .concat(self.w2.parameters())
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
-        let mut params = self.w1.parameters_mut();
-        params.extend(self.w2.parameters_mut());
-        params
+        self.w1.parameters_mut()
+            .concat(self.w2.parameters_mut())
     }
 }
 
 implement Parameterized for FeedForward {
     fn params(&self) -> List<&Parameter> {
-        let mut params = self.w1.params();
-        params.extend(self.w2.params());
-        params
+        self.w1.params()
+            .concat(self.w2.params())
     }
 
     fn params_mut(&mut self) -> List<&mut Parameter> {
-        let mut params = self.w1.params_mut();
-        params.extend(self.w2.params_mut());
-        params
+        self.w1.params_mut()
+            .concat(self.w2.params_mut())
     }
 }
 
@@ -1160,7 +1153,7 @@ implement TransformerBlock {
     }
 }
 
-implement Module<AttentionInput, DynTensor<Float>> for TransformerBlock {
+implement StochasticModule<AttentionInput, DynTensor<Float>> for TransformerBlock {
     @differentiable
     fn forward(&self, input: AttentionInput) -> DynTensor<Float>
         using [Random, ComputeDevice]
@@ -1168,44 +1161,41 @@ implement Module<AttentionInput, DynTensor<Float>> for TransformerBlock {
         let (x, mask) = input;
 
         // Pre-norm attention with residual
-        let h = add(&x, &self.attn.forward((self.ln1.forward(x.clone()), mask)));
+        let attention = AttentionInput(self.ln1.forward(x.clone()), mask);
+        let h: DynTensor<Float> = add(&x, &self.attn.forward(attention));
 
         // Pre-norm FFN with residual
         add(&h, &self.ffn.forward(self.ln2.forward(h.clone())))
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
-        let mut params = self.ln1.parameters();
-        params.extend(self.attn.parameters());
-        params.extend(self.ln2.parameters());
-        params.extend(self.ffn.parameters());
-        params
+        self.ln1.parameters()
+            .concat(self.attn.parameters())
+            .concat(self.ln2.parameters())
+            .concat(self.ffn.parameters())
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
-        let mut params = self.ln1.parameters_mut();
-        params.extend(self.attn.parameters_mut());
-        params.extend(self.ln2.parameters_mut());
-        params.extend(self.ffn.parameters_mut());
-        params
+        self.ln1.parameters_mut()
+            .concat(self.attn.parameters_mut())
+            .concat(self.ln2.parameters_mut())
+            .concat(self.ffn.parameters_mut())
     }
 }
 
 implement Parameterized for TransformerBlock {
     fn params(&self) -> List<&Parameter> {
-        let mut params = self.ln1.params();
-        params.extend(self.attn.params());
-        params.extend(self.ln2.params());
-        params.extend(self.ffn.params());
-        params
+        self.ln1.params()
+            .concat(self.attn.params())
+            .concat(self.ln2.params())
+            .concat(self.ffn.params())
     }
 
     fn params_mut(&mut self) -> List<&mut Parameter> {
-        let mut params = self.ln1.params_mut();
-        params.extend(self.attn.params_mut());
-        params.extend(self.ln2.params_mut());
-        params.extend(self.ffn.params_mut());
-        params
+        self.ln1.params_mut()
+            .concat(self.attn.params_mut())
+            .concat(self.ln2.params_mut())
+            .concat(self.ffn.params_mut())
     }
 }
 
@@ -1214,14 +1204,19 @@ implement Parameterized for TransformerBlock {
 // =============================================================================
 
 // Sinusoidal positional encoding (Attention Is All You Need)
-public fn sinusoidal_encoding(max_len: USize, dim: USize) -> DynTensor<Float> {
-    let mut pe = zeros(&[max_len, dim]);
+public fn sinusoidal_encoding(max_len: USize, dim: USize) -> DynTensor<Float> using [ComputeDevice] {
+    let mut pe: DynTensor<Float> = zeros(&[max_len, dim]);
 
     for pos in 0..max_len {
-        for i in 0..(dim / 2) {
-            let angle = (pos as Float) / pow(10000.0, (2 * i) as Float / dim as Float);
-            @vbc(TENSOR_SET, pe, &[pos as USize, (2 * i) as USize], sin(angle));
-            @vbc(TENSOR_SET, pe, &[pos as USize, (2 * i + 1) as USize], cos(angle));
+        let mut column: USize = 0;
+        while column < dim {
+            let angle = (pos as Float) / pow(10000.0, (column as Float) / (dim as Float));
+            pe.set(&[pos as USize, column], sin(angle));
+            column += 1;
+            if column < dim {
+                pe.set(&[pos as USize, column], cos(angle));
+                column += 1;
+            }
         }
     }
     pe
@@ -1238,12 +1233,14 @@ public type RoPE is {
 };
 
 implement RoPE {
-    public fn new(dim: USize, base: Float) -> Self {
+    public fn new(dim: USize, base: Float) -> Self using [ComputeDevice] {
+        assert(dim > 0 && dim % 2 == 0, "RoPE dimension must be positive and even");
+        assert(base > 0.0, "RoPE base must be positive");
         // Compute inverse frequencies: 1 / (base^(2i/dim))
         let indices = arange(0.0, dim as Float, 2.0);
         let inv_freq = div(
             &ones_like(&indices),
-            &pow(&full_like(&indices, base), &div(&indices, &full_like(&indices, dim as Float))),
+            &tensor_pow(&full_like(&indices, base), &div(&indices, &full_like(&indices, dim as Float))),
         );
         RoPE { dim, base, inv_freq }
     }
@@ -1253,12 +1250,12 @@ implement RoPE {
         // x: [batch, seq, heads, dim]
         // positions: [batch, seq]
 
-        let pos_f: DynTensor<Float> = positions.cast();
+        let pos_f = positions.to_float();
         let freqs = outer(&pos_f, &self.inv_freq);  // [batch, seq, dim/2]
         let freqs = cat(&[&freqs, &freqs], -1);  // [batch, seq, dim]
 
-        let cos_freqs = cos(&freqs).unsqueeze(2);  // [batch, seq, 1, dim]
-        let sin_freqs = sin(&freqs).unsqueeze(2);  // [batch, seq, 1, dim]
+        let cos_freqs = tensor_cos(&freqs).unsqueeze(2);  // [batch, seq, 1, dim]
+        let sin_freqs = tensor_sin(&freqs).unsqueeze(2);  // [batch, seq, 1, dim]
 
         let x_rot = rotate_half(x);
         add(&mul(x, &cos_freqs), &mul(&x_rot, &sin_freqs))
@@ -1313,12 +1310,20 @@ implement SGD {
     }
 }
 
+fn accumulate_moment(previous: Maybe<&DynTensor<Float>>, factor: Float,
+                     increment: DynTensor<Float>) -> DynTensor<Float> {
+    match previous {
+        Maybe.Some(value) => add(&mul(&full_like(value, factor), value), &increment),
+        Maybe.None => increment,
+    }
+}
+
 implement Optimizer for SGD {
     fn step(&mut self, params: &mut List<&mut Parameter>) {
-        let mut i: Int = 0;
-        while i < params.len() {
-            let p = params[i];
-            if let Maybe.Some(grad) = &p.grad.clone() {
+        let mut i: USize = 0;
+        for slot in params {
+            let p: &mut Parameter = &mut **slot;
+            if let Maybe.Some(grad) = p.grad.as_ref() {
                 // Apply weight decay (L2 regularization)
                 let grad = if self.weight_decay > 0.0 {
                     add(grad, &mul(&full_like(grad, self.weight_decay), &p.data))
@@ -1327,20 +1332,18 @@ implement Optimizer for SGD {
                 };
 
                 // Apply momentum
-                let velocity = self.velocities.entry(i).or_insert_with(|| zeros_like(&grad));
-                *velocity = add(&mul(&full_like(velocity, self.momentum), velocity), &grad);
-
-                // Update parameters: p = p - lr * velocity
-                let update = mul(&full_like(velocity, self.lr), velocity);
-                let new_data = sub(&p.data, &update);
-                p.data = new_data;
+                let velocity = accumulate_moment(self.velocities.get(&i), self.momentum, grad);
+                let update = mul(&full_like(&velocity, self.lr), &velocity);
+                p.data = sub(&p.data, &update);
+                self.velocities.insert(i, velocity);
             }
             i = i + 1;
         }
     }
 
     fn zero_grad(&mut self, params: &mut List<&mut Parameter>) {
-        for p in params {
+        for slot in params {
+            let p: &mut Parameter = &mut **slot;
             p.zero_grad();
         }
     }
@@ -1356,7 +1359,8 @@ public type AdamW is {
     beta2: Float,
     eps: Float,
     weight_decay: Float,
-    step_count: USize,
+    beta1_product: Float,
+    beta2_product: Float,
     m: Map<USize, DynTensor<Float>>,  // First moment
     v: Map<USize, DynTensor<Float>>,  // Second moment
 };
@@ -1369,7 +1373,8 @@ implement AdamW {
             beta2: 0.999,
             eps: 1e-8,
             weight_decay,
-            step_count: 0,
+            beta1_product: 1.0,
+            beta2_product: 1.0,
             m: Map.new(),
             v: Map.new(),
         }
@@ -1385,60 +1390,51 @@ implement AdamW {
         self.eps = eps;
         self
     }
+
+    fn update_parameter(&mut self, parameter: &mut Parameter, index: USize,
+                        bias_correction1: Float, bias_correction2: Float) {
+        if let Maybe.Some(grad) = parameter.grad.as_ref() {
+            let first_increment = mul(&full_like(grad, 1.0 - self.beta1), grad);
+            let second_increment = mul(&full_like(grad, 1.0 - self.beta2), &mul(grad, grad));
+            let m = accumulate_moment(self.m.get(&index), self.beta1, first_increment);
+            let v = accumulate_moment(self.v.get(&index), self.beta2, second_increment);
+            let m_hat = div(&m, &full_like(&m, bias_correction1));
+            let v_hat = div(&v, &full_like(&v, bias_correction2));
+
+            // Update: p = p - lr * m_hat / (sqrt(v_hat) + eps)
+            let update = div(&m_hat, &add(&tensor_sqrt(&v_hat), &full_like(&v_hat, self.eps)));
+            let scaled = mul(&full_like(&update, self.lr), &update);
+            // AdamW applies decay to the previous weight independently of the moments.
+            parameter.data = if self.weight_decay > 0.0 {
+                let decay_factor = full_like(&parameter.data, 1.0 - self.lr * self.weight_decay);
+                sub(&mul(&parameter.data, &decay_factor), &scaled)
+            } else {
+                sub(&parameter.data, &scaled)
+            };
+            self.m.insert(index, m);
+            self.v.insert(index, v);
+        }
+    }
 }
 
 implement Optimizer for AdamW {
     fn step(&mut self, params: &mut List<&mut Parameter>) {
-        self.step_count += 1;
-        let t = self.step_count as Float;
+        self.beta1_product *= self.beta1;
+        self.beta2_product *= self.beta2;
+        let bias_correction1 = 1.0 - self.beta1_product;
+        let bias_correction2 = 1.0 - self.beta2_product;
 
-        // Bias correction factors
-        let bias_correction1 = 1.0 - pow(self.beta1, t);
-        let bias_correction2 = 1.0 - pow(self.beta2, t);
-
-        let mut i: Int = 0;
-        while i < params.len() {
-            let p = params[i];
-            if let Maybe.Some(grad) = &p.grad.clone() {
-                // Decoupled weight decay (applied before momentum)
-                if self.weight_decay > 0.0 {
-                    let decay_factor = full_like(&p.data, 1.0 - self.lr * self.weight_decay);
-                    let decayed = mul(&p.data, &decay_factor);
-                    p.data = decayed;
-                }
-
-                // Get or initialize moments
-                let m = self.m.entry(i).or_insert_with(|| zeros_like(grad));
-                let v = self.v.entry(i).or_insert_with(|| zeros_like(grad));
-
-                // Update moments
-                // m = β1 * m + (1 - β1) * g
-                *m = add(
-                    &mul(&full_like(m, self.beta1), m),
-                    &mul(&full_like(grad, 1.0 - self.beta1), grad),
-                );
-                // v = β2 * v + (1 - β2) * g²
-                *v = add(
-                    &mul(&full_like(v, self.beta2), v),
-                    &mul(&full_like(grad, 1.0 - self.beta2), &mul(grad, grad)),
-                );
-
-                // Bias-corrected moments
-                let m_hat = div(m, &full_like(m, bias_correction1));
-                let v_hat = div(v, &full_like(v, bias_correction2));
-
-                // Update: p = p - lr * m_hat / (sqrt(v_hat) + eps)
-                let update = div(&m_hat, &add(&sqrt(&v_hat), &full_like(&v_hat, self.eps)));
-                let scaled = mul(&full_like(&update, self.lr), &update);
-                let new_data = sub(&p.data, &scaled);
-                p.data = new_data;
-            }
+        let mut i: USize = 0;
+        for slot in params {
+            let p: &mut Parameter = &mut **slot;
+            self.update_parameter(p, i, bias_correction1, bias_correction2);
             i = i + 1;
         }
     }
 
     fn zero_grad(&mut self, params: &mut List<&mut Parameter>) {
-        for p in params {
+        for slot in params {
+            let p: &mut Parameter = &mut **slot;
             p.zero_grad();
         }
     }
@@ -1509,53 +1505,35 @@ implement LRScheduler for LinearWarmup {
 
 // Returns the original global norm (before clipping).
 public fn clip_grad_norm(params: &mut List<&mut Parameter>, max_norm: Float) -> Float {
-    // Compute global norm
+    assert(max_norm >= 0.0, "negative gradient norm limit");
     let mut total_norm_sq = 0.0;
-    let len = params.len();
-    let mut idx = 0;
-    while idx < len {
-        let grad_opt = params[idx].grad.clone();
-        match grad_opt {
-            Maybe.Some(grad) => {
-                total_norm_sq = total_norm_sq + sum(&mul(&grad, &grad));
-            }
-            Maybe.None => {}
+    for slot in params.as_slice() {
+        let p: &Parameter = &**slot;
+        if let Maybe.Some(grad) = p.grad.as_ref() {
+            total_norm_sq += sum(&mul(grad, grad));
         }
-        idx = idx + 1;
     }
-    let total_norm: Float = sqrt(total_norm_sq);
-
-    // Scale gradients if norm exceeds max
+    let total_norm = sqrt(total_norm_sq);
     if total_norm > max_norm {
         let scale = max_norm / total_norm;
-        idx = 0;
-        while idx < len {
-            let grad_opt = params[idx].grad.clone();
-            match grad_opt {
-                Maybe.Some(grad) => {
-                    params[idx].grad = Maybe.Some(mul(&grad, &full_like(&grad, scale)));
-                }
-                Maybe.None => {}
+        for slot in params {
+            let p: &mut Parameter = &mut **slot;
+            if let Maybe.Some(grad) = p.grad.as_mut() {
+                *grad = mul(grad, &full_like(grad, scale));
             }
-            idx = idx + 1;
         }
     }
     total_norm
 }
 
-// Clip gradients by value
+// Clip gradients by value.
 public fn clip_grad_value(params: &mut List<&mut Parameter>, clip_value: Float) {
-    let len = params.len();
-    let mut idx = 0;
-    while idx < len {
-        let grad_opt = params[idx].grad.clone();
-        match grad_opt {
-            Maybe.Some(grad) => {
-                params[idx].grad = Maybe.Some(core.math.nn.clamp(&grad, -clip_value, clip_value));
-            }
-            Maybe.None => {}
+    assert(clip_value >= 0.0, "negative gradient value limit");
+    for slot in params {
+        let p: &mut Parameter = &mut **slot;
+        if let Maybe.Some(grad) = p.grad.as_mut() {
+            *grad = tensor_clamp(grad, -clip_value, clip_value);
         }
-        idx = idx + 1;
     }
 }
 
@@ -1571,15 +1549,15 @@ public fn cross_entropy_loss(
     logits: &DynTensor<Float>,
     targets: &DynTensor<USize>,
 ) -> Float {
+    classification_classes(logits, targets);
     let log_probs = log_softmax(logits, -1);
-    let batch_size = logits.shape()[0];
-
-    // Gather log probabilities at target indices
-    let targets_expanded = super.tensor.unsqueeze(targets, -1);
-    let target_log_probs = gather(&log_probs, -1, &targets_expanded);
-
-    // Return negative mean log probability
-    -mean(&target_log_probs)
+    let count = targets.numel();
+    let mut loss: Float = 0.0;
+    for sample in 0..count {
+        let index = sample as USize;
+        loss -= log_probs.get(&[index, targets.class_index(index)]);
+    }
+    loss / (count as Float)
 }
 
 /// Mean cross entropy and its derivative with respect to the logits.
@@ -1630,16 +1608,15 @@ public fn smooth_l1_loss(
     target: &DynTensor<Float>,
     beta: Float,
 ) -> Float {
-    let diff = abs(&sub(pred, target));
-
-    // Use quadratic for small errors, linear for large
-    let quadratic = where_tensor(
-        &tensor_lt(&diff, &full_like(&diff, beta)),
-        &div(&mul(&diff, &diff), &full_like(&diff, 2.0 * beta)),
-        &sub(&diff, &full_like(&diff, beta / 2.0)),
-    );
-
-    mean(&quadratic)
+    assert(beta >= 0.0, "negative smooth L1 width");
+    let difference = sub(pred, target);
+    let diff = tensor_abs(&difference);
+    if beta == 0.0 { return mean(&diff); }
+    let close = tensor_lt(&diff, &full_like(&diff, beta));
+    let quadratic = div(&mul(&diff, &diff), &full_like(&diff, 2.0 * beta));
+    let outside = sub(&diff, &full_like(&diff, beta / 2.0));
+    let loss = where_tensor(&close, &quadratic, &outside);
+    mean(&loss)
 }
 
 // Binary cross-entropy loss
@@ -1648,7 +1625,7 @@ public fn binary_cross_entropy(
     target: &DynTensor<Float>,  // Binary targets in {0, 1}
 ) -> Float {
     let eps = 1e-7;  // For numerical stability
-    let pred_clipped = core.math.nn.clamp(pred, eps, 1.0 - eps);
+    let pred_clipped = tensor_clamp(pred, eps, 1.0 - eps);
 
     let loss = add(
         &mul(target, &log(&pred_clipped)),
@@ -1663,14 +1640,14 @@ public fn binary_cross_entropy_with_logits(
     logits: &DynTensor<Float>,
     target: &DynTensor<Float>,
 ) -> Float {
-    // max(logits, 0) - logits * target + log(1 + exp(-abs(logits)))
+    // max(logits, 0) - logits * target + log(1 + exp(-tensor_abs(logits)))
     let max_val = maximum(logits, &zeros_like(logits));
-    let abs_logits = abs(logits);
+    let abs_logits = tensor_abs(logits);
 
-    let loss = add(
-        &sub(&max_val, &mul(logits, target)),
-        &log(&add(&ones_like(logits), &exp(&neg(&abs_logits)))),
-    );
+    let contribution = sub(&max_val, &mul(logits, target));
+    let negative_abs = neg(&abs_logits);
+    let tail = log(&add(&ones_like(logits), &exp(&negative_abs)));
+    let loss = add(&contribution, &tail);
 
     mean(&loss)
 }
@@ -1689,8 +1666,10 @@ fn transpose_last2(x: &DynTensor<Float>) -> DynTensor<Float> {
 fn mean_axes(x: &DynTensor<Float>, axes: &[USize]) -> DynTensor<Float> {
     let mut result = x.clone();
     // Reduce axes in reverse order to maintain correct indices
-    for &axis in axes.iter().rev() {
-        result = mean_axis(&result, axis);
+    let mut remaining = axes.len();
+    while remaining > 0 {
+        remaining -= 1;
+        result = mean_axis(&result, axes[remaining]);
     }
     result
 }
@@ -1706,8 +1685,8 @@ fn var_axes(x: &DynTensor<Float>, axes: &[USize]) -> DynTensor<Float> {
 // Expand dimensions at given positions
 fn expand_dims(x: &DynTensor<Float>, dims: &[USize]) -> DynTensor<Float> {
     let mut result = x.clone();
-    for &dim in dims.iter() {
-        result = unsqueeze(&result, dim);
+    for dim in dims {
+        result = unsqueeze(&result, *dim);
     }
     result
 }
@@ -1728,7 +1707,7 @@ fn reshape_for_broadcast(x: &DynTensor<Float>, target_shape: &[USize], axis: USi
             shape.push(1 as USize);
         }
     }
-    x.reshape(&shape)
+    x.reshape(shape.as_slice())
 }
 
 // Max along axis
@@ -1752,7 +1731,7 @@ fn slice(x: &DynTensor<Float>, ranges: &[Range<USize>]) -> DynTensor<Float> {
 }
 
 // Clamp values
-fn clamp(x: &DynTensor<Float>, min_val: Float, max_val: Float) -> DynTensor<Float> {
+fn tensor_clamp(x: &DynTensor<Float>, min_val: Float, max_val: Float) -> DynTensor<Float> {
     minimum(&maximum(x, &full_like(x, min_val)), &full_like(x, max_val))
 }
 
@@ -1767,7 +1746,7 @@ fn minimum(a: &DynTensor<Float>, b: &DynTensor<Float>) -> DynTensor<Float> {
 }
 
 // Element-wise absolute value
-fn abs(x: &DynTensor<Float>) -> DynTensor<Float> {
+fn tensor_abs(x: &DynTensor<Float>) -> DynTensor<Float> {
     @vbc(TENSOR_UNOP, x, UnaryOp.Abs)
 }
 
