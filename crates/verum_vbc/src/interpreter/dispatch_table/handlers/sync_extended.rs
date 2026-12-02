@@ -9,10 +9,51 @@ use super::super::super::error::InterpreterResult;
 use super::super::super::state::InterpreterState;
 use super::bytecode_io::read_reg;
 use super::envelope::dispatch_enveloped;
-use crate::instruction::{Opcode, SyncSubOpcode};
 use super::ffi_extended::{futex_park, value_as_addr};
+use crate::instruction::{Opcode, SyncSubOpcode};
 use crate::interpreter::error::InterpreterError;
-use crate::value::Value;
+use crate::interpreter::heap::ProjectionEncoding;
+use crate::value::{Capabilities, Value};
+
+fn futex_word(state: &InterpreterState, operand: Value) -> InterpreterResult<futex_park::Word> {
+    use crate::TypeId;
+    use futex_park::Word;
+
+    let invalid = || InterpreterError::InvalidOperand {
+        message: "futex operand does not designate a live integer word".into(),
+    };
+    if let Some((address, encoding)) = state.heap.projection_storage(operand, Capabilities::READ)? {
+        return match encoding {
+            ProjectionEncoding::Value => Ok(Word::ValueSlot(address.cast())),
+            ProjectionEncoding::Packed(TypeId::I32 | TypeId::U32 | TypeId::I64 | TypeId::U64) => {
+                Ok(Word::Native(address.cast()))
+            }
+            ProjectionEncoding::Native(layout) if layout.contains_integer_word() => {
+                Ok(Word::Native(address.cast()))
+            }
+            _ => Err(invalid()),
+        };
+    }
+    let address = if operand.is_regular_ptr() || operand.is_nil() {
+        operand.as_ptr::<u8>()
+    } else if operand.is_inline_int() || operand.is_boxed_int() {
+        Value::from_exposed_address(operand.as_i64() as u128)
+            .ok_or_else(invalid)?
+            .as_ptr::<u8>()
+    } else {
+        return Err(invalid());
+    };
+    if state.heap.is_exposed_value_field(address as usize) {
+        Ok(Word::ValueSlot(address.cast()))
+    } else {
+        if super::cbgr::bridge_extent_room(state, address as usize)
+            .is_some_and(|room| room < size_of::<i32>())
+        {
+            return Err(invalid());
+        }
+        Ok(Word::Native(address.cast()))
+    }
+}
 
 pub(in super::super) fn handle_sync_extended(
     state: &mut InterpreterState,
@@ -36,9 +77,7 @@ fn sync_extended_body(
             let expected_reg = read_reg(state)?;
             let timeout_reg = read_reg(state)?;
 
-            // MEM-BULK-ADDR-DUAL-1: futex words arrive via as_mut_ptr
-            // (ptr- OR int-tagged) — use the canonical dual extraction.
-            let addr = value_as_addr(state.get_reg(addr_reg)) as *const i32;
+            let word = futex_word(state, state.get_reg(addr_reg))?;
             // BOXED-INT-OPERAND-SWEEP-1: expected/timeout originate in
             // user expressions (`Duration.as_nanos() as UInt64` casts can
             // BOX) — raw .as_i64() read box bits (the TimeSleepNanos
@@ -46,7 +85,7 @@ fn sync_extended_body(
             let expected = state.get_reg(expected_reg).as_integer_compatible() as i32;
             let timeout_ns = state.get_reg(timeout_reg).as_integer_compatible();
 
-            let result = futex_park::wait(addr, expected, timeout_ns);
+            let result = futex_park::wait(word, expected, timeout_ns);
             state.set_reg(dst, Value::from_i64(result));
             Ok(DispatchResult::Continue)
         }
@@ -58,12 +97,11 @@ fn sync_extended_body(
             let addr_reg = read_reg(state)?;
             let count_reg = read_reg(state)?;
 
-            // MEM-BULK-ADDR-DUAL-1: dual int-or-pointer extraction.
-            let addr = value_as_addr(state.get_reg(addr_reg)) as *const i32;
+            let word = futex_word(state, state.get_reg(addr_reg))?;
             // BOXED-INT-OPERAND-SWEEP-1: canonical maybe-boxed reader.
             let count = state.get_reg(count_reg).as_integer_compatible();
 
-            let woken = futex_park::wake(addr, count);
+            let woken = futex_park::wake(word, count);
             state.set_reg(dst, Value::from_i64(woken));
             Ok(DispatchResult::Continue)
         }

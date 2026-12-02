@@ -64,7 +64,9 @@ fn program(named: bool) -> (Interpreter, TypeId) {
         fn first(record: &Record) -> &Int { &record.first }\n\
         fn second(record: &mut Record) -> &mut Int { &mut record.second }\n\
         fn read(field: &Int) -> Int { *field }\n\
-        fn write(field: &mut Int) { *field = 99; }";
+        fn write(field: &mut Int) { *field = 99; }\n\
+        fn park(field: &Int) -> Int { @intrinsic(\"futex_wait\", field as &unsafe Byte, 7, 1000000_u64) }\n\
+        fn wake(field: &Int) -> Int { @intrinsic(\"futex_wake\", field as &unsafe Byte, 1) }";
     let ast = Parser::new(source).parse_module().unwrap();
     let mut module = VbcCodegen::new().compile_module(&ast).unwrap();
     let owner = module
@@ -164,7 +166,7 @@ fn freed_owner_cannot_be_revived_by_a_new_allocation() {
                 .add(1)
                 .write(Value::from_i64(73));
         }
-        for operation in ["read", "write"] {
+        for operation in ["read", "write", "park", "wake"] {
             let error =
                 call(&mut vm, operation, field).expect_err("a retired owner cannot grant access");
             assert!(
@@ -177,6 +179,34 @@ fn freed_owner_cannot_be_revived_by_a_new_allocation() {
             unsafe { replacement.data_ptr().cast::<Value>().add(1).read() }.try_as_i64(),
             Some(73)
         );
+    }
+}
+
+#[test]
+fn parking_a_forwarded_word_reads_its_integer_value() {
+    for named in [false, true] {
+        let (mut vm, owner) = program(named);
+        let object = vm.state.heap.alloc(owner, 2 * size_of::<Value>()).unwrap();
+        let slots = object.data_ptr().cast::<Value>();
+        let boxed = Value::from_i64((1_i64 << 49) + 7);
+        assert!(boxed.is_boxed_int());
+        // SAFETY: the live record owns both initialized Value slots.
+        unsafe {
+            slots.write(Value::from_i64(41));
+            slots.add(1).write(boxed);
+        }
+        let record = Value::from_ptr(object.as_ptr().cast::<u8>());
+        let first = call(&mut vm, "first", record).unwrap();
+        let second = call(&mut vm, "second", record).unwrap();
+        for (field, expected) in [(first, -11), (second, -110)] {
+            assert_eq!(call(&mut vm, "park", field).unwrap().as_i64(), expected);
+            assert_eq!(call(&mut vm, "wake", field).unwrap().as_i64(), 0);
+        }
+        for invalid in [Value::from_bool(true), Value::from_i128((1_i128 << 100) + 7)] {
+            // SAFETY: no waiter remains, and the same record still owns this slot.
+            unsafe { slots.add(1).write(invalid) };
+            assert_eq!(call(&mut vm, "park", second).unwrap().as_i64(), -22);
+        }
     }
 }
 

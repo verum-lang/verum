@@ -2694,8 +2694,9 @@ pub(in super::super) fn memprot_to_win_protect(prot_flags: i32) -> u32 {
 /// Interpreter workers share VBC futexes by the address supplied in the instruction.
 /// This process-wide table contains only registrations that can still receive a wake.
 pub(super) mod futex_park {
+    use crate::value::Value;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
     use std::sync::{Condvar, LazyLock, Mutex};
     use std::time::Duration;
     use verum_common::{List, Map, Shared};
@@ -2736,18 +2737,49 @@ pub(super) mod futex_park {
     static QUEUES: LazyLock<Mutex<Map<usize, WaitQueue>>> =
         LazyLock::new(|| Mutex::new(Map::new()));
 
+    /// A native word and a boxed integer can name the same logical operand
+    /// through different storage representations. The queue key is its live address.
+    #[derive(Clone, Copy)]
+    pub enum Word {
+        Native(*const i32),
+        ValueSlot(*const u64),
+    }
+
+    impl Word {
+        fn address(self) -> usize {
+            match self {
+                Self::Native(address) => address as usize,
+                Self::ValueSlot(address) => address as usize,
+            }
+        }
+
+        fn load(self) -> Option<i32> {
+            match self {
+                Self::Native(address) if !address.is_null() && address.is_aligned() => {
+                    // SAFETY: the raw futex operand designates a live atomic word.
+                    Some(unsafe { &*address.cast::<AtomicI32>() }.load(Ordering::Acquire))
+                }
+                Self::ValueSlot(address) if !address.is_null() && address.is_aligned() => {
+                    // SAFETY: projection_storage validated the owner's live Value slot
+                    // and its read capability. Only the pre-park comparison reads it.
+                    let bits = unsafe { &*address.cast::<AtomicU64>() }.load(Ordering::Acquire);
+                    let value = Value::from_bits(bits);
+                    (value.is_inline_int() || value.is_boxed_int()).then(|| value.as_i64() as i32)
+                }
+                _ => None,
+            }
+        }
+    }
+
     /// Return 0 for a wake, -EAGAIN on mismatch, or -ETIMEDOUT on expiry.
     /// A nonpositive timeout has no deadline in the interpreter ABI.
-    pub fn wait(addr: *const i32, expected: i32, timeout_ns: i64) -> i64 {
-        if addr.is_null() || !addr.is_aligned() {
-            return -22;
-        }
-        let key = addr as usize;
+    pub fn wait(word: Word, expected: i32, timeout_ns: i64) -> i64 {
+        let key = word.address();
         let mut queues = QUEUES.lock().expect("futex queue poisoned");
-        // SAFETY: FutexWait's caller supplies a live, aligned 32-bit atomic word.
         // Wake acquires this same mutex, so it cannot intervene between the
         // expected-value check and publication of the waiter.
-        if unsafe { &*addr.cast::<AtomicI32>() }.load(Ordering::Acquire) != expected {
+        let Some(actual) = word.load() else { return -22 };
+        if actual != expected {
             return -11;
         }
         let waiter = Shared::new(Waiter::default());
@@ -2779,9 +2811,9 @@ pub(super) mod futex_park {
     }
 
     /// Select at most `count` current waiters and return exactly how many were selected.
-    pub fn wake(addr: *const i32, count: i64) -> i64 {
-        let key = addr as usize;
-        if addr.is_null() || count <= 0 {
+    pub fn wake(word: Word, count: i64) -> i64 {
+        let key = word.address();
+        if key == 0 || count <= 0 {
             return 0;
         }
         let mut queues = QUEUES.lock().expect("futex queue poisoned");

@@ -23,6 +23,10 @@ impl NativeScalarLayout {
         usize::from(self.width)
     }
 
+    pub(crate) fn contains_integer_word(self) -> bool {
+        matches!(self.kind, CType::I32 | CType::U32 | CType::I64 | CType::U64)
+    }
+
     pub(crate) fn accepts(self, value: Value) -> bool {
         match self.kind {
             CType::Bool => value.is_bool(),
