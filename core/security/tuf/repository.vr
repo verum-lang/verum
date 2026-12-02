@@ -15,13 +15,11 @@
 //   - `LocalRepository` — reads from a filesystem directory.
 //     Used for offline mirrors, tests, embedded use.
 //
-// **Consistent snapshot mode.** Per TUF spec §6.2, when the Root
-// metadata's `consistent_snapshot=true`, role metadata files are
-// version-prefixed (`<version>.<role>.json`) and target files are
-// hash-prefixed (`<hash>.<targetpath>`). This lets the repository
-// keep all historical metadata visible — clients can fetch arbitrary
-// past versions for audit. This module exposes the URL composition
-// helpers; the client.vr module decides which form to fetch.
+// **Repository filenames.** Requested root versions always use
+// `<version>.root.json`. Timestamp always uses `timestamp.json`.
+// With consistent snapshots, versioned snapshot and targets metadata
+// use `<version>.<role>.json`. A target hash prefixes its basename
+// within the target's directory (TUF spec §6.2).
 //
 // **Bounds.** Each role has its own size cap to prevent endless-data
 // attacks (TUF spec §6.0):
@@ -125,10 +123,10 @@ implement Debug for RepoError {
 
 /// Abstract repository.
 public type TufRepository is protocol {
-    /// Fetch a role's metadata file. When `version` is `Maybe.Some(n)` and
-    /// the repository is in consistent-snapshot mode, the implementor
-    /// SHOULD compose `<n>.<role>.json`. When `version` is `Maybe.None`,
-    /// fetch `<role>.json` (latest, for the timestamp role typically).
+    /// Fetch the requested root version as `<n>.root.json` in either mode.
+    /// Timestamp uses `timestamp.json`. Snapshot and targets roles use a
+    /// requested version prefix when consistent snapshots are enabled.
+    /// With no requested version, fetch `<role>.json`.
     async fn fetch_metadata(
         &self,
         role:    &RoleName,
@@ -235,52 +233,57 @@ async fn http_get<C: HttpClient>(
 }
 
 // =============================================================================
-// URL composition
+// Repository filenames and URL composition
 // =============================================================================
 
-/// Compose the metadata URL.
-///
-///   consistent_snapshot=true,  version=Maybe.Some(N)  → `<base>/N.<role>.json`
-///   consistent_snapshot=true,  version=Maybe.None     → `<base>/<role>.json`
-///   consistent_snapshot=false                   → `<base>/<role>.json`
+fn metadata_filename(role: &RoleName, version: Maybe<Int>, consistent_snapshot: Bool) -> Text {
+    let name = role_name_to_text(role);
+    let numbered = match role {
+        RoleName.Root => true,
+        RoleName.Timestamp => false,
+        _ => consistent_snapshot,
+    };
+    if numbered {
+        if let Maybe.Some(number) = version { return f"{number}.{name}.json"; }
+    }
+    f"{name}.json"
+}
+
+fn target_filename(path: &Text, hash_prefix: Maybe<&Text>, consistent_snapshot: Bool) -> Text {
+    if consistent_snapshot {
+        if let Maybe.Some(hash) = hash_prefix {
+            return match path.rsplit_once("/") {
+                Maybe.Some((directory, basename)) => f"{directory}/{hash}.{basename}",
+                Maybe.None => f"{hash}.{path}",
+            };
+        }
+    }
+    path.clone()
+}
+
+/// Requested root versions always have a numeric prefix. Timestamp uses its plain name.
+/// Other metadata uses a numeric prefix when consistent snapshots are enabled.
 public fn compose_metadata_url(
     base: &Text,
     role: &RoleName,
     version: Maybe<Int>,
     consistent_snapshot: Bool,
 ) -> Text {
-    let role_text = role_name_to_text(role);
-    let prefix = if consistent_snapshot {
-        match version {
-            Maybe.Some(v) => f"{v}.",
-            Maybe.None    => "".to_text(),
-        }
-    } else { "".to_text() };
+    let name = metadata_filename(role, version, consistent_snapshot);
     let separator = if base.ends_with("/") { "".to_text() } else { "/".to_text() };
-    f"{base}{separator}{prefix}{role_text}.json"
+    f"{base}{separator}{name}"
 }
 
-/// Compose the target URL.
-///
-///   consistent_snapshot=true   → `<base>/<dirname>/<hash>.<basename>`
-///   consistent_snapshot=false  → `<base>/<path>`
+/// In a consistent snapshot the hash prefixes the target's basename inside its directory.
 public fn compose_target_url(
     base: &Text,
     path: &Text,
     hash_prefix: Maybe<&Text>,
     consistent_snapshot: Bool,
 ) -> Text {
+    let name = target_filename(path, hash_prefix, consistent_snapshot);
     let separator = if base.ends_with("/") { "".to_text() } else { "/".to_text() };
-    if !consistent_snapshot {
-        return f"{base}{separator}{path}";
-    }
-    match hash_prefix {
-        Maybe.Some(h) => match path.rsplit_once("/") {
-            Maybe.Some((dir, basename)) => f"{base}{separator}{dir}/{h}.{basename}",
-            Maybe.None => f"{base}{separator}{h}.{path}",
-        },
-        Maybe.None => f"{base}{separator}{path}",
-    }
+    f"{base}{separator}{name}"
 }
 
 // =============================================================================
@@ -305,22 +308,14 @@ implement TufRepository for LocalRepository {
         version: Maybe<Int>,
     ) -> Result<List<Byte>, RepoError>
     {
-        let role_text = role_name_to_text(role);
-        let filename = if self.consistent_snapshot {
-            match version {
-                Maybe.Some(v) => f"{v}.{role_text}.json",
-                Maybe.None    => f"{role_text}.json",
-            }
-        } else {
-            f"{role_text}.json"
-        };
+        let filename = metadata_filename(role, version, self.consistent_snapshot);
         let path = self.root.join_str("metadata").join_str(&filename);
         let path_text = path.to_text();
         match read_async(&path_text).await {
             Result.Ok(bytes) => {
                 let limit = max_bytes_for_role(role);
                 if bytes.len() > limit {
-                    Result.Err(TooLarge { role: role_text, size: bytes.len(), limit })
+                    Result.Err(TooLarge { role: role_name_to_text(role), size: bytes.len(), limit })
                 } else {
                     Result.Ok(bytes)
                 }
@@ -338,8 +333,8 @@ implement TufRepository for LocalRepository {
         hash_prefix: Maybe<&Text>,
     ) -> Result<List<Byte>, RepoError>
     {
-        let _ = hash_prefix; // local mode optionally honours, omitted for v0.1
-        let target_path = self.root.join_str("targets").join_str(path);
+        let filename = target_filename(path, hash_prefix, self.consistent_snapshot);
+        let target_path = self.root.join_str("targets").join_str(&filename);
         let path_text = target_path.to_text();
         match read_async(&path_text).await {
             Result.Ok(bytes) => {

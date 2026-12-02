@@ -1,0 +1,130 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: io, tuf, repository
+// @description: Resolve versioned roots, timestamp and hash-prefixed targets against distinguishable real files.
+module tuf_repository_path_peer;
+mount core.io.path.Path;
+mount core.io.fs.{temp_dir, create_dir, remove_dir, remove_file, write_str};
+mount core.time.system_time.now_unix_ns;
+mount core.security.tuf.repository.{LocalRepository, TufRepository, RepoError, local_repository_new, compose_metadata_url, compose_target_url};
+mount core.security.tuf.types.RoleName;
+
+fn prefix() -> Text { "6ee001ffc32da3603b9298bf7efc3bc020bae4d5e4cbba112820adcdbca2e49c".to_text() }
+fn repository(root: &Path, consistent: Bool) -> LocalRepository {
+    local_repository_new(root.clone(), consistent)
+}
+
+async fn check_root_names(root: &Path) -> Int {
+    let repo = repository(root, false);
+    let numbered = repo.fetch_metadata(&RoleName.Root, Maybe.Some(2)).await.unwrap();
+    let plain = repo.fetch_metadata(&RoleName.Root, Maybe.None).await.unwrap();
+    if numbered != "root-two".to_text().into_bytes() { return -1; }
+    if plain != "plain-root".to_text().into_bytes() { return -2; }
+    match repo.fetch_metadata(&RoleName.Root, Maybe.Some(3)).await {
+        Result.Err(RepoError.NotFound { role: RoleName.Root, version: Maybe.Some(3) }) => 1,
+        _ => -3,
+    }
+}
+
+async fn check_other_metadata(root: &Path) -> Int {
+    let plain = repository(root, false);
+    let consistent = repository(root, true);
+    let a = plain.fetch_metadata(&RoleName.Targets, Maybe.Some(2)).await.unwrap();
+    let b = consistent.fetch_metadata(&RoleName.Targets, Maybe.Some(2)).await.unwrap();
+    let c = consistent.fetch_metadata(&RoleName.Timestamp, Maybe.Some(2)).await.unwrap();
+    if a != "plain-targets".to_text().into_bytes() { return -1; }
+    if b != "targets-two".to_text().into_bytes() { return -2; }
+    if c != "clock".to_text().into_bytes() { return -3; }
+    1
+}
+
+async fn check_target_names(root: &Path) -> Int {
+    let plain = repository(root, false);
+    let consistent = repository(root, true);
+    let path = "bin/café".to_text();
+    let hash = prefix();
+    let a = plain.fetch_target(&path, Maybe.Some(&hash)).await.unwrap();
+    let b = consistent.fetch_target(&path, Maybe.Some(&hash)).await.unwrap();
+    let c = consistent.fetch_target(&path, Maybe.None).await.unwrap();
+    if a != "plain-target".to_text().into_bytes() { return -1; }
+    if b != "signed target".to_text().into_bytes() { return -2; }
+    if c != a { return -3; }
+    let absent = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_text();
+    match consistent.fetch_target(&path, Maybe.Some(&absent)).await {
+        Result.Err(RepoError.TargetNotFound(missing)) if missing == path => 1,
+        _ => -4,
+    }
+}
+
+fn check_urls() -> Int {
+    let base = "https://example.test/updates".to_text();
+    if compose_metadata_url(&base, &RoleName.Root, Maybe.Some(2), false) != f"{base}/2.root.json" { return -1; }
+    if compose_metadata_url(&base, &RoleName.Timestamp, Maybe.Some(2), true) != f"{base}/timestamp.json" { return -2; }
+    let hash = prefix();
+    let slash = f"{base}/";
+    if compose_target_url(&slash, &"bin/café".to_text(), Maybe.Some(&hash), true) != f"{base}/bin/{hash}.café" { return -3; }
+    if compose_target_url(&base, &"file".to_text(), Maybe.Some(&hash), true) != f"{base}/{hash}.file" { return -4; }
+    if compose_target_url(&base, &"bin/café".to_text(), Maybe.Some(&hash), false) != f"{base}/bin/café" { return -5; }
+    1
+}
+
+fn fixture_names() -> List<Text> {
+    [
+        "metadata/root.json".to_text(),
+        "metadata/2.root.json".to_text(),
+        "metadata/targets.json".to_text(),
+        "metadata/2.targets.json".to_text(),
+        "metadata/timestamp.json".to_text(),
+        "metadata/2.timestamp.json".to_text(),
+        "targets/bin/café".to_text(),
+        "targets/bin/6ee001ffc32da3603b9298bf7efc3bc020bae4d5e4cbba112820adcdbca2e49c.café".to_text(),
+    ]
+}
+
+fn prepare(root: &Path, names: &List<Text>) -> Bool {
+    for dir in ["metadata".to_text(), "targets".to_text(), "targets/bin".to_text()] {
+        if create_dir(&root.join_str(&dir).as_path()).is_err() { return false; }
+    }
+    let contents: List<Text> = [
+        "plain-root".to_text(),
+        "root-two".to_text(),
+        "plain-targets".to_text(),
+        "targets-two".to_text(),
+        "clock".to_text(),
+        "wrong-clock".to_text(),
+        "plain-target".to_text(),
+        "signed target".to_text(),
+    ];
+    let mut i = 0;
+    while i < names.len() {
+        if write_str(&root.join_str(&names[i]).as_path(), &contents[i]).is_err() { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn clean(root: &Path, names: &List<Text>) -> Bool {
+    for name in names { let _ = remove_file(&root.join_str(name).as_path()); }
+    for dir in ["targets/bin".to_text(), "targets".to_text(), "metadata".to_text()] {
+        let _ = remove_dir(&root.join_str(&dir).as_path());
+    }
+    remove_dir(root).is_ok()
+}
+
+async fn exercise() -> Int {
+    let stamp = now_unix_ns();
+    let name = f"verum-tuf-repository-{stamp}";
+    let root = temp_dir().as_path().join_str(&name).as_path();
+    if create_dir(&root).is_err() { return -1; }
+    let files = fixture_names();
+    let ready = prepare(&root, &files);
+    let mut valid = ready && check_urls() == 1;
+    if valid { valid = check_root_names(&root).await == 1; }
+    if valid { valid = check_other_metadata(&root).await == 1; }
+    if valid { valid = check_target_names(&root).await == 1; }
+    if !clean(&root, &files) { return -2; }
+    if valid { 1 } else { -3 }
+}
+
+async fn main() { assert_eq(exercise().await, 1); }
