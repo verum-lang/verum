@@ -1,0 +1,27 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: collections, heap, ownership
+// @expected-error: E310
+// @expected-error-count: 1
+
+module heap_owned_root_reuse;
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{Eq, Ord, PartialEq};
+mount core.collections.heap.BinaryHeap;
+
+type affine Ticket is { number: Int };
+implement PartialEq for Ticket {
+    fn eq(&self, other: &Ticket) -> Bool { self.number == other.number }
+}
+implement Eq for Ticket {}
+implement Ord for Ticket {
+    fn cmp(&self, other: &Ticket) -> Ordering { self.number.cmp(&other.number) }
+}
+
+fn consume(ticket: Ticket) -> Int { ticket.number }
+fn invalid(mut heap: BinaryHeap<Ticket>) -> Int {
+    let retired = heap.push_pop(Ticket { number: 7 });
+    let value = consume(retired);
+    value + retired.number
+}

@@ -30,10 +30,10 @@
 module core.collections.heap;
 
 mount core.base.ordering.Ordering;
+mount core.intrinsics.memory.{list_storage_read, list_storage_write};
 mount core.base.iterator.{FromIterator, Extend};
 mount core.mem.allocator.AllocError;
 mount super.list.*;
-mount core.intrinsics.memory.{ptr_read, ptr_write};
 
 // =============================================================================
 // BinaryHeap<T>
@@ -168,47 +168,26 @@ implement<T: Ord> BinaryHeap<T> {
         self.data.swap(0, len - 1);
         let res = self.data.pop();
         if !self.data.is_empty() {
-            self.sift_down(0);
+            sift_down(&mut self.data, 0);
         }
         res
     }
 
     // Push && pop in single operation (more efficient than push then pop).
     public fn push_pop(&mut self, value: T) -> T {
-        // Safe-operation push_pop: route through `self.data.get(0)` /
-        // `self.data.set(0, value)` instead of raw ptr_read/ptr_write
-        // on `as_mut_slice().as_mut_ptr()`. The slice's mut pointer
-        // shares the same header-offset drift class as `self.ptr` in
-        // List bodies (see core-tests/collections/list/audit.md §E).
-        // Compare via Maybe<T> shape from get().
-        match self.data.get(0) {
-            Maybe.None => return value,
-            Maybe.Some(top) => {
-                if !(value.cmp(&top) is Ordering.Less) {
-                    return value;
-                }
-                // Replace root via set(); sift down to restore invariant.
-                self.data.set(0, value);
-                self.sift_down(0);
-                return top;
-            }
+        if self.data.is_empty() || !(value.cmp(&self.data[0]) is Ordering.Less) {
+            return value;
         }
+        replace_root(&mut self.data, value)
     }
 
     // Pop && push in single operation (more efficient than pop then push).
     public fn replace(&mut self, value: T) -> Maybe<T> {
-        // Safe-operation replace: see push_pop migration note.
-        match self.data.get(0) {
-            Maybe.None => {
-                self.data.push(value);
-                Maybe.None
-            },
-            Maybe.Some(old) => {
-                self.data.set(0, value);
-                self.sift_down(0);
-                Maybe.Some(old)
-            }
+        if self.data.is_empty() {
+            self.data.push(value);
+            return Maybe.None;
         }
+        Maybe.Some(replace_root(&mut self.data, value))
     }
 
     // Clear all elements.
@@ -388,7 +367,7 @@ implement<T: Ord> BinaryHeap<T> {
             self.data.swap(idx, last);
             self.data.pop();
             // Try sifting down first, then up
-            self.sift_down(idx);
+            sift_down(&mut self.data, idx);
             self.sift_up(idx);
         }
     }
@@ -576,7 +555,7 @@ implement<T: Ord> BinaryHeap<T> {
         // Start from last non-leaf node
         let mut i = (len / 2) - 1;
         while i >= 0 {
-            self.sift_down(i);
+            sift_down(&mut self.data, i);
             i = i - 1;
         }
     }
@@ -599,35 +578,39 @@ implement<T: Ord> BinaryHeap<T> {
             }
         }
     }
+}
 
-    // Move element at idx down to restore heap property.
-    //
+// The caller has checked that the root is initialized. Move the old element
+// out and initialize the same slot before invoking any user comparison.
+fn replace_root<T: Ord>(data: &mut List<T>, value: T) -> T {
+    let old: T = unsafe { list_storage_read(data, 0) };
+    unsafe { list_storage_write(data, 0, value); }
+    sift_down(data, 0);
+    old
+}
 
-    // Each access is guarded by `< len`, so direct indexing is in
-    // bounds without an unwrap.
-    fn sift_down(&mut self, idx: Int) {
-        let len = self.data.len();
-        let mut current = idx;
+fn sift_down<T: Ord>(data: &mut List<T>, idx: Int) {
+    let len = data.len();
+    let mut current = idx;
 
-        loop {
-            let left = 2 * current + 1;
-            let right = 2 * current + 2;
-            let mut largest = current;
+    loop {
+        let left = 2 * current + 1;
+        let right = 2 * current + 2;
+        let mut largest = current;
 
-            if left < len && self.data[left].cmp(&self.data[largest]) is Ordering.Greater {
-                largest = left;
-            }
-            if right < len && self.data[right].cmp(&self.data[largest]) is Ordering.Greater {
-                largest = right;
-            }
-
-            if largest == current {
-                break;
-            }
-
-            self.data.swap(current, largest);
-            current = largest;
+        if left < len && data[left].cmp(&data[largest]) is Ordering.Greater {
+            largest = left;
         }
+        if right < len && data[right].cmp(&data[largest]) is Ordering.Greater {
+            largest = right;
+        }
+
+        if largest == current {
+            break;
+        }
+
+        data.swap(current, largest);
+        current = largest;
     }
 }
 
@@ -657,24 +640,9 @@ implement<T: Ord> PeekMut<T> {
         &self.heap.data[0]
     }
 
-    /// Replace the top element with a new value. Returns the old top
-    /// element and restores the heap invariant in O(log n).
-    ///
-
-    /// The previous implementation used `swap_remove(0) + insert(0, ...)`,
-    /// which is O(n) because `insert` shifts the entire backing array.
-    /// The current implementation overwrites the root in place using
-    /// the same `ptr_read`/`ptr_write` pattern that `BinaryHeap.push_pop`
-    /// uses, then sifts down once.
+    /// Move the old top out, install the new value and restore heap order in O(log n).
     public fn replace(self, new_value: T) -> T {
-        let old = unsafe {
-            let ptr = self.heap.data.as_mut_slice().as_mut_ptr();
-            let old = ptr_read(ptr);
-            ptr_write(ptr, new_value);
-            old
-        };
-        self.heap.sift_down(0);
-        old
+        replace_root(&mut self.heap.data, new_value)
     }
 
     /// Pop the top element. Equivalent to `heap.pop()` but through the guard.
