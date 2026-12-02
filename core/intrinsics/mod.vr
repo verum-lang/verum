@@ -155,7 +155,6 @@ public mount .runtime.async_ops.{
     RawRecoveryContextOpaque,
     RawCircuitBreakerOpaque,
     RawIODriverHandle,
-    RawSharedRegistryOpaque,
     RawMiddlewareChainOpaque,
     RawSingleThreadExecutorOpaque,
     spawn_with_env,
@@ -172,7 +171,6 @@ public mount .runtime.async_ops.{
     exec_with_recovery,
     global_allocator,
     default_io_driver,
-    shared_registry_global,
     middleware_chain_empty,
     single_thread_block_on,
 };

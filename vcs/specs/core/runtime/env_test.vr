@@ -27,7 +27,6 @@ mount core.runtime.env.{
     RecoveryContext,
     ConcurrencyContext,
     ExecutionEnv,
-    SharedRegistry,
     MiddlewareChain,
     TaskLocalStorage,
     DeferHandler,

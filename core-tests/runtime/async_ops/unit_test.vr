@@ -5,14 +5,14 @@
 // `core/runtime/async_ops.vr` (136 LOC) — opaque-handle ADTs +
 // AsyncRecoveryError + intrinsic forward-declarations for the async-runtime
 // surface (spawn / executor / future / supervisor / recovery / allocator
-// / IO driver / shared registry / middleware chain / single-thread
+// / IO driver / middleware chain / single-thread
 // executor / sleep_*).
 //
 // Strategy: this folder pins the **data-only subset** —
-//   * the 13 opaque-handle newtypes (JoinHandleOpaque, RuntimeExecutorHandle,
+//   * the 12 opaque-handle newtypes (JoinHandleOpaque, RuntimeExecutorHandle,
 //     FutureHandle, SupervisorHandleOpaque, ChildSpecOpaque,
 //     ExecutionEnvOpaque, RecoveryContextOpaque, CircuitBreakerOpaque,
-//     AllocHandle, IODriverHandle, SharedRegistryOpaque,
+//     AllocHandle, IODriverHandle,
 //     MiddlewareChainOpaque, SingleThreadExecutorOpaque)
 //   * the AsyncRecoveryError record + Display + Debug + Eq impls
 //
@@ -25,7 +25,7 @@
 mount core.runtime.async_ops.{
     JoinHandleOpaque, RuntimeExecutorHandle, FutureHandle, SupervisorHandleOpaque,
     ChildSpecOpaque, ExecutionEnvOpaque, RecoveryContextOpaque,
-    CircuitBreakerOpaque, AllocHandle, IODriverHandle, SharedRegistryOpaque,
+    CircuitBreakerOpaque, AllocHandle, IODriverHandle,
     MiddlewareChainOpaque, SingleThreadExecutorOpaque,
     AsyncRecoveryError,
 };
@@ -105,13 +105,6 @@ fn test_io_driver_handle_construction() {
 }
 
 @test
-fn test_shared_registry_opaque_construction() {
-    let h: SharedRegistryOpaque = SharedRegistryOpaque(3);
-    let _ = h;
-    assert(true);
-}
-
-@test
 fn test_middleware_chain_opaque_construction() {
     let h: MiddlewareChainOpaque = MiddlewareChainOpaque(0);
     let _ = h;
@@ -126,7 +119,7 @@ fn test_single_thread_executor_opaque_construction() {
 }
 
 // =============================================================================
-// Section 2: 13-way distinctness — opaque newtypes don't accidentally alias
+// Section 2: 12-way distinctness — opaque newtypes don't accidentally alias
 // =============================================================================
 //
 // Pin that each opaque type is its OWN type — the type system rejects
@@ -134,7 +127,7 @@ fn test_single_thread_executor_opaque_construction() {
 // keeps `spawn_with_env(env: ExecutionEnvOpaque, ...)` from silently
 // accepting an `AllocHandle`.
 //
-// The test compiles only if all 13 types are distinct.  Type confusion
+// The test compiles only if all 12 types are distinct.  Type confusion
 // here would surface as a compile error (caught at first build), so
 // runtime checks are unnecessary.
 //
@@ -154,12 +147,11 @@ fn test_opaque_handles_are_distinct_types() {
     let h: CircuitBreakerOpaque = CircuitBreakerOpaque(1);
     let i: AllocHandle = AllocHandle(1);
     let j: IODriverHandle = IODriverHandle(1);
-    let k: SharedRegistryOpaque = SharedRegistryOpaque(1);
     let l: MiddlewareChainOpaque = MiddlewareChainOpaque(1);
     let m: SingleThreadExecutorOpaque = SingleThreadExecutorOpaque(1);
     let _ = a; let _ = b; let _ = c; let _ = d;
     let _ = e; let _ = f; let _ = g; let _ = h;
-    let _ = i; let _ = j; let _ = k; let _ = l;
+    let _ = i; let _ = j; let _ = l;
     let _ = m;
     assert(true);
 }

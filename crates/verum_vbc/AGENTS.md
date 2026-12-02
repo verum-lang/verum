@@ -86,7 +86,7 @@ mentions of "LibraryCall gap" in older docs / comments refer to a
 14-intrinsic backlog (saturating_add_i128, sqrt_f64, abort,
 cbgr_advance_epoch, num_cpus, tier_promote, get_tier,
 future_poll_sync, supervisor_set_parent, exec_with_recovery,
-shared_registry_global, middleware_chain_empty, plus parents) that
+middleware_chain_empty, plus parents) that
 was migrated to typed dispatch ahead of #168 close-out.
 
 ## Value Representation

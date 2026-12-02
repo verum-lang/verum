@@ -46,9 +46,6 @@ public type AllocHandle is (Int);
 /// Opaque handle for IO driver.
 public type IODriverHandle is (Int);
 
-/// Opaque handle for shared registry.
-public type SharedRegistryOpaque is (Int);
-
 /// Opaque handle for middleware chain.
 public type MiddlewareChainOpaque is (Int);
 
@@ -134,10 +131,6 @@ public fn global_allocator() -> AllocHandle;
 /// Get the default IO driver.
 @intrinsic("default_io_driver")
 public fn default_io_driver() -> IODriverHandle;
-
-/// Get the global shared registry.
-@intrinsic("shared_registry_global")
-public fn shared_registry_global() -> SharedRegistryOpaque;
 
 /// Create an empty middleware chain.
 @intrinsic("middleware_chain_empty")

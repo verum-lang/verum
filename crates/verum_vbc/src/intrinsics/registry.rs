@@ -7036,17 +7036,6 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         doc: "Get default I/O driver (alias for default_io_driver)",
     },
     Intrinsic {
-        name: "shared_registry_global",
-        category: IntrinsicCategory::Context,
-        hints: &[],
-        param_count: 0,
-        return_count: 1,
-        // Tier 0 interpreter: use TLS to get registry (same pattern as other registry intrinsics)
-        strategy: CodegenStrategy::DirectOpcode(Opcode::TlsGet),
-        mlir_op: Some("verum.registry.shared"),
-        doc: "Get global shared registry",
-    },
-    Intrinsic {
         name: "middleware_chain_empty",
         category: IntrinsicCategory::Context,
         hints: &[],

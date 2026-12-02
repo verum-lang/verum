@@ -13,12 +13,13 @@
 
 mount core.runtime.async_ops.{
     default_executor, global_allocator, default_io_driver,
-    shared_registry_global, middleware_chain_empty,
+    middleware_chain_empty,
     async_sleep_ms,
     RuntimeExecutorHandle, AllocHandle, IODriverHandle,
-    SharedRegistryOpaque, MiddlewareChainOpaque,
+    MiddlewareChainOpaque,
 };
 mount sys.{monotonic_nanos};
+mount core.base.memory.Shared;
 
 // =============================================================================
 // Section 1: global-handle getters — callable, typed, stable
@@ -46,10 +47,14 @@ fn test_default_io_driver_callable() {
 }
 
 @test
-fn test_shared_registry_global_callable() {
-    let r: SharedRegistryOpaque = shared_registry_global();
-    let _ = r;
-    assert(true);
+fn test_shared_ownership_counts_follow_the_allocation() {
+    let owner = Shared.new(41);
+    assert_eq(owner.strong_count(), 1);
+    {
+        let additional = owner.clone();
+        assert_eq(additional.strong_count(), 2);
+    }
+    assert_eq(owner.strong_count(), 1);
 }
 
 @test

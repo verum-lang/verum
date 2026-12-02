@@ -9,7 +9,7 @@ Tests: 26 unit tests covering pure-data subset: ExecutionTier
 .requires_generation + .requires_epoch + EnvIsolationLevel
 3-variant + CpuAffinity 3-variant + EnvTaskId record + .main.
 
-Stateful surfaces (MemoryContext, GenTracker, SharedRegistry,
+Stateful surfaces (MemoryContext, GenTracker,
 ConcurrencyContext, RecoveryContext) are intrinsic-backed and
 gated by VBC runtime support — covered at vcs/specs/L2-standard/
 runtime/.
@@ -51,11 +51,6 @@ variant name via debug-only print.
 `fork()` resets gen_tracker and marks send_boundary = true.
 Requires non-static MemoryContext ctor that doesn't depend on
 allocator pointer; gated by `core.mem.alloc` interp support.
-
-### §3.4 SharedRegistry.global() singleton test
-
-Returns &Self; assert pointer-equal on repeated calls. Gated by
-intrinsic backing for the global ptr.
 
 ## Action items landed in this branch
 

@@ -32,7 +32,6 @@ mount core.intrinsics.runtime.async_ops.{
     RawCircuitBreakerOpaque,
     AllocHandle,
     RawIODriverHandle,
-    RawSharedRegistryOpaque,
     RawMiddlewareChainOpaque,
     RawSingleThreadExecutorOpaque,
     RecoveryError,
@@ -138,11 +137,6 @@ fn test_alloc_handle_type_exists() {
 @test
 fn test_io_driver_handle_type_exists() {
     let _: RawIODriverHandle;
-}
-
-@test
-fn test_shared_registry_opaque_type_exists() {
-    let _: RawSharedRegistryOpaque;
 }
 
 @test

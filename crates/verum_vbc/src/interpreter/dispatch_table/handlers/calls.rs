@@ -2127,10 +2127,6 @@ fn try_dispatch_intrinsic_named(
             // No-op: supervisor hierarchy not available
             Ok(Some(Value::unit()))
         }
-        "verum_shared_registry_global" | "shared_registry_global" => {
-            // Return nil: no shared registry in interpreter
-            Ok(Some(Value::nil()))
-        }
         "verum_middleware_chain_empty" | "middleware_chain_empty" => {
             // Return unit as empty chain
             Ok(Some(Value::unit()))

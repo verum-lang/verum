@@ -57,9 +57,6 @@ public type RawAllocHandle is (*const Byte);
 /// Opaque handle for I/O driver
 public type RawIODriverHandle is (*const Byte);
 
-/// Opaque handle for shared registry
-public type RawSharedRegistryOpaque is (*const Byte);
-
 /// Opaque handle for middleware chain
 public type RawMiddlewareChainOpaque is (*const Byte);
 
@@ -228,10 +225,6 @@ public fn global_allocator() -> RawAllocHandle;
 /// Requires: I/O runtime
 @intrinsic("default_io_driver")
 public fn default_io_driver() -> RawIODriverHandle;
-
-/// Get global shared registry.
-@intrinsic("shared_registry_global")
-public fn shared_registry_global() -> RawSharedRegistryOpaque;
 
 /// Create empty middleware chain.
 @intrinsic("middleware_chain_empty")
