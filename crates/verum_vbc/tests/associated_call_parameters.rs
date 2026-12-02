@@ -166,3 +166,94 @@ fn a_closed_assignment_requires_the_receiver_in_its_declaring_scope() {
         );
     }
 }
+
+#[test]
+fn omitted_associated_assignments_use_the_selected_protocols_own_default() {
+    use verum_vbc::associated_types::resolve_projection;
+    use verum_vbc::types::{ProtocolApplication, ProtocolId, TypeId, TypeRef};
+
+    let api = Parser::new(r#"
+        module fixture.api;
+        public type Message is { public n: Int };
+        public type Family is protocol { type Part = Message; };
+        public type Required is protocol { type Part; };
+        public type Eligible is protocol {};
+    "#).parse_module().unwrap();
+    let shapes = Parser::new(r#"
+        module fixture.shapes;
+        mount fixture.api.{Family, Required, Eligible};
+        type Message is { flag: Bool };
+        type First is { n: Int };
+        type Changed is { n: Int };
+        type Plain is { n: Int };
+        type Carrier<T> is { value: T };
+        type Conditional<T> is { value: T };
+        type Rival is protocol { type Part = Bool; };
+        implement Family for First {}
+        implement Rival for First {}
+        implement Required for First {}
+        implement Eligible for First {}
+        implement Family for Changed { type Part = Message; }
+        implement Family for Carrier<Int> {}
+        implement Family for Carrier<Bool> { type Part = Bool; }
+        implement<T: Eligible> Family for Conditional<T> {}
+    "#).parse_module().unwrap();
+    let units = [("fixture.shapes", &shapes), ("fixture.api", &api)];
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("fixture.shapes"));
+    compiler.initialize();
+    compiler.collect_owned_unit_declarations(&units).unwrap();
+    compiler.resolve_pending_imports();
+    compiler.compile_owned_unit_items(&units, ItemFailurePolicy::Strict).unwrap();
+    let source = compiler.finalize_module().unwrap();
+    let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+
+    for mut module in [source, wire] {
+        let id = |origin: &str, name: &str| {
+            module.types.iter().find(|ty| {
+                module.get_string(ty.name).and_then(|n| n.rsplit('.').next()) == Some(name)
+                    && ty.origin_module.and_then(|m| module.get_string(m)) == Some(origin)
+            }).unwrap().id
+        };
+        let family = ProtocolApplication { protocol: ProtocolId(id("fixture.api", "Family").0), args: vec![] };
+        let required = ProtocolApplication { protocol: ProtocolId(id("fixture.api", "Required").0), args: vec![] };
+        let canonical = TypeRef::Concrete(id("fixture.api", "Message"));
+        let local = |name| TypeRef::Concrete(id("fixture.shapes", name));
+        let first = local("First");
+        let changed = local("Changed");
+        let plain = local("Plain");
+        let boolean = TypeRef::Concrete(TypeId::BOOL);
+        let carrier = id("fixture.shapes", "Carrier");
+        let conditional = id("fixture.shapes", "Conditional");
+        let cases = [
+            (first.clone(), Some(canonical.clone())),
+            (changed.clone(), Some(local("Message"))),
+            (plain.clone(), None),
+            (TypeRef::instantiated(carrier, [TypeRef::Concrete(TypeId::I64)]), Some(canonical.clone())),
+            (TypeRef::instantiated(carrier, [boolean.clone()]), Some(boolean)),
+            (TypeRef::instantiated(conditional, [first.clone()]), Some(canonical)),
+            (TypeRef::instantiated(conditional, [plain]), None),
+        ];
+        for (receiver, expected) in cases {
+            assert_eq!(resolve_projection(&module, &receiver, Some(&family), "Part", &[]).unwrap(),
+                expected, "receiver {receiver:?}");
+        }
+        assert_eq!(resolve_projection(&module, &first, None, "Part", &[]).unwrap(), None);
+        assert_eq!(resolve_projection(&module, &first, Some(&required), "Part", &[]).unwrap(), None);
+
+        // A missing compact equation does not erase the explicit override from source.
+        let owner = module.types.iter_mut().find(|ty| Some(ty.id) == changed.base_type_id()).unwrap();
+        owner.protocols.iter_mut().find(|row| row.protocol == family.protocol).unwrap().associated_types.clear();
+        assert_eq!(resolve_projection(&module, &changed, Some(&family), "Part", &[]).unwrap(), None);
+
+        let part = module.intern_string("Part");
+        let owner = module.types.iter_mut().find(|ty| ty.id == carrier).unwrap();
+        let inherited = owner.protocols.iter_mut().find(|row| {
+            let source = row.source_implementation.as_ref().unwrap().declaration().unwrap();
+            let verum_ast::decl::ImplKind::Protocol { for_type, .. } = source.kind else { return false; };
+            verum_ast::pretty::format_type(&for_type) == "Carrier<Int>"
+        }).unwrap();
+        inherited.associated_types.push((part, TypeRef::Concrete(TypeId::BOOL)));
+        let specialized = TypeRef::instantiated(carrier, [TypeRef::Concrete(TypeId::I64)]);
+        assert_eq!(resolve_projection(&module, &specialized, Some(&family), "Part", &[]).unwrap(), None);
+    }
+}

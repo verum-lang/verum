@@ -40,7 +40,6 @@ implement Handler for Second {
     }
 }
 implement Handler for Slow {
-    type Error = WeftError;
     async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
         Result.Err(WeftError.Timeout)
     }

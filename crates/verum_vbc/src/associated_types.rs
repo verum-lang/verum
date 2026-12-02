@@ -29,7 +29,7 @@ impl DeclarationLookup for VbcModule {
     fn implementation<'a>(&'a self, owner: TypeId, row: usize, _source: &'a AssociatedImplementationSource)
         -> Result<Cow<'a, ImplDecl>, Text>
     {
-        self.closed_implementation_declaration(owner, row).map(Cow::Borrowed)
+        self.implementation_declaration(owner, row).map(Cow::Borrowed)
     }
     fn closed_nominal(&self, owner: &str, path: &str) -> Option<TypeId> {
         let declared = |qualified: &str| self.qualified_declaration_id(qualified);
@@ -110,25 +110,20 @@ fn nominal_subject<'a, 'b>(
     Ok(Some((owner, args)))
 }
 
-/// Resolve a written requirement against the actual argument and its retained
-/// implementation head. A short spelling only identifies a declaration in
-/// the same lexical module. Imported aliases need independent binding evidence.
+/// Resolve the written requirement in its declaring module, then check the
+/// actual argument's implementation of that exact protocol.
 fn required_protocol(
     declarations: &impl DeclarationLookup, argument: &TypeRef, lexical: &str, path: &str,
     depth: usize, remaining: &mut usize,
 ) -> VbcResult<Option<ProtocolId>> {
     spend(depth, remaining)?;
     let Some((owner, arguments)) = nominal_subject(declarations, argument)? else { return Ok(None); };
+    let Some(required) = declarations.closed_nominal(lexical, path) else { return Ok(None); };
     let mut selected = None;
     for row in &owner.protocols {
         spend(depth, remaining)?;
+        if row.protocol.0 != required.0 { continue; }
         let Some(protocol) = declarations.descriptor(TypeId(row.protocol.0)) else { return Ok(None); };
-        let Some(name) = declarations.spelling(protocol.name) else { return Ok(None); };
-        let Some(origin) = protocol.origin_module.and_then(|id| declarations.spelling(id)) else { return Ok(None); };
-        let canonical = crate::module::qualify_module_name(origin, name);
-        let matches = if path.contains('.') { canonical == path }
-            else { origin == lexical && canonical == crate::module::qualify_module_name(lexical, path) };
-        if !matches { continue; }
         if !protocol.type_params.is_empty() || declared_members(protocol).is_none() { return Ok(None); }
         let Some(source) = &row.source_implementation else { return Ok(None); };
         if let Some((id, previous)) = selected {
@@ -243,6 +238,7 @@ fn qualify_equation(
 /// Both the receiver and the member are read in this implementation's lexical scope.
 enum ClosedMember {
     DifferentReceiver,
+    Inherited,
     Value(TypeRef),
 }
 
@@ -318,9 +314,56 @@ fn closed_member(
         ImplItemKind::Type { name, type_params, ty } if name.as_str() == member => Some((type_params, ty)),
         _ => None,
     });
-    let Some((parameters, ty)) = rows.next() else { return Ok(None); };
+    let Some((parameters, ty)) = rows.next() else { return Ok(Some(ClosedMember::Inherited)); };
     if !parameters.is_empty() || rows.next().is_some() { return Ok(None); }
     Ok(closed_source_type(declarations, owner, ty, Some(actual), depth + 1, remaining)?.map(ClosedMember::Value))
+}
+
+/// A default is written in the protocol's module, even when the implementation
+/// imports a different type with the same name. An unsupported member stays open.
+fn declared_default(
+    declarations: &impl DeclarationLookup, protocol: &TypeDescriptor, actual: &TypeRef,
+    member: &str, depth: usize, remaining: &mut usize,
+) -> VbcResult<Option<TypeRef>> {
+    use verum_ast::decl::ProtocolItemKind;
+    let Some(source) = &protocol.source_declaration else { return Ok(None); };
+    if !source.generics.is_empty() || !source.value_params.is_empty() { return Ok(None); }
+    let body = match &source.body {
+        verum_ast::TypeDeclBody::Protocol(body) | verum_ast::TypeDeclBody::Coinductive(body) => body,
+        _ => return Ok(None),
+    };
+    let mut matching = body.items.iter().filter_map(|item| match &item.kind {
+        ProtocolItemKind::Type { name, type_params, where_clause, default_type, .. }
+            if name.as_str() == member => Some((type_params, where_clause, default_type)),
+        _ => None,
+    });
+    let Some((parameters, where_clause, Some(target))) = matching.next() else { return Ok(None); };
+    if matching.next().is_some() || !parameters.is_empty() || where_clause.is_some() {
+        return Ok(None);
+    }
+    let Some(origin) = protocol.origin_module.and_then(|id| declarations.spelling(id)) else { return Ok(None); };
+    closed_source_type(declarations, origin, target, Some(actual), depth + 1, remaining)
+}
+
+/// The compact equation table can omit an unrepresentable explicit assignment.
+/// Only an actual, applicable implementation with no such assignment inherits.
+fn inherits_uniform_member(
+    declarations: &impl DeclarationLookup, implementation: &ImplDecl, lexical: &str,
+    protocol: ProtocolId, owner: TypeId, member: &str,
+) -> bool {
+    use verum_ast::decl::{ImplItemKind, ImplKind};
+    use verum_ast::ty::TypeKind;
+    let ImplKind::Protocol { protocol: written, for_type, .. } = &implementation.kind else { return false; };
+    let head = match &for_type.kind {
+        TypeKind::Generic { base, .. } => &base.kind,
+        kind => kind,
+    };
+    let TypeKind::Path(receiver) = head else { return false; };
+    declarations.closed_nominal(lexical, &written.to_string().replace("::", ".")) == Some(TypeId(protocol.0))
+        && declarations.closed_nominal(lexical, &receiver.to_string().replace("::", ".")) == Some(owner)
+        && !implementation.items.iter().any(|item| {
+            matches!(&item.kind, ImplItemKind::Type { name, .. } if name.as_str() == member)
+        })
 }
 
 fn projection_in(
@@ -334,7 +377,7 @@ fn projection_in(
     if !arguments.is_empty() { return Ok(None); }
     let Some((owner, arguments)) = nominal_subject(declarations, base)? else { return Ok(None); };
     if qualifier.is_some_and(|application| !application.args.is_empty()) { return Ok(None); }
-    let mut selected: Option<(&crate::types::ProtocolImpl, Option<TypeRef>)> = None;
+    let mut selected: Option<(usize, &crate::types::ProtocolImpl, Option<TypeRef>)> = None;
     for (index, row) in owner.protocols.iter().enumerate() {
         if qualifier.is_some_and(|application| application.protocol != row.protocol) { continue; }
         let Some(protocol) = declarations.descriptor(TypeId(row.protocol.0)) else { return Ok(None); };
@@ -348,24 +391,45 @@ fn projection_in(
                 .map_err(|why| VbcError::AssociatedType(why.to_string()))?;
             match closed_member(declarations, source.origin_module(), &implementation, row.protocol, base, assoc, depth + 1, remaining)? {
                 Some(ClosedMember::DifferentReceiver) => continue,
+                Some(ClosedMember::Inherited) => {
+                    if row.associated_types.iter().any(|(name, _)| declarations.spelling(*name) == Some(assoc)) {
+                        return Ok(None);
+                    }
+                    let Some(ty) = declared_default(declarations, protocol, base, assoc, depth + 1, remaining)?
+                        else { return Ok(None); };
+                    Some(ty)
+                }
                 Some(ClosedMember::Value(ty)) => Some(ty),
                 None => return Ok(None),
             }
         } else { None };
-        if let Some((previous, equation)) = &selected {
+        if let Some((_, previous, equation)) = &selected {
             if row.protocol != previous.protocol || row.source_implementation != previous.source_implementation
                 || row.associated_types != previous.associated_types || equation != &closed
             { return Ok(None); }
         } else {
-            selected = Some((row, closed));
+            selected = Some((index, row, closed));
         }
     }
-    let Some((row, closed)) = selected else { return Ok(None); };
+    let Some((index, row, closed)) = selected else { return Ok(None); };
     if closed.is_some() { return Ok(closed); }
-    let mut equations = row.associated_types.iter().filter(|(name, _)| declarations.spelling(*name) == Some(assoc));
-    let Some((_, body)) = equations.next() else { return Ok(None); };
-    if equations.next().is_some() { return Ok(None); }
     let Some(source) = &row.source_implementation else { return Ok(None); };
+    let mut equations = row.associated_types.iter().filter(|(name, _)| declarations.spelling(*name) == Some(assoc));
+    let Some((_, body)) = equations.next() else {
+        let Some(protocol) = declarations.descriptor(TypeId(row.protocol.0)) else { return Ok(None); };
+        let Some(default) = declared_default(declarations, protocol, base, assoc, depth + 1, remaining)?
+            else { return Ok(None); };
+        let Some(required) = source.uniform_requirements() else { return Ok(None); };
+        let implementation = declarations.implementation(owner.id, index, source)
+            .map_err(|why| VbcError::AssociatedType(why.to_string()))?;
+        if !inherits_uniform_member(declarations, &implementation, source.origin_module(), row.protocol, owner.id, assoc)
+            || bound_evidence(declarations, source, required, arguments, depth + 1, remaining)?.is_none()
+        {
+            return Ok(None);
+        }
+        return Ok(Some(default));
+    };
+    if equations.next().is_some() { return Ok(None); }
     let substitution = TypeSubstitution::new(&owner.type_params, arguments);
     if source.has_unconditional_member(assoc) {
         return Ok(Some(substitution.apply(body)?));
