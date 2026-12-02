@@ -453,7 +453,7 @@ impl TypeChecker {
         })
     }
 
-    fn protocol_default_source(
+    pub(super) fn protocol_default_source(
         &self, protocol: &crate::protocol::Protocol, name: &Text,
     ) -> Option<(Text, SourceFunction, verum_ast::FunctionDecl)> {
         let (owner, declared_name) = protocol.name.rsplit_once('.')?;

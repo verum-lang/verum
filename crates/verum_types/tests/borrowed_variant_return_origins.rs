@@ -64,6 +64,77 @@ fn method(empty: &str) -> Text {
     .into()
 }
 
+const CURSOR_PROTOCOL: &str = "
+    public type MaybeItem<T> is Absent | Present(T);
+    public type Cursor is protocol {
+        type Item;
+        fn poll(&mut self) -> MaybeItem<Self.Item>;
+        fn finish(mut self) -> MaybeItem<Self.Item> { self.poll() }
+    };
+    public fn finish_public<I: Cursor>(cursor: I) -> MaybeItem<I.Item> { cursor.finish() }
+";
+
+const CURSOR_IMPLEMENTATIONS: &str = "
+    mount core.prelude.{Cursor, MaybeItem, finish_public};
+    type Stored is { item: &Int };
+    implement Cursor for Stored {
+        type Item = &Int;
+        fn poll(&mut self) -> MaybeItem<&Int> { MaybeItem.Present(self.item) }
+    }
+    type Inline is { item: Int };
+    implement Cursor for Inline {
+        type Item = &Int;
+        fn poll(&mut self) -> MaybeItem<&Int> { MaybeItem.Present(&self.item) }
+    }
+    type Override is { item: Int };
+    implement Cursor for Override {
+        type Item = &Int;
+        fn poll(&mut self) -> MaybeItem<&Int> { MaybeItem.Present(&self.item) }
+        fn finish(self) -> MaybeItem<&Int> { MaybeItem.Absent }
+    }
+    fn finish_cursor<I: Cursor>(cursor: I) -> MaybeItem<I.Item> { cursor.finish() }
+    fn finish_via<I: Cursor>(cursor: I) -> MaybeItem<I.Item> { finish_cursor(cursor) }
+";
+
+fn assert_cursor_result(consumer: &str, expected: Option<&str>) {
+    let source = format!("{CURSOR_IMPLEMENTATIONS} {consumer}");
+    let errors = check_module(&source, Some(CURSOR_PROTOCOL));
+    match expected {
+        None => assert!(errors.is_empty(), "{consumer}: {errors:?}"),
+        Some(binding) => assert!(
+            errors.iter().any(|error| error.contains(binding) && error.contains("long enough")),
+            "{consumer}: {errors:?}",
+        ),
+    }
+}
+
+#[test]
+fn consuming_default_checks_the_selected_borrowing_method_in_its_declaring_module() {
+    for (consumer, expected) in [
+        ("fn keep(input: &Int) -> MaybeItem<&Int> { Stored { item: input }.finish() }", None),
+        ("fn read_live(input: &mut Inline) -> MaybeItem<&Int> { input.poll() }", None),
+        ("fn explicit(input: Override) -> MaybeItem<&Int> { input.finish() }", None),
+        ("fn discard_owner(input: Inline) -> MaybeItem<&Int> { input.finish() }", Some("self")),
+        ("fn short_input() -> MaybeItem<&Int> { let small=13; Stored { item: &small }.finish() }", Some("small")),
+    ] {
+        assert_cursor_result(consumer, expected);
+    }
+}
+
+#[test]
+fn generic_result_obligation_follows_selected_functions_and_stored_values() {
+    for (consumer, expected) in [
+        ("fn through(input: &Int) -> MaybeItem<&Int> { finish_via(Stored { item: input }) }", None),
+        ("fn imported(input: &Int) -> MaybeItem<&Int> { finish_public(Stored { item: input }) }", None),
+        ("fn explicit(input: Override) -> MaybeItem<&Int> { finish_via(input) }", None),
+        ("fn discard_via(input: Inline) -> MaybeItem<&Int> { finish_via(input) }", Some("self")),
+        ("fn discard_bound(input: Inline) -> MaybeItem<&Int> { let apply = finish_via; apply(input) }", Some("self")),
+        ("fn discard_imported(input: Inline) -> MaybeItem<&Int> { finish_public(input) }", Some("self")),
+    ] {
+        assert_cursor_result(consumer, expected);
+    }
+}
+
 const READ_AFTER: &str = "
     fn keep_checkout(owner: &Int) -> Checkout<Int> {
         let mut checkout: Checkout<Int> = Checkout { slot: Slot.Ready(5), owner: owner, count: 0 };

@@ -365,6 +365,8 @@ pub struct InstantiatedScheme {
     pub type_equalities: List<TypeEquality>,
     pub(crate) nominal_applications: List<NominalApplication>,
     pub(crate) referent_overwrites: List<ReferentOverwrite>,
+    /// A generic function whose whole returned value is a selected call.
+    pub(crate) result_forwarder: Option<(Text, Shared<verum_ast::FunctionDecl>)>,
     pub impl_self_type: Option<Type>,
     pub explicit_method_vars: Option<List<Option<GenericBinder>>>,
 }
@@ -550,6 +552,10 @@ impl TypeScheme {
             );
         }
         Ok(InstantiatedScheme {
+            result_forwarder: (self.impl_self_type.is_none() && !self.vars.is_empty()
+                && self.returned_value.as_ref().is_some_and(|body| matches!(
+                    body.nodes.get(body.result), Some(ReturnedValueNode::SelectedCall { .. }))))
+                .then(|| self.callable_source.clone()).flatten(),
             ty: self.ty.try_apply_subst(&subst)?,
             receiver_kind: self.receiver_kind,
             implicit_vars,

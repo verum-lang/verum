@@ -934,6 +934,130 @@ impl TypeChecker {
         }).collect()
     }
 
+    /// Reconstruct the selected member under the caller's actual type arguments.
+    /// A named function and a stored function value use this same obligation.
+    pub(in crate::infer) fn check_forwarded_consuming_result(
+        &mut self, owner: &Text, declaration: &Shared<FunctionDecl>, signature: &Type, site: Span,
+    ) -> crate::Result<()> {
+        if self.source_type_registration.checking_callable_evidence { return Ok(()) }
+        let signature = self.unifier.apply(signature);
+        let Type::Function { params, return_type, .. } = &signature else { return Ok(()) };
+        if !self.carries_stored_loan(return_type)
+            || !params.iter().all(|ty| self.protocol_dispatch_type_is_known(ty))
+        { return Ok(()) }
+        let mut arguments = params.clone();
+        let mut owner = owner.clone();
+        let mut declaration = declaration.clone();
+        let mut remaining = MAX_SOURCE_CALL_STEPS;
+        let mut visited = Set::new();
+        let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        loop {
+            let Some(expression) = Self::source_forwarding_expression(&declaration) else { break };
+            if !matches!(expression.kind, ExprKind::MethodCall { .. } | ExprKind::Call { .. })
+                || !visited.insert((owner.clone(), declaration.span))
+            { break }
+            let Some(source) = self.callable_source_module(&owner) else { break };
+            let Some(next) = remaining.checked_sub(source.module().items.len().saturating_add(1)) else { break };
+            remaining = next;
+            let Some(mut checker) = self.prepare_callable_evidence(&owner, source.module(), &graph) else { break };
+            if checker.check_function(&declaration).is_err() || !checker.take_deferred_errors().is_empty()
+                || !checker.diagnostic_sources().is_empty() || checker.diagnostics().iter().any(|d| d.is_error())
+            { break }
+            match &expression.kind {
+                ExprKind::MethodCall { receiver, args, .. } if args.is_empty() => {
+                    let Some(index) = forwarded_parameter_index(&declaration, receiver) else { break };
+                    let Some(actual) = arguments.get(index) else { break };
+                    let Some(member) = checker.type_registry.bound_member(expression.span) else { break };
+                    if member.kind == crate::core_metadata::ReceiverKind::SelfValue && member.arguments.is_empty() {
+                        self.check_consumed_default_result(actual, &Self::text_to_path(&member.protocol), &member.name, &signature, site)?;
+                    }
+                    break;
+                }
+                ExprKind::Call { func, args, .. } => {
+                    let Some(target) = checker.type_registry.callable_declaration(func.span)
+                        .or_else(|| checker.type_registry.callable_declaration(expression.span))
+                    else { break };
+                    let next: Option<List<_>> = args.iter().map(|arg|
+                        arguments.get(forwarded_parameter_index(&declaration, arg)?).cloned()).collect();
+                    let Some(next) = next else { break };
+                    (owner, declaration) = target.clone();
+                    arguments = next;
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// A consuming default can receive an item from another, borrowed protocol
+    /// method. Check that implementation in the default's lexical environment.
+    pub(in crate::infer) fn check_consumed_default_result(
+        &mut self, receiver: &Type, path: &verum_ast::Path, name: &Text, signature: &Type, site: Span,
+    ) -> crate::Result<()> {
+        use crate::core_metadata::ReceiverKind;
+        if self.source_type_registration.checking_callable_evidence
+            || matches!(receiver, Type::DynProtocol { .. } | Type::Exists { .. })
+            || !self.protocol_dispatch_type_is_known(receiver) {
+            return Ok(());
+        }
+        let Type::Function { return_type, .. } = signature else { return Ok(()) };
+        if !self.carries_stored_loan(return_type) { return Ok(()) }
+        let (owner, selected, declaration, implementation_owner, selected_impl, protocol_name) = {
+            let protocols = self.protocol_checker.read();
+            let Some(protocol) = protocols.lookup_protocol(path) else { return Ok(()) };
+            let Some(method) = protocol.methods.get(name) else { return Ok(()) };
+            if !method.has_default || method.receiver_kind() != Some(ReceiverKind::SelfValue)
+                || !protocol.source_parameters.as_ref().is_some_and(|parameters| parameters.is_empty())
+            { return Ok(()) }
+            let Some((implementation, _)) = protocols.find_impl_for_instantiation(receiver, path, &[]) else {
+                return Ok(());
+            };
+            let Some((implementation_owner, selected_impl, None)) = protocols.source_member_for_implementation(implementation, name)
+                else { return Ok(()) };
+            let Some((owner, selected, declaration)) = self.protocol_default_source(protocol, name)
+                else { return Ok(()) };
+            (owner, selected, declaration, implementation_owner, selected_impl, protocol.name.clone())
+        };
+        if declaration.params.len() != 1 || !declaration.generics.is_empty() { return Ok(()) }
+        let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        if graph.read().get_by_path(&implementation_owner).is_none()
+            && let Some(local) = self.callable_source_module(&implementation_owner)
+        {
+            let module = local.module();
+            let mut registry = graph.write();
+            let id = registry.allocate_id();
+            let path = verum_modules::ModulePath::from_str(&implementation_owner);
+            let mut info = verum_modules::ModuleInfo::new(id, path.clone(), module.clone(), module.file_id, Text::new());
+            info.exports = verum_modules::extract_exports_from_module(module, id, &path)
+                .map_err(|error| crate::TypeError::OtherWithCodeSpanned { code: "E405".into(), msg: error.to_string().into(), span: site })?;
+            registry.register(info);
+        }
+        let unavailable = || crate::TypeError::OtherWithCodeSpanned {
+            code: "E312".into(), msg: format!("cannot establish the source of the result returned by {protocol_name}.{name} for {receiver}").into(), span: site,
+        };
+        let mut checker = self.prepare_callable_evidence(&owner, selected.source.module(), &graph).ok_or_else(unavailable)?;
+        let protocol = checker.protocol_checker.read().get_protocol_definition(&protocol_name).cloned().ok_or_else(unavailable)?;
+        let bound = crate::protocol::ProtocolBound::simple(Self::text_to_path(&protocol_name));
+        checker.load_source_bound_implementations(receiver, &bound, &[], &Default::default(), site)?;
+        {
+            let protocols = checker.protocol_checker.read();
+            let same_implementation = protocols.find_impl_for_instantiation(receiver, &bound.protocol, &[])
+                .and_then(|(implementation, _)| protocols.source_member_for_implementation(implementation, name))
+                .is_some_and(|(owner, implementation, member)| owner == implementation_owner
+                    && implementation == selected_impl && member.is_none());
+            if !same_implementation { return Err(unavailable()) }
+        }
+        checker.check_concrete_protocol_default(&protocol, &declaration, receiver)?;
+        if let Some(error) = checker.take_deferred_errors().into_iter().next() { return Err(error) }
+        if let Some(error) = checker.diagnostic_sources().first() {
+            return Err(crate::TypeError::OtherWithCodeSpanned {
+                code: error.to_diagnostic().code().unwrap_or("E405").into(), msg: error.to_string().into(), span: site,
+            });
+        }
+        if checker.diagnostics().iter().any(|diagnostic| diagnostic.is_error()) { return Err(unavailable()) }
+        Ok(())
+    }
+
     /// Check a selected method in its declaring module. Its body can
     /// then supply the resolved inner calls and field types to a client.
     pub(in crate::infer) fn checked_projection_owner(

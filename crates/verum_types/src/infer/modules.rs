@@ -20281,6 +20281,7 @@ impl TypeChecker {
             scheme.callable_source = Some((owner, Shared::new(source.clone())));
             self.type_registry.register_declared_method_target(span, method_ty.clone(), resolved_ty.clone(), &scheme);
         } else {
+            self.check_consumed_default_result(&resolved_ty, protocol_path, &method_name, method_ty, span)?;
             self.type_registry.register_call_target(span, method_ty.clone());
         }
         if let Some(instance) = instance {

@@ -1,0 +1,48 @@
+// @test: run
+// @level: L2
+// @tags: iterator, ownership
+
+module iterator_last_result_origin;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+
+type Counter is { remaining: Int };
+implement Iterator for Counter {
+    type Item = Int;
+
+    fn next(&mut self) -> Maybe<Int> {
+        if self.remaining == 0 { return Maybe.None; }
+        self.remaining -= 1;
+        Maybe.Some(self.remaining)
+    }
+}
+
+type StoredItem is { item: &Int, emitted: Bool };
+implement Iterator for StoredItem {
+    type Item = &Int;
+
+    fn next(&mut self) -> Maybe<&Int> {
+        if self.emitted { return Maybe.None; }
+        self.emitted = true;
+        Maybe.Some(self.item)
+    }
+}
+
+fn last_item<I: Iterator>(cursor: I) -> Maybe<I.Item> { cursor.last() }
+fn forward_last<I: Iterator>(cursor: I) -> Maybe<I.Item> { last_item(cursor) }
+
+fn from_external(input: &Int) -> Maybe<&Int> {
+    forward_last(StoredItem { item: input, emitted: false })
+}
+
+fn probe_last() -> Int {
+    assert(Counter { remaining: 0 }.last() is Maybe.None);
+    assert(Counter { remaining: 3 }.last() is Maybe.Some(0));
+    let number = 73;
+    match from_external(&number) {
+        Maybe.Some(item) => *item,
+        Maybe.None => 0,
+    }
+}
+
+fn main() { assert_eq(probe_last(), 73); }

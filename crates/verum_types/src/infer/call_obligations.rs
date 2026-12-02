@@ -18,6 +18,7 @@ pub(super) struct PendingValueObligation {
     type_equalities: List<TypeEquality>,
     nominal_applications: List<crate::context::NominalApplication>,
     referent_overwrites: List<crate::context::ReferentOverwrite>,
+    forwarded_result: Option<(Text, verum_common::Shared<verum_ast::FunctionDecl>, Type)>,
     span: Span,
 }
 
@@ -134,7 +135,7 @@ impl TypeChecker {
         self.pending_value_obligations.push(PendingValueObligation {
             inference_variables: List::new(),
             value_parameters: parameters, type_bounds: Map::new(), protocol_bounds: Map::new(),
-            where_clauses: List::new(), type_equalities: List::new(), nominal_applications, referent_overwrites, span,
+            where_clauses: List::new(), type_equalities: List::new(), nominal_applications, referent_overwrites, forwarded_result: None, span,
         });
         Ok(())
     }
@@ -218,6 +219,7 @@ impl TypeChecker {
             || !instance.type_equalities.is_empty()
             || !instance.nominal_applications.is_empty()
             || !instance.referent_overwrites.is_empty()
+            || instance.result_forwarder.is_some()
             || !instance.value_parameters.is_empty()
         {
             if self.value_obligation_scope_depth == 0 {
@@ -241,6 +243,8 @@ impl TypeChecker {
                 type_equalities: instance.type_equalities.clone(),
                 nominal_applications: instance.nominal_applications.clone(),
                 referent_overwrites: instance.referent_overwrites.clone(),
+                forwarded_result: instance.result_forwarder.as_ref().map(|(owner, declaration)|
+                    (owner.clone(), declaration.clone(), instance.ty.clone())),
                 span,
             });
         }
@@ -306,6 +310,9 @@ impl TypeChecker {
                 for write in &obligation.referent_overwrites {
                     self.check_instantiated_referent_overwrite(write, obligation.span)?;
                 }
+                if let Some((owner, function, signature)) = &obligation.forwarded_result {
+                    self.check_forwarded_consuming_result(owner, function, signature, obligation.span)?;
+                }
                 for application in &obligation.nominal_applications {
                     let arguments: List<_> = application.arguments.iter()
                         .map(|argument| self.unifier.apply(argument)).collect();
@@ -326,10 +333,11 @@ impl TypeChecker {
         let instance = scheme
             .try_instantiate()
             .map_err(|message| TypeError::UniverseBinding { message, span })?;
-        if !instance.where_clauses.is_empty() || !instance.value_parameters.is_empty()
+        let needs_call_conditions = !instance.where_clauses.is_empty() || !instance.value_parameters.is_empty()
             || !instance.type_equalities.is_empty()
             || !instance.nominal_applications.is_empty()
-            || !instance.referent_overwrites.is_empty() {
+            || !instance.referent_overwrites.is_empty();
+        if needs_call_conditions || instance.result_forwarder.is_some() {
             if self.value_obligation_scope_depth == 0 {
                 return Err(TypeError::UniverseBinding {
                     message: "conditional call requires an inference obligation scope".into(),
@@ -340,11 +348,15 @@ impl TypeChecker {
                 inference_variables: instance.fresh_vars.clone(),
                 value_parameters: instance.value_parameters.clone(),
                 type_bounds: Map::new(),
-                protocol_bounds: instance.protocol_bounds.clone(),
+                // Ordinary call inference already checks standalone protocol bounds.
+                // A returned-call obligation does not impose them a second time.
+                protocol_bounds: if needs_call_conditions { instance.protocol_bounds.clone() } else { Map::new() },
                 where_clauses: instance.where_clauses.clone(),
                 type_equalities: instance.type_equalities.clone(),
                 nominal_applications: instance.nominal_applications.clone(),
                 referent_overwrites: instance.referent_overwrites.clone(),
+                forwarded_result: instance.result_forwarder.as_ref().map(|(owner, declaration)|
+                    (owner.clone(), declaration.clone(), instance.ty.clone())),
                 span,
             });
         }

@@ -63,9 +63,18 @@ impl TypeChecker {
         &mut self, protocol: &Protocol, parameters: &[GenericParam], function: &FunctionDecl,
     ) -> Result<List<Type>> {
         self.with_protocol_body_environment(parameters, function, |checker| {
-            let arguments = checker.install_protocol_body_owner(protocol, parameters, function)?;
+            let arguments = checker.install_protocol_body_owner(protocol, parameters, function, None)?;
             checker.check_function(function)?;
             Ok(arguments)
+        })
+    }
+
+    pub(super) fn check_concrete_protocol_default(
+        &mut self, protocol: &Protocol, function: &FunctionDecl, receiver: &Type,
+    ) -> Result<()> {
+        self.with_protocol_body_environment(&[], function, |checker| {
+            checker.install_protocol_body_owner(protocol, &[], function, Some(receiver))?;
+            checker.check_function(function).map(|_| ())
         })
     }
 
@@ -74,6 +83,7 @@ impl TypeChecker {
         protocol: &Protocol,
         parameters: &[GenericParam],
         function: &FunctionDecl,
+        concrete: Option<&Type>,
     ) -> Result<List<Type>> {
         let ProtocolConstraints::Declared {
             self_type,
@@ -93,9 +103,9 @@ impl TypeChecker {
                 "default body owner telescope differs from its declaration",
             ));
         }
-        let receiver = TypeVar::fresh();
+        let receiver = concrete.cloned().unwrap_or_else(|| Type::Var(TypeVar::fresh()));
         let mut substitution = Substitution::new();
-        substitution.insert(*self_type, Type::Var(receiver));
+        substitution.insert(*self_type, receiver.clone());
         let mut frame = indexmap::IndexMap::new();
         let mut arguments = List::new();
         let mut rigid = List::new();
@@ -123,7 +133,7 @@ impl TypeChecker {
             arguments.push(ty);
         }
         self.push_decl_param_frame(frame);
-        self.set_current_self_type(Some(Type::Var(receiver)));
+        self.set_current_self_type(Some(receiver.clone()));
         // The canonical owner comes from the selected declaration, never its
         // last path component or a sibling's same-spelled protocol.
         let path = Path::new(
@@ -135,15 +145,15 @@ impl TypeChecker {
                 .collect(),
             function.span,
         );
-        self.register_type_var_bounds(
-            receiver,
-            List::from_iter([ProtocolBound {
+        if let Type::Var(variable) = receiver {
+            self.register_type_var_bounds(variable, List::from_iter([ProtocolBound {
                 protocol: path,
                 args: arguments.clone(),
                 associated_types: Map::new(),
                 is_negative: false,
-            }]),
-        );
+            }]));
+            rigid.push((variable, "Self".into(), true, None));
+        }
         for clause in parameter_bounds {
             let clause = clause
                 .try_apply_subst(&substitution)
@@ -160,7 +170,6 @@ impl TypeChecker {
         for (variable, _, bounded, _) in &mut rigid {
             *bounded = !self.get_type_var_bounds(variable).is_empty();
         }
-        rigid.push((receiver, "Self".into(), true, None));
         self.unifier.enter_rigid_scope(rigid);
         Ok(arguments)
     }
