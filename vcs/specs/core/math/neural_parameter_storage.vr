@@ -1,0 +1,47 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, ownership
+
+module public_neural_parameters;
+mount core.collections.list.List;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.nn.Module;
+mount core.math.simple.arange;
+mount core.math.tensor.DynTensor;
+
+type Pair is { left: DynTensor<Float>, right: DynTensor<Float> };
+
+implement Module<Int, Int> for Pair {
+    fn forward(&self, x: Int) -> Int { x }
+    fn parameters(&self) -> List<&DynTensor<Float>> {
+        List.from([&self.left, &self.right])
+    }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
+        List.from([&mut self.left, &mut self.right])
+    }
+}
+
+fn replace_first<M: Module<Int, Int>>(model: &mut M) using [ComputeDevice] {
+    let mut parameters = model.parameters_mut();
+    let first = parameters.remove(0);
+    *first = arange(17.0, 25.0, 4.0);
+}
+
+fn probe_parameter_slots() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let mut pair = Pair {
+        left: arange(3.0, 8.0, 2.0),
+        right: arange(11.0, 19.0, 3.0),
+    };
+    replace_first(&mut pair);
+    let parameters = pair.parameters();
+    let mut observed: List<Float> = List.new();
+    for parameter in parameters {
+        observed.push(parameter.get(&[1]));
+    }
+    if observed.len() == 2 && observed[0] == 21.0 && observed[1] == 14.0 { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_parameter_slots() == 1 { 0 } else { 1 } }
