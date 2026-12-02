@@ -9827,7 +9827,7 @@ impl TypeChecker {
                         ));
                     }
 
-                    let scheme = if let Some(scheme) = aliased_scheme {
+                    let mut scheme = if let Some(scheme) = aliased_scheme {
                         if ty.is_none() {
                             self.retain_polymorphic_alias_receiver_results(&scheme, val.span);
                         }
@@ -9844,6 +9844,9 @@ impl TypeChecker {
                         self.ctx.env.generalize(resolved_ty)
                     };
 
+                    scheme.returns_shared_capture = !is_mutable_binding
+                        && matches!(scheme.ty, Type::Function { .. })
+                        && self.is_stored_shared_reference_callable(val);
                     // Resolve an alias while its initializer's lexical bindings
                     // are still visible (the new pattern may shadow one).
                     let origin = if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {

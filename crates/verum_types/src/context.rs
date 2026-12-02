@@ -314,6 +314,9 @@ pub struct TypeScheme {
     pub(crate) receiver_kind: Option<crate::core_metadata::ReceiverKind>,
     /// Structural body derivation owned by this callable's exact source.
     pub(crate) returned_value: Option<Shared<ReturnedValue>>,
+    /// An immutable local callable identified by its checked body returns a
+    /// shared reference stored in its capture, independently of its arguments.
+    pub(crate) returns_shared_capture: bool,
     /// Installed only by the language registrar for a direct terminating
     /// operation. A source function returning Never has its own write footprint.
     pub(crate) builtin_trap_arity: Option<usize>,
@@ -630,6 +633,7 @@ impl TypeScheme {
             impl_self_type: None,
             receiver_kind: None,
             returned_value: None,
+            returns_shared_capture: false,
             builtin_trap_arity: None,
             explicit_method_vars: None,
             value_parameters: List::new(),

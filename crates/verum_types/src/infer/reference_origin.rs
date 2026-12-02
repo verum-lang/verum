@@ -955,7 +955,10 @@ impl TypeChecker {
             // Formation copies an immutable capture into distinct owned
             // storage. Its payload keeps the old loans; taking its address
             // borrows this new slot, not the captured reference's referent.
-            let can_lend_exclusively = self.may_store_writable_reference(&capture.scheme.ty)
+            // A closure that only returns its captured incoming shared reference
+            // stores no exclusive capability in the callable slot.
+            let can_lend_exclusively = !capture.scheme.returns_shared_capture
+                && self.may_store_writable_reference(&capture.scheme.ty)
                 && !self.parameter_has_copy_bound(&capture.scheme.ty);
             let transfers_reference = invoked_once && matches!(capture.scheme.ty,
                 Type::Reference { mutable: true, .. } | Type::CheckedReference { mutable: true, .. });
@@ -1161,6 +1164,52 @@ impl TypeChecker {
         self.record_payload_fields(value.span, Some(origins), complete, fields);
     }
 
+    /// Recognize a checked move closure whose entire body reads one immutable
+    /// shared reference from its enclosing scope. Resolve the name while its
+    /// declaring scope is live, before a local alias can shadow it.
+    pub(super) fn is_stored_shared_reference_callable(&mut self, value: &Expr) -> bool {
+        let value = unparen(value);
+        if let ExprKind::Path(path) = &value.kind {
+            let Some(name) = path.as_ident() else { return false };
+            return self.ctx.env.lookup(&name.name).is_some_and(|scheme| scheme.returns_shared_capture)
+                && !self.ctx.env.binding_place_is_mutable(&name.name);
+        }
+        let ExprKind::Closure { move_: true, async_: false, contexts, params, body, .. } = &value.kind else {
+            return false;
+        };
+        if !contexts.is_empty() { return false; }
+        let mut tail = unparen(body);
+        if let ExprKind::Block(block) = &tail.kind {
+            let Some(result) = block.expr.as_deref().filter(|_| block.stmts.is_empty()) else { return false };
+            tail = unparen(result);
+        }
+        let ExprKind::Path(path) = &tail.kind else { return false; };
+        let Some(name) = path.as_ident() else { return false; };
+        if params.iter().any(|param| match &param.pattern.kind {
+            verum_ast::PatternKind::Ident { name: parameter, subpattern: None, .. } => parameter.name == name.name,
+            verum_ast::PatternKind::Wildcard => false,
+            _ => true,
+        }) || self.ctx.env.binding_place_is_mutable(&name.name) {
+            return false;
+        }
+        let Some(scheme) = self.ctx.env.lookup(&name.name) else { return false };
+        if !matches!(&scheme.ty, Type::Reference { mutable: false, .. } | Type::CheckedReference { mutable: false, .. }) {
+            return false;
+        }
+        self.ctx.env.record_source(&name.name, true)
+            .is_some_and(|origin| self.ctx.env.is_incoming_referent(origin.binding))
+    }
+
+    fn shared_callable_result_origins(&mut self, operation: &Expr) -> Option<List<RecordReceiver>> {
+        let ExprKind::Path(path) = &unparen(operation).kind else { return None };
+        let name = &path.as_ident()?.name;
+        if !self.is_stored_shared_reference_callable(operation) { return None; }
+        let slot = self.ctx.env.record_source(name, false)?;
+        if !self.check_payload_origin_observation(&slot, operation.span) { return None; }
+        let origins = self.ctx.env.reference_candidates(name);
+        (!origins.is_empty()).then_some(origins)
+    }
+
     /// A call result may carry any evaluated input or callable capture unless
     /// the selected body establishes a narrower result. This observation is
     /// deliberately independent of permission to mutate those inputs.
@@ -1176,6 +1225,13 @@ impl TypeChecker {
     ) -> crate::Result<()> {
         if !self.carries_stored_loan(result) {
             self.record_evaluated_origins(span, Some(List::new()));
+            return Ok(());
+        }
+        if let Some(operation) = callable
+            && self.reference_mode(result, span)? == Some(false)
+            && let Some(origins) = self.shared_callable_result_origins(operation)
+        {
+            self.record_owned_value_origins(span, Some(origins), true);
             return Ok(());
         }
         if callable.is_none() && args.is_empty() && let Some((receiver, true)) = receiver

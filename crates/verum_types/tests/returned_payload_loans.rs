@@ -5,6 +5,35 @@ use verum_fast_parser::FastParser;
 use verum_types::TypeChecker;
 
 #[test]
+fn wrapping_a_callback_preserves_the_shared_reference_it_captured_from_its_caller() {
+    let wrapper = "
+        fn carried(input:&Int)->fn(Int)->&Int {
+            let first:fn(Int)->&Int = move |unused:Int|->&Int {input};
+            let again:fn(Int)->&Int = first;
+            move |n:Int|->&Int {again(n)}
+        }";
+    let legal = diagnostics(wrapper,
+        "fn read(input:&Int)->Int { let f=carried(input); *f(3) }");
+    assert!(legal.is_empty(), "{legal:?}");
+    for source in [
+        "fn bad()->&Int { let local=9; let f=carried(&local); f(3) }",
+        "fn bad(input:&mut Int)->fn(Int)->&mut Int {
+            let first:fn(Int)->&mut Int = move |unused:Int|->&mut Int {input};
+            move |n:Int|->&mut Int {first(n)}
+        }",
+        "fn bad(input:&Int)->fn(Int)->&Int {
+            let mut first:fn(Int)->&Int = move |unused:Int|->&Int {input};
+            let local=Payload{ptr:input,marker:9};
+            first=move |unused:Int|->&Int {&local.marker};
+            move |n:Int|->&Int {first(n)}
+        }",
+    ] {
+        let errors = diagnostics(wrapper, source);
+        assert!(errors.iter().any(|e| e.contains("does not live long enough")), "{errors:?}");
+    }
+}
+
+#[test]
 fn an_immediately_consumed_unwind_callback_can_transfer_an_external_mutable_reference() {
     let declarations = r#"
         type Site is { file: Text, line: Int, column: Int };
