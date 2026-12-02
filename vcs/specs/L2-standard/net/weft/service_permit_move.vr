@@ -1,0 +1,16 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E310
+// @expected-error-count: 1
+// @tags: net, weft, readiness, borrow
+
+module weft_permit_move;
+mount core.net.weft.service.{Service, Permit};
+
+async fn use_twice<S: Service<Int, Int>>(permit: Permit<S, Int, Int>) {
+    let _ = permit.dispatch(1).await;
+    let _ = permit.dispatch(2).await;
+}
+
+fn main() {}

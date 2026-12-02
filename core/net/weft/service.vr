@@ -7,53 +7,9 @@
 // =============================================================================
 //
 
-// # The Permit pattern — affine readiness capability
-//
-
-// Tower-style Services have a known foot-gun: callers must drive
-// `poll_ready` to `Ready(Result.Ok(()))` BEFORE invoking `call`. Skipping
-// that step silently bypasses backpressure: load-shedding,
-// rate-limiting, and concurrency-bounding middleware all stop
-// working with no diagnostic. Tower-rs catches the error with a
-// runtime debug-assert. Verum makes it a compile-time invariant.
-//
-
-// `ready(&mut svc).await` yields
-// `Result<Permit<S, Req, Resp>, S.Error>`. A `Permit` is:
-//
-
-//  * Move-only (no Clone) — affine; consumed exactly once.
-//  * Borrows `&mut self` — exclusion: the underlying service
-//  cannot be touched while a permit is outstanding.
-//  * Witnesses a successful readiness probe at the type level.
-//
-
-// Correct shape is forced by the type system:
-//
-
-// ```verum
-// let permit = ready(&mut svc).await?; // earn capability
-// let resp = permit.dispatch(req).await?; // consume capability
-// ```
-//
-
-// You cannot `dispatch` without a Permit. You cannot construct a
-// Permit without first awaiting readiness. The borrow checker
-// enforces at-most-one-outstanding-permit per service. Backpressure
-// correctness becomes a property the compiler observes, not a
-// convention the developer must remember.
-//
-
-// # Why the low-level `poll_ready` / `call` pair stays on the protocol
-//
-
-// Implementers must still define `poll_ready` and `call` — the
-// Permit pattern is a caller-side ergonomic + safety wrapper, not a
-// replacement for the underlying state machine. Library authors
-// (middleware, executors, custom-Future combinators) sometimes need
-// the raw poll-based interface. Application code should reach for
-// `ready()` + `Permit.dispatch` exclusively; the type system makes
-// that the path of least resistance.
+// A readiness permit authorizes one dispatch. Applications request a new
+// permit after each call so the service can apply backpressure again.
+// Middleware can drive the underlying poll_ready and call methods directly.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -107,21 +63,10 @@ public type Service<Req, Resp> is protocol {
 // Permit<S, Req, Resp> — affine readiness capability
 // =============================================================================
 
-/// Capability token: holding a `Permit` proves the inner Service
-/// has admitted exactly one upcoming `call`.
-///
-
-/// Permits are move-only — Verum's affine semantics (no Clone)
-/// guarantee at-most-once consumption. The struct holds `&mut S`,
-/// so the borrow checker also guarantees no concurrent mutation
-/// of the service while the permit is outstanding.
-///
-
-/// The only way to construct a `Permit` is through the `ready()`
-/// free function, which awaits a successful `poll_ready`. The
-/// only way to use a `Permit` is `dispatch`, which moves it
-/// (releasing the inner borrow) and forwards to `Service.call`.
-public type Permit<S: Service<Req, Resp>, Req, Resp> is {
+/// A successful readiness probe admits one request. The permit borrows the
+/// service and moves into dispatch. Finish using it before polling the same
+/// service again. The service field is private to this module.
+public type affine Permit<S: Service<Req, Resp>, Req, Resp> is {
     /// Borrow of the underlying service. The borrow's lifetime
     /// equals the Permit's lifetime; on `dispatch` the Permit is
     /// consumed and the borrow released.
@@ -148,39 +93,35 @@ implement<S: Service<Req, Resp>, Req, Resp> Permit<S, Req, Resp> {
 /// Future that pumps `Service.poll_ready` until it returns
 /// `Ready(Result.Ok(()))`, then resolves with a `Permit`. Internal
 /// driver for `ready()`.
-/// PUBLIC BECAUSE A PUBLIC SIGNATURE NAMES IT — the public `poll_ready`
-/// helper below returns `PollReadyFuture<S, Req, Resp>`.
-public type PollReadyFuture<S: Service<Req, Resp>, Req, Resp> is {
-    /// `Maybe.Some(svc)` while still polling; `Maybe.None` once consumed.
-    /// Encoding the lifecycle in `Maybe` makes "double poll
-    /// after completion" a typed invariant.
-    service: Maybe<&mut S>,
+/// A terminal success or error completes this future.
+public type affine PollReadyFuture<S: Service<Req, Resp>, Req, Resp> is {
+    /// Keep the external service borrowed while polling. A terminal result
+    /// prevents another permit from being issued by this future.
+    service: &mut S,
+    completed: Bool,
+}
+
+fn poll_borrowed_service<S: Service<Req, Resp>, Req, Resp>(
+    service: &mut S, completed: &mut Bool, cx: &mut Context,
+) -> Poll<Result<Permit<S, Req, Resp>, S.Error>> {
+    *completed = true;
+    let mut permit: Permit<S, Req, Resp> = Permit { service };
+    match permit.service.poll_ready(cx) {
+        Poll.Pending => {
+            *completed = false;
+            Poll.Pending
+        }
+        Poll.Ready(Result.Err(error)) => Poll.Ready(Result.Err(error)),
+        Poll.Ready(Result.Ok(())) => Poll.Ready(Result.Ok(permit)),
+    }
 }
 
 implement<S: Service<Req, Resp>, Req, Resp> Future for PollReadyFuture<S, Req, Resp> {
     type Output = Result<Permit<S, Req, Resp>, S.Error>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<Permit<S, Req, Resp>, S.Error>> {
-        let svc = match self.service.take() {
-            Maybe.Some(s) => s,
-            Maybe.None => panic("PollReadyFuture polled after completion"),
-        };
-
-        match svc.poll_ready(cx) {
-            Poll.Pending => {
-                // Not ready yet — restore the borrow and wait.
-                self.service = Maybe.Some(svc);
-                Poll.Pending
-            }
-            Poll.Ready(Result.Ok(())) => {
-                // Readiness witnessed — mint the Permit.
-                Poll.Ready(Result.Ok(Permit { service: svc }))
-            }
-            Poll.Ready(Result.Err(e)) => {
-                // Terminal failure — surface the error.
-                Poll.Ready(Result.Err(e))
-            }
-        }
+        if self.completed { panic("PollReadyFuture polled after completion"); }
+        poll_borrowed_service<S, Req, Resp>(&mut *self.service, &mut self.completed, cx)
     }
 }
 
@@ -203,18 +144,12 @@ implement<S: Service<Req, Resp>, Req, Resp> Future for PollReadyFuture<S, Req, R
 /// ```
 ///
 
-/// # Why this is safer than direct `call`
-///
-
-/// `service.call(req).await` skips the readiness probe. In a
-/// rate-limited or load-shed Service, this bypasses the bound and
-/// can drive the service into overload. `ready()` makes the
-/// readiness probe unforgeable — you literally cannot reach
-/// `call` without first awaiting readiness.
+/// Dispatch or release the returned permit before requesting another one
+/// from the same service.
 public fn ready<S: Service<Req, Resp>, Req, Resp>(
     service: &mut S
 ) -> PollReadyFuture<S, Req, Resp> {
-    PollReadyFuture { service: Maybe.Some(service) }
+    PollReadyFuture { service, completed: false }
 }
 
 // =============================================================================
@@ -237,8 +172,10 @@ implement<S> ServiceBuilder<S> {
         ServiceBuilder { inner: svc }
     }
 
-    public fn layer<L: Layer<S>>(self, l: L) -> ServiceBuilder<L.Wrapped> {
-        ServiceBuilder { inner: l.wrap(self.inner) }
+    /// Wrap the current service. A wrapper that borrows the layer stays
+    /// valid for the lifetime of the caller's layer.
+    public fn layer<L: Layer<S>>(self, layer: &L) -> ServiceBuilder<L.Wrapped> {
+        ServiceBuilder { inner: layer.wrap(self.inner) }
     }
 
     public fn build(self) -> S {

@@ -1,0 +1,39 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: PollReadyFuture polled after completion
+// @tags: net, weft, readiness, borrow
+
+module weft_service_repoll;
+mount core.net.weft.service.{Service, PollReadyFuture, ready};
+mount core.async.future.{Future, IntoFuture};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type Gate is {};
+implement Service<Int, Int> for Gate {
+    type Error = Int;
+    fn poll_ready(&mut self, cx: &mut Context) -> Poll<Result<(), Int>> {
+        Poll.Ready(Result.Err(37))
+    }
+    async fn call(&mut self, req: Int) -> Result<Int, Int> { Result.Ok(req) }
+}
+type Repoll is { inner: PollReadyFuture<Gate, Int, Int> };
+implement Future for Repoll {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        cx.waker().wake_by_ref();
+        match self.inner.poll(cx) {
+            Poll.Ready(Result.Err(37)) => Poll.Pending,
+            _ => panic("unexpected service result"),
+        }
+    }
+}
+public async fn probe_repeated() -> Int {
+    let mut gate = Gate {};
+    let pending = ready<Gate, Int, Int>(&mut gate);
+    let outer = Repoll { inner: pending };
+    outer.await
+}
+
+async fn main() -> Int { probe_repeated().await }

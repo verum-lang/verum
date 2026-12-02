@@ -1,0 +1,55 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: net, weft, readiness, borrow
+
+module weft_service_permit;
+mount core.net.weft.service.{Service, Permit, ready, Layer, ServiceBuilder};
+mount core.async.future.{Future, IntoFuture};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type Gate is { polls: Int, total: Int, fail: Bool };
+implement Service<Int, Int> for Gate {
+    type Error = Int;
+    fn poll_ready(&mut self, cx: &mut Context) -> Poll<Result<(), Int>> {
+        self.polls = self.polls + 1;
+        if self.fail { return Poll.Ready(Result.Err(37)); }
+        if self.polls == 1 { cx.waker().wake_by_ref(); return Poll.Pending; }
+        Poll.Ready(Result.Ok(()))
+    }
+    async fn call(&mut self, req: Int) -> Result<Int, Int> {
+        self.total = self.total + req;
+        Result.Ok(self.total)
+    }
+}
+async fn admit(gate: &mut Gate, request: Int) -> Result<Int, Int> {
+    let permit: Permit<Gate, Int, Int> = ready<Gate, Int, Int>(gate).await?;
+    permit.dispatch(request).await
+}
+type Borrowing is { value: Int };
+implement Layer<Int> for Borrowing {
+    type Wrapped = &Int;
+    fn wrap(&self, inner: Int) -> &Int { &self.value }
+}
+fn live(layer: &Borrowing) -> &Int {
+    let builder: ServiceBuilder<Int> = ServiceBuilder.new(7);
+    builder.layer(layer).build()
+}
+
+public async fn probe_weft() -> Int {
+    let mut gate = Gate { polls: 0, total: 15, fail: false };
+    let mut denied = Gate { polls: 0, total: 0, fail: true };
+    assert(admit(&mut gate, 8).await is Result.Ok(23));
+    assert(admit(&mut denied, 10).await is Result.Err(37));
+    assert(gate.polls == 2 && gate.total == 23);
+    assert(denied.polls == 1 && denied.total == 0);
+    let layer = Borrowing { value: 47 };
+    assert(*live(&layer) == 47);
+    gate.total
+}
+
+async fn main() -> Int {
+    if probe_weft().await == 23 { 0 } else { 1 }
+}

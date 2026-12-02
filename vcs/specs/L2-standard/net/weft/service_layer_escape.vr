@@ -1,0 +1,22 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @expected-error-count: 1
+// @tags: net, weft, readiness, borrow
+
+module weft_layer_escape;
+mount core.net.weft.service.{Layer, ServiceBuilder};
+type Borrowing is { value: Int };
+implement Layer<Int> for Borrowing {
+    type Wrapped = &Int;
+    fn wrap(&self, inner: Int) -> &Int { &self.value }
+}
+fn escape() -> &Int {
+    let layer = Borrowing { value: 17 };
+    let builder: ServiceBuilder<Int> = ServiceBuilder.new(7);
+    let wrapped: ServiceBuilder<&Int> = builder.layer(&layer);
+    wrapped.build()
+}
+
+fn main() {}
