@@ -18,6 +18,7 @@
 //! Each frame's registers are accessed relative to a base offset.
 
 mod native_scalar;
+pub(super) use native_scalar::{NativeScalarCell, NativeScalarLayout};
 mod task_pages;
 pub(super) use task_pages::TaskRegisters;
 use task_pages::RegisterPages;

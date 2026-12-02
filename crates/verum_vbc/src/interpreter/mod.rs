@@ -90,6 +90,7 @@ pub mod reactor;
 mod registers;
 pub mod script_engine;
 mod stack;
+mod static_scalars;
 mod state;
 pub(crate) mod task_pool;
 pub mod tensor;
@@ -459,6 +460,9 @@ impl Interpreter {
     /// initializer runs once per program instance. A failed initializer
     /// remains pending, and resetting the instance starts a new lifetime.
     pub fn run_global_ctors(&mut self) -> InterpreterResult<()> {
+        if let Some(error) = &self.state.static_scalars.error {
+            return Err(InterpreterError::InvalidOperand { message: error.to_string() });
+        }
         if self.state.module.global_ctors.is_empty() {
             return Ok(());
         }

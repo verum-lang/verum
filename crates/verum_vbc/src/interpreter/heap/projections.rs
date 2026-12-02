@@ -49,6 +49,7 @@ pub(crate) enum ProjectionEncoding {
     Value,
     Byte,
     Packed(crate::TypeId),
+    Native(crate::interpreter::registers::NativeScalarLayout),
 }
 impl ProjectionEncoding {
     fn inline_array(owner: crate::TypeId) -> Option<Self> {
@@ -61,7 +62,7 @@ impl ProjectionEncoding {
 
     pub(crate) fn packed_type(self) -> Option<crate::TypeId> {
         match self {
-            Self::Value => None,
+            Self::Value | Self::Native(_) => None,
             Self::Byte => Some(crate::TypeId::U8),
             Self::Packed(id) => Some(id),
         }
@@ -77,6 +78,7 @@ impl ProjectionEncoding {
         unsafe {
             match self {
                 Self::Value => data.cast::<Value>().add(index).read(),
+                Self::Native(layout) => layout.read(data.add(index * layout.width())),
                 Self::Byte => Value::from_i64(i64::from(data.add(index).read())),
                 Self::Packed(id) => super::typed_array_element(id, data, index)
                     .expect("checked packed scalar"),
@@ -87,6 +89,7 @@ impl ProjectionEncoding {
     pub(crate) fn width(self) -> usize {
         match self {
             Self::Value => std::mem::size_of::<Value>(),
+            Self::Native(layout) => layout.width(),
             Self::Byte => 1,
             Self::Packed(id) => super::typed_array_element_spec(id).expect("checked packed scalar").0,
         }
@@ -362,6 +365,15 @@ impl Heap {
     /// A new exclusive borrow invalidates prior grants to the same word.
     pub(crate) fn borrow_static_value(&mut self, word: &std::cell::Cell<Value>, caps: Capabilities) -> InterpreterResult<Value> {
         let target = HeapSlotRef::raw_value(word.as_ptr() as usize, std::mem::size_of::<Value>(), 0, caps);
+        self.issue_independent_element(target)
+    }
+
+    pub(crate) fn borrow_static_scalar(
+        &mut self, cell: &crate::interpreter::registers::NativeScalarCell, caps: Capabilities,
+    ) -> InterpreterResult<Value> {
+        let layout = cell.native_layout();
+        let mut target = HeapSlotRef::raw_value(cell.address() as usize, layout.width(), 0, caps);
+        target.shape = ProjectionShape::Element(ProjectionEncoding::Native(layout));
         self.issue_independent_element(target)
     }
 
@@ -855,6 +867,12 @@ impl Heap {
                     .ok_or_else(|| invalid("packed Byte projection requires a value in 0..=255"))?;
                 // SAFETY: the checked, writable extent is exactly one byte.
                 unsafe { reference.ptr.write(byte) };
+            }
+            ProjectionEncoding::Native(layout) => {
+                // SAFETY: resolve_slot and require checked the complete scalar and write authority.
+                if !unsafe { layout.write(reference.ptr, value) } {
+                    return Err(invalid("value differs from the declared scalar storage"));
+                }
             }
             ProjectionEncoding::Packed(id) => {
                 validate_packed_write(id, value)?;

@@ -6578,15 +6578,16 @@ fn lower_instruction_impl<'ctx>(
         // TLS operations (0xE9-0xEA) — use runtime array in single-threaded AOT
         Instruction::ProgramStaticGet { dst, slot } => {
             let address = program_static_address(ctx, *slot);
-            let value = ctx.builder().build_load(ctx.types().i64_type(), address, "program_static").or_llvm_err()?;
-            ctx.set_register(dst.0, value);
+            let layout = super::static_scalar::for_slot(ctx.get_module(), *slot);
+            let value = super::static_scalar::load(ctx.llvm_context(), ctx.builder(), address, layout)?;
+            ctx.set_register(dst.0, value.into());
             Ok(())
         }
         Instruction::ProgramStaticSet { slot, value } => {
             let address = program_static_address(ctx, *slot);
             let word = coerce_value(ctx, ctx.get_register(value.0)?, ctx.types().i64_type().into(), "static_value")?;
-            ctx.builder().build_store(address, word).or_llvm_err()?;
-            Ok(())
+            let layout = super::static_scalar::for_slot(ctx.get_module(), *slot);
+            super::static_scalar::store(ctx.llvm_context(), ctx.builder(), address, layout, word.into_int_value())
         }
         Instruction::StaticSlotRef { dst, slot, type_ref, mutable, thread_local } => {
             use super::native_call::ReferenceSiteKind;
@@ -6600,6 +6601,14 @@ fn lower_instruction_impl<'ctx>(
             } else {
                 program_static_address(ctx, *slot)
             };
+            if let Some((kind, width)) = super::static_scalar::for_slot(ctx.get_module(), *slot) {
+                let cell = super::addressed_scalar::AddressedScalar::at(result, kind, width);
+                let reference = cell.reference(ctx)?;
+                ctx.set_register(dst.0, reference.into());
+                ctx.record_reference_site(ReferenceSiteKind::SlotOutput(dst.0));
+                ctx.mark_ref_param_register(dst.0);
+                return Ok(());
+            }
             let module = ctx.vbc_module().or_internal("static borrow requires its declaring module")?;
             let payload = type_ref.base_type_id().and_then(|id| module.get_type(id))
                 .is_some_and(|ty| matches!(ty.kind, TypeKind::Record | TypeKind::Tuple) && !ty.is_transparent_wrapper);

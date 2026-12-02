@@ -645,7 +645,7 @@ pub(in super::super) fn handle_tls_set(
     let slot = state.get_reg(slot_reg).as_i64() as usize;
     let value = state.get_reg(val_reg);
 
-    state.tls_set(slot, value);
+    state.tls_set(slot, value)?;
 
     Ok(DispatchResult::Continue)
 }

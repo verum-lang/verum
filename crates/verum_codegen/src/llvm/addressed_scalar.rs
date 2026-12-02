@@ -42,6 +42,10 @@ impl<'ctx> AddressedScalar<'ctx> {
         })
     }
 
+    pub(super) fn at(address: PointerValue<'ctx>, kind: CType, width: u8) -> Self {
+        Self { address, kind, width }
+    }
+
     pub(super) fn reference(
         self,
         ctx: &FunctionContext<'_, 'ctx>,

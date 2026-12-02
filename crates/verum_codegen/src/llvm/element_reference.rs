@@ -264,7 +264,7 @@ fn physical_width<'ctx>(builder: &Builder<'ctx>, format: IntValue<'ctx>) -> Resu
     Ok(width)
 }
 
-fn load_value<'ctx>(
+pub(super) fn load_value<'ctx>(
     llvm: &'ctx Context,
     builder: &Builder<'ctx>,
     format: IntValue<'ctx>,
@@ -324,7 +324,7 @@ fn load_value<'ctx>(
         .into_int_value())
 }
 
-fn store_value<'ctx>(
+pub(super) fn store_value<'ctx>(
     llvm: &'ctx Context,
     builder: &Builder<'ctx>,
     format: IntValue<'ctx>,

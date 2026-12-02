@@ -1,0 +1,29 @@
+unsafe fn raw_read<T>(address: *const T) -> T { @intrinsic("ptr_read", address) }
+unsafe fn raw_write<T>(address: *mut T, value: T) { @intrinsic("ptr_write", address, value) }
+unsafe fn volatile_read<T>(address: *const T) -> T { @intrinsic("ptr_read_volatile", address) }
+unsafe fn volatile_write<T>(address: *mut T, value: T) { @intrinsic("ptr_write_volatile", address, value) }
+static mut NUMBER: Int = 17;
+@thread_local static mut THREAD: Int = 31;
+fn install(cell: &mut Int, value: Int) { *cell = value; }
+fn probe() -> Int {
+    unsafe {
+        let address = &mut NUMBER as *mut Int;
+        let local = &mut THREAD as *mut Int;
+        if volatile_read(address as *const Int) != 17 || raw_read(local as *const Int) != 31 { return 11; }
+        volatile_write(address, 73);
+        if NUMBER != 73 || THREAD != 31 { return 12; }
+        NUMBER = -41;
+        if volatile_read(address as *const Int) != -41 { return 13; }
+        install(&mut NUMBER, 97);
+        if raw_read(address as *const Int) != 97 { return 14; }
+        let tagged: Int = 0x7ff9000000000029;
+        raw_write(local, tagged);
+        if THREAD != tagged || raw_read(local as *const Int) != tagged { return 15; }
+        raw_write(local, -71);
+        if THREAD != -71 || NUMBER != 97 { return 16; }
+    }
+    0
+}
+
+@main
+fn main() -> Int { probe() }

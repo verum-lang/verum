@@ -701,6 +701,7 @@ pub struct InterpreterState {
     /// accessed via TlsGet/TlsSet opcodes, indexed by integer keys. Used by
     /// the context system and other thread-local state.
     tls_slots: HashMap<usize, verum_common::Heap<Cell<Value>>>,
+    pub(super) static_scalars: super::static_scalars::StaticScalars,
     /// Persistent guest values owned by this running program and its scheduled tasks.
     program_slots: verum_common::Map<u16, verum_common::Heap<Cell<Value>>>,
     /// Constructors that completed in this interpreter's current program instance.
@@ -2781,6 +2782,7 @@ impl InterpreterState {
             );
         }
 
+        let static_scalars = super::static_scalars::StaticScalars::from_module(&module);
         let type_name_index = build_type_name_index(&modules);
         let protocol_name_index = build_protocol_name_index(&modules);
         Self {
@@ -2839,6 +2841,7 @@ impl InterpreterState {
             arg_stack: Vec::new(),
             awaiting_task: None,
             tls_slots: HashMap::new(),
+            static_scalars,
             program_slots: Default::default(),
             initialized_statics: Default::default(),
             static_mut_cells: HashMap::new(),
@@ -3361,6 +3364,8 @@ impl InterpreterState {
         // honest: every test starts with cell-default zero instead of
         // whatever the previous test left behind.
         self.static_mut_cells.clear();
+        self.static_mut_wide_cells.clear();
+        self.static_scalars = super::static_scalars::StaticScalars::from_module(&self.module);
         self.linux_signal_watches = Default::default();
         self.blocking_pools.clear();
         self.cbgr_bypass_depth = 0;
@@ -3457,31 +3462,59 @@ impl InterpreterState {
     /// Returns `None` if the slot has not been set.
     #[inline]
     pub fn tls_get(&self, slot: usize) -> Option<Value> {
+        if let Some(entry) = self.static_scalars.get(slot, true) {
+            return entry.published.then(|| entry.cell.read());
+        }
         self.tls_slots.get(&slot).map(|value| value.get())
     }
 
     /// Sets a value in a TLS slot.
     #[inline]
-    pub fn tls_set(&mut self, slot: usize, value: Value) {
-        self.tls_slots.entry(slot).or_insert_with(|| verum_common::Heap::new(Cell::new(value))).set(value);
+    pub fn tls_set(&mut self, slot: usize, value: Value) -> InterpreterResult<()> {
+        self.write_static_slot(slot, value, true)
     }
 
     pub(crate) fn read_program_slot(&self, slot: u16) -> InterpreterResult<Value> {
-        self.program_slots.get(&slot).map(|value| value.get()).ok_or_else(|| {
+        let value = match self.static_scalars.get(usize::from(slot), false) {
+            Some(entry) => entry.published.then(|| entry.cell.read()),
+            None => self.program_slots.get(&slot).map(|value| value.get()),
+        };
+        value.ok_or_else(|| {
             InterpreterError::InvalidOperand { message: format!("program static slot {slot} is uninitialized") }
         })
     }
 
-    pub(crate) fn write_program_slot(&mut self, slot: u16, value: Value) {
-        self.program_slots.entry(slot).or_insert_with(|| verum_common::Heap::new(Cell::new(value))).set(value);
+    pub(crate) fn write_program_slot(&mut self, slot: u16, value: Value) -> InterpreterResult<()> {
+        self.write_static_slot(usize::from(slot), value, false)
+    }
+
+    fn write_static_slot(&mut self, slot: usize, value: Value, thread_local: bool) -> InterpreterResult<()> {
+        if let Some(entry) = self.static_scalars.get_mut(slot, thread_local) {
+            if !entry.cell.write(value) {
+                return Err(InterpreterError::InvalidOperand {
+                    message: format!("value differs from the declared scalar type of static slot {slot}"),
+                });
+            }
+            entry.published = true;
+        } else if thread_local {
+            self.tls_slots.entry(slot).or_insert_with(|| verum_common::Heap::new(Cell::new(value))).set(value);
+        } else {
+            let slot = u16::try_from(slot).expect("program slot is encoded as u16");
+            self.program_slots.entry(slot).or_insert_with(|| verum_common::Heap::new(Cell::new(value))).set(value);
+        }
+        Ok(())
     }
 
     pub(crate) fn borrow_static_slot(&mut self, slot: u16, mutable: bool, thread_local: bool) -> InterpreterResult<Value> {
+        let caps = if mutable { crate::value::Capabilities::MUT_EXCLUSIVE } else { crate::value::Capabilities::READ_ONLY };
+        if let Some(entry) = self.static_scalars.get(usize::from(slot), thread_local) {
+            if !entry.published { return Err(InterpreterError::InvalidOperand { message: format!("static slot {slot} is uninitialized") }); }
+            return self.heap.borrow_static_scalar(&entry.cell, caps);
+        }
         let value = if thread_local { self.tls_slots.get(&usize::from(slot)) } else { self.program_slots.get(&slot) };
         let value = value.ok_or_else(|| {
             InterpreterError::InvalidOperand { message: format!("static slot {slot} is uninitialized") }
         })?;
-        let caps = if mutable { crate::value::Capabilities::MUT_EXCLUSIVE } else { crate::value::Capabilities::READ_ONLY };
         // The box stays in its declaring slot across updates and table growth.
         // Reset clears the projection table before dropping the boxes.
         self.heap.borrow_static_value(value, caps)
@@ -3502,6 +3535,7 @@ impl InterpreterState {
     /// trivially satisfied.
     #[inline]
     pub fn static_mut_cell_addr(&mut self, slot: u16) -> *mut u8 {
+        if let Some(address) = self.static_scalars.address(slot) { return address; }
         let cell = self
             .static_mut_cells
             .entry(slot)

@@ -305,7 +305,7 @@ pub(in super::super) fn handle_extended(
         Some(ExtendedSubOpcode::ProgramStaticSet) => {
             let src = read_reg(state)?;
             let slot = read_u16(state)?;
-            state.write_program_slot(slot, state.get_reg(src));
+            state.write_program_slot(slot, state.get_reg(src))?;
             Ok(DispatchResult::Continue)
         }
         Some(ExtendedSubOpcode::LocalStorage) => {

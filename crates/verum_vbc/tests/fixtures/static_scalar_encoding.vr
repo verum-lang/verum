@@ -1,0 +1,39 @@
+unsafe fn read_bits<T>(address: *const T) -> T { @intrinsic("ptr_read_volatile", address) }
+unsafe fn write_bits<T>(address: *mut T, value: T) { @intrinsic("ptr_write_volatile", address, value) }
+static mut FLAG: Bool = true;
+static mut SIGNED: Int16 = -13;
+static mut REAL: Float32 = 1.5;
+@thread_local static mut LOCAL_REAL: Float32 = 3.5;
+static mut WIDE: Float64 = 0.0;
+fn set_real(cell: &mut Float32, v: Float32) { *cell = v; }
+fn probe() -> Int {
+    unsafe {
+        let flag_byte = &mut FLAG as *mut UInt8;
+        if read_bits(flag_byte as *const UInt8) != 1 { return 21; }
+        write_bits(flag_byte, 0 as UInt8);
+        if FLAG { return 22; }
+        let signed_bits = &mut SIGNED as *mut UInt16;
+        if read_bits(signed_bits as *const UInt16) != 65523 { return 23; }
+        write_bits(signed_bits, 65534 as UInt16);
+        if SIGNED != -2 { return 24; }
+        let real_bits = &mut REAL as *mut UInt32;
+        if read_bits(real_bits as *const UInt32) != 1069547520 { return 25; }
+        set_real(&mut REAL, 2.5);
+        if read_bits(real_bits as *const UInt32) != 1075838976 { return 26; }
+        write_bits(real_bits, 2147483648 as UInt32);
+        if read_bits(real_bits as *const UInt32) != 2147483648 { return 27; }
+        let local_bits = &mut LOCAL_REAL as *mut UInt32;
+        if read_bits(local_bits as *const UInt32) != 1080033280 { return 28; }
+        write_bits(&mut LOCAL_REAL as *mut Float32, 1.25);
+        if read_bits(&mut LOCAL_REAL as *const Float32) != 1.25 { return 29; }
+        if read_bits(local_bits as *const UInt32) != 1067450368 { return 30; }
+        let wide_bits = &mut WIDE as *mut UInt64;
+        let nan: UInt64 = 0x7ff9000000000029;
+        write_bits(wide_bits, nan);
+        if read_bits(wide_bits as *const UInt64) != nan { return 31; }
+    }
+    0
+}
+
+@main
+fn main() -> Int { probe() }

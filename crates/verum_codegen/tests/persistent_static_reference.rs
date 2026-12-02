@@ -161,3 +161,14 @@ fn native_workers_share_program_cells_and_initialize_their_own_declared_statics(
         assert_eq!((read(), tick(), *wide().add(2)), (81, 31, 17));
     }
 }
+
+#[test]
+fn raw_managed_and_volatile_operations_observe_the_same_declared_scalar_bytes() {
+    for source in [
+        include_str!("../../verum_vbc/tests/fixtures/static_scalar_access.vr"),
+        include_str!("../../verum_vbc/tests/fixtures/static_scalar_encoding.vr"),
+    ] {
+        let run = source_image::execute_module(source_image::module(source), |_| {});
+        assert_eq!(run.status.code(), Some(0), "{}", verum_common::Text::from_utf8_lossy(&run.stderr));
+    }
+}

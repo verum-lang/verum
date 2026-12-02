@@ -7,41 +7,18 @@ use verum_llvm::module::{Linkage, Module};
 use verum_llvm::values::{FunctionValue, PointerValue};
 use verum_vbc::{FunctionId, VbcModule};
 
-/// Recover a declaration's final storage write. An initializer expression may
-/// itself assign other statics before it publishes its own result.
-pub(super) fn thread_declarations(module: &VbcModule) -> Result<Map<FunctionId, u16>> {
-    let constructors: Set<_> = module.global_ctors.iter().map(|(id, _)| *id).collect();
-    let mut declarations = Map::new();
-    for function in &module.functions {
-        if !constructors.contains(&function.id)
-            || !module
-                .get_string(function.name)
-                .is_some_and(|name| name.starts_with("__tls_init_"))
-        {
-            continue;
-        }
-        let decoded;
-        let body = if let Some(instructions) = &function.instructions {
-            instructions.as_slice()
-        } else {
-            let bytes = module
-                .bytecode
-                .get(function.bytecode_offset as usize..)
-                .and_then(|tail| tail.get(..function.bytecode_length as usize))
-                .or_internal("invalid static initializer bytecode range")?;
-            decoded = verum_vbc::bytecode::decode_instructions(bytes)
-                .map_err(|error| LlvmLoweringError::internal(error.to_string()))?;
-            decoded.as_slice()
-        };
-        if let Some(destination) = verum_vbc::module::static_initializer_destination(body)
-            && destination.thread_local
-        {
-            let slot = u16::try_from(destination.slot)
-                .map_err(|_| LlvmLoweringError::internal("invalid declared TLS slot"))?;
-            declarations.insert(function.id, slot);
+pub(super) fn install_declarations(
+    llvm: &Module<'_>, vbc: &VbcModule,
+) -> Result<Map<FunctionId, u16>> {
+    let mut threads = Map::new();
+    for declaration in vbc.source_static_declarations().map_err(|e| LlvmLoweringError::internal(e.to_string()))? {
+        if declaration.thread_local { threads.insert(declaration.constructor, declaration.slot); }
+        if let Some(id) = declaration.scalar {
+            super::static_scalar::declare(llvm, &declaration, id)?;
         }
     }
-    Ok(declarations)
+    install_thread_slots(llvm, &threads)?;
+    Ok(threads)
 }
 
 pub(super) fn install_thread_slots(

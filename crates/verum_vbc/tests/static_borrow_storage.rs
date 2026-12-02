@@ -284,3 +284,41 @@ fn restarting_initialization_retries_only_the_failed_initializer() {
         assert_eq!(vm.execute_function(attempts).unwrap().try_as_i64(), Some(1));
     }
 }
+
+#[test]
+fn scalar_statics_share_their_bytes_across_managed_raw_and_volatile_access() {
+    let source = include_str!("fixtures/static_scalar_access.vr");
+    let module = compile(source);
+    let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for image in [module, wire] { assert_eq!(run(image, "storage.probe"), 0); }
+}
+
+#[test]
+fn scalar_statics_keep_the_declared_width_sign_and_float_encoding() {
+    let module = compile(include_str!("fixtures/static_scalar_encoding.vr"));
+    let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for image in [module, wire] { assert_eq!(run(image, "storage.probe"), 0); }
+}
+
+#[test]
+fn legacy_scalar_mirrors_require_the_publication_on_every_entry_path() {
+    use verum_vbc::instruction::MemSubOpcode;
+    use verum_vbc::module::scalar_initializer_mirror;
+    use verum_vbc::{Instruction, Reg};
+    let value = Reg(0);
+    let address = Reg(1);
+    let mut raw = vec![address.0 as u8];
+    raw.extend(67u16.to_le_bytes());
+    let mut body = vec![
+        Instruction::Jmp { offset: 1 },
+        Instruction::ProgramStaticSet { slot: 67, value },
+        Instruction::MemExtended { sub_op: MemSubOpcode::StaticMutAddr.to_byte(), operands: raw },
+        Instruction::MemExtended { sub_op: MemSubOpcode::PtrWrite.to_byte(), operands: vec![address.0 as u8, value.0 as u8, 8] },
+        Instruction::Ret { value },
+    ];
+    assert_eq!(scalar_initializer_mirror(&body, 67), Some(3));
+    body[0] = Instruction::Jmp { offset: 2 };
+    assert_eq!(scalar_initializer_mirror(&body, 67), None);
+    body[0] = Instruction::Jmp { offset: 3 };
+    assert_eq!(scalar_initializer_mirror(&body, 67), None);
+}

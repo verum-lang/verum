@@ -254,6 +254,7 @@ pub(super) enum MutableValueSlot {
     Memory(*mut Value),
     Byte(*mut u8),
     Packed(*mut u8, crate::TypeId),
+    Native(*mut u8, crate::interpreter::registers::NativeScalarLayout),
 }
 
 impl MutableValueSlot {
@@ -271,6 +272,7 @@ impl MutableValueSlot {
                 ProjectionEncoding::Value => Self::Memory(pointer.cast()),
                 ProjectionEncoding::Byte => Self::Byte(pointer),
                 ProjectionEncoding::Packed(id) => Self::Packed(pointer, id),
+                ProjectionEncoding::Native(layout) => Self::Native(pointer, layout),
             });
         }
         require_reference_capability(state, reference, Capabilities::READ | Capabilities::WRITE)?;
@@ -289,7 +291,8 @@ impl MutableValueSlot {
                 }
                 Ok(RetainCounter::Register(index))
             }
-            Self::Byte(_) | Self::Packed(_, _) => Err(InterpreterError::InvalidOperand {
+            Self::Native(address, layout) if layout == crate::interpreter::registers::NativeScalarLayout::declared(crate::TypeId::U32).expect("native UInt32") => Ok(RetainCounter::Memory(address.cast())),
+            Self::Byte(_) | Self::Packed(_, _) | Self::Native(_, _) => Err(InterpreterError::InvalidOperand {
                 message: "retain_copy counter requires a complete UInt32 slot".into(),
             }),
             Self::Memory(address) => {
@@ -317,12 +320,17 @@ impl MutableValueSlot {
             // SAFETY: resolution checked the live single-byte element and its read permission.
             Self::Byte(address) => Value::from_i64(i64::from(unsafe { address.read() })),
             // SAFETY: resolution checked the full scalar's alignment, extent and access.
+            // SAFETY: resolution verified read access to the native scalar's complete extent.
+            Self::Native(address, layout) => unsafe { layout.read(address) },
             Self::Packed(address, id) => unsafe { super::super::super::heap::typed_array_element(id, address, 0) }
                 .expect("checked packed scalar"),
         }
     }
 
     fn validate_write(&self, value: Value) -> InterpreterResult<()> {
+        if let Self::Native(_, layout) = self && !layout.accepts(value) {
+            return Err(InterpreterError::InvalidOperand { message: "value differs from the declared scalar storage".into() });
+        }
         if let Self::Packed(_, id) = self {
             return super::super::super::heap::validate_packed_write(*id, value);
         }
@@ -344,6 +352,11 @@ impl MutableValueSlot {
             // SAFETY: both destinations and incoming values were checked before either write.
             Self::Byte(address) => unsafe { address.write(value.as_i64() as u8) },
             // SAFETY: both destinations and values were checked before the exchange.
+            Self::Native(address, layout) => {
+                // SAFETY: both slot permissions and values were checked before the exchange.
+                let wrote = unsafe { layout.write(address, value) };
+                debug_assert!(wrote);
+            }
             Self::Packed(address, id) => {
                 unsafe { super::super::super::heap::typed_array_store_element(id, address, 0, value) }
                     .expect("checked packed scalar");

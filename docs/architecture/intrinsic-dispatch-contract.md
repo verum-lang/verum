@@ -150,14 +150,11 @@ the wrapper call site, but the intrinsic's `param_count = 3` and the
 
 ## 4. `static mut` backing-cell architecture
 
-> **Every `static mut X: T = init;` declaration is backed by a
-> process-wide heap-allocated cell with a stable byte address.
-> `&X as *T` resolves to that stable address via
-> `SystemSubOpcode::StaticMutAddr` (0x52).**
-
-The TLS-slot mechanism (`tls_slots: HashMap<usize, Value>`) is reserved
-for `@thread_local static` declarations only — `static mut` without
-`@thread_local` has process-wide semantics that TLS cannot express.
+An ordinary static declaration owns a cell for the life of the program. An
+`@thread_local static` owns a cell on each native OS thread. Both supply a stable
+address for the declared value. A managed borrow carries the permissions of
+the source reference. The raw pointer cast selects `MemSubOpcode::StaticMutAddr`
+(0x40) or `StaticMutAddrSized` (0x41) for a wider flat allocation.
 
 ### Why
 
@@ -178,16 +175,19 @@ selects these operations for a raw cast of a named static. The final store in
 its source initializer identifies the declaration's storage class and slot,
 including after an initializer expression assigns another static.
 
-The interpreter owns stable aligned raw cells for the life of each interpreter
-state. It initializes them from the declared scalar value. Its managed slots
-contain tagged Verum values. Mixing subsequent raw and managed writes on the
-same interpreter scalar still requires synchronizing these representations.
+The VBC constructor records the relocated slot, program or thread scope, and
+declared result type. For native scalars the interpreter gives managed loads,
+assignments, borrowed references and raw pointers the same aligned cell. It
+reads and writes that cell at the declared width. This preserves signed narrow
+integers, the byte representation of `Bool`, and the IEEE encoding of `Float32`
+and `Float64` when a caller inspects their bytes. An ordinary program instance
+owns its scalar cells independently of other interpreter instances.
 
-In native code a scalar's raw address, ordinary load and ordinary assignment
-reference the same word. A program declaration owns a global word. A
-`@thread_local` declaration owns a word on each OS thread. Flat wide raw
-storage has the declared byte extent and storage class. The compiler rejects
-a raw array address if it cannot establish its initialized flat layout.
+Native lowering uses the same declaration to select the storage width and the
+program or thread-local address. A dynamic TLS access to a declared key uses
+the layout of that key. Flat wide raw storage has the declared byte extent and
+storage class. The compiler rejects a raw array address if it cannot establish
+its initialized flat layout.
 
 Program startup executes constructors in declaration order after runtime
 initialization. A later thread first entering a declared TLS slot runs its

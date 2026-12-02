@@ -33,6 +33,35 @@ fn raw_store_word(value: Value) -> i64 {
     }
 }
 
+/// A source scalar always owns native bytes. A raw pointer cast may change
+/// the reading of those bytes without changing the declaration's storage.
+fn write_source_static(
+    cell: &crate::interpreter::registers::NativeScalarCell,
+    width: u8,
+    value: Value,
+) -> InterpreterResult<()> {
+    let layout = cell.native_layout();
+    if usize::from(width) == layout.width() && cell.write(value) {
+        return Ok(());
+    }
+    let address = cell.address();
+    let bits = raw_store_word(value);
+    // SAFETY: the live cell owns an aligned eight-byte allocation. Raw
+    // aliases write only the requested machine width within that allocation.
+    unsafe {
+        match width {
+            1 => address.write(bits as u8),
+            2 => address.cast::<u16>().write_unaligned(bits as u16),
+            4 => address.cast::<u32>().write_unaligned(bits as u32),
+            8 => address.cast::<u64>().write_unaligned(bits as u64),
+            _ => return Err(InterpreterError::InvalidOperand {
+                message: format!("invalid raw scalar store width: {width}"),
+            }),
+        }
+    }
+    Ok(())
+}
+
 /// An encoded register reference is never a native address, including when
 /// an older archive used a sized raw load for a managed reference.
 fn scalar_register_slot(state: &InterpreterState, value: Value) -> InterpreterResult<Option<Value>> {
@@ -653,6 +682,10 @@ fn mem_extended_body(
                 // `ptr` is non-null and the caller guarantees eight
                 // readable bytes. `read_unaligned` handles alignment.
                 let raw = unsafe { std::ptr::read_unaligned(ptr as *const u64) };
+                if state.static_scalars.at_address(ptr).is_some() {
+                    state.set_reg(dst, Value::from_i64(raw as i64));
+                    return Ok(DispatchResult::Continue);
+                }
                 let boxed = Value::from_bits(raw);
                 let out = if boxed.is_tagged() {
                     boxed
@@ -751,6 +784,10 @@ fn mem_extended_body(
             // writes). The caller is responsible for ensuring the target is
             // writable for `size` bytes per the FFI contract. `write_unaligned`
             // handles arbitrary alignment.
+            if let Some(cell) = state.static_scalars.at_address(ptr) {
+                write_source_static(cell, size, val_value)?;
+                return Ok(DispatchResult::Continue);
+            }
             unsafe {
                 match size {
                     1 | 2 | 4 => {
@@ -1196,6 +1233,10 @@ fn mem_extended_body(
                 // SAFETY: null-checked above; the caller guarantees eight
                 // readable bytes. `read_unaligned` handles alignment.
                 let raw = unsafe { std::ptr::read_unaligned(ptr as *const u64) };
+                if state.static_scalars.at_address(ptr).is_some() {
+                    state.set_reg(dst, Value::from_i64(raw as i64));
+                    return Ok(DispatchResult::Continue);
+                }
                 let boxed = Value::from_bits(raw);
                 let out = if boxed.is_tagged() {
                     boxed
@@ -1262,6 +1303,14 @@ fn mem_extended_body(
                 return Err(InterpreterError::NullPointer);
             }
             let v = state.get_reg(value_reg);
+            if let Some(cell) = state.static_scalars.at_address(ptr) {
+                if state.call_stack.current().is_some_and(|frame|
+                    state.static_scalars.is_legacy_mirror(frame.function, state.pc())) {
+                    return Ok(DispatchResult::Continue);
+                }
+                write_source_static(cell, size, v)?;
+                return Ok(DispatchResult::Continue);
+            }
             // **T0705 — a RECORD into a BRIDGE block goes in FLAT.**
             // The machine form of a heap value is its POINTER, and
             // storing that is right for a cell that holds a reference.

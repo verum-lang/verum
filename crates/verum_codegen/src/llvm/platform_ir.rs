@@ -2596,8 +2596,7 @@ impl<'ctx> PlatformIR<'ctx> {
             let slot = get_fn.get_first_param().or_internal("missing TLS slot")?;
             let address = builder.build_call(address_fn, &[slot.into()], "cell").or_llvm_err()?
                 .basic_value_or("missing TLS address")?.into_pointer_value();
-            let value = builder.build_load(i64_type, address, "tls_value").or_llvm_err()?;
-            builder.build_return(Some(&value)).or_llvm_err()?;
+            super::static_scalar::tls_operation(ctx, module, &builder, get_fn, slot.into_int_value(), address, None)?;
         }
 
         let set_type = void_type.fn_type(&[i64_type.into(), i64_type.into()], false);
@@ -2609,8 +2608,7 @@ impl<'ctx> PlatformIR<'ctx> {
             let value = set_fn.get_nth_param(1).or_internal("missing TLS value")?;
             let address = builder.build_call(address_fn, &[slot.into()], "cell").or_llvm_err()?
                 .basic_value_or("missing TLS address")?.into_pointer_value();
-            builder.build_store(address, value).or_llvm_err()?;
-            builder.build_return(None).or_llvm_err()?;
+            super::static_scalar::tls_operation(ctx, module, &builder, set_fn, slot.into_int_value(), address, Some(value.into_int_value()))?;
         }
 
         // ====================================================================

@@ -1086,8 +1086,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             _ => None,
         };
         self.native_calls.clear();
-        let thread_statics = super::static_initialization::thread_declarations(vbc_module)?;
-        super::static_initialization::install_thread_slots(&self.module, &thread_statics)?;
+        let thread_statics = super::static_initialization::install_declarations(&self.module, vbc_module)?;
         *self.callable_entries.get_mut() = Default::default();
         if vbc_module.header.version_minor >= verum_vbc::format::TYPED_CALLABLE_VERSION
             && vbc_module.functions.iter().filter_map(|function| function.instructions.as_ref())
@@ -4525,9 +4524,11 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // Taking the packet into SSA prevents a destructor's own caught panic
         // from reusing the runtime entry which contained the original packet.
         let cleanup_entries = unwind_cleanup_ranges(&vbc_func.instructions);
+        let static_mirror = super::static_scalar::legacy_mirror(&self.module, vbc_func);
         let mut pending_cleanup = None;
         let mut lowered_instructions = 0usize;
         for (instr_idx, instr) in vbc_func.instructions.iter().enumerate() {
+            let instr = if static_mirror == Some(instr_idx) { &Instruction::Nop } else { instr };
             if !flow.reachable[instr_idx] {
                 continue;
             }

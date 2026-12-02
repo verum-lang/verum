@@ -16773,21 +16773,20 @@ impl VbcCodegen {
             };
             if let Some(result_reg) = initialized {
                 self.ctx.emit_static_write(slot, result_reg);
-                // T0133 non-zero scalar initializers: the native cell
-                // (the `&STATIC as *T` view) must observe the ctor's
-                // value, not its zero default. For SCALAR statics the
-                // writeback is three instructions: materialise the cell
-                // address, machine-write the computed value through it.
-                // Wide cells stay zero-hydrated (their live consumers
-                // init with zeros; a non-zero wide literal is refused
-                // loudly at declaration — no silent two-view divergence).
+                // Source scalar reads, borrows and raw addresses already share their
+                // declaration's native storage. Other single-word raw views still
+                // receive the original complete runtime value.
                 let scalar_width = self
                     .ctx
                     .static_mut_byte_widths
                     .get(&name)
                     .copied()
                     .unwrap_or(8);
-                if scalar_width <= 8 {
+                let declared_scalar = result_type.as_ref().and_then(|ty| match ty {
+                    crate::TypeRef::Concrete(id) => crate::module::CType::native_scalar(*id),
+                    _ => None,
+                });
+                if scalar_width <= 8 && declared_scalar.is_none() {
                     let addr_reg = self.ctx.alloc_temp();
                     let mut a_ops = Vec::<u8>::with_capacity(4);
                     Self::write_reg(&mut a_ops, addr_reg.0);

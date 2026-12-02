@@ -70,6 +70,96 @@ pub fn declaration_origin<'a>(
     Ok(owner)
 }
 
+/// A source constructor declares the scope, type and final relocated slot once
+/// for both interpreters of the VBC stream.
+pub struct SourceStaticDeclaration {
+    pub constructor: FunctionId,
+    pub slot: u16,
+    pub thread_local: bool,
+    pub scalar: Option<TypeId>,
+    /// Relative byte offset after a redundant store from an older source producer.
+    pub legacy_mirror_end: Option<u32>,
+}
+
+impl VbcModule {
+    pub fn source_static_declarations(&self) -> Result<List<SourceStaticDeclaration>, Text> {
+        let mut declarations = List::new();
+        let mut slots = Map::new();
+        for &(id, _) in &self.global_ctors {
+            let Some(descriptor) = self.get_function(id) else { continue };
+            if !self.get_string(descriptor.name).is_some_and(|s| s.starts_with("__tls_init_")) { continue; }
+            let mut decoded;
+            let body = if descriptor.bytecode_length > 0 {
+                let bytes = self.bytecode.get(descriptor.bytecode_offset as usize..)
+                    .and_then(|b| b.get(..descriptor.bytecode_length as usize))
+                    .ok_or_else(|| Text::from("invalid source static initializer bytecode range"))?;
+                decoded = crate::bytecode::decode_instructions(bytes).map_err(|e| Text::from(e.to_string()))?;
+                crate::bytecode::jump_offsets_to_instr_indices(&mut decoded);
+                decoded.as_slice()
+            } else if let Some(instructions) = &descriptor.instructions {
+                instructions.as_slice()
+            } else {
+                continue;
+            };
+            let Some(destination) = static_initializer_destination(body) else { continue };
+            let slot = u16::try_from(destination.slot).map_err(|_| Text::from("invalid source static slot"))?;
+            let scalar = match descriptor.return_type {
+                TypeRef::Concrete(ty) if CType::native_scalar(ty).is_some() => Some(ty),
+                _ => None,
+            };
+            let identity = (destination.thread_local, scalar);
+            if slots.insert(slot, identity).is_some_and(|old| old != identity) {
+                return Err(format!("conflicting source static storage declarations for slot {slot}").into());
+            }
+            let legacy_mirror_end = scalar.and_then(|_| scalar_initializer_mirror(body, slot))
+                .and_then(|_| descriptor.bytecode_length.checked_sub(
+                    u32::try_from(crate::bytecode::instruction_size(body.last()?)).ok()?,
+                ));
+            declarations.push(SourceStaticDeclaration {
+                constructor: id, slot, thread_local: destination.thread_local, scalar, legacy_mirror_end,
+            });
+        }
+        Ok(declarations)
+    }
+}
+
+/// Older source producers mirrored a scalar into a separate raw cell after
+/// publishing it. Identify that exact suffix for tiers with one physical cell.
+pub fn scalar_initializer_mirror(body: &[Instruction], slot: u16) -> Option<usize> {
+    use crate::{encoding::decode_reg, instruction::MemSubOpcode};
+    let [.., Instruction::MemExtended { sub_op: address_op, operands: address },
+        Instruction::MemExtended { sub_op: write_op, operands: write }, Instruction::Ret { value }] = body else { return None };
+    if *address_op != MemSubOpcode::StaticMutAddr.to_byte() || *write_op != MemSubOpcode::PtrWrite.to_byte() { return None; }
+    let mut at = 0;
+    let pointer = decode_reg(address, &mut at).ok()?;
+    if address.get(at..)? != slot.to_le_bytes() { return None; }
+    at = 0;
+    if decode_reg(write, &mut at).ok()? != pointer || decode_reg(write, &mut at).ok()? != *value || write.get(at..)? != [8] { return None; }
+    let published = match body.get(body.len().checked_sub(4)?)? {
+        Instruction::ProgramStaticSet { slot: published, value: source } => *published == slot && source == value,
+        Instruction::TlsSet { slot: key, val } => val == value && matches!(
+            body.get(body.len().checked_sub(5)?), Some(Instruction::LoadI { dst, value }) if dst == key && *value == i64::from(slot)
+        ),
+        _ => false,
+    };
+    if !published { return None; }
+    let address_index = body.len() - 3;
+    let return_index = body.len() - 1;
+    let index_window = i64::try_from(address_index).ok()?..i64::try_from(return_index).ok()?;
+    // The caller supplies instruction displacements. A jump to the address
+    // or store would bypass the publication this mirror was emitted for.
+    for (index, op) in body[..address_index].iter().enumerate() {
+        let mut op = op.clone();
+        let mut enters = false;
+        crate::bytecode::map_control_offsets(&mut op, |offset| {
+            enters |= index_window.contains(&(index as i64 + i64::from(offset)));
+            offset
+        });
+        if enters { return None; }
+    }
+    Some(body.len() - 2)
+}
+
 /// The declaration supplies its root. A promoted name can add a nested scope.
 pub(crate) fn nominal_declaration_scope<'a>(
     descriptor: &TypeDescriptor, module: &'a str, string: impl Fn(StringId) -> Option<&'a str>,
