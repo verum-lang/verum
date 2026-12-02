@@ -27,8 +27,7 @@ module core.database.sqlite.native.l5_sql.codegen;
 //  * PnLimit — counter register + `Goto` back-edge
 //  * PnTableScan — `OpenRead` + `Rewind` + loop
 //  * PnInsert(Values) — for every row, lower constants + `Insert`
-//  (cursor_id = 0 on table root — real root
-//  resolution lands with the schema cache)
+//  using the target table's catalog root when compiling against a schema.
 //  * PnDelete — `OpenWrite` + `Rewind` + loop(Delete +
 //  Next)
 //  * PnTransaction — Begin/Commit/Rollback/Savepoint/Release
@@ -56,7 +55,7 @@ mount core.database.sqlite.native.l5_sql.ast.{
     CreateTableStmt,
 };
 mount core.database.sqlite.native.l5_sql.planner.{
-    PlanNode, PlanColumn, PlanError, DropPlanKind, TxAction, plan_error,
+    PlanNode, PlanColumn, PlanError, DropPlanKind, TxAction, plan_error, clone_table_ref,
 };
 mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
 mount core.database.sqlite.native.l4_vdbe.{
@@ -65,6 +64,7 @@ mount core.database.sqlite.native.l4_vdbe.{
     program_new,
 };
 mount core.database.sqlite.native.l5_sql.cost_annotated.CostAnnotatedPlan;
+mount core.database.sqlite.native.l6_session.schema_cache.SchemaCache;
 mount core.database.sqlite.native.l5_sql.access_planning.{
     AccessPlan, RangeBound, RangeOp, RoLt, RoLe, RoGt, RoGe,
 };
@@ -145,6 +145,8 @@ implement RegAlloc {
 
 public type affine CgState is {
     program: VdbeProgram,
+    bind_tables: Bool,
+    table_targets: List<TableRef>,
     regs: RegAlloc,
 
     // LIMIT plumbing — flat fields so the inner emitters can cheaply
@@ -171,9 +173,11 @@ public type affine CgState is {
     capture_cid: Int,
 };
 
-fn cg_state_new(sql: Text) -> CgState {
+fn cg_state_new(sql: Text, bind_tables: Bool) -> CgState {
     CgState {
         program: program_new(sql, 0),
+        bind_tables: bind_tables,
+        table_targets: [],
         regs: reg_alloc_new(),
         limit_reg: -1,
         limit_one_reg: -1,
@@ -214,15 +218,44 @@ fn cg_finalize(mut st: CgState) -> CgState {
     st
 }
 
+fn finish_program(st: CgState, catalog: Maybe<&SchemaCache>) -> Result<VdbeProgram, CodegenError> {
+    let CgState { program, regs, table_targets, .. } = cg_finalize(st);
+    let mut result = program.with_register_count(regs.used());
+    if table_targets.is_empty() { return Result.Ok(result); }
+    if let Maybe.Some(schema) = catalog {
+        let mut roots: List<Int> = [];
+        for table in &table_targets {
+            match schema.lookup_table(&table.schema, &table.name) {
+                Result.Ok(meta) => {
+                    let root = meta.root_page();
+                    if root <= 0 { return Result.Err(InvalidPlan(f"invalid catalog root for {table.name}")); }
+                    roots.push(root);
+                }
+                Result.Err(_) => { return Result.Err(InvalidPlan(f"unknown SQLite table {table.name}")); }
+            }
+        }
+        if !result.resolve_table_roots(&roots) {
+            return Result.Err(InvalidPlan("invalid table cursor relocation"));
+        }
+        return Result.Ok(result);
+    }
+    Result.Err(InvalidPlan("table cursor relocation requires a catalog"))
+}
+
 // -----------------------------------------------------------------------------
 // Entry point
 // -----------------------------------------------------------------------------
 
 public fn codegen(plan: &PlanNode, sql: Text) -> Result<VdbeProgram, CodegenError> {
-    let mut st = cg_state_new(sql);
+    codegen_with_catalog(plan, sql, Maybe.None)
+}
+
+public(in core.database.sqlite.native.l5_sql) fn codegen_with_catalog(
+    plan: &PlanNode, sql: Text, catalog: Maybe<&SchemaCache>,
+) -> Result<VdbeProgram, CodegenError> {
+    let mut st = cg_state_new(sql, catalog.is_some());
     emit_plan(&mut st, plan)?;
-    let CgState { program, regs, .. } = cg_finalize(st);
-    Result.Ok(program.with_register_count(regs.used()))
+    finish_program(st, catalog)
 }
 
 // -----------------------------------------------------------------------------
@@ -309,12 +342,12 @@ fn emit_project(
     // Aggregate pipeline: every projection column is an aggregate call.
     if all_aggregates(cols) {
         match child {
-            PnTableScan(ref _t, cid, n_cols) => {
-                return emit_aggregate_scan(st, cid, n_cols, cols, false, &ELit(LNull));
+            PnTableScan(ref table, cid, n_cols) => {
+                return emit_aggregate_scan(st, table, cid, n_cols, cols, false, &ELit(LNull));
             }
             PnFilter(ref gg, ref pred) => match gg.as_ref() {
-                PnTableScan(ref _t, cid, n_cols) => {
-                    return emit_aggregate_scan(st, cid, n_cols, cols, true, pred);
+                PnTableScan(ref table, cid, n_cols) => {
+                    return emit_aggregate_scan(st, table, cid, n_cols, cols, true, pred);
                 }
                 _ => {}
             },
@@ -362,18 +395,26 @@ fn emit_project(
 // Used by PnTableScan appearing on its own (rare — usually wrapped).
 // -----------------------------------------------------------------------------
 
+/// A negative address identifies an entry to resolve before the prepared
+/// program leaves codegen. Schema-free raw plans use their template roots.
+fn table_root(st: &mut CgState, table: &TableRef, template_root: Int) -> Int {
+    if !st.bind_tables { return template_root; }
+    st.table_targets.push(clone_table_ref(table));
+    -st.table_targets.len()
+}
+
 fn emit_table_scan(
     st: &mut CgState,
     table: &TableRef,
     cursor_id: Int,
     n_cols: Int,
 ) -> Result<(), CodegenError> {
-    let _ = table;
     // Declare the cursor if the program doesn't have it yet.
+    let root = table_root(st, table, 0);
     if cursor_id >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkTable, 0, n_cols);
+        let _ = st.program.declare_cursor(CkTable, root, n_cols);
     }
-    let _ = st.program.emit(OpenRead(cursor_id, 0, n_cols));
+    let _ = st.program.emit(OpenRead(cursor_id, root, n_cols));
     let rewind_idx = st.program.emit(Rewind(cursor_id, 0));
     let loop_top = st.program.instruction_count();
     // No body — bare scan just iterates. (Used mostly for tests.)
@@ -404,11 +445,11 @@ fn emit_scan_with_project(
     n_cols: Int,
     project_cols: &List<PlanColumn>,
 ) -> Result<(), CodegenError> {
-    let _ = table;
+    let root = table_root(st, table, 0);
     if cursor_id >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkTable, 0, n_cols);
+        let _ = st.program.declare_cursor(CkTable, root, n_cols);
     }
-    let _ = st.program.emit(OpenRead(cursor_id, 0, n_cols));
+    let _ = st.program.emit(OpenRead(cursor_id, root, n_cols));
     let rewind_idx = st.program.emit(Rewind(cursor_id, 0));
     let loop_top = st.program.instruction_count();
 
@@ -442,11 +483,11 @@ fn emit_scan_with_filter_project(
     predicate: &Expr,
     project_cols: &List<PlanColumn>,
 ) -> Result<(), CodegenError> {
-    let _ = table;
+    let root = table_root(st, table, 0);
     if cursor_id >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkTable, 0, n_cols);
+        let _ = st.program.declare_cursor(CkTable, root, n_cols);
     }
-    let _ = st.program.emit(OpenRead(cursor_id, 0, n_cols));
+    let _ = st.program.emit(OpenRead(cursor_id, root, n_cols));
     let rewind_idx = st.program.emit(Rewind(cursor_id, 0));
     let loop_top = st.program.instruction_count();
 
@@ -786,7 +827,7 @@ fn emit_except(
 // INNER / CROSS JOIN — nested-loop codegen
 //
 
-//  OpenRead(lcid, 0, ln); OpenRead(rcid, 0, rn);
+//  OpenRead(lcid, left_root, ln); OpenRead(rcid, right_root, rn);
 //  Rewind(lcid, end)
 // outer_loop:
 //  Rewind(rcid, outer_next)
@@ -820,17 +861,17 @@ fn emit_join_with_project(
     where_pred: &Expr,
     is_left_outer: Bool,
 ) -> Result<(), CodegenError> {
-    let _ = left_table;
-    let _ = right_table;
     // Declare both cursors if not already present.
+    let left_root = table_root(st, left_table, 0);
+    let right_root = table_root(st, right_table, 0);
     if left_cid >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkTable, 0, left_ncols);
+        let _ = st.program.declare_cursor(CkTable, left_root, left_ncols);
     }
     if right_cid >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkTable, 0, right_ncols);
+        let _ = st.program.declare_cursor(CkTable, right_root, right_ncols);
     }
-    let _ = st.program.emit(OpenRead(left_cid, 0, left_ncols));
-    let _ = st.program.emit(OpenRead(right_cid, 0, right_ncols));
+    let _ = st.program.emit(OpenRead(left_cid, left_root, left_ncols));
+    let _ = st.program.emit(OpenRead(right_cid, right_root, right_ncols));
 
     // Per-outer "matched_flag" for LEFT OUTER JOIN — tracks whether
     // any inner row matched the current outer row.
@@ -997,6 +1038,7 @@ fn all_aggregates(cols: &List<PlanColumn>) -> Bool {
 
 fn emit_aggregate_scan(
     st: &mut CgState,
+    table: &TableRef,
     src_cid: Int,
     src_n_cols: Int,
     cols: &List<PlanColumn>,
@@ -1049,10 +1091,11 @@ fn emit_aggregate_scan(
     }
 
     // Scan source.
+    let root = table_root(st, table, 0);
     if src_cid >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkTable, 0, src_n_cols);
+        let _ = st.program.declare_cursor(CkTable, root, src_n_cols);
     }
-    let _ = st.program.emit(OpenRead(src_cid, 0, src_n_cols));
+    let _ = st.program.emit(OpenRead(src_cid, root, src_n_cols));
     let rewind_idx = st.program.emit(Rewind(src_cid, 0));
     let loop_top = st.program.instruction_count();
 
@@ -1383,10 +1426,10 @@ fn emit_group_by(
 ) -> Result<(), CodegenError> {
     // HAVING is emitted in the flush path — see emit_having_expr below.
 
-    let (src_cid, src_n_cols, filter_pred) = match source {
-        PnTableScan(_, cid, n) => (cid, n, Maybe.None),
+    let (root, src_cid, src_n_cols, filter_pred) = match source {
+        PnTableScan(ref table, cid, n) => (table_root(st, table, 0), cid, n, Maybe.None),
         PnFilter(ref grand, ref pred) => match grand.as_ref() {
-            PnTableScan(_, cid, n) => (cid, n, Maybe.Some(pred)),
+            PnTableScan(ref table, cid, n) => (table_root(st, table, 0), cid, n, Maybe.Some(pred)),
             _ => { return Result.Err(unsupported("GROUP BY source must be a TableScan".clone())); }
         },
         _ => { return Result.Err(unsupported("GROUP BY source must be a TableScan".clone())); }
@@ -1437,12 +1480,12 @@ fn emit_group_by(
     let row_width = n_keys + buffer_arg_count;
 
     // --- Fill the ephemeral buffer ---
+    if src_cid >= st.program.cursor_count() {
+        let _ = st.program.declare_cursor(CkTable, root, src_n_cols);
+    }
     let sid = st.program.declare_cursor(CkTable, 0, row_width);
     let _ = st.program.emit(OpenEphemeral(sid, row_width));
-    if src_cid >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkTable, 0, src_n_cols);
-    }
-    let _ = st.program.emit(OpenRead(src_cid, 0, src_n_cols));
+    let _ = st.program.emit(OpenRead(src_cid, root, src_n_cols));
     let scan_rewind_idx = st.program.emit(Rewind(src_cid, 0));
     let scan_loop_top = st.program.instruction_count();
     let mut scan_skip_patch: Int = -1;
@@ -1744,11 +1787,11 @@ fn emit_distinct(
     match child {
         PnProject(ref grand, ref proj_cols) => {
             match grand.as_ref() {
-                PnTableScan(ref _t, cid, n) =>
-                    emit_distinct_pipeline(st, cid, n, proj_cols, false, &ELit(LNull)),
+                PnTableScan(ref table, cid, n) =>
+                    emit_distinct_pipeline(st, table, cid, n, proj_cols, false, &ELit(LNull)),
                 PnFilter(ref gg, ref pred) => match gg.as_ref() {
-                    PnTableScan(ref _t, cid, n) =>
-                        emit_distinct_pipeline(st, cid, n, proj_cols, true, pred),
+                    PnTableScan(ref table, cid, n) =>
+                        emit_distinct_pipeline(st, table, cid, n, proj_cols, true, pred),
                     _ => Result.Err(unsupported("DISTINCT over non-TableScan child pending".clone())),
                 },
                 _ => Result.Err(unsupported("DISTINCT over non-TableScan child pending".clone())),
@@ -1763,6 +1806,7 @@ fn emit_distinct(
 
 fn emit_distinct_pipeline(
     st: &mut CgState,
+    table: &TableRef,
     src_cid: Int,
     src_n_cols: Int,
     proj_cols: &List<PlanColumn>,
@@ -1771,14 +1815,15 @@ fn emit_distinct_pipeline(
 ) -> Result<(), CodegenError> {
     let n_proj = proj_cols.len();
 
+    let root = table_root(st, table, 0);
+    if src_cid >= st.program.cursor_count() {
+        let _ = st.program.declare_cursor(CkTable, root, src_n_cols);
+    }
     let sid = st.program.declare_cursor(CkTable, 0, n_proj);
     let _ = st.program.emit(OpenEphemeral(sid, n_proj));
 
     // Fill the ephemeral buffer with the projected rows.
-    if src_cid >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkTable, 0, src_n_cols);
-    }
-    let _ = st.program.emit(OpenRead(src_cid, 0, src_n_cols));
+    let _ = st.program.emit(OpenRead(src_cid, root, src_n_cols));
     let rewind_idx = st.program.emit(Rewind(src_cid, 0));
     let loop_top = st.program.instruction_count();
 
@@ -1879,11 +1924,11 @@ fn emit_sort(
     match child {
         PnProject(ref grand, ref proj_cols) => {
             match grand.as_ref() {
-                PnTableScan(ref _t, cid, n) =>
-                    emit_sort_pipeline(st, cid, n, proj_cols, terms, false, &ELit(LNull)),
+                PnTableScan(ref table, cid, n) =>
+                    emit_sort_pipeline(st, table, cid, n, proj_cols, terms, false, &ELit(LNull)),
                 PnFilter(ref gg, ref pred) => match gg.as_ref() {
-                    PnTableScan(ref _t, cid, n) =>
-                        emit_sort_pipeline(st, cid, n, proj_cols, terms, true, pred),
+                    PnTableScan(ref table, cid, n) =>
+                        emit_sort_pipeline(st, table, cid, n, proj_cols, terms, true, pred),
                     _ => Result.Err(unsupported("ORDER BY over non-TableScan child pending".clone())),
                 },
                 _ => Result.Err(unsupported("ORDER BY over non-TableScan child pending".clone())),
@@ -1895,6 +1940,7 @@ fn emit_sort(
 
 fn emit_sort_pipeline(
     st: &mut CgState,
+    table: &TableRef,
     src_cid: Int,
     src_n_cols: Int,
     proj_cols: &List<PlanColumn>,
@@ -1907,14 +1953,15 @@ fn emit_sort_pipeline(
     let dir_bits = dir_bits_of(terms);
 
     // Ephemeral sort buffer.
+    let root = table_root(st, table, 0);
+    if src_cid >= st.program.cursor_count() {
+        let _ = st.program.declare_cursor(CkTable, root, src_n_cols);
+    }
     let sid = st.program.declare_cursor(CkTable, 0, n_keys + n_proj);
     let _ = st.program.emit(OpenEphemeral(sid, n_keys + n_proj));
 
     // Source table scan.
-    if src_cid >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkTable, 0, src_n_cols);
-    }
-    let _ = st.program.emit(OpenRead(src_cid, 0, src_n_cols));
+    let _ = st.program.emit(OpenRead(src_cid, root, src_n_cols));
     let scan_rewind_idx = st.program.emit(Rewind(src_cid, 0));
     let scan_loop_top = st.program.instruction_count();
 
@@ -2227,18 +2274,12 @@ fn emit_insert(
     source: &PlanNode,
     on_conflict: &Maybe<SqlOnConflict>,
 ) -> Result<(), CodegenError> {
-    let _ = columns;
     let _ = on_conflict;
 
-    // Open a write cursor on the target table. Real root-page
-    // resolution needs the schema cache (L6). For v1 we declare
-    // cursor 0 with root_page=1 as a placeholder — this lets the
-    // program compile and the interpreter's generic OpenWrite path
-    // round-trip; end-to-end execution against a populated schema
-    // lands with L6.
-    let cursor_id = st.program.declare_cursor(CkTable, 1, columns.len());
+    let root = table_root(st, table, 1);
+    let cursor_id = st.program.declare_cursor(CkTable, root, columns.len());
     let _ = st.program.emit(Transaction(1));
-    let _ = st.program.emit(OpenWrite(cursor_id, 1, columns.len()));
+    let _ = st.program.emit(OpenWrite(cursor_id, root, columns.len()));
 
     match source {
         PnValues(ref rows, _) => {
@@ -2262,7 +2303,6 @@ fn emit_insert(
         _ => { return Result.Err(unsupported("INSERT source not PnValues".clone())); }
     }
     let _ = st.program.emit(Close(cursor_id));
-    let _ = table;
     Result.Ok(())
 }
 
@@ -2276,10 +2316,10 @@ fn emit_delete(
     _cursor_id_hint: Int,
     predicate: &Maybe<Expr>,
 ) -> Result<(), CodegenError> {
-    let _ = table;
-    let cursor_id = st.program.declare_cursor(CkTable, 1, 0);
+    let root = table_root(st, table, 1);
+    let cursor_id = st.program.declare_cursor(CkTable, root, 0);
     let _ = st.program.emit(Transaction(1));
-    let _ = st.program.emit(OpenWrite(cursor_id, 1, 0));
+    let _ = st.program.emit(OpenWrite(cursor_id, root, 0));
     let rewind_idx = st.program.emit(Rewind(cursor_id, 0));
     let loop_top = st.program.instruction_count();
 
@@ -2310,7 +2350,7 @@ fn emit_delete(
 //
 
 //  Transaction(1)
-//  OpenWrite(cid, root=1, n_cols)
+//  OpenWrite(cid, table_root, n_cols)
 //  Rewind(cid, end)
 // loop_top:
 //  [optional] pred_reg = emit_expr(pred) IfNot pred_reg → skip to Next
@@ -2331,7 +2371,6 @@ fn emit_update(
     assignments: &List<UpdateAssignment>,
     predicate: &Maybe<Expr>,
 ) -> Result<(), CodegenError> {
-    let _ = table;
     if n_cols <= 0 {
         return Result.Err(unsupported("UPDATE needs schema-resolved column count".clone()));
     }
@@ -2347,9 +2386,10 @@ fn emit_update(
         v = v + 1;
     }
 
-    let cursor_id = st.program.declare_cursor(CkTable, 1, n_cols);
+    let root = table_root(st, table, 1);
+    let cursor_id = st.program.declare_cursor(CkTable, root, n_cols);
     let _ = st.program.emit(Transaction(1));
-    let _ = st.program.emit(OpenWrite(cursor_id, 1, n_cols));
+    let _ = st.program.emit(OpenWrite(cursor_id, root, n_cols));
     let rewind_idx = st.program.emit(Rewind(cursor_id, 0));
     let loop_top = st.program.instruction_count();
 
@@ -3050,7 +3090,7 @@ fn emit_binary(
 //
 // Shape of the rowid-lookup lowering for `SELECT cols FROM t WHERE rowid = K`:
 //
-//      OpenRead(t_cur, root_page=0, n_cols)
+//      OpenRead(t_cur, table_root, n_cols)
 //      <emit K into key_reg>
 //      SeekGE(t_cur, key_reg, 1, end)        // cursor lands on row >= K
 //      RowIdOp(t_cur, rid_reg)
@@ -3075,10 +3115,15 @@ public fn codegen_annotated(
     annotated: &CostAnnotatedPlan,
     sql: Text,
 ) -> Result<VdbeProgram, CodegenError> {
-    let mut st = cg_state_new(sql);
+    codegen_annotated_with_catalog(annotated, sql, Maybe.None)
+}
+
+public(in core.database.sqlite.native.l5_sql) fn codegen_annotated_with_catalog(
+    annotated: &CostAnnotatedPlan, sql: Text, catalog: Maybe<&SchemaCache>,
+) -> Result<VdbeProgram, CodegenError> {
+    let mut st = cg_state_new(sql, catalog.is_some());
     emit_annotated(&mut st, annotated)?;
-    let CgState { program, regs, .. } = cg_finalize(st);
-    Result.Ok(program.with_register_count(regs.used()))
+    finish_program(st, catalog)
 }
 
 /// Recursive emitter over the annotated tree.  At each node:
@@ -3168,16 +3213,17 @@ fn emit_annotated_project_seek(
         PnFilter(ref child, _residual_or_full) => {
             let scan_node = &**child;
             match scan_node {
-                PnTableScan(ref _t, cid, n_cols) => {
+                PnTableScan(ref table, cid, n_cols) => {
+                    let root = table_root(st, table, 0);
                     match p.access_method() {
                         AmRowidLookup => {
-                            return emit_rowid_lookup_projected(st, cid, n_cols, p, cols);
+                            return emit_rowid_lookup_projected(st, cid, root, n_cols, p, cols);
                         }
                         AmIndexSeek(_) => {
-                            return emit_index_seek_projected(st, cid, n_cols, p, cols);
+                            return emit_index_seek_projected(st, cid, root, n_cols, p, cols);
                         }
                         AmIndexRangeScan(_) => {
-                            return emit_index_range_scan_projected(st, cid, n_cols, p, cols);
+                            return emit_index_range_scan_projected(st, cid, root, n_cols, p, cols);
                         }
                         AmCoveringIndexScan(_) => {
                             return emit_covering_index_scan_projected(st, cid, n_cols, p, cols);
@@ -3204,16 +3250,17 @@ fn emit_annotated_filter_seek(
         PnFilter(ref child, _residual_or_full) => {
             let scan_node = &**child;
             match scan_node {
-                PnTableScan(ref _t, cid, n_cols) => {
+                PnTableScan(ref table, cid, n_cols) => {
+                    let root = table_root(st, table, 0);
                     match p.access_method() {
                         AmRowidLookup => {
-                            return emit_rowid_lookup_bare(st, cid, n_cols, p);
+                            return emit_rowid_lookup_bare(st, cid, root, n_cols, p);
                         }
                         AmIndexSeek(_) => {
-                            return emit_index_seek_bare(st, cid, n_cols, p);
+                            return emit_index_seek_bare(st, cid, root, n_cols, p);
                         }
                         AmIndexRangeScan(_) => {
-                            return emit_index_range_scan_bare(st, cid, n_cols, p);
+                            return emit_index_range_scan_bare(st, cid, root, n_cols, p);
                         }
                         AmCoveringIndexScan(_) => {
                             return emit_covering_index_scan_bare(st, cid, n_cols, p);
@@ -3237,6 +3284,7 @@ fn emit_annotated_filter_seek(
 fn emit_rowid_seek_prologue(
     st: &mut CgState,
     cursor_id: Int,
+    root: Int,
     n_cols: Int,
     p: &AccessPlan,
 ) -> Result<(Int, Int, Int, Int, Int), CodegenError> {
@@ -3245,9 +3293,9 @@ fn emit_rowid_seek_prologue(
         return Result.Err(InvalidPlan(f"rowid lookup expected 1 seek key, got {n}"));
     }
     if cursor_id >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkTable, 0, n_cols);
+        let _ = st.program.declare_cursor(CkTable, root, n_cols);
     }
-    let _ = st.program.emit(OpenRead(cursor_id, 0, n_cols));
+    let _ = st.program.emit(OpenRead(cursor_id, root, n_cols));
 
     let key_reg = st.regs.alloc();
     match emit_expr(st, &p.seek_keys()[0], key_reg) {
@@ -3323,11 +3371,12 @@ fn read_ifnot_reg(st: &CgState, at: Int) -> Int {
 fn emit_rowid_lookup_projected(
     st: &mut CgState,
     cursor_id: Int,
+    root: Int,
     n_cols: Int,
     p: &AccessPlan,
     cols: &List<PlanColumn>,
 ) -> Result<(), CodegenError> {
-    let prologue = match emit_rowid_seek_prologue(st, cursor_id, n_cols, p) {
+    let prologue = match emit_rowid_seek_prologue(st, cursor_id, root, n_cols, p) {
         Result.Ok(t)  => t,
         Result.Err(e) => { return Result.Err(e); }
     };
@@ -3356,10 +3405,11 @@ fn emit_rowid_lookup_projected(
 fn emit_rowid_lookup_bare(
     st: &mut CgState,
     cursor_id: Int,
+    root: Int,
     n_cols: Int,
     p: &AccessPlan,
 ) -> Result<(), CodegenError> {
-    let prologue = match emit_rowid_seek_prologue(st, cursor_id, n_cols, p) {
+    let prologue = match emit_rowid_seek_prologue(st, cursor_id, root, n_cols, p) {
         Result.Ok(t)  => t,
         Result.Err(e) => { return Result.Err(e); }
     };
@@ -3415,11 +3465,12 @@ fn emit_rowid_lookup_bare(
 fn emit_index_seek_projected(
     st: &mut CgState,
     cursor_id: Int,
+    root: Int,
     n_cols: Int,
     p: &AccessPlan,
     cols: &List<PlanColumn>,
 ) -> Result<(), CodegenError> {
-    let prologue = match emit_index_seek_prologue(st, cursor_id, n_cols, p) {
+    let prologue = match emit_index_seek_prologue(st, cursor_id, root, n_cols, p) {
         Result.Ok(t)  => t,
         Result.Err(e) => { return Result.Err(e); }
     };
@@ -3444,10 +3495,11 @@ fn emit_index_seek_projected(
 fn emit_index_seek_bare(
     st: &mut CgState,
     cursor_id: Int,
+    root: Int,
     n_cols: Int,
     p: &AccessPlan,
 ) -> Result<(), CodegenError> {
-    let prologue = match emit_index_seek_prologue(st, cursor_id, n_cols, p) {
+    let prologue = match emit_index_seek_prologue(st, cursor_id, root, n_cols, p) {
         Result.Ok(t)  => t,
         Result.Err(e) => { return Result.Err(e); }
     };
@@ -3491,6 +3543,7 @@ type IndexSeekPrologue is {
 fn emit_index_seek_prologue(
     st: &mut CgState,
     cursor_id: Int,
+    root: Int,
     n_cols: Int,
     p: &AccessPlan,
 ) -> Result<IndexSeekPrologue, CodegenError> {
@@ -3502,13 +3555,13 @@ fn emit_index_seek_prologue(
     let t_cur = cursor_id;
     let idx_cur = cursor_id + 1;
     if t_cur >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkTable, 0, n_cols);
+        let _ = st.program.declare_cursor(CkTable, root, n_cols);
     }
     if idx_cur >= st.program.cursor_count() {
         let _ = st.program.declare_cursor(CkIndex, p.index_root_page(), n_keys + 1);
     }
 
-    let _ = st.program.emit(OpenRead(t_cur, 0, n_cols));
+    let _ = st.program.emit(OpenRead(t_cur, root, n_cols));
     let _ = st.program.emit(OpenIndex(idx_cur, p.index_root_page(), n_keys + 1));
 
     // Materialise seek key(s).  Allocates n_keys consecutive
@@ -3633,11 +3686,12 @@ type IndexRangeScanPrologue is {
 fn emit_index_range_scan_projected(
     st: &mut CgState,
     cursor_id: Int,
+    root: Int,
     n_cols: Int,
     p: &AccessPlan,
     cols: &List<PlanColumn>,
 ) -> Result<(), CodegenError> {
-    let prologue = match emit_range_scan_prologue(st, cursor_id, n_cols, p) {
+    let prologue = match emit_range_scan_prologue(st, cursor_id, root, n_cols, p) {
         Result.Ok(t)  => t,
         Result.Err(e) => { return Result.Err(e); }
     };
@@ -3660,10 +3714,11 @@ fn emit_index_range_scan_projected(
 fn emit_index_range_scan_bare(
     st: &mut CgState,
     cursor_id: Int,
+    root: Int,
     n_cols: Int,
     p: &AccessPlan,
 ) -> Result<(), CodegenError> {
-    let prologue = match emit_range_scan_prologue(st, cursor_id, n_cols, p) {
+    let prologue = match emit_range_scan_prologue(st, cursor_id, root, n_cols, p) {
         Result.Ok(t)  => t,
         Result.Err(e) => { return Result.Err(e); }
     };
@@ -3685,18 +3740,19 @@ fn emit_index_range_scan_bare(
 fn emit_range_scan_prologue(
     st: &mut CgState,
     cursor_id: Int,
+    root: Int,
     n_cols: Int,
     p: &AccessPlan,
 ) -> Result<IndexRangeScanPrologue, CodegenError> {
     let t_cur = cursor_id;
     let idx_cur = cursor_id + 1;
     if t_cur >= st.program.cursor_count() {
-        let _ = st.program.declare_cursor(CkTable, 0, n_cols);
+        let _ = st.program.declare_cursor(CkTable, root, n_cols);
     }
     if idx_cur >= st.program.cursor_count() {
         let _ = st.program.declare_cursor(CkIndex, p.index_root_page(), 2);
     }
-    let _ = st.program.emit(OpenRead(t_cur, 0, n_cols));
+    let _ = st.program.emit(OpenRead(t_cur, root, n_cols));
     let _ = st.program.emit(OpenIndex(idx_cur, p.index_root_page(), 2));
 
     // Emit start key from seek_keys (when present) OR from

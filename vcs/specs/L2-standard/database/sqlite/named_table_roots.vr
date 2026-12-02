@@ -1,0 +1,91 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, catalog, dml
+// @description: Read, update and delete rows in two separately named tables on one connection.
+module sqlite_named_table_roots_client;
+
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.common.error.DbError;
+mount core.database.sqlite.connection.{SqliteConnection, SqliteValue};
+
+const CREATE_A: Text = "CREATE TABLE red_rows (value INTEGER)";
+const CREATE_B: Text = "CREATE TABLE blue_rows (value INTEGER)";
+const INSERT_A: Text = "INSERT INTO red_rows (value) VALUES (19)";
+const INSERT_B: Text = "INSERT INTO blue_rows (value) VALUES (41)";
+const UPDATE_B: Text = "UPDATE blue_rows SET value = 53 WHERE value = 41";
+const DELETE_A: Text = "DELETE FROM red_rows WHERE value = 19";
+const INSERT_MISSING: Text = "INSERT INTO missing_rows (value) VALUES (97)";
+const BOTH: Text = "SELECT value FROM red_rows UNION ALL SELECT value FROM blue_rows";
+const JOINED: Text = "SELECT a.value, b.value FROM red_rows AS a JOIN blue_rows AS b ON a.value < b.value";
+const READ_A: Text = "SELECT value FROM red_rows";
+const READ_B: Text = "SELECT value FROM blue_rows";
+
+fn equals(row: &List<SqliteValue>, expected: Int) -> Bool {
+    if row.len() != 1 { return false; }
+    match &row[0] { SqliteValue.SvInt(value) => *value == expected, _ => false }
+}
+
+fn named_tables(connection: &mut SqliteConnection) -> Result<Int, DbError> {
+    connection.execute(&CREATE_A)?;
+    connection.execute(&CREATE_B)?;
+    connection.execute(&INSERT_A)?;
+    connection.execute(&INSERT_B)?;
+    let before = connection.query_all(&BOTH)?;
+    if before.len() != 2 || !equals(&before[0], 19) || !equals(&before[1], 41) {
+        return Result.Ok(2);
+    }
+    let joined = connection.query_first(&JOINED)?;
+    if joined.len() != 2 { return Result.Ok(8); }
+    match (&joined[0], &joined[1]) {
+        (SqliteValue.SvInt(left), SqliteValue.SvInt(right)) if *left == 19 && *right == 41 => {},
+        _ => { return Result.Ok(9); }
+    }
+
+    connection.execute(&UPDATE_B)?;
+    if !equals(&connection.query_first(&READ_A)?, 19)
+        || !equals(&connection.query_first(&READ_B)?, 53) { return Result.Ok(3); }
+
+    if connection.execute(&INSERT_MISSING).is_ok() { return Result.Ok(4); }
+    connection.execute(&DELETE_A)?;
+    let after = connection.query_all(&BOTH)?;
+    if after.len() != 1 || !equals(&after[0], 53) { return Result.Ok(5); }
+    Result.Ok(1)
+}
+
+fn probe_named_table_roots() -> Int {
+    let mut connection = match SqliteConnection.open_in_memory_admin() {
+        Result.Ok(value) => value, Result.Err(_) => return 6,
+    };
+    match named_tables(&mut connection) { Result.Ok(value) => value, Result.Err(_) => 7 }
+}
+
+const INSERT_MANY: Text = "INSERT INTO red_rows (value) VALUES (19), (7), (19)";
+const DISTINCT_ROWS: Text = "SELECT DISTINCT value FROM red_rows";
+const SORTED_ROWS: Text = "SELECT value FROM red_rows ORDER BY value DESC";
+
+fn materialized_rows(connection: &mut SqliteConnection) -> Result<Int, DbError> {
+    connection.execute(&CREATE_A)?;
+    connection.execute(&INSERT_MANY)?;
+    let distinct = connection.query_all(&DISTINCT_ROWS)?;
+    if distinct.len() != 2 { return Result.Ok(2); }
+    if !(equals(&distinct[0], 7) && equals(&distinct[1], 19))
+        && !(equals(&distinct[0], 19) && equals(&distinct[1], 7)) { return Result.Ok(3); }
+    let sorted = connection.query_all(&SORTED_ROWS)?;
+    if sorted.len() != 3 || !equals(&sorted[0], 19)
+        || !equals(&sorted[1], 19) || !equals(&sorted[2], 7) { return Result.Ok(4); }
+    Result.Ok(1)
+}
+
+fn probe_materialized_table_rows() -> Int {
+    let mut connection = match SqliteConnection.open_in_memory_admin() {
+        Result.Ok(value) => value, Result.Err(_) => return 5,
+    };
+    match materialized_rows(&mut connection) { Result.Ok(value) => value, Result.Err(_) => 6 }
+}
+
+fn main() {
+    assert_eq(probe_named_table_roots(), 1);
+    assert_eq(probe_materialized_table_rows(), 1);
+}

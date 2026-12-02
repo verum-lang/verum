@@ -175,6 +175,41 @@ implement VdbeProgram {
 
     public fn cursor_count(&self) -> Int { self.cursors.len() }
 
+    /// Resolve symbolic table roots in a newly emitted program before execution.
+    /// Logical cursors can be reopened on another table in a compound statement.
+    public(in core.database.sqlite.native) fn resolve_table_roots(&mut self, roots: &List<Int>) -> Bool {
+        let mut pc = 0;
+        while pc < self.instructions.len() {
+            let open = match &self.instructions[pc] {
+                Opcode.OpenRead(cursor, page, columns) if *page < 0 => Maybe.Some((*cursor, *page, *columns, false)),
+                Opcode.OpenWrite(cursor, page, columns) if *page < 0 => Maybe.Some((*cursor, *page, *columns, true)),
+                _ => Maybe.None,
+            };
+            if let Maybe.Some((cursor, page, columns, write)) = open {
+                let index = -(page + 1);
+                if index >= roots.len() { return false; }
+                let root = roots[index];
+                self.instructions[pc] = if write {
+                    Opcode.OpenWrite(cursor, root, columns)
+                } else {
+                    Opcode.OpenRead(cursor, root, columns)
+                };
+            }
+            pc += 1;
+        }
+        let mut i = 0;
+        while i < self.cursors.len() {
+            let page = self.cursors[i].root_page;
+            if page < 0 {
+                let index = -(page + 1);
+                if index >= roots.len() { return false; }
+                self.cursors[i].root_page = roots[index];
+            }
+            i += 1;
+        }
+        true
+    }
+
     /// Look up a cursor declaration by cursor_id. Returns Maybe.None when
     /// out of range; used by L6 bridge to seed row-stores.
     public fn get_cursor_decl(&self, i: Int) -> Maybe<CursorDecl> {

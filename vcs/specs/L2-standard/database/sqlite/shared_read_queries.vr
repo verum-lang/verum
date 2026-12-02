@@ -10,6 +10,11 @@ mount core.collections.list.List;
 mount core.database.common.error.DbError;
 mount core.database.sqlite.connection.{SqliteConnection, SqliteValue};
 
+const CREATE_ROWS: Text = "CREATE TABLE saved_rows (value INTEGER)";
+const INSERT_ROW: Text = "INSERT INTO saved_rows (value) VALUES (19)";
+const DELETE_ROWS: Text = "DELETE FROM saved_rows";
+const SELECT_ROWS: Text = "SELECT value FROM saved_rows";
+
 fn integer(row: &List<SqliteValue>, expected: Int) -> Bool {
     if row.len() != 1 { return false; }
     match &row[0] { SqliteValue.SvInt(value) => *value == expected, _ => false }
@@ -46,4 +51,30 @@ fn probe_read_rows() -> Int {
     match read(&connection) { Result.Ok(value) => value, Result.Err(_) => 9 }
 }
 
-fn main() { assert_eq(probe_read_rows(), 1); }
+fn persisted_value(connection: &mut SqliteConnection) -> Result<Int, DbError> {
+    connection.execute(&CREATE_ROWS)?;
+    connection.execute(&INSERT_ROW)?;
+    match connection.query_all(&DELETE_ROWS) {
+        Result.Err(DbError.QueryFailed { sql_state, .. }) => {
+            if sql_state.code() != &"25006" { return Result.Ok(2); }
+        }
+        _ => { return Result.Ok(3); }
+    }
+    let rows = connection.query_all(&SELECT_ROWS)?;
+    if rows.len() != 1 || !integer(&rows[0], 19) { return Result.Ok(4); }
+    connection.execute(&DELETE_ROWS)?;
+    let empty = connection.query_first(&SELECT_ROWS)?;
+    Result.Ok(if empty.is_empty() { 1 } else { 5 })
+}
+
+fn probe_read_after_write() -> Int {
+    let mut connection = match SqliteConnection.open_in_memory_admin() {
+        Result.Ok(value) => value, Result.Err(_) => return 6,
+    };
+    match persisted_value(&mut connection) { Result.Ok(value) => value, Result.Err(_) => 7 }
+}
+
+fn main() {
+    assert_eq(probe_read_rows(), 1);
+    assert_eq(probe_read_after_write(), 1);
+}

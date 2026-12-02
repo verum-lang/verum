@@ -42,7 +42,7 @@ mount core.database.sqlite.native.l5_sql.planner.{
 };
 mount core.database.sqlite.native.l6_session.schema_cache.SchemaCache;
 mount core.database.sqlite.native.l5_sql.codegen.{
-    codegen, codegen_annotated, CodegenError,
+    codegen, codegen_with_catalog, codegen_annotated_with_catalog, CodegenError,
 };
 mount core.database.sqlite.native.l5_sql.cost_annotated.{
     CostAnnotatedPlan, StatsCatalogue,
@@ -255,7 +255,7 @@ public fn compile_with_options(
     let mut program = if opts.use_cost_annotation {
         let annotated = annotate_with_cost_schema(&plan, &stats, schema);
         let explain = explain_annotated(&annotated);
-        let prog = match codegen_annotated(&annotated, sql.clone()) {
+        let prog = match codegen_annotated_with_catalog(&annotated, sql.clone(), Maybe.Some(schema)) {
             Result.Ok(p)  => p,
             Result.Err(e) => { return Result.Err(CeCodegen(e)); }
         };
@@ -265,7 +265,7 @@ public fn compile_with_options(
         let _ = explain;
         prog
     } else {
-        match codegen(&plan, sql.clone()) {
+        match codegen_with_catalog(&plan, sql.clone(), Maybe.Some(schema)) {
             Result.Ok(p)  => p,
             Result.Err(e) => { return Result.Err(CeCodegen(e)); }
         }
@@ -322,11 +322,9 @@ public fn compile_raw(sql: &Text) -> Result<VdbeProgram, CompileError> {
     }
 }
 
-/// Schema-aware compile. For SELECT over a known table, this path
-/// resolves column references (EColumn → EColumnRef) and emits a
-/// full TableScan loop with the table's real root_page + column
-/// count. Non-SELECT statements follow the same plan+codegen path
-/// as `compile`.
+/// Compile against the current catalog. Table reads and writes open
+/// the named table's root page. Column expressions in a SELECT,
+/// UPDATE or DELETE are resolved against that table's schema.
 public fn compile_with_schema(
     sql: &Text,
     schema: &SchemaCache,
@@ -347,7 +345,7 @@ public(in core.database.sqlite.native) fn compile_parsed_with_schema(
         Result.Ok(p)  => p,
         Result.Err(e) => { return Result.Err(CePlan(e)); }
     };
-    let mut program = match codegen(&plan, sql) {
+    let mut program = match codegen_with_catalog(&plan, sql, Maybe.Some(schema)) {
         Result.Ok(p)  => p,
         Result.Err(e) => { return Result.Err(CeCodegen(e)); }
     };
