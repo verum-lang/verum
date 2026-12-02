@@ -8,7 +8,7 @@ use verum_modules::ModuleDependencies;
 pub(super) struct CapturedResultSite {
     pub function: verum_ast::Span,
     pub parameter: u16,
-    pub input_span: verum_ast::Span,
+    pub binder: Text,
     pub input: Text,
     pub method: Text,
     pub declared_protocol: Option<Text>,

@@ -7,10 +7,96 @@ use crate::{Type, TypeError};
 use verum_ast::{ExprKind, FunctionBody, FunctionDecl, FunctionParamKind, PatternKind, Span};
 use verum_common::{List, Map, Set, Shared, Text};
 
-/// Identify calls whose result becomes the return value of a move closure
-/// over a named input. Syntax locates candidates. The selected method and the
-/// diagnosed escaping loan are independently checked in the declaring scope.
-pub(super) fn captured_result_calls(function: &FunctionDecl) -> List<(usize, Span, Text)> {
+/// The declared input whose shared method supplies a value in the returned
+/// computation. A captured factory argument and an invocation argument have
+/// different lifetimes even when they have the same generic type.
+pub(super) struct ReceiverResultCall<'a> {
+    pub outer: Option<usize>,
+    pub span: Span,
+    pub method: &'a Text,
+    input: &'a Text,
+    binder: &'a Text,
+}
+
+fn simple_binding(pattern: &verum_ast::Pattern) -> Option<&Text> {
+    match &pattern.kind {
+        PatternKind::Ident {
+            name,
+            mutable: false,
+            by_ref: false,
+            subpattern: None,
+        } => Some(&name.name),
+        _ => None,
+    }
+}
+
+fn leaves_input_visible(pattern: &verum_ast::Pattern, local: &Text) -> bool {
+    match &pattern.kind {
+        PatternKind::Ident {
+            name,
+            subpattern: None,
+            ..
+        } => &name.name != local,
+        PatternKind::Wildcard => true,
+        _ => false,
+    }
+}
+
+fn return_block_keeps_inputs(
+    block: &verum_ast::Block,
+    function: &FunctionDecl,
+    parameters: &[verum_ast::expr::ClosureParam],
+    remaining: &mut usize,
+) -> Option<bool> {
+    let mut patterns = List::new();
+    *remaining = remaining.checked_sub(block.stmts.len())?;
+    for statement in &block.stmts {
+        let verum_ast::StmtKind::Let {
+            pattern,
+            value: Some(_),
+            ..
+        } = &statement.kind
+        else {
+            return Some(false);
+        };
+        patterns.push(pattern);
+    }
+    while let Some(pattern) = patterns.pop() {
+        *remaining = remaining.checked_sub(1)?;
+        match &pattern.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Tuple(items) if items.len() <= *remaining => patterns.extend(items.iter()),
+            PatternKind::Ident {
+                name,
+                subpattern: None,
+                ..
+            } => {
+                *remaining = remaining
+                    .checked_sub(function.params.len().saturating_add(parameters.len()))?;
+                let outside = function.params.iter().all(|param| {
+                    matches!(&param.kind, FunctionParamKind::Regular { pattern, .. }
+                        if leaves_input_visible(pattern, &name.name))
+                });
+                if !outside
+                    || !parameters
+                        .iter()
+                        .all(|param| leaves_input_visible(&param.pattern, &name.name))
+                {
+                    return Some(false);
+                }
+            }
+            _ => return Some(false),
+        }
+        if patterns.len() > *remaining {
+            return None;
+        }
+    }
+    Some(true)
+}
+
+/// Syntax identifies candidate return sites. The bound declaration, selected
+/// receiver, rigid input type and lifetime are checked in the declaring scope.
+pub(super) fn captured_result_calls(function: &FunctionDecl) -> List<ReceiverResultCall<'_>> {
     let value = match function.body.as_ref() {
         Some(FunctionBody::Block(block)) if block.stmts.is_empty() => block.expr.as_deref(),
         Some(FunctionBody::Expr(value)) => Some(value),
@@ -19,7 +105,7 @@ pub(super) fn captured_result_calls(function: &FunctionDecl) -> List<(usize, Spa
     let Some(value) = value else {
         return List::new();
     };
-    let mut pending = List::from_single((value, None));
+    let mut pending = List::from_single((value, None::<(bool, &[verum_ast::expr::ClosureParam])>));
     let mut calls = List::new();
     let mut remaining = MAX_SOURCE_CALL_STEPS;
     while let Some((value, closure)) = pending.pop() {
@@ -32,56 +118,41 @@ pub(super) fn captured_result_calls(function: &FunctionDecl) -> List<(usize, Spa
         }
         match &value.kind {
             ExprKind::Block(block) => {
-                let cost = block
-                    .stmts
-                    .len()
-                    .saturating_mul(function.params.len().saturating_add(1));
-                let Some(next) = remaining.checked_sub(cost) else {
-                    return List::new();
-                };
-                remaining = next;
-                let keeps_inputs = block.stmts.iter().all(|statement| {
-                    let verum_ast::StmtKind::Let { pattern, value: Some(_), .. } = &statement.kind
-                        else { return false };
-                    match &pattern.kind {
-                        PatternKind::Wildcard => true,
-                        PatternKind::Ident { name, subpattern: None, .. } => function.params.iter().all(|parameter|
-                            matches!(&parameter.kind, FunctionParamKind::Regular {pattern, ..}
-                                if matches!(&pattern.kind, PatternKind::Ident { name: original, .. } if original.name != name.name)
-                                    || matches!(&pattern.kind, PatternKind::Wildcard))),
-                        _ => false,
-                    }
-                });
-                if !keeps_inputs {
-                    continue;
+                match return_block_keeps_inputs(
+                    block,
+                    function,
+                    closure.map_or(&[], |(_, params)| params),
+                    &mut remaining,
+                ) {
+                    None => return List::new(),
+                    Some(false) => continue,
+                    Some(true) => {}
                 }
                 if let Some(tail) = block.expr.as_deref() {
-                    pending.push((tail, closure));
+                    pending.push((tail, closure))
                 }
             }
             ExprKind::Paren(inner) => pending.push((inner.as_ref(), closure)),
             ExprKind::Tuple(items) if items.len() <= remaining => {
-                pending.extend(items.iter().map(|item| (item, closure)));
+                pending.extend(items.iter().map(|item| (item, closure)))
             }
             ExprKind::Record {
                 fields, base: None, ..
-            } if fields.len() <= remaining => {
-                pending.extend(
-                    fields
-                        .iter()
-                        .filter_map(|field| field.value.as_ref())
-                        .map(|field| (field, closure)),
-                );
-            }
+            } if fields.len() <= remaining => pending.extend(
+                fields
+                    .iter()
+                    .filter_map(|field| field.value.as_ref())
+                    .map(|field| (field, closure)),
+            ),
             ExprKind::Closure {
-                move_: true,
+                move_,
                 async_: false,
                 contexts,
                 params,
                 body,
                 ..
             } if closure.is_none() && contexts.is_empty() => {
-                pending.push((body.as_ref(), Some(params.as_slice())));
+                pending.push((body.as_ref(), Some((*move_, params.as_slice()))));
             }
             ExprKind::MethodCall {
                 receiver,
@@ -89,39 +160,66 @@ pub(super) fn captured_result_calls(function: &FunctionDecl) -> List<(usize, Spa
                 args,
                 type_args,
             } if args.is_empty() && type_args.is_empty() => {
-                let Some(parameters) = closure else { continue };
+                let Some((captures, parameters)) = closure else {
+                    continue;
+                };
+                let ExprKind::Path(path) = &super::write_places::unparen(receiver).kind else {
+                    continue;
+                };
+                let Some(name) = path.as_ident() else {
+                    continue;
+                };
                 let Some(next) =
-                    remaining.checked_sub(function.params.len().saturating_add(parameters.len()))
+                    remaining.checked_sub(parameters.len().saturating_add(function.params.len()))
                 else {
                     return List::new();
                 };
                 remaining = next;
-                let Some(index) = forwarded_parameter_index(function, receiver) else {
-                    continue;
-                };
-                let FunctionParamKind::Regular { pattern, ty, .. } = &function.params[index].kind
-                else {
-                    continue;
-                };
-                let PatternKind::Ident { name, .. } = &pattern.kind else {
-                    continue;
-                };
-                if !matches!(ty.kind, verum_ast::TypeKind::Path(_)) {
-                    continue;
-                }
-                if parameters
-                    .iter()
-                    .all(|parameter| match &parameter.pattern.kind {
+                if parameters.iter().any(|param| {
+                    !matches!(
+                        param.pattern.kind,
                         PatternKind::Ident {
-                            name: inner,
                             subpattern: None,
                             ..
-                        } => inner.name != name.name,
-                        PatternKind::Wildcard => true,
-                        _ => false,
+                        } | PatternKind::Wildcard
+                    )
+                }) {
+                    continue;
+                }
+                let invocation_input = parameters.iter().find(|parameter| {
+                    matches!(&parameter.pattern.kind, PatternKind::Ident { name: local, .. }
+                        if local.name == name.name)
+                });
+                let input = if let Some(parameter) = invocation_input {
+                    simple_binding(&parameter.pattern)
+                        .zip(parameter.ty.as_ref())
+                        .map(|(input, ty)| (None, input, ty))
+                } else if captures {
+                    forwarded_parameter_index(function, receiver).and_then(|index| {
+                        let FunctionParamKind::Regular { pattern, ty, .. } =
+                            &function.params[index].kind
+                        else {
+                            return None;
+                        };
+                        Some((Some(index), simple_binding(pattern)?, ty))
                     })
-                {
-                    calls.push((index, value.span, method.name.clone()));
+                } else {
+                    None
+                };
+                let Some((outer, input, ty)) = input else {
+                    continue;
+                };
+                let verum_ast::TypeKind::Path(binder) = &ty.kind else {
+                    continue;
+                };
+                if let Some(binder) = binder.as_ident() {
+                    calls.push(ReceiverResultCall {
+                        outer,
+                        input,
+                        binder: &binder.name,
+                        span: value.span,
+                        method: &method.name,
+                    });
                 }
             }
             _ => {}
@@ -196,23 +294,18 @@ impl TypeChecker {
         if !matches!(func.kind, ExprKind::Path(_)) || args.len() > MAX_SOURCE_CALL_STEPS {
             return None;
         }
+        if args
+            .iter()
+            .any(|arg| forwarded_parameter_index(function, arg).is_none())
+        {
+            return None;
+        }
         let mut parameters = Map::new();
-        for arg in args {
-            let index = forwarded_parameter_index(function, arg)?;
-            let FunctionParamKind::Regular { ty, .. } = &function.params[index].kind else {
-                return None;
-            };
-            let verum_ast::TypeKind::Path(path) = &ty.kind else {
-                continue;
-            };
-            let Some(name) = path.as_ident() else {
-                continue;
-            };
-            let Some(position) = function.generics.iter().position(|parameter|
-                matches!(&parameter.kind, verum_ast::ty::GenericParamKind::Type { name: bound, .. } if bound.name == name.name)
-            ) else { continue };
-            if let Some(Type::Var(variable)) = self.ctx.lookup_type(name.name.as_str()) {
-                parameters.insert(*variable, u16::try_from(position).ok()?);
+        for (index, parameter) in function.generics.iter().enumerate() {
+            if let verum_ast::ty::GenericParamKind::Type { name, .. } = &parameter.kind
+                && let Some(Type::Var(variable)) = self.ctx.lookup_type(name.name.as_str())
+            {
+                parameters.insert(*variable, u16::try_from(index).ok()?);
             }
         }
         (!parameters.is_empty()).then_some(ReceiverResultForwarder {
@@ -231,32 +324,13 @@ impl TypeChecker {
         if function.generics.is_empty() {
             return sites;
         }
-        for (index, span, method) in captured_result_calls(function) {
-            let input = &function.params[index];
-            let FunctionParamKind::Regular { pattern, ty, .. } = &input.kind else {
-                continue;
-            };
-            let PatternKind::Ident {
-                name,
-                mutable: false,
-                by_ref: false,
-                subpattern: None,
-            } = &pattern.kind
-            else {
-                continue;
-            };
-            let verum_ast::TypeKind::Path(path) = &ty.kind else {
-                continue;
-            };
-            let Some(binder) = path.as_ident() else {
-                continue;
-            };
+        for call in captured_result_calls(function) {
             let Some(parameter) = function
                 .generics
                 .iter()
                 .position(|parameter| {
                     matches!(&parameter.kind,
-                verum_ast::ty::GenericParamKind::Type {name, ..} if name.name == binder.name)
+                verum_ast::ty::GenericParamKind::Type {name, ..} if &name.name == call.binder)
                 })
                 .and_then(|index| u16::try_from(index).ok())
             else {
@@ -264,13 +338,13 @@ impl TypeChecker {
             };
             if sites
                 .insert(
-                    span,
+                    call.span,
                     CapturedResultSite {
                         function: function.span,
                         parameter,
-                        input_span: input.span,
-                        input: name.name.clone(),
-                        method,
+                        binder: call.binder.clone(),
+                        input: call.input.clone(),
+                        method: call.method.clone(),
                         declared_protocol: None,
                     },
                 )
@@ -306,9 +380,13 @@ impl TypeChecker {
         if site.input != *input {
             return None;
         }
-        let Some(formal) = self.type_registry.lookup_var(site.input_span, input) else {
+        let Some(Type::Var(binder)) = self.ctx.lookup_type(site.binder.as_str()) else {
             return None;
         };
+        let formal = &self.ctx.env.lookup(input)?.ty;
+        if !self.unifier.is_rigid(*binder) || !self.types_equivalent(formal, &Type::Var(*binder)) {
+            return None;
+        }
         let Some(selected) = self.type_registry.bound_member(span) else {
             return None;
         };
@@ -569,62 +647,48 @@ impl TypeChecker {
             msg:format!("cannot establish that {}.{} for {subject} returns without borrowing the captured receiver{input}", requirement.protocol, requirement.method).into(),span:site })
     }
 
-    /// Reconstruct the subject from the selected declaration's input
-    /// telescope as a whole value passes through a series of generic calls.
+    /// Reconstruct a selected declaration's quantified subjects from its
+    /// whole callable type. An input of a returned computation may be the
+    /// only occurrence of a quantified type on a zero-argument factory.
     pub(super) fn check_forwarded_receiver_requirements(
         &mut self,
-        function: &FunctionDecl,
+        scheme: &crate::context::TypeScheme,
         arguments: &[Type],
-        requirements: &[crate::context::ReceiverResultRequirement],
+        output: &Type,
         site: Span,
     ) -> crate::Result<()> {
-        for condition in requirements {
-            let generic = function.generics.get(usize::from(condition.parameter));
-            let Some(verum_ast::ty::GenericParamKind::Type { name, .. }) =
-                generic.map(|parameter| &parameter.kind)
-            else {
-                return Err(TypeError::OtherWithCodeSpanned {
-                    code: "E312".into(),
-                    msg: "a forwarded receiver-result requirement lost its type parameter".into(),
-                    span: site,
-                });
-            };
-            let mut matching =
-                function
-                    .params
-                    .iter()
-                    .zip(arguments)
-                    .filter_map(|(parameter, actual)| {
-                        let FunctionParamKind::Regular { ty, .. } = &parameter.kind else {
-                            return None;
-                        };
-                        let verum_ast::TypeKind::Path(path) = &ty.kind else {
-                            return None;
-                        };
-                        (path.as_ident()?.name == name.name).then_some(actual)
-                    });
-            let Some(subject) = matching.next() else {
-                return Err(TypeError::OtherWithCodeSpanned {
-                    code: "E312".into(),
-                    msg: format!(
-                        "cannot identify the input carrying receiver-result parameter {}",
-                        name.name
-                    )
+        if scheme.receiver_results.is_empty() {
+            return Ok(());
+        }
+        let invalid = || TypeError::OtherWithCodeSpanned {
+            code: "E312".into(),
+            msg:
+                "cannot establish the instantiated type of a forwarded receiver-result requirement"
                     .into(),
-                    span: site,
-                });
-            };
-            if matching.any(|other| !self.types_equivalent(other, subject)) {
-                return Err(TypeError::OtherWithCodeSpanned {
-                    code: "E312".into(),
-                    msg: "a forwarded receiver-result requirement has incompatible input types"
-                        .into(),
-                    span: site,
-                });
-            }
-            let mut instantiated = condition.clone();
-            instantiated.subject = subject.clone();
-            self.prove_receiver_result(&instantiated, site)?;
+            span: site,
+        };
+        let instance = scheme.try_instantiate().map_err(|_| invalid())?;
+        let Type::Function {
+            params,
+            return_type,
+            ..
+        } = &instance.ty
+        else {
+            return Err(invalid());
+        };
+        let mut matcher = crate::unify::Unifier::new();
+        if params.len() != arguments.len()
+            || params
+                .iter()
+                .zip(arguments)
+                .any(|(formal, actual)| matcher.unify(formal, actual, site).is_err())
+            || matcher.unify(return_type, output, site).is_err()
+        {
+            return Err(invalid());
+        }
+        for mut condition in instance.receiver_results {
+            condition.subject = matcher.try_apply(&condition.subject, site)?;
+            self.prove_receiver_result(&condition, site)?;
         }
         Ok(())
     }
@@ -639,7 +703,7 @@ impl TypeChecker {
         &self,
         declaration: &FunctionDecl,
         arguments: &[Type],
-        calls: &[(usize, Span, Text)],
+        calls: &[ReceiverResultCall<'_>],
         checker: &mut TypeChecker,
         graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
         remaining: &mut usize,
@@ -651,7 +715,9 @@ impl TypeChecker {
             .into_iter()
             .chain(checker.take_deferred_errors())
             .collect::<List<_>>();
-        for &(index, span, _) in calls {
+        for call in calls {
+            let Some(index) = call.outer else { continue };
+            let span = call.span;
             let Some(BoundMember {
                 receiver,
                 protocol,

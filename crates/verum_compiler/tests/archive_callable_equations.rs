@@ -241,6 +241,82 @@ fn generic_receivers_publish_only_the_conditions_from_a_checked_body() {
     }
 }
 
+#[test]
+fn a_factory_checks_duplicate_on_the_owned_input_of_its_returned_function() {
+    let source = r#"
+        module archive.equalities;
+        public type Duplicate is protocol { fn duplicate(&self)->Self; };
+        public fn duplicate_pair<A:Duplicate>()->async fn(A)->(A,A) {
+            |item:A| -> (A,A) {(item.duplicate(),item)}
+        }
+        public fn relay<B:Duplicate>()->async fn(B)->(B,B) { duplicate_pair<B>() }
+        public fn make<T:Duplicate>()->async fn(T)->(T,T) { relay<T>() }
+    "#;
+    let mut ast = parse(source);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, source);
+    assert!(failures.is_empty(), "{failures:?}");
+    let unchecked = VbcCodegen::with_config(CodegenConfig::new(OWNER))
+        .collect_declaration_interface(&[&ast])
+        .unwrap();
+    assert!(publish(&unchecked).unwrap_err().contains("receiver-result"));
+    checker.commit_resolved_call_targets(&mut ast);
+    for interface in [true, false] {
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface {
+            codegen.collect_declaration_interface(&[&ast])
+        } else {
+            codegen.compile_module(&ast)
+        }
+        .expect("checked computation");
+        let metadata = publish(&module).expect("validated archive and sidecar");
+        for factory in ["duplicate_pair", "relay", "make"] {
+            let signature = metadata
+                .functions
+                .get(&format!("{OWNER}.{factory}").into())
+                .and_then(|item| item.source_signature.as_ref())
+                .unwrap();
+            let conditions =
+                verum_ast::source_signature::checked_receiver_results(signature).unwrap();
+            assert_eq!(conditions.len(), 1, "{factory}");
+            assert_eq!(conditions[0].parameter, 0);
+            assert_eq!(conditions[0].method.as_str(), "duplicate");
+            assert_eq!(
+                conditions[0].protocol.as_str(),
+                "archive.equalities.Duplicate"
+            );
+        }
+        for eager in [false, true] {
+            for (field, allowed) in [("self.link", true), ("&self.value", false)] {
+                let client = format!(
+                    "mount archive.equalities.{{Duplicate,make}};
+                    type Payload is {{ link:&Int, value:Int }};
+                    implement Duplicate for Payload {{fn duplicate(&self)->Self {{
+                        Payload {{link:{field}, value:self.value}}
+                    }} }}
+                    fn build()->async fn(Payload)->(Payload,Payload) {{ make<Payload>() }}"
+                );
+                let errors = consumer_errors(&metadata, &client, eager);
+                if allowed {
+                    assert!(
+                        errors.is_empty(),
+                        "interface={interface} eager={eager}: {errors:?}"
+                    );
+                } else {
+                    assert!(
+                        errors
+                            .iter()
+                            .any(|e| e.contains("E312") && e.contains("duplicate")),
+                        "interface={interface} eager={eager}: {errors:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn consumer_errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<Text> {
     let metadata = Shared::new(metadata.clone()).into_arc();
     let mut checker = if eager {

@@ -105,25 +105,26 @@ pub fn set_checked_receiver_results(
     });
 }
 
-/// A checked body can attach a result condition only to the type of an
-/// owned parameter with an applicable protocol bound. Preserve that boundary
-/// when deciding whether a body-free declaration can stand on its own.
+/// A reusable computation can duplicate an owned factory input, or an input
+/// it receives when invoked. A body-free declaration must distinguish a
+/// checked empty condition from the absence of that evidence.
 pub fn needs_checked_receiver_results(function: &FunctionDecl) -> bool {
+    let Some(output) = function.return_type.as_ref() else {
+        return false;
+    };
     if function.generics.is_empty()
         || function.is_method()
         || function.extern_abi.is_some()
-        || function.return_type.as_ref().is_none_or(|ty| {
-            matches!(
-                ty.kind,
-                TypeKind::Unit
-                    | TypeKind::Never
-                    | TypeKind::Bool
-                    | TypeKind::Int
-                    | TypeKind::Float
-                    | TypeKind::Char
-                    | TypeKind::Text
-            )
-        })
+        || matches!(
+            output.kind,
+            TypeKind::Unit
+                | TypeKind::Never
+                | TypeKind::Bool
+                | TypeKind::Int
+                | TypeKind::Float
+                | TypeKind::Char
+                | TypeKind::Text
+        )
     {
         return false;
     }
@@ -154,9 +155,61 @@ pub fn needs_checked_receiver_results(function: &FunctionDecl) -> bool {
             }
         }
     }
-    function.params.iter().any(|parameter|
-        matches!(&parameter.kind, FunctionParamKind::Regular { ty, .. }
-            if matches!(&ty.kind, TypeKind::Path(path) if path.as_ident().is_some_and(|id| bounded.contains(&id.name)))))
+    if bounded.is_empty() {
+        return false;
+    }
+    let names_bound = |ty: &crate::Type| {
+        matches!(&ty.kind,
+        TypeKind::Path(path) if path.as_ident().is_some_and(|id| bounded.contains(&id.name)))
+    };
+    if function.params.iter().any(|parameter| {
+        matches!(&parameter.kind,
+        FunctionParamKind::Regular { ty, .. } if names_bound(ty))
+    }) {
+        return true;
+    }
+
+    // Nominal applications can store a callable with an invocation parameter
+    // drawn from their type arguments. For a bare callable the parameter
+    // types are directly available in the header.
+    let mut pending = List::from_single((output, false));
+    let mut remaining = MAX_NODES;
+    while let Some((ty, input)) = pending.pop() {
+        let Some(next) = remaining.checked_sub(1) else {
+            return true;
+        };
+        remaining = next;
+        if input && names_bound(ty) {
+            return true;
+        }
+        match &ty.kind {
+            TypeKind::Generic { args, .. } if args.len() <= remaining => {
+                pending.extend(args.iter().filter_map(|arg| match arg {
+                    crate::ty::GenericArg::Type(arg) => Some((arg, true)),
+                    _ => None,
+                }))
+            }
+            TypeKind::Function {
+                params,
+                return_type,
+                ..
+            } if params.len() < remaining => {
+                pending.extend(params.iter().map(|param| (param, true)));
+                pending.push((return_type.as_ref(), false));
+            }
+            TypeKind::Tuple(items) if items.len() <= remaining => {
+                pending.extend(items.iter().map(|item| (item, input)))
+            }
+            TypeKind::Generic { .. } | TypeKind::Function { .. } | TypeKind::Tuple(_) => {
+                return true;
+            }
+            _ => {}
+        }
+        if pending.len() > remaining {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn type_declaration_constraint_features(declaration: &crate::TypeDecl) -> Result<SourceConstraintFeatures> {

@@ -1071,7 +1071,7 @@ impl TypeChecker {
             }
             if verum_ast::source_signature::checked_receiver_results(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
                 let checked = self.scheme_from_source_function(&declaration, owner.as_str())?;
-                self.check_forwarded_receiver_requirements(&declaration, &arguments, &checked.receiver_results, site)?;
+                self.check_forwarded_receiver_requirements(&checked, &arguments, return_type, site)?;
             }
             let Some(expression) = Self::source_forwarding_expression(&declaration) else { break };
             let captures = super::captured_result_conditions::captured_result_calls(&declaration);
@@ -1090,7 +1090,7 @@ impl TypeChecker {
             }
             if !captures.is_empty() {
                 let checked = checker.scheme_from_source_function(&declaration, owner.as_str())?;
-                self.check_forwarded_receiver_requirements(&declaration, &arguments, &checked.receiver_results, site)?;
+                self.check_forwarded_receiver_requirements(&checked, &arguments, return_type, site)?;
                 self.check_captured_receiver_results(&declaration, &arguments, &captures,
                     &mut checker, &graph, &mut remaining, site)?;
                 break;
