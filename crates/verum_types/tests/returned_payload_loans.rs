@@ -507,6 +507,40 @@ fn retaining_a_named_body_keeps_the_ascribed_callable_monomorphic() {
 }
 
 #[test]
+fn a_returned_closure_checks_the_concrete_member_on_its_owned_capture() {
+    let api = "public type Duplicate is protocol { fn duplicate(&self)->Self; };
+        public type Other is protocol { fn duplicate(&self)->Self; };
+        public type Work<T> is { public run:fn()->T };
+        public fn prepare<T:Duplicate>(item:T)->Work<T> {
+            Work {run:move || -> T {item.duplicate()}}
+        }
+        public fn through<T:Duplicate>(item:T)->Work<T> {prepare(item)}";
+    for (field, lends) in [("self.ptr", false), ("&self.marker", true)] {
+        let other = if lends { "self.ptr" } else { "&self.marker" };
+        for expression in ["prepare(item)", "through(item)", "let f = through; f(item)"] {
+            let client = format!("mount api.{{Duplicate,Other,Work,prepare,through}};
+                type Payload is {{ptr:&Int, marker:Int}};
+                implement Other for Payload {{
+                    fn duplicate(&self)->Self {{Payload{{ptr:{other},marker:self.marker}}}}
+                }}
+                implement Duplicate for Payload {{
+                    fn duplicate(&self)->Self {{Payload{{ptr:{field},marker:self.marker}}}}
+                }}
+                fn build(incoming:&Int)->Work<Payload> {{
+                    let item=Payload{{ptr:incoming,marker:9}}; {expression}
+                }}");
+            let errors = imported_diagnostics([("api", api.into()), ("consumer", client.into())]);
+            if lends {
+                assert!(errors.iter().any(|e| e.contains("captured receiver") && e.contains("item")),
+                    "{expression}: {errors:?}");
+            } else {
+                assert!(errors.is_empty(), "{expression}: {errors:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn typed_raw_stores_retain_the_value_in_the_addressed_record_field() {
     for operation in ["ptr_write", "ptr_write_volatile", "intrinsic_ptr_write"] {
         let declarations = format!(r#"type Pair is {{ public left:&Int, public right:&Int }};

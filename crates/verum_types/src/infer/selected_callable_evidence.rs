@@ -989,25 +989,9 @@ impl TypeChecker {
             if selected.kind != ReceiverKind::SelfRef || !params.is_empty() || !selected.arguments.is_empty()
                 || !checker.types_equivalent(&checker.unifier.apply(&selected.receiver), subject)
             { return None }
-            let (declaring_owner, block, index) = {
-                let protocols = self.protocol_checker.read();
-                let (implementation, _) = protocols.find_impl_for_instantiation(
-                    &inner, &Self::text_to_path(&selected.protocol), &selected.arguments,
-                )?;
-                protocols.method_source_for_implementation(implementation, &selected.name)?
-            };
-            let source = self.callable_source_module(&declaring_owner)?;
-            remaining.checked_sub(source.module().items.len().saturating_add(block.items.len()))?;
-            let verum_ast::decl::ImplItemKind::Function(method) = &block.items.get(index)?.kind else { return None };
-            if !method.generics.is_empty() || method.params.len() != 1
-                || !matches!(method.params[0].kind, verum_ast::FunctionParamKind::SelfRef)
-            { return None }
-            let mut checker = self.prepare_callable_evidence(&declaring_owner, source.module(), &graph)?;
-            checker.check_selected_impl_member(&block, method).ok()?;
-            if !checker.take_deferred_errors().is_empty() || !checker.diagnostic_sources().is_empty()
-                || checker.diagnostics().iter().any(|error| error.is_error())
-            { return None }
-            let mut body = (*crate::infer::returned_values::returned_value(&checker, method)?).clone();
+            let mut body = (*self.checked_shared_method_result(
+                &inner, &selected.protocol, &selected.name, &graph, &mut remaining,
+            )?).clone();
             if !body.writes.is_empty() || body.nodes.iter().any(|node| matches!(node,
                 ReturnedValueNode::Parameter(_) | ReturnedValueNode::SelectedCall { .. }))
             { return None }
@@ -1037,13 +1021,19 @@ impl TypeChecker {
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
         loop {
             let Some(expression) = Self::source_forwarding_expression(&declaration) else { break };
-            if !matches!(expression.kind, ExprKind::MethodCall { .. } | ExprKind::Call { .. })
+            let captures = super::captured_result_conditions::captured_result_calls(&declaration);
+            if (captures.is_empty() && !matches!(expression.kind, ExprKind::MethodCall { .. } | ExprKind::Call { .. }))
                 || !visited.insert((owner.clone(), declaration.span))
             { break }
             let Some(source) = self.callable_source_module(&owner) else { break };
             let Some(next) = remaining.checked_sub(source.module().items.len().saturating_add(1)) else { break };
             remaining = next;
             let Some(mut checker) = self.prepare_callable_evidence(&owner, source.module(), &graph) else { break };
+            if !captures.is_empty() {
+                self.check_captured_receiver_results(&declaration, &arguments, &captures,
+                    &mut checker, &graph, &mut remaining, site)?;
+                break;
+            }
             if checker.check_function(&declaration).is_err() || !checker.take_deferred_errors().is_empty()
                 || !checker.diagnostic_sources().is_empty() || checker.diagnostics().iter().any(|d| d.is_error())
             { break }

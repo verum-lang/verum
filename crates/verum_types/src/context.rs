@@ -553,8 +553,10 @@ impl TypeScheme {
         }
         Ok(InstantiatedScheme {
             result_forwarder: (self.impl_self_type.is_none() && !self.vars.is_empty()
-                && self.returned_value.as_ref().is_some_and(|body| matches!(
-                    body.nodes.get(body.result), Some(ReturnedValueNode::SelectedCall { .. }))))
+                && (self.returned_value.as_ref().is_some_and(|body| matches!(
+                    body.nodes.get(body.result), Some(ReturnedValueNode::SelectedCall { .. })))
+                    || self.callable_source.as_ref().is_some_and(|(_, source)|
+                        crate::TypeChecker::returns_captured_protocol_call(source))))
                 .then(|| self.callable_source.clone()).flatten(),
             ty: self.ty.try_apply_subst(&subst)?,
             receiver_kind: self.receiver_kind,
