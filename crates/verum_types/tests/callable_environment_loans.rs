@@ -228,3 +228,80 @@ fn a_nested_function_is_not_a_module_level_environment_proof() {
         {let local=3; fn nested(value:Int)->Int {kept.ptr=&local; value} execute(nested);}
         Payload{ptr:kept.ptr,marker:kept.marker}}");
 }
+
+#[test]
+fn an_indirect_pair_result_requires_both_lifetimes() {
+    let provider = "
+        type Run<A,B> is { step: async fn(Int)->(A,B) };
+        fn wrap<A,B>(choose:async fn(Int)->Run<A,B>)->Run<A,B> {
+            Run { step: move |input:Int| -> (A,B) {
+                let (first,second)=(input,2);
+                let actual = choose(first);
+                (actual.step)(second)
+            } }
+        }
+        fn relay<X,Y>(f:async fn(Int)->Run<X,Y>)->Run<X,Y> { wrap(f) }
+    ";
+    for (left, right, allowed) in [
+        ("Int", "Int", true),
+        ("&Int", "Int", false),
+        ("Int", "&Int", false),
+    ] {
+        let client = format!(
+            "{provider}
+            fn use_it(f:async fn(Int)->Run<{left},{right}>)->Run<{left},{right}> {{relay(f)}}"
+        );
+        let errors = collect_diagnostics(&client, |e| {
+            (
+                Text::from(e.to_diagnostic().code().unwrap_or("?")),
+                Text::from(e.to_string()),
+            )
+        });
+        if allowed {
+            assert!(errors.is_empty(), "{errors:?}");
+        } else {
+            assert!(
+                errors.iter().any(|(code, message)| code.as_str() == "E312"
+                    && message.contains("captured storage")),
+                "{errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pair_receipt_cannot_discharge_an_address_returned_by_a_sibling() {
+    let source = "
+        fn wrong<A,B>(start:async fn(Int)->(A,B), seed:Int)->async fn(Int)->((A,B),&Int) {
+            move |value:Int| -> ((A,B),&Int) { (start(value), &seed) }
+        }";
+    let errors = collect_diagnostics(source, |e| e.to_diagnostic());
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.code() == Some("E312") && e.message().contains("seed")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_tuple_callback_needs_evidence_for_loans_in_individual_components() {
+    let source = "
+        fn known(input:&Int)->(&Int,Int) {(input,7)}
+        fn split(input:Int)->(Int,Int) {(input,7)}
+        fn wrap<A,L,R>(call:async fn(A)->(L,R))->async fn(A)->(L,R) {
+            move |item:A| -> (L,R) {call(item)}
+        }";
+    let good = format!("{source}
+        fn use_it(input:&Int)->Int {{
+            let (p,n)=known(input); let f=wrap(split); let (a,b)=f(*p); n+a+b
+        }}");
+    assert!(diagnostics(&good).is_empty(), "{:?}", diagnostics(&good));
+    let bad = format!("{source}
+        fn escape()->&Int {{let local=19; let f=wrap(known); let (p,_)=f(&local); p}}");
+    let errors = collect_diagnostics(&bad, |e| e.to_diagnostic());
+    assert!(
+        errors.iter().any(|e| e.code() == Some("E312") && e.message().contains("captured storage")),
+        "{errors:?}"
+    );
+}

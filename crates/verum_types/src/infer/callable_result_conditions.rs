@@ -17,7 +17,7 @@ pub(super) struct ResultSite {
 
 #[derive(Default, Debug)]
 pub(super) struct CaptureResultSites {
-    calls: Map<Span, ResultSite>,
+    calls: Map<Span, List<ResultSite>>,
     later_reads: Map<Span, (Text, ResultSite)>,
 }
 
@@ -167,6 +167,7 @@ impl CaptureResultSites {
         remaining: &mut usize,
     ) -> bool {
         let mut locals = Map::new();
+        let mut local_names = Set::new();
         let mut initializers = List::new();
         let mut arguments = Map::new();
         for param in params {
@@ -193,14 +194,36 @@ impl CaptureResultSites {
                 else {
                     return true;
                 };
-                let Some(local) = binding(pattern) else {
-                    return true;
-                };
-                if inputs.contains_key(local)
-                    || arguments.contains_key(local)
-                    || locals.insert(local.clone(), value).is_some()
-                {
-                    return true;
+                // A tuple pattern creates new slots. No component is an alias
+                // for the tuple's entire initializer.
+                let mut patterns = List::from_single(pattern);
+                while let Some(part) = patterns.pop() {
+                    let Some(left) = remaining.checked_sub(1) else {
+                        return false;
+                    };
+                    *remaining = left;
+                    if let PatternKind::Tuple(parts) = &part.kind {
+                        if parts.len().saturating_add(patterns.len()) > *remaining {
+                            return false;
+                        }
+                        patterns.extend(parts);
+                        continue;
+                    }
+                    if matches!(part.kind, PatternKind::Wildcard) {
+                        continue;
+                    }
+                    let Some(local) = binding(part) else {
+                        return true;
+                    };
+                    if inputs.contains_key(local)
+                        || arguments.contains_key(local)
+                        || !local_names.insert(local.clone())
+                    {
+                        return true;
+                    }
+                }
+                if let Some(local) = binding(pattern) {
+                    locals.insert(local.clone(), value);
                 }
                 initializers.push(value);
             }
@@ -228,11 +251,6 @@ impl CaptureResultSites {
                 }
                 continue;
             }
-            let Some((binder, parameter)) =
-                plain_result(result).and_then(|t| Some((t, *binders.get(t)?)))
-            else {
-                continue;
-            };
             let ExprKind::Call { func, args, .. } = &value.kind else {
                 continue;
             };
@@ -251,24 +269,47 @@ impl CaptureResultSites {
             let forwarded = args
                 .iter()
                 .all(|arg| name(arg).is_some_and(|n| arguments.contains_key(n)));
+            // The input witness describes the whole callback result. It
+            // cannot identify the argument borrowed by a component of a
+            // returned tuple, so those components each require owned storage.
             let source = direct
-                .filter(|_| forwarded)
+                .filter(|_| forwarded && plain_result(result).is_some())
                 .map(|input| CallableResultInput {
                     input: *input,
                     fields,
                 });
-            if self
-                .calls
-                .insert(
-                    value.span,
-                    ResultSite {
+            let mut required = List::new();
+            let mut types = List::from_single(result);
+            while let Some(part) = types.pop() {
+                let Some(left) = remaining.checked_sub(1) else {
+                    return false;
+                };
+                *remaining = left;
+                if let TypeKind::Tuple(parts) = &part.kind {
+                    if parts.len().saturating_add(types.len()) > *remaining {
+                        return false;
+                    }
+                    types.extend(parts);
+                } else if let Some((binder, parameter)) =
+                    plain_result(part).and_then(|t| Some((t, *binders.get(t)?)))
+                {
+                    required.push(ResultSite {
                         function,
                         binder: binder.clone(),
-                        condition: CallableResultCondition { parameter, source },
-                    },
-                )
-                .is_some()
-            {
+                        condition: CallableResultCondition {
+                            parameter,
+                            source: source.clone(),
+                        },
+                    });
+                } else {
+                    required.clear();
+                    break;
+                }
+            }
+            if required.is_empty() {
+                continue;
+            }
+            if self.calls.insert(value.span, required).is_some() {
                 return false;
             }
             used_again.extend(
@@ -343,6 +384,7 @@ impl CaptureResultSites {
     fn conditions(&self) -> impl Iterator<Item = &CallableResultCondition> {
         self.calls
             .values()
+            .flatten()
             .chain(self.later_reads.values().map(|(_, site)| site))
             .map(|site| &site.condition)
     }
@@ -707,7 +749,7 @@ impl TypeChecker {
         result: &Type,
         origins: &mut List<crate::ty::RecordReceiver>,
     ) -> bool {
-        let Some(site) = self
+        let Some(sites) = self
             .source_type_registration
             .captured_callable_sites
             .calls
@@ -719,22 +761,63 @@ impl TypeChecker {
         let Some(scope) = &self.closure_return_scope else {
             return false;
         };
-        let Some(Type::Var(variable)) = self.ctx.lookup_type(site.binder.as_str()) else {
-            return false;
-        };
-        let expected = Type::Var(*variable);
-        if !self.unifier.is_rigid(*variable) || !self.types_equivalent(result, &expected) {
-            return false;
-        }
         let selected = self
             .observed_operand_type(operation)
             .or_else(|| self.type_registry.lookup_expr(operation.span).cloned());
-        if !matches!(selected,Some(Type::Function{ return_type, contexts,.. })
-            if self.types_equivalent(&return_type,&expected) && contexts.as_ref().is_none_or(|cs|cs.is_empty()))
+        if !matches!(selected, Some(Type::Function { return_type, contexts, .. })
+            if self.types_equivalent(&return_type,result) && contexts.as_ref().is_none_or(|cs|cs.is_empty()))
         {
             return false;
         }
-        if site.condition.source.is_some() {
+
+        // Every leaf of the selected result must correspond to an actual
+        // rigid binder in the declaring function. An extra reference field
+        // must never be discharged by the receipt for a sibling.
+        let mut expected = Set::new();
+        for site in &sites {
+            let Some(Type::Var(variable)) = self.ctx.lookup_type(site.binder.as_str()) else {
+                return false;
+            };
+            if !self.unifier.is_rigid(*variable) {
+                return false;
+            }
+            expected.insert(*variable);
+        }
+        let mut found = Set::new();
+        let Ok(resolved) = self.unifier.try_apply(result, span) else {
+            return false;
+        };
+        let mut types = List::from_single(&resolved);
+        let mut remaining = MAX_SOURCE_CALL_STEPS;
+        while let Some(part) = types.pop() {
+            let Some(left) = remaining.checked_sub(1) else {
+                return false;
+            };
+            remaining = left;
+            match part {
+                Type::Tuple(parts) if parts.len().saturating_add(types.len()) <= remaining => {
+                    types.extend(parts)
+                }
+                Type::Var(variable) if expected.contains(variable) => {
+                    found.insert(*variable);
+                }
+                _ => return false,
+            }
+        }
+        if found != expected {
+            return false;
+        }
+        let Some(first) = sites.first() else {
+            return false;
+        };
+        let source = first.condition.source.as_ref();
+        if sites
+            .iter()
+            .any(|site| site.condition.source.as_ref() != source)
+        {
+            return false;
+        }
+        if source.is_some() {
             let Some((root, _)) = selector(operation) else {
                 return false;
             };
@@ -746,12 +829,12 @@ impl TypeChecker {
             }
             origins.retain(|place| place.binding != slot.binding);
         } else {
-            // The declaration now requires this exact result parameter to have
-            // no loan-carrying storage at every instantiation.
             origins.clear();
         }
-        self.type_registry
-            .retain_callable_result(site.function, site.condition);
+        for site in sites {
+            self.type_registry
+                .retain_callable_result(site.function, site.condition);
+        }
         true
     }
 
