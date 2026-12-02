@@ -441,6 +441,40 @@ fn a_borrowed_receiver_can_return_its_own_type_with_different_provenance() {
 }
 
 #[test]
+fn generic_forwarders_preserve_the_selected_shared_receivers_result_origins() {
+    let contract = "public type Duplicate is protocol { fn duplicate(&self)->Self; };
+        public type Other is protocol { fn duplicate(&self)->Self; };
+        public fn duplicate_value<T:Duplicate>(value:&T)->T { value.duplicate() }
+        public fn relay<T:Duplicate>(value:&T)->T { duplicate_value(value) }";
+    for (field, input, short) in [
+        ("self.ptr", "incoming", None),
+        ("self.ptr", "&short", Some("short")),
+        ("&self.marker", "incoming", Some("local")),
+    ] {
+        for operation in ["duplicate_value", "relay"] {
+            let other = if field == "self.ptr" { "&self.marker" } else { "self.ptr" };
+            let client = format!("mount api.{{Duplicate,Other,duplicate_value,relay}};
+                type Payload is {{ptr:&Int,marker:Int}};
+                implement Other for Payload {{
+                    fn duplicate(&self)->Self {{Payload{{ptr:{other},marker:self.marker}}}}
+                }}
+                implement Duplicate for Payload {{
+                    fn duplicate(&self)->Self {{Payload{{ptr:{field},marker:self.marker}}}}
+                }}
+                fn receive(incoming:&Int)->Payload {{
+                    let short=5; let local=Payload{{ptr:{input},marker:2}}; {operation}(&local)
+                }}");
+            let errors = imported_diagnostics([("api",contract.into()),("consumer",client.into())]);
+            match short {
+                None => assert!(errors.is_empty(), "{operation} {field}: {errors:?}"),
+                Some(binding) => assert!(errors.iter().any(|error| error.contains(binding)
+                    && error.contains("does not live long enough")), "{operation} {field}: {errors:?}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn typed_raw_stores_retain_the_value_in_the_addressed_record_field() {
     for operation in ["ptr_write", "ptr_write_volatile", "intrinsic_ptr_write"] {
         let declarations = format!(r#"type Pair is {{ public left:&Int, public right:&Int }};

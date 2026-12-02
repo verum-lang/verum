@@ -934,6 +934,90 @@ impl TypeChecker {
         }).collect()
     }
 
+    /// Specialize a chain of ordinary `fn(&T) -> T` forwarders. The generic
+    /// body identifies the protocol; only the selected implementation can
+    /// distinguish a copy of an existing loan from a fresh borrow of the slot.
+    pub(in crate::infer) fn forwarded_shared_result(
+        &self, call: Span, parameters: &[Type], output: &Type,
+    ) -> Option<Shared<crate::context::ReturnedValue>> {
+        use crate::context::ReturnedValueNode;
+        use crate::core_metadata::ReceiverKind;
+        let [input] = parameters else { return None };
+        let Type::Reference { mutable: false, inner } = self.unifier.apply(input) else { return None };
+        if self.source_type_registration.checking_callable_evidence
+            || !self.protocol_dispatch_type_is_known(&inner)
+            || !self.types_equivalent(&inner, &self.unifier.apply(output))
+        { return None }
+        let (mut owner, mut declaration) = self.type_registry.callable_declaration(call)?.clone();
+        if declaration.generics.is_empty() { return None }
+        let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        let mut visited = Set::new();
+        let mut remaining = MAX_SOURCE_CALL_STEPS;
+        loop {
+            if !visited.insert((owner.clone(), declaration.span))
+                || !has_explicit_source_semantics(&declaration) || declaration.params.len() != 1
+            { return None }
+            let expression = Self::source_forwarding_expression(&declaration)?;
+            let operand = match &expression.kind {
+                ExprKind::MethodCall { receiver, args, .. } if args.is_empty() => receiver,
+                ExprKind::Call { args, .. } if args.len() == 1 => &args[0],
+                _ => return None,
+            };
+            if forwarded_parameter_index(&declaration, operand)? != 0 { return None }
+            let source = self.callable_source_module(&owner)?;
+            remaining = remaining.checked_sub(source.module().items.len().saturating_add(1))?;
+            let mut checker = self.prepare_callable_evidence(&owner, source.module(), &graph)?;
+            checker.check_function(&declaration).ok()?;
+            if !checker.take_deferred_errors().is_empty() || !checker.diagnostic_sources().is_empty()
+                || checker.diagnostics().iter().any(|error| error.is_error())
+            { return None }
+            let input_type = checker.unifier.apply(checker.type_registry.lookup_expr(operand.span)?);
+            let Type::Reference { mutable: false, inner: subject } = &input_type else { return None };
+            let Type::Function { params, return_type, contexts, .. } =
+                checker.unifier.apply(checker.type_registry.lookup_call_target(expression.span)?)
+            else { return None };
+            if contexts.as_ref().is_some_and(|required| !required.is_empty())
+                || !checker.types_equivalent(&return_type, subject)
+            { return None }
+            if let ExprKind::Call { func, .. } = &expression.kind {
+                if params.len() != 1 || !checker.types_equivalent(&params[0], &input_type) { return None }
+                (owner, declaration) = checker.type_registry.callable_declaration(expression.span)
+                    .or_else(|| checker.type_registry.callable_declaration(func.span))?.clone();
+                continue;
+            }
+            let selected = checker.type_registry.bound_member(expression.span)?;
+            if selected.kind != ReceiverKind::SelfRef || !params.is_empty() || !selected.arguments.is_empty()
+                || !checker.types_equivalent(&checker.unifier.apply(&selected.receiver), subject)
+            { return None }
+            let (declaring_owner, block, index) = {
+                let protocols = self.protocol_checker.read();
+                let (implementation, _) = protocols.find_impl_for_instantiation(
+                    &inner, &Self::text_to_path(&selected.protocol), &selected.arguments,
+                )?;
+                protocols.method_source_for_implementation(implementation, &selected.name)?
+            };
+            let source = self.callable_source_module(&declaring_owner)?;
+            remaining.checked_sub(source.module().items.len().saturating_add(block.items.len()))?;
+            let verum_ast::decl::ImplItemKind::Function(method) = &block.items.get(index)?.kind else { return None };
+            if !method.generics.is_empty() || method.params.len() != 1
+                || !matches!(method.params[0].kind, verum_ast::FunctionParamKind::SelfRef)
+            { return None }
+            let mut checker = self.prepare_callable_evidence(&declaring_owner, source.module(), &graph)?;
+            checker.check_selected_impl_member(&block, method).ok()?;
+            if !checker.take_deferred_errors().is_empty() || !checker.diagnostic_sources().is_empty()
+                || checker.diagnostics().iter().any(|error| error.is_error())
+            { return None }
+            let mut body = (*crate::infer::returned_values::returned_value(&checker, method)?).clone();
+            if !body.writes.is_empty() || body.nodes.iter().any(|node| matches!(node,
+                ReturnedValueNode::Parameter(_) | ReturnedValueNode::SelectedCall { .. }))
+            { return None }
+            for node in &mut body.nodes {
+                if matches!(node, ReturnedValueNode::Receiver) { *node = ReturnedValueNode::Parameter(0); }
+            }
+            return Some(Shared::new(body));
+        }
+    }
+
     /// Reconstruct the selected member under the caller's actual type arguments.
     /// A named function and a stored function value use this same obligation.
     pub(in crate::infer) fn check_forwarded_consuming_result(

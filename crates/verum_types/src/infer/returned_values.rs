@@ -1296,6 +1296,13 @@ impl TypeChecker {
             return None;
         }
 
+        let derivation = if receiver.is_none() && self.carries_stored_loan(&return_type)
+            && matches!(derivation.nodes.get(derivation.result), Some(ReturnedValueNode::SelectedCall { .. }))
+        {
+            self.forwarded_shared_result(span, &params, &return_type).unwrap_or(derivation)
+        } else {
+            derivation
+        };
         if matches!(derivation.nodes.get(derivation.result)?, ReturnedValueNode::SelectedCall { .. })
             && let Some(place) = receiver.and_then(|value| self.forwarded_receiver_place(span, value))
         {
