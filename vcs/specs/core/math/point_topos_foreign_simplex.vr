@@ -1,0 +1,15 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: simplex is outside the point
+// @tags: math, simplicial, topos
+
+module foreign_point_simplex;
+mount core.math.examples.PointSimplicialSet;
+mount core.math.simplicial.{SimplicialSet, Simplex};
+
+fn probe_foreign() -> Int {
+    PointSimplicialSet.face(&Simplex.at_vertex(3, 1), 2).dimension()
+}
+
+fn main() -> Int { probe_foreign() }

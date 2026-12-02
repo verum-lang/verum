@@ -52,6 +52,8 @@ mount core.math.infinity_category.{
     MappingSpace, HomotopyCategory, OppositeInfCategory, FunctorInfCategory,
 };
 mount core.math.simplicial.{Horn};
+mount core.math.category_finite.{empty_category, object_count, morphism_count};
+mount core.math.concrete_accessible.{terminal_compose, terminal_identity};
 mount core.math.infinity_topos.{
     CechRestrictions,
     GeometricMorphism, id_geometric,
@@ -2006,19 +2008,44 @@ public type PointSimplicialSet is {
     marker: Int,
 };
 
+// An n-simplex of presheaves on the empty category is a map out of
+// empty × Δⁿ. Its family of components is the empty tuple in every degree.
+// The point represents that tuple by its constant simplex at vertex zero.
+type EmptySiteComponents is {};
+
+implement EmptySiteComponents {
+    fn on_empty_site() -> Maybe<EmptySiteComponents> {
+        let site = empty_category();
+        if object_count(site) == 0 && morphism_count(site) == 0 {
+            Maybe.Some(EmptySiteComponents {})
+        } else {
+            Maybe.None
+        }
+    }
+
+    fn simplex(&self, n: Int{>= 0}) -> Simplex {
+        Simplex.at_vertex(n, 0)
+    }
+
+    fn from_simplex(cell: &Simplex) -> EmptySiteComponents {
+        assert(cell.is_at_vertex(0), "simplex is outside the point");
+        EmptySiteComponents {}
+    }
+}
+
 fn point_face(s: &Simplex, index: Int{>= 0}) -> Simplex {
     let n = s.dimension();
-    assert(s.is_at_vertex(0), "simplex is outside the point");
+    let components = EmptySiteComponents.from_simplex(s);
     assert(n > 0 && index <= n, "invalid simplex face index");
-    Simplex.at_vertex(n - 1, 0)
+    components.simplex(n - 1)
 }
 
 fn point_degeneracy(s: &Simplex, index: Int{>= 0}) -> Simplex {
     let n = s.dimension();
-    assert(s.is_at_vertex(0), "simplex is outside the point");
+    let components = EmptySiteComponents.from_simplex(s);
     assert(index <= n, "invalid simplex degeneracy index");
     assert(n < Int.MAX - 1, "simplex vertex count overflows");
-    Simplex.at_vertex(n + 1, 0)
+    components.simplex(n + 1)
 }
 
 fn point_face_face(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
@@ -2042,7 +2069,7 @@ fn point_face_degeneracy(s: &Simplex, i: Int{>= 0}, j: Int{>= 0}) -> Bool {
 
 implement SimplicialSet for PointSimplicialSet {
     fn n_simplices(n: Int{>= 0}) -> List<Simplex> {
-        [Simplex.at_vertex(n, 0)]
+        [(EmptySiteComponents {}).simplex(n)]
     }
 
     fn face(s: &Simplex, i: Int{>= 0}) -> Simplex {
@@ -2188,6 +2215,27 @@ implement InfinityTopos for PointSimplicialSet {
 
     fn groupoid_objects_effective(&self) -> Bool {
         true
+    }
+
+    fn is_presentable(&self) -> Bool {
+        // The small site has no assignments or naturality squares. The
+        // simplex/components correspondence above presents this model as
+        // its presheaf category, with the identity as left-exact localization.
+        match EmptySiteComponents.on_empty_site() {
+            Maybe.Some(_) => true,
+            Maybe.None => false,
+        }
+    }
+
+    fn is_cocartesian_closed(&self) -> Bool {
+        // Product with the only object and exponentiation by it are both
+        // the identity. Evaluation and transposition therefore compose with
+        // the identity on the sole hom, whose entire carrier is Unit.
+        let arrow = terminal_identity(&());
+        let eval = terminal_identity(&PointSimplicialSet.target(arrow));
+        let transpose = terminal_identity(&PointSimplicialSet.source(arrow));
+        terminal_compose(&terminal_compose(&arrow, &transpose), &eval) == arrow
+            && terminal_compose(&terminal_compose(&arrow, &eval), &transpose) == arrow
     }
 }
 

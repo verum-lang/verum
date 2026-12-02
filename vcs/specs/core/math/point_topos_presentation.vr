@@ -1,0 +1,30 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, simplicial, topos
+
+module point_topos_client;
+mount core.math.examples.{PointSimplicialSet, point_simplicial_set};
+mount core.math.infinity_topos.InfinityTopos;
+mount core.math.simplicial.{SimplicialSet, Simplex};
+
+fn constructed<X: InfinityTopos>(x: &X) -> Bool {
+    x.is_presentable() && x.is_cocartesian_closed()
+}
+
+fn probe_result() -> Int {
+    let point = point_simplicial_set();
+    if !constructed(&point) { return 11; }
+    let cells = PointSimplicialSet.n_simplices(5);
+    if cells.len() != 1 { return 12; }
+    let cell = &cells[0];
+    if cell.dimension() != 5 || !cell.is_at_vertex(0) { return 13; }
+    let boundary = PointSimplicialSet.face(cell, 4);
+    if boundary.dimension() != 4 || !boundary.is_at_vertex(0) { return 14; }
+    if PointSimplicialSet.degeneracy(&boundary, 2) != *cell { return 15; }
+    if Simplex.at_vertex(5, 1).is_at_vertex(0) { return 16; }
+    73
+}
+
+fn main() -> Int { if probe_result() == 73 { 0 } else { 1 } }
