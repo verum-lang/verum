@@ -1,0 +1,26 @@
+module panic_fence_local_loan;
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, ownership
+// @expect-error: E312
+// @description: A ready value that borrows a locally owned future stays within its fence.
+
+mount core.async.future.Future;
+mount core.async.panic_fence.panic_safe;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type Lending is { value: Int };
+implement Future for Lending {
+    type Output = &Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<&Int> { Poll.Ready(&self.value) }
+}
+
+fn expired(cx: &mut Context) -> &Int {
+    let mut task = panic_safe(Lending { value: 29 });
+    match task.poll(cx) {
+        Poll.Ready(Result.Ok(value)) => value,
+        _ => panic("expected a ready future"),
+    }
+}

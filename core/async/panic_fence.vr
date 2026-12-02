@@ -50,8 +50,7 @@
 //
 // `handler_future` must explicitly implement Future. Ordinary async
 // function calls execute eagerly and return their result directly.
-// Catch an eager invocation with `catch_unwind(|| app.handle(req).await)`;
-// passing its already computed Result to panic_safe cannot fence the call.
+// An eager invocation needs its own panic boundary at the call site.
 //
 
 // Three-layer outcome:
@@ -82,75 +81,33 @@ module core.async.panic_fence;
 mount super.future.*;
 mount super.poll.*;
 mount super.waker.*;
-mount core.intrinsics.control.{catch_unwind, IntrinsicPanicInfo};
+mount core.intrinsics.control.IntrinsicPanicInfo;
 
 // =============================================================================
 // PanicFence<F> — wrap one Future, catch poll-time panics
 // =============================================================================
 
-/// Future wrapper that catches unwinding panics during the
-/// inner future's `poll`. See module-level doc for threat
-/// model and usage.
-///
-
-/// Once a panic is caught, the inner future is dropped — a
-/// future that panicked is considered logically dead, the
-/// fence yields `Poll.Ready(Result.Err(...))` once and never re-polls
-/// the inner. Re-polling a panicking future would be unsound
-/// (its internal state may be partially observed; the panic
-/// safety contract requires we never resume from such a state).
+/// Converts a panic from one inner poll into its message and source location.
+/// The fence owns the future in place until the fence is dropped. A ready
+/// value can therefore borrow the future or the caller's context.
 public type PanicFence<F: Future> is {
-    /// `Maybe.Some(f)` while the inner future is alive (still pollable);
-    /// `Maybe.None` once the inner has resolved (Ready or panicked).
-    /// Encoding the lifecycle in `Maybe<F>` makes "double poll
-    /// after Ready" a typed invariant — observed state, not a
-    /// runtime check we hope developers honour.
-    inner: Maybe<F>,
+    inner: F,
+    complete: Bool,
 };
 
 implement<F: Future> Future for PanicFence<F> {
     type Output = Result<F.Output, IntrinsicPanicInfo>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<F.Output, IntrinsicPanicInfo>> {
-        // Take ownership of the inner future for this poll. If
-        // poll completes with `Pending`, we put it back; if it
-        // completes with `Ready` or panics, we leave `inner` as
-        // `Maybe.None` so subsequent polls trip the lifecycle invariant.
-        let mut f = match self.inner.take() {
-            Maybe.Some(f) => f,
-            Maybe.None => panic("PanicFence polled after completion"),
-        };
-
-        // Catch panics from the inner future's poll. catch_unwind
-        // returns Result.Err(panic_info) on unwind; we surface that as
-        // Poll.Ready(Result.Err(panic_info)).
-        //
-
-        // Borrow-checker note: `catch_unwind` takes ownership of
-        // the closure's captured environment via UnwindSafe. `cx`
-        // is `&mut Context` — passed by mutable reference, the
-        // closure captures the reference, not the Context itself.
-        // The Verum borrow-checker enforces that no concurrent
-        // poll can race against this one (Future.poll requires
-        // `&mut self`), so the closure has exclusive access.
-        let poll_result = catch_unwind(|| f.poll(cx));
-
-        match poll_result {
-            Result.Ok(Poll.Pending) => {
-                // Inner is still alive — restore for next poll.
-                self.inner = Maybe.Some(f);
-                Poll.Pending
+        if self.complete { panic("PanicFence polled after completion"); }
+        self.complete = true;
+        try {
+            match self.inner.poll(cx) {
+                Poll.Pending => { self.complete = false; Poll.Pending },
+                Poll.Ready(value) => Poll.Ready(Result.Ok(value)),
             }
-            Result.Ok(Poll.Ready(value)) => {
-                // Inner resolved cleanly — leave `inner` as Maybe.None.
-                Poll.Ready(Result.Ok(value))
-            }
-            Result.Err(panic_info) => {
-                // Inner panicked — drop it (already happened by
-                // virtue of the closure's stack unwind) and
-                // surface the panic to the caller.
-                Poll.Ready(Result.Err(panic_info))
-            }
+        } recover |info: IntrinsicPanicInfo| {
+            Poll.Ready(Result.Err(info))
         }
     }
 }
@@ -194,5 +151,5 @@ implement<F: Future> Future for PanicFence<F> {
 ///  extractor, middleware) AND
 ///  * The caller knows how to render a fallback response.
 public fn panic_safe<F: Future>(future: F) -> PanicFence<F> {
-    PanicFence { inner: Maybe.Some(future) }
+    PanicFence { inner: future, complete: false }
 }

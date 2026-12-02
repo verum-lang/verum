@@ -1,0 +1,27 @@
+module panic_fence_local_context;
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, ownership
+// @expect-error: E312
+// @description: A ready value that borrows a local polling context stays within the caller.
+
+mount core.async.future.Future;
+mount core.async.panic_fence.PanicFence;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, Waker, noop_waker};
+
+type FromContext is {};
+implement Future for FromContext {
+    type Output = &Waker;
+    fn poll(&mut self, cx: &mut Context) -> Poll<&Waker> { Poll.Ready(cx.waker()) }
+}
+
+fn expired_context(fence: &mut PanicFence<FromContext>) -> &Waker {
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    match fence.poll(&mut cx) {
+        Poll.Ready(Result.Ok(value)) => value,
+        _ => panic("expected a ready future"),
+    }
+}

@@ -1,82 +1,22 @@
-// =============================================================================
-// core-tests/async/panic_fence/regression_test.vr
-// =============================================================================
-//
-// Defect pins for `core.async.panic_fence`.
-//
-// §A — task #11 — `Maybe.take()` mutation through &mut self does
-// not flow back into a generic record field (`PanicFence<F>.inner:
-// Maybe<F>`).  The lifecycle invariant of `panic_fence` is "after
-// Ready, inner is None", and the stdlib body achieves it via
-// `self.inner.take()` at the top of poll.  Today the mutation
-// does not persist, so the next poll observes the stale `Maybe.Some(f)`
-// and would re-poll a completed future.  Tracked as task #11.
-//
-// =============================================================================
-
-mount core.async.panic_fence.{PanicFence, panic_safe};
-mount core.async.future.{ready, ReadyFuture};
-mount core.async.poll.{Poll};
+// A second poll observes the fence's terminal state before it can enter the inner poll.
+mount core.async.panic_fence.panic_safe;
+mount core.async.future.{Future, ready};
+mount core.async.poll.Poll;
 mount core.async.waker.{Context, noop_waker};
-mount core.base.maybe.{Maybe, Some, None};
-
-// =============================================================================
-// §A — task #11 CLOSED — Maybe.take() mutation through &mut self
-//                       now flows back to caller's field
-// =============================================================================
-//
-// CLOSED 2026-05-14 by three layered architectural fixes:
-//
-//   (1) Precompiler-side self-shape encoding (`compile_function` in
-//   `crates/verum_vbc/src/codegen/mod.rs`).  Pre-fix every non-
-//   `Regular` `FunctionParamKind` (the entire `SelfValue` / `SelfRef`
-//   / `SelfRefMut` / checked / unsafe / own family) was serialised
-//   into the archive as `TypeRef.Concrete(TypeId.UNIT)` — the
-//   reference + mutability + tier taxonomy was erased at the
-//   serialisation boundary.  Now each variant encodes as
-//   `Concrete(parent_tid)` (value receivers) or
-//   `Reference { inner: parent_tid, mutability, tier }` (`&` / `&mut`
-//   / `&checked` / `&unsafe`).  The same encoding applies to the
-//   panic-stub descriptor builder.
-//
-//   (2) Archive-loader self-shape decoding (`fn_takes_self_mut_ref` in
-//   `crates/verum_compiler/src/archive_ctx_loader.rs`).  The previous
-//   archive→FunctionInfo conversion hardcoded
-//   `takes_self_mut_ref: false` at every site.  Now the loader
-//   inspects the first param's TypeRef: if it's `Reference {
-//   mutability: Mutable, .. }` with name `self`, the flag is set true.
-//
-//   (3) Field-receiver writeback in `compile_method_call`
-//   (`crates/verum_vbc/src/codegen/expressions.rs`).  Even with (1)+(2)
-//   correctly wired, `b.inner.take()` still failed because the
-//   `RefMut` instruction creates a CBGR ref to the *temporary*
-//   register holding the extracted field value — not to the field
-//   slot in the parent record.  The fix captures `(base_reg,
-//   field_idx)` upfront when the receiver is a `Field` expression
-//   and emits a `SetF` after the method body returns, committing the
-//   (potentially mutated) receiver_reg back to the field.  Only
-//   fires when the method actually takes `&mut self` (so RefMut was
-//   emitted) — value-receiver methods skip the writeback as a no-op.
-//
-// Blast radius: every `&mut self` stdlib method now mutates
-// correctly through user code — Maybe.take / Maybe.replace /
-// Maybe.insert / Maybe.get_or_insert / Text.push_str / List.push /
-// every Drop/Hash/Eq mutator.  Architectural rule pinned: the
-// `FunctionParamKind` self-shape taxonomy MUST round-trip through
-// the archive losslessly; the user-side dispatch MUST honour the
-// `takes_self_mut_ref` flag with both the `RefMut` and the
-// field-writeback `SetF` for chained-field receivers.
+mount core.intrinsics.control.IntrinsicPanicInfo;
 
 @test
-fn regression_panic_fence_inner_is_none_after_ready_poll() {
+fn regression_panic_fence_refuses_poll_after_ready() {
     let mut fence = panic_safe(ready(1));
     let waker = noop_waker();
-    let mut cx = Context.from_waker(&waker);
-    match fence.poll(&mut cx) {
-        Poll.Ready(Ok(_)) => {},
-        _ => assert(false),
+    {
+        let mut cx = Context.from_waker(&waker);
+        assert(fence.poll(&mut cx) is Poll.Ready(Result.Ok(1)));
     }
-    assert(fence.inner.is_none());
+    let mut cx = Context.from_waker(&waker);
+    let refused = try { fence.poll(&mut cx); false }
+        recover |info: IntrinsicPanicInfo| { *info.message() == "PanicFence polled after completion" };
+    assert(refused);
 }
 
 fn main() {}

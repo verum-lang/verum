@@ -158,6 +158,18 @@ public type IntrinsicPanicInfo is {
     location: Maybe<IntrinsicSourceLocation>,
 };
 
+implement IntrinsicPanicInfo {
+    public fn message(&self) -> &Text { &self.message }
+    public fn location(&self) -> Maybe<&IntrinsicSourceLocation> { self.location.as_ref() }
+}
+
+implement IntrinsicSourceLocation {
+    public fn file(&self) -> &Text { &self.file }
+    public fn line(&self) -> Int { self.line }
+    public fn column(&self) -> Int { self.column }
+    public fn offset(&self) -> Int { self.offset }
+}
+
 /// Execute a closure and catch any panics
 /// Returns Result.Ok(result) if no panic, Result.Err(IntrinsicPanicInfo) if panic occurred
 @intrinsic("catch_unwind")

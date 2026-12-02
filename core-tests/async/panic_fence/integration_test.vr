@@ -1,78 +1,57 @@
-// =============================================================================
-// core-tests/async/panic_fence/integration_test.vr
-// =============================================================================
-//
-// Cross-stdlib integration for `core.async.panic_fence`.
-//
-//   §A — Fence wrapping a Future that succeeds → outer Result is
-//        Result.Ok(value); downstream pattern match converts to a tag.
-//   §B — Fence's outer Result composes with `?`-style mapping over
-//        a List of independent fenced futures.
-//
-// Defect-coupled scenarios (Err arm via catch_unwind) live in
-// regression_test.vr once the catch_unwind dispatch is exercised
-// directly.
-// =============================================================================
-
-mount core.async.panic_fence.{PanicFence, panic_safe};
-mount core.async.future.{ready, ReadyFuture};
-mount core.async.poll.{Poll};
+// Public callers can classify the result of a fenced poll and consume its value.
+mount core.async.panic_fence.panic_safe;
+mount core.async.future.{Future, ready};
+mount core.async.poll.Poll;
 mount core.async.waker.{Context, noop_waker};
-mount core.base.maybe.{Maybe, Some, None};
 mount core.collections.list.List;
+mount core.intrinsics.control.panic_impl;
 
-// =============================================================================
-// §A — Fence outcome → user-facing tag
-// =============================================================================
-
-@test
-fn integration_panic_fence_outcome_to_tag_ready_ok() {
-    // THE GENERIC HELPER IS INLINED, AND THAT IS NOT A SIMPLIFICATION.
-    // `fn outcome_tag<F: Future>(fence: PanicFence<F>)` is refused with
-    // `error<E405>: type 'ReadyFuture<Int>' does not implement 'Future',
-    // required by this call's bound` — the protocol implementation is not
-    // found for the archive-resident generic, while the SAME `fence.poll`
-    // called directly below type-checks. Measured 2026-09-12.
-    let mut fence = panic_safe(ready(42));
-    let waker = noop_waker();
-    let mut cx = Context.from_waker(&waker);
-    let tag = match fence.poll(&mut cx) {
-        Poll.Ready(Ok(_)) => "ok",
-        Poll.Ready(Err(_)) => "panicked",
-        Poll.Pending => "pending",
-    };
-    assert(tag == "ok");
+type Broken is {};
+implement Future for Broken {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        panic_impl("failed poll", "broken.vr", 3, 5)
+    }
 }
 
-// =============================================================================
-// §B — Fenced futures in a List drive sequential consumption
-// =============================================================================
+@test
+fn integration_panic_fence_outcome_to_tag() {
+    let waker = noop_waker();
+    let mut success = panic_safe(ready(42));
+    {
+        let mut cx = Context.from_waker(&waker);
+        let tag = match success.poll(&mut cx) {
+            Poll.Ready(Result.Ok(_)) => "ok",
+            Poll.Ready(Result.Err(_)) => "panicked",
+            Poll.Pending => "pending",
+        };
+        assert(tag == "ok");
+    }
+    let mut failed = panic_safe(Broken {});
+    let mut cx = Context.from_waker(&waker);
+    match failed.poll(&mut cx) {
+        Poll.Ready(Result.Err(info)) => assert(*info.message() == "failed poll"),
+        _ => panic("expected the inner poll to fail"),
+    };
+}
 
 @test
 fn integration_panic_fence_list_of_fenced_ready_futures_yield_their_values() {
-    // THE SUM CANNOT BE WRITTEN. `total = total + x` is refused with
-    // `expected 'Output<ReadyFuture<Int>>', found 'Int'`: the associated-type
-    // projection on the polled output is left unresolved (T0707), and
-    // ARITHMETIC has no escape — `assert(x == *v)` unifies where
-    // `assert_eq(x, *v)` and `total + x` do not. So the law is stated as
-    // "every fenced ready future yields ITS OWN value", counted, which is
-    // what the sum was standing in for.
     let values: List<Int> = [1, 2, 3, 4, 5];
-    let mut matched: Int = 0;
+    let waker = noop_waker();
+    let mut total = 0;
     for v in values.iter() {
         let mut fence = panic_safe(ready(*v));
-        let waker = noop_waker();
         let mut cx = Context.from_waker(&waker);
         match fence.poll(&mut cx) {
-            Poll.Ready(Ok(x)) => {
+            Poll.Ready(Result.Ok(x)) => {
                 assert(x == *v);
-                matched = matched + 1;
-            }
-            Poll.Ready(Err(_)) => assert(false),
-            Poll.Pending => assert(false),
-        }
+                total = total + x;
+            },
+            _ => panic("expected the ready integer"),
+        };
     }
-    assert_eq(matched, 5);
+    assert_eq(total, 15);
 }
 
 fn main() {}

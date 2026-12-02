@@ -1,0 +1,121 @@
+module panic_fence_lifecycle;
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, panic, ownership
+// @description: Pending can be polled again. Ready and panic preserve the owner and retire it at fence Drop.
+
+mount core.async.future.Future;
+mount core.async.panic_fence.panic_safe;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, Waker, noop_waker};
+mount core.base.memory.drop;
+mount core.intrinsics.control.{panic_impl, IntrinsicPanicInfo};
+
+static mut retired: Int = 0;
+
+type affine Counted is { phase: Int };
+implement Drop for Counted {
+    fn drop(&mut self) { unsafe { retired = retired + 1; } }
+}
+implement Future for Counted {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        if self.phase == 0 { self.phase = 1; return Poll.Pending; }
+        if self.phase == 2 { panic_impl("fence payload", "future.vr", 37, 5); }
+        Poll.Ready(41)
+    }
+}
+
+type Lending is { value: Int };
+implement Future for Lending {
+    type Output = &Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<&Int> { Poll.Ready(&self.value) }
+}
+
+type SelectWaker is {};
+implement Future for SelectWaker {
+    type Output = &Waker;
+    fn poll(&mut self, cx: &mut Context) -> Poll<&Waker> { Poll.Ready(cx.waker()) }
+}
+
+fn main() {
+    unsafe { retired = 0; }
+    let waker = noop_waker();
+    {
+        let mut unfinished = panic_safe(Counted { phase: 0 });
+        {
+            let mut cx = Context.from_waker(&waker);
+            assert(unfinished.poll(&mut cx) is Poll.Pending);
+        }
+        assert_eq(retired, 0);
+        drop(unfinished);
+        assert_eq(retired, 1);
+    }
+    {
+        let mut finished = panic_safe(Counted { phase: 0 });
+        {
+            let mut cx = Context.from_waker(&waker);
+            assert(finished.poll(&mut cx) is Poll.Pending);
+        }
+        {
+            let mut cx = Context.from_waker(&waker);
+            assert(finished.poll(&mut cx) is Poll.Ready(Result.Ok(41)));
+        }
+        {
+            let mut cx = Context.from_waker(&waker);
+            let terminal = try { finished.poll(&mut cx); false }
+                recover |info: IntrinsicPanicInfo| { *info.message() == "PanicFence polled after completion" };
+            assert(terminal);
+        }
+        assert_eq(retired, 1);
+        drop(finished);
+        assert_eq(retired, 2);
+    }
+    {
+        let mut failed = panic_safe(Counted { phase: 2 });
+        {
+            let mut cx = Context.from_waker(&waker);
+            match failed.poll(&mut cx) {
+                Poll.Ready(Result.Err(info)) => {
+                    assert(*info.message() == "fence payload");
+                    match info.location() {
+                        Maybe.Some(site) => {
+                            assert(*site.file() == "future.vr");
+                            assert_eq(site.line(), 37);
+                            assert_eq(site.column(), 5);
+                            assert_eq(site.offset(), 0);
+                        },
+                        Maybe.None => panic("missing panic location"),
+                    };
+                },
+                _ => panic("missing caught panic"),
+            };
+        }
+        {
+            let mut cx = Context.from_waker(&waker);
+            let terminal = try { failed.poll(&mut cx); false }
+                recover |info: IntrinsicPanicInfo| { *info.message() == "PanicFence polled after completion" };
+            assert(terminal);
+        }
+        assert_eq(retired, 2);
+        drop(failed);
+        assert_eq(retired, 3);
+    }
+    {
+        let mut lending = panic_safe(Lending { value: 29 });
+        let mut cx = Context.from_waker(&waker);
+        match lending.poll(&mut cx) {
+            Poll.Ready(Result.Ok(value)) => assert_eq(*value, 29),
+            _ => panic("missing receiver loan"),
+        };
+    }
+    {
+        let mut selecting = panic_safe(SelectWaker {});
+        let mut cx = Context.from_waker(&waker);
+        match selecting.poll(&mut cx) {
+            Poll.Ready(Result.Ok(value)) => assert(value.will_wake(&waker)),
+            _ => panic("missing context loan"),
+        };
+    }
+}
