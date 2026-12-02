@@ -1,0 +1,63 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, insert, schema
+// @description: Bind positional and named INSERT inputs to declared columns and preserve defaults.
+module sqlite_insert_columns_client;
+
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.common.error.DbError;
+mount core.database.sqlite.connection.{SqliteConnection, SqliteValue};
+
+const CREATE_TABLE: Text = "CREATE TABLE deliveries (route INTEGER, cargo INTEGER DEFAULT 37, note INTEGER)";
+const REORDER: Text = "INSERT INTO deliveries (cargo,route,note) VALUES (19,3,7), (31,5,11)";
+const DEFAULTED: Text = "INSERT INTO deliveries (route) VALUES (11)";
+const POSITIONAL: Text = "INSERT INTO deliveries VALUES (13,17,29)";
+const DEFAULT_ROW: Text = "INSERT INTO deliveries DEFAULT VALUES";
+const WRONG_WIDTH: Text = "INSERT INTO deliveries VALUES (1,2)";
+const MIXED_WIDTH: Text = "INSERT INTO deliveries (route,note) VALUES (7,8),(9)";
+const WRONG_COLUMN: Text = "INSERT INTO deliveries (bogus) VALUES (81)";
+const REPEATED: Text = "INSERT INTO deliveries (route,ROUTE) VALUES (1,2)";
+const READ_TABLE: Text = "SELECT route,cargo,note FROM deliveries ORDER BY route";
+
+fn number(cell: &SqliteValue, expected: Int) -> Bool {
+    match cell { SqliteValue.SvInt(value) => *value == expected, _ => false }
+}
+
+fn layout(connection: &mut SqliteConnection) -> Result<Int, DbError> {
+    connection.execute(&CREATE_TABLE)?;
+    connection.execute(&REORDER)?;
+    connection.execute(&DEFAULTED)?;
+    connection.execute(&POSITIONAL)?;
+    connection.execute(&DEFAULT_ROW)?;
+    connection.execute(&REPEATED)?;
+    if connection.execute(&WRONG_WIDTH).is_ok() || connection.execute(&MIXED_WIDTH).is_ok()
+        || connection.execute(&WRONG_COLUMN).is_ok() { return Result.Ok(2); }
+
+    let rows = connection.query_all(&READ_TABLE)?;
+    if rows.len() != 6 { return Result.Ok(3); }
+    for row in &rows { if row.len() != 3 { return Result.Ok(4); } }
+    if !(rows[0][0] is SqliteValue.SvNull) || !number(&rows[0][1], 37) || !(rows[0][2] is SqliteValue.SvNull) {
+        return Result.Ok(8);
+    }
+    if !number(&rows[1][0], 1) || !number(&rows[1][1], 37) || !(rows[1][2] is SqliteValue.SvNull) {
+        return Result.Ok(9);
+    }
+    if !number(&rows[2][0], 3) || !number(&rows[2][1], 19) || !number(&rows[2][2], 7)
+        || !number(&rows[3][0], 5) || !number(&rows[3][1], 31) || !number(&rows[3][2], 11) { return Result.Ok(5); }
+    if !number(&rows[4][0], 11) || !number(&rows[4][1], 37) || !(rows[4][2] is SqliteValue.SvNull) {
+        return Result.Ok(6);
+    }
+    if !number(&rows[5][0], 13) || !number(&rows[5][1], 17) || !number(&rows[5][2], 29) { return Result.Ok(7); }
+    Result.Ok(1)
+}
+
+fn probe_named_insert_columns() -> Int {
+    let mut connection = match SqliteConnection.open_in_memory_admin() {
+        Result.Ok(value) => value, Result.Err(_) => return 10,
+    };
+    match layout(&mut connection) { Result.Ok(value) => value, Result.Err(_) => 11 }
+}
+
+fn main() { assert_eq(probe_named_insert_columns(), 1); }

@@ -41,7 +41,7 @@ mount core.database.sqlite.native.l5_sql.ast.{Expr, EColumn, TableRef};
 mount core.database.sqlite.native.l5_sql.planner.{
     PlanNode, PnValues, PnTableScan, PnFilter, PnProject, PnSort,
     PnDistinct, PnGroupBy, PnUnionAll, PnUnion, PnIntersect, PnExcept,
-    PnNestedLoopJoin, PnLimit, PnInsert, PnDelete, PnUpdate,
+    PnNestedLoopJoin, PnLimit, PnInsert, PnBoundInsert, PnDelete, PnUpdate,
     PnCreateTable, PnDrop, PnTransaction, PnPragma, PnNoop,
     PlanColumn, clone_plan,
 };
@@ -362,7 +362,7 @@ fn annotate_node(plan: &PlanNode, stats: &StatsCatalogue) -> CostAnnotatedPlan {
             annotate_nested_loop_join(lt, rt, plan, stats)
         }
         PnLimit(child, _limit, _offset) => annotate_unary_passthrough(child, plan, stats, 0.0),
-        PnInsert(_table, _cols, source, _on_conflict) => {
+        PnInsert(_, _, source, _) | PnBoundInsert(_, _, source, _) => {
             annotate_insert(source, plan, stats)
         }
         PnDelete(table, _cursor_id, _predicate) => annotate_table_mutate(table, plan, stats),
@@ -744,7 +744,7 @@ fn plan_node_name(plan: &PlanNode) -> Text {
         PnExcept(_, _, _)         => "Except".clone(),
         PnNestedLoopJoin(_, _, _, _, _, _, _, _) => "NestedLoopJoin".clone(),
         PnLimit(_, _, _)          => "Limit".clone(),
-        PnInsert(_, _, _, _)      => "Insert".clone(),
+        PnInsert(_, _, _, _) | PnBoundInsert(_, _, _, _) => "Insert".clone(),
         PnDelete(_, _, _)         => "Delete".clone(),
         PnUpdate(_, _, _, _, _)   => "Update".clone(),
         PnCreateTable(_)          => "CreateTable".clone(),

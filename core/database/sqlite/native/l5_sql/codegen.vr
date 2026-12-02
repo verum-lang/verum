@@ -55,7 +55,7 @@ mount core.database.sqlite.native.l5_sql.ast.{
     CreateTableStmt,
 };
 mount core.database.sqlite.native.l5_sql.planner.{
-    PlanNode, PlanColumn, PlanError, DropPlanKind, TxAction, plan_error, clone_table_ref,
+    PlanNode, PlanColumn, PlanError, InsertLayout, DropPlanKind, TxAction, plan_error, clone_table_ref,
 };
 mount core.database.sqlite.native.l4_vdbe.opcode.Opcode;
 mount core.database.sqlite.native.l4_vdbe.{
@@ -279,7 +279,9 @@ fn emit_plan(st: &mut CgState, plan: &PlanNode) -> Result<(), CodegenError> {
         PnIntersect(ref lhs, ref rhs, n_proj) => emit_intersect(st, lhs.as_ref(), rhs.as_ref(), n_proj),
         PnExcept(ref lhs, ref rhs, n_proj) => emit_except(st, lhs.as_ref(), rhs.as_ref(), n_proj),
         PnTableScan(ref t, cid, n_cols) => emit_table_scan(st, t, cid, n_cols),
-        PnInsert(ref t, ref cols, ref src, ref oc) => emit_insert(st, t, cols, src.as_ref(), oc),
+        PnInsert(ref t, ref cols, ref src, ref oc) => emit_insert(st, t, cols.len(), src.as_ref(), oc, Maybe.None),
+        PnBoundInsert(ref t, ref layout, ref src, ref oc) =>
+            emit_insert(st, t, layout.sources.len(), src.as_ref(), oc, Maybe.Some(layout)),
         PnDelete(ref t, cid, ref pred) => emit_delete(st, t, cid, pred),
         PnUpdate(ref t, cid, n_cols, ref asgns, ref pred) =>
             emit_update(st, t, cid, n_cols, asgns, pred),
@@ -2270,30 +2272,33 @@ fn emit_limit_finalize_patches(st: &mut CgState, target: Int) {
 fn emit_insert(
     st: &mut CgState,
     table: &TableRef,
-    columns: &List<Text>,
+    width: Int,
     source: &PlanNode,
     on_conflict: &Maybe<SqlOnConflict>,
+    layout: Maybe<&InsertLayout>,
 ) -> Result<(), CodegenError> {
     let _ = on_conflict;
 
     let root = table_root(st, table, 1);
-    let cursor_id = st.program.declare_cursor(CkTable, root, columns.len());
+    let cursor_id = st.program.declare_cursor(CkTable, root, width);
     let _ = st.program.emit(Transaction(1));
-    let _ = st.program.emit(OpenWrite(cursor_id, root, columns.len()));
+    let _ = st.program.emit(OpenWrite(cursor_id, root, width));
 
     match source {
         PnValues(ref rows, _) => {
             let mut i: Int = 0;
             while i < rows.len() {
                 let row = &rows[i];
-                let data_start = st.regs.alloc_n(row.len());
-                let mut j: Int = 0;
-                while j < row.len() {
-                    match emit_expr(st, &row[j], data_start + j) {
-                        Result.Ok(_)  => {}, Result.Err(e) => { return Result.Err(e); }
-                    }
-                    j = j + 1;
-                }
+                let data_start = if let Maybe.Some(bound) = layout {
+                    let start = st.regs.alloc_n(width);
+                    emit_bound_insert_row(st, row, bound, start, rows.len() > 1)?;
+                    start
+                } else {
+                    let start = st.regs.alloc_n(row.len());
+                    let mut j = 0;
+                    while j < row.len() { emit_expr(st, &row[j], start + j)?; j += 1; }
+                    start
+                };
                 let key_reg = st.regs.alloc();
                 let _ = st.program.emit(NewRowid(cursor_id, key_reg));
                 let _ = st.program.emit(Insert(cursor_id, data_start, key_reg, 0));
@@ -2303,6 +2308,36 @@ fn emit_insert(
         _ => { return Result.Err(unsupported("INSERT source not PnValues".clone())); }
     }
     let _ = st.program.emit(Close(cursor_id));
+    Result.Ok(())
+}
+
+fn emit_bound_insert_row(
+    st: &mut CgState, row: &List<Expr>, layout: &InsertLayout, output: Int, many: Bool,
+) -> Result<(), CodegenError> {
+    if row.len() != layout.input_width { return Result.Err(InvalidPlan("INSERT row width does not match its layout")); }
+    // Multi-row VALUES produces its source stream left to right, then maps
+    // each source row into a table record. A single VALUES row is assembled directly.
+    let mut input = 0;
+    if many {
+        input = st.regs.alloc_n(row.len());
+        let mut i = 0;
+        while i < row.len() { emit_expr(st, &row[i], input + i)?; i += 1; }
+    }
+    let mut column = 0;
+    while column < layout.sources.len() {
+        let source = layout.sources[column];
+        if source < 0 {
+            if column >= layout.defaults.len() { return Result.Err(InvalidPlan("missing INSERT default")); }
+            emit_expr(st, &layout.defaults[column], output + column)?;
+        } else if source >= row.len() {
+            return Result.Err(InvalidPlan("INSERT source column outside the input row"));
+        } else if many {
+            let _ = st.program.emit(SCopy(input + source, output + column));
+        } else {
+            emit_expr(st, &row[source], output + column)?;
+        }
+        column += 1;
+    }
     Result.Ok(())
 }
 

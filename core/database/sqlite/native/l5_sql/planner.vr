@@ -44,7 +44,7 @@ module core.database.sqlite.native.l5_sql.planner;
 
 mount collections.List;
 mount base.{Result, Ok, Err, Text, Maybe};
-mount core.database.sqlite.native.l5_sql.catalog_pragma.{CatalogPragma, bind_catalog_pragma};
+mount core.database.sqlite.native.l5_sql.catalog_pragma.{CatalogPragma, bind_catalog_pragma, table_ddl};
 mount core.database.sqlite.native.l5_sql.ast.{
     SqlStatement, Expr, SqlLiteral, BinOp,
     SelectStmt, SelectKind, SimpleSelect, CompoundOp,
@@ -99,6 +99,13 @@ implement PlanColumn {
     public(in core.database.sqlite.native.l5_sql) fn expression(&self) -> &Expr { &self.expr }
 }
 
+/// Each physical column reads the first input that names it, or its default.
+public type InsertLayout is {
+    public(in core.database.sqlite.native.l5_sql) input_width: Int,
+    public(in core.database.sqlite.native.l5_sql) sources: List<Int>,
+    public(in core.database.sqlite.native.l5_sql) defaults: List<Expr>,
+};
+
 // -----------------------------------------------------------------------------
 // PlanNode
 // -----------------------------------------------------------------------------
@@ -147,6 +154,7 @@ public type PlanNode is
       )
     | PnLimit(child: Heap<PlanNode>, limit: Expr, offset: Maybe<Expr>)
     | PnInsert(table: TableRef, columns: List<Text>, source: Heap<PlanNode>, on_conflict: Maybe<SqlOnConflict>)
+    | PnBoundInsert(table: TableRef, layout: InsertLayout, source: Heap<PlanNode>, on_conflict: Maybe<SqlOnConflict>)
     | PnDelete(table: TableRef, cursor_id: Int, predicate: Maybe<Expr>)
     | PnUpdate(table: TableRef, cursor_id: Int, n_cols: Int, assignments: List<UpdateAssignment>, predicate: Maybe<Expr>)
     | PnCreateTable(stmt: CreateTableStmt)
@@ -465,7 +473,7 @@ fn plan_child_at(node: &PlanNode, index: Int) -> Maybe<&PlanNode> {
     match node {
         PnFilter(ref child, _) | PnProject(ref child, _) | PnSort(ref child, _)
         | PnDistinct(ref child, _) | PnLimit(ref child, _, _) | PnGroupBy(ref child, _, _, _)
-        | PnInsert(_, _, ref child, _) => {
+        | PnInsert(_, _, ref child, _) | PnBoundInsert(_, _, ref child, _) => {
             if index == 0 { Maybe.Some(child.as_ref()) } else { Maybe.None }
         }
         PnUnionAll(ref left, ref right) | PnUnion(ref left, ref right, _)
@@ -518,6 +526,11 @@ fn copy_plan_node(node: &PlanNode, copies: &mut List<PlanNode>) -> PlanNode {
         PnLimit(_, ref limit, ref offset) => PnLimit(Heap.new(pop_plan(copies)), clone_expr(limit), clone_opt_expr(offset)),
         PnInsert(ref table, ref cols, _, ref conflict) => PnInsert(
             clone_table_ref(table), clone_text_list(cols), Heap.new(pop_plan(copies)), clone_opt_on_conflict(conflict),
+        ),
+        PnBoundInsert(ref table, ref layout, _, ref conflict) => PnBoundInsert(
+            clone_table_ref(table), InsertLayout {
+                input_width: layout.input_width, sources: layout.sources, defaults: clone_expr_list(&layout.defaults),
+            }, Heap.new(pop_plan(copies)), clone_opt_on_conflict(conflict),
         ),
         PnDelete(ref table, id, ref predicate) => PnDelete(clone_table_ref(table), id, clone_opt_expr(predicate)),
         PnUpdate(ref table, id, n, ref assignments, ref predicate) => PnUpdate(
@@ -819,13 +832,26 @@ fn plan_insert_with_schema(
     if !ins.upserts.is_empty() {
         return Result.Err(plan_error("UPSERT conflict actions cannot yet be lowered to VDBE"));
     }
+    let table = match schema.lookup_table(&ins.table.schema, &ins.table.name) {
+        Result.Ok(value) => value,
+        Result.Err(_) => { return Result.Err(plan_error(f"INSERT into unknown table {ins.table.name}")); }
+    };
+    let layout = bind_insert_layout(ins, &table)?;
     let source = match ins.source {
         IsValues(ref rows) => {
-            let cloned = clone_rows(rows);
-            let col_count = if cloned.len() == 0 { 0 } else { cloned[0].len() };
-            PnValues(cloned, col_count)
+            for row in rows {
+                if row.len() != layout.input_width {
+                    return Result.Err(plan_error("INSERT row does not match the number of target columns"));
+                }
+            }
+            PnValues(clone_rows(rows), layout.input_width)
         }
-        IsDefault => PnValues(List.new(), 0),
+        IsDefault => {
+            let values: List<Expr> = [];
+            let mut rows: List<List<Expr>> = [];
+            rows.push(values);
+            PnValues(rows, 0)
+        }
         IsSelect(ref sel) => {
             // INSERT ... SELECT delegates to the SELECT planner so the
             // sub-query gets full FROM/WHERE/JOIN/GROUP BY/ORDER BY
@@ -840,12 +866,58 @@ fn plan_insert_with_schema(
             }
         }
     };
-    Result.Ok(PnInsert(
+    Result.Ok(PnBoundInsert(
         clone_table_ref(&ins.table),
-        clone_text_list(&ins.columns),
+        layout,
         Heap.new(source),
         clone_opt_on_conflict(&ins.on_conflict),
     ))
+}
+
+fn bind_insert_layout(ins: &InsertStmt, table: &TableMeta) -> Result<InsertLayout, PlanError> {
+    let width = table.column_count();
+    let default_row = ins.source is IsDefault;
+    if default_row && !ins.columns.is_empty() {
+        return Result.Err(plan_error("DEFAULT VALUES has zero values for the target column list"));
+    }
+    let positional = !default_row && ins.columns.is_empty();
+    let input_width = if positional { width } else { ins.columns.len() };
+    let mut sources: List<Int> = [];
+    let mut covered = 0;
+    while sources.len() < width {
+        let next = if positional { sources.len() } else { -1 };
+        sources.push(next);
+    }
+    if positional { covered = width; }
+    let mut at = 0;
+    for name in &ins.columns {
+        let column = match table.column_index(name) {
+            Maybe.Some(found) => found,
+            Maybe.None => { return Result.Err(plan_error(f"unknown INSERT column {name}")); }
+        };
+        if sources[column] < 0 { sources[column] = at; covered += 1; }
+        at += 1;
+    }
+    let mut defaults: List<Expr> = [];
+    if covered < width {
+        let ddl: CreateTableStmt = match table_ddl(table) {
+            Result.Ok(value) => value,
+            Result.Err(error) => { return Result.Err(plan_error(error)); }
+        };
+        if ddl.columns.len() != width { return Result.Err(plan_error("INSERT catalog column count mismatch")); }
+        let mut column = 0;
+        while column < width {
+            let mut value = ELit(LNull);
+            if sources[column] < 0 {
+                for constraint in &ddl.columns[column].constraints {
+                    if let CcDefault(expr, _) = constraint { value = clone_expr(expr); }
+                }
+            }
+            defaults.push(value);
+            column += 1;
+        }
+    }
+    Result.Ok(InsertLayout { input_width, sources, defaults })
 }
 
 fn resolve_optional_expr(expr: &Maybe<Expr>, scopes: &List<ColumnScope>, error: Text) -> Result<Maybe<Expr>, PlanError> {

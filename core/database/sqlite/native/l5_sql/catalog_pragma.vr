@@ -125,7 +125,7 @@ fn root_catalog_columns() -> List<List<SqlLiteral>> {
     rows
 }
 
-fn table_ddl(table: &TableMeta) -> Result<CreateTableStmt, Text> {
+public(in core.database.sqlite.native.l5_sql) fn table_ddl(table: &TableMeta) -> Result<CreateTableStmt, Text> {
     match parse_one(table.ddl_sql()) {
         Result.Ok(SCreateTable(ddl)) => Result.Ok(ddl),
         _ => Result.Err(f"table metadata requires the CREATE TABLE definition for {table.name}"),
