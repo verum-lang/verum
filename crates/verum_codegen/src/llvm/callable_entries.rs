@@ -11,7 +11,7 @@ use verum_llvm::{
     module::{Linkage, Module},
     values::FunctionValue,
 };
-use verum_vbc::{FunctionId, Instruction, Reg, TypeRef, module::FunctionDescriptor};
+use verum_vbc::{FunctionId, Instruction, Reg, TypeRef, module::{CType, FunctionDescriptor}};
 
 pub(super) type Inputs = List<(Reg, usize)>;
 
@@ -25,6 +25,7 @@ struct Formation {
 #[derive(Default)]
 pub(super) struct CallableEntries<'ctx> {
     pub registry: Option<super::callable_registry::Registry<'ctx>>,
+    pub(super) ffi_callbacks: Map<(FunctionId, List<CType>, CType), FunctionValue<'ctx>>,
     formations: List<CallableProducer>,
     by_formation: Map<Formation, usize>,
     entries: Map<(FunctionId, Inputs, List<Reg>), FunctionValue<'ctx>>,

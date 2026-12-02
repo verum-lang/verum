@@ -1,0 +1,23 @@
+module native_scalar_callback;
+
+extern "C" {
+    fn bsearch(key: *const Byte, base: *const Byte, count: USize, width: USize,
+               compare: fn(*const Byte, *const Byte) -> Int32) -> *mut Byte;
+}
+
+fn compare_bytes(left: *const Byte, right: *const Byte) -> Int32 {
+    let a = @intrinsic("load_byte", left as Int);
+    let b = @intrinsic("load_byte", right as Int);
+    if a < b { -1 } else if a == b { 0 } else { 1 }
+}
+
+fn main() -> Int {
+    let sorted: [Byte; 4] = [3, 17, 41, 101];
+    let needle: Byte = 41;
+    let missing: Byte = 32;
+    let base = &sorted[0] as *const Byte;
+    let present = unsafe { bsearch(&needle as *const Byte, base, 4, 1, compare_bytes) };
+    let absent = unsafe { bsearch(&missing as *const Byte, base, 4, 1, compare_bytes) };
+    if present as Int == 0 || absent as Int != 0 { return 11; }
+    if @intrinsic("load_byte", present as Int) == 41 { 73 } else { 12 }
+}

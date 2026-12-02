@@ -4,6 +4,7 @@
 //! to their LLVM IR equivalents.
 
 use verum_llvm::module::Module;
+mod ffi_callback;
 mod structural_context;
 use verum_llvm::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
 use verum_llvm::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue};
@@ -35053,56 +35054,21 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
         }
 
         Some(SystemSubOpcode::CreateCallback) => {
-            // Format: dst:reg, fn_id:u32, signature_idx:u32 — emitted by
-            // `compile_ffi_callback` (verum_vbc/src/codegen/expressions.rs)
-            // whenever a Verum function is passed where a C function pointer
-            // is expected.
-            //
-            // T0110: the arm that used to cover this case called itself a
-            // "pass through function pointer as-is" and read
-            // `op_reg(operands, 1)`. Operand slot 1 is NOT a register — it is
-            // the first byte of the u32 `fn_id` — so the value handed to C as
-            // the callback address was the contents of register
-            // `fn_id & 0xFF`: an unrelated register chosen by the function's
-            // id. C then CALLS that value.
-            //
-            // A real Tier-1 trampoline is a C-ABI thunk that adapts the Verum
-            // calling convention (NaN-boxed values, CBGR-tiered references)
-            // to the callback's C signature. That is a feature, not a line
-            // edit, and it is not written.
-            //
-            // It is lowered to a LOUD `verum_panic` rather than a lowering
-            // error because the baked stdlib CONTAINS this instruction:
-            // `DarwinThread.spawn` hands the Verum function `thread_entry` to
-            // the `pthread_create` extern (core/sys/darwin/thread.vr), so the
-            // archive carries `FfiExtended{sub_op: 0x50}` whether or not a
-            // given program calls it. Failing the lowering would break every
-            // AOT build instead of only the programs that create a callback.
-            // This is the in-file DYN-MISS-LOUD pattern used by the
-            // TensorExtended envelope arm: call the noreturn panic, then park
-            // a value in dst so the IR stays well-formed for the instructions
-            // the block continues with (they are unreachable at run time).
-            let mut pos = 0usize;
+            let mut pos = 0;
             let dst_reg = read_reg_varlen(operands, &mut pos)?;
-            if operands.len() < pos + 4 {
-                return Err(LlvmLoweringError::internal(
-                    "CreateCallback: insufficient operands",
-                ));
+            let [f0, f1, f2, f3, s0, s1, s2, s3] = operands[pos..] else {
+                return Err(LlvmLoweringError::internal("CreateCallback: expected a function and signature index"));
+            };
+            let fn_id = u32::from_le_bytes([f0, f1, f2, f3]);
+            let signature = FfiSymbolId(u32::from_le_bytes([s0, s1, s2, s3]));
+            if let Some(adapter) = ffi_callback::adapter(ctx, FunctionId(fn_id), signature)? {
+                ctx.set_register(dst_reg, adapter.as_global_value().as_pointer_value().into());
+                return Ok(());
             }
-            let fn_id = u32::from_le_bytes([
-                operands[pos],
-                operands[pos + 1],
-                operands[pos + 2],
-                operands[pos + 3],
-            ]);
-
+            // An archive can also carry unsupported callback declarations in unused
+            // bodies. Fail at the executed formation site before exposing an address.
             let panic_text = format!(
-                "FFI CreateCallback (Verum function #{fn_id}): the AOT backend cannot \
-                 build a C-callable trampoline for a Verum function — adapting the \
-                 Verum calling convention to a C function pointer is not implemented \
-                 at Tier 1. Run on Tier 0 (the interpreter builds the trampoline \
-                 through libffi), or pass a C function pointer obtained from an \
-                 `extern` declaration (T0110)."
+                "FFI CreateCallback (Verum function #{fn_id}): the C callback signature or native parameter and result representation is unsupported"
             );
             // Emitted through the shared [`emit_runtime_abort`] (T0112): ONE
             // emitter for the canonical 4-param `verum_panic` call, so the
@@ -35114,18 +35080,9 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
             Ok(())
         }
 
-        // Time sub-opcodes (0x70-0x75) — call runtime time functions
         Some(SystemSubOpcode::FreeCallback) => {
-            // Format: trampoline:reg — there is NO destination register.
-            //
-            // Releasing a trampoline is a no-op at Tier 1 (nothing allocates
-            // one: `CreateCallback` above fails the lowering), which matches
-            // the Tier-0 handler's documented no-op.
-            //
-            // T0110: this used to share the `CreateCallback` arm, which read
-            // operand 0 as a DESTINATION and stored null into it — clobbering
-            // the caller's live trampoline register on the way past. Consuming
-            // no register is the whole behaviour.
+            // A native adapter is an internal function with program lifetime.
+            // This instruction consumes the address and has no destination.
             Ok(())
         }
 

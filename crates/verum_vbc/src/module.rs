@@ -4081,7 +4081,8 @@ impl FunctionDescriptor {
             })
     }
 
-    pub(crate) fn has_definition(&self) -> bool {
+    /// The function ID names an executable body in bytecode or decoded instructions.
+    pub fn has_definition(&self) -> bool {
         !crate::stub_ranges::is_name_resolved_stub_id(self.id.0)
             && (self.bytecode_length > 0
                 || self.instructions.as_ref().is_some_and(|body| !body.is_empty()))
