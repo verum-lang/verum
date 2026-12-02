@@ -2373,7 +2373,15 @@ public(in core) fn protocol_await_waker(signal: &Maybe<Shared<AtomicBool>>) -> W
 }
 
 public(in core) fn service_protocol_await(signal: &Maybe<Shared<AtomicBool>>) -> Bool {
-    let notified = match signal { Maybe.Some(flag) => flag, Maybe.None => return true };
+    let notified = match signal {
+        Maybe.Some(flag) => flag,
+        Maybe.None => {
+            // Standalone await has no runtime timer queue. Its owner-local
+            // futures still need a turn between Pending and the next poll.
+            drive_owner_tasks();
+            return true;
+        },
+    };
     let runtime = match current_runtime() { Maybe.Some(active) => active, Maybe.None => return true };
     runtime.drain_expired_timers(monotonic_nanos());
     runtime.process_ready_tasks();

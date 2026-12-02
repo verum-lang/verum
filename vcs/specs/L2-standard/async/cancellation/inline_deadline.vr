@@ -1,0 +1,94 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, cancellation, deadline
+
+module inline_cancellation_deadline;
+mount core.async.cancellation.CancellationToken;
+mount core.async.executor.{AsyncRuntime, current_runtime};
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.timer.sleep_until;
+mount core.async.waker.{Context, noop_waker};
+mount core.sync.Send;
+mount core.time.duration.Duration;
+mount core.time.instant.Instant;
+
+type DeadlineObserver is { token: CancellationToken, deadline: Instant, stop: Instant };
+
+implement Future for DeadlineObserver {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if self.token.is_cancelled() {
+            return match self.token.reason() {
+                Maybe.Some(reason) =>
+                    if reason.is_timeout() && Instant.now() >= self.deadline { Poll.Ready(73) } else { Poll.Ready(17) },
+                _ => Poll.Ready(18),
+            };
+        }
+        if Instant.now() >= self.stop { return Poll.Ready(19); }
+        cx.waker().wake_by_ref();
+        Poll.Pending
+    }
+}
+
+async fn observe_deadline() -> Int {
+    let deadline = Instant.now() + Duration.from_millis(40);
+    let token = CancellationToken.with_deadline(deadline);
+    let stop = deadline + Duration.from_millis(600);
+    DeadlineObserver { token, deadline, stop }.await
+}
+
+async fn probe_standalone() -> Int {
+    if current_runtime().is_some() { return 11; }
+    observe_deadline().await
+}
+
+type RuntimeObserver is {};
+implement Send for RuntimeObserver {}
+implement Future for RuntimeObserver {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        if current_runtime().is_none() { return Poll.Ready(12); }
+        let value: Int = async { observe_deadline().await };
+        let next = Instant.now() + Duration.from_millis(8);
+        async { sleep_until(next).await };
+        if Instant.now() < next { return Poll.Ready(14); }
+        Poll.Ready(value)
+    }
+}
+
+fn probe_registered() -> Int {
+    let runtime = AsyncRuntime.new();
+    let mut handle = runtime.spawn(RuntimeObserver {});
+    runtime.run_until_idle();
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    match handle.poll(&mut cx) {
+        Poll.Ready(Result.Ok(value)) => value,
+        _ => 13,
+    }
+}
+
+type YieldOnce is { waiting: Bool };
+implement Future for YieldOnce {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if self.waiting { return Poll.Ready(73); }
+        self.waiting = true;
+        cx.waker().wake_by_ref();
+        Poll.Pending
+    }
+}
+
+async fn probe_empty_queue() -> Int {
+    YieldOnce { waiting: false }.await
+}
+
+async fn main() -> Int {
+    if probe_empty_queue().await != 73 { return 3; }
+    if probe_standalone().await != 73 { return 1; }
+    if probe_registered() != 73 { return 2; }
+    0
+}

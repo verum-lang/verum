@@ -1,9 +1,3 @@
-// @test: run-interpreter
-// @tier: 0
-// @level: L2
-// @expected-exit: 0
-// @tags: shell, process, retry, cancellation
-
 module shell_executor_retries;
 mount core.async.backoff.Backoff;
 mount core.async.cancellation.CancellationToken;
@@ -105,10 +99,44 @@ async fn probe_cancelled() -> Int {
     }
 }
 
-async fn main() -> Int {
-    if probe_plain_status().await != 73 || probe_last_error().await != 73 { return 1; }
-    if probe_unmatched_error().await != 73 || probe_direct_output().await != 73 { return 2; }
-    if probe_cancelled().await != 73 { return 3; }
-    if probe_recovers_on_second_attempt().await != 73 { return 4; }
-    0
+async fn probe_timeout_reaps_child() -> Int {
+    let raw = Executor.new();
+    let mktemp = "/usr/bin/mktemp";
+    let directory = match raw.run(&mktemp, ["-d"]).await {
+        Ok(done) => done.stdout().trim(),
+        Err(_) => return 71,
+    };
+    if directory.is_empty() { return 72; }
+    let shell = Executor.new().with_cancel(CancellationToken.new())
+        .with_timeout(Duration.from_millis(600)).with_grace(Duration.from_millis(70));
+    let program = "/bin/sh";
+    let stopped = match shell.run(&program,
+        ["-c", "printf '%s' \"$$\" > \"$1/pid\"; exec /bin/sleep 15", "child", directory.clone()]).await {
+        Err(ShellError.Cancelled { .. }) => true,
+        _ => false,
+    };
+    let verification = "if ! test -s \"$1/pid\"; then rmdir \"$1\"; exit 91; fi; p=$(cat \"$1/pid\"); rm \"$1/pid\" && rmdir \"$1\" || exit 92; if kill -0 \"$p\" 2>/dev/null; then exit 93; fi";
+    let verification_code = match raw.run(&program, ["-c", verification, "verify", directory]).await {
+        Ok(done) => done.code(),
+        Err(_) => 94,
+    };
+    if verification_code != 0 { return verification_code; }
+    if stopped { 73 } else { 74 }
+}
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+async fn test_process_outcomes_and_retries() {
+    assert_eq(probe_plain_status().await, 73);
+    assert_eq(probe_direct_output().await, 73);
+    assert_eq(probe_last_error().await, 73);
+    assert_eq(probe_unmatched_error().await, 73);
+    assert_eq(probe_recovers_on_second_attempt().await, 73);
+}
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+async fn test_cancellation_before_and_after_spawn() {
+    assert_eq(probe_cancelled().await, 73);
+    assert_eq(probe_timeout_reaps_child().await, 73);
 }
