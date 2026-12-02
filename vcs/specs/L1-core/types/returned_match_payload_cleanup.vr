@@ -1,0 +1,53 @@
+// @test: run-interpreter
+// @level: L1
+// @tier: 0
+// @tags: ownership, match, drop
+// @expected-exit: 0
+
+module retained_match_resource;
+mount core.base.protocols.Drop;
+
+static mut drop_count: Int = 0;
+type affine Ticket is { number: Int };
+type Envelope is Sent(Ticket) | Empty;
+type Wrapper is { item: Ticket };
+type Parcel is Wrapped(Wrapper) | Empty;
+
+async fn later() {}
+
+implement Drop for Ticket {
+    fn drop(&mut self) {
+        unsafe { drop_count += 1; }
+        later();
+    }
+}
+
+fn make(n: Int) -> Envelope {
+    Envelope.Sent(Ticket { number: n })
+}
+
+fn receive(n: Int) -> Parcel {
+    match make(n) {
+        Envelope.Sent(item) => Parcel.Wrapped(Wrapper { item }),
+        Envelope.Empty => Parcel.Empty,
+    }
+}
+
+fn take(call: fn(Int) -> Parcel, n: Int) -> Parcel { call(n) }
+
+fn read_ticket(n: Int) -> Int {
+    match take(receive, n) {
+        Parcel.Wrapped(value) => {
+            if unsafe { drop_count } == 0 { value.item.number } else { -1 }
+        },
+        Parcel.Empty => -2,
+    }
+}
+
+fn probe_ownership() -> Int {
+    unsafe { drop_count = 0; }
+    let number = read_ticket(37);
+    if number == 37 && unsafe { drop_count == 1 } { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_ownership() == 1 { 0 } else { 1 } }

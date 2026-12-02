@@ -563,7 +563,7 @@ impl TypeChecker {
     }
 
     pub(super) fn callable_body_bound(&mut self, body: &Expr) -> PropertyRequirement {
-        if !self.synchronous_cleanup(ScopeCleanup::for_expression(&self.cfg_evaluator, body), None, None) { return PropertyRequirement::Unrestricted; }
+        if !self.synchronous_cleanup(ScopeCleanup::for_expression(self, body), None, None) { return PropertyRequirement::Unrestricted; }
         let local = self.property_inferrer.infer_local_operations(body);
         let mut calls = Calls {
             checker: self,
@@ -628,7 +628,7 @@ impl TypeChecker {
         &mut self,
         body: &verum_ast::FunctionBody,
     ) -> PropertyRequirement {
-        if !self.synchronous_cleanup(ScopeCleanup::for_body(&self.cfg_evaluator, body), None, None) { return PropertyRequirement::Unrestricted; }
+        if !self.synchronous_cleanup(ScopeCleanup::for_body(self, body), None, None) { return PropertyRequirement::Unrestricted; }
         let local = self.property_inferrer.infer_function_body(body);
         let mut calls = Calls {
             checker: self,
@@ -968,7 +968,7 @@ impl TypeChecker {
         // Before inference the values retired at locals and discarded
         // expressions have no checked types. They belong to the selected-body
         // pass, even when the syntax contains no explicit call.
-        if function.body.as_ref().is_some_and(|body| !ScopeCleanup::for_body(&self.cfg_evaluator, body).is_empty()) {
+        if function.body.as_ref().is_some_and(|body| !ScopeCleanup::for_body(self, body).is_empty()) {
             return None;
         }
         // The ABI is carried by the declaration, including across imports and

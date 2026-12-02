@@ -74,6 +74,20 @@ fn constructor_inputs(body: &ReturnedValue) -> Option<List<bool>> {
     Some(used)
 }
 
+/// One pattern binding is moved into a fresh record, tuple or sum result.
+/// The caller checks the concrete source payload against each declared slot.
+pub(super) fn enclosing_constructor(
+    checker: &TypeChecker,
+    value: &Expr,
+    binding: &Text,
+) -> Option<ReturnedValue> {
+    let bindings = Map::from_iter([(binding.clone(), 0)]);
+    let mut nodes = List::from_single(ReturnedValueNode::Parameter(0));
+    let result = append_expression(checker, value, &bindings, &mut nodes)?;
+    let body = ReturnedValue { nodes, result, locals: List::new(), writes: List::new() };
+    constructor_inputs(&body)?[0].then_some(body)
+}
+
 fn unparen(mut expression: &Expr) -> &Expr {
     while let ExprKind::Paren(inner) = &expression.kind {
         expression = inner;
@@ -761,7 +775,8 @@ fn append_expression(
                     if type_args.is_empty() =>
                 {
                     if args.len() > remaining { return None; }
-                    if let Some(owner) = variant_constructor(checker, receiver, &method.name, args.len(), bindings) {
+                    if checker.type_registry.callable_declaration(expression.span).is_none()
+                        && let Some(owner) = variant_constructor(checker, receiver, &method.name, args.len(), bindings) {
                         pending.push(Step::Variant(owner, method.name.clone(), args.len()));
                         pending.extend(args.iter().rev().map(Step::Enter));
                     } else {
@@ -1568,6 +1583,16 @@ impl TypeChecker {
     ) -> Option<ReturnedBodyTypes> {
         let calls = self.scalar_call_proofs(body)?;
         self.returned_body_types_with_calls(body, parameters, receiver, result, span, &calls)
+    }
+
+    pub(super) fn constructor_accepts_match_payload(
+        &mut self,
+        body: &ReturnedValue,
+        payload: &Type,
+        result: &Type,
+        site: verum_ast::Span,
+    ) -> bool {
+        self.returned_body_types(body, std::slice::from_ref(payload), None, Some(result), site).is_some()
     }
 
     fn returned_body_types_with_calls(

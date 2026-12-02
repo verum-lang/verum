@@ -278,7 +278,7 @@ impl TypeChecker {
         if self.source_type_registration.checking_callable_evidence
             && self.source_type_registration.nested_callable_calls.is_none() { return false; }
         let mut pending = List::new();
-        if !self.synchronous_cleanup(ScopeCleanup::for_expression(&self.cfg_evaluator, expression), None, Some(&mut pending)) { return false; }
+        if !self.synchronous_cleanup(ScopeCleanup::for_expression(self, expression), None, Some(&mut pending)) { return false; }
         let local = self.property_inferrer.infer_local_operations(expression);
         let mut calls = Calls {
             checker: self,
@@ -830,7 +830,7 @@ impl TypeChecker {
             return false;
         }
         if !self.synchronous_cleanup(
-            ScopeCleanup::for_body(&self.cfg_evaluator, body),
+            ScopeCleanup::for_body(self, body),
             Some(&matcher),
             Some(pending),
         ) {

@@ -15,6 +15,7 @@ pub(super) enum Retirement {
 pub(super) struct ReturnedCase {
     tag: Text,
     field: Option<ReturnedField>,
+    construction: Option<(Span, crate::context::ReturnedValue)>,
 }
 
 enum ReturnedField {
@@ -41,12 +42,20 @@ fn temporary_owner(mut expression: &Expr) -> Option<&Expr> {
 }
 
 impl ReturnedCase {
-    fn from_arm(arm: &verum_ast::pattern::MatchArm) -> Option<Self> {
+    fn from_arm(checker: &TypeChecker, arm: &verum_ast::pattern::MatchArm, remaining: &mut usize) -> Option<Self> {
         use verum_ast::pattern::VariantPatternData;
         let PatternKind::Variant { path, data } = &arm.pattern.kind else { return None; };
-        let result = match &plain_tail(&arm.body).kind {
-            ExprKind::Path(path) => path.as_ident().map(|id| &id.name),
-            _ => None,
+        if arm.guard.is_some() || arm.with_clause.is_some() { return None; }
+        let value = plain_tail(&arm.body);
+        let mut construction = None;
+        let result = if let ExprKind::Path(path) = &value.kind {
+            path.as_ident().map(|id| &id.name)
+        } else {
+            Self::enclosed_binding(value, remaining).and_then(|name| {
+                let body = super::super::returned_values::enclosing_constructor(checker, value, name)?;
+                construction = Some((value.span, body));
+                Some(name)
+            })
         };
         let returned = |pattern: &Pattern| matches!(&pattern.kind,
             PatternKind::Ident { name, by_ref: false, subpattern: None, .. } if Some(&name.name) == result);
@@ -58,7 +67,34 @@ impl ReturnedCase {
                 .map(|field| ReturnedField::Name(field.name.name.clone())),
             None => None,
         };
-        Some(Self { tag: path.last_segment_name().into(), field })
+        Some(Self { tag: path.last_segment_name().into(), field, construction })
+    }
+
+    /// Bound the total number of candidate constructor slots across the source body.
+    /// A declaration-backed type proof below validates this syntactic candidate.
+    fn enclosed_binding<'a>(mut value: &'a Expr, remaining: &mut usize) -> Option<&'a Text> {
+        loop {
+            *remaining = remaining.checked_sub(1)?;
+            value = match &value.kind {
+                ExprKind::Paren(inner) => inner,
+                ExprKind::Path(path) => return Some(&path.as_ident()?.name),
+                ExprKind::MethodCall { receiver, args, type_args, .. }
+                    if type_args.is_empty() && matches!(receiver.kind, ExprKind::Path(_)) => {
+                        let [argument] = args.as_slice() else { return None; };
+                        argument
+                    }
+                ExprKind::Tuple(parts) => {
+                    let [part] = parts.as_slice() else { return None; };
+                    part
+                }
+                ExprKind::Record { fields, base: None, .. } => {
+                    let [field] = fields.as_slice() else { return None; };
+                    if !field.attributes.is_empty() { return None; }
+                    match &field.value { Some(value) => value, None => return Some(&field.name.name) }
+                }
+                _ => return None,
+            };
+        }
     }
 }
 
@@ -69,18 +105,20 @@ impl Retirement {
 }
 
 pub(super) struct ScopeCleanup<'a> {
-    cfg: &'a verum_ast::cfg::CfgEvaluator,
+    checker: &'a TypeChecker,
+    constructor_steps: usize,
     sites: List<Retirement>,
     returned: Set<*const Expr>,
 }
 
 impl<'a> ScopeCleanup<'a> {
     pub(super) fn for_body(
-        cfg: &'a verum_ast::cfg::CfgEvaluator,
+        checker: &'a TypeChecker,
         body: &verum_ast::FunctionBody,
     ) -> List<Retirement> {
         let mut scope = Self {
-            cfg,
+            checker,
+            constructor_steps: MAX_SOURCE_CALL_STEPS,
             sites: List::new(),
             returned: Set::new(),
         };
@@ -97,11 +135,12 @@ impl<'a> ScopeCleanup<'a> {
     }
 
     pub(super) fn for_expression(
-        cfg: &'a verum_ast::cfg::CfgEvaluator,
+        checker: &'a TypeChecker,
         expression: &Expr,
     ) -> List<Retirement> {
         let mut scope = Self {
-            cfg,
+            checker,
+            constructor_steps: MAX_SOURCE_CALL_STEPS,
             sites: List::new(),
             returned: [std::ptr::from_ref(plain_tail(expression))].into_iter().collect(),
         };
@@ -113,7 +152,7 @@ impl<'a> ScopeCleanup<'a> {
 impl Visitor for ScopeCleanup<'_> {
     fn visit_stmt(&mut self, stmt: &verum_ast::Stmt) {
         use verum_ast::StmtKind;
-        if !self.cfg.should_include(&stmt.attributes) {
+        if !self.checker.cfg_evaluator.should_include(&stmt.attributes) {
             return;
         }
         let value = match &stmt.kind {
@@ -133,8 +172,8 @@ impl Visitor for ScopeCleanup<'_> {
             ExprKind::Match { expr, arms } if let Some(subject) = temporary_owner(expr) => {
                 let cases = if arms.len() <= MAX_SOURCE_CALL_STEPS
                     && self.returned.contains(&std::ptr::from_ref(expression)) {
-                    arms.iter().filter(|arm| self.cfg.should_include(&arm.attributes))
-                        .map(ReturnedCase::from_arm).collect::<Option<List<_>>>()
+                    arms.iter().filter(|arm| self.checker.cfg_evaluator.should_include(&arm.attributes))
+                        .map(|arm| ReturnedCase::from_arm(self.checker, arm, &mut self.constructor_steps)).collect::<Option<List<_>>>()
                 } else { None };
                 self.sites.push(Retirement::Match(subject.span, method_receiver_site(subject),
                     argument_sites(subject), cases.unwrap_or_default()));
@@ -215,7 +254,7 @@ impl TypeChecker {
                 && cases.iter().any(|case| case.field.is_some())
                 && let Some(pending) = pending.as_deref_mut()
             {
-                self.returned_case_cleanup(&ty, site, cases, pending)
+                self.returned_case_cleanup(&ty, site, cases, instance, pending)
             } else {
                 self.return_value_has_trivial_cleanup(&ty)
                     || self.storage_cleanup(&ty, site, pending.as_deref_mut())
@@ -228,7 +267,8 @@ impl TypeChecker {
         })
     }
 
-    fn returned_case_cleanup(&mut self, ty: &Type, site: Span, arms: &[ReturnedCase], pending: &mut List<CallObligation>) -> bool {
+    fn returned_case_cleanup(&mut self, ty: &Type, site: Span, arms: &[ReturnedCase],
+        instance: Option<&crate::unify::Unifier>, pending: &mut List<CallObligation>) -> bool {
         if self.return_value_has_trivial_cleanup(ty) { return true; }
         let declared_sum = self.conversion_nominal_head(ty).and_then(|(name, _)|
             self.source_type_registration.completed_declaration(&name)).is_some_and(|source|
@@ -243,8 +283,18 @@ impl TypeChecker {
         if !cases.keys().all(|tag| analyzed.contains(&tag)) { return self.storage_cleanup(ty, site, Some(pending)); }
         for arm in arms {
             let Some(payload) = cases.get(&arm.tag) else { return false; };
-            let mut field = |ty: &Type, transferred: bool|
-                (transferred && self.type_contains_affine(ty)) || self.storage_cleanup(ty, site, Some(pending));
+            let mut field = |ty: &Type, transferred: bool| {
+                if transferred && self.type_contains_affine(ty) {
+                    let kept = arm.construction.as_ref().is_none_or(|(span, body)| {
+                        let Some(result) = self.type_registry.lookup_expr(*span) else { return false; };
+                        let result = self.unifier.apply(result);
+                        let result = match instance { Some(matcher) => matcher.apply(&result), None => result };
+                        self.constructor_accepts_match_payload(body, ty, &result, *span)
+                    });
+                    if kept { return true; }
+                }
+                self.storage_cleanup(ty, site, Some(pending))
+            };
             let complete = match (&arm.field, payload) {
                 (Some(ReturnedField::Payload), ty) => field(ty, true),
                 (Some(ReturnedField::Position(index)), Type::Tuple(parts)) =>
