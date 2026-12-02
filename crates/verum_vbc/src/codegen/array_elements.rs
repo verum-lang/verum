@@ -74,10 +74,10 @@ impl VbcCodegen {
         Ok((count, known))
     }
 
-    /// A comprehension owns its initialized prefix in a fresh List. Once the exact
+    /// An array initializer owns its initialized elements in a fresh List. Once the exact
     /// length is established, scalar arrays get their packed representation;
     /// other elements move with the spine and keep their original ownership.
-    pub(super) fn finish_fixed_comprehension(
+    pub(super) fn finish_fixed_array_elements(
         &mut self, list: Reg, element: &TypeRef, extent: crate::types::ArrayExtent,
         span: verum_ast::Span,
     ) -> super::CodegenResult<Reg> {
@@ -89,7 +89,7 @@ impl VbcCodegen {
         self.ctx.emit(Instruction::CmpI { op: CompareOp::Eq, dst: matched, a: length, b: count });
         let checked = self.ctx.new_label("fixed_comprehension_length");
         self.ctx.emit_forward_jump(&checked, |offset| Instruction::JmpIf { cond: matched, offset });
-        let message_id = self.intern_string("fixed array comprehension produced an incorrect number of elements");
+        let message_id = self.intern_string("fixed array initializer produced an incorrect number of elements");
         self.ctx.emit(Instruction::Panic { message_id });
         self.ctx.define_label(&checked);
         self.ctx.free_temp(length);

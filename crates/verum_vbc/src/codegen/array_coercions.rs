@@ -14,7 +14,9 @@ impl VbcCodegen {
     }
 
     pub(super) fn array_literal_element<'a>(&self, target: &'a TypeRef) -> Option<&'a TypeRef> {
-        target.runtime_array_element().or_else(|| self.nominal_array_element(target))
+        target.fixed_array_parts().map(|(element, _)| element)
+            .or_else(|| target.runtime_array_element())
+            .or_else(|| self.nominal_array_element(target))
     }
 
     /// Only the callable's structural contract selects conversion. Expression

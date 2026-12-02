@@ -107,7 +107,7 @@ impl VbcCodegen {
             Ok(())
         })?;
         if let Some((ty, extent)) = fixed {
-            let packed = self.finish_fixed_comprehension(result, ty, extent, span)?;
+            let packed = self.finish_fixed_array_elements(result, ty, extent, span)?;
             self.ctx
                 .declared_result_types
                 .insert(span, expected.cloned());

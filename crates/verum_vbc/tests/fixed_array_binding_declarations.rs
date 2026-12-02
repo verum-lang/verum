@@ -197,3 +197,61 @@ fn generic_element_and_runtime_extent_are_independent() {
         }
     "#);
 }
+
+#[test]
+fn symbolic_extents_initialize_independent_nested_byte_arrays() {
+    execute(r#"
+        type Rows<const WIDTH: Int, const HEIGHT: Int> is { bytes: [[Byte; WIDTH]; HEIGHT] };
+        implement<const WIDTH: Int, const HEIGHT: Int> Rows<WIDTH, HEIGHT> {
+            fn filled(value: Byte) -> Self {
+                let row: [Byte; WIDTH] = [value; WIDTH];
+                Self { bytes: [row; HEIGHT] }
+            }
+        }
+        fn main() -> Int {
+            let mut rows = Rows<3, 2>.filled(5_u8);
+            rows.bytes[1][2] = 68_u8;
+            let empty = Rows<3, 0>.filled(11_u8);
+            rows.bytes[0][2] as Int + rows.bytes[1][2] as Int + empty.bytes.len()
+        }
+    "#);
+}
+
+#[test]
+fn a_symbolic_count_does_not_make_a_foreign_record_an_array() {
+    let error = compile(r#"
+        type Bucket<T> is { item: T };
+        fn create<const N: Int>() -> Int {
+            let wrong: Bucket<Byte> = [5_u8; N];
+            wrong.item as Int
+        }
+        fn main() -> Int { create<3>() }
+    "#).unwrap_err();
+    assert!(error.to_string().contains("no declared array construction"), "{error}");
+}
+
+#[test]
+fn a_symbolic_repeat_preserves_the_affine_seed_obligation() {
+    let error = compile(r#"
+        type affine Ticket is { number: Int };
+        fn duplicate<const N: Int>(ticket: Ticket) -> Int {
+            let values: [Ticket; N] = [ticket; N];
+            values.len()
+        }
+        fn main() -> Int { duplicate<2>(Ticket { number: 73 }) }
+    "#).unwrap_err();
+    assert!(error.to_string().contains("cannot duplicate an exclusive element"), "{error}");
+}
+
+#[test]
+fn a_symbolic_extent_packs_positional_and_repeated_numeric_elements() {
+    execute(r#"
+        fn total<const N: Int>(seed: Int32) -> Int {
+            let terms: [Int32; N] = [seed; N];
+            let additional: [Int32; N] = [1_i32, 2_i32, 3_i32];
+            let components = &terms[..];
+            components[2] as Int + additional[1] as Int
+        }
+        fn main() -> Int { total<3>(71_i32) }
+    "#);
+}

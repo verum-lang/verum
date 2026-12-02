@@ -23237,6 +23237,8 @@ impl VbcCodegen {
     fn compile_array(&mut self, array: &verum_ast::ArrayExpr, span: verum_ast::Span) -> CodegenResult<Option<Reg>> {
         let target = self.ctx.expected_value_type.clone().and_then(|ty| self.expand_declared_alias(ty));
         let list_element = target.as_ref().and_then(|ty| self.nominal_array_element(ty));
+        let symbolic = target.as_ref().and_then(|ty| ty.fixed_array_parts())
+            .filter(|(_, extent)| matches!(extent, crate::types::ArrayExtent::Parameter(_)));
         match array {
             verum_ast::ArrayExpr::List(elements) => {
                 let cap_hint = elements.len().min(u16::MAX as usize) as u16;
@@ -23248,8 +23250,10 @@ impl VbcCodegen {
                 if element.is_some() {
                     self.ctx.declared_result_types.insert(span, self.ctx.expected_value_type.clone());
                 }
-
-                Ok(Some(result))
+                match symbolic {
+                    Some((element, extent)) => self.finish_fixed_array_elements(result, element, extent, span).map(Some),
+                    None => Ok(Some(result)),
+                }
             }
             verum_ast::ArrayExpr::Repeat { value, count } => {
                 let known_count = self.checked_array_count(count, 1)?;
@@ -23265,6 +23269,17 @@ impl VbcCodegen {
                     self.ctx.emit(Instruction::Assert { cond: valid, message_id });
                     self.ctx.free_temp(valid);
                     self.ctx.free_temp(zero);
+                }
+                if let Some((element, extent)) = symbolic {
+                    let (declared_count, _) = self.emit_fixed_array_extent(extent, span)?;
+                    let same = self.ctx.alloc_temp();
+                    self.ctx.emit(Instruction::CmpI { dst: same, a: size_reg, b: declared_count, op: CompareOp::Eq });
+                    let message_id = self.intern_string("array repeat count differs from the declared extent");
+                    self.ctx.emit(Instruction::Assert { cond: same, message_id });
+                    self.ctx.free_temp(same);
+                    self.ctx.free_temp(declared_count);
+                    let dst = self.ctx.alloc_temp();
+                    return self.emit_fixed_array_repeat(dst, value, element, size_reg, known_count).map(Some);
                 }
                 let expected = target.as_ref().and_then(|ty| self.array_literal_element(ty));
                 self.emit_array_repeat(value, size_reg, known_count, list_element, expected).map(Some)
@@ -23397,6 +23412,12 @@ impl VbcCodegen {
                 "SIMD lane broadcast requires a declared fixed array result".into(),
             ), seed.span))?;
         let (count, known) = self.emit_fixed_array_extent(extent, seed.span)?;
+        self.emit_fixed_array_repeat(dest, seed, element, count, known).map(Some)
+    }
+
+    fn emit_fixed_array_repeat(
+        &mut self, dest: Reg, seed: &Expr, element: &crate::types::TypeRef, count: Reg, known: Option<usize>,
+    ) -> CodegenResult<Reg> {
         let (value, _) = self.compile_array_operand(seed, Some(element))?;
         if let Some(packed) = crate::array_storage::PackedElement::for_declaration(
             element, |id| self.type_by_id(id),
@@ -23430,7 +23451,7 @@ impl VbcCodegen {
             self.ctx.free_temp(list);
             self.ctx.define_label(&done);
         }
-        Ok(Some(dest))
+        Ok(dest)
     }
 
     /// Compiles a stream literal expression.
