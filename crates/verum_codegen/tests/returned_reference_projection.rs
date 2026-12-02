@@ -71,13 +71,13 @@ const SOURCE: &str = r#"
         read_effect_forward(forward(p), storage, replacement)
     }
     fn read_before_write(p: &mut Parcel<&Cell>, replacement: &Cell) -> &Cell {
-        let saved = project(p);
+        let saved = project(*p);
         replace(p, replacement);
         saved
     }
     fn read_after_write(p: &mut Parcel<&Cell>, replacement: &Cell) -> &Cell {
         replace(p, replacement);
-        project(p)
+        project(*p)
     }
     fn before_mutation_read(p: &Parcel<Cell>, replacement: &Cell) -> Int {
         let wrapped = borrow_payload(p);
