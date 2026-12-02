@@ -1,0 +1,82 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: io, async, file
+// @description: Load a physical multi-buffer binary file and preserve EOF and missing-file outcomes.
+module file_async_read_peer;
+mount core.io.file.{AsyncFile, File, read_async};
+mount core.io.fs.{temp_dir, remove_file};
+mount core.io.path.Path;
+mount core.io.protocols.{IoErrorKind, Read, Write};
+mount core.time.system_time.now_unix_ns;
+
+fn write_new(path: &Text, bytes: &[Byte]) -> Bool {
+    let mut file = match File.create_new(path) {
+        Result.Ok(value) => value,
+        Result.Err(_) => return false,
+    };
+    file.write_all(bytes).is_ok()
+}
+
+fn next_descriptor(path: &Text) -> Int {
+    match File.open(path) {
+        Result.Ok(file) => file.as_raw_fd(),
+        Result.Err(_) => -1,
+    }
+}
+
+async fn transfer_owner(path: &Text, expected_count: Int) -> Bool {
+    let source = AsyncFile.open(path).await.unwrap();
+    let descriptor = source.get_ref().as_raw_fd();
+    let mut file = source.into_inner();
+    if file.as_raw_fd() != descriptor { return false; }
+    let mut first: [Byte; 1] = [0_u8];
+    file.read(&mut first[..]).unwrap_or(-1) == expected_count
+}
+
+async fn read_case(expected: &List<Byte>) -> Int {
+    let stamp = now_unix_ns();
+    let base = temp_dir();
+    let name = f"verum-read-async-{stamp}-{expected.len()}";
+    let path = base.as_path().join_str(&name).to_text();
+    if !write_new(&path, expected.as_slice()) { return -1; }
+    let fd = next_descriptor(&path);
+    let count = if expected.is_empty() { 0 } else { 1 };
+    let transferred = transfer_owner(&path, count).await;
+    let actual = read_async(&path).await;
+    let after = next_descriptor(&path);
+    if remove_file(&Path.new(&path)).is_err() { return -2; }
+    if !transferred || fd < 0 || after != fd { return -3; }
+    match actual {
+        Result.Ok(data) => {
+            if data.len() != expected.len() { return -4; }
+            let mut i = 0;
+            while i < data.len() {
+                if data[i] != expected[i] { return -5; }
+                i = i + 1;
+            }
+        },
+        Result.Err(_) => return -6,
+    }
+    match read_async(&path).await {
+        Result.Err(error) if error.kind() == IoErrorKind.NotFound => 1,
+        _ => -7,
+    }
+}
+
+async fn probe_binary_file() -> Int {
+    let mut bytes: List<Byte> = List.with_capacity(3081);
+    let mut i = 0;
+    while i < 3081 { bytes.push(((17 * i + 3) % 256) as Byte); i = i + 1; }
+    read_case(&bytes).await
+}
+
+async fn probe_empty_file() -> Int {
+    let bytes: List<Byte> = [];
+    read_case(&bytes).await
+}
+
+async fn main() {
+    assert_eq(probe_binary_file().await, 1);
+    assert_eq(probe_empty_file().await, 1);
+}

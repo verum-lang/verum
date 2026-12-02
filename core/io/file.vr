@@ -550,93 +550,89 @@ public mount core.io.buffer.BufWriter;
 /// let mut buf = [0_u8; 1024];
 /// let n = file.read(&mut buf).await?;
 /// ```
-public type AsyncFile is {
-    inner: File,
+public type affine AsyncFile is {
+    /// The consuming conversion takes the handle before the wrapper is dropped.
+    inner: Maybe<File>,
 };
 
 implement AsyncFile {
     /// Open a file asynchronously for reading.
     public async fn open(path: &Text) -> IoResult<AsyncFile> {
-        Result.Ok(AsyncFile { inner: File.open(path)? })
+        Result.Ok(AsyncFile { inner: Maybe.Some(File.open(path)?) })
     }
 
     /// Create a file asynchronously for writing.
     public async fn create(path: &Text) -> IoResult<AsyncFile> {
-        Result.Ok(AsyncFile { inner: File.create(path)? })
+        Result.Ok(AsyncFile { inner: Maybe.Some(File.create(path)?) })
     }
 
     /// Open with custom options.
     public async fn open_with_options(path: &Text, options: &OpenOptions) -> IoResult<AsyncFile> {
-        Result.Ok(AsyncFile { inner: options.open(path)? })
+        Result.Ok(AsyncFile { inner: Maybe.Some(options.open(path)?) })
     }
 
     /// Read bytes into the supplied buffer.
     public async fn read(&mut self, buf: &mut [Byte]) -> IoResult<Int> {
-        self.inner.read(buf)
+        self.get_mut().read(buf)
     }
 
     /// Write bytes from the supplied buffer.
     public async fn write(&mut self, buf: &[Byte]) -> IoResult<Int> {
-        self.inner.write(buf)
+        self.get_mut().write(buf)
     }
 
     /// Read all data until EOF asynchronously.
     public async fn read_to_end(&mut self, buf: &mut List<Byte>) -> IoResult<Int> {
-        self.inner.read_to_end(buf)
+        self.get_mut().read_to_end(buf)
     }
 
     /// Append the remaining UTF-8 text to the buffer and return its byte count.
     public async fn read_to_string(&mut self, buf: &mut Text) -> IoResult<Int> {
-        self.inner.read_to_string(buf)
+        self.get_mut().read_to_string(buf)
     }
 
     /// Write all data asynchronously.
     public async fn write_all(&mut self, buf: &[Byte]) -> IoResult<()> {
-        self.inner.write_all(buf)
+        self.get_mut().write_all(buf)
     }
 
     /// Flush the file asynchronously.
     public async fn flush(&mut self) -> IoResult<()> {
-        self.inner.flush()
+        self.get_mut().flush()
     }
 
     /// Sync all data to disk asynchronously.
     public async fn sync_all(&self) -> IoResult<()> {
-        self.inner.sync_all()
+        self.get_ref().sync_all()
     }
 
     /// Get file size.
     public fn size(&self) -> IoResult<Int> {
-        self.inner.size()
+        self.get_ref().size()
     }
 
     /// Seek to position.
     public async fn seek(&mut self, pos: SeekFrom) -> IoResult<Int> {
-        self.inner.seek(pos)
+        self.get_mut().seek(pos)
     }
 
     /// Get reference to inner File.
     @inline(always)
     public fn get_ref(&self) -> &File {
-        &self.inner
+        self.inner.as_ref().unwrap()
     }
 
     /// Get mutable reference to inner File.
     @inline(always)
     public fn get_mut(&mut self) -> &mut File {
-        &mut self.inner
+        self.inner.as_mut().unwrap()
     }
 
-    /// Consume && return inner File.
+    /// Transfer the open descriptor to the returned File.
     @inline(always)
     public fn into_inner(self) -> File {
-        self.inner
-    }
-}
-
-implement Drop for AsyncFile {
-    fn drop(&mut self) {
-        // File handle is automatically closed when inner File is dropped
+        let mut owner = self;
+        owner.inner.take().unwrap()
     }
 }
 
@@ -655,7 +651,7 @@ public async fn read_to_string_async(path: &Text) -> IoResult<Text> {
 /// Read entire file to bytes asynchronously.
 public async fn read_async(path: &Text) -> IoResult<List<Byte>> {
     let mut file = AsyncFile.open(path).await?;
-    let mut content = List.new();
+    let mut content: List<Byte> = List.new();
     file.read_to_end(&mut content).await?;
     Result.Ok(content)
 }

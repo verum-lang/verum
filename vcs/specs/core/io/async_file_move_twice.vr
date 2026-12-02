@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @level: L0
+// @tags: io, async, ownership
+// @expected-error: E310
+module async_file_move_twice;
+
+mount core.io.file.{AsyncFile, File};
+
+fn reuse(file: AsyncFile) {
+    let first: File = file.into_inner();
+    let second: File = file.into_inner();
+}
