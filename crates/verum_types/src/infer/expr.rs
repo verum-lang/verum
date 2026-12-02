@@ -719,12 +719,15 @@ impl TypeChecker {
         }
         // Preserve the existing diagnostic boundary for patterns whose nested
         // representation is not yet fully handled by the matrix checker.
-        let diagnostic = if complex {
-            Diagnostic::new_warning(message, span_to_line_col(span), "W0601")
+        if complex {
+            self.emit_diagnostic(Diagnostic::new_warning(message, span_to_line_col(span), "W0601"));
         } else {
-            Diagnostic::new_error(message, span_to_line_col(span), "E0601")
-        };
-        self.diagnostics.push(diagnostic);
+            self.push_diagnostic_for(TypeError::OtherWithCodeSpanned {
+                code: "E0601".into(),
+                msg: message.into(),
+                span,
+            });
+        }
         Ok(())
     }
 

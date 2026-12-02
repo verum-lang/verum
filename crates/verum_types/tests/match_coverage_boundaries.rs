@@ -33,6 +33,11 @@ fn errors(declarations: &str, parameter: &str, expression: &str, checking: bool)
             .filter(|diagnostic| diagnostic.is_error())
             .map(|diagnostic| format!("{:?} {}", diagnostic.code(), diagnostic.message())),
     );
+    let displayed = checker.diagnostics().iter().filter(|d| d.code() == Some("E0601")).count();
+    let recovered = checker.diagnostic_sources().iter()
+        .filter(|error| error.to_diagnostic().code() == Some("E0601"))
+        .count();
+    assert_eq!(recovered, displayed, "source admission must receive every match coverage error");
     errors
 }
 
