@@ -29,7 +29,7 @@ fn probe_nested_distinct() -> Int {
             PlanNode.PnValues(rows, 1) => {
                 if rows.len() != 2 { return 0; }
                 match &rows[1][0] {
-                    Expr.ELit(SqlLiteral.LInt(value)) => if value + 0 == 8 { 73 } else { 0 },
+                    Expr.ELit(SqlLiteral.LInt(value)) => if *value + 0 == 8 { 73 } else { 0 },
                     _ => 0,
                 }
             }
