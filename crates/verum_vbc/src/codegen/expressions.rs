@@ -5117,24 +5117,31 @@ impl VbcCodegen {
         Ok(Some(reference))
     }
 
+    fn declared_static_place(&self, expr: &Expr) -> Option<u16> {
+        let place = Self::normalized_place(expr);
+        if let Some(name) = Self::named_place_binding(place) {
+            self.static_place_slot(name)
+        } else {
+            self.try_flatten_module_path_resolved(place)
+                .and_then(|path| self.static_place_slot(&path.join(".")))
+        }
+    }
+
+    fn borrow_static_place(&mut self, slot: u16, mutable: bool) -> CodegenResult<Reg> {
+        let type_ref = self.static_cell_type(slot)
+            .ok_or_else(|| CodegenError::internal(format!("missing referent declaration for static slot {slot}")))?;
+        let dst = self.ctx.alloc_temp();
+        let thread_local = !self.ctx.program_static_slots.contains(&slot);
+        self.ctx.emit(Instruction::StaticSlotRef { dst, slot, type_ref, mutable, thread_local });
+        Ok(dst)
+    }
+
     fn compile_unary(&mut self, op: UnOp, inner: &Expr) -> CodegenResult<Option<Reg>> {
-        if matches!(op, UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut | UnOp::RefUnsafe | UnOp::RefUnsafeMut) {
-            let place = Self::normalized_place(inner);
-            let slot = if let Some(name) = Self::named_place_binding(place) {
-                self.static_place_slot(name)
-            } else {
-                self.try_flatten_module_path_resolved(place)
-                    .and_then(|path| self.static_place_slot(&path.join(".")))
-            };
-            if let Some(slot) = slot {
-                let type_ref = self.static_cell_type(slot)
-                    .ok_or_else(|| CodegenError::internal(format!("missing referent declaration for static slot {slot}")))?;
-                let dst = self.ctx.alloc_temp();
-                let mutable = matches!(op, UnOp::RefMut | UnOp::RefCheckedMut | UnOp::RefUnsafeMut);
-                let thread_local = !self.ctx.program_static_slots.contains(&slot);
-                self.ctx.emit(Instruction::StaticSlotRef { dst, slot, type_ref, mutable, thread_local });
-                return Ok(Some(dst));
-            }
+        if matches!(op, UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut | UnOp::RefUnsafe | UnOp::RefUnsafeMut)
+            && let Some(slot) = self.declared_static_place(inner)
+        {
+            let mutable = matches!(op, UnOp::RefMut | UnOp::RefCheckedMut | UnOp::RefUnsafeMut);
+            return self.borrow_static_place(slot, mutable).map(Some);
         }
         if matches!(op, UnOp::RefMut | UnOp::RefCheckedMut | UnOp::RefUnsafeMut)
             && let ExprKind::Index { expr: base, index } = &Self::normalized_place(inner).kind {
@@ -16670,25 +16677,30 @@ impl VbcCodegen {
                 None => eprintln!("[selfmut] key='{}' => NOT FOUND", effective_method_name),
             }
         }
-        let field_borrow = if !receiver_is_borrowed
+        let place_borrow = if !receiver_is_borrowed
             && !reference_receiver
-            && let Some((owner, field, false, _)) = field_writeback_target.as_ref()
             && let Some(kind) = dynamic.as_ref().map(|member| member.receiver)
                 .or_else(|| resolved_method.as_ref().and_then(|method| self.declared_receiver_kind(method)))
             && kind.meta().is_borrowed
         {
-            // A returned guard can retain this borrow after the extracted receiver
-            // register is reused. Project the slot in its original owner once.
-            let reference = self.ctx.alloc_temp();
-            self.emit_field_reference(reference, *owner, *field);
-            if !kind.meta().allows_mutation {
-                self.emit_reference_attenuation(reference, reference, crate::value::Capabilities::READ_ONLY);
+            let mutable = kind.meta().allows_mutation;
+            if let Some(slot) = self.declared_static_place(receiver) {
+                Some(self.borrow_static_place(slot, mutable)?)
+            } else if let Some((owner, field, false, _)) = field_writeback_target.as_ref() {
+                // A returned guard can outlive the extracted receiver register.
+                let reference = self.ctx.alloc_temp();
+                self.emit_field_reference(reference, *owner, *field);
+                if !mutable {
+                    self.emit_reference_attenuation(reference, reference, crate::value::Capabilities::READ_ONLY);
+                }
+                Some(reference)
+            } else {
+                None
             }
-            Some(reference)
         } else {
             None
         };
-        let actual_receiver = if let Some(reference) = field_borrow {
+        let actual_receiver = if let Some(reference) = place_borrow {
             reference
         } else if !receiver_is_borrowed
             && resolved_method.as_ref().is_some_and(|method| method.takes_self_mut_ref)
@@ -16699,7 +16711,7 @@ impl VbcCodegen {
         };
         // Only this reborrow can replace the extracted field. A later owned
         // argument transfer may also allocate a register, without writing it.
-        let write_back_receiver = field_borrow.is_none() && actual_receiver != receiver_reg;
+        let write_back_receiver = place_borrow.is_none() && actual_receiver != receiver_reg;
 
         // A by-value self parameter consumes the same declared owner as an
         // ordinary argument. Borrow adjustments preserve the caller's binding.

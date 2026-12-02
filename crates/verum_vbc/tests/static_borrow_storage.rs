@@ -49,10 +49,52 @@ fn returned_references_borrow_the_static_across_frame_reuse() {
 }
 
 #[test]
+fn borrowed_methods_use_the_declared_program_or_thread_slot() {
+    let module = compile(r#"
+        type Counter is { value: Int };
+        implement Counter {
+            fn install(&mut self, value: Int) -> Int {
+                let old = self.value;
+                *self = Counter { value: value };
+                old
+            }
+            fn borrowed(&self) -> &Counter { self }
+        }
+        static mut ROOT: Counter = Counter { value: 7 };
+        @thread_local static mut THREAD: Counter = Counter { value: 11 };
+        fn saved() -> &Counter { ROOT.borrowed() }
+        fn shadow(mut ROOT: Counter) -> Int { ROOT.install(19); ROOT.value }
+        fn explicit(cell: &mut Counter) -> Int { cell.install(43) }
+        fn probe() -> Int {
+            if ROOT.install(41) != 7 || THREAD.install(73) != 11 { return -1; }
+            let held = saved();
+            if shadow(Counter { value: 5 }) != 19 { return -2; }
+            if held.value != 41 || THREAD.value != 73 { return -3; }
+            if explicit(&mut ROOT) != 41 { return -4; }
+            ROOT.value + THREAD.value
+        }
+    "#);
+    let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for image in [module, wire] {
+        assert_eq!(run(image, "storage.probe"), 116);
+    }
+}
+
+#[test]
 fn archive_relocates_reads_and_borrows_to_the_same_slot() {
     let ast = Parser::new(r#"
         module provider;
         public static NUMBER: Int = 73;
+        public type Counter is { value: Int };
+        implement Counter {
+            public fn install(&mut self, value: Int) -> Int {
+                let old = self.value;
+                *self = Counter { value: value };
+                old
+            }
+        }
+        public static mut COUNT: Counter = Counter { value: 17 };
+        public fn swap() -> Int { COUNT.install(71) }
         public fn borrowed() -> &Int { &NUMBER }
         public fn value() -> Int { NUMBER }
     "#).parse_module().unwrap();
@@ -84,11 +126,14 @@ fn archive_relocates_reads_and_borrows_to_the_same_slot() {
         let borrowed = module.find_function_by_name("provider.borrowed").unwrap();
         let value = module.find_function_by_name("provider.value").unwrap();
         let probe = module.find_function_by_name("app.probe").unwrap();
+        let swap = module.find_function_by_name("provider.swap").unwrap();
         let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
         vm.run_global_ctors().unwrap();
         let reference = vm.execute_function(borrowed).unwrap();
         assert_eq!(vm.execute_function(value).unwrap().try_as_i64(), Some(73));
         assert_eq!(vm.execute_function_with_args(probe, &[reference]).unwrap().try_as_i64(), Some(73));
+        assert_eq!(vm.execute_function(swap).unwrap().try_as_i64(), Some(17));
+        assert_eq!(vm.execute_function(swap).unwrap().try_as_i64(), Some(71));
     }
 }
 
