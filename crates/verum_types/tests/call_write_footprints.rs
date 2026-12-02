@@ -639,19 +639,21 @@ fn collection_methods_inherit_layout_evidence_from_their_actual_body() {
                 self.adjust(n); alter(self);
             }
         }"#;
-    for (caller, accepted) in [
-        ("fn keep<T>(mut xs:List<T>, n:Int)->List<T> { xs.grow_again(n); xs }", true),
-        ("fn change<T>(mut xs:List<T>, alter:fn(&mut List<T>))->List<T> {xs.unknown(4,alter); xs}", false),
+    for (caller, expected) in [
+        ("fn keep<T>(mut xs:List<T>, n:Int)->List<T> { xs.grow_again(n); xs }", None),
+        ("fn change<T>(mut xs:List<T>, alter:fn(&mut List<T>))->List<T> {xs.unknown(4,alter); xs}",
+            Some("cannot establish the lifetime")),
+        ("fn leak(n:Int)->List<&Int> { let local=n; let mut xs:List<&Int> = [&local]; xs.grow_again(8); xs }
+          fn select() { let saved:fn(Int)->List<&Int> = leak; }", Some("local")),
     ] {
         let found = registered_errors([
             ("core.collections.list", format!("{list} {methods}").into()),
             ("core.intrinsics.memory", operations.as_str().into()),
             ("consumer", format!("mount core.collections.list.List; {caller}").into()),
         ]);
-        if accepted {
-            assert!(found.is_empty(), "{caller}: {found:?}");
-        } else {
-            assert!(found.iter().any(|e| e.contains("cannot establish the lifetime")), "{caller}: {found:?}");
+        match expected {
+            None => assert!(found.is_empty(), "{caller}: {found:?}"),
+            Some(message) => assert!(found.iter().any(|e| e.contains(message)), "{caller}: {found:?}"),
         }
     }
 }
@@ -669,7 +671,7 @@ fn the_fallible_list_constructor_keeps_the_owners_initialized_element_loans() {
     let limit = declaration(collections, "list_max_len");
     let methods = ["new", "try_with_capacity", "try_resize_buffer"]
         .map(|name| declaration(collections, name)).join("\n");
-    let found = registered_owner_errors("core.collections.list", [
+    let check = |owner: &str, client: &str| registered_owner_errors(owner, [
         ("core.base.primitives", format!("implement Int {{ {max} }}").into()),
         ("core.base.result", result.into()),
         ("core.mem.allocator", alloc.into()),
@@ -677,8 +679,29 @@ fn the_fallible_list_constructor_keeps_the_owners_initialized_element_loans() {
         ("core.collections.list", format!("mount core.base.primitives.*; mount core.intrinsics.memory.{{list_storage_resize,list_storage_stride,null_ptr_mut}};
             mount core.base.result.Result; mount core.mem.allocator.AllocError; {list} {limit}
             implement<T> List<T> {{ {methods} }}").into()),
+        ("consumer", client.into()),
     ]);
+    let found = check("core.collections.list", "");
     assert!(found.is_empty(), "{found:?}");
+
+    let imports = "mount core.collections.list.List; mount core.base.result.Result; mount core.mem.allocator.AllocError;";
+    let select = "fn run(n:Int)->Result<List<Int>,AllocError> {
+        let allocate:fn(Int)->Result<List<Int>,AllocError> = build; allocate(n)
+    }";
+    for (step, accepted) in [
+        ("", true),
+        ("delay();", false),
+    ] {
+        let source = format!("{imports} async fn delay() {{}}
+            fn build(n:Int)->Result<List<Int>,AllocError> {{ {step} List.try_with_capacity(n) }}
+            {select}");
+        let found = check("consumer", &source);
+        if accepted {
+            assert!(found.is_empty(), "{found:?}");
+        } else {
+            assert!(found.iter().any(|e| e.contains("excludes {Async}")), "{found:?}");
+        }
+    }
 }
 
 #[test]
