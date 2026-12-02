@@ -1,5 +1,6 @@
 database/mysql/async_connection.vr MysqlRequest AsyncMysqlConnection AsyncMysqlConnection.clone AsyncMysqlConnection.connection_id AsyncMysqlConnection.close AsyncMysqlConnection.ping AsyncMysqlConnection.prepare AsyncMysqlPreparedStatement AsyncMysqlPreparedStatement.from_statement LoadDataChunk actor_dropped
 database/mysql/config.vr MysqlConfig MysqlConfig.new MysqlTlsMode
+database/mysql/transaction.vr MyTxOpts MyTxKind MyAccessMode
 database/mysql/connection.vr MySimpleQueryResult MysqlTextValue MysqlPreparedStatement MysqlPreparedResult
 database/mysql/wire/backend.vr MyColumnDef
 database/mysql/wire/frontend.vr StmtParam
