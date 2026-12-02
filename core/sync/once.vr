@@ -19,11 +19,12 @@
 )
 module core.sync.once;
 mount super.atomic.*;
-mount core.intrinsics.atomic.{compiler_fence, MemoryOrder};
 mount core.intrinsics.spin_hint;
 // Mounted rather than inherited: §4ter — the prelude carries only what
 // the LANGUAGE requires, and this is library API.
 mount core.sync.atomic.{AtomicInt};
+mount core.sync.mutex.Mutex;
+mount core.base.panic.{PanicInfo, catch_unwind, resume_unwind};
 
 // =============================================================================
 // Once
@@ -82,47 +83,6 @@ implement PartialEq for OnceState {
 
 implement Eq for OnceState {}
 
-// Guard that sets POISONED if dropped without completing.
-// This handles the case where the initialization function panics.
-type OnceGuard is {
-    state: &AtomicInt,
-    completed: Bool,
-};
-
-implement Drop for OnceGuard {
-    /// Drop semantics — poison the Once iff our RUNNING claim is
-    /// still live.
-    ///
-
-    /// SOUNDNESS: previous revision did an unconditional
-    /// `self.state.store(POISONED, ...)` when `!self.completed`. The
-    /// `call_once_slow` path stores `state = COMPLETE` BEFORE setting
-    /// `guard.completed = true`; if a panic fires in that narrow
-    /// window (between the COMPLETE publication and the disarm
-    /// flag), the guard's drop runs with `completed: false` and
-    /// SILENTLY OVERWRITES a successful COMPLETE with POISONED.
-    /// Future callers then see POISONED and refuse to use a
-    /// fully-initialised value — a real soundness bug.
-    ///
-
-    /// The fix: poison via CAS that only succeeds when state is
-    /// still RUNNING (i.e. our claim never advanced). Any
-    /// already-published COMPLETE / POISONED observed by the CAS is
-    /// preserved — the drop becomes a no-op in those cases, which
-    /// matches the documented contract ("guard panic-poisons only
-    /// the slot it owns").
-    fn drop(&mut self) {
-        if !self.completed {
-            let _ = self.state.compare_exchange(
-                RUNNING,
-                POISONED,
-                MemoryOrdering.Release,
-                MemoryOrdering.Relaxed,
-            );
-        }
-    }
-}
-
 // Synchronization primitive for one-time initialization.
 public type Once is {
     state: AtomicInt,
@@ -135,198 +95,65 @@ implement Once {
         Once { state: AtomicInt.new(INCOMPLETE) }
     }
 
-    // Run function if not yet called.
-    // Blocks if another thread is currently running the function.
-    // Returns Ok if function completed, Err if it panicked.
-    //
-    // The fast path (already initialised) is the common case in
-    // hot loops — `@inline(always)` keeps the discriminant load
-    // and short-circuit at the call site so callers don't pay
-    // for a function call when the slot is already populated.
-    @inline(always)
-    public fn call_once<F: fn()>(&self, f: F) {
-        // Fast path: already complete
-        if self.is_completed() {
-            return;
-        }
-
-        self.call_once_slow(f);
-    }
-
-    // Slow path for call_once.
-    fn call_once_slow<F: fn()>(&self, f: F) {
-        loop {
-            match self.state.compare_exchange(INCOMPLETE, RUNNING, MemoryOrdering.AcqRel, MemoryOrdering.Acquire) {
-                Result.Ok(_) => {
-                    // We won the race - use a guard to handle panics
-                    // The guard will set POISONED if dropped without completing
-                    let mut guard = OnceGuard { state: &self.state, completed: false };
-
-                    // Run the initialization function
-                    f();
-
-                    // Mark as completed && disarm the guard
-                    self.state.store(COMPLETE, MemoryOrdering.Release);
-                    guard.completed = true;
-                    // Guard will be dropped here but won't poison since completed=true
-
-                    return;
-                }
-                Result.Err(COMPLETE) => {
-                    // Already done
-                    return;
-                }
-                Result.Err(POISONED) => {
-                    // Previous attempt panicked
-                    panic("Once.call_once called after panic");
-                }
-                Result.Err(RUNNING) => {
-                    // Another thread is running. Wait with
-                    // spin_hint() so the CPU can issue PAUSE
-                    // (x86) / YIELD (aarch64) and not burn
-                    // 100% on the polling loop. For very-
-                    // short init functions the wait
-                    // typically resolves in a handful of
-                    // iterations; for longer ones a futex
-                    // wait would be better but requires a
-                    // sequenced state-and-waiter counter
-                    // pair (tracked as a follow-up).
-                    while self.state.load(MemoryOrdering.Acquire) == RUNNING {
-                        spin_hint();
-                    }
-                }
-                Result.Err(_) => {
-                    // Unexpected state, retry
-                    compiler_fence(MemoryOrder.SeqCst);
-                }
-            }
-        }
-    }
-
-    /// Run a fallible initialization function at most once.
-    ///
-
-    /// Like `call_once` but `f` returns `Result<(), E>`:
-    ///  - If `f` returns `Result.Ok(())`, the Once becomes COMPLETE and
-    ///  subsequent callers will see `Result.Ok(false)` ("another
-    ///  thread completed it").
-    ///  - If `f` returns `Result.Err(e)`, the Once is RESET to INCOMPLETE
-    ///  and the next caller may retry — the Err is propagated to
-    ///  this caller.
-    ///  - If the Once is already COMPLETE on entry, returns
-    ///  `Result.Ok(false)` immediately (no retry, no `f` execution).
-    ///
-
-    /// Returns `Result.Ok(true)` when this caller's `f` ran AND succeeded;
-    /// `Result.Ok(false)` when another thread already completed init;
-    /// `Result.Err(e)` when this caller's `f` ran AND failed.
-    ///
-
-    /// This is the foundation primitive for `OnceLock.get_or_try_init`
-    /// — the previous implementation ran `f()` BEFORE entering
-    /// `call_once`, which let multiple racing callers all execute
-    /// `f` concurrently (contract violation: `f` must run at most
-    /// once across the program lifetime). Routing through
-    /// `try_call_once` serialises `f` properly inside the
-    /// CAS-protected critical section.
-    public fn try_call_once<E, F: fn() -> Result<(), E>>(&self, f: F) -> Result<Bool, E> {
-        // Fast path: already complete
-        if self.is_completed() {
-            return Result.Ok(false);
-        }
-
-        loop {
-            match self.state.compare_exchange(INCOMPLETE, RUNNING, MemoryOrdering.AcqRel, MemoryOrdering.Acquire) {
-                Result.Ok(_) => {
-                    // We won the race - use a guard to handle panics
-                    let mut guard = OnceGuard { state: &self.state, completed: false };
-
-                    match f() {
-                        Result.Ok(()) => {
-                            // Init succeeded — publish COMPLETE
-                            self.state.store(COMPLETE, MemoryOrdering.Release);
-                            guard.completed = true;
-                            return Result.Ok(true);
-                        }
-                        Result.Err(e) => {
-                            // Init failed — reset to INCOMPLETE so a future
-                            // caller can retry. Disarm the guard explicitly
-                            // (completed=true) so its Drop doesn't poison
-                            // the slot — we are intentionally surrendering
-                            // the RUNNING claim, not panicking through it.
-                            self.state.store(INCOMPLETE, MemoryOrdering.Release);
-                            guard.completed = true;
-                            return Result.Err(e);
-                        }
-                    }
-                }
-                Result.Err(COMPLETE) => {
-                    // Another thread completed it
-                    return Result.Ok(false);
-                }
-                Result.Err(POISONED) => {
-                    panic("Once.try_call_once called after panic — use call_once_force to recover");
-                }
-                Result.Err(RUNNING) => {
-                    // Another thread is initialising. Spin-wait until it
-                    // either completes or surrenders the RUNNING claim.
-                    while self.state.load(MemoryOrdering.Acquire) == RUNNING {
-                        spin_hint();
-                    }
-                    // Then retry the CAS (will hit COMPLETE on success
-                    // or INCOMPLETE if the winning thread surrendered).
-                }
-                Result.Err(_) => {
-                    compiler_fence(MemoryOrder.SeqCst);
-                }
-            }
-        }
-    }
-
-    /// Run function if !yet called, ignoring poison.
-    ///
-
-    /// Unlike `call_once`, this will attempt initialization even if a
-    /// previous attempt panicked. Useful for recovery scenarios.
-    public fn call_once_force<F: fn()>(&self, f: F) {
-        // Fast path: already complete
-        if self.state.load(MemoryOrdering.Acquire) == COMPLETE {
-            return;
-        }
-
+    // Claim a new attempt or, on a forced call, a poisoned attempt. A
+    // running initializer always owns its slot, including during recovery.
+    fn claim(&self, force: Bool) -> Bool {
         loop {
             let state = self.state.load(MemoryOrdering.Acquire);
-            if state == COMPLETE {
-                return;
+            if state == COMPLETE { return false; }
+            if state == RUNNING { spin_hint(); continue; }
+            if state == POISONED && !force { panic("Once initializer panicked"); }
+            if self.state.compare_exchange(state, RUNNING, MemoryOrdering.AcqRel, MemoryOrdering.Acquire).is_ok() {
+                return true;
             }
+        }
+    }
 
-            // Accept any state except RUNNING
-            match self.state.compare_exchange(state, RUNNING, MemoryOrdering.AcqRel, MemoryOrdering.Acquire) {
-                Result.Ok(_) => {
-                    // Use guard for panic safety
-                    let mut guard = OnceGuard { state: &self.state, completed: false };
+    fn poison(&self, info: PanicInfo) -> ! {
+        self.state.store(POISONED, MemoryOrdering.Release);
+        resume_unwind(info)
+    }
 
-                    f();
+    fn evaluate<R, F: fn() -> R>(&self, f: F) -> R {
+        let outcome: Result<R, PanicInfo> = try { catch_unwind(f) } recover |raised| {
+            self.state.store(POISONED, MemoryOrdering.Release);
+            throw raised
+        };
+        match outcome {
+            Result.Ok(value) => value,
+            Result.Err(info) => self.poison(info),
+        }
+    }
 
-                    self.state.store(COMPLETE, MemoryOrdering.Release);
-                    guard.completed = true;
-                    return;
-                }
-                Result.Err(COMPLETE) => {
-                    return;
-                }
-                Result.Err(RUNNING) => {
-                    // Wait for current attempt to finish
-                    while self.state.load(MemoryOrdering.Acquire) == RUNNING {
-                        compiler_fence(MemoryOrder.SeqCst);
-                    }
-                    // Then retry
-                }
-                Result.Err(_) => {
-                    // Retry
-                    compiler_fence(MemoryOrder.SeqCst);
-                }
+    @inline(always)
+    public fn call_once<F: fn()>(&self, f: F) {
+        if self.claim(false) {
+            self.evaluate(f);
+            self.state.store(COMPLETE, MemoryOrdering.Release);
+        }
+    }
+
+    /// Return Ok(true) when this caller completed initialization. A
+    /// completed Once returns Ok(false). An initializer error permits retry.
+    public fn try_call_once<E, F: fn() -> Result<(), E>>(&self, f: F) -> Result<Bool, E> {
+        if !self.claim(false) { return Result.Ok(false); }
+        match self.evaluate(f) {
+            Result.Ok(()) => {
+                self.state.store(COMPLETE, MemoryOrdering.Release);
+                Result.Ok(true)
             }
+            Result.Err(error) => {
+                self.state.store(INCOMPLETE, MemoryOrdering.Release);
+                Result.Err(error)
+            }
+        }
+    }
+
+    /// A forced call can retry after a panic and waits for a running attempt.
+    public fn call_once_force<F: fn()>(&self, f: F) {
+        if self.claim(true) {
+            self.evaluate(f);
+            self.state.store(COMPLETE, MemoryOrdering.Release);
         }
     }
 
@@ -369,57 +196,45 @@ implement Debug for Once {
 // Lazy-initialized value that can only be set once.
 public type OnceLock<T> is {
     once: Once,
-    value: Maybe<T>,
+    value: Mutex<Maybe<T>>,
 };
 
 implement<T> OnceLock<T> {
-    // Create new empty OnceLock.
     @inline(always)
     public fn new() -> OnceLock<T> {
-        OnceLock {
-            once: Once.new(),
-            value: Maybe.None,
+        OnceLock { once: Once.new(), value: Mutex.new(Maybe.None) }
+    }
+
+    // The initializer has returned. Only the RUNNING owner writes the slot,
+    // which is still None, so the exchange retires no user payload.
+    fn publish(&self, value: T) {
+        self.value.replace_recover(Maybe.Some(value));
+        self.once.state.store(COMPLETE, MemoryOrdering.Release);
+    }
+
+    // All callers have acquired COMPLETE or are the publisher. The stored
+    // value is immutable until take obtains exclusive access to this lock.
+    fn published(&self) -> &T {
+        let slot: &Maybe<T> = unsafe { self.value.published_value() };
+        match slot.as_ref() {
+            Maybe.Some(value) => value,
+            Maybe.None => panic("completed OnceLock has no value"),
         }
     }
 
-    // Get value, initializing with function if needed.
     public fn get_or_init<F: fn() -> T>(&self, f: F) -> &T {
-        self.once.call_once(|| {
-            let v = f();
-            unsafe {
-                let ptr = &self.value as *const Maybe<T> as *mut Maybe<T>;
-                *ptr = Maybe.Some(v);
-            }
-        });
-
-        self.value.as_ref().expect("OnceLock invariant: value must be Some after call_once completed")
-    }
-
-    // Get value if initialized.
-    public fn get(&self) -> Maybe<&T> {
-        if self.once.is_completed() {
-            self.value.as_ref()
-        } else {
-            Maybe.None
+        if self.once.claim(false) {
+            let value: T = self.once.evaluate(f);
+            self.publish(value);
         }
+        self.published()
     }
 
-    // Set value if not already set.
-    //
+    public fn get(&self) -> Maybe<&T> {
+        if self.once.is_completed() { Maybe.Some(self.published()) } else { Maybe.None }
+    }
 
-    // Returns Result.Ok(()) on success, Result.Err(value) if already initialised
-    // OR if another thread won the initialisation race. Rejected
-    // value is returned unchanged so the caller can decide what to
-    // do with it.
-    //
-
-    // Implemented as a thin wrapper over `try_get_or_set` — the
-    // earlier impl had a latent `panic("lost a race window…")`
-    // because it tried to drive the init through `call_once` which
-    // moves the value into a closure that may never run. The new
-    // race-safe primitive handles every contention path without
-    // ever panicking, so `set` now upholds its `Result` contract
-    // strictly.
+    /// Return the supplied value to the caller if initialization already won.
     public fn set(&self, value: T) -> Result<(), T> {
         match self.try_get_or_set(value) {
             Result.Ok(_) => Result.Ok(()),
@@ -427,186 +242,39 @@ implement<T> OnceLock<T> {
         }
     }
 
-    // Take value, leaving Maybe.None.
+    /// Move the stored value out. Exclusive access starts a fresh
+    /// initialization even after an earlier initializer panicked.
     public fn take(&mut self) -> Maybe<T> {
-        if self.once.is_completed() {
-            self.value.take()
-        } else {
-            Maybe.None
-        }
+        let prior = self.value.replace_recover(Maybe.None);
+        self.once.state.store(INCOMPLETE, MemoryOrdering.Release);
+        prior
     }
 
-    // Check if initialized.
     @inline(always)
-    public fn is_initialized(&self) -> Bool {
-        self.once.is_completed()
-    }
+    public fn is_initialized(&self) -> Bool { self.once.is_completed() }
 
-    /// Get value, initializing with a fallible function if needed.
-    /// If the function returns Err, the OnceLock remains uninitialized
-    /// and the error is returned (a future caller can retry).
-    ///
-
-    /// **Race-fix**: previous implementation ran `f()` BEFORE
-    /// entering `call_once`, so multiple racing callers could each
-    /// execute their own copy of `f`. Now `f()` runs INSIDE
-    /// `try_call_once`'s CAS-protected critical section so it runs
-    /// at most once across all racers — matches the contract its
-    /// docstring claims.
+    /// An error surrenders this attempt. A later caller may initialize again.
     public fn get_or_try_init<E, F: fn() -> Result<T, E>>(&self, f: F) -> Result<&T, E> {
-        // Fast path: already initialised
-        if self.once.is_completed() {
-            return Result.Ok(self.value.as_ref().expect("OnceLock invariant: value must be Some after call_once completed"));
-        }
-
-        // Slow path: race for INCOMPLETE → RUNNING transition.
-        //
-
-        // Drives the state CAS directly (parallel to try_get_or_set)
-        // instead of going through try_call_once + closure. Reasons:
-        //  1. Tier-0 closure-context codegen for `unsafe { *ptr =
-        //  Maybe.Some(v) }` doesn't currently round-trip the captured
-        //  `&self.value` correctly when invoked indirectly through
-        //  `f()` (separate codegen issue tracked at task #40
-        //  follow-up). The direct-CAS pattern bypasses that
-        //  entirely.
-        //  2. Slightly faster — one CAS + one store on the win path
-        //  instead of CAS + closure-call + CAS + store.
-        //  3. Same `f()`-runs-at-most-once contract as the
-        //  try_call_once version: only the RUNNING-winning thread
-        //  ever invokes `f`; losers spin on RUNNING then either
-        //  observe COMPLETE (return Ok) or INCOMPLETE-after-
-        //  surrender (retry their own CAS attempt).
-        loop {
-            let cas = self.once.state.compare_exchange(
-                INCOMPLETE,
-                RUNNING,
-                MemoryOrdering.AcqRel,
-                MemoryOrdering.Acquire,
-            );
-            if cas.is_ok() {
-                // We won — invoke `f` and either store on success or
-                // surrender RUNNING → INCOMPLETE on failure (so the
-                // next caller can retry).
-                match f() {
-                    Result.Ok(v) => {
-                        unsafe {
-                            let ptr = &self.value as *const Maybe<T> as *mut Maybe<T>;
-                            *ptr = Maybe.Some(v);
-                        }
-                        self.once.state.store(COMPLETE, MemoryOrdering.Release);
-                        return Result.Ok(self.value.as_ref().expect("OnceLock invariant: value must be Some after call_once completed"));
-                    }
-                    Result.Err(e) => {
-                        self.once.state.store(INCOMPLETE, MemoryOrdering.Release);
-                        return Result.Err(e);
-                    }
+        if self.once.claim(false) {
+            match self.once.evaluate(f) {
+                Result.Ok(value) => { self.publish(value); }
+                Result.Err(error) => {
+                    self.once.state.store(INCOMPLETE, MemoryOrdering.Release);
+                    return Result.Err(error);
                 }
             }
-            // CAS lost — observe the actual state and dispatch.
-            let observed: Int = match cas {
-                Result.Err(actual) => actual,
-                Result.Ok(_) => unsafe { unreachable_unchecked() },
-            };
-            if observed == COMPLETE {
-                return Result.Ok(self.value.as_ref().expect("OnceLock invariant: value must be Some after call_once completed"));
-            }
-            if observed == POISONED {
-                panic("OnceLock.get_or_try_init on poisoned Once");
-            }
-            if observed == RUNNING {
-                while self.once.state.load(MemoryOrdering.Acquire) == RUNNING {
-                    spin_hint();
-                }
-                continue;
-            }
-            compiler_fence(MemoryOrder.SeqCst);
         }
+        Result.Ok(self.published())
     }
 
-    /// Try to set the value to `value`. Race-safe single-shot
-    /// counterpart of `set` — never moves `value` into a closure
-    /// that might not run, so the rejected value is preserved
-    /// across every contention path.
-    ///
-
-    /// Returns `Result.Ok(&T)` (the just-stored value) on successful set,
-    /// or `Result.Err(value)` if either the OnceLock was already
-    /// initialised on entry OR another thread won the
-    /// initialisation race. In both Err paths the original
-    /// `value` is returned unchanged so the caller can decide
-    /// what to do with it (retry, drop, log, etc.).
-    ///
-
-    /// Why not just use `set`? `set` captures `value` into the
-    /// `call_once` closure to allow it to run at most once; if
-    /// the closure doesn't run because another thread won the
-    /// race between the `is_completed` fast-path check and the
-    /// closure entry, the captured `value` is dropped and there
-    /// is no way to materialise a `T` for the caller — the prior
-    /// `set` impl honestly panicked at that race window.
-    /// `try_get_or_set` avoids the moved-into-closure dance by
-    /// driving the state CAS directly: only the winning thread
-    /// stores its value; losing threads return their `value`
-    /// untouched.
+    /// A successful caller borrows its published value. All other callers
+    /// retain ownership of the value they supplied.
     public fn try_get_or_set(&self, value: T) -> Result<&T, T> {
-        // Fast path: already initialised
-        if self.once.is_completed() {
-            return Result.Err(value);
+        if self.once.claim(false) {
+            self.publish(value);
+            return Result.Ok(self.published());
         }
-
-        // Slow path: race for the INCOMPLETE → RUNNING transition.
-        // We MUST drive the CAS directly (not through call_once)
-        // because the value can only be moved into storage on the
-        // winning path; any closure capture would burn the value
-        // on the losing thread.
-        //
-
-        // Refactor: outer loop with a Bool wait flag instead of
-        // nested `Result.Err(POISONED)` / `Result.Err(RUNNING)` / `Result.Err(_)` arms.
-        // Pattern matching `Result.Err(<const>)` against Result's Int
-        // payload is brittle in the current codegen — see task
-        // #40 — so we destructure into the actual i64 first then
-        // do plain integer comparisons.
-        loop {
-            let cas = self.once.state.compare_exchange(
-                INCOMPLETE,
-                RUNNING,
-                MemoryOrdering.AcqRel,
-                MemoryOrdering.Acquire,
-            );
-            if cas.is_ok() {
-                // We won — store value, publish COMPLETE.
-                unsafe {
-                    let ptr = &self.value as *const Maybe<T> as *mut Maybe<T>;
-                    *ptr = Maybe.Some(value);
-                }
-                self.once.state.store(COMPLETE, MemoryOrdering.Release);
-                return Result.Ok(self.value.as_ref().expect("OnceLock invariant: value must be Some after call_once completed"));
-            }
-            let observed: Int = match cas {
-                Result.Err(actual) => actual,
-                Result.Ok(_) => unsafe { unreachable_unchecked() },
-            };
-            if observed == COMPLETE {
-                return Result.Err(value);
-            }
-            if observed == POISONED {
-                panic("OnceLock.try_get_or_set on poisoned Once — use try_get_or_set_force to recover");
-            }
-            if observed == RUNNING {
-                // Spin until the winning thread releases RUNNING
-                // (either completes → COMPLETE, or surrenders →
-                // INCOMPLETE).
-                while self.once.state.load(MemoryOrdering.Acquire) == RUNNING {
-                    spin_hint();
-                }
-                // Loop continues — next CAS sees the resolved state.
-                continue;
-            }
-            // Unexpected state — fence and retry.
-            compiler_fence(MemoryOrder.SeqCst);
-        }
+        Result.Err(value)
     }
 }
 

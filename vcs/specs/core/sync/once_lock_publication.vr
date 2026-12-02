@@ -1,0 +1,87 @@
+// @test: run-interpreter
+// @level: L1
+// @tier: 0
+// @tags: sync, once, panic, ownership
+// @expected-exit: 0
+// @description: Publish and borrow the winning record, retry an error, and recover a poisoned slot.
+
+module once_lock_publication;
+mount core.base.panic.PanicInfo;
+mount core.sync.once.{Once, OnceLock, OnceState};
+
+type Reading is { channel: Int, sample: Int };
+
+fn unavailable() -> Result<Reading, Int> { Result.Err(19) }
+fn collect_reading() -> Result<Reading, Int> {
+    Result.Ok(Reading { channel: 3, sample: 71 })
+}
+fn failed_reading() -> Int {
+    @intrinsic("panic", "sensor failed");
+    0
+}
+fn replacement() -> Int { 42 }
+fn interrupted() { throw 31; }
+fn finish() {}
+
+fn probe_publication() -> Int {
+    let mut slot: OnceLock<Reading> = OnceLock.new();
+    match slot.get_or_try_init(unavailable) {
+        Result.Err(19) => {}
+        _ => { return 11; }
+    }
+    if slot.get().is_some() { return 12; }
+    match slot.get_or_try_init(collect_reading) {
+        Result.Ok(value) => { if value.channel != 3 || value.sample != 71 { return 13; } }
+        Result.Err(_) => { return 14; }
+    }
+    match slot.set(Reading { channel: 8, sample: 29 }) {
+        Result.Err(rejected) => { if rejected.channel != 8 || rejected.sample != 29 { return 15; } }
+        Result.Ok(_) => { return 16; }
+    }
+    match slot.take() {
+        Maybe.Some(owned) => { if owned.channel != 3 || owned.sample != 71 { return 17; } }
+        Maybe.None => { return 18; }
+    }
+    if slot.is_initialized() { return 19; }
+    match slot.try_get_or_set(Reading { channel: 5, sample: 0 }) {
+        Result.Ok(value) => { if value.channel != 5 || value.sample != 0 { return 20; } }
+        Result.Err(_) => { return 21; }
+    }
+    1
+}
+
+fn probe_recovery() -> Int {
+    let mut slot: OnceLock<Int> = OnceLock.new();
+    let caught = try {
+        slot.get_or_init(failed_reading);
+        false
+    } recover |detail: PanicInfo| { detail.message() == &"sensor failed" };
+    if !caught || slot.is_initialized() { return 22; }
+    let poisoned = try {
+        slot.get_or_init(replacement);
+        false
+    } recover |detail: PanicInfo| { true };
+    if !poisoned || slot.take().is_some() { return 23; }
+    if *slot.get_or_init(replacement) == 42 { 1 } else { 24 }
+}
+
+fn probe_thrown_value() -> Int {
+    let once = Once.new();
+    let caught: Int = try { once.call_once(interrupted); 0 } recover |detail: Int| { detail };
+    if caught != 31 { return 25; }
+    match once.state() {
+        OnceState.Poisoned => {}
+        _ => { return 26; }
+    }
+    once.call_once_force(finish);
+    if once.is_completed() { 1 } else { 27 }
+}
+
+fn main() -> Int {
+    let stored = probe_publication();
+    if stored != 1 { return stored; }
+    let recovered = probe_recovery();
+    if recovered != 1 { return recovered; }
+    let thrown = probe_thrown_value();
+    if thrown == 1 { 0 } else { thrown }
+}

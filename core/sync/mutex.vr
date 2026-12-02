@@ -82,6 +82,12 @@ implement<T> Mutex<T> {
         old
     }
 
+    /// The caller must acquire the publication of this value and exclude
+    /// every later write for the full lifetime of the returned reference.
+    public(in core.sync) unsafe fn published_value(&self) -> &T {
+        &self.data
+    }
+
     // Try to acquire lock without blocking.
     // Returns Maybe.None if lock is held by another thread.
     public fn try_lock(&self) -> TryLockResult<MutexGuard<T>> {
