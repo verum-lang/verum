@@ -169,39 +169,35 @@ The Tier-0 `handle_atomic_store` then extracted `ptr_val.as_i64() as
 usize` from the bit-pattern → `0xFFFF_FFFD_FFFF_FFFD` garbage
 address → SIGSEGV at `stlrb` (ARM64 store-release byte).
 
-### Implementation invariants
+### Storage and initialization
 
-- `crates/verum_vbc/src/instruction.rs::SystemSubOpcode::StaticMutAddr =
-  0x52` — sibling of `StructFieldAddr = 0x4F`. Operand layout
-  `dst:reg, slot_lo:u8, slot_hi:u8`. The slot id is reused from
-  `register_thread_local`.
-- `crates/verum_vbc/src/interpreter/state.rs::InterpreterState::
-  static_mut_cells: HashMap<u16, Box<UnsafeCell<u64>>>`. `Box`'s heap
-  allocation gives a stable address across `HashMap` rehashes for the
-  lifetime of the `InterpreterState`; 8-byte cell aligned-to-8 covers
-  every scalar `static mut` (UInt8/16/32/64/Bool/Int/Float).
-- Codegen detection: `try_compile_static_mut_addr` in
-  `crates/verum_vbc/src/codegen/expressions.rs::compile_cast` (sibling
-  of `try_compile_struct_field_addr`).
-- Tier-1 LLVM lowering: extern call to
-  `verum_static_mut_cell_addr(slot) -> *mut u8`.
+`MemSubOpcode::StaticMutAddr` (0x40) encodes a variable-length destination
+register followed by a little-endian 16-bit declaration slot.
+`StaticMutAddrSized` (0x41) adds the inline byte width. VBC code generation
+selects these operations for a raw cast of a named static. The final store in
+its source initializer identifies the declaration's storage class and slot,
+including after an initializer expression assigns another static.
 
-### Open work
+The interpreter owns stable aligned raw cells for the life of each interpreter
+state. It initializes them from the declared scalar value. Its managed slots
+contain tagged Verum values. Mixing subsequent raw and managed writes on the
+same interpreter scalar still requires synchronizing these representations.
 
-- Cells are currently fixed 8 bytes; arrays/records >8 bytes are not
-  supported via this path and continue to use TLS storage.
-- Non-zero initializers need a `__static_mut_init_<X>` ctor that
-  emits `StaticMutAddr + DerefMutRaw size=sizeof(T)`. Cell currently
-  defaults to zero, which matches every audit-ring/allocator scalar in
-  the current codebase.
-- Plain `STATIC_MUT_NAME = expr` writes and `let v = STATIC_MUT_NAME`
-  reads still route through the TLS slot. Mixed atomic + non-atomic
-  access risks storage divergence — tracked as a follow-up.
+In native code a scalar's raw address, ordinary load and ordinary assignment
+reference the same word. A program declaration owns a global word. A
+`@thread_local` declaration owns a word on each OS thread. Flat wide raw
+storage has the declared byte extent and storage class. The compiler rejects
+a raw array address if it cannot establish its initialized flat layout.
 
-### Pin
+Program startup executes constructors in declaration order after runtime
+initialization. A later thread first entering a declared TLS slot runs its
+own thread-local constructors in order. A completed initializer retains its
+value on repeated entry. A failed initializer can be retried after unwinding.
 
-- `core-tests/mem/cap_audit_ring/unit_test.vr::test_audit_*`
-  (previously `@ignore`'d for SIGSEGV).
+The VBC source and archive checks live in
+`crates/verum_vbc/tests/static_borrow_storage.rs`. The native gate
+`crates/verum_codegen/tests/persistent_static_reference.rs` links and calls the
+compiled accessors on independent OS threads.
 
 ## 5. CBGR-ref tag decode-bound-check
 

@@ -176,10 +176,15 @@ fn monomorphized_lifecycle_keeps_its_mapped_native_entry_calls() {
         ir[start..].split("\n}").next().unwrap()
     };
     let init_body = body("__verum_static_init");
+    assert!(init_body.contains("@__verum_invoke_static("), "{init_body}");
+    let dispatch = body("__verum_invoke_static");
+    let mapped = format!("__verum_init_static_{}", module.global_ctors[0].0.0);
+    assert!(dispatch.contains(&format!("@{mapped}(")), "{dispatch}");
+    let constructor = body(&mapped);
     let fini_body = body("__verum_static_fini");
     assert!(
-        init_body.contains("@static_seed("),
-        "ctor callee: {init_body}"
+        constructor.contains("@static_seed("),
+        "ctor callee: {constructor}"
     );
     assert!(
         fini_body.contains("@static_drop("),

@@ -2342,7 +2342,7 @@ fn value_is_i128(val: &BasicValueEnum<'_>) -> bool {
     matches!(val, BasicValueEnum::IntValue(v) if v.get_type().get_bit_width() == 128)
 }
 
-fn program_static_address<'ctx>(ctx: &FunctionContext<'_, 'ctx>, slot: u16) -> PointerValue<'ctx> {
+pub(super) fn program_static_address<'ctx>(ctx: &FunctionContext<'_, 'ctx>, slot: u16) -> PointerValue<'ctx> {
     let word = ctx.types().i64_type();
     let module = ctx.get_module();
     let name = format!("__verum_program_static_{slot}");
@@ -28250,90 +28250,18 @@ fn lower_mem_extended<'ctx>(
             Ok(())
         }
 
-        0x40 => {
-            // Static-mut backing-cell address — Task #26 [E2] Tier-1 lowering.
-            //
-            // Format: dst:reg, slot_lo:u8, slot_hi:u8
-            //
-            // Tier-1 path: call into a runtime helper
-            // `verum_static_mut_cell_addr(slot: u16) -> *mut u8` that
-            // returns the stable byte address of a process-wide cell.
-            // The helper is declared lazily (extern) and resolved at
-            // link time against the verum_runtime library — same
-            // pattern as `verum_time_monotonic_nanos` above.  Mirrors
-            // the Tier-0 `handle_static_mut_addr` semantics so the
-            // user-side `&STATIC_MUT as *T` lowering is byte-identical
-            // across tiers.
-            //
-            // The Tier-0 implementation lives in `InterpreterState::
-            // static_mut_cell_addr`; the Tier-1 runtime symbol must be
-            // implemented before any AOT path exercises this opcode.
-            // Currently no AOT consumer hits it (audit-ring tests run
-            // via `verum test --interp`); when a consumer lands, add
-            // the C symbol to `verum_runtime` and `syscall_registry`.
-            if operands.len() < 3 {
-                return Err(LlvmLoweringError::internal(
-                    "StaticMutAddr: insufficient operands",
-                ));
-            }
-            let dst_reg = op_reg(operands, 0);
-            let slot_lo = operands[1] as u64;
-            let slot_hi = operands[2] as u64;
-            let slot = (slot_hi << 8) | slot_lo;
-            let module = ctx.get_module();
-            let i64_ty = ctx.types().i64_type();
-            let ptr_ty = ctx.types().ptr_type();
-            let fn_type = ptr_ty.fn_type(&[i64_ty.into()], false);
-            let helper_fn = super::error::get_or_declare_function(
-                module,
-                "verum_static_mut_cell_addr",
-                fn_type,
-            );
-            let slot_arg = i64_ty.const_int(slot, false);
-            let result = ctx
-                .builder()
-                .build_call(helper_fn, &[slot_arg.into()], "static_mut_addr")
-                .or_llvm_err()?
-                .basic_value_or("StaticMutAddr: expected return value")?;
-            ctx.set_register(dst_reg, result);
-            Ok(())
-        }
-
-        0x41 => {
-            // Wide twin (T0133): same runtime-helper pattern with the
-            // declared byte size as the second arg —
-            // `verum_static_mut_cell_addr_sized(slot, size) -> *mut u8`.
-            // Mirrors Tier-0's `static_mut_cell_addr_sized`.
-            if operands.len() < 5 {
-                return Err(LlvmLoweringError::internal(
-                    "StaticMutAddrSized: insufficient operands",
-                ));
-            }
-            let dst_reg = op_reg(operands, 0);
-            let slot = ((operands[2] as u64) << 8) | (operands[1] as u64);
-            let size = ((operands[4] as u64) << 8) | (operands[3] as u64);
-            let module = ctx.get_module();
-            let i64_ty = ctx.types().i64_type();
-            let ptr_ty = ctx.types().ptr_type();
-            let fn_type = ptr_ty.fn_type(&[i64_ty.into(), i64_ty.into()], false);
-            let helper_fn = super::error::get_or_declare_function(
-                module,
-                "verum_static_mut_cell_addr_sized",
-                fn_type,
-            );
-            let result = ctx
-                .builder()
-                .build_call(
-                    helper_fn,
-                    &[
-                        i64_ty.const_int(slot, false).into(),
-                        i64_ty.const_int(size, false).into(),
-                    ],
-                    "static_mut_addr_sized",
-                )
-                .or_llvm_err()?
-                .basic_value_or("StaticMutAddrSized: expected return value")?;
-            ctx.set_register(dst_reg, result);
+        0x40 | 0x41 => {
+            let mut cursor = 0;
+            let destination = read_reg_varlen(operands, &mut cursor)?;
+            let (slot, width) = match (sub_op, &operands[cursor..]) {
+                (0x40, &[low, high]) => (u16::from_le_bytes([low, high]), None),
+                (0x41, &[low, high, width_low, width_high]) => {
+                    (u16::from_le_bytes([low, high]), Some(u16::from_le_bytes([width_low, width_high])))
+                }
+                _ => return Err(LlvmLoweringError::internal("invalid static address operands")),
+            };
+            let address = super::static_initialization::raw_address(ctx, slot, width)?;
+            ctx.set_register(destination, address.into());
             Ok(())
         }
 

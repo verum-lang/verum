@@ -26271,76 +26271,16 @@ impl VbcCodegen {
                         Err(_) => continue,
                     }
                 };
-            // Find the LoadI; TlsSet pattern.  The `__tls_init_*`
-            // function body emitted by `compile_pending_tls_inits`
-            // (codegen/mod.rs::~10955) is:
-            //   <init expression>
-            //   LoadI slot_reg, <slot literal>
-            //   TlsSet { slot: slot_reg, val: result_reg }
-            //   Ret { value: result_reg }
-            // So the slot literal is the LoadI immediately preceding
-            // the TlsSet.
-            //
-            // Sister scan: recover the declared TYPE NAME of the static
-            // by tracking `New { dst, type_id, ... }` opcodes.  The init
-            // expression for a record-typed `static mut NAME: T = T{..}`
-            // emits a `New` whose dst register ultimately flows into the
-            // TlsSet val (possibly via intermediate SetF/Clone steps).
-            // Recovering the archive type_id at this scan, mapping
-            // through `type_id_remap`, and reverse-lookup via
-            // `self.types` lets us re-populate `static_mut_type_names`
-            // for cross-archive static-mut bindings — the source-module
-            // population in the `ItemKind::Static` arm only fires for
-            // statics declared in the user's own translation unit.
-            // Without this scan, every `STATIC_MUT_RECORD.field` access
-            // in user code that mounts a stdlib static (e.g.
-            // `core.mem.hazard.GLOBAL_HAZARD_DOMAIN`) falls through to
-            // the global interned-id fallback in `resolve_field_index`
-            // and reads at wildly wrong byte offsets — root cause of
-            // `hazard_stats() → GLOBAL_HAZARD_DOMAIN.scan_hazards()`
-            // null-derefing at the first GetF inside the method body.
-            let mut prev_loadi: Option<(crate::instruction::Reg, i64)> = None;
-            let mut last_new: Option<(crate::instruction::Reg, u32)> = None;
-            let mut destination = None;
-            for instr in &ctor_instrs {
-                use crate::instruction::Instruction as I;
-                let (archive_slot, value, thread_local) = match instr {
-                    I::LoadI { dst, value } => {
-                        prev_loadi = Some((*dst, *value));
-                        continue;
-                    }
-                    I::New { dst, type_id, .. } => {
-                        last_new = Some((*dst, *type_id));
-                        prev_loadi = None;
-                        continue;
-                    }
-                    I::ProgramStaticSet { slot, value } => (i64::from(*slot), *value, false),
-                    I::TlsSet { slot, val } => {
-                        let Some((source, literal)) = prev_loadi.take() else { continue };
-                        if source != *slot { continue; }
-                        (literal, *val, true)
-                    }
-                    _ => {
-                        prev_loadi = None;
-                        continue;
-                    }
-                };
-                // The initializer expression can assign other statics. Its final
-                // storage write publishes the value of this declaration.
-                destination = Some((archive_slot, value, thread_local, last_new));
-                prev_loadi = None;
-            }
-            if let Some((archive_slot, value, thread_local, last_new)) = destination {
+            if let Some(destination) = crate::module::static_initializer_destination(&ctor_instrs) {
                 let owner = archive_desc.origin_module.and_then(|id| archive_module.get_string(id))
                     .unwrap_or(archive_module.name.as_str());
-                let user_slot = self.ctx.register_declared_static(owner, archive_name, thread_local);
-                tls_slot_remap.insert(archive_slot, i64::from(user_slot));
+                let user_slot = self.ctx.register_declared_static(owner, archive_name, destination.thread_local);
+                tls_slot_remap.insert(destination.slot, i64::from(user_slot));
                 if archive_desc.return_type_name.is_some() {
                     let ty = remap_type_ref_archive(&archive_desc.return_type, &type_id_remap);
                     self.static_cell_types.insert(user_slot, StaticCellType::Archived(ty));
                 }
-                if let Some((source, old_type)) = last_new
-                    && source == value
+                if let Some(old_type) = destination.allocated_record
                     && let Some(&id) = type_id_remap.get(&old_type)
                     && let Some(ty) = self.type_by_id(crate::types::TypeId(id))
                     && let Some(name) = self.ctx.strings.get(ty.name.0 as usize).cloned()

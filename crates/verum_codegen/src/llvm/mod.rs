@@ -116,6 +116,7 @@ pub mod instruction;
 
 // Main VBC → LLVM lowering entry point
 pub mod vbc_lowering;
+mod static_initialization;
 
 // MMIO/volatile memory operations
 pub mod mmio;

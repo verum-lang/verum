@@ -21,6 +21,32 @@ use crate::types::{
     TypeKind, TypeParamDescriptor, TypeRef, Visibility,
 };
 
+/// The final publication in a compiler-emitted source static initializer.
+/// Its expression can construct records and assign unrelated statics first.
+pub struct StaticInitializerDestination {
+    pub slot: i64,
+    pub thread_local: bool,
+    pub allocated_record: Option<u32>,
+}
+
+pub fn static_initializer_destination(body: &[Instruction]) -> Option<StaticInitializerDestination> {
+    let (index, slot, result, thread_local) = body.iter().enumerate().rev().find_map(|(index, instruction)| {
+        match instruction {
+            Instruction::ProgramStaticSet { slot, value } => Some((index, i64::from(*slot), *value, false)),
+            Instruction::TlsSet { slot, val } => match body.get(index.checked_sub(1)?)? {
+                Instruction::LoadI { dst, value } if dst == slot => Some((index, *value, *val, true)),
+                _ => None,
+            },
+            _ => None,
+        }
+    })?;
+    let allocated_record = body[..index].iter().rev().find_map(|instruction| match instruction {
+        Instruction::New { dst, type_id, .. } => Some((*dst, *type_id)),
+        _ => None,
+    }).and_then(|(register, id)| (register == result).then_some(id));
+    Some(StaticInitializerDestination { slot, thread_local, allocated_record })
+}
+
 /// Combine a declaring module with a bare or already-promoted descriptor name.
 /// Overlapping path segments are preserved exactly once; no leaf-name search
 /// participates in this canonical spelling.

@@ -1086,6 +1086,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             _ => None,
         };
         self.native_calls.clear();
+        let thread_statics = super::static_initialization::thread_declarations(vbc_module)?;
+        super::static_initialization::install_thread_slots(&self.module, &thread_statics)?;
         *self.callable_entries.get_mut() = Default::default();
         if vbc_module.header.version_minor >= verum_vbc::format::TYPED_CALLABLE_VERSION
             && vbc_module.functions.iter().filter_map(|function| function.instructions.as_ref())
@@ -1515,7 +1517,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         }
 
         // Phase 3: Emit global constructors/destructors
-        self.emit_global_ctors_dtors(vbc_module)?;
+        self.emit_global_ctors_dtors(vbc_module, &thread_statics)?;
 
         if let Some(f) = self.module.get_function("parallel_map") {
             tracing::debug!(
@@ -5226,7 +5228,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
     /// `__verum_static_fini` right before `verum_runtime_cleanup`,
     /// mirroring the interpreter (`run_main` runs `global_ctors` as its
     /// first act, with the runtime fully constructed).
-    fn emit_global_ctors_dtors(&mut self, vbc_module: &VbcModule) -> Result<()> {
+    fn emit_global_ctors_dtors(
+        &mut self, vbc_module: &VbcModule, thread_statics: &Map<verum_vbc::FunctionId, u16>,
+    ) -> Result<()> {
         if vbc_module.global_ctors.is_empty() && vbc_module.global_dtors.is_empty() {
             return Ok(());
         }
@@ -5235,34 +5239,16 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
 
         // Emit global constructors
         if !vbc_module.global_ctors.is_empty() {
-            let void_type = self.context.void_type();
-            let init_fn_type = void_type.fn_type(&[], false);
-            let init_fn = self
-                .module
-                .add_function("__verum_static_init", init_fn_type, None);
-
-            let entry_bb = self.context.append_basic_block(init_fn, "entry");
-            builder.position_at_end(entry_bb);
-
-            for (func_id, _priority) in &vbc_module.global_ctors {
-                if let Some(target_fn) = self.functions.get(&func_id.0).copied() {
-                    // Only call functions with 0 parameters — true static init functions.
-                    // Module merging can remap func IDs incorrectly, mapping init functions
-                    // to instance methods (with &self param). Skip those to avoid
-                    // "incorrect number of arguments" LLVM verification failures.
-                    if target_fn.count_params() == 0 {
-                        builder
-                            .build_call(target_fn, &[], "init_result")
-                            .map_err(|e| {
-                                LlvmLoweringError::BuilderError(format!("global ctor call: {}", e).into())
-                            })?;
-                    }
+            let mut constructors = verum_common::List::with_capacity(vbc_module.global_ctors.len());
+            for &(id, _) in &vbc_module.global_ctors {
+                let target = self.functions.get(&id.0).copied()
+                    .ok_or_else(|| LlvmLoweringError::internal(format!("missing static initializer {}", id.0)))?;
+                if target.count_params() != 0 {
+                    return Err(LlvmLoweringError::internal(format!("static initializer {} has parameters", id.0)));
                 }
+                constructors.push((id, target));
             }
-
-            builder
-                .build_return(None)
-                .map_err(|e| LlvmLoweringError::BuilderError(format!("global ctor return: {}", e).into()))?;
+            super::static_initialization::emit(self.context, &self.module, &constructors, thread_statics)?;
         }
 
         // Emit global destructors (same pattern)
